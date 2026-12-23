@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import type { OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
+import type { ProductBuildSharePolicy } from "./product-build-share.js";
 
 /**
  * The fleet's operating-constants policy, loaded as data rather than scattered source literals
@@ -128,6 +129,9 @@ export interface PolicyValues {
      *  PRs and stop at `stopOpenPrs`, along a curve of `curveExponent` (1 is linear). Optional rows;
      *  absent ones take {@link DEFAULT_OPEN_PR_BUILD_BACKOFF}. */
     buildBackoff: OpenPrBuildBackoffPolicy;
+    /** W1-T17976: the products' share of builds while core has fewer than `belowOpenPrs` open PRs (product-build-share.ts).
+     *  Optional rows; absent ones take {@link DEFAULT_PRODUCT_BUILD_SHARE}. */
+    productBuildShare: ProductBuildSharePolicy;
   };
   /** W1-T12710: what the fix lane does when rounds stop moving one criterion. */
   fix: {
@@ -349,6 +353,8 @@ const EXPECTED_ORIGIN_KIND: Record<string, PolicyOriginKind> = {
   "sweep.buildBackoffStartOpenPrs": "net-new",
   "sweep.buildBackoffStopOpenPrs": "net-new",
   "sweep.buildBackoffCurveExponent": "net-new",
+  "sweep.productBuildSharePercent": "net-new",
+  "sweep.productBuildShareBelowOpenPrs": "net-new",
   "drain.max": "lifted",
   "fix.stallRounds": "net-new",
   "fix.modelOrder": "net-new",
@@ -502,6 +508,18 @@ function buildBackoffFields(sweepRaw: Record<string, unknown>, origin: Record<st
     throw new PolicyError(`policy.yaml: 'sweep.buildBackoffCurveExponent' (${policy.curveExponent}) must be greater than 0.`);
   }
   return policy;
+}
+
+/** Operator ruling 2026-12-22: one build in three goes to the products while core has fewer than 20 open PRs. */
+export const DEFAULT_PRODUCT_BUILD_SHARE: ProductBuildSharePolicy = { share: 1 / 3, belowOpenPrs: 20 };
+
+function productBuildShareFields(sweepRaw: Record<string, unknown>, origin: Record<string, PolicyFieldOrigin>): ProductBuildSharePolicy {
+  const { productBuildSharePercent: percent, productBuildShareBelowOpenPrs: below } = sweepRaw;
+  return {
+    share: percent === undefined ? DEFAULT_PRODUCT_BUILD_SHARE.share : numberField("sweep.productBuildSharePercent", percent, origin) / 100,
+    belowOpenPrs: below === undefined ? DEFAULT_PRODUCT_BUILD_SHARE.belowOpenPrs
+      : numberField("sweep.productBuildShareBelowOpenPrs", below, origin),
+  };
 }
 
 function numberField(
@@ -914,6 +932,7 @@ export function validatePolicy(raw: unknown): Policy {
     : booleanField("sweep.recordableRatchetRepairEnabled", sweepRaw.recordableRatchetRepairEnabled, origin);
   const memoryFloorMib = numberField("sweep.memoryFloorMib", sweepRaw.memoryFloorMib, origin);
   const buildBackoff = buildBackoffFields(sweepRaw, origin);
+  const productBuildShare = productBuildShareFields(sweepRaw, origin);
 
   const drainRaw = raw.drain;
   if (!isPlainObject(drainRaw)) throw new PolicyError("policy.yaml: 'drain' must be a mapping.");
@@ -1129,6 +1148,7 @@ export function validatePolicy(raw: unknown): Policy {
         recordableRatchetRepairEnabled,
         memoryFloorMib,
         buildBackoff,
+        productBuildShare,
       },
       fix: fixPolicy,
       drain: { max: drainMax },

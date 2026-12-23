@@ -39,6 +39,7 @@ export type { FixRoundLanding, GeneratorFixResult, FixRungGateRemedyScopeDeadloc
 let cachedFixCommandHost: FixCommandHost | undefined;
 
 import {
+  reviewOptionFlags as reviewOptionFlagsFromModule,
   reviewOptionsFromFlags as reviewOptionsFromFlagsFromModule,
   reviewerFreshnessForPublication as reviewerFreshnessForPublicationFromModule,
   ownStartFreshness as ownStartFreshnessFromModule,
@@ -408,6 +409,7 @@ import type { SelectorEdgeLanding, SelectorShadowMainFailures } from "./lib/sele
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
 import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.js";
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
+import { cliInvocationTarget } from "./lib/operator-interventions.js";
 import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
 import { productionBacklogGarden } from "./lib/backlog-gardener.js";
@@ -417,7 +419,7 @@ import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, 
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
-import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
+import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
 import { exportGardenSpec } from "./lib/export-gardener.js";
 import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionCostReading, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
@@ -433,7 +435,8 @@ import { parseCiFrictionOrigin } from "./lib/ci-friction-remedy.js";
 import type { LedgerRecord } from "./lib/retro.js";
 import { daemonEvidenceCoverageInput, evidenceCoveragePassDue, runEvidenceCoverageGardener } from "./lib/evidence-coverage-gardener.js";
 import { openIncidentFeedbackOrigins } from "./lib/sre-lane.js";
-import { ACR_LOGIN_CLEARED_STEP, ACR_LOGIN_CLEAR_FAILED_STEP, ACR_LOGIN_FAILED_STEP, BACKUP_CLEARED_STEP, BACKUP_CLEAR_FAILED_STEP, BACKUP_FAILED_STEP, fileConsumerVia, gitHeartbeatSource, hostResourceInputStamp, HOST_RESOURCE, runHostResourcePassAsync } from "./lib/host-resource-gardener.js";
+import { hostAlarmRowReaders } from "./lib/host-alarm-rows.js";
+import { fileConsumerVia, gitHeartbeatSource, hostResourceInputStamp, HOST_RESOURCE, runHostResourcePassAsync } from "./lib/host-resource-gardener.js";
 import { sreOperatorEscalation } from "./lib/sre-runbooks.js";
 import { releaseBreaker } from "./lib/breaker-release.js";
 import { fixMemoryDir, lintMemoryDir, mergeMemoryDirs, renderMemoryLint, type KnowledgeText } from "./lib/memory-lint.js";
@@ -514,7 +517,7 @@ export const RUN_BRANCH_UNFILED_RE = /^run-unfiled-\d+$/;
  *  schedule and builds no filed task, and it is not a fleet run either — so it has its own form rather
  *  than borrowing {@link RUN_BRANCH_UNFILED_FORM}, which the sweep treats as a fleet worker's. Only the
  *  registered gardeners match, so an arbitrary `*-garden-*` branch is not admitted. */
-export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign"] as const;
+export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign", "model-adoption"] as const;
 // Papercuts needs a scratch checkout but publishes only through the shared task-file landing.
 export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts" | "efficiency";
 export const GARDEN_BRANCH_FORM = "<gardener>-garden-<epochMs>";
@@ -661,7 +664,7 @@ import {
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, type OrphanSweepDeps } from "./lib/worker-containment.js";
 import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "./lib/tmp.js";
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
-import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
+import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
 import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
@@ -789,7 +792,7 @@ import {
   listFeedback,
   parseFeedbackAddArgs,
   proposeFeedbackWithSummary,
-  readFeedbackEntry, readFeedbackReplyChain,
+  readFeedbackCorrection, readFeedbackEntry, readFeedbackReplyChain,
   readLandedFeedbackEntry,
   feedbackEntryRepoPath,
   readFeedbackRecordText,
@@ -832,6 +835,7 @@ import {
   type LandFeedbackAsyncOpts,
   type LandingReviewRequest,
   landTaskFilesAsync,
+  stagedTaskFileIds,
   stagedTaskFiles,
   stagedTaskFileOrigins,
   taskFileOrigin,
@@ -884,7 +888,7 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
-import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage } from "./lib/coverage-narrow.js";
+import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, SCOPED_COVERAGE_SUITE_CEILING } from "./lib/coverage-narrow.js";
 // W1-T4108 — the same suite selector CI's shadow selector and `--coverage`'s report-only step
 // already share (affectedSuitesStep, lib/ci-parity.ts), reused here so the new scoped-coverage
 // default step can never independently derive a second notion of "which suites reach a changed src module".
@@ -996,7 +1000,6 @@ import {
   reserveTaskIdsKeepingHeld,
   nextPrefixedTaskIdStart,
   parsePrefixedTaskId,
-  productTaskIdPrefix,
   parseReservationHolderLine,
   gitRemoteRefReserver,
   gatedRemoteRefReserver,
@@ -1017,7 +1020,11 @@ import {
   withIdReservationLoggingAsync,
   gitReservationRunnerAsync,
 } from "./lib/task-id-reservation.js";
-import { releaseTaskIdReservation, releaseTaskIdReservationAsync, type HeldTaskIdReservation } from "./lib/task-id-release.js";
+import { filedTaskId, filedTaskIdAsync, filedTaskIds, hostFiledIdSources, hostFiledIdSourcesAsync, type HostFiledIds } from "./lib/filed-task-ids.js";
+import {
+  releaseTaskIdReservation, releaseTaskIdReservationAsync, retakeTaskIdReservation, retakeTaskIdReservationAsync,
+  type HeldTaskIdReservation, type RememberedTaskId, type ReservationReleaseAsyncOptions, type ReservationReleaseOptions,
+} from "./lib/task-id-release.js";
 import {
   applyPlanProposalCommit,
   applyPlanProposalCommitAsync,
@@ -1247,7 +1254,7 @@ import {
   buildPlanPrBody,
   bodyNeedsAcceptanceRepair,
   createPlanPrRest,
-  planPrPreflight,
+  approvePlanPrPreflight, planPrPreflight,
   planPrPreflightAllows,
   planPrPreflightAsync,
   refuseRedPlanPr,
@@ -1335,7 +1342,7 @@ import {
 import { routingAbCommand } from "./lib/routing-experiments.js";
 import { attributeAttemptOutcome } from "./lib/attempt-outcome-attribution.js";
 import { recordRoutingExperimentResults } from "./lib/routing-experiment-result.js";
-import { recordModelTrialResults } from "./lib/model-trial.js";
+import { MODEL_TRIAL_RESULT_STEP, recordModelTrialResults } from "./lib/model-trial.js";
 import { recordRoutingPolicyEstimates } from "./lib/routing-policy-estimate.js";
 import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashInvoiceReceipts, readCashInvoiceReceiptsAsync, reconcileCashInvoice, recordCashInvoiceFailure,
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
@@ -1398,7 +1405,7 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
@@ -1428,6 +1435,7 @@ import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type U
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
 import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
+import { modelAdoptionGardenSpec, probeServedModel } from "./lib/model-adoption-gardener.js";
 import {
   routedModelIdsFromCheckout,
   type SuccessorAlert,
@@ -1681,6 +1689,7 @@ import {
   resolveWipeTestTarget,
   runWipeTestPair,
   type WipeTestRunTask,
+  readWipeTestPairRowsAsync,
   WIPE_TEST_PAIR_STEP,
   classifyWipeTestAttemptRefs,
   type WipeTestMergedState,
@@ -2315,20 +2324,14 @@ function acceptedReviewAttemptId(value: unknown, prNumber?: number): string | un
     (prNumber === undefined || value.startsWith(`review-PR${prNumber}-`)) ? value : undefined;
 }
 
-export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders">): string[] {
-  const attemptId = acceptedReviewAttemptId(opts.reviewAttemptId);
-  return [
-    ...(opts.planOnlyFiling === undefined ? [] : [opts.planOnlyFiling ? "--plan-only-filing" : "--not-plan-only-filing"]),
-    ...(opts.executionMode === undefined ? [] : ["--execution-mode", opts.executionMode]),
-    ...(attemptId === undefined ? [] : ["--review-attempt-id", attemptId]),
-    ...(opts.excludeProviders?.length ? ["--exclude-providers", [...new Set(opts.excludeProviders)].join(",")] : []),
-  ];
+export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen">): string[] {
+  return reviewOptionFlagsFromModule(reviewCommandHost(), opts);
 }
 
 /** W1-T9727 — a fresh-tree review child is handed no start reading, so it takes its own (see {@link reviewCommand}). */
 export const JUDGE_AT_OWN_START_FLAG = "--judge-at-own-start";
 
-export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders"> {
+export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen"> {
   return reviewOptionsFromFlagsFromModule(reviewCommandHost(), rest);
 }
 
@@ -2695,8 +2698,8 @@ export async function mainTipViaGit(repoDir: string): Promise<string> {
   return (await hostWorktreeGitAsync(repoDir, ["rev-parse", "origin/main"])).trim();
 }
 
-/** W1-T12227: the fix pipeline's required review, routed by {@link decideReviewPath}. On a stale reading no reviewer starts in
- *  this process: the review runs from a fresh tree through the sweep's gate, and the rung gets a withheld result. */
+/** On a stale reading the required fix review runs through the fresh-tree gate. The rung can use the
+ *  child's published verdict for its own head and inputs. An exit code alone carries no verdict. */
 export function buildRequiredFixReviewRunner(
   next: typeof runReview,
   readFreshness: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>,
@@ -2707,8 +2710,32 @@ export function buildRequiredFixReviewRunner(
       reviewerCodeFreshness: reviewerFreshnessForPublication(start, readFreshness) }),
     async (reading) => {
       const headSha = stale.readHead(args.prUrl);
-      const pr = /\/pull\/(\d+)/.exec(args.prUrl)?.[1] ?? args.prUrl;
-      const code = await stale.gate.fromFreshTree(pr, ["--repo", `${args.owner}/${args.repo}`], { executionMode: "semantic" }, reading);
+      const prNumber = reviewPrNumber(args.prUrl);
+      const pr = prNumber === undefined ? args.prUrl : String(prNumber);
+      const reviewAttemptId = prNumber === undefined ? undefined : `review-PR${prNumber}-${randomUUID()}`;
+      const flags = ["--repo", `${args.owner}/${args.repo}`, ...reviewOptionFlags({ reviewAttemptId })];
+      const code = await stale.gate.fromFreshTree(pr, flags, { executionMode: "semantic" }, reading);
+      if (reviewAttemptId !== undefined && args.ledgerPath && (code === 0 || code === 1)) {
+        try {
+          const state = code === 0 ? "success" : "failure";
+          const rows = await readLiveLedgerRowsOffLoop(args.ledgerPath); // ledger-read-intent: live — this child just finished.
+          const posted = rows.findLast(row => row.step === "review.posted" && row.context === REVIEW_CONTEXT &&
+            row.review_attempt_id === reviewAttemptId && row.pr_url === args.prUrl && row.head_sha === headSha);
+          const verdict = posted?.decision_verdict as ReviewVerdict | undefined;
+          const revision = typeof posted?.review_engine_revision === "string" ? posted.review_engine_revision : undefined;
+          const sameInput = args.reviewInputBody === undefined ||
+            posted?.review_input_digest === reviewInputDigest(headSha, args.reviewInputBody, revision);
+          if (posted?.state === state && verdict?.state === state && typeof posted.reviewer_outcome === "string" &&
+              sameInput && stale.readHead(args.prUrl) === headSha) {
+            return { ...verdict, headSha, reviewerOutcome: posted.reviewer_outcome,
+              reviewDecisionDigest: posted.review_decision_digest as ReviewRunResult["reviewDecisionDigest"],
+              evaluatorProvenance: posted.evaluator_provenance as ReviewRunResult["evaluatorProvenance"] };
+          }
+        } catch (error) {
+          const reason = String(error);
+          args.say(`fix rung: could not verify the fresh-tree verdict for ${args.prUrl} at ${headSha.slice(0, 12)}: ${reason}`);
+        }
+      }
       const behind = `reviewer code ${reading.codeSha.slice(0, 12)} is behind origin/main ${reading.originMainSha.slice(0, 12)}`;
       const reason = code === undefined ? `${behind}; no fresh tree could run, so no reviewer started`
         : `${behind}; the review ran from a fresh tree and exited ${code}`;
@@ -3061,6 +3088,8 @@ import { LIVE_EDIT_TREES, runLiveEditLadder, type LiveEditLadderWiring, type Liv
 import { recoveryRefMaintainer } from "./lib/recovery-refs.js";
 import { checkImageDrift, IMAGE_DRIFT_STEP } from "./lib/image-drift.js";
 import {
+  pairedCopyIsLive,
+  pairedCopyLockDir,
   parseInflightLockInfo,
   readInflightLock,
   type InflightLockHandle,
@@ -3088,7 +3117,7 @@ import { readGithubWebhookSecret, resolveGithubWebhookSecretFilePath } from "./l
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { armCliTokenRenewal } from "./lib/cli-token-renewal.js";
 import { withManagedGardenTokenRefresh } from "./lib/managed-garden-token.js";
-import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, remoteBranchNamesSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry } from "./lib/branch-reaper.js";
+import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, remoteBranchNamesSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry } from "./lib/branch-reaper.js";
 // The repo-location cluster (W1-T2260) MOVED to ./lib/repo-location.ts, together with the
 // initialiser (`resolveRepoRoot`) its own declaration (`repoRoot`) depends on — a move, never
 // an interface change. `resolveRepoRoot` is re-exported below so every existing import path
@@ -3100,6 +3129,7 @@ import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js"
 import { planAmendmentReceipt, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
 import { resolveOwnerRepoAt, resolveOwnerRepoAtAsync } from "./lib/owner-repo.js";
+import { mintProductTaskId, mintProductTaskIdAsync, planTextsAt, productIdFormat, taskIdNamespace, type ProductTaskIdMint, type TaskIdNamespace } from "./lib/task-id-namespace.js";
 import { resolveRepoLayout } from "./lib/repo-layout.js";
 export { resolveRepoRoot };
 let composedRealGraph: ComposedRealGraph | undefined;
@@ -13983,6 +14013,10 @@ export type ReapBranchesOpts = {
   /** Heads proven to have no PR at this tip sha ({@link nextNoPrHeadCache}); same contract as above. */
   noPrHeadShaCache?: ReadonlyMap<string, string>;
   onNoPrHeadCacheUpdate?: (next: Readonly<Record<string, string>>) => void;
+  /** W1-T18002: when each leftover set of pull request heads was first seen. A caller that cannot keep it between runs
+   *  leaves out the update, and then no set is removed. */
+  leftoverPullSets?: Readonly<Record<string, number>>;
+  onLeftoverPullSetsUpdate?: (next: Record<string, number>) => void;
   /** Names why a pass exits non-zero (drift, a refused or failed prune), so a caller's ledger row
    *  reports the cause rather than only the code. */
   onExitReason?: (reason: string) => void;
@@ -14018,7 +14052,7 @@ export function reapBranchesCommand(rest: string[], opts: ReapBranchesOpts = {})
 export function reapBranchesCommandAsync(rest: string[], opts: ReapBranchesOpts = {}): Promise<number> {
   return runStepsAsync(reapBranchesSteps(rest, {
     ...opts,
-    readWipeTestPairRows: opts.readWipeTestPairRows ?? ((dir) => readLedgerUnionRecords(dir, { step: WIPE_TEST_PAIR_STEP })),
+    readWipeTestPairRows: opts.readWipeTestPairRows ?? readWipeTestPairRowsAsync,
   }, hostWorktreeGitAsync, branchReapExec(opts.root ?? repoRoot)));
 }
 
@@ -14203,6 +14237,10 @@ function* reapBranchesSteps(
   const containment = candidateShas.size === 0 ? undefined : yield* readPullHeadContainmentSteps(
     containmentGit, candidateShas, eligible.some((f) => f.tipInMain === true), containmentError,
   );
+  const leftoverPullSets = opts.onLeftoverPullSetsUpdate && (yield* removeLeftoverPullSetsSteps(
+    containmentGit, opts.leftoverPullSets ?? {}, (opts.clock ?? systemClock).now(), containmentError,
+  ));
+  if (leftoverPullSets) opts.onLeftoverPullSetsUpdate?.(leftoverPullSets.firstSeen);
   const pullStates = containment && (yield* readContainingPullStatesSteps(
     exec, owner, repo, containment.pullsByTip, containment.headShas, containmentError,
   ));
@@ -14382,6 +14420,11 @@ function* reapBranchesSteps(
       held_branches: plan.hold,
       kept_reversible_close_branches: keptReversibleClose,
       kept_handoff_receipt_branches: keptHandoffReceipts,
+      ...(leftoverPullSets && {
+        leftover_pull_sets_removed: leftoverPullSets.removedSets,
+        leftover_pull_refs_removed: leftoverPullSets.removedRefs,
+        leftover_pull_sets_waiting: Object.keys(leftoverPullSets.firstSeen).length,
+      }),
       reasons,
     });
   }
@@ -15547,7 +15590,7 @@ export async function prepareGardenTaskIdMinter(
   checks: TaskIdDestinationChecks,
   opts: Parameters<typeof ciLearningTaskIdMinter>[3],
 ): Promise<ReturnType<typeof ciLearningTaskIdMinter>> {
-  return ciLearningTaskIdMinter(root, log, undefined, { ...opts, ...await readTaskIdDestinationForMinter(checks) });
+  return ciLearningTaskIdMinter(root, log, undefined, { ...opts, destinationStateDir: checks.destinationStateDir, ...await readTaskIdDestinationForMinter(checks) });
 }
 
 const gardenMintBudgets = new Map<string, GardenMintBudget>();
@@ -15558,7 +15601,7 @@ const gardenMintBudgets = new Map<string, GardenMintBudget>();
 export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields: Record<string, unknown>) => void,
   executeAsync: (file: string, args: string[], options: { maxBuffer: number; timeout: number; killSignal: "SIGKILL" }) => Promise<{ stdout: string; stderr?: string }> = (file, args, options) => execFileRouted(file, args, { ...options, encoding: "utf8" }),
   opts: { budget?: GardenMintBudget; clock?: Pick<Clock, "now">; pollIntervalMs?: () => number;
-    loadPolicy?: () => { values: Pick<Policy["values"], "pollIntervalMs"> }; destinationSnapshot?: TaskIdDestinationSnapshot | null; destinationFailure?: string } = {}):
+    loadPolicy?: () => { values: Pick<Policy["values"], "pollIntervalMs"> }; destinationSnapshot?: TaskIdDestinationSnapshot | null; destinationFailure?: string; destinationStateDir?: () => string | undefined } = {}):
   ((filingBranch?: string) => string) & { async: (filingBranch: string) => Promise<string>; heldSha: (taskId: string) => string | undefined } & GardenTaskIdRelease {
   let budget = opts.budget ?? gardenMintBudgets.get(root);
   if (!budget) {
@@ -15571,7 +15614,6 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
   const now = () => clock.now();
   // The sha each id's ref was left at, so a refused filing can release exactly its own claim.
   const held = new Map<string, string>();
-  const releaseOpts = (reason: string) => ({ reason, lane: "garden", log });
   const gitAt = (args: string[], timeout: number) => spawnSync("git", args, { cwd: root, encoding: "utf8", timeout, killSignal: "SIGKILL" });
   const mintSync = (filingBranch?: string) => {
     if (opts.destinationFailure) throw new Error(opts.destinationFailure);
@@ -15600,6 +15642,32 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
     mintBudget.observe(now() - started);
     return won.taskId;
   };
+  // W1-T17987: what a release or a retry asks before it trusts that an id is unfiled; each answer is a row.
+  const gardenLog = (step: string, fields: Record<string, unknown>) => {
+    if (!log) throw new Error("a garden minter without a ledger releases no id");
+    log(step, fields);
+  };
+  const boundedGit = () => {
+    const timeoutMs = Math.ceil(mintBudget.boundMs());
+    const run = gitRunAdapter((args) => {
+      const r = gitAt(args, timeoutMs);
+      return { ...r, stderr: r.stderr || String(r.error ?? "") };
+    });
+    const sources = hostFiledIdSources(gardenFiledIds(run, timeoutMs), hostWorktreeGitResult);
+    return { run, filed: (taskId: string) => filedTaskId(taskId, sources) };
+  };
+  const boundedGitAsync = () => {
+    const timeoutMs = Math.ceil(mintBudget.boundMs());
+    const run = gitReservationRunnerAsync(root, { timeoutMs });
+    const sources = hostFiledIdSourcesAsync(gardenFiledIds(run, timeoutMs));
+    return { run, filed: (taskId: string) => filedTaskIdAsync(taskId, sources) };
+  };
+  const gardenFiledIds = (publicRun: HostFiledIds["publicRun"], timeoutMs: number): HostFiledIds =>
+    laneFiledIds((opts.destinationStateDir ?? instanceStateDirIfConfigured)(), publicRun, timeoutMs);
+  const keepRetaken = (kept: RememberedTaskId, sha: string | undefined): boolean => {
+    if (sha !== undefined) held.set(kept.taskId, sha);
+    return sha !== undefined;
+  };
   const heldReservation = (taskId: string) => {
     const sha = held.get(taskId);
     held.delete(taskId);
@@ -15610,15 +15678,22 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
     release: (taskId: string, reason: string) => {
       const claim = heldReservation(taskId);
       if (!claim) return;
-      const timeout = Math.ceil(mintBudget.boundMs());
-      releaseTaskIdReservation((args) => {
-        const r = gitAt(args, timeout);
-        return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr || String(r.error ?? "") };
-      }, claim, releaseOpts(reason));
+      const { run, filed } = boundedGit();
+      releaseTaskIdReservation(run, claim, { reason, lane: "garden", log: gardenLog, filed });
     },
     releaseAsync: async (taskId: string, reason: string) => {
       const claim = heldReservation(taskId);
-      if (claim) await releaseTaskIdReservationAsync(gitReservationRunnerAsync(root, { timeoutMs: Math.ceil(mintBudget.boundMs()) }), claim, releaseOpts(reason));
+      if (!claim) return;
+      const { run, filed } = boundedGitAsync();
+      await releaseTaskIdReservationAsync(run, claim, { reason, lane: "garden", log: gardenLog, filed });
+    },
+    retake: (kept: RememberedTaskId, filingBranch: string): boolean => {
+      const { run, filed } = boundedGit();
+      return keepRetaken(kept, retakeTaskIdReservation(kept, { run, filed, lane: "garden", log, reserver: gatedRemoteRefReserver({ run, filingBranch, lane: "ci-learning", log }) }));
+    },
+    retakeAsync: async (kept: RememberedTaskId, filingBranch: string): Promise<boolean> => {
+      const { run, filed } = boundedGitAsync();
+      return keepRetaken(kept, await retakeTaskIdReservationAsync(kept, { run, filed, lane: "garden", log, reserver: gatedRemoteRefReserverAsync({ run, filingBranch, lane: "ci-learning", log }) }));
     },
     async: async (filingBranch: string): Promise<string> => {
       const started = now();
@@ -16450,9 +16525,9 @@ export function refusedBranchChangedFiles(worktreePath: string): string[] | unde
   return runTaskCommandHelpers(runTaskCommandHost()).refusedBranchChangedFiles(worktreePath);
 }
 
-export function hostWorktreeGitResult(worktreePath: string, args: string[]): { status: number | null; stdout: string; stderr: string } {
+export function hostWorktreeGitResult(worktreePath: string, args: string[], opts: HostWorktreeGitOptions = {}): { status: number | null; stdout: string; stderr: string } {
   try {
-    return { status: 0, stdout: hostWorktreeGit(worktreePath, args), stderr: "" };
+    return { status: 0, stdout: hostWorktreeGit(worktreePath, args, opts), stderr: "" };
   } catch (error) {
     if (error instanceof WorktreePointerRefusedError) throw error;
     const failed = error as { status?: number | null; stdout?: unknown; stderr?: unknown };
@@ -16502,7 +16577,7 @@ export function pushedBranchIds(worktreePath: string, log: (step: string, fields
 export function releaseUnfiledReservations(
   held: HeldTaskIdReservation[],
   pushed: LanePushedIds,
-  opts: { run: (args: string[]) => { status: number; stdout: string; stderr: string }; lane: string; reason: string; log: (step: string, fields: Record<string, unknown>) => void },
+  opts: { run: (args: string[]) => { status: number; stdout: string; stderr: string } } & ReservationReleaseOptions,
 ): void {
   const claims = held.splice(0);
   if (pushed === "unknown") {
@@ -16511,7 +16586,7 @@ export function releaseUnfiledReservations(
   }
   const declared = new Set(pushed ?? []);
   for (const c of claims) {
-    if (!declared.has(c.taskId)) releaseTaskIdReservation(opts.run, c, { reason: opts.reason, lane: opts.lane, log: opts.log });
+    if (!declared.has(c.taskId)) releaseTaskIdReservation(opts.run, c, opts);
   }
 }
 
@@ -16519,7 +16594,7 @@ export function releaseUnfiledReservations(
 export async function releaseUnfiledReservationsAsync(
   held: HeldTaskIdReservation[],
   pushed: LanePushedIds,
-  opts: { run: (args: string[]) => Promise<{ status: number; stdout: string; stderr: string }>; lane: string; reason: string; log: (step: string, fields: Record<string, unknown>) => void },
+  opts: { run: (args: string[]) => Promise<{ status: number; stdout: string; stderr: string }> } & ReservationReleaseAsyncOptions,
 ): Promise<void> {
   const claims = held.splice(0);
   if (pushed === "unknown") {
@@ -16528,9 +16603,18 @@ export async function releaseUnfiledReservationsAsync(
   }
   const declared = new Set(pushed ?? []);
   for (const c of claims) {
-    if (!declared.has(c.taskId)) await releaseTaskIdReservationAsync(opts.run, c, { reason: opts.reason, lane: opts.lane, log: opts.log });
+    if (!declared.has(c.taskId)) await releaseTaskIdReservationAsync(opts.run, c, opts);
   }
 }
+
+/** W1-T17987: where a lane of the instance whose state directory is `stateDir` looks for a task file that names an id. */
+function laneFiledIds(stateDir: string | undefined, publicRun: HostFiledIds["publicRun"], timeoutMs?: number): HostFiledIds {
+  return { stateDir: () => stateDir, publicRun, timeoutMs, waiting: () => (stateDir === undefined ? [] : stagedTaskFileIds(dirname(stateDir))) };
+}
+
+/** The synchronous lanes' {@link ReservationReleaseOptions}.filed over {@link laneFiledIds}. */
+const laneFiledId = (stateDir: string, publicRun: (args: string[]) => { status: number; stdout: string; stderr: string }) =>
+  (taskId: string) => filedTaskId(taskId, hostFiledIdSources(laneFiledIds(stateDir, publicRun), hostWorktreeGitResult));
 
 /** The release reason: the run's outcome, then what its push left on the remote. */
 export function laneReleaseReason(prefix: string, ending: string, pushed: LanePushedIds): string {
@@ -16669,35 +16753,6 @@ export function cloneTargetPlan(source: string) {
     throw new TaskIdReservationError(`cannot read ${url}'s main plan (git ${args[0]}): ${r.stderr.trim()}`, { outcome: "unreachable" });
   }
   return { run, dispose, planTexts: planTextsAt(dir) };
-}
-
-/** The text of every task record a checkout's plan holds: plan/tasks.yaml and each plan/tasks.d/ shard. */
-function planTextsAt(dir: string): string[] {
-  const shards = join(dir, "plan", "tasks.d");
-  const files = [join(dir, "plan", "tasks.yaml"), ...(existsSync(shards) ? readdirSync(shards).filter((f) => f.endsWith(".yaml")).map((f) => join(shards, f)) : [])];
-  return files.filter((f) => existsSync(f)).map((f) => readFileSync(f, "utf8"));
-}
-
-/** W1-T14735 — where a plan lane's ids come from. The instance's own repository mints W1 ids in core's refs/rmd-id
- *  namespace. Any other target mints its own prefix ({@link productTaskIdPrefix}) on its own origin, because a W1 id
- *  reserved there is never seen by core's writers (wreckterra#46 filed W1-T14727 while ops #724 held it on core). */
-export type PlanLaneIdNamespace =
-  | { kind: "core" }
-  | { kind: "product"; prefix: string; planTexts: string[] }
-  | { kind: "refused"; reason: string };
-
-export function planLaneIdNamespace(checkout: string, target: { owner: string; repo: string },
-  ownRepository: () => { owner: string; repo: string }): PlanLaneIdNamespace {
-  let own: { owner: string; repo: string };
-  try {
-    own = ownRepository();
-  } catch (e) {
-    void e; // The failure text can name a checkout path. The reason names the rule only.
-    return { kind: "refused", reason: "the instance's own repository cannot be read, so the plan lane cannot tell whether its ids are core's W1 ids" };
-  }
-  if (own.owner.toLowerCase() === target.owner.toLowerCase() && own.repo.toLowerCase() === target.repo.toLowerCase()) return { kind: "core" };
-  const planTexts = planTextsAt(checkout);
-  return { kind: "product", prefix: productTaskIdPrefix(planTexts, target.repo), planTexts };
 }
 
 /** W1-T4388 — `next-task-id --prefix <P> --repo <owner/name>`: the next `<P>-T<n>` above every one the
@@ -17284,7 +17339,7 @@ function applyReservationReap(report: ReservationAuditReport, apply: boolean, de
     && reap.boundMs !== null && r.ageDays * RESERVATION_AUDIT_MS_PER_DAY > reap.boundMs);
   console.log(`reservation reap: ${apply ? "apply" : "dry-run"}; ${candidates.length} reservation(s) to reap`);
   const byId = new Map(reap.reservations.map(r => [r.taskId, r]));
-  const entries: ReservationReapEntry[] = candidates.map(row => {
+  let entries: ReservationReapEntry[] = candidates.map(row => {
     const r = byId.get(row.taskId)!;
     return { reserved_id: r.taskId, ref: r.ref, sha: r.sha, anchor: r.anchor,
       holder: r.anchor.split(/\r?\n/).find(line => line.startsWith("rmd-id holder ")) ?? null,
@@ -17307,6 +17362,19 @@ function applyReservationReap(report: ReservationAuditReport, apply: boolean, de
       console.error("reservation reap UNKNOWN: unresolved batch; run --audit --reap --reconcile before a fresh --apply");
       return 2;
     }
+    // W1-T17987: the report is a snapshot, so ask again, right before the delete, whether a task file names an id.
+    let filed: Map<string, string>;
+    try {
+      filed = filedTaskIds(entries.map(e => e.reserved_id), hostFiledIdSources(laneFiledIds((deps.destinationStateDir ?? instanceStateDirIfConfigured)(), run), hostWorktreeGitResult));
+    } catch (error) {
+      console.error(`reservation reap UNKNOWN: cannot tell which ids are filed, so nothing is deleted: ${String((error as Error).message)}`);
+      return 2;
+    }
+    for (const e of entries.filter(e => filed.has(e.reserved_id))) {
+      journal.log("task_id.reservation_release_skipped", { ...e, outcome: "kept_filed", detail: filed.get(e.reserved_id) });
+      console.log(`${e.reserved_id} kept: ${filed.get(e.reserved_id)}`);
+    }
+    entries = entries.filter(e => !filed.has(e.reserved_id));
     if (entries.length === 0) return 0;
     const batch_id = randomUUID();
     const intents = entries.map(entry => ({ ...entry, batch_id, repository, intent_status: "PENDING" as const,
@@ -19986,7 +20054,7 @@ export interface PreflightScopedDiffCoverageResult {
  *  "when the set is large it says so and how long it will take, and `--fast` skips it") rather
  *  than risk turning the ~29s fast tier into a multi-minute one; `rmd preflight --coverage` stays
  *  the full, slow-by-construction mirror for exactly that case. */
-export const PREFLIGHT_SCOPED_COVERAGE_SUITE_CEILING = 40;
+export const PREFLIGHT_SCOPED_COVERAGE_SUITE_CEILING = SCOPED_COVERAGE_SUITE_CEILING;
 
 /** A STATED GUESS, not a measured bound (unlike `FAST_GATE_CENSUS_BOUND_MS`, which times its own
  *  run): an instrumented suite's real cost varies with what it does, so this exists only to give
@@ -28269,6 +28337,13 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         },
       );
     }
+    case "model-adoption": {
+      const d = deps("model-adoption");
+      return gardenPass(modelAdoptionGardenSpec(d, {
+        probe: (model) => probeServedModel(model, { repoRoot, spawn: benchmarkNonDispatchSpawn("model-adoption") }),
+        ledgerRows: () => readConfigGardenLedgerRows(stateDir, undefined, [MODEL_TRIAL_RESULT_STEP]),
+      }), d);
+    }
     // W1-T4117: an export the adoption scan reported unreferenced twice, and that grep
     // finds named nowhere else, is deleted in a small batch.
     case "export": {
@@ -28452,12 +28527,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         openIncidentOrigins: () => openIncidentFeedbackOrigins(repoRoot, config.root),
         escalate: raiseDuplicate,
         closeIssue: buildEscalationCloserAsync(owner, repo),
-        readBackupRows: (since: string | undefined) => readLedgerUnionRawLinesAsync(stateDir, {
-          step: [BACKUP_FAILED_STEP, BACKUP_CLEARED_STEP, BACKUP_CLEAR_FAILED_STEP], since, refuseIncomplete: true,
-        }),
-        readAcrLoginRows: (since: string | undefined) => readLedgerUnionRawLinesAsync(stateDir, {
-          step: [ACR_LOGIN_FAILED_STEP, ACR_LOGIN_CLEARED_STEP, ACR_LOGIN_CLEAR_FAILED_STEP], since, refuseIncomplete: true,
-        }),
+        ...hostAlarmRowReaders(stateDir),
         // W1-T14833: both catalogs' origins; the ops snapshot is read once per pass that runs, before the port is called.
         planOrigins: () => gardenPlanOrigins(repoRoot, config.root, () => opsSnapshot),
         fileConsumer: fileConsumerVia(daemonGardenWorkspace(ctx, "host-resource"), mintTaskId, log),
@@ -28724,8 +28794,8 @@ export async function whileWorkerRunLive<T>(runId: string, spawn: () => Promise<
 }
 
 /** W1-T5998 — the orphan sweep's `isRunActive`: this daemon's own run id (its fix workers carry
- *  it), a run it spawned and has not reaped, or a live lock's run id or its prefix before
- *  `:fix-claim:`. A previous daemon's id matches none of these, so its strays are still killed. */
+ *  it), a run it spawned and has not reaped, a sealed copy that a live run child holds, or a live
+ *  lock's run id or its prefix before `:fix-claim:`. A previous daemon's id matches none of these, so its strays are still killed. */
 export function orphanSweepRunActive(
   ownRunId: string,
   inflightDir: string,
@@ -28741,6 +28811,7 @@ export function orphanSweepRunActive(
     liveWorkerRunIds.has(runId) ||
     adoptedRunIds.has(runId) ||
     reviewIsLive(runId) ||
+    pairedCopyIsLive(inflightDir, runId, isPidAlive) ||
     liveInflightRuns(inflightDir, isPidAlive).some((r) => r.runId === runId || r.runId.startsWith(`${runId}:fix-claim:`));
 }
 
@@ -29111,6 +29182,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
       servePort: resolveServePort([], effectiveConfig.serve?.port),
       uid,
       ledgerPath: ledgerPathFor(effectiveConfig),
+      readDrainRows: () => readProgressWatchdogDrainRows(join(effectiveConfig.root, "state")),
       selectedRegistryObservation: effectiveConfig.selectedRegistryMode?.mode === "shadow" ? {
         settings: effectiveConfig.selectedRegistryMode, input: { envPath: selectedInstanceRegistryEnvPath() },
         record: (step, fields) => appendLedger(ledgerPathFor(effectiveConfig), { run_id: "DEPLOY", task_id: "DEPLOY", step, ...fields }),
@@ -32859,7 +32931,7 @@ export function runInflightLockSweepRung(
 ): InflightSweepResult {
   try {
     const inflightDir = join(config.root, "state", "inflight");
-    const results = [inflightDir, join(inflightDir, "review-workers")]
+    const results = [inflightDir, join(inflightDir, "review-workers"), pairedCopyLockDir(inflightDir)]
       .map((dir) => sweepInflightLocksWithReceipts(dir, ledgerPathFor(config)));
     const swept = { reaped: results.flatMap((r) => r.reaped), kept: results.flatMap((r) => r.kept),
       live: results.flatMap((r) => r.live), unverifiableForeignHost: results.flatMap((r) => r.unverifiableForeignHost) };
@@ -33359,7 +33431,7 @@ function* automaticBranchReapSteps(
       // W1-T13325: the scan that keeps durable digests and loads rotations off the loop.
       readMergeCreditedTaskIds: readMergeCreditedTaskIdsAsync,
       // W1-T15571: the wipe-test attempt shadow reads pair rows off the loop too.
-      readWipeTestPairRows: (dir) => readLedgerUnionRecords(dir, { step: WIPE_TEST_PAIR_STEP }),
+      readWipeTestPairRows: readWipeTestPairRowsAsync,
       ...(opts.clock ? { clock: opts.clock } : {}),
       ...(opts.armStaleBranchArchive !== undefined ? { armStaleBranchArchive: opts.armStaleBranchArchive } : {}),
       // W1-T4476 design (iii)/(iv): the cache this state carries in from the LAST pass, and the
@@ -33372,6 +33444,10 @@ function* automaticBranchReapSteps(
       noPrHeadShaCache: state.noPrHeadShas ? new Map(Object.entries(state.noPrHeadShas)) : undefined,
       onNoPrHeadCacheUpdate: (next) => {
         state.noPrHeadShas = next;
+      },
+      leftoverPullSets: state.leftoverPullSets,
+      onLeftoverPullSetsUpdate: (next) => {
+        state.leftoverPullSets = next;
       },
     }, hostWorktreeGitAsync, exec);
   } catch (e) {
@@ -34756,7 +34832,7 @@ export function triageLockRefusalMessage(pid: number, startedAt: string, lockPat
  * lane nor the shared private checkout receives a mutable feedback copy. The existing queue keeps
  * a refused private write recoverable by the normal landing sweep. */
 async function landPrivateTriageStatus(root: string, queue: TriageLandingQueue, feedbackId: string, status: FeedbackEntry["status"],
-  opts: { proposalPr?: string; summary?: FeedbackEntry["summary"]; log: (step: string, extra?: Record<string, unknown>) => void }): Promise<LandFeedbackResult> {
+  opts: { proposalPr?: string; summary?: FeedbackEntry["summary"]; settledReason?: string; log: (step: string, extra?: Record<string, unknown>) => void }): Promise<LandFeedbackResult> {
   const home = triageFeedbackHome(root, feedbackId);
   if (home.destination === undefined) throw new Error("private triage status has no destination");
   const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
@@ -34873,10 +34949,14 @@ async function landTriageStatusOutcome(i: {
 }): Promise<number> {
   const { decision, feedbackId, log, say } = i;
   const home = triageFeedbackHome(i.worktreePath, feedbackId);
+  // W1-T17970: only a closure has a reason to keep; a grill's detail is the question its issue carries. An entry still in
+  // the code repository of a split install gets none, because the reason can name records of the private plan.
+  const settledReason = decision.action === "no_task" && (home.destination !== undefined || planDestinationRepository(join(i.queue.stateRoot, "state")).outcome === "off")
+    ? decision.detail : undefined;
   const landing = home.destination !== undefined
-    ? await landPrivateTriageStatus(i.worktreePath, i.queue, feedbackId, decision.status, { log })
+    ? await landPrivateTriageStatus(i.worktreePath, i.queue, feedbackId, decision.status, { settledReason, log })
     : await (() => {
-      setFeedbackStatus(i.worktreePath, feedbackId, decision.status);
+      setFeedbackStatus(i.worktreePath, feedbackId, decision.status, { settledReason });
       const content = readFileSync(feedbackEntryPath(i.worktreePath, feedbackId), "utf8");
       return landFeedbackStatusContentAsync(i.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     })();
@@ -34962,7 +35042,7 @@ async function triageCommandLocked(
     if (publication.version !== 1 || publication.repository !== `${owner}/${repo}` || publication.feedbackId !== feedbackId
       || typeof publication.branch !== "string" || !publication.branch.startsWith(`run-TRIAGE-${feedbackId}-`)
       || typeof publication.worktreePath !== "string" || resolve(publication.worktreePath) !== resolve(worktreesDir(config), publication.branch)
-      || !/^[a-f0-9]{40}$/.test(publication.commit) || !/^plan\/tasks\.d\/W[0-9]+-T[0-9]+-[^/]+\.yaml$/.test(publication.taskPath)
+      || !/^[a-f0-9]{40}$/.test(publication.commit) || !/^plan\/tasks\.d\/[A-Z][A-Z0-9]*-T[0-9]+-[^/]+\.yaml$/.test(publication.taskPath)
       || !["task_committed", "feedback_landed"].includes(publication.stage)
       || (publication.prUrl !== undefined && (typeof publication.prUrl !== "string" || prUrlTarget(publication.prUrl)?.owner !== owner || prUrlTarget(publication.prUrl)?.repo !== repo))) throw new Error("triage publication receipt is invalid; refusing a second task");
     if (publication.stage === "feedback_landed") {
@@ -35086,6 +35166,16 @@ async function triageCommandLocked(
       return 2;
     }
 
+    // W1-T17969: a corrected answer that nothing acted on yet is closed, so no task is filed from it. Checked under the
+    // claim, so it never races this entry's own triage; a publication already committed is finished as before.
+    const correction = publication === undefined && entry.reply_to ? readFeedbackCorrection(listFeedback(entryRoot), feedbackId) : undefined;
+    if (correction !== undefined) {
+      triageEnding = "replaced by a later answer";
+      return await landTriageStatusOutcome({ worktreePath: entryRoot, repoDir, feedbackId, entry, grillIssueUrl: undefined,
+        decision: { action: "no_task", status: "rejected", detail: `replaced by the later answer feedback#${correction.id}` },
+        repository: `${owner}/${repo}`, threadStorePath: inboxThreadStorePath(config.root), queue, log, say });
+    }
+
     // Both first publication and recovery converge on the unchanged gate below. Recovery must
     // not mint again, respawn an Architect or fabricate a WorkerResult to reach that gate.
     let publicationOutcome: { prUrl: string; decision: Extract<TriageDecision, { action: "propose" }>; proposalTaskPath?: string };
@@ -35107,7 +35197,17 @@ async function triageCommandLocked(
     // worktree's plan (monolith + every tasks.d shard + its own git history) plus the ids
     // open plan PRs have already minted, and handed to the worker — which has no Bash tool
     // and so could never have run the grep the prompt used to describe. Ledgered with its provenance so a degraded source is visible, never silent.
-    const mint = await mintNextTaskIdWithHistoryAsync({
+    // W1-T18017: a product's triage files the product's own prefix on its own origin, as `rmd plan` does (W1-T14735).
+    const namespace: TaskIdNamespace = view === undefined
+      ? taskIdNamespace(entryRoot, { owner, repo })
+      : { kind: "core" };
+    if (namespace.kind === "refused") {
+      log("triage.error", { error: namespace.reason });
+      say(`triage refused — ${namespace.reason}`);
+      removeLane();
+      return 1;
+    }
+    const mint = namespace.kind === "product" ? undefined : await mintNextTaskIdWithHistoryAsync({
       planPath: join(entryRoot, "plan", "tasks.yaml"),
       repoRoot: entryRoot,
       openPrTexts: () => openPrMintTexts(owner, repo),
@@ -35124,7 +35224,8 @@ async function triageCommandLocked(
     // every id past the first unreserved on any store, local or remote (W1-T949 rationale (2)).
     // `rmd plan` already reserves a block LOCALLY for exactly this reason; this makes triage do
     // the same, and closes the remote half `reserveTaskIdBlock`'s own doc names but does not fix.
-    localIdBlock = reserveTaskIdBlock(mint.n, TRIAGE_MAX_NEW_TASKS, taskIdReservationsDir(config.root), {
+    // The local store holds W1 ids only, so a product's ids are held by its origin's refs alone.
+    if (mint !== undefined) localIdBlock = reserveTaskIdBlock(mint.n, TRIAGE_MAX_NEW_TASKS, taskIdReservationsDir(config.root), {
       info: { purpose: `rmd triage ${feedbackId} (run ${runId})` },
     });
     // Built ONCE, here, because the reservation below now happens before the prompt rather than
@@ -35156,17 +35257,20 @@ async function triageCommandLocked(
     // started — "a minter that cannot reserve must not spend". It is also the only half with a
     // release path (`localIdBlock?.releaseAll()` in the `finally`), which the remote half
     // deliberately does not have. This call only decides WHICH ids the worker is told about.
-    const remoteIdBlock: RemoteReservationBlock = await withIdReservationLoggingAsync(log, "triage.id_reservation_failed", () =>
-      reserveTaskIdBlockRemoteAsync(localIdBlock!.ids[0], TRIAGE_MAX_NEW_TASKS, triageRemoteRefReserver),
-    );
+    let productMint: ProductTaskIdMint | undefined;
+    const remoteIdBlock: RemoteReservationBlock = await withIdReservationLoggingAsync(log, "triage.id_reservation_failed", async () => {
+      if (namespace.kind !== "product") return reserveTaskIdBlockRemoteAsync(localIdBlock!.ids[0], TRIAGE_MAX_NEW_TASKS, triageRemoteRefReserver);
+      productMint = await mintProductTaskIdAsync(namespace, (args) => hostWorktreeGitAnswerAsync(entryRoot, args), () => openPrMintTexts(owner, repo));
+      return reserveTaskIdBlockRemoteAsync(productMint.n, TRIAGE_MAX_NEW_TASKS, triageRemoteRefReserver, productIdFormat(namespace));
+    });
     // NAMED FOR WHAT IT IS. The old `reservedTaskId` was bound to an advisory-derived value, and
     // that name is most of why this survived review: every reader who checked "does the worker get
     // the reserved id" read it and stopped. These two are derived from the remote block only.
     triageHeld.push(...heldFromBlock(remoteIdBlock, triageRemoteRefReserver));
     const reservedIds = remoteIdBlock.taskIds;
     const reservedHeadTaskId = reservedIds[0];
-    say(`next task id: ${describeMintWithHistory(mint)}`);
-    if (remoteIdBlock.ids[0] !== mint.n)
+    say(`next task id: ${mint === undefined ? reservedHeadTaskId : describeMintWithHistory(mint)}`);
+    if (mint !== undefined && remoteIdBlock.ids[0] !== mint.n)
       say(`reserved ${reservedHeadTaskId} instead — ${mint.id} is held by a live minter`);
 
     // impl-FU — THE RELINT LOOP. Spawn, lint what was actually filed with the REAL linter, hand the
@@ -35391,20 +35495,25 @@ async function triageCommandLocked(
       log("triage.id_minted", {
         minted_id: remoteIdBlock.taskIds[0],
         reserved_ids: remoteIdBlock.taskIds,
-        mint_id: mint.id,
-        // THE FALSE FRIEND, KEPT FOR ITS EXISTING READERS AND NO LONGER ALONE. This compares the
-        // LOCAL block against the advisory, never RESERVED against advisory, so it read `false`
-        // through both degraded rows of 2026-08-26 — anyone auditing the ledger for this defect
-        // using the field named after it found nothing, twice. The field beside it answers the question its name implies.
-        reserved_above_mint: localIdBlock!.ids[0] !== mint.n,
-        reserved_differs_from_advisory: remoteIdBlock.taskIds[0] !== mint.id,
         remote_refs: remoteIdBlock.refs,
-        max_seen: mint.maxSeen,
-        source_monolith: mint.sources.monolith,
-        source_shards: mint.sources.shards,
-        source_open_prs: mint.sources.openPrs,
-        source_history: mint.historyMax,
-        degraded: mint.degraded.map((d) => d.source),
+        ...(mint === undefined ? {
+          prefix: namespace.kind === "product" ? namespace.prefix : undefined,
+          degraded: productMint?.degraded.map((d) => d.source) ?? [],
+        } : {
+          mint_id: mint.id,
+          // THE FALSE FRIEND, KEPT FOR ITS EXISTING READERS AND NO LONGER ALONE. This compares the
+          // LOCAL block against the advisory, never RESERVED against advisory, so it read `false`
+          // through both degraded rows of 2026-08-26 — anyone auditing the ledger for this defect
+          // using the field named after it found nothing, twice. The field beside it answers the question its name implies.
+          reserved_above_mint: localIdBlock!.ids[0] !== mint.n,
+          reserved_differs_from_advisory: remoteIdBlock.taskIds[0] !== mint.id,
+          max_seen: mint.maxSeen,
+          source_monolith: mint.sources.monolith,
+          source_shards: mint.sources.shards,
+          source_open_prs: mint.sources.openPrs,
+          source_history: mint.historyMax,
+          degraded: mint.degraded.map((d) => d.source),
+        }),
       });
     }
 
@@ -35420,7 +35529,7 @@ async function triageCommandLocked(
     }
 
     if (feedbackHome.destination !== undefined) {
-      if (changedFiles.length !== 1 || !/^plan\/tasks\.d\/W[0-9]+-T[0-9]+-[^/]+\.yaml$/.test(changedFiles[0])) {
+      if (changedFiles.length !== 1 || !/^plan\/tasks\.d\/[A-Z][A-Z0-9]*-T[0-9]+-[^/]+\.yaml$/.test(changedFiles[0])) {
         throw new Error("private-feedback triage must add only one new public task file");
       }
       const taskPath = changedFiles[0];
@@ -35600,8 +35709,10 @@ async function triageCommandLocked(
   } finally {
     removeRunLock(worktreePath); // terminal ⇒ drop the liveness token
     // W1-T9488: the REMOTE half is given back too — every reserved id the pushed branch does not declare.
+    const triageRun = (args: string[]) => hostWorktreeGitAnswerAsync(repoDir, args);
     await releaseUnfiledReservationsAsync(triageHeld, triagePushed, {
-      run: (args) => hostWorktreeGitAnswerAsync(repoDir, args), lane: "triage", log,
+      run: triageRun, lane: "triage", log,
+      filed: (taskId) => filedTaskIdAsync(taskId, hostFiledIdSourcesAsync(laneFiledIds(join(config.root, "state"), triageRun))),
       reason: laneReleaseReason(`triage ${feedbackId}`, triageEnding, triagePushed),
     });
     // Every LOCAL id is now either ON an open PR (where the mint's openPrs source sees it) or
@@ -35902,10 +36013,13 @@ export async function planCommand(
   const planHeld: HeldTaskIdReservation[] = [];
   let planPushed: LanePushedIds;
   let planEnding = "ended before a verdict";
-  const releasePlanHeld = (cwd: string): void => releaseUnfiledReservations(planHeld, planPushed, {
-    run: gitRunAdapter((args) => hostWorktreeGitResult(cwd, args)), lane: "plan", log,
-    reason: laneReleaseReason("plan", planEnding, planPushed),
-  });
+  const releasePlanHeld = (cwd: string): void => {
+    const run = gitRunAdapter((args) => hostWorktreeGitResult(cwd, args));
+    releaseUnfiledReservations(planHeld, planPushed, {
+      run, lane: "plan", log, filed: laneFiledId(join(config.root, "state"), run),
+      reason: laneReleaseReason("plan", planEnding, planPushed),
+    });
+  };
   // The managed clone is never wired, so a wired lane gives its ids back from its own worktree BEFORE removing it.
   const removePlanWorktree = (): void => {
     credLane.retire(idCwd, releasePlanHeld);
@@ -35925,8 +36039,8 @@ export async function planCommand(
     // bounded block up front is the only ordering that both refuses cheaply on collision and leaves
     // no id stranded — every id, used or not, is released in the `finally` below.
     // W1-T14735: a product target files its own prefix on its own origin; only core's own plan mints W1 ids.
-    const namespace: PlanLaneIdNamespace = view === undefined
-      ? planLaneIdNamespace(idCwd, { owner, repo }, () => resolveOwnerRepoAt(PUBLIC_CHECKOUT))
+    const namespace: TaskIdNamespace = view === undefined
+      ? taskIdNamespace(idCwd, { owner, repo })
       : { kind: "core" };
     if (namespace.kind === "refused") { log("plan.error", { error: namespace.reason }); say(`plan refused — ${namespace.reason}`); removePlanWorktree(); return 1; }
     // Same non-throwing runner over `worktreePath` triage's own remote reserve uses — a
@@ -35938,29 +36052,13 @@ export async function planCommand(
     let planRemoteIdBlock: RemoteReservationBlock;
     let minted: Record<string, unknown>;
     if (namespace.kind === "product") {
-      const { prefix } = namespace;
-      // The surfaces `next-task-id --prefix` reads (W1-T4388). The origin's refs fail closed: a reservation is only
-      // a ref. Open PRs degrade, as the W1 mint's do (task-id.ts), and plan.id_minted names it.
-      const degraded: string[] = [];
-      let openPrTexts: string[] = [];
-      try {
-        openPrTexts = openPrMintTexts(owner, repo);
-      } catch (err) {
-        void err; // plan.id_minted names the degraded source, as the W1 mint's row does.
-        degraded.push("open-prs");
-      }
+      // The surfaces `next-task-id --prefix` reads (W1-T4388). An unread open-PR list degrades, and plan.id_minted names it.
+      let mint!: ProductTaskIdMint;
       planRemoteIdBlock = withIdReservationLogging(log, "plan.id_reservation_failed", () => {
-        const listing = (args: string[]): string => {
-          const r = hostWorktreeGitResult(idCwd, args);
-          if (r.status !== 0) throw new TaskIdReservationError(`git ${args.join(" ")} failed: ${r.stderr.trim()}`, { outcome: "unreachable" });
-          return r.stdout;
-        };
-        const texts = [...namespace.planTexts, ...openPrTexts,
-          listing(["ls-remote", "--heads", "origin", `run-${prefix}-T*`]), listing(["ls-remote", "origin", `refs/rmd-id/${prefix}-T*`])];
-        return reserveTaskIdBlockRemote(nextPrefixedTaskIdStart(texts, prefix), PLAN_MAX_NEW_TASKS, planRemoteReserver,
-          { idFor: (n) => `${prefix}-T${n}` });
+        mint = mintProductTaskId(namespace, gitRunAdapter((args) => hostWorktreeGitResult(idCwd, args)), () => openPrMintTexts(owner, repo));
+        return reserveTaskIdBlockRemote(mint.n, PLAN_MAX_NEW_TASKS, planRemoteReserver, productIdFormat(namespace));
       });
-      minted = { prefix, mint_id: planRemoteIdBlock.taskIds[0], degraded };
+      minted = { prefix: namespace.prefix, mint_id: planRemoteIdBlock.taskIds[0], degraded: mint.degraded.map((d) => d.source) };
     } else {
       const mint = await mintNextTaskIdWithHistoryAsync({
         planPath: join(idCwd, "plan", "tasks.yaml"),
@@ -38840,6 +38938,13 @@ async function draftOnApprove(
   }
 }
 
+/** W1-T18017: whose ids an approval files. The plan destination holds the instance's own tasks, so its ids are core's. */
+function approveIdNamespace(checkout: string, destination: boolean, target: { owner: string; repo: string }): Exclude<TaskIdNamespace, { kind: "refused" }> {
+  const namespace: TaskIdNamespace = destination ? { kind: "core" } : taskIdNamespace(checkout, target);
+  if (namespace.kind === "refused") throw new Error(`rmd approve: ${namespace.reason}`);
+  return namespace;
+}
+
 export async function approveCommand(
   rest: string[],
   // W1-T3351 appended `root`/`clock`/`log` LAST, all optional: the `--note` chain needs a store
@@ -39048,7 +39153,9 @@ export async function approveCommand(
   const approveClaims: Array<{ run: (args: string[]) => { status: number; stdout: string; stderr: string }; held: HeldTaskIdReservation }> = [];
   let approvePushStarted = false;
   const releaseApproveClaims = (reason: string): void => {
-    for (const c of approveClaims.splice(0)) releaseTaskIdReservation(c.run, c.held, { reason: `rmd approve ${proposalId}: ${reason}`, lane: "approve", log });
+    for (const c of approveClaims.splice(0)) {
+      releaseTaskIdReservation(c.run, c.held, { reason: `rmd approve ${proposalId}: ${reason}`, lane: "approve", log, filed: laneFiledId(join(config.root, "state"), c.run) });
+    }
   };
   // W1-T903: shared by findPushedBranch (resume evidence) and createRatificationBranch (fresh
   // PROCEED) — both need the same clone, and only one of the two ever runs per approve call.
@@ -39111,11 +39218,19 @@ export async function approveCommand(
     // ordering `rmd triage`/`rmd plan` already use (:11831,:12159), calling the ONE shared
     // derivation rather than re-deriving ids locally here. A degraded mint source or a
     // reservation failure REFUSES (throws) before any write, so no partial union ever reaches the worktree.
+    const approveRun = filing.destination ? (args: string[]) => publicCloneRun(approvePublicClone(config, owner, repo))(args) : (args: string[]) => {
+      const r = spawnSync("git", ["-C", worktreePath, ...args], { encoding: "utf8" });
+      return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+    };
+    // W1-T18017: an approval in a product repository files the product's own prefix, as `rmd plan` does (W1-T14735).
+    let namespace: ReturnType<typeof approveIdNamespace> = { kind: "core" };
     const materialized = materializeDraftTaskIds(
       { fragmentYaml: stampDraftedPriority(payload.fragmentYaml), stampLine: payload.stampLine },
       {
         mint: () => {
           if (approveDestinationFailure) throw new Error(approveDestinationFailure);
+          namespace = approveIdNamespace(worktreePath, filing.destination, { owner, repo });
+          if (namespace.kind === "product") return mintProductTaskId(namespace, approveRun, () => openPrMintTexts(owner, repo));
           return mintIn(worktreePath, (root) => mintNextTaskIdWithHistory({
             planPath: join(root, "plan", "tasks.yaml"),
             repoRoot: root,
@@ -39124,32 +39239,29 @@ export async function approveCommand(
           }));
         },
         reserveBlock: (startId, count) => {
-          idBlock = reserveTaskIdBlock(startId, count, taskIdReservationsDir(config.root), {
+          // The local store holds W1 ids only, so a product's ids are held by its origin's refs alone.
+          idBlock = namespace.kind === "product" ? undefined : reserveTaskIdBlock(startId, count, taskIdReservationsDir(config.root), {
             info: { purpose: `rmd approve ${payload.proposalId} (${purposeLabel})` },
           });
           // Same closure-narrowing reason as the triage and plan lanes.
-          const approveReserveFrom = idBlock.ids[0];
+          const approveReserveFrom = idBlock?.ids[0] ?? startId;
           // W1-T949: AND RESERVE THE SAME BLOCK REMOTELY — this closure is the ONLY thing
           // `materializeDraftTaskIds` (lib/inbox.ts) sees; `reserveBlock` there is an INJECTED
           // callback (`DraftTaskIdMintDeps.reserveBlock`), so the remote half threads through
           // it right here without inbox.ts needing to know the local store even exists. Caught
           // and re-thrown here (rather than left to inbox.ts's own catch, which folds ANY reservation failure into a free-text `reason` string) so a genuine
           // `TaskIdReservationError` still leaves a durable, structured ledger event before `materializeDraftTaskIds` reduces it to prose.
-          const approveRun = filing.destination ? publicCloneRun(approvePublicClone(config, owner, repo)) : (args: string[]) => {
-            const r = spawnSync("git", ["-C", worktreePath, ...args], { encoding: "utf8" });
-            return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-          };
           const approveReserver = gatedRemoteRefReserver({ lane: "approve", log, filingBranch, run: approveRun });
           const remote = withIdReservationLogging(
             log,
             "approve.id_reservation_failed",
-            () => reserveTaskIdBlockRemote(approveReserveFrom, count, approveReserver),
+            () => reserveTaskIdBlockRemote(approveReserveFrom, count, approveReserver, namespace.kind === "product" ? productIdFormat(namespace) : {}),
             { proposal_id: payload.proposalId },
           );
           for (const h of remote.handles) {
             approveClaims.push({ run: approveRun, held: { taskId: h.taskId, sha: approveReserver.wonAnchor?.(h.taskId) ?? h.anchor } });
           }
-          return { ids: remote.ids };
+          return remote;
         },
       },
     );
@@ -39194,7 +39306,7 @@ export async function approveCommand(
   // W1-T5348: the committed shards and the title are preflighted before the push. The body is authored later by
   // buildPlanPrBody, which already refuses a proof that does not discriminate, so it is not re-checked here.
   const preflightApprovePush = (path: string, branch: string, id: string): void =>
-    refuseRedPlanPr(planPrPreflight({ cwd: path, title: approvePrTitle(id), body: "", ...(filing.destination ? { codeRoot: repoRoot } : {}) }, { log }),
+    refuseRedPlanPr(approvePlanPrPreflight({ cwd: path, title: approvePrTitle(id), body: "", ...(filing.destination ? { codeRoot: repoRoot } : {}) }, { log }),
       { lane: "approve", branch, log });
   const branchFiledTaskIds = (path: string): string[] =>
     execFileSync("git", ["-C", path, "diff", "origin/main...HEAD", "--", "plan/tasks.yaml", "plan/tasks.d"], { encoding: "utf8" })
@@ -39726,8 +39838,9 @@ async function approveBatchCommand(
   const releaseBatchUnfiled = (ending: string): void => {
     if (batchHeld.length === 0 || repoDir === undefined) return;
     const cloneDir = filing.destination ? approvePublicClone(config, owner, repo) : repoDir;
+    const run = gitRunAdapter((args) => hostWorktreeGitResult(cloneDir, args));
     releaseUnfiledReservations(batchHeld, batchPushed, {
-      run: gitRunAdapter((args) => hostWorktreeGitResult(cloneDir, args)), lane: "approve-batch", log,
+      run, lane: "approve-batch", log, filed: laneFiledId(join(config.root, "state"), run),
       reason: laneReleaseReason(`rmd approve batch ${runId}`, ending, batchPushed),
     });
   };
@@ -39763,15 +39876,23 @@ async function approveBatchCommand(
       const batchIdRoot = filing.destination ? approvePublicClone(config, owner, repo) : batchWorktree;
       const batchMintIn = <T>(mint: (root: string) => T): T =>
         filing.destination ? mintFromPublicMain(config, owner, repo, runId, log, mint) : mint(batchWorktree);
+      const batchRun = filing.destination ? publicCloneRun(batchIdRoot) : (args: string[]) => {
+        const r = spawnSync("git", ["-C", batchWorktree, ...args], { encoding: "utf8" });
+        return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+      };
       const filed = fileRatificationBatch(
         batchWorktree,
         payloads,
         (payload) => {
+          let namespace: ReturnType<typeof approveIdNamespace> = { kind: "core" };
           const materialized = materializeDraftTaskIds(
             { fragmentYaml: stampDraftedPriority(payload.fragmentYaml), stampLine: payload.stampLine },
             {
               mint: () => {
                 if (batchDestinationFailure) throw new Error(batchDestinationFailure);
+                // Read again for each member, so a product's plan texts hold the ids the members before it filed.
+                namespace = approveIdNamespace(batchWorktree, filing.destination, { owner, repo });
+                if (namespace.kind === "product") return mintProductTaskId(namespace, batchRun, () => openPrMintTexts(owner, repo));
                 return batchMintIn((root) => mintNextTaskIdWithHistory({
                   planPath: join(root, "plan", "tasks.yaml"),
                   repoRoot: root,
@@ -39780,26 +39901,20 @@ async function approveBatchCommand(
                 }));
               },
               reserveBlock: (startId, count) => {
-                const block = reserveTaskIdBlock(startId, count, taskIdReservationsDir(config.root), {
+                const block = namespace.kind === "product" ? undefined : reserveTaskIdBlock(startId, count, taskIdReservationsDir(config.root), {
                   info: { purpose: `rmd approve ${payload.proposalId} (batch run ${runId})` },
                 });
-                idBlocks.push(block);
-                const reserveFrom = block.ids[0];
-                const batchReserver = gatedRemoteRefReserver({
-                  lane: "approve-batch", log,
-                  run: filing.destination ? publicCloneRun(batchIdRoot) : (args) => {
-                    const r = spawnSync("git", ["-C", batchWorktree, ...args], { encoding: "utf8" });
-                    return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-                  },
-                });
+                if (block) idBlocks.push(block);
+                const reserveFrom = block?.ids[0] ?? startId;
+                const batchReserver = gatedRemoteRefReserver({ lane: "approve-batch", log, run: batchRun });
                 const remote = withIdReservationLogging(
                   log,
                   "approve.id_reservation_failed",
-                  () => reserveTaskIdBlockRemote(reserveFrom, count, batchReserver),
+                  () => reserveTaskIdBlockRemote(reserveFrom, count, batchReserver, namespace.kind === "product" ? productIdFormat(namespace) : {}),
                   { proposal_id: payload.proposalId },
                 );
                 batchHeld.push(...heldFromBlock(remote, batchReserver));
-                return { ids: remote.ids };
+                return remote;
               },
             },
           );
@@ -42555,8 +42670,10 @@ export function progressWatchdogCommand(
     : undefined;
   if (rest.includes("--json")) {
     // W1-T14920: each rotation's drain rows are parsed once and remembered beside the ledger.
-    const text = readProgressWatchdogDrainRows(stateDir).map(row => JSON.stringify(row)).join("\n");
-    const drainWait = deriveDrainWait(readImplementDurationsMs(text), readDrainWaitLanes(stateDir, text, () => nowMs));
+    const drainRows = readProgressWatchdogDrainRows(stateDir);
+    const text = drainRows.map(row => JSON.stringify(row)).join("\n");
+    const drainWait = deriveDrainWait(readImplementDurationsMs(text), readDrainWaitLanes(stateDir, text, () => nowMs),
+      undefined, readFixRoundDurationsMs(drainRows));
     console.log(JSON.stringify({ stateDir, rowsRead: read.rows.length, ...verdict, bundle,
       drainWaitS: drainWait.waitS, drainWaitSource: drainWait.source }));
   }
@@ -44001,6 +44118,8 @@ function logCliInvocation(cmd: string | undefined, argv: string[], stateRootOver
     // verb (`rmd merge --help`) is not read as a hand intervention by the deriver.
     const recognised = COMMANDS.some((c) => c.name === cmd);
     const runId = `CLI-${Date.now()}`;
+    // W1-T17899: a hand-run review or release names its pull request or task, the only two argument shapes ever recorded.
+    const target = cliInvocationTarget(cmd, argv, () => resolveOwnerRepo().repo);
     appendLedger(ledgerPathFor(config), {
       run_id: runId,
       task_id: "CLI",
@@ -44008,6 +44127,7 @@ function logCliInvocation(cmd: string | undefined, argv: string[], stateRootOver
       verb: cmd ?? "(none)",
       recognised,
       argv_shape: argv.map((a) => (a.startsWith("-") ? a : "<arg>")),
+      ...(target === undefined ? {} : { target }),
     });
     outcome = { ledgerPath, runId, verb: cmd ?? "(none)", recognised, dispatched: false };
     pendingCliOutcome = outcome;

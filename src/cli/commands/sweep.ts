@@ -30,11 +30,13 @@ import { configureEscalationTriage, ghIssueGateway, tryEscalate } from "../../li
 import { createSweepStageWatch, escalateOwnerMergeWait, escalatePostReviewStall, SWEEP_STAGE_STREAK_SLICE, type SweepStageOutcome } from "../../lib/escalation-catalogue.js";
 import { ghPrDiffAsync } from "../../lib/pr-diff.js";
 import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
-import { opsFixTaskContextDigest } from "../../lib/task-lookup.js";
+import { findTaskInCatalogs, opsFixTaskContextDigest } from "../../lib/task-lookup.js";
+import { verdictToCarryOver, type CurrentReviewContract } from "../../lib/review-evidence-record.js";
 import { usesUntaskedReviewMetadata } from "../../lib/untasked-review.js";
 import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
-import { applyMergeProbeEvidence, defaultMergeProbeGit, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
+import { applyMergeProbeEvidence, defaultMergeProbeGit, mergedHeadTypechecks, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
+import { registerMergedTreeTypecheck } from "../../lib/merged-head-check.js";
 import { completeCutBaseFiles } from "../../lib/local-base-delta.js";
 import type { PlanFilingDiffAtHead } from "../../lib/body-repair.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
@@ -45,13 +47,16 @@ import type { FullPassServe } from "../../lib/read-plane.js";
 import { createLightPassOpenPrList, headReadOrStandDown, LIGHT_PASS_VIEWS_DEADLINE_MS, LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS, mergeAtListHead, withoutMergedPrs } from "../../lib/light-pass-open-pr-list.js";
 import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSequence, buildCreditCandidates, buildOpenPrViewsAsync, buildStaleGateWorkflowsByPr, createOpenPrStageReuse, fetchCiFailuresAsync, openPrListReadStart, type TickReadFacts } from "../../lib/tick-read-worker.js";
 import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
-import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
+import { execWhitelistedProofAsync, missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict, reviewContractDigest, reviewTaskNarrative } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
-import { failureRecordingPoster, refreshHeadAtEligibility, reviewedHeadArmContext, reviewerCodeFreshnessAtHarness, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, withdrawArmIfVerdictRefusesAsync, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
+import { claimProofRecheck, failureRecordingPoster, opsScopeAtPrMergeBase, refreshHeadAtEligibility, reviewedHeadArmContext, reviewerCodeFreshnessAtHarness, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, withdrawArmIfVerdictRefusesAsync, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
 import { liveReviewPairHook } from "../../lib/review-trial-pairs.js";
+
+// Every rmd process loads this module through run-task.ts, so the arm's merged head check always has its type check.
+registerMergedTreeTypecheck(mergedHeadTypechecks);
 
 type HostFn = (...args: any[]) => any;
 
@@ -165,9 +170,13 @@ export interface SweepCommandHost {
   };
 }
 
-/** W1-T14628: a sweep fix round's deps with the writer of the PR's one fix-round comment, unless the caller handed its own. */
-export function sweepFixRungDeps<D extends { upsertFixRoundComment?: FixRoundCommentWriter }>(deps: D) {
-  return { ...deps, upsertFixRoundComment: deps.upsertFixRoundComment ?? upsertFixRoundComment };
+/** W1-T14628: a sweep fix round's deps with the writer of the PR's one fix-round comment, unless the caller handed its own.
+ *  W1-T18018: with `round`, also the reviewer's own read of the scope at a head's merge base. */
+export function sweepFixRungDeps<D extends { upsertFixRoundComment?: FixRoundCommentWriter }>(deps: D,
+  round?: { taskId: string; worktreePath: string; config?: { root: string } }) {
+  return { ...deps, upsertFixRoundComment: deps.upsertFixRoundComment ?? upsertFixRoundComment,
+    ...(round === undefined ? {} : {
+      readScopeAtMergeBase: (headSha: string) => opsScopeAtPrMergeBase(round.taskId, headSha, round.worktreePath, round.config?.root, undefined) }) };
 }
 
 async function readSweepPlanFilingDiff(headSha: string, checkout: string): Promise<PlanFilingDiffAtHead> {
@@ -381,6 +390,15 @@ export function buildSweepEffects(
     (deps.buildBaseProofDirImpl as typeof buildBaseProofDir | undefined) ?? buildBaseProofDir;
   const reviewReuseExecProof = deps.reviewReuseExecProofImpl as ProofExecutor | undefined;
   const removeReviewWorktree = deps.reviewWorktreeRemoveImpl ?? deps.worktreeRemoveImpl ?? worktreeRemoveAsync;
+  // W1-T17984: the contract as the sweep's own carry-over decision digests it, from whichever catalog holds the task.
+  const currentReviewContract = async (taskId: string | undefined): Promise<CurrentReviewContract | undefined> => {
+    if (taskId === undefined) return undefined;
+    const found = await findTaskInCatalogs(taskId, { stateDir: join(deps.config.root, "state"), byId: deps.plan.byId });
+    const narrative = found.outcome === "found" ? reviewTaskNarrative(found.task) : undefined;
+    if (found.outcome !== "found" || narrative === undefined) return undefined;
+    const { id, acceptance = [], files, risk, budget_usd } = found.task;
+    return { criteria: acceptance, digest: reviewContractDigest({ taskId: id, acceptance, declaredFiles: files, risk, budgetUsd: budget_usd, ...narrative }) };
+  };
   const reviewReuseRunner: NonNullable<BuildSweepEffectsDeps["reviewReuseRunner"]> = async (pr, mode, reviewAttemptId, onPhase): Promise<number> => {
     const reuseRunId = reviewAttemptId === undefined ? deps.runId : `review-PR${pr.prNumber}-${systemClock.now()}`;
     // W1-T16861: a carry-over admitted outside the review admission bound starts no full review. It posts nothing, and a
@@ -505,8 +523,8 @@ export function buildSweepEffects(
       const reuseInputs = pr as OpenPrView & Partial<ReviewReuseInputs>;
       // W1-T11340: the PR's own created_at bounds the archive scan behind a live miss.
       const priorRow = await priorPostedReviewRow(deps.ledgerPath, pr.taskId, pr.prUrl, { prCreatedAt: pr.createdAt });
-      const prior = priorRow?.decision_verdict as ReviewVerdict | undefined;
-      const missing = missingReviewReuseFact(prior, reuseInputs);
+      const { verdict: prior, refusal } = await verdictToCarryOver(priorRow, () => currentReviewContract(pr.taskId));
+      const missing = refusal ?? missingReviewReuseFact(prior, reuseInputs);
       if (!prior || missing !== undefined) return fallbackToFullReview(missing ?? "no-prior-verdict");
       // W1-T14235: a proof-only re-judgement carries the prior semantic judgement, so it needs one that ran.
       const discriminateHold = semanticJudgementRefusal({ planOnly: prior.planOnly, reviewerOutcome: priorRow?.reviewer_outcome });
@@ -514,6 +532,12 @@ export function buildSweepEffects(
       const judgedCode = await judgeReviewerCode(priorRow?.reviewer_code_sha);
       const priorCode = keptPassReviewerCode(prior.state, judgedCode);
       if (priorCode.status !== "fresh") return fallbackToFullReview(`prior-reviewer-code-${priorCode.status}`);
+
+      // W1-T17997 (INVARIANT one-live-review-owner): the re-check shows on GitHub for as long as it runs, so no second review
+      // starts beside it, and it starts none beside another reviewer's.
+      const claim = await claimProofRecheck({ owner: deps.owner, repo: deps.repo, prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha,
+        taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber), runId: reuseRunId, ledgerPath: deps.ledgerPath, reviewInputDigest: pr.reviewInputDigest });
+      if (claim.standDown !== undefined) return 2;
 
       let worktreePath: string | undefined;
       let baseProof: BaseProofDir | undefined;
@@ -528,6 +552,7 @@ export function buildSweepEffects(
         } else {
           worktreePath = materialized.worktreePath;
           const criteria = prior.criteria.map((criterion) => ({ proof: criterion.proof }));
+          claim.beat("merge-base");
           baseProof = buildBaseProofReuse(criteria, worktreePath);
           if (baseProof.baseCheckoutDir === undefined) {
             fallbackReason =
@@ -539,6 +564,7 @@ export function buildSweepEffects(
             const diff = await ghPrDiffAsync(pr.prUrl);
             const discriminated = await discriminateReviewReuseAsync({
               prior,
+              target: { owner: deps.owner, repo: deps.repo },
               diff,
               report: pr.body ?? "",
               headCheckoutDir: worktreePath,
@@ -547,7 +573,10 @@ export function buildSweepEffects(
               baseIsCheckout: baseProof.baseIsCheckout,
               addedTestFiles: baseProof.addedTestFiles,
               taskDeclaredFiles: pr.taskId === undefined ? undefined : deps.plan.byId.get(pr.taskId)?.files,
-              execProof: reviewReuseExecProof,
+              asyncExecProof: async (proof, cwd) => {
+                claim.beat("proof");
+                return reviewReuseExecProof === undefined ? execWhitelistedProofAsync(proof, cwd) : reviewReuseExecProof(proof, cwd);
+              },
             });
             if (!discriminated.ok) {
               fallbackReason = discriminated.reason;
@@ -650,7 +679,12 @@ export function buildSweepEffects(
           }
         }
       }
-      if (fallbackReason !== undefined) return fallbackToFullReview(fallbackReason);
+      if (fallbackReason !== undefined) {
+        // The full review claims this head under its own run, so this run ends its claim first. A verdict or a hold that was
+        // posted has already replaced the claim.
+        await claim.release(fallbackReason);
+        return fallbackToFullReview(fallbackReason);
+      }
       if (published !== undefined) await armKeptPass(published);
       return exitCode ?? 1;
     }
@@ -661,7 +695,9 @@ export function buildSweepEffects(
       return fallbackToFullReview("unknown review reuse mode");
     }
     const reusedRow = await priorPostedReviewRow(deps.ledgerPath, pr.taskId, pr.prUrl, { prCreatedAt: pr.createdAt });
-    let verdict = reusedRow?.decision_verdict as ReviewVerdict | undefined;
+    const carried = await verdictToCarryOver(reusedRow, () => currentReviewContract(pr.taskId));
+    if (carried.refusal !== undefined) return fallbackToFullReview(carried.refusal);
+    let verdict = carried.verdict;
     if (!verdict || (verdict.state !== "success" && verdict.state !== "failure")) {
       deps.log("sweep.review_reuse_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha });
       return runFullReviewFallback();
@@ -788,7 +824,7 @@ export function buildSweepEffects(
         taskContractAdvanceAtHead(reviewRepoDir, pr) }),
     createFixRungWorktreeImpl: createFixRungWorktreeWithToolchain,
     captureWorktreeSnapshotImpl: captureWorktreeSnapshotViaGit,
-    runFixRungImpl: (opts) => runFixRung({ ...opts, deps: sweepFixRungDeps({ ...opts.deps, writeFixCensusSnapshot: writeFixCensusSnapshotAsync }) }),
+    runFixRungImpl: (opts) => runFixRung({ ...opts, deps: sweepFixRungDeps({ ...opts.deps, writeFixCensusSnapshot: writeFixCensusSnapshotAsync }, opts) }),
     runPlanScopedFixRoundImpl: runPlanScopedFixRound,
     lintPlanForReviewImpl: (headCheckoutDir: string) => lintPlanForReview(headCheckoutDir, undefined, undefined, { log: deps.log }),
     materializePlanRoundWorktreeImpl: materializePlanRoundWorktree,
@@ -1214,6 +1250,8 @@ export function buildSweepHook(
   let draftRunning: Promise<void> | undefined;
   const draftStartPath = join(config.root, "state", INBOX_DRAFT_BATCH_START_FILE);
   let draftStartedAtMs = readInboxDraftBatchStartMs(draftStartPath, systemClock.now());
+  // W1-T18194: when a waiting restart first held back the batch now due; unset while none is held.
+  let draftHeldSinceMs: number | undefined;
   const planFilingFileCache = createPlanFilingFileCache();
   const reportPlanFilingClassification = createPlanFilingClassificationTelemetry(log);
   // W1-T4476 design (i): loaded ONCE, at daemon-start construction time — the same lifetime as
@@ -1501,6 +1539,19 @@ export function buildSweepHook(
         log("inbox.draft_batch.skipped", { reason: "a restart is decided, so the next daemon starts this batch" });
         return;
       }
+      // W1-T18194: a batch in flight makes every handover unsafe, so a new one holds a due restart for its whole length.
+      // On 2026-12-23, 101 of 207 deferrals named one. A restart that cannot happen holds the batch for one gap at most.
+      if (!draftRunning && gapPassed) {
+        if (continueReviewAdmissions.restartWaiting?.() !== true) draftHeldSinceMs = undefined;
+        else {
+          draftHeldSinceMs ??= passEndMs;
+          const heldMs = passEndMs - draftHeldSinceMs;
+          if (heldMs < INBOX_DRAFT_BATCH_MIN_GAP_MS) {
+            log("inbox.draft_batch.skipped", { reason: "a due restart is waiting, and a draft batch would hold it longer", held_ms: heldMs });
+            return;
+          }
+        }
+      }
       // 2026-12-03: a pass inside the gap is the pace working, so it writes nothing. A batch still running past the gap
       // holds every later pass off with no row of its own, so that wait is written, with how long the batch has run.
       if (draftRunning && gapPassed) {
@@ -1511,6 +1562,7 @@ export function buildSweepHook(
       }
       if (!draftRunning && gapPassed) {
         draftStartedAtMs = passEndMs;
+        draftHeldSinceMs = undefined;
         try {
           writeAtomic(draftStartPath, JSON.stringify({ startedAtMs: passEndMs }) + "\n");
         } catch {

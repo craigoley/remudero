@@ -6,6 +6,7 @@ import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, ghExec, ghJson, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { ensureHeldTokenFresh, HELD_TOKEN_READ_MARGIN_MS, refreshInstallationToken, type RefreshOptions } from "./github-app.js";
 import { createHash } from "node:crypto";
+import { headClearsTheater, type AddedTestLine, type HeadFileReader } from "./test-theater-head.js";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
@@ -50,7 +51,7 @@ import { formatTail, redactProofOutput } from "./proofExecutor.js";
 import { playwrightCacheRoot } from "./worker-home.js";
 import { makeTempDir, removeOwnedTree } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
-import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, readHostLoad, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type TestSlotLease } from "./test-slot.js";
+import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, proofCpuLine, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type ProofCpuAdmissionPorts, type ProofCpuLine, type TestSlotLease } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
@@ -775,6 +776,8 @@ export interface CriterionVerdict {
   load?: ProofLoadRecord;
   /** W1-T15100: bwrap's own stderr, exit code, signal and bind-source state when `proof_exec` is `sandbox_start_failed`. */
   sandboxStartFailure?: SandboxStartFailure;
+  /** W1-T18020: how long the proof waited for a test slot it never got. It did not run, so its `load` judges nothing. */
+  slotWaitMs?: number;
   cause?: "promise-harvest-incomplete";
   /** The reviewer sandbox's own output for an `executed_fail` proof ({@link proofFailureExcerpt}): command, exit
    *  status and output tail. #10555's fix rounds saw only `reason` and could not reproduce a reviewer-only red. */
@@ -1210,12 +1213,14 @@ function isFixtureDataPath(path: string): boolean {
 
 /** Detect test theater: added test code that asserts nothing, or asserts a tautology. Scans only ADDED lines inside
  *  test files, EXCLUDING fixture data ({@link isFixtureDataPath}). False when the diff touches no test file, or when
- *  a real assertion is added. */
-export function detectTestTheater(diff: string): boolean {
+ *  a real assertion is added. W1-T18272: with `readHead`, a diff that reads as theater gets a second look in the PR's
+ *  own files ({@link headClearsTheater}); it can only clear that answer, never raise it. */
+export function detectTestTheater(diff: string, readHead?: HeadFileReader): boolean {
   let inTestFile = false;
   let file = "";
-  const addedTestLines: string[] = [];
-  const addedDeclarations: { file: string; key: string | undefined }[] = [];
+  let headLine: number | undefined;
+  const addedTestLines: AddedTestLine[] = [];
+  const addedDeclarations: (AddedTestLine & { key: string | undefined })[] = [];
   const removedDeclarations = new Set<string>();
   for (const line of diff.split("\n")) {
     // File headers (`+++ b/path`) precede their `+`-prefixed body lines.
@@ -1229,14 +1234,23 @@ export function detectTestTheater(diff: string): boolean {
       const m = line.match(/\sb\/(\S+)\s*$/);
       file = m ? m[1] : "";
       inTestFile = m ? isTestPath(m[1]) && !isFixtureDataPath(m[1]) : false;
+      headLine = undefined;
+      continue;
+    }
+    if (line.startsWith("@@")) {
+      const start = /^@@ -\S+ \+(\d+)/.exec(line)?.[1];
+      headLine = start === undefined ? undefined : Number(start);
       continue;
     }
     if (line.startsWith("+++") || line.startsWith("---")) continue;
     if (!inTestFile) continue;
     const body = line.slice(1);
+    const at = headLine;
+    if (headLine !== undefined && (line === "" || /^[ +]/.test(line))) headLine++;
     if (line.startsWith("+")) {
-      addedTestLines.push(body);
-      if (TEST_DECLARATION_RE.test(body)) addedDeclarations.push({ file, key: testDeclarationKey(body) });
+      const added = { file, line: at, text: body };
+      addedTestLines.push(added);
+      if (TEST_DECLARATION_RE.test(body)) addedDeclarations.push({ ...added, key: testDeclarationKey(body) });
     } else if (line.startsWith("-") && TEST_DECLARATION_RE.test(body)) {
       const key = testDeclarationKey(body);
       if (key !== undefined) removedDeclarations.add(`${file}\0${key}`);
@@ -1246,7 +1260,10 @@ export function detectTestTheater(diff: string): boolean {
   // THE PLANTED-TAUTOLOGY ARM IS UNCONDITIONAL AND STAYS ABOVE THE GUARD BELOW. `assert(true)` is a deliberate act,
   // not an absence, so it is refused whether or not the diff declares a test case — smuggling one into an EXISTING
   // case is precisely the shape that would walk through that guard.
-  if (addedTestLines.some((l) => NOOP_ASSERTION_RE.test(l))) return true;
+  const tautologies = addedTestLines.filter(({ text }) => NOOP_ASSERTION_RE.test(text));
+  const newCases = addedDeclarations.filter(({ file: path, key }) => key === undefined || !removedDeclarations.has(`${path}\0${key}`));
+  const stands = (): boolean => readHead === undefined || !headClearsTheater({ tautologies, newCases }, NOOP_ASSERTION_RE, readHead);
+  if (tautologies.length > 0) return stands();
   // A DIFF THAT DECLARES NO NEW TEST CASE HAS ADDED NO TEST TO JUDGE. A unified diff renders a MODIFICATION as a
   // `-`/`+` pair and the loop above reads only the `+` half, so an in-place rewrite was indistinguishable from new
   // code and, carrying no assertion, was refused as theater (#3922: 52 added test lines, zero declarations,
@@ -1260,10 +1277,21 @@ export function detectTestTheater(diff: string): boolean {
   // declaration with no literal title cannot be paired and still counts as new. STATED COST: deleting a case and
   // adding an assertion-free one under the same callee and title in the same file reads as a rewrite; the
   // operator accepted that (2026-11-22).
-  const declaresNewCase = addedDeclarations.some(({ file: path, key }) => key === undefined || !removedDeclarations.has(`${path}\0${key}`));
-  if (!declaresNewCase) return false;
-  const hasRealAssertion = addedTestLines.some((l) => ASSERTION_RE.test(l));
-  return !hasRealAssertion;
+  if (newCases.length === 0) return false;
+  const hasRealAssertion = addedTestLines.some(({ text }) => ASSERTION_RE.test(text));
+  return !hasRealAssertion && stands();
+}
+
+/** Reads the PR head's files from its checkout for {@link detectTestTheater}; undefined without a checkout. */
+export function headFileReader(headCheckoutDir: string | undefined): HeadFileReader | undefined {
+  if (headCheckoutDir === undefined) return undefined;
+  return (path) => {
+    try {
+      return readFileSync(join(headCheckoutDir, path), "utf8");
+    } catch {
+      return undefined; // deliberate: an unreadable head file leaves the answer the diff gave
+    }
+  };
 }
 
 // ── Whitelisted proof execution (W1-T65, ratifies P15; grammar widened W1-T72) ──
@@ -3016,7 +3044,7 @@ async function startCheckAsync(child: PreparedProofChild, cwd: string, signal?: 
   }
 }
 
-const VITEST_PROOF_SLOT_LABEL = "review-vitest-proof";
+const VITEST_PROOF_SLOT_LABEL = REVIEW_PROOF_SLOT_LABEL;
 
 function isVitestProofCommand(command: string, args: readonly string[]): boolean {
   return (command === "node" || command === process.execPath) && args[1] === "run" &&
@@ -3127,29 +3155,39 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
   try {
     appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), { run_id: "review-proof-cpu", task_id: "SWEEP", step, ...fields });
   } catch (error) {
-    console.error(`review: a proof CPU admission wait was not recorded: ${installFailure(error)}`);
+    console.error(`review: a proof admission wait was not recorded: ${installFailure(error)}`);
   }
 }
 
-/** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). */
-export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): AsyncProofSpawner {
+/** W1-T18016: a review waiting for a test slot says so when the wait starts, not only when it ends: the first
+ *  `test_slot.waiting` row of a wait names its holders, so it goes to the ledger too, with the checkout under review. */
+function logProofSlotWait(line: string, checkout: string): void {
+  process.stderr.write(`${line}\n`);
+  let row: Record<string, unknown>;
+  try { row = JSON.parse(line) as Record<string, unknown>; }
+  catch { return; /* Reason: a line that is not a JSON row was printed above and names no wait to record. */ }
+  const { step, ...fields } = row;
+  if (step === "test_slot.waiting") recordProofCpuWait(step, { ...fields, checkout, pr_url: reviewLanePr.getStore()?.prUrl ?? null });
+}
+
+/** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). A proof that needs
+ *  a test slot too takes both at once through `cpuLine` (W1-T18129), so it holds neither while it waits for the other. */
+export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<ProofCpuAdmission>, cpuLine?: () => ProofCpuLine): AsyncProofSpawner {
   return async (command, args, cwd, timeoutMs, timedChild, signal) => {
     signal?.throwIfAborted();
     const vitest = isVitestProofCommand(command, args);
     if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
     // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
     const waitBoundMs = vitest ? reviewSlotWaitBoundMs(timeoutMs) : undefined;
-    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs }) : undefined;
+    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, proofCpu: cpuLine?.(), signal, log: line => logProofSlotWait(line, cwd) }) : undefined;
+    let admission = slot?.proofCpu;
     try {
       signal?.throwIfAborted();
       if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
-      const admission = await admit();
-      try {
-        return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot, timedChild, signal);
-      } finally {
-        admission.release();
-      }
+      admission ??= await admit(signal);
+      return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot, timedChild, signal);
     } finally {
+      admission?.release();
       slot?.release();
     }
   };
@@ -3174,8 +3212,14 @@ async function spawnPreparedProofAsync(command: string, args: readonly string[],
   }
 }
 
-export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith(() =>
-  acquireProofCpuAdmission({ log: recordProofCpuWait }));
+/** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. */
+function reviewProofCpuPorts(): ProofCpuAdmissionPorts {
+  const prUrl = reviewLanePr.getStore()?.prUrl;
+  return { turnAtMs: reviewLanePr.admittedAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl ?? null }) };
+}
+
+export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith(
+  signal => acquireProofCpuAdmission({ ...reviewProofCpuPorts(), signal }), () => proofCpuLine(reviewProofCpuPorts()));
 
 /** W1-T4587: checkouts the reviewer itself created for proof execution (the PR head and base
  *  worktrees). {@link ensureDeps} may replace a partial node_modules only in one of these. */
@@ -5448,6 +5492,7 @@ export function judgeCriterion(
   let proofLoad: ProofLoadRecord | undefined;
   // W1-T15100: what a failed sandbox start check left behind, recorded on the verdict.
   let startFailure: SandboxStartFailure | undefined;
+  let slotWaitMs: number | undefined;
   // W1-T9860: a cited test path absent at the head is resolved by its unique basename, and the verdict says so.
   let resolutionNote: string | undefined;
   if (execCtx) {
@@ -5690,6 +5735,7 @@ export function judgeCriterion(
             // W1-T16175: nothing ran, so the keyword floor must not grade it, and it records no start load.
             inconclusiveUnderLoad(`did not start (${e.message})`);
             proofLoad = whitelisted.executionLoad && { start: {}, end: whitelisted.executionLoad.end };
+            slotWaitMs = e.waitMs;
           } else if (e instanceof ProofCwdMissingError) {
             // W1-T7822: the checkout was deleted under the proof; the sandbox is not the problem.
             proofExec = "not_executable";
@@ -5852,6 +5898,7 @@ export function judgeCriterion(
   return {
     ...base, met, reason, proof_exec: proofExec, proof_skip: proofSkip, ...(loadError ? { loadError } : {}),
     ...(proofLoad !== undefined ? { load: proofLoad } : {}),
+    ...(slotWaitMs !== undefined ? { slotWaitMs } : {}),
     ...(startFailure !== undefined ? { sandboxStartFailure: startFailure } : {}),
     ...(clauseChars !== undefined ? { clauseChars } : {}),
     ...(reviewerUnmet ? { reviewerUnmet: true as const } : {}),
@@ -7629,7 +7676,7 @@ export function judgeReview(
       reason: `invented-input: ${path} adds data the task names as fetched, and its own header or notice marks it as a stand-in. ` +
         `Commit the fetched data, or stop and report the command that fetches it.` });
   }
-  const testTheater = detectTestTheater(evidence.diff);
+  const testTheater = detectTestTheater(evidence.diff, headFileReader(evidence.headCheckoutDir));
 
   // W1-T58 (Standing rule 15 — RATIFIES P3): see {@link ReviewVerdict.criteriaTampered}'s doc. `!planOnly` is the
   // exemption — a genuine Architect plan-only correction is never this function's business to fail.
@@ -11489,6 +11536,8 @@ export interface RubricPrMeta {
 export interface RubricInput extends RubricPrMeta {
   diff: string;
   report?: string;
+  /** The PR head's checkout, so the test-theater item reads what the binding floor read. */
+  headCheckoutDir?: string;
 }
 
 /** The rolled-up rubric verdict — all items plus the guard. */
@@ -12213,8 +12262,8 @@ export function checkCallersAudited(diff: string): RubricItemResult {
 // ── Item 3: TEST THEATER ───────────────────────────────────────────────────
 
 /** TEST THEATER as a rubric item — wraps {@link detectTestTheater}. */
-export function checkTestTheater(diff: string): RubricItemResult {
-  const theater = detectTestTheater(diff);
+export function checkTestTheater(diff: string, readHead?: HeadFileReader): RubricItemResult {
+  const theater = detectTestTheater(diff, readHead);
   return {
     key: "test-theater",
     pass: !theater,
@@ -12324,6 +12373,9 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   "^scripts/diff-class\\.mjs$",
   // W1-T5892: pins the absolute coverage floor a narrowed PR's ratchet reads, and decides whether any shard may narrow.
   "^scripts/coverage-floor\\.mjs$",
+  // W1-T17961: decides which pull request heads run a short selection, and the selector picks the tests that run then.
+  "^scripts/refresh-short-run\\.mjs$",
+  "^scripts/select-affected-suites\\.mjs$",
   "^scripts/ci-shard-admission\\.mjs$",
   // 2026-10-10: the flake screen fails ci-shard 1 when a test file the PR adds fails one rerun.
   "^scripts/flake-screen\\.mjs$",
@@ -12375,10 +12427,6 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
     "W1-T6064's Dependabot sync: it rewrites .nvmrc to the Node version a /deploy image bump already chose and " +
     "pushes that onto the bump's own branch. It grades nothing and gates nothing; the exact-pin rule it satisfies is " +
     "measured by the tests that read .nvmrc against deploy/Dockerfile, and those stay the instrument.",
-  "scripts/select-affected-suites.mjs":
-    "W1-T4404's affected-suite selector in SHADOW: it prints what it WOULD run and exits 0 whatever it finds, after the " +
-    "full suite has run, so no edit to it can change what a CI gate measures. Promote it to INSTRUMENT_SURFACE when " +
-    "W1-T4406 lets a selection skip suites.",
   "plan/tasks.yaml": "plan/task DATA, not gate logic",
   "scripts/build-read-map.mjs": "Builds optional nightly suite-read evidence. No nightly coverage or test verdict reads its output.",
   "package-lock.json": "a dependency lockfile, not gate logic",
@@ -14006,7 +14054,7 @@ export function judgeRubric(input: RubricInput): RubricResult {
   const items: RubricItemResult[] = [
     checkOneConcern(input.diff),
     checkCallersAudited(input.diff),
-    checkTestTheater(input.diff),
+    checkTestTheater(input.diff, headFileReader(input.headCheckoutDir)),
     checkRefactorHonesty(input.diff, input.report),
     checkDocsAwareness(input.diff, input.report),
     checkTroubleshootingCoverage(input.diff, input.report),
@@ -16554,6 +16602,11 @@ export interface PostReviewPendingOpts {
    * command; the read is the one this function already makes, so it costs no GitHub call.
    */
   standDownOnMovedHead?: boolean;
+  /**
+   * W1-T17997: a pass another reviewer posted since `sinceMs`, when this review began (0: W1-T18278, chosen while none was there), stays. `trusted` settles its author,
+   * head and input; anything else is replaced as before. It is asked only for a success that is newer than this review.
+   */
+  keepPassPosted?: { sinceMs: number; trusted: () => Promise<boolean> };
   /** Combined commit-status reader; the default observes claims from every host. */
   fetchStatus?: GhApiFetcher;
   /** Injected raw poster (tests) — forwarded to {@link postReviewStatusGuarded} unchanged. */
@@ -16584,6 +16637,8 @@ export interface PostReviewPendingResult {
   outbox?: "posted" | "held";
   /** W1-T15389: the live head the lifecycle read found, when `standDownOnMovedHead` refused a moved head. */
   headMoved?: string;
+  /** W1-T17997: a trusted pass for this exact input was posted after this review began, so nothing was posted. */
+  passKept?: true;
   /** W1-T14872: the run whose live claim made this post a no-op; the caller's own run when it already holds the claim. */
   heldByRun?: string;
 }
@@ -16645,6 +16700,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     const settledRuns = new Set<unknown>();
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i]!;
+      // W1-T18106: a capped hold ends its run's review too. Its row names no PR, so the run id binds it to the claim below.
+      if (line.step === "review.capped_pass_held" && line.head_sha === opts.sha && line.task_id === opts.taskId) settledRuns.add(line.run_id);
       if (line.pr_url !== opts.prUrl || line.head_sha !== opts.sha) continue;
       // The other settling rows (review.stood_down, review.post_refused, ...) are written without a digest or task id;
       // where a row carries one, it must name this input.
@@ -16681,6 +16738,22 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     beatRelease = beat === undefined || beat.state === "fresh" ? undefined : beat;
     return beat === undefined ? ttlHolds : beat.state === "fresh" && !ownerProvenDead;
   };
+  // One read of the head's statuses serves both questions below; a read that failed is made again by the second.
+  let combinedStatus: { statuses?: Array<{ context?: string; state?: string; description?: string; created_at?: string }> } | null | undefined;
+  const readCombinedStatus = (): NonNullable<typeof combinedStatus> | null =>
+    combinedStatus ??= (opts.fetchStatus ?? ghJson)(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as NonNullable<typeof combinedStatus>;
+  /** W1-T18025: the run the live status says has ended. An unread status is no proof of an end, so the claim then holds and says so. */
+  let liveStatusUnread: string | undefined;
+  const liveEndedRun = (): string | undefined => {
+    try {
+      const live = readCombinedStatus()?.statuses?.find((status) => status?.context === REVIEW_CONTEXT);
+      return live?.state === "pending" ? reviewStatusEndedRun(live.description) : undefined;
+    } catch (error) {
+      // Deliberate: the claim holds, and its refusal below carries why the status could not be read.
+      liveStatusUnread = `; its live status could not be read: ${String(error)}`;
+      return undefined;
+    }
+  };
   if (priorPending && priorPending.headSha === opts.sha) {
     const claimedAtMs = Date.parse(priorPending.postedAt);
     const ageMs = Number.isNaN(claimedAtMs) ? undefined : (opts.clock ?? systemClock).now() - claimedAtMs;
@@ -16691,13 +16764,17 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     // W1-T15030: a young claim whose run is orphaned holds nothing either.
     ownerOrphaned = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && priorPending.runId !== opts.runId &&
       reviewOwnerOrphaned(priorPending.runId, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
-    const ttlHolds = ageMs === undefined || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned);
+    // W1-T18025: nor does one whose live status says its own review ended, asked only about a claim that would hold.
+    // Its takeover text comes from the status read below.
+    const endedClaim = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned &&
+      priorPending.runId !== opts.runId && liveEndedRun() === priorPending.runId;
+    const ttlHolds = ageMs === undefined || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned && !endedClaim);
     if (priorPending.runId === opts.runId ? ttlHolds : await heartbeatHolds(priorPending.runId, ttlHolds)) {
       return {
         posted: false,
         reason:
           `remudero-review is already pending for ${opts.sha.slice(0, 7)} (owned by run ${priorPending.runId}) ` +
-          "— no-op (W1-T913 idempotent-per-input)",
+          `— no-op (W1-T913 idempotent-per-input)${liveStatusUnread ?? ""}`,
         heldByRun: priorPending.runId,
       };
     }
@@ -16707,9 +16784,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     takenOverFrom = priorPending;
   }
   try {
-    const raw = (opts.fetchStatus ?? ghJson)(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as {
-      statuses?: Array<{ context?: string; state?: string; description?: string; created_at?: string }>;
-    } | null;
+    const raw = readCombinedStatus();
     if (!raw || !Array.isArray(raw.statuses) || raw.statuses.some(status => !status || typeof status.context !== "string")) {
       throw new Error("combined commit status has no readable statuses array");
     }
@@ -16718,6 +16793,10 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       throw new Error("unrecognized remudero-review state");
     }
     if (status) liveStatus = { state: status.state === "error" ? "failure" : status.state, description: status.description };
+    if (status?.state === "success" && opts.keepPassPosted !== undefined &&
+        Date.parse(status.created_at ?? "") >= Math.floor(opts.keepPassPosted.sinceMs / 1000) * 1000 && await opts.keepPassPosted.trusted()) {
+      return { posted: false, passKept: true, reason: `another reviewer posted a pass for this exact head and input at ${status.created_at}, after this review was chosen` };
+    }
     if (status?.state === "pending") {
       // W1-T14035: only the status's own writer is assessed; a run its text quotes is never taken over.
       const foreignRun = reviewLiveStatusWriterRun(status.description);

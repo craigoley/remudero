@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { planDestinationPath, resolvePlanDestinationForTarget } from "#src/lib/plan-destination.js";
 import { productTaskIdPrefix } from "#src/lib/task-id-reservation.js";
-import { planLaneIdNamespace } from "#test/helpers/run-task-test.js";
+import { taskIdNamespace } from "#src/lib/task-id-namespace.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -118,7 +118,7 @@ function fixture(t: TestContext, opts: { productPlan?: string } = {}) {
       observed.prompt=args.prompt;
       observed.cwdOrigin=execFileSync("git",["remote","get-url","origin"],{cwd:args.cwd,encoding:"utf8"}).trim();
       // The worker files the first id the harness reserved for it, as its prompt says.
-      filedId=/RESERVED these ids for this run: ([A-Z0-9-]+)/.exec(args.prompt)?.[1]??filedId;
+      filedId=/(?:RESERVED these ids for this run: |USE EXACTLY .)([A-Z0-9]+-T[0-9]+)/.exec(args.prompt)?.[1]??filedId;
       const NEW_TASK="plan/tasks.d/"+filedId+"-a-new-filing.yaml";
       observed.filed=NEW_TASK;
       mkdirSync(join(args.cwd,"plan","tasks.d"),{recursive:true});
@@ -269,9 +269,20 @@ test("W1-T14735 a W1 id reserved on core is never handed to a target plan", (t) 
   assert.equal(f.idRefs("own"), "refs/rmd-id/W1-T5", "core's reservation is untouched");
   // The namespace: core's own repository keeps W1; another target gets its prefix; an unreadable own repository refuses.
   const own = () => ({ owner: "Craigoley", repo: "Remudero" });
-  assert.deepEqual(planLaneIdNamespace(f.root, { owner: "craigoley", repo: "remudero" }, own), { kind: "core" });
-  assert.equal((planLaneIdNamespace(f.root, { owner: PRODUCT_OWNER, repo: PRODUCT_NAME }, own) as { prefix?: string }).prefix, "FIXTUREPRODUCT");
-  const unread = planLaneIdNamespace(f.root, { owner: PRODUCT_OWNER, repo: PRODUCT_NAME }, () => { throw new Error("/secret/path"); });
+  assert.deepEqual(taskIdNamespace(f.root, { owner: "craigoley", repo: "remudero" }, own), { kind: "core" });
+  assert.equal((taskIdNamespace(f.root, { owner: PRODUCT_OWNER, repo: PRODUCT_NAME }, own) as { prefix?: string }).prefix, "FIXTUREPRODUCT");
+  const unread = taskIdNamespace(f.root, { owner: PRODUCT_OWNER, repo: PRODUCT_NAME }, () => { throw new Error("/secret/path"); });
   assert.equal(unread.kind, "refused");
   assert.ok(!JSON.stringify(unread).includes("/secret/path"), "the refusal never names a checkout path");
+});
+
+test("W1-T18017 criterion 3: a triage in a product repository hands its worker the product's own ids", (t) => {
+  const f = fixture(t, { productPlan: WRECK_PLAN });
+  const result = f.run("triage", "product");
+  assert.equal(result.error, undefined, f.ledger());
+  assert.equal(result.observed.filed, "plan/tasks.d/WRECK-T17-a-new-filing.yaml", String(result.observed.prompt));
+  assert.equal(f.idRefs("product"), "refs/rmd-id/WRECK-T17", `the filed id stays reserved on the product's origin\n${f.ledger()}`);
+  assert.equal(f.idRefs("own"), "", "nothing is reserved on core for a product's triage");
+  const minted = f.ledger().split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((row) => row.step === "triage.id_minted");
+  assert.equal(minted?.prefix, "WRECK", f.ledger());
 });

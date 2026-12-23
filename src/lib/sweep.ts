@@ -62,6 +62,7 @@ import {
   reservationHandoffNoteLine, reserveTaskIdBlockRemoteAsync, reserveTaskIdRemote, taskIdReservationRef,
   type RemoteReserveAsyncInput, type RemoteReserveDeps,
 } from "./task-id-reservation.js";
+import { mintProductTaskId, OWN_CHECKOUT, productIdFormat, repairTaskIdNamespace } from "./task-id-namespace.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { basename, dirname, join, posix, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -157,7 +158,7 @@ import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs
 import { readSecurityMergeDecision } from "./code-scanning-merge-adapter.mjs";
 // @ts-expect-error — pure ESM argv mapping shared with the dependency-free producer.
 import { securityMetadataGhArgs } from "./security-metadata-gh-args.mjs";
-import { distanceRefreshCause, onlyWriteOnlyBaselineRefreshes, OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts, type BaseChangedFiles } from "./plan-pr-merge-safety.js";
+import { distanceRefreshCause, onlyOwnFilesRefresh, onlyWriteOnlyBaselineRefreshes, OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts, type BaseChangedFiles } from "./plan-pr-merge-safety.js";
 import { armedBodyNeedsGuard, rememberCleanArmedBody, type ClosingReferenceGuardResult } from "./closing-reference-guard.js";
 import { observeAdmissionDisposition } from "./action-executor.js";
 import { runIsolatedLocalMergeRoute, localMergeRouteForCheck, type IsolatedMergeRouteResult } from "./ci-parity.js";
@@ -308,7 +309,7 @@ import { parseReviewDecisionRecord, recordedDecisionRefusal, REVIEW_POST_RECORD_
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
-import type { PlanLintOutcome } from "./review.js";
+import type { PlanLintOutcome, SuiteRegistryTarget } from "./review.js";
 import type {
   ArmDecision,
   AutomergeHold,
@@ -317,6 +318,7 @@ import type {
   PendingReviewOwnerAssessment,
   PendingReviewStatusRecord,
   PlanCriteriaAtHeadResult,
+  AsyncProofExecutor,
   ProofExecutor,
   ProofSkipReason,
   ReviewEvidence,
@@ -366,6 +368,7 @@ import {
   worktreesDir,
   writeRunLock,
   runLockRecord,
+  eligibleProvidersOf,
   WorkerNotStartedError,
   workerSpawnRetiredBy,
   type QuestionEntry,
@@ -524,6 +527,9 @@ export type { WorkflowRunObservation } from "./workflow-run.js";
 
 export interface ReviewReuseDiscriminationInput {
   prior: ReviewVerdict;
+  /** W1-T18322: the repository under review, which names the suite roots and runner a `unit test:` proof runs with. Required,
+   *  since the parser reads a missing one as this repository and finds none of a Vitest repository's tests. */
+  target: SuiteRegistryTarget;
   diff: string;
   report: string;
   headCheckoutDir: string;
@@ -533,6 +539,8 @@ export interface ReviewReuseDiscriminationInput {
   addedTestFiles?: ReadonlySet<string>;
   taskDeclaredFiles?: string[];
   execProof?: ProofExecutor;
+  /** W1-T17997: the async re-run's executor, so its caller sees each proof start. Default: the bounded executor. */
+  asyncExecProof?: AsyncProofExecutor;
 }
 
 export type ReviewReuseDiscriminationResult =
@@ -576,6 +584,7 @@ function prepareReviewReuse(input: ReviewReuseDiscriminationInput):
 
 function reviewReuseEvidence(input: ReviewReuseDiscriminationInput): ReviewEvidence {
   return {
+    target: input.target,
     diff: input.diff,
     report: input.report,
     semantic: input.prior.criteria.map((criterion) => (criterion.met ? undefined : false)),
@@ -585,6 +594,7 @@ function reviewReuseEvidence(input: ReviewReuseDiscriminationInput): ReviewEvide
     baseIsCheckout: input.baseIsCheckout,
     addedTestFiles: input.addedTestFiles,
     execProof: input.execProof,
+    ...(input.asyncExecProof === undefined ? {} : { asyncExecProof: input.asyncExecProof }),
     taskDeclaredFiles: input.taskDeclaredFiles,
   };
 }
@@ -724,7 +734,7 @@ function assessReviewReuse(
   }
 
   for (const criterion of criteria) {
-    const whitelisted = parseWhitelistedProof(criterion.proof);
+    const whitelisted = parseWhitelistedProof(criterion.proof, input.target);
     if (whitelisted?.kind === "test" && input.baseIsCheckout !== true) {
       return { ok: false, reason: `unit-test base discrimination is unavailable for ${criterion.claim}` };
     }
@@ -882,6 +892,13 @@ export function armLedgerLinesForPr(
   prUrl: string,
 ): Array<Record<string, unknown>> {
   return lines.filter((line) => line.step !== "review.posted" || typeof line.pr_url !== "string" || line.pr_url === prUrl);
+}
+
+/** W1-T18043 — the arm's two ledger reads: the verdict gate sees one PR's reviews, the own-file hold sees every PR's. */
+export function armLedgerDepsForPr(
+  read: () => Array<Record<string, unknown>>, prUrl: string,
+): Pick<ArmDeps, "ledgerLines" | "holdLedgerLines"> {
+  return { ledgerLines: () => armLedgerLinesForPr(read(), prUrl), holdLedgerLines: read };
 }
 
 /**
@@ -3965,7 +3982,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     const prNumber = prNumberFromRef(prUrl);
     const armDeps = realArmDepsAsync(() => config, selectedModeQualification);
     return armImpl(prUrl, prNumber === undefined ? taskId : sweepArmTaskId({ taskId, prNumber }, armSessionPrs),
-      { ...armDeps, ledgerLines: () => armLedgerLinesForPr(armDeps.ledgerLines(), prUrl),
+      { ...armDeps, ...armLedgerDepsForPr(armDeps.ledgerLines, prUrl),
         ...(checksGreenReviewed ? { checksGreenReviewed: true as const } : {}), ...(armDeps.sharedCommits ? passSharedCommits(openPrs) : {}),
         ...(retryHead === undefined ? {} : { headSha: async () => {
           const fresh = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${prNumber}`], { fresh: true }) as
@@ -4426,7 +4443,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const idleBase = mode === "armed-idle" ? realArmDepsAsync(() => config, selectedModeQualification) : undefined;
       const idleDeps: ArmDeps<true> | undefined = idleBase !== undefined ? {
         ...idleBase, ...(idleBase.sharedCommits ? passSharedCommits(openPrs) : {}),
-        ledgerLines: () => armLedgerLinesForPr(readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
+        ...armLedgerDepsForPr(() => readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
         headSha: (prUrl) => readArmHeadShaRest(prUrl, (args) => {
           const fresh = ghJsonForBuild(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
           if (fresh.state !== "open" || !fresh.auto_merge || fresh.head?.sha !== pr.headSha) {
@@ -4708,6 +4725,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         let launchHold: string | undefined;
         const hosted = mode.kind === "full-review"
           ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane, admittedAtMs,
+            noPassWhenChosen: pr.reviewState !== "success",
             beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
           }) : undefined;
         if (hosted !== undefined) {
@@ -8890,12 +8908,16 @@ function reviewPostOutcome(row: Record<string, unknown> | undefined): "delivered
  *  OBSERVED 2026-11-20 on #19691 and #19721: a lane FAIL was delivered, a fix worker's in-round review then posted a
  *  cannot-evaluate pending for the same head and input two minutes later, and every release path read that hold as the
  *  newest row, so no review or fix ran again. */
-function newestFullVerdictRow(posted: ReadonlyArray<Record<string, unknown>>): Record<string, unknown> | undefined {
+function newestFullVerdictRow(posted: ReadonlyArray<Record<string, unknown>>, countRecorded = false): Record<string, unknown> | undefined {
   for (let i = posted.length - 1; i >= 0; i--) {
     const row = posted[i]!;
     const verdict = row.decision_verdict as ReviewVerdict | undefined;
     if (verdict?.cannotEvaluate === true) continue;
-    if (reviewPostOutcome(row) === "delivered" && verdict?.state === row.state) return row;
+    if (reviewPostOutcome(row) !== "delivered") continue;
+    if (verdict?.state === row.state) return row;
+    // W1-T18101: a verdict recorded from a GitHub comment carries only its criteria, so its state is the row's own. Only a
+    // reader asking whether the head already passed counts it: a re-post needs the full verdict.
+    if (countRecorded && row.review_source === "github-comment" && verdict !== undefined && verdict.state === undefined) return row;
   }
   return undefined;
 }
@@ -8945,6 +8967,9 @@ function pendingReviewClaimDedups(
   if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead === true) return false;
   const claim = postedRowsForInput(pr, lines).at(-1);
   if (reviewPostOutcome(claim) !== "claim" || typeof claim?.run_id !== "string") return false;
+  // W1-T18106: the one re-run asked for after this post replaces it, so the post no longer claims the input.
+  if (lines.slice(lines.lastIndexOf(claim) + 1).some(row => row.step === REVIEW_REQUEUED_STEP && row.reason === NOTHING_FAILED_RERUN &&
+    row.review_key === reviewOutcomeKeyForPr(pr))) return false;
   return !lines.some(row => row.step === "review.semantic_incomplete" &&
     row.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME && row.run_id === claim.run_id &&
     row.task_id === reviewOutcomeTaskIdFor(pr) && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
@@ -9005,7 +9030,7 @@ export function reviewAttemptsSettledFromDeliveredSuccess(
 ): OpenPrView | undefined {
   if (!delivered || pr.reviewState !== "success" || pr.priorReviewAttemptsForInput !== 0) return undefined;
   const posted = postedRowsForInput(pr, lines);
-  const row = newestFullVerdictRow(posted);
+  const row = newestFullVerdictRow(posted, true);
   if (row?.state !== "success" || typeof row.ts !== "string") return undefined;
   return { ...pr, priorReviewAttemptsForInput: posted.length, reviewInputLastAttemptAt: row.ts };
 }
@@ -10584,7 +10609,7 @@ export interface OpenPrView {
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
     "proof-withheld-exhausted" |
     "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished" |
-    "hold-unread";
+    "hold-unread" | "review-ended";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
   reviewPendingOwnerRunId?: string;
@@ -14258,7 +14283,7 @@ export const PLAN_REPAIR_STEP = "sweep.plan_repair";
  *  A session's head (`run-unfiled-*`, `run-W1-T*`, `codex/*`) never matches, whoever pushed it.
  *  Exported so a fixture drives its refusing arm directly (W1-T2317's negative-reachability ratchet). */
 export const MACHINE_LANE_HEAD_RE = new RegExp(
-  "^(?:(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign)-garden-\\d+" +
+  "^(?:(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign|model-adoption)-garden-\\d+" +
     "|(?:feedback|decisions|plan-reconcile|ci-learning)-landing(?:-[a-z0-9-]+)?" +
     "|run-(?:TRIAGE|APPROVE)-.+|run-RETRO(?:-.+)?)$",
 );
@@ -14510,7 +14535,7 @@ export function prChangeAlreadyOnMain(prDiff: string, mainText: string): boolean
     (add.length === 0 || carries(add)) && (del.length === 0 || !carries(del)));
 }
 
-const GARDEN_PLAN_HEAD_RE = /^(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign)-garden-\d+$/;
+const GARDEN_PLAN_HEAD_RE = /^(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign|model-adoption)-garden-\d+$/;
 
 function gardenRecordRefusalCandidate(pr: OpenPrView): boolean {
   const names = [...(pr.redRequiredChecks ?? []), ...(pr.ciFailures ?? []).map(f => f.name)]
@@ -14810,7 +14835,7 @@ export async function renumberPlanPrIds(
   deps: Pick<
     BuildSweepEffectsDeps,
     "owner" | "repo" | "log" | "planRepairGitImpl" | "worktreeAddImpl" | "worktreeRemoveImpl" | "planRepairReserveIdImpl" | "ghJsonImpl"
-  >,
+  > & Partial<Pick<BuildSweepEffectsDeps, "config" | "localRepoName">>,
 ): Promise<PlanRepairOutcome> {
   // The build's OWN plan-repair seams (W1-T3390's shard-repair rung cuts its worktree and runs its
   // git through the same members), defaulting as `buildSweepEffects` does — no seam shape of its own.
@@ -14821,7 +14846,9 @@ export async function renumberPlanPrIds(
     planRepairGitImpl: run = prHeadTreeGit(wt),
     worktreeAddImpl: add = worktreeAdd,
     worktreeRemoveImpl: remove = worktreeRemove,
-    planRepairReserveIdImpl: reserveId = (cwd, branch) => reservePlanRepairTaskId(cwd, branch, undefined, log),
+    planRepairReserveIdImpl: reserveId = (cwd, branch) => reservePlanRepairTaskId(cwd, branch, undefined, log,
+      { owner, repo, stateDir: deps.config === undefined ? undefined : join(deps.config.root, "state"),
+        ownRepository: () => ({ owner, repo: deps.localRepoName ?? repo }) }),
     ghJsonImpl: ghApi = ghJson,
   } = deps;
   const git = (cwd: string, args: readonly string[]): string => run("git", ["-C", cwd, ...args]);
@@ -15116,15 +15143,34 @@ export function planRepairGitRun(cwd: string): RemoteReserveDeps["run"] {
 }
 
 /** The allocator (`mintNextTaskId` over the worktree's plan) plus the remote reservation, holder
- *  `filingBranch` — the lane's own head, so task-id-existence's holder check reads it as the filer. */
+ *  `filingBranch` — the lane's own head, so task-id-existence's holder check reads it as the filer.
+ *  W1-T18017: with a `target`, a product repository's id takes the product's own prefix, and a plan destination's W1 id
+ *  is reserved in the instance's own repository, the one every other W1 writer reads. */
 export function reservePlanRepairTaskId(
   worktreePath: string,
   filingBranch: string,
-  run: RemoteReserveDeps["run"] = planRepairGitRun(worktreePath),
+  runImpl?: RemoteReserveDeps["run"],
   log?: (step: string, fields: Record<string, unknown>) => void,
+  target?: PlanRepairIdTarget,
 ): string {
-  const mint = mintNextTaskId({ planPath: join(worktreePath, "plan", "tasks.yaml") });
-  return reserveTaskIdRemote(mint.n, gatedRemoteRefReserver({ run, filingBranch, lane: "plan-repair", log })).taskId;
+  const namespace = target === undefined ? { kind: "core" as const } : repairTaskIdNamespace(worktreePath, target, target.stateDir, target.ownRepository);
+  if (namespace.kind === "refused") throw new Error(namespace.reason);
+  const ownCheckout = target?.ownCheckout ?? OWN_CHECKOUT;
+  const run = runImpl ?? planRepairGitRun(namespace.kind === "destination" ? ownCheckout : worktreePath);
+  const reserver = gatedRemoteRefReserver({ run, filingBranch, lane: "plan-repair", log });
+  if (namespace.kind === "product") return reserveTaskIdRemote(mintProductTaskId(namespace, run, () => []).n, reserver, productIdFormat(namespace)).taskId;
+  const plans = namespace.kind === "destination" ? [ownCheckout, worktreePath] : [worktreePath];
+  return reserveTaskIdRemote(Math.max(...plans.map((root) => mintNextTaskId({ planPath: join(root, "plan", "tasks.yaml") }).n)), reserver).taskId;
+}
+
+/** The repository of the pull request a repair reserves an id for, and the state directory that names the plan destination. */
+export interface PlanRepairIdTarget {
+  owner: string;
+  repo: string;
+  stateDir: string | undefined;
+  /** Test seams: the instance's own repository and the checkout that holds it. */
+  ownRepository?: () => { owner: string; repo: string };
+  ownCheckout?: string;
 }
 
 /** W1-T13830: {@link planRepairGitRun} awaited, over hostWorktreeGitAsync. A non-zero exit is an answer, not a throw. */
@@ -16074,7 +16120,7 @@ export function passedSinceListRead(
   pr: OpenPrView, listReadStartedAtMs: number | undefined, lines: ReadonlyArray<Record<string, unknown>>,
 ): boolean {
   if (listReadStartedAtMs === undefined) return false;
-  const row = newestFullVerdictRow(postedRowsForInput(pr, lines));
+  const row = newestFullVerdictRow(postedRowsForInput(pr, lines), true);
   return row?.state === "success" && Date.parse(String(row.ts)) > listReadStartedAtMs;
 }
 
@@ -16944,9 +16990,12 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
               `re-running the review lane on #${pr.prNumber}`;
           }
           const withheldLadder = withheldLadderOf(pr);
+          const ended = pr.reviewPendingOwnerGone === "review-ended"
+            ? `the pending status says its review ended and none is running (run ${pr.reviewPendingOwnerGoneReason})` : undefined;
           if (withheldLadder?.rung === 2) {
-            return `checks green, remudero-review owner proven dead and ${withheldLadder.reason} —re-running the review lane on #${pr.prNumber}`;
+            return `checks green, ${ended ?? "remudero-review owner proven dead"} and ${withheldLadder.reason} —re-running the review lane on #${pr.prNumber}`;
           }
+          if (ended !== undefined) return `checks green, ${ended} — re-running the review lane on #${pr.prNumber}`;
           return `checks green, remudero-review owner proven dead — re-running the review lane on #${pr.prNumber}`;
         }
         const age = reviewPendingAgeMinutes(pr, now);
@@ -17302,7 +17351,9 @@ function undecodedArmAttempt(lines: ReadonlyArray<Record<string, unknown>>, pr: 
  *  that arms, and with no stand-down of that step in force (the owner merges by hand, an operator hold, a risk escalation,
  *  spent re-arms, an undecoded arm failure, a hold disposed at this head). Any other PR keeps the sweep's refresh. */
 export function mergeStepReader(lines: ReadonlyArray<Record<string, unknown>>, policy: SweepPolicy, now: number): (pr: OpenPrView) => boolean {
-  return (pr) => {
+  return (listed) => {
+    // W1-T18065: a pass posted since the open-PR list was read counts, as it does when the pass disposes the PR (W1-T17754).
+    const pr = reviewAttemptsSettledFromDeliveredSuccess(listed, true, lines) ?? listed;
     if (pr.isDraft === true || isOwnerMergeOnlyHead(pr.headRefName)) return false;
     if (deriveDisposition(pr, policy, now).disposition !== "mergeable" || undecodedArmAttempt(lines, pr).undecoded) return false;
     if (!postedArmFactsFromLedger(lines, reviewLedgerKeyFor(pr.taskId, pr.prNumber), pr.headSha, pr.prUrl) || !decideSweepArm(pr, lines).arm) return false;
@@ -17312,13 +17363,17 @@ export function mergeStepReader(lines: ReadonlyArray<Record<string, unknown>>, p
   };
 }
 
-/** W1-T15505 — a PR whose only refresh cause is the write-only ledger step baseline is left to the arm step, which runs
- *  that gate on the merge with main and updates the branch itself unless the gate passes. A changed test that names
- *  another main-changed path, or whose source is unread, is another cause. */
+/** W1-T15505/W1-T18065 — a PR whose only refresh cause is the write-only ledger step baseline, or a main change to its own
+ *  files, is left to the arm step. That step checks the merge with main (the baseline's gate, or the type check and the
+ *  closest suites of W1-T17930) and updates the branch itself unless the check passes. A changed test that reads another
+ *  main-changed path, or whose source is unread, is another cause. */
 function leftToMergeStep(pr: OpenPrView, base: BaseChangedFiles | undefined, ready: ReadyRefreshFacts): { left: boolean; reach?: TestReach } {
-  if (!onlyWriteOnlyBaselineRefreshes(pr.changedFiles, base) || ready.reachesMergeStep?.(pr) !== true) return { left: false };
+  const ownFiles = onlyOwnFilesRefresh(pr.changedFiles, base);
+  if ((!ownFiles && !onlyWriteOnlyBaselineRefreshes(pr.changedFiles, base)) || ready.reachesMergeStep?.(pr) !== true) return { left: false };
   const reach = testLiteralReach(pr, base, ready.readSource);
-  return { left: !reach.unread && onlyWriteOnlyBaselineRefreshes([...(pr.changedFiles ?? []), ...reach.reached], base), reach };
+  const covered = ownFiles ? [...reach.reached].every((f) => pr.changedFiles!.includes(f))
+    : onlyWriteOnlyBaselineRefreshes([...(pr.changedFiles ?? []), ...reach.reached], base);
+  return { left: !reach.unread && covered, reach };
 }
 
 /** A passed PR that already took {@link OWN_FILES_REFRESH_BOUND} own-file refreshes merges as-is past main's later changes to its files. */
@@ -21461,7 +21516,7 @@ function standDownAlreadyLogged(
   return false;
 }
 
-function reviewOutcomeKeyForPr(pr: OpenPrView): string {
+function reviewOutcomeKeyForPr(pr: ReviewInputView): string {
   const taskId = reviewOutcomeTaskIdFor(pr);
   return reviewOutcomeKey(taskId, pr.prUrl, pr.headSha, pr.reviewInputDigest);
 }
@@ -21524,8 +21579,9 @@ function repeatedInconclusiveProofAtInput(
     if ((row.state === "success" || row.state === "failure") && verdict?.cannotEvaluate !== true) byProof.clear();
     if (row.state !== "pending" || typeof row.run_id !== "string") continue;
     const seen = new Set<string>();
-    for (const { proof, proof_exec, load } of verdict?.criteria ?? []) {
-      if (proof_exec !== "inconclusive_load" || typeof proof !== "string" || seen.has(proof)) continue;
+    for (const { proof, proof_exec, load, slotWaitMs } of verdict?.criteria ?? []) {
+      // W1-T18020: a proof that only waited for a test slot never ran, so its wait says nothing about running it again.
+      if (proof_exec !== "inconclusive_load" || slotWaitMs !== undefined || typeof proof !== "string" || seen.has(proof)) continue;
       const recorded = recordedLoad1(load);
       if (recorded === undefined) continue;
       seen.add(proof);
@@ -21579,13 +21635,9 @@ export function withheldEvaluatorsForInput(
   });
   const latest = attempts.at(-1);
   const latestReviewer = latest === undefined ? undefined : reviewerRow(latest.runId);
-  const considered = ((latestReviewer?.execution_evidence as { assignment?: { value?: { routing?: { decision?: { considered?: unknown } } } } } |
-    undefined)?.assignment?.value?.routing?.decision?.considered);
-  const eligible = Array.isArray(considered)
-    ? [...new Set(considered.filter((entry): entry is { provider: WorkerProviderId; eligible: true } =>
-        entry !== null && typeof entry === "object" && (entry as { eligible?: unknown }).eligible === true &&
-        isWorkerProviderId((entry as { provider?: unknown }).provider)).map((entry) => entry.provider))]
-    : [];
+  // W1-T18003: a row written before it names its eligible providers inside a copy of the full evidence.
+  const eligible = Array.isArray(latestReviewer?.eligible_providers)
+    ? latestReviewer.eligible_providers.filter(isWorkerProviderId) : eligibleProvidersOf(latestReviewer?.execution_evidence) ?? [];
   // W1-T15447: the sweep's dispatch of the latest attempt (`sweep.post_review.attempt`, the same `review_attempt_id`) names
   // the exclusion the sticky reviewer added. That exclusion is not this ladder's reroute, so its unhonoured mark is none of
   // the ladder's exhaustion: the run names the origin, and the evidence-only sticky row is never read.
@@ -21715,8 +21767,11 @@ function pendingProofRetryDecision(
     }
   }
 
-  const recorded = inconclusive.map(criterion => recordedLoad1(criterion.load)).filter((n): n is number => n !== undefined);
-  if (recorded.length !== inconclusive.length) return undefined;
+  // W1-T18020: a proof that never got a test slot met no load, so it has no load to fall below: it waits again.
+  const ran = inconclusive.filter(criterion => criterion.slotWaitMs === undefined);
+  if (ran.length === 0) return { cause: "inconclusive-load" };
+  const recorded = ran.map(criterion => recordedLoad1(criterion.load)).filter((n): n is number => n !== undefined);
+  if (recorded.length !== ran.length) return undefined;
   const currentLoad = sample().load1;
   const recordedLoad = Math.min(...recorded);
   if (currentLoad !== undefined && currentLoad < recordedLoad) return { cause: "inconclusive-load" };
@@ -21882,7 +21937,12 @@ export function heartbeatRetryView<T extends SweepPrView>(pr: T, heartbeats: Rev
   if (pr.reviewState !== "pending") return pr;
   const beat = reviewClaimHeartbeat(heartbeats, pr.reviewPendingStatusRunId ?? pr.reviewPendingOwnerRunId, pr.headSha, now);
   if (beat === undefined) return pr;
-  if (beat.state === "fresh") return { ...pr, reviewPendingHeartbeatFresh: reviewClaimBeatText(beat) };
+  if (beat.state === "fresh") {
+    // W1-T18025: a run that still beats is running, whatever its status says.
+    const held = { ...pr, reviewPendingHeartbeatFresh: reviewClaimBeatText(beat) };
+    return pr.reviewPendingOwnerGone !== "review-ended" ? held
+      : { ...held, reviewPendingOwnerDead: undefined, reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined };
+  }
   if (pr.reviewPendingOwnerDead === true) return pr;
   return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGoneReason: reviewClaimBeatText(beat),
     reviewPendingOwnerGone: beat.state === "silent" ? "heartbeat-silent" : "reviewer-checkout-vanished" };
@@ -21926,7 +21986,8 @@ function promiseHarvestRetryView(
     : proofRetry?.exhausted === true
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "proof-withheld-exhausted" }
     : pr.reviewState === "pending" && started.standing !== undefined &&
-      (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead") &&
+      (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead" ||
+        pr.reviewPendingOwnerGone === "review-ended") &&
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "start-failed", reviewPendingOwnerGoneReason: started.standing }
     : pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === undefined
@@ -24415,7 +24476,7 @@ export function gateScopeExceededPaths(pr: Pick<OpenPrView, "ciFailures">): stri
 }
 
 /** The quoted path list a canonical-task-scope-exceeded message names after its merge-base scope phrase, in order. */
-function mergeBaseScopeQuotedPaths(message: string): string[] {
+export function mergeBaseScopeQuotedPaths(message: string): string[] {
   const listed = message.split(/ outside its merge-base scope: /)[1] ?? "";
   const paths: string[] = [];
   for (const quoted of listed.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
@@ -24537,6 +24598,25 @@ export function redCheckNames(pr: OpenPrView): string[] {
     names.push(...pr.unmetCriteria.map((criterion) => `review:${criterion.claim}:${criterion.proof}`));
   }
   return [...new Set(names)].sort();
+}
+
+/** W1-T18106: no red check, no failed review, no unmet criterion and no conflict. There is nothing for a close and rebuild
+ *  to repair, so the strike ladder never closes such a PR. */
+export function nothingFailedAt(pr: OpenPrView): boolean {
+  return pr.checksState !== "red" && pr.reviewState !== "failure" && redCheckNames(pr).length === 0 &&
+    pr.unmetCriteria.length === 0 && pr.mergeConflict === undefined && pr.mergeState !== "dirty" && pr.mergeable !== false;
+}
+
+/** W1-T18106: the {@link REVIEW_REQUEUED_STEP} reason for the one re-run a head gets when its review ended without a verdict
+ *  and nothing failed. */
+export const NOTHING_FAILED_RERUN = "nothing-failed-rerun";
+
+/** W1-T18106: `asked` once this input's one re-run was requested, `ended` once a review recorded its result after that. */
+function nothingFailedRerun(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, reviewKey: string): "none" | "asked" | "ended" {
+  const asked = lines.findIndex((row) => row.step === REVIEW_REQUEUED_STEP && row.reason === NOTHING_FAILED_RERUN && row.review_key === reviewKey);
+  if (asked < 0) return "none";
+  const after = lines.slice(asked + 1);
+  return cappedPassHeldForInput(pr, after) || postedRowsForInput(pr, after).some((row) => reviewPostOutcome(row) !== "claim") ? "ended" : "asked";
 }
 
 /** A refusal blocks only the exact attempted head and red set, never a newly observed defect.
@@ -25720,6 +25800,8 @@ export interface DetachedWorkHost {
     reviewAttemptId: string | undefined;
     planLane?: boolean;
     admittedAtMs?: number;
+    /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
+    noPassWhenChosen?: boolean;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
@@ -30503,6 +30585,11 @@ async function runSweepPinned(
           return decision.reason;
         }
       }
+      if (decision.rung !== "refresh" && nothingFailedAt(pr)) {
+        const reason = hold("nothing has failed at this head, so there is nothing to rebuild");
+        record("sweep.strike_ladder.held", { reason, nothing_failed: true, main_sha: mainRepair?.sha });
+        return reason;
+      }
       const causeKey = strikeCauseKey(pr, failingTestFilesFromCiFailures(pr.ciFailures ?? []));
       if (deps.fixProgressJudge && decision.rung !== "refresh" && input.requeueable === true && effects && pr.taskId) {
         const history = [...rungHistory];
@@ -30679,7 +30766,8 @@ async function runSweepPinned(
         if (liveRun !== undefined) stale = `the fresh ledger holds a live claim by ${liveRun} on this head`;
         else if (pr.reviewState === "pending" && pr.reviewPendingStatusConflict === true) {
           stale = "GitHub reads disagree on the live remudero-review post";
-        } else if (pr.reviewPendingStatusRunId !== undefined && pr.reviewPendingStatusRunId !== pr.reviewPendingOwnerRunId &&
+        } else if (pr.reviewPendingOwnerGone !== "review-ended" &&
+          pr.reviewPendingStatusRunId !== undefined && pr.reviewPendingStatusRunId !== pr.reviewPendingOwnerRunId &&
           (Number.isNaN(Date.parse(pr.reviewVerdictPostedAt ?? "")) || !reviewPendingIsStale(pr, policy, now))) {
           stale = `GitHub's live remudero-review claim belongs to ${pr.reviewPendingStatusRunId}`;
         } else if (pendingClaimOwnerProvenDead(pr) && pr.reviewPendingOwnerRunId !== undefined) {
@@ -32263,7 +32351,16 @@ async function runSweepPinned(
           taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha, mainSha: mainRepair?.sha })
           .filter(row => !deps.fixProgressJudge || row.rung === "refresh"),
       }) : undefined;
-    const sloLadderDue = sloRungDecision !== undefined && sloRungDecision.rung !== "none";
+    const sloRungDue = sloRungDecision !== undefined && sloRungDecision.rung !== "none";
+    // W1-T18106: a PR on which nothing has failed never reaches the ladder's rebuild, and no judge is asked about one.
+    const nothingFailed = disposition === "blocked-ambiguous" && nothingFailedAt(pr);
+    // The refresh rung restarts stuck checks, so it stays, unless the ladder already found it could not refresh at this main.
+    const refreshRefused = strikeLadderRows.some((row) => row.step === "sweep.strike_ladder.held" && row.nothing_failed === true &&
+      row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.main_sha === mainRepair?.sha);
+    const refreshOnly = sloRungDecision?.rung === "refresh" && !refreshRefused;
+    const sloLadderDue = sloRungDue && (!nothingFailed || refreshOnly);
+    // The remedy that runs the PR's review again takes it instead: at once when its review ran no proof, else when a rung is due.
+    const noFailureRemedyDue = nothingFailed && !sloLadderDue && (isCappedArmEscalation(pr) || sloRungDue);
     if (inheritedMergeState) {
       reason =
         `${reason} — mergeability unread this pass; inherited last known "${inheritedMergeState.state}" ` +
@@ -33024,7 +33121,7 @@ async function runSweepPinned(
     const ownStandDownHold = standDownHold !== undefined && !standDownHold.reason.includes("ALREADY OPEN");
     if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && !designAdoptionDeferred &&
         (disposition === "refused-escalate" ||
-        disposition === "blocked-ambiguous" && ruleBlockerByIndex.get(prIndex) === "escalated")) {
+        disposition === "blocked-ambiguous" && (noFailureRemedyDue || ruleBlockerByIndex.get(prIndex) === "escalated"))) {
       const designQuestion = terminalDesignHold !== undefined && disposition === "refused-escalate" ? reason : undefined;
       // W1-T13046: refused-escalate means the hold's one main adoption is not due (invariant main-first), so the hold's
       // coverage now picks a split of what it covers or a close and rebuild, never a fix round the fix lane stands down on.
@@ -33032,8 +33129,11 @@ async function runSweepPinned(
         : designHoldCoverage(terminalDesignHold?.producer);
       // W1-T16958: the post-review arm's own dedup rule, read here so the remedy never hands review a head it will not re-post.
       const parkedReviewKey = reviewOutcomeKeyForPr(pr);
+      const rerun = nothingFailedRerun(pr, ledgerLines, parkedReviewKey);
       const reviewDelivered = deliveredKeyReviewDecision(pr, prior.reviewDelivered.has(parkedReviewKey), ledgerLines,
-        parkedReviewKey).dedups;
+        parkedReviewKey).dedups ||
+        // Stuck checks are not the review's to clear, so no review is spent on them.
+        (noFailureRemedyDue && (rerun === "ended" || pr.checksState === "pending" || prior.reviewRefused.has(parkedReviewKey)));
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
         ...(designQuestion === undefined ? {} : { designQuestion }), ...(designCoverage === undefined ? {} : { designCoverage }),
         fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines),
@@ -33063,7 +33163,16 @@ async function runSweepPinned(
       } else {
         disposition = parked.disposition;
         reason = `parked-pr remedy ${parked.remedy} (W1-T12709): ${parked.reason}; it replaces: ${reason}`;
-        ruleBlockerByIndex.set(prIndex, parked.blocker);
+        // The held result still claims this input, so without this row the re-run above is recorded and never starts.
+        if (noFailureRemedyDue && disposition === "post-review" && rerun === "none") {
+          appendLine(deps.ledgerPath, { ts: clockFromMillisFn(() => now).iso(), run_id: deps.runId,
+            task_id: reviewOutcomeTaskIdFor(pr), step: REVIEW_REQUEUED_STEP, reason: NOTHING_FAILED_RERUN,
+            pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest,
+            review_key: parkedReviewKey });
+          prior.reviewPendingProofHolds.delete(parkedReviewKey);
+        }
+        // A wait changes nothing on the PR, so its blocker keeps its clock and the next pass can ask a person.
+        ruleBlockerByIndex.set(prIndex, noFailureRemedyDue && disposition === "wait" ? derived.blocker : parked.blocker);
         heldEscalationAt = undefined;
         standDownHold = undefined;
       }
@@ -36267,6 +36376,8 @@ async function runSweepPinned(
   for (const job of [...pendingReviews]) {
     const recovered = await adoptPostedReview(job.pr, job.mode, hostGapReviews.has(job.reviewKey), deps, ledgerLines);
     if (recovered === undefined) continue;
+    // W1-T18108: the refresh slot below reads this pass's rows, so it sees the pass that was just recorded.
+    ledgerLines.push(...postedRowsForInput(job.pr, readLedger(deps.ledgerPath)).filter((row) => !postedRowsForInput(job.pr, ledgerLines).includes(row)).slice(-1));
     pendingReviews.splice(pendingReviews.indexOf(job), 1);
     await finalizeDisposition(job.index, job.pr, "post-review", recovered, job.question,
       false, false, undefined, recovered, undefined, undefined, undefined);
@@ -37313,7 +37424,7 @@ let lightPassReadyRefreshInFlight = false;
 /** Wall phases and synchronous execution attributed to this pass's async context, excluding sibling work. */
 export class LightPassPreReviewTiming {
   readonly phaseMs: Record<string, number> = Object.fromEntries([
-    "open_pr_views", "review_eligibility", "main_tip", "compare", "ready_ledger", "ready_actions", "ready_value_gate",
+    "open_pr_views", "review_eligibility", "main_tip", "compare", "ready_ledger", "ready_posted_pass", "ready_actions", "ready_value_gate",
     "ready_update", "refresh_admission", "armed_ratchet_rejudge", "head_contract_refresh",
   ].map((phase) => [phase, 0]));
   readonly compareReads: Array<Record<string, unknown>> = [];
@@ -37602,13 +37713,63 @@ function refreshRefusalFields(error: string | undefined) {
   return { error };
 }
 
+/** W1-T18108 — BACKSTOP: how long a refresh waits for the read of a posted pass. A read takes one or two GitHub calls. */
+export const POSTED_PASS_READ_MAX_MS = 30_000;
+
+/** W1-T18108 — a head GitHub shows as passed can have a pass the ledger has not recorded yet, and a refresh would discard it
+ *  first (core #23325, 2026-12-23: refreshed 2 min before its record was read). Its record is read here, by the same rules as
+ *  {@link adoptPostedReview}. Returns whether a pass was recorded, and per PR why none was; the refresh then goes ahead. */
+async function recordPostedPassesBeforeRefresh(
+  candidates: readonly ArmedStalledPr[],
+  byNumber: ReadonlyMap<number, OpenPrView>,
+  deps: Pick<SweepDeps, "ledgerPath" | "runId" | "readLedger" | "appendLine" | "log" | "readReviewEvidenceRecord">,
+  lines: ReadonlyArray<Record<string, unknown>>,
+  maxMs = POSTED_PASS_READ_MAX_MS,
+): Promise<{ recorded: boolean; unread: Map<number, string> }> {
+  const unread = new Map<number, string>();
+  const read = deps.readReviewEvidenceRecord;
+  const views = candidates.map((c) => byNumber.get(c.prNumber)!).filter((pr) => checksGreenReviewSuccess(pr) &&
+    postedRowsForInput(pr, lines).length === 0);
+  if (read === undefined || views.length === 0) return { recorded: false, unread };
+  const refusals = priorActionsFromLedger(lines, views).reviewHostGapRefusals;
+  let recorded = false;
+  const reads = views.map(async (pr) => {
+    unread.set(pr.prNumber, `the read of its posted pass took longer than ${maxMs / 1000} s`);
+    let reason = "GitHub holds no posted pass this ledger may record";
+    const outcome = await adoptPostedReview(pr, { kind: "full-review" }, refusals.has(reviewOutcomeKeyForPr(pr)), {
+      ...deps,
+      readReviewEvidenceRecord: async (view, json, reject) => {
+        try {
+          return await read(view, json, (why) => { reason = why; reject?.(why); });
+        } catch (error) {
+          reason = `the read of its posted pass failed: ${String((error as Error)?.message ?? error)}`;
+          throw error;
+        }
+      },
+    } as SweepDeps, lines);
+    if (outcome === undefined) {
+      unread.set(pr.prNumber, reason);
+    } else {
+      unread.delete(pr.prNumber);
+      recorded = true;
+    }
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); });
+  await Promise.race([Promise.all(reads), late]);
+  clearTimeout(timer);
+  return { recorded, unread: new Map(unread) };
+}
+
 export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-overlap refresh, once per light pass
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "mergeQueue" | "readActionsStatusSummary" |
     "readPrFileSource" | "behindMainByPr" | "baseChangedFilesByPr" | "inFlightTaskIds" | "now" | "readLedger" |
-    "appendLine" | "dryRun" | "readBranchProtectionStrict" | "refreshJudge" | "log" | "readLiveState" | "fixRoundHoldsBranch">,
+    "appendLine" | "dryRun" | "readBranchProtectionStrict" | "refreshJudge" | "log" | "readLiveState" | "fixRoundHoldsBranch" |
+    "readReviewEvidenceRecord">,
   policy: SweepPolicy = DEFAULT_SWEEP_POLICY,
   timing?: LightPassPreReviewTiming,
+  postedPassReadMaxMs?: number,
 ): Promise<number | undefined> {
   const updateBranch = deps.updateBranch;
   if (deps.dryRun || !updateBranch || deps.baseChangedFilesByPr === undefined || lightPassReadyRefreshInFlight) return undefined;
@@ -37617,9 +37778,17 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     const appendLine = deps.appendLine ?? appendLedger;
     const now = clockFromMillisFn(deps.now).now();
     const readLedger = () => (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
-    const ledgerLines = timing ? timing.sync("ready_ledger", readLedger) : readLedger();
+    let ledgerLines = timing ? timing.sync("ready_ledger", readLedger) : readLedger();
     let candidates = readyOverlapCandidates(openPrs, ledgerLines, deps, policy);
     if (candidates.length === 0) return undefined;
+    const byNumber = new Map(openPrs.map((pr) => [pr.prNumber, pr]));
+    const readPosted = () => recordPostedPassesBeforeRefresh(candidates, byNumber, deps, ledgerLines, postedPassReadMaxMs);
+    const posted = await (timing ? timing.measure("ready_posted_pass", readPosted) : readPosted());
+    if (posted.recorded) {
+      ledgerLines = readLedger();
+      candidates = readyOverlapCandidates(openPrs, ledgerLines, deps, policy);
+      if (candidates.length === 0) return undefined;
+    }
     if (deps.readActionsStatusSummary !== undefined) {
       const readActions = () => Promise.resolve().then(() => deps.readActionsStatusSummary!())
         .then((s) => classifyActionsIncident(s), (error) => unreadableActionsIncident(error));
@@ -37640,7 +37809,6 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
         return !queued;
       });
     }
-    const byNumber = new Map(openPrs.map((pr) => [pr.prNumber, pr]));
     const inFlight = deps.inFlightTaskIds ?? new Set<string>();
     const dependabotDeferred = candidates.filter((c) => byNumber.get(c.prNumber)!.isDependabot === true);
     ledgerDependabotDeferrals(dependabotDeferred, ledgerLines, (row) => appendLine(deps.ledgerPath, row), deps.runId, "light_pass");
@@ -37660,6 +37828,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       ...(c.matchingBaseFiles === undefined ? {} : { matching_base_files: c.matchingBaseFiles }),
       ...(c.matchingTestFiles === undefined ? {} : { matching_test_files: c.matchingTestFiles }),
       ...(c.ownFilesOverlap === true ? { own_files_overlap: true } : {}),
+      ...(posted.unread.has(c.prNumber) ? { posted_pass_unrecorded: posted.unread.get(c.prNumber) } : {}),
       source: "light_pass",
     });
     const readLive = (selected: ArmedStalledPr) => readLiveBeforeRefresh(deps.readLiveState, byNumber.get(selected.prNumber)!);

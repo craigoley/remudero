@@ -78,6 +78,7 @@ import {
   workerShell,
   workerZdotdir,
   workerModel,
+  isWorkerProviderId,
   type Config,
   type WorkerProviderId,
 } from "./config.js";
@@ -94,7 +95,7 @@ import {
   type CompactionFailure,
 } from "./compaction.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
-import { readBoundedProcessCwdCensus, type ProcessCwdCensus } from "./process-cwd-census.js";
+import { readBoundedProcessCwdCensus, readContainerId, type ProcessCwdCensus } from "./process-cwd-census.js";
 import { pgrepFailureMeansZero } from "./deployer.js";
 import { isHolderStale, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { buildWorkerEnv, billingMode, type BillingMode } from "./env.js";
@@ -120,6 +121,7 @@ import { routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./m
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { validateWorkerSettings, validateWorkerSettingsFile } from "./settings.js";
+import { resolveWorkerPolicyPaths } from "./worker-policy-paths.js";
 import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntimeFile, InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile } from "./instance-registry-selection.js";
 import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
@@ -606,6 +608,7 @@ export interface WorkerSelectionAssignment {
     propensity?: RoutingPropensity;
     experiment?: ExperimentIntentionToTreat;
     model_trial?: ModelTrialAssignment;
+    model_trial_elsewhere?: ModelTrialAssignment; // the task's trial, on a call that went to another provider
   };
   candidates: Array<{
     provider: WorkerProviderId;
@@ -748,21 +751,50 @@ export function noPrReportExcerpt(r: Pick<WorkerResult, "text" | "blocks">): str
   return trimmed ? capStderrExcerpt(trimmed, REPORT_EXCERPT_CAP) : undefined;
 }
 
+/** W1-T18003: the providers the router found eligible for the call this evidence describes, or undefined when it names none.
+ *  Reads a live result's evidence and the copy an older ledger row holds alike. */
+export function eligibleProvidersOf(evidence: unknown): WorkerProviderId[] | undefined {
+  const considered = (evidence as { assignment?: { value?: { routing?: { decision?: { considered?: unknown } } } } } |
+    undefined)?.assignment?.value?.routing?.decision?.considered;
+  if (!Array.isArray(considered)) return undefined;
+  const eligible = [...new Set(considered.filter((entry): entry is { provider: WorkerProviderId; eligible: true } =>
+    entry !== null && typeof entry === "object" && (entry as { eligible?: unknown }).eligible === true &&
+    isWorkerProviderId((entry as { provider?: unknown }).provider)).map((entry) => entry.provider))];
+  return eligible.length > 0 ? eligible : undefined;
+}
+
+/** W1-T18003: the full evidence of one worker call, written once, on its `worker.attempt` row. The rows that report the
+ *  call's result carry {@link workerLedgerFields}, whose `execution_attempt_id` names this evidence's `attemptId`. A
+ *  rotation keeps result rows in the live file and archives attempt rows, so a copy on both filled the live file. */
+export function workerEvidenceFields(r: WorkerResult): {
+  execution_evidence?: WorkerExecutionEvidenceV1;
+  capability_contract?: WorkerCapabilityContract;
+  mcp_boundary?: typeof WORKER_MCP_STRICT;
+  sdk_init_summary: WorkerInitSummary;
+  plugin_inventory: WorkerPluginInventory;
+} {
+  return {
+    ...(r.executionEvidence ? { execution_evidence: r.executionEvidence } : {}),
+    ...(r.capabilityContract ? { capability_contract: r.capabilityContract } : {}),
+    ...(r.mcpBoundary ? { mcp_boundary: r.mcpBoundary } : {}),
+    sdk_init_summary: r.initSummary ?? unavailableWorkerInitSummary(r.provider !== undefined && r.provider !== "claude"),
+    plugin_inventory: workerPluginInventory(r.initSummary),
+  };
+}
+
 /** Shared worker/brain-plane per-call telemetry prevents lane drift; verdict is CALL-, not RUN-level.
  * Keep interpretation on one row: quality_suspect/compaction_events establish trust;
  * compaction_configured/compaction_failures distinguish DISABLED, NEVER-NEEDED and FAILED;
  * max_turns records the cap; stderr_excerpt requires r.isError. Always emit served_model,
  * null when unknown; unreportable models never fail runs (W1-T6, W1-T36, W1-T2245, W1-T303, W1-T238, W1-T2572). */
 export function workerLedgerFields(r: WorkerResult): {
-  capability_contract?: WorkerCapabilityContract;
+  execution_attempt_id?: string;
+  eligible_providers?: string[];
   output_retention?: WorkerResult["outputRetention"];
   continuation?: WorkerContinuationReceipt;
-  execution_evidence?: WorkerExecutionEvidenceV1;
   mcp_isolation?: WorkerMcpIsolationEvidence;
   mcp_boundary?: typeof WORKER_MCP_STRICT;
   mcp_exposure?: WorkerMcpExposure;
-  sdk_init_summary: WorkerInitSummary;
-  plugin_inventory: WorkerPluginInventory;
   worker_exit?: WorkerExit["kind"];
   worker_exit_signal?: string;
   worker_exit_code?: number;
@@ -816,15 +848,15 @@ export function workerLedgerFields(r: WorkerResult): {
   };
 } {
   const stderrExcerpt = workerFailureExcerpt(r);
+  const eligibleProviders = eligibleProvidersOf(r.executionEvidence);
   return {
-    ...(r.capabilityContract ? { capability_contract: r.capabilityContract } : {}),
+    ...(r.executionEvidence ? { execution_attempt_id: r.executionEvidence.attemptId } : {}),
+    ...(eligibleProviders ? { eligible_providers: eligibleProviders } : {}),
     ...(r.outputRetention && Object.values(r.outputRetention)
       .some((output) => typeof output === "object" && output.state !== "complete") ? { output_retention: r.outputRetention } : {}),
     ...(r.mcpIsolation ? { mcp_isolation: r.mcpIsolation } : {}),
     ...(r.mcpBoundary ? { mcp_boundary: r.mcpBoundary } : {}),
     ...(r.mcpExposure ? { mcp_exposure: r.mcpExposure } : {}),
-    sdk_init_summary: r.initSummary ?? unavailableWorkerInitSummary(r.provider !== undefined && r.provider !== "claude"),
-    plugin_inventory: workerPluginInventory(r.initSummary),
     ...(r.exit ? { worker_exit: r.exit.kind } : {}),
     ...(r.exit?.kind === "signal" ? { worker_exit_signal: r.exit.signal } : {}),
     ...(r.exit?.kind === "exit" ? { worker_exit_code: r.exit.code } : {}),
@@ -842,7 +874,6 @@ export function workerLedgerFields(r: WorkerResult): {
     ...(r.egressUnenforced ? { egress_unenforced: r.egressUnenforced } : {}),
     ...(r.provider ? { provider: r.provider } : {}),
     ...(r.continuation ? { continuation: r.continuation } : {}),
-    ...(r.executionEvidence ? { execution_evidence: r.executionEvidence } : {}),
     model: r.model,
     ...(r.routedModel ? { routed_model: r.routedModel } : {}),
     ...(r.modelHealthState ? { model_health_state: r.modelHealthState } : {}),
@@ -1445,9 +1476,9 @@ export interface SpawnWorkerArgs {
    * catches a sink failure and does not start attributing terminal rows to an event it could not
    * write; routing and billing behavior stay unchanged when telemetry is unavailable. */
   onSelectionAssignment?: (assignment: WorkerSelectionAssignment) => void;
-  /** Called with the chosen shell-backed provider before its home, credential or process exists. A throw refuses the
-   * start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
-  assertProviderProven?: (provider: "claude" | "codex") => void;
+  /** Called with the chosen shell-backed provider, and the model Codex would run, before its home, credential or process
+   * exists. A throw refuses the start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
+  assertProviderProven?: (provider: "claude" | "codex", model?: string) => void;
   draftRouting?: {
     lane: string;
     proposalId: string;
@@ -1510,6 +1541,8 @@ export interface SpawnWorkerArgs {
   signal?: AbortSignal;
   memoryAdmissionSinceMs?: number;
   memoryRankAs?: WorkerClass;
+  /** W1-T18116: the lane this call works for. The memory line's rows name it; it decides nothing. */
+  memoryLane?: string;
   onMemoryAdmissionEnd?: () => void;
   /** Observe the per-spawn worker-home reap this teardown already runs. `reapWorkerHome` ALREADY COMPUTES a {@link
    * WorkerHomeReapResult} naming what it removed and why, and that value was discarded in statement position until this.
@@ -1991,7 +2024,7 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
-      ...(args.modelTrial && input.provider === "claude" ? { model_trial: args.modelTrial } : {}),
+      ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
   };
@@ -2412,10 +2445,25 @@ function annotateClaudeCapacity(
 }
 
 let activeWorkerSpawns = 0;
+interface InProcessWorker { runId?: string; taskId?: string }
+const inProcessWorkers = new Set<InProcessWorker>();
 
 /** In-process worker occupancy plus live run children. Builds and reviews share this count. */
 export function activeWorkerCount(stateRoot?: string, probe?: RunChildProbe): number {
   return activeWorkerSpawns + liveRunChildCount(stateRoot, probe);
+}
+
+/** W1-T17943: whose workers this process runs itself: how many belong to a review run (`review-PR<n>-…`), and the tasks of the
+ *  others. A review here has no worker while it sets up or runs its proofs, and a build has none while it sets up, so neither
+ *  count is the count of the reviews or builds in flight. */
+export function inProcessWorkerOwners(): { reviewWorkers: number; tasks: ReadonlySet<string> } {
+  let reviewWorkers = 0;
+  const tasks = new Set<string>();
+  for (const { runId, taskId } of inProcessWorkers) {
+    if (runId?.startsWith("review-PR")) reviewWorkers++;
+    else if (taskId !== undefined) tasks.add(taskId);
+  }
+  return { reviewWorkers, tasks };
 }
 
 /** What a claim records in the host memory ledger (W1-T7093). Bookkeeping only: nothing reads it to admit work. */
@@ -2425,6 +2473,9 @@ export interface WorkerOccupancyReservation {
   ledger?: HostMemoryLedgerOptions;
   /** The learned-estimate store and the tree sampler (host-memory-learning.ts). Default: the shared ones. */
   learning?: Omit<LearnedReservationOptions, "ledger">;
+  /** The run and the task the worker belongs to; see {@link inProcessWorkerOwners}. */
+  runId?: string;
+  taskId?: string;
 }
 
 function claimWorkerOccupancy(): () => void {
@@ -2435,6 +2486,13 @@ function claimWorkerOccupancy(): () => void {
     released = true;
     activeWorkerSpawns = Math.max(0, activeWorkerSpawns - 1);
   };
+}
+
+/** Names the run of one worker beside {@link claimWorkerOccupancy}, until the returned release. */
+function nameWorker(run: InProcessWorker): () => void {
+  const named = { runId: run.runId, taskId: run.taskId };
+  inProcessWorkers.add(named);
+  return () => { inProcessWorkers.delete(named); };
 }
 
 /** The host memory reservation a claim opens beside its counter, at its class's LEARNED estimate; its tree's peak is
@@ -2494,11 +2552,13 @@ export async function withWorkerOccupancy<T>(
   reservation: WorkerOccupancyReservation = {},
 ): Promise<T> {
   const release = claimWorkerOccupancy();
+  const forgetWorker = nameWorker(reservation);
   const memory = currentRunChildReservationId() ? undefined : openOccupancyReservation(reservation);
   try {
     return await operation();
   } finally {
     release();
+    forgetWorker();
     memory?.releaseOccupancy();
   }
 }
@@ -2818,6 +2878,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     signal: args.signal,
     sinceMs: args.memoryAdmissionSinceMs,
     ...(args.memoryRankAs === undefined ? {} : { rankAs: args.memoryRankAs }),
+    ...(args.memoryLane === undefined ? {} : { lane: args.memoryLane }),
     root: () => (args.config ?? loadConfig()).root,
     ...(args.runId ? { runId: args.runId } : {}),
     ...(args.taskId ? { taskId: args.taskId } : {}),
@@ -2887,6 +2948,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
+  const forgetWorker = nameWorker(args);
   noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
@@ -3372,7 +3434,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }),
     );
     if (selection.provider === "codex") {
-      args.assertProviderProven?.("codex");
+      args.assertProviderProven?.("codex", selection.capacity.model);
       const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
         args.providerRouting?.spawnCodex ?? spawnCodexWorker;
       const execution = executionFor("codex");
@@ -3468,7 +3530,13 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     routedClaudePreferenceBypass = preferenceBypass;
   }
   if (args.mountProvider === "codex") {
-    args.assertProviderProven?.("codex");
+    // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
+    // choosing Codex; capacity remains an auction-only concept.
+    const named = args.model !== undefined && modelAllowed(args.model, config) &&
+      Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
+      ? { model: args.model, effort: args.effort }
+      : undefined;
+    args.assertProviderProven?.("codex", named?.model ?? config.workerProviders?.codexModel);
     const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
       args.providerRouting?.spawnCodex ?? spawnCodexWorker;
     const execution = executionFor("codex");
@@ -3478,12 +3546,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     if (args.providerRouting?.spawnCodex === undefined) {
       assertLiveSpawnAllowed(`spawnCodexWorker for task ${args.taskId ?? "<no taskId>"}`);
     }
-    // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
-    // choosing Codex; capacity remains an auction-only concept.
-    const named = args.model !== undefined && modelAllowed(args.model, config) &&
-      Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
-      ? { model: args.model, effort: args.effort }
-      : undefined;
     const selectionAssignmentId = emitWorkerSelectionAssignment(args, {
       provider: "codex",
       // W1-T4615: for any other label (often a Claude alias) codexExecArgs runs the configured Codex
@@ -3894,12 +3956,15 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // rather than being silently dropped.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
+    const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
+      { root: config.root, operatorHome: realHome });
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
       pathToClaudeCodeExecutable: claudeBin,
       env: childEnv,
-      settings: (privateSettings as Options["settings"]) ?? args.settingsFile,
+      // The committed template with its portable paths made absolute (W1-T18166).
+      settings: workerPolicy as Options["settings"],
       settingSources: WORKER_SETTING_SOURCES, // real value: settingSources: [] (see WORKER_SPAWN_ISOLATION above)
       includeHookEvents: true,
       // Run the CLI DETACHED into its own process group and session, so teardown reaches every descendant — including one
@@ -4030,7 +4095,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       if (egressMode !== "off") {
         try {
           (args.egress?.checkVersion ?? assertWorkerEgressEnforcerVersion)(resolvedClaudeBin);
-          const policy = (privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8"))) as { sandbox?: { network?: Record<string, unknown> } };
+          const policy = workerPolicy as { sandbox?: { network?: Record<string, unknown> } };
           egressProxy = await (args.egress?.startProxy ?? startWorkerEgressProxy)(policy);
           await verifyWorkerEgressProxy(egressProxy, diagnostic => {
             egressUnenforced = egressUnenforced ? `${egressUnenforced}; ${diagnostic}` : diagnostic;
@@ -4173,6 +4238,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   }
   } finally {
     releaseWorkerOccupancy();
+    forgetWorker();
     memoryReservation?.releaseOccupancy();
   }
 }
@@ -7732,6 +7798,9 @@ export interface RunLockInfo {
   /** The writer's pid namespace (`/proc/self/ns/pid`), as test slots record it. Optional: a lock written before W1-T14319,
    * or off Linux, has none. A namespace, never a hostname, so the W1-T406 host-free identity for pid reuse stands. */
   pidNs?: string;
+  /** The writer's container ({@link readContainerId}): a restart changes `pidNs` and keeps this, so the namespace of a
+   * container that restarted is told from a live sibling's. Optional: absent outside Docker and in an older lock. */
+  containerId?: string;
 }
 
 /** Path of the sibling run.lock for a worktree (outside the working tree). */
@@ -7742,9 +7811,15 @@ export function runLockPath(worktreePath: string): string {
 /** The record a run lock stores: `info`, stamped with the writer's own pid namespace unless it names one, so a reaper in a
  * sibling container can tell an unprobeable pid from a dead one (W1-T14319). Every production writer builds its lock
  * through here; {@link writeRunLock} itself writes what it is given. */
-export function runLockRecord(info: RunLockInfo, pidNamespace: () => string | undefined = readPidNamespace): RunLockInfo {
+export function runLockRecord(
+  info: RunLockInfo, pidNamespace: () => string | undefined = readPidNamespace,
+  container: () => string | undefined = pidNamespace === readPidNamespace ? readContainerId : () => undefined,
+): RunLockInfo {
   const pidNs = info.pidNs ?? pidNamespace();
-  return pidNs === undefined ? info : { ...info, pidNs };
+  if (pidNs === undefined) return info;
+  // The container is this process's own, so it is never paired with a namespace the caller named.
+  const containerId = info.pidNs === undefined ? container() : undefined;
+  return { ...info, pidNs, ...(containerId === undefined ? {} : { containerId }) };
 }
 
 export function writeRunLock(worktreePath: string, info: RunLockInfo): void {

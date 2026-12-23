@@ -812,6 +812,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T215: `escalateCrashLoop`'s (run-task.ts) dedup marker, read per boot; dropping it re-opens
   // one duplicate needs-human issue per boot, roughly one a minute while the storm lasts.
   "daemon.crashloop.escalated",
+  // W1-T18045: `createSharedRunFailureWatch`'s dedup marker; dropping it repeats the notice for an error already reported.
+  "daemon.shared_run_failure.escalated",
   // W1-T11421: the crash sentinel learns each instance's clean lifetime from these per-process rows, and finds an open
   // incident from the cleared marker. The live tail keeps only the newest boot, so losing them relearns from nothing.
   "daemon.crash.abnormal_exit",
@@ -2434,10 +2436,11 @@ function rotateLedgerLocked(
   const sample = prefixBytes !== undefined && elapsedMs >= LEDGER_ROTATION_MIN_RATE_SAMPLE_MS
     ? (size0 - prefixBytes) * 3_600_000 / elapsedMs : 0;
   const priorRate = previous?.rateBytesPerHour;
+  const keptRate = typeof priorRate === "number" && Number.isFinite(priorRate) && priorRate > 0 ? priorRate : undefined;
+  // W1-T17992: with no sample the last measured rate stands; read as zero, the shed below cut decision rows by age.
   const rateBytesPerHour = sample > 0 && Number.isFinite(sample)
-    ? typeof priorRate === "number" && Number.isFinite(priorRate) && priorRate > 0
-      ? priorRate / 2 + sample / 2 : sample
-    : 0;
+    ? keptRate === undefined ? sample : keptRate / 2 + sample / 2
+    : keptRate ?? 0;
   const lastArchiveMs = reconcileArchiveStamps(dir, archiveFsDeps);
   let requestedMs = now ? now().getTime() : systemClock.now();
   if (lastArchiveMs !== undefined && requestedMs <= lastArchiveMs) requestedMs = lastArchiveMs + 1;

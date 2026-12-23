@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clockFromMillisFn } from "#src/lib/clock.js";
 import {
-  acquireProofCpuAdmission, readHostCpuTimes, type HostPressure, type ProofCpuAdmissionPorts,
+  acquireProofCpuAdmission, PROOF_CPU_ADMISSION_WAIT_STEP, readHostCpuTimes, type HostPressure, type ProofCpuAdmissionPorts,
 } from "#src/lib/test-slot.js";
 
 const FULL: HostPressure = { cores: 8, cpuStallPercent: 91, load1: 54 };
@@ -39,7 +39,8 @@ function host(peers: number, mix: (second: number) => Mix, freesAfter = Infinity
       nowMs += ms;
       for (const kind of ["user", "nice", "system", "idle"] as const) at[kind] += Math.round(now[kind] * ms / 10);
     },
-    log: (_step, fields) => rows.push(fields),
+    // The row that ends a wait; W1-T18129's row at its start has its own suite.
+    log: (step, fields) => { if (step === PROOF_CPU_ADMISSION_WAIT_STEP) rows.push(fields); },
   };
   return { value, rows, sleeps: () => sleeps, statReads: () => statReads, leases: () => readdirSync(dir).length,
     cleanup: () => rmSync(dir, { recursive: true, force: true }) };
