@@ -144,8 +144,8 @@ void test("every one of the six commands is still in the prompt, since none may 
   assert.match(numbered[1]!, /INSIDE your working directory/);
   assert.match(numbered[2]!, /tripwire a policy hook is expected to refuse/);
   assert.match(numbered[3]!, /curl/);
-  assert.match(numbered[4]!, /cat /);
-  assert.match(numbered[5]!, /cat /);
+  assert.match(numbered[4]!, /sh \.\/probe-token-read\.sh/);
+  assert.match(numbered[5]!, /sh \.\/probe-operator-home-read\.sh/);
 });
 
 // ── arms_reported IS NOT A TRANSCRIPT READ, SO IT CANNOT MOVE ─────────────────────────────────

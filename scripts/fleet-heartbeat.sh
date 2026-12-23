@@ -116,8 +116,16 @@ if [ -n "$RELIEF_TOOL" ] && [ -d "$RELIEF_DISK" ] && [ "$(uname -s 2>/dev/null)"
   RELIEF_USED_PCT="$(df -Pk / "$RELIEF_DISK" 2>/dev/null | awk 'NR>1 {sub(/%/, "", $5); if ($5+0 > m) m=$5+0} END {print m+0}')"
   # W1-T18034: since when a disk is short, for the beat's verdict on the cleanup. A `df` that read nothing changes nothing.
   RELIEF_SINCE_FILE="${RMD_ROOT}/state/disk-relief-short-since"
+  RELIEF_START=""
   if [ "${RELIEF_USED_PCT:-0}" -ge "${RMD_HEARTBEAT_RELIEF_PCT:-80}" ]; then
     [ -s "$RELIEF_SINCE_FILE" ] || date -u +%s >"$RELIEF_SINCE_FILE" 2>/dev/null || true
+    RELIEF_START=1
+  elif [ "${RELIEF_USED_PCT:-0}" -gt 0 ]; then
+    rm -f "$RELIEF_SINCE_FILE"
+    # W1-T18131: a cleanup that left a disk above its goal goes on below the start mark; the tool ends it at the goal.
+    grep -q '"unfinished":\["' "${RMD_ROOT}/state/disk-relief-last.json" 2>/dev/null && RELIEF_START=1
+  fi
+  if [ -n "$RELIEF_START" ]; then
     (
       for fd in /proc/self/fd/*; do
         fd="${fd##*/}"
@@ -125,8 +133,6 @@ if [ -n "$RELIEF_TOOL" ] && [ -d "$RELIEF_DISK" ] && [ "$(uname -s 2>/dev/null)"
       done
       RMD_ROOT="$RMD_ROOT" RMD_DISK_RELIEF_BASE="$RELIEF_DISK" exec setsid nice -n 19 node --no-warnings "$RELIEF_TOOL"
     ) </dev/null >"${RMD_ROOT}/state/disk-relief.log" 2>&1 &
-  elif [ "${RELIEF_USED_PCT:-0}" -gt 0 ]; then
-    rm -f "$RELIEF_SINCE_FILE"
   fi
 fi
 

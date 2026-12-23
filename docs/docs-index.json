@@ -1202,6 +1202,12 @@
       "grepHint": "task-id-reservation.ts forensics"
     },
     {
+      "path": "docs/forensics/task-linter-hook-contract.md",
+      "title": "Compatibility-invariant hook contract",
+      "summary": "This report compares W1-T11746's design with the task-linter insertion points at",
+      "grepHint": "Compatibility-invariant hook contract"
+    },
+    {
       "path": "docs/forensics/task-linter.md",
       "title": "Forensics: src/lib/task-linter.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/task-linter.ts` used to",
@@ -1338,6 +1344,12 @@
       "title": "Recover W1-T15798's CI shadow evidence and selector reproduction",
       "summary": "Recovered input: run=W1-T15798-1797388149728 head=30e65fd4f2388be989decd525d9bd2263ef5aef5",
       "grepHint": "Recover W1-T15798's CI shadow evidence and selector reproduction"
+    },
+    {
+      "path": "docs/forensics/w1-t15817-ops-catalog-trace.md",
+      "title": "Ops catalog trace for W1-T15817",
+      "summary": "The W1-T15817 task record was found in the private `craigoley/remudero-ops` catalog.",
+      "grepHint": "Ops catalog trace for W1-T15817"
     },
     {
       "path": "docs/forensics/w1-t15918-source-provenance.md",
@@ -1676,6 +1688,12 @@
       "grepHint": "Merged projection phase seams"
     },
     {
+      "path": "docs/recon/merged-task-proof-correction-precedent.md",
+      "title": "Merged-task proof corrections: history and current rule",
+      "summary": "W1-T11669 and W1-T11687 do not establish a historical precedent for correcting an already-merged target task. The actual corrections landed before both target…",
+      "grepHint": "Merged-task proof corrections: history and current rule"
+    },
+    {
       "path": "docs/recon/open-prs-rest-saved-producer-delta.md",
       "title": "Recon the saved open-prs-rest producer and cache delta before any scope amendment is drafted",
       "summary": "The sweep uses GitHub's changed-file list to decide whether a filing can enter the plan review lane.",
@@ -1794,6 +1812,12 @@
       "title": "W1-T14645 task record location",
       "summary": "W1-T14645 has no task record in the inspected `origin/main` catalog or in base",
       "grepHint": "W1-T14645 task record location"
+    },
+    {
+      "path": "docs/recon/w1-t15251-w1-t14812-reconciliation.md",
+      "title": "Ops-catalog task record delivery",
+      "summary": "Recon and implement should receive the bound ops contract inline. Recon should use a held-record notice when it has only the task identity.",
+      "grepHint": "Ops-catalog task record delivery"
     },
     {
       "path": "docs/recon/w1-t16298-task-record-missing.md",
