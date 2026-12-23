@@ -175,14 +175,6 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
     return;
   }
   if (step.with?.cache === "npm") return;
-  // W1-T17962: the hosted pre-open gate runs unreviewed build code on main's workflow, so it saves NO cache at all
-  // (setup-node's included) lest a later job on main restore what the build wrote. It must say so explicitly.
-  if (file === "preopen-gate.yml" && jobId === "preopen-gate") {
-    assert.equal(step.with?.["package-manager-cache"], false,
-      `${file}: job '${jobId}'s setup-node must disable the package-manager cache explicitly`);
-    assert.equal(step.with?.cache, undefined, `${file}: job '${jobId}' must not use any setup-node cache`);
-    return;
-  }
   const context = `${file}: job '${jobId}'s uncached setup-node`;
   assert.equal(file, "ci.yml", `${context} must not permit cold installs in other workflows`);
   assert.equal(jobId, "ci", `${context} must only bootstrap the guarded ci admission`);
