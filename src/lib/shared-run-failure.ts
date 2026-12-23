@@ -68,6 +68,12 @@ export function firstSighting(rows: readonly Row[], key: string): { ts: string; 
   return { ts: fixedClock(first.atMs).iso(), ...(boot ? { headSha: String(boot.head_sha) } : {}) };
 }
 
+/** The first sighting an earlier notice for the same error recorded, so a fault that lasts for days keeps its first commit. */
+function noticedSighting(notices: readonly Row[]): { ts: string; headSha: string } | undefined {
+  const known = notices.find((row) => typeof row.first_seen === "string" && typeof row.first_head_sha === "string");
+  return known && { ts: String(known.first_seen), headSha: String(known.first_head_sha) };
+}
+
 export interface SharedRunFailureContext {
   owner: string;
   repo: string;
@@ -83,18 +89,23 @@ async function escalateSharedRunFailure(task: string, ctx: SharedRunFailureConte
   const since = (spanMs: number): string => fixedClock(nowMs - spanMs).iso();
   const shared = sharedRunFailure((await ledgerRowsFor(stateDir, { steps: ["verdict"], since: since(SHARED_FAILURE_WINDOW_MS) })).rows, task, nowMs);
   if (shared === undefined) return;
-  const { rows } = await ledgerRowsFor(stateDir, { steps: ["verdict", "daemon.boot", SHARED_RUN_FAILURE_STEP], since: since(SHARED_FAILURE_EPISODE_MS) });
+  const { rows } = await ledgerRowsFor(stateDir, { steps: ["verdict", "daemon.boot"], since: since(SHARED_FAILURE_EPISODE_MS) });
+  const notices = (await ledgerRowsFor(stateDir, { steps: [SHARED_RUN_FAILURE_STEP], since: since(2 * SHARED_FAILURE_EPISODE_MS) })).rows
+    .filter((row) => row.step === "daemon.shared_run_failure.escalated" && row.error_key === shared.key);
   // An undelivered notice is tried again after an hour, never once per failed run.
-  if (rows.some((row) => row.step === "daemon.shared_run_failure.escalated" && row.error_key === shared.key &&
-    nowMs - Date.parse(String(row.ts)) < (row.delivered === true ? SHARED_FAILURE_EPISODE_MS : SHARED_FAILURE_WINDOW_MS))) return;
-  const first = firstSighting(rows, shared.key);
+  if (notices.some((row) => nowMs - Date.parse(String(row.ts)) < (row.delivered === true ? SHARED_FAILURE_EPISODE_MS : SHARED_FAILURE_WINDOW_MS))) return;
+  let first = noticedSighting(notices) ?? firstSighting(rows, shared.key);
+  // A daemon can run for longer than the span above, so its boot is then looked for in the whole ledger.
+  if (first !== undefined && first.headSha === undefined) {
+    first = firstSighting([...(await ledgerRowsFor(stateDir, { steps: ["daemon.boot"] })).rows, ...rows], shared.key);
+  }
   const commit = first?.headSha ?? "unknown (no daemon boot row is on record before it)";
   const issueUrl = await tryEscalateAsync({
     class: "BLOCKED", taskId: "DAEMON", runId: ctx.runId,
     // Worded from the key, so a later notice for the same error joins the issue that is still open.
     summary: `Several tasks failed on the same error within an hour: ${shared.key.slice(0, 160)}`,
     detail: `Runs of ${shared.tasks.join(", ")} each ended on this error in the last hour, so the cause is likely in the fleet ` +
-      `and not in the tasks. In the last 24 hours it was first seen at ${first?.ts ?? "an unknown time"}, while the daemon ran ` +
+      `and not in the tasks. It was first seen at ${first?.ts ?? "an unknown time"}, while the daemon ran ` +
       `commit ${commit}. Builds go on: each failed task waits before its next try.\n\nThe error:\n${shared.reason}`,
     options: [
       { label: "find the change that caused it", detail: `Start from the merges just before commit ${commit}, then fix that cause or revert it.` },

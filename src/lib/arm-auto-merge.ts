@@ -37,7 +37,7 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { loadConfig, type Config } from "./config.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
-import { ownFilesHoldFor } from "./own-files-hold.js";
+import { ownFilesHoldFor, type OwnFilesHoldVerdict } from "./own-files-hold.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
 import {
@@ -71,7 +71,7 @@ import {
 import { boardPlanOnlyFiling, freshPullRowRead, readPullRequestNamedTaskHold, type PlanOnlyFilingRead, type PullRowRead, type TaskDispatchHoldSources } from "./task-dispatch-hold.js";
 import { describeRatchetRows, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetUpdateRefusal, ratchetVerdictHolds, mainChangedPathsSteps, readMergedRatchetInputsSteps, writeOnlyBaselineLedgerFields, writeOnlyBaselineOnMergeSteps,
   type MergedRatchetInputs, type MergedRatchetJudgement, type RatchetUpdateWithheldEvidence, type WriteOnlyBaselineJudgement } from "./merged-ratchet-verdict.js";
-import { judgeMergedHead, mergedHeadLedgerFields, mergedHeadMoved, type MergedHeadJudgement, type MergedHeadPorts, type MergedHeadTarget } from "./merged-head-check.js";
+import { judgeMergedHead, mergedHeadLedgerFields, mergedHeadMoved, outranJudgement, type MergedHeadJudgement, type MergedHeadMove, type MergedHeadPorts, type MergedHeadTarget } from "./merged-head-check.js";
 import { judgeMergedRatchetsInWorker, judgeWriteOnlyBaselineInWorker, type RatchetWorkerOptions } from "./merged-ratchet-worker.js";
 import {
   closingReferenceGuardSteps,
@@ -582,6 +582,14 @@ export function isPrMergedNow(prUrl: string, fetch: GhApiFetcher = ghJson): bool
   return runStepsSync(isMergedSteps(prUrl, fetch));
 }
 
+/** W1-T18046: whether GitHub reads the PR closed. A read that fails throws, so the caller keeps its hold. */
+export function* isClosedSteps(prUrl: string, fetch: RestReader): Steps<boolean> {
+  const target = mergeTargetFromPrUrl(prUrl);
+  if (!target) return false;
+  const pr = (yield* step(() => fetch(["api", `repos/${target.owner}/${target.repo}/pulls/${target.prNumber}`]))) as { state?: unknown } | null;
+  return pr?.state === "closed";
+}
+
 function* isMergedSteps(prUrl: string, fetch: RestReader): Steps<boolean> {
   const target = parsePrUrl(prUrl);
   if (!target) return false;
@@ -687,6 +695,8 @@ export interface ArmDeps<A extends boolean = false> {
   /** W1-T1050: post-failure discriminator for a thrown {@link mergeDirect}. Optional; a caller
    *  that omits it keeps the pre-W1-T1050 fail-closed behavior (report `direct-merge-failed`). */
   isMerged?: (prUrl: string) => MaybeAsync<boolean, A>;
+  /** W1-T18046 — OPTIONAL. Whether GitHub reads `prUrl` closed, merged or not. Absent, an own-file hold ends on ledger rows alone. */
+  isClosed?: (prUrl: string) => MaybeAsync<boolean, A>;
   /** W1-T1280 — OPTIONAL. Fresh merge-facts reading for `prUrl`, over REST (never `--json`). */
   readMergeFacts?: (prUrl: string) => MaybeAsync<ArmMergeFacts, A>;
   /** W1-T2855 — OPTIONAL companion to {@link readMergeFacts}. When both are present,
@@ -711,8 +721,8 @@ export interface ArmDeps<A extends boolean = false> {
    *  asked when a main change to its own files is the only refresh cause. `wait` false may answer `running`. Absent, or any
    *  answer but `pass` and `running`: the branch is updated. */
   judgeMergedHead?: (prUrl: string, headSha: string, wait: boolean) => MaybeAsync<MergedHeadJudgement, A>;
-  /** W1-T17930 — why origin no longer holds the commits a pass was made from; undefined when it does. Read at the write. */
-  mergedHeadMoved?: (prUrl: string, judged: MergedHeadJudgement) => MaybeAsync<string | undefined, A>;
+  /** W1-T17930 — why a pass no longer counts at origin's tips; undefined when it does. Read at the write. */
+  mergedHeadMoved?: (prUrl: string, judged: MergedHeadJudgement) => MaybeAsync<MergedHeadMove | undefined, A>;
   /** W1-T5615 — OPTIONAL. Set only by W1-T5492's armed-idle fallback: GitHub already holds an arm,
    *  so the plan-PR hold is skipped and the direct path (which updates a behind plan PR) runs. */
   armStanding?: true;
@@ -875,6 +885,7 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
     headSha: (prUrl) => runStepsAsync(headShaSteps(prUrl, ghJsonAsync)),
     // Read right after a write that may have merged the PR, so never a cached answer or a read already under way.
     isMerged: (prUrl) => runStepsAsync(isMergedSteps(prUrl, (args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }))),
+    isClosed: (prUrl) => runStepsAsync(isClosedSteps(prUrl, ghJsonAsync)),
     readMergeFacts: async (prUrl) => {
       const target = mergeTargetFromPrUrl(prUrl);
       return target ? runStepsAsync(mergeFactsSteps(target.owner, target.repo, target.prNumber, ghJsonAsync)) : {};
@@ -2029,11 +2040,35 @@ function releaseOwnFilesPasses(prUrl: string, holders: readonly string[]): void 
   for (const holder of holders) if (ownFilesPassesInFlight.get(holder) === prUrl) ownFilesPassesInFlight.delete(holder);
 }
 
+/** W1-T18046: the first hold whose holder is still open. A pull request merged outside the fleet gets its `pr.terminal`
+ *  row only at the end of a full sweep, so GitHub is asked before anyone waits. An unread state keeps the hold. */
+function* openOwnFilesHoldSteps(
+  judge: (closedHolders: ReadonlySet<string>) => OwnFilesHoldVerdict,
+  closedHolders: Set<string>,
+  prUrl: string,
+  deps: Partial<Pick<ArmDeps<true>, "isClosed">> & Pick<ArmDeps<true>, "say">,
+): Steps<OwnFilesHoldVerdict> {
+  for (;;) {
+    const verdict = judge(closedHolders);
+    const holder = verdict.heldBy?.prUrl;
+    if (holder === undefined || deps.isClosed === undefined) return verdict;
+    try {
+      if (!(yield* step(() => deps.isClosed!(holder)))) return verdict;
+    } catch (error) {
+      const reason = String((error as Error)?.message ?? error);
+      deps.say(`automerge.own_files_hold: whether ${holder} is closed is unread: ${reason} — keeping the hold: ${prUrl}`);
+      return verdict;
+    }
+    deps.say(`automerge.own_files_hold: ${holder} is closed, so it holds nothing: ${prUrl}`);
+    closedHolders.add(holder);
+  }
+}
+
 /** Read overlapping holds, allowing one ready passed PR ahead while each holder awaits its refreshed review.
  *  Reads this PR's own files only when a live hold exists. */
 function* ownFilesHoldSteps(
   prUrl: string,
-  deps: Partial<Pick<ArmDeps<true>, "ledgerLines" | "holdLedgerLines" | "readOwnFiles" | "requireSweepLedger" | "readMergeFacts" |
+  deps: Partial<Pick<ArmDeps<true>, "ledgerLines" | "holdLedgerLines" | "readOwnFiles" | "requireSweepLedger" | "readMergeFacts" | "isClosed" |
     "checksGreenReviewed" | "readChecksGreenReviewed">> & Pick<ArmDeps<true>, "say">,
   priorHeadSha?: string,
 ): Steps<ArmAttemptResult | { passedHolders: string[] } | undefined> {
@@ -2051,7 +2086,8 @@ function* ownFilesHoldSteps(
   if (ownFilesHoldFor(rows, prUrl, undefined, now).heldBy === undefined) return undefined;
   const readings = yield* readOwnFilesOrError(prUrl, deps);
   const prFiles = readings.error === undefined ? readings.prFiles : undefined;
-  let verdict = ownFilesHoldFor(rows, prUrl, prFiles, now);
+  const closedHolders = new Set<string>();
+  let verdict = yield* openOwnFilesHoldSteps(closed => ownFilesHoldFor(rows, prUrl, prFiles, now, false, undefined, closed), closedHolders, prUrl, deps);
   let heldBy = verdict.heldBy;
   if (heldBy === undefined) return undefined;
   const prior = priorReviewVerdictFromLedger(rows, "", prUrl);
@@ -2065,7 +2101,8 @@ function* ownFilesHoldSteps(
           (yield* step(() => deps.readChecksGreenReviewed!(prUrl, priorHeadSha))) === true));
       if (facts.mergeable === "MERGEABLE" && (greenBlocked || ["clean", "unstable", "has_hooks"].includes(facts.mergeableState ?? ""))) {
         // Another arm may have finished while these reads were awaited; decide on its receipt too.
-        const ready = ownFilesHoldFor(readHoldRows(), prUrl, prFiles, systemClock.now(), true, new Set(ownFilesPassesInFlight.keys()));
+        const ready = yield* openOwnFilesHoldSteps(closed => ownFilesHoldFor(readHoldRows(), prUrl, prFiles, systemClock.now(), true,
+          new Set(ownFilesPassesInFlight.keys()), closed), closedHolders, prUrl, deps);
         if (ready.heldBy === undefined) {
           return ready.passedHolders === undefined ? undefined : { passedHolders: ready.passedHolders };
         }
@@ -2224,7 +2261,7 @@ export async function readPullRequestTaskHold(
 export function attemptArm(
   prUrl: string,
   deps: Pick<ArmDeps<false>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps<false>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
+    Partial<Pick<ArmDeps<false>, "headSha" | "ledgerLines" | "readMergeFacts" | "isClosed" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "armStanding" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
   priorHeadSha?: string,
   // W1-T3551: read off `OpenPrView.isDraft` (POSITIVE match only — `undefined`/`false` both fall
   // through unchanged). This is the ONE shared call site {@link armAutoMergeDetailed} (ledger-gated
@@ -2241,7 +2278,7 @@ export function attemptArm(
 export function attemptArmAsync(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "checksGreenReviewed" | "readChecksGreenReviewed" | "armStanding" | "sleep" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
+    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "isClosed" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "checksGreenReviewed" | "readChecksGreenReviewed" | "armStanding" | "sleep" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
   priorHeadSha?: string,
   isDraft?: boolean,
 ): Promise<ArmAttemptResult> {
@@ -2270,7 +2307,7 @@ function* attemptArmWithHoldPassSteps(
 function* attemptArmSteps(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "requireSweepLedger" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "armStanding" | "checksGreenReviewed" | "readChecksGreenReviewed" | "sleep" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
+    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "requireSweepLedger" | "readMergeFacts" | "isClosed" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "armStanding" | "checksGreenReviewed" | "readChecksGreenReviewed" | "sleep" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
   passContext: OwnFilesPassContext,
   priorHeadSha?: string,
   isDraft?: boolean,
@@ -2669,13 +2706,13 @@ export function mergeDirectRefusalIsCheckExpected(stderrText: string): boolean {
 }
 
 /** W1-T17930 — GitHub pins a merge to a head and never to a base, so main's tip is read again as the last step before the write. */
-function* mergedHeadMovedSteps(prUrl: string, deps: DirectMergePreflightDeps, judged: MergedHeadJudgement): Steps<string | undefined> {
-  if (!deps.mergedHeadMoved) return "main's tip cannot be read again before the merge";
+function* mergedHeadMovedSteps(prUrl: string, deps: DirectMergePreflightDeps, judged: MergedHeadJudgement): Steps<MergedHeadMove | undefined> {
+  if (!deps.mergedHeadMoved) return { reason: "main's tip cannot be read again before the merge", again: false };
   try {
     return yield* step(() => deps.mergedHeadMoved!(prUrl, judged));
   } catch (e) {
     // Reason: an unread main may have moved, so the pass no longer counts and the caller updates the branch.
-    return `main's tip was not read again: ${String((e as Error)?.message ?? e)}`;
+    return { reason: `main's tip was not read again: ${String((e as Error)?.message ?? e)}`, again: false };
   }
 }
 
@@ -2694,7 +2731,13 @@ function* mergeDirectAfterPreflightSteps(
     if (checked) {
       const moved = yield* mergedHeadMovedSteps(prUrl, deps, checked.judged);
       if (moved !== undefined) {
-        const late = yield* updateBehindBranchSteps(prUrl, deps, evidence ?? {}, { ...checked.refresh, mergedHead: { ...checked.judged, verdict: "cannot-run", reason: moved } }, {});
+        const outran = { ...checked.refresh, mergedHead: outranJudgement(checked.judged, moved) };
+        if (moved.again) {
+          deps.say(`automerge.direct_merge_preflight_refused (W1-T18112): ${moved.reason} — not updated, the check is asked again on a later pass: ${prUrl}`);
+          return { outcome: "direct-merge-preflight-refused",
+            directMergePreflight: { ...evidence, ...outran, reason: "merged_head_check_running", remedy: "retry-later" } };
+        }
+        const late = yield* updateBehindBranchSteps(prUrl, deps, evidence ?? {}, outran, {});
         return late.proceed ? { outcome: "direct-merge-preflight-refused" } : late.result;
       }
     }
@@ -3023,7 +3066,7 @@ function* attemptQueueArmSteps(
 export function armAutoMergeAtOpen(
   prUrl: string,
   deps: (Pick<ArmDeps, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "sleepSync" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>) = realArmDeps(),
+    Partial<Pick<ArmDeps, "headSha" | "ledgerLines" | "readMergeFacts" | "isClosed" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "sleepSync" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>) = realArmDeps(),
   irreversible = false,
   // W1-T3551: threaded straight through to {@link attemptArm}'s shared gate — see that function's
   // own doc. Defaults false, so every existing call site (which predates this parameter and never
@@ -3039,7 +3082,7 @@ export function armAutoMergeAtOpen(
 export async function armAutoMergeAtOpenAsync(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "checksGreenReviewed" | "readChecksGreenReviewed" | "armStanding" | "sleep" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">> = realArmDepsAsync(),
+    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "isClosed" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "checksGreenReviewed" | "readChecksGreenReviewed" | "armStanding" | "sleep" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">> = realArmDepsAsync(),
   irreversible = false,
   isDraft = false,
   // W1-T14902: handed the whole attempt, so the run's `automerge.armed` row can name a refusal's reason (a task's
@@ -3055,7 +3098,7 @@ export async function armAutoMergeAtOpenAsync(
 function* armAtOpenSteps(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
-    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "checksGreenReviewed" | "readChecksGreenReviewed" | "armStanding" | "sleep" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
+    Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "isClosed" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "checksGreenReviewed" | "readChecksGreenReviewed" | "armStanding" | "sleep" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
   irreversible: boolean,
   isDraft: boolean,
 ): Steps<ArmAttemptResult> {

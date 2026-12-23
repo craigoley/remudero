@@ -3,16 +3,27 @@ import { z } from "zod";
 import { mergeTargetFromPrUrl } from "./arm-auto-merge.js";
 import { ghJsonAsync, ghTextAsync, type GhJsonReadOptions } from "./github-transport.js";
 import { reviewCodeShaFromDescription, REVIEW_CONTEXT, REVIEWER_IDENTITY_ENV, REVIEWER_TOKEN_ENV,
-  type CriterionVerdict, type DowngradeClass, type ProofExecOutcome, type ProofSkipReason, type ReviewState } from "./review.js";
+  type CriterionVerdict, type DowngradeClass, type ProofExecOutcome, type ProofSkipReason, type ReviewState,
+  type ReviewVerdict } from "./review.js";
 
 const MARKER = "<!-- remudero-review-evidence:v1";
 const END = "\n-->";
+/** `review_source` of a `review.posted` row the sweep adopted from a record on GitHub. */
+export const ADOPTED_REVIEW_SOURCE = "github-comment";
 const FLEET_LOGIN = "remudero-fleet[bot]";
 const proofOutcomes = z.enum([
   "executed_pass", "executed_fail", "not_executable", "exec_error", "cannot_evaluate", "inconclusive_load",
   "sandbox_start_failed",
   "executed_stale", "base_unreadable", "not_yet_built", "stale_self_path",
 ]);
+/** W1-T17984: what the sweep compares before it carries a pass over to a head that only took main, and whether the
+ *  semantic review ran. Digests, a commit sha and one word: nothing here can hold a private task's text. */
+const carryOverSchema = z.object({
+  own_diff_digest: z.string().regex(/^[\w:-]{1,128}$/),
+  merge_base_sha: z.string().regex(/^[a-f0-9]{40}$/),
+  review_contract_digest: z.string().regex(/^contract-v1:[a-f0-9]{64}$/),
+  reviewer_outcome: z.literal("success"),
+}).partial();
 const payloadSchema = z.object({
   pr_url: z.string(),
   head_sha: z.string().regex(/^[a-f0-9]{40}$/),
@@ -30,7 +41,7 @@ const payloadSchema = z.object({
   }),
   unmet_criteria: z.array(z.string()),
   reasons: z.array(z.string()),
-});
+}).extend(carryOverSchema.shape);
 const envelopeSchema = z.object({ sha256: z.string(), evidence: z.unknown() });
 const commentSchema = z.object({
   id: z.number().int().positive(), body: z.string(), created_at: z.string(), updated_at: z.string(),
@@ -50,8 +61,9 @@ const statusResponseSchema = z.object({
 });
 
 type ReviewEvidencePayload = z.infer<typeof payloadSchema>;
-type PostedReview = Omit<ReviewEvidencePayload, "state" | "review_input_digest" | "decision_verdict" | "unmet_criteria" | "reasons"> & {
+type PostedReview = Omit<ReviewEvidencePayload, "state" | "review_input_digest" | "decision_verdict" | "unmet_criteria" | "reasons" | "reviewer_outcome"> & {
   state: ReviewState;
+  reviewer_outcome?: unknown;
   review_input_digest?: string;
   decision_verdict: { criteria: readonly CriterionVerdict[] };
   unmet_criteria: readonly string[];
@@ -94,6 +106,13 @@ export function opsPublicUnmetReason(criterion: Pick<CriterionVerdict, "proof_ex
   return `unmet: ${state}, ${judged}; detailed evidence is retained on the host`;
 }
 
+/** The carry-over facts of a row, or none of them: half of them can never carry a pass, and a malformed one must not
+ *  stop the record that makes this head's own verdict count. */
+function carryOverFacts(row: PostedReview): z.infer<typeof carryOverSchema> {
+  const facts = carryOverSchema.required().safeParse(row);
+  return facts.success ? facts.data : {};
+}
+
 export function renderReviewEvidenceRecord(row: PostedReview, catalog?: "public" | "ops"): string {
   const evidence = payloadSchema.parse({
     pr_url: row.pr_url, head_sha: row.head_sha, review_input_digest: row.review_input_digest, state: row.state,
@@ -110,6 +129,7 @@ export function renderReviewEvidenceRecord(row: PostedReview, catalog?: "public"
     })) },
     unmet_criteria: row.unmet_criteria,
     reasons: catalog === "ops" ? [] : row.reasons,
+    ...carryOverFacts(row),
   });
   const encoded = JSON.stringify({ sha256: checksum(evidence), evidence }).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
   return `${MARKER}\n${encoded}${END}`;
@@ -226,4 +246,46 @@ export async function readReviewEvidenceRecord(
 
   return { row: { ...row, context: REVIEW_CONTEXT, proof_exec: row.decision_verdict.criteria.map(criterion => criterion.proof_exec) },
     commentId: newest.id };
+}
+
+/** The task contract as it reads now: its digest, and the criteria that digest covers. */
+export interface CurrentReviewContract {
+  digest: string;
+  criteria: readonly { claim: string; proof: string }[];
+}
+
+/** W1-T17984: the verdict behind a `review.posted` row, ready to be carried over. A row this fleet judged holds it whole. A
+ *  row adopted from GitHub holds what the public record may say, so its verdict is rebuilt from the row's own fields, and a
+ *  proof the record withheld is read from the task. INVARIANT same-contract-only: only from the contract the record judged. */
+export async function verdictToCarryOver(
+  row: Record<string, unknown> | undefined,
+  readContract: () => Promise<CurrentReviewContract | undefined>,
+): Promise<{ verdict: ReviewVerdict | undefined; refusal?: string }> {
+  const recorded = row?.decision_verdict as ReviewVerdict | undefined;
+  if (row?.review_source !== ADOPTED_REVIEW_SOURCE || !recorded) return { verdict: recorded };
+  const facts = carryOverSchema.required().safeParse(row);
+  if (!facts.success) return { verdict: undefined, refusal: "adopted-record-without-carry-over-facts" };
+  let criteria = recorded.criteria;
+  if (criteria.some((criterion) => !criterion.claim.trim() || !criterion.proof.trim())) {
+    let contract: CurrentReviewContract | undefined;
+    try {
+      contract = await readContract();
+    } catch (error) {
+      return { verdict: undefined, refusal: `adopted-record-contract-unreadable: ${String((error as Error)?.message ?? error)}` };
+    }
+    if (contract === undefined) return { verdict: undefined, refusal: "adopted-record-contract-unreadable" };
+    const now = contract.criteria;
+    if (contract.digest !== facts.data.review_contract_digest || now.length !== criteria.length ||
+        criteria.some((criterion, i) => criterion.holdout !== true && criterion.claim !== now[i]!.claim)) {
+      return { verdict: undefined, refusal: "adopted-record-contract-changed" };
+    }
+    criteria = criteria.map((criterion, i) => ({ ...criterion, claim: now[i]!.claim, proof: now[i]!.proof }));
+  }
+  return { verdict: {
+    ...recorded, criteria, state: row.state as ReviewVerdict["state"],
+    summary: `remudero-review: PASS — ${criteria.length} criteria, judged in a review posted on GitHub`,
+    capped: row.capped === true, planOnly: row.plan_only === true, partiallyExecuted: row.partially_executed === true,
+    ownDiffDigest: facts.data.own_diff_digest, mergeBaseSha: facts.data.merge_base_sha,
+    reviewContractDigest: facts.data.review_contract_digest,
+  } };
 }

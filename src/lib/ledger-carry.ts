@@ -31,6 +31,21 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
   ["plan.move.stand_down", (row: Record<string, unknown>) => String(row.reason)],
 ]);
 
+/**
+ * W1-T18004: steps whose rows no live-file reader asks for once their pull request has MERGED. Each reader of a step
+ * here either looks a row up by an OPEN pull request (sweep.ts, fix.ts, review.ts, merge-probe.ts, pr-blocker.ts), or
+ * reads the archive union, which keeps every row (the gardens, retro, analytics, the fix-learnings trial, the day's
+ * spend). A step some live reader still counts over ended work is left out, and says so by its absence:
+ * `sweep.base_reproduction` (main's known reds), `sweep.review_admitted` and `review.pending_posted` (measured waits),
+ * `sweep.blocker_cleared` (each blocker's dwell), `fix.dispatch`, `fix.done`, `verdict` (a task's own history).
+ * A CLOSED pull request keeps its rows: it can be reopened on the same head.
+ */
+export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
+  "refresh.clearance", "fix.progress_judged", "fix.progress_reused", "fix.learnings_shadow", "review.finding",
+  "risk_judge.decision", "sweep.ratchet_judge.decided", "sweep.update_branch.skipped_not_open", "automerge.arm_skipped",
+  "sweep.merge_probe", "review.provider_provenance", "pr.stuck", "pr.stuck.resolved", "sweep.fix.prepare_timing",
+]);
+
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
 const REVIEW_REQUEUED_STEP = "sweep.review_requeued";
 
@@ -140,6 +155,25 @@ function liveCiWaitHandoffs<T extends CarriedRow>(rows: readonly T[], merged: Re
   }).map(([, row]) => row));
 }
 
+/**
+ * W1-T18004: is this row about a merged pull request? By its url; a row that carries only a number is matched when the
+ * rows name exactly one pull request with that number, so a number two repositories share decides nothing.
+ */
+function mergedPrTest(rows: readonly CarriedRow[], merged: ReadonlySet<string>): (row: Record<string, unknown>) => boolean {
+  const byNumber = new Map<number, Set<string>>();
+  for (const { json } of rows) {
+    const key = json === undefined ? undefined : prUrlKey(json.pr_url);
+    if (key === undefined) continue;
+    const number = Number(key.slice(key.lastIndexOf("#") + 1));
+    byNumber.set(number, (byNumber.get(number) ?? new Set()).add(key));
+  }
+  return (row) => {
+    if (row.pr_url !== undefined) return merged.has(prUrlKey(row.pr_url) ?? "");
+    const named = typeof row.pr_number === "number" ? byNumber.get(row.pr_number) : undefined;
+    return named?.size === 1 && [...named].every((key) => merged.has(key));
+  };
+}
+
 /** Rows the next live file need not carry: merged PRs' sweep and review rows, and superseded latest-only rows. */
 export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] {
   const merged = new Set<string>();
@@ -157,11 +191,13 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
     if (keyOf) latestByKey.set(`${row.step}\u0000${keyOf(row.json)}`, row);
   }
   const ciWaits = liveCiWaitHandoffs(rows, merged);
+  const aboutMerged = mergedPrTest(rows, merged);
   return rows.filter((row, index) => {
     if (!row.json || row.step === undefined) return true;
     if (row.step === "fix.ci_wait_handoff") return ciWaits.has(row);
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
     if (keyOf) return latestByKey.get(`${row.step}\u0000${keyOf(row.json)}`) === row;
+    if (MERGED_PR_SPENT_STEPS.has(row.step)) return !aboutMerged(row.json);
     const receipt = isOpenPrReceiptRow(row.json);
     // W1-T17990: a `sweep.review_requeued` row releases one head's verdict, so it leaves with its PR's `review.posted` rows.
     if (row.step !== "sweep.disposed" && row.step !== "review.posted" && row.step !== REVIEW_REQUEUED_STEP && !receipt) return true;
