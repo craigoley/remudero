@@ -1982,6 +1982,8 @@ export interface DaemonDeps {
   approvalJobsWaiting?: () => boolean;
   /** Tell the supervisor which inputs this process already read, so only a later one wakes the parked daemon. */
   recordIdleBoundary?: (readSinceMs: number, wakeAtMs?: number) => void;
+  /** W1-T18349: names a process this daemon started that still works (started-processes.ts). Parking would cut it off. */
+  startedProcessStillRunning?: () => string | undefined;
   /** When the clock alone may lift the failure block {@link isIndependentFailureBlocked} reports; `undefined` means only new evidence can. */
   independentFailureRetryAtMs?: (taskId: string) => number | undefined;
   /** Complete, readable target-repo PR board count; undefined or throw means unknown, never empty. */
@@ -5658,6 +5660,14 @@ export async function runDaemon(
       logDrainedQueue({ instance: deps.targetRepo, outcome: "refused", reason: String((error as Error)?.message ?? error) });
       return { hold: false };
     }
+  };
+  /** The last tick on which a process this daemon started still ran. Its owner writes the result just after it ends. */
+  let startedProcessTick: number | undefined;
+  const startedProcess = (): string | undefined => {
+    const name = deps.startedProcessStillRunning?.();
+    if (name !== undefined) startedProcessTick = ticks;
+    else if (startedProcessTick !== undefined && startedProcessTick === ticks - 1) return "process_just_ended";
+    return name && `process:${name}`;
   };
   /** The last tick that found every condition to park met but one that needs a second look. */
   let parkConfirmedTick: number | undefined;
@@ -11538,7 +11548,7 @@ export async function runDaemon(
       }
       if (mayPark && deps.isCreditIndeterminate && deps.readLedgerLines) {
         try {
-          const upFor = workInThisProcess() ?? workWaitingOnDisk();
+          const upFor = workInThisProcess() ?? workWaitingOnDisk() ?? startedProcess();
           const wait = upFor === undefined ? parkedTaskWait(planForBatch, isMerged, tickReleases.ids, idleReasons.all(), circuitBrokenThisTick) : undefined;
           const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity);
           if (upFor !== undefined) staysUp(upFor);
@@ -11547,7 +11557,8 @@ export async function runDaemon(
           else if (wait!.awaitsEvidence && parkConfirmedTick !== ticks - 1) {
             // This tick's projection may predate a merge its own pass just credited, and that merge can free the task.
             parkConfirmedTick = ticks;
-          } else if (!(await held("stop_interphase_review_clock", stopInterphaseReviewClock())) && workInThisProcess() === undefined && workWaitingOnDisk() === undefined) {
+          } else if (!(await held("stop_interphase_review_clock", stopInterphaseReviewClock())) && workInThisProcess() === undefined && workWaitingOnDisk() === undefined
+            && startedProcess() === undefined) {
             // The parked probe wakes only for alerts about as new as the park, so read the older ones now. What this read files is
             // work or this process's own write, so the next tick decides again.
             const alertsRead = pollAlertsWhenDue(PARK_ALERT_READ_MINUTES);

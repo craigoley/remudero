@@ -13,6 +13,7 @@ import { judgeDiskHeadroom, readDiskFreeBytes } from "../../lib/doctor.js";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileRouted } from "../../lib/spawn-helper.js";
+import { startedProcessStillRunning } from "../../lib/started-processes.js";
 import { GATEWAY_FETCH_TIMEOUT_MS, setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
@@ -3095,6 +3096,7 @@ export async function daemonCommand(
         lastStepBeforeBlock: () => lastReadPlaneStep,
         idleStarvedSupervised: process.env.RMD_IDLE_STARVED_SUPERVISED === "1" && !target.isSelf && !flagValue(rest, "--plan"),
         approvalJobsWaiting: () => approvalJobsWaiting(dirname(ledgerPath)),
+        startedProcessStillRunning,
         recordIdleBoundary: (readSinceMs, wakeAtMs) => recordIdleBoundary(dirname(ledgerPath), readSinceMs, wakeAtMs),
         independentFailureRetryAtMs: (id) => lastProj?.get(id)?.independentFailureRetryAtMs,
         confirmedOpenPrCount: boardOpenPrCount.readConfirmed,
