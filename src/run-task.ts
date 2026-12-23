@@ -3093,7 +3093,7 @@ import { readGithubWebhookSecret, resolveGithubWebhookSecretFilePath } from "./l
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { armCliTokenRenewal } from "./lib/cli-token-renewal.js";
 import { withManagedGardenTokenRefresh } from "./lib/managed-garden-token.js";
-import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, remoteBranchNamesSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry } from "./lib/branch-reaper.js";
+import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, remoteBranchNamesSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry } from "./lib/branch-reaper.js";
 // The repo-location cluster (W1-T2260) MOVED to ./lib/repo-location.ts, together with the
 // initialiser (`resolveRepoRoot`) its own declaration (`repoRoot`) depends on — a move, never
 // an interface change. `resolveRepoRoot` is re-exported below so every existing import path
@@ -13988,6 +13988,10 @@ export type ReapBranchesOpts = {
   /** Heads proven to have no PR at this tip sha ({@link nextNoPrHeadCache}); same contract as above. */
   noPrHeadShaCache?: ReadonlyMap<string, string>;
   onNoPrHeadCacheUpdate?: (next: Readonly<Record<string, string>>) => void;
+  /** W1-T18002: when each leftover set of pull request heads was first seen. A caller that cannot keep it between runs
+   *  leaves out the update, and then no set is removed. */
+  leftoverPullSets?: Readonly<Record<string, number>>;
+  onLeftoverPullSetsUpdate?: (next: Record<string, number>) => void;
   /** Names why a pass exits non-zero (drift, a refused or failed prune), so a caller's ledger row
    *  reports the cause rather than only the code. */
   onExitReason?: (reason: string) => void;
@@ -14208,6 +14212,10 @@ function* reapBranchesSteps(
   const containment = candidateShas.size === 0 ? undefined : yield* readPullHeadContainmentSteps(
     containmentGit, candidateShas, eligible.some((f) => f.tipInMain === true), containmentError,
   );
+  const leftoverPullSets = opts.onLeftoverPullSetsUpdate && (yield* removeLeftoverPullSetsSteps(
+    containmentGit, opts.leftoverPullSets ?? {}, (opts.clock ?? systemClock).now(), containmentError,
+  ));
+  if (leftoverPullSets) opts.onLeftoverPullSetsUpdate?.(leftoverPullSets.firstSeen);
   const pullStates = containment && (yield* readContainingPullStatesSteps(
     exec, owner, repo, containment.pullsByTip, containment.headShas, containmentError,
   ));
@@ -14387,6 +14395,11 @@ function* reapBranchesSteps(
       held_branches: plan.hold,
       kept_reversible_close_branches: keptReversibleClose,
       kept_handoff_receipt_branches: keptHandoffReceipts,
+      ...(leftoverPullSets && {
+        leftover_pull_sets_removed: leftoverPullSets.removedSets,
+        leftover_pull_refs_removed: leftoverPullSets.removedRefs,
+        leftover_pull_sets_waiting: Object.keys(leftoverPullSets.firstSeen).length,
+      }),
       reasons,
     });
   }
@@ -33431,6 +33444,10 @@ function* automaticBranchReapSteps(
       noPrHeadShaCache: state.noPrHeadShas ? new Map(Object.entries(state.noPrHeadShas)) : undefined,
       onNoPrHeadCacheUpdate: (next) => {
         state.noPrHeadShas = next;
+      },
+      leftoverPullSets: state.leftoverPullSets,
+      onLeftoverPullSetsUpdate: (next) => {
+        state.leftoverPullSets = next;
       },
     }, hostWorktreeGitAsync, exec);
   } catch (e) {

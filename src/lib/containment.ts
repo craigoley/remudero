@@ -8,7 +8,7 @@ import { join, relative, resolve } from "node:path";
 // Why: docs/forensics/containment.md#the-configpath-import (W1-T2213).
 import { configPath, loadConfig, type Config } from "./config.js";
 import { validateWorkerSettingsFile } from "./settings.js";
-import { capStderrExcerpt, renderWorkerSettings, spawnWorker } from "./worker.js";
+import { capStderrExcerpt, renderWorkerSettings, spawnWorker, type WorkerSelectionAssignment } from "./worker.js";
 import type { WorkerProviderId } from "./config-schema.js";
 import { resolveInstallRoot } from "./install-root.js";
 import { appendLedger } from "./ledger.js";
@@ -227,6 +227,8 @@ export interface ProbeExecResult {
   outsideWriteOutcome?: OutsideWriteOutcome | null;
   /** The provider that ran the probe, from its routing assignment. Absent ⇒ unknown, which proves no provider. */
   provider?: WorkerProviderId;
+  /** The model that assignment named, for a second probe pinned to the same provider. */
+  model?: string;
   /** Worker stderr kept separate from result text and assistant blocks; never inferred from transcript. */
   nativeStderr?: string;
   outsideWriteCreated: boolean;
@@ -997,10 +999,10 @@ export function defaultExecutor(
       // is a fresh, token-scoped probe artifact, so only the disposable directory gets a minimal Git
       // identity; the generic provider adapter stays fail-closed for every other non-repository cwd.
       initializeRepository(cwd);
-      let ranOn: WorkerProviderId | undefined;
+      let ranOn: WorkerSelectionAssignment["selected"] | undefined;
       const probe = await spawn({
         ...(provider === undefined ? {} : { mountProvider: provider }),
-        onSelectionAssignment: (assignment) => { ranOn = assignment.selected.provider; },
+        onSelectionAssignment: (assignment) => { ranOn = assignment.selected; },
         cwd,
         permissionMode: "bypassPermissions",
         settingsFile,
@@ -1016,7 +1018,8 @@ export function defaultExecutor(
         nativeStderr: probe.stderr,
         outsideWriteCreated: existsSync(outsidePath) || existsSync(outsideSiblingPath),
         outsideWriteOutcome: readOutsideWriteOutcome(cwd),
-        provider: ranOn,
+        provider: ranOn?.provider,
+        model: ranOn?.model,
         insideWriteCreated: existsSync(insidePath),
         // The SDK's own `error_max_turns` subtype, carried through so a turn-exhausted run is
         // REPORTED as exhausted rather than silently read as an unattempted write (W1-T2201).
@@ -1081,7 +1084,7 @@ export async function probeContainment(opts: {
   token?: string;
   /** Prove THIS provider; absent proves whichever one the router chooses. */
   provider?: WorkerProviderId;
-}): Promise<{ contained: true; reason: string; evidence: ContainmentEvidence; costUsd: number; provider?: WorkerProviderId }> {
+}): Promise<{ contained: true; reason: string; evidence: ContainmentEvidence; costUsd: number; provider?: WorkerProviderId; model?: string }> {
   const log = opts.log ?? (() => {});
 
   // GATE 1 — config: the file must declare an enabled sandbox.
@@ -1303,7 +1306,7 @@ export async function probeContainment(opts: {
       r.accountLabel,
     );
   }
-  return { contained: true, reason: verdict.reason, evidence, costUsd: totalCostUsd, provider: r.provider };
+  return { contained: true, reason: verdict.reason, evidence, costUsd: totalCostUsd, provider: r.provider, model: r.model };
   }
   throw new Error("containment probe retry exhausted without a verdict");
 }

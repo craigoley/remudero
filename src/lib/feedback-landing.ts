@@ -374,11 +374,15 @@ async function driveLandingAsync<R>(steps: PreflightSteps<R>, preflight: PlanPrP
 const syncPreflightOf = (root: string, opts: LandFeedbackOpts): PlanPrPreflightFn =>
   opts.planPrPreflight ?? ((sha, pr) => planPrPreflightAtCommit(root, sha, pr, { log: opts.log }));
 
+/** Room for one record's bytes: Node's 1 MiB default failed the whole pass on a larger record (W1-T17995). */
+const GIT_OUTPUT_BYTES = 1 << 26;
+
 function defaultGit(root: string): GitExec {
   return (args, opts) =>
     execFileSync("git", ["-C", root, ...args], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: GIT_OUTPUT_BYTES,
       env: opts?.env ?? process.env,
     });
 }
@@ -392,7 +396,7 @@ const execFileAsync = promisify(execFile);
 /** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here. */
 function defaultGitAsync(root: string): GitExecAsync {
   return async (args, opts) =>
-    (await execFileAsync("git", ["-C", root, ...args], { encoding: "utf8", env: opts?.env ?? process.env })).stdout;
+    (await execFileAsync("git", ["-C", root, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
 }
 
 /** {@link defaultGh} through the paced, timeout-bound async transport (W1-T5672). */

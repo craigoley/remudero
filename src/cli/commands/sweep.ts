@@ -48,7 +48,7 @@ import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSeque
 import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
 import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
-import { failureRecordingPoster, refreshHeadAtEligibility, reviewedHeadArmContext, reviewerCodeFreshnessAtHarness, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, withdrawArmIfVerdictRefusesAsync, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
+import { failureRecordingPoster, opsScopeAtPrMergeBase, refreshHeadAtEligibility, reviewedHeadArmContext, reviewerCodeFreshnessAtHarness, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, withdrawArmIfVerdictRefusesAsync, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
@@ -169,9 +169,13 @@ export interface SweepCommandHost {
   };
 }
 
-/** W1-T14628: a sweep fix round's deps with the writer of the PR's one fix-round comment, unless the caller handed its own. */
-export function sweepFixRungDeps<D extends { upsertFixRoundComment?: FixRoundCommentWriter }>(deps: D) {
-  return { ...deps, upsertFixRoundComment: deps.upsertFixRoundComment ?? upsertFixRoundComment };
+/** W1-T14628: a sweep fix round's deps with the writer of the PR's one fix-round comment, unless the caller handed its own.
+ *  W1-T18018: with `round`, also the reviewer's own read of the scope at a head's merge base. */
+export function sweepFixRungDeps<D extends { upsertFixRoundComment?: FixRoundCommentWriter }>(deps: D,
+  round?: { taskId: string; worktreePath: string; config?: { root: string } }) {
+  return { ...deps, upsertFixRoundComment: deps.upsertFixRoundComment ?? upsertFixRoundComment,
+    ...(round === undefined ? {} : {
+      readScopeAtMergeBase: (headSha: string) => opsScopeAtPrMergeBase(round.taskId, headSha, round.worktreePath, round.config?.root, undefined) }) };
 }
 
 async function readSweepPlanFilingDiff(headSha: string, checkout: string): Promise<PlanFilingDiffAtHead> {
@@ -792,7 +796,7 @@ export function buildSweepEffects(
         taskContractAdvanceAtHead(reviewRepoDir, pr) }),
     createFixRungWorktreeImpl: createFixRungWorktreeWithToolchain,
     captureWorktreeSnapshotImpl: captureWorktreeSnapshotViaGit,
-    runFixRungImpl: (opts) => runFixRung({ ...opts, deps: sweepFixRungDeps({ ...opts.deps, writeFixCensusSnapshot: writeFixCensusSnapshotAsync }) }),
+    runFixRungImpl: (opts) => runFixRung({ ...opts, deps: sweepFixRungDeps({ ...opts.deps, writeFixCensusSnapshot: writeFixCensusSnapshotAsync }, opts) }),
     runPlanScopedFixRoundImpl: runPlanScopedFixRound,
     lintPlanForReviewImpl: (headCheckoutDir: string) => lintPlanForReview(headCheckoutDir, undefined, undefined, { log: deps.log }),
     materializePlanRoundWorktreeImpl: materializePlanRoundWorktree,
