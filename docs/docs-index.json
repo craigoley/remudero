@@ -116,6 +116,12 @@
       "grepHint": "Audit fixtures"
     },
     {
+      "path": "docs/audits/campaign-shard-writers.md",
+      "title": "Campaign shard writers and projection vocabulary",
+      "summary": "The checkout defines one campaign shard writer and one progress projection, with no production callers of either.",
+      "grepHint": "Campaign shard writers and projection vocabulary"
+    },
+    {
       "path": "docs/audits/flow-gardener-whole-file-hang-2026-11.md",
       "title": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)",
       "summary": "The cold whole-file run passed all 11 tests inside the worker sandbox. The historical hang was not reproduced at the audited HEAD.",
