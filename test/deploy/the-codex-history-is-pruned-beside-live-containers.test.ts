@@ -163,6 +163,41 @@ test("free pages are given back in steps where the database is in incremental au
   assert.ok(statSync(file).size < before / 10, `${before} -> ${statSync(file).size}`);
 });
 
+test("a step that gives free pages back ends when its time is up, and every page still goes back", (t) => {
+  const h = home(t, { autoVacuum: 2 });
+  h.state.exec("BEGIN"); h.history.exec("BEGIN");
+  for (let i = 0; i < 155; i++) thread(h, `gone-${i}`, 30);
+  h.state.exec("COMMIT"); h.history.exec("COMMIT");
+  h.history.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  // The disk is quick while the steps grow, and then every page takes 0.5 ms, as on a busy host.
+  const slowDisk = join(h.root, "slow-disk.mjs");
+  writeFileSync(slowDisk, `import { DatabaseSync } from "node:sqlite";
+    const prepare = DatabaseSync.prototype.prepare;
+    let pages = 0;
+    DatabaseSync.prototype.prepare = function (sql) {
+      const statement = prepare.call(this, sql);
+      if (!sql.includes("incremental_vacuum")) return statement;
+      const iterate = function* () {
+        for (const row of statement.iterate()) {
+          if (++pages > 3700) for (const until = performance.now() + 0.5; performance.now() < until;);
+          yield row;
+        }
+      };
+      return { iterate, all: () => [...iterate()] };
+    };`);
+  const file = join(h.codex, "thread_history_1.sqlite");
+  const before = statSync(file).size;
+  const from = Date.now();
+  const r = prune(h, [], { NODE_OPTIONS: `--import ${slowDisk}` });
+  const took = Date.now() - from;
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /thread_history_1\.sqlite now: .* of which 0\.0MiB is free/);
+  h.history.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  assert.ok(statSync(file).size < before / 10, `${before} -> ${statSync(file).size}`);
+  const longest = Number(/longest lock (\d+)ms/.exec(r.stdout)?.[1]);
+  assert.ok(longest < took / 5, `the longest lock took ${longest} of ${took} ms`);
+});
+
 /** `count` old threads with one small history row each: a batch waits 20 ms at least, so 20,000 outlast 4 seconds. */
 function backlog(h: Home, count: number): void {
   h.state.exec("BEGIN"); h.history.exec("BEGIN");
