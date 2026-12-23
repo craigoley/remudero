@@ -606,6 +606,7 @@ export interface WorkerSelectionAssignment {
     propensity?: RoutingPropensity;
     experiment?: ExperimentIntentionToTreat;
     model_trial?: ModelTrialAssignment;
+    model_trial_elsewhere?: ModelTrialAssignment; // the task's trial, on a call that went to another provider
   };
   candidates: Array<{
     provider: WorkerProviderId;
@@ -1991,7 +1992,7 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
-      ...(args.modelTrial && input.provider === "claude" ? { model_trial: args.modelTrial } : {}),
+      ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
   };
