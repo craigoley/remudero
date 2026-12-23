@@ -77,7 +77,7 @@ const FILER_MODULES: Readonly<Record<string, string>> = {
   "fix-lane": "fix-lane-gardener", redesign: "redesign-gardener", "queue-judge": "queue-judge-gardener",
 };
 /** Known to read the public plan alone. An entry whose garden gains an ops read must be deleted. */
-const NO_OPS_READ: Readonly<Record<string, string>> = { "queue-judge": "effect not measured" };
+const NO_OPS_READ: Readonly<Record<string, string>> = {};
 const OPS_READ = /\b(?:readEscalationOpsSnapshot|readOpsSnapshotForDedupe|withOpsSnapshot|readOpsCatalogSnapshotAsync|withCiFrictionDestinationPlan|ladderOpsReader)\(|\breadOpsPlan: ops\.read\b|\bplanInventory\([^()]*,[^()]*,[^()]*\)/;
 
 test("every registered garden that files tasks reads the ops catalog or is a named exception", () => {

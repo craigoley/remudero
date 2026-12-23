@@ -943,6 +943,16 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["converged", "not_converged"],
   },
   {
+    // W1-T18472: the base run of a new test that never reached the merge-base checkout says nothing about the change.
+    step: "review.base_tests_not_copied",
+    meaning:
+      "A review's merge-base checkout lacks a new test that a proof names, so that proof's base run cannot find it. " +
+      "Fields: `head_sha`, `pr_number` and `tests`, one `file`, `title` and `why` each (the file is under no test folder " +
+      "registered in contracts/target-profiles.json, or its copy failed). Nothing decides on it.",
+    writer: ["reviewCommand"],
+    outcomes: ["not_copied"],
+  },
+  {
     // W1-T14987: a serve handoff the spacing would have held ran at once, because a merge changed only serve's own code.
     step: "serve.handoff_spacing_waived",
     meaning:
@@ -980,6 +990,36 @@ const SEED_ROWS: readonly SeedRow[] = [
       "A row with `flip: true` is one same-input flip that never reached the fix lane. Nothing decides on the row.",
     writer: ["runReview"],
     outcomes: ["agreed", "flip"],
+  },
+  {
+    // W1-T18047: whether the failure a merged record names became rarer.
+    step: "after_check.verdict",
+    meaning:
+      "The one verdict on a merged record's `after_check`, written when the second window is complete, about 7.5 days after the " +
+      "merge. `checked_task` and `checked_step` say what was measured; `before` and `after` are that step's rows in the 7 days " +
+      "before the merge and in 7 days from 12 hours after it. `compared` steps had a similar size, and `fell_as_far` of them " +
+      "fell at least as much. `shared_with` names other merged records aimed at the same step, and then none is credited alone. " +
+      "`why` says what evidence was missing. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["fell", "did_not_fall", "not_measured"],
+  },
+  {
+    step: "after_check.shared",
+    meaning:
+      "A merged record that already had its `after_check.verdict` now shares it: `shared_with` names every record aimed at the " +
+      "same step whose windows overlap, with those merged after the verdict. None of them is credited alone. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["fell", "did_not_fall", "not_measured"],
+  },
+  {
+    step: "after_check.scorecard",
+    meaning:
+      "The plan garden's daily count of records merged in the last `window_days` days: how many `named` a step to reduce, how " +
+      "many did not, how many verdicts are `waiting` for their window, and each verdict. `not_measured_why` counts each reason; " +
+      "a record that named no step counts there as `no-step-named`. `error` stands in for the counts " +
+      "when the day's pass failed. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["counted", "error"],
   },
 ];
 
