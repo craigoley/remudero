@@ -408,6 +408,33 @@ function rowFiles(r: Record<string, unknown>): string[] {
 /** W1-T13428: a row the scout gardener itself wrote, which is never a symptom. */
 const scoutWrote = (r: Record<string, unknown>): boolean => (r.gardener_origin as { name?: unknown } | undefined)?.name === "scout";
 
+/** What a wait row waits on: its pull request at one head, with the reason it gives. Undefined: the row names no pull request. */
+function waitSubject(r: Record<string, unknown>): string | undefined {
+  if (r.remedy !== "retry-later" || r.remedy_error !== undefined || r.pr_number === undefined) return undefined;
+  return JSON.stringify([r.step, r.pr_number, r.prior_head_sha, r.reason]);
+}
+
+/**
+ * `rows` without the ones that record a normal wait. OBSERVED 2026-12-23: 325 `automerge.direct_merge_preflight_refused`
+ * rows were filed as a failure (W1-T18288) though each said `remedy: "retry-later"`: another pull request held the same
+ * files, or a check was still running. Such a row is a failure only when it carries the error of a read that failed, or
+ * when the same head gives the same wait for a day or longer, because a wait that never ends is one.
+ */
+export function withoutScoutWaits<R extends Record<string, unknown>>(rows: readonly R[]): R[] {
+  const spans = new Map<string, { first: number; last: number }>();
+  for (const r of rows) {
+    const subject = waitSubject(r);
+    const t = rowMs(r);
+    if (subject === undefined || !Number.isFinite(t)) continue;
+    const span = spans.get(subject);
+    spans.set(subject, { first: Math.min(t, span?.first ?? t), last: Math.max(t, span?.last ?? t) });
+  }
+  return rows.filter((r) => {
+    const span = spans.get(waitSubject(r) ?? "");
+    return span === undefined || span.last - span.first >= DAY_MS;
+  });
+}
+
 /**
  * Failure-shaped steps whose rows both halves of the window hold, the newer at least as many as the older. A step over
  * its own target needs a row on every day of the window instead: a steady alarm is not rising, and a passing one ends.
@@ -500,7 +527,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const nowMs = sources.clock.now();
   const plan = sources.plan();
   const merged = sources.mergedTasks(iso(nowMs - Math.max(SCOUT_MERGED_COVERAGE_MS, 4 * SCOUT_SURVIVAL_WINDOW_MS)));
-  const symptoms = scoutSymptoms(sources.ledger(iso(nowMs - SCOUT_WINDOW_MS)), nowMs, sources.fileExists).map((s) => {
+  const symptoms = scoutSymptoms(withoutScoutWaits(sources.ledger(iso(nowMs - SCOUT_WINDOW_MS))), nowMs, sources.fileExists).map((s) => {
     if (s.files.length > 0) return s;
     const files = scoutInvestigatedWriters(sources, plan, merged, s.step);
     return files.length > 0 ? { ...s, files, investigated: true } : s;
@@ -515,7 +542,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   // Survival reads only the steps a scout-filed task names, from one window before the oldest tracked merge.
   const scoutSteps = [...new Set(plan.all.flatMap((t) => (typeof t.origin === "string" && t.origin.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
   const oldestMerge = Math.min(nowMs, ...plan.all.flatMap((t) => (t.origin?.startsWith("scout:") && merged.has(t.id) ? [merged.get(t.id)!] : [])));
-  const survivalRows = scoutSteps.length === 0 ? [] : sources.ledger(iso(oldestMerge - SCOUT_SURVIVAL_WINDOW_MS), scoutSteps);
+  const survivalRows = scoutSteps.length === 0 ? [] : withoutScoutWaits(sources.ledger(iso(oldestMerge - SCOUT_SURVIVAL_WINDOW_MS), scoutSteps));
   const { outcome, tracked } = scoutSurvival(plan, merged, survivalRows, nowMs);
   const { rederive, left } = scoutDrafts(sources, plan, merged);
   const recent = recentScoutSteps(survivalRows, nowMs);
@@ -687,7 +714,7 @@ export function scoutGardenSpec(
     const running = drafts.length === 0 ? new Set<string>() : active ?? requireScoutRuns(full);
     const nowMs = clock.now();
     const retiringSteps = drafts.filter((d) => d.retire).map((d) => d.step);
-    const recent = retiringSteps.length === 0 ? new Set() : recentScoutSteps(full.ledger(iso(nowMs - SCOUT_WINDOW_MS), retiringSteps), nowMs);
+    const recent = retiringSteps.length === 0 ? new Set() : recentScoutSteps(withoutScoutWaits(full.ledger(iso(nowMs - SCOUT_WINDOW_MS), retiringSteps)), nowMs);
     const rewrites: Array<{ rel: string; step: string; origin: string; text: string; retired?: boolean }> = [];
     for (const draft of drafts) {
       if (running.has(draft.id) || (draft.retire && recent.has(draft.step))) continue;
