@@ -1039,6 +1039,7 @@ import {
   planArchitectPrompt,
   planCommitMessage,
 } from "./lib/plan-architect.js";
+import { tasksAnsweringNotes } from "./lib/product-notes.js";
 import {
   approveBatch,
   approveBatchCommitMessage,
@@ -36265,6 +36266,9 @@ export async function planCommand(
     // propose
     log("plan.verdict", { action: "propose", detail: decision.detail, files: decision.files });
     say(formatPlanVerdictLine(mode, decision));
+    // W1-T18324: which task answers which operator note, so the note can show its task.
+    const noteTasks = tasksAnsweringNotes(worktreePath, decision.files, brief, reservedIds);
+    if (noteTasks) log("plan.note_tasks", { tasks: noteTasks });
     const commitMessage = planCommitMessage({ decision, mode, brief });
     // W1-T12213: a changed file is committed in the repository that holds it, so a proposal can open one pull
     // request in each repository. With no host file there is one side: today's lane in the public repository.
