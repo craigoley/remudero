@@ -47,7 +47,7 @@ function assertProducerAwareCiScheduling(job: { if?: string | boolean; needs?: s
     assert.equal(job.if, undefined, "an independent required matrix remains unconditional");
     return;
   }
-  assert.deepEqual(job.needs, ["commitlint"], "only the same-run producer may precede the required matrix");
+  assert.deepEqual(job.needs, ["squash-trailer-gate"], "only the same-run producer may precede the required matrix");
   assert.equal(job.if, "${{ always() && !cancelled() }}", "producer failure or skip cannot suppress the required matrix");
 }
 
@@ -107,12 +107,12 @@ test("every ceiling main is measured against is one a PR is ALSO measured agains
 
 test("main ceiling fixture rejects skipped matrix scheduling", () => {
   for (const job of [
-    { needs: ["commitlint"] },
-    { needs: ["commitlint"], if: "github.event_name == 'pull_request'" },
-    { needs: ["commitlint"], if: "${{ success() }}" },
+    { needs: ["squash-trailer-gate"] },
+    { needs: ["squash-trailer-gate"], if: "github.event_name == 'pull_request'" },
+    { needs: ["squash-trailer-gate"], if: "${{ success() }}" },
     { needs: ["other"], if: "${{ always() && !cancelled() }}" },
     { if: "${{ always() && !cancelled() }}" },
   ]) assert.throws(() => assertProducerAwareCiScheduling(job));
   assert.doesNotThrow(() => assertProducerAwareCiScheduling({}));
-  assert.doesNotThrow(() => assertProducerAwareCiScheduling({ needs: ["commitlint"], if: "${{ always() && !cancelled() }}" }));
+  assert.doesNotThrow(() => assertProducerAwareCiScheduling({ needs: ["squash-trailer-gate"], if: "${{ always() && !cancelled() }}" }));
 });
