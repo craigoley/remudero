@@ -101,6 +101,15 @@ export function readMemoryTotal(read: (path: string) => string = (path) => readF
  */
 export function readMemoryHeadroom(read: (path: string) => string = (path) => readFileSync(path, "utf8"),
   darwin: { platform?: NodeJS.Platform; vmStat?: () => string | undefined } = {}): number | undefined {
+  const { host, container } = readMemoryRoom(read, darwin);
+  return host === undefined || container === undefined ? host ?? container?.free : Math.min(host, container.free);
+}
+
+/** The two readings {@link readMemoryHeadroom} takes the smaller of: what the host can hand out, and what this container can still hold. */
+export interface MemoryRoom { host?: number; container?: { free: number; limit: number } }
+
+export function readMemoryRoom(read: (path: string) => string = (path) => readFileSync(path, "utf8"),
+  darwin: { platform?: NodeJS.Platform; vmStat?: () => string | undefined } = {}): MemoryRoom {
   const readings: number[] = [];
   // W1-T9952: macOS has neither file; its reading is vm_stat's reclaimable pages, read only on darwin and only through
   // a reader the caller hands in, so no daemon-loop caller of this default ever spawns (test-slot admission does).
@@ -114,14 +123,16 @@ export function readMemoryHeadroom(read: (path: string) => string = (path) => re
   } catch {
     // No /proc (macOS): the host reading is skipped.
   }
+  const host = readings.length === 0 ? {} : { host: Math.min(...readings) };
   try {
     const current = Number(read("/sys/fs/cgroup/memory.current").trim());
     const bounds = ["memory.high", "memory.max"].map((name) => Number(read(`/sys/fs/cgroup/${name}`).trim())).filter(Number.isFinite);
-    if (Number.isFinite(current) && bounds.length > 0) readings.push(Math.min(...bounds) - current + droppableCacheBytes(read));
+    const limit = Math.min(...bounds);
+    if (Number.isFinite(current) && bounds.length > 0) return { ...host, container: { free: limit - current + droppableCacheBytes(read), limit } };
   } catch {
     // No cgroup v2 here (a host process, macOS): the host reading alone stands.
   }
-  return readings.length === 0 ? undefined : Math.min(...readings);
+  return host;
 }
 
 /** The darwin `vm_stat` report, or undefined when it cannot be read (bounded spawn; memory then closes no slot). */
@@ -587,7 +598,7 @@ export interface LowPriorityCommand {
   priority: "nice+ionice" | "nice" | "none";
 }
 
-export type OutOfMemoryChildKind = "worker" | "test" | "typecheck";
+export type OutOfMemoryChildKind = "worker" | "test" | "typecheck" | "log-read";
 export interface OutOfMemoryPriorityPorts {
   platform?: NodeJS.Platform;
   read?: (path: string) => string;
@@ -595,7 +606,7 @@ export interface OutOfMemoryPriorityPorts {
   noted?: Set<string>;
 }
 
-const outOfMemoryRanks = { daemon: 0, worker: 1, test: 2, typecheck: 3 } as const;
+const outOfMemoryRanks = { daemon: 0, worker: 1, test: 2, typecheck: 3, "log-read": 3 } as const;
 const notedOutOfMemoryRefusals = new Set<string>();
 
 /** Raise only the child, dividing the daemon's remaining kernel raise range evenly by redo cost. */
