@@ -215,10 +215,31 @@ function deriveEnforcementDataCandidates(): string[] {
   const liveReaders = execFileSync("git", ["ls-files", "-z"], { cwd: REPO_ROOT, encoding: "utf8" }).split("\0").filter(isReader);
   assert.deepEqual(readers, liveReaders, "the cached reader population matches the live index");
   const corpus = readers.map((f) => snapshot.read(f)).join("\n");
-  return tracked
-    .filter((f) => f.startsWith("plan/") && /\.(ya?ml|json)$/.test(f))
-    .filter((f) => corpus.includes(f) || corpus.includes(basename(f)))
-    .sort();
+  return planFilesNamedIn(corpus, tracked.filter((f) => f.startsWith("plan/") && /\.(ya?ml|json)$/.test(f))).sort();
+}
+
+/**
+ * The `files` whose full path or basename appears in `corpus`, as `corpus.includes` finds them, in ONE pass (W1-T18335):
+ * searching for each of 6,251 plan files in 43 MB of source took 268 CPU seconds. Every name ends in one of three
+ * extensions, so only the text before each extension can hold one, and every suffix of that text is looked up.
+ */
+function planFilesNamedIn(corpus: string, files: readonly string[]): string[] {
+  const filesByName = new Map<string, string[]>();
+  let longest = 0;
+  for (const file of files) {
+    for (const name of new Set([file, basename(file)])) {
+      filesByName.set(name, [...(filesByName.get(name) ?? []), file]);
+      longest = Math.max(longest, name.length);
+    }
+  }
+  const named = new Set<string>();
+  for (const extension of corpus.matchAll(/\.(?:ya?ml|json)/g)) {
+    const end = extension.index + extension[0].length;
+    for (let start = Math.max(0, end - longest); start <= extension.index; start++) {
+      for (const file of filesByName.get(corpus.slice(start, end)) ?? []) named.add(file);
+    }
+  }
+  return files.filter((file) => named.has(file));
 }
 
 /**
@@ -242,6 +263,29 @@ function findUnexplainedGaps(
     );
   });
 }
+
+test("W1-T18335 criterion 1: the plan files a source names are found in one pass, however many plan files there are", (t) => {
+  const files = Array.from({ length: 500 }, (_, i) => `plan/store/record-${i}.yaml`);
+  const corpus = `read("plan/store/record-7.yaml"); join(dir, "record-499.yaml");`;
+  const passes = t.mock.method(String.prototype, "matchAll");
+  const searches = t.mock.method(String.prototype, "includes");
+  const found = planFilesNamedIn(corpus, files);
+  const counts = [passes, searches].map((spy) => spy.mock.calls.filter((call) => String(call.this) === corpus).length);
+  t.mock.restoreAll();
+  assert.deepEqual(found, ["plan/store/record-7.yaml", "plan/store/record-499.yaml"]);
+  assert.deepEqual(counts, [1, 0]);
+});
+
+test("W1-T18335 criterion 2: a planted name is found wherever a substring search finds it, also inside a longer name", () => {
+  const files = ["plan/a.yaml", "plan/x-a.yaml", "plan/sub/a.yaml", "plan/b.yml", "plan/c.json", "plan/a.yaml.json", "plan/.yaml", "plan/d.yaml"];
+  const sources = ["", "a.yaml", "x-a.yaml", "yx-a.yaml", "plan/x-a.yaml", "plan/sub/a.yaml", "myplan/b.yml2", "c.jsonl", "a.yaml.json", "b.yaml", "c.json5 b.yml",
+    "plan/a.yam l", ".yaml", "d.yamld.yaml", "A.YAML", "plan/d.yaml", "say 'é/c.json'"];
+  for (const source of [...sources, sources.join("\n"), sources.join("")]) {
+    const expected = files.filter((file) => source.includes(file) || source.includes(basename(file)));
+    assert.deepEqual(planFilesNamedIn(source, files), expected, `in ${JSON.stringify(source)}`);
+  }
+  assert.deepEqual(planFilesNamedIn("x-a.yaml", files), ["plan/a.yaml", "plan/x-a.yaml", "plan/sub/a.yaml", "plan/.yaml"], "control: one name inside another counts");
+});
 
 test("findUnexplainedGaps: a plan data file that is neither declared nor excused is REPORTED, not silently passed", () => {
   assert.deepEqual(findUnexplainedGaps(["plan/new-gate.yaml"], ENFORCEMENT_DATA, ENFORCEMENT_DATA_EXCLUSIONS), [
