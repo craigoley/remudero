@@ -211,6 +211,7 @@ import {
 } from "./arm-auto-merge.js";
 // Pure shared gate; dispatch-governor.ts explains why drain.ts cannot share it from here (W1-T342).
 import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadTracker, type QuietHoursHoldResult } from "./dispatch-governor.js";
+import type { ProductNotesReport, ProductNotesTick } from "./product-notes.js";
 import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
 import { assertRunnable, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
@@ -1976,6 +1977,8 @@ export interface DaemonDeps {
   repositoryMaintenance?: (context: { activeLanes: number; disk: "healthy" | "low" | "unknown"; queueBusy: boolean }) => Promise<void>;
   /** W1-T15897: plans the next tasks of a drained target. Absent: a drained daemon idles as before. */
   drainedQueuePlan?: (queue: DrainedQueue) => Promise<DrainedQueueReport>;
+  /** W1-T18324: plans the operator's waiting notes on this target, whatever else is queued. */
+  planProductNotes?: (tick: ProductNotesTick) => Promise<ProductNotesReport>;
   /** Only a supervised dedicated daemon may exit into the shell's 30-minute zero-token probe. */
   idleStarvedSupervised?: boolean;
   /** True while a Console approval is queued or running in this instance; the daemon stays up for it. */
@@ -2428,6 +2431,8 @@ export interface DaemonDeps {
    *  hold, or a still-settling prior pass, leaves the marker for a later accepted pass. This module
    *  stays filesystem-free; production injects the claim (W1-T2656). */
   acknowledgeSweepWake?: () => void;
+  /** W1-T18328 — calls `onPass` with each head whose successful review GitHub reports, until the returned stop runs. */
+  watchPostedPasses?: (onPass: (headSha: string) => void) => () => void;
   /** The injected wall clock, distinct from the pacing clock above: read once per headroom check to
    *  resolve each window's hours-to-reset against the time-aware ceiling. Tests inject a fake the
    *  pacing fake can advance, so "resumes once the window resets" is provable without a real wait. */
@@ -3298,6 +3303,8 @@ export interface LightPassScope {
   readonly reviewOnly: boolean;
   /** W1-T9569: WHY the pass is review-only, so its stand-downs name it; an ordinary pass passes none. */
   readonly scope?: LightPassScopeName;
+  /** W1-T18328: with scope `posted-pass`, the one head this pass may merge. It reviews, repairs and refreshes nothing. */
+  readonly postedHead?: string;
   /** W1-T9808: present only while a restart is latched; the pass asks it before each review or fix it admits. */
   readonly admit?: RestartAdmission;
   readonly claimSweepPending?: () => boolean;
@@ -3328,10 +3335,10 @@ export function lightPassFixAdmitted(scope?: LightPassScope): boolean {
 }
 
 /** W1-T11510: may this light pass arm a ready PR? The ordinary pass, and of the review-only scopes only an
- * interphase-review pass (operator ruling 2026-11-06): an allowlist of one, so pause, drain, boot, idle and any
- * later scope stay held. Arming only — its repair lanes stay closed ({@link lightPassFixAdmitted}). */
+ * interphase-review pass (operator ruling 2026-11-06) and the merge of one posted pass (W1-T18328): an allowlist, so
+ * pause, drain, boot, idle and any later scope stay held. Arming only — its repair lanes stay closed ({@link lightPassFixAdmitted}). */
 export function lightPassArmAdmitted(scope?: LightPassScope): boolean {
-  return scope?.reviewOnly !== true || scope.scope === "interphase-review";
+  return scope?.reviewOnly !== true || scope.scope === "interphase-review" || scope.scope === "posted-pass";
 }
 
 interface InterphaseReviewClock {
@@ -5211,6 +5218,45 @@ export function startPrActionPump(
   };
 }
 
+/** W1-T18328 — A PASS POSTED ON GITHUB IS MERGED WHEN GITHUB REPORTS IT. Core's passes run back to back, so a wake that only
+ *  ends a sleep changed nothing: on 2026-12-23 a hand-posted pass waited a median 10 minutes to be noticed and 8 more to
+ *  merge. Each reported head gets its own small light pass, one at a time and beside the ordinary ones, whose two slots
+ *  ({@link LIGHT_PASSES_ALIVE}) are the wait this lane exists to skip. A stop, a pause, a latched restart or a failure
+ *  drops the head: the next sweep reads the pass itself, as it always did. */
+export function startPostedPassLane(
+  deps: Pick<DaemonDeps, "watchPostedPasses" | "sweepLight" | "checkStop" | "checkPause">,
+  admission: () => RestartAdmission | undefined,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+  hold: (scope: LightPassScope) => LightPassScope = (scope) => scope,
+): { stop: () => void; settled: () => Promise<void> } {
+  const { watchPostedPasses, sweepLight } = deps;
+  if (!watchPostedPasses || !sweepLight) return { stop: () => {}, settled: async () => {} };
+  const waiting = new Set<string>();
+  let running: Promise<void> | undefined;
+  let stopped = false;
+  const drain = async (): Promise<void> => {
+    for (const postedHead of waiting) {
+      waiting.delete(postedHead);
+      const heldBy = stopped ? "lane_stopped" : deps.checkStop?.() ? "stop" : deps.checkPause?.() ? "pause" : admission() ? "restart_latch" : undefined;
+      if (heldBy) {
+        log("daemon.sweep_light.held", { phase: "posted-pass", head_sha: postedHead, reason: heldBy });
+        continue;
+      }
+      try {
+        await sweepLight(hold({ reviewOnly: true, scope: "posted-pass", postedHead }));
+      } catch (error) {
+        log("daemon.sweep_light.failed", { phase: "posted-pass", head_sha: postedHead, error: String((error as Error)?.message ?? error) });
+      }
+    }
+  };
+  const unwatch = watchPostedPasses((headSha) => {
+    if (stopped) return;
+    waiting.add(headSha);
+    running ??= drain().finally(() => { running = undefined; });
+  });
+  return { stop: () => { stopped = true; unwatch(); }, settled: async () => { await running; } };
+}
+
 /** The newest triage PR this ledger saw opened for `feedbackId` (#10265); the guard's live read decides if it is still open. */
 export function triagePrOpenedInLedger(lines: readonly string[] | undefined, feedbackId: string): number | undefined {
   const owned = `"task_id":"TRIAGE-${feedbackId}"`;
@@ -6875,6 +6921,7 @@ export async function runDaemon(
   };
 
   // W1-T4077: stopped by `summary`, which every exit path of this function returns through.
+  const postedPassLaneRef: { stop: () => void } = { stop: () => {} };
   const prActionPumpRef: { stop: () => void; isBusy: () => boolean } = { stop: () => {}, isBusy: () => false };
   const improvementActionPumpRef: ImprovementActionPump = {
     stop: () => {}, settled: async () => {}, isBusy: () => false, activeOperation: () => undefined,
@@ -6927,7 +6974,7 @@ export async function runDaemon(
     try { if (pauseReview.clock) await stopPauseReviewClock(report); }
     catch (reason) { /* Retained in the cleanup AggregateError, after every other stop is attempted. */ failures.push(reason); }
     for (const stop of [
-      () => prActionPumpRef.stop(), () => improvementActionPumpRef.stop(), () => plainBackfill?.stop(), () => recommendationBackfill?.stop(), () => fleetLane?.stop(),
+      () => postedPassLaneRef.stop(), () => prActionPumpRef.stop(), () => improvementActionPumpRef.stop(), () => plainBackfill?.stop(), () => recommendationBackfill?.stop(), () => fleetLane?.stop(),
       () => inboxResponder?.stop(), () => gardenerRef.stop(), () => uninstallReviewLaneTransition(),
     ]) {
       try { stop(); }
@@ -7959,6 +8006,7 @@ export async function runDaemon(
     { heldBy: "restart likely, and the work would outlast the predicted restart and its drain" });
   const latchedAdmission = (): RestartAdmission | undefined =>
     signalAdmissionHolds.get(deps) ?? (restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined);
+  postedPassLaneRef.stop = startPostedPassLane(deps, latchedAdmission, log, (scope) => heapHeldLightPass(deps, log, scope)).stop;
   let sweepEndedEarly = false;
   const sweepStopsForRestart = (): boolean => {
     const stop = restartWindow !== undefined || preparedFreshnessExit !== undefined;
@@ -9709,6 +9757,38 @@ export async function runDaemon(
   const autoTriageRearmed = (): Parameters<typeof autoTriageCadence.run> | undefined =>
     lastAutoTriageSignals !== undefined && lastAutoTriageRunAtMs !== undefined &&
     daemonClock.now() - lastAutoTriageRunAtMs >= autoTriageRearmMs ? lastAutoTriageSignals : undefined;
+  /** W1-T18324: the operator's notes, at most once per poll interval, from the tick and from the timer of a long one. */
+  let lastProductNotesAtMs: number | undefined;
+  let productNotesReport: ProductNotesReport | undefined;
+  let productNotesSignature: string | undefined;
+  let productNotesMerged: MergedSet = () => false;
+  const productNotes = cadenceFlight(async (): Promise<void> => {
+    lastProductNotesAtMs = daemonClock.now();
+    try {
+      productNotesReport = await deps.planProductNotes!({
+        openPrTitles: deps.openPrTitles?.() ?? [], inPlan: (id) => plan.byId.has(id), isMerged: productNotesMerged,
+        admissionHold: () => {
+          if (!spendGatesOpen) return "spend_gates_closed";
+          const admission = holdWorkerAdmission("product_notes_plan");
+          if (admission) return admission.reason;
+          const verdict = checkDispatchGovernors(deps, dailyCostCeilingUsd);
+          return verdict && `governor:${verdict.kind}`;
+        },
+      });
+      const { outcome, notes, reason } = productNotesReport;
+      const signature = JSON.stringify([outcome, notes, reason]);
+      if (signature !== productNotesSignature && outcome !== "none") log("product_notes.plan", { repo: deps.targetRepo, outcome, notes, ...(reason ? { reason } : {}) });
+      productNotesSignature = signature;
+    } catch (e) {
+      // What stopped the read is on the row, and the next interval asks again. The daemon stays up: a note may be waiting.
+      productNotesReport = { outcome: "held", notes: [], reason: "unreadable", hold: true };
+      const error = String((e as Error)?.message ?? e);
+      if (error !== productNotesSignature) log("product_notes.plan_failed", { repo: deps.targetRepo, error });
+      productNotesSignature = error;
+    }
+  });
+  const productNotesDue = (): boolean => deps.planProductNotes !== undefined &&
+    (lastProductNotesAtMs === undefined || daemonClock.now() - lastProductNotesAtMs >= pollIntervalMs);
   // Timer starts spending rungs only after this cycle passes headroom, cost, and WIP governors.
   let spendGatesOpen = false;
   /** W1-T9321: the debts a gated tick left. Retro and auto-triage wait for the spend gates, and the retro follows
@@ -9722,6 +9802,7 @@ export async function runDaemon(
     }
     const triageDebt = autoTriageCadence.owed() ?? autoTriageRearmed();
     if (spendGatesOpen && triageDebt) paid.push(runAutoTriage(...triageDebt));
+    if (spendGatesOpen && productNotesDue()) paid.push(productNotes.run());
     return paid;
   };
   // Both buckets are read together and recorded independently every time a read succeeds, so an exhaustion of either is
@@ -11386,6 +11467,11 @@ export async function runDaemon(
       }
     }
 
+    if (deps.planProductNotes) {
+      productNotesMerged = isMerged;
+      if (productNotesDue()) await held("product_notes_plan", productNotes.run());
+    }
+
     // W1-T14600: a tick holding a lane for a target job admitted no new core task (its budget left that lane free). The
     // lane pool would await every in-flight lane before the next tick, so the job would wait for the slowest; the tick
     // paces instead, and the next one admits the job as soon as one in-flight child has settled.
@@ -11512,7 +11598,7 @@ export async function runDaemon(
       let mayPark = false;
       try {
         mayPark = !!deps.idleStarvedSupervised && spendThisTick && deps.confirmedOpenPrCount?.() === 0;
-        if (mayPark && drainedPlan?.hold && drainedPlan.dueAtMs === undefined) {
+        if (mayPark && [drainedPlan, productNotesReport].some((report) => report?.hold && report.dueAtMs === undefined)) {
           mayPark = false;
           staysUp("plan_run");
         }
@@ -11540,7 +11626,7 @@ export async function runDaemon(
         try {
           const upFor = workInThisProcess() ?? workWaitingOnDisk();
           const wait = upFor === undefined ? parkedTaskWait(planForBatch, isMerged, tickReleases.ids, idleReasons.all(), circuitBrokenThisTick) : undefined;
-          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity);
+          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity);
           if (upFor !== undefined) staysUp(upFor);
           else if (wait!.startable !== undefined) staysUp("task_can_start", wait!.startable);
           else if (wakeAtMs - daemonClock.now() < PARK_MIN_WAIT_MS) staysUp("work_due_soon");

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 import { transformSync } from "esbuild";
 import { stripComments } from "#src/lib/test-placement.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -102,4 +102,41 @@ test("comment stripping retains literals and detects executable edits", () => {
   assert.equal(executableLines(source), executableLines(source.replace("explanation", "shorter")));
   assert.notEqual(executableLines(source), executableLines(source.replace("n = 1", "n = 2")));
   assert.notEqual(executableLines(source), executableLines(source.replace("example.com", "other.test")));
+});
+
+function beforeW1T18102(): string | undefined {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before !== undefined) return before;
+  const base = git(["merge-base", "origin/main", "HEAD"]);
+  if (git(["show", `${base}:${TEST_PATH}`]).includes(
+    "W1-T18102: comment compression preserves executable code")) return undefined;
+  return git(["show", `${base}:${SOURCE_PATH}`]);
+}
+
+test("W1-T18102: comment compression preserves executable code", (t) => {
+  const before = beforeW1T18102();
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "compression preserves executable tokens and line-break boundaries");
+  const previous = countCommentLines(before, SOURCE_PATH).comments;
+  const comments = countCommentLines(source, SOURCE_PATH).comments;
+  assert.ok(previous > 0 && comments > 0, "both comment measurements have a positive control");
+  assert.ok(comments < previous, `comments must decrease: ${comments} >= ${previous}`);
+  assert.ok(Buffer.byteLength(source) < Buffer.byteLength(before), "source bytes must decrease too");
+  t.diagnostic(`comment lines: ${previous} -> ${comments}`);
+});
+
+test("W1-T18102: the compressed file keeps its executable tokens", () => {
+  const before = beforeW1T18102();
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "a changed statement must fail the shared comparator");
+  const emit = (text: string) => transformSync(text, {
+    loader: "ts", format: "esm", legalComments: "none", minifyWhitespace: true,
+  }).code;
+  assert.equal(emit(source), emit(before), "emitted JavaScript must remain unchanged");
+  assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
+    "the token comparison must accompany a real comment reduction");
 });

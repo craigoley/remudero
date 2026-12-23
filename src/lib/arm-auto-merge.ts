@@ -1105,7 +1105,13 @@ export function mergedHeadDeps(loadConfigImpl: typeof loadConfig = loadConfig, p
   return {
     judgeMergedHead: async (prUrl, headSha, wait) => {
       const { clone, root, target } = await targetOf(prUrl, headSha);
-      return judgeMergedHead(clone, target, join(root, "state", "merged-head-check.lock"), wait, ports);
+      // W1-T18348: a fresh read, because the answer that matters is minutes newer than the pass's own list.
+      const pullRequestEnded = async (): Promise<boolean> => {
+        const pr = mergeTargetFromPrUrl(prUrl)!;
+        const row = (await ghJsonAsync(singlePrRestArgs(pr.owner, pr.repo, pr.prNumber), undefined, undefined, { fresh: true, alone: true })) as { state?: unknown } | undefined;
+        return row?.state === "closed";
+      };
+      return judgeMergedHead(clone, target, join(root, "state", "merged-head-check.lock"), wait, { pullRequestEnded, ...ports });
     },
     mergedHeadMoved: async (prUrl, judged) => {
       const { clone, target } = await targetOf(prUrl, judged.headSha);
@@ -1813,6 +1819,11 @@ function* ownFilesRefreshSteps(
       `${merged.mainSha}, which changed its files ${own.files.join(",")} — not updated: ${prUrl}`);
     return { proceed: true, ...(bound !== undefined ? { bound } : {}), mergedHead: { judged: merged, refresh } };
   }
+  if (merged?.ended) {
+    deps.say(`automerge.direct_merge_preflight_refused (W1-T18348): ${merged.reason} — not updated: ${prUrl}`);
+    return { proceed: false, result: { outcome: "direct-merge-preflight-refused", ...context,
+      directMergePreflight: { ...baseEvidence, ...refresh, mergedHead: merged, remedy: "retry-later" } } };
+  }
   if (merged?.verdict === "running") {
     deps.say(`automerge.direct_merge_preflight_refused (W1-T17930): ${merged.reason} — not updated, asked again on a later pass: ${prUrl}`);
     return { proceed: false, result: { outcome: "direct-merge-preflight-refused", ...context,
@@ -1838,6 +1849,8 @@ function* mergedHeadSteps(
     const landed = yield* alreadyMerged();
     if (landed !== undefined) return landed;
     const judged = yield* step(() => deps.judgeMergedHead!(prUrl, headSha, !sweep));
+    // W1-T18348: it ended while its suites ran. A merge is reported as one; a closed pull request is left as it is.
+    if (judged.ended) return (yield* alreadyMerged()) ?? judged;
     return judged.headSha === headSha ? judged : { ...judged, verdict: "cannot-run", reason: `the check judged head ${judged.headSha}, not ${headSha}` };
   } catch (e) {
     // Reason: a check that threw gave no answer, so the branch is updated with the cause on its row.

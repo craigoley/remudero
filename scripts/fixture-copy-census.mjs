@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { createScanner, SyntaxKind as K } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind as K } from "typescript/ast";
 
 /** Every signature this census tracks, in the fixed order the baseline JSON's keys must match
  *  exactly (see the "no key drift" test in test/fixture-copy-census.test.ts). */
