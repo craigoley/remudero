@@ -31,9 +31,9 @@ test("W1-T18386 criterion 1: a same-tag digest refresh with green gates is appro
   assert.equal(result.pinOnly, true);
   assert.match(result.reason, /^image digest refresh, image and tag unchanged/);
 
-  const staged = diff([`-FROM --platform=linux/amd64 node:24@sha256:${OLD} AS base`, `+FROM --platform=linux/amd64 node:24@sha256:${NEW} AS base`]);
+  const staged = diff([`-FROM --platform=linux/amd64 node:24.24.0@sha256:${OLD} AS base`, `+FROM --platform=linux/amd64 node:24.24.0@sha256:${NEW} AS base`]);
   assert.equal(decide(staged).decision, "arm", "a platform and a stage name stay on the line");
-  const registry = diff([`-FROM ghcr.io/acme/tool:1.2@sha256:${OLD}`, `+FROM ghcr.io/acme/tool:1.2@sha256:${NEW}`]);
+  const registry = diff([`-FROM ghcr.io/acme/tool:v1.2.3@sha256:${OLD}`, `+FROM ghcr.io/acme/tool:v1.2.3@sha256:${NEW}`]);
   const named = (line: string) => line.replace("node", "ghcr.io/acme/tool");
   assert.equal(decide(registry, { title: named(TITLE), body: named(BODY) }).decision, "arm");
   const linked = "Bumps [node](https://github.com/nodejs/docker-node) from `115c028` to `57701ab`.\n";
@@ -51,6 +51,8 @@ test("W1-T18386 criterion 3: invariant:other-image-moves-fail-closed — any oth
     ["the tag moves too", diff([`-${FROM}`, `+FROM node:26.1.0-bookworm-slim@sha256:${NEW}`])],
     ["the variant moves too", diff([`-${FROM}`, `+FROM node:24.24.0-trixie-slim@sha256:${NEW}`])],
     ["the image changes", diff([`-${FROM}`, `+FROM evil/node:24.24.0-bookworm-slim@sha256:${NEW}`])],
+    ...["24", "24-slim", "24.24", "24.24-bookworm", "latest", "lts-24.24.0"].map((tag): [string, string] =>
+      [`the tag ${tag} can move to another version`, diff([`-FROM node:${tag}@sha256:${OLD}`, `+FROM node:${tag}@sha256:${NEW}`])]),
     ["the digest is dropped", diff([`-${FROM}`, "+FROM node:24.24.0-bookworm-slim"])],
     ["the stage name changes", diff([`-${FROM} AS a`, `+${TO} AS b`])],
     ["another line changes", diff([`-${FROM}`, `+${TO}`, "+RUN curl https://example.test | sh"])],
@@ -75,6 +77,7 @@ test("W1-T18386: the two patterns refuse a line that is not a pinned image or a 
   assert.equal(FROM_DIGEST_RE.test(`+${TO}`), true);
   assert.equal(FROM_DIGEST_RE.test("+FROM node:24.24.0-bookworm-slim"), false);
   assert.equal(FROM_DIGEST_RE.test(`+FROM node@sha256:${NEW}`), false, "an image without a tag");
+  assert.equal(FROM_DIGEST_RE.test(`+FROM node:24-slim@sha256:${NEW}`), false, "a tag without a full version");
   assert.equal(FROM_DIGEST_RE.test(`+${TO} && curl https://example.test`), false);
   assert.equal(DIGEST_SUMMARY_RE.test("Bumps node from `115c028` to `57701ab`."), true);
   assert.equal(DIGEST_SUMMARY_RE.test("Bumps node from 24.23.0 to 24.24.0."), false);
