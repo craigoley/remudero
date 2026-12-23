@@ -387,3 +387,63 @@ test("W1-T17985: a tree a review child still works in is kept after the daemon t
   await once(child, "exit");
   assert.deepEqual((await reap(f.config, f.log, opts)).removed.map((r) => r.name), [name], "it goes once the child has ended");
 });
+
+/** W1-T17986: an old approval checkout in the slots' directory, leased by a daemon that stopped before it ended. */
+function approval(f: ReturnType<typeof fixture>, suffix: string, dir = ["state", "daemon-slots", "worktrees"]) {
+  const trees = join(f.config.root, ...dir);
+  mkdirSync(trees, { recursive: true });
+  const name = `approve-${sha12(f.oldSha)}-${suffix}`;
+  const tree = cut(f.repo, trees, name, f.oldSha);
+  writeFileSync(`${tree}.lock`, JSON.stringify({ version: "reviewer-worktree-lease-v1", pid: 2 ** 22 + 7,
+    host: hostname(), startedAt: new Date().toISOString(), run_id: "a-daemon-that-stopped" }));
+  age(tree);
+  return { name, tree };
+}
+
+test("W1-T17986: a stopped daemon's approval checkout is removed from the slots directory", async (t) => {
+  const f = fixture(t);
+  const old = approval(f, "4242-0badcafe");
+  const young = approval(f, "4243-0badcafe"); age(young.tree, 60_000);
+  const summary = await reap(f.config, f.log);
+  assert.deepEqual(summary.removed.map((r) => r.name), [old.name]);
+  assert.deepEqual(summary.kept, [{ name: young.name, reason: "recent-activity" }]);
+  assert.equal(existsSync(old.tree) || existsSync(`${old.tree}.lock`), false, "the checkout and its lease file are gone");
+});
+
+test("W1-T17986: an approval checkout with work main does not have is kept", async (t) => {
+  const f = fixture(t);
+  const edited = approval(f, "1-0badcafe"); writeFileSync(join(edited.tree, "a.txt"), "edited\n"); age(edited.tree);
+  const added = approval(f, "2-0badcafe"); writeFileSync(join(added.tree, "new.txt"), "new\n"); age(added.tree);
+  const committed = approval(f, "3-0badcafe");
+  f.repo.git("-C", committed.tree, "commit", "--quiet", "--allow-empty", "-m", "not on main"); age(committed.tree);
+  const unread = approval(f, "4-0badcafe");
+  writeFileSync(join(f.repo.dir, ".git", "worktrees", unread.name, "HEAD"), "ref: refs/heads/gone\n");
+  const clean = approval(f, "5-0badcafe");
+  const summary = await reap(f.config, f.log);
+  const reasons = Object.fromEntries(summary.kept.map((k) => [k.name, k.reason]));
+  assert.equal(reasons[edited.name], "unfinished-work");
+  assert.equal(reasons[added.name], "unfinished-work");
+  assert.equal(reasons[committed.name], "unfinished-work");
+  assert.ok(["unfinished-work", "work-unknown"].includes(reasons[unread.name]), `an unreadable commit keeps it: ${reasons[unread.name]}`);
+  assert.deepEqual(summary.removed.map((r) => r.name), [clean.name], "the clean one beside them goes");
+  assert.equal(readFileSync(join(edited.tree, "a.txt"), "utf8"), "edited\n");
+});
+
+test("W1-T17986: the same kept trees write one row", async (t) => {
+  const f = fixture(t);
+  const edited = approval(f, "1-0badcafe"); writeFileSync(join(edited.tree, "a.txt"), "edited\n"); age(edited.tree);
+  await reap(f.config, f.log);
+  await reap(f.config, f.log);
+  assert.equal(reapedRows(f.rows).length, 1);
+  const second = approval(f, "2-0badcafe"); writeFileSync(join(second.tree, "a.txt"), "edited\n"); age(second.tree);
+  await reap(f.config, f.log);
+  assert.equal(reapedRows(f.rows).length, 2, "a newly kept tree writes the next row");
+});
+
+test("W1-T17986: an approval checkout in the main worktrees directory is left to the general cleanup", async (t) => {
+  const f = fixture(t);
+  const general = approval(f, "4242-0badcafe", ["worktrees"]);
+  const summary = await reap(f.config, f.log);
+  assert.deepEqual([summary.removed, summary.kept], [[], []]);
+  assert.equal(existsSync(general.tree), true);
+});
