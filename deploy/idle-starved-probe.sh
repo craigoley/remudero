@@ -37,7 +37,7 @@ done
 for pattern in "$state"/approval-jobs/*.json; do
   if [ -e "$pattern" ]; then exit 10; fi
 done
-for path in "$state/inbox-threads.jsonl" "$state/inbox-proposals.json" "$state/RESTART_REQUESTED"; do
+for path in "$state/inbox-threads.jsonl" "$state/inbox-proposals.json" "$state/RESTART_REQUESTED" "$state"/product-notes/*.json; do
   if [ -e "$path" ] && ! [ "$path" -ot "$marker" ]; then exit 10; fi
 done
 
