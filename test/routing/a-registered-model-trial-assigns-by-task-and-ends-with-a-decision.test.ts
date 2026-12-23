@@ -471,12 +471,41 @@ test("both arms of a trial choose their provider by the same draw, on every atte
         } });
       const routing = rows[0]!.routing;
       assert.equal(routing.decision?.ab, undefined, "a trial task joins no provider experiment");
-      const [marked, unmarked] = rows[0]!.selected.provider === "claude" ? [routing.model_trial, routing.model_trial_elsewhere] : [routing.model_trial_elsewhere, routing.model_trial];
-      assert.deepEqual([marked?.id, marked?.arm, unmarked], [trial.id, modelTrialArm(trial.id, taskId), undefined], "the row says whether the trial's model or another provider took the call");
       drawn.push({ provider: rows[0]!.selected.provider, propensity: routing.propensity, learned: decisions });
     }
     for (const other of drawn.slice(1)) assert.deepEqual(other, drawn[0], taskId);
     seen.add((drawn[0] as { provider: string }).provider);
   }
   assert.deepEqual([...seen].sort(), ["claude", "codex"], "the control: the auction serves both providers");
+});
+
+test("the row of a drawn task names the trial and arm in its own field when another provider takes the call", async (t) => {
+  const root = scratch(t), now = Date.parse("2026-03-05T12:00:00.000Z");
+  mkdirSync(dirname(mountsPath(root)), { recursive: true });
+  writeFileSync(mountsPath(root), readFileSync(mountsPath(REPO_ROOT), "utf8"));
+  const [newer, older] = loadMounts(mountsPath(root)).capabilities!.claudeCandidates!.balanced! as [string, string];
+  const trial = { ...openTrial(), capability: "balanced" as const, arms: { baseline: { modelId: older }, candidate: { modelId: newer } } };
+  // The provider at its limit leaves the call to the other one.
+  const window = (usedPercent: number) => [{ name: "weekly", usedPercent, resetsAt: now / 1000 + 30 * 3600 }];
+  const routed = async (provider: "claude" | "codex", taskId: string) => {
+    const rows: WorkerSelectionAssignment[] = [];
+    await spawnModel(root, trial, { taskId, runId: `run-${taskId}`, model: "sonnet", workerClass: "fix",
+      config: { claudeBin: "/unused", root, workerProviders: { enabled: ["claude", "codex"], codexBin: "/unused/codex", reservePercent: 5 } } as never,
+      onSelectionAssignment: (assignment) => rows.push(assignment),
+      providerRouting: {
+        modelTrials: () => [trial], now: () => now, writeStatus: () => {},
+        readClaudeHealth: async () => ({ degradedModels: [], source: "fresh", observedAtMs: now }),
+        readClaude: async () => ({ provider: "claude", readable: true, windows: window(provider === "claude" ? 10 : 99) }),
+        readCodex: async () => ({ provider: "codex", readable: true, windows: window(provider === "codex" ? 10 : 99), model: "gpt-6.1-sol", effort: "high" }),
+        spawnCodex: async () => { throw new Error("the row is recorded before the call"); },
+      } });
+    assert.equal(rows[0]!.selected.provider, provider, "setup: this provider takes the call");
+    return rows[0]!.routing;
+  };
+  for (const arm of ARM_NAMES) {
+    const taskId = drawing(arm);
+    const away = await routed("codex", taskId), own = await routed("claude", taskId);
+    assert.deepEqual([away.model_trial_elsewhere?.id, away.model_trial_elsewhere?.arm, away.model_trial], [trial.id, arm, undefined]);
+    assert.deepEqual([own.model_trial?.id, own.model_trial?.arm, own.model_trial_elsewhere], [trial.id, arm, undefined]);
+  }
 });
