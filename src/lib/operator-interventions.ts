@@ -330,6 +330,16 @@ export function interventionKey(row: Pick<OperatorInterventionRow, "surface" | "
   return `${row.surface}|${row.action}|${row.target}${invocation}|${row.at}`;
 }
 
+/**
+ * W1-T17900: the fields an {@link interventionKey} carries, or undefined for a string that is not one. Every routed
+ * `incident.event` names its key, rows written before this change included, so the published body needs no new row field.
+ */
+export function interventionFieldsOfKey(key: string): { surface: string; action: string; target: string; atMs: number } | undefined {
+  const parts = key.split("|");
+  const atMs = Date.parse(parts.at(-1) ?? "");
+  return parts.length < 4 || !Number.isFinite(atMs) ? undefined : { surface: parts[0], action: parts[1], target: parts[2], atMs };
+}
+
 /** An `operator.intervention` ledger row read back as an {@link OperatorInterventionRow}; undefined if malformed. */
 export function interventionFromLedgerRow(row: Record<string, unknown>): OperatorInterventionRow | undefined {
   if (row.step !== OPERATOR_INTERVENTION_STEP) return undefined;
