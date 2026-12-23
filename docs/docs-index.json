@@ -1274,6 +1274,12 @@
       "grepHint": "W1-T14038 runReview hang in the worker sandbox"
     },
     {
+      "path": "docs/forensics/w1-t14952-proof-failure-record-trail.md",
+      "title": "Where non-passing proof records lose argv and stderr",
+      "summary": "The failure formatter preserves the proof command and arguments, but only a bounded output tail; successful child execution drops stderr before classification,…",
+      "grepHint": "Where non-passing proof records lose argv and stderr"
+    },
+    {
       "path": "docs/forensics/w1-t15065-main-vs-base.md",
       "title": "Check whether main advanced past the W1-T15065 base before restore",
       "summary": "main_ahead_of_base: no",
