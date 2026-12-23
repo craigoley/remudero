@@ -58,11 +58,20 @@ test("a step that several files name is filed for the file that logs it, and its
     assert.deepEqual(task.files!.slice(0, -1), [writer]);
     assert.match(task.rationale!, new RegExp(`locate this step in: ${writer}, ${reader}`));
   }
+
+  // Five files: the writer is declared, and the text leaves out none of the four that only read the step.
+  const readers = ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"];
+  const many = tracked(t, { ...Object.fromEntries(readers.map((file) => [file, 'if (row.step === "wide.sync_failed") use(["wide.sync_failed"]);'])), "src/z-writer.ts": 'log("wide.sync_failed");' });
+  const task = loadPlanFromYaml(scoutFilings([{ step: "wide.sync_failed", older: 2, newer: 3, total: 5, files: [] }], () => "W1-T9001", many)[0]!.text, "draft.yaml").tasks[0]!;
+  assert.deepEqual(task.files!.slice(0, -1), ["src/z-writer.ts"]);
+  assert.ok(task.rationale!.includes(["src/z-writer.ts", ...readers].join(", ")), task.rationale);
 });
 
 test("a step handed to its log by an optional call, a constant or a condition is still traced to its writer", (t) => {
   for (const [step, code] of [["a.sync_failed", 'ctx.log?.("a.sync_failed", {});'], ["b.sync_failed", 'const STEP = "b.sync_failed";'],
-    ["c.sync_failed", 'log(ok ? "c.done" : pick()); return bad ? "c.sync_failed" : "c.skipped";']] as const) {
+    ["d.sync_failed", 'opts.log?.({ event: "d.sync_failed", reason });'],
+    ["e.sync_failed", 'record(args.log, "e.sync_failed", { lane });'],
+    ["f.sync_failed", 'log(ok ? "f.synced" : "f.sync_failed");'], ["c.sync_failed", 'log(ok ? "c.done" : pick()); return bad ? "c.sync_failed" : "c.skipped";']] as const) {
     assert.deepEqual(draft(t, step, { "src/a-reader.ts": `if (row.step !== "${step}") skip(); if (row.step === "${step}") use();`, "src/writer.ts": code }).files, ["src/writer.ts"], step);
   }
 });
