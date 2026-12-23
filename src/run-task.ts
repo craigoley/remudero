@@ -35019,7 +35019,7 @@ async function followUpBatchLocked(_rest: string[], opts: NonNullable<Parameters
   const model = synthesisModel(mountsTable, "triage");
   const effort = synthesisEffort(mountsTable, "triage");
   const taskId = `TRIAGE-${FOLLOW_UP_BATCH_ID}`;
-  const runId = `${taskId}-${nextLaneEpochMs()}`;
+  const runId = `TRIAGE-${FOLLOW_UP_BATCH_ID}-${nextLaneEpochMs()}`;
   const log = (step: string, extra: Record<string, unknown> = {}) =>
     appendLedger(ledgerPathFor(config), { run_id: runId, task_id: taskId, step, lane: "triage", ...extra });
   const markerPath = autoTriageMarkerPath(config.root);
