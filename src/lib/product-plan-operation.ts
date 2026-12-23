@@ -1250,11 +1250,24 @@ export interface DrainedQueueReport {
 /** Where a product keeps its direction, first match wins. A README describes what exists, so it is only the fallback. */
 const ROADMAP_PATHS = ["ROADMAP.md", "docs/ROADMAP.md", "plan/roadmap.md"] as const;
 
-/** The first of `paths` that is a regular file; a linked one could carry a host file into a pull request. */
-function firstExcerpt(checkout: string, paths: readonly string[]): { path: string; excerpt: string } | undefined {
-  const path = paths.find((name) => lstatSync(join(checkout, name), { throwIfNoEntry: false })?.isFile());
-  return path === undefined ? undefined : { path, excerpt: readFileSync(join(checkout, path))
-    .subarray(0, DRAINED_QUEUE_BRIEF_LIMITS.excerptBytes).toString("utf8").replaceAll("\0", "") };
+/** What leads a plan: the file, the git id of its whole content, and the start of its text. */
+export interface PlanDirection { path: string; id: string; excerpt: string }
+
+/**
+ * The repository's direction on `origin/main` as last fetched, which the daemon does each tick. The working tree is not
+ * read: a dedicated daemon resets it only when `plan/` moves, so a merge of a roadmap elsewhere would stay unseen. Only a
+ * regular file counts, since a linked one could carry a host file into a pull request.
+ */
+export async function readPlanDirection(checkout: string): Promise<PlanDirection | undefined> {
+  const read = (args: string[]) => hostWorktreeGitAsync(checkout, args, { timeout: 20_000, maxBuffer: 8 * 1024 * 1024 });
+  const paths = [...ROADMAP_PATHS, "README.md"];
+  const files = new Map((await read(["ls-tree", "origin/main", "--", ...paths])).split("\n")
+    .flatMap((line) => { const file = /^100\d{3} blob ([a-f0-9]+)\t(.+)$/.exec(line); return file ? [[file[2]!, file[1]!] as const] : []; }));
+  const path = paths.find((name) => files.has(name));
+  if (path === undefined) return undefined;
+  const id = files.get(path)!;
+  const text = Buffer.from(await read(["cat-file", "blob", id]), "utf8");
+  return { path, id, excerpt: text.subarray(0, DRAINED_QUEUE_BRIEF_LIMITS.excerptBytes).toString("utf8").replaceAll("\0", "") };
 }
 
 /** W1-T17980: led by a README, a third of the site and console builds of 2026-12-15..22 changed only docs or removed code. */
@@ -1270,10 +1283,10 @@ const WHAT_TO_PLAN = [
 ].join("\n");
 
 /** The brief both routes share. The target's text is indented, so none of it reads as a harness heading. */
-export function drainedQueueBrief(repository: { owner: string; name: string }, checkout: string, merged: DrainedQueue["merged"],
+export function drainedQueueBrief(repository: { owner: string; name: string }, direction: PlanDirection | undefined, merged: DrainedQueue["merged"],
   openPrTitles: readonly string[] = []): string {
   const base = `https://github.com/${repository.owner}/${repository.name}`;
-  const { path, excerpt = "" } = firstExcerpt(checkout, [...ROADMAP_PATHS, "README.md"]) ?? {};
+  const { path, excerpt = "" } = direction ?? {};
   const titles = merged.slice(-DRAINED_QUEUE_BRIEF_LIMITS.mergedTitles).map((task) => `- ${task.id}: ${task.title.replaceAll("\n", " ")}`);
   return [
     `Plan the next tasks for ${repository.owner}/${repository.name}. Its queue has no dispatchable task left: add the work that comes after`,
@@ -1331,7 +1344,7 @@ const drainedMarkerSchema = z.object({
   merged: z.array(z.string()), steerAt: z.string().optional(),
   /** Runs before this one, in a row, that ended without an answer. */
   failures: z.number().int().nonnegative().optional(),
-  /** Digest of the roadmap that run was given. */
+  /** Git id of the roadmap that run was given. */
   roadmap: z.string().optional(),
 }).strict();
 type DrainedMarker = z.infer<typeof drainedMarkerSchema>;
@@ -1418,8 +1431,8 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     const steerAt = product && unansweredSteerNotes(product).map((note) => note.at).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
     const steered = steerAt !== undefined && (marker?.steerAt === undefined || Date.parse(steerAt) > Date.parse(marker.steerAt));
     const merged = queue.merged.map((task) => task.id);
-    const direction = firstExcerpt(options.checkout, ROADMAP_PATHS);
-    const roadmap = direction && digest(direction.excerpt);
+    const direction = await readPlanDirection(options.checkout);
+    const roadmap = direction?.path === "README.md" ? undefined : direction?.id;
     const redirected = roadmap !== undefined && roadmap !== marker?.roadmap;
     const fresh = !marker || steered || redirected || merged.some((id) => !marker.merged.includes(id));
     if (!fresh && failures === 0) return report("refused", "awaits_merged_task_or_steer");
@@ -1436,7 +1449,7 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     const refuse = (reason: string) => { refused = { key, reason, at: clock.now() }; return report("refused", reason); };
 
     const startedAt = clock.iso();
-    const brief = drainedQueueBrief(options.repository, options.checkout, queue.merged, queue.openPrTitles);
+    const brief = drainedQueueBrief(options.repository, direction, queue.merged, queue.openPrTitles);
     const next = { startedAt, merged, ...(steerAt !== undefined ? { steerAt } : {}), ...(failures > 0 ? { failures } : {}),
       ...(roadmap !== undefined ? { roadmap } : {}) };
     if (found.state === "registered") {
