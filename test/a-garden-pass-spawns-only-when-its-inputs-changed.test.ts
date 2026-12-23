@@ -223,7 +223,7 @@ test("W1-T18047 criterion 6: the plan garden reports how many merged records wer
   await withGhShim([{ when: "api repos/acme/remudero/pulls?state=open", stdout: "[]" }, { when: "api repos/acme/remudero/pulls?state=closed", stdout: "[]" }], async () => garden());
   const { day, ...report } = written.find((r) => r.step === AFTER_CHECK_SCORECARD_STEP)!;
   assert.match(String(day), /^\d{4}-\d\d-\d\d$/);
-  assert.deepEqual(report, { step: AFTER_CHECK_SCORECARD_STEP, window_days: 30, merged: 2, named: 1, unnamed: 1, waiting: 0, fell: 1, fell_shared: 0, did_not_fall: 0, not_measured: 0 },
+  assert.deepEqual(report, { step: AFTER_CHECK_SCORECARD_STEP, window_days: 30, merged: 2, named: 1, unnamed: 1, waiting: 0, fell: 1, fell_shared: 0, did_not_fall: 0, not_measured: 1, not_measured_why: { "no-step-named": 1 } },
     "W1-T3 was only filed, not merged");
   assert.deepEqual(written.filter((r) => r.step === AFTER_CHECK_VERDICT_STEP).map((r) => [r.checked_task, r.verdict]), [["W1-T1", "fell"]]);
   assert.equal(await garden.due!(), false);

@@ -994,10 +994,19 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["fell", "did_not_fall", "not_measured"],
   },
   {
+    step: "after_check.shared",
+    meaning:
+      "A merged record that already had its `after_check.verdict` now shares it: `shared_with` names every record aimed at the " +
+      "same step whose windows overlap, with those merged after the verdict. None of them is credited alone. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["fell", "did_not_fall", "not_measured"],
+  },
+  {
     step: "after_check.scorecard",
     meaning:
       "The plan garden's daily count of records merged in the last `window_days` days: how many `named` a step to reduce, how " +
-      "many did not, how many verdicts are `waiting` for their window, and each verdict. `error` stands in for the counts " +
+      "many did not, how many verdicts are `waiting` for their window, and each verdict. `not_measured_why` counts each reason; " +
+      "a record that named no step counts there as `no-step-named`. `error` stands in for the counts " +
       "when the day's pass failed. Nothing decides on the row.",
     writer: ["afterCheckPass"],
     outcomes: ["counted", "error"],

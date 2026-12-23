@@ -9,7 +9,7 @@
  * failure step that no fix named halved in 38% of the same windows. So a plain before-and-after count credits falls that
  * happen anyway, and `fell` here means that at most one in ten of the compared steps fell as far.
  *
- * INVARIANT measures-only: the pass writes two kinds of ledger row and one small state file. It files nothing, reopens
+ * INVARIANT measures-only: the pass writes three kinds of ledger row and one small state file. It files nothing, reopens
  * nothing and changes no priority, credit or dispatch decision.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
@@ -21,6 +21,8 @@ import type { AfterCheckSpec, Task } from "./plan.js";
 import { mergeCredit } from "./remedy-effect.js";
 
 export const AFTER_CHECK_VERDICT_STEP = "after_check.verdict";
+/** A record whose verdict was given before another record that aims at the same step was merged. */
+export const AFTER_CHECK_SHARED_STEP = "after_check.shared";
 export const AFTER_CHECK_SCORECARD_STEP = "after_check.scorecard";
 
 const HOUR_MS = 60 * 60_000;
@@ -48,7 +50,7 @@ export interface StepHours {
   unread: ReadonlyArray<readonly [from: number, to: number]>;
 }
 
-export type AfterCheckGap = "no-merge-time" | "windows-too-old" | "logs-missing" | "too-few-rows-before" | "too-few-steps-to-compare";
+export type AfterCheckGap = "no-step-named" | "no-merge-time" | "windows-too-old" | "logs-missing" | "too-few-rows-before" | "too-few-steps-to-compare";
 
 export interface AfterCheckVerdict {
   verdict: "fell" | "did_not_fall" | "not_measured";
@@ -64,6 +66,7 @@ export interface AfterCheckVerdict {
 }
 
 export interface MergedRecord { id: string; mergedMs: number | undefined; check: AfterCheckSpec }
+type UnnamedRecord = Omit<MergedRecord, "check"> & { check: undefined }
 
 interface Windows { before: readonly [number, number]; after: readonly [number, number] }
 
@@ -88,13 +91,19 @@ const overlap = (a: number, b: number): boolean => windowsOf(a).before[0] < wind
 /** When the second window of a record merged at `mergedMs` is complete. */
 export const afterCheckDueMs = (mergedMs: number): number => windowsOf(mergedMs).after[1] * HOUR_MS;
 
+/** The other merged records whose windows overlap this one's. */
+const nearTo = (record: MergedRecord, others: readonly MergedRecord[]): MergedRecord[] =>
+  others.filter((o) => o.id !== record.id && o.mergedMs !== undefined && record.mergedMs !== undefined && overlap(o.mergedMs, record.mergedMs));
+const sharedWith = (record: MergedRecord, near: readonly MergedRecord[]): string[] => near.filter((o) => o.check.step === record.check.step).map((o) => o.id).sort();
+
 /** The verdict for one merged record whose windows are complete. */
-export function judgeAfterCheck(record: MergedRecord, others: readonly MergedRecord[], hours: StepHours): AfterCheckVerdict {
+export function judgeAfterCheck(record: MergedRecord | UnnamedRecord, others: readonly MergedRecord[], hours: StepHours): AfterCheckVerdict {
   const { mergedMs, check } = record;
   const none = { before: 0, after: 0, compared: 0, fell_as_far: 0, shared_with: [] };
+  if (check === undefined) return { verdict: "not_measured", why: "no-step-named", ...none };
   if (mergedMs === undefined) return { verdict: "not_measured", why: "no-merge-time", ...none };
-  const near = others.filter((o) => o.id !== record.id && o.mergedMs !== undefined && overlap(o.mergedMs, mergedMs));
-  const shared_with = near.filter((o) => o.check.step === check.step).map((o) => o.id).sort();
+  const near = nearTo(record, others);
+  const shared_with = sharedWith(record, near);
   const windows = windowsOf(mergedMs);
   const counted = check.match === undefined ? hours.steps.get(check.step) : hours.matched.get(selectionKey(check));
   const before = sum(counted, windows.before);
@@ -204,7 +213,7 @@ export function taskMergeTimes(log: string): Map<string, string> {
 }
 export const AFTER_CHECK_MERGE_LOG_ARGS: readonly string[] = ["log", "--grep=^Remudero-Task:", "--format=%x1e%cI%n%B%x1d", "--name-only", "HEAD"];
 
-interface AfterCheckState { day?: string; judged: Record<string, { verdict: AfterCheckVerdict["verdict"]; shared: boolean }> }
+interface AfterCheckState { day?: string; judged: Record<string, Pick<AfterCheckVerdict, "verdict" | "why" | "shared_with">> }
 
 function readState(path: string): AfterCheckState {
   try {
@@ -252,15 +261,27 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
       const verdict: AfterCheckVerdict = r.mergedMs !== undefined && !recent(r.mergedMs) ? { ...judged, verdict: "not_measured", why: "windows-too-old" } : judged;
       ports.record(AFTER_CHECK_VERDICT_STEP, { checked_task: r.id, checked_step: r.check.step, ...(r.check.match === undefined ? {} : { match: r.check.match }),
         ...(r.mergedMs === undefined ? {} : { merged_at: fixedClock(r.mergedMs).iso() }), ...verdict });
-      state.judged[r.id] = { verdict: verdict.verdict, shared: verdict.shared_with.length > 0 };
+      state.judged[r.id] = { verdict: verdict.verdict, ...(verdict.why === undefined ? {} : { why: verdict.why }), shared_with: verdict.shared_with };
+    }
+    // Windows reach a week back from a merge, so a later fix can share the step of a record that was judged alone.
+    for (const r of named) {
+      const judged = state.judged[r.id];
+      const late = judged === undefined ? [] : sharedWith(r, nearTo(r, named)).filter((id) => !judged.shared_with.includes(id));
+      if (late.length === 0) continue;
+      judged!.shared_with = [...judged!.shared_with, ...late].sort();
+      ports.record(AFTER_CHECK_SHARED_STEP, { checked_task: r.id, checked_step: r.check.step, verdict: judged!.verdict, shared_with: judged!.shared_with });
     }
     const window = merged.filter(({ mergedMs }) => mergedMs !== undefined && recent(mergedMs)).map(({ task }) => task);
-    const verdicts = window.flatMap((task) => state.judged[task.id] ?? []);
+    const unnamed = window.filter((task) => task.after_check === undefined).map((task) => judgeAfterCheck({ id: task.id, mergedMs: undefined, check: undefined }, [], hours));
+    const measured = window.flatMap((task) => (task.after_check === undefined ? [] : state.judged[task.id] ?? []));
+    const verdicts = [...measured, ...unnamed];
+    const why: Partial<Record<AfterCheckGap, number>> = {};
+    for (const v of verdicts) if (v.why !== undefined) why[v.why] = (why[v.why] ?? 0) + 1;
     const count = (verdict: AfterCheckVerdict["verdict"], shared?: boolean): number =>
-      verdicts.filter((v) => v.verdict === verdict && (shared === undefined || v.shared === shared)).length;
-    const names = window.filter((task) => task.after_check !== undefined).length;
-    return { merged: window.length, named: names, unnamed: window.length - names,
-      waiting: names - verdicts.length, fell: count("fell", false), fell_shared: count("fell", true), did_not_fall: count("did_not_fall"), not_measured: count("not_measured") };
+      verdicts.filter((v) => v.verdict === verdict && (shared === undefined || (v.shared_with.length > 0) === shared)).length;
+    const names = window.length - unnamed.length;
+    return { merged: window.length, named: names, unnamed: unnamed.length,
+      waiting: names - measured.length, fell: count("fell", false), fell_shared: count("fell", true), did_not_fall: count("did_not_fall"), not_measured: count("not_measured"), not_measured_why: why };
   };
   return {
     due,

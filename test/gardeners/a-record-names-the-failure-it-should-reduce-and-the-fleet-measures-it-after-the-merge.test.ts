@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { AFTER_CHECK_SCORECARD_STEP, AFTER_CHECK_VERDICT_STEP, afterCheckDueMs, afterCheckPass, judgeAfterCheck, readStepHours, taskMergeTimes, type MergedRecord, type StepHours } from "#src/lib/after-check.js";
+import { AFTER_CHECK_SCORECARD_STEP, AFTER_CHECK_SHARED_STEP, AFTER_CHECK_VERDICT_STEP, afterCheckDueMs, afterCheckPass, judgeAfterCheck, readStepHours, taskMergeTimes, type MergedRecord, type StepHours } from "#src/lib/after-check.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { LEDGER_STEPS } from "#src/lib/ledger-steps.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
@@ -35,7 +35,7 @@ function harness(t: TestContext, ledger: Row[], checks: Record<string, AfterChec
   const live = all.filter((r) => Date.parse(String(r.ts)) > (cuts.at(-1) ?? -Infinity) - 2 * DAY);
   const { dir } = writeLedger(live, { scope: t, rotations });
   const written: Row[] = [];
-  const merges = opts.merges ?? Object.fromEntries(Object.keys(checks).map((id) => [id, iso(MERGED)]));
+  const merges: Record<string, string> = opts.merges ?? Object.fromEntries(Object.keys(checks).map((id) => [id, iso(MERGED)]));
   const at = (now: number) => afterCheckPass({
     stateDir: dir, clock: fixedClock(now),
     tasks: opts.tasks ?? (async () => Object.entries(checks).map(([id, after_check]) => ({ id, ...(after_check === undefined ? {} : { after_check }) }) as Task)),
@@ -43,7 +43,7 @@ function harness(t: TestContext, ledger: Row[], checks: Record<string, AfterChec
     mergeLog: async () => Object.entries(merges).map(([id, when]) => `\x1e${when}\nfix: a thing\n\nRemudero-Task: ${id}\n\x1d\n\nsrc/lib/a.ts\n`).join(""),
     record: (step, fields) => void written.push({ step, ...fields }),
   });
-  return { dir, at, written, verdicts: () => written.filter((r) => r.step === AFTER_CHECK_VERDICT_STEP), scorecard: () => written.filter((r) => r.step === AFTER_CHECK_SCORECARD_STEP).at(-1)! };
+  return { dir, at, written, merges, verdicts: () => written.filter((r) => r.step === AFTER_CHECK_VERDICT_STEP), scorecard: () => written.filter((r) => r.step === AFTER_CHECK_SCORECARD_STEP).at(-1)! };
 }
 
 const byStep = (all: Row[]): StepHours => {
@@ -93,7 +93,7 @@ test("W1-T18047 criterion 2: a fall that other steps of its size share is not ca
 });
 
 test("W1-T18047 criterion 3: every gap in the evidence is not measured, with its reason", async (t) => {
-  const why = (all: Row[], record = merged("W1-T1")) => {
+  const why = (all: Row[], record: Parameters<typeof judgeAfterCheck>[0] = merged("W1-T1")) => {
     const { verdict, why: reason } = judgeAfterCheck(record, [], byStep(all));
     assert.equal(verdict, "not_measured");
     return reason;
@@ -101,6 +101,7 @@ test("W1-T18047 criterion 3: every gap in the evidence is not measured, with its
   assert.equal(why([...rows("build.refused", 9, 0), ...others()]), "too-few-rows-before");
   assert.equal(why([...rows("build.refused", 20, 0), ...others(0, 19)]), "too-few-steps-to-compare");
   assert.equal(why(others(), { id: "W1-T1", mergedMs: undefined, check: { step: "build.refused" } }), "no-merge-time");
+  assert.equal(why([...rows("build.refused", 20, 2), ...others()], { id: "W1-T4", mergedMs: MERGED, check: undefined }), "no-step-named");
   const day = MERGED + 3 * DAY + 12 * HOUR;
   assert.equal(why([...rows("build.refused", 20, 2), ...others()].filter(({ ts }) => Date.parse(String(ts)) < day || Date.parse(String(ts)) >= day + DAY)), "logs-missing");
 
@@ -112,8 +113,8 @@ test("W1-T18047 criterion 3: every gap in the evidence is not measured, with its
   await box.at(DUE).run();
   assert.deepEqual(box.verdicts().map((v) => [v.checked_task, v.verdict, v.why]), [
     ["W1-T1", "not_measured", "logs-missing"], ["W1-T2", "not_measured", "no-merge-time"], ["W1-T3", "not_measured", "windows-too-old"],
-  ], "a record that names no step gets no verdict; the scorecard counts it");
-  assert.equal(box.scorecard().unnamed, 1);
+  ], "a record that names no step has no counts to put in a row of its own; the scorecard says that it is not measured, and why");
+  assert.deepEqual([box.scorecard().unnamed, box.scorecard().not_measured, box.scorecard().not_measured_why], [1, 2, { "logs-missing": 1, "no-step-named": 1 }]);
 
   const failing = harness(t, [], {}, { tasks: async () => { throw new Error("the ops catalog could not be read"); } });
   const pass = failing.at(DUE);
@@ -132,6 +133,21 @@ test("W1-T18047 criterion 4: two fixes aimed at one step share the verdict", asy
   assert.ok(Number(box.scorecard().fell_shared) > 0);
   assert.equal(box.verdicts()[0]!.compared, 23, "a step that another record aims at is no comparison");
   assert.deepEqual(judgeAfterCheck(merged("W1-T1"), [merged("W1-T9", "build.refused", MERGED - 40 * DAY)], byStep(others())).shared_with, [], "windows that do not overlap");
+
+  // The second fix is merged after the first was judged alone, and its window before the merge still reaches into the first one's.
+  const later = MERGED + 8 * DAY;
+  const pair = harness(t, [...rows("build.refused", 20, 1), ...others()], { "W1-T1": { step: "build.refused" }, "W1-T2": { step: "build.refused" }, "W1-T3": { step: "other.step_0" } },
+    { merges: { "W1-T1": iso(MERGED), "W1-T3": iso(MERGED) } });
+  await pair.at(DUE).run();
+  assert.deepEqual([pair.scorecard().fell, pair.scorecard().fell_shared], [1, 0]);
+  pair.merges["W1-T2"] = iso(later);
+  await pair.at(later + DAY).run();
+  const shared = () => pair.written.filter((r) => r.step === AFTER_CHECK_SHARED_STEP);
+  assert.deepEqual(shared(), [{ step: AFTER_CHECK_SHARED_STEP, checked_task: "W1-T1", checked_step: "build.refused", verdict: "fell", shared_with: ["W1-T2"] }]);
+  assert.deepEqual([pair.scorecard().fell, pair.scorecard().fell_shared], [0, 1], "the first is no longer credited alone");
+  await pair.at(afterCheckDueMs(later)).run();
+  assert.deepEqual(pair.verdicts().map((v) => [v.checked_task, v.shared_with]), [["W1-T1", []], ["W1-T3", []], ["W1-T2", ["W1-T1"]]]);
+  assert.equal(shared().length, 1, "said once");
 });
 
 test("W1-T18047 criterion 5: a missing after_check warns and a malformed one is refused", () => {
