@@ -228,6 +228,8 @@ test("W1-T9092: the closure contains every metafile input", async () => {
   assert.ok(inputs.includes(entry) && inputs.length > 100, `the oracle must list the entry's graph, got ${inputs.length} inputs`);
   const closure = await daemonProcessClosure(daemonClosureGit(ROOT), "HEAD", entry);
   assert.equal(closure.status, "read", closure.status === "unreadable" ? closure.reason : "");
-  const missing = inputs.filter((input) => closure.status === "read" && !closure.paths.has(input));
+  // git does not track an installed package's file: it changes only with the lock file, which the closure must hold.
+  const tracked = (input: string) => input.startsWith("node_modules/") ? "package-lock.json" : input;
+  const missing = inputs.filter((input) => closure.status === "read" && !closure.paths.has(tracked(input)));
   assert.deepEqual(missing, [], "every module esbuild bundles is in the closure");
 });
