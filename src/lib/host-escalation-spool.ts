@@ -379,21 +379,16 @@ export function escalationSpoolDrain(
   });
 }
 
-/** Run the drain beside a periodic read (the daemon's freshness read), one pass at a time. */
+/**
+ * Start the drain beside a periodic read (the daemon's freshness read), one pass at a time. The read
+ * never waits for it: a pass judges each alert first, and that held the restart decision for 384 s
+ * and 1,182 s on 2026-12-23 (W1-T18107).
+ */
 export function withEscalationSpoolDrain<T>(read: () => Promise<T>, drain: () => Promise<unknown>): () => Promise<T> {
-  let running = false;
+  const pass = singleFlightSpoolDrain(drain);
   return async () => {
     const value = await read();
-    if (running) return value;
-    running = true;
-    try {
-      await drain();
-    } catch {
-      // The drain never throws by design; a fault here (an unwritable state dir) leaves the spool in
-      // place for the next read and must never fail the read it rides beside.
-    } finally {
-      running = false;
-    }
+    void pass();
     return value;
   };
 }
@@ -414,7 +409,8 @@ export function singleFlightSpoolDrain(drain: () => Promise<unknown>): () => Pro
     try {
       await drain();
     } catch {
-      // Same contract as withEscalationSpoolDrain: a fault leaves the spool for the next pass.
+      // The drain never throws by design; a fault here (an unwritable state dir) leaves the spool in
+      // place for the next pass and must never fail the caller.
     } finally {
       running = false;
     }

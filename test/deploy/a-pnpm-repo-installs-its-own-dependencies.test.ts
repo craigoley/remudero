@@ -33,6 +33,11 @@ const FAKE_COREPACK = (log: string) => `#!${process.execPath}
 const fs = require("node:fs");
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), files: fs.readdirSync(".").sort(), env: Object.keys(process.env).sort(), envFile: process.env.COREPACK_ENV_FILE }) + "\\n");
 if (fs.existsSync(${JSON.stringify(log)} + ".fail")) { console.error(" ERR_PNPM_OUTDATED_LOCKFILE  pnpm-lock.yaml is not up to date\\n\\nNode.js v24.24.0"); process.exit(1); }
+// pnpm 10.34.4: use-node-version replaces the Node it checks engines.node against, unless it reads as null.
+const node = process.argv.filter((arg) => arg.startsWith("--config.use-node-version=")).map((arg) => arg.split("=")[1]).pop() ?? "null";
+if (node !== "null" && !/^\\d+\\.\\d+\\.\\d+$/.test(node) && JSON.parse(fs.readFileSync("package.json", "utf8")).engines?.node) {
+  console.error(' ERR_PNPM_INVALID_NODE_VERSION  The nodeVersion setting is "' + node + '", which is not exact semver version'); process.exit(1);
+}
 const version = /version: ([\\d.]+)/.exec(fs.readFileSync("pnpm-lock.yaml", "utf8"))[1];
 fs.mkdirSync("node_modules/vitest", { recursive: true });
 fs.writeFileSync("node_modules/vitest/package.json", JSON.stringify({ name: "vitest", version }));
@@ -98,6 +103,18 @@ test("W1-T17911: a pnpm repo's worktree links the dependencies its own lockfile 
   assert.ok(!call?.env.includes("GH_TOKEN"), "no credential reaches the install");
 });
 
+test("W1-T18049: a pnpm repo that names its Node version in engines installs", (t) => {
+  const w = world(t);
+  const engines = { packageManager: SPEC, engines: { node: "24.x" } };
+  const { wt, rows } = cut(t, w, { ...pnpmFiles(), "package.json": manifest("word-isles", engines) });
+  assert.equal(rows.find((row) => row.step === "deps.install_failed"), undefined);
+  assert.equal(installed(wt), VITEST);
+  const proof = checkout(w, "proof", { ...pnpmFiles("5.1.3"), "package.json": manifest("word-isles", engines) });
+  registerReviewerCheckout(proof);
+  assert.equal(ensureDeps(proof, undefined, join(proof, "node_modules/vitest/vitest.mjs"), { proofTree: true }), true);
+  assert.deepEqual(w.rows().map((row) => [row.ok, row.reason]), [[true, null]]);
+});
+
 for (const [name, files, stage, reason] of [
   ["two lockfiles", { ...pnpmFiles(), "package-lock.json": "{}" }, "two_lockfiles", /has both package-lock\.json and pnpm-lock\.yaml/],
   ["no lockfile", { "package.json": manifest("word-isles") }, "no_lockfile", /has no package-lock\.json or pnpm-lock\.yaml/],
@@ -139,7 +156,7 @@ test("W1-T17911: a review proof installs a pnpm checkout and runs none of the pu
   assert.equal(await ensureDepsAsync(later, runner(later), { proofTree: true }), true);
   assert.deepEqual([installed(sync), installed(later)], [VITEST, "5.1.3"]);
   for (const call of w.calls()) {
-    for (const flag of ["--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile", "--modules-dir=node_modules", "--config.use-node-version="]) assert.ok(call.argv.includes(flag), flag);
+    for (const flag of ["--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile", "--modules-dir=node_modules", "--config.use-node-version=null"]) assert.ok(call.argv.includes(flag), flag);
     assert.ok(!call.env.includes("GH_TOKEN"));
     assert.equal(call.envFile, "0", "the checkout's .corepack.env cannot choose where pnpm comes from");
   }

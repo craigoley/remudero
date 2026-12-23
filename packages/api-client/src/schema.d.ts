@@ -5034,11 +5034,22 @@ export interface components {
       coverage: "partial" | "unavailable";
       countSemantics: "observed_snapshot_not_verified";
     });
+    /** W1-T18005: where the operator's approval of this item stands while it is not filed yet. `queued`, `running` and `waiting` need nothing from the operator; `returned` was handed back and asks them again. */
+    InboxApprovalProgress: {
+      state: "queued" | "running" | "waiting" | "returned";
+      approvedAt: string;
+      /** How many tries ended without filing. */
+      tries: number;
+      nextTryAt?: string;
+      /** Why the last try did not file it. */
+      reason?: string;
+    };
     /** One item of the `inbox` view (src/lib/inbox-view.ts): GET /v1/inbox's item for its section, unchanged. A `needsYou` item adds the `lane` it sits in; a `fleet` item is InboxFleetItem. */
     InboxViewItem: {
       snapshotAttention?: InboxSnapshotAttention;
       /** Why the previous keep decision lapsed after a material state change. */
       keptChanged?: string;
+      approval?: InboxApprovalProgress;
       from?: InboxSender;
       /** When the item arrived (RFC 3339 UTC), from a recorded instant (a ruling's judged_at, else the first time the inbox classified it); null only when neither exists. */
       receivedAt?: string | null;
@@ -5994,6 +6005,7 @@ export interface components {
       snapshotAttention?: InboxSnapshotAttention;
       /** Why the previous keep decision lapsed after a material state change. */
       keptChanged?: string;
+      approval?: InboxApprovalProgress;
       from?: InboxSender;
       /** When the item arrived (RFC 3339 UTC), from a recorded instant (a ruling's judged_at, else the first time the inbox classified it); null only when neither exists. */
       receivedAt?: string | null;
@@ -6017,6 +6029,7 @@ export interface components {
       snapshotAttention?: InboxSnapshotAttention;
       /** Why the previous keep decision lapsed after a material state change. */
       keptChanged?: string;
+      approval?: InboxApprovalProgress;
       from?: InboxSender;
       /** When the item arrived (RFC 3339 UTC), from a recorded instant (a ruling's judged_at, else the first time the inbox classified it); null only when neither exists. */
       receivedAt?: string | null;
@@ -6038,6 +6051,7 @@ export interface components {
       snapshotAttention?: InboxSnapshotAttention;
       /** Why the previous keep decision lapsed after a material state change. */
       keptChanged?: string;
+      approval?: InboxApprovalProgress;
       retirement?: InboxRetirement;
       needsTriageReason?: string;
       from?: InboxSender;

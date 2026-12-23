@@ -95,7 +95,7 @@ import {
   type CompactionFailure,
 } from "./compaction.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
-import { readBoundedProcessCwdCensus, type ProcessCwdCensus } from "./process-cwd-census.js";
+import { readBoundedProcessCwdCensus, readContainerId, type ProcessCwdCensus } from "./process-cwd-census.js";
 import { pgrepFailureMeansZero } from "./deployer.js";
 import { isHolderStale, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { buildWorkerEnv, billingMode, type BillingMode } from "./env.js";
@@ -1475,9 +1475,9 @@ export interface SpawnWorkerArgs {
    * catches a sink failure and does not start attributing terminal rows to an event it could not
    * write; routing and billing behavior stay unchanged when telemetry is unavailable. */
   onSelectionAssignment?: (assignment: WorkerSelectionAssignment) => void;
-  /** Called with the chosen shell-backed provider before its home, credential or process exists. A throw refuses the
-   * start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
-  assertProviderProven?: (provider: "claude" | "codex") => void;
+  /** Called with the chosen shell-backed provider, and the model Codex would run, before its home, credential or process
+   * exists. A throw refuses the start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
+  assertProviderProven?: (provider: "claude" | "codex", model?: string) => void;
   draftRouting?: {
     lane: string;
     proposalId: string;
@@ -3430,7 +3430,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }),
     );
     if (selection.provider === "codex") {
-      args.assertProviderProven?.("codex");
+      args.assertProviderProven?.("codex", selection.capacity.model);
       const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
         args.providerRouting?.spawnCodex ?? spawnCodexWorker;
       const execution = executionFor("codex");
@@ -3526,7 +3526,13 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     routedClaudePreferenceBypass = preferenceBypass;
   }
   if (args.mountProvider === "codex") {
-    args.assertProviderProven?.("codex");
+    // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
+    // choosing Codex; capacity remains an auction-only concept.
+    const named = args.model !== undefined && modelAllowed(args.model, config) &&
+      Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
+      ? { model: args.model, effort: args.effort }
+      : undefined;
+    args.assertProviderProven?.("codex", named?.model ?? config.workerProviders?.codexModel);
     const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
       args.providerRouting?.spawnCodex ?? spawnCodexWorker;
     const execution = executionFor("codex");
@@ -3536,12 +3542,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     if (args.providerRouting?.spawnCodex === undefined) {
       assertLiveSpawnAllowed(`spawnCodexWorker for task ${args.taskId ?? "<no taskId>"}`);
     }
-    // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
-    // choosing Codex; capacity remains an auction-only concept.
-    const named = args.model !== undefined && modelAllowed(args.model, config) &&
-      Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
-      ? { model: args.model, effort: args.effort }
-      : undefined;
     const selectionAssignmentId = emitWorkerSelectionAssignment(args, {
       provider: "codex",
       // W1-T4615: for any other label (often a Claude alias) codexExecArgs runs the configured Codex
@@ -7791,6 +7791,9 @@ export interface RunLockInfo {
   /** The writer's pid namespace (`/proc/self/ns/pid`), as test slots record it. Optional: a lock written before W1-T14319,
    * or off Linux, has none. A namespace, never a hostname, so the W1-T406 host-free identity for pid reuse stands. */
   pidNs?: string;
+  /** The writer's container ({@link readContainerId}): a restart changes `pidNs` and keeps this, so the namespace of a
+   * container that restarted is told from a live sibling's. Optional: absent outside Docker and in an older lock. */
+  containerId?: string;
 }
 
 /** Path of the sibling run.lock for a worktree (outside the working tree). */
@@ -7801,9 +7804,15 @@ export function runLockPath(worktreePath: string): string {
 /** The record a run lock stores: `info`, stamped with the writer's own pid namespace unless it names one, so a reaper in a
  * sibling container can tell an unprobeable pid from a dead one (W1-T14319). Every production writer builds its lock
  * through here; {@link writeRunLock} itself writes what it is given. */
-export function runLockRecord(info: RunLockInfo, pidNamespace: () => string | undefined = readPidNamespace): RunLockInfo {
+export function runLockRecord(
+  info: RunLockInfo, pidNamespace: () => string | undefined = readPidNamespace,
+  container: () => string | undefined = pidNamespace === readPidNamespace ? readContainerId : () => undefined,
+): RunLockInfo {
   const pidNs = info.pidNs ?? pidNamespace();
-  return pidNs === undefined ? info : { ...info, pidNs };
+  if (pidNs === undefined) return info;
+  // The container is this process's own, so it is never paired with a namespace the caller named.
+  const containerId = info.pidNs === undefined ? container() : undefined;
+  return { ...info, pidNs, ...(containerId === undefined ? {} : { containerId }) };
 }
 
 export function writeRunLock(worktreePath: string, info: RunLockInfo): void {
