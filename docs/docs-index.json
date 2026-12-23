@@ -1388,6 +1388,12 @@
       "grepHint": "Recover W1-T15798's CI shadow evidence and selector reproduction"
     },
     {
+      "path": "docs/forensics/w1-t15817-cause-ruling.md",
+      "title": "Why W1-T15817 has no public plan shard",
+      "summary": "Cause class: `ops-filed-and-merged`. The W1-T15817 shard is on the private ops catalog's",
+      "grepHint": "Why W1-T15817 has no public plan shard"
+    },
+    {
       "path": "docs/forensics/w1-t15817-ops-catalog-trace.md",
       "title": "Ops catalog trace for W1-T15817",
       "summary": "The W1-T15817 task record was found in the private `craigoley/remudero-ops` catalog.",
