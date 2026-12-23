@@ -33,6 +33,7 @@ import { guardedAuthorEntry, MacAuthorCapacityRefusal, macAuthorMemorySeams, mac
 import { readBoundedJsonFile } from './lib/coverage-disk-profile.mjs';
 import { scanRepo as scanCoverageBlanking } from './coverage-session-blanking-check.mjs';
 import { authorPushEligibility, failingTestsFromTap, preexistingReds, PUSH_STAGES } from './lib/author-push-eligibility.mjs';
+import { authorTaskHoldLine, readTaskHoldInChild } from './lib/author-task-hold.mjs';
 export { authorPushEligibility, failingTestsFromTap, preexistingReds } from './lib/author-push-eligibility.mjs';
 
 /** The exit status of a run whose selection the host cannot carry: distinct from pass (0) and fail (1). */
@@ -1009,7 +1010,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
   select = (changed, range) => authorSelection(root, changed, range, spawnSync, { fetchReadMap }), host, admitHost = () => undefined,
   // W1-T16665: the real sampler pairs with the real host reader; an injected `host` sizes nothing unless a test hands one in.
   macTestSizing = host === undefined ? macAuthorTestSizing : () => undefined,
-  testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {} } = {}) {
+  testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {},
+  // W1-T17941: a test names its own reader, so no suite reads the live catalog.
+  readTaskHold = deriveLedgerActor() === 'test' ? undefined : readTaskHoldInChild } = {}) {
   const { values, helpRequested } = parseArgv(argv, {
     'dry-run': { type: 'boolean' },
     deadline: { type: 'string' },
@@ -1222,6 +1225,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       receipt.affectedTestsNotRunReason = `commit trailers ${receipt.commitTrailers.state}; no selection, dependency, census, heavy slot, static or test phase was started`;
       throw new Error(receipt.commitTrailers.message);
     }
+    const ownTask = readTaskHold && commitTaskTrailersAtRange({ baseSha: receipt.baseSha, headSha: receipt.headSha, root, git })?.at(0)?.taskId;
+    const holdLine = ownTask && authorTaskHoldLine(ownTask, readTaskHold(ownTask, values['head-ref']));
+    if (holdLine) console.warn(holdLine);
     const selection = select(receipt.changedFiles, `${receipt.baseSha}...${receipt.headSha}`);
     // The narrow selection runs when it was computed and names a suite; else the floor; else all.
     const narrow = selection.fullRun ? undefined : selection.narrow;
