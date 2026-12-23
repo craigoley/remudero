@@ -1,0 +1,3 @@
+- id: rules-must-sweep-the-existing-queue
+  # knowledge gardener: retire rules-must-sweep-the-existing-queue
+  lifecycle: superseded
