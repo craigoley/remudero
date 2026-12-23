@@ -18,9 +18,9 @@ import type { Clock } from "./clock.js";
 import {
   LOG_REQUEST_MAX_BYTES, logRequestClass, logRequestGuide, parseLogRequest, renderLogAnswer, renderLogRefusal, type LogRequest, type LogRequestAnswer,
 } from "./log-request.js";
-import { planDestinationRepository } from "./plan-destination.js";
+import { privateRecordsDestination, registryInstanceName, type EscalationRegistryRead } from "./plan-destination.js";
 import { ghMirrorApi, type GhJsonCall, type MirrorApi } from "./review-reasons-mirror.js";
-import { readMemoryHeadroom } from "./test-slot.js";
+import { rankTestSlotChildForOutOfMemory, readMemoryRoom, type MemoryRoom } from "./test-slot.js";
 
 type Row = Record<string, unknown>;
 
@@ -40,10 +40,33 @@ export const LOG_REQUEST_START_BYTES = 5 * GIB;
 export const LOG_REQUEST_LIGHT_START_BYTES = 3.5 * GIB;
 /** A running fold stops itself below this, and its request waits for memory again. */
 export const LOG_REQUEST_STOP_BYTES = 3 * GIB;
-const LIGHT_WINDOW_MS = 24 * 60 * 60_000;
-/** The longest window each shared read takes, in the order the reads run: a short request never waits for a long one's files. */
-const READ_WINDOWS_MS = [LIGHT_WINDOW_MS, 7 * LIGHT_WINDOW_MS, Infinity] as const;
+const DAY_MS = 24 * 60 * 60_000;
+/** How far back each shared read goes, in the order the reads run (W1-T18449). A read opens the archives from its oldest `since`
+ *  to now, so a recent request must not share one with a day from last month. A day of slack covers a request that has waited. */
+const READ_REACHES_MS = [2 * DAY_MS, 8 * DAY_MS, Infinity] as const;
 export const LOG_REQUEST_CHILD_HEAP_MB = 1_024;
+
+const MIB = 1024 ** 2;
+/** A container under this limit can never show the free memory a large one must, so it is judged by what one read can use (W1-T18390). */
+export const LOG_REQUEST_SMALL_CONTAINER_BYTES = 8 * GIB;
+export const LOG_REQUEST_SMALL_HEAP_MB = 512;
+/** The most a read holds under that heap. MEASURED 2026-12-23: 646 MiB with the heap full, 327 MiB for a real read of 403,000 rows. */
+export const LOG_REQUEST_SMALL_MOST_BYTES = 768 * MIB;
+/** What a small container keeps free beside a running read; the read stops itself below it. */
+export const LOG_REQUEST_SMALL_STOP_BYTES = 384 * MIB;
+/** So even a read at its most leaves the container that reserve. */
+export const LOG_REQUEST_SMALL_START_BYTES = LOG_REQUEST_SMALL_MOST_BYTES + LOG_REQUEST_SMALL_STOP_BYTES;
+
+const isSmall = (room: MemoryRoom): boolean => room.container !== undefined && room.container.limit < LOG_REQUEST_SMALL_CONTAINER_BYTES;
+
+/**
+ * The free memory a read is judged by: the smaller of the host's and the container's. In a small container that has
+ * `smallNeeds` bytes left the container has no say, and the host's reading decides as everywhere else.
+ */
+export function logRequestHeadroom(smallNeeds: number, room: MemoryRoom = readMemoryRoom()): number | undefined {
+  if (room.container === undefined || (isSmall(room) && room.container.free >= smallNeeds)) return room.host;
+  return Math.min(room.host ?? Infinity, room.container.free);
+}
 /** The child's exit code when it stopped to give memory back. */
 export const LOG_REQUEST_MEMORY_EXIT = 75;
 /** How often the branch head is read. */
@@ -71,10 +94,11 @@ export interface LogRequestPorts {
   clock: Clock;
 }
 
-/** The names a daemon for `repo` answers to: `remudero` is also `core`, and `remudero-site` is also `site`. */
-export function logRequestInstanceNames(repo: string): string[] {
+/** The names a daemon for `repo` answers to: `remudero` is also `core`, `remudero-site` is also `site`, and any is also what the registry calls it. */
+export function logRequestInstanceNames(repo: string, registered?: string): string[] {
   const name = repo.toLowerCase();
-  return name === "remudero" ? ["core", name] : name.startsWith("remudero-") ? [name.slice("remudero-".length), name] : [name];
+  const names = name === "remudero" ? ["core", name] : name.startsWith("remudero-") ? [name.slice("remudero-".length), name] : [name];
+  return registered === undefined ? names : [...new Set([...names, registered.toLowerCase()])];
 }
 
 const blobSha = (text: string): string => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
@@ -229,11 +253,13 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
       else mine.push({ id, text, request: parsed.request, seen });
     }
     await close(refusals);
-    const windowMs = ({ request }: OpenRequest): number => (request.untilMs ?? ports.clock.now()) - request.sinceMs;
-    for (const [at, longest] of READ_WINDOWS_MS.entries()) {
-      const group = mine.filter((r) => windowMs(r) <= longest && windowMs(r) > (READ_WINDOWS_MS[at - 1] ?? -Infinity))
+    const now = ports.clock.now();
+    const reachMs = ({ request }: OpenRequest): number => now - request.sinceMs;
+    const isLight = ({ request }: OpenRequest): boolean => (request.untilMs ?? now) - request.sinceMs <= DAY_MS;
+    for (const [at, furthest] of READ_REACHES_MS.entries()) {
+      const group = mine.filter((r) => reachMs(r) <= furthest && reachMs(r) > (READ_REACHES_MS[at - 1] ?? -Infinity))
         .sort((a, b) => b.request.sinceMs - a.request.sinceMs);
-      if (group.length > 0 && !(await readTogether(group, longest))) waiting = true;
+      if (group.length > 0 && !(await readTogether(group, furthest))) waiting = true;
     }
     if (answered.length + refused.length > 0) return { state: "closed", answered, refused };
     settledHead = waiting ? undefined : head;
@@ -248,20 +274,20 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     }
 
     /** One read for `group`, the shortest reach first. False while any of it still waits. */
-    async function readTogether(group: readonly OpenRequest[], longest: number): Promise<boolean> {
-      const free = ports.headroom();
-      if (free === undefined || free < (longest <= LIGHT_WINDOW_MS ? LOG_REQUEST_LIGHT_START_BYTES : LOG_REQUEST_START_BYTES)) {
-        await mark(group, "waiting for memory", (seen) => seen.attempts);
-        return false;
-      }
+    async function readTogether(group: readonly OpenRequest[], furthest: number): Promise<boolean> {
+      const free = ports.headroom() ?? 0;
+      // A window of up to a day needs less memory, so it goes ahead of the longer ones that still wait for theirs.
+      const fits = group.filter((r) => free >= (isLight(r) ? LOG_REQUEST_LIGHT_START_BYTES : LOG_REQUEST_START_BYTES));
+      await mark(group.filter((r) => !fits.includes(r)), "waiting for memory", (seen) => seen.attempts);
+      if (fits.length === 0) return false;
       // A restart ends a read as a stop does, but forgets `takeNext`; the marks on the branch still say how often it happened.
-      const cutOff = Math.max(...group.map((r) => r.seen.attempts));
-      const batch = group.slice(0, takeNext.get(longest) ?? Math.ceil(group.length / 2 ** cutOff));
+      const cutOff = Math.max(...fits.map((r) => r.seen.attempts));
+      const batch = fits.slice(0, takeNext.get(furthest) ?? Math.ceil(fits.length / 2 ** cutOff));
       const asked = batch.map((r) => ({ ...r, seen: { state: "running", attempts: r.seen.attempts + 1 } }));
       await mark(batch, "running", (seen) => seen.attempts + 1);
       const run = await ports.run(batch.map((r) => r.text));
       if (run.outcome === "answered") {
-        takeNext.delete(longest);
+        takeNext.delete(furthest);
         await close(batch.map(({ id, text, request }, i) => {
           const answer = run.answers[i]!;
           const violation = automationRedactionViolation(answer);
@@ -275,7 +301,7 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
         return group.length === 1;
       }
       // Half as many next time, those with the shortest reach, so a read that was stopped still gets some of them answered.
-      takeNext.set(longest, Math.max(1, Math.floor(batch.length / 2)));
+      takeNext.set(furthest, Math.max(1, Math.floor(batch.length / 2)));
       await mark(asked, run.outcome === "memory" ? "waiting for memory" : "waiting for a smaller read", (seen) => seen.attempts - 1);
       return false;
     }
@@ -303,6 +329,9 @@ export interface LogRequestChildOptions {
   spawnChild?: typeof spawn;
   setPriority?: (pid: number, niceness: number) => void;
   env?: NodeJS.ProcessEnv;
+  /** The daemon's ledger writer: with it, the kernel is told to end this child first when memory runs out. */
+  log?: (step: string, extra?: Row) => void;
+  room?: () => MemoryRoom;
 }
 
 /**
@@ -312,8 +341,9 @@ export interface LogRequestChildOptions {
 export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTexts: readonly string[]) => Promise<LogRequestRun> {
   return (requestTexts) => new Promise((resolve) => {
     const env = opts.env ?? process.env;
+    const small = isSmall((opts.room ?? readMemoryRoom)());
     const child = (opts.spawnChild ?? spawn)(process.execPath,
-      [...(opts.execArgv ?? process.execArgv), `--max-old-space-size=${LOG_REQUEST_CHILD_HEAP_MB}`, opts.entry, LOG_REQUEST_CHILD_FLAG, opts.stateDir],
+      [...(opts.execArgv ?? process.execArgv), `--max-old-space-size=${small ? LOG_REQUEST_SMALL_HEAP_MB : LOG_REQUEST_CHILD_HEAP_MB}`, opts.entry, LOG_REQUEST_CHILD_FLAG, opts.stateDir],
       { stdio: ["pipe", "pipe", "pipe"], env: Object.fromEntries(["PATH", "HOME", "TMPDIR", "LANG", "TZ"].flatMap((k) => (env[k] === undefined ? [] : [[k, env[k]]]))) });
     let out = "";
     let err = "";
@@ -334,7 +364,7 @@ export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTex
         }
       }
       const heap = /heap out of memory|heap limit/i.test(err);
-      resolve({ outcome: "failed", why: heap ? "it needed more than 1 GiB of memory; ask for a shorter window or fewer steps"
+      resolve({ outcome: "failed", why: heap ? `it needed more than ${small ? "512 MiB" : "1 GiB"} of memory; ask for a shorter window or fewer steps`
         : `the child ended with ${signal ?? `code ${String(code)}`}: ${logRequestClass(err.trim().split("\n").at(-1) ?? "")}` });
     });
     if (child.pid !== undefined) {
@@ -344,21 +374,20 @@ export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTex
         // deliberate: the child already ended, or this host refuses the call: the fold is bounded by its memory checks either way.
       }
     }
+    if (opts.log !== undefined) rankTestSlotChildForOutOfMemory(child.pid, "log-read", opts.log);
     child.stdin!.write(`${JSON.stringify(requestTexts)}\n`);
   });
 }
 
-/** The daemon's live ports: the named private ops repository, `gh`, and one child over the ledger beside `stateDir`. */
-export function liveLogRequestPorts(o: { stateDir: string; repo: string; primary: boolean; entry: string; execArgv?: readonly string[]; gh: GhJsonCall;
-  clock: Clock; log: (step: string, extra: Row) => void }): LogRequestPorts {
+/** The daemon's live ports: the private repository of `owner`/`repo`, `gh`, and one child over the ledger beside `stateDir`. */
+export function liveLogRequestPorts(o: { stateDir: string; owner: string; repo: string; primary: boolean; entry: string; execArgv?: readonly string[]; gh: GhJsonCall;
+  clock: Clock; log: (step: string, extra?: Row) => void; registry?: EscalationRegistryRead }): LogRequestPorts {
+  const code = `${o.owner}/${o.repo}`;
   return {
-    destination: () => {
-      const named = planDestinationRepository(o.stateDir);
-      if (named.outcome === "named") return { owner: named.owner, repo: named.repo };
-      return { off: named.outcome === "unreadable" ? named.reason : "no private plan destination is named" };
-    },
-    api: ghMirrorApi(o.gh), instance: logRequestInstanceNames(o.repo), primary: o.primary, headroom: () => readMemoryHeadroom(),
-    run: logRequestChildRunner({ entry: o.entry, stateDir: o.stateDir, ...(o.execArgv === undefined ? {} : { execArgv: o.execArgv }) }),
+    destination: privateRecordsDestination({ stateDir: o.stateDir, code, reader: "log-requests", log: o.log, registry: o.registry }),
+    api: ghMirrorApi(o.gh), instance: logRequestInstanceNames(o.repo, registryInstanceName(code, o.registry)), primary: o.primary,
+    headroom: () => logRequestHeadroom(LOG_REQUEST_SMALL_START_BYTES),
+    run: logRequestChildRunner({ entry: o.entry, stateDir: o.stateDir, log: o.log, ...(o.execArgv === undefined ? {} : { execArgv: o.execArgv }) }),
     log: o.log, clock: o.clock,
   };
 }

@@ -216,7 +216,7 @@ test("W1-T18063 criterion 8: invariant:answers-change-nothing: only the log-requ
   await t.test("the live ports name the state directory's private repository", () => {
     const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}log-requests-`));
     try {
-      const live = liveLogRequestPorts({ stateDir: dir, repo: "remudero", primary: true, entry: "x.ts", execArgv: [], gh: async () => ({}), clock: clockFromMillisFn(() => 0), log: () => {} });
+      const live = liveLogRequestPorts({ stateDir: dir, owner: "acme", repo: "remudero", primary: true, entry: "x.ts", execArgv: [], gh: async () => ({}), registry: () => undefined, clock: clockFromMillisFn(() => 0), log: () => {} });
       assert.deepEqual(live.destination(), { off: "no private plan destination is named" });
       writeFileSync(join(dir, "plan-destination.json"), "{not json");
       assert.match(JSON.stringify(live.destination()), /not valid JSON/);
@@ -331,6 +331,37 @@ test("W1-T18374 criterion 3: after a read that was stopped, the next one takes t
     while (w.seen("a-long")?.attempts !== 1) await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(await w.daemon()(), { state: "closed", answered: ["d-least", "c-short"], refused: [] });
   });
+});
+
+/** The windows of the 46 requests that shared one read on 2026-12-23: hours ago they begin, hours ago they end, how many. */
+const WAITING_46: ReadonlyArray<readonly [from: number, to: number, count: number]> = [
+  [1.2, 0.2, 3], [3.2, 0, 1], [3.3, 0, 1], [5.4, 0, 1], [7.9, 0, 1], [8.6, 2.6, 7], [9.4, 2.9, 2], [9.4, 3.4, 1], [10.4,
+  0.4, 4], [15.7, 0, 1], [16.9, 0, 4], [17.4, 0, 6], [23.4, 0, 2], [25.4, 2.9, 2], [26.7, 2.7, 1], [29.4, 6.4, 1], [41.4,
+  17.4, 1], [52.4, 29.4, 1], [75.4, 52.4, 1], [281.4, 257.4, 1], [401.4, 377.4, 1], [521.4, 497.4, 1], [617.4, 593.4, 1],
+  [713.4, 689.4, 1],
+];
+
+test("W1-T18449 criterion 1: no recent request shares a read with an old one, whatever the length of their windows", async () => {
+  const w = world();
+  const hoursAgo = (hours: number) => new Date(w.at.ms - hours * 3_600_000).toISOString();
+  const asks = WAITING_46.flatMap(([from, to, count]) => Array.from({ length: count }, () => ({ ...ASK, since: hoursAgo(from), until: hoursAgo(to) })));
+  assert.equal(asks.length, 46);
+  await w.put(Object.fromEntries(asks.map((ask, i) => [`ask-${i}`, ask])));
+  assert.equal((await w.daemon()()).state, "closed");
+  const reachDays = w.ran.map((read) => read.map((text) => (w.at.ms - Date.parse(sinceOf(text))) / 86_400_000));
+  assert.deepEqual(reachDays.map((read) => read.length), [39, 2, 5]);
+  assert.ok(Math.max(...reachDays[0]!) <= 2 && Math.max(...reachDays[1]!) <= 8 && Math.min(...reachDays[2]!) > 8);
+});
+
+test("W1-T18449 criterion 3: in one reach, a request for a day does not wait for the memory a longer one needs", async () => {
+  const w = world();
+  await w.put(windows(w, { "a-longer": 2, "b-day": 1 }));
+  const free = { bytes: LOG_REQUEST_LIGHT_START_BYTES };
+  const tick = w.daemon({ headroom: () => free.bytes });
+  assert.deepEqual(await tick(), { state: "closed", answered: ["b-day"], refused: [] });
+  assert.equal(w.seen("a-longer")!.state, "waiting for memory");
+  free.bytes = LOG_REQUEST_START_BYTES;
+  assert.deepEqual(await tick(), { state: "closed", answered: ["a-longer"], refused: [] });
 });
 
 test("W1-T18374 criterion 4: invariant:one-low-priority-read: reads never overlap, and each still waits for its own memory limit", async () => {
