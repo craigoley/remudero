@@ -24,6 +24,7 @@ import { findTaskInCatalogs } from "./task-lookup.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { NEEDS_HUMAN_LABEL } from "./poll-interval.js";
 import { escalationIssueRepositories, issueUrlRepository } from "./escalate.js";
+import { EXTERNAL_DATA_VERDICT } from "./block-reason.js";
 import { isHolderStale } from "./fs-race-safe.js";
 import { isTestRunner } from "./live-write-guard.js";
 import { boardRefreshRollup, instanceBoardSnapshotCache, type BoardSnapshotCache } from "./board-snapshot-cache.js";
@@ -3556,6 +3557,9 @@ function checkProvenSince(
 
 /** W1-T7533: the first back-off a released `failed`/`no_pr` latch serves; each consecutive latch doubles it. */
 export const INDEPENDENT_BLOCK_BASE_BACKOFF_MS = 60 * 60 * 1000;
+/** The stops that release on a back-off plus new evidence. Data a build could not fetch arrives as a merge or a changed
+ *  record, and until this list named that stop nothing could start such a task again. */
+const LATCH_RELEASING_VERDICTS: ReadonlySet<string> = new Set(["failed", "no_pr", EXTERNAL_DATA_VERDICT]);
 /** W1-T7533: the ledger step a writer records once per released latch, keyed by `blocking_run_id`. */
 export const INDEPENDENT_BLOCK_RELEASED_STEP = "dispatch.independent_block_released";
 
@@ -3679,7 +3683,8 @@ export function latestIndependentFailureBlock(
 
 /** W1-T7533: a `failed`/`no_pr` latch blocked the run.start that alone could clear it. It now releases
  * once main moved (a merge credit after the block) or the task's contract revision changed, AND the block
- * is older than a back-off doubling per consecutive latch. Other verdict classes keep their own rules.
+ * is older than a back-off doubling per consecutive latch. A stop for data the build could not fetch follows the
+ * same rule. Other verdict classes keep their own rules.
  * W1-T8676: a `failed` latch from a worker error releases at once when the same provider later ends a worker
  * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back. */
 export function independentFailureLatch(
@@ -3820,7 +3825,7 @@ export function independentFailureLatch(
         environmentalBlockMs = undefined;
         environmentalBlockHost = undefined;
       }
-      if (last === "blocked" && !environmental && (line.verdict === "failed" || line.verdict === "no_pr") &&
+      if (last === "blocked" && !environmental && typeof line.verdict === "string" && LATCH_RELEASING_VERDICTS.has(line.verdict) &&
         runId && typeof line.ts === "string" && Number.isFinite(ms)) {
         if (!runLatched) failureStreak += 1;
         failureLatch = { runId, ts: line.ts, ms, verdict: line.verdict };
