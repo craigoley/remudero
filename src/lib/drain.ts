@@ -7,7 +7,7 @@ import { operatorReleaseContractChanged, qualifyReleaseEvidence, releaseContract
  *  {@link haltsDrain} and the six {@link NON_HALTING_VERDICTS}; daemon skip-and-continue is W1-T46. */
 // Why: the stop-on-block rule and the argument behind it (W1-T46) — docs/forensics/drain.md.
 
-import type { RunResult } from "./run-result.js";
+import { runEndedBy, type RunResult } from "./run-result.js";
 import { systemClock } from "./clock.js";
 import { headroomExhausted, UNREADABLE_DEGRADED_LIMIT } from "./headroom.js";
 import type { UsageSnapshot } from "./headroom.js";
@@ -1391,7 +1391,7 @@ export function isWorktreeNodeModulesRefusal(err: unknown): err is { reasonClass
 
 /** W1-T5344 — which kind of per-task DELIVERY failure ended a lane. */
 export type LaneDeliveryFailureClass =
-  | "command_failed" | "pr_open_refused" | "push_credential_missing" | "spawn_output_overflow" | "spawn_no_pid";
+  | "command_failed" | "pr_open_refused" | "push_credential_missing" | "spawn_output_overflow" | "spawn_no_pid" | "run_failed";
 
 /** W1-T5344 — a lane's rejection recognised as ONE TASK's delivery failure: its class and the
  *  first line of its message (the ledger carries no multi-line stderr). */
@@ -1436,17 +1436,21 @@ export const CREDENTIAL_REFUSAL_RE = /Bad credentials|HTTP 401|Authentication fa
  *  Repeated delivery-refusal crashes previously restarted the daemon on the same task.
  *  Match PR refusals by name/tag, not prose; importing pr-open.ts creates a
  *  daemon → drain → pr-open → self-sync → daemon cycle (cf. {@link isWorktreeNodeModulesRefusal}).
- *  In-process defects (W1-T2546 criterion 3), non-Errors and {@link CREDENTIAL_REFUSAL_RE} stay fatal.
+ *  W1-T18038 adds any error of a run that recorded its own failed ending: that task failed, not the scheduler.
+ *  Other in-process defects (W1-T2546 criterion 3), non-Errors and {@link CREDENTIAL_REFUSAL_RE} stay fatal.
  *  Callers check transient/spawn-infra/read-failure backoffs first. Shared with daemon settlement. */
 export function laneDeliveryFailure(err: unknown): LaneDeliveryFailure | undefined {
   if (isPrOpenRefusal(err)) return { failureClass: "pr_open_refused", firstLine: firstLineOf(err.message) };
   const overflow = spawnOutputOverflow(err);
   if (overflow) return overflow;
   if (err instanceof Error && SPAWN_NO_PID_RE.test(err.message)) return { failureClass: "spawn_no_pid", firstLine: firstLineOf(err.message) };
-  if (!(err instanceof Error) || !SPAWNED_COMMAND_FAILED_RE.test(err.message)) return undefined;
+  const spawned = err instanceof Error && SPAWNED_COMMAND_FAILED_RE.test(err.message);
+  // `blocked_toolchain` is every lane's failure, not this task's: the daemon backs off on it and a drain stops.
+  const runFailed = runEndedBy(err) && (err as { reasonClass?: unknown }).reasonClass !== "blocked_toolchain";
+  if (!(err instanceof Error) || !(spawned || runFailed)) return undefined;
   const stderr = (err as { stderr?: unknown }).stderr;
   if (CREDENTIAL_REFUSAL_RE.test(`${err.message}\n${stderr == null ? "" : String(stderr)}`)) return undefined;
-  return { failureClass: "command_failed", firstLine: firstLineOf(err.message) };
+  return { failureClass: spawned ? "command_failed" : "run_failed", firstLine: firstLineOf(err.message) };
 }
 
 /** W1-T9680 — a spawned command's failure whose text is a credential refusal ({@link CREDENTIAL_REFUSAL_RE}): its
