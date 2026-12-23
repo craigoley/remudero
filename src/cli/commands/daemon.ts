@@ -87,6 +87,7 @@ import { ledgerMemoHolders, readLedgerUnionRawLinesAsync, readLedgerUnionRawLine
 import { runsBundled } from "../../lib/child-entry-argv.js";
 import { installOwnBundleStackMap } from "../../lib/bundle-stack-map.js";
 import { childMeasurementCadenceSpawn, childWipeTestCadenceSpawn, measurementCadenceChildRunner, wipeTestCadenceChildRunner } from "../../lib/measurement-cadence.js";
+import { createLogRequestPass, liveLogRequestPorts } from "../../lib/log-request-answers.js";
 import { loadPlan, type Plan } from "../../lib/plan.js";
 import { createPlanTaskMover, opsCatalogOutcomeReader, planTaskMovePorts, type PlanTaskMoveFlag, type PlanTaskMoveSwitch } from "../../lib/plan-task-move-janitor.js";
 import { catalogFilingReader, opsFilingBinding, type CatalogFilingReaderOpts, type OpsFilingBinding } from "../../lib/dispatch-filing-catalogs.js";
@@ -2815,6 +2816,13 @@ export async function daemonCommand(
       config,
     }),
   }) : undefined;
+  // W1-T18063: every instance's daemon answers the log requests that name it, each from its own ledger.
+  const answerLogRequests = createLogRequestPass(liveLogRequestPorts({
+    stateDir: join(config.root, "state"), repo: target.repo, primary: target.isSelf,
+    entry: fileURLToPath(new URL(`../../log-request-child${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)),
+    execArgv: runsBundled() ? [...process.execArgv, "--import", import.meta.resolve("tsx")] : undefined,
+    gh: (args) => ghJsonAsync(args), clock: systemClock, log,
+  }));
   // W1-T2277: the digest's own cadence rung. SELF-TARGET ONLY, same reason as the rungs above —
   // the ledger this reads and the marker/inbox files it writes both live under THIS process's
   // own config.root, never a drained target's. Without this line `deps.checkDigestCadence` is
@@ -3671,6 +3679,7 @@ export async function daemonCommand(
         // W1-T530: the per-poll half of the feedback-landing sweep — the SAME options daemonBoot's
         // pass runs with, wired here so an entry captured (or a landing attempt that failed)
         // BETWEEN polls is still found within one cycle; awaited off the loop (W1-T5620).
+        answerLogRequests,
         sweepFeedbackLanding: target.isSelf ? sweepFeedbackLandingRung : undefined,
         // RETRO CADENCE TRIGGER (W1-T160) — SELF-TARGET ONLY: the retro reads/writes
         // THIS repo's own MASTER-PLAN/LEARNINGS.md/plan/tasks.yaml/state, never a

@@ -255,6 +255,7 @@ import {
 import { updateProposalRegistryAsync } from "./inbox.js";
 import { feedbackCaptured, stageFeedbackCaptureAsync } from "./feedback.js";
 import { appendLedger, deriveLedgerActor, DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
+import { LOG_REQUEST_PASS_FAILED_STEP } from "./log-request-answers.js";
 import { liveReviewReasonsMirrorPorts, mirrorReviewReasons, REVIEW_REASONS_MIRROR_FAILED_STEP } from "./review-reasons-mirror.js";
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
@@ -2440,6 +2441,8 @@ export interface DaemonDeps {
   /** W1-T15465: one pass of the review-reasons mirror. Omitted: the live mirror in a live process, none under test;
    *  `null` turns it off. Never awaited by the tick. */
   mirrorReviewReasons?: (() => Promise<unknown>) | null;
+  /** W1-T18063: one pass over the log requests waiting for this daemon. Never awaited by the tick, one pass at a time. */
+  answerLogRequests?: () => Promise<unknown>;
   /** Reads whether the repo's GitHub-side security capabilities are on, at most once a day, returning
    *  only findings that changed since the recorded baseline — empty otherwise, including on an
    *  unreadable read, never a false all-clear. A finding is a ledger row, never a gate (W1-T1040). */
@@ -9370,6 +9373,14 @@ export async function runDaemon(
       .catch((e: unknown) => log(REVIEW_REASONS_MIRROR_FAILED_STEP, { error: String((e as Error)?.message ?? e) }))
       .finally(() => { reviewReasonsInFlight = undefined; });
   };
+  // W1-T18063: the log request pass starts at the same two places and, like the mirror, is never awaited.
+  let logRequestsInFlight: Promise<unknown> | undefined;
+  const startLogRequests = (): void => {
+    if (deps.answerLogRequests === undefined || logRequestsInFlight !== undefined) return;
+    logRequestsInFlight = Promise.resolve().then(deps.answerLogRequests)
+      .catch((e: unknown) => log(LOG_REQUEST_PASS_FAILED_STEP, { error: String((e as Error)?.message ?? e) }))
+      .finally(() => { logRequestsInFlight = undefined; });
+  };
   const retroCompanions = deps.checkRetroTrigger as (RetroCheckCompanions & object) | undefined;
   const retroGate: RetroCheckCompanions = {
     projectRetroReadCost: deps.projectRetroReadCost ?? retroCompanions?.projectRetroReadCost,
@@ -9643,6 +9654,7 @@ export async function runDaemon(
     // An iteration awaits its whole lane pool, which refills in place, so its top can be an hour away; the mirror is
     // single-flight and idempotent, so it starts here too and never waits for the next iteration top.
     startReviewReasonsMirror();
+    startLogRequests();
     const looks: Promise<unknown>[] = [readOnlyRungs.start()];
     if (spendGatesOpen) looks.push(intakeRungs.start(), wipeTestRung.start());
     looks.push(...payOwedCadences(looks[0]!));
@@ -10280,6 +10292,7 @@ export async function runDaemon(
     if (cadencesThisTick) await held("tick_sweeps_run", tickSweeps.run());
     else if (tickSweepsWired) tickSweeps.owe();
     if (cadencesThisTick) startReviewReasonsMirror();
+    if (cadencesThisTick) startLogRequests();
     cycleStage("read_only_rungs");
 
     if (cadencesThisTick) {
