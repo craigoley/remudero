@@ -19,6 +19,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { watchSuccessorModels, type SuccessorAlert, type SuccessorWatchOptions, type SuccessorWatchReading } from "./model-availability.js";
 import { humanGatedFamily } from "./model-gate.js";
+import { readWantedModels, WANTED_MODEL_STATE_FILENAME, watchWantedModels, type WantedModel, type WantedModelWatchOptions } from "./wanted-models.js";
 import { claudeAliasLeadOf, claudeModelDisplayName, loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
 
 export const CLAUDE_PRICING_URL = "https://platform.claude.com/docs/en/about-claude/pricing.md";
@@ -280,14 +281,19 @@ export async function watchClaudeReleases(opts: ClaudeReleaseWatchOptions): Prom
   return reading;
 }
 
-/** The measurement cadence's whole model watch: Anthropic's release pages, then the Azure and Codex catalogs. */
-export function buildModelReleaseWatch(ports: Pick<ClaudeReleaseWatchOptions, "checkoutRoot" | "clock" | "readDoc"> & { stateDir: string }):
+/** The measurement cadence's whole model watch: Anthropic's release pages, then the Azure and Codex catalogs. The Azure
+ *  one also answers whether a model a task waits for has reached the account. */
+export function buildModelReleaseWatch(ports: Pick<ClaudeReleaseWatchOptions, "checkoutRoot" | "clock" | "readDoc"> & { stateDir: string;
+  readWanted?: () => Promise<WantedModel[] | undefined>; alertWanted?: WantedModelWatchOptions["alert"] }):
   (opts: SuccessorWatchOptions) => Promise<SuccessorWatchReading> {
   return async (opts) => {
     await watchClaudeReleases({
       checkoutRoot: ports.checkoutRoot, clock: ports.clock, readDoc: ports.readDoc, statePath: join(ports.stateDir, CLAUDE_RELEASE_STATE_FILENAME),
       ledger: opts.ledger ?? (() => {}), alert: opts.alert,
     });
-    return watchSuccessorModels(opts);
+    return watchSuccessorModels({ ...opts, onCashCatalog: (catalog) => watchWantedModels({
+      catalog, statePath: join(ports.stateDir, WANTED_MODEL_STATE_FILENAME), clock: ports.clock, ledger: opts.ledger ?? (() => {}),
+      readWanted: ports.readWanted ?? (() => readWantedModels(ports.stateDir)), alert: ports.alertWanted,
+    }) });
   };
 }
