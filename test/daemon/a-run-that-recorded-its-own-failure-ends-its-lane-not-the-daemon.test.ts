@@ -4,11 +4,12 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 
 import type { Config } from "#src/lib/config.js";
 import { LANE_DELIVERY_BACKOFF_FLOOR_MS, priorLaneDeliveryParks, runDaemon } from "#src/lib/daemon.js";
 import { laneDeliveryFailure, runDrain } from "#src/lib/drain.js";
+import { registryFileIO } from "#src/lib/instance-registry-selection.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { fromRunChildFailure, markRunEnded, parseStatus, runEndedBy, toRunChildFailure } from "#src/lib/run-child-contract.js";
@@ -172,6 +173,30 @@ test("a run that throws writes its failed verdict and marks the error it throws"
   } finally {
     origin.cleanup();
     seed.cleanup();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// OBSERVED 2026-12-23: a run child's read of the instance registry timed out, and its daemon stopped.
+test("a run whose registry read times out ends its lane, and a registry that is refused still stops the daemon", async () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}run-registry-`));
+  const before = process.env.RMD_SELECTED_INSTANCE_REGISTRY;
+  const attempt = (): Promise<Error> => runTask("W9-T1", {}).then(() => assert.fail("the run must not start"), (error: Error) => error);
+  try {
+    process.env.RMD_SELECTED_INSTANCE_REGISTRY = join(root, "absent.yaml");
+    const refused = await attempt();
+    assert.match(refused.message, /selected instance registry unavailable/);
+    const stopped = await daemonWith(throughChild(refused));
+    assert.equal(stopped.summary.stopReason, "error", refused.message);
+    mock.method(registryFileIO, "lstat", () => new Promise<never>(() => {}));
+    const late = await attempt();
+    assert.equal(late.message, "selected instance registry unavailable (timeout)");
+    const { summary, calls } = await daemonWith(throughChild(late));
+    assert.notEqual(summary.stopReason, "error", summary.stopDetail);
+    assert.deepEqual(calls, ["W9-T1", "W9-T2", "W9-T3"]);
+  } finally {
+    mock.restoreAll();
+    if (before === undefined) delete process.env.RMD_SELECTED_INSTANCE_REGISTRY; else process.env.RMD_SELECTED_INSTANCE_REGISTRY = before;
     rmSync(root, { recursive: true, force: true });
   }
 });

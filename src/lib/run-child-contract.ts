@@ -120,6 +120,7 @@ export interface RunChildFailure {
 /**
  * W1-T18038: a run that throws has still ENDED once its own `failed` verdict row is written. The run marks the error it
  * rethrows, so a scheduler can tell "this run failed" from a defect of its own and end one lane instead of every lane.
+ * A run whose registry read timed out ended before it could write that row, and is marked too.
  */
 export function markRunEnded(error: unknown): void {
   if (error instanceof Error) (error as Error & { runEnded?: true }).runEnded = true;
