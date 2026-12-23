@@ -35,7 +35,8 @@ export const AFFECTED_TESTS_OFF_REF = "refs/rmd-switch/affected-tests-off";
 /**
  * The most times main went red inside such a window from 2026-11-26 to 2026-12-23, when every pull request still ran
  * every test (2,240 runs of main, 19 red spells). Flaky tests and pull requests that only break each other cause that
- * many without any skipped test, so only more than that is evidence against the short run.
+ * many without any skipped test, so only more than that is evidence against the short run. A BACKSTOP: it fires only
+ * after the test selection itself has already missed.
  */
 export const SWITCH_BOUNDS = [{ days: 3, worst: 7 }, { days: 7, worst: 10 }] as const;
 
