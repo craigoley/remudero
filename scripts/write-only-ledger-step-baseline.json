@@ -1438,6 +1438,8 @@
     "ledger.rotation_reads": "W1-T17591: per process per ten minutes, the code that inflated gzip ledger rotations and how many bytes, for the operator cutting serve's CPU at its source; nothing decides on it.",
     "ledger_evidence.staged": "W1-T16950: records what the dispatch extracted for a task's ledger_evidence (window, rows per step, sources read) so a report's coverage can be audited; the extract itself is the worker's input and nothing reads this receipt.",
     "ledger_evidence.unavailable": "W1-T16950: records why a task's ledger_evidence could not be extracted; the worker is told in its prompt and nothing reads this receipt.",
+    "log_request.closed": "W1-T18063: one receipt per log request answered or refused, naming the form, the rows used and the commit; the answer page on the private branch is what a requester reads.",
+    "log_request.pass_failed": "W1-T18063: one evidence row per pass that could not read or write the request branch, naming the error; the request stays open and the next pass retries it.",
     "machine_judge.approval_voided": "W1-T17918: names, once per re-judged task, the operator approval the fleet's own scope amendment voided, for the operator to audit; the judge decides from the state file, never from this row.",
     "memory.shed": "W1-T15181: an audit row for the operator, one per child the container-shed rung ended, with its outcome; the rung decides from its in-memory episode, so nothing re-reads the row.",
     "memory.shed_held": "W1-T15181: an audit row for the operator, at most one per shed episode, naming the condition missing; nothing decides on it.",
