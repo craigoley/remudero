@@ -869,6 +869,23 @@ function hasClosedRecordStatus(task: Task): boolean {
   return task.status === "done" || task.status === "merged";
 }
 
+/** W1-T18461: the options a closed record's later guards run with. The record is already named once, as
+ *  `status-done-without-credit`, and nobody can act on what a later guard would add, so each hook that names a task as
+ *  held, broken or in need of a person is dropped: a finished task's old breaker trip paged as the blocker of a queue
+ *  that had none. Every predicate stays, so the guards still give the same answer. */
+function quietForClosedRecord(opts: NextRunnableOpts): NextRunnableOpts {
+  return {
+    ...opts,
+    onFiltered: undefined,
+    onCircuitBreak: undefined,
+    onIndeterminate: undefined,
+    onLifetimeCapExceeded: undefined,
+    onLifetimePressure: undefined,
+    onRecordTaskRouted: undefined,
+    onOperatorBuildRouted: undefined,
+  };
+}
+
 /** Shared, ordered eligibility chain for {@link nextRunnable} and {@link runnableCandidates}.
  *  Solo-ineligible tasks must never become concurrent candidates; guard order is load-bearing. */
 function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
@@ -898,7 +915,7 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
   // withholds it from dispatch (see `closed` in dispatchEligibleCandidates).
   if (hasClosedRecordStatus(t)) {
     opts.onFiltered?.(t, "status-done-without-credit");
-    return eligibleAfterCredit(plan, t, isMerged, { ...opts, onFiltered: undefined });
+    return eligibleAfterCredit(plan, t, isMerged, quietForClosedRecord(opts));
   }
   return eligibleAfterCredit(plan, t, isMerged, opts);
 }
@@ -1747,7 +1764,7 @@ function judgeCurated(plan: Plan, id: string, isMerged: MergedSet, opts: NextRun
   const closedRecord = hasClosedRecordStatus(t);
   if (closedRecord) opts.onFiltered?.(t, "status-done-without-credit");
   // A closed record is named once, above; origin/main's checks then answer for it quietly.
-  const checks: NextRunnableOpts = closedRecord ? { ...opts, onFiltered: undefined } : opts;
+  const checks: NextRunnableOpts = closedRecord ? quietForClosedRecord(opts) : opts;
   if (checks.excludeIds?.has(id)) {
     checks.onFiltered?.(t, "continued-this-pass");
     return undefined;
