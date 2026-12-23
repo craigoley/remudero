@@ -14,7 +14,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts } from "#src/lib/plan-pr-merge-safety.js";
 import { REVIEWER_SHADOW_FLAG } from "#src/lib/reviewer-health.js";
 import { reviewInputDigest, reviewOutboxEntryPath } from "#src/lib/review.js";
-import { REVIEW_RUN_SETTLED_STEPS, withheldEvaluatorsForInput } from "#src/lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, REVIEW_RUN_SETTLED_STEPS, withheldEvaluatorsForInput } from "#src/lib/sweep.js";
 import { CLAUDE_BIN_ENV_OVERRIDE, spawnWorker, type SpawnWorkerArgs } from "#src/lib/worker.js";
 import { withGhShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { HOLD_OWNER as OWNER, HOLD_PR as PR, HOLD_PR_URL as PR_URL, HOLD_REPO as REPO, holdInstance, liveReviewHold } from "#test/helpers/review-head-hold-fixture.js";
@@ -55,8 +55,10 @@ const checkRun = (name: string, conclusion: string | null) => ({ id: name.length
   status: conclusion === null ? "in_progress" : "completed", conclusion, started_at: "2026-12-15T20:00:00Z",
   completed_at: conclusion === null ? null : "2026-12-15T20:40:00Z", app: { id: 15368, slug: "github-actions" } });
 const GREEN = [checkRun("ci-gate", "success"), checkRun("security-merge-policy", "success")];
+/** Stamps follow the test's own clock, so the PR never ages into a stale one. */
+const minutesAgo = (minutes: number): string => new Date(Date.now() - minutes * 60_000).toISOString();
 const pullRow = (w: World): Row => ({ number: PR, html_url: PR_URL, state: "open", merged: false, draft: w.draft === true, body: BODY,
-  created_at: "2026-12-15T19:00:00Z", updated_at: "2026-12-15T20:41:00Z", mergeable: true, mergeable_state: "blocked", auto_merge: null, labels: [],
+  created_at: minutesAgo(100), updated_at: minutesAgo(1), mergeable: true, mergeable_state: "blocked", auto_merge: null, labels: [],
   head: { ref: w.branch ?? BRANCH, sha: HEAD, repo: { full_name: `${OWNER}/${REPO}` } },
   base: { ref: "main", sha: MERGE_BASE, repo: { full_name: `${OWNER}/${REPO}` } } });
 
@@ -376,10 +378,16 @@ test("W1-T17021 criterion 3: a red check, a plan-only PR, a shadow and a recorde
 });
 
 test("W1-T18048: test/review/a-head-the-arm-would-refresh-is-refreshed-before-its-review.test.ts stays defused across 2026-12-29T20:41:00.000Z", async (t) => {
-  const now = Date.now();
-  const claimAt = new Date(now).toISOString();
-  const claim = { context: "remudero-review", state: "pending", description: `remudero-review: review in progress (owned by run review-PR4242-${now})`,
-    created_at: claimAt, updated_at: claimAt };
+  const age = Date.now() - Date.parse(String(pullRow({}).updated_at));
+  assert.ok(age < DEFAULT_SWEEP_POLICY.staleDays * 86_400_000, "the fixture's PR is recent at the clock the suite runs under");
+  const run = await review(t);
+  assert.equal(run.updates.length, 1, "so its behind head is still refreshed before a review");
+  assert.equal(run.reviews, 0);
+});
+
+test("W1-T17021 criterion 3: a head another review or writer holds is settled by today's steps", async (t) => {
+  const claim = { context: "remudero-review", state: "pending", description: "remudero-review: review in progress (owned by run review-PR4242-1797370000000)",
+    created_at: minutesAgo(1), updated_at: minutesAgo(1) };
   assertReviewed(await review(t, { world: { statuses: [claim] } }), "another host's reviewer");
   const daemon = await review(t, { world: { statuses: [{ ...claim, description: "remudero-review: review in progress (owned by run DAEMON-1797370000000)" }] } });
   assert.equal(daemon.updates.length, 1, "a daemon's placeholder is no reviewer");
