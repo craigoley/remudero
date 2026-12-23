@@ -42,8 +42,7 @@ function gateway(opts: { down?: boolean } = {}): { issues: AsyncIssueGateway; cr
 /** Lets `task`'s run reject under a watch over `ledger`, and waits until the watch has finished with it. */
 async function rejectOn(ledger: LedgerFixture, tasks: string[], issues: AsyncIssueGateway, error: unknown = new Error(REFUSAL)): Promise<void> {
   const watch = createSharedRunFailureWatch({ owner: "o", repo: "r", ledgerPath: ledger.path, runId: "d", issues, clock: { now: () => NOW } });
-  const runOne = watch.over(async () => { throw error; });
-  for (const task of tasks) await assert.rejects(runOne(task), (seen) => seen === error, "the run's own caller still sees its error");
+  for (const task of tasks) await assert.rejects(watch.watch(task, async () => { throw error; }), (seen) => seen === error, "the run's own caller still sees its error");
   await watch.settled();
 }
 
@@ -124,8 +123,7 @@ test("W1-T18045: a check that fails leaves a row and never reaches the daemon", 
   const ledger = writeLedger([], { scope: t });
   const watch = createSharedRunFailureWatch({ owner: "o", repo: "r", ledgerPath: ledger.path, runId: "d",
     clock: { now: () => { throw new Error("no clock"); } } });
-  watch.watch("A-T1", Promise.reject(new Error(REFUSAL)));
-  await delay(0);
+  await assert.rejects(watch.watch("A-T1", async () => { throw new Error(REFUSAL); }), /no model/);
   await watch.settled();
   const row = rowsOf(ledger.path).find((each) => each.step === "daemon.shared_run_failure.check_failed");
   assert.equal(row?.error, "no clock");

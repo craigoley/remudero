@@ -2570,7 +2570,7 @@ export async function daemonCommand(
   const runFailureWatch = createSharedRunFailureWatch({ owner: target.owner, repo: target.repo, ledgerPath, runId });
   for (const child of adoptedChildren) {
     adoptedRunIds.add(child.runId);
-    if (child.work === undefined) runFailureWatch.watch(child.taskId, child.settled);
+    if (child.work === undefined) void runFailureWatch.watch(child.taskId, () => child.settled);
     void child.settled.then(() => adoptedRunIds.delete(child.runId), () => adoptedRunIds.delete(child.runId));
   }
   bootPhases.mark("run_child_adoption");
@@ -3254,7 +3254,7 @@ export async function daemonCommand(
           adoptRunChildren: () => adoptedChildren,
           refillRunsAsChild: () => runChildModeIsOn(childPolicy, childModeTracker.evidence).on && !flagValue(rest, "--plan"),
         } : {}),
-        runOne: runFailureWatch.over(async (taskId, runOptions) => {
+        runOne: (taskId, runOptions) => runFailureWatch.watch(taskId, async () => {
           const childOptions = { planPath: target.planPath, owner: target.owner, allowStale, skipGitSync: !!flagValue(rest, "--plan"), handOffAtPrOpen: true, pairedTrialHost: "daemon" } as const;
           // W1-T9087: each dispatch asks the mode; under `auto` that is the evidence's current answer, ledgered when it changes.
           const dispatchPolicy = readRunChildPolicy(childPolicy);

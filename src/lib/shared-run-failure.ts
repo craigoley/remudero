@@ -109,10 +109,8 @@ async function escalateSharedRunFailure(task: string, ctx: SharedRunFailureConte
 }
 
 export interface SharedRunFailureWatch {
-  /** Checks for a shared fault if `run` rejects. It never changes what the run's own caller sees. */
-  watch(task: string, run: Promise<unknown>): void;
-  /** The same runner, with each run it starts watched. */
-  over<A extends unknown[], R>(runOne: (task: string, ...rest: A) => Promise<R>): (task: string, ...rest: A) => Promise<R>;
+  /** Starts `run` and hands its promise back unchanged. If the run rejects, checks for a shared fault beside it. */
+  watch<T>(task: string, run: () => Promise<T>): Promise<T>;
   /** Settles when every check started so far has ended. */
   settled(): Promise<void>;
 }
@@ -129,17 +127,15 @@ export function createSharedRunFailureWatch(ctx: SharedRunFailureContext): Share
         task, error: String((reason as Error | undefined)?.message ?? reason) });
     });
   };
-  const watch = (task: string, run: Promise<unknown>): void => void run.catch((error: unknown) => {
-    // The run's own caller still gets this error; here it only starts a check.
-    check(task, error);
-  });
   return {
-    watch,
-    settled: () => checks,
-    over: (runOne) => (task, ...rest) => {
-      const run = runOne(task, ...rest);
-      watch(task, run);
+    watch: (task, start) => {
+      const run = start();
+      void run.catch((error: unknown) => {
+        // The run's own caller still gets this error; here it only starts a check.
+        check(task, error);
+      });
       return run;
     },
+    settled: () => checks,
   };
 }
