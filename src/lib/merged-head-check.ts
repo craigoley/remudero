@@ -36,6 +36,8 @@ export interface MergedHeadJudgement {
   partlyTested?: string[];
   reason?: string;
   elapsedMs?: number;
+  /** W1-T18348: the pull request merged or closed while its suites ran, so there is no branch left to update. */
+  ended?: true;
 }
 
 export interface MergedHeadTarget { prNumber: number; baseRef: string; headSha: string }
@@ -55,6 +57,10 @@ export function registerMergedTreeTypecheck(typecheck: MergedTreeTypecheck): voi
 export interface MergedHeadPorts {
   sandbox?: () => ProofSandboxStatus;
   slot?: (label: string, opts: { costMs: number }) => Promise<TestSlotLease>;
+  /** W1-T18348: whether the pull request has merged or closed, read from GitHub. Asked once for each new main head. */
+  pullRequestEnded?: () => Promise<boolean>;
+  /** How often main's head is read while the suites run. */
+  mainReadMs?: number;
 }
 
 const REASON_CAP = 600;
@@ -62,9 +68,11 @@ const OUTPUT_CAP_BYTES = 64 * 1024 * 1024;
 const WORKTREE_KIND = "merged-head";
 /** BACKSTOP: the gate took 37 s on a busy host (#23093); one that never ends must not hold the check's lock. */
 const LEDGER_GATE_TIMEOUT_MS = 10 * 60_000;
+/** One `git ls-remote` a minute, against a check that others wait on for up to 50 minutes (#23396). */
+const MAIN_READ_MS = 60_000;
 
 class NoAnswer extends RmdError {
-  constructor(message: string) {
+  constructor(message: string, readonly ended = false) {
     super("github", 1, message);
   }
 }
@@ -132,7 +140,7 @@ const SUITE_ENDED_REPORTER = `data:text/javascript,${encodeURIComponent(
  * full host runs a healthy suite several times slower, so the run as a whole has no limit. `ended` is the file the
  * reporter writes: its last write is the last suite's end.
  */
-function stopWithoutProgress(ended: string, limitMs: number, total: number): { signal: AbortSignal; stopped: () => string | undefined; cancel: () => void } {
+function stopWithoutProgress(ended: string, limitMs: number, total: number): { signal: AbortSignal; stopped: () => string | undefined; stop: (why: string) => void; cancel: () => void } {
   const controller = new AbortController();
   let cancelled = false;
   let reason: string | undefined;
@@ -153,7 +161,36 @@ function stopWithoutProgress(ended: string, limitMs: number, total: number): { s
   };
   const arm = (ms: number): void => { disarm = loopAvailableDeadline(systemClock, ms, () => { void expire(); }); };
   arm(limitMs);
-  return { signal: controller.signal, stopped: () => reason, cancel: () => { cancelled = true; disarm(); } };
+  const cancel = (): void => { cancelled = true; disarm(); };
+  return { signal: controller.signal, stopped: () => reason, cancel, stop: (why) => { cancel(); reason ??= why; controller.abort(); } };
+}
+
+/** W1-T18348 — calls `ended` once the pull request has merged or closed. A merge moves main, so main's head is read by git and
+ *  GitHub is asked only when it is new. Whatever cannot be read leaves the check running. */
+function watchForEnd(git: PlanSafetyGit, target: MergedHeadTarget, mainSha: string, ports: MergedHeadPorts, ended: () => void): () => void {
+  const { pullRequestEnded } = ports;
+  if (pullRequestEnded === undefined) return () => {};
+  let seen = mainSha;
+  let cancelled = false;
+  let disarm = (): void => {};
+  const look = async (): Promise<void> => {
+    try {
+      const now = await tips(git, target);
+      if (cancelled) return;
+      if (!("error" in now) && now.mainSha !== seen) {
+        seen = now.mainSha;
+        if (await pullRequestEnded()) {
+          if (!cancelled) ended();
+          return;
+        }
+      }
+    } catch (error) {
+      void error; // Reason: an unread pull request may still be open, so its check goes on to its end.
+    }
+    if (!cancelled) disarm = loopAvailableDeadline(systemClock, ports.mainReadMs ?? MAIN_READ_MS, () => { void look(); });
+  };
+  void look();
+  return () => { cancelled = true; disarm(); };
 }
 
 /** The write-only ledger step gate as CI runs it, in the proof sandbox on the merged tree, against main's own baseline. What it
@@ -176,7 +213,7 @@ async function runLedgerGate(wt: string, mainSha: string, ports: MergedHeadPorts
 }
 
 /** One `node --test` in the proof sandbox, stopped when its suites stop ending. Without a sandbox nothing runs: the suites are the pull request's code. */
-async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts): Promise<string | undefined> {
+async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts, watch: (ended: () => void) => () => void): Promise<string | undefined> {
   const sandbox = (ports.sandbox ?? proofSandboxStatus)();
   if (sandbox.mode !== "bwrap") throw new NoAnswer(`no sandbox to run the suites in: ${sandbox.reason}`);
   const manifest = loadManifest(join(wt, DEFAULT_MANIFEST_RELATIVE_PATH)) as { thresholdMs: number; files: Record<string, number> };
@@ -186,6 +223,8 @@ async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts): 
   const home = makeTempDir("proof-home");
   const ended = join(home, "suites-ended");
   let progress: ReturnType<typeof stopWithoutProgress> | undefined;
+  let unwatch = (): void => {};
+  let prEnded = false;
   try {
     if (slot.outcome !== "acquired" || slot.executionAllowed === false) throw new NoAnswer(`no test slot: ${slot.note}`);
     const argv = [...proofSandboxArgv({ cwd: wt, home }), process.execPath, "--test", "--test-reporter=tap", "--test-reporter-destination=stdout",
@@ -193,10 +232,12 @@ async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts): 
       "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...suites];
     writeFileSync(ended, "");
     progress = stopWithoutProgress(ended, Math.max(manifest.thresholdMs, Math.ceil(Math.max(...costs) * (DURATION_STALENESS_FACTOR as number))), suites.length);
+    const running = progress;
+    unwatch = watch(() => { prEnded = true; running.stop("the pull request has ended, so its merge needs no check"); });
     const { stdout } = await execFileRouted(sandbox.binary, argv, { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, stop: progress.signal,
       env: { ...proofChildEnv(home), ...slot.childEnvironment, TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } });
     const stopped = progress.stopped();
-    if (stopped !== undefined) throw new NoAnswer(stopped);
+    if (stopped !== undefined) throw new NoAnswer(stopped, prEnded);
     const ran = Number(/^# tests (\d+)$/m.exec(stdout)?.[1] ?? 0);
     if (ran === 0 || !/^# fail 0$/m.test(stdout)) throw new NoAnswer("the run ended with no test summary");
     return undefined;
@@ -204,11 +245,12 @@ async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts): 
     if (error instanceof NoAnswer) throw error;
     const failed = error as { code?: unknown; stdout?: unknown };
     const stopped = progress?.stopped();
-    if (stopped !== undefined) throw new NoAnswer(stopped);
+    if (stopped !== undefined) throw new NoAnswer(stopped, prEnded);
     if (typeof failed.code !== "number") throw new NoAnswer(`the suites did not finish: ${String((error as Error).message)}`);
     const names = [...String(failed.stdout ?? "").matchAll(/^not ok \d+ - (.*)$/gm)].map((m) => m[1]);
     return `the suites failed (exit ${failed.code}): ${names.join("; ") || "no failing test named"}`;
   } finally {
+    unwatch();
     progress?.cancel();
     slot.release();
     rmSync(home, { recursive: true, force: true });
@@ -256,13 +298,15 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     }
     const near = nearestSuites(await coverageNarrowSuites(wt, [...new Set([...prFiles, ...mainFiles])]), SCOPED_COVERAGE_SUITE_CEILING);
     if (near === undefined) throw new NoAnswer(`the changed suites do not fit in a run of ${SCOPED_COVERAGE_SUITE_CEILING}, or there are none`);
-    const red = await runSuites(wt, near.suites, ports);
+    const from = mainSha;
+    const red = await runSuites(wt, near.suites, ports, (ended) => watchForEnd(git, target, from, ports, ended));
     const ran = { ...ledgerGate, suites: near.suites.length, ...(near.cut.length > 0 ? { partlyTested: near.cut } : {}) };
     if (red !== undefined) return answer("refused", { ...ran, reason: red.slice(0, REASON_CAP) });
     return answer("pass", ran);
   } catch (error) {
     // Reason: whatever stopped the check, it gave no answer, and the caller updates the branch as before.
-    return answer("cannot-run", { reason: String((error as Error)?.message ?? error).slice(0, REASON_CAP) });
+    return answer("cannot-run", { reason: String((error as Error)?.message ?? error).slice(0, REASON_CAP),
+      ...(error instanceof NoAnswer && error.ended ? { ended: true as const } : {}) });
   } finally {
     if (wt !== undefined) {
       const removed = await git(["worktree", "remove", "--force", wt]);
