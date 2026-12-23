@@ -58,3 +58,29 @@ export function hashInstallInputs(
 export function installHashMarkerPath(repoDir: string): string {
   return join(repoDir, "node_modules", ".rmd-install-hash");
 }
+
+type LockedPackages = Record<string, { version?: string; optional?: boolean; devOptional?: boolean; peer?: boolean; link?: boolean } | undefined>;
+const lockedPackages = (path: string): LockedPackages => (JSON.parse(readFileSync(path, "utf8")) as { packages?: LockedPackages }).packages ?? {};
+
+/**
+ * W1-T18437: the first package under `root`'s `node_modules` whose installed version is not the one `root`'s own lock file asks for,
+ * read from the lock npm keeps inside the install. A tree that links a shared install can fall behind or run ahead of it: on
+ * 2026-12-23 review trees and an engine tree met the other side of a TypeScript upgrade and every child died at import. Versions
+ * and not the marker hash, because a changed script in package.json changes no package. A tree or an install without a lock file
+ * is not judged; a lock file that does not parse throws.
+ */
+export function foreignPackage(root: string): string | undefined {
+  const wantedPath = join(root, "package-lock.json");
+  const installedPath = join(root, "node_modules", ".package-lock.json");
+  if (!existsSync(wantedPath) || !existsSync(installedPath)) return undefined;
+  const installed = lockedPackages(installedPath);
+  for (const [path, wanted] of Object.entries(lockedPackages(wantedPath))) {
+    if (!path.startsWith("node_modules/") || !wanted || wanted.link) continue;
+    const present = installed[path];
+    if (present === undefined && (wanted.optional || wanted.devOptional || wanted.peer)) continue; // npm leaves these out by platform
+    if (present?.version !== wanted.version) {
+      return `${path.slice("node_modules/".length)} is ${present?.version ?? "missing"} and the lock file asks for ${wanted.version}`;
+    }
+  }
+  return undefined;
+}

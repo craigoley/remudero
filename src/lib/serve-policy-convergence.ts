@@ -152,6 +152,37 @@ export function serveLastRestartMsFromLedger(stateDir: string, fsDeps: LedgerGre
   }
 }
 
+/** W1-T18462: the rows each deploy tick writes while serve's image drifts: a hold, or a replace it asked for. */
+const SERVE_IMAGE_SWAP_STEPS = ["deploy.serve_policy_held", "deploy.serve_policy_replace"];
+
+/**
+ * W1-T18462: when the image swap away from `actual` (the build serve runs now) was first seen: the oldest row naming that
+ * build as its `imageDrift.actual`. A code handoff counts as a restart and is spaced by the same 2 h, so each one started
+ * the swap's wait again; this time bounds the wait. The rotations read reach back the spacing plus one rotation's span.
+ * Null is a complete read with no such row; undefined is an unread ledger, which leaves the restart spacing deciding.
+ */
+export function serveImageSwapFirstSeenMsFromLedger(stateDir: string, actual: string, fsDeps: LedgerGrepFsDeps = realLedgerFs): number | null | undefined {
+  try {
+    const union = readLedgerUnionRawLinesSync(stateDir, {
+      step: SERVE_IMAGE_SWAP_STEPS,
+      rotationWindowMs: SERVE_IMAGE_REPLACE_SPACING_MS + SERVE_HANDOFF_ROTATION_WINDOW_MS,
+      minRotations: 1,
+      refuseIncomplete: true,
+    }, fsDeps);
+    if (!union.ok) return undefined;
+    let oldest: number | null = null;
+    for (const line of union.rawLines) {
+      const row = JSON.parse(line) as { ts?: unknown; imageDrift?: { actual?: unknown } };
+      if (row.imageDrift?.actual !== actual) continue;
+      const at = Date.parse(String(row.ts));
+      if (!Number.isNaN(at) && (oldest === null || at < oldest)) oldest = at;
+    }
+    return oldest;
+  } catch {
+    return undefined; // an unreadable ledger gives no due time, so the swap waits out the restart spacing
+  }
+}
+
 /** deploy/serve-container.sh's exit when fresh host pressure refuses the replace; nothing was changed. */
 export const SERVE_REPLACE_HELD_EXIT = 75;
 
@@ -190,6 +221,8 @@ export interface ServePolicyInputs {
   lastFailedAtMs: number | undefined;
   /** W1-T13623: when serve last restarted; null when the ledger holds none, undefined when unknown. Absent, never read. */
   lastRestartAtMs?: number | null | undefined;
+  /** W1-T18462: when this image swap was first seen; null when no row names it, undefined when unknown. Absent, never read. */
+  imageSwapFirstSeenAtMs?: number | null | undefined;
   nowMs: number;
   dryRun?: boolean;
 }
@@ -286,17 +319,24 @@ export function decideServePolicyConvergence(i: ServePolicyInputs): { replace: b
   if (known.length === 0 && i.imageDrift && "kind" in i.imageDrift) return { replace: false, reason: `serve image unreadable — unknown is never drift (${i.imageDrift.reason})` };
   if (known.length === 0 && i.drift === undefined) return { replace: false, reason: "serve resource policy unreadable — unknown is never drift" };
   if (known.length === 0) return { replace: false, reason: "serve is on its resource policy and mount plan, or the plan is unknown" };
-  const details = known.join("; ");
+  const imageOnly = known.length === 1 && i.imageDrift !== undefined && "expected" in i.imageDrift;
+  // W1-T18462: a swap no row names yet is first seen now; an unread ledger gives no due time.
+  const swapSeenMs = imageOnly && "imageSwapFirstSeenAtMs" in i
+    ? i.imageSwapFirstSeenAtMs === null ? i.nowMs : i.imageSwapFirstSeenAtMs : undefined;
+  const swapDueMs = swapSeenMs === undefined ? undefined : swapSeenMs + SERVE_IMAGE_REPLACE_SPACING_MS;
+  const details = swapDueMs === undefined ? known.join("; ")
+    : `${known[0]}; this image swap has waited ${Math.round((i.nowMs - swapSeenMs!) / 60_000)} min and is due at ${fixedClock(swapDueMs).iso()} at the latest`;
   if (i.stopPresent !== false) return { replace: false, reason: `${details}, but STOP is set or unknown — no automatic replace` };
   if (i.pausePresent !== false) return { replace: false, reason: `${details}, but PAUSE is set or unknown — no automatic replace` };
   if (i.lastFailedAtMs !== undefined && i.nowMs - i.lastFailedAtMs < IMAGE_RECYCLE_FAILURE_BACKOFF_MS) {
     return { replace: false, reason: `${details}; a serve replace failed under an hour ago — backing off` };
   }
   // W1-T13623: an image is the one drift a later image also fixes, so image drift ALONE waits out the restart spacing.
-  if ("lastRestartAtMs" in i && known.length === 1 && i.imageDrift && "expected" in i.imageDrift) {
+  // W1-T18462: once the swap itself is that old it is due, whatever restarted since; every other hold still applies.
+  if ("lastRestartAtMs" in i && imageOnly) {
     if (i.lastRestartAtMs === undefined) return { replace: false, reason: `${details}, but serve's last restart is unreadable — an image-only replace waits for it` };
     const waitMs = i.lastRestartAtMs === null ? 0 : i.lastRestartAtMs + SERVE_IMAGE_REPLACE_SPACING_MS - i.nowMs;
-    if (waitMs > 0) {
+    if (waitMs > 0 && !(swapDueMs !== undefined && i.nowMs >= swapDueMs)) {
       return { replace: false, reason: `${details}, but serve restarted ${Math.round((i.nowMs - i.lastRestartAtMs!) / 60_000)} min ago — an image-only replace waits out the ${SERVE_IMAGE_REPLACE_SPACING_MS / 60_000} min restart spacing (${Math.ceil(waitMs / 60_000)} min left) and then takes the newest image` };
     }
   }
@@ -365,6 +405,8 @@ export function runServePolicyCycle(
     serveImageInputs?: () => ServeImageInputs | undefined;
     /** W1-T13623: when serve last restarted ({@link serveLastRestartMsFromLedger}); absent, image drift is never spaced. */
     serveLastRestartAtMs?: () => number | null | undefined;
+    /** W1-T18462: when the swap away from this build was first seen ({@link serveImageSwapFirstSeenMsFromLedger}). */
+    serveImageSwapFirstSeenAtMs?: (actual: string) => number | null | undefined;
   },
   opts: { dryRun?: boolean; imageDriftOnly?: boolean } = {}): ServePolicyOutcome {
   if (opts.imageDriftOnly !== true || !deps.servePolicyDrift || !deps.replaceServe) {
@@ -386,6 +428,8 @@ export function runServePolicyCycle(
     healthy: deps.serveHealthy?.(),
     lastFailedAtMs: deps.servePolicyLastFailedAtMs?.(),
     ...(deps.serveLastRestartAtMs ? { lastRestartAtMs: deps.serveLastRestartAtMs() } : {}),
+    ...(deps.serveImageSwapFirstSeenAtMs && imageDrift && "expected" in imageDrift
+      ? { imageSwapFirstSeenAtMs: deps.serveImageSwapFirstSeenAtMs(imageDrift.actual) } : {}),
     nowMs,
     dryRun: opts.dryRun,
   });
@@ -541,6 +585,7 @@ export function realServePolicyDeps(
     pausePresent: () => isPaused(o.stateRoot),
     serveHandoffInProgress: () => serveHandoffInProgressFromLedger(dirname(ledgerPath)),
     serveLastRestartAtMs: () => serveLastRestartMsFromLedger(dirname(ledgerPath)),
+    serveImageSwapFirstSeenAtMs: (actual) => serveImageSwapFirstSeenMsFromLedger(dirname(ledgerPath), actual),
     serveHealthy: () => {
       try {
         return exec("docker", ["inspect", SERVE_POLICY_CONTAINER, "--format", "{{.State.Running}} {{.State.Restarting}}"]).trim() === "true false";

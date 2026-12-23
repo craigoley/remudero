@@ -1815,7 +1815,7 @@ function* ownFilesRefreshSteps(
     : yield* mergedHeadSteps(prUrl, deps, ownReadings, baseEvidence.priorHeadSha, () => mergedBeforeUpdateSteps(prUrl, deps, { ...baseEvidence, ...refresh, remedy: "direct-merge" }, context));
   if (merged !== undefined && "outcome" in merged) return { proceed: false, result: merged };
   if (merged?.verdict === "pass") {
-    deps.say(`automerge.merged_head_passed (W1-T17930): head ${merged.headSha} type-checks and passes ${merged.suites} suites merged with main ` +
+    deps.say(`automerge.merged_head_passed (W1-T17930): head ${merged.headSha} type-checks merged with main ` +
       `${merged.mainSha}, which changed its files ${own.files.join(",")} — not updated: ${prUrl}`);
     return { proceed: true, ...(bound !== undefined ? { bound } : {}), mergedHead: { judged: merged, refresh } };
   }
@@ -1849,7 +1849,7 @@ function* mergedHeadSteps(
     const landed = yield* alreadyMerged();
     if (landed !== undefined) return landed;
     const judged = yield* step(() => deps.judgeMergedHead!(prUrl, headSha, !sweep));
-    // W1-T18348: it ended while its suites ran. A merge is reported as one; a closed pull request is left as it is.
+    // W1-T18348: it ended before its check answered. A merge is reported as one; a closed pull request is left as it is.
     if (judged.ended) return (yield* alreadyMerged()) ?? judged;
     return judged.headSha === headSha ? judged : { ...judged, verdict: "cannot-run", reason: `the check judged head ${judged.headSha}, not ${headSha}` };
   } catch (e) {
@@ -3600,10 +3600,18 @@ type BeforeReviewCtx = Omit<VerdictArmCtx, "readChecksGreenReviewed"> & { heldBe
   /** W1-T17850: the sweep found this head among the next to be reviewed, so a refresh its PASS would only lead to is made now. */
   nextInLine?: boolean };
 
-/** W1-T17850 — was this PR already refreshed for being next in line? One such refresh per PR: a file main changes every few
- *  minutes would otherwise send the head back through CI before each review. */
+/** W1-T17850 — was this PR already refreshed before a review? One such refresh per PR: a file main changes every few
+ *  minutes would otherwise send the head back through CI before each review. W1-T18019: a refresh that brought a corrected
+ *  task record counts, because it took in the same main. */
 export function refreshedNextInLine(lines: ReadonlyArray<Record<string, unknown>>, prUrl: string): boolean {
-  return lines.some((l) => l.step === "automerge.direct_merge_updated" && l.next_in_line === true && l.pr_url === prUrl);
+  return lines.some((l) => l.step === "automerge.direct_merge_updated" && (l.next_in_line === true || l.before_review === true) && l.pr_url === prUrl);
+}
+
+/** W1-T18019 — will the merge step judge main's change on the merged tree after a PASS (W1-T17930, W1-T18270)? Then a refresh
+ *  before the review only sends a green head back through CI. A head that conflicts with main cannot be judged that way. */
+function mergeStepJudgesOverlap(deps: ArmDeps<true>, own: OwnFilesReadings, facts: ArmMergeFacts): boolean {
+  return deps.judgeMergedHead !== undefined && deps.mergedHeadMoved !== undefined && facts.mergeable !== "CONFLICTING" &&
+    own.error === undefined && onlyOwnFilesRefresh(own.prFiles, own.mainFiles);
 }
 
 function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): Steps<{ ruling: BeforeReviewRefresh; result?: ArmAttemptResult }> {
@@ -3621,6 +3629,7 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
   // every proof run again there, and the pass is kept only while the PR's own diff is unchanged (W1-T15392). Asked of every head,
   // each merge to a busy file or to package.json sent every green PR behind it back through CI, 72 times in 7 days.
   // W1-T17850: a head next in line is refreshed here, once, because its PASS would lead to the same refresh and a second slot.
+  // W1-T18019: only for a change the merge step cannot judge on the merged tree, such as a shared CI file.
   // With no ledger to say whether this pull request had its one refresh, it gets none.
   const refreshLines = deps.ledgerLines?.();
   const nextInLine = ctx.nextInLine === true && refreshLines !== undefined && !refreshedNextInLine(refreshLines, prUrl);
@@ -3630,6 +3639,9 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
   if (changed === undefined) return reviewed("not-due", "main changed none of its own files and no refresh-relevant path");
   // The arm refreshes on an unread list, because a PASS is at stake there; here the review simply runs.
   if (changed.cause === "unread") return reviewed("unread", readings.error ?? "a file list was unread or cut short");
+  if (mergeStepJudgesOverlap(deps, readings, facts)) {
+    return reviewed("not-due", `the merge step checks main's change to ${changed.files.join(", ")} on the merged tree after a pass`);
+  }
   // Only where the arm step reaches its own-files rule: each refusal below stops an arm before it.
   const refusal = (yield* shadowInstanceRefusalSteps(prUrl, deps)) ?? (yield* taskHoldRefusalSteps(prUrl, deps)) ??
     operatorHoldRefusal(prUrl, deps) ?? (yield* sharedCommitsRefusalSteps(prUrl, deps));

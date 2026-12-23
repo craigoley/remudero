@@ -194,6 +194,12 @@
       "grepHint": "PR #5389 coverage-shard (1/4) failure — flake or regression? (W1-T4347)"
     },
     {
+      "path": "docs/audits/pr-status-stale-run-branch.md",
+      "title": "PR status of the stale run branch",
+      "summary": "Recon note for W1-T18234, 2026-12-23. The stale branch is `run-W1-T13375-1795413854633`, an earlier build of W1-T13375.",
+      "grepHint": "PR status of the stale run branch"
+    },
+    {
       "path": "docs/audits/recon-2026-07-21.md",
       "title": "Remudero — Production Readiness Review (fresh-eyes recon)",
       "summary": "Date: 2026-07-21 · Reviewer: external recon pass, no project history · Method: 7 parallel source audits + direct measurement of the live clone, state dir, laun…",
@@ -1082,6 +1088,12 @@
       "grepHint": "recovery-drill.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/refs-rmd-id-remote-acceptance-probe.md",
+      "title": "refs/rmd-id remote acceptance: sentinel push probe",
+      "summary": "Origin accepts a create-if-absent push to a throwaway `refs/rmd-id/` sentinel, and its delete, from the fleet App credential.",
+      "grepHint": "refs/rmd-id remote acceptance: sentinel push probe"
+    },
+    {
       "path": "docs/forensics/refs-rmd-id-write-permissions.md",
       "title": "refs/rmd-id write permissions by credential and lane",
       "summary": "Source inventory of reservation ref writers, their credential routes, and the limits of the recorded authorization evidence.",
@@ -1658,6 +1670,12 @@
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
     },
     {
+      "path": "docs/recon/direct-merge-update-failed-causes.md",
+      "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
+      "summary": "Read-only investigation. No code and no plan record changed.",
+      "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
+    },
+    {
       "path": "docs/recon/fact-history-memory.md",
       "title": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)",
       "summary": "STATUS: recon only. No `src/` file changes in this task, no production storage change and no cache release.",
@@ -2136,6 +2154,12 @@
       "title": "W1-T16237 acceptance provenance",
       "summary": "",
       "grepHint": "W1-T16237 acceptance provenance"
+    },
+    {
+      "path": "docs/research/w1-t16336-original-failure.md",
+      "title": "W1-T16336 original failure: revision, environment and TAP record",
+      "summary": "The original shifted-heartbeat failure was observed by the W1-T14237 worker at revision `ad9f5904d575bb6f0240114dd3beffa5685a7c7f`. The worker kept only a one-…",
+      "grepHint": "W1-T16336 original failure: revision, environment and TAP record"
     },
     {
       "path": "docs/research/w1-t16365-task-record.md",
