@@ -671,6 +671,8 @@ export interface ArmDeps<A extends boolean = false> {
   headSha: (prUrl: string) => MaybeAsync<string, A>;
   /** The ledger lines the W1-T230 verdict gate reads. */
   ledgerLines: () => Array<Record<string, unknown>>;
+  /** Every PR's rows, for the own-file hold when {@link ledgerLines} is narrowed to one PR. Absent: `ledgerLines`. */
+  holdLedgerLines?: () => Array<Record<string, unknown>>;
   /** The post-verdict review arm requires local evidence that the fleet has swept this ledger. */
   requireSweepLedger?: true;
   /** `gh pr merge --auto --squash` — arms the deferred merge; throws on refusal. W1-T1111: NO
@@ -1958,12 +1960,14 @@ function releaseOwnFilesPasses(prUrl: string, holders: readonly string[]): void 
  *  Reads this PR's own files only when a live hold exists. */
 function* ownFilesHoldSteps(
   prUrl: string,
-  deps: Partial<Pick<ArmDeps<true>, "ledgerLines" | "readOwnFiles" | "requireSweepLedger" | "readMergeFacts" |
+  deps: Partial<Pick<ArmDeps<true>, "ledgerLines" | "holdLedgerLines" | "readOwnFiles" | "requireSweepLedger" | "readMergeFacts" |
     "checksGreenReviewed" | "readChecksGreenReviewed">> & Pick<ArmDeps<true>, "say">,
   priorHeadSha?: string,
 ): Steps<ArmAttemptResult | { passedHolders: string[] } | undefined> {
-  if (!deps.ledgerLines || (!deps.requireSweepLedger && !deps.readOwnFiles)) return undefined;
-  const rows = deps.ledgerLines();
+  // The holder's own passing review decides whether this PR may go ahead, so another PR's rows must be here.
+  const readRows = deps.holdLedgerLines ?? deps.ledgerLines;
+  if (!readRows || (!deps.requireSweepLedger && !deps.readOwnFiles)) return undefined;
+  const rows = readRows();
   if (deps.requireSweepLedger && !rows.some(row => row.step === "sweep.disposed" || row.step === "sweep.summary")) {
     deps.say(`automerge.direct_merge_preflight_refused: ${FLEET_LEDGER_MISSING}: ${prUrl}`);
     return { outcome: "direct-merge-preflight-refused", directMergePreflight: {
@@ -1988,7 +1992,7 @@ function* ownFilesHoldSteps(
           (yield* step(() => deps.readChecksGreenReviewed!(prUrl, priorHeadSha))) === true));
       if (facts.mergeable === "MERGEABLE" && (greenBlocked || ["clean", "unstable", "has_hooks"].includes(facts.mergeableState ?? ""))) {
         // Another arm may have finished while these reads were awaited; decide on its receipt too.
-        const ready = ownFilesHoldFor(deps.ledgerLines(), prUrl, prFiles, systemClock.now(), true, new Set(ownFilesPassesInFlight.keys()));
+        const ready = ownFilesHoldFor(readRows(), prUrl, prFiles, systemClock.now(), true, new Set(ownFilesPassesInFlight.keys()));
         if (ready.heldBy === undefined) {
           return ready.passedHolders === undefined ? undefined : { passedHolders: ready.passedHolders };
         }

@@ -884,6 +884,13 @@ export function armLedgerLinesForPr(
   return lines.filter((line) => line.step !== "review.posted" || typeof line.pr_url !== "string" || line.pr_url === prUrl);
 }
 
+/** W1-T18043 — the arm's two ledger reads: the verdict gate sees one PR's reviews, the own-file hold sees every PR's. */
+export function armLedgerDepsForPr(
+  read: () => Array<Record<string, unknown>>, prUrl: string,
+): Pick<ArmDeps, "ledgerLines" | "holdLedgerLines"> {
+  return { ledgerLines: () => armLedgerLinesForPr(read(), prUrl), holdLedgerLines: read };
+}
+
 /**
  * Fix against the plan task, or a synthetic task using {@link escalationTaskIdFor}'s review key.
  * impl-FY: #1115, #1116, #1117, #1118, #1120, #1127 and #1132 logged `sweep.fix.no_task`;
@@ -3965,7 +3972,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     const prNumber = prNumberFromRef(prUrl);
     const armDeps = realArmDepsAsync(() => config, selectedModeQualification);
     return armImpl(prUrl, prNumber === undefined ? taskId : sweepArmTaskId({ taskId, prNumber }, armSessionPrs),
-      { ...armDeps, ledgerLines: () => armLedgerLinesForPr(armDeps.ledgerLines(), prUrl),
+      { ...armDeps, ...armLedgerDepsForPr(armDeps.ledgerLines, prUrl),
         ...(checksGreenReviewed ? { checksGreenReviewed: true as const } : {}), ...(armDeps.sharedCommits ? passSharedCommits(openPrs) : {}),
         ...(retryHead === undefined ? {} : { headSha: async () => {
           const fresh = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${prNumber}`], { fresh: true }) as
@@ -4426,7 +4433,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const idleBase = mode === "armed-idle" ? realArmDepsAsync(() => config, selectedModeQualification) : undefined;
       const idleDeps: ArmDeps<true> | undefined = idleBase !== undefined ? {
         ...idleBase, ...(idleBase.sharedCommits ? passSharedCommits(openPrs) : {}),
-        ledgerLines: () => armLedgerLinesForPr(readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
+        ...armLedgerDepsForPr(() => readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
         headSha: (prUrl) => readArmHeadShaRest(prUrl, (args) => {
           const fresh = ghJsonForBuild(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
           if (fresh.state !== "open" || !fresh.auto_merge || fresh.head?.sha !== pr.headSha) {
