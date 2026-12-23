@@ -988,7 +988,7 @@ export function rawDiffBases(out: string): Map<string, string | null> {
 function* readBranchPending(
   net: LandingNet,
   kind: LandingKind,
-  main = "origin/main",
+  mainRev = "origin/main",
 ): Generator<LandingAsk, BranchPending | { ok: false; reason: string }, AskReply> {
   let remoteHasBranch: boolean;
   try {
@@ -1009,7 +1009,7 @@ function* readBranchPending(
     // Scope carry-forward to this kind's directory; unfiltered it reverted merged work (PR #1025).
     // Why: docs/forensics/feedback-landing.md#landcontent_scoped_carry_forward.
     const own = rawDiffBases(yield* net.git(
-      ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", `${main}...${tipSha}`, "--", ...ownedDirs(kind)],
+      ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", `${mainRev}...${tipSha}`, "--", ...ownedDirs(kind)],
     ));
     const tipBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", tipSha, "--", ...ownedDirs(kind)]));
     return { ok: true, tipSha, own, tipBlobs };
@@ -1547,7 +1547,7 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
     type LocalScan = { files: string[]; sources: Map<string, string>; contents: Map<string, string>; refused: FeedbackRefusal[] };
     const scanLocalUnlanded = function* (build?: { env: NodeJS.ProcessEnv; mainSha: string }): Generator<LandingAsk, LocalScan, AskReply> {
       const env = build?.env;
-      const main = build?.mainSha ?? "origin/main";
+      const mainRev = build?.mainSha ?? "origin/main";
       const files: string[] = [];
       const sources = new Map<string, string>();
       const contents = new Map<string, string>();
@@ -1562,13 +1562,13 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
         const localSha = (yield* net.git(["hash-object", abs])).trim();
         let mainBlob: string | null = null;
         if (env) {
-          try { mainBlob = (yield* net.git(["rev-parse", `${main}:${rel}`])).trim(); }
+          try { mainBlob = (yield* net.git(["rev-parse", `${mainRev}:${rel}`])).trim(); }
           catch { /* Still pending: absence on main is not absence from the landing index. */ }
           if (mainBlob === localSha) continue;
         }
         let remoteSha: string | null;
         try {
-          remoteSha = (yield* net.git(["rev-parse", env ? `:${rel}` : `${main}:${rel}`], env ? { env } : undefined)).trim();
+          remoteSha = (yield* net.git(["rev-parse", env ? `:${rel}` : `${mainRev}:${rel}`], env ? { env } : undefined)).trim();
         } catch {
           remoteSha = null; // not on origin/main at all yet
         }
@@ -1588,7 +1588,7 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
         }
         if (remoteSha !== null && isFeedbackRecordPath(kind, rel)) {
           // Main can move between the acknowledgement above and a rebuild of this tree.
-          const moved = mainBlob === null ? undefined : yield* movedSinceDecided(net, rel, abs, main);
+          const moved = mainBlob === null ? undefined : yield* movedSinceDecided(net, rel, abs, mainRev);
           if (moved !== undefined) { refused.push({ path: rel, reason: moved }); continue; }
           const decision = yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"));
           if (decision.kind === "refuse") {
@@ -2497,10 +2497,10 @@ function queuedFeedbackBasis(abs: string): string | undefined {
 }
 
 /** W1-T17973: why a queued record may not land: main's copy is neither the version it was decided from nor the record itself. */
-function* movedSinceDecided(net: LandingNet, rel: string, abs: string, main = "origin/main"): Generator<LandingAsk, string | undefined, AskReply> {
+function* movedSinceDecided(net: LandingNet, rel: string, abs: string, mainRev = "origin/main"): Generator<LandingAsk, string | undefined, AskReply> {
   const basis = queuedFeedbackBasis(abs);
   if (basis === undefined) return undefined;
-  const onMain = feedbackRecordDigest(yield* net.git(["show", `${main}:${rel}`]));
+  const onMain = feedbackRecordDigest(yield* net.git(["show", `${mainRev}:${rel}`]));
   return onMain === basis || onMain === feedbackRecordDigest(readFileSync(abs, "utf8")) ? undefined
     : "the record on main changed after this result was decided, so the saved result does not land";
 }
