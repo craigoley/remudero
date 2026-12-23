@@ -17,6 +17,7 @@
  * A change the graph cannot model — config, the lockfile, a workflow, a test fixture —
  * selects the FULL suite and says which file forced it.
  */
+import { createHash } from "node:crypto";
 import { execFile, spawnSync, type ExecFileOptionsWithStringEncoding } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -384,22 +385,32 @@ function runtimeNamedPaths(fromSrc: boolean, content: string): string[] {
  *  function of the text and of which root (src/, test/, other) the file sits under. */
 interface FileGraphFacts { specs: readonly string[]; named: readonly string[]; runsOrReads: readonly string[] }
 
-/** The parse of each file text, by root then by text. A build reads what the build before it parsed or reused and
+/** The parse of each file text, by root then by {@link textKey}. A build reads what the build before it parsed or reused and
  *  writes what it uses now; when it ends, anything it did not use is dropped. Concurrent selections' trees share
  *  almost every text, so an unchanged file is scanned once across selections while the cache stays bounded by two
- *  trees' files. Keyed by the text itself, so a changed file can never be answered from a stale parse. */
+ *  trees' files. Keyed by the text's own hash, so a changed file can never be answered from a stale parse, and the texts
+ *  are not kept: core's daemon held 210 MiB of them for each code version it had last read (W1-T18478). */
 let graphFactsNow = new Map<string, Map<string, FileGraphFacts>>();
 let graphFactsBefore = new Map<string, Map<string, FileGraphFacts>>();
 let graphFileParses = 0;
+
+/** W1-T18478: the git blob sha of each unmodified file in a listing's `files`, so a graph build need not hash its text. */
+const listedBlobs = new WeakMap<ReadonlyMap<string, string>, ReadonlyMap<string, string>>();
+
+/** A short name for one text: its git blob when the listing read it from one, else a hash of the text. */
+function textKey(blob: string | undefined, raw: string): string {
+  return blob === undefined ? `text:${createHash("sha256").update(raw).digest("base64")}` : `blob:${blob}`;
+}
 
 /** How many file texts graph builds have parsed in this process: a cached text adds nothing. */
 export function affectedGraphFileParses(): number {
   return graphFileParses;
 }
 
-function fileGraphFacts(file: string, raw: string): FileGraphFacts {
+function fileGraphFacts(file: string, raw: string, blob?: string): FileGraphFacts {
   const root = file.startsWith("src/") ? "src" : file.startsWith("test/") ? "test" : "other";
-  const cached = graphFactsNow.get(root)?.get(raw) ?? graphFactsBefore.get(root)?.get(raw);
+  const key = textKey(blob, raw);
+  const cached = graphFactsNow.get(root)?.get(key) ?? graphFactsBefore.get(root)?.get(key);
   const facts = cached ?? (() => {
     graphFileParses += 1;
     const content = stripComments(raw);
@@ -413,7 +424,7 @@ function fileGraphFacts(file: string, raw: string): FileGraphFacts {
   })();
   let bucket = graphFactsNow.get(root);
   if (bucket === undefined) graphFactsNow.set(root, bucket = new Map());
-  bucket.set(raw, facts);
+  bucket.set(key, facts);
   return facts;
 }
 
@@ -520,9 +531,10 @@ export function buildAffectedSuitesGraph(
   const importers = new Map<string, Set<string>>();
   const directImports = new Map<string, Set<string>>();
   const namedDependencies = new Map<string, Set<string>>();
+  const blobs = listedBlobs.get(files);
   try {
     for (const file of all) {
-      const facts = fileGraphFacts(file, files.get(file)!);
+      const facts = fileGraphFacts(file, files.get(file)!, blobs?.get(file));
       const imported = new Set(facts.specs.map((s) => resolve(file, s, known, aliases))
         .filter((dep): dep is string => dep !== undefined && dep !== file));
       const named = new Set(facts.named.filter((dep) => known.has(dep) && dep !== file));
@@ -2146,8 +2158,10 @@ export function readAffectedSuitesInput(
     listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);
   // W1-T6136: coveragePrecheck (run-task.ts) passes a WORKER worktree, so the listing goes through the leaf.
   const tracked = hostWorktreeGit(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const listed = trackedCodeFiles(repoRoot, tracked);
-  return { ...listed, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  const reading = trackedCodeFiles(repoRoot, tracked);
+  let step = reading.next();
+  while (!step.done) step = reading.next();
+  return { ...step.value, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 /** W1-T7744 — {@link readAffectedSuitesInput} with its git and listing children awaited, for the build lane the
@@ -2158,8 +2172,10 @@ export async function readAffectedSuitesInputAsync(
   extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[] } = {},
 ): Promise<AffectedSuitesInput> {
   const tracked = await hostWorktreeGitAsync(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const listed = trackedCodeFiles(repoRoot, tracked);
-  return { ...listed, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  const reading = trackedCodeFiles(repoRoot, tracked);
+  let step = reading.next();
+  for (; !step.done; step = reading.next()) await new Promise<void>((resume) => setImmediate(resume));
+  return { ...step.value, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 const CODE_ROOTS = ["src", "scripts", "bin", "test"];
@@ -2167,14 +2183,19 @@ const CODE_ROOTS = ["src", "scripts", "bin", "test"];
  *  its working-tree file differs from the index (edited or deleted), so such a path is read from disk. */
 const TRACKED_CODE_ARGS = ["ls-files", "-t", "-c", "-m", "-s", "--", ...CODE_ROOTS];
 
-/** W1-T16891: the text of each blob the LATEST listing read, by sha. Concurrent and repeated selections on trees that
- *  share blobs share one string per blob, and an unchanged blob is never read again. Replaced by each listing. */
-let blobTexts = new Map<string, string>();
+/** W1-T16891: the text of each blob the LATEST listing read, by sha, so concurrent selections on trees that share blobs
+ *  share one string per blob. W1-T18478: held only while an input made from it is in use ({@link textsInUse}); between
+ *  selections the texts are free to go, because a daemon selects a few times an hour and kept 210 MiB for that. */
+let blobTexts = new WeakRef(new Map<string, string>());
+/** Ties a listing's shared texts to the life of its `files`. */
+const textsInUse = new WeakMap<ReadonlyMap<string, string>, ReadonlyMap<string, string>>();
+/** Disk reads between two turns of the caller's loop: about 5 ms of reading. A pacing step, not a limit. */
+const READS_PER_TURN = 100;
 
 /** The tracked code files in an `ls-files -t -c -m -s` listing, and the selector edge files, with their contents. A path
  *  tagged `C` (changed on disk), or one not at stage 0, is read from disk and never cached: its blob sha does not name
- *  what is on disk. */
-function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<string, string>; selectorEdges: Map<string, string>; diskReads: number } {
+ *  what is on disk. It yields between groups of disk reads, so the daemon's loop turns while the texts are read again. */
+function* trackedCodeFiles(repoRoot: string, tracked: string): Generator<void, { files: Map<string, string>; selectorEdges: Map<string, string>; diskReads: number }> {
   const files = new Map<string, string>();
   const selectorEdges = new Map<string, string>();
   const entries = tracked.split("\n").flatMap((line) => {
@@ -2185,13 +2206,19 @@ function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<strin
   });
   const onDisk = new Set(entries.filter((e) => e.tag === "C").map((e) => e.path));
   const held = new Map<string, string>();
+  // Published before the first read: two listings read at once then share what either has read so far.
+  const before = blobTexts.deref();
+  const latest = (blobTexts = new WeakRef(held));
+  const blobs = new Map<string, string>();
   let reads = 0;
   for (const { tag, sha, stage, path } of entries) {
     if (tag === "C") continue;
     const into = isSelectorEdgeFile(path) ? selectorEdges : CODE_FILE.test(path) ? files : undefined;
     if (into === undefined || into.has(path)) continue;
     const cacheable = stage === "0" && sha !== undefined && !onDisk.has(path);
-    const cached = cacheable ? held.get(sha) ?? blobTexts.get(sha) : undefined;
+    // Written anew: a piece of the listing would keep the whole listing alive.
+    if (cacheable && into === files) blobs.set(path, Buffer.from(sha, "hex").toString("base64"));
+    const cached = cacheable ? held.get(sha) ?? before?.get(sha) ?? (blobTexts === latest ? undefined : blobTexts.deref()?.get(sha)) : undefined;
     if (cached !== undefined) {
       into.set(path, cached);
       held.set(sha, cached);
@@ -2206,8 +2233,10 @@ function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<strin
       // Tracked but gone from disk imports nothing now; any other read failure is real.
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
+    if (reads % READS_PER_TURN === 0) yield;
   }
-  blobTexts = held;
+  textsInUse.set(files, held);
+  listedBlobs.set(files, blobs);
   return { files, selectorEdges, diskReads: reads };
 }
 
