@@ -8,7 +8,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import type { TaskFileInput, TaskFilesLandingResult } from "#src/lib/feedback-landing.js";
 import { mergedTaskIds } from "#src/lib/hold-readiness.js";
-import { holdConditions, readHoldCondition, releasedRecordText, releaseFinishedHolds, startHoldRelease, type HoldPullRequest, type HoldReleaseDeps } from "#src/lib/hold-release.js";
+import { holdConditions, readHoldCondition, releasedRecordText, releaseFinishedHolds, startHoldRelease, type HoldPullRequest, type HoldReleasePorts } from "#src/lib/hold-release.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const NOW = Date.parse("2026-12-23T14:00:00Z");
@@ -53,7 +53,7 @@ function world(records: Record<string, string>) {
   origin.git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main");
   const at = { owner: "o", repo: "ops", checkoutDir: origin.dir };
   const rows: Array<Record<string, unknown>> = [], landed: TaskFileInput[] = [], reports: Escalation[] = [];
-  const deps: HoldReleaseDeps = {
+  const deps: HoldReleasePorts = {
     destination: () => at, coreCheckout: core.dir, clock: fixedClock(NOW), staged: () => new Set(),
     openPullRequests: () => [], pullRequest: async (number) => live({ state: { 200: "OPEN", 201: "CLOSED", 202: "MERGED" }[number] }),
     land: async (_at, input) => { landed.push(input); return landing({ landed: [input.relPath], prUrl: "https://github.com/o/ops/pull/1" }); },
@@ -173,7 +173,7 @@ test("W1-T18356: a condition list that is not one is malformed, and an unreadabl
 const BRANCH = "run-W1-T20-1797926004955";
 test("W1-T18356 criterion 5: a finished build's hold ends when its own pull request is open and ready, and not before", async () => {
   const path = "plan/tasks.d/W1-T20-built.yaml";
-  const cases: Array<[string, HoldReleaseDeps["openPullRequests"], HoldPullRequest | undefined, string]> = [
+  const cases: Array<[string, HoldReleasePorts["openPullRequests"], HoldPullRequest | undefined, string]> = [
     ["ready", () => [{ number: 300, headRefName: BRANCH }], live({ branch: BRANCH }), "met"],
     ["no pull request yet", () => [{ number: 301, headRefName: `${BRANCH}1` }, { number: 302 }], live({ branch: BRANCH }), "waiting"],
     ["a draft", () => [{ number: 300, headRefName: BRANCH }], live({ branch: BRANCH, draft: true }), "waiting"],
@@ -202,7 +202,7 @@ test("W1-T18356 criterion 6: a released build whose pull request closed unmerged
     "W1-T24-d.yaml": released("W1-T24", 299) });
   try {
     const asked: number[] = [];
-    const deps: HoldReleaseDeps = { ...w.deps, openPullRequests: () => [{ number: 200 }], pullRequest: async (number) => { asked.push(number); return w.deps.pullRequest(number); } };
+    const deps: HoldReleasePorts = { ...w.deps, openPullRequests: () => [{ number: 200 }], pullRequest: async (number) => { asked.push(number); return w.deps.pullRequest(number); } };
     const settled = new Map<string, string>();
     await releaseFinishedHolds({ ...deps, openPullRequests: () => undefined }, settled);
     assert.deepEqual(asked, [], "an unread list proves no pull request closed");
@@ -217,7 +217,7 @@ test("W1-T18356 criterion 6: a released build whose pull request closed unmerged
 test("W1-T18356: no private catalog, or no hold in it, costs nothing", async () => {
   const w = world({});
   try {
-    const git: HoldReleaseDeps["git"] = async () => "";
+    const git: HoldReleasePorts["git"] = async () => "";
     await releaseFinishedHolds({ ...w.deps, git }, new Map());
     await releaseFinishedHolds({ ...w.deps, destination: () => undefined, git: async () => { throw new Error("read with no catalog"); } }, new Map());
     assert.deepEqual([w.rows, w.landed], [[], []]);

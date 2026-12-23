@@ -126,7 +126,7 @@ import { focusGateFor } from "../../lib/focus-gardener.js";
 import { captureHeavyNewBuildStartupGate } from "../../lib/heavy-ready-startup.js";
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { startHoldReadinessObserver } from "../../lib/hold-readiness.js";
-import { startHoldRelease, type HoldReleaseDeps } from "../../lib/hold-release.js";
+import { startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
 import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { mainEvidenceReader } from "../../lib/stall-verifier.js";
 import { step } from "../../lib/git-push.js";
@@ -1059,9 +1059,9 @@ type RunBranchAsyncExec = (cmd: string, args: string[], opts: { encoding: "utf8"
 
 /** The production ports of {@link releaseFinishedHolds}: the sealed ops landing, core's pull requests and the operator's alerts. */
 export function daemonHoldRelease(o: {
-  destination: HoldReleaseDeps["destination"]; openPullRequests: HoldReleaseDeps["openPullRequests"]; coreCheckout: string; stateRoot: string; owner: string; repo: string;
-  ledgerPath: string; runId: string; log: HoldReleaseDeps["log"];
-}, io: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & { issues?: AsyncIssueGateway; fetch?: (args: string[]) => Promise<unknown> } = {}): HoldReleaseDeps {
+  destination: HoldReleasePorts["destination"]; openPullRequests: HoldReleasePorts["openPullRequests"]; coreCheckout: string; stateRoot: string; owner: string; repo: string;
+  ledgerPath: string; runId: string; log: HoldReleasePorts["log"];
+}, io: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & { issues?: AsyncIssueGateway; fetch?: (args: string[]) => Promise<unknown> } = {}): HoldReleasePorts {
   const { issues, fetch = ghJsonAsync, ...landing } = io;
   return {
     destination: o.destination, openPullRequests: o.openPullRequests, coreCheckout: o.coreCheckout, log: o.log,

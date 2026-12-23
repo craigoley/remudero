@@ -71,6 +71,11 @@ export function assessHold(shard: Shard, path: string, merged: ReadonlySet<strin
   return { id: String(shard.id), path, state, cited, unmerged, condition: holdCondition(shard) };
 }
 
+/** The task-record directory of a plan checkout, relative to it, as `git grep` takes it. */
+export function heldShardDir(checkout: string): string {
+  return relative(checkout, join(resolveRepoLayout(checkout).planDir, "tasks.d"));
+}
+
 export function heldShardPaths(grepOutput: string): string[] {
   return [...new Set(grepOutput.split("\n").filter((line) => HELD_LINE.test(line)).map((line) => line.slice(0, line.indexOf(":"))))].sort();
 }
@@ -100,7 +105,7 @@ export async function observeHoldReadiness(deps: HoldReadinessTarget, seen: Map<
   git: typeof hostWorktreeGitAsync = hostWorktreeGitAsync): Promise<HoldReadinessPass> {
   let pass: HoldReadinessPass;
   try {
-    const shardDir = relative(deps.planCheckout, join(resolveRepoLayout(deps.planCheckout).planDir, "tasks.d"));
+    const shardDir = heldShardDir(deps.planCheckout);
     const listing = await git(deps.planCheckout, ["grep", "-n", "-e", "^  dispatch_hold: true", "-e", "^- id:", "origin/main", "--", shardDir],
       { maxBuffer: 64 * 1024 * 1024 });
     const paths = heldShardPaths(listing.replace(/^origin\/main:/gm, ""));

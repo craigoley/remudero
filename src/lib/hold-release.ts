@@ -5,7 +5,7 @@ import { parse as parseYaml } from "yaml";
 import { systemClock, type Clock } from "./clock.js";
 import type { Escalation } from "./escalate.js";
 import type { TaskFileInput, TaskFilesLandingResult } from "./feedback-landing.js";
-import { heldQueuedShards, heldShardPaths } from "./hold-readiness.js";
+import { heldQueuedShards, heldShardDir, heldShardPaths } from "./hold-readiness.js";
 import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
 import type { PlanDestinationRepository } from "./plan-destination.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -128,7 +128,7 @@ export function releasedRecordText(text: string, reason: string): { text: string
     : { refused: "removing the hold would change another field" };
 }
 
-export interface HoldReleaseDeps extends HoldConditionSources {
+export interface HoldReleasePorts extends HoldConditionSources {
   /** Read on each pass, so a host that names or drops its private catalog needs no restart. */
   destination: () => PlanDestinationRepository | undefined;
   /** The paths an earlier pass handed to the landing and that main does not hold yet. */
@@ -170,11 +170,11 @@ function closedBuildReport(task: string, number: number): Escalation {
 }
 
 /** A task whose hold ended for its own open pull request is buildable again once that one closes unmerged: say so once. */
-async function reportClosedBuilds(deps: HoldReleaseDeps, at: PlanDestinationRepository, git: Git, settled: Map<string, string>): Promise<void> {
+async function reportClosedBuilds(deps: HoldReleasePorts, at: PlanDestinationRepository, git: Git, settled: Map<string, string>): Promise<void> {
   const open = deps.openPullRequests();
   if (open === undefined) return;
   // `git grep` exits 1 on no match, so the id line, which every catalog holds, is asked for too.
-  const listing = await git(at.checkoutDir, ["grep", "-n", "-E", "-e", "^  hold_released: .*open:run-", "-e", "^- id:", "origin/main", "--", "plan/tasks.d"],
+  const listing = await git(at.checkoutDir, ["grep", "-n", "-E", "-e", "^  hold_released: .*open:run-", "-e", "^- id:", "origin/main", "--", heldShardDir(at.checkoutDir)],
     { maxBuffer: 64 * 1024 * 1024 });
   for (const [, task, pull] of listing.matchAll(/:  hold_released: .*?open:run-([A-Z][A-Z0-9]*-T\d+)-\d+ as remudero#(\d+)/g)) {
     const number = Number(pull), key = `${task}#${number}`;
@@ -189,11 +189,11 @@ async function reportClosedBuilds(deps: HoldReleaseDeps, at: PlanDestinationRepo
 }
 
 /** One pass. `settled` remembers each record whose answer cannot change until its bytes do, so it is ledgered once. */
-export async function releaseFinishedHolds(deps: HoldReleaseDeps, settled: Map<string, string>): Promise<void> {
+export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<string, string>): Promise<void> {
   const git = deps.git ?? hostWorktreeGitAsync;
   const at = deps.destination();
   if (at === undefined) return;
-  const listing = await git(at.checkoutDir, ["grep", "-n", "-e", "^  dispatch_hold: true", "-e", "^- id:", "origin/main", "--", "plan/tasks.d"],
+  const listing = await git(at.checkoutDir, ["grep", "-n", "-e", "^  dispatch_hold: true", "-e", "^- id:", "origin/main", "--", heldShardDir(at.checkoutDir)],
     { maxBuffer: 64 * 1024 * 1024 });
   await reportClosedBuilds(deps, at, git, settled);
   const paths = heldShardPaths(listing.replace(/^origin\/main:/gm, ""));
@@ -204,13 +204,13 @@ export async function releaseFinishedHolds(deps: HoldReleaseDeps, settled: Map<s
     const conditions = holdConditions(shard);
     if (conditions === undefined || staged.has(path)) continue;
     const text = files.get(path)!.text, task = String(shard.id);
-    const log = (outcome: string, fields: Record<string, unknown> = {}): void => {
-      const answer = createHash("sha256").update(JSON.stringify([text, outcome, fields])).digest("hex");
-      if (settled.get(task) === answer) return;
-      settled.set(task, answer);
+    const answer = (outcome: string, fields: Record<string, unknown> = {}): void => {
+      const digest = createHash("sha256").update(JSON.stringify([text, outcome, fields])).digest("hex");
+      if (settled.get(task) === digest) return;
+      settled.set(task, digest);
       deps.log(HOLD_RELEASE_STEP, { hold_task: task, path, outcome, ...fields });
     };
-    if ("malformed" in conditions) { log("malformed", { entry: conditions.malformed }); continue; }
+    if ("malformed" in conditions) { answer("malformed", { entry: conditions.malformed }); continue; }
     const readings = new Map<string, HoldConditionReading>(), met: string[] = [];
     for (const condition of conditions) {
       const { reading, pullRequest } = await readHoldCondition(condition, deps);
@@ -221,26 +221,26 @@ export async function releaseFinishedHolds(deps: HoldReleaseDeps, settled: Map<s
     const closed = [...readings].filter(([, reading]) => reading === "closed").map(([name]) => name);
     if (closed.length > 0) {
       const known = settled.get(task);
-      log("prerequisite_closed", { conditions: read });
+      answer("prerequisite_closed", { conditions: read });
       if (settled.get(task) !== known) await deps.report(closedPrerequisiteReport(task, closed));
       continue;
     }
-    if ([...readings.values()].some((reading) => reading !== "met")) { log("waiting", { conditions: read }); continue; }
+    if ([...readings.values()].some((reading) => reading !== "met")) { answer("waiting", { conditions: read }); continue; }
     const day = (deps.clock ?? systemClock).iso().slice(0, 10);
     const reason = `${day}: every condition is met (${met.join(", ")})`;
     const edited = releasedRecordText(text, reason);
-    if ("refused" in edited) { log("refused", { reason: edited.refused, conditions: read }); continue; }
+    if ("refused" in edited) { answer("refused", { reason: edited.refused, conditions: read }); continue; }
     const landed = await deps.land(at, { relPath: path, content: edited.text,
       claim: `The hold on ${task} ends because every condition it names is met`, proof: `grep: hold_released: "${day} in ${path}` }, sha);
     const refusal = [...landed.refused, ...landed.setAside].find((entry) => entry.path === path);
     const accepted = landed.landed.includes(path) || landed.waiting.includes(path);
-    if (refusal !== undefined || !accepted) log("refused", { reason: refusal?.reason ?? landed.error ?? "the landing staged nothing", conditions: read });
-    else log("released", { reason, conditions: read, pr_url: landed.prUrl ?? null });
+    if (refusal !== undefined || !accepted) answer("refused", { reason: refusal?.reason ?? landed.error ?? "the landing staged nothing", conditions: read });
+    else answer("released", { reason, conditions: read, pr_url: landed.prUrl ?? null });
   }
 }
 
 /** The daemon's timer. A pass still running makes the next tick a no-op, and a failed pass is ledgered, never thrown. */
-export function startHoldRelease(deps: HoldReleaseDeps, intervalMs = HOLD_RELEASE_INTERVAL_MS): { close: () => void } {
+export function startHoldRelease(deps: HoldReleasePorts, intervalMs = HOLD_RELEASE_INTERVAL_MS): { close: () => void } {
   const settled = new Map<string, string>();
   let running = false;
   const timer = setInterval(() => {
