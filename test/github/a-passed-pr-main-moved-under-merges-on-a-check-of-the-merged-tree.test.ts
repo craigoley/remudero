@@ -8,6 +8,8 @@ import * as arm from "#src/lib/arm-auto-merge.js";
 import type { loadConfig } from "#src/lib/config.js";
 import "#src/cli/commands/sweep.js"; // registers the merged tree's type check, as every rmd process does
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { mergedHeadTypechecks } from "#src/lib/merge-probe.js";
+import { registerMergedTreeTypecheck } from "#src/lib/merged-head-check.js";
 import { onlyOwnFilesRefresh, type BaseChangedFiles } from "#src/lib/plan-pr-merge-safety.js";
 import { withGhShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
@@ -151,48 +153,35 @@ function assertClean(w: World): void {
   assert.equal(existsSync(join(w.root, "state", "merged-head-check.lock")), false);
 }
 
-test("W1-T17930 criterion 1: a green, passed PR whose own file main changed is merged at its exact head once the merged tree type-checks and passes its closest suites", async (t) => {
-  const w = world(t);
+/** Runs `act` as each merged tree's type check starts, then the real type check. */
+function duringTypecheck(t: TestContext, act: () => void | Promise<void>): void {
+  registerMergedTreeTypecheck(async (wt, ports) => { await act(); return mergedHeadTypechecks(wt, ports); });
+  t.after(() => registerMergedTreeTypecheck(mergedHeadTypechecks));
+}
+
+test("W1-T18362 criterion 1: a passed, green PR whose own file main changed is merged at its exact head once the merged tree type-checks, and no suite runs", async (t) => {
+  // A suite that is red on the merged tree and a sandbox nobody may ask for: either would show that a suite ran.
+  const w = world(t, { pr: { ...PR_SIDE, "test/limit.test.ts": suite("the label is a", "label()", "\"a\"") } });
+  w.ports = { sandbox: () => { throw new Error("the sandbox was asked for"); } };
   const p = await inside(w, (shim) => pass(w, shim));
   assert.equal(p.outcome, "direct-merged", `${p.said}\n${JSON.stringify(p.check)}`);
   assert.deepEqual([p.updates, p.armed, p.merges.length], [0, 0, 1]);
   assert.match(p.merges[0]!, new RegExp(`sha=${w.headSha}`), "the merge names the head that was checked");
-  assert.deepEqual([p.check.verdict, p.check.head_sha, p.check.main_sha, p.check.suites], ["pass", w.headSha, w.mainSha, 2]);
+  assert.deepEqual([p.check.verdict, p.check.head_sha, p.check.main_sha], ["pass", w.headSha, w.mainSha]);
   assertClean(w);
 });
 
-test("W1-T17930 criterion 1: a source more suites import than one run holds gets the changed tests and the nearest suites, and the row names it as partly tested", async (t) => {
-  const importers = Object.fromEntries(Array.from({ length: 41 }, (_, i) => [`test/many-${i}.test.ts`, suite(`many ${i}`, "typeof limit()", "\"number\"")]));
-  const w = world(t, { start: { ...importers, "src/rare.ts": "export const rare = 1;\n",
-    "test/z-rare.test.ts": "import { test } from \"node:test\";\nimport { rare } from \"../src/rare.js\";\ntest(\"rare\", () => { console.log(`ran ${rare}`); });\n" },
-    pr: { ...PR_SIDE, "src/rare.ts": "export const rare = 2;\n" }, main: { ...MAIN_SIDE } });
-  const p = await inside(w, (shim) => pass(w, shim));
-  assert.equal(p.outcome, "direct-merged", `${p.said}\n${JSON.stringify(p.check)}`);
-  assert.deepEqual([p.check.suites, p.check.partly_tested], [40, ["src/shared.ts"]]);
-});
-
-test("W1-T17930 criterion 2: a conflict, a type error, a failing suite, an unfinished run, no sandbox and no test slot each update the branch as before", async (t) => {
-  const cases: Array<{ name: string; why: RegExp; start?: Files; pr?: Files; main?: Files; ports?: (w: World) => Ports; before?: (w: World) => void }> = [
+test("W1-T18362 criterion 4: invariant:a-merge-that-does-not-hold-is-still-refused — a conflict, a type error and a check that cannot finish each update the branch as before", async (t) => {
+  const cases: Array<{ name: string; why: RegExp; pr?: Files; main?: Files; before?: (w: World) => void }> = [
     { name: "conflict", why: /merge with main conflicts/, main: { "src/shared.ts": shared("export const limit = (): number => 3;") } },
     { name: "type error", why: /does not type-check/, main: { "src/shared.ts": shared(undefined, "export const title = (): string => \"b\";"),
       "test/label.test.ts": "export {};\n" }, pr: { ...PR_SIDE, "src/user.ts": "import { label } from \"./shared.js\";\nexport const user = label();\n" } },
-    { name: "failing suite", why: /the suites failed \(exit 1\): the label is a/, main: MAIN_SIDE,
-      pr: { ...PR_SIDE, "test/limit.test.ts": suite("the label is a", "label()", "\"a\"") } },
-    { name: "unfinished run", why: /did not finish/, start: { "scripts/test-tier-manifest.json": `${JSON.stringify({ thresholdMs: 3_000, files: { "test/limit.test.ts": 1, "test/label.test.ts": 1 } })}\n` },
-      pr: { ...PR_SIDE, "test/limit.test.ts": suite("never ends", "limit()", "2", "await new Promise((done) => setTimeout(done, 90_000));") } },
-    { name: "no sandbox", why: /no sandbox to run the suites in: none here/, ports: () => ({ sandbox: () => ({ mode: "unavailable", reason: "none here" }) }) },
-    { name: "no slot", why: /no test slot: all busy/, ports: (w) => ({ ...w.ports, slot: async () => ({ outcome: "wait_bound_exceeded", concurrency: 1, waitedMs: 1, note: "all busy",
-      refresh: () => {}, release: () => {} }) }) },
-    { name: "no test summary", why: /ended with no test summary/, ports: () => ({ sandbox: () => ({ mode: "bwrap", binary: "/usr/bin/true" }) }) },
-    { name: "too many changed suites", why: /changed suites do not fit in a run of 40/, pr: { ...PR_SIDE,
-      ...Object.fromEntries(Array.from({ length: 41 }, (_, i) => [`test/own-${i}.test.ts`, "export {};\n"])) } },
     { name: "a head that does not type-check alone", why: /no type check: head_fails/, pr: { ...PR_SIDE, "src/user.ts": "export const user: number = \"no\";\n" } },
     { name: "another install", why: /not this head's install: linked-lockfile-mismatch/, before: (w) => writeFileSync(join(w.clone, "package-lock.json"), "{ }\n") },
     { name: "an unread origin", why: /git ls-remote/, before: (w) => { w.origin.git("--git-dir", join(w.clone, ".git"), "remote", "set-url", "origin", join(w.root, "gone")); } },
   ];
   for (const c of cases) await t.test(c.name, async (sub) => {
     const w = world(sub, c);
-    if (c.ports) w.ports = c.ports(w);
     c.before?.(w);
     assertUpdated(w, await inside(w, (shim) => pass(w, shim)), c.why);
   });
@@ -217,7 +206,8 @@ test("W1-T17930 criterion 3: a main or a head that moved during the check or bef
   for (const ref of ["main", "pr"] as const) {
     await t.test(`${ref} during the check`, async (sub) => {
       const w = world(sub);
-      const real = arm.mergedHeadDeps(w.config, { ...w.ports, sandbox: () => { advance(w, ref); return w.ports.sandbox!(); } });
+      const real = arm.mergedHeadDeps(w.config, w.ports);
+      duringTypecheck(sub, () => advance(w, ref));
       if (ref === "main") assertAskedAgain(w, await inside(w, (shim) => pass(w, shim, real)));
       assertUpdated(w, await inside(w, (shim) => pass(w, shim, real)), ref === "main" ? /^main moved from .*, changing src\/shared\.ts$/ : /the head moved from/);
     });
@@ -263,14 +253,14 @@ test("W1-T17930 criterion 5: the sweep does not wait for the check, one check ru
   const w = world(t);
   let finish!: () => void;
   const held = new Promise<void>((resolve) => { finish = resolve; });
-  w.ports = { ...w.ports, slot: async () => { await held; return { outcome: "acquired", concurrency: 1, waitedMs: 0, note: "", refresh: () => {}, release: () => {} }; } };
+  duringTypecheck(t, () => held);
   const real = arm.mergedHeadDeps(w.config, w.ports);
   await inside(w, async (shim) => {
     const first = await pass(w, shim, { ...real, checksGreenReviewed: true });
     assert.equal(first.outcome, "direct-merge-preflight-refused", first.said);
     assert.deepEqual([first.updates, first.armed, first.merges.length, first.row.reason, first.check.verdict], [0, 0, 0, "merged_head_check_running", "running"]);
-    const other = await real.judgeMergedHead(PR_URL, "f".repeat(40), true);
-    assert.deepEqual([other.verdict, other.reason], ["running", "another pull request's merge is being checked"]);
+    const elsewhere = await pass(w, shim, { ...real, checksGreenReviewed: true });
+    assert.equal(elsewhere.row.reason, "merged_head_check_running", "a second ask does not wait either");
     finish();
     let later = first;
     for (let ask = 0; ask < 200 && later.row.reason === "merged_head_check_running"; ask++) {
@@ -343,12 +333,13 @@ test("W1-T18065 criterion 1: the light pass leaves a passed PR whose own file ma
 });
 
 test("W1-T18065 criterion 2: when the merge step's check refuses, the same light pass updates the branch once, and the row says why", async (t) => {
-  const w = lightWorld(t, { pr: { ...PR_SIDE, "test/limit.test.ts": suite("the label is a", "label()", "\"a\"") } });
+  const w = lightWorld(t, { main: { "src/shared.ts": shared(undefined, "export const title = (): string => \"b\";"), "test/label.test.ts": "export {};\n" },
+    pr: { ...PR_SIDE, "src/user.ts": "import { label } from \"./shared.js\";\nexport const user = label();\n" } });
   const p = await inside(w, (shim) => lightPass(w, shim));
   assert.deepEqual([p.updates, p.merges.length], [1, 0], JSON.stringify(p.rows, null, 1));
   const updated = p.rows.filter((row) => row.step === "automerge.direct_merge_updated");
   assert.equal(updated.length, 1);
-  assert.match(String((updated[0]!.merged_head_check as Row).reason), /the suites failed \(exit 1\): the label is a/);
+  assert.match(String((updated[0]!.merged_head_check as Row).reason), /does not type-check/);
 });
 
 test("W1-T18065 criterion 3: invariant:every-other-cause-is-still-refreshed — another cause beside the overlap, an unread file and a PR the merge step will not act on are refreshed by the sweep as before", () => {
@@ -416,14 +407,20 @@ function gatedWorld(t: TestContext, options: Parameters<typeof world>[1] = {}): 
   return w;
 }
 
-test("W1-T18270 criterion 1: a passed PR whose own file and the write-only ledger baseline main both changed is merged at its exact head once the merged tree passes the type check, the baseline's gate and the closest suites", async (t) => {
+test("W1-T18362 criterion 5: invariant:the-ledger-gate-still-decides — a passed PR whose own file and the write-only ledger baseline main both changed is merged once the merged tree passes the type check and that gate", async (t) => {
   const w = gatedWorld(t);
   const p = await inside(w, (shim) => pass(w, shim));
   assert.equal(p.outcome, "direct-merged", `${p.said}\n${JSON.stringify(p.check)}`);
   assert.deepEqual([p.updates, p.armed, p.merges.length], [0, 0, 1]);
   assert.match(p.merges[0]!, new RegExp(`sha=${w.headSha}`));
-  assert.deepEqual([p.check.verdict, p.check.main_sha, p.check.ledger_gate, p.check.suites], ["pass", w.mainSha, "pass", 2]);
+  assert.deepEqual([p.check.verdict, p.check.main_sha, p.check.ledger_gate], ["pass", w.mainSha, "pass"]);
   assertClean(w);
+  await t.test("the gate refuses a merged tree that type-checks", async (sub) => {
+    const red = gatedWorld(sub, { pr: { ...PR_SIDE, "src/extra.ts": emits("extra") } });
+    const refused = await inside(red, (shim) => pass(red, shim));
+    assertUpdated(red, refused, /fails scripts\/write-only-ledger-step-ratchet\.mjs: [^]*fixture\.extra/);
+    assert.equal(refused.check.ledger_gate, "refused");
+  });
 });
 
 test("W1-T18270 criterion 2: a merged tree the baseline's gate refuses or cannot measure updates the branch as before, and the row names the gate", async (t) => {
