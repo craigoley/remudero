@@ -64,7 +64,7 @@ import type { MainRepairLane, MainRepairRevertOutcome, MainRepairRevertRequest }
 import { upperNormalQuantile, wilsonInterval } from "./model-drift.js";
 import { parseOwnerRepoFromRemoteUrl } from "./onboard/inventory.js";
 import { openPrsRestArgs, type RestPullRow } from "./open-prs-rest.js";
-import { NO_CRITERIA_REVIEWER_OUTCOME } from "./required-semantic-review.js";
+import { NO_CRITERIA_REVIEWER_OUTCOME, RECORD_NOTES_REVIEWER_OUTCOME } from "./required-semantic-review.js";
 import { REVIEWER_IDENTITY_ENV } from "./review.js";
 import { DOWNGRADE_UNCLASSIFIED } from "./review-outcome-class.js";
 import { reviewPathSpans, topLevelUnits } from "./self-sync.js";
@@ -373,8 +373,8 @@ export function classifyReviewerHealthRow(row: Record<string, unknown>): Classif
   let verdict: VerdictFields = {};
   let hold: string | undefined;
   if (step === "review.posted" || (shadow && step === REVIEWER_SHADOW_VERDICT_STEP)) {
-    // Code PRs only, and only a judgment: a plan-only PR, a reused or replayed verdict judged nothing.
-    if (row.plan_only === true || row.review_reused === true || row.review_discriminated === true
+    // Code PRs only, and only a judgment: a plan-only PR, a records-only pass, a reused or replayed verdict judged nothing.
+    if (row.plan_only === true || row.reviewer_outcome === RECORD_NOTES_REVIEWER_OUTCOME || row.review_reused === true || row.review_discriminated === true
       || row.status_recovered === true || row.status_confirmed === true) return undefined;
     cls = "posted";
     verdict = verdictFields(row, shadow);
