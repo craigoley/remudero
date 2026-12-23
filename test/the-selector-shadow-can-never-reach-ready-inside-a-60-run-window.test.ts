@@ -338,7 +338,7 @@ test("the production garden pass runs the replay through its own GitHub reads", 
   const events: string[] = [];
   const readJson = async (args: string[]) => {
     listings.push(args[1]!);
-    return { workflow_runs: [] };
+    return args[1]!.includes("/actions/artifacts?") ? [] : { workflow_runs: [] }; // W1-T17961 lists the short-run records too
   };
   const pass = registry.selectorShadowGardenPass(
     { stateDir: join(root, "state"), repoRoot: root, openWorkspace: (): never => { throw new Error("no workspace"); }, log: (step) => { events.push(step); } },

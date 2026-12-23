@@ -92,6 +92,10 @@ import {
   armFailureIsRateLimited,
   baseBranchRequiresMergeQueueAsync,
   disarmAutoMerge,
+  disarmOutcomeWithdrawn,
+  updateArmedBranch,
+  withdrawUnreviewedArm,
+  type UnreviewedArmWithdrawal,
   logArmAttribution,
   mergeDirectViaRestAsync,
   mergeTargetFromPrUrl,
@@ -362,6 +366,7 @@ import {
   worktreesDir,
   writeRunLock,
   runLockRecord,
+  eligibleProvidersOf,
   WorkerNotStartedError,
   workerSpawnRetiredBy,
   type QuestionEntry,
@@ -1786,7 +1791,8 @@ export interface BuildSweepEffectsDeps {
   ) => void;
   armImpl?: (prUrl: string, taskId: string | undefined, deps?: ArmDeps<true>, isDraft?: boolean) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult>;
   armSessionPrsOverride?: boolean;
-  updateBranchImpl?: (pr: ArmedStalledPr, onFailure?: (error: string) => void) => Promise<UpdateBranchOutcome>;
+  updateBranchImpl?: (pr: ArmedStalledPr, onFailure?: (error: string) => void,
+    withdrawArm?: () => Promise<UnreviewedArmWithdrawal>) => Promise<UpdateBranchOutcome>;
   rebaseDirtyFleetBranchImpl?: (pr: OpenPrView) => DirtyFleetRebaseOutcome | Promise<DirtyFleetRebaseOutcome>;
   captureRepairFeedbackImpl?: (filing: RepairFilingCapture) => void | Promise<void>;
   ghRunImpl?: (file: string, args: readonly string[]) => void;
@@ -2680,6 +2686,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "disarmAutoMerge",
   "stackPrerequisite",
   "withdrawStackAutoMerge",
+  "withdrawUnreviewedAutoMerge", // W1-T17999
   "requeueCheck", "rerunRunFailedJobs", // W1-T17350: the run re-run beside the job re-run
   "escalateCancelledCheck",
   "escalateInfrastructureCheck",
@@ -3396,6 +3403,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "disarmAutoMerge"
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
+  | "withdrawUnreviewedAutoMerge"
   | "requeueCheck" | "rerunRunFailedJobs"
   | "rerunFailedChecks"
   | "readCoverageLedgerChoice"
@@ -4428,6 +4436,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           return fresh;
         }),
         armAuto: () => { throw new Error("Pull request is in clean status"); },
+        updateBranch: updateArmedBranch, // W1-T17999: askthebot #172 took its new head here, under a live arm
         armStanding: true, // W1-T5615: already armed, so a plan PR is not held here.
         mergeQueue: (prUrl) => baseBranchRequiresMergeQueueAsync(prUrl, readJsonImpl),
         mergeDirect: async (prUrl) => {
@@ -4547,6 +4556,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T4581 — a pre-existing GitHub auto-merge request can land without another arm attempt.
     stackPrerequisite: (pr) => stackPrerequisiteFromRest(pr.prUrl, ghJsonForBuild, pr.body),
     withdrawStackAutoMerge: (pr) => disarmImpl(pr.prUrl),
+    withdrawUnreviewedAutoMerge: (pr) => withdrawUnreviewedArm(pr.prUrl),
 
     readPlanFilingDiffAtHead: deps.readPlanFilingDiffAtHead,
     repairMissingTaskTrailer: async (pr, repair) => {
@@ -6996,7 +7006,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           ),
 
     // W1-T528 — the action half of W1-T520; see `SweepDeps.updateBranch`'s own doc.
-    updateBranch: (pr, onFailure) => updateBranchImpl(pr, onFailure),
+    updateBranch: (pr, onFailure) => updateBranchImpl(pr, onFailure, () => withdrawUnreviewedArm(pr.prUrl)), // W1-T17999
     readMergedRatchets: (pr) => readMergedRatchetsAsync(pr.prUrl, () => config),
     readMainChangedPaths: () => mainChangedPathsReader(() => config),
 
@@ -17193,6 +17203,14 @@ export function decideSweepArm(
   );
 }
 
+/** W1-T17999 — the fleet's newest arm of this PR names another head, and no review passed the current one. PURE. */
+export function fleetArmIsForAnotherHead(pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha" | "reviewState">,
+  ledgerLines: ReadonlyArray<Record<string, unknown>>): boolean {
+  if (pr.reviewState === "success") return false;
+  const arm = ledgerLines.findLast((row) => row.step === "automerge.armed" && row.pr_url === pr.prUrl);
+  return arm !== undefined && typeof arm.head_sha === "string" && arm.head_sha !== pr.headSha;
+}
+
 /** One armed-and-stalled PR: both facts that make it stalled, carried together. */
 export interface ArmedStalledPr {
   prNumber: number;
@@ -20807,6 +20825,8 @@ export interface SweepDeps {
   stackPrerequisite?: (pr: OpenPrView) => StackPrerequisiteCheck;
   /** W1-T4581 — withdraw an already-armed PR whose declared parent chain is not fully merged. */
   withdrawStackAutoMerge?: (pr: OpenPrView) => DisarmOutcome | void | Promise<DisarmOutcome | void>;
+  /** W1-T17999 — withdraw the fleet's own arm from a head no review passed, unless GitHub itself requires that review. */
+  withdrawUnreviewedAutoMerge?: (pr: OpenPrView) => UnreviewedArmWithdrawal | Promise<UnreviewedArmWithdrawal>;
   /** W1-T4415 — mark one open draft PR ready for review. Called for EVERY draft, whatever its checks. */
   readyDraft?: (pr: OpenPrView) => void | Promise<void>;
   /** W1-T4838 — for each task whose latest `no_pr` verdict carries a CATEGORIZED worker refusal:
@@ -21560,13 +21580,9 @@ export function withheldEvaluatorsForInput(
   });
   const latest = attempts.at(-1);
   const latestReviewer = latest === undefined ? undefined : reviewerRow(latest.runId);
-  const considered = ((latestReviewer?.execution_evidence as { assignment?: { value?: { routing?: { decision?: { considered?: unknown } } } } } |
-    undefined)?.assignment?.value?.routing?.decision?.considered);
-  const eligible = Array.isArray(considered)
-    ? [...new Set(considered.filter((entry): entry is { provider: WorkerProviderId; eligible: true } =>
-        entry !== null && typeof entry === "object" && (entry as { eligible?: unknown }).eligible === true &&
-        isWorkerProviderId((entry as { provider?: unknown }).provider)).map((entry) => entry.provider))]
-    : [];
+  // W1-T18003: a row written before it names its eligible providers inside a copy of the full evidence.
+  const eligible = Array.isArray(latestReviewer?.eligible_providers)
+    ? latestReviewer.eligible_providers.filter(isWorkerProviderId) : eligibleProvidersOf(latestReviewer?.execution_evidence) ?? [];
   // W1-T15447: the sweep's dispatch of the latest attempt (`sweep.post_review.attempt`, the same `review_attempt_id`) names
   // the exclusion the sticky reviewer added. That exclusion is not this ladder's reroute, so its unhonoured mark is none of
   // the ladder's exhaustion: the run names the origin, and the evidence-only sticky row is never read.
@@ -31688,6 +31704,29 @@ async function runSweepPinned(
         });
       }
     }
+    // W1-T17999 — an arm the fleet took for one head stays live when any writer pushes another. Where GitHub does not
+    // require the review, it would merge that head on CI alone. An arm no fleet row made (an operator's own, or
+    // Dependabot's workflow) is not the fleet's to withdraw, and an operator hold owns its own withdrawal.
+    if (deps.dryRun !== true && pr.autoMergeArmed === true && deps.withdrawUnreviewedAutoMerge && stackParentWithdrawal === undefined &&
+        automergeHoldFromLedger(ledgerLines, pr.prNumber) === undefined && fleetArmIsForAnotherHead(pr, ledgerLines)) {
+      let outcome: UnreviewedArmWithdrawal;
+      let withdrawalError: string | undefined;
+      try {
+        outcome = await deps.withdrawUnreviewedAutoMerge(pr);
+      } catch (error) {
+        // A call that threw is a withdrawal that did not happen: the row below says so and carries its error.
+        outcome = "failed";
+        withdrawalError = String((error as Error)?.message ?? error);
+      }
+      if (outcome !== "review-required") {
+        log(disarmOutcomeWithdrawn(outcome) ? "automerge.disarmed" : "automerge.disarm_skipped", {
+          task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, outcome,
+          reason: `the fleet armed another head and review is ${pr.reviewState} at this one, which GitHub does not require`,
+          ...(withdrawalError === undefined ? {} : { error: withdrawalError }),
+        });
+        if (disarmOutcomeWithdrawn(outcome)) pr = { ...pr, autoMergeArmed: false };
+      }
+    }
     // W1-T4633 — an unmet-dependency close withheld on an indeterminate credit read is recorded,
     // never silent: the PR stays open under whatever other row now matches it.
     if (pr.planResequenceHeld !== undefined) {
@@ -38106,8 +38145,8 @@ const reclaimedOffListReviews = new Map<Promise<void>, ReviewRegistration>();
 /**
  * W1-T16880 — A STUCK REVIEW OF A MERGED OR CLOSED PULL REQUEST IS RECLAIMED TOO. The open-PR walk above never visits a
  * review whose PR merged or closed while it hung (#22201's landing review, 2026-12-13), so it stayed registered: counted
- * by the restart drain, a running review lane, and its head held. A review past the pending ceiling whose PR is missing
- * from the pass's open list is read live at act time; only a read naming it merged or closed aborts it. An open,
+ * by the restart drain, a running review lane, and its head held. A review whose PR is missing from the pass's open list
+ * is read live at act time (a landing review only past the pending ceiling); only a read naming it merged or closed aborts it. An open,
  * unreadable or unwired read leaves it. Aborted, it releases as the open-PR walk does: its head when it settles, and
  * the registration itself on the next pass if it never does.
  */
@@ -38140,7 +38179,9 @@ async function reclaimStuckOffListReviews(queuePrs: readonly OpenPrView[], deps:
     const prNumber = review.prNumber;
     if (prNumber === undefined || listed.has(prNumber) || abortedOnList.has(settled) || reclaimedOffListReviews.has(settled)) continue;
     const ageMs = now - review.admittedAtMs;
-    if (ageMs < ceilingMs) continue;
+    // A lane's review of a pull request that merged or closed can post nothing, so it ends at once. A landing review
+    // expects its pull request to merge, so it keeps the ceiling.
+    if (review.kind === LANDING_REVIEW_KIND && ageMs < ceilingMs) continue;
     const view: OpenPrView = { ...listedPr, prNumber, prUrl: listedPr.prUrl.replace(/\d+\/?$/, `${prNumber}`),
       headSha: review.headSha ?? "", taskId: review.taskId };
     const live = await Promise.resolve().then(() => read(view)).catch((): LiveStateResult => ({ ok: false }));

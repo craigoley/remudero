@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync,
   writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
@@ -177,4 +177,17 @@ test("W1-T14928 a hand-cut directory is never considered", (t) => {
   assert.deepEqual(summary.kept, []);
   assert.deepEqual(rows.map((r) => r.path), [runTree]);
   for (const p of paths) assert.equal(existsSync(join(p, "payload.txt")), true);
+});
+
+test("W1-T17985: the stranded sweep reads a daemon slot's healed trees from any checkout", (t) => {
+  const u = universe(t);
+  const slotTrees = join(u.config.root, "state", "daemon-slots", "worktrees");
+  mkdirSync(slotTrees, { recursive: true });
+  const healed = cutTree(u, "healed-abcdef012345-0123456789ab-4242-89abcdef", { orphan: true, in: slotTrees });
+  const { log } = rowsOf();
+  // The default roots include the directory beside this checkout: read nothing outside the fixture.
+  const listEntries = (dir: string) => dir.startsWith(u.config.root + sep) ? readdirSync(dir) : [];
+  const summary = sweepStrandedReviewWorktrees(u.config, log, { clock: fixedClock(NOW_MS), listEntries });
+  assert.deepEqual(summary.reclaimed, ["healed-abcdef012345-0123456789ab-4242-89abcdef"]);
+  assert.equal(existsSync(healed), false);
 });

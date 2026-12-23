@@ -854,7 +854,7 @@ import { ghTraceGateway } from "./lib/trace.js";
 import { CONVENTIONAL_LIMITS, checkCommitMessage, defaultPreflightSpawn, fitConventionalTitle, runPreflight, shapeCommitMessage, wrapBodyLines, type PreflightDeps, type PreflightSpawn } from "./lib/commit-message.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "./lib/plan-filing-fix-guard.js";
 import { resolveProjectPreflight, runProjectPreflight } from "./lib/ci-project-preflight.js";
-import { observeSynchronousPreflightPhase, reportPreflightPhase } from "./lib/preflight-phase-progress.js";
+import { observeSynchronousPreflightPhase, reportPreflightPhase, type PreflightPhaseReporter } from "./lib/preflight-phase-progress.js";
 import {
   buildPreflightSummary,
   callerReachableSuites,
@@ -884,7 +884,7 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
-import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage } from "./lib/coverage-narrow.js";
+import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, SCOPED_COVERAGE_SUITE_CEILING } from "./lib/coverage-narrow.js";
 // W1-T4108 — the same suite selector CI's shadow selector and `--coverage`'s report-only step
 // already share (affectedSuitesStep, lib/ci-parity.ts), reused here so the new scoped-coverage
 // default step can never independently derive a second notion of "which suites reach a changed src module".
@@ -1296,7 +1296,7 @@ import { type ReviewReplayInput } from "./lib/review-outcome-class.js";
 import { refreshReviewReplaySample, reviewReplayGardenSpec } from "./lib/review-replay-sample.js";
 import { feedbackLineagePayload, feedbackLineageSnapshot, observeFeedbackInputs, observeFeedbackPublication, type AdmissionObserver, type FeedbackAdmissionContext } from "./lib/contributor-admission.js";
 import { envelope as feedbackLineageEnvelope } from "./lib/untrusted-envelope.js";
-import { observeContributorAdmission, readHeadShaRestAsync } from "./lib/arm-auto-merge.js";
+import { ARM_NOT_WITHDRAWN, armMayStillStand, observeContributorAdmission, readHeadShaRestAsync, type UnreviewedArmWithdrawal } from "./lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "./lib/action-executor.js";
 import {
   VERIFY_HUMAN_JUDGED_STEP,
@@ -2757,6 +2757,7 @@ export function buildSweepEffects(
   | "disarmAutoMerge"
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
+  | "withdrawUnreviewedAutoMerge"
   | "requeueCheck"
   | "escalateCancelledCheck"
   | "escalateInfrastructureCheck"
@@ -5436,6 +5437,7 @@ function ownerRepoFromPrUrl(prUrl: string): { owner: string; repo: string } | un
  */
 export async function updateBranchViaGh(
   pr: ArmedStalledPr, record?: BranchUpdateRecorder, onFailure?: (error: string) => void,
+  withdrawArm?: () => Promise<UnreviewedArmWithdrawal>, // W1-T17999: the sweep's, asked once no live review holds the head
 ): Promise<UpdateBranchOutcome> {
   assertLiveWriteAllowed("gh-pr-merge", `requesting the update-branch REST endpoint on ${pr.prUrl}`);
   const ownerRepo = ownerRepoFromPrUrl(pr.prUrl);
@@ -5445,14 +5447,20 @@ export async function updateBranchViaGh(
   // W1-T15389: a live review of this head would be voided by the merge commit; wait for its verdict, no GitHub call.
   if (headWriteHeldByReview({ headSha: pr.headSha }, { via: fields.via, record,
     fields: { repo: fields.repo, pr_number: pr.prNumber, pr_url: pr.prUrl } })) return UPDATE_BRANCH_HELD_BY_REVIEW;
+  const arm = await withdrawArm?.();
+  if (arm !== undefined && armMayStillStand(arm)) {
+    recordBranchUpdate({ ...fields, outcome: "error", error: ARM_NOT_WITHDRAWN, arm }, record);
+    onFailure?.(ARM_NOT_WITHDRAWN);
+    return "error";
+  }
   try {
     await ghTextAsync(ghUpdateBranchArgv(ownerRepo.owner, ownerRepo.repo, pr.prNumber, pr.headSha));
-    recordBranchUpdate({ ...fields, outcome: "updated" }, record);
+    recordBranchUpdate({ ...fields, outcome: "updated", arm }, record);
     return "updated";
   } catch (e) {
     const msg = String((e as { stderr?: unknown })?.stderr ?? (e as Error)?.message ?? e);
     const outcome = classifyUpdateBranchFailure(msg);
-    recordBranchUpdate({ ...fields, outcome, error: msg }, record);
+    recordBranchUpdate({ ...fields, outcome, error: msg, arm }, record);
     onFailure?.(msg);
     return outcome;
   }
@@ -5731,31 +5739,11 @@ async function repairCheckoutTopLevel(dir: string): Promise<string> {
 
 
 /**
- * W1-T307 (the #1202/W1-T301 fixture — MEASURED: a body-coverage strike genuinely repaired
- * coverage-ratchet by committing the missing test, which took the changeset from 4 files to 5;
- * the body still read "This PR touches exactly 4 files: …", `bodyContradictsDiff` correctly
- * flagged the now-stale claim, and the successful repair was converted into a `needs a human`
- * block). THE COMMIT THAT CHANGES THE DIFF OWNS THE CLAIM ABOUT THE DIFF.
- *
- * Reuses `bodyContradictsDiff`'s OWN parse to decide whether a claim is even stale — never a
- * second contradiction matcher that could disagree with the gate (design point 1). When exactly
- * one "exactly N files[: a, b]" claim is the sole count-shaped contradiction, returns `body` with
- * ONLY that claim's count + enumeration mechanically corrected to `diffFiles` (design point 2).
- * Returns `undefined` — leave the body exactly as it is — in every other case:
- *
- *   - no changeset claim at all, or a claim that does not contradict the diff (nothing stale to
- *     fix, and injecting a claim that was never there would create the very contradiction risk
- *     this closes — design point 3);
- *   - anything this cannot reconstruct with confidence: more than one count-shaped contradiction,
- *     the claimed text repeated elsewhere in the body (an unambiguous splice is impossible), or an
- *     enumeration whose item wrapping is not uniform enough to copy forward faithfully (design
- *     point 4 — FAIL SAFE: a wrong edit certifies something false, worse than the stale claim the
- *     review already correctly refuses).
- *
- * Path/absence claims ("no src/", "plan-only", "data-only") are deliberately NOT rewritten here —
- * rewriting an arbitrary "no X" sentence is exactly the "rung rewriting a human's rationale"
- * failure design point 2 warns is worse than the one being fixed; this stays scoped to the
- * count/enumeration shape the #1202 fixture actually hit.
+ * Repair the count and enumeration in one stale "exactly N files" claim using `bodyContradictsDiff`'s parse.
+ * In #1202 (W1-T301/W1-T307), the coverage repair added a test and left a four-file claim on a five-file diff.
+ * The commit that changes the diff owns the claim about it.
+ * Return `undefined` for a correct or absent claim, multiple contradictions, repeated text, or inconsistent wrapping.
+ * Path and absence claims such as "plan-only" stay untouched because rewriting them could change the author's rationale.
  */
 export function deriveChangesetClaimUpdate(body: string, diffFiles: string[]): string | undefined {
   return fixCommandHelpers(fixCommandHost()).deriveChangesetClaimUpdate(body, diffFiles);
@@ -6646,33 +6634,12 @@ export function openTaskIdsFromPlan(plan: Plan, projection?: ReadonlyMap<string,
 
 
 /**
- * Poll a PR to a terminal gate decision. Returns merged only on state MERGED. A red required check short-circuits to blocked. Otherwise this polls until
- * {@link checkWaitStalled} sees no forward motion (pending is never treated as pass) — an ITERATION COUNT never ends the wait on its own (W1-T382: 21 of 21
- * PRs this repo ever booked as a check-wait timeout later merged, so a bound on ELAPSED POLLS was firing on a healthy PR every single time it fired).
+ * Poll until GitHub reports MERGED, a terminal block, or a stall from {@link checkWaitStalled}.
+ * Pending checks never count as passing. W1-T382 found all 21 PRs booked as timed out later merged.
  */
-// ── W1-T463: THE CI WAIT MUST NOT BLOCK THE DAEMON'S EVENT LOOP ──────────────────────────────
-//
-// THE DEFECT, AND WHY IT WAS INVISIBLE. Both poll loops below were declared `async` and contained
-// ZERO `await`: the GitHub read was `ghJson` (`execFileSync`) and the inter-poll delay was
-// `execFileSync("sleep", …)` — a BLOCKING CHILD PROCESS, not a timer. So the daemon's single JS
-// thread never yielded for the whole of a CI wait, and every timer in the process was frozen,
-// including `startInFlightTicker`'s `await deps.sleep(pollIntervalMs)` (`src/lib/daemon.ts`), whose
-// `sleep` is `(ms) => new Promise((resolve) => setTimeout(resolve, ms))`.
-// MEASURED 2026-08-14: `verdict W1-T481` and `daemon.alive` share the millisecond
-// `2026-08-14T13:25:35.828Z` — an overdue timer firing the instant the thread was released after a
-// 16m55s wait. ~3.9 hours of blocking sleep against ~38 hours of uptime, and 17 of 19 measured
-// silence windows contain `ci.polling`.
-// AND `ci.polling` ROWS KEPT APPEARING THROUGHOUT, which is why this read as something else:
-// `appendLedger` (`src/lib/ledger.ts`) is `openSync`/`writeSync`/`closeSync`, fully synchronous, so
-// it logs happily while the loop is frozen. THOSE ROWS PROVE THE THREAD WAS RUNNING; THEY PROVE
-// NOTHING ABOUT THE LOOP. THE SWEEP AND THE TICKER WERE INNOCENT — a completed light pass takes
-// 4.0s, and passes either side of that window took 7s, 12s, 19s and 27s.
-//
-// BOTH PRIMITIVES YIELD OR THE FIX IS PARTIAL. Fixing only the sleep would still freeze the loop for
-// the duration of every `gh` call: MEASURED on this host, `gh pr view --json statusCheckRollup` runs
-// 510–1020ms over 8 samples, median ~630ms. Against a 6s cadence that is a ~10% duty cycle — small,
-// but it is a number rather than an assertion, and it is removed entirely by reading through
-// {@link ghJsonAsync} rather than left as a residual.
+// W1-T463: Both the delay and `ghJsonAsync` read must yield to the daemon event loop.
+// Synchronous GitHub reads and sleeps froze the in-flight ticker for the whole wait, even while
+// synchronous ledger writes kept producing `ci.polling` rows (W1-T481).
 
 /** The always-yielding delay — the SAME shape `DaemonDeps.sleep` (`src/lib/daemon.ts`) already uses. */
 const yieldingSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -7052,25 +7019,12 @@ export function rollupHasRunningCheck(rollup: RollupEntry[] | undefined): boolea
 }
 
 /**
- * W1-T382: THE DERIVATIVE, NOT THE DEADLINE. `pollToGate` and `waitForCiGreen` call this every poll (after their own immediate terminal checks —
- * merged/closed/red — have already been ruled out) with the full sequence of rollups read so far for the CURRENT wait, OLDEST FIRST, and get back whether
- * to give up. Give up ONLY when there has been no forward motion: the last `STALL_WINDOW` readings are byte-identical (via {@link rollupSignature}) — no
- * required check's conclusion/status/state changed, and the pending set did not shrink (a shrink IS a state change, so one comparison covers both, per the
- * task design). Fewer than `STALL_WINDOW` readings so far is never enough evidence to conclude stalled, so a fresh wait always keeps waiting. Pure — no
- * I/O, no clock, nothing spawned — so it costs ZERO extra API calls: both callers already fetch `statusCheckRollup` on every iteration for their own
- * red/green checks; this only compares readings already in hand. Returns which checks were still pending when the stall was concluded, so a `blocked_ci`
- * verdict can NAME the observation that ended the wait instead of just asserting elapsed time passed. A RUNNING CHECK IS MOTION, and outranks the signature
- * comparison entirely ({@link rollupHasRunningCheck}). "No state changed" and "nothing is happening" are different claims, and only the second is a stall —
- * a nine-minute job holds `IN_PROGRESS` constant for nine minutes while working perfectly, so the byte-identical signature it produces is a property of the
- * sampling rate rather than a property of the build. The guard is checked BEFORE the signatures precisely because it does not depend on them: whatever the
- * last five readings say about each other, a machine currently executing a job is forward motion. WHAT STILL BOUNDS THE WAIT, since this only ever makes
- * the predicate MORE permissive. Three things, none of them this function: (1) `IN_PROGRESS` is provider-bounded — GitHub cancels an over-running job, and
- * a TIMED_OUT conclusion is a member of `isTerminalRed`'s set, which both callers short-circuit on before they ever reach this predicate; (2) `ci-gate`'s
- * own `WAIT_CAP_SECONDS` (2400s, `.github/workflows/ci-gate.yml`) fails that required check when a required check never registers, which again surfaces
- * here as RED; (3) this predicate itself, unchanged, for a QUIESCENT rollup — nothing running and nothing changing is still a stall and is still caught. So
- * the exemption is scoped to a state that is transient by construction. A CANCELLED conclusion is DELIBERATELY NOT one of the three (W1-T2274, {@link
- * NO_VERDICT_CONCLUSIONS}) — it means no verdict was reached, not that one came back bad, so it is left to fall through to (3): a check whose latest
- * attempt reads CANCELLED and never moves again is still caught, on the SAME bound, by the ordinary quiescent-rollup path.
+ * W1-T382: Compare the last `STALL_WINDOW` rollups in oldest-first order after the callers check
+ * merged, closed, and red outcomes. Identical signatures across the full window indicate a stall.
+ * A shrinking pending set changes the signature. Return the pending checks so `blocked_ci` can name them.
+ * A running check counts as motion even with identical readings. GitHub bounds its runtime, and
+ * `ci-gate` times out required checks that never register (WAIT_CAP_SECONDS).
+ * CANCELLED gives no verdict (W1-T2274, {@link NO_VERDICT_CONCLUSIONS}) and uses the ordinary stall window.
  */
 export function checkWaitStalled(readings: ReadonlyArray<RollupEntry[] | undefined>): {
   stalled: boolean;
@@ -9294,24 +9248,11 @@ function commitsAhead(worktreePath: string, base: string): number {
 }
 
 /**
- * W1-T501 — MAKE THE RECORD PATH MEAN THE WORKER'S TREE, NOT THE ORCHESTRATOR'S. THE DEFECT THIS CLOSES. {@link taskRecordPath} resolves against
- * `planPath`, which is the ORCHESTRATOR's plan file — the daemon's own checkout. Interpolated raw into {@link taskRecordContextLine}, that handed every
- * worker an absolute path into the one tree it must not touch, and workers followed it: counting Write/Edit calls only, 12 of 41 surviving worker
- * transcripts wrote into the daemon's checkout and 7 wrote there exclusively (W1-T404 with 53, W1-T458 24, W1-T486 22, W1-T500 12, W1-T450 11, W1-T453 10,
- * W1-T456 7). Positive control on the same query: 29 runs wrote only to their own worktree, so the two populations are distinguishable and that count is
- * real. WHY THE HARM IS NOT LOST WORK. The worker pushes from inside its own sandbox and `gitPushRunBranch` is a FALLBACK — its guard reads `if
- * (!branchOnOrigin)` with the comment "the worker itself normally pushes from inside its own sandbox; this fallback runs on whatever the worktree holds".
- * #1709 merged intact from the 53-parent/0-worktree run, so nothing was being dropped. The measured harm is the STALENESS PIN: a dirty parent makes
- * `daemonFreshnessFromService` report `{ stale: false }` — correctly, since a restart provably cannot clear a dirty tree — so the daemon never exits and
- * never reaches merged code (~2 hours on 2026-08-14, ~13 hours overnight while origin/main moved 2513d0d -> a0028d7). WHY RELATIVE RATHER THAN RE-ANCHORED
- * AT THE WORKTREE. The shard argues three candidates and ranks none. A relative path is the only one that is correct in BOTH trees and cannot name the
- * wrong one under either architecture — re-anchoring merely moves which absolute root can be wrong. Every spawn that carries this line runs with `cwd:
- * worktreePath` (verified in the code path, not from a process listing: the review spawn's `withTempDir("review", …)` scratch never receives it), so a
- * repo-relative path resolves inside the worker's own tree by construction. FAIL-SOFT, AND IT REFUSES RATHER THAN GUESSES. `taskRecordPath` anchors every
- * answer at `dirname(planPath)` — it returns `planPath` itself for the monolith, or `<plan dir>/tasks.d/<f>` for a shard — so the tree root is
- * `dirname(dirname(planPath))`, which is the anchor the neighbouring `learningsDir` already uses and needs no new plumbing. NOT the module-level
- * `repoRoot`: that is resolved from `process.cwd()` at import time and is unrelated to an injected `opts.planPath`. If the relative form would escape that
- * root (`..`) or come back absolute, this returns `undefined` so the caller can render the absence notice.
+ * W1-T501: Convert {@link taskRecordPath}'s absolute path into a path relative to the plan's repository.
+ * The prompt is read from `worktreePath`. An absolute orchestrator path sent workers to the daemon's
+ * checkout, where their edits pinned freshness because a restart cannot clean a dirty tree (#1709).
+ * Derive the repository from `planPath` so injected plans use their own root. Return `undefined` for an
+ * escaping or absolute result so the caller can report the missing pointer.
  */
 export function workerVisibleRecordPath(
   planPath: string,
@@ -9334,67 +9275,21 @@ export function taskRecordContextLine(
 }
 
 /**
- * The CONTEXT block injected when recon SUCCEEDED: recon's OBSERVED lines, each a cited claim.
- *
- * IT NAMES THE RECORD TOO, and the comment this replaced said it need not — "the non-degraded
- * path does no extra reads and receives no extra note, since recon already relayed all of this".
- * That premise does not hold at any sha, and the code says so three ways:
- *
- *   (1) RECON USED NOT TO BE TOLD WHICH TASK IT WAS RECONNING (fixed by W1-T2632):
- *       `renderReconPrompt` took only a plan index and an operator-notes block — no task id, no
- *       title, no record path — and the notes block is `""` for any task with no console notes.
- *       So "recon already relayed all of this" was never a guarantee the code could make, only an
- *       outcome it might get. `renderReconPrompt` now also takes the task and the record path
- *       (both optional, both fail-soft on an unresolvable record), but this block still names the
- *       record itself rather than assuming recon did: reasons (2) and (3) below hold regardless of
- *       what recon was told. (Deliberately DESCRIBED rather than quoted: `test/recon-mount-
- *       routing.test.ts` locates the recon spawn with `SRC.indexOf` on that call's exact text, so
- *       a second verbatim copy above it silently redirects the test's 1400-character window into
- *       this comment. It did, and the suite caught it.)
- *   (2) ONLY `OBSERVED:` SURVIVES. This function keeps `parsed?.observed` alone, while
- *       `renderReconPrompt` also asks for INFERRED and COULDN'T-VERIFY — so a recon that reads
- *       the shard and summarises the design under INFERRED has that text dropped here.
- *   (3) IT CAN BE EMPTY. An unparseable report or an empty OBSERVED yields `""` — a silently
- *       empty CONTEXT block, precisely what {@link reconDegradedContextNote}'s doc says must
- *       never happen.
- *
- * So the pointer used to be injected EXACTLY WHEN RECON FAILED and withheld whenever it worked,
- * which is backwards: the healthy path is the one that runs on every dispatch.
- *
- * CRITERIA DELIBERATELY DO NOT TRAVEL HERE, unlike the degraded path. There, nothing else in the
- * prompt carries the specification at all, so criteria are the difference between a title and a
- * spec. Here recon may well have relayed content, the worker is one `Read` away from the whole
- * record — design included, which criteria alone would not give it — and the pointer costs one
- * line against N. Same reason the plan body is not shipped to workers (see `renderReconPrompt`'s
- * doc on `planIndexBlock`): name the retrievable thing, do not copy it.
+ * Give successful recon dispatches their own record pointer. Recon now receives the task and path
+ * (W1-T2632), but its report may omit the path or be empty or unparseable.
+ * A pointer gives implement access to the full design in one line, including details absent from the
+ * criteria. The degraded path includes criteria because its prompt otherwise has no specification.
+ * Keep the recon spawn text out of this note. `test/recon-mount-routing.test.ts` locates it by exact text.
  */
-/**
- * The label every relayed COULDN'T-VERIFY line carries, so a worker can tell an OBSERVATION from a GAP. Both kinds arrive as `recon#<taskId>`-cited CONTEXT
- * bullets — both genuinely came from recon — and the citation says WHERE a line came from, never WHAT EPISTEMIC KIND it is. Without this prefix the two
- * would be indistinguishable once rendered, which is worse than dropping the section: an unmarked gap reads as an established fact.
- */
+/** Label a COULDN'T-VERIFY line so its `recon#<taskId>` citation cannot make it read as an observation. */
 export const RECON_UNVERIFIED_PREFIX = "RECON DID NOT ESTABLISH THIS — verify it yourself before relying on it: ";
 
 /**
- * The CONTEXT block injected when recon SUCCEEDED: recon's OBSERVED lines and its COULDN'T-VERIFY lines, each a cited claim. WHY COULDN'T-VERIFY TRAVELS,
- * AND WHAT IT COST NOT TO. `parseReconReport` (lib/worker.ts) fills all three sections; this function used to read `parsed?.observed` ALONE, so the other
- * two were computed on every dispatch and dropped before `renderImplementPrompt` was ever called. MEASURED, run W1-T409-1786487330401: a 5-turn recon wrote
- * "THIS RECON ONLY CONFIRMED EXISTENCE, NOT CONTENTS" and named the files that had to be read first. That text reached the ledger (`report.followups`) and
- * the operator's console and NEVER reached the implement worker, which then ran 73 turns, spent $4.08 and produced zero commits. The one reader who could
- * act on the warning was the one reader routed away from it. THE RECON WAS NOT AT FAULT and is deliberately not "fixed" here. `renderReconPrompt`'s three
- * named commands (`git remote -v`, `git log --oneline -5`, `ls`) are all ORIENTATION — none reads a file's contents — and even now that its signature
- * carries the task and its record path (W1-T2632), that pointer only NAMES the design, never inlines it, so recon still cannot read it without spending a
- * turn it is not asked to spend. "Confirm existence, not contents" is that prompt's own worked example, and 5 turns is the success mode
- * (`RECON_MAX_TURNS`'s doc records six sonnet successes at 5-8 turns against every failure clustered at 9). The recon reported its limit correctly; only
- * the routing was wrong. INFERRED IS DELIBERATELY NOT RELAYED, and the reason is mechanical rather than squeamish. `section()` (lib/worker.ts) returns
- * `m[1].trim()` — the capture AFTER the header — so the label is STRIPPED and an extracted string carries no marker of which section produced it. A relayed
- * inference would therefore arrive as a `recon#`-cited CONTEXT bullet indistinguishable in kind from an observation, and {@link assertProvenance} would
- * admit it to the linted claim set with exactly the same standing. That is a warrant it has not earned: INFERRED is what recon CONCLUDED without
- * establishing, so relaying it invites a worker to build on unverified premises. COULDN'T-VERIFY is safe in the direction that matters — it LOWERS
- * confidence, so a mistaken one can only cause a worker to re-check something, never to trust something false. NO HEADING, BY CONSTRUCTION. The gaps render
- * as ordinary prefixed bullets rather than a section with a title, so an EMPTY `couldntVerify` contributes zero lines and there is no dangling heading to
- * leave behind — the silently-empty-block condition {@link reconDegradedContextNote}'s doc exists to prevent cannot arise here, because there is nothing to
- * be empty.
+ * Relay OBSERVED and labelled COULDN'T-VERIFY bullets. W1-T409-1786487330401 reported it had
+ * confirmed file existence only. The gap reached the ledger while implement ran without it.
+ * W1-T2632 added a task pointer to recon, whose orientation commands still do not read file contents.
+ * `section()` strips headers, so forwarding INFERRED would let {@link assertProvenance} admit
+ * unverified conclusions as observations. An empty gap list emits no heading.
  */
 
 /**
@@ -9427,46 +9322,13 @@ function renderReconClaimLines(taskId: string, observedLines: string[], gapLines
  * same `recon#<taskId>` citation so {@link assertProvenance} treats "recon was masked" as a claim like any other.
  */
 
-// ── W1-T2241: RECON ARTIFACT — a recon run's TTL'd, task-scoped write-forward ───────────────
-// THE DEFECT (MASTER-PLAN §5C's TASK B / P38, mint of an existing proposal, not a new one):
-// recon output is specified as TTL'd — nothing survives the run that produced it — so a task
-// whose first N dispatches die before opening a PR pays the full recon read cost N+1 times.
-// The harvest is verbatim, not incremental: three separate W1-T342 runs each independently
-// filed the same "read both fixture test files in full" sentence; four W1-T343 runs each filed
-// the same dependency-unblocked bullet, three re-deriving the same `dispatchLanes` conflict.
-// THE KEY IS `(task_id, plan_sha, files_digest)`, NOT the plan's literal `head_sha` triple.
-// MASTER-PLAN:1861 keys the artifact `(task_id, plan_sha, head_sha)` but :1869-1870's own
-// invalidation sentence names only "`plan_sha` or the task's declared `files:`" — head_sha
-// never appears there. Measured on origin/main over a 7-day window, head_sha (any commit to
-// main) changes every ~508s median — an artifact keyed on it is invalidated by the FIRST
-// unrelated merge and essentially nothing survives to be reused. plan_sha is only 1.7x looser.
-// The `files:` component is the one that actually holds: 60 of 60 sampled shards were touched
-// by exactly one commit, ever. So this keys on the proposal's OWN invalidation sentence —
-// `(task_id, plan_sha, files_digest)` — dropping head_sha as the typo the triple contradicts.
-// WHAT plan_sha AND files_digest ARE, CONCRETELY. Neither is a git plumbing sha (a git tree
-// object would also change on an unrelated file's mtime-only re-stage in some workflows, and
-// plumbing calls would need a repo, not just a worktree checkout) — both are content digests
-// computed straight off the WORKTREE this dispatch already checked out fresh from
-// `origin/main`, so "current" always means "what this dispatch would itself see":
-// - `taskRecordSha` (W1-T2510) hashes the ONE file that holds the task's own record — the
-// monolith `plan/tasks.yaml` or its `plan/tasks.d/<id>-*.yaml` shard, whichever
-// `taskRecordPath` resolves to. This is the LIVE `plan_sha` key component (see its own doc,
-// below `filesDigest`). `planSha` (immediately below) hashes every file under
-// `<worktree>/plan/` instead — the REJECTED coarse proxy this task narrows away from: filing
-// any OTHER task's shard moves it too, so on a plan-heavy day it invalidates artifacts whose
-// own record never changed (measured live: W1-T2467's `files_digest` was byte-identical
-// either side of an invalidation whose only mover was `plan_sha`). `planSha` is kept,
-// unchanged and still exported, only as the historical/rejected alternative a test can restore to show the unrelated-filing case invalidate again.
-// - `filesDigest` hashes the content of the task's own declared `files:` (an absent file —
-// e.g. a forward-referenced test path not yet created — contributes a fixed "absent"
-// sentinel rather than throwing, so a file's later CREATION is itself a digest change).
-// STORAGE. One JSON file per task under `state/recon-artifacts/<task_id>.json` (config.root's
-// `state/` dir, the same root the ledger/status/inflight machinery already treats as durable
-// cross-run scratch — see `ledgerPath`, `statusPath`, `inflightDir` beside it). Never inside a
-// worktree (worktrees are reaped) and never inside `plan/` (that would be the machine writing a
-// human-owned tree — the exact hazard `plan/tasks.yaml`'s own header forbids). A corrupt or
-// unreadable artifact is treated as ABSENT, never fatal — recon degrading a worker's whole
-// dispatch over a broken cache file would be a worse defect than the one this organ fixes.
+// W1-T2241 (MASTER-PLAN §5C Task B / P38): reuse task-scoped recon until its TTL or relevant inputs change.
+// Key by `(task_id, plan_sha, files_digest)`. An unrelated main commit would invalidate a HEAD-based key.
+// Both digests come from the dispatch worktree. `taskRecordSha` (W1-T2510) hashes the task's own record.
+// `planSha` remains available for tests of the rejected whole-plan key, where unrelated filings caused
+// misses such as W1-T2467. `filesDigest` includes an absence sentinel so creating a declared file invalidates it.
+// Store JSON in `state/recon-artifacts/<task_id>.json` under config.root so it survives worktree retirement
+// and stays outside the human-owned plan. Treat corrupt or unreadable artifacts as absent.
 
 function sha256Hex(s: string): string {
   return createHash("sha256").update(s).digest("hex");
@@ -9578,37 +9440,11 @@ export function reconArtifactToContext(artifact: ReconArtifact, taskId: string, 
 }
 
 /**
- * The RECON spawn's turn cap — the ONE place the number lives, so the code and every
- * `routes.recon` cell in `.remudero/mounts.yaml` cannot say different things (the impl-BP/impl-BS
- * lineage: a table row asserting what the code does not do). Deliberately a constant rather than
- * `reconMount.maxTurns`: recon is read-only and must stay bounded regardless of which class routed
- * it, and `maxBudgetUsd` remains the real backstop (WS-0 knob a).
- *
- * WHY 40 AND NOT 20. The 20-turn cap fixed the original 8-turn wall, but later fleet-scale
- * measurement showed it was still sized like work, not a runaway cliff. MEASURED 2026-09-08 over
- * 680 retained `recon.done` rows: p50 6, p90 10, p95 13, p99 21, max 26; 10 runs reached or
- * exceeded the old 20-turn cap. The only fleet-ledgered `error_max_turns` wall was a recon run at
- * 21 turns that exhausted the bounded retry and left implement to proceed with no recon context.
- * 40 is 1.90x the observed p99 and clears the observed max by 14 turns, while staying one tenth
- * of the implement rows' 400-turn runaway cliff.
- *
- * BEFORE THAT, WHY 20 AND NOT 8. Measured over every `recon.done` row for 2026-08-03, the day the
- * queue emptied — 18 recons, split by the model the recon row routed:
- *
- *   haiku  : 9 `error_max_turns` / 1 success   (failures 9×9;  success 17)
- *   sonnet : 2 `error_max_turns` / 6 success   (failures 9, 9; successes 5, 6, 7, 8, 8, 8)
- *
- * 11 of 18 died on the cap — 90% of haiku recons and 25% of sonnet's. It binds on BOTH models,
- * harder on the cheaper one; it is not a haiku-capability story, and every failure across both
- * lands on exactly the same number. AT THE TIME OF THIS MEASUREMENT, `failOnWorkerError(recon,
- * "recon")` was UNCONDITIONALLY fatal to the whole run, so each death burned a dispatch WITHOUT
- * opening a PR, and five of those tripped `dispatchesWithoutNewOwnedPr`'s breaker — which resets
- * only on a fresh owned PR. That is how W1-T288 (2 deaths, both sonnet) and W1-T295 (5, all
- * haiku) latched dead and the queue reached "nothing dispatchable" with 14% of the weekly
- * headroom spent. W1-T299 (this task's own companion fix, filed off this exact measurement)
- * changed that: a recon error now gets one bounded retry, and a SECOND error degrades — the run
- * still reaches implement with an explicit absent-context note — rather than ending the dispatch.
- * task a dispatch it can never get back.
+ * Cap recon turns independently of the route in `.remudero/mounts.yaml`. The spend backstop is
+ * `maxBudgetUsd` (WS-0 knob a). The Sep 8 audit measured p99 21 and max 26 over 680 recon runs.
+ * The old 8- and 20-turn caps cut off legitimate recon. Before W1-T299, a recon error ended the run
+ * and repeated failures tripped the dispatch breaker (W1-T288 and W1-T295).
+ * Recon now retries once, then gives implement an explicit absent-context note.
  */
 
 /** Shared default `readFile` for a rule-source read ({@link retrieveRuleBodyOnDemand} and
@@ -12634,40 +12470,18 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
 }
 
 /**
- * `rmd lint-plan [--plan <path>] [--base <git-ref>] [--all]` — the CI half of §5C Layer A (the pre-dispatch half lives in `runTask`, see
- * `assertLintClean`). With `--base`, lints ONLY the task ids that are NEW or CHANGED relative to that git ref (`changedTaskIds`, comparing
- * `<ref>:plan/tasks.yaml` to the working copy) — this is what makes the FAIL-CLOSED CI gate safe to turn on immediately: it judges the PR's OWN edit, not
- * the whole historical queue (re-grading everything already open is the retro's separate, periodic plan-health sweep, W1-T20d — not every PR's gate). CI's
- * `--base` MODE IS UNTOUCHED BY W1-T324 — its scope, its output shape, its exit code are byte-identical to before; nothing below affects it. Without
- * `--base` (W1-T324): DEFAULTS to OPEN-TASK failures only — a task whose status is `blocked`, `merged`, or `done` (see {@link isOpenLintTask}) is a RETIRED
- * or LANDED plan record, not live queue debt, and is excluded from both the check and the printed count. MEASURED at the audit that filed W1-T324: ~92% of
- * the whole-plan failure count sat on such records — a standing number nobody could burn down trained everyone to ignore the gauge. `--all` restores the
- * PRE-W1-T324 behavior (every task, open or not) for the periodic archaeology sweep that wants it (W1-T20d). Either way the summary line NAMES both counts
- * — how many open tasks are failing, and how many additional records exist behind `--all` — so the retired/landed corpus stays visible without being the
- * headline. Exits non-zero iff any IN-SCOPE task has a BLOCKING violation. Resolving `--base` itself failing (bad ref, unreadable git history) is a LOUD
- * configuration error (exit 2), never a silent fall-back to full-plan or no-op — the control surface never guesses on ambiguous input.
+ * `rmd lint-plan [--plan <path>] [--base <git-ref>] [--all]` is the CI half of §5C Layer A.
+ * `assertLintClean` in `runTask` covers pre-dispatch. `--base` checks only new or changed
+ * task ids via `changedTaskIds`. An unreadable base exits 2 and never widens the scope.
+ * The default checks open tasks. `--all` includes retired and landed tasks for the periodic
+ * sweep (W1-T20d). The summary gives both counts and blocking violations set a nonzero exit.
  */
-/** W1-T324: a task whose plan record still represents LIVE, dispatchable work — the
- *  complement of a RETIRED withdrawal record (`blocked`, the W1-T229 convention) or a
- *  LANDED one (`merged`/`done`). This is a literal `status:` field read, deliberately —
- *  NOT the derived-from-GitHub merge status `lintPlanCommand`'s `--base` branch already
- *  computes via `projectPlan` (that read is scoped + network-backed and stays exactly
- *  where it is); this is the cheap, always-available filter the whole-plan default needs.
- *  Kept LOCAL to run-task.ts, not lifted into lib/plan.ts — W1-T324's declared `files:` is
- *  [plan/tasks.yaml, src/run-task.ts, test/lint-plan-open-only.test.ts] only.
- *
- *  W1-T367 RE-EXAMINED this exact reader (the third of three "yaml `status:` has live readers"
- *  sites re-derived from source) and RULED: LEAVE IT, deliberately. plan/tasks.yaml's own
- *  header ("STATUS MODEL") names `status:` DECORATIVE / initial-state only, and `rmd lint-plan`
- *  (this reader's caller) is that decision's one INTENDED consumer: an OFFLINE, DETERMINISTIC
- *  linter that must run with no network — converting it to `projectPlan`'s derived status would
- *  make a pure linter GitHub-dependent and non-deterministic, and would swing the standing
- *  whole-plan open-task signal from ~360 to ~112 with no gate strengthened (W1-T324/#1299
- *  shipped the open-only default precisely to keep that signal readable). This reader relies on
- *  the header's initial-state scoping DELIBERATELY, not by oversight — the two readers that
- *  WERE wrong (`planHealthSweep`/lib/retro.ts, `openTaskIdsFromPlan`/this file) both degraded a
- *  GATE by trusting stale yaml; this one only SCOPES a display count, and staying yaml-based is
- *  what keeps it deterministic. */
+/**
+ * W1-T324 (#1299), W1-T367: Scope the offline lint view using the YAML initial status.
+ * `blocked` (W1-T229), `merged`, and `done` are excluded. The `--base` path derives merge status
+ * through `projectPlan`. Applying that here would make an offline linter depend on GitHub.
+ * `test/lint-plan-open-only.test.ts` covers the default scope.
+ */
 const NON_OPEN_LINT_STATUSES = new Set<TaskStatus>(["blocked", "merged", "done"]);
 
 /** See {@link NON_OPEN_LINT_STATUSES}. */
@@ -16730,37 +16544,14 @@ export function heldFromBlock(block: RemoteReservationBlock, reserver: { wonAnch
 }
 
 /**
- * The real cross-host triage claim reserver, bound to ONE worktree (W1-T1132). `worktreePath`, NOT the module-level `repoRoot`: the claim must be taken on
- * the SAME `origin` this run would publish its triage PR to — the identical reason the id reservation beside it builds its runner this way, and the
- * identical failure if it does not (under a test driving a fixture origin, the install root points at a different server entirely). EXTRACTED RATHER THAN
- * INLINED for the reason {@link gitRunAdapter}'s own doc gives: as an inline closure it runs ONLY on the real path — every claim test supplies its own
- * reserver — so `diff-coverage` blocks the diff on lines no test can reach. Here one test drives it against a real local bare repo and the seam is
- * genuinely exercised.
+ * W1-T1132: Reserve the cross-host triage claim against the publishing worktree's origin.
+ * Using the install checkout would contact the wrong remote for a fixture or managed repository.
+ * Keep this callable directly so a real local bare repo can exercise the default path.
  */
 /**
- * W1-T2383 rank 3 — THE `run.start` ROW FOR A NON-IMPLEMENT LANE.
- *
- * THE GAP THIS CLOSES. Every `run.start` row in the retained corpus reads `type: "implement"`
- * (547 of 547), and the triage and retro lanes emit none at all, so their spend is invisible to
- * every reader that joins on one. Measured over 19 days: 183 lane runs (168 triage, 15 retro),
- * 10.3 a day, carrying 396.93 US dollars — 188.06 triage, 208.87 retro — that no cost surface
- * can currently attribute.
- *
- * WHY A START ROW IS ENOUGH, AND WHY NO VERDICT ROW IS ADDED (the task's Q3). The cost is
- * ALREADY on disk: `triage.synthesized` carries `cost_usd` on 150 of 168 triage runs and
- * `retro.synthesized` on 15 of 15. What was missing is the row that names the run's LANE, TYPE
- * and CLASS so that cost can be attributed to one. This row supplies the join key and the
- * attribution; a verdict row would be a bigger change with different consumers and is
- * deliberately not made here.
- *
- * DELIBERATELY NO `mount` OBJECT. The implement row carries `{model, effort, max_turns,
- * context_budget}` resolved from a (type x risk x class) route these lanes have no row for.
- * Emitting a PARTIAL one would hand every reader a shape it could not trust; the architect and
- * worker models ride as flat fields instead, exactly as `<lane>.start` already records them, and
- * a reader that reaches for `.mount` sees `undefined` — the same thing the 67 pre-schema rows
- * already give it.
- *
- * ONE BUILDER, TWO CALL SITES, so the two lanes' rows cannot drift apart.
+ * W1-T2383 rank 3: Emit the lane, type, and class as a shared `run.start` join key for triage and retro.
+ * Their synthesis rows already carry spend. Before this row, joins could only attribute implement runs.
+ * These lanes lack an implement mount route. Record their models in flat fields and omit `mount`.
  */
 export function laneRunStartFields(opts: {
   lane: "triage" | "retro";
@@ -19887,38 +19678,17 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
 }
 
 /**
- * `rmd preflight [--from <ref>] [--to <ref>] [--no-fast] [--fast] [--ci-parity] [--coverage] [--proofs] [--summary-file <path>] [--step-log <path>]` —
- * W1-T221's hand-route commit gate. Runs {@link runPreflight}'s three independent steps (commitlint, `tsc --noEmit`, and lib/commit-message.ts's own
- * header/body checks) over the commit range not yet on `origin/main`, prints every step's own pass/fail line UNCONDITIONALLY (never only on failure —
- * fixture 3's redirected-and-swallowed check is exactly the shape this avoids), and exits non-zero iff any step failed. `--from`/`--to` override the
- * default `origin/main..HEAD` range so a caller can preflight an arbitrary range (e.g. re-checking after amending). `--ci-parity` (W1-T294), `--fast`
- * (W1-T373) and `--coverage` (W1-T1074) are each a SECOND/ THIRD/FOURTH, ADDITIVE mode on this same verb — never a second command, never a change to the
- * three steps above, and never a change to one another. `--ci-parity` runs {@link runCiParity}'s steps (one or more per .github/workflows/ci.yml job — see
- * lib/ci- parity.ts), which shells the FULL `npm run test:ci` suite as part of the `ci` job's mirror and is therefore not a mode a worker can run
- * habitually. `--fast` runs {@link runPreflightFast}'s steps instead: EVERY `FAST_GATE_STEPS` entry (lib/ci-parity.ts, rendered into the printed usage by
- * {@link renderFastGateScriptList} so a later row is never a second edit) — none of them shells the full `test:ci` suite, but the four `census:*` entries
- * among them each spawn `node --test` on their own one named file; W1-T2478 admitted that class under a measured ceiling, and W1-T2545 replaced the fixed
- * one with a bound derived from THIS run's own cheapest census entry, refusing an outlier as `RUNAWAY` — never a written millisecond constant a growing
- * corpus outgrows. W1-T2734's source-size signal is the one networked member: it refreshes origin/main before a PR-relative measurement; every other member
- * remains network-free. `--coverage` runs {@link runPreflightCoverage} instead: JUST the diff-coverage gate, at author-time, on its OWN freshly
- * self-derived `origin/main...HEAD` base — never a caller-supplied diff. It is OPT-IN AND SLOW BY CONSTRUCTION (minutes, not seconds — it shells the same
- * full instrumented suite `--ci-parity`'s coverage-ratchet job does, because a coverage lcov needs the full suite and `--fast` cannot ever carry one, by
- * design): it REFUSES rather than reports on an empty diff or a tree left dirty in a diffed file (the lcov and the diff must come from the same tree), and
- * it will not report a PASS unless every changed source file actually has an lcov `SF:` instrumentation record — a file a scoped or partial run never
- * loaded reports `UNPROVEN` and NAMES the file, rather than letting `scripts/diff-coverage.mjs`'s own vacuous-true-over-an-empty-set `OK` stand in for a
- * real verdict. Any subset of these three flags may be passed; every mode's steps print after the hand-route steps, with the same independent-step,
- * print-everything discipline (`-- coverage`'s OWN steps short-circuit on an earlier refusal — see lib/ci-parity.ts — but a refusal still folds into the
- * overall exit code exactly like any other mode's failure); omitting all three flags leaves the shipped hand route byte-for-byte unchanged. SUMMARY-FILE
- * CONTAINMENT (W1-T455). A `deps.spawn` override means the caller is a test, not a real worker, and a test has no business writing the orchestrator's
- * adjudicated verdict — the default path is what {@link preflightFailureNotice} reads back and reports AS THE WORKER'S OWN result. So an injected
- * `deps.spawn` with no explicit `--summary-file` writes NOTHING; pass `--summary-file` to opt into a specific path regardless. Only a call with no injected
- * spawn (a real worker running the real binary) falls back to `preflightSummaryPath(repoRoot)`.
+ * `rmd preflight [--from <ref>] [--to <ref>] [--no-fast] [--fast] [--ci-parity] [--coverage] [--proofs] [--summary-file <path>] [--step-log <path>]`
+ * W1-T221: Run commitlint, typecheck and commit-message checks on the selected range (default `origin/main..HEAD`).
+ * Print each result even when redirected (fixture 3). Optional modes append results and contribute to the exit code.
+ * `--ci-parity` mirrors workflow jobs and runs the full suite (W1-T294). `--fast` uses `FAST_GATE_STEPS`
+ * (W1-T373), bounds census runs from measured duration (W1-T2478/W1-T2545), and its size signal refreshes main (W1-T2734).
+ * `--coverage` (W1-T1074) instruments the full suite and derives its own merge-base diff. It requires a
+ * clean, nonempty diff and an lcov `SF:` record for every changed source file to avoid vacuous success.
+ * W1-T455: An injected spawn must specify `--summary-file` to write a verdict. Production defaults to
+ * `preflightSummaryPath(repoRoot)`, read by {@link preflightFailureNotice}.
  */
-/** The exact flags `preflight`'s own arg validator accepts below — SHARED with the COMMANDS
- *  registry's usage signature (`preflight`'s `syntax`) so the two cannot independently drift,
- *  and exported for the falsifying test (W1-T2646,
- *  test/preflight-help-is-derived-not-retyped.test.ts) to gate directly: a flag added to one
- *  list and not the printed signature is now a test failure, not a reader's omission. */
+/** Shared validator and registry flags keep preflight help in sync (W1-T2646, test/preflight-help-is-derived-not-retyped.test.ts). */
 export const PREFLIGHT_VALUE_FLAGS = ["--from", "--to", "--summary-file", "--step-log"] as const;
 export const PREFLIGHT_BOOL_FLAGS = ["--ci-parity", "--fast", "--coverage", "--no-fast", "--proofs", "--sandbox-metrics", "--light"] as const;
 
@@ -20216,7 +19986,7 @@ export interface PreflightScopedDiffCoverageResult {
  *  "when the set is large it says so and how long it will take, and `--fast` skips it") rather
  *  than risk turning the ~29s fast tier into a multi-minute one; `rmd preflight --coverage` stays
  *  the full, slow-by-construction mirror for exactly that case. */
-export const PREFLIGHT_SCOPED_COVERAGE_SUITE_CEILING = 40;
+export const PREFLIGHT_SCOPED_COVERAGE_SUITE_CEILING = SCOPED_COVERAGE_SUITE_CEILING;
 
 /** A STATED GUESS, not a measured bound (unlike `FAST_GATE_CENSUS_BOUND_MS`, which times its own
  *  run): an instrumented suite's real cost varies with what it does, so this exists only to give
@@ -20419,10 +20189,18 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
     ? (file, args, opts) => metrics.observe(() => (deps.spawn ?? defaultPreflightSpawn)(file, args, opts))
     : deps.spawn;
   const boundary = <T>(run: () => T): T => metrics ? metrics.observe(run) : run();
-  const onPhase = deps.onPhase ?? reportPreflightPhase;
   // W1-T11105: each phase's verdict is appended as it returns, so a gate killed later still shows what finished.
   const stepLogPath = flagValue(rest, "--step-log");
   const stepLog = stepLogPath === undefined ? undefined : createPreflightStepLog(stepLogPath);
+  const reportPhase = deps.onPhase ?? reportPreflightPhase;
+  const onPhase: PreflightPhaseReporter = stepLog === undefined ? reportPhase : (event) => {
+    stepLog.running(event.phase, event.event === "started");
+    return reportPhase(event);
+  };
+  const slotLog = stepLog === undefined ? undefined : (line: string) => {
+    process.stderr.write(`${line}\n`);
+    stepLog.slotLine(line);
+  };
   const phase = <T>(name: string, run: () => T): T => {
     const startedMs = performance.now();
     const value = observeSynchronousPreflightPhase(name, () => boundary(run), onPhase);
@@ -20440,7 +20218,7 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
     stepLog.plan(planned.phases, planned.fastJobs, planned.lightSkipped);
   }
   const result = phase("default", () => core
-    ? runPreflight(root, { ...deps, range, spawn, onPhase })
+    ? runPreflight(root, { ...deps, range, spawn, onPhase, ...(slotLog ? { slotLog } : {}) })
     // Preserve the executor identity that selects the bounded subprocess, including with metrics.
     : runProjectPreflight(project, { ...deps, range, spawn: deps.spawn, onPhase, testSlot: deps.projectTestSlot }));
   // W1-T3737 — THE FAST TIER IS THE DEFAULT. MEASURED on origin/main: it runs twenty checks in
@@ -21988,31 +21766,16 @@ export interface ProofDebtCadenceInputDeps {
 }
 
 /**
- * W1-T2641: `MeasurementCadenceReportOpts.proofDebt`'s ONE production supplier — mirrors {@link defaultBoardReviewItems}'s reader/mapper split (the real
- * reads live here; the shapes they feed stay pure) so `buildMeasurementCadenceDaemonHooks`'s `run` holds only a call, never inlined I/O. Returns
- * `undefined` when the producer should be skipped this fire — never a partial or guessed input — so the caller can pass the result straight through to
- * `opts.proofDebt` unchanged. THE SAME POPULATION, THE SAME TWO PREDICATES `proofQueueAuditCommand`'s own default path binds (design (ii)):
- * `isOpenLintTask` intersected with `classifyFailingMergeEvidence`'s `.without` half over `defaultMergeEvidenceLog`'s dump, then
- * `resolveNameFilteredCandidates(repoRoot, …)` and `existsSync(join(repoRoot, …))` — `creditedIds`/`symbolFoundAt` stay unbound, exactly as that verb's
- * default path leaves them, so the cadence and a human running the verb by hand can never name different offenders on one checkout. FAILS OPEN, NEVER WIDE
- * (design (v) / W1-T130's polarity): an unreadable plan, unavailable merge evidence, or any other throw while building this input returns `undefined` — the
- * SAME direction `proofQueueAuditCommand` itself takes on a shallow checkout — rather than falling back to the unfiltered open population, which would name
- * debt a merge already retired. The single try/catch below is deliberate: it is what keeps a throw HERE from ever reaching `runMeasurementCadenceReport`
- * and aborting the cadence's other verbs (ruleEfficacy, verdictCalibration, autonomyRate, …) over a producer none of them depend on. `shardPathFor`
- * RELATIVISES `taskRecordPath`'s absolute answer against `repoRoot` before it leaves this function (design (iii)) — `EvidenceAnchor.path` is documented
- * repo-relative (lib/inbox.ts) and `taskRecordPath` is not, and every existing test supplies its own resolver so this mismatch is otherwise
- * unit-test-invisible. An id `taskRecordPath` cannot resolve stays `undefined`, never invented. LAZY BY CONSTRUCTION: this does no git/plan/filesystem read
- * until CALLED, and its one caller (`buildMeasurementCadenceDaemonHooks`'s `run`, below) only runs on a tick that already decided `fire: true` — so a tick
- * that does not fire never reaches this function at all (design (iv)).
+ * W1-T2641: Build the cadence's proof-debt input only when its rung fires. Use the same open,
+ * merge-evidence and name filters as `proofQueueAuditCommand` so both name the same work.
+ * Convert `taskRecordPath` to a repo-relative `EvidenceAnchor.path` and keep unresolved ids undefined.
+ * On unreadable inputs, skip proof debt while letting the rest of the cadence run. Falling back to
+ * every open task would include retired debt (W1-T130).
  */
 /**
- * Every MERGED pull request number, read from `origin/main`'s own subject lines (W1-T3524). NO API CALLS, DELIBERATELY. This repo squash-merges, so every
- * landed PR leaves exactly one commit on main whose subject ends `(#<n>)` — one local `git log` yields the whole set (4,161 on 2026-09-13) where asking
- * GitHub would be one request per distinct referent. That matters here: the follow-up registry names 43 distinct PRs, and a per-pass burst of 43 reads is
- * precisely the request RATE GitHub's secondary limit counts. VALIDATED AGAINST THE API on a 12-PR sample: the 11 the API reports merged are all present,
- * and the one it reports closed-unmerged is absent. A PR closed without merging never lands a commit, so the set cannot contain one by construction. FAILS
- * CLOSED: any git failure returns an EMPTY set, which retires nothing — never a throw, and never a set that could be mistaken for "measured and empty" by a
- * caller that retires on absence.
+ * W1-T3524: Extract merged PR numbers from squash-merge subjects on `origin/main` in one local read.
+ * Per-PR API calls could hit GitHub's secondary rate limit. A git failure returns an empty set so
+ * the caller retires nothing.
  */
 export function mergedPullRequestNumbers(repoRoot: string, baseRef = "origin/main"): ReadonlySet<number> {
   try {
@@ -25498,33 +25261,12 @@ export function readAvailableMemoryMib(path = "/proc/meminfo"): number {
 }
 
 /**
- * W1-T1038 — THE MEMORY FLOOR'S caller, mirroring {@link costGovernorGateFor}/{@link
- * queueGovernorGateFor} immediately above in SHAPE — but deliberately NOT in fail direction; see
- * `checkMemoryGovernor`'s own doc (sweep.ts) and `checkDispatchGovernors`'s own comment
- * (dispatch-governor.ts) for why. `checkMemoryGovernor` is a pure predicate that was built,
- * tested, and never invoked from any dispatch path until W1-T5347 wired this; this supplies the
- * live reading it consults, via {@link readAvailableMemoryMib} immediately above.
- *
- * THE OBSERVATION IS LEDGERED ON EVERY SUCCESSFUL READ (design (iv)) — unconditionally, never
- * gated on `result.deferred` — unlike {@link costGovernorGateFor}/{@link queueGovernorGateFor},
- * which ledger only a DEFERRAL. See {@link logMemoryObservation}'s own doc (sweep.ts) for why a
- * deferral-only row would sample exactly the population that never happens while the floor
- * ships disabled.
- *
- * A READ FAILURE IS RETRIED, LEDGERED, THEN RE-THROWN — never caught into a reading (W1-T5347).
- * Three outcomes, each visible to a different reader:
- *   - a READING (first try or a retry): ledgered as `dispatch_memory_observed`, compared to the floor;
- *   - NO READING after {@link MEMORY_READ_ATTEMPTS} tries: ledgered as `dispatch_memory_unreadable`
- *     (attempts, last error, floor) so an unknown is never mistaken for a reading of 0 or of
- *     plenty, then re-thrown UNCHANGED, so `checkDispatchGovernors` — the ONE place cost/queue and
- *     memory diverge — still decides the direction (fail OPEN: one held-back lane per probe hiccup
- *     would wedge dispatch, and the next consultation re-reads anyway, so nothing is held forever).
- * The bound keeps a dead `/proc/meminfo` from spinning; the retry keeps a single EIO from being the
- * whole answer.
- *
- * WIRED (W1-T5347) at both implement dispatch call sites — `drainCommand`'s `DrainDeps` and
- * `daemonCommand`'s `DaemonDeps` — next to `costGovernorGateFor`/`queueGovernorGateFor`, so the
- * drain, the daemon's tick-top check and its per-lane re-check all consult it.
+ * W1-T1038/W1-T5347: Read live available memory for the drain and daemon dispatch checks.
+ * Ledger every success as `dispatch_memory_observed`. Deferrals alone would hide the population
+ * while the floor is disabled. See {@link logMemoryObservation}.
+ * Bound retries with {@link MEMORY_READ_ATTEMPTS}. On exhaustion, ledger `dispatch_memory_unreadable`
+ * with the attempts, last error and floor, then rethrow unchanged. `checkDispatchGovernors` owns the
+ * fail-open policy, so one probe failure cannot wedge dispatch and the next check reads again.
  */
 export function memoryGovernorGateFor(
   ledgerPath: string,
@@ -26053,34 +25795,11 @@ async function drainCommand(
   const log = (step: string, extra: Record<string, unknown> = {}) =>
     appendLedger(ledgerPath, { run_id: runId, task_id: "DRAIN", step, lane: "drain", ...extra });
 
-  // BATCHED, NOT `ghGateway` — `drainCommand` was the LAST dispatch-path holdout, after #1529
-  // moved `runTask` and #1531 moved `retroCommand`. `daemonCommand` (below) has always built its
-  // factory exactly this way; this line is now byte-for-byte its twin, which is the point: the
-  // two commands share `refreshMerged`/`isOpenPr`/`openPrCount`/`isIndeterminate` verbatim, and a
-  // gateway that differed between them was drift hiding in the one line they did not share.
-  // THE DISAGREEMENT IS THE REASON, NOT THE COST. #1532 measured the SELECTOR asking `ghGateway`
-  // and getting "not merged" while `runTask` — batched since #1529 — asked about the SAME task in
-  // the same second and got "merged": a `task_already_merged` refusal that halted a `--max 6`
-  // drain at $0.00 with five live tasks behind it. Two gateways answering one question at two
-  // points of a single dispatch is the "never a second read path" rule this function's own
-  // comments repeat about `isOpenPr`, `openPrCount` and `isIndeterminate`.
-  // THE SWAP CANNOT WITHDRAW A CREDIT, which is what makes it safe to make under a running drain.
-  // Rung (c) of `deriveStatus` re-verifies EVERY `findMergedByTrailer` hit with
-  // `creditsByAnchoredTrailer` before crediting, so the search's fuzziness never credited
-  // anything on its own. The only behavioural difference is `--limit 1`: `ghGateway` asks GitHub
-  // for ONE candidate and, when that candidate fails the anchored re-verify, has no second — a
-  // FALSE NOT-MERGED. `buildBatchedGithub` applies the identical anchored regex across every
-  // merged PR in one fetch. So the change can only ADD merged credits, never remove one, and the
-  // dispatch consequence is strictly "fewer tasks offered", never "more".
-  // DEFAULTED ONCE PER INVOCATION, NOT PER PASS — R-24 (docs/audits/recon-2026-09-05.md). This
-  // factory is now invoked exactly once, at `projectionGithub` below, and every pass reads that
-  // one instance. It used to be invoked INSIDE `refreshMerged` so each pass got a FRESH instance,
-  // for one stated reason: `buildBatchedGithub` closes over mutable failure verdicts exactly as
-  // `ghGateway` closes over `failed`/`failureReason`, so a hoisted instance would let a single
-  // pass's outage mark every later pass of the same drain indeterminate. That reason was sound
-  // and is unchanged; what changed is that it no longer needs a whole instance to satisfy it.
-  // `GitHub.resetFailureFlags()` drops those verdicts (and only those) at the top of each pass,
-  // which is the same guarantee at none of the cost — a fresh instance ALSO starts with an empty `knownBoardPrs`, so every pass re-walked the closed half cold.
+  // Share the daemon's batched projection gateway. In #1532 the two gateways disagreed about an
+  // already-merged task, halting a drain. Anchored trailers still govern credit. The old search
+  // verified only its first hit, so it could miss credit (#1529, #1531).
+  // Keep one gateway per invocation for its closed-PR cache. Reset only its failure flags each pass
+  // so an outage cannot mark later passes indeterminate (R-24, docs/audits/recon-2026-09-05.md).
   const boardSnapshotFor = memoiseBoardSnapshotByRepo(config.root, log);
   const githubFactory = deps.githubFactory ?? createDaemonGatewayFactory(config.root, log, { snapshotFor: boardSnapshotFor });
 
@@ -33123,31 +32842,16 @@ export async function sweepPostFixReverification(
 }
 
 /**
- * W1-T320's PER-POLL rung for the tmp-dir backstop (design clause ii) — rides the daemon's poll cadence the same way `runWorktreeReapRung` (worker.ts)
- * does, so the 26,711-dir ENOSPC backstop (src/lib/tmp.ts's `sweepStaleTempDirs`) actually re-fires on a long-running healthy daemon instead of only once
- * at boot ('removed: 0, kept: 49979' on ten straight boots was the boot-only cadence's failure mode: a healthy daemon between boots never re-ran it at
- * all). `opts.maxAgeMs` is the caller's resolved policy value — the real command threads `policy.values.sweep.tmpMaxAgeMs`, off the SAME repoRoot-scoped
- * `policy` load pollIntervalMs/the headroom curve already use (see `buildSweepHook`'s `tmpMaxAgeMs` param), never a second, independent policy read here
- * (test/config-reader-seams.test.ts's structural check pins every unredirectable `loadPolicy`/`loadDefaultPolicy` call site by name — this rung
- * deliberately stays off that list by taking the value in, not reading it). Omitted ⇒ `sweepStaleTempDirs`'s own default (`DEFAULT_TEMP_SWEEP_MAX_AGE_MS`)
- * applies, same as before this task for any caller that predates it. Logs `daemon.tmp_sweep` with removed/kept COUNTS plus the oldest-kept age in ms
- * (design clause iii), so "kept 0 because nothing qualified" reads differently from "kept N and the oldest is already close to the ceiling" — the boot-only
- * line carried neither signal. Best-effort: `sweepStaleTempDirs` itself never throws, but this wrapper still degrades to a logged error rather than ever
- * escaping into the sweep composite around it.
+ * W1-T320: Sweep temp dirs every poll to keep long-lived daemons from hitting ENOSPC between restarts.
+ * Use the caller's resolved policy age or `sweepStaleTempDirs`'s default. Keep policy loading outside
+ * this rung (test/config-reader-seams.test.ts). Ledger removed/kept counts and the oldest kept age.
+ * Log a sweep failure without aborting the composite.
  */
 /**
- * THE PER-POLL RUNG FOR THE IN-FLIGHT LOCK SWEEP — the exact shape W1-T320 gave the tmp-dir backstop in {@link runTmpSweepRung} below, applied to the same
- * boot-only cadence bug in `sweepStaleInflightLocks` (lib/inflight-lock.ts). THE HOLE THIS CLOSES. That sweep is wired ONCE, in `daemonCommand`'s boot rung
- * list, and its own doc explains why a stale lock otherwise never clears: a lock is reclaimed by the NEXT acquire of that same task, so a task that is
- * never re-dispatched — circuit-broken, blocked, withdrawn — keeps a dead holder's lock until the daemon happens to restart. The observed case in that doc
- * (`W1-T1.lock`, pid 65304, dead two days) is exactly that population. Riding the daemon's poll cadence means a healthy long-lived daemon clears it without
- * needing a restart, which is the same failure mode W1-T320 recorded for tmp dirs ("a healthy daemon between boots never re-ran it at all"). IT MATTERS
- * MORE NOW THAN IT DID. `deriveStatus` reads these locks as its third liveness disjunct (see DeriveDeps.inflightHolder, lib/status.ts). A stale lock is
- * still refused there — the pid probe is what refuses it — but a lock left lying around is a standing invitation for a recycled pid to make a dead run read
- * as live, and `kern.maxproc` is 4000 on this host. Sweeping on the poll cadence shrinks that window from "until the next daemon restart" to one poll. Logs
- * `daemon.inflight_sweep` with reaped/kept COUNTS plus the reaped task ids (bounded), so "kept 0 because nothing was held" reads differently from "kept N
- * live holders". Best-effort: degrades to a logged error rather than escaping into the sweep composite around it, the same discipline as the reap and tmp
- * rungs it sits beside.
+ * Sweep stale in-flight locks every poll, following W1-T320's temp-dir rung. Boot or task reacquire
+ * alone can leave a retired task's dead lock in place (see `W1-T1.lock` in lib/inflight-lock.ts).
+ * A recycled pid could then pass `deriveStatus`'s holder probe. Ledger counts and a bounded list of
+ * reaped ids. Log failures and let the composite continue.
  */
 export function runInflightLockSweepRung(
   config: Config,
@@ -34966,29 +34670,15 @@ export const TRIAGE_WORKER_TOOLS = ["Read", "Write", "Edit", "Grep", "Glob", "We
 export const TRIAGE_CASH_TOOLS: readonly string[] = TRIAGE_WORKER_TOOLS.filter((tool) => tool !== "WebSearch");
 
 /**
- * Every path a worker touched in its worktree, measured against `origin/main` — INCLUDING files it CREATED. This is the input `decideTriage` and
- * `decidePlanArchitect` judge a PROPOSED verdict on, so a path missing here is a run that did the work and gets thrown away. SHARED BY BOTH FILING LANES
- * (impl-ER renamed it from `triageChangedFiles` for exactly that reason). The plan lane carried its own tracked-only `git diff` until then; a lane-specific
- * name on a lane-neutral helper is how this repo twice ended up with two implementations of one rule. WHY THE UNION, AND NOT `git diff` ALONE (impl-EO,
- * 2026-08-01). `git diff --name-only origin/main` reports TRACKED paths only; a brand-new file is untracked and is invisible to it. That was harmless while
- * a proposal EDITED the tracked `plan/tasks.yaml` monolith — and became a money-burning failure the moment PR #1060 redirected proposals into a NEW shard
- * at `plan/tasks.d/<id>-<kebab-slug>.yaml`. The worker complied, wrote the shard, and returned PROPOSED; `git diff` saw nothing; `decideTriage` correctly
- * refused the run as inconsistent ("PROPOSED but no plan files were changed", `changed_files: []`) and opened no PR. Two auto-triage fires on
- * `fb-alert-craigoley-remudero-code-scanning-61` failed this way at $1.0547 and $1.0916, and the entry stayed `status: new` — so it would be re-picked as
- * the oldest candidate forever, at ~$1 a fire. `ls-files --others --exclude-standard` is the untracked half, `--exclude-standard` so an ignored build
- * artifact never counts as a plan change. Deduped because the two halves are disjoint by definition and a future third source must not double-report.
- * Detection runs BEFORE the harness's bookkeeping commit, which is exactly why staging cannot be assumed.
+ * Report tracked and untracked changes before the bookkeeping commit. Triage and plan share
+ * this helper (impl-ER). After #1060, tracked-only detection lost new shards and a PROPOSED
+ * result was rejected with an empty diff (impl-EO, `fb-alert-craigoley-remudero-code-scanning-61`).
+ * Union the tracked diff with `ls-files --others --exclude-standard` so ignored artifacts stay out.
  */
 /**
- * The MERGE BASE of `origin/main` and this worktree's HEAD — the only base a "what did THIS branch change" question may use. WHY A BARE `origin/main` IS
- * WRONG HERE, and this is MEASURED rather than reasoned: `git diff origin/main` compares the CURRENT TIP to the working tree, so the moment `origin/main`
- * moves it reports every file the incoming commits touched as though this worktree had changed it. #1535 fixed the same defect in
- * `scopeGuardOutOfScopeFiles` by moving two-dot to three-dot; this is its third form, and it needs an explicit merge base rather than a dot because there
- * is no three-dot spelling that compares against the WORKING TREE — and the working tree is exactly what {@link worktreeChangedFiles} must see, since
- * detection runs before the bookkeeping commit. AND THE REF MOVES WITHOUT ANYONE MERGING BY HAND. A git worktree shares refs with its parent clone, so ANY
- * fetch anywhere in the checkout moves `origin/main` for every worktree at once — and `refreshOriginMain` (`src/lib/ci-parity.ts`) runs `git fetch origin
- * main` INSIDE the worker's own `preflight --ci-parity`, for the express purpose of refreshing the base. The fleet moves this ref on itself; a human
- * merging merely supplies the commits that fetch then picks up.
+ * Use the merge base with `origin/main` as the working-tree diff anchor (#1535).
+ * A fetch in any linked worktree can move the tip and make incoming edits look like local work.
+ * Three-dot syntax compares commits, so resolve the base explicitly for pre-commit changes.
  */
 function worktreeMergeBase(worktreePath: string): string {
   return hostWorktreeGit(worktreePath, ["merge-base", "origin/main", "HEAD"]).trim();
@@ -35012,34 +34702,17 @@ export function worktreeChangedFiles(worktreePath: string): string[] {
 }
 
 /**
- * `rmd triage <feedback-id>` — the Architect intake worker (MASTER-PLAN §7B, W1-T41). GROUND -> RESEARCH -> GRILL-OR-PROPOSE, run by a fresh higher-tier
- * Architect worker (lib/triage.ts's `triagePrompt`) over ONE `plan/feedback/<id>.yaml` entry, in its own worktree (same isolation shape as `rmd retro`).
- * The worker has no Bash — it only grounds/researches/edits plan files; this function OWNS every commit/push/PR/gate step deterministically (same "the
- * harness eats first" split `regenerateOrientation` established for the retro's docs write), so the LLM can never skip the Acceptance:/Remudero-Task:
- * contract or open a PR touching code.
- */
-/** Injectable seam (impl-BB) mirroring {@link runTask}'s own `opts` shape exactly — the
- *  same `spawn?: typeof spawnWorker` field, the same `config?: Config`, the same
- *  `?? real` defaulting inside, so this repo has ONE dependency-injection convention and
- *  not two. It exists because every line after the worker spawn in this function was
- *  unreachable from any offline test: with no seam, a test could not get past
- *  `spawnWorker` without paying for a real worker, so diff-coverage reported every added
- *  line here as uncovered whatever it contained. Passing nothing is the production
- *  contract and behaves exactly as before. */
-/**
- * `rmd triage <feedback-id>` — acquires the SHARED triage lock, then delegates. ★ WHY THE LOCK IS HERE AND NOT ONLY IN THE DAEMON (impl-DJ). The task id is
- * minted from a SNAPSHOT before the worker runs (lib/triage.ts), so two overlapping triage runs mint the SAME id. Since PR #1060 each writes its own
- * `plan/tasks.d/<id>-<slug>.yaml` — DIFFERENT filenames, so both merge CLEANLY and `loadPlan` then throws duplicate-task-id ON MAIN. Before #1060 that was
- * a loud EOF conflict; now it is a poisoned plan. The daemon loop being single-threaded only ever protected daemon-vs-daemon; nothing stopped a HAND-RUN
- * racing it, and the auto-triage rung makes that far likelier because the operator cannot see the daemon is about to fire. Both paths take the same lock,
- * so whichever is second REFUSES LOUDLY instead of racing.
+ * `rmd triage <feedback-id>` runs a fresh Architect on one feedback item (MASTER-PLAN §7B, W1-T41).
+ * The worker edits plan files without Bash. The harness owns commit, push, PR and contract checks.
  */
 /**
- * How many task ids `rmd triage` reserves before spawning, mirroring {@link PLAN_MAX_NEW_TASKS}'s shape but scoped to what ONE feedback item plausibly
- * produces rather than an open-ended brief: triage's own prompt has always told a worker filing "MORE than one new task" to continue upward from the minted
- * id, and the overwhelming majority of runs file exactly one. A declared CEILING, not a prediction — every unused id in the block is released in the same
- * `finally` as the used ones, so reserving above the common case costs nothing but a slightly wider (still bounded) remote scan.
+ * Inject spawn and config for offline coverage of the post-spawn path, following `runTask` (impl-BB).
  */
+/**
+ * Both manual and daemon triage take the same lock before reading the id snapshot (impl-DJ).
+ * Since #1060, two different shard paths can merge cleanly with one id and break `loadPlan`.
+ */
+/** Reserve a bounded id block for one feedback item. Release used and unused reservations in `finally`. */
 export const TRIAGE_MAX_NEW_TASKS = 3;
 
 export async function triageCommand(
@@ -37521,36 +37194,13 @@ export function projectionReadinessAccessors(projection: ReadonlyMap<string, Sta
 }
 
 /**
- * `rmd inbox [--dry-run]` — the ratification inbox's deterministic core, wired live
- * (MASTER-PLAN P25(i), W1-T110). The actual readiness predicate ({@link
- * classifyProposal}) is a PURE function, unit-tested exhaustively over fixtures
- * (test/inbox.test.ts) with the LLM stubbed out entirely — this command is the thin,
- * real-world GLUE around it, in the same "pure core / harness-owned I/O" split as
- * `rmd dep-review`/`rmd triage`/`rmd plan`:
- *
- *   1. Read the ACTIVE-proposal registry (`<config.root>/state/inbox-proposals.json`
- *      — state-side, never a repo path; population of this registry — e.g. from
- *      MASTER-PLAN.md's proposal list — is a separate, later concern). Zero
- *      proposals ⇒ print "no active proposals" and return immediately (no clone, no
- *      spend) — the common case on a fresh checkout.
- *   2. For every proposal {@link proposalsNeedingDraft} names (NOT deferred-by-trigger,
- *      cached draft missing or stale) — UNTHROTTLED, unlike the daemon's own rung below,
- *      because this is the operator's MANUAL FORCE (W1-T192: `rmd inbox` is demoted from
- *      the only trigger to a manual one, never removed as a trigger) — spawn ONE bounded
- *      Architect worker per proposal ({@link draftProposalBatch}) and cache the result.
- *      Skipped entirely under `--dry-run` (classify against whatever is already cached,
- *      spend nothing).
- *   3. Classify every proposal with REAL facts: dependency-merge state via
- *      `deriveStatus` (GitHub-derived, corrections-supreme — never the decorative
- *      yaml `status:` field), evidence-anchor truth via a real `git grep` against
- *      `origin/main` ({@link gitGrepAnchorTrue}), and lint-cleanliness via the SAME
- *      `rmd lint-plan` checks every other plan PR is gated by (inside
- *      classifyProposal itself).
- *   4. Print {@link renderInbox} and ledger-log one `inbox.classified` line per
- *      proposal (traceable via `rmd trace`).
- *
- * NOTE (W1-T192): the daemon's OWN per-poll draft rung ({@link buildInboxDraftHook}) is what
- * makes a draft exist without this command ever being invoked — see that function's doc.
+ * `rmd inbox [--dry-run]` wraps the deterministic {@link classifyProposal} logic with live reads
+ * (MASTER-PLAN P25(i), W1-T110, test/inbox.test.ts). Read active proposals from
+ * `<config.root>/state/inbox-proposals.json`. An empty registry returns before cloning or drafting.
+ * Manual invocation drafts each eligible stale or missing proposal with one bounded worker.
+ * `--dry-run` only uses cached drafts. The daemon has its own per-poll draft rung (W1-T192).
+ * Use `deriveStatus` for merge evidence, {@link gitGrepAnchorTrue} against `origin/main` for anchors,
+ * and the same lint checks as plan PRs. Render the inbox and ledger one `inbox.classified` row per proposal.
  */
 export function improvementNativeFilingReceipt(ledgerPath: string, proposalId: string, repository: string, clock: Clock = systemClock): ImprovementPlanReceipt | undefined {
   const rows = readLedgerLines(ledgerPath);
@@ -44466,61 +44116,16 @@ export function selfSyncRefusalSink(cmd: string | undefined, rest: string[], led
 }
 
 /**
- * W1-T1134: verbs exempt from `main()`'s CLI freshness gate because they only READ the
- * ledger/state/plan and print — they never decide-then-act on a stale plan, which is the
- * failure `checkCliFreshness` exists to prevent (see the `else` branch in {@link main}, and its
- * comment, for the verbs that keep the gate). A DECLARED LIST, named beside its reason at each
- * call site, deliberately not a heuristic over the verb string and not conditioned on
- * `--dry-run` (a flag can be absent and the verb still dispatch) — see design (ii) of the
- * W1-T1134 task record. The members are:
- *   - `doctor`    — read-only by construction; its own registry entry refuses `--fix` by name.
- *   - `status`    — its only write is the machine-owned `state/status.json` cache, never a
- *                   decision this gate protects (the one judgement call design (v) calls out).
- *   - `preflight` (W1-T2769) — a STRONGER case than the other two, not merely a weaker one.
- *                   `doctor`/`status` are exempt because auto-syncing first would be HARMLESS;
- *                   for `preflight` it would be ACTIVELY WRONG. Every preflight mode (`--fast`,
- *                   `--coverage`, `--ci-parity`) exists to test THIS checkout — typically a
- *                   feature branch, per CLAUDE.md's "run before your first push" — against CI's
- *                   own commands; auto-fast-forwarding origin/main underneath it first would
- *                   silently swap in code the operator never asked to test, defeating the verb's
- *                   entire purpose even when the fast-forward itself is safe. Its writes
- *                   (coverage/, lcov, temp scratch) are machine-owned build/test artifacts, same
- *                   footing as `status`'s cache. And the refusal arm was actively harmful too: on
- *                   ANY feature branch (off-main is always "diverged", never "behind" — see the
- *                   gate's own off-main clause below) the bare invocation refused outright
- *                   ("rmd has diverged from origin/main ... refusing to auto-sync"), so
- *                   `--ci-parity` — the gate CLAUDE.md's own first rule prescribes running before
- *                   a first push — could not run on a feature branch AT ALL without the operator
- *                   exporting `RMD_SELF_SYNC_DONE=1` (self-sync.ts's `SELF_SYNC_GUARD_ENV`). That
- *                   export is deliberately documented (self-sync.ts) as guarding "every call" a
- *                   shell makes for the session, which is correct for a re-exec child and wrong
- *                   for an interactive workaround: it crossed into `ci:test`'s own child suite and
- *                   poisoned every self-sync test the suite itself contains (MEASURED: 45 of 51
- *                   `ci:test` failures on an otherwise-green feature branch, traced to this exact
- *                   export). Exempting the verb removes the NEED for the export;
- *                   `defaultPreflightSpawn` (lib/commit-message.ts) removes the RISK of it
- *                   regardless, by never letting the guard reach a child it spawns. Both are
- *                   required — the exemption fixes the documented invocation; the spawn scrub
- *                   fixes what an operator's own shell might still carry for unrelated reasons.
- * `pr-owner` (W1-T3281): a READ of the local ledger answering "does a fix lane own this PR". It
- *                   is the same shape as `status` — a diagnostic that reports state and writes
- *                   nothing: no ledger line, no git operation, no PR. Refusing it on a diverged
- *                   checkout is self-defeating for the same reason it is for `doctor`: the moment
- *                   an operator most needs to ask who owns a PR is while standing on a branch the
- *                   gate would refuse, and the answer it returns cannot be affected by the
- *                   staleness the gate is guarding, because the ledger it reads is host-local and
- *                   not a checkout artifact at all.
- * `gh-broker` (W1-T11788): the per-account GitHub READ broker — `serve`, `status` and `stop` alike.
- *                   It never syncs, decides from the plan or writes the tree. OBSERVED 2026-11-08:
- *                   its serve unit restarted 15,000+ times, one `self_sync.refused` (dirty) row every
- *                   11 s, because the operator checkout was behind with three untracked plan/feedback
- *                   files, and every session's GitHub read fell back to the 180 s floor. Exempt runs
- *                   still ASSESS the tree, read-only, and ledger one `self_sync.exempt` row when the
- *                   gate would have refused — see {@link ledgerFreshnessExemption}.
- * `sweep`/`inbox` stay OUT even though their `--dry-run` forms are read-only: exempting the verb
- * name would also exempt their real (non-dry-run) dispatch. `run-task`/`drain`/`triage`/`fix`/
- * `approve`/`review`/`lint-plan`/`ledger-grep` are untouched and keep falling to the gate's `else`
- * branch. `gh` is not listed: its read dispatch runs earlier in {@link main}, before this gate.
+ * W1-T1134: Explicit verb exemptions from CLI freshness. The gate protects dispatch decisions from
+ * stale plans. A verb-level exemption also covers invocations without `--dry-run`.
+ * `doctor` refuses `--fix`. `status` only writes its cache. `pr-owner` reads host-local ledger state (W1-T3281).
+ * `preflight` must measure this checkout without a sync or a diverged-branch refusal (W1-T2769).
+ * Exporting `RMD_SELF_SYNC_DONE` as a workaround leaked into child self-sync tests, so
+ * `defaultPreflightSpawn` also scrubs this guard.
+ * `gh-broker` is tree-independent. Freshness refusals previously restarted its serve unit and
+ * forced readers onto the 180-second fallback (W1-T11788, 2026-11-08). Exempt runs still assess
+ * freshness and ledger one `self_sync.exempt` on would-be refusals ({@link ledgerFreshnessExemption}).
+ * `sweep` and `inbox` retain the gate because their normal invocations dispatch. `gh` runs earlier in {@link main}.
  */
 export const READ_ONLY_FRESHNESS_EXEMPT_VERBS: ReadonlySet<string> = new Set(["doctor", "status", "preflight", "pr-owner", "gh-broker"]);
 
