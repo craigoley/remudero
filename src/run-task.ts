@@ -663,7 +663,7 @@ import {
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, type OrphanSweepDeps } from "./lib/worker-containment.js";
 import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "./lib/tmp.js";
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
-import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
+import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
 import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
@@ -29179,6 +29179,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
       servePort: resolveServePort([], effectiveConfig.serve?.port),
       uid,
       ledgerPath: ledgerPathFor(effectiveConfig),
+      readDrainRows: () => readProgressWatchdogDrainRows(join(effectiveConfig.root, "state")),
       selectedRegistryObservation: effectiveConfig.selectedRegistryMode?.mode === "shadow" ? {
         settings: effectiveConfig.selectedRegistryMode, input: { envPath: selectedInstanceRegistryEnvPath() },
         record: (step, fields) => appendLedger(ledgerPathFor(effectiveConfig), { run_id: "DEPLOY", task_id: "DEPLOY", step, ...fields }),
@@ -42656,8 +42657,10 @@ export function progressWatchdogCommand(
     : undefined;
   if (rest.includes("--json")) {
     // W1-T14920: each rotation's drain rows are parsed once and remembered beside the ledger.
-    const text = readProgressWatchdogDrainRows(stateDir).map(row => JSON.stringify(row)).join("\n");
-    const drainWait = deriveDrainWait(readImplementDurationsMs(text), readDrainWaitLanes(stateDir, text, () => nowMs));
+    const drainRows = readProgressWatchdogDrainRows(stateDir);
+    const text = drainRows.map(row => JSON.stringify(row)).join("\n");
+    const drainWait = deriveDrainWait(readImplementDurationsMs(text), readDrainWaitLanes(stateDir, text, () => nowMs),
+      undefined, readFixRoundDurationsMs(drainRows));
     console.log(JSON.stringify({ stateDir, rowsRead: read.rows.length, ...verdict, bundle,
       drainWaitS: drainWait.waitS, drainWaitSource: drainWait.source }));
   }

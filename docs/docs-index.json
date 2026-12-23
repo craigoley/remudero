@@ -1202,6 +1202,12 @@
       "grepHint": "task-id-reservation.ts forensics"
     },
     {
+      "path": "docs/forensics/task-linter-hook-contract.md",
+      "title": "Compatibility-invariant hook contract",
+      "summary": "This report compares W1-T11746's design with the task-linter insertion points at",
+      "grepHint": "Compatibility-invariant hook contract"
+    },
+    {
       "path": "docs/forensics/task-linter.md",
       "title": "Forensics: src/lib/task-linter.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/task-linter.ts` used to",
@@ -1680,6 +1686,12 @@
       "title": "Merged projection phase seams",
       "summary": "The merged projection turns plan tasks, ledger rows, and PR evidence into a task-keyed status map used for dispatch eligibility.",
       "grepHint": "Merged projection phase seams"
+    },
+    {
+      "path": "docs/recon/merged-task-proof-correction-precedent.md",
+      "title": "Merged-task proof corrections: history and current rule",
+      "summary": "W1-T11669 and W1-T11687 do not establish a historical precedent for correcting an already-merged target task. The actual corrections landed before both target…",
+      "grepHint": "Merged-task proof corrections: history and current rule"
     },
     {
       "path": "docs/recon/open-prs-rest-saved-producer-delta.md",
