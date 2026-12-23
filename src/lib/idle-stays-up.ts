@@ -41,7 +41,7 @@ export interface IdleStaysUpCtx {
   issues?: IssueGateway;
 }
 
-function readStretch(path: string, row: (step: string, fields: Record<string, unknown>) => void): IdleStretch | undefined {
+function readStretch(path: string, log: (step: string, fields: Record<string, unknown>) => void): IdleStretch | undefined {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
@@ -54,13 +54,13 @@ function readStretch(path: string, row: (step: string, fields: Record<string, un
     return Number.isFinite(stretch.sinceMs) && Number.isFinite(stretch.lastMs) && stretch.reasons ? stretch : undefined;
   } catch (e) {
     // A damaged record starts a new stretch: the report comes later, never falsely.
-    row("daemon.idle_stays_up.record_damaged", { error: String((e as Error)?.message ?? e) });
+    log("daemon.idle_stays_up.record_damaged", { error: String((e as Error)?.message ?? e) });
     return undefined;
   }
 }
 
 export function idleStaysUpWatch(ctx: IdleStaysUpCtx): IdleStaysUpWatch {
-  const row = (step: string, fields: Record<string, unknown>): void =>
+  const log = (step: string, fields: Record<string, unknown>): void =>
     appendLedger(ctx.ledgerPath, { run_id: ctx.runId, task_id: "DAEMON", step, repo: ctx.repo, ...fields });
   const report = (stretch: IdleStretch): string | undefined => {
     const reasons = Object.entries(stretch.reasons).sort((a, b) => b[1] - a[1]);
@@ -81,23 +81,22 @@ export function idleStaysUpWatch(ctx: IdleStaysUpCtx): IdleStaysUpWatch {
       ],
       recommendation: "fix what holds it up",
     }, { issues: ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo), ledgerPath: ctx.ledgerPath, runId: ctx.runId });
-    row("daemon.idle_stays_up.reported", { since_ms: stretch.sinceMs, for_ms: stretch.lastMs - stretch.sinceMs, reasons: stretch.reasons,
+    log("daemon.idle_stays_up.reported", { since_ms: stretch.sinceMs, for_ms: stretch.lastMs - stretch.sinceMs, reasons: stretch.reasons,
       issue_url: issueUrl, delivered: issueUrl !== null });
     return issueUrl ?? undefined;
   };
   const close = (issueUrl: string): void => {
-    let failure: string | undefined;
     try {
       const issues = ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo);
       if (!issues.closeWithComment) throw new Error("issue gateway cannot close issues");
       issues.closeWithComment(issueUrl, "The daemon parked or started work, so this stretch is over. A new one opens its own issue.");
+      log("daemon.idle_stays_up.cleared", { issue_url: issueUrl, delivered: true });
     } catch (e) {
-      failure = String((e as Error)?.message ?? e);
+      log("daemon.idle_stays_up.cleared", { issue_url: issueUrl, delivered: false, failure: String((e as Error)?.message ?? e) });
     }
-    row("daemon.idle_stays_up.cleared", { issue_url: issueUrl, delivered: failure === undefined, ...(failure !== undefined ? { failure } : {}) });
   };
   const ended = (): void => {
-    const stretch = readStretch(ctx.path, row);
+    const stretch = readStretch(ctx.path, log);
     if (stretch === undefined) return;
     rmSync(ctx.path, { force: true });
     if (stretch.issueUrl !== undefined) close(stretch.issueUrl);
@@ -106,7 +105,7 @@ export function idleStaysUpWatch(ctx: IdleStaysUpCtx): IdleStaysUpWatch {
     ended,
     staysUp(reason) {
       const now = ctx.clock.now();
-      let stretch = readStretch(ctx.path, row);
+      let stretch = readStretch(ctx.path, log);
       if (stretch !== undefined && (now < stretch.lastMs || now - stretch.lastMs > IDLE_LOOK_GAP_MS)) {
         ended();
         stretch = undefined;
