@@ -79,16 +79,21 @@ test("W1-T18334 criterion 2: past its deadline a pass reads one more archive and
   assert.deepEqual(done.reads, []);
 });
 
-test("W1-T18334 criterion 3: the verdict is printed while archives are unread, and names them in place of a drain wait", (t) => {
+test("W1-T18334 criterion 3: the verdict is printed while archives are unread, and names them in place of a drain wait", async (t) => {
   const dir = fixture(t);
-  const preload = join(dir, "late.mjs");
-  writeFileSync(preload, "const real = process.uptime.bind(process); process.uptime = () => real() + Number(process.env.W1_T18334_LATE_S);\n");
+  // Loaded here and once: starting the CLI for each verdict outlasted the reviewer's limit on a loaded host.
+  const { progressWatchdogCommand } = await import("#test/helpers/run-task-test.js");
+  const uptime = process.uptime.bind(process);
   const verdict = (lateS: number): Record<string, unknown> => {
-    const result = spawnSync(process.execPath, ["--import", "tsx", "--import", preload, join(REPO_ROOT, "src", "run-task.ts"),
-      "progress-watchdog", "--json", "--state-root", dir], { cwd: REPO_ROOT, encoding: "utf8", timeout: 120_000,
-      env: { ...process.env, RMD_SELF_SYNC_DONE: "1", W1_T18334_LATE_S: String(lateS) } });
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    return JSON.parse(result.stdout.trim().split("\n").pop()!) as Record<string, unknown>;
+    const late = t.mock.method(process, "uptime", () => uptime() + lateS);
+    const print = t.mock.method(console, "log", () => {});
+    try {
+      assert.equal(progressWatchdogCommand(["--json", "--state-root", dir]), 0);
+      return JSON.parse(String(print.mock.calls.at(-1)!.arguments[0])) as Record<string, unknown>;
+    } finally {
+      print.mock.restore();
+      late.mock.restore();
+    }
   };
   const unfinished = verdict(DRAIN_READ_STOP_AFTER_MS / 1000);
   assert.equal(unfinished.drainWaitSource, "archives_unread");
