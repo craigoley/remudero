@@ -2495,6 +2495,10 @@ export function buildProofEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS.P
 /** The Linux runner a proof child starts under (W1-T6124). */
 export const PROOF_SANDBOX_BINARY = "bwrap";
 
+/** W1-T18428: `1` when the caller's result counts only for sandboxed proofs. A proof whose sandbox can't start is then
+ *  not run at all, instead of being run without one. GitHub's proof check sets it for the checks it starts. */
+export const PROOF_SANDBOX_REQUIRED_ENV = "RMD_PROOF_SANDBOX_REQUIRED";
+
 /** Host runtime roots bound read-only into a proof sandbox, the same set the open-weight check sandbox binds. */
 const PROOF_SANDBOX_RUNTIME_ROOTS = ["/usr", "/lib", "/lib64", "/bin", "/usr/local"] as const;
 
@@ -2888,6 +2892,12 @@ export function proofSandboxArgv(input: ProofSandboxArgvInput): string[] {
     }
     masks.push({ from: masked, path: join(git.common, "config") });
   }
+  // W1-T18428: a linked worktree's three git pointers stay as git wrote them; its index and HEAD stay writable.
+  if (git.worktree !== undefined && git.worktree !== git.common) {
+    for (const path of [join(cwd, ".git"), join(git.worktree, "commondir"), join(git.worktree, "gitdir")]) {
+      if (existsSync(path)) masks.push({ from: path, path });
+    }
+  }
   const key = env.GH_APP_PRIVATE_KEY_PATH ? realpathIfPresent(env.GH_APP_PRIVATE_KEY_PATH) : undefined;
   if (key !== undefined && binds.some((b) => isWithin(key, b.path))) masks.push({ from: "/dev/null", path: key });
   if (binds.some(b => !b.writable && isWithin(b.path, scratch)) || masks.some(m => isWithin(m.path, scratch))) {
@@ -2998,6 +3008,7 @@ function prepareProofChild(command: string, args: readonly string[], cwd: string
     const status = proofSandboxStatus();
     if (status.mode === "unavailable") throw new ProofSandboxUnavailableError(status.reason);
     if (status.mode !== "bwrap") {
+      if (process.env[PROOF_SANDBOX_REQUIRED_ENV] === "1") throw new ProofSandboxUnavailableError(status.reason);
       unsandboxedProofSpawns += 1;
       return { ...child, env, cleanup };
     }
