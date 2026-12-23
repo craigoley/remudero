@@ -54,9 +54,10 @@ test("falsifier: a marker line written via writeSyncLine to a real file is reada
     // not a race against however long the child happens to take to boot.
     let sawMarkerWhileAlive = false;
     let exitedBeforeMarkerSeen = false;
-    // NO TIME LIMIT of its own. The child loads all of run-task.ts before it writes the marker, and on a busy CI
-    // runner that took 9 to 10 s (2026-12-23: main passed at 10.4 s, a pull request failed twice at a limit of 10 s).
-    // The loop still ends: the child writes the marker, exits or is killed, and it exits by itself `holdMs` after the marker.
+    // The child loads all of run-task.ts before it writes the marker. On a busy CI runner that took 9 to 10 s
+    // (2026-12-23: main passed at 10.4 s, a pull request failed twice at a limit of 10 s), so how long it takes is no
+    // verdict on the marker. Only a child that hangs meets the limit below, and it fails with its own message.
+    const giveUpAt = Date.now() + 60_000;
     for (;;) {
       await new Promise((r) => setTimeout(r, 50));
       const stillAlive = child.exitCode === null && child.signalCode === null;
@@ -69,6 +70,10 @@ test("falsifier: a marker line written via writeSyncLine to a real file is reada
       if (!stillAlive) {
         exitedBeforeMarkerSeen = true;
         break;
+      }
+      if (Date.now() > giveUpAt) {
+        child.kill("SIGKILL");
+        assert.fail("the writing process hung: after 60 s it had neither written the marker line nor ended");
       }
     }
     assert.ok(
