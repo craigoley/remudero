@@ -116,3 +116,41 @@ test("W1-T12164 criterion 3: parser distinguishes comments from strings, regexes
   assert.notEqual(snapshot("function f() { return 1; }").astDigest,
     snapshot("function f() { return\n1; }").astDigest);
 });
+
+// Compares on the PR that adds these titles; inert once they reach the merge base, so later edits stay free.
+function beforeW1T18111(): string | undefined {
+  const sourcePath = "src/lib/review.ts";
+  const added = compressionPinBase(sourcePath, import.meta.url);
+  if (added !== undefined) return added;
+  const git = (args: string[]) => {
+    const result = spawnSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    assert.equal(result.status, 0, `git ${args[0]} failed: ${result.error ?? result.stderr}`);
+    return result.stdout;
+  };
+  const base = git(["merge-base", "origin/main", "HEAD"]).trim();
+  if (git(["show", `${base}:test/review/compress-src-lib-review-ts.test.ts`]).includes(
+    "W1-T18111: comment compression preserves executable code")) return undefined;
+  return git(["show", `${base}:${sourcePath}`]);
+}
+
+test("W1-T18111: comment compression preserves executable code", (t) => {
+  const before = beforeW1T18111();
+  if (before === undefined) return;
+  const previous = snapshot(before);
+  const actual = snapshot(readFileSync(join(REPO_ROOT, "src/lib/review.ts"), "utf8"));
+  t.diagnostic(`comments: ${previous.commentLines} -> ${actual.commentLines} lines`);
+  assert.equal(actual.astDigest, previous.astDigest, "syntax including automatic semicolon insertion is preserved");
+  assert.ok(actual.commentLines > 0 && actual.commentLines < previous.commentLines,
+    `comment lines decrease: ${actual.commentLines} >= ${previous.commentLines}`);
+  assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease; rewrapping alone is insufficient");
+});
+
+test("W1-T18111: the compressed file keeps its executable tokens", () => {
+  const before = beforeW1T18111();
+  if (before === undefined) return;
+  const previous = snapshot(before);
+  const actual = snapshot(readFileSync(join(REPO_ROOT, "src/lib/review.ts"), "utf8"));
+  assertSameTokens(actual.tokens, previous.tokens, "a changed statement must fail the shared comparator");
+  // The reduction keeps this from passing on an unchanged file.
+  assert.ok(actual.commentLines < previous.commentLines, "the token comparison accompanies a comment reduction");
+});
