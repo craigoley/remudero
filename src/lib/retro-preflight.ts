@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { acquireTestSlotAsync, lowPriorityCommand, startTestSlotHeartbeat, testSlotExecutionAllowed, TEST_FILE_PEAK_BYTES, testRunArgv, type TestSlotHeartbeatHandle, type TestSlotOptions } from "./test-slot.js";
+import { acquireTestSlotAsync, lowPriorityCommand, startTestSlotHeartbeat, testSlotExecutionAllowed, TEST_FILE_PEAK_BYTES, testRunArgv, type TestSlotHeartbeatHandle, type TestSlotLease, type TestSlotOptions } from "./test-slot.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { killProcessGroup } from "./worker-containment.js";
 import { fixedClock } from "./clock.js";
@@ -75,12 +75,18 @@ export const RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS = 60 * 60 * 1000;
  * in batches inside that one backstop. A suite that no longer fits is left to the required hosted CI, which runs them all.
  *
  * The recorded prices rank suites but say nothing of THIS host, where runs took 2.5 to 3.6 times their price. So the
- * first batch is a probe, priced at a sixteenth of the time: it still ends in time at sixteen times its price. Each
+ * first batch is a probe, priced at a quarter of the batch target below: it ends on target at four times its price. Each
  * later batch is priced by the speed the one before it measured, at two thirds of the time left. That reserve guards
  * a choice between suites; once everything still waiting fits the time left, it all runs, so a host with room skips none.
+ *
+ * W1-T18021 — A BATCH IS SHORT, SO A WAITING REVIEW GETS THE SLOT SOON. OBSERVED 2026-12-22: 12 of the 13 newest holds of
+ * the fleet's one test slot by this check lasted a full hour, and review proofs that need seconds waited behind it. So a
+ * batch aims to end within the time a review proof may itself run (`proofTimeoutMs`, three minutes), and after each one a
+ * waiting review gets the slot first. A suite longer than that still runs, in a batch of at most one suite for each worker.
  */
-const RETRO_PROBE_BATCH_SHARE = 1 / 16;
+const RETRO_PROBE_BATCH_SHARE = 1 / 4;
 const RETRO_BATCH_SHARE = 2 / 3;
+const RETRO_BATCH_TARGET_MS = 3 * 60 * 1000;
 
 interface PricedSuite { suite: string; priceMs: number }
 
@@ -114,6 +120,16 @@ function fittingBatch(waiting: readonly PricedSuite[], timeMs: number, workers: 
     used += cost;
   }
   return batch;
+}
+
+/** The next batch, empty when nothing still waiting fits `timeLeftMs`. */
+function nextBatch(waiting: readonly PricedSuite[], timeLeftMs: number, workers: number, slowdown: number): Set<string> {
+  const shareMs = timeLeftMs * RETRO_BATCH_SHARE;
+  const batch = fittingBatch(waiting, Math.min(shareMs, RETRO_BATCH_TARGET_MS), workers, slowdown);
+  if (batch.size > 0) return batch;
+  const long = waiting.filter(({ priceMs }) => priceMs * slowdown <= shareMs);
+  const fits = long.length > 0 ? long : finishMs(waiting, workers, slowdown) <= timeLeftMs ? waiting : [];
+  return new Set(fits.slice(0, workers).map(({ suite }) => suite));
 }
 
 /** How long `suites` take at `slowdown`: each in turn goes to the worker that is free first, as the test runner does. */
@@ -204,7 +220,10 @@ interface AttemptFailure {
 interface AttemptSlot {
   outcome: "acquired" | "wait_bound_exceeded" | "slot_unavailable";
   concurrency: number;
+  /** Every wait of the attempt, the ones after a yield included. */
   waitedMs: number;
+  /** W1-T18021: how often the check gave the slot back to a waiting review. */
+  yields: number;
   priority: string;
   note: string;
 }
@@ -711,15 +730,16 @@ async function runAttempt(
   // concurrency the slot grants. The ASYNC acquirer is deliberate: `acquireTestSlot` waits on a
   // synchronous Atomics.wait, which would freeze the event loop this awaited preflight shares with
   // the caller. Legacy-only fallback runs; private-required NOT_RUN must not launch a suite.
-  const slot = await acquireTestSlotAsync("retro-preflight:plan-reading-suites", {
-    perFileBytes: TEST_FILE_PEAK_BYTES,
-    ...testSlot,
-  });
+  let slot!: TestSlotLease;
+  let slotWaitedMs = 0;
+  let slotYields = 0;
   let result!: RetroPrepublishCommandResult;
   let slotRow!: AttemptSlot;
   const batches: NonNullable<AttemptResult["batches"]> = { count: 0, ran: 0, leftToCi: [], lastBatch: [] };
   let heartbeat: { stop(coveredWorkEnded: boolean): void } | undefined;
-  try {
+  const takeSlot = async (): Promise<void> => {
+    slot = await acquireTestSlotAsync("retro-preflight:plan-reading-suites", { perFileBytes: TEST_FILE_PEAK_BYTES, ...testSlot });
+    slotWaitedMs += slot.waitedMs;
     if (!testSlotExecutionAllowed(slot)) throw new Error(`retro preflight NOT_RUN (${slot.note})`);
     if (slot.heartbeat) {
       try {
@@ -731,6 +751,13 @@ async function runAttempt(
         onHeartbeatEvent?.({ step: "test_slot.heartbeat_start_failed", path: slot.heartbeat.path, error: String(error) });
       }
     }
+  };
+  /** Stop the cadence before releasing its owner. A second call does nothing: a released lease ignores it. */
+  const giveSlotBack = (): void => {
+    try { heartbeat?.stop(true); } finally { heartbeat = undefined; slot?.release(); }
+  };
+  try {
+    await takeSlot();
     const runBatch = async (suites: readonly string[], totalBackstopMs: number): Promise<RetroPrepublishCommandResult> => {
       const argv = testRunArgv(
         [
@@ -745,7 +772,7 @@ async function runAttempt(
         slot.concurrency,
       );
       const child = lowPriorityCommand(process.execPath, argv, testSlot?.binaryExists);
-      slotRow = { outcome: slot.outcome, concurrency: slot.concurrency, waitedMs: slot.waitedMs, priority: child.priority, note: slot.note };
+      slotRow = { outcome: slot.outcome, concurrency: slot.concurrency, waitedMs: slotWaitedMs, yields: slotYields, priority: child.priority, note: slot.note };
       const options = commandOptions(worktreePath);
       return run(child.file, child.args, { ...options, totalBackstopMs, env: { ...options.env, ...slot.childEnvironment },
         ...(signal ? { signal } : {}) });
@@ -757,9 +784,9 @@ async function runAttempt(
       result = await runBatch(enumeration.suites, RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS);
       batches.ran = enumeration.suites.length;
     } else {
-      const suitesStartedAt = now();
+      let suitesStartedAt = now();
       const timeLeftMs = (): number => RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS - (now() - suitesStartedAt);
-      let batch = fittingBatch(waiting, timeLeftMs() * RETRO_PROBE_BATCH_SHARE, slot.concurrency, 1);
+      let batch = fittingBatch(waiting, RETRO_BATCH_TARGET_MS * RETRO_PROBE_BATCH_SHARE, slot.concurrency, 1);
       // No suite is cheap enough for a probe: the first in order runs alone, so an attempt always checks something.
       if (batch.size === 0) batch.add(waiting[0]!.suite);
       do {
@@ -772,16 +799,23 @@ async function runAttempt(
         waiting = waiting.filter(({ suite }) => !batch.has(suite));
         if (result.status !== 0 || result.error || result.cleanupError) break;
         const slowdown = ((now() - batchStartedAt) * slot.concurrency) / pricedMs;
-        batch = fittingBatch(waiting, timeLeftMs() * RETRO_BATCH_SHARE, slot.concurrency, slowdown);
-        if (batch.size === 0 && finishMs(waiting, slot.concurrency, slowdown) <= timeLeftMs()) {
-          batch = new Set(waiting.map(({ suite }) => suite));
+        batch = nextBatch(waiting, timeLeftMs(), slot.concurrency, slowdown);
+        if (batch.size > 0 && slot.reviewWaits?.()) {
+          const gaveBackAt = now();
+          slotYields += 1;
+          giveSlotBack();
+          await takeSlot();
+          // The total backstop bounds the suites' own time, as it did when the only wait came before the first of them.
+          suitesStartedAt += now() - gaveBackAt;
+          // The new grant may allow fewer files at a time, so the batch is sized again for it.
+          batch = nextBatch(waiting, timeLeftMs(), slot.concurrency, slowdown);
         }
       } while (batch.size > 0);
       batches.leftToCi = waiting.map(({ suite }) => suite).sort();
     }
   } finally {
-    // Pass, fail, timeout and spawn error all leave through here. Stop the cadence before releasing its owner.
-    try { heartbeat?.stop(true); } finally { slot.release(); }
+    // Pass, fail, timeout and spawn error all leave through here.
+    giveSlotBack();
   }
   const stdout = normalizedOutput(result.stdout);
   const stderr = normalizedOutput(result.stderr);
@@ -871,6 +905,7 @@ function logAttempt(
     test_slot_outcome: result.slot?.outcome ?? null,
     test_slot_concurrency: result.slot?.concurrency ?? null,
     test_slot_waited_ms: result.slot?.waitedMs ?? null,
+    test_slot_yields: result.slot?.yields ?? null,
     test_slot_priority: result.slot?.priority ?? null,
     test_slot_note: result.slot?.note ?? null,
     suite_selection: result.selection?.mode ?? null,
