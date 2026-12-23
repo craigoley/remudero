@@ -873,7 +873,7 @@ async function startHostedBeside(worktreePath: string, hosted: NonNullable<Preop
     const asked = await (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath);
     const prePush = { asked, durationMs: clock.now() - from };
     if (asked.kind !== "pass" || asked.key === undefined) return { prePush, gate: unsent(`the pre-push checks did not pass: ${asked.kind === "skipped" ? asked.reason : asked.kind}`) };
-    return { prePush, gate: startHostedGate(run, asked.key.head, classifyHostedGate, clock) };
+    return { prePush, gate: startHostedGate(run, asked.key, classifyHostedGate, clock) };
   } catch (error) {
     // The host's gate runs whatever happened here, and the row says why nothing was sent.
     return { gate: unsent(`the hosted run could not be prepared: ${boundFailureLine(String((error as Error)?.message ?? error))}`) };
