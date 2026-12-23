@@ -7,9 +7,12 @@ import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import type { TaskFilesLandingResult, TaskFileInput } from "#src/lib/feedback-landing.js";
 import type { OpsCatalogSnapshot } from "#src/lib/ops-catalog-source.js";
+import { readScopeVoidedApprovals, SCOPE_VOIDED_APPROVALS_FILE } from "#src/lib/machine-filing-judge.js";
+import { operatorReleasePin } from "#src/lib/operator-release.js";
 import { mergePlanBlobs, parseTasksFromYaml } from "#src/lib/plan.js";
 import { addedFilesEntryPattern, requestOpsScopeAmendment, type ProofAmendmentWritePorts } from "#src/lib/proof-amendment.js";
 import { parseAcceptanceBlock, type ReviewVerdict } from "#src/lib/review.js";
+import { taskRulingPin } from "#src/lib/task-linter.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { hostWorktreeGitAsync } from "#src/lib/worktree-git.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, originWithClone, type GitRepo } from "#test/helpers/git-repo.js";
@@ -354,4 +357,30 @@ test("W1-T15229 criterion 5: public scope keeps its branch and identity, and a d
   assert.equal(absent.scopeRows().at(-1)?.reason, "shard-not-found");
   assert.deepEqual(absent.publicWrites, []);
   assert.deepEqual(absent.inputs, []);
+});
+
+test("a fix round's ops amendment records the operator approval it voids", async t => {
+  const machine = record("  author_class: machine\n  origin: \"flow-blocker:fixture\"\n");
+  const task = parseTasksFromYaml(machine, recordPath)[0]!;
+  const approved = `${machine}  risk_ruling:
+    verdict: operator
+    action: proceed
+    confidence: 1
+    reasons: ["released by the operator with rmd approve"]
+    judged_at: "2026-12-20T00:00:00.000Z"
+    pin: "${taskRulingPin(task)}"
+    operator_release_pin: "${operatorReleasePin(task)}"
+`;
+  const f = fixture(t, { opsText: approved });
+  await f.round();
+  const amended = parseTasksFromYaml(f.inputs[0]!.content, recordPath)[0]!;
+  assert.deepEqual([...readScopeVoidedApprovals(join(f.root, "state"))], [[taskId, {
+    voided_pin: operatorReleasePin(task), amended_pin: operatorReleasePin(amended), amendment_url: opsUrl }]]);
+
+  // The landed amendment stands when its approval cannot be recorded; the operator hold stays, and a row says so.
+  const damaged = fixture(t, { opsText: approved });
+  put(damaged.root, `state/${SCOPE_VOIDED_APPROVALS_FILE}`, "{");
+  await damaged.round();
+  assert.equal(damaged.scopeRows().find(row => row.outcome === "created")?.amendmentUrl, opsUrl);
+  assert.equal(damaged.rows.filter(row => row.step === "fix.voided_approval_unrecorded").length, 1);
 });

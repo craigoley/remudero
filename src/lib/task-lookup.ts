@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { preDispatchContractRevision } from "./dispatch-repair.js";
 import { isSafeTaskId } from "./fleet-control.js";
-import { defaultGitRunnerAsync, loadPlan, loadPlanAtRefAsync, loadPlanQuarantiningDuplicates, MOVED_FROM_VALUE, parseTasksFromYaml, PlanError, TASK_RISKS, TASK_STATUSES, TASK_TYPES, taskIntentDigest, type Plan, type Task } from "./plan.js";
+import { defaultGitRunnerAsync, loadPlan, loadPlanAtRefAsync, loadPlanQuarantiningDuplicates, MOVED_FROM_VALUE, parseTasksFromJson, PlanError, TASK_RISKS, TASK_STATUSES, TASK_TYPES, taskIntentDigest, type Plan, type Task } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogLastGood, type OpsCatalogReadOptions, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import type { PlanCriteriaAtHeadResult } from "./review.js";
@@ -86,7 +86,7 @@ function canonicalParseVerdict(serializedTasks: string, taskCount: number): bool
   snapshotParses++;
   let verdict: boolean;
   try {
-    verdict = parseTasksFromYaml(serializedTasks, "secondary catalog shadow snapshot").length === taskCount;
+    verdict = parseTasksFromJson(serializedTasks, "secondary catalog shadow snapshot").length === taskCount;
   } catch (error: unknown) {
     // The parser refuses this text whenever it sees it, so its refusal is the verdict.
     void error;

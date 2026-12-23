@@ -10,9 +10,6 @@ import { transformSync } from "esbuild";
 import { compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-// Measured at 6482258c5d1cc2395dfafcbb71e1b50d86b5d626 before compression.
-const BEFORE = { comments: 335 };
-
 function executableDigest(source: string): string {
   const scanner = createScanner(true, undefined, source);
   const tokens: Array<[number, string]> = [];
@@ -58,7 +55,7 @@ test("W1-T11081: comment compression preserves executable code", () => {
     // Only on the PR that adds this pin: later feature edits to the module stay free (#16082).
     assert.equal(executableDigest(source), executableDigest(before), "all executable token kinds and spellings survive");
     assert.equal(emittedDigest(source), emittedDigest(before), "emitted JavaScript and ASI behavior survive");
+    const comments = (text: string) => text.split("\n").filter(line => /^(?:\/\/|\/\*|\*)/.test(line.trim())).length;
+    assert.ok(comments(source) < comments(before), "comment lines decrease from the PR base");
   }
-  const comments = source.split("\n").filter(line => /^(?:\/\/|\/\*|\*)/.test(line.trim())).length;
-  assert.ok(comments < BEFORE.comments, `comments must decrease from ${BEFORE.comments}, found ${comments}`);
 });

@@ -11,6 +11,8 @@
  *
  * ADMISSION is the shadow provider's measured headroom alone ({@link providerEligibility}, the live auction's own test):
  * no count, share or percent bound. A pair without headroom is skipped, and its row names the short resource.
+ * W1-T17811: a pair also gives way while another green pull request waits for its review ({@link comparisonReviewHold}),
+ * and never starts on a pull request that is no longer open.
  *
  * This module never changes which verdict gates a merge: the shadow publishes nothing, and nothing here reads a pair
  * back into a live decision (W1-T15449 will read the scores).
@@ -22,7 +24,9 @@ import { isWorkerProviderId, type Config } from "./config.js";
 import { WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config-schema.js";
 import { appendLedger } from "./ledger.js";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, type LedgerRotationMemo } from "./ledger-union.js";
+import { ghJsonAsync } from "./github-transport.js";
 import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
+import { comparisonReviewHold } from "./review-precedence.js";
 import {
   CALIBRATION_HEAD_FLAG, calibrationCaseResult, readCalibrationAttemptRows, REVIEWER_MODEL_PIN_FLAG, reviewedByModel, scoreCalibrationModel,
   type CalibrationModel, type CalibrationModelScore, type CalibrationOutcomeInput, type CalibrationRun,
@@ -119,7 +123,8 @@ export function latestModelOf(provider: WorkerProviderId, rows: readonly Row[]):
 /** Whether a shadow of a live review starts: admitted on the shadow provider's measured headroom, or skipped with why. */
 export type ShadowPairAdmission =
   | { admitted: true; provider: WorkerProviderId; model: string; headroomPercent: number | null }
-  | { admitted: false; provider?: WorkerProviderId; short: "no-paired-provider" | "no-shadow-model" | "capacity-unread" | "headroom" | "no-pr-number";
+  | { admitted: false; provider?: WorkerProviderId; short: "no-paired-provider" | "no-shadow-model" | "capacity-unread" | "headroom" | "no-pr-number" |
+    "reviews-waiting" | "pull-request-not-open";
     reason: string; headroomPercent: number | null };
 
 /**
@@ -413,6 +418,8 @@ export interface ShadowPairPorts {
   clock: Clock;
   /** The shadow's review attempt id for a pull request number: `review-PR<n>-<uuid>`, the only shape `rmd review` accepts. */
   attemptId?: (prNumber: number) => string;
+  /** W1-T17811: GitHub's state of the pull request now (`open` or `closed`); a throw or undefined is unread, and starts none. */
+  prState: (prNumber: number) => Promise<string | undefined>;
 }
 
 export type ShadowPairResult = "paired" | "skipped" | "no-live-review" | "already-paired" | "in-flight";
@@ -448,6 +455,12 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
     .sort((a, b) => a.ts.localeCompare(b.ts)).at(-1);
   if (live === undefined) return "no-live-review";
   const provider = shadowProviderOf(live.provider);
+  const skip = (short: Extract<ShadowPairAdmission, { admitted: false }>["short"], reason: string): "skipped" => {
+    ports.log(skippedPairRow(live, { admitted: false, provider, short, reason, headroomPercent: null }, ports.clock.iso()));
+    return "skipped";
+  };
+  const held = comparisonReviewHold(prNumberOf(live.prUrl), ports.clock.now());
+  if (held !== undefined) return skip("reviews-waiting", held);
   const model = provider === undefined ? undefined : latestModelOf(provider, rows);
   let capacity: ProviderCapacity | undefined;
   try {
@@ -467,6 +480,14 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
       reason: `the pull request URL ${live.prUrl} names no number`, headroomPercent: admission.headroomPercent }, ports.clock.iso()));
     return "skipped";
   }
+  let state: string;
+  try {
+    state = await ports.prState(prNumber) ?? "unread";
+  } catch (error) {
+    // Unread is not open: the skipped row carries why, and no reviewer is spent on a pull request that may be gone.
+    state = `unread (${String((error as Error)?.message ?? error)})`;
+  }
+  if (state !== "open") return skip("pull-request-not-open", `the pull request's state is ${state}, not open`);
   const attemptId = (ports.attemptId ?? shadowAttemptIdFor)(prNumber);
   const startedAt = ports.clock.iso();
   let outcome: ShadowReviewOutcome;
@@ -549,7 +570,8 @@ const prNumberOf = (url: string): number | undefined => {
  * (the auction's own readers), the routing policy's reserve, and the lane's own review command run in shadow mode
  * with the model pinned and every other provider excluded. The shadow publishes nothing (W1-T10269).
  */
-export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; repo: string; runId: string; reviewCommand: ShadowReviewCommand }): ShadowPairPorts {
+export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; owner: string; repo: string; runId: string; reviewCommand: ShadowReviewCommand;
+  readPull?: (args: string[]) => Promise<unknown> }): ShadowPairPorts {
   const stateDir = dirname(w.ledgerPath);
   const reservePercent = resolveProviderRoutingPolicy(w.config.root, w.config).reservePercent;
   return {
@@ -557,6 +579,10 @@ export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; rep
     capacity: (provider) => provider === "codex" ? readCodexCapacity(w.config, { reservePercent })
       : provider === "claude" ? readClaudeProviderCapacity(w.config) : Promise.resolve(undefined),
     reservePercent,
+    prState: async (prNumber) => {
+      const pull = await (w.readPull ?? ((args) => ghJsonAsync(args)))(["api", `repos/${w.owner}/${w.repo}/pulls/${prNumber}`]) as { state?: unknown } | undefined;
+      return typeof pull?.state === "string" ? pull.state : undefined;
+    },
     runShadow: async (live, model, attemptId) => {
       const prNumber = prNumberOf(live.prUrl);
       if (prNumber === undefined) return { verdict: null, criteria: null, costUsd: null, reason: `the pull request URL ${live.prUrl} names no number` };

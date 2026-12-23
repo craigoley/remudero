@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { fixedClock } from "#src/lib/clock.js";
 import { machineShardHeaderLines } from "#src/lib/machine-filing.js";
 import {
   runMachineFilingJudge, type MachineJudgePorts, type MechanicalPort,
@@ -382,4 +383,15 @@ test("W1-T10371: unreadable evidence applies no rule and leaves the record on th
   assert.deepEqual(report.retired, ["W1-T9311"]);
   assert.match(String(f.logs.find((l) => l.step === "machine_judge.mechanical_unavailable")?.extra?.reason), /step rows unreadable/);
   assert.equal(f.task("W1-T9312").status, "queued");
+});
+
+test("the judge's production port carries what a CI-friction cause and one fix cost", (t: TestContext) => {
+  const stateDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}ci-friction-cost-`));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  writeFileSync(join(stateDir, "ledger.ndjson"), "");
+  const now = Date.parse("2026-12-21T12:00:00Z");
+  const scorecard = { step: "ci-friction.scorecard", ts: "2026-12-21T11:00:00.000Z", cost_floor: { minutes: 60, remedies: 5, causes: { "check:ci-log:slow": 5.5 } } };
+  const port = productionMechanicalPort({ repoRoot: stateDir, stateDir, clock: fixedClock(now), ciFrictionRecords: () => [scorecard as never] });
+  const task = { id: "W1-T9", origin: "ci-friction:check:ci-log:slow" } as never;
+  assert.deepEqual(port.read([task]).symptom(task)?.cost, { minutes: 5.5, floor: 60, remedies: 5, at: "2026-12-21T11:00:00.000Z" });
 });

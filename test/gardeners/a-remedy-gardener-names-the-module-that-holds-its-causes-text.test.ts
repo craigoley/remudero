@@ -13,7 +13,7 @@ const NOW = Date.UTC(2026, 11, 12, 12);
 const at = (hours: number) => new Date(NOW + hours * 3_600_000).toISOString();
 const MAP = "scripts/record-rule-suite-reads.mjs";
 const STRIKE = "stood-down:rung.strike:branch moved by a non-rung push";
-const SCOPE = "commit-refused:non-test paths need scope (shard-not-found: <task>)";
+const SCOPE = "commit-refused:non-test paths need scope (shard-not-found)";
 
 // The fix.stood_down and fix.commit_refused rows `rmd fix` writes, with the reasons src/cli/commands/fix.ts builds.
 const STRIKE_ROW: LedgerRecord = {

@@ -300,7 +300,7 @@ test("runDaemon: a THROWING sweepFeedbackLanding does not kill the loop — it l
     checkStop: () => (sweepCalls >= 2 ? (requestStop(root, "two failed feedback-landing sweeps seen"), stopDetail(root)) : undefined),
     sleep: async () => {},
     log: (step, extra) => lines.push({ step, extra }),
-  });
+  }, { pollIntervalMs: 1 }); // W1-T17994: landings keep one poll interval between them
 
   assert.ok(sweepCalls >= 2, `the loop kept iterating THROUGH the failures (saw ${sweepCalls} sweeps)`);
   assert.notEqual(s.stopReason, "error", "a failing feedback-landing sweep must never be a daemon error");

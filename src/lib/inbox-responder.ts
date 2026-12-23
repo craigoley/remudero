@@ -9,7 +9,7 @@ import { writeAtomic } from "./fs-race-safe.js";
 import { acquireInflightLock, InflightLockError } from "./inflight-lock.js";
 import { proposalVerdictsWithReceipts, readVerdictReceipts } from "./inbox-verdict-receipts.js";
 import { deriveTaskReferent, parseProposalRegistry, recordRowThreadEvents, THREAD_EVENT_STEPS, type Proposal } from "./inbox.js";
-import { readLedgerUnionRecords } from "./ledger-union.js";
+import { ledgerLineDigests, readLedgerUnionRecords } from "./ledger-union.js";
 import { inboxKind, inboxOwner, isAgeOnlyInboxInformation } from "./inbox-owner.js";
 import type { InboxClassification } from "./inbox.js";
 import type { VerifyHumanRuling } from "./verify-human-judge.js";
@@ -68,6 +68,8 @@ export interface InboxThreadItem {
   summary: string;
   plain: PlainInboxMessage;
   state: "ready" | "drafting" | "notReady" | "declined" | "retired";
+  /** W1-T18005: the operator approved it and the fleet is still filing it, so it waits on the fleet, not on them. */
+  filingApproval?: boolean;
 }
 
 export interface ThreadMessageView {
@@ -298,7 +300,7 @@ function detailFor(item: InboxThreadItem, stored: ThreadMessage[], marks: ReadMa
     proposalId: item.proposalId,
     headline: item.plain.headline,
     snippet: last.text.split(/(?<=[.!?])\s/)[0]!.slice(0, 160),
-    waitingOn: linkedPending || last.from === "operator" ? "daemon" : "operator",
+    waitingOn: linkedPending || item.filingApproval || last.from === "operator" ? "daemon" : "operator",
     attention: linkedPending && !item.requiresReview && item.state !== "retired" ? "awaiting_daemon" : attentionFor(item, last),
     lastActivity: last.ts,
     messageCount: messages.length,
@@ -316,7 +318,7 @@ function attentionFor(item: InboxThreadItem, last: ThreadMessageView): ThreadSum
   if (item.requiresReview) return "decision";
   // A recorded decline is the end of the item's story, not a reply the daemon owes an answer to.
   if (item.state === "declined" && last.extra?.event) return "history";
-  if (last.from === "operator") return "awaiting_daemon";
+  if (last.from === "operator" || item.filingApproval) return "awaiting_daemon";
   if (last.extra?.question === true) return "reply";
   if (item.informational) return "history";
   if (item.state === "declined") return "history";
@@ -806,7 +808,9 @@ export function createThreadEventSync(opts: {
     backfill: async () => {
       booted = true;
       offset = liveSize();
-      const rows = await readLedgerUnionRecords(stateDir, { step: [...THREAD_EVENT_STEPS] });
+      const rows = await readLedgerUnionRecords(stateDir, { step: [...THREAD_EVENT_STEPS],
+        // W1-T18008: each archive's rows are kept beside the ledger, so a boot unpacks only an archive it has not seen.
+        rotationLines: ledgerLineDigests(stateDir, { holder: "inbox-thread-events", version: "1", steps: THREAD_EVENT_STEPS }) });
       rows.sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
       return mirror(rows);
     },

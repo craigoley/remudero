@@ -73,6 +73,37 @@ test("PR-pins: no compression pin deepEquals two whole executableTokens( arrays;
   assert.ok(!deepEqualsWholeTokenArrays(pin("assert.deepEqual(executableTokens(control), executableTokens(`/* explanation */ ${control}`));")));
 });
 
+// Operator policy 2026-10-24 (docs/comment-standard.md): comment volume never blocks a pull request. A pin proves that ONE
+// edit removed comments. A fixed limit from before that edit, asserted on every later pull request, is a standing ceiling:
+// src/lib/worker-provider.ts was 179 bytes under its own on 2026-12-22, after 10 pull requests had failed on it.
+const FIXED_COMMENT_LIMIT = /(?:\bcomments|[cC]omment(?:Lines|Bytes)|\bcommentLines\([^()]*\))\s*<=?\s*(?:\d|BEFORE)/g;
+
+/** The fixed comment limits a pin asserts outside the branch only the pull request adding the pin takes. */
+function standingCommentLimits(text: string): string[] {
+  return [...text.matchAll(FIXED_COMMENT_LIMIT)].filter(({ index }) => {
+    const sinceFunctionStart = text.slice(text.lastIndexOf("\n}", index) + 1, index);
+    return !/if \(before === undefined\) return;/.test(sinceFunctionStart);
+  }).map(([limit]) => limit);
+}
+
+test("W1-T11436: every compression pin compares comment volume only on the pull request that adds it", () => {
+  const pins = compressionPins(join(REPO_ROOT, "test"));
+  assert.ok(pins.includes("test/worker/spawn/compress-src-lib-worker-provider-ts.test.ts"), "positive control: the pin that paged is read");
+  const standing = pins.flatMap((pin) => standingCommentLimits(readFileSync(join(REPO_ROOT, pin), "utf8")).map((limit) => `${pin}: ${limit}`));
+  assert.deepEqual(standing, [], "comment volume never blocks a later pull request; compare with the PR base inside the compressionPinBase branch");
+
+  // The detector's own controls: each form a pin used is caught, and a base-relative or guarded comparison passes.
+  for (const limit of ["actual.commentBytes < 104858", "actual.commentLines > 0 && actual.commentLines < 385", "comments < BEFORE_COMMENT_LINES",
+    "comments < BEFORE.comments", "commentLines(source) < 645"]) {
+    assert.equal(standingCommentLimits(`test("pin", () => {\n  assert.ok(${limit});\n});\n`).length, 1, limit);
+  }
+  assert.deepEqual(standingCommentLimits("  assert.ok(actual.commentLines < base.commentLines);\n  assert.ok(comments < commentLines(before));"), []);
+  const guarded = "  if (before === undefined) return;\n  assert.ok(comments < BEFORE_COMMENTS);";
+  assert.deepEqual(standingCommentLimits(guarded), []);
+  assert.equal(standingCommentLimits(`function a() {\n${guarded}\n}\nfunction b() {\n  assert.ok(comments < BEFORE_COMMENTS);\n}`).length, 1,
+    "a guard in one function does not cover the next");
+});
+
 test("PR-pins: the compression shard the gardener mints names compressionPinBase", () => {
   const rendered = renderCommentCompressionShard({ file: "src/subject.ts", comments: 900 }, "W1-T999903");
   assert.equal(rendered.refused, undefined);

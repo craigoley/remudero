@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { crc32 } from "node:zlib";
+import { filedTaskIdAsync, hostFiledIdSourcesAsync } from "#src/lib/filed-task-ids.js";
 import { withDaemonGhTransportFloor } from "#src/lib/github-transport.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { FOLD_DEBT_INGESTED_STEP, FOLD_DEBT_MAIN_ARTIFACT } from "#src/lib/fold-debt-pull.js";
@@ -282,8 +283,10 @@ test("W1-T13183 criterion 3: on the daemon loop host, none of these callers reac
     const block = await onLoop(() => reserveTaskIdBlockRemoteAsync(500, 3, reserver));
     assert.equal(block.ids.length, 3);
     const held = heldFromBlock(block, reserver);
+    const run = (args: string[]) => hostWorktreeGitAnswerAsync(f.work.dir, args);
     await onLoop(() => releaseUnfiledReservationsAsync(held, undefined, {
-      run: (args) => hostWorktreeGitAnswerAsync(f.work.dir, args), lane: "triage", reason: "W1-T13183 guard", log: () => {},
+      run, lane: "triage", reason: "W1-T13183 guard", log: () => {},
+      filed: (id) => filedTaskIdAsync(id, hostFiledIdSourcesAsync({ stateDir: () => undefined, publicRun: run })),
     }));
     assert.ok(reservedOn(f.origin).length <= 1, "the release gave back every id this run won (a stale holder it could not take may stay)");
   } finally {

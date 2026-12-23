@@ -52,6 +52,8 @@ async function refreshEarly(t: TestContext, at: number, ledger: Row[] = []) {
   } as unknown as arm.ArmDeps<true>;
   const ruling = await withLiveWritesAllowed(() => arm.refreshHeadBeforeReview({ prUrl: EARLY, taskId: "PR-22801", headSha: EARLY_HEAD,
     ledgerPath, headRefName: "run-W1-T17030-early", heldBecause: async () => undefined,
+    // W1-T17798: only a corrected task record still refreshes a head before its review.
+    recordCorrection: async () => ({ state: "due", files: [OWN] }),
     log: (step, extra) => { written.push({ ts: iso(at), step, ...extra }); } }, () => deps));
   return { ruling, written, updates };
 }

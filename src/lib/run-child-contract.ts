@@ -113,6 +113,21 @@ export interface RunChildFailure {
   syscall?: string;
   path?: string;
   spawnArg?: string;
+  /** W1-T18038: the run wrote its own `failed` verdict before it threw ({@link markRunEnded}). An older child never says so. */
+  runEnded?: true;
+}
+
+/**
+ * W1-T18038: a run that throws has still ENDED once its own `failed` verdict row is written. The run marks the error it
+ * rethrows, so a scheduler can tell "this run failed" from a defect of its own and end one lane instead of every lane.
+ * A run whose registry read timed out ended before it could write that row, and is marked too.
+ */
+export function markRunEnded(error: unknown): void {
+  if (error instanceof Error) (error as Error & { runEnded?: true }).runEnded = true;
+}
+
+export function runEndedBy(error: unknown): error is Error {
+  return error instanceof Error && (error as Error & { runEnded?: unknown }).runEnded === true;
 }
 
 /** BACKSTOP (W1-T11136): the bound on the one spawn argument a failure carries; it names the call, it is not the argv. */
@@ -266,6 +281,7 @@ function parseFailure(v: unknown): RunChildFailure | undefined {
     const value = str(v[key]);
     if (value !== undefined) failure[key] = value;
   }
+  if (v.runEnded === true) failure.runEnded = true;
   if (v.operation === "api" || v.operation === "command") failure.operation = v.operation;
   return failure;
 }
@@ -480,6 +496,7 @@ export function toRunChildFailure(error: unknown): RunChildFailure {
   if (f.code !== undefined) failure.code = f.code;
   if (typeof tagged.refusalClass === "string") failure.refusalClass = tagged.refusalClass;
   if (error instanceof GhJsonUnreadableResponseError) failure.operation = error.operation;
+  if (runEndedBy(error)) failure.runEnded = true;
   const spawn = tagged as { syscall?: unknown; path?: unknown; spawnargs?: unknown };
   if (typeof spawn.syscall === "string") failure.syscall = bounded(spawn.syscall);
   if (typeof spawn.path === "string") failure.path = bounded(spawn.path);
@@ -528,6 +545,7 @@ function withFields(error: Error, failure: RunChildFailure): Error {
   if (failure.name !== undefined) error.name = failure.name;
   if (failure.class === "aborted") error.name = "AbortError";
   const extra = error as Error & { stderr?: string; code?: string; refusalClass?: string; reasonClass?: string };
+  if (failure.runEnded) markRunEnded(error);
   if (failure.stderr !== undefined) extra.stderr = failure.stderr;
   if (failure.code !== undefined) extra.code = failure.code;
   if (failure.refusalClass !== undefined) extra.refusalClass = failure.refusalClass;
