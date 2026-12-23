@@ -156,7 +156,7 @@ test("idle_starved: an unreadable PR board remains on the normal poll path", asy
   assert.ok(clock.calls.length > 0, "unknown is not an empty board");
 });
 
-test("idle_starved: an uncredited auto task cannot be hidden by a dispatch hold", async () => {
+test("idle_starved: a task whose pull request may still be open keeps the daemon up", async () => {
   const clock = fakeClock();
   let stopReads = 0;
   const s = await runDaemon(fixturePlan(), {
@@ -164,7 +164,7 @@ test("idle_starved: an uncredited auto task cannot be hidden by a dispatch hold"
     refreshMerged: () => NONE_MERGED,
     runOne: async () => { throw new Error("unexpected dispatch"); },
     isCreditIndeterminate: () => false,
-    isCircuitTripped: () => true,
+    isOpenPr: () => 7,
     readLedgerLines: () => [],
     confirmedOpenPrCount: () => 0,
     idleStarvedSupervised: true,
@@ -326,7 +326,7 @@ test("W1-T17909: another repository's queued task does not keep an idle daemon a
   for (const [repo, reason] of [["remudero", "idle_starved"], ["remudero-site", "stopped"]] as const) {
     const plan = fixturePlan();
     plan.byId.get("A")!.repo = repo;
-    const f = idleProduct({ refreshMerged: () => mergedSetOf("B", "C", "D"), isCircuitTripped: () => true });
+    const f = idleProduct({ refreshMerged: () => mergedSetOf("B", "C", "D"), isOpenPr: () => 7 });
     assert.equal((await runDaemon(plan, { ...f.deps, ...hostIndependentDaemonDeps() })).stopReason, reason, repo);
   }
 });

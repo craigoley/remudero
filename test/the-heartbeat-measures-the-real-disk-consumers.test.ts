@@ -243,6 +243,23 @@ test("live bind sources, coverage scratch and the persistent disk are measured",
   assert.equal(beat.consumer_rmd_device, "/dev/data");
 });
 
+test("W1-T17933: the data disk's own large folders are measured one by one", (t) => {
+  const disk = makeTempDir("heartbeat-data-disk");
+  t.after(() => rmSync(disk, { recursive: true, force: true }));
+  for (const path of ["state2/child-entries", "site-state/child-entries", "agent-codex", "state2/state-backups", "state2/state/engines/worktrees", "state2/state/cache"])
+    mkdirSync(join(disk, path), { recursive: true });
+  const beat = measure({ RMD_HEARTBEAT_DATA_DISK: disk });
+  // The fixture's du answers 10 for every path it does not name, so a sum shows how many folders were read.
+  assert.equal(beat.consumer_compiled_builds_kb, "20", "one store per instance, summed");
+  for (const name of ["codex_home", "state_backups", "review_trees", "state_cache"]) {
+    assert.equal(beat[`consumer_${name}_kb`], "10", name);
+    assert.equal(beat[`consumer_${name}_device`], "/dev/root", name);
+  }
+  const empty = measure({ RMD_HEARTBEAT_DATA_DISK: join(disk, "absent") });
+  assert.equal(empty.consumer_compiled_builds_kb, "unknown", "a disk without the folder is unknown, never 0");
+  assert.equal(empty.consumer_codex_home_kb, "unknown");
+});
+
 test("a docker discovery failure falls back and non-measurement beats omit consumers", () => {
   const fallback = measure({ DOCKER_INFO_FAIL: "1" });
   assert.equal(fallback.consumer_docker_kb, "unknown");

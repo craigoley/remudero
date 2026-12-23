@@ -32,6 +32,7 @@ import {
   resolveClaudeExecutable,
   spawnWorker,
   workerKeychainGrantApps,
+  workerEvidenceFields,
   workerLedgerFields,
   workerTranscript,
 } from "#src/lib/worker.js";
@@ -1037,17 +1038,6 @@ test("workerLedgerFields: success call ⇒ {model, effort, tokens, cache_read_in
   assert.ok(fields.worker_duration_ms! >= 0, "a real spawn's duration is never negative");
   const { worker_duration_ms: _workerDurationMs, ...fieldsWithoutDuration } = fields;
   assert.deepEqual(fieldsWithoutDuration, {
-    sdk_init_summary: {
-      schema: "sdk-init-summary-v1", state: "unavailable", source: null,
-      serverNames: { state: "unavailable", names: [], inputEntries: null, inspectedEntries: 0, rejectedEntries: 0, truncated: false },
-      mcpToolNames: { state: "unavailable", names: [], inputEntries: null, inspectedEntries: 0, rejectedEntries: 0, truncated: false },
-      pluginNames: { state: "unavailable", names: [], inputEntries: null, inspectedEntries: 0, rejectedEntries: 0, truncated: false },
-      skillNames: { state: "unavailable", names: [], inputEntries: null, inspectedEntries: 0, rejectedEntries: 0, truncated: false },
-      agentNames: { state: "unavailable", names: [], inputEntries: null, inspectedEntries: 0, rejectedEntries: 0, truncated: false },
-      pluginErrorCount: null,
-    },
-    // W1-T9642: no init message ⇒ the plugin/skill census is UNKNOWN (null), never an empty list.
-    plugin_inventory: { state: "unknown", plugins: null, skills: null, agents: null, plugin_error_count: null },
     model: "claude-opus-4",
     // W1-T2572: `usageStream()`'s assistant message carries no `model` field, so the
     // provider reported nothing this call could attribute a served model to — an
@@ -1618,7 +1608,7 @@ test("harness contract metadata cannot widen worker authority or disclose runtim
     prompt: marker, maxBudgetUsd: 0.25, env: { RMD_HARNESS_FIXTURE_VALUE: marker }, egress: { mode: "off" as const },
     capabilityContract: { tools: ["Bash"], resumeSessionId: marker, maxBudgetUsd: 100, raw: marker } };
   const result = await spawnWorker(inputs);
-  const receipt = workerLedgerFields(result).capability_contract;
+  const receipt = workerEvidenceFields(result).capability_contract;
   assert.ok(receipt);
   assert.deepEqual(receipt, result.capabilityContract);
   assert.equal(receipt.version, 1);
