@@ -17,6 +17,7 @@ import { setImmediate as flush } from "node:timers/promises";
 import { runDaemon, type DaemonDeps, type LightPassScope } from "#src/lib/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { drainDetachedSweepActions } from "#src/lib/sweep.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const MINUTE = 60_000;
@@ -51,6 +52,7 @@ async function withStaleDaemon(
     for (let i = 0; i < 50; i++) await flush();
   };
   const daemon = runDaemon(loadPlan(planPath), {
+    ...hostIndependentDaemonDeps(),
     now: () => new Date(nowMs),
     readLedgerLines: () => [],
     refreshMerged: () => () => done,
