@@ -16703,6 +16703,22 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     beatRelease = beat === undefined || beat.state === "fresh" ? undefined : beat;
     return beat === undefined ? ttlHolds : beat.state === "fresh" && !ownerProvenDead;
   };
+  // One read of the head's statuses serves both questions below; a read that failed is made again by the second.
+  let combinedStatus: { statuses?: Array<{ context?: string; state?: string; description?: string; created_at?: string }> } | null | undefined;
+  const readCombinedStatus = (): NonNullable<typeof combinedStatus> | null =>
+    combinedStatus ??= (opts.fetchStatus ?? ghJson)(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as NonNullable<typeof combinedStatus>;
+  /** W1-T18025: the run the live status says has ended. An unread status is no proof of an end, so the claim then holds and says so. */
+  let liveStatusUnread: string | undefined;
+  const liveEndedRun = (): string | undefined => {
+    try {
+      const live = readCombinedStatus()?.statuses?.find((status) => status?.context === REVIEW_CONTEXT);
+      return live?.state === "pending" ? reviewStatusEndedRun(live.description) : undefined;
+    } catch (error) {
+      // Deliberate: the claim holds, and its refusal below carries why the status could not be read.
+      liveStatusUnread = `; its live status could not be read: ${String(error)}`;
+      return undefined;
+    }
+  };
   if (priorPending && priorPending.headSha === opts.sha) {
     const claimedAtMs = Date.parse(priorPending.postedAt);
     const ageMs = Number.isNaN(claimedAtMs) ? undefined : (opts.clock ?? systemClock).now() - claimedAtMs;
@@ -16713,13 +16729,17 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     // W1-T15030: a young claim whose run is orphaned holds nothing either.
     ownerOrphaned = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && priorPending.runId !== opts.runId &&
       reviewOwnerOrphaned(priorPending.runId, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
-    const ttlHolds = ageMs === undefined || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned);
+    // W1-T18025: nor does one whose live status says its own review ended, asked only about a claim that would hold.
+    // Its takeover text comes from the status read below.
+    const endedClaim = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned &&
+      priorPending.runId !== opts.runId && liveEndedRun() === priorPending.runId;
+    const ttlHolds = ageMs === undefined || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned && !endedClaim);
     if (priorPending.runId === opts.runId ? ttlHolds : await heartbeatHolds(priorPending.runId, ttlHolds)) {
       return {
         posted: false,
         reason:
           `remudero-review is already pending for ${opts.sha.slice(0, 7)} (owned by run ${priorPending.runId}) ` +
-          "— no-op (W1-T913 idempotent-per-input)",
+          `— no-op (W1-T913 idempotent-per-input)${liveStatusUnread ?? ""}`,
         heldByRun: priorPending.runId,
       };
     }
@@ -16729,9 +16749,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     takenOverFrom = priorPending;
   }
   try {
-    const raw = (opts.fetchStatus ?? ghJson)(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as {
-      statuses?: Array<{ context?: string; state?: string; description?: string; created_at?: string }>;
-    } | null;
+    const raw = readCombinedStatus();
     if (!raw || !Array.isArray(raw.statuses) || raw.statuses.some(status => !status || typeof status.context !== "string")) {
       throw new Error("combined commit status has no readable statuses array");
     }
