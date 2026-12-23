@@ -2072,6 +2072,12 @@
       "grepHint": "Compare the three CI failures for W1-T16473 against its task specification"
     },
     {
+      "path": "docs/research/w1-t16641-authoritative-task-record.md",
+      "title": "W1-T16641 authoritative task record",
+      "summary": "Authoritative record: `craigoley/remudero-ops`, in the pinned task shard below.",
+      "grepHint": "W1-T16641 authoritative task record"
+    },
+    {
       "path": "docs/research/w1-t17182-authoritative-task-record.md",
       "title": "W1-T17182 authoritative task record",
       "summary": "W1-T17182 lookup result: Located in `craigoley/remudero-ops`, at inspected commit ref `d955b48ca33e5be8607271ffbeaf49da60b74133`.",
