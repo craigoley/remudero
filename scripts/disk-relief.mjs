@@ -18,6 +18,7 @@
 //
 // ONE AT A TIME. A lock file holds the owner's pid and start time; a second run leaves at once. A pass that freed less
 // than WORTHWHILE_BYTES makes the next one wait RETRY_IDLE_MS, so a disk full of kept things costs one pass an hour.
+// A pass whose Codex prune ran out of time has more to free, so the next one doesn't wait.
 // Each pass writes one host_cleanup.disk_relief row to the ledger.
 //
 // USAGE  node disk-relief.mjs [--dry-run]     Exit 0: done, or nothing to do. Exit 1: a step failed; the row names it.
@@ -26,6 +27,7 @@ import fs from "node:fs";
 import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** A pass starts at this share used, five points before the janitor's 85% mark fails, and ends below the second. */
@@ -45,6 +47,12 @@ const list = (dir) => {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return [];
     throw error;
   }
+};
+/** What a folder's own files take on the disk. A file with a second hard link stays when this folder goes, so it isn't counted. */
+const ownBytes = (at) => {
+  const stat = fs.lstatSync(at, { throwIfNoEntry: false });
+  if (!stat?.isDirectory()) return stat?.nlink === 1 ? stat.blocks * 512 : 0;
+  return list(at).reduce((sum, entry) => sum + ownBytes(path.join(at, entry.name)), 0);
 };
 const folders = (dir) => list(dir).filter((entry) => entry.isDirectory()).map((entry) => path.join(dir, entry.name));
 
@@ -80,9 +88,12 @@ export function takeLock(file) {
   return false;
 }
 
+/** Every instance's folder on the data disk. `lost+found` is the file system's own and only root reads it. */
+const instancesOn = (base) => folders(base).filter((dir) => path.basename(dir) !== "lost+found");
+
 /** Checkouts whose compiled build the store must keep: each instance's own, and the ones on the scratch disk. */
 export function liveCheckouts(base, scratch) {
-  const trees = folders(base).flatMap((root) => ["daemon-install", "remudero", "repos/remudero"].map((name) => path.join(root, name)));
+  const trees = instancesOn(base).flatMap((root) => ["daemon-install", "remudero", "repos/remudero"].map((name) => path.join(root, name)));
   // A folder that can't be read is passed over: a running process has its own copy, so a build missed here is only built again.
   const inside = (dir) => {
     try {
@@ -97,6 +108,37 @@ export function liveCheckouts(base, scratch) {
     level = level.filter((dir) => !fs.existsSync(path.join(dir, "package.json"))).flatMap(inside);
   }
   return trees;
+}
+
+/** The checkouts whose build can be named, and the ones that refuse to be read: one of those must not stop a cleanup. */
+function readableCheckouts(trees) {
+  const skipped = [];
+  const readable = trees.filter((tree) => {
+    try {
+      fs.readFileSync(path.join(tree, "dist/child-entries/manifest.json"));
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") skipped.push(`${tree}: ${error.code}`);
+      return false;
+    }
+    return true;
+  });
+  return { readable, skipped };
+}
+
+/** The Codex databases' size on the disk, and the part of it that Codex can fill again before they grow. */
+function codexSize(dir) {
+  const size = { bytes: 0, free_in_file: 0 };
+  for (const { name } of list(dir).filter((entry) => /^(state|thread_history)_\d+\.sqlite$/.test(entry.name))) {
+    const db = new DatabaseSync(path.join(dir, name), { readOnly: true });
+    try {
+      const read = (pragma) => Number(Object.values(db.prepare(`PRAGMA ${pragma}`).get())[0]);
+      size.bytes += fs.statSync(path.join(dir, name)).size;
+      size.free_in_file += read("freelist_count") * read("page_size");
+    } finally {
+      db.close();
+    }
+  }
+  return size;
 }
 
 async function childEntryStore() {
@@ -115,9 +157,11 @@ const node = (script, args, env) =>
     encoding: "utf8", env: { ...process.env, ...env }, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"], timeout: STEP_TIMEOUT_MS,
   });
 
-/** The cleanups, in order of what they cost to undo. `at` names the folders a step cleans; `run` returns how many entries went. */
+/** The cleanups, in order of what they cost to undo. `at` names the folders a step cleans. `run` returns how many entries
+ *  went, or that with the bytes it freed itself: the fleet writes all the time, so the disk's own change can hide them.
+ *  `skipped` names what it couldn't read; `more` says that its time ran out first. */
 export function reliefSteps({ base, home, root, scratch, now = Date.now(), env = process.env }) {
-  const instances = folders(base);
+  const instances = instancesOn(base);
   const seeds = path.join(home, ".local/share/remudero/dependencies");
   const codex = env.RMD_CODEX_DIR || path.join(home, ".codex");
   const digestStores = instances.map((instance) => path.join(instance, "state/cache/rotation-digests"));
@@ -127,18 +171,22 @@ export function reliefSteps({ base, home, root, scratch, now = Date.now(), env =
       at: instances.map((instance) => path.join(instance, "child-entries")),
       async run(stores) {
         const { pruneChildEntryStore, storeIdleMs } = await childEntryStore();
-        const liveTrees = liveCheckouts(base, scratch);
+        const { readable: liveTrees, skipped } = readableCheckouts(liveCheckouts(base, scratch));
         let entries = 0;
+        let bytes = 0;
         let refused;
         for (const store of stores) {
           try {
-            entries += pruneChildEntryStore(store, { liveTrees, idleMs: storeIdleMs(store) }).length;
+            const sizes = new Map(list(store).map(({ name }) => [name, ownBytes(path.join(store, name))]));
+            const removed = pruneChildEntryStore(store, { liveTrees, idleMs: storeIdleMs(store) });
+            entries += removed.length;
+            bytes += removed.reduce((sum, name) => sum + (sizes.get(name) ?? 0), 0);
           } catch (error) {
             refused = error; // the store's own daemon may be pruning it now; the other stores still get their turn
           }
         }
         if (refused) throw refused;
-        return entries;
+        return { entries, bytes, skipped };
       },
     },
     {
@@ -154,8 +202,9 @@ export function reliefSteps({ base, home, root, scratch, now = Date.now(), env =
           const written = [holder, ...list(holder).map((entry) => path.join(holder, entry.name))].map((file) => fs.lstatSync(file).mtimeMs);
           return now - written.reduce((a, b) => Math.max(a, b)) > DIGEST_IDLE_MS;
         });
+        const bytes = idle.reduce((sum, holder) => sum + ownBytes(holder), 0);
         for (const holder of idle) fs.rmSync(holder, { recursive: true, force: true });
-        return idle.length;
+        return { entries: idle.length, bytes };
       },
     },
     {
@@ -166,7 +215,11 @@ export function reliefSteps({ base, home, root, scratch, now = Date.now(), env =
         const ready = path.join(root, "codex-sessions.ready");
         if (fs.existsSync(ready)) known.push(fs.readFileSync(ready, "utf8").split("\n")[0]);
         const sessions = known.filter((at) => fs.existsSync(at)).flatMap((at) => ["--sessions", at]);
-        node("deploy/codex-history-live.mjs", [dir, ...sessions], { ...env, RMD_CODEX_HISTORY_LIVE_BUDGET_S: String(CODEX_BUDGET_S) });
+        const before = codexSize(dir);
+        const said = node("deploy/codex-history-live.mjs", [dir, ...sessions], { ...env, RMD_CODEX_HISTORY_LIVE_BUDGET_S: String(CODEX_BUDGET_S) });
+        const after = codexSize(dir);
+        const note = said.split("\n").map((line) => line.replace(/^.*?: /, "")).filter((line) => /^(deleted|stopped early)/.test(line)).join("; ");
+        return { bytes: Math.max(0, before.bytes - after.bytes), free_in_file: after.free_in_file, note, ...(note.includes("time budget") ? { more: true } : {}) };
       },
     },
   ];
@@ -180,6 +233,7 @@ export async function relieve({ watched, steps, read = readDisk, device = (at) =
   if (!targets.length) return undefined;
   const freed = {};
   const failed = {};
+  const passedOver = [];
   for (const step of steps) {
     const short = targets.filter(({ at }) => read(at).usedPct >= RELIEVED_PCT);
     if (!short.length) break;
@@ -187,9 +241,11 @@ export async function relieve({ watched, steps, read = readDisk, device = (at) =
     if (!at.length) continue;
     const before = short.map((disk) => read(disk.at).freeBytes);
     try {
-      const entries = dryRun ? 0 : await step.run(at);
+      const result = dryRun ? 0 : await step.run(at);
+      const { skipped = [], ...counts } = typeof result === "object" ? result : result === undefined ? {} : { entries: result };
       const bytes = short.reduce((sum, disk, i) => sum + Math.max(0, read(disk.at).freeBytes - before[i]), 0);
-      freed[step.name] = { bytes, ...(entries === undefined ? {} : { entries }) };
+      freed[step.name] = { bytes, ...counts };
+      passedOver.push(...skipped);
     } catch (error) {
       failed[step.name] = String(error.stderr || error.message || error).trim().split("\n").at(-1).slice(0, 300);
     }
@@ -200,6 +256,7 @@ export async function relieve({ watched, steps, read = readDisk, device = (at) =
     freed,
     freed_bytes: Object.values(freed).reduce((sum, { bytes }) => sum + bytes, 0),
     ...(Object.keys(failed).length ? { failed } : {}),
+    ...(passedOver.length ? { skipped: passedOver.slice(0, 10) } : {}),
     relieved: after.every((disk) => disk.used_pct < RELIEVED_PCT),
   };
 }
@@ -219,7 +276,7 @@ export async function main({ env = process.env, argv = process.argv.slice(2), no
   } catch {
     previous = undefined; // no pass yet, or an unreadable record: run, which writes a new one
   }
-  if (!dryRun && previous?.freed_bytes < WORTHWHILE_BYTES && now - previous.at_ms < RETRY_IDLE_MS && now >= previous.at_ms) return 0;
+  if (!dryRun && !previous?.more && previous?.freed_bytes < WORTHWHILE_BYTES && now - previous.at_ms < RETRY_IDLE_MS && now >= previous.at_ms) return 0;
   if (!takeLock(lock)) return 0;
   try {
     const result = await relieve({ watched: ["/", base], steps: steps ?? reliefSteps({ base, home, root, scratch, now, env }), read, dryRun });
@@ -229,7 +286,7 @@ export async function main({ env = process.env, argv = process.argv.slice(2), no
     if (dryRun) console.log(JSON.stringify(row));
     else {
       fs.appendFileSync(path.join(state, "ledger.ndjson"), `${JSON.stringify(row)}\n`);
-      fs.writeFileSync(last, `${JSON.stringify({ at_ms: now, freed_bytes: result.freed_bytes })}\n`);
+      fs.writeFileSync(last, `${JSON.stringify({ at_ms: now, freed_bytes: result.freed_bytes, more: Object.values(result.freed).some(({ more }) => more) })}\n`);
     }
     return result.failed ? 1 : 0;
   } finally {
