@@ -50,7 +50,7 @@ exit 0`);
   return {
     pause: join(state, "PAUSE"),
     run: (extra: Record<string, string>) => spawnSync("bash", [script], { cwd: REPO_ROOT, env: { ...env, ...extra }, encoding: "utf8", timeout: 60_000 }),
-    start: (extra: Record<string, string>) => spawn("bash", [script], { cwd: REPO_ROOT, env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"] }),
+    start: (extra: Record<string, string>, command = 'exec bash "$0"') => spawn("bash", ["-c", command, script], { cwd: REPO_ROOT, env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"] }),
     release: () => spawnSync("bash", [join(REPO_ROOT, "deploy", "release-orphan-recycle-pause.sh"), "--container", "remudero-daemon",
       "--state-dir", join(root, "state-dir")], { env, encoding: "utf8", timeout: 30_000 }),
     ended: () => readFileSync(join(state, "ledger.ndjson"), "utf8").split("\n").filter((line) => line.includes('"recycle.ended"'))
@@ -147,6 +147,27 @@ test("a recycle ended by a signal names the work it was waiting for and hands it
   h.release();
   assert.equal(existsSync(h.pause), false, "with no recycle to go on from it, the pause frees itself");
 });
+
+for (const [how, command, rc] of [
+  ["ends it", 'exec bash "$0"', 141],
+  ["is ignored, as under systemd", `trap '' PIPE; exec bash "$0"`, 1],
+] as const) {
+  test(`a recycle whose reader is gone still hands its pause over and writes its row when SIGPIPE ${how}`, async (t) => {
+    const h = heldRecycle(t);
+    const child = h.start({ RMD_RECYCLE_WAIT_S: "50", RMD_RECYCLE_HANDOVER: "1" }, command);
+    const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+    let out = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      out += chunk.toString();
+      if (out.includes("— polling")) { child.stdout.destroy(); child.stderr.destroy(); }
+    });
+    assert.equal(await exited, rc, out);
+    assert.match(readFileSync(h.pause, "utf8"), /"phase":"handover"/);
+    const rows = h.ended();
+    assert.equal(rows.length, 1);
+    assert.deepEqual([rows[0]!.outcome, rows[0]!.lane_holding, rows[0]!.pause], ["aborted", 1, "handed_over"]);
+  });
+}
 
 /** The REAL launcher, as deploy/install-host-units.sh renders it, with a fake rmd (the verdict) and a recycle that records its environment. */
 function launcher(t: TestContext, verdict: Record<string, unknown>) {

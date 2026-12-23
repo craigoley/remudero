@@ -2003,14 +2003,18 @@ RECYCLE_TMPDIR="${TMPDIR:-/tmp}"
 PULL_LOG=""
 recycle_cleanup_tmp() {
   local exit_status=$?
-  record_recycle_ended "${exit_status}"
+  set +e
+  trap '' PIPE
   # W1-T9409: an ERROR exit while nothing has been stopped takes this run's own PAUSE with it, as a
   # signal already does (W1-T5281). On 2026-10-14 a `set -e` abort (rc=2) in the wait left the PAUSE
   # holding core dispatch for ~2h45m. A no-op unless the file still holds the exact body this run wrote.
   if [ "${exit_status}" -ne 0 ] && [ "${RECYCLE_SIGNAL_PHASE:-}" = "waiting" ] && [ -n "${RECYCLE_PAUSE_BODY:-}" ] &&
      [ "$(cat "${PAUSE_FILE}" 2>/dev/null)" = "${RECYCLE_PAUSE_BODY}" ]; then
-    clear_own_pause "recycle-container: pause removed — the recycle exited ${exit_status} before stopping ${CONTAINER_NAME}, which is untouched and still running" >&2
+    # A caller that ignores SIGPIPE, as systemd makes its services do, turns a lost reader into this exit.
+    hand_over_own_pause >&2 ||
+      clear_own_pause "recycle-container: pause removed — the recycle exited ${exit_status} before stopping ${CONTAINER_NAME}, which is untouched and still running" >&2
   fi
+  record_recycle_ended "${exit_status}"
   [ -n "${PULL_LOG}" ] && rm -f "${PULL_LOG}"
   [ -n "${COMMISSION_PROBE_FILE}" ] && rm -f "${COMMISSION_PROBE_FILE}"
   # W1-T12243: the stopped container that held the pulled image for the wait goes on every exit.
@@ -2399,6 +2403,7 @@ RECYCLE_SIGNAL_PHASE="waiting"
 recycle_on_signal() {
   local sig="$1" status="$2"
   set +e
+  trap '' PIPE # W1-T18505: the caller that reads this output may be gone, and the pause and the row still have to be written.
   trap - HUP INT TERM
   if [ "${RECYCLE_SIGNAL_PHASE}" = "waiting" ]; then
     hand_over_own_pause || clear_own_pause "recycle-container: pause removed — a recycle that dies before stopping ${CONTAINER_NAME} must not leave the fleet paused"
@@ -2411,6 +2416,7 @@ recycle_on_signal() {
 trap 'recycle_on_signal HUP 129' HUP
 trap 'recycle_on_signal INT 130' INT
 trap 'recycle_on_signal TERM 143' TERM
+trap 'recycle_on_signal PIPE 141' PIPE
 
 mkdir -p "$(dirname "${PAUSE_FILE}")"
 # A human reason may mention this script while investigating it. Only the exact reason field
