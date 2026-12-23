@@ -156,6 +156,12 @@ test("W1-T18063 criterion 3b: rare classes fold in the numbers and next forms to
   assert.match(renderLogAnswer("q-1", "{}", await ask(many, { form: "count_by", by: ["run_id"], steps: ["many"] }), at(9)), /5 more rows of this table are not printed/);
 });
 
+test("W1-T18063: a pipe or a backslash in a value stays inside its table cell", () => {
+  const page = renderLogAnswer("q-1", "{}", { facts: [], tables: [{ title: "T", columns: ["value"], rows: [["a\\|b"]], leftOut: 0 }],
+    read: { files: 1, unread: 0, coldArchives: 0, rows: 1, replayed: 0, undated: 0 } }, at(9));
+  assert.ok(page.includes(String.raw`| a\\\|b |`), page);
+});
+
 test("W1-T18063: the guide's example is a request the form accepts", () => {
   const example = /```json\n([\s\S]+?)\n```/.exec(logRequestGuide())![1]!;
   assert.equal(parseLogRequest(example).ok, true);

@@ -440,7 +440,7 @@ export function logRequestFold(request: LogRequest): { add(row: Row, line: strin
   };
 }
 
-const cell = (text: string): string => text.replace(/\|/g, "\\|");
+const cell = (text: string): string => text.replace(/[\\|]/g, "\\$&");
 
 /** The answer page. The request is quoted, so a reader needs no second file. */
 export function renderLogAnswer(id: string, requestText: string, answer: LogRequestAnswer, at: string): string {
