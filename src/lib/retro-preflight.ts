@@ -74,6 +74,12 @@ export const RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS = 60 * 60 * 1000;
  * host the backstop fired on a healthy run and the finished draft was thrown away. The suites now run cheapest first,
  * in batches inside that one backstop. A suite that no longer fits is left to the required hosted CI, which runs them all.
  *
+ * W1-T18146 — RUNNING OUT OF TIME IS NOT A FAILED TEST. OBSERVED 2026-12-21..23: 8 of 9 checks ended at the backstop, 4 of them
+ * with no failed test, and each finished draft was thrown away; the last retro delivered was 2026-12-19. A check that runs
+ * out of time with no failed or cancelled test now leaves the suites it was running to hosted CI as well, which still
+ * decides the merge. That holds only for a plan or docs draft, whose pull request runs every one of them. A failed test it saw first still stops the retro, and so does a command it could not stop or a check
+ * whose very first batch never ended, because that one has shown nothing.
+ *
  * The recorded prices rank suites but say nothing of THIS host, where runs took 2.5 to 3.6 times their price. So the
  * first batch is a probe, priced at a quarter of the batch target below: it ends on target at four times its price. Each
  * later batch is priced by the speed the one before it measured, at two thirds of the time left. That reserve guards
@@ -232,11 +238,17 @@ interface AttemptSlot {
 export type RetroChangedFiles = { files: string[] } | { unreadable: string };
 
 /** Which suite set an attempt ran, and the broad count it would otherwise have run. */
+/** W1-T18146: the diff classes whose pull request runs every plan-reading suite, spread over the required `ci` shards. A source
+ *  diff is judged by a different, narrower selection there, so a check that ran out of time on one still fails. */
+const HOSTED_CI_RUNS_ALL_CLASSES: ReadonlySet<string> = new Set(["PLAN_ONLY", "DOCS_ONLY"]);
+
 interface SuiteSelection {
   mode: "changed-paths" | "plan-only" | "broad";
   reason: string;
   changedPathCount: number | null;
   broadSuiteCount: number | null;
+  /** W1-T18146: the draft's diff class, absent when it could not be read. */
+  diffClass?: string;
 }
 
 interface AttemptResult {
@@ -245,6 +257,8 @@ interface AttemptResult {
   /** W1-T17944: absent when no suite run started. On a failure `lastBatch` is the batch that failed. */
   batches?: { count: number; ran: number; leftToCi: string[]; lastBatch: string[] };
   elapsedMs: number;
+  /** W1-T18146: the check ran out of time with no failed test, so the suites it was running were left to hosted CI. */
+  timedOut?: true;
   selection?: SuiteSelection;
   /** Absent when no suite run started (enumeration failed, or a synthetic failure). */
   slot?: AttemptSlot;
@@ -634,7 +648,7 @@ async function changedPathScope(worktreePath: string, run: RetroPrepublishRunner
       : `diff class ${diffClass || `unreadable (exit ${verdict.status})`}`, changed.files.length);
   }
   return { args: ["--changed-files", list], cleanup, diffClass,
-    selection: { mode: "changed-paths", reason: `diff class ${diffClass}`, changedPathCount: changed.files.length, broadSuiteCount: null } };
+    selection: { mode: "changed-paths", reason: `diff class ${diffClass}`, changedPathCount: changed.files.length, broadSuiteCount: null, diffClass } };
 }
 
 async function enumerateSuites(worktreePath: string, run: RetroPrepublishRunner,
@@ -819,10 +833,17 @@ async function runAttempt(
   }
   const stdout = normalizedOutput(result.stdout);
   const stderr = normalizedOutput(result.stderr);
-  if (result.status === 0 && !result.error && !result.cleanupError) {
-    return { ok: true, suiteCount: enumeration.suites.length, elapsedMs: Math.max(0, now() - startedAt), slot: slotRow, selection, batches };
-  }
+  const passed = { ok: true, suiteCount: enumeration.suites.length, slot: slotRow, selection, batches };
+  if (result.status === 0 && !result.error && !result.cleanupError) return { ...passed, elapsedMs: Math.max(0, now() - startedAt) };
   const classified = classifyPreflightOutput(`${stdout}\n${stderr}`);
+  const failedClass = exitClass(result, ordinaryTestFailureClass(classified));
+  // W1-T18146: time ran out after a batch had passed and no test failed: the suites cut short join the ones left to hosted CI.
+  if (failedClass === "process_timeout" && HOSTED_CI_RUNS_ALL_CLASSES.has(selection.diffClass ?? "") && batches.count > 1 && classified.failingTests.length === 0 && classified.cancelledTests.length === 0 &&
+      !processCleanupFailed(result)) {
+    batches.ran -= batches.lastBatch.length;
+    batches.leftToCi = [...new Set([...batches.leftToCi, ...batches.lastBatch])].sort();
+    return { ...passed, timedOut: true, elapsedMs: Math.max(0, now() - startedAt) };
+  }
   return {
     ok: false,
     suiteCount: enumeration.suites.length,
@@ -831,7 +852,7 @@ async function runAttempt(
     selection,
     batches,
     failure: {
-      exitClass: exitClass(result, ordinaryTestFailureClass(classified)),
+      exitClass: failedClass,
       status: result.status,
       signal: result.signal,
       stdout,
@@ -900,6 +921,7 @@ function logAttempt(
     suite_batches: result.batches?.count ?? null,
     suites_run: result.batches?.ran ?? null,
     suites_left_to_ci: result.batches?.leftToCi.length ?? null,
+    timed_out: result.timedOut ?? false,
     suites_left_to_ci_names: result.batches?.leftToCi.slice(0, STARTED_ROW_SUITE_NAMES) ?? [],
     remote_pr_existed: opts.remotePrExisted,
     test_slot_outcome: result.slot?.outcome ?? null,
