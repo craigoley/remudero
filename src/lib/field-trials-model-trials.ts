@@ -9,6 +9,7 @@
  * its interval are the trial's own; nothing here computes one. A trial with no result row yet, or one that names a
  * model whose results may not be published ({@link namesWithheldModel}), is left out.
  */
+import { basename } from "node:path";
 import { MODEL_TRIAL_RESULT_STEP, modelTrialPublication, type ModelTrial, type ModelTrialPublication } from "./model-trial.js";
 import { openLedgerUnion } from "./ledger-union.js";
 import { namesWithheldModel } from "./withheld-models.js";
@@ -23,10 +24,24 @@ export type ModelTrialsDerivation =
   | { state: "derived"; input: ModelTrialsInput; withheldRows: number }
   | { state: "withheld"; reason: string };
 
-/** The daily result rows one state directory's ledger union holds. */
-export async function readModelTrialRows(stateDir: string): Promise<Record<string, unknown>[]> {
-  const rows: Record<string, unknown>[] = [];
-  for await (const row of openLedgerUnion(stateDir, { step: [MODEL_TRIAL_RESULT_STEP] })) rows.push(row);
+/**
+ * The daily result rows one state directory's ledger union holds.
+ *
+ * W1-T18271: only from a complete read. A skipped file could hold the row that decided a trial, and the page would then
+ * say the trial is still collecting. A rotation can move a file while it is read, so an incomplete read is made once
+ * more from a fresh listing; a second one throws, the pass withholds the trials, and the site keeps its last file.
+ */
+export async function readModelTrialRows(stateDir: string, open: typeof openLedgerUnion = openLedgerUnion): Promise<Record<string, unknown>[]> {
+  const read = async () => {
+    const rows: Record<string, unknown>[] = [], unread: string[] = [];
+    const skipped = (path: string) => { unread.push(basename(path)); };
+    for await (const row of open(stateDir, { step: [MODEL_TRIAL_RESULT_STEP],
+      onUnreadArchive: skipped, onUnreadLive: skipped, onUnreadDirectory: skipped })) rows.push(row);
+    return { rows, unread };
+  };
+  const first = await read();
+  const { rows, unread } = first.unread.length === 0 ? first : await read();
+  if (unread.length > 0) throw new Error(`ledger read incomplete: ${unread.join(", ")}`);
   return rows;
 }
 
