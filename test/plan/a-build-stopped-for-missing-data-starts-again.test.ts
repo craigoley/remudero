@@ -4,8 +4,12 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate as drainMicrotasks } from "node:timers/promises";
 import { parseExternalDataUnreachable } from "#src/lib/block-reason.js";
+import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { INDEPENDENT_BLOCK_BASE_BACKOFF_MS, buildLedgerIndex, independentFailureLatch } from "#src/lib/status.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const TASK = "W1-T990714";
 const T0 = Date.parse("2026-12-01T12:00:00.000Z");
@@ -28,7 +32,44 @@ function latch(rows: Record<string, unknown>[], indexed: boolean, nowOffsetMs: n
   return independentFailureLatch(rows, TASK, indexed ? buildLedgerIndex(rows) : undefined, T0 + nowOffsetMs, undefined, revision);
 }
 
-test("a build stopped for missing data starts again after its wait once main moved or its record changed", () => {
+/** One daemon process over a ledger that it writes and that the real latch reads. Each run of the task ends with `verdict`;
+ *  each poll lets `poll` add rows and move the clock. Returns the runs started, by their hour. */
+async function startsInOneProcess(verdict: string, poll: (polls: number, ledger: Record<string, unknown>[]) => number, polls: number,
+  releases = true): Promise<number[]> {
+  const ledger: Record<string, unknown>[] = [];
+  const starts: number[] = [];
+  let nowOffsetMs = 0;
+  let polled = 0;
+  const now = () => T0 + nowOffsetMs;
+  const read = () => independentFailureLatch(ledger, TASK, undefined, now());
+  const plan = loadPlanFromYaml(JSON.stringify([{
+    id: TASK, title: "Read the station list", repo: "remudero", type: "implement", verify: "auto", origin: "architect", status: "queued",
+    files: ["src/lib/widget.ts"], acceptance: [{ claim: "Reads the list", proof: "unit test: reads the list" }],
+  }]), "missing-data fixture");
+  await runDaemon(plan, {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => () => false,
+    now: () => new Date(now()),
+    isIndependentFailureBlocked: () => read().blocked,
+    independentBlockReleases: () => {
+      const { release } = read();
+      return new Map(releases && release ? [[TASK, release]] : []);
+    },
+    log: (step: string, extra?: Record<string, unknown>) => void ledger.push({ ts: at(nowOffsetMs), step, ...extra }),
+    runOne: async () => {
+      starts.push(nowOffsetMs / HOUR);
+      const runId = `r${starts.length}`;
+      ledger.push({ ts: at(nowOffsetMs), task_id: TASK, run_id: runId, step: "run.start" },
+        { ts: at(nowOffsetMs), task_id: TASK, run_id: runId, step: "verdict", verdict });
+      return { taskId: TASK, runId, merged: false, verdict, costUsd: 0 };
+    },
+    checkStop: () => (polled >= polls ? "test done" : undefined),
+    sleep: async () => { nowOffsetMs = poll(++polled, ledger); await drainMicrotasks(); },
+  } as unknown as DaemonDeps, { laneCount: 1, max: 20 });
+  return starts;
+}
+
+test("a build stopped for missing data starts again after its wait once main moved or its record changed", async () => {
   for (const indexed of [false, true]) {
     const merged = latch([...stoppedRun("r1"), mergeAt(HOUR / 2)], indexed, HOUR);
     assert.equal(merged.blocked, false);
@@ -38,6 +79,26 @@ test("a build stopped for missing data starts again after its wait once main mov
     assert.equal(revised.blocked, false);
     assert.equal(revised.release?.evidence, "contract_revised");
   }
+
+  // The same daemon process starts it again, without a restart: a merge arrives at half an hour, the wait ends at one.
+  const halfHours = (polls: number, ledger: Record<string, unknown>[]) => {
+    const nowOffsetMs = (polls * HOUR) / 2;
+    if (polls === 1) ledger.push(mergeAt(nowOffsetMs));
+    return nowOffsetMs;
+  };
+  assert.deepEqual(await startsInOneProcess("blocked_external_data", halfHours, 8), [0, 1], "once: the second stop has no news after it");
+});
+
+test("a daemon that stays up keeps its hold until the ledger releases that same run", async () => {
+  // A merge every half hour: the second stop waits two hours, the third four.
+  const steadyMerges = (polls: number, ledger: Record<string, unknown>[]) => {
+    const nowOffsetMs = (polls * HOUR) / 2;
+    ledger.push(mergeAt(nowOffsetMs));
+    return nowOffsetMs;
+  };
+  assert.deepEqual(await startsInOneProcess("blocked_external_data", steadyMerges, 16), [0, 1, 3, 7]);
+  assert.deepEqual(await startsInOneProcess("blocked_external_data", steadyMerges, 16, false), [0], "no release, no second start");
+  assert.deepEqual(await startsInOneProcess("blocked_something_new", steadyMerges, 16), [0], "another verdict keeps its own rule");
 });
 
 test("a build stopped for missing data stays stopped without new evidence, and waits longer after each stop", () => {

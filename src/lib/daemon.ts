@@ -72,7 +72,7 @@ import type { RunResult } from "./run-result.js";
 import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
 import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
-import { INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
+import { EXTERNAL_DATA_VERDICT, INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
   nextRunnable,
   runnableCandidates,
@@ -6260,8 +6260,8 @@ export async function runDaemon(
   // Library fallback for callers that do not wire the status projection: independent failures are
   // still recorded in the ledger, but the same in-process loop must not re-spend on the id before a
   // projection reader has a chance to observe that row. Not a Task mutation, so plan reloads cannot
-  // erase it.
-  const independentFailureBlocksThisRun = new Set<string>();
+  // erase it. Each hold names its run, so that only a release of that same run can lift it.
+  const independentFailureBlocksThisRun = new Map<string, { runId?: string; verdict: string }>();
   // W1-T4597: an ENVIRONMENTAL block (containment probe, isolation preflight, transient, git fetch) is
   // held in process only until its cooldown, then the projection decides, so one long-lived daemon can
   // still re-offer it; a restart on new code clears this map anyway.
@@ -8801,7 +8801,7 @@ export async function runDaemon(
         const harnessCommitRefused = refusal.harnessCommitRefused === true && result.verdict === "no_pr";
         const environmental = !harnessCommitRefused && isEnvironmentalBlock(result.verdict, undefined);
         if (environmental) environmentalBlocksThisRun.set(task.id, daemonClock.now());
-        else if (!harnessCommitRefused) independentFailureBlocksThisRun.add(task.id);
+        else if (!harnessCommitRefused) independentFailureBlocksThisRun.set(task.id, { runId: result.runId, verdict: result.verdict });
         report("dispatch.blocked_independent", {
           task_id: task.id,
           task: task.id,
@@ -11260,7 +11260,14 @@ export async function runDaemon(
       isIndependentFailureBlocked: (taskId) => {
         if (deps.categorizedRefusalRejoinFor?.(taskId)) independentFailureBlocksThisRun.delete(taskId);
         // W1-T8676: a worker-error hold defers to the ledger's provider release, so this process cannot outlast it.
-        if (independentBlockReleasesThisPass.get(taskId)?.evidence === "provider_recovered") independentFailureBlocksThisRun.delete(taskId);
+        const release = independentBlockReleasesThisPass.get(taskId);
+        if (release?.evidence === "provider_recovered") independentFailureBlocksThisRun.delete(taskId);
+        // W1-T18393: so does a stop for missing data, once the ledger has released that very run. A daemon that stays up for days
+        // would otherwise hold the task until its next restart.
+        const hold = independentFailureBlocksThisRun.get(taskId);
+        if (hold?.verdict === EXTERNAL_DATA_VERDICT && hold.runId !== undefined && release?.blockingRunId === hold.runId) {
+          independentFailureBlocksThisRun.delete(taskId);
+        }
         const environmentalAt = environmentalBlocksThisRun.get(taskId);
         const claimHeld = claimHeldDeferrals.get(taskId);
         if (claimHeld !== undefined && daemonClock.now() >= claimHeld.untilMs) claimHeldDeferrals.delete(taskId);
