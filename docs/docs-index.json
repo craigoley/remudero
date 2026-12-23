@@ -196,7 +196,7 @@
     {
       "path": "docs/audits/pr-status-stale-run-branch.md",
       "title": "PR status of the stale run branch",
-      "summary": "Recon note for W1-T18234. Observed at origin/main `9cffcaa326`, 2026-12-23.",
+      "summary": "Recon note for W1-T18234, 2026-12-23. The stale branch is `run-W1-T13375-1795413854633`, an earlier build of W1-T13375.",
       "grepHint": "PR status of the stale run branch"
     },
     {
