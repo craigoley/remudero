@@ -472,6 +472,33 @@ export function instanceBoardSnapshotCache(owner: string, repo: string, env: Nod
   return root === undefined ? undefined : createBoardSnapshotCache(root, owner, repo, options);
 }
 
+/**
+ * W1-T18482: the instance's closed rows as a seed only, for a reader that checks the board and must not share its copy or
+ * write its file. The cache that read them goes with this call, and its line buffers with it; the reader's own walk
+ * brings the rows up to date. Undefined where {@link instanceBoardSnapshotCache} is.
+ */
+export function instanceBoardSnapshotSeed(owner: string, repo: string, env: NodeJS.ProcessEnv = process.env,
+  options: SnapshotOptions = {}): BoardSnapshotCache | undefined {
+  const cache = instanceBoardSnapshotCache(owner, repo, env, options);
+  if (cache === undefined) return undefined;
+  let closed = cache.closedSeed();
+  let issues = cache.issueSeed();
+  return {
+    closedSeed: () => {
+      const rows = closed;
+      closed = undefined;
+      return rows;
+    },
+    issueSeed: () => {
+      const rows = issues;
+      issues = undefined;
+      return rows;
+    },
+    commitClosed: () => false,
+    commitIssues: () => false,
+  };
+}
+
 export function createBoardSnapshotCache(root: string, owner: string, repo: string, options: SnapshotOptions = {}): BoardSnapshotCache {
   const io = options.io ?? defaultIo;
   const emit = options.log ?? (() => {});
