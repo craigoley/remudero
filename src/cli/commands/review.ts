@@ -5180,6 +5180,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // The head worktree resolves the base, served by a detached checkout or blob-only tree when available.
     // W1-T460 carries each unreadable base path separately.
     const baseProof = worktreePath ? await buildBaseProof(criteria, worktreePath) : undefined;
+    // W1-T18472: such a base run can't find its test, so say it instead of reading its miss as evidence.
+    if (baseProof?.namedTestsNotCopied) {
+      log("review.base_tests_not_copied", { head_sha: view.headRefOid, pr_number: view.number, tests: baseProof.namedTestsNotCopied });
+      for (const t of baseProof.namedTestsNotCopied) {
+        console.error(`rmd review: the new test "${t.title}" in ${t.file} was not copied to the merge-base checkout: ${t.why}`);
+      }
+    }
     const materializeMs = systemClock.now() - materializeStartedMs;
 
     // W1-T185 C6: nested withMaterializedWorktree scopes remove the head before the base on every exit.
