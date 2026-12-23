@@ -9,6 +9,7 @@ import {
   sweepCommand as sweepCommandFromModule,
   buildSweepHook as buildSweepHookFromModule,
   buildSweepLightHook as buildSweepLightHookFromModule,
+  runDetachedProofRecheck,
   type SweepCommandHost,
 } from "./cli/commands/sweep.js";
 import {
@@ -45267,6 +45268,8 @@ export async function runDetachedWork(work: DetachedWorkSpec, ctx: { runId: stri
   const log = ports.log ?? ((step: string, extra?: Record<string, unknown>) => {
     appendLedger(ledgerPathFor(ports.config ?? loadConfig()), { run_id: ctx.runId, task_id: ctx.taskId, step, lane: "review", ...extra });
   });
+  const { recheck } = work;
+  if (recheck) return runDetachedProofRecheck({ ...work, recheck }, ctx, { config: ports.config ?? loadConfig(), log, buildEffects: ports.buildEffects ?? buildSweepEffects, syncPlan: syncPlanFromOriginAsync });
   return runDetachedReview(work, ctx, ports.reviewCommand ?? gatedDetachedReviewCommand(repoRoot, log));
 }
 
