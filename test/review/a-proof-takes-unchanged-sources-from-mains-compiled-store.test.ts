@@ -23,7 +23,9 @@ export function fail(kind: string): never {
   throw new Error(kind);
 }
 `;
-const MAIN = `import { fail, where } from "./clock.js";
+/** A variable, so that this file's own text carries no relative import. */
+const CLOCK_PATH = "./clock.js";
+const MAIN = `import { fail, where } from "${CLOCK_PATH}";
 let trace = "";
 try { fail("wanted"); } catch (error) { trace = String((error as Error).stack); }
 console.log(JSON.stringify({ where: where(), trace }));
@@ -77,7 +79,7 @@ function run(f: Fixture, dir: string, store: string | undefined, env: NodeJS.Pro
   const plain = ["--import", "tsx", join(dir, "src/lib/main.ts")];
   const args = store === undefined ? plain : withCompiledSources(plain, store);
   const out = execFileSync(process.execPath, args, { cwd: dir, encoding: "utf8",
-    env: { PATH: process.env.PATH, HOME: f.home, TMPDIR: mkdtempSync(join(f.root, "tmp-")), ...env } });
+    env: { PATH: process.env.PATH, HOME: f.home, TMPDIR: mkdtempSync(join(f.root, "tmp-")), NODE_V8_COVERAGE: "", ...env } });
   return JSON.parse(out) as { where: string; trace: string };
 }
 
@@ -113,6 +115,7 @@ test("W1-T18484 criterion 1: another checkout runs an unchanged source from the 
   assert.match(stored.trace, new RegExp(`${other}/src/lib/clock\\.ts:4:9`), "a stack trace names the checkout's file and line");
   assert.equal(stored.trace.includes(f.engine), false);
 
+  // tsx puts the source text in its maps for a coverage run, so such a run compiles for itself beside the store.
   const coverage = join(f.root, "coverage");
   run(f, other, f.store, { NODE_V8_COVERAGE: coverage });
   const report = readdirSync(coverage).map((name) => readFileSync(join(coverage, name), "utf8")).join("\n");
@@ -211,8 +214,13 @@ test("W1-T18484 criterion 5: the filler compiles its own tree once and drops wha
   const old = ofClock(f.store);
   const days = (count: number) => new Date(Date.now() - count * 24 * 60 * 60 * 1000);
   for (const name of entries(f.store)) utimesSync(join(f.store, name), days(8), days(8));
-  const second = await f.fill();
-  assert.deepEqual([second.compiled, second.kept, second.dropped], [0, 3, 0], "what main still holds stays, however old");
+  const saved = process.env.NODE_V8_COVERAGE;
+  process.env.NODE_V8_COVERAGE = join(f.root, "coverage");
+  const second = await f.fill().finally(() => {
+    if (saved === undefined) delete process.env.NODE_V8_COVERAGE;
+    else process.env.NODE_V8_COVERAGE = saved;
+  });
+  assert.deepEqual([second.compiled, second.kept, second.dropped], [0, 3, 0], "what main still holds stays, however old, and a filler under coverage makes the same entries");
   writeFileSync(join(f.engine, "src/lib/clock.ts"), `${CLOCK}// newer\n`);
   assert.deepEqual([(await f.fill()).compiled, existsSync(join(f.store, old))], [1, true], "an open pull request may still hold the older file");
   utimesSync(join(f.store, old), days(8), days(8));
@@ -252,9 +260,8 @@ attempt(() => fs.symlinkSync("own", store + "/planted"));
 fs.writeFileSync("answers.json", JSON.stringify(answers));`;
 
 test("W1-T18484 criterion 7: a build or fix worker can't write, replace or link into the store", (t) => {
-  // Inside the checkout's ignored dist/, because a worker may write anywhere in the temporary folder.
-  mkdirSync(join(REPO_ROOT, "dist"), { recursive: true });
-  const root = mkdtempSync(join(REPO_ROOT, "dist", "t18484-"));
+  // In the checkout, because a worker may write anywhere in the temporary folder.
+  const root = mkdtempSync(join(REPO_ROOT, ".rmd-t18484-fixture-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const store = compiledSourceStoreRoot(root);
   const worktree = join(root, "worktrees", "run");
