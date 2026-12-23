@@ -60,9 +60,9 @@ import { ghProductRepositoryProvider } from "../../lib/product-repository.js";
 import { operatorIdentityFromFile } from "../../lib/operator-identity-file.js";
 import { loadManagedRepos } from "../../lib/managed-repos.js";
 import type { RunResult } from "../../lib/run-result.js";
-import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
+import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, restartHistoryDigests, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
 import { sweepStrandedReviewWorktreesAsync } from "../../lib/review-worktree-reclaim.js";
-import { reapRetiredReviewerTreesAsync } from "../../lib/reviewer-tree-reaper.js";
+import { startReviewerTreeReap } from "../../lib/reviewer-tree-reaper.js";
 import { sweepReclaimableArtifacts } from "../../lib/disk-artifact-reclaim.js";
 import { readGhRateLimitBuckets } from "../../lib/daemon-health.js";
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, sweepOrphanWorkers, workerInstallationScope } from "../../lib/worker-containment.js";
@@ -149,11 +149,12 @@ import { resolveRepoLayout } from "../../lib/repo-layout.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { createOpsCatalogShadowSource, defaultOpsCatalogApi, servedAsLastGood, type OpsCatalogApi, type OpsCatalogShadowInput } from "../../lib/ops-catalog-source.js";
 import { liveInflightRuns, readCheckoutDepth } from "../../lib/report-commands.js";
+import { createSharedRunFailureWatch } from "../../lib/shared-run-failure.js";
 import { adoptRunChildren, createAdmittedPlanSlot, decideReviewPath, runChildAdoptableAt, runChildModeIsOn, startRunChildProbe, tapPlanSnapshot, type AdoptedRunChild } from "../../lib/run-child.js";
 import { loadObservedOverlapMode, loadRunChildMode, type RunChildMode } from "../../lib/policy.js";
 import { observedScopeFromOpenPrs } from "../../lib/observed-overlap.js";
 import {
-  bootRunChildMode, createRunChildModeTracker, readRunChildModeUnion, readRunChildPolicy, RUN_CHILD_MODE_EVIDENCE_STEPS, runChildModeFor,
+  bootRunChildMode, createRunChildModeTracker, readRunChildModeUnion, readRunChildPolicy, RUN_CHILD_MODE_EVIDENCE_STEPS, runChildModeDigests, runChildModeFor,
   type RunChildContractEscalation, type RunChildModeDecision,
 } from "../../lib/run-child-mode.js";
 import { type TickReadOptions, startTickReadWorker, tickReadWorkerUrl, fetchCiFailuresAsync, mergeLogEvidenceByRoot, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
@@ -1648,8 +1649,9 @@ async function daemonStandbyCommand(rest: string[], deps: NonNullable<Parameters
 
 /** W1-T14635: the standby reads the rotations the boot's two union reads walk, while the active daemon still works. */
 function warmStandbyRotations(stateDir: string, cache: ReturnType<typeof createLedgerRotationCache>): void {
-  readRunChildModeUnion(stateDir, undefined, cache.hook([...RUN_CHILD_MODE_EVIDENCE_STEPS]));
-  readRestartHistoryLines(stateDir, undefined, cache.hook(DAEMON_RESTART_HISTORY_STEPS), OPS_RESTART_HISTORY_STEPS);
+  readRunChildModeUnion(stateDir, undefined, cache.hook([...RUN_CHILD_MODE_EVIDENCE_STEPS], runChildModeDigests(stateDir)));
+  readRestartHistoryLines(stateDir, undefined, cache.hook(DAEMON_RESTART_HISTORY_STEPS, restartHistoryDigests(stateDir, OPS_RESTART_HISTORY_STEPS)),
+    OPS_RESTART_HISTORY_STEPS);
 }
 
 /** W1-T17475 — a handed-off head's risk judgment that proceeds wakes the daemon's sleep between passes, so the pass
@@ -2570,7 +2572,7 @@ export async function daemonCommand(
   const childMode = bootChildPolicy.mode === "on" || bootChildPolicy.mode === "auto";
   const childBoot = childMode
     ? bootRunChildMode({ stateDir: dirname(ledgerPath), auto: bootChildPolicy.mode === "auto", liveRows: bootLedgerLines, log,
-      ...(rotationCache ? { rotationRecords: rotationCache.hook([...RUN_CHILD_MODE_EVIDENCE_STEPS]) } : {}) }) : undefined;
+      ...(rotationCache ? { rotationRecords: rotationCache.hook([...RUN_CHILD_MODE_EVIDENCE_STEPS], runChildModeDigests(dirname(ledgerPath))) } : {}) }) : undefined;
   const childModeTracker = childBoot?.tracker ?? createRunChildModeTracker(bootLedgerLines);
   const childLog = (step: string, extra: Record<string, unknown> = {}): void => {
     log(step, extra);
@@ -2581,8 +2583,11 @@ export async function daemonCommand(
     stateRoot: join(config.root, "state"), instance: defaultInstance(config.root).name, log: childLog,
     settledRunIds: childBoot.settledRunIds,
   }) : [];
+  // W1-T18045: the same error on several tasks raises one notice, whichever way each run was started.
+  const runFailureWatch = createSharedRunFailureWatch({ owner: target.owner, repo: target.repo, ledgerPath, runId });
   for (const child of adoptedChildren) {
     adoptedRunIds.add(child.runId);
+    if (child.work === undefined) void runFailureWatch.watch(child.taskId, () => child.settled);
     void child.settled.then(() => adoptedRunIds.delete(child.runId), () => adoptedRunIds.delete(child.runId));
   }
   bootPhases.mark("run_child_adoption");
@@ -3144,7 +3149,7 @@ export async function daemonCommand(
         readDurableReleases: () => readOperatorReleaseRecords(dirname(ledgerPathFor(config))),
         readRestartHistory: () => {
           // W1-T14635: a standby's warm rows answer the boot's last union read and are dropped after it.
-          const warm = rotationCache?.hook(DAEMON_RESTART_HISTORY_STEPS);
+          const warm = rotationCache?.hook(DAEMON_RESTART_HISTORY_STEPS, restartHistoryDigests(dirname(ledgerPathFor(config)), OPS_RESTART_HISTORY_STEPS));
           let lines: readonly string[];
           try { lines = readRestartHistoryLines(dirname(ledgerPathFor(config)), undefined, warm, OPS_RESTART_HISTORY_STEPS); }
           finally { rotationCache?.dispose(); }
@@ -3265,7 +3270,7 @@ export async function daemonCommand(
           adoptRunChildren: () => adoptedChildren,
           refillRunsAsChild: () => runChildModeIsOn(childPolicy, childModeTracker.evidence).on && !flagValue(rest, "--plan"),
         } : {}),
-        runOne: async (taskId, runOptions) => {
+        runOne: (taskId, runOptions) => runFailureWatch.watch(taskId, async () => {
           const childOptions = { planPath: target.planPath, owner: target.owner, allowStale, skipGitSync: !!flagValue(rest, "--plan"), handOffAtPrOpen: true, pairedTrialHost: "daemon" } as const;
           // W1-T9087: each dispatch asks the mode; under `auto` that is the evidence's current answer, ledgered when it changes.
           const dispatchPolicy = readRunChildPolicy(childPolicy);
@@ -3313,7 +3318,7 @@ export async function daemonCommand(
             handOffAtPrOpen: true,
             ...(gitCredentialSocket ? { gitCredentialSocketPath: gitCredentialSocket.socketPath } : {}),
           });
-        },
+        }),
         readUsage: (onUnreadable) => readUsageSnapshotPreferSdk(config, { onUnreadable }),
         // THE LEDGER IS THE DEDUP (impl-FL): seed the once-per-string bound from what previous
         // processes already announced, so a restart does not re-announce. Read ONCE at daemon
@@ -3350,7 +3355,7 @@ export async function daemonCommand(
         // on every live daemon rather than leaving an optional DaemonDeps hook dead.
         sweepStrandedReviewWorktrees: async () => {
           await sweepStrandedReviewWorktreesAsync(config, log);
-          await reapRetiredReviewerTreesAsync(config, log); // W1-T14148: retired engines/worktrees reviewer trees
+          startReviewerTreeReap(config, log); // W1-T14148: retired reviewer trees; W1-T18105: the tick never waits for it
         },
         // W1-T3528: same reasoning, different unit — this one frees regenerable build output
         // inside checkouts that must be kept, which every whole-tree rung is right to refuse.

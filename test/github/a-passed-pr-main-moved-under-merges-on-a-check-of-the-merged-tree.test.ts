@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -8,10 +8,14 @@ import * as arm from "#src/lib/arm-auto-merge.js";
 import type { loadConfig } from "#src/lib/config.js";
 import "#src/cli/commands/sweep.js"; // registers the merged tree's type check, as every rmd process does
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import type { BaseChangedFiles } from "#src/lib/plan-pr-merge-safety.js";
 import { withGhShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { reviewInputDigest } from "#src/lib/review.js";
 import { HOLD_OWNER as OWNER, HOLD_PR as PR, HOLD_PR_URL as PR_URL, HOLD_REPO as REPO, holdInstance } from "#test/helpers/review-head-hold-fixture.js";
+import { buildSweepEffects, buildSweepLightHook } from "#test/helpers/run-task-test.js";
+import { DEFAULT_SWEEP_POLICY, mergeStepReader, openPrsBehindMain, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 
 type Files = Record<string, string>;
 type Row = Record<string, unknown>;
@@ -263,5 +267,121 @@ test("W1-T17930 criterion 5: the sweep does not wait for the check, one check ru
     assert.equal(later.outcome, "direct-merged", later.said);
     assert.equal(later.updates, 0);
   });
+  assertClean(w);
+});
+
+const loggerFor = (path: string) => (step: string, extra: Row = {}): void => appendFileSync(path, `${JSON.stringify({ ts: new Date().toISOString(), step, ...extra })}\n`);
+
+/** The merge step with the real check of the merged tree, which the sweep's own effects leave out under a test runner. */
+const checkingArm = (w: World, ledgerPath: string) => async (pr: OpenPrView) => {
+  const result = await arm.attemptArmAsync(pr.prUrl, { ...arm.realArmDepsAsync(w.config), ...arm.mergedHeadDeps(w.config, w.ports),
+    readChecksGreenReviewed: () => true, say: () => {} }, pr.headSha);
+  arm.logArmAttribution(loggerFor(ledgerPath), result.outcome, pr.prUrl, "W1-T4242", "sweep", {}, undefined, result.directMergePreflight, result.ratchetJudge);
+  return result.outcome;
+};
+
+/** The production light pass over the world: its own list, compare and ledger reads and its own refresh selection. */
+async function lightPass(w: World, shim: GhShim): Promise<{ rows: Row[]; updates: number; merges: string[] }> {
+  const ledgerPath = join(w.root, "state", "ledger.ndjson");
+  const effects = (deps: Parameters<typeof buildSweepEffects>[0]): SweepDeps => ({ ...buildSweepEffects(deps), arm: checkingArm(w, ledgerPath), ledgerPath, runId: "LIGHT-T18065" });
+  const hook = buildSweepLightHook(OWNER, REPO, w.config(), ledgerPath, "LIGHT-T18065", { tasks: [], byId: new Map() }, loggerFor(ledgerPath),
+    undefined, undefined, undefined, undefined, undefined, { effects });
+  await hook();
+  return seen(ledgerPath, shim);
+}
+
+function seen(ledgerPath: string, shim: GhShim): { rows: Row[]; updates: number; merges: string[] } {
+  const calls = shim.calls();
+  return { rows: readRows(ledgerPath), updates: calls.filter((c) => c.includes("/update-branch")).length,
+    merges: calls.filter((c) => c.includes(`/pulls/${PR}/merge`)) };
+}
+const readRows = (path: string): Row[] => readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Row);
+
+const BODY = "Remudero-Task: W1-T4242";
+
+/** The reads a whole light pass makes beyond one arm's: the open list, the required checks, the status and the runs. */
+function lightWorld(t: TestContext, options: Parameters<typeof world>[1] = {}): World {
+  const w = world(t, options);
+  appendFileSync(join(w.root, "state", "ledger.ndjson"), `${JSON.stringify({ ts: new Date().toISOString(), step: "review.posted", run_id: "review", task_id: "W1-T4242",
+    pr_url: PR_URL, head_sha: w.headSha, state: "success", capped: false, plan_only: false, proof_exec: ["executed_pass"],
+    review_input_digest: reviewInputDigest(w.headSha, BODY), decision_verdict: { state: "success", criteria: [] } })}\n`);
+  const pull = JSON.parse(w.routes.find((route) => route.when === `/pulls/${PR}`)!.stdout!) as Row;
+  const json = (when: string, value: unknown): GhShimRoute => ({ when, stdout: JSON.stringify(value) });
+  w.routes.unshift(
+    json("required_status_checks", { contexts: ["ci-gate", "remudero-review"] }),
+    json("pulls?state=open", [{ ...pull, body: BODY, updated_at: new Date(Date.now() - 60_000).toISOString() }]),
+    json("actions/runs?head_sha=", { workflow_runs: [] }),
+    ...Object.entries({ ...PR_SIDE, ...options.pr }).map(([path, text]) =>
+      json(`/contents/${path}?ref=`, { encoding: "base64", content: Buffer.from(text).toString("base64") })),
+    json(`/commits/${w.headSha}/check-runs`, { total_count: 2, check_runs: [
+      ...(JSON.parse(w.routes.find((route) => route.when === `/commits/${w.headSha}/check-runs`)!.stdout!) as { check_runs: unknown[] }).check_runs,
+      { id: 2, name: "ci-gate", head_sha: w.headSha, status: "completed", conclusion: "success" }] }),
+    json("/status", { statuses: [{ context: "remudero-review", state: "success" }] }));
+  return w;
+}
+
+test("W1-T18065 criterion 1: the light pass leaves a passed PR whose own file main changed to the merge step, which merges it on its check with no branch update", async (t) => {
+  const w = lightWorld(t);
+  const p = await inside(w, (shim) => lightPass(w, shim));
+  assert.deepEqual([p.updates, p.merges.length], [0, 1], JSON.stringify(p.rows, null, 1));
+  assert.match(p.merges[0]!, new RegExp(`sha=${w.headSha}`), "the merge names the head that passed");
+  assert.deepEqual(p.rows.filter((row) => String(row.step).startsWith("sweep.update_branch")), []);
+  assertClean(w);
+});
+
+test("W1-T18065 criterion 2: when the merge step's check refuses, the same light pass updates the branch once, and the row says why", async (t) => {
+  const w = lightWorld(t, { pr: { ...PR_SIDE, "test/limit.test.ts": suite("the label is a", "label()", "\"a\"") } });
+  const p = await inside(w, (shim) => lightPass(w, shim));
+  assert.deepEqual([p.updates, p.merges.length], [1, 0], JSON.stringify(p.rows, null, 1));
+  const updated = p.rows.filter((row) => row.step === "automerge.direct_merge_updated");
+  assert.equal(updated.length, 1);
+  assert.match(String((updated[0]!.merged_head_check as Row).reason), /the suites failed \(exit 1\): the label is a/);
+});
+
+test("W1-T18065 criterion 3: invariant:every-other-cause-is-still-refreshed — another cause beside the overlap, an unread file and a PR the merge step will not act on are refreshed by the sweep as before", () => {
+  const view: OpenPrView = { prNumber: PR, prUrl: PR_URL, headSha: "a".repeat(40), reviewState: "success", checksState: "green",
+    changedFiles: ["src/mine.ts", "test/mine.test.ts"], unmetCriteria: [], priorStrikes: 0, lastActivityAt: new Date().toISOString(), autoMergeArmed: false };
+  const readOf = (path: string) => `${["read", "FileSync"].join("")}("${path}")`; // apart, so this file holds no source read
+  const picks = (over: { base?: BaseChangedFiles; behind?: number; source?: string | null; reaches?: boolean } = {}) =>
+    openPrsBehindMain([view], new Map([[PR, over.behind ?? 1]]), { ...DEFAULT_SWEEP_POLICY, reviewWaitingBranchRefreshEnabled: true, reviewWaitingBranchRefreshThreshold: 10 },
+      new Set(), new Map([[PR, over.base ?? { files: ["src/mine.ts", "src/theirs.ts"], truncated: false }]]),
+      { reachesMergeStep: () => over.reaches !== false, readSource: () => over.source === null ? undefined : over.source ?? readOf("src/mine.ts") }).map((c) => c.updateReason);
+  assert.deepEqual(picks(), [], "left to the merge step");
+  assert.deepEqual(picks({ behind: 11 }), [], "the distance refresh leaves it too");
+  assert.deepEqual(picks({ behind: 61 }), ["distance-overlap"], "past the ceiling it is refreshed");
+  assert.deepEqual(picks({ base: { files: ["src/mine.ts", ".github/workflows/ci.yml"], truncated: false } }), ["ready-overlap"], "a workflow change beside the overlap");
+  assert.deepEqual(picks({ base: { files: ["src/mine.ts", "scripts/x-baseline.json"], truncated: false } }), ["ready-overlap"], "a baseline change beside the overlap");
+  assert.deepEqual(picks({ source: readOf("src/theirs.ts") }), ["ready-overlap"], "its test reads another file main changed");
+  assert.deepEqual(picks({ source: null }), ["ready-overlap"], "its test is unread");
+  assert.deepEqual(picks({ reaches: false }), ["ready-overlap"], "the merge step will not act on it");
+});
+
+test("W1-T18065 criterion 4: a pass posted since the open-PR list was read leaves the PR to the merge step, and another head's, another input's or a failed one does not", () => {
+  const now = Date.now(), head = "a".repeat(40), digest = reviewInputDigest(head, BODY);
+  const listed: OpenPrView = { prNumber: PR, prUrl: PR_URL, taskId: "W1-T4242", headSha: head, reviewInputDigest: digest, reviewState: "success", checksState: "green",
+    mergeState: "clean", priorReviewAttemptsForInput: 0, unmetCriteria: [], priorStrikes: 0, lastActivityAt: new Date(now - 60_000).toISOString(), autoMergeArmed: false };
+  const posted = (over: Row = {}): Row => ({ ts: new Date(now).toISOString(), step: "review.posted", run_id: "review", task_id: "W1-T4242", pr_url: PR_URL, head_sha: head,
+    state: "success", capped: false, plan_only: false, review_input_digest: digest, decision_verdict: { state: "success", criteria: [] }, ...over });
+  const reaches = (...lines: Row[]) => mergeStepReader(lines, DEFAULT_SWEEP_POLICY, now)(listed);
+  assert.equal(reaches(posted()), true);
+  assert.equal(reaches(), false, "no verdict in the ledger");
+  assert.equal(reaches(posted({ head_sha: "b".repeat(40) })), false, "another head");
+  assert.equal(reaches(posted({ review_input_digest: "v2:other" })), false, "another input");
+  assert.equal(reaches(posted(), posted({ state: "failure", decision_verdict: { state: "failure", criteria: [] } })), false, "a later failure");
+});
+
+test("W1-T18065 criterion 5: the full sweep's refresh slot leaves it too, and the same pass merges it on its check", async (t) => {
+  const w = lightWorld(t);
+  const ledgerPath = join(w.root, "state", "ledger.ndjson");
+  const pr: OpenPrView = { prNumber: PR, prUrl: PR_URL, taskId: "W1-T4242", headSha: w.headSha, reviewState: "success", checksState: "green", mergeState: "clean",
+    mergeable: true, mergeableState: "clean", unmetCriteria: [], priorStrikes: 0, lastActivityAt: new Date().toISOString(), autoMergeArmed: false, changedFiles: Object.keys(PR_SIDE) };
+  const updated: number[] = [];
+  const p = await inside(w, async (shim) => {
+    await runSweep([pr], { ledgerPath, runId: "SWEEP-T18065", arm: checkingArm(w, ledgerPath), updateBranch: async (view) => { updated.push(view.prNumber); return "updated" as const; },
+      close: () => {}, dispatchFix: () => {}, escalate: () => {}, behindMainByPr: new Map([[PR, 1]]), readLedgerUnion: () => ({ complete: false, lines: [] }),
+      baseChangedFilesByPr: new Map([[PR, { files: Object.keys(MAIN_SIDE), truncated: false }]]), readPrFileSource: (_, path) => PR_SIDE[path] });
+    return seen(ledgerPath, shim);
+  });
+  assert.deepEqual([updated, p.updates, p.merges.length], [[], 0, 1], JSON.stringify(p.rows, null, 1));
   assertClean(w);
 });
