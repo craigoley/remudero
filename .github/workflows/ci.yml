@@ -1780,6 +1780,7 @@ jobs:
       floor_pin_digest: ${{ steps.floor-select.outputs.pin_digest }}
       floor_artifact: coverage-floor-pin-${{ github.run_attempt }}
       refresh_decision: ${{ steps.refresh.outputs.decision }}
+      refresh_kind: ${{ steps.refresh.outputs.kind }}
       refresh_previous: ${{ steps.refresh.outputs.previous }}
       refresh_main_to: ${{ steps.refresh.outputs.main_to }}
     steps:
@@ -1909,18 +1910,19 @@ jobs:
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::coverage-ledger: selected ledger was not published"; exit 1; }
           echo "artifact_id=${ARTIFACT_ID}" >> "$GITHUB_OUTPUT"
 
-      - name: Decide whether this head only merged main into a green head (W1-T17961)
+      - name: Decide whether this pull request runs only the tests its change reaches (W1-T17961, W1-T18396)
         id: refresh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           # Decided once, before any shard starts, so every shard acts on one answer. Every doubt is `full`.
+          # A push to main and a merge group never ask: they run every test.
           # BACKSTOP: 20s against about 3s measured, so a slow read costs a full run and never this job's 1m ceiling.
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             timeout 20s node scripts/refresh-short-run.mjs decide --github-output "$GITHUB_OUTPUT" || {
               echo "decision=full" >> "$GITHUB_OUTPUT"
-              echo "W1-T17961: the refresh check failed or passed its 20s bound; every shard runs in full."
+              echo "W1-T17961: the check failed or passed its 20s bound; every shard runs in full."
             }
           else
             echo "decision=full" >> "$GITHUB_OUTPUT"
@@ -2370,6 +2372,7 @@ jobs:
           FLOOR_ARTIFACT: ${{ needs.coverage-ledger.outputs.floor_artifact }}
           FLOOR_PIN_DIGEST: ${{ needs.coverage-ledger.outputs.floor_pin_digest }}
           REFRESH_DECISION: ${{ needs.coverage-ledger.outputs.refresh_decision }}
+          REFRESH_KIND: ${{ needs.coverage-ledger.outputs.refresh_kind }}
         run: |
           # W1-T4406: `merge_group` widens this guard alongside `pull_request` — never replaces it;
           # every pull_request behavior below is untouched. The merge queue's own commit is the
@@ -2426,8 +2429,9 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "${RMD_AFFECTED_SUITE_LIVE:-0}" = "1" ] && [ "${FLOOR_DECISION:-full}" != "narrow" ] && [ "${REFRESH_DECISION:-full}" != "narrow" ]; then
             echo "W1-T5892: global full — ${FLOOR_REASON:-coverage floor admission is unavailable}; this shard runs in full."
           elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && { [ "${RMD_AFFECTED_SUITE_LIVE:-0}" = "1" ] || [ "${REFRESH_DECISION:-full}" = "narrow" ]; }; then
-            # W1-T17961: the second arm needs no flag and no floor pin. Craig approved it on 2026-12-22 for a green pull
-            # request that only merged main, and for nothing else; the previous head's full gates are its floor.
+            # W1-T17961, W1-T18396: the second arm needs no flag and no floor pin. Craig approved it on 2026-12-22 for a
+            # green pull request that only merged main, and on 2026-12-23 for every pull request, with all tests on main
+            # after the merge and a switch back to full runs (scripts/refresh-short-run.mjs).
             git diff -U0 HEAD^1...HEAD > "${RUNNER_TEMP}/affected.diff" 2>/dev/null || : > "${RUNNER_TEMP}/affected.diff"
             node --import tsx -e '
               import { readFileSync, writeFileSync } from "node:fs";
@@ -2454,7 +2458,9 @@ jobs:
             fi
           fi
           echo "$SELECTION" > coverage-selection.txt
-          if [ "$SELECTION" = "narrow" ] && [ "${REFRESH_DECISION:-full}" = "narrow" ]; then echo "refresh" > coverage-selection.txt; fi
+          if [ "$SELECTION" = "narrow" ] && [ "${REFRESH_DECISION:-full}" = "narrow" ]; then
+            if [ "${REFRESH_KIND:-}" = "affected" ]; then echo "affected"; else echo "refresh"; fi > coverage-selection.txt
+          fi
           # W1-T5891: the selector-shadow gardener reads job logs, not the staged marker; a narrowed
           # run is recorded but is never evidence about the selector's misses.
           echo "COVERAGE-SELECTION: ${SELECTION}"
@@ -2930,6 +2936,7 @@ jobs:
         env:
           RMD_CI_REPORT: "1"
           REFRESH_DECISION: ${{ needs.coverage-ledger.outputs.refresh_decision }}
+          REFRESH_KIND: ${{ needs.coverage-ledger.outputs.refresh_kind }}
           REFRESH_PREVIOUS: ${{ needs.coverage-ledger.outputs.refresh_previous }}
         run: |
           # W1-T4406: merge_group widens this guard alongside pull_request (never replaces it).
@@ -2949,6 +2956,13 @@ jobs:
             echo "- W1-T17961: this head only merged main into ${REFRESH_PREVIOUS}, where **Diff coverage** passed on the same added lines; that result stands." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          if grep -qsx affected coverage-shards/coverage-shard-*/selection; then
+            [ "${REFRESH_DECISION:-full}/${REFRESH_KIND:-}" = "narrow/affected" ] || { echo "::error::W1-T18396: a shard ran the short selection without the run's decision"; exit 1; }
+            # The added lines are new in this head, so the short run judges them for real.
+            node scripts/diff-coverage.mjs --lcov coverage/lcov.info --diff pr.diff && exit 0
+            echo "W1-T18396: only the tests this change reaches ran. If a test elsewhere covers these lines, choose Re-run all jobs: a second attempt runs every test."
+            exit 1
+          fi
           node scripts/diff-coverage.mjs --lcov coverage/lcov.info --diff pr.diff
       - name: Coverage ratchet (blocks a PR whose branch coverage is below the absolute floor)
         env:
@@ -2959,6 +2973,7 @@ jobs:
           FLOOR_ARTIFACT: ${{ needs.coverage-ledger.outputs.floor_artifact }}
           FLOOR_PIN_DIGEST: ${{ needs.coverage-ledger.outputs.floor_pin_digest }}
           REFRESH_DECISION: ${{ needs.coverage-ledger.outputs.refresh_decision }}
+          REFRESH_KIND: ${{ needs.coverage-ledger.outputs.refresh_kind }}
           REFRESH_PREVIOUS: ${{ needs.coverage-ledger.outputs.refresh_previous }}
           REFRESH_MAIN_TO: ${{ needs.coverage-ledger.outputs.refresh_main_to }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -2972,13 +2987,14 @@ jobs:
             echo "- W1-T2428 fast-lane: class=${CLASS} — skipped **Coverage ratchet** (no src/** path in this diff)" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if grep -qsx refresh coverage-shards/coverage-shard-*/selection; then
-            [ "${REFRESH_DECISION:-full}" = "narrow" ] || { echo "::error::W1-T17961: a shard ran the short refresh selection without the run's decision"; exit 1; }
+          if grep -qsx -e refresh -e affected coverage-shards/coverage-shard-*/selection; then
+            [ "${REFRESH_DECISION:-full}" = "narrow" ] || { echo "::error::W1-T17961: a shard ran the short selection without the run's decision"; exit 1; }
             # What this run left out is written down before it may pass, so a later failure on main can be matched to it.
             node scripts/refresh-short-run.mjs record --shards coverage-shards --out refresh-short-run/record.json || exit 1
             # A partial report is no measurement of the repository: later readers of coverage/lcov.info find none.
             mv coverage/lcov.info coverage/short-refresh.lcov.info
-            echo "- W1-T17961: **Coverage ratchet** passed on ${REFRESH_PREVIOUS}; coverage-nightly measures main in full every night." >> "$GITHUB_STEP_SUMMARY"
+            if [ "${REFRESH_KIND:-}" = "affected" ]; then WHY="was not measured: this run holds only the tests the change reaches"; else WHY="passed on ${REFRESH_PREVIOUS}"; fi
+            echo "- W1-T17961: **Coverage ratchet** ${WHY}; coverage-nightly measures main in full every night." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if grep -qsx narrow coverage-shards/coverage-shard-*/selection; then
@@ -3020,7 +3036,7 @@ jobs:
             --file src/lib/model-canary-pilot-execution.ts \
             --file src/lib/worker-provider.ts \
             --file src/lib/worker.ts
-      - name: Upload the short refresh run's record (W1-T17961 — read by the selector-shadow gardener)
+      - name: Upload the short run's record (W1-T17961 — read by the selector-shadow gardener)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: refresh-short-run

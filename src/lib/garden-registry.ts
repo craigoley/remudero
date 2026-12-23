@@ -43,6 +43,8 @@ import {
   readCoverageShardLogsAsync, readSelectorShadowChangedPaths, readSelectorShadowRunsAsync, runSelectorShadowGardener,
   selectorShadowFlakeLedger,
 } from "./selector-shadow-gardener.js";
+import { escalateAsync, ghIssueGatewayAsync, type AsyncIssueGateway } from "./escalate.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
 import { runRefreshShortRunMisses } from "./refresh-short-run-misses.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { awaitMemoryAdmission, endDeferralStreak, type AdmissionPorts } from "./host-memory-admission.js";
@@ -1063,7 +1065,7 @@ export async function retryTransientGhRead<T>(read: () => Promise<T>, delayMs = 
  *  all read through `io` (absent: the gh transport). */
 export function selectorShadowGardenPass(
   d: GardenerDeps, owner: string, repo: string, mintTaskId: (filingBranch: string) => string,
-  io: SelectorShadowGhReads & { retryDelayMs?: number; readZip?: (args: string[]) => Buffer } = {},
+  io: SelectorShadowGhReads & { retryDelayMs?: number; readZip?: (args: string[]) => Buffer; issues?: AsyncIssueGateway } = {},
 ): (() => Promise<void>) & { due: () => boolean | Promise<boolean> } {
   const pass = async (): Promise<void> => {
     // New evidence is a newly complete CI run stored, or a replay slice of history read; nothing else in
@@ -1111,9 +1113,12 @@ export function selectorShadowGardenPass(
     } catch (e) {
       d.log("flake_incident.gardener_failed", { error: String((e as Error)?.message ?? e) });
     }
-    // W1-T17961: the same reads of main's failures price the short refresh run, whose skipped tests nothing else watches.
+    // W1-T17961: the same reads of main's failures price the short run, whose skipped tests nothing else watches.
+    // W1-T18396: when they break main too often it switches every run back to the whole suite and says so once.
     try {
-      await runRefreshShortRunMisses({ owner, repo, stateDir: d.stateDir, log: d.log, mainFailures, readJson: io.readJson, readZip: io.readZip, clock: d.clock });
+      await runRefreshShortRunMisses({ owner, repo, stateDir: d.stateDir, log: d.log, mainFailures, readJson: io.readJson, readZip: io.readZip, clock: d.clock,
+        escalate: (notice) => escalateAsync(notice, { issues: io.issues ?? ghIssueGatewayAsync(owner, repo),
+          ledgerPath: join(d.stateDir, LEDGER_FILENAME), runId: notice.taskId }) });
     } catch (e) {
       d.log("refresh_short_run.gardener_failed", { error: String((e as Error)?.message ?? e) });
     }
