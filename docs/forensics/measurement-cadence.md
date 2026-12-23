@@ -2,10 +2,10 @@
 
 The measured forensics, incident narratives and design arguments removed from
 `src/lib/measurement-cadence.ts` when its comments were compacted to the plain-language standard.
-Every block below is the removed text verbatim, marker characters stripped and nothing else
-changed. Headings name the symbol or section the text explained; the code keeps a one-line `Why:`
-pointer where the history mattered. Base revision: origin/main at 79c73053373cc2f74eed423dd17b228502d0e305;
-the line numbers below are that revision's.
+The `Base lines` blocks reproduce the removed text with its marker characters stripped. Their
+headings name the symbol or section the text explained. The code keeps a one-line `Why:` pointer
+where the history mattered. The archived line numbers refer to base revision
+`79c73053373cc2f74eed423dd17b228502d0e305`.
 
 ## Module header
 
@@ -259,3 +259,70 @@ each time" (this task's own rationale (2)). `latestMeasurementRows` closes that:
 ONLY function in this module that reads the row it writes, and it inverts
 {@link buildMeasurementCadenceRow} key-for-key rather than re-describing that row's shape by
 hand, so the two can never drift apart silently.
+
+## W1-T14813 hook point
+
+Source references in this section are from `f228cfed5b`.
+
+`runMeasurementCadenceReportAsync` calls `clusterRefusalReasons` once, after the synchronous report
+returns and only when `opts.escalate` is true (`src/lib/measurement-cadence.ts:3058-3066`). The
+synchronous `runMeasurementCadenceReport` omits the rung (`src/lib/measurement-cadence.ts:2690`,
+`:2998-3017`). The single production call site in `buildMeasurementCadenceDaemonHooks` loads
+`plan/policy.yaml` from the running checkout and forwards
+`policyFor().values.measurementCadence.escalate` without supplying a `refusalClusters` port
+(`src/run-task.ts:22081`, `:22180-22184`, `:22185-22232`,
+`src/lib/policy.ts:1186-1200`). The report forwards the optional port to `clusterRefusalReasons`,
+which uses `refusalClusterPorts` in production. Those ports call `issueRevalidationJudgeText` to
+judge reports and `escalateAsync` to file escalations (`src/lib/measurement-cadence.ts:3063-3066`,
+`src/lib/refusal-clusters.ts:56-111`, `:220-223`).
+
+The **refusal-cluster row filter** admits only `verdict` rows whose `verdict` is `no_pr` or whose
+`stage` is `pr_open.refused`. It keeps the latest qualifying row per task after the window and
+prior-pass cutoff (`src/lib/refusal-clusters.ts:228-239`). `noPrVerdict` supplies the `no_pr`
+payload that `run-task-verb.ts` logs. The PR-open refusal branch logs a failed verdict at
+`pr_open.refused`, and `collectedNothingRefusal` uses that stage to identify the
+`proof-collected-nothing` subset (`src/cli/commands/run-task-verb.ts:2455-2476`, `:7381-7394`,
+`:7641-7657`, `src/lib/non-worker-verdict.ts:163-167`). The production reader's step list excludes
+`drain.lane_failed`, where drain logs the `pr_open_refused` class returned by `laneDeliveryFailure`
+(`src/lib/refusal-clusters.ts:67-73`, `src/lib/drain.ts:1443-1444`, `:1475-1483`, `:2484-2488`,
+`:3223-3227`).
+
+The **measurementCadence.escalate default** is `false` when the `measurementCadence` block is
+absent, and the policy type documents escalation as opt-in (`src/lib/policy.ts:159-166`,
+`:956-964`). The checked-in policy explicitly sets `escalate: true` (`plan/policy.yaml:1197`,
+`:1211-1213`). The live operator value is unknown from this checkout.
+
+Judge helpers include `judgeEscalation` (`src/lib/escalate.ts:1028`), `runRiskJudge`
+(`src/lib/risk-judge.ts:1467`), `judgeDeployWorth` (`src/lib/deploy-judge.ts:236`),
+`judgeCiEscalation` (`src/lib/ci-escalation-judge.ts:318`), `judgeMachineShard`
+(`src/lib/machine-filing-judge.ts:466`), `judgeFixProgress` (`src/lib/fix-progress-judge.ts:790`),
+and `judgeRulingRisk` (`src/lib/ruling-judge.ts:247`). The escalation-filing helpers in `escalate.ts`
+are `escalate` (`src/lib/escalate.ts:2055`), `escalateAsync` (`:2089`), `escalateWithJudge`
+(`:2331`), `tryEscalate` (`:2345`), `tryEscalateAsync` (`:2351`), and `escalateWithSummary`
+(`:2376`). The literal **escalateWithJudge call sites** are in the daemon's `escalateBlock` hook
+(`src/cli/commands/daemon.ts:3783-3784`) and the fix lane's `escalateForTask` helper
+(`src/cli/commands/fix.ts:3451-3454`). Those two calls retire W1-T3166's zero-production-caller claim
+(`plan/tasks.d/W1-T3166-the-residual-escalation-judge-has-zero-production-callers.yaml:2`).
+
+For criterion 4 coverage, the shipped acceptance calls for one clustering pass per cadence run
+and one ledger row with its counts. The refusal-cluster test names criteria 1, 2, 3, 5 and 6.
+Criterion 1 already checks a single judge call, the counts, and the serialized `refusal_clusters`
+field. A separate daemon test checks that a child result reaches `measurement_cadence.ran` using
+a rule-efficacy sentinel. A sweep of the test tree found no test that drives the refusal-cluster
+pass through a cadence fire and asserts exactly one emitted ledger row with its counts
+(`test/fix-lane/a-refusal-reason-shared-across-tasks-escalates-once-as-a-harness-gap.test.ts:39-64`,
+`:66`, `:90`, `:134`, `:154`, `test/the-measurement-cadence-runs-out-of-process.test.ts:124-131`).
+[W1-T14813 acceptance in PR #22910](https://github.com/craigoley/remudero/pull/22910).
+
+W1-T4046 proposed moving the cadence's ledger-union reads to the async reader and was withdrawn
+after the measured scope proved wider than the task's call-site list. Any hook change should keep
+the rung on its existing async `openLedgerUnion` read and account for the full set of cadence
+readers if it also revives that migration
+(`plan/tasks.d/W1-T4046-a-union-read-keeps-the-loop-responsive.yaml:42-55`, `:70-94`,
+`src/lib/refusal-clusters.ts:62-76`).
+
+The operator decision is whether the gate default should change before closing the criterion 4
+gap. Defaulting on would also enable other cadence escalation writes, and the live setting is
+unknown (`src/lib/policy.ts:956-964`, `plan/policy.yaml:1211-1225`). Closing the test gap first
+would verify the emitted row on an enabled fire and leave the gate's runtime setting to operator
+policy (`src/run-task.ts:22081`, `:22180-22184`, `src/lib/daemon.ts:8979`).
