@@ -326,3 +326,77 @@ test("a pending image build or deploy request keeps the supervisor reachable", (
   h.advance();
   fullTick(h.tick());
 });
+
+/** Puts the fixture's daemon in the parked state: the supervisor's marker, and its newest pulse this many seconds old. */
+function park(h: ReturnType<typeof host>, pulseAgeS = 60) {
+  const ts = new Date(Date.now() - pulseAgeS * 1000).toISOString();
+  writeFileSync(join(h.state, "state", "idle-starved.marker"), ts + "\n");
+  writeFileSync(h.ledger, JSON.stringify({ ts, run_id: "IDLE-1", task_id: "DAEMON", step: "daemon.idle_starved.pulse", lane: "daemon" }) + "\n");
+}
+const heavy = (calls: string[]) => calls.filter((line) => /^(git |rmd |units |docker top)/.test(line));
+const fullCheckFile = (h: ReturnType<typeof host>) => join(h.state, "state", "watchdog-full-check");
+
+test("W1-T18350: a parked daemon with a fresh pulse costs no git and no node work, also when main moved", (t) => {
+  const h = host(t, "site");
+  park(h);
+  fullTick(h.tick());
+  h.put("remote", "b".repeat(40));
+  park(h);
+  assert.deepEqual(heavy(h.tick()), []);
+  assert.deepEqual(heavy(h.tick()), []);
+});
+
+test("W1-T18350: a parked daemon gets the full check once an hour", (t) => {
+  const h = host(t, "site");
+  park(h);
+  fullTick(h.tick());
+  const [, identity] = readFileSync(fullCheckFile(h), "utf8").trim().split("|");
+  writeFileSync(fullCheckFile(h), `${Math.floor(Date.now() / 1000) - 3601}|${identity}\n`);
+  h.put("remote", "b".repeat(40));
+  fullTick(h.tick());
+  assert.deepEqual(heavy(h.tick()), []);
+});
+
+test("W1-T18350: a pulse that is missing, old, ahead of the clock or unreadable gets the full check at once", (t) => {
+  const breaks: ((h: ReturnType<typeof host>) => void)[] = [
+    (h) => writeFileSync(h.ledger, "fixture\n"),
+    (h) => park(h, 700),
+    (h) => park(h, -120),
+    (h) => writeFileSync(h.ledger, '{"ts":"soon","step":"daemon.idle_starved.pulse"}\n'),
+    (h) => rmSync(join(h.state, "state", "idle-starved.marker")),
+    (h) => rmSync(fullCheckFile(h)),
+    (h) => writeFileSync(fullCheckFile(h), "corrupt\n"),
+    (h) => h.put("container", "container-one running 1 started-two"),
+    (h) => writeFileSync(join(h.state, "state", "DEPLOY_REQUESTED"), "operator request\n"),
+  ];
+  for (const [i, breakIt] of breaks.entries()) {
+    const h = host(t, "site");
+    park(h);
+    fullTick(h.tick());
+    h.put("remote", "b".repeat(40));
+    park(h);
+    breakIt(h);
+    const calls = h.tick();
+    assert.ok(calls.some((line) => line.startsWith("rmd progress-watchdog ")), `case ${i}: ${calls.join("\n")}`);
+  }
+});
+
+test("W1-T18350: an unhealthy full check is asked again on the next tick", (t) => {
+  for (const [name, value] of [["verdict", '{"state":"STALLED","action":"capture-diagnostics"}'], ["deploy-exit", "1"]] as const) {
+    const h = host(t, "site");
+    park(h);
+    h.put(name, value);
+    fullTick(h.tick());
+    park(h);
+    fullTick(h.tick());
+  }
+});
+
+test("W1-T18350: the core instance keeps every full check, because its tick also looks after serve", (t) => {
+  const h = host(t, "core");
+  park(h);
+  fullTick(h.tick());
+  h.put("remote", "b".repeat(40));
+  park(h);
+  fullTick(h.tick());
+});
