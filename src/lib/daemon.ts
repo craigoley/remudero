@@ -5738,6 +5738,9 @@ export async function runDaemon(
   let lastHeadroomTick = 0;
   let headroomRecovery: Promise<void> | undefined;
   let headroomObservation: Promise<void> | undefined;
+  // W1-T18130: the page being filed. No tick, pass or exit waits for it: its judge worker waits for host memory, the very
+  // thing the page reports short. On 2026-12-23 a tick that did wait swept no pull request and read no restart for over 30 min.
+  let headroomDelivery: Promise<void> | undefined;
   const headroomFailure = (error: unknown): void => {
     try { deps.log?.("daemon.escalation.failed", { reason: "host headroom", error: String(error) }); }
     catch (reason) { detachedReportingFaults.push({ phase: "report.host_headroom", reason: reason }); }
@@ -5751,7 +5754,7 @@ export async function runDaemon(
     void hostHeadroom?.load(at)?.then(({ closing }) => { if (closing) trackHeadroomRecovery(closing); }, headroomFailure);
   };
   const scanHeadroomRecovery = (): void => {
-    if (!hostHeadroom || !hostHeadroom.armed() || headroomObservation || headroomRecovery || !ledgerReader) return;
+    if (!hostHeadroom || !hostHeadroom.armed() || headroomObservation || headroomDelivery || headroomRecovery || !ledgerReader) return;
     try {
       const rows = ledgerReader().filter(line => line.includes('"run.start"')).flatMap(line => {
         const row = ledgerRow(line);
@@ -5910,7 +5913,7 @@ export async function runDaemon(
   const observeHostHeadroom = (gate: HostHeadroomGate, occupied: number, waiting: () => number | Promise<number>): Promise<void> | undefined => {
     if (gate.hostMemoryReadAtMs === undefined || occupied >= laneCount) clearBuildHeldForHostMemory();
     if (occupied >= laneCount) return undefined;
-    if (!hostHeadroom || headroomObservation) {
+    if (!hostHeadroom || headroomObservation || headroomDelivery) {
       // No page to feed now: the hold is recorded all the same, and only an asynchronous count is awaited.
       if (gate.hostMemoryReadAtMs === undefined) return undefined;
       try {
@@ -5932,7 +5935,8 @@ export async function runDaemon(
         loadHeadroomHistory(at);
         return;
       }
-      await hostHeadroom.observe(at, { ...gate, freeLanes, dispatchable });
+      const { delivering } = await hostHeadroom.observe(at, { ...gate, freeLanes, dispatchable });
+      headroomDelivery = delivering?.catch(headroomFailure).finally(() => { headroomDelivery = undefined; });
     })().catch(headroomFailure).finally(() => { headroomObservation = undefined; });
     return headroomObservation;
   };
@@ -5944,7 +5948,7 @@ export async function runDaemon(
     if (hostHeadroom === undefined) return;
     const at = idleLaneClock.now();
     const end = (): void => {
-      const busy = headroomObservation ?? headroomRecovery;
+      const busy = headroomObservation ?? headroomDelivery ?? headroomRecovery;
       if (busy) { void busy.then(end); return; }
       scanHeadroomRecovery();
       hostHeadroom.interrupt(at);
@@ -12423,6 +12427,7 @@ export async function runDaemon(
     };
     // W1-T13354: a previous tick's headroom observation settles before this tick decides again, so no observation of the
     // hold is skipped. W1-T17045: it waits for a page being written, never for the history read.
+    // W1-T18130: nor for a page being filed ({@link headroomDelivery}).
     const onDispatchTick = tickReloads || growsOnTick ? (stage?: TickStepStage): void | Promise<void> => {
       if (!headroomObservation) return decideOnDispatchTick(stage);
       stage?.("headroom_observation");

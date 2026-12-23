@@ -48,6 +48,7 @@ test("W1-T3901 base-only review runs proof discrimination without semantic spawn
   calls.length = 0;
 
   const result = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior,
     diff: DIFF,
     report: BODY,
@@ -74,6 +75,7 @@ test("W1-T3901 discrimination preserves criteria and failure semantics", () => {
   assert.equal(prior.criteria[0]?.met, false);
 
   const result = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior,
     diff: DIFF,
     report: BODY,
@@ -95,6 +97,7 @@ test("W1-T3901 unreadable evidence falls back with a durable reason", () => {
   // W1-T3901 unreadable evidence falls back with a durable reason in test/review-reuse-discrimination-outcome.test.ts
   const prior = priorVerdict(() => "pass");
   const result = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior,
     diff: DIFF,
     report: BODY,
@@ -116,6 +119,7 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
   const prior = priorVerdict(() => "pass");
   const unreadableCriterion = { ...prior, criteria: [{ ...prior.criteria[0], claim: "", proof: "" }] } as ReviewVerdict;
   const unreadable = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior: unreadableCriterion,
     diff: DIFF,
     report: BODY,
@@ -126,6 +130,7 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
   if (!unreadable.ok) assert.match(unreadable.reason, /unreadable criterion/);
 
   const empty = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior: { ...prior, criteria: [] },
     diff: DIFF,
     report: BODY,
@@ -136,6 +141,7 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
   if (!empty.ok) assert.match(empty.reason, /no criteria/);
 
   const missingTree = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior,
     diff: DIFF,
     report: BODY,
@@ -152,6 +158,7 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
     execProof: () => "pass",
   });
   const unavailableTestBase = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior: testPrior,
     diff: DIFF,
     report: "current head observation",
@@ -164,6 +171,7 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
   if (!unavailableTestBase.ok) assert.match(unavailableTestBase.reason, /unit-test base discrimination/);
 
   const unobserved = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior: testPrior,
     diff: DIFF,
     report: "current head observation",

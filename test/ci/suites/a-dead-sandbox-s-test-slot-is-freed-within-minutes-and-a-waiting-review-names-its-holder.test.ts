@@ -8,7 +8,7 @@
  * between the /proc listing and the read. Reviews in three repositories waited and wrote no row.
  *
  * INVARIANT live-namespace-keeps-the-slot: a holder whose namespace init is alive, or whose namespace has a member the
- * scan could not follow to its init, keeps its slot however long it is silent.
+ * scan could not follow to its init, keeps its slot however long it is silent, until W1-T18329's scan proves the holder ended.
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -104,8 +104,10 @@ test("W1-T18016 criterion 4: a namespace with a live init or an unresolved membe
     assert.match(row.reason, reason, name);
     assert.equal(kept, true, `${name}: the record is byte-identical`);
   }
-  // A live init is evidence, not doubt: a long silent run is never reported as stuck.
-  assert.equal(sweep(t, 24 * 3_600_000, hostProc(init)).row.outcome, "kept");
+  // A holder seen alive is evidence, not doubt: a long silent run is never reported as stuck.
+  const running = { ...init, "/proc/1/stat": stat("1", 10), "/proc/1/status": "NSpid:\t1\n", "/proc/901/stat": stat("901", OWNER_START),
+    "/proc/901/status": "NSpid:\t901\t2\n", "/proc/901/cgroup": `0::/system.slice/docker-${OWNER.padEnd(64, "0")}.scope\n` };
+  assert.equal(sweep(t, 24 * 3_600_000, hostProc(running)).row.outcome, "kept");
 });
 
 test("W1-T18016 criterion 5: a review proof that waits for a slot records the holder when the wait starts", async t => {

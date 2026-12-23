@@ -230,6 +230,7 @@ test("review reuse never re-issues a plan-only verdict without re-running its li
   const prior = judgeReview(FILING_CRITERIA, { diff, report: FILING_REPORT, planLint: await lintPlanForReview(repo.dir) });
   assert.equal(prior.state, "success", "fixture assumption: the prior verdict passed");
   const reused = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior,
     diff,
     report: FILING_REPORT,

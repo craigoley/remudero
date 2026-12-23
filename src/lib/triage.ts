@@ -385,10 +385,13 @@ function withdrawsEarlierDecision(entry: Pick<FeedbackEntry, "raw">): boolean {
  * entry says only that a reply arrived, so it is never read as proof. An answer counts as acted on when its own triage
  * opened a proposal, and as dropped when a later reply starts with {@link WITHDRAW_EARLIER_DECISION}.
  */
-export function unappliedEarlierAnswers(entry: Pick<FeedbackEntry, "id" | "raw">, chain: FeedbackReplyChain): FeedbackEntry[] {
+export function unappliedEarlierAnswers(entry: Pick<FeedbackEntry, "id" | "raw" | "corrects">, chain: FeedbackReplyChain): FeedbackEntry[] {
   if (withdrawsEarlierDecision(entry)) return [];
   const open: FeedbackEntry[] = [];
+  // W1-T17969: an answer that a later one replaced is owed nothing; the replacing answer is.
+  const replaced = new Set([entry, ...chain.ancestors].map((e) => e.corrects));
   for (const ancestor of chain.ancestors) {
+    if (replaced.has(ancestor.id)) continue;
     const isAnswer = typeof ancestor.reply_to === "string" && ancestor.reply_to !== "";
     if (!isAnswer) continue;
     if (withdrawsEarlierDecision(ancestor)) break;
@@ -398,7 +401,7 @@ export function unappliedEarlierAnswers(entry: Pick<FeedbackEntry, "id" | "raw">
 }
 
 /** The chain as the worker reads it, oldest first, in the untrusted envelope; empty for an entry that is not a reply. */
-export function replyChainBlock(entry: Pick<FeedbackEntry, "id" | "raw">, chain: FeedbackReplyChain): string {
+export function replyChainBlock(entry: Pick<FeedbackEntry, "id" | "raw" | "corrects">, chain: FeedbackReplyChain): string {
   if (chain.ancestors.length === 0 && chain.missing === undefined) return "";
   const open = unappliedEarlierAnswers(entry, chain);
   const told = [...chain.ancestors].reverse().map((a) =>
@@ -410,6 +413,10 @@ export function replyChainBlock(entry: Pick<FeedbackEntry, "id" | "raw">, chain:
     ...(chain.missing === undefined ? [] : [`feedback#${chain.missing} is in no catalog this run can read, so the exchange starts after it.`]),
     ...(told.length === 0 ? [] : [envelope(told.join("\n\n"), "feedback-entry")]),
     "Status `answered` says a reply arrived. It does not say the answer was acted on.",
+    ...(entry.corrects === undefined ? [] : [
+      `This entry replaces the answer feedback#${entry.corrects}: follow this entry where the two differ. Work already done from`,
+      "that answer stays in place. If a task or pull request from it is now wrong, use PROPOSED and say what must change.",
+    ]),
     ...(!withdrawsEarlierDecision(entry) ? [] : [
       `This reply drops the earlier answer. End with ALREADY_DECIDED: plan/feedback/${entry.id}.yaml`,
     ]),

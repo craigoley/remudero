@@ -137,9 +137,12 @@ test("W1-T17193 criterion 2: the public status never says why a private task's r
 
 test("W1-T17193 criterion 3: a pending review whose run is alive still waits", async (t) => {
   const ended = await endedReview(t, REVIEWER_DURATION_TAIL, REVIEWER_DURATION_TAIL);
-  for (const live of [CLAIM(ended.run), await shown("ops", ended.description)]) {
-    for (const checks of ["green", "pending"] as const) {
-      assert.equal((await nextPass(t, ended.run, live, { owner: "active", checks })).disposition, "wait", `${live}, checks ${checks}`);
-    }
+  const over = await shown("ops", ended.description);
+  for (const checks of ["green", "pending"] as const) {
+    assert.equal((await nextPass(t, ended.run, CLAIM(ended.run), { owner: "active", checks })).disposition, "wait", `checks ${checks}`);
+    // W1-T18025: the live owner process is the daemon, which outlives its reviews, so it does not make an ended run alive.
+    // Its green head goes back to the review lane; a head whose checks still run waits for them.
+    assert.equal((await nextPass(t, ended.run, over, { owner: "active", checks })).disposition, checks === "green" ? "post-review" : "wait",
+      `${over}, checks ${checks}`);
   }
 });
