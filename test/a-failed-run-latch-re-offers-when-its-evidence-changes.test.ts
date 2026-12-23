@@ -164,3 +164,11 @@ test("W1-T7533: an unchanged base or an unexpired doubled back-off keeps the lat
   const unknown = [...failedRun(0, "r1", "mystery"), mergedElsewhere(30 * MINUTE)];
   assert.equal(project(unknown, 10 * HOUR).independentFailureBlocked, true);
 });
+
+test("W1-T18036: a latch says when the clock alone may lift it", () => {
+  const first = failedRun(0, "r1");
+  assert.equal(project(first, 10 * MINUTE).independentFailureRetryAtMs, T0 + 2000 + HOUR);
+  assert.equal(project(first, 2 * HOUR).independentFailureBlocked, true, "main has not moved");
+  assert.equal(project([...first, ...failedRun(2 * HOUR, "r2")], 3 * HOUR).independentFailureRetryAtMs, T0 + 2 * HOUR + 2000 + 2 * HOUR, "the back-off doubles");
+  assert.equal(project([], HOUR).independentFailureRetryAtMs, undefined);
+});

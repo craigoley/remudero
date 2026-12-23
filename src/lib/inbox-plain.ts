@@ -109,6 +109,28 @@ export interface PlainInboxMessage {
   sourceFingerprint?: string;
 }
 
+/** W1-T18005: where an operator's approval stands while it is not filed yet. `queued` and `running` are its first try, or
+ *  the one running now; `waiting` is between tries; `returned` was handed back, so the operator decides again. */
+export interface ApprovalProgress {
+  state: "queued" | "running" | "waiting" | "returned";
+  approvedAt: string;
+  /** How many tries ended without filing. */
+  tries: number;
+  nextTryAt?: string;
+  /** Why the last try did not file it, in the check's own words. */
+  reason?: string;
+}
+
+/** An approved item says so in place of asking again; one handed back says that it was approved and is asked afresh. */
+export function plainWithApproval(plain: PlainInboxMessage, approval: ApprovalProgress | undefined): PlainInboxMessage {
+  if (!approval) return plain;
+  if (approval.state === "returned") return { ...plain, whatHappened: `You approved this, but the fleet could not file it and handed it back. ${plain.whatHappened}` };
+  const progress = approval.state === "waiting" ? "The last try to file it was refused, so the fleet will try again by itself."
+    : approval.state === "running" ? "The fleet is filing it now." : "The fleet will file it next.";
+  return { ...plain, whatHappened: `You approved this. ${progress}`, whatWeNeed: "Nothing. Your approval is kept.",
+    ifNothingHappens: "The fleet keeps trying. If the draft changes or is itself the problem, it comes back to you." };
+}
+
 /** Who speaks every inbox message — the standard's first part. */
 export const INBOX_SPEAKER = "The Remudero daemon";
 

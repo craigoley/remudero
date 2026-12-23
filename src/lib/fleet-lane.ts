@@ -20,10 +20,10 @@ import { classificationSnapshotKey } from "./read-page.js";
 import { createBandMeaningReplayRegistryReader, readBandMeaningReplayStore, replayBandMeaningRefusals, replayBandMeaningRefusalsAsync,
   type BandMeaningReplayInput, type BandMeaningReplayPass, type BandMeaningReplayRegistryReader, type ReplayStranded } from "./inbox-replay.js";
 import { appendLedger } from "./ledger.js";
-import { machineTokens, type PlainStore } from "./inbox-plain.js";
+import { machineTokens, type ApprovalProgress, type PlainStore } from "./inbox-plain.js";
 import { appendPanelLedger } from "./panel-actions.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
-import { readLedgerUnionRecords, readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { ledgerLineDigests, readLedgerUnionRecords, readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { stripMintedFollowupAffix } from "./followup-dedup-census.js";
 
 /**
@@ -166,7 +166,7 @@ export interface PersistedInboxContent extends ClassificationEvidence {
   attentionEvidence?: InboxAttentionEvidence;
   dismissalAudit?: InboxDismissalAudit;
   /** The decision and plain-message stores the pass's lanes were built with; absent from a file written before they were carried. */
-  stores?: { fleetDecisions: DecisionStore; plainMessages: PlainStore };
+  stores?: { fleetDecisions: DecisionStore; plainMessages: PlainStore; approvals?: Record<string, ApprovalProgress> };
 }
 
 /** The owned inputs of a non-core classification; a different source is never a substitute. */
@@ -431,6 +431,14 @@ const HANDOFF_OUTCOME_STEPS: ReadonlySet<string> = new Set(["ratify.approved", "
 const HANDOFF_STEPS = [...HANDOFF_OUTCOME_STEPS, "ratify.cli_started", "ratify.cli_exited"];
 type HandoffRows = (ledgerPath: string, since: string, steps: readonly string[]) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 
+/** W1-T18008: the lane asks again from an old decision's time on every pass, so each archive's hand-off rows are kept
+ *  beside the ledger and an archive is unpacked once. */
+export const readHandoffRows: HandoffRows = (ledgerPath, since, steps) => {
+  const stateDir = dirname(ledgerPath);
+  const rotationLines = ledgerLineDigests(stateDir, { holder: "fleet-lane-handoffs", version: "1", steps: HANDOFF_STEPS });
+  return readLedgerUnionRecords(stateDir, { since, step: steps, rotationLines });
+};
+
 /** W1-T16752: the mark a ratify.approved receipt leaves on the decision it settled. */
 function approvalMark(row: Record<string, unknown>): NonNullable<DecisionStore[string]["approved"]> {
   return { ts: String(row.ts), ...(typeof row.pr_url === "string" ? { pr_url: row.pr_url } : {}) };
@@ -460,7 +468,7 @@ function replayRegistryReader(deps: FleetLaneDeps<number | Promise<number>>): Ba
 }
 
 export function triageFleetLaneAsync(deps: FleetLaneDeps<number | Promise<number>>): Promise<FleetLanePass> {
-  return runStepsAsync(triageFleetLaneSteps(deps, (path, since, steps) => readLedgerUnionRecords(dirname(path), { since, step: steps }),
+  return runStepsAsync(triageFleetLaneSteps(deps, readHandoffRows,
     (input) => replayBandMeaningRefusalsAsync(input, replayRegistryReader(deps))));
 }
 

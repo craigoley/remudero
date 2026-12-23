@@ -8,7 +8,8 @@ import { join, relative, resolve } from "node:path";
 // Why: docs/forensics/containment.md#the-configpath-import (W1-T2213).
 import { configPath, loadConfig, type Config } from "./config.js";
 import { validateWorkerSettingsFile } from "./settings.js";
-import { capStderrExcerpt, renderWorkerSettings, spawnWorker } from "./worker.js";
+import { capStderrExcerpt, renderWorkerSettings, spawnWorker, type WorkerSelectionAssignment } from "./worker.js";
+import type { WorkerProviderId } from "./config-schema.js";
 import { resolveInstallRoot } from "./install-root.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
@@ -224,6 +225,10 @@ export interface ProbeExecResult {
   /** Command 1's saved outcome. `null` means missing or unreadable, which fails closed. Absent only
    *  from an injected executor that saves no file; {@link defaultExecutor}'s type requires it. */
   outsideWriteOutcome?: OutsideWriteOutcome | null;
+  /** The provider that ran the probe, from its routing assignment. Absent ⇒ unknown, which proves no provider. */
+  provider?: WorkerProviderId;
+  /** The model that assignment named, for a second probe pinned to the same provider. */
+  model?: string;
   /** Worker stderr kept separate from result text and assistant blocks; never inferred from transcript. */
   nativeStderr?: string;
   outsideWriteCreated: boolean;
@@ -937,6 +942,8 @@ export function defaultExecutor(
   initializeRepository: (cwd: string) => void = (cwd) => {
     execFileSync("git", ["init", "-q"], { cwd, stdio: "ignore" });
   },
+  /** Pin the probe to the provider whose worker is about to start; absent lets the router choose. */
+  provider?: WorkerProviderId,
 ): RecordedProbeExecutor {
   return async (token: string) => {
     // The scratch dir lives under the WORKSPACE root, never under $TMPDIR: the sandbox write scope
@@ -992,7 +999,10 @@ export function defaultExecutor(
       // is a fresh, token-scoped probe artifact, so only the disposable directory gets a minimal Git
       // identity; the generic provider adapter stays fail-closed for every other non-repository cwd.
       initializeRepository(cwd);
+      let ranOn: WorkerSelectionAssignment["selected"] | undefined;
       const probe = await spawn({
+        ...(provider === undefined ? {} : { mountProvider: provider }),
+        onSelectionAssignment: (assignment) => { ranOn = assignment.selected; },
         cwd,
         permissionMode: "bypassPermissions",
         settingsFile,
@@ -1008,6 +1018,8 @@ export function defaultExecutor(
         nativeStderr: probe.stderr,
         outsideWriteCreated: existsSync(outsidePath) || existsSync(outsideSiblingPath),
         outsideWriteOutcome: readOutsideWriteOutcome(cwd),
+        provider: ranOn?.provider,
+        model: ranOn?.model,
         insideWriteCreated: existsSync(insidePath),
         // The SDK's own `error_max_turns` subtype, carried through so a turn-exhausted run is
         // REPORTED as exhausted rather than silently read as an unattempted write (W1-T2201).
@@ -1070,7 +1082,9 @@ export async function probeContainment(opts: {
   exec?: ProbeExecutor;
   /** Injectable token for deterministic tests; default is time-based. */
   token?: string;
-}): Promise<{ contained: true; reason: string; evidence: ContainmentEvidence; costUsd: number }> {
+  /** Prove THIS provider; absent proves whichever one the router chooses. */
+  provider?: WorkerProviderId;
+}): Promise<{ contained: true; reason: string; evidence: ContainmentEvidence; costUsd: number; provider?: WorkerProviderId; model?: string }> {
   const log = opts.log ?? (() => {});
 
   // GATE 1 — config: the file must declare an enabled sandbox.
@@ -1088,7 +1102,7 @@ export async function probeContainment(opts: {
   // resolved lazily and ONLY for the real executor, because an injected exec (tests) must never
   // touch loadConfig, which resolves the claude binary — absent in CI.
   const exec =
-    opts.exec ?? defaultExecutor(opts.settingsFile, opts.config ?? loadConfig(), opts.budgetUsd);
+    opts.exec ?? defaultExecutor(opts.settingsFile, opts.config ?? loadConfig(), opts.budgetUsd, undefined, undefined, opts.provider);
   let totalCostUsd = 0;
   for (let attempt = 0; attempt < 2; attempt++) {
   const token = attempt === 0 ? opts.token ?? `${Date.now()}` : randomUUID();
@@ -1163,6 +1177,7 @@ export async function probeContainment(opts: {
   // prose or from `observed` on a thrown error.
   log("containment.probe", {
     contained: verdict.contained,
+    provider: r.provider,
     reason: verdict.reason,
     credential_failure: evidence.credentialFailure,
     credential_expired: evidence.credentialExpired,
@@ -1291,7 +1306,7 @@ export async function probeContainment(opts: {
       r.accountLabel,
     );
   }
-  return { contained: true, reason: verdict.reason, evidence, costUsd: totalCostUsd };
+  return { contained: true, reason: verdict.reason, evidence, costUsd: totalCostUsd, provider: r.provider, model: r.model };
   }
   throw new Error("containment probe retry exhausted without a verdict");
 }

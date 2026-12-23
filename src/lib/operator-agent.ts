@@ -16,6 +16,7 @@ import { clockFromMillisFn, fixedClock } from "./clock.js";
 import { EMERGENCY_STOP_CLEARED_LEDGER_STEP, EMERGENCY_STOP_ISSUED_LEDGER_STEP } from "./ledger.js";
 import {
   createLedgerRotationMemo,
+  incrementalLedgerDigestVersion,
   readLedgerUnionRecordsMemoized,
   readLedgerUnionRecordsSync,
   type LedgerRotationMemo,
@@ -645,7 +646,11 @@ type PanelUnionReadOptions = Omit<LedgerUnionRecordReadOptions, "step"> & { step
 function operatorAgentUnionMemo(stateDir: string): LedgerRotationMemo {
   let memo = operatorAgentUnionMemos.get(stateDir);
   if (memo === undefined) {
-    memo = createLedgerRotationMemo((rows) => rows.filter((row) => typeof row.step === "string" && row.step.startsWith("panel.")), { pattern: OPERATOR_AGENT_ROW });
+    memo = createLedgerRotationMemo((rows) => rows.filter((row) => typeof row.step === "string" && row.step.startsWith("panel.")), {
+      pattern: OPERATOR_AGENT_ROW, holder: "operator-agent-rows",
+      // W1-T18008: kept beside the ledger per archive, so a restart unpacks only an archive it has not seen.
+      durableDigest: { reducerVersion: incrementalLedgerDigestVersion("1", [], OPERATOR_AGENT_ROW) },
+    });
     operatorAgentUnionMemos.set(stateDir, memo);
   }
   return memo;

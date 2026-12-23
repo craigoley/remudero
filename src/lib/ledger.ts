@@ -812,6 +812,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T215: `escalateCrashLoop`'s (run-task.ts) dedup marker, read per boot; dropping it re-opens
   // one duplicate needs-human issue per boot, roughly one a minute while the storm lasts.
   "daemon.crashloop.escalated",
+  // W1-T18045: `createSharedRunFailureWatch`'s dedup marker; dropping it repeats the notice for an error already reported.
+  "daemon.shared_run_failure.escalated",
   // W1-T11421: the crash sentinel learns each instance's clean lifetime from these per-process rows, and finds an open
   // incident from the cleared marker. The live tail keeps only the newest boot, so losing them relearns from nothing.
   "daemon.crash.abnormal_exit",
@@ -1074,6 +1076,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   PLAN_ONLY_REVIEW_MARKER_STEP,
   "review.post_refused",
   "review.capped_pass_held", // W1-T16614: a settled capped hold must not reopen its claim after rotation.
+  "review.dispatch_hold_held", // W1-T17940: the retry wait counts these rows, so a rotation must not reset it.
   // review.ts and sweep.ts need these receipts to settle claims retained by review.pending_posted.
   "review.stood_down",
   "review.replay_input",

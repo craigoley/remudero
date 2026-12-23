@@ -5,6 +5,7 @@ import { onlyDurationTailStops } from "./reviewer-duration-tail.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
+import { isUnreadHoldRefusal } from "./task-dispatch-hold.js";
 import { clearanceBound, fixDispatchCauseProbe, fixDispatchRefusalClass } from "./stuck-state-gardener.js";
 import { planDestinationRepository, resolvePlanDestination, type PlanDestinationRepository } from "./plan-destination.js";
 import { decideLoopOutcome, type LoopDecision } from "./loop-decision.js";
@@ -61,6 +62,7 @@ import {
   reservationHandoffNoteLine, reserveTaskIdBlockRemoteAsync, reserveTaskIdRemote, taskIdReservationRef,
   type RemoteReserveAsyncInput, type RemoteReserveDeps,
 } from "./task-id-reservation.js";
+import { mintProductTaskId, OWN_CHECKOUT, productIdFormat, repairTaskIdNamespace } from "./task-id-namespace.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { basename, dirname, join, posix, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -91,6 +93,10 @@ import {
   armFailureIsRateLimited,
   baseBranchRequiresMergeQueueAsync,
   disarmAutoMerge,
+  disarmOutcomeWithdrawn,
+  updateArmedBranch,
+  withdrawUnreviewedArm,
+  type UnreviewedArmWithdrawal,
   logArmAttribution,
   mergeDirectViaRestAsync,
   mergeTargetFromPrUrl,
@@ -312,6 +318,7 @@ import type {
   PendingReviewOwnerAssessment,
   PendingReviewStatusRecord,
   PlanCriteriaAtHeadResult,
+  AsyncProofExecutor,
   ProofExecutor,
   ProofSkipReason,
   ReviewEvidence,
@@ -361,6 +368,7 @@ import {
   worktreesDir,
   writeRunLock,
   runLockRecord,
+  eligibleProvidersOf,
   WorkerNotStartedError,
   workerSpawnRetiredBy,
   type QuestionEntry,
@@ -528,6 +536,8 @@ export interface ReviewReuseDiscriminationInput {
   addedTestFiles?: ReadonlySet<string>;
   taskDeclaredFiles?: string[];
   execProof?: ProofExecutor;
+  /** W1-T17997: the async re-run's executor, so its caller sees each proof start. Default: the bounded executor. */
+  asyncExecProof?: AsyncProofExecutor;
 }
 
 export type ReviewReuseDiscriminationResult =
@@ -580,6 +590,7 @@ function reviewReuseEvidence(input: ReviewReuseDiscriminationInput): ReviewEvide
     baseIsCheckout: input.baseIsCheckout,
     addedTestFiles: input.addedTestFiles,
     execProof: input.execProof,
+    ...(input.asyncExecProof === undefined ? {} : { asyncExecProof: input.asyncExecProof }),
     taskDeclaredFiles: input.taskDeclaredFiles,
   };
 }
@@ -877,6 +888,13 @@ export function armLedgerLinesForPr(
   prUrl: string,
 ): Array<Record<string, unknown>> {
   return lines.filter((line) => line.step !== "review.posted" || typeof line.pr_url !== "string" || line.pr_url === prUrl);
+}
+
+/** W1-T18043 — the arm's two ledger reads: the verdict gate sees one PR's reviews, the own-file hold sees every PR's. */
+export function armLedgerDepsForPr(
+  read: () => Array<Record<string, unknown>>, prUrl: string,
+): Pick<ArmDeps, "ledgerLines" | "holdLedgerLines"> {
+  return { ledgerLines: () => armLedgerLinesForPr(read(), prUrl), holdLedgerLines: read };
 }
 
 /**
@@ -1785,7 +1803,8 @@ export interface BuildSweepEffectsDeps {
   ) => void;
   armImpl?: (prUrl: string, taskId: string | undefined, deps?: ArmDeps<true>, isDraft?: boolean) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult>;
   armSessionPrsOverride?: boolean;
-  updateBranchImpl?: (pr: ArmedStalledPr, onFailure?: (error: string) => void) => Promise<UpdateBranchOutcome>;
+  updateBranchImpl?: (pr: ArmedStalledPr, onFailure?: (error: string) => void,
+    withdrawArm?: () => Promise<UnreviewedArmWithdrawal>) => Promise<UpdateBranchOutcome>;
   rebaseDirtyFleetBranchImpl?: (pr: OpenPrView) => DirtyFleetRebaseOutcome | Promise<DirtyFleetRebaseOutcome>;
   captureRepairFeedbackImpl?: (filing: RepairFilingCapture) => void | Promise<void>;
   ghRunImpl?: (file: string, args: readonly string[]) => void;
@@ -2679,6 +2698,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "disarmAutoMerge",
   "stackPrerequisite",
   "withdrawStackAutoMerge",
+  "withdrawUnreviewedAutoMerge", // W1-T17999
   "requeueCheck", "rerunRunFailedJobs", // W1-T17350: the run re-run beside the job re-run
   "escalateCancelledCheck",
   "escalateInfrastructureCheck",
@@ -3395,6 +3415,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "disarmAutoMerge"
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
+  | "withdrawUnreviewedAutoMerge"
   | "requeueCheck" | "rerunRunFailedJobs"
   | "rerunFailedChecks"
   | "readCoverageLedgerChoice"
@@ -3957,7 +3978,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     const prNumber = prNumberFromRef(prUrl);
     const armDeps = realArmDepsAsync(() => config, selectedModeQualification);
     return armImpl(prUrl, prNumber === undefined ? taskId : sweepArmTaskId({ taskId, prNumber }, armSessionPrs),
-      { ...armDeps, ledgerLines: () => armLedgerLinesForPr(armDeps.ledgerLines(), prUrl),
+      { ...armDeps, ...armLedgerDepsForPr(armDeps.ledgerLines, prUrl),
         ...(checksGreenReviewed ? { checksGreenReviewed: true as const } : {}), ...(armDeps.sharedCommits ? passSharedCommits(openPrs) : {}),
         ...(retryHead === undefined ? {} : { headSha: async () => {
           const fresh = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${prNumber}`], { fresh: true }) as
@@ -4418,7 +4439,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const idleBase = mode === "armed-idle" ? realArmDepsAsync(() => config, selectedModeQualification) : undefined;
       const idleDeps: ArmDeps<true> | undefined = idleBase !== undefined ? {
         ...idleBase, ...(idleBase.sharedCommits ? passSharedCommits(openPrs) : {}),
-        ledgerLines: () => armLedgerLinesForPr(readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
+        ...armLedgerDepsForPr(() => readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
         headSha: (prUrl) => readArmHeadShaRest(prUrl, (args) => {
           const fresh = ghJsonForBuild(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
           if (fresh.state !== "open" || !fresh.auto_merge || fresh.head?.sha !== pr.headSha) {
@@ -4427,6 +4448,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           return fresh;
         }),
         armAuto: () => { throw new Error("Pull request is in clean status"); },
+        updateBranch: updateArmedBranch, // W1-T17999: askthebot #172 took its new head here, under a live arm
         armStanding: true, // W1-T5615: already armed, so a plan PR is not held here.
         mergeQueue: (prUrl) => baseBranchRequiresMergeQueueAsync(prUrl, readJsonImpl),
         mergeDirect: async (prUrl) => {
@@ -4546,6 +4568,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T4581 — a pre-existing GitHub auto-merge request can land without another arm attempt.
     stackPrerequisite: (pr) => stackPrerequisiteFromRest(pr.prUrl, ghJsonForBuild, pr.body),
     withdrawStackAutoMerge: (pr) => disarmImpl(pr.prUrl),
+    withdrawUnreviewedAutoMerge: (pr) => withdrawUnreviewedArm(pr.prUrl),
 
     readPlanFilingDiffAtHead: deps.readPlanFilingDiffAtHead,
     repairMissingTaskTrailer: async (pr, repair) => {
@@ -6995,7 +7018,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           ),
 
     // W1-T528 — the action half of W1-T520; see `SweepDeps.updateBranch`'s own doc.
-    updateBranch: (pr, onFailure) => updateBranchImpl(pr, onFailure),
+    updateBranch: (pr, onFailure) => updateBranchImpl(pr, onFailure, () => withdrawUnreviewedArm(pr.prUrl)), // W1-T17999
     readMergedRatchets: (pr) => readMergedRatchetsAsync(pr.prUrl, () => config),
     readMainChangedPaths: () => mainChangedPathsReader(() => config),
 
@@ -8880,12 +8903,16 @@ function reviewPostOutcome(row: Record<string, unknown> | undefined): "delivered
  *  OBSERVED 2026-11-20 on #19691 and #19721: a lane FAIL was delivered, a fix worker's in-round review then posted a
  *  cannot-evaluate pending for the same head and input two minutes later, and every release path read that hold as the
  *  newest row, so no review or fix ran again. */
-function newestFullVerdictRow(posted: ReadonlyArray<Record<string, unknown>>): Record<string, unknown> | undefined {
+function newestFullVerdictRow(posted: ReadonlyArray<Record<string, unknown>>, countRecorded = false): Record<string, unknown> | undefined {
   for (let i = posted.length - 1; i >= 0; i--) {
     const row = posted[i]!;
     const verdict = row.decision_verdict as ReviewVerdict | undefined;
     if (verdict?.cannotEvaluate === true) continue;
-    if (reviewPostOutcome(row) === "delivered" && verdict?.state === row.state) return row;
+    if (reviewPostOutcome(row) !== "delivered") continue;
+    if (verdict?.state === row.state) return row;
+    // W1-T18101: a verdict recorded from a GitHub comment carries only its criteria, so its state is the row's own. Only a
+    // reader asking whether the head already passed counts it: a re-post needs the full verdict.
+    if (countRecorded && row.review_source === "github-comment" && verdict !== undefined && verdict.state === undefined) return row;
   }
   return undefined;
 }
@@ -8995,7 +9022,7 @@ export function reviewAttemptsSettledFromDeliveredSuccess(
 ): OpenPrView | undefined {
   if (!delivered || pr.reviewState !== "success" || pr.priorReviewAttemptsForInput !== 0) return undefined;
   const posted = postedRowsForInput(pr, lines);
-  const row = newestFullVerdictRow(posted);
+  const row = newestFullVerdictRow(posted, true);
   if (row?.state !== "success" || typeof row.ts !== "string") return undefined;
   return { ...pr, priorReviewAttemptsForInput: posted.length, reviewInputLastAttemptAt: row.ts };
 }
@@ -10573,7 +10600,8 @@ export interface OpenPrView {
   reviewPendingOwnerDead?: boolean;
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
     "proof-withheld-exhausted" |
-    "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished";
+    "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished" |
+    "hold-unread";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
   reviewPendingOwnerRunId?: string;
@@ -14799,7 +14827,7 @@ export async function renumberPlanPrIds(
   deps: Pick<
     BuildSweepEffectsDeps,
     "owner" | "repo" | "log" | "planRepairGitImpl" | "worktreeAddImpl" | "worktreeRemoveImpl" | "planRepairReserveIdImpl" | "ghJsonImpl"
-  >,
+  > & Partial<Pick<BuildSweepEffectsDeps, "config" | "localRepoName">>,
 ): Promise<PlanRepairOutcome> {
   // The build's OWN plan-repair seams (W1-T3390's shard-repair rung cuts its worktree and runs its
   // git through the same members), defaulting as `buildSweepEffects` does — no seam shape of its own.
@@ -14810,7 +14838,9 @@ export async function renumberPlanPrIds(
     planRepairGitImpl: run = prHeadTreeGit(wt),
     worktreeAddImpl: add = worktreeAdd,
     worktreeRemoveImpl: remove = worktreeRemove,
-    planRepairReserveIdImpl: reserveId = (cwd, branch) => reservePlanRepairTaskId(cwd, branch, undefined, log),
+    planRepairReserveIdImpl: reserveId = (cwd, branch) => reservePlanRepairTaskId(cwd, branch, undefined, log,
+      { owner, repo, stateDir: deps.config === undefined ? undefined : join(deps.config.root, "state"),
+        ownRepository: () => ({ owner, repo: deps.localRepoName ?? repo }) }),
     ghJsonImpl: ghApi = ghJson,
   } = deps;
   const git = (cwd: string, args: readonly string[]): string => run("git", ["-C", cwd, ...args]);
@@ -15105,15 +15135,34 @@ export function planRepairGitRun(cwd: string): RemoteReserveDeps["run"] {
 }
 
 /** The allocator (`mintNextTaskId` over the worktree's plan) plus the remote reservation, holder
- *  `filingBranch` — the lane's own head, so task-id-existence's holder check reads it as the filer. */
+ *  `filingBranch` — the lane's own head, so task-id-existence's holder check reads it as the filer.
+ *  W1-T18017: with a `target`, a product repository's id takes the product's own prefix, and a plan destination's W1 id
+ *  is reserved in the instance's own repository, the one every other W1 writer reads. */
 export function reservePlanRepairTaskId(
   worktreePath: string,
   filingBranch: string,
-  run: RemoteReserveDeps["run"] = planRepairGitRun(worktreePath),
+  runImpl?: RemoteReserveDeps["run"],
   log?: (step: string, fields: Record<string, unknown>) => void,
+  target?: PlanRepairIdTarget,
 ): string {
-  const mint = mintNextTaskId({ planPath: join(worktreePath, "plan", "tasks.yaml") });
-  return reserveTaskIdRemote(mint.n, gatedRemoteRefReserver({ run, filingBranch, lane: "plan-repair", log })).taskId;
+  const namespace = target === undefined ? { kind: "core" as const } : repairTaskIdNamespace(worktreePath, target, target.stateDir, target.ownRepository);
+  if (namespace.kind === "refused") throw new Error(namespace.reason);
+  const ownCheckout = target?.ownCheckout ?? OWN_CHECKOUT;
+  const run = runImpl ?? planRepairGitRun(namespace.kind === "destination" ? ownCheckout : worktreePath);
+  const reserver = gatedRemoteRefReserver({ run, filingBranch, lane: "plan-repair", log });
+  if (namespace.kind === "product") return reserveTaskIdRemote(mintProductTaskId(namespace, run, () => []).n, reserver, productIdFormat(namespace)).taskId;
+  const plans = namespace.kind === "destination" ? [ownCheckout, worktreePath] : [worktreePath];
+  return reserveTaskIdRemote(Math.max(...plans.map((root) => mintNextTaskId({ planPath: join(root, "plan", "tasks.yaml") }).n)), reserver).taskId;
+}
+
+/** The repository of the pull request a repair reserves an id for, and the state directory that names the plan destination. */
+export interface PlanRepairIdTarget {
+  owner: string;
+  repo: string;
+  stateDir: string | undefined;
+  /** Test seams: the instance's own repository and the checkout that holds it. */
+  ownRepository?: () => { owner: string; repo: string };
+  ownCheckout?: string;
 }
 
 /** W1-T13830: {@link planRepairGitRun} awaited, over hostWorktreeGitAsync. A non-zero exit is an answer, not a throw. */
@@ -16063,7 +16112,7 @@ export function passedSinceListRead(
   pr: OpenPrView, listReadStartedAtMs: number | undefined, lines: ReadonlyArray<Record<string, unknown>>,
 ): boolean {
   if (listReadStartedAtMs === undefined) return false;
-  const row = newestFullVerdictRow(postedRowsForInput(pr, lines));
+  const row = newestFullVerdictRow(postedRowsForInput(pr, lines), true);
   return row?.state === "success" && Date.parse(String(row.ts)) > listReadStartedAtMs;
 }
 
@@ -16928,6 +16977,10 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
             return `checks green, the pending review's claim is orphaned (${pr.reviewPendingOwnerGoneReason}) — re-running the review ` +
               `lane on #${pr.prNumber}`;
           }
+          if (pr.reviewPendingOwnerGone === "hold-unread") {
+            return `checks green, the review passed but its task's hold could not be read (${pr.reviewPendingOwnerGoneReason}) — ` +
+              `re-running the review lane on #${pr.prNumber}`;
+          }
           const withheldLadder = withheldLadderOf(pr);
           if (withheldLadder?.rung === 2) {
             return `checks green, remudero-review owner proven dead and ${withheldLadder.reason} —re-running the review lane on #${pr.prNumber}`;
@@ -17185,6 +17238,14 @@ export function decideSweepArm(
     override,
     irreversible,
   );
+}
+
+/** W1-T17999 — the fleet's newest arm of this PR names another head, and no review passed the current one. PURE. */
+export function fleetArmIsForAnotherHead(pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha" | "reviewState">,
+  ledgerLines: ReadonlyArray<Record<string, unknown>>): boolean {
+  if (pr.reviewState === "success") return false;
+  const arm = ledgerLines.findLast((row) => row.step === "automerge.armed" && row.pr_url === pr.prUrl);
+  return arm !== undefined && typeof arm.head_sha === "string" && arm.head_sha !== pr.headSha;
 }
 
 /** One armed-and-stalled PR: both facts that make it stalled, carried together. */
@@ -20801,6 +20862,8 @@ export interface SweepDeps {
   stackPrerequisite?: (pr: OpenPrView) => StackPrerequisiteCheck;
   /** W1-T4581 — withdraw an already-armed PR whose declared parent chain is not fully merged. */
   withdrawStackAutoMerge?: (pr: OpenPrView) => DisarmOutcome | void | Promise<DisarmOutcome | void>;
+  /** W1-T17999 — withdraw the fleet's own arm from a head no review passed, unless GitHub itself requires that review. */
+  withdrawUnreviewedAutoMerge?: (pr: OpenPrView) => UnreviewedArmWithdrawal | Promise<UnreviewedArmWithdrawal>;
   /** W1-T4415 — mark one open draft PR ready for review. Called for EVERY draft, whatever its checks. */
   readyDraft?: (pr: OpenPrView) => void | Promise<void>;
   /** W1-T4838 — for each task whose latest `no_pr` verdict carries a CATEGORIZED worker refusal:
@@ -21499,8 +21562,9 @@ function repeatedInconclusiveProofAtInput(
     if ((row.state === "success" || row.state === "failure") && verdict?.cannotEvaluate !== true) byProof.clear();
     if (row.state !== "pending" || typeof row.run_id !== "string") continue;
     const seen = new Set<string>();
-    for (const { proof, proof_exec, load } of verdict?.criteria ?? []) {
-      if (proof_exec !== "inconclusive_load" || typeof proof !== "string" || seen.has(proof)) continue;
+    for (const { proof, proof_exec, load, slotWaitMs } of verdict?.criteria ?? []) {
+      // W1-T18020: a proof that only waited for a test slot never ran, so its wait says nothing about running it again.
+      if (proof_exec !== "inconclusive_load" || slotWaitMs !== undefined || typeof proof !== "string" || seen.has(proof)) continue;
       const recorded = recordedLoad1(load);
       if (recorded === undefined) continue;
       seen.add(proof);
@@ -21554,13 +21618,9 @@ export function withheldEvaluatorsForInput(
   });
   const latest = attempts.at(-1);
   const latestReviewer = latest === undefined ? undefined : reviewerRow(latest.runId);
-  const considered = ((latestReviewer?.execution_evidence as { assignment?: { value?: { routing?: { decision?: { considered?: unknown } } } } } |
-    undefined)?.assignment?.value?.routing?.decision?.considered);
-  const eligible = Array.isArray(considered)
-    ? [...new Set(considered.filter((entry): entry is { provider: WorkerProviderId; eligible: true } =>
-        entry !== null && typeof entry === "object" && (entry as { eligible?: unknown }).eligible === true &&
-        isWorkerProviderId((entry as { provider?: unknown }).provider)).map((entry) => entry.provider))]
-    : [];
+  // W1-T18003: a row written before it names its eligible providers inside a copy of the full evidence.
+  const eligible = Array.isArray(latestReviewer?.eligible_providers)
+    ? latestReviewer.eligible_providers.filter(isWorkerProviderId) : eligibleProvidersOf(latestReviewer?.execution_evidence) ?? [];
   // W1-T15447: the sweep's dispatch of the latest attempt (`sweep.post_review.attempt`, the same `review_attempt_id`) names
   // the exclusion the sticky reviewer added. That exclusion is not this ladder's reroute, so its unhonoured mark is none of
   // the ladder's exhaustion: the run names the origin, and the evidence-only sticky row is never read.
@@ -21690,8 +21750,11 @@ function pendingProofRetryDecision(
     }
   }
 
-  const recorded = inconclusive.map(criterion => recordedLoad1(criterion.load)).filter((n): n is number => n !== undefined);
-  if (recorded.length !== inconclusive.length) return undefined;
+  // W1-T18020: a proof that never got a test slot met no load, so it has no load to fall below: it waits again.
+  const ran = inconclusive.filter(criterion => criterion.slotWaitMs === undefined);
+  if (ran.length === 0) return { cause: "inconclusive-load" };
+  const recorded = ran.map(criterion => recordedLoad1(criterion.load)).filter((n): n is number => n !== undefined);
+  if (recorded.length !== ran.length) return undefined;
   const currentLoad = sample().load1;
   const recordedLoad = Math.min(...recorded);
   if (currentLoad !== undefined && currentLoad < recordedLoad) return { cause: "inconclusive-load" };
@@ -21823,6 +21886,33 @@ export function orphanedOwnerRetryView<T extends Pick<SweepPrView, "reviewState"
   return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "owner-orphaned", reviewPendingOwnerGoneReason: run };
 }
 
+/** bound kind: calibrated — the first wait before a pass held on an unread task hold is reviewed again; it doubles with every
+ *  held pass of the head. OBSERVED 2026-12-22: #23126, #23182 and #23174 each passed, met one failed read, and stayed pending
+ *  for hours, because the finished run's claim refused every re-run. */
+export const UNREAD_HOLD_RETRY_MS = 10 * 60_000;
+/** BACKSTOP, bound kind: calibrated — the longest that wait grows, so a read that fails all day costs at most one review an hour. */
+export const UNREAD_HOLD_RETRY_MAX_MS = 60 * 60_000;
+
+/** A pending status whose own run ended by holding its pass on a task hold it could not read owns nothing. The head is
+ *  reviewed again after a wait, and the hold is read again before anything posts. A hold that was read and is set stays. */
+export function unreadHoldRetryView<T extends Pick<SweepPrView, "reviewState" | "headSha" | "prNumber" | "prUrl" | "taskId" |
+  "reviewPendingOwnerDead" | "reviewPendingOwnerGone" | "reviewPendingOwnerGoneReason" | "reviewPendingStatusRunId" |
+  "reviewPendingOwnerRunId" | "reviewPendingHeartbeatFresh">>(pr: T, lines: ReadonlyArray<Record<string, unknown>>, now: number): T {
+  if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead === true) return pr;
+  const key = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
+  const rows = lines.filter((row) => row.head_sha === pr.headSha && reviewRowNamesPr(row, key, pr.prUrl));
+  const newest = rows.findLast((row) => row.step === "review.pending_posted" || row.step === "review.dispatch_hold_held");
+  if (newest?.step !== "review.dispatch_hold_held" || newest.outcome !== "pending" ||
+      !isUnreadHoldRefusal(String(newest.reason ?? ""))) return pr;
+  const run = pr.reviewPendingStatusRunId ?? pr.reviewPendingOwnerRunId;
+  if (run !== undefined && run !== newest.run_id) return pr;
+  const held = rows.filter((row) => row.step === "review.dispatch_hold_held").length;
+  const wait = Math.min(UNREAD_HOLD_RETRY_MS * 2 ** (held - 1), UNREAD_HOLD_RETRY_MAX_MS);
+  if (!(now - Date.parse(String(newest.ts)) >= wait)) return pr;
+  return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "hold-unread", reviewPendingHeartbeatFresh: undefined,
+    reviewPendingOwnerGoneReason: `held pass ${held} on this head, retried after ${wait / 60_000}m` };
+}
+
 /** W1-T14872 — the pending claim read against its reviewer's heartbeat ({@link reviewClaimHeartbeat}): a silent or vanished
  *  reviewer orphans the claim as a derived cause (no proof of death, so the alongside-CI row never reads it); a fresh one
  *  marks the claim live, which no ceiling releases. */
@@ -21878,7 +21968,8 @@ function promiseHarvestRetryView(
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "start-failed", reviewPendingOwnerGoneReason: started.standing }
     : pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === undefined
-      ? { ...pr, reviewPendingOwnerGone: "owner-pid-dead" } : orphanedOwnerRetryView(heartbeatRetryView(pr, heartbeats, now), lines, { now });
+      ? { ...pr, reviewPendingOwnerGone: "owner-pid-dead" }
+      : unreadHoldRetryView(orphanedOwnerRetryView(heartbeatRetryView(pr, heartbeats, now), lines, { now }), lines, now);
   // W1-T13945: a pending status with no live owner and a repeated withheld verdict at this input climbs the ladder.
   const ladder = result.reviewState === "pending" ? reviewWithheldLadder(result, lines) : undefined;
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
@@ -24362,7 +24453,7 @@ export function gateScopeExceededPaths(pr: Pick<OpenPrView, "ciFailures">): stri
 }
 
 /** The quoted path list a canonical-task-scope-exceeded message names after its merge-base scope phrase, in order. */
-function mergeBaseScopeQuotedPaths(message: string): string[] {
+export function mergeBaseScopeQuotedPaths(message: string): string[] {
   const listed = message.split(/ outside its merge-base scope: /)[1] ?? "";
   const paths: string[] = [];
   for (const quoted of listed.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
@@ -31654,6 +31745,29 @@ async function runSweepPinned(
         });
       }
     }
+    // W1-T17999 — an arm the fleet took for one head stays live when any writer pushes another. Where GitHub does not
+    // require the review, it would merge that head on CI alone. An arm no fleet row made (an operator's own, or
+    // Dependabot's workflow) is not the fleet's to withdraw, and an operator hold owns its own withdrawal.
+    if (deps.dryRun !== true && pr.autoMergeArmed === true && deps.withdrawUnreviewedAutoMerge && stackParentWithdrawal === undefined &&
+        automergeHoldFromLedger(ledgerLines, pr.prNumber) === undefined && fleetArmIsForAnotherHead(pr, ledgerLines)) {
+      let outcome: UnreviewedArmWithdrawal;
+      let withdrawalError: string | undefined;
+      try {
+        outcome = await deps.withdrawUnreviewedAutoMerge(pr);
+      } catch (error) {
+        // A call that threw is a withdrawal that did not happen: the row below says so and carries its error.
+        outcome = "failed";
+        withdrawalError = String((error as Error)?.message ?? error);
+      }
+      if (outcome !== "review-required") {
+        log(disarmOutcomeWithdrawn(outcome) ? "automerge.disarmed" : "automerge.disarm_skipped", {
+          task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, outcome,
+          reason: `the fleet armed another head and review is ${pr.reviewState} at this one, which GitHub does not require`,
+          ...(withdrawalError === undefined ? {} : { error: withdrawalError }),
+        });
+        if (disarmOutcomeWithdrawn(outcome)) pr = { ...pr, autoMergeArmed: false };
+      }
+    }
     // W1-T4633 — an unmet-dependency close withheld on an indeterminate credit read is recorded,
     // never silent: the PR stays open under whatever other row now matches it.
     if (pr.planResequenceHeld !== undefined) {
@@ -38072,8 +38186,8 @@ const reclaimedOffListReviews = new Map<Promise<void>, ReviewRegistration>();
 /**
  * W1-T16880 — A STUCK REVIEW OF A MERGED OR CLOSED PULL REQUEST IS RECLAIMED TOO. The open-PR walk above never visits a
  * review whose PR merged or closed while it hung (#22201's landing review, 2026-12-13), so it stayed registered: counted
- * by the restart drain, a running review lane, and its head held. A review past the pending ceiling whose PR is missing
- * from the pass's open list is read live at act time; only a read naming it merged or closed aborts it. An open,
+ * by the restart drain, a running review lane, and its head held. A review whose PR is missing from the pass's open list
+ * is read live at act time (a landing review only past the pending ceiling); only a read naming it merged or closed aborts it. An open,
  * unreadable or unwired read leaves it. Aborted, it releases as the open-PR walk does: its head when it settles, and
  * the registration itself on the next pass if it never does.
  */
@@ -38106,7 +38220,9 @@ async function reclaimStuckOffListReviews(queuePrs: readonly OpenPrView[], deps:
     const prNumber = review.prNumber;
     if (prNumber === undefined || listed.has(prNumber) || abortedOnList.has(settled) || reclaimedOffListReviews.has(settled)) continue;
     const ageMs = now - review.admittedAtMs;
-    if (ageMs < ceilingMs) continue;
+    // A lane's review of a pull request that merged or closed can post nothing, so it ends at once. A landing review
+    // expects its pull request to merge, so it keeps the ceiling.
+    if (review.kind === LANDING_REVIEW_KIND && ageMs < ceilingMs) continue;
     const view: OpenPrView = { ...listedPr, prNumber, prUrl: listedPr.prUrl.replace(/\d+\/?$/, `${prNumber}`),
       headSha: review.headSha ?? "", taskId: review.taskId };
     const live = await Promise.resolve().then(() => read(view)).catch((): LiveStateResult => ({ ok: false }));
