@@ -15,7 +15,8 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
  * picture changed: the ids it cites, which of them have merged credit, and the hold's own condition text. Merged
  * credit is a `Remudero-Task:` trailer or a `(<id>) (#<n>)` squash subject on origin/main. A hold can also wait on
  * a serve, a switch or elapsed time, which no git read proves, so `prerequisites-merged` is a release CANDIDATE for
- * the operator, never a release: this module writes ledger rows only.
+ * the operator, never a release: this module writes ledger rows only. hold-release.ts ends the holds that name a
+ * machine-readable condition.
  */
 
 export const HOLD_READINESS_STEP = "dispatch_hold.readiness";
@@ -25,7 +26,8 @@ export const HOLD_READINESS_FIRST_DELAY_MS = 600_000;
 
 const TASK_ID = /\b[A-Z][A-Z0-9]*-T\d+\b/g;
 const TRAILER_ID = /^Remudero-Task: ([A-Z][A-Z0-9]*-T\d+)\s*$/gm;
-const SUBJECT_ID = /\(([A-Z][A-Z0-9]*-T\d+)\) \(#\d+\)\s*$/gm;
+// A plan commit files or amends the task its subject names, so it is never merged credit for that task.
+const SUBJECT_ID = /^(?!plan\b|[a-z]+\(plan\)).*\(([A-Z][A-Z0-9]*-T\d+)\) \(#\d+\)\s*$/gm;
 const HELD_LINE = /^[^:]+\.yaml:\d+:\s*dispatch_hold:\s*true\b/;
 const CONDITION_MAX_CHARS = 400;
 
