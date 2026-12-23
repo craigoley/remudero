@@ -1516,7 +1516,7 @@ async function prepareHostedProofs(comparison: Extract<ProofReuseComparison, { e
   }
   const snapshot = startProofAudit(path, input.headSha);
   const reuse = new Set([...passes].filter(([proof, outcome]) => !shared.has(proof) && baseMatches &&
-    (base === undefined || ["fail", "no-match", "ABSENT"].includes(outcome.base)) &&
+    (base === undefined || ["fail", "no-match", "ABSENT", "COULD NOT LINK"].includes(outcome.base)) &&
     !auditSelects(input.headSha, proof, snapshot.share)).map(([proof]) => proof));
   const elapsed = new Map<string, number>(), inconclusive = new Set<string>(), audited = new Set<string>(), reused = new Set<string>();
   const reported = new Set<string>();

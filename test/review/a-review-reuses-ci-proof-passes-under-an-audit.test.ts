@@ -79,7 +79,7 @@ test("ends", async () => {
   const digests = gate.executorDigestsAt(checkout.dir);
   const review = async (proofs: string[], options: {
     hosted?: Array<"pass" | "fail" | "executed_stale" | undefined>; overrides?: Record<string, unknown>;
-    runHead?: string; diff?: string; repository?: string; grepBase?: boolean;
+    hostedBase?: string; runHead?: string; diff?: string; repository?: string; grepBase?: boolean;
   } = {}) => {
     const acceptance = proofs.map((p, index) => ({ claim: `marker ${index} exists`, proof: p }));
     const body = `## Acceptance\n${acceptance.map(c => `- claim: ${c.claim}\n  proof: ${c.proof}`).join("\n")}\n`;
@@ -90,7 +90,7 @@ test("ends", async () => {
     const line = gate.resultLine({ format: gate.RESULT_FORMAT, head_sha: headSha, base_sha: recordBaseSha, body_digest: sha(body),
       executor_digest: digests.executor_digest, workflow_digest: digests.workflow_digest,
       proofs: proofs.flatMap((p, index) => hosted[index] === undefined ? [] : [{ proof: p, verdict: hosted[index],
-        head: hosted[index] === "fail" ? "fail" : "pass", base: hosted[index] === "executed_stale" ? "pass" : "no-match" }]),
+        head: hosted[index] === "fail" ? "fail" : "pass", base: hosted[index] === "executed_stale" ? "pass" : options.hostedBase ?? "no-match" }]),
       ...options.overrides });
     const rows: Array<Record<string, unknown>> = [];
     const repository = options.repository ?? repo;
@@ -304,6 +304,24 @@ test("W1-T18403 criterion 3: the shadow row counts a proof without a result apar
   assert.deepEqual([shadow.agreed, shadow.disagreed, shadow.no_result], [1, 0, 1]);
   assert.deepEqual((shadow.proofs as Array<Record<string, unknown>>).map(p => [p.proof, p.host, p.agree]),
     [[endedProof, "inconclusive_load", undefined], [proof(0), "executed_pass", true]]);
+});
+
+test("W1-T18404 criterion 1: a hosted pass whose test cannot link at the merge-base is reused outside the audit, and an unexplained gap is not", async t => {
+  const f = fixture(t, true);
+  await f.review(training);
+  const { audited, reused } = sampledProofs(f.advance());
+  const recordedBase = (line: string): string => gate.recordedProofOutcome({ proof: reused, status: 0, stdout: `verdict:    pass\nbase:       ${line}\n` }).base;
+  const linked = recordedBase("COULD NOT LINK — base lacks export(s) added (src/a.ts) that the PR adds — the test cannot link there, a genuine miss");
+  const { result, shadow } = await f.review([reused, audited], { hostedBase: linked });
+  assert.deepEqual(result.criteria.map(c => [c.proof_exec, c.met]), [["executed_pass", true], ["executed_pass", true]]);
+  assert.deepEqual(shadow.reused_proofs, [reused]);
+  assert.deepEqual(shadow.audited_proofs, [audited], "the random audit covers these proofs like all others");
+
+  for (const line of ["COULD NOT EXECUTE — spawn node ENOENT — an environment gap, never", "UNKNOWN — a merge-base worktree could not be created"]) {
+    const gap = await f.review([reused, audited], { hostedBase: recordedBase(line) });
+    assert.deepEqual(gap.shadow.reused_proofs, [], line);
+    assert.equal(gap.result.proofUniqueRuns, 4, line);
+  }
 });
 
 test("an unavailable audit state leaves the hosted pass to the host executor", async t => {
