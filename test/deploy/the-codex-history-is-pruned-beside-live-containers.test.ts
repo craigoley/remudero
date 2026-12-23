@@ -132,9 +132,10 @@ test("a Codex writer that shares the databases never fails while a large backlog
 
 test("a batch ends when its time is up, also when its threads take far longer to delete than the batch before", (t) => {
   const h = home(t);
-  // Quick threads first, so the batch grows to its full 100. Then 100 threads that each keep SQLite counting for a while.
+  // Quick threads first, so the batch grows to its full 100. Then 100 threads that each keep SQLite counting for a while,
+  // one of them alone for longer than a batch may take.
   h.state.exec(`CREATE TRIGGER slow AFTER DELETE ON threads WHEN old.id LIKE 'slow-%' BEGIN
-    SELECT (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200000) SELECT count(*) FROM c); END`);
+    SELECT (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < iif(old.id = 'slow-50', 2000000, 200000)) SELECT count(*) FROM c); END`);
   h.state.exec("BEGIN"); h.history.exec("BEGIN");
   for (let i = 0; i < 155; i++) thread(h, `quick-${i}`, 30);
   for (let i = 0; i < 100; i++) thread(h, `slow-${i}`, 30);

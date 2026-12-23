@@ -19,7 +19,8 @@
 //
 // NEVER WAITS LONG, NEVER MAKES CODEX WAIT LONG. Codex gives up on a locked database after 5 seconds. A batch adapts to
 // about BATCH_TARGET_MS and also ends there: its size comes from the one before, and the next threads can be far larger
-// (on 2026-12-23 one batch held the lock for 8.9 s). The lock is then free for at least as long as it was held. A delete that would scan a table of more than SCAN_MAX_ROWS rows
+// (on 2026-12-23 one batch held the lock for 8.9 s). The threads ahead are read first, with no lock, so the disk's slow
+// part is over when the lock is taken. The lock is then free for at least as long as it was held. A delete that would scan a table of more than SCAN_MAX_ROWS rows
 // is refused, before it starts and again under each lock (Codex has tables that cascade from `threads` with
 // no index on the reference).
 // The write-ahead log is checkpointed as it goes, and a log that readers keep from being checkpointed
@@ -190,6 +191,17 @@ function boundOne(stateDb, historyDbs) {
     if (dryRun) return;
 
     const read = db.prepare("SELECT rollout_path FROM main.threads WHERE id = ? AND updated_at < ?");
+    const rowsOf = history.map((t) => db.prepare(`SELECT * FROM ${t} WHERE thread_id = ?`));
+    /** The next threads, as many as can be read in BATCH_TARGET_MS, and one at least. Reading brings their pages into memory. */
+    const readAhead = () => {
+      const from = Date.now(), ids = [];
+      while (ids.length < batch && next + ids.length < gone.length && (ids.length === 0 || Date.now() - from < BATCH_TARGET_MS)) {
+        const id = gone[next + ids.length];
+        for (const rows of rowsOf) for (const _row of rows.iterate(id));
+        ids.push(id);
+      }
+      return ids;
+    };
     const drop = [...history.map((t) => db.prepare(`DELETE FROM ${t} WHERE thread_id = ?`))];
     const dropThread = db.prepare("DELETE FROM main.threads WHERE id = ? AND updated_at < ?");
     const shrinks = schemas.map(([schema]) => schema).filter((schema) => pragma(db, schema, "auto_vacuum") === 2);
@@ -213,7 +225,7 @@ function boundOne(stateDb, historyDbs) {
       giveBack();
       while (next < gone.length) {
         if (Date.now() >= deadline) throw new Stop("the time budget is spent");
-        const ids = gone.slice(next, next + batch);
+        const ids = readAhead();
         const { value, heldMs } = locked(db, (late) => {
           const grown = large();
           if (grown !== undefined) throw new Stop(`${grown}, which a delete scans, grew past ${SCAN_MAX_ROWS} rows`);
