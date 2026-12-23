@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
-import type { Escalation } from "./escalate.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 
 /**
@@ -82,6 +81,12 @@ interface MinutesState {
 
 interface MinutesVerdict { atMs: number; over: boolean }
 
+/** The notice as lib/escalate.ts takes it. Its own type, since an import from there would close a module cycle. */
+export interface ActionsMinutesNotice {
+  class: "MANUAL"; taskId: string; summary: string; detail: string; recommendation: string; consequence: string; headDedup: "independent";
+  options: Array<{ label: string; detail: string; kind: { type: "operator-only" } }>;
+}
+
 export interface ActionsMinutesPorts {
   stateDir: string;
   clock?: Clock;
@@ -90,7 +95,7 @@ export interface ActionsMinutesPorts {
   /** Hands one growth incident to triage, which drafts the task for the repository it names. */
   handoff: (h: { id: string; raw: string; origin: string }) => void;
   openIncidentOrigins: () => ReadonlySet<string>;
-  escalate: (e: Escalation) => string;
+  escalate: (e: ActionsMinutesNotice) => string;
   closeIssue: (url: string, comment: string) => unknown;
   readsPerPass?: number;
 }
@@ -423,7 +428,7 @@ async function handOffGrowth(ports: ActionsMinutesPorts, reader: MinutesReader, 
   ports.log(ACTIONS_MINUTES_GROWTH_STEP, { ...row, outcome: "handed-off" });
 }
 
-function spendNotice(p: MonthProjection, repos: ReadonlyArray<{ repo: string; cost: number }>, jobs: ReadonlyArray<{ repo: string; key: string; cost: number }>): Escalation {
+function spendNotice(p: MonthProjection, repos: ReadonlyArray<{ repo: string; cost: number }>, jobs: ReadonlyArray<{ repo: string; key: string; cost: number }>): ActionsMinutesNotice {
   const spent = p.used >= INCLUDED;
   const extra = Math.round((p.projected - INCLUDED) / 1000);
   return {
@@ -454,7 +459,7 @@ function usedBeforeWatch(state: MinutesState): boolean {
   return costOf(state.slices.filter((s) => s.startMs >= monthStart(first) && endOf(s) <= first)) >= INCLUDED;
 }
 
-async function settleNotice(ports: ActionsMinutesPorts, state: MinutesState, p: MonthProjection, counting: boolean, notice: () => Escalation): Promise<void> {
+async function settleNotice(ports: ActionsMinutesPorts, state: MinutesState, p: MonthProjection, counting: boolean, notice: () => ActionsMinutesNotice): Promise<void> {
   const open = state.notice;
   if (open !== undefined && (open.month !== p.month || p.recovered)) {
     if (open.url !== "") await ports.closeIssue(open.url, open.month !== p.month ? "A new billing month started."
