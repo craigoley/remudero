@@ -113,6 +113,7 @@ export type LintCheck =
   | "needs-input"
   | "after-check-missing"
   | "production-caller"
+  | "operator-build"
   | "verb-registry-files";
 export type LintSeverity = "block" | "warn";
 
@@ -1732,6 +1733,30 @@ export function creditedFileCoverageViolations(task: Task, opts: LintOpts = {}):
         "advisory elsewhere by design and this does not refuse the build.",
     },
   ];
+}
+
+// ── OPERATOR-BUILD (W1-T13159 — a task the fleet cannot push says so when it is filed) ──
+
+/** W1-T5351: the `files:` entries under `.github/workflows/`, which the fleet App cannot push. drain.ts holds a task by
+ *  this same predicate and re-exports it, so the finding and the hold cannot disagree. */
+export function workflowPaths(t: Task): string[] {
+  return (t.files ?? []).filter((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
+}
+
+/** WARN only, and only for a record this diff adds or changes: `blockedDisposition` is the context those passes set.
+ *  `operator_build: true` acknowledges the wait and lifts this finding, never the hold. */
+function operatorBuildViolations(task: Task, opts: LintOpts): LintViolation[] {
+  if (opts.blockedDisposition === undefined || NON_OPEN_FILING_STATUSES.has(task.status)) return [];
+  if ((task as { operator_build?: unknown }).operator_build === true) return [];
+  const paths = workflowPaths(task);
+  if (paths.length === 0) return [];
+  const one = paths.length === 1;
+  return [{
+    check: "operator-build",
+    severity: "warn",
+    message: `${paths.join(", ")} ${one ? "is a workflow file" : "are workflow files"}: the fleet cannot push ${one ? "it" : "them"} (W1-T5351), ` +
+      "so this task waits for an operator build. Split the workflow edit into its own task, or declare `operator_build: true`.",
+  }];
 }
 
 // ── VERB-REGISTRY-FILES (W1-T13382 — a task adding a COMMANDS verb declares the registries it touches) ──
@@ -4304,6 +4329,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...creditedTestPathViolations(task, opts));
   violations.push(...creditedFileCoverageViolations(task, opts));
   violations.push(...verbRegistryFilesViolations(task));
+  violations.push(...operatorBuildViolations(task, opts));
   violations.push(...sharedProofViolations(task));
   violations.push(...unboundCriterionViolations(task, opts));
   violations.push(...proofBaseDiscriminationViolations(task, opts));
