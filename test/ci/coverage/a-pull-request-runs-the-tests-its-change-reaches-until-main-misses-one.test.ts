@@ -35,8 +35,9 @@ function scratch(kind: string): string {
 
 // ---- the decision ----------------------------------------------------------------------------------------------
 
-/** GitHub's test merge of a pull request that changes `files`; `refs` is what GitHub lists under the switch's name. */
-function pullRequest(files: string[], refs: string | null = "") {
+/** GitHub's test merge of a pull request that changes `files`; `refs` is what GitHub lists under the switch's name.
+ *  With `taken`, the head is a merge of main after main changed those files; `gh` replaces one of GitHub's answers. */
+function pullRequest(files: string[], refs: string | null = "", taken: { files: string[]; gh?: Record<string, string | null> } | null = null) {
   const repo = gitRepo({ kind: "t18396", seedCommit: false });
   owned.push(repo.dir);
   const commit = (paths: string[], message: string) => {
@@ -52,10 +53,21 @@ function pullRequest(files: string[], refs: string | null = "") {
   commit(files, "feature");
   repo.git("checkout", "-q", "main");
   // Main's own change of the test setup is main's to test: it never counts against the pull request.
-  commit(["test/setup/x.ts"], "main moves");
+  commit(taken?.files ?? ["test/setup/x.ts"], "main moves");
+  const base = repo.git("rev-parse", "HEAD^1");
+  if (taken) {
+    repo.git("checkout", "-q", "feature");
+    // A file both sides changed is a conflict, settled by hand for the pull request's own side.
+    repo.git("merge", "-q", "--no-ff", "-X", "ours", "-m", "merge main", "main");
+    repo.git("checkout", "-q", "main");
+  }
   repo.git("merge", "-q", "--no-ff", "-m", "GitHub's test merge", "feature");
   const run = ((command: string, args: string[], options: object) => {
-    if (command === "git") return spawnSync("git", args, { ...options, cwd: repo.dir });
+    // Every commit is already here, so a fetch has nothing to bring.
+    if (command === "git") return args[0] === "fetch" ? { status: 0, stdout: "", stderr: "" } : spawnSync("git", args, { ...options, cwd: repo.dir });
+    const answers: Record<string, string | null> = { "compare/main...": "behind", "ci.yml/runs?": "completed success", "compare/": base, ...taken?.gh };
+    const known = taken && Object.keys(answers).find((part) => args[1]!.includes(part));
+    if (known) return answers[known] === null ? { status: 1, stdout: "", stderr: "HTTP 502" } : { status: 0, stdout: `${answers[known]}\n`, stderr: "" };
     if (args[1]!.includes("/git/matching-refs/")) return refs === null ? { status: 1, stdout: "", stderr: "HTTP 502" } : { status: 0, stdout: `${refs}\n`, stderr: "" };
     return { status: 1, stdout: "", stderr: `unscripted: ${args[1]}` };
   }) as unknown as typeof spawnSync;
@@ -79,6 +91,21 @@ test("W1-T18396: a change to how tests run, or an unread answer, runs the whole 
   const again = pullRequest(["src/feature.ts"]).answer(2);
   assert.deepEqual(again, { decision: "full", reason: "someone asked for this run again, so it runs everything" });
   assert.equal(pullRequest(["src/feature.ts"], "refs/rmd-switch/affected-tests-off-note").answer().decision, "narrow", "only the exact name is the switch");
+
+  // A clean refresh keeps its own answer: main changed the lockfile, although the pull request did not.
+  const refresh = (files: string[], gh?: Record<string, string | null>, own = ["src/feature.ts"]) => pullRequest(own, "", { files, gh }).answer();
+  assert.deepEqual(refresh(["package-lock.json"]), { decision: "full", reason: "main changed how tests are run or chosen: package-lock.json" });
+  assert.equal(refresh(["src/other.ts"]).kind, "refresh", "the same refresh of a harmless main is short");
+  for (const [part, answer, reason] of [["compare/main...", null, /HTTP 502/], ["compare/main...", "", /is unread$/], ["ci.yml/runs?", null, /HTTP 502/],
+    ["ci.yml/runs?", "", /is unread$/], ["compare/", "", /unreadable$/]] as Array<[string, string | null, RegExp]>) {
+    const doubt = refresh(["src/other.ts"], { [part]: answer });
+    assert.equal(doubt.decision, "full", `${part} answers ${answer}`);
+    assert.match(doubt.reason, reason);
+  }
+  // A head known to be no clean refresh is judged by its own files, like any other.
+  for (const [name, answer] of [["a red previous head", refresh(["src/other.ts"], { "ci.yml/runs?": "completed failure" })],
+    ["a merge of another branch", refresh(["src/other.ts"], { "compare/main...": "diverged" })],
+    ["a conflict settled by hand", refresh(["src/a.ts"], {}, ["src/a.ts"])]] as Array<[string, { kind?: string }]>) assert.equal(answer.kind, "affected", name);
 });
 
 // ---- the workflow ----------------------------------------------------------------------------------------------

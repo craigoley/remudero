@@ -46,7 +46,7 @@ function call(command, args, run) {
   const r = run(command, args, { encoding: "utf8", timeout: CALL_TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024 });
   if (r.status !== 0) {
     const detail = ((r.stderr ?? "") || (r.stdout ?? "") || (r.error ? String(r.error.message) : "")).trim().slice(0, 200);
-    throw new Error(`${command} ${args.slice(0, 2).join(" ")} failed: ${detail}`);
+    throw Object.assign(new Error(`${command} ${args.slice(0, 2).join(" ")} failed: ${detail}`), { status: r.status });
   }
   return r.stdout;
 }
@@ -72,6 +72,8 @@ export function decide({ repo, base = "main", run = spawnSync, attempt = 1 }) {
 
     const refresh = decideRefresh({ repo, base, run });
     if (refresh.decision === "narrow") return { ...refresh, kind: "refresh" };
+    // A clean refresh keeps its own answer, and an unread one is a doubt: only a head known to be no refresh goes on.
+    if (!refresh.ordinary) return full(refresh.reason);
 
     if (attempt > 1) return full("someone asked for this run again, so it runs everything");
     const tested = call("git", ["rev-parse", "HEAD^1"], run).trim();
@@ -87,38 +89,49 @@ export function decide({ repo, base = "main", run = spawnSync, attempt = 1 }) {
   }
 }
 
-/** Is HEAD's pull request head nothing but a clean merge of main into a head whose CI passed? */
+/** Is HEAD's pull request head nothing but a clean merge of main into a head whose CI passed? `ordinary` marks a full
+ *  answer that says no, so `decide` may judge the head by its own files; a full answer without it is final. */
 export function decideRefresh({ repo, base = "main", run = spawnSync }) {
   const git = (...args) => call("git", args, run);
   const api = (path, jq) => call("gh", ["api", `repos/${repo}/${path}`, "--jq", jq], run).trim();
   const full = (reason) => ({ decision: "full", reason });
+  const ordinary = (reason) => ({ ...full(reason), ordinary: true });
   try {
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "")) return full("the repository name is missing");
     const tested = git("rev-parse", "HEAD^1").trim();
     const head = git("rev-parse", "HEAD^2").trim();
     const parents = commitParents(git("cat-file", "-p", head));
-    if (parents.length !== 2 || !parents.every((sha) => SHA.test(sha))) return full("the head is not a merge of two commits");
+    if (parents.length !== 2 || !parents.every((sha) => SHA.test(sha))) return ordinary("the head is not a merge of two commits");
     const [previous, taken] = parents;
 
     // "behind" or "identical": every commit of `taken` is already on main.
     const onMain = api(`compare/${base}...${taken}?per_page=1`, ".status");
-    if (onMain !== "behind" && onMain !== "identical") return full(`the commit merged in is not on ${base} (${onMain || "unread"})`);
+    if (!onMain) return full(`whether the commit merged in is on ${base} is unread`);
+    if (onMain !== "behind" && onMain !== "identical") return ordinary(`the commit merged in is not on ${base} (${onMain})`);
 
     // GitHub lists the newest run first. A re-run keeps its id, so the newest run is the head's current answer.
     const ci = api(`actions/workflows/ci.yml/runs?head_sha=${previous}&event=pull_request&per_page=1`,
       '.workflow_runs[0] | "\\(.status) \\(.conclusion)"');
-    if (ci !== "completed success") return full(`CI on the previous head ${previous} did not pass (${ci || "unread"})`);
+    if (!ci) return full(`CI on the previous head ${previous} is unread`);
+    if (ci !== "completed success") return ordinary(`CI on the previous head ${previous} did not pass (${ci})`);
 
     const from = api(`compare/${taken}...${previous}?per_page=1`, ".merge_base_commit.sha");
     if (!SHA.test(from)) return full("the previous head's merge base with main is unreadable");
     git("fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none", "origin", from, taken, previous);
 
-    // A conflict exits 1 and throws; a hand edit inside the merge gives another tree.
+    // A conflict exits 1; a hand edit inside the merge gives another tree.
     // `merge-tree --merge-base` needs git 2.40 and the fleet's reviewers run 2.39, so each side becomes a commit on `from`.
     const onFrom = (sha) => git("-c", "user.name=refresh-short-run", "-c", "user.email=refresh-short-run@example.invalid",
       "commit-tree", `${sha}^{tree}`, "-p", from, "-m", "one side of the merge").trim();
-    const merged = git("merge-tree", "--write-tree", onFrom(previous), onFrom(taken)).split("\n", 1)[0];
-    if (merged !== git("rev-parse", `${head}^{tree}`).trim()) return full("the head differs from the automatic merge, so it holds an edit of its own");
+    const sides = [onFrom(previous), onFrom(taken)];
+    let merged;
+    try {
+      merged = git("merge-tree", "--write-tree", ...sides).split("\n", 1)[0];
+    } catch (error) {
+      if (error.status !== 1) throw error;
+      return ordinary("the merge of main had a conflict, so the head holds an edit of its own");
+    }
+    if (merged !== git("rev-parse", `${head}^{tree}`).trim()) return ordinary("the head differs from the automatic merge, so it holds an edit of its own");
 
     // Up to the main this run tests against, which may be newer than the one the branch took in.
     const changed = git("diff", "--name-only", "--no-renames", "-z", from, tested).split("\0").filter(Boolean);
