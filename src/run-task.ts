@@ -1227,6 +1227,7 @@ import {
   type RunRetroPrepublishPreflightOptions,
   type RetroPrepublishProvenance,
 } from "./lib/retro-preflight.js";
+import { applyRetroDraft, dropRetroDraft, readRetroDraft, retroDraftPatch, saveRetroDraft, type RetroDraft } from "./lib/retro-draft.js";
 import { recordHostedOutcome } from "./lib/retro-suite-reads.js";
 import {
   openRetroPrBlocking,
@@ -23712,8 +23713,14 @@ async function retroCommand(
   const retroSkillEvalYield = opts.recycleYield;
   const skillEvalInput = skillEvalProductionInput(checkoutRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk,
     { loadConfig: () => config, signal: retroSkillEvalYield });
-  await reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
-    (proposalId, approval, runId) => evaluateStagedSkillDraft(proposalId, approval, skillEvalInput, runId)), say);
+  // W1-T18445: a restart can end a retro during its check. The next automated one takes the finished draft up, so it waits
+  // for no draft eval and spawns no Architect; the next fresh retro runs the eval.
+  const draftPath = join(config.root, "state", "retro-draft.json");
+  const keptDraft = opts.automated ? readRetroDraft(draftPath, { markerTs: marker?.ts, nowMs: retroReadStartedMs }, log) : undefined;
+  if (!keptDraft) {
+    await reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
+      (proposalId, approval, runId) => evaluateStagedSkillDraft(proposalId, approval, skillEvalInput, runId)), say);
+  }
   if (retroYielded("pre-start:skill-eval", runId)) return 1;
   // W1-T2601: THE RETIREMENT ARM'S ONE CALL SITE. `retireSettledFollowups` (lib/retro.ts) shipped
   // with W1-T2563, tested, and with ZERO production callers — the producer above was wired and its
@@ -23811,8 +23818,31 @@ async function retroCommand(
   const prompt = retroPrompt(report, calibrationTable(gather.byType), runId, true);
   // W1-T13946: the phase a throw lands in while the yield still applies; publication (below the preflight) never yields.
   let yieldPhase: RetroRecycleYieldPhase | undefined = "synthesis";
+  // `ts` is the CONSUMED CURSOR, never `now()` where the cursor is newer: a capped pass hands its
+  // remainder to the next one, and stamping `now()` would jump past runs this pass never read.
+  // The comparison keeps it MONOTONIC so a stale gather can never walk the marker backwards.
+  // `marker?.ts` is undefined in TWO states -- no marker file at all, and a marker carrying no
+  // timestamp -- and for this consumer they genuinely coincide: both mean "no prior cursor to
+  // compare against". Read through an explicit `=== undefined` rather than a negated optional
+  // chain, which test/catch-erasure-ratchet.test.ts counts as a conflator: a truthiness test
+  // would ALSO swallow an empty-string ts as absent and hide a malformed marker.
+  const markerForThisGather = (nowIso: string): RetroDraft["marker"] => {
+    const priorTs = marker?.ts;
+    return {
+      ts: gather.consumedThroughTs && (priorTs === undefined || gather.consumedThroughTs > priorTs) ? gather.consumedThroughTs : nowIso,
+      learnings_count: gather.learningsNow,
+      runs_seen: gather.totalRuns,
+      mast_category_counts: gather.mast.byCategory,
+      guard_zero_streak: guardZeroStreakRecord(gather.guardFireCounts),
+    };
+  };
+  let resumedDraft: RetroDraft | undefined;
   try {
-    const worker = await spawn({
+    if (keptDraft && applyRetroDraft(keptDraft, { path: draftPath, worktreePath, runId }, log)) {
+      resumedDraft = keptDraft;
+      say(`retro resumes the draft ${keptDraft.runId} wrote; only its check runs again`);
+    }
+    const worker = resumedDraft?.worker ?? await spawn({
       cwd: worktreePath,
       permissionMode: "bypassPermissions",
       // W1-T3616: retro edits ONLY MASTER-PLAN.md then `git add` + commits it — Edit, never Write.
@@ -23853,7 +23883,8 @@ async function retroCommand(
       log,
       say,
     });
-    log("retro.synthesized", {
+    // A resumed draft's synthesis, with its spend, is already on the row of the run that wrote it.
+    if (!resumedDraft) log("retro.synthesized", {
       session_id: worker.sessionId,
       cost_usd: worker.costUsd,
       subtype: worker.subtype,
@@ -23861,6 +23892,9 @@ async function retroCommand(
       // shape as a worker call (model here is the Architect tier, `arch`).
       ...workerLedgerFields(worker),
     });
+
+    // Read before the harness adds its own commits: a resumed draft regenerates those on its own base.
+    const draftPatch = opts.automated && !resumedDraft && commitsAhead(worktreePath, "origin/main") > 0 ? retroDraftPatch(worktreePath) : "";
 
     // The same harness-owned regeneration sequence runs after initial synthesis and after the ONE
     // same-session preflight repair. Keeping it in one closure prevents the repair route from
@@ -23929,6 +23963,11 @@ async function retroCommand(
       worktreeRemove(repoDir, worktreePath);
       return 1;
     }
+    if (draftPatch !== "" && !prUrl) {
+      saveRetroDraft(draftPath, { savedAt: systemClock.iso(), runId, priorMarkerTs: marker?.ts ?? null,
+        marker: markerForThisGather(new Date(retroReadStartedMs).toISOString()), runsDeferred: gather.runsDeferred,
+        patch: draftPatch, worker }, log);
+    }
 
     const provenance: RetroPrepublishProvenance = {
       // Retro is deliberately Claude/Codex-only. Keep its historical provenance vocabulary
@@ -23978,16 +24017,20 @@ async function retroCommand(
           maxBudgetUsd: DEFAULT_BUDGET_USD,
           config: repairConfig,
           prompt: repairPrompt,
-          resumeSessionId: worker.sessionId,
-          continuation: workerContinuation(worker, prompt, worktreePath),
+          // A resumed draft's session belongs to a worktree and a container that are gone, so its repair starts fresh.
+          ...(resumedDraft ? {} : { resumeSessionId: worker.sessionId, continuation: workerContinuation(worker, prompt, worktreePath) }),
           ...(opts.recycleYield ? { signal: opts.recycleYield } : {}),
         };
         const repaired = await spawn(repairArgs);
         log("retro.preflight_repair", {
           session_id: repaired.sessionId,
-          resumed_session_id: worker.sessionId,
+          resumed_session_id: resumedDraft ? null : worker.sessionId,
           ...workerLedgerFields(repaired),
         });
+        if (resumedDraft) {
+          if (repaired.isError || repaired.notStarted) throw new Error(`retro preflight repair failed: ${repaired.subtype}`);
+          return;
+        }
         if (!worker.provider || !repaired.provider || repaired.provider !== worker.provider) {
           throw new Error(`retro preflight repair has missing or different provider provenance (expected ${worker.provider ?? "missing"}, got ${repaired.provider ?? "missing"})`);
         }
@@ -24021,6 +24064,8 @@ async function retroCommand(
       ? await opts.prepublishPreflight(preflightOptions)
       : await runRetroPrepublishPreflight(preflightOptions);
     if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return 1; }
+    // A draft that failed its check, or that is about to be published, is never taken up again.
+    dropRetroDraft(draftPath, preflight.ok ? "publishing" : "check-failed", log);
     if (!preflight.ok) {
       // W1-T2803: name what SURVIVES, never a branch that does not. The previous wording claimed the
       // run's diagnostic branch was kept at `worktreePath`, and was false twice over: `gitPushRunBranch`
@@ -24120,28 +24165,10 @@ async function retroCommand(
     // NEVER leave a half-advanced marker". Marker atomicity outranks consuming the window — and the
     // CAP already breaks the ratchet without touching it, because a bounded window means attempt
     // N+1 is never larger than attempt N whether or not the marker moved.
-    // `ts` is the CONSUMED CURSOR, never `now()` where the cursor is newer: a capped pass hands its
-    // remainder to the next one, and stamping `now()` would jump past runs this pass never read.
-    // The comparison keeps it MONOTONIC so a stale gather can never walk the marker backwards.
-    // `marker?.ts` is undefined in TWO states -- no marker file at all, and a marker carrying no
-    // timestamp -- and for this consumer they genuinely coincide: both mean "no prior cursor to
-    // compare against". Read through an explicit `=== undefined` rather than a negated optional
-    // chain, which test/catch-erasure-ratchet.test.ts counts as a conflator: a truthiness test
-    // would ALSO swallow an empty-string ts as absent and hide a malformed marker.
-    const priorTs = marker?.ts;
-    const markerTs =
-      gather.consumedThroughTs && (priorTs === undefined || gather.consumedThroughTs > priorTs)
-        ? gather.consumedThroughTs
-        : new Date().toISOString();
-    const nextMarker = {
-      ts: markerTs,
-      learnings_count: gather.learningsNow,
-      runs_seen: gather.totalRuns,
-      mast_category_counts: gather.mast.byCategory,
-      guard_zero_streak: guardZeroStreakRecord(gather.guardFireCounts),
-    };
+    // W1-T18445: a resumed draft saves the marker ITS gather earned, never the newer window this run read.
+    const nextMarker = resumedDraft?.marker ?? markerForThisGather(new Date().toISOString());
     saveMarker(markerPath, nextMarker);
-    log("retro.marker.advanced", { ...nextMarker, runs_deferred: gather.runsDeferred });
+    log("retro.marker.advanced", { ...nextMarker, runs_deferred: resumedDraft?.runsDeferred ?? gather.runsDeferred });
 
 
     // Gate: ci green → post remudero-review → arm auto-merge.
@@ -24188,6 +24215,8 @@ async function retroCommand(
     // W1-T13946: a worker spawn the yield aborted may throw. That is the yield, not a retro error.
     const yieldedOnThrow = yieldPhase !== undefined && retroYielded(yieldPhase, runId);
     if (!yieldedOnThrow) log("retro.error", retroErrorLedgerFields(e) ?? { error: String((e as Error)?.message ?? e) });
+    // A fresh draft survives one error. A resumed one that errs is dropped, so it can't fail retro after retro.
+    if (!yieldedOnThrow && resumedDraft) dropRetroDraft(draftPath, "resume-failed", log);
     try {
       worktreeRemove(repoDir, worktreePath);
     } catch {
