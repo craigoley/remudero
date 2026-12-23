@@ -35026,7 +35026,7 @@ async function followUpBatchLocked(_rest: string[], opts: NonNullable<Parameters
   const repoDir = join(config.root, "repos", repo);
   if (!existsSync(repoDir)) {
     mkdirSync(dirname(repoDir), { recursive: true });
-    ghExec(["repo", "clone", `${owner}/${repo}`, repoDir], { stdio: "inherit" });
+    await ghTextAsync(["repo", "clone", `${owner}/${repo}`, repoDir], { timeout: 300_000 });
   }
   log("run.start", laneRunStartFields({ lane: "triage", repo, architect: model, worker: workerModel(config) }));
   const reserver = triageClaimReserverAsyncFor(repoDir);
