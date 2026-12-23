@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { PreflightFastDeps } from "./ci-parity.js";
 import { clockFromIsoFn, fixedClock, type Clock } from "./clock.js";
 import { appCloneToken, appWriteProof, SITE_IMPORT_BASE, SITE_IMPORT_OWNER, SITE_IMPORT_REPO, siteTokenFetch,
   type SiteCloneToken } from "./field-trials-site-import.js";
+import { openLedgerUnion } from "./ledger-union.js";
 import type { GhApiFetcher } from "./open-prs-rest.js";
 import { createPlanPrRest, probeExistingPlanPr, ratifyPrCreateRestArgs, ratifyPrProbeRestArgs } from "./plan-pr-emitter.js";
 import { execFileRouted } from "./spawn-helper.js";
@@ -24,6 +25,11 @@ const FLEET_SCRIPT = "scripts/generate-fleet-activity.mjs";
 const RECON_SCRIPT = "scripts/recon-task-merges.mjs";
 const MERGES_SCRIPT = "scripts/list-merged-task-prs.mjs";
 const CALLS_SCRIPT = "scripts/derive-model-call-reliability.mjs";
+const ROLES_RECON_SCRIPT = "scripts/recon-model-roles.mjs";
+const ROLES_SCRIPT = "scripts/derive-model-role-reliability.mjs";
+const ROLES_DAYS = 30;
+const DRAFT_LANE = "inbox-draft";
+const DRAFT_ROLE = "long-context-drafting";
 const CALLS_JQ = ".lastGood.cohorts | group_by(.dimensions.model) | map({modelId:.[0].dimensions.model, assignments:(map(.assignments)|add), workerCallsOk:(map(.workerCallSuccess)|add), workerCallsFailed:(map(.workerCallFailure)|add), apiCostUsd:(map(.apiCostUsd)|add), subscriptionNotionalUsd:(map(.subscriptionNotionalUsd)|add), servedModelObserved:(map(.servedModelObserved)|add)})";
 const CALLS_DERIVATION_BEFORE = `jq '${CALLS_JQ}' state/benchmark-cohort-index.json; rows with fewer than 100 calls withheld; USD rounded to cents`;
 const CALLS_DERIVATION = `${CALLS_DERIVATION_BEFORE}; a row the site's reader refuses withheld`;
@@ -38,11 +44,17 @@ const MERGE_DERIVATION = "Tasks whose first implement run started in the cohort 
   + "scripts/list-merged-task-prs.mjs) merged into main on or after that run began and no later than asOf; hours to merge run from "
   + "that start to the first such merge. Stepped up means the fleet moved the task to a stronger model at least once. Models with "
   + "fewer than 20 tasks and risk or fleet cells with fewer than 10 tasks are withheld; hours to merge need 10 merged tasks.";
+// What the site's scripts/derive-model-role-reliability.mjs records. As above, any other text is refused.
+const ROLES_DERIVATION = "scripts/recon-model-roles.mjs 30 over the core, Console and site host ledgers: each worker.assignment's selected model, "
+  + "its role from its run's run.start type or else its lane, and its outcome from the last worker.attempt or verdict row naming it; "
+  + "then scripts/derive-model-role-reliability.mjs: lanes mapped to public categories as core LANE_CATEGORIES does, unmapped lanes "
+  + "dropped, rows with fewer than 100 calls withheld, a failed count of 1 to 9 published as null.";
 
 const FLEET = { name: "fleet-activity", parser: "parseFleetActivity" } as const;
 const CALLS = { name: "model-call-reliability", parser: "parseModelCallReliability" } as const;
 const MERGE = { name: "model-task-merge-rate", parser: "parseModelTaskMergeRate" } as const;
-type Artifact = typeof FLEET | typeof CALLS | typeof MERGE;
+const ROLES = { name: "model-role-reliability", parser: "parseModelRoleReliability" } as const;
+type Artifact = typeof FLEET | typeof CALLS | typeof MERGE | typeof ROLES;
 const artifactPath = ({ name }: Artifact) => `data/${name}.json`;
 const byFleet = { core: `${OWNER}/remudero`, console: `${OWNER}/remudero-console`, site: SITE } as const;
 
@@ -136,6 +148,30 @@ function refusedCallsRule(row: { assignments: number; callsOk: number; callsFail
   return "refused by the site reader";
 }
 
+/** The drafting calls one ledger holds from `sinceMs` to `untilMs`, and how many of them failed within a second of their assignment. */
+async function draftingCalls(stateDir: string, sinceMs: number, untilMs: number): Promise<{ calls: number; failedAtOnce: number }> {
+  const read = async () => {
+    const assigned = new Map<string, number>(), failed = new Map<string, number>(), unread: string[] = [];
+    const skipped = (path: string) => { unread.push(basename(path)); };
+    for await (const row of openLedgerUnion(stateDir, { step: ["worker.assignment", "worker.attempt"], sinceTs: fixedClock(sinceMs).iso(),
+      onUnreadArchive: skipped, onUnreadLive: skipped, onUnreadDirectory: skipped })) {
+      const ts = Date.parse(String(row.ts));
+      if (row.lane !== DRAFT_LANE || !(ts >= sinceMs && ts <= untilMs)) continue;
+      if (row.step === "worker.assignment") {
+        const { id } = (row.worker_assignment ?? {}) as { id?: unknown };
+        if (typeof id === "string") assigned.set(id, ts);
+      } else if (row.success === false && typeof row.selection_assignment_id === "string") failed.set(row.selection_assignment_id, ts);
+    }
+    return { assigned, failed, unread };
+  };
+  // A rotation can move a file while it is read, so an incomplete read is made once more from a fresh listing.
+  const first = await read();
+  const { assigned, failed, unread } = first.unread.length === 0 ? first : await read();
+  if (unread.length > 0) throw new Error(`drafting calls: ledger read incomplete: ${unread.join(", ")}`);
+  const failedAtOnce = [...assigned].filter(([id, ts]) => (failed.get(id) ?? Number.POSITIVE_INFINITY) - ts <= 1000).length;
+  return { calls: assigned.size, failedAtOnce };
+}
+
 interface SiteBase { baseSha: string; baseTree: string }
 type SiteCheckout = (dir: string, token: string, url: string) => SiteBase | Promise<SiteBase>;
 /** Clone site main into fresh scratch (no tree exists yet to pin, so the leaf's env is applied by hand, as
@@ -220,7 +256,7 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
     const changes: Candidate[] = [];
     const refusals: string[] = [];
     const withheldRows: string[] = [];
-    // Each file is refreshed on its own: one file the site refuses never holds back the other two.
+    // Each file is refreshed on its own: one file the site refuses never holds back the others.
     const refresh = async (artifact: Artifact, derive: () => Promise<Candidate | undefined>) => {
       try {
         const changed = await derive();
@@ -333,6 +369,38 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
         return candidate(MERGE, merge, value, recon.asOf, sourceSha256, merge.derivation, "asOf", recon.asOf);
       }
       return undefined;
+    });
+
+    await refresh(ROLES, async () => {
+      const roles = await published<PublishedArtifact>(ROLES, ROLES_DERIVATION);
+      const labels = Object.keys(byFleet) as (keyof typeof byFleet)[];
+      const recon = JSON.parse(await node([ROLES_RECON_SCRIPT, String(ROLES_DAYS), ...labels.map(label => `${label}=${input.ledgers[label]}`)], ROLES.name)) as
+        { asOf: string; sources?: { label: string; files: number; newestTs: string }[]; cells: Record<string, unknown> };
+      const missing = labels.filter(label => recon.sources?.some(source => source.label === label && source.files > 0 && source.newestTs) !== true);
+      if (missing.length > 0) throw new Error(`recon did not observe these ledgers: ${missing.join(", ")}`);
+      if (!(recon.asOf > roles.asOf)) return undefined;
+      const cells = Object.fromEntries(Object.entries(recon.cells).filter(([key]) => !withheld(key.slice(0, key.lastIndexOf("|")))));
+      const source = JSON.stringify({ ...recon, cells });
+      const out = join(scratch, "roles-derived.json");
+      await node(["--experimental-strip-types", ROLES_SCRIPT, save("roles-recon.json", source), "--out", out], ROLES.name);
+      const next = readJson(out) as PublishedArtifact & { withheldRoles: { role: string }[] };
+      if (!isDeepStrictEqual(next.consent, roles.consent) || next.derivation !== roles.derivation || next.asOf !== recon.asOf) {
+        throw new Error("derivation changed the published consent, source time or provenance");
+      }
+      // The file may withhold the drafting role with the reason that most drafting calls in the window failed within a second.
+      // That is counted here from the ledgers: a reason that is not true is refused, and so are rows that hide such a fault.
+      const until = Date.parse(recon.asOf);
+      let calls = 0, failedAtOnce = 0;
+      for (const label of labels) {
+        const drafting = await draftingCalls(input.ledgers[label], until - ROLES_DAYS * DAY, until);
+        calls += drafting.calls;
+        failedAtOnce += drafting.failedAtOnce;
+      }
+      const withholdsDrafting = next.withheldRoles.some(({ role }) => role === DRAFT_ROLE);
+      if (withholdsDrafting !== failedAtOnce * 2 > calls) {
+        throw new Error(`the file ${withholdsDrafting ? "withholds" : "publishes"} drafting, but ${failedAtOnce} of ${calls} drafting calls in this window failed within a second`);
+      }
+      return candidate(ROLES, roles, next, next.asOf, digest(source), next.derivation, "asOf", next.asOf);
     });
     return { changes, refusals, withheldRows };
   };
