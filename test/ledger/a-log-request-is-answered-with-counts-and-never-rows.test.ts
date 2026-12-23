@@ -10,6 +10,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_STOP_BYTES, logRequestChildRunner } from "#src/lib/log-request-answers.js";
+import { readLedgerKeyManifest } from "#src/lib/ledger-key-manifest.js";
 import { fieldNameRefusal, logRequestGuide, parseLogRequest, renderLogAnswer, type LogRequestAnswer } from "#src/lib/log-request.js";
 import { answerLogRequests, logRequestChildMain } from "#src/log-request-child.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -276,4 +277,31 @@ test("W1-T18374: an archive that a shorter request does not reach does not make 
     return one.request;
   });
   assert.deepEqual((await answerLogRequests(dir, asked)).map((a) => [a.read.unread, a.read.coldArchives, a.read.files]), [[1, 1, 2], [0, 0, 2]]);
+});
+
+test("W1-T18449 criterion 2: an archive known to hold no row of any request's window stays closed, and the answers do not change", async (t) => {
+  const done = (day: number, id: string): Row => row("build.done", at(1, 0, day), { run_id: id, outcome: "merged" });
+  const { dir } = writeLedger([done(22, "r-9")], { scope: t, rotations: [
+    { at: "2026-12-10T02:00:00.000Z", gz: true, rows: [done(10, "r-1"), row("fix.done", at(1, 30, 10), { run_id: "r-1" })] },
+    // Carried forward from the first archive, so the day asked about reaches into this one and it is read.
+    { at: "2026-12-11T02:00:00.000Z", gz: true, rows: [done(10, "r-1"), done(11, "r-2")] },
+    { at: "2026-12-15T02:00:00.000Z", gz: true, rows: [done(15, "r-3")] },
+    { at: "2026-12-20T02:00:00.000Z", rows: [done(20, "r-4")] },
+  ] });
+  const day = { form: "count", per: "day", steps: ["build.done"], since: "2026-12-10T00:00:00Z", until: "2026-12-11T00:00:00Z" };
+  const followed = { ...day, form: "next", per: undefined, then: { steps: ["build.done"], match: "run_id", within_minutes: 60 * 24 * 6 } };
+  const before = await ask(dir, day);
+  assert.deepEqual([before.read.files, before.read.rows, before.read.replayed], [5, 1, 1]);
+  const archives = readdirSync(dir).filter((name) => /^ledger\..+Z\.ndjson/.test(name)).sort();
+  for (const name of archives) assert.equal((await readLedgerKeyManifest(dir, { path: join(dir, name), form: name.endsWith(".gz") ? "gzip" : "plain" })).kind, "built");
+  const after = await ask(dir, day);
+  assert.deepEqual(after, { ...before, read: { ...before.read, files: 3 } });
+  // `next` looks past `until`, so an archive inside its limit is still read; a second window opens its own archives.
+  assert.equal((await ask(dir, followed)).read.files, 4);
+  const both = [day, { ...day, since: "2026-12-20T00:00:00Z", until: "2026-12-21T00:00:00Z" }].map((r) => {
+    const parsed = parseLogRequest(JSON.stringify({ instance: "core", ...r }));
+    assert.ok(parsed.ok);
+    return parsed.request;
+  });
+  assert.deepEqual((await answerLogRequests(dir, both)).map((a) => [a.read.rows, a.read.files]), [[1, 4], [1, 2]]);
 });

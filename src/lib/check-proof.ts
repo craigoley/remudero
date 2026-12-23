@@ -28,6 +28,11 @@ export const CHECK_PROOF_CHILD_ENTRY = "src/check-proof-main.ts";
 export const COMMENT_ONLY_DISCRIMINATION_LINE = "discrimination: executed_stale — every matching line is a comment";
 export const MISSING_EXPORT_OBSERVATION_FLAG = "--observe-missing-exports";
 
+/** W1-T18428: a proof's own output is indented, so a line it prints never reads as one of this verb's result lines. */
+export function indentedProofOutput(text: string): string {
+  return text.split(/\r\n|\r|\n/).map((line) => `  ${line}`).join("\n");
+}
+
 function executeCliProof(proof: WhitelistedProof, cwd: string, spawn: ProofSpawner): ReturnType<typeof execWhitelistedProof> {
   const timeout = checkProofTimeoutMs();
   if (proof.fileState === undefined) return execWhitelistedProof(proof, cwd, timeout, spawn);
@@ -865,7 +870,7 @@ export function checkProofCommand(
   // not its entire output (or credentials), and must never turn that evidence into a new verdict.
   function printFailureOutput(side: "head" | "base", observed: SpawnDiagnostics | undefined, tail?: string): void {
     const kept = tail ?? proofFailureTail(observed?.stdout ?? "", observed?.stderr ?? "");
-    console.log(`${side} output:\n${kept === "" ? "(no output captured)" : kept}`);
+    console.log(`${side} output:\n${kept === "" ? "(no output captured)" : indentedProofOutput(kept)}`);
   }
   let diag: SpawnDiagnostics | undefined;
   const capturingSpawn: ProofSpawner = (command, spawnArgs, spawnCwd, spawnTimeoutMs) => {
@@ -948,7 +953,7 @@ export function checkProofCommand(
     console.log(`exit:       ${diag.status === null ? `killed by ${diag.signal}` : diag.status}`);
     const hits = diag.stdout.split("\n").filter((l) => l.trim() !== "").length;
     console.log(`hits:       ${hits}`);
-    if (outcome !== "fail" && diag.stdout.trim()) console.log(diag.stdout.trimEnd().split("\n").slice(0, 10).join("\n"));
+    if (outcome !== "fail" && diag.stdout.trim()) console.log(indentedProofOutput(diag.stdout.trimEnd().split("\n").slice(0, 10).join("\n")));
   }
   if (outcome === "fail") printFailureOutput("head", diag, w.failureTail);
   console.log(`verdict:    ${outcome}`);
