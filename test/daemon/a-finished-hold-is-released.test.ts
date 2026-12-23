@@ -56,7 +56,7 @@ function world(records: Record<string, string>) {
   const deps: HoldReleasePorts = {
     destination: () => at, coreCheckout: core.dir, clock: fixedClock(NOW), staged: () => new Set(),
     openPullRequests: () => [], pullRequest: async (number) => live({ state: { 200: "OPEN", 201: "CLOSED", 202: "MERGED" }[number] }),
-    land: async (_at, input) => { landed.push(input); return landing({ landed: [input.relPath], prUrl: "https://github.com/o/ops/pull/1" }); },
+    land: async (_at, inputs) => { landed.push(...inputs); return landing({ landed: inputs.map((input) => input.relPath), prUrl: "https://github.com/o/ops/pull/1" }); },
     report: async (escalation) => { reports.push(escalation); },
     log: (step, fields) => void rows.push({ step, ...fields }),
   };
@@ -143,6 +143,22 @@ test("W1-T18356: a refused landing is ledgered once and keeps the hold", async (
       assert.deepEqual(w.rows.map((row) => [row.outcome, row.reason]), [["refused", reason]]);
     } finally { w.close(); }
   }
+});
+
+test("W1-T18356 criterion 7: every hold that is ready in one pass lands in one call, and one refused record does not stop the others", async () => {
+  const w = world({ "W1-T10-a.yaml": record("W1-T10", until("remudero#100")), "W1-T11-b.yaml": record("W1-T11", until("W1-T1")),
+    "W1-T12-c.yaml": record("W1-T12", until("remudero#200")), "W1-T13-d.yaml": record("W1-T13", until("remudero#100")) });
+  try {
+    const calls: string[][] = [];
+    w.deps.land = async (_at, inputs) => {
+      calls.push(inputs.map((input) => input.relPath));
+      return landing({ landed: ["plan/tasks.d/W1-T10-a.yaml", "plan/tasks.d/W1-T13-d.yaml"], refused: [{ path: "plan/tasks.d/W1-T11-b.yaml", reason: "red lint" }] });
+    };
+    await releaseFinishedHolds(w.deps, new Map());
+    assert.deepEqual(calls, [["plan/tasks.d/W1-T10-a.yaml", "plan/tasks.d/W1-T11-b.yaml", "plan/tasks.d/W1-T13-d.yaml"]]);
+    assert.deepEqual(w.rows.map((row) => [row.hold_task, row.outcome]).sort(),
+      [["W1-T10", "released"], ["W1-T11", "refused"], ["W1-T12", "waiting"], ["W1-T13", "released"]]);
+  } finally { w.close(); }
 });
 
 test("W1-T18356: the edit changes the hold and nothing else, or is refused", async () => {

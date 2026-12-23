@@ -133,7 +133,8 @@ export interface HoldReleasePorts extends HoldConditionSources {
   destination: () => PlanDestinationRepository | undefined;
   /** The paths an earlier pass handed to the landing and that main does not hold yet. */
   staged: () => ReadonlySet<string>;
-  land: (at: PlanDestinationRepository, input: TaskFileInput, pin: string) => Promise<TaskFilesLandingResult>;
+  /** Every ready record in one call, so one pass costs at most one pull request. */
+  land: (at: PlanDestinationRepository, inputs: TaskFileInput[], pin: string) => Promise<TaskFilesLandingResult>;
   report: (escalation: Escalation) => Promise<unknown>;
   log: (step: string, extra?: Record<string, unknown>) => void;
   clock?: Clock;
@@ -200,6 +201,7 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
   if (paths.length === 0) return;
   const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths }, (args) => git(at.checkoutDir, args, { maxBuffer: 1 << 26 }));
   const staged = deps.staged();
+  const ready: Array<{ input: TaskFileInput; settle: (landed: TaskFilesLandingResult) => void }> = [];
   for (const { path, shard } of heldQueuedShards([...files].map(([path, file]) => ({ path, text: file.text })))) {
     const conditions = holdConditions(shard);
     if (conditions === undefined || staged.has(path)) continue;
@@ -230,13 +232,20 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
     const reason = `${day}: every condition is met (${met.join(", ")})`;
     const edited = releasedRecordText(text, reason);
     if ("refused" in edited) { answer("refused", { reason: edited.refused, conditions: read }); continue; }
-    const landed = await deps.land(at, { relPath: path, content: edited.text,
-      claim: `The hold on ${task} ends because every condition it names is met`, proof: `grep: hold_released: "${day} in ${path}` }, sha);
-    const refusal = [...landed.refused, ...landed.setAside].find((entry) => entry.path === path);
-    const accepted = landed.landed.includes(path) || landed.waiting.includes(path);
-    if (refusal !== undefined || !accepted) answer("refused", { reason: refusal?.reason ?? landed.error ?? "the landing staged nothing", conditions: read });
-    else answer("released", { reason, conditions: read, pr_url: landed.prUrl ?? null });
+    ready.push({
+      input: { relPath: path, content: edited.text, claim: `The hold on ${task} ends because every condition it names is met`,
+        proof: `grep: hold_released: "${day} in ${path}` },
+      settle: (landed) => {
+        const refusal = [...landed.refused, ...landed.setAside].find((entry) => entry.path === path);
+        const accepted = landed.landed.includes(path) || landed.waiting.includes(path);
+        if (refusal !== undefined || !accepted) answer("refused", { reason: refusal?.reason ?? landed.error ?? "the landing staged nothing", conditions: read });
+        else answer("released", { reason, conditions: read, pr_url: landed.prUrl ?? null });
+      },
+    });
   }
+  if (ready.length === 0) return;
+  const landed = await deps.land(at, ready.map(({ input }) => input), sha);
+  for (const { settle } of ready) settle(landed);
 }
 
 /** The daemon's timer. A pass still running makes the next tick a no-op, and a failed pass is ledgered, never thrown. */
