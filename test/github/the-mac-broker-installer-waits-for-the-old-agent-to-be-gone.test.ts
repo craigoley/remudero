@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { GitRepo } from "#test/helpers/git-repo.js";
 import {
-  agentProgram, brokerInstallWorld, brokerSource, fileLines, installBrokerWithin, lastServedFrom, launchctl, launchctlCalls, MAC_BROKER_LABEL,
+  agentProgram, asInstalledBeforeTheLauncher, brokerInstallWorld, brokerSource, fileLines, installBrokerWithin, lastServedFrom, launchctl, launchctlCalls, MAC_BROKER_LABEL,
   nextBrokerVersion, snapshotTree, STOP_TAKES_POLLS, type BrokerInstallWorld, type InstallerRun,
 } from "#test/helpers/mac-read-broker-install-world.js";
 
@@ -26,13 +26,15 @@ const verbsSince = (w: BrokerInstallWorld, from: number): string[] => launchctlC
 /** How a stopped service behaves from now on: one entry per stop, the last one for every later stop. */
 const stopsTake = (w: BrokerInstallWorld, ...polls: Array<number | "never">): void => writeFileSync(join(w.state, STOP_TAKES_POLLS), `${polls.join("\n")}\n`);
 
-/** An account whose broker is installed and loaded, serving from the copy of the fixture's first commit. */
+/** An account whose broker is installed and loaded, serving from the copy of the fixture's first commit. Its agent
+ *  file is from before W1-T18434, so the next install has to stop the agent and load it again: the stop tested here. */
 function servingAccount(t: TestContext): { w: BrokerInstallWorld; source: GitRepo; v1: string; v1Program: string } {
   const w = brokerInstallWorld(t);
   const source = brokerSource(t);
   const v1 = source.git("rev-parse", "HEAD");
   const first = install(w, source);
   assert.equal(first.status, 0, first.stderr);
+  asInstalledBeforeTheLauncher(w);
   return { w, source, v1, v1Program: join(w.copies, v1, "bin/rmd") };
 }
 
