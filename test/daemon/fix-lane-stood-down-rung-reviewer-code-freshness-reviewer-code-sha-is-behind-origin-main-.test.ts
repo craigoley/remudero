@@ -8,7 +8,7 @@ import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, reviewInputDigest, type ReviewVerdict } from "#src/lib/review.js";
 import type { ReviewerCodeFreshness } from "#src/lib/self-sync.js";
 import { makeTempDir } from "#src/lib/tmp.js";
-import { buildRequiredFixReviewRunner, buildReviewerCodeFreshnessGate, reviewOptionsFromFlags } from "#src/run-task.js";
+import { buildRequiredFixReviewRunner, buildReviewerCodeFreshnessGate, reviewOptionsFromFlags } from "#test/helpers/run-task-test.js";
 
 const headSha = "a".repeat(40);
 const otherHead = "b".repeat(40);
