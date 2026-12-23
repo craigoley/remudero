@@ -16,6 +16,7 @@ import {
   type WorkerSelectionAssignment,
 } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
+import { withClaudeLead } from "#test/helpers/claude-ladder.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T12172. DECIDED by the operator on 2026-11-10: a review goes to Sonnet first and the balanced Codex model is
@@ -29,7 +30,7 @@ const EXPERIMENT = ROUTING_EXPERIMENTS.find((experiment) => experiment.id === "s
 // W1-T14297 added `balanced: codex` beside the role row. The fixtures strip only that row, so the role row is still
 // proven alone; the routing of builds and fixes under it is test/routing/build-and-fix-work-prefers-codex-while-reviews-keep-claude.test.ts.
 const BALANCED_ROW = "    balanced: codex\n";
-const COMMITTED_FILE = readFileSync(mountsPath(REPO_ROOT), "utf8");
+const COMMITTED_FILE = withClaudeLead(readFileSync(mountsPath(REPO_ROOT), "utf8"), "balanced", "claude-sonnet-5-5"); // the experiment's Claude arm
 assert.ok(COMMITTED_FILE.includes(BALANCED_ROW), "the committed table carries the W1-T14297 row the fixtures strip");
 const COMMITTED = COMMITTED_FILE.replace(BALANCED_ROW, "");
 
@@ -47,7 +48,9 @@ function capacity(provider: "claude" | "codex", usedPercent: number, model?: str
 function fixtureRoot(prefix: string): string {
   const parent = [tmpdir(), dirname(REPO_ROOT)].find((candidate) => gitWorkTreeAncestor(candidate) === undefined);
   assert.ok(parent, "the test host must provide a scratch parent outside every Git work tree");
-  return mkdtempSync(join(parent, prefix));
+  const root = mkdtempSync(join(parent, prefix));
+  writeMounts(root, COMMITTED_FILE);
+  return root;
 }
 
 /** A worker's own checkout names its mounts file first, so a fixture can run the router without the new key. */

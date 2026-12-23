@@ -1,7 +1,7 @@
 /**
  * lib/progress-watchdog-drain-memo.ts — W1-T14920: THE WATCHDOG'S DRAIN READ PARSES EACH ROTATION ONCE.
  *
- * `rmd progress-watchdog --json` derives drainWaitS (W1-T11320) from every implement.done, verdict,
+ * `rmd progress-watchdog --json` derives drainWaitS (W1-T11320) from every implement.done, fix.done, verdict,
  * run.freshness_handoff and worker.recycle_yield row the ledger holds. Read with no `since` bound, the union
  * gunzipped every rotation on every 5-minute host watchdog tick: 275 rotations (1.2 GB compressed) on core,
  * about 110 s of CPU per tick (measured 2026-11-26). A rotation is written once, so its matching rows never
@@ -20,11 +20,11 @@ import {
 } from "./ledger-union.js";
 import { writeAtomic } from "./fs-race-safe.js";
 
-/** The steps the drain wait reads (src/lib/deployer.ts readImplementDurationsMs and readDrainWaitLanes). */
-export const PROGRESS_WATCHDOG_DRAIN_STEPS = Object.freeze(["implement.done", "verdict", "run.freshness_handoff", "worker.recycle_yield"]);
+/** The steps the drain wait reads (src/lib/deployer.ts readImplementDurationsMs, readFixRoundDurationsMs and readDrainWaitLanes). */
+export const PROGRESS_WATCHDOG_DRAIN_STEPS = Object.freeze(["implement.done", "fix.done", "verdict", "run.freshness_handoff", "worker.recycle_yield"]);
 /** The memo file, beside the ledger. Bump {@link DRAIN_MEMO_VERSION} when the steps or the row shape change. */
 export const DRAIN_MEMO_FILENAME = "progress-watchdog-drain-rotations.json";
-export const DRAIN_MEMO_VERSION = "w1-t14920.2";
+export const DRAIN_MEMO_VERSION = "w1-t18169.1";
 
 interface DrainMemoEntry { size: number; mtimeMs: number; torn: number; rows: Array<Record<string, unknown>> }
 interface DrainMemoFile { version: string; steps: string[]; entries: Record<string, DrainMemoEntry> }

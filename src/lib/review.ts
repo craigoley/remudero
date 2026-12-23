@@ -6,6 +6,7 @@ import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, ghExec, ghJson, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { ensureHeldTokenFresh, HELD_TOKEN_READ_MARGIN_MS, refreshInstallationToken, type RefreshOptions } from "./github-app.js";
 import { createHash } from "node:crypto";
+import { headClearsTheater, type AddedTestLine, type HeadFileReader } from "./test-theater-head.js";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
@@ -1212,12 +1213,14 @@ function isFixtureDataPath(path: string): boolean {
 
 /** Detect test theater: added test code that asserts nothing, or asserts a tautology. Scans only ADDED lines inside
  *  test files, EXCLUDING fixture data ({@link isFixtureDataPath}). False when the diff touches no test file, or when
- *  a real assertion is added. */
-export function detectTestTheater(diff: string): boolean {
+ *  a real assertion is added. W1-T18272: with `readHead`, a diff that reads as theater gets a second look in the PR's
+ *  own files ({@link headClearsTheater}); it can only clear that answer, never raise it. */
+export function detectTestTheater(diff: string, readHead?: HeadFileReader): boolean {
   let inTestFile = false;
   let file = "";
-  const addedTestLines: string[] = [];
-  const addedDeclarations: { file: string; key: string | undefined }[] = [];
+  let headLine: number | undefined;
+  const addedTestLines: AddedTestLine[] = [];
+  const addedDeclarations: (AddedTestLine & { key: string | undefined })[] = [];
   const removedDeclarations = new Set<string>();
   for (const line of diff.split("\n")) {
     // File headers (`+++ b/path`) precede their `+`-prefixed body lines.
@@ -1231,14 +1234,23 @@ export function detectTestTheater(diff: string): boolean {
       const m = line.match(/\sb\/(\S+)\s*$/);
       file = m ? m[1] : "";
       inTestFile = m ? isTestPath(m[1]) && !isFixtureDataPath(m[1]) : false;
+      headLine = undefined;
+      continue;
+    }
+    if (line.startsWith("@@")) {
+      const start = /^@@ -\S+ \+(\d+)/.exec(line)?.[1];
+      headLine = start === undefined ? undefined : Number(start);
       continue;
     }
     if (line.startsWith("+++") || line.startsWith("---")) continue;
     if (!inTestFile) continue;
     const body = line.slice(1);
+    const at = headLine;
+    if (headLine !== undefined && (line === "" || /^[ +]/.test(line))) headLine++;
     if (line.startsWith("+")) {
-      addedTestLines.push(body);
-      if (TEST_DECLARATION_RE.test(body)) addedDeclarations.push({ file, key: testDeclarationKey(body) });
+      const added = { file, line: at, text: body };
+      addedTestLines.push(added);
+      if (TEST_DECLARATION_RE.test(body)) addedDeclarations.push({ ...added, key: testDeclarationKey(body) });
     } else if (line.startsWith("-") && TEST_DECLARATION_RE.test(body)) {
       const key = testDeclarationKey(body);
       if (key !== undefined) removedDeclarations.add(`${file}\0${key}`);
@@ -1248,7 +1260,10 @@ export function detectTestTheater(diff: string): boolean {
   // THE PLANTED-TAUTOLOGY ARM IS UNCONDITIONAL AND STAYS ABOVE THE GUARD BELOW. `assert(true)` is a deliberate act,
   // not an absence, so it is refused whether or not the diff declares a test case — smuggling one into an EXISTING
   // case is precisely the shape that would walk through that guard.
-  if (addedTestLines.some((l) => NOOP_ASSERTION_RE.test(l))) return true;
+  const tautologies = addedTestLines.filter(({ text }) => NOOP_ASSERTION_RE.test(text));
+  const newCases = addedDeclarations.filter(({ file: path, key }) => key === undefined || !removedDeclarations.has(`${path}\0${key}`));
+  const stands = (): boolean => readHead === undefined || !headClearsTheater({ tautologies, newCases }, NOOP_ASSERTION_RE, readHead);
+  if (tautologies.length > 0) return stands();
   // A DIFF THAT DECLARES NO NEW TEST CASE HAS ADDED NO TEST TO JUDGE. A unified diff renders a MODIFICATION as a
   // `-`/`+` pair and the loop above reads only the `+` half, so an in-place rewrite was indistinguishable from new
   // code and, carrying no assertion, was refused as theater (#3922: 52 added test lines, zero declarations,
@@ -1262,10 +1277,21 @@ export function detectTestTheater(diff: string): boolean {
   // declaration with no literal title cannot be paired and still counts as new. STATED COST: deleting a case and
   // adding an assertion-free one under the same callee and title in the same file reads as a rewrite; the
   // operator accepted that (2026-11-22).
-  const declaresNewCase = addedDeclarations.some(({ file: path, key }) => key === undefined || !removedDeclarations.has(`${path}\0${key}`));
-  if (!declaresNewCase) return false;
-  const hasRealAssertion = addedTestLines.some((l) => ASSERTION_RE.test(l));
-  return !hasRealAssertion;
+  if (newCases.length === 0) return false;
+  const hasRealAssertion = addedTestLines.some(({ text }) => ASSERTION_RE.test(text));
+  return !hasRealAssertion && stands();
+}
+
+/** Reads the PR head's files from its checkout for {@link detectTestTheater}; undefined without a checkout. */
+export function headFileReader(headCheckoutDir: string | undefined): HeadFileReader | undefined {
+  if (headCheckoutDir === undefined) return undefined;
+  return (path) => {
+    try {
+      return readFileSync(join(headCheckoutDir, path), "utf8");
+    } catch {
+      return undefined; // deliberate: an unreadable head file leaves the answer the diff gave
+    }
+  };
 }
 
 // ── Whitelisted proof execution (W1-T65, ratifies P15; grammar widened W1-T72) ──
@@ -7650,7 +7676,7 @@ export function judgeReview(
       reason: `invented-input: ${path} adds data the task names as fetched, and its own header or notice marks it as a stand-in. ` +
         `Commit the fetched data, or stop and report the command that fetches it.` });
   }
-  const testTheater = detectTestTheater(evidence.diff);
+  const testTheater = detectTestTheater(evidence.diff, headFileReader(evidence.headCheckoutDir));
 
   // W1-T58 (Standing rule 15 — RATIFIES P3): see {@link ReviewVerdict.criteriaTampered}'s doc. `!planOnly` is the
   // exemption — a genuine Architect plan-only correction is never this function's business to fail.
@@ -11510,6 +11536,8 @@ export interface RubricPrMeta {
 export interface RubricInput extends RubricPrMeta {
   diff: string;
   report?: string;
+  /** The PR head's checkout, so the test-theater item reads what the binding floor read. */
+  headCheckoutDir?: string;
 }
 
 /** The rolled-up rubric verdict — all items plus the guard. */
@@ -12234,8 +12262,8 @@ export function checkCallersAudited(diff: string): RubricItemResult {
 // ── Item 3: TEST THEATER ───────────────────────────────────────────────────
 
 /** TEST THEATER as a rubric item — wraps {@link detectTestTheater}. */
-export function checkTestTheater(diff: string): RubricItemResult {
-  const theater = detectTestTheater(diff);
+export function checkTestTheater(diff: string, readHead?: HeadFileReader): RubricItemResult {
+  const theater = detectTestTheater(diff, readHead);
   return {
     key: "test-theater",
     pass: !theater,
@@ -14026,7 +14054,7 @@ export function judgeRubric(input: RubricInput): RubricResult {
   const items: RubricItemResult[] = [
     checkOneConcern(input.diff),
     checkCallersAudited(input.diff),
-    checkTestTheater(input.diff),
+    checkTestTheater(input.diff, headFileReader(input.headCheckoutDir)),
     checkRefactorHonesty(input.diff, input.report),
     checkDocsAwareness(input.diff, input.report),
     checkTroubleshootingCoverage(input.diff, input.report),
@@ -16575,7 +16603,7 @@ export interface PostReviewPendingOpts {
    */
   standDownOnMovedHead?: boolean;
   /**
-   * W1-T17997: a pass another reviewer posted since `sinceMs`, when this review began, stays. `trusted` settles its author,
+   * W1-T17997: a pass another reviewer posted since `sinceMs`, when this review began (0: W1-T18278, chosen while none was there), stays. `trusted` settles its author,
    * head and input; anything else is replaced as before. It is asked only for a success that is newer than this review.
    */
   keepPassPosted?: { sinceMs: number; trusted: () => Promise<boolean> };
@@ -16672,6 +16700,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     const settledRuns = new Set<unknown>();
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i]!;
+      // W1-T18106: a capped hold ends its run's review too. Its row names no PR, so the run id binds it to the claim below.
+      if (line.step === "review.capped_pass_held" && line.head_sha === opts.sha && line.task_id === opts.taskId) settledRuns.add(line.run_id);
       if (line.pr_url !== opts.prUrl || line.head_sha !== opts.sha) continue;
       // The other settling rows (review.stood_down, review.post_refused, ...) are written without a digest or task id;
       // where a row carries one, it must name this input.
@@ -16747,7 +16777,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     if (status) liveStatus = { state: status.state === "error" ? "failure" : status.state, description: status.description };
     if (status?.state === "success" && opts.keepPassPosted !== undefined &&
         Date.parse(status.created_at ?? "") >= Math.floor(opts.keepPassPosted.sinceMs / 1000) * 1000 && await opts.keepPassPosted.trusted()) {
-      return { posted: false, passKept: true, reason: `another reviewer posted a pass for this exact head and input at ${status.created_at}, after this review began` };
+      return { posted: false, passKept: true, reason: `another reviewer posted a pass for this exact head and input at ${status.created_at}, after this review was chosen` };
     }
     if (status?.state === "pending") {
       // W1-T14035: only the status's own writer is assessed; a run its text quotes is never taken over.

@@ -71,6 +71,15 @@ test("a Claude successor at the lead's price is cleared for a trial and a dearer
   assert.deepEqual(listedFirst("claude-opus-6"), [], "it stops being a release once the aliases start at it");
 });
 
+test("a release listed ahead of its lead is still a release, and stops being one when the lead moves to it", () => {
+  const pages = { pricing: pricing("| Claude Opus 6 | $4 / MTok | $5 / MTok | $20 / MTok |"),
+    lifecycle: lifecycle("| claude-opus-6 | Active | N/A | To be announced |") };
+  const found = (lead: string) => classifyClaudeReleases({ claudeCandidates: { frontier: ["claude-opus-6", "claude-opus-5-5"] },
+    claudeAliasLead: { frontier: lead } }, pages, "2026-12-21").releases.map(({ model, incumbent, decision }) => ({ model, incumbent, decision }));
+  assert.deepEqual(found("claude-opus-5-5"), [{ model: "claude-opus-6", incumbent: "claude-opus-5-5", decision: "trial" }]);
+  assert.deepEqual(found("claude-opus-6"), []);
+});
+
 test("a successor with one dearer tier, or a different number of tiers, is not the same price", () => {
   const states = ["| claude-haiku-6 | Active | N/A | To be announced |"];
   const small = "| Claude Haiku 6 (prompts up to 100k tokens) | $0.10 / MTok | $0.125 / MTok | $0.50 / MTok |";
