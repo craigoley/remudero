@@ -285,7 +285,7 @@ import {
   type IdleLaneCause,
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
-import { greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold } from "./review-precedence.js";
+import { greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold, reviewRoomHold } from "./review-precedence.js";
 import { OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP, opsPendingHoldSpans, opsPendingWaitDecision } from "./ops-pending-wait.js";
 
 export { OPS_CATALOG_HOLD_CLEARED_STEP } from "./ops-pending-wait.js";
@@ -1285,6 +1285,9 @@ export interface DaemonOpts {
   bootCadenceGateBoundMs?: number;
   /** How long a running tick goes before the due timer checks auto-triage again (default {@link AUTO_TRIAGE_REARM_MS}). */
   autoTriageRearmMs?: number;
+  /** W1-T17994: the least time between the end of one feedback landing and the start of the next, whichever path asks
+   *  for it (default: one poll interval, the pace an idle loop has always landed at). */
+  feedbackLandingRearmMs?: number;
   /** How long a lifetime runs before a freshness restart may take it (default {@link FRESHNESS_MIN_LIFETIME_MS}, the
    *  operator ruling of 2026-10-17). A test of a different restart mechanic passes 0 to reach it at once. */
   freshnessMinLifetimeMs?: number;
@@ -2303,6 +2306,10 @@ export interface DaemonDeps {
   clearPauseHold?: () => void | Promise<void>;
   onPauseNeedsHuman?: (info: { holdId: string; owner: PauseHoldOwner; expiresAt: string | null }) => void | Promise<void>;
   workerAdmissionHold?: () => WorkerAdmissionHold | undefined;
+  /** W1-T17943: the workers running now, how many of them are reviews, the reviews running with or without a worker, and the
+   *  tasks whose worker runs in this process. A new build is held while it would take a worker a waiting review wants
+   *  ({@link reviewRoomHold}). Absent, no room is kept. */
+  readWorkerPlaces?: () => { active: number; reviewWorkers: number; reviewRuns: number; workerTasks: ReadonlySet<string> };
   /** Reads freshness between iterations and on the dispatch ticker's cadence. A restart-worthy advance
    *  closes admission; admitted lanes settle before the existing drain and stale exit (W1-T5308). A
    *  promise is awaited at the tick's own boundaries; a lane's sync refill reads the latest settled one (W1-T5282). */
@@ -8660,8 +8667,20 @@ export async function runDaemon(
 
   let activeRetroCrossingKey: string | undefined;
 
-  const holdReviewPrecedence = (surface: string) =>
-    reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs);
+  // W1-T17943: the host's shortage hold first, then the room the waiting reviews want. `startingBuilds` are builds this tick let in.
+  // `lanes` are the builds a refill finds started or offered: each takes a place, also while it sets up and has no worker yet.
+  const holdReviewRoom = (surface: string, startingBuilds = 0, lanes: Iterable<Task> = []) => {
+    const { readWorkerPlaces } = deps;
+    if (readWorkerPlaces === undefined) return undefined;
+    return reviewRoomHold(surface, daemonClock.now(), pollIntervalMs, deps.sweep === undefined ? undefined : bootGateStartedAtMs, () => {
+      const { workerTasks, ...places } = readWorkerPlaces();
+      const settingUp = [...lanes].filter(({ id }) => !outOfProcess(id) && !workerTasks.has(id)).length;
+      return { ...places, budget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget, reviewLanes: DEFAULT_SWEEP_POLICY.reviewLanes,
+        startingBuilds: startingBuilds + pendingChildren.size + settingUp };
+    }, log);
+  };
+  const holdReviewPrecedence = (surface: string, lanes: Iterable<Task> = []) =>
+    reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs) ?? holdReviewRoom(surface, 0, lanes);
   // W1-T15291: the lane refill asks REVIEW precedence after its selection (`review: false` here), so a held one can stamp.
   const holdWorkerAdmission = (surface: string, review = true):
     ((WorkerAdmissionHold | { control: "SIGNAL"; detail: string }) & { reason: string }) | undefined => {
@@ -9205,6 +9224,27 @@ export async function runDaemon(
       },
     };
   };
+  // Feedback-landing sweep, so an entry captured or failed to land BETWEEN polls is still found within about one poll
+  // interval. Best-effort (W1-T530 part ii). W1-T17994: an iteration can last hours, or a few seconds, so its top and
+  // the due timer share one flight and one interval: whichever asks first once the interval has passed runs it.
+  let lastFeedbackLandingAtMs: number | undefined;
+  const feedbackLanding = cadenceFlight(async (): Promise<void> => {
+    try {
+      const result = await deps.sweepFeedbackLanding!();
+      log("daemon.feedback_landing_sweep", {
+        landed: result.landed,
+        pushed: result.pushed ?? false,
+        file_count: result.files.length,
+      });
+    } catch (e) {
+      log("daemon.feedback_landing_sweep.failed", { error: String((e as Error)?.message ?? e) });
+    } finally {
+      lastFeedbackLandingAtMs = daemonClock.now();
+    }
+  });
+  const feedbackLandingRearmMs = opts.feedbackLandingRearmMs ?? pollIntervalMs;
+  const feedbackLandingRearmed = (): boolean =>
+    lastFeedbackLandingAtMs !== undefined && daemonClock.now() - lastFeedbackLandingAtMs >= feedbackLandingRearmMs;
   const tickSweepsWired = deps.sweepOrphans !== undefined || deps.sweepFeedbackLanding !== undefined || deps.checkGithubPosture !== undefined;
   const tickSweeps = cadenceFlight(async (): Promise<void> => {
     // Orphan sweep, on the same once-per-iteration cadence as the reconciler above; boot already runs it
@@ -9218,21 +9258,7 @@ export async function runDaemon(
       }
     }
 
-    // Feedback-landing sweep, on the same once-per-iteration cadence; boot already runs it once. This is
-    // the per-poll half, so an entry captured or failed to land BETWEEN polls is still found within one
-    // cycle. Best-effort (W1-T530 part ii).
-    if (deps.sweepFeedbackLanding) {
-      try {
-        const result = await deps.sweepFeedbackLanding();
-        log("daemon.feedback_landing_sweep", {
-          landed: result.landed,
-          pushed: result.pushed ?? false,
-          file_count: result.files.length,
-        });
-      } catch (e) {
-        log("daemon.feedback_landing_sweep.failed", { error: String((e as Error)?.message ?? e) });
-      }
-    }
+    if (deps.sweepFeedbackLanding && (lastFeedbackLandingAtMs === undefined || feedbackLandingRearmed())) await feedbackLanding.run();
 
     // GitHub-side posture drift check, on the same once-per-iteration cadence. The hook throttles the actual read to
     // at most once a day, so most ticks cost nothing. A non-empty return is LEDGERED — never gated, never a continue,
@@ -9523,6 +9549,7 @@ export async function runDaemon(
   const payOwedCadences = (readOnly: Promise<unknown>): Promise<unknown>[] => {
     const paid: Promise<unknown>[] = [];
     if (tickSweeps.owed()) paid.push(tickSweeps.run());
+    else if (feedbackLandingRearmed()) paid.push(feedbackLanding.run());
     if (spendGatesOpen && retroCadence.owed()) {
       paid.push(readOnly.then(() => (spendGatesOpen && retroCadence.owed() ? retroCadence.run() : undefined)));
     }
@@ -11539,6 +11566,14 @@ export async function runDaemon(
         if (noStart) noStart.tick = undefined;
         continue;
       }
+      // W1-T17943: each build of a batch leaves room for the waiting reviews beside the builds let in before it. The admission
+      // hold above asked for the first one.
+      const startingBuilds = admitted.filter((task) => !hasChildTask(task.id)).length;
+      const room = startingBuilds > 0 ? holdReviewRoom("dispatch", startingBuilds) : undefined;
+      if (room) {
+        log("dispatch.lane_governed", { task: t.id, admitted: admitted.length, of: dispatchSet.length, lane_count: laneCount, reason: room.reason });
+        break;
+      }
       if (start?.governor) expeditePastWip = { task: t, governor: start.governor };
       admitted.push(t);
     }
@@ -11827,7 +11862,7 @@ export async function runDaemon(
         governorReason ??
         (enforcedLaneTarget(inFlightTasks.size, timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.())?.wipLimit) <= inFlightTasks.size ? "lane target" : undefined);
       const reviewAfterSelection = held === undefined;
-      reason ??= held === undefined ? undefined : holdReviewPrecedence("lane-refill")?.reason ?? held;
+      reason ??= held === undefined ? undefined : holdReviewPrecedence("lane-refill", [...inFlightTasks, ...refillProposals])?.reason ?? held;
       if (reason !== undefined) {
         const gate = reason === governorReason ? hostHeadroomGate(governed, daemonClock.now())
           : reason === "lane target" ? laneTargetHeadroom(inFlightTasks.size, inFlightTasks.size) : undefined;
@@ -11966,7 +12001,7 @@ export async function runDaemon(
             refillReselectionPlan = undefined;
             return decideFromPlan(latest);
           }
-          const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill") : undefined;
+          const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill", [...inFlightTasks, ...refillProposals]) : undefined;
           // A review hold may take precedence over an empty expedite refill, but that selection still
           // represents the WIP-held path and must not erase ordinary build demand.
           if (expediteSelecting && !next) offered = undefined;

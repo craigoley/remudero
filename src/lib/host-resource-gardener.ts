@@ -544,6 +544,30 @@ export interface ReserveFinding {
   freeKb: number;
   reserveKb: number;
   consumers: Array<{ consumer: string; sizeKb: number }>;
+  /** When the consumers were measured. Most beats skip that walk, so it can be older than the free figure. */
+  consumersTs?: string;
+}
+
+/** Sizes that repeat a whole volume's used space, so they name nothing on it. */
+const WHOLE_VOLUME_CONSUMERS: ReadonlySet<string> = new Set(["rmd"]);
+
+/** The device's consumers from the newest beat that measured any at all, largest first. */
+function newestConsumersOn(disk: string | undefined, host: string, samples: readonly HostSample[]): Pick<ReserveFinding, "consumers" | "consumersTs"> {
+  const newest = newestHostSample(host, samples.filter((s) => Object.keys(s.consumers).length > 0));
+  if (!newest || disk === undefined || disk === "unknown" || disk === "") return { consumers: [] };
+  const consumers = Object.entries(newest.consumers)
+    .filter(([name]) => !WHOLE_VOLUME_CONSUMERS.has(name) && newest.consumerDevices?.[name] === disk)
+    .map(([consumer, sizeKb]) => ({ consumer, sizeKb }))
+    .sort((a, b) => b.sizeKb - a.sizeKb);
+  return consumers.length ? { consumers, consumersTs: newest.beatTs } : { consumers };
+}
+
+/** Free space, as a share of the reserve, at which an open low-disk episode pages again. */
+const RESERVE_PAGE_STEPS = [1, 0.5, 0.25] as const;
+
+/** How many of {@link RESERVE_PAGE_STEPS} the free space has fallen to; 0 while it is above the reserve. */
+export function reservePageStep(freeKb: number, reserveKb: number): number {
+  return RESERVE_PAGE_STEPS.filter((share) => freeKb <= share * reserveKb).length;
 }
 
 function newestHostSample(host: string, samples: readonly HostSample[]): HostSample | undefined {
@@ -558,12 +582,7 @@ export function evaluateReserve(host: string, samples: readonly HostSample[]): R
     const freeKb = sample.values[`${device}_free_kb`];
     const reserveKb = sample.values[`${device}_reserve_kb`];
     if (!Number.isFinite(freeKb) || !Number.isFinite(reserveKb) || freeKb! >= 1.5 * reserveKb!) return [];
-    const disk = sample.devices?.[device];
-    const consumers = Object.entries(sample.consumers)
-      .filter(([name]) => disk !== undefined && disk !== "unknown" && disk !== "" && sample.consumerDevices?.[name] === disk)
-      .map(([consumer, sizeKb]) => ({ consumer, sizeKb }))
-      .sort((a, b) => b.sizeKb - a.sizeKb);
-    return [{ host, device, freeKb: freeKb!, reserveKb: reserveKb!, consumers }];
+    return [{ host, device, freeKb: freeKb!, reserveKb: reserveKb!, ...newestConsumersOn(sample.devices?.[device], host, samples) }];
   });
 }
 
@@ -899,6 +918,8 @@ interface Episode {
   tier: Tier;
   handedOff?: string;
   escalatedAt?: string;
+  /** The deepest {@link reservePageStep} a low-disk episode has paged for. */
+  pagedStep?: number;
 }
 
 interface FiledRecord {
@@ -1014,6 +1035,7 @@ function reserveEscalation(f: ReserveFinding): Escalation {
     taskId: `host-reserve-${f.host}-${f.device}`,
     summary,
     detail: [summary,
+      ...(f.consumersTs ? [`Largest measured consumers at ${f.consumersTs}:`] : []),
       ...(f.consumers.length ? f.consumers.slice(0, 3).map((c) => `- ${c.consumer}: ${gib(c.sizeKb)}`) : [`No measured consumers on ${f.device}.`]),
       "Free space on this volume now. If nobody acts and free disk reaches the reserve, the janitor pass fails.",
     ].join("\n"),
@@ -1452,10 +1474,12 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true)
       const key = `${host}:${f.device}:reserve`;
       live.add(key);
       const episode = (state.episodes[key] ??= { tier: "escalate" });
-      if (!episode.escalatedAt && ports.escalate) {
+      const step = reservePageStep(f.freeKb, f.reserveKb);
+      if ((!episode.escalatedAt || step > (episode.pagedStep ?? 0)) && ports.escalate) {
         const issueUrl = ports.escalate(reserveEscalation(f));
         episode.escalatedAt = clock.iso();
-        ports.log(`${HOST_RESOURCE}.escalated`, { key, host, device: f.device, free_kb: f.freeKb, reserve_kb: f.reserveKb, issue_url: issueUrl });
+        episode.pagedStep = step;
+        ports.log(`${HOST_RESOURCE}.escalated`, { key, host, device: f.device, step, free_kb: f.freeKb, reserve_kb: f.reserveKb, issue_url: issueUrl });
       }
     }
     const sample = newestHostSample(host, all)!;
