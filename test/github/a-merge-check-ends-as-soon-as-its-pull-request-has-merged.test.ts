@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import "#src/cli/commands/sweep.js"; // registers the merged tree's type check, as every rmd process does
 import * as arm from "#src/lib/arm-auto-merge.js";
 import type { loadConfig } from "#src/lib/config.js";
+import { acquireDrainLock } from "#src/lib/drain-lock.js";
 // The namespace form, so this suite still loads (and reddens on behaviour) against a source without the new entries.
 import * as check from "#src/lib/merged-head-check.js";
+import { mergedHeadTypechecks } from "#src/lib/merge-probe.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
@@ -16,8 +18,6 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 type Files = Record<string, string>;
 const PR = 7;
 const PR_URL = `https://github.com/acme/widget/pull/${PR}`;
-/** Split, so the fixture's own import does not read as this suite's. */
-const UP = "..";
 const shared = (first: string, last: string): string =>
   `export const limit = (): number => ${first};\n${Array.from({ length: 12 }, (_, i) => `// line ${i}`).join("\n")}\nexport const label = (): string => ${last};\n`;
 
@@ -31,11 +31,13 @@ function commit(repo: GitRepo, files: Files, message: string): string {
   return repo.git("rev-parse", "HEAD");
 }
 
-interface World { root: string; origin: GitRepo; clone: string; lock: string; target: check.MergedHeadTarget; ports: check.MergedHeadPorts; released: () => number;
-  advance: () => string; ask: (ports?: check.MergedHeadPorts) => Promise<check.MergedHeadJudgement> }
+const NEXT = 8;
+interface World { root: string; clone: string; lock: string; targets: [check.MergedHeadTarget, check.MergedHeadTarget]; checked: string[];
+  ask: (which: 0 | 1, wait: boolean, ports?: check.MergedHeadPorts) => Promise<check.MergedHeadJudgement> }
 
-/** A pull request and a main that both edit src/shared.ts, whose one suite takes `waitMs`, in a clone with an install. */
-function world(t: TestContext, waitMs: number): World {
+/** Two pull requests and a main that all edit src/shared.ts, in a clone with an install. `conflicts` makes each merge with main
+ *  conflict. `checked` holds the head of each type check that started, and `gate` is awaited as each one starts. */
+function world(t: TestContext, options: { conflicts?: boolean; gate?: () => Promise<void> } = {}): World {
   const root = makeTempDir("t18348");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const origin = gitRepo({ kind: "t18348-origin" });
@@ -43,66 +45,99 @@ function world(t: TestContext, waitMs: number): World {
   const base = commit(origin, {
     "package.json": `${JSON.stringify({ name: "fixture", type: "module" })}\n`, "package-lock.json": "{}\n",
     "tsconfig.json": `${JSON.stringify({ compilerOptions: { module: "nodenext", target: "es2022", strict: true, skipLibCheck: true, types: ["node"] }, include: ["src", "test"] })}\n`,
-    "scripts/test-tier-manifest.json": `${JSON.stringify({ thresholdMs: 300_000, files: {} })}\n`,
-    "src/shared.ts": shared("1", "\"a\""), "test/setup/tmp-hygiene.ts": "export {};\n",
-    "test/s.test.ts": `import { test } from "node:test";\nimport { limit } from "${UP}/src/shared.js";\n` +
-      `test("s", async () => { limit(); await new Promise((done) => setTimeout(done, ${waitMs})); });\n`,
+    "src/shared.ts": shared("1", "\"a\""), "test/s.test.ts": "export {};\n",
   }, "base");
-  mkdirSync(join(root, "repos"));
-  mkdirSync(join(root, "state"));
+  mkdirSync(join(root, "repos"), { recursive: true });
   const clone = join(root, "repos", "widget");
   renameSync(gitRepo({ cloneFrom: origin.dir, kind: "t18348-clone" }).dir, clone);
   mkdirSync(join(clone, "node_modules", "@types"), { recursive: true });
-  for (const name of ["tsx", "@types/node"]) symlinkSync(realpathSync(join(REPO_ROOT, "node_modules", name)), join(clone, "node_modules", name));
-  origin.git("checkout", "-q", "-b", "pr", base);
-  const headSha = commit(origin, { "src/shared.ts": shared("2", "\"a\"") }, "pr");
-  origin.git("update-ref", `refs/pull/${PR}/head`, headSha);
+  symlinkSync(realpathSync(join(REPO_ROOT, "node_modules", "@types/node")), join(clone, "node_modules", "@types", "node"));
+  const targets = [PR, NEXT].map((prNumber): check.MergedHeadTarget => {
+    origin.git("checkout", "-q", "-b", `pr-${prNumber}`, base);
+    const headSha = commit(origin, { "src/shared.ts": shared(String(prNumber), "\"a\"") }, `pr ${prNumber}`);
+    origin.git("update-ref", `refs/pull/${prNumber}/head`, headSha);
+    return { prNumber, baseRef: "main", headSha };
+  }) as World["targets"];
   origin.git("checkout", "-q", "main");
-  commit(origin, { "src/shared.ts": shared("1", "\"b\"") }, "main moved");
-  const binary = join(root, "sandbox");
-  writeFileSync(binary, "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n");
-  chmodSync(binary, 0o755);
-  let released = 0;
-  let commits = 0;
-  const advance = (): string => commit(origin, { "src/other.ts": `export const other = ${++commits};\n` }, "main moved again");
+  commit(origin, { "src/shared.ts": options.conflicts ? shared("3", "\"a\"") : shared("1", "\"b\"") }, "main moved");
+  const checked: string[] = [];
+  check.registerMergedTreeTypecheck(async (wt, ports) => {
+    checked.push(origin.git("-C", wt, "rev-parse", "HEAD"));
+    await options.gate?.();
+    return mergedHeadTypechecks(wt, ports);
+  });
+  t.after(() => check.registerMergedTreeTypecheck(mergedHeadTypechecks));
   const lock = join(root, "state", "merged-head-check.lock");
-  const target = { prNumber: PR, baseRef: "main", headSha };
-  // Main moves after the check read its tip and before the suites start, as a merge during the type check does.
-  const ports: check.MergedHeadPorts = { sandbox: () => { advance(); return { mode: "bwrap", binary }; }, mainReadMs: 100,
-    slot: async () => ({ outcome: "acquired", concurrency: 1, waitedMs: 0, note: "", refresh: () => {}, release: () => { released++; } }) };
-  return { root, origin, clone, lock, target, ports, released: () => released, advance,
-    ask: (over = {}) => check.judgeMergedHead(clone, target, lock, true, { ...ports, ...over }) };
+  return { root, clone, lock, targets, checked, ask: (which, wait, ports = {}) => check.judgeMergedHead(clone, targets[which], lock, wait, ports) };
 }
 
-/** Far longer than a check that stops early needs, and never waited out by a passing test. */
-const LONG_MS = 120_000;
-function assertStopped(w: World, judged: check.MergedHeadJudgement): void {
-  assert.deepEqual([judged.verdict, judged.ended], ["cannot-run", true], judged.reason);
-  assert.match(judged.reason!, /the pull request has ended/);
-  assert.ok(judged.elapsedMs! < LONG_MS, `answered before the suite would have ended: ${judged.elapsedMs}`);
+function assertClean(w: World): void {
   assert.equal(existsSync(w.lock), false, "the lock is free");
   assert.deepEqual(existsSync(join(w.clone, ".git", "worktrees")) ? readdirSync(join(w.clone, ".git", "worktrees")) : [], []);
 }
 
-test("W1-T18348 criterion 1: a check whose pull request merges mid-run is stopped and frees its lock and test slot", async (t) => {
-  await t.test("the check itself", async (sub) => {
-    const w = world(sub, LONG_MS);
-    assertStopped(w, await w.ask({ pullRequestEnded: async () => true }));
-    assert.equal(w.released(), 1, "the test slot is free");
+test("W1-T18362 criterion 2: checks asked for in one pass run one after another, and each is answered without being asked for again", async (t) => {
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => { open = resolve; });
+  const w = world(t, { gate: () => gate });
+  for (const which of [0, 1] as const) {
+    const judged = await w.ask(which, false);
+    assert.deepEqual([judged.verdict, judged.reason], ["running", "the merge with main is being checked"]);
+  }
+  for (let i = 0; i < 400 && w.checked.length === 0; i++) await new Promise((done) => setTimeout(done, 25));
+  assert.deepEqual(w.checked, [w.targets[0].headSha], "one check runs at a time");
+  open();
+  const [first, second] = await Promise.all([w.ask(0, true), w.ask(1, true)]);
+  assert.deepEqual([first.verdict, second.verdict], ["pass", "pass"], `${first.reason} ${second.reason}`);
+  assert.deepEqual(w.checked, w.targets.map((target) => target.headSha));
+  assertClean(w);
+  assert.equal((await w.ask(0, true)).verdict, "pass", "a check asked for after the line has ended starts anew");
+  assert.equal(w.checked.length, 3);
+});
+
+test("W1-T18362 criterion 2: another process's check is not waited for", async (t) => {
+  const w = world(t);
+  mkdirSync(join(w.root, "state"), { recursive: true });
+  const held = acquireDrainLock(w.lock);
+  const judged = await w.ask(0, true);
+  assert.deepEqual([judged.verdict, judged.reason], ["running", "another pull request's merge is being checked"]);
+  held.release();
+  assert.equal((await w.ask(0, true)).verdict, "pass");
+});
+
+test("W1-T18362 criterion 3: a pull request that ended while its check waited is not checked, and one that ended during its check is not sent back", async (t) => {
+  const assertEnded = (judged: check.MergedHeadJudgement): void => {
+    assert.deepEqual([judged.verdict, judged.ended], ["cannot-run", true], judged.reason);
+    assert.match(judged.reason!, /the pull request has ended/);
+  };
+  await t.test("while it waited", async (sub) => {
+    const w = world(sub);
+    const [first, second] = await Promise.all([w.ask(0, true), w.ask(1, true, { pullRequestEnded: async () => true })]);
+    assert.equal(first.verdict, "pass", first.reason);
+    assertEnded(second);
+    assert.deepEqual(w.checked, [w.targets[0].headSha], "its type check never started");
+    assertClean(w);
   });
-  await t.test("through the merge step's own read of the pull request", async (sub) => {
-    const w = world(sub, LONG_MS);
-    const deps = arm.mergedHeadDeps((() => ({ root: w.root })) as unknown as typeof loadConfig, w.ports);
+  await t.test("during its check, through the merge step's own read of the pull request", async (sub) => {
+    const w = world(sub, { conflicts: true });
+    const deps = arm.mergedHeadDeps((() => ({ root: w.root })) as unknown as typeof loadConfig);
     const old = process.env.RMD_GH_CACHE_HOME;
     process.env.RMD_GH_CACHE_HOME = join(w.root, "gh-cache");
     try {
-      const judged = await withGhShim([{ when: `/pulls/${PR}`, stdout: JSON.stringify({ number: PR, state: "closed", merged: true, base: { ref: "main" } }) }],
-        () => deps.judgeMergedHead(PR_URL, w.target.headSha, true));
-      assertStopped(w, judged);
+      assertEnded(await withGhShim([{ when: `/pulls/${PR}`, stdout: JSON.stringify({ number: PR, state: "closed", merged: true, base: { ref: "main" } }) }],
+        () => deps.judgeMergedHead(PR_URL, w.targets[0].headSha, true)));
     } finally {
       if (old === undefined) delete process.env.RMD_GH_CACHE_HOME; else process.env.RMD_GH_CACHE_HOME = old;
     }
+    assertClean(w);
   });
+  for (const [name, ports] of [["open", { pullRequestEnded: async () => false }], ["unreadable", { pullRequestEnded: async () => { throw new Error("read timed out"); } }], ["no reader", {}]] as Array<[string, check.MergedHeadPorts]>) {
+    await t.test(`${name}: its own answer stands`, async (sub) => {
+      const w = world(sub, { conflicts: true });
+      const [first, second] = await Promise.all([w.ask(0, true, ports), w.ask(1, true, ports)]);
+      for (const judged of [first, second]) assert.deepEqual([judged.verdict, judged.ended, judged.reason], ["refused", undefined, "the merge with main conflicts"]);
+    });
+  }
 });
 
 test("W1-T18348 criterion 2: the answer says the pull request has ended, and the branch is not updated", async (t) => {
@@ -133,31 +168,4 @@ test("W1-T18348 criterion 2: the answer says the pull request has ended, and the
       assert.deepEqual(calls, { updates: 0, writes: 0 });
     });
   }
-});
-
-test("W1-T18348 criterion 3: invariant:open-check-runs-on — an open or unreadable pull request keeps its check running", async (t) => {
-  const cases: Array<[string, check.MergedHeadPorts]> = [
-    ["open", { pullRequestEnded: async () => false }],
-    ["unreadable", { pullRequestEnded: async () => { throw new Error("read timed out"); } }],
-    ["no reader", {}],
-  ];
-  for (const [name, ports] of cases) {
-    await t.test(name, async (sub) => {
-      const judged = await world(sub, 500).ask(ports);
-      assert.deepEqual([judged.verdict, judged.ended, judged.suites], ["pass", undefined, 1], judged.reason);
-    });
-  }
-});
-
-test("W1-T18348 criterion 4: Each new main head costs at most one pull request read", async (t) => {
-  const w = world(t, 4_000);
-  const heads: string[] = [];
-  const judged = await w.ask({ pullRequestEnded: async () => {
-    heads.push(w.origin.git("rev-parse", "main"));
-    if (heads.length === 1) w.advance();
-    return false;
-  } });
-  assert.equal(judged.verdict, "pass", judged.reason);
-  assert.equal(heads.length, 2, "two new heads over a run of about forty reads of main");
-  assert.equal(new Set(heads).size, 2);
 });
