@@ -354,6 +354,8 @@ export function decideCashTrial(
     task: { id: string; type: string; risk: string; files?: string[] };
     taskClass: string;
     config: Config;
+    /** The config the implement spawn will use. Model exploration narrows its providers to the one it chose. */
+    implementConfig?: Config;
     harnessCommits: boolean;
     stateDir: string;
     readRows?: (stateDir: string, windowMs: number) => Row[];
@@ -367,6 +369,9 @@ export function decideCashTrial(
   const held = (reason: string): CashTrialDecision => ({ id: CASH_TRIAL_ID, arm: "held", reason });
   if (!policy.enabled) return held("workerProviders.cashTrial.enabled is false");
   if (!enabledWorkerProviders(input.config).includes("cash")) return held("cash is not an enabled worker provider");
+  // W1-T17842: an explored run measures the provider that exploration chose, so it belongs to neither trial arm.
+  const spawnProviders = enabledWorkerProviders(input.implementConfig ?? input.config);
+  if (!spawnProviders.includes("cash")) return held(`model exploration already chose ${spawnProviders.join(", ")} for this run`);
   // The trial budgets from the figure of a normal day. A squeeze day does not raise it (W1-T12186).
   let cap: number | undefined;
   try {

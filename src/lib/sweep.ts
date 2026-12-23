@@ -158,7 +158,7 @@ import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs
 import { readSecurityMergeDecision } from "./code-scanning-merge-adapter.mjs";
 // @ts-expect-error — pure ESM argv mapping shared with the dependency-free producer.
 import { securityMetadataGhArgs } from "./security-metadata-gh-args.mjs";
-import { distanceRefreshCause, onlyWriteOnlyBaselineRefreshes, OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts, type BaseChangedFiles } from "./plan-pr-merge-safety.js";
+import { distanceRefreshCause, onlyOwnFilesRefresh, onlyWriteOnlyBaselineRefreshes, OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts, type BaseChangedFiles } from "./plan-pr-merge-safety.js";
 import { armedBodyNeedsGuard, rememberCleanArmedBody, type ClosingReferenceGuardResult } from "./closing-reference-guard.js";
 import { observeAdmissionDisposition } from "./action-executor.js";
 import { runIsolatedLocalMergeRoute, localMergeRouteForCheck, type IsolatedMergeRouteResult } from "./ci-parity.js";
@@ -17343,7 +17343,9 @@ function undecodedArmAttempt(lines: ReadonlyArray<Record<string, unknown>>, pr: 
  *  that arms, and with no stand-down of that step in force (the owner merges by hand, an operator hold, a risk escalation,
  *  spent re-arms, an undecoded arm failure, a hold disposed at this head). Any other PR keeps the sweep's refresh. */
 export function mergeStepReader(lines: ReadonlyArray<Record<string, unknown>>, policy: SweepPolicy, now: number): (pr: OpenPrView) => boolean {
-  return (pr) => {
+  return (listed) => {
+    // W1-T18065: a pass posted since the open-PR list was read counts, as it does when the pass disposes the PR (W1-T17754).
+    const pr = reviewAttemptsSettledFromDeliveredSuccess(listed, true, lines) ?? listed;
     if (pr.isDraft === true || isOwnerMergeOnlyHead(pr.headRefName)) return false;
     if (deriveDisposition(pr, policy, now).disposition !== "mergeable" || undecodedArmAttempt(lines, pr).undecoded) return false;
     if (!postedArmFactsFromLedger(lines, reviewLedgerKeyFor(pr.taskId, pr.prNumber), pr.headSha, pr.prUrl) || !decideSweepArm(pr, lines).arm) return false;
@@ -17353,13 +17355,17 @@ export function mergeStepReader(lines: ReadonlyArray<Record<string, unknown>>, p
   };
 }
 
-/** W1-T15505 — a PR whose only refresh cause is the write-only ledger step baseline is left to the arm step, which runs
- *  that gate on the merge with main and updates the branch itself unless the gate passes. A changed test that names
- *  another main-changed path, or whose source is unread, is another cause. */
+/** W1-T15505/W1-T18065 — a PR whose only refresh cause is the write-only ledger step baseline, or a main change to its own
+ *  files, is left to the arm step. That step checks the merge with main (the baseline's gate, or the type check and the
+ *  closest suites of W1-T17930) and updates the branch itself unless the check passes. A changed test that reads another
+ *  main-changed path, or whose source is unread, is another cause. */
 function leftToMergeStep(pr: OpenPrView, base: BaseChangedFiles | undefined, ready: ReadyRefreshFacts): { left: boolean; reach?: TestReach } {
-  if (!onlyWriteOnlyBaselineRefreshes(pr.changedFiles, base) || ready.reachesMergeStep?.(pr) !== true) return { left: false };
+  const ownFiles = onlyOwnFilesRefresh(pr.changedFiles, base);
+  if ((!ownFiles && !onlyWriteOnlyBaselineRefreshes(pr.changedFiles, base)) || ready.reachesMergeStep?.(pr) !== true) return { left: false };
   const reach = testLiteralReach(pr, base, ready.readSource);
-  return { left: !reach.unread && onlyWriteOnlyBaselineRefreshes([...(pr.changedFiles ?? []), ...reach.reached], base), reach };
+  const covered = ownFiles ? [...reach.reached].every((f) => pr.changedFiles!.includes(f))
+    : onlyWriteOnlyBaselineRefreshes([...(pr.changedFiles ?? []), ...reach.reached], base);
+  return { left: !reach.unread && covered, reach };
 }
 
 /** A passed PR that already took {@link OWN_FILES_REFRESH_BOUND} own-file refreshes merges as-is past main's later changes to its files. */
