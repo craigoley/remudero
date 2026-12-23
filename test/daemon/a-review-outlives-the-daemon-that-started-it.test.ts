@@ -67,7 +67,9 @@ test("W1-T18331 a review whose daemon exited finishes its work and frees its tes
 
 test("W1-T18331 rmd review ignores a lost reader only when a fleet process started it", async (t) => {
   const { dir } = ownedFixtureDir(t, "review-lost-reader");
-  // The probe breaks stderr as the command ends, which it does at once: its gh answers with an error.
+  // The probe asks which stderr error listener the command has as it ends, which it does at once: its gh answers with an
+  // error. It does not emit an error, because a write or the last flush can still have a listener of its own, which takes
+  // any error once. outliveReader's is the one that ignores only a lost reader.
   // It inherits nothing else: a fleet host's App settings would make the command mint a token first.
   const kept = ["TMPDIR", "NODE_V8_COVERAGE", "NODE_COMPILE_CACHE"].filter((name) => process.env[name] !== undefined);
   const env = { ...Object.fromEntries(kept.map((name) => [name, process.env[name]])), HOME: dir, PATH: pathWith(ghFailing()), RMD_SELF_SYNC_DONE: "1" };
@@ -75,9 +77,10 @@ test("W1-T18331 rmd review ignores a lost reader only when a fleet process start
     const outcome = join(dir, name), probe = join(dir, `${name}.mjs`);
     writeFileSync(probe, `
       import { writeFileSync } from "node:fs";
+      const ends = (listener, code) => { try { listener(Object.assign(new Error("lost"), { code })); return false; } catch { return true; } };
       process.on("exit", () => {
-        try { process.stderr.emit("error", Object.assign(new Error("lost"), { code: "EPIPE" })); writeFileSync(${JSON.stringify(outcome)}, "goes on"); }
-        catch (error) { writeFileSync(${JSON.stringify(outcome)}, "ends by " + error.code); }
+        const outlives = process.stderr.listeners("error").some((listener) => !ends(listener, "EPIPE") && ends(listener, "ENOSPC"));
+        writeFileSync(${JSON.stringify(outcome)}, outlives ? "goes on" : "ends by EPIPE");
       });
     `);
     const child = spawn(process.execPath, ["--import", "tsx", "--import", probe, join(REPO_ROOT, "src/run-task.ts"), "review", "567", ...args],
