@@ -2397,8 +2397,8 @@ export function reviewerRevertLane(owner: string, repo: string, config: Config, 
 /**
  * W1-T10269 — A REVIEWER REGRESSION HEALS ITSELF: every daemon review asks reviewer health first (src/lib/reviewer-health.ts). With no open incident the
  * review runs exactly as before. With one, it runs from a HEALED tree — origin/main with the offending merge reverted on top, rebuilt whenever origin/main
- * moves, so W1-T228 reads it fresh — never from an old head or an engine tree; while today's reviewer has no judgment yet it also runs in shadow,
- * publishing nothing. A healed tree that cannot be built escalates and the review falls back to today's path, unchanged. Injection reuses the review path's
+ * moves, so W1-T228 reads it fresh — never from an old head or an engine tree; while today's reviewer has no judgment yet it also runs in shadow
+ * beside the healed one (W1-T18143), publishing nothing. A healed tree that cannot be built escalates and the review falls back to today's path, unchanged. Injection reuses the review path's
  * own {@link FreshTreeReviewSeams} (the same object the stale-code fresh-tree runner takes), the escalation's issue gateway and the red-main repair lane.
  */
 export function buildReviewerHealthRoute(
@@ -2458,14 +2458,23 @@ export function buildReviewerHealthRoute(
       return normal();
     }
     const childArgs = [...rest, ...reviewOptionFlags(reviewDeps), JUDGE_AT_OWN_START_FLAG];
-    if (decision.shadow && originMainSha !== null) {
-      // Today's reviewer, from the review path's own fresh origin/main tree, publishing nothing. The
-      // runner never rejects: a failure reads undefined, its reason on the line below.
+    // W1-T18143: the healed review never waits for the shadow beside it. The shadow starts once the healed review reaches its
+    // first phase, or ended after judging, so it stands behind that review in every queue, and nothing awaits it. On
+    // 2026-12-23 it ran first: Console #4465's shadow waited 40 minutes for the host's proof slot, and its real review with it.
+    // A healed review that could not judge starts none, because today's reviewer then judges in the open.
+    let shadowDue = decision.shadow && originMainSha !== null;
+    const startShadow = (): void => {
+      if (!shadowDue || originMainSha === null) return;
+      shadowDue = false;
+      // Today's reviewer, from the review path's own fresh origin/main tree, publishing nothing. The runner never rejects:
+      // a failure reads undefined, its reason on the row. Its phases are its own, never the healed review's.
       let why: string | undefined;
-      const code = await buildFreshTreeReviewRunner(repoDir, tree)(prArg, [...childArgs, REVIEWER_SHADOW_FLAG], { originMainSha }, (failure) => { why = failure; });
-      log("reviewer.shadow_ran", { incident_id: incident.id, pr: prArg, origin_main_sha: originMainSha, exit_code: code ?? null,
-        ...(why === undefined ? {} : { failure: why }) });
-    }
+      void buildFreshTreeReviewRunner(repoDir, tree)(prArg, [...childArgs, REVIEWER_SHADOW_FLAG], { originMainSha },
+        (reason) => { why = reason; }, undefined, undefined, () => {})
+        .then((shadowCode) => log("reviewer.shadow_ran", { incident_id: incident.id, pr: prArg, origin_main_sha: originMainSha,
+          exit_code: shadowCode ?? null, ...(why === undefined ? {} : { failure: why }) }))
+        .catch((error: unknown) => { process.stderr.write(`reviewer shadow of #${prArg}: its row was not written: ${String(error)}\n`); });
+    };
     let failure: string | undefined;
     let exit: FreshTreeExit | undefined;
     let code: number;
@@ -2473,7 +2482,7 @@ export function buildReviewerHealthRoute(
     try {
       code = await (tree.withWorktreeLease ?? withReviewerWorktreeLease)(healed.path, () =>
         tree.spawnReview(healed.path, [prArg, ...childArgs, REVIEWER_INCIDENT_FLAG, incident.id], (why) => { failure = why; },
-          undefined, undefined, undefined, (ended) => { exit = ended; }));
+          undefined, undefined, undefined, (ended) => { exit = ended; }, (phase) => { reportReviewPhase(phase); startShadow(); }));
     } catch (error) {
       // COULD NOT RUN: today's path reviews, as it would with no incident; never an older reviewer.
       log("reviewer.healed_review_failed", { incident_id: incident.id, pr: prArg, healed_sha: healed.sha, error: String((error as Error)?.message ?? error) });
@@ -2488,6 +2497,7 @@ export function buildReviewerHealthRoute(
       if (claimHealedDeathEscalation(incident, statePath)) await tryEscalateAsync(reviewerHealedChildDiedEscalation(incident, why), escalation);
       return normal();
     }
+    startShadow();
     log("review.ran_from_healed_tree", { incident_id: incident.id, pr: prArg, healed_sha: healed.sha, origin_main_sha: healed.originMainSha,
       offending_sha: incident.offending!.sha, patch: healed.patch, ...(healed.withPr === undefined ? {} : { with_pr: healed.withPr }),
       exit_code: code, ...(code === 0 ? {} : { failure: failure ?? "no failure reported" }) });
