@@ -1855,6 +1855,54 @@ export function createHostHeadroomPage(
     }
   })().finally(() => { reading = undefined; });
 
+  /** True from the decision to page until the page is recorded: a hold observed meanwhile owes no second page. */
+  let raising = false;
+  /** Files the page for a hold past its bound and records it. */
+  const deliver = async (at: number, observation: HostHeadroomObservation,
+    hold: { since: number; duration: number; bound: number; samples: number; learned: boolean }): Promise<void> => {
+    const { since, duration, bound, samples, learned } = hold;
+    const host = (ports.readHost ?? readReviewHostObservation)();
+    const value = (reading: number | undefined): string => reading === undefined ? "unavailable" : String(reading);
+    const minutes = (ms: number): string => `${Number((ms / 60_000).toFixed(2))} min`;
+    let processes: string;
+    try {
+      const top = await (ports.readProcesses?.() ?? readHeadroomCpuConsumers(stateDir));
+      const cell = (s: string) => `\`${s.replace(/[\x00-\x1f\x7f`]/g, "?")}\``;
+      processes = top.map(process => `- ${cell(process.command)} (${process.cpu}% CPU), cwd ${process.cwd ? cell(process.cwd) : "unavailable"}`).join("\n")
+        || "No attributable consumers were visible.";
+    } catch (error) {
+      const reason = error instanceof Error ? error.name : "unknown error";
+      processes = `Process table read failed (${reason}).`;
+    }
+    const runId = `DAEMON-host-headroom-${at}`;
+    const issueUrl = await tryEscalateAsync({
+      class: "BLOCKED", taskId: `daemon-host-headroom-${since}`, runId,
+      summary: "Build lanes held for host headroom while tasks wait",
+      detail: `${observation.reason} has held all ${observation.freeLanes} free lanes for ${minutes(duration)} with ` +
+        `${observation.dispatchable} dispatchable task(s) waiting. Bound ${minutes(bound)} (${learned
+          ? `p90 of ${samples} holds that ended with a build start over the last 30 days`
+          : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).\n\n` +
+        `Admission evidence: ${JSON.stringify(observation.evidence)}.\n` +
+        `Host load (1 min) ${value(host.hostLoad1)} on ${value(host.hostCpuCount)} CPUs. ` +
+        `CPU PSI avg10 some ${value(host.cpuPsiSomeAvg10Pct)}%, full ${value(host.cpuPsiFullAvg10Pct)}%. ` +
+        `Memory PSI avg10 some ${value(host.memoryPsiSomeAvg10Pct)}%, MemAvailable ${value(host.memAvailableMib)} MiB.\n\n` +
+        `Top CPU consumers outside this fleet's process tree in the daemon's visible process table:\n${processes}`,
+      options: [
+        { label: "inspect the reported workload", detail: "Check the listed working directories and confirm which work can yield CPU." },
+        { label: "wait for dispatch to resume", detail: "The first subsequent build start closes this issue." },
+      ],
+      recommendation: "inspect the reported workload",
+      consequence: "Queued builds continue to wait while admission is held.",
+    }, { issues: gateway(), ledgerPath: ctx.ledgerPath, runId, triage: { mode: "shadow" } });
+    pending = { since, at, url: issueUrl };
+    marker(HOST_HEADROOM_ESCALATED, at, {
+      reason: observation.reason, hold_started_at_ms: since, duration_ms: duration,
+      free_lanes: observation.freeLanes, dispatchable: observation.dispatchable,
+      bound_ms: bound, bound_source: learned ? "p90" : "fallback", samples,
+      issue_url: issueUrl, delivered: issueUrl !== null,
+    });
+  };
+
   return {
     loaded: () => history !== undefined,
     /** Starts the history read unless it is made, running, stopped or just failed. */
@@ -1872,63 +1920,26 @@ export function createHostHeadroomPage(
     interrupt: (at?: number) => { if (episode !== undefined && (at === undefined || episode.since <= at)) episode = undefined; },
     armed: () => episode !== undefined || pending !== undefined,
     recover,
-    /** Judges the hold at `at`. Waits for the history when it is unread; the daemon calls {@link hold} and `load` then. */
-    async observe(at: number, observation: HostHeadroomObservation): Promise<void> {
+    /** Judges the hold at `at`. Waits for the history when it is unread; the daemon calls {@link hold} and `load` then.
+     *  W1-T18130: a page it owes is returned as `delivering`, never awaited here: before it is filed a judge worker runs,
+     *  and that worker waits for the very memory whose shortage the page reports. */
+    async observe(at: number, observation: HostHeadroomObservation): Promise<{ delivering?: Promise<void> }> {
       if (observation.dispatchable <= 0 || observation.freeLanes <= 0) {
         episode = undefined;
-        return;
+        return {};
       }
       const active = episode ??= { since: at };
       if (history === undefined) await (await read(at)).closing;
-      if (pending !== undefined || episode !== active) return;
+      if (raising || pending !== undefined || episode !== active) return {};
       const { since } = active;
       history = history!.filter(sample => sample.ended >= at - HEADROOM_HISTORY_MS && sample.ended <= at);
       const samples = history.length;
       const learned = samples >= HEADROOM_MIN_SAMPLES;
       const bound = learned ? quantileOf(history.map(sample => sample.duration), 0.9)! : HEADROOM_FALLBACK_MS;
       const duration = at - since;
-      if (duration <= bound) return;
-
-      const host = (ports.readHost ?? readReviewHostObservation)();
-      const value = (reading: number | undefined): string => reading === undefined ? "unavailable" : String(reading);
-      const minutes = (ms: number): string => `${Number((ms / 60_000).toFixed(2))} min`;
-      let processes: string;
-      try {
-        const top = await (ports.readProcesses?.() ?? readHeadroomCpuConsumers(stateDir));
-        const cell = (s: string) => `\`${s.replace(/[\x00-\x1f\x7f`]/g, "?")}\``;
-        processes = top.map(process => `- ${cell(process.command)} (${process.cpu}% CPU), cwd ${process.cwd ? cell(process.cwd) : "unavailable"}`).join("\n")
-          || "No attributable consumers were visible.";
-      } catch (error) {
-        const reason = error instanceof Error ? error.name : "unknown error";
-        processes = `Process table read failed (${reason}).`;
-      }
-      const runId = `DAEMON-host-headroom-${at}`;
-      const issueUrl = await tryEscalateAsync({
-        class: "BLOCKED", taskId: `daemon-host-headroom-${since}`, runId,
-        summary: "Build lanes held for host headroom while tasks wait",
-        detail: `${observation.reason} has held all ${observation.freeLanes} free lanes for ${minutes(duration)} with ` +
-          `${observation.dispatchable} dispatchable task(s) waiting. Bound ${minutes(bound)} (${learned
-            ? `p90 of ${samples} holds that ended with a build start over the last 30 days`
-            : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).\n\n` +
-          `Admission evidence: ${JSON.stringify(observation.evidence)}.\n` +
-          `Host load (1 min) ${value(host.hostLoad1)} on ${value(host.hostCpuCount)} CPUs. ` +
-          `CPU PSI avg10 some ${value(host.cpuPsiSomeAvg10Pct)}%, full ${value(host.cpuPsiFullAvg10Pct)}%. ` +
-          `Memory PSI avg10 some ${value(host.memoryPsiSomeAvg10Pct)}%, MemAvailable ${value(host.memAvailableMib)} MiB.\n\n` +
-          `Top CPU consumers outside this fleet's process tree in the daemon's visible process table:\n${processes}`,
-        options: [
-          { label: "inspect the reported workload", detail: "Check the listed working directories and confirm which work can yield CPU." },
-          { label: "wait for dispatch to resume", detail: "The first subsequent build start closes this issue." },
-        ],
-        recommendation: "inspect the reported workload",
-        consequence: "Queued builds continue to wait while admission is held.",
-      }, { issues: gateway(), ledgerPath: ctx.ledgerPath, runId, triage: { mode: "shadow" } });
-      pending = { since, at, url: issueUrl };
-      marker(HOST_HEADROOM_ESCALATED, at, {
-        reason: observation.reason, hold_started_at_ms: since, duration_ms: duration,
-        free_lanes: observation.freeLanes, dispatchable: observation.dispatchable,
-        bound_ms: bound, bound_source: learned ? "p90" : "fallback", samples,
-        issue_url: issueUrl, delivered: issueUrl !== null,
-      });
+      if (duration <= bound) return {};
+      raising = true;
+      return { delivering: deliver(at, observation, { since, duration, bound, samples, learned }).finally(() => { raising = false; }) };
     },
   };
 }

@@ -27,14 +27,14 @@ import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
  *  {@link driveSync} calls it for the CLI and {@link driveAsync} awaits it for the daemon loop. A thunk that
  *  throws is thrown back into the protocol at its own `yield`, so both drivers take the same catch arms. */
 type Effect = () => unknown;
-type Protocol<R> = Generator<Effect, R, unknown>;
-type AnyGitRun = (args: string[]) => GitAnswer | Promise<GitAnswer>;
+export type Protocol<R> = Generator<Effect, R, unknown>;
+export type AnyGitRun = (args: string[]) => GitAnswer | Promise<GitAnswer>;
 
-function* call<T>(effect: () => T | Promise<T>): Generator<Effect, T, unknown> {
+export function* call<T>(effect: () => T | Promise<T>): Generator<Effect, T, unknown> {
   return (yield effect) as T;
 }
 
-function driveSync<R>(protocol: Protocol<R>): R {
+export function driveSync<R>(protocol: Protocol<R>): R {
   let next = protocol.next();
   while (!next.done) {
     let value: unknown;
@@ -49,7 +49,7 @@ function driveSync<R>(protocol: Protocol<R>): R {
   return next.value;
 }
 
-async function driveAsync<R>(protocol: Protocol<R>): Promise<R> {
+export async function driveAsync<R>(protocol: Protocol<R>): Promise<R> {
   let next = protocol.next();
   while (!next.done) {
     let value: unknown;
@@ -1415,7 +1415,7 @@ export type ReservationAnchorRead =
   | { status: "absent" }
   | { status: "unknown"; reason: string };
 
-type GitAnswer = { status: number; stdout: string; stderr: string };
+export type GitAnswer = { status: number; stdout: string; stderr: string };
 
 const anchorReadFailure = (verb: string, answer: GitAnswer): ReservationAnchorRead =>
   ({ status: "unknown", reason: `${verb} failed: ${answer.stderr.trim() || `exited ${answer.status}`}` });
