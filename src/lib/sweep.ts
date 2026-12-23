@@ -8962,6 +8962,9 @@ function pendingReviewClaimDedups(
   if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead === true) return false;
   const claim = postedRowsForInput(pr, lines).at(-1);
   if (reviewPostOutcome(claim) !== "claim" || typeof claim?.run_id !== "string") return false;
+  // W1-T18106: the one re-run asked for after this post replaces it, so the post no longer claims the input.
+  if (lines.slice(lines.lastIndexOf(claim) + 1).some(row => row.step === REVIEW_REQUEUED_STEP && row.reason === NOTHING_FAILED_RERUN &&
+    row.review_key === reviewOutcomeKeyForPr(pr))) return false;
   return !lines.some(row => row.step === "review.semantic_incomplete" &&
     row.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME && row.run_id === claim.run_id &&
     row.task_id === reviewOutcomeTaskIdFor(pr) && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
@@ -21505,7 +21508,7 @@ function standDownAlreadyLogged(
   return false;
 }
 
-function reviewOutcomeKeyForPr(pr: OpenPrView): string {
+function reviewOutcomeKeyForPr(pr: ReviewInputView): string {
   const taskId = reviewOutcomeTaskIdFor(pr);
   return reviewOutcomeKey(taskId, pr.prUrl, pr.headSha, pr.reviewInputDigest);
 }
@@ -24581,6 +24584,25 @@ export function redCheckNames(pr: OpenPrView): string[] {
     names.push(...pr.unmetCriteria.map((criterion) => `review:${criterion.claim}:${criterion.proof}`));
   }
   return [...new Set(names)].sort();
+}
+
+/** W1-T18106: no red check, no failed review, no unmet criterion and no conflict. There is nothing for a close and rebuild
+ *  to repair, so the strike ladder never closes such a PR. */
+export function nothingFailedAt(pr: OpenPrView): boolean {
+  return pr.checksState !== "red" && pr.reviewState !== "failure" && redCheckNames(pr).length === 0 &&
+    pr.unmetCriteria.length === 0 && pr.mergeConflict === undefined && pr.mergeState !== "dirty" && pr.mergeable !== false;
+}
+
+/** W1-T18106: the {@link REVIEW_REQUEUED_STEP} reason for the one re-run a head gets when its review ended without a verdict
+ *  and nothing failed. */
+export const NOTHING_FAILED_RERUN = "nothing-failed-rerun";
+
+/** W1-T18106: `asked` once this input's one re-run was requested, `ended` once a review recorded its result after that. */
+function nothingFailedRerun(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, reviewKey: string): "none" | "asked" | "ended" {
+  const asked = lines.findIndex((row) => row.step === REVIEW_REQUEUED_STEP && row.reason === NOTHING_FAILED_RERUN && row.review_key === reviewKey);
+  if (asked < 0) return "none";
+  const after = lines.slice(asked + 1);
+  return cappedPassHeldForInput(pr, after) || postedRowsForInput(pr, after).some((row) => reviewPostOutcome(row) !== "claim") ? "ended" : "asked";
 }
 
 /** A refusal blocks only the exact attempted head and red set, never a newly observed defect.
@@ -30547,6 +30569,11 @@ async function runSweepPinned(
           return decision.reason;
         }
       }
+      if (decision.rung !== "refresh" && nothingFailedAt(pr)) {
+        const reason = hold("nothing has failed at this head, so there is nothing to rebuild");
+        record("sweep.strike_ladder.held", { reason, nothing_failed: true, main_sha: mainRepair?.sha });
+        return reason;
+      }
       const causeKey = strikeCauseKey(pr, failingTestFilesFromCiFailures(pr.ciFailures ?? []));
       if (deps.fixProgressJudge && decision.rung !== "refresh" && input.requeueable === true && effects && pr.taskId) {
         const history = [...rungHistory];
@@ -32307,7 +32334,16 @@ async function runSweepPinned(
           taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha, mainSha: mainRepair?.sha })
           .filter(row => !deps.fixProgressJudge || row.rung === "refresh"),
       }) : undefined;
-    const sloLadderDue = sloRungDecision !== undefined && sloRungDecision.rung !== "none";
+    const sloRungDue = sloRungDecision !== undefined && sloRungDecision.rung !== "none";
+    // W1-T18106: a PR on which nothing has failed never reaches the ladder's rebuild, and no judge is asked about one.
+    const nothingFailed = disposition === "blocked-ambiguous" && nothingFailedAt(pr);
+    // The refresh rung restarts stuck checks, so it stays, unless the ladder already found it could not refresh at this main.
+    const refreshRefused = strikeLadderRows.some((row) => row.step === "sweep.strike_ladder.held" && row.nothing_failed === true &&
+      row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.main_sha === mainRepair?.sha);
+    const refreshOnly = sloRungDecision?.rung === "refresh" && !refreshRefused;
+    const sloLadderDue = sloRungDue && (!nothingFailed || refreshOnly);
+    // The remedy that runs the PR's review again takes it instead: at once when its review ran no proof, else when a rung is due.
+    const noFailureRemedyDue = nothingFailed && !sloLadderDue && (isCappedArmEscalation(pr) || sloRungDue);
     if (inheritedMergeState) {
       reason =
         `${reason} — mergeability unread this pass; inherited last known "${inheritedMergeState.state}" ` +
@@ -33068,7 +33104,7 @@ async function runSweepPinned(
     const ownStandDownHold = standDownHold !== undefined && !standDownHold.reason.includes("ALREADY OPEN");
     if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && !designAdoptionDeferred &&
         (disposition === "refused-escalate" ||
-        disposition === "blocked-ambiguous" && ruleBlockerByIndex.get(prIndex) === "escalated")) {
+        disposition === "blocked-ambiguous" && (noFailureRemedyDue || ruleBlockerByIndex.get(prIndex) === "escalated"))) {
       const designQuestion = terminalDesignHold !== undefined && disposition === "refused-escalate" ? reason : undefined;
       // W1-T13046: refused-escalate means the hold's one main adoption is not due (invariant main-first), so the hold's
       // coverage now picks a split of what it covers or a close and rebuild, never a fix round the fix lane stands down on.
@@ -33076,8 +33112,11 @@ async function runSweepPinned(
         : designHoldCoverage(terminalDesignHold?.producer);
       // W1-T16958: the post-review arm's own dedup rule, read here so the remedy never hands review a head it will not re-post.
       const parkedReviewKey = reviewOutcomeKeyForPr(pr);
+      const rerun = nothingFailedRerun(pr, ledgerLines, parkedReviewKey);
       const reviewDelivered = deliveredKeyReviewDecision(pr, prior.reviewDelivered.has(parkedReviewKey), ledgerLines,
-        parkedReviewKey).dedups;
+        parkedReviewKey).dedups ||
+        // Stuck checks are not the review's to clear, so no review is spent on them.
+        (noFailureRemedyDue && (rerun === "ended" || pr.checksState === "pending" || prior.reviewRefused.has(parkedReviewKey)));
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
         ...(designQuestion === undefined ? {} : { designQuestion }), ...(designCoverage === undefined ? {} : { designCoverage }),
         fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines),
@@ -33107,7 +33146,16 @@ async function runSweepPinned(
       } else {
         disposition = parked.disposition;
         reason = `parked-pr remedy ${parked.remedy} (W1-T12709): ${parked.reason}; it replaces: ${reason}`;
-        ruleBlockerByIndex.set(prIndex, parked.blocker);
+        // The held result still claims this input, so without this row the re-run above is recorded and never starts.
+        if (noFailureRemedyDue && disposition === "post-review" && rerun === "none") {
+          appendLine(deps.ledgerPath, { ts: clockFromMillisFn(() => now).iso(), run_id: deps.runId,
+            task_id: reviewOutcomeTaskIdFor(pr), step: REVIEW_REQUEUED_STEP, reason: NOTHING_FAILED_RERUN,
+            pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest,
+            review_key: parkedReviewKey });
+          prior.reviewPendingProofHolds.delete(parkedReviewKey);
+        }
+        // A wait changes nothing on the PR, so its blocker keeps its clock and the next pass can ask a person.
+        ruleBlockerByIndex.set(prIndex, noFailureRemedyDue && disposition === "wait" ? derived.blocker : parked.blocker);
         heldEscalationAt = undefined;
         standDownHold = undefined;
       }
@@ -36311,6 +36359,8 @@ async function runSweepPinned(
   for (const job of [...pendingReviews]) {
     const recovered = await adoptPostedReview(job.pr, job.mode, hostGapReviews.has(job.reviewKey), deps, ledgerLines);
     if (recovered === undefined) continue;
+    // W1-T18108: the refresh slot below reads this pass's rows, so it sees the pass that was just recorded.
+    ledgerLines.push(...postedRowsForInput(job.pr, readLedger(deps.ledgerPath)).filter((row) => !postedRowsForInput(job.pr, ledgerLines).includes(row)).slice(-1));
     pendingReviews.splice(pendingReviews.indexOf(job), 1);
     await finalizeDisposition(job.index, job.pr, "post-review", recovered, job.question,
       false, false, undefined, recovered, undefined, undefined, undefined);
@@ -37357,7 +37407,7 @@ let lightPassReadyRefreshInFlight = false;
 /** Wall phases and synchronous execution attributed to this pass's async context, excluding sibling work. */
 export class LightPassPreReviewTiming {
   readonly phaseMs: Record<string, number> = Object.fromEntries([
-    "open_pr_views", "review_eligibility", "main_tip", "compare", "ready_ledger", "ready_actions", "ready_value_gate",
+    "open_pr_views", "review_eligibility", "main_tip", "compare", "ready_ledger", "ready_posted_pass", "ready_actions", "ready_value_gate",
     "ready_update", "refresh_admission", "armed_ratchet_rejudge", "head_contract_refresh",
   ].map((phase) => [phase, 0]));
   readonly compareReads: Array<Record<string, unknown>> = [];
@@ -37646,13 +37696,63 @@ function refreshRefusalFields(error: string | undefined) {
   return { error };
 }
 
+/** W1-T18108 — BACKSTOP: how long a refresh waits for the read of a posted pass. A read takes one or two GitHub calls. */
+export const POSTED_PASS_READ_MAX_MS = 30_000;
+
+/** W1-T18108 — a head GitHub shows as passed can have a pass the ledger has not recorded yet, and a refresh would discard it
+ *  first (core #23325, 2026-12-23: refreshed 2 min before its record was read). Its record is read here, by the same rules as
+ *  {@link adoptPostedReview}. Returns whether a pass was recorded, and per PR why none was; the refresh then goes ahead. */
+async function recordPostedPassesBeforeRefresh(
+  candidates: readonly ArmedStalledPr[],
+  byNumber: ReadonlyMap<number, OpenPrView>,
+  deps: Pick<SweepDeps, "ledgerPath" | "runId" | "readLedger" | "appendLine" | "log" | "readReviewEvidenceRecord">,
+  lines: ReadonlyArray<Record<string, unknown>>,
+  maxMs = POSTED_PASS_READ_MAX_MS,
+): Promise<{ recorded: boolean; unread: Map<number, string> }> {
+  const unread = new Map<number, string>();
+  const read = deps.readReviewEvidenceRecord;
+  const views = candidates.map((c) => byNumber.get(c.prNumber)!).filter((pr) => checksGreenReviewSuccess(pr) &&
+    postedRowsForInput(pr, lines).length === 0);
+  if (read === undefined || views.length === 0) return { recorded: false, unread };
+  const refusals = priorActionsFromLedger(lines, views).reviewHostGapRefusals;
+  let recorded = false;
+  const reads = views.map(async (pr) => {
+    unread.set(pr.prNumber, `the read of its posted pass took longer than ${maxMs / 1000} s`);
+    let reason = "GitHub holds no posted pass this ledger may record";
+    const outcome = await adoptPostedReview(pr, { kind: "full-review" }, refusals.has(reviewOutcomeKeyForPr(pr)), {
+      ...deps,
+      readReviewEvidenceRecord: async (view, json, reject) => {
+        try {
+          return await read(view, json, (why) => { reason = why; reject?.(why); });
+        } catch (error) {
+          reason = `the read of its posted pass failed: ${String((error as Error)?.message ?? error)}`;
+          throw error;
+        }
+      },
+    } as SweepDeps, lines);
+    if (outcome === undefined) {
+      unread.set(pr.prNumber, reason);
+    } else {
+      unread.delete(pr.prNumber);
+      recorded = true;
+    }
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); });
+  await Promise.race([Promise.all(reads), late]);
+  clearTimeout(timer);
+  return { recorded, unread: new Map(unread) };
+}
+
 export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-overlap refresh, once per light pass
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "mergeQueue" | "readActionsStatusSummary" |
     "readPrFileSource" | "behindMainByPr" | "baseChangedFilesByPr" | "inFlightTaskIds" | "now" | "readLedger" |
-    "appendLine" | "dryRun" | "readBranchProtectionStrict" | "refreshJudge" | "log" | "readLiveState" | "fixRoundHoldsBranch">,
+    "appendLine" | "dryRun" | "readBranchProtectionStrict" | "refreshJudge" | "log" | "readLiveState" | "fixRoundHoldsBranch" |
+    "readReviewEvidenceRecord">,
   policy: SweepPolicy = DEFAULT_SWEEP_POLICY,
   timing?: LightPassPreReviewTiming,
+  postedPassReadMaxMs?: number,
 ): Promise<number | undefined> {
   const updateBranch = deps.updateBranch;
   if (deps.dryRun || !updateBranch || deps.baseChangedFilesByPr === undefined || lightPassReadyRefreshInFlight) return undefined;
@@ -37661,9 +37761,17 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     const appendLine = deps.appendLine ?? appendLedger;
     const now = clockFromMillisFn(deps.now).now();
     const readLedger = () => (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
-    const ledgerLines = timing ? timing.sync("ready_ledger", readLedger) : readLedger();
+    let ledgerLines = timing ? timing.sync("ready_ledger", readLedger) : readLedger();
     let candidates = readyOverlapCandidates(openPrs, ledgerLines, deps, policy);
     if (candidates.length === 0) return undefined;
+    const byNumber = new Map(openPrs.map((pr) => [pr.prNumber, pr]));
+    const readPosted = () => recordPostedPassesBeforeRefresh(candidates, byNumber, deps, ledgerLines, postedPassReadMaxMs);
+    const posted = await (timing ? timing.measure("ready_posted_pass", readPosted) : readPosted());
+    if (posted.recorded) {
+      ledgerLines = readLedger();
+      candidates = readyOverlapCandidates(openPrs, ledgerLines, deps, policy);
+      if (candidates.length === 0) return undefined;
+    }
     if (deps.readActionsStatusSummary !== undefined) {
       const readActions = () => Promise.resolve().then(() => deps.readActionsStatusSummary!())
         .then((s) => classifyActionsIncident(s), (error) => unreadableActionsIncident(error));
@@ -37684,7 +37792,6 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
         return !queued;
       });
     }
-    const byNumber = new Map(openPrs.map((pr) => [pr.prNumber, pr]));
     const inFlight = deps.inFlightTaskIds ?? new Set<string>();
     const dependabotDeferred = candidates.filter((c) => byNumber.get(c.prNumber)!.isDependabot === true);
     ledgerDependabotDeferrals(dependabotDeferred, ledgerLines, (row) => appendLine(deps.ledgerPath, row), deps.runId, "light_pass");
@@ -37704,6 +37811,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       ...(c.matchingBaseFiles === undefined ? {} : { matching_base_files: c.matchingBaseFiles }),
       ...(c.matchingTestFiles === undefined ? {} : { matching_test_files: c.matchingTestFiles }),
       ...(c.ownFilesOverlap === true ? { own_files_overlap: true } : {}),
+      ...(posted.unread.has(c.prNumber) ? { posted_pass_unrecorded: posted.unread.get(c.prNumber) } : {}),
       source: "light_pass",
     });
     const readLive = (selected: ArmedStalledPr) => readLiveBeforeRefresh(deps.readLiveState, byNumber.get(selected.prNumber)!);

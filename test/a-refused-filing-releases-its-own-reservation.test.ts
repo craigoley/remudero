@@ -9,7 +9,7 @@ import { fixedClock } from "../src/lib/clock.js";
 import { prepareGardenTaskIds, releaseGardenTaskIds, runGarden, runGardenAsync, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "../src/lib/gardener.js";
 import { fileConsumerVia } from "../src/lib/host-resource-gardener.js";
 import { runSelectorShadowGardener } from "../src/lib/selector-shadow-gardener.js";
-import { RESERVATION_RELEASED_STEP, RESERVATION_RELEASE_SKIPPED_STEP, releaseTaskIdReservation, releaseTaskIdReservationAsync } from "../src/lib/task-id-release.js";
+import { RESERVATION_RELEASED_STEP, RESERVATION_RELEASE_SKIPPED_STEP, RESERVATION_RELEASING_STEP, releaseTaskIdReservation, releaseTaskIdReservationAsync } from "../src/lib/task-id-release.js";
 import { gitRemoteRefReserver, gitReservationRunnerAsync, reserveTaskIdRemote, taskIdReservationRef } from "../src/lib/task-id-reservation.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { ciLearningTaskIdMinter } from "../src/run-task.js";
@@ -23,6 +23,11 @@ const ENV = {
   GIT_AUTHOR_NAME: GIT_REPO_FIXTURE_IDENTITY.name, GIT_AUTHOR_EMAIL: GIT_REPO_FIXTURE_IDENTITY.email,
   GIT_COMMITTER_NAME: GIT_REPO_FIXTURE_IDENTITY.name, GIT_COMMITTER_EMAIL: GIT_REPO_FIXTURE_IDENTITY.email,
 };
+
+// These tests pin the lease and the rows; what counts as filed is test/plan's subject (W1-T17987).
+const filed = () => ({ filed: false }) as const;
+const filedAsync = async () => filed();
+const log = () => {};
 
 type Row = { step: string; fields: Record<string, unknown> };
 
@@ -56,20 +61,21 @@ test("a refused filing releases its own reservation ref and ledgers task_id.rese
   const rows: Row[] = [];
   const run = realGit(r.other.dir);
   const outcome = releaseTaskIdReservation(run, { taskId: r.taskId, sha: r.sha }, {
-    reason: "scout gardener: drafted shard failed lint-plan's machine-filing admission", lane: "garden", log: (step, fields) => void rows.push({ step, fields }),
+    reason: "scout gardener: drafted shard failed lint-plan's machine-filing admission", lane: "garden", filed, log: (step, fields) => void rows.push({ step, fields }),
   });
   assert.equal(outcome, "released");
   assert.equal(refOn(r.origin, r.ref), "", "the ref is gone from origin");
-  assert.deepEqual(rows, [{ step: RESERVATION_RELEASED_STEP, fields: {
-    reserved_id: r.taskId, ref: r.ref, sha: r.sha, lane: "garden", outcome: "released",
+  const named = {
+    reserved_id: r.taskId, ref: r.ref, sha: r.sha, lane: "garden",
     reason: "scout gardener: drafted shard failed lint-plan's machine-filing admission",
-  } }]);
+  };
+  assert.deepEqual(rows, [{ step: RESERVATION_RELEASING_STEP, fields: named }, { step: RESERVATION_RELEASED_STEP, fields: { ...named, outcome: "released" } }]);
   const push = run.calls.find((c) => c[0] === "push");
   assert.deepEqual(push, ["push", `--force-with-lease=${r.ref}:${r.sha}`, "origin", `:${r.ref}`], "the delete is leased on the pushed sha");
 
   // Idempotent: a second release reads the absence and pushes nothing.
   const again = realGit(r.other.dir);
-  assert.equal(releaseTaskIdReservation(again, { taskId: r.taskId, sha: r.sha }, { reason: "again", lane: "garden" }), "already_absent");
+  assert.equal(releaseTaskIdReservation(again, { taskId: r.taskId, sha: r.sha }, { reason: "again", lane: "garden", filed, log }), "already_absent");
   assert.deepEqual(again.calls.filter((c) => c[0] === "push"), []);
 });
 
@@ -79,7 +85,7 @@ test("a reservation release never deletes a claim another writer has since re-re
   r.other.git("push", "-q", "--force", "origin", `${foreign}:${r.ref}`);
   const rows: Row[] = [];
   const outcome = await releaseTaskIdReservationAsync(gitReservationRunnerAsync(r.filer.dir), { taskId: r.taskId, sha: r.sha }, {
-    reason: "refused", lane: "garden", log: (step, fields) => void rows.push({ step, fields }),
+    reason: "refused", lane: "garden", filed: filedAsync, log: (step, fields) => void rows.push({ step, fields }),
   });
   assert.equal(outcome, "foreign");
   assert.equal(refOn(r.origin, r.ref), foreign, "the other writer's claim survives");
@@ -98,7 +104,7 @@ test("a reservation release is leased, so a claim moved between its read and its
     }
     return base(args);
   };
-  const outcome = releaseTaskIdReservation(run, { taskId: r.taskId, sha: r.sha }, { reason: "refused", lane: "garden" });
+  const outcome = releaseTaskIdReservation(run, { taskId: r.taskId, sha: r.sha }, { reason: "refused", lane: "garden", filed, log });
   assert.equal(outcome, "foreign");
   assert.equal(refOn(r.origin, r.ref), moved, "the lease refused the delete of a ref that moved");
 });
@@ -211,19 +217,19 @@ test("a reservation release that cannot complete leaves the claim and says why, 
   const answer = (listed: { status: number; stdout: string; stderr: string }, pushed?: { status: number; stdout: string; stderr: string }) =>
     (args: string[]) => (calls.push(args), args[0] === "ls-remote" ? listed : args[0] === "remote" ? { status: 0, stdout: "/tmp/local-origin.git\n", stderr: "" } : pushed!);
   const held = { taskId: "W1-T9651", sha };
-  const opts = { reason: "refused", lane: "garden", log };
+  const opts = { reason: "refused", lane: "garden", log, filed };
   assert.equal(releaseTaskIdReservation(answer({ status: 0, stdout: "", stderr: "" }), { taskId: "W1-T9651", sha: "" }, opts), "failed");
   assert.deepEqual(calls, [], "a malformed sha is refused before any git call");
   assert.equal(releaseTaskIdReservation(answer({ status: 128, stdout: "", stderr: "fatal: could not read from remote repository" }), held, opts), "unreadable");
   const listed = { status: 0, stdout: `${sha}\trefs/rmd-id/W1-T9651\n`, stderr: "" };
   assert.equal(releaseTaskIdReservation(answer(listed, { status: 1, stdout: "", stderr: "fatal: the remote end hung up unexpectedly" }), held, opts), "failed");
   assert.equal(releaseTaskIdReservation(() => { throw new Error("spawn EAGAIN"); }, held, opts), "failed");
-  assert.equal(await releaseTaskIdReservationAsync(async () => { throw new Error("spawn EAGAIN"); }, held, opts), "failed");
-  assert.deepEqual(rows.map((r) => [r.step, r.fields.outcome]), [
+  assert.equal(await releaseTaskIdReservationAsync(async () => { throw new Error("spawn EAGAIN"); }, held, { ...opts, filed: filedAsync }), "failed");
+  assert.deepEqual(rows.filter((r) => r.step !== RESERVATION_RELEASING_STEP).map((r) => [r.step, r.fields.outcome]), [
     [RESERVATION_RELEASE_SKIPPED_STEP, "failed"], [RESERVATION_RELEASE_SKIPPED_STEP, "unreadable"], [RESERVATION_RELEASE_SKIPPED_STEP, "failed"],
     [RESERVATION_RELEASE_SKIPPED_STEP, "failed"], [RESERVATION_RELEASE_SKIPPED_STEP, "failed"],
   ]);
-  assert.match(String(rows[3]!.fields.detail), /spawn EAGAIN/);
+  assert.match(String(rows.at(-1)!.fields.detail), /spawn EAGAIN/);
 });
 
 test("an awaited garden landing that rejects keeps its ids, and one failed release never stops the others", async (t) => {
