@@ -1596,7 +1596,7 @@ test("harness contract metadata cannot widen worker authority or disclose runtim
     assert.ok(request.prompt.startsWith(`${marker}\n`));
     assert.deepEqual(request.options.tools, ["Read"]);
     assert.equal(request.options.permissionMode, "plan");
-    assert.equal(request.options.settings, args.settingsFile);
+    assert.deepEqual(request.options.settings, JSON.parse(readFileSync(args.settingsFile, "utf8")));
     assert.equal(request.options.resume, undefined);
     assert.equal(request.options.maxBudgetUsd, 0.25);
     assert.equal(request.options.env?.RMD_HARNESS_FIXTURE_VALUE, marker);

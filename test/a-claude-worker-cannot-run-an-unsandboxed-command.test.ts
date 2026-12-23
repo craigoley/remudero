@@ -228,9 +228,9 @@ function spawnArgs(dir: string, settingsFile: string, queryFn: SpawnWorkerArgs["
 }
 
 function recordingQueryFn(seen: Array<{ settings: unknown; permissionMode: unknown }>): SpawnWorkerArgs["queryFn"] {
-  return ((params: { options: { settings?: string; permissionMode?: string } }) => {
+  return ((params: { options: { settings?: unknown; permissionMode?: string } }) => {
     seen.push({
-      settings: params.options.settings ? JSON.parse(readFileSync(params.options.settings, "utf8")) : undefined,
+      settings: params.options.settings,
       permissionMode: params.options.permissionMode,
     });
     return (async function* () {
