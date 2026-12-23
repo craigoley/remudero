@@ -1734,7 +1734,7 @@ function dispatchStreakTally(
   const refusalByRunId = new Map<string, string>();
   const runRows = runErrorRunRows(rows);
   for (const line of rows) {
-    const refusal = line.task_id === taskId && line.step === "verdict" ? streakRefusal(line, typeof line.run_id === "string" ? runRows.get(line.run_id) : undefined) : undefined;
+    const refusal = line.task_id === taskId && line.step === "verdict" ? streakRefusal(line, typeof line.run_id === "string" ? runRows.get(line.run_id) : undefined) ?? (environmentalCause(line.cause) ? line.cause : undefined) : undefined;
     if (refusal !== undefined && typeof line.run_id === "string") refusalByRunId.set(line.run_id, refusal);
   }
   const orphanRunIds = orphanedRunIds(lines, taskId, index, opts);
@@ -3470,6 +3470,8 @@ export const ENVIRONMENTAL_BLOCK_VERDICTS: ReadonlySet<string> = new Set([
 ]);
 /** W1-T4597: `failed` verdict stages that are environmental (the Codex output cap, W1-T4595). */
 export const ENVIRONMENTAL_BLOCK_STAGES: ReadonlySet<string> = new Set(["worker.bounded_output"]);
+/** W1-T9854: `failed` verdict causes that are environmental: the harness process could not load one of its own modules. */
+export const ENVIRONMENTAL_BLOCK_CAUSES: ReadonlySet<string> = new Set(["harness-module-unresolved"]);
 /** W1-T4655/W1-T4701: the stages of the verdict a THROWN run writes (run-task.ts `endThrownRun`) — its
  *  ending, never a new signal about the task, so each leaves the streak where its verdict-less run did. */
 export const THROWN_RUN_VERDICT_STAGE_LIST = [
@@ -3494,9 +3496,13 @@ export const ENVIRONMENTAL_BLOCK_COOLDOWN_MS = 6 * 60 * 60 * 1000;
  *  cooldown starts to double. A block that outlived the fault held three console tasks for good after one bad day. */
 export const MAX_ENVIRONMENTAL_REOFFERS = 2;
 
-export function isEnvironmentalBlock(verdict: unknown, stage: unknown): boolean {
+export function isEnvironmentalBlock(verdict: unknown, stage: unknown, cause?: unknown): boolean {
   if (typeof verdict === "string" && ENVIRONMENTAL_BLOCK_VERDICTS.has(verdict)) return true;
-  return verdict === "failed" && typeof stage === "string" && ENVIRONMENTAL_BLOCK_STAGES.has(stage);
+  return verdict === "failed" && ((typeof stage === "string" && ENVIRONMENTAL_BLOCK_STAGES.has(stage)) || environmentalCause(cause));
+}
+
+function environmentalCause(cause: unknown): cause is string {
+  return typeof cause === "string" && ENVIRONMENTAL_BLOCK_CAUSES.has(cause);
 }
 
 /** W1-T4597: has the environment plausibly changed since an environmental block at `blockMs` — a
@@ -3674,6 +3680,7 @@ export function independentFailureLatch(
   // W1-T4597: the stage each run's verdict named, the current streak of consecutive environmental
   // blocks, and when the latest one landed.
   const stageByRun = new Map<string, unknown>();
+  const causeByRun = new Map<string, unknown>();
   const environmentalRuns = new Set<string>();
   let environmentalBlockMs: number | undefined;
   let environmentalBlockHost: string | undefined;
@@ -3716,12 +3723,13 @@ export function independentFailureLatch(
       typeof line.provider === "string") providerByRun.set(line.run_id, line.provider);
     if (line.step === "verdict" && typeof line.run_id === "string") {
       stageByRun.set(line.run_id, line.stage);
+      causeByRun.set(line.run_id, line.cause);
       revisionByRun.set(line.run_id, line.pre_dispatch_contract_revision);
       const verdictMs = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
       if (isWorkerErrorVerdict(line) && Number.isFinite(verdictMs)) workerErrorByRun.set(line.run_id, { ms: verdictMs, provider: line.provider });
       // W1-T4655/W1-T4701: a thrown run's verdict keeps the streak, as its verdict-less row did.
       const thrownRunEnding = typeof line.stage === "string" && THROWN_RUN_VERDICT_STAGES.has(line.stage);
-      if (!thrownRunEnding && !isEnvironmentalBlock(line.verdict, line.stage)) environmentalRuns.clear();
+      if (!thrownRunEnding && !isEnvironmentalBlock(line.verdict, line.stage, line.cause)) environmentalRuns.clear();
     }
     if (line.step === "run.start") {
       if (retryPending) retrySpent = true;
@@ -3747,6 +3755,17 @@ export function independentFailureLatch(
       // refused says so in its verdict (above), so any other verdict means the refusal inside that run did not stand.
       if (typeof line.run_id === "string" && startedSinceRefusal.has(line.run_id)) harnessRefusalRuns.delete(line.run_id);
       endedAnotherWay(line.run_id);
+      // W1-T9854: a run that throws gets no block row, so this verdict is itself the environmental block. Without it a paid
+      // run would be offered again at once, and fail at the same missing module.
+      if (typeof line.run_id === "string" && line.verdict === "failed" && environmentalCause(line.cause)) {
+        const ms = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
+        last = "blocked";
+        environmentalRuns.add(line.run_id);
+        environmentalBlockMs = Number.isFinite(ms) ? ms : undefined;
+        environmentalBlockHost = typeof line.host === "string" ? line.host : undefined;
+        failureLatch = undefined;
+        runLatched = true;
+      }
     } else if (line.step === "dispatch.blocked_independent") {
       const runId = typeof line.run_id === "string" ? line.run_id : "";
       const exactHarnessRefusal =
@@ -3766,7 +3785,7 @@ export function independentFailureLatch(
             : line.verdict === "task_already_merged"
               ? "credit_refused" // W1-T4413: a refusal about credit, not a task failure
               : "blocked";
-      const environmental = last === "blocked" && isEnvironmentalBlock(line.verdict, line.stage ?? stageByRun.get(runId));
+      const environmental = last === "blocked" && isEnvironmentalBlock(line.verdict, line.stage ?? stageByRun.get(runId), line.cause ?? causeByRun.get(runId));
       const ms = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
       if (environmental) {
         environmentalRuns.add(runId || String(line.ts)); // by run: a rotated ledger can carry one block's row twice

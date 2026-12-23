@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 import { transformSync } from "esbuild";
 import { stripComments } from "#src/lib/test-placement.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";

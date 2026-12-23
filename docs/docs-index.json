@@ -416,6 +416,12 @@
       "grepHint": "Fix-round prompt assembly and learnings-selection hooks"
     },
     {
+      "path": "docs/diagnose-installer-stale-assertions.md",
+      "title": "Diagnose which assertions in the installer test files are stale and which are real installer regressions, before any expectation is edited",
+      "summary": "PR #23016's CI reported ten stale installer assertions across three files. The merge commit aligned those expectations with the intended CPU policy.",
+      "grepHint": "Diagnose which assertions in the installer test files are stale and which are real installer regressions, before any expectation is edited"
+    },
+    {
       "path": "docs/evidence-storage-policy.md",
       "title": "Bounded storage proposals, not deletion authority",
       "summary": "`node scripts/evidence-storage-policy.mjs --manifest /private/owned/storage-observation.json`",
@@ -1076,6 +1082,12 @@
       "grepHint": "recovery-drill.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/refs-rmd-id-remote-acceptance-probe.md",
+      "title": "refs/rmd-id remote acceptance: sentinel push probe",
+      "summary": "Origin accepts a create-if-absent push to a throwaway `refs/rmd-id/` sentinel, and its delete, from the fleet App credential.",
+      "grepHint": "refs/rmd-id remote acceptance: sentinel push probe"
+    },
+    {
       "path": "docs/forensics/refs-rmd-id-write-permissions.md",
       "title": "refs/rmd-id write permissions by credential and lane",
       "summary": "Source inventory of reservation ref writers, their credential routes, and the limits of the recorded authorization evidence.",
@@ -1650,6 +1662,12 @@
       "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
       "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
+    },
+    {
+      "path": "docs/recon/direct-merge-update-failed-causes.md",
+      "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
+      "summary": "Read-only investigation. No code and no plan record changed.",
+      "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
     },
     {
       "path": "docs/recon/fact-history-memory.md",
@@ -2286,6 +2304,12 @@
       "title": "Staged worker MCP isolation",
       "summary": "This policy is default off: no production caller supplies `mcpIsolation` today. It changes neither",
       "grepHint": "Staged worker MCP isolation"
+    },
+    {
+      "path": "docs/worker-report.md",
+      "title": "Original Worker Report",
+      "summary": "Source run: W1-T16171-1797814396740",
+      "grepHint": "Original Worker Report"
     }
   ]
 }

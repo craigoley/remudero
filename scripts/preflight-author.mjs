@@ -33,6 +33,7 @@ import { guardedAuthorEntry, MacAuthorCapacityRefusal, macAuthorMemorySeams, mac
 import { readBoundedJsonFile } from './lib/coverage-disk-profile.mjs';
 import { scanRepo as scanCoverageBlanking } from './coverage-session-blanking-check.mjs';
 import { authorPushEligibility, failingTestsFromTap, preexistingReds, PUSH_STAGES } from './lib/author-push-eligibility.mjs';
+import { authorTaskHoldLine, readTaskHoldInChild } from './lib/author-task-hold.mjs';
 export { authorPushEligibility, failingTestsFromTap, preexistingReds } from './lib/author-push-eligibility.mjs';
 
 /** The exit status of a run whose selection the host cannot carry: distinct from pass (0) and fail (1). */
@@ -118,15 +119,22 @@ export function deadlineHostBudget(budget, { deadline, now = Date.now(), grant }
     inputs: { ...budget.inputs, deadline, pricedAtMs: now, shutdownReserveMs: AUTHOR_SHUTDOWN_RESERVE_MS } };
 }
 
-/** The priced cost of `suites` in suite-milliseconds: each at its manifest duration, an unknown file at the
- *  manifest median, never below {@link AUTHOR_MIN_SUITE_COST_MS}; times the author runtime safety factor. */
+const manifestFiles = (manifest) => (manifest?.files && typeof manifest.files === 'object' ? manifest : { files: {} });
+
+/** The raw price of one suite: its manifest duration, an unknown file at the manifest median, never below
+ *  {@link AUTHOR_MIN_SUITE_COST_MS}. */
+const rawSuiteCostMs = (suite, files, median) =>
+  Math.max(AUTHOR_MIN_SUITE_COST_MS, weightedDurationMs(suite, files, median));
+
+/** The priced cost of `suites` in suite-milliseconds: {@link rawSuiteCostMs} of each, times the author runtime
+ *  safety factor. It sorts the whole manifest for its median, so a caller that prices suites one by one shares it. */
 export function priceSelection(suites, manifest) {
-  const files = manifest?.files && typeof manifest.files === 'object' ? manifest : { files: {} };
+  const files = manifestFiles(manifest);
   const median = medianMeasuredDurationMs(files);
   let unmeasured = 0, total = 0;
   for (const suite of suites) {
     if (!(manifestEntryFor(files, suite) > 0)) unmeasured += 1;
-    total += Math.max(AUTHOR_MIN_SUITE_COST_MS, weightedDurationMs(suite, files, median));
+    total += rawSuiteCostMs(suite, files, median);
   }
   return { suites: suites.length, unmeasured, medianMs: median, rawMs: total,
     costMs: Math.ceil(total * AUTHOR_RUNTIME_SAFETY_FACTOR), safetyFactor: AUTHOR_RUNTIME_SAFETY_FACTOR };
@@ -154,7 +162,10 @@ export function capacityVerdict(suites, manifest, budget) {
 export function fittingSubset(suites, manifest, budget, { changed = [], narrow = [], includeRest = true } = {}) {
   const changedSet = new Set(changed), narrowSet = new Set(narrow);
   const tier = (suite) => (changedSet.has(suite) ? 0 : narrowSet.has(suite) ? 1 : 2);
-  const cost = (suite) => priceSelection([suite], manifest).costMs;
+  // Each suite is priced once, against one median: priced in every comparison, 5,100 suites took 6 CPU minutes to order.
+  const files = manifestFiles(manifest), median = medianMeasuredDurationMs(files);
+  const costs = new Map([...suites].map((suite) => [suite, Math.ceil(rawSuiteCostMs(suite, files, median) * AUTHOR_RUNTIME_SAFETY_FACTOR)]));
+  const cost = (suite) => costs.get(suite);
   const ordered = [...suites].filter((suite) => includeRest || tier(suite) < 2)
     .sort((a, b) => tier(a) - tier(b) || cost(a) - cost(b) || a.localeCompare(b));
   const ran = [];
@@ -1009,7 +1020,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
   select = (changed, range) => authorSelection(root, changed, range, spawnSync, { fetchReadMap }), host, admitHost = () => undefined,
   // W1-T16665: the real sampler pairs with the real host reader; an injected `host` sizes nothing unless a test hands one in.
   macTestSizing = host === undefined ? macAuthorTestSizing : () => undefined,
-  testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {} } = {}) {
+  testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {},
+  // W1-T17941: a test names its own reader, so no suite reads the live catalog.
+  readTaskHold = deriveLedgerActor() === 'test' ? undefined : readTaskHoldInChild } = {}) {
   const { values, helpRequested } = parseArgv(argv, {
     'dry-run': { type: 'boolean' },
     deadline: { type: 'string' },
@@ -1222,6 +1235,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       receipt.affectedTestsNotRunReason = `commit trailers ${receipt.commitTrailers.state}; no selection, dependency, census, heavy slot, static or test phase was started`;
       throw new Error(receipt.commitTrailers.message);
     }
+    const ownTask = readTaskHold && commitTaskTrailersAtRange({ baseSha: receipt.baseSha, headSha: receipt.headSha, root, git })?.at(0)?.taskId;
+    const holdLine = ownTask && authorTaskHoldLine(ownTask, readTaskHold(ownTask, values['head-ref']));
+    if (holdLine) console.warn(holdLine);
     const selection = select(receipt.changedFiles, `${receipt.baseSha}...${receipt.headSha}`);
     // The narrow selection runs when it was computed and names a suite; else the floor; else all.
     const narrow = selection.fullRun ? undefined : selection.narrow;

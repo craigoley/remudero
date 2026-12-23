@@ -7,7 +7,7 @@ import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, ghExec, ghJson, ghJ
 import { ensureHeldTokenFresh, HELD_TOKEN_READ_MARGIN_MS, refreshInstallationToken, type RefreshOptions } from "./github-app.js";
 import { createHash } from "node:crypto";
 import { headClearsTheater, type AddedTestLine, type HeadFileReader } from "./test-theater-head.js";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -625,7 +625,7 @@ export function sampleHostLoad(read: (path: string) => string = (path) => readFi
 }
 
 /** W1-T15626: the elapsed ms and the applied limit of the run that threw, set by {@link timedProofChild}. */
-interface ProofRunEndCarrier { proofRunEnd?: { elapsedMs: number; limitMs: number } }
+interface ProofRunEndCarrier { proofRunEnd?: { elapsedMs: number; limitMs: number; rerun?: true } }
 
 class ProofPerTestTimeoutError extends RmdError {
   readonly code = "ETIMEDOUT";
@@ -633,6 +633,11 @@ class ProofPerTestTimeoutError extends RmdError {
   constructor(message: string) {
     super("child_process", GENERIC_EXIT_CODE, message);
   }
+}
+
+/** An async execFile timeout carries no code, only `killed` and its kill signal; a run killed at its limit timed out. */
+function runHitItsLimit(err: { code?: unknown; killed?: unknown }, elapsedMs: number | undefined, limitMs: number): boolean {
+  return err.code === "ETIMEDOUT" || (err.killed === true && elapsedMs !== undefined && elapsedMs >= limitMs);
 }
 
 /** Bytes of a run's stderr an interrupted proof's reason keeps (W1-T15626). */
@@ -649,8 +654,7 @@ export function proofRunEndCause(e: unknown, proof: Pick<WhitelistedProof, "exec
   const elapsedMs = err.proofRunEnd?.elapsedMs ?? proof.executionDurationMs;
   const limitMs = err.proofRunEnd?.limitMs ?? fixedLimitMs;
   const signal = typeof err.signal === "string" && err.signal !== "" ? err.signal : undefined;
-  // An async execFile timeout carries no code, only `killed` and its kill signal; a run killed at its limit timed out.
-  const timedOut = err.code === "ETIMEDOUT" || (err.killed === true && elapsedMs !== undefined && elapsedMs >= limitMs);
+  const timedOut = runHitItsLimit(err, elapsedMs, limitMs);
   const ended = [
     timedOut ? "ETIMEDOUT (its time limit)" : undefined,
     typeof err.code === "string" && err.code !== "ETIMEDOUT" ? `error code ${err.code}` : undefined,
@@ -1353,7 +1357,9 @@ export interface WhitelistedProof {
   /** Actual executor readings, retained when its result or error is replayed. */
   executionLoad?: ProofLoadRecord;
   proofText?: string;
-  timing?: { p90Ms: number | undefined; deadlineMs: number; sample: () => HostLoadSample };
+  timing?: { p90Ms: number | undefined; deadlineMs: number; sample: () => HostLoadSample;
+    /** W1-T18435: this is the one longer run after a run stopped at this limit; `p90Ms` holds the same number. */
+    rerunAfterLimitMs?: number };
   executionDurationMs?: number;
   /** W1-T14036: milliseconds this run waited on a dependency install; absent when it waited on none. */
   dependencyInstallMs?: number;
@@ -2489,6 +2495,10 @@ export function buildProofEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS.P
 /** The Linux runner a proof child starts under (W1-T6124). */
 export const PROOF_SANDBOX_BINARY = "bwrap";
 
+/** W1-T18428: `1` when the caller's result counts only for sandboxed proofs. A proof whose sandbox can't start is then
+ *  not run at all, instead of being run without one. GitHub's proof check sets it for the checks it starts. */
+export const PROOF_SANDBOX_REQUIRED_ENV = "RMD_PROOF_SANDBOX_REQUIRED";
+
 /** Host runtime roots bound read-only into a proof sandbox, the same set the open-weight check sandbox binds. */
 const PROOF_SANDBOX_RUNTIME_ROOTS = ["/usr", "/lib", "/lib64", "/bin", "/usr/local"] as const;
 
@@ -2882,6 +2892,12 @@ export function proofSandboxArgv(input: ProofSandboxArgvInput): string[] {
     }
     masks.push({ from: masked, path: join(git.common, "config") });
   }
+  // W1-T18428: a linked worktree's three git pointers stay as git wrote them; its index and HEAD stay writable.
+  if (git.worktree !== undefined && git.worktree !== git.common) {
+    for (const path of [join(cwd, ".git"), join(git.worktree, "commondir"), join(git.worktree, "gitdir")]) {
+      if (existsSync(path)) masks.push({ from: path, path });
+    }
+  }
   const key = env.GH_APP_PRIVATE_KEY_PATH ? realpathIfPresent(env.GH_APP_PRIVATE_KEY_PATH) : undefined;
   if (key !== undefined && binds.some((b) => isWithin(key, b.path))) masks.push({ from: "/dev/null", path: key });
   if (binds.some(b => !b.writable && isWithin(b.path, scratch)) || masks.some(m => isWithin(m.path, scratch))) {
@@ -2992,6 +3008,7 @@ function prepareProofChild(command: string, args: readonly string[], cwd: string
     const status = proofSandboxStatus();
     if (status.mode === "unavailable") throw new ProofSandboxUnavailableError(status.reason);
     if (status.mode !== "bwrap") {
+      if (process.env[PROOF_SANDBOX_REQUIRED_ENV] === "1") throw new ProofSandboxUnavailableError(status.reason);
       unsandboxedProofSpawns += 1;
       return { ...child, env, cleanup };
     }
@@ -3170,6 +3187,36 @@ function logProofSlotWait(line: string, checkout: string): void {
   if (step === "test_slot.waiting") recordProofCpuWait(step, { ...fields, checkout, pr_url: reviewLanePr.getStore()?.prUrl ?? null });
 }
 
+/** The time a review stands still: at least one of its proofs waits for a CPU place or a test slot, and none runs. Proofs
+ *  of one review wait side by side, so adding up their own waits could count more time than the review took. */
+class ReviewProofWaits {
+  private readonly proofs = { waiting: 0, running: 0 };
+  private sinceMs: number | undefined;
+  private totalMs = 0;
+
+  count(kind: "waiting" | "running", change: 1 | -1): void {
+    this.totalMs = this.stoodStillMs();
+    this.proofs[kind] += change;
+    this.sinceMs = this.proofs.waiting > 0 && this.proofs.running === 0 ? systemClock.now() : undefined;
+  }
+
+  stoodStillMs(): number {
+    return this.totalMs + (this.sinceMs === undefined ? 0 : Math.max(0, systemClock.now() - this.sinceMs));
+  }
+}
+
+const proofWaits = new AsyncLocalStorage<ReviewProofWaits>();
+
+/** Run one review with a count of its own, whoever started it: a sweep, a run's own lane or `rmd review` by hand. */
+export function countingProofWaits<R>(review: () => R): R {
+  return proofWaits.run(new ReviewProofWaits(), review);
+}
+
+/** The current review's proof waits; undefined for a proof that runs outside a review. */
+export function reviewProofWaits(): ReviewProofWaits | undefined {
+  return proofWaits.getStore();
+}
+
 /** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). A proof that needs
  *  a test slot too takes both at once through `cpuLine` (W1-T18129), so it holds neither while it waits for the other. */
 export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<ProofCpuAdmission>, cpuLine?: () => ProofCpuLine): AsyncProofSpawner {
@@ -3179,14 +3226,22 @@ export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<P
     if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
     // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
     const waitBoundMs = vitest ? reviewSlotWaitBoundMs(timeoutMs) : undefined;
-    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, proofCpu: cpuLine?.(), signal, log: line => logProofSlotWait(line, cwd) }) : undefined;
-    let admission = slot?.proofCpu;
+    const waits = reviewProofWaits();
+    waits?.count("waiting", 1);
+    let state: "waiting" | "running" = "waiting";
+    let slot: TestSlotLease | undefined, admission: ProofCpuAdmission | undefined;
     try {
+      slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, proofCpu: cpuLine?.(), signal, log: line => logProofSlotWait(line, cwd) }) : undefined;
+      admission = slot?.proofCpu;
       signal?.throwIfAborted();
       if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
       admission ??= await admit(signal);
+      waits?.count("running", 1);
+      waits?.count("waiting", -1);
+      state = "running";
       return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot, timedChild, signal);
     } finally {
+      waits?.count(state, -1);
       admission?.release();
       slot?.release();
     }
@@ -3212,10 +3267,11 @@ async function spawnPreparedProofAsync(command: string, args: readonly string[],
   }
 }
 
-/** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. */
+/** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. W1-T18450: a
+ *  review no sweep admitted has none, so its proofs count from its start. */
 function reviewProofCpuPorts(): ProofCpuAdmissionPorts {
   const prUrl = reviewLanePr.getStore()?.prUrl;
-  return { turnAtMs: reviewLanePr.admittedAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl ?? null }) };
+  return { turnAtMs: reviewLanePr.turnAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl ?? null }) };
 }
 
 export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith(
@@ -4643,6 +4699,25 @@ export function proofFailureExcerpt(command: string, args: readonly string[], st
   ].join("\n");
 }
 
+/** W1-T15022: a run's time limit. A known duration is scaled by the CPU pressure and capped by the review's remaining
+ *  time; without a duration or a pressure reading, or when the scaled value is no longer, the fixed limit stays. */
+function proofRunLimitMs(fixedMs: number, knownMs: number | undefined, pressure: number | undefined, remainingMs: number): number {
+  if (knownMs === undefined || pressure === undefined || pressure <= 0 || pressure > 100) return fixedMs;
+  const scaled = Math.ceil(knownMs * 100 / (100 - pressure));
+  return scaled > fixedMs ? Math.min(scaled, Math.floor(remainingMs)) : fixedMs;
+}
+
+/** W1-T18435: the limit a proof run stopped at, when one more run would now get a longer one. A run stopped at its limit
+ *  proves the test takes at least that long, so that limit is its known duration. Undefined on a quiet host, when the
+ *  review has too little time left, and after the one longer run itself: a test that hangs is still stopped for good. */
+function limitWorthOneLongerRun(error: unknown, timing: NonNullable<WhitelistedProof["timing"]>): number | undefined {
+  if (error === null || typeof error !== "object") return undefined;
+  const end = (error as ProofRunEndCarrier).proofRunEnd;
+  if (end === undefined || end.rerun === true || end.limitMs <= 0 || !runHitItsLimit(error, end.elapsedMs, end.limitMs)) return undefined;
+  const next = proofRunLimitMs(end.limitMs, end.limitMs, timing.sample().cpuPsiSomeAvg10Pct, timing.deadlineMs - performance.now());
+  return next > end.limitMs ? end.limitMs : undefined;
+}
+
 function timedProofChild(proof: WhitelistedProof, fixedMs: number): TimedProofChild | undefined {
   const timing = proof.timing;
   if (timing === undefined) return undefined;
@@ -4650,19 +4725,15 @@ function timedProofChild(proof: WhitelistedProof, fixedMs: number): TimedProofCh
   return async spawn => {
     const start = timing.sample();
     const startedMs = performance.now();
-    const pressure = start.cpuPsiSomeAvg10Pct;
-    let limit = fixedMs;
-    if (timing.p90Ms !== undefined && pressure !== undefined && pressure > 0 && pressure <= 100) {
-      const scaled = Math.ceil(timing.p90Ms * 100 / (100 - pressure));
-      if (scaled > fixedMs) limit = Math.min(scaled, Math.floor(timing.deadlineMs - startedMs));
-    }
+    const limit = proofRunLimitMs(Math.max(fixedMs, timing.rerunAfterLimitMs ?? 0), timing.p90Ms, start.cpuPsiSomeAvg10Pct, timing.deadlineMs - startedMs);
     try {
       if (limit <= 0) throw Object.assign(new Error("review proof time budget exhausted"), { code: "ETIMEDOUT" });
       return await spawn(limit);
     } catch (e) {
       // W1-T15626: the run's own end facts ride the error, so a replayed throw still names them.
       if (e !== null && typeof e === "object") {
-        (e as ProofRunEndCarrier).proofRunEnd = { elapsedMs: Math.round(performance.now() - startedMs), limitMs: limit };
+        (e as ProofRunEndCarrier).proofRunEnd = { elapsedMs: Math.round(performance.now() - startedMs), limitMs: limit,
+          ...(timing.rerunAfterLimitMs === undefined ? {} : { rerun: true }) };
       }
       throw e;
     } finally {
@@ -7348,7 +7419,8 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     }
     const key = JSON.stringify([cwd, identity, whitelisted.command, [...whitelisted.args], whitelisted.minMatches?.toString(), whitelisted.absent === true,
       whitelisted.timing === undefined ? undefined : whitelisted.proofText]);
-    let observation = identity ? observations.get(key) : undefined;
+    // W1-T18435: the one longer run replaces the stopped run, so every later request reads its result.
+    let observation = identity && whitelisted.timing?.rerunAfterLimitMs === undefined ? observations.get(key) : undefined;
     if (!observation) {
       uniqueRuns++;
       // W1-T15100: a failed sandbox start check is never reused — the next request re-runs it.
@@ -8111,6 +8183,7 @@ function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined
         ...(whitelisted.executionDurationMs === undefined ? {} : {
           repository, proof_text: whitelisted.proofText, duration_ms: whitelisted.executionDurationMs,
         }),
+        ...(whitelisted.timing?.rerunAfterLimitMs === undefined ? {} : { rerun_after_limit_ms: whitelisted.timing.rerunAfterLimitMs }),
         slots, ...proofExecutionRowOutcome(observation),
       });
     },
@@ -8141,6 +8214,7 @@ export async function judgeReviewAsync(
   const unsandboxedBefore = proofRecordMark();
   const observed = new Map<string, ProofObservation>();
   const startRetried = new Set<string>();
+  const longerRuns = new Map<string, number>();
   const recorder = proofPhaseRecorder(evidence, ledger, repository);
   let folds = 0;
   const checkAbort = (): void => {
@@ -8159,7 +8233,7 @@ export async function judgeReviewAsync(
   // No proof is launched until the existing judge asks for it, preserving filing carve-outs.
   // W1-T15100: each start-check re-run takes one more pass, so the bound counts them, and W1-T17819's one hosted CI read.
   let hostedCi = { files: evidence.hostedCiFilePassed, read: evidence.readHostedCiFiles === undefined };
-  for (let pass = 0; pass <= criteria.length * 3 + 1 + startRetried.size + Number(hostedCi.read); pass++) {
+  for (let pass = 0; pass <= criteria.length * 3 + 1 + startRetried.size + longerRuns.size + Number(hostedCi.read); pass++) {
     checkAbort();
     folds++;
     let hostedCiAsked = false;
@@ -8204,8 +8278,10 @@ export async function judgeReviewAsync(
       const tests = [...pending.values()].filter(({ whitelisted }) => whitelisted.kind === "test");
       if (tests.length > 0) {
         p90s ??= await proofDurationP90s(ledger, repository, new Set(criteria.map(c => c.proof)));
-        for (const { whitelisted } of tests) {
-          whitelisted.timing = { p90Ms: p90s.get(whitelisted.proofText!), deadlineMs, sample };
+        for (const { whitelisted, cwd } of tests) {
+          const rerunAfterLimitMs = longerRuns.get(keyOf(whitelisted, cwd));
+          whitelisted.timing = { p90Ms: rerunAfterLimitMs ?? p90s.get(whitelisted.proofText!), deadlineMs, sample,
+            ...(rerunAfterLimitMs === undefined ? {} : { rerunAfterLimitMs }) };
         }
       }
     }
@@ -8221,6 +8297,15 @@ export async function judgeReviewAsync(
       if ("error" in observation && sandboxStartFailureOf(observation.error) !== undefined && !startRetried.has(key)) {
         startRetried.add(key);
         continue;
+      }
+      // W1-T18435: a head proof stopped at its time limit on a busy host runs once more with a longer limit, here. Left
+      // to the next review, it repeats the whole review.
+      if ("error" in observation && cwd === evidence.headCheckoutDir && whitelisted.timing !== undefined && !longerRuns.has(key)) {
+        const stoppedAtMs = limitWorthOneLongerRun(observation.error, whitelisted.timing);
+        if (stoppedAtMs !== undefined) {
+          longerRuns.set(key, stoppedAtMs);
+          continue;
+        }
       }
       observed.set(key, observation);
       if (!("error" in observation)) continue;
@@ -8379,34 +8464,71 @@ export const reviewLaneCancellation = new AsyncLocalStorage<AbortSignal>();
  *  review inside it, so the review's own lookups learn the PR's lifetime without another GitHub read. */
 export const reviewLanePr = new (class extends AsyncLocalStorage<{ prUrl?: string; createdAt?: string }> {
   /** W1-T16175: enter `lane` for a review its sweep admitted at `admittedAtMs` (a number, or its decimal text across a
-   *  process boundary). Anything else, like a plain `run`, carries no admission. */
-  admitted<R>(lane: { prUrl?: string; createdAt?: string }, admittedAtMs: unknown, callback: () => R): R {
-    const at = typeof admittedAtMs === "string" && /^\d+$/.test(admittedAtMs) ? Number(admittedAtMs) : admittedAtMs;
-    if (typeof at === "number" && Number.isSafeInteger(at) && at > 0) reviewAdmittedAtMs.set(lane, at);
+   *  process boundary). Anything else, like a plain `run`, carries no admission. `startedAtMs` is when a review with a
+   *  process of its own began, which may be long after its admission: it waits for memory first. */
+  admitted<R>(lane: { prUrl?: string; createdAt?: string }, admittedAtMs: unknown, callback: () => R, startedAtMs?: unknown): R {
+    const at = epochMsOf(admittedAtMs), started = epochMsOf(startedAtMs);
+    if (at !== undefined) reviewAdmittedAtMs.set(lane, at);
+    if (started !== undefined) reviewStartedAtMs.set(lane, started);
     return this.run(lane, callback);
+  }
+
+  /** When this review's own process began; undefined for a review that runs inside its sweep's process. */
+  startedAtMs(): number | undefined {
+    const lane = this.getStore();
+    return lane && reviewStartedAtMs.get(lane);
   }
 
   admittedAtMs(): number | undefined {
     const lane = this.getStore();
     return lane && reviewAdmittedAtMs.get(lane);
   }
+
+  /** W1-T18450: run `callback` as a review no sweep admitted, such as one started by hand, that began at `atMs`. Its
+   *  proofs take their turn for CPU from that time. It carries no admission, so nothing measures it against a ceiling. */
+  unadmitted<R>(atMs: number, callback: () => R): R {
+    const lane = { ...this.getStore() };
+    reviewTurnAtMs.set(lane, atMs);
+    return this.run(lane, callback);
+  }
+
+  /** When this review's turn for CPU counts from: its admission, else the time it began. */
+  turnAtMs(): number | undefined {
+    const lane = this.getStore();
+    return this.admittedAtMs() ?? (lane && reviewTurnAtMs.get(lane));
+  }
 })();
 const reviewAdmittedAtMs = new WeakMap<object, number>();
+const reviewStartedAtMs = new WeakMap<object, number>();
+const reviewTurnAtMs = new WeakMap<object, number>();
+
+/** A time in epoch ms, given as a number or as its decimal text; anything else is no time. */
+function epochMsOf(value: unknown): number | undefined {
+  const at = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof at === "number" && Number.isSafeInteger(at) && at > 0 ? at : undefined;
+}
 
 /** W1-T16175: how a parent hands a review's admission to the `rmd review` process it starts for that review. */
 const REVIEW_ADMITTED_AT_ENV = "RMD_REVIEW_ADMITTED_AT_MS";
+const REVIEW_STARTED_AT_ENV = "RMD_REVIEW_STARTED_AT_MS";
 
-/** `env` for a review's child process: this review's admission, never one inherited from `env`. */
+/** `env` for a review's child process: this review's admission and start, never ones inherited from `env`. */
 export function reviewAdmissionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return { ...env, [REVIEW_ADMITTED_AT_ENV]: reviewLanePr.admittedAtMs()?.toString() };
+  return { ...env, [REVIEW_ADMITTED_AT_ENV]: reviewLanePr.admittedAtMs()?.toString(),
+    [REVIEW_STARTED_AT_ENV]: reviewLanePr.startedAtMs()?.toString() };
 }
 
 /** Run `review` under the admission this process was handed, read once and deleted so no proof child inherits it. */
 export function underHandedReviewAdmission<R>(review: () => R, env: NodeJS.ProcessEnv = process.env): R {
-  const handed = env[REVIEW_ADMITTED_AT_ENV];
-  if (handed === undefined) return review();
-  delete env[REVIEW_ADMITTED_AT_ENV];
-  return reviewLanePr.admitted({ ...reviewLanePr.getStore() }, handed, review);
+  const handed = env[REVIEW_ADMITTED_AT_ENV], started = env[REVIEW_STARTED_AT_ENV];
+  if (handed !== undefined) {
+    delete env[REVIEW_ADMITTED_AT_ENV];
+    delete env[REVIEW_STARTED_AT_ENV];
+  }
+  if (epochMsOf(handed) !== undefined) return reviewLanePr.admitted({ ...reviewLanePr.getStore() }, handed, review, started);
+  // W1-T18450: without an admission each proof of this review counted from its own arrival, so the review went back to the
+  // end of the line for CPU with every proof it had.
+  return reviewLanePr.turnAtMs() === undefined ? reviewLanePr.unadmitted(systemClock.now(), review) : review();
 }
 
 /** BACKSTOP (W1-T16175): the sweep's `pendingCeilingMinutes`, past which it reclaims a review that has not settled.
@@ -8414,13 +8536,15 @@ export function underHandedReviewAdmission<R>(review: () => R, env: NodeJS.Proce
 export const REVIEW_PENDING_CEILING_MINUTES = 60;
 
 /** The longest this review's proof may wait for a test slot and still run `timeoutMs` before the ceiling.
- *  Undefined outside an admitted review, which keeps the slot's default bound. */
+ *  Undefined outside an admitted review, which keeps the slot's default bound. The sweep reclaims a review with its own
+ *  process by the age of its pending status, which that process posts, so its time runs from its start: counted from the
+ *  admission, an hour's wait for memory refused every proof of Console #4474 within 9 ms. */
 function reviewSlotWaitBoundMs(timeoutMs: number): number | undefined {
-  const admittedAtMs = reviewLanePr.admittedAtMs();
-  if (admittedAtMs === undefined) return undefined;
+  const countedFromMs = reviewLanePr.startedAtMs() ?? reviewLanePr.admittedAtMs();
+  if (countedFromMs === undefined) return undefined;
   const now = systemClock.now();
-  // An admission read as later than now has used none of the ceiling, never less than none.
-  return Math.max(0, Math.min(admittedAtMs, now) + REVIEW_PENDING_CEILING_MINUTES * 60_000 - now - timeoutMs);
+  // A time read as later than now has used none of the ceiling, never less than none.
+  return Math.max(0, Math.min(countedFromMs, now) + REVIEW_PENDING_CEILING_MINUTES * 60_000 - now - timeoutMs);
 }
 
 /** W1-T11340: where a prior-verdict lookup learns its PR's lifetime, and the cancellation it honors. */
@@ -16763,7 +16887,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     // FAIL TOWARD HOLDING (design (c)): an age this process cannot read (missing/garbled `ts`) is
     // treated exactly like a FRESH, live claim — never like a stale one — because the alternative
     // is two reviewers judging the same head and posting conflicting verdicts.
-    ownerProvenDead = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && assessOwner(priorPending) === "dead";
+    // Asked at any age: past the TTL a fresh beat still holds the claim, and only a dead owner releases it.
+    ownerProvenDead = ageMs !== undefined && assessOwner(priorPending) === "dead";
     // W1-T15030: a young claim whose run is orphaned holds nothing either.
     ownerOrphaned = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && priorPending.runId !== opts.runId &&
       reviewOwnerOrphaned(priorPending.runId, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
@@ -16810,8 +16935,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
         const foreignLine = lines.findLast(line => line.step === "review.pending_posted" &&
           line.run_id === foreignRun && line.head_sha === opts.sha);
         const foreignPending = foreignLine && pendingReviewStatusRecord(foreignLine);
-        ownerProvenDead = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS &&
-          foreignPending !== undefined && assessOwner(foreignPending) === "dead";
+        ownerProvenDead = Number.isFinite(ageMs) && foreignPending !== undefined && assessOwner(foreignPending) === "dead";
         // W1-T17255: the owner's own status saying its review ended releases the claim on any machine, as an orphaned
         // owner does; the owner's row, which only its own machine holds, is not needed. A fresh beat still holds below.
         ownerEnded = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead &&

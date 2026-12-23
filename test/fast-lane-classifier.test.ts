@@ -375,7 +375,7 @@ function assertProducerAwareCiScheduling(job: { if?: string | boolean; needs?: s
     assert.equal(job.if, undefined, "an independent required matrix remains unconditional");
     return;
   }
-  assert.deepEqual(job.needs, ["commitlint"], "only the same-run producer may precede the required matrix");
+  assert.deepEqual(job.needs, ["squash-trailer-gate"], "only the same-run producer may precede the required matrix");
   assert.equal(job.if, "${{ always() && !cancelled() }}", "producer failure or skip cannot suppress the required matrix");
 }
 
@@ -395,8 +395,9 @@ test("acceptance 6: job-level conditions are only PR guards, stable-name aggrega
       // W1-T4400/W1-T4604/W1-T5515: aggregate failed dependencies on PRs and merge-group commits, but
       // release cancelled runs.
       assert.equal(job.if, "${{ always() && !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}");
-    } else if (jobId === "commitlint") {
+    } else if (jobId === "commitlint" || jobId === "squash-trailer-gate") {
       // W1-T5522: the light gates also run on the group commit — still an event guard, never a class.
+      // W1-T18369: so does the job whose dependency observation the test shards read.
       assert.equal(job.if, "github.event_name == 'pull_request' || github.event_name == 'merge_group'");
     } else {
       assert.match(String(job.if), /^github\.event_name == 'pull_request'$/, `job '${jobId}' carries an unexpected job-level if: '${job.if}'`);
@@ -1021,12 +1022,12 @@ test("W1-T3512 acceptance 4: a SOURCE diff still runs every source-only gate —
 
 test("fast-lane classifier preserves the exact producer scheduling exception", () => {
   for (const job of [
-    { needs: ["commitlint"] },
-    { needs: ["commitlint"], if: "github.event_name == 'pull_request'" },
-    { needs: ["commitlint"], if: "${{ success() }}" },
+    { needs: ["squash-trailer-gate"] },
+    { needs: ["squash-trailer-gate"], if: "github.event_name == 'pull_request'" },
+    { needs: ["squash-trailer-gate"], if: "${{ success() }}" },
     { needs: ["other"], if: "${{ always() && !cancelled() }}" },
     { if: "${{ always() && !cancelled() }}" },
   ]) assert.throws(() => assertProducerAwareCiScheduling(job));
   assert.doesNotThrow(() => assertProducerAwareCiScheduling({}));
-  assert.doesNotThrow(() => assertProducerAwareCiScheduling({ needs: ["commitlint"], if: "${{ always() && !cancelled() }}" }));
+  assert.doesNotThrow(() => assertProducerAwareCiScheduling({ needs: ["squash-trailer-gate"], if: "${{ always() && !cancelled() }}" }));
 });
