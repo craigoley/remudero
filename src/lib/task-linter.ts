@@ -25,7 +25,6 @@ import {
   isCompanionPath,
   type CompanionPathClass,
 } from "./companion-paths.js";
-import { LEDGER_STEPS } from "./ledger-steps.js";
 import { deriveTaskClass } from "./task-class.js";
 // Re-exported so every pre-existing importer of task-linter.ts is byte-identical (W1-T2547).
 export { COMPANION_PATH_CLASSES, GENERATED_LEDGER_CLASSES, isCompanionPath, type CompanionPathClass };
@@ -2410,14 +2409,19 @@ export interface BlockedDispositionContext {
  *  `ctx.baseTask` that was also blocked warns, and anything else blocks. A VALUE OUTSIDE {@link
  *  RETIREMENT_REASONS} IS TREATED AS ABSENT — "present" means present AND legal, so a bogus string
  *  cannot slip past, and nothing here writes or infers one. Why: W1-T2487, W1-T2474. */
-/** W1-T18047: a title that names a known ledger step says which failure the task should reduce, so the record can say it too. */
+/** Endings that make a dotted word a file or a site. */
+const FILE_OR_SITE_WORD = /\.(?:[cm]?[jt]sx?|json|ndjson|ya?ml|md|sh|py|css|html|txt|com|org|io)$/;
+
+/** W1-T18047: a title that names a ledger step says which failure the task should reduce, so the record can say it too.
+ *  A step is read by its shape, `area.what_happened`: the step registry is not loaded here, because every process that
+ *  lints a task would then load it, and the daemon must not (SERVE_OWN_CODE_DAEMON_INERT_PATHS). */
 function afterCheckMissingViolations(task: Task): LintViolation[] {
   if (task.after_check !== undefined || task.retirement !== undefined) return [];
   // The author gate lints a record built from its own fields only, which may hold no title.
-  const words = new Set<string>((task.title ?? "").match(/[A-Za-z0-9_:-]+(?:\.[A-Za-z0-9_:-]+)+/g));
-  const named = LEDGER_STEPS.find(({ step }) => words.has(step));
-  return named === undefined ? [] : [{ check: "after-check-missing", severity: "warn",
-    message: `task ${task.id}'s title names the ledger step ${named.step}; add after_check: {step: ${named.step}} if this work should make that row rarer` }];
+  const words = (task.title ?? "").match(/(?<![\w./-])[a-z][a-z0-9_:-]*(?:\.[a-z0-9_:-]*[a-z0-9_])*\.[a-z0-9_:-]+[a-z0-9_](?![\w/(-])/g) ?? [];
+  const step = words.find((word) => !FILE_OR_SITE_WORD.test(word));
+  return step === undefined ? [] : [{ check: "after-check-missing", severity: "warn",
+    message: `task ${task.id}'s title names ${step}; if that is a ledger step this work should make rarer, add after_check: {step: ${step}}` }];
 }
 
 /** W1-T12715: a needs_input block holds a queued task until its question is answered, so it must ask something. */

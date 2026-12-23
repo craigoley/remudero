@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { AFTER_CHECK_SCORECARD_STEP, AFTER_CHECK_VERDICT_STEP, afterCheckDueMs, afterCheckPass, judgeAfterCheck, readStepHours, taskMergeTimes, type MergedRecord, type StepHours } from "#src/lib/after-check.js";
 import { fixedClock } from "#src/lib/clock.js";
+import { LEDGER_STEPS } from "#src/lib/ledger-steps.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { parseTasksFromYaml, type AfterCheckSpec, type Task } from "#src/lib/plan.js";
 import { lintTask } from "#src/lib/task-linter.js";
@@ -141,6 +142,11 @@ test("W1-T18047 criterion 5: a missing after_check warns and a malformed one is 
   assert.match(warnings(record(""))[0]!.message, /judge_shadow\.skipped/);
   assert.deepEqual(warnings(record("  after_check: {step: judge_shadow.skipped}\n")), []);
   assert.deepEqual(warnings(record("", "Builds stop failing")), []);
+  const unread = LEDGER_STEPS.map((row) => row.step).filter((step) => step.includes(".") && warnings(record("", `Builds stop writing ${step} rows`)).length !== 1);
+  assert.deepEqual(unread, [], "every dotted step the registry holds is read in a title");
+  for (const title of ["Split src/lib/sweep.ts in two", "The rows of sweep.ts are counted", "app.remudero.com answers", "Move to 5.6", "e.g. this one"]) {
+    assert.deepEqual(warnings(record("", title)), [], title);
+  }
   assert.deepEqual(warnings({ ...record(""), title: undefined } as unknown as Task), [], "a record without a title is linted, not a crash");
   assert.equal("after_check" in record(""), false, "a record without the field reads exactly as before");
   assert.deepEqual(record("  after_check: {step: judge_shadow.skipped, match: {reason: stale, n: 2, ok: false}}\n").after_check, { step: "judge_shadow.skipped", match: { reason: "stale", n: 2, ok: false } });
