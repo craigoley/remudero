@@ -45,7 +45,7 @@ interface ContractResult {
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim().slice(0, REASON_CHARS);
 
 /** `rmd lint-plan --offline` on `root`, by this image: a child, because the command lives in the CLI entry. */
-function lintPlan(root: string): string {
+function lintPlanWithThisImage(root: string): string {
   const { argv } = childEntryArgv(IMAGE_ROOT, "run-task", "src/run-task.ts", ["lint-plan", "--offline", "--repo-root", root]);
   const child = spawnSync(process.execPath, argv, {
     cwd: IMAGE_ROOT, encoding: "utf8", timeout: LINT_TIMEOUT_MS, maxBuffer: 1 << 28, env: { ...process.env, RMD_SELF_SYNC_DONE: "1" },
@@ -99,7 +99,7 @@ export function instanceRepoSmokeMain(
   try {
     const config = opts.config ?? loadConfig();
     ledgerPath = ledgerPathFor(config);
-    results = runContracts(resolve(dir), repo, opts.lint ?? lintPlan);
+    results = runContracts(resolve(dir), repo, opts.lint ?? lintPlanWithThisImage);
   } catch (e) {
     log(`${INSTANCE_REPO_SMOKE_PREFIX} FAIL setup: ${oneLine(String((e as Error)?.message ?? e))}`);
     return 1;
