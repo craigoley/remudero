@@ -7,13 +7,15 @@
  */
 import type { InboxClassification, Proposal } from "./inbox.js";
 import { classifiedInboxOwner, inboxOwner, isAgeOnlyInboxInformation } from "./inbox-owner.js";
-import { plainInboxMessage, type PlainStore } from "./inbox-plain.js";
+import { plainInboxMessage, plainWithApproval, type ApprovalProgress, type PlainStore } from "./inbox-plain.js";
 import type { InboxThreadItem } from "./inbox-responder.js";
 
 /** The classification a thread list is projected from: the proposals and their classifications. */
 export interface ThreadListInbox {
   proposals: readonly Proposal[];
   classifications: ReadonlyArray<Pick<InboxClassification, "proposalId" | "state" | "retirement" | "displayOwner"> & { requiresReview?: true }>;
+  /** The stores persisted with the classification; the list needs only where each approval stands. */
+  stores?: { approvals?: Record<string, ApprovalProgress> };
 }
 
 /** W1-T9252: this table is the thread routes' membership, so it must name every classification `inboxLanes` puts in
@@ -39,7 +41,9 @@ export function operatorThreadItemsOf(classified: ThreadListInbox, plainStore: P
     const state = CLASSIFICATION_TO_THREAD_STATE[c.state];
     const proposal = byId.get(c.proposalId);
     if (!state || !proposal || inboxOwner(proposal) !== "operator" && !isAgeOnlyInboxInformation(proposal) && !c.retirement) continue;
-    items.push({ proposalId: proposal.id, summary: proposal.summary, plain: plainInboxMessage(proposal, plainStore), state,
+    const approval = state === "declined" || state === "retired" ? undefined : classified.stores?.approvals?.[proposal.id];
+    items.push({ proposalId: proposal.id, summary: proposal.summary, plain: plainWithApproval(plainInboxMessage(proposal, plainStore), approval), state,
+      ...(approval && approval.state !== "returned" ? { filingApproval: true } : {}),
       ...(isAgeOnlyInboxInformation(proposal) && classifiedInboxOwner(proposal, c) === "fleet" ? { informational: true } : {}),
       ...(causalScope ? { causalScope } : {}),
       ...(proposal.reframeHistory ? { reframeHistory: proposal.reframeHistory } : {}),

@@ -366,6 +366,7 @@ import {
   worktreesDir,
   writeRunLock,
   runLockRecord,
+  eligibleProvidersOf,
   WorkerNotStartedError,
   workerSpawnRetiredBy,
   type QuestionEntry,
@@ -882,6 +883,13 @@ export function armLedgerLinesForPr(
   prUrl: string,
 ): Array<Record<string, unknown>> {
   return lines.filter((line) => line.step !== "review.posted" || typeof line.pr_url !== "string" || line.pr_url === prUrl);
+}
+
+/** W1-T18043 — the arm's two ledger reads: the verdict gate sees one PR's reviews, the own-file hold sees every PR's. */
+export function armLedgerDepsForPr(
+  read: () => Array<Record<string, unknown>>, prUrl: string,
+): Pick<ArmDeps, "ledgerLines" | "holdLedgerLines"> {
+  return { ledgerLines: () => armLedgerLinesForPr(read(), prUrl), holdLedgerLines: read };
 }
 
 /**
@@ -3965,7 +3973,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     const prNumber = prNumberFromRef(prUrl);
     const armDeps = realArmDepsAsync(() => config, selectedModeQualification);
     return armImpl(prUrl, prNumber === undefined ? taskId : sweepArmTaskId({ taskId, prNumber }, armSessionPrs),
-      { ...armDeps, ledgerLines: () => armLedgerLinesForPr(armDeps.ledgerLines(), prUrl),
+      { ...armDeps, ...armLedgerDepsForPr(armDeps.ledgerLines, prUrl),
         ...(checksGreenReviewed ? { checksGreenReviewed: true as const } : {}), ...(armDeps.sharedCommits ? passSharedCommits(openPrs) : {}),
         ...(retryHead === undefined ? {} : { headSha: async () => {
           const fresh = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${prNumber}`], { fresh: true }) as
@@ -4426,7 +4434,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const idleBase = mode === "armed-idle" ? realArmDepsAsync(() => config, selectedModeQualification) : undefined;
       const idleDeps: ArmDeps<true> | undefined = idleBase !== undefined ? {
         ...idleBase, ...(idleBase.sharedCommits ? passSharedCommits(openPrs) : {}),
-        ledgerLines: () => armLedgerLinesForPr(readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
+        ...armLedgerDepsForPr(() => readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
         headSha: (prUrl) => readArmHeadShaRest(prUrl, (args) => {
           const fresh = ghJsonForBuild(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
           if (fresh.state !== "open" || !fresh.auto_merge || fresh.head?.sha !== pr.headSha) {
@@ -8890,12 +8898,16 @@ function reviewPostOutcome(row: Record<string, unknown> | undefined): "delivered
  *  OBSERVED 2026-11-20 on #19691 and #19721: a lane FAIL was delivered, a fix worker's in-round review then posted a
  *  cannot-evaluate pending for the same head and input two minutes later, and every release path read that hold as the
  *  newest row, so no review or fix ran again. */
-function newestFullVerdictRow(posted: ReadonlyArray<Record<string, unknown>>): Record<string, unknown> | undefined {
+function newestFullVerdictRow(posted: ReadonlyArray<Record<string, unknown>>, countRecorded = false): Record<string, unknown> | undefined {
   for (let i = posted.length - 1; i >= 0; i--) {
     const row = posted[i]!;
     const verdict = row.decision_verdict as ReviewVerdict | undefined;
     if (verdict?.cannotEvaluate === true) continue;
-    if (reviewPostOutcome(row) === "delivered" && verdict?.state === row.state) return row;
+    if (reviewPostOutcome(row) !== "delivered") continue;
+    if (verdict?.state === row.state) return row;
+    // W1-T18101: a verdict recorded from a GitHub comment carries only its criteria, so its state is the row's own. Only a
+    // reader asking whether the head already passed counts it: a re-post needs the full verdict.
+    if (countRecorded && row.review_source === "github-comment" && verdict !== undefined && verdict.state === undefined) return row;
   }
   return undefined;
 }
@@ -9005,7 +9017,7 @@ export function reviewAttemptsSettledFromDeliveredSuccess(
 ): OpenPrView | undefined {
   if (!delivered || pr.reviewState !== "success" || pr.priorReviewAttemptsForInput !== 0) return undefined;
   const posted = postedRowsForInput(pr, lines);
-  const row = newestFullVerdictRow(posted);
+  const row = newestFullVerdictRow(posted, true);
   if (row?.state !== "success" || typeof row.ts !== "string") return undefined;
   return { ...pr, priorReviewAttemptsForInput: posted.length, reviewInputLastAttemptAt: row.ts };
 }
@@ -16074,7 +16086,7 @@ export function passedSinceListRead(
   pr: OpenPrView, listReadStartedAtMs: number | undefined, lines: ReadonlyArray<Record<string, unknown>>,
 ): boolean {
   if (listReadStartedAtMs === undefined) return false;
-  const row = newestFullVerdictRow(postedRowsForInput(pr, lines));
+  const row = newestFullVerdictRow(postedRowsForInput(pr, lines), true);
   return row?.state === "success" && Date.parse(String(row.ts)) > listReadStartedAtMs;
 }
 
@@ -21579,13 +21591,9 @@ export function withheldEvaluatorsForInput(
   });
   const latest = attempts.at(-1);
   const latestReviewer = latest === undefined ? undefined : reviewerRow(latest.runId);
-  const considered = ((latestReviewer?.execution_evidence as { assignment?: { value?: { routing?: { decision?: { considered?: unknown } } } } } |
-    undefined)?.assignment?.value?.routing?.decision?.considered);
-  const eligible = Array.isArray(considered)
-    ? [...new Set(considered.filter((entry): entry is { provider: WorkerProviderId; eligible: true } =>
-        entry !== null && typeof entry === "object" && (entry as { eligible?: unknown }).eligible === true &&
-        isWorkerProviderId((entry as { provider?: unknown }).provider)).map((entry) => entry.provider))]
-    : [];
+  // W1-T18003: a row written before it names its eligible providers inside a copy of the full evidence.
+  const eligible = Array.isArray(latestReviewer?.eligible_providers)
+    ? latestReviewer.eligible_providers.filter(isWorkerProviderId) : eligibleProvidersOf(latestReviewer?.execution_evidence) ?? [];
   // W1-T15447: the sweep's dispatch of the latest attempt (`sweep.post_review.attempt`, the same `review_attempt_id`) names
   // the exclusion the sticky reviewer added. That exclusion is not this ladder's reroute, so its unhonoured mark is none of
   // the ladder's exhaustion: the run names the origin, and the evidence-only sticky row is never read.
@@ -24415,7 +24423,7 @@ export function gateScopeExceededPaths(pr: Pick<OpenPrView, "ciFailures">): stri
 }
 
 /** The quoted path list a canonical-task-scope-exceeded message names after its merge-base scope phrase, in order. */
-function mergeBaseScopeQuotedPaths(message: string): string[] {
+export function mergeBaseScopeQuotedPaths(message: string): string[] {
   const listed = message.split(/ outside its merge-base scope: /)[1] ?? "";
   const paths: string[] = [];
   for (const quoted of listed.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
