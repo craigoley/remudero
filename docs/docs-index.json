@@ -194,6 +194,12 @@
       "grepHint": "PR #5389 coverage-shard (1/4) failure — flake or regression? (W1-T4347)"
     },
     {
+      "path": "docs/audits/pr-status-stale-run-branch.md",
+      "title": "PR status of the stale run branch",
+      "summary": "Recon note for W1-T18234, 2026-12-23. The stale branch is `run-W1-T13375-1795413854633`, an earlier build of W1-T13375.",
+      "grepHint": "PR status of the stale run branch"
+    },
+    {
       "path": "docs/audits/recon-2026-07-21.md",
       "title": "Remudero — Production Readiness Review (fresh-eyes recon)",
       "summary": "Date: 2026-07-21 · Reviewer: external recon pass, no project history · Method: 7 parallel source audits + direct measurement of the live clone, state dir, laun…",
@@ -414,6 +420,12 @@
       "title": "Fix-round prompt assembly and learnings-selection hooks",
       "summary": "The fix prompt has no matched-learnings input; the existing fix-round selector observes matches for logging only.",
       "grepHint": "Fix-round prompt assembly and learnings-selection hooks"
+    },
+    {
+      "path": "docs/diagnose-installer-stale-assertions.md",
+      "title": "Diagnose which assertions in the installer test files are stale and which are real installer regressions, before any expectation is edited",
+      "summary": "PR #23016's CI reported ten stale installer assertions across three files. The merge commit aligned those expectations with the intended CPU policy.",
+      "grepHint": "Diagnose which assertions in the installer test files are stale and which are real installer regressions, before any expectation is edited"
     },
     {
       "path": "docs/evidence-storage-policy.md",
@@ -1076,6 +1088,12 @@
       "grepHint": "recovery-drill.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/refs-rmd-id-remote-acceptance-probe.md",
+      "title": "refs/rmd-id remote acceptance: sentinel push probe",
+      "summary": "Origin accepts a create-if-absent push to a throwaway `refs/rmd-id/` sentinel, and its delete, from the fleet App credential.",
+      "grepHint": "refs/rmd-id remote acceptance: sentinel push probe"
+    },
+    {
       "path": "docs/forensics/refs-rmd-id-write-permissions.md",
       "title": "refs/rmd-id write permissions by credential and lane",
       "summary": "Source inventory of reservation ref writers, their credential routes, and the limits of the recorded authorization evidence.",
@@ -1650,6 +1668,12 @@
       "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
       "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
+    },
+    {
+      "path": "docs/recon/direct-merge-update-failed-causes.md",
+      "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
+      "summary": "Read-only investigation. No code and no plan record changed.",
+      "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
     },
     {
       "path": "docs/recon/fact-history-memory.md",
@@ -2286,6 +2310,12 @@
       "title": "Staged worker MCP isolation",
       "summary": "This policy is default off: no production caller supplies `mcpIsolation` today. It changes neither",
       "grepHint": "Staged worker MCP isolation"
+    },
+    {
+      "path": "docs/worker-report.md",
+      "title": "Original Worker Report",
+      "summary": "Source run: W1-T16171-1797814396740",
+      "grepHint": "Original Worker Report"
     }
   ]
 }
