@@ -233,7 +233,8 @@ const OUTSIDE_THE_TREE = /(?:^|\/)(?:\.git|node_modules)(?:\/|$)/i;
 
 /** The undeclared files this task's proofs name that `files:` may declare: the path proof-scope itself reports, criterion
  *  by criterion, kept only when it is a plain repo-relative path to a file the checkout holds. An absent path is never
- *  declared (W1-T9307), nor one that leaves the repository. */
+ *  declared (W1-T9307), nor one that leaves the repository, nor a workflow file: the fleet cannot push one, so dispatch
+ *  parks a task that declares it (W1-T5351), and that is its author's choice. */
 function declarableProofPaths(target: Record<string, unknown>, facts: Pick<DraftRepairFacts, "pathExists" | "pathIsDirectory">): string[] {
   const files = stringsOf(target["files"]);
   const criteria = Array.isArray(target["acceptance"]) ? target["acceptance"] as unknown[] : [];
@@ -246,7 +247,7 @@ function declarableProofPaths(target: Record<string, unknown>, facts: Pick<Draft
     const task = { files: [...files, ...paths], verify: target["verify"], acceptance: [{ claim: "", proof, satisfied_by }] } as unknown as Task;
     const path = /^criterion 1 \(""\) proof names "(.+?)", which is OUTSIDE /.exec(proofScopeViolations(task)[0]?.message ?? "")?.[1];
     if (path === undefined || path.includes("..") || path.includes("\\") || isAbsolute(path) || posix.normalize(path) !== path
-      || path.endsWith("/") || OUTSIDE_THE_TREE.test(path)) continue;
+      || path.endsWith("/") || OUTSIDE_THE_TREE.test(path) || declaresWorkflowPath([path])) continue;
     if (facts.pathExists(path) && facts.pathIsDirectory?.(path) !== true) paths.push(path);
   }
   return paths;

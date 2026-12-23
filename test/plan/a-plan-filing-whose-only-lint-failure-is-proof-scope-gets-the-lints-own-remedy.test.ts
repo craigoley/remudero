@@ -162,11 +162,11 @@ test("W1-T17561 criterion 2: a sizing block the declared files raise still decli
   assert.deepEqual(pushed, []);
 });
 
-test("W1-T17561 criterion 2: a path that leaves the repository, or that no commit holds, is never declared", () => {
+test("W1-T17561 criterion 2: a path that leaves the repository, that no commit holds, or that the fleet cannot push, is never declared", () => {
   // Every path here reads as present, so only the path's own shape can refuse it.
   const facts: DraftRepairFacts = { pathExists: () => true, pathIsDirectory: (path) => path === "app", expectedTestPath: () => "" };
   for (const path of ["../outside/secret.ts", "app/../../outside.ts", "/etc/hosts", "./app/layout.tsx", "app//layout.tsx", "app\\..\\x.ts",
-    ".git/config", "node_modules/yaml/package.json", "app/"]) {
+    ".git/config", "node_modules/yaml/package.json", ".github/workflows/ci.yml", "app/"]) {
     const text = shard([`grep: metadata in ${path}`]);
     assert.deepEqual(repairDraftedFragment(text, PROOF_SCOPE, facts), { fragmentYaml: text, repaired: [] }, path);
   }
