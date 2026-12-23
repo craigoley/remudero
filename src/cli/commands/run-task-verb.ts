@@ -80,8 +80,8 @@ import { benchmarkNonDispatchSpawn, callerOwnsBenchmarkReceipt, type BenchmarkSt
 import { type RepairReceiptContext } from "../../lib/repair-cost-evidence.js";
 import { type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
-import { runTrialBuildPair, trialBuildDispatcher, trialBuildSettings } from "../../lib/model-trial-builds.js";
-import { PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_CLI_REFUSAL, runPairedTrial, sealedPairedAttemptDispatcher, type PairedTrialInput } from "../../lib/paired-trial.js";
+import { runTrialBuildPair, trialBuildDispatcher, trialBuildSettings, sealedCopyMisses, type TrialBuildInput } from "../../lib/model-trial-builds.js";
+import { PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_CLI_REFUSAL, runPairedTrial, sealedPairedAttemptDispatcher, type SealedLiveWork, type PairedTrialInput } from "../../lib/paired-trial.js";
 import { runProspectiveAaPair } from "../../lib/benchmark-aa-prospective.js";
 import { parseSelfForecast, SELF_FORECAST_REPORT_CONTRACT } from "../../lib/self-forecast.js";
 import { readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
@@ -1119,6 +1119,8 @@ export interface RunTaskContext {
   opsCriteriaAtOpen?: CanonicalOpsCriteriaAtOpen;
   /** W1-T14795: an ops-catalog task's own contract, inlined in place of a record pointer its worker cannot open. */
   opsTaskContract?: TaskRecordContract;
+  /** Starts the model trials' sealed copies of this build, once its worker's prompt is ready; `resumed` when that prompt continues earlier work. */
+  buildTrialPair?: (live: SealedLiveWork, resumed: boolean) => void;
   /** W1-T12936: Core public-plan criteria pinned at one commit, for a target whose own plan lacks the task. */
   coreCriteriaAtOpen?: CanonicalOpsCriteriaAtOpen;
   taskId: string;
@@ -4452,6 +4454,8 @@ export async function runTask(
     selectedRegistryIntent?: SelectedRegistryIntent;
     pairedTrial?: Partial<PairedTrialInput>;
     pairedTrialHost?: "daemon";
+    /** Test ports for the model trials' paired builds; production uses the committed trials and live readings. */
+    trialBuilds?: Partial<TrialBuildInput>;
     /** W1-T5115: the daemon's git credential socket, handed to every spawn below. Only the daemon passes it — a direct
      *  `rmd run-task` keeps the ambient helper byte-for-byte. */
     gitCredentialSocketPath?: string;
@@ -4814,14 +4818,18 @@ export async function runTask(
       spawn: benchmarkNonDispatchSpawn("aa-prospective", rawSpawn), maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD, clockBoundMs: workerAbandonMs }) }
     : { dispatchRefusal: PAIRED_CLI_REFUSAL }), task, lane: "implement", stateDir: join(config.root, "state"), config,
     harnessRevision: (opts.benchmarkStackEvidence ?? workerBoundaryStack).harnessRevision }));
-  detach(runTrialBuildPair({ task, stateDir: join(config.root, "state"), log,
+  // Both models of a registered trial build this task beside its live build, from the prompt that build sends a Claude worker.
+  const buildTrialPair: RunTaskContext["buildTrialPair"] = (live, resumed) => detach(runTrialBuildPair({ task,
+    stateDir: join(config.root, "state"), log, misses: sealedCopyMisses(task, { prompt: live.prompt, resumed }),
     capacity: () => readClaudeProviderCapacity(config), settings: () => trialBuildSettings(task, config, repoRoot, DEFAULT_SWEEP_POLICY.memoryFloorMib),
     ...(opts.pairedTrialHost === "daemon"
-      ? { dispatchAttempt: trialBuildDispatcher({ task, config, repoDir: join(config.root, "repos", task.repo),
-        spawn: benchmarkNonDispatchSpawn("paired-trial", rawSpawn), maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD, clockBoundMs: workerAbandonMs }) } : {}) }));
+      ? { dispatchAttempt: trialBuildDispatcher({ task, config, live, repoDir: join(config.root, "repos", task.repo),
+        spawn: benchmarkNonDispatchSpawn("paired-trial", rawSpawn), maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD, clockBoundMs: workerAbandonMs }) } : {}),
+    ...opts.trialBuilds }));
   return withInflightRunLock(inflightLock, taskId, log, async (runLog) => {
     const ctx: RunTaskContext = {
       restartPhase,
+      buildTrialPair,
       spawnInjected: opts.spawn !== undefined,
       cashContainmentBoundary,
       cashContainmentState,
@@ -6679,6 +6687,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (resumeAtPreopen) {
         driverResult = { outcome: "success", strikes: 0, transientRetries: 0, diagnosed: false, attempts: 0 };
       } else {
+        if (childBaseSha !== undefined) {
+          ctx.buildTrialPair?.({ prompt, base: childBaseSha, maxTurns: implementMount.maxTurns, tools: [...IMPLEMENT_CLAUDE_TOOLS], ruleLookup },
+            restoredCheckpoint !== undefined || scopeRecoveryPrompt !== "");
+        }
         driverResult = await runDiagnoseThenRetry({
           fixProgressJudge: ctx.spawnInjected ? undefined : productionFixProgressJudge({ cwd: worktreePath, settingsFile, log }),
           progressInput: buildFixProgressInput({ taskId, headSha: "implement", currentRed: [], ledger: [] }),
