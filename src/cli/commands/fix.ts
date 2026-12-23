@@ -220,7 +220,7 @@ const workerProofIo = {
 };
 
 type FixPreflightRefusal = { reason: "typecheck-red" | "affected-suite-red"; detail: string };
-type FixPreflightResult = { unconfirmed?: string[]; reapplicable_heads?: string[]; main_paths_left_to_ci?: number } & (
+type FixPreflightResult = { unconfirmed?: string[]; healed?: string[]; reapplicable_heads?: string[]; main_paths_left_to_ci?: number } & (
   { outcome: "passed"; suites: number } | { outcome: "skipped"; reason: string }
   | { outcome: "head-moved"; moved_head_sha: string; reason: string; suites_ran: number }
   | { outcome: "partial"; reason: string; suites_selected: number; suites_ran: number; first_left_to_ci: string }
@@ -424,6 +424,7 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   let scratch: string | undefined;
   const trees: string[] = [];
   const unconfirmed: string[] = [];
+  const healed: string[] = [];
   let selected: readonly string[] = [];
   let ran = 0;
   let completed = 0;
@@ -454,6 +455,7 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   };
   const confirmationFields = () => ({ ...(fromMain > 0 ? { main_paths_left_to_ci: fromMain } : {}),
     ...(unconfirmed.length > 0 ? { unconfirmed } : {}),
+    ...(healed.length > 0 ? { healed } : {}),
     ...(cleanHeads.size > 0 ? { reapplicable_heads: [...cleanHeads] } : {}) });
   try {
     const changed = fixScopePaths(await git(worktree, ["diff", "--name-only", "--no-renames", "-z", start, head]));
@@ -522,6 +524,15 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       const retryFailures = /^# tests [1-9]\d*$/m.test(retryTap) ? failingTestsFromTap(retryTap, candidate) : [];
       const confirmed = regressed.find(test => retryFailures.some(retry => retry.title === test.title && retry.fileLevel === test.fileLevel));
       if (confirmed) {
+        // A refusal is expensive: before preserving it for the next worker round, require the
+        // same regression on one more clean suite invocation. A transient failure that clears
+        // here is self-healed by the replay; a still-red failure keeps the existing refusal path.
+        const finalTap = await fixSuiteTap(candidate, suite, remaining, signal);
+        if (/^# tests [1-9]\d*$/m.test(finalTap) && /^# fail 0$/m.test(finalTap) && /^# cancelled 0$/m.test(finalTap)) {
+          unconfirmed.pop();
+          healed.push(suite);
+          continue;
+        }
         unconfirmed.pop();
         return { outcome: "refused", reason: "affected-suite-red", detail: `${suite} :: ${confirmed.title}`, ...confirmationFields() };
       }

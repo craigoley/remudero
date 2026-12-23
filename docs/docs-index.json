@@ -1202,6 +1202,12 @@
       "grepHint": "task-id-reservation.ts forensics"
     },
     {
+      "path": "docs/forensics/task-linter-hook-contract.md",
+      "title": "Compatibility-invariant hook contract",
+      "summary": "This report compares W1-T11746's design with the task-linter insertion points at",
+      "grepHint": "Compatibility-invariant hook contract"
+    },
+    {
       "path": "docs/forensics/task-linter.md",
       "title": "Forensics: src/lib/task-linter.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/task-linter.ts` used to",
@@ -1338,6 +1344,12 @@
       "title": "Recover W1-T15798's CI shadow evidence and selector reproduction",
       "summary": "Recovered input: run=W1-T15798-1797388149728 head=30e65fd4f2388be989decd525d9bd2263ef5aef5",
       "grepHint": "Recover W1-T15798's CI shadow evidence and selector reproduction"
+    },
+    {
+      "path": "docs/forensics/w1-t15817-ops-catalog-trace.md",
+      "title": "Ops catalog trace for W1-T15817",
+      "summary": "The W1-T15817 task record was found in the private `craigoley/remudero-ops` catalog.",
+      "grepHint": "Ops catalog trace for W1-T15817"
     },
     {
       "path": "docs/forensics/w1-t15817-pr-api-trace.md",
@@ -1682,6 +1694,12 @@
       "grepHint": "Merged projection phase seams"
     },
     {
+      "path": "docs/recon/merged-task-proof-correction-precedent.md",
+      "title": "Merged-task proof corrections: history and current rule",
+      "summary": "W1-T11669 and W1-T11687 do not establish a historical precedent for correcting an already-merged target task. The actual corrections landed before both target…",
+      "grepHint": "Merged-task proof corrections: history and current rule"
+    },
+    {
       "path": "docs/recon/open-prs-rest-saved-producer-delta.md",
       "title": "Recon the saved open-prs-rest producer and cache delta before any scope amendment is drafted",
       "summary": "The sweep uses GitHub's changed-file list to decide whether a filing can enter the plan review lane.",
@@ -1904,6 +1922,12 @@
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
+      "path": "docs/research/followup-w1-t10990-strike-ladder-entry.md",
+      "title": "Strike ladder entry predicates and widening effects",
+      "summary": "Sweep reaches the strike ladder through a judged strike stop, a blocker past its",
+      "grepHint": "Strike ladder entry predicates and widening effects"
+    },
+    {
       "path": "docs/research/host-janitor-archive-locus.md",
       "title": "Host janitor and transcript archive placement",
       "summary": "The 2026-12-18 Azure verification found the worker mount and the checkout defaults.",
@@ -2076,6 +2100,12 @@
       "title": "Compare the three CI failures for W1-T16473 against its task specification",
       "summary": "The migration-preview test timed out on three first coverage passes and recovered on all three retries.",
       "grepHint": "Compare the three CI failures for W1-T16473 against its task specification"
+    },
+    {
+      "path": "docs/research/w1-t16641-authoritative-task-record.md",
+      "title": "W1-T16641 authoritative task record",
+      "summary": "Authoritative record: `craigoley/remudero-ops`, in the pinned task shard below.",
+      "grepHint": "W1-T16641 authoritative task record"
     },
     {
       "path": "docs/research/w1-t17182-authoritative-task-record.md",
