@@ -8792,6 +8792,20 @@ export async function runDaemon(
       if (deps.escalateBlock) {
         await deps.escalateBlock({ task, result, dependents: disposition.dependents });
       }
+      // The park below ends as soon as the task has no open PR, and a refusal by the environment opens none and spends no
+      // attempt. It takes the same wait as a task nothing depends on: without it one task started 1,814 runs in three days.
+      if (isEnvironmentalBlock(result.verdict, undefined)) {
+        environmentalBlocksThisRun.set(task.id, daemonClock.now());
+        report("dispatch.blocked_independent", {
+          task_id: task.id,
+          task: task.id,
+          verdict: result.verdict,
+          pr_url: result.prUrl,
+          run_id: result.runId,
+          environmental: true,
+          dependents: disposition.dependents,
+        });
+      }
       return {
         kind: "genuine_blocker",
         detail: `${task.id} → ${result.verdict}${result.prUrl ? ` (${result.prUrl})` : ""} — blocks ${disposition.dependents.join(", ")}`,

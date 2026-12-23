@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -171,6 +172,29 @@ export function withInflightLock<T>(
   } finally {
     handle.release();
   }
+}
+
+/** Where a sealed copy's run is held, beside the task locks: it is no task run, so no task reader may see it, and no
+ *  review, so {@link import("./worker.js").reviewWorktreeHoldState} may not read it as an unreadable review claim. */
+export const pairedCopyLockDir = (inflightDir: string): string => join(inflightDir, "paired-copies");
+
+const pairedCopyLockId = (runId: string): string => `paired-copy-${createHash("sha256").update(runId).digest("hex")}`;
+
+/** Hold a sealed copy's run for as long as its worker runs. The copy has a run id of its own, which no task lock names, so
+ *  without this the daemon's orphan sweep takes its live worker for one whose run has ended (W1-T18061). */
+export async function whilePairedCopyLive<T>(inflightDir: string, runId: string, work: () => Promise<T>): Promise<T> {
+  const held = acquireInflightLock(pairedCopyLockDir(inflightDir), pairedCopyLockId(runId), { run_id: runId, reclaim: false });
+  try {
+    return await work();
+  } finally {
+    held.release();
+  }
+}
+
+/** True while the process that runs this sealed copy is alive on this host. */
+export function pairedCopyIsLive(inflightDir: string, runId: string, isPidAlive: (pid: number) => boolean = defaultIsPidAlive): boolean {
+  const held = readInflightLock(pairedCopyLockDir(inflightDir), pairedCopyLockId(runId));
+  return held?.run_id === runId && sameHost(held.host, hostname()) && isPidAlive(held.pid);
 }
 
 /** What one boot-time lock sweep removed and left alone. */
