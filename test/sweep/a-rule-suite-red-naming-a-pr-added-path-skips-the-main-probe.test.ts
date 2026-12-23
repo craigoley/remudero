@@ -69,7 +69,7 @@ async function sweepOnce(ciFailures: Failures, readPrFileStatuses: SweepDeps["re
   const ts = new Date(NOW - 120 * 60_000).toISOString();
   const rows: Row[] = [
     ...["fix.base_refreshed", "sweep.base_red.refresh", "sweep.base_fixed.refresh", "refresh.clearance"].map((step) => ({ step, ts, pr_number: 1, outcome: "skipped" })),
-    { step: "main.health.observed", ts, sha: MAIN, state: "green", failing_checks: [], decided_by_sha: MAIN }, ...history(MAIN)];
+    { step: "main.health.observed", ts, sha: MAIN, state: "green", failing_checks: [], decided_by_sha: "0".repeat(40) }, ...history(MAIN)];
   const dispatched: number[] = [];
   const probed: string[][] = [];
   const view = (over: Partial<OpenPrView>): OpenPrView => ({
@@ -140,11 +140,10 @@ test("W1-T17605 criterion 2: every other red is probed at main before any fix ro
 
 test("W1-T17605 criterion 2: a verdict main already has for the suite still decides the pass", async () => {
   const pass = await sweepOnce([OWN_RED()], ADDS_IT, (MAIN) => [{ step: "sweep.base_reproduction", pr_number: 1, head_sha: "9".repeat(40), main_sha: MAIN,
-    verdict: "reproduced", files: [{ file: SUITE, outcome: "fails", duration_ms: 5, cached: false }] },
-  { step: "main.health.observed", sha: MAIN, state: "red", failing_checks: ["rule-checks"], decided_by_sha: MAIN }]
+    verdict: "reproduced", files: [{ file: SUITE, outcome: "fails", duration_ms: 5, cached: false }] }]
     .map((row) => ({ ts: new Date(NOW - 60_000).toISOString(), ...row })));
   assert.deepEqual([pass.dispatched, pass.probed], [[], []]);
-  assert.match(pass.standDown, /base red/);
+  assert.ok(pass.standDown.startsWith(`base red reproduced: ${SUITE} fail at main ${pass.main}`), pass.standDown);
 });
 
 test("W1-T17605: a head whose changed paths are known and hold none the output names reads no file list", async () => {
