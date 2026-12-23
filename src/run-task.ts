@@ -29249,7 +29249,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
         `(running ${result.blocker.runningHead}, origin/main ${result.blocker.originMain})`,
     );
   }
-  return result.reason.startsWith("dirty-tree-conflict") || result.rolledBackTo ? 1 : 0;
+  return /^(?:dirty-tree-conflict|health-check-failed)/.test(result.reason) ? 1 : 0;
 }
 
 /**
