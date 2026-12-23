@@ -287,3 +287,115 @@ test("W1-T18129 criterion 9: a line that cannot be read orders nobody and stops 
   assert.ok(waiter.tryTake());
   assert.match(String(h.rows[0]!.fields.line_error ?? ""), /ENOTDIR|EEXIST/);
 });
+
+/** The measured pool on a host whose CPU is full: its own count leaves one slot, whatever the load is made of. */
+const busyPool: TestSlotOptions = { slots: undefined, load: () => ({ cores: 8, load1: 60, cpuStallPercent: 90 }) };
+
+test("W1-T18487 criterion 1: the oldest review takes the open slot first, whichever proof came first", (t) => {
+  const h = slotHost(t), now = h.clock.now();
+  const core = h.line("1").tryTake()!;
+  const young = h.take("review-vitest-proof", { ...busyPool, proofCpu: h.line("2", { turnAtMs: now - MIN }) });
+  assert.equal(young.poll(), undefined);
+  h.pass(1_000);
+  const oldest = h.take("review-vitest-proof", { ...busyPool, proofCpu: h.line("3", { turnAtMs: now - 40 * MIN }) });
+  assert.equal(oldest.poll(), undefined);
+  // A core proof of a review older than the young one asks too: the young proof used to wait behind it with the slot open.
+  const olderCore = h.line("4", { turnAtMs: now - 20 * MIN });
+  assert.equal(olderCore.tryTake(), undefined);
+  h.pass(1_000);
+  core.release();
+  assert.equal(young.poll(), undefined);
+  assert.equal(olderCore.tryTake(), undefined);
+  const lease = oldest.poll();
+  assert.equal(lease?.outcome, "acquired");
+  lease!.proofCpu!.release();
+  lease!.release();
+  olderCore.tryTake()!.release();
+  assert.equal(young.poll()?.outcome, "acquired");
+});
+
+test("W1-T18487 criterion 2: a held slot stops no proof that the CPU line has a place for", (t) => {
+  const h = slotHost(t);
+  const held = h.take("retro-check", { ...busyPool, queue: false }).poll()!;
+  const other = h.take("author-check", { ...busyPool, queue: false });
+  assert.equal(other.poll(), undefined, "the pool's own count still holds other work back");
+  const proof = h.take("review-vitest-proof", { ...busyPool, proofCpu: h.line("2") }).poll();
+  assert.equal(proof?.outcome, "acquired");
+  // One place for CPU, so the next proof waits for that and for nothing else.
+  const next = h.take("review-vitest-proof", { ...busyPool, proofCpu: h.line("3") });
+  assert.equal(next.poll(), undefined);
+  proof!.proofCpu!.release();
+  assert.equal(next.poll()?.outcome, "acquired");
+  held.release();
+});
+
+test("W1-T18487 criterion 2: where CPU pressure cannot be read, the pool's own count still holds a proof back", (t) => {
+  const h = slotHost(t), load = () => ({ cores: 8, load1: 60 });
+  h.take("retro-check", { ...busyPool, load, queue: false }).poll();
+  const proof = h.take("review-vitest-proof", { ...busyPool, load, proofCpu: h.line("2", { readPressure: () => ({ cores: 8, load1: 60 }) }) });
+  assert.equal(proof.poll(), undefined);
+});
+
+test("W1-T18487 criterion 3: the memory guard still counts and still stops a proof", (t) => {
+  const h = slotHost(t), GiB = 1024 ** 3;
+  const room = { ...busyPool, memoryHeadroom: () => 5 * GiB };
+  const first = h.take("review-vitest-proof", { ...room, memoryBytes: 3 * GiB, proofCpu: h.line("2") }).poll()!;
+  assert.equal(first.outcome, "acquired");
+  first.proofCpu!.release(); // CPU is free again, and only memory is short
+  const second = h.take("review-vitest-proof", { ...room, memoryBytes: 3 * GiB, proofCpu: h.line("3") });
+  assert.equal(second.poll(), undefined);
+  assert.deepEqual([h.leases(), h.waiting()], [0, 0], "a proof that waits for memory takes no CPU place or turn");
+  first.release();
+  h.pass(5_000);
+  assert.equal(second.poll()?.outcome, "acquired");
+});
+
+test("W1-T18487 criterion 4: other work gets its turn after 30 minutes under a steady stream of proofs", (t) => {
+  const h = slotHost(t);
+  const running: Array<TestSlotLease> = [];
+  let proofs = 0;
+  /** One minute of the stream: the last proof ends and a new one, always of an older review than the waiting work, asks. */
+  const minute = (): void => {
+    for (const lease of running.splice(0)) { lease.proofCpu!.release(); lease.release(); }
+    h.pass(MIN);
+    stream.push(h.take("review-vitest-proof", { ...busyPool, waitBoundMs: 600 * MIN, proofCpu: h.line("2", { turnAtMs: h.clock.now() - 300 * MIN }) }));
+    for (const proof of [...stream]) {
+      const lease = proof.poll();
+      if (lease) { running.push(lease); proofs++; stream.splice(stream.indexOf(proof), 1); }
+    }
+  };
+  const stream: Array<ReturnType<typeof h.take>> = [];
+  minute();
+  const retro = h.take("retro-check", { ...busyPool });
+  let waited = 0, lease = retro.poll();
+  while (lease === undefined && waited < 44) { minute(); waited++; lease = retro.poll(); }
+  assert.equal(lease?.outcome, "acquired");
+  assert.ok(waited >= 30 && waited <= 32, `it waited ${waited} minutes`);
+  assert.ok(proofs >= waited - 3, `proofs ran all that time: ${proofs}`);
+});
+
+test("W1-T18487 criterion 5: a review that died leaves its place at once, seen from its own container", (t) => {
+  const h = slotHost(t), busy = h.line("1").tryTake()!, now = h.clock.now(), isPidAlive = (pid: number) => pid !== 999_999;
+  const seen = { ...busyPool, isPidAlive, pidNamespace: () => "pid:[2]" };
+  const died = h.take("review-vitest-proof", { ...seen, pid: 999_999, proofCpu: h.line("2", { pid: 999_999, turnAtMs: now - 40 * MIN }) });
+  assert.equal(died.poll(), undefined);
+  busy.release();
+  assert.equal(h.waiting(), 1);
+  assert.equal(h.take("review-vitest-proof", { ...seen, proofCpu: h.line("2", { isPidAlive, turnAtMs: now }) }).poll()?.outcome, "acquired");
+});
+
+test("W1-T18487 criterion 6: a wait row says how long a CPU place stood free while the proof waited", (t) => {
+  const h = host(t);
+  const running = h.line("1").tryTake()!, ahead = h.line("2"), proof = h.line("3");
+  assert.equal(ahead.tryTake(), undefined);
+  h.pass(100);
+  assert.equal(proof.tryTake(), undefined);
+  h.pass(4_000);
+  running.release();
+  assert.equal(proof.tryTake(), undefined); // free, and left to the one ahead
+  h.pass(3_000);
+  ahead.leave();
+  assert.ok(proof.tryTake());
+  const row = h.rows.find(({ step }) => step === PROOF_CPU_ADMISSION_WAIT_STEP)!;
+  assert.deepEqual([row.fields.wait_ms, row.fields.place_free_ms], [7_000, 3_000]);
+});
