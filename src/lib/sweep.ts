@@ -10609,7 +10609,7 @@ export interface OpenPrView {
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
     "proof-withheld-exhausted" |
     "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished" |
-    "hold-unread";
+    "hold-unread" | "review-ended";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
   reviewPendingOwnerRunId?: string;
@@ -16990,9 +16990,12 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
               `re-running the review lane on #${pr.prNumber}`;
           }
           const withheldLadder = withheldLadderOf(pr);
+          const ended = pr.reviewPendingOwnerGone === "review-ended"
+            ? `the pending status says its review ended and none is running (run ${pr.reviewPendingOwnerGoneReason})` : undefined;
           if (withheldLadder?.rung === 2) {
-            return `checks green, remudero-review owner proven dead and ${withheldLadder.reason} —re-running the review lane on #${pr.prNumber}`;
+            return `checks green, ${ended ?? "remudero-review owner proven dead"} and ${withheldLadder.reason} —re-running the review lane on #${pr.prNumber}`;
           }
+          if (ended !== undefined) return `checks green, ${ended} — re-running the review lane on #${pr.prNumber}`;
           return `checks green, remudero-review owner proven dead — re-running the review lane on #${pr.prNumber}`;
         }
         const age = reviewPendingAgeMinutes(pr, now);
@@ -21935,7 +21938,12 @@ export function heartbeatRetryView<T extends SweepPrView>(pr: T, heartbeats: Rev
   if (pr.reviewState !== "pending") return pr;
   const beat = reviewClaimHeartbeat(heartbeats, pr.reviewPendingStatusRunId ?? pr.reviewPendingOwnerRunId, pr.headSha, now);
   if (beat === undefined) return pr;
-  if (beat.state === "fresh") return { ...pr, reviewPendingHeartbeatFresh: reviewClaimBeatText(beat) };
+  if (beat.state === "fresh") {
+    // W1-T18025: a run that still beats is running, whatever its status says.
+    const held = { ...pr, reviewPendingHeartbeatFresh: reviewClaimBeatText(beat) };
+    return pr.reviewPendingOwnerGone !== "review-ended" ? held
+      : { ...held, reviewPendingOwnerDead: undefined, reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined };
+  }
   if (pr.reviewPendingOwnerDead === true) return pr;
   return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGoneReason: reviewClaimBeatText(beat),
     reviewPendingOwnerGone: beat.state === "silent" ? "heartbeat-silent" : "reviewer-checkout-vanished" };
@@ -21979,7 +21987,8 @@ function promiseHarvestRetryView(
     : proofRetry?.exhausted === true
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "proof-withheld-exhausted" }
     : pr.reviewState === "pending" && started.standing !== undefined &&
-      (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead") &&
+      (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead" ||
+        pr.reviewPendingOwnerGone === "review-ended") &&
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "start-failed", reviewPendingOwnerGoneReason: started.standing }
     : pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === undefined
@@ -30758,7 +30767,8 @@ async function runSweepPinned(
         if (liveRun !== undefined) stale = `the fresh ledger holds a live claim by ${liveRun} on this head`;
         else if (pr.reviewState === "pending" && pr.reviewPendingStatusConflict === true) {
           stale = "GitHub reads disagree on the live remudero-review post";
-        } else if (pr.reviewPendingStatusRunId !== undefined && pr.reviewPendingStatusRunId !== pr.reviewPendingOwnerRunId &&
+        } else if (pr.reviewPendingOwnerGone !== "review-ended" &&
+          pr.reviewPendingStatusRunId !== undefined && pr.reviewPendingStatusRunId !== pr.reviewPendingOwnerRunId &&
           (Number.isNaN(Date.parse(pr.reviewVerdictPostedAt ?? "")) || !reviewPendingIsStale(pr, policy, now))) {
           stale = `GitHub's live remudero-review claim belongs to ${pr.reviewPendingStatusRunId}`;
         } else if (pendingClaimOwnerProvenDead(pr) && pr.reviewPendingOwnerRunId !== undefined) {

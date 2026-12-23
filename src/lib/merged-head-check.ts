@@ -3,6 +3,7 @@
  * of its exact head with main's tip, type-checked, then every test either side changed and the suites nearest their sources.
  * Only a pass spares the branch update and the CI round behind it. This is not every suite in reach: for src/lib/sweep.ts
  * that is 4,194 suites and 417 minutes, longer than the round it would replace.
+ * W1-T18270: when main changed the write-only ledger step baseline as well, its gate runs on the merged tree first.
  */
 import { rmSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
@@ -10,12 +11,13 @@ import { join } from "node:path";
 // @ts-expect-error a plain .mjs script with no declaration file.
 import { DEFAULT_MANIFEST_RELATIVE_PATH, DURATION_STALENESS_FACTOR, loadManifest, weightedDurationMs } from "../../scripts/test-tier-manifest.mjs";
 import { loopAvailableDeadline, systemClock } from "./clock.js";
+import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { coverageNarrowSuites, nearestSuites, SCOPED_COVERAGE_SUITE_CEILING } from "./coverage-narrow.js";
 import { acquireDrainLock, DrainLockError, type DrainLockHandle } from "./drain-lock.js";
 import { RmdError } from "./errors.js";
 import { runStepsAsync, type Steps } from "./git-push.js";
 import { originTipsSteps, type OriginTips } from "./merged-ratchet-verdict.js";
-import { distanceRefreshCause, onlyOwnFilesRefresh, planSafetyGitAsync, type PlanSafetyGit } from "./plan-pr-merge-safety.js";
+import { distanceRefreshCause, onlyOwnFilesRefresh, planSafetyGitAsync, WRITE_ONLY_LEDGER_GATE_SCRIPT, type PlanSafetyGit } from "./plan-pr-merge-safety.js";
 import { proofChildEnv, proofSandboxArgv, proofSandboxStatus, type ProofSandboxStatus } from "./review.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { acquireTestSlotAsync, type TestSlotLease } from "./test-slot.js";
@@ -28,6 +30,8 @@ export interface MergedHeadJudgement {
   headSha: string;
   mainSha?: string;
   suites?: number;
+  /** The write-only ledger step gate's answer, when main changed its baseline too. */
+  ledgerGate?: "pass" | "refused";
   /** The source files either side changed whose importing suites did not all fit in the run. */
   partlyTested?: string[];
   reason?: string;
@@ -56,6 +60,8 @@ export interface MergedHeadPorts {
 const REASON_CAP = 600;
 const OUTPUT_CAP_BYTES = 64 * 1024 * 1024;
 const WORKTREE_KIND = "merged-head";
+/** BACKSTOP: the gate took 37 s on a busy host (#23093); one that never ends must not hold the check's lock. */
+const LEDGER_GATE_TIMEOUT_MS = 10 * 60_000;
 
 class NoAnswer extends RmdError {
   constructor(message: string) {
@@ -150,6 +156,25 @@ function stopWithoutProgress(ended: string, limitMs: number, total: number): { s
   return { signal: controller.signal, stopped: () => reason, cancel: () => { cancelled = true; disarm(); } };
 }
 
+/** The write-only ledger step gate as CI runs it, in the proof sandbox on the merged tree, against main's own baseline. What it
+ *  printed when it refuses, undefined when it passes. */
+async function runLedgerGate(wt: string, mainSha: string, ports: MergedHeadPorts): Promise<string | undefined> {
+  const sandbox = (ports.sandbox ?? proofSandboxStatus)();
+  if (sandbox.mode !== "bwrap") throw new NoAnswer(`no sandbox to run ${WRITE_ONLY_LEDGER_GATE_SCRIPT} in: ${sandbox.reason}`);
+  const home = makeTempDir("proof-home");
+  try {
+    await execFileRouted(sandbox.binary, [...proofSandboxArgv({ cwd: wt, home }), process.execPath, WRITE_ONLY_LEDGER_GATE_SCRIPT, "--base", mainSha],
+      { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, timeout: LEDGER_GATE_TIMEOUT_MS, env: { ...proofChildEnv(home), TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } });
+    return undefined;
+  } catch (error) {
+    const { code, stdout } = error as { code?: unknown; stdout?: unknown };
+    if (code === 1) return String(stdout ?? "").trim();
+    throw new NoAnswer(`${WRITE_ONLY_LEDGER_GATE_SCRIPT} gave no answer (exit ${String(code)}): ${String(stdout ?? "").trim() || String((error as Error)?.message)}`);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
 /** One `node --test` in the proof sandbox, stopped when its suites stop ending. Without a sandbox nothing runs: the suites are the pull request's code. */
 async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts): Promise<string | undefined> {
   const sandbox = (ports.sandbox ?? proofSandboxStatus)();
@@ -223,10 +248,16 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     // An unreferenced commit of the merged tree, so the worktree's git answers for the tree under test.
     const commit = (await read(git, ["-c", "user.name=rmd", "-c", "user.email=rmd@localhost", "commit-tree", tree, "-p", mainSha, "-p", headSha, "-m", "merged head check"])).trim();
     await read(planSafetyGitAsync(wt), ["checkout", "--quiet", "--detach", commit]);
+    let ledgerGate: Pick<MergedHeadJudgement, "ledgerGate"> = {};
+    if (mainFiles.includes(WRITE_ONLY_LEDGER_BASELINE)) {
+      const refused = await runLedgerGate(wt, mainSha, ports);
+      if (refused !== undefined) return answer("refused", { ledgerGate: "refused", reason: `the merge with main fails ${WRITE_ONLY_LEDGER_GATE_SCRIPT}: ${refused}`.slice(0, REASON_CAP) });
+      ledgerGate = { ledgerGate: "pass" };
+    }
     const near = nearestSuites(await coverageNarrowSuites(wt, [...new Set([...prFiles, ...mainFiles])]), SCOPED_COVERAGE_SUITE_CEILING);
     if (near === undefined) throw new NoAnswer(`the changed suites do not fit in a run of ${SCOPED_COVERAGE_SUITE_CEILING}, or there are none`);
     const red = await runSuites(wt, near.suites, ports);
-    const ran = { suites: near.suites.length, ...(near.cut.length > 0 ? { partlyTested: near.cut } : {}) };
+    const ran = { ...ledgerGate, suites: near.suites.length, ...(near.cut.length > 0 ? { partlyTested: near.cut } : {}) };
     if (red !== undefined) return answer("refused", { ...ran, reason: red.slice(0, REASON_CAP) });
     return answer("pass", ran);
   } catch (error) {
@@ -281,6 +312,7 @@ export function outranJudgement(judged: MergedHeadJudgement, moved: MergedHeadMo
 /** What one judgement adds to the arm's own ledger row. */
 export function mergedHeadLedgerFields(j: MergedHeadJudgement): Record<string, unknown> {
   return { verdict: j.verdict, head_sha: j.headSha, ...(j.mainSha ? { main_sha: j.mainSha } : {}), ...(j.suites !== undefined ? { suites: j.suites } : {}),
+    ...(j.ledgerGate ? { ledger_gate: j.ledgerGate } : {}),
     ...(j.partlyTested ? { partly_tested: j.partlyTested } : {}), ...(j.reason ? { reason: j.reason } : {}),
     ...(j.elapsedMs !== undefined ? { elapsed_ms: j.elapsedMs } : {}) };
 }
