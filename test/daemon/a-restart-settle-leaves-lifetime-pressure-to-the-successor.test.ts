@@ -77,7 +77,7 @@ test("W1-T14788 a settle after a decided restart does not await the lifetime-pre
     await waitFor(() => h.state.started >= 2);
     assert.equal(h.state.started, 2, "both runs started as children");
     h.state.armed = { origin: "progress-watchdog", requestedAt: new Date(h.state.now).toISOString(), codeSha: "c".repeat(40) };
-    const summary = await Promise.race([h.run, delay(10_000).then(() => undefined)]);
+    const summary = await Promise.race([h.run, delay(10_000, undefined, { ref: false })]);
     assert.ok(summary, "the daemon exits while the judging it would have awaited never ends");
     assert.equal(h.state.judgingDone, false, "no judging finished before the exit");
     const exit = h.rows.find((r) => r.step === "daemon.freshness_exit");

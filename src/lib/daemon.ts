@@ -42,6 +42,7 @@ import { startGarden, type GardenerDeps, type PrState } from "./gardener.js";
 import { knowledgeGardenSpec, type GardenWorkspace } from "./knowledge-gardener.js";
 import { startInboxResponder, type InboxResponderDeps } from "./inbox-responder.js";
 import { createCycleStageCursor, startLivenessPulse } from "./liveness-pulse.js";
+import { createTickSteps, DISPATCH_TICK_STEP, type TickStepStage } from "./tick-steps.js";
 import { DAEMON_LOOP_STALL_STEPS, type StallLog } from "./loop-stall-profiler.js";
 import { bootSpawnHelper, SPAWN_HELPER_SWITCH } from "./spawn-helper.js";
 
@@ -243,6 +244,7 @@ import type { GithubPostureFinding } from "./github-posture.js";
 import { clockFromDateFn, clockFromIsoFn, clockFromMillisFn, fixedClock, loopAvailableDeadline, systemClock, type Clock } from "../lib/clock.js";
 import { createNearLimitHeapTelemetry, NEAR_HEAP_FILE, type NearLimitHeapTelemetry, type NearLimitSample } from "./daemon-heap-near-limit.js";
 import { createHeapAdmissionHold, type HeapAdmissionHoldLatch, type HeapAdmissionHoldMode, type HeapHoldTrace } from "./daemon-heap-admission-hold.js";
+import { bootLedgerDigests } from "./boot-ledger-digests.js";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerRotationHook } from "./ledger-union.js";
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_TIERS, CONFLICT_GARDEN_VERIFIED,
   conflictGardenGovernorVerdict, type ConflictGardenTier } from "./conflict-gardener-governor.js";
@@ -607,11 +609,15 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
   "dispatch.host_headroom.escalated", "dispatch.host_headroom.cleared",
   // W1-T15427 (#21395 review): a stopped cycle's boundary, which rotation may archive before the successor's boot reads it.
   ...STOPPED_CYCLE_BOUNDARY_STEPS];
+/** W1-T17905: the archives of {@link readRestartHistoryLines}, from the digests earlier starts kept. */
+export const restartHistoryDigests = (stateDir: string, extraSteps: readonly string[] = []): LedgerRotationHook =>
+  bootLedgerDigests(stateDir, extraSteps.length === 0 ? "boot.restart-history" : "boot.restart-history-ops", [...RESTART_HISTORY_STEPS, ...extraSteps]);
+
 /** W1-T14707: `extraSteps` lets a caller add rows it writes and reads back itself, after the daemon's own list. */
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
   rotationRecords?: LedgerRotationHook, extraSteps: readonly string[] = []): readonly string[] {
   const read = readLedgerUnionRecordsSync(stateDir, {
-    ...(rotationRecords ? { rotationRecords } : {}),
+    rotationRecords: rotationRecords ?? restartHistoryDigests(stateDir, extraSteps),
     refuseIncomplete: true, sinceTs: fixedClock(nowMs - RESTART_HISTORY_WINDOW_MS).iso(),
     rotationWindowMs: RESTART_HISTORY_WINDOW_MS,
     step: [...RESTART_HISTORY_STEPS, ...extraSteps],
@@ -776,6 +782,8 @@ export function handoffReceiptsToCarry(rawLines: readonly string[]): Array<[stri
 export const BOOT_CADENCE_GATE_BOUND_MS = 10 * 60_000;
 /** How long a running tick goes before the due timer asks auto-triage again; its policy still decides any fire. */
 export const AUTO_TRIAGE_REARM_MS = 15 * 60_000;
+/** W1-T18007: how long a running tick goes before the due timer reads GitHub's request limits again. */
+export const GH_QUOTA_REARM_MS = 15 * 60_000;
 
 /** W1-T9119: the decompressed bytes the retro check's ledger read would open, and the rotations behind the figure. */
 export interface RetroReadProjection { projectedBytes: number; rotations: number; undigested: number; unreadable?: string[] }
@@ -1289,6 +1297,9 @@ export interface DaemonOpts {
   /** W1-T17994: the least time between the end of one feedback landing and the start of the next, whichever path asks
    *  for it (default: one poll interval, the pace an idle loop has always landed at). */
   feedbackLandingRearmMs?: number;
+  /** W1-T18007: how long a running tick goes before the due timer reads GitHub's request limits again (default
+   *  {@link GH_QUOTA_REARM_MS}). A tick's top always reads them. */
+  ghQuotaRearmMs?: number;
   /** How long a lifetime runs before a freshness restart may take it (default {@link FRESHNESS_MIN_LIFETIME_MS}, the
    *  operator ruling of 2026-10-17). A test of a different restart mechanic passes 0 to reach it at once. */
   freshnessMinLifetimeMs?: number;
@@ -3946,7 +3957,7 @@ interface InFlightTickerOwner {
   headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode };
   /** Read per tick, so a dispatch taking over a background sweep's runner also takes its retrigger (W1-T4998). */
   sweepRetrigger?: SweepRetrigger;
-  onTick?: () => void | Promise<void>;
+  onTick?: SweepRetrigger["onDispatchTick"];
   /** W1-T4998: a background sweep still holding the runner a dispatch took over. Whichever of the two
    *  stops first leaves it to the other, so a pass that outlives the dispatch keeps its heartbeat. */
   sweepHold?: Pick<InFlightTickerOwner, "generation" | "headroomSampler" | "sweepRetrigger">;
@@ -4245,6 +4256,10 @@ function startInFlightTicker(
   // gate accepts a pass. Retain that intent across a hold or an older still-settling pass, and retry
   // once per ordinary cadence, never as a zero-delay loop.
   let eventWakePending = false;
+  // W1-T18104: this tick starts its helpers as steps and awaits none past one turn of the event loop.
+  const steps = createTickSteps(daemonClock, pollIntervalMs, () => owner.phase, log);
+  const turn = (step: Promise<void> | undefined): Promise<void> | undefined =>
+    step && Promise.race([step, new Promise<void>((resolve) => setImmediate(resolve))]);
   owner.ticker = deps.sweepLight || onTick
     ? (async () => {
         while (owner.active) {
@@ -4266,13 +4281,6 @@ function startInFlightTicker(
           if (waitResult === "wake") eventWakePending = true;
           if (!owner.active) break;
           recordNearLimitHeapSample(deps, "in-flight-tick");
-          if (owner.onTick) await new Promise<void>((resolve) => setImmediate(resolve));
-          if (!owner.active) break;
-          const ticked = owner.onTick?.();
-          if (ticked) {
-            await ticked;
-            if (!owner.active) break;
-          }
           // The acknowledgement gap (W1-T1065 part iv). The pause row is written only inside the branch that acts
           // on a hold, so a hold created mid-drain was invisible: no row distinguished "seen, draining to
           // completion" from "not seen at all", and the operator escalated to a container stop. A re-check here
@@ -4295,6 +4303,18 @@ function startInFlightTicker(
             ...(diskHeadroom?.freeBytes !== undefined ? { disk_free_bytes: diskHeadroom.freeBytes } : {}),
           });
           startMemoryReadAfterRow(deps, log);
+          steps.report();
+          const onTick = owner.onTick;
+          if (onTick) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            if (!owner.active) break;
+            // A decision that settles within a turn is used by this tick's light pass, as before. One still running is not
+            // waited for, and this tick still answers a restart request and wakes the parked lanes.
+            const started = steps.start(DISPATCH_TICK_STEP, onTick, onTick);
+            if (started) await turn(started);
+            else owner.sweepRetrigger?.onDispatchTickSkipped?.();
+            if (!owner.active) break;
+          }
           // W1-T15181: the container-shed rung reads the cgroup this heartbeat sampled; it never blocks the tick.
           try {
             containerShedRungFor(deps, log).tick(tickObservedAtMs, tickMissed);
@@ -4316,11 +4336,13 @@ function startInFlightTicker(
           // `finally`-only), so this out-of-process sweep is what actually reclaims it. Best-
           // effort — a thrown sweep is caught and logged, never allowed to take the tick down.
           if (deps.sweepStrandedReviewWorktrees) {
-            try {
-              await deps.sweepStrandedReviewWorktrees();
-            } catch (e) {
-              log("daemon.review_worktree_sweep.error", { error: String((e as Error)?.message ?? e) });
-            }
+            await turn(steps.start("review_worktree_sweep", deps, async () => {
+              try {
+                await deps.sweepStrandedReviewWorktrees!();
+              } catch (e) {
+                log("daemon.review_worktree_sweep.error", { error: String((e as Error)?.message ?? e) });
+              }
+            }));
           }
           // W1-T3528: the sweep above reaps whole `review-PR*` trees; this one reaps regenerable
           // build output INSIDE trees that must be kept, which no rung could express before. It
@@ -4346,36 +4368,39 @@ function startInFlightTicker(
             if (nowMs - owner.headroomSampler.lastSampleMs >= HEADROOM_SAMPLE_MAX_AGE_MS) {
               owner.headroomSampler.lastSampleMs = nowMs;
               const sampler = owner.headroomSampler;
+              const readUsage = deps.readUsage;
               const reports: string[] = [];
               const unavailable = (): void => {
                 const row = sampler.enforced ? undefined : sampler.unreadable.unreadable(nowMs, reports);
                 if (row) log("daemon.headroom.unavailable", { ...row, source: "in-flight" });
               };
-              try {
-                const snap = await deps.readUsage((stage, reason) => { reports.push(`${stage}: ${reason}`); });
-                if (snap) sampler.unreadable.readable(nowMs);
-                else unavailable();
-                const reading = snap ? resolveHeadroomWindows(snap, new Date(nowMs), owner.headroomSampler.policy)[0] : undefined;
-                if (reading) {
-                  log("daemon.headroom", {
-                    phase: owner.phase,
-                    window: reading.window,
-                    percent_used: reading.percentUsed,
-                    limit_pct: reading.limitPct,
-                    resets_at: reading.resetsAtDisplay,
-                    enforced: owner.headroomSampler.enforced,
-                    over_ceiling: reading.percentUsed >= reading.limitPct,
-                    poll_interval_ms: pollIntervalMs,
-                    source: "in-flight",
-                  });
-                }
-              } catch (e) {
-                reports.push(`read threw: ${String((e as Error)?.message ?? e)}`);
-                unavailable();
-                // An unreadable probe is an absent sample, never a fabricated one. The main loop's
-                // consecutive-unreadable counter is deliberately not touched here: this sampler must not be able to
-                // push the governor into degraded mode on its own.
+              await turn(steps.start("usage_read", sampler, async () => {
+                try {
+                  const snap = await readUsage((stage, reason) => { reports.push(`${stage}: ${reason}`); });
+                  if (snap) sampler.unreadable.readable(nowMs);
+                  else unavailable();
+                  const reading = snap ? resolveHeadroomWindows(snap, new Date(nowMs), sampler.policy)[0] : undefined;
+                  if (reading) {
+                    log("daemon.headroom", {
+                      phase: owner.phase,
+                      window: reading.window,
+                      percent_used: reading.percentUsed,
+                      limit_pct: reading.limitPct,
+                      resets_at: reading.resetsAtDisplay,
+                      enforced: sampler.enforced,
+                      over_ceiling: reading.percentUsed >= reading.limitPct,
+                      poll_interval_ms: pollIntervalMs,
+                      source: "in-flight",
+                    });
+                  }
+                } catch (e) {
+                  reports.push(`read threw: ${String((e as Error)?.message ?? e)}`);
+                  unavailable();
+                  // An unreadable probe is an absent sample, never a fabricated one. The main loop's
+                  // consecutive-unreadable counter is deliberately not touched here: this sampler must not be able to
+                  // push the governor into degraded mode on its own.
               }
+              }));
             }
           }
           // UNREADABLE (`freeBytes === undefined`) NEVER ESCALATES — an absent read is not
@@ -4383,15 +4408,14 @@ function startInFlightTicker(
           // transient `statfs` blip rather than an actual breach (design (ii)/(iv)).
           if (diskHeadroom?.freeBytes !== undefined && diskHeadroom.verdict !== "OK" && !diskHeadroomLatch.escalated) {
             diskHeadroomLatch.escalated = true;
-            try {
-              await deps.onDiskHeadroomBreach?.({
-                freeBytes: diskHeadroom.freeBytes,
-                verdict: diskHeadroom.verdict,
-                ts: daemonClock.iso(),
-              });
-            } catch (e) {
-              log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
-            }
+            const breach = { freeBytes: diskHeadroom.freeBytes, verdict: diskHeadroom.verdict, ts: daemonClock.iso() };
+            await turn(steps.start("disk_alarm", breach, async () => {
+              try {
+                await deps.onDiskHeadroomBreach?.(breach);
+              } catch (e) {
+                log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
+              }
+            }));
           }
           // The retrigger fires the full reconciliation — never the light pass — when the interval has elapsed
           // or an event woke this wait. Why: without it a boot whose phase held the loop for its measured mean
@@ -4528,7 +4552,9 @@ function startInFlightTicker(
  *  `runDaemon` into every call site — never a fresh object per call, which would make each phase
  *  re-derive "elapsed since last pass" from its own private zero (W1-T1272). */
 interface SweepRetrigger {
-  onDispatchTick?: () => void | Promise<void>;
+  onDispatchTick?: (stage?: TickStepStage) => void | Promise<void>;
+  /** W1-T18104: what a tick still does for the dispatch while the last tick's decision runs. */
+  onDispatchTickSkipped?: () => void;
   /** W1-T5343: the dispatch phase's live lane count, set per dispatch like `onDispatchTick` and read only there. */
   lanesInFlight?: () => number;
   /** `DaemonOpts.sweepWallClockBoundMs`'s learner: the SAME learned bound the top-of-iteration call uses (W1-T9563). */
@@ -9665,6 +9691,63 @@ export async function runDaemon(
     if (spendGatesOpen && triageDebt) paid.push(runAutoTriage(...triageDebt));
     return paid;
   };
+  // Both buckets are read together and recorded independently every time a read succeeds, so an exhaustion of either is
+  // visible on the ledger without anyone requesting the health page. Observe and surface only:
+  // dispatch is never paused on a bucket's account (W1-T372).
+  let lastGhQuotaAtMs: number | undefined;
+  let ghQuotaInFlight: Promise<void> | undefined;
+  const observeGhQuota = (): Promise<void> => ghQuotaInFlight ??= readGhQuotaOnce().finally(() => { ghQuotaInFlight = undefined; });
+  const readGhQuotaOnce = async (): Promise<void> => {
+    lastGhQuotaAtMs = daemonClock.now();
+    const quota = deps.readGhQuota!();
+    // W1-T10271: the read cadence the floor was sized by, measured rather than inferred from quota
+    // deltas. Taken once per poll and carried on the first row written (core, when core reads), so a
+    // sum never double counts. W1-T13182: reads_by_call_site names which code spent those stamped reads.
+    let cadence: GhReadCadenceTally | undefined = (deps.takeGhReadCadence ?? takeGhReadCadenceTally)();
+    for (const bucket of ["core", "graphql"] as const) {
+      const reading = quota[bucket];
+      if (!reading) continue;
+      log("daemon.quota", {
+        bucket,
+        remaining: reading.remaining,
+        resets_at: reading.resetsAt,
+        poll_interval_ms: pollIntervalMs,
+        ...cadence,
+      });
+      cadence = undefined;
+      // A state transition, not a value check: an exhausted bucket stays exhausted every tick until it
+      // resets, so alerting on the raw value would re-fire up to once a minute for an hour. The latch fires
+      // only on the tick a bucket first reads exhausted, and clears the instant it reads positive.
+      if (reading.remaining > 0) {
+        const recovered = quotaExhaustedEscalated[bucket];
+        quotaExhaustedEscalated[bucket] = false;
+        if (recovered) {
+          try {
+            await deps.onQuotaRecovered?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt });
+          } catch (e) {
+            log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
+          }
+        }
+        continue;
+      }
+      if (quotaExhaustedEscalated[bucket]) continue;
+      quotaExhaustedEscalated[bucket] = true;
+      try {
+        await deps.onQuotaExhausted?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt });
+      } catch (e) {
+        log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
+      }
+    }
+  };
+  /** W1-T18007: the reads a long tick would otherwise make only at its top. The alert poll keeps its own minimum interval,
+   *  and its first ledger read stays with the tick's own selection. */
+  const observeDuringLongTick = (): Promise<unknown>[] => {
+    const due: Promise<unknown>[] = [];
+    if (lastGhQuotaAtMs !== undefined && daemonClock.now() - lastGhQuotaAtMs >= (opts.ghQuotaRearmMs ?? GH_QUOTA_REARM_MS)) due.push(observeGhQuota());
+    const alerts = spendGatesOpen && alertPollLedgerRead ? pollAlertsWhenDue() : undefined;
+    if (alerts) due.push(alerts);
+    return due;
+  };
   const dueRungsTick = (): void => {
     if (dueRungsStopped) return;
     // An iteration awaits its whole lane pool, which refills in place, so its top can be an hour away; the mirror is
@@ -9672,7 +9755,7 @@ export async function runDaemon(
     startReviewReasonsMirror();
     const looks: Promise<unknown>[] = [readOnlyRungs.start()];
     if (spendGatesOpen) looks.push(intakeRungs.start(), wipeTestRung.start());
-    looks.push(...payOwedCadences(looks[0]!));
+    looks.push(...payOwedCadences(looks[0]!), ...observeDuringLongTick());
     void Promise.all(looks).catch((e) => {
       log("daemon.due_rungs.failed", { error: String((e as Error)?.message ?? e) });
     });
@@ -10538,51 +10621,8 @@ export async function runDaemon(
     drainGhPaceLoopWaits(log);
     watchReadBrokerHeartbeat(readBrokerWatch, log);
 
-    // Quota, beside the headroom block above on the same tick, never a new cadence. Both buckets are read
-    // together and recorded independently every tick a read succeeds, so an exhaustion of either is
-    // visible on the ledger without anyone requesting the health page. Observe and surface only:
-    // dispatch is never paused on a bucket's account (W1-T372).
-    if (deps.readGhQuota) {
-      const quota = deps.readGhQuota();
-      // W1-T10271: the read cadence the floor was sized by, measured rather than inferred from quota
-      // deltas. Taken once per poll and carried on the first row written (core, when core reads), so a
-      // sum never double counts. W1-T13182: reads_by_call_site names which code spent those stamped reads.
-      let cadence: GhReadCadenceTally | undefined = (deps.takeGhReadCadence ?? takeGhReadCadenceTally)();
-      for (const bucket of ["core", "graphql"] as const) {
-        const reading = quota[bucket];
-        if (!reading) continue;
-        log("daemon.quota", {
-          bucket,
-          remaining: reading.remaining,
-          resets_at: reading.resetsAt,
-          poll_interval_ms: pollIntervalMs,
-          ...cadence,
-        });
-        cadence = undefined;
-        // A state transition, not a value check: an exhausted bucket stays exhausted every tick until it
-        // resets, so alerting on the raw value would re-fire up to once a minute for an hour. The latch fires
-        // only on the tick a bucket first reads exhausted, and clears the instant it reads positive.
-        if (reading.remaining > 0) {
-          const recovered = quotaExhaustedEscalated[bucket];
-          quotaExhaustedEscalated[bucket] = false;
-          if (recovered) {
-            try {
-              await held("on_quota_recovered", deps.onQuotaRecovered?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt }));
-            } catch (e) {
-              log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
-            }
-          }
-          continue;
-        }
-        if (quotaExhaustedEscalated[bucket]) continue;
-        quotaExhaustedEscalated[bucket] = true;
-        try {
-          await held("on_quota_exhausted", deps.onQuotaExhausted?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt }));
-        } catch (e) {
-          log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
-        }
-      }
-    }
+    // Quota, beside the headroom block above on the same tick; the due timer reads it again while this tick runs on.
+    if (deps.readGhQuota) await held("gh_quota", observeGhQuota());
 
     // The daily cost ceiling and the WIP ceiling: both global gates, not per-task ones, so they are checked
     // directly here, after headroom and before the retro and auto-triage rungs, because each of those also
@@ -12312,7 +12352,7 @@ export async function runDaemon(
       growNext(0);
     };
     const tickReloads = Boolean(checkFreshness || restartCyclePending || (deps.reloadPlan && deps.sweepLight));
-    const decideOnDispatchTick = (): void | Promise<void> => {
+    const decideOnDispatchTick = (stage?: TickStepStage): void | Promise<void> => {
       tickLedgerActive = restartCyclePending;
       tickLedger = undefined;
       observeRestartCycle();
@@ -12330,26 +12370,42 @@ export async function runDaemon(
       // The light sweep reads this live binding; admitted workers retain their captured planForBatch.
       // W1-T13695: the grow decides after this tick's restart, freshness and plan reload were read.
       const reload = (): void | Promise<void> => {
+        stage?.("plan_reload");
         const reloaded = tickReloads && deps.reloadPlan ? reloadPlanBinding() : undefined;
         return reloaded ? reloaded.then(growIdleLanes) : growIdleLanes();
       };
       if (restartDecided || !checkFreshness) return reload();
+      stage?.("freshness_read");
       const read = checkFreshness();
       if (!isPendingFreshness(read)) {
         actOnDispatchFreshness(read);
         return reload();
       }
       // Refresh after the freshness fetch, so a newly observed origin/main also updates review contracts.
+      // W1-T18104: the read can outlive the dispatch. Its answer is then unused, and the main loop's next cycle reads
+      // freshness and reloads the plan again, so neither a restart nor a plan change is lost.
       return read.then((freshness) => {
-        if (!restartDecided && inFlightTasks.size > 0) actOnDispatchFreshness(freshness);
-      }).then(reload);
+        if (inFlightTasks.size === 0) return undefined;
+        if (!restartDecided) actOnDispatchFreshness(freshness);
+        return reload();
+      });
     };
     // W1-T13354: a previous tick's headroom observation settles before this tick decides again, so no observation of the
     // hold is skipped. W1-T17045: it waits for a page being written, never for the history read.
     // W1-T18130: nor for a page being filed ({@link headroomDelivery}).
-    const onDispatchTick = tickReloads || growsOnTick ? (): void | Promise<void> =>
-      headroomObservation ? headroomObservation.then(decideOnDispatchTick) : decideOnDispatchTick() : undefined;
+    const onDispatchTick = tickReloads || growsOnTick ? (stage?: TickStepStage): void | Promise<void> => {
+      if (!headroomObservation) return decideOnDispatchTick(stage);
+      stage?.("headroom_observation");
+      return headroomObservation.then(() => decideOnDispatchTick(stage));
+    } : undefined;
     sweepRetrigger.onDispatchTick = onDispatchTick;
+    sweepRetrigger.onDispatchTickSkipped = (): void => {
+      if (inFlightTasks.size > 0 && !restartDecided && !deps.checkPause?.() && !deps.checkStop?.()) {
+        const requestedRestart = takeRestartRequest("dispatch_tick");
+        if (requestedRestart) decideRestart(requestedRestart);
+      }
+      wakeParkedLanes();
+    };
     const lanes = { inFlight: 0 };
     sweepRetrigger.lanesInFlight = () => lanes.inFlight;
     const stopTicker = startInFlightTicker(deps, pollIntervalMs, log, "dispatch", diskHeadroomLatch, sweepRetrigger, headroomSampler).stop;
