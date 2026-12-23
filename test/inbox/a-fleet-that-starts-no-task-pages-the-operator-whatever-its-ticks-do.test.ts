@@ -70,6 +70,8 @@ interface FleetOpts {
   core?: readonly string[];
   /** Tasks whose status is blocked, so no tick may dispatch them. */
   blocked?: readonly string[];
+  /** Queued tasks of another repository, in the same plan. */
+  foreign?: readonly string[];
   /** Core run children in flight at boot; they never settle. */
   adopted?: readonly string[];
   /** A managed-target job: "closed" comes back refused without a dispatch, so its tick ends in the W1-T10799 branch. */
@@ -106,6 +108,7 @@ async function fleet(opts: FleetOpts) {
     sleep: async () => {},
     refreshMerged: () => (id: string) => done.has(id),
     checkFreshness: () => ({ stale: false }),
+    targetRepo: "remudero",
     checkStop: () => (tick > opts.ticks ? "test tick cap" : undefined),
     ...(opts.pause !== undefined ? { checkPause: () => opts.pause } : {}),
     readLedgerLines: () => { calls.ledgerReads++; return ledger.map((row) => JSON.stringify(row)); },
@@ -144,7 +147,8 @@ async function fleet(opts: FleetOpts) {
     }),
   } as unknown as DaemonDeps;
   const tasks = [...(opts.adopted ?? []), ...(opts.core ?? [])].map((id) => task(id))
-    .concat((opts.blocked ?? []).map((id) => task(id, "blocked")));
+    .concat((opts.blocked ?? []).map((id) => task(id, "blocked")))
+    .concat((opts.foreign ?? []).map((id) => ({ ...task(id), repo: "wreckterra" })));
   const summary = await runDaemon(plan(tasks), deps,
     { laneCount: opts.laneCount, max: 40, pollIntervalMs: 1000, ...(opts.wipLimit !== undefined ? { wipLimit: opts.wipLimit } : {}) });
   const noStartRows = rows.filter((r) => r.step.startsWith("dispatch.no_start."));
@@ -213,6 +217,25 @@ test("W1-T14608 criterion 1: every tick ends in the idle branch with the dispatc
   assert.ok(run.rows.some((r) => r.tick === 5 && r.step === "dispatch.selection_timing"), "the ticks reached core selection");
   const info = assertOnePageAtTickSix(run);
   assert.equal(info.endStep, "daemon.idle", "the page names the idle branch that ended the newest tick");
+});
+
+test("W1-T18418 a daemon with only another repository's tasks queued pages nothing", async () => {
+  // Ops 6137: the ops daemon had no task of its own left, and paged "2284 dispatchable task(s)", all of them core's.
+  const run = await fleet({ ticks: 12, laneCount: 1, foreign: ["F1", "F2", "F3"] });
+  assert.ok(run.rows.some((r) => r.step === "dispatch.selection_timing"), "the ticks reached selection");
+  assert.deepEqual([run.pages, run.noStartRows, run.started], [[], [], []]);
+});
+
+test("W1-T18418 a stalled daemon's page counts only the tasks of its own repository", async () => {
+  const run = await fleet({ ticks: 12, laneCount: 1, core: ["A1"], foreign: ["F1", "F2", "F3"], filteredUntilTick: Infinity });
+  assert.equal(assertOnePageAtTickSix(run).dispatchable, 1);
+  const fx = scratch();
+  try {
+    const gw = gateway();
+    await escalateNoTaskStarted(INFO, { owner: "o", repo: "remudero-ops", ledgerPath: fx.path, runId: "daemon-run", issues: gw.issues });
+    assert.match(gw.created[0]!.body, /The remudero-ops daemon is live/);
+    assert.match(gw.created[0]!.body, /Read the remudero-ops daemon's rows/);
+  } finally { fx.cleanup(); }
 });
 
 test("W1-T14608 criterion 2: noStartBound is the p90 (nearest rank) of the newest 50 started-task gaps within 7 days", () => {

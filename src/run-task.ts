@@ -225,7 +225,7 @@ import { chmodSync, renameSync } from "node:fs";
 // (W1-T2888), importing them from lib/doctor.js; symbols below have other callers and stay imported here.
 import { loadProposalRecords } from "./lib/plan-proposals.js";
 import { retryPollRead } from "./lib/poll-read-retry.js";
-import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim } from "./lib/recycle-yield.js";
+import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim, runAfterRetro, type AfterRetroWork } from "./lib/recycle-yield.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./lib/poll-interval.js";
 import { decideFreshnessRestart } from "./lib/deploy-judge.js";
 import {
@@ -251,7 +251,7 @@ import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
 import { DEFAULT_GH_CALL_TIMEOUT_MS, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
 import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
-import { createScanner, SyntaxKind } from "typescript/ast";
+import { createScanner, SyntaxKind } from "./lib/typescript-scanner.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/plan-index.ts imports its sibling.
 import { censusSatisfiedTasks } from "../scripts/satisfied-task-census.mjs";
 // Import the root list without census-precheck's async scheduler initialization (CJS probes load this CLI).
@@ -404,6 +404,7 @@ import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
+import { AFTER_CHECK_MERGE_LOG_ARGS, afterCheckPass } from "./lib/after-check.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
 import type { SelectorEdgeLanding, SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.js";
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
@@ -1231,6 +1232,7 @@ import {
   type RunRetroPrepublishPreflightOptions,
   type RetroPrepublishProvenance,
 } from "./lib/retro-preflight.js";
+import { applyRetroDraft, dropRetroDraft, readRetroDraft, retroDraftPatch, saveRetroDraft, type RetroDraft } from "./lib/retro-draft.js";
 import { recordHostedOutcome } from "./lib/retro-suite-reads.js";
 import {
   openRetroPrBlocking,
@@ -2095,8 +2097,19 @@ class UnprovenFreshTreeError extends RmdError {
   constructor(message: string) { super("git", GENERIC_EXIT_CODE, message); }
 }
 
+function prepareFreshTreeToolchain(repoDir: string, worktreePath: string): boolean {
+  if (!prepareWorktreeToolchain(repoDir, worktreePath)) return false;
+  matchTreePackages(repoDir, worktreePath, () => {
+    const config = loadConfig();
+    return { depsRoot: join(config.root, "deps"), log: (step, fields) => appendLedger(ledgerPathFor(config), {
+      run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
+    }) };
+  });
+  return true;
+}
+
 function makeTreeRunnable(repoDir: string, deps: FreshTreeTools, prefix: string, worktree: string): void {
-  if (!(deps.prepareWorktree ?? prepareWorktreeToolchain)(repoDir, worktree)) {
+  if (!(deps.prepareWorktree ?? prepareFreshTreeToolchain)(repoDir, worktree)) {
     throw new Error(`${prefix} worktree at ${worktree} has no runnable canonical node_modules link`);
   }
 }
@@ -3035,7 +3048,7 @@ export function handedOffHeadRiskJudge(
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
 import { DEFAULT_PRUNE_GRACE_MS, ghJson, parseFollowups, parseReport, pruneStaleRuns, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type WorkerResult, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
-import { healedReviewerTreeTools, readTaskInputAnswer, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
+import { healedReviewerTreeTools, readTaskInputAnswer, matchTreePackages, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory,
   runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge,
@@ -10259,6 +10272,7 @@ export async function withInflightRunLock<T>(
  *  since a census refusal is also a failed push. Anything unrecognised stays the generic `run-error`. */
 export function runErrorCause(err: unknown): RunErrorCause {
   if (err instanceof SubscriptionOnlyRefusedError) return "subscription-only-refused";
+  if (isModuleLoadError(err)) return "harness-module-unresolved"; // W1-T9854: the environment's failure, never the task's
   const text = String((err as Error)?.message ?? err);
   if (/^census-precheck:/m.test(text)) return "census-refused-push";
   if (err instanceof PushAuthRefusedError) return "push-auth-refused";
@@ -23344,7 +23358,7 @@ export function readPlanCoherenceInputs(root: string): {
 /** W1-T13946: where an automated retro stopped for a container recycle. The `pre-start:*` phases precede `retro.start`:
  *  each names the work the retro had just finished when it read the PAUSE. */
 type RetroRecycleYieldPhase =
-  | "pre-start:ledger-read" | "pre-start:gather" | "pre-start:followups" | "pre-start:skill-eval"
+  | "pre-start:ledger-read" | "pre-start:gather" | "pre-start:followups" | "pre-start:open-pr"
   | "synthesis" | "prepublish-preflight";
 
 async function retroCommand(
@@ -23393,6 +23407,7 @@ async function retroCommand(
     /** W1-T13946: the attempt this automated retro's trigger recorded, claimed by the lane gate below. */
     retroAttempt?: RetroAttemptClaim;
   } = {},
+  afterRetro: AfterRetroWork = [], // W1-T18445: the lane gate below runs what the retro queues here, once it has ended
 ): Promise<number> {
   const dryRun = rest.includes("--dry-run");
   // W1-T9363: one retro at a time per root, held from the open-PR read through publication, so a
@@ -23407,8 +23422,10 @@ async function retroCommand(
     const recycleYield = opts.automated ? recycleYieldSignal(laneConfig.root, { release: laneDone.signal }) : undefined;
     // Its trigger recorded the attempt right before spawning it; a yield undoes that attempt, so no strike is counted.
     const retroAttempt = opts.automated ? claimRetroAttempt(retroAttemptPath(laneConfig.root)) : undefined;
-    const lane = await serializeRetroDispatch(join(laneConfig.root, "state", "retro.lock"),
-      () => retroCommand(rest, { ...opts, inRetroLane: true, recycleYield, retroAttempt })).finally(() => laneDone.abort());
+    const lane = await serializeRetroDispatch(join(laneConfig.root, "state", "retro.lock"), async () => {
+      const code = await retroCommand(rest, { ...opts, inRetroLane: true, recycleYield, retroAttempt }, afterRetro);
+      return await runAfterRetro(code, afterRetro, recycleYield);
+    }).finally(() => laneDone.abort());
     if (lane.kind === "completed") return lane.value;
     appendLedger(ledgerPathFor(laneConfig), { run_id: `RETRO-${nextLaneEpochMs()}`, task_id: "RETRO", step: "retro.skipped_in_flight",
       lane: "retro", holder_pid: lane.holder.pid, holder_host: lane.holder.host, holder_started_at: lane.holder.startedAt });
@@ -23720,9 +23737,12 @@ async function retroCommand(
   const retroSkillEvalYield = opts.recycleYield;
   const skillEvalInput = skillEvalProductionInput(checkoutRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk,
     { loadConfig: () => config, signal: retroSkillEvalYield });
-  await reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
-    (proposalId, approval, runId) => evaluateStagedSkillDraft(proposalId, approval, skillEvalInput, runId)), say);
-  if (retroYielded("pre-start:skill-eval", runId)) return 1;
+  // W1-T18445: it runs after the retro has ended. Its ledger read alone took 14 minutes on 2026-12-23, and a restart in
+  // that time cost the whole retro before a word was written.
+  afterRetro.push(() => reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
+    (proposalId, approval, runId) => evaluateStagedSkillDraft(proposalId, approval, skillEvalInput, runId)), say));
+  const draftPath = join(config.root, "state", "retro-draft.json");
+  const keptDraft = opts.automated ? readRetroDraft(draftPath, { markerTs: marker?.ts, nowMs: retroReadStartedMs }, log) : undefined;
   // W1-T2601: THE RETIREMENT ARM'S ONE CALL SITE. `retireSettledFollowups` (lib/retro.ts) shipped
   // with W1-T2563, tested, and with ZERO production callers — the producer above was wired and its
   // counterpart was not, so the registry could only ever GROW. MEASURED 2026-09-01: 351 proposals,
@@ -23760,7 +23780,7 @@ async function retroCommand(
   const staleRetroPrs = staleOpenRetroPrs(openRetroRows, retroReadStartedMs, RETRO_OPEN_PR_MAX_AGE_MS);
   if (staleRetroPrs.length > 0) log("retro.open_pr_ignored_stale", { pr_numbers: staleRetroPrs.map((r) => r.number) });
 
-  if (retroYielded("pre-start:skill-eval", runId)) return 1;
+  if (retroYielded("pre-start:open-pr", runId)) return 1;
   // W1-T2383 rank 3: the lane's own dispatch row, BESIDE its existing start row rather than
   // replacing it — `retro.start` carries this lane's own fields and has its own readers.
   log("run.start", laneRunStartFields({ lane: "retro", repo, architect: arch, worker: wrk }));
@@ -23819,8 +23839,31 @@ async function retroCommand(
   const prompt = retroPrompt(report, calibrationTable(gather.byType), runId, true);
   // W1-T13946: the phase a throw lands in while the yield still applies; publication (below the preflight) never yields.
   let yieldPhase: RetroRecycleYieldPhase | undefined = "synthesis";
+  // `ts` is the CONSUMED CURSOR, never `now()` where the cursor is newer: a capped pass hands its
+  // remainder to the next one, and stamping `now()` would jump past runs this pass never read.
+  // The comparison keeps it MONOTONIC so a stale gather can never walk the marker backwards.
+  // `marker?.ts` is undefined in TWO states -- no marker file at all, and a marker carrying no
+  // timestamp -- and for this consumer they genuinely coincide: both mean "no prior cursor to
+  // compare against". Read through an explicit `=== undefined` rather than a negated optional
+  // chain, which test/catch-erasure-ratchet.test.ts counts as a conflator: a truthiness test
+  // would ALSO swallow an empty-string ts as absent and hide a malformed marker.
+  const markerForThisGather = (nowIso: string): RetroDraft["marker"] => {
+    const priorTs = marker?.ts;
+    return {
+      ts: gather.consumedThroughTs && (priorTs === undefined || gather.consumedThroughTs > priorTs) ? gather.consumedThroughTs : nowIso,
+      learnings_count: gather.learningsNow,
+      runs_seen: gather.totalRuns,
+      mast_category_counts: gather.mast.byCategory,
+      guard_zero_streak: guardZeroStreakRecord(gather.guardFireCounts),
+    };
+  };
+  let resumedDraft: RetroDraft | undefined;
   try {
-    const worker = await spawn({
+    if (keptDraft && applyRetroDraft(keptDraft, { path: draftPath, worktreePath, runId }, log)) {
+      resumedDraft = keptDraft;
+      say(`retro resumes the draft ${keptDraft.runId} wrote; only its check runs again`);
+    }
+    const worker = resumedDraft?.worker ?? await spawn({
       cwd: worktreePath,
       permissionMode: "bypassPermissions",
       // W1-T3616: retro edits ONLY MASTER-PLAN.md then `git add` + commits it — Edit, never Write.
@@ -23861,7 +23904,8 @@ async function retroCommand(
       log,
       say,
     });
-    log("retro.synthesized", {
+    // A resumed draft's synthesis, with its spend, is already on the row of the run that wrote it.
+    if (!resumedDraft) log("retro.synthesized", {
       session_id: worker.sessionId,
       cost_usd: worker.costUsd,
       subtype: worker.subtype,
@@ -23869,6 +23913,9 @@ async function retroCommand(
       // shape as a worker call (model here is the Architect tier, `arch`).
       ...workerLedgerFields(worker),
     });
+
+    // Read before the harness adds its own commits: a resumed draft regenerates those on its own base.
+    const draftPatch = opts.automated && !resumedDraft && commitsAhead(worktreePath, "origin/main") > 0 ? retroDraftPatch(worktreePath) : "";
 
     // The same harness-owned regeneration sequence runs after initial synthesis and after the ONE
     // same-session preflight repair. Keeping it in one closure prevents the repair route from
@@ -23937,6 +23984,11 @@ async function retroCommand(
       worktreeRemove(repoDir, worktreePath);
       return 1;
     }
+    if (draftPatch !== "" && !prUrl) {
+      saveRetroDraft(draftPath, { savedAt: systemClock.iso(), runId, priorMarkerTs: marker?.ts ?? null,
+        marker: markerForThisGather(new Date(retroReadStartedMs).toISOString()), runsDeferred: gather.runsDeferred,
+        patch: draftPatch, worker }, log);
+    }
 
     const provenance: RetroPrepublishProvenance = {
       // Retro is deliberately Claude/Codex-only. Keep its historical provenance vocabulary
@@ -23986,16 +24038,20 @@ async function retroCommand(
           maxBudgetUsd: DEFAULT_BUDGET_USD,
           config: repairConfig,
           prompt: repairPrompt,
-          resumeSessionId: worker.sessionId,
-          continuation: workerContinuation(worker, prompt, worktreePath),
+          // A resumed draft's session belongs to a worktree and a container that are gone, so its repair starts fresh.
+          ...(resumedDraft ? {} : { resumeSessionId: worker.sessionId, continuation: workerContinuation(worker, prompt, worktreePath) }),
           ...(opts.recycleYield ? { signal: opts.recycleYield } : {}),
         };
         const repaired = await spawn(repairArgs);
         log("retro.preflight_repair", {
           session_id: repaired.sessionId,
-          resumed_session_id: worker.sessionId,
+          resumed_session_id: resumedDraft ? null : worker.sessionId,
           ...workerLedgerFields(repaired),
         });
+        if (resumedDraft) {
+          if (repaired.isError || repaired.notStarted) throw new Error(`retro preflight repair failed: ${repaired.subtype}`);
+          return;
+        }
         if (!worker.provider || !repaired.provider || repaired.provider !== worker.provider) {
           throw new Error(`retro preflight repair has missing or different provider provenance (expected ${worker.provider ?? "missing"}, got ${repaired.provider ?? "missing"})`);
         }
@@ -24029,6 +24085,8 @@ async function retroCommand(
       ? await opts.prepublishPreflight(preflightOptions)
       : await runRetroPrepublishPreflight(preflightOptions);
     if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return 1; }
+    // A draft that failed its check, or that is about to be published, is never taken up again.
+    dropRetroDraft(draftPath, preflight.ok ? "publishing" : "check-failed", log);
     if (!preflight.ok) {
       // W1-T2803: name what SURVIVES, never a branch that does not. The previous wording claimed the
       // run's diagnostic branch was kept at `worktreePath`, and was false twice over: `gitPushRunBranch`
@@ -24128,28 +24186,10 @@ async function retroCommand(
     // NEVER leave a half-advanced marker". Marker atomicity outranks consuming the window — and the
     // CAP already breaks the ratchet without touching it, because a bounded window means attempt
     // N+1 is never larger than attempt N whether or not the marker moved.
-    // `ts` is the CONSUMED CURSOR, never `now()` where the cursor is newer: a capped pass hands its
-    // remainder to the next one, and stamping `now()` would jump past runs this pass never read.
-    // The comparison keeps it MONOTONIC so a stale gather can never walk the marker backwards.
-    // `marker?.ts` is undefined in TWO states -- no marker file at all, and a marker carrying no
-    // timestamp -- and for this consumer they genuinely coincide: both mean "no prior cursor to
-    // compare against". Read through an explicit `=== undefined` rather than a negated optional
-    // chain, which test/catch-erasure-ratchet.test.ts counts as a conflator: a truthiness test
-    // would ALSO swallow an empty-string ts as absent and hide a malformed marker.
-    const priorTs = marker?.ts;
-    const markerTs =
-      gather.consumedThroughTs && (priorTs === undefined || gather.consumedThroughTs > priorTs)
-        ? gather.consumedThroughTs
-        : new Date().toISOString();
-    const nextMarker = {
-      ts: markerTs,
-      learnings_count: gather.learningsNow,
-      runs_seen: gather.totalRuns,
-      mast_category_counts: gather.mast.byCategory,
-      guard_zero_streak: guardZeroStreakRecord(gather.guardFireCounts),
-    };
+    // W1-T18445: a resumed draft saves the marker ITS gather earned, never the newer window this run read.
+    const nextMarker = resumedDraft?.marker ?? markerForThisGather(new Date().toISOString());
     saveMarker(markerPath, nextMarker);
-    log("retro.marker.advanced", { ...nextMarker, runs_deferred: gather.runsDeferred });
+    log("retro.marker.advanced", { ...nextMarker, runs_deferred: resumedDraft?.runsDeferred ?? gather.runsDeferred });
 
 
     // Gate: ci green → post remudero-review → arm auto-merge.
@@ -24196,6 +24236,8 @@ async function retroCommand(
     // W1-T13946: a worker spawn the yield aborted may throw. That is the yield, not a retro error.
     const yieldedOnThrow = yieldPhase !== undefined && retroYielded(yieldPhase, runId);
     if (!yieldedOnThrow) log("retro.error", retroErrorLedgerFields(e) ?? { error: String((e as Error)?.message ?? e) });
+    // A fresh draft survives one error. A resumed one that errs is dropped, so it can't fail retro after retro.
+    if (!yieldedOnThrow && resumedDraft) dropRetroDraft(draftPath, "resume-failed", log);
     try {
       worktreeRemove(repoDir, worktreePath);
     } catch {
@@ -28188,17 +28230,27 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           },
         })),
         (fields) => log(PLAN_STATE_AGREEMENT_STEP, fields));
+      const afterChecks = afterCheckPass({ stateDir, clock: systemClock, record: log,
+        tasks: async () => {
+          const opsTasks = await readOps();
+          if (opsTasks.outcome === "unavailable") throw new Error(`the ops catalog could not be read: ${opsTasks.reason}`);
+          return [...loadPlan(resolveRepoLayout(repoRoot).planMonolith).tasks, ...(opsTasks.outcome === "ok" ? opsTasks.tasks : [])].filter((t) => t.repo === repo);
+        },
+        credited: () => new Set(Object.keys(loadCreditStore(join(stateDir, "merge-credit.json")))),
+        mergeLog: () => hostWorktreeGitAsync(repoRoot, [...AFTER_CHECK_MERGE_LOG_ARGS], { maxBuffer: 1 << 28 }),
+      });
       const planAndOps = withDue(async () => {
         try {
           await planPass();
           await ops.settled();
           await census.run();
+          await afterChecks.run();
         } finally {
           opsRead = undefined;
         }
       }, () => {
         const planDue = planPass.due!();
-        return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || census.due());
+        return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || afterChecks.due() || census.due());
       });
       return withShardRepairs(stateDir, () => runShardRepairPass(repairs), planAndOps, log);
     }
@@ -44088,7 +44140,7 @@ import { type RunChildMode } from "./lib/policy.js";
 import {
   escalateRunChildContract, type RunChildContractEscalation, type RunChildModeDecision, type RunChildModeEvidence,
 } from "./lib/run-child-mode.js";
-import type { RunChildSpecOptions } from "./lib/run-child-contract.js";
+import { isModuleLoadError, type RunChildSpecOptions } from "./lib/run-child-contract.js";
 import { formatTail } from "./lib/proofExecutor.js";
 import { type BoardReviewItemsIo, type ClassifiedOpenPrView, type EscalationIntake, MAX_RETAINED_REMEDY_LINES, type PlanFilingClassificationEvent, type PlanFilingClassificationSource, RETAINED_REMEDY_HEADER, REVIEW_CTX, type RollupCheck, type StrikeRegime, type TickReadOptions, attachPostedGateIds, buildCreditCandidates, buildEscalationReconcileCandidates, buildEscalationReconcileCandidatesAsync, buildOpenPrViewsAsync, createTickReadProducer, creditIsReconcilable, defaultBoardReviewItems, fetchCiFailures, fetchCiFailuresAsync, mergeLogEvidenceByRoot, openPrViewSteps, openPrsWithPostedIdsSteps, readQuestionsNdjson, remedyGeneratorNamedInLog, syncBoardReviewOpenPrs } from "./lib/tick-read-worker.js";
 export { hashInstallInputs, installHashMarkerPath };
