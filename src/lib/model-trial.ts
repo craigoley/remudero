@@ -95,6 +95,9 @@ export interface ModelTrialArmResult {
   arm: ModelTrialArm;
   modelId: string;
   assigned: number;
+  /** Tasks drawn for this arm whose every build and fix went to another provider: in neither arm. The arms share one provider draw, so a clear
+   *  imbalance here means that the draw was not fair. */
+  elsewhere: number;
   settled: number;
   successes: number;
   pending: number;
@@ -328,6 +331,17 @@ function pairedDifference(counts: Pick<TrialReviewCounts, "bothRight" | "onlyBas
   return { estimate, lower: Math.max(-1, estimate - radius), upper: Math.min(1, estimate + radius) };
 }
 
+/** The arm of a build or fix call that this trial drew and another provider then served, or undefined for any other call. A row
+ *  written before `model_trial_elsewhere` existed names the arm only by the exact model it asked for, which a retro asks for too, so
+ *  it must also be the arm that the task draws. */
+function elsewhereArm(task: string, assignment: Row, trial: ModelTrial): ModelTrialArm | undefined {
+  const away = record(record(assignment.routing).model_trial_elsewhere);
+  if (away.id !== undefined) return away.id === trial.id && away.drawn === true ? ARMS.find((arm) => arm === away.arm) : undefined;
+  const provider = text(record(assignment.selected).provider);
+  return provider === undefined || provider === "claude" || task.startsWith("RETRO-") ? undefined
+    : ARMS.find((arm) => arm === modelTrialArm(trial.id, task) && trial.arms[arm].modelId === text(record(assignment.requested).model));
+}
+
 interface TrialTask {
   arm: ModelTrialArm;
   stage: ModelTrialStage;
@@ -376,6 +390,7 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
   const tasks = new Map<string, TrialTask>();
   const attempts = new Map<string, Row>();
   const pullTask = new Map<string, string>();
+  const elsewhere = new Map<string, ModelTrialArm>();
   for (const row of ordered) {
     const task = experimentTaskIdentity(text(row.task_id));
     const url = text(row.pr_url);
@@ -388,6 +403,8 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
     if (row.step !== "worker.assignment" || !task) continue;
     const assignment = record(row.worker_assignment);
     const drawn = record(record(assignment.routing).model_trial);
+    const away = elsewhereArm(task, assignment, trial);
+    if (away) elsewhere.set(task, away);
     const arm = ARMS.find((name) => name === drawn.arm);
     if (drawn.id !== trial.id || drawn.drawn !== true || !arm || (!tasks.has(task) && stamp(row) >= lastEntry)) continue;
     const stage = drawn.stage === "holdout" ? "holdout" : "safety";
@@ -397,6 +414,10 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
     tasks.set(task, entry);
   }
   for (const row of ordered) {
+    const ownId = experimentTaskIdentity(text(row.task_id)) ?? "";
+    const own = tasks.get(ownId);
+    if (own && row.step === "worker.assignment" && stamp(row) > own.at && (own.mergedAt === undefined || stamp(row) < own.mergedAt)
+      && elsewhereArm(ownId, record(row.worker_assignment), trial)) own.refixed = true;
     const entry = tasks.get(pullTask.get(text(row.pr_url) ?? "") ?? text(row.task_id) ?? "");
     if (!entry) continue;
     if ((row.step === "fix.dispatch" || row.step === "fix.retrigger") && row.kind !== "proof_amendment" && stamp(row) > entry.at
@@ -422,6 +443,7 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
     });
     return [arm, {
       arm, modelId: trial.arms[arm].modelId, assigned: own.length, settled: settled.length,
+      elsewhere: [...elsewhere].filter(([task, drawnArm]) => drawnArm === arm && !tasks.has(task)).length,
       successes: settled.filter(succeeded).length,
       pending: own.length - settled.length,
       refusals: receipts.filter((row) => Object.hasOwn(row, "safeguard_refusal_category")).length,
@@ -517,7 +539,7 @@ export interface ModelTrialPublication {
   comparisons: Array<{
     role: "worker" | "reviewer-detection" | "reviewer-false-fail";
     kind: "concurrent-ab" | "judge-replay" | "paired-build";
-    arms: Record<ModelTrialArm, Omit<ModelTrialArmResult, "arm" | "servedUnknown"> & { effort: string | null; costBasis: "notional" }>;
+    arms: Record<ModelTrialArm, Omit<ModelTrialArmResult, "arm" | "servedUnknown" | "elsewhere"> & { effort: string | null; costBasis: "notional" }>;
     /** Heads both models reviewed: which of them were right. */
     paired: Pick<TrialReviewCounts, "bothRight" | "onlyBaseline" | "onlyCandidate" | "neither"> | null;
     decision: { difference: number; lower: number; upper: number; noWorse: boolean } | null;
@@ -575,7 +597,7 @@ export function modelTrialPublication(rows: readonly Row[], trial: ModelTrial, a
     comparisons: [{
       role: "worker", kind: "concurrent-ab", paired: null,
       arms: Object.fromEntries(ARMS.map((arm) => {
-        const { arm: _arm, servedUnknown: _unknown, ...counts } = result.arms[arm];
+        const { arm: _arm, servedUnknown: _unknown, elsewhere: _elsewhere, ...counts } = result.arms[arm];
         return [arm, { ...counts, effort: trial.arms[arm].effort ?? null, costBasis: "notional" }];
       })) as ModelTrialPublication["comparisons"][number]["arms"],
       decision: publishedDecision(result.difference, nonInferiorityMargin),
