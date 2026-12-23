@@ -426,7 +426,7 @@ export function hardenedGitArgs(args: readonly string[]): string[] {
   return sub !== undefined && DIFF_SUBCOMMANDS.has(sub) ? [sub, "--no-ext-diff", "--no-textconv", ...rest] : [...args];
 }
 
-/** What a host git call may print when its caller names no limit. Node's own default is 1 MiB, which plan/tasks.yaml and
+/** BACKSTOP: what a host git call may print when its caller names no limit. Node's own default is 1 MiB, which plan/tasks.yaml and
  *  the remote's ref list both outgrew: each read then failed for good, although git had answered. */
 export const HOST_GIT_MAX_BUFFER = 1 << 26;
 
