@@ -19,6 +19,12 @@ import { CLAUDE_BIN_ENV_OVERRIDE, spawnWorker, type SpawnWorkerArgs } from "#src
 import { withGhShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { HOLD_OWNER as OWNER, HOLD_PR as PR, HOLD_PR_URL as PR_URL, HOLD_REPO as REPO, holdInstance, liveReviewHold } from "#test/helpers/review-head-hold-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+// @ts-expect-error The JavaScript census is outside the TypeScript project.
+const { censusExpiringFixtures } = await import("#scripts/expiring-fixture-census.mjs") as {
+  censusExpiringFixtures: (options: {
+    files: string[]; readFile: (file: string) => string; now: number; thresholdDays: number;
+  }) => { reported: unknown[]; alreadyExpired: unknown[] };
+};
 
 type Row = Record<string, unknown>;
 
@@ -378,11 +384,23 @@ test("W1-T17021 criterion 3: a red check, a plan-only PR, a shadow and a recorde
 });
 
 test("W1-T18048: test/review/a-head-the-arm-would-refresh-is-refreshed-before-its-review.test.ts stays defused across 2026-12-29T20:41:00.000Z", async (t) => {
-  const age = Date.now() - Date.parse(String(pullRow({}).updated_at));
-  assert.ok(age < DEFAULT_SWEEP_POLICY.staleDays * 86_400_000, "the fixture's PR is recent at the clock the suite runs under");
-  const run = await review(t);
-  assert.equal(run.updates.length, 1, "so its behind head is still refreshed before a review");
-  assert.equal(run.reviews, 0);
+  const crossing = Date.parse("2026-12-29T20:41:00.000Z");
+  const file = "test/review/a-head-the-arm-would-refresh-is-refreshed-before-its-review.test.ts";
+  // @source-text-subject: the census judges date expressions in this fixture's actual source.
+  const source = readFileSync(join(REPO_ROOT, file), "utf8");
+  for (const now of [crossing - 1, crossing + 1, crossing + 400 * 86_400_000]) {
+    await t.test(new Date(now).toISOString(), async (st) => {
+      st.mock.timers.enable({ apis: ["Date"], now });
+      const census = censusExpiringFixtures({ files: [file], readFile: () => source, now, thresholdDays: DEFAULT_SWEEP_POLICY.staleDays });
+      assert.deepEqual(census.reported, [], "the fixture has no upcoming clock crossing");
+      assert.deepEqual(census.alreadyExpired, [], "the fixture has no expired clock crossing");
+      const age = now - Date.parse(String(pullRow({}).updated_at));
+      assert.ok(age >= 0 && age < DEFAULT_SWEEP_POLICY.staleDays * 86_400_000, "the fixture's PR is recent at this clock");
+      const run = await review(st);
+      assert.equal(run.updates.length, 1, "so its behind head is still refreshed before a review");
+      assert.equal(run.reviews, 0);
+    });
+  }
 });
 
 test("W1-T17021 criterion 3: a head another review or writer holds is settled by today's steps", async (t) => {
