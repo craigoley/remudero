@@ -981,6 +981,27 @@ const SEED_ROWS: readonly SeedRow[] = [
     writer: ["runReview"],
     outcomes: ["agreed", "flip"],
   },
+  {
+    // W1-T18047: whether the failure a merged record names became rarer.
+    step: "after_check.verdict",
+    meaning:
+      "The one verdict on a merged record's `after_check`, written when the second window is complete, about 7.5 days after the " +
+      "merge. `checked_task` and `checked_step` say what was measured; `before` and `after` are that step's rows in the 7 days " +
+      "before the merge and in 7 days from 12 hours after it. `compared` steps had a similar size, and `fell_as_far` of them " +
+      "fell at least as much. `shared_with` names other merged records aimed at the same step, and then none is credited alone. " +
+      "`why` says what evidence was missing. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["fell", "did_not_fall", "not_measured"],
+  },
+  {
+    step: "after_check.scorecard",
+    meaning:
+      "The plan garden's daily count of records merged in the last `window_days` days: how many `named` a step to reduce, how " +
+      "many did not, how many verdicts are `waiting` for their window, and each verdict. `error` stands in for the counts " +
+      "when the day's pass failed. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["counted", "error"],
+  },
 ];
 
 /** THE REGISTRY — every step this task has decoded so far, `family` derived from `step` (never

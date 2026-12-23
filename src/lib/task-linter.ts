@@ -25,6 +25,7 @@ import {
   isCompanionPath,
   type CompanionPathClass,
 } from "./companion-paths.js";
+import { LEDGER_STEPS } from "./ledger-steps.js";
 import { deriveTaskClass } from "./task-class.js";
 // Re-exported so every pre-existing importer of task-linter.ts is byte-identical (W1-T2547).
 export { COMPANION_PATH_CLASSES, GENERATED_LEDGER_CLASSES, isCompanionPath, type CompanionPathClass };
@@ -111,6 +112,7 @@ export type LintCheck =
   | "invariant-unguarded"
   | "guards-only"
   | "needs-input"
+  | "after-check-missing"
   | "production-caller"
   | "verb-registry-files";
 export type LintSeverity = "block" | "warn";
@@ -2409,6 +2411,15 @@ export interface BlockedDispositionContext {
  *  RETIREMENT_REASONS} IS TREATED AS ABSENT — "present" means present AND legal, so a bogus string
  *  cannot slip past, and nothing here writes or infers one. Why: W1-T2487, W1-T2474. */
 /** W1-T12715: a needs_input block holds a queued task until its question is answered, so it must ask something. */
+/** W1-T18047: a title that names a known ledger step says which failure the task should reduce, so the record can say it too. */
+function afterCheckMissingViolations(task: Task): LintViolation[] {
+  if (task.after_check !== undefined || task.retirement !== undefined) return [];
+  const words = new Set<string>(task.title.match(/[A-Za-z0-9_:-]+(?:\.[A-Za-z0-9_:-]+)+/g));
+  const named = LEDGER_STEPS.find(({ step }) => words.has(step));
+  return named === undefined ? [] : [{ check: "after-check-missing", severity: "warn",
+    message: `task ${task.id}'s title names the ledger step ${named.step}; add after_check: {step: ${named.step}} if this work should make that row rarer` }];
+}
+
 function needsInputViolations(task: Task): LintViolation[] {
   if (task.needs_input === undefined) return [];
   const out: LintViolation[] = [];
@@ -4303,6 +4314,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...blockedDispositionViolations(task, opts));
   violations.push(...statusDoneWithoutRetirementViolations(task, opts));
   violations.push(...needsInputViolations(task));
+  violations.push(...afterCheckMissingViolations(task));
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));
   violations.push(...guardsOnlyViolations(task));

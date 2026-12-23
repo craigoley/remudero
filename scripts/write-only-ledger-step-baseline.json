@@ -1378,6 +1378,8 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "after_check.scorecard": "W1-T18047: the daily count of measured fixes. Operators read it through a log request to judge the task's falsifier; the pass itself runs off its state file.",
+    "after_check.verdict": "W1-T18047: whether the failure a merged record names became rarer. The task is measures-only, so nothing decides on the row; acting on it is a later task.",
     "auto_triage.main_fetch_failed": "W1-T17580: names the feedback root whose main could not be fetched before a would-be fire, and why, for the operator; the pass keeps that root's previous view and nothing decides on this row.",
     "automerge.mode_undeclared": "W1-T18118: tells the operator that an arm ran as live because no instance registry declares its repository; the arm already took that answer in the same call, so nothing reads this row.",
     "cash.reservation.trued_up": "W1-T14519: an audit row preserving each held reservation's original and settled amount after its invoice is reconciled; no production decision reads this receipt.",
