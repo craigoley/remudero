@@ -915,7 +915,7 @@ async function runAttempt(
     batches.leftToCi = [...batches.leftToCi, ...enumeration.suites.filter((suite) => !picked.includes(suite))].sort();
   } catch (error) {
     // A PAUSE ended the wait for the slot. The caller reads the same signal and answers with a yield.
-    if (!signal?.aborted || error !== signal.reason) throw error;
+    if (signal?.aborted !== true || error !== signal.reason) throw error;
     return { ok: false, suiteCount: enumeration.suites.length, elapsedMs: Math.max(0, now() - startedAt), selection };
   } finally {
     // Pass, fail, timeout and spawn error all leave through here.
