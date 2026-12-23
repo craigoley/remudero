@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { secretScanArgs } from "./worktree-git.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
   closeSync,
@@ -384,13 +385,17 @@ const syncPreflightOf = (root: string, opts: LandFeedbackOpts): PlanPrPreflightF
 const GIT_OUTPUT_BYTES = 1 << 26;
 
 function defaultGit(root: string): GitExec {
-  return (args, opts) =>
-    execFileSync("git", ["-C", root, ...args], {
+  return (args, opts) => {
+    const run = (argv: string[]) => execFileSync("git", ["-C", root, ...argv], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: GIT_OUTPUT_BYTES,
       env: opts?.env ?? process.env,
     });
+    const scan = secretScanArgs(args);
+    if (scan) run(scan);
+    return run(args);
+  };
 }
 
 function defaultGh(): GhExec {
@@ -401,8 +406,13 @@ const execFileAsync = promisify(execFile);
 
 /** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here. */
 function defaultGitAsync(root: string): GitExecAsync {
-  return async (args, opts) =>
-    (await execFileAsync("git", ["-C", root, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+  return async (args, opts) => {
+    const run = async (argv: string[]) =>
+      (await execFileAsync("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+    const scan = secretScanArgs(args);
+    if (scan) await run(scan);
+    return run(args);
+  };
 }
 
 /** {@link defaultGh} through the paced, timeout-bound async transport (W1-T5672). */

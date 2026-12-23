@@ -698,9 +698,14 @@ export interface WorkerBoundaryCheckpoint {
 
 export const keptRunHeadRef = (branch: string): string => `refs/rmd-kept/${branch}`;
 
-export function unpushedRunHeadKeptRow(taskId: string, branch: string, headSha: string, stage: string): Record<string, unknown> {
-  return { task_id: taskId, source_branch: branch, head_sha: headSha, failed_stage: stage, failed_cause: "push-auth-refused",
-    resume_at: "push", resume_phase: "preopen", pushed: false, kept_ref: keptRunHeadRef(branch) };
+/** W1-T18479: why an unpushed head was kept, and whether its build had reached the pre-open gate. */
+export interface UnpushedHeadCause { cause: "push-auth-refused" | "secret-refused"; built: boolean }
+
+export function unpushedRunHeadKeptRow(
+  taskId: string, branch: string, headSha: string, stage: string, { cause, built }: UnpushedHeadCause = { cause: "push-auth-refused", built: true },
+): Record<string, unknown> {
+  return { task_id: taskId, source_branch: branch, head_sha: headSha, failed_stage: stage, failed_cause: cause,
+    ...(built ? { resume_at: "push", resume_phase: "preopen" } : { resume_at: "implement" }), pushed: false, kept_ref: keptRunHeadRef(branch) };
 }
 
 const checkpointPhase = (row: Record<string, unknown>): { resumePhase?: "preopen" } =>
