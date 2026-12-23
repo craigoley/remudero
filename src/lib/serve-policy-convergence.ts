@@ -48,7 +48,7 @@ import {
 } from "./deployer.js";
 import { InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile, runtimeInstanceRegistryText,
   runtimeInstanceRegistryInstanceName, trustedInstanceRegistryLaunchPacket } from "./instance-registry-selection.js";
-import { ghIssueGateway, tryEscalate, type Escalation, type IssueGateway } from "./escalate.js";
+import { escalationTaskId, ghIssueGateway, NEEDS_HUMAN_LABEL, tryEscalate, type Escalation, type IssueGateway } from "./escalate.js";
 import { isPaused } from "./fleet-control.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { loadHostMemoryBudgetPolicy, type HostMemoryBudgetPolicy } from "./host-memory-shadow.js";
@@ -61,6 +61,8 @@ export const SERVE_POLICY_FAILED_FILE = "SERVE_POLICY_FAILED";
 export const SERVE_INSTANCE_MOUNT_SETTLE_MS = 5 * 60_000;
 /** W1-T14591: state/<this>.json holds { name: firstSeenAtMs } for each planned instance serve does not mount. */
 export const SERVE_UNMOUNTED_INSTANCES_FILE = "SERVE_UNMOUNTED_INSTANCES";
+/** The task id of the page a failed serve replace opens; the page is found again by it. */
+const SERVE_POLICY_TASK_ID = "SERVE-POLICY";
 /** W1-T14591: instances-view.ts's SERVE_MOUNT_ACTION, pinned equal by test; importing it would grow the largest module cycle. */
 const SERVE_MOUNT_ACTION = "deploy/serve-container.sh --replace";
 
@@ -312,7 +314,7 @@ export function servePolicyEscalation(drift: ResourcePolicyDrift[], error: strin
   unmountedInstances: string[] = []): Escalation {
   return {
     class: "BLOCKED",
-    taskId: "SERVE-POLICY",
+    taskId: SERVE_POLICY_TASK_ID,
     summary: "remudero-serve could not be replaced onto its resource policy, mounts or daemon image",
     detail: [
       `The watchdog tick found remudero-serve drift and its automatic`,
@@ -358,6 +360,8 @@ function readServeImage(deps: Parameters<typeof runServePolicyCycle>[0]): ServeI
 export function runServePolicyCycle(
   deps: DeployDeps & {
     escalate?: (e: Escalation) => void;
+    /** W1-T17725: close every open SERVE-POLICY page and return their URLs. Throws when they cannot be read or closed. */
+    closeServePolicyPages?: (comment: string) => string[];
     serveMountPlanDrift?: () => MountPlanDrift[] | undefined;
     /** W1-T14591: the planned instances serve does not mount, settled unless `raw`; undefined is unknown. */
     serveUnmountedInstances?: (nowMs: number, raw?: boolean) => string[] | undefined;
@@ -394,7 +398,34 @@ export function runServePolicyCycle(
     ...(counted ? { unmountedInstances: counted, action: SERVE_MOUNT_ACTION } : {}) };
   const outcome = (replaced: boolean, reason: string): ServePolicyOutcome =>
     ({ replaced, reason, drift, mountDrift, imageDrift, ...(counted ? { unmountedInstances: counted } : {}) });
-  if (driftDetails(drift, mountDrift, imageDrift, counted).length === 0) return outcome(false, decision.reason);
+  /** W1-T17725: the recorded failure is the mark of a page that may be open, so a serve that never failed asks GitHub
+   *  nothing. The record is kept until the pages are closed: a failed close is tried again on the next pass. */
+  const settleFailure = (evidence: string): void => {
+    if (deps.closeServePolicyPages && deps.servePolicyLastFailedAtMs?.() !== undefined) {
+      try {
+        for (const url of deps.closeServePolicyPages(`${evidence}. Closing automatically; a new failure opens its own page.`)) {
+          deps.log("escalation.auto_resolved", { task_id: SERVE_POLICY_TASK_ID, issue_url: url, evidence });
+        }
+      } catch (err) {
+        deps.log("escalation.auto_resolve_observation_failed", { task_id: SERVE_POLICY_TASK_ID, issue_url: null,
+          reason: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+    }
+    deps.clearServePolicyFailure?.();
+  };
+  if (driftDetails(drift, mountDrift, imageDrift, counted).length === 0) {
+    // Every reading this host takes must be known, since an unreadable one also shows no drift, and a stopped or
+    // paused instance is left as it is.
+    const known = drift !== undefined && !(imageDrift && "kind" in imageDrift)
+      && (deps.serveMountPlanDrift === undefined || mountDrift !== undefined)
+      && (deps.serveUnmountedInstances === undefined || unmountedInstances !== undefined)
+      && deps.stopPresent?.() === false && deps.pausePresent?.() === false;
+    if (known && opts.dryRun !== true && deps.servePolicyLastFailedAtMs?.() !== undefined) {
+      settleFailure(`${SERVE_POLICY_CONTAINER} matches its resource policy, mount plan and image`);
+    }
+    return outcome(false, decision.reason);
+  }
   if (!decision.replace) {
     deps.log("deploy.serve_policy_held", { reason: decision.reason, ...rows });
     return outcome(false, decision.reason);
@@ -431,7 +462,7 @@ export function runServePolicyCycle(
     error = err instanceof Error ? err.message : String(err);
   }
   if (error === undefined) {
-    deps.clearServePolicyFailure?.();
+    settleFailure(`${SERVE_POLICY_CONTAINER} was replaced, is healthy, and no known drift is left`);
     deps.log("deploy.serve_policy_replaced", rows);
     return outcome(true, decision.reason);
   }
@@ -478,6 +509,13 @@ export function realServePolicyDeps(
   const unmountedPath = join(o.stateRoot, "state", `${SERVE_UNMOUNTED_INSTANCES_FILE}.json`);
   const launcher = join(o.installPath, "deploy", "serve-container.sh");
   const git = (args: readonly string[]): string => exec("git", ["-C", o.installPath, ...args]);
+  const originSlug = (): string | undefined => {
+    try {
+      return githubSlugOf(git(["remote", "get-url", "origin"]).trim());
+    } catch {
+      return undefined; // no origin — the failure row and back-off file still record it
+    }
+  };
   return {
     servePolicyDrift: () => readResourcePolicyDrift(exec, o.installPath, "serve", SERVE_POLICY_CONTAINER, o.stateRoot),
     // serve-container.sh plans its binds for the state root `replaceServe` hands it as RMD_STATE_DIR
@@ -613,14 +651,18 @@ export function realServePolicyDeps(
         /* already gone — nothing recorded to retract */
       }
     },
+    closeServePolicyPages: (comment) => {
+      const slug = originSlug();
+      if (!slug) throw new Error("no origin remote names the repository whose pages to close");
+      const [owner, repo] = slug.split("/");
+      const issues = issuesFor(owner!, repo!);
+      if (!issues.listOpen || !issues.closeWithComment) throw new Error("issue gateway cannot list or close issues");
+      const pages = issues.listOpen(NEEDS_HUMAN_LABEL).filter((issue) => escalationTaskId(issue.body) === SERVE_POLICY_TASK_ID);
+      for (const page of pages) issues.closeWithComment(page.url, comment);
+      return pages.map((page) => page.url);
+    },
     escalate: (e) => {
-      const slug = (() => {
-        try {
-          return githubSlugOf(git(["remote", "get-url", "origin"]).trim());
-        } catch {
-          return undefined; // no origin — the failure row and back-off file still record it
-        }
-      })();
+      const slug = originSlug();
       if (!slug) return;
       const [owner, repo] = slug.split("/");
       void tryEscalate(e, { issues: issuesFor(owner!, repo!), ledgerPath, runId: "DEPLOY-SERVE-POLICY" });

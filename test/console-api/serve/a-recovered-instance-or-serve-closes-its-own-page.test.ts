@@ -1,0 +1,263 @@
+/**
+ * W1-T17725: a page about a fault stays open after the fault is gone, so a person closes it by hand. On 2026-12-21 several
+ * of the 94 open ops issues were such pages: an instance that sweeps again, a serve that matches its policy again, and on
+ * 2026-12-23 ops 6184, a read model whose last six consistency runs agreed. Each now closes its own page.
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { fixedClock } from "#src/lib/clock.js";
+import type { ResourcePolicyDrift } from "#src/lib/deployer.js";
+import type { IssueGateway, OpenIssue } from "#src/lib/escalate.js";
+import type { LivenessInstance, LivenessRow } from "#src/lib/fleet-liveness.js";
+import { checkInstanceLiveness, createLivenessPages } from "#src/lib/instance-gateway.js";
+import {
+  decideAction, ISSUE_REVALIDATION_VERDICT_STEP, readModelVerdictFromRows, runIssueRevalidationGarden,
+  type RevalidationIssue, type RevalidationVerdict,
+} from "#src/lib/issue-revalidation-garden.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { realServePolicyDeps, runServePolicyCycle } from "#src/lib/serve-policy-convergence.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+
+process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero-console";
+
+const MIN = 60_000;
+const NOW = Date.parse("2026-12-23T05:20:00.000Z");
+const CONSOLE: LivenessInstance = { name: "console", repo: "craigoley/remudero-console", stateDir: "/unused" };
+const iso = (ms: number) => fixedClock(ms).iso();
+const sweep = (ms: number): LivenessRow => ({ ts: iso(ms), step: "sweep.summary", run_id: `DAEMON-${ms}` });
+const pageUrl = (n: number) => `https://github.com/craigoley/remudero-console/issues/${n}`;
+const page = (n: number, taskId: string) => ({
+  number: n, html_url: pageUrl(n), state: "open", title: `[BLOCKED] ${taskId}: a page`,
+  body: `a page\n\n## Machine fields\n**Class:** BLOCKED\n**Task:** ${taskId}\n**Code-Repository:** craigoley/remudero-console\n`,
+});
+
+function tempDir(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t17725-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** One gateway life over a GitHub holding `open`. Each `check` judges `rows` at `nowMs` and waits for its closes. */
+function gateway(t: TestContext, open: ReturnType<typeof page>[]) {
+  const ledgerPath = join(tempDir(t), "ledger.ndjson");
+  writeFileSync(ledgerPath, "");
+  const calls: string[][] = [];
+  const fail: { list?: string; close?: string } = {};
+  const gh = (args: string[]): string => {
+    calls.push(args);
+    if (args[0] === "api") {
+      if (fail.list) throw new Error(fail.list);
+      return JSON.stringify(open);
+    }
+    if (args[1] === "close") {
+      if (fail.close) throw new Error(fail.close);
+      open.splice(open.findIndex((i) => i.html_url === args[2]), 1);
+      return "";
+    }
+    if (args[0] === "issue" && args[1] === "create") {
+      open.push(page(9001, "FLEET-console"));
+      return `${pageUrl(9001)}\n`;
+    }
+    return "";
+  };
+  let state = { down: new Set<string>(), pages: createLivenessPages() };
+  return {
+    calls, fail,
+    restart: () => void (state = { down: new Set<string>(), pages: createLivenessPages() }),
+    check: (rows: LivenessRow[] | Error, nowMs = NOW) => withLiveWritesAllowed(async () => {
+      const [judged] = checkInstanceLiveness([CONSOLE], { ledgerPath, gh, clock: fixedClock(nowMs), ...state,
+        readLastRows: () => { if (rows instanceof Error) throw rows; return rows; } });
+      await Promise.all(state.pages.closing.values());
+      return judged?.state;
+    }),
+    closes: () => calls.filter((a) => a[0] === "issue" && a[1] === "close"),
+    rows: (step: string) => readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>).filter((r) => r.step === step),
+  };
+}
+
+test("W1-T17725 an instance that sweeps again closes its page", async (t) => {
+  // The page was opened by an earlier gateway: this one starts with no memory of the outage.
+  const g = gateway(t, [page(6434, "FLEET-console"), page(7, "FLEET-site"), page(8, "SERVE-POLICY")]);
+  assert.equal(await g.check([sweep(NOW - 2 * MIN)]), "up");
+  assert.equal(g.closes().length, 1, "only this instance's page");
+  assert.equal(g.closes()[0]![2], pageUrl(6434));
+  assert.match(g.closes()[0]!.join(" "), new RegExp(`last sweep ${iso(NOW - 2 * MIN)}`));
+  assert.deepEqual(g.rows("escalation.auto_resolved").map((r) => [r.task_id, r.issue_url]), [["FLEET-console", pageUrl(6434)]]);
+
+  // A healthy instance asks GitHub nothing more.
+  const asked = g.calls.length;
+  await g.check([sweep(NOW - MIN)]);
+  assert.equal(g.calls.length, asked);
+
+  // A new outage in the same gateway opens a page, and the next sweep closes that one too.
+  assert.equal(await g.check([sweep(NOW - 40 * MIN)]), "down");
+  assert.equal(g.closes().length, 1, "a page is not closed while the instance is down");
+  assert.equal(await g.check([sweep(NOW + MIN)], NOW + 2 * MIN), "up");
+  assert.deepEqual(g.closes().map((a) => a[2]), [pageUrl(6434), pageUrl(9001)]);
+});
+
+const DRIFT: ResourcePolicyDrift[] = [{ field: "Memory", expected: 2, actual: 1 }];
+type ServeSeams = Parameters<typeof runServePolicyCycle>[0];
+
+/** The serve pass of a host whose last replace failed two hours ago, with its page open. */
+function servePass(over: Partial<ServeSeams> = {}, drifts: (ResourcePolicyDrift[] | undefined)[] = [[]]) {
+  const rows: Record<string, unknown>[] = [];
+  const h = { failedAt: NOW - 120 * MIN as number | undefined, open: ["https://github.com/o/r/issues/4494"], comments: [] as string[], rows, run: (dryRun = false) =>
+    runServePolicyCycle(deps, { imageDriftOnly: true, dryRun }) };
+  let read = 0;
+  const deps = {
+    log: (step: string, data?: Record<string, unknown>) => rows.push({ step, ...data }),
+    now: () => NOW, stopPresent: () => false, pausePresent: () => false, serveHandoffInProgress: () => false, serveHealthy: () => true,
+    servePolicyLastFailedAtMs: () => h.failedAt,
+    servePolicyDrift: () => drifts[Math.min(read++, drifts.length - 1)],
+    replaceServe: () => undefined,
+    clearServePolicyFailure: () => void (h.failedAt = undefined),
+    closeServePolicyPages: (comment: string) => { h.comments.push(comment); return h.open.splice(0); },
+    ...over,
+  } as unknown as ServeSeams;
+  return h;
+}
+const settled = (rows: Record<string, unknown>[]) => rows.filter((r) => r.step === "escalation.auto_resolved").map((r) => [r.task_id, r.issue_url]);
+
+test("W1-T17725 a converged serve closes its page", (t) => {
+  // No drift is left, whoever repaired it.
+  const matched = servePass();
+  assert.equal(matched.run().replaced, false);
+  assert.match(matched.comments[0]!, /remudero-serve matches its resource policy, mount plan and image/);
+  assert.deepEqual(settled(matched.rows), [["SERVE-POLICY", "https://github.com/o/r/issues/4494"]]);
+  matched.run();
+  assert.equal(matched.comments.length, 1, "with no failure on record GitHub is asked nothing");
+
+  // A replace that succeeds after the failed one.
+  const replaced = servePass({}, [DRIFT, []]);
+  assert.equal(replaced.run().replaced, true);
+  assert.match(replaced.comments[0]!, /was replaced, is healthy/);
+  assert.equal(replaced.failedAt, undefined);
+  assert.equal(settled(replaced.rows).length, 1);
+
+  // A dry run writes nothing.
+  const dry = servePass();
+  dry.run(true);
+  assert.deepEqual([dry.comments, dry.rows], [[], []]);
+
+  // The shipped seam finds the page by its task id in the checkout's own repository.
+  const root = tempDir(t);
+  mkdirSync(join(root, ".remudero"));
+  mkdirSync(join(root, "state"));
+  writeFileSync(join(root, ".remudero", "daemon-instances.yaml"),
+    `instances:\n  core:\n    repo: remudero\n    primary: true\n    container_name: remudero-daemon\n    state_dir: ${root}\n`);
+  const closed: string[] = [];
+  const open: OpenIssue[] = [{ number: 1, url: "u1", title: "t", body: "**Task:** SERVE-POLICY\n" }, { number: 2, url: "u2", title: "t", body: "**Task:** FLEET-site\n" }];
+  const asked: string[] = [];
+  const seams = (issues: Partial<IssueGateway>, origin = "https://github.com/craigoley/remudero.git\n") => realServePolicyDeps({ installPath: root, stateRoot: root },
+    () => origin, (owner, repo) => { asked.push(`${owner}/${repo}`); return { create: () => "", ...issues }; });
+  const shipped = seams({ listOpen: () => open, closeWithComment: (url, comment) => void closed.push(`${url} ${comment}`) });
+  assert.deepEqual(shipped.closeServePolicyPages!("done"), ["u1"]);
+  assert.deepEqual([closed, asked], [["u1 done"], ["craigoley/remudero"]]);
+  assert.throws(() => seams({}).closeServePolicyPages!("done"), /cannot list or close/);
+  assert.throws(() => seams({}, "/srv/mirror.git\n").closeServePolicyPages!("done"), /no origin remote/);
+});
+
+test("W1-T17725 a read model that agrees again closes its page", async () => {
+  const runs = (outcomes: string[]) => outcomes.map((outcome, i) => ({ step: "read_model.consistency", task_id: "READ-MODEL-WORDISLES", ts: iso(NOW - (10 - i) * MIN), outcome }));
+  const issue = (n: number, taskId: string): RevalidationIssue => ({ number: n, url: pageUrl(n), title: `[MANUAL] ${taskId}: a page`,
+    body: `**Class:** MANUAL\n**Task:** ${taskId}\n`, labels: ["needs-human"], createdAt: iso(NOW - 100 * 60 * MIN), updatedAt: iso(NOW - 100 * 60 * MIN) });
+  const pass = async (verdict: RevalidationVerdict) => {
+    const closes: string[] = [];
+    const guards: unknown[] = [];
+    await runIssueRevalidationGarden({
+      policy: () => ({ mode: "act", maxClosesPerPass: 5 }),
+      listOpenIssues: async () => [issue(6184, "READ-MODEL-WORDISLES"), issue(5, "some-other-task")],
+      listComments: async () => [], referentVerdicts: async () => new Map(), hasReferent: () => false,
+      livenessVerdict: () => ({ verdict: "unknown", reason: "n/a" }), readModelVerdict: () => verdict,
+      evidence: () => ({ facts: [] }), judge: async () => ({ verdict: "resolved", reason: "a model thinks so", citation: "PR #5 merged" }),
+      priorVerdicts: () => new Map(), close: async (url) => void closes.push(url), comment: async () => {}, fileConversion: async () => "fb",
+      log: (step, extra = {}) => void (step === ISSUE_REVALIDATION_VERDICT_STEP && guards.push([extra.issue_number, extra.action, extra.guard])),
+      clock: fixedClock(NOW),
+    });
+    return { closes, guards };
+  };
+  const agreed = await pass(readModelVerdictFromRows("READ-MODEL-WORDISLES", runs(Array(6).fill("agree"))));
+  assert.deepEqual(agreed.closes, [pageUrl(6184)]);
+  assert.ok(agreed.guards.some((g) => JSON.stringify(g) === JSON.stringify([5, "refresh", "operator-owned-class"])),
+    `another MANUAL page still waits for a person: ${JSON.stringify(agreed.guards)}`);
+
+  // One run that disagreed, or too few runs, closes nothing.
+  assert.deepEqual((await pass(readModelVerdictFromRows("READ-MODEL-WORDISLES", runs(["agree", "agree", "diverged", "agree", "agree", "agree"])))).closes, []);
+  assert.deepEqual((await pass(readModelVerdictFromRows("READ-MODEL-WORDISLES", runs(["agree"])))).closes, []);
+  // A person's newer comment and a question for a person still win.
+  const resolved = { verdict: "resolved", reason: "r", citation: "6/6 runs clean" } as const;
+  const input = { verdict: resolved, escalationClass: "MANUAL", operatorSpokeLast: false, readModelResolved: true, prior: undefined, nowMs: NOW };
+  assert.deepEqual(decideAction(input), { action: "close" });
+  assert.deepEqual(decideAction({ ...input, operatorSpokeLast: true }), { action: "keep", guard: "newer-operator-comment" });
+  assert.deepEqual(decideAction({ ...input, escalationClass: "GRILL" }), { action: "refresh", guard: "operator-owned-class" });
+});
+
+test("W1-T17725 a failed close is retried and a closed page is left alone", async (t) => {
+  const g = gateway(t, [page(6434, "FLEET-console")]);
+  g.fail.close = "HTTP 502";
+  await g.check([sweep(NOW - MIN)]);
+  await g.check([sweep(NOW - MIN)]);
+  assert.equal(g.closes().length, 2, "tried again on the next check");
+  assert.deepEqual(g.rows("escalation.auto_resolve_observation_failed").map((r) => [r.task_id, r.issue_url, r.reason]),
+    [["FLEET-console", pageUrl(6434), "HTTP 502"]], "one row while the reason stays the same");
+  assert.deepEqual(g.rows("escalation.auto_resolved"), []);
+  g.fail.close = undefined;
+  await g.check([sweep(NOW - MIN)]);
+  assert.equal(g.rows("escalation.auto_resolved").length, 1);
+  g.restart();
+  await g.check([sweep(NOW - MIN)]);
+  assert.equal(g.closes().length, 3, "a page already closed gets no second comment");
+
+  let broken = true;
+  const serve = servePass({ closeServePolicyPages: () => { if (broken) throw new Error("HTTP 502"); return ["u1"]; } });
+  serve.run();
+  assert.deepEqual(serve.rows.map((r) => [r.step, r.task_id, r.reason]), [["escalation.auto_resolve_observation_failed", "SERVE-POLICY", "HTTP 502"]]);
+  assert.notEqual(serve.failedAt, undefined, "the failure stays on record, so the next pass asks again");
+  broken = false;
+  serve.run();
+  assert.deepEqual(settled(serve.rows), [["SERVE-POLICY", "u1"]]);
+  assert.equal(serve.failedAt, undefined);
+});
+
+test("W1-T17725 an unknown reading closes nothing", async (t) => {
+  const stop = (ms: number): LivenessRow => ({ ts: iso(ms), step: "daemon.stop" });
+  const pause = (ms: number): LivenessRow => ({ ts: iso(ms), step: "daemon.pause" });
+  const quiet = (ms: number): LivenessRow => ({ ts: iso(ms), step: "daemon.idle_starved.enter" });
+  const cases: [string, LivenessRow[] | Error, string | undefined][] = [
+    ["an unreadable ledger", new Error("EACCES"), undefined],
+    ["a paused instance", [sweep(NOW - 5 * MIN), pause(NOW - MIN)], "up"],
+    ["a paused instance that never swept", [pause(NOW - MIN)], "up"],
+    ["a stopped instance", [sweep(NOW - 5 * MIN), stop(NOW - MIN)], "held"],
+    ["a parked instance", [sweep(NOW - 5 * MIN), quiet(NOW - MIN)], "up"],
+  ];
+  for (const [name, rows, state] of cases) {
+    const g = gateway(t, [page(6434, "FLEET-console")]);
+    assert.equal(await g.check(rows), state, name);
+    assert.deepEqual(g.calls, [], name);
+  }
+  const unread = gateway(t, [page(6434, "FLEET-console")]);
+  unread.fail.list = "HTTP 403";
+  await unread.check([sweep(NOW - MIN)]);
+  assert.deepEqual(unread.closes(), []);
+  assert.deepEqual(unread.rows("escalation.auto_resolve_observation_failed").map((r) => [r.issue_url, r.reason]), [[null, "HTTP 403"]]);
+
+  const unknown: [string, Partial<ServeSeams>, (ResourcePolicyDrift[] | undefined)[]][] = [
+    ["limits", {}, [undefined]],
+    ["mounts", { serveMountPlanDrift: () => undefined }, [[]]],
+    ["instances", { serveUnmountedInstances: () => undefined }, [[]]],
+    ["image", { serveImageDrift: () => ({ kind: "unknown", reason: "no docker" }) }, [[]]],
+    ["paused", { pausePresent: () => true }, [[]]],
+    ["stop unknown", { stopPresent: undefined }, [[]]],
+  ];
+  for (const [name, over, drifts] of unknown) {
+    const serve = servePass(over, drifts);
+    serve.run();
+    assert.deepEqual([serve.comments, serve.rows], [[], []], name);
+    assert.notEqual(serve.failedAt, undefined, name);
+  }
+});
