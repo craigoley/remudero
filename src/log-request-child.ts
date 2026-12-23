@@ -6,13 +6,13 @@ import type { Readable } from "node:stream";
 import { fixedClock } from "./lib/clock.js";
 import type { LedgerColdExcluded } from "./lib/ledger-cold-index.js";
 import { openLedgerUnion, rotationStampIso } from "./lib/ledger-union.js";
-import { LOG_REQUEST_CHILD_FLAG, LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_STOP_BYTES } from "./lib/log-request-answers.js";
+import { LOG_REQUEST_CHILD_FLAG, LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_SMALL_STOP_BYTES, LOG_REQUEST_STOP_BYTES, logRequestHeadroom } from "./lib/log-request-answers.js";
 import { logRequestFolds, logRequestSteps, parseLogRequest, type LogRequest, type LogRequestAnswer } from "./lib/log-request.js";
-import { readMemoryHeadroom } from "./lib/test-slot.js";
 
-const MEMORY_CHECK_MS = 2_000;
+const MEMORY_CHECK_MS = 500;
 
-/** Every request over the ledger beside `stateDir` in one pass: archives and the live file, streamed, no row kept. */
+/** Every request over the ledger beside `stateDir` in one pass: archives and the live file, streamed, no row kept.
+ *  An archive known to hold no row of any request's window stays closed, so a day long ago isn't read up to now. */
 export async function answerLogRequests(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
   const folds = logRequestFolds(requests);
   const read: string[] = [];
@@ -20,6 +20,7 @@ export async function answerLogRequests(stateDir: string, requests: readonly Log
   let cold: LedgerColdExcluded | undefined;
   for await (const row of openLedgerUnion(stateDir, {
     step: [...new Set(requests.flatMap(logRequestSteps))], since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
+    windows: folds.windows,
     ...(signal === undefined ? {} : { signal }),
     onAcceptedRecord: (accepted, line) => folds.add(accepted, line),
     onSourceRead: ({ path }) => { read.push(path); },
@@ -45,7 +46,7 @@ export async function logRequestChildMain(stateDir: string, o: { input: Readable
     lines.once("close", () => { stop.abort(new Error("the daemon that asked has ended")); resolve(undefined); });
   });
   const timer = setInterval(() => {
-    const free = (o.headroom ?? readMemoryHeadroom)();
+    const free = (o.headroom ?? (() => logRequestHeadroom(LOG_REQUEST_SMALL_STOP_BYTES)))();
     if (free === undefined || free >= LOG_REQUEST_STOP_BYTES) return;
     code = LOG_REQUEST_MEMORY_EXIT;
     stop.abort(new Error("the host is short of memory"));

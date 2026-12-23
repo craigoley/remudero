@@ -738,8 +738,10 @@ function priorGardenRuntime(stateDir: string): Map<string, { completedMs?: numbe
  */
 export const GARDEN_CHILD_HEAP_LIMIT_MB = 2048;
 
-/** A garden child's CPU niceness: a heavy pass yields the CPU to the daemon instead of competing on equal terms. */
-export const GARDEN_CHILD_NICENESS = 10;
+/** A garden child's CPU niceness: the lowest there is, so a housekeeping pass yields to the daemon and to the proofs a green
+ *  pull request waits for. Those start 10 below whatever started them. MEASURED 2026-12-23 on a full host: gardens at 10 took
+ *  about 0.6 of the 1.1 cores left for low-priority work while proofs stood in line. Not a cap: an idle core is still theirs. */
+export const GARDEN_CHILD_NICENESS = 19;
 
 /** Noted once per refusal kind ("nice" | "ionice") when the host will not lower a garden child's priority. */
 export const GARDEN_PRIORITY_DEGRADED_STEP = "garden.priority_degraded";

@@ -8,7 +8,7 @@ import { GH_BROKER_HEARTBEAT_INTERVAL_S } from "#src/lib/gh-read-broker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import type { GitRepo } from "#test/helpers/git-repo.js";
 import {
-  agentProgram, allLaunchctlCalls, brokerInstallWorld, brokerSource, fileLines, installBrokerWithin, lastServedFrom, loadedDomains,
+  agentProgram, allLaunchctlCalls, asInstalledBeforeTheLauncher, brokerInstallWorld, brokerSource, fileLines, installBrokerWithin, lastServedFrom, loadedDomains,
   MAC_BROKER_INSTALLER, MAC_BROKER_LABEL, nextBrokerVersion, snapshotTree, STOP_TAKES_POLLS, WORLD, type BrokerInstallWorld, type InstallerRun,
 } from "#test/helpers/mac-read-broker-install-world.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -422,6 +422,8 @@ test("W1-T13841 criterion 7: invariant:the-broker-runs-as-its-own-account-with-n
   const plist = readFileSync(w.plist, "utf8");
   nextBrokerVersion(source, "BROKEN v3");
   assert.equal(install(w, source, "--heartbeat-wait", "1").status, 1);
+  // Only an agent that has to be loaded again can be refused its start: one that runs the launcher stays loaded.
+  asInstalledBeforeTheLauncher(w);
   set(w, WORLD.startRefused, "Bootstrap failed: 1: Operation not permitted\n");
   assert.equal(install(w, source).status, 1);
 
@@ -435,7 +437,7 @@ test("W1-T13841 criterion 7: invariant:the-broker-runs-as-its-own-account-with-n
   // Two questions name no service of their own: the disabled list, and whether the boot loader is there.
   const asks = new Set([`print-disabled ${USER}`, `print system/${LOADER}`]);
   for (const call of calls.filter((c) => !asks.has(c))) {
-    assert.ok([`bootout ${inUser}`, `bootout ${inGui}`, `print ${inUser}`, `print ${inGui}`, `bootstrap ${USER} ${w.plist}`, `bootstrap ${GUI} ${w.plist}`].includes(call), `an unexpected call: ${call}`);
+    assert.ok([`bootout ${inUser}`, `bootout ${inGui}`, `print ${inUser}`, `print ${inGui}`, `bootstrap ${USER} ${w.plist}`, `bootstrap ${GUI} ${w.plist}`, `kill SIGTERM ${inUser}`, `kickstart ${inUser}`].includes(call), `an unexpected call: ${call}`);
   }
   assert.deepEqual(fileLines(join(w.state, "sudo-calls")), [], "no run used sudo");
 
