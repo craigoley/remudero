@@ -107,7 +107,7 @@ function productionAsk(root: string, ledgerPath: string, rulings: Array<[number,
   return async (pr, ledger, released, nextInLine) => {
     const ruling = await refreshHeadAtEligibility(host, { prUrl: pr.prUrl, prNumber: pr.prNumber, headSha: pr.headSha,
       headRefName: pr.headRefName!, isDraft: pr.isDraft, taskId: pr.taskId! }, { owner: OWNER, repo: REPO, ledgerPath, runId: "SWEEP-T17850",
-      configRoot: root, subjectRepoDir: REPO_ROOT, findTask: async () => ({ outcome: "absent" }), reviewLedger: ledger, released, nextInLine, refreshBeforeReview });
+      configRoot: root, findTask: async () => ({ outcome: "absent" }), reviewLedger: ledger, released, nextInLine, refreshBeforeReview });
     rulings.push([pr.prNumber, ruling]);
     return ruling;
   };

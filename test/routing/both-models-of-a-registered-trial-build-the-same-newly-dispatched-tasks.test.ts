@@ -33,7 +33,7 @@ const CRITERIA: AcceptanceCriterion[] = [{ claim: "the marker ships", proof: "gr
 const READY: ProviderCapacity = { provider: "claude", readable: true, windows: [{ name: "weekly", usedPercent: 10 }] };
 
 const built = (n: number, baseline: string, candidate: string, cost: [number, number] = [1, 1]): Row => ({
-  ts: new Date(START + n * 1000).toISOString(), step: MODEL_TRIAL_BUILD_STEP, trial_id: TRIAL.id, task_id: `W1-T${n}`, outcome: "paired",
+  ts: new Date(START + n * 1000).toISOString(), step: MODEL_TRIAL_BUILD_STEP, trial_id: TRIAL.id, task_id: `W1-T${n}`, outcome: "paired", prompt: "live",
   arms: { baseline: { outcome: baseline, cost_usd: cost[0], minutes: 10 }, candidate: { outcome: candidate, cost_usd: cost[1], minutes: 20 } } });
 const pairs = (count: number, from: number, baseline: string, candidate: string, cost?: [number, number]): Row[] =>
   Array.from({ length: count }, (_, i) => built(from + i, baseline, candidate, cost));
@@ -171,7 +171,8 @@ test("a sealed copy cannot read the live build of its task", async (t) => {
   mkdirSync(join(root, "tmp"), { recursive: true });
   const dispatch = trialBuildDispatcher({ task: { id: "W1-T7", title: "marker", repo: "remudero", depends_on: [], type: "implement", verify: "auto", risk: "low",
     origin: "fixture", files: ["notes.txt"], status: "queued", acceptance: CRITERIA } as unknown as Task,
-    config: { claudeBin: "/bin/true", root, installRoot: REPO_ROOT } as Config, repoDir: fleet.dir, spawn: worker });
+    config: { claudeBin: "/bin/true", root, installRoot: REPO_ROOT } as Config, repoDir: fleet.dir, spawn: worker,
+    live: { prompt: "build the marker", base } });
   const attempt = await dispatch({ pilotId: TRIAL.id, pairId: "pair-1", taskId: "W1-T7", arm: "candidate", position: 0,
     pin: { provider: "claude", model: "claude-new", effort: "high", billing: "subscription", stackHash: "" }, revisions: {}, stackEvidence: {},
     isolation: { worktree: "fresh-detached", push: false, openPr: false, merge: false } } as unknown as PairedAttemptRequest<string>);
