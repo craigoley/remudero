@@ -44,6 +44,7 @@ import { spoolEscalation, withdrawSpooledEscalation } from "./host-escalation-sp
 import { preopenGateHealth, type PreopenGateHealth } from "./preopen-gate-health.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle } from "./inflight-lock.js";
 import { producerAudit, producerAuditLedgerField, PRODUCER_AUDIT_METHOD, type ProducerAudit } from "./producer-audit.js";
+import { hostedGateLedgerFields, startHostedGate, type HostedGate, type HostedGateFiles, type HostedGateRecord, type HostedGateRun, type HostedGateVerdict } from "./preopen-gate-hosted.js";
 
 export const PREOPEN_GATE_STEP = "implement.preopen_gate";
 export const PREOPEN_UNMEASURED_ALERT_AT = 3;
@@ -141,6 +142,8 @@ export type PreopenGateResult = (
 ) & { sandboxMetrics?: GateSandboxMeasurement; containment?: GateContainmentMode; backstopMs?: number; backstopBasis?: PreopenGateHealth["backstopBasis"]; canary?: boolean; light?: LightGateShadow; gateMode?: "light";
   /** W1-T17901: what the gate was in and what it waited for, from its step log. */
   progress?: GateProgress;
+  /** W1-T17962: the same gate's answer from GitHub's runner, recorded beside this one; it never changes the kind or the steps. */
+  hosted?: HostedGateRecord;
   /** W1-T11257: the shadow producer audit of a measured tree; it never changes the kind or the steps. */
   producerAudit?: ProducerAudit };
 
@@ -243,6 +246,8 @@ export interface PreopenGateOptions {
   scanProcfsWrites?: (cwd: string) => string[];
   /** W1-T11257: the shadow producer audit; default {@link producerAudit} when the gate runner is the harness's own. */
   auditProducers?: (cwd: string) => Promise<ProducerAudit>;
+  /** W1-T17962: where this build's hosted run goes, or undefined for a build that has none. Absent: no build has one. */
+  hosted?: (cwd: string) => Promise<HostedGateRun | undefined>;
 }
 
 /** W1-T11257: run the shadow producer audit, recording a throw as unaudited; undefined when no audit applies. */
@@ -836,26 +841,66 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
   } catch (error) {
     return { kind: "unmeasured", reason: `pre-open gate admission failed: ${String(error)}`, durationMs: 0 };
   }
+  let beside: HostedBeside | undefined;
   try {
-    const result = await measurePreopenGate(worktreePath, deps, health.backstopMs, startedAt);
+    // A gate with no hosted run starts its child at once, as it always did.
+    beside = deps.hosted ? await startHostedBeside(worktreePath, deps.hosted, deps, clock) : undefined;
+    const measured = await measurePreopenGate(worktreePath, deps, health.backstopMs, beside ? now() : startedAt, beside);
+    const result = beside ? { ...measured, hosted: { ...await beside.gate.finish(), hostResult: beside.hostResult } } : measured;
     // An injected runner without history owns its deadline; do not claim a bound it did not use.
     if (deps.runGate && !deps.history) return result;
     return { ...result, backstopMs: health.backstopMs, backstopBasis: health.backstopBasis, canary: lease !== undefined };
   } finally {
     lease?.release();
+    // A gate that threw still takes its scratch ref down.
+    await beside?.gate.finish(true);
   }
 }
 
-async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions, backstopMs: number, startedAt: number): Promise<PreopenGateResult> {
+/** W1-T17962: the hosted run of one gate, the pre-push answer it waited for, and the host's own fast-gate result. */
+interface HostedBeside { gate: HostedGate; prePush?: { asked: PushGateOutcome; durationMs: number }; hostResult?: PreopenGateResult["kind"] }
+
+/**
+ * W1-T17962: ask the pre-push checks that guard the real push, then send the head they passed to GitHub's runner. The
+ * push and the event go on beside the host's gate. Undefined for a build that has no hosted run.
+ */
+async function startHostedBeside(worktreePath: string, hosted: NonNullable<PreopenGateOptions["hosted"]>, deps: PreopenGateOptions, clock: Clock): Promise<HostedBeside | undefined> {
+  const unsent = (reason: string): HostedGate => ({ finish: () => Promise.resolve({ outcome: "not_pushed", reason }) });
+  try {
+    const run = await hosted(worktreePath);
+    if (run === undefined) return undefined;
+    const from = clock.now();
+    const asked = await (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath);
+    const prePush = { asked, durationMs: clock.now() - from };
+    if (asked.kind !== "pass" || asked.key === undefined) return { prePush, gate: unsent(`the pre-push checks did not pass: ${asked.kind === "skipped" ? asked.reason : asked.kind}`) };
+    return { prePush, gate: startHostedGate(run, asked.key.head, classifyHostedGate, clock) };
+  } catch (error) {
+    // The host's gate runs whatever happened here, and the row says why nothing was sent.
+    return { gate: unsent(`the hosted run could not be prepared: ${boundFailureLine(String((error as Error)?.message ?? error))}`) };
+  }
+}
+
+/** W1-T17962: a hosted run's files, judged by the rules the host's own light gate is judged by. */
+export function classifyHostedGate(files: HostedGateFiles): HostedGateVerdict {
+  const stepLog = readPreflightStepLog("steps.ndjson", () => files.stepLog ?? "");
+  const ran = classifyGateRun({ exitCode: files.exitCode, summary: readGateSummary("/hosted/summary.json", 0, () => files.summary) }, 0);
+  const verdict = lightGateVerdict(ran, deriveLightGate(stepLog, ran));
+  return { result: verdict.kind, failedSteps: verdict.kind === "fail" ? verdict.failedSteps : [], ...(verdict.kind === "unmeasured" ? { reason: verdict.reason } : {}) };
+}
+
+async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions, backstopMs: number, startedAt: number, beside?: HostedBeside): Promise<PreopenGateResult> {
   const now = () => (deps.clock ?? systemClock).now();
   const run = await (deps.runGate ?? ((cwd) => defaultRunGate(cwd, undefined, deps.log, { backstopMs, clock: deps.clock, signal: deps.signal }, { contain: deps.contain, readFile: deps.readFile })))(worktreePath);
   const endedAt = now();
+  // W1-T17962: one look for the hosted answer, beside the checks below. An unfinished run is not waited for.
+  void beside?.gate.finish(deps.signal?.aborted);
   const classified = classifyGateRun(run, endedAt - startedAt);
   // W1-T11105: the light gate's shadow is judged against the fast gate alone, before procfs or the push gate add steps.
   const derived = run.stepLog === undefined ? undefined : deriveLightGate(run.stepLog, classified);
   // W1-T11818: when the child ran the light job set, that run is the gate and the step log decides whether it passed.
   const lightMode = run.gateMode === "light";
   const fast = lightMode ? lightGateVerdict(classified, derived) : classified;
+  if (beside) beside.hostResult = fast.kind;
   const light = lightMode ? lightModeShadow(derived) : derived;
   const progress = run.stepLog === undefined ? undefined : gateProgress(run.stepLog, endedAt);
   const lightShadow = <R extends PreopenGateResult>(result: R): R => (light === undefined && !lightMode && progress === undefined ? result : { ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}), ...(progress === undefined ? {} : { progress }) });
@@ -874,11 +919,13 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
   }
   // W1-T9602: the same harness push gate the push leaf runs, asked now on the clean committed tree. A pass is
   // recorded and the push of that identical tree reuses it; a refusal joins the steps handed back, as push-gate.
+  // W1-T17962: a refusal the hosted run already waited for is about this same head, and is not asked for twice.
   const pushStarted = now();
-  const asked = await (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath);
+  const refused = beside?.prePush?.asked.kind === "refused" ? beside.prePush : undefined;
+  const asked = refused?.asked ?? await (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath);
   const pushGate: PreopenPushGate = {
     outcome: asked.kind,
-    durationMs: now() - pushStarted,
+    durationMs: refused?.durationMs ?? now() - pushStarted,
     ...(asked.kind === "pass" ? { reused: asked.reused } : asked.kind === "skipped" ? { reason: asked.reason } : {}),
     ...(asked.key ? { key: asked.key } : {}),
   };
@@ -971,6 +1018,7 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
     ...lightGateLedgerFields(result.light),
     ...gateProgressLedgerFields(result.progress),
     ...(result.gateMode === "light" ? { gate_mode: "light", light_skipped_jobs: [...LIGHT_GATE_SKIPPED_JOBS] } : {}),
+    ...hostedGateLedgerFields(result.hosted),
     ...(result.producerAudit ? { producer_audit: producerAuditLedgerField(result.producerAudit) } : {}),
     ...(push ? {
       push_gate: push.outcome,

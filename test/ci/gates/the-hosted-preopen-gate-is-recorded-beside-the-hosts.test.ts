@@ -1,0 +1,427 @@
+// @census-reads: .github/workflows/preopen-gate.yml — the hosted gate's own workflow file.
+/**
+ * W1-T17962: THE PRE-OPEN GATE ALSO RUNS ON GITHUB'S FREE RUNNER, AND ONE ROW COMPARES BOTH ANSWERS.
+ *
+ * The fixture is a GitHub that knows only what the harness pushed and sent: each case drives the real runPreopenGate
+ * and reads the fields of the `implement.preopen_gate` row it would write.
+ */
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { parse } from "yaml";
+
+import { hostedPreopenGateRun } from "#src/cli/commands/run-task-verb.js";
+import { CENSUS_COUNTS_STEP_JOB } from "#src/lib/ci-parity.js";
+import { fixedClock } from "#src/lib/clock.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import {
+  HOSTED_GATE_ARTIFACT_MAX_BYTES, HOSTED_GATE_EVENT, HOSTED_GATE_REF_MAX_AGE_MS, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW,
+  hostedGateLedgerFields, hostedGateTarget, startHostedGate, type HostedGatePorts, type HostedGateRun,
+} from "#src/lib/preopen-gate-hosted.js";
+import { classifyHostedGate, preopenGateLedgerFields, runPreopenGate, type GateRun, type PreopenGateOptions, type PreopenGateResult } from "#src/lib/preopen-gate.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+const NOW = 1_700_000_000_000;
+const HEAD = "a".repeat(40);
+const OTHER_HEAD = "b".repeat(40);
+const KEY = { tree: "c".repeat(40), head: HEAD, base: "d".repeat(40), recipe: "recipe" };
+const TARGET = { owner: "acme", repo: "core", branch: "run-W1-T1-1700000000000" };
+const at = (seconds: number) => new Date(NOW + seconds * 1000).toISOString();
+
+/** A zip whose members are stored, not compressed: the shape GitHub serves an artifact in, without its compression. */
+function storedZip(files: Record<string, string>): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const data = Buffer.from(text);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, Buffer.from(name), data);
+    centrals.push(central, Buffer.from(name));
+    offset += 30 + name.length + data.length;
+  }
+  const directory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(Object.keys(files).length, 8);
+  end.writeUInt16LE(Object.keys(files).length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+/** A light gate's step log: a plan, one phase, one fast job and the census counts, the named ones failing. */
+const stepRecords = (failed: string[] = []) => [
+  { plan: { phases: ["default", "fast"], fast_jobs: ["rule-checks"] } },
+  { phase: "default", ok: true, ms: 1 },
+  { job: "rule-checks", ok: !failed.includes("rule-checks"), ms: 2 },
+  { job: CENSUS_COUNTS_STEP_JOB, ok: true, ms: 3 },
+];
+
+interface Files { receipt: Record<string, unknown>; summary: Record<string, unknown>; steps: unknown[] }
+
+const passed = (gateId: string): Files => ({
+  receipt: { gate_id: gateId, head_sha: HEAD, exit_code: 0 },
+  summary: { ok: true, headSha: HEAD, finishedAt: at(200), durationMs: 90_000, steps: [{ name: "rule-checks", ok: true }] },
+  steps: stepRecords(),
+});
+const failedAt = (gateId: string): Files => ({
+  receipt: { gate_id: gateId, head_sha: HEAD, exit_code: 1 },
+  summary: { ok: false, headSha: HEAD, finishedAt: at(200), durationMs: 90_000, steps: [{ name: "rule-checks", ok: false, detail: "refused" }] },
+  steps: stepRecords(["rule-checks"]),
+});
+const zipOf = ({ receipt, summary, steps }: Files) =>
+  storedZip({ "receipt.json": JSON.stringify(receipt), "summary.json": JSON.stringify(summary), "steps.ndjson": steps.map((row) => JSON.stringify(row)).join("\n") });
+
+interface World {
+  ports?: Partial<HostedGatePorts>;
+  zip?: (gateId: string) => Buffer;
+  run?: Record<string, unknown>;
+  artifact?: Record<string, unknown>;
+  /** Refs another builder left on origin. */
+  leftRefs?: string[];
+}
+
+/** GitHub as the harness sees it: refs appear when pushed, and a run exists once its event was sent. */
+function hostedWorld(world: World = {}) {
+  const events: string[] = [];
+  const refs = new Set(world.leftRefs ?? []);
+  let gateId = "";
+  const ports: HostedGatePorts = {
+    async push(refspecs) {
+      for (const spec of refspecs) {
+        const [source, ref] = spec.split(":") as [string, string];
+        events.push(source === "" ? `delete ${ref}` : `push ${source}`);
+        if (source === "") refs.delete(ref);
+        else {
+          refs.add(ref);
+          gateId = ref.slice(HOSTED_GATE_REF_PREFIX.length);
+        }
+      }
+    },
+    listRefs: async () => [...refs],
+    async sendEvent(payload) {
+      events.push(`event ${payload.head_sha} ${payload.head_branch}`);
+      assert.deepEqual(Object.keys(payload).sort(), ["gate_id", "head_branch", "head_sha"], "the event tells GitHub these three things and no more");
+      assert.equal(payload.gate_id, gateId, "the event names the ref that was pushed");
+    },
+    async readJson(args) {
+      const path = args[1]!;
+      events.push(`read ${path.split("/actions/")[1]!.split("?")[0]}`);
+      if (path.includes(`/workflows/${HOSTED_GATE_WORKFLOW}/runs`)) {
+        return { workflow_runs: [
+          { id: 1, display_title: "preopen-gate another", status: "completed" },
+          { id: 7, display_title: `preopen-gate ${gateId}`, status: "completed", conclusion: "success", created_at: at(0), ...world.run },
+        ] };
+      }
+      if (path.includes("/runs/7/jobs")) return { jobs: [{ started_at: at(12), completed_at: at(132) }] };
+      assert.match(path, /\/runs\/7\/artifacts/);
+      return { artifacts: [{ id: 9, name: `preopen-gate-${gateId}`, size_in_bytes: 900, expired: false, ...world.artifact }] };
+    },
+    async readZip(args) {
+      assert.match(args[1]!, /\/actions\/artifacts\/9\/zip$/);
+      return (world.zip ?? ((id: string) => zipOf(passed(id))))(gateId);
+    },
+    ...world.ports,
+  };
+  return { events, refs, gateId: () => gateId, run: { ...TARGET, ...ports } satisfies HostedGateRun };
+}
+
+const HOST_PASS: GateRun = { exitCode: 0, gateMode: "light", stepLog: stepRecords() };
+const HOST_FAIL: GateRun = { exitCode: 1, gateMode: "light", stepLog: stepRecords(["rule-checks"]), summary: { failedSteps: ["rule-checks"] } };
+
+function gateDeps(host: GateRun, extra: PreopenGateOptions = {}): PreopenGateOptions {
+  return {
+    clock: fixedClock(NOW), runGate: async () => host, scanProcfsWrites: () => [],
+    runPushGate: async () => ({ kind: "pass", reused: true, key: KEY }), ...extra,
+  };
+}
+
+const settled = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
+
+/** The host's gate with a hosted run beside it; the host's child ends once the event is out, as minutes later it has. */
+async function gateBeside(world: World = {}, host: GateRun = HOST_PASS, extra: PreopenGateOptions = {}) {
+  const hosted = hostedWorld(world);
+  const result = await runPreopenGate("/nowhere", gateDeps(host, {
+    runGate: async () => { await settled(); hosted.events.push("host gate ended"); return host; }, hosted: async () => hosted.run, ...extra,
+  }));
+  return { ...hosted, result, row: preopenGateLedgerFields(result) };
+}
+
+/** A result with what only the hosted run adds taken away. */
+const hostOnly = ({ hosted: _hosted, ...rest }: PreopenGateResult) => rest;
+
+test("W1-T17962 criterion 1: one gate row carries the hosted verdict, its queue time and its run time beside the host's, for one head", async () => {
+  const { row, result, gateId } = await gateBeside();
+  assert.equal(result.kind, "pass");
+  assert.equal(row.head, HEAD, "the head the host's gate keyed");
+  assert.deepEqual(Object.fromEntries(Object.entries(row).filter(([key]) => key.startsWith("hosted_"))), {
+    hosted_outcome: "answered", hosted_gate_id: gateId(), hosted_head: HEAD, hosted_run_id: 7,
+    hosted_result: "pass", hosted_failed: [], hosted_host_result: "pass", hosted_agrees: true,
+    hosted_gate_ms: 90_000, hosted_queue_ms: 12_000, hosted_run_ms: 120_000, hosted_ref: "deleted", hosted_held_ms: 0,
+  });
+  assert.match(gateId(), /^\d{13}-[0-9a-f]{12}$/, "the id the workflow's own check admits");
+});
+
+test("W1-T17962 criterion 1: a disagreement is recorded, whichever side is red, and an unmeasured side compares with nothing", async () => {
+  const hostedRed = await gateBeside({ zip: (id) => zipOf(failedAt(id)) });
+  assert.deepEqual([hostedRed.result.kind, hostedRed.row.hosted_result, hostedRed.row.hosted_failed, hostedRed.row.hosted_agrees], ["pass", "fail", ["rule-checks"], false]);
+  const hostRed = await gateBeside({}, HOST_FAIL);
+  assert.deepEqual([hostRed.result.kind, hostRed.row.hosted_result, hostRed.row.hosted_agrees], ["fail", "pass", false]);
+  const cutOff = await gateBeside({}, { ...HOST_PASS, exitCode: null, error: "cut off" });
+  assert.deepEqual([cutOff.row.hosted_host_result, cutOff.row.hosted_result, "hosted_agrees" in cutOff.row], ["unmeasured", "pass", false]);
+  const noVerdict = await gateBeside({ zip: (id) => zipOf({ ...passed(id), receipt: { gate_id: id, head_sha: HEAD, exit_code: null } }) });
+  assert.deepEqual([noVerdict.row.hosted_result, noVerdict.row.hosted_reason, "hosted_agrees" in noVerdict.row], ["unmeasured", "the fast gate exited null", false]);
+});
+
+test("W1-T17962 criterion 1: the hosted files are judged by the host's own light-gate rules", () => {
+  const { summary, steps } = passed("x");
+  const files = { exitCode: 0, summary: JSON.stringify(summary), stepLog: steps.map((row) => JSON.stringify(row)).join("\n") };
+  assert.deepEqual(classifyHostedGate(files), { result: "pass", failedSteps: [] });
+  assert.equal(classifyHostedGate({ ...files, stepLog: undefined }).result, "unmeasured", "exit 0 without a step log is not a pass");
+});
+
+const refuse = (message: string) => async () => { throw new Error(message); };
+const NO_ANSWER: Array<{ name: string; world: World; outcome: string; reason: RegExp }> = [
+  { name: "a refused push", world: { ports: { push: refuse("remote: denied") } }, outcome: "push_failed", reason: /denied/ },
+  { name: "a refused event", world: { ports: { sendEvent: refuse("HTTP 403: Resource not accessible") } }, outcome: "event_refused", reason: /403/ },
+  { name: "a workflow main does not have yet", world: { ports: { readJson: refuse("gh: Not Found (HTTP 404)") } }, outcome: "never_started", reason: /no hosted gate workflow yet/ },
+  { name: "a run that never starts", world: { run: { display_title: "preopen-gate someone-else" } }, outcome: "never_started", reason: /no run holds this gate id/ },
+  { name: "a queued run", world: { run: { status: "queued" } }, outcome: "unfinished", reason: /queued/ },
+  { name: "an unfinished run", world: { run: { status: "in_progress" } }, outcome: "unfinished", reason: /in_progress/ },
+  { name: "a run with no artifact", world: { artifact: { name: "other" }, run: { conclusion: "cancelled" } }, outcome: "no_summary", reason: /cancelled with no artifact/ },
+  { name: "an artifact with no summary", world: { zip: (id) => storedZip({ "receipt.json": JSON.stringify(passed(id).receipt) }) }, outcome: "no_summary", reason: /before it wrote its summary/ },
+  { name: "an unreadable summary", world: { zip: (id) => storedZip({ "receipt.json": JSON.stringify(passed(id).receipt), "summary.json": "{cut" }) }, outcome: "unreadable_summary", reason: /JSON/ },
+  { name: "bytes that are no zip", world: { zip: () => Buffer.from("not a zip, but long enough to be looked at") }, outcome: "unreadable_summary", reason: /not a zip/ },
+  { name: "an artifact too large to unpack", world: { artifact: { size_in_bytes: HOSTED_GATE_ARTIFACT_MAX_BYTES + 1 } }, outcome: "unreadable_summary", reason: /bytes/ },
+  { name: "a GitHub that cannot be read", world: { ports: { readJson: refuse("HTTP 502") } }, outcome: "unread", reason: /502/ },
+];
+
+for (const host of [HOST_PASS, HOST_FAIL]) {
+  test(`W1-T17962 criterion 2: each way to have no hosted answer is recorded by name and none changes the build's result (host ${host.exitCode === 0 ? "pass" : "fail"})`, async () => {
+    const alone = await runPreopenGate("/nowhere", gateDeps(host));
+    for (const { name, world, outcome, reason } of NO_ANSWER) {
+      const { result, row } = await gateBeside(world, host);
+      assert.equal(row.hosted_outcome, outcome, name);
+      assert.match(String(row.hosted_reason), reason, name);
+      assert.ok(!("hosted_result" in row) && !("hosted_agrees" in row), `${name}: no verdict is claimed`);
+      assert.deepEqual(hostOnly(result), alone, `${name}: the build's result is the host's own`);
+    }
+  });
+}
+
+test("W1-T17962 criterion 2: an unfinished run is named on the row, and is looked at once and never waited for", async () => {
+  const { row, events } = await gateBeside({ run: { status: "in_progress" } });
+  assert.equal(row.hosted_run_id, 7);
+  assert.deepEqual(events.filter((event) => event.startsWith("read ")), [`read workflows/${HOSTED_GATE_WORKFLOW}/runs`]);
+});
+
+test("W1-T17962 criterion 2: a read or a deletion that does not end is given up at the limit", async () => {
+  const world = hostedWorld({ ports: { readJson: () => new Promise(() => {}), listRefs: () => new Promise(() => {}) } });
+  const gate = startHostedGate(world.run, HEAD, classifyHostedGate, fixedClock(NOW), 20);
+  const record = await gate.finish();
+  assert.equal(record.outcome, "unread");
+  assert.equal(record.reason, "no answer from GitHub in 20 ms");
+  assert.match(record.ref!, /^not deleted in 20 ms/);
+});
+
+test("W1-T17962 criterion 2: a hosted run that cannot be prepared is named, and the gate runs as before", async () => {
+  const { result, row } = await gateBeside({}, HOST_PASS, { hosted: refuse("no origin remote") });
+  assert.equal(result.kind, "pass");
+  assert.deepEqual([row.hosted_outcome, row.hosted_reason], ["not_pushed", "the hosted run could not be prepared: no origin remote"]);
+});
+
+test("W1-T17962 criterion 2: the scratch ref is deleted whatever happened, with refs a killed builder left", async () => {
+  const old = `${HOSTED_GATE_REF_PREFIX}${NOW - HOSTED_GATE_REF_MAX_AGE_MS - 1}-0123456789ab`;
+  const live = `${HOSTED_GATE_REF_PREFIX}${NOW - 1000}-0123456789ab`;
+  for (const { name, world } of [{ name: "an answer", world: {} as World }, ...NO_ANSWER.filter(({ outcome }) => outcome !== "push_failed")]) {
+    const { refs, row } = await gateBeside({ ...world, leftRefs: [old, live] });
+    assert.deepEqual([row.hosted_ref, [...refs]], ["deleted", [live]], `${name}: its own ref and the abandoned one go, another builder's stays`);
+  }
+  const threw = hostedWorld();
+  await assert.rejects(runPreopenGate("/nowhere", gateDeps(HOST_PASS, { hosted: async () => threw.run, runGate: async () => { await settled(); throw new Error("no child"); } })), /no child/);
+  assert.deepEqual([[...threw.refs], threw.events.some((event) => event.startsWith("read "))], [[], false], "a gate that threw reads nothing and still cleans up");
+  const stopped = await gateBeside({}, HOST_PASS, { signal: AbortSignal.abort() });
+  assert.deepEqual([stopped.row.hosted_outcome, stopped.row.hosted_reason, stopped.refs.size], ["unread", "the build was stopped", 0]);
+});
+
+test("W1-T17962 criterion 2: a ref list or a deletion that fails never hides this gate's own ref", async () => {
+  const unlisted = await gateBeside({ ports: { listRefs: refuse("ls-remote failed") } });
+  assert.deepEqual([unlisted.row.hosted_ref, unlisted.refs.size], ["deleted", 0], "without a list its own ref is still deleted");
+  const world = hostedWorld({ leftRefs: [`${HOSTED_GATE_REF_PREFIX}1-0123456789ab`] });
+  const push = world.run.push;
+  const raced = await gateBeside({}, HOST_PASS, { hosted: async () => ({ ...world.run, push: (specs) => (specs[0]!.startsWith(`:${HOSTED_GATE_REF_PREFIX}1-`) ? refuse("already gone")() : push(specs)) }) });
+  assert.equal(raced.row.hosted_ref, "deleted", "a leftover another gate deleted first does not fail this one");
+  const denied = await gateBeside({}, HOST_PASS, { hosted: async () => { const { run } = hostedWorld(); return { ...run, push: (specs) => (specs[0]!.startsWith(":") ? refuse("denied")() : run.push(specs)) }; } });
+  assert.deepEqual([denied.result.kind, denied.row.hosted_ref], ["pass", "not deleted: denied"]);
+  const absent = await gateBeside({ ports: { listRefs: async () => [] } });
+  assert.equal(absent.row.hosted_ref, "absent");
+});
+
+test("W1-T17962 criterion 3: nothing is pushed until the host's own pre-push checks passed on that head", async () => {
+  let asked = 0;
+  const world = hostedWorld();
+  const result = await runPreopenGate("/nowhere", gateDeps(HOST_PASS, {
+    hosted: async () => world.run, runGate: async () => { await settled(); world.events.push("host gate ended"); return HOST_PASS; },
+    runPushGate: async () => { asked += 1; await settled(); world.events.push("pre-push passed"); return { kind: "pass", reused: asked > 1, key: KEY }; },
+  }));
+  assert.equal(result.kind, "pass");
+  assert.deepEqual(world.events.slice(0, 4), ["pre-push passed", `push ${HEAD}`, `event ${HEAD} ${TARGET.branch}`, "host gate ended"]);
+
+  const outcomes = [
+    { asked: { kind: "refused" as const, detail: "pre-push: a private name", key: KEY }, reason: "the pre-push checks did not pass: refused", calls: 1, result: "fail" },
+    { asked: { kind: "skipped" as const, reason: "the worktree is dirty" }, reason: "the pre-push checks did not pass: the worktree is dirty", calls: 2, result: "pass" },
+    { asked: { kind: "pass" as const, reused: false }, reason: "the pre-push checks did not pass: pass", calls: 2, result: "pass" },
+  ];
+  for (const { asked: answer, reason, calls, result: kind } of outcomes) {
+    let count = 0;
+    const runPushGate = async () => { count += 1; return answer; };
+    const beside = await gateBeside({}, HOST_PASS, { runPushGate });
+    assert.deepEqual(beside.events, ["host gate ended"], `${reason}: no push, no event, no read`);
+    assert.deepEqual([beside.row.hosted_outcome, beside.row.hosted_reason, beside.result.kind], ["not_pushed", reason, kind]);
+    assert.equal(count, calls, "a refusal already in hand is not asked for twice");
+    assert.deepEqual(hostOnly(beside.result), await runPreopenGate("/nowhere", gateDeps(HOST_PASS, { runPushGate })));
+  }
+});
+
+test("W1-T17962 criterion 4: a summary for another head or another gate id is refused", async () => {
+  const cases: Array<[string, (id: string) => Files, string]> = [
+    ["the receipt names another gate", (id) => ({ ...passed(id), receipt: { ...passed(id).receipt, gate_id: `${id}0` } }), "wrong_gate_id"],
+    ["the receipt names no gate", (id) => ({ ...passed(id), receipt: {} }), "wrong_gate_id"],
+    ["the receipt names another head", (id) => ({ ...passed(id), receipt: { ...passed(id).receipt, head_sha: OTHER_HEAD } }), "wrong_head"],
+    ["the summary measured another head", (id) => ({ ...passed(id), summary: { ...passed(id).summary, headSha: OTHER_HEAD } }), "wrong_head"],
+  ];
+  for (const [name, files, outcome] of cases) {
+    const { row, result } = await gateBeside({ zip: (id) => zipOf(files(id)) });
+    assert.equal(row.hosted_outcome, outcome, name);
+    assert.ok(!("hosted_result" in row), `${name}: its verdict is not recorded`);
+    assert.equal(result.kind, "pass");
+  }
+});
+
+test("W1-T17962 criterion 5: only a build of the public core repository sends the event", async () => {
+  const core = { owner: "Acme", repo: "Core" };
+  assert.deepEqual(hostedGateTarget(TARGET, core), TARGET, "GitHub names are compared without case");
+  assert.equal(hostedGateTarget({ ...TARGET, repo: "site" }, core), undefined);
+  assert.equal(hostedGateTarget({ ...TARGET, owner: "someone" }, core), undefined);
+
+  const coreRoot = gitRepo();
+  coreRoot.addRemote("origin", "https://github.com/acme/core.git");
+  assert.equal(await hostedPreopenGateRun({ repo: "site" }, TARGET, coreRoot.dir)("/nowhere"), undefined);
+  for (const task of [{ repo: "core", catalog: "ops" }, { repo: "core" }]) {
+    const run = await hostedPreopenGateRun(task, TARGET, coreRoot.dir)("/nowhere");
+    assert.deepEqual([run?.owner, run?.repo, run?.branch], [TARGET.owner, TARGET.repo, TARGET.branch], `a build of core has a hosted run, whichever catalog holds its task (${task.catalog ?? "core"})`);
+  }
+  const { result, row } = await gateBeside({}, HOST_PASS, { hosted: async () => undefined });
+  assert.deepEqual(result, await runPreopenGate("/nowhere", gateDeps(HOST_PASS)), "another repository's gate is what it was");
+  assert.deepEqual(Object.keys(row).filter((key) => key.startsWith("hosted_")), []);
+});
+
+test("W1-T17962 criterion 5: the build's own ports push, list and delete the ref with git and send one event through gh", { concurrency: false }, async (t) => {
+  const coreRoot = gitRepo();
+  coreRoot.addRemote("origin", "https://github.com/acme/core.git");
+  const origin = gitRepo({ bare: true });
+  const worktree = gitRepo();
+  worktree.addRemote("origin", origin.dir);
+  const head = worktree.git("rev-parse", "HEAD");
+  const zip = storedZip({ "receipt.json": "\u00e9" });
+  const shim = ghShim([
+    { when: "/dispatches", stdout: "" },
+    { when: "/actions/artifacts/9/zip", stdoutFile: join(coreRoot.dir, "artifact.zip") },
+    { when: "/actions/runs/7/jobs", stdout: '{"jobs":[]}' },
+  ]);
+  writeFileSync(join(coreRoot.dir, "artifact.zip"), zip);
+  const path = process.env.PATH;
+  process.env.PATH = `${shim.dir}:${path}`;
+  t.after(() => { process.env.PATH = path; });
+
+  const run = await hostedPreopenGateRun({ repo: TARGET.repo }, TARGET, coreRoot.dir)(worktree.dir);
+  assert.ok(run);
+  const ref = `${HOSTED_GATE_REF_PREFIX}${NOW}-0123456789ab`;
+  await run.push([`${head}:${ref}`]);
+  assert.deepEqual(await run.listRefs(), [ref]);
+  assert.equal(origin.git("rev-parse", ref), head);
+  assert.equal(origin.git("for-each-ref", "refs/heads"), "", "the run branch is not touched");
+  await run.push([`:${ref}`]);
+  assert.deepEqual(await run.listRefs(), []);
+  await assert.rejects(run.push([`${OTHER_HEAD}:${ref}`]), "a push git refuses rejects, so the row can name it");
+
+  const payload = { gate_id: "1-a", head_sha: head, head_branch: TARGET.branch };
+  await assert.rejects(run.sendEvent(payload), /live/i, "a test never sends a real event");
+  await withLiveWritesAllowed(() => run.sendEvent(payload));
+  assert.deepEqual(shim.calls().filter((call) => call.includes("dispatches")), [
+    `api -X POST repos/acme/core/dispatches -f event_type=${HOSTED_GATE_EVENT} -f client_payload[gate_id]=1-a -f client_payload[head_sha]=${head} -f client_payload[head_branch]=${TARGET.branch}`,
+  ]);
+  assert.deepEqual(await run.readJson(["api", "repos/acme/core/actions/runs/7/jobs?per_page=100"]), { jobs: [] });
+  assert.ok((await run.readZip(["api", "repos/acme/core/actions/artifacts/9/zip"])).equals(zip), "a binary body survives the transport byte for byte");
+});
+
+interface Step { uses?: string; run?: string; if?: string; with?: Record<string, unknown>; "continue-on-error"?: boolean; "timeout-minutes"?: number }
+
+test("W1-T17962 criterion 6: the workflow has a read-only token, names no secret and saves no cache", () => {
+  const text = readFileSync(join(REPO_ROOT, ".github/workflows", HOSTED_GATE_WORKFLOW), "utf8");
+  const workflow = parse(text) as { "run-name": string; on: unknown; permissions: unknown; jobs: Record<string, { permissions?: unknown; "timeout-minutes": number; if: string; steps: Step[] }> };
+  assert.deepEqual(workflow.permissions, { contents: "read" });
+  assert.deepEqual(workflow.on, { repository_dispatch: { types: [HOSTED_GATE_EVENT] } }, "nothing but the harness's own event starts it");
+  assert.equal(workflow["run-name"], `${HOSTED_GATE_EVENT} \${{ github.event.client_payload.gate_id }}`, "the name the harness finds the run by");
+  const jobs = Object.values(workflow.jobs);
+  assert.equal(jobs.length, 1);
+  const job = jobs[0]!;
+  assert.equal(job.permissions, undefined, "the job widens nothing");
+  assert.equal(job["timeout-minutes"], 15);
+  assert.match(job.if, /!github\.event\.repository\.private/);
+  const code = text.split("\n").filter((row) => !row.trim().startsWith("#")).join("\n");
+  assert.doesNotMatch(code, /secrets\b|GITHUB_TOKEN|GH_TOKEN|github\.token/i);
+  assert.doesNotMatch(code, /actions\/cache|cache-dependency-path|^\s*cache:/m);
+
+  const uses = job.steps.filter((step) => step.uses);
+  assert.ok(uses.length >= 4, "positive control: the action steps were read");
+  for (const step of uses) assert.match(step.uses!, /@[0-9a-f]{40}$/, "every action is pinned by commit");
+  const checkouts = uses.filter((step) => step.uses!.startsWith("actions/checkout@"));
+  assert.deepEqual(checkouts.map((step) => step.with?.["persist-credentials"]), [false, false]);
+  assert.equal(uses.find((step) => step.uses!.startsWith("actions/setup-node@"))?.with?.["package-manager-cache"], false);
+
+  const scripts = job.steps.flatMap((step) => step.run ?? []);
+  for (const script of scripts) assert.doesNotMatch(script, /\$\{\{/, "the payload reaches a script through the environment only");
+  assert.match(scripts[0]!, /\[\[ "\$GATE_ID" =~ \^\[0-9\]\{13\}-\[0-9a-f\]\{12\}\$ \]\]/);
+  assert.match(scripts[0]!, /\[\[ "\$HEAD_SHA" =~ \^\[0-9a-f\]\{40\}\$ \]\]/);
+  // The run belongs to main's newest commit, so a red step would read as a red main.
+  for (const step of job.steps) assert.equal(step["continue-on-error"], true);
+  for (const step of job.steps.slice(1)) assert.match(step.if ?? "", /steps\.\w+\.outcome == 'success'/, "no step runs past a failed one");
+  assert.ok(job.steps.every((step) => (step["timeout-minutes"] ?? 0) < 15), "a gate cut off still uploads its step log");
+});
+
+test("W1-T17962 criterion 7: invariant:host-decides: every check the host runs today still runs and the host's answer alone decides", async () => {
+  for (const host of [HOST_PASS, HOST_FAIL]) {
+    for (const zip of [passed, failedAt]) {
+      const calls: string[] = [];
+      const recorded = (): PreopenGateOptions => ({
+        runGate: async () => { await settled(); calls.push("gate"); return host; },
+        scanProcfsWrites: () => { calls.push("procfs"); return []; },
+        runPushGate: async () => { calls.push("push gate"); return { kind: "pass", reused: true, key: KEY }; },
+        auditProducers: async () => { calls.push("producers"); return { files: 0, flagged: [] } as never; },
+      });
+      const alone = await runPreopenGate("/nowhere", gateDeps(host, recorded()));
+      const today = calls.splice(0);
+      assert.deepEqual([...today].sort(), ["gate", "procfs", "producers", "push gate"], "positive control: the checks were seen");
+      const beside = await gateBeside({ zip: (id) => zipOf(zip(id)) }, host, recorded());
+      assert.deepEqual(calls, ["push gate", ...today], "the same checks in the same order, after the pre-push checks the hosted push waits for");
+      assert.equal(beside.row.hosted_outcome, "answered");
+      assert.deepEqual(hostOnly(beside.result), alone);
+    }
+  }
+  assert.deepEqual(hostedGateLedgerFields(undefined), {});
+});
