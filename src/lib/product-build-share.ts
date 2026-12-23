@@ -55,12 +55,12 @@ export function decideProductShare(input: {
   openPrs: number | undefined; coreBuilds: number; rows: readonly BuildShareRow[]; now: number;
   policy: ProductBuildSharePolicy; spent?: ReadonlySet<string>;
 }): ProductShareHold | undefined {
-  const { openPrs, coreBuilds, now, policy } = input;
+  const { openPrs, coreBuilds, now, policy, spent = new Set<string>() } = input;
   if (openPrs === undefined || openPrs >= policy.belowOpenPrs) return undefined;
   const products = input.rows.filter((row) => buildShareRole(row.repo) === "product");
   const waiting = products
     .flatMap((row) => row.waitingSince !== null && Math.abs(now - Date.parse(row.publishedAt)) <= WAIT_ROW_FRESH_MS &&
-      !input.spent?.has(waitKey(row.repo, row.waitingSince)) ? [{ repo: row.repo, since: row.waitingSince }] : [])
+      !spent.has(waitKey(row.repo, row.waitingSince)) ? [{ repo: row.repo, since: row.waitingSince }] : [])
     .sort((a, b) => a.since.localeCompare(b.since))[0];
   if (waiting === undefined) return undefined;
   const productBuilds = products.reduce((sum, row) => sum + row.startedAt.filter((at) => inWindow(Date.parse(at), now)).length, 0);
@@ -120,6 +120,7 @@ export function createBuildShareBook(options: BuildShareOptions): BuildShareBook
       if (row === undefined) fail("parse", name);
       return row;
     } catch (error) {
+      // An absent file is a daemon that has built nothing yet. Any other failure is ledgered, and both mean no product waits.
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") fail("read", error);
       return undefined;
     }
@@ -139,6 +140,7 @@ export function createBuildShareBook(options: BuildShareOptions): BuildShareBook
         waitingSince: waitingSinceMs === undefined ? null : iso(waitingSinceMs) };
       writeAtomic(join(dir, file), `${JSON.stringify(row)}\n`);
     } catch (error) {
+      // The failure is ledgered and the build goes on: a share that cannot be written must never stop a build.
       fail("publish", error);
     }
   };
@@ -163,6 +165,7 @@ export function createBuildShareBook(options: BuildShareOptions): BuildShareBook
       try {
         names = readdirSync(dir).filter((name) => name.endsWith(".json") && name !== file);
       } catch (error) {
+        // An absent directory is a host where no daemon has built yet. Any other failure is ledgered, and core builds as before.
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") fail("list", error);
       }
       const rows = names.flatMap((name) => readRow(name) ?? []);
