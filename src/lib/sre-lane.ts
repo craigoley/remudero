@@ -115,7 +115,12 @@ export interface IncidentLedgerEvent {
   templateId?: unknown;
   /** W1-T13131: the reporting source the row names; a template must declare it. */
   source?: string;
+  /** W1-T18463: a flow row's own fields as text, unchecked — the flow template's policies decide what is printed. */
+  flow?: Readonly<Record<string, string>>;
 }
+
+/** The fields a flow detector writes beside a finding's name. */
+const FLOW_ROW_FIELDS = ["subject", "population", "measured", "bound"] as const;
 
 /** One `incident.event`/`incident.sampled` ledger row (loosely typed like the rest of this repo's
  *  ledger readers: any object, since a torn or foreign line must never throw mid-scan) reduced to
@@ -138,7 +143,9 @@ export function incidentEventFromLedgerRow(row: Record<string, unknown>, instanc
   // W1-T13131: the row's own template id, unchecked; admitTemplatedEvents resolves it (or binds this lane's own kinds).
   const template = row.template_id === undefined ? {} : { templateId: row.template_id };
   const source = typeof row.source === "string" ? { source: row.source } : {};
-  return { fingerprint, ts, kind, name, message, route, sha, instance, ...key, ...template, ...source };
+  const flow = kind !== "flow" ? {} : { flow: Object.fromEntries(FLOW_ROW_FIELDS.flatMap((field) =>
+    typeof row[field] === "string" || typeof row[field] === "number" ? [[field, String(row[field])]] : [])) };
+  return { fingerprint, ts, kind, name, message, route, sha, instance, ...key, ...template, ...source, ...flow };
 }
 
 /** One reported in-app frame — mirrors {@link import("./incident-events.js").IncidentEventFrame}
@@ -457,7 +464,7 @@ function incidentFeedbackRaw(evidence: IncidentEvidence, admitted: AdmittedIncid
 export interface AdmittedIncident {
   template: IncidentTemplate;
   sources: Set<string>;
-  /** W1-T17900: each intervention's raw fields by its key, so a repeat routing is one sample. Unchecked values: only
+  /** W1-T17900: each intervention's (W1-T18463: and flow finding's) raw fields by its key, so a repeat routing is one sample. Unchecked values: only
    *  {@link renderIncidentPublication}'s policies decide what is printed. */
   samples: Map<string, IncidentSample>;
 }
@@ -535,6 +542,10 @@ export function admitTemplatedEvents(
     if (fields !== undefined) {
       const { atMs, ...values } = fields;
       bound.samples.set(event.interventionKey!, { atMs, values: { ...values, cause: event.name } });
+    }
+    // W1-T18463: a finding's own row is its sample. One read twice is the same finding at the same instant.
+    if (event.flow !== undefined) {
+      bound.samples.set(JSON.stringify([event.name, event.flow.subject, event.ts]), { atMs: event.ts, values: { ...event.flow, finding: event.name } });
     }
     admitted.set(resolved.group, bound);
     eligible.push(resolved.group === event.fingerprint ? event : { ...event, fingerprint: resolved.group });

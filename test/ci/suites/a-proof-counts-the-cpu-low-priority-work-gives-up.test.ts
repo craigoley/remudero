@@ -74,7 +74,7 @@ test("W1-T18014 criterion 2: the wait row names the cores given up", async () =>
   const fixture = host(1, () => MEASURED);
   try {
     (await acquireProofCpuAdmission(fixture.value)).release();
-    assert.deepEqual(fixture.rows, [{ cpu_stall_percent: 91, cores: 8, width: 3, in_flight: 1, wait_ms: 1_000, given_up_cores: 3.11 }]);
+    assert.deepEqual(fixture.rows, [{ cpu_stall_percent: 91, cores: 8, width: 3, in_flight: 1, wait_ms: 1_000, place_free_ms: 0, given_up_cores: 3.11 }]);
   } finally {
     fixture.cleanup();
   }
