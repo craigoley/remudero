@@ -4,10 +4,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { FIX_LANE_CODE, FIX_LANE_LADDER } from "#src/lib/fix-lane-gardener.js";
 import { draftShard, episodesOf, FLOW_LADDER, ladderOf, markEligibility, type FlowAction, type LadderKind } from "#src/lib/flow-remedy-gardener.js";
-import { prCauseClass } from "#src/lib/operator-interventions.js";
+import { prCauseClass, ruleSuiteOfCause } from "#src/lib/operator-interventions.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
-import { ruleSuiteOfCause } from "#src/lib/rule-suite-cause.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
