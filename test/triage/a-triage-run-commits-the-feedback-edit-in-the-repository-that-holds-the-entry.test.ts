@@ -398,3 +398,20 @@ test("W1-T17970 invariant: an entry held in the code repository of a split insta
   assert.match(landed, /^status: rejected$/m, "positive control: the closure itself landed");
   assert.doesNotMatch(landed, /settled_reason/);
 });
+
+test("W1-T17969 criterion 4: triage closes an answer that a later one replaced, without a worker, and names the later one", async (t) => {
+  const f = fixture(t);
+  const add = gitRepo({ cloneFrom: f.privateOrigin.dir, scope: t });
+  const path = join(add.dir, REL);
+  writeFileSync(path, readFileSync(path, "utf8") + "reply_to: fb-the-question\n");
+  writeFileSync(join(add.dir, "plan", "feedback", "fb-later.yaml"), `id: fb-later\nts: '2026-12-21T21:32:01.000Z'\nraw: the later answer\nattachments: []\norigin: issue\nstatus: new\nproposal_pr: null\nreply_to: ${ID}\ncorrects: ${ID}\n`);
+  add.git("add", "-A"); add.git("commit", "--quiet", "-m", "chore: seed a corrected answer"); add.git("push", "--quiet", "origin", "main");
+  f.privateClone.git("fetch", "--quiet", "origin");
+  const result = await f.run();
+  assert.equal(result.error, undefined);
+  assert.equal(result.code, 0);
+  assert.equal(f.spawns(), 0, "no worker is paid for an answer that no longer stands");
+  const landed = f.privateOrigin.git("show", `${LANDING_BRANCH}:${REL}`);
+  assert.match(landed, /^status: rejected$/m);
+  assert.match(landed, /^settled_reason: "?replaced by the later answer feedback#fb-later"?$/m);
+});

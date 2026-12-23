@@ -39,6 +39,7 @@ export type { FixRoundLanding, GeneratorFixResult, FixRungGateRemedyScopeDeadloc
 let cachedFixCommandHost: FixCommandHost | undefined;
 
 import {
+  reviewOptionFlags as reviewOptionFlagsFromModule,
   reviewOptionsFromFlags as reviewOptionsFromFlagsFromModule,
   reviewerFreshnessForPublication as reviewerFreshnessForPublicationFromModule,
   ownStartFreshness as ownStartFreshnessFromModule,
@@ -408,6 +409,7 @@ import type { SelectorEdgeLanding, SelectorShadowMainFailures } from "./lib/sele
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
 import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.js";
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
+import { cliInvocationTarget } from "./lib/operator-interventions.js";
 import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
 import { productionBacklogGarden } from "./lib/backlog-gardener.js";
@@ -790,7 +792,7 @@ import {
   listFeedback,
   parseFeedbackAddArgs,
   proposeFeedbackWithSummary,
-  readFeedbackEntry, readFeedbackReplyChain,
+  readFeedbackCorrection, readFeedbackEntry, readFeedbackReplyChain,
   readLandedFeedbackEntry,
   feedbackEntryRepoPath,
   readFeedbackRecordText,
@@ -2322,20 +2324,14 @@ function acceptedReviewAttemptId(value: unknown, prNumber?: number): string | un
     (prNumber === undefined || value.startsWith(`review-PR${prNumber}-`)) ? value : undefined;
 }
 
-export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders">): string[] {
-  const attemptId = acceptedReviewAttemptId(opts.reviewAttemptId);
-  return [
-    ...(opts.planOnlyFiling === undefined ? [] : [opts.planOnlyFiling ? "--plan-only-filing" : "--not-plan-only-filing"]),
-    ...(opts.executionMode === undefined ? [] : ["--execution-mode", opts.executionMode]),
-    ...(attemptId === undefined ? [] : ["--review-attempt-id", attemptId]),
-    ...(opts.excludeProviders?.length ? ["--exclude-providers", [...new Set(opts.excludeProviders)].join(",")] : []),
-  ];
+export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen">): string[] {
+  return reviewOptionFlagsFromModule(reviewCommandHost(), opts);
 }
 
 /** W1-T9727 — a fresh-tree review child is handed no start reading, so it takes its own (see {@link reviewCommand}). */
 export const JUDGE_AT_OWN_START_FLAG = "--judge-at-own-start";
 
-export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders"> {
+export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen"> {
   return reviewOptionsFromFlagsFromModule(reviewCommandHost(), rest);
 }
 
@@ -35170,6 +35166,16 @@ async function triageCommandLocked(
       return 2;
     }
 
+    // W1-T17969: a corrected answer that nothing acted on yet is closed, so no task is filed from it. Checked under the
+    // claim, so it never races this entry's own triage; a publication already committed is finished as before.
+    const correction = publication === undefined && entry.reply_to ? readFeedbackCorrection(listFeedback(entryRoot), feedbackId) : undefined;
+    if (correction !== undefined) {
+      triageEnding = "replaced by a later answer";
+      return await landTriageStatusOutcome({ worktreePath: entryRoot, repoDir, feedbackId, entry, grillIssueUrl: undefined,
+        decision: { action: "no_task", status: "rejected", detail: `replaced by the later answer feedback#${correction.id}` },
+        repository: `${owner}/${repo}`, threadStorePath: inboxThreadStorePath(config.root), queue, log, say });
+    }
+
     // Both first publication and recovery converge on the unchanged gate below. Recovery must
     // not mint again, respawn an Architect or fabricate a WorkerResult to reach that gate.
     let publicationOutcome: { prUrl: string; decision: Extract<TriageDecision, { action: "propose" }>; proposalTaskPath?: string };
@@ -44112,6 +44118,8 @@ function logCliInvocation(cmd: string | undefined, argv: string[], stateRootOver
     // verb (`rmd merge --help`) is not read as a hand intervention by the deriver.
     const recognised = COMMANDS.some((c) => c.name === cmd);
     const runId = `CLI-${Date.now()}`;
+    // W1-T17899: a hand-run review or release names its pull request or task, the only two argument shapes ever recorded.
+    const target = cliInvocationTarget(cmd, argv, () => resolveOwnerRepo().repo);
     appendLedger(ledgerPathFor(config), {
       run_id: runId,
       task_id: "CLI",
@@ -44119,6 +44127,7 @@ function logCliInvocation(cmd: string | undefined, argv: string[], stateRootOver
       verb: cmd ?? "(none)",
       recognised,
       argv_shape: argv.map((a) => (a.startsWith("-") ? a : "<arg>")),
+      ...(target === undefined ? {} : { target }),
     });
     outcome = { ledgerPath, runId, verb: cmd ?? "(none)", recognised, dispatched: false };
     pendingCliOutcome = outcome;

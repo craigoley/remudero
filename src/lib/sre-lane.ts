@@ -47,6 +47,8 @@ import {
   interventionLedgerLine,
   INTERVENTION_INCIDENT_KIND,
   OPERATOR_INTERVENTION_STEP,
+  PR_DISPOSITION_STEP,
+  targetedPullRequest,
   type OperatorInterventionRow,
 } from "./operator-interventions.js";
 
@@ -587,6 +589,8 @@ export type SreLaneInput = Pick<FleetLaneDeps, "stateDir" | "mergedLastDay" | "c
   /** W1-T14005 seam: the intervention incident.event rows written since an instant, rotated ones included. Absent,
    *  {@link readInterventionRoutingHistory} over `stateDir`'s ledger union. */
   readRoutingHistory?: InterventionRoutingHistory;
+  /** W1-T17899 seam: a hand review's pull request dispositions. Absent, one read of `stateDir`'s ledger union. */
+  readDispositions?: DispositionReader;
   detectors?: readonly FleetFlowDetector[];
   readFlowRows?: FleetFlowInput["readRows"];
   writeFlowEvent?: FleetFlowInput["writeEvent"];
@@ -625,7 +629,7 @@ export async function runSreLanePass(deps: SreLaneInput): Promise<SreLanePass> {
     // W1-T8245: a foreign hold is judged by its idle cost against the instance's own automation holds, from the ledger.
     ...await evaluateForeignPauseDetectors({ ...flowInput, detectors }),
     // W1-T8264: every hand action is a cause-classed intervention, routed as one incident per class.
-    ...await routeOperatorInterventions({ ...flowInput, detectors, readRoutingHistory: deps.readRoutingHistory, log: deps.log }),
+    ...await routeOperatorInterventions({ ...flowInput, detectors, readRoutingHistory: deps.readRoutingHistory, readDispositions: deps.readDispositions, log: deps.log }),
   ];
   const store = readSreLaneStore(deps.stateDir);
   const withinDay = (ts: string) => now - Date.parse(ts) < DAY_MS;
@@ -1160,6 +1164,24 @@ function interventionMemoryKeep(memory: ReadonlyMap<string, number>, sinceMs: nu
   return new Map([...memory].filter(([, seenMs]) => seenMs >= sinceMs));
 }
 
+/** W1-T17899: how far before a hand review its pull request's last disposition is looked for. The sweep disposes every
+ *  open pull request on each full pass, so a day is many passes. */
+const DISPOSITION_LOOKBACK_MS = DAY_MS;
+
+/** W1-T17899: the `sweep.disposed` rows of these pull requests since an instant. */
+export type DispositionReader = (prs: ReadonlySet<number>, sinceMs: number) => Promise<ReadonlyArray<Record<string, unknown>>>;
+
+/** One read, kept by nothing: `sweep.disposed` is too frequent to join the lane's standing slice, and a hand review that
+ *  needs it comes a few times a day. */
+async function readPullRequestDispositions(stateDir: string, prs: ReadonlySet<number>, sinceMs: number, nowMs: number): Promise<Array<Record<string, unknown>>> {
+  const wanted = (rows: Array<Record<string, unknown>>) => rows.filter((r) => r.step === PR_DISPOSITION_STEP && prs.has(Number(r.pr_number)));
+  const result = await readLedgerUnionRecordsMemoized(stateDir, createLedgerRotationMemo(wanted, { pattern: /"step"\s*:\s*"sweep\.disposed"/ }), {
+    since: fixedClock(sinceMs).iso(), rotationWindowMs: Math.max(DISPOSITION_LOOKBACK_MS, nowMs - sinceMs), step: PR_DISPOSITION_STEP, refuseIncomplete: true,
+  });
+  if (!result.ok) throw new Error(`Pull request dispositions unreadable: ${result.unread.join(", ")}`);
+  return wanted(result.rows);
+}
+
 /**
  * Derive the control-surface interventions from the ledger, write each new one as an `operator.intervention` row,
  * and route every intervention (control and the PR-surface rows the fix-lane gardener wrote) as ONE
@@ -1167,7 +1189,7 @@ function interventionMemoryKeep(memory: ReadonlyMap<string, number>, sinceMs: nu
  * store, keyed by {@link interventionKey}: a re-read of the same window never routes a second event.
  */
 export async function routeOperatorInterventions(
-  input: FleetFlowInput & { readRoutingHistory?: InterventionRoutingHistory; log?: SreLaneInput["log"] },
+  input: FleetFlowInput & { readRoutingHistory?: InterventionRoutingHistory; readDispositions?: DispositionReader; log?: SreLaneInput["log"] },
 ): Promise<LedgerLine[]> {
   const sinceMs = input.nowMs - INTERVENTION_WINDOW_MS;
   let rows: readonly Record<string, unknown>[];
@@ -1234,8 +1256,24 @@ export async function routeOperatorInterventions(
   // A row already in the ledger, or already routed, is never written a second time (a reader that lags the
   // pass's own writes must not mint it again).
   const recorded = new Set([...all.keys(), ...routed.keys()]);
-  for (const derived of deriveControlInterventions(rows.filter((r) => r.step !== OPERATOR_INTERVENTION_STEP))) {
+  const controls = rows.filter((r) => r.step !== OPERATOR_INTERVENTION_STEP);
+  let interventions = deriveControlInterventions(controls, "unread");
+  // W1-T17899: a new hand review's cause is its pull request's last disposition, read only when there is such a review.
+  const reviews = interventions.filter((i) => i.action === "cli.review" && targetedPullRequest(i.target) !== undefined && !recorded.has(interventionKey(i)));
+  if (reviews.length) {
+    const prs = new Set(reviews.map((i) => targetedPullRequest(i.target)!));
+    const since = Math.min(...reviews.map((i) => Date.parse(i.at))) - DISPOSITION_LOOKBACK_MS;
+    try {
+      const found = await (input.readDispositions ?? ((p, s) => readPullRequestDispositions(input.stateDir, p, s, input.nowMs)))(prs, since);
+      interventions = deriveControlInterventions([...controls, ...found]);
+    } catch (error) {
+      input.log?.("sre_lane.dispositions_unread", { reviews: reviews.length, error: String((error as Error)?.message ?? error) });
+    }
+  }
+  for (const derived of interventions) {
     const key = interventionKey(derived);
+    // The recorded row keeps the cause it was written with: a later pass does not read its pull request again.
+    if (derived.action === "cli.review" && all.has(key)) continue;
     if (!recorded.has(key)) {
       write(interventionLedgerLine(derived));
       carried.set(key, latestMs(carried.get(key), input.nowMs));

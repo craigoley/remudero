@@ -309,7 +309,7 @@ import { parseReviewDecisionRecord, recordedDecisionRefusal, REVIEW_POST_RECORD_
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
-import type { PlanLintOutcome } from "./review.js";
+import type { PlanLintOutcome, SuiteRegistryTarget } from "./review.js";
 import type {
   ArmDecision,
   AutomergeHold,
@@ -527,6 +527,9 @@ export type { WorkflowRunObservation } from "./workflow-run.js";
 
 export interface ReviewReuseDiscriminationInput {
   prior: ReviewVerdict;
+  /** W1-T18322: the repository under review, which names the suite roots and runner a `unit test:` proof runs with. Required,
+   *  since the parser reads a missing one as this repository and finds none of a Vitest repository's tests. */
+  target: SuiteRegistryTarget;
   diff: string;
   report: string;
   headCheckoutDir: string;
@@ -581,6 +584,7 @@ function prepareReviewReuse(input: ReviewReuseDiscriminationInput):
 
 function reviewReuseEvidence(input: ReviewReuseDiscriminationInput): ReviewEvidence {
   return {
+    target: input.target,
     diff: input.diff,
     report: input.report,
     semantic: input.prior.criteria.map((criterion) => (criterion.met ? undefined : false)),
@@ -730,7 +734,7 @@ function assessReviewReuse(
   }
 
   for (const criterion of criteria) {
-    const whitelisted = parseWhitelistedProof(criterion.proof);
+    const whitelisted = parseWhitelistedProof(criterion.proof, input.target);
     if (whitelisted?.kind === "test" && input.baseIsCheckout !== true) {
       return { ok: false, reason: `unit-test base discrimination is unavailable for ${criterion.claim}` };
     }
@@ -4721,6 +4725,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         let launchHold: string | undefined;
         const hosted = mode.kind === "full-review"
           ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane, admittedAtMs,
+            noPassWhenChosen: pr.reviewState !== "success",
             beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
           }) : undefined;
         if (hosted !== undefined) {
@@ -25787,6 +25792,8 @@ export interface DetachedWorkHost {
     reviewAttemptId: string | undefined;
     planLane?: boolean;
     admittedAtMs?: number;
+    /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
+    noPassWhenChosen?: boolean;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
