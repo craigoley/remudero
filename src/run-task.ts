@@ -2096,8 +2096,19 @@ class UnprovenFreshTreeError extends RmdError {
   constructor(message: string) { super("git", GENERIC_EXIT_CODE, message); }
 }
 
+function prepareFreshTreeToolchain(repoDir: string, worktreePath: string): boolean {
+  if (!prepareWorktreeToolchain(repoDir, worktreePath)) return false;
+  matchTreePackages(repoDir, worktreePath, () => {
+    const config = loadConfig();
+    return { depsRoot: join(config.root, "deps"), log: (step, fields) => appendLedger(ledgerPathFor(config), {
+      run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
+    }) };
+  });
+  return true;
+}
+
 function makeTreeRunnable(repoDir: string, deps: FreshTreeTools, prefix: string, worktree: string): void {
-  if (!(deps.prepareWorktree ?? prepareWorktreeToolchain)(repoDir, worktree)) {
+  if (!(deps.prepareWorktree ?? prepareFreshTreeToolchain)(repoDir, worktree)) {
     throw new Error(`${prefix} worktree at ${worktree} has no runnable canonical node_modules link`);
   }
 }
@@ -3036,7 +3047,7 @@ export function handedOffHeadRiskJudge(
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
 import { DEFAULT_PRUNE_GRACE_MS, ghJson, parseFollowups, parseReport, pruneStaleRuns, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type WorkerResult, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
-import { healedReviewerTreeTools, readTaskInputAnswer, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
+import { healedReviewerTreeTools, readTaskInputAnswer, matchTreePackages, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory,
   runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge,

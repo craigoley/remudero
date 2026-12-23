@@ -124,7 +124,7 @@ import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntime
 import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
-import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { foreignPackage, hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
@@ -6627,6 +6627,18 @@ export function reprovisionWorktreeDependencies(
   }
   opts.log?.("deps.reprovisioned", { package: name.name, worktreePath, from_hash: fromHash, to_hash: toHash, reason, node_modules: tree });
   return { kind: "reprovisioned", fromHash, toHash, nodeModules: tree };
+}
+
+/** W1-T18437: a tree cut at origin/main links the daemon's own packages, and those are older after a package upgrade until the
+ *  daemon restarts. On 2026-12-23 every review child of such a daemon died at import. A tree that needs another version of a
+ *  package gets the set keyed by its own lock file, installed once under the deps root; when that fails the tree is refused. */
+export function matchTreePackages(repoDir: string, worktreePath: string, opts: () => WorktreeAddDepsArg): void {
+  const foreign = foreignPackage(worktreePath);
+  if (foreign === undefined) return;
+  const outcome = reprovisionWorktreeDependencies(repoDir, worktreePath, `fresh origin/main tree: ${foreign}`, opts());
+  if (outcome.kind === "failed") {
+    throw new Error(`${worktreePath}: ${foreign}, and its own set could not be installed (${outcome.stage}): ${outcome.reason}`);
+  }
 }
 
 /** Is `glob` a workspace pattern this repo's workspace-linking is willing to read? Only a normalized relative path
