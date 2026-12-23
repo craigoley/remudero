@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { sourceCanHoldTitle } from "#src/lib/proof-test-titles.js";
+import { NAMED_TITLE_RE, STRING_LITERAL_RE, TITLE_HOLE_RE, sourceCanHoldTitle } from "#src/lib/proof-test-titles.js";
 import { certainHeadRefusals, execWhitelistedProof, execWhitelistedProofAsync, parseWhitelistedProof } from "#src/lib/review.js";
 import { inlineJudgedTally } from "#test/helpers/judged-pool-run.js";
 import { closestTestTitle, withClosestTitle } from "#scripts/lib/closest-test-title.mjs";
@@ -85,4 +85,19 @@ test("W1-T18474: a title taken from a name keeps its file in the run, and short 
   assert.equal(sourceCanHoldTitle('it("opens", () => {});', "Inbox opens"), false);
   assert.equal(closestTestTitle(['it("a b c d", () => {'], "a b c x"), "a b c d");
   assert.equal(closestTestTitle(["const a = 1;"], "a b c x"), undefined);
+});
+
+test("W1-T18474: the three patterns that read a title accept what a runner fills in and refuse plain code", () => {
+  assert.equal(STRING_LITERAL_RE.exec("const count = total + 1;"), null);
+  assert.equal(STRING_LITERAL_RE.exec("const open = 'no end"), null);
+  assert.ok(STRING_LITERAL_RE.exec("it('says it\\'s done', run)"));
+  STRING_LITERAL_RE.lastIndex = 0;
+
+  assert.equal(TITLE_HOLE_RE.test("a plain title that costs 5 $ or 10 %"), false);
+  assert.equal(TITLE_HOLE_RE.test("a title for ${name}"), true);
+  assert.equal(TITLE_HOLE_RE.test("a title for %s"), true);
+
+  assert.equal(NAMED_TITLE_RE.test("it('a quoted title', run)"), false);
+  assert.equal(NAMED_TITLE_RE.test("it.each(rows)('a quoted title', run)"), false);
+  assert.equal(NAMED_TITLE_RE.test("it(TITLES[0], run)"), true);
 });

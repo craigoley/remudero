@@ -11,13 +11,13 @@
 const MIN_FIXED_PART = 12;
 
 /** A quoted string on one line, with its escapes. */
-const STRING_LITERAL_RE = /(["'`])((?:\\.|(?!\1)[^\\\n])*)\1/g;
+export const STRING_LITERAL_RE = /(["'`])((?:\\.|(?!\1)[^\\\n])*)\1/g;
 
 /** What a runner replaces in a title: `${…}`, a printf or `$name` field of a test table, and an escaped character. */
-const TITLE_HOLE_RE = /\$\{[^}]*\}|%[a-zA-Z#]|\$[A-Za-z_][\w.]*|\\./;
+export const TITLE_HOLE_RE = /\$\{[^}]*\}|%[a-zA-Z#]|\$[A-Za-z_][\w.]*|\\./;
 
 /** A test whose title is a plain name, such as `it(title, …)`: the text can live in another file. */
-const NAMED_TITLE_RE = /\b(?:test|it|describe)(?:\.\w+)*\(\s*[A-Za-z_$][\w.$]*(?:\[[^\]]*\])?\s*,/;
+export const NAMED_TITLE_RE = /\b(?:test|it|describe)(?:\.\w+)*\(\s*[A-Za-z_$][\w.$]*(?:\[[^\]]*\])?\s*,/;
 
 /** Can a title declared in this test file's `source` render to `label`? False only when no string in it fits. */
 export function sourceCanHoldTitle(source: string, label: string): boolean {
