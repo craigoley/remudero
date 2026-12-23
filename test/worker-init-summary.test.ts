@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { collectWorkerResult, workerLedgerFields } from "#src/lib/worker.js";
+import { collectWorkerResult, workerEvidenceFields, workerLedgerFields } from "#src/lib/worker.js";
 
 async function collect(events: unknown[]) {
   return collectWorkerResult((async function* () {
@@ -14,7 +14,7 @@ test("SDK init evidence reaches the real stream collector and ledger as names on
     apiKeySource: "secret-auth-field", env: { TOKEN: "secret-token" }, prompt: "private-prompt",
     mcp_servers: [{ name: "github", status: "connected", config: { url: "private-url" } }],
     tools: ["Read", "Bash", "mcp__github__issues", "mcp__github__issues"] }]);
-  const summary = workerLedgerFields(result).sdk_init_summary;
+  const summary = workerEvidenceFields(result).sdk_init_summary;
   assert.equal(summary.state, "observed");
   assert.equal(summary.source, "claude-sdk-system-init");
   assert.deepEqual(summary.serverNames.names, ["github"]);
@@ -25,17 +25,17 @@ test("SDK init evidence reaches the real stream collector and ledger as names on
 });
 
 test("missing SDK init is unavailable while a supplied empty inventory is measured empty", async () => {
-  const absent = workerLedgerFields(await collect([])).sdk_init_summary;
+  const absent = workerEvidenceFields(await collect([])).sdk_init_summary;
   assert.equal(absent.state, "unavailable");
   assert.equal(absent.serverNames.inputEntries, null);
-  const empty = workerLedgerFields(await collect([{ type: "system", subtype: "init", mcp_servers: [], tools: [] }])).sdk_init_summary;
+  const empty = workerEvidenceFields(await collect([{ type: "system", subtype: "init", mcp_servers: [], tools: [] }])).sdk_init_summary;
   assert.equal(empty.state, "observed");
   assert.equal(empty.serverNames.inputEntries, 0);
   assert.deepEqual(empty.mcpToolNames.names, []);
 });
 
 test("malformed init fields remain partial and never become a no-connections claim", async () => {
-  const row = workerLedgerFields(await collect([{ type: "system", subtype: "init", mcp_servers: "not-an-array" }])).sdk_init_summary;
+  const row = workerEvidenceFields(await collect([{ type: "system", subtype: "init", mcp_servers: "not-an-array" }])).sdk_init_summary;
   assert.equal(row.state, "partial");
   assert.equal(row.serverNames.state, "unavailable");
   assert.equal(row.mcpToolNames.inputEntries, null);
@@ -82,8 +82,9 @@ test("system status, assistant messages and a repeated init cannot replace the f
 test("legacy and other-provider ledger projections distinguish unknown from unsupported without changing provider", async () => {
   const base = await collect([]);
   delete base.initSummary;
-  assert.equal(workerLedgerFields(base).sdk_init_summary.state, "unavailable");
-  const codex = workerLedgerFields({ ...base, provider: "codex", model: "sonnet", routedModel: "gpt-5.3-codex" });
+  assert.equal(workerEvidenceFields(base).sdk_init_summary.state, "unavailable");
+  const codexResult = { ...base, provider: "codex" as const, model: "sonnet", routedModel: "gpt-5.3-codex" };
+  const codex = { ...workerLedgerFields(codexResult), ...workerEvidenceFields(codexResult) };
   assert.equal(codex.sdk_init_summary.state, "not-applicable");
   assert.equal(codex.provider, "codex");
   assert.equal(codex.routed_model, "gpt-5.3-codex");
