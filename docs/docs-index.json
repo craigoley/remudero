@@ -1084,7 +1084,7 @@
     {
       "path": "docs/forensics/refs-rmd-id-remote-acceptance-probe.md",
       "title": "refs/rmd-id remote acceptance: sentinel push probe",
-      "summary": "One run tried to create a throwaway `refs/rmd-id/` sentinel on origin from a sandboxed worker shell.",
+      "summary": "Origin accepts a create-if-absent push to a throwaway `refs/rmd-id/` sentinel, and its delete, from the fleet App credential.",
       "grepHint": "refs/rmd-id remote acceptance: sentinel push probe"
     },
     {
