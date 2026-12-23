@@ -421,6 +421,17 @@ async function readBoundPendingClaimStatus(owner: string, repo: string, sha: str
   }
 }
 
+/** W1-T18515: the head's status as GitHub has it now. Undefined when that read fails: the claim then makes its own plain read. */
+async function readFreshStatusForClaim(owner: string, repo: string, sha: string, read: GhApiFetcher):
+  Promise<{ combined: unknown; reason?: never } | undefined> {
+  try {
+    return { combined: await read(combinedStatusRestArgs(owner, repo, sha)) };
+  } catch (error) {
+    console.error(`rmd review: the fresh review status was not read: ${JSON.stringify(String((error as Error)?.message ?? error))}`);
+    return undefined;
+  }
+}
+
 /** W1-T14156: the `rmd review` verb runs the model reviewer unless its caller chose a mode. */
 export function operatorReviewArgs(rest: string[]): string[] {
   return rest.includes("--execution-mode") ? rest : [...rest, "--execution-mode", "semantic"];
@@ -5087,8 +5098,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         onUnreadLive: () => { claimHeld = "the action-time review ledger could not be read"; },
       });
       const hasClaim = claimLedger.some(row => row.step === "review.pending_posted");
-      const checkedStatus = hasClaim ? await readBoundPendingClaimStatus(owner, repo, view.headRefOid,
-        deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) : undefined;
+      const readFresh: GhApiFetcher = deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
+      // W1-T18515: a claim made on another machine leaves no row here, so the status is read fresh without one too.
+      const checkedStatus = hasClaim ? await readBoundPendingClaimStatus(owner, repo, view.headRefOid, readFresh)
+        : deps.fetchPendingStatus === undefined && isTestRunner() ? undefined
+        : await readFreshStatusForClaim(owner, repo, view.headRefOid, readFresh);
       claimHeld ??= checkedStatus?.reason;
       const claim = claimHeld !== undefined ? undefined : await postReviewPendingDep({
         owner,

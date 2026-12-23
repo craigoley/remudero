@@ -75,11 +75,11 @@ import { DEPENDABOT_REPAIR_SNAPSHOT_MAX_AGE_MS } from "../../lib/dep-review.js";
 import { singleFlightSpoolDrain, startSpoolDrainTimer, withEscalationSpoolDrain } from "../../lib/host-escalation-spool.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { instanceRegistryRuntimePresent, ledgerSelectedRegistryReadTimeouts, selectedInstanceRegistryEnvPath, withInstanceRegistryRuntime } from "../../lib/instance-registry-selection.js";
-import { escalate, escalateWithJudge, escalationIssueRepositories, realEscalationJudge, ghIssueGateway, ghIssueGatewayAsync, type Escalation, type EscalationJudgeVerdict } from "../../lib/escalate.js";
-import { boardPrsRestArgs, createGhCallPacer, prStateFromRest, singlePrRestArgs } from "../../lib/open-prs-rest.js";
+import { escalate, escalateWithJudge, escalationIssueRepositories, realEscalationJudge, ghIssueGateway, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type EscalationJudgeVerdict } from "../../lib/escalate.js";
+import { boardPrsRestArgs, createGhCallPacer, prStateFromRest, singlePrRestArgs, type RestPullRow } from "../../lib/open-prs-rest.js";
 import { buildMainHealthRung } from "../../lib/main-health-rung.js";
 import { ghEscalationAnswerGateway } from "../../lib/escalation-answers.js";
-import { feedbackLandingSweepRungs, type LandingReviewRequest } from "../../lib/feedback-landing.js";
+import { feedbackLandingSweepRungs, stagedTaskFiles, type LandingReviewRequest } from "../../lib/feedback-landing.js";
 import { readAffectedSuitesInputAsync } from "../../lib/affected-suites.js";
 import { parseProposalRegistry } from "../../lib/inbox.js";
 import { appendLedger, markDaemonProcessActor } from "../../lib/ledger.js";
@@ -128,6 +128,8 @@ import { focusGateFor } from "../../lib/focus-gardener.js";
 import { captureHeavyNewBuildStartupGate } from "../../lib/heavy-ready-startup.js";
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { startHoldReadinessObserver } from "../../lib/hold-readiness.js";
+import { startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
+import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { mainEvidenceReader } from "../../lib/stall-verifier.js";
 import { step } from "../../lib/git-push.js";
 import { ensureWorkerKeychain, sweepStaleWorkerHomes, workerKeychainPaths } from "../../lib/worker-home.js";
@@ -1083,6 +1085,29 @@ export function daemonTargetCheckoutRoot(target: { repo: string; isSelf: boolean
  */
 type RunBranchSyncExec = (cmd: string, args: string[], opts: { encoding: "utf8"; cwd: string }) => string;
 type RunBranchAsyncExec = (cmd: string, args: string[], opts: { encoding: "utf8"; cwd: string; timeout: number; killSignal: "SIGKILL" }) => Promise<{ stdout: string }>;
+
+/** The production ports of {@link releaseFinishedHolds}: the sealed ops landing, core's pull requests and the operator's alerts. */
+export function daemonHoldRelease(o: {
+  destination: HoldReleasePorts["destination"]; openPullRequests: HoldReleasePorts["openPullRequests"]; coreCheckout: string; stateRoot: string; owner: string; repo: string;
+  ledgerPath: string; runId: string; log: HoldReleasePorts["log"];
+}, io: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & { issues?: AsyncIssueGateway; fetch?: (args: string[]) => Promise<unknown> } = {}): HoldReleasePorts {
+  const { issues, fetch = ghJsonAsync, ...landing } = io;
+  return {
+    destination: o.destination, openPullRequests: o.openPullRequests, coreCheckout: o.coreCheckout, log: o.log,
+    pullRequest: async (number) => {
+      try {
+        const row = await fetch(singlePrRestArgs(o.owner, o.repo, number)) as RestPullRow;
+        return { state: prStateFromRest(row), branch: row.head?.ref ?? "", draft: row.draft !== false,
+          ownRepository: row.head?.repo?.full_name?.toLowerCase() === `${o.owner}/${o.repo}`.toLowerCase() };
+      } catch {
+        return undefined; // unreadable: the hold stays and the next pass asks again
+      }
+    },
+    staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
+    land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),
+    report: (escalation) => tryEscalateAsync(escalation, { issues: issues ?? ghIssueGatewayAsync(o.owner, o.repo), ledgerPath: o.ledgerPath, runId: o.runId }),
+  };
+}
 
 /** W1-T13671: the tick's live PR state over the async transport, the same REST row and fold as
  *  run-task.ts's ghLiveStateByNumberAsync; a failed read is unknown (`undefined`). */
@@ -2579,8 +2604,17 @@ export async function daemonCommand(
   cleanup.push({ resource: "sigint_listener", close: () => { process.removeListener("SIGINT", onSignal); } });
   process.on("SIGTERM", onSignal);
   cleanup.push({ resource: "sigterm_listener", close: () => { process.removeListener("SIGTERM", onSignal); } });
-  const holdReadiness = startHoldReadinessObserver({ planCheckout: daemonTargetCheckoutRoot(target, config.root), creditCheckouts: [repoRoot], log });
-  cleanup.push({ resource: "hold_readiness_observer", close: () => holdReadiness.close() });
+  // Core's queued tasks live in its private catalog, so its holds are read there; one daemon ends them, so no two race.
+  const holdCatalog = (): PlanDestinationRepository | undefined => {
+    const named = target.isSelf ? planDestinationRepository(join(config.root, "state")) : undefined;
+    return named?.outcome === "named" ? named : undefined;
+  };
+  const holdReadiness = startHoldReadinessObserver({
+    planCheckout: holdCatalog()?.checkoutDir ?? daemonTargetCheckoutRoot(target, config.root), creditCheckouts: [repoRoot], log,
+  });
+  const holdRelease = startHoldRelease(daemonHoldRelease({ destination: holdCatalog, openPullRequests: () => lastOpenRows,
+    coreCheckout: repoRoot, stateRoot: config.root, owner: self.owner, repo: self.repo, ledgerPath, runId, log }));
+  cleanup.push({ resource: "hold_readiness_observer", close: () => holdReadiness.close() }, { resource: "hold_release", close: () => holdRelease.close() });
 
   log("daemon.start", {
     max: opts.max ?? null,
