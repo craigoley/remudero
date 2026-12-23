@@ -1486,7 +1486,7 @@ import {
   TaskAdmissionError,
 } from "./lib/plan.js";
 import { exitCodeFor, GENERIC_EXIT_CODE, RmdError } from "./lib/errors.js";
-import { flushThenExit } from "./lib/flush-exit.js";
+import { flushThenExit, outliveReader } from "./lib/flush-exit.js";
 import {
   DEFAULT_OVERLAP_WARNING_POLICY,
   declarationCountsByPath,
@@ -44809,6 +44809,8 @@ async function main(
   const [cmd, ...rest] = stripRepoRootFlag(process.argv.slice(2));
   if (cmd === "serve") markLedgerProcessActor("service");
   else if (cmd === "deploy-run") markLedgerProcessActor("host_automation");
+  // Only a fleet process passes this flag, and that process can exit before the review does.
+  else if (cmd === "review" && rest.includes(REVIEW_EXIT_CAUSE_FLAG)) outliveReader(process.stderr);
   else if (cmd === "daemon") {
     markDaemonProcessActor();
     // W1-T17385: an exception nothing catches ends the daemon with exit code 1; this leaves its row first. The listener
