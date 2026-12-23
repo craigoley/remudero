@@ -10399,7 +10399,7 @@ export interface OpenPrView {
    *  this, from the durable pending ledger row. */
   reviewPendingOwnerDead?: boolean;
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
-    "proof-withheld-exhausted" |
+    "proof-withheld-exhausted" | "task-record-readable" |
     "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished" |
     "hold-unread" | "hold-lifted" | "review-ended";
   reviewPendingOwnerGoneReason?: string;
@@ -16686,6 +16686,9 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
           if (pr.reviewPendingOwnerGone === "start-failed") {
             return `checks green, the pending review's reviewer failed to start (${pr.reviewPendingOwnerGoneReason}) and no review is running — re-running the review lane on #${pr.prNumber}`;
           }
+          if (pr.reviewPendingOwnerGone === "task-record-readable") {
+            return `checks green, the named task record now reads with no dispatch hold — re-running the review lane on #${pr.prNumber}`;
+          }
           if (pr.reviewPendingOwnerGone === "inconclusive-load") {
             return `checks green, its proof was inconclusive under host load and the host is quieter now — re-running the review lane on #${pr.prNumber}`;
           }
@@ -21625,7 +21628,7 @@ export function heartbeatRetryView<T extends SweepPrView>(pr: T, heartbeats: Rev
   if (beat.state === "fresh") {
     // W1-T18025: a run that still beats is running, whatever its status says.
     const held = { ...pr, reviewPendingHeartbeatFresh: reviewClaimBeatText(beat) };
-    return pr.reviewPendingOwnerGone !== "review-ended" ? held
+    return pr.reviewPendingOwnerGone !== "review-ended" && pr.reviewPendingOwnerGone !== "task-record-readable" ? held
       : { ...held, reviewPendingOwnerDead: undefined, reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined };
   }
   if (pr.reviewPendingOwnerDead === true) return pr;
