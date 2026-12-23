@@ -7,13 +7,12 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { reviewCommand, type ReviewCommandDeps, type ReviewCommandHost } from "#src/cli/commands/review.js";
+import { reviewCommand, reviewOptionFlags, reviewOptionsFromFlags, type ReviewCommandDeps, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import type { Config } from "#src/lib/config.js";
 import { postReviewPending } from "#src/lib/review.js";
 import { createDetachedWorkHost, runDetachedReview, type DetachedWorkSpec } from "#src/lib/run-child.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { buildSweepEffects, installDetachedWorkHost, installedDetachedWorkHost, restartDrainInventory, type OpenPrView } from "#src/lib/sweep.js";
-import { reviewOptionFlags, reviewOptionsFromFlags } from "#src/run-task.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -109,13 +108,13 @@ test("W1-T18278 criterion 1: a trusted pass posted between the choice and the st
 test("W1-T18278 criterion 2: the reading reaches a child review and a fresh-tree review", async (t) => {
   const opts = await chosenOptions(t, "none");
   assert.equal(opts.noPassWhenChosen, true);
-  assert.equal(reviewOptionsFromFlags(reviewOptionFlags(opts)).noPassWhenChosen, true, "a fresh-tree review is told by its flags");
+  assert.equal(reviewOptionsFromFlags(host, reviewOptionFlags(host, opts)).noPassWhenChosen, true, "a fresh-tree review is told by its flags");
 });
 
 test("W1-T18278 criterion 3: invariant:chosen-re-review-runs — a head whose reading showed a pass is reviewed as before", async (t) => {
   const opts = await chosenOptions(t, "success");
   assert.equal((opts as Partial<ReviewCommandDeps>).noPassWhenChosen, undefined);
-  assert.equal("noPassWhenChosen" in reviewOptionsFromFlags(reviewOptionFlags(opts)), false);
+  assert.equal("noPassWhenChosen" in reviewOptionsFromFlags(host, reviewOptionFlags(host, opts)), false);
   assert.deepEqual(await review(t, opts, record), { code: 0, posts: ["pending"], reviews: 1 });
 });
 

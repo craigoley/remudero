@@ -267,7 +267,18 @@ export function reviewPromptTemplate(): string {
 }
 
 /** W1-T18278 — how a fresh-tree review is told {@link ReviewCommandDeps.noPassWhenChosen}. */
-export const NO_PASS_WHEN_CHOSEN_FLAG = "--no-pass-when-chosen";
+const NO_PASS_WHEN_CHOSEN_FLAG = "--no-pass-when-chosen";
+
+export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen">): string[] {
+  const attemptId = host.acceptedReviewAttemptId(opts.reviewAttemptId);
+  return [
+    ...(opts.planOnlyFiling === undefined ? [] : [opts.planOnlyFiling ? "--plan-only-filing" : "--not-plan-only-filing"]),
+    ...(opts.executionMode === undefined ? [] : ["--execution-mode", opts.executionMode]),
+    ...(attemptId === undefined ? [] : ["--review-attempt-id", attemptId]),
+    ...(opts.excludeProviders?.length ? ["--exclude-providers", [...new Set(opts.excludeProviders)].join(",")] : []),
+    ...(opts.noPassWhenChosen === true ? [NO_PASS_WHEN_CHOSEN_FLAG] : []),
+  ];
+}
 
 export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "planLintRetryHead"> {
   const { JUDGE_AT_OWN_START_FLAG, acceptedReviewAttemptId } = host;
