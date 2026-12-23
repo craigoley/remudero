@@ -188,3 +188,70 @@ acceptance:
   - claim: the map states the false-positive set size, the threshold-live rows, and the total per class
     proof: "grep: false-positive set in docs/forensics/json-fixture-iso-map.md"
 ```
+
+## Recovered record 5 — W1-T15613
+
+**Source locator**
+
+`craigoley/remudero-ops@60293d8b7e184f171f3755ad4559afe35a16b5a9:plan/tasks.d/W1-T15613-make-the-process-cwd-census-fail-closed-for-a-foreign-owner-pid-namespac.yaml`
+(blob `c7428ad89e6635803c5bc90043f1f13d3b2abcf6`).
+
+The [ops shard](https://github.com/craigoley/remudero-ops/blob/60293d8b7e184f171f3755ad4559afe35a16b5a9/plan/tasks.d/W1-T15613-make-the-process-cwd-census-fail-closed-for-a-foreign-owner-pid-namespac.yaml)
+was read on 2026-12-23 through authenticated GitHub API reads at the catalog's
+`main` commit above. The `plan/tasks.d` tree listing at that commit was complete
+(`truncated: false`) and held one shard for this ID. The shard's own id line is:
+
+```yaml
+- id: W1-T15613
+```
+
+The text below is transcribed from that shard. It is not reconstructed from core
+PR #22758, its merged diff, or the run ledger. It is the shard as of the pinned
+commit and includes the 2026-12-18 scope amendment; earlier revisions of the
+shard were not read.
+
+**Original title (verbatim)**
+
+> Make the process cwd census fail closed for a foreign owner pid namespace
+
+**Original declared files (verbatim)**
+
+```yaml
+files:
+  - src/lib/process-cwd-census.ts
+  - test/ci/gates/make-the-process-cwd-census-fail-closed-for-a-foreign-owner-pid-namespac.test.ts
+  # scope-amendment (operator approved 2026-12-18, core #22758): the worktree reaper passes its own pid-namespace
+  # reader to the census, so one pass compares one namespace source
+  - src/lib/worker.ts
+```
+
+**Original scope and design (verbatim)**
+
+```text
+@not-a-rule-suite: this is a behavior test for the process cwd census, not a CI rule-suite or census-roster test.
+CREATES: test/ci/gates/make-the-process-cwd-census-fail-closed-for-a-foreign-owner-pid-namespac.test.ts
+RESEARCH ANSWER (source-based, not measured on a live host): `/proc` exposes processes in the census process's pid namespace, so a process in a sibling container sharing the worktrees root may be invisible. The existing census has clear, occupied, and unknown outcomes; bounded scans and unreadable proc/cwd paths already fail closed. Preserve those outcomes and the `onUnreadable` side effect for existing cases.
+Add injected owner-lock and own-pid-namespace readers; the owner-lock port is named readOwnerPidNs. No owner lock, a matching namespace, or an unreadable own namespace preserves the existing census answer. A different recorded namespace returns unknown with reason `foreign_pid_namespace`; it must never return clear. A namespace-less owner lock (written before W1-T14319, off Linux, or unreadable) keeps the existing census answer, so the worktree reaper still reaps aged dead-owner debris (W1-T156, W1-T175, W1-T381); operator ruling 2026-12-18, core #22758. The reaper in src/lib/worker.ts passes the pid-namespace reader it already uses to the census, so both read one namespace.
+INVARIANT legacy-census-preserved: absent, namespace-less or same-namespace owner locks and an unreadable own namespace retain the prior census result, while a foreign owner lock cannot produce clear.
+```
+
+W1-T15613 original acceptance criteria:
+
+The claims, proof strings, `kind` line and its comment are unchanged from the
+shard. They describe W1-T15613's census change, not new criteria for this
+recovery.
+
+```yaml
+acceptance:
+  - claim: "A foreign owner pid namespace returns unknown with reason foreign_pid_namespace."
+    proof: "unit test: a sibling namespace owner lock makes the census unknown, never clear"
+  - claim: "A namespace-less owner lock keeps the existing census answer, so an aged dead-owner worktree it guards is still reaped."
+    kind: guard # keeps origin/main's behaviour by design (operator ruling 2026-12-18), so it passes at the base too
+    proof: "unit test: a namespace-less owner lock keeps the prior census answer"
+  - claim: "The decline description names foreign_pid_namespace and the recorded owner namespace."
+    proof: "unit test: the decline row names foreign_pid_namespace and the lock's namespace"
+  - claim: "Absent or same-namespace locks and an unreadable own namespace preserve the existing census behavior."
+    proof: "unit test: legacy census behavior is preserved without a foreign namespace"
+  - claim: "invariant:legacy-census-preserved - absent, namespace-less or same-namespace owner locks and an unreadable own namespace retain the prior census result, while a foreign owner lock cannot produce clear."
+    proof: "unit test: an unreadable own namespace keeps the prior census result"
+```
