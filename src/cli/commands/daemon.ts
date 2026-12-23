@@ -55,6 +55,8 @@ import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/i
 import { censusRunDirs } from "../../lib/run-child-contract.js";
 import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent, plannedSequence, resolveReleasedIds, runDrain, targetPlanRevisionStore, type DrainDeps, type MergedSet, type OpenPrCheck } from "../../lib/drain.js";
 import { bootstrapConfirmed, fileTargetJobStore, ghProductBuildTarget, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
+import { productNotesPlanner, productNotesRunRecorded, type ProductNotesPlannerOptions } from "../../lib/product-notes.js";
+import { gardenPrState } from "../../lib/gardener.js";
 import { drainedQueuePlanner, findRegisteredProduct, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
 import { ghProductRepositoryProvider } from "../../lib/product-repository.js";
 import { operatorIdentityFromFile } from "../../lib/operator-identity-file.js";
@@ -180,7 +182,8 @@ export function daemonDrainedQueueDeps(ctx: {
   expandGateway: (spawnExpand: ReturnType<typeof planExpandSpawn>) => RatifyCliHandle;
   /** Test seams for the product operation's GitHub reads; production omits them. */
   operation?: Partial<ProductPlanOperationOptions>;
-}): Pick<DaemonDeps, "drainedQueuePlan"> {
+  prState?: ProductNotesPlannerOptions["prState"];
+}): Pick<DaemonDeps, "drainedQueuePlan" | "planProductNotes"> {
   const { target } = ctx;
   if (target.isSelf || target.dryRun || ctx.explicitPlan) return {};
   const wanted = `${target.owner}/${target.repo}`.toLowerCase();
@@ -201,12 +204,19 @@ export function daemonDrainedQueueDeps(ctx: {
     },
     ...ctx.operation,
   });
+  const stateDir = join(ctx.root, "state");
+  const expand = ctx.expandGateway(planExpandSpawn());
   return {
+    // W1-T18324: the operator's notes on this product, planned even while other tasks are queued.
+    planProductNotes: productNotesPlanner({
+      repository, stateDir, checkout: ctx.checkout, ledgerPath: ctx.ledgerPath, gateway: ctx.gateway, otherGateways: [expand],
+      prState: ctx.prState ?? ((prUrl) => gardenPrState(target.owner, target.repo, prUrl, ghJsonAsync)),
+    }),
     drainedQueuePlan: drainedQueuePlanner({
-      repository, stateDir: join(ctx.root, "state"), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
+      repository, stateDir, notesRunRecorded: () => productNotesRunRecorded(stateDir), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
       findProduct: () => findRegisteredProduct(ctx.root, ctx.operatorUserIds().map((id) => `operator:${id}`), repository),
       proposeProduct: (actor, command, nextTasks) => operations.execute(actor, command, nextTasks),
-      gateway: ctx.gateway, expand: ctx.expandGateway(planExpandSpawn()),
+      gateway: ctx.gateway, expand,
     }),
   };
 }
