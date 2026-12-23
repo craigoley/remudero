@@ -57,7 +57,7 @@ function headCheckout(t: TestContext) {
 function recordLine(root: string, headSha: string, judged = [{ proof: PROOF, status: 0, stdout: PASSED }],
   overrides: Record<string, unknown> = {}): string {
   const record = gate.proofDiscriminationRecord({ headSha, baseSha: "fork", body: BODY, criteriaSource: "PR body Acceptance block",
-    executor: gate.executorDigestsAt(root), judged });
+    executor: gate.executorDigestsAt(root), judged, sandbox: "bwrap" });
   return gate.resultLine({ ...record, ...overrides });
 }
 

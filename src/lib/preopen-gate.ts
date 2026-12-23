@@ -37,6 +37,8 @@ import { PROOF_ENV_ALLOWLIST, PROOF_SANDBOX_BINARY, parseWhitelistedProof, proof
 import type { AcceptanceCriterion } from "./plan.js";
 import type { AsyncOpenPullRequestProofRunner } from "./pr-open.js";
 import { redactProofOutput } from "./proofExecutor.js";
+import { neutralizeFenceMarkers } from "./fix-fence.js";
+import { envelope } from "./untrusted-envelope.js";
 import { TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { parseGateSandboxMeasurement, type GateSandboxMeasurement } from "./gate-sandbox-metrics.js";
@@ -180,9 +182,27 @@ export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string
 /** PRIMARY CONTROL: bound one step's retained detail on a gate row (W1-T10920) — its last lines, never its first. */
 export const GATE_DETAIL_MAX_BYTES = 2048;
 
-/** The last whole lines of `detail` that fit {@link GATE_DETAIL_MAX_BYTES}; one over-long line is cut from its end. */
+/**
+ * W1-T17726: `lines` without the plan lint's advisory warnings, when the lint also printed a blocking line. The lint prints a
+ * task's `✗` block first and its `  ⚠` warnings after it, so a tail kept the warnings and lost the reason. A warning can span
+ * several lines, so each one is dropped up to the next `✗` line. Output with no `✗` line is returned as it is.
+ */
+function withoutLintAdvisories(lines: string[]): string[] {
+  if (!lines.some((line) => line.startsWith("✗ "))) return lines;
+  let advisory = false;
+  return lines.filter((line) => {
+    if (line.startsWith("✗ ")) advisory = false;
+    else if (line.startsWith("  ⚠ ")) advisory = true;
+    return !advisory;
+  });
+}
+
+/**
+ * The last whole lines of `detail` that fit {@link GATE_DETAIL_MAX_BYTES}, a refusing plan lint's warnings left out first
+ * ({@link withoutLintAdvisories}); one over-long line is cut from its end.
+ */
 export function gateDetailTail(detail: string): string {
-  const lines = detail.trimEnd().split("\n");
+  const lines = withoutLintAdvisories(detail.trimEnd().split("\n"));
   const kept: string[] = [];
   let bytes = 0;
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -982,11 +1002,15 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
   };
 }
 
-/** The continuation prompt that hands a worker the fast-gate steps its tree fails. */
-export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean): string {
+/**
+ * The continuation prompt that hands a worker the fast-gate steps its tree fails, each with what it said (W1-T17726).
+ * `failedDetail` is already redacted and bounded ({@link readGateSummary}); it is tool output, so it is fenced as data. Only a
+ * step in `failedSteps` is printed: `failedDetail` also holds the steps the gate's own sandbox broke.
+ */
+export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}): string {
   return [
     "Before your pull request opens, the harness ran `rmd preflight --fast` on your tree and these steps FAILED:",
-    ...failedSteps.map((s) => `  - ${s}`),
+    ...failedSteps.flatMap((s) => [`  - ${s}`, ...(Object.hasOwn(failedDetail, s) ? [envelope(neutralizeFenceMarkers(failedDetail[s]), "ci-log")] : [])]),
     "",
     "Fix each one in your own change (never by lowering a baseline your change did not move), then re-run",
     "`rmd preflight --fast` until it passes.",

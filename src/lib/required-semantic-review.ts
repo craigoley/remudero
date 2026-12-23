@@ -11,6 +11,10 @@ export function requiredSemanticDecisionDigest(digest: string, required: boolean
  *  (craigoley/remudero-ops#706). */
 export const NO_CRITERIA_REVIEWER_OUTCOME = "not_attempted_no_criteria";
 
+/** W1-T18397: the outcome of a review that left the AI reviewer out because the pull request only adds records and every one
+ *  of its proofs ran and passed. A value of its own, so no other missing review can pass for it. */
+export const RECORD_NOTES_REVIEWER_OUTCOME = "not_attempted_record_notes";
+
 /** W1-T14826: the posted summary of that failure. It names the remedy and fits the 140-char status description. */
 export const NO_CRITERIA_FAIL_SUMMARY =
   "remudero-review: FAIL — no acceptance criteria to judge: name the task (Task: / Remudero-Task:) and its acceptance in the PR body";
@@ -27,7 +31,7 @@ export function requiredSemanticRefusal(input: {
    *  so it never makes the verdicts incomplete; the judge turns it into cannot-evaluate, not a withheld verdict. */
   unable?: readonly (string | undefined)[];
 }): string | undefined {
-  if (!input.required || input.planOnly) return undefined;
+  if (!input.required || input.planOnly || input.outcome === RECORD_NOTES_REVIEWER_OUTCOME) return undefined;
   // A missing acceptance contract is a terminal failure at the floor, including when the outcome was bare not_attempted.
   if (input.criteriaCount === 0 && (input.untasked === true || input.outcome === NO_CRITERIA_REVIEWER_OUTCOME)) return undefined;
   if (input.outcome !== "success") return `required-semantic-${input.outcome}`;
