@@ -60,26 +60,48 @@ test("worker compression fingerprint ignores comments and catches executable edi
   assert.notDeepEqual(executableTokens("return value"), executableTokens("return\nvalue"));
 });
 
+// This file already exists. Keep a comparison active while its proof title is absent at the PR base.
+function workerCompressionBase(sourcePath: string, title: string): string | undefined {
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before !== undefined) return before;
+  const git = (...args: string[]) => execFileSync("git", args, {
+    cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  });
+  const base = git("merge-base", "origin/main", "HEAD").trim();
+  const baseTest = git("show", `${base}:test/worker/spawn/compress-src-lib-worker-ts.test.ts`);
+  return baseTest.includes(title) ? undefined : git("show", `${base}:${sourcePath}`);
+}
+
 test("W1-T12280: comment compression preserves executable code", () => {
   const sourcePath = "src/lib/worker.ts";
   const title = "W1-T12280: comment compression preserves executable code";
   const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
-  let before = compressionPinBase(sourcePath, import.meta.url);
-  if (before === undefined) {
-    // This task extends an existing pin file; the shared helper activates only for added files.
-    // Compare while this title is new at the PR base, then release later feature edits as usual.
-    const git = (...args: string[]) => execFileSync("git", args, {
-      cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
-    });
-    const base = git("merge-base", "origin/main", "HEAD").trim();
-    const baseTest = git("show", `${base}:test/worker/spawn/compress-src-lib-worker-ts.test.ts`);
-    if (baseTest.includes(title)) return;
-    before = git("show", `${base}:${sourcePath}`);
-  }
+  const before = workerCompressionBase(sourcePath, title);
+  if (before === undefined) return;
   assertSameTokens(executableTokens(source), executableTokens(before),
     "all PR-base executable tokens, literals and line-break boundaries must remain unchanged");
   const oldComments = countCommentLines(before, sourcePath).comments;
   const comments = countCommentLines(source, sourcePath).comments;
   assert.ok(comments < oldComments,
     `expected fewer than the PR base's ${oldComments} comment lines, observed ${comments}`);
+});
+
+test("W1-T18262: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/worker.ts";
+  const before = workerCompressionBase(sourcePath, t.name);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
+  const oldComments = countCommentLines(before, sourcePath).comments;
+  const comments = countCommentLines(source, sourcePath).comments;
+  assert.ok(comments < oldComments, `comment lines must decrease from ${oldComments}, observed ${comments}`);
+  t.diagnostic(`comment lines: ${oldComments} -> ${comments}`);
+});
+
+test("W1-T18262: the compressed file keeps its executable tokens", (t) => {
+  const sourcePath = "src/lib/worker.ts";
+  const before = workerCompressionBase(sourcePath, t.name);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
 });
