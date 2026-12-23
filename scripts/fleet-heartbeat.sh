@@ -2472,6 +2472,14 @@ if [ "$CONSUMER_PROBE" = "walked" ]; then
   CONSUMER_MOUNTS="$("$CONSUMER_RUNTIME" inspect "${RMD_HEARTBEAT_CONTAINER:-remudero-daemon}" \
     --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' 2>/dev/null)" || CONSUMER_MOUNTS=""
   LIVE_TMP="$(live_consumer_path "${RMD_ROOT}/tmp" /home/node/Remudero/tmp)"
+  if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+    DATA_DISK="${RMD_HEARTBEAT_DATA_DISK:-/mnt/rmd}"
+    consumer_kb compiled_builds "$DATA_DISK"/*/child-entries
+    consumer_kb codex_home "$DATA_DISK"/agent-codex*
+    consumer_kb state_backups "$DATA_DISK"/*/state-backups
+    consumer_kb review_trees "$DATA_DISK"/*/state/engines/worktrees
+    consumer_kb state_cache "$DATA_DISK"/*/state/cache
+  fi
   consumer_kb worktrees "$(live_consumer_path "${RMD_ROOT}/worktrees" /home/node/Remudero/worktrees)"
   consumer_kb state "${RMD_ROOT}/state"
   if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
