@@ -73,6 +73,12 @@ test("W1-T18506: the scanner under tsx is the package's own module, not a rewrit
   assert.equal(stdout, "", "no source file loads the scanner with require");
 });
 
+test("W1-T18506: no file the daemon's bundle holds names a typescript subpath in an import", () => {
+  // The bundle hoists the static imports of every module it holds, also of a script that src only loads later with import().
+  const { stdout } = spawnSync("git", ["grep", "-nE", "(from |import\\()[\"']typescript/", "--", "src", "scripts"], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.equal(stdout, "");
+});
+
 test("W1-T18506: the light-gates job may run for 20 minutes", () => {
   const workflow = readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
   const job = workflow.slice(workflow.indexOf("    name: light-gates\n"));
