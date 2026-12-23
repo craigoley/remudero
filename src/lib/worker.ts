@@ -3449,9 +3449,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           const decision = selection.capacity.modelDecision!;
           // TRAP: the Codex capacity read below (`readCodexCapacity` -> `resolveCapabilityLadder`, worker-provider.ts)
           // resolves the ladder it actually routes on INDEPENDENTLY of this function's own `capabilities` local — it takes
-          // the injected value only when `args.model && capabilities` both held, and otherwise tries `config.root` itself.
-          // The fallback firing therefore means `config.root`'s table was searched too, not only `args.cwd`/the install
-          // root, so it belongs in "where the table was looked for" alongside them.
+          // the injected value only when `args.model && capabilities` both held, and otherwise tries `config.root`, then the
+          // install root (W1-T17864). The fallback firing therefore means `config.root`'s table was searched too, not only
+          // `args.cwd`/the install root, so it belongs in "where the table was looked for" alongside them.
           const searchedPaths = [...new Set([...capabilityTableSearchPaths(args.cwd), mountsPath(config.root)])];
           result.codexCapabilityFallback = {
             reason: capabilityFallbackReason,
