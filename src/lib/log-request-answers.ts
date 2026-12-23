@@ -30,6 +30,8 @@ export const LOG_REQUEST_BRANCH = "log-requests";
 export const LOG_REQUEST_CLOSED_STEP = "log_request.closed";
 /** One row per pass that failed; the request stays open for the next pass. */
 export const LOG_REQUEST_PASS_FAILED_STEP = "log_request.pass_failed";
+/** What a pass came to: one row for the first pass after a start, for each change, and at least every {@link LOG_REQUEST_TRACE_MS}. */
+export const LOG_REQUEST_PASS_STEP = "log_request.pass";
 export const LOG_REQUEST_CHILD_FLAG = "--log-request-child";
 
 const GIB = 1024 ** 3;
@@ -46,6 +48,8 @@ export const LOG_REQUEST_CHILD_HEAP_MB = 1_024;
 export const LOG_REQUEST_MEMORY_EXIT = 75;
 /** How often the branch head is read. */
 export const LOG_REQUEST_POLL_MS = 120_000;
+/** The longest a daemon that looks for requests stays without a row, so a longer silence means that it doesn't look. */
+export const LOG_REQUEST_TRACE_MS = 60 * 60_000;
 /** Daemon restarts end a fold; a request that has been cut off this often is too long to finish between two. */
 export const LOG_REQUEST_ATTEMPTS = 3;
 /** How long a request for another instance may stay unseen before the core daemon says that nobody took it. */
@@ -153,6 +157,20 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
   const firstSeenMs = new Map<string, number>();
   /** How many requests the next read of a window length takes, after one was stopped. */
   const takeNext = new Map<number, number>();
+  /** The last {@link LOG_REQUEST_PASS_STEP} row, and when it was written. */
+  let traced = "";
+  let tracedAtMs = -Infinity;
+  /** Closed requests have rows of their own, and a failed pass has one each time; those two only end the silence. */
+  const trace = (result: LogRequestPassResult): LogRequestPassResult => {
+    const row = { state: result.state, open: firstSeenMs.size, ...("why" in result ? { why: result.why } : {}) };
+    const text = JSON.stringify(row);
+    if (text !== traced || ports.clock.now() - tracedAtMs >= LOG_REQUEST_TRACE_MS) {
+      if (result.state !== "closed" && result.state !== "failed") ports.log(LOG_REQUEST_PASS_STEP, { ...row, instance: ports.instance[0] });
+      traced = text;
+      tracedAtMs = ports.clock.now();
+    }
+    return result;
+  };
 
   const pass = async (): Promise<LogRequestPassResult> => {
     const destination = ports.destination();
@@ -268,12 +286,12 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     if (nowMs - lastPollMs < LOG_REQUEST_POLL_MS) return { state: "idle" };
     lastPollMs = nowMs;
     try {
-      return await pass();
+      return trace(await pass());
     } catch (e) {
       // deliberate: a failed pass is one row naming the error; the request stays open and the next pass tries again.
       const error = errorText(e);
       ports.log(LOG_REQUEST_PASS_FAILED_STEP, { error });
-      return { state: "failed", why: error };
+      return trace({ state: "failed", why: error });
     }
   };
 }
