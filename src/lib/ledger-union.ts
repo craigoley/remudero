@@ -1373,8 +1373,11 @@ const yieldTurn = (): Promise<void> => new Promise<void>((resolve) => setImmedia
  */
 export async function readLedgerUnionRawLinesAsync(
   stateDir: string,
-  /** W1-T18008: `rotationLines` is {@link openLedgerUnion}'s, for a read by `step`; its steps must cover the read's. */
-  opts: LedgerUnionRawReadOptions & { untilTs?: string; rotationLines?: LedgerRotationLineStore } = {},
+  /** W1-T18008: `rotationLines` is {@link openLedgerUnion}'s, for a read by `step`; its steps must cover the read's.
+   *  `heldLines` is asked once for each archive, in reading order, before it is opened: the lines it returns are read
+   *  in the archive's place, through the same filters and dedupe, and `undefined` has the archive read as usual. */
+  opts: LedgerUnionRawReadOptions & { untilTs?: string; rotationLines?: LedgerRotationLineStore;
+    heldLines?: (entry: LedgerCorpusEntry) => Promise<string[] | undefined> } = {},
 ): Promise<LedgerUnionRawRead> {
   const lineStore = opts.rotationLines;
   if (lineStore !== undefined && !storeCoversSteps(lineStore, opts.step)) {
@@ -1446,7 +1449,7 @@ export async function readLedgerUnionRawLinesAsync(
         if (Date.parse(minTs ?? "") > maximumTs || (minimumTs !== undefined && Date.parse(maxTs ?? "") < minimumTs)) return;
       }
     }
-    const stored = await lineStore?.get(entry);
+    const stored = (await opts.heldLines?.(entry)) ?? await lineStore?.get(entry);
     if (stored !== undefined) {
       await scanInSlices(Buffer.from(stored.join("\n")));
       return;
