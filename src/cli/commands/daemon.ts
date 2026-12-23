@@ -3068,6 +3068,7 @@ export async function daemonCommand(
         approvalJobsWaiting: () => approvalJobsWaiting(dirname(ledgerPath)),
         recordIdleBoundary: (readSinceMs) => recordIdleBoundary(dirname(ledgerPath), readSinceMs),
         confirmedOpenPrCount: boardOpenPrCount.readConfirmed,
+        openPrTitles: () => (lastOpenRows ?? []).map((pr) => `#${pr.number} ${pr.title ?? "(title unread)"}`),
         onPlanReload: (fresh) => {
           activePlanRef.current = fresh;
           daemonPlanCopies.observe(fresh);

@@ -238,10 +238,11 @@ test("W1-T16971 criterion 3: the off-list walk skips a review an overlapping pas
   const stuck = pr(22309, NOW);
   const other = pr(22310, NOW);
   await hungReview(t, host, stuck, NOW);
-  host.states[22309] = "MERGED";
   // The pass under test no longer lists `stuck`. While it aborts `other`, a pass with an older list aborts `stuck`.
   let overlapping: Promise<unknown> | undefined;
   await hungReview(t, host, other, NOW, () => { overlapping = host.pass(later, [pending(stuck, NOW)], [pending(stuck, NOW), other]); });
+  host.states[22309] = "MERGED"; // only now: W1-T17739 ends a merged pull request's review at any pass that does not list it
+  host.reads.length = 0; // the setup pass above read it, open
   await host.pass(later, [pending(other, NOW)]);
   await overlapping;
   assert.deepEqual(host.reclaims(), [["aborted", 22310, other.headSha], ["aborted", 22309, stuck.headSha]]);
@@ -284,7 +285,8 @@ test("W1-T16971 criterion 3: a review the off-list walk released first is not re
   let overlapping: Promise<unknown> | undefined;
   const read = async (view: OpenPrView): Promise<LiveStateResult> => {
     if (view.prNumber === 22312) await (overlapping ??= host.pass(later, [newer]));
-    return { ok: true, state: view.prNumber === 22312 ? "MERGED" : "OPEN", headSha: view.headSha };
+    // The newer head's read still says open: W1-T17739 ends a merged pull request's review whatever its age.
+    return { ok: true, state: view.headSha === old.headSha ? "MERGED" : "OPEN", headSha: view.headSha };
   };
   const next = pr(22398, NOW);
   await hungReview(t, host, { ...newer, reviewState: "none" }, NOW + 2 * MINUTE);
