@@ -6838,6 +6838,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const readWorkerPaths = () => hostWorktreeGitAsync(opts.worktreePath,
       ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]).then(host.workerChangedPaths, () => undefined);
     const decideRoundAction = async (): Promise<ReturnType<typeof decideFixOutcomeAction>> => {
+      // The host census offers a fixture repair before an exception. Retry that repair once;
+      // this is feedback to the worker, never a grant to widen DECLARED.
+      if (outcome?.kind === "NEEDS_SCOPE" && outcome.paths.length === 1 &&
+          outcome.paths[0] === "test/host-capability-fixtures.test.ts#DECLARED" &&
+          admitFixTests && !unfiledScope && !proofRepairRound && !fixResult.isError && scopeCorrection === undefined) {
+        return { kind: "tests-admitted", paths: outcome.paths };
+      }
       if (outcome?.kind === "NEEDS_SCOPE" && outcome.paths.some(path => /^(?:test|scripts)\/.+\.[cm]?[jt]sx?#.+$/.test(path))) {
         return outcome.paths.every(path => unfiledGrant?.paths.includes(path))
           ? { kind: "commit" as const }
@@ -7796,12 +7803,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     if (fixAction.kind === "tests-admitted") {
       const { paths } = fixAction;
+      const hostCapabilityRetry = paths.length === 1 && paths[0] === "test/host-capability-fixtures.test.ts#DECLARED";
       if (scopeCorrection === undefined) lastGateSnapshot = undefined;
-      scopeCorrection = { paths, note: `${paths.join(", ")} are admitted test paths in scope. ` +
+      scopeCorrection = { paths, note: hostCapabilityRetry
+        ? "The host-capability census refusal needs a fixture repair. Do not add an entry to " +
+          "test/host-capability-fixtures.test.ts#DECLARED; no exception scope has been granted. " +
+          "Repair the test named by the census within the existing scope: replace host-dependent permission denial " +
+          "with a uid-independent failure such as EISDIR or ENOTDIR, or remove the host dependency it reports. " +
+          "Keep the unhealthy-arm assertion. Save the repair and report FIX_OUTCOME: FIXED; " +
+          "if the fixture cannot be repaired within scope, report the remaining blocker."
+        : `${paths.join(", ")} are admitted test paths in scope. ` +
         "Edit them, do not report NEEDS_SCOPE for them." };
-      deps.log("fix.scope_amendment", { outcome: "tests-admitted", paths,
+      deps.log("fix.scope_amendment", { outcome: hostCapabilityRetry ? "host-capability-retry" : "tests-admitted", paths,
         head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId });
-      logFixDone(undefined, "scope_already_declared");
+      logFixDone(undefined, hostCapabilityRetry ? "host_capability_retry" : "scope_already_declared");
       continue;
     }
     if (fixAction.kind === "scope-contract-moved" || fixAction.kind === "scope-declared") {
