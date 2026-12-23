@@ -65,6 +65,7 @@ import { buildEscalationConversationIndexRoute, createEscalationConversationInde
 import { taskTargetsRepo } from "./drain.js";
 import { loadPlan, loadPlanKeepingUnseenDependencies, type Plan } from "./plan.js";
 import { planSourceFailed, planSourceLoaded, type PlanSourceOutcome } from "./serve-plan-reload.js";
+import { buildProductNoteRoutes } from "./product-notes.js";
 import { buildRepoDashboardRoutes } from "./repo-dashboard-route.js";
 import { buildGardenersRoute } from "./gardeners-route.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -91,6 +92,8 @@ export interface InstanceStateRoot {
 export type InstanceAvailability = { ok: true; staleReason?: string } | { ok: false; reason: string };
 
 export interface InstanceGatewayOptions {
+  /** The core checkout whose managed set says which instances are products (W1-T18324). */
+  engineRoot?: string;
   selectedRegistryObserver?: SelectedRegistryObserver;
   /** The repo-tracked registry; serve.ts defaults it to `daemonInstanceRegistryPath` of the checkout. */
   registryPath?: string;
@@ -249,6 +252,8 @@ export function instanceRouteSet(
     buildPauseRoute(panel),
     buildResumeRoute(panel),
     buildStopRoute(panel),
+    // W1-T18324: the operator's feedback on this product, which its own daemon plans.
+    ...buildProductNoteRoutes({ stateDir: join(root.root, "state"), ledgerPath: root.ledgerPath, repository, engineRoot: opts.engineRoot }),
     // The answer routes `now` names for this instance's own escalations (now-decisions.ts).
     buildApproveManualRoute(panel),
     buildEscalationMarkHandledRoute(panel),

@@ -88,9 +88,11 @@ test("W1-T10001: a child lost to a container stop ends only its lane", async () 
   assert.deepEqual(stopped.started.filter((id) => id === "A"), ["A", "A"], "the lost task is offered again, not excluded for the pass");
   assert.ok(stopped.started.includes("B") && stopped.started.includes("C"), "the other tasks still run");
 
-  // Control: a loss that names no outside kill keeps the crashed-run path, so the test above can tell the two apart.
+  // Control: a loss that names no outside kill makes its task wait (W1-T18443), so the test above can tell the two apart.
   const crashed = await lostLane("the child exited (1) in state running");
-  assert.equal(crashed.summary?.stopReason, "error", "an unnamed loss still ends the pass as a crashed run does");
+  assert.ok(crashed.rows.some((row) => row.step === "daemon.lane_failed" && row.fields.task === "A" && row.fields.class === "run_child_lost"));
+  assert.ok(!crashed.rows.some((row) => row.step === "daemon.lane_lost"), "an unnamed loss is not taken for an outside kill");
+  assert.deepEqual(crashed.started.filter((id) => id === "A"), ["A"], "its task is not offered again at once");
 });
 
 class FakeChild extends EventEmitter {

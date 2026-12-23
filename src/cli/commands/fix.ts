@@ -57,7 +57,7 @@ import { createPlanPrRest, probeExistingPlanPr, renderAcceptanceBlock } from "..
 import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestOpsScopeAmendment, requestScopeAmendment, isUngrantableInstrumentPath, instrumentScopeForRound, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from "../../lib/ledger.js";
-import { prUrlKey } from "../../lib/ledger-carry.js";
+import { PR_TERMINAL_STEP, prUrlKey } from "../../lib/ledger-carry.js";
 import { ledgerRowsFor } from "../../lib/ledger-union.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
@@ -3427,6 +3427,37 @@ const FIX_RUNG_PUBLIC_OPTION_DETAILS: ReadonlyMap<string, string> = new Map([
   ["hold", "Keep the PR blocked until an input to the review decision changes."],
 ]);
 
+/**
+ * W1-T14135: the scope amendment a round at `headSha` must settle before it spends a worker. A row at that head wins;
+ * otherwise the newest row whose head is an ancestor counts, because any commit after the request moves the head.
+ * Not pending: an amendment closed unmerged, and at a later head one already taken: its paths are in the head's own
+ * contract, or (an ops record, which every head reads as current) an `amendment_merged` row follows the request.
+ */
+export async function pendingScopeAmendmentFor(
+  roundLedger: ReadonlyArray<Record<string, unknown>>, taskId: string, prNumber: number | undefined, headSha: string,
+  declaredFiles: readonly string[] | undefined, isAncestorOfHead: (rowHead: string) => Promise<boolean>,
+): Promise<Record<string, unknown> | undefined> {
+  const own = roundLedger.filter((row) => row.step === "fix.scope_amendment" && row.task_id === taskId && row.pr_number === prNumber);
+  const asked = own.filter((row) => ["created", "resumed", "branch_update_requested"].includes(String(row.outcome)));
+  const unlessClosed = (row: Record<string, unknown>): Record<string, unknown> | undefined => {
+    const url = prUrlKey(row.amendmentUrl ?? row.amendment_url)?.toLowerCase();
+    const number = Number(row.amendmentNumber ?? row.amendment_number);
+    const terminal = roundLedger.findLast((end) => end.step === PR_TERMINAL_STEP && (url !== undefined && typeof end.pr_url === "string"
+      ? prUrlKey(end.pr_url)?.toLowerCase() === url : Number(end.pr_number) === number));
+    return terminal?.state === "closed" ? undefined : row;
+  };
+  const atHead = asked.findLast((row) => row.head_sha === headSha);
+  if (atHead) return unlessClosed(atHead);
+  for (const row of asked.toReversed()) {
+    if (typeof row.head_sha !== "string" || !Array.isArray(row.paths) || !(await isAncestorOfHead(row.head_sha))) continue;
+    const taken = row.catalog === "ops"
+      ? own.slice(own.indexOf(row)).some((later) => later.outcome === "amendment_merged" && later.catalog === "ops")
+      : changedPathsOutsideDeclaredFiles(row.paths, declaredFiles).length === 0;
+    return taken ? undefined : unlessClosed(row);
+  }
+  return undefined;
+}
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const opsTask = isOpsCatalogTask(opts.task);
@@ -5896,9 +5927,22 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const priorHeadSha = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
     const roundLedger = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     const refutedFlake = flakeClaimsForHead(roundLedger, opts.taskId, priorHeadSha, prNumber).length > 0;
-    const pendingScope = roundLedger.findLast((row) => row.step === "fix.scope_amendment" &&
-      row.task_id === opts.taskId && row.pr_number === prNumber && row.head_sha === priorHeadSha &&
-      ["created", "resumed", "branch_update_requested"].includes(String(row.outcome)));
+    const askedScope = await pendingScopeAmendmentFor(roundLedger, opts.taskId, prNumber, priorHeadSha, opts.task.files,
+      async (rowHead) => {
+        try {
+          await (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, ["merge-base", "--is-ancestor", rowHead, priorHeadSha], {});
+          return true;
+        } catch (error) {
+          if ((error as { code?: unknown }).code !== 1) {
+            deps.say(`fix rung: the scope amendment asked for at ${rowHead.slice(0, 12)} is not taken; its ancestry is unreadable: ${String(error)}`);
+          }
+          return false;
+        }
+      });
+    // W1-T14135: a refusal parks only the head that asked; a later head keeps the ordinary round it always had.
+    const scopeAnswer = askedScope && Array.isArray(askedScope.paths) ? await amendScope(askedScope.paths as string[],
+      askedScope.paths as string[], priorHeadSha, false, {}, askedScope.catalog === "ops" ? "ops" : undefined) : undefined;
+    const pendingScope = scopeAnswer?.kind === "refused" && askedScope?.head_sha !== priorHeadSha ? undefined : askedScope;
     let scopeMergeStartSha: string | undefined;
     let verifiedScopePaths: readonly string[] = [];
     let scopeMergeRecovery: ScopeMergeRecovery | undefined;
@@ -5907,7 +5951,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (pendingScope && Array.isArray(pendingScope.paths)) {
       const paths = pendingScope.paths as string[];
       const opsScope = pendingScope.catalog === "ops";
-      const resumed = await amendScope(paths, paths, priorHeadSha, false, {}, opsScope ? "ops" : undefined);
+      const resumed = scopeAnswer!;
       if (resumed.kind === "refused") deps.log("fix.commit_refused", { head_sha: priorHeadSha,
         reason: opsScope ? `${resumed.reason}: ${resumed.detail}` : resumed.detail, scope_amendment_detail: `NEEDS_SCOPE ${paths.join(",")}` });
       if (resumed.kind !== "amendment_merged") {
