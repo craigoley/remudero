@@ -14,6 +14,7 @@ import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { outliveReader } from "#src/lib/flush-exit.js";
+import { ghFailing, pathWith } from "#test/helpers/gh-stub.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -68,9 +69,7 @@ test("W1-T18331 a review whose daemon exited finishes its work and frees its tes
 test("W1-T18331 rmd review ignores a lost reader only when a fleet process started it", async (t) => {
   const { dir } = ownedFixtureDir(t, "review-lost-reader");
   // The probe breaks stderr as the command ends, which it does at once: its gh answers with an error.
-  const bin = join(dir, "bin");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const path = pathWith(ghFailing());
   const outcomeOf = async (name: string, args: string[]): Promise<string> => {
     const outcome = join(dir, name), probe = join(dir, `${name}.mjs`);
     writeFileSync(probe, `
@@ -81,7 +80,7 @@ test("W1-T18331 rmd review ignores a lost reader only when a fleet process start
       });
     `);
     const child = spawn(process.execPath, ["--import", "tsx", "--import", probe, join(REPO_ROOT, "src/run-task.ts"), "review", "567", ...args],
-      { cwd: REPO_ROOT, stdio: "ignore", env: { ...process.env, HOME: dir, PATH: `${bin}:${process.env.PATH}`, GH_TOKEN: "", GITHUB_TOKEN: "", RMD_SELF_SYNC_DONE: "1" } });
+      { cwd: REPO_ROOT, stdio: "ignore", env: { ...process.env, HOME: dir, PATH: path, GH_TOKEN: "", GITHUB_TOKEN: "", RMD_SELF_SYNC_DONE: "1" } });
     await once(child, "exit");
     return readFileSync(outcome, "utf8");
   };
