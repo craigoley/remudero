@@ -1082,6 +1082,12 @@
       "grepHint": "recovery-drill.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/refs-rmd-id-remote-acceptance-probe.md",
+      "title": "refs/rmd-id remote acceptance: sentinel push probe",
+      "summary": "Origin accepts a create-if-absent push to a throwaway `refs/rmd-id/` sentinel, and its delete, from the fleet App credential.",
+      "grepHint": "refs/rmd-id remote acceptance: sentinel push probe"
+    },
+    {
       "path": "docs/forensics/refs-rmd-id-write-permissions.md",
       "title": "refs/rmd-id write permissions by credential and lane",
       "summary": "Source inventory of reservation ref writers, their credential routes, and the limits of the recorded authorization evidence.",
