@@ -3127,8 +3127,19 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
   try {
     appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), { run_id: "review-proof-cpu", task_id: "SWEEP", step, ...fields });
   } catch (error) {
-    console.error(`review: a proof CPU admission wait was not recorded: ${installFailure(error)}`);
+    console.error(`review: a proof admission wait was not recorded: ${installFailure(error)}`);
   }
+}
+
+/** W1-T18016: a review waiting for a test slot says so when the wait starts, not only when it ends: the first
+ *  `test_slot.waiting` row of a wait names its holders, so it goes to the ledger too, with the checkout under review. */
+function logProofSlotWait(line: string, checkout: string): void {
+  process.stderr.write(`${line}\n`);
+  let row: Record<string, unknown>;
+  try { row = JSON.parse(line) as Record<string, unknown>; }
+  catch { return; /* Reason: a line that is not a JSON row was printed above and names no wait to record. */ }
+  const { step, ...fields } = row;
+  if (step === "test_slot.waiting") recordProofCpuWait(step, { ...fields, checkout, pr_url: reviewLanePr.getStore()?.prUrl ?? null });
 }
 
 /** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). */
@@ -3139,7 +3150,7 @@ export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): 
     if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
     // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
     const waitBoundMs = vitest ? reviewSlotWaitBoundMs(timeoutMs) : undefined;
-    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs }) : undefined;
+    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, log: line => logProofSlotWait(line, cwd) }) : undefined;
     try {
       signal?.throwIfAborted();
       if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
@@ -12324,6 +12335,9 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   "^scripts/diff-class\\.mjs$",
   // W1-T5892: pins the absolute coverage floor a narrowed PR's ratchet reads, and decides whether any shard may narrow.
   "^scripts/coverage-floor\\.mjs$",
+  // W1-T17961: decides which pull request heads run a short selection, and the selector picks the tests that run then.
+  "^scripts/refresh-short-run\\.mjs$",
+  "^scripts/select-affected-suites\\.mjs$",
   "^scripts/ci-shard-admission\\.mjs$",
   // 2026-10-10: the flake screen fails ci-shard 1 when a test file the PR adds fails one rerun.
   "^scripts/flake-screen\\.mjs$",
@@ -12375,10 +12389,6 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
     "W1-T6064's Dependabot sync: it rewrites .nvmrc to the Node version a /deploy image bump already chose and " +
     "pushes that onto the bump's own branch. It grades nothing and gates nothing; the exact-pin rule it satisfies is " +
     "measured by the tests that read .nvmrc against deploy/Dockerfile, and those stay the instrument.",
-  "scripts/select-affected-suites.mjs":
-    "W1-T4404's affected-suite selector in SHADOW: it prints what it WOULD run and exits 0 whatever it finds, after the " +
-    "full suite has run, so no edit to it can change what a CI gate measures. Promote it to INSTRUMENT_SURFACE when " +
-    "W1-T4406 lets a selection skip suites.",
   "plan/tasks.yaml": "plan/task DATA, not gate logic",
   "scripts/build-read-map.mjs": "Builds optional nightly suite-read evidence. No nightly coverage or test verdict reads its output.",
   "package-lock.json": "a dependency lockfile, not gate logic",

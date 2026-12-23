@@ -103,6 +103,28 @@ if [ -z "${RMD_HEARTBEAT_LOCK_HELD:-}" ]; then
   fi
 fi
 
+# W1-T17939: a short disk starts every store's own cleanup now (scripts/disk-relief.mjs), not at the janitor's next
+# six-hour pass. It runs before the beat, because a full disk fails the beat. On a disk with room this is one `df`.
+# The cleanup is detached, at the lowest priority, and closes the inherited lock descriptor, or it would hold back
+# every beat until it ends. Only on a host with the data disk, and in a test only through the seam.
+RELIEF_DISK="${RMD_HEARTBEAT_DATA_DISK:-/mnt/rmd}"
+RELIEF_TOOL="${RMD_HEARTBEAT_RELIEF_TOOL:-}"
+if [ -z "$RELIEF_TOOL" ] && [ -z "${NODE_TEST_CONTEXT:-}" ] && [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
+  RELIEF_TOOL="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/disk-relief.mjs"
+fi
+if [ -n "$RELIEF_TOOL" ] && [ -d "$RELIEF_DISK" ] && [ "$(uname -s 2>/dev/null)" = "Linux" ] && command -v node >/dev/null 2>&1; then
+  RELIEF_USED_PCT="$(df -Pk / "$RELIEF_DISK" 2>/dev/null | awk 'NR>1 {sub(/%/, "", $5); if ($5+0 > m) m=$5+0} END {print m+0}')"
+  if [ "${RELIEF_USED_PCT:-0}" -ge "${RMD_HEARTBEAT_RELIEF_PCT:-80}" ]; then
+    (
+      for fd in /proc/self/fd/*; do
+        fd="${fd##*/}"
+        [ "$fd" -le 2 ] || [ "$fd" -eq 255 ] || eval "exec ${fd}>&-" # 255 is bash's own, closed by exec
+      done
+      RMD_ROOT="$RMD_ROOT" RMD_DISK_RELIEF_BASE="$RELIEF_DISK" exec setsid nice -n 19 node --no-warnings "$RELIEF_TOOL"
+    ) </dev/null >"${RMD_ROOT}/state/disk-relief.log" 2>&1 &
+  fi
+fi
+
 # Try GNU date, then BSD date. An unparseable timestamp has unknown age.
 epoch_of() {
   local iso="$1" out
@@ -2450,6 +2472,14 @@ if [ "$CONSUMER_PROBE" = "walked" ]; then
   CONSUMER_MOUNTS="$("$CONSUMER_RUNTIME" inspect "${RMD_HEARTBEAT_CONTAINER:-remudero-daemon}" \
     --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' 2>/dev/null)" || CONSUMER_MOUNTS=""
   LIVE_TMP="$(live_consumer_path "${RMD_ROOT}/tmp" /home/node/Remudero/tmp)"
+  if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+    DATA_DISK="${RMD_HEARTBEAT_DATA_DISK:-/mnt/rmd}"
+    consumer_kb compiled_builds "$DATA_DISK"/*/child-entries
+    consumer_kb codex_home "$DATA_DISK"/agent-codex*
+    consumer_kb state_backups "$DATA_DISK"/*/state-backups
+    consumer_kb review_trees "$DATA_DISK"/*/state/engines/worktrees
+    consumer_kb state_cache "$DATA_DISK"/*/state/cache
+  fi
   consumer_kb worktrees "$(live_consumer_path "${RMD_ROOT}/worktrees" /home/node/Remudero/worktrees)"
   consumer_kb state "${RMD_ROOT}/state"
   if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
