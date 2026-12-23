@@ -172,13 +172,15 @@ export interface ScoutSources {
 
 /** Rank only tracked source string literals, never paths guessed from the step name. */
 function scoutSourceTexts(repoRoot: string): Array<{ path: string; text: string }> {
-  const paths = hostWorktreeGit(repoRoot, ["ls-files", "-z", "--", "src/", "scripts/"]).split("\0").filter(Boolean);
+  // Code only: a data file such as scripts/write-only-ledger-step-baseline.json lists step names and writes none.
+  const paths = hostWorktreeGit(repoRoot, ["ls-files", "-z", "--", "src/", "scripts/"]).split("\0").filter((path) => /\.(?:[cm]?[jt]s|sh)$/.test(path));
   return paths.map((path) => ({ path, text: readFileSync(join(repoRoot, path), "utf8") }));
 }
 
-/** Count only scanner literals; an unrecognized non-advancing token is unavailable evidence. */
+/** Count only scanner literals; an unrecognized non-advancing token is unavailable evidence. With `ending`, count instead the
+ *  text a composed step name ends in: a whole literal, or the end of a template (`${name}.<ending>`). */
 export function countScoutStepLiterals(path: string, text: string, step: string,
-  scanner = createScanner(true, undefined, text)): number {
+  scanner = createScanner(true, undefined, text), ending = false): number {
   let count = 0;
   const templateBraces: number[] = [];
   let previous = "=";
@@ -204,14 +206,29 @@ export function countScoutStepLiterals(path: string, text: string, step: string,
       throw new Error(`scout gardener: source scanner did not advance in ${path} at ${scanner.getTokenStart()}`);
     }
     if ((token === SyntaxKind.StringLiteral || token === SyntaxKind.NoSubstitutionTemplateLiteral) && scanner.getTokenValue() === step) count++;
+    if (ending && token === SyntaxKind.TemplateTail && scanner.getTokenValue() === `.${step}`) count++;
     previous = scanner.getTokenText();
   }
   return count;
 }
 
+/**
+ * The files that write `step`: those holding its whole name, else those holding the rest of it after a first part the
+ * code adds. OBSERVED 2026-12-23: `ci-friction.garden_filing_failed` is written as `${spec.name}.garden_filing_failed` and
+ * `shadow.review.hosted_ci.unavailable` by a logger that adds `shadow.`, so each became a task that only names its writer
+ * (W1-T18295, W1-T18302). The rest must be two words or more, because "failed" alone is written everywhere.
+ */
 function scoutWriters(repoRoot: string, step: string, corpus = scoutSourceTexts(repoRoot)): string[] {
-  return corpus.map(({ path, text }) => ({ path, count: countScoutStepLiterals(path, text, step) }))
-    .filter((f) => f.count > 0).sort((a, b) => b.count - a.count || a.path.localeCompare(b.path)).slice(0, 3).map((f) => f.path);
+  const count = (f: { path: string; text: string }, wanted: string, ending = false): number =>
+    f.text.includes(wanted) ? countScoutStepLiterals(f.path, f.text, wanted, undefined, ending) : 0;
+  const whole = corpus.map((f) => ({ ...f, count: count(f, step), named: false })).filter((f) => f.count > 0);
+  const dot = step.indexOf(".");
+  const rest = step.slice(dot + 1);
+  // Of the files that share only the ending, one that also names the first part is the likelier writer.
+  const found = whole.length > 0 || !/[._]/.test(rest) ? whole
+    : corpus.map((f) => ({ ...f, count: count(f, rest, true) })).filter((f) => f.count > 0)
+      .map((f) => ({ ...f, named: count(f, step.slice(0, dot)) > 0 }));
+  return found.sort((a, b) => Number(b.named) - Number(a.named) || b.count - a.count || a.path.localeCompare(b.path)).slice(0, 3).map((f) => f.path);
 }
 
 async function openScoutRuns(repoRoot: string): Promise<ReadonlySet<string>> {
