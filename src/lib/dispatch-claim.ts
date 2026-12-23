@@ -1258,14 +1258,15 @@ export function claimLastSignOfLife(anchor: ClaimAnchorIdentity, message: string
   return newest;
 }
 
-export type RunBranchActivity = { ok: true; newest?: RunBranchCommit } | { ok: false; stderr: string };
+export type RunBranchActivity = { ok: true; newest?: RunBranchCommit; branches: readonly RunBranchCommit[] } | { ok: false; stderr: string };
 
-/** The newest commit time on any origin `run-<taskId>-<epochMs>` branch. Any failed read is `ok: false`. */
+/** The newest commit time on each origin `run-<taskId>-<epochMs>` branch, and the newest of them. Any failed read is `ok: false`. */
 export async function readRunBranchActivity(taskId: string, run: ClaimGitDepsAsync["run"]): Promise<RunBranchActivity> {
   const failed = (res: GitAnswer): RunBranchActivity => ({ ok: false, stderr: res.stderr.replace(/\s+/g, " ").trim().slice(0, 300) || `git exited ${res.status}` });
   const listed = await run(["ls-remote", "origin", `refs/heads/run-${taskId}-*`]);
   if (listed.status !== 0) return failed(listed);
   let newest: RunBranchCommit | undefined;
+  const branches: RunBranchCommit[] = [];
   for (const line of listed.stdout.split("\n")) {
     const m = /^([0-9a-f]{7,64})\s+(refs\/heads\/run-(\S+)-\d+)$/.exec(line.trim());
     if (!m || m[3] !== taskId) continue;
@@ -1274,9 +1275,11 @@ export async function readRunBranchActivity(taskId: string, run: ClaimGitDepsAsy
     const shown = await run(["log", "-1", "--format=%ct", m[1]!]);
     const atMs = Number(shown.stdout.trim()) * 1000;
     if (shown.status !== 0 || !Number.isFinite(atMs) || atMs <= 0) return failed(shown);
-    if (newest === undefined || atMs > newest.atMs) newest = { atMs, atIso: fixedClock(atMs).iso(), ref: m[2]! };
+    const tip = { atMs, atIso: fixedClock(atMs).iso(), ref: m[2]! };
+    branches.push(tip);
+    if (newest === undefined || atMs > newest.atMs) newest = tip;
   }
-  return newest === undefined ? { ok: true } : { ok: true, newest };
+  return newest === undefined ? { ok: true, branches } : { ok: true, newest, branches };
 }
 
 export type ClaimSilenceVerdict = "alive" | "unrenewed" | "reclaim" | "no-verdict";
@@ -1410,6 +1413,118 @@ export async function sweepSilentDispatchClaims(
     judged.push({ taskId: claim.taskId, ...(await reclaimSilentDispatchClaim(claim.taskId, reserver, { ...deps, readRows: once, surface: "tick-sweep" })) });
   }
   return judged;
+}
+
+// ── A FRESH HAND-BUILD BRANCH HOLDS THE DISPATCH (W1-T17752) ────────────────────────────────
+
+/** The steps that name a run of this instance: any one of them with the branch's run id makes the branch its own. */
+const OWN_RUN_LEDGER_STEPS: readonly string[] = ["run.start", "dispatch.claim", "verdict"];
+
+export interface HandBuildHoldInputs {
+  run: ClaimGitDepsAsync["run"];
+  stateDir: string;
+  clock?: Clock;
+}
+
+/** `hold` carries the `dispatch.claim` row's fields; `clear` says why nothing holds, with no `reason` when no branch exists. */
+export type HandBuildHold =
+  | { readonly kind: "hold"; readonly reason: string; readonly fields: Record<string, unknown> }
+  | { readonly kind: "clear"; readonly reason?: string };
+
+interface HandBuildCandidate { readonly runId: string; readonly ref: string; readonly epochMs: number; readonly lastMs: number }
+
+/** The newer of the branch's newest commit and the epoch in its name. A time later than `nowMs` is no sign of life. */
+function handBuildCandidate(tip: RunBranchCommit, nowMs: number): HandBuildCandidate | undefined {
+  const m = /^refs\/heads\/run-(\S+-(\d{13}))$/.exec(tip.ref);
+  if (!m) return undefined;
+  const epochMs = Number(m[2]);
+  const lastMs = Math.max(...[tip.atMs, epochMs].filter((at) => at <= nowMs));
+  return Number.isFinite(lastMs) ? { runId: m[1]!, ref: tip.ref, epochMs: Math.min(epochMs, nowMs), lastMs } : undefined;
+}
+
+/** The run ids among `runIds` that this instance's ledger names since `sinceMs`. Throws when any part of that span is unread. */
+async function ownRunIdsSince(stateDir: string, runIds: ReadonlySet<string>, sinceMs: number): Promise<Set<string>> {
+  const unread: string[] = [];
+  const rows = await readLedgerUnionRecords(stateDir, {
+    since: fixedClock(sinceMs).iso(), step: OWN_RUN_LEDGER_STEPS,
+    where: (row) => typeof row.run_id === "string" && runIds.has(row.run_id),
+    onUnreadArchive: (path) => void unread.push(path),
+    onUnreadLive: (path) => void unread.push(path),
+    onUnreadDirectory: (path) => void unread.push(path),
+    onColdExcluded: () => void unread.push("archives moved to cold storage"),
+  });
+  if (unread.length > 0) throw new Error(`could not read ${unread.join(", ")}`);
+  return new Set(rows.map((row) => String(row.run_id)));
+}
+
+/**
+ * Does a fresh run branch that no run of this instance made hold `taskId`? Fresh is under 2W of silence, the age at
+ * which {@link decideClaimSilence} reclaims a claim, so an abandoned branch stops holding by itself. A refused or
+ * stopped fleet build leaves its own branch behind, so every input it cannot read clears the dispatch, and so does a
+ * ledger that starts after the branch was made: it cannot say whose the branch is.
+ */
+export async function freshHandBuildHold(taskId: string, deps: HandBuildHoldInputs): Promise<HandBuildHold> {
+  const nowMs = (deps.clock ?? systemClock).now();
+  const listed = await readRunBranchActivity(taskId, deps.run);
+  if (!listed.ok) return { kind: "clear", reason: `run branches unreadable: ${listed.stderr}` };
+  if (listed.branches.length === 0) return { kind: "clear" };
+  // W pairs two rows inside the value window, so 2W is never longer than twice that window: older branches need no ledger read.
+  const recent = listed.branches.flatMap((tip) => handBuildCandidate(tip, nowMs) ?? [])
+    .filter((c) => nowMs - c.lastMs < 2 * DISPATCH_VALUE_WINDOW_MS);
+  if (recent.length === 0) return { kind: "clear", reason: "no run branch was active recently" };
+  try {
+    const own = await ownRunIdsSince(deps.stateDir, new Set(recent.map((c) => c.runId)), Math.min(...recent.map((c) => c.epochMs)));
+    const foreign = recent.filter((c) => !own.has(c.runId)).sort((a, b) => b.lastMs - a.lastMs);
+    if (foreign.length === 0) return { kind: "clear", reason: "every recent run branch is this instance's own" };
+    const windowStartMs = nowMs - DISPATCH_VALUE_WINDOW_MS;
+    const rows = await readLedgerUnionRecords(deps.stateDir, {
+      since: fixedClock(Math.min(...foreign.map((c) => c.epochMs)) - DISPATCH_VALUE_WINDOW_MS).iso(), step: OWN_RUN_LEDGER_STEPS,
+    });
+    const at = (row: Record<string, unknown>): number => Date.parse(String(row.ts));
+    const window = claimSilenceWindow(rows.filter((row) => at(row) >= windowStartMs));
+    if (window.windowMs === undefined || !(window.windowMs > 0)) return { kind: "clear", reason: "no measured claim-to-verdict window" };
+    const known = foreign.filter((c) => rows.some((row) => at(row) <= c.epochMs));
+    if (known.length === 0) return { kind: "clear", reason: "the ledger starts after the run branch was made" };
+    const branch = known[0]!;
+    const windowMs = Math.max(window.windowMs, CLAIM_SILENCE_FLOOR_MS);
+    const ageMs = nowMs - branch.lastMs;
+    const name = branch.ref.slice("refs/heads/".length);
+    if (ageMs >= 2 * windowMs) return { kind: "clear", reason: `${name} has been silent for ${ageMs}ms, 2W or more` };
+    const lastIso = fixedClock(branch.lastMs).iso();
+    const endsIso = fixedClock(branch.lastMs + 2 * windowMs).iso();
+    return {
+      kind: "hold",
+      reason: `${name} is on origin and no run of this instance made it; its last sign of life was ${lastIso}, ${ageMs}ms ago — ` +
+        `deferring ${taskId} until ${endsIso} unless it moves again (2W, W=${windowMs}ms from ${window.samples} measured builds)`,
+      fields: { branch: name, last_sign_of_life: lastIso, age_ms: ageMs, hold_ends_at: endsIso, window_ms: windowMs, samples: window.samples },
+    };
+  } catch (error) {
+    return { kind: "clear", reason: `ledger unreadable: ${String((error as Error)?.message ?? error).slice(0, 300)}` };
+  }
+}
+
+/**
+ * runTask's step between taking the claim and any spend. On a hold it logs `dispatch.claim` as `hand_build_branch`, ends
+ * the run through `end` and then drops the claim it took: the verdict lands first, so a throwing drop cannot lose it
+ * (W1-T4708). With no hold, `note` is why, for the run's own `created` row.
+ */
+export async function yieldToFreshHandBuild<T>(
+  taskId: string,
+  reserver: DispatchClaimReserverAsync,
+  anchor: string,
+  deps: HandBuildHoldInputs & { log: (step: string, fields: Record<string, unknown>) => void; end: (reason: string) => T },
+): Promise<{ ended?: T; note?: string }> {
+  const hold = await freshHandBuildHold(taskId, deps);
+  if (hold.kind === "clear") return { note: hold.reason };
+  deps.log("dispatch.claim", { ref: dispatchClaimRef(taskId), outcome: "hand_build_branch", proceed: false, reason: hold.reason, ...hold.fields });
+  const ended = deps.end(hold.reason);
+  try {
+    const { arm, release, dropped, reason } = await releaseDispatchClaimAsync(taskId, reserver, { anchor });
+    deps.log("dispatch.claim_released", { ref: dispatchClaimRef(taskId), arm, release, dropped, reason });
+  } catch (error) {
+    deps.log("dispatch.claim_release_error", { error: String((error as Error)?.message ?? error) });
+  }
+  return { ended };
 }
 
 /** A run's own claim, renewed on {@link DISPATCH_CLAIM_RENEW_INTERVAL_MS} until `stop()` hands back the sha to release. */

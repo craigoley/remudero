@@ -12,7 +12,8 @@ import { readMemoryHeadroom } from "./lib/test-slot.js";
 
 const MEMORY_CHECK_MS = 2_000;
 
-/** Every request over the ledger beside `stateDir` in one pass: archives and the live file, streamed, no row kept. */
+/** Every request over the ledger beside `stateDir` in one pass: archives and the live file, streamed, no row kept.
+ *  An archive known to hold no row of any request's window stays closed, so a day long ago isn't read up to now. */
 export async function answerLogRequests(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
   const folds = logRequestFolds(requests);
   const read: string[] = [];
@@ -20,6 +21,7 @@ export async function answerLogRequests(stateDir: string, requests: readonly Log
   let cold: LedgerColdExcluded | undefined;
   for await (const row of openLedgerUnion(stateDir, {
     step: [...new Set(requests.flatMap(logRequestSteps))], since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
+    windows: folds.windows,
     ...(signal === undefined ? {} : { signal }),
     onAcceptedRecord: (accepted, line) => folds.add(accepted, line),
     onSourceRead: ({ path }) => { read.push(path); },
