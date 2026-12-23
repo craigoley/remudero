@@ -1388,6 +1388,12 @@
       "grepHint": "W1-T16194 task criteria and original failure evidence"
     },
     {
+      "path": "docs/forensics/w1-t16447-record-location.md",
+      "title": "W1-T16447 task record location",
+      "summary": "W1-T16447's task record remains in the separate private ops catalog under its original ID.",
+      "grepHint": "W1-T16447 task record location"
+    },
+    {
       "path": "docs/forensics/w1-t16534-task-record-lookup.md",
       "title": "W1-T16534 task record lookup",
       "summary": "verdict: FOUND",
