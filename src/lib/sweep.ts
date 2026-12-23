@@ -19143,7 +19143,7 @@ export function proofDiscriminationEvidenceFromCheckLog(
 }
 
 /** W1-T9278: does this PR name a plan task the way the proof-discrimination gate reads one? The body trailer first, then a
- *  run-<taskId>-<epochMs> head ref (W1-T4206). A plan-only head, and a lane id with no plan record, recover nothing. */
+ *  run-<taskId>-<epochMs> head ref. A plan-only head, and a lane id with no plan record, recover nothing. */
 export function carriesTaskTrailer(pr: Pick<OpenPrView, "taskId" | "body" | "headRefName" | "isPlanFiling">): boolean {
   if (pr.taskId === undefined) return false;
   if (pr.body === undefined || extractTaskTrailerId(pr.body) !== undefined) return true;
