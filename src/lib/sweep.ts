@@ -4647,11 +4647,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const flowLaunch = reviewFlowLaunchCheck.getStore();
         const admittedAtMs = reviewLanePr.admittedAtMs() ?? systemClock.now();
         let launchHold: string | undefined;
-        const hosted = mode.kind === "full-review"
-          ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane, admittedAtMs,
-            noPassWhenChosen: pr.reviewState !== "success",
-            beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
-          }) : undefined;
+        const ask: Parameters<DetachedWorkHost["spawnReview"]>[0] = { pr: reviewPr, reviewKey, reviewAttemptId, planLane, admittedAtMs,
+          noPassWhenChosen: pr.reviewState !== "success",
+          beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
+        };
+        // W1-T18279: a proof re-check is offered too, with its mode and the view its runner reads.
+        const hosted = mode.kind === "full-review" ? await installedWorkHost?.spawnReview(ask)
+          : mode.kind === "discriminate-only" && deps.reviewReuseRunner
+            ? await installedWorkHost?.spawnRecheck?.({ ...ask, recheck: { mode, pr } }) : undefined;
         if (hosted !== undefined) {
           // Carry the daemon's hold through child startup and settlement, including a failed child.
           const releaseHostedHead = releaseHead;
@@ -4665,12 +4668,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
             runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, reservationId: hosted.reservationId,
-            work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane },
+            work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane, recheck: mode.kind === "discriminate-only" },
             admittedAtMs, settled, readPhase: hosted.readPhase, abort: hosted.abort,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
           log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId,
-            ...stickyUnwrittenField() });
+            review_mode: mode.kind, ...stickyUnwrittenField() });
           return;
         }
         // A child withheld because the release landed during its admission wait never falls back to an in-process review.
@@ -25404,7 +25407,7 @@ function inFlightFullReviewPids(): number[][] {
     if ((review.memoryHighKind ?? review.kind) === "full-review") add(review.prNumber, review.headSha, review.childPids);
   }
   for (const work of childWork.values()) {
-    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha, work.pid === undefined ? [] : [work.pid]);
+    if (work.kind === "review" && work.planLane !== true && work.recheck !== true) add(work.prNumber, work.headSha, work.pid === undefined ? [] : [work.pid]);
   }
   return [...running.values()];
 }
@@ -25492,6 +25495,8 @@ export interface ChildWorkRegistration {
   /** W1-T18330: stops the child; a review whose pull request moved to another head is stopped through it, once. */
   abort?: () => Promise<unknown>;
   planLane?: boolean;
+  /** W1-T18279: a proof re-check, which no full review's memory is charged for. Cleared once it falls back to a full review. */
+  recheck?: boolean;
   resumesFixCi?: boolean;
 }
 interface RegisteredChildWork extends ChildWorkRegistration {
@@ -25546,6 +25551,9 @@ function refreshChildReviewPhase(work: RegisteredChildWork): void {
   }
   if (read?.startsWith("review:")) {
     let next = read.slice("review:".length);
+    // W1-T18279: a re-check reports nothing before its post, so any other phase is the full review it fell back to. The
+    // fallback phase itself can be overwritten between two reads.
+    if (next !== "posted") work.recheck = false;
     if (next.startsWith("plan-only:")) {
       const prefix = "plan-only:" + work.headSha + ":";
       if (work.headSha === undefined || !next.startsWith(prefix)) return;
@@ -25680,8 +25688,11 @@ export interface DetachedWorkHost {
     admittedAtMs?: number;
     /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
     noPassWhenChosen?: boolean;
+    recheck?: { mode: Extract<ReviewDispatchMode, { kind: "discriminate-only" }>; pr: ReviewDispatchPr };
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
+  /** W1-T18279: `spawnReview` for a proof re-check, which `recheck` names. Absent: stay in process. */
+  spawnRecheck?: DetachedWorkHost["spawnReview"];
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
   spawnFix?: (input: {
     pr: { prNumber: number; headSha: string; taskId?: string };
@@ -26071,7 +26082,7 @@ export interface AdoptedWorkChild {
   reservationId?: string;
   admittedAtMs?: number;
   memoryShed?: boolean;
-  work: { kind: string; prNumber?: number; headSha?: string; pid?: number; reviewKey?: string; fixKey?: string; planLane?: boolean; inputs?: Record<string, unknown> };
+  work: { kind: string; prNumber?: number; headSha?: string; pid?: number; reviewKey?: string; fixKey?: string; planLane?: boolean; recheck?: unknown; inputs?: Record<string, unknown> };
   settled: Promise<unknown>;
   readPhase?: () => string | undefined;
   abort?: () => Promise<unknown>;
@@ -26086,14 +26097,14 @@ export interface AdoptedWorkChild {
 export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
   // Already settled in this process for this head: nothing to claim, post or acknowledge a second time.
   if (settledChildWork.has(childWorkSettleKey(child.runId, child.work.headSha))) return Promise.resolve();
-  const { inputs, ...registered } = child.work;
+  const { inputs, recheck, ...registered } = child.work;
   const persistedPlanLane = typeof inputs?.planLane === "boolean" ? inputs.planLane : inputs?.planOnlyFiling === true;
   const planLane = child.work.kind === "review" && (registered.planLane ?? persistedPlanLane);
   const resumesFixCi = child.work.kind === "fix-dispatch" && (inputs?.resumesFixCi === true ||
     readFixDispatchEnvelope(inputs?.envelope)?.evidence.resumeCi !== undefined);
   registerChildWork({
     runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid, reservationId: child.reservationId,
-    ...(planLane ? { planLane } : {}), readPhase: child.readPhase, abort: child.abort,
+    ...(planLane ? { planLane } : {}), ...(recheck ? { recheck: true } : {}), readPhase: child.readPhase, abort: child.abort,
     ...(resumesFixCi ? { resumesFixCi } : {}),
     admittedAtMs: child.admittedAtMs,
     ...(child.memoryShed ? { memoryShed: true } : {}),

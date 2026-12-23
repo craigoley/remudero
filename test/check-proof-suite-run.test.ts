@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,9 +15,8 @@ import { checkProofCommand, checkProofTimeoutMs, CHECK_PROOF_FULL_SUITE_FLAG } f
 // intact — into a `spawnSync` that carried no timeout. An operator asking a one-line question about
 // one proof got an unbounded full-suite run.
 //
-// The trigger is ordinary, not exotic: `unresolvable` is returned whenever `couldBeInterpolatedTitle`
-// is true — whenever the title merely SHARES A STATIC CHUNK with any template-literal title in the
-// corpus — and, as below, whenever the cwd has no readable test corpus at all.
+// Since W1-T18474 a title that a template-literal title could render to narrows to the files that declare
+// one. What is left is a cwd with no readable test corpus at all, as below.
 //
 // WHY THESE TESTS DRIVE THE REAL COMMAND. `checkProofCommand` is where the fallback lived, so a test
 // against a re-implemented decision would prove nothing about the verb an operator types. Each test
@@ -117,6 +116,19 @@ test("a proof that resolves to a real file is unaffected — it still narrows to
   assert.match(out, /candidates: 1 file\(s\) — test\/check-proof-suite-run\.test\.ts/);
   assert.doesNotMatch(out, /test\/\*\*\/\*\.test\.ts/, "a resolved proof must never carry the whole-suite glob");
   assert.doesNotMatch(out, /NOT EXECUTED/, "a resolved proof is executed as before");
+});
+
+test("W1-T18474: check-proof runs a title built from a variable in the files that declare one, not the whole suite", () => {
+  const dir = corpuslessDir();
+  try {
+    mkdirSync(join(dir, "test"));
+    writeFileSync(join(dir, "test", "scanner.test.ts"), "test(`the scanner loads from a package named ${name}`, () => {});\n");
+    const { out } = runCheckProof(["unit test:", ..."the scanner loads from a package named typescript".split(" ")], dir);
+    assert.match(out, /candidates: 1 file\(s\) whose title is built from a variable — test\/scanner\.test\.ts/);
+    assert.doesNotMatch(out, /NOT EXECUTED|test\/\*\*/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ── The timeout seam. The other half of what made the fallback expensive was that `spawnSync`
