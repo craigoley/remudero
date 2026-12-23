@@ -4742,7 +4742,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           void adoptChildWork({
             runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, reservationId: hosted.reservationId,
             work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane },
-            admittedAtMs, settled, readPhase: hosted.readPhase,
+            admittedAtMs, settled, readPhase: hosted.readPhase, abort: hosted.abort,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
           log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId,
@@ -8600,7 +8600,9 @@ export function reviewOfHeadRunningHere(pr: Pick<OpenPrView, "prNumber" | "headS
 
 /** Hold the head through review completion. Production reviews share the hold through their ledger. */
 export function holdReviewOfHead(pr: Pick<OpenPrView, "headSha" | "prUrl">, scope?: ReviewHeadHoldScope): () => void {
-  return holdReviewHead(pr, scope);
+  const release = holdReviewHead(pr, scope);
+  noteLaneReviewHead(pr.headSha);
+  return release;
 }
 
 /** W1-T15005: POSITIVE liveness of a review claimed by ANOTHER process on the same ledger (an operator `rmd review`, a
@@ -25352,6 +25354,11 @@ interface ReviewRegistration {
   reviewKey?: string;
   // The runner can change cost without changing the lane that owns the review.
   memoryHighKind?: "restore" | "full-review";
+  // W1-T18330: every head this attempt took a hold on. The command reads the PR's head itself, so it can judge a newer one
+  // than the head the lane was admitted for.
+  heldHeads?: Set<string>;
+  // W1-T18330: the verdict is posted. What still runs is its follow-up, which a moved head does not make useless.
+  posted?: true;
 }
 const inFlightReviewRuns = new Map<Promise<void>, ReviewRegistration>();
 let reviewLaneSeq = 0;
@@ -25380,6 +25387,14 @@ export function runningReviewLaneIds(): string[] {
 // W1-T11340: review.ts owns the store, so a lookup inside a review (priorPostedReviewRow) honors the lane's abort too.
 const reviewCancellation = reviewLaneCancellation;
 const inFlightReviewStops = new Map<Promise<void>, AbortController>();
+const laneRegistrations = new WeakMap<AbortSignal, ReviewRegistration>();
+
+/** W1-T18330: tells the lane this call runs in which head its review holds. Outside a lane it does nothing. */
+function noteLaneReviewHead(headSha: string): void {
+  const signal = reviewCancellation.getStore();
+  if (signal === undefined) return;
+  laneRegistrations.get(signal)?.heldHeads?.add(headSha);
+}
 
 /** The cancellation owned by the admitting review lane, carried through reviewCommand's awaits. */
 export function currentReviewSignal(): AbortSignal | undefined {
@@ -25437,8 +25452,9 @@ export function restartDrainInventory(opts: { children?: boolean } = {}): Restar
 /** Hand one review attempt to {@link inFlightReviewRuns}; returns `work` unchanged for the caller to await. */
 export function trackInFlightReview(start: Promise<void> | ((registration: ReviewRegistration) => Promise<void>),
   review?: Omit<ReviewRegistration, "admittedAtMs"> & { admittedAtMs?: number }): Promise<void> {
-  const registration: ReviewRegistration = { ...review, admittedAtMs: review?.admittedAtMs ?? systemClock.now() };
+  const registration: ReviewRegistration = { ...review, admittedAtMs: review?.admittedAtMs ?? systemClock.now(), heldHeads: new Set() };
   const stop = new AbortController();
+  laneRegistrations.set(stop.signal, registration);
   const work = typeof start === "function" ? reviewCancellation.run(stop.signal, async () => start(registration)) : start;
   const held: Promise<void> = work.then(
     () => undefined,
@@ -25615,6 +25631,8 @@ export interface ChildWorkRegistration {
   /** W1-T15181: set when the container-shed rung signalled this child, in this process or before the boot adopting it. */
   memoryShed?: boolean;
   readPhase?: () => string | undefined;
+  /** W1-T18330: stops the child; a review whose pull request moved to another head is stopped through it, once. */
+  abort?: () => Promise<unknown>;
   planLane?: boolean;
   resumesFixCi?: boolean;
 }
@@ -25778,6 +25796,8 @@ export interface ReviewChildLaunch {
   reservationId?: string;
   settled: Promise<unknown>;
   readPhase?: () => string | undefined;
+  /** W1-T18330: stops the child. Absent, the sweep leaves it running. */
+  abort?: () => Promise<unknown>;
   acknowledge?: (outcome: PromiseSettledResult<never>) => void;
 }
 
@@ -26198,6 +26218,7 @@ export interface AdoptedWorkChild {
   work: { kind: string; prNumber?: number; headSha?: string; pid?: number; reviewKey?: string; fixKey?: string; planLane?: boolean; inputs?: Record<string, unknown> };
   settled: Promise<unknown>;
   readPhase?: () => string | undefined;
+  abort?: () => Promise<unknown>;
   acknowledge?: (outcome: PromiseSettledResult<never>) => void;
 }
 
@@ -26216,7 +26237,7 @@ export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extr
     readFixDispatchEnvelope(inputs?.envelope)?.evidence.resumeCi !== undefined);
   registerChildWork({
     runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid, reservationId: child.reservationId,
-    ...(planLane ? { planLane } : {}), readPhase: child.readPhase,
+    ...(planLane ? { planLane } : {}), readPhase: child.readPhase, abort: child.abort,
     ...(resumesFixCi ? { resumesFixCi } : {}),
     admittedAtMs: child.admittedAtMs,
     ...(child.memoryShed ? { memoryShed: true } : {}),
@@ -36633,6 +36654,7 @@ async function runSweepPinned(
                 registration.memoryHighKind = "full-review";
                 return;
               }
+              if (phase === "posted" || phase.endsWith(":posted")) registration.posted = true;
               if (phase === "posted") {
                 if (slotId !== undefined) localFlowReviewClaims.delete(slotId);
                 slot?.release();
@@ -38309,6 +38331,47 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
     await Promise.race([stuck.settled, new Promise<void>((resolve) => setImmediate(resolve))]);
   }
   await reclaimStuckOffListReviews(queuePrs, deps, policy, now, freeHead);
+  await stopChildReviewsLeftBehind(queuePrs, deps, now);
+}
+
+/**
+ * W1-T18330 — A REVIEW CHILD LEFT BEHIND BY A PUSH IS STOPPED TOO. The three reviews of 2026-12-23 ran as run children, which
+ * neither walk above reads. A child reads its pull request's head itself, so the head it was admitted for is not proof of the
+ * head it judges: a live hold on the current head leaves it alone, and so does a hold record or a head that cannot be read.
+ */
+async function stopChildReviewsLeftBehind(queuePrs: readonly OpenPrView[], deps: SweepDeps, now: number): Promise<void> {
+  const read = deps.readLiveStateAtAct;
+  if (read === undefined || deps.dryRun) return;
+  const listed = new Map(queuePrs.map((pr) => [pr.prNumber, pr]));
+  for (const work of [...childWork.values()]) {
+    const pr = work.prNumber === undefined ? undefined : listed.get(work.prNumber);
+    if (work.kind !== "review" || work.abort === undefined || work.headSha === undefined || pr === undefined ||
+        pr.headSha === work.headSha) continue;
+    const live = await Promise.resolve().then(() => read(pr)).catch((): LiveStateResult => ({ ok: false }));
+    if (live.ok !== true || live.headSha === undefined || live.headSha === work.headSha) continue;
+    let held: boolean;
+    try { held = liveReviewHeadHolders(deps.ledgerPath, live.headSha, { prUrl: pr.prUrl }).length > 0; }
+    catch (error) { void error; held = true; /* An unread hold may be this child's own hold on the new head. */ }
+    refreshChildReviewPhase(work);
+    // The read awaited: the child may have ended or posted, or an overlapping pass stopped it, meanwhile.
+    const stop = work.abort;
+    if (held || stop === undefined || work.releasedAtPost !== undefined || childWork.get(work.runId) !== work) continue;
+    work.abort = undefined;
+    const row = { run_id: deps.runId, task_id: work.taskId, step: REVIEW_IN_PROCESS_RECLAIMED_STEP, pr_number: work.prNumber,
+      head_sha: work.headSha, child_run_id: work.runId, live_state: live.state, live_head_sha: live.headSha,
+      run_age_ms: now - (work.admittedAtMs ?? work.registeredAtMs) };
+    const record = (fields: Record<string, unknown>): void => (deps.appendLine ?? appendLedger)(deps.ledgerPath, { ...row, ...fields });
+    record({ outcome: "aborted" });
+    // It frees its lane when it settles; a stop that fails leaves it registered, as before, and says so.
+    void Promise.resolve().then(stop).catch((error: unknown) => record({ outcome: "abort-failed", error: String(error) }));
+  }
+}
+
+/** W1-T18330: did the pull request move to `headSha`, a head this unposted lane review neither was admitted for nor holds?
+ *  A landing review names no head and expects its pull request to change, so it is never left behind. */
+function reviewLeftBehindBy(review: ReviewRegistration, headSha: string): boolean {
+  return review.kind !== LANDING_REVIEW_KIND && review.posted !== true && review.headSha !== undefined &&
+    review.headSha !== headSha && review.heldHeads?.has(headSha) !== true;
 }
 
 // W1-T16880: in-process reviews the reclaim aborted after their pull request left the open list, by settlement.
@@ -38321,6 +38384,11 @@ const reclaimedOffListReviews = new Map<Promise<void>, ReviewRegistration>();
  * is read live at act time (a landing review only past the pending ceiling); only a read naming it merged or closed aborts it. An open,
  * unreadable or unwired read leaves it. Aborted, it releases as the open-PR walk does: its head when it settles, and
  * the registration itself on the next pass if it never does.
+ *
+ * W1-T18330 — SO IS A REVIEW OF A HEAD ITS OPEN PULL REQUEST LEFT. On 2026-12-23 a push moved #193 of a product while its
+ * review waited; the review kept the only lane for 16 more minutes and its verdict was then refused, because a verdict is
+ * posted only for the head and body it judged (W1-T2793). The open-PR walk reads the current head's key, so it never saw
+ * it. A lane's review that has not posted is aborted at once when the list and a live read both name a head it does not hold.
  */
 async function reclaimStuckOffListReviews(queuePrs: readonly OpenPrView[], deps: SweepDeps, policy: SweepPolicy, now: number,
   freeHead: (key: string) => void): Promise<void> {
@@ -38344,12 +38412,14 @@ async function reclaimStuckOffListReviews(queuePrs: readonly OpenPrView[], deps:
   // A light pass always holds at least its own PRs; another listed PR's URL names this repository's pull requests.
   const [listedPr] = queuePrs;
   if (read === undefined || listedPr === undefined) return;
-  const listed = new Set(queuePrs.map((pr) => pr.prNumber));
+  const listed = new Map(queuePrs.map((pr) => [pr.prNumber, pr]));
   const abortedOnList = new Set([...reclaimedInProcessReviews.values()].map((aborted) => aborted.settled));
   const ceilingMs = policy.pendingCeilingMinutes * 60_000;
   for (const [settled, review] of [...inFlightReviewRuns]) {
     const prNumber = review.prNumber;
-    if (prNumber === undefined || listed.has(prNumber) || abortedOnList.has(settled) || reclaimedOffListReviews.has(settled)) continue;
+    if (prNumber === undefined || abortedOnList.has(settled) || reclaimedOffListReviews.has(settled)) continue;
+    const onList = listed.get(prNumber);
+    if (onList !== undefined && !reviewLeftBehindBy(review, onList.headSha)) continue;
     const ageMs = now - review.admittedAtMs;
     // A lane's review of a pull request that merged or closed can post nothing, so it ends at once. A landing review
     // expects its pull request to merge, so it keeps the ceiling.
@@ -38358,12 +38428,18 @@ async function reclaimStuckOffListReviews(queuePrs: readonly OpenPrView[], deps:
       headSha: review.headSha ?? "", taskId: review.taskId };
     const live = await Promise.resolve().then(() => read(view)).catch((): LiveStateResult => ({ ok: false }));
     const terminal = live.ok === true ? terminalStateReason(live.state) : undefined;
-    if (terminal === undefined || !/\b(MERGED|CLOSED)\b/i.test(terminal)) continue;
+    const ended = terminal !== undefined && /\b(MERGED|CLOSED)\b/i.test(terminal);
+    // A listed pull request is judged by its head alone: its merge or close is the next list's to say. The read awaited, so
+    // the review may have posted, or taken a hold on the new head, meanwhile.
+    const movedTo = onList !== undefined && live.ok === true && live.headSha !== undefined && reviewLeftBehindBy(review, live.headSha)
+      ? live.headSha : undefined;
+    if (onList !== undefined ? movedTo === undefined : !ended) continue;
     // The read awaited: the review may have settled, or an overlapping pass reclaimed it, meanwhile.
     if (!inFlightReviewRuns.has(settled) || reclaimedOffListReviews.has(settled)) continue;
     inFlightReviewStops.get(settled)?.abort();
     reclaimedOffListReviews.set(settled, review);
-    record(review, { outcome: "aborted", run_age_ms: ageMs, live_state: live.state });
+    record(review, { outcome: "aborted", run_age_ms: ageMs, live_state: live.state,
+      ...(movedTo === undefined ? {} : { live_head_sha: movedTo }) });
     const key = headKeyOf(review);
     void settled.then(() => { if (reclaimedOffListReviews.delete(settled) && key !== undefined) freeHead(key); });
     // One loop turn for an abort that settles at once, so this pass admits a lane it frees.
