@@ -14,6 +14,9 @@
  *     that escape: defer callers stay due; wait callers remain cancellable by their caller's existing deadline.
  * PRIORITY: waiting starts in one process are evaluated one at a time, highest class weight times aged wait first
  *   (host-memory-priority.ts `rankDemand`), so an older build eventually outranks a newer review and nothing starves.
+ *   A start that leaves the line wakes those behind it (W1-T18116), so the next is evaluated at once and not when its own
+ *   back-off ends. The one that left is already counted: its reservation was read back from the ledger before it left.
+ *   A busy admission lock is another process's one evaluation, so it is tried again within {@link LOCK_RETRY}.
  * FAIL-OPEN AND NAMED: an error admits the start and writes memory_budget.enforce_error; it never holds work hostage.
  *
  * PER CLASS (operator 2026-10-14): `sweep.hostMemoryBudget.classModes` overrides `mode` for one worker class, so garden
@@ -236,7 +239,7 @@ function remeasurable(failure: ValidationFailure): boolean {
 }
 
 /** The k-th wait: base * 2^k, at most max, spread by +/- jitter so waiting instances do not re-read in lockstep. Pure. */
-export function backoffMs(attempt: number, random: number, schedule: typeof ADMISSION_BACKOFF = ADMISSION_BACKOFF): number {
+export function backoffMs(attempt: number, random: number, schedule: { baseMs: number; maxMs: number; jitter: number } = ADMISSION_BACKOFF): number {
   const raw = Math.min(schedule.maxMs, schedule.baseMs * 2 ** Math.max(0, attempt));
   return Math.round(raw * (1 + schedule.jitter * (2 * random - 1)));
 }
@@ -274,8 +277,8 @@ export interface AdmissionRequest {
   /** A "defer" caller's own pass cadence, and when it was last due if this process has not asked before (a restart).
    *  The due time seeds the streak at this process's first observed deferral, never a first ask's admission. */
   deferral?: { cadenceMs: number; cadenceBasis: "measured" | "carried" | "scheduled"; samples?: number; dueSinceMs?: number };
-  /** W1-T15397: the run child's lane (run-child-reservation.ts passes it), so the distance-to-merge shadow row names
-   *  which advisory lane held a place. Decides nothing. */
+  /** W1-T15397: the lane that asks (run-child-reservation.ts and spawnWorker pass it), so the distance-to-merge shadow row
+   *  and every queue, wait and admit row name which advisory lane held a place. Decides nothing. */
   lane?: string;
   /** W1-T17259: wait in the queue under this class's weight. The reservation, estimate and mode stay `workerClass`'s. */
   rankAs?: WorkerClass;
@@ -392,9 +395,18 @@ function validationSnapshot(request: AdmissionRequest, root: string, ports: Admi
   return { inputs, issues, basis };
 }
 
+/** W1-T18116: the wait before a busy admission lock is tried again. The holder keeps it for one evaluation, not for a
+ *  memory shortfall, so this neither doubles nor advances the back-off. The spread keeps the daemons out of lockstep. */
+export const LOCK_RETRY = { baseMs: 600, maxMs: 600, jitter: 0.5 } as const;
+/** The least time the starts behind an errored one stay back. Its caller claims memory after it gets the outcome, in the
+ *  same run of this process's event loop, so no timer here can fire before that claim, however late it lands. */
+export const UNCLAIMED_LEAVE_MS = 1_000;
+
 interface Waiter {
   instance: string;
   workerClass: WorkerClass;
+  /** Set while this start sleeps behind another one: ends that sleep, and says how long to stay back. */
+  wake?: (stayBackMs: number) => void;
   waitingSinceMs: number;
   /** W1-T15397: reported on the distance-to-merge shadow row only. */
   lane?: string;
@@ -613,6 +625,30 @@ export function starvationEscalation(input: { workerClass: WorkerClass; root: st
   };
 }
 
+/** Sleep `ms`, or until a start ahead leaves the line. Returns how long to stay back then, undefined if it slept it out.
+ *  The unfinished timer is cancelled, so an ended wait never keeps the process alive. */
+async function sleepBehind(waiter: Waiter, ms: number, sleep: AdmissionPorts["sleep"], signal?: AbortSignal): Promise<number | undefined> {
+  const timer = new AbortController();
+  const cancel = (): void => timer.abort();
+  let stayBackMs: number | undefined;
+  const woken = new Promise<void>(resolve => {
+    waiter.wake = stayBack => { stayBackMs = stayBack; resolve(); };
+    timer.signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    if (signal?.aborted !== true) await Promise.race([sleep(ms, timer.signal), woken]);
+    return stayBackMs;
+  } catch (error) {
+    if (timer.signal.aborted) return stayBackMs; // Our own cancellation: the loop reads the caller's signal next.
+    throw error;
+  } finally {
+    waiter.wake = undefined;
+    signal?.removeEventListener("abort", cancel);
+    timer.abort();
+  }
+}
+
 /** Starts waiting in this process right now, for diagnostics and tests. */
 export function waitingStarts(): ReadonlyArray<Readonly<Waiter>> {
   return [...waiting];
@@ -678,7 +714,7 @@ function admissionLoop(request: ValidationAdmissionRequest, ports: AdmissionPort
 async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, validation?: ValidationPorts): Promise<AdmissionOutcome | ValidationAdmissionOutcome> {
   let ledgerPath: string | undefined;
   const base = { run_id: request.runId ?? "memory-budget-enforce", task_id: request.taskId ?? "MEMORY-BUDGET",
-    ...(request.rankAs === undefined ? {} : { rank_as: request.rankAs }) };
+    lane: request.lane ?? "unnamed", rank_as: request.rankAs ?? request.workerClass };
   const write = (row: { step: string } & Record<string, unknown>): void => {
     try {
       if (ledgerPath !== undefined) ports.write?.(ledgerPath, { ...base, ...row });
@@ -695,8 +731,11 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
   let startedAt: number | undefined;
   let finishQueueObservation: (() => void) | undefined;
   let attempt = 0;
+  /** The back-offs slept out in full: what lengthens the next one and lets an uncertain verdict through. */
+  let backoffs = 0;
   let lastAt: number | undefined;
   let validationRoot: string | undefined;
+  let unclaimed = false;
   const effects: { psiMark: ValidationPsiMark } = { psiMark: { kind: "not-attempted" } };
   const refuse = (failure: ValidationFailure): Extract<ValidationAdmissionOutcome, { kind: "not-started" }> => {
     let cleanup: Extract<ValidationAdmissionOutcome, { kind: "not-started" }>['cleanup'] = "none";
@@ -803,6 +842,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
     const waitedByReason: Record<string, number> = {};
     for (;;) {
       if (request.signal?.aborted) return abandoned();
+      let lockBusy = false;
       const now = clock.now();
       lastAt = now;
       const ranked = rankDemand(waiting, ports.priorityPolicy(), now);
@@ -854,7 +894,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             const admitAs: AdmissionTier | "nothing-to-wait-for" | "aged" | "own-tail" | "starvation" | undefined = validation
               ? validationFailure === undefined && tier === "fits" ? "fits" : undefined
               : tier === "fits" ? "fits"
-              : tier === "uncertain" && attempt > 0 ? "uncertain"
+              : tier === "uncertain" && backoffs > 0 ? "uncertain"
                 : tier === "shortfall" && !reservedWorkRunning(inputs) && observedMemoryShortfall(verdict) === undefined
                   ? "nothing-to-wait-for"
                   : defers && tier === "shortfall" && agedBlock === undefined ? "aged"
@@ -952,7 +992,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
           // ledger) never changes the evidence the decision it shadows reads.
           observeDistanceRank(ranked, now);
           if (validation && request.signal?.aborted) return abandoned();
-          if (validationFailure && !(attempt === 0 && remeasurable(validationFailure))) return refuse(validationFailure);
+          if (validationFailure && !(backoffs === 0 && remeasurable(validationFailure))) return refuse(validationFailure);
           // Otherwise only the pressure window was missing: this evaluation just recorded the sample it lacked, so it waits
           // one back-off and the same strict check reads a measured window. It waits for evidence; it never admits without it.
           lastKey = verdict.reasons.join("+") || tier;
@@ -1030,15 +1070,27 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
           if ((error as NodeJS.ErrnoException)?.code !== MEMORY_ADMISSION_LOCK_BUSY) throw error;
           if (validation) return refuse({ reason: "budget-unavailable", details: ["admission-lock-held"] });
           lastKey = "admission-lock-held";
+          lockBusy = true;
           if (!noted) {
             noted = true;
             write({ step: ENFORCE_WAIT_STEP, worker_class: request.workerClass, tier: "uncertain", reasons: ["admission-lock-held"], waiting: waiting.length });
           }
         }
       }
-      const ms = backoffMs(attempt, ports.random());
+      const ms = lockBusy ? backoffMs(0, ports.random(), LOCK_RETRY) : backoffMs(backoffs, ports.random());
+      if (head !== waiter) {
+        attempt += 1;
+        const stayBackMs = await sleepBehind(waiter, ms, ports.sleep, request.signal);
+        // A wait cut short is no back-off: the look it leads to is as strict as a new start's.
+        if (stayBackMs === undefined) backoffs += 1;
+        // Staying back is not cut short by another start's leaving, so it waits on a copy no one can wake.
+        else if (stayBackMs > 0) await sleepBehind({ ...waiter }, stayBackMs, ports.sleep, request.signal);
+        waitedByReason[lastKey] = (waitedByReason[lastKey] ?? 0) + Math.max(0, clock.now() - now);
+        continue;
+      }
       waitedByReason[lastKey] = (waitedByReason[lastKey] ?? 0) + ms;
       attempt += 1;
+      if (!lockBusy) backoffs += 1;
       const signal = request.signal;
       if (!signal) await ports.sleep(ms);
       else {
@@ -1057,10 +1109,13 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
     const reason = reasonOf(error);
     if (validation) return refuse({ reason: "admission-error", details: [reason] });
     if (streakKey !== undefined && request.onShortfall === "defer") streaks.delete(streakKey); // fail-open is an admission
+    unclaimed = reservation?.published !== true;
     write({ step: ENFORCE_ERROR_STEP, worker_class: request.workerClass, reason, admitted: true });
     return { kind: "error", reason, ...(reservation ? { reservation } : reservationAttempted ? { reservationAttempted: true as const } : {}) };
   } finally {
     if (waiter) waiting.splice(waiting.indexOf(waiter), 1);
     finishQueueObservation?.();
+    // Every way out passes here: admitted, deferred, abandoned or errored. Each start woken ranks itself again.
+    for (const behind of [...waiting]) behind.wake?.(unclaimed ? UNCLAIMED_LEAVE_MS : 0);
   }
 }
