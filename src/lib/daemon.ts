@@ -6132,6 +6132,16 @@ export async function runDaemon(
   // from, never reassigned elsewhere, so a read and the tick's decision always agree. Tick 1
   // populates it before the governor is consulted in that same tick (W1-T331).
   let dailyCostCeilingUsd: number | undefined;
+  /** Daily cost ceiling freshness, read at each tick's top and, since a tick can last hours, before each lane refill
+   *  (W1-T18006). A failed read is ledgered and keeps the last known-good value, never resets it (W1-T331). */
+  const refreshDailyCostCeiling = (): void => {
+    if (!deps.reloadDailyCostCeilingUsd) return;
+    try {
+      dailyCostCeilingUsd = deps.reloadDailyCostCeilingUsd();
+    } catch (e) {
+      log("daemon.cost_ceiling_reload_failed", { reason: e instanceof Error ? e.message : String(e) });
+    }
+  };
   let costUsd = 0;
   let ticks = 0;
   const memoryGovernor = deps.memoryGovernor ?? createDaemonMemoryGovernor({});
@@ -9837,16 +9847,7 @@ export async function runDaemon(
     const publicPlanForBatch = plan;
     let planForBatch = publicPlanForBatch;
     let opsDispatchObservation: OpsTaskDispatchRead | undefined;
-    // Daily cost ceiling freshness, mirroring the plan reload above: same placement, same "a throw is caught and
-    // ledgered, never fatal" contract. Unlike the plan reload, a failed read deliberately does not touch the snapshot
-    // — leaving it at its last known-good value, rather than resetting it, is the correct degrade (W1-T331).
-    if (deps.reloadDailyCostCeilingUsd) {
-      try {
-        dailyCostCeilingUsd = deps.reloadDailyCostCeilingUsd();
-      } catch (e) {
-        log("daemon.cost_ceiling_reload_failed", { reason: e instanceof Error ? e.message : String(e) });
-      }
-    }
+    refreshDailyCostCeiling();
     // PAUSE is checked before self-freshness, because a deliberate operator hold must win against a restart decision,
     // exactly as STOP does. Why: with PAUSE below the freshness exit, a paused daemon on a checkout that never
     // fast-forwards returned stale every tick and was relaunched into the same flag — the 2026-08-17 relaunch storm
@@ -11737,6 +11738,9 @@ export async function runDaemon(
     // A promised handoff owns only its proposal, never an attempt or active-worker slot.
     // Other freed lanes must not choose its ID/scope before the pool accepts it.
     const refillProposals = new Set<Task>();
+    // W1-T18006: a kick pressed after this tick began, taken by a refill and cleared once its task starts.
+    const refillKicks = new Map<string, DaemonKick>();
+    const kickHeldFor = new Map<string, string>();
     // W1-T15171: an expedite proposal the start recheck refused, kept for the pool's readmit to park its lane.
     const refusedExpedites = new WeakMap<Task, { finished: Task; reason: string }>();
     const revokedAdmissions = new WeakMap<Task, { finished?: Task; grow?: LaneGrow; isMerged?: MergedSet; initial?: boolean }>();
@@ -11865,6 +11869,28 @@ export async function runDaemon(
       return undefined;
     };
     type RefillExpediteCheck = { allowed: boolean; launchCount: number; timing: ReturnType<typeof dispatchSelectionTiming> };
+    /** The first pending kick a freed lane may start now. It passes the tick's own kick checks, fits beside the lanes in
+     *  flight, and is never refused here: this tick's releases may predate the press, so the next tick's top judges it. */
+    const kickForRefill = (snapshot: { plan: Plan; isMerged: MergedSet }, expeditesOnly: boolean, waitingForOps: boolean): Task | undefined => {
+      for (const kick of deps.pendingKicks?.() ?? []) {
+        const task = snapshot.plan.byId.get(kick.taskId);
+        if (!task || passIds.has(task.id) || hasChildTask(task.id) || [...refillProposals].some((proposal) => proposal.id === task.id)) continue;
+        if (snapshot.isMerged(task.id) || pendingMergedCredit.has(task.id) || deps.isCreditIndeterminate?.(task.id) || deps.isOpenPr?.(task.id) !== undefined) continue;
+        if ((expeditesOnly && declaredExpediteReason(task) === "") || (waitingForOps && !fitsOpsPendingWait(task))) continue;
+        try { assertRunnable(snapshot.plan, task, (t) => snapshot.isMerged(t.id), tickReleases.ids, deps.taskInputAnswer); }
+        catch { continue; /* the next tick's top refuses it by name, on releases read then */ }
+        const hold = restartDecided && !runsAsChild(task) ? "stale code"
+          : partitionByFileOverlap([...inFlightTasks, ...refillProposals, task], deps.observedByTask ?? NO_OBSERVED_SCOPE).dispatch.includes(task)
+            ? undefined : "file overlap with a running task";
+        if (hold === undefined) {
+          refillKicks.set(task.id, kick);
+          return task;
+        }
+        if (kickHeldFor.get(task.id) !== hold) log("console.kick_held", { task: task.id, origin: kick.origin, reason: hold, ...kickRepoField(kick) });
+        kickHeldFor.set(task.id, hold);
+      }
+      return undefined;
+    };
     const refillHeadroomWaiting = (): number => headroomWaiting(planForBatch, isMerged, {
       ...refillDispatchOpts,
       excludeIds: new Set([...(refillDispatchOpts.excludeIds ?? []), ...passIds, ...[...inFlightTasks].map(task => task.id)]),
@@ -11895,6 +11921,7 @@ export async function runDaemon(
         return new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished: finished!, wake }));
       }
       const apiWindow = daemonClock.now() < apiWindowHeldUntilMs ? "blocked_transient" : undefined;
+      if (!refillClosed && !phaseBound && !apiWindow) refreshDailyCostCeiling();
       let governed = refillClosed || phaseBound || apiWindow ? undefined :
         timing.probe("checkDispatchGovernors", () => checkDispatchGovernors(deps, dailyCostCeilingUsd));
       const wip = governed?.kind === "queue" && wipOnlyHold(governed.result) ? governed.result : undefined;
@@ -11993,6 +12020,15 @@ export async function runDaemon(
           flowHold = flow.flowHold;
           if (flowHold) {
             reason = flowHold.reason;
+            return;
+          }
+          // An operator's kick takes a free lane ahead of the ordinary choice, as it does at the tick's top.
+          const kicked = budget > inFlightTasks.size
+            ? kickForRefill(snapshot, expediteRefill !== undefined, shouldRefreshOpsPendingWait(refillOpsPendingHold)) : undefined;
+          if (kicked) {
+            offered = true;
+            refillEligible = [kicked];
+            [next, nextSnapshot] = [kicked, snapshot];
             return;
           }
           const runBranchState = runBranchStateFrom(
@@ -12422,6 +12458,7 @@ export async function runDaemon(
       if (refillGovernor) expeditePastWip = { task, governor: refillGovernor };
       return true;
     };
+    const kickOf = (taskId: string): DaemonKick | undefined => forcedKick?.taskId === taskId ? forcedKick : refillKicks.get(taskId);
     const onStarted = (task: Task, lane: number, isRefill: boolean): void => {
       const refill = isRefill ? refillAdmissions.get(task) : undefined;
       // Commit ALL accepted-only accounting before any external callback can throw. The pool
@@ -12441,10 +12478,11 @@ export async function runDaemon(
       noteTaskStart(task.id);
       noteBootFirstDispatch({ startedAtMs: daemonClock.now(), admitted: admitted.length });
       if (expedited !== undefined) log(EXPEDITED_STEP, { task: task.id, ...expedited });
-      if (forcedKick?.taskId === task.id) {
-        const kick = forcedKick;
+      const kick = kickOf(task.id);
+      if (kick) {
         deps.clearKick?.(task.id, kick.repo);
-        forcedKick = undefined;
+        if (kick === forcedKick) forcedKick = undefined;
+        refillKicks.delete(task.id);
         log("console.kick_dispatched", { task: task.id, origin: kick.origin, ...kickRepoField(kick) });
       }
       if (isRefill && refill?.grow) {
@@ -12498,7 +12536,7 @@ export async function runDaemon(
     cycleStage("lanes");
     const admittedWork = runLanePool(admitted, (id, task) => {
       const startedAtMs = preparedStartTimes.get(id)!;
-      const kick = forcedKick?.taskId === id ? forcedKick : undefined;
+      const kick = kickOf(id);
       let boundRunId: string | undefined;
       const bindRun = (runId: string) => {
         boundRunId = runId;
