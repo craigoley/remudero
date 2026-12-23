@@ -56,3 +56,16 @@ export async function flushThenExit(code: number): Promise<never> {
   await Promise.all([process.stdout, process.stderr].map((stream) => drained(stream)));
   return process.exit(code);
 }
+
+/**
+ * W1-T18331 — A REVIEW OUTLIVES THE DAEMON THAT STARTED IT. Its stderr is a pipe that only that daemon reads. OBSERVED
+ * 2026-12-23: a site daemon parked while its shadow review waited for a test slot. The review took the slot, and its next
+ * stderr line met a pipe with no reader. Nothing listened for that error, so node ended the review with exit code 1 before
+ * it could release the slot, and the fleet's other reviews waited behind it. With this listener the lost lines stay lost
+ * and the work goes on. Any other stream error still ends the process.
+ */
+export function outliveReader(stream: Writable): void {
+  stream.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE") throw error;
+  });
+}

@@ -251,7 +251,7 @@ import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
 import { DEFAULT_GH_CALL_TIMEOUT_MS, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
 import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/plan-index.ts imports its sibling.
 import { censusSatisfiedTasks } from "../scripts/satisfied-task-census.mjs";
 // Import the root list without census-precheck's async scheduler initialization (CJS probes load this CLI).
@@ -664,7 +664,7 @@ import {
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, type OrphanSweepDeps } from "./lib/worker-containment.js";
 import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "./lib/tmp.js";
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
-import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
+import { daemonInstanceRegistryPath, deriveDrainWait, fixRoundClaimLane, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
 import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
@@ -1041,6 +1041,7 @@ import {
   planArchitectPrompt,
   planCommitMessage,
 } from "./lib/plan-architect.js";
+import { tasksAnsweringNotes } from "./lib/product-notes.js";
 import {
   approveBatch,
   approveBatchCommitMessage,
@@ -1360,7 +1361,7 @@ import {
   readLiveRecyclePausePid,
   renderProgressWatchdogVerdict,
 } from "./lib/progress-watchdog.js";
-import { readProgressWatchdogDrainRows } from "./lib/progress-watchdog-drain-memo.js";
+import { DRAIN_READ_STOP_AFTER_MS, ledgerStepPattern, readProgressWatchdogDrain, readRecentFixRounds } from "./lib/progress-watchdog-drain-memo.js";
 import { impossibleCanaryCommand, runImpossibleCanary } from "./lib/impossible-canary.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand } from "./lib/field-trials-flow.js";
 import { foldTriageLaneOutcomes, triageOutcomesCommand } from "./lib/triage-lane-outcomes.js";
@@ -1487,7 +1488,7 @@ import {
   TaskAdmissionError,
 } from "./lib/plan.js";
 import { exitCodeFor, GENERIC_EXIT_CODE, RmdError } from "./lib/errors.js";
-import { flushThenExit } from "./lib/flush-exit.js";
+import { flushThenExit, outliveReader } from "./lib/flush-exit.js";
 import {
   DEFAULT_OVERLAP_WARNING_POLICY,
   declarationCountsByPath,
@@ -29202,7 +29203,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
       servePort: resolveServePort([], effectiveConfig.serve?.port),
       uid,
       ledgerPath: ledgerPathFor(effectiveConfig),
-      readDrainRows: () => readProgressWatchdogDrainRows(join(effectiveConfig.root, "state")),
+      readDrainRows: () => readRecentFixRounds(join(effectiveConfig.root, "state"), systemClock.now()),
       selectedRegistryObservation: effectiveConfig.selectedRegistryMode?.mode === "shadow" ? {
         settings: effectiveConfig.selectedRegistryMode, input: { envPath: selectedInstanceRegistryEnvPath() },
         record: (step, fields) => appendLedger(ledgerPathFor(effectiveConfig), { run_id: "DEPLOY", task_id: "DEPLOY", step, ...fields }),
@@ -36291,6 +36292,9 @@ export async function planCommand(
     // propose
     log("plan.verdict", { action: "propose", detail: decision.detail, files: decision.files });
     say(formatPlanVerdictLine(mode, decision));
+    // W1-T18324: which task answers which operator note, so the note can show its task.
+    const noteTasks = tasksAnsweringNotes(worktreePath, decision.files, brief, reservedIds);
+    if (noteTasks) log("plan.note_tasks", { tasks: noteTasks });
     const commitMessage = planCommitMessage({ decision, mode, brief });
     // W1-T12213: a changed file is committed in the repository that holds it, so a proposal can open one pull
     // request in each repository. With no host file there is one side: today's lane in the public repository.
@@ -42680,6 +42684,7 @@ export function progressWatchdogCommand(
   const read = readLedgerUnionRecordsSync(stateDir, {
     since: new Date(nowMs - 24 * 3_600_000).toISOString(),
     step: PROGRESS_WATCHDOG_READ_STEPS,
+    pattern: ledgerStepPattern(PROGRESS_WATCHDOG_READ_STEPS), // W1-T18334: a line of another step is not parsed
   });
   const count = openPrCountReadingFromRows(read.rows);
   const liveRecyclePausePid = readLiveRecyclePausePid(stateDir, run);
@@ -42690,12 +42695,20 @@ export function progressWatchdogCommand(
     : undefined;
   if (rest.includes("--json")) {
     // W1-T14920: each rotation's drain rows are parsed once and remembered beside the ledger.
-    const drainRows = readProgressWatchdogDrainRows(stateDir);
+    // W1-T18334: fix rounds come from the last days, and only for a fix round in flight. This read goes first: the archive
+    // read then stops at its deadline, whatever came before it.
+    const fixRounds = readDrainWaitLanes(stateDir, "", () => nowMs).some(fixRoundClaimLane)
+      ? readFixRoundDurationsMs(readRecentFixRounds(stateDir, nowMs)) : [];
+    // W1-T18334: the launcher ends this verb at 120 s, so a pass with archives still unread gives the verdict without
+    // a drain wait, and the recycle script falls back to its own.
+    const { rows: drainRows, unreadArchives } = readProgressWatchdogDrain(stateDir,
+      { nowMs: () => process.uptime() * 1000, stopAtMs: DRAIN_READ_STOP_AFTER_MS });
     const text = drainRows.map(row => JSON.stringify(row)).join("\n");
     const drainWait = deriveDrainWait(readImplementDurationsMs(text), readDrainWaitLanes(stateDir, text, () => nowMs),
-      undefined, readFixRoundDurationsMs(drainRows));
+      undefined, fixRounds);
     console.log(JSON.stringify({ stateDir, rowsRead: read.rows.length, ...verdict, bundle,
-      drainWaitS: drainWait.waitS, drainWaitSource: drainWait.source }));
+      ...(unreadArchives > 0 ? { drainWaitSource: "archives_unread", drainArchivesUnread: unreadArchives }
+        : { drainWaitS: drainWait.waitS, drainWaitSource: drainWait.source }) }));
   }
   else {
     console.log(renderProgressWatchdogVerdict(verdict));
@@ -44829,6 +44842,8 @@ async function main(
   const [cmd, ...rest] = stripRepoRootFlag(process.argv.slice(2));
   if (cmd === "serve") markLedgerProcessActor("service");
   else if (cmd === "deploy-run") markLedgerProcessActor("host_automation");
+  // Only a fleet process passes this flag, and that process can exit before the review does.
+  else if (cmd === "review" && rest.includes(REVIEW_EXIT_CAUSE_FLAG)) outliveReader(process.stderr);
   else if (cmd === "daemon") {
     markDaemonProcessActor();
     // W1-T17385: an exception nothing catches ends the daemon with exit code 1; this leaves its row first. The listener
