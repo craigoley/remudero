@@ -6,7 +6,7 @@ import { backlogCitedSteps } from "./backlog-gardener.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { CI_FRICTION_LEDGER_STEPS } from "./ci-friction-gardener.js";
 import { slug } from "./feedback-docket.js";
-import { loadPlanFromYaml, newTestPath, type Task } from "./plan.js";
+import { loadPlan, loadPlanFromYaml, newTestPath, type Task } from "./plan.js";
 import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenPlan, type GardenSpec, type Outcome } from "./gardener.js";
 import { readMainHistory } from "./hot-file-gardener.js";
 import { ghTextAsync } from "./github-transport.js";
@@ -18,6 +18,9 @@ import {
 import { INVARIANT_DECL_RE, NO_INVARIANTS_RE } from "./task-linter.js";
 import { planCheapFingerprint, planInventory, type PlanInventory } from "./plan-gardener.js";
 import { parseOwnerRepoFromRemoteUrl } from "./onboard/inventory.js";
+import { readEscalationOpsSnapshot } from "./escalation-referent.js";
+import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
+import { planDestinationRepository } from "./plan-destination.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
@@ -122,7 +125,10 @@ export interface ScoutSources {
   repoRoot: string;
   /** Failure-shaped rows since the given instant, or exactly the given steps' rows when `steps` is set. */
   ledger: (sinceIso: string, steps?: readonly string[]) => readonly Record<string, unknown>[];
+  /** Absent: this checkout's plan with the ops catalog's tasks beside it, read by `inventoryAsync`. */
   plan: () => PlanInventory;
+  /** The ops catalog, where the scout's records are filed. Absent: the configured plan destination's; undefined when there is none. */
+  opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
   /** Task id → the instant its merge reached main, for merges since the given instant. */
   mergedTasks: (sinceIso: string) => ReadonlyMap<string, number>;
   mergedLastDay: () => number;
@@ -470,9 +476,10 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const unprioritizedShare = plan.open.length === 0 ? 0 : unprioritized / plan.open.length;
   const blocked = unprioritizedShare > SCOUT_UNPRIORITIZED_SHARE_BOUND;
   const selected = blocked ? [] : uncovered.slice(0, budget);
-  // Survival reads only the steps a scout-filed task names, from before the oldest tracked merge.
+  // Survival reads only the steps a scout-filed task names, from one window before the oldest tracked merge.
   const scoutSteps = [...new Set(plan.all.flatMap((t) => (typeof t.origin === "string" && t.origin.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
-  const survivalRows = scoutSteps.length === 0 ? [] : sources.ledger(iso(nowMs - 4 * SCOUT_SURVIVAL_WINDOW_MS - SCOUT_SURVIVAL_WINDOW_MS), scoutSteps);
+  const oldestMerge = Math.min(nowMs, ...plan.all.flatMap((t) => (t.origin?.startsWith("scout:") && merged.has(t.id) ? [merged.get(t.id)!] : [])));
+  const survivalRows = scoutSteps.length === 0 ? [] : sources.ledger(iso(oldestMerge - SCOUT_SURVIVAL_WINDOW_MS), scoutSteps);
   const { outcome, tracked } = scoutSurvival(plan, merged, survivalRows, nowMs);
   const { rederive, left } = scoutDrafts(sources, plan, merged);
   const recent = recentScoutSteps(survivalRows, nowMs);
@@ -611,12 +618,27 @@ export function scoutGardenSpec(
       if (!read.ok) throw new Error(`scout gardener: incomplete ledger union: ${read.unread.join(", ")}`);
       return read.rows;
     },
-    plan: () => planInventory(deps.repoRoot, deps.stateDir),
+    plan: () => {
+      if (planDestinationRepository(deps.stateDir).outcome !== "off") throw new Error("scout gardener: the ops catalog is configured, so the plan needs its awaited read");
+      return planInventory(deps.repoRoot, deps.stateDir);
+    },
     mergedTasks: (since) => readMergedTasks(deps.repoRoot, since),
     mergedLastDay: () => readMainHistory(deps.repoRoot, iso(clock.now() - 24 * 3_600_000)).filter((c) => /\(#\d+\)$/.test(c.subject)).length,
     pricedSteps: () => new Set(CI_FRICTION_LEDGER_STEPS),
     fileExists: (path) => existsSync(join(deps.repoRoot, path)),
     ...sources,
+  };
+  // OBSERVED 2026-12-22: all 20 scout records were in ops, 6 of them merged, and the public plan alone showed none of
+  // them, so no merged fix was ever measured. An ops record carries no shard path here: this pass edits public records only.
+  const readPlan = async (): Promise<PlanInventory> => {
+    if (sources.plan) return sources.plan();
+    if (sources.opsSnapshot === undefined && planDestinationRepository(deps.stateDir).outcome === "unreadable") throw new Error("scout gardener: the plan destination is unreadable");
+    const ops = await (sources.opsSnapshot ?? (() => readEscalationOpsSnapshot(deps.stateDir)))();
+    if (ops === undefined) return planInventory(deps.repoRoot, deps.stateDir);
+    if (ops.outcome !== "ok" || ops.plan === undefined) throw new Error(`scout gardener: the ops catalog is unreadable (${ops.outcome})`);
+    const publicIds = new Set(loadPlan(resolveRepoLayout(deps.repoRoot).planMonolith).tasks.map((t) => t.id));
+    const tasks = ops.plan.tasks.filter((t) => !publicIds.has(t.id));
+    return planInventory(deps.repoRoot, deps.stateDir, { outcome: "ok", pin: ops.binding?.commit ?? "", tasks, shards: new Map(), sources: new Map() });
   };
   // New task files can land in a different repository. Remember the rewrites' turn even if
   // those filings still appear uncovered in the scout's next inventory of the local plan.
@@ -664,8 +686,8 @@ export function scoutGardenSpec(
     cheapFingerprint: () => `${planCheapFingerprint(deps.repoRoot, deps.stateDir)}:${gardenLedgerBucket(clock)}`,
     inventory: () => scoutInventory(full),
     inventoryAsync: async () => {
-      const plan = full.plan();
-      const active = plan.open.some((task) => isTestOnlyScout(task) || (unbuiltScout(task) && plan.shards.has(task.id)))
+      const plan = await readPlan();
+      const active = plan.open.some((task) => plan.shards.has(task.id) && (isTestOnlyScout(task) || unbuiltScout(task)))
         ? full.openRunTasks ? full.openRunTasks() : await openScoutRuns(full.repoRoot) : new Set<string>();
       const records = plan.open.flatMap((task) => unbuiltScout(task) && plan.shards.has(task.id) ? [plan.shards.get(task.id)!] : []);
       const settled = full.settledRecords || records.length === 0 ? undefined

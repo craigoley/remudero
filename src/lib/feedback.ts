@@ -1167,6 +1167,11 @@ function feedbackEntryFrom(parsed: unknown, id: string): FeedbackEntry {
 }
 
 export function readFeedbackEntry(root: string, id: string): FeedbackEntry {
+  return feedbackEntryFrom(parseYaml(readFeedbackRecordText(root, id)), id);
+}
+
+/** W1-T17973: the stored bytes {@link readFeedbackEntry} parses. */
+export function readFeedbackRecordText(root: string, id: string): string {
   const roots = hostFeedbackRoots(root);
   const looked = roots.map((r) => feedbackEntryPath(r, id));
   const held: Array<{ path: string; text: string }> = [];
@@ -1175,7 +1180,7 @@ export function readFeedbackEntry(root: string, id: string): FeedbackEntry {
   if (ops !== undefined) held.push(ops);
   if (held.length === 0) throw new FeedbackError(`no feedback entry "${id}" (looked in ${looked.join(" and ")})`);
   if (held.length === 2) assertOneFeedbackCopy(id, held[0]!, held[1]!);
-  return feedbackEntryFrom(parseYaml(held[0]!.text), id);
+  return held[0]!.text;
 }
 
 /** W1-T17896: the entries a reply answers, nearest first, and the first id no root holds. */
