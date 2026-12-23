@@ -165,6 +165,15 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
     return;
   }
   const step = steps[index]!;
+  // W1-T17962: this job runs an unreviewed head on an event that may write main's cache scope, so here a cache is the
+  // defect. The operator approved the exemption on #23493. It covers this one job, and only while every cache is off.
+  if (file === "preopen-gate.yml" && jobId === "preopen-gate") {
+    const context = "preopen-gate.yml: the hosted gate of an unreviewed head";
+    assert.equal(step.with?.cache, undefined, `${context} must not cache packages`);
+    assert.equal(step.with?.["package-manager-cache"], false, `${context} must switch setup-node's automatic cache off`);
+    assert.ok(!steps.some(candidate => candidate.uses?.startsWith("actions/cache")), `${context} must use no cache action`);
+    return;
+  }
   if (step.with?.cache === "npm") return;
   // W1-T17962: the hosted pre-open gate runs unreviewed build code on main's workflow, so it saves NO cache at all
   // (setup-node's included) lest a later job on main restore what the build wrote. It must say so explicitly.
@@ -229,6 +238,25 @@ test("npm cache census refuses a missing cache, mismatched guard or installer be
   dependentAdmission[index + 1]!.run += "\nnpx install-something";
   assert.throws(() => assertSetupCache("ci.yml", "ci", dependentAdmission, index), /dependency-free/);
   assert.throws(() => assertSetupCache("other.yml", "ci", steps, index), /other workflows/);
+});
+
+test("the hosted pre-open gate is exempt from the npm cache only while every cache is off, and no other job is", async () => {
+  const doc = parseYaml(await readFile(join(WORKFLOWS_DIR, "preopen-gate.yml"), "utf8")) as WorkflowDoc;
+  const steps = doc.jobs["preopen-gate"]!.steps!;
+  const index = steps.findIndex(step => step.uses?.startsWith("actions/setup-node@"));
+  assert.ok(index >= 0);
+  assertSetupCache("preopen-gate.yml", "preopen-gate", steps, index);
+  const cached = structuredClone(steps);
+  cached[index]!.with!.cache = "npm";
+  assert.throws(() => assertSetupCache("preopen-gate.yml", "preopen-gate", cached, index), /must not cache packages/);
+  const automatic = structuredClone(steps);
+  delete automatic[index]!.with!["package-manager-cache"];
+  assert.throws(() => assertSetupCache("preopen-gate.yml", "preopen-gate", automatic, index), /automatic cache off/);
+  for (const uses of ["actions/cache@0", "actions/cache/save@0"]) {
+    assert.throws(() => assertSetupCache("preopen-gate.yml", "preopen-gate", [...steps, { uses }], index), /no cache action/);
+  }
+  assert.throws(() => assertSetupCache("preopen-gate.yml", "another-job", steps, index), /other workflows/);
+  assert.throws(() => assertSetupCache("other.yml", "preopen-gate", steps, index), /other workflows/);
 });
 
 test("uncached ledger bootstrap preserves its pin and identity without admitting another installer", async () => {

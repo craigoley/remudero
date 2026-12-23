@@ -40,7 +40,7 @@ import { checkpointCommitSubject, checkpointRemaining, classifyRoundTip, isWipSu
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
 import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
-import { HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, hostedGateTarget, type HostedGateRun, type HostedGateTarget } from "../../lib/preopen-gate-hosted.js";
+import { findSecretInNewCommits, HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, hostedGateTarget, type HostedGateRun, type HostedGateTarget } from "../../lib/preopen-gate-hosted.js";
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
@@ -3589,6 +3589,7 @@ export function hostedPreopenGateRun(task: { repo: string }, { owner, branch }: 
     const git = (args: string[], env?: NodeJS.ProcessEnv) => hostWorktreeGitAsync(worktreePath, args, { timeout: 60_000, ...(env ? { env } : {}) });
     return {
       ...target,
+      findSecret: (commits) => findSecretInNewCommits(git, commits),
       push: async (refspecs) => {
         await assertClaimRefPushAllowedAsync(async (args) => ({ status: 0, stdout: await git(args), stderr: "" }), HOSTED_GATE_REF_PREFIX);
         await pushWithAuthRetry(async (env) => { await git(["push", "origin", ...refspecs], env); }, basename(worktreePath));

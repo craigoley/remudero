@@ -17,7 +17,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import {
   HOSTED_GATE_ARTIFACT_MAX_BYTES, HOSTED_GATE_EVENT, HOSTED_GATE_REF_MAX_AGE_MS, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW,
-  hostedGateLedgerFields, hostedGateTarget, startHostedGate, type HostedGatePorts, type HostedGateRun,
+  findSecretInNewCommits, hostedGateLedgerFields, hostedGateTarget, leakGrepPatterns, startHostedGate, type HostedGatePorts, type HostedGateRun,
 } from "#src/lib/preopen-gate-hosted.js";
 import { classifyHostedGate, preopenGateLedgerFields, runPreopenGate, type GateRun, type PreopenGateOptions, type PreopenGateResult } from "#src/lib/preopen-gate.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -101,6 +101,7 @@ function hostedWorld(world: World = {}) {
   const refs = new Set(world.leftRefs ?? []);
   let gateId = "";
   const ports: HostedGatePorts = {
+    findSecret: async () => undefined,
     async push(refspecs) {
       for (const spec of refspecs) {
         const [source, ref] = spec.split(":") as [string, string];
@@ -231,7 +232,7 @@ test("W1-T17962 criterion 2: an unfinished run is named on the row, and is looke
 
 test("W1-T17962 criterion 2: a read or a deletion that does not end is given up at the limit", async () => {
   const world = hostedWorld({ ports: { readJson: () => new Promise(() => {}), listRefs: () => new Promise(() => {}) } });
-  const gate = startHostedGate(world.run, HEAD, classifyHostedGate, fixedClock(NOW), 20);
+  const gate = startHostedGate(world.run, KEY, classifyHostedGate, fixedClock(NOW), 20);
   const record = await gate.finish();
   assert.equal(record.outcome, "unread");
   assert.equal(record.reason, "no answer from GitHub in 20 ms");
@@ -295,6 +296,90 @@ test("W1-T17962 criterion 3: nothing is pushed until the host's own pre-push che
     assert.equal(count, calls, "a refusal already in hand is not asked for twice");
     assert.deepEqual(hostOnly(beside.result), await runPreopenGate("/nowhere", gateDeps(HOST_PASS, { runPushGate })));
   }
+});
+
+test("W1-T17962 criterion 3: a secret in the new commits, or a scan that fails, pushes nothing and leaves the host's gate as it is", async () => {
+  const alone = await runPreopenGate("/nowhere", gateDeps(HOST_PASS));
+  const cases: Array<[HostedGatePorts["findSecret"], string]> = [
+    [async () => `the diff of ${OTHER_HEAD}`, `a secret pattern matches the diff of ${OTHER_HEAD}`],
+    [refuse("fatal: bad revision"), "the new commits could not be scanned for secrets: fatal: bad revision"],
+  ];
+  for (const [findSecret, reason] of cases) {
+    const { row, result, events } = await gateBeside({ ports: { findSecret } });
+    assert.deepEqual([row.hosted_outcome, row.hosted_reason, row.hosted_ref], ["not_pushed", reason, "absent"]);
+    assert.deepEqual(events, ["host gate ended"], "no push, no event, no read");
+    assert.deepEqual(hostOnly(result), alone);
+  }
+  const scanned: unknown[] = [];
+  const clean = await gateBeside({ ports: { findSecret: async (commits) => { scanned.push(commits.base, commits.head); return undefined; } } });
+  assert.deepEqual([scanned, clean.events[0]], [[KEY.base, HEAD], `push ${HEAD}`], "the scan reads the very head that is pushed");
+});
+
+// Built at run time, so this file holds no line that CI's own leak-grep would refuse.
+const SECRETS = ["AKIA" + "A".repeat(16), "-----BEGIN " + "RSA PRIVATE KEY-----", "ghp" + "_" + "A".repeat(36), "xoxb" + "-" + "1".repeat(10),
+  "AIza" + "A".repeat(35), "sk_live" + "_" + "A".repeat(24), "npm" + "_" + "A".repeat(36)];
+
+test("W1-T17962 criterion 3: the scan reads every new commit's diff and message, with leak-grep's own patterns", async () => {
+  const core = gitRepo();
+  core.addRemote("origin", "https://github.com/acme/core.git");
+  const run = async (dir: string) => (await hostedPreopenGateRun({ repo: TARGET.repo }, TARGET, core.dir)(dir))!;
+  /** A branch of one ordinary commit, then `build`'s; answers what the scan finds in it. */
+  const scan = async (build: (repo: ReturnType<typeof gitRepo>, commit: (message: string, files: Record<string, string | Buffer>) => string) => string | void) => {
+    const repo = gitRepo();
+    const commit = (message: string, files: Record<string, string | Buffer>) => {
+      for (const [name, text] of Object.entries(files)) writeFileSync(join(repo.dir, name), text);
+      repo.git("add", "-A");
+      repo.git("commit", "-q", "--allow-empty", "-m", message);
+      return repo.git("rev-parse", "HEAD");
+    };
+    const base = repo.git("rev-parse", "HEAD");
+    commit("feat: ordinary", { "a.txt": "ordinary\n" });
+    const expected = build(repo, commit);
+    assert.equal(await (await run(repo.dir)).findSecret({ base, head: repo.git("rev-parse", "HEAD") }), expected ?? undefined);
+  };
+
+  await scan(() => {});
+  for (const secret of SECRETS) {
+    await scan((_repo, commit) => `the diff of ${commit("feat: a key", { "a.txt": `x ${secret}\n` })}`);
+    await scan((_repo, commit) => `the message of ${commit(`feat: a message\n\nused ${secret}`, {})}`);
+  }
+  const secret = SECRETS[0]!;
+  await scan((repo, commit) => {
+    const added = commit("feat: a key", { "k.txt": `${secret}\n` });
+    repo.git("rm", "-q", "k.txt");
+    // Removing it matches too, and the newest match is the one named.
+    const removed = commit("fix: no key", {});
+    assert.notEqual(added, removed);
+    return `the diff of ${removed}`;
+  });
+  await scan((_repo, commit) => `the diff of ${commit("feat: binary", { "k.bin": Buffer.from(`\0\0${secret}\n`) })}`);
+  await scan((_repo, commit) => `the diff of ${commit("feat: attributes", { ".gitattributes": "*.env -diff\n", "k.env": `${secret}\n` })}`);
+  await scan((repo, commit) => {
+    const branch = repo.git("rev-parse", "--abbrev-ref", "HEAD");
+    repo.git("checkout", "-q", "-b", "side", "HEAD~1");
+    commit("feat: side", { "b.txt": "side\n" });
+    repo.git("checkout", "-q", branch);
+    repo.git("merge", "-q", "--no-ff", "--no-commit", "side");
+    return `the diff of ${commit("merge side", { "b.txt": `side ${secret}\n` })}`;
+  });
+  await scan((repo, commit) => {
+    const real = commit("feat: a key", { "k.txt": `${secret}\n` });
+    const shown = repo.git("commit-tree", "HEAD~1^{tree}", "-p", "HEAD~1", "-m", "feat: harmless");
+    repo.git("replace", real, shown);
+    return `the diff of ${real}`;
+  });
+
+  const repo = gitRepo();
+  await assert.rejects((await run(repo.dir)).findSecret({ base: OTHER_HEAD, head: HEAD }), "commits git cannot read are not clean");
+});
+
+test("W1-T17962 criterion 3: a leak-grep list that cannot be read whole is no list", async () => {
+  const script = readFileSync(join(REPO_ROOT, ".github/scripts/leak-grep.sh"), "utf8");
+  assert.equal(leakGrepPatterns(script).length, script.split("\n").filter((row) => /^ {2}'.*' +#/.test(row)).length);
+  assert.equal(leakGrepPatterns(script).length, SECRETS.length, "a format added to leak-grep gets a case above");
+  assert.throws(() => leakGrepPatterns("no list here\n"), /names no pattern/);
+  assert.throws(() => leakGrepPatterns("PATTERNS=(\n  'a'\n  \"$other\"\n)\n"), /could not be read/);
+  await assert.rejects(findSecretInNewCommits(async () => "", { base: HEAD, head: OTHER_HEAD }, ""), /names no pattern/);
 });
 
 test("W1-T17962 criterion 4: a summary for another head or another gate id is refused", async () => {

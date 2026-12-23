@@ -6,9 +6,14 @@
  * asked once for the answer. A run still going then is recorded as unfinished with its id, never waited for. Nothing
  * here throws into the build: every way to have no answer is a named {@link HostedGateOutcome}.
  *
+ * A pushed commit is public for good, also when its ref is deleted. So every commit the push would publish is scanned
+ * for secrets first ({@link findSecretInNewCommits}); a match, or a scan that fails, pushes nothing.
+ *
  * The writes (push, event, delete) are the caller's ports, in a module the authority table names.
  */
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { Clock } from "./clock.js";
 import { workflowArtifactsForRunRestArgs, workflowArtifactZipRestArgs, workflowJobsForRunRestArgs } from "./coverage-improvement.js";
 import { zipTextMembers } from "./mutation-verdict-pull.js";
@@ -27,7 +32,7 @@ export const HOSTED_GATE_ARTIFACT_MAX_BYTES = 256 * 1024;
 
 export type HostedGateOutcome =
   | "answered" // the hosted gate ended and its summary was read
-  | "not_pushed" // the host's own pre-push checks did not pass, so nothing was sent
+  | "not_pushed" // the host's own pre-push checks or the secret scan did not pass, so nothing was sent
   | "push_failed" | "event_refused"
   | "never_started" // no run holds this gate id
   | "unfinished" // the run was still going when the host's gate ended
@@ -37,7 +42,12 @@ export type HostedGateOutcome =
 
 export interface HostedGateTarget { owner: string; repo: string; branch: string }
 
+/** What a push publishes: the commits `head` reaches and `base`, main as this host last read it, does not. */
+export interface NewCommits { base: string; head: string }
+
 export interface HostedGatePorts {
+  /** Where a secret pattern matches in the new commits, or undefined when none does; rejects when they were not all read. */
+  findSecret(commits: NewCommits): Promise<string | undefined>;
   /** `git push origin <refspecs>`; rejects when git does. */
   push(refspecs: string[]): Promise<unknown>;
   /** Every scratch ref on origin now. */
@@ -106,16 +116,59 @@ async function within<T>(work: Promise<T>, ms: number, late: T): Promise<T> {
   }
 }
 
-/** Push `headSha` to a scratch ref and send the event, beside whatever the caller does next. */
+/** CI's own leak-grep, in the harness checkout: the one list of secret formats. */
+const LEAK_GREP = fileURLToPath(new URL("../../.github/scripts/leak-grep.sh", import.meta.url));
+
+/** The extended regular expressions in leak-grep's PATTERNS. Throws on a list it cannot read whole. */
+export function leakGrepPatterns(script: string): string[] {
+  const list = /^PATTERNS=\(\n([\s\S]*?)^\)/m.exec(script)?.[1] ?? "";
+  const patterns = list.split("\n").filter((row) => /^\s*[^\s#]/.test(row)).map((row) => {
+    const pattern = /^\s*'([^']+)'\s*(#.*)?$/.exec(row)?.[1];
+    if (pattern === undefined) throw new Error("a leak-grep pattern could not be read");
+    return pattern;
+  });
+  if (patterns.length === 0) throw new Error("leak-grep names no pattern");
+  return patterns;
+}
+
+/**
+ * The first new commit whose diff or message matches a secret pattern, named without the match. Each commit is read, so a
+ * line added and removed again is found; so is a merge's own change, and a file git would call binary.
+ */
+export async function findSecretInNewCommits(
+  git: (args: string[], env: NodeJS.ProcessEnv) => Promise<string>, { base, head }: NewCommits, script = readFileSync(LEAK_GREP, "utf8"),
+): Promise<string | undefined> {
+  const patterns = leakGrepPatterns(script);
+  const matching = async (...search: string[]): Promise<string | undefined> => {
+    // A replacement object would show another commit than the one the push sends.
+    const found = await git(["log", "--format=%H", "--extended-regexp", ...search, `${base}..${head}`, "--"], { GIT_NO_REPLACE_OBJECTS: "1" });
+    return found.trim().split(/\s/)[0] || undefined;
+  };
+  const [diff, message] = await Promise.all([
+    matching("--text", "--diff-merges=separate", `-G${patterns.map((pattern) => `(${pattern})`).join("|")}`),
+    matching(...patterns.map((pattern) => `--grep=${pattern}`)),
+  ]);
+  if (diff !== undefined) return `the diff of ${diff}`;
+  return message === undefined ? undefined : `the message of ${message}`;
+}
+
+/** Scan `commits`, push their head to a scratch ref and send the event, beside whatever the caller does next. */
 export function startHostedGate(
-  run: HostedGateRun, headSha: string, classify: (files: HostedGateFiles) => HostedGateVerdict,
+  run: HostedGateRun, commits: NewCommits, classify: (files: HostedGateFiles) => HostedGateVerdict,
   clock: Clock, timeoutMs = HOSTED_GATE_READ_TIMEOUT_MS,
 ): HostedGate {
   const gateId = `${clock.now()}-${randomBytes(6).toString("hex")}`;
   const ref = `${HOSTED_GATE_REF_PREFIX}${gateId}`;
+  const headSha = commits.head;
   const known = { gateId, headSha };
 
   const start = async (): Promise<HostedGateRecord | undefined> => {
+    try {
+      const secret = await run.findSecret(commits);
+      if (secret !== undefined) return { ...known, outcome: "not_pushed", reason: `a secret pattern matches ${secret}` };
+    } catch (error) {
+      return { ...known, outcome: "not_pushed", reason: `the new commits could not be scanned for secrets: ${line(error)}` };
+    }
     try {
       await run.push([`${headSha}:${ref}`]);
     } catch (error) {
