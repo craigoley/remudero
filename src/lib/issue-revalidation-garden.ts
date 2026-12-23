@@ -35,7 +35,7 @@ import {
   escalationBodyInLegacyOrder, escalationHeadSha, escalationIssueRepository, ghIssueGatewayAsync, hostEscalationDestination, issueUrlRepository, pooledIssueIsCodeRepositorys, prReferentFromIssueText, recordsAnotherCodeRepository, splitConcatenatedJsonPages,
   type AsyncIssueGateway,
 } from "./escalate.js";
-import { feedbackCaptured, readFeedbackSettlement, stageFeedbackCapture, type FeedbackSettlement } from "./feedback.js";
+import { feedbackCaptured, listFeedback, readFeedbackSettlement, stageFeedbackCapture, type FeedbackEntry, type FeedbackSettlement } from "./feedback.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { overseerStatePath } from "./gardener-overseer.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -1563,6 +1563,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
   let listed: RevalidationIssue[] = [];
   let stepRows: Array<Record<string, unknown>> | undefined;
   let commits: MainCommit[] | undefined;
+  let feedbackEntries: readonly FeedbackEntry[] | undefined;
   let shardList: string | undefined;
   return {
     policy: () => {
@@ -1594,6 +1595,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       stepRows = undefined;
       commits = undefined;
       shardList = undefined;
+      feedbackEntries = undefined;
       return listed;
     },
     listComments: async (n, url) => parseIssueCommentsRest(await readText(["api", `repos/${issueRepoFor(url)}/issues/${n}/comments?per_page=100`, "--paginate"])),
@@ -1614,7 +1616,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
     },
     answeredOrigins: () => readAnsweredCommentOrigins(opts.repoRoot),
     triageSettlement: (feedbackId, issueUrl) => {
-      const settlement = readFeedbackSettlement(opts.repoRoot, feedbackId);
+      const settlement = readFeedbackSettlement(opts.repoRoot, feedbackId, () => (feedbackEntries ??= listFeedback(opts.repoRoot)));
       // An issue in the code repository can be public, and the reason can name private plan records.
       return settlement && { ...settlement, quoteReason: !issueUrl.toLowerCase().startsWith(`https://github.com/${opts.owner}/${opts.repo}/`.toLowerCase()) };
     },

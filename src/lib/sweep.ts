@@ -309,7 +309,7 @@ import { parseReviewDecisionRecord, recordedDecisionRefusal, REVIEW_POST_RECORD_
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
-import type { PlanLintOutcome } from "./review.js";
+import type { PlanLintOutcome, SuiteRegistryTarget } from "./review.js";
 import type {
   ArmDecision,
   AutomergeHold,
@@ -527,6 +527,9 @@ export type { WorkflowRunObservation } from "./workflow-run.js";
 
 export interface ReviewReuseDiscriminationInput {
   prior: ReviewVerdict;
+  /** W1-T18322: the repository under review, which names the suite roots and runner a `unit test:` proof runs with. Required,
+   *  since the parser reads a missing one as this repository and finds none of a Vitest repository's tests. */
+  target: SuiteRegistryTarget;
   diff: string;
   report: string;
   headCheckoutDir: string;
@@ -581,6 +584,7 @@ function prepareReviewReuse(input: ReviewReuseDiscriminationInput):
 
 function reviewReuseEvidence(input: ReviewReuseDiscriminationInput): ReviewEvidence {
   return {
+    target: input.target,
     diff: input.diff,
     report: input.report,
     semantic: input.prior.criteria.map((criterion) => (criterion.met ? undefined : false)),
@@ -730,7 +734,7 @@ function assessReviewReuse(
   }
 
   for (const criterion of criteria) {
-    const whitelisted = parseWhitelistedProof(criterion.proof);
+    const whitelisted = parseWhitelistedProof(criterion.proof, input.target);
     if (whitelisted?.kind === "test" && input.baseIsCheckout !== true) {
       return { ok: false, reason: `unit-test base discrimination is unavailable for ${criterion.claim}` };
     }
@@ -4721,6 +4725,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         let launchHold: string | undefined;
         const hosted = mode.kind === "full-review"
           ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane, admittedAtMs,
+            noPassWhenChosen: pr.reviewState !== "success",
             beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
           }) : undefined;
         if (hosted !== undefined) {
@@ -10604,7 +10609,7 @@ export interface OpenPrView {
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
     "proof-withheld-exhausted" |
     "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished" |
-    "hold-unread";
+    "hold-unread" | "review-ended";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
   reviewPendingOwnerRunId?: string;
@@ -14278,7 +14283,7 @@ export const PLAN_REPAIR_STEP = "sweep.plan_repair";
  *  A session's head (`run-unfiled-*`, `run-W1-T*`, `codex/*`) never matches, whoever pushed it.
  *  Exported so a fixture drives its refusing arm directly (W1-T2317's negative-reachability ratchet). */
 export const MACHINE_LANE_HEAD_RE = new RegExp(
-  "^(?:(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign)-garden-\\d+" +
+  "^(?:(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign|model-adoption)-garden-\\d+" +
     "|(?:feedback|decisions|plan-reconcile|ci-learning)-landing(?:-[a-z0-9-]+)?" +
     "|run-(?:TRIAGE|APPROVE)-.+|run-RETRO(?:-.+)?)$",
 );
@@ -14530,7 +14535,7 @@ export function prChangeAlreadyOnMain(prDiff: string, mainText: string): boolean
     (add.length === 0 || carries(add)) && (del.length === 0 || !carries(del)));
 }
 
-const GARDEN_PLAN_HEAD_RE = /^(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign)-garden-\d+$/;
+const GARDEN_PLAN_HEAD_RE = /^(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign|model-adoption)-garden-\d+$/;
 
 function gardenRecordRefusalCandidate(pr: OpenPrView): boolean {
   const names = [...(pr.redRequiredChecks ?? []), ...(pr.ciFailures ?? []).map(f => f.name)]
@@ -16985,9 +16990,12 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
               `re-running the review lane on #${pr.prNumber}`;
           }
           const withheldLadder = withheldLadderOf(pr);
+          const ended = pr.reviewPendingOwnerGone === "review-ended"
+            ? `the pending status says its review ended and none is running (run ${pr.reviewPendingOwnerGoneReason})` : undefined;
           if (withheldLadder?.rung === 2) {
-            return `checks green, remudero-review owner proven dead and ${withheldLadder.reason} —re-running the review lane on #${pr.prNumber}`;
+            return `checks green, ${ended ?? "remudero-review owner proven dead"} and ${withheldLadder.reason} —re-running the review lane on #${pr.prNumber}`;
           }
+          if (ended !== undefined) return `checks green, ${ended} — re-running the review lane on #${pr.prNumber}`;
           return `checks green, remudero-review owner proven dead — re-running the review lane on #${pr.prNumber}`;
         }
         const age = reviewPendingAgeMinutes(pr, now);
@@ -21929,7 +21937,12 @@ export function heartbeatRetryView<T extends SweepPrView>(pr: T, heartbeats: Rev
   if (pr.reviewState !== "pending") return pr;
   const beat = reviewClaimHeartbeat(heartbeats, pr.reviewPendingStatusRunId ?? pr.reviewPendingOwnerRunId, pr.headSha, now);
   if (beat === undefined) return pr;
-  if (beat.state === "fresh") return { ...pr, reviewPendingHeartbeatFresh: reviewClaimBeatText(beat) };
+  if (beat.state === "fresh") {
+    // W1-T18025: a run that still beats is running, whatever its status says.
+    const held = { ...pr, reviewPendingHeartbeatFresh: reviewClaimBeatText(beat) };
+    return pr.reviewPendingOwnerGone !== "review-ended" ? held
+      : { ...held, reviewPendingOwnerDead: undefined, reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined };
+  }
   if (pr.reviewPendingOwnerDead === true) return pr;
   return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGoneReason: reviewClaimBeatText(beat),
     reviewPendingOwnerGone: beat.state === "silent" ? "heartbeat-silent" : "reviewer-checkout-vanished" };
@@ -21973,7 +21986,8 @@ function promiseHarvestRetryView(
     : proofRetry?.exhausted === true
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "proof-withheld-exhausted" }
     : pr.reviewState === "pending" && started.standing !== undefined &&
-      (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead") &&
+      (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead" ||
+        pr.reviewPendingOwnerGone === "review-ended") &&
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "start-failed", reviewPendingOwnerGoneReason: started.standing }
     : pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === undefined
@@ -25786,6 +25800,8 @@ export interface DetachedWorkHost {
     reviewAttemptId: string | undefined;
     planLane?: boolean;
     admittedAtMs?: number;
+    /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
+    noPassWhenChosen?: boolean;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
@@ -30750,7 +30766,8 @@ async function runSweepPinned(
         if (liveRun !== undefined) stale = `the fresh ledger holds a live claim by ${liveRun} on this head`;
         else if (pr.reviewState === "pending" && pr.reviewPendingStatusConflict === true) {
           stale = "GitHub reads disagree on the live remudero-review post";
-        } else if (pr.reviewPendingStatusRunId !== undefined && pr.reviewPendingStatusRunId !== pr.reviewPendingOwnerRunId &&
+        } else if (pr.reviewPendingOwnerGone !== "review-ended" &&
+          pr.reviewPendingStatusRunId !== undefined && pr.reviewPendingStatusRunId !== pr.reviewPendingOwnerRunId &&
           (Number.isNaN(Date.parse(pr.reviewVerdictPostedAt ?? "")) || !reviewPendingIsStale(pr, policy, now))) {
           stale = `GitHub's live remudero-review claim belongs to ${pr.reviewPendingStatusRunId}`;
         } else if (pendingClaimOwnerProvenDead(pr) && pr.reviewPendingOwnerRunId !== undefined) {

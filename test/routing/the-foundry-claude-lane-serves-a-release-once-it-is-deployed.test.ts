@@ -5,16 +5,17 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import type { Config } from "#src/lib/config.js";
-import { loadMounts, mountsPath, type CapabilityLadder } from "#src/lib/mounts.js";
+import type { CapabilityLadder } from "#src/lib/mounts.js";
 import {
   clearOpenWeightAbsence, FOUNDRY_CLAUDE_PRICES, foundryClaudeLadder, markOpenWeightDeploymentAbsent, type OpenWeightModelSelection,
 } from "#src/lib/worker-provider.js";
 import { createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
+import { fixedClaudeLadder, writeFixedClaudeTable } from "#test/helpers/claude-ladder.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const NOW = Date.parse("2026-12-21T21:00:00.000Z");
-const TABLE = loadMounts(mountsPath(REPO_ROOT)).capabilities as CapabilityLadder;
+const TABLE = fixedClaudeLadder();
 const withLead = (balanced: string, frontier: string): CapabilityLadder => ({ ...TABLE, claudeAliasLead: { balanced, frontier } });
 
 test("the Foundry Claude ladder starts at the exact model asked for, or at the alias lead", () => {
@@ -49,6 +50,7 @@ async function squeezed(model: string, absent: readonly string[]): Promise<{ ask
   const parent = [tmpdir(), dirname(REPO_ROOT)].find((candidate) => gitWorkTreeAncestor(candidate) === undefined);
   assert.ok(parent, "the test host must provide a scratch parent outside every Git work tree");
   const root = mkdtempSync(join(parent, "rmd-foundry-release-"));
+  writeFixedClaudeTable(root);
   const asked: string[] = [];
   try {
     const result = await spawnWorker({

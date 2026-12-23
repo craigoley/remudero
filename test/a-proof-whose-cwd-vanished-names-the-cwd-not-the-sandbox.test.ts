@@ -66,6 +66,7 @@ test("W1-T7822: review reuse refuses a verdict with a cwd-missing proof", () => 
   const report = "W1-T7822 a vanished cwd is named.";
   const prior = judgeReview([criterion], { diff, report, headCheckoutDir: "/head", execProof: () => "pass" });
   const result = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior,
     diff,
     report,
