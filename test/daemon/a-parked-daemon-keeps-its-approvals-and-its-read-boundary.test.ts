@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -37,4 +37,12 @@ test("W1-T17909: parking moves the marker to the tick that found nothing, in the
   recordIdleBoundary(dir, at + 987);
   assert.equal(readFileSync(marker, "utf8"), "2026-12-22T12:00:05.000Z\n");
   assert.equal(statSync(marker).mtimeMs, at);
+});
+
+test("W1-T18036: parking leaves the time its next work is due, and a park without one leaves none", (t) => {
+  const dir = stateDir(t), wakeAt = join(dir, "idle-starved.wake-at");
+  recordIdleBoundary(dir, 1_000_000, 1_797_984_000_001);
+  assert.equal(readFileSync(wakeAt, "utf8"), "1797984001\n", "never earlier than the work");
+  recordIdleBoundary(dir, 1_000_000);
+  assert.equal(existsSync(wakeAt), false);
 });

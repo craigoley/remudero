@@ -50,8 +50,9 @@ import { formatTail, redactProofOutput } from "./proofExecutor.js";
 import { playwrightCacheRoot } from "./worker-home.js";
 import { makeTempDir, removeOwnedTree } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
-import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, readHostLoad, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type TestSlotLease } from "./test-slot.js";
+import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type TestSlotLease } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
 import { configPath } from "./config.js";
 import { collectVisualEvidence, visualEvidenceLines, type SideCapturer, type VisualEvidence } from "./review-visual-evidence.js";
@@ -774,6 +775,8 @@ export interface CriterionVerdict {
   load?: ProofLoadRecord;
   /** W1-T15100: bwrap's own stderr, exit code, signal and bind-source state when `proof_exec` is `sandbox_start_failed`. */
   sandboxStartFailure?: SandboxStartFailure;
+  /** W1-T18020: how long the proof waited for a test slot it never got. It did not run, so its `load` judges nothing. */
+  slotWaitMs?: number;
   cause?: "promise-harvest-incomplete";
   /** The reviewer sandbox's own output for an `executed_fail` proof ({@link proofFailureExcerpt}): command, exit
    *  status and output tail. #10555's fix rounds saw only `reason` and could not reproduce a reviewer-only red. */
@@ -3015,7 +3018,7 @@ async function startCheckAsync(child: PreparedProofChild, cwd: string, signal?: 
   }
 }
 
-const VITEST_PROOF_SLOT_LABEL = "review-vitest-proof";
+const VITEST_PROOF_SLOT_LABEL = REVIEW_PROOF_SLOT_LABEL;
 
 function isVitestProofCommand(command: string, args: readonly string[]): boolean {
   return (command === "node" || command === process.execPath) && args[1] === "run" &&
@@ -3126,8 +3129,19 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
   try {
     appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), { run_id: "review-proof-cpu", task_id: "SWEEP", step, ...fields });
   } catch (error) {
-    console.error(`review: a proof CPU admission wait was not recorded: ${installFailure(error)}`);
+    console.error(`review: a proof admission wait was not recorded: ${installFailure(error)}`);
   }
+}
+
+/** W1-T18016: a review waiting for a test slot says so when the wait starts, not only when it ends: the first
+ *  `test_slot.waiting` row of a wait names its holders, so it goes to the ledger too, with the checkout under review. */
+function logProofSlotWait(line: string, checkout: string): void {
+  process.stderr.write(`${line}\n`);
+  let row: Record<string, unknown>;
+  try { row = JSON.parse(line) as Record<string, unknown>; }
+  catch { return; /* Reason: a line that is not a JSON row was printed above and names no wait to record. */ }
+  const { step, ...fields } = row;
+  if (step === "test_slot.waiting") recordProofCpuWait(step, { ...fields, checkout, pr_url: reviewLanePr.getStore()?.prUrl ?? null });
 }
 
 /** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). */
@@ -3138,7 +3152,7 @@ export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): 
     if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
     // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
     const waitBoundMs = vitest ? reviewSlotWaitBoundMs(timeoutMs) : undefined;
-    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs }) : undefined;
+    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, log: line => logProofSlotWait(line, cwd) }) : undefined;
     try {
       signal?.throwIfAborted();
       if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
@@ -3205,7 +3219,11 @@ export const REVIEWER_PROOF_SEED_STORE = "proof-dependency-seeds";
 const PROOF_INSTALL_STEP = "review.proof_install";
 const DEPENDENCY_SEED_SCRIPT = fileURLToPath(new URL("../../scripts/dependency-seeds.mjs", import.meta.url));
 
-type ProofInstallPlan = { arm: "npm-ci" } | { arm: "seed"; store: "account" | "state-dir"; root: string };
+type PnpmTool = Extract<InstallTool, { kind: "pnpm" }>;
+type RefusedTool = Extract<InstallTool, { kind: "refused" }>;
+type ProofInstallPlan = { arm: "npm-ci" } | { arm: "pnpm"; tool: PnpmTool } | { arm: "refused"; tool: RefusedTool }
+  | { arm: "seed"; store: "account" | "state-dir"; root: string };
+type RunnablePlan = Exclude<ProofInstallPlan, { arm: "refused" }>;
 type PrimeResult = { status?: unknown; key?: unknown; installed?: unknown; lockReclaimed?: unknown };
 type InstallAttempt = { error?: string; prime?: PrimeResult; key?: string; receipt?: DependencyGenerationRefusalReceipt };
 /** Why a tree takes npm ci (null when nothing was tried first), and the seed key a failed prime reached, if any. */
@@ -3224,7 +3242,7 @@ export interface ProofPriming {
 const PROOF_TREE_PRIMING: ProofPriming = { proofTree: true };
 
 interface ProofInstallRecord {
-  install: "reused" | "fresh" | "npm-ci" | "none";
+  install: "reused" | "fresh" | "npm-ci" | "pnpm" | "none";
   seed_key: string | null;
   seed_store: "account" | "state-dir" | null;
   ok: boolean;
@@ -3236,7 +3254,12 @@ interface ProofInstallRecord {
  *  explicit disable keeps npm ci; only a proof run's priming of a checkout the reviewer created reaches the state-dir
  *  store. */
 function proofInstallPlan(cwd: string, nodeModulesExists: boolean, stateDir: ProofStateDir, priming: ProofPriming): ProofInstallPlan {
-  if (nodeModulesExists) return { arm: "npm-ci" };
+  // W1-T17911: the checkout's own lockfile picks the tool; the seed store reads npm's only.
+  const tool = resolveInstallTool(cwd);
+  if (tool.kind === "refused" && tool.stage !== "no_lockfile") return { arm: "refused", tool };
+  if (tool.kind === "pnpm") return { arm: "pnpm", tool };
+  // With no lockfile npm still runs, as before, and its refusal is recorded under a plain reason (failedInstall).
+  if (nodeModulesExists || tool.kind === "refused") return { arm: "npm-ci" };
   const choice = dependencySeedRootChoice();
   if (choice.kind === "configured") return { arm: "seed", store: "account", root: choice.root };
   if (choice.kind === "disabled" || priming.proofTree !== true || !reviewerOwnedCheckouts.has(resolve(cwd))) return { arm: "npm-ci" };
@@ -3245,7 +3268,11 @@ function proofInstallPlan(cwd: string, nodeModulesExists: boolean, stateDir: Pro
   return { arm: "seed", store: "state-dir", root: join(dir, REVIEWER_PROOF_SEED_STORE) };
 }
 
-function proofInstallCommand(cwd: string, plan: ProofInstallPlan): [string, readonly string[], NodeJS.ProcessEnv] {
+function proofInstallCommand(cwd: string, plan: RunnablePlan): [string, readonly string[], NodeJS.ProcessEnv] {
+  if (plan.arm === "pnpm") {
+    const { command, args, env } = installCommand(plan.tool, proofInstallEnv(), { npmArgs: PROOF_INSTALL_ARGS, proof: true });
+    return [command, args, env];
+  }
   if (plan.arm === "npm-ci") return ["npm", PROOF_INSTALL_ARGS, proofInstallEnv()];
   const env = proofInstallEnv();
   // The state-dir store installs with npm's own cache (HOME/.npm, the one npm ci uses today), never a cold one of its own.
@@ -3294,6 +3321,14 @@ function afterSeedPrime(cwd: string, plan: Extract<ProofInstallPlan, { arm: "see
   return { fallback: reason, key, ...receipt };
 }
 
+/** W1-T17911: a tool refusal's row names its reason; a pnpm install has no seed to name. */
+function pnpmRecord(attempt: InstallAttempt): ProofInstallRecord {
+  return { install: "pnpm", seed_key: null, seed_store: null, ok: attempt.error === undefined, reason: attempt.error ?? null };
+}
+function refusedRecord(tool: RefusedTool): ProofInstallRecord {
+  return { install: "none", seed_key: null, seed_store: null, ok: false, reason: tool.reason };
+}
+
 const NO_FALLBACK: NpmCiFallback = { fallback: null, key: null };
 
 function npmCiRecord(plan: ProofInstallPlan, seeded: NpmCiFallback, attempt: InstallAttempt): ProofInstallRecord {
@@ -3326,7 +3361,7 @@ function recordProofInstall(cwd: string, stateDir: ProofStateDir, record: ProofI
 }
 
 /** A seed prime prints its result as one JSON line; unreadable output is the attempt's failure, never a throw. */
-function readInstall(plan: ProofInstallPlan, stdout: string): InstallAttempt {
+function readInstall(plan: RunnablePlan, stdout: string): InstallAttempt {
   return plan.arm === "seed" ? { prime: JSON.parse(stdout.trim().split("\n").at(-1) || "{}") as PrimeResult } : {};
 }
 
@@ -3335,34 +3370,37 @@ function failedInstallSeedKey(error: unknown, reason: string): string | undefine
   return FAILED_PRIME_SEED_KEY.exec(stderr || reason)?.[1];
 }
 
-function failedInstall(plan: ProofInstallPlan, error: unknown): InstallAttempt {
+function failedInstall(cwd: string, plan: RunnablePlan, raw: unknown): InstallAttempt {
+  const tool = plan.arm === "npm-ci" ? resolveInstallTool(cwd) : undefined;
+  if (tool?.kind === "refused") return { error: tool.reason };
+  const error = plan.arm === "pnpm" ? installToolError(plan.tool, raw) : raw;
   const receipt = plan.arm === "seed" ? primeRefusalReceipt((error as { stderr?: unknown } | null)?.stderr) : undefined;
   const reason = receipt?.reason ?? installFailure(error);
   return { error: reason, key: receipt?.generation ?? failedInstallSeedKey(error, reason), receipt };
 }
 
-function proofInstallTimeout(plan: ProofInstallPlan): number | undefined {
+function proofInstallTimeout(plan: RunnablePlan): number | undefined {
   // The state-dir child bounds its lock wait and package install separately.
   return plan.arm === "seed" && plan.store === "state-dir" ? undefined : 120_000;
 }
 
-function attemptInstallSync(exec: typeof execFileSync, cwd: string, plan: ProofInstallPlan): InstallAttempt {
+function attemptInstallSync(exec: typeof execFileSync, cwd: string, plan: RunnablePlan): InstallAttempt {
   const [command, args, env] = proofInstallCommand(cwd, plan);
   try {
     return readInstall(plan, String(exec(command, args, { cwd, env, stdio: "pipe", timeout: proofInstallTimeout(plan), killSignal: "SIGKILL" }) ?? ""));
   } catch (error) {
     // execFileSync puts a failed prime's receipt in the thrown error's stderr buffer.
-    return failedInstall(plan, error);
+    return failedInstall(cwd, plan, error);
   }
 }
 
-async function attemptInstallAsync(exec: typeof execFileAsync, cwd: string, plan: ProofInstallPlan): Promise<InstallAttempt> {
+async function attemptInstallAsync(exec: typeof execFileAsync, cwd: string, plan: RunnablePlan): Promise<InstallAttempt> {
   const [command, args, env] = proofInstallCommand(cwd, plan);
   try {
     return readInstall(plan, await exec(command, args, { cwd, env, timeout: proofInstallTimeout(plan), killSignal: "SIGKILL" }));
   } catch (error) {
     // The async spawner also attaches stderr, including any receipt the child wrote.
-    return failedInstall(plan, error);
+    return failedInstall(cwd, plan, error);
   }
 }
 
@@ -3421,6 +3459,10 @@ export function ensureDeps(
     recordProofInstall(cwd, stateDir, unplannedRecord(error), startedMs);
     return runnerIsPresent();
   }
+  if (plan.arm === "refused" || plan.arm === "pnpm") {
+    recordProofInstall(cwd, stateDir, plan.arm === "refused" ? refusedRecord(plan.tool) : pnpmRecord(attemptInstallSync(exec, cwd, plan)), startedMs);
+    return runnerIsPresent();
+  }
   const seeded = plan.arm === "seed" ? afterSeedPrime(cwd, plan, attemptInstallSync(exec, cwd, plan)) : NO_FALLBACK;
   const record = "fallback" in seeded ? npmCiRecord(plan, seeded, attemptInstallSync(exec, cwd, { arm: "npm-ci" })) : seeded;
   recordProofInstall(cwd, stateDir, record, startedMs);
@@ -3459,6 +3501,10 @@ export async function ensureDepsAsync(
     throw error;
   }
   const install = (async () => {
+    if (plan.arm === "refused" || plan.arm === "pnpm") {
+      recordProofInstall(cwd, stateDir, plan.arm === "refused" ? refusedRecord(plan.tool) : pnpmRecord(await attemptInstallAsync(exec, cwd, plan)), startedMs);
+      return;
+    }
     const seeded = plan.arm === "seed" ? afterSeedPrime(cwd, plan, await attemptInstallAsync(exec, cwd, plan)) : NO_FALLBACK;
     const record = "fallback" in seeded ? npmCiRecord(plan, seeded, await attemptInstallAsync(exec, cwd, { arm: "npm-ci" })) : seeded;
     recordProofInstall(cwd, stateDir, record, startedMs);
@@ -3515,6 +3561,18 @@ function releaseOwnedCache(whitelisted: WhitelistedProof, cache: ProofCache | un
   whitelisted.proofCacheRelease = outcome;
 }
 
+/** The staged refresh's install. npm keeps its own command; pnpm runs as a proof install does (W1-T17911). */
+function toolchainInstallCommand(tool: Exclude<InstallTool, RefusedTool>): [string, readonly string[], { env?: NodeJS.ProcessEnv }] {
+  if (tool.kind === "npm") return ["npm", ["ci"], {}];
+  const { command, args, env } = installCommand(tool, proofInstallEnv(), { npmArgs: [], proof: true });
+  return [command, args, { env }];
+}
+
+function copyToolchainInputs(tool: Exclude<InstallTool, RefusedTool>, from: string, stage: string): void {
+  const names = tool.kind === "npm" ? ["package.json", "package-lock.json"] : tool.inputs.filter((name) => existsSync(join(from, name)));
+  for (const name of names) copyFileSync(join(from, name), join(stage, name));
+}
+
 /** Refresh a reviewer-owned checkout once after measured module-load failure. Worktrees link the
  * canonical install: invoke the package manager at that real root only when its installed hash
  * predates its own lockfile, never through the link (W1-T4933's freshness contract). */
@@ -3545,7 +3603,11 @@ export function refreshProofToolchain(
   }
   // Immutable dependency generations are borrowed state; only the maintained seed provisioner may replace them.
   if (linked && existsSync(join(installRoot, "ready.json"))) return false;
-  if (!existsSync(join(installRoot, "package-lock.json"))) return false;
+  const tool = resolveInstallTool(installRoot);
+  if (tool.kind === "refused") {
+    console.error(`review toolchain refresh refused: ${tool.reason}`);
+    return false;
+  }
   const installHash = hashInstallInputs(installRoot);
   const marker = installHashMarkerPath(installRoot);
   if (linked) {
@@ -3566,9 +3628,9 @@ export function refreshProofToolchain(
   let preserveBackup = false;
   try {
     stage = mkdtempSync(join(dirname(installRoot), ".rmd-review-stage-"));
-    copyFileSync(join(installRoot, "package.json"), join(stage, "package.json"));
-    copyFileSync(join(installRoot, "package-lock.json"), join(stage, "package-lock.json"));
-    exec("npm", ["ci"], { cwd: stage, stdio: "pipe", timeout: 120_000, killSignal: "SIGKILL" });
+    copyToolchainInputs(tool, installRoot, stage);
+    const [command, args, env] = toolchainInstallCommand(tool);
+    exec(command, args, { cwd: stage, stdio: "pipe", timeout: 120_000, killSignal: "SIGKILL", ...env });
     const stagedModules = join(stage, "node_modules");
     // npm ci for a package with no dependencies can succeed without creating this directory.
     mkdirSync(stagedModules, { recursive: true });
@@ -3637,7 +3699,11 @@ export async function refreshProofToolchainAsync(
   }
   // Keep asynchronous load-error recovery from reinstalling or swapping a borrowed dependency generation.
   if (linked && existsSync(join(installRoot, "ready.json"))) return false;
-  if (!existsSync(join(installRoot, "package-lock.json"))) return false;
+  const tool = resolveInstallTool(installRoot);
+  if (tool.kind === "refused") {
+    console.error(`review toolchain refresh refused: ${tool.reason}`);
+    return false;
+  }
   const installHash = hashInstallInputs(installRoot);
   const marker = installHashMarkerPath(installRoot);
   if (linked) {
@@ -3658,10 +3724,12 @@ export async function refreshProofToolchainAsync(
   let preserveBackup = false;
   try {
     stage = mkdtempSync(join(dirname(installRoot), ".rmd-review-stage-"));
-    copyFileSync(join(installRoot, "package.json"), join(stage, "package.json"));
-    copyFileSync(join(installRoot, "package-lock.json"), join(stage, "package-lock.json"));
+    copyToolchainInputs(tool, installRoot, stage);
     if (ops.install) await ops.install(stage);
-    else await execFileAsync("npm", ["ci"], { cwd: stage, timeout: 120_000, killSignal: "SIGKILL" });
+    else {
+      const [command, args, env] = toolchainInstallCommand(tool);
+      await execFileAsync(command, args, { cwd: stage, timeout: 120_000, killSignal: "SIGKILL", ...env });
+    }
     const stagedModules = join(stage, "node_modules");
     // npm ci for a package with no dependencies can succeed without creating this directory.
     mkdirSync(stagedModules, { recursive: true });
@@ -5393,6 +5461,7 @@ export function judgeCriterion(
   let proofLoad: ProofLoadRecord | undefined;
   // W1-T15100: what a failed sandbox start check left behind, recorded on the verdict.
   let startFailure: SandboxStartFailure | undefined;
+  let slotWaitMs: number | undefined;
   // W1-T9860: a cited test path absent at the head is resolved by its unique basename, and the verdict says so.
   let resolutionNote: string | undefined;
   if (execCtx) {
@@ -5635,6 +5704,7 @@ export function judgeCriterion(
             // W1-T16175: nothing ran, so the keyword floor must not grade it, and it records no start load.
             inconclusiveUnderLoad(`did not start (${e.message})`);
             proofLoad = whitelisted.executionLoad && { start: {}, end: whitelisted.executionLoad.end };
+            slotWaitMs = e.waitMs;
           } else if (e instanceof ProofCwdMissingError) {
             // W1-T7822: the checkout was deleted under the proof; the sandbox is not the problem.
             proofExec = "not_executable";
@@ -5797,6 +5867,7 @@ export function judgeCriterion(
   return {
     ...base, met, reason, proof_exec: proofExec, proof_skip: proofSkip, ...(loadError ? { loadError } : {}),
     ...(proofLoad !== undefined ? { load: proofLoad } : {}),
+    ...(slotWaitMs !== undefined ? { slotWaitMs } : {}),
     ...(startFailure !== undefined ? { sandboxStartFailure: startFailure } : {}),
     ...(clauseChars !== undefined ? { clauseChars } : {}),
     ...(reviewerUnmet ? { reviewerUnmet: true as const } : {}),
@@ -7107,6 +7178,11 @@ function planOnlyFromFiles(diffFiles: string[], enforcementData: string[]): bool
 export function planOnlyDiff(diff: string): boolean {
   const diffFiles = planClassificationFiles(diff);
   return planOnlyFromFiles(diffFiles, enforcementDataInDiff(diffFiles));
+}
+
+/** {@link planOnlyDiff} for a caller that holds changed paths and no diff: a filing whose files are not committed yet. */
+export function planOnlyPaths(paths: string[]): boolean {
+  return planOnlyFromFiles(paths, enforcementDataInDiff(paths));
 }
 
 /** Include header paths for mode-only/rename-only diffs, which have no added or removed body lines. */
@@ -12264,6 +12340,9 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   "^scripts/diff-class\\.mjs$",
   // W1-T5892: pins the absolute coverage floor a narrowed PR's ratchet reads, and decides whether any shard may narrow.
   "^scripts/coverage-floor\\.mjs$",
+  // W1-T17961: decides which pull request heads run a short selection, and the selector picks the tests that run then.
+  "^scripts/refresh-short-run\\.mjs$",
+  "^scripts/select-affected-suites\\.mjs$",
   "^scripts/ci-shard-admission\\.mjs$",
   // 2026-10-10: the flake screen fails ci-shard 1 when a test file the PR adds fails one rerun.
   "^scripts/flake-screen\\.mjs$",
@@ -12315,10 +12394,6 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
     "W1-T6064's Dependabot sync: it rewrites .nvmrc to the Node version a /deploy image bump already chose and " +
     "pushes that onto the bump's own branch. It grades nothing and gates nothing; the exact-pin rule it satisfies is " +
     "measured by the tests that read .nvmrc against deploy/Dockerfile, and those stay the instrument.",
-  "scripts/select-affected-suites.mjs":
-    "W1-T4404's affected-suite selector in SHADOW: it prints what it WOULD run and exits 0 whatever it finds, after the " +
-    "full suite has run, so no edit to it can change what a CI gate measures. Promote it to INSTRUMENT_SURFACE when " +
-    "W1-T4406 lets a selection skip suites.",
   "plan/tasks.yaml": "plan/task DATA, not gate logic",
   "scripts/build-read-map.mjs": "Builds optional nightly suite-read evidence. No nightly coverage or test verdict reads its output.",
   "package-lock.json": "a dependency lockfile, not gate logic",
@@ -16494,6 +16569,11 @@ export interface PostReviewPendingOpts {
    * command; the read is the one this function already makes, so it costs no GitHub call.
    */
   standDownOnMovedHead?: boolean;
+  /**
+   * W1-T17997: a pass another reviewer posted since `sinceMs`, when this review began, stays. `trusted` settles its author,
+   * head and input; anything else is replaced as before. It is asked only for a success that is newer than this review.
+   */
+  keepPassPosted?: { sinceMs: number; trusted: () => Promise<boolean> };
   /** Combined commit-status reader; the default observes claims from every host. */
   fetchStatus?: GhApiFetcher;
   /** Injected raw poster (tests) — forwarded to {@link postReviewStatusGuarded} unchanged. */
@@ -16524,6 +16604,8 @@ export interface PostReviewPendingResult {
   outbox?: "posted" | "held";
   /** W1-T15389: the live head the lifecycle read found, when `standDownOnMovedHead` refused a moved head. */
   headMoved?: string;
+  /** W1-T17997: a trusted pass for this exact input was posted after this review began, so nothing was posted. */
+  passKept?: true;
   /** W1-T14872: the run whose live claim made this post a no-op; the caller's own run when it already holds the claim. */
   heldByRun?: string;
 }
@@ -16658,6 +16740,10 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       throw new Error("unrecognized remudero-review state");
     }
     if (status) liveStatus = { state: status.state === "error" ? "failure" : status.state, description: status.description };
+    if (status?.state === "success" && opts.keepPassPosted !== undefined &&
+        Date.parse(status.created_at ?? "") >= Math.floor(opts.keepPassPosted.sinceMs / 1000) * 1000 && await opts.keepPassPosted.trusted()) {
+      return { posted: false, passKept: true, reason: `another reviewer posted a pass for this exact head and input at ${status.created_at}, after this review began` };
+    }
     if (status?.state === "pending") {
       // W1-T14035: only the status's own writer is assessed; a run its text quotes is never taken over.
       const foreignRun = reviewLiveStatusWriterRun(status.description);

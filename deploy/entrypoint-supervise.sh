@@ -397,6 +397,7 @@ while :; do
   if [ "${RMD_IDLE_STARVED_SUPERVISED:-}" = "1" ]; then
     mkdir -p "$CONFIG_ROOT/state" || die "cannot prepare idle_starved state directory"
     date -u +%Y-%m-%dT%H:%M:%S.000Z > "$CONFIG_ROOT/state/idle-starved.marker" || die "cannot prepare idle_starved marker"
+    rm -f -- "$CONFIG_ROOT/state/idle-starved.wake-at" || die "cannot clear the last idle_starved wake time"
   fi
   SUPERVISE_DAEMON_STARTED=1
   if [ "$supervise_daemon" -eq 1 ]; then

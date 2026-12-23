@@ -320,6 +320,8 @@ export interface StatusProjection {
   needsHuman?: true;
   /** An independent-failure block, derived from `dispatch.blocked_independent` and cleared by a later dispatch. */
   independentFailureBlocked?: true;
+  /** When the clock alone may lift that block; absent once only new evidence can. */
+  independentFailureRetryAtMs?: number;
   categorizedRefusalRejoin?: CategorizedRefusalRejoin;
   /** W1-T7533: a `failed`/`no_pr` latch released because its evidence changed and its back-off elapsed. */
   independentBlockRelease?: IndependentBlockRelease;
@@ -3661,7 +3663,8 @@ export function independentFailureLatch(
   nowMs?: number,
   categorizedRefusalRunId?: string,
   currentContractRevision?: string | (() => string),
-): { blocked: boolean; release?: IndependentBlockRelease } {
+): { blocked: boolean; release?: IndependentBlockRelease; retryAtMs?: number } {
+  let retryAtMs: number | undefined;
   let last: "run" | "blocked" | "admission_refused" | "inflight_deferral" | "credit_refused" | undefined;
   // W1-T4597: the stage each run's verdict named, the current streak of consecutive environmental
   // blocks, and when the latest one landed.
@@ -3816,17 +3819,18 @@ export function independentFailureLatch(
       if (merge) {
         return { blocked: false, release: { ...served, evidence: "main_moved", mergedTaskId: merge.taskId, mergedAt: merge.ts } };
       }
-    }
+    } else retryAtMs = failureLatch.ms + backoffMs;
   }
-  if (harnessRefusalRun !== undefined) return { blocked: true };
+  if (harnessRefusalRun !== undefined) return { blocked: true, ...(retryAtMs !== undefined ? { retryAtMs } : {}) };
   if (last === "blocked" && environmentalBlockMs !== undefined) {
     const now = nowMs ?? (index?.rows === lines ? index.latestTsMs : latestLedgerTsMs(lines)) ?? environmentalBlockMs;
     const past = environmentalRuns.size - MAX_ENVIRONMENTAL_REOFFERS;
     if (past > 0
       ? now - environmentalBlockMs >= ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** past
       : environmentChangedSince(lines, environmentalBlockMs, environmentalBlockHost, now, index)) return { blocked: false };
+    retryAtMs = environmentalBlockMs + ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** Math.max(0, past);
   }
-  return { blocked: last === "blocked" };
+  return { blocked: last === "blocked", ...(retryAtMs !== undefined ? { retryAtMs } : {}) };
 }
 
 /** JOIN LIVE STATE, DO NOT PATCH THE HISTORY SCAN (W1-T182). Returns `undefined` ONLY when the issue is
@@ -3900,6 +3904,7 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
     else {
       projection.status = "blocked";
       projection.independentFailureBlocked = true;
+      if (latch.retryAtMs !== undefined) projection.independentFailureRetryAtMs = latch.retryAtMs;
     }
   }
 
@@ -4739,11 +4744,18 @@ function firstLine(msg: string | undefined): string {
   return line.trim().slice(0, 160);
 }
 
-export function ghRequiredStatusCheckContexts(owner: string, repo: string, branch = "main"): string[] | undefined {
-  // W1-T2399: a THIN WRAPPER over the classified read above, so every pre-existing caller keeps the exact
-  // `string[] | undefined` contract. `none` and `unreadable` both answer `undefined` here — precisely the
+/** The required-context names for a caller that only needs the list. It reads through the same async reader as the
+ *  sweep, so a branch protected only by a ruleset names its checks here too. */
+export async function ghRequiredStatusCheckContexts(
+  owner: string,
+  repo: string,
+  branch = "main",
+  readText?: (args: string[]) => Promise<string>,
+): Promise<string[] | undefined> {
+  // W1-T2399: a THIN WRAPPER over the classified read, so every pre-existing caller keeps the
+  // `string[] | undefined` answer. `none` and `unreadable` both answer `undefined` here — precisely the
   // collapse the classified form avoids, so a caller needing them apart calls that directly.
-  const read = readRequiredStatusCheckContexts(owner, repo, branch);
+  const read = await readRequiredStatusCheckContextsAsync(owner, repo, branch, readText);
   return read.kind === "contexts" ? read.contexts : undefined;
 }
 

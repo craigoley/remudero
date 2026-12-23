@@ -544,6 +544,30 @@ export interface ReserveFinding {
   freeKb: number;
   reserveKb: number;
   consumers: Array<{ consumer: string; sizeKb: number }>;
+  /** When the consumers were measured. Most beats skip that walk, so it can be older than the free figure. */
+  consumersTs?: string;
+}
+
+/** Sizes that repeat a whole volume's used space, so they name nothing on it. */
+const WHOLE_VOLUME_CONSUMERS: ReadonlySet<string> = new Set(["rmd"]);
+
+/** The device's consumers from the newest beat that measured any at all, largest first. */
+function newestConsumersOn(disk: string | undefined, host: string, samples: readonly HostSample[]): Pick<ReserveFinding, "consumers" | "consumersTs"> {
+  const newest = newestHostSample(host, samples.filter((s) => Object.keys(s.consumers).length > 0));
+  if (!newest || disk === undefined || disk === "unknown" || disk === "") return { consumers: [] };
+  const consumers = Object.entries(newest.consumers)
+    .filter(([name]) => !WHOLE_VOLUME_CONSUMERS.has(name) && newest.consumerDevices?.[name] === disk)
+    .map(([consumer, sizeKb]) => ({ consumer, sizeKb }))
+    .sort((a, b) => b.sizeKb - a.sizeKb);
+  return consumers.length ? { consumers, consumersTs: newest.beatTs } : { consumers };
+}
+
+/** Free space, as a share of the reserve, at which an open low-disk episode pages again. */
+const RESERVE_PAGE_STEPS = [1, 0.5, 0.25] as const;
+
+/** How many of {@link RESERVE_PAGE_STEPS} the free space has fallen to; 0 while it is above the reserve. */
+export function reservePageStep(freeKb: number, reserveKb: number): number {
+  return RESERVE_PAGE_STEPS.filter((share) => freeKb <= share * reserveKb).length;
 }
 
 function newestHostSample(host: string, samples: readonly HostSample[]): HostSample | undefined {
@@ -558,12 +582,7 @@ export function evaluateReserve(host: string, samples: readonly HostSample[]): R
     const freeKb = sample.values[`${device}_free_kb`];
     const reserveKb = sample.values[`${device}_reserve_kb`];
     if (!Number.isFinite(freeKb) || !Number.isFinite(reserveKb) || freeKb! >= 1.5 * reserveKb!) return [];
-    const disk = sample.devices?.[device];
-    const consumers = Object.entries(sample.consumers)
-      .filter(([name]) => disk !== undefined && disk !== "unknown" && disk !== "" && sample.consumerDevices?.[name] === disk)
-      .map(([consumer, sizeKb]) => ({ consumer, sizeKb }))
-      .sort((a, b) => b.sizeKb - a.sizeKb);
-    return [{ host, device, freeKb: freeKb!, reserveKb: reserveKb!, consumers }];
+    return [{ host, device, freeKb: freeKb!, reserveKb: reserveKb!, ...newestConsumersOn(sample.devices?.[device], host, samples) }];
   });
 }
 
@@ -870,6 +889,8 @@ export interface IncidentHandoff {
   raw: string;
 }
 
+type EscalationRowsRead = (since: string | undefined) => Promise<Pick<LedgerUnionRawRead, "ok" | "unread" | "coldExcluded" | "rawLines">>;
+
 export interface HostResourcePorts {
   stateDir: string;
   clock?: Clock;
@@ -884,7 +905,9 @@ export interface HostResourcePorts {
   closeIssue?: (url: string, comment: string) => void | Promise<void>;
   /** The backup failure and close rows a corpus cut since `since` holds; it skips rotations, never a row,
    *  because a failure row is stamped with its receipt's time and that can be days older. */
-  readBackupRows?: (since: string | undefined) => Promise<Pick<LedgerUnionRawRead, "ok" | "unread" | "coldExcluded" | "rawLines">>;
+  readBackupRows?: EscalationRowsRead;
+  /** The registry-login failure and close rows, read the same way as {@link readBackupRows}. */
+  readAcrLoginRows?: EscalationRowsRead;
   /** Every `origin:` the plan already holds. */
   planOrigins: () => readonly string[];
   /** File a plan-only task for one persistent grower; returns the PR url. */
@@ -895,6 +918,8 @@ interface Episode {
   tier: Tier;
   handedOff?: string;
   escalatedAt?: string;
+  /** The deepest {@link reservePageStep} a low-disk episode has paged for. */
+  pagedStep?: number;
 }
 
 interface FiledRecord {
@@ -909,9 +934,8 @@ interface FiledRecord {
   judgedAt?: string;
 }
 
-interface BackupEpisode {
+interface EscalatedEpisode {
   ts: string;
-  verdict: string;
   escalatedAt?: string;
   issueUrl?: string;
 }
@@ -919,8 +943,8 @@ interface BackupEpisode {
 interface GardenState {
   episodes: Record<string, Episode>;
   filed: Record<string, FiledRecord>;
-  acrLogin: Record<string, { ts: string; result: "ok" | "failed"; escalatedAt?: string }>;
-  stateBackup: Record<string, BackupEpisode>;
+  acrLogin: Record<string, EscalatedEpisode & { result: "ok" | "failed" }>;
+  stateBackup: Record<string, EscalatedEpisode & { verdict: string }>;
   cloneHealth: Record<string, CloneEpisode>;
   janitorPasses: Record<string, string>;
 }
@@ -1003,6 +1027,21 @@ export function hostResourceEscalation(f: Finding): Escalation {
   };
 }
 
+/** The episode of a host whose own cleanup of a short disk fails. Only an `ok` verdict on a beat ends it. */
+const CLEANUP_EPISODE = ":cleanup";
+
+function cleanupEscalation(host: string, verdict: string): Escalation {
+  return {
+    class: "MANUAL",
+    taskId: `host-disk-cleanup-${host}`,
+    summary: `the disk cleanup on ${host} doesn't work`,
+    detail: `Host ${host}: ${verdict}.\nThe newest host_cleanup.disk_relief row in the ledger says what each step freed and why one failed. Without the cleanup the disk fills until writes fail.`,
+    options: [{ label: "repair-cleanup", detail: `read that row, then repair the step it names in scripts/disk-relief.mjs or on ${host}`, kind: { type: "operator-only" } }],
+    recommendation: "repair-cleanup",
+    headDedup: "independent",
+  };
+}
+
 function reserveEscalation(f: ReserveFinding): Escalation {
   const gib = (kb: number): string => `${(kb / 1024 ** 2).toFixed(1)} GiB`;
   const summary = `Free disk on ${f.host} ${f.device} is ${gib(f.freeKb)}. The reserve is ${gib(f.reserveKb)}.`;
@@ -1011,6 +1050,7 @@ function reserveEscalation(f: ReserveFinding): Escalation {
     taskId: `host-reserve-${f.host}-${f.device}`,
     summary,
     detail: [summary,
+      ...(f.consumersTs ? [`Largest measured consumers at ${f.consumersTs}:`] : []),
       ...(f.consumers.length ? f.consumers.slice(0, 3).map((c) => `- ${c.consumer}: ${gib(c.sizeKb)}`) : [`No measured consumers on ${f.device}.`]),
       "Free space on this volume now. If nobody acts and free disk reaches the reserve, the janitor pass fails.",
     ].join("\n"),
@@ -1210,48 +1250,84 @@ function recoverJanitorPasses(stateDir: string, passes: Map<string, string>, now
   }
 }
 
+/** The registry a heartbeat that names none logs in to, as deploy/acr-login.sh has it. */
+const DEFAULT_ACR_REGISTRY = "synthwatcholey0620";
+
 export const BACKUP_FAILED_STEP = `${HOST_RESOURCE}.state_backup_failed`;
 export const BACKUP_CLEARED_STEP = `${HOST_RESOURCE}.state_backup_cleared`;
 export const BACKUP_CLEAR_FAILED_STEP = `${HOST_RESOURCE}.state_backup_clear_failed`;
 
-function* clearBackupEscalation(
-  ports: HostResourcePorts, host: string, ts: string, offhost: string, episode: BackupEpisode,
+export const ACR_LOGIN_FAILED_STEP = `${HOST_RESOURCE}.acr_login_failed`;
+export const ACR_LOGIN_CLEARED_STEP = `${HOST_RESOURCE}.acr_login_cleared`;
+export const ACR_LOGIN_CLEAR_FAILED_STEP = `${HOST_RESOURCE}.acr_login_clear_failed`;
+
+/** One alarm whose recovery closes the issue it raised: its ledger steps, the read of their rows, and the log of each
+ *  outcome under its own constant, because the step censuses read a step name only where it is logged. */
+interface RecoverableAlarm {
+  steps: { failed: string; cleared: string; clearFailed: string };
+  readAlarmRows?: EscalationRowsRead;
+  logCleared: (extra: Record<string, unknown>) => void;
+  logClearFailed: (extra: Record<string, unknown>) => void;
+}
+
+function acrLoginAlarm(ports: HostResourcePorts): RecoverableAlarm {
+  return {
+    steps: { failed: ACR_LOGIN_FAILED_STEP, cleared: ACR_LOGIN_CLEARED_STEP, clearFailed: ACR_LOGIN_CLEAR_FAILED_STEP },
+    readAlarmRows: ports.readAcrLoginRows,
+    logCleared: (extra) => ports.log(ACR_LOGIN_CLEARED_STEP, extra),
+    logClearFailed: (extra) => ports.log(ACR_LOGIN_CLEAR_FAILED_STEP, extra),
+  };
+}
+
+function backupAlarm(ports: HostResourcePorts): RecoverableAlarm {
+  return {
+    steps: { failed: BACKUP_FAILED_STEP, cleared: BACKUP_CLEARED_STEP, clearFailed: BACKUP_CLEAR_FAILED_STEP },
+    readAlarmRows: ports.readBackupRows,
+    logCleared: (extra) => ports.log(BACKUP_CLEARED_STEP, extra),
+    logClearFailed: (extra) => ports.log(BACKUP_CLEAR_FAILED_STEP, extra),
+  };
+}
+
+/** Closes the issue `episode` escalated to. True only when the close is ledgered, now or by an earlier pass. */
+function* closeRecoveredAlarm(
+  ports: HostResourcePorts, alarm: RecoverableAlarm, host: string, observed: Record<string, unknown>, episode: EscalatedEpisode, comment: string,
 ): Steps<boolean> {
-  const evidence = { host, backup_ts: ts, offhost, escalated_at: episode.escalatedAt };
-  const { closeIssue: close, readBackupRows } = ports;
-  if (!close || !readBackupRows) {
-    ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "close_unavailable" });
+  const evidence = { host, ...observed, escalated_at: episode.escalatedAt };
+  const { closeIssue: close } = ports;
+  const { readAlarmRows } = alarm;
+  if (!close || !readAlarmRows) {
+    alarm.logClearFailed({ ...evidence, reason: "close_unavailable" });
     return false;
   }
 
-  const history = yield* step(() => readBackupRows(episode.escalatedAt));
+  const history = yield* step(() => readAlarmRows(episode.escalatedAt));
   if (!history.ok || history.coldExcluded) {
-    ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "ledger_unreadable", unread: history.unread, cold_excluded: history.coldExcluded });
+    alarm.logClearFailed({ ...evidence, reason: "ledger_unreadable", unread: history.unread, cold_excluded: history.coldExcluded });
     return false;
   }
   const rows = parseLedger(history.rawLines.join("\n")).filter((row) => row.host === host);
   // An episode saved before its URL was kept names its issue only on the failure row.
-  const issueUrl: unknown = episode.issueUrl ?? rows.findLast((row) => row.step === BACKUP_FAILED_STEP)?.issue_url;
+  const issueUrl: unknown = episode.issueUrl ?? rows.findLast((row) => row.step === alarm.steps.failed)?.issue_url;
   if (typeof issueUrl !== "string" || !issueUrl.trim()) {
-    ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "issue_url_unavailable" });
+    alarm.logClearFailed({ ...evidence, reason: "issue_url_unavailable" });
     return false;
   }
   // A close row can survive a stop before the state file records the reset.
   const lastAttempt = rows.findLast((row) => row.escalated_at === episode.escalatedAt &&
-    row.issue_url === issueUrl && (row.step === BACKUP_CLEARED_STEP || row.step === BACKUP_CLEAR_FAILED_STEP));
-  if (lastAttempt?.step === BACKUP_CLEARED_STEP) return true;
+    row.issue_url === issueUrl && (row.step === alarm.steps.cleared || row.step === alarm.steps.clearFailed));
+  if (lastAttempt?.step === alarm.steps.cleared) return true;
 
   try {
-    yield* step(() => close(issueUrl, `Host ${host} has a verified nightly backup receipt from ${ts}. Off-host result: ${offhost}. Reopen this issue if the nightly backup fails again.`));
+    yield* step(() => close(issueUrl, comment));
   } catch (error) {
-    ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, issue_url: issueUrl, reason: "close_failed", error: String((error as Error)?.message ?? error) });
+    alarm.logClearFailed({ ...evidence, issue_url: issueUrl, reason: "close_failed", error: String((error as Error)?.message ?? error) });
     return false;
   }
-  ports.log(BACKUP_CLEARED_STEP, { ...evidence, issue_url: issueUrl });
+  alarm.logCleared({ ...evidence, issue_url: issueUrl });
   return true;
 }
 
-function* hostResourcePassSteps(ports: HostResourcePorts, closeBackupIssues = true): Steps<PassResult> {
+function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true): Steps<PassResult> {
   const clock = ports.clock ?? systemClock;
   if (existsSync(hostResourceOffPath(ports.stateDir))) return { ran: false, appended: 0, findings: [] };
   const nowMs = clock.now();
@@ -1268,15 +1344,24 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeBackupIssues = tr
     const currentRefresh = !episode || refreshMs > previousMs || (refreshMs === previousMs && (result === "ok" || episode.result === result));
     if ((result === "failed" || result === "ok") && ts && Number.isFinite(refreshMs) && currentRefresh) {
       if (result === "ok") {
-        if (episode?.escalatedAt) ports.log(`${HOST_RESOURCE}.acr_login_recovered`, { host: beat.host, ts });
-        state.acrLogin[beat.host] = { ts, result };
+        const registry = payload["acr_login_registry"] || DEFAULT_ACR_REGISTRY;
+        const canReset = episode?.escalatedAt === undefined || !closeRecovered || (refreshMs > previousMs &&
+          (yield* closeRecoveredAlarm(ports, acrLoginAlarm(ports), beat.host, { acr_login_ts: ts, registry }, episode,
+            `Host ${beat.host} refreshed its registry login at ${ts} for ${registry}. Reopen this issue if the login fails again.`)));
+        if (canReset) {
+          state.acrLogin[beat.host] = { ts, result };
+          if (episode?.escalatedAt) {
+            if (closeRecovered) saveState(ports.stateDir, state);
+            ports.log(`${HOST_RESOURCE}.acr_login_recovered`, { host: beat.host, ts });
+          }
+        }
       } else {
         const current = (state.acrLogin[beat.host] ??= { ts, result });
         current.ts = ts;
         current.result = result;
         if (!current.escalatedAt && ports.escalate) {
           const reason = payload["acr_login_reason"] || "registry refresh failed without a reason";
-          const command = `az login && az acr login -n ${payload["acr_login_registry"] || "synthwatcholey0620"}`;
+          const command = `az login && az acr login -n ${payload["acr_login_registry"] || DEFAULT_ACR_REGISTRY}`;
           const issueUrl = ports.escalate({
             class: "MANUAL",
             taskId: `host-acr-login-${beat.host}`,
@@ -1287,7 +1372,8 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeBackupIssues = tr
             headDedup: "independent",
           });
           current.escalatedAt = clock.iso();
-          ports.log(`${HOST_RESOURCE}.acr_login_failed`, { host: beat.host, ts, reason, issue_url: issueUrl });
+          current.issueUrl = issueUrl;
+          ports.log(ACR_LOGIN_FAILED_STEP, { host: beat.host, ts, reason, issue_url: issueUrl });
         }
       }
     }
@@ -1299,11 +1385,13 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeBackupIssues = tr
       if (backupVerdict === "ok") {
         const receipt = { ts: backupTs, verdict: backupVerdict };
         if (backupEpisode?.escalatedAt) {
-          const canReset = !closeBackupIssues || (backupMs > Date.parse(backupEpisode.ts) &&
-            (yield* clearBackupEscalation(ports, beat.host, backupTs, payload["backup_offhost"] || "unknown", backupEpisode)));
+          const offhost = payload["backup_offhost"] || "unknown";
+          const canReset = !closeRecovered || (backupMs > Date.parse(backupEpisode.ts) &&
+            (yield* closeRecoveredAlarm(ports, backupAlarm(ports), beat.host, { backup_ts: backupTs, offhost }, backupEpisode,
+              `Host ${beat.host} has a verified nightly backup receipt from ${backupTs}. Off-host result: ${offhost}. Reopen this issue if the nightly backup fails again.`)));
           if (canReset) {
             state.stateBackup[beat.host] = receipt;
-            if (closeBackupIssues) saveState(ports.stateDir, state);
+            if (closeRecovered) saveState(ports.stateDir, state);
             ports.log(`${HOST_RESOURCE}.state_backup_recovered`, { host: beat.host, ts: backupTs });
           }
         } else {
@@ -1328,6 +1416,16 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeBackupIssues = tr
           ports.log(BACKUP_FAILED_STEP, { host: beat.host, ts: backupTs, verdict: backupVerdict, offhost: payload["backup_offhost"], issue_url: issueUrl });
         }
       }
+    }
+    const cleanupVerdict = payload["disk_relief_verdict"];
+    const cleanupKey = `${beat.host}${CLEANUP_EPISODE}`;
+    if (cleanupVerdict === "ok" && state.episodes[cleanupKey]) {
+      ports.log(`${HOST_RESOURCE}.recovered`, { key: cleanupKey });
+      delete state.episodes[cleanupKey];
+    } else if (/^(FAILED|STALE)/.test(cleanupVerdict ?? "") && !state.episodes[cleanupKey] && ports.escalate) {
+      const issueUrl = ports.escalate(cleanupEscalation(beat.host, cleanupVerdict!));
+      state.episodes[cleanupKey] = { tier: "escalate", escalatedAt: clock.iso() };
+      ports.log(`${HOST_RESOURCE}.escalated`, { key: cleanupKey, host: beat.host, verdict: cleanupVerdict, issue_url: issueUrl });
     }
     observeCloneHealth(state, beat.host, payload, ports, clock);
     const sample = sampleFromPayload(beat.host, payload);
@@ -1401,10 +1499,12 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeBackupIssues = tr
       const key = `${host}:${f.device}:reserve`;
       live.add(key);
       const episode = (state.episodes[key] ??= { tier: "escalate" });
-      if (!episode.escalatedAt && ports.escalate) {
+      const step = reservePageStep(f.freeKb, f.reserveKb);
+      if ((!episode.escalatedAt || step > (episode.pagedStep ?? 0)) && ports.escalate) {
         const issueUrl = ports.escalate(reserveEscalation(f));
         episode.escalatedAt = clock.iso();
-        ports.log(`${HOST_RESOURCE}.escalated`, { key, host, device: f.device, free_kb: f.freeKb, reserve_kb: f.reserveKb, issue_url: issueUrl });
+        episode.pagedStep = step;
+        ports.log(`${HOST_RESOURCE}.escalated`, { key, host, device: f.device, step, free_kb: f.freeKb, reserve_kb: f.reserveKb, issue_url: issueUrl });
       }
     }
     const sample = newestHostSample(host, all)!;
@@ -1469,7 +1569,7 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeBackupIssues = tr
     }
   }
   for (const key of Object.keys(state.episodes)) {
-    if (key.endsWith(":reserve")) continue; // Only a measured reserve recovery closes these episodes.
+    if (key.endsWith(":reserve") || key.endsWith(CLEANUP_EPISODE)) continue; // Only a measured recovery closes these episodes.
     const episode = state.episodes[key]!;
     const isJanitor = key.endsWith(":janitor");
     const isIo = key.includes(":io:");

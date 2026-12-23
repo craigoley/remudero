@@ -362,7 +362,9 @@ test("W1-T11459 criterion 2: command review reuse awaits readiness and teardown 
         mkdirSync(tree); writeFileSync(join(tree, "ready"), "ready"); reclaim.holdReviewWorktree(tree);
         ready({ worktreePath: tree }); await baseRemovalStarted; await delay(0);
         assert.equal(returned, false, "the caller waits for base teardown");
-        assert.deepEqual(shim.calls(), [`pr diff ${url}`], "positive control: the real default diff child reached only this private shim");
+        // W1-T17997: the re-check reads the head's status first, to claim the head; here that read is refused and it goes on.
+        assert.deepEqual(shim.calls(), [`api repos/fixture/loop/commits/${head}/status`, `pr diff ${url}`],
+          "positive control: the real default status and diff children reached only this private shim");
         assert.equal(events.includes("removing"), false, "head teardown must await base removal");
         assert.equal(reclaim.reviewWorktreeIsHeld(tree), true, "head ownership survives awaited base cleanup");
         finishBase(); await removalStarted;
