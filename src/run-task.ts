@@ -890,6 +890,7 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
+import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, ratchetEmittedSteps, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
 import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, SCOPED_COVERAGE_SUITE_CEILING } from "./lib/coverage-narrow.js";
 // W1-T4108 — the same suite selector CI's shadow selector and `--coverage`'s report-only step
 // already share (affectedSuitesStep, lib/ci-parity.ts), reused here so the new scoped-coverage
@@ -31697,7 +31698,7 @@ export function commitWorkerEdits(
   acceptance: readonly AcceptanceCriterion[] = [],
   // `checkpoint` (W1-T8008): a restart checkpoint keeps EVERY worker change, declared or not -- the undeclared paths are
   // staged too and returned in `undeclared` (named, never dropped); scope is judged later, on the ordinary push path.
-  options: { admitTests?: boolean; admittedTestPaths?: readonly string[]; priorHeadSha?: string; branch?: string; checkpoint?: boolean; aliasRewriter?: TestAliasRewriter } = {},
+  options: { admitTests?: boolean; admittedTestPaths?: readonly string[]; admittedLedgerPath?: string; priorHeadSha?: string; branch?: string; checkpoint?: boolean; aliasRewriter?: TestAliasRewriter } = {},
 ): WorkerEditCommit & { readonly ignored_declared?: readonly string[] } {
   const runGit = deps.runGit ?? ((args: string[]) => hostWorktreeGit(
     repoDir,
@@ -31786,7 +31787,7 @@ export function commitWorkerEdits(
   const admittedRegistrations = registrationChanges.filter(isAdditiveRegistrationChange).map((change) => change.path);
   const declared = changed.filter((path) => pathIsUnderDeclaredSurface(path, declaredPaths) ||
     regenerable.includes(path) || proofMatchedTests.includes(path) || admittedTests.includes(path) || computedPlacementTests.has(path) ||
-    admittedRegistrations.includes(path));
+    admittedRegistrations.includes(path) || path === options.admittedLedgerPath);
   const undeclared = changed.filter((path) => !declared.includes(path));
   // A checkpoint stages the undeclared paths as well; git itself still forces the refusals below.
   const staged = options.checkpoint ? changed : declared;
@@ -32132,7 +32133,9 @@ export async function harnessCommitForShellLessWorker(
   if (deps.commit === undefined || deps.docsIndex !== undefined) {
     await refreshDocsIndexBeforeCommit(input, deps.docsIndex ?? harnessDocsIndexGenerator());
   }
+  const ledgerEdit = deps.commit === undefined ? await judgeAuthorLedgerRow(input) : {};
   const committed = commit(input.worktreePath, input.declaredPaths, message, {}, input.acceptance, {
+    ...(ledgerEdit.recorded ? { admittedLedgerPath: WRITE_ONLY_LEDGER_BASELINE } : {}),
     admitTests: input.admitTests, admittedTestPaths: input.admittedTestPaths, priorHeadSha: input.priorHeadSha, branch: input.branch,
   });
   if (committed.headMoved) input.log("fix.head_moved_under_round", { ...committed.headMoved, reason: committed.reason });
@@ -32145,6 +32148,8 @@ export async function harnessCommitForShellLessWorker(
     ...(committed.admittedRegistrations?.length ? { admitted_registrations: committed.admittedRegistrations } : {}),
     ...(committed.regenerable && committed.regenerable.length > 0 ? { regenerable: committed.regenerable } : {}),
     ...(committed.proofMatchedTests?.length ? { proofMatchedTests: committed.proofMatchedTests } : {}),
+    ...(ledgerEdit.recorded ? { record_only_steps: ledgerEdit.recorded } : {}),
+    ...(ledgerEdit.refused ? { ledger_edit_refused: ledgerEdit.refused } : {}),
     ...(!committed.committed ? { reason: refusalReason } : {}),
     ...(committed.undeclared.length > 0 ? { undeclared: committed.undeclared } : {}),
     ...(committed.conflictMarkerFiles?.length ? { conflict_marker_files: committed.conflictMarkerFiles } : {}),
@@ -32157,6 +32162,50 @@ export async function harnessCommitForShellLessWorker(
   if (committed.sha) input.onCommit?.(committed.sha, committed.undeclared, committed.admittedTestPaths ?? []);
   input.say(`harness committed the worker's edits (${committed.sha?.slice(0, 8)}) — it had no shell of its own`);
   return ahead(input.worktreePath, "origin/main");
+}
+
+/** W1-T17683: may an author commit carry its undeclared edit of the write-only ledger? {@link judgeWriteOnlyBaselineEdit}
+ *  decides, over the sources this commit would hold (HEAD plus the declared edits). An author build may only ADD rows,
+ *  so an admitted verdict that removes or rewords one of main's is refused too. A fix round (it names its PR's task)
+ *  has its own judge at push. Every unread edit is refused. */
+async function judgeAuthorLedgerRow(
+  input: Pick<Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0], "worktreePath" | "declaredPaths" | "prTaskId">,
+): Promise<{ recorded?: string[]; refused?: string[] }> {
+  const path = WRITE_ONLY_LEDGER_BASELINE;
+  if (input.prTaskId !== undefined || pathIsUnderDeclaredSurface(path, input.declaredPaths)) return {};
+  try {
+    const git = (args: string[], stdin?: string) => hostWorktreeGitAsync(input.worktreePath, args, { input: stdin, maxBuffer: 1 << 26 });
+    const changed = workerChangedPaths(await git(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]));
+    if (!changed.includes(path)) return {};
+    const file = join(input.worktreePath, path);
+    if (!lstatSync(file).isFile()) return { refused: [`${path} is not a regular file`] };
+    const after = readFileSync(file, "utf8");
+    const before = await git(["show", `HEAD:${path}`]);
+    const base = (await git(["merge-base", "refs/remotes/origin/main", "HEAD"])).trim();
+    const main = await git(["show", `${base}:${path}`]);
+    const presence = new Map<string, StepPresence>();
+    const steps = recordOnlyStepsToCheck(before, after, main) ?? [];
+    if (steps.length > 0) {
+      const sources = new Map((await readSrcAt(git, "HEAD")).map((source) => [source.path, source]));
+      for (const edited of changed.filter((p) => RATCHET_SOURCE_RE.test(p) && pathIsUnderDeclaredSurface(p, input.declaredPaths))) {
+        const at = join(input.worktreePath, edited);
+        if (existsSync(at)) sources.set(edited, { path: edited, text: readFileSync(at, "utf8") });
+        else sources.delete(edited);
+      }
+      const atHead = await ratchetEmittedSteps([...sources.values()]);
+      const atBase = await ratchetEmittedSteps(await readSrcAt(git, base));
+      for (const step of steps) presence.set(step, { atHead: atHead.has(step), atBase: atBase.has(step) });
+    }
+    const verdict = judgeWriteOnlyBaselineEdit({ before, after, main, presence });
+    if (verdict.kind === "unchanged") return {};
+    if (verdict.kind === "refused") return { refused: verdict.reasons };
+    const mainRows = (JSON.parse(main) as { recordOnly: Record<string, string> }).recordOnly;
+    const touched = [...verdict.removedDebt, ...verdict.removedRecordOnly, ...verdict.recordedSteps.filter((step) => Object.hasOwn(mainRows, step))];
+    if (touched.length > 0) return { refused: [`removes or rewords main's entries ${touched.join(", ")}; an author build only adds rows`] };
+    return { recorded: verdict.recordedSteps };
+  } catch (error) {
+    return { refused: [`could not read the edit to judge it: ${String((error as Error)?.message ?? error).slice(0, 300)}`] };
+  }
 }
 
 /** W1-T16629: the index a doc edit makes stale, and the predicate for a path that does. */
