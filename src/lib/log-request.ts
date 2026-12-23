@@ -41,7 +41,7 @@ const KNOWN_ERROR = /\b(?:maxBuffer|E(?:NOBUFS|NOENT|ACCES|PIPE|CONNRESET|TIMEDO
 const CLASS_CHARS = 120;
 /** Rows of one table an answer prints; the answer always names how many it left out. */
 export const LOG_REQUEST_TABLE_ROWS = 200;
-/** A request file is a few hundred bytes; anything larger is not one. */
+/** PRIMARY CONTROL: a request file is a few hundred bytes; anything larger is not one. */
 export const LOG_REQUEST_MAX_BYTES = 8_192;
 
 export interface LogRequestSelection {
