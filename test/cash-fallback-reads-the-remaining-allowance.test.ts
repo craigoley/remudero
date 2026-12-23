@@ -8,12 +8,14 @@ import { fixedClock } from "#src/lib/clock.js";
 import * as provider from "#src/lib/worker-provider.js";
 import { cashAllowanceFallbackRefusal, spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
 import { reviewerOutcome } from "#src/lib/review.js";
+import { writeFixedClaudeTable } from "#test/helpers/claude-ladder.js";
 import { finishTransientRetry, implementAttemptOutcome, runDiagnoseThenRetry } from "#test/helpers/run-task-test.js";
 
 const NOW = Date.parse("2026-10-17T09:50:29.000Z"), ISO = fixedClock(NOW).iso();
 const RESET = "2026-10-18T00:00:00.000Z";
 function fixture(t: test.TestContext, committed = 24.95) {
   const root = mkdtempSync(join(tmpdir(), "rmd-cash-room-"));
+  writeFixedClaudeTable(root);
   const config: Config = { root, claudeBin: "/unused", dailyCapUsd: 25,
     workerProviders: { enabled: ["claude", "codex", "cash"], cashFallbackWhenBlocked: true,
       cashEndpoint: "https://foundry.example.test/" } };

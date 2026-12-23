@@ -218,6 +218,10 @@ function movingBaseWorkflow(): { raw: string; doc: { jobs: Record<string, { step
   return { raw, doc: parseYaml(raw) as { jobs: Record<string, { steps?: BaseStep[] }> } };
 }
 
+/** W1-T18369: the two jobs that run the protected-base producer: light-gates for its own lint, and the
+ * short job the test shards wait for. */
+const DEPENDENCY_PRODUCER_JOBS = ["commitlint", "squash-trailer-gate"];
+
 /** The producer may read exact parent-verified identity metadata, never use it for a diff.
  * Every other step/env still rejects the event payload's moving base. */
 function assertNoStaleEventDiffSteps(jobs: Record<string, { steps?: BaseStep[] }>): void {
@@ -225,7 +229,7 @@ function assertNoStaleEventDiffSteps(jobs: Record<string, { steps?: BaseStep[] }
     for (const step of job.steps ?? []) {
       const env = { ...step.env };
       if (Object.values(env).some(value => String(value).includes("pull_request.base.sha"))) {
-        assert.equal(jobId, "commitlint", "only the protected-base producer reads identity metadata");
+        assert.ok(DEPENDENCY_PRODUCER_JOBS.includes(jobId), "only the protected-base producer reads identity metadata");
         assert.equal(step.id, "dependency-evidence");
         assert.equal(step.name, "Observe merged dependencies with protected-base producer code");
         assert.deepEqual(Object.keys(env).sort(), ["DEPENDENCY_BASE_SHA", "DEPENDENCY_HEAD_SHA", "GH_TOKEN"]);

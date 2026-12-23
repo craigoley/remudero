@@ -4382,7 +4382,8 @@ export function nextMeasurementCadenceChildHeapLimitMb(statePath: string, parent
 }
 /** BACKSTOP: a dead child's run gets this many attempts in all, then is discarded. */
 export const MEASUREMENT_CADENCE_CHILD_MAX_ATTEMPTS = 2;
-const MEASUREMENT_CADENCE_CHILD_NICENESS = 10;
+/** Housekeeping, like a garden pass (garden-registry.ts GARDEN_CHILD_NICENESS). */
+const MEASUREMENT_CADENCE_CHILD_NICENESS = 19;
 /** Runs the entry as a cadence child. */
 export const MEASUREMENT_CADENCE_CHILD_FLAG = "--measurement-cadence-child";
 const MEASUREMENT_CADENCE_CHILD_POLL_MS = 5_000;

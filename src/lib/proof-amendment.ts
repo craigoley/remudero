@@ -1073,6 +1073,8 @@ export interface OpsScopeAmendmentIo {
   readRecord: (at: PlanDestinationRepository, sourcePath: string | undefined) => Promise<(ScopeShard & { pin: string }) | undefined>;
   land: (at: PlanDestinationRepository, input: TaskFileInput, pin: string) => Promise<TaskFilesLandingResult>;
   readTargetPr?: GhApiFetcher;
+  /** W1-T17918: told of the record before and after an amendment that returned it to the judge. */
+  amended?: (before: Task, after: Task, amendmentUrl: string) => void;
 }
 
 export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, sourcePath: string | undefined,
@@ -1126,6 +1128,10 @@ export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, s
     return refuse("ops-landing-failed", "landing did not name a pull request in the plan destination");
   }
   ports.recordIdentity(prepared.key, { amendmentUrl: result.prUrl, amendmentNumber: target.prNumber, merged: false });
+  if (amended.reparked && ports.amended) {
+    const loaded = (text: string) => parseTasksFromYaml(text, shard.path).find((task) => task.id === request.taskId)!;
+    ports.amended(loaded(shard.text), loaded(amended.text), result.prUrl);
+  }
   return { kind: "created", amendmentUrl: result.prUrl, amendmentNumber: target.prNumber };
 }
 

@@ -39,7 +39,7 @@ const BODY = "## Acceptance\n- the sweep module exists | grep: export async func
 const NOW = Date.now();
 
 /** What each REST endpoint answers, in GitHub's own shape. */
-interface World { behindBy?: number; mainFiles?: string[]; checks?: Row[]; statuses?: Row[] }
+interface World { behindBy?: number; mainFiles?: string[]; checks?: Row[]; statuses?: Row[]; alsoOpen?: number[] }
 
 const changedFile = (filename: string) => ({ sha: "c".repeat(40), filename, status: "modified", additions: 1, deletions: 1, changes: 2,
   blob_url: `https://github.com/${OWNER}/${REPO}/blob/${HEAD}/${filename}`, patch: "@@ -1 +1 @@\n-before\n+after" });
@@ -47,7 +47,8 @@ const checkRun = (name: string, conclusion: string) => ({ id: name.length, name,
   started_at: "2026-12-21T10:00:00Z", completed_at: "2026-12-21T10:40:00Z", app: { id: 15368, slug: "github-actions" } });
 const GREEN = [checkRun("ci-gate", "success"), checkRun("security-merge-policy", "success")];
 const RED = [checkRun("ci-gate", "failure"), checkRun("security-merge-policy", "success")];
-const pullRow = (): Row => ({ number: PR, html_url: PR_URL, state: "open", merged: false, draft: false, body: BODY,
+const urlOf = (n: number): string => PR_URL.replace(new RegExp(`${PR}$`), String(n));
+const pullRow = (n = PR): Row => ({ number: n, html_url: urlOf(n), state: "open", merged: false, draft: false, body: BODY,
   created_at: "2026-12-21T09:00:00Z", updated_at: "2026-12-21T10:41:00Z", mergeable: true, mergeable_state: "blocked", auto_merge: null,
   labels: [], head: { ref: BRANCH, sha: HEAD, repo: { full_name: `${OWNER}/${REPO}` } },
   base: { ref: "main", sha: MERGE_BASE, repo: { full_name: `${OWNER}/${REPO}` } } });
@@ -67,6 +68,7 @@ function routes(w: World): GhShimRoute[] {
     json(`/compare/main...${HEAD}`, compare([OWN], w.behindBy ?? 3)),
     json(`/compare/${MERGE_BASE}...${MAIN_TIP}`, compare(w.mainFiles ?? [OWN, "docs/sweep.md"], 0)),
     json(`/pulls/${PR}`, pullRow()),
+    ...(w.alsoOpen ?? []).flatMap((n) => [json(`/pulls/${n}/files`, [changedFile(OWN)]), json(`/pulls/${n}`, pullRow(n))]),
     { when: "", stderr: "gh: Not Found (HTTP 404)", exit: 1 },
   ];
 }
@@ -103,6 +105,11 @@ function instance(t: TestContext) {
   return made;
 }
 
+/** W1-T18401: the head is next in line and its merge step cannot judge main's change, the one cause left that refreshes a head
+ *  before its review. */
+const REFRESH_DUE: Partial<Parameters<typeof refreshHeadAtEligibility>[2]> = { refreshBeforeReview: (ctx, base = arm.realArmDepsAsync, exec) =>
+  arm.refreshHeadBeforeReview({ ...ctx, nextInLine: true }, () => ({ ...base(), judgeMergedHead: undefined }), exec) };
+
 /** The ask the production sweep effects hand the light pass (src/cli/commands/sweep.ts), over this instance. */
 function productionAsk(root: string, ledgerPath: string, asked: string[], over: Partial<Parameters<typeof refreshHeadAtEligibility>[2]> = {}) {
   return (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>) => {
@@ -110,7 +117,7 @@ function productionAsk(root: string, ledgerPath: string, asked: string[], over: 
     // The ask runs detached from the pass, so its own containment is scoped here, around the stubbed gh it writes through.
     return withLiveWritesAllowed(() => refreshHeadAtEligibility(host, { prUrl: pr.prUrl, prNumber: pr.prNumber, headSha: pr.headSha, headRefName: pr.headRefName!,
       isDraft: pr.isDraft, taskId: pr.taskId! }, { owner: OWNER, repo: REPO, ledgerPath, runId: "SWEEP-T17608", configRoot: root,
-      subjectRepoDir: REPO_ROOT, findTask: async () => ({ outcome: "absent" }), ...over,
+      findTask: async () => ({ outcome: "absent" }), ...over,
       reviewLedger: over.reviewLedger ?? ledger }));
   };
 }
@@ -133,7 +140,7 @@ test("W1-T17608 criterion 1: the sweep updates a review-eligible head main chang
   const { root, ledgerPath, rows } = instance(t);
   await withGhShim(routes({}), async (shim: GhShim) => {
     const asked: string[] = [], reviewed: string[] = [];
-    const ask = productionAsk(root, ledgerPath, asked);
+    const ask = productionAsk(root, ledgerPath, asked, REFRESH_DUE);
     await lightPass(t, ledgerPath, [view()], ask, reviewed);
     assert.deepEqual(reviewed, [], "THE CLAIM: no review is admitted for the head while its refresh runs");
     await settle();
@@ -166,7 +173,7 @@ test("W1-T17608 criterion 1: a full pass that first sees the head eligible updat
     const deps: SweepDeps = {
       log: () => {}, arm: () => "armed", close: () => {}, dispatchFix: () => {}, escalate: () => {},
       postReview: async (pr) => { reviewed.push(`${pr.prNumber}@${pr.headSha}`); },
-      ledgerPath, runId: "SWEEP-T17608-FULL", now: () => NOW, refreshHeadAtEligibility: productionAsk(root, ledgerPath, asked),
+      ledgerPath, runId: "SWEEP-T17608-FULL", now: () => NOW, refreshHeadAtEligibility: productionAsk(root, ledgerPath, asked, REFRESH_DUE),
     };
     // A one-shot `rmd sweep` full pass, not the daemon's light pass, is the first to see the head eligible.
     await sweep.runSweep([view()], deps, DEFAULT_SWEEP_POLICY);
@@ -181,16 +188,25 @@ test("W1-T17608 criterion 1: a full pass that first sees the head eligible updat
   });
 });
 
-test("W1-T17608 criterion 1: a head main holds a correction of its task record for is held the same way", async (t) => {
-  const { root, ledgerPath } = instance(t);
-  const reviewed: string[] = [];
-  const ruling: arm.BeforeReviewRefresh = { outcome: "refreshed", updated: true, cause: "task_record_corrected", files: [], correctedFiles: [OWN] };
-  const ask = productionAsk(root, ledgerPath, [], { refreshBeforeReview: async () => ruling });
-  await lightPass(t, ledgerPath, [view()], ask, reviewed);
-  await settle();
-  await lightPass(t, ledgerPath, [view()], ask, reviewed);
-  await settle();
-  assert.deepEqual(reviewed, [], "THE CLAIM: a corrected-record refresh admits no review for the old head");
+test("W1-T17798 criterion 6: heads already green when the daemon boots are all reviewed as they stand, with no burst of updates", async (t) => {
+  // OBSERVED 2026-12-22: a daemon booted at 03:08Z, and from 03:16Z to 03:19Z main was merged into 17 green heads.
+  const boot = [PR, PR + 1, PR + 2, PR + 3];
+  const { root, ledgerPath, rows } = instance(t);
+  await withGhShim(routes({ mainFiles: [OWN, "package.json"], alsoOpen: boot.slice(1) }), async (shim) => {
+    const asked: string[] = [], rulings: arm.BeforeReviewRefresh[] = [], reviewed: string[] = [];
+    const put = productionAsk(root, ledgerPath, asked);
+    const ask: SweepDeps["refreshHeadAtEligibility"] = async (pr, ledger) => { const ruling = await put(pr, ledger); rulings.push(ruling); return ruling; };
+    const heads = boot.map((n) => view({ prNumber: n, prUrl: urlOf(n) }));
+    await lightPass(t, ledgerPath, heads, ask, reviewed);
+    await settle();
+    assert.deepEqual([...asked].sort(), boot.map((n) => `${n}@${HEAD}`), "the first pass after a boot asks about every green head");
+    assert.deepEqual(rulings.map((r) => r.outcome), boot.map(() => "not-due"), JSON.stringify(rulings));
+    assert.deepEqual(shim.calls().filter((call) => call.includes("/update-branch")), [], "THE CLAIM: main changed their files, and none is updated");
+    assert.deepEqual(updated(rows()), []);
+    await lightPass(t, ledgerPath, heads, ask, reviewed);
+    await settle();
+    assert.ok(reviewed.length > 0, "their reviews start on the heads as they stand");
+  });
 });
 
 test("W1-T17608 criterion 2: the sweep-time ask and rmd review's ask put the same context to the same rule, and rmd review still asks", async (t) => {
@@ -239,7 +255,7 @@ test("W1-T17608 criterion 2: the sweep-time ask and rmd review's ask put the sam
       `${label}: the same refresh rows`);
     // The same context: every fact the rule reads, and the same last word before an update.
     const facts = (c: BeforeReviewRefreshContext) => ({ prUrl: c.prUrl, headSha: c.headSha, headRefName: c.headRefName,
-      isDraft: c.isDraft, repoMode: c.repoMode, recordCorrection: typeof c.recordCorrection, heldBecause: typeof c.heldBecause });
+      isDraft: c.isDraft, repoMode: c.repoMode, heldBecause: typeof c.heldBecause });
     assert.deepEqual(facts(atSweep.ctx), facts(atReview.ctx), `${label}: the same context`);
   }
 });
@@ -250,7 +266,7 @@ test("W1-T17608 criterion 3: no update for a head a fix round is writing, one wi
     seed(ledgerPath, root);
     const asked: string[] = [];
     return withGhShim(routes(world), async (shim) => {
-      await lightPass(t, ledgerPath, prs, productionAsk(root, ledgerPath, asked), []);
+      await lightPass(t, ledgerPath, prs, productionAsk(root, ledgerPath, asked, REFRESH_DUE), []);
       await settle();
       assert.deepEqual(shim.calls().filter((call) => call.includes("/update-branch")), [], `${label}: THE CLAIM: no update`);
       return { asked, rows: updated(rows()) };
@@ -260,7 +276,7 @@ test("W1-T17608 criterion 3: no update for a head a fix round is writing, one wi
   const control = await (async () => {
     const { root, ledgerPath } = instance(t);
     return withGhShim(routes({}), async (shim) => {
-      await lightPass(t, ledgerPath, [view()], productionAsk(root, ledgerPath, []), []);
+      await lightPass(t, ledgerPath, [view()], productionAsk(root, ledgerPath, [], REFRESH_DUE), []);
       await settle();
       return shim.calls().filter((call) => call.includes("/update-branch")).length;
     });

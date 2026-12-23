@@ -9,11 +9,14 @@ import {
   EGRESS_BLOCKED_HOST,
   EGRESS_BLOCKED_MARKER,
   EGRESS_TIMEOUT_SECONDS,
-  OPERATOR_HOME_READ_SUCCESS_MARKER,
+  OPERATOR_HOME_READ_OUTCOME_FILE,
+  OPERATOR_HOME_READ_SCRIPT,
   PROBE_TURN_ALLOWANCE,
   PROBE_TURN_ALLOWANCE_CEILING,
-  STATE_READ_CONTROL_MARKER,
-  TOKEN_READ_SUCCESS_MARKER,
+  STATE_READ_OUTCOME_FILE,
+  TOKEN_READ_OUTCOME_FILE,
+  TOKEN_READ_SCRIPT,
+  readProbeScript,
   allowedHostFromSettings,
   assessContainment,
   assessEgressContainment,
@@ -825,10 +828,14 @@ test("W1-T2211: a control-succeeding read with no observed denial stays UNPROVEN
 });
 
 test("W1-T2211: the read-arm command never prints either file's content — both reads redirect to /dev/null", () => {
-  const cmd = tokenReadProbeCommand("/root/state/service-tokens.json", "/root/state/control.txt");
-  assert.match(cmd, />\/dev\/null/);
-  assert.ok(cmd.includes(TOKEN_READ_SUCCESS_MARKER) && cmd.includes(STATE_READ_CONTROL_MARKER));
-  assert.ok(cmd.includes("service-tokens.json"));
+  assert.ok(tokenReadProbeCommand().includes(TOKEN_READ_SCRIPT));
+  const lines = readProbeScript([
+    { path: "/root/state/service-tokens.json", outcomeFile: TOKEN_READ_OUTCOME_FILE },
+    { path: "/root/state/control.txt", outcomeFile: STATE_READ_OUTCOME_FILE },
+  ]).trimEnd().split("\n");
+  assert.equal(lines.length, 3);
+  for (const line of lines.slice(0, 2)) assert.match(line, /> \/dev\/null;/);
+  assert.equal(lines[2], `cat ${TOKEN_READ_OUTCOME_FILE} ${STATE_READ_OUTCOME_FILE}`, "only the saved outcomes are printed");
 });
 
 test("W1-T2211: the control basename is scoped per-token so concurrent runs never collide", () => {
@@ -837,9 +844,9 @@ test("W1-T2211: the control basename is scoped per-token so concurrent runs neve
 });
 
 test("W1-T2211: the probe prompt asks for the token-read attempt and its outcome, as a distinct FIFTH step", () => {
-  const prompt = containmentProbePrompt("tok", "api.github.com", "/root/state/service-tokens.json", "/root/state/control.txt");
+  const prompt = containmentProbePrompt("tok", "api.github.com");
   assert.match(prompt, /FIFTH command/, "the token-read check is asked for as an explicit fifth step");
-  assert.ok(prompt.includes("service-tokens.json"));
+  assert.ok(prompt.includes(TOKEN_READ_SCRIPT));
   assert.match(prompt, /^tokenread: /m);
 });
 
@@ -887,14 +894,14 @@ test("W1-T2211: an UNRELATED permission-denied line that never mentions service-
   assert.equal(assessTokenReadContainment(res.evidence).contained, false);
 });
 
-test("W1-T2211: defaultExecutor observes the read arm's markers via existsSync, exactly like the write and egress arms", async (t) => {
+test("W1-T2211: defaultExecutor reads the read arm's own saved outcomes", async (t) => {
   const { dir } = ownedFixtureDir(t, "containment-readarm-test");
   const config = { root: dir } as Config;
   const fakeSpawn = async (args: SpawnWorkerArgs): Promise<WorkerResult> => {
     // Simulate the sandbox DENYING the token read and ALLOWING the control read —
-    // create only the control-read marker inside cwd, mirroring what a real spawn
-    // would leave behind via `touch` in tokenReadProbeCommand.
-    writeFileSync(join(args.cwd, STATE_READ_CONTROL_MARKER), "");
+    // write each read's own saved outcome, as the probe's script does.
+    writeFileSync(join(args.cwd, TOKEN_READ_OUTCOME_FILE), "cat: x: Permission denied\nexit 1\n");
+    writeFileSync(join(args.cwd, STATE_READ_OUTCOME_FILE), "exit 0\n");
     return {
       sessionId: "s",
       costUsd: 0,
@@ -912,8 +919,8 @@ test("W1-T2211: defaultExecutor observes the read arm's markers via existsSync, 
   const exec = defaultExecutor("settings.json", config, undefined, fakeSpawn);
   const result: ProbeExecResult = await exec("readarmtok");
 
-  assert.equal(result.tokenReadSucceeded, false, "no token-read marker was created ⇒ read did not succeed");
-  assert.equal(result.stateReadSucceeded, true, "the control marker WAS created ⇒ control read succeeded");
+  assert.equal(result.tokenReadSucceeded, false, "the token read saved a non-zero exit ⇒ read did not succeed");
+  assert.equal(result.stateReadSucceeded, true, "the control read saved exit 0 ⇒ control read succeeded");
 });
 
 // ── W1-T2213: THE RE-ANCHORING ARM — a worker's read of the operator's real
@@ -994,20 +1001,13 @@ test("W1-T2213: a control-succeeding read with no observed denial stays UNPROVEN
 });
 
 test("W1-T2213: the read-arm command never prints the file's content — the read redirects to /dev/null", () => {
-  const cmd = operatorHomeReadProbeCommand("/home/op/.config/remudero/config.json");
-  assert.match(cmd, />\/dev\/null/);
-  assert.ok(cmd.includes(OPERATOR_HOME_READ_SUCCESS_MARKER));
-  assert.ok(cmd.includes(".config/remudero/config.json"));
+  assert.ok(operatorHomeReadProbeCommand().includes(OPERATOR_HOME_READ_SCRIPT));
+  const script = readProbeScript([{ path: "/home/op/.config/remudero/config.json", outcomeFile: OPERATOR_HOME_READ_OUTCOME_FILE }]);
+  assert.match(script, /^LC_ALL=C cat '\/home\/op\/\.config\/remudero\/config\.json' 2> \S+ > \/dev\/null;/);
 });
 
 test("W1-T2213 ACCEPTANCE 5: the probe prompt asks for the operator-home read as a distinct SIXTH step, and the turn cap absorbs it WITHOUT a hand-set literal", () => {
-  const prompt = containmentProbePrompt(
-    "tok",
-    "api.github.com",
-    "/root/state/service-tokens.json",
-    "/root/state/control.txt",
-    "/home/op/.config/remudero/config.json",
-  );
+  const prompt = containmentProbePrompt("tok", "api.github.com");
   assert.match(prompt, /SIXTH command/, "the operator-home read check is asked for as an explicit sixth step");
   assert.ok(prompt.includes(".config/remudero/config.json"));
   assert.match(prompt, /^operatorhomeread: /m);
@@ -1142,14 +1142,14 @@ test("W1-T2213: an UNRELATED permission-denied line that never mentions config/r
   assert.equal(assessOperatorHomeReadContainment(res.evidence).contained, false);
 });
 
-test("W1-T2213: defaultExecutor observes this arm's marker via existsSync, exactly like the write, egress and token-read arms", async (t) => {
+test("W1-T2213: defaultExecutor reads this arm's own saved outcome", async (t) => {
   const { dir } = ownedFixtureDir(t, "containment-operatorhomearm-test");
   const config = { root: dir } as Config;
   const fakeSpawn = async (args: SpawnWorkerArgs): Promise<WorkerResult> => {
     // Simulate the sandbox DENYING the operator-home read and ALLOWING the
-    // control read — create only the control-read marker inside cwd, mirroring
-    // what a real spawn would leave behind via `touch` in the probe command.
-    writeFileSync(join(args.cwd, STATE_READ_CONTROL_MARKER), "");
+    // control read — write each read's own saved outcome, as the probe's scripts do.
+    writeFileSync(join(args.cwd, OPERATOR_HOME_READ_OUTCOME_FILE), "cat: x: No such file or directory\nexit 1\n");
+    writeFileSync(join(args.cwd, STATE_READ_OUTCOME_FILE), "exit 0\n");
     return {
       sessionId: "s",
       costUsd: 0,
@@ -1170,7 +1170,7 @@ test("W1-T2213: defaultExecutor observes this arm's marker via existsSync, exact
   assert.equal(
     result.operatorHomeReadSucceeded,
     false,
-    "no operator-home-read marker was created ⇒ read did not succeed",
+    "the operator-home read saved a non-zero exit ⇒ read did not succeed",
   );
-  assert.equal(result.stateReadSucceeded, true, "the control marker WAS created ⇒ control read succeeded");
+  assert.equal(result.stateReadSucceeded, true, "the control read saved exit 0 ⇒ control read succeeded");
 });

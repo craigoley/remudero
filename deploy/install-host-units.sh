@@ -265,6 +265,8 @@ if [ -n "$INSTANCE_NAME" ]; then
       container_config_dir) container_config_dir="$value" ;;
       # W1-T4227: the fleet registry's project layer, read by `rmd serve`'s GET /v1/registry.
       project|github_repo|retired|primary) : ;;
+      # W1-T18239: where the instance's daemon files its escalations (src/lib/plan-destination.ts); no host step reads it.
+      escalation_repository) : ;;
       *) echo "install-host-units: FATAL -- unknown field '${key}' in instance '${INSTANCE_NAME}'." >&2; exit 2 ;;
     esac
   done <<EOF
@@ -782,6 +784,7 @@ read_progress_verdict() {
   rmd="$code/bin/rmd"
   PROGRESS_VERDICT=""; PROGRESS_STATE=""; PROGRESS_ACTION=""
   [ -x "$rmd" ] || return 0
+  if declare -F build_host_entries >/dev/null; then build_host_entries; fi
   command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
   # W1-T14732: the verb's stderr is kept so an unreadable verdict can name why (exit code, last line).
   errfile="$(mktemp 2>/dev/null)" || errfile=/dev/null
@@ -823,6 +826,12 @@ restart_in_place_on_verdict() {
 }
 
 note_progress_verdict() {
+  # W1-T17791: every verdict the ladder acts on leaves its whole JSON, reason included, before the act. On 2026-12-22
+  # a live daemon was recycled and this log kept only the state and the action.
+  case "$PROGRESS_ACTION" in
+    capture-diagnostics|restart-in-place|recycle|hold-revive)
+      printf '%s watchdog-reason %s\n' "$(watchdog_stamp)" "$PROGRESS_VERDICT" >> "$REVIVAL_LOG" 2>/dev/null || true ;;
+  esac
   [ "$PROGRESS_ACTION" = "capture-diagnostics" ] || return 0
   local dir; dir="$(verdict_field dir)"
   printf '%s watchdog-verdict state=%s action=%s bundle=%s\n' "$(watchdog_stamp)" "$PROGRESS_STATE" \
@@ -1004,6 +1013,44 @@ daemon_code_resolve() {
   [ -r "$lib" ] || return 0
   live="$(. "$lib" && scratch_live_checkout "$STATE_DIR" "$DAEMON_CODE_CONTAINER" 2>/dev/null)" || return 0
   [ -z "$live" ] || DAEMON_CODE="$live"
+  return 0
+}
+
+# W1-T17861 -- BUILD THE CLI ONCE PER COMMIT, NOT ONCE PER TICK. MEASURED 2026-12-22: in 6 of 7 checkouts no
+# bundle was current, so every watchdog verb compiled the whole CLI (about 10 s of CPU a call, 0.5 cores in all).
+# A daemon bundles its checkout only when it boots from it, and this tick moves the code between boots. So the tick
+# builds its own copy when the checkout's commit changed. bin/rmd still matches the source hash, so an old copy
+# never runs, and any failure here leaves the verb compiling as before. One builder at a time: a second tick skips,
+# and the kernel drops a killed builder's lock. A checkout from before the flag would build into the daemon's own
+# bundle, so it is never asked.
+# W1-T17925: one build serves every checkout of this host: it is left in the service user's own cache folder, which no container
+# mounts, and the other ticks wait for the build in progress and copy it. MEASURED 2026-12-22: seven checkouts each
+# built the same commit, about 22 s of CPU apiece.
+build_host_entries() {
+  local code head script shared rc=0 tmo=() one=()
+  daemon_code_resolve 2>/dev/null || :
+  code="${DAEMON_CODE:-$STATE_DIR/remudero}"
+  script="$code/scripts/build-child-entries.mjs"
+  grep -q -e '--host-entries' "$script" 2>/dev/null || return 0
+  command -v flock >/dev/null 2>&1 || return 0
+  head="$(git -C "$code" rev-parse HEAD 2>/dev/null)" && [ -n "$head" ] || return 0
+  if [ "$(cat "$code/dist/host-entries.head" 2>/dev/null)" = "$head" ] &&
+     { [ -f "$code/dist/host-entries/manifest.json" ] || [ -f "$code/dist/child-entries/manifest.json" ]; }; then return 0; fi
+  mkdir -p "$code/dist" 2>/dev/null || return 0
+  command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
+  shared="${HOST_ENTRIES_SHARED:-}"
+  if [ -n "$shared" ] && mkdir -p -m 700 "$shared" 2>/dev/null; then one=(flock -w 60 -E 76 "$shared/lock"); else shared=""; fi
+  flock -n -E 75 "$code/dist/host-entries.lock" ${one[@]+"${one[@]}"} ${tmo[@]+"${tmo[@]}"} \
+    node "$script" --root "$code" --host-entries ${shared:+--shared "$shared"} || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf '%s\n' "$head" > "$code/dist/host-entries.head" 2>/dev/null || true
+  elif [ "$rc" -eq 76 ]; then
+    echo "rmd-relaunch: host entries -- another checkout is still building; compiling this time."
+  elif [ "$rc" -eq 75 ]; then
+    echo "rmd-relaunch: host entries -- another tick is building them; compiling this time."
+  else
+    echo "rmd-relaunch: host entries -- build failed; compiling as before." >&2
+  fi
   return 0
 }
 DAEMON_CODE
@@ -1326,6 +1373,7 @@ CASH_SECRET_DIR=${CASH_SECRET_DIR_SHELL}
 # Re-read that resolver if the default moves; this shell renderer cannot import TypeScript.
 # W1-T2953 — avoid backticks and dollar-paren here: this unquoted heredoc executes them.
 CHECKOUT=${STATE_DIR}/daemon-install
+HOST_ENTRIES_SHARED="\${HOME:+\$HOME/.cache/rmd-host-entries}"
 UNITS_HEAP_MB=${MAX_OLD_SPACE_MB}
 INSTANCE_NAME=${INSTANCE_NAME:-}
 INSTANCE_REGISTRY=${REGISTRY_FILE:-}
@@ -1704,6 +1752,7 @@ $(render_serve_memory_tuning)
     else
       echo "rmd-relaunch: ${CONTAINER_NAME} \${PROGRESS_STATE:-UNKNOWN} action=\${PROGRESS_ACTION:-none} -- \$(verdict_field reason)"
     fi
+    build_host_entries
     DEPLOY_SHADOW_ARGS=()
     if [ -n "\${registry_shadow_session:-}" ] && [ -r "\$DAEMON_CODE/src/run-task.ts" ] && \\
         grep -F -- 'selectedRegistryLifecycleExec(' "\$DAEMON_CODE/src/run-task.ts" >/dev/null; then

@@ -18,7 +18,7 @@ import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { parseInstanceRegistry } from "../../lib/instance-registry.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -37,31 +37,34 @@ import {
   OPENWEIGHT_PRICES,
 } from "../../lib/worker-provider.js";
 import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRoutingStatus, type ProviderReadabilityDue, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
-import { readOpsPrJobLog } from "../../lib/ops-pr-watch.js";
+import { readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
-import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, isOpsPullRequestWatchRow, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
+import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
 import { gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
-import { APPROVAL_JOBS_DIR, inboxThreadStorePath, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
+import { APPROVAL_JOBS_DIR, approvalFiles, approvalJobsWaiting, approvalStillApplies, publishApprovalJob, queuedJobPath, readApprovalJob, removeApprovalFile, runningJobPath, settleApproval, type ApprovalJob } from "../../lib/approval-jobs.js";
+import { inboxThreadStorePath, type RatifyCliHandle } from "../../lib/panel-graph.js";
 import { createThreadEventSync, registryThreadItems, type InboxResponderDeps } from "../../lib/inbox-responder.js";
 import type { InboxCausalScope } from "../../lib/inbox-thread.js";
 import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/inbox-recommendation.js";
 import { censusRunDirs } from "../../lib/run-child-contract.js";
 import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent, plannedSequence, resolveReleasedIds, runDrain, targetPlanRevisionStore, type DrainDeps, type MergedSet, type OpenPrCheck } from "../../lib/drain.js";
 import { bootstrapConfirmed, fileTargetJobStore, ghProductBuildTarget, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
+import { productNotesPlanner, productNotesRunRecorded, type ProductNotesPlannerOptions } from "../../lib/product-notes.js";
+import { gardenPrState } from "../../lib/gardener.js";
 import { drainedQueuePlanner, findRegisteredProduct, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
 import { ghProductRepositoryProvider } from "../../lib/product-repository.js";
 import { operatorIdentityFromFile } from "../../lib/operator-identity-file.js";
 import { loadManagedRepos } from "../../lib/managed-repos.js";
 import type { RunResult } from "../../lib/run-result.js";
-import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
+import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, restartHistoryDigests, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
 import { sweepStrandedReviewWorktreesAsync } from "../../lib/review-worktree-reclaim.js";
-import { reapRetiredReviewerTreesAsync } from "../../lib/reviewer-tree-reaper.js";
+import { startReviewerTreeReap } from "../../lib/reviewer-tree-reaper.js";
 import { sweepReclaimableArtifacts } from "../../lib/disk-artifact-reclaim.js";
 import { readGhRateLimitBuckets } from "../../lib/daemon-health.js";
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, sweepOrphanWorkers, workerInstallationScope } from "../../lib/worker-containment.js";
@@ -85,7 +88,9 @@ import { getHeapStatistics } from "node:v8";
 import { sweepInflightLocksWithReceipts } from "../../lib/benchmark-run.js";
 import { ledgerMemoHolders, readLedgerUnionRawLinesAsync, readLedgerUnionRawLinesSync, readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
 import { runsBundled } from "../../lib/child-entry-argv.js";
+import { installOwnBundleStackMap } from "../../lib/bundle-stack-map.js";
 import { childMeasurementCadenceSpawn, childWipeTestCadenceSpawn, measurementCadenceChildRunner, wipeTestCadenceChildRunner } from "../../lib/measurement-cadence.js";
+import { createLogRequestPass, liveLogRequestPorts } from "../../lib/log-request-answers.js";
 import { loadPlan, type Plan } from "../../lib/plan.js";
 import { createPlanTaskMover, opsCatalogOutcomeReader, planTaskMovePorts, type PlanTaskMoveFlag, type PlanTaskMoveSwitch } from "../../lib/plan-task-move-janitor.js";
 import { catalogFilingReader, opsFilingBinding, type CatalogFilingReaderOpts, type OpsFilingBinding } from "../../lib/dispatch-filing-catalogs.js";
@@ -95,7 +100,8 @@ import { readOperatorReleaseRecords } from "../../lib/machine-filing-judge.js";
 import { readReleaseLedgerLines } from "../../lib/operator-release.js";
 import { runnerConfigDigest, terminalPreDispatchRefusalRevisions } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath } from "../../lib/mounts.js";
-import { loadPolicy, policyPath, type FreshnessRestartValues } from "../../lib/policy.js";
+import { DEFAULT_RESTART_BOUND_CAPS } from "../../lib/deploy-judge.js";
+import { loadPolicy, policyPath, type FreshnessRestartValues, type Policy } from "../../lib/policy.js";
 import { refreshReviewPublisherToken as refreshInstallationToken } from "../../lib/review.js";
 import { feedbackStatusOnMain } from "../../lib/auto-triage.js";
 import {
@@ -108,13 +114,14 @@ import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
 import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
 import { takeRequestedHeapSnapshot } from "../../lib/daemon-heap-snapshot.js";
-import { createEscalationTriageHistoryReader, expeditePastWipHistoryReader, terminalUnionScans, type EscalationTriageHistoryReader } from "../../lib/sweep.js";
+import { childWorkCount, createEscalationTriageHistoryReader, expeditePastWipHistoryReader, inFlightReviewCount, terminalUnionScans, type EscalationTriageHistoryReader } from "../../lib/sweep.js";
 import { createDaemonFootprint, daemonFootprintPath, installDaemonFootprint } from "../../lib/daemon-footprint.js";
+import { createBuildShareBook } from "../../lib/product-build-share.js";
 import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.js";
 import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackReclaimer, installDaemonSlackReclaimer, readDaemonMemoryPolicy } from "../../lib/daemon-memory-policy.js";
 import { workerThreads } from "../../lib/worker-heaps.js";
 import { readCiGateRequiredChecks } from "../../lib/ci-gate-required.js";
-import { resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
+import { activeWorkerCount, inProcessWorkerOwners, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
 import { defaultInstance, memoryStoreReadFailure, readMemoryLedger, sweepMemoryReservations } from "../../lib/host-memory-ledger.js";
 import { type DispatchGovernorDeps } from "../../lib/dispatch-governor.js";
 import { focusGateFor } from "../../lib/focus-gardener.js";
@@ -134,7 +141,7 @@ import { createSlotPreparer } from "../../lib/serve-slots.js";
 import { asyncGit, checkReviewerCodeFreshnessAsync, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, isRecyclePauseDetail, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
-import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon, type SweepWakeWiring } from "../../lib/github-event-wake.js";
+import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, watchPostedPasses, wireSweepWakeToDaemon, type SweepWakeWiring } from "../../lib/github-event-wake.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
 import { createLiveMergeHold, createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
 import { startInstallationTokenRefresh } from "../../lib/github-app.js";
@@ -145,11 +152,12 @@ import { resolveRepoLayout } from "../../lib/repo-layout.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { createOpsCatalogShadowSource, defaultOpsCatalogApi, servedAsLastGood, type OpsCatalogApi, type OpsCatalogShadowInput } from "../../lib/ops-catalog-source.js";
 import { liveInflightRuns, readCheckoutDepth } from "../../lib/report-commands.js";
+import { createSharedRunFailureWatch } from "../../lib/shared-run-failure.js";
 import { adoptRunChildren, createAdmittedPlanSlot, decideReviewPath, runChildAdoptableAt, runChildModeIsOn, startRunChildProbe, tapPlanSnapshot, type AdoptedRunChild } from "../../lib/run-child.js";
 import { loadObservedOverlapMode, loadRunChildMode, type RunChildMode } from "../../lib/policy.js";
 import { observedScopeFromOpenPrs } from "../../lib/observed-overlap.js";
 import {
-  bootRunChildMode, createRunChildModeTracker, readRunChildModeUnion, readRunChildPolicy, RUN_CHILD_MODE_EVIDENCE_STEPS, runChildModeFor,
+  bootRunChildMode, createRunChildModeTracker, readRunChildModeUnion, readRunChildPolicy, RUN_CHILD_MODE_EVIDENCE_STEPS, runChildModeDigests, runChildModeFor,
   type RunChildContractEscalation, type RunChildModeDecision,
 } from "../../lib/run-child-mode.js";
 import { type TickReadOptions, startTickReadWorker, tickReadWorkerUrl, fetchCiFailuresAsync, mergeLogEvidenceByRoot, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
@@ -174,7 +182,8 @@ export function daemonDrainedQueueDeps(ctx: {
   expandGateway: (spawnExpand: ReturnType<typeof planExpandSpawn>) => RatifyCliHandle;
   /** Test seams for the product operation's GitHub reads; production omits them. */
   operation?: Partial<ProductPlanOperationOptions>;
-}): Pick<DaemonDeps, "drainedQueuePlan"> {
+  prState?: ProductNotesPlannerOptions["prState"];
+}): Pick<DaemonDeps, "drainedQueuePlan" | "planProductNotes"> {
   const { target } = ctx;
   if (target.isSelf || target.dryRun || ctx.explicitPlan) return {};
   const wanted = `${target.owner}/${target.repo}`.toLowerCase();
@@ -195,12 +204,19 @@ export function daemonDrainedQueueDeps(ctx: {
     },
     ...ctx.operation,
   });
+  const stateDir = join(ctx.root, "state");
+  const expand = ctx.expandGateway(planExpandSpawn());
   return {
+    // W1-T18324: the operator's notes on this product, planned even while other tasks are queued.
+    planProductNotes: productNotesPlanner({
+      repository, stateDir, checkout: ctx.checkout, ledgerPath: ctx.ledgerPath, gateway: ctx.gateway, otherGateways: [expand],
+      prState: ctx.prState ?? ((prUrl) => gardenPrState(target.owner, target.repo, prUrl, ghJsonAsync)),
+    }),
     drainedQueuePlan: drainedQueuePlanner({
-      repository, stateDir: join(ctx.root, "state"), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
+      repository, stateDir, notesRunRecorded: () => productNotesRunRecorded(stateDir), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
       findProduct: () => findRegisteredProduct(ctx.root, ctx.operatorUserIds().map((id) => `operator:${id}`), repository),
       proposeProduct: (actor, command, nextTasks) => operations.execute(actor, command, nextTasks),
-      gateway: ctx.gateway, expand: ctx.expandGateway(planExpandSpawn()),
+      gateway: ctx.gateway, expand,
     }),
   };
 }
@@ -234,25 +250,36 @@ export interface ApprovalJobRunner {
   runner: string;
 }
 
+/** Moves the supervisor's quiet-mode marker (deploy/entrypoint-supervise.sh) to the start of the tick that found nothing:
+ *  that tick read every older input, so the daemon's own earlier writes cannot wake it. Whole seconds, as the shell writes it.
+ *  `wakeAtMs` is when something parked for the clock comes due; the probe wakes the daemon then. */
+export function recordIdleBoundary(stateDir: string, readSinceMs: number, wakeAtMs?: number): void {
+  const wakePath = join(stateDir, "idle-starved.wake-at");
+  if (wakeAtMs === undefined) rmSync(wakePath, { force: true });
+  else writeFileSync(wakePath, `${Math.ceil(wakeAtMs / 1000)}\n`);
+  const atS = Math.floor(readSinceMs / 1000), path = join(stateDir, "idle-starved.marker");
+  writeFileSync(path, `${fixedClock(atS * 1000).iso()}\n`);
+  utimesSync(path, atS, atS);
+}
+
 /** One admission: the oldest queued job is claimed and started when measured memory fits, and held otherwise.
  *  Resolves once the start is decided; the started approval settles on its own and then clears its claim.
  *  The caller holds the drain lock, so another runner's claim is a former daemon's. It is cleared, never run again: its
  *  child may already have opened the plan PR. */
 export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idle" | "held" | "started"; proposalId?: string; settled?: Promise<void> } {
   const dir = join(runner.stateDir, APPROVAL_JOBS_DIR);
-  let names: string[];
-  try { names = readdirSync(dir); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
-    throw error;
-  }
+  const clock = runner.clock ?? systemClock;
   const queued: ApprovalJob[] = [];
-  for (const name of names) {
-    if (!/^[a-f0-9]{64}(?:\.running)?\.json$/.test(name)) continue;
+  for (const name of approvalFiles(runner.stateDir)) {
+    if (name.endsWith(".returned.json")) continue;
     const job = readApprovalJob(join(dir, name));
     if (!job) continue;
-    if (!name.endsWith(".running.json")) { queued.push(job); continue; }
+    if (!name.endsWith(".running.json")) {
+      if (job.notBefore === undefined || Date.parse(job.notBefore) <= clock.now()) queued.push(job);
+      continue;
+    }
     if (job.runner === runner.runner) continue;
-    try { unlinkSync(join(dir, name)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    removeApprovalFile(join(dir, name));
     runner.log("ratify.approval_abandoned", { task_id: job.proposalId, runner: job.runner ?? null });
   }
   const next = queued.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt))[0];
@@ -269,16 +296,27 @@ export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idl
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
     throw error;
   }
-  const clock = runner.clock ?? systemClock;
-  publishApprovalJob(claim, { ...next, runner: runner.runner, startedAt: clock.iso() }, false);
+  const job: ApprovalJob = { ...next, runner: runner.runner, startedAt: clock.iso() };
+  publishApprovalJob(claim, job, false);
   runner.log("ratify.approval_admitted", { task_id: next.proposalId, queued_at: next.queuedAt });
   const settled = (async () => {
-    try { await runner.approve(next.proposalId); } catch (error) {
+    let applied = true;
+    try {
+      // W1-T18005: an approval holds only for what the operator approved, so that is read again before every run.
+      const applies = approvalStillApplies(runner, job);
+      applied = typeof applies === "boolean" ? applies : await applies;
+      if (applied) await runner.approve(next.proposalId);
+    } catch (error) {
       // The owned gateway's approve never rejects; were one to, its fate is the hand-off failure the fleet lane reads.
       runner.log("ratify.handoff_failed", { task_id: next.proposalId, verb: "approve", reason: String((error as Error)?.message ?? error) });
-    } finally {
+    }
+    try {
+      // Before the claim goes: an unfiled approval is queued again first, so it is never absent from the store.
+      if (applied) await settleApproval(runner, job);
       // A successor may have cleared this claim and started a newer approval of the same proposal: leave that one.
-      try { if (readApprovalJob(claim)?.runner === runner.runner) unlinkSync(claim); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) }); }
+      if (readApprovalJob(claim)?.runner === runner.runner) removeApprovalFile(claim);
+    } catch (error) {
+      runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) });
     }
   })();
   return { state: "started", proposalId: next.proposalId, settled };
@@ -1529,12 +1567,19 @@ function startBootPhases(clock: Pick<Clock, "now">, uptimeMs: number): BootPhase
 }
 
 /** W1-T12228: `plan/policy.yaml`'s `freshnessRestart` rows as the daemon's options, beside `sweepWallClockBoundMs`. */
-export function freshnessRestartOpts(rows: FreshnessRestartValues): Pick<DaemonOpts, "freshnessScoreLimit" | "freshnessStalenessHorizonMs" | "freshnessQuietWindowMs" | "freshnessMinLifetimeMs" | "freshnessLikelyFraction" | "freshnessMaxDrainWaitMs" | "freshnessLoopOnlyHorizonMs"> {
+export function freshnessRestartOpts(rows: FreshnessRestartValues, bounds: Policy["bounds"] = {}): Pick<DaemonOpts,
+  "freshnessScoreLimit" | "freshnessStalenessHorizonMs" | "freshnessQuietWindowMs" | "freshnessMinLifetimeMs" |
+  "freshnessLikelyFraction" | "freshnessMaxDrainWaitMs" | "freshnessLoopOnlyHorizonMs" | "freshnessRestartCaps"> {
   return {
     freshnessScoreLimit: rows.scoreLimit,
     freshnessStalenessHorizonMs: rows.stalenessHorizonMs,
     freshnessQuietWindowMs: rows.quietWindowMs,
     freshnessMinLifetimeMs: rows.minLifetimeMs,
+    freshnessRestartCaps: {
+      minLifetimeMs: bounds["freshnessRestart.minLifetimeMs"]?.max ?? DEFAULT_RESTART_BOUND_CAPS.minLifetimeMs,
+      scoreLimit: bounds["freshnessRestart.scoreLimit"]?.max ?? DEFAULT_RESTART_BOUND_CAPS.scoreLimit,
+      loopOnlyHorizonMs: bounds["freshnessRestart.loopOnlyHorizonMs"]?.max ?? DEFAULT_RESTART_BOUND_CAPS.loopOnlyHorizonMs,
+    },
     ...(rows.likelyFraction === undefined ? {} : { freshnessLikelyFraction: rows.likelyFraction }),
     ...(rows.maxDrainWaitMs === undefined ? {} : { freshnessMaxDrainWaitMs: rows.maxDrainWaitMs }),
     // W1-T12230: the loop-only horizon reaches the daemon; absent, it keeps one horizon for both classes.
@@ -1615,8 +1660,9 @@ async function daemonStandbyCommand(rest: string[], deps: NonNullable<Parameters
 
 /** W1-T14635: the standby reads the rotations the boot's two union reads walk, while the active daemon still works. */
 function warmStandbyRotations(stateDir: string, cache: ReturnType<typeof createLedgerRotationCache>): void {
-  readRunChildModeUnion(stateDir, undefined, cache.hook([...RUN_CHILD_MODE_EVIDENCE_STEPS]));
-  readRestartHistoryLines(stateDir, undefined, cache.hook(DAEMON_RESTART_HISTORY_STEPS), OPS_RESTART_HISTORY_STEPS);
+  readRunChildModeUnion(stateDir, undefined, cache.hook([...RUN_CHILD_MODE_EVIDENCE_STEPS], runChildModeDigests(stateDir)));
+  readRestartHistoryLines(stateDir, undefined, cache.hook(DAEMON_RESTART_HISTORY_STEPS, restartHistoryDigests(stateDir, OPS_RESTART_HISTORY_STEPS)),
+    OPS_RESTART_HISTORY_STEPS);
 }
 
 /** W1-T17475 — a handed-off head's risk judgment that proceeds wakes the daemon's sleep between passes, so the pass
@@ -1656,6 +1702,8 @@ export async function daemonCommand(
     reviewCommand?: DaemonCommandHost["reviewCommand"];
     /** Lets a test read the options, and so the review request, the landing sweep is handed (W1-T17088). */
     feedbackLandingSweepRungs?: typeof feedbackLandingSweepRungs;
+    /** W1-T17931 test seam: the sha of the code this daemon loaded; absent reads this module's checkout at start. */
+    loadedCodeSha?: string;
     /** Lets tests observe immutable reviewer-code provenance in both sweep builders. */
     buildSweepHook?: DaemonSweepHookBuilder;
     buildSweepLightHook?: DaemonSweepLightHookBuilder;
@@ -1706,6 +1754,8 @@ export async function daemonCommand(
     /** The entry's GC tuning (daemon-memory-policy.ts). Production applies it to this process; a test
      *  injects a recorder so the call is observed without retuning the test runner's own V8. */
     applyMemoryPolicy?: typeof applyDaemonMemoryPolicy;
+    /** W1-T17903: how this main's stacks are mapped. Production reads the bundle's own map; a test injects a recorder. */
+    installStackMap?: typeof installOwnBundleStackMap;
     /** W1-T11770: the GET-only api behind `--shadow-ops-catalog`. Production omits it and gets the source's default. */
     opsCatalogApi?: OpsCatalogApi;
     /** W1-T14860: dispatch's filing reader. Production omits it and uses the process's one prefetch; a test injects a
@@ -1718,6 +1768,8 @@ export async function daemonCommand(
   host: DaemonCommandHost,
   standby?: StandbyBoot,
 ): Promise<number> {
+  // W1-T17903: before the first stack, since Node keeps a map for good once it has parsed it.
+  (deps.installStackMap ?? installOwnBundleStackMap)(runsBundled());
   if (standby === undefined && rest.includes("--standby")) return daemonStandbyCommand(rest, deps, host);
   if (currentWorkerSpawnScope() === undefined) return inDaemonSpawnScope(() => daemonCommand(rest, deps, host, standby));
   if (selectedInstanceRegistryEnvPath() !== undefined && !instanceRegistryRuntimePresent()) {
@@ -1854,7 +1906,7 @@ export async function daemonCommand(
     // This bounds the awaited sweep (W1-T1044). Fix-worker spawns have their own policy row (W1-T1219).
     sweepWallClockBoundMs: policy.values.sweepWallClockBoundMs,
     // W1-T12228: the four freshnessRestart rows (plan/policy.yaml); read at start, so an edit applies after the next restart.
-    ...freshnessRestartOpts(policy.values.freshnessRestart),
+    ...freshnessRestartOpts(policy.values.freshnessRestart, policy.bounds),
   };
   const config = deps.config ?? loadConfig();
   // Resolve the live headroom switch here. It defaults on since 2026-07-25, after ruling fb-1784894405468-a4153e.
@@ -1868,7 +1920,7 @@ export async function daemonCommand(
   // Pin the loaded review code SHA for this process (W1-T3581). The checkout may advance while it runs.
   // Resolve relative to this module after the move from src/run-task.ts (W1-T9333).
   const daemonModuleRepoDir = dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url)))));
-  const daemonLoadedCodeSha = (() => {
+  const daemonLoadedCodeSha = deps.loadedCodeSha ?? (() => {
     try {
       return execFileSync("git", ["-C", daemonModuleRepoDir, "rev-parse", "HEAD"], {
         encoding: "utf8",
@@ -2531,7 +2583,7 @@ export async function daemonCommand(
   const childMode = bootChildPolicy.mode === "on" || bootChildPolicy.mode === "auto";
   const childBoot = childMode
     ? bootRunChildMode({ stateDir: dirname(ledgerPath), auto: bootChildPolicy.mode === "auto", liveRows: bootLedgerLines, log,
-      ...(rotationCache ? { rotationRecords: rotationCache.hook([...RUN_CHILD_MODE_EVIDENCE_STEPS]) } : {}) }) : undefined;
+      ...(rotationCache ? { rotationRecords: rotationCache.hook([...RUN_CHILD_MODE_EVIDENCE_STEPS], runChildModeDigests(dirname(ledgerPath))) } : {}) }) : undefined;
   const childModeTracker = childBoot?.tracker ?? createRunChildModeTracker(bootLedgerLines);
   const childLog = (step: string, extra: Record<string, unknown> = {}): void => {
     log(step, extra);
@@ -2542,8 +2594,11 @@ export async function daemonCommand(
     stateRoot: join(config.root, "state"), instance: defaultInstance(config.root).name, log: childLog,
     settledRunIds: childBoot.settledRunIds,
   }) : [];
+  // W1-T18045: the same error on several tasks raises one notice, whichever way each run was started.
+  const runFailureWatch = createSharedRunFailureWatch({ owner: target.owner, repo: target.repo, ledgerPath, runId });
   for (const child of adoptedChildren) {
     adoptedRunIds.add(child.runId);
+    if (child.work === undefined) void runFailureWatch.watch(child.taskId, () => child.settled);
     void child.settled.then(() => adoptedRunIds.delete(child.runId), () => adoptedRunIds.delete(child.runId));
   }
   bootPhases.mark("run_child_adoption");
@@ -2588,7 +2643,7 @@ export async function daemonCommand(
   const requestLandingReview: LandingReviewRequest = makeLandingReviewRequest(
     log,
     (prArg: string, rest: string[], opts: Record<string, unknown>) =>
-      decideReviewPath(() => checkReviewerCodeFreshnessAsync(effectiveRepoRoot, process.env),
+      decideReviewPath(() => checkReviewerCodeFreshnessAsync(effectiveRepoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha ?? null }),
         (reviewStartFreshness) => (deps.reviewCommand ?? reviewCommand)(prArg, rest, { ...opts, reviewStartFreshness }),
         async (stale) => {
           const key = `${prArg}@${stale.originMainSha}`;
@@ -2788,6 +2843,13 @@ export async function daemonCommand(
       config,
     }),
   }) : undefined;
+  // W1-T18063: every instance's daemon answers the log requests that name it, each from its own ledger.
+  const answerLogRequests = createLogRequestPass(liveLogRequestPorts({
+    stateDir: join(config.root, "state"), owner: target.owner, repo: target.repo, primary: target.isSelf,
+    entry: fileURLToPath(new URL(`../../log-request-child${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)),
+    execArgv: runsBundled() ? [...process.execArgv, "--import", import.meta.resolve("tsx")] : undefined,
+    gh: (args) => ghJsonAsync(args), clock: systemClock, log,
+  }));
   // W1-T2277: the digest's own cadence rung. SELF-TARGET ONLY, same reason as the rungs above —
   // the ledger this reads and the marker/inbox files it writes both live under THIS process's
   // own config.root, never a drained target's. Without this line `deps.checkDigestCadence` is
@@ -3024,6 +3086,7 @@ export async function daemonCommand(
         // W1-T988: the target this daemon already resolved and already ledgers as `daemon.target`'s
         // `repo:` field — the SAME value, never a second resolution that could drift from it.
         targetRepo: target.repo,
+        targetRepository: `${target.owner}/${target.repo}`,
         claimSweepSettled,
         bootPhases,
         registerSignalDrain: (drain) => {
@@ -3042,7 +3105,11 @@ export async function daemonCommand(
         memoryGovernor: daemonMemoryGovernor,
         lastStepBeforeBlock: () => lastReadPlaneStep,
         idleStarvedSupervised: process.env.RMD_IDLE_STARVED_SUPERVISED === "1" && !target.isSelf && !flagValue(rest, "--plan"),
+        approvalJobsWaiting: () => approvalJobsWaiting(dirname(ledgerPath)),
+        recordIdleBoundary: (readSinceMs, wakeAtMs) => recordIdleBoundary(dirname(ledgerPath), readSinceMs, wakeAtMs),
+        independentFailureRetryAtMs: (id) => lastProj?.get(id)?.independentFailureRetryAtMs,
         confirmedOpenPrCount: boardOpenPrCount.readConfirmed,
+        openPrTitles: () => (lastOpenRows ?? []).map((pr) => `#${pr.number} ${pr.title ?? "(title unread)"}`),
         onPlanReload: (fresh) => {
           activePlanRef.current = fresh;
           daemonPlanCopies.observe(fresh);
@@ -3063,9 +3130,7 @@ export async function daemonCommand(
           // Read this decision's rows from the live ledger and rotations. If an archive cannot
           // be read, refuse the watch pass instead of forgetting a prior escalation.
           ledgerLines: async () => {
-            const read = await readLedgerUnionRawLinesAsync(dirname(ledgerPathFor(config)), {
-              keep: isOpsPullRequestWatchRow, refuseIncomplete: true,
-            });
+            const read = await readOpsPullRequestWatchLines(dirname(ledgerPathFor(config)));
             if (!read.ok) throw new Error(`ops pull request ledger history unreadable: ${read.unread.join(", ") || "incomplete"}`);
             return read.rawLines;
           },
@@ -3103,7 +3168,7 @@ export async function daemonCommand(
         readDurableReleases: () => readOperatorReleaseRecords(dirname(ledgerPathFor(config))),
         readRestartHistory: () => {
           // W1-T14635: a standby's warm rows answer the boot's last union read and are dropped after it.
-          const warm = rotationCache?.hook(DAEMON_RESTART_HISTORY_STEPS);
+          const warm = rotationCache?.hook(DAEMON_RESTART_HISTORY_STEPS, restartHistoryDigests(dirname(ledgerPathFor(config)), OPS_RESTART_HISTORY_STEPS));
           let lines: readonly string[];
           try { lines = readRestartHistoryLines(dirname(ledgerPathFor(config)), undefined, warm, OPS_RESTART_HISTORY_STEPS); }
           finally { rotationCache?.dispose(); }
@@ -3224,7 +3289,7 @@ export async function daemonCommand(
           adoptRunChildren: () => adoptedChildren,
           refillRunsAsChild: () => runChildModeIsOn(childPolicy, childModeTracker.evidence).on && !flagValue(rest, "--plan"),
         } : {}),
-        runOne: async (taskId, runOptions) => {
+        runOne: (taskId, runOptions) => runFailureWatch.watch(taskId, async () => {
           const childOptions = { planPath: target.planPath, owner: target.owner, allowStale, skipGitSync: !!flagValue(rest, "--plan"), handOffAtPrOpen: true, pairedTrialHost: "daemon" } as const;
           // W1-T9087: each dispatch asks the mode; under `auto` that is the evidence's current answer, ledgered when it changes.
           const dispatchPolicy = readRunChildPolicy(childPolicy);
@@ -3272,7 +3337,7 @@ export async function daemonCommand(
             handOffAtPrOpen: true,
             ...(gitCredentialSocket ? { gitCredentialSocketPath: gitCredentialSocket.socketPath } : {}),
           });
-        },
+        }),
         readUsage: (onUnreadable) => readUsageSnapshotPreferSdk(config, { onUnreadable }),
         // THE LEDGER IS THE DEDUP (impl-FL): seed the once-per-string bound from what previous
         // processes already announced, so a restart does not re-announce. Read ONCE at daemon
@@ -3309,7 +3374,7 @@ export async function daemonCommand(
         // on every live daemon rather than leaving an optional DaemonDeps hook dead.
         sweepStrandedReviewWorktrees: async () => {
           await sweepStrandedReviewWorktreesAsync(config, log);
-          await reapRetiredReviewerTreesAsync(config, log); // W1-T14148: retired engines/worktrees reviewer trees
+          startReviewerTreeReap(config, log); // W1-T14148: retired reviewer trees; W1-T18105: the tick never waits for it
         },
         // W1-T3528: same reasoning, different unit — this one frees regenerable build output
         // inside checkouts that must be kept, which every whole-tree rung is right to refuse.
@@ -3354,6 +3419,14 @@ export async function daemonCommand(
         // W1-T14707: the cycle top's ops wait ends on a shared read begun after it; an injected PAUSE reads as before.
         ...(deps.checkPause || deps.runDaemon ? {} : { checkPauseFresh: () => checkSharedPauseFresh(config.root, realDeps().sharedPauseGit) }),
         workerAdmissionHold: () => retirement.admissionHold(() => resolveFleetControlHold({ checkStop, checkPause })),
+        // W1-T17943: the count review admission reads and the reviews in it. A review child is a worker from its start; a review
+        // in this process is one only while its reviewer runs, and until then it still wants a place.
+        readWorkerPlaces: () => {
+          const own = inProcessWorkerOwners(), reviewChildren = childWorkCount("review");
+          return { active: activeWorkerCount(join(config.root, "state")), reviewWorkers: reviewChildren + own.reviewWorkers,
+            reviewRuns: reviewChildren + inFlightReviewCount(), workerTasks: own.tasks };
+        },
+        buildShare: createBuildShareBook({ repo: target.repo, root: config.root, policy: policy.values.sweep.productBuildShare, log }),
         heapAdmissionHoldMode: heapHoldMode.mode,
         ...(heapHoldMode.error ? { heapAdmissionHoldModeError: heapHoldMode.error } : {}),
         // W1-T126's freshness hook had no producer, leaving Azure on stale code and selecting stale tasks.
@@ -3525,6 +3598,7 @@ export async function daemonCommand(
           ledgerPath,
           mergedLastDay: () => mergedInLastDayAsync(repoRoot),
           approve: (proposalId) => void fleetRatify.approve(proposalId),
+          approveEach: (proposalIds) => void fleetRatify.approveEach?.(proposalIds),
           escalateReplayStranded: (stranded) => escalateReplayStranded(stranded, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
           handoffInFlight: (proposalId) => fleetRatify.inFlight(proposalId),
           sameFinding: fleetLaneSamenessJudge(config, log),
@@ -3546,6 +3620,7 @@ export async function daemonCommand(
         // interruptible clock with a heartbeat ticker could consume a wake without reconciling.
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         sleepUntilSweepWake: githubEventWake.sleep,
+        watchPostedPasses: (onPass) => watchPostedPasses(config.root, onPass, log).close, // W1-T18328
         acknowledgeSweepWake: () => {
           // W1-T14893: the refill reader sees each wake the full sweep consumes.
           refillReader?.observeWake(readSweepWakeMarker(wakeMarkerPath));
@@ -3633,6 +3708,7 @@ export async function daemonCommand(
         // W1-T530: the per-poll half of the feedback-landing sweep — the SAME options daemonBoot's
         // pass runs with, wired here so an entry captured (or a landing attempt that failed)
         // BETWEEN polls is still found within one cycle; awaited off the loop (W1-T5620).
+        answerLogRequests,
         sweepFeedbackLanding: target.isSelf ? sweepFeedbackLandingRung : undefined,
         // RETRO CADENCE TRIGGER (W1-T160) — SELF-TARGET ONLY: the retro reads/writes
         // THIS repo's own MASTER-PLAN/LEARNINGS.md/plan/tasks.yaml/state, never a
@@ -4037,6 +4113,7 @@ export function retiringFleetLane(retirement: Pick<DaemonRetirement, "allows">,
       return retirement.allows("fleet_lane_file") ? merged : 0;
     },
     approve: (proposalId: string) => { if (retirement.allows("fleet_lane_file")) deps.approve(proposalId); },
+    ...(deps.approveEach ? { approveEach: (proposalIds: readonly string[]) => { if (retirement.allows("fleet_lane_file")) deps.approveEach!(proposalIds); } } : {}),
   };
 }
 

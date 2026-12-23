@@ -1,5 +1,5 @@
 import { operatorReleaseContractChanged, qualifyReleaseEvidence, releaseContractPins } from "./operator-release.js";
-import { appendFileSync, closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFile, execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
 import { basename, dirname, join, posix } from "node:path";
@@ -184,6 +184,25 @@ function validateLedgerEvidence(value: unknown, id: string): LedgerEvidenceSpec 
   };
 }
 
+/** W1-T18047: the ledger step a fix expects to see less of, and the field values that narrow it when it also carries healthy rows. */
+export interface AfterCheckSpec {
+  step: string;
+  match?: Readonly<Record<string, string | number | boolean>>;
+}
+
+function validateAfterCheck(value: unknown, id: string): AfterCheckSpec {
+  const refuse = (): never => {
+    throw new PlanError(`task ${id}: after_check takes step (one exact ledger step name) and an optional match (field: text, number or true/false)`);
+  };
+  if (value === null || typeof value !== "object" || Array.isArray(value)) refuse();
+  const { step, match, ...unknown } = value as Record<string, unknown>;
+  if (Object.keys(unknown).length > 0 || typeof step !== "string" || !LEDGER_STEP_NAME.test(step)) refuse();
+  if (match === undefined) return { step: step as string };
+  if (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0 ||
+    !Object.values(match).every((v) => ["string", "number", "boolean"].includes(typeof v))) refuse();
+  return { step: step as string, match: match as AfterCheckSpec["match"] };
+}
+
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
  *  `moved_from: remudero@<40-hex public commit>`. */
 export const MOVED_FROM_VALUE = /^remudero@([0-9a-f]{40})$/;
@@ -208,6 +227,8 @@ export interface Task {
   symptom_query?: SymptomQuery;
   /** Ledger rows the daemon extracts for the worker before it starts; absent for a task that reads none. */
   ledger_evidence?: LedgerEvidenceSpec;
+  /** W1-T18047: what should happen less often after this merges; lib/after-check.ts measures it, and nothing acts on it. */
+  after_check?: AfterCheckSpec;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
   type: TaskType;
@@ -282,6 +303,8 @@ export interface Task {
   retirement?: RetirementReason;
   /** W1-T9729: the task a retirement hands its origin to; the origin stays held until that task lands. */
   superseded_by?: string;
+  /** The task this one replaces; its record may live in another catalog. */
+  rebuilds?: string;
   /** W1-T13680: the public commit an ops copy was moved from, as `remudero@<40-hex sha>` on one line of its own
    *  (the ops gate's shape). Present only on an ops copy; a shared id carrying it is a pending move. */
   moved_from?: string;
@@ -961,6 +984,28 @@ export function parseTasksFromYaml(
   } catch (err) {
     throw new PlanError(`plan is not valid YAML (${sourceLabel}): ${String(err)}`);
   }
+  return parsedTasks(raw, sourceLabel, onDuplicate, dependencyMode, verifyReading);
+}
+
+/** {@link parseTasksFromYaml}'s field checks over tasks this process serialized with JSON.stringify. JSON is read by its own
+ *  parser: the YAML reader took 6 s and 1.3 GB to re-read the core and ops plans (MEASURED 2026-12-22, W1-T17786). */
+export function parseTasksFromJson(text: string, sourceLabel: string): Task[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new PlanError(`plan is not valid JSON (${sourceLabel}): ${String(err)}`);
+  }
+  return parsedTasks(raw, sourceLabel);
+}
+
+function parsedTasks(
+  raw: unknown,
+  sourceLabel: string,
+  onDuplicate?: (id: string) => void,
+  dependencyMode: "strict" | "preserve-external" = "strict",
+  verifyReading: VerifyReading = "keep-raw",
+): Task[] {
   if (!Array.isArray(raw)) throw new PlanError("plan must be a YAML list of task entries (schema v1).");
   detachStrings(raw);
 
@@ -997,6 +1042,10 @@ export function parseTasksFromYaml(
     if (supersededBy !== undefined && (typeof supersededBy !== "string" || !TASK_ID_SHAPE.test(supersededBy))) {
       throw new PlanError(`task ${id}: superseded_by must be a task id, got '${String(supersededBy)}'`);
     }
+    const rebuilds = e.rebuilds;
+    if (rebuilds !== undefined && (typeof rebuilds !== "string" || !TASK_ID_SHAPE.test(rebuilds))) {
+      throw new PlanError(`task ${id}: rebuilds must be a task id`);
+    }
     const bandMeaning = e.band_meaning as BandMeaning | undefined;
     if (bandMeaning !== undefined && !BAND_MEANINGS.includes(bandMeaning)) {
       throw new PlanError(`task ${id}: invalid band_meaning '${String(bandMeaning)}' (must be ${BAND_MEANINGS.join("|")})`);
@@ -1024,6 +1073,8 @@ export function parseTasksFromYaml(
       goal: typeof e.goal === "string" ? e.goal : undefined,
       symptom_query: validateSymptomQuery(e.symptom_query, id),
       ledger_evidence: validateLedgerEvidence(e.ledger_evidence, id),
+      // Absent stays absent, so a record that declares none hashes as before.
+      ...(e.after_check !== undefined ? { after_check: validateAfterCheck(e.after_check, id) } : {}),
       plan_refs: Array.isArray(e.plan_refs) ? (e.plan_refs as string[]) : undefined,
       ci_learning_prs: Array.isArray(e.ci_learning_prs)
         ? (e.ci_learning_prs as unknown[]).filter((n): n is number => typeof n === "number")
@@ -1067,6 +1118,7 @@ export function parseTasksFromYaml(
       files: Array.isArray(e.files) ? (e.files as string[]) : undefined,
       retirement,
       superseded_by: supersededBy,
+      ...(rebuilds !== undefined ? { rebuilds } : {}),
       ...(typeof e.moved_from === "string" ? { moved_from: e.moved_from } : {}),
       // W1-T2920: capture provenance once so taskRecordPath needs no reread (see Task.sourcePath).
       sourcePath: sourceLabel,
@@ -1540,6 +1592,15 @@ function codeCatalogIds(root: string): ReadonlySet<string> {
   return ids;
 }
 
+/** The code checkout's repository. W1-T17898: the image's /app is a copy with no `.git`, so there the package names it, under
+ *  the satellite's owner. A checkout whose `.git` exists but names no origin still throws. */
+function codeRepository(owner: string): { owner: string; repo: string } {
+  if (existsSync(join(codeRoot, ".git"))) return resolveOwnerRepoAt(codeRoot);
+  const { name } = JSON.parse(readFileSync(join(codeRoot, "package.json"), "utf8")) as { name?: unknown };
+  if (typeof name !== "string" || name === "") throw new Error(`${codeRoot} has no .git and its package.json has no name`);
+  return { owner, repo: name };
+}
+
 /**
  * W1-T16243 — true only for a core record (its repo names the code checkout's repository) read from a checkout of a
  * DIFFERENT repository (a satellite such as the ops catalog) whose depends_on id only the code checkout's plan holds.
@@ -1550,8 +1611,8 @@ function codeCatalogHolds(planRoot: string, task: Task, dep: string): boolean {
   let own: { owner: string; repo: string };
   let code: { owner: string; repo: string };
   try {
-    code = resolveOwnerRepoAt(codeRoot);
     own = resolveOwnerRepoAt(planRoot);
+    code = codeRepository(own.owner);
   } catch (error) {
     // deliberate: no resolvable origin (a temp fixture) is no satellite; the unknown-dependency PlanError stands.
     void error;

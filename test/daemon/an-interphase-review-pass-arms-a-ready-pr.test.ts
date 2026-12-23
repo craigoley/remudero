@@ -220,9 +220,12 @@ test("interphase pass holds compare and refresh-selected heads without update-br
   const overlapping = readyPr(1151032);
   const waiting = readyPr(1151033);
   const clean = readyPr(1151034);
-  const f = fixture([unreadable, overlapping, waiting, clean], {
+  const ownOnly = readyPr(1151035); // W1-T18065: main changed only this PR's own file, so the merge step judges it
+  const BESIDE = [{ filename: FILE }, { filename: ".github/workflows/ci.yml" }];
+  const f = fixture([unreadable, overlapping, waiting, clean, ownOnly], {
     compare: (n) => n === unreadable.prNumber ? new Error("compare: HTTP 502")
-      : n === overlapping.prNumber ? { ahead_by: 2, files: [{ filename: FILE }] }
+      : n === overlapping.prNumber ? { ahead_by: 2, files: BESIDE }
+        : n === ownOnly.prNumber ? { ahead_by: 2, files: [{ filename: FILE }] }
         : { ahead_by: 0, files: [] },
     seed: [{ run_id: "R", task_id: "SWEEP", step: "sweep.base_red.refresh_admission",
       waiting: [{ pr_number: waiting.prNumber, head_sha: waiting.headSha }] }],
@@ -231,7 +234,7 @@ test("interphase pass holds compare and refresh-selected heads without update-br
     await f.hook(INTERPHASE);
     assert.deepEqual(f.updates, [], "no update-branch call");
     assert.equal(f.rows.filter((r) => String(r.step).startsWith("sweep.update_branch")).length, 0);
-    assert.deepEqual(f.armed.map((a) => a.pr), [clean.prNumber], "only the unheld ready head arms");
+    assert.deepEqual(f.armed.map((a) => a.pr), [clean.prNumber, ownOnly.prNumber], "only the unheld ready heads reach the merge step");
     assert.equal(f.disposed(unreadable.prNumber)?.stand_down_reason,
       "ready PR distance is unreadable — held until its compare succeeds");
     for (const pr of [overlapping, waiting]) {
@@ -242,7 +245,7 @@ test("interphase pass holds compare and refresh-selected heads without update-br
   } finally { f.cleanup(); }
 
   // Control: the ordinary pass refreshes the overlapping head the interphase pass held.
-  const ordinary = fixture([overlapping], { compare: () => ({ ahead_by: 2, files: [{ filename: FILE }] }) });
+  const ordinary = fixture([overlapping], { compare: () => ({ ahead_by: 2, files: BESIDE }) });
   try {
     await ordinary.hook();
     assert.deepEqual(ordinary.updates, [overlapping.prNumber]);

@@ -43,6 +43,9 @@ import {
   readCoverageShardLogsAsync, readSelectorShadowChangedPaths, readSelectorShadowRunsAsync, runSelectorShadowGardener,
   selectorShadowFlakeLedger,
 } from "./selector-shadow-gardener.js";
+import { escalateAsync, ghIssueGatewayAsync, type AsyncIssueGateway } from "./escalate.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
+import { runRefreshShortRunMisses } from "./refresh-short-run-misses.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { awaitMemoryAdmission, endDeferralStreak, type AdmissionPorts } from "./host-memory-admission.js";
 import { readHostLoad, TEST_RUN_HEADROOM_CORES, type HostLoad } from "./test-slot.js";
@@ -93,6 +96,8 @@ export const REGISTERED_GARDEN_NAMES = [
   "stuck-state",
   "efficiency",
   "papercuts",
+  // A Claude release the watch cleared is tried, adopted, rolled back and pruned from committed evidence.
+  "model-adoption",
 ] as const;
 
 export type RegisteredGardenName = (typeof REGISTERED_GARDEN_NAMES)[number];
@@ -735,8 +740,10 @@ function priorGardenRuntime(stateDir: string): Map<string, { completedMs?: numbe
  */
 export const GARDEN_CHILD_HEAP_LIMIT_MB = 2048;
 
-/** A garden child's CPU niceness: a heavy pass yields the CPU to the daemon instead of competing on equal terms. */
-export const GARDEN_CHILD_NICENESS = 10;
+/** A garden child's CPU niceness: the lowest there is, so a housekeeping pass yields to the daemon and to the proofs a green
+ *  pull request waits for. Those start 10 below whatever started them. MEASURED 2026-12-23 on a full host: gardens at 10 took
+ *  about 0.6 of the 1.1 cores left for low-priority work while proofs stood in line. Not a cap: an idle core is still theirs. */
+export const GARDEN_CHILD_NICENESS = 19;
 
 /** Noted once per refusal kind ("nice" | "ionice") when the host will not lower a garden child's priority. */
 export const GARDEN_PRIORITY_DEGRADED_STEP = "garden.priority_degraded";
@@ -1060,7 +1067,7 @@ export async function retryTransientGhRead<T>(read: () => Promise<T>, delayMs = 
  *  all read through `io` (absent: the gh transport). */
 export function selectorShadowGardenPass(
   d: GardenerDeps, owner: string, repo: string, mintTaskId: (filingBranch: string) => string,
-  io: SelectorShadowGhReads & { retryDelayMs?: number } = {},
+  io: SelectorShadowGhReads & { retryDelayMs?: number; readZip?: (args: string[]) => Buffer; issues?: AsyncIssueGateway } = {},
 ): (() => Promise<void>) & { due: () => boolean | Promise<boolean> } {
   const pass = async (): Promise<void> => {
     // New evidence is a newly complete CI run stored, or a replay slice of history read; nothing else in
@@ -1107,6 +1114,15 @@ export function selectorShadowGardenPass(
       });
     } catch (e) {
       d.log("flake_incident.gardener_failed", { error: String((e as Error)?.message ?? e) });
+    }
+    // W1-T17961: the same reads of main's failures price the short run, whose skipped tests nothing else watches.
+    // W1-T18396: when they break main too often it switches every run back to the whole suite and says so once.
+    try {
+      await runRefreshShortRunMisses({ owner, repo, stateDir: d.stateDir, log: d.log, mainFailures, readJson: io.readJson, readZip: io.readZip, clock: d.clock,
+        escalate: (notice) => escalateAsync(notice, { issues: io.issues ?? ghIssueGatewayAsync(owner, repo),
+          ledgerPath: join(d.stateDir, LEDGER_FILENAME), runId: notice.taskId }) });
+    } catch (e) {
+      d.log("refresh_short_run.gardener_failed", { error: String((e as Error)?.message ?? e) });
     }
     try {
       recordGardenPacing(d.stateDir, "selector-shadow", found, { clock: d.clock });

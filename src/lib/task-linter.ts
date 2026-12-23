@@ -111,6 +111,7 @@ export type LintCheck =
   | "invariant-unguarded"
   | "guards-only"
   | "needs-input"
+  | "after-check-missing"
   | "production-caller"
   | "verb-registry-files";
 export type LintSeverity = "block" | "warn";
@@ -370,9 +371,24 @@ export function proofTargetPaths(task: Task): string[] {
   return out;
 }
 
-/** Criteria text with each declared or proof-target path blanked (plain or escaped): the files: tally counts that file. */
+/** A machine filing's text with its own `origin:` cause key masked out. A filer quotes the key it measured
+ *  (W1-T9042, 2026-10-13: W1-T5984's `own-red:required checks red`), which names an observed symptom, not
+ *  what the record will do. Only a machine record is masked; an operator record is read as written. */
+export function withoutOwnCauseKey(text: string, task: { origin?: string; author_class?: string }): string {
+  const origin = task.origin?.trim() ?? "";
+  if (task.author_class !== "machine" || origin === "") return text;
+  const colon = origin.indexOf(":");
+  const keys = [origin, colon < 0 ? "" : origin.slice(colon + 1).trim()].filter((k) => k !== "");
+  return keys.reduce((t, k) => t.replace(new RegExp(k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "<cause key>"), text);
+}
+
+/** Criteria text with each declared or proof-target path blanked (plain or escaped): the files: tally counts that file.
+ *  A machine record's own cause key is masked first: a red named `no-daemon-loop-path` is a quoted symptom, not a
+ *  daemon concern. The key is quoted without its origin's `#r<n>` rung, and a proof title writes its " in " as " within ". */
 export function sizedCriteriaText(task: Task): string {
-  let text = (task.acceptance ?? []).map((c) => `${c.claim ?? ""} ${c.proof ?? ""}`).join("\n");
+  const criteria = (task.acceptance ?? []).map((c) => `${c.claim ?? ""} ${c.proof ?? ""}`).join("\n");
+  const plainIn = (value: string): string => value.replace(/ within /g, " in ");
+  let text = withoutOwnCauseKey(plainIn(criteria), { ...task, origin: task.origin && plainIn(task.origin).replace(/#r\d+$/, "") });
   const paths = [...new Set([...(task.files ?? []), ...proofTargetPaths(task)])].filter((p) => p.includes("/"));
   for (const path of paths.sort((a, b) => b.length - a.length)) {
     const source = [...path].map((ch) => (/[A-Za-z0-9_-]/.test(ch) ? ch : `\\\\?${ch.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}`)).join("");
@@ -2393,6 +2409,21 @@ export interface BlockedDispositionContext {
  *  `ctx.baseTask` that was also blocked warns, and anything else blocks. A VALUE OUTSIDE {@link
  *  RETIREMENT_REASONS} IS TREATED AS ABSENT — "present" means present AND legal, so a bogus string
  *  cannot slip past, and nothing here writes or infers one. Why: W1-T2487, W1-T2474. */
+/** Endings that make a dotted word a file or a site. */
+const FILE_OR_SITE_WORD = /\.(?:[cm]?[jt]sx?|json|ndjson|ya?ml|md|sh|py|css|html|txt|com|org|io)$/;
+
+/** W1-T18047: a title that names a ledger step says which failure the task should reduce, so the record can say it too.
+ *  A step is read by its shape, `area.what_happened`: the step registry is not loaded here, because every process that
+ *  lints a task would then load it, and the daemon must not (SERVE_OWN_CODE_DAEMON_INERT_PATHS). */
+function afterCheckMissingViolations(task: Task): LintViolation[] {
+  if (task.after_check !== undefined || task.retirement !== undefined) return [];
+  // The author gate lints a record built from its own fields only, which may hold no title.
+  const words = (task.title ?? "").match(/(?<![\w./-])[a-z][a-z0-9_:-]*(?:\.[a-z0-9_:-]*[a-z0-9_])*\.[a-z0-9_:-]+[a-z0-9_](?![\w/(-])/g) ?? [];
+  const step = words.find((word) => !FILE_OR_SITE_WORD.test(word));
+  return step === undefined ? [] : [{ check: "after-check-missing", severity: "warn",
+    message: `task ${task.id}'s title names ${step}; if that is a ledger step this work should make rarer, add after_check: {step: ${step}}` }];
+}
+
 /** W1-T12715: a needs_input block holds a queued task until its question is answered, so it must ask something. */
 function needsInputViolations(task: Task): LintViolation[] {
   if (task.needs_input === undefined) return [];
@@ -3657,6 +3688,10 @@ export function learningDuplicateViolation(
 
 // ── Aggregator ────────────────────────────────────────────────────────────────
 
+/** W1-T17982: a React component is reached by rendering it, `<WorldDrive`. A type argument (`useRef<Car`) is not a render,
+ *  so nothing word-like may stand before the bracket. */
+const JSX_OPENING = /(?:^|[^\w$])<([A-Z][\w$]*)/;
+
 /** CALL-SITE — the code is REACHED, not merely that it exists. NO EXISTING GATE CATCHES IT:
  *  `lint-plan` never opens src/, `tsc` is satisfied because a TEST is an importer,
  *  `coverage-ratchet` because a unit test covers 100% of it, and the reviewer runs those same tests.
@@ -3688,8 +3723,8 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
     const m = /^grep:\s*(.+?)\s+in\s+(\S+)\s*$/i.exec(String(c.proof).trim());
     if (!m) return undefined;
     const [, pattern, path] = m;
-    // A CALL, not a mention: the pattern must demand an invocation…
-    if (!pattern.includes("(")) return undefined;
+    // A CALL, not a mention: the pattern must demand an invocation, or in a .tsx file a rendered component…
+    if (!pattern.includes("(") && !(path.endsWith(".tsx") && JSX_OPENING.test(pattern))) return undefined;
     // …in a src/ file, not a test. Tests prove behavior; they do not prove production reachability.
     if (!path.startsWith("src/") || (!path.endsWith(".ts") && !path.endsWith(".tsx")) || path.includes("*")) return undefined;
     return { pattern, path };
@@ -3699,7 +3734,8 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
   const heldProofs = proofs.filter((p) => opts.moduleExists!(p.path));
   const createdCovered = created.length === 0 || heldProofs.some((p) => !created.includes(p.path));
   const missingExports = addedExports.filter(
-    (e) => !heldProofs.some((p) => p.path !== e.path && p.pattern.includes(`${e.symbol}(`)),
+    (e) => !heldProofs.some((p) => p.path !== e.path &&
+      (p.pattern.includes(`${e.symbol}(`) || (p.path.endsWith(".tsx") && JSX_OPENING.exec(p.pattern)?.[1] === e.symbol))),
   );
 
   if (createdCovered && missingExports.length === 0) return [];
@@ -3718,7 +3754,7 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
       message:
         `task ${task.id} adds ${subjects.join(", ")} but no acceptance criterion proves a CALL SITE ` +
         `for it. Add one of the form: grep: <symbol>( in <the file that calls it> — the open paren is ` +
-        `required (a bare symbol name passes on a comment), and the path must be a different src/ ` +
+        `required (a bare symbol name passes on a comment), or grep: <Component in <the .tsx file that renders it>, and the path must be a different src/ ` +
         `file that EXISTS in the tree today; never invent a caller file or add one to files:. A task ` +
         `that adds no src module (a recon or docs task) removes the src path from files: and drops ` +
         `the claim.${testNote} WHAT "UNREACHED" MEANS HERE, because the word names three different sets and a ` +
@@ -4225,15 +4261,16 @@ export function declaresDesignInvariant(task: Pick<Task, "design">): boolean {
 }
 
 /** W1-T12832 — was this task's contract text authored in the diff? True for a task absent at the base, a design
- *  that differs by a byte, or acceptance that differs in length or in any claim or proof. Bookkeeping (priority,
- *  verify, risk_ruling, status, attempts, note, depends_on) is not contract text, so a machine lane's edit to a
- *  task filed before W1-T11746 is not asked for a declaration its edit never touched. */
+ *  that differs by a byte, or acceptance that differs in length or in any claim. Bookkeeping (priority, verify,
+ *  risk_ruling, status, attempts, note, depends_on) is not contract text, and neither is a proof: re-pointing one
+ *  promises nothing new, and the proof checks judge it. So an edit to a task filed before W1-T11746 is not asked for
+ *  a declaration it never touched. A task that already declares is always checked ({@link declaresDesignInvariant}). */
 export function designContractChanged(base: Task | undefined, task: Task): boolean {
   if (base === undefined) return true;
   if ((base.design ?? "") !== (task.design ?? "")) return true;
   const before = base.acceptance ?? [];
   const after = task.acceptance ?? [];
-  return before.length !== after.length || before.some((c, i) => c.claim !== after[i]!.claim || c.proof !== after[i]!.proof);
+  return before.length !== after.length || before.some((c, i) => c.claim !== after[i]!.claim);
 }
 
 /** W1-T16030: a done record with no retirement warns unless the injected merged credit says its id merged.
@@ -4282,6 +4319,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...blockedDispositionViolations(task, opts));
   violations.push(...statusDoneWithoutRetirementViolations(task, opts));
   violations.push(...needsInputViolations(task));
+  violations.push(...afterCheckMissingViolations(task));
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));
   violations.push(...guardsOnlyViolations(task));
