@@ -280,3 +280,18 @@ test("W1-T15465 criterion 3: invariant:mirror-changes-nothing — no status, com
     assert.deepEqual(without(thrown.steps).filter((s) => !s.startsWith("daemon.cycle")), without(off.steps).filter((s) => !s.startsWith("daemon.cycle")));
   });
 });
+
+test("W1-T18044: a review that failed outside its criteria records what failed it, and a pass records no failure", () => {
+  const met = { criteria: [{ claim: "the flake is fixed", met: true, proof_exec: "executed_pass", reason: "" }] };
+  const reason = "remudero-review: FAIL — weakened-test-bound test/a.test.ts:38 timeout 120000 -> 300000 with no measured reason";
+  const failed = { ...posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" }), decision_verdict: met,
+    failure_class: "weakened_test_bound", failure_reason: reason };
+  const record = renderHeadRecord(mirroredReviewsOf([failed]));
+  assert.ok(record.includes(`- Verdict: failure\n- Failed on: weakened_test_bound\n\n\`\`\`text\n${reason}\n\`\`\`\n`), record);
+  assert.equal(record.includes("- Met: false"), false, "no criterion is unmet, so only the new lines say why");
+
+  const unnamed = renderHeadRecord(mirroredReviewsOf([{ ...failed, failure_class: undefined }]));
+  assert.ok(unnamed.includes("- Failed on: unrecorded"), "a reason with no class is still shown");
+  const passed = renderHeadRecord(mirroredReviewsOf([posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a2", state: "success" })]));
+  assert.equal(passed.includes("Failed on"), false);
+});

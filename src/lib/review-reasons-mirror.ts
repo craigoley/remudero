@@ -5,8 +5,8 @@
  * Public remudero-review evidence carries no reasons ("detailed evidence retained on host"), so every build thread
  * had to wait on a host session to read `review.posted` rows by hand. This mirror renders each new `review.posted`
  * row into `review-reasons/pr-<n>/<head>.md` holding ONLY the pull request, head, round, reviewer code sha, provider
- * and model, verdict state and, per criterion, its claim, met, proof_exec and the reviewer's verbatim reason, and
- * commits every pending file in one commit to that one branch.
+ * and model, verdict state, what failed the review as a whole and, per criterion, its claim, met, proof_exec and the
+ * reviewer's verbatim reason, and commits every pending file in one commit to that one branch.
  *
  * INVARIANT mirror-changes-nothing: the mirror never posts a status, comment or pull request, never writes any ref but
  * `refs/heads/review-reasons`, refuses a destination GitHub does not report private (checked before every push), and
@@ -56,6 +56,9 @@ export interface MirroredReview {
   provider: string | null;
   model: string | null;
   state: string;
+  /** W1-T18044: what failed the review as a whole. A finding outside the criteria (a weakened test limit, a task id
+   *  collision) leaves every criterion met, so without this the record names no reason. Absent on a pass. */
+  failure?: { kind: string; reason: string };
   criteria: MirroredCriterion[];
 }
 
@@ -106,6 +109,8 @@ export function mirroredReviewsOf(rows: readonly Row[]): MirroredReview[] {
       provider: typeof provenance.provider === "string" ? provenance.provider : null,
       model: typeof provenance.requestedModel === "string" ? provenance.requestedModel : null,
       state: typeof row.state === "string" ? row.state : "unknown",
+      ...(typeof row.failure_reason === "string" ? { failure: { kind: typeof row.failure_class === "string" ? row.failure_class : "unrecorded",
+        reason: row.failure_reason } } : {}),
       criteria: criteriaOf(row.decision_verdict),
     });
   }
@@ -133,6 +138,7 @@ export function renderHeadRecord(reviews: readonly MirroredReview[]): string {
   for (const r of [...reviews].sort((a, b) => a.round - b.round)) {
     lines.push("", `## Round ${r.round}`, "", `- Reviewer code: ${r.reviewerCodeSha ?? "unrecorded"}`,
       `- Reviewer: ${r.provider ?? "unrecorded"} ${r.model ?? "unrecorded"}`, `- Verdict: ${r.state}`);
+    if (r.failure !== undefined) lines.push(`- Failed on: ${r.failure.kind}`, "", fenced(r.failure.reason));
     r.criteria.forEach((c, i) => {
       lines.push("", `### Criterion ${i + 1}`, "", `- Claim: ${c.claim}`, `- Met: ${c.met}`, `- Proof exec: ${c.proof_exec || "unrecorded"}`,
         "- Reason:", "", fenced(c.reason));
