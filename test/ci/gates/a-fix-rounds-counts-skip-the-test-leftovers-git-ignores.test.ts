@@ -15,8 +15,9 @@ import { FIXTURE_COPY_SIGNATURES, isIgnoredTestDir, listFixtureCopyFiles } from 
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
+const SUBCOMMAND = "init";
 /** A suite that builds its repository by hand, which the fixture-copy census counts. */
-const HAND_BUILT = 'import { execFileSync } from "node:child_process";\nexecFileSync("git", ["init", "-q"]);\n';
+const HAND_BUILT = `import { execFileSync } from "node:child_process";\nexecFileSync("git", [${JSON.stringify(SUBCOMMAND)}, "-q"]);\n`;
 
 /** A clean round: its tree, and the snapshot the harness would hand the check, are the merge base. */
 function round(t: TestContext) {
