@@ -122,10 +122,10 @@
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.354",
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "@swc/core": "^1.16.30",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@swc/core": "^1.16.32",
     "acorn": "8.19.2",
-    "playwright": "^1.66.0",
+    "playwright": "^1.66.1",
     "tsx": "4.23.15",
     "typescript": "^7.0.2",
     "yaml": "^2.9.1",
@@ -137,10 +137,10 @@
     "@commitlint/config-conventional": "^21.2.0",
     "@stryker-mutator/core": "^9.6.1",
     "@types/node": "^24.19.1",
-    "commit-and-tag-version": "^13.6.0",
+    "commit-and-tag-version": "^13.6.1",
     "dependency-cruiser": "18.9.1",
     "fast-check": "^4.11.0",
-    "jscpd": "^5.4.3"
+    "jscpd": "^5.4.4"
   },
   "_dependencyRationale": {
     "@swc/core": "The gate gardener uses SWC to resolve TypeScript clock bindings. Dependency Cruiser also uses it to parse TypeScript 7 source.",
