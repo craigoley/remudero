@@ -8,7 +8,7 @@ import { ciDependencyClosure, produceCiDependencyEvidence, readCiDependencyEvide
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { parseTasksFromYaml } from "#src/lib/plan.js";
+import { loadPlanAtRef, parseTasksFromYaml } from "#src/lib/plan.js";
 import { recordFilingRiskRuling } from "#src/lib/risk-judge.js";
 import { taskRulingPin } from "#src/lib/task-linter.js";
 import { lintPlanCommand } from "#src/run-task.js";
@@ -184,6 +184,9 @@ test("W1-T18432: a pull request that changes no plan record looks up nothing, an
   const filed = f.context.head;
   f.put("src/lib/subject.ts", "export const answer = 2;\n");
   const codeOnly = commit("fix: change code and no plan record");
+  const [recordBefore, recordAfter] = [filed, codeOnly].map(ref => loadPlanAtRef(f.repo.dir, "plan/tasks.yaml", ref).byId.get("ZZ-T2")!);
+  assert.notEqual(recordAfter!.sourcePath, recordBefore!.sourcePath, "positive control: the parse label alone differs between the two refs");
+  assert.deepEqual({ ...recordAfter, sourcePath: undefined }, { ...recordBefore, sourcePath: undefined });
   assert.deepEqual(ciDependencyClosure(f.repo.dir, codeOnly, filed).taskIds, []);
   const context = { ...f.context, head: codeOnly, base: filed, producerSha: filed };
   const produced = await produceCiDependencyEvidence(context, { request: () => assert.fail("a code-only pull request asks GitHub nothing") });
