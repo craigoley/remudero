@@ -6,9 +6,10 @@ import { test, type TestContext } from "node:test";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 type Reading = { outcome: string; reason?: string };
-const preflight = "#scripts/preflight-author.mjs", holdModule = "#scripts/lib/author-task-hold.mjs";
-const author = (await import(preflight)) as { main: (argv: string[], deps: Record<string, unknown>) => number };
-const hold = (await import(holdModule)) as {
+// @ts-ignore the executable .mjs module has no declaration file.
+const author = (await import("#scripts/preflight-author.mjs")) as { main: (argv: string[], deps: Record<string, unknown>) => number };
+// @ts-ignore the executable .mjs module has no declaration file.
+const hold = (await import("#scripts/lib/author-task-hold.mjs")) as {
   readTaskHoldInChild: (taskId: string, headRef: string | undefined, deps?: Record<string, unknown>) => Reading;
   authorTaskHoldLine: (taskId: string, reading: Reading) => string | undefined;
 };
