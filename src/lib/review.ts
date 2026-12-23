@@ -16667,6 +16667,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     const settledRuns = new Set<unknown>();
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i]!;
+      // W1-T18106: a capped hold ends its run's review too. Its row names no PR, so the run id binds it to the claim below.
+      if (line.step === "review.capped_pass_held" && line.head_sha === opts.sha && line.task_id === opts.taskId) settledRuns.add(line.run_id);
       if (line.pr_url !== opts.prUrl || line.head_sha !== opts.sha) continue;
       // The other settling rows (review.stood_down, review.post_refused, ...) are written without a digest or task id;
       // where a row carries one, it must name this input.
