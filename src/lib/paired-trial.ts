@@ -479,12 +479,17 @@ export const SEALED_ATTEMPT_CONTRACT_LINES: readonly string[] = [
   "- End with a REPORT. Write no PR_URL line.",
 ];
 
+/** The most a probe's git call may print. GitHub keeps refs for every pull request ever opened, so core's `ls-remote`
+ *  passed Node's default of 1 MiB, and every sealed attempt then failed after its worker was paid for. No ref is
+ *  filtered out: a deleted branch's commit can live on under `refs/pull/` alone. This holds over 3 million refs. */
+const PROBE_MAX_BUFFER = 1 << 28;
+
 /** `git` in `dir` through the leaf (W1-T6136: `dir` is the attempt tree a worker just ran in): trimmed
  *  stdout, or null when git ran and exited non-zero. Anything else — the leaf's refusal above all —
  *  THROWS: read as null it would be "detached, nothing visited", the reading that certifies a seal. */
 function gitProbe(dir: string, args: readonly string[]): string | null {
   try {
-    return hostWorktreeGit(dir, args).trim();
+    return hostWorktreeGit(dir, args, { maxBuffer: PROBE_MAX_BUFFER }).trim();
   } catch (error) {
     if (typeof (error as { status?: unknown }).status === "number") return null;
     throw error;
@@ -500,7 +505,7 @@ function gitOut(dir: string, args: readonly string[]): string {
 /** {@link gitProbe} off the event loop, which reports an exit status as `code`. */
 async function gitProbeAsync(dir: string, args: readonly string[]): Promise<string | null> {
   try {
-    return (await hostWorktreeGitAsync(dir, args)).trim();
+    return (await hostWorktreeGitAsync(dir, args, { maxBuffer: PROBE_MAX_BUFFER })).trim();
   } catch (error) {
     if (typeof (error as { code?: unknown }).code === "number") return null;
     throw error;

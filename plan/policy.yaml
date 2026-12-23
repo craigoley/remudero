@@ -959,6 +959,19 @@ sweep:
     origin: "net-new"
     min: 0.1
     max: 10
+  # Products' share of builds (src/lib/product-build-share.ts), operator ruling 2026-12-22: while core has fewer than 20
+  # open PRs, one build in three goes to the products. Core leaves its next build's place only while a product build waits
+  # for room and products have had less than this share of the last day's builds. At belowOpenPrs or more nothing changes.
+  productBuildSharePercent:
+    value: 33.3
+    origin: "net-new"
+    min: 0
+    max: 100
+  productBuildShareBelowOpenPrs:
+    value: 20
+    origin: "net-new"
+    min: 0
+    max: 1000
   # W1-T7094 — the host-wide memory budget (src/lib/host-memory-shadow.ts). Every row is a PROPOSAL
   # to calibrate from `memory_budget.shadow` rows, not a ruling. mode accepts off, shadow or enforce.
   # "shadow" (shipped) records a verdict per start and delays nothing. "enforce"

@@ -1475,9 +1475,9 @@ export interface SpawnWorkerArgs {
    * catches a sink failure and does not start attributing terminal rows to an event it could not
    * write; routing and billing behavior stay unchanged when telemetry is unavailable. */
   onSelectionAssignment?: (assignment: WorkerSelectionAssignment) => void;
-  /** Called with the chosen shell-backed provider before its home, credential or process exists. A throw refuses the
-   * start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
-  assertProviderProven?: (provider: "claude" | "codex") => void;
+  /** Called with the chosen shell-backed provider, and the model Codex would run, before its home, credential or process
+   * exists. A throw refuses the start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
+  assertProviderProven?: (provider: "claude" | "codex", model?: string) => void;
   draftRouting?: {
     lane: string;
     proposalId: string;
@@ -3430,7 +3430,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }),
     );
     if (selection.provider === "codex") {
-      args.assertProviderProven?.("codex");
+      args.assertProviderProven?.("codex", selection.capacity.model);
       const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
         args.providerRouting?.spawnCodex ?? spawnCodexWorker;
       const execution = executionFor("codex");
@@ -3526,7 +3526,13 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     routedClaudePreferenceBypass = preferenceBypass;
   }
   if (args.mountProvider === "codex") {
-    args.assertProviderProven?.("codex");
+    // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
+    // choosing Codex; capacity remains an auction-only concept.
+    const named = args.model !== undefined && modelAllowed(args.model, config) &&
+      Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
+      ? { model: args.model, effort: args.effort }
+      : undefined;
+    args.assertProviderProven?.("codex", named?.model ?? config.workerProviders?.codexModel);
     const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
       args.providerRouting?.spawnCodex ?? spawnCodexWorker;
     const execution = executionFor("codex");
@@ -3536,12 +3542,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     if (args.providerRouting?.spawnCodex === undefined) {
       assertLiveSpawnAllowed(`spawnCodexWorker for task ${args.taskId ?? "<no taskId>"}`);
     }
-    // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
-    // choosing Codex; capacity remains an auction-only concept.
-    const named = args.model !== undefined && modelAllowed(args.model, config) &&
-      Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
-      ? { model: args.model, effort: args.effort }
-      : undefined;
     const selectionAssignmentId = emitWorkerSelectionAssignment(args, {
       provider: "codex",
       // W1-T4615: for any other label (often a Claude alias) codexExecArgs runs the configured Codex

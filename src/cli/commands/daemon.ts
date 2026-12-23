@@ -18,7 +18,7 @@ import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { parseInstanceRegistry } from "../../lib/instance-registry.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -37,17 +37,18 @@ import {
   OPENWEIGHT_PRICES,
 } from "../../lib/worker-provider.js";
 import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRoutingStatus, type ProviderReadabilityDue, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
-import { readOpsPrJobLog } from "../../lib/ops-pr-watch.js";
+import { readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
-import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, isOpsPullRequestWatchRow, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
+import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
 import { gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
-import { APPROVAL_JOBS_DIR, approvalJobsWaiting, inboxThreadStorePath, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
+import { APPROVAL_JOBS_DIR, approvalFiles, approvalJobsWaiting, approvalStillApplies, publishApprovalJob, queuedJobPath, readApprovalJob, removeApprovalFile, runningJobPath, settleApproval, type ApprovalJob } from "../../lib/approval-jobs.js";
+import { inboxThreadStorePath, type RatifyCliHandle } from "../../lib/panel-graph.js";
 import { createThreadEventSync, registryThreadItems, type InboxResponderDeps } from "../../lib/inbox-responder.js";
 import type { InboxCausalScope } from "../../lib/inbox-thread.js";
 import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/inbox-recommendation.js";
@@ -61,7 +62,7 @@ import { loadManagedRepos } from "../../lib/managed-repos.js";
 import type { RunResult } from "../../lib/run-result.js";
 import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
 import { sweepStrandedReviewWorktreesAsync } from "../../lib/review-worktree-reclaim.js";
-import { reapRetiredReviewerTreesAsync } from "../../lib/reviewer-tree-reaper.js";
+import { startReviewerTreeReap } from "../../lib/reviewer-tree-reaper.js";
 import { sweepReclaimableArtifacts } from "../../lib/disk-artifact-reclaim.js";
 import { readGhRateLimitBuckets } from "../../lib/daemon-health.js";
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, sweepOrphanWorkers, workerInstallationScope } from "../../lib/worker-containment.js";
@@ -112,6 +113,7 @@ import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
 import { takeRequestedHeapSnapshot } from "../../lib/daemon-heap-snapshot.js";
 import { childWorkCount, createEscalationTriageHistoryReader, expeditePastWipHistoryReader, inFlightReviewCount, terminalUnionScans, type EscalationTriageHistoryReader } from "../../lib/sweep.js";
 import { createDaemonFootprint, daemonFootprintPath, installDaemonFootprint } from "../../lib/daemon-footprint.js";
+import { createBuildShareBook } from "../../lib/product-build-share.js";
 import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.js";
 import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackReclaimer, installDaemonSlackReclaimer, readDaemonMemoryPolicy } from "../../lib/daemon-memory-policy.js";
 import { workerThreads } from "../../lib/worker-heaps.js";
@@ -147,6 +149,7 @@ import { resolveRepoLayout } from "../../lib/repo-layout.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { createOpsCatalogShadowSource, defaultOpsCatalogApi, servedAsLastGood, type OpsCatalogApi, type OpsCatalogShadowInput } from "../../lib/ops-catalog-source.js";
 import { liveInflightRuns, readCheckoutDepth } from "../../lib/report-commands.js";
+import { createSharedRunFailureWatch } from "../../lib/shared-run-failure.js";
 import { adoptRunChildren, createAdmittedPlanSlot, decideReviewPath, runChildAdoptableAt, runChildModeIsOn, startRunChildProbe, tapPlanSnapshot, type AdoptedRunChild } from "../../lib/run-child.js";
 import { loadObservedOverlapMode, loadRunChildMode, type RunChildMode } from "../../lib/policy.js";
 import { observedScopeFromOpenPrs } from "../../lib/observed-overlap.js";
@@ -254,19 +257,18 @@ export function recordIdleBoundary(stateDir: string, readSinceMs: number, wakeAt
  *  child may already have opened the plan PR. */
 export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idle" | "held" | "started"; proposalId?: string; settled?: Promise<void> } {
   const dir = join(runner.stateDir, APPROVAL_JOBS_DIR);
-  let names: string[];
-  try { names = readdirSync(dir); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
-    throw error;
-  }
+  const clock = runner.clock ?? systemClock;
   const queued: ApprovalJob[] = [];
-  for (const name of names) {
-    if (!/^[a-f0-9]{64}(?:\.running)?\.json$/.test(name)) continue;
+  for (const name of approvalFiles(runner.stateDir)) {
+    if (name.endsWith(".returned.json")) continue;
     const job = readApprovalJob(join(dir, name));
     if (!job) continue;
-    if (!name.endsWith(".running.json")) { queued.push(job); continue; }
+    if (!name.endsWith(".running.json")) {
+      if (job.notBefore === undefined || Date.parse(job.notBefore) <= clock.now()) queued.push(job);
+      continue;
+    }
     if (job.runner === runner.runner) continue;
-    try { unlinkSync(join(dir, name)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    removeApprovalFile(join(dir, name));
     runner.log("ratify.approval_abandoned", { task_id: job.proposalId, runner: job.runner ?? null });
   }
   const next = queued.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt))[0];
@@ -283,16 +285,27 @@ export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idl
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
     throw error;
   }
-  const clock = runner.clock ?? systemClock;
-  publishApprovalJob(claim, { ...next, runner: runner.runner, startedAt: clock.iso() }, false);
+  const job: ApprovalJob = { ...next, runner: runner.runner, startedAt: clock.iso() };
+  publishApprovalJob(claim, job, false);
   runner.log("ratify.approval_admitted", { task_id: next.proposalId, queued_at: next.queuedAt });
   const settled = (async () => {
-    try { await runner.approve(next.proposalId); } catch (error) {
+    let applied = true;
+    try {
+      // W1-T18005: an approval holds only for what the operator approved, so that is read again before every run.
+      const applies = approvalStillApplies(runner, job);
+      applied = typeof applies === "boolean" ? applies : await applies;
+      if (applied) await runner.approve(next.proposalId);
+    } catch (error) {
       // The owned gateway's approve never rejects; were one to, its fate is the hand-off failure the fleet lane reads.
       runner.log("ratify.handoff_failed", { task_id: next.proposalId, verb: "approve", reason: String((error as Error)?.message ?? error) });
-    } finally {
+    }
+    try {
+      // Before the claim goes: an unfiled approval is queued again first, so it is never absent from the store.
+      if (applied) await settleApproval(runner, job);
       // A successor may have cleared this claim and started a newer approval of the same proposal: leave that one.
-      try { if (readApprovalJob(claim)?.runner === runner.runner) unlinkSync(claim); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) }); }
+      if (readApprovalJob(claim)?.runner === runner.runner) removeApprovalFile(claim);
+    } catch (error) {
+      runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) });
     }
   })();
   return { state: "started", proposalId: next.proposalId, settled };
@@ -2569,8 +2582,11 @@ export async function daemonCommand(
     stateRoot: join(config.root, "state"), instance: defaultInstance(config.root).name, log: childLog,
     settledRunIds: childBoot.settledRunIds,
   }) : [];
+  // W1-T18045: the same error on several tasks raises one notice, whichever way each run was started.
+  const runFailureWatch = createSharedRunFailureWatch({ owner: target.owner, repo: target.repo, ledgerPath, runId });
   for (const child of adoptedChildren) {
     adoptedRunIds.add(child.runId);
+    if (child.work === undefined) void runFailureWatch.watch(child.taskId, () => child.settled);
     void child.settled.then(() => adoptedRunIds.delete(child.runId), () => adoptedRunIds.delete(child.runId));
   }
   bootPhases.mark("run_child_adoption");
@@ -3094,9 +3110,7 @@ export async function daemonCommand(
           // Read this decision's rows from the live ledger and rotations. If an archive cannot
           // be read, refuse the watch pass instead of forgetting a prior escalation.
           ledgerLines: async () => {
-            const read = await readLedgerUnionRawLinesAsync(dirname(ledgerPathFor(config)), {
-              keep: isOpsPullRequestWatchRow, refuseIncomplete: true,
-            });
+            const read = await readOpsPullRequestWatchLines(dirname(ledgerPathFor(config)));
             if (!read.ok) throw new Error(`ops pull request ledger history unreadable: ${read.unread.join(", ") || "incomplete"}`);
             return read.rawLines;
           },
@@ -3255,7 +3269,7 @@ export async function daemonCommand(
           adoptRunChildren: () => adoptedChildren,
           refillRunsAsChild: () => runChildModeIsOn(childPolicy, childModeTracker.evidence).on && !flagValue(rest, "--plan"),
         } : {}),
-        runOne: async (taskId, runOptions) => {
+        runOne: (taskId, runOptions) => runFailureWatch.watch(taskId, async () => {
           const childOptions = { planPath: target.planPath, owner: target.owner, allowStale, skipGitSync: !!flagValue(rest, "--plan"), handOffAtPrOpen: true, pairedTrialHost: "daemon" } as const;
           // W1-T9087: each dispatch asks the mode; under `auto` that is the evidence's current answer, ledgered when it changes.
           const dispatchPolicy = readRunChildPolicy(childPolicy);
@@ -3303,7 +3317,7 @@ export async function daemonCommand(
             handOffAtPrOpen: true,
             ...(gitCredentialSocket ? { gitCredentialSocketPath: gitCredentialSocket.socketPath } : {}),
           });
-        },
+        }),
         readUsage: (onUnreadable) => readUsageSnapshotPreferSdk(config, { onUnreadable }),
         // THE LEDGER IS THE DEDUP (impl-FL): seed the once-per-string bound from what previous
         // processes already announced, so a restart does not re-announce. Read ONCE at daemon
@@ -3340,7 +3354,7 @@ export async function daemonCommand(
         // on every live daemon rather than leaving an optional DaemonDeps hook dead.
         sweepStrandedReviewWorktrees: async () => {
           await sweepStrandedReviewWorktreesAsync(config, log);
-          await reapRetiredReviewerTreesAsync(config, log); // W1-T14148: retired engines/worktrees reviewer trees
+          startReviewerTreeReap(config, log); // W1-T14148: retired reviewer trees; W1-T18105: the tick never waits for it
         },
         // W1-T3528: same reasoning, different unit — this one frees regenerable build output
         // inside checkouts that must be kept, which every whole-tree rung is right to refuse.
@@ -3392,6 +3406,7 @@ export async function daemonCommand(
           return { active: activeWorkerCount(join(config.root, "state")), reviewWorkers: reviewChildren + own.reviewWorkers,
             reviewRuns: reviewChildren + inFlightReviewCount(), workerTasks: own.tasks };
         },
+        buildShare: createBuildShareBook({ repo: target.repo, root: config.root, policy: policy.values.sweep.productBuildShare, log }),
         heapAdmissionHoldMode: heapHoldMode.mode,
         ...(heapHoldMode.error ? { heapAdmissionHoldModeError: heapHoldMode.error } : {}),
         // W1-T126's freshness hook had no producer, leaving Azure on stale code and selecting stale tasks.

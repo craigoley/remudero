@@ -19,7 +19,7 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 import { LANDING_BRANCH, sweepFeedbackLanding } from "#src/lib/feedback-landing.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { prepareEvidenceRecordContext, taskClosure, type EvidenceContextPorts } from "#src/lib/evidence-coverage-record-context.js";
-import { buildEvidenceRevision, evidenceRevisionOf, validateEvidenceRevision } from "#src/lib/feedback-evidence-revision.js";
+import { buildEvidenceRevision, evidenceRecordSha256, evidenceRevisionOf, validateEvidenceRevision, type EvidenceRevision } from "#src/lib/feedback-evidence-revision.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { pathToFileURL } from "node:url";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -250,9 +250,9 @@ test("private coverage revision: metadata, human history, invalid measurements a
   const revision = evidenceRevisionOf(bytes)!;
   for (const measurement of [{ ...revision.measurement, denominator: 19 }, { ...revision.measurement, floor: 0.99 },
     { ...revision.measurement, baseline: 1.1 }, { ...revision.measurement, line: "Coverage: forged" }]) {
-    assert.throws(() => buildEvidenceRevision({ ...revision, measurement }), /invalid evidence_coverage_revision/);
+    assert.throws(() => buildEvidenceRevision({ ...revision, measurement }, before), /invalid evidence_coverage_revision/);
   }
-  assert.throws(() => buildEvidenceRevision({ ...revision, expectedPlan: {} }), /invalid evidence_coverage_revision/);
+  assert.throws(() => buildEvidenceRevision({ ...revision, expectedPlan: {} }, before), /invalid evidence_coverage_revision/);
 });
 
 test("private coverage revision: an accepted record without complete task facts, or an unbuildable revision, is refused", (t) => {
@@ -260,11 +260,12 @@ test("private coverage revision: an accepted record without complete task facts,
   f.pass();
   const bytes = readFileSync(f.queued, "utf8");
   const revision = evidenceRevisionOf(bytes)!;
-  const accepted = stringify({ ...parse(revision.expectedRecord), status: "accepted" });
-  assert.throws(() => buildEvidenceRevision({ ...revision, expectedRecord: accepted,
-    closure: { eligible: true, reason: "complete task PR evidence" } }), /incomplete task closure facts/);
+  const before = stringify(f.entry);
+  const accepted = stringify({ ...f.entry, status: "accepted" });
+  assert.throws(() => buildEvidenceRevision({ ...revision, expectedRecordSha256: evidenceRecordSha256(accepted),
+    closure: { eligible: true, reason: "complete task PR evidence" } }, accepted), /incomplete task closure facts/);
   const unbuildable = stringify({ ...parse(bytes), evidence_coverage_revision: { ...revision, expectedPlan: {} } });
-  assert.match(validateEvidenceRevision(revision.expectedRecord, unbuildable) ?? "",
+  assert.match(validateEvidenceRevision(before, unbuildable) ?? "",
     /^invalid evidence revision: Error: invalid evidence_coverage_revision/);
 });
 
@@ -384,4 +385,62 @@ test("W1-T9553: the shared landing policy blocks measured edits and reopening", 
   const decision = mergeFeedbackRecord(closed, reopen);
   assert.equal(decision.kind, "refuse");
   if (decision.kind === "refuse") assert.match(decision.reason, /refusing to move the record backward/);
+});
+
+/** The same revision as version 1 wrote it, with the whole record it replaced inside. */
+function asVersionOne(bytes: string, before: string): string {
+  const { expectedRecordSha256: _digest, ...revision } = evidenceRevisionOf(bytes)!;
+  const old: EvidenceRevision = { ...revision, version: 1, expectedRecord: before };
+  return buildEvidenceRevision(old);
+}
+
+test("W1-T17996 criterion 1: a record's size stays level however many updates land", (t) => {
+  const f = fixture(t);
+  const sizes: number[] = [];
+  for (const observed of [51, 52, 53, 54, 55]) {
+    f.setObserved(observed);
+    f.pass();
+    assert.match(f.record().raw, new RegExp(`Coverage: ${observed}/100 `));
+    f.land();
+    rmSync(f.queued, { force: true });
+    sizes.push(readFileSync(f.path, "utf8").length);
+  }
+  assert.equal(Math.max(...sizes), Math.min(...sizes), `sizes ${sizes.join(", ")}`);
+  assert.doesNotMatch(readFileSync(f.path, "utf8"), /expectedRecord:/);
+});
+
+test("W1-T17996 criterion 2: a record that already holds its history drops it at the next update", (t) => {
+  const f = fixture(t);
+  f.pass();
+  const before = stringify(f.entry);
+  const first = asVersionOne(readFileSync(f.queued, "utf8"), before);
+  writeFileSync(f.path, first);
+  rmSync(f.queued);
+  f.publish();
+  assert.match(readFileSync(f.path, "utf8"), /expectedRecord:/, "positive control: main holds the old form");
+  f.setObserved(60);
+  assert.deepEqual(f.pass().failed, []);
+  f.land();
+  const landed = readFileSync(f.path, "utf8");
+  assert.match(landed, /Coverage: 60\/100 /);
+  assert.doesNotMatch(landed, /expectedRecord:/);
+});
+
+test("W1-T17996 invariant: a revision lands only over the exact record it was measured against, in either form", (t) => {
+  const f = fixture(t);
+  f.pass();
+  const before = readFileSync(f.path, "utf8");
+  const current = readFileSync(f.queued, "utf8");
+  for (const [form, bytes] of [["digest", current], ["whole record", asVersionOne(current, before)]] as const) {
+    assert.equal(validateEvidenceRevision(before, bytes), undefined, `${form}: positive control`);
+    assert.match(validateEvidenceRevision(stringify({ ...f.entry, summary: { note: "a person's edit" } }), bytes) ?? "",
+      /concurrent record edits/, form);
+  }
+  const revision = evidenceRevisionOf(current)!;
+  assert.throws(() => buildEvidenceRevision({ ...revision, expectedRecord: before }, before), /not bound to the record/,
+    "a digest revision cannot carry the record too");
+  assert.throws(() => buildEvidenceRevision(revision), /not bound to the record/);
+  writeFileSync(f.queued, asVersionOne(current, before));
+  f.land();
+  assert.match(readFileSync(f.path, "utf8"), /Coverage: 51\/100 /, "a copy queued in the old form still lands");
 });
