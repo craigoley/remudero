@@ -117,7 +117,7 @@ import { computeMatchedLearningsForArm, REAL_LEARNINGS_INJECTION_DEPS, resolveWi
 import { loadPlanIndex, renderPlanIndex } from "../../lib/plan-index.js";
 import { cappedOverrideFromLedger, isTddStrict, judgeRubric, resolveAutoMergeArm, type PlanCriteriaAtHeadResult, execWhitelistedProofAsync, type ReviewVerdict, type ReviewEvaluatorProvenance } from "../../lib/review.js";
 import { recordHeadProviderAfterPush, type HeadReflogEntry } from "../../lib/review-provider-provenance.js";
-import { decideDispatchClaim, releaseDispatchClaimAsync, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
+import { decideDispatchClaim, releaseDispatchClaimAsync, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, yieldToFreshHandBuild, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { classifyGhFailure, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
 import { DEFAULT_SWEEP_POLICY } from "../../lib/sweep.js";
@@ -5786,11 +5786,23 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     holder: claimHolder,
     stderr: claimOutcome === "unreachable" ? claimReserver.lastAttemptStderr?.() : undefined,
   });
+  // W1-T17752: somebody else's fresh run branch holds the task. Judged before the `created` row below, so a held run
+  // never reads as a started build.
+  const yieldToHandBuild = (anchor: string) => yieldToFreshHandBuild(task.id, claimReserver, anchor, {
+    run: gitClaimRunnerAsync(repoDir), stateDir: dirname(ledgerPath), log,
+    end: (reason): RunResult => {
+      say(`REFUSED: ${reason}`);
+      return endRefusedRun(log, verdictWritten, "dispatch.claim", { taskId, runId, merged: false, costUsd: 0, verdict: "blocked_inflight" }, reason);
+    },
+  });
+  const handBuild = claimDecision.proceed ? await yieldToHandBuild(claimAnchor) : {};
+  if (handBuild.ended) return handBuild.ended;
   log("dispatch.claim", {
     ref: dispatchClaimRef(task.id),
     outcome: claimOutcome,
     proceed: claimDecision.proceed,
     reason: claimDecision.reason,
+    ...(handBuild.note ? { hand_build_check: handBuild.note } : {}),
   });
   if (!claimDecision.proceed) {
     let reclaimedAnchor: string | undefined;
@@ -5844,6 +5856,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       return endRefusedRun(log, verdictWritten, "dispatch.claim", refused, claimDecision.reason);
     }
     claimAnchor = reclaimedAnchor;
+    const { ended } = await yieldToHandBuild(claimAnchor);
+    if (ended) return ended;
   }
 
   // ── Reclaim debris from crashed prior runs (WS-1: a max-turns death left its
