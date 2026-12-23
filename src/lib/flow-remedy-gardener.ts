@@ -21,6 +21,7 @@ import { newTestPath, parseTasksFromYaml, type Plan } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { blockerOwnerModule, PR_BLOCKERS, type PrBlocker } from "./pr-blocker.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { modulesOfSuite, ruleSuiteCause, ruleSuiteOfCause, ruleSuitesByHead } from "./rule-suite-cause.js";
 import type { LedgerRecord } from "./retro.js";
 import { ADMISSION_FLOW_STEP, observeAdmissionFlow, type AdmissionFlowInput, type AdmissionFlowReport } from "./flow-gardener.js";
 import { feedbackContentDigest } from "./contributor-admission.js";
@@ -405,12 +406,14 @@ export function episodesOf(records: readonly LedgerRecord[], outcomes: ReadonlyM
       ...observations.filter(row => row.acted === true).map(row => Date.parse(row.ts!)),
     ] : [];
     const actedDuring = (from: number, to: number) => actions.some(at => at >= from && at < to);
+    const suites = ruleSuitesByHead(rows);
     let episode: Episode | undefined;
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i]!;
       const start = Date.parse(r.ts!);
       if (start >= cutoff) break;
-      const key = `${r.blocker}:${reasonClass(String(r.reason))}`;
+      // W1-T18469: a red rule-checks is the rule it broke; "rule-checks failed" alone joins causes with nothing in common.
+      const key = `${r.blocker}:${ruleSuiteCause(r, suites) ?? reasonClass(String(r.reason))}`;
       if (!episode || episode.key !== key || episode.owner !== r.blocker_owner) {
         if (episode) {
           episode.outcome = "cleared";
@@ -662,6 +665,10 @@ function hitsOutsideTestPaths(text: string, term: string): number {
 /** The owner choice, factored out of {@link draftShard} so a ladder can read the owner file before it drafts. */
 function chooseOwner(action: FlowAction, search: OwnerSearch, kind: LadderKind): { owner?: { file: string; line: string }; files: { file: string; hits: number }[] } {
   const [blocker, ...reason] = action.price.key.split(":");
+  // W1-T18469: a rule suite's owner is the code it checks. Its name in a text search finds lists of suites instead.
+  const suite = ruleSuiteOfCause(action.price.key);
+  const checked = suite === undefined ? [] : modulesOfSuite(suite, search.readSource?.(suite) ?? "", search.fileExists);
+  if (checked.length) return { files: checked.map(file => ({ file, hits: 0 })) };
   const owner = kind.declaredOwners && PR_BLOCKERS.includes(blocker as PrBlocker) ? declaredOwnerFile(action, kind) : undefined;
   // A file counts only its hits outside test paths, and one with none drops out at every step (W1-T16789).
   const owned = (term: string) => search.filesContaining(term).flatMap(({ file, hits }) => {
@@ -671,7 +678,7 @@ function chooseOwner(action: FlowAction, search: OwnerSearch, kind: LadderKind):
   });
   const whole = reason.join(":");
   let found = owner ? [{ file: owner.file, hits: 0 }] : [];
-  for (const term of owner ? [] : [whole, ...reasonSegments(whole), blocker!]) {
+  for (const term of owner || suite !== undefined ? [] : [whole, ...reasonSegments(whole), blocker!]) {
     found = owned(term);
     if (found.length) break;
   }

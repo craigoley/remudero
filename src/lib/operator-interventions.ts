@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readActorEvidence } from "./actor-evidence.js";
 import { ledgerRowActor, type LedgerLine } from "./ledger.js";
+import { ruleSuiteCause, ruleSuitesByHead } from "./rule-suite-cause.js";
 
 /**
  * W1-T8264: every hand action on the fleet is a cause-classed intervention.
@@ -141,7 +142,10 @@ export function prCauseClass(rows: readonly Record<string, unknown>[], pr: numbe
   if (!best) return "undisposed:none";
   const blocker = normalizeClassToken(best.blocker) || "none";
   const owner = normalizeClassToken(best.blocker_owner) || "none";
-  const reason = normalizeClassToken(best.reason);
+  const head = best.head_sha;
+  // W1-T18469: the rule a red rule-checks broke, as an earlier pass at this head may have read it.
+  const seen = rows.filter((row) => row.step === "sweep.disposed" && row.head_sha === head && tsMs(row) <= atMs);
+  const reason = ruleSuiteCause(best, ruleSuitesByHead(seen)) ?? normalizeClassToken(best.reason);
   return reason ? `${blocker}:${owner}:${reason}` : `${blocker}:${owner}`;
 }
 
