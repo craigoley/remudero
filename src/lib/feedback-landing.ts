@@ -11,9 +11,12 @@ import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -34,7 +37,7 @@ import { failedGitAnswer, filedTaskIdAsync, planDestinationPlacesAsync, type Fil
 import { releaseTaskIdReservationAsync, type ReservationReleaseOutcome } from "./task-id-release.js";
 import { reservationHolderBranch, taskIdReservationRef } from "./task-id-reservation.js";
 import { loadPlanFromYaml } from "./plan.js";
-import { readFileIfExists } from "./fs-race-safe.js";
+import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { planDestinationRepository, type PlanDestination, type PlanDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
 import { PLAN_RECONCILE_LANDING_RECORD_LIMIT, planReconcilePrBody, planReconcileProofFor, planReconcileStatusCountProof } from "./plan-reconcile-batch.js";
 import { reconcileShardStatus, requeueShardStatusText } from "./plan-reconcile.js";
@@ -226,6 +229,8 @@ export interface LandFeedbackResult {
     truncated: boolean;
   };
   keptForCheckout?: number;
+  /** W1-T18368: files that wait for company: how many, and the age of the oldest. */
+  waitingForCompany?: { count: number; oldestMs: number };
   /** W1-T16839: what the plan destination pass did with its checkout: moved it to origin/main, or left it and why. */
   checkoutFollow?: CheckoutFollow;
   /** W1-T3561: report local feedback records behind main's §7B lifecycle; exclude them from
@@ -483,6 +488,8 @@ interface LandingKind {
    *  filtered to it, so a landing can only ever re-stage its own records.
    *  Why: docs/forensics/feedback-landing.md#landingkind_owneddir. */
   ownedDir: string;
+  /** W1-T18368: a second directory whose files share this kind's branch and pull request. */
+  alsoOwns?: string;
   prTitle: string;
   targetRepository?: LandingRepository;
   landingOwner?: string;
@@ -506,6 +513,10 @@ const LANDING_BASES: Record<LandingFamily, { branch: string; ownedDir: string; p
   "task-files": { branch: TASK_FILES_LANDING_BRANCH, ownedDir: "", prTitle: TASK_FILES_LANDING_PR_TITLE },
   "review-findings": { branch: REVIEW_FINDINGS_LANDING_BRANCH, ownedDir: REVIEW_FINDINGS_REL_DIR, prTitle: REVIEW_FINDINGS_LANDING_PR_TITLE },
 };
+
+/** Every directory a landing may carry, as git pathspecs. */
+const ownedDirs = (kind: Pick<LandingKind, "ownedDir" | "alsoOwns">): string[] =>
+  kind.alsoOwns === undefined ? [kind.ownedDir] : [kind.ownedDir, kind.alsoOwns];
 
 function repoKey(repo: LandingRepository): string {
   return `${repo.owner}/${repo.repo}`;
@@ -602,8 +613,10 @@ function feedbackPrBody(unlanded: string[], content?: LandingContent): string {
     .filter((f) => f.startsWith(`${FEEDBACK_REL_DIR}/`) && f.endsWith(".yaml"))
     .map((f) => f.slice(FEEDBACK_REL_DIR.length + 1, -".yaml".length));
   const record = (id: string): string => `${FEEDBACK_REL_DIR}/${id}.yaml`;
+  const findings = unlanded.filter((f) => f.startsWith(`${REVIEW_FINDINGS_REL_DIR}/`));
+  const plain = (f: string): string => `- ${f} lands durably on origin/main | ${landingProof(f, `grep: . in ${f}`, content)}`;
   return [
-    `Lands ${unlanded.length} pending \`plan/feedback/**\` file(s) so they become`,
+    `Lands ${unlanded.length} pending ${findings.length > 0 ? "feedback and review-findings" : "`plan/feedback/**`"} file(s) so they become`,
     "git-durable — the automated durable-inbox commit bridge (W1-T243).",
     "",
     "Data-only: no code, no `plan/tasks.yaml` edits, no triage. Each entry keeps",
@@ -611,8 +624,8 @@ function feedbackPrBody(unlanded: string[], content?: LandingContent): string {
     "",
     "## Acceptance",
     ...(ids.length > 0
-      ? ids.map((id) => `- ${id} lands as a durable inbox entry | ${landingProof(record(id), `grep: ${id} in ${record(id)}`, content)}`)
-      : unlanded.map((f) => `- ${f} lands durably on origin/main | ${landingProof(f, `grep: . in ${f}`, content)}`)),
+      ? [...ids.map((id) => `- ${id} lands as a durable inbox entry | ${landingProof(record(id), `grep: ${id} in ${record(id)}`, content)}`), ...findings.map(plain)]
+      : unlanded.map(plain)),
   ].join("\n");
 }
 
@@ -766,7 +779,9 @@ function* landingKindSteps(
     template.family === "plan-reconcile"
       ? { ...identity, ownedDir: relative(root, join(resolveRepoLayout(root).planDir, "tasks.d")) }
       : identity;
-  return { ...template, ...layoutIdentity };
+  // W1-T18368: in the plan destination, review findings ride in the feedback landing's pull request.
+  const shared = template.family === "feedback" && opts.screenForDestinationGate ? { alsoOwns: REVIEW_FINDINGS_REL_DIR } : {};
+  return { ...template, ...layoutIdentity, ...shared };
 }
 
 /** The tree the landing branch carries on the remote, or `null` when that can't be determined —
@@ -785,7 +800,7 @@ function* branchCarries(net: LandingNet, kind: LandingKind, b: LandingTreeBuild)
   if ((yield* remoteBranchTree(net, kind.branch)) === b.treeSha) return "tree";
   if (!b.branchTipSha) return undefined;
   const raw = (from: string, to: string): NetSteps =>
-    net.git(["diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", from, to, "--", kind.ownedDir]);
+    net.git(["diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", from, to, "--", ...ownedDirs(kind)]);
   const base = (yield* net.git(["merge-base", b.mainSha, b.branchTipSha])).trim();
   const own = (yield* raw(base, b.branchTipSha)).trim();
   return own !== "" && own === (yield* raw(b.mainSha, b.treeSha)).trim() ? "change" : undefined;
@@ -993,9 +1008,9 @@ function* readBranchPending(
     // Scope carry-forward to this kind's directory; unfiltered it reverted merged work (PR #1025).
     // Why: docs/forensics/feedback-landing.md#landcontent_scoped_carry_forward.
     const own = rawDiffBases(yield* net.git(
-      ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", `origin/main...${tipSha}`, "--", kind.ownedDir],
+      ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", `origin/main...${tipSha}`, "--", ...ownedDirs(kind)],
     ));
-    const tipBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", tipSha, "--", kind.ownedDir]));
+    const tipBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", tipSha, "--", ...ownedDirs(kind)]));
     return { ok: true, tipSha, own, tipBlobs };
   } catch (e) {
     return { ok: false, reason: `cannot read ${kind.branch}'s pending content: ${String((e as Error)?.message ?? e)}` };
@@ -1014,7 +1029,7 @@ function* stageBranchPending(
   scratchDir: string,
 ): Generator<LandingAsk, { refused: FeedbackRefusal[]; carry: LandingCarry }, AskReply> {
   const refused: FeedbackRefusal[] = [];
-  const mainBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", "origin/main", "--", kind.ownedDir]));
+  const mainBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", "origin/main", "--", ...ownedDirs(kind)]));
   const carry: LandingCarry = { carried: 0, inheritedSkipped: 0 };
   for (const [f, tipBlob] of pending.tipBlobs) {
     if (!pending.own.has(f) && tipBlob !== mainBlobs.get(f)) carry.inheritedSkipped++;
@@ -1166,7 +1181,7 @@ function* closeRedundantLandingPr(
   for (const pr of merged) {
     const sha = pr.mergeCommit?.oid;
     if (!sha || (yield* net.git(["merge-base", sha, build.mainSha])).trim() !== sha) continue;
-    const paths = (yield* net.git(["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "--first-parent", "-m", sha, "--", kind.ownedDir]))
+    const paths = (yield* net.git(["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "--first-parent", "-m", sha, "--", ...ownedDirs(kind)]))
       .trim().split("\n").filter(Boolean);
     if (paths.length === 0 || (yield* net.git(["diff", "--name-only", sha, build.mainSha, "--", ...paths])).trim() !== "") continue;
     assertLiveWriteAllowed("gh-transport", `closing the redundant landing PR ${existing}`);
@@ -1252,7 +1267,7 @@ function* finishLanding(
     const known = bodies.get(b);
     if (known !== undefined) return known;
     const paths = b.unlanded.length > 0 ? b.unlanded :
-      (yield* net.git(["diff", "--name-only", b.mainSha, b.treeSha, "--", kind.ownedDir])).trim().split("\n").filter(Boolean);
+      (yield* net.git(["diff", "--name-only", b.mainSha, b.treeSha, "--", ...ownedDirs(kind)])).trim().split("\n").filter(Boolean);
     const body = kind.prBody(paths, yield* landingTreeContent(net, b, paths));
     bodies.set(b, body);
     return body;
@@ -1261,7 +1276,7 @@ function* finishLanding(
     if (kind.family !== "feedback" || opts.publication === undefined) return;
     const contributions: unknown[] = [];
     try {
-      const paths = (yield* net.git(["diff", "--name-only", b.mainSha, b.treeSha, "--", kind.ownedDir])).trim().split("\n")
+      const paths = (yield* net.git(["diff", "--name-only", b.mainSha, b.treeSha, "--", ...ownedDirs(kind)])).trim().split("\n")
         .filter(path => path.endsWith(".yaml"));
       for (const path of paths.slice(0, 9)) {
         const bytes = yield* blobAt(net, b.treeSha, path);
@@ -1413,6 +1428,8 @@ interface LandPendingOpts extends LandFeedbackOpts {
   drainQueue?: boolean;
   /** W1-T16839: set by the plan destination pass only; its checkout follows origin/main before the queue is acknowledged. */
   followMain?: boolean;
+  /** W1-T18368: set by the plan destination pass only: a new review note waits for company, its age read from this clock. */
+  companyClock?: Clock;
   /** W1-T5672: awaited forms of the network verbs, used only when an async driver runs the steps. */
   gitAsync?: GitExecAsync;
   ghAsync?: GhExecAsync;
@@ -1430,6 +1447,52 @@ interface DeferredLandingKind {
   resolve: (net: LandingNet) => Generator<LandingAsk, LandingKind, AskReply>;
 }
 
+/**
+ * W1-T18368: how long a new review note may wait for other files to share its pull request. Each pull request in the
+ * plan destination costs two billed minutes, and a week's landings were mostly one note each. Nobody acts on these
+ * notes within the hour: triage reads the first, and a person reads the second when they look into a failed review.
+ */
+export const LANDING_COMPANY_WAIT_MS = 60 * 60_000;
+
+/**
+ * When this pending file began to wait, or undefined when it may not wait: anything that is not a review's findings,
+ * or a review's new follow-up note. A person's request, an incident (triage turns it into a repair), an answer and every
+ * triage outcome land at once, and what waits lands with them.
+ */
+function waitingSince(rel: string, abs: string): number | undefined {
+  const findings = REVIEW_FINDINGS_FILE.test(rel);
+  if (!findings && !/^plan\/feedback\/review-follow-up-[^/]+\.yaml$/.test(rel)) return undefined;
+  // One descriptor for both reads: a note replaced in between would pair one note's time with another's words.
+  const fd = openSync(abs, "r");
+  try {
+    const since = fstatSync(fd).mtimeMs;
+    if (findings) return since;
+    const record = parseYaml(readFileSync(fd, "utf8")) as { status?: unknown; ts?: unknown } | null;
+    if (record?.status !== "new") return undefined;
+    // A rewrite moves the file's time but not the record's own, so a note that is still being updated can't wait for good.
+    const written = Date.parse(String(record.ts));
+    return Number.isNaN(written) ? undefined : Math.min(since, written);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** W1-T18368: set while every pending file may wait and none has waited the bound; otherwise all of them land together. */
+function companyWait(pending: ReadonlyArray<[string, string]>, now: number): { count: number; oldestMs: number } | undefined {
+  let oldestMs = 0;
+  for (const [rel, abs] of pending) {
+    let since: number | undefined;
+    try {
+      since = waitingSince(rel, abs);
+    } catch {
+      return undefined; // a file that can't be read is never held here; the landing below names what is wrong with it
+    }
+    if (since === undefined || now - since >= LANDING_COMPANY_WAIT_MS) return undefined;
+    oldestMs = Math.max(oldestMs, now - since);
+  }
+  return pending.length === 0 ? undefined : { count: pending.length, oldestMs };
+}
+
 function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingKind, opts: LandPendingOpts): LandingSteps {
   const git = opts.git ?? defaultGit(root);
   const gh = opts.gh ?? defaultGh();
@@ -1438,12 +1501,14 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
   const queueRoot = opts.drainQueue ? opts.stateRoot : undefined;
   let keptForCheckout = queueRoot === undefined ? undefined : 0;
   let checkoutFollow: CheckoutFollow | undefined;
+  let waitingForCompany: LandFeedbackResult["waitingForCompany"];
   const setAside: FeedbackRefusal[] = [];
   const withAcknowledgement = (result: LandFeedbackResult): LandFeedbackResult => ({
     ...result,
     ...(setAside.length === 0 ? {} : { refused: [...setAside, ...(result.refused ?? [])] }),
     ...(keptForCheckout === undefined ? {} : { keptForCheckout }),
     ...(checkoutFollow === undefined ? {} : { checkoutFollow }),
+    ...(waitingForCompany === undefined ? {} : { waitingForCompany }),
     ...(acknowledgement && opts.reportAcknowledgement ? { acknowledgement } : {}),
   });
 
@@ -1466,6 +1531,14 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
     // W1-T16839: after the copies main already holds are gone, so none of them blocks the move.
     if (opts.followMain) checkoutFollow = yield* followOriginMain(net);
     if (queueRoot) keptForCheckout = yield* acknowledgeLandedFeedbackQueue(opts.servedRoot ?? root, queueRoot, net, opts.queueScope, setAside);
+    if (opts.companyClock) {
+      const pending = [
+        ...(yield* listDirtyRelFiles(root, kind.ownedDir, net)).map((rel): [string, string] => [rel, join(root, rel)]),
+        ...queuedFeedbackSources(queueRoot, opts.queueScope),
+      ];
+      waitingForCompany = companyWait(pending, opts.companyClock.now());
+      if (waitingForCompany) return withAcknowledgement({ landed: false, files: [] });
+    }
 
     // W1-T3561: new blobs stage, identical blobs skip; changed feedback records use the shared
     // §7B merge predicate and report backward-copy refusals. Other paths retain byte inequality.
@@ -1588,6 +1661,8 @@ export interface SweepFeedbackLandingOpts extends LandFeedbackOpts {
   servedRoot?: string;
   /** One ledger line per call (acting/quiet split: the function's doc); omitted, none is emitted. */
   log?: (step: string, extra?: Record<string, unknown>) => void;
+  /** W1-T18368: the clock a waiting note's age is read from; the system clock when absent. */
+  clock?: Clock;
 }
 
 /**
@@ -1673,9 +1748,10 @@ async function sweepWithPlanDestination(
   const named = planDestinationRepository(stateDir);
   if (named.outcome === "off") return sweepFeedbackLandingAsync(root, opts);
   const queued = opts.stateRoot === undefined ? [] : queuedFeedbackLandings(opts.stateRoot);
+  const findings = queuedReviewFindings(opts.stateRoot);
   // With `feedback` out of the kinds and nothing queued, the kind is off: the pass is today's pass, with no added row.
   const kindOn = named.outcome === "named" && named.kinds.includes("feedback");
-  if (named.outcome === "named" && !kindOn && queued.length === 0) return sweepFeedbackLandingAsync(root, opts);
+  if (named.outcome === "named" && !kindOn && queued.length + findings.length === 0) return sweepFeedbackLandingAsync(root, opts);
   if (named.outcome === "unreadable" || !planDestinationCheckoutPresent(named.checkoutDir)) {
     // A queued record has no known repository while the switch cannot be read: it waits in the queue.
     const reason = named.outcome === "unreadable" ? named.reason : "the plan destination checkout is not a git checkout";
@@ -1684,7 +1760,8 @@ async function sweepWithPlanDestination(
       log: (step, extra) => log(step, { ...extra, plan_destination: "unreadable", plan_destination_reason: reason, queue_waiting: queued.length }),
     }) });
   }
-  const toDestination = new Set<string>(), toPublic = new Set<string>();
+  markFindingsSweep(opts);
+  const toDestination = new Set<string>(findings), toPublic = new Set<string>();
   for (const rel of queued) {
     ((await queuedRecordHome(root, named.checkoutDir, rel, kindOn)) === "destination" ? toDestination : toPublic).add(rel);
   }
@@ -1717,11 +1794,38 @@ async function sweepDestinationOnly(
   }
   if (!planDestinationCheckoutPresent(named.checkoutDir)) return wait("the plan destination checkout is not a git checkout");
 
-  const scope = new Set<string>();
+  markFindingsSweep(opts);
+  const scope = new Set<string>(queuedReviewFindings(opts.stateRoot));
   for (const rel of queued) {
     if (await queuedRecordHome(root, named.checkoutDir, rel, true) === "destination") scope.add(rel);
   }
   return sweepPlanDestination(opts, named, scope);
+}
+
+const findingsSweepMark = (stateRoot: string): string => join(feedbackPendingRoot(stateRoot), ".destination-swept");
+
+/** W1-T18368: say that a daemon's pass takes the queued findings of this state directory to the plan destination. */
+function markFindingsSweep({ stateRoot, clock = systemClock }: Pick<SweepFeedbackLandingOpts, "stateRoot" | "clock">): void {
+  if (stateRoot === undefined) return;
+  mkdirSync(feedbackPendingRoot(stateRoot), { recursive: true });
+  writeFileSync(findingsSweepMark(stateRoot), clock.iso(), "utf8");
+}
+
+/**
+ * W1-T18368: queue one head's findings for the daemon's next shared landing. False where no daemon has swept this state
+ * directory within the wait (a review run by hand on another machine) or the file can't be queued: the caller lands it.
+ */
+function queueReviewFindings(stateDir: string, relPath: string, content: string, clock: Clock): boolean {
+  const stateRoot = dirname(stateDir);
+  if (!REVIEW_FINDINGS_FILE.test(relPath)) return false;
+  const abs = join(feedbackPendingRoot(stateRoot), relPath);
+  try {
+    if (!(clock.now() - Date.parse(readFileSync(findingsSweepMark(stateRoot), "utf8")) < LANDING_COMPANY_WAIT_MS)) return false;
+    writeAtomic(abs, content);
+    return true;
+  } catch {
+    return false; // no mark or no room for the file: the findings land at once, as they did before the queue
+  }
 }
 
 function sweepPlanDestination(
@@ -1732,7 +1836,7 @@ function sweepPlanDestination(
   const destination = planDestinationLandingOpts({ ...opts, servedRoot: named.checkoutDir, queueScope }, named);
   const log = destination.log;
   return sweepFeedbackLandingAsync(named.checkoutDir, {
-    ...destination, followMain: true, ...(log === undefined ? {} : { log: (step, extra) => log(step, { ...extra, plan_destination: "destination" }) }),
+    ...destination, followMain: true, companyClock: opts.clock ?? systemClock, ...(log === undefined ? {} : { log: (step, extra) => log(step, { ...extra, plan_destination: "destination" }) }),
   });
 }
 
@@ -1742,6 +1846,8 @@ export interface SweepFeedbackLandingAsyncOpts extends Omit<SweepFeedbackLanding
   queueScope?: ReadonlySet<string>;
   /** W1-T16839: set by the plan destination pass only. */
   followMain?: boolean;
+  /** W1-T18368: set by the plan destination pass only. */
+  companyClock?: Clock;
   /** W1-T5672: the awaited form of `git` for the network verbs (fetch, ls-remote, push); defaults to an injected `git`, else a real child process. */
   gitAsync?: GitExecAsync;
   /** W1-T5672: the awaited form of `gh`; defaults to an injected `gh`, else the paced async transport. */
@@ -1758,7 +1864,7 @@ export async function sweepFeedbackLandingAsync(root: string, opts: SweepFeedbac
 
 function sweepLandingSteps(
   root: string,
-  opts: Omit<SweepFeedbackLandingOpts, "planPrPreflight"> & { gitAsync?: GitExecAsync; ghAsync?: GhExecAsync; queueScope?: ReadonlySet<string>; followMain?: boolean },
+  opts: Omit<SweepFeedbackLandingOpts, "planPrPreflight"> & { gitAsync?: GitExecAsync; ghAsync?: GhExecAsync; queueScope?: ReadonlySet<string>; followMain?: boolean; companyClock?: Clock },
 ): LandingSteps {
   const { log, ...landOpts } = { ...opts, planPrPreflight: undefined };
   const git = landOpts.git ?? defaultGit(root);
@@ -1798,6 +1904,8 @@ function logLandingSweep(log: SweepFeedbackLandingOpts["log"], result: LandFeedb
     const follow = result.checkoutFollow;
     const followEvidence = follow === undefined ? {}
       : follow.moved ? { checkout_followed_from: follow.from, checkout_followed_to: follow.to } : { checkout_held_reason: follow.reason };
+    const company = result.waitingForCompany;
+    const companyEvidence = company === undefined ? {} : { waiting_for_company: company.count, waiting_oldest_ms: company.oldestMs };
     const gitEvidence = {
       git_driver: meter.driver,
       git_calls: meter.calls,
@@ -1834,6 +1942,7 @@ function logLandingSweep(log: SweepFeedbackLandingOpts["log"], result: LandFeedb
         ...carryEvidence,
         ...unchangedEvidence,
         ...followEvidence,
+        ...companyEvidence,
         ...gitEvidence,
       });
     }
@@ -2188,6 +2297,7 @@ const REVIEW_FINDINGS_LANDING_KIND: Omit<LandingKind, keyof LandingIdentity> = {
 export interface LandReviewFindingsOpts extends LandFeedbackAsyncOpts {
   wait?: (ms: number) => Promise<void>;
   random?: () => number;
+  clock?: Clock;
   destinationGit?: (checkoutDir: string) => (args: string[], opts?: { env?: NodeJS.ProcessEnv }) => Promise<string>;
 }
 
@@ -2223,14 +2333,18 @@ export function contentionBackoffMs(attempt: number, random: () => number): numb
   return Math.round(100 * 2 ** Math.min(attempt, 5) * (0.5 + random()));
 }
 
-/** W1-T15077: land one head's findings in the plan destination's repository, and nowhere else. A host whose
+/** W1-T18368: where a daemon sweeps this state directory, the findings only join its next shared landing.
+ *  W1-T15077: land one head's findings in the plan destination's repository, and nowhere else. A host whose
  *  destination is off or unreadable lands nothing: findings never reach the public repository. Never throws.
  *  W1-T15511: a landing that lost its race to a concurrent one fetches, re-derives the union over the new tip and tries
  *  again, for as long as each loss shows the race moved; a failure that is not contention, or a race that stood
  *  still across two attempts, is returned with its own reason. */
 export async function landReviewFindingsAsync(stateDir: string, input: { prNumber: number; headSha: string; content: string },
   opts: LandReviewFindingsOpts = {}): Promise<LandFeedbackResult> {
-  const { wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)), random = Math.random, destinationGit, ...landOpts } = opts;
+  const { wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)), random = Math.random, clock = systemClock, destinationGit, ...landOpts } = opts;
+  const relPath = reviewFindingsRelPath(input.prNumber, input.headSha);
+  const leak = destinationGateRefusal({ screenForDestinationGate: true }, relPath, input.content);
+  if (leak === undefined && queueReviewFindings(stateDir, relPath, input.content, clock)) return { landed: false, files: [], queued: [relPath] };
   let previous: string | undefined;
   for (let attempt = 0; ; attempt++) {
     const result = await landReviewFindingsOnce(stateDir, input, landOpts, destinationGit);
@@ -2445,6 +2559,13 @@ export function queuedFeedbackLandings(stateRoot: string): string[] {
   return listRelFiles(feedbackPendingRoot(stateRoot), FEEDBACK_REL_DIR).filter((rel) => QUEUED_FEEDBACK_RECORD.test(rel)).sort();
 }
 
+const REVIEW_FINDINGS_FILE = new RegExp(`^${REVIEW_FINDINGS_REL_DIR}/pr-\\d+/[0-9a-f]+\\.md$`);
+
+/** W1-T18368: the review findings that wait under `stateRoot`. They are private, so only the plan destination's pass takes them. */
+function queuedReviewFindings(stateRoot: string | undefined): string[] {
+  return stateRoot === undefined ? [] : listRelFiles(feedbackPendingRoot(stateRoot), REVIEW_FINDINGS_REL_DIR).filter((rel) => REVIEW_FINDINGS_FILE.test(rel)).sort();
+}
+
 /** The directory queued records sit in; its mtime moves with the queue. */
 export function queuedFeedbackDir(stateRoot: string): string {
   return join(feedbackPendingRoot(stateRoot), FEEDBACK_REL_DIR);
@@ -2486,8 +2607,10 @@ export function overlayQueuedFeedbackEntries<E extends { id: string; status: str
 }
 
 function queuedFeedbackSources(stateRoot: string | undefined, scope?: ReadonlySet<string>): Array<[string, string]> {
-  return stateRoot === undefined ? [] : queuedFeedbackLandings(stateRoot)
-    .filter((rel) => scope === undefined || scope.has(rel)).map((rel) => [rel, join(feedbackPendingRoot(stateRoot), rel)]);
+  return stateRoot === undefined ? [] : [
+    ...queuedFeedbackLandings(stateRoot).filter((rel) => scope === undefined || scope.has(rel)),
+    ...queuedReviewFindings(stateRoot).filter((rel) => scope?.has(rel)), // never without a scope: that pass is the public one
+  ].map((rel) => [rel, join(feedbackPendingRoot(stateRoot), rel)]);
 }
 
 /** W1-T16839: what {@link followOriginMain} did. Absent when the checkout already sat at origin/main. */
@@ -2536,6 +2659,10 @@ function* acknowledgeLandedFeedbackQueue(
   let keptForCheckout = 0;
   for (const [rel, abs] of queuedFeedbackSources(stateRoot, scope)) {
     try {
+      if (REVIEW_FINDINGS_FILE.test(rel)) {
+        if ((yield* net.git(["rev-parse", `origin/main:${rel}`])).trim() === (yield* net.git(["hash-object", abs])).trim()) unlinkSync(abs);
+        continue;
+      }
       const moved = yield* movedSinceDecided(net, rel, abs);
       if (moved !== undefined) {
         // W1-T17973: kept for a person under a name the queue does not list; readers stop showing it over main's record.

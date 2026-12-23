@@ -30,7 +30,7 @@ import { parse as parseYaml } from "yaml";
 import { autoTriageCheck, buildAutoTriageDaemonHooks, AUTO_TRIAGE_CONTRACT_VERSION } from "../src/run-task.js";
 import { buildRatificationRow } from "../src/lib/ratification.js";
 import { loadPolicy, policyPath, validatePolicy, PolicyError, type Policy } from "../src/lib/policy.js";
-import { decideAutoTriage } from "../src/lib/auto-triage.js";
+import { autoTriageMarkerPath, decideAutoTriage, recordFollowUpBatch } from "../src/lib/auto-triage.js";
 import type { Config } from "../src/lib/config.js";
 
 const REPO_ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
@@ -436,6 +436,8 @@ function w1t17575Root(entries: Array<[id: string, ts: string]>): { root: string;
   const dir = join(root, "plan", "feedback");
   mkdirSync(dir, { recursive: true });
   for (const [id, ts] of entries) writeFileSync(join(dir, `${id}.yaml`), `id: ${id}\nts: ${ts}\nstatus: new\n`);
+  // W1-T18218: this week's batch of reviewer follow-ups has run, so the queue is the per-entry one these tests order.
+  recordFollowUpBatch(autoTriageMarkerPath(root), new Date("2026-12-20T00:00:00.000Z"));
   return { root, config: { claudeBin: "/bin/true", root } as Config };
 }
 
@@ -471,9 +473,9 @@ test("W1-T17575 criterion 1: an operator fb- entry filed after older review foll
 
 test("W1-T17575 criterion 2: an all-same-class queue fires on its oldest entry with no class reason", async () => {
   const d = await w1t17575Decide([
-    ["review-follow-up-craigoley-remudero-pr22002-c1", "2026-12-03T00:00:00.000Z"],
-    ["review-follow-up-craigoley-remudero-pr22001-c1", "2026-12-01T00:00:00.000Z"],
+    ["incident-45b54cb7b5419dea", "2026-12-03T00:00:00.000Z"],
+    ["incident-aaaaaaaaaaaaaaaa", "2026-12-01T00:00:00.000Z"],
   ]);
-  assert.equal(d.fire && d.feedbackId, "review-follow-up-craigoley-remudero-pr22001-c1", d.reason);
+  assert.equal(d.fire && d.feedbackId, "incident-aaaaaaaaaaaaaaaa", d.reason);
   assert.doesNotMatch(d.reason, /precedes later classes/);
 });

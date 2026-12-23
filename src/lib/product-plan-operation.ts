@@ -1363,8 +1363,33 @@ export interface DrainedQueuePlannerOptions {
   gateway: PlanHandoffPort;
   /** The unregistered route's hand-off: its `productPlan` child must run `--mode=expand` ({@link planExpandSpawn}). */
   expand: PlanHandoffPort;
+  /** W1-T18324: true while a run for the operator's notes is recorded; this planner then waits its turn. */
+  notesRunRecorded?: () => boolean;
   clock?: Clock;
   isAlive?: (pid: number) => boolean;
+}
+
+/** What a handed-off plan run is doing. Its own `ratify.cli_*` rows answer, also across a restart of this process. */
+export async function planRunState(source: { ledgerPath: string; ports: readonly PlanHandoffPort[]; isAlive?: (pid: number) => boolean },
+  run: { operationId: string; since: string }): Promise<"live" | "ended" | "failed" | "unread"> {
+  const taskId = productPlanLedgerTaskId(run.operationId);
+  if (source.ports.some((port) => port.inFlight?.(taskId))) return "live";
+  const read = await readLedgerUnionRawLinesAsync(dirname(source.ledgerPath),
+    { sinceTs: run.since, refuseIncomplete: true, keep: (line) => line.includes(taskId) });
+  if (read.unread.length > 0) return "unread";
+  const rows = parseEvidenceLines(read.rawLines).filter((row) => row.task_id === taskId);
+  const exit = rows.find((row) => row.step === "ratify.cli_exited" || row.step === "ratify.handoff_failed");
+  if (exit !== undefined) return exit.step === "ratify.cli_exited" && exit.code === 0 ? "ended" : "failed";
+  const pid = rows.find((row) => row.step === "ratify.cli_started")?.pid;
+  return typeof pid === "number" && (source.isAlive ?? processAlive)(pid) ? "live" : "failed";
+}
+
+const drainedMarkerPath = (stateDir: string, { owner, name }: { owner: string; name: string }) => join(stateDir, `drained-queue-plan.${owner}.${name}.json`);
+
+/** The drained queue's last recorded run, for another planner of the same repository. An unreadable record starts none itself. */
+export function drainedQueueRun(stateDir: string, repository: { owner: string; name: string }): { operationId: string; since: string } | undefined {
+  try { return drainedMarkerSchema.parse(JSON.parse(readFileSync(drainedMarkerPath(stateDir, repository), "utf8"))); }
+  catch (error) { void error; return undefined; /* that planner's own row names an unreadable record */ }
 }
 
 /**
@@ -1376,7 +1401,7 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
   const { owner, name } = options.repository;
   const instance = `${owner}/${name}`;
   const clock = options.clock ?? systemClock;
-  const markerPath = join(options.stateDir, `drained-queue-plan.${owner}.${name}.json`);
+  const markerPath = drainedMarkerPath(options.stateDir, options.repository);
   let refused: { key: string; reason: string; at: number } | undefined;
   // A run read as ended is not read from the ledger again by this process.
   let ended: { operationId: string; failed: boolean } | undefined;
@@ -1391,19 +1416,8 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     renameSync(`${markerPath}.pending`, markerPath);
     ended = undefined;
   };
-  // The hand-off's own `ratify.cli_*` rows say whether the child still runs, across a restart of this process.
-  const runState = async (marker: DrainedMarker): Promise<"live" | "ended" | "failed" | "unread"> => {
-    const taskId = productPlanLedgerTaskId(marker.operationId);
-    if (options.gateway.inFlight?.(taskId) || options.expand.inFlight?.(taskId)) return "live";
-    const read = await readLedgerUnionRawLinesAsync(dirname(options.ledgerPath),
-      { sinceTs: marker.since, refuseIncomplete: true, keep: (line) => line.includes(taskId) });
-    if (read.unread.length > 0) return "unread";
-    const rows = parseEvidenceLines(read.rawLines).filter((row) => row.task_id === taskId);
-    const exit = rows.find((row) => row.step === "ratify.cli_exited" || row.step === "ratify.handoff_failed");
-    if (exit !== undefined) return exit.step === "ratify.cli_exited" && exit.code === 0 ? "ended" : "failed";
-    const pid = rows.find((row) => row.step === "ratify.cli_started")?.pid;
-    return typeof pid === "number" && (options.isAlive ?? processAlive)(pid) ? "live" : "failed";
-  };
+  const runState = (marker: DrainedMarker) => planRunState(
+    { ledgerPath: options.ledgerPath, ports: [options.gateway, options.expand], isAlive: options.isAlive }, marker);
 
   const alreadyLedgered = async (report: DrainedQueueReport): Promise<boolean> => {
     const read = await readLedgerUnionRawLinesAsync(dirname(options.ledgerPath), {
@@ -1446,7 +1460,7 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     if (!fresh && failures > 1 && clock.now() - lastPlanAt < DRAINED_QUEUE_FAILED_RETRY_MS) return report("refused", "plan_run_failed_again");
     const key = digest([merged, steerAt ?? null, product?.revision ?? null, ...(failures > 0 ? [failures] : []), ...(roadmap !== undefined ? [roadmap] : [])]);
     if (refused?.key === key && clock.now() - refused.at < DRAINED_QUEUE_IDLE_WINDOW_MS) return report("refused", refused.reason);
-    const held = queue.admissionHold();
+    const held = options.notesRunRecorded?.() ? "notes_plan_run_live" : queue.admissionHold();
     if (held !== undefined) return report("refused", held, true);
     const refuse = (reason: string) => { refused = { key, reason, at: clock.now() }; return report("refused", reason); };
 

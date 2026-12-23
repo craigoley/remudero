@@ -8,8 +8,8 @@
  * criteria. The reviewer is told to trace every new input to its producer; nothing before review does.
  *
  * WHY A GREP AND NOT A MODEL OR THE TYPE CHECKER. "Does a non-test src line supply this name?" is mechanical: one
- * `git grep` answers it in milliseconds, cannot invent a file:line, and needs no model call on a CPU-bound host. Core pins
- * TypeScript 7.0.2, whose only API (`typescript/unstable/*`) has no find-references call. The grep is imprecise in a known
+ * `git grep` answers it in milliseconds, cannot invent a file:line, and needs no model call on a CPU-bound host. When
+ * this was written, TypeScript 7.0.2 had no find-references call; 7.1 has one, not tried here yet. The grep is imprecise in a known
  * way (a destructured read can look like a write), and that imprecision is what {@link scoreProducerAudits} measures
  * against the reviewer's later findings before anyone promotes the audit to a repair step.
  *
