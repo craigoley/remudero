@@ -18,7 +18,7 @@ import { originTipsSteps, type OriginTips } from "./merged-ratchet-verdict.js";
 import { distanceRefreshCause, onlyOwnFilesRefresh, planSafetyGitAsync, type PlanSafetyGit } from "./plan-pr-merge-safety.js";
 import { proofChildEnv, proofSandboxArgv, proofSandboxStatus, type ProofSandboxStatus } from "./review.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { acquireTestSlotAsync, type TestSlotLease } from "./test-slot.js";
+import { acquireTestSlotAsync, REVIEWS_FIRST_UNTIL_WAITED_MS, type TestSlotLease } from "./test-slot.js";
 import { makeTempDir } from "./tmp.js";
 import { linkWorktreeNodeModules } from "./worker.js";
 
@@ -32,7 +32,12 @@ export interface MergedHeadJudgement {
   partlyTested?: string[];
   reason?: string;
   elapsedMs?: number;
+  /** How the suites shared the host's test slot (W1-T18232): the runs they were split into, the time spent waiting for the
+   *  slot, and how often it was given back to a waiting review. Absent when no suite was reached. */
+  slot?: SlotUse;
 }
+
+export interface SlotUse { batches: number; waitedMs: number; yields: number }
 
 export interface MergedHeadTarget { prNumber: number; baseRef: string; headSha: string }
 
@@ -126,7 +131,7 @@ const SUITE_ENDED_REPORTER = `data:text/javascript,${encodeURIComponent(
  * full host runs a healthy suite several times slower, so the run as a whole has no limit. `ended` is the file the
  * reporter writes: its last write is the last suite's end.
  */
-function stopWithoutProgress(ended: string, limitMs: number, total: number): { signal: AbortSignal; stopped: () => string | undefined; cancel: () => void } {
+function stopWithoutProgress(ended: string, limitMs: number, before: number, total: number): { signal: AbortSignal; stopped: () => string | undefined; cancel: () => void } {
   const controller = new AbortController();
   let cancelled = false;
   let reason: string | undefined;
@@ -142,7 +147,7 @@ function stopWithoutProgress(ended: string, limitMs: number, total: number): { s
     }
     if (cancelled) return;
     if (quietMs < limitMs) return arm(limitMs - quietMs);
-    reason = `the suites did not finish: none ended for ${limitMs} ms, and ${count} of ${total} had ended`;
+    reason = `the suites did not finish: none ended for ${limitMs} ms, and ${before + count} of ${total} had ended`;
     controller.abort();
   };
   const arm = (ms: number): void => { disarm = loopAvailableDeadline(systemClock, ms, () => { void expire(); }); };
@@ -150,25 +155,68 @@ function stopWithoutProgress(ended: string, limitMs: number, total: number): { s
   return { signal: controller.signal, stopped: () => reason, cancel: () => { cancelled = true; disarm(); } };
 }
 
-/** One `node --test` in the proof sandbox, stopped when its suites stop ending. Without a sandbox nothing runs: the suites are the pull request's code. */
-async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts): Promise<string | undefined> {
+/** How many of the suites left to run go in the next batch: as many, in order, as the slot's concurrency gets through in the
+ *  time of the slowest chosen suite, so no batch outlasts the longest piece of work that cannot be split anyway. */
+function batchSize(costs: readonly number[], roomMs: number): number {
+  let left = roomMs - costs[0]!;
+  let size = 1;
+  while (size < costs.length && costs[size]! <= left) left -= costs[size++]!;
+  return size;
+}
+
+/**
+ * The suites in the proof sandbox, a batch at a time on one host test slot. Without a sandbox nothing runs: the suites are
+ * the pull request's code. W1-T18232: between two batches the slot goes back when a review waits for it. A check that has
+ * waited as long as the line itself lets reviews go first keeps its slot, so reviews cannot hold a merge back for good.
+ */
+async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts, use: SlotUse): Promise<string | undefined> {
   const sandbox = (ports.sandbox ?? proofSandboxStatus)();
   if (sandbox.mode !== "bwrap") throw new NoAnswer(`no sandbox to run the suites in: ${sandbox.reason}`);
   const manifest = loadManifest(join(wt, DEFAULT_MANIFEST_RELATIVE_PATH)) as { thresholdMs: number; files: Record<string, number> };
   const costs = suites.map((f) => weightedDurationMs(f, manifest) as number);
-  const costMs = costs.reduce((sum, ms) => sum + ms, 0);
-  const slot = await (ports.slot ?? acquireTestSlotAsync)("merged-head-check", { costMs });
+  const limitMs = Math.max(manifest.thresholdMs, Math.ceil(Math.max(...costs) * (DURATION_STALENESS_FACTOR as number)));
+  let done = 0;
+  const takeSlot = async (): Promise<TestSlotLease> => {
+    const costMs = costs.slice(done).reduce((sum, ms) => sum + ms, 0);
+    const lease = await (ports.slot ?? acquireTestSlotAsync)("merged-head-check", { costMs });
+    use.waitedMs += lease.waitedMs;
+    if (lease.outcome === "acquired" && lease.executionAllowed !== false) return lease;
+    lease.release();
+    throw new NoAnswer(`no test slot: ${lease.note}`);
+  };
+  let slot = await takeSlot();
+  try {
+    while (done < suites.length) {
+      if (use.batches > 0 && use.waitedMs < REVIEWS_FIRST_UNTIL_WAITED_MS && slot.reviewWaits?.()) {
+        slot.release();
+        use.yields += 1;
+        slot = await takeSlot();
+      }
+      use.batches += 1;
+      const batch = suites.slice(done, done + batchSize(costs.slice(done), Math.max(...costs) * slot.concurrency));
+      const red = await runBatch(sandbox.binary, wt, batch, slot, { limitMs, before: done, total: suites.length });
+      if (red !== undefined) return red;
+      done += batch.length;
+    }
+    return undefined;
+  } finally {
+    slot.release();
+  }
+}
+
+/** One `node --test`, stopped when its suites stop ending. */
+async function runBatch(binary: string, wt: string, suites: string[], slot: TestSlotLease,
+  limit: { limitMs: number; before: number; total: number }): Promise<string | undefined> {
   const home = makeTempDir("proof-home");
   const ended = join(home, "suites-ended");
   let progress: ReturnType<typeof stopWithoutProgress> | undefined;
   try {
-    if (slot.outcome !== "acquired" || slot.executionAllowed === false) throw new NoAnswer(`no test slot: ${slot.note}`);
     const argv = [...proofSandboxArgv({ cwd: wt, home }), process.execPath, "--test", "--test-reporter=tap", "--test-reporter-destination=stdout",
       `--test-reporter=${SUITE_ENDED_REPORTER}`, `--test-reporter-destination=${ended}`, `--test-concurrency=${slot.concurrency}`,
       "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...suites];
     writeFileSync(ended, "");
-    progress = stopWithoutProgress(ended, Math.max(manifest.thresholdMs, Math.ceil(Math.max(...costs) * (DURATION_STALENESS_FACTOR as number))), suites.length);
-    const { stdout } = await execFileRouted(sandbox.binary, argv, { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, stop: progress.signal,
+    progress = stopWithoutProgress(ended, limit.limitMs, limit.before, limit.total);
+    const { stdout } = await execFileRouted(binary, argv, { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, stop: progress.signal,
       env: { ...proofChildEnv(home), ...slot.childEnvironment, TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } });
     const stopped = progress.stopped();
     if (stopped !== undefined) throw new NoAnswer(stopped);
@@ -185,7 +233,6 @@ async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts): 
     return `the suites failed (exit ${failed.code}): ${names.join("; ") || "no failing test named"}`;
   } finally {
     progress?.cancel();
-    slot.release();
     rmSync(home, { recursive: true, force: true });
   }
 }
@@ -197,8 +244,10 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
   const { headSha } = target;
   let mainSha: string | undefined;
   let wt: string | undefined;
+  const slot: SlotUse = { batches: 0, waitedMs: 0, yields: 0 };
   const answer = (verdict: MergedHeadJudgement["verdict"], extra: Partial<MergedHeadJudgement> = {}): MergedHeadJudgement =>
-    ({ verdict, headSha, ...(mainSha === undefined ? {} : { mainSha }), ...extra, elapsedMs: systemClock.now() - started });
+    ({ verdict, headSha, ...(mainSha === undefined ? {} : { mainSha }), ...extra,
+      ...(slot.batches > 0 || slot.waitedMs > 0 ? { slot } : {}), elapsedMs: systemClock.now() - started });
   try {
     const now = await tips(git, target);
     if ("error" in now) throw new NoAnswer(now.error);
@@ -225,7 +274,7 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     await read(planSafetyGitAsync(wt), ["checkout", "--quiet", "--detach", commit]);
     const near = nearestSuites(await coverageNarrowSuites(wt, [...new Set([...prFiles, ...mainFiles])]), SCOPED_COVERAGE_SUITE_CEILING);
     if (near === undefined) throw new NoAnswer(`the changed suites do not fit in a run of ${SCOPED_COVERAGE_SUITE_CEILING}, or there are none`);
-    const red = await runSuites(wt, near.suites, ports);
+    const red = await runSuites(wt, near.suites, ports, slot);
     const ran = { suites: near.suites.length, ...(near.cut.length > 0 ? { partlyTested: near.cut } : {}) };
     if (red !== undefined) return answer("refused", { ...ran, reason: red.slice(0, REASON_CAP) });
     return answer("pass", ran);
@@ -282,5 +331,6 @@ export function outranJudgement(judged: MergedHeadJudgement, moved: MergedHeadMo
 export function mergedHeadLedgerFields(j: MergedHeadJudgement): Record<string, unknown> {
   return { verdict: j.verdict, head_sha: j.headSha, ...(j.mainSha ? { main_sha: j.mainSha } : {}), ...(j.suites !== undefined ? { suites: j.suites } : {}),
     ...(j.partlyTested ? { partly_tested: j.partlyTested } : {}), ...(j.reason ? { reason: j.reason } : {}),
+    ...(j.slot ? { batches: j.slot.batches, slot_waited_ms: j.slot.waitedMs, slot_yields: j.slot.yields } : {}),
     ...(j.elapsedMs !== undefined ? { elapsed_ms: j.elapsedMs } : {}) };
 }

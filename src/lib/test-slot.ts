@@ -2316,7 +2316,7 @@ export const REVIEW_PROOF_SLOT_LABEL = "review-vitest-proof";
  * bound. Past that bound the run starts with NO slot, on top of the slot holder, so its turn has to come first. The last
  * third is room for the review proof then running (three minutes at most) several times over.
  */
-const REVIEWS_FIRST_UNTIL_WAITED_MS = TEST_SLOT_WAIT_BOUND_MS * 2 / 3;
+export const REVIEWS_FIRST_UNTIL_WAITED_MS = TEST_SLOT_WAIT_BOUND_MS * 2 / 3;
 
 /** The price a ticket carries: a finite positive number of ms, or nothing. An unpriced run is never handed a number here. */
 function ticketPrice(costMs: unknown): { costMs?: number } {
