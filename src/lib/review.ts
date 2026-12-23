@@ -5561,6 +5561,7 @@ export function judgeCriterion(
           met = false;
           if (proofFailureOutput === undefined) proofFailureOutput = whitelisted.failureOutput;
           proofLoad = whitelisted.kind === "test" ? whitelisted.executionLoad : undefined;
+          // W1-T17967: with the reviewer's own FAIL the criterion IS unmet (W1-T15607), so say so and keep the objection.
           const objection = classifyDowngrade(semanticClause).text ?? "the FAIL line named no reason";
           reason = `${reason} — NOTE: proof (${whitelisted.kind}: ${whitelisted.label}) ${why}; inconclusive under ` +
             (semantic === false ? `host load — NOTE: reviewer judged the criterion unmet: ${objection}`
