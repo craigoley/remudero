@@ -652,7 +652,7 @@ export function renderFixPrompt(opts: {
     ONE_TEST_SUITE_AT_A_TIME_LINE,
     ...(censusSnapshotEnv ? [
       "When your check tool accepts command arguments, check the edited tree with the harness's read-only census snapshot:",
-      `${censusSnapshotEnv} node scripts/census-precheck.mjs`,
+      `${censusSnapshotEnv} node scripts/census-precheck.mjs --counts-only`,
       `${censusSnapshotEnv} node --test --test-reporter=tap --import tsx --import ./test/setup/tmp-hygiene.ts test/the-affected-suite-reach-ratchet.test.ts`,
       "If your tool only offers run_check(unit_test/typecheck), save your edits and report that limit; the harness runs these census checks before committing.",
       "Repair any census refusal before finishing. NOT MEASURED is not a passing verdict; hosted CI remains required.",
