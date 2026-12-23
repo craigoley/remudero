@@ -41,7 +41,7 @@ export interface IdleStaysUpCtx {
   issues?: IssueGateway;
 }
 
-function readStretch(path: string): IdleStretch | undefined {
+function readStretch(path: string, row: (step: string, fields: Record<string, unknown>) => void): IdleStretch | undefined {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
@@ -52,8 +52,10 @@ function readStretch(path: string): IdleStretch | undefined {
   try {
     const stretch = JSON.parse(text) as IdleStretch;
     return Number.isFinite(stretch.sinceMs) && Number.isFinite(stretch.lastMs) && stretch.reasons ? stretch : undefined;
-  } catch {
-    return undefined; // A damaged record starts a new stretch: the report comes later, never falsely.
+  } catch (e) {
+    // A damaged record starts a new stretch: the report comes later, never falsely.
+    row("daemon.idle_stays_up.record_damaged", { error: String((e as Error)?.message ?? e) });
+    return undefined;
   }
 }
 
@@ -95,7 +97,7 @@ export function idleStaysUpWatch(ctx: IdleStaysUpCtx): IdleStaysUpWatch {
     row("daemon.idle_stays_up.cleared", { issue_url: issueUrl, delivered: failure === undefined, ...(failure !== undefined ? { failure } : {}) });
   };
   const ended = (): void => {
-    const stretch = readStretch(ctx.path);
+    const stretch = readStretch(ctx.path, row);
     if (stretch === undefined) return;
     rmSync(ctx.path, { force: true });
     if (stretch.issueUrl !== undefined) close(stretch.issueUrl);
@@ -104,7 +106,7 @@ export function idleStaysUpWatch(ctx: IdleStaysUpCtx): IdleStaysUpWatch {
     ended,
     staysUp(reason) {
       const now = ctx.clock.now();
-      let stretch = readStretch(ctx.path);
+      let stretch = readStretch(ctx.path, row);
       if (stretch !== undefined && (now < stretch.lastMs || now - stretch.lastMs > IDLE_LOOK_GAP_MS)) {
         ended();
         stretch = undefined;
