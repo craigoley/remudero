@@ -17,19 +17,21 @@ function treeWithScannerAt(subpath: string): string {
   return root;
 }
 
-function runIn(root: string, file: string, code: string) {
-  copyFileSync(join(REPO_ROOT, file), join(root, "module" + file.slice(file.lastIndexOf("."))));
-  return spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd: root, encoding: "utf8" });
+/** Copies `file` alone into the tree and prints `expression` of what it exports, as `loaded`. */
+function runIn(root: string, file: string, expression: string) {
+  const copy = join(root, "module" + file.slice(file.lastIndexOf(".")));
+  copyFileSync(join(REPO_ROOT, file), copy);
+  return spawnSync(process.execPath, ["--input-type=module", "-e", `const loaded = await import(process.argv[1]); console.log(${expression})`, copy], { cwd: root, encoding: "utf8" });
 }
 
 for (const subpath of ["./unstable/ast", "./ast"]) {
   test(`W1-T18433: the daemon's scanner loads from a package that has only ${subpath}`, () => {
     const root = treeWithScannerAt(subpath);
     try {
-      const scanner = runIn(root, "src/lib/typescript-scanner.ts", 'console.log((await import("./module.ts")).createScanner())');
+      const scanner = runIn(root, "src/lib/typescript-scanner.ts", "loaded.createScanner()");
       assert.equal(scanner.stdout.trim(), subpath, scanner.stderr);
       // The merge verdict imports this counter while the daemon starts, so it must load as well.
-      const census = runIn(root, "scripts/fixture-copy-census.mjs", 'console.log(typeof (await import("./module.mjs")).countFixtureCopies)');
+      const census = runIn(root, "scripts/fixture-copy-census.mjs", "typeof loaded.countFixtureCopies");
       assert.equal(census.stdout.trim(), "function", census.stderr);
     } finally {
       rmSync(root, { recursive: true, force: true });
