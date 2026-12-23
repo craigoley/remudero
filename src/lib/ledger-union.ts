@@ -578,6 +578,12 @@ function recordMatchesFilters(row: Record<string, unknown>, opts: LedgerUnionOpt
 /** W1-T4710 — the raw-line form of {@link stepMatches}: a substring pre-check on the JSON-encoded
  *  step name rejects most lines unparsed, then the exact match decides. A torn line has no
  *  verifiable step, so it never survives a step filter. */
+/** True when every step a read asks for is one `store` keeps; a read of every step never is. */
+function storeCoversSteps(store: LedgerRotationLineStore, want: LedgerUnionOptions["step"]): boolean {
+  const wanted = want === undefined ? [] : typeof want === "string" ? [want] : want;
+  return wanted.length > 0 && wanted.every((step) => store.steps.includes(step));
+}
+
 function rawLineStepFilter(want: LedgerUnionOptions["step"]): ((line: string) => boolean) | undefined {
   if (want === undefined) return undefined;
   const needles = (typeof want === "string" ? [want] : want).map((step) => JSON.stringify(step));
@@ -805,9 +811,7 @@ export async function* openLedgerUnion(
   }
   const lineStore = opts.rotationLines;
   if (lineStore !== undefined) {
-    const held = new Set(lineStore.steps);
-    const wanted = opts.step === undefined ? undefined : typeof opts.step === "string" ? [opts.step] : opts.step;
-    if (wanted === undefined || wanted.length === 0 || !wanted.every((step) => held.has(step))) {
+    if (!storeCoversSteps(lineStore, opts.step)) {
       throw new TypeError("openLedgerUnion: rotationLines must hold every step the read asks for");
     }
     if (opts.onMalformedRow || opts.onOversizedRow || opts.exactDedupe || opts.rotationStartOffset) {
@@ -1368,8 +1372,17 @@ const yieldTurn = (): Promise<void> => new Promise<void>((resolve) => setImmedia
  * `untilTs` selects archives by verified row coverage for a closed window. Callers still filter individual rows.
  */
 export async function readLedgerUnionRawLinesAsync(
-  stateDir: string, opts: LedgerUnionRawReadOptions & { untilTs?: string } = {},
+  stateDir: string,
+  /** W1-T18008: `rotationLines` is {@link openLedgerUnion}'s, for a read by `step`; its steps must cover the read's. */
+  opts: LedgerUnionRawReadOptions & { untilTs?: string; rotationLines?: LedgerRotationLineStore } = {},
 ): Promise<LedgerUnionRawRead> {
+  const lineStore = opts.rotationLines;
+  if (lineStore !== undefined && !storeCoversSteps(lineStore, opts.step)) {
+    throw new TypeError("readLedgerUnionRawLinesAsync: rotationLines must hold every step the read asks for");
+  }
+  if (lineStore !== undefined && opts.pattern !== undefined) {
+    throw new TypeError("readLedgerUnionRawLinesAsync: rotationLines cannot serve a pattern");
+  }
   const unread: string[] = [];
   const { rotations, unclassified, auxiliary, cold } = listedLedgerFiles(stateDir, realLedgerFs, (path) => {
     if (opts.refuseIncomplete) unread.push(path);
@@ -1383,11 +1396,18 @@ export async function readLedgerUnionRawLinesAsync(
   // A closed window answers rows inside it and nothing else, whichever file they came from: a row stamped outside
   // the window (or with no readable stamp) is dropped here, so a post-window row in the live file or in an archive
   // read for want of a manifest never reaches the caller.
-  const keepInWindow = opts.keep;
+  // With a store, a rotation read here is captured whole for the store's steps, and only then cut to what this read asks.
+  let captured: string[] | undefined;
+  const asksStep = lineStore === undefined ? undefined : rawLineStepFilter(opts.step);
+  const keepInWindow = asksStep === undefined ? opts.keep : (line: string): boolean => {
+    captured?.push(line);
+    return asksStep(line) && (opts.keep?.(line) ?? true);
+  };
+  const lineOpts = lineStore === undefined ? opts : { ...opts, step: lineStore.steps, keep: keepInWindow };
   const site = memoCreationSite();
   const readSite = rotationReadSite();
-  const { rawLines, scan, checkpoint } = rawLineCollector(maximumTs === undefined ? opts : {
-    ...opts,
+  const { rawLines, scan, checkpoint } = rawLineCollector(maximumTs === undefined ? lineOpts : {
+    ...lineOpts,
     keep: (line: string) => (keepInWindow?.(line) ?? true) && lineStampedWithin(line, minimumTs, maximumTs),
   }, site);
   let filesRead = 0;
@@ -1426,8 +1446,14 @@ export async function readLedgerUnionRawLinesAsync(
         if (Date.parse(minTs ?? "") > maximumTs || (minimumTs !== undefined && Date.parse(maxTs ?? "") < minimumTs)) return;
       }
     }
+    const stored = await lineStore?.get(entry);
+    if (stored !== undefined) {
+      await scanInSlices(Buffer.from(stored.join("\n")));
+      return;
+    }
     let buf: Buffer | undefined;
     const restore = checkpoint();
+    if (lineStore !== undefined) captured = [];
     try {
       if (entry.form === "gzip") filesRead += 1;
       if (entry.form === "gzip") {
@@ -1442,10 +1468,15 @@ export async function readLedgerUnionRawLinesAsync(
     } catch {
       // deliberate: archive read failures are reported through unread rather than thrown, as the sync read does.
       restore();
+      captured = undefined;
       unread.push(entry.path);
       return;
     }
     if (buf !== undefined) await scanInSlices(buf);
+    // Only a rotation read to its end is stored, so a torn read never answers a later one short.
+    const whole = captured;
+    captured = undefined;
+    if (whole !== undefined) await lineStore!.put(entry, whole);
   };
 
   const readLive = async (): Promise<void> => {

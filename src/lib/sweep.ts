@@ -62,6 +62,7 @@ import {
   reservationHandoffNoteLine, reserveTaskIdBlockRemoteAsync, reserveTaskIdRemote, taskIdReservationRef,
   type RemoteReserveAsyncInput, type RemoteReserveDeps,
 } from "./task-id-reservation.js";
+import { mintProductTaskId, OWN_CHECKOUT, productIdFormat, repairTaskIdNamespace } from "./task-id-namespace.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { basename, dirname, join, posix, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14822,7 +14823,7 @@ export async function renumberPlanPrIds(
   deps: Pick<
     BuildSweepEffectsDeps,
     "owner" | "repo" | "log" | "planRepairGitImpl" | "worktreeAddImpl" | "worktreeRemoveImpl" | "planRepairReserveIdImpl" | "ghJsonImpl"
-  >,
+  > & Partial<Pick<BuildSweepEffectsDeps, "config" | "localRepoName">>,
 ): Promise<PlanRepairOutcome> {
   // The build's OWN plan-repair seams (W1-T3390's shard-repair rung cuts its worktree and runs its
   // git through the same members), defaulting as `buildSweepEffects` does — no seam shape of its own.
@@ -14833,7 +14834,9 @@ export async function renumberPlanPrIds(
     planRepairGitImpl: run = prHeadTreeGit(wt),
     worktreeAddImpl: add = worktreeAdd,
     worktreeRemoveImpl: remove = worktreeRemove,
-    planRepairReserveIdImpl: reserveId = (cwd, branch) => reservePlanRepairTaskId(cwd, branch, undefined, log),
+    planRepairReserveIdImpl: reserveId = (cwd, branch) => reservePlanRepairTaskId(cwd, branch, undefined, log,
+      { owner, repo, stateDir: deps.config === undefined ? undefined : join(deps.config.root, "state"),
+        ownRepository: () => ({ owner, repo: deps.localRepoName ?? repo }) }),
     ghJsonImpl: ghApi = ghJson,
   } = deps;
   const git = (cwd: string, args: readonly string[]): string => run("git", ["-C", cwd, ...args]);
@@ -15128,15 +15131,34 @@ export function planRepairGitRun(cwd: string): RemoteReserveDeps["run"] {
 }
 
 /** The allocator (`mintNextTaskId` over the worktree's plan) plus the remote reservation, holder
- *  `filingBranch` — the lane's own head, so task-id-existence's holder check reads it as the filer. */
+ *  `filingBranch` — the lane's own head, so task-id-existence's holder check reads it as the filer.
+ *  W1-T18017: with a `target`, a product repository's id takes the product's own prefix, and a plan destination's W1 id
+ *  is reserved in the instance's own repository, the one every other W1 writer reads. */
 export function reservePlanRepairTaskId(
   worktreePath: string,
   filingBranch: string,
-  run: RemoteReserveDeps["run"] = planRepairGitRun(worktreePath),
+  runImpl?: RemoteReserveDeps["run"],
   log?: (step: string, fields: Record<string, unknown>) => void,
+  target?: PlanRepairIdTarget,
 ): string {
-  const mint = mintNextTaskId({ planPath: join(worktreePath, "plan", "tasks.yaml") });
-  return reserveTaskIdRemote(mint.n, gatedRemoteRefReserver({ run, filingBranch, lane: "plan-repair", log })).taskId;
+  const namespace = target === undefined ? { kind: "core" as const } : repairTaskIdNamespace(worktreePath, target, target.stateDir, target.ownRepository);
+  if (namespace.kind === "refused") throw new Error(namespace.reason);
+  const ownCheckout = target?.ownCheckout ?? OWN_CHECKOUT;
+  const run = runImpl ?? planRepairGitRun(namespace.kind === "destination" ? ownCheckout : worktreePath);
+  const reserver = gatedRemoteRefReserver({ run, filingBranch, lane: "plan-repair", log });
+  if (namespace.kind === "product") return reserveTaskIdRemote(mintProductTaskId(namespace, run, () => []).n, reserver, productIdFormat(namespace)).taskId;
+  const plans = namespace.kind === "destination" ? [ownCheckout, worktreePath] : [worktreePath];
+  return reserveTaskIdRemote(Math.max(...plans.map((root) => mintNextTaskId({ planPath: join(root, "plan", "tasks.yaml") }).n)), reserver).taskId;
+}
+
+/** The repository of the pull request a repair reserves an id for, and the state directory that names the plan destination. */
+export interface PlanRepairIdTarget {
+  owner: string;
+  repo: string;
+  stateDir: string | undefined;
+  /** Test seams: the instance's own repository and the checkout that holds it. */
+  ownRepository?: () => { owner: string; repo: string };
+  ownCheckout?: string;
 }
 
 /** W1-T13830: {@link planRepairGitRun} awaited, over hostWorktreeGitAsync. A non-zero exit is an answer, not a throw. */
@@ -21536,8 +21558,9 @@ function repeatedInconclusiveProofAtInput(
     if ((row.state === "success" || row.state === "failure") && verdict?.cannotEvaluate !== true) byProof.clear();
     if (row.state !== "pending" || typeof row.run_id !== "string") continue;
     const seen = new Set<string>();
-    for (const { proof, proof_exec, load } of verdict?.criteria ?? []) {
-      if (proof_exec !== "inconclusive_load" || typeof proof !== "string" || seen.has(proof)) continue;
+    for (const { proof, proof_exec, load, slotWaitMs } of verdict?.criteria ?? []) {
+      // W1-T18020: a proof that only waited for a test slot never ran, so its wait says nothing about running it again.
+      if (proof_exec !== "inconclusive_load" || slotWaitMs !== undefined || typeof proof !== "string" || seen.has(proof)) continue;
       const recorded = recordedLoad1(load);
       if (recorded === undefined) continue;
       seen.add(proof);
@@ -21723,8 +21746,11 @@ function pendingProofRetryDecision(
     }
   }
 
-  const recorded = inconclusive.map(criterion => recordedLoad1(criterion.load)).filter((n): n is number => n !== undefined);
-  if (recorded.length !== inconclusive.length) return undefined;
+  // W1-T18020: a proof that never got a test slot met no load, so it has no load to fall below: it waits again.
+  const ran = inconclusive.filter(criterion => criterion.slotWaitMs === undefined);
+  if (ran.length === 0) return { cause: "inconclusive-load" };
+  const recorded = ran.map(criterion => recordedLoad1(criterion.load)).filter((n): n is number => n !== undefined);
+  if (recorded.length !== ran.length) return undefined;
   const currentLoad = sample().load1;
   const recordedLoad = Math.min(...recorded);
   if (currentLoad !== undefined && currentLoad < recordedLoad) return { cause: "inconclusive-load" };
