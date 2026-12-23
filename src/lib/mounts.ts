@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { canonicalWorkerProviderId, isWorkerProviderId, WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config.js";
 import { DEFAULT_TASK_CLASS, DESIGN_TASK_CLASS } from "./task-class.js";
@@ -1034,6 +1035,18 @@ export function loadMountsWithFallback(primaryRoot: string, fallbackRoot: string
     if (error instanceof MountsMissingError) throw new MountsMissingError(`${primary} or ${fallback}`);
     throw error;
   }
+}
+
+/** The tree this code runs from, from src/lib and a dist/child-entries bundle alike (run-child.ts's OWN_TREE). */
+const OWN_TREE = fileURLToPath(new URL("../../", import.meta.url));
+
+/**
+ * W1-T17864: the mounts table for a caller that only has `config.root`. On the fleet that folder holds the daemon's
+ * state and no `.remudero/`, so the table of the code that is running answers. A table under `config.root` still wins,
+ * and a malformed one still throws.
+ */
+export function loadMountsForConfigRoot(configRoot: string, ownTree: string = OWN_TREE): Mounts {
+  return loadMountsWithFallback(configRoot, ownTree);
 }
 
 export function loadMounts(path: string, opts: MountsOptions = {}): Mounts {
