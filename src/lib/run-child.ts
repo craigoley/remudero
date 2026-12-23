@@ -1685,7 +1685,7 @@ export async function runDetachedReview(work: DetachedWorkSpec, ctx: { runId: st
     }
     excludeProviders = [...new Set(inputs.excludeProviders as WorkerProviderId[])];
   }
-  // W1-T16175: the sweep's admission, so this child's proofs stop waiting for a slot before the review's ceiling.
+  // W1-T16175: the sweep's admission orders this child's proofs in the line for a slot. Their time runs from this start.
   const code = await reviewLanePr.admitted({}, work.admittedAtMs ?? inputs.admittedAtMs, () =>
     review(String(work.prNumber), typeof inputs.repo === "string" ? ["--repo", inputs.repo] : [], {
       executionMode: "semantic",
@@ -1694,7 +1694,7 @@ export async function runDetachedReview(work: DetachedWorkSpec, ctx: { runId: st
       ...(excludeProviders?.length ? { excludeProviders } : {}),
       ...(inputs.noPassWhenChosen === true ? { noPassWhenChosen: true } : {}),
       ...(ctx.onPhase === undefined ? {} : { onPhase: ctx.onPhase }),
-    }));
+    }), systemClock.now());
   if (code !== 0) {
     throw Object.assign(new Error(`detached review of PR #${work.prNumber} exited with code ${code}`), {
       code: String(code), reasonClass: code === 2 ? "review_withheld" : "review_failed",
