@@ -3244,6 +3244,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     const rubricInput = {
       diff,
       report,
+      headCheckoutDir: args.headCheckoutDir,
       planOnly: computed.planOnly,
       humanAuthored: args.headRefName !== undefined && !isDispatchedRunBranch(args.headRefName),
     };
