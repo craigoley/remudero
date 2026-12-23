@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { runReview, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { requiredSemanticRefusal, RECORD_NOTES_REVIEWER_OUTCOME } from "#src/lib/required-semantic-review.js";
-import { recordNotesOnlyDiff, reviewerOutcome, semanticJudgementRefusal } from "#src/lib/review.js";
+import { postReviewStatusGuarded, recordNotesOnlyDiff, reviewerOutcome, semanticJudgementRefusal, type ReviewVerdict } from "#src/lib/review.js";
 import { classifyReviewerHealthRow } from "#src/lib/reviewer-health.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { CLAUDE_BIN_ENV_OVERRIDE, spawnWorker } from "#src/lib/worker.js";
@@ -159,6 +159,28 @@ test("W1-T18397: the recorded reason certifies the pass and no other missing rev
     assert.ok(semanticJudgementRefusal({ planOnly: false, reviewerOutcome: outcome }), outcome);
     assert.ok(required(outcome), outcome);
   }
+});
+
+test("W1-T18397: the recorded reason certifies the pass and no other missing review does, also when a deterministic review follows it", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t18397-stands-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const verdict: ReviewVerdict = { state: "success", testTheater: false, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
+    criteria: [{ claim: "the record ships", proof: `grep: ships in ${RECORD}`, met: true, floorMet: true, reason: "proof passed", proof_exec: "executed_pass" }],
+    summary: "remudero-review: PASS — 1/1 criteria met" };
+  const followUp = async (standing: string): Promise<{ posts: string[]; state: string | undefined }> => {
+    const ledgerPath = join(mkdtempSync(join(dir, "state-")), "ledger.ndjson");
+    appendLedger(ledgerPath, { run_id: "prior", task_id: "W1-T1", step: "review.posted", state: "success", head_sha: HEAD, pr_url: PR_URL,
+      reviewer_outcome: standing } as Parameters<typeof appendLedger>[1]);
+    const posts: string[] = [];
+    const result = await postReviewStatusGuarded({ owner: "acme", repo: "remudero", sha: HEAD, state: "success", verdict, description: verdict.summary,
+      taskId: "W1-T1", evidence: "executed", ledgerPath, runId: "t18397", prUrl: PR_URL, reviewInputDigest: "v2:t18397",
+      fetchLifecycle: () => ({ merged: false, closed: false }), readReviewStatusHistory: async () => ({ kind: "readable", failures: [] }),
+      fetchCurrentStatusEntry: () => ({ state: "success" }), post: (status) => { posts.push(status.state); },
+      semanticJudgement: { planOnly: false, reviewerOutcome: "not_attempted_deterministic_mode" } });
+    return { posts, state: result.effectiveState };
+  };
+  assert.deepEqual(await followUp(RECORD_NOTES_REVIEWER_OUTCOME), { posts: [], state: "success" }, "the records-only pass stands");
+  assert.deepEqual(await followUp("not_attempted_plan_only"), { posts: ["pending"], state: "pending" }, "control: another missing review does not");
 });
 
 test("W1-T18397: a pass without a reviewer is not a reviewer judgement", () => {

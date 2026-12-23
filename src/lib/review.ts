@@ -15771,10 +15771,10 @@ async function publishSemanticHold(opts: PostReviewStatusGuardedOpts, verdict: R
       effectiveVerdict: { ...verdict, state: "failure", summary: `${FAIL_PREFIX}${refusal}; the standing failure stands`.slice(0, STATUS_DESC_MAX) },
       reason: `${refusal}; the standing remudero-review failure stands` };
   }
-  // W1-T14235 design 5: a semantic pass this head already has stands. A later deterministic caller (the landing review)
+  // W1-T14235 design 5: a semantic pass, or a records-only one (W1-T18397), this head already has stands. A later deterministic caller (the landing review)
   // posts nothing over it; restoring a status its own claim replaced is the sweep's restore, which reads the same row.
   const standing = newestTerminalReviewPostedRow(opts.ledgerPath, opts.sha, opts.prUrl);
-  if (standing?.state === "success" && standing.reviewer_outcome === "success") {
+  if (standing?.state === "success" && semanticJudgementRefusal({ planOnly: false, reviewerOutcome: standing.reviewer_outcome }) === undefined) {
     appendLedger(opts.ledgerPath, { ...row, live_state: live ?? "absent", outcome: "semantic_success_stands",
       ...(typeof standing.run_id === "string" ? { standing_run_id: standing.run_id } : {}) });
     return { posted: false, effectiveState: "success", effectiveVerdict: verdict, semanticHold: refusal,
