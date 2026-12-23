@@ -778,6 +778,10 @@ export function checkProofCommand(
       console.log(`candidates: ${r.files.length} file(s) — ${r.files.join(", ")}`);
       titledFiles = r.files;
       args = narrowNameFilteredArgs(w.args, r.files);
+    } else if (r.status === "unresolvable" && r.files !== undefined) {
+      // W1-T18474: no file holds the title, but these declare one built from a variable. The reviewer runs them alone.
+      console.log(`candidates: ${r.files.length} file(s) whose title is built from a variable — ${r.files.join(", ")}`);
+      args = narrowNameFilteredArgs(w.args, r.files);
     } else {
       console.log(`candidates: ${r.status}${"reason" in r ? ` — ${r.reason}` : ""}`);
       if (r.status === "absent") {
@@ -793,10 +797,7 @@ export function checkProofCommand(
       // including several that drive a real headless browser and hang when the name filter matches
       // none of their tests".
       //
-      // The trigger is not exotic. `resolveNameFilteredCandidates` answers `unresolvable` whenever
-      // `couldBeInterpolatedTitle` is true — i.e. whenever the proof's title merely SHARES A
-      // STATIC CHUNK with any template-literal title in the corpus — which happens in a perfectly
-      // ordinary checkout, and is indistinguishable to the author from a title that simply typo'd.
+      // This is left only for a checkout whose tests could not be read at all.
       //
       // So: report, and decline to be the thing that runs the suite. Everything an author came for
       // (parse kind, the resolution and its reason, the exact argv) is printed either way; only
@@ -1127,7 +1128,7 @@ export function checkProofCommand(
 
     if (baseW.kind === "test" && baseW.nameFiltered && baseW.runner !== "vitest" && !allowFullSuite) {
       const resolution = resolveNameFilteredCandidates(baseCheckoutDir, baseW.label);
-      if (resolution.status === "unresolvable") {
+      if (resolution.status === "unresolvable" && resolution.files === undefined) {
         console.log(`base:       UNKNOWN — unresolvable title; a whole-suite fallback requires ${CHECK_PROOF_FULL_SUITE_FLAG}.`);
         console.log("discrimination: unknown — no unrequested base suite was executed; head verdict stands unchanged.");
         return headExit;
