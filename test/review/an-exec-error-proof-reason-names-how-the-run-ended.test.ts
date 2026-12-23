@@ -51,7 +51,8 @@ async function judgeAsync(t: TestContext, end: RunEnd, priorStart?: number): Pro
   try {
     const verdict = await judgeReviewAsync([criterion], {
       diff: "", report: "", headCheckoutDir: tree, target, proofLedgerPath: ledger, proofDeadlineMs: 3_600_000,
-      sampleLoad: () => ({ load1: 20, cpuPsiSomeAvg10Pct: 10 }),
+      // No CPU pressure: a stopped proof gets no second, longer run (W1-T18435), so the reason names this one.
+      sampleLoad: () => ({ load1: 20, cpuPsiSomeAvg10Pct: 0 }),
       asyncExecProof: (proof, cwd) => execWhitelistedProofAsync(proof, cwd, LIMIT_MS, spawn),
       ...(priorStart === undefined ? {} : { priorInconclusiveStartLoads: new Map([[criterion.proof, priorStart]]) }),
     });
