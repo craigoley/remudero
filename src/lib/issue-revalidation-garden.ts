@@ -750,7 +750,8 @@ export function settledTriageResolution(issue: Pick<RevalidationIssue, "number">
   // The comment's own time: an answer is captured some time after it is written, and a correction can fall between.
   const readUpTo = spoken.filter(carried).map((c) => Date.parse(c.createdAt));
   const first = settlement.replies[0];
-  if (first !== undefined && !first.submission_key?.startsWith("issue#")) readUpTo.push(Date.parse(first.ts));
+  const direct = first?.submission_key ?? "";
+  if (first !== undefined && !direct.startsWith("issue#")) readUpTo.push(Date.parse(first.ts));
   const readAt = Math.max(...readUpTo);
   if (spoken.some((c) => !carried(c) && !(Date.parse(c.createdAt) <= readAt))) return undefined;
   const outcome = status === "rejected" ? "triage found that it needs no new task"
