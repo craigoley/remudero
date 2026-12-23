@@ -11,9 +11,12 @@ import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -34,7 +37,7 @@ import { failedGitAnswer, filedTaskIdAsync, planDestinationPlacesAsync, type Fil
 import { releaseTaskIdReservationAsync, type ReservationReleaseOutcome } from "./task-id-release.js";
 import { reservationHolderBranch, taskIdReservationRef } from "./task-id-reservation.js";
 import { loadPlanFromYaml } from "./plan.js";
-import { readFileIfExists } from "./fs-race-safe.js";
+import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { planDestinationRepository, type PlanDestination, type PlanDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
 import { PLAN_RECONCILE_LANDING_RECORD_LIMIT, planReconcilePrBody, planReconcileProofFor, planReconcileStatusCountProof } from "./plan-reconcile-batch.js";
 import { reconcileShardStatus, requeueShardStatusText } from "./plan-reconcile.js";
@@ -1457,14 +1460,21 @@ export const LANDING_COMPANY_WAIT_MS = 60 * 60_000;
  * triage outcome land at once, and what waits lands with them.
  */
 function waitingSince(rel: string, abs: string): number | undefined {
-  const since = statSync(abs).mtimeMs;
-  if (REVIEW_FINDINGS_FILE.test(rel)) return since;
-  if (!/^plan\/feedback\/review-follow-up-[^/]+\.yaml$/.test(rel)) return undefined;
-  const record = parseYaml(readFileSync(abs, "utf8")) as { status?: unknown; ts?: unknown } | null;
-  if (record?.status !== "new") return undefined;
-  // A rewrite moves the file's time but not the record's own, so a note that is still being updated can't wait for good.
-  const written = Date.parse(String(record.ts));
-  return Number.isNaN(written) ? undefined : Math.min(since, written);
+  const findings = REVIEW_FINDINGS_FILE.test(rel);
+  if (!findings && !/^plan\/feedback\/review-follow-up-[^/]+\.yaml$/.test(rel)) return undefined;
+  // One descriptor for both reads: a note replaced in between would pair one note's time with another's words.
+  const fd = openSync(abs, "r");
+  try {
+    const since = fstatSync(fd).mtimeMs;
+    if (findings) return since;
+    const record = parseYaml(readFileSync(fd, "utf8")) as { status?: unknown; ts?: unknown } | null;
+    if (record?.status !== "new") return undefined;
+    // A rewrite moves the file's time but not the record's own, so a note that is still being updated can't wait for good.
+    const written = Date.parse(String(record.ts));
+    return Number.isNaN(written) ? undefined : Math.min(since, written);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** W1-T18368: set while every pending file may wait and none has waited the bound; otherwise all of them land together. */
@@ -1811,9 +1821,7 @@ function queueReviewFindings(stateDir: string, relPath: string, content: string,
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
   try {
     if (!(clock.now() - Date.parse(readFileSync(findingsSweepMark(stateRoot), "utf8")) < LANDING_COMPANY_WAIT_MS)) return false;
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(`${abs}.${process.pid}.tmp`, content, "utf8");
-    renameSync(`${abs}.${process.pid}.tmp`, abs);
+    writeAtomic(abs, content);
     return true;
   } catch {
     return false; // no mark or no room for the file: the findings land at once, as they did before the queue
