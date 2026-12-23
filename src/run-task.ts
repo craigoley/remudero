@@ -10259,6 +10259,7 @@ export async function withInflightRunLock<T>(
  *  since a census refusal is also a failed push. Anything unrecognised stays the generic `run-error`. */
 export function runErrorCause(err: unknown): RunErrorCause {
   if (err instanceof SubscriptionOnlyRefusedError) return "subscription-only-refused";
+  if (isModuleLoadError(err)) return "harness-module-unresolved"; // W1-T9854: the environment's failure, never the task's
   const text = String((err as Error)?.message ?? err);
   if (/^census-precheck:/m.test(text)) return "census-refused-push";
   if (err instanceof PushAuthRefusedError) return "push-auth-refused";
@@ -44088,7 +44089,7 @@ import { type RunChildMode } from "./lib/policy.js";
 import {
   escalateRunChildContract, type RunChildContractEscalation, type RunChildModeDecision, type RunChildModeEvidence,
 } from "./lib/run-child-mode.js";
-import type { RunChildSpecOptions } from "./lib/run-child-contract.js";
+import { isModuleLoadError, type RunChildSpecOptions } from "./lib/run-child-contract.js";
 import { formatTail } from "./lib/proofExecutor.js";
 import { type BoardReviewItemsIo, type ClassifiedOpenPrView, type EscalationIntake, MAX_RETAINED_REMEDY_LINES, type PlanFilingClassificationEvent, type PlanFilingClassificationSource, RETAINED_REMEDY_HEADER, REVIEW_CTX, type RollupCheck, type StrikeRegime, type TickReadOptions, attachPostedGateIds, buildCreditCandidates, buildEscalationReconcileCandidates, buildEscalationReconcileCandidatesAsync, buildOpenPrViewsAsync, createTickReadProducer, creditIsReconcilable, defaultBoardReviewItems, fetchCiFailures, fetchCiFailuresAsync, mergeLogEvidenceByRoot, openPrViewSteps, openPrsWithPostedIdsSteps, readQuestionsNdjson, remedyGeneratorNamedInLog, syncBoardReviewOpenPrs } from "./lib/tick-read-worker.js";
 export { hashInstallInputs, installHashMarkerPath };

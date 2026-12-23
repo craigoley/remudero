@@ -1181,6 +1181,7 @@ export type RunErrorCause =
   | "github-read-failed"
   | "base-proof-refused"
   | "subscription-only-refused"
+  | "harness-module-unresolved"
   | "run-error";
 
 export type InheritedCensusContext =

@@ -33,7 +33,7 @@ import {
   readRunChildPolicy, runChildModeFor, runChildModeWindow, RUN_CHILD_ADOPTION_PASS_STEP, type RunChildModeEvidence, type RunChildModeTracker,
 } from "./run-child-mode.js";
 import {
-  RUN_CHILD_SCHEMA, classifyRunDir, fromRunChildFailure, isTerminalState, readSpec, readStatus, realRunChildProbe, runDir, writeSpec, writeStatus,
+  RUN_CHILD_SCHEMA, RUN_CHILD_STATUS_FILE, classifyRunDir, fromRunChildFailure, isTerminalState, moduleLoadLoss, readSpec, readStatus, realRunChildProbe, runDir, writeSpec, writeStatus,
   type RunChildEntryKind, type RunChildFailureClass, type RunChildProbe, type RunChildSpec, type RunChildSpecOptions, type RunChildStatus,
   type RunDirClassification,
 } from "./run-child-contract.js";
@@ -1216,6 +1216,7 @@ function awaitRunChild(a: AwaitRunChild): Promise<RunResult> {
     const lost = (detail: string): void => {
       if (done) return;
       let settlementError: string | undefined;
+      const started = existsSync(join(a.dir, RUN_CHILD_STATUS_FILE)); // read before the parent writes that file itself
       try {
         recordParentSettlement(a.dir, detail, a.child?.pid, a.entryKind, a.probe);
       } catch (error) {
@@ -1223,12 +1224,19 @@ function awaitRunChild(a: AwaitRunChild): Promise<RunResult> {
         settlementError = reason;
       }
       finish(() => {
+        const stderrTail = readFileTail(stderrPath);
         a.log(RUN_CHILD_LOST_STEP, {
           task_id: a.taskId, run_id: a.runId, detail, exit_code: exit?.code ?? null, exit_signal: exit?.signal ?? null,
-          stderr_tail: readFileTail(stderrPath),
+          stderr_tail: stderrTail,
           ...(settlementError === undefined ? {} : { settlement_error: settlementError }),
         });
-        reject(new RunChildLostError(`run child ${a.runId} lost: ${detail}`, classifyRunChildLoss({ detail, stderr_tail: readFileTail(stderrPath) })));
+        const loss = classifyRunChildLoss({ detail, stderr_tail: stderrTail });
+        // W1-T9854: a child that could not load its modules never started. Its engine failed it, so the daemon waits and tries
+        // again; the row above still counts it as lost. The message names no run: the daemon reports each cause once.
+        const unloadable = started ? undefined : moduleLoadLoss(stderrTail);
+        reject(unloadable === undefined
+          ? new RunChildLostError(`run child ${a.runId} lost: ${detail}`, loss)
+          : Object.assign(new RunChildLostError(`run child lost: ${unloadable}`, loss), { reasonClass: "blocked_toolchain" as const }));
       });
     };
     const settleTerminal = (status: RunChildStatus): void => {
