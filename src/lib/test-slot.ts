@@ -66,6 +66,8 @@ export const TEST_SLOT_LEASE_MS = 90 * 60_000;
 const TEST_SLOT_POLL_MS = 5_000;
 /** W1-T18338: how long an ended hold waits before it asks again for its slot's guard, which another process holds for milliseconds. */
 const TEST_SLOT_RELEASE_RETRY_MS = 250;
+/** A release that keeps failing asks less and less often, down to once a minute, so a lasting disk fault adds no load. */
+const TEST_SLOT_RELEASE_RETRY_MAX_MS = 60_000;
 /** BACKSTOP: an exiting process has no later turn, so it waits here for the guard, at most a second in all. */
 const TEST_SLOT_EXIT_RELEASE_TRIES = 100;
 /** Covered descendants inherit the existing parent claim, including the reservation nonce and process start. */
@@ -3124,10 +3126,11 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             /** W1-T18338: set while an ended hold waits for the slot's guard; the record stays ours until it is gone. */
             let releaseRetry: NodeJS.Timeout | undefined;
             let endedAt: number | undefined;
+            let retryMs = TEST_SLOT_RELEASE_RETRY_MS, releaseReported = false, refreshReported = false;
             const close = (): void => {
               if (closed) return;
               closed = true;
-              clearInterval(releaseRetry);
+              clearTimeout(releaseRetry);
               leaveExit();
               closeSync(fd);
             };
@@ -3146,7 +3149,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             // INVARIANT marked-work-keeps-its-slot: a work identity covers a tree that can outlive this process.
             if (!privateWriter && (opts.pid ?? process.pid) === process.pid) leaveExit = releaseSlotAtExit(() => {
               exiting = true;
-              try { if (releaseRetry !== undefined || readTestSlotHolder(path, fstatSync(fd))?.workIdentity === undefined) admittedLease?.release(); }
+              try { if (endedAt !== undefined || readTestSlotHolder(path, fstatSync(fd))?.workIdentity === undefined) admittedLease?.release(); }
               catch (error) { cleanupLog({ step: "test_slot.release_failed", label, path, error: String(error) }); }
             });
             return admittedLease = {
@@ -3170,7 +3173,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                 }
               },
               refresh: () => {
-                if (!held || releaseRetry !== undefined) return;
+                if (!held || endedAt !== undefined) return;
                 const refreshMutation = acquireSlotMutation(path);
                 if (refreshMutation.state !== "acquired") {
                   log(JSON.stringify({ step: "test_slot.refresh_deferred", label, path })); return;
@@ -3180,14 +3183,21 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                   const current = readTestSlotHolder(path, fstatSync(fd));
                   if (!current) throw new Error("owned reservation became unreadable during refresh");
                   writeRecord(JSON.stringify({ ...current, heartbeatAt: clock.iso() }));
+                  refreshReported = false;
                 } catch (error) {
+                  // The record is still there: a hold forgotten here could never be given back while this process lives.
+                  if (!privateWriter && (error as NodeJS.ErrnoException).code !== "ENOENT") {
+                    if (!refreshReported) cleanupLog({ step: "test_slot.refresh_failed", label, path, error: String(error) });
+                    refreshReported = true;
+                    return;
+                  }
                   held = false; close(); cleanupLog({ step: "test_slot.refresh_failed", label, path, error: String(error) });
                 } finally { finishMutation(refreshMutation); }
               },
               release: () => {
                 if (!held) return;
                 endedAt ??= clock.now();
-                let lastError: unknown, guardBusy = false;
+                let lastError: unknown, guardBusy = false, recordGone = false;
                 // BACKSTOP: three immediate attempts cover a transient read/unlink failure, never an unbounded wait.
                 for (let n = 0; n < (exiting ? TEST_SLOT_EXIT_RELEASE_TRIES : 3); n += 1) {
                   const releaseMutation = acquireSlotMutation(path);
@@ -3216,16 +3226,19 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                   } catch (error) {
                     // Preserve the latest failure for the bounded terminal cleanup receipt.
                     lastError = error;
+                    recordGone = (error as NodeJS.ErrnoException).code === "ENOENT";
                   }
                   finally { finishMutation(releaseMutation); }
                 }
-                // W1-T18338: a waiter that polls holds the guard for milliseconds. Giving up here would leave this living
-                // process's record in place, and no sweep may free that. So the hold ends when the guard is free.
-                if (guardBusy && !privateWriter && !exiting) {
-                  if (releaseRetry === undefined) {
-                    cleanupLog({ step: "test_slot.cleanup_incomplete", label, path, retryMs: TEST_SLOT_RELEASE_RETRY_MS, error: String(lastError) });
-                    releaseRetry = setInterval(() => admittedLease?.release(), TEST_SLOT_RELEASE_RETRY_MS).unref();
-                  }
+                // W1-T18338: giving up here would leave this living process's record in place, and no sweep may free that. So the
+                // hold ends when a later try succeeds. A waiter that polls holds the guard for milliseconds; any other failure
+                // waits twice as long each time.
+                if (!recordGone && !privateWriter && !exiting) {
+                  clearTimeout(releaseRetry);
+                  retryMs = guardBusy ? TEST_SLOT_RELEASE_RETRY_MS : Math.min(retryMs * 2, TEST_SLOT_RELEASE_RETRY_MAX_MS);
+                  if (!releaseReported) cleanupLog({ step: "test_slot.cleanup_incomplete", label, path, retryMs, error: String(lastError) });
+                  releaseReported = true;
+                  releaseRetry = setTimeout(() => admittedLease?.release(), retryMs).unref();
                   return;
                 }
                 const terminalMutation = acquireSlotMutation(path);
