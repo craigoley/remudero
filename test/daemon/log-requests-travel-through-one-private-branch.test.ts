@@ -245,3 +245,28 @@ test("W1-T18063 criterion 8: invariant:answers-change-nothing: only the log-requ
     assert.ok(thrown.steps.includes(LOG_REQUEST_PASS_FAILED_STEP));
   });
 });
+
+test("W1-T18284: a request that was there first is answered before a later one with an earlier name", async () => {
+  const w = world();
+  const tick = w.daemon({ run: async (text) => {
+    if (w.ran.push(text) === 1) await w.put({ "a-later": ASK });
+    return ANSWER;
+  } });
+  await w.put({ "m-first": ASK, "z-second": ASK });
+  const order: unknown[] = [];
+  for (let i = 0; i < 3; i++) order.push((await tick() as { id?: string }).id);
+  assert.deepEqual(order, ["m-first", "z-second", "a-later"]);
+});
+
+test("W1-T18284: a request that waits for memory does not hold back a smaller one", async () => {
+  const w = world();
+  const day = { ...ASK, since: "2026-12-19T12:00:00Z" };
+  const free = { bytes: LOG_REQUEST_LIGHT_START_BYTES };
+  const tick = w.daemon({ headroom: () => free.bytes });
+  await w.put({ "a-wide": ASK, "b-day": day });
+  assert.deepEqual(await tick(), { state: "closed", id: "b-day", outcome: "answered" });
+  assert.equal(w.seen("a-wide")!.state, "waiting for memory");
+  assert.equal((await tick()).state, "waiting");
+  free.bytes = LOG_REQUEST_START_BYTES;
+  assert.deepEqual(await tick(), { state: "closed", id: "a-wide", outcome: "answered" });
+});
