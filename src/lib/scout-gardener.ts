@@ -208,16 +208,23 @@ export function countScoutStepLiterals(path: string, text: string, step: string,
     if (scanner.getTokenEnd() <= scanner.getTokenStart()) {
       throw new Error(`scout gardener: source scanner did not advance in ${path} at ${scanner.getTokenStart()}`);
     }
-    const writes = previous === ":" ? beforePrevious === "step"
-      : previous === "(" ? /^(?:[\w$]+|\?\.)$/.test(beforePrevious) && !STEP_READER_CALL.test(beforePrevious) : /^(?:=|\?|return)$/.test(previous);
-    if ((token === SyntaxKind.StringLiteral || token === SyntaxKind.NoSubstitutionTemplateLiteral) && scanner.getTokenValue() === step && (!logged || writes)) count++;
+    const writes = (): boolean => previous === ":" ? beforePrevious === "step"
+      : previous === "(" ? callWritesRow(beforePrevious, scanner) : /^(?:=|\?|return)$/.test(previous);
+    if ((token === SyntaxKind.StringLiteral || token === SyntaxKind.NoSubstitutionTemplateLiteral) && scanner.getTokenValue() === step && (!logged || writes())) count++;
     if (ending && token === SyntaxKind.TemplateTail && scanner.getTokenValue() === `.${step}`) count++;
     beforePrevious = previous;
     previous = scanner.getTokenText();
   }
   return count;
 }
-/** Calls that take a step name to look rows up, not to write one. */
+/** Is the literal just scanned the step of a call that writes a row? Such a call passes the row's fields after the name; a
+ *  look-up helper, whatever its name (`last("…")?.violations`), takes the name alone. Only a `log` writes without fields. */
+function callWritesRow(callee: string, scanner: ReturnType<typeof createScanner>): boolean {
+  if (!/^(?:[\w$]+|\?\.)$/.test(callee) || STEP_READER_CALL.test(callee)) return false;
+  return /log$/i.test(callee) || scanner.lookAhead(() => scanner.scan()) === SyntaxKind.CommaToken;
+}
+
+/** Calls that take a step name to look rows up, not to write one, also when an argument follows it. */
 const STEP_READER_CALL = /^(?:if|while|switch|return|includes|has|get|test|startsWith|endsWith|indexOf|add|Set|Map)$/;
 
 /**
