@@ -317,6 +317,10 @@ export function endedByTotalBackstop(error: Error | undefined): boolean {
   return (error as { ranOutOfTime?: unknown } | undefined)?.ranOutOfTime === true;
 }
 
+/** W1-T18486: how long the output pipes stay open after the command itself has exited. A process that left the command's
+ *  group can hold them for as long as it lives, past both limits, and the group kill can't reach it. */
+const OUTPUT_AFTER_EXIT_MS = 5_000;
+
 /** Run one bounded prepublish subprocess. Exported so its real process controls stay regression-tested. */
 export function runRetroPrepublishCommand(
   command: string,
@@ -330,6 +334,7 @@ export function runRetroPrepublishCommand(
     let processError: Error | undefined;
     let cleanupError: Error | undefined;
     let escalation: ReturnType<typeof setTimeout> | undefined;
+    let drain: ReturnType<typeof setTimeout> | undefined;
     let exited = false;
     const child = spawn(command, args, {
       cwd: options.cwd,
@@ -373,6 +378,17 @@ export function runRetroPrepublishCommand(
     };
     child.stdout.on("data", (chunk: Buffer) => { capture("stdout", chunk); armStallBound(); });
     child.stderr.on("data", (chunk: Buffer) => { capture("stderr", chunk); armStallBound(); });
+    // W1-T18486: once the command has exited it has its verdict. What still holds its pipes can neither turn that into a
+    // time limit nor keep it back.
+    const closePipes = (): void => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    child.once("exit", () => {
+      clearTimeout(timer);
+      clearTimeout(backstop);
+      drain = setTimeout(closePipes, OUTPUT_AFTER_EXIT_MS);
+    });
     child.once("error", (error) => {
       processError ??= error;
     });
@@ -384,7 +400,7 @@ export function runRetroPrepublishCommand(
     let timer: ReturnType<typeof setTimeout> | undefined;
     const armStallBound = (): void => {
       if (timer) clearTimeout(timer);
-      if (processError) return;
+      if (processError || exited) return;
       timer = setTimeout(() => {
         if (!processError) {
           const elapsedMs = Date.now() - startedAt;
@@ -435,6 +451,7 @@ export function runRetroPrepublishCommand(
       clearTimeout(timer);
       clearTimeout(backstop);
       clearTimeout(escalation);
+      clearTimeout(drain);
       options.signal?.removeEventListener("abort", yieldToRecycle);
       if (!exited) signalOwnedGroup("SIGKILL"); // Spawn failure can close without an exit event.
       // Wait for actual command closure. A denied signal never invents a death/lease-release
@@ -740,6 +757,7 @@ async function runAttempt(
   signal?: AbortSignal,
   runFirst: readonly string[] = [],
   suiteReadsPath?: string,
+  onSlotWait?: (row: Record<string, unknown>) => void,
 ): Promise<AttemptResult> {
   const startedAt = now();
   const testSlot = deps?.testSlot;
@@ -790,8 +808,20 @@ async function runAttempt(
   const traceDir = reads ? mkdtempSync(join(deps?.tmpRoot ?? tmpdir(), "rmd-retro-reads-")) : undefined;
   let heartbeat: { stop(coveredWorkEnded: boolean): void } | undefined;
   const takeSlot = async (): Promise<void> => {
-    slot = await acquireTestSlotAsync("retro-preflight:plan-reading-suites", { perFileBytes: TEST_FILE_PEAK_BYTES, ...testSlot });
+    // W1-T18486: this wait can take most of an hour. Its start and end are ledgered, and a recycle's PAUSE ends it.
+    const toStderr = (line: string): void => void process.stderr.write(`${line}\n`);
+    let waited = false;
+    const log = (line: string): void => {
+      (testSlot?.log ?? toStderr)(line);
+      const row = JSON.parse(line) as Record<string, unknown>;
+      if (row.step !== "test_slot.waiting") return;
+      waited = true;
+      onSlotWait?.({ state: "waiting", holders: row.holders, position: row.position ?? null, ahead: row.ahead ?? [] });
+    };
+    slot = await acquireTestSlotAsync("retro-preflight:plan-reading-suites", { perFileBytes: TEST_FILE_PEAK_BYTES,
+      ...(testSlot?.log ? {} : { say: toStderr }), ...testSlot, log, ...(signal ? { signal } : {}) });
     slotWaitedMs += slot.waitedMs;
+    if (waited) onSlotWait?.({ state: "ended", outcome: slot.outcome, waited_ms: slot.waitedMs });
     if (!testSlotExecutionAllowed(slot)) throw new Error(`retro preflight NOT_RUN (${slot.note})`);
     if (slot.heartbeat) {
       try {
@@ -883,6 +913,10 @@ async function runAttempt(
       batches.leftToCi = waiting.map(({ suite }) => suite).sort();
     }
     batches.leftToCi = [...batches.leftToCi, ...enumeration.suites.filter((suite) => !picked.includes(suite))].sort();
+  } catch (error) {
+    // A PAUSE ended the wait for the slot. The caller reads the same signal and answers with a yield.
+    if (!signal?.aborted || error !== signal.reason) throw error;
+    return { ok: false, suiteCount: enumeration.suites.length, elapsedMs: Math.max(0, now() - startedAt), selection };
   } finally {
     // Pass, fail, timeout and spawn error all leave through here.
     if (traceDir) rmSync(traceDir, { recursive: true, force: true });
@@ -1080,7 +1114,8 @@ export async function runRetroPrepublishPreflight(
   const before = yielded(0, 0, false);
   if (before) return before;
   const first = await runAttempt(opts.worktreePath, run, now, opts.deps, logStart(opts, 1),
-    row => { opts.log("retro.preflight_slot_heartbeat", row); }, opts.signal, [], opts.suiteReadsPath);
+    row => { opts.log("retro.preflight_slot_heartbeat", row); }, opts.signal, [], opts.suiteReadsPath,
+    row => { opts.log("retro.preflight_slot_wait", { attempt: 1, ...row }); });
   const firstYield = first.ok ? undefined : yielded(1, first.suiteCount, false);
   if (firstYield) return firstYield;
   logAttempt(opts, 1, first);
@@ -1149,7 +1184,8 @@ export async function runRetroPrepublishPreflight(
 
   const second = await runAttempt(opts.worktreePath, run, now, opts.deps, logStart(opts, 2),
     // The batch that failed runs first, so the repair is checked before time can run out.
-    row => { opts.log("retro.preflight_slot_heartbeat", row); }, opts.signal, first.batches?.lastBatch, opts.suiteReadsPath);
+    row => { opts.log("retro.preflight_slot_heartbeat", row); }, opts.signal, first.batches?.lastBatch, opts.suiteReadsPath,
+    row => { opts.log("retro.preflight_slot_wait", { attempt: 2, ...row }); });
   const secondYield = second.ok ? undefined : yielded(2, second.suiteCount, true);
   if (secondYield) return secondYield;
   logAttempt(opts, 2, second);
