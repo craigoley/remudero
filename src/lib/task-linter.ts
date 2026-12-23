@@ -1747,7 +1747,7 @@ export function workflowPaths(t: Task): string[] {
  *  `operator_build: true` acknowledges the wait and lifts this finding, never the hold. */
 function operatorBuildViolations(task: Task, opts: LintOpts): LintViolation[] {
   if (opts.blockedDisposition === undefined || NON_OPEN_FILING_STATUSES.has(task.status)) return [];
-  if ((task as { operator_build?: unknown }).operator_build === true) return [];
+  if (task.operator_build === true) return [];
   const paths = workflowPaths(task);
   if (paths.length === 0) return [];
   const one = paths.length === 1;

@@ -56,11 +56,11 @@ test("W1-T13159 criterion 1: a new or changed record with a workflow path gets o
 });
 
 test("W1-T13159 criterion 1: a record that declares operator_build: true has acknowledged the wait and gets no finding", () => {
-  const acknowledged = { ...record("W1-T1"), operator_build: true };
-  assert.deepEqual(findings(acknowledged), []);
-  for (const value of [false, "true", undefined]) {
-    assert.equal(findings({ ...record("W1-T1"), operator_build: value } as Task).length, 1, `${String(value)} is not an acknowledgement`);
+  assert.deepEqual(findings(record("W1-T1", { operator_build: true })), [], "the plan loader keeps the field");
+  for (const value of [false, "true"]) {
+    assert.equal(findings(record("W1-T1", { operator_build: value })).length, 1, `${JSON.stringify(value)} is not an acknowledgement`);
   }
+  assert.ok(!("operator_build" in record("W1-T1")), "a record that declares none carries no new key, so its pins stay as they were");
 });
 
 test("W1-T13159 criterion 1: the finding never refuses a filing, and it stays silent where nothing is being filed", () => {
@@ -237,7 +237,7 @@ test("W1-T13159 criterion 3: held ops-catalog tasks are counted, and none of the
 test("W1-T13159 criterion 4: a task with a workflow path is never dispatched, whatever else its record says", async () => {
   const plain = record("W1-T9", { files: ["src/x.ts", "docs/.github/workflows/not-one.md"] });
   const over: Record<string, unknown>[] = [{}, { priority: 0 }, { verify: "human" }, { expedite: "now" }, { files: ["./.github/workflows/a.yml"] }];
-  const held = over.map((fields, i) => ({ ...record(`W1-T${i + 1}`, fields), operator_build: true }));
+  const held = over.map((fields, i) => record(`W1-T${i + 1}`, { ...fields, operator_build: true }));
   const plan = planOf(...held, plain);
   const opts: drain.NextRunnableOpts = { releasedIds: new Set(held.map((task) => task.id)) };
   assert.deepEqual(drain.runnableCandidates(plan, () => false, 9, opts).map((task) => task.id), ["W1-T9"]);
