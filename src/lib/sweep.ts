@@ -17680,13 +17680,15 @@ interface RedRefreshHold { reason: string; refreshedFrom: string; issueUrl: stri
 /** W1-T10338 — THE RED HEADS A REFRESH CANNOT HELP: the fix rung's newest row stands down on an escalation that is still
  *  open, and this fleet's own refresh made the head and left the same checks red. The head is joined to its refresh by the
  *  replaced head: a requested update there, and a two-parent merge onto it, read from a recorded row or else from GitHub.
- *  A row that is missing or rotated away, or a read that fails, holds nothing: the refresh is admitted as before. */
+ *  A row that is missing or rotated away, or a read that fails, holds nothing: the refresh is admitted as before, and its
+ *  decision row carries a failed parent read as `hold_unread`. */
 async function redRefreshHolds(
   deps: Pick<SweepDeps, "readOpenEscalations" | "readCommitParents" | "log">,
   openPrs: readonly OpenPrView[],
   lines: readonly Record<string, unknown>[],
-): Promise<Map<number, RedRefreshHold>> {
+): Promise<{ holds: Map<number, RedRefreshHold>; unread: Map<number, string> }> {
   const holds = new Map<number, RedRefreshHold>();
+  const unread = new Map<number, string>();
   const taken = new Map<string, Record<string, unknown>>();
   const outcomes = new Map<string, unknown>();
   const updated = new Set<string>();
@@ -17708,7 +17710,7 @@ async function redRefreshHolds(
     try {
       return new Set((await deps.readOpenEscalations?.() ?? []).map((issue) => issue.url));
     } catch (error) {
-      deps.log?.("sweep.red_refresh_hold.unread", { read: "open escalations", error: String((error as Error)?.message ?? error) });
+      deps.log?.("sweep.open_escalations.read_error", { reason: String(error) });
       return new Set();
     }
   };
@@ -17737,7 +17739,7 @@ async function redRefreshHolds(
         const parents = await deps.readCommitParents?.(pr, pr.headSha);
         from = parents?.length === 2 ? parents[0] : undefined;
       } catch (error) {
-        deps.log?.("sweep.red_refresh_hold.unread", { read: "head parents", pr_number: pr.prNumber, error: String((error as Error)?.message ?? error) });
+        unread.set(pr.prNumber, `head parents: ${String((error as Error)?.message ?? error)}`);
       }
     }
     if (from === undefined || !stayedRed(from)) continue;
@@ -17745,7 +17747,7 @@ async function redRefreshHolds(
       reason: `not refreshed again: the fix rung stands down on the open escalation ${issueUrl}, and the refresh of ` +
         `${from.slice(0, 9)} that made this head left ${red.join(", ")} red` });
   }
-  return holds;
+  return { holds, unread };
 }
 
 export async function buildRefreshValueGate(
@@ -17784,7 +17786,8 @@ export async function buildRefreshValueGate(
       judge, queueDepth, benefitWeight, ciMinutes });
     return { facts, ciInFlight, value };
   };
-  const redHolds = inert ? new Map<number, RedRefreshHold>() : await redRefreshHolds(deps, openPrs, ledgerLines);
+  const { holds: redHolds, unread: holdUnread } = inert ? { holds: new Map<number, RedRefreshHold>(), unread: new Map<number, string>() }
+    : await redRefreshHolds(deps, openPrs, ledgerLines);
   // The update-branch slot is bounded always. A base-fixed press is bounded unless main's fix clears every red check: then the
   // red set is about to change. Every other repair answers a fault that was main's own, so it keeps its trigger.
   const redHoldFor = (view: OpenPrView, path: RefreshPath, fixedChecks?: readonly string[]): RedRefreshHold | undefined =>
@@ -17860,7 +17863,8 @@ export async function buildRefreshValueGate(
       }
       const row = { ...refreshDecidedRow({ runId: deps.runId, taskId: c.taskId, prNumber: view.prNumber, headSha: view.headSha, path,
         value: decided.value, overlapFiles: decided.facts.files, strict, ciInFlight: decided.ciInFlight, judge, judgeError,
-        requestId, forcedBy, updateReason: c.updateReason, nowMs }), ...(decided.value.decision === "refresh" ? { red_checks: refreshRedChecks(view) } : {}) };
+        requestId, forcedBy, updateReason: c.updateReason, nowMs }), ...(decided.value.decision === "refresh" ? { red_checks: refreshRedChecks(view),
+          ...(holdUnread.has(view.prNumber) ? { hold_unread: holdUnread.get(view.prNumber) } : {}) } : {}) };
       if (requestId !== undefined || decided.value.decision === "refresh" || !written.has(rowKey(row))) {
         written.add(rowKey(row));
         appendLine(deps.ledgerPath, row as Record<string, unknown> & { run_id: string; task_id: string; step: string });

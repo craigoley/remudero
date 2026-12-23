@@ -290,6 +290,8 @@ test("W1-T10338: missing, rotated or unreadable evidence admits the refresh, as 
     lose(b);
     await b.pass(view(SECOND, name === "no red check is named" ? [] : [bodyRed]), over);
     assert.deepEqual(b.updated, [FIRST, SECOND], name);
+    const unread = name === "the parents read fails" ? "head parents: 502" : undefined;
+    assert.equal(b.decided(SECOND).at(-1)?.hold_unread, unread, `${name}: the decision row says which read failed`);
   }
 
   // The light admission reads the escalations itself, so its own failed read is logged and releases too.
@@ -300,5 +302,5 @@ test("W1-T10338: missing, rotated or unreadable evidence admits the refresh, as 
     await light.light(view(SECOND, both), { readOpenEscalations: () => { throw new Error("502"); }, log: (step) => { logged.push(step); } });
   }
   assert.deepEqual(light.updated, [FIRST, SECOND]);
-  assert.ok(logged.includes("sweep.red_refresh_hold.unread"));
+  assert.ok(logged.includes("sweep.open_escalations.read_error"));
 });
