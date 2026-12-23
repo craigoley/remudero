@@ -402,7 +402,7 @@ test("the judge counts a filed step the way the scout does", (t: TestContext) =>
     const stateDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}scout-waits-`));
     t.after(() => rmSync(stateDir, { recursive: true, force: true }));
     writeFileSync(join(stateDir, "ledger.ndjson"), remedies.map((remedy, i) => `${JSON.stringify({
-      step: "automerge.direct_merge_preflight_refused", ts: fixedClock(now - (i + 1) * 3_600_000).iso(), pr_number: i, prior_head_sha: `h${i}`, remedy,
+      step: "automerge.direct_merge_preflight_refused", ts: fixedClock(now - (i + 1) * 3_600_000).iso(), pr_number: i, prior_head_sha: `h${i}`, remedy, reason: "own_files_held",
     })}\n`).join(""));
     const task = { id: "W1-T9002", origin: "scout:automerge.direct_merge_preflight_refused" } as never;
     return productionMechanicalPort({ repoRoot: stateDir, stateDir, clock: fixedClock(now) }).read([task]).symptom(task)?.count;
