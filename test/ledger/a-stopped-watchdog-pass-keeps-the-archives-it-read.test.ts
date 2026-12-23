@@ -6,8 +6,8 @@ import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import {
-  DRAIN_MEMO_FILENAME, DRAIN_MEMO_SAVE_EVERY_MS, DRAIN_MEMO_VERSION, DRAIN_READ_STOP_AFTER_MS, PROGRESS_WATCHDOG_DRAIN_STEPS,
-  readProgressWatchdogDrain, readProgressWatchdogDrainRows,
+  DRAIN_MEMO_FILENAME, DRAIN_MEMO_SAVE_EVERY_MS, DRAIN_MEMO_VERSION, DRAIN_READ_STOP_AFTER_MS, FIX_ROUND_SAMPLES, FIX_ROUND_WINDOW_MS,
+  PROGRESS_WATCHDOG_DRAIN_STEPS, readProgressWatchdogDrain, readProgressWatchdogDrainRows, readRecentFixRounds,
 } from "#src/lib/progress-watchdog-drain-memo.js";
 import { readLedgerUnionRecordsSync, realLedgerFs, type LedgerGrepFsDeps } from "#src/lib/ledger-union.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -128,4 +128,75 @@ test("W1-T18334 criterion 4: invariant:a-save-never-shrinks-the-memo: a save kee
   const changed = counting();
   assert.deepEqual(readProgressWatchdogDrainRows(dir, changed.fs), wholeRead(dir));
   assert.deepEqual(changed.reads, [archive(2)]);
+});
+
+test("W1-T18334 criterion 5: a line that names none of the steps is not parsed", (t) => {
+  const dir = fixture(t);
+  const other = Array.from({ length: 50 }, (_, i) => JSON.stringify({ ts: "2026-01-07T01:00:00.000Z", step: "sweep.disposed", n: i }));
+  const wanted = ["verdict", "implement.done"].map((step) => JSON.stringify({ ts: "2026-01-07T02:00:00.000Z", step, run_id: `é-${step}` }));
+  const named = JSON.stringify({ ts: "2026-01-07T03:00:00.000Z", step: "fix.done", next: "verdict" });
+  // No newline ends the file, and one damaged line names a step.
+  writeFileSync(join(dir, archive(7)), gzipSync([wanted[0], ...other, named, '{"step":"verdict", torn', wanted[1]].join("\n")));
+  const expected = wholeRead(dir);
+  const parse = JSON.parse;
+  const parsed: string[] = [];
+  JSON.parse = (text, reviver) => { parsed.push(String(text)); return parse(text, reviver) as unknown; };
+  let rows: Array<Record<string, unknown>>;
+  try {
+    rows = readProgressWatchdogDrainRows(dir);
+  } finally {
+    JSON.parse = parse;
+  }
+  assert.deepEqual(rows, expected);
+  assert.ok(parsed.includes(wanted[0]!), "the count sees the parses");
+  assert.deepEqual(parsed.filter((text) => text.includes("sweep.disposed")), []);
+});
+
+test("W1-T18334 criterion 6: a memo from before fix rounds joined it, or from while they were in it, is not read again", (t) => {
+  const dir = fixture(t);
+  readProgressWatchdogDrainRows(dir);
+  const memo = JSON.parse(readFileSync(memoFile(dir), "utf8")) as { version: string; steps: string[]; entries: Record<string, { rows: unknown[] }> };
+  const again = (version: string, steps: readonly string[], fixRound: boolean): string[] => {
+    const entries = structuredClone(memo.entries);
+    if (fixRound) for (const entry of Object.values(entries)) entry.rows.push({ ts: "2026-01-01T05:00:00.000Z", step: "fix.done" });
+    writeFileSync(memoFile(dir), JSON.stringify({ version, steps, entries }));
+    writeFileSync(join(dir, archive(7)), gzipSync(`${JSON.stringify({ ts: "2026-01-07T01:00:00.000Z", step: "verdict", run_id: "new" })}\n`));
+    const read = counting();
+    assert.deepEqual(readProgressWatchdogDrainRows(dir, read.fs), wholeRead(dir));
+    assert.ok(!readFileSync(memoFile(dir), "utf8").includes("fix.done"), "the saved memo holds only the steps it names");
+    return read.reads;
+  };
+  const four = ["implement.done", "verdict", "run.freshness_handoff", "worker.recycle_yield"];
+  const five = ["implement.done", "fix.done", "verdict", "run.freshness_handoff", "worker.recycle_yield"];
+  assert.deepEqual(again("w1-t14920.2", four, false), [archive(7)], "only the archive written since is read");
+  assert.deepEqual(again("w1-t18169.1", five, true), [archive(7)]);
+  assert.equal(again("w1-t14920.2", four.slice(1), false).length, ARCHIVES + 1, "a memo that lacks a step is no memo");
+  assert.equal(again("unknown", five, true).length, ARCHIVES + 1);
+});
+
+test("W1-T18334 criterion 7: fix rounds are read newest first until there are enough, and none from before the window", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t18334-fix-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const nowMs = Date.parse("2026-01-20T00:00:00.000Z");
+  const day = 24 * 3_600_000;
+  const rounds = (n: number, atMs: number, extra: Record<string, unknown> = {}): string => Array.from({ length: n }, (_, i) => JSON.stringify(
+    { ts: new Date(atMs + i).toISOString(), step: "fix.done", worker_duration_ms: 60_000, branch_claim_run_id: `d:fix-claim:1:${atMs + i - 90_000}`, ...extra })).join("\n") + "\n";
+  const put = (atMs: number, text: string): string => {
+    const name = `ledger.${new Date(atMs).toISOString().replace(/[:.]/g, "-")}.ndjson.gz`;
+    writeFileSync(join(dir, name), gzipSync(text));
+    return name;
+  };
+  const half = FIX_ROUND_SAMPLES / 2;
+  put(nowMs - FIX_ROUND_WINDOW_MS - day, rounds(30, nowMs - FIX_ROUND_WINDOW_MS - 2 * day));
+  const third = put(nowMs - 3 * day, rounds(half, nowMs - 4 * day));
+  const second = put(nowMs - 2 * day, rounds(half, nowMs - 3 * day));
+  const first = put(nowMs - day, rounds(half, nowMs - 2 * day, { worker_duration_ms: undefined }));
+  writeFileSync(join(dir, "ledger.ndjson"), rounds(half, nowMs - 1000));
+  const busy = counting();
+  assert.equal(readRecentFixRounds(dir, nowMs, busy.fs).filter((row) => row.worker_duration_ms === 60_000).length, FIX_ROUND_SAMPLES);
+  assert.deepEqual(busy.reads, [first, second], "a round without a measurable length does not count, and the rest stays closed");
+  writeFileSync(join(dir, "ledger.ndjson"), "");
+  const quiet = counting();
+  assert.equal(readRecentFixRounds(dir, nowMs, quiet.fs).length, 3 * half, "every round in the window, none from before it");
+  assert.deepEqual(quiet.reads, [first, second, third]);
 });

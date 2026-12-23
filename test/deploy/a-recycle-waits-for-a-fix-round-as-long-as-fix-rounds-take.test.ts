@@ -8,7 +8,7 @@ import { gzipSync } from "node:zlib";
 import {
   deriveDrainWait, FIX_ROUND_MIN_SAMPLES, fixRoundClaimLane, readFixRoundDurationsMs, realDeployDeps, type DrainWaitLane,
 } from "#src/lib/deployer.js";
-import { readProgressWatchdogDrainRows } from "#src/lib/progress-watchdog-drain-memo.js";
+import { readRecentFixRounds } from "#src/lib/progress-watchdog-drain-memo.js";
 import { fixRoundClaimId } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -28,9 +28,12 @@ type Row = Record<string, unknown>;
 const fixLane = (ageS: number, claimedAtMs = 1_798_007_225_828): DrainWaitLane =>
   ({ runId: fixRoundClaimId("work-fix-dispatch-W1-T1-1-ab", 23366, claimedAtMs), taskId: "fix-branch--o--r--b", ageS });
 
+/** The archived rounds below are claimed an hour apart from here on, so all of them fall in the window fix rounds are read from. */
+const FIRST_CLAIM_MS = Date.now() - 3 * 24 * 3_600_000;
+
 /** One finished fix round that held its branch for `heldS`, as src/cli/commands/fix.ts writes its row. */
 function fixDone(heldS: number, i: number, extra: Row = {}): Row {
-  const claimedAtMs = Date.parse("2026-12-20T00:00:00.000Z") + i * 3_600_000;
+  const claimedAtMs = FIRST_CLAIM_MS + i * 3_600_000;
   return { ts: new Date(claimedAtMs + heldS * 1000).toISOString(), run_id: `fix-${i}`, step: "fix.done", worker_duration_ms: heldS * 900,
     branch_claim_run_id: fixRoundClaimId(`daemon-${i}`, 100 + i, claimedAtMs), ...extra };
 }
@@ -46,7 +49,7 @@ function stateRoot(t: TestContext, fixRounds: readonly number[]): { root: string
   mkdirSync(join(root, "deploy"));
   writeFileSync(join(root, "deploy", "recycle-container.sh"), "#!/usr/bin/env bash\n");
   writeFileSync(join(state, "ledger.ndjson"), lines(buildRows()));
-  writeFileSync(join(state, "ledger.2026-12-22T00-00-00-000Z.ndjson.gz"), gzipSync(lines(fixRounds.map((s, i) => fixDone(s, i)))));
+  writeFileSync(join(state, `ledger.${new Date().toISOString().replace(/[:.]/g, "-")}.ndjson.gz`), gzipSync(lines(fixRounds.map((s, i) => fixDone(s, i)))));
   const claimedAtMs = Date.now() - FIX_AGE_S * 1000;
   const lane = fixLane(0, claimedAtMs);
   writeFileSync(join(state, "inflight", `${lane.taskId}.lock`),
@@ -130,13 +133,13 @@ test("W1-T18169: under 20 measured fix rounds the wait stays as it was", () => {
 
 test("W1-T18169: a tick with only a fix round in flight starts the recycle, from archived fix rounds", (t) => {
   const { root, state } = stateRoot(t, FIX_ROUNDS_S);
-  const run = recycle(root, () => readProgressWatchdogDrainRows(state));
+  const run = recycle(root, () => readRecentFixRounds(state, Date.now()));
   assert.equal(run.error, undefined);
   assert.equal(run.waits.length, 1);
   assert.ok(Math.abs(Number(run.waits[0]) - FIX_WAIT_S) <= 5, `the script waits ${run.waits[0]} s`);
   assert.equal(run.derived.fix_samples, FIX_ROUNDS_S.length);
   const few = stateRoot(t, FIX_ROUNDS_S.slice(0, 5));
-  const held = recycle(few.root, () => readProgressWatchdogDrainRows(few.state));
+  const held = recycle(few.root, () => readRecentFixRounds(few.state, Date.now()));
   assert.deepEqual(held.waits, [], "with too few rounds the long build still holds the recycle back, as before");
   assert.match(held.error ?? "", /does not fit the deploy step/);
   assert.equal(held.derived.fix_samples, 5);

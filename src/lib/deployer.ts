@@ -2699,7 +2699,7 @@ export interface RealDeployOpts {
   closeRefusalIssue?: (url: string, comment: string) => void;
   /** Withdraw a spooled refusal escalation once a recycle is verified healthy. */
   withdrawRefusal?: (refusal: { instance: string; key: string }, comment: string) => void;
-  /** W1-T18169 — the whole ledger's drain rows, archives included, read only while a fix round is in flight.
+  /** W1-T18169 — the recent `fix.done` rows, archives included, read only while a fix round is in flight.
    *  INJECTED, so the ledger memo stays out of the deploy logic's import closure. OMITTED ⇒ no fix round is measured. */
   readDrainRows?: () => ReadonlyArray<Record<string, unknown>>;
   /** Injected subprocess runner (tests fake it; default = execFileSync, utf8, RAW — callers
