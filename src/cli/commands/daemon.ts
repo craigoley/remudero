@@ -2879,7 +2879,7 @@ export async function daemonCommand(
   }) : undefined;
   // W1-T18063: every instance's daemon answers the log requests that name it, each from its own ledger.
   const answerLogRequests = createLogRequestPass(liveLogRequestPorts({
-    stateDir: join(config.root, "state"), repo: target.repo, primary: target.isSelf,
+    stateDir: join(config.root, "state"), owner: target.owner, repo: target.repo, primary: target.isSelf,
     entry: fileURLToPath(new URL(`../../log-request-child${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)),
     execArgv: runsBundled() ? [...process.execArgv, "--import", import.meta.resolve("tsx")] : undefined,
     gh: (args) => ghJsonAsync(args), clock: systemClock, log,
@@ -3120,6 +3120,7 @@ export async function daemonCommand(
         // W1-T988: the target this daemon already resolved and already ledgers as `daemon.target`'s
         // `repo:` field — the SAME value, never a second resolution that could drift from it.
         targetRepo: target.repo,
+        targetRepository: `${target.owner}/${target.repo}`,
         claimSweepSettled,
         bootPhases,
         registerSignalDrain: (drain) => {
