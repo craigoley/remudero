@@ -404,6 +404,7 @@ import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
+import { AFTER_CHECK_MERGE_LOG_ARGS, afterCheckPass } from "./lib/after-check.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
 import type { SelectorEdgeLanding, SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.js";
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
@@ -28189,17 +28190,27 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           },
         })),
         (fields) => log(PLAN_STATE_AGREEMENT_STEP, fields));
+      const afterChecks = afterCheckPass({ stateDir, clock: systemClock, record: log,
+        tasks: async () => {
+          const opsTasks = await readOps();
+          if (opsTasks.outcome === "unavailable") throw new Error(`the ops catalog could not be read: ${opsTasks.reason}`);
+          return [...loadPlan(resolveRepoLayout(repoRoot).planMonolith).tasks, ...(opsTasks.outcome === "ok" ? opsTasks.tasks : [])].filter((t) => t.repo === repo);
+        },
+        credited: () => new Set(Object.keys(loadCreditStore(join(stateDir, "merge-credit.json")))),
+        mergeLog: () => hostWorktreeGitAsync(repoRoot, [...AFTER_CHECK_MERGE_LOG_ARGS], { maxBuffer: 1 << 28 }),
+      });
       const planAndOps = withDue(async () => {
         try {
           await planPass();
           await ops.settled();
           await census.run();
+          await afterChecks.run();
         } finally {
           opsRead = undefined;
         }
       }, () => {
         const planDue = planPass.due!();
-        return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || census.due());
+        return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || afterChecks.due() || census.due());
       });
       return withShardRepairs(stateDir, () => runShardRepairPass(repairs), planAndOps, log);
     }
