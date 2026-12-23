@@ -32164,6 +32164,23 @@ export async function harnessCommitForShellLessWorker(
   return ahead(input.worktreePath, "origin/main");
 }
 
+/** A worktree file's text, checked and read through one descriptor, so what is judged is what was read. Undefined when it is
+ *  gone or is a link or anything else that is not a plain file. */
+function readRegularFileOnce(path: string): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch (error) {
+    if (["ENOENT", "ELOOP"].includes(String((error as NodeJS.ErrnoException).code))) return undefined;
+    throw error;
+  }
+  try {
+    return fstatSync(fd).isFile() ? readFileSync(fd, "utf8") : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** W1-T17683: may an author commit carry its undeclared edit of the write-only ledger? {@link judgeWriteOnlyBaselineEdit}
  *  decides, over the sources this commit would hold (HEAD plus the declared edits). An author build may only ADD rows,
  *  so an admitted verdict that removes or rewords one of main's is refused too. A fix round (it names its PR's task)
@@ -32177,9 +32194,8 @@ async function judgeAuthorLedgerRow(
     const git = (args: string[], stdin?: string) => hostWorktreeGitAsync(input.worktreePath, args, { input: stdin, maxBuffer: 1 << 26 });
     const changed = workerChangedPaths(await git(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]));
     if (!changed.includes(path)) return {};
-    const file = join(input.worktreePath, path);
-    if (!lstatSync(file).isFile()) return { refused: [`${path} is not a regular file`] };
-    const after = readFileSync(file, "utf8");
+    const after = readRegularFileOnce(join(input.worktreePath, path));
+    if (after === undefined) return { refused: [`${path} is not a regular file`] };
     const before = await git(["show", `HEAD:${path}`]);
     const base = (await git(["merge-base", "refs/remotes/origin/main", "HEAD"])).trim();
     const main = await git(["show", `${base}:${path}`]);
@@ -32188,9 +32204,9 @@ async function judgeAuthorLedgerRow(
     if (steps.length > 0) {
       const sources = new Map((await readSrcAt(git, "HEAD")).map((source) => [source.path, source]));
       for (const edited of changed.filter((p) => RATCHET_SOURCE_RE.test(p) && pathIsUnderDeclaredSurface(p, input.declaredPaths))) {
-        const at = join(input.worktreePath, edited);
-        if (existsSync(at)) sources.set(edited, { path: edited, text: readFileSync(at, "utf8") });
-        else sources.delete(edited);
+        const text = readRegularFileOnce(join(input.worktreePath, edited));
+        if (text === undefined) sources.delete(edited);
+        else sources.set(edited, { path: edited, text });
       }
       const atHead = await ratchetEmittedSteps([...sources.values()]);
       const atBase = await ratchetEmittedSteps(await readSrcAt(git, base));
