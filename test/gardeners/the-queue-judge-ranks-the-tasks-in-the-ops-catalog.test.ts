@@ -15,9 +15,10 @@ import type { OpsCatalogApi } from "#src/lib/ops-catalog-source.js";
 import { mergePlanBlobs, parseTasksFromYaml } from "#src/lib/plan.js";
 import { grepProofHolds, planInventory, type PlanOpsCatalog } from "#src/lib/plan-gardener.js";
 import {
-  buildQueueJudgeSources, measurePrs, productionQueueJudgeGarden, QueueJudgeUnavailableError, queueJudgeGardenSpec, queueJudgeInventory, queueJudgeOpsLandingInputs, rankingPath,
+  buildQueueJudgeSources, fitJudgePrompt, judgePrompt, measurePrs, productionQueueJudgeGarden, QueueJudgeUnavailableError, queueJudgeGardenSpec, queueJudgeInventory, queueJudgeOpsLandingInputs, rankingPath,
   type QueueJudgeAction,
 } from "#src/lib/queue-judge-gardener.js";
+import { OPENWEIGHT_MAX_COMPLETION_TOKENS } from "#src/lib/worker-provider.js";
 import { commentOnlyGrepProofRefusal } from "#src/lib/review.js";
 import { taskRulingPin } from "#src/lib/task-linter.js";
 import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
@@ -364,4 +365,33 @@ test("W1-T17743 a catalog-sized queue is read in turns, so the daemon loop is no
   await queueJudgeInventory(sources, w.deps);
   running = false;
   assert.ok(turnsAt[1]! - turnsAt[0]! >= 3, `the loop ran ${turnsAt[1]! - turnsAt[0]!} times while 41 records were read`);
+});
+
+// The ops catalog does not fit one prompt. A task left out twice must come before one left out once, whatever its priority.
+test("W1-T17743 every task of a queue larger than the prompt is shown within a few passes", () => {
+  const bound = { reviewMinutesPerShard: null } as unknown as Parameters<typeof judgePrompt>[2];
+  // The lowest-priority tasks carry the most evidence, so a pass holds fewer of them than of the others.
+  const packs = Array.from({ length: 40 }, (_, i) => ({
+    id: `W1-T${18000 + i}`, title: "x".repeat(i < 25 ? 100 : 400), priority: i, pinned: false, facts: [], dependents: [], incidents: [], prs: [],
+  })) as unknown as Parameters<typeof fitJudgePrompt>[0];
+  const maxChars = judgePrompt([], [], bound).length + 5_000;
+  let carried: ReadonlySet<string> = new Set();
+  const seen = new Set<string>();
+  let passes = 0;
+  for (; passes < 6 && seen.size < packs.length; passes++) {
+    const fit = fitJudgePrompt(packs, [], bound, maxChars, carried);
+    assert.ok(fit.leftOut.length > 0, "the queue never fits one prompt");
+    assert.ok(fit.prompt.length <= maxChars);
+    for (const p of fit.kept) seen.add(p.id);
+    carried = new Set(fit.leftOut.map((p) => p.id));
+  }
+  assert.deepEqual(packs.map((p) => p.id).filter((id) => !seen.has(id)), [], `never shown in ${passes} passes`);
+});
+
+test("W1-T17743 the judge is asked for no more moves than its reply can hold", () => {
+  const prompt = judgePrompt([], [], { reviewMinutesPerShard: null } as unknown as Parameters<typeof judgePrompt>[2]);
+  const asked = Number(/Propose at most (\d+) moves/.exec(prompt)?.[1]);
+  const longest = JSON.stringify({ ...move("W1-T1000000", 0.25, Array.from({ length: 6 }, (_, i) => `ledger:run.failed:${i}`), "r".repeat(300)) });
+  assert.ok(asked >= 10, "room for every move a pass lands");
+  assert.ok(asked * longest.length / 3 < OPENWEIGHT_MAX_COMPLETION_TOKENS, `${asked} long moves fit the reply`);
 });

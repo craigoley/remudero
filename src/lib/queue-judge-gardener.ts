@@ -748,10 +748,16 @@ const packLine = (p: EvidencePack): string => JSON.stringify({
   allowed_outcomes: { unblocks_tasks: p.dependents, ends_incidents: p.incidents, unsticks_prs: p.prs },
 });
 
-/** The packs one prompt can hold: those left out last pass first, then lowest priority number, stopping at the first that would pass the bound. */
-function fitJudgePrompt(packs: readonly EvidencePack[], records: readonly ClassRecordReport[], bound: BoundReport, maxChars: number, carried: ReadonlySet<string> = new Set()): { prompt: string; kept: EvidencePack[]; leftOut: EvidencePack[] } {
+/** Moves one answer may hold: an answer cut off at the reply limit is unreadable and ranks nothing, so each gets ample room. */
+const MAX_MOVES_ASKED = Math.floor(OPENWEIGHT_MAX_COMPLETION_TOKENS / 400);
+
+/** The packs one prompt can hold: those left out last pass first and longest-waiting first, then lowest priority number, stopping at the first that would pass the bound. */
+export function fitJudgePrompt(packs: readonly EvidencePack[], records: readonly ClassRecordReport[], bound: BoundReport, maxChars: number, carried: ReadonlySet<string> = new Set()): { prompt: string; kept: EvidencePack[]; leftOut: EvidencePack[] } {
   const rank = (p: EvidencePack): number => p.priority ?? Number.POSITIVE_INFINITY;
-  const byPriority = [...packs].sort((a, b) => Number(carried.has(b.id)) - Number(carried.has(a.id)) || rank(a) - rank(b));
+  // The recorded order is the waiting order. Sorting those by priority again would leave the same lowest ones out every pass.
+  const waiting = new Map([...carried].map((id, i) => [id, i]));
+  const turn = (p: EvidencePack): number => waiting.get(p.id) ?? waiting.size;
+  const byPriority = [...packs].sort((a, b) => turn(a) - turn(b) || rank(a) - rank(b));
   let chars = judgePrompt([], records, bound).length, n = 0;
   for (; n < byPriority.length; n++) {
     const next = chars + 1 + packLine(byPriority[n]!).length;
@@ -770,7 +776,7 @@ export function judgePrompt(packs: readonly EvidencePack[], records: readonly Cl
     "",
     `THE OPERATOR'S RULE, verbatim: ${COST_OF_DELAY_RULE}.`,
     "",
-    "Propose at most one move per listed task, and only where measured evidence shows the current priority misjudges what waiting costs. Cite at least one exact `facts[].ref` from that task. Skip tasks without citable evidence.",
+    `Propose at most ${MAX_MOVES_ASKED} moves, the ones where waiting costs most, at most one per listed task, and only where measured evidence shows the current priority misjudges what waiting costs. Cite at least one exact \`facts[].ref\` from that task. Skip tasks without citable evidence.`,
     "A priority an operator pinned (`pinned: true`) is never moved to a larger number: you may propose it and the operator is asked. You may raise it (a smaller number) like any task.",
     "Priority values are plain decimals in [0, 99] with at most two decimal places. A task held by something other than its rank (`held` in its facts) will not dispatch whatever its priority.",
     "",
