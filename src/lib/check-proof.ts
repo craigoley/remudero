@@ -22,7 +22,7 @@ import {
   execWhitelistedProof, type GrepProofTargetReader,
   proofTrackedGrep, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
 } from "./review.js";
-import { targetProfiles } from "./target-profiles.js";
+import { registeredTestRoots } from "./target-profiles.js";
 
 const CHECK_PROOF_USAGE = "usage: rmd check-proof <proof> [--allow-full-suite] [--base <ref>] [--repo <owner/name>]";
 export const CHECK_PROOF_CHILD_ENTRY = "src/check-proof-main.ts";
@@ -161,10 +161,9 @@ const MERGE_BASE_ARGS = ["merge-base", "origin/main", "HEAD"];
 // It covered `test/` alone, so a product with its tests in `tests/` or `__tests__/` never had a new test at the base,
 // and each base run searched its whole suite for a title that was not there. The two globs bring in added tests under
 // no registered root: those are never copied, only reported ({@link BaseProofDir.namedTestsNotCopied}).
-const baseTestRoots = (): string[] => [...new Set(targetProfiles().flatMap((t) => t.suiteRoots.map((r) => r.root)))];
 const underTestRoot = (path: string, roots: readonly string[]): boolean => roots.some((root) => path.startsWith(root));
 const addedTestArgs = (base: string): string[] =>
-  ["diff", "--name-only", "--diff-filter=A", base, "HEAD", "--", ...baseTestRoots(), ":(glob)**/*.test.*", ":(glob)**/*.spec.*"];
+  ["diff", "--name-only", "--diff-filter=A", base, "HEAD", "--", ...registeredTestRoots(), ":(glob)**/*.test.*", ":(glob)**/*.spec.*"];
 const nameLines = (out: string): string[] => out.split("\n").map((l) => l.trim()).filter(Boolean);
 
 function noBaseProof(): BaseProofDir {
@@ -220,7 +219,7 @@ function baseProofWithAddedTests(
   criteria: ReadonlyArray<{ proof?: string }>, headCheckoutDir: string, dir: string, added: readonly string[],
   copyFile: (src: string, dest: string) => void,
 ): BaseProofDir {
-  const roots = baseTestRoots();
+  const roots = registeredTestRoots();
   const copied = new Set<string>();
   const left = new Map<string, string>();
   for (const rel of added) {
@@ -365,7 +364,7 @@ export function buildBaseProofDir(
       // still classifies `discriminates`; nothing is copied, since no test re-runs in a grep tree.
       let added: string[] = [];
       try {
-        if (grepTargets.some((t) => underTestRoot(t, baseTestRoots()))) added = changedTestFiles(headCheckoutDir, base);
+        if (grepTargets.some((t) => underTestRoot(t, registeredTestRoots()))) added = changedTestFiles(headCheckoutDir, base);
       } catch {
         // `git diff` broke: no added file is known, which is the pre-W1-T3098 reading and never a false stale.
       }
@@ -506,7 +505,7 @@ export async function buildBaseProofDirAsync(
     if (tree.needsCheckout.length === 0) {
       let added: string[] = [];
       try {
-        if (grepTargets.some((t) => underTestRoot(t, baseTestRoots()))) added = await addedTests();
+        if (grepTargets.some((t) => underTestRoot(t, registeredTestRoots()))) added = await addedTests();
       } catch {
         // `git diff` broke: no added file is known, which is the pre-W1-T3098 reading and never a false stale.
       }
@@ -553,9 +552,11 @@ export async function buildBaseProofDirAsync(
   });
 }
 
+/** W1-T18552: only a file in a registered test folder is copied. The folders come from core's own registry
+ *  (`contracts/target-profiles.json`), never from the pull request or its task record. */
 function assertProofOverlayPath(head: string, detached: string, path: string): void {
   const parts = path.split("/");
-  if (parts[0] !== "test" || parts.length < 2 || parts.some((part) => !part || part === "." || part === ".." || part.includes("\\"))) {
+  if (!underTestRoot(path, registeredTestRoots()) || parts.some((part) => !part || part === "." || part === ".." || part.includes("\\"))) {
     throw new Error(`invalid proof overlay path: ${path}`);
   }
   let prefix = "";
