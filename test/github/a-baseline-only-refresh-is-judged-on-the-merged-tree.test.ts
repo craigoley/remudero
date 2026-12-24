@@ -473,14 +473,14 @@ test("W1-T15505 criterion 4: every other cause updates the branch, alone and bes
       const { pr, ...maps } = await insideWorld(run.world, () => sweepView(run.world));
       const picked = openPrsBehindMain([pr], maps.behindMainByPr, POLICY, new Set(), maps.baseChangedFilesByPr,
         { reachesMergeStep: () => true } as Parameters<typeof openPrsBehindMain>[5]);
-      // W1-T18065, W1-T18270: an own-file change, alone or beside the baseline, is left to the merge step, which updated the branch above.
-      assert.deepEqual(picked.map((c) => c.updateReason), files === own ? [] : ["ready-overlap"], `${name}: what the sweep refreshes`);
+      // W1-T18065, W1-T18270, W1-T18476: an own-file or CI workflow change, alone or beside the baseline, is left to the merge step, which updated the branch above.
+      assert.deepEqual(picked.map((c) => c.updateReason), files === own || label.startsWith("ci") ? [] : ["ready-overlap"], `${name}: what the sweep refreshes`);
     }
   }
   // The list of relevant paths is production's own, so a path added there later is another cause here at once.
   const view = { prNumber: PR, prUrl: PR_URL, headSha: "a".repeat(40), reviewState: "success", checksState: "green", changedFiles: ["src/lib/mine.ts", BASELINE],
     unmetCriteria: [], priorStrikes: 0, lastActivityAt: new Date().toISOString(), autoMergeArmed: false } satisfies OpenPrView;
-  for (const path of REFRESH_RELEVANT_BASE_PATHS.map((glob) => glob.replace("*", "-other"))) {
+  for (const path of REFRESH_RELEVANT_BASE_PATHS.filter((glob) => !glob.startsWith(".github/workflows/ci")).map((glob) => glob.replace("*", "-other"))) {
     const picked = openPrsBehindMain([view], new Map([[PR, 1]]), POLICY, new Set(), new Map([[PR, { files: [BASELINE, path], truncated: false }]]),
       { reachesMergeStep: () => true } as Parameters<typeof openPrsBehindMain>[5]);
     assert.equal(picked.length, 1, path);

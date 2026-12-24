@@ -50,6 +50,7 @@ import {
 import { planPrPreflightAllows, planPrPreflightAtCommitAsync, ratifyPrCreateRestArgs, type PlanPrPreflightResult } from "./plan-pr-emitter.js";
 import { ghJsonAsync } from "./github-transport.js";
 import type { OpsCatalogBoundsIo } from "./ops-catalog-source.js";
+import { scannedPushArgs } from "./worktree-git.js";
 import { isInFlightCatalogMove, taskIdFromRunBranch } from "./status.js";
 
 export const MOVE_STEP = "plan.move.step";
@@ -565,7 +566,7 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
       let pr: { number: number; url: string };
       let outcome = "push_failed";
       try {
-        await git(root, ["push", "--quiet", `https://github.com/${repository}.git`, `${commit}:refs/heads/${branch}`]);
+        await git(root, scannedPushArgs(["push", "--quiet", `https://github.com/${repository}.git`, `${commit}:refs/heads/${branch}`]));
         outcome = "pull_request_failed";
         pr = await (ports.createPull ?? defaultCreatePull)(repository, { title: planned.title, body, head: branch, base });
       } catch (error) {

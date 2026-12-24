@@ -363,7 +363,7 @@ test("every registered view body validates against its declared schema", async (
   assert.equal((await fetch(`${url}/v1/views/now?instance=core`, { headers: READ })).status, 404, "now is dark again once not switched to serve");
   // W1-T5053: host `off` answers serve's computation over its routes' deps, under the same schema.
   const hostLegacy = (await (await fetch(`${url}/v1/views/host`, { headers: READ })).json()) as { data: HostViewData; sources: Array<{ name: string }> };
-  assert.deepEqual(hostLegacy.sources.map((s) => s.name), ["account:core"], "control: serve's own computation, not the read model's body");
+  assert.deepEqual(hostLegacy.sources.map((s) => s.name), ["account:core", "host-readings:core"], "control: serve's own computation, not the read model's body");
   assert.deepEqual(violations(hostLegacy, declaredBody("/v1/views/host", "GET", 200)), []);
   // W1-T5055: analytics `off` answers serve's own merge over its analytics caches, under the same schema.
   const analyticsLegacy = (await (await fetch(`${url}/v1/views/analytics`, { headers: READ })).json()) as { data: AnalyticsViewData; sources: Array<{ name: string; asOf: string | null }> };
