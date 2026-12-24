@@ -2086,6 +2086,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   onPhase?: (phase: string) => void;
   /** W1-T10269: judge, then stop before any arm, status or comment — the reviewer-health shadow. */
   shadow?: boolean;
+  /** W1-T18708: the head a comparison shadow judges after its pull request has moved on, in place of the one GitHub names now. */
+  comparedHeadSha?: string;
   /** W1-T12145: a calibration case review. Its shadow judge never starts, so a case spends nothing outside the pass's
    *  idle gate and evaluator cap. */
   calibrationCase?: boolean;
@@ -2271,7 +2273,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   const { owner, repo, prUrl, task, report, log: writeRow, say } = args;
   const laneSignal = currentReviewSignal();
   const signal = args.signal && laneSignal ? AbortSignal.any([args.signal, laneSignal]) : args.signal ?? laneSignal;
-  const headSha = await readHeadShaRest(prUrl);
+  const headSha = args.shadow && args.comparedHeadSha !== undefined ? args.comparedHeadSha : await readHeadShaRest(prUrl);
   // W1-T15782: every review.reviewer row this review writes names its pull request and head, whichever site writes it;
   // the duration-tail stop's row was the one the per-site spreads missed (32 of 887 rows, 2026-12-03..05).
   const log: typeof writeRow = (step, extra) =>
@@ -5378,6 +5380,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             openTaskIds,
             ...(moverRemoval === undefined ? {} : { moverRemoval }),
             ...(shadow ? { shadow: true } : {}),
+            ...(judgesMovedHead ? { comparedHeadSha: view.headRefOid } : {}),
             ...(recordOnlyPath === undefined && !judgesMovedHead ? {} : { diffSource: pinnedPrDiffSource({ owner, repo,
               baseSha: prBaseSha(raw), headSha: view.headRefOid,
               repoRoot, ...(deps.pinnedDiffExec === undefined ? {} : { exec: deps.pinnedDiffExec }) }) }),
