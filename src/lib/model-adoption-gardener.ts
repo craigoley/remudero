@@ -196,7 +196,7 @@ function stillNamed(text: string, capability: string, model: string): boolean {
 
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set(["concluded", "underpowered", "stopped-harm"]);
 
-/** What a candidate's newest trial in one capability says now. */
+/** What the newest trial of a candidate, at one effort in one capability, says now. */
 interface CandidateEvidence {
   capability: string;
   candidate: string;
@@ -207,23 +207,29 @@ interface CandidateEvidence {
   ended: boolean;
   /** True once the trial ended against the candidate. */
   lost: boolean;
+  /** True once the trial ended for the candidate, which then keeps serving that trial's work. */
+  won: boolean;
   why: string;
 }
 
+/** One row per candidate and effort. A trial at an effort of its own moves no alias, because an alias runs at its mount's effort: the router serves
+ *  that trial's winner itself. */
 export function candidateEvidence(trials: readonly ModelTrialRecord[], verdicts: ReadonlyMap<string, ModelTrialVerdict>): CandidateEvidence[] {
   const newest = trials.filter((trial, i) => trials.findIndex((other) =>
-    other.capability === trial.capability && other.arms.candidate.modelId === trial.arms.candidate.modelId) === i);
+    other.capability === trial.capability && other.arms.candidate.modelId === trial.arms.candidate.modelId &&
+    other.arms.candidate.effort === trial.arms.candidate.effort) === i);
   return newest.map((trial) => {
     const verdict = verdicts.get(trial.id);
     const candidate = trial.arms.candidate.modelId;
     const baseline = trial.arms.baseline.modelId;
     const unreviewed = trial.capability === REVIEWING_CAPABILITY && trial.reviews !== true;
-    const lead = verdict?.defaultArm === "baseline" ? baseline : verdict?.defaultArm === "candidate" && !unreviewed ? candidate : undefined;
+    const { effort } = trial.arms.candidate;
+    const lead = effort !== undefined ? undefined : verdict?.defaultArm === "baseline" ? baseline : verdict?.defaultArm === "candidate" && !unreviewed ? candidate : undefined;
     const ended = verdict !== undefined && TERMINAL_STATUSES.has(verdict.status);
     return { capability: trial.capability, candidate, baseline, ended, ...(lead === undefined ? {} : { lead }),
-      lost: ended && (verdict.winner === "baseline" || verdict.status === "stopped-harm"),
+      lost: ended && (verdict.winner === "baseline" || verdict.status === "stopped-harm"), won: ended && verdict.winner === "candidate",
       why: `${trial.id} ${verdict === undefined ? "has no result yet"
-        : `is ${verdict.status}: default ${verdict.defaultArm ?? "unset"}, winner ${verdict.winner ?? "none"}`}${unreviewed ? "; it compared no reviews" : ""}` };
+        : `is ${verdict.status}: default ${verdict.defaultArm ?? "unset"}, winner ${verdict.winner ?? "none"}`}${unreviewed ? "; it compared no reviews" : ""}${effort === undefined ? "" : `; it tries ${effort} effort, so it moves no alias`}` };
   });
 }
 
@@ -262,10 +268,11 @@ export function modelAdoptionCandidates(inv: ModelAdoptionInventory, declined: r
       model: release.model, other: release.incumbent, reason: release.reason });
   }
   const inTrial = new Set(evidence.filter((e) => !e.ended).flatMap((e) => [e.candidate, e.baseline]));
+  const winners = new Set(evidence.filter((e) => e.won).map((e) => `${e.capability}:${e.candidate}`));
   const takingPins = new Set(actions.map((a) => (a.class === "roll-back" ? a.other : a.model)));
   const gone = [
     ...inv.retired.map((r) => ({ capability: r.capability, model: r.model, reason: r.retiredOn ? `Anthropic retired it on ${r.retiredOn}` : "Anthropic lists it as retired" })),
-    ...evidence.filter((e) => e.lost && lead(e.capability) !== e.candidate).map((e) => ({ capability: e.capability, model: e.candidate, reason: `it lost its trial: ${e.why}` })),
+    ...evidence.filter((e) => e.lost && !winners.has(`${e.capability}:${e.candidate}`) && lead(e.capability) !== e.candidate).map((e) => ({ capability: e.capability, model: e.candidate, reason: `it lost its trial: ${e.why}` })),
   ];
   for (const { capability, model, reason } of gone) {
     if (inTrial.has(model) || takingPins.has(model) || !candidatesOf(inv.mounts, capability).includes(model) || stillNamed(inv.mounts, capability, model)) continue;
