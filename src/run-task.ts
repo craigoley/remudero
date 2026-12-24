@@ -1721,6 +1721,8 @@ import {
   parseAcceptanceBlock,
   acceptanceCriteriaRead,
   bodyProofSetDivergence,
+  markUnbackedBodyGuards,
+  BODY_GUARD_UNBACKED,
   postReviewStatusGuarded,
   refreshReviewPublisherToken as refreshInstallationToken,
   planOnlyDiff,
@@ -1838,7 +1840,7 @@ import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCat
 import { fleetAnswerAtHead, recordFleetAnswer } from "./lib/sweep.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, DEFAULT_SWEEP_POLICY, prAddedLinesFromPullFiles, armOutcomeArmed, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, splitOpenPrOwnership, checksStateFromRollup, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, isBlockedCi, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, terminalStateReason, usableInstrumentEntanglementPaths, type ArmedStalledPr, type CiFailure, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type LiveStateResult, type MemoryGovernorResult, type OpenPrView, type PlanScopedFixRoundInput, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, DEFAULT_FIX_CLASSES, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, inFlightReviewCount } from "./lib/sweep.js";
 import { sampleDaemonMemory, workerHeapReadings } from "./lib/daemon-memory-telemetry.js";
-import { fixRoundsInFlight, reviewOnlyStandDownReason, UPDATE_BRANCH_HELD_BY_REVIEW } from "./lib/sweep.js";
+import { fixRoundsInFlight, gateRefusalClass, reviewOnlyStandDownReason, UPDATE_BRANCH_HELD_BY_REVIEW } from "./lib/sweep.js";
 import { isReviewLaneDisposition, readRuntimeImageSha,
   terminalUnionScans } from "./lib/sweep.js";
 import { type DaemonFootprint } from "./lib/daemon-footprint.js";
@@ -5656,7 +5658,7 @@ export function prMetadataRestArgs(prUrl: string, fields: { title?: string; body
 }
 
 export async function repairPrMetadata(
-  pr: Pick<OpenPrView, "prUrl"> & Partial<Pick<OpenPrView, "headSha">>,
+  pr: Pick<OpenPrView, "prUrl"> & Partial<Pick<OpenPrView, "headSha" | "ciFailures">>,
   checks: readonly string[],
   write: (url: string, fields: { title?: string; body?: string }) => void =
     (url, fields) => { ghExec(prMetadataRestArgs(url, fields), { stdio: "pipe" }); },
@@ -5721,14 +5723,22 @@ export async function repairPrMetadata(
       return { repaired: false, noCure: true, reason: missingDiffProofReason(added) };
     }
     const repair = missing ?? acceptanceGateBodyRepair(live.body, headOnly, gateRed ? { planCriteria } : undefined);
-    if (!repair) {
+    if (repair) {
+      fields.body = repair.repairedBody;
+    } else if (!gateRed || checks.includes("proof-discrimination") || !gate.ok ||
+        !bodyMatchesTaskCriteria(live.body, planCriteria, gateRefusalClass(pr))) {
       return {
         repaired: false,
         noCure: true,
         reason: "the body red has no deterministic acceptance repair; scope or proof amendment is required",
       };
+    } else if (fields.title === undefined) {
+      return {
+        repaired: false,
+        alreadyHealthy: true,
+        reason: "the live body already passes acceptance-author-gate and matches the task's criteria at this head, so no edit is needed",
+      };
     }
-    fields.body = repair.repairedBody;
   }
   if (fields.title === undefined && fields.body === undefined) {
     return { repaired: false, reason: "no title or body edit was derived" };
@@ -5987,10 +5997,8 @@ export interface AcceptanceGateBodyRepair {
  * (plan-pr-emitter.ts: no criteria parsed at all, or a parsed criterion with an empty proof) — `ensureJudgeableBody` demotes any defective header and
  * APPENDS a fresh, judgeable block built from a generic fallback claim, which — because `acceptanceAuthorTimeCheck` checks for a trailer or a header FIRST
  * and unconditionally, before ever inspecting bullet content — is enough to flip a fresh check on the repaired body back to `ok: true`. TWO DEFECTS ARE
- * NEVER ATTEMPTED, RETURNING `undefined`: `no-trailer` (this general-shape call — no `expectedTaskId` — can never actually produce it; it exists only for
- * the `expectedTaskId`-given call shape this rung does not use) and `unparseable` (a claim WRAPPED onto a second line — `bodyNeedsAcceptanceRepair` does
- * not reliably trigger on it, since the criteria it DID parse may already carry non-empty proofs; repairing it would mean guessing which line break the
- * author intended, which design note i explicitly refuses). A body that is already `ok: true` also returns `undefined` — nothing to repair.
+ * NEVER ATTEMPTED, RETURNING `undefined`: `no-trailer` (only a call that gives `expectedTaskId` can produce it) and `unparseable` (a claim WRAPPED onto a
+ * second line; a repair would guess which line break the author intended). A healthy body also returns `undefined`: {@link bodyMatchesTaskCriteria}.
  */
 export function acceptanceGateBodyRepair(
   body: string,
@@ -6069,6 +6077,21 @@ export function trailerBodyDivergenceRepair(
   return rewrite.kind === "rewritten"
     ? { defect: "trailer-body-proof-divergence", repairedBody: rewrite.repairedBody }
     : undefined;
+}
+
+/** W1-T10336: the gate refusals the body alone decides. Under any other class the body does not show why the gate is red. */
+const BODY_DECIDED_GATE_REFUSALS: ReadonlySet<string> = new Set(
+  ["no-header", "unparseable", "empty-proofs", "trailer-body-proof-divergence", BODY_GUARD_UNBACKED, "proof-shape"]);
+
+/** W1-T10336: does this body pass the gate's checks against criteria that were read (`[]` is unread, never a match)? */
+function bodyMatchesTaskCriteria(body: string, planCriteria: readonly AcceptanceCriterion[], refusal: string | undefined): boolean {
+  if (refusal !== undefined && !BODY_DECIDED_GATE_REFUSALS.has(refusal)) return false;
+  const declared = planCriteria.filter((c) => (c.proof ?? "").trim() !== "");
+  const written = parseAcceptanceBlock(body);
+  if (declared.length === 0 || written.length === 0) return false;
+  const { onlyInBody, onlyInRecord } = bodyProofSetDivergence(written, declared.map((c) => c.proof));
+  return onlyInBody.length === 0 && onlyInRecord.length === 0 && markUnbackedBodyGuards(declared, written, false).unbacked.length === 0 &&
+    (refusal !== "proof-shape" || written.every((c) => parseWhitelistedProof(c.proof) !== null));
 }
 
 /**

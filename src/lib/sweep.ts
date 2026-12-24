@@ -24303,9 +24303,10 @@ export interface MetadataRepairResult {
   repaired: boolean;
   reason: string;
   notMetadata?: true;
-  /** W1-T5544: the body red has no deterministic cure (as opposed to an unreadable body or a failed write) — the
-   *  only shape a stale-proof red may be routed past the escalation on. */
+  /** W1-T5544: the body red has no deterministic cure; only this shape may route a stale-proof red past the escalation. */
   noCure?: true;
+  /** W1-T10336: the live body already passes its gate, so the red this pass sees is older than the body. */
+  alreadyHealthy?: true;
 }
 
 /** A prior pass at this head found this metadata-only red set NOT a metadata defect. */
@@ -34371,7 +34372,7 @@ async function runSweepPinned(
                   line.step === "sweep.disposed" && line.pr_number === pr.prNumber &&
                   line.head_sha === pr.headSha && JSON.stringify(line.metadata_red_checks) === JSON.stringify(metadataChecks));
                 const priorRepair = atThisRed.find((line) =>
-                  line.metadata_repair_outcome === "repaired" || line.metadata_repair_outcome === "escalated");
+                  ["repaired", "already-healthy", "escalated"].includes(String(line.metadata_repair_outcome)));
                 // W1-T9278: no code round cures a red that is proof-discrimination alone. Once the judge releases its wait, it
                 // takes the proof-repair route, or with no evidence stays on its escalation. That release is asked for once.
                 let proofWait: "route" | "parked" | undefined;
@@ -34381,7 +34382,7 @@ async function runSweepPinned(
                   if (proofRepairRoute) proofWait = "route";
                   else if (metadataChecks.every((name) => name === "proof-discrimination") && !operatorAnswered) proofWait = "parked";
                   if (proofWait === undefined || !atThisRed.some((line) => line.metadata_wait_released === true)) {
-                    progressParkedReason = `metadata red already ${priorRepair.metadata_repair_outcome} at this head and red set; awaiting a fresh edited-event verdict`;
+                    progressParkedReason = `metadata red ${priorRepair.metadata_repair_outcome === "already-healthy" ? "" : "already "}${priorRepair.metadata_repair_outcome} at this head and red set; awaiting a fresh edited-event verdict`;
                     if (!await askProgress()) break;
                   }
                 }
@@ -34410,6 +34411,8 @@ async function runSweepPinned(
                   ? "proof-repair"
                   : result.notMetadata
                   ? "not-metadata"
+                  : result.alreadyHealthy
+                  ? "already-healthy"
                   : "escalated";
                 extraDisposedFields = { metadata_red_checks: metadataChecks, metadata_repair_outcome: outcome,
                   ...(proofWait ? { metadata_wait_released: true } : {}) };
@@ -34417,11 +34420,11 @@ async function runSweepPinned(
                   reason = `proof-repair: plan criteria pass at base — ${proofRepairRoute.proofs.map((p) => p.proof).join("; ")}`;
                 } else if (proofWait === "parked") reason = "proof-discrimination is the only red and names no readable stale plan proof";
                 if (!result.notMetadata && !proofRepairRoute) {
-                  if (result.repaired && metadataChecks.length === 1 && metadataChecks[0] === "acceptance-author-gate") {
+                  if (outcome !== "escalated" && metadataChecks.length === 1 && metadataChecks[0] === "acceptance-author-gate") {
                     disposition = "wait";
-                    reason = `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the repaired body`;
+                    reason = `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the ${result.repaired ? "repaired" : "live"} body`;
                   }
-                  if (!result.repaired && !atThisRed.some((line) => line.metadata_repair_outcome === "escalated")) {
+                  if (outcome === "escalated" && !atThisRed.some((line) => line.metadata_repair_outcome === "escalated")) {
                     await deps.escalate(
                       pr,
                       `metadata-only required checks ${metadataChecks.join(", ")} need title/body repair: ${result.reason}`,
