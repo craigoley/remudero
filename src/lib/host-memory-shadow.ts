@@ -61,6 +61,7 @@ import {
 } from "./host-memory-calibration.js";
 import { readHostServeEvidence, type HostServeReading } from "./host-serve-evidence.js";
 import { readDaemonFootprint, type BootGrowth, type FootprintSample } from "./daemon-footprint.js";
+import { readSharedDaemonFootprint } from "./shared-daemon-footprint.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { DAEMON_PID_ENV, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
@@ -2224,9 +2225,10 @@ export function gatherShadowInputs(start: ShadowStart, ports: ShadowMemoryPorts,
   const instance = instanceOf(ports, start.root);
   const tail = readTailRows(ports, start.root, now);
   const own = { ...ownDaemonGrowth(ports, tail, now, policy, start.root), instance, own: true };
-  // Another instance's heartbeats live in its own ledger, out of reach from here: named, never assumed flat.
+  // Another instance's heartbeats live in its own ledger, out of reach from here. Its daemon publishes the same samples in
+  // the shared directory (W1-T18601); with none to read it is named, never assumed flat.
   const others = [...new Set(entries.map((e) => e.owner.split("@")[0]!))].filter((name) => name !== instance)
-    .map((name) => ({ instance: name, samples: 0, reason: "its daemon.alive rows are not readable from this instance" }));
+    .map((name) => ({ instance: name, ...otherDaemonGrowth(ports, ledger.reading?.dir, name, now, policy) }));
   const container = readContainer(ports.readFile);
   const swapIn = strict ? { unmeasured: "strict observation pending" } : readSwapIn(ports.readFile, now, policy.staleReadingMs);
   const psi = readPsi(ports.readFile);
@@ -2437,6 +2439,28 @@ function ownDaemonGrowth(
     };
   }
   return { ...series, reason: `${procReason}; ${series.reason}`, footprint, ...steady };
+}
+
+/** W1-T18601: another instance's daemon growth, by the rules of {@link ownDaemonGrowth} over the samples it published.
+ *  Its /proc is out of reach, so "now" is its newest sample. Unreadable, old or too few samples stay unmeasured. */
+function otherDaemonGrowth(
+  ports: ShadowMemoryPorts, dir: string | undefined, instance: string, now: number, policy: HostMemoryBudgetPolicy,
+): Omit<ShadowInputs["daemonGrowth"][number], "instance"> {
+  const store = dir === undefined ? { unread: "no shared directory" }
+    : readSharedDaemonFootprint(dir, instance, now, policy.staleReadingMs, ports.readFile);
+  if ("unread" in store) {
+    return { samples: 0, reason: `its daemon.alive rows are not readable from this instance; published footprint: ${store.unread}` };
+  }
+  const currentBasis = "the latest sample";
+  const boot = bootPhaseOf(store, now, undefined);
+  if (boot.phase === "boot") {
+    return { samples: boot.earlierBoots, growthMib: boot.growthMib, typicalMib: boot.typicalMib, basis: boot.basis,
+      typicalBasis: boot.typicalBasis, currentBasis, phase: "boot", phaseBasis: boot.basis };
+  }
+  const { samples, growthMib, typicalMib, reason } = footprintGrowthOf(store.samples, now, policy.daemonGrowthMinSamples, currentBootOf(store.samples));
+  const steady = { samples, phase: "steady" as const, phaseBasis: boot.phaseBasis };
+  if (growthMib === undefined || typicalMib === undefined) return { ...steady, reason: `published footprint: ${reason ?? "unmeasured"}` };
+  return { ...steady, growthMib, typicalMib, basis: "published daemon footprint", typicalBasis: `median of ${samples} footprint sample(s)`, currentBasis };
 }
 
 // ── the recorder: never in the path ───────────────────────────────────────────────────────────────────────────────
