@@ -10,9 +10,11 @@ import { newFeedbackIdsOldestFirst, refreshFeedbackFromMain } from "#src/lib/aut
 import { fixedClock } from "#src/lib/clock.js";
 import { captureFeedback, setFeedbackStatus, type FeedbackEntry } from "#src/lib/feedback.js";
 import { landTaskFilesAsync, readQueuedFeedbackRecords, stagedTaskFiles, type LandTaskFilesOpts } from "#src/lib/feedback-landing.js";
+import { gardenStatePath } from "#src/lib/gardener.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { needsMachineJudgement } from "#src/lib/machine-filing-judge.js";
 import { loadPlanFromYaml, parseTasksFromYaml, type Plan, type Task } from "#src/lib/plan.js";
+import { PLAN_GARDEN_CLASSES, PLAN_STATE_AGREEMENT_STEP } from "#src/lib/plan-gardener.js";
 import type { PlanDestinationRepositoryRead } from "#src/lib/plan-destination.js";
 import { buildRegisteredGarden, withSessionDrafts } from "#test/helpers/run-task-test.js";
 import { runSessionDraftPass, sessionDraftGit, sessionDraftsDue, type SessionDraftPorts } from "#src/lib/triage-session-drafts.js";
@@ -226,7 +228,18 @@ test("W1-T17902 criterion 6: the plan garden child runs the draft pass when the 
   g.clone.git("clone", "-q", g.clone.git("config", "remote.origin.url").trim(), join(g.root, "repos", "ops"));
   const garden = await buildRegisteredGarden("plan", { config: { root: g.root } as never, repoRoot: g.clone.dir, owner: "acme", repo: "remudero",
     log: () => {}, raiseDuplicate: () => "" });
+  // Held in a filing retry wait, the garden is not due by itself, so only the waiting draft can make it due.
+  writeFileSync(gardenStatePath(g.stateDir, "plan"), JSON.stringify({ classes: Object.fromEntries(PLAN_GARDEN_CLASSES.map((c) => [c, { alpha: 3, beta: 1 }])),
+    lastCheap: "before", filingFailures: { count: 1, lastAt: new Date().toISOString(), reason: "x" } }));
+  // Its two daily checks are done too: today's row and today's after-check day.
+  const at = new Date().toISOString();
+  writeFileSync(join(g.stateDir, "ledger.ndjson"), `${JSON.stringify({ ts: at, step: PLAN_STATE_AGREEMENT_STEP, day: at.slice(0, 10) })}\n`);
+  writeFileSync(join(g.stateDir, "after-checks.json"), JSON.stringify({ day: at.slice(0, 10), judged: {} }));
   assert.equal(await garden.due!(), true);
+  writeFileSync(join(g.stateDir, "plan-destination.json"), JSON.stringify({ repository: "acme/none", kinds: ["task", "feedback"] }));
+  assert.equal(await garden.due!(), false, "control: the same garden with no draft in reach is not due");
+  // A garden that is due says so at once, with no wait on git.
+  assert.equal(withSessionDrafts({ ...g.ports, git: () => assert.fail("a due garden asks git nothing") }, Object.assign(() => {}, { due: () => true })).due!(), true);
 });
 
 test("W1-T17902 criterion 7: the filing judge selects every filed draft", async (t) => {

@@ -27452,14 +27452,20 @@ export function withSessionDrafts(drafts: SessionDraftPorts, garden: RegisteredG
       drafts.log("session_draft.waiting", { reason: `the pass failed: ${reason}` });
     }
     return garden();
-  }, { due: async () => {
-    try {
-      if (await sessionDraftsDue(drafts)) return true;
-    } catch (e) {
-      const reason = String((e as Error)?.message ?? e);
-      drafts.log("session_draft.waiting", { reason: `the pass could not look for drafts: ${reason}` });
-    }
-    return garden.due?.() ?? true;
+  }, { due: () => {
+    // A garden that is due answers at once: only one that is not has to ask git whether a draft waits.
+    const gardenDue = garden.due?.() ?? true;
+    if (gardenDue === true) return true;
+    return (async () => {
+      if (await gardenDue) return true;
+      try {
+        return await sessionDraftsDue(drafts);
+      } catch (e) {
+        const reason = String((e as Error)?.message ?? e);
+        drafts.log("session_draft.waiting", { reason: `the pass could not look for drafts: ${reason}` });
+        return false;
+      }
+    })();
   } });
 }
 
