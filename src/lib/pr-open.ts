@@ -346,14 +346,17 @@ export function recordRefusedPrOpen(
   const proposed = at.proofCorrection?.proposedProof;
   // W1-T17680: a comment-only stale proof whose replacement the opener verified is written by the refusal-amendment pass
   // from this row (commentOnlyStaleProofCandidates), so nobody is paged for an amendment the harness can make itself.
-  if (at.proofCorrection?.commentOnly === true && proposed !== undefined && err.refusedProof !== undefined) {
+  // W1-T18389: so is the replacement for a test the branch edited, which is a grep; a proposed title (W1-T10355) still pages.
+  const editedTest = at.proofCorrection?.editedTest;
+  const editedLine = editedTest !== undefined && proposed?.startsWith("grep:") === true;
+  if ((at.proofCorrection?.commentOnly === true || editedLine) && proposed !== undefined && err.refusedProof !== undefined) {
     log(PR_OPEN_STALE_PROOF_AMENDMENT_STEP, {
       task_id: at.taskId,
       branch: at.branch,
       head_sha: at.headSha,
       proof: err.refusedProof.proof,
       proposed_proof: proposed,
-      comment_only: true,
+      ...(editedLine ? { edited_test: true } : { comment_only: true }),
     });
     return null;
   }
@@ -361,6 +364,9 @@ export function recordRefusedPrOpen(
     `\n\nEvery line the proof matched at head is a comment, and no non-comment line was found: none of ${at.taskId}'s ` +
     "declared files that this branch changed holds a non-comment line for the same pattern that fails at the merge base " +
     `and passes at head (W1-T17680${at.proofCorrection?.outcome ? `, ${at.proofCorrection.outcome}` : ""}).`;
+  const editedTestNote = editedTest === undefined ? "" :
+    `\n\nThe proof \`${err.refusedProof?.proof ?? "(the stale proof)"}\` names a test that main already holds in \`${editedTest}\`, ` +
+    "and this branch edits it. No line the branch added inside that test fails at the merge base and passes at head (W1-T18389).";
   const amendDetail = proposed === undefined
     ? `amend ${at.taskId}'s proof in a plan-only PR so it fails at the merge base, then open a PR from ${at.branch}.`
     : `amend ${at.taskId}'s proof \`${err.refusedProof?.proof ?? "(the stale proof)"}\` to \`${proposed}\` in a plan-only PR ` +
@@ -379,7 +385,7 @@ export function recordRefusedPrOpen(
     detail:
       `The run pushed branch \`${at.branch}\` (head ${at.headSha}), then the PR opener refused it:\n\n${err.message}\n\n` +
       "The branch is kept on origin. The worker cannot edit its own task's proof (Rule 15), so a rebuild would be refused the same way." +
-      commentOnlyNote + proposalNote,
+      commentOnlyNote + editedTestNote + proposalNote,
     options: [
       { label: "amend-proof", detail: amendDetail },
       { label: "retire-task", detail: `retire ${at.taskId} if the proof shows the work is already on main.` },
@@ -430,6 +436,9 @@ export interface StaleProofCorrection {
   /** W1-T17680: the refused proof was a `grep:` whose every head match is a comment, so the candidates are the same
    *  pattern scoped to declared files the branch changed, not test titles. */
   commentOnly?: true;
+  /** W1-T18389: the declared test file, edited by the branch, that already held the refused title at the merge base. With
+   *  `proposed`, the replacement greps a line the branch added inside that test. */
+  editedTest?: string;
   /** The qualifying titles: literal, unique at head, absent at the merge base. */
   candidates: readonly string[];
 }
@@ -490,6 +499,20 @@ export async function proposeStaleProofReplacement(
   // A code match at the merge base means the proof was stale for a real reason: it escalates like any other stale proof.
   const commentOnly = baseHolds === "code" ? undefined : headCommentOnly;
   if (commentOnly) return proposeCommentOnlyReplacement(commentOnly, at, repoRoot, mergeBase, runProofAsync, target);
+  const edited = await proposeEditedTestReplacement(err, at, repoRoot, mergeBase, runProofAsync, target);
+  if (edited?.outcome === "proposed") return edited;
+  const byTitle = await proposeNewTitle(at, repoRoot, mergeBase, runProofAsync, target);
+  return edited?.editedTest !== undefined ? { ...byTitle, editedTest: edited.editedTest } : byTitle;
+}
+
+/** W1-T10355: the one new test title in the declared `test/` files that passes its re-check at head and not at the merge base. */
+async function proposeNewTitle(
+  at: Pick<RefusedPrOpenBranch, "declaredFiles">,
+  repoRoot: string,
+  mergeBase: string,
+  runProofAsync: AsyncOpenPullRequestProofRunner,
+  target?: SuiteRegistryTarget,
+): Promise<StaleProofCorrection> {
   const titles = new Set<string>();
   for (const file of (at.declaredFiles ?? []).filter((f) => TEST_FILE.test(f))) {
     const blob = await gitAt(repoRoot, ["show", `HEAD:${file}`]);
@@ -511,6 +534,75 @@ export async function proposeStaleProofReplacement(
   return passing.length === 1
     ? { outcome: "proposed", proposedProof: `unit test: ${passing[0]}`, candidates }
     : { outcome: "no-candidate", candidates };
+}
+
+const ANY_TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const TEST_CALL = /^(\s*)(?:test|it|describe)(?:\.\w+)*\s*\(/;
+const COMMENT_LINE = /^(?:\/\/|\/\*|\*|\{\/\*)/;
+const ASSERTION_LINE = /\b(?:expect|assert)\b/;
+/** Bound kind: input shape. A shorter line (`});`, `return x;`) says nothing about the change; a longer one makes an unreadable proof. */
+const EDITED_LINE_LENGTH = { min: 12, max: 160 };
+
+/**
+ * W1-T18389: the lines `diff` (one file, zero context) added inside the test titled `title` in `head`, that are code and
+ * whose text `base` does not hold. Assertions come first, otherwise file order. PURE.
+ */
+export function linesAddedInsideTest(title: string, head: string, base: string, diff: string): string[] {
+  const lines = head.split("\n");
+  const titled = lines.findIndex((line) => line.includes(title) && !COMMENT_LINE.test(line.trim()));
+  if (titled < 0) return [];
+  // A formatter may put the title on the line after `test(`, so the call opens at the nearest one at or above it.
+  let open = titled;
+  while (open > 0 && !TEST_CALL.test(lines[open]!)) open -= 1;
+  const indent = TEST_CALL.exec(lines[open]!)?.[1]?.length ?? 0;
+  const next = lines.findIndex((line, i) => i > titled && (TEST_CALL.exec(line)?.[1]?.length ?? Infinity) <= indent);
+  const end = next < 0 ? lines.length : next;
+  const added: string[] = [];
+  for (const [, start, count] of diff.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)) {
+    for (let i = Number(start) - 1; i < Number(start) - 1 + Number(count ?? 1); i += 1) {
+      const text = lines[i]?.trim() ?? "";
+      if (i <= titled || i >= end || COMMENT_LINE.test(text) || base.includes(text) || added.includes(text)) continue;
+      if (text.length >= EDITED_LINE_LENGTH.min && text.length <= EDITED_LINE_LENGTH.max) added.push(text);
+    }
+  }
+  return [...added.filter((line) => ASSERTION_LINE.test(line)), ...added.filter((line) => !ASSERTION_LINE.test(line))];
+}
+
+/**
+ * W1-T18389: the replacement for a stale `unit test:` proof whose title main already holds because the design edits that
+ * test. A title cannot tell the build from main, but a line the branch added inside the test can. Each candidate runs
+ * through the opener's own `rmd check-proof --base`; the first that fails at the merge base and passes at head is proposed.
+ * Undefined when no declared file this branch changed holds the title at both commits.
+ */
+async function proposeEditedTestReplacement(
+  err: PrOpenRefusedError,
+  at: Pick<RefusedPrOpenBranch, "changedFiles" | "declaredFiles">,
+  repoRoot: string,
+  mergeBase: string,
+  runProofAsync: AsyncOpenPullRequestProofRunner,
+  target?: SuiteRegistryTarget,
+): Promise<StaleProofCorrection | undefined> {
+  const title = /^unit test:\s*(\S.*)$/i.exec(err.refusedProof?.proof.trim() ?? "")?.[1]?.trim();
+  if (title === undefined) return undefined;
+  const changed = new Set(at.changedFiles ?? []);
+  for (const file of at.declaredFiles ?? []) {
+    if (!changed.has(file) || !ANY_TEST_FILE.test(file)) continue;
+    const base = await gitAt(repoRoot, ["show", `${mergeBase}:${file}`]);
+    const head = await gitAt(repoRoot, ["show", `HEAD:${file}`]);
+    if (base.status !== 0 || head.status !== 0 || !base.stdout.includes(title) || !head.stdout.includes(title)) continue;
+    const diff = await gitAt(repoRoot, ["diff", "--no-color", "--no-ext-diff", "--unified=0", mergeBase, "HEAD", "--", file]);
+    if (diff.status !== 0) return { outcome: "unreadable", candidates: [], editedTest: file };
+    const candidates = linesAddedInsideTest(title, head.stdout, base.stdout, diff.stdout)
+      .map((line) => scopedGrepProof(line.replace(/[\\.*^$[\]]/g, "\\$&"), file))
+      .filter((proof): proof is string => proof !== undefined);
+    for (const proof of candidates.slice(0, STALE_PROOF_CANDIDATE_LIMIT)) {
+      if (!proofFailed(await runProofAsync(proof, mergeBase, repoRoot, target))) {
+        return { outcome: "proposed", proposedProof: proof, candidates, editedTest: file };
+      }
+    }
+    return { outcome: "no-candidate", candidates, editedTest: file };
+  }
+  return undefined;
 }
 
 /**
