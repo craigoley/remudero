@@ -9,10 +9,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
+import fs, {
   appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync,
   utimesSync, writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -378,29 +379,28 @@ test("W1-T17929: a tree that copied a build keeps running it after the store dro
   }
 });
 
-test("W1-T18528: a checkout put back to its last good revision starts from the stored build", async () => {
-  const { main, store, hash: good, cleanup } = await filledStore();
-  const minutes = (n: number): number => Date.now() + n * 60_000;
-  const shortWindow = 60 * 60_000;
+test("W1-T18528: a build removed while a checkout copies it is a miss, and the checkout runs its own source", async (t) => {
+  const { store, hash, cleanup } = await filledStore();
+  const tree = freshTree(cleanup[0]);
+  cleanup.push(tree);
+  const copy = fs.copyFileSync;
+  let copies = 0;
   try {
-    assert.equal(materializeFromStore(main, store).outcome, "hit");
-    // The daemon ran the good revision for a day, then moved to one that turns out to be bad.
-    const dayAgo = new Date(minutes(-24 * 60));
-    utimesSync(join(store, good), dayAgo, dayAgo);
-    const source = join(main, "src", "lib", "where.ts");
-    const before = readFileSync(source, "utf8");
-    appendFileSync(source, "export const bad = 1;\n");
-    const built = await buildIntoStore(main, { storeRoot: store, liveTrees: () => [main] });
-    assert.equal(built.kind, "built");
-    assert.equal(materializeFromStore(main, store).outcome, "hit");
-    // 50 minutes later the disk is short and nothing runs the good build any more.
-    assert.deepEqual(pruneChildEntryStore(store, { liveTrees: [main], now: minutes(50), idleMs: shortWindow }), []);
-    writeFileSync(source, before);
-    assert.deepEqual(materializeFromStore(main, store), { outcome: "hit", hash: good });
-    assert.equal(childEntryArgv(main, NAME, SOURCE, [], undefined, { root: store }).kind, "bundle");
-    // It is kept for the window, not for ever: the bad build, last used now, goes once that is over.
-    assert.deepEqual(pruneChildEntryStore(store, { liveTrees: [main], now: minutes(61), idleMs: shortWindow }), [(built as { hash: string }).hash]);
+    // The cleanup takes the build away right after the reader has checked it and copied its first file.
+    t.mock.method(fs, "copyFileSync", (...args: Parameters<typeof copy>) => {
+      copy(...args);
+      if (++copies === 1) assert.deepEqual(pruneChildEntryStore(store, { now: Date.now() + 61 * 60_000, idleMs: 60 * 60_000 }), [hash]);
+    });
+    syncBuiltinESMExports();
+    const launch = childEntryArgv(tree, NAME, SOURCE, [], undefined, { root: store });
+    assert.equal(copies, 1, "the build went in the middle of the copy");
+    assert.equal(launch.kind, "tsx");
+    assert.deepEqual(launch.store, { outcome: "miss", reason: "store-error: ENOENT" });
+    assert.equal(launch.argv[2], join(tree, SOURCE), "the checkout runs its own source");
+    assert.deepEqual(readdirSync(join(tree, "dist")), [], "nothing half-copied is left in the checkout");
   } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
     clean(cleanup);
   }
 });

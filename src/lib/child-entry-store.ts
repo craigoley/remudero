@@ -177,8 +177,6 @@ function holdsAnyBuild(storeRoot: string): boolean {
  * (MATERIALIZE_COPY_MODE) into a private staging directory beside it, the STAGED copy is validated, and only then
  * is it renamed into place, so no reader ever sees a half-copied directory and no write to one tree reaches the
  * store or another tree. A hit means "published"; the caller still re-checks childEntryIsCurrent before running it.
- * INVARIANT replaced-build-kept: the build this replaces in the tree counts as used now, so it stays stored for the whole
- * retention window. A checkout that is put back to its last good revision then starts from it and builds nothing.
  */
 export function materializeFromStore(
   treeRoot: string, storeRoot: string, treeHash?: string, hashSource?: (root: string) => string, expectedHash?: string,
@@ -210,9 +208,7 @@ export function materializeFromStore(
       }
       const stagedRefusal = storedBuildRefusal(script, stage, treeRoot, hash);
       if (stagedRefusal) return { outcome: "miss", reason: `staged-${stagedRefusal}`, hash };
-      const replaced = join(storeRoot, liveTreeHash(treeRoot) ?? hash);
       publishDir(stage, target, `${stage}-old`);
-      if (existsSync(replaced)) touch(replaced);
     } finally {
       rmSync(stage, { recursive: true, force: true });
     }
