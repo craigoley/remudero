@@ -230,7 +230,6 @@ import { loadProposalRecords } from "./lib/plan-proposals.js";
 import { retryPollRead } from "./lib/poll-read-retry.js";
 import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim, runAfterRetro, type AfterRetroWork } from "./lib/recycle-yield.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./lib/poll-interval.js";
-import { decideFreshnessRestart } from "./lib/deploy-judge.js";
 import {
   appendCaptureSurfaceFireHistory,
   judgeDiskHeadroom,
@@ -6818,24 +6817,7 @@ export function prOpenHandoffDecline(run: { irreversible: boolean; noMerge: bool
   return runTaskCommandHelpers(runTaskCommandHost()).prOpenHandoffDecline(run);
 }
 
-/** W1-T5282: a CI wait's freshness hook; the daemon's is awaited, so its `git fetch` never holds the loop. */
-
-export function ciWaitFreshness(read: () => DaemonFreshness, clock?: Clock): () => Extract<DaemonFreshness, { stale: true }> | undefined;
-export function ciWaitFreshness(read: () => Promise<DaemonFreshness>, clock?: Clock): () => Promise<Extract<DaemonFreshness, { stale: true }> | undefined>;
-export function ciWaitFreshness(read: () => DaemonFreshness | Promise<DaemonFreshness>, clock: Clock = systemClock): ExternalWaitFreshness {
-  const judge = (freshness: DaemonFreshness): Extract<DaemonFreshness, { stale: true }> | undefined => {
-    if (!freshness.stale) return undefined;
-    const nowMs = clock.now();
-    const decision = decideFreshnessRestart({ changes: freshness.changes, busy: true, staleSinceMs: nowMs, nowMs, state: { total: 0, scoredShas: [] } });
-    return decision.action === "restart" ? freshness : undefined;
-  };
-  return () => {
-    const freshness = read();
-    return freshness instanceof Promise ? freshness.then(judge) : judge(freshness);
-  };
-}
-
-/** W1-T5282 — the daemon's two freshness reads of `repoDir`, both awaited: a sync `git fetch` here stalled the
+/** W1-T5282 — the daemon's freshness read of `repoDir`, awaited: a sync `git fetch` here stalled the
  *  loop 49 s (E36). The fetch is bounded by `GATEWAY_FETCH_TIMEOUT_MS`; a hung one reads as a failed fetch. */
 export function daemonFreshnessReads(repoDir: string, env: NodeJS.ProcessEnv = process.env, deps: SelfSyncDeps = {}) {
   // W1-T9092: an advance is material only when it touches the import closure of the entry this process started from.
@@ -6844,7 +6826,7 @@ export function daemonFreshnessReads(repoDir: string, env: NodeJS.ProcessEnv = p
   const read = (): Promise<DaemonFreshness> =>
     checkServiceFreshnessAsync(repoDir, env, deps)
       .then((svc) => withDaemonClosure(svc, (sha) => daemonProcessClosure(closureGit, sha, entry))).then(daemonFreshnessFromService);
-  return { checkFreshness: read, externalWaitFreshness: ciWaitFreshness(read) };
+  return { checkFreshness: read };
 }
 
 /** The fleet's own needs-human transport, as the daemon (which holds the App token) speaks it. */
