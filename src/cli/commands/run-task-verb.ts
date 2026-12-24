@@ -2708,11 +2708,11 @@ export interface DispatchTaskRecord<T extends Task> {
  * worker's tree never holds it. A core record path is named only when that file is in the worker's
  * checkout. Inlined criteria pass through {@link visibleCriteria}. Never throws on a missing record.
  */
-function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops" }>(
+export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops" }>(
   task: T,
   planPath: string,
   worktreePath: string,
-  opsLookupContract: TaskRecordContract | undefined,
+  opsLookupContract?: TaskRecordContract,
 ): DispatchTaskRecord<T> {
   // An ops blob label marks an ops record even when the lookup did not.
   const ops = opsLookupContract ?? (task.catalog === "ops" || isOpsCatalogSourceLabel(task.sourcePath)
@@ -4334,7 +4334,6 @@ export function runTaskCommandHelpers(host: RunTaskCommandHost) {
     finishTransientRetry: finishTransientRetry.bind(undefined, helperHost),
     workerVisibleRecordPath: workerVisibleRecordPath.bind(undefined),
     taskRecordContextLine: taskRecordContextLine.bind(undefined),
-    dispatchTaskRecord,
     nonEmptyLines: nonEmptyLines.bind(undefined),
     reconObservedToContext: reconObservedToContext.bind(undefined, helperHost),
     reconDegradedContextNote: reconDegradedContextNote.bind(undefined),

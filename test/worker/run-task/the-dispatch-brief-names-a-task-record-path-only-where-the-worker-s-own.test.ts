@@ -8,10 +8,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { dispatchTaskRecord } from "#src/cli/commands/run-task-verb.js";
 import { parseTasksFromYaml, type Task } from "#src/lib/plan.js";
 import { renderImplementPrompt, renderReconPrompt } from "#src/lib/prompt-render.js";
 import { opsTaskRecordContract, renderTaskRecordContext } from "#src/lib/task-record-context.js";
-import { dispatchTaskRecord } from "#src/run-task.js";
 
 const ID = "W1-T990349";
 const SHARD = `plan/tasks.d/${ID}-fixture.yaml`;
