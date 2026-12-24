@@ -1505,6 +1505,7 @@
     "retro.draft_saved": "W1-T18445: a retro's finished draft was kept in state/retro-draft.json. The file carries the state, so nothing decides on this row.",
     "retro.draft_unsaved": "W1-T18445: why a finished draft could not be kept. The retro in hand still publishes, so nothing decides on this row.",
     "retro.hosted_outcome": "W1-T18382: what hosted CI said about the suites a retro check left to it, for judging that choice. The next check decides from state/retro-suite-reads.json, which the same step updates.",
+    "retro.preflight_slot_wait": "W1-T18486: when a retro check began and ended its wait for the shared test slot, and who held it, so a silent check can be told from a waiting one. Nothing decides on this row.",
     "retro.recycle_yield": "W1-T13946: one row per automated retro that yielded to a container-recycle PAUSE, naming the PAUSE and the phase, for the operator; the retro marker and attempt record carry the state, and nothing decides on the row.",
     "retro.suite_reads_unwritten": "W1-T18382: why the list of what each suite reads could not be saved. The suites stay unknown and run again in the next check, so nothing decides on this row.",
     "review.sweep.sticky_reviewer": "W1-T15447: one row per review dispatch with no exclusion of its own, naming the earlier provider the sweep kept, the head it judged, or why it kept none; the dispatch carries the exclusion itself, so nothing decides on the row.",
