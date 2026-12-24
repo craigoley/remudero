@@ -40276,9 +40276,14 @@ export function selectLightPassPlanMerges(
   const attempts = (pr: OpenPrView): number =>
     ledgerLines.filter((l) => l.step === "sweep.disposed" && l.pr_number === pr.prNumber &&
       l.head_sha === pr.headSha && l.arm_attempted === true).length;
+  // W1-T18798: judged on the view the act step will judge, whose attempt count a recorded pass has settled.
+  const mergeable = (pr: OpenPrView): boolean => {
+    const reviewVerdictDelivered = delivered.has(reviewOutcomeKeyForPr(pr));
+    return deriveDisposition(reviewAttemptsSettledFromDeliveredSuccess(pr, reviewVerdictDelivered, ledgerLines) ?? pr, policy, now,
+      { reviewVerdictDelivered }).disposition === "mergeable";
+  };
   const ready = openPrs
-    .filter((pr) => pr.isPlanFiling === true &&
-      deriveDisposition(pr, policy, now, { reviewVerdictDelivered: delivered.has(reviewOutcomeKeyForPr(pr)) }).disposition === "mergeable")
+    .filter((pr) => pr.isPlanFiling === true && mergeable(pr))
     .map((pr) => ({ pr, held: heldPlanPrFromLedger(ledgerLines, pr) }));
   ready.sort((a, b) =>
     (a.held?.heldAtMs ?? Infinity) - (b.held?.heldAtMs ?? Infinity) || attempts(a.pr) - attempts(b.pr) ||
