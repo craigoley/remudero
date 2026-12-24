@@ -28,10 +28,8 @@ import { AUTHOR_CENSUS_ANSWERED_ENV, FAST_GATE_CENSUS_BOUND_MS, FAST_GATE_STEPS,
 // step names itself and its own failure text; and removing the census entries restores the old
 // blind spot.
 //
-// A FIFTH SUITE (`test/enforcement-data-carveout.test.ts`, measured ~2.1s alone in this
-// environment) is deliberately NOT added here — over `FAST_GATE_CENSUS_BOUND_MS`, it stays out
-// until it is made cheaper or its own cost is argued separately, refused by the same predicate a
-// future entry would be, never by a written exception (task rationale, "NOT IN SCOPE").
+// `test/enforcement-data-carveout.test.ts` was first left out for its cost (over `FAST_GATE_CENSUS_BOUND_MS`). It was made
+// cheaper, and W1-T18593 admitted it by the same measured bound.
 
 
 const REAL_PACKAGE_JSON = JSON.stringify({
@@ -62,13 +60,12 @@ const NON_CENSUS_STEPS = FAST_GATE_STEPS.filter((s) => s.boundMs === undefined);
 // ═══════════════════ acceptance: "the fast gate runs every census suite that ═══════════════════
 // ═══════════════════ measures under the per-step bound" ═════════════════════════════════════
 
-test("FAST_GATE_STEPS: exactly seven census entries, each bound at the shared FAST_GATE_CENSUS_BOUND_MS constant — never a one-off number per entry", () => {
-  // W1-T2695 added a fifth (`authority-census`) under the same measured predicate this task's own
-  // header describes — not the `enforcement-data-carveout` suite this file's header excludes.
+test("FAST_GATE_STEPS: exactly eight census entries, each bound at the shared FAST_GATE_CENSUS_BOUND_MS constant — never a one-off number per entry", () => {
+  // W1-T2695 added a fifth (`authority-census`) under the same measured predicate this task's own header describes.
   // W1-T2898 added a sixth (`ledger-literal-census`) on the same terms: clause (a) satisfied, and
   // MEASURED at a 452ms median, well under the shared bound. W1-T4422 added a seventh (`no-draft-pr-census`), measured at a
-  // 1296ms median.
-  assert.equal(CENSUS_STEPS.length, 7, "the task admits four of the six measured census suites, plus W1-T2695's authority-census, W1-T2898's ledger-literal-census and W1-T4422's no-draft-pr-census");
+  // 1296ms median. W1-T18593 added the eighth, `enforcement-data-carveout-census`, once it took an 1152ms median.
+  assert.equal(CENSUS_STEPS.length, 8, "the task admits four of the six measured census suites, plus W1-T2695's authority-census, W1-T2898's ledger-literal-census, W1-T4422's no-draft-pr-census and W1-T18593's enforcement-data-carveout-census");
   for (const step of CENSUS_STEPS) {
     assert.equal(step.boundMs, FAST_GATE_CENSUS_BOUND_MS, `${step.job} must reference the shared PRIMARY CONTROL constant`);
   }
