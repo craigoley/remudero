@@ -36,7 +36,7 @@ import {
   writePriorRefusal,
 } from "./dispatch-repair.js";
 import type { Task } from "./plan.js";
-import type { Escalation } from "./escalate.js";
+import { taskContractRevision, type Escalation } from "./escalate.js";
 import { escapeGrepLiteral, type PlanPrPreflightCheck, type PlanPrPreflightFinding } from "./plan-pr-emitter.js";
 import { parseCriterionRefusals, REFUSAL_AMENDMENT_MARKER, type CriterionRefusalClass } from "./review.js";
 import { isTaskShardName } from "./task-shard-name.js";
@@ -140,7 +140,10 @@ export interface NoPrVerdictRow {
   readonly taskId: string;
   readonly runId: string;
   readonly reportExcerpt: string;
+  /** A build verdict's `preDispatchContractRevision`, which a hold file may carry. */
   readonly contractRevision?: string;
+  /** W1-T10337: a fix round's `taskContractRevision`. Another function wrote it, so it never enters a hold file. */
+  readonly fixContractRevision?: string;
 }
 
 /** A nominated row whose excerpt carried at least one categorized refusal. */
@@ -149,6 +152,18 @@ export interface RefusalCandidate extends NoPrVerdictRow {
   readonly scopeRefusal?: NewPathScopeRefusal;
   /** W1-T17680: a harness-verified replacement for a comment-only stale proof, written into the record's `proof:`. */
   readonly proofReplacement?: StaleProofReplacement;
+}
+
+const PRE_DISPATCH_REVISION = /^pre-dispatch-v1:[a-f0-9]{64}$/;
+const FIX_ROUND_REVISION = /^[a-f0-9]{64}$/;
+
+/** W1-T10337: the refused and the live revision when `candidate` refused another contract than `task`'s, each read with
+ *  the function that wrote the recorded one. No recorded revision, or one of another shape, is never superseded. PURE. */
+export function supersededContract(candidate: NoPrVerdictRow, task: Task): { refused: string; live: string } | undefined {
+  const { fixContractRevision: fix, contractRevision: build } = candidate;
+  const [refused, live] = fix !== undefined ? [fix, taskContractRevision(task)]
+    : build !== undefined && PRE_DISPATCH_REVISION.test(build) ? [build, preDispatchContractRevision(task)] : [];
+  return refused === undefined || live === undefined || refused === live ? undefined : { refused, live };
 }
 
 /** W1-T17680: the step the PR opener ledgers beside a stale proof's harness-derived replacement (W1-T10355). A row with
@@ -390,7 +405,7 @@ export function noPrVerdictRowsFromLedger(
     }
   }
   const out: NoPrVerdictRow[] = [];
-  const nominate = (taskId: string, row: Record<string, unknown>, runId: unknown): void => {
+  const nominate = (taskId: string, row: Record<string, unknown>, runId: unknown, revision: Partial<NoPrVerdictRow>): void => {
     const excerpt = row.report_excerpt;
     if (typeof excerpt !== "string" || typeof runId !== "string") return;
     const at = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
@@ -398,13 +413,18 @@ export function noPrVerdictRowsFromLedger(
     if (!Number.isFinite(at) || nowMs - at > maxAgeMs) return;
     const recorded = handled.get(`${taskId}\u0000${runId}`);
     if (recorded && amendmentSettled(recorded, mainSha)) return;
-    out.push({ taskId, runId, reportExcerpt: excerpt,
-      ...(typeof row.pre_dispatch_contract_revision === "string" ? { contractRevision: row.pre_dispatch_contract_revision } : {}) });
+    out.push({ taskId, runId, reportExcerpt: excerpt, ...revision });
   };
-  for (const [taskId, row] of latest) if (row.verdict === "no_pr") nominate(taskId, row, row.run_id);
+  for (const [taskId, row] of latest) if (row.verdict === "no_pr") {
+    nominate(taskId, row, row.run_id, typeof row.pre_dispatch_contract_revision === "string"
+      ? { contractRevision: row.pre_dispatch_contract_revision } : {});
+  }
   // One source per round: the daemon run id is shared by every PR the pass touched, so the head names the round.
   for (const [taskId, row] of latestFix) {
-    if (typeof row.run_id === "string" && typeof row.head_sha === "string") nominate(taskId, row, `${row.run_id}@${row.head_sha}`);
+    if (typeof row.run_id === "string" && typeof row.head_sha === "string") {
+      nominate(taskId, row, `${row.run_id}@${row.head_sha}`, typeof row.contract_revision === "string" &&
+        FIX_ROUND_REVISION.test(row.contract_revision) ? { fixContractRevision: row.contract_revision } : {});
+    }
   }
   return out;
 }
@@ -455,7 +475,7 @@ function readWorkerRefusalHold(stateRoot: string, taskId: string): {
   try {
     const raw = JSON.parse(readFileSync(join(stateRoot, "dispatch-repair", `${taskId}.json`), "utf8"));
     if (typeof raw.verdict !== "string" || raw.escalated !== true || typeof raw.attempts !== "number" ||
-      typeof raw.preDispatchContractRevision !== "string" || !/^pre-dispatch-v1:[a-f0-9]{64}$/.test(raw.preDispatchContractRevision) ||
+      typeof raw.preDispatchContractRevision !== "string" || !PRE_DISPATCH_REVISION.test(raw.preDispatchContractRevision) ||
       (raw.sourceRunId !== undefined && typeof raw.sourceRunId !== "string")) return undefined;
     return raw;
   } catch (error) {
@@ -484,6 +504,15 @@ export function activeCategorizedRefusal(
     ...(typeof verdict.pre_dispatch_contract_revision === "string" ? { contractRevision: verdict.pre_dispatch_contract_revision } : {}) };
 }
 
+/** The contract revision of the hold `source` wrote, or undefined when the task has no such hold. */
+function heldRefusalRevision(stateRoot: string, taskId: string, source: RefusalCandidate, amendmentRecorded: boolean): string | undefined {
+  const hold = readWorkerRefusalHold(stateRoot, taskId);
+  if (!hold || hold.verdict !== refusalHoldVerdict(source.refusals)) return undefined;
+  if (source.contractRevision !== undefined && source.contractRevision !== hold.preDispatchContractRevision) return undefined;
+  const ownsHold = hold.sourceRunId === source.runId || (hold.sourceRunId === undefined && amendmentRecorded);
+  return ownsHold ? hold.preDispatchContractRevision : undefined;
+}
+
 /** Join the latest failure to its persisted refusal; a later start spends this source's opportunity. */
 export function categorizedRefusalRejoin(
   stateRoot: string,
@@ -494,22 +523,20 @@ export function categorizedRefusalRejoin(
   if (!source) return undefined;
   const block = rows.findLast((row) => (row.task_id === task.id || row.task === task.id) && row.step === "dispatch.blocked_independent");
   if (block && (block.run_id !== source.runId || block.verdict !== "no_pr")) return undefined;
-  const hold = readWorkerRefusalHold(stateRoot, task.id);
-  if (!hold || hold.verdict !== refusalHoldVerdict(source.refusals)) return undefined;
-  if (source.contractRevision !== undefined && source.contractRevision !== hold.preDispatchContractRevision) return undefined;
   const sourceRunId = source.runId;
-  const ownsHold = hold.sourceRunId === sourceRunId || (hold.sourceRunId === undefined && rows.some((row) =>
-    row.task_id === task.id && row.step === REFUSAL_AMENDMENT_STEP && row.source_run_id === sourceRunId));
-  if (!ownsHold) return undefined;
+  const recorded = rows.filter((row) => row.task_id === task.id && row.step === REFUSAL_AMENDMENT_STEP && row.source_run_id === sourceRunId);
+  const refusedContractRevision = heldRefusalRevision(stateRoot, task.id, source, recorded.length > 0) ??
+    // W1-T10337: a superseded refusal wrote no hold, so the verdict's own revision is the evidence that releases its block.
+    (recorded.some((row) => row.outcome === "superseded_contract") ? source.contractRevision : undefined);
   const contractRevision = preDispatchContractRevision(task);
-  if (hold.preDispatchContractRevision === contractRevision) return undefined;
+  if (refusedContractRevision === undefined || refusedContractRevision === contractRevision) return undefined;
   return {
     sourceRunId,
-    refusedContractRevision: hold.preDispatchContractRevision,
+    refusedContractRevision,
     contractRevision,
     receiptRecorded: rows.some((row) => row.task_id === task.id && row.step === "dispatch.harness_commit_retry" &&
       row.original_refusal === "categorized_worker_refusal" && row.original_run_id === sourceRunId &&
-      row.refused_contract_revision === hold.preDispatchContractRevision && row.contract_revision === contractRevision),
+      row.refused_contract_revision === refusedContractRevision && row.contract_revision === contractRevision),
   };
 }
 
@@ -628,6 +655,7 @@ export type RefusalAmendmentOutcome =
   | "text_drift"
   | "already_flagged"
   | "task_closed"
+  | "superseded_contract"
   | "lookup_unreadable"
   | "error";
 
@@ -639,6 +667,8 @@ export interface RefusalAmendmentResult {
   readonly classes: readonly CriterionRefusalClass[];
   readonly error?: string;
   readonly code?: string;
+  /** W1-T10337: the two revisions a `superseded_contract` outcome was decided on. */
+  readonly superseded?: { readonly refused: string; readonly live: string };
 }
 
 /** The stable per-task branch: a second draft before the first PR lands DEDUPES on it. */

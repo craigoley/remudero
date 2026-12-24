@@ -3071,6 +3071,7 @@ function qualifyMaintainedInbox(deps: PanelGraphDeps): ReturnType<NonNullable<Ro
   if (!read) return { status: 503, body: { error: "inbox_not_ready", detail: "The slow lane has not persisted a classification yet." } };
   if (!read.snapshotKey) return { status: 503, body: { error: "inbox_snapshot_pending", detail: "A keyed maintained classification is not available yet." } };
   const age = systemClock.now() - Date.parse(read.classifiedAt ?? "");
+  if (age > INBOX_STALE_AFTER_MS && inboxRenewing(deps)) return { status: 503, body: INBOX_RENEWING };
   if (!Number.isFinite(age) || age < 0 || age > INBOX_STALE_AFTER_MS) return {
     status: 503, body: { error: "inbox_snapshot_stale", detail: "The maintained Inbox classification is not source-verified fresh." },
   };
@@ -3116,8 +3117,10 @@ export function buildInboxRoute(deps: PanelGraphDeps, readPlanSnapshot?: () => P
     path: "/v1/inbox",
     scope: "read",
     cacheQualification: qualify,
+    settle: () => renewLateInbox(deps),
     // A read writes nothing: the ratified-row prune and the fleet lane's snapshot (W1-T4089) are the slow lane's (inbox-view.ts).
     handler: async (req, res) => {
+      await renewLateInbox(deps);
       const qualified = qualify(req);
       if (qualified && "status" in qualified) { sendJson(res, qualified.status, qualified.body); return; }
       const shape = inboxShapeOf(req.url);
@@ -3307,8 +3310,10 @@ export function buildInboxAttentionCensusRoute(deps: PanelGraphDeps, readPlanSna
   return {
     method: "GET", path: "/v1/inbox/attention-census", scope: "read",
     cacheQualification: () => qualifyMaintainedInbox(deps),
+    settle: () => renewLateInbox(deps),
     handler: async (_req, res) => {
       res.setHeader("cache-control", "private, no-store");
+      await renewLateInbox(deps);
       if (refusePlanSourceUnavailable(deps, res)) return;
       const classified = await inboxRead(deps, readPlanSnapshot);
       if (!classified) return void inboxNotReady(res);
@@ -3319,6 +3324,7 @@ export function buildInboxAttentionCensusRoute(deps: PanelGraphDeps, readPlanSna
         return;
       }
       if (builtAtMs - classifiedAtMs > INBOX_STALE_AFTER_MS) {
+        if (inboxRenewing(deps)) return void sendJson(res, 503, INBOX_RENEWING);
         sendJson(res, 503, { error: "attention_snapshot_stale", detail: "The slow lane's Inbox classification is stale; a fresh classification is required before reporting current attention counts." });
         return;
       }
@@ -3630,6 +3636,34 @@ export function readSlowLaneInbox(deps: PanelGraphDeps, opts: { inPlace?: boolea
   const persisted = stamp === undefined ? undefined : readPersistedInbox(stateDir);
   installInbox(slot, stamp, persisted && inboxSourceMatches(deps.inboxSourceIdentity, persisted) ? persisted : undefined);
   return slowLaneInboxView(slot, deps);
+}
+
+/** PRIMARY CONTROL: the longest a read waits for a running renewal, inside the Console's 5 s read timeout. */
+export const INBOX_RENEWAL_WAIT_MS = 4_000;
+
+/** What a read is told when its wait ended before the renewal did: late, not failed, so a reader says so and reads again. */
+export const INBOX_RENEWING = { error: "inbox_snapshot_pending", detail: "The Inbox is being renewed after a quiet stretch; read again in a few seconds." } as const;
+
+/** Whether a newer Inbox file is being built right now. */
+export function inboxRenewing(deps: PanelGraphDeps): boolean {
+  return inboxSlotOf(inboxBuildInputOf(deps)).building !== undefined;
+}
+
+/**
+ * W1-T18573: only a read renews serve's held copy, so after a quiet stretch the first read found one past
+ * {@link INBOX_STALE_AFTER_MS} and was refused, although the slow lane had kept the file current. When the held copy is
+ * too old and a newer file is already being built, this settles once that build has; undefined when there is nothing to
+ * wait for. The caller judges the age afterwards as before, so a file that is itself too old is still refused.
+ */
+export function renewLateInbox(deps: PanelGraphDeps, waitMs = INBOX_RENEWAL_WAIT_MS): Promise<void> | undefined {
+  if (!deps.inboxFromSlowLane) return undefined;
+  const held = readSlowLaneInbox(deps);
+  const building = inboxSlotOf(inboxBuildInputOf(deps)).building;
+  if (!held || !building || (deps.inboxClock ?? systemClock).now() - Date.parse(held.generatedAt) <= INBOX_STALE_AFTER_MS) return undefined;
+  return new Promise((resolve) => {
+    const bound = setTimeout(resolve, waitMs);
+    void building.then(() => { clearTimeout(bound); resolve(); });
+  });
 }
 
 /** One deps' view of a slot's shared read: the shared parse, lanes and pages, with this deps' own plan reader. */
@@ -3964,6 +3998,7 @@ export function buildInboxThreadReadRoute(deps: PanelGraphDeps): Route {
     tier: "low",
     handler: jsonAction(validateThreadRead, async (input, _req, res) => {
       const proposalId = proposalIdOfThread(input.threadId)!;
+      await renewLateInbox(deps);
       const classified = deps.inboxFromSlowLane ? await inboxRead(deps) : undefined;
       const qualified = qualifyMaintainedInbox(deps);
       if (qualified && "status" in qualified) { sendJson(res, qualified.status, qualified.body); return; }

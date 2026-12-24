@@ -340,7 +340,7 @@ import {
 import {
   buildHeldForHostMemorySince, flushLateSharedHostMemoryPass, flushSharedHostMemoryPass, openSharedHostMemoryPass, type SharedHostMemoryPass,
 } from "./lane-governor.js";
-import { fixChildPrecedenceHold, recordChildAdmissionReading, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
+import { BUILD_HOLD_MAX_READING_AGE_MS, fixChildPrecedenceHold, recordChildAdmissionReading, recordReviewStarted, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
 import {
   capacityDecisionText,
   publishReviewDemand,
@@ -502,6 +502,7 @@ import {
   noPrVerdictRowsFromLedger,
   readTaskShard,
   readTaskShardAtMain,
+  supersededContract,
   taskAwaitsAmendment,
   unwrittenStaleProofEscalation,
   type RefusalAmendmentResult,
@@ -3596,11 +3597,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     });
     if (found.outcome === "unreadable") return found;
     if (found.catalog !== "ops") {
-      return { outcome: "resolved" as const, task: found.task, target: publicTaskRepository, bound: undefined };
+      return { outcome: "resolved" as const, task: found.task, target: publicTaskRepository, bound: undefined, lastGood: undefined };
     }
     const target = planDestinationRepository(join(config.root, "state"));
     if (target.outcome !== "named") return { outcome: "unreadable" as const, reason: "destination-unreadable" };
-    return { outcome: "resolved" as const, task: found.task, target, bound: boundOpsShard(found) };
+    return { outcome: "resolved" as const, task: found.task, target, bound: boundOpsShard(found), lastGood: found.lastGood };
   };
   const pauseGit = fixDispatchPauseGitImpl ?? realSharedPauseGitDeps(repoDir);
   const daemonTaskReaders = sweepTaskReaders.getStore();
@@ -7056,7 +7057,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       if (destination.outcome === "named") targets.set(`${destination.owner}/${destination.repo}`, destination);
       const preflightRefused = new Map<string, string>();
       const stagedFor = new Map<string, { relPath: string; repository: string }>();
-      const currentPlan = candidates.length > 0 ? reloadPlanForFix() ?? plan : plan;
+      const reloadedPlan = candidates.length > 0 ? reloadPlanForFix() : undefined;
+      const currentPlan = reloadedPlan ?? plan;
       for (const c of candidates) {
         const base = { taskId: c.taskId, sourceRunId: c.runId, classes: c.refusals.map((r) => r.refusalClass) };
         const resolved = await taskFileRepository(c.taskId, currentPlan.byId);
@@ -7067,6 +7069,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const { task, target, bound } = resolved;
         if (!task || !taskAwaitsAmendment(task)) {
           results.push({ ...base, outcome: "task_closed" });
+          continue;
+        }
+        // W1-T10337: a refusal of a contract the task no longer has is neither held nor drafted. A record that is only a
+        // last copy may be older than the refusal, so a difference from it proves nothing and a later pass asks again.
+        const superseded = supersededContract(c, task);
+        if (superseded) {
+          results.push(reloadedPlan === undefined || resolved.lastGood !== undefined
+            ? { ...base, outcome: "lookup_unreadable", code: "live-contract-unread" }
+            : { ...base, outcome: "superseded_contract", superseded });
           continue;
         }
         const isPublic = target === publicTaskRepository;
@@ -25344,6 +25355,7 @@ export function trackInFlightReview(start: Promise<void> | ((registration: Revie
   );
   registration.laneId = `review-${++reviewLaneSeq}`;
   reviewLaneTransition(() => inFlightReviewRuns.set(held, registration));
+  if (registration.prNumber !== undefined) recordReviewStarted(registration.prNumber);
   inFlightReviewStops.set(held, stop);
   void held.finally(() => {
     if (inFlightReviewRuns.has(held)) reviewLaneTransition(() => inFlightReviewRuns.delete(held));
@@ -30344,6 +30356,7 @@ async function runSweepPinned(
             outcome: r.outcome,
             classes: r.classes,
             ...(r.prUrl !== undefined ? { pr_url: r.prUrl } : {}),
+            ...(r.superseded ? { refused_contract_revision: r.superseded.refused, live_contract_revision: r.superseded.live } : {}),
           });
           log(REFUSAL_AMENDMENT_STEP, { task_id: r.taskId, outcome: r.outcome, pr_url: r.prUrl });
           const scope = newPathCandidates.find((c) => c.runId === r.sourceRunId)?.scopeRefusal;
@@ -38025,6 +38038,16 @@ function recordLightPassPick(key: string, prNumber: number, pickedAtMs: number):
     if (outcome === "refused") lightPassReturnedHeads.add(key);
     if (lightPassUnstartedPicks.get(key)?.seq === seq) lightPassUnstartedPicks.delete(key);
   };
+}
+
+/** W1-T18562: the heads a light pass or refill gave a review lane whose review has not begun, so they want a worker and none
+ *  counts them yet. A pick ends when it starts, is refused or is released, however its pass ended. One that does neither
+ *  counts for {@link BUILD_HOLD_MAX_READING_AGE_MS} at most, so it holds no build for good. */
+export function lightReviewLanesNotStarted(nowMs: number): number {
+  const running = new Set([...inFlightReviewRuns.values()].map((review) => `${review.prNumber}@${review.headSha}`));
+  for (const work of childWork.values()) if (work.kind === "review") running.add(`${work.prNumber}@${work.headSha}`);
+  return [...lightPassUnstartedPicks].filter(([key, pick]) =>
+    !running.has(key) && nowMs - pick.pickedAtMs <= BUILD_HOLD_MAX_READING_AGE_MS).length;
 }
 
 /** W1-T17646: how long an unstarted pick holds its turn — the p95 of measured reservation-to-start waits (W1-T16879's
