@@ -179,7 +179,8 @@ test("W1-T18552 criterion 4: invariant:only-registered-test-folders-are-copied",
   write("contracts/target-profiles.json", JSON.stringify({ targets: [{ suiteRoots: [{ root: "checks/", runner: "vitest" }] }] }));
   for (const path of ["test/a.test.ts", "tests/a.test.ts", "__tests__/a.test.ts", "checks/a.test.ts", "src/a.ts", "testsuite/a.ts"]) write(path);
   symlinkSync(join(f.repo.dir, "src"), join(f.repo.dir, "tests", "linked"), "dir");
-  assert.deepEqual(registeredTestRoots().sort(), ["__tests__/", "test/", "tests/"]);
+  const games = ["audio", "game", "input", "net", "rendering", "state", "ui", "utils", "zen"].map((d) => `src/${d}/__tests__/`);
+  assert.deepEqual(registeredTestRoots().sort(), ["__tests__/", ...games, "test/", "tests/"]);
   const build = async (path: string) => {
     const tree = await buildBaseProofDirAsync([], f.repo.dir, { revision: f.reviewed, overlay: [path] });
     t.after(() => releaseBaseProofDir(f.repo.dir, tree));
