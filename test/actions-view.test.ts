@@ -1,6 +1,7 @@
 // W1-T5052 (arch Phase 4 P4-T13): the `actions` view answers GET /v1/action-results's body from the
 // projector's external_effect.reconciled facts, materialized in the read-model worker.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { buildActionResultsRoute } from "#src/lib/action-results.js";
@@ -246,4 +247,56 @@ test("W1-T18533 criterion 3: with every store open an external-effect row missin
   assert.equal(compared.skipped, undefined);
   assert.ok(compared.diffs.length > 0 && compared.diffs.every((d) => d.classification === "real"), JSON.stringify(compared.diffs));
   assert.equal(streak(), 0, "a real difference resets the streak");
+});
+
+/** `twoInstances`' core beside a registered project whose store serve opened and whose ledger nobody has written. */
+function besideUnwritten(t: TestCtx) {
+  const f = seeded(t);
+  const instances = [...f.instances, { name: "fresh", ledgerDir: join(f.stateDir, "fresh") }];
+  const posted: ReadModelWorkerMessage[] = [];
+  const view = createActionsView<ReadModelInstanceState>({ instances, ledgerSource });
+  switchViewsOn(f.stateDir, [ACTIONS_VIEW_NAME]);
+  const clock = movingClock(NOW);
+  const ticker = createReadModelTicker({ stateDir: f.stateDir, instances, views: [view], clock, holder: "actions-test", oracle: "off", post: (m) => posted.push(m) });
+  onReadModelClose(t, () => ticker.release());
+  ticker.start();
+  const pass = (at: number): ActionsData => {
+    clock.set(at);
+    ticker.tick();
+    return bodiesOf(posted).at(-1)!.body.data as ActionsData;
+  };
+  return { view, pass, fresh: instances[1]!, core: f.stateDir };
+}
+const statesOf = (data: ActionsData): unknown => data.instances.map((i) => [i.instance, i.results.state, i.results.reason]);
+
+test("W1-T18755 criterion 1: a registered project with an open store and no ledger answers unavailable, as the route does", async (t) => {
+  const { view, pass, fresh, core } = besideUnwritten(t);
+  const data = pass(NOW);
+  assert.deepEqual(statesOf(data), [["core", "verified", undefined], ["fresh", "unavailable", "ledger-unavailable"]]);
+  assert.equal(existsSync(join(fresh.ledgerDir, "ledger.ndjson")), false, "control: building the view writes no ledger");
+  assert.deepEqual(withoutGeneratedAt(data.instances[1]!.results), withoutGeneratedAt(await routeBody(join(fresh.ledgerDir, "ledger.ndjson"))));
+  assert.equal(data.instances[0]!.results.results?.length, 2, `control: ${core} has results`);
+  const legacy = view.legacy("", NOW, data)!;
+  assert.deepEqual([legacy.data, legacy.unready], [data, undefined], "the sample is compared, and it matches");
+});
+
+test("W1-T18755 criterion 2: the project's first ledger row of any step rebuilds the entry as verified, and a sample taken in between is skipped", async (t) => {
+  const { view, pass, fresh } = besideUnwritten(t);
+  const before = pass(NOW);
+  writeLedger([{ ts: iso(NOW + 1_000), step: "daemon.tick" }], { dir: fresh.ledgerDir });
+  assert.equal(view.legacy("", NOW + 1_000, before)!.unready, "the fresh ledger file appeared or went after this body");
+  const after = pass(NOW + 60_000);
+  assert.deepEqual(statesOf(after), [["core", "verified", undefined], ["fresh", "verified", undefined]]);
+  assert.deepEqual(withoutGeneratedAt(after.instances[1]!.results), withoutGeneratedAt(await routeBody(join(fresh.ledgerDir, "ledger.ndjson"))));
+  const legacy = view.legacy("", NOW + 60_000, after)!;
+  assert.deepEqual([legacy.data, legacy.unready], [after, undefined]);
+});
+
+test("W1-T18755 criterion 3: a ledger file with no external-effect row still answers verified with no results", (t) => {
+  const { pass, fresh } = besideUnwritten(t);
+  const resultsOf = (data: ActionsData): unknown => [data.instances[1]!.results.state, data.instances[1]!.results.results];
+  writeLedger([], { dir: fresh.ledgerDir });
+  assert.deepEqual(resultsOf(pass(NOW)), ["verified", []], "a file without a row");
+  writeLedger([{ ts: iso(NOW + 1_000), step: "daemon.tick" }], { dir: fresh.ledgerDir });
+  assert.deepEqual(resultsOf(pass(NOW + 60_000)), ["verified", []], "a file with other rows");
 });
