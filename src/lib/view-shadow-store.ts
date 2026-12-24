@@ -20,6 +20,15 @@ export interface ShadowPopulationEvidence {
   pages: Array<{ logicalKey: string; incarnation: string; samples: number; sinceMs: number | null; lastSampleMs: number | null }>;
 }
 
+/** Matching samples counted by the clock hour they fell in, since the last `real` diff or long gap. */
+export interface ShadowHours {
+  hours: number;
+  samples: number;
+  /** The newest counted hour, as hours since the epoch, and the newest sample in it. */
+  newestHour: number;
+  newestMs: number;
+}
+
 export interface ViewShadowState {
   /** Qualified states coexist with the untouched, older per-view counters in the same native store. */
   view?: string;
@@ -36,6 +45,8 @@ export interface ViewShadowState {
   lastRealMs: number | null;
   /** The keys sampled since the streak began; absent in a state persisted before it was counted. */
   streakKeys?: string[];
+  /** W1-T18498: the different clock hours with a matching sample, for a view compared for a few minutes an hour; absent is zero. */
+  hourly?: ShadowHours;
   /** Current membership only. Retired population records remain in their own qualification namespace. */
   population?: ShadowPopulationEvidence;
   /** Samples not compared because a side said it was not ready, and the latest one's reason. */
