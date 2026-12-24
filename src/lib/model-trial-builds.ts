@@ -27,7 +27,7 @@ import { runtimeInstanceRegistryPrivateFile } from "./instance-registry-selectio
 import { MODEL_TRIAL_BUILD_STEP, modelTrialActive, readModelTrialResult, readModelTrials, type ModelTrial, type ModelTrialArm } from "./model-trial.js";
 import { LEDGER_EVIDENCE_DIR } from "./ledger-evidence.js";
 import { loadMounts, mountsPath, resolveMountForClass } from "./mounts.js";
-import { cutStandaloneAttemptTree, gradeHeadOffLoop, pairIdFor, sealedPairedAttemptDispatcher, type PairedAttemptDispatch,
+import { cutStandaloneAttemptTree, gradeHeadOffLoop, lostAttemptSpend, pairIdFor, sealedPairedAttemptDispatcher, type PairedAttemptDispatch,
   type PairedAttemptResult, type PairedGrader, type SealedLiveWork, type SealedPairedAttemptOptions } from "./paired-trial.js";
 import type { AcceptanceCriterion, Task } from "./plan.js";
 import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
@@ -162,6 +162,7 @@ async function buildArm(input: TrialBuildInput, trial: ModelTrial, arm: ModelTri
   let attempt: Attempt | undefined;
   let outcome: "pass" | "fail" | "unmeasurable" = "unmeasurable";
   let reason: string | undefined;
+  let lost: ReturnType<typeof lostAttemptSpend>;
   try {
     attempt = await input.dispatchAttempt!({ pilotId: trial.id, pairId: pairIdFor(trial.id, input.task.id), taskId: input.task.id, arm, position,
       pin: { provider: "claude", model, effort: trial.arms[arm].effort ?? effort, billing: "subscription", stackHash: "" },
@@ -176,12 +177,13 @@ async function buildArm(input: TrialBuildInput, trial: ModelTrial, arm: ModelTri
       if (outcome !== "pass") reason = [...new Set(graded.reasons)].join(", ");
     }
   } catch (error) {
-    // Carried, not erased: the pair's ledger row names it, and the arm stays unmeasurable.
+    // Carried, not erased: the pair's ledger row names it and what its worker used, and the arm stays unmeasurable.
+    lost = lostAttemptSpend(error);
     reason = `the attempt could not finish: ${String((error as Error)?.message ?? error)}`;
   } finally {
     await attempt?.cleanup?.();
   }
-  return { model, outcome, served_model: attempt?.servedModel ?? null, cost_usd: attempt?.costUsd ?? null,
+  return { model, outcome, served_model: (attempt ?? lost)?.servedModel ?? null, cost_usd: (attempt ?? lost)?.costUsd ?? null,
     minutes: (clock.now() - started) / 60_000, ...(reason === undefined ? {} : { reason }) };
 }
 
