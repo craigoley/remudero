@@ -17,7 +17,7 @@ import { acquireProofCpuAdmission } from "../../lib/test-slot.js";
 import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, failingRuleSuitesFromCiFailures, mainPathsReachingRed, topLevelTapFailures, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
-import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE } from "../../lib/fix-outcome.js";
+import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal, type ReplacedPin } from "../../lib/fix-round-assertion-drop.js";
@@ -2881,6 +2881,56 @@ const FIX_TEMPLATE_EVIDENCE: Readonly<Record<string, FixEvidence>> = {
     proof_exec: "not_executable" }], summary: "${SUMMARY}" } },
   "reviewer-unmet": { review: { unmetCriteria: [FIX_TEMPLATE_CRITERION], summary: "${SUMMARY}" } },
 };
+
+/** W1-T17143: whether each cited path that exists at `from` differs at `to`. A citation of nothing is left out, so it never
+ *  reads as untouched code, and a git read that fails is `unreadable`, never "untouched". */
+async function citedPathsTouched(cwd: string, from: string, to: string, paths: readonly string[]):
+  Promise<{ touched: ReadonlyMap<string, boolean>; unreadable?: string }> {
+  if (paths.length === 0) return { touched: new Map() };
+  const names = async (args: string[]) => (await hostWorktreeGitAsync(cwd,
+    ["--literal-pathspecs", ...args, "--", ...paths])).split("\0").filter(Boolean);
+  try {
+    const present = await names(["ls-tree", "-r", "-z", "--name-only", from]);
+    const changed = new Set(await names(["diff", "--no-renames", "--name-only", "-z", from, to]));
+    return { touched: new Map(present.map((path) => [path, changed.has(path)])) };
+  } catch (error) {
+    return { touched: new Map(), unreadable: boundedBaseProbeReason(error) };
+  }
+}
+
+/** W1-T17143: one fix.finding_disposition row per answer a reviewer-unmet round's report gave. Record only: nothing in
+ *  this rung reads a row back, and a git read that fails is named on the row instead of ending the round. */
+async function recordFindingDispositions(input: {
+  report: string; unmet: readonly { criterionIndex?: number }[]; ledger: ReadonlyArray<Record<string, unknown>>;
+  taskId: string; prUrl: string; roundId: string; strike: number; worktreePath: string; headSha: string; roundHeadSha: string | undefined;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+}): Promise<void> {
+  // The prompt numbers a criterion with no resolved index by its list position; that number names no criterion.
+  const handed = new Map<number, number | null>();
+  input.unmet.forEach(({ criterionIndex }, i) => {
+    const shown = criterionIndex || i + 1;
+    handed.set(shown, handed.has(shown) ? null : criterionIndex || null);
+  });
+  const { dispositions, invalid } = anchoredFindingDispositions(input.report, [...handed.keys()]);
+  if (dispositions.length === 0 && invalid === 0) return;
+  const paths = [...new Set(dispositions.flatMap(({ evidencePath }) => evidencePath ?? []))];
+  const { touched, unreadable } = await citedPathsTouched(input.worktreePath, input.headSha, input.roundHeadSha ?? "HEAD", paths);
+  const row = { round_id: input.roundId, strike: input.strike, pr_url: input.prUrl, head_sha: input.headSha,
+    round_head_sha: input.roundHeadSha ?? null, invalid_count: invalid };
+  // Lines that all failed to parse still leave their count.
+  if (dispositions.length === 0) input.log("fix.finding_disposition", { ...row, criterion_index: null, disposition: null });
+  for (const { criterion, disposition, evidence, evidencePath } of dispositions) {
+    const index = handed.get(criterion) ?? null;
+    const keys = new Set(input.ledger.filter((r) => r.step === "review.finding" && r.task_id === input.taskId && r.pr_url === input.prUrl &&
+      r.head_sha === input.headSha && r.criterion_index === index && typeof r.lineage_key === "string").map((r) => r.lineage_key as string));
+    input.log("fix.finding_disposition", { ...row, criterion_index: index,
+      // One answer covers every finding on its criterion, so two different keys name none.
+      lineage_key: keys.size === 1 ? [...keys][0] : null, disposition, evidence,
+      evidence_path: evidencePath !== undefined && touched.has(evidencePath) ? evidencePath : null,
+      evidence_path_touched: evidencePath === undefined ? null : touched.get(evidencePath) ?? null,
+      ...(unreadable === undefined ? {} : { evidence_path_error: unreadable }) });
+  }
+}
 
 /** W1-T12152: the fix lane's prompt template for a round — {@link renderFixPrompt} over a placeholder task and its mode's
  *  placeholder evidence, rendered before any task or evidence text is filled in, so two PRs repaired in one mode under
@@ -7179,6 +7229,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     } catch {
       // best-effort — see comment above.
     }
+
+    if (fixMode === "reviewer-unmet") await recordFindingDispositions({ report: proofAnchorReport, unmet, ledger: roundLedger,
+      taskId: opts.taskId, prUrl: opts.prUrl, roundId, strike: attempt, worktreePath: opts.worktreePath, headSha: priorHeadSha,
+      roundHeadSha: expectedHeadShaForPush, log: deps.log });
 
     const filingRefusal = await filingRoundRefusal(priorHeadSha, expectedHeadShaForPush);
     if (recheck) await recheck.refresh(roundId);
