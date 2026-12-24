@@ -71,7 +71,7 @@ export function renderAskProgress(strikes: readonly AskStrike[], remedies: reado
     `${taken === undefined ? "" : `; ${taken}`}.`;
 }
 
-/** The longest quote of a review's reason. A review's status line has 140 characters, so this cuts only a longer row. */
+/** BACKSTOP: a review's status line has 140 characters, so this cuts only a longer row; the page stays short. */
 export const REVIEW_REASON_MAX = 300;
 
 /**
