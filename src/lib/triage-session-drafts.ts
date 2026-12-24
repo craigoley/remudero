@@ -7,7 +7,7 @@
  * `verify: human` for the machine-filing judge.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { isMap, isScalar, isSeq, parse as parseYaml, parseDocument, Scalar, YAMLSeq, type Pair, type YAMLMap } from "yaml";
 
 import { systemClock, type Clock } from "./clock.js";
@@ -22,6 +22,7 @@ import { machineShardFilingRefusal, machineShardHeaderLines, machineShardRisk } 
 import { SESSION_DRAFT_ORIGIN, parseTasksFromYaml, type Plan, type Task } from "./plan.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { lintTask, promoteIntroducedPlanOnlyDiagnostics } from "./task-linter.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 const TRACKING = "refs/remotes/origin/main";
@@ -137,17 +138,17 @@ export function sessionDraftRecord(entry: Pick<FeedbackEntry, "id" | "task_draft
  * Where the record is filed. The plan lint sets a new test aside only when its name is the record's own slug, so the
  * record is named after the one new test it declares; a title is cut at 60 characters and would miss a longer name.
  */
-function recordPath(taskId: string, text: string, pathExists: (path: string) => boolean): string {
+function recordPath(folder: string, taskId: string, text: string, pathExists: (path: string) => boolean): string {
   const [{ title, files }] = parseYaml(text) as [{ title: unknown; files?: unknown }];
   const tests = (Array.isArray(files) ? files.map(String) : []).flatMap((f) => pathExists(f) ? [] : /([^/]+)\.test\.ts$/.exec(f)?.[1] ?? []);
-  return `plan/tasks.d/${taskId}-${tests.length === 1 ? slug(tests[0]!, 120) : slug(String(title), 60)}.yaml`;
+  return `${folder}/${taskId}-${tests.length === 1 ? slug(tests[0]!, 120) : slug(String(title), 60)}.yaml`;
 }
 
 const sameTitle = (title: unknown): string => String(title).trim().toLowerCase().replace(/\s+/g, " ");
 
 /** Why this draft may not be filed: what the landing's own lint would say, now and once the judge releases it. */
-function refusalOf(text: string, catalog: Plan, staged: readonly Task[], pathExists: (path: string) => boolean): string | undefined {
-  const source = recordPath(UNRESERVED_ID, text, pathExists);
+function refusalOf(folder: string, text: string, catalog: Plan, staged: readonly Task[], pathExists: (path: string) => boolean): string | undefined {
+  const source = recordPath(folder, UNRESERVED_ID, text, pathExists);
   const [task] = parseTasksFromYaml(text, source, undefined, {}, "preserve-external");
   const title = sameTitle(task!.title);
   const twin = [...catalog.tasks.filter((t) => t.retirement === undefined), ...staged].find((t) => sameTitle(t.title) === title);
@@ -211,6 +212,7 @@ export async function runSessionDraftPass(p: SessionDraftPorts): Promise<void> {
   const git = p.git(at);
   await git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", `+refs/heads/main:${TRACKING}`]);
   const sha = (await git(["rev-parse", TRACKING])).trim();
+  const folder = `${relative(at.checkoutDir, resolveRepoLayout(at.checkoutDir).planDir)}/tasks.d`;
   const drafts = withQueuedAnswers(await draftsOnMain(git), p.stateRoot);
 
   const answer = (draft: SessionDraftEntry, status: "accepted" | "rejected", outcome: string, proposalPr?: string): void => {
@@ -259,12 +261,12 @@ export async function runSessionDraftPass(p: SessionDraftPorts): Promise<void> {
         if (earlier !== undefined) { answer(draft, "rejected", earlier.reason); continue; }
         let refusal: string | undefined;
         try {
-          refusal = refusalOf(sessionDraftRecord(entry, UNRESERVED_ID), catalog, staged.flatMap((f) => tasksOf(f.text)), p.pathExists);
+          refusal = refusalOf(folder, sessionDraftRecord(entry, UNRESERVED_ID), catalog, staged.flatMap((f) => tasksOf(f.text)), p.pathExists);
         } catch (error) {
           refusal = reasonOf(error);
         }
         if (refusal !== undefined) { answer(draft, "rejected", refusal); continue; }
-        await file(p, at, draft, { answer, wait });
+        await file(p, at, folder, draft, { answer, wait });
       }
     }
   } finally {
@@ -272,7 +274,7 @@ export async function runSessionDraftPass(p: SessionDraftPorts): Promise<void> {
   }
 }
 
-async function file(p: SessionDraftPorts, at: PlanDestinationRepository, draft: SessionDraftEntry, to: {
+async function file(p: SessionDraftPorts, at: PlanDestinationRepository, folder: string, draft: SessionDraftEntry, to: {
   answer: (draft: SessionDraftEntry, status: "accepted" | "rejected", outcome: string, proposalPr?: string) => void;
   wait: (id: string, reason: string) => void;
 }): Promise<void> {
@@ -284,7 +286,7 @@ async function file(p: SessionDraftPorts, at: PlanDestinationRepository, draft: 
     return to.wait(entry.id, `no task id could be reserved: ${reasonOf(error)}`);
   }
   const content = sessionDraftRecord(entry, taskId);
-  const relPath = recordPath(taskId, content, p.pathExists);
+  const relPath = recordPath(folder, taskId, content, p.pathExists);
   let result: TaskFilesLandingResult;
   try {
     result = await p.land(at, { relPath, content, newFile: true,
