@@ -19,7 +19,7 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Subset = { ran: string[]; skipped: string[]; costMs: number; joinRefused?: string };
-type Row = { conclusion: string | null; details_url: string | null };
+type Row = { conclusion: string | null; details_url: string | null; external_id: string | null };
 
 const CHANGED = "test/changed.test.ts", RED = "test/recently-red.test.ts";
 const CHEAP = ["a", "b", "c", "d", "e"].map((name) => `test/cheap-${name}.test.ts`);
@@ -185,7 +185,8 @@ function actionsApi(runs: FixtureRun[], logs: Record<string, string[] | Error> =
     }
     const sha = /commits\/sha(\d+)\/check-runs\?check_name=rule-checks/.exec(path);
     if (sha) return [{ conclusion: runs.find((run) => run.id === Number(sha[1]))!.rules ?? "success",
-      details_url: `https://github.com/acme/remudero/actions/runs/${sha[1]}/job/${sha[1]}00` }] satisfies Row[];
+      // As GitHub returns the row: its own page as details_url, whatever link ci.yml posted.
+      details_url: `https://github.com/acme/remudero/runs/9${sha[1]}`, external_id: `run:${sha[1]}:1:job:${sha[1]}00` }] satisfies Row[];
     const jobs = /actions\/runs\/(\d+)\/jobs/.exec(path);
     assert.ok(jobs, `unexpected read ${path}`);
     return [{ id: Number(`${jobs[1]}00`), name: "light-gates", conclusion: "success" }, { id: 1, name: "coverage-shard (24/24)", conclusion: "success" },
@@ -226,7 +227,8 @@ const WEEK: FixtureRun[] = [
   { id: 72, branch: "run-W1-T2-1", conclusion: "failure", rules: "failure", shards: { "coverage-shard (3/24)": shardLog(UNIT_SUITE), "coverage-shard (9/24)": shardLog(COUNT_SUITE) } },
   { id: 73, branch: "run-W1-T2-1", conclusion: "failure", shards: { "coverage-shard (3/24)": shardLog(UNIT_SUITE) } }, // the same branch again
   { id: 74, branch: "run-W1-T3-1", conclusion: "success" },
-  { id: 75, branch: "run-W1-T4-1", conclusion: "cancelled", shards: { "coverage-shard (3/24)": shardLog(OTHER_SUITE) } },
+  // Cancelled after its rule-checks had failed: that failure counts, and a shard the cancel cut off does not.
+  { id: 75, branch: "run-W1-T4-1", conclusion: "cancelled", rules: "failure", shards: { "coverage-shard (3/24)": shardLog(OTHER_SUITE) } },
   { id: 76, branch: "run-W1-T5-1", conclusion: "", status: "in_progress" },
   { id: 77, branch: "run-W1-T6-1", conclusion: "failure", daysAgo: 8, shards: { "coverage-shard (3/24)": shardLog(OTHER_SUITE) } },
 ];
@@ -241,20 +243,20 @@ test("W1-T17921 criterion 4: the gardener counts distinct branches and proposes 
   // The daemon's own two calls, in its order: the hourly evidence read, then the pass.
   const io = actionsApi(WEEK);
   const feed = await refreshTestManifestProposalAsync("acme", "remudero", stateDir, io);
-  assert.deepEqual(feed.reds, { read: 4, runs: 4 }, "the four finished runs of the week were read");
+  assert.deepEqual(feed.reds, { read: 5, runs: 5 }, "the five finished runs of the week were read");
   assert.match(io.calls.find((path) => path.includes("event=pull_request"))!, /^repos\/acme\/remudero\/actions\/workflows\/ci\.yml\/runs\?.*&created=%3E%3D2026-12-15T12%3A00%3A00\.000Z$/);
   const pass = await runGardenAsync(testGardenSpec(deps(), probe), deps());
   assert.deepEqual(pass.plan?.acting, ["list-recent-reds"]);
   assert.equal(landed.length, 1);
   assert.deepEqual(landed[0]!.paths, [RECENT_RED_SUITES_PATH]);
-  assert.deepEqual(readRecentRedSuites(root), { suites: { [COUNT_SUITE]: 2, [UNIT_SUITE]: 1 } }, "the preflight reads the counts the gardener wrote");
+  assert.deepEqual(readRecentRedSuites(root), { suites: { [COUNT_SUITE]: 3, [UNIT_SUITE]: 1 } }, "the preflight reads the counts the gardener wrote");
   assert.match(landed[0]!.body, /proof: grep: "as_of": "2026-12-22" in scripts\/recent-red-suites\.json/);
-  assert.match(landed[0]!.body, /proof: grep: "test\/a-count-suite\.test\.ts": 2 in scripts\/recent-red-suites\.json/);
+  assert.match(landed[0]!.body, /proof: grep: "test\/a-count-suite\.test\.ts": 3 in scripts\/recent-red-suites\.json/);
   assert.match(readFileSync(join(root, RECENT_RED_SUITES_PATH), "utf8"), /"as_of": "2026-12-22"/);
 
   // A later run raises a count on a third branch. The set of suites is the same, so nothing is proposed.
   const later = actionsApi([{ id: 81, branch: "run-W1-T9-1", conclusion: "success", rules: "failure" }, ...WEEK]);
-  assert.deepEqual((await refreshTestManifestProposalAsync("acme", "remudero", stateDir, later)).reds, { read: 1, runs: 5 });
+  assert.deepEqual((await refreshTestManifestProposalAsync("acme", "remudero", stateDir, later)).reds, { read: 1, runs: 6 });
   assert.equal(later.calls.filter((path) => path.includes("/sha7")).length, 0, "a run once read is never read again");
   const inventory = (changedAt?: number, now = NOW) => testGardenInventory(root, stateDir, probe, { clock: fixedClock(now), manifestChangedAtMs: () => changedAt }).candidates;
   const next = NOW + 2 * DURATION_ADOPTION_CADENCE_MS;
@@ -268,10 +270,10 @@ test("W1-T17921 criterion 4: the gardener counts distinct branches and proposes 
   const tomorrow = NOW + DURATION_ADOPTION_CADENCE_MS;
   assert.deepEqual(inventory(tomorrow - 3_600_000, tomorrow), [], "nor within a day of the list's last change on main");
   const dropped = inventory(undefined, tomorrow);
-  assert.deepEqual(dropped.map((a) => [a.edit.key, a.edit.to]), [[COUNT_SUITE, 3], [UNIT_SUITE, 1], [OTHER_SUITE, 0]]);
+  assert.deepEqual(dropped.map((a) => [a.edit.key, a.edit.to]), [[COUNT_SUITE, 4], [UNIT_SUITE, 1], [OTHER_SUITE, 0]]);
   const apply = () => testGardenSpec(deps(), probe).apply(deps().openWorkspace(), { actions: dropped, acting: ["list-recent-reds"] }, {});
   assert.ok(apply());
-  assert.deepEqual(readRecentRedSuites(root), { suites: { [COUNT_SUITE]: 3, [UNIT_SUITE]: 1 } });
+  assert.deepEqual(readRecentRedSuites(root), { suites: { [COUNT_SUITE]: 4, [UNIT_SUITE]: 1 } });
   assert.equal(apply(), undefined, "a tree that already lists these suites drafts nothing");
   assert.deepEqual(inventory(undefined, NOW + 2 * RECENT_RED_WINDOW_MS), [], "a week with nothing read is not a week with nothing red");
 });

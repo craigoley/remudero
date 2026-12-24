@@ -687,7 +687,8 @@ function failedSuiteEvidence(kind: "shard" | "rule-checks"): { push: (line: stri
  * Reads pull request runs of ci.yml that finished in the last week and are not yet remembered, newest
  * first, into {@link recentRedRunsPath}. A run whose tree-wide suites failed still CONCLUDES `success`:
  * light-gates runs them in a `continue-on-error` step and posts the red as its own `rule-checks` check.
- * So every finished run's `rule-checks` verdict is read, and a failed run's failed shards besides.
+ * So every finished run's `rule-checks` verdict is read, and a failed run's failed shards besides. A cancelled
+ * run's `rule-checks` failure was posted before the cancel and counts; its shards may only have been cut off.
  */
 export async function refreshRecentRedRunsAsync(owner: string, repo: string, stateDir: string, io: RecentRedIo = {}): Promise<RecentRedFeed> {
   const readJson = io.readJson ?? ghJsonAsync;
@@ -716,10 +717,11 @@ export async function refreshRecentRedRunsAsync(owner: string, repo: string, sta
   };
   const failedSuites = async (run: ListedPullRequestRun): Promise<string[]> => {
     const failed: string[] = [];
-    const checks = await rows<{ conclusion: string | null; details_url: string | null }>(
-      `commits/${run.head_sha}/check-runs?check_name=rule-checks&filter=all&per_page=100`, "[.check_runs[] | {conclusion, details_url}]");
+    const checks = await rows<{ conclusion: string | null; external_id: string | null }>(
+      `commits/${run.head_sha}/check-runs?check_name=rule-checks&filter=all&per_page=100`, "[.check_runs[] | {conclusion, external_id}]");
     for (const check of checks) {
-      const job = check.conclusion === "failure" ? new RegExp(`/actions/runs/${run.id}/job/(\\d+)`).exec(check.details_url ?? "")?.[1] : undefined;
+      // ci.yml posts the job in both fields, but GitHub replaces a posted details_url with the check's own page.
+      const job = check.conclusion === "failure" ? new RegExp(`^run:${run.id}:\\d+:job:(\\d+)$`).exec(check.external_id ?? "")?.[1] : undefined;
       if (job !== undefined) failed.push(...await suitesInJob(job, "rule-checks"));
     }
     if (run.conclusion === "failure") {
@@ -738,7 +740,7 @@ export async function refreshRecentRedRunsAsync(owner: string, repo: string, sta
         "[.workflow_runs[] | {id, status, conclusion, head_branch, head_sha, created_at}]");
       for (const run of listed) {
         if (reads >= RECENT_RED_READS_PER_REFRESH) break;
-        if (run.status !== "completed" || (run.conclusion !== "failure" && run.conclusion !== "success") || known.has(run.id) ||
+        if (run.status !== "completed" || !["failure", "success", "cancelled"].includes(run.conclusion ?? "") || known.has(run.id) ||
             !run.head_branch || !run.head_sha || !(Date.parse(run.created_at) >= since)) continue;
         runs.push({ runId: run.id, branch: run.head_branch, at: run.created_at, suites: await failedSuites(run) });
         known.add(run.id);
