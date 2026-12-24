@@ -381,6 +381,26 @@ function runtimeNamedPaths(fromSrc: boolean, content: string): string[] {
   }).map(({ path }) => path);
 }
 
+/** W1-T18572 — the starting files a suite names in a comment line, `@census-closure: src/lib/x.ts — why`. The marker is
+ *  source-text-readers.ts's, which the census precheck reads too. `none` says that no import can change its answer. */
+const CLOSURE_SEEDS = /^\s*(?:\/\/|\/?\*+)\s*@census-closure:((?:\s+[\w./-]+\.(?:ts|mts|mjs|js)\b[,;]?|\s+none\b)+)/gm;
+
+/** The seeds a suite's text declares, or undefined when it declares none of either kind. */
+function closureSeeds(text: string): string[] | undefined {
+  const lines = [...text.matchAll(CLOSURE_SEEDS)];
+  return lines.length === 0 ? undefined : lines.flatMap((m) => m[1]!.split(/[\s,;]+/).filter((token) => token !== "" && token !== "none"));
+}
+
+/** W1-T18572 — whether a suite follows imports by READING the files, from its text: it asks for a file's import
+ *  specifiers, or joins a specifier onto the folder of the file that holds it and turns `.js` into `.ts`. No import and
+ *  no path in such a suite names the files it reads, so it has to declare where it starts ({@link closureSeeds}). */
+export function followsImportsUndeclared(text: string): boolean {
+  if (!/\breadFile/.test(text) || closureSeeds(text) !== undefined) return false;
+  const code = stripComments(text);
+  return /\bruntimeSpecifiers\s*\(/.test(code) ||
+    (/\b(?:join|resolve)\(\s*(?:[\w$]+\.)?dirname\([\w$.!]+\)\s*,\s*[\w$.!]+\s*\)/.test(code) && /\\\.[mc]?js\$\/\w*\s*,\s*["'`]\.m?ts["'`]/.test(code));
+}
+
 /** What one file's raw text contributes to the graph before it is resolved against a tree. Every field is a pure
  *  function of the text and of which root (src/, test/, other) the file sits under. */
 interface FileGraphFacts { specs: readonly string[]; named: readonly string[]; runsOrReads: readonly string[] }
@@ -560,6 +580,9 @@ export function buildAffectedSuitesGraph(
 export const SELECTOR_EDGES_DIR = "scripts/selector-edges";
 /** The suite that validates the directory; a change to any file in it selects this suite. */
 const SELECTOR_EDGES_SUITE = "test/gardeners/a-recorded-selector-edge-is-one-data-file.test.ts";
+
+/** W1-T18572 — the suite that refuses one which follows imports without declaring where it starts. */
+const CLOSURE_CENSUS_SUITE = "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts";
 
 /** One changed path that must select the file's suite, and the task or coverage run that recorded it. */
 export interface SelectorEdge {
@@ -1145,6 +1168,21 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
         pick(suite, "runs a standalone TypeScript compiler probe");
       }
     }
+  }
+  // W1-T18572: a suite that follows a file's imports reads every file it reaches, and no arm above sees that (#23595).
+  for (const [suite, text] of input.files) {
+    const seeds = SUITE.test(suite) && text.includes("@census-closure:") ? closureSeeds(text) : undefined;
+    if (seeds === undefined) continue;
+    const closure = new Set(seeds);
+    for (const file of closure) for (const next of directImports.get(file) ?? []) closure.add(next);
+    const hit = files.find((f) => closure.has(f));
+    if (hit === undefined) continue;
+    pathReaders.push(suite);
+    pick(suite, `follows imports to ${hit}`);
+  }
+  const closureCensus = trackedSuite(CLOSURE_CENSUS_SUITE);
+  if (closureCensus !== undefined && files.some((f) => SUITE.test(f) && followsImportsUndeclared(input.files.get(f)!))) {
+    pathReaders.push(closureCensus);
   }
   // The mkdtemp census scans tracked src/, scripts/ and test/ .ts/.mjs files outside the maps.
   const mkdtempCensus = suitePath("test/mkdtemp-allowlist-rekey.test.ts");
