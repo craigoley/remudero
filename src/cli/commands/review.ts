@@ -88,7 +88,7 @@ import { engineModules, listEngines, workerWritableRoots } from "../../lib/engin
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/merged-ratchet-verdict.ts imports its siblings.
-import { PROOF_DISCRIMINATION_JOB, PROOF_DISCRIMINATION_WORKFLOW, RECORD_SANDBOXED, RESULT_FORMAT, RESULT_MARKER, bodyDigest, discriminationProofs, proofDiscriminationDigests } from "../../../scripts/proof-discrimination-gate.mjs";
+import { PROOF_DISCRIMINATION_JOB, PROOF_DISCRIMINATION_WORKFLOW, RECORD_SANDBOXED, RESULT_FORMAT, RESULT_MARKER, bodyDigest, decidesProofSetup, discriminationProofs, proofDiscriminationDigests } from "../../../scripts/proof-discrimination-gate.mjs";
 import { releaseReviewWorktree } from "../../lib/review-worktree-reclaim.js";
 import { step } from "../../lib/git-push.js";
 import { acquireDrainLock, type DrainLockHandle } from "../../lib/drain-lock.js";
@@ -418,6 +418,17 @@ async function readBoundPendingClaimStatus(owner: string, repo: string, sha: str
     return { reason: "GitHub's live remudero-review status id does not match its newest history entry" };
   } catch (error) {
     return { reason: `GitHub's live remudero-review status could not be verified: ${String(error)}` };
+  }
+}
+
+/** W1-T18515: the head's status as GitHub has it now. Undefined when that read fails: the claim then makes its own plain read. */
+async function readFreshStatusForClaim(owner: string, repo: string, sha: string, read: GhApiFetcher):
+  Promise<{ combined: unknown; reason?: never } | undefined> {
+  try {
+    return { combined: await read(combinedStatusRestArgs(owner, repo, sha)) };
+  } catch (error) {
+    console.error(`rmd review: the fresh review status was not read: ${JSON.stringify(String((error as Error)?.message ?? error))}`);
+    return undefined;
   }
 }
 
@@ -1256,7 +1267,7 @@ export const PROOF_REUSE_SHADOW_STEP = "review.proof_reuse_shadow";
 interface HostedProofOutcome { proof: string; head: string; base: string; verdict: string }
 interface ProofDiscriminationRecord {
   format?: string; head_sha?: string; base_sha?: string; body_digest?: string; criteria_source?: string;
-  executor_digest?: string | null; workflow_digest?: string | null; proof_sandbox?: string; too_large?: boolean; proofs?: HostedProofOutcome[];
+  executor_digest?: string | null; workflow_digest?: string | null; proof_sandbox?: string; check_sha?: string; too_large?: boolean; proofs?: HostedProofOutcome[];
 }
 export type ProofDiscriminationRecordRead =
   | { kind: "record"; record: ProofDiscriminationRecord; runId: number; jobId: number }
@@ -1332,15 +1343,27 @@ async function trackedPathsAsync(dir: string): Promise<string[]> {
   return (await hostWorktreeGitAsync(dir, ["ls-files", "-z"], { maxBuffer: 1 << 26 })).split("\0").filter(Boolean);
 }
 
+/** Whether main, as this checkout last fetched it, holds `sha`. Any other answer, an unknown commit included, is no. */
+async function isCommitOnMain(dir: string, sha: string): Promise<boolean> {
+  if (!/^[0-9a-f]{40}$/.test(sha)) return false;
+  try {
+    await hostWorktreeGitAsync(dir, ["merge-base", "--is-ancestor", sha, "origin/main"]);
+    return true;
+  } catch (error) {
+    return false; // exit 1: not on main; exit 128: a commit this checkout lacks. Both leave the proofs to the host.
+  }
+}
+
 interface ProofReuseShadowInput {
   prUrl: string; headSha: string; diff: string; body: string | undefined; criteria: readonly AcceptanceCriterion[];
   headCheckoutDir: string; hostCriteria: readonly Pick<CriterionVerdict, "proof" | "proof_exec">[]; hostProofMs: number;
   listTracked?: (dir: string) => Promise<string[]>;
+  isOnMain?: (dir: string, sha: string) => Promise<boolean>;
 }
 
 type ProofReuseInput = Omit<ProofReuseShadowInput, "hostCriteria" | "hostProofMs">;
 type ProofReuseComparison = { eligible: false; reason: string; hosted_run_id?: number; hosted_job_id?: number } |
-  { eligible: true; record: ProofDiscriminationRecord; hosted_run_id: number; hosted_job_id: number };
+  { eligible: true; record: ProofDiscriminationRecord; hosted_run_id: number; hosted_job_id: number; hosted_check_sha?: string };
 
 export async function proofReuseShadowRow(read: ProofDiscriminationRecordRead, input: ProofReuseShadowInput): Promise<Record<string, unknown>> {
   try {
@@ -1368,6 +1391,14 @@ async function compareProofReuse(read: ProofDiscriminationRecordRead, input: Pro
   const hostedProofs = (record.proofs ?? []).map(outcome => outcome.proof);
   if (JSON.stringify([...hostProofs].sort()) !== JSON.stringify([...hostedProofs].sort())) {
     return ineligible(`criteria mismatch: ${hostedProofs.length} hosted proof(s), ${hostProofs.length} at the host`);
+  }
+  // W1-T18429: main's copy judged this head, so the pull request's own change to the check had no part in the result.
+  // Only the setup both copies share still counts, and the copy must be one that main holds.
+  if (record.check_sha !== undefined && record.check_sha !== record.head_sha) {
+    const setup = diffTouchedPaths(input.diff).filter(decidesProofSetup);
+    if (setup.length > 0) return ineligible(`diff touches the proof setup: ${setup.slice(0, 5).join(", ")}`);
+    if (!await (input.isOnMain ?? isCommitOnMain)(input.headCheckoutDir, record.check_sha)) return ineligible("the check's copy is not a commit of main");
+    return { eligible: true, record, hosted_run_id: read.runId, hosted_job_id: read.jobId, hosted_check_sha: record.check_sha };
   }
   let digests: { files: string[]; executor_digest: string; workflow_digest: string | null };
   try {
@@ -2461,7 +2492,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       } : undefined, ...narrative },
     // W1-T16881: a review with no lane store (a feedback landing) bounds its prior-verdict archive scan by this lifetime.
     headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl, prCreatedAt,
-    onStep: markDecisionStep,
+    runId: args.runId, onStep: markDecisionStep,
   });
   const comparison = proofReuseRead === undefined ? undefined :
     await decisionStep("proof-reuse-compare", async () => compareProofReuse(await proofReuseRead, proofReuseInput!)).catch(error =>
@@ -5087,8 +5118,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         onUnreadLive: () => { claimHeld = "the action-time review ledger could not be read"; },
       });
       const hasClaim = claimLedger.some(row => row.step === "review.pending_posted");
-      const checkedStatus = hasClaim ? await readBoundPendingClaimStatus(owner, repo, view.headRefOid,
-        deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) : undefined;
+      const readFresh: GhApiFetcher = deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
+      // W1-T18515: a claim made on another machine leaves no row here, so the status is read fresh without one too.
+      const checkedStatus = hasClaim ? await readBoundPendingClaimStatus(owner, repo, view.headRefOid, readFresh)
+        : deps.fetchPendingStatus === undefined && isTestRunner() ? undefined
+        : await readFreshStatusForClaim(owner, repo, view.headRefOid, readFresh);
       claimHeld ??= checkedStatus?.reason;
       const claim = claimHeld !== undefined ? undefined : await postReviewPendingDep({
         owner,

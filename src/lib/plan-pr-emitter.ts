@@ -1051,10 +1051,13 @@ function redFinding(check: PlanPrPreflightCheck, output: string, status: number 
   return { check, firstLine, ...(lines.length > 1 ? { lines } : {}), ...(taskIds.length > 0 ? { task_ids: taskIds } : {}) };
 }
 
-function parsedShardProofs(text: string, opts?: { uniqueKeys: false }): string[] | undefined {
+/** W1-T18510: `judged` leaves out each `kind: guard` proof. A guard protects what is already true, so it passes at
+ *  origin/main by design, as scripts/proof-discrimination-gate.mjs reads it on GitHub. A task made only of guards has no
+ *  proof of its own change, so its guards stay in and are refused as before. */
+function parsedShardProofs(text: string, opts?: { uniqueKeys?: false; judged?: true }): string[] | undefined {
   let tasks: unknown;
   try {
-    tasks = parseYaml(text, opts);
+    tasks = parseYaml(text, opts?.uniqueKeys === false ? { uniqueKeys: false } : undefined);
   } catch {
     // A head is the plan lint's to refuse, by name; a base (duplicate keys allowed: a W1-T5519 repair's) falls back to its bytes.
     return undefined;
@@ -1062,15 +1065,17 @@ function parsedShardProofs(text: string, opts?: { uniqueKeys: false }): string[]
   const proofs: string[] = [];
   for (const task of Array.isArray(tasks) ? tasks : []) {
     const acceptance = (task as { acceptance?: unknown } | null)?.acceptance;
-    for (const c of Array.isArray(acceptance) ? (acceptance as Array<{ proof?: unknown } | null>) : []) {
-      if (typeof c?.proof === "string") proofs.push(c.proof.trim());
+    const criteria = Array.isArray(acceptance) ? (acceptance as Array<{ proof?: unknown; kind?: unknown } | null>) : [];
+    const skipGuards = opts?.judged === true && criteria.some((c) => typeof c?.proof === "string" && c.kind !== "guard");
+    for (const c of criteria) {
+      if (typeof c?.proof === "string" && !(skipGuards && c.kind === "guard")) proofs.push(c.proof.trim());
     }
   }
   return proofs;
 }
 
 function introducedProofs(headText: string, baseText: string | undefined): string[] {
-  const head = parsedShardProofs(headText) ?? [];
+  const head = parsedShardProofs(headText, { judged: true }) ?? [];
   if (baseText === undefined) return head;
   const atBase = parsedShardProofs(baseText, { uniqueKeys: false });
   const preexisting = atBase === undefined ? (p: string) => baseText.includes(p) : (p: string) => atBase.includes(p);
@@ -1165,7 +1170,8 @@ export function bodyProofCwdFor(input: Pick<PlanPrPreflightInput, "cwd" | "bodyP
   const target = parsed?.kind === "grep" && parsed.fileState === undefined ? parsed.args[parsed.args.length - 1] : undefined;
   return target !== undefined && target.startsWith("plan/") ? input.cwd : codeRoot;
 }
-/** A PR-body proof is red on any non-pass; a shard's only when it passes at origin/main (a filed task fails at head). */
+/** A PR-body proof is red on any non-pass; a shard's only when it passes at origin/main (a filed task fails at head) and
+ *  isn't a marked guard. */
 function proofDiscrimination(
   cwd: string,
   body: string,
