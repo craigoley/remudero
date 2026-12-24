@@ -196,6 +196,7 @@ import {
   inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
   lightPassActionLengthsMs,
+  lightReviewLanesNotStarted,
   installReviewLaneTransition,
   runningReviewLaneIds,
   restartDrainInventory,
@@ -292,7 +293,7 @@ import {
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
 import type { BuildShareBook } from "./product-build-share.js";
-import { greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold, reviewRoomHold } from "./review-precedence.js";
+import { greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold, reviewRoomAtStart, reviewRoomHold } from "./review-precedence.js";
 import { OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP, opsPendingHoldSpans, opsPendingWaitDecision } from "./ops-pending-wait.js";
 
 export { OPS_CATALOG_HOLD_CLEARED_STEP } from "./ops-pending-wait.js";
@@ -3287,9 +3288,17 @@ export function receivePackCredentialProbe(opts: {
   };
 }
 
+/** Why a freed lane waits after {@link startRefusedForNow}. */
+const START_REFUSED_HOLD = "a start was refused for now";
+
+/** W1-T18571: a rejection the settle loop backs off from and never ends the daemon for: the toolchain refused the start,
+ *  or GitHub failed in passing. Every other unknown rejection still closes refill. */
+function startRefusedForNow(err: unknown): boolean {
+  return transientGhDispatchFailure(err) !== undefined || isSpawnInfraBlocked(err);
+}
+
 /** W1-T5083: a rejection the settle loop treats as lane-local (it logs and the pass continues). */
 function refillLaneLocalRejection(err: unknown): boolean {
-  if (transientGhDispatchFailure(err) !== undefined || isSpawnInfraBlocked(err)) return false;
   // W1-T5344: one task's delivery failure is lane-local too — it parks that task, never its siblings.
   return ghLaneReadFailure(err) !== undefined || laneDeliveryFailure(err) !== undefined;
 }
@@ -8919,15 +8928,34 @@ export async function runDaemon(
 
   // W1-T17943: the host's shortage hold first, then the room the waiting reviews want. `startingBuilds` are builds this tick let in.
   // `lanes` are the builds a refill finds started or offered: each takes a place, also while it sets up and has no worker yet.
+  const workerPlaces = (read: NonNullable<DaemonDeps["readWorkerPlaces"]>, startingBuilds: number, lanes: Iterable<Task>) => {
+    const { workerTasks, ...places } = read();
+    const settingUp = [...lanes].filter(({ id }) => !outOfProcess(id) && !workerTasks.has(id)).length;
+    return { ...places, budget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget, reviewLanes: DEFAULT_SWEEP_POLICY.reviewLanes,
+      startingBuilds: startingBuilds + pendingChildren.size + settingUp };
+  };
+  const reviewRoomSinceMs = deps.sweep === undefined ? undefined : bootGateStartedAtMs;
   const holdReviewRoom = (surface: string, startingBuilds = 0, lanes: Iterable<Task> = []) => {
     const { readWorkerPlaces } = deps;
     if (readWorkerPlaces === undefined) return undefined;
-    return reviewRoomHold(surface, daemonClock.now(), pollIntervalMs, deps.sweep === undefined ? undefined : bootGateStartedAtMs, () => {
-      const { workerTasks, ...places } = readWorkerPlaces();
-      const settingUp = [...lanes].filter(({ id }) => !outOfProcess(id) && !workerTasks.has(id)).length;
-      return { ...places, budget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget, reviewLanes: DEFAULT_SWEEP_POLICY.reviewLanes,
-        startingBuilds: startingBuilds + pendingChildren.size + settingUp };
-    }, log);
+    const nowMs = daemonClock.now();
+    return reviewRoomHold(surface, nowMs, pollIntervalMs, reviewRoomSinceMs,
+      () => workerPlaces(readWorkerPlaces, startingBuilds, lanes), log, lightReviewLanesNotStarted(nowMs));
+  };
+  // W1-T18562: what the rule reads as this build starts, without the build itself. An unreadable count leaves the row without it.
+  const reviewRoomCounts = (started: Task, builds: Iterable<Task>): Record<string, unknown> => {
+    const { readWorkerPlaces } = deps;
+    if (readWorkerPlaces === undefined) return {};
+    try {
+      const nowMs = daemonClock.now();
+      const now = readWorkerPlaces();
+      const countsItself = pendingChildren.has(started.id) || now.workerTasks.has(started.id);
+      const places = workerPlaces(() => now, countsItself ? -1 : 0, [...builds].filter((task) => task.id !== started.id));
+      return reviewRoomAtStart(nowMs, pollIntervalMs, reviewRoomSinceMs, places, lightReviewLanesNotStarted(nowMs));
+    } catch (error) {
+      // The row is evidence only: a failed count is named on it and never stops a build that has started.
+      return { review_room_unread: String((error as Error)?.message ?? error).slice(0, 200) };
+    }
   };
   const holdReviewPrecedence = (surface: string, lanes: Iterable<Task> = []) =>
     reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs) ?? holdReviewRoom(surface, 0, lanes);
@@ -11309,8 +11337,10 @@ export async function runDaemon(
         if (release?.evidence === "provider_recovered") independentFailureBlocksThisRun.delete(taskId);
         // W1-T18393: so does a stop for missing data, once the ledger has released that very run. A daemon that stays up for days
         // would otherwise hold the task until its next restart.
+        // W1-T18537: and so does a stop for more files, once the record declares them.
         const hold = independentFailureBlocksThisRun.get(taskId);
-        if (hold?.verdict === EXTERNAL_DATA_VERDICT && hold.runId !== undefined && release?.blockingRunId === hold.runId) {
+        if ((hold?.verdict === EXTERNAL_DATA_VERDICT || release?.evidence === "scope_granted") &&
+          hold?.runId !== undefined && release?.blockingRunId === hold.runId) {
           independentFailureBlocksThisRun.delete(taskId);
         }
         const environmentalAt = environmentalBlocksThisRun.get(taskId);
@@ -12000,6 +12030,10 @@ export async function runDaemon(
     let refillClosed: string | undefined;
     let phaseApiWindow = apiWindowHoldState;
     let apiWindowHeldUntilMs = 0;
+    // W1-T18571: 2026-12-24 02:11Z, one start that gave up on a busy checkout lock closed four lanes for 55 min. A start the
+    // toolchain or GitHub refused for now holds the lanes for the same doubling wait the cycle's end uses, then they refill.
+    let startsRefused = 0;
+    let startHeldUntilMs = 0;
     // W1-T9089 (ADR 0007 A.10): a restart decided mid-phase is no latch. A child run keeps running for the next boot to
     // adopt, a refill is taken only when it runs as a child, and an in-process lane is awaited, never asked to yield.
     let restartDecided: Extract<DaemonFreshness, { stale: true }> | undefined;
@@ -12044,6 +12078,7 @@ export async function runDaemon(
     const parkLane = (lane: number, finished: Task, reason: string, phaseAgeMs: number): Promise<Task | undefined> => {
       if (laneParkedFor.get(lane) !== reason) log("dispatch.lane_parked", { lane, finished_task: finished.id, reason, phase_age_ms: phaseAgeMs,
         ...(reason === "blocked_transient" ? { resumes_at_ms: apiWindowHeldUntilMs, consecutive_different_tasks: phaseApiWindow.streak } : {}),
+        ...(reason === START_REFUSED_HOLD ? { resumes_at_ms: startHeldUntilMs } : {}),
         waiting_on: [...inFlightTasks].map((t) => t.id) });
       sampleLaneChange();
       laneParkedFor.set(lane, reason);
@@ -12089,9 +12124,17 @@ export async function runDaemon(
       if (outcome.status === "rejected") {
         // W1-T5083: a lane-local rejection (the settle loop logs it and the pass continues) never closes refill.
         const outsideKill = runChildOutsideKill(outcome.reason);
+        const refusedForNow = outsideKill === undefined && startRefusedForNow(outcome.reason);
+        if (refusedForNow) {
+          startHeldUntilMs = daemonClock.now() + Math.min(pollIntervalMs * 2 ** startsRefused, maxSpawnInfraBackoffMs);
+          startsRefused++;
+        }
+        // The cycle classifies a rejection only once every lane has ended, up to 90 min later, so the error is named here.
+        log("dispatch.lane_rejected", { lane, task: finished.id, error: String((outcome.reason as Error)?.message ?? outcome.reason).slice(0, 240),
+          ...(refusedForNow ? { resumes_at_ms: startHeldUntilMs } : {}) });
         // W1-T10001: a child lost to a container stop or OOM kill ends only its lane, and its task is offered again.
         if (outsideKill !== undefined) passIds.delete(finished.id);
-        if (outsideKill === undefined && !(outcome.reason instanceof TaskAdmissionError) && !refillLaneLocalRejection(outcome.reason)) {
+        if (outsideKill === undefined && !refusedForNow && !(outcome.reason instanceof TaskAdmissionError) && !refillLaneLocalRejection(outcome.reason)) {
           // W1-T9680: a credential refusal closes refill only once the fleet credential probe does not read alive.
           if (laneCredentialRefusal(outcome.reason) !== undefined) {
             return fleetCredentialFor(outcome.reason as object).then((probe) => {
@@ -12105,6 +12148,7 @@ export async function runDaemon(
         }
       }
       else {
+        startsRefused = 0;
         // W1-T13283: one blocked task never closes refill. Only the cross-task streak does, for the guard's own hold.
         const disposition = reasonAboutApiWindow(phaseApiWindow, finished.id, outcome.value.verdict, pollIntervalMs, maxApiWindowHoldMs);
         phaseApiWindow = disposition.state;
@@ -12174,7 +12218,8 @@ export async function runDaemon(
         laneParkedFor.delete(lane);
         return new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished: finished!, wake }));
       }
-      const apiWindow = daemonClock.now() < apiWindowHeldUntilMs ? "blocked_transient" : undefined;
+      const apiWindow = daemonClock.now() < apiWindowHeldUntilMs ? "blocked_transient" :
+        daemonClock.now() < startHeldUntilMs ? START_REFUSED_HOLD : undefined;
       if (!refillClosed && !phaseBound && !apiWindow) refreshDailyCostCeiling();
       let governed = refillClosed || phaseBound || apiWindow ? undefined :
         timing.probe("checkDispatchGovernors", () => checkDispatchGovernors(deps, dailyCostCeilingUsd));
@@ -12230,7 +12275,7 @@ export async function runDaemon(
         }
       }
       // 2026-10-12 09:00: one container-short WIP reading held lane 2 for good while two siblings ran on past the hour.
-      // A governor reading is re-taken each tick and an API-window hold lapses, so a lane held by either one parks.
+      // A governor reading is re-taken each tick, and an API-window or refused-start hold lapses, so a lane held by any of them parks.
       if (reason !== undefined && (reason === apiWindow || reason === governorReason || reason === "lane target") && inFlightTasks.size > 0) {
         timing.write();
         return grow ? holdGrow(lane, reason) : parkLane(lane, finished!, reason, phaseAgeMs);
@@ -12764,7 +12809,7 @@ export async function runDaemon(
       } else if (isRefill) log("dispatch.lane_refilled", { lane, finished_task: refill!.finishedTaskId, next_task: task.id,
         ...(restartDecided ? { restart_decided: true } : {}) });
       if (isRefill) logDispatchPicks("lane-refill", refill!.eligible, [task], [...inFlightTasks].filter(t => t !== task), refill!.context);
-      log("daemon.iteration", { task: task.id, attempted: attempted.length, max: opts.max ?? null, expedited: previousStartExpedited,
+      log("daemon.iteration", { task: task.id, attempted: attempted.length, max: opts.max ?? null, expedited: previousStartExpedited, ...reviewRoomCounts(task, inFlightTasks),
         ...(resumableHandoffs.has(task.id) ? { resumes_handoff: resumableHandoffs.get(task.id)!.branch } : {}) });
       // The first wave is sampled once, by the tick (below): a refill is the lane change.
       if (isRefill) sampleLaneChange();

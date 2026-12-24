@@ -163,7 +163,7 @@ test("W1-T18455 criterion 4: the row of a posted review names the time its proof
   // As `rmd review` by hand starts it: no sweep admitted it, so it has no lane.
   await runReview({
     owner: "craigoley", repo: "remudero", prUrl,
-    task: { id: "W1-T18455", acceptance: [{ claim: "the marker is there", proof: "grep: no such marker in marker.txt" }] },
+    task: { id: "W1-T18455", acceptance: [{ claim: "the marker is there", proof: "`grep -n absent marker.txt`" }] }, // A one-file `grep:` proof takes no place in line (W1-T18587); this form does.
     report: "", settingsFile: join(dir, "settings.json"), config: { root: dir, claudeBin: "/bin/true" },
     log: (step, extra) => { if (step === "review.posted") posted.push(extra!); },
     say: () => {}, account: (r) => r, spawnReviewer: false, ...{ platform: "linux" as NodeJS.Platform },
