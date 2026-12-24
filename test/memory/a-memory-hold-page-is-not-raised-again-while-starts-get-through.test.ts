@@ -73,8 +73,9 @@ function fixture(t: TestContext) {
     },
   };
   /** One ask of a garden; returns the tier it was admitted on, or "deferred". */
-  const ask = async (name: string): Promise<string> => {
-    const outcome = await awaitMemoryAdmission({ workerClass: "garden", root, runId: `GARDEN-${name}`, onShortfall: "defer" }, ports);
+  const ask = async (name: string, dueSinceMs?: number): Promise<string> => {
+    const deferral = dueSinceMs === undefined ? {} : { deferral: { cadenceMs: 5 * MIN, cadenceBasis: "carried" as const, dueSinceMs } };
+    const outcome = await awaitMemoryAdmission({ workerClass: "garden", root, runId: `GARDEN-${name}`, onShortfall: "defer", ...deferral }, ports);
     if (outcome.kind !== "admitted") return outcome.kind;
     outcome.reservation?.releaseOccupancy();
     return outcome.tier;
@@ -157,4 +158,44 @@ test("W1-T18464: a restart does not page again for a hold whose class started la
   assert.equal(await world.ask("special-3"), "starvation", "the record's clock still opens the rung");
   assert.equal(world.raised.length, 1);
   assert.ok(MEMORY_ADMISSION_STARVATION_MS > 5 * MIN);
+});
+
+test("W1-T18464: a restart does not page again when another start gets through before the held one asks", async (t) => {
+  const world = fixture(t);
+  await world.held("stuck", 60);
+  assert.equal(await world.ask("special-1"), "starvation");
+  world.restart();
+  world.host.now += 5 * MIN;
+  await world.getsThrough("other");
+  const lastStart = world.host.now;
+  assert.equal(world.heldRecord()?.started, lastStart, "the time is kept although this process knows of no held start");
+  world.restart();
+  world.host.now += 5 * MIN;
+  assert.equal(await world.ask("stuck", START), "deferred");
+  assert.equal(await world.ask("special-2"), "starvation", "the held start brings its own old clock");
+  assert.equal(world.raised.length, 1);
+});
+
+test("W1-T18464: a restart keeps the last start's time when the held start had waited less than an hour", async (t) => {
+  const world = fixture(t);
+  await world.held("stuck", 50);
+  await world.getsThrough("other");
+  world.restart();
+  world.host.now += 15 * MIN;
+  assert.equal(await world.ask("stuck", START), "deferred");
+  assert.equal(await world.ask("special"), "starvation");
+  assert.equal(world.raised.length, 0, "a start of the class got through 15 minutes ago");
+});
+
+test("W1-T18464: a class nothing gets through for an hour after a restart is alerted, dated from its last start", async (t) => {
+  const world = fixture(t);
+  await world.held("stuck", 60);
+  assert.equal(await world.ask("special-1"), "starvation");
+  await world.getsThrough("other");
+  const lastStart = world.host.now;
+  world.restart();
+  await world.held("stuck", 60);
+  assert.equal(await world.ask("special-2"), "starvation");
+  assert.equal(world.raised.length, 2);
+  assert.ok(world.raised[1].detail.includes(`has been held since ${new Date(lastStart).toISOString()} (60 min)`), world.raised[1].detail);
 });

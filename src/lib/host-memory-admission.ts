@@ -442,8 +442,11 @@ const starvationRunning = new Map<string, string>();
 /** Per (state root, class), the held-since of the streak this process raised its alert for. */
 const starvationAlerted = new Map<string, number>();
 /** W1-T18464: per (state root, class), when this process last admitted a start of it, on any tier but starvation,
- *  while another of the class was still held. */
+ *  while a hold of the class was known. */
 const classLastStarted = new Map<string, number>();
+/** W1-T18464: per (state root, class), whether the record already held a hold when this process first looked, and no start
+ *  has got through since. */
+const holdCarried = new Map<string, boolean>();
 
 export function resetMemoryAdmissionStateForTests(): void {
   waiting.length = 0;
@@ -453,6 +456,7 @@ export function resetMemoryAdmissionStateForTests(): void {
   starvationRunning.clear();
   starvationAlerted.clear();
   classLastStarted.clear();
+  holdCarried.clear();
 }
 
 /** Deferral streaks open in this process, for diagnostics and tests. */
@@ -531,7 +535,7 @@ export interface HeldRecord {
   pendingClear?: string;
   /** The reservation of the streak's latest starvation start, so a restarted process still admits one at a time. */
   starvation?: string;
-  /** W1-T18464: when a start of the class last got through while another starved, so a restart alerts no sooner. */
+  /** W1-T18464: when a start of the class last got through during a hold, so a restart alerts no sooner. */
   started?: number;
 }
 type HeldStore = Partial<Record<WorkerClass, HeldRecord>>;
@@ -978,17 +982,26 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             // The held record: a class held is stamped (its clock and the time it was last seen held), every class still
             // queued here is refreshed with it, and a start admitted on any other tier ends its class's streak.
             const ended = admitAs !== undefined && admitAs !== "starvation";
-            const passedOver = ended && !validation ? oldestHeld(root, request.workerClass, key, waiter!) : undefined;
-            // With nothing of the class left waiting its hold is over, so the next one alerts as before.
-            if (passedOver !== undefined) classLastStarted.set(classKey, now);
+            const oldest = ended && !validation ? oldestHeld(root, request.workerClass, key, waiter!) : undefined;
+            const passedOver = oldest !== undefined && oldest.waitingSinceMs < now ? oldest : undefined;
+            // With nothing of the class left waiting its hold is over, so the next one alerts as before. A hold an earlier
+            // process recorded may still have a start this one has not heard from: it asks again with its own old clock.
+            if (!holdCarried.has(classKey)) holdCarried.set(classKey, record?.since !== undefined);
+            const keepStarted = ended && !validation && (passedOver !== undefined || holdCarried.get(classKey) === true ||
+              (record?.started !== undefined && now - record.started < MEMORY_ADMISSION_ALERT_QUIET_MS));
+            const started = keepStarted ? { started: now } : undefined;
+            if (keepStarted) {
+              classLastStarted.set(classKey, now);
+              holdCarried.set(classKey, false);
+            }
             const starved = passedOver !== undefined && now - passedOver.waitingSinceMs >= MEMORY_ADMISSION_STARVATION_MS ? passedOver : undefined;
             const raisedSince = starvationAlerted.get(classKey) ?? (record?.alerted ? record.since : undefined);
             const updateHeldClocks = tier === "shortfall" || (ended && record?.since !== undefined);
             let clearAlertStatus: string | undefined;
-            if (!validation && (updateHeldClocks || (ended && (record?.pendingClear !== undefined || raisedSince !== undefined)))) {
+            if (!validation && (updateHeldClocks || (ended && (keepStarted || record?.pendingClear !== undefined || raisedSince !== undefined)))) {
               const store = { ...held.store };
               if (ended) {
-                if (starved !== undefined) store[request.workerClass] = { started: now };
+                if (started !== undefined) store[request.workerClass] = started;
                 else delete store[request.workerClass];
                 let comment = record?.pendingClear;
                 if (comment === undefined && raisedSince !== undefined) {
@@ -1002,7 +1015,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
                     clearAlertStatus = "cleared";
                   } catch (error) {
                     clearAlertStatus = `clear-failed: ${reasonOf(error)}`;
-                    store[request.workerClass] = { alerted: true, pendingClear: comment, ...(starved === undefined ? {} : { started: now }) };
+                    store[request.workerClass] = { alerted: true, pendingClear: comment, ...started };
                   }
                 }
               } else {
