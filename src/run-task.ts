@@ -3095,7 +3095,7 @@ import { buildYieldsToRepair } from "./lib/repair-memory-demand.js";
 // row rather than inventing a second, duplicate "N times median" knob just because the unit is
 // turns instead of dollars (this task's own declared `files:` list does not include `plan/policy.yaml`, so no new policy row is added here).
 import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "./lib/cost-anomaly.js";
-import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError, type HostWorktreeGitOptions } from "./lib/worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync, scannedPushArgs, secretScanArgs, WorktreePointerRefusedError, type HostWorktreeGitOptions } from "./lib/worktree-git.js";
 import { observeComputedPlacement } from "./lib/test-path-resolver.js";
 import {
   defaultGitCapture,
@@ -27681,7 +27681,12 @@ export async function gardenCheckoutAsync(opts: GardenCheckoutOpts): Promise<Gar
   const filesTo = opts.taskDestination?.outcome === "destination" ? opts.taskDestination : { owner: opts.owner, repo: opts.repo };
   const reservationBranch = opts.taskFilesOnly ? await taskFilesLandingBranchAsync({ owner: filesTo.owner, repo: filesTo.repo }) : branch;
   await worktreeAddAsync(opts.repoDir, root, branch, "origin/main", { log: opts.log });
-  const gitAt = (dir: string) => async (...args: string[]) => (await execFilePromise("git", ["-C", dir, ...args], { encoding: "utf8" })).stdout;
+  const gitAt = (dir: string) => async (...args: string[]) => {
+    const run = async (argv: string[]) => (await execFilePromise("git", ["-C", dir, ...argv], { encoding: "utf8" })).stdout;
+    const scan = secretScanArgs(args);
+    if (scan) await run(scan);
+    return run(args);
+  };
   const io: GardenLandIo = {
     git: gitAt(root),
     fetcher: opts.fetcher ?? ((args) => ghJsonAsync(args)),
@@ -32536,7 +32541,7 @@ export function publishAbandonedFixOwnerAhead(
   if (before !== observedRemoteSha) {
     throw new Error(`remote head changed before publish: expected ${observedRemoteSha}, observed ${before ?? "unreadable"}`);
   }
-  runGit(["push", "origin", `${localSha}:${ref}`]);
+  runGit(scannedPushArgs(["push", "origin", `${localSha}:${ref}`]));
   const after = remoteHeadShaFromLsRemote(
     runGit(["ls-remote", "--exit-code", "origin", ref]),
     ref,
