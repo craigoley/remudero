@@ -62,9 +62,8 @@ interface Fleet {
 }
 
 /** core (the gateway's own root) + site (readable) + console (declared, never mounted). */
-function fleet(t: { after: (fn: () => void) => void }, instances: InstanceGatewayOptions = {}): Fleet {
-  const base = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t4228-`));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+function fleet(t: FixtureScope, instances: InstanceGatewayOptions = {}): Fleet {
+  const { dir: base } = ownedFixtureDir(t, "w1t4228");
   const coreRoot = join(base, "core-root");
   const core = stateRoot(coreRoot, "remudero", ["CORE-T1", "CORE-T2"]);
   const stateBase = join(base, "instances");
@@ -690,12 +689,12 @@ test("W1-T6012: a rewritten ledger cannot resurrect events from its previous rec
 // W1-T12126: private host fixtures exercise the shipped launcher, never a live Docker daemon.
 import { repoRoot as foreignReposRepoRoot } from "#test/helpers/repo-root.js";
 import { realpathSync as foreignReposRealpath } from "node:fs";
-import { ownedFixtureDir as ownGatewayFixture } from "#test/helpers/owned-fixture-dir.js";
+import { ownedFixtureDir, type FixtureScope } from "#test/helpers/owned-fixture-dir.js";
 
 function foreignGatewayLauncher(t: { after: (fn: () => void) => void }, options: {
   legacy?: boolean; scratch?: boolean; replace?: boolean;
 } = {}) {
-  const owned = ownGatewayFixture(t, "foreign-gateway");
+  const owned = ownedFixtureDir(t, "foreign-gateway");
   const base = foreignReposRealpath(owned.dir);
   const core = join(base, "core"), site = join(base, "site"), repos = join(base, "scratch-repos");
   const alternate = join(base, "alternate-repos"), bin = join(base, "bin"), calls = join(base, "calls");
