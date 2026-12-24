@@ -1726,7 +1726,8 @@ function* ownChecksNotGreenSteps(
   try {
     if (yield* step(() => deps.readChecksGreenReviewed!(prUrl, headSha))) return undefined;
   } catch (e) {
-    error = String((e as Error)?.message ?? e);
+    const failedRead = { error: String((e as Error)?.message ?? e) };
+    error = failedRead.error;
   }
   deps.say(`automerge.direct_merge_preflight_refused (W1-T18576): head ${headSha} has a required check that is not green` +
     `${error === undefined ? "" : ` (unread: ${error})`} — not updated, asked again on a later pass: ${prUrl}`);
