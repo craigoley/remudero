@@ -7,7 +7,7 @@ import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, ghExec, ghJson, ghJ
 import { ensureHeldTokenFresh, HELD_TOKEN_READ_MARGIN_MS, refreshInstallationToken, type RefreshOptions } from "./github-app.js";
 import { createHash } from "node:crypto";
 import { headClearsTheater, type AddedTestLine, type HeadFileReader } from "./test-theater-head.js";
-import { createScanner, SyntaxKind } from "typescript/ast";
+import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -39,9 +39,12 @@ import { classifyPreflightOutput } from "./retro-preflight.js";
 import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFetcher, type RestPullRow } from "./open-prs-rest.js";
 // W1-T2895: review.ts imports "src/lib/plan-scope" through the leaf module below.
 import { isInPlanScope } from "./plan-scope.js";
+import { recordNotesOnly } from "./record-notes.js";
+import { RECORD_NOTES_REVIEWER_OUTCOME } from "./required-semantic-review.js";
 import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMovedFromLine, loadPlanAtRefAsync, readBlobsAtRef, readBlobsAtRefAsync, visibleCriteria, type AcceptanceCriterion, type GitBlobRunner, type KeepsUnseenDependency, type Task, type TaskRisk } from "./plan.js";
 import { scanUnreachedExports, type UnreachedExport } from "./reachability.js";
 import { baseLacksPrAddedExports } from "./proof-missing-export.js";
+import { sourceCanHoldTitle } from "./proof-test-titles.js";
 import { loadDefaultPolicy, type ArmCalibrationBandRow } from "./policy.js";
 import { createLedgerRotationMemo, ledgerLineDigests, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, openLedgerUnion, ledgerLivePath, rotationBeforeTime, rotationStampIso, malformedRowCouldBelong, type LedgerUnionStreamIO } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
@@ -57,6 +60,7 @@ import { installCommand, installToolError, resolveInstallTool, type InstallTool 
 import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
 import { filledCompiledSourceStore, withCompiledSources } from "./compiled-source-store.js";
 import { configPath } from "./config.js";
+import { noteReviewLaneChild } from "./review-lane-children.js";
 import { collectVisualEvidence, visualEvidenceLines, type SideCapturer, type VisualEvidence } from "./review-visual-evidence.js";
 import { proofTestRunnerArgs } from "./test-run-timeout.js";
 import {
@@ -863,6 +867,8 @@ export interface ReviewEvidence {
   /** The review's ledger and monotonic deadline for adaptive proof limits. */
   proofLedgerPath?: string;
   proofDeadlineMs?: number;
+  /** W1-T18395: the review these proofs run for. Their wait, run and phase rows carry its run id and pull request. */
+  proofReview?: ProofReview;
   signal?: AbortSignal;
   /** W1-T3525: reuse caller-resolved owner/repo (e.g. resolveDaemonTarget, W1-T1062), never re-derive.
    * Absent retains the legacy unconditional two local suite roots. */
@@ -1364,6 +1370,8 @@ export interface WhitelistedProof {
   executionDurationMs?: number;
   /** W1-T14036: milliseconds this run waited on a dependency install; absent when it waited on none. */
   dependencyInstallMs?: number;
+  /** W1-T17820: whether a proof that could not load was run again or not; absent when it loaded. */
+  loadRerun?: "ran" | "skipped";
 }
 
 const TEST_PATH_RE = /\btest\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?\b/;
@@ -3160,6 +3168,7 @@ function execFileAsync(
       });
       reject(failure);
     });
+    noteReviewLaneChild(child.pid, child);
     const bound = timeout !== undefined && timeout > 0 ? boundChildByLoopTime(child, timeout, { killSignal }) : undefined;
     const abortListener = signal && addAbortListener(signal, () => child.kill(killSignal));
   });
@@ -3173,25 +3182,38 @@ export type AsyncProofExecutor = (whitelisted: WhitelistedProof, cwd: string) =>
 /** W1-T15002: CPU admission time this process's proof children spent waiting, read off their wait rows. */
 let proofCpuWaitMs = 0;
 
-/** W1-T15002: each wait is ledgered under the review lane's sender, SWEEP, and added to the reviews' wait total. */
+/** The review a proof runs for, as its ledger rows name it. */
+export interface ProofReview { runId: string; prUrl: string }
+/** W1-T18395: that review, carried to the waits of each proof it starts. */
+const proofReview = new AsyncLocalStorage<ProofReview>();
+
+/** W1-T15002: each wait is ledgered under the review lane's sender, SWEEP, and added to the reviews' wait total.
+ *  W1-T18395: it carries the review's own run id and pull request; a proof with no known review keeps the shared id. */
 export function recordProofCpuWait(step: string, fields: Record<string, unknown>): void {
   if (step === PROOF_CPU_ADMISSION_WAIT_STEP && typeof fields.wait_ms === "number") proofCpuWaitMs += fields.wait_ms;
   try {
-    appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), { run_id: "review-proof-cpu", task_id: "SWEEP", step, ...fields });
+    appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), {
+      run_id: proofReview.getStore()?.runId ?? "review-proof-cpu", task_id: "SWEEP", step, ...fields });
   } catch (error) {
     console.error(`review: a proof admission wait was not recorded: ${installFailure(error)}`);
   }
 }
 
-/** W1-T18016: a review waiting for a test slot says so when the wait starts, not only when it ends: the first
- *  `test_slot.waiting` row of a wait names its holders, so it goes to the ledger too, with the checkout under review. */
+/** The rows of a proof's wait for a test slot that go to the ledger. W1-T18016: `waiting` when the wait starts, with the
+ *  slot's holders. W1-T18395: the row that ends it, with `waitedMs`; a proof that got a slot at once writes neither. */
+const PROOF_SLOT_WAIT_STEPS: ReadonlySet<unknown> = new Set(["test_slot.waiting", "test_slot.acquired", "test_slot.wait_bound_exceeded"]);
+
+/** The pull request a proof runs for: its review's, else its lane's. */
+const proofPrUrl = (): string | null => proofReview.getStore()?.prUrl ?? reviewLanePr.getStore()?.prUrl ?? null;
+
+/** Prints a slot row, and ledgers one of a wait with the checkout under review. */
 function logProofSlotWait(line: string, checkout: string): void {
   process.stderr.write(`${line}\n`);
   let row: Record<string, unknown>;
   try { row = JSON.parse(line) as Record<string, unknown>; }
   catch { return; /* Reason: a line that is not a JSON row was printed above and names no wait to record. */ }
   const { step, ...fields } = row;
-  if (step === "test_slot.waiting") recordProofCpuWait(step, { ...fields, checkout, pr_url: reviewLanePr.getStore()?.prUrl ?? null });
+  if (typeof step === "string" && PROOF_SLOT_WAIT_STEPS.has(step)) recordProofCpuWait(step, { ...fields, checkout, pr_url: proofPrUrl() });
 }
 
 /** The time a review stands still: at least one of its proofs waits for a CPU place or a test slot, and none runs. Proofs
@@ -3277,8 +3299,8 @@ async function spawnPreparedProofAsync(command: string, args: readonly string[],
 /** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. W1-T18450: a
  *  review no sweep admitted has none, so its proofs count from its start. */
 function reviewProofCpuPorts(): ProofCpuAdmissionPorts {
-  const prUrl = reviewLanePr.getStore()?.prUrl;
-  return { turnAtMs: reviewLanePr.turnAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl ?? null }) };
+  const prUrl = proofPrUrl();
+  return { turnAtMs: reviewLanePr.turnAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl }) };
 }
 
 export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith(
@@ -3766,6 +3788,25 @@ export function refreshProofToolchain(
   }
 }
 
+/** W1-T17820: what identifies the shared install a proof run loads from, when {@link refreshProofToolchain} would leave it
+ *  alone: a borrowed dependency generation, or an install whose marker matches its own lockfile. Undefined when a refresh
+ *  could change the install, or when that cannot be told. */
+function settledToolchain(cwd: string): string | undefined {
+  if (!reviewerOwnedCheckouts.has(resolve(cwd))) return undefined;
+  try {
+    const link = join(cwd, "node_modules");
+    if (!lstatSync(link).isSymbolicLink()) return undefined;
+    const modules = realpathSync(link), root = dirname(modules);
+    const identity = `${modules}\0${statSync(modules).ino}`;
+    if (existsSync(join(root, "ready.json"))) return identity;
+    const hash = hashInstallInputs(root);
+    return readFileSync(installHashMarkerPath(root), "utf8").trim() === hash ? `${identity}\0${hash}` : undefined;
+  } catch (error) {
+    // Carried, not erased: an unreadable install answers "cannot be told", and the caller runs the proof again.
+    return undefined;
+  }
+}
+
 /** Async staged refresh keeps the same swap and rollback rules as the synchronous audit path. */
 export async function refreshProofToolchainAsync(
   cwd: string,
@@ -3865,8 +3906,9 @@ export async function refreshProofToolchainAsync(
   }
 }
 
-/** Choose files by observed title text, then by the single test file named in the diff. A bare
- * title with no identifiable file searches the registered root except its e2e population. */
+/** Choose files by observed title text, then by the files whose titles could render to this one (W1-T18474); among either,
+ * the single test file named in the diff wins. None of them means the title is in no file: the caller answers "no-match" at
+ * once. It used to search the whole registered root, so every proof of a new test ran the whole suite on the base. */
 function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
   const root = w.args.at(-1);
   if (!root) return [];
@@ -3893,8 +3935,10 @@ function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
     const diffTitleHits = titleHits.filter(inDiff);
     return diffTitleHits.length === 1 ? diffTitleHits : titleHits;
   }
-  const diffHits = files.filter(inDiff);
-  return diffHits.length === 1 ? diffHits : files;
+  // The diff names a file, not a title: on the base, or for a wrong title, that file holds none that fits (W1-T18474).
+  const rendering = files.filter((file) => sourceCanHoldTitle(readFileSync(join(cwd, file), "utf8"), w.label));
+  const diffHits = rendering.filter(inDiff);
+  return diffHits.length === 1 ? diffHits : rendering;
 }
 
 /** A missing checkout runner is a host gap, not a failed proof (W1-T3312).
@@ -4103,11 +4147,12 @@ function installPinnedChromium(cwd: string): void {
  * kept distinct because two used to collapse into one empty array — acting on that ambiguity is how a reviewer accuses
  * an author of naming a test that does not exist when the truth is that WE COULD NOT LOOK. `resolved`: narrow the run.
  * `absent`: a readable, non-empty corpus was searched and the name is in no file, so `no-match` is safe.
- * `unresolvable`: NOT evidence; fall back. */
+ * `unresolvable`: NOT evidence. `files`, when present, are the only files whose titles could render to the name, so the
+ * run covers those and never the whole suite (W1-T18474); without them nothing could be read and the glob stands. */
 export type NameFilterResolution =
   | { status: "resolved"; files: string[] }
   | { status: "absent" }
-  | { status: "unresolvable"; reason: string };
+  | { status: "unresolvable"; reason: string; files?: string[] };
 
 /** ERE matching a test declaration whose title is a TEMPLATE LITERAL carrying at least one interpolation — the shape a
  *  fixed-string search structurally cannot find, the rendered title never appearing verbatim in the source. */
@@ -4131,28 +4176,26 @@ export function interpolatedTitleStaticChunks(sourceLine: string): string[] {
     .filter((chunk) => chunk.length >= MIN_STATIC_CHUNK_LEN);
 }
 
-/** Could `rawName` be the RENDERED title of a test declared with an interpolated template literal? {@link
- *  resolveNameFilteredCandidates}'s `grep -F` cannot see one — the source holds `${…}`, the TAP stream the substituted
- *  value — so zero candidates over a repo that declares them is not automatically evidence of absence. Answers "maybe"
- *  only on positive evidence: some interpolated declaration has a static chunk of real length the name contains. */
-function couldBeInterpolatedTitle(cwd: string, rawName: string): boolean {
-  let stdout: string;
+/** The files that declare an interpolated title with a static chunk of real length that `rawName` contains, from grep's
+ *  `file:line` output. {@link resolveNameFilteredCandidates}'s `grep -F` cannot see such a title — the source holds
+ *  `${…}`, the TAP stream the substituted value — so these files are where the name can still come from. */
+function filesWithChunkOf(stdout: string, rawName: string): string[] {
+  const files = stdout.split("\n").filter((line) => interpolatedTitleStaticChunks(line).some((c) => rawName.includes(c)))
+    .map((line) => line.slice(0, line.indexOf(":")));
+  return [...new Set(files)].sort();
+}
+
+const INTERPOLATED_TITLE_GREP_ARGS = ["-rHE", "--include=*.test.ts", "--exclude-dir=mutants-*", "--", INTERPOLATED_TITLE_RE, "test"];
+
+function interpolatedTitleFiles(cwd: string, rawName: string): string[] {
   try {
-    stdout = execFileSync(
-      "grep",
-      ["-rhE", "--include=*.test.ts", "--exclude-dir=mutants-*", "--", INTERPOLATED_TITLE_RE, "test"],
-      {
-        cwd,
-        stdio: ["ignore", "pipe", "ignore"],
-        encoding: "utf8",
-      },
-    );
+    return filesWithChunkOf(execFileSync("grep", INTERPOLATED_TITLE_GREP_ARGS,
+      { cwd, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" }), rawName);
   } catch {
     // Only reached AFTER the corpus probe has established that grep runs and the test tree is readable, so a throw
-    // here can only be grep's "no lines matched" — a real answer ("no"), not a failed lookup.
-    return false;
+    // here can only be grep's "no lines matched" — a real answer ("none"), not a failed lookup.
+    return [];
   }
-  return stdout.split("\n").some((line) => interpolatedTitleStaticChunks(line).some((c) => rawName.includes(c)));
 }
 
 /** List test candidates with `grep -rl -F`, or null on no output. Trap: BSD grep exits 1 with empty stderr
@@ -4195,16 +4238,12 @@ async function grepFilesContainingAsync(cwd: string, fixedPattern: string): Prom
   }
 }
 
-async function couldBeInterpolatedTitleAsync(cwd: string, rawName: string): Promise<boolean> {
+async function interpolatedTitleFilesAsync(cwd: string, rawName: string): Promise<string[]> {
   try {
-    const stdout = await execFileAsync(
-      "grep", ["-rhE", "--include=*.test.ts", "--exclude-dir=mutants-*", "--", INTERPOLATED_TITLE_RE, "test"],
-      { cwd },
-    );
-    return stdout.split("\n").some((line) => interpolatedTitleStaticChunks(line).some((c) => rawName.includes(c)));
+    return filesWithChunkOf(await execFileAsync("grep", INTERPOLATED_TITLE_GREP_ARGS, { cwd }), rawName);
   } catch {
     // A successful corpus probe precedes this query, so grep's no-match answer means no interpolated title.
-    return false;
+    return [];
   }
 }
 
@@ -4214,8 +4253,9 @@ export async function resolveNameFilteredCandidatesAsync(cwd: string, rawName: s
   const corpus = await grepFilesContainingAsync(cwd, "");
   if (!corpus || corpus.length === 0)
     return { status: "unresolvable", reason: "no readable test corpus to search (grep, test/, or the checkout)" };
-  if (await couldBeInterpolatedTitleAsync(cwd, rawName))
-    return { status: "unresolvable", reason: "an interpolated test title could render to this name" };
+  const files = await interpolatedTitleFilesAsync(cwd, rawName);
+  if (files.length > 0)
+    return { status: "unresolvable", reason: "an interpolated test title could render to this name", files };
   return { status: "absent" };
 }
 
@@ -4234,8 +4274,9 @@ export function resolveNameFilteredCandidates(cwd: string, rawName: string): Nam
     return { status: "unresolvable", reason: "no readable test corpus to search (grep, test/, or the checkout)" };
   // We could look, and did. Rule out the one thing a fixed-string search is structurally blind to (TRAP 2): a title
   // built from a template literal, which never appears verbatim in the source that declares it.
-  if (couldBeInterpolatedTitle(cwd, rawName))
-    return { status: "unresolvable", reason: "an interpolated test title could render to this name" };
+  const files = interpolatedTitleFiles(cwd, rawName);
+  if (files.length > 0)
+    return { status: "unresolvable", reason: "an interpolated test title could render to this name", files };
   return { status: "absent" };
 }
 
@@ -4244,6 +4285,8 @@ export interface CertainHeadRefusal {
   claim: string;
   proof: string;
   why: string;
+  /** The title no file holds, so the author's prechecks can name the closest real one (W1-T18474). */
+  absentTitle?: string;
   /** Set ONLY for a `grep: test("<title>"` proof whose test file exists at head: the builder wrote that title (W1-T5026). */
   blocking?: true;
 }
@@ -4285,12 +4328,14 @@ export function certainHeadRefusals(
       (path) => grepProofTargetKindAt(cwd, path));
     if (!w) continue;
     let why: string | undefined;
+    let absentTitle: string | undefined;
     let blocking = false;
     if (w.kind === "test" && w.nameFiltered && w.runner !== "vitest") {
       if (looksLikeProseDescription(w.label)) continue;
       const resolution = resolveNameFilteredCandidates(cwd, w.label);
       if (resolution.status === "absent") {
         why = `no file under test/ contains the title "${w.label}"`;
+        absentTitle = w.label;
       } else if (resolution.status === "resolved" && titleOnlyInComments(cwd, resolution.files, w.label)) {
         why = `"${w.label}" appears under test/ only in comments (${resolution.files.join(", ")}), never as a test name`;
       }
@@ -4306,7 +4351,7 @@ export function certainHeadRefusals(
         continue; // deliberate: an exec error is an environment gap the reviewer degrades, never a certain refusal
       }
     }
-    if (why) refusals.push({ claim: c.claim, proof, why, ...(blocking ? { blocking: true as const } : {}) });
+    if (why) refusals.push({ claim: c.claim, proof, why, ...(absentTitle === undefined ? {} : { absentTitle }), ...(blocking ? { blocking: true as const } : {}) });
   }
   return refusals;
 }
@@ -4491,9 +4536,10 @@ export function execWhitelistedProof(
     // FAIL FAST on positive evidence of absence: no test file contains this name and no interpolated title could
     // render to it, so the glob run's only possible finding is the same "no-match" — reached instead by loading 168
     // files, hanging on the browser-driving ones until the timeout kills them and reporting `exec_error`.
-    // `unresolvable` is NOT evidence and never lands here; it falls through to the full glob.
+    // `unresolvable` is NOT evidence and never lands here; it runs the files that could render the name, and the full
+    // glob only when nothing could be read (W1-T18474).
     if (resolution.status === "absent") return "no-match";
-    preflightFiles = resolution.status === "resolved" ? resolution.files : undefined;
+    preflightFiles = resolution.files;
     args = narrowNameFilteredArgs(whitelisted.args, preflightFiles ?? []);
   }
   if (deps.preparedArgs === undefined && vitestNameFiltered) {
@@ -4769,6 +4815,7 @@ export async function execWhitelistedProofAsync(
 ): Promise<ReturnType<ProofExecutor>> {
   const { signal } = whitelisted;
   signal?.throwIfAborted();
+  if (!deps.loadRetried) delete whitelisted.loadRerun;
   if (whitelisted.fileState) {
     return executeFileStateCheckAsync(whitelisted.fileState, cwd, proofTrackedGrep(whitelisted));
   }
@@ -4779,7 +4826,7 @@ export async function execWhitelistedProofAsync(
   if (whitelisted.nameFiltered && !vitestNameFiltered) {
     const resolution = await resolveNameFilteredCandidatesAsync(cwd, whitelisted.label);
     if (resolution.status === "absent") return "no-match";
-    preflightFiles = resolution.status === "resolved" ? resolution.files : undefined;
+    preflightFiles = resolution.files;
     args = narrowNameFilteredArgs(whitelisted.args, preflightFiles ?? []);
   }
   if (vitestNameFiltered) {
@@ -4816,6 +4863,7 @@ export async function execWhitelistedProofAsync(
   delete whitelisted.proofCacheRelease;
   const cache = ownedVitestCache(whitelisted, cwd, args);
   if (cache !== undefined) args = argsWithOwnedCache(args, cache);
+  const installBefore = whitelisted.nameFiltered && !deps.loadRetried ? settledToolchain(cwd) : undefined;
   let output: string | undefined;
   let failure: unknown;
   try {
@@ -4840,6 +4888,12 @@ export async function execWhitelistedProofAsync(
     });
   } catch (error) {
     if (!(error instanceof ProofCannotLoadError) || deps.loadRetried) throw error;
+    if (installBefore !== undefined && MISSING_IMPORT_RE.test(error.loadOutput ?? "") && settledToolchain(cwd) === installBefore) {
+      // W1-T17820: the refresh would change nothing, so a second run would miss the same import.
+      whitelisted.loadRerun = "skipped";
+      throw error;
+    }
+    whitelisted.loadRerun = "ran";
     if (deps.refreshToolchain) deps.refreshToolchain(cwd);
     else await refreshProofToolchainAsync(cwd);
     return execWhitelistedProofAsync(whitelisted, cwd, timeoutMs, spawn, { ...deps, loadRetried: true });
@@ -4957,6 +5011,8 @@ function nodeTestTimedOutOnly(stdout: string): string | undefined {
 }
 
 export const MODULE_LOAD_ERROR_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND/i;
+/** W1-T17820: a file, package or export the checkout does not have. It stays missing while the files and install do. */
+export const MISSING_IMPORT_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND|does not provide an export named/i;
 function recordLoadError(w: WhitelistedProof, output: string): void {
   w.loadError = output.split("\n").find((line) => MODULE_LOAD_ERROR_RE.test(line))?.trim().slice(0, 180) ?? "test files failed to load";
 }
@@ -6902,6 +6958,8 @@ export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
   task: { id: string; sourcePath?: string; sealedRecord?: string }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
+  /** W1-T18395: this review's run, which its proofs' rows carry. */
+  runId?: string;
   /** W1-T16875: told the name of each awaited read as it starts ({@link REVIEW_DECISION_STEP}). */
   onStep?: (name: string) => void;
 }): Promise<{ decisionDigest: string; judge: (evidence: ReviewEvidence) => Promise<ReviewVerdict>;
@@ -6949,6 +7007,7 @@ export async function preparePromisedReviewDecision(args: {
         taskNarrative: reviewTaskNarrative(input),
         priorInconclusiveLoads, priorInconclusiveStartLoads,
         proofLedgerPath: ledgerPath, proofDeadlineMs,
+        ...(args.runId === undefined ? {} : { proofReview: { runId: args.runId, prUrl } }),
         ...(useDefault ? { asyncExecProof: defaultProofExecutor } : {}),
       });
       if (!useDefault) return verdict;
@@ -7297,6 +7356,12 @@ export function planOnlyPaths(paths: string[]): boolean {
   return planOnlyFromFiles(paths, enforcementDataInDiff(paths));
 }
 
+/** W1-T18397: the diff only adds or edits records ({@link recordNotesOnly}). Reads the same paths as {@link planOnlyDiff}. */
+export function recordNotesOnlyDiff(diff: string): boolean {
+  const paths = planClassificationFiles(diff);
+  return recordNotesOnly(paths, diff) && enforcementDataInDiff(paths).length === 0;
+}
+
 /** Include header paths for mode-only/rename-only diffs, which have no added or removed body lines. */
 function planClassificationFiles(diff: string): string[] {
   const files = new Set(changedFiles(walkDiff(diff)));
@@ -7391,7 +7456,7 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
   Pick<ProofExecutionMemo, "uniqueRuns" | "reuses"> & { observations: () => readonly AsyncProofExecutionObservation[] } {
   type Observation = ({ outcome: ReturnType<ProofExecutor>; matchedLines?: string[];
     loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } |
-    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord };
+    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord; loadRerun?: WhitelistedProof["loadRerun"] };
   const observations = new Map<string, Promise<Observation>>();
   const records: AsyncProofExecutionObservation[] = [];
   let uniqueRuns = 0, reuses = 0;
@@ -7407,13 +7472,13 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
         return { outcome, matchedLines: whitelisted.matchedLines?.slice(), loadError: whitelisted.loadError,
           failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
-          cancellationOnly: whitelisted.cancellationOnly, load: record.load };
+          cancellationOnly: whitelisted.cancellationOnly, load: record.load, loadRerun: whitelisted.loadRerun };
       } catch (error) {
         record.error = String((error as Error)?.message ?? error).slice(0, STATUS_DESC_MAX);
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
         // W1-T14952: a run that concluded nothing (a timeout, a signal) still keeps its own output tail.
         return { error: error, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
-          load: record.load };
+          load: record.load, loadRerun: whitelisted.loadRerun };
       }
     };
     let identity: string;
@@ -7439,6 +7504,8 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     } else reuses++;
     const prior = await observation;
     whitelisted.executionLoad = prior.load;
+    // W1-T17820: a reused result still says whether its run was repeated.
+    whitelisted.loadRerun = prior.loadRerun;
     if ("error" in prior) {
       whitelisted.failureOutput = prior.failureOutput;
       whitelisted.failureTail = prior.failureTail;
@@ -8164,18 +8231,20 @@ function proofExecutionRowOutcome(observation: ProofObservation): Record<string,
 const PROOF_PHASE_STEP = "review.proof_phase";
 let proofPhases = 0;
 
-/** W1-T14036: the proof phase's timing rows, written only for a review of a checkout the reviewer cut. */
+/** W1-T14036: the proof phase's timing rows, written only for a review of a checkout the reviewer cut, under that
+ *  review's run id (W1-T18395). */
 function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined, repository: string | undefined): {
   executions: (fold: number, slots: number, results: readonly ProofExecutionResult[]) => void;
   phase: (folds: number, outcome: "converged" | "not_converged" | "aborted") => void;
 } {
-  const head = evidence.headCheckoutDir!;
+  const head = evidence.headCheckoutDir!, review = evidence.proofReview;
   const phase = `${process.pid}-${++proofPhases}`, startedMs = performance.now();
   let executions = 0, maxSlots = 0;
   const append = (row: Record<string, unknown> & { step: string }): void => {
     if (ledger === undefined) return;
     try {
-      appendLedger(ledger, { run_id: "review-proof-phase", task_id: "SWEEP", phase, head_checkout: head, ...row });
+      appendLedger(ledger, { run_id: review?.runId ?? "review-proof-phase", task_id: "SWEEP",
+        ...(review === undefined ? {} : { pr_url: review.prUrl }), phase, head_checkout: head, ...row });
     } catch (error) {
       console.error(`review: a ${row.step} row was not recorded: ${installFailure(error)}`);
     }
@@ -8190,6 +8259,7 @@ function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined
         ...(whitelisted.executionDurationMs === undefined ? {} : {
           repository, proof_text: whitelisted.proofText, duration_ms: whitelisted.executionDurationMs,
         }),
+        ...(whitelisted.loadRerun === undefined ? {} : { load_rerun: whitelisted.loadRerun }),
         ...(whitelisted.timing?.rerunAfterLimitMs === undefined ? {} : { rerun_after_limit_ms: whitelisted.timing.rerunAfterLimitMs }),
         slots, ...proofExecutionRowOutcome(observation),
       });
@@ -8234,8 +8304,11 @@ export async function judgeReviewAsync(
   const missingExportNotes = new Map<string, string | undefined>();
   const keyOf = (w: WhitelistedProof, cwd: string) => JSON.stringify([cwd, w.command, [...w.args], w.minMatches?.toString(), w.absent === true,
     w.kind === "test" && ledger !== undefined && repository !== undefined ? w.proofText : undefined]);
-  const asyncExec = memoizeAsyncProofExecutor(evidence.asyncExecProof ??
-    (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync), evidence.sampleLoad);
+  const execProof: AsyncProofExecutor = evidence.asyncExecProof ??
+    (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync);
+  const review = evidence.proofReview;
+  const asyncExec = memoizeAsyncProofExecutor(
+    review === undefined ? execProof : (w, cwd) => proofReview.run(review, () => execProof(w, cwd)), evidence.sampleLoad);
   // The first fold requests head runs. A passing head may request a base run in the next fold.
   // No proof is launched until the existing judge asks for it, preserving filing carve-outs.
   // W1-T15100: each start-check re-run takes one more pass, so the bound counts them, and W1-T17819's one hosted CI read.
@@ -14320,12 +14393,15 @@ export function reviewerOutcome(opts: {
    *  criteria exist and a reviewer would have been dispatched, but the diff has no code for the advisory lane to
    *  judge. Folding it in would make the ledger unable to answer how often the skip fires. */
   planOnlySkip?: boolean;
+  /** W1-T18397: only records changed and every proof ran and passed, so no reviewer was dispatched. */
+  recordNotesSkip?: boolean;
   /** W1-T14156: the caller chose a deterministic-only review (spawnReviewer false). */
   deterministicMode?: boolean;
 }): string {
   // Checked BEFORE `attempted` so the plan-only skip is never reported as the generic
   // "never dispatched" case it would otherwise be indistinguishable from.
   if (opts.planOnlySkip) return "not_attempted_plan_only";
+  if (opts.recordNotesSkip) return RECORD_NOTES_REVIEWER_OUTCOME;
   if (opts.deterministicMode) return "not_attempted_deterministic_mode";
   if (!opts.attempted) return "not_attempted";
   if (opts.spawnError) return "spawn_error";
@@ -14351,10 +14427,10 @@ function newestTerminalReviewPostedRow(ledgerPath: string, sha: string, prUrl?: 
 }
 
 /** W1-T14235 (invariant no-semantic-no-code-pass): why a remudero-review success may not be published or re-published.
- *  Only a plan-only diff keeps the deterministic path; any other diff passes only on a recorded successful semantic
- *  judgement (`reviewer_outcome: success`). A missing, malformed or unknown fact is not success, so it refuses too. */
+ *  Only a plan-only diff and a records-only one (W1-T18397) keep the deterministic path; any other diff passes only on a
+ *  recorded successful semantic judgement (`reviewer_outcome: success`). A missing, malformed or unknown fact is not success, so it refuses too. */
 export function semanticJudgementRefusal(fact: SemanticJudgementFact): string | undefined {
-  if (fact.planOnly === true || fact.reviewerOutcome === "success") return undefined;
+  if (fact.planOnly === true || fact.reviewerOutcome === "success" || fact.reviewerOutcome === RECORD_NOTES_REVIEWER_OUTCOME) return undefined;
   const outcome = typeof fact.reviewerOutcome === "string" && fact.reviewerOutcome.trim() !== ""
     ? fact.reviewerOutcome.trim() : "unrecorded";
   return `${SEMANTIC_REVIEW_NOT_RUN}: ${outcome}`;
@@ -15836,10 +15912,10 @@ async function publishSemanticHold(opts: PostReviewStatusGuardedOpts, verdict: R
       effectiveVerdict: { ...verdict, state: "failure", summary: `${FAIL_PREFIX}${refusal}; the standing failure stands`.slice(0, STATUS_DESC_MAX) },
       reason: `${refusal}; the standing remudero-review failure stands` };
   }
-  // W1-T14235 design 5: a semantic pass this head already has stands. A later deterministic caller (the landing review)
+  // W1-T14235 design 5: a semantic pass, or a records-only one (W1-T18397), this head already has stands. A later deterministic caller (the landing review)
   // posts nothing over it; restoring a status its own claim replaced is the sweep's restore, which reads the same row.
   const standing = newestTerminalReviewPostedRow(opts.ledgerPath, opts.sha, opts.prUrl);
-  if (standing?.state === "success" && standing.reviewer_outcome === "success") {
+  if (standing?.state === "success" && semanticJudgementRefusal({ planOnly: false, reviewerOutcome: standing.reviewer_outcome }) === undefined) {
     appendLedger(opts.ledgerPath, { ...row, live_state: live ?? "absent", outcome: "semantic_success_stands",
       ...(typeof standing.run_id === "string" ? { standing_run_id: standing.run_id } : {}) });
     return { posted: false, effectiveState: "success", effectiveVerdict: verdict, semanticHold: refusal,

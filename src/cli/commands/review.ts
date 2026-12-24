@@ -73,7 +73,7 @@ import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
-import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ProofExecOutcome, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
+import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ProofExecOutcome, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { coAuthorsOrUnread, CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf, readPrCoAuthors } from "../../lib/review-cross-lab.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
@@ -88,7 +88,7 @@ import { engineModules, listEngines, workerWritableRoots } from "../../lib/engin
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/merged-ratchet-verdict.ts imports its siblings.
-import { PROOF_DISCRIMINATION_JOB, PROOF_DISCRIMINATION_WORKFLOW, RECORD_SANDBOXED, RESULT_FORMAT, RESULT_MARKER, bodyDigest, discriminationProofs, proofDiscriminationDigests } from "../../../scripts/proof-discrimination-gate.mjs";
+import { PROOF_DISCRIMINATION_JOB, PROOF_DISCRIMINATION_WORKFLOW, RECORD_SANDBOXED, RESULT_FORMAT, RESULT_MARKER, bodyDigest, decidesProofSetup, discriminationProofs, proofDiscriminationDigests } from "../../../scripts/proof-discrimination-gate.mjs";
 import { releaseReviewWorktree } from "../../lib/review-worktree-reclaim.js";
 import { step } from "../../lib/git-push.js";
 import { acquireDrainLock, type DrainLockHandle } from "../../lib/drain-lock.js";
@@ -418,6 +418,17 @@ async function readBoundPendingClaimStatus(owner: string, repo: string, sha: str
     return { reason: "GitHub's live remudero-review status id does not match its newest history entry" };
   } catch (error) {
     return { reason: `GitHub's live remudero-review status could not be verified: ${String(error)}` };
+  }
+}
+
+/** W1-T18515: the head's status as GitHub has it now. Undefined when that read fails: the claim then makes its own plain read. */
+async function readFreshStatusForClaim(owner: string, repo: string, sha: string, read: GhApiFetcher):
+  Promise<{ combined: unknown; reason?: never } | undefined> {
+  try {
+    return { combined: await read(combinedStatusRestArgs(owner, repo, sha)) };
+  } catch (error) {
+    console.error(`rmd review: the fresh review status was not read: ${JSON.stringify(String((error as Error)?.message ?? error))}`);
+    return undefined;
   }
 }
 
@@ -1256,7 +1267,7 @@ export const PROOF_REUSE_SHADOW_STEP = "review.proof_reuse_shadow";
 interface HostedProofOutcome { proof: string; head: string; base: string; verdict: string }
 interface ProofDiscriminationRecord {
   format?: string; head_sha?: string; base_sha?: string; body_digest?: string; criteria_source?: string;
-  executor_digest?: string | null; workflow_digest?: string | null; proof_sandbox?: string; too_large?: boolean; proofs?: HostedProofOutcome[];
+  executor_digest?: string | null; workflow_digest?: string | null; proof_sandbox?: string; check_sha?: string; too_large?: boolean; proofs?: HostedProofOutcome[];
 }
 export type ProofDiscriminationRecordRead =
   | { kind: "record"; record: ProofDiscriminationRecord; runId: number; jobId: number }
@@ -1332,15 +1343,27 @@ async function trackedPathsAsync(dir: string): Promise<string[]> {
   return (await hostWorktreeGitAsync(dir, ["ls-files", "-z"], { maxBuffer: 1 << 26 })).split("\0").filter(Boolean);
 }
 
+/** Whether main, as this checkout last fetched it, holds `sha`. Any other answer, an unknown commit included, is no. */
+async function isCommitOnMain(dir: string, sha: string): Promise<boolean> {
+  if (!/^[0-9a-f]{40}$/.test(sha)) return false;
+  try {
+    await hostWorktreeGitAsync(dir, ["merge-base", "--is-ancestor", sha, "origin/main"]);
+    return true;
+  } catch (error) {
+    return false; // exit 1: not on main; exit 128: a commit this checkout lacks. Both leave the proofs to the host.
+  }
+}
+
 interface ProofReuseShadowInput {
   prUrl: string; headSha: string; diff: string; body: string | undefined; criteria: readonly AcceptanceCriterion[];
   headCheckoutDir: string; hostCriteria: readonly Pick<CriterionVerdict, "proof" | "proof_exec">[]; hostProofMs: number;
   listTracked?: (dir: string) => Promise<string[]>;
+  isOnMain?: (dir: string, sha: string) => Promise<boolean>;
 }
 
 type ProofReuseInput = Omit<ProofReuseShadowInput, "hostCriteria" | "hostProofMs">;
 type ProofReuseComparison = { eligible: false; reason: string; hosted_run_id?: number; hosted_job_id?: number } |
-  { eligible: true; record: ProofDiscriminationRecord; hosted_run_id: number; hosted_job_id: number };
+  { eligible: true; record: ProofDiscriminationRecord; hosted_run_id: number; hosted_job_id: number; hosted_check_sha?: string };
 
 export async function proofReuseShadowRow(read: ProofDiscriminationRecordRead, input: ProofReuseShadowInput): Promise<Record<string, unknown>> {
   try {
@@ -1368,6 +1391,14 @@ async function compareProofReuse(read: ProofDiscriminationRecordRead, input: Pro
   const hostedProofs = (record.proofs ?? []).map(outcome => outcome.proof);
   if (JSON.stringify([...hostProofs].sort()) !== JSON.stringify([...hostedProofs].sort())) {
     return ineligible(`criteria mismatch: ${hostedProofs.length} hosted proof(s), ${hostProofs.length} at the host`);
+  }
+  // W1-T18429: main's copy judged this head, so the pull request's own change to the check had no part in the result.
+  // Only the setup both copies share still counts, and the copy must be one that main holds.
+  if (record.check_sha !== undefined && record.check_sha !== record.head_sha) {
+    const setup = diffTouchedPaths(input.diff).filter(decidesProofSetup);
+    if (setup.length > 0) return ineligible(`diff touches the proof setup: ${setup.slice(0, 5).join(", ")}`);
+    if (!await (input.isOnMain ?? isCommitOnMain)(input.headCheckoutDir, record.check_sha)) return ineligible("the check's copy is not a commit of main");
+    return { eligible: true, record, hosted_run_id: read.runId, hosted_job_id: read.jobId, hosted_check_sha: record.check_sha };
   }
   let digests: { files: string[]; executor_digest: string; workflow_digest: string | null };
   try {
@@ -2461,7 +2492,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       } : undefined, ...narrative },
     // W1-T16881: a review with no lane store (a feedback landing) bounds its prior-verdict archive scan by this lifetime.
     headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl, prCreatedAt,
-    onStep: markDecisionStep,
+    runId: args.runId, onStep: markDecisionStep,
   });
   const comparison = proofReuseRead === undefined ? undefined :
     await decisionStep("proof-reuse-compare", async () => compareProofReuse(await proofReuseRead, proofReuseInput!)).catch(error =>
@@ -2655,7 +2686,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   };
   // W1-T13868: review.finding rows name why a reviewer's served model is null; the provenance type stays unchanged.
   let reviewerServedModelReason: string | undefined;
-  const attemptReviewer = recorded === undefined && args.spawnReviewer !== false && reviewerSpawnMount !== undefined &&
+  const reviewerDue = recorded === undefined && args.spawnReviewer !== false && reviewerSpawnMount !== undefined &&
     criteria.length > 0 && !planOnlySkip;
   // W1-T17819: every later decision fold shares the one read, and a review whose proofs all pass never starts it.
   let hostedCiFiles: ReturnType<typeof reviewHostedCiFileEvidence> | undefined;
@@ -2694,8 +2725,12 @@ export async function runReview(host: ReviewCommandHost, args: {
   };
   reportPhase("proofs");
   const preliminaryStartedAt = systemClock.now();
-  const preliminaryProofs = attemptReviewer ? await preparedDecision.judge(proofEvidence).catch(onProofAbort) : undefined;
-  if (attemptReviewer && preliminaryProofs === undefined) return laneAbortedResult("proofs")!;
+  const preliminaryProofs = reviewerDue ? await preparedDecision.judge(proofEvidence).catch(onProofAbort) : undefined;
+  if (reviewerDue && preliminaryProofs === undefined) return laneAbortedResult("proofs")!;
+  // W1-T18397: only records changed and every proof ran and passed. Any other result goes on to the reviewer.
+  const recordNotesSkip = preliminaryProofs?.floorState === "success" &&
+    preliminaryProofs.criteria.every((criterion) => criterion.proof_exec === "executed_pass") && recordNotesOnlyDiff(diff);
+  const attemptReviewer = reviewerDue && !recordNotesSkip;
   const preliminaryProofMs = systemClock.now() - preliminaryStartedAt;
   let reviewerSubtype: string | undefined;
   // W1-T14872: the reviewer checkout disappeared under the judge (watchReviewerCheckout, below).
@@ -2718,6 +2753,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
     log("review.reviewer.skipped", { reason: "plan-only", criteria: criteria.length });
   }
+  if (recordNotesSkip) log("review.reviewer.skipped", { reason: "record-notes", criteria: criteria.length });
   if (attemptReviewer) {
     // The proofs are done; the LLM judge waits on its provider, not this host's CPU (the binding judge after it reuses them).
     reportPhase("judge");
@@ -3137,6 +3173,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     spawnError: reviewerSpawnFailed,
     // A plan-only skip describes whether the spawn actually ran. The plan classification alone cannot prove it.
     planOnlySkip: planOnlySkip && !attemptReviewer,
+    recordNotesSkip,
     // Only when criteria exist: a review with none has no semantic work to skip, so it keeps the
     // bare `not_attempted` ("no criteria") value it always reported.
     deterministicMode: args.spawnReviewer === false && criteria.length > 0,
@@ -5081,8 +5118,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         onUnreadLive: () => { claimHeld = "the action-time review ledger could not be read"; },
       });
       const hasClaim = claimLedger.some(row => row.step === "review.pending_posted");
-      const checkedStatus = hasClaim ? await readBoundPendingClaimStatus(owner, repo, view.headRefOid,
-        deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) : undefined;
+      const readFresh: GhApiFetcher = deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
+      // W1-T18515: a claim made on another machine leaves no row here, so the status is read fresh without one too.
+      const checkedStatus = hasClaim ? await readBoundPendingClaimStatus(owner, repo, view.headRefOid, readFresh)
+        : deps.fetchPendingStatus === undefined && isTestRunner() ? undefined
+        : await readFreshStatusForClaim(owner, repo, view.headRefOid, readFresh);
       claimHeld ??= checkedStatus?.reason;
       const claim = claimHeld !== undefined ? undefined : await postReviewPendingDep({
         owner,
@@ -5182,6 +5222,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // The head worktree resolves the base, served by a detached checkout or blob-only tree when available.
     // W1-T460 carries each unreadable base path separately.
     const baseProof = worktreePath ? await buildBaseProof(criteria, worktreePath) : undefined;
+    // W1-T18472: such a base run can't find its test, so say it instead of reading its miss as evidence.
+    if (baseProof?.namedTestsNotCopied) {
+      log("review.base_tests_not_copied", { head_sha: view.headRefOid, pr_number: view.number, tests: baseProof.namedTestsNotCopied });
+      for (const t of baseProof.namedTestsNotCopied) {
+        console.error(`rmd review: the new test "${t.title}" in ${t.file} was not copied to the merge-base checkout: ${t.why}`);
+      }
+    }
     const materializeMs = systemClock.now() - materializeStartedMs;
 
     // W1-T185 C6: nested withMaterializedWorktree scopes remove the head before the base on every exit.
