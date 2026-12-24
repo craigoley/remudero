@@ -13,7 +13,7 @@ import { gzipSync } from "node:zlib";
 import { test } from "node:test";
 import { buildAccountUsageRoute, CREDIT_STATE_STEP, type AccountUsageDeps } from "#src/lib/account-usage.js";
 import type { Clock } from "#src/lib/clock.js";
-import { requestPause } from "#src/lib/fleet-control.js";
+import { requestPause, resumeFleet } from "#src/lib/fleet-control.js";
 import {
   createHostView,
   HOST_PROBE_INTERVAL_MS,
@@ -562,6 +562,116 @@ test("W1-T18535 criterion 2: two gauges or measurements of one sample time with 
     other.data.gauges.diskFreeBytes = 1;
     const beside = compareHeld(w, older, other, at.ms + 60_000).diffs.filter((d) => /^(gauges|control)/.test(d.path));
     assert.deepEqual(beside.map((d) => [d.path, d.classification]).sort(), [["control.stopped", "real"], ["gauges.diskFreeBytes", "timing"]]);
+  } finally {
+    w.cleanup();
+  }
+});
+
+// Serve reading 2026-12-24T06:30:12Z: host's one real difference was providerRouting.modelHealth.requestedModel, `sonnet`
+// in the view and `claude-sonnet-5-5` in legacy, and it ended a streak of over 200 samples. A newer policy refresh file
+// replaces the model and the policy of the status file, whose `observedAt` stays, so the two reads named one time.
+/** The status file the daemon's last decision left, and the refresh file a later spawn without a probe writes beside it. */
+function writeRefresh(root: string, observedAtMs: number, requestedModel: string): void {
+  writeProviderRoutingStatus(root, { state: "not-probed", enabledProviders: ["claude"], reservePercent: 10, observedAtMs, cacheValidMs: 600_000,
+    modelHealth: { requestedModel, routedModel: requestedModel, state: "healthy", source: "fresh", eligible: true, degradedModels: [] } });
+}
+
+test("W1-T18618 criterion 2: a model a newer refresh file replaced between the two reads is timing, not real", () => {
+  const w = world();
+  try {
+    writeRouting(w.root, NOW - 60_000, 600_000, 10);
+    writeRefresh(w.root, NOW - 30_000, "sonnet");
+    const diffs = routingDiffs(compareHost(w, NOW, NOW + 35_000, () => writeRefresh(w.root, NOW + 20_000, "claude-sonnet-5-5")));
+    assert.ok(diffs.some((d) => d.path === "providerRouting.modelHealth.requestedModel"), `the captured path differs: ${JSON.stringify(diffs)}`);
+    assert.ok(!diffs.some((d) => d.path === "providerRouting.observedAt"), "control: both reads name the status file's one time");
+    assert.deepEqual(diffs.filter((d) => d.classification !== "timing"), []);
+    assert.match(diffs.find((d) => d.path.endsWith("requestedModel"))!.reason, /policyObservedAt reading observed at 2026-09-22T12:00:20.000Z, the body the one observed at 2026-09-22T11:59:30.000Z/);
+    // The newer refresh explains the parts it replaces, and nothing beside them.
+    const beside = routingDiffs(compareHost(w, NOW + 60_000, NOW + 95_000, () => writeRefresh(w.root, NOW + 80_000, "opus"),
+      (data) => void ((data.providerRouting as { reservePercent: number }).reservePercent = 99)));
+    assert.deepEqual(beside.filter((d) => d.classification === "real").map((d) => d.path), ["providerRouting.reservePercent"]);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("W1-T18618 criterion 3: two models with the same observation time are a real difference", () => {
+  const w = world();
+  try {
+    writeRouting(w.root, NOW - 60_000, 600_000, 10);
+    writeRefresh(w.root, NOW - 30_000, "sonnet");
+    const diffs = routingDiffs(compareHost(w, NOW, NOW + 60_000, () => {}, (data) => void ((data.providerRouting.modelHealth as { requestedModel: string }).requestedModel = "opus")));
+    assert.deepEqual(diffs.map((d) => [d.path, d.classification]), [["providerRouting.modelHealth.requestedModel", "real"]]);
+  } finally {
+    w.cleanup();
+  }
+});
+
+/** One sampler and one view over many minutes: `minute` probes the view, runs `between`, then samples legacy 40 s later. */
+function minutes(w: ReturnType<typeof world>) {
+  const at = { ms: NOW };
+  let live = at.ms;
+  const deps = pinned(w.config);
+  const reads = { ...deps, providerRouting: { ...deps.providerRouting, now: () => live } };
+  const view = createHostView({ config: w.config, ledgerSource, clock: clockAt(at), read: reads, diskFree: () => 7, rateLimit: async () => 9, selfMeasurement: async () => ({ status: "ok", rows: [] }) });
+  let body: HostBodyOf;
+  const posted: ShadowRequest[] = [];
+  const sample = legacyViewSampler({ legacy: [hostLegacyView(reads, () => body)], clock: clockAt(at), defer: (run) => run(), post: (request) => void posted.push(request) });
+  return (between: () => void, tamper?: (data: HostViewData) => void) => {
+    live = at.ms;
+    body = structuredClone(view.materialize(ctx(at.ms))[0]!);
+    tamper?.(body.data);
+    at.ms += 40_000;
+    live = at.ms;
+    between();
+    sample(HOST_VIEW_NAME, "", new URLSearchParams());
+    const legacy = posted.at(-1)!.legacy!;
+    const compared = createViewShadow({ clock: clockAt(at), log: () => {}, evidence: () => NO_EVIDENCE })
+      .compare({ view: HOST_VIEW_NAME, key: "", requests: 0, legacy, body: { data: body.data, asOf: oldestAsOf(body.sources), sources: body.sources } });
+    at.ms += 20_000 + HOST_PROBE_INTERVAL_MS;
+    return compared.diffs.map((d) => [d.path, d.classification, d.reason] as const);
+  };
+}
+const classesOf = (diffs: ReadonlyArray<readonly [string, string, string]>): string[] => [...new Set(diffs.map(([, classification]) => classification))];
+
+test("W1-T18618 criterion 4: a value that changed between the two reads of any host file is timing once legacy has read the earlier one", () => {
+  const credits = { provider: "codex" as const, readable: true, windows: [{ name: "weekly", usedPercent: 99 }], credits: { hasCredits: true, unlimited: false, balance: 50 } };
+  const changes: Array<[string, RegExp, (w: ReturnType<typeof world>) => void]> = [
+    ["a pause that is cleared", /^control\.paused$/, (w) => void resumeFleet(w.root)],
+    ["a rotated ledger", /^control\.daemonLive/, (w) => writeFileSync(w.ledgerPath, "")],
+    ["another account state", /^accountUsage\.creditState$/, (w) => w.setState("credits")],
+    ["a skill that is removed", /^skills/, (w) => rmSync(join(w.root, ".remudero", "skills", "review.yaml"))],
+    ["credits that ran out", /^providerRouting\.providers.*creditsLane$/, (w) =>
+      writeProviderRoutingStatus(w.root, { state: "invalidate-credits", enabledProviders: ["codex"], reservePercent: 10, observedAtMs: NOW + 130_000, cacheValidMs: 600_000 })],
+  ];
+  for (const [name, path, change] of changes) {
+    const w = world();
+    try {
+      writeProviderRoutingStatus(w.root, { state: "blocked", enabledProviders: ["codex"], reservePercent: 10, observedAtMs: NOW - 60_000, cacheValidMs: 600_000, capacities: [credits] });
+      const minute = minutes(w);
+      assert.deepEqual(minute(() => {}), [], `control: ${name}: the two sides agree before it`);
+      const moved = minute(() => change(w));
+      assert.ok(moved.some(([at]) => path.test(at)), `control: ${name} differs: ${JSON.stringify(moved)}`);
+      assert.deepEqual(classesOf(moved), ["timing"], `${name}: ${JSON.stringify(moved)}`);
+      assert.match(moved.find(([at]) => path.test(at))![2], /legacy read the view's value itself at 2026-09-22T12:00:40.000Z/);
+      assert.deepEqual(minute(() => {}), [], `${name}: the next probe reads it too`);
+    } finally {
+      w.cleanup();
+    }
+  }
+});
+
+test("W1-T18618 criterion 5: a view that keeps the earlier value, or holds one legacy never read, is a real difference", () => {
+  const w = world();
+  try {
+    const minute = minutes(w);
+    const keepsPause = (data: HostViewData): void => void (data.control.paused = true);
+    minute(() => {});
+    minute(() => void resumeFleet(w.root), keepsPause);
+    const kept = minute(() => {}, keepsPause);
+    assert.deepEqual(kept.map(([path, classification]) => [path, classification]), [["control.paused", "real"]], "legacy read the new value the last time too");
+    const never = minute(() => {}, (data) => void (data.accountUsage.measures = "tampered"));
+    assert.deepEqual(never.map(([path, classification]) => [path, classification]), [["accountUsage.measures", "real"]]);
   } finally {
     w.cleanup();
   }
