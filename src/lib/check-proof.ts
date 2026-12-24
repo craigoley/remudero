@@ -19,9 +19,10 @@ import {
   explainGrepProofRefusal, explainUnitTestProofRefusal, materialiseBaseProofBlobs,
   grepProofTargetKindAt,
   commentOnlyGrepProofRefusal, parseWhitelistedProof, resolveNameFilteredCandidates, narrowNameFilteredArgs, resolveProofTestPath, wrappedGrepPattern,
-  execWhitelistedProof, type GrepProofTargetReader,
+  execWhitelistedProof, runnerLoadedNoTestFile, type GrepProofTargetReader,
   proofTrackedGrep, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
 } from "./review.js";
+export { runnerLoadedNoTestFile };
 import { sourceCanHoldTitle } from "./proof-test-titles.js";
 import { registeredTestRoots } from "./target-profiles.js";
 
@@ -604,16 +605,6 @@ export function resolveVitestLeafCandidates(
   if (files.length > 0) return { files, leaf };
   const rendering = holding((source) => sourceCanHoldTitle(source, w.label));
   return rendering.length > 0 ? { files: rendering, leaf: w.label } : undefined;
-}
-
-/** W1-T10919: true when a test runner's report shows it LOADED NO TEST FILE — the top-level TAP plan `1..0` or a
- *  node `# tests 0` with no top-level `ok`/`not ok` line, or Vitest's own "No test files found". A runner that
- *  loaded a file and matched no title still prints that file's top-level wrapper, so this never reads a worker's
- *  miss as an empty scope; and no output at all is no evidence either way. */
-export function runnerLoadedNoTestFile(stdout: string, stderr = ""): boolean {
-  if (/No test files found/i.test(`${stdout}\n${stderr}`)) return true;
-  if (/^(?:not )?ok \d+/m.test(stdout)) return false;
-  return /^1\.\.0\s*$/m.test(stdout) || /^# tests 0\s*$/m.test(stdout);
 }
 
 /** W1-T10919: the `include` a checkout's Vitest config declares, read best-effort from the config's source text for
