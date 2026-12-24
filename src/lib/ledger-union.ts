@@ -2987,6 +2987,7 @@ export async function ledgerStepsSeen(stateDir: string): Promise<LedgerStepsSeen
   try {
     for (const step of (await streamLedgerKeyManifest({ path: live, form: "plain" })).steps) steps.add(step);
   } catch (error) {
+    // deliberate: no live file (one just rotated) holds no step; any other failure is an unread file and refuses.
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") unread.push(live);
   }
   const { rotations } = listedLedgerFiles(stateDir, realLedgerUnionStreamIO, (path) => { unread.push(path); });
