@@ -33078,17 +33078,23 @@ async function runSweepPinned(
     }
     // W1-T10653: an already-open-escalation stand-down is not a hold, so it never reached the SLO below; once it has aged past
     // the SLO it is read as one, so the ladder's rebuild clears it instead of the fix lane standing down for good.
-    if (heldEscalationAt === undefined && disposition === "blocked-fixable" && !deps.dryRun) {
+    // W1-T18607: a merge conflict whose question went to a person ages the same way. No review or check round clears a
+    // conflict, so the parked-PR remedy below leaves it to the ladder: a rebuild on today's main meets no conflict.
+    const conflictAsked = disposition === "conflicted" && hasCapturedMergeConflictEvidence(pr.mergeConflict) && escalationHoldKept === undefined;
+    let conflictAskExpired = false;
+    if (heldEscalationAt === undefined && (disposition === "blocked-fixable" || conflictAsked) && !deps.dryRun) {
       const openSince = await openEscalationSince(pr);
       if (openSince !== undefined && now - Date.parse(openSince) >= HELD_ESCALATION_SLO_MS) {
         const issues = await readOpenEscalations();
         const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha,
           pr.mergeConflict !== undefined, isBlockedCi(pr), deps.readTaskContractRevision?.(escalationTaskIdFor(pr)));
         const stillOpen = openEscalationStandDownReason(pr.headSha, matchDuplicateEscalation(key, issues),
-          key.contractRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha },
+          key.contractRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha,
+            ...(conflictAsked ? { conflictRound: true as const } : {}) },
           isBlockedCi(pr) ? redCheckNames(pr) : undefined, pr.pendingAnswer) !== undefined;
         if (stillOpen) {
           heldEscalationAt = openSince;
+          conflictAskExpired = conflictAsked;
           disposition = "refused-escalate";
           reason = `fix stood down on an already-open needs-human escalation since ${openSince} (head ${pr.headSha.slice(0, 7)}) — ` +
             "unanswered past the held-escalation SLO, so the ladder's rebuild acts";
@@ -33105,7 +33111,7 @@ async function runSweepPinned(
     // writes its remedy row (standDownHoldRemedy) in place of the needs-human issue.
     const ownStandDownHold = standDownHold !== undefined && !standDownHold.reason.includes("ALREADY OPEN");
     if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && !designAdoptionDeferred &&
-        (disposition === "refused-escalate" ||
+        !conflictAskExpired && (disposition === "refused-escalate" ||
         disposition === "blocked-ambiguous" && (noFailureRemedyDue || ruleBlockerByIndex.get(prIndex) === "escalated"))) {
       const designQuestion = terminalDesignHold !== undefined && disposition === "refused-escalate" ? reason : undefined;
       // W1-T13046: refused-escalate means the hold's one main adoption is not due (invariant main-first), so the hold's
