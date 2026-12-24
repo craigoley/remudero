@@ -17,6 +17,7 @@
  * branch, whose body is {@link runSlowLaneWorker}, named so a test can run it in-process.
  */
 import { threadName } from "./thread-names.js";
+import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { collectCodeHealth } from "./code-health-collector.js";
 import { CODE_HEALTH_INTERVAL_MS, CODE_HEALTH_VIEW_NAME, readCodeHealthInventory } from "./code-health-view.js";
@@ -112,6 +113,19 @@ interface SlowLaneUnit {
   cancel?(): void;
 }
 
+/**
+ * W1-T18787: whether an instance has nothing to read yet: no ledger in any form and no Inbox file. A new instance is in
+ * that state from its registry row until its daemon's first boot. A folder that cannot be listed is not that state.
+ */
+function hasNoLedgerYet(stateDir: string): boolean {
+  try {
+    return !readdirSync(stateDir).some((name) => name.startsWith("ledger.") || name.startsWith("inbox-"));
+  } catch (error) {
+    // Only an absent folder is "nothing yet"; the projector reports one that is gone after it was read.
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
 function instanceInboxUnit(config: NonNullable<SlowLaneConfig["instanceInboxes"]>[number], clock: Clock,
   captureOwnership: () => () => boolean, log: (step: string, extra?: Record<string, unknown>) => void, catalog?: SlowLaneCatalog): SlowLaneUnit {
   const [owner, repo] = config.repository.split("/");
@@ -120,7 +134,15 @@ function instanceInboxUnit(config: NonNullable<SlowLaneConfig["instanceInboxes"]
   const deps: PanelGraphDeps = { ...config, github: slowLaneTraceGithub, statusGithub: snapshot().github, ratify: NO_INSTANCE_RATIFY,
     inboxSourceIdentity: config, ...(catalog ? { inboxReferentPlan: (plan: Plan) => catalog.referentPlan(plan, catalogRoot) } : {}) };
   const memo: InboxRefreshMemo = {};
+  let sawLedger = false;
+  let waiting = false;
   return { name: `inbox:${config.instance}`, instance: config.instance, run: async () => {
+    if (!sawLedger && hasNoLedgerYet(catalogRoot)) {
+      if (!waiting) log("read_model.no_ledger_yet", { instance: config.instance, repository: config.repository });
+      waiting = true;
+      return { views: [] };
+    }
+    sawLedger = true;
     const mayPersist = captureOwnership();
     deps.statusGithub = snapshot().github;
     const pendingCatalog = catalog?.settle(catalogRoot);

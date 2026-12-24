@@ -1218,6 +1218,8 @@ interface Slot {
   catchUp?: { startedAt: number; ticks: number; maxTickMs: number; lines: number; sourceBytes: number; loggedAt: number };
   /** Present while work is outstanding and nothing commits: the watchdog's episode. */
   stall?: { since: number; generation: number; reopened: boolean; escalated: boolean };
+  /** W1-T18787: the last try found an instance that is declared but not installed; one ledger row per episode. */
+  notInstalled?: boolean;
   /** The next background integrity check: at once after an unclean shutdown, else on the interval. */
   integrity?: { at: number; reason: string; running: boolean };
 }
@@ -1454,6 +1456,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       }
       Object.assign(slot.state, { tickedAt, generation: Number(db.meta("generation")), failures: 0, newestTs: newest == null ? null : fixedClock(Number(newest)).iso() });
       delete slot.state.reason;
+      slot.notInstalled = false;
       if (result.unread.length > 0) slot.state.reason = `unread archives: ${result.unread.join("; ")}`;
       trackCatchUp(slot, result, now, tickedAt);
       slot.backoffUntil = 0;
@@ -1465,10 +1468,38 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       }
       watchProgress(slot, tickedAt, result.pending || result.unread.length > 0);
     } catch (error) {
+      if (isNotInstalled(slot, error)) return waitForInstall(slot, now);
+      slot.notInstalled = false;
       // failSlot logs it, backs this instance off, and closes the slot on a lost lease.
       failSlot(slot, now, error);
       watchProgress(slot, now, true);
     }
+  }
+
+  /**
+   * W1-T18787: the instance list comes from the checkout's registry, so a new instance is on it from the merge until the
+   * host installs it. That is a wait, not a fault: its mount is absent as a whole AND its store has never held a row.
+   * An instance that was read before, a mount without its state folder, and core stay errors.
+   */
+  function isNotInstalled(slot: Slot, error: unknown): boolean {
+    if (slot === slots[0] || (error as NodeJS.ErrnoException).code !== "ENOENT" || !slot.db) return false;
+    if (existsSync(dirname(slot.instance.ledgerDir))) return false;
+    try {
+      return slot.db.prepare("SELECT 1 FROM seen LIMIT 1").get() === undefined;
+    } catch {
+      // deliberate: a store that cannot say whether it ever held a row proves nothing, so the failure stays a failure.
+      return false;
+    }
+  }
+
+  function waitForInstall(slot: Slot, now: number): void {
+    slot.state.failures = 0;
+    slot.state.reason = "not installed: this server has no folder for the instance and has never read a row from it";
+    slot.backoffUntil = now + READ_MODEL_MAX_BACKOFF_MS;
+    watchProgress(slot, now, false);
+    if (slot.notInstalled) return;
+    slot.notInstalled = true;
+    log("read_model.not_installed", { instance: slot.instance.name, retryInMs: READ_MODEL_MAX_BACKOFF_MS });
   }
 
   function projectSlot(slot: Slot): ProjectorTickResult {
