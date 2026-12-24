@@ -857,12 +857,12 @@ export function readCaptureSurfaceFireHistory(root: string): Array<Record<string
   }
 }
 
-/** Whether the state directory holds no ledger but the live one. A directory that cannot be read says nothing, so only an
- *  absent one counts as holding none. */
+/** Whether the state directory holds no ledger but the live one. */
 function noRotatedLedger(ledgerPath: string): boolean {
   try {
     return !readdirSync(dirname(ledgerPath)).some((name) => name.startsWith("ledger.") && name !== basename(ledgerPath));
   } catch (error) {
+    // An absent directory holds none. Any other failure says nothing about its ledgers, so the machine is judged as a used one.
     return (error as NodeJS.ErrnoException).code === "ENOENT";
   }
 }
