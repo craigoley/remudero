@@ -220,7 +220,7 @@ import type { ProductNotesReport, ProductNotesTick } from "./product-notes.js";
 import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
 import { assertRunnable, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
-import { resolveReleases, closedUnmergedRunBranchRefs, taskTargetsRepo, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
+import { resolveReleases, closedUnmergedRunBranchRefs, hasClosedRecordStatus, taskTargetsRepo, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import { laneBudgetBackoff } from "./drain.js";
 import { readLedgerUnionMemoized, STATUS_BOARD_WINDOW_MS, type ProjectPlanPhases, type StatusProjection } from "./status.js";
@@ -8663,6 +8663,8 @@ export async function runDaemon(
     // Dispatch refuses another repository's task here, so none waits for this daemon: the ops daemon reads core's tasks too.
     if (!taskTargetsRepo(task.repo, deps.targetRepo)) return false;
     if (tick.isMerged(task.id) || pendingMergedCredit.has(task.id) || hasChildTask(task.id)) return false;
+    // Dispatch never starts one of these (W1-T16030): its record has to be closed out by someone, so it waits for no lane.
+    if (hasClosedRecordStatus(task)) return false;
     try { assertRunnable(tick.plan, task, (dep) => tick.isMerged(dep.id), tick.released, deps.taskInputAnswer); }
     catch (e) {
       if (e instanceof TaskAdmissionError) return false;
