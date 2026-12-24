@@ -8,7 +8,7 @@ import { loadConfig, type Config } from "./config.js";
 import { auditThisReuse, dropPushGatePass, gateVerdictsDir, harnessRecipe, pushGateKeyDigest, recordPushGatePass, reusablePushGatePass, type PushGateKey } from "./gate-verdict-record.js";
 import { refreshInstallationToken } from "./github-app.js";
 import { PUSH_AUTH_REFUSAL_RE } from "./non-worker-verdict.js";
-import { appendLedger } from "./ledger.js";
+import { appendLedger, deriveLedgerActor } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { daemonOwnedProcess, openLearnedReservation } from "./host-memory-learning.js";
 import { recordValidationShadow } from "./validation-memory-shadow.js";
@@ -744,8 +744,9 @@ export interface PushGateVerdicts {
   clock?: Clock;
 }
 
+/** W1-T18531: a build in a run child of its own has dropped the daemon marker (markRunChildProcessActor) and is the fleet's too. */
 export function defaultPushGateVerdicts(
-  { daemon = daemonOwnedProcess(), config: readConfig = loadConfig }: { daemon?: boolean; config?: () => Pick<Config, "root"> } = {},
+  { daemon = daemonOwnedProcess() || deriveLedgerActor() === "run_child", config: readConfig = loadConfig }: { daemon?: boolean; config?: () => Pick<Config, "root"> } = {},
 ): PushGateVerdicts | undefined {
   if (!daemon) return undefined;
   try {

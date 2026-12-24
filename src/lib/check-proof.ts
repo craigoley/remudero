@@ -19,10 +19,12 @@ import {
   explainGrepProofRefusal, explainUnitTestProofRefusal, materialiseBaseProofBlobs,
   grepProofTargetKindAt,
   commentOnlyGrepProofRefusal, parseWhitelistedProof, resolveNameFilteredCandidates, narrowNameFilteredArgs, resolveProofTestPath, wrappedGrepPattern,
-  execWhitelistedProof, type GrepProofTargetReader,
+  execWhitelistedProof, runnerLoadedNoTestFile, type GrepProofTargetReader,
   proofTrackedGrep, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
 } from "./review.js";
-import { targetProfiles } from "./target-profiles.js";
+export { runnerLoadedNoTestFile };
+import { sourceCanHoldTitle } from "./proof-test-titles.js";
+import { registeredTestRoots } from "./target-profiles.js";
 
 const CHECK_PROOF_USAGE = "usage: rmd check-proof <proof> [--allow-full-suite] [--base <ref>] [--repo <owner/name>]";
 export const CHECK_PROOF_CHILD_ENTRY = "src/check-proof-main.ts";
@@ -161,10 +163,9 @@ const MERGE_BASE_ARGS = ["merge-base", "origin/main", "HEAD"];
 // It covered `test/` alone, so a product with its tests in `tests/` or `__tests__/` never had a new test at the base,
 // and each base run searched its whole suite for a title that was not there. The two globs bring in added tests under
 // no registered root: those are never copied, only reported ({@link BaseProofDir.namedTestsNotCopied}).
-const baseTestRoots = (): string[] => [...new Set(targetProfiles().flatMap((t) => t.suiteRoots.map((r) => r.root)))];
 const underTestRoot = (path: string, roots: readonly string[]): boolean => roots.some((root) => path.startsWith(root));
 const addedTestArgs = (base: string): string[] =>
-  ["diff", "--name-only", "--diff-filter=A", base, "HEAD", "--", ...baseTestRoots(), ":(glob)**/*.test.*", ":(glob)**/*.spec.*"];
+  ["diff", "--name-only", "--diff-filter=A", base, "HEAD", "--", ...registeredTestRoots(), ":(glob)**/*.test.*", ":(glob)**/*.spec.*"];
 const nameLines = (out: string): string[] => out.split("\n").map((l) => l.trim()).filter(Boolean);
 
 function noBaseProof(): BaseProofDir {
@@ -220,7 +221,7 @@ function baseProofWithAddedTests(
   criteria: ReadonlyArray<{ proof?: string }>, headCheckoutDir: string, dir: string, added: readonly string[],
   copyFile: (src: string, dest: string) => void,
 ): BaseProofDir {
-  const roots = baseTestRoots();
+  const roots = registeredTestRoots();
   const copied = new Set<string>();
   const left = new Map<string, string>();
   for (const rel of added) {
@@ -365,7 +366,7 @@ export function buildBaseProofDir(
       // still classifies `discriminates`; nothing is copied, since no test re-runs in a grep tree.
       let added: string[] = [];
       try {
-        if (grepTargets.some((t) => underTestRoot(t, baseTestRoots()))) added = changedTestFiles(headCheckoutDir, base);
+        if (grepTargets.some((t) => underTestRoot(t, registeredTestRoots()))) added = changedTestFiles(headCheckoutDir, base);
       } catch {
         // `git diff` broke: no added file is known, which is the pre-W1-T3098 reading and never a false stale.
       }
@@ -506,7 +507,7 @@ export async function buildBaseProofDirAsync(
     if (tree.needsCheckout.length === 0) {
       let added: string[] = [];
       try {
-        if (grepTargets.some((t) => underTestRoot(t, baseTestRoots()))) added = await addedTests();
+        if (grepTargets.some((t) => underTestRoot(t, registeredTestRoots()))) added = await addedTests();
       } catch {
         // `git diff` broke: no added file is known, which is the pre-W1-T3098 reading and never a false stale.
       }
@@ -553,9 +554,11 @@ export async function buildBaseProofDirAsync(
   });
 }
 
+/** W1-T18552: only a file in a registered test folder is copied. The folders come from core's own registry
+ *  (`contracts/target-profiles.json`), never from the pull request or its task record. */
 function assertProofOverlayPath(head: string, detached: string, path: string): void {
   const parts = path.split("/");
-  if (parts[0] !== "test" || parts.length < 2 || parts.some((part) => !part || part === "." || part === ".." || part.includes("\\"))) {
+  if (!underTestRoot(path, registeredTestRoots()) || parts.some((part) => !part || part === "." || part === ".." || part.includes("\\"))) {
     throw new Error(`invalid proof overlay path: ${path}`);
   }
   let prefix = "";
@@ -574,8 +577,9 @@ const TASK_DESCRIBE_PREFIX = /^(?:W\d+|[A-Z][A-Z0-9_]*)-T\d+:\s+/;
  * W1-T10742: the test files under a name-filtered Vitest proof's own suite root that contain its LEAF title, found by
  * fixed string — the label with any leading `<task-id>: ` describe prefix removed (a file holding the whole label also
  * holds its leaf). Mirrors the executor's own scope (test/spec files, never e2e), so what is printed is what runs.
- * `undefined` — no suite root to read, no leaf, or no file naming it — keeps the root-wide run: absence is never a
- * fast-fail for Vitest, because an interpolated or describe-joined title can render to the label.
+ * No file holding the leaf leaves the files whose titles could render to the whole label, as the executor picks them:
+ * a describe title joined to an `it` title, or one a test table fills in (W1-T18552). `undefined` — no suite root to
+ * read, no leaf, or no file of either kind — keeps the run delegated to the executor.
  */
 export function resolveVitestLeafCandidates(
   cwd: string,
@@ -590,24 +594,17 @@ export function resolveVitestLeafCandidates(
   } catch {
     return undefined; // an unreadable root is the executor's to report, not a guess at absence here
   }
-  const files = entries
+  const suite = entries
     .filter((entry) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(entry) && !/(?:^|\/)e2e\//.test(entry))
-    .map((entry) => `${root.replace(/\/$/, "")}/${entry}`)
-    .filter((file) => {
-      try { return readFileSync(join(cwd, file), "utf8").includes(leaf); }
-      catch { return true; /* an unreadable candidate stays in scope, as the executor keeps it */ }
-    });
-  return files.length > 0 ? { files, leaf } : undefined;
-}
-
-/** W1-T10919: true when a test runner's report shows it LOADED NO TEST FILE — the top-level TAP plan `1..0` or a
- *  node `# tests 0` with no top-level `ok`/`not ok` line, or Vitest's own "No test files found". A runner that
- *  loaded a file and matched no title still prints that file's top-level wrapper, so this never reads a worker's
- *  miss as an empty scope; and no output at all is no evidence either way. */
-export function runnerLoadedNoTestFile(stdout: string, stderr = ""): boolean {
-  if (/No test files found/i.test(`${stdout}\n${stderr}`)) return true;
-  if (/^(?:not )?ok \d+/m.test(stdout)) return false;
-  return /^1\.\.0\s*$/m.test(stdout) || /^# tests 0\s*$/m.test(stdout);
+    .map((entry) => `${root.replace(/\/$/, "")}/${entry}`);
+  const holding = (holds: (source: string) => boolean): string[] => suite.filter((file) => {
+    try { return holds(readFileSync(join(cwd, file), "utf8")); }
+    catch { return true; /* an unreadable candidate stays in scope, as the executor keeps it */ }
+  });
+  const files = holding((source) => source.includes(leaf));
+  if (files.length > 0) return { files, leaf };
+  const rendering = holding((source) => sourceCanHoldTitle(source, w.label));
+  return rendering.length > 0 ? { files: rendering, leaf: w.label } : undefined;
 }
 
 /** W1-T10919: the `include` a checkout's Vitest config declares, read best-effort from the config's source text for

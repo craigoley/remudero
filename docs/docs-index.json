@@ -1496,6 +1496,12 @@
       "grepHint": "W1-T17164 task record on origin/main"
     },
     {
+      "path": "docs/forensics/w1-t17175-recovery-reference.md",
+      "title": "W1-T17175 recovery reference",
+      "summary": "Read-only research. Follow-up run: W1-T17175-1797752913856 (checked head 3d03cdcb339c68b1c48d15e91cb8f43276928866).",
+      "grepHint": "W1-T17175 recovery reference"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",

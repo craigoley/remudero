@@ -139,7 +139,7 @@ test("a task whose needs the seal cannot meet starts no copy, and its row says w
   const { live, copies, rows } = await dispatch(t, "Read the record in the ops catalog first.");
   assert.ok(live.length > 0);
   assert.equal(copies.length, 0);
-  assert.deepEqual(rows, [{ step: MODEL_TRIAL_BUILD_STEP, trial_id: TRIAL.id, outcome: "skipped", reason: "the task names the private catalog" }]);
+  assert.deepEqual(rows, [{ step: MODEL_TRIAL_BUILD_STEP, trial_id: TRIAL.id, outcome: "skipped", kind: "seal", reason: "the task names the private catalog" }]);
   const task = { title: "Write the marker", design: "Keep it short.", acceptance: [{ claim: "it ships", proof: "grep: x in y" }] } as unknown as Task;
   const misses = (over: Partial<Task> = {}, prompt = "", resumed = false) => sealedCopyMisses({ ...task, ...over }, { prompt, resumed });
   assert.equal(misses(), undefined);
