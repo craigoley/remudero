@@ -1,4 +1,5 @@
 import { settledSpansByClass } from "./cost-anomaly.js";
+import { type IdleStaysUpWatch } from "./idle-stays-up.js";
 import {
   BLOCKED_ON_LOADED_CODE_STEP,
   blockedOnLoadedCodeRows,
@@ -1997,6 +1998,8 @@ export interface DaemonDeps {
   planProductNotes?: (tick: ProductNotesTick) => Promise<ProductNotesReport>;
   /** Only a supervised dedicated daemon may exit into the shell's 30-minute zero-token probe. */
   idleStarvedSupervised?: boolean;
+  /** W1-T18351: keeps how long an idle daemon has stayed up, across restarts, and reports a stretch that lasts for hours. */
+  idleStaysUp?: IdleStaysUpWatch;
   /** True while a Console approval is queued or running in this instance; the daemon stays up for it. */
   approvalJobsWaiting?: () => boolean;
   /** Tell the supervisor which inputs this process already read, so only a later one wakes the parked daemon. */
@@ -5689,8 +5692,18 @@ export async function runDaemon(
   /** The last tick that found every condition to park met but one that needs a second look. */
   let parkConfirmedTick: number | undefined;
   let staysUpSignature: string | undefined;
+  const idleStretch = (use: (watch: IdleStaysUpWatch) => void): void => {
+    try {
+      if (deps.idleStaysUp) use(deps.idleStaysUp);
+    } catch (e) {
+      log("daemon.idle_stays_up.failed", { reason: String((e as Error)?.message ?? e) });
+    }
+  };
   /** An idle daemon that stays up says why, once per reason: 0 parks on six daemons had left no row to explain it. */
   const staysUp = (reason: string, taskId?: string): void => {
+    // A task that can start and does not is the no-start page's subject (W1-T14608).
+    if (taskId === undefined) idleStretch((watch) => watch.staysUp(reason));
+    else idleStretch((watch) => watch.ended());
     const signature = `${reason} ${taskId ?? ""}`;
     if (signature === staysUpSignature) return;
     staysUpSignature = signature;
@@ -11529,13 +11542,16 @@ export async function runDaemon(
       // below requires a complete PR observation and no structurally unblocked task.
       let mayPark = false;
       try {
-        mayPark = !!deps.idleStarvedSupervised && spendThisTick && deps.confirmedOpenPrCount?.() === 0;
+        const openPrs = deps.confirmedOpenPrCount?.();
+        mayPark = !!deps.idleStarvedSupervised && spendThisTick && openPrs === 0;
+        if (openPrs) idleStretch((watch) => watch.ended());
         if (mayPark && [drainedPlan, productNotesReport].some((report) => report?.hold && report.dueAtMs === undefined)) {
           mayPark = false;
           staysUp("plan_run");
         }
       } catch (e) {
         log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });
+        idleStretch((watch) => watch.staysUp("unassessed"));
       }
       // Every tick starts a full pass a moment before this check, so a parked daemon needs that pass to end here. The wait
       // is this tick's own idle sleep, and a pass that outlasts it leaves the daemon on the ordinary poll path.
@@ -11577,12 +11593,14 @@ export async function runDaemon(
             }
             const wakeAt = Number.isFinite(wakeAtMs) ? wakeAtMs : undefined;
             deps.recordIdleBoundary?.(tickStartedAtMs, wakeAt);
+            idleStretch((watch) => watch.ended());
             log("daemon.idle_starved.enter", { repo: deps.targetRepo, open_prs: 0, plan_tasks: planForBatch.tasks.length,
               ...(wakeAt !== undefined ? { wake_at: fixedClock(wakeAt).iso() } : {}) });
             return held("summary", summary("idle_starved", DAEMON_PARK_STOP_DETAIL));
           }
         } catch (e) {
           log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });
+          idleStretch((watch) => watch.staysUp("unassessed"));
         }
       }
       if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue dispatchCycle;
@@ -11591,6 +11609,7 @@ export async function runDaemon(
       continue dispatchCycle;
     }
 
+    idleStretch((watch) => watch.ended());
     // A dispatchable task ends any starvation episode — re-arm so a LATER one escalates again.
     const starvationWasEscalated = starvationEscalated;
     starvationEscalated = false;
