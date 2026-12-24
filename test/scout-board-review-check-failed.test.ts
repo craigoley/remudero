@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { decideBoardReviewCadence, reconcileBoardReviewReferents, type BoardItem } from "#src/lib/board-review.js";
 import { loadProposalRegistry, ProposalRegistryBusyError } from "#src/lib/inbox.js";
 import { loadPlan } from "#src/lib/plan.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const POLICY = { enabled: true, minIntervalMinutes: 120, maxPerDay: 6 };
 const OPEN: BoardItem = { id: "#2", isDraft: false, status: "open", ageHours: 1, redCheckCount: 0, unhandledEscalations: 0 };
@@ -49,6 +50,7 @@ void test("W1-T9941: board_review.check_failed no longer recurs", async (t) => {
   await runDaemon(
     loadPlan(planFile),
     {
+      ...hostIndependentDaemonDeps(),
       refreshMerged: () => () => true,
       runOne: async (id: string) => ({ taskId: id, ok: true, merged: true }) as never,
       checkStop: () => { stopChecks += 1; return stopChecks > 2 ? "test bound reached" : undefined; },
