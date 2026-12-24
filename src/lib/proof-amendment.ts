@@ -968,11 +968,14 @@ function onlyTaskFilesGrew(observed: string, base: string, taskId: string): bool
     before.paths.every((path) => after.paths.includes(path));
 }
 
+type UnreadBranch = { unread: string };
+
 /** W1-T14012: whether origin's amendment branch only lacks its pull request. True when merging it into main now leaves the
- *  very tree this pass committed as `sha`. False when the push must decide: no such branch, one it fast-forwards, or one
- *  that cannot be read. A branch that had a pull request is refused, since a person may have closed that one, and a branch
- *  with any other edit throws; a person ends either by reopening or opening a pull request, or by deleting the branch. */
-function* pushedScopeBranch(run: (args: string[]) => string | Promise<string>, branch: string, sha: string): Steps<boolean | ScopeRefusal> {
+ *  very tree this pass committed as `sha`. False when the push must decide: no such branch, or one it fast-forwards. An
+ *  unread branch is left to the push too, with the reason. A branch that had a pull request is refused, since a person
+ *  may have closed that one, and a branch with any other edit throws; a person ends either by reopening or opening a
+ *  pull request, or by deleting the branch. */
+function* pushedScopeBranch(run: (args: string[]) => string | Promise<string>, branch: string, sha: string): Steps<boolean | UnreadBranch | ScopeRefusal> {
   const git = function* (...args: string[]) { return (yield* step(() => run(args))).trim(); };
   let ours: string, base: string, tip: string;
   try {
@@ -981,8 +984,8 @@ function* pushedScopeBranch(run: (args: string[]) => string | Promise<string>, b
     if (tip === "") return false;
     yield* git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", tip);
     if (tip !== sha && (yield* git("merge-base", sha, tip)) === tip) return false;
-  } catch {
-    return false; // the push reads the same origin, and it never overwrites a branch
+  } catch (error) {
+    return { unread: String(error) }; // the push reads the same origin, and it never overwrites a branch
   }
   const at = `${branch} at ${tip.slice(0, 12)}`;
   const commits = new Set((yield* git("rev-list", "--first-parent", `${base}..${tip}`)).split("\n"));
@@ -1002,6 +1005,17 @@ function* pushedScopeBranch(run: (args: string[]) => string | Promise<string>, b
   throw new Error(`${at} does not carry this amendment as main stands: open its pull request by hand or delete the branch`);
 }
 
+/** Push unless the branch is already there. A push that fails after an unread branch names both causes. */
+function pushScopeBranch(push: () => void, there: boolean | UnreadBranch): void {
+  if (there === true) return;
+  try {
+    push();
+  } catch (error) {
+    if (there === false) throw error;
+    throw new Error(`${String(error)} (its branch on origin could not be read before the push: ${there.unread})`, { cause: error });
+  }
+}
+
 export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts): ScopeAmendmentOutcome {
   const prepared = preparePublicScopeRequest(request, deps);
   if ("kind" in prepared) return prepared;
@@ -1011,8 +1025,8 @@ export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: Proo
     const staged = worktree.stage();
     if ("kind" in staged) return staged;
     const pushed = runStepsSync(pushedScopeBranch((args) => scopeWorkGit(worktree.wp, args, "utf8"), prepared.branch, staged.sha));
-    if (typeof pushed === "object") return pushed;
-    if (!pushed) staged.push();
+    if (typeof pushed === "object" && "kind" in pushed) return pushed;
+    pushScopeBranch(staged.push, pushed);
     return staged.open();
   } finally {
     deps.worktreeRemove(deps.repoDir, worktree.wp);
@@ -1037,10 +1051,10 @@ export async function requestScopeAmendmentAtMain(request: ScopeAmendmentRequest
     }
     const pushed = await runStepsAsync(pushedScopeBranch((args) => hostWorktreeGitAsync(worktree.wp, args, { maxBuffer: 1 << 26 }),
       prepared.branch, staged.sha));
-    if (typeof pushed === "object") return pushed;
-    if (!pushed) staged.push();
+    if (typeof pushed === "object" && "kind" in pushed) return pushed;
+    pushScopeBranch(staged.push, pushed);
     // The push can run pre-push gates while the target is still free to close or merge.
-    if (hosted && !pushed) {
+    if (hosted && pushed !== true) {
       const refusal = await readScopeTarget(request, deps.readTargetPr);
       if (refusal) return refusal;
     }
@@ -1104,7 +1118,8 @@ function startPublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAm
         try {
           created = deps.createPr({ title, head: branch, base: "main", body });
         } catch (error) {
-          return refuse("scope-pr-create-failed", `${branch} is pushed with no confirmed pull request; the next pass finds or opens it: ${String(error)}`);
+          const reason = `${branch} is pushed with no confirmed pull request; the next pass finds or opens it: ${String(error)}`;
+          return refuse("scope-pr-create-failed", reason);
         }
         deps.recordIdentity(key, { amendmentUrl: created.prUrl, amendmentNumber: created.prNumber, merged: false });
         return { kind: "created", amendmentUrl: created.prUrl, amendmentNumber: created.prNumber };

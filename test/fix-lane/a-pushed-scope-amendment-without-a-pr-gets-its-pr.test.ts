@@ -241,3 +241,18 @@ test("an unreadable origin leaves the answer to the push", async (t) => {
   assert.equal(outcome.kind, "created");
   assert.deepEqual(pushes, [branch]);
 });
+
+for (const [name, caller] of Object.entries(callers)) {
+  test(`the ${name}'s failed push after an unread branch names both causes`, async (t) => {
+    const w = world(t);
+    const failed = await caller.ask(w, {
+      worktreeAddFn: (repo, path, branchName) => {
+        w.plainTrees.worktreeAddFn!(repo, path, branchName);
+        w.clone.git("remote", "set-url", "origin", join(w.clone.dir, "no-such-origin"));
+      },
+      gitPushFn: () => { throw new Error("push refused: the branch exists"); },
+    }).then((outcome) => JSON.stringify(outcome), String);
+    assert.match(failed, /push refused: the branch exists.*could not be read before the push: .*no-such-origin/s);
+    assert.equal(w.api.posts, 0);
+  });
+}
