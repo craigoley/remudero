@@ -70,7 +70,7 @@ import { consumeSourceSizeFollowup, classifySourceSizeSummary, type ConsumeSourc
 import { decideGatePosture, type GatePostureDecision, type GatePostureFinding, type GatePostureRuntime } from "../../lib/gate-posture.js";
 import { gatherRuns, parseLedger } from "../../lib/retro.js";
 import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
-import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
+import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { findTaskShard, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import { appendLedger } from "../../lib/ledger.js";
@@ -7686,7 +7686,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           opts.prOpenProofRunner ?? ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } })),
           "origin/main", { owner, repo: task.repo },
         );
-        const issueUrl = recordRefusedPrOpen(err, { taskId, branch, headSha, changedFiles, declaredFiles: task.files, proofCorrection }, log, { issues, ledgerPath, runId });
+        const contractRevision = preDispatchContractRevision(task);
+        const previousRefusal = await previousRefusedOpen(ledgerPath, taskId);
+        const issueUrl = recordRefusedPrOpen(err, { taskId, branch, headSha, changedFiles, declaredFiles: task.files, proofCorrection,
+          contractRevision, previousRefusal }, log, { issues, ledgerPath, runId });
         // W1-T10919: the runner's scope refused this, so hold the task (W1-T3959's own record) until main moves that
         // scope or the task is amended; a rebuild on the same tree would be refused identically.
         if (err.refusalClass === "proof-collected-nothing" && err.runnerConfigDigest !== undefined) {
@@ -7694,7 +7697,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             verdict: `proof-collected-nothing: ${boundedVerdictReason(err.message)}`,
             attempts: 1,
             escalated: true,
-            preDispatchContractRevision: preDispatchContractRevision(task),
+            preDispatchContractRevision: contractRevision,
             runnerConfigDigest: err.runnerConfigDigest,
           });
         }
@@ -7708,6 +7711,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           branch,
           head_sha: headSha,
           refusal_class: err.refusalClass,
+          pre_dispatch_contract_revision: contractRevision,
           // W1-T10742: the strike classifiers read this as the harness's outcome, never the worker's miss.
           ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
           ...(err.runnerConfigDigest !== undefined ? { runner_config_digest: err.runnerConfigDigest } : {}),
