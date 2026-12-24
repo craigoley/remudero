@@ -2893,6 +2893,7 @@ export function threadViews(opts: {
       wake.peakHeapBytes = Math.max(wake.peakHeapBytes ?? 0, heap.total_heap_size + heap.external_memory);
       wake.unmeasured = undefined;
     } catch (error) {
+      // The thread is exiting or gone: the end row carries this reason beside the last good reading, if there was one.
       wake.unmeasured = String((error as Error)?.message ?? error);
     } finally {
       wake.reading = undefined;
@@ -2903,6 +2904,7 @@ export function threadViews(opts: {
     const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, READ_MODEL_COMPARE_READING_MS); });
     await Promise.race([measure(running, wake), late]);
     clearTimeout(timer);
+    if (wake.reading) wake.unmeasured = `no reading within ${READ_MODEL_COMPARE_READING_MS} ms`;
     stopThread(running);
     opts.log("read_model.view_lane_idle_ended", { ...row, views: [...wake.views].sort(), keys: wake.keys.size, compared: [...wake.keys.values()].filter(Boolean).length,
       ...(wake.cpuMs === undefined ? {} : { cpuMs: wake.cpuMs }), ...(wake.peakHeapBytes === undefined ? {} : { peakHeapBytes: wake.peakHeapBytes }),
@@ -2982,7 +2984,7 @@ export function threadViews(opts: {
   };
   /** A comparison wake built `entry`: its unit is no longer awaited, and a sample held for its key is sent on. */
   const noteBuilt = (entry: ReadModelBodyEntry): void => {
-    if (!comparison?.views.has(entry.view)) return;
+    if (comparison === undefined || !comparison.views.has(entry.view)) return;
     const id = sampleId(entry.view, entry.key), instance = new URLSearchParams(entry.key).get("instance");
     for (const unit of comparison.unbuilt) {
       const handed = unitOf(unit);
