@@ -140,6 +140,12 @@
       "grepHint": "Live fix preflight head move frequency"
     },
     {
+      "path": "docs/audits/followup-w1-t17463-head-moved-rate-48h.md",
+      "title": "Fix preflight head-moved rate, trailing 48 hours",
+      "summary": "",
+      "grepHint": "Fix preflight head-moved rate, trailing 48 hours"
+    },
+    {
       "path": "docs/audits/gardener-sealed-landing-last-test-hang-2026-12.md",
       "title": "Sealed-landing gardener final-test stall audit",
       "summary": "The final-test stall did not recur in eight matched runs, and its historical cause remains undetermined.",
