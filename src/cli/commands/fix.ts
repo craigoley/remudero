@@ -2,7 +2,7 @@
 import { catalogTaskContract, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
-import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, type BaseProofDir } from "../../lib/check-proof.js";
+import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, resolveVitestLeafCandidates, type BaseProofDir } from "../../lib/check-proof.js";
 import { ciRedCriteria, ciRedMayAnswer, decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
 import { buildFixProgressInput as buildShadowFixProgressInput, FIX_PROGRESS_REDESIGN_SITE, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
@@ -12,11 +12,12 @@ import { execFileRouted } from "../../lib/spawn-helper.js";
 import { buildAffectedSuitesGraph } from "../../lib/affected-suites.js";
 import { sourceTextReaderOf } from "../../lib/source-text-readers.js";
 import { authorTestRunnerArgs } from "../../lib/test-run-timeout.js";
+import { targetProfileFor } from "../../lib/target-profiles.js";
 import { acquireProofCpuAdmission } from "../../lib/test-slot.js";
 import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, failingRuleSuitesFromCiFailures, mainPathsReachingRed, topLevelTapFailures, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
-import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE } from "../../lib/fix-outcome.js";
+import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal, type ReplacedPin } from "../../lib/fix-round-assertion-drop.js";
@@ -2880,6 +2881,56 @@ const FIX_TEMPLATE_EVIDENCE: Readonly<Record<string, FixEvidence>> = {
     proof_exec: "not_executable" }], summary: "${SUMMARY}" } },
   "reviewer-unmet": { review: { unmetCriteria: [FIX_TEMPLATE_CRITERION], summary: "${SUMMARY}" } },
 };
+
+/** W1-T17143: whether each cited path that exists at `from` differs at `to`. A citation of nothing is left out, so it never
+ *  reads as untouched code, and a git read that fails is `unreadable`, never "untouched". */
+async function citedPathsTouched(cwd: string, from: string, to: string, paths: readonly string[]):
+  Promise<{ touched: ReadonlyMap<string, boolean>; unreadable?: string }> {
+  if (paths.length === 0) return { touched: new Map() };
+  const names = async (args: string[]) => (await hostWorktreeGitAsync(cwd,
+    ["--literal-pathspecs", ...args, "--", ...paths])).split("\0").filter(Boolean);
+  try {
+    const present = await names(["ls-tree", "-r", "-z", "--name-only", from]);
+    const changed = new Set(await names(["diff", "--no-renames", "--name-only", "-z", from, to]));
+    return { touched: new Map(present.map((path) => [path, changed.has(path)])) };
+  } catch (error) {
+    return { touched: new Map(), unreadable: boundedBaseProbeReason(error) };
+  }
+}
+
+/** W1-T17143: one fix.finding_disposition row per answer a reviewer-unmet round's report gave. Record only: nothing in
+ *  this rung reads a row back, and a git read that fails is named on the row instead of ending the round. */
+async function recordFindingDispositions(input: {
+  report: string; unmet: readonly { criterionIndex?: number }[]; ledger: ReadonlyArray<Record<string, unknown>>;
+  taskId: string; prUrl: string; roundId: string; strike: number; worktreePath: string; headSha: string; roundHeadSha: string | undefined;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+}): Promise<void> {
+  // The prompt numbers a criterion with no resolved index by its list position; that number names no criterion.
+  const handed = new Map<number, number | null>();
+  input.unmet.forEach(({ criterionIndex }, i) => {
+    const shown = criterionIndex || i + 1;
+    handed.set(shown, handed.has(shown) ? null : criterionIndex || null);
+  });
+  const { dispositions, invalid } = anchoredFindingDispositions(input.report, [...handed.keys()]);
+  if (dispositions.length === 0 && invalid === 0) return;
+  const paths = [...new Set(dispositions.flatMap(({ evidencePath }) => evidencePath ?? []))];
+  const { touched, unreadable } = await citedPathsTouched(input.worktreePath, input.headSha, input.roundHeadSha ?? "HEAD", paths);
+  const row = { round_id: input.roundId, strike: input.strike, pr_url: input.prUrl, head_sha: input.headSha,
+    round_head_sha: input.roundHeadSha ?? null, invalid_count: invalid };
+  // Lines that all failed to parse still leave their count.
+  if (dispositions.length === 0) input.log("fix.finding_disposition", { ...row, criterion_index: null, disposition: null });
+  for (const { criterion, disposition, evidence, evidencePath } of dispositions) {
+    const index = handed.get(criterion) ?? null;
+    const keys = new Set(input.ledger.filter((r) => r.step === "review.finding" && r.task_id === input.taskId && r.pr_url === input.prUrl &&
+      r.head_sha === input.headSha && r.criterion_index === index && typeof r.lineage_key === "string").map((r) => r.lineage_key as string));
+    input.log("fix.finding_disposition", { ...row, criterion_index: index,
+      // One answer covers every finding on its criterion, so two different keys name none.
+      lineage_key: keys.size === 1 ? [...keys][0] : null, disposition, evidence,
+      evidence_path: evidencePath !== undefined && touched.has(evidencePath) ? evidencePath : null,
+      evidence_path_touched: evidencePath === undefined ? null : touched.get(evidencePath) ?? null,
+      ...(unreadable === undefined ? {} : { evidence_path_error: unreadable }) });
+  }
+}
 
 /** W1-T12152: the fix lane's prompt template for a round — {@link renderFixPrompt} over a placeholder task and its mode's
  *  placeholder evidence, rendered before any task or evidence text is filled in, so two PRs repaired in one mode under
@@ -6253,16 +6304,23 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       : verifiedScopePaths.length === 0 ? []
       : review.headSha === priorHeadSha && review.state === "failure" ? rawUnmet
       : sameHeadReviewUnmet(roundLedger, opts.prUrl, priorHeadSha, opts.task.acceptance);
+    // W1-T18552: the review ran this repository's own runner over its own test folder, so the measurement does too.
+    const profile = targetProfileFor(opts.reviewBase.owner, opts.reviewBase.repo);
+    const reproductionTarget = profile && { owner: profile.owner, repo: profile.repo };
     const reproduction = fixMode === "reviewer-unmet" || reproductionUnmet.length > 0 ? priorReproduction?.criteria ??
       await reproductionCriteria(await resolveProofPathsAtTree(reproductionUnmet, opts.worktreePath, priorHeadSha), opts.task.acceptance ?? [],
-        (title) => resolveNameFilteredCandidatesAsync(opts.worktreePath, title), async (file) => {
+        (title, proof) => {
+          if (proof.runner !== "vitest") return resolveNameFilteredCandidatesAsync(opts.worktreePath, title);
+          const found = resolveVitestLeafCandidates(opts.worktreePath, proof);
+          return found ? { status: "resolved", files: found.files } : { status: "unresolvable", reason: "no test file holds this title" };
+        }, async (file) => {
           try {
             return await hostWorktreeGitAsync(opts.worktreePath, ["show", `${priorHeadSha}:${file}`], { maxBuffer: 1 << 26 });
           } catch {
             // A test file absent at the reviewed head declares no title, so its proof is entered as no-runnable-proof.
             return undefined;
           }
-        }) : undefined;
+        }, reproductionTarget) : undefined;
     const reproductionReview = evidence.review ?? (reproduction && {
       unmetCriteria: visibleCriteria(reproductionUnmet),
       summary: reviewSummaryFromLedger(roundLedger, opts.taskId, opts.prUrl, priorHeadSha) ?? review.summary,
@@ -7171,6 +7229,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     } catch {
       // best-effort — see comment above.
     }
+
+    if (fixMode === "reviewer-unmet") await recordFindingDispositions({ report: proofAnchorReport, unmet, ledger: roundLedger,
+      taskId: opts.taskId, prUrl: opts.prUrl, roundId, strike: attempt, worktreePath: opts.worktreePath, headSha: priorHeadSha,
+      roundHeadSha: expectedHeadShaForPush, log: deps.log });
 
     const filingRefusal = await filingRoundRefusal(priorHeadSha, expectedHeadShaForPush);
     if (recheck) await recheck.refresh(roundId);

@@ -184,7 +184,9 @@ test("gate health reads passes and alert identity across a real ledger rotation"
 test("the real deadline runner accepts the learned backstop", async t => {
   const cwd = state(t);
   const backstopMs = preopenGateHealth([gate("pass", -1, { duration_ms: 5000 })], now).backstopMs;
-  const result = await defaultRunGate(cwd, process.execPath, undefined, { backstopMs }, {
+  // The runner is a child on the real clock, so its deadline comes from the real clock even under a clock-sweep shift.
+  const clock = fixedClock(Math.round(performance.timeOrigin + performance.now()));
+  const result = await defaultRunGate(cwd, process.execPath, undefined, { backstopMs, clock }, {
     contain: () => ({ mode: "sandboxed", file: process.execPath, argv: ["-e", "process.exit(0)", "--"] }),
   });
   assert.equal(result.exitCode, 0, "the deadline runner really spawned the contained child");

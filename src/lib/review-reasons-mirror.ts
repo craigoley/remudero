@@ -5,7 +5,8 @@
  * Public remudero-review evidence carries no reasons ("detailed evidence retained on host"), so every build thread
  * had to wait on a host session to read `review.posted` rows by hand. This mirror renders each new `review.posted`
  * row into `review-reasons/pr-<n>/<head>.md` holding ONLY the pull request, head, round, reviewer code sha, provider
- * and model, verdict state and, per criterion, its claim, met, proof_exec and the reviewer's verbatim reason, and
+ * and model, verdict state, per criterion its claim, met, proof_exec and the reviewer's verbatim reason, and the
+ * review's answer to each earlier finding on the same code (W1-T18547), and
  * commits the pending files to that one branch, a bounded number per commit (W1-T15988).
  *
  * INVARIANT mirror-changes-nothing: the mirror never posts a status, comment or pull request, never writes any ref but
@@ -17,6 +18,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Clock } from "./clock.js";
+import { earlierAnswersOfRow, type AnsweredFinding } from "./review-earlier-findings.js";
 import { createIncrementalLedgerUnion } from "./ledger-union.js";
 import { privateRecordsDestination, type EscalationRegistryRead } from "./plan-destination.js";
 
@@ -59,6 +61,8 @@ export interface MirroredReview {
   model: string | null;
   state: string;
   criteria: MirroredCriterion[];
+  /** Absent for a review that was shown no earlier finding, so its record is unchanged. */
+  earlierAnswers?: AnsweredFinding[];
 }
 
 const prNumberOf = (url: string): number | undefined => {
@@ -101,6 +105,7 @@ export function mirroredReviewsOf(rows: readonly Row[]): MirroredReview[] {
     const prUrl = String(row.pr_url);
     const round = (rounds.get(prUrl) ?? 0) + 1;
     rounds.set(prUrl, round);
+    const earlierAnswers = earlierAnswersOfRow(row);
     const provenance = row.evaluator_provenance !== null && typeof row.evaluator_provenance === "object" ? row.evaluator_provenance as Row : {};
     out.push({
       key, ts: String(row.ts), prUrl, prNumber: prNumberOf(prUrl)!, headSha: String(row.head_sha), round,
@@ -109,6 +114,7 @@ export function mirroredReviewsOf(rows: readonly Row[]): MirroredReview[] {
       model: typeof provenance.requestedModel === "string" ? provenance.requestedModel : null,
       state: typeof row.state === "string" ? row.state : "unknown",
       criteria: criteriaOf(row.decision_verdict),
+      ...(earlierAnswers.length === 0 ? {} : { earlierAnswers }),
     });
   }
   return out;
@@ -139,6 +145,10 @@ export function renderHeadRecord(reviews: readonly MirroredReview[]): string {
       lines.push("", `### Criterion ${i + 1}`, "", `- Claim: ${c.claim}`, `- Met: ${c.met}`, `- Proof exec: ${c.proof_exec || "unrecorded"}`,
         "- Reason:", "", fenced(c.reason));
     });
+    for (const a of r.earlierAnswers ?? []) {
+      lines.push("", `### Earlier finding ${a.id}`, "", `- Criterion: ${a.criterion}`, `- Answer: ${a.answer}`,
+        "- Finding:", "", fenced(a.finding), "", "- Evidence:", "", fenced(a.evidence));
+    }
   }
   return `${lines.join("\n")}\n`;
 }

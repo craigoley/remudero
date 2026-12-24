@@ -59,7 +59,7 @@ import { loadPlanForLayout } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { readLastGoodOpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { deriveReviewFindingOutcomes, type FindingOutcomeReport, type VerifiedFindingEvidence } from "./review-finding-outcomes.js";
+import { deriveReviewFindingOutcomes, findingAnswerFacts, type FindingAnswerFacts, type FindingOutcomeReport, type VerifiedFindingEvidence } from "./review-finding-outcomes.js";
 import { deriveVerifiedReviewFindingEvidence, readReviewFindingEvidence, type FindingEvidenceInput, type FindingEvidenceReport } from "./review-finding-evidence.js";
 import type { TaskCaseFile } from "./task-case-file.js";
 import { attributeAttemptOutcome } from "./attempt-outcome-attribution.js";
@@ -87,7 +87,7 @@ export const SAFE_LABEL_RE = /^[a-z][a-z0-9_-]{0,39}$/;
 export const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
 const DAY_MS = 86_400_000;
-const FLOW_STEPS = new Set(["run.start", "worker.assignment", "worker.attempt", "verdict", "pr.opened", "review.posted", "review.reviewer", "review.finding",
+const FLOW_STEPS = new Set(["run.start", "worker.assignment", "worker.attempt", "verdict", "pr.opened", "review.posted", "review.reviewer", "review.finding", "fix.finding_disposition",
   "fix.dispatch", "fix.remedy_path_execution", "escalation.issue_opened", "daemon.boot", "evidence_coverage.filed"]);
 const LEARNING_CHECKS_STEP = "gate.fire_rates";
 const REVIEW_GATE = "remudero-review";
@@ -181,6 +181,8 @@ export interface FlowRow {
   /** W1-T15383: a review.finding's task-free class digest (category, path, normalized mechanism); its prose never leaves. */
   findingClassKey?: string | null;
   findingDecisionDigest?: string | null;
+  /** W1-T17143: what a dispute label is judged from. Private: digests, a path and verdict booleans, never prose. */
+  answerFacts?: FindingAnswerFacts;
   /** W1-T15383: the check names a fix.dispatch row's `ci_failures` carried. */
   ciFailureChecks?: string[];
   reviewGateState?: "success" | "failure";
@@ -325,6 +327,7 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
     ...(row.step === "review.posted" && row.context === REVIEW_GATE && (row.state === "success" || row.state === "failure")
       ? { reviewGateState: row.state } : {}),
     ...(row.step === "review.finding" || row.step === "review.posted" ? { findingDecisionDigest: text(row.review_decision_digest) } : {}),
+    ...findingAnswerFacts(row),
     ...(row.step === "fix.dispatch" && Array.isArray(row.ci_failures)
       ? { ciFailureChecks: row.ci_failures.flatMap((failure) => text(record(failure)?.check) ?? []) } : {}),
     ...(row.step === LEARNING_CHECKS_STEP && Array.isArray(row.lesson_checks)
@@ -1089,9 +1092,10 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
       for (const key of settlement.kind === "main-ci" ? [settlement.sha] : [settlement.head]) if (key !== null) privateKeys.add(key);
     for (const row of judgeRows) for (const key of [row.taskId, row.host, row.headSha]) if (key !== null) privateKeys.add(key);
     for (const row of judged.rows) units.judges.push(withDigest({ key: judgeTrialCellKey(row, periodOf), row, cellVersion: JUDGE_TRIAL_CELL_VERSION }));
-    // Only these three bounded schemas feed the private finding fold. Avoid a second copy
+    // Only these four bounded schemas feed the private finding fold. Avoid a second copy
     // of the entire fleet ledger and an unbounded spread-argument list on large rotations.
-    for (const row of ledgerRows) if (row.step === "review.posted" || row.step === "review.reviewer" || row.step === "review.finding")
+    for (const row of ledgerRows) if (row.step === "review.posted" || row.step === "review.reviewer" || row.step === "review.finding"
+      || row.step === "fix.finding_disposition")
       findingRows.push(row);
     if (ledger.state !== "observed") reasons.push(`${source.label}:ledger:${ledger.reason}`);
     const pullsCursor = store?.cursors.pulls ?? null;
