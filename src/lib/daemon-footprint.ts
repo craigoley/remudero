@@ -58,7 +58,7 @@ export interface DaemonFootprintIo {
   writeFile: (path: string, content: string) => void;
 }
 
-const realIo: DaemonFootprintIo = {
+export const daemonFootprintIo: DaemonFootprintIo = {
   observeCalibration: (stateDir, at) => { collectMemoryCalibration(stateDir, kernelMemoryObservation(at)); },
   readFile: (path) => readFileSync(path, "utf8"),
   writeFile: (path, content) => void writeAtomic(path, content, { tmpTag: "footprint-tmp" }),
@@ -122,6 +122,14 @@ export function parseDaemonFootprint(text: string): FootprintSample[] | { unread
   return samples.filter(isSample).sort((a, b) => a.at - b.at);
 }
 
+/** One footprint file's samples and boots, or why either can't be shown. */
+export function parseFootprintFile(text: string): { samples: FootprintSample[]; boots: BootGrowth[] } | { unread: string } {
+  const samples = parseDaemonFootprint(text);
+  if (!Array.isArray(samples)) return samples;
+  const boots = parseBootGrowth(text);
+  return Array.isArray(boots) ? { samples, boots } : boots;
+}
+
 function errnoOrMessage(error: unknown): string {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return typeof code === "string" ? code : String((error as Error)?.message ?? error).slice(0, 120);
@@ -139,7 +147,7 @@ export interface DaemonFootprint {
 /** The daemon's store: loaded from `path` once (so a restart keeps the last hour), then held in memory. `boot` is this
  *  generation's start (default: now, as the store is made at daemon boot), stamped on every sample recorded without one. */
 export function createDaemonFootprint(
-  path: string, io: DaemonFootprintIo = realIo, opts: { boot?: number } = {},
+  path: string, io: DaemonFootprintIo = daemonFootprintIo, opts: { boot?: number } = {},
 ): DaemonFootprint {
   const boot = opts.boot ?? systemClock.now();
   let held: FootprintSample[] = [];
@@ -184,7 +192,7 @@ export function installDaemonFootprint(store: DaemonFootprint | undefined): void
 /** The instance's daemon samples: from memory when this process holds the store for `stateDir`, else from its file. */
 export function readDaemonFootprint(
   stateDir: string,
-  readFile: (path: string) => string = realIo.readFile,
+  readFile: (path: string) => string = daemonFootprintIo.readFile,
 ): { samples: FootprintSample[]; boots: BootGrowth[]; source: "memory" | "file" } | { unread: string } {
   const path = daemonFootprintPath(stateDir);
   if (installed && installed.path === path) return { samples: [...installed.samples()], boots: [...installed.boots()], source: "memory" };
@@ -195,8 +203,6 @@ export function readDaemonFootprint(
     // No file (the daemon has not sampled yet) or unreadable: the budget names it and reads the ledger tail instead.
     return { unread: errnoOrMessage(error) };
   }
-  const parsed = parseDaemonFootprint(text);
-  if (!Array.isArray(parsed)) return parsed;
-  const boots = parseBootGrowth(text);
-  return Array.isArray(boots) ? { samples: parsed, boots, source: "file" } : boots;
+  const parsed = parseFootprintFile(text);
+  return "unread" in parsed ? parsed : { ...parsed, source: "file" };
 }
