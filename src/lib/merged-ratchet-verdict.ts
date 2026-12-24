@@ -418,7 +418,9 @@ function fixtureCopyRows(input: TreeInputs): GateResult {
   if (!landing.some(isFixtureCopyPath) && !landing.includes(FIXTURE_COPY_BASELINE)) return [];
   const texts = populationTexts(input, "test", isFixtureCopyPath);
   if ("reason" in texts) return texts;
-  const count = (m: Map<string, string>) => countFixtureCopiesInTexts([...m].map(([p, t]) => [p.slice("test/".length), t])) as Record<string, number>;
+  // W1-T18525: one map for both trees, which hold the same text for every file the merge leaves alone.
+  const known = new Map();
+  const count = (m: Map<string, string>) => countFixtureCopiesInTexts([...m].map(([p, t]) => [p.slice("test/".length), t]), known) as Record<string, number>;
   const fields = (FIXTURE_COPY_SIGNATURES as string[]).map((s): [string, string] => [s, s]);
   return recordedFieldRows("fixture-copy", FIXTURE_COPY_BASELINE, input, fields, count(texts.merged), count(texts.main));
 }

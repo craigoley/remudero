@@ -217,3 +217,10 @@ test("W1-T16176 criterion 3: an unaborted review publishes pending and runs ever
     assert.deepEqual(review.result.criteria.map(c => c.proof_exec), ["executed_pass", "executed_pass"]);
   }
 });
+
+test("W1-T18395 criterion 3: the proof runs and the proof phase of a review carry its run id and pull request", async (t) => {
+  const { rows } = await reviewFixture(t);
+  const proofs = rows.filter(row => row.step === "review.proof_execution" || row.step === "review.proof_phase");
+  assert.ok(new Set(proofs.map(row => row.step)).size === 2, "the review wrote both kinds of row");
+  assert.deepEqual([...new Set(proofs.map(row => JSON.stringify([row.run_id, row.pr_url])))], [JSON.stringify(["proof-fixture", prUrl])]);
+});
