@@ -459,6 +459,8 @@ export function createConsoleSnapshotCache(route: Route, options: ConsoleSnapsho
 
   const handler: Route["handler"] = async (req, res) => {
     if (restored) await restored;
+    const settling = route.settle?.();
+    if (settling) await settling;
     const qualified = route.cacheQualification?.(req);
     if (qualified && "status" in qualified) {
       res.writeHead(qualified.status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });

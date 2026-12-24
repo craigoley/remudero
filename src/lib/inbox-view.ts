@@ -19,7 +19,7 @@ import { deriveTaskReferent, parseProposalRegistryResult, ProposalRegistryBusyEr
 import { buildInboxDismissalAudit, inboxDismissalReceipts } from "./inbox-dismissal-audit.js";
 import { INBOX_STALE_AFTER_MS } from "./nav-badge-view.js";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
-import { buildSlowLaneInbox, classifyAllProposalsSliced, inboxClassificationEvidence, inboxLanes, lapseInboxKeeps, materializeInboxAttentionCensus, nextInboxSnoozeWake, peekClassifiedInbox, pruneInboxTriage, readInboxStores, recordInboxFirstSeen, readSlowLaneInbox, type ClassifiedInbox, type InboxBuildInput, type InboxBuildMessage, type InboxStores, type PanelGraphDeps } from "./panel-graph.js";
+import { buildSlowLaneInbox, classifyAllProposalsSliced, inboxClassificationEvidence, inboxLanes, lapseInboxKeeps, materializeInboxAttentionCensus, nextInboxSnoozeWake, peekClassifiedInbox, pruneInboxTriage, readInboxStores, recordInboxFirstSeen, readSlowLaneInbox, INBOX_RENEWING, inboxRenewing, renewLateInbox, type ClassifiedInbox, type InboxBuildInput, type InboxBuildMessage, type InboxStores, type PanelGraphDeps } from "./panel-graph.js";
 import { projectWhyMeFeedback, type WhyMeFeedback } from "./inbox-why-me.js";
 import { writeVerdictReceipts } from "./inbox-verdict-receipts.js";
 import { readSnapshotCursor, snapshotCursor } from "./read-page.js";
@@ -456,6 +456,7 @@ export function inboxLegacyView(deps: PanelGraphDeps, clock = systemClock): View
       }
       return undefined;
     },
+    settle: () => renewLateInbox(deps),
     compute: (params) => {
       const section = params.get("section");
       if (!INBOX_VIEW_SECTIONS.includes(section as InboxViewSection)) return { error: `section must be one of ${INBOX_VIEW_SECTIONS.join(", ")}` };
@@ -465,6 +466,7 @@ export function inboxLegacyView(deps: PanelGraphDeps, clock = systemClock): View
         const planSource = deps.readPlanSource?.();
         if (planSource?.state === "unavailable") return { status: 503, error: "plan_source_unavailable", detail: "Current plan evidence is unavailable." };
         const age = clock.now() - Date.parse(read.generatedAt);
+        if (planSource?.state !== "stale" && age > INBOX_STALE_AFTER_MS && inboxRenewing(deps)) return { status: 503, ...INBOX_RENEWING };
         if (planSource?.state === "stale" || !Number.isFinite(age) || age < 0 || age > INBOX_STALE_AFTER_MS) {
           return { status: 503, error: "inbox_snapshot_stale", detail: "The maintained classification or its current plan source is missing, invalid or stale." };
         }
