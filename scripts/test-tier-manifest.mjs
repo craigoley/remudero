@@ -224,7 +224,10 @@ export function withCoverageHangBound(args, manifestPath, root = ".", log = cons
  *  this ceiling prints nothing, so the shard count below keeps every shard well inside it. */
 export const SLOW_TIER_JOB_CEILING_MS = 35 * 60_000;
 
-function slowTierDeadlineMs(env, log) {
+/** W1-T18318 — ci-shard's `timeout-minutes` in ci.yml, as milliseconds. */
+export const FAST_TIER_JOB_CEILING_MS = 35 * 60_000;
+
+function tierDeadlineMs(tier, env, log) {
   if (env.GITHUB_ACTIONS !== "true") return undefined;
   try {
     const { mtimeMs, birthtimeMs } = statSync(env.GITHUB_EVENT_PATH);
@@ -232,17 +235,21 @@ function slowTierDeadlineMs(env, log) {
     // Fall back to mtime where the filesystem supplies no birth time.
     const started = Math.min(mtimeMs, birthtimeMs || mtimeMs);
     const elapsed = Math.max(1, Date.now() - started);
-    return Math.floor(SLOW_TIER_JOB_CEILING_MS - 2 * elapsed);
+    if (tier === "slow") return Math.floor(SLOW_TIER_JOB_CEILING_MS - 2 * elapsed);
+    if (elapsed < FAST_TIER_JOB_CEILING_MS) return Math.floor(FAST_TIER_JOB_CEILING_MS - 2 * elapsed);
+    // A job older than its ceiling is already cancelled, so this start time is wrong (a stepped clock).
+    log("test-tier-manifest: fast-tier deadline unavailable (GITHUB_EVENT_PATH is older than the job ceiling)");
+    return undefined;
   } catch (error) {
-    log(`test-tier-manifest: slow-tier deadline unavailable (cannot stat GITHUB_EVENT_PATH: ${error.code})`);
+    log(`test-tier-manifest: ${tier}-tier deadline unavailable (cannot stat GITHUB_EVENT_PATH: ${error.code})`);
     return undefined;
   }
 }
 
-function reportSlowTierDeadline(files, deadlineMs, log) {
+function reportTierDeadline(tier, files, deadlineMs, log) {
   log(deadlineMs > 0
-    ? `test-tier-manifest: slow shard ended at its ${deadlineMs} ms deadline`
-    : "test-tier-manifest: slow shard could not start before its deadline");
+    ? `test-tier-manifest: ${tier} shard ended at its ${deadlineMs} ms deadline`
+    : `test-tier-manifest: ${tier} shard could not start before its deadline`);
   for (const file of files) log(`${UNREPORTED_FILE_PREFIX}${file}`);
   return 1;
 }
@@ -310,16 +317,18 @@ export const FAILING_TESTS_REPORTER_SOURCE = `export default async function* fai
 `;
 
 /** W1-T11206 — the `node --test` reporter flags that write {@link FAILING_TESTS_REPORTER_SOURCE}'s lines to `destination`. */
-export function failingTestsReporterArgs(destination, { append = false, progressPath } = {}) {
+export function failingTestsReporterArgs(destination, { append = false, progressPath, asCompleted = false } = {}) {
   // A scoped retry keeps these reporter flags. Append each attempt's events to one private file
   // instead of letting Node truncate pass one's evidence when pass two opens its destination.
   const progress = progressPath ? `import { recordTestFileSummaries } from ${JSON.stringify(new URL("./pure-test-pool.mjs", import.meta.url).href)};` : "";
   const events = progressPath ? `recordTestFileSummaries(source, ${JSON.stringify(progressPath)})` : "source";
+  // Node holds a file's `test:fail` back while an earlier file runs; `test:complete` comes at once.
+  const reporter = FAILING_TESTS_REPORTER_SOURCE.replace("export default ", "");
   const emit = append ? `appendFileSync(${JSON.stringify(destination)}, line)` : "yield line";
   const source = append || progressPath
     ? `${append ? 'import { appendFileSync } from "node:fs";' : ""}
 ${progress}
-${FAILING_TESTS_REPORTER_SOURCE.replace("export default ", "")}
+${asCompleted ? reporter.replace('event?.type !== "test:fail"', 'event?.type !== "test:complete" || event.data?.details?.passed !== false') : reporter}
 export default async function* collect(source) {
   for await (const line of failingTests(${events})) ${emit};
 }`
@@ -1215,7 +1224,9 @@ function coverageWeighing(argv, root, manifest, env) {
 
 // W1-T10171: `log` receives the pool ladder's lines (default stderr); a test running the fast tier over
 // fixtures passes one, or its fixture POOL DEFECT verdict lands in the real CI log as a shard's failure.
-export function main(argv, { spawn = spawnSync, env = process.env, log = (line) => console.error(line) } = {}) {
+// W1-T18318: `ownsJob` says this process is the shard. A test that calls main inside a CI job is not, and
+// that job's age must not end the test's fixture run.
+export function main(argv, { spawn = spawnSync, env = process.env, log = (line) => console.error(line), ownsJob = false } = {}) {
   const root = resolve(getFlagValue(argv, "--root") ?? ".");
   if (argv.includes("--write-resolved-ledger") || argv.includes("--verify-resolved-ledger")) {
     try {
@@ -1250,7 +1261,7 @@ export function main(argv, { spawn = spawnSync, env = process.env, log = (line) 
   // `quiet` is a leak-locating re-run whose output and durations nobody wants. A role other than
   // "rest" writes its durations beside the main file (shard-1.pool.json), because the reporter
   // rewrites its destination and two children would otherwise erase each other's evidence.
-  const spawnTestFiles = (files, { pool = false, quiet = false, role = "rest", bounded = false, deadlineMs, failures = false } = {}) => {
+  const spawnTestFiles = (files, { pool = false, quiet = false, role = "rest", bounded = false, deadlineMs, onCut, failures = false } = {}) => {
     // TAP on stdout always: test-with-retry parses this output, and Node 24 no longer defaults a
     // piped run to TAP. Reporters pair with destinations in order, so the duration reporter follows.
     const testArgs = ["--test", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--test-reporter=tap", "--test-reporter-destination=stdout"];
@@ -1288,16 +1299,16 @@ export default async function* perAttempt(source) {
     // plan-reading candidates are judged the same way as the pool ladder.
     const prefix = role === "rest" ? "test-tier-manifest" : "pure-test-pool";
     // W1-T9426: a leak-locate probe carries a deadline measured from the full pool run.
-    if (!failures) return spawnJudgedRun(files, { spawn, cwd: root, args: testArgs, pool, quiet, role, prefix, log, deadlineMs });
+    if (!failures && !onCut) return spawnJudgedRun(files, { spawn, cwd: root, args: testArgs, pool, quiet, role, prefix, log, deadlineMs });
     // W1-T11206: the job-log API keeps only the last ~5,000 lines, so a slow-tier run's failures are
-    // named again as its final output.
+    // named again as its final output. W1-T18318: a fast-tier run names them only when its deadline cut it.
     const failuresDir = mkdtempSync(join(tmpdir(), "rmd-failing-tests-"));
     const failuresPath = join(failuresDir, "failures.ndjson");
     try {
       const retry = argv.includes("--retry");
       const progressPath = deadlineMs > 0 ? join(failuresDir, "summaries.ndjson") : undefined;
       if (progressPath) writeFileSync(progressPath, "");
-      const args = [...testArgs, ...failingTestsReporterArgs(failuresPath, { append: retry, progressPath })];
+      const args = [...testArgs, ...failingTestsReporterArgs(failuresPath, { append: retry || Boolean(onCut), progressPath, asCompleted: Boolean(onCut) })];
       // The retry wrapper owns judging each attempt. Keeping it inside this runner makes this
       // summary follow all its output. One deadline around the wrapper covers both attempts.
       let status;
@@ -1315,8 +1326,11 @@ export default async function* perAttempt(source) {
         if (error.code !== "ENOENT") throw error;
         // No reporter output means no test:fail event reached it.
       }
-      for (const line of formatFailingTests(readFailingTests(text, root))) log(line);
-      if (status === RUN_PAST_DEADLINE) return reportSlowTierDeadline(unfinishedTestFiles(files, progressPath, root), deadlineMs, log);
+      if (failures || status === RUN_PAST_DEADLINE) for (const line of formatFailingTests(readFailingTests(text, root))) log(line);
+      if (status !== RUN_PAST_DEADLINE) return status;
+      const unfinished = unfinishedTestFiles(files, progressPath, root);
+      if (!onCut) return reportTierDeadline("slow", unfinished, deadlineMs, log);
+      onCut(unfinished);
       return status;
     } finally {
       rmSync(failuresDir, { recursive: true, force: true });
@@ -1621,13 +1635,14 @@ export default async function* perAttempt(source) {
       if (runTier === "slow") for (const line of formatFailingTests([])) log(line);
       return 0;
     }
-    // W1-T6085: only the fast tier shares processes; a slow file keeps its own child.
-    if (runTier === "fast" && env.RMD_TEST_POOL !== "0") {
-      return runShardWithPool(files, { fast, root, env, log, run: (subset, opts) => spawnTestFiles(subset, { ...opts, bounded: true }) }).status;
-    }
-    const deadlineMs = runTier === "slow" ? slowTierDeadlineMs(env, log) : undefined;
-    if (deadlineMs <= 0) return reportSlowTierDeadline(files, deadlineMs, log);
-    return spawnTestFiles(files, { bounded: runTier, failures: runTier === "slow", deadlineMs });
+    const deadlineMs = runTier === "slow" || ownsJob ? tierDeadlineMs(runTier, env, log) : undefined;
+    if (deadlineMs <= 0) return reportTierDeadline(runTier, files, deadlineMs, log);
+    if (runTier === "slow") return spawnTestFiles(files, { bounded: runTier, failures: true, deadlineMs });
+    // W1-T6085: only the fast tier shares processes; a slow file keeps its own child. RMD_TEST_POOL=0 pools none.
+    const { status, unreported } = runShardWithPool(files, {
+      fast: env.RMD_TEST_POOL === "0" ? [] : fast, root, env, log, deadlineMs, run: (subset, opts) => spawnTestFiles(subset, { ...opts, bounded: true }),
+    });
+    return unreported ? reportTierDeadline(runTier, unreported, deadlineMs, log) : status;
   }
 
   const { fast, slow } = tierFiles(testFiles, manifest);
@@ -1642,5 +1657,5 @@ export default async function* perAttempt(source) {
 
 const isMain = Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  process.exitCode = main(process.argv.slice(2));
+  process.exitCode = main(process.argv.slice(2), { ownsJob: true });
 }
