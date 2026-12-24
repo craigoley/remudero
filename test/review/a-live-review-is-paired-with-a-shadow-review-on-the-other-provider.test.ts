@@ -396,7 +396,7 @@ test("W1-T15448 a shadow review starts on measured headroom and a skip names the
     assert.equal(logged.length, 1);
     assert.equal(logged[0]!.outcome, "skipped");
     assert.equal(logged[0]!.short_resource, "headroom");
-    assert.match(String(logged[0]!.reason), /below-reserve \(1% remaining, reserve 5%\)/);
+    assert.match(String(logged[0]!.reason), /below-reserve \(1% remaining, reserve 10%\)/);
   });
   await t.test("a throwing capacity read is skipped as capacity-unread", async () => {
     const rows = [postedRow({ provider: "claude", model: "claude-sonnet-5-5", state: "success", met: [true, true], head: "c".repeat(40), ts: "2026-11-30T10:00:00.000Z" }),

@@ -699,6 +699,16 @@ export function providerEligibility(capacity: ProviderCapacity, reservePercent: 
   return { eligible: false, reason: "below-reserve", headroomPercent };
 }
 
+/** The reserve at which a model comparison (a sealed build pair, a second review) stops: 5 points before ordinary work does (W1-T18697). */
+export const comparisonReservePercent = (reservePercent: number): number => reservePercent + 5;
+
+/** Whether a subscription has room for a comparison. Its curve is one rung whatever the reset: the reserve that ordinary work may spend in a
+ *  window's last day is never a comparison's. A caller also refuses a verdict that names a lane, which is credits and not headroom. */
+export function comparisonEligibility(capacity: ProviderCapacity, reservePercent: number): ProviderEligibility {
+  const reserve = comparisonReservePercent(reservePercent);
+  return providerEligibility(capacity, reserve, { nowMs: 0, policy: [{ maxHoursToReset: Infinity, limitPct: 100 - reserve }] });
+}
+
 /** W1-T4617: record selection probability for outcome weighting. One uniform draw uses FNV-1a
  * with mulberry32, keyed by `(task id, attempt, decision point)`.
  * Unlike the old arrival-correlated golden-ratio counter, it is clock/weight independent and

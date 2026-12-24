@@ -79,7 +79,7 @@ test("a pair waits for headroom and for memory beyond the next live start, and n
   const nearReset = (usedPercent: number): ProviderCapacity => ({ ...READY, windows: [{ name: "weekly", usedPercent, resetsAt: new Date(START + 2 * HOUR).toISOString() }] });
   assert.equal(providerEligibility(nearReset(99), 5, workerHeadroomTiming(START + HOUR)).eligible, true, "setup: live work may spend it");
   assert.deepEqual(await refused({ capacity: async () => nearReset(99) }), ["refused", 0]);
-  assert.deepEqual(await refused({ capacity: async () => nearReset(94) }), ["paired", 2]);
+  assert.deepEqual(await refused({ capacity: async () => nearReset(89) }), ["paired", 2]);
   assert.deepEqual(await refused({ availableMib: () => 1999 }), ["refused", 0]);
   const container = (headroomMib: number) => ({ headroomMib, ceilingMib: 8000, workingSetMib: 8000 - headroomMib });
   assert.deepEqual([availableMemoryMib(9000, container(1999)), availableMemoryMib(1500, container(7000)), availableMemoryMib(9000, { unbounded: true }),
