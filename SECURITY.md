@@ -7,7 +7,8 @@ privately through [GitHub Security Advisories](https://github.com/craigoley/remu
 ("Report a vulnerability" on this repo's Security tab) — private vulnerability
 reporting is enabled on this repository.
 
-Describe the issue, the steps to reproduce it and its potential impact.
+The form needs only a free GitHub account. Describe the issue, the steps to
+reproduce it and its potential impact.
 
 You should expect an acknowledgment within a few days. This project is
 pre-alpha and maintained part-time — there is no formal SLA, but security
