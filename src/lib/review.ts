@@ -6547,7 +6547,7 @@ export async function observePromisedFollowUps(args: {
     });
   };
   try {
-    if (args.task.sourcePath !== undefined && taskPath === undefined) throw new Error("promise task source path is unavailable");
+    if (args.task.sourcePath !== undefined && taskPath === undefined) throw new Error(`promise task source path is unavailable: ${args.task.sourcePath}`);
     const [headSha, baseSha] = (await runGit(["rev-parse", "HEAD", "origin/main"])).trim().split("\n");
     if (headSha !== args.headSha || !/^[a-f0-9]{40}$/.test(baseSha ?? "")) throw new Error("promise source is not the exact head/pinned origin/main");
     const present = paths.length ? (await runGit(["ls-tree", "--name-only", headSha, "--", ...paths])).trim().split("\n").filter(Boolean) : [];
@@ -10975,6 +10975,8 @@ export interface PlanCriteriaAtHeadResult {
   taskRisk?: TaskRisk;
   taskBudgetUsd?: number;
   taskNarrative?: ReviewTaskNarrativeInput;
+  /** W1-T18220: the record's `replaces_pinned` entries; a repair round takes them only from main's record. */
+  taskReplacesPinned?: Task["replaces_pinned"];
   source?: string;
   divergence?: PlanCriteriaAtHeadDivergence;
 }
@@ -11059,6 +11061,7 @@ function planCriteriaAtHeadResult(
     ...(t?.repo === undefined ? {} : { taskRepo: t.repo }),
     taskRisk: t?.risk,
     taskBudgetUsd: t?.budget_usd,
+    ...(t?.replaces_pinned === undefined ? {} : { taskReplacesPinned: t.replaces_pinned }),
     ...(t && (t.design !== undefined || t.amendment !== undefined || t.narrativeUnavailable) ? {
       taskNarrative: {
         ...(t.design === undefined ? {} : { design: t.design }),
