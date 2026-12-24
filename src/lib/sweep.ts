@@ -32998,14 +32998,35 @@ async function runSweepPinned(
       const repeatedHold = standDownHold !== undefined && decision.remedy === "fix-on-pr" && ledgerLines.some(row =>
         row.step === PARKED_PR_REMEDY_STEP && row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
         row.cause === cause && row.remedy === "fix-on-pr" && row.outcome === "taken");
+      // W1-T17433: the fix rung stands down at a head and task record whose round needs design, so a fix-on-pr repeats it.
+      const designRound = designQuestion === undefined ? undefined : terminalDesignHold;
+      const repeatsDesignRound = designRound !== undefined && decision.remedy === "fix-on-pr" &&
+        facts.unmetCriteria.length + facts.redChecks.length > 0;
       // W1-T13361: the remedy's row records this head's body and red checks, so a fix-on-pr that dispatches nothing is not
       // taken again while they stand; with no remedy left one needs-human issue is opened. A pass that may not escalate
       // (a light pass) records and compares too, and leaves the issue to a full pass.
       const observed = observeParkedPr(pr, facts.redChecks, disposition, deps, readOpenEscalations);
-      const parked = await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
+      const parked = repeatsDesignRound ? undefined : await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
         cause, text: reason, append: (row) => appendLine(deps.ledgerPath, row), observed, ...parkedPrLiveHead(deps, pr) });
-      parkedBlockerByPr.set(pr.prNumber, parked.blocker);
-      if (repeatedHold) {
+      if (parked !== undefined) parkedBlockerByPr.set(pr.prNumber, parked.blocker);
+      // A split that leaves fixable work hands it to the same stood-down rung, so it waits too.
+      if (parked === undefined || designRound !== undefined && parked.disposition === "blocked-fixable") {
+        const round = designRound!; // the remedy is left untaken only for a design round
+        // The row is `refused`, never `taken`: no round starts, and it is written once per head, cause and design round.
+        if (parked === undefined && !ledgerLines.some(row => row.step === PARKED_PR_REMEDY_STEP && row.pr_number === pr.prNumber &&
+            row.head_sha === pr.headSha && row.cause === cause && row.design_round_id === round.roundId)) {
+          appendLine(deps.ledgerPath, { ts: clockFromMillisFn(() => now).iso(), run_id: deps.runId, task_id: escalationTaskIdFor(pr),
+            step: PARKED_PR_REMEDY_STEP, pr_number: pr.prNumber, head_sha: pr.headSha, cause, remedy: decision.remedy,
+            outcome: "refused", design_round_id: round.roundId, reason: "no fix round is repeated after one that needs design" });
+        }
+        disposition = "wait";
+        reason = `fix needs design at this exact head (round ${round.roundId}), and neither the head nor the task record ` +
+          `has changed, so it waits and no fix round is repeated (W1-T17433): ${String(round.producer.reason)}` +
+          (parked === undefined ? "" : `; parked-pr remedy ${parked.remedy}: ${parked.reason}`);
+        ruleBlockerByIndex.set(prIndex, facts.unmetCriteria.length > 0 ? "review-failed" : "own-red");
+        heldEscalationAt = undefined;
+        standDownHold = undefined;
+      } else if (repeatedHold) {
         // The hold stays and no worker is dispatched, but the pull request is never parked on a person: the remedy row
         // names it, the disposition is a wait on the fix lane, and no needs-human issue is opened for the hold.
         disposition = "wait";

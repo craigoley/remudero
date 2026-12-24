@@ -32,7 +32,13 @@ export const CHILD_ENTRIES = Object.freeze([
   { name: "run-task", source: "src/run-task.ts" },
   { name: "check-proof-main", source: "src/check-proof-main.ts" },
   { name: "run-child", source: "src/run-child-main.ts" },
+  // W1-T9117 (ADR 0008, "Serve"): the serve supervisor's own main, which deploy/serve-container.sh starts from this bundle
+  // when it is current. Like a worker module, it is built where its source exists: a fixture tree holding only the
+  // other entries builds them, and `--check` judges it only there.
+  { name: "serve-supervisor-main", source: "src/lib/serve-supervisor-main.ts", whereSourceExists: true },
 ]);
+/** The declared child entries a tree builds and checks: every one, less a `whereSourceExists` entry whose source it lacks. */
+export const childEntriesOf = (root) => CHILD_ENTRIES.filter((entry) => !entry.whereSourceExists || existsSync(resolve(root, entry.source)));
 /**
  * W1-T8777: the modules that start a worker thread from their own URL, each built as its own bundle so a bundled
  * parent can start it with no tsx loader. ADR 0006 decision 4 names the first four; `grep -rln "new Worker(" src`
@@ -289,7 +295,7 @@ function writeAtomic(path, text) {
  * is computed against it; `outDir` is only where the bytes land. The shared store builds into a private
  * directory laid out as `<root>/dist/child-entries`, so a copy materialized there resolves inside its tree.
  */
-export async function buildChildEntries({ root = SELF_ROOT, entries = CHILD_ENTRIES, workers = WORKER_ENTRIES, outDir = OUT_DIR, layoutDir = outDir } = {}) {
+export async function buildChildEntries({ root = SELF_ROOT, entries = childEntriesOf(root), workers = WORKER_ENTRIES, outDir = OUT_DIR, layoutDir = outDir } = {}) {
   root = resolve(root);
   const esbuild = loadEsbuild(root);
   const bundleDir = resolve(root, outDir);
@@ -478,10 +484,26 @@ export function workerBundle(root, module, { outDir = OUT_DIR, treeHash, verifyS
  * from an existing current bundle: they never build one and never read or write a daemon boot attempt.
  */
 const HOST_WATCHDOG_VERBS = Object.freeze(["host-alert", "live-edits", "progress-watchdog", "deploy-run"]);
-/** The `rmd` verbs bin/rmd starts from the run-task bundle when it is current. */
-export const BUNDLED_MAIN_VERBS = Object.freeze(["daemon", "review", ...HOST_WATCHDOG_VERBS]);
-/** The verbs that use only an existing bundle (the review rule). */
-const EXISTING_BUNDLE_VERBS = new Set(["review", ...HOST_WATCHDOG_VERBS]);
+/**
+ * W1-T9117 (ADR 0008, "Serve"): the two serve mains. They are not `rmd` verbs: `serve-generation` is what the serve
+ * supervisor asks of a slot before it forks a generation there (src/lib/serve-supervisor.ts `generationCommand`), and
+ * `serve-supervisor` is what deploy/serve-container.sh asks of the image before it starts the supervisor. `rmd serve`
+ * itself stays on tsx. Both use only an existing bundle, since a slot's build is made and verified when the slot is
+ * prepared (src/lib/serve-slots.ts) and the image's at image build, but both keep a boot attempt: a bundled start that
+ * never reaches ready (a generation) or its start (the supervisor) sends the next start of that source to tsx.
+ */
+export const SERVE_GENERATION_VERB = "serve-generation";
+export const SERVE_SUPERVISOR_VERB = "serve-supervisor";
+/** The child entry each bundled main starts from; a verb not named here starts from the run-task bundle. */
+const MAIN_ENTRY_OF = Object.freeze({ [SERVE_SUPERVISOR_VERB]: "serve-supervisor-main" });
+/** What settles each verb's boot attempt, for the demotion reason; the daemon's is its first tick. */
+const SETTLED_AT = Object.freeze({ [SERVE_GENERATION_VERB]: "ready", [SERVE_SUPERVISOR_VERB]: "its start" });
+/** The `rmd` verbs bin/rmd starts from the run-task bundle when it is current, and the two serve mains. */
+export const BUNDLED_MAIN_VERBS = Object.freeze(["daemon", "review", ...HOST_WATCHDOG_VERBS, SERVE_GENERATION_VERB, SERVE_SUPERVISOR_VERB]);
+/** The verbs that use only an existing bundle and never build one. */
+const EXISTING_BUNDLE_VERBS = new Set(["review", ...HOST_WATCHDOG_VERBS, SERVE_GENERATION_VERB, SERVE_SUPERVISOR_VERB]);
+/** The verbs that never read or write a boot attempt (the review rule). */
+const UNATTEMPTED_VERBS = new Set(["review", ...HOST_WATCHDOG_VERBS]);
 /** Written beside the bundle before a bundled main starts; settled by that main's first tick (ADR 0006 extension). */
 export const MAIN_ATTEMPT_NAME = "main-attempt.json";
 /** Present beside the bundle: every bundled main starts on tsx instead (the per-tree off switch). */
@@ -628,7 +650,8 @@ export function settleMainAttempt(root, outDir = OUT_DIR, now = () => new Date()
  * then writes an attempt marker settled at its first tick ({@link settleMainAttempt}); an unsettled attempt demotes
  * its next boot. Reviews and the host watchdog verbs use only existing bundles and never read or write daemon boot
  * attempts. A watchdog verb that finds none there takes the host's own build ({@link buildHostEntries}), by the
- * same checks. Never throws.
+ * same checks. The two serve mains ({@link SERVE_GENERATION_VERB}, {@link SERVE_SUPERVISOR_VERB}) use only existing
+ * bundles and keep an attempt too, armed again at every bundled start. Never throws.
  */
 export async function mainEntry(root, verb, opts = {}) {
   const choice = await entryIn(root, verb, opts);
@@ -645,8 +668,9 @@ async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries
     if (existsSync(join(dir, MAIN_OFF_NAME))) return tsx("switched-off");
     if (source !== undefined && (!SHA256_HEX.test(source?.hash) ||
       source.signature !== payloadDigest(sourceSignature(root, loadEsbuild(root).version)))) return tsx("source-signature-changed");
+    const entryName = MAIN_ENTRY_OF[verb] ?? "run-task";
     let treeHash = source?.hash ?? sourceHash(root);
-    let verdict = childEntryIsCurrent(root, "run-task", { outDir, treeHash });
+    let verdict = childEntryIsCurrent(root, entryName, { outDir, treeHash });
     let built = false;
     // A current bundle without its map (a build from before recipe 5's maps) is rebuilt too: source maps stay on.
     if (!verdict.current || !existsSync(`${verdict.bundle}.map`)) {
@@ -658,7 +682,7 @@ async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries
       }
       built = true;
       treeHash = sourceHash(root);
-      verdict = childEntryIsCurrent(root, "run-task", { outDir, treeHash });
+      verdict = childEntryIsCurrent(root, entryName, { outDir, treeHash });
       if (!verdict.current) return tsx(`stale-after-build: ${verdict.reason}`);
     }
     for (const module of WORKER_ENTRIES) {
@@ -666,12 +690,15 @@ async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries
       if (!worker.current) return tsx(`worker-not-bundled: ${module}: ${worker.reason}`);
     }
     if (!existsSync(`${verdict.bundle}.map`)) return tsx("map-missing");
-    if (EXISTING_BUNDLE_VERBS.has(verb)) return { kind: "bundle", reason: verdict.reason, bundle: verdict.bundle };
+    if (UNATTEMPTED_VERBS.has(verb)) return { kind: "bundle", reason: verdict.reason, bundle: verdict.bundle };
     const attempt = readMainAttempt(root, outDir);
     if (attempt && attempt.sourceHash === treeHash && attempt.settled !== true) {
-      return tsx(`demoted: a bundled ${attempt.verb ?? verb} boot of this source never reached its first tick`);
+      const attempted = attempt.verb ?? verb;
+      return tsx(`demoted: a bundled ${attempted} boot of this source never reached ${SETTLED_AT[attempted] ?? "its first tick"}`);
     }
-    if (!attempt || attempt.sourceHash !== treeHash) {
+    // A serve start is judged each time: a source that reached ready once can still fail its next start in the same slot,
+    // so its settled attempt is armed again. The daemon's stays settled for its source.
+    if (!attempt || attempt.sourceHash !== treeHash || SETTLED_AT[verb] !== undefined) {
       writeAtomic(join(dir, MAIN_ATTEMPT_NAME), `${JSON.stringify({ sourceHash: treeHash, verb, settled: false, at: now() })}\n`);
     }
     return { kind: "bundle", reason: built ? "built-at-boot" : verdict.reason, bundle: verdict.bundle };
@@ -720,7 +747,7 @@ async function main(argv) {
     return 0;
   }
   if (argv.includes("--check")) {
-    const results = CHILD_ENTRIES.map((e) => ({ name: e.name, ...childEntryIsCurrent(root, e.name) }));
+    const results = childEntriesOf(root).map((e) => ({ name: e.name, ...childEntryIsCurrent(root, e.name) }));
     for (const r of results) process.stdout.write(`${r.name}: ${r.current ? "current" : `STALE (${r.reason})`}\n`);
     return results.every((r) => r.current) ? 0 : 1;
   }

@@ -421,7 +421,7 @@ import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSourc
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
-import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
+import { SCOUT_WINDOW_MS, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
@@ -3095,7 +3095,7 @@ import { buildYieldsToRepair } from "./lib/repair-memory-demand.js";
 // row rather than inventing a second, duplicate "N times median" knob just because the unit is
 // turns instead of dollars (this task's own declared `files:` list does not include `plan/policy.yaml`, so no new policy row is added here).
 import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "./lib/cost-anomaly.js";
-import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError, type HostWorktreeGitOptions } from "./lib/worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync, scannedPushArgs, secretScanArgs, WorktreePointerRefusedError, type HostWorktreeGitOptions } from "./lib/worktree-git.js";
 import { observeComputedPlacement } from "./lib/test-path-resolver.js";
 import {
   defaultGitCapture,
@@ -13942,6 +13942,12 @@ export function foldPrState(
   return next;
 }
 
+/** W1-T18507: whether one pull request row speaks for the branch as it is now. A closed or merged pull request covers only
+ *  the commit it ended on, so a branch pushed again under that name holds work the pull request never had. */
+function pullCoversTip(state: string | undefined, headSha: string | undefined, tip: string | undefined): boolean {
+  return state === "open" || headSha === undefined || headSha === tip;
+}
+
 /**
  * PER-HEAD PR STATE, for exactly the branches a bulk paginated walk answered `"none"` for (W1-T2246 design (i)). The bulk walk (`reapBranchesCommand`
  * below) reads `pulls?state=all` in date-descending pages capped at 8 (800 rows) — cheap for the corpus as a whole, but an old PR outside that window reads
@@ -13955,6 +13961,7 @@ function* perHeadPrStateSteps(
   owner: string,
   repo: string,
   branch: string,
+  tip: string | undefined,
 ): Steps<BranchFacts["prState"]> {
   // `/` is legal, unescaped, in a query-string VALUE (RFC 3986) and GitHub's own `head` examples
   // use it bare against branches like `diag/resume-spawn-enoent` — encode everything else that
@@ -13966,7 +13973,7 @@ function* perHeadPrStateSteps(
       "api",
       `repos/${owner}/${repo}/pulls?head=${head}&state=all&per_page=100`,
       "--jq",
-      '.[]|"\\(.state)\\t\\(.merged_at!=null)"',
+      '.[]|"\\(.state)\\t\\(.merged_at!=null)\\t\\(.head.sha)"',
     ]));
   } catch {
     return "unknown"; // the per-head read itself failed — not the same as "confirmed no PR"
@@ -13975,10 +13982,11 @@ function* perHeadPrStateSteps(
   if (lines.length >= 100) return "unknown"; // a filtered single call still can't prove it's ALL of them
   let result: BranchFacts["prState"] | undefined;
   for (const l of lines) {
-    const [state, merged] = l.split("\t");
+    const [state, merged, headSha] = l.split("\t");
+    if (!pullCoversTip(state, headSha, tip)) continue;
     result = foldPrState(result, state, merged);
   }
-  return result ?? "none"; // zero rows against this exact head IS a proven "no PR" — the control
+  return result ?? "none"; // zero rows that cover this exact tip IS a proven "no PR" — the control
 }
 
 /**
@@ -14211,7 +14219,7 @@ function* reapBranchesSteps(
         "api",
         `repos/${owner}/${repo}/pulls?state=all&per_page=100&page=${page}`,
         "--jq",
-        '.[]|"\\(.head.ref)\\t\\(.state)\\t\\(.merged_at!=null)"',
+        '.[]|"\\(.head.ref)\\t\\(.state)\\t\\(.merged_at!=null)\\t\\(.head.sha)"',
       ]));
     } catch {
       prReadFailed = true;
@@ -14219,8 +14227,8 @@ function* reapBranchesSteps(
     }
     const lines = raw.split("\n").filter((l) => l.trim());
     for (const l of lines) {
-      const [ref, state, merged] = l.split("\t");
-      if (!ref) continue;
+      const [ref, state, merged, headSha] = l.split("\t");
+      if (!ref || !pullCoversTip(state, headSha, liveHeads.get(ref))) continue;
       prState.set(ref, foldPrState(prState.get(ref), state, merged));
     }
     if (lines.length < 100) break;
@@ -14254,7 +14262,7 @@ function* reapBranchesSteps(
     // head's own history directly rather than trusting how far the bulk walk got.
     const state: BranchFacts["prState"] = prReadFailed
       ? "open"
-      : (prState.get(name) ?? cachedMerged ?? cachedNone ?? (yield* perHeadPrStateSteps(exec, owner, repo, name)));
+      : (prState.get(name) ?? cachedMerged ?? cachedNone ?? (yield* perHeadPrStateSteps(exec, owner, repo, name, liveHeads.get(name))));
     const tipInMain = tipInMainFor(name, remoteTips, tipInMainMembership);
     const namedInSource = namedInSourceSet.has(name);
     const namedTaskId = namedTaskByBranch.get(name);
@@ -27673,7 +27681,12 @@ export async function gardenCheckoutAsync(opts: GardenCheckoutOpts): Promise<Gar
   const filesTo = opts.taskDestination?.outcome === "destination" ? opts.taskDestination : { owner: opts.owner, repo: opts.repo };
   const reservationBranch = opts.taskFilesOnly ? await taskFilesLandingBranchAsync({ owner: filesTo.owner, repo: filesTo.repo }) : branch;
   await worktreeAddAsync(opts.repoDir, root, branch, "origin/main", { log: opts.log });
-  const gitAt = (dir: string) => async (...args: string[]) => (await execFilePromise("git", ["-C", dir, ...args], { encoding: "utf8" })).stdout;
+  const gitAt = (dir: string) => async (...args: string[]) => {
+    const run = async (argv: string[]) => (await execFilePromise("git", ["-C", dir, ...argv], { encoding: "utf8" })).stdout;
+    const scan = secretScanArgs(args);
+    if (scan) await run(scan);
+    return run(args);
+  };
   const io: GardenLandIo = {
     git: gitAt(root),
     fetcher: opts.fetcher ?? ((args) => ghJsonAsync(args)),
@@ -32528,7 +32541,7 @@ export function publishAbandonedFixOwnerAhead(
   if (before !== observedRemoteSha) {
     throw new Error(`remote head changed before publish: expected ${observedRemoteSha}, observed ${before ?? "unreadable"}`);
   }
-  runGit(["push", "origin", `${localSha}:${ref}`]);
+  runGit(scannedPushArgs(["push", "origin", `${localSha}:${ref}`]));
   const after = remoteHeadShaFromLsRemote(
     runGit(["ls-remote", "--exit-code", "origin", ref]),
     ref,
@@ -38352,7 +38365,7 @@ export function productionMechanicalPort(opts: {
             if (scoutRows === undefined) {
               const read = reader(opts.stateDir, { sinceTs: new Date(nowMs - SCOUT_WINDOW_MS).toISOString(), step: scoutSteps, refuseIncomplete: true });
               if (!read.ok) throw new Error(`incomplete ledger union: ${read.unread.join(", ")}`);
-              scoutRows = read.rows;
+              scoutRows = withoutScoutWaits(read.rows);
             }
             const step = origin.slice("scout:".length);
             const filing = filingEvidenceOf(task, SCOUT_WINDOW_MS);
