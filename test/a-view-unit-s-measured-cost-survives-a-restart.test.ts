@@ -290,3 +290,38 @@ parentPort.on("message", (msg) => {
   await until(3);
   assert.deepEqual(boots(), [{ lane: "fast", restoreCosts: true }, { lane: "heavy", restoreCosts: true }, { lane: "heavy", restoreCosts: false }]);
 });
+
+test("W1-T18665 criterion 1: while the old container still holds the leases, a view known to be heavy is built on the heavy lane alone", (t) => {
+  const f = fixture(t), costs = { core: 80, site: 5 }, old = f.start(costs);
+  old.fast.tick();
+  const moved = old.fast.posts.find((m) => m.type === "view_lane" && m.instance === "core");
+  assert.ok(moved && moved.type === "view_lane" && moved.heavy);
+  old.heavy.ticker.lane(moved);
+  f.advance(500);
+  old.heavy.tick();
+  // The swap: the old generation keeps running, so the new one opens no store.
+  const next = f.start(costs);
+  next.fast.tick();
+  assert.deepEqual(next.fast.builds, ["site"], "the fast lane leaves the known heavy view alone");
+  const restored = next.fast.posts.find((m) => m.type === "view_lane" && m.instance === "core");
+  assert.ok(restored && restored.type === "view_lane" && restored.heavy && restored.restoredCost, "and says so to the other lane");
+  next.heavy.ticker.lane(restored);
+  next.heavy.tick();
+  assert.deepEqual(next.heavy.builds, ["core"], "it is built once, there");
+  old.stop();
+  f.advance(120_000);
+  next.fast.tick();
+  assert.equal(next.fast.builds.filter((name) => name === "core").length, 0, "taking the leases over moves nothing back");
+});
+
+test("W1-T18665 criterion 1: a cost store that cannot be read is named once, and the lane still builds", (t) => {
+  const f = fixture(t), old = f.start({ core: 5, site: 5 });
+  old.fast.tick();
+  f.db().exec("UPDATE meta SET v = '0' WHERE k = 'schema_version'");
+  const next = f.start({ core: 5, site: 5 });
+  next.fast.tick();
+  f.advance(500);
+  next.fast.tick();
+  assert.equal(next.fast.posts.filter((m) => m.type === "log" && m.step === "read_model.view_cost_read_failed").length, 1);
+  assert.ok(next.fast.builds.includes("core") && next.fast.builds.includes("site"));
+});

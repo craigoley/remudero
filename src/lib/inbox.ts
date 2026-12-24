@@ -16,7 +16,7 @@ import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "./task-linter.js";
-import { bestNearDuplicate, DEFAULT_DUPLICATE_CUTOFF, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
+import { bestNearDuplicate, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
 import { isGhRateLimitError } from "./status.js";
 
@@ -35,6 +35,7 @@ import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { buildPlanPrBody, buildPlanPrCommitMessage, CHANGED_FILES_HEADING, filingAcceptanceCriteria, type PlanPrBodyOpts } from "./plan-pr-emitter.js";
 import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { placeTest } from "./test-placement.js";
 import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
@@ -83,6 +84,14 @@ export interface ReframeRecord {
   supersedes?: number[];
 }
 
+/** W1-T18636: one draft `rmd approve` would not file, and why. Written only by the fleet lane, never by a person's press. */
+export interface FilingRefusal {
+  /** The fleet lane's fingerprint of the refused draft. */
+  draft: string;
+  reason: string;
+  fragmentYaml: string;
+}
+
 /** One ACTIVE (not-yet-ratified) proposal the inbox tiers. */
 export interface Proposal {
   /** Source-bound planning conversation. Opening or replying does not request drafting or filing. */
@@ -101,6 +110,8 @@ export interface Proposal {
   conflictsWith?: string[];
   /** Oldest-first reframe history, retained until resolution (P25 iii); empty/absent before any reframe. */
   reframeHistory?: ReframeRecord[];
+  /** W1-T18636: the fleet's own last filing of this proposal, refused because of its draft: new input for the next draft. */
+  filingRefusal?: FilingRefusal;
   /** W1-T2451: board referent for retirement with empty anchors; absent outside the board-review family. */
   originatingItemId?: string;
   /** W1-T2702: imported policy_proposals provenance and verified pin; only stageBundleProposals sets this. */
@@ -366,6 +377,24 @@ export interface DraftedCandidate {
   anchorFingerprint: string;
 }
 
+/** W1-T18636: a draft that would file nothing. It is an answer (nothing is left to file), never something to approve.
+ *  The parse decides, as it does in the lint; a fragment that names an id is never parsed here, so a pass stays cheap. */
+function draftFilesNoTask(draft: Pick<DraftedCandidate, "fragmentYaml">): boolean {
+  if (/\bid["']?\s*:/.test(draft.fragmentYaml)) return false;
+  const parsed = safeParseFragment(draft.fragmentYaml, "empty check");
+  return !("error" in parsed) && parsed.plan.tasks.length === 0;
+}
+
+/** W1-T18636: the same tasks, however the YAML is laid out: a comment, a quote or a moved key is not a new draft. */
+function sameFragment(a: string, b: string): boolean {
+  try {
+    return isDeepStrictEqual(parseYaml(a), parseYaml(b));
+  } catch (_err) {
+    // Deliberate: a fragment that does not parse is only ever the same as its own text; the lint reports the parse error.
+    return a.trim() === b.trim();
+  }
+}
+
 /** Order-independent draft invalidation key; string composition detects anchor-set changes without crypto. */
 export function anchorFingerprint(anchors: EvidenceAnchor[]): string {
   return anchors
@@ -453,7 +482,8 @@ export function draftExclusionForProposal(proposal: Proposal, ctx: DraftSelectio
 }
 
 function draftSelectionRank(proposal: Proposal, drafts: DraftCache): number {
-  return drafts[proposal.id] ? 0 : 1;
+  // W1-T18636: a draft the filing refused waits its turn with the findings never drafted; it takes no slot ahead of them.
+  return drafts[proposal.id] && !proposal.filingRefusal ? 0 : 1;
 }
 
 function rankDraftSelection(proposals: Proposal[], drafts: DraftCache): Proposal[] {
@@ -516,9 +546,11 @@ export function inboxDraftLaneForMount(mount: Mount, capabilities: CapabilityLad
     : { leadDeployment, effort: mount.effort };
 }
 
-/** W1-T13864: a draft's input: anchor fingerprint, reframe count and (W1-T17170) any CodeQL-Snapshot alert set. */
-export function draftInputKey(proposal: Pick<Proposal, "evidenceAnchors" | "reframeHistory"> & { summary?: unknown }): string {
-  const base = `${anchorFingerprint(proposal.evidenceAnchors)}::${(proposal.reframeHistory ?? []).length}`;
+/** W1-T13864: a draft's input: anchor fingerprint, reframe count, (W1-T17170) any CodeQL-Snapshot alert set and
+ *  (W1-T18636) the draft a filing refused. */
+export function draftInputKey(proposal: Pick<Proposal, "evidenceAnchors" | "reframeHistory" | "filingRefusal"> & { summary?: unknown }): string {
+  const refused = proposal.filingRefusal ? `::refused=${proposal.filingRefusal.draft}` : "";
+  const base = `${anchorFingerprint(proposal.evidenceAnchors)}::${(proposal.reframeHistory ?? []).length}${refused}`;
   const alerts = codeqlSnapshotAlerts(proposal.summary);
   return alerts === undefined ? base : `${base}::codeql=${createHash("sha256").update(alerts.join(",")).digest("hex").slice(0, 16)}`;
 }
@@ -690,16 +722,18 @@ export function draftsDueOnDaemon(
     const cached = drafts[p.id];
     const completion = cached?.completion;
     const cachedInput = completion?.snapshot?.proposal;
-    // Legacy drafts carry only anchors (never a CodeQL alert set, W1-T17170). A completion read from disk must identify a valid input.
-    const hasCurrentDraft = completion === undefined
-      ? Boolean(cached && !isDraftStale(cached, p.evidenceAnchors) && codeqlSnapshotAlerts(p.summary) === undefined)
+    // W1-T18636: a draft with no task in it that was cached as clean is no draft; its input is due once more.
+    const emptyCached = cached !== undefined && draftFilesNoTask(cached) && completion?.lintClean !== false;
+    // Legacy drafts carry only anchors (never a CodeQL alert set, W1-T17170, nor a refusal, W1-T18636). A completion read from disk must identify a valid input.
+    const hasCurrentDraft = emptyCached ? false : completion === undefined
+      ? Boolean(cached && !isDraftStale(cached, p.evidenceAnchors) && codeqlSnapshotAlerts(p.summary) === undefined && !p.filingRefusal)
       : completion?.lintClean === true && cachedInput?.id === p.id &&
         Array.isArray(cachedInput.evidenceAnchors) &&
         cachedInput.evidenceAnchors.every(anchor => typeof anchor?.pattern === "string" &&
           (anchor.path === undefined || typeof anchor.path === "string")) &&
         (cachedInput.reframeHistory === undefined || Array.isArray(cachedInput.reframeHistory)) &&
         draftInputKey(cachedInput) === inputKey;
-    if (clean.get(p.id)?.has(inputKey)) {
+    if (!emptyCached && clean.get(p.id)?.has(inputKey)) {
       if (!hasCurrentDraft) ctx?.onMissingCleanDraft?.(p.id, inputKey);
       return false;
     }
@@ -1282,6 +1316,9 @@ export interface ApprovePrCandidate { // W1-T9161: the PR, and the approve proce
   host?: string;
 }
 
+const DRAFT_UNCHANGED = "draft-refused-unchanged";
+const EMPTY_DRAFT = "[draft-empty] the draft holds no task, so there is nothing to file";
+
 /** Parse a fragment's tasks WITHOUT requiring every `depends_on` to resolve inside it — {@link unmetOutsideDeps}
  *  checks that separately. A schema problem is draft-unclean, not a crash. */
 function safeParseFragment(fragmentYaml: string, proposalId: string): { plan: Plan } | { error: string } {
@@ -1660,6 +1697,8 @@ export function classifyProposal(
   const fragment = verdict.parsed;
   if ("error" in fragment) {
     reasons.push({ predicate: "lint_clean", detail: `draft-unclean: fragment failed to parse — ${fragment.error}` });
+  } else if (fragment.plan.tasks.length === 0) {
+    reasons.push({ predicate: "lint_clean", detail: `draft-unclean: ${EMPTY_DRAFT}` });
   } else {
     const stampLine = composeStampLine(proposal.id, draft.stampLine, fragment.plan.tasks.map((t) => t.id), ctx.clock);
     draft = { ...draft, fragmentYaml: verdict.judged, stampLine };
@@ -1993,6 +2032,26 @@ export function inboxDraftExampleFragmentYaml(): string {
   ].join("\n");
 }
 
+/** W1-T18636: what the drafter is told about its refused draft. "It passes on main" has two causes, so it must say which. */
+function filingRefusalLines(refusal: FilingRefusal | undefined): string[] {
+  if (!refusal) return [];
+  return [
+    "=== YOUR LAST DRAFT WAS REFUSED WHEN IT WAS FILED ===",
+    `The refusal: ${refusal.reason}`,
+    "The refused draft:",
+    refusal.fragmentYaml.trim(),
+    "",
+    "Do not send that draft again; the harness refuses an unchanged one. Read the files the refusal names first.",
+    "If it says a proof already passes on main, find out which is true: the proof was too weak (the work is still open), or the work",
+    "is done. Weak proof: draft the open work with a proof that fails on main. If it names a task that is already filed, draft only",
+    "what that task does not cover, and say in the rationale what differs.",
+    "If nothing is left to file, print an empty list, [], as the fragment, and in STAMP: say what shows it (the file and symbol, or",
+    "the task id). Here an empty list is allowed, also in the JSON form, whatever the schema says about its length. It files nothing",
+    "and closes nothing. Never invent work to avoid it.",
+    "",
+  ];
+}
+
 export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan, runId: string,
   planIndex: PlanDependsOnIndex = dependsOnIndexFor(proposal, projectPlanRows(currentPlanText))): string {
   const parked = parkedProposalTask(proposal.id, currentPlanText);
@@ -2028,6 +2087,7 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     proposal.summary,
     "",
     ...feedbackBlock,
+    ...filingRefusalLines(proposal.filingRefusal),
     ...(parked ? ["=== EXISTING PARKED SHARD ===", stringifyYaml({ title: parked.title, files: parked.files, acceptance: parked.acceptance }),
       "First check whether releasing this shard as it stands satisfies the proposal and every reframe round.",
       `Whenever the reframe rounds do not ask for different work, print RELEASE: ${parked.id} instead of a FRAGMENT.`,
@@ -2942,6 +3002,7 @@ export function lintDraftedFragment(
   } catch (e) {
     return [{ check: "draft-parse", severity: "block", message: `fragment failed to parse — fix before re-emitting: ${String((e as Error)?.message ?? e)}` }];
   }
+  if (tasks.length === 0) return [{ check: "draft-empty", severity: "block", message: EMPTY_DRAFT }];
   const violations: DraftLintViolation[] = [];
   const opts = draftFilingLintOptions({ moduleExists: pathExists, readGrepProofFile, pathIsDirectory }, knownRepos);
   const directory = (path: string): boolean => path.endsWith("/") || pathIsDirectory(path);
@@ -3132,6 +3193,10 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
     const lintAndRepair = (draft: ParsedDraft, attempt: number): { parsed: ParsedDraft; violations: DraftLintViolation[] } => {
       if (draft.releaseTaskId) return { parsed: draft, violations: [] };
       const linted = lintDraftedFragmentWithRepair(draft.fragmentYaml, proposal.id, draft.stampLine, deps.repoFacts, deps.draftAutofix !== false);
+      if (proposal.filingRefusal && sameFragment(linted.fragmentYaml, proposal.filingRefusal.fragmentYaml)) {
+        linted.violations.push({ check: DRAFT_UNCHANGED, severity: "block",
+          message: `this is the draft that filing refused, unchanged: ${proposal.filingRefusal.reason}` });
+      }
       if (linted.repaired.length === 0) return { parsed: draft, violations: linted.violations };
       log("inbox.draft_autofixed", { proposal_id: proposal.id, attempt, repaired: linted.repaired, remaining: linted.violations.length });
       return { parsed: { ...draft, fragmentYaml: linted.fragmentYaml }, violations: linted.violations };
@@ -3277,7 +3342,8 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
         if (!parsed) break; // no markers — nothing to lint or usefully retry (handled below)
         parsed = composeDraftStamp(proposal.id, parsed, deps.clock);
         ({ parsed, violations } = lintAndRepair(parsed, attempt));
-        if (violations.length === 0) break; // lint-clean, or repaired clean — cache it
+        // Lint-clean, or repaired clean: cache it. W1-T18636: an empty list is an answer, so no redraft asks for invented work.
+        if (violations.length === 0 || draftFilesNoTask(parsed)) break;
         if (attempt < MAX_DRAFT_LINT_ATTEMPTS) {
           log("inbox.draft_relint", { proposal_id: proposal.id, attempt, checks: violations.map((v) => v.check), violations: violations.map((v) => v.message) });
           const from = draftWorkerModel(worker);
@@ -3289,7 +3355,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
           prompt = `${promptIndex.text}${promptTail}`;
         }
       }
-      if (deps.escalate && (unreadableCash || (lastWorker && !lastWorker.usageRefusal && (!parsed || violations.length > 0)))) {
+      if (deps.escalate && (unreadableCash || (lastWorker && !lastWorker.usageRefusal && (!parsed || (violations.length > 0 && !draftFilesNoTask(parsed)))))) {
         const reason = unreadableCash ? "allowance-unreadable" : parsed ? "dirty-lint" : "fragment-contract";
         // With no failed fragment there is nothing cited: the escalation keeps the prompt as it stands.
         const tailFragment = relintPromptFragment(promptTail);
@@ -3368,6 +3434,14 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
             ? { refused: { matched: refusal.matched, ...(refusal.resetsAtMs === undefined ? {} : { resetsAtMs: refusal.resetsAtMs }) } }
             : {}),
         };
+      }
+      // W1-T18636: the readiness check can't tell this draft from a good one, so it is never cached: the try is spent and
+      // the refused draft stays as it was, with its own wait.
+      const unchanged = violations.find((v) => v.check === DRAFT_UNCHANGED);
+      if (unchanged) {
+        log("inbox.draft_error", { proposal_id: proposal.id, ...draftModelFields(lastWorker), error: unchanged.message });
+        settleDraftAccount(accounts, proposal.id, violations.map((v) => v.check));
+        return { proposalId: proposal.id, ok: false, error: unchanged.message };
       }
       const candidate: DraftedCandidate = {
         ...(snapshot ? { completion: { snapshot, lintClean: violations.length === 0, violations: violations.map(v => v.message), modelFields: draftModelFields(lastWorker) } } : {}),
@@ -4598,6 +4672,13 @@ export function pruneRatifiedProposals(
 // ── W1-T2455: THE DUPLICATE CHECK AT THE RATIFICATION SEAM ──────────────────────────────────
 //
 // `duplicateTitleViolations` (task-linter.ts) has been wired since W1-T1076, but TWO things keep it off this path:
+// its severity is `warn` while `lintPlanCommand` only fails a task inside `if (blocking.length)`; and it is scoped to
+// the `--base` pass and returns `{}` for the whole-plan one. So `rmd approve` can file a task for a defect that
+// already shipped. W1-T2486 corrected a false third reason this comment used to give — `lint-plan` IS required, but a
+// `warn` never enters the `blocking` array. IT KEYS ON THE DRAFTED SHARD SLUG, NEVER ON THE PROPOSAL, because eleven
+// board-review summaries read near-identically yet are legitimately distinct. HONEST RECALL: a LEXICAL check misses
+// drafts in other words, and no cutoff is invented to reach them.
+// Why: the measured 2026-08-29 scores and the named residue — docs/forensics/inbox.md.
 
 /** The slug stem of each shard a drafted fragment would be filed as — the SAME stems {@link ratificationShardFiles}
  *  emits, so the check scores what would land on disk. PLACEHOLDER-TOLERANT BY NECESSITY: at approve time the
@@ -4628,6 +4709,12 @@ export interface DraftedDuplicate {
   score: number;
 }
 
+/** The similarity at which an APPROVAL is refused as a duplicate. It refuses, where the plan lint and the learnings check
+ *  only warn at `DEFAULT_DUPLICATE_CUTOFF` (0.2), so it needs stronger evidence. MEASURED 2026-12-24 over the slugs of
+ *  9,076 filed tasks: 28% match another at 0.2 and 11% at 0.4; of 120 recorded duplicate pairs 30 reach 0.2 and 26 reach
+ *  0.4. Of 43 refused approvals 40 score below 0.4, and none of the 15 read by hand was a duplicate. */
+export const APPROVAL_DUPLICATE_CUTOFF = 0.4;
+
 /** The FIRST drafted shard at or above the cutoff, or `undefined`. Pure. AN EMPTY `corpus` YIELDS `undefined`, never
  *  a refusal — a corpus-build failure must not block a ratification. */
 export function draftedDuplicate(
@@ -4636,7 +4723,7 @@ export function draftedDuplicate(
   opts: { cutoff?: number; k?: number } = {},
 ): DraftedDuplicate | undefined {
   if (corpus.length === 0) return undefined;
-  const cutoff = opts.cutoff ?? DEFAULT_DUPLICATE_CUTOFF;
+  const cutoff = opts.cutoff ?? APPROVAL_DUPLICATE_CUTOFF;
   const k = opts.k ?? DUPLICATE_SLUG_SHINGLE_K;
   for (const candidate of draftedShardSlugs(fragmentYaml)) {
     const match = bestNearDuplicate(candidate, corpus, { k });
@@ -4647,16 +4734,16 @@ export function draftedDuplicate(
   return undefined;
 }
 
-/** The refusal text a {@link DraftedDuplicate} produces — the score, the cutoff, the filed id, and the TWO additive
- *  answers: cite the prior task, or say why this differs. Never "file less work". */
-export function draftedDuplicateRefusal(proposalId: string, dup: DraftedDuplicate, cutoff = DEFAULT_DUPLICATE_CUTOFF): string {
+/** The refusal text a {@link DraftedDuplicate} produces — the score, the cutoff, the filed id, what the check
+ *  compares, and the two answers that change its result. Never "file less work". */
+export function draftedDuplicateRefusal(proposalId: string, dup: DraftedDuplicate, cutoff = APPROVAL_DUPLICATE_CUTOFF): string {
   return (
     `${proposalId} would file ${dup.draftedPath}, which scores ${dup.score.toFixed(2)} ` +
     `(>= cutoff ${cutoff}) against ${dup.duplicateOf} — a task record already on origin/main. ` +
-    `Ratifying it would mint a second task for work that is already filed. TWO ANSWERS BOTH ` +
-    `CLEAR THIS, and both are additive: REFRAME the proposal so its draft cites ${dup.duplicateOf} ` +
-    `and names what it does NOT already cover, or RETIRE the proposal if ${dup.duplicateOf} ` +
-    `covers it. Never answer this by deleting a proof or narrowing files:.`
+    `Ratifying it would mint a second task for work that is already filed. This check ` +
+    `compares only the words of the two file names, which come from the titles, and reads nothing else in ` +
+    `the draft. If ${dup.duplicateOf} covers the work, RETIRE the proposal. If it does not, REDRAFT it with a ` +
+    `title that says what ${dup.duplicateOf} does not cover. Never answer this by deleting a proof or narrowing files:.`
   );
 }
 
@@ -4966,6 +5053,7 @@ export interface RatificationShardFile {
 /**
  * One `plan/tasks.d/` shard per task; the former monolith append first met `monolith-filing` at ratification.
  * Split at column-zero `- `, NEVER reserialize authored YAML. An unreadable `- id:` refuses the fragment:
+ * guessing a filename would prevent lint-plan from matching the task.
  */
 export function ratificationShardFiles(
   fragmentYaml: string,
@@ -4995,6 +5083,17 @@ export function ratificationShardFiles(
     files.push({ relPath: `plan/tasks.d/${id}${stem ? `-${stem}` : ""}.yaml`, contents: `${block.replace(/\s*$/, "")}\n` });
   }
   return { ok: true, files };
+}
+
+/** W1-T18636: why one approve outcome refused the DRAFT, or undefined when the cause lies elsewhere (an id reservation, a time
+ *  limit, an unmerged dependency). `again` is whether this draft was refused before: a plan-PR preflight can be red because of
+ *  main, so its first refusal of a draft proves nothing about the draft. */
+export function draftRefusalReason(row: Record<string, unknown>, again: boolean): string | undefined {
+  const reason = String(row.error ?? row.reason ?? "");
+  const drafts = row.step === "ratify.approve_refused"
+    ? typeof row.duplicate_of === "string" || (row.state === "not_ready" && reason.includes("draft-unclean:"))
+    : row.step === "approve.error" && (/refusing to file /.test(reason) || (again && /plan-PR preflight refused /.test(reason)));
+  return drafts ? reason.slice(0, 4000) : undefined;
 }
 
 /** Injectable filesystem for {@link writeRatificationShards}, testable without a worktree. */

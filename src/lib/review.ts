@@ -1338,6 +1338,9 @@ export interface WhitelistedProof {
   runner?: "vitest";
   /** (W1-T10675) How the last owned Vitest cache for this proof was released; absent when none was made. */
   proofCacheRelease?: ProofCacheRelease;
+  /** W1-T18663: every test folder a bare title is searched in, set only when the target registers more than one; the
+   *  argv then ends with exactly these. Read through {@link proofTestRoots}. */
+  testRoots?: readonly string[];
   /** Test files named by the PR diff; used to focus a bare title when its source is known. */
   diffTestFiles?: readonly string[];
   /** Bounded diagnostic from a runner whose test files failed to load. */
@@ -2087,16 +2090,21 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile
       nameFiltered: true,
     };
   }
-  // Non-default target bare title (W1-T3525): only with exactly one Vitest root; otherwise decline to guess.
-  const soleRoot = roots.length === 1 ? roots[0] : undefined;
-  if (!soleRoot || soleRoot.runner !== "vitest") return null;
+  // Non-default target bare title (W1-T3525). One run can search several folders (W1-T18663), but only under one runner
+  // and one config; otherwise decline to guess.
+  const [first] = roots;
+  if (!first || roots.some((r) => r.runner !== "vitest" || r.configPath !== first.configPath)) return null;
+  const testRoots = roots.map((r) => r.root);
   // `--reporter=tap` is load-bearing: {@link vitestNameFilteredOutcome} needs TAP to spot `# SKIP` all-skipped
   // zero exits.
   const args = [pinnedVitestCli(process.cwd()), "run", "--reporter=tap"];
-  if (soleRoot.configPath) args.push("--config", soleRoot.configPath);
-  // `-t` is Vitest's name filter; the root is a positional scope; no forced config.
-  args.push("-t", trimmed, soleRoot.root);
-  return { kind: "test", command: "node", args, label: trimmed, runner: "vitest", nameFiltered: true };
+  if (first.configPath) args.push("--config", first.configPath);
+  // `-t` is Vitest's name filter; each root is a positional scope; no forced config.
+  args.push("-t", trimmed, ...testRoots);
+  return {
+    kind: "test", command: "node", args, label: trimmed, runner: "vitest", nameFiltered: true,
+    ...(testRoots.length > 1 ? { testRoots } : {}),
+  };
 }
 
 /**
@@ -3840,23 +3848,48 @@ export async function refreshProofToolchainAsync(
   }
 }
 
+/** The part of a name-filtered Vitest proof that says which test folders its argv ends with. */
+type TitleProofScope = { readonly args: readonly string[]; readonly testRoots?: readonly string[] };
+
+function proofTestRoots(w: TitleProofScope): readonly string[] {
+  return w.testRoots ?? w.args.slice(-1).filter(Boolean);
+}
+
+/** The proof's argv with its test folders replaced by `files`. */
+export function argsScopedToFiles(w: TitleProofScope, files: readonly string[]): string[] {
+  return [...w.args.slice(0, -(w.testRoots?.length ?? 1)), ...files];
+}
+
+/**
+ * Every file below the proof's test folders, as repo-relative paths. With several folders (W1-T18663) one may be absent,
+ * as a folder the change adds is at the base; when none can be read, or for any other fault, this throws.
+ */
+export function filesUnderProofRoots(w: TitleProofScope, cwd: string): string[] {
+  const roots = proofTestRoots(w);
+  const files: string[] = [];
+  let absent = 0;
+  for (const root of roots) {
+    try {
+      const entries = readdirSync(join(cwd, root), { recursive: true }) as string[];
+      files.push(...entries.map((entry) => `${root.replace(/\/$/, "")}/${entry}`));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || ++absent === roots.length) {
+        throw new Error(`cannot inspect Vitest test root ${root}: ${String(error)}`);
+      }
+    }
+  }
+  return files;
+}
+
 /**
  * Choose files by observed title, then by titles that could render to it (W1-T18474); a single diff-named test
- * file wins. No candidate means "no-match" at once (never the whole suite).
+ * file wins, but only in a product with one folder: a title held in several folders runs in each (W1-T18663).
+ * No candidate means "no-match" at once (never the whole suite).
  */
 function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
-  const root = w.args.at(-1);
-  if (!root) return [];
-  let entries: string[];
-  try {
-    entries = readdirSync(join(cwd, root), { recursive: true }) as string[];
-  } catch (error) {
-    throw new Error(`cannot inspect Vitest test root ${root}: ${String(error)}`);
-  }
-  const files = entries
-    .filter((entry) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(entry) && !/(?:^|\/)e2e\//.test(entry))
-    .map((entry) => `${root.replace(/\/$/, "")}/${entry}`);
-  const inDiff = (file: string) => w.diffTestFiles?.includes(file) === true;
+  const files = filesUnderProofRoots(w, cwd)
+    .filter((file) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && !/(?:^|\/)e2e\//.test(file));
+  const inDiff = (file: string) => w.testRoots === undefined && w.diffTestFiles?.includes(file) === true;
   const titleHits = files.filter((file) => {
     try { return readFileSync(join(cwd, file), "utf8").includes(w.label); }
     catch (error) {
@@ -4442,7 +4475,7 @@ export function execWhitelistedProof(
   if (deps.preparedArgs === undefined && vitestNameFiltered) {
     const scope = vitestNameFilterScope(whitelisted, cwd);
     if (scope.length === 0) return "no-match";
-    args = [...args.slice(0, -1), ...scope];
+    args = argsScopedToFiles(whitelisted, scope);
   }
   const titleHeld = deps.titleHeld ?? (vitestNameFiltered || (preflightFiles?.length ?? 0) > 0);
   // AFTER the fast path on purpose: priming a checkout's node_modules is only worth 120s of `npm ci` if we are
@@ -4487,8 +4520,8 @@ export function execWhitelistedProof(
     return "fail";
   };
   const checkPerTestTimeout = (stdout: string): void => {
-    if (whitelisted.kind !== "test" || whitelisted.runner === "vitest") return;
-    const timeout = nodeTestTimedOutOnly(stdout);
+    if (whitelisted.kind !== "test") return;
+    const timeout = whitelisted.runner === "vitest" ? vitestTestTimedOutOnly(stdout) : nodeTestTimedOutOnly(stdout);
     if (timeout !== undefined) throw new ProofPerTestTimeoutError(timeout);
   };
   try {
@@ -4722,7 +4755,7 @@ export async function execWhitelistedProofAsync(
   if (vitestNameFiltered) {
     const scope = vitestNameFilterScope(whitelisted, cwd);
     if (scope.length === 0) return "no-match";
-    args = [...args.slice(0, -1), ...scope];
+    args = argsScopedToFiles(whitelisted, scope);
   }
   if (whitelisted.kind === "test") {
     signal?.throwIfAborted();
@@ -5012,6 +5045,53 @@ export const VITEST_TAP_PLAN_RE = /^1\.\.(\d+)\s*$/m;
 /** Vitest marks a SKIPPED leaf with a trailing `# SKIP` comment on an `ok` line — never a `not ok`,
  *  whatever the reason for the skip (name-filtered out, or `test.skip()` in the source). */
 export const VITEST_TAP_SKIP_RE = /#\s*SKIP\b/i;
+
+/** W1-T18683: the Vitest twin of {@link nodeTestTimedOutOnly}: the first timeout's diagnostic when, in a run that
+ * finished, every failed test failed only by its own time limit. A suite or file that failed with no failed test under it
+ * failed by itself (a hook, a load error), and an error of any other name is a real failure: both answer `undefined`. */
+function vitestTestTimedOutOnly(stdout: string): string | undefined {
+  const lines = stdout.split(/\r?\n/);
+  const open: Array<{ indent: string; failed: boolean; timedOutBelow: boolean }> = [];
+  let finished = 0;
+  let firstTimeout: string | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const group = open.at(-1);
+    if (group !== undefined && lines[i] === `${group.indent}}`) {
+      open.pop();
+      if (group.failed && !group.timedOutBelow) return undefined;
+      const parent = open.at(-1);
+      if (parent === undefined) finished++;
+      else parent.timedOutBelow ||= group.timedOutBelow;
+      continue;
+    }
+    const result = VITEST_TAP_RESULT_LINE_RE.exec(lines[i]);
+    if (result === null) continue;
+    const [, indent, status, title] = result;
+    if (title.endsWith(" {")) {
+      open.push({ indent, failed: status === "not ok", timedOutBelow: false });
+      continue;
+    }
+    if (group === undefined) {
+      if (status === "not ok") return undefined; // a file that never ran a test
+      finished++;
+      continue;
+    }
+    if (status !== "not ok") continue;
+    // One `name:` line per error; Vitest prints them all, so a real failure beside the timeout is seen.
+    const names: string[] = [];
+    let limit: string | undefined;
+    while (++i < lines.length && lines[i] !== `${indent}    ...`) {
+      const name = lines[i].startsWith(`${indent}        name: `) ? lines[i].trim().slice("name: ".length) : undefined;
+      if (name !== undefined) names.push(name);
+      limit ??= /^\s*message: "(Test timed out in \d+(?:\.\d+)?ms)\./.exec(lines[i])?.[1];
+    }
+    if (names.length === 0 || names.some((name) => name !== '"TestTimeoutError"')) return undefined;
+    group.timedOutBelow = true;
+    firstTimeout ??= `${limit ?? "test hit its per-test timeout"} (${redactProofOutput(title.replace(/ # time=\S+$/, ""))})`;
+  }
+  const planned = VITEST_TAP_PLAN_RE.exec(stdout)?.[1];
+  return open.length === 0 && planned !== undefined && finished >= Number(planned) ? firstTimeout : undefined;
+}
 
 /**
  * (W1-T3525) Vitest sibling of {@link nameFilteredOutcome}: own parse, because Vitest exits 0 when every test is

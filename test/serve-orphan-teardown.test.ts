@@ -1,13 +1,14 @@
 /**
  * `rmd serve` STRANDS A PROCESS PER SUITE INVOCATION unless teardown kills the process GROUP.
  *
- * THE MECHANISM, established empirically rather than assumed. `bin/rmd` `exec`s
- * `node_modules/.bin/tsx`, so the spawned pid is tsx's — but the tsx CLI then SPAWNS A CHILD
- * `node` which is the process actually running `src/run-task.ts serve`. Killing the spawned pid
- * therefore kills the wrapper and, on this project's Linux containers, leaves the grandchild alive,
- * re-parented to PID 1 and still holding its port. MEASURED there before the fix: every invocation
- * of test/serve-service-boot.test.ts left one `node ... src/run-task.ts serve --port <n>` behind, on
- * the PASSING path.
+ * THE MECHANISM, established empirically rather than assumed. `bin/rmd` used to `exec` the tsx CLI, which SPAWNED
+ * A CHILD `node` running `src/run-task.ts serve`. Killing the spawned pid then killed the wrapper and, on this
+ * project's Linux containers, left the grandchild alive, re-parented to PID 1 and still holding its port. MEASURED
+ * there before the fix: every invocation of test/serve-service-boot.test.ts left one
+ * `node ... src/run-task.ts serve --port <n>` behind, on the PASSING path.
+ *
+ * SINCE W1-T15576 `bin/rmd` execs `node --import <tsx loader>` itself, so the spawned pid IS the server. The group
+ * kill stays the teardown: the server starts processes of its own, and a kill of its pid alone would leave those.
  *
  * AND NOTHING REAPS IT. The daemon's `sweepOrphanWorkers` reads `REMUDERO_RUN_ID` and
  * `REMUDERO_TASK_ID` off a candidate's environment (`defaultReadMarkers`) and leaves anything
@@ -15,16 +16,12 @@
  * server is never collected. In a container the orphans die when the container exits; on a
  * long-lived host they accumulate for as long as the suite keeps being run.
  *
- * WHAT IS LOCKED HERE, AND WHAT DELIBERATELY IS NOT. A test asserting only that the fixed shape
- * reaps would pass just as happily if tsx stopped interposing a child and the whole problem
- * evaporated — at which point `detached` would look like cargo. So the PRECONDITION is asserted
- * instead: the pid `spawn` returns is not the pid serving. That is environment-independent and is
- * exactly what makes a `child.pid`-based teardown aim at the wrong process.
+ * WHAT IS LOCKED HERE, AND WHAT DELIBERATELY IS NOT. That a group kill leaves nothing, and that the pid `spawn`
+ * returns is the pid serving. If a wrapper ever comes back between the two, the second test says so.
  *
  * The LEAK ITSELF is not asserted. An earlier revision did assert it, and it failed on CI twice
  * (including the flake retry) while passing locally. A suite that asserts a bug still reproduces
- * depends on the defect surviving everywhere it runs, which is backwards, so the precondition above
- * is the right thing to lock either way.
+ * depends on the defect surviving everywhere it runs, which is backwards.
  *
  * BUT THE REASON THAT REVISION FAILED WAS MISATTRIBUTED, AND THE CORRECTION MATTERS MORE THAN THE
  * CONCLUSION IT SUPPORTED. This header used to state that "the grandchild survives a wrapper kill on
@@ -62,17 +59,12 @@ function freePort(): Promise<number> {
 }
 
 /**
- * Every live pid running the REAL serve process for `port` — the tsx-spawned grandchild, never the
- * wrapper.
+ * Every live pid running the serve process for `port`.
  *
- * THE WRAPPER MUST BE EXCLUDED OR THIS WHOLE FILE IS VACUOUS. Both processes carry
- * `run-task.ts serve --port <n>` on their command line: the wrapper as
- * `node .../node_modules/.bin/tsx .../run-task.ts serve --port <n>`, and the real server as
- * `node --require .../tsx/dist/preflight.cjs --import .../tsx/dist/loader.mjs .../run-task.ts serve
- * --port <n>`. A matcher that accepted both let `waitForServer` return the instant the WRAPPER
- * appeared — before tsx had spawned anything — so the control killed the wrapper first and observed
- * no survivor, reporting "no leak" for a run in which the server had never started. MEASURED while
- * writing this file. `tsx/dist/loader.mjs` is the discriminator: only the grandchild carries it.
+ * A WRAPPER MUST NOT COUNT, OR THIS WHOLE FILE IS VACUOUS: a matcher that accepted the tsx CLI returned the instant
+ * the WRAPPER appeared, before it had spawned anything, and reported "no leak" for a run in which the server had never
+ * started. MEASURED while writing this file. `tsx/dist/loader.mjs` is the discriminator: only the process that loads
+ * run-task.ts carries it on its command line.
  */
 function serversOn(port: number): number[] {
   let out = "";
@@ -98,7 +90,7 @@ function serversOn(port: number): number[] {
  * `tsx/dist/loader.mjs` — and returns `[]` on ANY failure, including `ps` itself erroring. So a
  * server that IS running reads as absent whenever the environment differs in any of four unrelated
  * ways: a `ps` that rejects those flags or truncates a ~250-char command line (`--port` sits at the
- * END of it), a tsx that does not interpose a child, a different tsx layout, or simple absence. All
+ * END of it), a `ps` that is missing, a different tsx layout, or simple absence. All
  * four render identically, which is why the failure it produces says only "not running".
  *
  * A PORT BIND IS THE PROCESS'S OWN READINESS SIGNAL and depends on none of the four. It is also
@@ -246,7 +238,7 @@ function startServe(port: number) {
   return { child, home };
 }
 
-test("killing the process GROUP reaps the serve process the tsx wrapper spawned", async (t) => {
+test("killing the process GROUP reaps the serve process", async (t) => {
   const port = await freePort();
   const { child, home } = startServe(port);
   // Belt and braces: whatever this test asserts, nothing survives it.
@@ -294,11 +286,11 @@ test("the suite that spawns a real serve uses the detached-group shape, not a ba
   assert.doesNotMatch(
     code,
     /child\.kill\(/,
-    "a bare child.kill() reaches only the tsx wrapper and leaves the server orphaned",
+    "a bare child.kill() reaches one process and leaves what it started orphaned",
   );
 });
 
-test("the spawned pid is the tsx wrapper, not the server — which is why a bare pid kill cannot reach it", async (t) => {
+test("the pid a serve spawn returns is the server itself, with no tsx wrapper in between", async (t) => {
   const port = await freePort();
   const { child, home } = startServe(port);
   t.after(() => killProcessGroup(child.pid!));
@@ -322,26 +314,13 @@ test("the spawned pid is the tsx wrapper, not the server — which is why a bare
   const running = serversOn(port);
   if (running.length === 0) {
     t.skip(
-      "ps enumerated no tsx-spawned serve process while the port WAS listening — this host cannot " +
-        "observe the wrapper/child split, so the pid precondition is unobservable here rather than false",
+      "ps enumerated no serve process while the port WAS listening — this host cannot observe the server's " +
+        "command line, so its pid is unobservable here rather than wrong",
     );
     return;
   }
 
-  // THE LOAD-BEARING PRECONDITION, and the reason `detached` is not cargo: the process actually
-  // serving is a DIFFERENT pid from the one `spawn` handed back. While that holds, a teardown built
-  // on `child.pid` alone is aiming at the wrapper. If tsx ever stops interposing, this fails and the
-  // fix should be revisited rather than trusted.
-  assert.ok(
-    running.every((pid) => pid !== child.pid),
-    `the server pid(s) ${running.join(",")} must differ from the spawned pid ${child.pid}`,
-  );
-
-  // WHY THE LEAK ITSELF IS NOT ASSERTED HERE. An earlier revision asserted that killing only
-  // `child.pid` leaves the grandchild alive. That reproduces on this project's Linux containers and
-  // was the originally reported symptom, but it does NOT reproduce on the GitHub runner, where the
-  // grandchild goes away with the wrapper — MEASURED: that assertion failed on CI twice, including
-  // the flake retry, while passing locally. Asserting that a bug still reproduces makes the suite
-  // depend on the defect surviving in every environment it runs in, which is backwards. The
-  // precondition above is environment-independent and is what actually justifies the fix.
+  // W1-T15576: the launcher execs into the runtime, so exactly one process serves the port and it is the one `spawn`
+  // handed back. A wrapper in between would show a different pid here.
+  assert.deepEqual(running, [child.pid], `the server pid(s) ${running.join(",")} must be the spawned pid ${child.pid}`);
 });

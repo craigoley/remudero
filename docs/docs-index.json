@@ -1844,6 +1844,12 @@
       "grepHint": "Review finding identity and anchor/category dedup across modules"
     },
     {
+      "path": "docs/recon/review-scope-open-pr-overlap.md",
+      "title": "Review-scope file overlap for PRs #22792 and #22874 (W1-T18657)",
+      "summary": "Read on 2026-12-24 (git reads at 13:07:11Z) from host `5a905ed758c9`.",
+      "grepHint": "Review-scope file overlap for PRs #22792 and #22874 (W1-T18657)"
+    },
+    {
       "path": "docs/recon/rmd-instance-registry-has-two-meanings.md",
       "title": "`RMD_INSTANCE_REGISTRY` has two meanings",
       "summary": "Snapshot: `origin/main` at `1438f25d780f8119342dbc36dc8715f9c6670e26` (2026-11-05). The only changes between this head and the earlier `9ddfd8b4ce0734de4a67499…",

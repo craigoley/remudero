@@ -65,6 +65,30 @@
       "owner": "craigoley",
       "repo": "v0-word-archipelago",
       "suiteRoots": [{ "root": "__tests__/", "runner": "vitest" }]
+    },
+    {
+      "owner": "craigoley",
+      "repo": "wild-trails",
+      "suiteRoots": [
+        { "root": "src/audio/__tests__/", "runner": "vitest" },
+        { "root": "src/game/__tests__/", "runner": "vitest" },
+        { "root": "src/input/__tests__/", "runner": "vitest" },
+        { "root": "src/rendering/__tests__/", "runner": "vitest" },
+        { "root": "src/state/__tests__/", "runner": "vitest" }
+      ]
+    },
+    {
+      "owner": "craigoley",
+      "repo": "neon-drift",
+      "suiteRoots": [
+        { "root": "src/game/__tests__/", "runner": "vitest" },
+        { "root": "src/net/__tests__/", "runner": "vitest" },
+        { "root": "src/rendering/__tests__/", "runner": "vitest" },
+        { "root": "src/state/__tests__/", "runner": "vitest" },
+        { "root": "src/ui/__tests__/", "runner": "vitest" },
+        { "root": "src/utils/__tests__/", "runner": "vitest" },
+        { "root": "src/zen/__tests__/", "runner": "vitest" }
+      ]
     }
   ]
 }
