@@ -10,6 +10,7 @@ import type { CiFailure } from "#src/lib/sweep.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { readRequiredStatusCheckContextsAsync } from "#src/lib/status.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { removeGithubReadGap } from "#test/helpers/no-github-read-gap.js";
 
 // W1-T6591: the 2026-10-08 CPU profile caught buildOpenPrViews holding the daemon thread for 18.5 s
 // on synchronous `gh` (open-prs-rest → ghJson) and git (fetchCiFailures → runStepsSync) children.
@@ -108,6 +109,7 @@ test("W1-T6591: by default the views read through the async gh transport and CI 
     { when: "/status", stdout: "{\"statuses\":[]}" }, { when: "", stdout: "{}" }], { kind: "open-pr-views-off-loop" });
   const previous = process.env.PATH;
   process.env.PATH = `${gh.dir}:${previous}`;
+  const restoreReadGap = removeGithubReadGap();
   try {
     const views = await buildOpenPrViewsAsync(O, R, ledgerFile(), { readCiGateRequired: () => [], readMainPlan: () => NO_PLAN });
     assert.deepEqual(views.map((view) => view.prNumber), [1]);
@@ -116,6 +118,7 @@ test("W1-T6591: by default the views read through the async gh transport and CI 
     assert.deepEqual(views[0].ciFailures?.map((failure) => failure.name), ["ci-gate"]);
     assert.ok(gh.calls().some((call) => call.includes("state=open")), "the list was read through the shimmed gh");
   } finally {
+    restoreReadGap();
     process.env.PATH = previous;
   }
 });

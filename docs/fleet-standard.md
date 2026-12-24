@@ -30,8 +30,8 @@ page and that list equal.
 | `security-updates` | Dependabot security updates are on. | Settings, Security |
 | `code-scan` | CodeQL scans the default branch on a schedule, workflow files included. | `codeql.yml` |
 | `dependency-scan` | OSV-Scanner scans the default branch on a schedule. | `osv-scanner.yml` |
-| `dependency-updates` | Dependabot updates npm packages and GitHub Actions. | `.github/dependabot.yml` |
-| `pinned-actions` | Each action is pinned to a full commit. | Workflow files |
+| `dependency-updates` | Dependabot updates the packages and GitHub Actions. | `.github/dependabot.yml` |
+| `pinned-actions` | Each action is pinned to a full commit, and each container image to a version or digest. | Workflow files |
 | `time-limits` | Each job has `timeout-minutes`. | Workflow files |
 | `live-check` | `live-check.yml` tests the live site on a schedule and opens one issue when it fails. | `live-check.yml` |
 | `agent-rules` | There is a `CLAUDE.md` or `AGENTS.md`. | The repository |
@@ -40,6 +40,13 @@ page and that list equal.
 | `exceptions-file` | The exceptions file can be read, and gives a known point and a reason for each entry. | `.remudero/fleet-standard.yaml` |
 
 The fleet cannot change settings or push workflow files. A person or a Claude Code session does that.
+
+## Set up a new repository
+
+`rmd project init <repo> --live-url <address> --write <checkout>` writes the workflow files and
+prints the commands for the settings. Add `--private` for a private repository. It reads the same
+list as the daily check, so what it sets up passes, and it names the points that are left for you:
+the agent rules, the plan and the test folders.
 
 ## Keep a difference on purpose
 
@@ -66,6 +73,8 @@ These need judgment, or GitHub does not show them. Check them when a repository 
 - **A branch may be behind `main`** when it merges. The up-to-date rule only repeats CI.
 - **The fleet is the one reviewer that decides.** Any other AI review only comments, and no other
   workflow merges the fleet's pull requests.
+- **No workflow pushes to a pull request.** GitHub holds every check on such a commit until someone
+  approves the run. A review bot comments, and a workflow uploads what it generates.
 - **Dependabot groups minor and patch updates** and opens at most five pull requests. They merge
   after the required checks. A major version waits for a person. A repository may also send a
   runtime dependency to review when a green check cannot show that it broke.

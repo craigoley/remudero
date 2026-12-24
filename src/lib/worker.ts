@@ -106,7 +106,7 @@ import {
   type ClaudeModelHealthSource,
   type ClaudeModelHealthState,
 } from "./claude-model-health.js";
-import { claudeCandidatesFrom, loadMounts, mountsPath, resolveClaudeModelAlias, subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
+import { claudeCandidatesFrom, loadMountsNamingUnknownKeys, mountsPath, resolveClaudeModelAlias, subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
 import {
   experimentDrawSeed,
   experimentIntentionToTreat,
@@ -2345,20 +2345,29 @@ export async function readClaudeProviderCapacity(
 /** {@link resolveWorkerCapabilities} and the W1-T3097 fallback report share this search order.
  * Use the task checkout first and the installed repo for probes before checkout. TRAP: `config.root`
  * holds daemon state and silently misses the repository's `.remudero/mounts.yaml`. */
-function capabilityTableSearchPaths(cwd: string): string[] {
-  const installRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+function capabilityTableSearchPaths(cwd: string, installRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))))): string[] {
   return [...new Set([cwd, installRoot])].map((root) => mountsPath(root));
 }
 
-function resolveWorkerCapabilities(cwd: string): CapabilityLadder | undefined {
-  for (const path of capabilityTableSearchPaths(cwd)) {
+/**
+ * W1-T18467: a checkout's table can hold a rule this code does not know, as a pull request that adds one does. Its other
+ * rules may depend on that one, so the install root's table answers instead. With no install root table that loads, the
+ * checkout's answers without the unknown rule: an unknown key never stops a spawn.
+ */
+export function resolveWorkerCapabilities(cwd: string, installRoot?: string): CapabilityLadder | undefined {
+  let newerThanCode: CapabilityLadder | undefined;
+  const [checkoutTable, installTable] = capabilityTableSearchPaths(cwd, installRoot);
+  for (const path of [checkoutTable, installTable]) {
+    if (path === undefined) continue; // the worker runs in the install root itself
     try {
-      return loadMounts(path).capabilities;
+      const { mounts, unknownKeys } = loadMountsNamingUnknownKeys(path);
+      if (path === installTable || unknownKeys.length === 0) return mounts.capabilities;
+      newerThanCode = mounts.capabilities;
     } catch {
       // Try the next repository-owned location; a missing/malformed table remains fail-soft.
     }
   }
-  return undefined;
+  return newerThanCode;
 }
 
 async function resolveWorkerClaudeHealth(

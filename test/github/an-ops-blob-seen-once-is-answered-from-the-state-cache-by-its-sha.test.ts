@@ -24,6 +24,7 @@ import { mergePlanBlobs, type Plan } from "#src/lib/plan.js";
 import { createBoardCatalogParentBridge, readBoardCatalogs, type BoardCatalogReply } from "#src/lib/serve-plan-reload.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
+import { removeGithubReadGap } from "#test/helpers/no-github-read-gap.js";
 
 const REPO = "fixture-private/ops-blob-cache";
 const REPOSITORY_ID = 4242;
@@ -213,6 +214,7 @@ function scene(t: TestContext, routes: GhShimRoute[]) {
   process.env.HOME = root;
   process.env.GH_CONFIG_DIR = join(root, "gh-config");
   process.env.PATH = `${shim.dir}:${saved.PATH ?? ""}`;
+  t.after(removeGithubReadGap());
   t.after(() => {
     for (const key of ENV_KEYS) {
       if (saved[key] === undefined) delete process.env[key];
@@ -284,6 +286,7 @@ test("W1-T13970 criterion 3: the arm path's cached reading makes one rules read 
   ]);
   const savedPath = process.env.PATH;
   process.env.PATH = `${shim.dir}:${savedPath ?? ""}`;
+  t.after(removeGithubReadGap());
   t.after(() => { process.env.PATH = savedPath; fs.rmSync(shim.dir, { recursive: true, force: true }); });
   const deps = realArmDepsAsync((() => { throw new Error("the merge-queue reading reads no config"); }) as never);
   const url = (n: number) => `https://github.com/fixture-owner/w1-t13970/pull/${n}`;
@@ -394,6 +397,7 @@ test("W1-T13970 criterion 5: serve's board reader and catalog pool answer a blob
   const shim = ghShim(shimRoutes(up, () => true));
   const savedPath = process.env.PATH;
   process.env.PATH = `${shim.dir}:${savedPath ?? ""}`;
+  t.after(removeGithubReadGap());
   t.after(() => { process.env.PATH = savedPath; fs.rmSync(shim.dir, { recursive: true, force: true }); });
   let answered: (reply: BoardCatalogReply) => void = () => {};
   const replied = new Promise<BoardCatalogReply>((resolve) => { answered = resolve; });
