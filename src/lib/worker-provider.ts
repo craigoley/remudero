@@ -108,7 +108,6 @@ interface CodexSpawnArgs {
   settingsFile: string;
   resumeSessionId?: string;
   /** W1-T2800: `spawnWorker` establishes this redirected home before provider selection
-   * (`perRunWorkerHomeDir` + `materializeWorkerHome`, as Claude has since W1-T18).
    * Pass it explicitly: relying on `args.env.HOME` copy order silently restores the leak on reorder. */
   workerHome: string;
   /** W1-T2800 — `workerZdotdir(config)`, the SAME value the Claude path passes, so a directly
@@ -147,7 +146,6 @@ interface CodexSpawnArgs {
 }
 
 /** W1-T6027: how a worker's process ended. `exit` carries a code (0 included) and `signal` the signal's name, each as the
- * runner OBSERVED it. `unobserved` is for a runner that saw no process end: the cash HTTP runner, or a claude envelope with
  * no SDK throw. It is never read as exit 0. Re-exported by worker.ts beside `WorkerResult.exit`. */
 export type WorkerExit = { kind: "exit"; code: number } | { kind: "signal"; signal: string } | { kind: "unobserved" };
 
@@ -317,8 +315,6 @@ export interface ProviderCapacity {
   readable: boolean;
   windows: ProviderCapacityWindow[];
   /**
-   * Optional provider-level pressure used only for cross-subscription allocation. Concrete model
-   * eligibility and before/after attribution remain scoped to `windows`.
    */
   allocationWindows?: ProviderCapacityWindow[];
   detail?: string;
@@ -432,7 +428,6 @@ export interface CodexModelDecision {
    * {@link capabilityFallbackReason} to the lane that downgraded. */
   requestedModel?: string;
   /** W1-T3097: present ONLY for an unreadable capability table; see {@link resolveCodexCapability}.
-   * A loaded table with no model row uses the documented "balanced" default without a reason.
    * Keep read failure distinct from policy when attributing `served_model`. */
   capabilityFallbackReason?: CodexCapabilityFallbackReason;
   /** W1-T3958: the routing-pool-v1 receipt, present only when the read was given a pool. */
@@ -519,7 +514,6 @@ export function finishProviderWindowMeasurement(
 }
 
 /** Largest percentage-point burn across reset-stable windows. Changed/absent resets are incomparable;
- * regressed counters are refused, never negative credits. Callers must separately exclude overlapping
  * same-provider work before attributing these captured readings to one worker. */
 export function providerWindowConsumption(
   before: ProviderCapacity,
@@ -529,8 +523,6 @@ export function providerWindowConsumption(
     return { provider: before.provider, percentConsumed: null, reason: "provider-mismatch" };
   }
   // W1-T2828: refuse known cross-account subtraction. TRAP: name + resetsAt can match across
-  // accounts sharing a weekly reset, falsely attributing their delta to one worker.
-  // An absent label proves no mismatch; unlabeled hosts must still attribute ordinary spend.
   if (
     before.accountLabel !== undefined &&
     after.accountLabel !== undefined &&
@@ -588,7 +580,6 @@ export class ProviderCapacityBlockedError extends Error {
 }
 
 /** W1-T3718: `full` answered without reserve headroom; `cannot-be-asked` gave no readable answer.
- * The 2026-09-17 unreadable/174s probe failures masqueraded as budget exhaustion. Keep them apart:
  * only `full` argues for paying for fallback. */
 export type ProviderRefusalCondition = "full" | "cannot-be-asked";
 
@@ -632,11 +623,6 @@ function tightestRemaining(capacity: ProviderCapacity): number {
 }
 
 /**
- * W1-T14868: the headroom a provider can still spend before its windows refuse it, judged against each
- * window's OWN ceiling. In a window's final rung the ceiling rises above the flat reserve, so the reserve it
- * held is spendable before the reset and weighs in the draw; judged against the flat reserve instead, a window
- * at 95 percent a day before its reset weighed 1 against a healthy provider's hundreds and its subscription
- * expired unused. Without a clock, or with no reset on a window, the ceiling is the flat reserve as before.
  */
 export function usableHeadroomPercent(capacity: ProviderCapacity, tightestRemainingPercent: number, reservePercent: number,
   timing?: ProviderHeadroomTiming): number {
@@ -677,7 +663,6 @@ export function windowReserveCeiling(window: Pick<ProviderCapacityWindow, "reset
 export function providerEligibility(capacity: ProviderCapacity, reservePercent: number,
   timing?: ProviderHeadroomTiming): ProviderEligibility {
   // W1-T10383: an exhausted capacity ANSWERED (every candidate sat below the reserve), so it is
-  // `below-reserve` with the tightest window it still carries, not `unreadable`.
   if (capacity.exhausted === true) {
     const carried = providerAllocationWindows(capacity).filter(validCapacityWindow);
     const headroomPercent = carried.length > 0 ? Math.min(...carried.map((window) => 100 - window.usedPercent)) : null;
@@ -701,8 +686,6 @@ export function providerEligibility(capacity: ProviderCapacity, reservePercent: 
 }
 
 /** W1-T4617: record selection probability for outcome weighting. One uniform draw uses FNV-1a
- * with mulberry32, keyed by `(task id, attempt, decision point)`.
- * Unlike the old arrival-correlated golden-ratio counter, it is clock/weight independent and
  * reproducible; expected shares equal normalized `(headroom - reserve)^2` weights. */
 export const ROUTING_DRAW_METHOD = "fnv1a-mulberry32/v1";
 
@@ -728,8 +711,6 @@ export interface RoutingDraw {
 }
 
 /**
- * W1-T5535: a learned per-provider multiplier on the headroom weights, mixed with the pure-headroom
- * probabilities as `(1 - epsilon) * p_learned + epsilon * p_headroom`. Absent, the selector is unchanged.
  */
 export interface ProviderMixing {
   epsilon: number;
@@ -746,11 +727,6 @@ function resolveRoutingDraw(source: number | RoutingDrawSeed): { value: number; 
 }
 
 /**
- * Select across eligible subscriptions in proportion to squared usable tight-window headroom.
- * When measured headroom would expire, weigh it by the time left to spend it.
- * Unreadable providers and providers at the reserve boundary are excluded before weighting. The
- * pick is ONE draw over those weights (see {@link ROUTING_DRAW_METHOD}); a number is taken as the
- * drawn value itself, which is the test seam and the single-candidate path.
  */
 export function selectWorkerProvider(
   capacities: ProviderCapacity[],
@@ -861,9 +837,6 @@ function mixedProbabilities(
 }
 
 /**
- * W1-T4617: the selection probability a `worker.assignment` row carries. `unavailable` is a named
- * state with a reason -- never 0, never omitted -- because a propensity-weighted estimate that read
- * a missing probability as zero would divide by it.
  */
 export interface RoutingPropensity {
   method: typeof ROUTING_DRAW_METHOD | "single-candidate" | "unavailable";
@@ -874,9 +847,6 @@ export interface RoutingPropensity {
 }
 
 /**
- * Derive the propensity of one assignment. An auction selection reads its own draw (an ineligible
- * or policy-excluded candidate is a KNOWN 0); no auction means one candidate at probability 1; a
- * rule that settled the provider outside any weighing, or a selection with no draw, is unavailable.
  */
 export function selectionPropensity(input: {
   selected: WorkerProviderId;
@@ -908,8 +878,6 @@ export function selectionPropensity(input: {
 }
 
 /** W1-T4670: expose {@link allocateUpgrades} for queued candidates by predicted gain/window share.
- * ADDITIVE ONLY: mounts' per-role tiers and {@link selectWorkerProvider}'s auction remain live.
- * Spending requires a winning offline {@link import("./upgrade-allocation.js").replayUpgradeAllocationPolicy}
  * (design point ii); default empty candidates cost nothing and upgrade nothing until operator wiring. */
 export function queuedUpgradeAllocation(
   candidates: readonly UpgradeCandidateTask[],
@@ -953,7 +921,6 @@ export function claudeCapacityFromUsage(
     provider: "claude",
     readable: true,
     // Same shape as the Codex path's own label (capacityFromBucket), so a reader comparing two
-    // rows never has to know which provider produced which format.
     ...(accountLabel ? { accountLabel } : {}),
     windows: [
       { name: "session (5h)", usedPercent: snapshot.session.percentUsed, resetsAt: snapshot.session.resetsAt },
@@ -992,8 +959,6 @@ interface CodexRateLimitResult {
 }
 
 /** The `rateLimitResetCredits` block as the app-server sends it. `credits[].id` is an actionable
- *  handle for `account/rateLimitResetCredit/consume`; this module never calls that method and
- *  {@link parseResetCredits} never carries the id out, so a leaked status file cannot become a
  *  spend. Only `expiresAt` is read from a credit. */
 interface CodexResetCreditsBlock {
   availableCount?: unknown;
@@ -1001,7 +966,6 @@ interface CodexResetCreditsBlock {
 }
 
 /** Non-sensitive reset count and earliest readable expiry. Absent block/unreadable count yields
- * `undefined` (unmeasured); a readable count without expiry stays count-only. Never invent a date
  * or synthesize 0: that would falsely claim no reset is available. */
 export function parseResetCredits(block: unknown): { availableCount: number; earliestExpiresAt?: number } | undefined {
   if (!block || typeof block !== "object") return undefined;
@@ -1040,7 +1004,6 @@ const FALLBACK_CODEX_MODELS: Record<CodexModelTier, string[]> = {
 };
 const SAFE_CODEX_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,95}$/;
 // Same deployment-id grammar as Codex. The Azure deployment id reaches a URL path, so accepting
-// a broader string would make a configuration typo an outbound-target bug.
 const SAFE_OPENWEIGHT_MODEL_ID = SAFE_CODEX_MODEL_ID;
 const SAFE_CODEX_MODEL_LABEL = /^[A-Za-z0-9][A-Za-z0-9 ._()+:@-]{0,95}$/;
 const SAFE_CODEX_EFFORT = /^[a-z][a-z0-9-]{0,31}$/;
@@ -1089,7 +1052,6 @@ export function codexCapabilityBelow(capabilities: CapabilityLadder | undefined,
 }
 
 /** Why {@link resolveCodexCapability} fell back to "balanced" for this request. Exactly one member today: the two OTHER
- *  ways a request can land on "balanced" — a genuinely unmapped model, or `requestedModel` itself being absent — are the
  *  documented default and carry no reason at all (W1-T3097). */
 export type CodexCapabilityFallbackReason = "capability-table-unavailable";
 
@@ -1100,7 +1062,6 @@ export interface CodexCapabilityResolution {
 }
 
 /** W1-T3097: wrap `codexCapabilityForRequestedModel` with a reason ONLY for an unreadable table.
- * Unmapped models also default to "balanced" but carry no reason. Both remain usable: never throw
  * or block dispatch (design point ii); tier-only callers retain the original lookup. */
 export function resolveCodexCapability(
   capabilities: CapabilityLadder | undefined,
@@ -1111,7 +1072,6 @@ export function resolveCodexCapability(
 }
 
 /** W1-T2573, rationale 2: ordered candidates depend on BOTH capability and effort (e.g. sonnet/high
- * versus sonnet/medium). Missing effort rows use "medium"; absent capability data uses
  * {@link FALLBACK_CODEX_MODELS}. */
 export function codexCandidatesForCapability(
   capabilities: CapabilityLadder | undefined,
@@ -1130,17 +1090,8 @@ export function balancedTrialControl(capabilities: CapabilityLadder | undefined,
 }
 
 /** Fail-soft default for absent/malformed mounts' `capabilities.cash`. W1-T3598 requires the same
- * leading deployment as the table; test/the-trial-deployment-is-the-cheaper-compliant-one.test.ts
- * checks parity so missing data cannot silently select a dearer deployment.
- * W1-T3689 (2026-09-16): frontier uses Luna then Terra (10x Luna), avoiding the single-candidate
- * trap seen in codex.balanced.low. Luna replaced mini: cheaper on both axes, 0 versus 64/76 reasoning
- * tokens. Economy/balanced lead with gpt-oss-120b (W1-T17479); promote Luna for cash squeeze
  * only after the subscription auction blocks. */
 // W1-T17479: gpt-oss-120b leads economy and balanced, MIRRORING .remudero/mounts.yaml exactly --
-// a checkout with no mounts table must not silently prefer a different deployment from one with
-// it, which test/the-trial-deployment-is-the-cheaper-compliant-one asserts directly. gpt-5-nano
-// (W1-T3614's balanced lead) left both rows before Azure retires it 2027-02-09; its price rows
-// stay so history still prices.
 const FALLBACK_OPENWEIGHT_MODELS: Record<CodexModelTier, string[]> = {
   economy: ["gpt-oss-120b", "gpt-6-luna"],
   balanced: ["gpt-oss-120b", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-sol"],
@@ -1164,18 +1115,12 @@ export function openWeightCandidatesForCapability(
   requestedEffort: string | undefined,
 ): string[] {
   // W1-T3607: `cash` is canonical; `openweight` is read only as a fallback for a caller that built a
-  // CapabilityLadder-shaped object directly (mounts.ts's loader already mirrors both, so this only
-  // matters for a table that bypassed it).
   const byEffort = capabilities?.cash?.[tier] ?? capabilities?.openweight?.[tier];
   if (!byEffort) return FALLBACK_OPENWEIGHT_MODELS[tier];
   return (requestedEffort && byEffort[requestedEffort]) || byEffort.medium || FALLBACK_OPENWEIGHT_MODELS[tier];
 }
 
 /** Context belongs to the deployment, like price/temperature. Large-only failures can look flaky:
- * state/openweight-allowance.json (2026-09-15) showed 32/96 large nano requests unsettled (12/10/10
- * across concurrency triples), versus 0/8 small; OSS explicitly rejected 259242 > 131072 tokens.
- * Compare prompt + {@link OPENWEIGHT_MAX_COMPLETION_TOKENS} against a TOTAL: OSS's 131,072 is total,
- * nano's 272,000 is input-only. Reserving completion room in both may over-refuse but never over-admit
  * (as with {@link OPENWEIGHT_PRICES}). Refuse missing rows before spending on impossible requests. */
 export interface OpenWeightContextWindow {
   readonly totalTokens: number;
@@ -1193,27 +1138,15 @@ export const OPENWEIGHT_CONTEXT_WINDOWS: Readonly<Record<string, OpenWeightConte
   "gpt-oss-120b": { totalTokens: 131_072, readAt: "2026-09-15" },
   "gpt-5-nano": { totalTokens: 272_000, readAt: "2026-09-15" },
   // A DELIBERATE FLOOR, NOT A MEASURED CEILING. Microsoft's published gpt-5.6 rates are
-  // labelled "short context" and disclose neither the window nor a long-context rate, and the
-  // account's per-request TPM ceiling refuses an oversized probe before the model can answer one.
-  // So the window is recorded LOW on purpose: a request above it refuses pre-transport rather than
-  // silently entering a tier whose price is unknown, which is the direction that keeps
-  // `dailyCapUsd` honest. Raise it only when a long-context rate has been read AND priced.
-  // Azure's 922K input limit is lower than the combined window; reserve 8K for output.
   "gpt-6-luna": { totalTokens: 922_000, readAt: "2026-09-24" },
   "gpt-6.1-sol": { totalTokens: 922_000, readAt: "2026-10-02" },
   // Microsoft Learn, models sold directly by Azure (updated 2026-11-24): 1,050,000 total, 922,000 input,
-  // 128,000 output; its long-context rates are priced from the Microsoft meters below (W1-T15601).
   "gpt-6.2-sol": { totalTokens: 922_000, readAt: "2026-12-01" },
   // Terra metadata (2026-10-27): 922K input, conservatively leaving room for output as above.
-  // https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#gpt-61
   "gpt-6.1-terra": { totalTokens: 922_000, readAt: "2026-10-27" },
 };
 
 /** Fit-only bytes/token estimate, NEVER pricing. Nano's $0.05/1M input, 5,000 output ceiling,
- * $0.0547 reservation (1,054,000 bytes) and $0.0142 settlement bound the prompt at 244K–284K tokens:
- * 3.71–4.32 bytes/token, centered near 4.0. This separates OSS's 131,072 from nano's 272,000 window,
- * but cannot resolve inbox_draft's ~4% margin: shrink that prompt instead.
- * Falsifier: 3.5 estimated 301,143 tokens, refusing every window and turning 33% wire failure into
  * 100% local refusal. Over-refusal that eliminates this routing is not the safe direction. */
 export const OPENWEIGHT_BYTES_PER_TOKEN = 4.0;
 
@@ -1223,17 +1156,6 @@ export function openWeightEstimatedTokens(requestBodyBytes: number): number {
 }
 
 /**
- * W1-T10856 -- THE SECOND FIT CEILING: A DEPLOYMENT'S PER-MINUTE TOKEN LIMIT, LEARNED, NEVER DECLARED.
- *
- * MEASURED 2026-10-27 against synthwatch-foundry: Azure enforces a deployment's tokens-per-minute
- * quota as a PER-REQUEST ceiling for partner models too. A ~25K-token prompt to DeepSeek-V4-Flash
- * (20,000 TPM) returned HTTP 429 on the first try while a 300-token call on the same deployment
- * succeeded. Waiting cannot help: the request can never fit. The limit is readable from the data
- * plane -- every response carries `x-ratelimit-limit-tokens` and `x-ratelimit-renewalperiod-tokens`
- * -- so this table is FILLED BY RESPONSES. NO NUMBER IS DECLARED HERE: a deployment that has not yet
- * answered has no row and is gated by its context window alone, so its first request teaches it.
- *
- * Keyed by resolved endpoint AND deployment id: moving a deployment must not carry its old quota.
  */
 export interface LearnedCashCapacity {
   readonly limitTokens: number;
@@ -1303,8 +1225,6 @@ export function hydrateCashCapacity(config: Pick<Config, "root">): void {
 }
 
 /**
- * Read the two integers a response carries and keep them. A changed limit replaces the old one and
- * writes ONE ledger row; an unchanged limit writes nothing. Raw header text never reaches storage.
  */
 export function recordCashCapacity(
   config: Pick<Config, "root" | "workerProviders">,
@@ -1358,9 +1278,6 @@ export type CashCapacityReadiness =
   | { state: "shortfall"; limitTokens: number; shortfallTokens: number };
 
 /**
- * THE LANE READINESS SEAM (W1-T10857, W1-T10859): does a learned per-minute limit cover `needTokens`?
- * Callers pass a lane's OBSERVED prompt size plus its completion allowance. `learnedLimitTokens` is
- * the value from {@link learnedCashLimit}; an undefined one is "unlearned", never "covered".
  */
 export function cashCapacityReadiness(learnedLimitTokens: number | undefined, needTokens: number): CashCapacityReadiness {
   if (learnedLimitTokens === undefined) return { state: "unlearned" };
@@ -1376,11 +1293,6 @@ export function openWeightEffectiveWindow(deployment: string, learnedLimitTokens
 }
 
 /** Raised INSTEAD of selecting a deployment that cannot hold the request. Thrown before any
- *  reservation exists, so an impossible request costs nothing against the daily cap.
- *
- *  NAMES BOTH FIGURES (W1-T3613): the request's own estimated size, and every considered
- *  deployment's declared context window. A message that named only "no deployment fits" would
- *  send an operator back to the source to learn WHY -- the gap this refusal exists to surface
  *  should be readable from the error text alone. W1-T10856 adds the learned per-minute limit. */
 export class OpenWeightRequestTooLargeError extends RmdError {
   readonly estimatedTokens: number;
@@ -1405,8 +1317,6 @@ export class OpenWeightRequestTooLargeError extends RmdError {
 }
 
 /** Does this deployment hold a prompt of `estimatedTokens`, leaving room for the completion the
- *  adapter itself puts on the wire? An UNLISTED deployment holds nothing -- it is refused, never
- *  assumed, for the same reason an unpriced one is. The ceiling is the smaller of the context window
  *  and the learned per-minute limit; with no learned limit it is the context window alone. */
 export function openWeightDeploymentHolds(
   deployment: string,
@@ -1446,7 +1356,6 @@ export interface OpenWeightModelSelection {
   /** Present only when the fit gate ran, so a ledger row can distinguish "held" from "not checked". */
   estimatedTokens?: number;
   /** Remaining context-fitting candidates after {@link model}, in ladder order, for failure fallback.
-   * Live evidence: 21,942/22,356 errors (98%, three days) hit one deployment while two peers went
    * untried. Empty means no alternative FITS this prompt, not that none is configured. */
   alternatives: readonly string[];
   /** W1-T10856: candidates skipped pre-transport because the learned per-minute limit could not hold the request. */
@@ -1472,8 +1381,6 @@ export interface OpenWeightSelectionOptions {
 }
 
 /** Validate before a deployment enters an Azure URL. Preserve the operator's measured cost order;
- * skip only candidates that cannot hold the prompt, never re-rank. Size explains the original rows:
- * 259,181-token inbox_draft favored nano 2.83x; 446-token escalation favored OSS 2.40x.
  * Undefined `promptBytes` means unknown size: skip the fit gate rather than guess. */
 export function selectOpenWeightModel(
   capabilities: CapabilityLadder | undefined,
@@ -1496,9 +1403,6 @@ export function selectOpenWeightModel(
   const configured = trial !== undefined ? [trial]
     : options.only ? rowCandidates.filter((candidate) => options.only!.includes(candidate)) : rowCandidates;
   // Cash and subscription are separate billing lanes. A normal cash request keeps the measured
-  // OSS/nano order, but a cash request reached only after a blocked subscription auction may use
-  // Luna first. The context gate still wins: a squeeze never routes an oversized prompt to Luna.
-  // Every Luna generation is promoted, in row order, so a ready gpt-6-luna leads the squeeze (W1-T4079).
   const luna = configured.filter((candidate) => /^gpt-[0-9.]+-luna$/.test(candidate));
   const candidates = options.cashSqueezed && luna.length > 0
     ? [...luna, ...configured.filter((candidate) => !luna.includes(candidate))]
@@ -1529,7 +1433,6 @@ export function selectOpenWeightModel(
   const model = holds[0];
   if (!model) throw new OpenWeightRequestTooLargeError({ estimatedTokens, capability, considered: safe, learnedLimit });
   // The tail is every OTHER candidate that also holds this prompt — the fit gate has already
-  // removed the ones that cannot, so a caller walking this list can never widen the context rule.
   return { model, effort: requestedEffort ?? "default", capability, estimatedTokens, alternatives: holds.slice(1),
     ...(capacityShortfalls.length > 0 ? { capacityShortfalls } : {}) };
 }
@@ -1683,10 +1586,6 @@ function solModelTrialFor(config: Config, input: {
 }
 
 /**
- * Pick an account-visible model using its own quota bucket. W1-T2573 resolves the Claude
- * model's tier through {@link codexCapabilityForRequestedModel} and uses the requested
- * effort in {@link codexCandidatesForCapability}. The operator's per-tier
- * `workerProviders.codexModels` override takes precedence regardless of effort.
  */
 export function selectCodexModel(
   models: CodexModelInfo[],
@@ -1886,10 +1785,6 @@ export function selectCodexModel(
 }
 
 /**
- * Re-read the quota bucket for the concrete model that already crossed a worker attribution
- * boundary. This is measurement, not another routing decision: a model that was eligible when
- * selected must remain attributable if its reserve or supported-effort state changes while the
- * worker is running.
  */
 function selectCodexAttributionModel(
   models: CodexModelInfo[],
@@ -1949,15 +1844,11 @@ export interface CodexCapacityDeps {
   /** Injected capability ladder (W1-T2573); omitted, `.remudero/mounts.yaml` is loaded. */
   capabilities?: CapabilityLadder;
   /**
-   * W1-T3958: a routing-pool-v1 snapshot and request. Its Codex route becomes the preference unless the policy set
-   * one; the receipt is attached as `modelDecision.routingPool`.
    */
   routingPool?: { snapshot: RoutingPoolSnapshot; request: RoutingPoolRequest };
 }
 
 /**
- * The capability ladder (W1-T2573): injected `deps.capabilities`, else mounts.yaml's, `config.root` before the core
- * install (W1-T17864). A malformed table degrades to `undefined`, the documented fallback.
  */
 function resolveCapabilityLadder(config: Config, deps: CodexCapacityDeps): CapabilityLadder | undefined {
   if (deps.capabilities) return deps.capabilities;
@@ -1984,8 +1875,6 @@ interface CodexRuntimeFailure extends ProviderCapacity {
 }
 
 /** W1-T3690: deadline lateness distinguishes a blocked daemon from a slow app-server. Node's timers
- * run before queued stdout, so blocking can time out an already-answered probe. Fleet 2026-09-16:
- * free loop 366ms; 12s block yielded "timed out after 10000ms; unfinished: initialize" at 12000ms.
  * Misclassification makes Codex unreadable, gives it zero allocation and shifts every lane to Claude. */
 const CODEX_DEADLINE_OVERRUN_MS = 1_000;
 const CODEX_OVERDUE_STDOUT_GRACE_MS = 1_000;
@@ -2096,13 +1985,9 @@ export async function readCodexRuntime(
     const cancelDeadline = loopAvailableDeadline(systemClock, timeoutMs, () => {
       const malformed = malformedStdoutLines > 0 ? `; malformed app-server stdout: ${malformedStdoutLines} line(s)` : "";
       // THE DEADLINE OVERRAN => WE STALLED, NOT THE APP-SERVER. See CODEX_DEADLINE_OVERRUN_MS.
-      // The child's reply may be sitting unread in the poll queue right now; this exchange
-      // observed nothing about Codex and must not be reported as evidence against it.
       const elapsedMs = monotonicNow() - deadlineSetAt;
       if (malformedStdoutLines === 0 && elapsedMs >= timeoutMs + CODEX_DEADLINE_OVERRUN_MS) {
         // Timers run before the poll phase that delivers child stdout. Give a reply already
-        // waiting in that phase one bounded turn before killing the child. Otherwise every
-        // concurrent probe can declare Codex unreadable after the same event-loop stall.
         cancelOverrunGrace = loopAvailableDeadline(systemClock, CODEX_OVERDUE_STDOUT_GRACE_MS, () => finish(codexRuntimeFailure(
           `app-server deadline overran: ${timeoutMs}ms budget fired after ${elapsedMs}ms, so this process was stalled; ` +
             `unfinished after ${CODEX_OVERDUE_STDOUT_GRACE_MS}ms stdout grace: ${unfinishedPhases().join(", ") || "response validation"}`,
@@ -2184,9 +2069,6 @@ function codexCapacityHedgeDelay(timeoutMs: number): number {
 }
 
 /**
- * Recover the observed clean app-server stall without waiting through two serial timeout bounds.
- * The hedge is inside the raw exchange, so ordinary single-flight callers still share one attempt
- * pair and a successful result is always freshly read from the winning child.
  */
 export async function readCodexRuntimeWithTimeoutHedge(
   config: Config,
@@ -2196,9 +2078,6 @@ export async function readCodexRuntimeWithTimeoutHedge(
   const timeoutMs = deps.timeoutMs ?? 10_000;
   const hedgeDelayMs = codexCapacityHedgeDelay(timeoutMs);
   // The primary installs its timeout while it constructs the app-server exchange. Schedule the
-  // hedge from before that setup, not after it returns: synchronous setup work (notably coverage
-  // instrumentation) must not consume the hedge's entire head start and let the primary timeout
-  // settle first.
   const primaryStartedAt = deps.clock.now();
   const primaryAbort = new AbortController();
   let primaryHedgeEligible = true;
@@ -2276,7 +2155,6 @@ export async function readCodexRuntimeWithTimeoutHedge(
     const remainingHedgeDelayMs = hedgeDelayMs - (deps.clock.now() - primaryStartedAt);
     if (remainingHedgeDelayMs <= 0) {
       // Let an already-settled primary publish its result first; otherwise start the hedge before
-      // the overdue primary timeout gets a timer turn.
       queueMicrotask(startHedge);
     } else {
       hedgeTimer = setTimeout(startHedge, remainingHedgeDelayMs);
@@ -2288,9 +2166,6 @@ export async function readCodexRuntimeWithTimeoutHedge(
 export const CODEX_PROBE_REAP_GRACE_MS = 2_000;
 
 /**
- * The off-thread probe's read. A child spawned on a worker thread is reaped by that thread's event
- * loop, so the probe must not report (and be terminated) while a killed app-server is still
- * unreaped: otherwise the dead child stays a zombie of the daemon process.
  */
 export async function readCodexRuntimeAwaitingReap(
   config: Config,
@@ -2320,7 +2195,6 @@ export function readCodexRuntimeOffThread(
     let probe: Worker;
     try {
       // W1-T12516: the preload is THIS harness install's tsx, resolved from this module. A bare
-      // `tsx` resolves from the process cwd, which is the target checkout, and that may carry no tsx.
       const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
       probe = workerFactory(new URL("./codex-capacity-probe.mjs", import.meta.url), {
         name: threadName("codexProbe"), workerData: { bin, codexHome: codexHome(config), timeoutMs },
@@ -2658,9 +2532,6 @@ export async function readCodexCapacity(config: Config, deps: CodexCapacityDeps 
     codexCapacityCache.delete(cacheKey);
     if (failureKind === "terminal") rememberCodexRuntime(config, bin, undefined, now());
     // A STARVED READ IS NOT EVIDENCE ABOUT CODEX, so it must not buy a failure backoff. Caching it
-    // would suppress the next read for up to CODEX_CAPACITY_FAILURE_BACKOFF_MAX_MS on the strength
-    // of an exchange that observed nothing -- turning one blocked tick into a window in which the
-    // provider is declared unreadable and every lane routes to the subscription instead.
     if (!deps.forceRefresh && failureKind !== "starved") {
       codexCapacityFailureCache.set(cacheKey, { at: now(), value: capacity, failureKind });
     }
@@ -2779,15 +2650,12 @@ const observedServedModels = new WeakMap<object, ObservedServedModel>();
 const callServedModels = new AsyncLocalStorage<readonly WeakMap<object, ObservedServedModel>[]>();
 
 /** W1-T13868: run one worker call with its own observation table, which {@link withObservedServedModel} writes to and
- * the caller reads back with {@link observedServedModelOf}. Calls that share an error never share its evidence.
- * A call opened inside another call's scope (a wrapper that stands aside for its caller's receipt) keeps the enclosing
  * tables too: the record goes to each, so the receipt-owning caller reads what its inner call saw. */
 export function observeServedModelsPerCall<T>(observations: WeakMap<object, ObservedServedModel>, run: () => T): T {
   return callServedModels.run([...(callServedModels.getStore() ?? []), observations], run);
 }
 
 /** W1-T13868: the key under which a call's table holds the served model of the result its worker RETURNED. A wrapper can
- * still replace that result with its own error (the quiet-worker watchdog's QuietRoundEndedError ends a round after the
  * worker came back), and that error names no model; the call's reader falls back to this record. */
 const RETURNED_RESULT_KEY: object = Object.freeze({ key: "returned-result-served-model" });
 
@@ -2808,7 +2676,6 @@ export function forgetReturnedServedModel(): void {
 }
 
 /** W1-T13868: the key under which a call's table holds the latest record {@link withObservedServedModel} made for an
- * error thrown inside the call. A wrapper can throw its own error in that error's place (the quiet-worker guard throws
  * QuietRoundEndedError instead of the abort error the adapter threw), and its own error names no model. */
 const THROWN_IN_CALL_KEY: object = Object.freeze({ key: "thrown-in-call-served-model" });
 
@@ -2829,7 +2696,6 @@ export function withObservedServedModel<E extends Error>(error: E,
   const record = { servedModel: observed.servedModel,
     ...(observed.servedModelReason !== undefined ? { servedModelReason: observed.servedModelReason } : {}) };
   // Inside a call's scope the record goes to that call's own table only: the error (perhaps a caller's frozen or
-  // shared abort reason) keeps its identity, is thrown unchanged, and carries nothing another call could read.
   const scoped = callServedModels.getStore();
   if (scoped !== undefined) {
     // W1-T13868: also the call's latest thrown record, for a wrapper that then throws its own error in this one's place.
@@ -2851,8 +2717,6 @@ export function observedServedModelOf(error: unknown,
 }
 
 /** W1-T13868: the record {@link withObservedServedModel} made OUTSIDE any call's scope, for this thrown value. A call's
- * reader falls back to it: an observation made where no call's scope reached (a stream or a wrapper whose async context
- * opened before the call's) would otherwise be lost. An in-scope record never lands here, so calls sharing an error
  * inside their scopes still never read each other's evidence. */
 export function unscopedObservedServedModelOf(error: unknown): ObservedServedModel | undefined {
   return error !== null && typeof error === "object" ? observedServedModels.get(error) : undefined;
@@ -2952,7 +2816,6 @@ export const CODEX_WORKER_STDOUT_MAX_BYTES = 1 * 1024 * 1024;
 /** BACKSTOP (W1-T4595): the total stdout one Codex worker may STREAM, against a runaway process. */
 export const CODEX_WORKER_STDOUT_STREAM_BACKSTOP_BYTES = 64 * 1024 * 1024;
 /** PRIMARY CONTROL (W1-T8203): a MEMORY bound on what is RETAINED of stderr, a share of the stdout retention bound. stderr is
- * diagnostic evidence (failure tail, retro evidence), never protocol input: passing this keeps the head and the
  * tail and records the drop. It never tears the worker down; lost evidence denies complete success. */
 export const CODEX_WORKER_STDERR_MAX_BYTES = CODEX_WORKER_STDOUT_MAX_BYTES / 4;
 
@@ -3048,8 +2911,6 @@ export function isCodexWorkerOutputLimitError(error: unknown): error is CodexWor
   if (!(error instanceof Error) || error.name !== "CodexWorkerOutputLimitError") return false;
   const candidate = error as Partial<CodexWorkerOutputLimitError>;
   // Older callers and test fixtures construct this typed error before the bounded event
-  // evidence fields were added. Keep the established type guard compatible with those
-  // producers; real spawn failures always populate both fields below.
   return (
     candidate.reasonClass === "bounded_output" &&
     (candidate.stream === "stdout" || candidate.stream === "stderr") &&
@@ -3387,8 +3248,6 @@ export class CodexJsonlAccumulator {
       sourceBytes = tail.fileBytes === undefined ? undefined : tail.fileBytes + 1;
       if (reconstruction) {
         // Reconstruct only when the omitted bytes lie inside a JSON string. Parsing still
-        // validates the envelope; a partial line can never certify a complete report.
-        // W1-T13951: never cut inside an escape.
         const { head, skip } = reconstruction;
         const omitted = Math.max(0, tail.fileBytes! - Buffer.byteLength(head) - Buffer.byteLength(text) + skip);
         const marker = JSON.stringify(this.truncationMarker(omitted)).slice(1, -1);
@@ -3667,7 +3526,6 @@ export class CodexJsonlAccumulator {
       if (to !== undefined) this.observeModel(to);
     }
     // W1-T13868: codex 0.152.0 streams no model id on any event, but an event that does carry one (a later CLI, a
-    // proxy) names the model that served it, in stream order with the reroutes: the latest name is recorded.
     const eventModel = cashResponseModel(event.model);
     if (eventModel !== undefined) this.observeModel(eventModel);
     if (event.type === "turn.completed") {
@@ -3699,17 +3557,12 @@ export class CodexJsonlAccumulator {
         this.pushError(message, raw, marks);
       }
       // Codex 0.152.0 preserves its structured UsageLimitExceeded classification inside app-server,
-      // but `codex exec --json` intentionally projects only the terminal message. Normalize at this
-      // adapter boundary while the text is known to be provider error evidence; never scan agent
-      // output, which may discuss usage limits as part of the task.
       this.usageRefusal ??= detectUsageLimitRefusal(message, this.nowMs);
     }
     return kind;
   }
 
   /** W1-T10763: a completed command or file change is a tool call, named as a claude tool call is so its
-   *  `worker.activity` row carries the same `toolStepSignature`. Only the item's own fields are read: a
-   *  command is `Bash` with the script its shell wrapper ran, and a file change is one call per changed path,
    *  `Write` for an added file and `Edit` otherwise. */
   private observeToolCalls(item: CodexJsonEvent["item"]): void {
     if (!this.observeToolCall) return;
@@ -3735,8 +3588,6 @@ export const UNQUOTED_LITERAL_RE = /[A-Za-z0-9_./:@%+,=-]/;
 const DOUBLE_QUOTE_ESCAPABLE = "$`\"\\\n";
 
 /** W1-T10763: codex reports a command as its whole shell wrapper, `/bin/bash -lc '<script>'`, and the script is
- *  the command the worker ran. It is returned only when the line is a known shell, `-c`/`-lc` and ONE word whose
- *  quoting expands nothing; any other line (a variable, a second argument, an unterminated quote) is returned as
  *  it came, never guessed at. */
 export function codexCommandScript(command: string): string {
   const wrapped = CODEX_SHELL_WRAPPER_RE.exec(command);
@@ -3800,18 +3651,6 @@ function codexSpawnEnv(config: Config, args: CodexSpawnEnvArgs, nativeCacheRoot?
     if (!/^ANTHROPIC_|^OPENAI_API_KEY$|^RMD_INSTANCE_REGISTRY$/.test(key)) env[key] = value;
   }
   // W1-T2800 — ASSIGNED AFTER `args.env` IS COPIED, AND FROM THE THREADED HOME ONLY.
-  //
-  // MEASURED against pinned codex-cli 0.152.0, with a sentinel exported only from `$HOME/.bashrc`
-  // and this function's own filter plus `shell_environment_policy.exclude` both in force:
-  // `/proc/self/environ` in the child carried ZERO ANTHROPIC keys and a bare `env` (no shell)
-  // carried zero — BOTH EXCLUSIONS HELD — while the worker's SHELL-VISIBLE value was the
-  // sentinel. Plain `bash -c` under the same HOME without Codex read empty, which is the
-  // discriminating control. The exclusions act at the PROCESS BOUNDARY and cannot stop a shell
-  // that re-reads the value FROM DISK afterwards; only a redirected HOME whose rc files are blank
-  // can. Removing `.bashrc` closed the leak and restoring it re-opened it.
-  //
-  // So neither exclusion above is wrong and neither is edited here — this is the missing THIRD
-  // boundary, not a replacement for the two that already work.
   env.HOME = args.workerHome;
   if (nativeCacheRoot !== undefined) env.SWC_NATIVE_BINDING_CACHE = nativeCacheRoot;
   if (args.zdotdir !== undefined) env.ZDOTDIR = args.zdotdir;
@@ -3820,25 +3659,9 @@ function codexSpawnEnv(config: Config, args: CodexSpawnEnvArgs, nativeCacheRoot?
 }
 
 /**
- * W1-T2800 SCOPE NOTE — a widening recorded here and in the PR body, never in the shard (a
- * `verify: auto` task cannot declare its own plan record, and `rule15-filing` refuses it).
- *
- * `CodexSpawnArgs.workerHome` is REQUIRED, which is the point: an optional field with a fallback
- * is the defect this task fixes. Making it required is a type-level contract change, so five test
- * files outside this task's declared `files:` construct Codex spawn fakes the compiler now
- * refuses — `a-codex-reviewer-scratch-directory-is-not-a-repository`,
- * `a-codex-worker-starts-outside-a-git-repository`, `a-codex-worker-uses-a-private-temporary-root`,
- * `codex-model-console` and `worker-provider`. Each gained ONE field on its fake and nothing else;
- * no assertion, subject or expectation in them was touched.
- *
- * The alternative — leaving `workerHome` optional so those fakes still compile — would have kept
- * a reachable `process.env.HOME` fallback on the spawn path, i.e. preserved the leak to avoid an
- * advisory. `scope_violation` is advisory precisely so a review can ratify a widening like this
- * one; the fakes were updated rather than the contract weakened.
  */
 
 /** W1-T2800: {@link codexSpawnEnv} under test — the env boundary this task fixes is the whole
- *  subject, so it is reachable directly rather than only through a live spawn. Exported for the
  *  test seam ONLY; every production caller still goes through {@link codexSpawnEnv}. */
 export function codexSpawnEnvForTest(config: Config, args: CodexSpawnEnvArgs): Record<string, string | undefined> {
   return codexSpawnEnv(config, args);
@@ -3859,16 +3682,12 @@ function isWithin(root: string, candidate: string): boolean {
 }
 
 /**
- * Codex's trust bypass is safe only for the deliberately non-repository, read-only call sites
- * (semantic review and isolation probes). A write-capable worker whose checkout is missing must
- * keep failing closed at Codex's own repository gate instead of running in the wrong directory.
  */
 function isGitWorktree(cwd: string): boolean {
   try {
     return hostWorktreeGit(cwd, ["rev-parse", "--is-inside-work-tree"]).trim() === "true";
   } catch {
     // `git` missing, not a repo, or the probe otherwise failed to prove worktree membership --
-    // treat as "not a worktree" so the bypass stays fail-closed on any unproven cwd.
     return false;
   }
 }
@@ -3883,7 +3702,6 @@ function hasGitMarkerAtOrAbove(cwd: string): boolean {
         return true;
       } catch (error) {
         // No .git here (ENOENT/ENOTDIR): keep walking up. Any other error (EACCES etc.) means we cannot
-        // prove there is no marker, so answer true and keep Codex's default walk, the pre-W1-T15260 behaviour.
         if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ENOTDIR") return true;
       }
       if (dirname(at) === at) break;
@@ -3893,20 +3711,10 @@ function hasGitMarkerAtOrAbove(cwd: string): boolean {
 }
 
 /**
- * The `project_doc_max_bytes` the Codex spawn pins (W1-T3135). KIND: BACKSTOP (W1-T1266) — the
- * PRIMARY CONTROL on this lane's doctrine size is the CLAUDE.md budget ratchet
- * (`scripts/claude-md-budget-baseline.json`'s `capBytes`), and this ceiling binds only if that
- * control is breached. Codex's own default, 32768, sits BELOW that cap and truncates silently, so
- * this must stay above it; the test asserts it against the baseline file rather than a second
- * hand-typed number, making a raised doc budget fail loudly instead of cutting doctrine.
  */
 export const CODEX_PROJECT_DOC_MAX_BYTES = 65536;
 
 /**
- * The nudge every Codex worker prompt opens with (W1-T3135/W1-T3267). It names the maintained
- * source rather than the generated index, and it stays even though `project_doc_fallback_filenames`
- * now prefers AGENTS.md and falls back to CLAUDE.md, because a worker that is told what it was
- * given reads it as doctrine rather than as background.
  */
 export const CODEX_DOCTRINE_PRELUDE =
   "Before acting, read and follow the repository instruction files present in the checkout, starting with CLAUDE.md — this repository's standing instructions, which are also loaded as your project doc.\n\n";
@@ -3923,13 +3731,6 @@ interface WorkerPreToolUseHook {
 }
 
 /**
- * Translate the already-validated worker settings' PreToolUse hooks into Codex's inline TOML
- * profile. Claude consumes the JSON file directly; Codex has no settings-file flag, so omitting
- * this translation silently dropped the repository's deterministic deny floor while preserving
- * the same GitHub credential and network access.
- *
- * Fail closed on an unreadable hook shape. A worker policy without its floor is not a weaker but
- * acceptable profile: it is a different authority boundary.
  */
 export function codexPreToolUseProfile(settingsFile: string): string[] {
   const settings = validateWorkerSettingsFile(settingsFile);
@@ -3978,7 +3779,6 @@ export function codexPreToolUseProfile(settingsFile: string): string[] {
   return [
     "--enable", "hooks",
     // The source was validated above and is repository-owned. A headless worker cannot answer a
-    // first-use trust prompt, so this narrowly bypasses hook trust without bypassing the sandbox.
     "--dangerously-bypass-hook-trust",
     "-c", `hooks.PreToolUse=[${inlineToml}]`,
   ];
@@ -3995,9 +3795,6 @@ function codexCanResume(args: CodexSpawnArgs): boolean {
 }
 
 /**
- * W1-T6148 — WHO COMMITS A CODEX WRITER'S EDITS. The worker cannot (no gitdir write), so: its CALLER when
- * the caller told it the harness owns git (a shell-less bound, or a declared cash surface — the coherence
- * rule run-task.ts holds), else this module, after the run, through the host git leaf.
  */
 export function codexHarnessCommits(args: Pick<CodexSpawnArgs, "sandboxIntent" | "tools" | "cashTools">): boolean {
   if (args.sandboxIntent === "disposable-review" || codexReadOnly(args as CodexSpawnArgs)) return false;
@@ -4059,12 +3856,6 @@ export function commitCodexWriterEdits(cwd: string, text: string): CodexHarnessC
 }
 
 /**
- * A Codex WRITER's grant to the host-wide test slot (#10612's src/lib/typecheck-run.ts). Its shell inherits only the
- * "core" variables and its bwrap binds `/` read-only, so without this a model's own `npm run typecheck` resolves no
- * {@link TEST_SLOT_DIR_ENV} and falls to a sandbox-local `/tmp/rmd-test-slots` (test-slot.ts `resolveTestSlotDir`):
- * a cold check that serialises against nothing on the host. Grant the ONE directory (lock records only, no credential,
- * no git config) and name it, plus the host's slot count, in the shell. Nothing outside the fleet (unset), and nothing
- * inside a test process, so a suite run in a fleet container builds the same argv as on a Mac.
  */
 export function codexTestSlotArgs(env: NodeJS.ProcessEnv = process.env): string[] {
   const dir = env[TEST_SLOT_DIR_ENV];
@@ -4081,21 +3872,12 @@ interface PrivateRegistryCodexProfile {
 }
 
 /**
- * W1-T11437: the TOML inline table a Codex permission profile's `network.domains` takes, built from the
- * SAME list the Claude sandbox's `allowedDomains` is pinned to (settings.ts `ALLOWED_NETWORK_DOMAINS`), so
- * both providers egress through one allowlist. Codex's `network_proxy` refuses every unlisted host with a
- * 403 CONNECT. Legacy `sandbox_workspace_write.network_access` cannot carry an allowlist at all: it is
- * either open egress or, with the proxy on, no egress.
  */
 export function codexNetworkDomains(domains: readonly string[] = ALLOWED_NETWORK_DOMAINS): string {
   return `{${domains.map((domain) => `${JSON.stringify(domain)}="allow"`).join(",")}}`;
 }
 
 /**
- * W1-T11437: a legacy Codex writer's sandbox. `:workspace` keeps the worktree and tmp writable and the
- * worktree's git config protected, exactly as `--sandbox workspace-write` did (measured in-container),
- * while its egress goes through Codex's allowlist proxy instead of `network_access=true`. The host test
- * slot and the native cache keep their `--add-dir` and are also granted here, so a profile never narrows them.
  */
 export function codexWriterProfileArgs(nativeCacheRoot: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
   const slot = env[TEST_SLOT_DIR_ENV] && !env.NODE_TEST_CONTEXT ? env[TEST_SLOT_DIR_ENV] : undefined;
@@ -4145,40 +3927,24 @@ function codexExecArgs(args: CodexSpawnArgs, config: Config, selection?: Pick<Pr
     ...(privateProfile === undefined ? [] : ["--profile", privateProfile.name, "--strict-config", ...privateProfile.overrides,
       ...(disposableReview || !readOnly ? ["--enable", "network_proxy"] : [])]),
     // W1-T2754: Codex exits 0 without output for an untrusted non-repo cwd; isolation probes then
-    // looked like parse failures. Task workers avoid this because their cwd is a git worktree.
-    //
     "-c", 'shell_environment_policy.inherit="core"',
     "-c", 'shell_environment_policy.exclude=["CODEX_HOME","OPENAI_API_KEY","ANTHROPIC_API_KEY"]',
     ...(nativeCacheRoot === undefined ? [] : ["-c", `shell_environment_policy.set.SWC_NATIVE_BINDING_CACHE=${JSON.stringify(nativeCacheRoot)}`]),
     // W1-T3135/W1-T3267 — THE CODEX LANE'S PROJECT-DOC ROUTE, AND BOTH FLAGS OR NEITHER.
-    // The generated AGENTS.md is the preferred, compact index; CLAUDE.md stays in the same list as
-    // the maintained fallback for a checkout that lacks the generated file. The cap is unchanged:
-    // without it, a fallback to CLAUDE.md can still truncate at Codex's smaller default. Falsifiers
-    // for the cap and fallback live in test/the-codex-lane-auto-loads-no-doctrine.test.ts and
-    // test/a-dispatched-codex-worker-loads-the-whole-file.test.ts.
     "-c", 'project_doc_fallback_filenames=["AGENTS.md","CLAUDE.md"]',
     "-c", `project_doc_max_bytes=${CODEX_PROJECT_DOC_MAX_BYTES}`,
     // W1-T15260: with no .git at or above cwd, disable the walk; Codex still reads cwd's instructions.
-    // A checkout subfolder (no .git in cwd itself) keeps the walk, exactly as before.
     ...(hasGitMarkerAtOrAbove(args.cwd) ? [] : ["-c", "project_root_markers=[]"]),
   ];
   // W1-T2748 narrows W1-T2754's trust bypass to the two call-site properties that make it safe:
-  // read-only tools and positive evidence that the cwd is not a Git worktree. The flag remains in
-  // this shared segment so fresh and resumed reviewers/probes cannot drift apart. A write-capable
-  // non-repository cwd receives no bypass and Codex refuses it before doing work.
   if (skipGitRepoCheck) shared.splice(2, 0, "--skip-git-repo-check");
   shared.push("--model", model);
   if (effort) shared.push("-c", `model_reasoning_effort=\"${effort}\"`);
   // `codex exec resume` accepts none of the fresh worker's workspace-write, cwd, or bounded-Git
-  // containment arguments. A resumed writer must therefore start fresh through the ordinary
-  // contained path below; the prompt already carries its predecessor's repair evidence. Read-only
-  // and disposable-review continuations retain the CLI resume form byte-for-byte.
   if (args.resumeSessionId && codexCanResume(args)) {
     return ["exec", "resume", ...shared, args.resumeSessionId, "-"];
   }
   // W1-T6148: NO `--add-dir` for the tree's git dir or common dir. A writer that could write either could
-  // plant config the host's authenticated push honours, so the harness commits for it instead
-  // ({@link commitCodexWriterEdits}).
   return [
     "exec",
     ...shared,
@@ -4193,13 +3959,6 @@ function codexExecArgs(args: CodexSpawnArgs, config: Config, selection?: Pick<Pr
 }
 
 /**
- * The read grants a private-registry Codex profile needs so Codex's own Linux sandbox can start: the
- * directory holding the native executable it re-execs (as `codex-linux-sandbox`, through PATH aliases)
- * and `$CODEX_HOME/tmp`, where it writes those aliases. Without them `":root"="deny"` hides the helper
- * and every sandboxed command fails `execvp codex-linux-sandbox` before running (2026-11-05).
- * Derived from the resolved executable, never a fixed install path: a node launcher (`codex.js`)
- * contributes its package's `vendor` dir and each sibling platform package's (`codex-linux-x64`…);
- * a native executable contributes its own directory. Read only: nothing here grants write.
  */
 export function codexPrivateProfileExecutableReads(codexBin: string, realCodexHome: string): string[] {
   const reads = new Set<string>();
@@ -4264,10 +4023,6 @@ async function withPrivateRegistryCodexProfile<T>(
       }
     }
     // A positive public read scope must never include the selected source or its invocation artifact.
-    // The file-backed profile alone was insufficient in a real exec tool call; the same public-only
-    // policy is therefore also supplied through supported CLI overrides. Neither surface names private paths.
-    // --add-dir also expands :workspace_roots. Its verified cache grant must remain disjoint
-    // from both private inputs, even though the public-only profile never names those inputs.
     const executableReads = codexPrivateProfileExecutableReads(resolveCodexBin(config), realpathSync(codexHome(config)));
     const grantRoots = nativeCacheRoot === undefined ? [...roots, ...executableReads]
       : [...roots, ...executableReads, directory(nativeCacheRoot)];
@@ -4279,11 +4034,6 @@ async function withPrivateRegistryCodexProfile<T>(
       ...[...roots].filter(root => root !== cwd && root !== slotRoot).map(root => [root, "read"] as [string, string]),
       ...executableReads.filter(root => !roots.has(root)).map(root => [root, "read"] as [string, string])]);
     // W1-T11550: with :root denied, the worktree's parent is a private writable tmpfs, so a write beside the worktree
-    // exits 0 and vanishes, and the containment probe can never see a denial. Denying the parent restores the OS error.
-    // A parent deny also hides any grant nested under it, so a layout with a grant beside the worktree keeps today's shape.
-    // W1-T11564: Codex reads AGENTS.md upward from cwd to the project root and aborts on a denied read, so only a git
-    // checkout root (where that walk stops) gets the deny; a plain probe directory keeps today's shape.
-    // W1-T15268: only a run that can write gets it; a reader's cwd is granted under it, so the deny hid its AGENTS.md.
     const parent = dirname(cwd);
     if (!readOnly && parent !== cwd && existsSync(join(cwd, ".git"))
       && !grantRoots.some(root => root !== cwd && isWithin(parent, root) && !isWithin(cwd, root))) {
@@ -4379,7 +4129,6 @@ export async function spawnCodexWorker(
   const selected = runtimeInstanceRegistryPrivateFile();
   if (selected !== undefined) {
     // Snapshot before withTempDir or the fresh-source read yields. Signals and callbacks retain their
-    // identity; caller-owned data cannot change the permission intent, child environment or prompt later.
     args = { ...args, tools: args.tools?.slice(), cashTools: args.cashTools?.slice(),
       sandboxReadRoots: args.sandboxReadRoots?.slice(), env: args.env && { ...args.env },
       containment: args.containment && { ...args.containment }, clockBound: args.clockBound && { ...args.clockBound } };
@@ -4519,20 +4268,9 @@ export const OPENWEIGHT_API_KEY_ENV = "RMD_OPENWEIGHT_API_KEY";
 export const FOUNDRY_CLAUDE_API_KEY_ENV = "RMD_FOUNDRY_CLAUDE_API_KEY";
 export const FOUNDRY_CLAUDE_ENDPOINT_ENV = "RMD_FOUNDRY_CLAUDE_ENDPOINT";
 /**
- * PRIMARY CONTROL: gpt-oss-120b is a reasoning model; 1,500 truncated a shard mid-string in the
- * live probe. The live cash union then recorded 54 replies truncated at the 5,000-token ceiling
- * (53 inbox drafts and one review). 8,000 is a bounded increase, not a removal: this exact value
- * still limits both context admission and the maximum cash reservation for every request.
  */
 export const OPENWEIGHT_MAX_COMPLETION_TOKENS = 8_000;
 /**
- * PRIMARY CONTROL (W1-T1266): the wall-clock bound on ONE cash request. Nothing else bounds a hung
- * one -- before this the `fetch` carried no `signal` at all, so a stalled Azure request held the
- * tool loop and its reservation for as long as the socket stayed open. It is not a backstop firing
- * after some other guard failed; it IS the guard.
- *
- * Generous on purpose: a reasoning model on a large prompt is legitimately slow, and a deadline
- * that fires early would refuse work the cap has already paid to reserve.
  */
 export const OPENWEIGHT_REQUEST_TIMEOUT_MS = 180_000;
 
@@ -4625,23 +4363,11 @@ export class OpenWeightRequestTimeoutError extends RmdError {
 }
 
 /**
- * Is this reply complete, or did the budget cut it off?
- *
- * `finish_reason` was never read. `length` means the model stopped because it ran out of completion
- * budget, and the content returned is a PREFIX -- indistinguishable, to every caller, from a
- * genuinely short answer. OPENWEIGHT_MAX_COMPLETION_TOKENS's own comment records a shard already
- * truncated mid-string at 1,500, so this is a measured failure mode rather than a hypothetical one.
- *
- * `stop` and `tool_calls` are the two complete outcomes. An ABSENT reason is treated as complete:
- * not every OpenAI-compatible endpoint sets it, and inventing a refusal from a missing field would
- * fail closed on deployments that work.
  */
 export function openWeightReplyIsTruncated(finishReason: unknown): boolean {
   return finishReason === "length";
 }
 /**
- * Adapter-owned output constraints for every OpenWeight lane. Each rule is conditional: the
- * adapter must not turn a code-review or prose task into a YAML-only task by accident.
  */
 /** Remove one outer Markdown fence; leave raw replies and all other content byte-identical. */
 export function openWeightUnfence(text: string): string {
@@ -4692,41 +4418,26 @@ export const FOUNDRY_HAIKU_PRICE: OpenWeightPrice = {
 
 export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
   // Azure Retail Prices API: Azure Deepseek Models / V4 Flash Inp/Outp/cached glbl Tokens,
-  // effective 2026-08-01. Reserve cached input at full input price pending W1-T10858.
   "DeepSeek-V4-Flash": {
     inputUsdPerMillion: 0.19, outputUsdPerMillion: 0.51, cachedInputUsdPerMillion: 0.028,
     reservationInputUsdPerMillion: 0.19, readAt: "2026-10-27",
   },
   // DeepSeek-V4.1-Flash was REMOVED from every cash table (W1-T15593): Microsoft retires the preview on
-  // 2026-12-15 with no replacement (model retirement schedule, read 2026-12-01). Its meter stem in
-  // cash-invoice-reconcile.ts is inert: the reconciler reads it only for a deployment the price table names.
-  // Azure Retail Prices API: Azure Kimi / K2.6 Thinking Inp/Outp glbl Tokens, effective
-  // 2026-05-01; K2.6 cached glbl Tokens effective 2026-07-01. Reserve full input rate.
   "Kimi-K2.6": {
     inputUsdPerMillion: 0.95, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.16,
     reservationInputUsdPerMillion: 0.95, readAt: "2026-10-27",
   },
   // Azure Retail Prices API: Azure Kimi / Kimi 3.1 Pro Inp Glbl, Kimi 3.1 Pro Outp Glbl, Kimi 3.1 Cached Inp Glbl
-  // 1M Tokens, effective 2026-11-01, read 2026-12-01 (the Direct-from-Azure family that bills K2.6, not the
-  // Fireworks or Baseten listings). Reserve the full input rate, as for every open-weight arm.
   "Kimi-K3.1-Pro": {
     inputUsdPerMillion: 2.3, outputUsdPerMillion: 11.5, cachedInputUsdPerMillion: 0.23,
     reservationInputUsdPerMillion: 2.3, readAt: "2026-12-01",
   },
   "claude-haiku-5-5": FOUNDRY_HAIKU_PRICE,
   // Azure serverless published rate. These are the two numbers this adapter has always used;
-  // they are unchanged, and are now this deployment's ROW rather than the provider's default.
   "gpt-oss-120b": { inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.6, readAt: "2026-09-14" },
   // W1-T3598: cheaper than gpt-oss-120b on BOTH axes (3x on input, 1.5x on output) and an
-  // Azure-OpenAI-family deployment, so it rides `openWeightEndpoint`'s existing
-  // `openai/deployments/...` route with no second endpoint shape.
   "gpt-5-nano": { inputUsdPerMillion: 0.05, outputUsdPerMillion: 0.4, unbilledAzureOpenAi429: true, readAt: "2026-09-15" },
   // gpt-5-mini was REMOVED, not demoted. Luna is cheaper on BOTH axes ($0.20/$1.20 vs
-  // $0.25/$2.00) and measurably more efficient -- on an identical trivial prompt Luna spent 0
-  // reasoning tokens where mini spent 64 of 76 -- so mini had no lane left where it was the right
-  // row. Keeping it trailing would have implied a fallback worth reaching; there is none.
-  // gpt-5.6-luna and gpt-5.6-terra price rows were retired with the cash ladder's predecessors (W1-T4081).
-  // Foundry Global Standard, 2026-09-24; requests above 272K input use long-context rates.
   "gpt-6-luna": {
     unbilledAzureOpenAi429: true,
     inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.5,
@@ -4743,9 +4454,6 @@ export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
     readAt: "2026-10-02",
   },
   // Azure Retail Prices API, product "Azure OpenAI GPT6", Global Standard, effective 2026-11-01, read on the
-  // host 2026-12-01: short context input 2, cached 0.10, output 10, cache write 2.50; long context input 4,
-  // cached 0.20, output 15, cache write 5 (per 1M). No meter states the long-context threshold, so -1 still
-  // reserves EVERY request at the long-context rate, as the Terra row does -- overbilling, never underbilling.
   "gpt-6.2-sol": {
     unbilledAzureOpenAi429: true,
     inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.1, cacheWriteUsdPerMillion: 2.5,
@@ -4755,9 +4463,6 @@ export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
     readAt: "2026-11-18",
   },
   // Global Standard, read 2026-10-27:
-  // https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-6-1-terra-now-generally-available-in-microsoft-foundry-build-agents-that-see/4567769
-  // No Microsoft threshold verified at https://azure.microsoft.com/en-us/pricing/details/cognitive-services/openai-service/.
-  // -1 selects long-context rates for EVERY request (including zero-input output receipts).
   "gpt-6.1-terra": {
     unbilledAzureOpenAi429: true,
     inputUsdPerMillion: 1, outputUsdPerMillion: 5, cachedInputUsdPerMillion: 0.05, cacheWriteUsdPerMillion: 1.25,
@@ -4821,30 +4526,8 @@ export function foundryClaudeLadder(
 export const FOUNDRY_CLAUDE_DAILY_CAP_USD = { normal: 5, squeezed: 10 } as const;
 
 /**
- * Per-deployment request TEMPERATURE, because a deployment may REFUSE a value rather than clamp it.
- * MEASURED 2026-09-15 against the live account with the adapter's own URL and api-version:
- * `gpt-oss-120b` answers `temperature: 0` with 200; `gpt-5-nano` answers it with HTTP 400
- * ("does not support 0 with this model. Only the default (1) value is supported").
- *
- * `null` means OMIT THE FIELD ENTIRELY -- not "send 1". The adapter must never assert a
- * temperature it has not measured, and an omitted field is the only way to say "whatever this
- * deployment's default is". W1-T3608.
- *
- * KEYED EXACTLY AS {@link OPENWEIGHT_PRICES}, and read by TABLE LOOKUP -- never a prefix or
- * substring match on the model id (W1-T2573): `gpt-5-nano` and `gpt-5.4-nano` are different
- * deployments with no guarantee of shared behaviour.
  */
 /**
- * Which structured-output modes each deployment can actually honour.
- *
- * MEASURED, NOT ASSUMED, with the adapter's own URL and api-version:
- *   gpt-oss-120b   returns MALFORMED JSON under the same field (the measurement that put
- *                  "Do not add `response_format` here" on spawnOpenWeightWorker)
- *   gpt-5-nano     unmeasured, so it declares nothing and may not be asked
- *
- * A DEPLOYMENT WITH NO ROW SUPPORTS NOTHING, and an unmeasured one is exactly that: the refusal
- * below is what stops a lane silently receiving prose where it required JSON, which is the failure
- * gpt-oss-120b already demonstrated.
  */
 export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly string[]>> = {
   // Clean json_object measured on the adapter's Azure route; Kimi remains undeclared.
@@ -4858,8 +4541,6 @@ export const OPENWEIGHT_REASONING_EFFORTS: Readonly<Record<string, readonly stri
   "DeepSeek-V4-Flash": ["low", "medium", "high"],
   "Kimi-K2.6": [],
   // Measured 2026-12-02 on the chat route the cash adapter uses (api-version 2024-10-21, top-level
-  // reasoning_effort): low, medium, high and max each returned 200 and finish "stop". Thinking is always on,
-  // so an omitted effort means max.
   "Kimi-K3.1-Pro": ["low", "medium", "high", "max"],
 };
 
@@ -4884,7 +4565,6 @@ export class OpenWeightUnsupportedResponseFormatError extends RmdError {
 }
 
 /** The `response_format` field for one request, or nothing. REFUSES rather than silently dropping
- *  an unsupported request: a caller that asked for JSON and quietly got prose is the exact failure
  *  gpt-oss-120b produced under json_object. */
 export function openWeightResponseFormatField(
   deployment: string,
@@ -4906,13 +4586,10 @@ export const OPENWEIGHT_TEMPERATURE: Readonly<Record<string, number | null>> = {
   "gpt-oss-120b": 0,
   "gpt-5-nano": null,
   // MEASURED 2026-09-16 with the adapter's own URL and api-version: `temperature: 0` returns
-  // HTTP 400 ("does not support 0 with this model. Only the default (1) value is supported"),
-  // byte-identical to nano's refusal. So the field is OMITTED, never sent as 0.
   "gpt-6-luna": null,
   "gpt-6.1-sol": null,
   "gpt-6.2-sol": null,
   // GA request shape, read 2026-10-27; omit temperature for Terra reasoning requests.
-  // https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-6-1-terra-now-generally-available-in-microsoft-foundry-build-agents-that-see/4567769
   "gpt-6.1-terra": null,
 };
 
@@ -4933,10 +4610,6 @@ export class OpenWeightUnshapedDeploymentError extends RmdError {
 }
 
 /**
- * The `temperature` fragment of a request body for one deployment: `{ temperature: n }` when the
- * deployment accepts an explicit value, and `{}` when it accepts only its own default. Spread into
- * the body so "omit" is expressible at all -- a deployment that refuses the field is not satisfied
- * by a null, and `temperature: undefined` still reads as an asserted key at some call sites.
  */
 export function openWeightTemperatureField(deployment: string): { temperature?: number } {
   if (!Object.prototype.hasOwnProperty.call(OPENWEIGHT_TEMPERATURE, deployment)) {
@@ -4958,8 +4631,6 @@ export class OpenWeightDeploymentNotFoundError extends RmdError {
 }
 
 /** W1-T10837 design (iii): `deployment` is named in `workerProviders.cashDeploymentEndpoints` but
- *  its own `keyEnv` is unset in the daemon environment. Distinct from the plain "requires
- *  RMD_OPENWEIGHT_API_KEY" refusal an UNMAPPED deployment gets: this deployment is NOT READY and
  *  must never fall back to the default key, which bills a different Azure account. */
 export class CashDeploymentNotReadyError extends RmdError {
   readonly deployment: string;
@@ -4980,7 +4651,6 @@ class CashHttpFailure extends RmdError {
 }
 
 /** W1-T10856: a 429 whose own request cannot fit the limit THE SAME RESPONSE reported. Waiting cannot
- *  help, so it carries no `retryAfterMs` and is never retried. A subclass, so every settlement rule
  *  that reads a 429 (the unbilled Azure OpenAI refusal) still sees one. */
 class CashCapacityShortfallFailure extends CashHttpFailure {
   constructor(source: string, readonly estimatedTokens: number, limitTokens: number) {
@@ -5211,10 +4881,6 @@ async function cashRequestJson<T>(input: {
 export const OPENWEIGHT_ABSENT_TTL_MS = 30 * 60_000;
 
 /**
- * W1-T12420: the surface a request uses on one model id. `text` is a Responses or chat reply with
- * output text (every worker path). `decisions` is a reply that gives a probability for each
- * declared option and no text (lib/decision-model.ts). One deployment name can serve both, so
- * state and figures are keyed by the model id AND its surface (docs/model-routing.md "Model surfaces").
  */
 export type ModelSurface = "text" | "decisions";
 export const MODEL_SURFACES: readonly ModelSurface[] = ["text", "decisions"];
@@ -5223,9 +4889,6 @@ export const MODEL_SURFACES: readonly ModelSurface[] = ["text", "decisions"];
 export interface OpenWeightAbsenceScope { surface?: ModelSurface; route?: string }
 
 /**
- * THE ONE KEY of the absence mark. A 404 on one surface never marks the other surface absent. The
- * text surface with no route keys by the deployment name alone, so every worker path reads and
- * writes the same entry it did before surfaces existed.
  */
 export function openWeightAbsenceKey(deployment: string, surface: ModelSurface, route?: string): string {
   if (surface === "text" && route === undefined) return deployment;
@@ -5260,10 +4923,6 @@ export type CashRequestOutcome =
     detail: string; latencyMs: number; reservedUsd: number; settledUsd: number; heldUsd: number; status?: number };
 
 /**
- * W1-T12413: ONE paid cash request for a caller that is not a worker. The same core as a worker
- * turn: reserve before transport (normal cap only), deadline and abort, 429 retry inside the
- * deadline, 404 absent mark, instance-registry check, late-receipt settlement. A refusal or a
- * failure is a result, never a throw.
  */
 export async function sendCashRequest(config: Config, input: CashTransportOptions & {
   deployment: string; path: string; body: string; source: string;
@@ -5341,8 +5000,6 @@ export async function sendCashRequest(config: Config, input: CashTransportOption
         const identity: CashRequestIdentity = { requestId, attemptId: prefix, provider: "cash", deployment: input.deployment, endpoint: cashEndpointIdentity(endpoint) };
         const atIso = clock.iso();
         // Normal posture. Only a decision request gets the real cap pair, so its share can use the
-        // squeeze-day cap when that cap is in force today (W1-T14846); every other caller is held to the
-        // normal figure alone and never reads the squeezed one (W1-T12413 criterion 3).
         const reserveConfig = input.source === DECISION_MODEL_CASH_SOURCE ? config : { ...config, dailyCapUsd: normalCapUsd };
         const reservation = reserveOpenWeightBudget(reserveConfig, { requestId, identity, deployment: input.deployment,
           requestBodyBytes, atIso, outputTokenCeiling: input.outputTokenCeiling, source: input.source, ...(input.price ? { price: input.price } : {}) });
@@ -5373,8 +5030,6 @@ export async function sendCashRequest(config: Config, input: CashTransportOption
 }
 
 /** READY = priced, shaped and context-sized, and not known absent. A successor can lead a ladder row
- *  before any of that is true; until it is, selection passes over it as if it were not listed.
- *  W1-T12420: readiness is a reading of the text surface, the one every worker and cash row uses, so
  *  a 404 on the decisions surface of the same deployment name never takes it out of selection. */
 export function openWeightDeploymentReady(deployment: string, nowMs = systemClock.now()): boolean {
   return (
@@ -5386,7 +5041,6 @@ export function openWeightDeploymentReady(deployment: string, nowMs = systemCloc
 }
 
 /** Successors listed in the cash ladder ahead of their deployment and price (W1-T4079). The one
- *  exemption from "every listed deployment is priced, shaped and bounded"; selection passes over them
  *  until {@link openWeightDeploymentReady}. Remove an id once its rows exist. */
 export const OPENWEIGHT_AWAITING_READINESS: ReadonlySet<string> = new Set();
 
@@ -5409,7 +5063,6 @@ export class OpenWeightUnpricedDeploymentError extends RmdError {
 }
 
 /** The one lookup. Every consumer of a price — the ledger's cost, the cap's reservation, its
- *  settlement — resolves through here, so none of them can quietly disagree about what a
  *  deployment costs. An absent row FAILS CLOSED; it never falls back to another row. */
 export function openWeightPriceFor(deployment: string): OpenWeightPrice {
   const row = isFoundryClaudeDeployment(deployment) ? FOUNDRY_CLAUDE_PRICES[deployment] : OPENWEIGHT_PRICES[deployment];
@@ -5430,8 +5083,6 @@ export function openWeightUsageUsd(deployment: string, promptTokens: number, com
 }
 
 /** W1-T5629: subscription tokens at the routed model's published BASE rate, never billed.
- * `notional_cost_usd` carries this; `costUsd` stays 0 for budgets/caps. Session totals cannot
- * select a per-request long-context tier. Input includes cache reads; unpriced models return
  * `undefined`, never 0 (see {@link CODEX_NOTIONAL_PRICES}). */
 export function codexNotionalCostUsd(model: string, tokens: { input: number; output: number; cacheRead: number }): number | undefined {
   if (!Object.hasOwn(CODEX_NOTIONAL_PRICES, model)) return undefined;
@@ -5466,8 +5117,6 @@ export function openWeightUtcDay(atIso: string): string {
 }
 
 /** One day's committed allowance. Unknown requests count at their full reservation.
- * Identity binds new receipts to their request, attempt, provider endpoint and deployment.
- * Rated usage and known unbilled refusals remain separate from invoice cash (W1-T10954).
  */
 export interface OpenWeightAllowanceState {
   utcDay: string;
@@ -5531,18 +5180,12 @@ export function openWeightReservationUsd(
   price: OpenWeightPrice = openWeightPriceFor(deployment),
 ): number {
   // `extraInputTokens` is input the request BODY does not contain, and it exists because the
-  // byte-bound argument above holds only while the body is the whole input. A server-side tool —
-  // `web_search` is the first — makes the provider fetch pages we never sent and bill them as
-  // input, so a caller that turns one on MUST declare a ceiling for what it may retrieve or the
-  // reservation silently stops being an upper bound. W1-T3558.
   const inputTokenCeiling = requestBodyBytes + Math.max(0, extraInputTokens);
   const rate = price.longContext && inputTokenCeiling > price.longContext.thresholdInputTokens ? price.longContext : price;
   return (inputTokenCeiling * (rate.reservationInputUsdPerMillion ?? price.reservationInputUsdPerMillion ?? rate.inputUsdPerMillion) + outputTokenCeiling * rate.outputUsdPerMillion) / 1_000_000;
 }
 
 /** Raised INSTEAD of sending a paid request. It is thrown before the transport, never after, so a
- *  caller that sees it knows no money was spent on the refused REQUEST; earlier turns of the same
- *  attempt may already have been paid and settled (W1-T13672: 2026-11-18 08:03Z, gpt-6-luna settled
  *  $3.4473 before its next turn was refused). */
 export class OpenWeightAllowanceExhaustedError extends RmdError {
   readonly committedUsd: number;
@@ -5562,9 +5205,6 @@ export class OpenWeightAllowanceExhaustedError extends RmdError {
         ? `decision-share limit (dailyCapUsd less the decision requests' unused share, ${posture} posture)`
         : `dailyCapUsd (fleet limit, ${posture} posture)`;
     // Kind "usage", the same discriminant `GhReadCadenceRefusal` carries: both are a LIMIT refusing
-    // a call that was otherwise well-formed, not a malformed request. Adopting the shared envelope
-    // rather than extending `Error` directly is what `test/error-subclass-census.test.ts` asks a new
-    // class to do — its ceiling is a ratchet, so a new direct subclass would have to raise it.
     super(
       "usage",
       1,
@@ -5779,12 +5419,10 @@ export function cashDraftFit(config: Config, input: CashDraftFitInput): CashDraf
 }
 
 /** How many times a compare-and-swap may lose its race before the reservation gives up. A loss
- *  needs a PEER to have committed between this call's read and its rename, so a handful of retries
  *  covers any realistic interleaving; the bound only stops a pathological peer spinning us forever. */
 export const OPENWEIGHT_ALLOWANCE_CAS_ATTEMPTS = 12;
 
 /** Fleet mode holds a SQLite write lock. Local mode stages beside the allowance and retries
- * when `beforeRename` finds bytes changed since the read; this alone is NOT interprocess CAS.
  * Reservations reach disk before transport, so restart still counts an interrupted request. */
 function mutateOpenWeightAllowance<T>(
   path: string,
@@ -5804,17 +5442,12 @@ function mutateOpenWeightAllowance<T>(
 
     const { next, result } = mutate(state);
     // TEST-ONLY seam, in the shape {@link import("./fs-race-safe.js").reclaimStaleLock}'s own
-    // `beforeDelete` already uses: a test runs a PEER's entire reservation here, inside this
-    // attempt's read-to-rename window, so the compare-and-swap below is exercised deterministically
-    // rather than by hoping two real processes happen to interleave.
     beforeCommit?.();
     const committed = writeAtomic(path, `${JSON.stringify(next)}\n`, {
       // The stage replaces the inode on every reservation and settlement. Preserve the private
-      // allowance mode across those renames instead of letting the process umask create 0644.
       mode: 0o600,
       tmpTag: "openweight-allowance",
       // THE COMPARE-AND-SWAP. Re-read the live file and refuse to commit unless it is still the
-      // exact bytes this attempt planned from.
       beforeRename: () => readFileIfExists(path) === snapshot,
     });
     if (committed) return result;
@@ -5827,7 +5460,6 @@ function mutateOpenWeightAllowance<T>(
 /** Reservations commit before transport; refusal commits nothing and the caller throws
  * {@link OpenWeightAllowanceExhaustedError} without making a paid request. */
 /** UTC-day cash ceiling, never spending authority. W1-T3692's blocked auction alone selects
- * `squeezed` when no subscription has readable headroom; routine affinity uses `normal`.
  * A number applies on every day. Reject an inverted pair: squeeze days must not buy less. */
 export function effectiveCashCapUsd(
   cap: number | { normal: number; squeezed: number } | null | undefined,
@@ -6013,9 +5645,6 @@ export interface OpenWeightSpawnArgs {
   runId?: string;
   taskId?: string;
   /** Opt-in structured output, e.g. "json_object". Honoured only by a deployment that
-   *  DECLARES it (OPENWEIGHT_RESPONSE_FORMATS); asking an undeclared one REFUSES before transport
-   *  rather than sending a field it mishandles. Absent means prose, which is every lane's default
-   *  and must stay so -- forcing JSON on a prose lane is the mistake OPENWEIGHT_OUTPUT_CONTRACT
    *  already warns about. */
   responseFormat?: string;
   /** Test-only override; production uses the global fetch implementation. */
@@ -6023,8 +5652,6 @@ export interface OpenWeightSpawnArgs {
   signal?: AbortSignal;
   streamObserver?: CodexSpawnArgs["streamObserver"];
   /** The request deadline, defaulting to {@link OPENWEIGHT_REQUEST_TIMEOUT_MS}. A seam ONLY so a
-   *  test can reach the aborted arm of the catch below: with the real 180s bound, covering it means
-   *  a test that waits three minutes, and an uncovered catch arm is how a refusal quietly stops
    *  refusing. Production passes nothing and gets the constant. */
   requestTimeoutMs?: number;
   /** Test-only override; production reads the daemon process environment. */
@@ -6034,15 +5661,9 @@ export interface OpenWeightSpawnArgs {
   /** Test-only check port for hosts without bubblewrap; production runs fixed argv in fresh user/network namespaces. */
   runCheck?: (input: OpenWeightCheckInput) => string | Promise<string>;
   /** Test-only clock port; production records duration from the system clock. `iso` rides beside
-   *  `now` because the daily allowance keys on a UTC calendar day, which is read off the ISO
    *  instant rather than re-derived from milliseconds. */
   clock?: Pick<Clock, "now" | "iso">;
   /**
-   * W1-T3880: when this spawn is USING a capability grant rather than a credential this lane
-   * already holds by default, the caller passes the grant store and the structured (never
-   * content-derived) use request here. Verified BEFORE `env`/the API key are even read below —
-   * "the last responsible moment" this file's own boundary can enforce. Absent for every existing
-   * caller, which is unaffected: no store, no verification, no change in behaviour.
    */
   capabilityGrant?: { store: CapabilityGrantStore; request: CapabilityUseRequest };
   /** Reconcile a bounded provider action against connector truth before returning the worker result. */
@@ -6085,11 +5706,6 @@ async function privateRegistryCashInvocation(
 }
 
 /**
- * W1-T3880: thrown by {@link spawnOpenWeightWorker} when a caller-supplied `capabilityGrant` use
- * request fails {@link verifyCapabilityGrant} — expired, revoked, replayed, wrong-audience, or an
- * operation outside the grant's own allowlist. `kind: "usage"` follows this file's own convention
- * for a request refused before anything is spawned (see `OpenWeightRequestTooLargeError` above),
- * so the process boundary's exit-code lookup needs no new case.
  */
 export class CapabilityGrantRefusedError extends RmdError {
   readonly code: string;
@@ -6101,8 +5717,6 @@ export class CapabilityGrantRefusedError extends RmdError {
 
 export interface OpenWeightWorkerResult {
   // W1-T3607: the canonical runtime provider id — "cash", never the deprecated "openweight" config
-  // spelling. No out-of-scope caller asserts this literal value (only import symbol names, which stay
-  // unchanged; see this task's PR body for the deliberate scoping).
   provider: "cash";
   /** W1-T4079: the deployment this attempt found absent (HTTP 404). */
   openWeightDeploymentAbsent?: string;
@@ -6143,15 +5757,12 @@ export interface OpenWeightWorkerResult {
   qualitySuspect: false;
   workerDurationMs: number;
   /** Brokered web search, metered apart from conversation tokens (W1-T3558). `webSearchUsd` is
-   *  INCLUDED in `costUsd` and in `budgetSettledUsd` — it is a breakdown of the bill, not an
-   *  addition to it. A refused search still counts in `webSearchRefused` and still costs, because
    *  the provider billed the attempt whatever we decided to do with its answer. */
   webSearchAttempted: number;
   webSearchAccepted: number;
   webSearchRefused: number;
   webSearchUsd: number;
   /** Attributable cash fields for the ledger. Money, not prompts: no request body, no response
-   *  text and no credential is carried here. `budgetRefused` is true only when the daily allowance
    *  refused this run BEFORE any paid request was made. */
   budgetHeldUsd: number;
   usageEstimateUsd: number | null;
@@ -6170,7 +5781,6 @@ export interface OpenWeightWorkerResult {
 type OpenWeightMessage = Record<string, unknown>;
 
 /** W1-T15906: one cash turn's request body, as the transport sends and sizes it: a Responses deployment's body from its
- *  conversation, else the chat body. The worker's turn loop builds every turn here, and the judge shadow's fit check
  *  builds the first turn here ({@link cashFirstTurnBody}), so both measure the same bytes. */
 export function openWeightTurnBody(model: string, effort: string, messages: readonly OpenWeightMessage[], tools: Array<Record<string, unknown>>,
   responseFormat: string | undefined, responses: CashResponsesConversation | undefined,
@@ -6216,22 +5826,16 @@ export const OPENWEIGHT_FUNCTIONS: Record<string, { name: string; description: s
 };
 
 /** The `--import` chain package.json's `test`/`test:ci` scripts load before any suite: tsx, then
- *  test/setup/tmp-hygiene.ts, which installs the temp-dir reaper and the no-live-remote guards. A
- *  `node --test` without it runs every fixture unguarded. The path is relative to the check's cwd,
- *  the worktree root (`--chdir cwd`). Parity with package.json is enforced by test.
  *  {@link openWeightCheckArgv} drops the setup import in a tree that has no such file. */
 export const TEST_SETUP_IMPORT = "./test/setup/tmp-hygiene.ts";
 export const TEST_PROCESS_GUARD_IMPORTS: readonly string[] = ["--import", "tsx", "--import", TEST_SETUP_IMPORT];
 
 /** Checks an open-weight worker may run, as fixed argv — never a command string (W1-T3617).
- *  NOTHING HERE MAY REACH THE NETWORK OR THE FORGE (no git/gh/curl/install): the worker produces a
  *  diff and the ORCHESTRATOR pushes, the boundary hooks/deny-floor.sh already enforces. */
 export const OPENWEIGHT_CHECKS: Readonly<Record<string, readonly string[]>> = {
   unit_test: ["node", ...TEST_PROCESS_GUARD_IMPORTS, "--test", "--test-reporter=tap"],
   typecheck: ["node_modules/.bin/tsc", "-p", "tsconfig.json", "--noEmit"],
   // READ-ONLY git, SUBCOMMAND PINNED. W1-T3572's "no git" meant no FORGE authority; these carry no
-  // push and no network, and are what the recon/diagnose prompts name. `git push` is absent, not
-  // one entry away. Caller args are contained PATHS, which resolve absolute and cannot be flags.
   git_log: ["git", "log", "--oneline", "-20"],
   git_status: ["git", "status", "--porcelain"],
   git_diff: ["git", "diff"],
@@ -6242,7 +5846,6 @@ export const OPENWEIGHT_CHECKS: Readonly<Record<string, readonly string[]>> = {
 export const OPENWEIGHT_READONLY_GIT_SUBCOMMANDS: readonly string[] = ["log", "status", "diff", "remote", "show"];
 
 /** PRIMARY CONTROL: wall-clock bound on one check. Nothing else stops a hung check process — the
- *  cash cap bounds spend, this bounds time — so this is what normally ends the loop, not a
  *  fallback behind some other limit. */
 export const OPENWEIGHT_CHECK_TIMEOUT_MS = 10 * 60_000;
 
@@ -6260,16 +5863,11 @@ export interface OpenWeightCheckInput {
 }
 
 /** Fixed checks inherit executable discovery and locale, never daemon credentials (including
- * the Azure key read before the tool loop). HOME/TMPDIR are private to prevent rediscovery.
- * The check table has no forge, shell or network command; add env only for a demonstrated
  * fixed-check need, never by copying process.env or the wider Claude/Codex environments. */
 export function openWeightCheckEnv(workerHome: string, env: NodeJS.ProcessEnv = process.env,
   extra: Record<string, string> = {}): Record<string, string> {
   for (const key of Object.keys(extra)) {
     // W1-T10837: widened to `RMD_CASH_.*_API_KEY$` so a MAPPED deployment's own key (and the
-    // existing shared `CASH_WEB_SEARCH_KEY_ENV`, the same shape) trips this boundary exactly like
-    // the default `RMD_OPENWEIGHT_API_KEY` always has -- design (iv) names the worker environment
-    // as one of the four places a cash key value must never reach.
     if (/^(ANTHROPIC_|RMD_OPENWEIGHT_API_KEY$|RMD_FOUNDRY_CLAUDE_API_KEY$|RMD_CASH_[A-Z0-9_]*API_KEY$|CLAUDE_CODE_OAUTH_TOKEN$|GH_TOKEN$)/i.test(key)) {
       throw new Error(`openWeightCheckEnv: credential/billing-boundary violation: ${key}`);
     }
@@ -6290,7 +5888,6 @@ export function openWeightCheckEnv(workerHome: string, env: NodeJS.ProcessEnv = 
 }
 
 /** Fixed-check bubblewrap mounts only the worktree, private home and read-only runtime,
- * never the host root. A fresh network namespace denies daemon, forge and public routes.
  * `argv` comes from the internal table, never model text. */
 export function openWeightCheckSandboxArgv(
   input: Pick<OpenWeightCheckInput, "argv" | "cwd" | "workerHome"> & { platform?: NodeJS.Platform },
@@ -6343,7 +5940,6 @@ interface CheckJudge {
 const loadCheckJudge = (): CheckJudge => createRequire(import.meta.url)("../../scripts/pure-test-pool.mjs") as CheckJudge;
 
 /** W1-T8380: a `node --test` check whose exit 0 left a file short of its own summary (a real `process.exit(0)`) is thrown
- *  as a red run: nonzero `status`, the judge's line in its output. The sandboxed child sees only the worktree, so the
  *  judge's tally reporter rides the argv as a `data:` URL and its stdout line is taken back off. */
 export async function runOpenWeightCheck(input: OpenWeightCheckInput): Promise<string> {
   const judge = input.argv.includes("--test") ? loadCheckJudge() : undefined;
@@ -6401,31 +5997,23 @@ export class OpenWeightUnlistedCheckError extends RmdError {
 }
 
 /** Fixed argv only: the model selects a NAME and supplies no arguments, including paths.
- * Containment via {@link openWeightContainedPath} did not satisfy CodeQL's command provenance
- * check; keep arguments internally derived (.github/codeql/codeql-config.yml excludes only tests).
- * W1-T6091: {@link openWeightUnitTestPlan} must append an explicit harness-selected suite list
- * from {@link selectOpenWeightUnitTestSuites}; consumer trees use changed tests/basename matches.
  * This is only the prefix: the model cannot scope unit_test itself. */
 export function openWeightCheckArgv(check: unknown, paths: unknown, cwd?: string): string[] {
   if (typeof check !== "string" || !Object.prototype.hasOwnProperty.call(OPENWEIGHT_CHECKS, check)) {
     throw new OpenWeightUnlistedCheckError(typeof check === "string" ? check : String(check));
   }
   // REFUSED, NOT IGNORED. A model told its scoped check ran, when the whole suite ran instead,
-  // would read the wrong result off a green — so an unusable argument is an error, never a no-op.
   if (paths !== undefined) {
     throw new OpenWeightUnlistedCheckError(`${check} with caller arguments — every check runs a FIXED argv`);
   }
   const argv = [...OPENWEIGHT_CHECKS[check]];
   // A CONSUMER REPO HAS NO SETUP FILE. Loading a missing `--import` fails before any test runs, so
-  // a tree without it runs exactly what main ran: tsx alone. Remudero's own tree always has it.
   const at = argv.indexOf(TEST_SETUP_IMPORT);
   if (cwd !== undefined && at > 0 && !existsSync(join(cwd, TEST_SETUP_IMPORT))) argv.splice(at - 1, 2);
   return argv;
 }
 
 /** The typecheck runs incremental against a buildinfo in the worker's private home — the sandbox's one writable bind
- *  besides the worktree, so it is never part of the diff — seeded from the canonical checkout's on first use. Same
- *  diagnostics as a cold check at about half its peak memory (lib/typecheck-buildinfo.ts). Harness-built: the model
  *  still supplies no argument. */
 export function openWeightIncrementalTypecheck(argv: readonly string[], cwd: string, workerHome: string): string[] {
   const buildInfo = join(workerHome, TYPECHECK_BUILDINFO_NAME);
@@ -6434,8 +6022,6 @@ export function openWeightIncrementalTypecheck(argv: readonly string[], cwd: str
 }
 
 // ── W1-T6091: THE unit_test CHECK RUNS THE DIFF'S AFFECTED SUITES ────────────────────────────
-// MEASURED 2026-10-06: the whole suite is ~21 min against OPENWEIGHT_CHECK_TIMEOUT_MS's 10, so a
-// whole-tree unit_test always timed out, at ~70 core-minutes a call, and left no ledger row.
 
 /** A tree with this marker uses the affected-suites model; consumers use the basename rule. */
 export const OPENWEIGHT_UNIT_TEST_SELECTOR_MARKER = "scripts/diff-class.mjs";
@@ -6443,7 +6029,6 @@ export const OPENWEIGHT_UNIT_TEST_SELECTOR_MARKER = "scripts/diff-class.mjs";
  *  cap below, forty suites is the most that plausibly finishes inside OPENWEIGHT_CHECK_TIMEOUT_MS. */
 export const OPENWEIGHT_UNIT_TEST_MAX_SUITES = 40;
 /** `--test-concurrency` for a harness-scoped run: node's default is cores-1, which on the fleet
- *  host is 7 suites at once per lane, each spawning git and tsx. W1-T6090's testRunConcurrency
  *  replaces this constant when it lands. */
 export const OPENWEIGHT_UNIT_TEST_CONCURRENCY = 2;
 /** Prefix that runs a scoped check below the daemon's own priority. */
@@ -6469,13 +6054,6 @@ function fullSelection(reason: string): AffectedSelection {
 }
 
 /**
- * The suites a worktree's diff against its merge base with origin/main affects, by the same
- * selector `preflight-author.mjs`'s authorSelection uses: the NARROW arm (changed tests, suites
- * naming a changed symbol or its src/ caller, path readers and namers) when every changed source
- * file names a symbol, else the floor. Every input is read from git and from files as DATA;
- * the census listings come from {@link HARNESS_ROOT}'s diff-class.mjs pointed at the worktree,
- * since the worktree's own copy is model-writable code this process must not execute.
- * Anything unreadable is a FULL selection naming why — never a narrower guess.
  */
 export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpawn = (file, args, opts) => {
   if (file !== "git") return defaultPreflightSpawn(file, args, opts);
@@ -6600,7 +6178,6 @@ export function openWeightUnitTestPlan(
 }
 
 /** {@link selectOpenWeightUnitTestSuites} in a child process, so its git reads and listings never
- *  block the daemon's event loop. It runs THIS checkout's code (cwd {@link HARNESS_ROOT}) with the
  *  check's credential-free env; a child that fails or overruns is a FULL selection naming why. */
 export async function selectOpenWeightUnitTestSuitesOffLoop(cwd: string, env: Record<string, string>): Promise<AffectedSelection> {
   const code = "const m = await import(process.argv[1]);" +
@@ -6649,7 +6226,6 @@ function ledgerRunCheck(
 }
 
 /** The one tool the adapter does NOT execute itself: the daemon brokers it. Declared to the model
- *  only when the operator has consented, so without consent `WebSearch` stays unimplemented and the
  *  refusal below fires exactly as it did before W1-T3558. */
 export const CASH_WEB_SEARCH_FUNCTION = {
   name: "web_search",
@@ -6670,7 +6246,6 @@ function openWeightTools(
     (tool) => OPENWEIGHT_FUNCTIONS[tool] === undefined && !brokered.includes(tool),
   );
   // Never silently drop a declared tool: the prompt may rely on it (for example triage's
-  // WebSearch), and a partial capability set would make the model fabricate a missing result.
   if (unsupported.length > 0) throw new Error(`openweight adapter does not implement declared tool(s): ${unsupported.join(", ")}`);
   return requested
     .map((tool) => (brokered.includes(tool) ? CASH_WEB_SEARCH_FUNCTION : OPENWEIGHT_FUNCTIONS[tool]!))
@@ -6690,7 +6265,6 @@ function openWeightTools(
 }
 
 /** W1-T6106: the open-weight write tools' path — contained like a read, and never the worktree's `.git`
- *  entry, which a host git call would otherwise follow. hooks/ stays writable: it is product source here, and
  *  the host never executes the worktree's copy. */
 export function openWeightWritablePath(cwd: string, candidate: unknown): string {
   const target = openWeightContainedPath(cwd, candidate);
@@ -6709,7 +6283,6 @@ function openWeightContainedPath(cwd: string, candidate: unknown): string {
   const target = resolve(root, candidate);
   let existing = target;
   // A declared Write may create nested paths. Resolve the nearest existing parent before the
-  // write, so a missing child cannot turn containment into an ENOENT bypass.
   while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing);
   const physical = realpathSync(existing);
   const rel = relative(root, physical);
@@ -6762,8 +6335,6 @@ async function executeOpenWeightTool(
     }
     case "run_check": {
       // W1-T3617. Argv BUILT FIRST, so an unlisted check refuses before anything spawns; execFileSync
-      // takes an array and never a shell, while runOpenWeightCheck puts even repository code in a
-      // fresh network namespace before it runs.
       const startedAt = ledger.clock.now();
       let argv = openWeightCheckArgv(args.check, args.paths, cwd);
       if (args.check === "typecheck") argv = openWeightIncrementalTypecheck(argv, cwd, workerHome);
@@ -6822,7 +6393,6 @@ async function executeOpenWeightTool(
         return { check: args.check, exitCode: 0, output: stdout.slice(-20_000), ...scoped };
       } catch (err) {
         // A FAILING CHECK IS A RESULT, NOT AN ERROR — the lane must read its own red. A refusal above
-        // still throws, because that is not a result.
         const e = err as { status?: number; code?: number | string; killed?: boolean; stdout?: string | Buffer; stderr?: string | Buffer };
         const out = `${String(e.stdout ?? "")}${String(e.stderr ?? "")}`;
         compilerOutput = out;
@@ -6854,13 +6424,6 @@ async function executeOpenWeightTool(
 }
 
 /**
- * Verify the boundary a cash worker actually receives, without asking a model to simulate a
- * shell it is never offered.  This is the cash counterpart to the subscription containment probe:
- * an outside-cwd write must be rejected by the same resolver `write_file` uses, while every
- * runnable command remains an internally-declared, shell-less, non-network argv.
- *
- * The check is deliberately executable at run time.  A CI-only census would not protect a daemon
- * that is running a mounted checkout whose capability table has drifted from the image.
  */
 export function assertOpenWeightToolBoundary(
   cwd: string,
@@ -6928,9 +6491,6 @@ export function assertOpenWeightToolBoundary(
 }
 
 /** W1-T3695 falsified W1-T3598's need for a separate non-OpenAI endpoint: DeepSeek-V4-Flash
- * returned HTTP 200 on both /models/chat/completions and this /openai/deployments/... route,
- * including tool calls, temperature: 0 and response_format: json_object (unlike gpt-5's 400).
- * W1-T10855: Azure Retail Prices API rows read 2026-10-27. Reservations retain full input rates
  * pending W1-T10858's invoice reconciliation; readiness alone never adds a cash ladder entry. */
 function openWeightEndpoint(config: Config, model: string): string {
   // Resolve this deployment's endpoint, falling back to the legacy config field.
@@ -6997,13 +6557,11 @@ function openWeightResult(input: {
     provider: "cash",
     sessionId: input.sessionId ?? "",
     // Keep the numeric budget surface conservative. Usage projections read tokenUsageState;
-    // held money and usage estimates are exposed separately and neither is an invoice.
     costUsd: input.budgetSettledUsd ?? input.actualCostUsd ?? (
       (input.promptTokens === 0 && input.completionTokens === 0
         ? 0
         : openWeightUsageUsd(input.model, input.promptTokens, input.completionTokens)) +
       // Brokered searches are billed on a DIFFERENT API than the conversation, so their tokens are
-      // not in `promptTokens`/`completionTokens` and pricing those alone would understate the run.
       (input.webSearchUsd ?? 0)),
     numTurns: input.turns,
     maxTurns: undefined,
@@ -7190,8 +6748,6 @@ export async function spawnFoundryClaudeWorker(
         output_config: { effort: selection.effort === "default" ? "medium" : selection.effort },
         ...(tools.length ? { tools } : {}),
         // W1-T14629: a run allowed a second turn resends its whole history, so top-level automatic caching lets
-        // each later turn read the earlier ones (0.05x-0.1x input) instead of paying for them again. A one-turn
-        // call has nothing to reuse and would only pay the write premium, so its body stays as it was.
         ...(maxTurns > 1 ? { cache_control: { type: "ephemeral" } } : {}),
       });
       const { envelope, attempt: { requestId, reservation } } = await cashRequestJson<CashBudgetAttempt>({
@@ -7356,10 +6912,6 @@ async function reconcileBoundedProviderAttempt(
 }
 
 /** Run one bounded OpenAI-compatible Azure conversation.
- *
- * `response_format` is now PER DEPLOYMENT, not forbidden outright. The original
- * prohibition was measured against gpt-oss-120b, which returns malformed JSON under json_object --
- * that deployment still declares no support and still refuses. The gpt-5.6 deployments answer it
  * correctly, so they declare it and a caller may opt in through `args.responseFormat`. */
 export async function spawnOpenWeightWorker(
   args: OpenWeightSpawnArgs,
@@ -7405,20 +6957,15 @@ export async function spawnOpenWeightWorker(
   let pendingReservation: CashBudgetAttempt | undefined;
   let azureOpenAi429Unbilled = false;
   // Metered SEPARATELY from conversation turns (W1-T3558). They share the day cap — one cap is the
-  // only way it bounds total Azure spend — but are counted apart so an operator can read what web
-  // access cost, and how often it was refused, without inferring it from a conversation total.
   let webSearchAttempted = 0;
   let webSearchAccepted = 0;
   let webSearchRefused = 0;
   let webSearchUsd = 0;
   // Identity for this run's reservations. The run id is not sufficient on its own: the tool loop
-  // sends one paid request PER TURN, and each needs its own settleable row.
   const runRequestPrefix = `${args.runId ?? args.taskId ?? "openweight"}-${startedAt}-${randomUUID()}`;
   let launched = false;
   try {
     // W1-T3880: verified FIRST, before `env`/the API key below are even read — a refused grant
-    // must never reach the point where a real credential is used on its behalf. `capabilityGrant`
-    // is absent for every caller that does not opt in, so this is a no-op until one does.
     if (args.capabilityGrant) {
       const verification = verifyCapabilityGrant(args.capabilityGrant.store, args.capabilityGrant.request);
       if (!verification.ok) {
@@ -7427,15 +6974,10 @@ export async function spawnOpenWeightWorker(
     }
     const env = args.env ?? process.env;
     // Built once, before any model tool call.  The Azure key stays in `env` for the HTTPS request
-    // below, but never crosses this distinct process boundary into `run_check`.
     const checkEnv = openWeightCheckEnv(args.workerHome, env, args.workerEnv);
     const webSearchConsented = cashWebSearchEnabled(config);
     const tools = openWeightTools(args.tools, webSearchConsented);
     // W1-T10837: THE ONE RESOLVER, read here for the key (and again below, beside price, for the
-    // endpoint -- see `openWeightEndpoint`). A deployment named in `cashDeploymentEndpoints` is
-    // NOT READY when its own `keyEnv` is unset: it must never borrow the default key, which bills a
-    // different account (design iii), so that case is a DISTINCT, named refusal rather than the
-    // plain "requires RMD_OPENWEIGHT_API_KEY" message an unmapped deployment gets.
     const cashTarget = cashDeploymentTarget(config, selection.model, env);
     if (!cashTarget.ok) {
       if (cashTarget.reason === "no-endpoint") throw new Error("cash provider requires workerProviders.cashEndpoint");
@@ -7452,15 +6994,9 @@ export async function spawnOpenWeightWorker(
     const maxTurns = args.maxTurns ?? 1;
     if (!Number.isInteger(maxTurns) || maxTurns <= 0) throw new Error("openweight maxTurns must be a positive integer");
     // BOTH PER-DEPLOYMENT LOOKUPS ARE RESOLVED ONCE, HERE, AND PRICE GOES FIRST. They are
-    // loop-invariant -- `selection.model` cannot change between turns -- but the ORDER is the
-    // load-bearing part, not the hoist: an unknown deployment must refuse on its missing PRICE
-    // row (W1-T3597's contract, "refuses before transport rather than borrowing a rate"), not on
-    // its missing request-shape row. Building the body first put the shape lookup ahead of the
-    // reservation and silently changed that refusal's message. W1-T3608.
     openWeightPriceFor(selection.model);
     const temperatureField = openWeightTemperatureField(selection.model);
     // Resolved ONCE, beside the temperature field and before the turn loop, so an unsupported
-    // request refuses before the first reservation rather than once per turn.
     const responseFormatField = openWeightResponseFormatField(selection.model, args.responseFormat);
     const endpoint = openWeightEndpoint(config, selection.model);
     const capacityEndpoint = cashDeploymentEndpoint(config, selection.model);
@@ -7562,17 +7098,12 @@ export async function spawnOpenWeightWorker(
       const message = payload.choices?.[0]?.message;
       if (!message) throw new Error("openweight response has no assistant message");
       // A TRUNCATED REPLY IS A NAMED FAILURE, NOT A SHORT ANSWER. Checked AFTER settlement above so
-      // the turn is still billed honestly -- the tokens were spent whether or not the answer is
-      // usable -- and before the content can be returned or appended to the conversation.
       if (openWeightReplyIsTruncated(payload.choices?.[0]?.finish_reason)) {
         throw new OpenWeightTruncatedReplyError(String(payload.choices?.[0]?.finish_reason), turnCompletionTokens);
       }
       const calls = Array.isArray(message.tool_calls) ? message.tool_calls as OpenWeightToolCall[] : [];
       for (const call of calls) observeWorkerToolLineage(toolLineage, { type: "tool_use", turnId: requestId, id: call.id, name: call.function?.name });
       // UNFENCED ONLY WHEN A STRUCTURED REPLY WAS ASKED FOR. A prose lane may legitimately contain a
-      // fenced code block as part of its answer, and unwrapping that would corrupt it; a lane that
-      // requested `responseFormat` asked for a document, so a fence around the whole reply is a
-      // wrapper rather than content.
       if (typeof message.content === "string") {
         text = args.responseFormat === undefined ? message.content : openWeightUnfence(message.content);
       }
@@ -7614,8 +7145,6 @@ export async function spawnOpenWeightWorker(
         }
         try {
           // `web_search` is the one declared tool this process does not execute: the daemon brokers
-          // it against a different API, with its own credential, and returns a document only when
-          // the provider actually searched and cited a source.
           content = name === CASH_WEB_SEARCH_FUNCTION.name
             ? JSON.stringify(
                 await brokerCashWebSearch({
@@ -7632,7 +7161,6 @@ export async function spawnOpenWeightWorker(
                     if (metered.accepted) webSearchAccepted += 1;
                     else webSearchRefused += 1;
                     // Folded into the run totals as well as reported apart: a caller reading only
-                    // `budget*Usd` must not see an understated bill.
                     budgetReservedUsd += metered.reservedUsd;
                     budgetSettledUsd += metered.settledUsd;
                     budgetHeldUsd += metered.heldUsd;
@@ -7673,7 +7201,6 @@ export async function spawnOpenWeightWorker(
     }, args);
     settleFailedReservation(error);
     // Preserve the transport/tool failure in the result's stderr + error flags; a failure must not
-    // collapse into an ordinary empty worker response for callers or the catch-erasure census.
     return reconcileBoundedProviderAttempt(
       openWeightResult({
         model: selection.model,
@@ -7694,8 +7221,6 @@ export async function spawnOpenWeightWorker(
         budgetSettledUsd,
         budgetHeldUsd,
         // A refusal is a distinct outcome from a transport failure: the refused request was never sent, so
-        // the operator can tell "we declined to spend" from "we spent and it failed". It refuses ONE request:
-        // earlier turns of this attempt may have been paid, and budgetSettledUsd carries them (W1-T13672).
         budgetRefused: error instanceof OpenWeightAllowanceExhaustedError,
         ...(error instanceof OpenWeightDeploymentNotFoundError ? { deploymentAbsent: selection.model } : {}),
         webSearchAttempted,
@@ -7711,13 +7236,6 @@ export async function spawnOpenWeightWorker(
 }
 
 /**
- * Reserve, perform and settle ONE brokered web search. The reservation commits BEFORE the request,
- * as a chat turn's does; what differs is the ceiling, since a search's input is not bounded by the
- * bytes we send (see {@link CASH_WEB_SEARCH_MAX_RETRIEVED_TOKENS}).
- *
- * SETTLEMENT FOLLOWS THE RECEIPT, NOT THE VERDICT: a refused search settles from its usage block
- * like an accepted one, because the provider billed it either way. Refusing an un-attributed
- * document does not refund the search that produced it.
  */
 async function brokerCashWebSearch(input: {
   args: Record<string, unknown>;
@@ -7734,10 +7252,8 @@ async function brokerCashWebSearch(input: {
   if (typeof query !== "string" || query.trim() === "") throw new Error("web_search query must be a non-empty string");
   const searchKey = input.env[CASH_WEB_SEARCH_KEY_ENV];
   // A declared-but-unusable tool must refuse loudly rather than return an empty result the model
-  // would read as "the web knows nothing about this".
   if (!searchKey) throw new Error(`web_search requires ${CASH_WEB_SEARCH_KEY_ENV} in the daemon environment`);
   // W1-T10837: THIS deployment's own endpoint (the search credential itself stays the daemon's
-  // single shared `CASH_WEB_SEARCH_KEY_ENV`, deliberately not per-deployment -- see that const's doc).
   const rawEndpoint = cashDeploymentEndpoint(input.config, input.model);
   const endpoint = cashWebSearchEndpoint(typeof rawEndpoint === "string" ? rawEndpoint : "", input.model);
   const body = JSON.stringify({ model: input.model, input: query, tools: [{ type: "web_search" }] });
@@ -7754,9 +7270,6 @@ async function brokerCashWebSearch(input: {
     });
   } catch (error) {
     // AN EXHAUSTED ALLOWANCE REFUSES THE SEARCH, NOT THE RUN, and it is metered as a refusal at
-    // zero cost: the model asked, we declined, and no request was sent. Letting the exhaustion
-    // escape would abort a worker that could still finish without the search, and leaving it
-    // uncounted would hide "we ran out of money" among the searches that merely failed.
     if (!(error instanceof OpenWeightAllowanceExhaustedError)) throw error;
     input.onMetered({ accepted: false, reservedUsd: 0, settledUsd: 0, heldUsd: 0 });
     return { error: `web_search refused (allowance): ${error.message}`, sources: [] };
@@ -7922,7 +7435,6 @@ async function spawnCodexWorkerInPrivateTemp(
     if (stdoutBytes > CODEX_WORKER_STDOUT_STREAM_BACKSTOP_BYTES) {
       exceedOutputBudget("stdout", CODEX_WORKER_STDOUT_STREAM_BACKSTOP_BYTES, stdoutBytes);
       // W1-T13868: the bytes still inside the budget are read after the limit's evidence is taken, so a complete
-      // reroute line among them names the served model however the chunks happened to split.
       if (room > 0) stdout.push(stdoutDecoder.write(chunk.subarray(0, room)), observedAt);
       return;
     }
@@ -8066,11 +7578,6 @@ async function spawnCodexWorkerInPrivateTemp(
 }
 
 // ── W1-T3718: THE REPAIR LADDER IS A FLEET STATE, NOT A PER-ATTEMPT LINE ────────────────────
-// MEASURED 2026-09-17: the fix rung could not spawn for ~90 minutes, every provider refusing and
-// both paid rungs switched off. The only trace was one `fix.spawn_infra_blocked` row among 731, so
-// the operator's sole symptom was red PRs that stopped moving. A stalled ladder is the repair
-// mechanism being OFF: one durable record with its first-seen instant, cleared by the first spawn
-// that succeeds, and read by the surfaces an operator already watches.
 
 /** The two paid rungs below the subscriptions, in the order `spawnWorker` tries them. */
 export type RepairLadderRungId = "cash" | "overflow";
@@ -8259,7 +7766,6 @@ export function priceRepairLadderRungs(
       dailyCeilingUsd = effectiveCashCapUsd(config.dailyCapUsd, { squeezed: terms.squeezed }) ?? null;
     } catch (error) {
       // An inverted cap pair is refused, never guessed: the rung is priced with NO ceiling and the
-      // price line carries the refusal's own words.
       dailyCeilingUsd = null;
       ceilingNote = (error as Error).message;
     }
