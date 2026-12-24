@@ -3335,7 +3335,7 @@
     "test/github/a-pr-is-not-armed-on-ci-that-missed-mains-change-to-its-own-files.test.ts": 2200,
     "test/github/a-pr-stacked-on-another-repository-waits-for-its-parent.test.ts": 1400,
     "test/github/a-product-instance-landing-takes-no-public-code-root.test.ts": 2400,
-    "test/github/a-ready-pull-request-goes-ahead-of-an-own-file-hold-once.test.ts": 1300,
+    "test/github/a-pull-request-that-cannot-merge-holds-back-none-that-can.test.ts": 1300,
     "test/github/a-refresh-before-a-review-starts-no-own-file-hold.test.ts": 1300,
     "test/github/a-refreshed-ops-task-head-reads-its-contract-from-the-ops-catalog.test.ts": 2200,
     "test/github/a-refreshed-passed-pr-holds-its-own-files.test.ts": 1400,
