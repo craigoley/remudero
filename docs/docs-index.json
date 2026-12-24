@@ -1700,6 +1700,12 @@
       "grepHint": "Alert inventory for js/useless-assignment-to-local"
     },
     {
+      "path": "docs/recon/daemon-memory-census-loop-stall.md",
+      "title": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)",
+      "summary": "STATUS: recon only. This change adds this file and nothing else; no code, cadence or policy changes.",
+      "grepHint": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)"
+    },
+    {
       "path": "docs/recon/direct-merge-update-failed-causes.md",
       "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
       "summary": "Read-only investigation. No code and no plan record changed.",
