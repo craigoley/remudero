@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Manifest = { files: Record<string, number> };
+// @ts-expect-error -- the script has no type declaration; the cast below states the shape this suite uses.
 const { shardSlice, deriveCandidates, runnableCandidates } = (await import("#scripts/clock-sweep.mjs")) as {
   shardSlice: (suites: string[], i: number, n: number, manifest?: Manifest) => string[];
   deriveCandidates: () => string[];
