@@ -89,13 +89,16 @@ function isUnresolvedCitationGrill(e: TriageSubject): boolean {
   );
 }
 
+/** W1-T17685: the one phrase every repeated-refusal summary carries; {@link isStaleProofRefusal} matches it. */
+export const REPEATED_REFUSAL_PHRASE = "PR open was refused twice in a row on the same proof";
+
 /** A stale-proof refusal (pr-open.ts): a filed proof already passes at the merge base and the
- *  recommendation is a plan-only proof amendment. */
+ *  recommendation is a plan-only proof amendment. W1-T17685: so is a second identical refusal, whatever its class. */
 function isStaleProofRefusal(e: TriageSubject): boolean {
   return (
     e.class === "BLOCKED" &&
     e.recommendation === "amend-proof" &&
-    e.summary.includes("a filed proof already passes at the merge base")
+    (e.summary.includes("a filed proof already passes at the merge base") || e.summary.includes(REPEATED_REFUSAL_PHRASE))
   );
 }
 
