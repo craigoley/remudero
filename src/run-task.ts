@@ -14278,9 +14278,12 @@ function* reapBranchesSteps(
   const unverifiedTips = new Set<string>();
   const eligible = facts.filter((f) => {
     if (f.prState !== "none" || f.namedInSource || isDeclaredBranchGuard(f.name)) return false;
-    if (liveHeads.get(f.name) === tipShaByName.get(f.name)) return true;
-    unverifiedTips.add(f.name);
-    return false;
+    if (liveHeads.get(f.name) !== tipShaByName.get(f.name)) {
+      unverifiedTips.add(f.name);
+      return false;
+    }
+    // Main alone proves that a tip in main holds no unmerged work, so no open PR's move or unread head keeps the branch.
+    return f.tipInMain !== true;
   });
   const candidateShas = new Set(eligible.map((f) => liveHeads.get(f.name)!));
   const containmentError = (why: string) => printError(`rmd reap-branches: PR-head containment: ${why}`);

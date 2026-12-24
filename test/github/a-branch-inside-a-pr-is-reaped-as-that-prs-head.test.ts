@@ -227,11 +227,12 @@ test("a stale tracking ref cannot certify that the live tip is in main", (t) => 
   assert.ok(!result.prune.deleted_branches.includes("base-alias"));
 });
 
-test("an unreadable containment walk preserves the main verdict and blocks pruning", (t) => {
-  const result = run(fixture(t, 0, true), { fail: "fetch", open: true });
-  assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
-  assert.ok(result.prune.withheld_branches.includes("base-alias"));
-  assert.deepEqual(result.prune.deleted_branches, []);
+test("an open PR that moves mid-pass, or an unreadable containment walk, holds only what main lacks", (t) => {
+  for (const opts of [{ open: true, movedOpen: true }, { open: true, fail: "fetch" }] as const) {
+    const result = run(fixture(t, 0, true), opts);
+    assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
+    assert.deepEqual(result.prune.deleted_branches, ["base-alias"], JSON.stringify(opts));
+  }
 });
 
 for (const fail of ["shallow", "fetch", "list", "walk", "metadata", "open", "claims"] as const) {
