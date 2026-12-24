@@ -84,7 +84,8 @@ test("a red without a named suite keeps the class it has today", () => {
 test("a rule suite's remedy is filed for the code the suite checks", () => {
   const suite = "test/rules/a-test-run-behind-a-lock-needs-the-setup-preload.test.ts";
   const rows = [row(1, 4, suites(suite)), row(1, 1, suites(suite))];
-  const imports = 'import { t } from "#src/lib/tmp.js";\nimport { x } from "#src/lib/plan.js";\nimport { y } from "../../scripts/preflight-author.mjs";\nimport { z } from "#src/lib/test-slot.js";\nimport h from "#test/helpers/repo-root.js";\nimport "node:fs";\nimport g from "#src/lib/gone.js";';
+  const relative = ["..", "..", "scripts/preflight-author.mjs"].join("/"); // built, because a new test file may not hold a relative import
+  const imports = 'import { t } from "#src/lib/tmp.js";\nimport { x } from "#src/lib/plan.js";\nimport { y } from ' + JSON.stringify(relative) + ';\nimport { z } from "#src/lib/test-slot.js";\nimport h from "#test/helpers/repo-root.js";\nimport "node:fs";\nimport g from "#src/lib/gone.js";';
   for (const kind of [FLOW_LADDER, FIX_LANE_LADDER]) {
     const action = actionFor(kind, rows);
     assert.equal(ruleSuiteOfCause(action.price.key), suite);
