@@ -825,10 +825,10 @@ const SEED_ROWS: readonly SeedRow[] = [
     meaning:
       "A new fix round (lane \"fix\") or build lane (lane \"build\") did not start, because the review width " +
       "was held by a shortage of host workers, CPU or memory (`width_reason`) and a green head had waited for review longer than one sweep cadence. " +
-      "One row per held spell: `waiting_heads` names the heads that waited and `oldest_wait_ms` the longest wait. " +
+      "One row starts each held spell, and a spell that lasts writes another every ten minutes with `held_ms`: `waiting_heads` names the heads that waited and `oldest_wait_ms` the longest wait. " +
       "No running worker is stopped and the budget is unchanged; the held work starts once no such head waits. " +
       "`hold: \"review-room\"` marks a build that would have taken a worker the waiting reviews want: `reviews_wanted` and " +
-      "`other_workers` of `host_worker_budget` are the counts it was held on.",
+      "`other_workers` of `host_worker_budget` are the counts it was held on, and `reviews_starting` the reviews with a lane that had not begun.",
     writer: ["decideReviewPrecedence", "reviewRoomHold"],
     outcomes: ["fix", "build"],
   },

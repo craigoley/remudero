@@ -340,7 +340,7 @@ import {
 import {
   buildHeldForHostMemorySince, flushLateSharedHostMemoryPass, flushSharedHostMemoryPass, openSharedHostMemoryPass, type SharedHostMemoryPass,
 } from "./lane-governor.js";
-import { fixChildPrecedenceHold, recordChildAdmissionReading, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
+import { BUILD_HOLD_MAX_READING_AGE_MS, fixChildPrecedenceHold, recordChildAdmissionReading, recordReviewStarted, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
 import {
   capacityDecisionText,
   publishReviewDemand,
@@ -25332,6 +25332,7 @@ export function trackInFlightReview(start: Promise<void> | ((registration: Revie
   );
   registration.laneId = `review-${++reviewLaneSeq}`;
   reviewLaneTransition(() => inFlightReviewRuns.set(held, registration));
+  if (registration.prNumber !== undefined) recordReviewStarted(registration.prNumber);
   inFlightReviewStops.set(held, stop);
   void held.finally(() => {
     if (inFlightReviewRuns.has(held)) reviewLaneTransition(() => inFlightReviewRuns.delete(held));
@@ -38011,6 +38012,16 @@ function recordLightPassPick(key: string, prNumber: number, pickedAtMs: number):
     if (outcome === "refused") lightPassReturnedHeads.add(key);
     if (lightPassUnstartedPicks.get(key)?.seq === seq) lightPassUnstartedPicks.delete(key);
   };
+}
+
+/** W1-T18562: the heads a light pass or refill gave a review lane whose review has not begun, so they want a worker and none
+ *  counts them yet. A pick ends when it starts, is refused or is released, however its pass ended. One that does neither
+ *  counts for {@link BUILD_HOLD_MAX_READING_AGE_MS} at most, so it holds no build for good. */
+export function lightReviewLanesNotStarted(nowMs: number): number {
+  const running = new Set([...inFlightReviewRuns.values()].map((review) => `${review.prNumber}@${review.headSha}`));
+  for (const work of childWork.values()) if (work.kind === "review") running.add(`${work.prNumber}@${work.headSha}`);
+  return [...lightPassUnstartedPicks].filter(([key, pick]) =>
+    !running.has(key) && nowMs - pick.pickedAtMs <= BUILD_HOLD_MAX_READING_AGE_MS).length;
 }
 
 /** W1-T17646: how long an unstarted pick holds its turn — the p95 of measured reservation-to-start waits (W1-T16879's
