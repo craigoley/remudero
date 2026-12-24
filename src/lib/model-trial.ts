@@ -49,6 +49,10 @@ export const HOLDOUT_BASELINE_SHARE = 0.25;
  *  promote. A provider fallback that answers for the candidate makes the two arms look alike. */
 const MAX_SERVED_OTHER_SHARE = 0.1;
 const MIN_SERVED_KNOWN_SHARE = 0.5;
+/** What a new trial's record names as `clearlyBetterMaxCostRatio`, and the most that any may (operator, 2026-12-24). A trial measures
+ *  subscription work only; the cash lane and the configuration canaries keep the shared ceiling.
+ *  PRIMARY CONTROL: above it no trial promotes by itself. */
+export const CLEARLY_BETTER_MAX_COST_RATIO = 3;
 /** The hash domain of the arm draw. Changing the formula is a new version, never an edit of this one. */
 const DRAW_DOMAIN = "model-trial/v1";
 const HOUR_MS = 3_600_000;
@@ -87,6 +91,9 @@ export interface ModelTrial {
     minPerArm: number;
     horizonHours: number;
     stopOn: string;
+    /** The most the candidate may cost, as a multiple of the baseline, and still win once it is clearly better. Absent: a candidate
+     *  above the shared ceiling never wins. */
+    clearlyBetterMaxCostRatio?: number;
   };
 }
 
@@ -203,6 +210,8 @@ export function parseModelTrials(source: string): ModelTrial[] {
       : !Number.isInteger(d.minPerArm) || d.minPerArm! < 1 ? "decision.minPerArm"
       : !(typeof d.horizonHours === "number" && d.horizonHours > 0) ? "decision.horizonHours"
       : !routingDayValid(d.stopOn ?? "") || d.stopOn! < trial.startedOn ? "decision.stopOn"
+      : d.clearlyBetterMaxCostRatio !== undefined && !(typeof d.clearlyBetterMaxCostRatio === "number" && d.clearlyBetterMaxCostRatio > 1
+        && d.clearlyBetterMaxCostRatio <= CLEARLY_BETTER_MAX_COST_RATIO) ? `decision.clearlyBetterMaxCostRatio (above 1, at most ${CLEARLY_BETTER_MAX_COST_RATIO})`
       : undefined;
     if (bad) throw new Error(`${MODEL_TRIALS_FILE}: trial ${String(trial.id)} has an invalid ${bad}`);
     seen.set(trial.id, trial.capability);
@@ -496,7 +505,10 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
   const ownModels = served.every((arm) => arm.ownModel);
   const delivered = ownModels && served.every((arm) => arm.recorded);
   const affordable = costRatio !== null && costRatio <= promotionCeiling("canaryMaxCostRatio");
-  const promote = noWorse === true && !harm && affordable && delivered;
+  // A dearer candidate wins only once the whole range of the live difference is above zero. Until then tasks split evenly: neither a
+  // close result nor the sealed builds put it in the lead at that cost.
+  const worthMore = costRatio !== null && costRatio <= (d.clearlyBetterMaxCostRatio ?? 0) && diff !== null && diff.lower > 0;
+  const promote = noWorse === true && !harm && (affordable || worthMore) && delivered;
   const near = (entry: TrialDifference | null): boolean => entry !== null && entry.estimate >= -d.nonInferiorityMargin / 2;
   const close = compared.every(near) && affordable && delivered;
   // The sealed builds stand in for the live tasks in the safety check only, on their own bound and cost, and never against live calls
@@ -559,7 +571,9 @@ export interface ModelTrialPublication {
   /** `safety`: an even split. `holdout`: the candidate is the default and the baseline keeps a random share. */
   stage: ModelTrialStage;
   defaultArm: ModelTrialArm;
-  rule: { registeredAt: string; primaryMetric: string; minPerArm: number; confidence: number; nonInferiorityMargin: number; intervalMethod: string };
+  rule: { registeredAt: string; primaryMetric: string; minPerArm: number; confidence: number; nonInferiorityMargin: number; intervalMethod: string;
+    /** Cost per task as a multiple of the baseline's: the most at which "no worse" wins, and the most at which "clearly better" does (null: never above the first). */
+    costLimits: { noWorse: number; clearlyBetter: number | null } };
   comparisons: Array<{
     role: "worker" | "reviewer-detection" | "reviewer-false-fail";
     kind: "concurrent-ab" | "judge-replay" | "paired-build";
@@ -621,6 +635,7 @@ export function modelTrialPublication(rows: readonly Row[], trial: ModelTrial, a
       registeredAt: `${trial.startedOn}T00:00:00.000Z`, minPerArm, confidence, nonInferiorityMargin,
       primaryMetric: `Tasks merged within ${horizonHours} hours of the model's first work, with no later fix round`,
       intervalMethod: "Asymptotic confidence sequence on the difference in rates, valid at every daily check",
+      costLimits: { noWorse: promotionCeiling("canaryMaxCostRatio"), clearlyBetter: trial.decision.clearlyBetterMaxCostRatio ?? null },
     },
     comparisons: [{
       role: "worker", kind: "concurrent-ab", paired: null,

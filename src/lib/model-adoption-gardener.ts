@@ -23,7 +23,7 @@ import { fixedClock, systemClock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import type { DeclinedGardenTarget, GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { loadMounts, mountsPath } from "./mounts.js";
-import { MODEL_TRIALS_FILE, MODEL_TRIAL_RESULT_STEP, parseModelTrials, type ModelTrial } from "./model-trial.js";
+import { CLEARLY_BETTER_MAX_COST_RATIO, MODEL_TRIALS_FILE, MODEL_TRIAL_RESULT_STEP, parseModelTrials, type ModelTrial } from "./model-trial.js";
 import { escapeGrepLiteral, renderAcceptanceBlock } from "./plan-pr-emitter.js";
 import type { spawnWorker } from "./worker.js";
 
@@ -233,7 +233,7 @@ export function trialRecordFor(release: Pick<ClaudeRelease, "model" | "incumbent
   if (template === undefined) throw new Error(`model adoption: ${TRIALS_PATH} holds no record whose rules a new trial can follow`);
   const { reviews, closed: _closed, ...rules } = template;
   return { ...rules, ...(release.capability === REVIEWING_CAPABILITY && reviews ? { reviews } : {}), id: `${release.model}-vs-${release.incumbent}`, capability: release.capability, startedOn: today,
-    decision: { ...template.decision, stopOn: fixedClock(Date.parse(today) + Date.parse(template.decision.stopOn) - Date.parse(template.startedOn)).iso().slice(0, 10) },
+    decision: { ...template.decision, clearlyBetterMaxCostRatio: CLEARLY_BETTER_MAX_COST_RATIO, stopOn: fixedClock(Date.parse(today) + Date.parse(template.decision.stopOn) - Date.parse(template.startedOn)).iso().slice(0, 10) },
     arms: { baseline: { ...template.arms.baseline, modelId: release.incumbent }, candidate: { ...template.arms.candidate, modelId: release.model } } };
 }
 
