@@ -859,6 +859,7 @@ import {
 // renderTraceChain/traceForward/traceReverse: only traceCommand read them, and it moved to
 // src/lib/report-commands.ts (W1-T2888); ghTraceGateway has a second caller here and stays.
 import { ghTraceGateway } from "./lib/trace.js";
+import { inCheckout, runSessionDraftPass, sessionDraftGit, sessionDraftsDue, type SessionDraftPorts } from "./lib/triage-session-drafts.js";
 import { CONVENTIONAL_LIMITS, checkCommitMessage, defaultPreflightSpawn, fitConventionalTitle, runPreflight, shapeCommitMessage, wrapBodyLines, type PreflightDeps, type PreflightSpawn } from "./lib/commit-message.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "./lib/plan-filing-fix-guard.js";
 import { resolveProjectPreflight, runProjectPreflight } from "./lib/ci-project-preflight.js";
@@ -27451,6 +27452,57 @@ export function withShardRepairs(stateDir: string, repairs: () => void | Promise
   }, { due: () => shardRepairsPending(stateDir) || (garden.due?.() ?? true) });
 }
 
+/** W1-T17902: the plan garden with the session draft pass in front of it: due while a draft waits, and a failed pass never skips the garden. */
+export function withSessionDrafts(drafts: SessionDraftPorts, garden: RegisteredGardenPass): RegisteredGardenPass {
+  return Object.assign(async () => {
+    try {
+      await runSessionDraftPass(drafts);
+    } catch (e) {
+      const reason = String((e as Error)?.message ?? e);
+      drafts.log("session_draft.waiting", { reason: `the pass failed: ${reason}` });
+    }
+    return garden();
+  }, { due: async () => {
+    try {
+      if (await sessionDraftsDue(drafts)) return true;
+    } catch (e) {
+      const reason = String((e as Error)?.message ?? e);
+      drafts.log("session_draft.waiting", { reason: `the pass could not look for drafts: ${reason}` });
+    }
+    return garden.due?.() ?? true;
+  } });
+}
+
+/** W1-T17902: the draft pass over this host's catalogs, id reservations and task files landing. */
+export function productionSessionDraftPorts(ctx: Pick<GardenBuildContext, "config" | "repoRoot" | "repo" | "log">,
+  mintOptions: Parameters<typeof ciLearningTaskIdMinter>[3]): SessionDraftPorts {
+  const { config, repoRoot, repo, log } = ctx;
+  const stateDir = join(config.root, "state");
+  let minter: ReturnType<typeof prepareGardenTaskIdMinter> | undefined;
+  const mint = () => (minter ??= prepareGardenTaskIdMinter(repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions));
+  return {
+    stateDir, stateRoot: config.root, repo, log,
+    destination: () => planDestinationRepository(stateDir),
+    git: sessionDraftGit,
+    catalog: async () => {
+      const publicPlan = await loadPlanAtRefAsync(repoRoot, relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith), "origin/main");
+      const ops = await readEscalationOpsSnapshot(stateDir);
+      if (ops?.outcome !== "ok" || ops.plan === undefined) throw new Error(`the ops catalog read ended ${ops?.outcome ?? "off"}`);
+      // A record can say queued for hours after its task merged; the credit store is what dispatch reads.
+      const credited = new Set(Object.keys(loadCreditStore(join(stateDir, "merge-credit.json"))));
+      const tasks = [...publicPlan.tasks, ...ops.plan.tasks].map((t) => (credited.has(t.id) ? { ...t, status: "merged" as const } : t));
+      return { tasks, byId: new Map(tasks.map((t) => [t.id, t])) };
+    },
+    pathExists: inCheckout(repoRoot),
+    reserve: async (at) => (await mint()).async(await taskFilesLandingBranchAsync({ owner: at.owner, repo: at.repo })),
+    release: async (taskId, reason) => (await mint()).releaseAsync?.(taskId, reason),
+    land: async (at, input) => {
+      const pin = (await sessionDraftGit(at)(["rev-parse", "refs/remotes/origin/main"])).trim();
+      return landOpsPlanTaskFiles({ repoRoot, stateRoot: config.root, log }, at, [input], pin);
+    },
+  };
+}
+
 /** `opened.json`'s value per blob: the PR url, or — once a closed-unmerged PR was replaced — the fresh PR and the one it replaced. */
 type ShardRepairOpened = string | { pr_url: string; reopened_from: string };
 
@@ -28304,7 +28356,8 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         const planDue = planPass.due!();
         return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || afterChecks.due() || census.due());
       });
-      return withShardRepairs(stateDir, () => runShardRepairPass(repairs), planAndOps, log);
+      return withShardRepairs(stateDir, () => runShardRepairPass(repairs),
+        withSessionDrafts(productionSessionDraftPorts(ctx, mintOptions), planAndOps), log);
     }
     case "backlog": {
       // A filing streak escalates once (gardener.ts), so a refused change reaches a person rather than looping.

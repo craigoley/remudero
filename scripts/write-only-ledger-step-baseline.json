@@ -1533,6 +1533,7 @@
     "scout.repeats_exchange_failed": "W1-T18568: one evidence row per exchange of repeated-fault requests that failed, naming the error; the next pass tries again and nothing decides on it.",
     "scout.repeats_read": "W1-T18568: what one daemon answered about its repeated endings, one row per answer; the scout's own inventory reads it back through the step's constant, to file a cause and to see whether it stopped.",
     "self_sync": "Records why the CLI admitted a detached checkout and which commits it compared. The freshness check returns its admission decision directly to the CLI.",
+    "session_draft.waiting": "W1-T17902: names why a session draft is not filed yet, for the operator; the feedback entry itself stays new, and the next pass reads that entry, not this row.",
     "sre_lane.declined": "W1-T14032: the audit row for a rejected incident the filing passed over, written once per new count; the pass decides from sre-lane-declined.json and nothing reads this row.",
     "sre_lane.dispositions_unread": "W1-T17899: why a hand review's pull request dispositions could not be read. The intervention row's own cause already says pull-request-disposition-unread, which readers use; this row keeps the error.",
     "sre_lane.unresolved_cleared": "W1-T14611: the marker that the SRE lane started again and closed that page; only its own escalation pair in escalation-catalogue.ts reads it, so a closed page is not closed twice.",

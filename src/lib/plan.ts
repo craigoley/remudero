@@ -800,7 +800,7 @@ function isCiLearningProposalShape(files: readonly string[]): boolean {
 }
 
 function isParkedMachineProposal(task: Task): boolean {
-  if (isFlowBlockerRemedyProposal(task)) return true;
+  if (isFlowBlockerRemedyProposal(task) || (isSessionDraftShape(task) && task.verify === "human" && task.status !== "blocked")) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
       (task.depends_on ?? []).length === 0 && (isExpiringFixtureDefuseShape(task) || isScoutDraftShape(task) || isCommentCompressionShape(task) || isRatchetHeadroomShape(task))) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
@@ -839,6 +839,14 @@ function isSelectorShadowStructuralShape(task: Task): boolean {
   const files = task.files ?? [];
   return task.origin?.startsWith("selector-shadow-structural:") === true && files.length === 2 &&
     files[0] === "src/lib/affected-suites.ts" && /^test\/(?:[\w-]+\/){0,2}affected-suites-selects-[\w.-]+\.test\.ts$/.test(files[1]!);
+}
+
+/** W1-T17902: the origin prefix of a record the host filed from a session's draft; the feedback entry's id follows it. */
+export const SESSION_DRAFT_ORIGIN = "session-draft:";
+
+/** A session's draft (W1-T17902): any shape a task may have, parked until the machine-filing judge rules on it. */
+function isSessionDraftShape(task: Task): boolean {
+  return task.author_class === "machine" && task.origin?.startsWith(SESSION_DRAFT_ORIGIN) === true;
 }
 
 /** A flake incident (W1-T6406): the one existing test file whose intermittent failure it names. */
@@ -2331,7 +2339,8 @@ export function machineFilingAdmissionViolations(
   }
 
   const newTestAllowed = isCommentCompressionShape(task) || isCiFrictionRemedyProposal(task) || isFlowBlockerRemedyProposal(task) || isJudgeReleasedFlowBlockerRemedy(task) ||
-    isSelectorShadowStructuralShape(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task) || (isRatchetHeadroomShape(task) && task.files!.length === 2);
+    isSelectorShadowStructuralShape(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task) ||
+    isSessionDraftShape(task) || (isRatchetHeadroomShape(task) && task.files!.length === 2);
   // A merge-driver remedy creates the repository's .gitattributes; no other declared non-test file may be new.
   const created = (path: string) => NEW_TEST_FILE.test(path) || (path === ".gitattributes" && isHotFileRemedyProposal(task));
   const declared = task.files ?? [];

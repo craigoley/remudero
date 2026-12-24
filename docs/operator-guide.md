@@ -885,6 +885,41 @@ reading the ops repository, and its tasks and feedback are no longer seen on thi
 The doctrine page for a hand filing says which commands to run in the destination:
 [file from the operator checkout](../doctrine/plan-and-task-hygiene/file-from-the-operator-checkout.md).
 
+#### File a task without an id
+
+A session that cannot reserve a task id sends the record as feedback, and the host files it (W1-T17902).
+Add one feedback entry to the plan destination in an ordinary plan pull request:
+
+```yaml
+# plan/feedback/fb-1798000000000-ab12cd.yaml
+id: fb-1798000000000-ab12cd
+ts: 2026-12-24T12:00:00.000Z
+raw: file this task
+attachments: []
+origin: cli
+status: new
+proposal_pr: null
+task_draft: |
+  - title: The wave counter shows the current wave
+    repo: remudero
+    # and the rest of one complete record, with no id
+```
+
+The daemon's plan garden reads the entry once it is on main. It checks the draft, reserves the id, and
+files the record at `verify: human` for the machine-filing judge. The entry then answers in `draft_outcome`:
+
+| `status` | `draft_outcome` | What to do |
+|---|---|---|
+| `accepted` | the task id | Nothing. The judge rules on the task before it can start. |
+| `rejected` | why the draft was refused | Correct the draft and send it in a new entry. |
+| `new` | absent | It waits. `session_draft.waiting` in the ledger names the cause, and the host tries again. |
+
+- The host writes `id`, `origin`, `verify`, `author_class`, `status`, `attempts` and `risk_ruling`, whatever the
+  draft says. It keeps the draft's `risk` only when that is higher than the declared files earn.
+- A draft that sets `expedite`, `operator_build` or another field only the operator grants is refused.
+- A declared file must exist, unless it is a new test. Any other new file needs a filing by hand.
+- A host files only the drafts for its own repository. A draft that names another `repo` stays `new`.
+
 For a hand build of an existing ops task, run this from the code worktree with your task ID to
 save the pull request body before pushing:
 
