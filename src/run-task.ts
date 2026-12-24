@@ -843,6 +843,7 @@ import {
   stagedTaskFileIds,
   stagedTaskFiles,
   stagedTaskFileOrigins,
+  stagedTaskFileTexts,
   taskFileOrigin,
   taskIdOfTaskFileText,
   taskFilesLandingBranchAsync,
@@ -3182,7 +3183,7 @@ import { branchCitationPattern, branchNamesFingerprint, containingPullState, dec
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
 import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
 import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js";
-import { planAmendmentReceipt, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
+import { planAmendmentReceipt, recordReplacedProof, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
 import { resolveOwnerRepoAt, resolveOwnerRepoAtAsync } from "./lib/owner-repo.js";
 import { mintProductTaskId, mintProductTaskIdAsync, planTextsAt, productIdFormat, taskIdNamespace, type ProductTaskIdMint, type TaskIdNamespace } from "./lib/task-id-namespace.js";
@@ -3352,10 +3353,13 @@ export function buildEscalationTriageRuntime(
             log: (step, extra = {}) => appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: e.taskId, step, ...extra }),
           }).draftRefusalAmendments!;
           // W1-T17657: a verified proposal for this head is written as the proof itself (and expedited), not as a pointer.
+          const proposal = proofProposals.get(e.taskId);
           const [result] = await draft([triageAmendmentCandidate(
-            { taskId: e.taskId, runId: e.runId ?? deps.runId, summary: e.summary, detail: e.detail },
-            proofProposals.get(e.taskId))]);
-          return planAmendmentReceipt(e.taskId, result);
+            { taskId: e.taskId, runId: e.runId ?? deps.runId, summary: e.summary, detail: e.detail }, proposal)]);
+          // W1-T17753: an amendment that was open already counts only when its own copy of the record lost the refused proof.
+          return planAmendmentReceipt(e.taskId, result?.outcome === "deduped" && proposal !== undefined
+            ? { ...result, proofReplaced: stagedTaskFileTexts(config.root).some(({ text }) => recordReplacedProof(text, e.taskId, proposal.oldProof)) }
+            : result);
         },
         rekick_once: (e) => {
           const receipt = `one dispatch requested for ${e.taskId}; clear its kick marker to undo`;
