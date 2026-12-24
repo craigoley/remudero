@@ -25521,6 +25521,12 @@ export function abandonInProcessReview(settled: Promise<void>): void {
   inFlightReviewStops.delete(settled);
 }
 
+/** W1-T18594: each review of this process, with every head it holds and when it was admitted. */
+export function inFlightReviewsNow(): Array<{ prNumber?: number; heads: string[]; admittedAtMs: number }> {
+  return [...inFlightReviewRuns.values()].map((review) => ({ prNumber: review.prNumber, admittedAtMs: review.admittedAtMs,
+    heads: [...new Set([...(review.headSha === undefined ? [] : [review.headSha]), ...(review.heldHeads ?? [])])] }));
+}
+
 export function inFlightReviewRunsNow(): Promise<void>[] {
   return [...inFlightReviewRuns.keys()];
 }

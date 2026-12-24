@@ -72,6 +72,7 @@ import {
 import type { RunResult } from "./run-result.js";
 import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
+import { overdueRestartHold } from "./overdue-restart-hold.js";
 import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
 import { EXTERNAL_DATA_VERDICT, INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
@@ -195,6 +196,7 @@ import {
   inFlightReviewCount,
   inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
+  inFlightReviewsNow,
   lightPassActionLengthsMs,
   lightReviewLanesNotStarted,
   installReviewLaneTransition,
@@ -7619,6 +7621,7 @@ export async function runDaemon(
   const logNotStaleFreshness = (freshness: DaemonFreshness | undefined): void => {
     if (!freshness || freshness.stale || !freshness.notStale) return;
     const outcome = freshness.notStale;
+    if (outcome.arm !== "unassessed") overdueRestart.clear(`no newer commit waits: ${outcome.arm}`);
     let pressureEvidence: Record<string, unknown> = {};
     if (outcome.arm === "dirty" && outcome.behind && outcome.newSha) {
       const nowMs = daemonClock.now();
@@ -7747,6 +7750,9 @@ export async function runDaemon(
   let freshnessDecidedAtMs: number | undefined;
   // W1-T18536: the advance of the newest decision that deferred a due restart only because work is in flight.
   let restartOnceIdle: Extract<DaemonFreshness, { stale: true }> | undefined;
+  // W1-T18594: with no standby to hand over to, a due restart that waited too long keeps new reviews from starting.
+  const overdueRestart = overdueRestartHold({ nowMs: () => daemonClock.now(), reviews: inFlightReviewsNow, log,
+    ledgerLines: () => deps.readLedgerLines?.() ?? [] });
   let safeHandoverDrain: { newSha: string; atMs: number; deadline: DrainDeadline } | undefined;
   // W1-T12231: the last score's change weight and stale reading, used with the current stall share to predict release.
   let freshnessOutlook: { weight: number; staleSinceMs: number } | undefined;
@@ -7819,6 +7825,7 @@ export async function runDaemon(
     sweepLiveness.restartWaiting = action === "defer" && decision.pressure >= bounds.threshold.value &&
       lifetimeEvidence.lifetime_ms >= lifetimeEvidence.effective_min_lifetime_ms;
     restartOnceIdle = sweepLiveness.restartWaiting && coalesce(onceIdle).action === "restart" ? freshness : undefined;
+    if (restartOnceIdle && deps.handoff?.enabled() !== true) overdueRestart.due(freshness.newSha, lanes.length);
     if (action === "restart") {
       freshnessDecidedAtMs ??= nowMs;
       if (handover?.safe && handoverDrain) {
@@ -8026,7 +8033,9 @@ export async function runDaemon(
     return false;
   };
   const restartAdmission: RestartAdmission = (kind, surface, candidateMs) => {
-    if (restartWindow === undefined) return likelyRestartAdmission(kind, surface, candidateMs);
+    // Asked here, not once per pass: a pass that outlives its reviews refills the freed lane through the same predicate.
+    if (restartWindow === undefined) return (kind === "review" || kind === "plan-review") && overdueRestart.holds()
+      ? false : likelyRestartAdmission(kind, surface, candidateMs);
     const lengthMs = kind === "dispatch-refill" ? candidateMs : restartWindow.lengths[kind];
     if (lengthMs === undefined) return true;
     const leftMs = restartWindow.deadlineMs - daemonClock.now();
@@ -8043,11 +8052,12 @@ export async function runDaemon(
     log("daemon.admission_held", { surface, kind, reason: "restart latched", time_left_ms: Math.max(0, leftMs), measured_length_ms: lengthMs });
     return false;
   };
-  const likelyAdmission: RestartAdmission = Object.assign(
-    (...args: Parameters<RestartAdmission>) => restartAdmission(...args),
-    { heldBy: "restart likely, and the work would outlast the predicted restart and its drain" });
-  const latchedAdmission = (): RestartAdmission | undefined =>
-    signalAdmissionHolds.get(deps) ?? (restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined);
+  const likelyAdmission: RestartAdmission = (...args) => restartAdmission(...args);
+  Object.defineProperty(likelyAdmission, "heldBy", { get: () => overdueRestart.holds()
+    ? "a due restart has waited too long: the running reviews finish, and none starts before it"
+    : "restart likely, and the work would outlast the predicted restart and its drain" });
+  const latchedAdmission = (): RestartAdmission | undefined => signalAdmissionHolds.get(deps) ??
+    (restartWindow ? restartAdmission : overdueRestart.holds() || restartLikely() ? likelyAdmission : undefined);
   // W1-T18477: a restart that is only LIKELY has not closed merging, so it drops no posted pass; a decided one does.
   // Declared before the lane starts: a pass left from before the boot is read at once.
   let preparedFreshnessExit: Promise<FreshnessPass> | undefined;
