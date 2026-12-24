@@ -52,11 +52,15 @@ export interface MergedHeadPorts {
   pullRequestEnded?: () => Promise<boolean>;
   /** The memory place the checks in this line share. */
   place?: StaticPlace;
+  sleep?: (ms: number) => Promise<unknown>;
 }
 
 const REASON_CAP = 600;
 const OUTPUT_CAP_BYTES = 64 * 1024 * 1024;
 const WORKTREE_KIND = "merged-head";
+/** How often a check in line looks whether another process still holds the lock: one small file read. */
+const LOCK_POLL_MS = 2_000;
+const sleepMs = (ms: number): Promise<unknown> => new Promise((resolve) => { setTimeout(resolve, ms).unref(); });
 /** BACKSTOP: the gate took 37 s on a busy host (#23093); one that never ends must not hold the check's lock. */
 const LEDGER_GATE_TIMEOUT_MS = 10 * 60_000;
 class NoAnswer extends RmdError {
@@ -197,6 +201,14 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
   }
 }
 
+const passListeners = new Set<(headSha: string) => void>();
+
+/** W1-T18721: calls `onPass` with each head whose check passes in this process, so its merge need not wait for the next sweep. */
+export function watchMergedHeadPasses(onPass: (headSha: string) => void): () => void {
+  passListeners.add(onPass);
+  return () => { passListeners.delete(onPass); };
+}
+
 const checks = new Map<string, { done: Promise<MergedHeadJudgement>; settled?: MergedHeadJudgement }>();
 
 /** The newest check in line for each lock file. A check asked for while another runs here starts when that one ends (W1-T18362):
@@ -222,17 +234,23 @@ async function checkUnderLock(lock: DrainLockHandle, clone: string, target: Merg
   }
 }
 
+/** W1-T18721: a check in line also waits while another process holds the lock. From 12-23 11:09Z to 12-24 18:20Z, 62 merge tries
+ *  were turned away by that, and each head then had no place in any line until a later sweep asked again. */
 async function checkInTurn(before: Promise<unknown>, clone: string, target: MergedHeadTarget, lockPath: string, ports: MergedHeadPorts): Promise<MergedHeadJudgement> {
   await before;
-  if (await hasEnded(ports)) return endedJudgement(target.headSha);
-  const lock = takeLock(lockPath, target.headSha);
-  return "verdict" in lock ? lock : checkUnderLock(lock, clone, target, ports);
+  for (;;) {
+    if (await hasEnded(ports)) return endedJudgement(target.headSha);
+    const lock = takeLock(lockPath, target.headSha);
+    if (!("verdict" in lock)) return checkUnderLock(lock, clone, target, ports);
+    if (lock.verdict !== "running") return lock;
+    await (ports.sleep ?? sleepMs)(LOCK_POLL_MS);
+  }
 }
 
 /**
  * The check for one head, one at a time across every process that shares `lockPath`, and in the order asked within this
- * one. With `wait` false the caller gets `running` and asks again on a later pass, so a sweep pass is never held; the
- * answer is handed over once. A pass is given only while {@link mergedHeadMoved} lets it count; the first time main
+ * one. With `wait` false the caller gets `running` and asks again on a later pass, so a sweep pass is never held; its
+ * check keeps a place in line even while another process holds the lock. The answer is handed over once. A pass is given only while {@link mergedHeadMoved} lets it count; the first time main
  * outruns one, the caller asks again.
  */
 export async function judgeMergedHead(clone: string, target: MergedHeadTarget, lockPath: string, wait: boolean, ports: MergedHeadPorts = {}): Promise<MergedHeadJudgement> {
@@ -244,13 +262,15 @@ export async function judgeMergedHead(clone: string, target: MergedHeadTarget, l
     let done: Promise<MergedHeadJudgement>;
     if (line === undefined) {
       const lock = takeLock(lockPath, target.headSha);
-      if ("verdict" in lock) return lock;
-      done = checkUnderLock(lock, clone, target, inLine);
+      if (!("verdict" in lock)) done = checkUnderLock(lock, clone, target, inLine);
+      else if (wait || lock.verdict !== "running") return lock;
+      else done = checkInTurn((ports.sleep ?? sleepMs)(LOCK_POLL_MS), clone, target, lockPath, inLine);
     } else done = checkInTurn(line.last, clone, target, lockPath, inLine);
     const started: { done: Promise<MergedHeadJudgement>; settled?: MergedHeadJudgement } = { done };
     lines.set(lockPath, { last: done, place });
     void done.then((judgement) => {
       started.settled = judgement;
+      if (judgement.verdict === "pass") for (const listener of passListeners) listener(target.headSha);
       if (lines.get(lockPath)?.last !== done) return;
       lines.delete(lockPath);
       place.release();

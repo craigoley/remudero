@@ -73,6 +73,9 @@ const isHold = (r: Row): r is Row & { reason: string } => typeof r.reason === "s
 const POINTER = /^ {2}# refusal-amendment \(.*(?:\n {2}# {3}.*)*/gm;
 /** The stamp refusal-amendment.ts writes into the pointer's head: `(<task>, run <run>, <iso>)`. */
 export const POINTER_STAMP_RE = /^ {2}# refusal-amendment \([^,]+, run [^,]+, (\d{4}-\d\d-\d\dT[\d:.]+Z)\)/;
+/** redesignEditRefusal's refusal of a rewrite of a proof that already resolves at a held head. */
+const HELD_HEAD_PROOF_REFUSAL = /^criterion \d+'s proof already resolves at /;
+const CHANGES_NOTHING = "the edit changes nothing";
 /** The head of the evidence line a shard's pointers make; every other evidence line is a held open pull request's. */
 const POINTER_EVIDENCE = "refusal-amendment pointer in the shard:";
 const MARKER = (signature: string) => `  # redesign: signature=${signature}`;
@@ -644,7 +647,7 @@ export function redesignEditRefusal(
     const commentOnly = commentOnlyGrepProofRefusal(proof, readTarget);
     if (commentOnly !== undefined) return `criterion ${criterion}'s proof is refused: ${commentOnly}`;
   }
-  if (edit.filesAdd.length === 0 && edit.proofs.length === 0 && !evidenceGrows(task, edit) && task.amendment?.includes(edit.amendment)) return "the edit changes nothing";
+  if (edit.filesAdd.length === 0 && edit.proofs.length === 0 && !evidenceGrows(task, edit) && task.amendment?.includes(edit.amendment)) return CHANGES_NOTHING;
   return undefined;
 }
 
@@ -971,13 +974,14 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         reason: `a trailerless PR has no task record to ${parsed.verdict}: ${parsed.edit.reason}` };
     } else if (parsed.verdict === "amend") {
       const task = plan.open.find((t) => t.id === candidate.id)!;
+      const holds = new Map<string, boolean | undefined>();
       const lint = async (edit: RedesignEdit) => {
-        const holds = new Map<string, boolean | undefined>();
         for (const { criterion, proof } of edit.proofs) {
           const current = task.acceptance?.[criterion - 1]?.proof;
           if (current === undefined || current === proof) continue;
           for (const head of candidate.heldHeads ?? []) {
-            holds.set(JSON.stringify([current, head]), await sources.proofResolvesAt?.(current, head));
+            const key = JSON.stringify([current, head]);
+            if (holds.get(key) === undefined) holds.set(key, await sources.proofResolvesAt?.(current, head));
           }
         }
         const dryRun = applyRedesignEdit(candidate.text, candidate.shard, edit, candidate.signature, "0000-00-00");
@@ -985,8 +989,25 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           { heads: candidate.heldHeads ?? [], resolves: (proof, head) => holds.get(JSON.stringify([proof, head])) }) ??
           ("refused" in dryRun ? dryRun.refused : sources.landingRefusal(candidate.shard, dryRun.text, pinnedBase));
       };
-      let edit = parsed.edit;
-      let refused = await lint(edit);
+      /** W1-T17354: the draft's rewrites of a proof that already resolves at a held head, with the head that resolves it. */
+      const resolvingRewrites = (edit: RedesignEdit) => edit.proofs.flatMap(({ criterion, proof }) => {
+        const current = task.acceptance?.[criterion - 1]?.proof;
+        const head = current === undefined || current === proof ? undefined
+          : (candidate.heldHeads ?? []).find((sha) => holds.get(JSON.stringify([current, sha])) === true);
+        return head === undefined ? [] : [{ criterion, head }];
+      });
+      /** The draft as it can land: one refused only for those rewrites keeps the rest. A second refusal is named beside the first. */
+      const judged = async (draft: RedesignEdit): Promise<{ edit: RedesignEdit; refused?: string; resolving: { criterion: number; head: string }[] }> => {
+        const refusal = await lint(draft);
+        if (refusal === undefined || !HELD_HEAD_PROOF_REFUSAL.test(refusal)) return { edit: draft, refused: refusal, resolving: [] };
+        const resolving = resolvingRewrites(draft);
+        const rest = { ...draft, proofs: draft.proofs.filter((p) => !resolving.some((r) => r.criterion === p.criterion)) };
+        const left = await lint(rest);
+        if (left === undefined) return { edit: rest, resolving };
+        return { edit: draft, refused: left === CHANGES_NOTHING ? refusal : `${refusal}\n${left}`, resolving };
+      };
+      let { edit, refused, resolving } = await judged(parsed.edit);
+      const onlyResolving = refused !== undefined && resolving.length > 0 && candidate.lintRedraft === undefined;
       // W1-T17534: this lint passed the last draft and the ops landing's plan preflight refused it, so a redraft is
       // repaired once against the violations that preflight named, beside whatever this lint finds in it now.
       if (candidate.lintRedraft !== undefined) {
@@ -999,7 +1020,10 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           prompt,
           "",
           "Your amendment draft was refused. Return one corrected REDESIGN amendment, preserving every claim.",
-          "Use distinct per-criterion test titles or greps on those titles for proofs.",
+          ...resolving.map(({ criterion, head }) =>
+            `Criterion ${criterion}'s current proof already resolves at the held head ${head}: leave it unchanged and do not list it in proofs.`),
+          onlyResolving ? "Change something else the record needs: files_add, a ledger_evidence ask, or the amendment text."
+            : "Use distinct per-criterion test titles or greps on those titles for proofs.",
           "files_add may name only existing files or new tests. All earlier path restrictions still apply.",
           "",
           "REFUSED DRAFT",
@@ -1008,9 +1032,9 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           "PLAN LINT REFUSAL",
           refused,
         ].join("\n")));
-        if (repair.verdict === "amend") edit = repair.edit;
-        const repairRefusal = repair.verdict === "amend" ? await lint(edit)
-          : `repair returned ${repair.verdict} (${"reason" in repair ? repair.reason : repair.edit.reason})`;
+        let repairRefusal: string | undefined;
+        if (repair.verdict === "amend") ({ edit, refused: repairRefusal } = await judged(repair.edit));
+        else repairRefusal = `repair returned ${repair.verdict} (${"reason" in repair ? repair.reason : repair.edit.reason})`;
         refused = repairRefusal === undefined ? undefined : `Initial draft refused\n${refused}\nRepair refused\n${repairRefusal}`;
       }
       outcome = refused === undefined

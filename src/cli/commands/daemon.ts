@@ -150,6 +150,7 @@ import { asyncGit, checkReviewerCodeFreshnessAsync, testRunnerOnItsOwnCheckout }
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, isRecyclePauseDetail, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
 import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, watchPostedPasses, wireSweepWakeToDaemon, type SweepWakeWiring } from "../../lib/github-event-wake.js";
+import { watchMergedHeadPasses } from "../../lib/merged-head-check.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
 import { createLiveMergeHold, createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
 import { startInstallationTokenRefresh } from "../../lib/github-app.js";
@@ -3402,7 +3403,8 @@ export async function daemonCommand(
           refillRunsAsChild: () => runChildModeIsOn(childPolicy, childModeTracker.evidence).on && !flagValue(rest, "--plan"),
         } : {}),
         runOne: (taskId, runOptions) => runFailureWatch.watch(taskId, async () => {
-          const childOptions = { planPath: target.planPath, owner: target.owner, allowStale, skipGitSync: !!flagValue(rest, "--plan"), handOffAtPrOpen: true, pairedTrialHost: "daemon" } as const;
+          const childOptions = { planPath: target.planPath, owner: target.owner, allowStale, skipGitSync: !!flagValue(rest, "--plan"), handOffAtPrOpen: true, pairedTrialHost: "daemon",
+            ...(runOptions?.comparisonHold === undefined ? {} : { comparisonHold: runOptions.comparisonHold }) } as const;
           // W1-T9087: each dispatch asks the mode; under `auto` that is the evidence's current answer, ledgered when it changes.
           const dispatchPolicy = readRunChildPolicy(childPolicy);
           const dispatchMode = dispatchPolicy.mode === undefined ? undefined : runChildModeFor(dispatchPolicy.mode, childModeTracker.evidence());
@@ -3431,6 +3433,7 @@ export async function daemonCommand(
             config,
             allowStale,
             pairedTrialHost: "daemon",
+            comparisonHold: runOptions?.comparisonHold,
             skipGitSync: !!flagValue(rest, "--plan"),
             owner: target.owner,
             onRunCreated: runOptions?.onRunCreated,
@@ -3733,7 +3736,8 @@ export async function daemonCommand(
         // interruptible clock with a heartbeat ticker could consume a wake without reconciling.
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         sleepUntilSweepWake: githubEventWake.sleep,
-        watchPostedPasses: (onPass) => watchPostedPasses(config.root, onPass, log).close, // W1-T18328
+        // W1-T18328; W1-T18721: a head whose merge with main just passed its check takes the same lane.
+        watchPostedPasses: (onPass) => { const posted = watchPostedPasses(config.root, onPass, log), unwatch = watchMergedHeadPasses(onPass); return () => { posted.close(); unwatch(); }; },
         acknowledgeSweepWake: () => {
           // W1-T14893: the refill reader sees each wake the full sweep consumes.
           refillReader?.observeWake(readSweepWakeMarker(wakeMarkerPath));
