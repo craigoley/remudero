@@ -256,7 +256,7 @@ const ACKNOWLEDGEMENT_PATH_LIMIT = 50;
 
 const refusedPlanPrTrees = new Map<string, PlanPrPreflightResult>();
 
-type PlanPrPreflightAsk = { commitSha: string; pr: { title: string; body: string; headRef?: string } };
+type PlanPrPreflightAsk = { commitSha: string; pr: { title: string; body: string; headRef?: string; fleetLint?: true } };
 type PlanPrPreflightFn = (commitSha: string, pr: PlanPrPreflightAsk["pr"]) => PlanPrPreflightResult;
 type PlanPrPreflightAsyncFn = (commitSha: string, pr: PlanPrPreflightAsk["pr"]) => PlanPrPreflightResult | Promise<PlanPrPreflightResult>;
 /** W1-T5672: a child-process ask; the sync driver runs `run`, the async one awaits `runAsync` so the loop turns meanwhile. */
@@ -3365,6 +3365,11 @@ function landingWaitChanged(stateRoot: string, branch: string, state: Record<str
   return true;
 }
 
+/** Why a preflight with no verdict holds the landing: the check that could not run (W1-T17810), or the spent budget. */
+const noVerdictText = (findings: PlanPrPreflightResult["failures"]): string => {
+  const held = findings.find((f) => f.couldNotRun);
+  return held === undefined ? "the plan preflight ran out of its budget" : `[${held.check}] ${held.firstLine}`;
+};
 /** As W1-T5531: a red is main's when every failing check reads the plan tree and fails on main alone too. */
 function taskFileRedIsMainCaused(failures: PlanPrPreflightResult["failures"], base: PlanPrPreflightResult["failures"]): boolean {
   return readsOnlyPlanTree(failures) && failures.every((f) => base.some((b) => b.check === f.check));
@@ -3815,7 +3820,7 @@ function* taskFilesLandingSteps(
       if (green) return green;
       const known = refusedPlanPrTrees.get(key);
       const commitSha = yield* commitOf(treeSha, files.map((f) => f.relPath));
-      let verdict: TaskFilesVerdict = known ?? (yield { commitSha, pr: { title: kind.prTitle, body, headRef: kind.branch } }) as PlanPrPreflightResult;
+      let verdict: TaskFilesVerdict = known ?? (yield { commitSha, pr: { title: kind.prTitle, body, headRef: kind.branch, fleetLint: true } }) as PlanPrPreflightResult;
       if (!known) planPrPreflightAllows(verdict, { lane, branch: kind.branch, log: opts.log });
       if (!verdict.ok) {
         refusedPlanPrTrees.set(key, verdict);
@@ -3878,7 +3883,7 @@ function* taskFilesLandingSteps(
       try {
         const sha = yield* freshMain();
         const onBase = mainPreflight?.sha === sha ? mainPreflight.onBase
-          : (yield { commitSha: sha, pr: { title: kind.prTitle, body: taskFilesPrBody([]) } }) as PlanPrPreflightResult;
+          : (yield { commitSha: sha, pr: { title: kind.prTitle, body: taskFilesPrBody([]), fleetLint: true } }) as PlanPrPreflightResult;
         if (onBase.timedOut === undefined) mainPreflight = { sha, onBase };
         return { mainRed: verdict.ownRecordsRed?.onMain ?? taskFileRedIsMainCaused(verdict.failures, onBase.failures), base: onBase };
       } catch (e) {
@@ -3957,7 +3962,7 @@ function* taskFilesLandingSteps(
       }
       const verdict = yield* verdictOf(files);
       if (verdict.timedOut !== undefined) {
-        refusal("the atomic landing preflight timed out", { failures: verdict.timedOut, timedOut: true });
+        refusal(`the atomic landing waits: ${noVerdictText(verdict.timedOut)}`, { failures: verdict.timedOut, timedOut: true });
         continue;
       }
       if (!verdict.ok) {
@@ -4052,7 +4057,12 @@ function* taskFilesLandingSteps(
         continue;
       }
       if (verdict.timedOut !== undefined) {
-        yield* refuse("the plan preflight ran out of its budget, so the file was not staged", { failures: verdict.timedOut, timedOut: true });
+        const reason = `${noVerdictText(verdict.timedOut)}, so the file was not staged`;
+        // W1-T17810: a spent budget has its own row; a check that cannot run is said once for each change of cause.
+        if (verdict.timedOut.some((f) => f.couldNotRun) && landingWaitChanged(stateRoot, `${kind.branch}#preflight_could_not_run`, { reason })) {
+          opts.log?.("task_files_landing.waiting", { branch: kind.branch, reason, files: [relPath] });
+        }
+        yield* refuse(reason, { failures: verdict.timedOut, timedOut: true });
         continue;
       }
       if (queued().some((f) => f.atomicPaths !== undefined && f.relPath === relPath)) {
@@ -4387,7 +4397,7 @@ function* taskFilesLandingSteps(
       verdict = yield* verdictOf(landing);
       if (!verdict.ok) return hold(`the files that pass alone fail together: ${refusalText(verdict.failures)}`);
     }
-    if (verdict.timedOut !== undefined) return hold("the plan preflight ran out of its budget, so the landing waits");
+    if (verdict.timedOut !== undefined) return hold(`${noVerdictText(verdict.timedOut)}, so the landing waits`);
 
     // W1-T13209: the preflight takes minutes and another caller may have opened the pull request meanwhile.
     const sealedAfter = yield* sealed();

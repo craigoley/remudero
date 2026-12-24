@@ -694,6 +694,24 @@ export function missingFixtureSourceMaps(output, cwd = process.cwd()) {
 }
 
 const RAW_REPORT = /^coverage-\d+-\d{13}-\d+\.json$/;
+const QUOTED_FILE_URL = Buffer.from('"file://');
+const QUOTE = 0x22;
+const BACKSLASH = 0x5c;
+
+/** W1-T17938: every distinct quoted file URL in a report's bytes, as `/"file:\/\/[^"\\]+"/g` finds them in its text.
+ *  Decoding a report to text costs several times the read, and a shard holds about 16 GB of them. */
+export function quotedFileUrls(bytes) {
+  const urls = new Set();
+  for (let start = bytes.indexOf(QUOTED_FILE_URL); start !== -1;) {
+    const first = start + QUOTED_FILE_URL.length;
+    let end = first;
+    while (end < bytes.length && bytes[end] !== QUOTE && bytes[end] !== BACKSLASH) end += 1;
+    const quoted = bytes[end] === QUOTE && end > first;
+    if (quoted) urls.add(bytes.toString("utf8", start + 1, end));
+    start = bytes.indexOf(QUOTED_FILE_URL, quoted ? end + 1 : end);
+  }
+  return urls;
+}
 
 /** Every script in the raw reports whose source map names a deleted source, both outside `cwd` (W1-T17137). Node names
  *  one per failed report and each rebuild takes minutes, so the repair looks for all of them before its first rebuild.
@@ -705,8 +723,7 @@ export function deletedFixtureSourceMaps(rawDir, cwd = process.cwd(), drop = und
   const known = new Map();
   const gone = (url) => {
     let answer = known.get(url);
-    // The key is a copy: `url` is a slice of a report's text, and a kept slice keeps that whole text in memory.
-    if (answer === undefined) known.set(Buffer.from(url).toString(), answer = outsideTree(url, root) && !existsSync(fileURLToPath(url)));
+    if (answer === undefined) known.set(url, answer = outsideTree(url, root) && !existsSync(fileURLToPath(url)));
     return answer;
   };
   const named = drop?.named ?? [];
@@ -714,17 +731,17 @@ export function deletedFixtureSourceMaps(rawDir, cwd = process.cwd(), drop = und
   for (const name of readdirSync(rawDir)) {
     if (!RAW_REPORT.test(name)) continue;
     const path = join(rawDir, name);
-    const text = readFileSync(path, "utf8");
+    const bytes = readFileSync(path);
     if (drop) {
       drop.reports += 1;
-      drop.bytes += text.length;
+      drop.bytes += bytes.length;
     }
-    const holdsNamed = named.some((script) => text.includes(JSON.stringify(script)));
-    // Parsing every report is slow, and most name no deleted file at all.
-    if (!holdsNamed && ![...new Set(text.match(/"file:\/\/[^"\\]+"/g))].some((quoted) => gone(quoted.slice(1, -1)))) continue;
+    const holdsNamed = named.some((script) => bytes.includes(JSON.stringify(script)));
+    // Decoding and parsing every report is slow, and most name no deleted file at all.
+    if (!holdsNamed && ![...quotedFileUrls(bytes)].some(gone)) continue;
     let report;
     try {
-      report = JSON.parse(text);
+      report = JSON.parse(bytes.toString("utf8"));
     } catch (error) {
       if (holdsNamed) throw error;
       continue;

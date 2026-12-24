@@ -164,3 +164,31 @@ instances:
     codex_dir: /home/craigoleyagent/.codex
     container_config_dir: /home/craigoleyagent/.config/remudero-container
     image: synthwatcholey0620.azurecr.io/remudero:latest
+  wildtrails:
+    repo: wild-trails
+    project: remudero
+    github_repo: craigoley/wild-trails
+    escalation_repository: craigoley/remudero-ops
+    # W1-T18662 — joins as a shadow instance (operator ask 2026-12-24: onboard both games). It opens pull requests and
+    # never merges one.
+    mode: shadow
+    container_name: remudero-wildtrails-daemon
+    state_dir: /mnt/rmd/remudero-wildtrails-state
+    claude_dir: /home/craigoleyagent/.claude
+    codex_dir: /home/craigoleyagent/.codex
+    container_config_dir: /home/craigoleyagent/.config/remudero-container
+    image: synthwatcholey0620.azurecr.io/remudero:latest
+  neondrift:
+    repo: neon-drift
+    project: remudero
+    github_repo: craigoley/neon-drift
+    escalation_repository: craigoley/remudero-ops
+    # W1-T18662 — joins as a shadow instance (operator ask 2026-12-24: onboard both games). It opens pull requests and
+    # never merges one.
+    mode: shadow
+    container_name: remudero-neondrift-daemon
+    state_dir: /mnt/rmd/remudero-neondrift-state
+    claude_dir: /home/craigoleyagent/.claude
+    codex_dir: /home/craigoleyagent/.codex
+    container_config_dir: /home/craigoleyagent/.config/remudero-container
+    image: synthwatcholey0620.azurecr.io/remudero:latest

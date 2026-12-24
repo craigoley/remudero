@@ -71,6 +71,7 @@ import {
   FIXTURE_COPY_CENSUS_FILENAME,
   FIXTURE_COPY_SIGNATURES,
   countFixtureCopiesInTexts,
+  isIgnoredTestDir,
   listFixtureCopyFiles,
 } from "./fixture-copy-census.mjs";
 
@@ -102,15 +103,17 @@ function parseCensusSnapshot(text) {
   return snapshot;
 }
 
-// Include new census files before the harness stages them; deleted files disappear from the live population.
+// Include new census files before the harness stages them; deleted files disappear from the live population. A test run's
+// ignored leftovers are not among them: git never stages those.
 export function censusSnapshotPaths(snapshot) {
   const paths = new Set(snapshot.headPaths.filter((p) => existsSync(join(snapshot.root, p))));
   function walk(dir) {
     if (!existsSync(join(snapshot.root, dir))) return;
     for (const entry of readdirSync(join(snapshot.root, dir), { withFileTypes: true })) {
       const path = posix.join(dir, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else if (entry.isFile() && (/\.(?:ts|mts|mjs|js|cjs|json|ya?ml|sh|toml|txt)$/.test(path) || !posix.extname(path))) paths.add(path);
+      if (entry.isDirectory()) {
+        if (dir !== "test" || !isIgnoredTestDir(entry.name)) walk(path);
+      } else if (entry.isFile() && (/\.(?:ts|mts|mjs|js|cjs|json|ya?ml|sh|toml|txt)$/.test(path) || !posix.extname(path))) paths.add(path);
     }
   }
   for (const dir of CENSUS_SNAPSHOT_ROOTS) walk(dir);
