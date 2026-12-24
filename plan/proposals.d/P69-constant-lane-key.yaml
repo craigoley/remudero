@@ -4,6 +4,12 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R123: RETRO-1796846393296 refused on #18670; R122's plan-sync #20644 is in neither ship list; TRIAGE-evidence-
 # coverage-inbox-draft-served-model refused on #10932 24 times.
+# R129: R128's plan-sync #22829 merged under `chore(plan): regenerate docs/ORIENTATION.md` and is in neither ship
+# list, the eleventh in a row. Eight RETRO runs are refused against #18670 (branch run-RETRO-1794737755052), and
+# retro closure reads 0 of 8 attempts.
+# R130: R129's plan-sync #23583 merged 2026-12-24T00:28Z under `chore(plan): regenerate docs/ORIENTATION.md`, the
+# twelfth in a row, and is in neither ship list; eight RETRO runs, R129's among them, are refused against #18670.
+# The marker (2026-12-23T02:56Z) therefore precedes R129's merged sync, and the window re-reads R129's (see P70).
 id: P69
 title: 'A lane whose runs share one task key cannot be credited, and the retro lane is that lane'
 status: open

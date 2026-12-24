@@ -161,9 +161,9 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "model_trial.build_pair",
-    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them.",
+    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them. skipped: no copy was scored; kind says why (repeat: the task already has its pair; seal: the copies could not see what it needs; quota or memory: no room, with the measured figures; fault: an error) and reason says it in words.",
     writer: ["runTrialBuildPair"],
-    outcomes: ["paired"],
+    outcomes: ["paired", "skipped"],
   },
   {
     step: "routing.policy.estimate",
@@ -185,7 +185,7 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "host_cleanup.disk_relief",
-    meaning: "A watched host disk was at least 80% used, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives what each step freed, for the Codex databases also the room left inside the files, any step that failed or folder it could not read, and whether every short disk was relieved.",
+    meaning: "A watched host disk was at least 76% used, or a cleanup had left it at 75% or more, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives what each step freed, for the Codex databases also the room left inside the files, any step that failed or folder it could not read, and whether every short disk was relieved.",
     writer: ["scripts/disk-relief.mjs main"],
     outcomes: ["relieved", "still-short"],
   },
@@ -959,7 +959,8 @@ const SEED_ROWS: readonly SeedRow[] = [
     // W1-T14036: one row per proof execution of a review, so the proof phase's time is measurable.
     step: "review.proof_execution",
     meaning:
-      "One proof execution of a review's proof phase, on a checkout the reviewer cut. Fields: `phase` (shared with " +
+      "One proof execution of a review's proof phase, on a checkout the reviewer cut, under that review's run id. " +
+      "Fields: `pr_url`, `phase` (shared with " +
       "the phase's review.proof_phase row), `fold`, `side` (head or base), `kind` (test or grep), `proof`, `checkout`, " +
       "`run_ms` (the run without the install wait), `install_ms` (the wait on a dependency install, 0 when the checkout " +
       "was already primed), `start_load` (the host load at its start), `slots` (how many executions of the fold could " +
@@ -971,7 +972,8 @@ const SEED_ROWS: readonly SeedRow[] = [
     // W1-T14036: one row per proof phase of a review.
     step: "review.proof_phase",
     meaning:
-      "The end of one review's proof phase, on a checkout the reviewer cut. Fields: `phase`, `outcome` (converged, " +
+      "The end of one review's proof phase, on a checkout the reviewer cut, under that review's run id. Fields: " +
+      "`pr_url`, `phase`, `outcome` (converged, " +
       "or not_converged when the folds ran out), `folds`, `executions`, `max_slots` and `total_ms`, the phase's " +
       "whole time. Nothing decides on it.",
     writer: ["proofPhaseRecorder"],

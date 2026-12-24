@@ -1511,9 +1511,11 @@ export function classifyProposal(
   if (proposal.automaticRetirement && !purpose || purpose && (!purposeTask || purpose.taskDigest !== inboxMechanicalTaskDigest(purposeTask)))
     return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: mechanical producer task facts changed" }], needsTriageReason: "Mechanical purpose no longer matches current task ownership or criteria" };
   const lifecycle = ctx.retirement?.(proposal);
-  if (held) return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: current task dispatch hold requires operator review" }], needsTriageReason: "Current security or dispatch hold preserves this ask for operator review" };
+  // W1-T13480: a hold left on a finished task's record keeps nothing open once that record closed the ask.
+  const finished = lifecycle !== undefined && !("unknown" in lifecycle) && lifecycle.state === "retired" && lifecycle.finishedByRecord === true;
+  if (held && !finished) return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: current task dispatch hold requires operator review" }], needsTriageReason: "Current security or dispatch hold preserves this ask for operator review" };
 
-  if (lifecycle && !held) {
+  if (lifecycle) {
     if ("unknown" in lifecycle) return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: lifecycle evidence unavailable" }], needsTriageReason: lifecycle.unknown,
       ...(isAgeOnlyInboxInformation(proposal) ? { requiresReview: true as const } : {}) };
     if (lifecycle.state === "retired" && lifecycle.proofKind === "merged-task" &&
@@ -2776,7 +2778,7 @@ function draftResolvingProofViolations(task: import("./plan.js").Task, baseTestT
     const held = baseTestTitles().find((title) => title.includes(label)); // W1-T16813: review's escaped name filter
     if (held !== undefined) out.push({ check: "draft-proof-already-resolves", severity: "block",
       message: `${task.id}: criterion ${i + 1} proof ${JSON.stringify(criterion.proof.trim())} names the existing test ${JSON.stringify(held)} ` +
-        "in test/, so it passes at origin/main and the plan-PR preflight refuses it, kind: guard and invariant criteria included. " +
+        "in test/, so it passes at origin/main and shows nothing about this task, kind: guard and invariant criteria included. " +
         `Title the test the task adds "${task.id} criterion ${i + 1}: <what it proves>"` });
   }
   return out;

@@ -16,7 +16,8 @@ set -u
 # NO TIMER AND NO THRESHOLD. A PAUSE is moved aside only when ALL of these hold:
 #   (a) it parses and its `reason` is EXACTLY the recycle's. Anything else is an operator hold (W1-T4197)
 #       and is kept, with no ledger row;
-#   (b) `phase` is "waiting". After "stopping" the replacement path owns the PAUSE (W1-T5281);
+#   (b) `phase` is "waiting", or "handover" with its `handoverUntil` second passed (W1-T18505: until then the next
+#       tick's recycle goes on from it). After "stopping" the replacement path owns the PAUSE (W1-T5281);
 #   (c) `host` is this host. Another host's pid cannot be judged here;
 #   (d) the writer is dead: no process has `pid`, or the one that has it started at another time than
 #       `writerStart` (the pid was reused);
@@ -52,6 +53,15 @@ orp_str_field() {
 }
 orp_has_field() {
   case "$1" in *"\"$2\":"*) return 0 ;; *) return 1 ;; esac
+}
+
+# W1-T18505: a recycle whose wait ran out left this PAUSE to the next one, and the time for that is not over. A body
+# without a readable `handoverUntil` is not open, so it is judged like any other dead writer's.
+orp_handover_open() {
+  local until
+  [ "$(orp_str_field "$1" reason)" = "${ORP_REASON}" ] && [ "$(orp_str_field "$1" phase)" = handover ] || return 1
+  until="$(printf '%s\n' "$1" | sed -n 's/.*"handoverUntil":\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+  [ -n "${until}" ] && [ "$(date -u +%s)" -lt "${until}" ]
 }
 
 orp_json_escape() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
@@ -127,6 +137,13 @@ release_orphan_recycle_pause() {
 
   # (b) after "stopping" the old container may already be down; the replacement path owns the PAUSE.
   phase="$(orp_str_field "${body}" phase)"
+  if [ "${phase}" = "handover" ]; then
+    if orp_handover_open "${body}"; then
+      echo "release-orphan-recycle-pause: keep — the recycle PAUSE is handed over to the next recycle"
+      return 0
+    fi
+    phase="waiting"
+  fi
   if [ "${phase}" != "waiting" ]; then
     echo "release-orphan-recycle-pause: keep — the recycle PAUSE is in phase '${phase:-unreadable}', not waiting"
     return 0

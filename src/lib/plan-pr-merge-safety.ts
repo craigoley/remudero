@@ -192,16 +192,24 @@ export function onlyWriteOnlyBaselineRefreshes(prFiles: readonly string[] | unde
   return causes.length > 0 && causes.every((f) => f === WRITE_ONLY_LEDGER_BASELINE);
 }
 
-/** W1-T17930 — is a main change to the PR's own files the only thing that refreshes it, leaving out the write-only ledger step
- *  baseline, whose gate the merged-tree check runs too (W1-T18270)? Any other refresh-relevant path beside the overlap, an
- *  edit to that gate's script when the baseline is one, an unread or cut list, or no other overlap at all answers no. */
+/** W1-T18476 — main's own CI runs these for every commit, so a passed PR that main changed them under is checked on the
+ *  merged tree and not sent through CI again (the operator's decision, 2026-12-23). A PR that edits one itself is not. */
+const CI_WORKFLOWS: ReadonlySet<string> = new Set([".github/workflows/ci.yml", ".github/workflows/ci-gate.yml"]);
+
+/** W1-T17930 — is everything that refreshes this PR a main change the merged-tree check judges: to the PR's own files, or to
+ *  the CI workflows (W1-T18476)? The write-only ledger step baseline may stand beside either, because that check runs its
+ *  gate too (W1-T18270). Any other refresh-relevant path, an edit to that gate's script when the baseline is one, a PR that
+ *  edits a CI workflow main changed, an unread or cut list, or neither change at all answers no. */
 export function onlyOwnFilesRefresh(prFiles: readonly string[] | undefined, base: BaseChangedFiles | undefined): boolean {
   if (prFiles === undefined || base === undefined) return false;
   const gated = base.files.includes(WRITE_ONLY_LEDGER_BASELINE);
   if (gated && [...prFiles, ...base.files].includes(WRITE_ONLY_LEDGER_GATE_SCRIPT)) return false;
-  const rest = gated ? { ...base, files: base.files.filter((f) => f !== WRITE_ONLY_LEDGER_BASELINE) } : base;
-  if (distanceRefreshCause(0, prFiles, rest, Infinity).reason !== "distance-overlap") return false;
-  return distanceRefreshCause(0, prFiles, rest, Infinity, { pastOwnFilesBound: true }).reason === undefined;
+  const workflow = base.files.some((f) => CI_WORKFLOWS.has(f));
+  if (workflow && prFiles.some((f) => CI_WORKFLOWS.has(f))) return false;
+  const rest = { ...base, files: base.files.filter((f) => f !== WRITE_ONLY_LEDGER_BASELINE && !CI_WORKFLOWS.has(f)) };
+  const { reason } = distanceRefreshCause(0, prFiles, rest, Infinity);
+  if (reason === undefined) return workflow;
+  return reason === "distance-overlap" && distanceRefreshCause(0, prFiles, rest, Infinity, { pastOwnFilesBound: true }).reason === undefined;
 }
 
 /** W1-T9536 — the PR's own non-plan files (`undefined` when unread or cut short) and main's files
