@@ -134,9 +134,13 @@ test("W1-T18464: a class nothing gets through for another hour is alerted again,
   await world.held("stuck", 60);
   assert.equal(await world.ask("special-1"), "starvation");
   world.host.now += 5 * MIN;
-  await world.getsThrough("other");
+  await world.getsThrough("other-1");
+  world.host.now += 5 * MIN;
+  await world.getsThrough("other-2");
   const lastStart = world.host.now;
+  world.restart();
   world.host.now += MEMORY_ADMISSION_ALERT_QUIET_MS - MIN;
+  assert.equal(await world.ask("stuck", START), "deferred");
   assert.equal(await world.ask("special-2"), "starvation");
   assert.equal(world.raised.length, 1, "one minute short of the hour");
   world.host.now += MIN;
@@ -149,15 +153,18 @@ test("W1-T18464: a restart does not page again for a hold whose class started la
   const world = fixture(t);
   await world.held("stuck", 60);
   assert.equal(await world.ask("special-1"), "starvation");
-  await world.getsThrough("other");
-  assert.equal(world.heldRecord()?.started, world.host.now);
+  await world.getsThrough("other-1");
+  world.host.now += 10 * MIN;
+  await world.getsThrough("other-2");
+  const lastStart = world.host.now;
+  assert.equal(world.heldRecord()?.started, lastStart, "each start in a row is kept, not only the first");
   assert.equal(await world.ask("special-2"), "starvation");
-  assert.equal(world.heldRecord()?.started, world.host.now, "a later hold keeps the time");
+  assert.equal(world.heldRecord()?.started, lastStart, "a later hold keeps the time");
   world.restart();
-  world.host.now += 5 * MIN;
-  assert.equal(await world.ask("special-3"), "starvation", "the record's clock still opens the rung");
-  assert.equal(world.raised.length, 1);
-  assert.ok(MEMORY_ADMISSION_STARVATION_MS > 5 * MIN);
+  world.host.now += MEMORY_ADMISSION_STARVATION_MS - 5 * MIN;
+  assert.equal(await world.ask("stuck", START), "deferred");
+  assert.equal(await world.ask("special-3"), "starvation", "the held start's clock still opens the rung");
+  assert.equal(world.raised.length, 1, "55 minutes after the last start, 65 after the one before it");
 });
 
 test("W1-T18464: a restart does not page again when another start gets through before the held one asks", async (t) => {
