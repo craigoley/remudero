@@ -3,6 +3,10 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R123: 0 of 29 union pairs repeat R122's entry, so this window shows no re-emission; the key is still absent.
+# R130: 31 of 39 union pairs and all 29 Merged-since-marker rows repeat R129's entry. The cause here is the marker
+# sitting 21.5 hours before R129's merged sync (P69); the key is still absent.
+# R131: the marker (2026-12-23T12:24Z) precedes R130's sync (#23605, 12-24T02:59Z) by 14.6 hours; all 13
+# Merged-since-marker rows and 24 of 25 union pairs repeat R129 or R130, so one ship (W1-T18545, #23612) is new.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open

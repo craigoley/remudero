@@ -25,7 +25,7 @@ const holder: TestSlotHolder = { pid: 9785, host: SITE, bootId: "a30a056d", star
   concurrency: 1, pidNs: SITE_NS, ownerUid: 1000 };
 
 const failure = (code: string) => Object.assign(new Error(code), { code });
-interface Proc { start: number; container?: string; inner?: number; environ?: string | Error; state?: string; ns?: string | Error; diesAfterStat?: boolean }
+interface Proc { start: number; container?: string; inner?: number; environ?: string | Error; state?: string; threads?: number; ns?: string | Error; diesAfterStat?: boolean }
 
 /** The host's process table. `spawned` appears from the second listing on, as a child forked during the scan does. */
 function hostOf(table: Record<string, Proc>, spawned: Record<string, Proc> = {}, more: Partial<ReservedTreeProbeHost> = {}): ReservedTreeProbeHost {
@@ -39,7 +39,7 @@ function hostOf(table: Record<string, Proc>, spawned: Record<string, Proc> = {},
       if (path === "/proc/self/status") return "NSpid:\t77\n";
       const [, , pid, ...rest] = path.split("/"), p = all[pid!], file = rest.join("/");
       if (p === undefined || (p.diesAfterStat && file !== "stat")) throw failure("ENOENT");
-      if (file === "stat") return `${pid} (node) ${p.state ?? "S"} ${Array(18).fill("0").join(" ")} ${p.start}\n`;
+      if (file === "stat") return `${pid} (node) ${p.state ?? "S"} ${Array(16).fill("0").join(" ")} ${p.threads ?? 1} 0 ${p.start}\n`;
       if (file === "status") return `NSpid:\t${pid}${p.container ? `\t${p.inner}` : ""}\n`;
       if (file === "cgroup") return p.container ? `0::/system.slice/docker-${p.container.padEnd(64, "0")}.scope\n` : "0::/user.slice\n";
       const value = file === "ns/pid" ? p.ns ?? (p.container === SITE ? SITE_NS : p.container ? "pid:[4026532826]" : INITIAL_PID_NAMESPACE) : p.environ ?? "PATH=/bin\0";
@@ -124,6 +124,30 @@ test("W1-T18329 a scan that could not read everything keeps the slot and reports
   }
   // An exited process nobody reaped runs nothing, and its children are listed by themselves.
   assert.equal(sweep(t, hostOf(site({ environ: "", state: "Z" }))).row.outcome, "released");
+});
+
+test("W1-T18337 an exited process nobody reaped does not hold a dead owner's slot", t => {
+  const site = (extra: Partial<Proc>): Record<string, Proc> => ({ ...LIVING, "900": { start: OWNER_START + 5, container: SITE, inner: 9900, state: "Z", ...extra } });
+  // The kernel refuses a zombie's environment to this user, and tells root that no such process exists.
+  for (const code of ["EACCES", "ESRCH"]) {
+    const { row, kept } = sweep(t, hostOf(site({ environ: failure(code) })));
+    assert.equal(row.outcome, "released", `${code}: ${row.reason}`);
+    assert.equal(kept, false);
+  }
+  // The dead owner itself, when its parent never reaped it.
+  const owner = { ...LIVING, "800": { start: OWNER_START, container: SITE, inner: 9785, state: "Z", environ: failure("EACCES") } };
+  assert.equal(sweep(t, hostOf(owner)).row.outcome, "released");
+});
+
+test("W1-T18337 a process whose first thread ended still counts while its other threads run", t => {
+  const first = { container: SITE, state: "Z", threads: 4, environ: failure("EACCES") };
+  const work = sweep(t, hostOf({ ...LIVING, "900": { ...first, start: OWNER_START + 5, inner: 9900 } }));
+  assert.equal(work.row.outcome, "refused");
+  assert.match(work.row.reason, /\/proc\/900 unreadable/);
+  assert.equal(work.kept, true);
+  const owner = sweep(t, hostOf({ ...LIVING, "800": { ...first, start: OWNER_START, inner: 9785 } }));
+  assert.match(owner.row.reason, /owner pid 9785 still runs/);
+  assert.equal(owner.kept, true);
 });
 
 test("W1-T18329 the owner scan proves nothing without the whole host's process table and an exact identity", () => {

@@ -33,7 +33,7 @@ import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { findTaskInCatalogs, opsFixTaskContextDigest } from "../../lib/task-lookup.js";
 import { verdictToCarryOver, type CurrentReviewContract } from "../../lib/review-evidence-record.js";
 import { usesUntaskedReviewMetadata } from "../../lib/untasked-review.js";
-import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, readHeadShaRest } from "../../lib/arm-auto-merge.js";
+import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, mergeTargetFromPrUrl, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
 import { applyMergeProbeEvidence, defaultMergeProbeGit, mergedHeadTypechecks, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
 import { registerMergedTreeTypecheck } from "../../lib/merged-head-check.js";
@@ -46,14 +46,17 @@ import { readEscalationAnswers } from "../../lib/escalation-answers.js";
 import type { FullPassServe } from "../../lib/read-plane.js";
 import { createLightPassOpenPrList, headReadOrStandDown, LIGHT_PASS_VIEWS_DEADLINE_MS, LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS, mergeAtListHead, withoutMergedPrs } from "../../lib/light-pass-open-pr-list.js";
 import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSequence, buildCreditCandidates, buildOpenPrViewsAsync, buildStaleGateWorkflowsByPr, createOpenPrStageReuse, fetchCiFailuresAsync, openPrListReadStart, type TickReadFacts } from "../../lib/tick-read-worker.js";
-import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchPr, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
 import { execWhitelistedProofAsync, missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict, reviewContractDigest, reviewTaskNarrative } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { claimProofRecheck, failureRecordingPoster, opsScopeAtPrMergeBase, refreshHeadAtEligibility, reviewedHeadArmContext, reviewerCodeFreshnessAtHarness, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, withdrawArmIfVerdictRefusesAsync, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
+import { taskHoldWatchFor } from "../../lib/held-task-comment.js";
 import { liveReviewPairHook } from "../../lib/review-trial-pairs.js";
+import { runDetachedReview, type DetachedWorkSpec, type ProofRecheck } from "../../lib/run-child.js";
+import type { RunResult } from "../../lib/run-result.js";
 
 // Every rmd process loads this module through run-task.ts, so the arm's merged head check always has its type check.
 registerMergedTreeTypecheck(mergedHeadTypechecks);
@@ -203,6 +206,8 @@ async function readSweepPlanFilingDiff(headSha: string, checkout: string): Promi
   }
 }
 
+type ReviewReuseRunner = NonNullable<BuildSweepEffectsDeps["reviewReuseRunner"]>;
+
 export function buildSweepEffects(
   host: SweepCommandHost & Required<Pick<SweepCommandHost, "freshTreeGit">>,
   deps: BuildSweepEffectsDeps & {
@@ -222,6 +227,8 @@ export function buildSweepEffects(
     /** W1-T10269 test seam: the reviewer-health route. Omitted ⇒ the real route in a live process,
      *  none under test (a review there runs exactly as before). */
     reviewerHealthRouteImpl?: ReturnType<SweepCommandHost["buildReviewerHealthRoute"]>;
+    /** W1-T18279: handed the review reuse runner built below, for the run child that calls it without a sweep pass. */
+    onReviewReuseRunner?: (runner: ReviewReuseRunner) => void;
   },
 ): Pick<
   SweepDeps,
@@ -343,7 +350,7 @@ export function buildSweepEffects(
 
   export function fixRungTaskFor(
   */
-  const { reviewerCodeFreshnessImpl, reviewerCodeFreshnessReads, judgeReviewerCodeImpl, instanceRegistryTextImpl, feedbackLandingStateRoot, reviewerHealthRouteImpl, targetCheckoutRoot, ...libDeps } = deps;
+  const { reviewerCodeFreshnessImpl, reviewerCodeFreshnessReads, judgeReviewerCodeImpl, instanceRegistryTextImpl, feedbackLandingStateRoot, reviewerHealthRouteImpl, targetCheckoutRoot, onReviewReuseRunner, ...libDeps } = deps;
   // W1-T3723: WIRED, not merely exported. A fresh-tree runner nothing passes is the
   // shipped-unwired shape this repo refuses, and the whole point is that a stale reviewer stops
   // needing a restart — which only happens if production actually gets one.
@@ -399,7 +406,7 @@ export function buildSweepEffects(
     const { id, acceptance = [], files, risk, budget_usd } = found.task;
     return { criteria: acceptance, digest: reviewContractDigest({ taskId: id, acceptance, declaredFiles: files, risk, budgetUsd: budget_usd, ...narrative }) };
   };
-  const reviewReuseRunner: NonNullable<BuildSweepEffectsDeps["reviewReuseRunner"]> = async (pr, mode, reviewAttemptId, onPhase): Promise<number> => {
+  const reviewReuseRunner: ReviewReuseRunner = async (pr, mode, reviewAttemptId, onPhase): Promise<number> => {
     const reuseRunId = reviewAttemptId === undefined ? deps.runId : `review-PR${pr.prNumber}-${systemClock.now()}`;
     // W1-T16861: a carry-over admitted outside the review admission bound starts no full review. It posts nothing, and a
     // later pass, which re-derives the head, reviews it in full under the bound.
@@ -767,15 +774,18 @@ export function buildSweepEffects(
     await armKeptPass(verdict);
     return verdict.state === "success" ? 0 : 1;
   };
+  onReviewReuseRunner?.(reviewReuseRunner);
   const effects = buildSweepEffectsFromLib({
     reproduceFailingTestsOnMainImpl: buildBaseReproductionProbe(deps.config, reviewRepoDir, deps.ledgerPath, deps.log),
     readTestImportClosureImpl: buildImportClosureRead(reviewRepoDir, deps.log),
+    // W1-T17941: the hold of a pull request's task, read before its review; none under test.
+    ...(deriveLedgerActor() === "test" ? {} : { taskHoldWatchImpl: taskHoldWatchFor(deps.config) }),
     // W1-T17608: the review command's own refresh-before-review ask, put when a head turns review-eligible; none under test.
     ...(deriveLedgerActor() === "test" ? {} : { refreshHeadAtEligibilityImpl: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>, released?: AbortSignal, nextInLine?: boolean) => pr.taskId === undefined || pr.headRefName === undefined
       ? Promise.resolve({ outcome: "not-due" as const, why: "the head names no task or branch" })
       : refreshHeadAtEligibility(host.reviewCommandHost(), { prUrl: pr.prUrl, prNumber: pr.prNumber, headSha: pr.headSha,
         headRefName: pr.headRefName, isDraft: pr.isDraft, taskId: pr.taskId }, { owner: deps.owner, repo: deps.repo,
-        ledgerPath: deps.ledgerPath, runId: deps.runId, configRoot: deps.config.root, subjectRepoDir: reviewRepoDir, reviewLedger: ledger, released, nextInLine }) }),
+        ledgerPath: deps.ledgerPath, runId: deps.runId, configRoot: deps.config.root, reviewLedger: ledger, released, nextInLine }) }),
     reproduceFailingTestsOnMergeImpl: buildBaseReproductionProbe(deps.config, reviewRepoDir, deps.ledgerPath, deps.log, { merge: true }),
     repoRoot,
     localRepoName: deps.localRepoName ?? resolveOwnerRepo().repo,
@@ -875,6 +885,32 @@ export function buildSweepEffects(
   // above rather than bolted on here: returning the lib's object unchanged makes that identity
   // structural instead of something a future edit has to remember to mirror.
   return effects;
+}
+
+/** W1-T18279: a proof re-check as a run child's work: the sweep's own reuse runner, rebuilt here on the fresh plan the sweep reads,
+ *  called with the mode and the pull request view the spec carries. A plan that cannot be read throws, so nothing is posted. */
+export async function runDetachedProofRecheck(
+  work: DetachedWorkSpec & { recheck: ProofRecheck }, ctx: Parameters<typeof runDetachedReview>[1],
+  ports: Pick<BuildSweepEffectsDeps, "config" | "log"> & {
+    buildEffects: SweepCommandHost["buildSweepEffects"];
+    syncPlan: (repoDir: string, relPath: string) => Promise<{ plan: Plan }>;
+  },
+): Promise<RunResult> {
+  const { mode, pr } = work.recheck;
+  const target = mergeTargetFromPrUrl(pr.prUrl);
+  if (target?.prNumber !== work.prNumber || target?.repo.toLowerCase() !== String(work.inputs?.repo).toLowerCase()) {
+    throw new Error("proof re-check refused: the saved pull request does not match its child spec");
+  }
+  return runDetachedReview(work, ctx, async (_prArg, _rest, opts) => {
+    const { owner, repo } = target!;
+    const self = resolveOwnerRepo();
+    const checkout = owner === self.owner && repo === self.repo ? repoRoot : join(ports.config.root, "repos", repo);
+    const { plan } = await ports.syncPlan(checkout, join("plan", "tasks.yaml"));
+    let runner: ReviewReuseRunner | undefined;
+    ports.buildEffects({ owner, repo, config: ports.config, ledgerPath: ledgerPathFor(ports.config), runId: ctx.runId, plan,
+      log: ports.log, onReviewReuseRunner: (built) => { runner = built; } });
+    return runner!(pr as ReviewDispatchPr, mode, opts.reviewAttemptId, opts.onPhase);
+  });
 }
 
 /** W1-T11847: the sweep's reviewer-code requeue effects. The pending post goes through the guarded pending path on the
@@ -1590,6 +1626,34 @@ const READY_DISTANCE_UNREADABLE = "ready PR distance is unreadable — held unti
 /** W1-T11510: a review-only pass cannot refresh, so a head the ordinary pass would refresh waits for it (W1-T7214). */
 const READY_REFRESH_HELD = "ready PR is due a refresh this review-only pass may not make — held for the ordinary pass's refresh, not armed";
 
+/** The reviewer posts its record moments after its status, so a missing record is read again after each of these waits. */
+const POSTED_PASS_RECORD_WAITS_MS = [5_000, 15_000, 40_000] as const;
+
+/** W1-T18328: the pull request a posted pass may merge, read fresh, or why there is none. Only a record the fleet trusts
+ *  counts ({@link readReviewEvidenceRecord}: its own reviewer's, or a repository administrator's success). */
+export async function readPostedPass(
+  headSha: string,
+  openPrs: readonly OpenPrView[],
+  reread: (pr: OpenPrView) => Promise<OpenPrView | undefined>,
+  readRecord: SweepDeps["readReviewEvidenceRecord"],
+  sleep: (ms: number) => Promise<unknown>,
+): Promise<OpenPrView | string> {
+  const listed = openPrs.find((pr) => pr.headSha === headSha);
+  if (listed === undefined) return "head_not_listed";
+  const fresh = await reread(listed);
+  if (fresh === undefined || fresh.headSha !== headSha) return "head_moved";
+  if (fresh.reviewState !== "success") return "review_not_passed";
+  if (fresh.isDraft === true || fresh.checksState !== "green") return "checks_not_green";
+  if (fresh.mergeState === "dirty") return "merge_conflict";
+  if (readRecord === undefined) return "record_reader_absent";
+  let rejection = "record_absent";
+  for (const waitMs of [0, ...POSTED_PASS_RECORD_WAITS_MS]) {
+    if (waitMs > 0) await sleep(waitMs);
+    if (await readRecord(fresh, undefined, (reason) => { rejection = reason; }) !== undefined) return fresh;
+  }
+  return `untrusted_record: ${rejection}`;
+}
+
 export function buildSweepLightHook(
   host: SweepCommandHost,
   owner: string,
@@ -1619,6 +1683,8 @@ export function buildSweepLightHook(
     pacer?: GhCallPacer;
     /** W1-T12357: the daemon's sweep tick bound; absent, the default policy's. */
     sweepWallClockBoundMs?: number;
+    /** W1-T18328 test seam: the wait between two reads of a posted pass's record. */
+    sleep?: (ms: number) => Promise<unknown>;
   } = {},
 ): (scope?: LightPassScope) => Promise<void> {
   const {
@@ -1761,6 +1827,12 @@ export function buildSweepLightHook(
       // The one head-contract refresh selection is read after the whole-snapshot refresh decisions below. W1-T17738: its
       // answer is used only for a blocked-fixable head, so only the batch of the other heads carries it and waits for it.
       type HeadContractRefresh = Awaited<ReturnType<typeof lightPassHeadContractRefresh>>;
+      const rereadPrAtAct = effects.rereadPrAtAct ?? buildRereadPrAtAct(owner, repo, ledgerPath, {
+        fetchAsync: readSweepPrAtAct,
+        views: { planFilingFileCache, onPlanFilingClassification: reportPlanFilingClassification, isMerged,
+          readMainPlan: resolvedReadMainPlan, ciGateSource, log },
+      });
+      const postedHead = scope?.postedHead;
       // `mergeHold`, when set, is the one reason a batch's ready heads stand down instead of arming.
       const runBatches = async (passPrs: OpenPrView[], mergeHold?: string, headContractRefresh: HeadContractRefresh = {}) => {
         const requeueOnlyPrs = reviewOnly ? [] : passPrs.filter((pr) => blockedFixableIsRequeueOnly(pr));
@@ -1772,8 +1844,10 @@ export function buildSweepLightHook(
         // W1-T528: branch updates belong to the whole-snapshot selection, never this per-PR fan-out.
         const passes: Array<Promise<unknown>> = [runSweepLightPass(restPrs, {
           ...common,
+          // A posted pass only merges: the walk resolves an owned conflict before it asks `actionable`, and that pushes a head.
+          ...(postedHead === undefined ? {} : { regenerateConflict: undefined }),
           restartAdmission: scope?.admit,
-          actionable: (d) => (mergeHold === undefined || d !== "mergeable") &&
+          actionable: (d) => (mergeHold === undefined || d !== "mergeable") && (postedHead === undefined || d === "mergeable") &&
             lightPassActionable(d, fixRungAllowed, false, armAdmitted, fixAdmitted),
           ...scopeDeps,
           ...(scope?.observeRepairTurn ? { observeRepairTurn: scope.observeRepairTurn } : {}),
@@ -1792,11 +1866,7 @@ export function buildSweepLightHook(
             return Object.assign(views.filter((pr) => owned.has(pr.prNumber) || !snapshot.has(pr.prNumber)),
               { listReadStartedAtMs: readStartedAtMs });
           },
-          rereadPrAtAct: effects.rereadPrAtAct ?? buildRereadPrAtAct(owner, repo, ledgerPath, {
-            fetchAsync: readSweepPrAtAct,
-            views: { planFilingFileCache, onPlanFilingClassification: reportPlanFilingClassification, isMerged,
-              readMainPlan: resolvedReadMainPlan, ciGateSource, log },
-          }),
+          rereadPrAtAct,
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
           fixTaskContextFor: fixTaskContextDigestFor(context, activePlan),
@@ -1813,6 +1883,13 @@ export function buildSweepLightHook(
         }, policy));
         await Promise.all(passes);
       };
+      if (postedHead !== undefined) {
+        const passed = await timing.run(() => readPostedPass(postedHead, openPrs, rereadPrAtAct, effects.readReviewEvidenceRecord,
+          io.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))));
+        if (typeof passed === "string") log("daemon.sweep_light.held", { phase: "posted-pass", head_sha: postedHead, reason: passed });
+        else await timing.run(() => runBatches([passed]));
+        return;
+      }
       const readyNumbers = new Set(readyPrs.map((pr) => pr.prNumber));
       const ordinaryPrs = openPrs.filter((pr) => !readyNumbers.has(pr.prNumber));
       // Publish ordinary eligibility now. The action batch follows the whole-snapshot refresh

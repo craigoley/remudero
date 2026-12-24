@@ -68,7 +68,7 @@ export function migrationOptions(args: readonly string[]): Options | undefined {
 /** W1-T14368: what an ops copy is judged on: the read catalog's sizes, as the API reader counts them. */
 export interface OpsCatalogSize { shards: number; bytes: number; treeEntries: number; shardDir: boolean }
 /** W1-T14447: the catalog's own paths at its commit: its monolith and its shard directory (with a trailing slash). */
-export interface CatalogPaths { monolith: string; shardDir: string }
+export interface CatalogPaths { monolith: string; shardDir: string; layoutOverride: string }
 export async function catalog(root: string, commit: string, external = false):
   Promise<{ plan: Plan; originals: Map<string, Original>; paths: CatalogPaths; size?: OpsCatalogSize }> {
   const git = defaultGitRunnerAsync(root);
@@ -140,7 +140,7 @@ export async function catalog(root: string, commit: string, external = false):
   for (const task of plan.tasks) counts.set(task.sourcePath!, (counts.get(task.sourcePath!) ?? 0) + 1);
   const originals = new Map<string, Original>(plan.tasks.map(task => [task.id,
     { ...byPath.get(task.sourcePath!)!, single: counts.get(task.sourcePath!) === 1 }]));
-  return { plan, originals, paths: { monolith, shardDir }, ...(size ? { size } : {}) };
+  return { plan, originals, paths: { monolith, shardDir, layoutOverride: overridePath }, ...(size ? { size } : {}) };
 }
 
 /**
@@ -552,11 +552,20 @@ async function filingRanks(root: string, commit: string, dirs: readonly string[]
   return ranks;
 }
 
+/**
+ * W1-T18481: what a "nothing may move" answer rests on. Until one of these changes the same read gives the same answer:
+ * the public plan files; the ops plan files, where only a record that leaves or a moved one matters; `owners`, the refs
+ * that own a public record (one that goes may free it); and `reservations`, refs whose arrival frees a cited record.
+ */
+export interface AnswerRestsOn { publicPaths: string[]; opsPaths: string[]; owners: string[]; reservations: string[] }
+
 /** The preview's whole answer, before it is printed; `permission` is never granted. W1-T14345: `batch` is every task
  *  one move step may carry, oldest filing first; `candidate` is its first. */
 export interface MigrationSelection {
   outcome: "candidate" | "none"; permission: "not_granted"; publicCommit: string; opsCommit: string;
   controls: Json; candidate: Json | undefined; batch: Json[]; refused: Array<{ id: string; reason: string }>;
+  /** Set only on `none`, and only when no refusal rests on an open pull request or on a file outside the plan. */
+  restsOn?: AnswerRestsOn;
 }
 
 /** Every id a public record names through depends_on or superseded_by. The mover leaves such a record public: its
@@ -692,11 +701,13 @@ export async function selectPlanTaskMigration(
   for (const t of pub.plan.tasks) { const orig = pub.originals.get(t.id)!; if (orig.single && orig.shard) recordAt.set(orig.path, t); }
   const named = new Set(publicPrerequisites);
   const unreserved = pub.plan.tasks.filter(t => !publicRefs.has(`refs/rmd-id/${t.id}`)).map(t => t.id);
+  const reservations: string[] = [];
   for (const [id, paths] of await citingFiles(o.publicRoot, o.publicCommit, unreserved)) {
     for (const citer of paths.map(path => recordAt.get(path))) {
       if (citer === undefined || citer.id === id) continue;
       const list = namers.get(id) ?? namers.set(id, []).get(id)!;
       if (!list.includes(citer)) list.push(citer);
+      if (!reservations.includes(`refs/rmd-id/${id}`)) reservations.push(`refs/rmd-id/${id}`);
       named.add(id);
     }
   }
@@ -819,7 +830,19 @@ export async function selectPlanTaskMigration(
     }
   }
   const candidate = batch[0];
-  return { outcome: candidate ? "candidate" : "none", permission: "not_granted", publicCommit: o.publicCommit, opsCommit: o.opsCommit,
+  const restsOn = (): AnswerRestsOn | undefined => {
+    // An open pull request that closes, and a cited line that leaves a code file, move nothing this answer names.
+    if (refused.some(r => r.reason.endsWith("citation_unresolved")) ||
+      pub.plan.tasks.some(t => ownedByOpenPull(t.id, [pub.originals.get(t.id)!.path], initial.open))) return undefined;
+    const files = ({ monolith, shardDir, layoutOverride }: CatalogPaths) => [monolith, shardDir, layoutOverride];
+    return { publicPaths: files(pub.paths), opsPaths: files(ops.paths), reservations,
+      owners: [...publicRefs.keys()].filter(ref => {
+        const id = ref.startsWith("refs/rmd-dispatch/") ? ref.slice("refs/rmd-dispatch/".length) : runRefOwner(ref);
+        return id !== undefined && pub.plan.byId.has(id);
+      }) };
+  };
+  const rests = candidate === undefined ? restsOn() : undefined;
+  return { ...(rests ? { restsOn: rests } : {}), outcome: candidate ? "candidate" : "none", permission: "not_granted", publicCommit: o.publicCommit, opsCommit: o.opsCommit,
     controls: { repositoryId: initial.repositoryId, opsRepositoryId: initial.opsId, recentMergedPrs: initial.recent.length, mergedPrTotal: initial.mergedTotal,
       wholeMergeHistoryRead: initial.recent.length === initial.mergedTotal, candidateSearches: lookups, openPrs: initial.open.length, publicTasks: pub.plan.tasks.length, opsTasks: ops.plan.tasks.length }, candidate, batch, refused };
 }

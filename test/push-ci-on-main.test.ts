@@ -76,16 +76,16 @@ function assertCiRunsAcrossEvents(ci: CiJob): void {
     assert.equal(ci.if, undefined, "an independent CI matrix must remain unconditional");
     return;
   }
-  assert.deepEqual(ci.needs, ["commitlint"], "only the same-run producer is an admitted dependency");
+  assert.deepEqual(ci.needs, ["squash-trailer-gate"], "only the same-run producer is an admitted dependency");
   assert.equal(ci.if, "${{ always() && !cancelled() }}",
     "a producer failure or skip must not suppress the matrix on any uncancelled event");
 }
 
 test("CI scheduling guard rejects dependency skips and event filters", () => {
   for (const ci of [
-    { needs: ["commitlint"] },
-    { needs: ["commitlint"], if: "github.event_name == 'pull_request'" },
-    { needs: ["commitlint"], if: "${{ success() }}" },
+    { needs: ["squash-trailer-gate"] },
+    { needs: ["squash-trailer-gate"], if: "github.event_name == 'pull_request'" },
+    { needs: ["squash-trailer-gate"], if: "${{ success() }}" },
     { needs: ["other"], if: "${{ always() && !cancelled() }}" },
     { if: "${{ always() && !cancelled() }}" },
   ]) assert.throws(() => assertCiRunsAcrossEvents(ci));
@@ -94,7 +94,7 @@ test("CI scheduling guard rejects dependency skips and event filters", () => {
 test("CI scheduling guard admits its cancellation-aware producer dependency across events", () => {
   assert.doesNotThrow(() => assertCiRunsAcrossEvents({}));
   assert.doesNotThrow(() => assertCiRunsAcrossEvents({
-    needs: ["commitlint"], if: "${{ always() && !cancelled() }}",
+    needs: ["squash-trailer-gate"], if: "${{ always() && !cancelled() }}",
   }));
 });
 
@@ -263,7 +263,7 @@ test("W1-T1033: the pull request trigger is byte-for-byte unchanged", async () =
       // W1-T4400/W1-T4604/W1-T5515: register after failed needs and on merge-group commits, but not on
       // push or cancellation.
       assert.equal(job.if, "${{ always() && !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}");
-    } else if (jobId === "commitlint") {
+    } else if (jobId === "commitlint" || jobId === "squash-trailer-gate") { // W1-T18369: both observe dependencies
       // W1-T5522: the light gates also run on the merge queue's group commit; push never reaches them.
       assert.equal(job.if, "github.event_name == 'pull_request' || github.event_name == 'merge_group'");
       assert.doesNotMatch(String(job.if), /push/);

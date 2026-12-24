@@ -192,7 +192,8 @@ test("a ledger that holds a sweep row arms and merges as before, and still waits
       ];
     }).flat();
     ledger.append([...laps, { step: "automerge.direct_merge_updated", pr_url: HOLDER, ts: at(1),
-      prior_head_sha: HEAD, reason: "main_changed_own_files", own_files_cause: "overlap", own_files: [FILE] }]);
+      prior_head_sha: HEAD, reason: "main_changed_own_files", own_files_cause: "overlap", own_files: [FILE] },
+      { step: "review.posted", pr_url: HOLDER, ts: at(0), head_sha: CODE, state: "success", capped: false }]);
     for (const mode of modes) {
       const { deps, writes } = mergeEffects(ledger.path, mode);
       const held = await armAutoMergeDetailedAsync(PR, TASK, deps);

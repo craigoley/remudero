@@ -760,6 +760,8 @@ render_progress_watchdog_ladder() {
 #                          verdict would otherwise lapse and revive the same input every ~20 min.
 #   none / unreadable   -- everything below runs exactly as before this task.
 WATCHDOG_RECYCLE_GAP_S=1800
+# The watchdog unit's TimeoutStartSec (render_watchdog_service), in seconds; a test holds the two equal.
+WATCHDOG_TICK_LIMIT_S=4500
 WATCHDOG_RECYCLE_AT="$STATE_DIR/state/watchdog-recycle-at"
 WATCHDOG_HOLD="$STATE_DIR/state/watchdog-hold-revive"
 PROGRESS_VERDICT=""
@@ -826,6 +828,12 @@ restart_in_place_on_verdict() {
 }
 
 note_progress_verdict() {
+  # W1-T17791: every verdict the ladder acts on leaves its whole JSON, reason included, before the act. On 2026-12-22
+  # a live daemon was recycled and this log kept only the state and the action.
+  case "$PROGRESS_ACTION" in
+    capture-diagnostics|restart-in-place|recycle|hold-revive)
+      printf '%s watchdog-reason %s\n' "$(watchdog_stamp)" "$PROGRESS_VERDICT" >> "$REVIVAL_LOG" 2>/dev/null || true ;;
+  esac
   [ "$PROGRESS_ACTION" = "capture-diagnostics" ] || return 0
   local dir; dir="$(verdict_field dir)"
   printf '%s watchdog-verdict state=%s action=%s bundle=%s\n' "$(watchdog_stamp)" "$PROGRESS_STATE" \
@@ -834,21 +842,36 @@ note_progress_verdict() {
 
 # Returns 0 only when it RAN recycle-container.sh, so the caller ends the tick on one action.
 recycle_on_verdict() {
-  local age wait_s
+  local age
   [ "$PROGRESS_ACTION" = "recycle" ] || return 1
   # W1-T6597: the verdict rides along, so the recycle may prove a FROZEN daemon owns what blocks it.
   age="$(printf '%s\n' "$PROGRESS_VERDICT" | sed -n 's/.*"progressAgeMs":\([0-9]*\).*/\1/p' | head -n 1)"
-  # W1-T11320: use the lanes' derived wait unless the environment already supplies one.
-  wait_s="$(verdict_field drainWaitS)"
-  RMD_RECYCLE_WAIT_S="${RMD_RECYCLE_WAIT_S:-$wait_s}" \
-    watchdog_recycle "$1" "progress-watchdog" "${PROGRESS_STATE}" "${PROGRESS_STATE} progressAgeMs=${age:-unknown}"
+  watchdog_recycle "$1" "progress-watchdog" "${PROGRESS_STATE}" "${PROGRESS_STATE} progressAgeMs=${age:-unknown}"
+}
+
+# W1-T18505 -- THE NEXT TICK GOES ON FROM A HANDED-OVER PAUSE. Returns 0 only when it RAN the recycle.
+recycle_handover_open() {
+  local lib="$CHECKOUT/deploy/release-orphan-recycle-pause.sh"
+  [ -f "$STATE_DIR/state/PAUSE" ] && [ -f "$lib" ] || return 1
+  (. "$lib" && orp_handover_open "$(cat "$STATE_DIR/state/PAUSE" 2>/dev/null)") 2>/dev/null
+}
+recycle_continue_handover() {
+  recycle_handover_open || return 1
+  daemon_code_resolve 2>/dev/null || :
+  read_progress_verdict
+  # The gap keeps a daemon that has just booted; under a handed-over pause none has.
+  rm -f "$WATCHDOG_RECYCLE_AT" 2>/dev/null || true
+  watchdog_recycle "$1" "drain handover" "the last recycle ran out of time with work still ending, and its pause is still on"
 }
 
 # One recycle-container.sh run, shared by every rung that hands the daemon to its pause-and-drain
 # swap: $2 names the caller, $3 the reason it logs, $4 an RMD_RECYCLE_VERDICT (empty = none).
 # Returns 0 only when it RAN the script.
+# W1-T18505: EVERY rung passes the lanes' derived wait (W1-T11320) and the second this tick ends at. On 2026-12-23 the
+# deploy-code rung passed neither: the script took its 3000s fallback, and systemd ended the unit under it.
+# SECONDS counts from this launcher's start, as the unit's limit does; the 60s are for the end of the tick.
 watchdog_recycle() {
-  local container="$1" who="$2" why="$3" verdict="${4:-}" now last out rc script="$CHECKOUT/deploy/recycle-container.sh" result reason args=() envs=()
+  local container="$1" who="$2" why="$3" verdict="${4:-}" wait_s now last out rc script="$CHECKOUT/deploy/recycle-container.sh" result reason args=() envs=()
   now="$(date -u +%s)"
   last="$(cat "$WATCHDOG_RECYCLE_AT" 2>/dev/null || true)"
   case "$last" in ''|*[!0-9]*) last="" ;; esac
@@ -867,6 +890,9 @@ watchdog_recycle() {
   fi
   [ -n "$INSTANCE_REGISTRY" ] && envs=(RMD_INSTANCE_REGISTRY="$INSTANCE_REGISTRY")
   [ -z "$verdict" ] || envs+=(RMD_RECYCLE_VERDICT="$verdict")
+  wait_s="${RMD_RECYCLE_WAIT_S:-$(verdict_field drainWaitS)}"
+  [ -z "$wait_s" ] || envs+=(RMD_RECYCLE_WAIT_S="$wait_s")
+  envs+=(RMD_RECYCLE_HANDOVER=1 RMD_RECYCLE_ENDS_AT="$((now - SECONDS + WATCHDOG_TICK_LIMIT_S - 60))")
   echo "rmd-relaunch: ${who} -- ${why}; recycling $container via $script."
   if [ ! -f "$script" ]; then
     out="recycle-container.sh missing at $script"; rc=127
@@ -1754,6 +1780,7 @@ $(render_serve_memory_tuning)
     \${ORP_TMO[@]+"\${ORP_TMO[@]}"} bash "\$CHECKOUT/deploy/release-orphan-recycle-pause.sh" \\
       --container '${CONTAINER_NAME}' --state-dir "\$STATE_DIR" || true
   fi
+  if [ "\$BOOT" -eq 0 ] && recycle_continue_handover '${CONTAINER_NAME}'; then exit 0; fi
   if [ "\$BOOT" -eq 0 ] && watchdog_parked_tick '${CONTAINER_NAME}'; then exit 0; fi
   if [ "\$BOOT" -eq 0 ] && watchdog_unchanged_tick '${CONTAINER_NAME}'; then exit 0; fi
   rm -f "\$WATCHDOG_SNAPSHOT" 2>/dev/null || true

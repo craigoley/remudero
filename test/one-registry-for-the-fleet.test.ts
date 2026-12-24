@@ -300,8 +300,9 @@ test("W1-T13700: the committed registry runs remudero-ops live, and every other 
     parsed.instances.map((i) => [i.name, i.mode ?? "live"]),
     // W1-T14552: oleyarcade, added after this ruling, is the one shadow row; the four before it stay live.
     // W1-T14594: wreckterra joins as a second shadow row; W1-T14794 promotes it to live; W1-T15682 promotes oleyarcade.
-    // W1-T17648: askthebot joins as a shadow row; W1-T17920 promotes it to live. W1-T17908 adds wordisles as a shadow row.
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"], ["askthebot", "live"], ["wordisles", "shadow"]],
+    // W1-T17648: askthebot joins as a shadow row; W1-T17920 promotes it to live. W1-T17908 adds wordisles as a shadow row;
+    // W1-T18035 promotes it to live.
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"], ["askthebot", "live"], ["wordisles", "live"]],
   );
   // The ruling is written out: an absent mode also reads live, so only the ops block's own key tells
   // the promotion from a dropped one.
@@ -324,7 +325,7 @@ test("W1-T14794 every other registry row keeps its mode", () => {
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "wreckterra").map((i) => [i.name, i.mode ?? "live"]),
     // W1-T15682: oleyarcade has since been promoted to live by operator ruling.
     // W1-T17920: askthebot has since been promoted to live by operator ruling.
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["askthebot", "live"], ["wordisles", "shadow"]],
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["askthebot", "live"], ["wordisles", "live"]],
   );
 });
 
@@ -340,14 +341,15 @@ test("W1-T15682 every other registry row keeps its mode", () => {
   const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
   assert.deepEqual(
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "oleyarcade").map((i) => [i.name, i.mode ?? "live"]),
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["wreckterra", "live"], ["askthebot", "live"], ["wordisles", "shadow"]],
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["wreckterra", "live"], ["askthebot", "live"], ["wordisles", "live"]],
   );
+  // W1-T18240: each pin of these rows' bytes in this file was renewed when the product rows gained `escalation_repository`.
   // Every row other than oleyarcade is byte-identical: the text before the oleyarcade row, and the wreckterra row up to
   // the askthebot row that W1-T17648 appends after it.
   const head = text.slice(0, text.indexOf("\n  oleyarcade:") + 1);
   const tail = text.slice(text.indexOf("\n  wreckterra:"), text.indexOf("\n  askthebot:") + 1);
-  assert.equal(createHash("sha256").update(head).digest("hex"), "ba8ce534178d7f2d3fd039a1b197a2f4502a29528eeca6a321024f0304b4cd9a");
-  assert.equal(createHash("sha256").update(tail).digest("hex"), "0e3cc2f3a97d8bd1fc3119be03e02b255b8f4cf3dcd3c5d750ad598ebe437300");
+  assert.equal(createHash("sha256").update(head).digest("hex"), "3654ac28e6deda944bff3a1501e6728122d1790fa5fb8467f667a8c8a01e366c");
+  assert.equal(createHash("sha256").update(tail).digest("hex"), "37cd6958b92574afdb523252c14af909a7a530237c1023e7dd225c9aa1e2a69e");
 });
 
 test("W1-T14594: wreckterra joins in shadow mode and the five rows before it stay byte-identical", () => {
@@ -358,7 +360,7 @@ test("W1-T14594: wreckterra joins in shadow mode and the five rows before it sta
   // The registry as it stood before this row, byte for byte: re-pin it only when an existing row truly changes.
   // W1-T15682: re-pinned for the oleyarcade row's promotion to live; the four rows before it are unchanged.
   const before = text.slice(0, text.indexOf("\n  wreckterra:") + 1);
-  assert.equal(createHash("sha256").update(before).digest("hex"), "93d0823c3231ff142171a85590bbb2629510e485dd36adfe615cbb1ad107c2b2");
+  assert.equal(createHash("sha256").update(before).digest("hex"), "c4713977f0f8937276fdb4a2d969601edff519336651cb639dd53385a3b1120b");
 });
 
 test("W1-T17648: askthebot joins in shadow mode and every row before it stays byte-identical", () => {
@@ -368,7 +370,7 @@ test("W1-T17648: askthebot joins in shadow mode and every row before it stays by
   assert.deepEqual([askthebot?.mode, askthebot?.project, askthebot?.repo, askthebot?.live], ["live", "remudero", "craigoley/askthebot", true]);
   // The registry as it stood before this row, byte for byte: re-pin it only when an existing row truly changes.
   const before = text.slice(0, text.indexOf("\n  askthebot:") + 1);
-  assert.equal(createHash("sha256").update(before).digest("hex"), "73c6eb49d155809b29f071582d89cf511cd887c4561e4f4dcb8a736a38162f2a");
+  assert.equal(createHash("sha256").update(before).digest("hex"), "9ce7346f7005c66826cb557acaf6aa6cf2e168945bae74e25e6bc556786b3f36");
 });
 
 test("W1-T17920 the committed registry runs askthebot live", () => {
@@ -387,18 +389,35 @@ test("W1-T17920 every other registry row keeps its mode and its bytes", () => {
     before.map((i) => [i.name, i.mode ?? "live"]),
     [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"]],
   );
-  assert.equal(createHash("sha256").update(text.slice(0, start)).digest("hex"), "73c6eb49d155809b29f071582d89cf511cd887c4561e4f4dcb8a736a38162f2a");
+  assert.equal(createHash("sha256").update(text.slice(0, start)).digest("hex"), "9ce7346f7005c66826cb557acaf6aa6cf2e168945bae74e25e6bc556786b3f36");
 });
 
 test("W1-T17908: wordisles joins in shadow mode and every row before it stays byte-identical", () => {
   const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
   const wordisles = parseInstanceRegistry(text).instances.find((i) => i.name === "wordisles");
-  assert.deepEqual([wordisles?.mode, wordisles?.project, wordisles?.repo, wordisles?.live], ["shadow", "remudero", "craigoley/v0-word-archipelago", true]);
-  // Written out: an absent mode reads live, so only the row's own key keeps it in shadow.
-  assert.match(text.slice(text.indexOf("\n  wordisles:")), /^ {4}mode: shadow$/m);
+  // W1-T18035: the row joined in shadow and has since been promoted to live by operator ruling.
+  assert.deepEqual([wordisles?.mode, wordisles?.project, wordisles?.repo, wordisles?.live], ["live", "remudero", "craigoley/v0-word-archipelago", true]);
   // The registry as it stood before this row, byte for byte: re-pin it only when an existing row truly changes.
   const before = text.slice(0, text.indexOf("\n  wordisles:") + 1);
-  assert.equal(createHash("sha256").update(before).digest("hex"), "b4ef830a3af698da6f7975d3d89f557a9ef520ec7b9d60557a48d652efde1238");
+  assert.equal(createHash("sha256").update(before).digest("hex"), "5d91dab59535ac39376165922a1b3d7ab0d6cf7c48ebe95c8f5cd1a395c60edd");
+});
+
+test("W1-T18035 the committed registry runs wordisles live", () => {
+  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  assert.equal(parseInstanceRegistry(text).instances.find((i) => i.name === "wordisles")?.mode, "live");
+  // Written out, as the other promoted rows are: an absent mode also reads live, so only the row's own key tells a promotion.
+  const row = text.slice(text.indexOf("\n  wordisles:") + 1).split(/\n(?= {2}\S)/)[0] ?? "";
+  assert.match(row, /^ {4}mode: live$/m);
+});
+
+test("W1-T18035 every other registry row keeps its mode and its bytes", () => {
+  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const start = text.indexOf("\n  wordisles:") + 1;
+  assert.deepEqual(
+    parseInstanceRegistry(text).instances.slice(0, 7).map((i) => [i.name, i.mode ?? "live"]),
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"], ["askthebot", "live"]],
+  );
+  assert.equal(createHash("sha256").update(text.slice(0, start)).digest("hex"), "5d91dab59535ac39376165922a1b3d7ab0d6cf7c48ebe95c8f5cd1a395c60edd");
 });
 
 // W1-T9435: keep the old parser and route controls above beside the explicit opt-in contract.

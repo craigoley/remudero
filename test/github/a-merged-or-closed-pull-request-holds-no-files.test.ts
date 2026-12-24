@@ -20,7 +20,10 @@ const iso = (at: number): string => new Date(at).toISOString();
 const refresh = (prUrl: string, at: number): Row => ({ ts: iso(at), step: "automerge.direct_merge_updated", pr_url: prUrl, prior_head_sha: OLD,
   reason: "main_changed_own_files", own_files_cause: "overlap", own_files: [OWN] });
 
-/** Enough settled laps for a hold to apply, the holders' refreshes, and the waiting pull request's own pass. */
+const passed = (prUrl: string): Row =>
+  ({ ts: iso(NOW - MIN), step: "review.posted", pr_url: prUrl, head_sha: HEAD, state: "success", capped: false, plan_only: false });
+
+/** Enough settled laps for a hold to apply, the holders' refreshes and passes, and the waiting pull request's own pass. */
 function ledger(holders: string[] = [HOLDER]): Row[] {
   const laps = Array.from({ length: OWN_FILES_HOLD_MIN_LAPS }, (_, i) => {
     const at = NOW - (i + 2) * 120 * MIN;
@@ -28,7 +31,7 @@ function ledger(holders: string[] = [HOLDER]): Row[] {
       { ts: iso(at + 60 * MIN), step: "pr.terminal", state: "merged", pr_url: url(21000 + i) }];
   }).flat();
   return [...laps, ...holders.map((holder, i) => refresh(holder, NOW - (30 - i) * MIN)),
-    { ts: iso(NOW - MIN), step: "review.posted", pr_url: WAITING, head_sha: HEAD, state: "success", capped: false, plan_only: false }];
+    ...holders.map(passed), passed(WAITING)];
 }
 
 function arm(rows: Row[], isClosed: ArmDeps["isClosed"], options: { filesUnread?: boolean; dirty?: boolean } = {}) {
