@@ -125,7 +125,7 @@ import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntime
 import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
-import { foreignPackage, hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { foreignPackage, hashInstallInputs, installHoldsLockedPackages, linkedInstallInputsHash, lockedPackagesHash } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
@@ -177,9 +177,12 @@ import { feedbackLineagePayload, feedbackLineageSnapshot } from "./contributor-a
 import { envelope as feedbackLineageEnvelope } from "./untrusted-envelope.js";
 import { openLearnedReservation, type LearnedReservation, type LearnedReservationOptions } from "./host-memory-learning.js";
 import type { HostMemoryLedgerOptions, MemoryReservationHandle, WorkerClass } from "./host-memory-ledger.js";
+import { recordAbandonedOutput } from "./abandoned-output-record.js";
 import { recordShadowMemoryVerdict } from "./host-memory-shadow.js";
 import {
   buildContainedSpawnFn,
+  messagesUntilAbandoned,
+  type AbandonedOutput,
   spawnDetachedGroup,
   teardownProcessGroup,
   withWorkerGroupTeardown,
@@ -3888,7 +3891,15 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // `withWorkerGroupTeardown` guarantees teardown against it once the stream settles on EITHER path, so a run's process
     // group never outlives its own teardown. That closure also owns stderr piping, because a custom spawn gets none from the
     // SDK (W1-T117).
-    const pidRef: { pid?: number; outputClosed?: Promise<void> } = {};
+    // W1-T18569: when the exited CLI's output had to be closed for it, the reader below is told, and the ledger names the run.
+    let outputAbandoned!: (output: AbandonedOutput) => void;
+    const abandonedOutput = new Promise<AbandonedOutput>((resolve) => { outputAbandoned = resolve; });
+    const pidRef: Parameters<typeof buildContainedSpawnFn>[2] = {
+      onOutputAbandoned: (output) => {
+        outputAbandoned(output);
+        recordAbandonedOutput(config, args, "claude", output);
+      },
+    };
     const spawnContainedBase = boundContainment.spawn ?? spawnDetachedGroup;
     const spawnContained: typeof spawnContainedBase = withWorkerPidReport(spawnContainedBase, args.onWorkerPid);
     const teardownContained = args.containment?.teardown ?? ((pgid: number) => void teardownProcessGroup(pgid));
@@ -4088,6 +4099,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             harness: { fixture: args.queryFn !== undefined || args.containment?.spawn !== undefined, resume: options.resume !== undefined },
             stderrOutput,
             stderrFailure: () => stderrFailure,
+            outputAbandoned: abandonedOutput,
+            aborted: () => options.abortController?.signal.aborted === true,
             settleOutput: async () => {
               if (pidRef.pid !== undefined) teardownOnce(pidRef.pid);
               await pidRef.outputClosed;
@@ -4848,6 +4861,9 @@ export async function collectWorkerResult(
     stderrFailure?: () => StderrFailure | undefined;
     /** Teardown and drain the child pipes after the SDK stream ends, before judging retained output. */
     settleOutput?: () => Promise<void>;
+    /** W1-T18569: settles when the exited worker's output was closed for it; the stream then ends here. `aborted` says why. */
+    outputAbandoned?: Promise<AbandonedOutput>;
+    aborted?: () => boolean;
     /** Configured input, logged verbatim — defaults to `DEFAULT_MODEL_LABEL`. */
     model?: string;
     /** Configured input, logged verbatim — defaults to `DEFAULT_EFFORT_LABEL`. */
@@ -4932,7 +4948,7 @@ export async function collectWorkerResult(
     sink: opts.flightSignalSink });
 
   try {
-    for await (const raw of messages) {
+    for await (const raw of opts.outputAbandoned ? messagesUntilAbandoned(messages, opts.outputAbandoned, opts.aborted) : messages) {
       observeWorkerToolLineage(toolLineage, raw);
       const msg = raw as { type?: string; message?: unknown };
       if (msg.type === "system") {
@@ -6102,8 +6118,8 @@ type WorktreePrimeReceipt = DependencyGenerationRefusalReceipt | SeedPrimeChildF
 type WorktreeNodeModulesOutcome = NodeModulesLinkOutcome | { outcome: "refused"; receipt: WorktreePrimeReceipt };
 
 /** Thrown by `worktreeAdd`, only when its caller opts in, instead of linking a SAME-package tree whose install inputs differ
- * from the worktree's (W1-T4193). `reasonClass` is the `blocked_toolchain` tag daemon.ts's `isSpawnInfraBlocked` defers
- * WITHOUT a strike: every daemon installs its install root before a freshness restart, so the mismatch clears. */
+ * from the worktree's and whose own package set could not be installed (W1-T4193, W1-T7813). `reasonClass` is the
+ * `blocked_toolchain` tag daemon.ts's `isSpawnInfraBlocked` defers WITHOUT a strike: every daemon installs its install root before a freshness restart, so the mismatch clears. */
 /** W1-T14916: a consumer whose port returns only a transcript throws this on a `notStarted` result, so its caller can
  *  record a round no worker ran instead of judging an empty transcript as the worker's answer. */
 export class WorkerNotStartedError extends RmdError {
@@ -6171,17 +6187,16 @@ function readPackageName(dir: string): PackageNameRead {
   }
 }
 
-/** The implement lane's pre-link check (W1-T4193). Throws {@link WorktreeNodeModulesRefusedError} only when BOTH
- * package.json files name the SAME package and the install-input hashes differ. A cross-package link (a satellite on core's
- * install root) and an unreadable name are ledgered and left to today's link; a package-less side changes nothing. */
-function assertSamePackageInstallInputs(
-  repoDir: string,
-  worktreePath: string,
-  log: ((step: string, extra?: Record<string, unknown>) => void) | undefined,
-  resolveSource = resolveNodeModulesSource,
-): void {
-  const source = resolveSource(repoDir);
-  if (!source) return;
+/** The implement lane's pre-link check (W1-T4193), for a worktree and an install of the SAME package whose install inputs
+ * differ. W1-T7813: the shared checkout cannot be refreshed while a running worker borrows it, so on 2026-12-24 one changed script
+ * in package.json refused 14 builds until a retrospective ended. An install that holds the locked packages is still linked, and any
+ * other worktree gets the set keyed by its own lock file, returned here; {@link WorktreeNodeModulesRefusedError} is left for a set
+ * that cannot be installed. A cross-package link (a satellite on core's install root) and an unreadable name are ledgered and left
+ * to today's link; a package-less side changes nothing. */
+function samePackageNodeModulesSource(repoDir: string, worktreePath: string, deps: WorktreeAddDepsArg): string | undefined {
+  const log = deps.log;
+  const source = (deps.resolveSource ?? resolveNodeModulesSource)(repoDir);
+  if (!source) return undefined;
   const sourceDir = dirname(source);
   const worktreeName = readPackageName(worktreePath);
   const sourceName = readPackageName(sourceDir);
@@ -6192,9 +6207,9 @@ function assertSamePackageInstallInputs(
       worktree_error: worktreeName.kind === "unreadable" ? worktreeName.error : undefined,
       node_modules_error: sourceName.kind === "unreadable" ? sourceName.error : undefined,
     });
-    return;
+    return undefined;
   }
-  if (worktreeName.kind !== "named" || sourceName.kind !== "named") return;
+  if (worktreeName.kind !== "named" || sourceName.kind !== "named") return undefined;
   if (worktreeName.name !== sourceName.name) {
     log?.("worktree.node_modules_cross_package", {
       worktree_package: worktreeName.name,
@@ -6202,31 +6217,19 @@ function assertSamePackageInstallInputs(
       node_modules_package: sourceName.name,
       node_modules_source: source,
     });
-    return;
+    return undefined;
   }
-  if (hashInstallInputs(worktreePath) !== linkedInstallInputsHash(source)) {
-    throw new WorktreeNodeModulesRefusedError(worktreeName.name, worktreePath, source);
-  }
-}
-
-/** The install-input hash `source` was really installed from: the marker `ensureInstallFresh` (run-task.ts) writes inside the
- *  RESOLVED install, else that install's own package files. Never the linking tree's: an engine tree links the canonical
- *  install, which a restart re-installs, while its own package files stay at the revision it was cut from — on
- *  2026-10-17 that refused every implement run for 4 h against engine 649bcb7, an install current since 14:53Z. */
-export function linkedInstallInputsHash(source: string): string {
-  let real = source;
+  if (hashInstallInputs(worktreePath) === linkedInstallInputsHash(source)) return undefined;
   try {
-    real = realpathSync(source);
-  } catch (error) {
-    void error; // an unresolvable link is judged where it sits
+    return installHoldsLockedPackages(worktreePath, source)
+      ? undefined
+      : provisionDependencyTree(repoDir, worktreePath, worktreeName.name, deps, lockedPackagesHash(worktreePath));
+  } catch (e) {
+    // The failed install is ledgered by name, then the run is deferred without a strike, as every mismatch was before W1-T7813.
+    const stage = (e as { depsStage?: string } | null)?.depsStage ?? "unexpected";
+    log?.("deps.install_failed", { package: worktreeName.name, worktreePath, stage, reason: String((e as Error)?.message ?? e), fallback: null });
+    throw new WorktreeNodeModulesRefusedError(worktreeName.name, worktreePath, source, "failed");
   }
-  try {
-    const marker = readFileSync(installHashMarkerPath(dirname(real)), "utf8").trim();
-    if (/^[0-9a-f]{64}$/.test(marker)) return marker;
-  } catch (error) {
-    void error; // no marker: the install's own package files are the record
-  }
-  return hashInstallInputs(dirname(real));
 }
 
 /** Give a fresh worktree a `node_modules`, by SYMLINK — never by installing. INVARIANT: a symlink, never `npm ci`. An install
@@ -6470,16 +6473,33 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+/** W1-T7813: a set is installed from the package files alone, so npm finds no workspace folder and leaves each workspace's link out
+ *  without a word; core's typecheck then fails on `@remudero/api-client`. Link each one to `repoDir`, where the shared packages'
+ *  own links lead. The lock file may come from a pull request, so only a plain path below each folder is linked. */
+function linkWorkspacePackages(repoDir: string, setDir: string): void {
+  const lock = join(setDir, "package-lock.json");
+  if (!existsSync(lock)) return;
+  const packages = (JSON.parse(readFileSync(lock, "utf8")) as { packages?: Record<string, { link?: boolean; resolved?: string } | undefined> }).packages ?? {};
+  for (const [path, entry] of Object.entries(packages)) {
+    if (entry === undefined || entry.link !== true || !/^node_modules\/(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(path)) continue;
+    if (!entry.resolved || entry.resolved.includes("*") || !isSafeWorkspaceGlob(entry.resolved)) continue;
+    const dest = join(setDir, path);
+    if (lstatSync(dest, { throwIfNoEntry: false })) continue;
+    mkdirSync(dirname(dest), { recursive: true });
+    symlinkSync(join(repoDir, entry.resolved), dest, "dir");
+  }
+}
+
 /** Install (or reuse) `<depsRoot>/<package>/<hash>/node_modules` for `worktreePath` and return it. Installed into a temp dir
  * BESIDE the target under an exclusive lock, then renamed, so a reader never sees half a tree; the tree dir carries copies of
  * the worktree's install inputs ({@link resolveInstallTool}), so `linkWorktreeNodeModules`' hash compare reads a match. Throws
  * {@link DepsProvisionFailure} on every failure. */
-function provisionDependencyTree(repoDir: string, worktreePath: string, packageName: string, opts: WorktreeAddDepsArg): string {
+function provisionDependencyTree(repoDir: string, worktreePath: string, packageName: string, opts: WorktreeAddDepsArg,
+  hash = hashInstallInputs(worktreePath)): string {
   const clock = opts.clock ?? systemClock;
   const now = () => clock.now();
   const segment = depsPackageSegment(packageName);
   const pkgDir = join(depsRootFor(repoDir, opts.depsRoot), segment);
-  const hash = hashInstallInputs(worktreePath);
   const tree = join(pkgDir, hash);
   const treeNm = join(tree, "node_modules");
   const reused = (): string => {
@@ -6508,6 +6528,8 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
     (opts.installDependencies ?? defaultInstallDependencies)(tmp, DEPS_INSTALL_TIMEOUT_MS);
     // An empty dependency set is a real, empty tree: `npm ci` then creates no node_modules at all (measured, npm 10.9).
     mkdirSync(join(tmp, "node_modules"), { recursive: true });
+    stage = "workspace_links";
+    linkWorkspacePackages(repoDir, tmp);
     stage = "rename";
     (opts.renameDir ?? renameSync)(tmp, tree);
     opts.log?.("deps.installed", {
@@ -7289,8 +7311,9 @@ export function worktreeAdd(
      * carrying the three-way base reading plus `ref` and `behind`, and on the fail-open branch `worktree.base_uncheckable`. A
      * refusal stays the caller's to ledger, since only the caller decides what it means for dispatch (W1-T2621). */
     log?: (step: string, extra?: Record<string, unknown>) => void;
-    /** W1-T4193: set ONLY by runTaskBody's implement path. Refuses a same-package lockfile mismatch before linking;
-     * absent, every caller keeps the warn-and-link baseline byte-identically. */
+    /** W1-T4193: set ONLY by runTaskBody's implement path. A same-package lockfile mismatch gets its own package set, or is
+     * refused before linking when that set cannot be installed (W1-T7813); absent, every caller keeps the warn-and-link
+     * baseline byte-identically. */
     refuseSamePackageLockfileMismatch?: boolean;
     /** Trusted install resolver, shared by the pre-link check and root provisioning. */
     resolveSource?: (repoDir: string) => string | undefined;
@@ -7382,7 +7405,8 @@ function prepareWorktreeDependencies(
   // …and give that hook the `commitlint` it resolves, or it rejects every commit made here. Must run AFTER the hooksPath line
   // and AFTER the worktree exists, and excluding FIRST keeps the link from ever being visible to git as an untracked file.
   exclude();
-  if (deps.refuseSamePackageLockfileMismatch) assertSamePackageInstallInputs(repoDir, worktreePath, deps.log, deps.resolveSource);
+  const ownSet = deps.refuseSamePackageLockfileMismatch ? samePackageNodeModulesSource(repoDir, worktreePath, deps) : undefined;
+  if (ownSet !== undefined) return ownSet;
   // A satellite on core's install root gets its OWN lockfile-keyed tree instead; every other worktree links exactly as
   // before, through the unchanged call below (W1-T4260).
   return satelliteNodeModulesSource(repoDir, worktreePath, deps);

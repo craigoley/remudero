@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createScanner, SyntaxKind } from "typescript/ast";
-import { compressionPinBase } from "#test/helpers/compression-pin.js";
+import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // For a .ts file, the comment-load measure counts lines starting with //, /*, or *.
@@ -13,7 +14,12 @@ function commentLines(text: string): number {
   return text.split("\n").filter((line) => /^(?:\/\/|\/\*|\*)/.test(line.trim())).length;
 }
 
-function executableDigest(text: string): string {
+/** status.ts before W1-T18274, or undefined once main holds this regression. */
+function preCompressionSource(): string | undefined {
+  return compressionPinBase("src/lib/status.ts", import.meta.url);
+}
+
+function executableTokens(text: string): Array<[number, string]> {
   const scanner = createScanner(true, undefined, text);
   const tokens: Array<[number, string]> = [];
   const braces: number[] = [];
@@ -36,7 +42,11 @@ function executableDigest(text: string): string {
     previous = scanner.getTokenText();
   }
   assert.ok(tokens.length > 0, "the token corpus must be nonempty");
-  return createHash("sha256").update(JSON.stringify(tokens)).digest("hex");
+  return tokens;
+}
+
+function executableDigest(text: string): string {
+  return createHash("sha256").update(JSON.stringify(executableTokens(text))).digest("hex");
 }
 
 test("W1-T10884: comment compression preserves executable code", () => {
@@ -53,4 +63,53 @@ test("W1-T10884: comment compression preserves executable code", () => {
   assert.equal(executableDigest(source), executableDigest(before),
     "all executable token kinds and spellings must survive");
   assert.ok(comments < commentLines(before), "comment lines decrease from the PR base");
+});
+
+test("W1-T18274: comment compression preserves executable code", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
+  const control = 'const re = /https?:\\/\\//; const s = `// ${name} /* text */`;';
+  assert.equal(executableDigest(control), executableDigest(`// explanation\n${control}\n/* detail */`));
+  assert.notEqual(executableDigest(control), executableDigest(control.replace("name", "other")));
+  assert.notEqual(executableDigest(control), executableDigest(control.replace("text", "changed")));
+  assert.notEqual(executableDigest(control), executableDigest(control.replace("https?", "http")));
+  const comments = commentLines(source);
+  const pinned = preCompressionSource();
+  // Once main holds this regression there is no compression left to judge, so later feature edits stay free.
+  const before = pinned ?? source;
+  assert.equal(executableDigest(source), executableDigest(before),
+    "all executable token kinds and spellings must survive");
+  if (pinned !== undefined) assert.ok(comments < commentLines(before), "comment lines decrease from the PR base");
+});
+
+test("W1-T18274: the compressed file keeps its executable tokens", () => {
+  const control = "const a = 1; // note\nconst b = `x ${a}`; /* more */";
+  assert.equal(executableDigest(control), executableDigest("const a = 1;\nconst b = `x ${a}`;"));
+  assert.notEqual(executableDigest(control), executableDigest(control.replace("a = 1", "a = 2")));
+  const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
+  const before = preCompressionSource() ?? source;
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens are unchanged");
+});
+
+test("W1-T18274: one changed statement in a temp copy of status.ts fails the token comparison", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-status-pin-"));
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+  const copy = join(dir, "status.ts");
+  const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
+  const before = executableTokens(preCompressionSource() ?? source);
+  const compareCopy = (text: string) => {
+    writeFileSync(copy, text);
+    assertSameTokens(executableTokens(readFileSync(copy, "utf8")), before, "executable tokens are unchanged");
+  };
+  compareCopy(`// one more comment\n${source}`);
+  const mutated = source.replace(/^ {2}return ([^;\n]+);$/m, "  return [$1];");
+  assert.notEqual(mutated, source, "the control must change one statement");
+  assert.throws(() => compareCopy(mutated), /executable tokens are unchanged\nfirst difference at index \d+/);
+});
+
+test("status.ts keeps the whole sentences that a comment compression had cut", () => {
+  const comments = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8").replace(/\n\s*(?:\*|\/\/)\s*/g, " ");
+  for (const sentence of [
+    'NOT SET BY AN INJECTED READER, so `undefined` reads as "did not report presence", never "absent".',
+    "THAT BELIEF IS FALSE — registration stops a step being shed COMPLETELY and says nothing about the per-step row cap, so older credit leaves the live file,",
+  ]) assert.ok(comments.includes(sentence), sentence);
 });

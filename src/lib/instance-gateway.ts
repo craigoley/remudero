@@ -25,9 +25,9 @@ import { access, readdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { coldAnalyticsSnapshot, createAnalyticsSnapshotCache, type AnalyticsSnapshot, type AnalyticsSnapshotCache } from "./analytics-route.js";
 import { buildRecentRoute, buildStatusRoute, STALE_SOURCE_HEADER, type BoardDeps } from "./board.js";
-import { systemClock, type Clock } from "./clock.js";
-import { escalate, escalationDestinationAt, escalationIssueRepositories, ghIssueGateway, issueUrlRepository, operatorNotifyLogins, type IssueGateway } from "./escalate.js";
-import { createLivenessRowReader, evaluateFleetLiveness, livenessEscalation, readLivenessRows, type InstanceLiveness, type LivenessInstance, type ReadLastRows } from "./fleet-liveness.js";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { escalate, escalationDestinationAt, escalationIssueRepositories, escalationTaskId, ghIssueGateway, ghIssueGatewayAsync, issueUrlRepository, NEEDS_HUMAN_LABEL, operatorNotifyLogins, type AsyncIssueGateway, type IssueGateway } from "./escalate.js";
+import { createLivenessRowReader, evaluateFleetLiveness, livenessEscalation, livenessTaskId, readLivenessRows, recoveredSweepAtMs, type InstanceLiveness, type LivenessInstance, type ReadLastRows } from "./fleet-liveness.js";
 import { ghExec } from "./github-transport.js";
 import { appendLedger } from "./ledger.js";
 import { parseInstanceRegistry, type RegistryInstance } from "./instance-registry.js";
@@ -61,7 +61,7 @@ import {
   type IssueCloser,
 } from "./panel-actions.js";
 import { buildEscalationConversationRoute, createEscalationConversationReader } from "./escalation-conversation.js";
-import { buildEscalationConversationIndexRoute, createEscalationConversationIndexReader } from "./escalation-conversation-index.js";
+import { buildEscalationConversationIndexRoute, createEscalationConversationIndexReader, type EscalationIndexBoard } from "./escalation-conversation-index.js";
 import { taskTargetsRepo } from "./drain.js";
 import { loadPlan, loadPlanKeepingUnseenDependencies, type Plan } from "./plan.js";
 import { planSourceFailed, planSourceLoaded, type PlanSourceOutcome } from "./serve-plan-reload.js";
@@ -107,6 +107,8 @@ export interface InstanceGatewayOptions {
   /** The GitHub gateway for one instance's `owner/name`; serve.ts defaults it to a batched gateway. */
   github?: (repo: string) => GitHub;
   probe?: (root: InstanceStateRoot) => Promise<InstanceAvailability>;
+  /** W1-T18570: one non-core instance's open escalations, from the board the read model keeps for it. */
+  escalationBoard?: (instance: string) => EscalationIndexBoard;
   issues?: IssueCloser;
   controlStatus?: Omit<ControlStatusDeps, "root" | "ledgerPath">;
   log?: (step: string, extra?: Record<string, unknown>) => void;
@@ -259,7 +261,7 @@ export function instanceRouteSet(
     buildEscalationMarkHandledRoute(panel),
     // W1-T13940: a held task's answer lands in this instance's ledger and its checkout's store, which its daemon reads.
     buildAnswerQuestionRoute({ ...panel, root: join(root.root, "repos", name ?? repository) }),
-    ...instanceEscalationConversationRoutes(root, repository, panel),
+    ...instanceEscalationConversationRoutes(root, repository, panel, opts.escalationBoard),
     ...(assistantControl ? [buildAssistantControlRoute(assistantControl), buildAssistantControlCapabilityRoute(assistantControl),
       buildAssistantControlReceiptRoute(assistantControl), buildAssistantActionDiscoveryRoute(assistantControl)] : []),
   ];
@@ -268,18 +270,19 @@ export function instanceRouteSet(
 /**
  * W1-T11110: the escalation conversation read, reply and mailbox index for ONE instance, built over
  * that instance's own repository, ledger and thread store. Core's handlers and message store are
- * never shared. There is no cached board snapshot for a non-core instance and the index never fans
- * out to GitHub, so its board source is explicitly unavailable and its counts report incomplete.
+ * never shared. W1-T18570: its board flags come from the instance's own `now` body (`escalationBoard`), so the
+ * index never fans out to GitHub; without that reader the board source is explicitly unavailable.
  */
 function instanceEscalationConversationRoutes(
   root: InstanceStateRoot, repository: string, panel: { root: string; ledgerPath: string; issues: IssueCloser },
+  escalationBoard: InstanceGatewayOptions["escalationBoard"],
 ): Route[] {
   const threadStorePath = inboxThreadStorePath(root.root);
   // W1-T14998: this instance's escalations are filed where its own state directory routes them, beside its legacy ones.
   const issueRepositories = instanceEscalationIssueRepositories(root.ledgerPath, repository);
   const readEscalationConversation = createEscalationConversationReader({ repository, issueRepositories, threadStorePath, ledgerPath: root.ledgerPath });
   const readIndex = createEscalationConversationIndexReader({ repository, issueRepositories, threadStorePath,
-    readBoard: () => ({ state: "unavailable", reason: "no cached board snapshot for this instance" }) });
+    readBoard: () => escalationBoard?.(root.instance) ?? { state: "unavailable", reason: "no board reader for this instance" } });
   return [
     buildEscalationConversationRoute(readEscalationConversation),
     buildEscalationConversationIndexRoute(readIndex),
@@ -508,14 +511,81 @@ function operatorIssues(repo: string, gh: (args: string[]) => string, log: Insta
   });
 }
 
+/** W1-T17725: what the watch remembers about closing DOWN pages. `settled`: the page is gone, so nothing is asked again
+ *  until the next outage. `closing`: one attempt in flight. `failed`: the last failure ledgered, with its page, so an
+ *  outage of GitHub writes one row per page and not one a minute. All three start empty with the gateway, which then asks once per instance. */
+export interface LivenessPages {
+  settled: Set<string>;
+  closing: Map<string, Promise<void>>;
+  failed: Map<string, string>;
+}
+
+export function createLivenessPages(): LivenessPages {
+  return { settled: new Set(), closing: new Map(), failed: new Map() };
+}
+
+/** Close every open DOWN page of an instance that sweeps again. Off the serve loop: each `gh` call is awaited.
+ *  A failure settles nothing, so the next check tries again. */
+async function closeRecoveredPages(judged: InstanceLiveness, sweepAtMs: number, pages: LivenessPages,
+  deps: InstanceGatewayOptions & { ledgerPath: string }): Promise<boolean> {
+  const taskId = livenessTaskId(judged.instance);
+  const row = { run_id: `LIVENESS-${(deps.clock ?? systemClock).now()}`, task_id: taskId, instance: judged.instance };
+  const sweptAt = fixedClock(sweepAtMs).iso();
+  let url: string | undefined;
+  try {
+    const [owner, name] = judged.repo.split("/");
+    const gh = deps.gh;
+    const issues: AsyncIssueGateway = ghIssueGatewayAsync(owner!, name!, gh === undefined ? {} : { exec: async (args) => gh(args) });
+    if (!issues.listOpen || !issues.closeWithComment) throw new Error("issue gateway cannot list or close issues");
+    for (const issue of await issues.listOpen(NEEDS_HUMAN_LABEL)) {
+      if (escalationTaskId(issue.body) !== taskId) continue;
+      url = issue.url;
+      await issues.closeWithComment(url, `Instance ${judged.instance} is sweeping again (last sweep ${sweptAt}). Closing automatically; a new outage opens its own page.`);
+      appendLedger(deps.ledgerPath, { ...row, step: "escalation.auto_resolved", issue_url: url, evidence: `last sweep ${sweptAt}` });
+      url = undefined;
+    }
+    pages.failed.delete(judged.instance);
+    return true;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const failure = `${url ?? "list"} ${reason}`;
+    if (pages.failed.get(judged.instance) !== failure) {
+      pages.failed.set(judged.instance, failure);
+      appendLedger(deps.ledgerPath, { ...row, step: "escalation.auto_resolve_observation_failed", issue_url: url ?? null, reason });
+    }
+    return false;
+  }
+}
+
+/** Start closing a recovered instance's page unless that is settled or in flight. An outage during the close drops the
+ *  attempt from `closing`, so its end settles nothing and the new outage's page is closed by a later check. */
+function settleRecoveredPage(judged: InstanceLiveness, nowMs: number, pages: LivenessPages, deps: InstanceGatewayOptions & { ledgerPath: string }): void {
+  const name = judged.instance;
+  if (judged.state === "down") {
+    pages.settled.delete(name);
+    pages.closing.delete(name);
+    pages.failed.delete(name);
+    return;
+  }
+  const sweepAtMs = recoveredSweepAtMs(judged, nowMs);
+  if (sweepAtMs === undefined || pages.settled.has(name) || pages.closing.has(name)) return;
+  const attempt: Promise<void> = closeRecoveredPages(judged, sweepAtMs, pages, deps).then((closed) => {
+    if (pages.closing.get(name) !== attempt) return;
+    pages.closing.delete(name);
+    if (closed) pages.settled.add(name);
+  });
+  pages.closing.set(name, attempt);
+}
+
 /**
  * One judgement of every watched instance. A DOWN instance escalates ONCE — `down` remembers it
  * across ticks, and escalate()'s open-issue dedup covers a gateway restart. Coming back up ledgers
- * `fleet.instance_recovered`. An unreadable ledger is logged and judged nothing.
+ * `fleet.instance_recovered`. An unreadable ledger is logged and judged nothing. With `pages` (W1-T17725), an instance
+ * that sweeps again has its page closed, also one an earlier gateway opened.
  */
 export function checkInstanceLiveness(
   roots: readonly LivenessInstance[],
-  deps: InstanceGatewayOptions & { ledgerPath: string; down: Set<string> },
+  deps: InstanceGatewayOptions & { ledgerPath: string; down: Set<string>; pages?: LivenessPages },
 ): InstanceLiveness[] {
   const clock = deps.clock ?? systemClock;
   const read = deps.readLastRows ?? ((instance, sinceMs) => readLivenessRows(instance, sinceMs));
@@ -529,8 +599,10 @@ export function checkInstanceLiveness(
       return [];
     }
   };
-  const results = evaluateFleetLiveness(roots, guardedRead, clock.now()).filter((r) => !unreadable.has(r.instance));
+  const nowMs = clock.now();
+  const results = evaluateFleetLiveness(roots, guardedRead, nowMs).filter((r) => !unreadable.has(r.instance));
   for (const r of results) {
+    if (deps.pages) settleRecoveredPage(r, nowMs, deps.pages, deps);
     if (r.state === "down" && !deps.down.has(r.instance)) {
       const issues = operatorIssues(r.repo, deps.gh ?? realGh, deps.log, deps.operatorGithubLogins);
       let url = "";
@@ -561,6 +633,7 @@ export function watchInstanceLiveness(opts: InstanceGatewayOptions & { ledgerPat
   const roots = livenessInstances(opts);
   if (roots.length === 0) return () => {};
   const down = new Set<string>();
+  const pages = createLivenessPages();
   // W1-T16866: one reader for the watch's life, so each check reads only what changed since the last.
   const readLastRows = opts.readLastRows ?? createLivenessRowReader();
   const every =
@@ -572,7 +645,7 @@ export function watchInstanceLiveness(opts: InstanceGatewayOptions & { ledgerPat
     });
   return every(() => {
     try {
-      checkInstanceLiveness(roots, { ...opts, readLastRows, down });
+      checkInstanceLiveness(roots, { ...opts, readLastRows, down, pages });
     } catch (error) {
       // A timer callback that throws would take the whole gateway down with it.
       opts.log?.("fleet.liveness_check_failed", { reason: String((error as Error).message ?? error) });

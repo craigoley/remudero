@@ -616,6 +616,14 @@ test("a failed semantic amendment refresh remains explicitly held without checkp
     await runSweep([pr()], f.deps);
     assert.equal(attempts, 1, outcome); assert.equal(lastDisposed(f.rows).progress_task_semantic_revision, semanticA);
     await runSweep([pr()], f.deps);
+    if (outcome === "conflict") {
+      // W1-T13953: GitHub's conflict answer makes this head read conflicted, so its conflict route owns it from here.
+      assert.equal(attempts, 1, outcome); assert.notEqual(lastDisposed(f.rows).progress_task_semantic_revision, semanticB);
+      assert.equal(lastDisposed(f.rows).merge_state, "dirty");
+      assert.match(String(lastDisposed(f.rows).reason), /update-branch refused this exact head/);
+      assert.equal(f.state.dispatched, 0); assert.equal(f.state.admissions, 0);
+      continue;
+    }
     assert.equal(attempts, 1, outcome); assert.equal(lastDisposed(f.rows).progress_task_semantic_revision, semanticA);
     assert.match(String(lastDisposed(f.rows).stand_down_reason), /amendment refresh failed; awaiting new evidence\/operator answer/);
     assert.equal(f.state.dispatched, 0); assert.equal(f.state.admissions, 0);

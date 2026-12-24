@@ -65,20 +65,13 @@ test("every CENSUS_POPULATION member carries both a disposition (verdict.status)
   }
 });
 
-// ═══ acceptance: "test/enforcement-data-carveout.test.ts is NAMED by the derivation and ══════════
-// ═══ carries an explicit disposition, so the candidate that straddles the bound is decided ═══════
-// ═══ in writing instead of by whichever host timed it last" ══════════════════════════════════════
+// ═══ W1-T18593: the suite that was refused for its cost is admitted by its new measurement ═══════
 
-test("test/enforcement-data-carveout.test.ts — W1-T2478's own fifth candidate, straddling FAST_GATE_CENSUS_BOUND_MS — is a named CENSUS_POPULATION member with an explicit REFUSED-for-cost disposition, never left as prose only", () => {
+test("test/enforcement-data-carveout.test.ts is a named CENSUS_POPULATION member, ADMITTED with a measurement under FAST_GATE_CENSUS_BOUND_MS", () => {
   const member = CENSUS_POPULATION.find((m) => m.testFile === "test/enforcement-data-carveout.test.ts");
   assert.ok(member, "test/enforcement-data-carveout.test.ts must be a named population member");
-  assert.equal(member!.verdict.status, "REFUSED");
-  if (member!.verdict.status === "REFUSED") {
-    assert.equal(member!.verdict.reason.kind, "cost");
-    assert.equal(typeof member!.verdict.reason.measuredMs, "number");
-    assert.ok(member!.verdict.reason.measuredMs > FAST_GATE_CENSUS_BOUND_MS, "the recorded cost reason must exceed the bound it was refused against");
-  }
-  assert.doesNotThrow(() => JSON.stringify(member), "the disposition must be a real, inspectable artifact, not only a comment");
+  assert.ok(member.verdict.status === "ADMITTED");
+  assert.ok(member.verdict.measuredMs < FAST_GATE_CENSUS_BOUND_MS, "the measurement must be under the bound it is admitted by");
 });
 
 // ═══ acceptance: "a census-shaped suite the derivation cannot classify is reported as UNKNOWN ════
@@ -114,15 +107,14 @@ test("censusPopulationDrift: the live, unmocked tree today reports zero unknown 
 // ═══ coincidence of count — the sixth member is either named by the query or recorded ════════════
 // ═══ unrecoverable, per the P48 re-founding method" ═══════════════════════════════════════════════
 
-test("the population's re-application of the predicate against every recognizer candidate finds exactly ONE refused-for-cost member — the population is never padded to reconstruct W1-T2478's stale 'six', and the count that survives is named, not asserted by coincidence", () => {
+test("the population is never padded to reconstruct W1-T2478's stale 'six': a member refused for cost is over the bound, and none is today", () => {
   const refusedForCost = CENSUS_POPULATION.filter((m) => m.verdict.status === "REFUSED" && m.verdict.reason.kind === "cost");
-  assert.equal(refusedForCost.length, 1, `expected exactly one cost refusal; found: ${refusedForCost.map((m) => m.testFile).join(", ")}`);
-  assert.equal(refusedForCost[0]!.testFile, "test/enforcement-data-carveout.test.ts");
+  assert.deepEqual(refusedForCost.map((m) => m.testFile), []);
   // The population's own size is a fact of the live tree today (grows as new recognizer
   // candidates land, e.g. this file's own self-reference below), never asserted here as
   // identical to W1-T2478's unreconciled "six" —
   // per P48's re-founding, "the fact that six can be named is a COINCIDENCE OF COUNT, not
-  // evidence of identity"; this test checks the DISPOSITION of the one straddling candidate, not
+  // evidence of identity"; this test checks the DISPOSITION of the members, not
   // a headline total.
   assert.ok(CENSUS_POPULATION.length > CENSUS_ADMITTED_MEMBERS.length, "the population must exceed the admitted subset");
 });
@@ -150,17 +142,18 @@ test("FAST_GATE_CENSUS_BOUND_MS is unchanged at 2000ms — this task does not to
   assert.equal(FAST_GATE_CENSUS_BOUND_MS, 2000);
 });
 
-test("the seven census entries admitted since W1-T2478 are still admitted, by job name, and CENSUS_POPULATION carries no `ok`/refusal field of its own — the derivation is data, never a second gate", () => {
+test("the eight census entries admitted since W1-T2478 are still admitted, by job name, and CENSUS_POPULATION carries no `ok`/refusal field of its own — the derivation is data, never a second gate", () => {
   const jobs = CENSUS_ADMITTED_MEMBERS.map((m) => m.job).sort();
   // W1-T2695: `authority-census` joins the four W1-T2478 admitted — the same growth shape the
   // COMMANDS registry baseline follows when a genuinely new, identically-shaped suite lands.
-  // W1-T4422: `no-draft-pr-census` (W1-T4415's suite) joins on the same terms.
+  // W1-T4422: `no-draft-pr-census` (W1-T4415's suite) joins on the same terms, and so does W1-T18593's.
   assert.deepEqual(
     jobs,
     [
       "authority-census",
       "bound-kind-census",
       "catch-erasure-census",
+      "enforcement-data-carveout-census",
       "ledger-literal-census",
       "negative-reachability-census",
       "no-draft-pr-census",

@@ -221,7 +221,7 @@ test("interphase pass holds compare and refresh-selected heads without update-br
   const waiting = readyPr(1151033);
   const clean = readyPr(1151034);
   const ownOnly = readyPr(1151035); // W1-T18065: main changed only this PR's own file, so the merge step judges it
-  const BESIDE = [{ filename: FILE }, { filename: ".github/workflows/ci.yml" }];
+  const BESIDE = [{ filename: FILE }, { filename: "package.json" }];
   const f = fixture([unreadable, overlapping, waiting, clean, ownOnly], {
     compare: (n) => n === unreadable.prNumber ? new Error("compare: HTTP 502")
       : n === overlapping.prNumber ? { ahead_by: 2, files: BESIDE }

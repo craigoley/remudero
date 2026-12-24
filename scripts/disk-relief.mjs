@@ -31,9 +31,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-/** A cleanup starts at this share used, five points before the janitor's 85% mark fails, and goes on, over as many passes
- *  as it takes, until the disk is below the second. */
-export const SHORT_PCT = 80;
+/** A cleanup starts at this share used and goes on, over as many passes as it takes, until the disk is below the second.
+ *  INVARIANT cleanup-before-page: the start comes before the gardener's low-disk page (evaluateReserve), which opens at 77%
+ *  on the host's data disk. At 80% the page of 2026-12-23 asked a person for room that this was about to make. */
+export const SHORT_PCT = 76;
 export const RELIEVED_PCT = 75;
 export const DIGEST_IDLE_MS = 3 * 24 * 60 * 60 * 1000;
 export const RETRY_IDLE_MS = 60 * 60 * 1000;

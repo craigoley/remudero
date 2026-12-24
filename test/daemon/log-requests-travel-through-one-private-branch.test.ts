@@ -179,7 +179,7 @@ test("W1-T18063 criterion 8: invariant:answers-change-nothing: only the log-requ
     for (const { args } of w.gh.calls.slice(from)) {
       const method = args.includes("--method") ? args[args.indexOf("--method") + 1]! : "GET";
       const path = args.find((a) => a.startsWith("repos/"))!;
-      if (method === "GET") { assert.match(path, /^repos\/acme\/remudero-ops(\/git\/(ref\/heads\/log-requests|commits\/|trees\/|blobs\/).*)?$/); continue; }
+      if (method === "GET") { assert.match(path, /^repos\/acme\/remudero-ops(\/git\/(ref\/heads\/log-requests|commits\/|trees\/|blobs\/).*|\/commits\?sha=log-requests&until=.*)?$/); continue; }
       assert.match(`${method} ${path}`, /^(POST repos\/acme\/remudero-ops\/git\/(trees|commits|refs)|PATCH repos\/acme\/remudero-ops\/git\/refs\/heads\/log-requests)$/);
       assert.ok(!args.includes("force=true"));
     }
@@ -216,7 +216,7 @@ test("W1-T18063 criterion 8: invariant:answers-change-nothing: only the log-requ
   await t.test("the live ports name the state directory's private repository", () => {
     const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}log-requests-`));
     try {
-      const live = liveLogRequestPorts({ stateDir: dir, repo: "remudero", primary: true, entry: "x.ts", execArgv: [], gh: async () => ({}), clock: clockFromMillisFn(() => 0), log: () => {} });
+      const live = liveLogRequestPorts({ stateDir: dir, owner: "acme", repo: "remudero", primary: true, entry: "x.ts", execArgv: [], gh: async () => ({}), registry: () => undefined, clock: clockFromMillisFn(() => 0), log: () => {} });
       assert.deepEqual(live.destination(), { off: "no private plan destination is named" });
       writeFileSync(join(dir, "plan-destination.json"), "{not json");
       assert.match(JSON.stringify(live.destination()), /not valid JSON/);

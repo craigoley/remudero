@@ -344,6 +344,9 @@ const RESOLUTION_TREES = ["src/", "scripts/", "packages/"];
 const steersResolution = (path) => (!path.includes("/") || RESOLUTION_TREES.some((tree) => path.startsWith(tree)) || path.startsWith("node_modules/")) &&
   (RESOLUTION_FILE.test(basename(path)) || path.split("/").includes("node_modules"));
 
+/** W1-T18429: a file that decides which packages, settings or workflow the proofs run with, whichever copy judges them. */
+export const decidesProofSetup = (path) => EXECUTOR_FILES.includes(path) || EXECUTOR_TREES.some((tree) => path.startsWith(tree)) || steersResolution(path);
+
 /**
  * THE EXECUTOR SET, called by this gate and by the review alike: the import closure of this script and of the
  * check-proof child it spawns, walked over the affected-suite selector's own graph ({@link buildAffectedSuitesGraph}),
@@ -366,7 +369,7 @@ export function proofDiscriminationExecutorSet(trackedPaths, readText) {
   const stems = new Set([...set].map((path) => path.replace(GRAPH_CODE_FILE, "")));
   for (const path of code) if (stems.has(path.replace(GRAPH_CODE_FILE, ""))) set.add(path);
   for (const path of trackedPaths) {
-    if (EXECUTOR_FILES.includes(path) || EXECUTOR_TREES.some((tree) => path.startsWith(tree)) || steersResolution(path)) set.add(path);
+    if (decidesProofSetup(path)) set.add(path);
   }
   return [...set].sort();
 }
@@ -422,7 +425,7 @@ export function recordedProofOutcome({ proof, status, error, stdout }) {
 }
 
 /** The record for one evaluated head. `executor` is {@link executorDigestsAt}'s result, or `{ error }`. */
-export function proofDiscriminationRecord({ headSha, baseSha, body, criteriaSource, executor, judged, sandbox }) {
+export function proofDiscriminationRecord({ headSha, baseSha, body, criteriaSource, executor, judged, sandbox, checkSha }) {
   return {
     format: RESULT_FORMAT,
     head_sha: headSha,
@@ -432,6 +435,7 @@ export function proofDiscriminationRecord({ headSha, baseSha, body, criteriaSour
     executor_digest: executor.executor_digest ?? null,
     workflow_digest: executor.workflow_digest ?? null,
     ...(sandbox === undefined ? {} : { proof_sandbox: sandbox }),
+    ...(checkSha === undefined ? {} : { check_sha: checkSha }),
     ...(executor.error === undefined ? { executor_files: executor.files.length } : { executor_error: executor.error }),
     proofs: judged.map(recordedProofOutcome),
   };
@@ -479,16 +483,17 @@ function prepareProofDiscrimination(argv, {
   const { criteria, source } = resolveCriteria(bodyWithRecoveredIdentity(payload.body, identity), payload.headSha, { root });
   const taskId = identity.taskId;
   return { criteria: honouredGuards(criteria, source, taskId), mergeBase: base.mergeBase, runProof, payload, source,
-    taskId, identity, root, baseline, log, executorDigests, writeResult, resultPath: values["result-path"], separateTrees: env[SEPARATE_TREES_ENV] === "1" };
+    taskId, identity, root, baseline, log, executorDigests, writeResult, resultPath: values["result-path"], separateTrees: env[SEPARATE_TREES_ENV] === "1",
+    mainCopy: env[CHECK_COPY_ENV] === "main" };
 }
 
 /** W1-T15183: the verdict and its log for one evaluated head, the same for both entry points. */
 function reportProofDiscrimination({ mergeBase, payload, source, taskId, identity, root, baseline, log,
-  executorDigests, writeResult, resultPath, sandbox }, result) {
+  executorDigests, writeResult, resultPath, sandbox, checkSha }, result) {
   const allowed = staleAllowanceFor(taskId, baseline(root));
   const verdict = judgeStaleAgainstAllowance(result.stale.length, allowed);
   publishResult({ payload, mergeBase, source, judged: result.judged, root, executorDigests, log,
-    resultPath, writeResult, sandbox });
+    resultPath, writeResult, sandbox, checkSha });
   // W1-T3729 design (ii): SKIPPED IS REPORTED, NEVER SILENT — on every verdict path below, so a
   // reader of a pass and a reader of a refusal both learn the same thing.
   if (result.credited > 0) {
@@ -551,6 +556,30 @@ export function main(argv, deps = {}) {
 /** `1` in the workflow: each proof then runs apart from the check ({@link separateProofTrees}). A run by hand leaves it unset. */
 export const SEPARATE_TREES_ENV = "RMD_PROOF_SEPARATE_TREES";
 
+/** `main` in the workflow's first run: this checkout is main's copy of the check, and the head is another commit. */
+export const CHECK_COPY_ENV = "RMD_PROOF_CHECK_COPY";
+/** Main's copy leaves the verdict to the head's own copy. */
+export const OWN_COPY_EXIT = 75;
+
+/** W1-T18429: the commit this copy of the check is at, the setup files in which the head differs from it, and whether the
+ *  pull request changes the check's own code. */
+function mainCopyOf(root, headSha, mergeBase, git = defaultGit) {
+  const read = (...args) => {
+    const result = git(args, root);
+    if (result.error || result.status !== 0) throw new Error(`git ${args[0]} failed: ${String(result.stderr || result.error?.message || "").trim()}`);
+    return String(result.stdout ?? "");
+  };
+  const changed = (from) => read("diff", "--name-only", "--no-renames", "-z", from, headSha).split("\0").filter(Boolean);
+  return {
+    sha: read("rev-parse", "HEAD").trim(),
+    setup: changed("HEAD").filter(decidesProofSetup),
+    changesCheck: () => {
+      const own = new Set(executorDigestsAt(root).files);
+      return changed(mergeBase).some((path) => own.has(path));
+    },
+  };
+}
+
 /** What the record says when every proof ran in the proof sandbox; the only value a review reuses. */
 export const RECORD_SANDBOXED = "bwrap";
 
@@ -601,10 +630,18 @@ export async function mainConcurrent(argv, deps = {}) {
     return reportProofDiscrimination(run, await evaluateProofDiscriminationConcurrently(run.criteria, run.mergeBase, run.runProof,
       { poolSize: deps.poolSize }));
   }
+  const copy = run.mainCopy ? mainCopyOf(root, run.payload.headSha, run.mergeBase, deps.git) : undefined;
+  if (copy?.setup.length > 0) {
+    run.log.log(`proof-discrimination: the head's own copy judges — its setup differs from main's: ${copy.setup.slice(0, 5).join(", ")}`);
+    return OWN_COPY_EXIT;
+  }
   const separate = separateProofTrees(root, run.payload.headSha, discriminationProofs(run.criteria).length, deps);
   try {
     const result = await evaluateProofDiscriminationConcurrently(run.criteria, run.mergeBase, separate.runProof, { poolSize: deps.poolSize });
-    return reportProofDiscrimination({ ...run, sandbox: separate.sandbox }, result);
+    const code = reportProofDiscrimination({ ...run, sandbox: separate.sandbox, checkSha: copy?.sha }, result);
+    if (code === 0 || copy === undefined || !copy.changesCheck()) return code;
+    run.log.log("proof-discrimination: main's copy refuses a head that changes the check itself; the head's own copy judges.");
+    return OWN_COPY_EXIT;
   } finally {
     separate.remove();
   }
@@ -612,7 +649,7 @@ export async function mainConcurrent(argv, deps = {}) {
 
 /** Publish the record as one log line before any verdict line, so a failing job's log still ends in its verdict
  *  (#10234: the sweep reads only the tail). Never changes the exit code: an unreadable executor is named in the record. */
-function publishResult({ payload, mergeBase, source, judged, root, executorDigests, log, resultPath, writeResult, sandbox }) {
+function publishResult({ payload, mergeBase, source, judged, root, executorDigests, log, resultPath, writeResult, sandbox, checkSha }) {
   let executor;
   try {
     executor = executorDigests(root);
@@ -620,7 +657,7 @@ function publishResult({ payload, mergeBase, source, judged, root, executorDiges
     executor = { error: String(error?.message ?? error).slice(0, 500) };
   }
   const record = proofDiscriminationRecord({ headSha: payload.headSha, baseSha: mergeBase, body: payload.body,
-    criteriaSource: source, executor, judged, sandbox });
+    criteriaSource: source, executor, judged, sandbox, checkSha });
   log.log(resultLine(record));
   if (resultPath) writeResult(resultPath, `${JSON.stringify(record, null, 2)}\n`);
 }

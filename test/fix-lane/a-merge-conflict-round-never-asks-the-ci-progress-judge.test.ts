@@ -127,6 +127,33 @@ describe("test/fix-lane/a-merge-conflict-round-never-asks-the-ci-progress-judge.
     }
   });
 
+  test("W1-T18600 criterion 2: a conflict round refused for a file only the operator may allow is not run again at that head", () => {
+    const files = ["src/lib/review.ts", "a.ts"];
+    const [dispatch, done] = conflictRound("r1", HEAD, "base-1", files);
+    const refusal = { step: "fix.commit_refused", task_id: TASK, round_id: "r1", head_sha: HEAD, reason: "gate-loosening",
+      files: ["src/lib/review.ts"] };
+    const facts = { taskId: TASK, prNumber: 12541, headSha: HEAD, baseSha: "base-2", conflictedFiles: files };
+    const held = conflictRoundProgressVerdict(facts, [dispatch!, refusal, done!]);
+    assert.equal(held.verdict, "escalate");
+    assert.match(held.reason, /src\/lib\/review\.ts without the operator's yes/);
+    assert.doesNotMatch(held.reason, /a\.ts/);
+    const verdictOf = (row: Row, over = {}) => conflictRoundProgressVerdict({ ...facts, ...over }, [dispatch!, row, done!]).verdict;
+    assert.equal(verdictOf(refusal, { headSha: "new-head" }), "continue", "a new head is a new question");
+    assert.equal(verdictOf(refusal, { grantedFiles: ["src/lib/review.ts"] }), "continue", "the operator said yes to the file");
+    assert.equal(verdictOf(refusal, { grantedFiles: ["a.ts"] }), "escalate", "a yes to another file releases nothing");
+    assert.equal(verdictOf(refusal, { conflictedFiles: ["a.ts"] }), "continue", "the protected file no longer conflicts");
+    const owner = { ...refusal, reason: "owner-refusal" };
+    assert.equal(verdictOf(owner), "escalate", "a person's instruction on the pull request holds the file too");
+    assert.equal(verdictOf(owner, { grantedFiles: ["src/lib/review.ts"] }), "escalate", "the gate reads that instruction before any grant");
+    const census = { ...refusal, reason: "census-map-key-added", files: ["a.ts"], keys: ["a.ts#one", "a.ts#two"] };
+    assert.equal(verdictOf(census), "escalate");
+    assert.equal(verdictOf(census, { grantedFiles: ["a.ts#one"] }), "escalate", "one of its two keys still needs a yes");
+    assert.equal(verdictOf(census, { grantedFiles: ["a.ts#one", "a.ts#two"] }), "continue");
+    assert.equal(verdictOf({ ...refusal, error: "EIO" }), "continue", "the grant could not be read, so the next round can end differently");
+    assert.equal(verdictOf({ ...refusal, reason: "pr-conversation-unreadable" }), "continue");
+    assert.equal(verdictOf({ ...refusal, reason: "typecheck-red" }), "continue", "another refusal can end differently next time");
+  });
+
   test("W1-T12541 criterion 3: two stuck conflict rounds at one head, base and file set escalate; a new base or file set continues", async () => {
     const files = ["b.ts", "a.ts"];
     const stuck = [...conflictRound("r1", HEAD, "base-1", files), ...conflictRound("r2", HEAD, "base-1", ["a.ts", "b.ts"])];

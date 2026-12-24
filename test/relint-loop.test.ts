@@ -473,10 +473,9 @@ async function withLane(seedExtra: ((seed: string) => void) | undefined, body: (
  * The reserved id a lane prompt hands its worker — the relint lints exactly those ids, so a fixture
  * filing any other id would lint NOTHING and pass vacuously.
  *
- * Keyed on the prompt's own reservation sentence, NOT on the first `W1-T…` in the text: the plan
- * prompt also names `plan/tasks.d/W1-T278-task-id-from-plan-history.yaml` as a STRUCTURE model, and
- * a naive first-match fixture silently filed under W1-T278, linted nothing, and passed a test that
- * proved nothing. That is exactly the vacuous-fixture trap this suite exists to avoid.
+ * Keyed on the prompt's own reservation sentence, NOT on the first `W1-T…` in the text: the prompt
+ * can name other tasks, and a naive first-match fixture once silently filed under W1-T278, linted
+ * nothing, and passed a test that proved nothing. That is exactly the vacuous-fixture trap this suite exists to avoid.
  */
 function reservedFromPrompt(prompt: string, remembered?: string): string {
   const plan = /RESERVED these ids for this run: (W\d+-T\d+)/.exec(prompt);

@@ -197,7 +197,7 @@ test("the usage probe reports a DISPLACED grant through its own failure sink, na
     assert.equal(existsSync(join(realHome, ".claude")), true, "the fixture really has the grant to lose");
 
     const calls: Array<{ stage: string; reason: string }> = [];
-    readUsageSnapshot(config, () => "no panel here", (stage, reason) => calls.push({ stage, reason }));
+    readUsageSnapshot(config, () => "no panel here", (stage, reason) => calls.push({ stage, reason }), "linux");
 
     const grant = calls.find((c) => c.stage === "grant");
     assert.ok(grant, "the lost/healed grant is REPORTED — it was silent, which is why the cause took days");
@@ -335,7 +335,7 @@ test("W1-T15510 criterion 4: a Linux worker spawn and the usage probe carry the 
     readUsageSnapshot(config, (_bin, _argv, opts) => {
       probeEnv = opts.env;
       return "";
-    }, () => {});
+    }, () => {}, "linux");
     assert.equal(probeEnv?.CLAUDE_SECURESTORAGE_CONFIG_DIR, store, "the usage probe reads the shared credential");
 
     let spawnEnv: Record<string, string | undefined> | undefined;
@@ -367,4 +367,48 @@ test("W1-T15510 criterion 4: a Linux worker spawn and the usage probe carry the 
     else process.env.HOME = previousHome;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// ── W1-T17586: the usage probe's platform is injected, as the worker spawn's already is ──
+
+/** Run one usage probe against a constructed operator home holding the shared store; returns what the probe was handed. */
+function probeWithPlatform(platform?: string): { env: Record<string, string>; store: string; claudeSlotIsLink: boolean } {
+  const root = mkdtempSync(join(tmpdir(), "rmd-17586-probe-"));
+  const realHome = join(root, "operator");
+  const store = join(realHome, ".claude", "fleet-auth", "claude");
+  mkdirSync(store, { recursive: true });
+  const config = { claudeBin: "/unused", root } as unknown as Config;
+  const previousHome = process.env.HOME;
+  try {
+    process.env.HOME = realHome;
+    let env: Record<string, string> | undefined;
+    readUsageSnapshot(config, (_bin, _argv, opts) => {
+      env = opts.env;
+      return "";
+    }, () => {}, platform);
+    assert.ok(env, "the probe ran");
+    const slot = join(perRunWorkerHomeDir(workerHomeDir(config), "usage-probe"), ".claude");
+    return { env, store, claudeSlotIsLink: lstatSync(slot).isSymbolicLink() };
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("W1-T17586 the usage probe follows its injected platform, not the host's", () => {
+  const darwin = probeWithPlatform("darwin");
+  assert.equal("CLAUDE_SECURESTORAGE_CONFIG_DIR" in darwin.env, false, "a darwin probe names no separate store");
+  assert.equal(darwin.claudeSlotIsLink, true, "and its `.claude` is linked whole");
+
+  const linux = probeWithPlatform("linux");
+  assert.equal(linux.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, linux.store, "a linux probe carries the shared store");
+  assert.equal(linux.claudeSlotIsLink, false, "and its `.claude` is private");
+});
+
+test("W1-T17586 an uninjected usage probe keeps the host platform", () => {
+  const probe = probeWithPlatform();
+  const onDarwin = process.platform === "darwin";
+  assert.equal(probe.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, onDarwin ? undefined : probe.store);
+  assert.equal(probe.claudeSlotIsLink, onDarwin);
 });

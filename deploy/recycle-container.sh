@@ -574,6 +574,7 @@ RECYCLE_OUTCOME=aborted
 RECYCLE_FINAL_REASON=""
 RECYCLE_BLOCKERS_JSON=""
 RECYCLE_WAITED_S=0
+RECYCLE_IN_FLIGHT_JSON=""
 RECYCLE_HOST_LOCK_WAIT_JSON=""
 RECYCLE_IMAGE_HOLD_ID=""
 recycle_reason() {
@@ -608,6 +609,8 @@ record_recycle_ended() {
     RECYCLE_OUTCOME=aborted
     reason="recycle-container: exited with status $status after starting the replacement"
   fi
+  # W1-T18505: what the wait's last poll still counted, so a recycle ended by a signal names it as well.
+  [ "$RECYCLE_OUTCOME" = replaced ] || blockers="${blockers}${RECYCLE_IN_FLIGHT_JSON:+,${RECYCLE_IN_FLIGHT_JSON}}"
   if [ "$RECYCLE_OUTCOME" = refused ] && [ -n "$RECYCLE_BLOCKERS_JSON" ]; then
     blockers="${blockers},\"blockers\":$RECYCLE_BLOCKERS_JSON"
   fi
@@ -990,6 +993,21 @@ else
   WAIT_SOURCE="no-history fallback (nothing supplied RMD_RECYCLE_WAIT_S)"
 fi
 POLL_INTERVAL_S="${RMD_RECYCLE_POLL_S:-5}"
+# W1-T18505: THE TICK'S END IS A SECOND LIMIT ON THE WAIT. OBSERVED 2026-12-23: a core recycle was still waiting when
+# systemd ended the watchdog unit at 75 min. An hour of draining was lost, and builds could start before the next one.
+# A caller whose own time is limited passes the epoch second it ends at in RMD_RECYCLE_ENDS_AT, and the wait
+# stops early enough to stop and replace the container before it. The reserve is the time a recycle needs outside its
+# wait, the same number as RECYCLE_REST_FALLBACK_S in src/lib/deployer.ts.
+RECYCLE_REST_S=760
+fit_wait_to_caller() {
+  local left
+  case "${RMD_RECYCLE_ENDS_AT:-}" in ''|*[!0-9]*) return 0 ;; esac
+  left=$((RMD_RECYCLE_ENDS_AT - $(date -u +%s) - RECYCLE_REST_S))
+  [ "${left}" -gt 0 ] || left=0
+  [ "${WAIT_SECONDS}" -gt "${left}" ] 2>/dev/null || return 0
+  WAIT_SOURCE="${WAIT_SOURCE}; ${WAIT_SECONDS}s cut to the ${left}s its caller has left"
+  WAIT_SECONDS="${left}"
+}
 
 # The distribution above, in the exact words a refusal below reuses — an operator reading a timeout
 # refusal sees the population the bound was sized against, not just a bare "waited Ns" they have to
@@ -1067,6 +1085,8 @@ FIRST_BOOT="${RMD_RECYCLE_FIRST_BOOT:-0}"
 
 # W1-T11454: an inherited selection re-runs this script with the same arguments, before anything is touched.
 RECYCLE_ORIGINAL_ARGS=("$@")
+# W1-T18400: a rollback starts an image that is already here. `:latest` is the image that just failed, so nothing is pulled.
+LOCAL_IMAGE_ID=""
 LEAVE_SELECTED_REGISTRY=0
 SELECTED_REGISTRY_LEAVING=0
 CLI_RETARGET=""
@@ -1077,6 +1097,7 @@ while [ $# -gt 0 ]; do
     --image)       IMAGE="${2:?--image needs a value}"; CLI_RETARGET="${CLI_RETARGET} --image"; shift 2 ;;
     --container)   CONTAINER_NAME="${2:?--container needs a value}"; CLI_RETARGET="${CLI_RETARGET} --container"; shift 2 ;;
     --instance)    shift 2 ;;
+    --local-image) LOCAL_IMAGE_ID="${2:?--local-image needs an image id}"; shift 2 ;;
     --first-boot)  FIRST_BOOT=1; shift ;;
     --leave-selected-registry) LEAVE_SELECTED_REGISTRY=1; shift ;;
     --commission-git-author) shift ;;
@@ -1985,14 +2006,18 @@ RECYCLE_TMPDIR="${TMPDIR:-/tmp}"
 PULL_LOG=""
 recycle_cleanup_tmp() {
   local exit_status=$?
-  record_recycle_ended "${exit_status}"
+  set +e
+  trap '' PIPE
   # W1-T9409: an ERROR exit while nothing has been stopped takes this run's own PAUSE with it, as a
   # signal already does (W1-T5281). On 2026-10-14 a `set -e` abort (rc=2) in the wait left the PAUSE
   # holding core dispatch for ~2h45m. A no-op unless the file still holds the exact body this run wrote.
   if [ "${exit_status}" -ne 0 ] && [ "${RECYCLE_SIGNAL_PHASE:-}" = "waiting" ] && [ -n "${RECYCLE_PAUSE_BODY:-}" ] &&
      [ "$(cat "${PAUSE_FILE}" 2>/dev/null)" = "${RECYCLE_PAUSE_BODY}" ]; then
-    clear_own_pause "recycle-container: pause removed — the recycle exited ${exit_status} before stopping ${CONTAINER_NAME}, which is untouched and still running" >&2
+    # A caller that ignores SIGPIPE, as systemd makes its services do, turns a lost reader into this exit.
+    hand_over_own_pause >&2 ||
+      clear_own_pause "recycle-container: pause removed — the recycle exited ${exit_status} before stopping ${CONTAINER_NAME}, which is untouched and still running" >&2
   fi
+  record_recycle_ended "${exit_status}"
   [ -n "${PULL_LOG}" ] && rm -f "${PULL_LOG}"
   [ -n "${COMMISSION_PROBE_FILE}" ] && rm -f "${COMMISSION_PROBE_FILE}"
   # W1-T12243: the stopped container that held the pulled image for the wait goes on every exit.
@@ -2040,7 +2065,9 @@ if [ -n "${HOST_RECYCLE_LOCK}" ]; then
 fi
 recycle_phase registry_login
 
-if command -v az >/dev/null 2>&1; then
+if [ -n "${LOCAL_IMAGE_ID}" ]; then
+  echo "recycle-container: no registry login and no pull — starting the local image ${LOCAL_IMAGE_ID}"
+elif command -v az >/dev/null 2>&1; then
   echo "recycle-container: az acr login -n ${REGISTRY}"
   source "${SCRIPT_DIR}/acr-login.sh"
   if ! rmd_acr_login "${REGISTRY}"; then
@@ -2081,6 +2108,7 @@ if ! PULL_LOG="$(mktemp "${RECYCLE_TMPDIR%/}/rmd-recycle-container-pull-log.XXXX
   exit 1
 fi
 
+if [ -z "${LOCAL_IMAGE_ID}" ]; then
 echo "recycle-container: docker pull ${REF}"
 # ${PIPESTATUS[0]}, NOT the pipeline's own status — the same trap deploy/host-update.sh guards
 # against: `docker pull | tee | sed` would report tee/sed's status, which is always 0, and a failed
@@ -2097,13 +2125,19 @@ if [ "${PULL_RC}" -ne 0 ] || grep -qiE 'authentication required|unauthorized|den
   echo "  failure of this exact kind silently relaunched the STALE cached image instead." >&2
   exit 1
 fi
-PULLED_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${REF}" 2>/dev/null || true)"
+fi
+PULLED_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${LOCAL_IMAGE_ID:-${REF}}" 2>/dev/null || true)"
+if [ -z "${PULLED_IMAGE_ID}" ] && [ -n "${LOCAL_IMAGE_ID}" ]; then
+  recycle_reason "recycle-container: REFUSING — the local image ${LOCAL_IMAGE_ID} is not on this host." >&2
+  echo "  ${CONTAINER_NAME} is untouched." >&2
+  exit 1
+fi
 if [ -z "${PULLED_IMAGE_ID}" ]; then
   recycle_reason "recycle-container: REFUSING — pulled ${REF} but could not read an image id back." >&2
   echo "  ${CONTAINER_NAME} is untouched." >&2
   exit 1
 fi
-echo "recycle-container: pulled image id ${PULLED_IMAGE_ID}"
+echo "recycle-container: $([ -n "${LOCAL_IMAGE_ID}" ] && echo local || echo pulled) image id ${PULLED_IMAGE_ID}"
 selected_registry_image "${PULLED_IMAGE_ID}"
 
 COMMISSION_PHASE="smoke"
@@ -2339,6 +2373,27 @@ clear_own_pause() {
   fi
 }
 
+# W1-T18505: A WAIT THAT RAN OUT, OR THAT A SIGNAL ENDED, HANDS ITS PAUSE TO THE NEXT TICK'S RECYCLE, ONCE. Taking it off
+# lets new work start, and the next recycle waits for that from the beginning: on 2026-12-23 five reviews began in the two
+# minutes between one recycle's end and the next one's PAUSE. So under a caller that will run again
+# (RMD_RECYCLE_HANDOVER=1) the PAUSE stays on in phase "handover", with the second until which it holds. The next
+# tick goes on from it (recycle_continue_handover in deploy/install-host-units.sh). If none does,
+# deploy/release-orphan-recycle-pause.sh releases it after that second. A recycle that already goes on from a
+# handover takes the PAUSE off as before, so work that never ends cannot hold the fleet for good.
+RECYCLE_HANDOVER_HOLD_S=900
+RECYCLE_FROM_HANDOVER=0
+hand_over_own_pause() {
+  local body
+  [ "${RMD_RECYCLE_HANDOVER:-}" = 1 ] && [ "${RECYCLE_FROM_HANDOVER}" = 0 ] || return 1
+  [ -n "${RECYCLE_PAUSE_BODY}" ] && [ "$(cat "${PAUSE_FILE}" 2>/dev/null)" = "${RECYCLE_PAUSE_BODY}" ] || return 1
+  body="${RECYCLE_PAUSE_BODY%\"phase\":\"waiting\"\}}"
+  [ "${body}" != "${RECYCLE_PAUSE_BODY}" ] || return 1
+  body="${body}\"phase\":\"handover\",\"handoverUntil\":$(($(date -u +%s) + RECYCLE_HANDOVER_HOLD_S))}"
+  printf '%s\n' "${body}" > "${PAUSE_FILE}.handover.$$" && mv -f "${PAUSE_FILE}.handover.$$" "${PAUSE_FILE}" || return 1
+  RECYCLE_IN_FLIGHT_JSON="${RECYCLE_IN_FLIGHT_JSON:+${RECYCLE_IN_FLIGHT_JSON},}\"pause\":\"handed_over\""
+  echo "recycle-container: pause kept for the next tick's recycle, for at most ${RECYCLE_HANDOVER_HOLD_S}s"
+}
+
 # W1-T5281: A RECYCLE THAT DIES BEFORE IT STOPS THE CONTAINER TAKES ITS PAUSE WITH IT. MEASURED
 # 2026-10-02: the 14:00Z core recycle, started over SSH, wrote this PAUSE at 14:00:56Z and was still in
 # the wait below when the session dropped at 14:26:55Z. The HUP killed it; the only trap was the EXIT
@@ -2360,9 +2415,10 @@ RECYCLE_SIGNAL_PHASE="waiting"
 recycle_on_signal() {
   local sig="$1" status="$2"
   set +e
+  trap '' PIPE # W1-T18505: the caller that reads this output may be gone, and the pause and the row still have to be written.
   trap - HUP INT TERM
   if [ "${RECYCLE_SIGNAL_PHASE}" = "waiting" ]; then
-    clear_own_pause "recycle-container: pause removed — a recycle that dies before stopping ${CONTAINER_NAME} must not leave the fleet paused"
+    hand_over_own_pause || clear_own_pause "recycle-container: pause removed — a recycle that dies before stopping ${CONTAINER_NAME} must not leave the fleet paused"
     recycle_reason "recycle-container: ABORTED by SIG${sig} before ${CONTAINER_NAME} was stopped — it is untouched and still running. Re-run detached (nohup/setsid) if this was an SSH session." >&2
   else
     recycle_reason "recycle-container: ABORTED by SIG${sig} after docker stop ${CONTAINER_NAME} — PAUSE (if still on disk) is left engaged because no replacement is confirmed running; re-run the recycle to finish." >&2
@@ -2372,6 +2428,7 @@ recycle_on_signal() {
 trap 'recycle_on_signal HUP 129' HUP
 trap 'recycle_on_signal INT 130' INT
 trap 'recycle_on_signal TERM 143' TERM
+trap 'recycle_on_signal PIPE 141' PIPE
 
 mkdir -p "$(dirname "${PAUSE_FILE}")"
 # A human reason may mention this script while investigating it. Only the exact reason field
@@ -2399,6 +2456,7 @@ else
         echo "recycle-container: could not record live-writer refusal in ${LEDGER_FILE}" >&2
       exit 1
     fi
+    [ "$(orp_str_field "${EXISTING_RECYCLE_PAUSE}" phase)" != handover ] || RECYCLE_FROM_HANDOVER=1
   fi
   # W1-T9409: the body also names the container this run would stop, the writer's own start time and
   # its phase, so the watchdog tick (deploy/release-orphan-recycle-pause.sh) can PROVE a dead writer
@@ -3219,6 +3277,10 @@ if [ "${HOST_RECYCLE_LOCK_HELD}" = "1" ]; then
 fi
 
 evaluate_frozen_daemon_proof
+# W1-T18505: THE WAIT IS MEASURED BY THE CLOCK. Adding POLL_INTERVAL_S per poll left out the poll's own docker calls: on
+# 2026-12-23 a wait of over an hour counted 1,550s, so its 3000s limit lay beyond the end of the tick.
+fit_wait_to_caller
+wait_started_s="$(date -u +%s)"
 waited=0
 while :; do
   reclaim_dead_inflight_locks
@@ -3295,6 +3357,7 @@ WORKERS
     echo "recycle-container: no in-flight workers — safe to proceed"
     break
   fi
+  RECYCLE_IN_FLIGHT_JSON="\"lane_holding\":${n},\"lane_less\":${lane_less_busy}"
   if [ "${waited}" -ge "${WAIT_SECONDS}" ]; then
     OLDEST_AGE_S="$(oldest_inflight_age_s)"
     recycle_reason "recycle-container: REFUSING — ${n} lane-holding and ${lane_less_busy} lane-less worker(s) still in flight after ${WAIT_SECONDS}s." >&2
@@ -3329,12 +3392,12 @@ REVIEW_LOCKS
     fi
     echo "  ${CONTAINER_NAME} is untouched — killing it now would lose this work and strand these" >&2
     echo "  locks. Widen the wait with RMD_RECYCLE_WAIT_S, or re-run once these finish." >&2
-    clear_own_pause "recycle-container: pause removed — the refusal above must not leave the fleet paused" >&2
+    hand_over_own_pause >&2 || clear_own_pause "recycle-container: pause removed — the refusal above must not leave the fleet paused" >&2
     exit 1
   fi
   echo "recycle-container: ${n} lane-holding + ${lane_less_busy} lane-less worker(s) still in flight, waited ${waited}s/${WAIT_SECONDS}s — polling"
   sleep "${POLL_INTERVAL_S}"
-  waited=$((waited + POLL_INTERVAL_S))
+  waited=$(($(date -u +%s) - wait_started_s))
   RECYCLE_WAITED_S="$waited"
   evaluate_frozen_daemon_proof
 done
@@ -3378,7 +3441,7 @@ fi
 if ! docker image inspect "${PULLED_IMAGE_ID}" >/dev/null 2>&1; then
   echo "recycle-container: pulled image ${PULLED_IMAGE_ID} is gone after the wait; re-pulling ${REF} once" >&2
   REPULLED_IMAGE_ID=""
-  if docker pull "${REF}" >/dev/null 2>&1; then
+  if [ -z "${LOCAL_IMAGE_ID}" ] && docker pull "${REF}" >/dev/null 2>&1; then
     REPULLED_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${REF}" 2>/dev/null || true)"
   fi
   if [ -z "${REPULLED_IMAGE_ID}" ]; then
@@ -3572,7 +3635,7 @@ elif [ "${SELECTED_REGISTRY_ACTIVE}" != 1 ] && declare -F rmd_launch_instance_na
 fi
 DOCKER_RUN_ARGS+=(-e "RMD_SERVE_API_URL=${SERVE_API_URL}")
 LAUNCH_IMAGE="${REF}"
-if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ]; then LAUNCH_IMAGE="${PULLED_IMAGE_ID}"; fi
+if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ] || [ -n "${LOCAL_IMAGE_ID}" ]; then LAUNCH_IMAGE="${PULLED_IMAGE_ID}"; fi
 DOCKER_RUN_ARGS+=("${LAUNCH_IMAGE}" ./bin/rmd daemon --repo "${DAEMON_REPO}" --allow-self-target)
 selected_registry_recheck
 selected_registry_mounts "${DOCKER_RUN_ARGS[@]}"

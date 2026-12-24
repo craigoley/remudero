@@ -11,7 +11,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { createScanner, SyntaxKind as K } from "typescript/ast";
+// By its file, as src/lib/typescript-scanner.ts explains; inline, because this file also runs alone under plain node.
+import { createScanner, SyntaxKind as K } from "../node_modules/typescript/dist/ast/index.js";
 
 /** Every signature this census tracks, in the fixed order the baseline JSON's keys must match
  *  exactly (see the "no key drift" test in test/fixture-copy-census.test.ts). */
@@ -96,6 +97,21 @@ export function builderDeclarationRe(word) {
   );
 }
 
+/** The words that make a declared name one of the three builder families. `Repo(?!rt)`: MEASURED across 1411 test files,
+ *  the bare `Repo` alternative counted five REPORT builders (parseReport, runFixtureReport, runReport, shardLintReport and
+ *  workerResultWithReport). None of them builds a repository, and two of them blocked a PR apiece (#5069, #5071) on an
+ *  overage they did not cause. The lookahead drops exactly those five and keeps all 42 genuine `Repo` builders,
+ *  `Repository` spellings included. */
+const BUILDER_WORDS = { repo: "Repo(?!rt)|Checkout|Clone|Worktree|Bare", github: "[Gg]it[Hh]ub", ledger: "[Ll]edger" };
+
+/**
+ * W1-T18525 — whether `text` can declare a counted name: every {@link builderDeclarationRe} match starts with this keyword,
+ * whitespace and name. {@link codeOnlyText} blanks only what stands between a literal's own delimiters, and it leaves the
+ * delimiters, so it can't put a keyword and a name next to each other that the text itself keeps apart. A text without
+ * this match therefore has no counted name, and any other text is scanned in full.
+ */
+const MAY_DECLARE_BUILDER_RE = new RegExp(String.raw`(?:function|const)\s+[a-zA-Z]*(?:${Object.values(BUILDER_WORDS).join("|")})`);
+
 /** A fixture-directory name: a quoted `"gh"` that is the second argument of `ownedFixtureDir(`,
  *  as in `ownedFixtureDir(t, "gh")`. It names a temp directory, not a shim (W1-T12322). */
 const GH_FIXTURE_DIR_NAME_RE = /ownedFixtureDir\(\s*[^,()]+,\s*["']gh["']/g;
@@ -146,62 +162,62 @@ export function listFixtureCopyFiles(root) {
   return out.sort();
 }
 
+let scannedTexts = 0;
+/** How many texts this process has put through {@link codeOnlyText} for the census. */
+export function fixtureCopyScans() {
+  return scannedTexts;
+}
+
+/** Every name `code` declares with one of `word`'s alternatives in it. */
+function declaredNames(code, word) {
+  return Array.from(code.matchAll(builderDeclarationRe(word)), (m) => m[1] ?? m[2]);
+}
+
+/** What one suite's text adds to the counts. It depends on the text alone. */
+function fixtureCopyFacts(text) {
+  const facts = { initSites: text.match(GIT_INIT_SITE_RE)?.length ?? 0, ghPathShim: isGhPathShimFile(text), repo: [], github: [], ledger: [] };
+  if (!MAY_DECLARE_BUILDER_RE.test(text)) return facts;
+  // A builder name counts only where it is declared in code, never inside literal text (W1-T14303).
+  scannedTexts += 1;
+  const code = codeOnlyText(text);
+  for (const [family, word] of Object.entries(BUILDER_WORDS)) facts[family] = declaredNames(code, word);
+  return facts;
+}
+
 /**
  * The seven signature counts over `texts`, one `[fileName, text]` pair per scanned file. Pure,
  * so a caller can count a population that exists only in part on disk — the pre-push precheck
  * counts the merge base as "this tree, with the changed files read at the base".
  *
  * @param {Iterable<[string, string]>} texts
+ * @param {Map<string, ReturnType<typeof fixtureCopyFacts>>} [known] facts by text. A caller that counts two trees passes
+ *   one map to both calls, so a text the trees share is read once (W1-T18525).
  */
-export function countFixtureCopiesInTexts(texts) {
+export function countFixtureCopiesInTexts(texts, known = new Map()) {
   let gitInitSites = 0;
   let gitInitFiles = 0;
-  const repoBuilderNames = new Set();
-  const fakeGithubBuilderNames = new Set();
-  const fakeGithubBuilderFiles = new Set();
-  const ledgerHelperNames = new Set();
   let ghPathShimFiles = 0;
+  let fakeGithubBuilderFiles = 0;
+  const names = { repo: new Set(), github: new Set(), ledger: new Set() };
 
-  for (const [name, text] of texts) {
-    const initMatches = text.match(GIT_INIT_SITE_RE);
-    if (initMatches && initMatches.length > 0) {
-      gitInitSites += initMatches.length;
-      gitInitFiles += 1;
-    }
-
-    // A builder name counts only where it is declared in code, never inside literal text (W1-T14303).
-    const code = codeOnlyText(text);
-    let m;
-    // `Repo(?!rt)`: MEASURED across 1411 test files, the bare `Repo` alternative counted five
-    // REPORT builders — parseReport, runFixtureReport, runReport, shardLintReport and
-    // workerResultWithReport — none of which builds a repository, and two of which blocked a PR
-    // apiece (#5069, #5071) on an overage they did not cause. The negative lookahead drops exactly
-    // those five and keeps all 42 genuine `Repo`-bearing builders, `Repository` spellings included.
-    const repoRe = builderDeclarationRe("Repo(?!rt)|Checkout|Clone|Worktree|Bare");
-    while ((m = repoRe.exec(code))) repoBuilderNames.add(m[1] ?? m[2]);
-
-    const ghRe = builderDeclarationRe("[Gg]it[Hh]ub");
-    let sawGh = false;
-    while ((m = ghRe.exec(code))) {
-      fakeGithubBuilderNames.add(m[1] ?? m[2]);
-      sawGh = true;
-    }
-    if (sawGh) fakeGithubBuilderFiles.add(name);
-
-    const ledgerRe = builderDeclarationRe("[Ll]edger");
-    while ((m = ledgerRe.exec(code))) ledgerHelperNames.add(m[1] ?? m[2]);
-
-    if (isGhPathShimFile(text)) ghPathShimFiles += 1;
+  for (const [, text] of texts) {
+    let facts = known.get(text);
+    if (facts === undefined) known.set(text, facts = fixtureCopyFacts(text));
+    gitInitSites += facts.initSites;
+    if (facts.initSites > 0) gitInitFiles += 1;
+    if (facts.ghPathShim) ghPathShimFiles += 1;
+    if (facts.github.length > 0) fakeGithubBuilderFiles += 1;
+    for (const [family, found] of Object.entries(names)) for (const name of facts[family]) found.add(name);
   }
 
   return {
     gitInitSites,
     gitInitFiles,
-    repoBuilderFunctionNames: repoBuilderNames.size,
-    fakeGithubBuilderNames: fakeGithubBuilderNames.size,
-    fakeGithubBuilderFiles: fakeGithubBuilderFiles.size,
+    repoBuilderFunctionNames: names.repo.size,
+    fakeGithubBuilderNames: names.github.size,
+    fakeGithubBuilderFiles,
     ghPathShimFiles,
-    ledgerHelperNames: ledgerHelperNames.size,
+    ledgerHelperNames: names.ledger.size,
   };
 }
 
