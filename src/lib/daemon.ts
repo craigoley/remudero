@@ -572,12 +572,17 @@ function medianOf(lengths: number[]): number | undefined {
   return lengths.length % 2 === 1 ? lengths[mid] : (lengths[mid - 1]! + lengths[mid]!) / 2;
 }
 
-/** W1-T9808: the median fix round length, from its start (the `fix.dispatch` row less its spawn's `elapsed_ms`) to
- *  the `fix.done` row for the same round, or undefined with no pair. */
+/** W1-T9808: the median fix round length, from its start to its `fix.done` row, or undefined with none measured. */
 export function medianFixRoundMs(rawLines: readonly string[]): number | undefined {
   return medianOf(fixRoundLengthsMs(rawLines));
 }
 
+/** A fix round's id ends in the time the round started. */
+const FIX_ROUND_START = /:(\d{13})$/;
+
+/** The fix round lengths {@link medianFixRoundMs} takes the median of. As for reviews ({@link reviewRunLengthsMs}), a pair of
+ *  rows survives a ledger rotation only for a short round, so the `fix.done` row gives the start by its round id. A round id
+ *  without one is paired with its `fix.dispatch` row, less that spawn's `elapsed_ms`. */
 function fixRoundLengthsMs(rawLines: readonly string[]): number[] {
   const started = new Map<string, number>();
   const lengths: number[] = [];
@@ -588,7 +593,9 @@ function fixRoundLengthsMs(rawLines: readonly string[]): number[] {
     const at = typeof row?.ts === "string" ? Date.parse(row.ts) : NaN;
     if (!Number.isFinite(at) || typeof row.round_id !== "string") continue;
     if (row.step === "fix.dispatch") started.set(row.round_id, at - (typeof row.elapsed_ms === "number" ? row.elapsed_ms : 0));
-    const startedAt = row.step === "fix.done" ? started.get(row.round_id) : undefined;
+    if (row.step !== "fix.done") continue;
+    const own = FIX_ROUND_START.exec(row.round_id);
+    const startedAt = own !== null ? Number(own[1]) : started.get(row.round_id);
     if (startedAt === undefined) continue;
     started.delete(row.round_id);
     if (at > startedAt) lengths.push(at - startedAt);
