@@ -11375,6 +11375,11 @@ export function deterministicTimeoutSignature(logTail: string | undefined): stri
   const alsoFailsIsolated = bodies.some((b) => /^pure-test-pool: the pooled files also fail isolated/.test(b));
   const firstNotOk = bodies.map((b) => /^not ok \d+ - (.+?)(?:\s+# .*)?$/.exec(b)?.[1]).find((t) => t !== undefined && !/^failing tests:?$/.test(t));
   if (poolFailed && isolatedPassed && !alsoFailsIsolated) {
+    // W1-T17690: a file left unfinished after the recovery is the hang, so neither this shape nor the one below
+    // explains it. No line-order test: a shortened log lifts the pool's lines and that file's line to the top.
+    const unfinished = unfinishedTestFileReader();
+    for (const b of bodies) unfinished.push(b);
+    if (unfinished.only() !== undefined) return undefined;
     return `pool failure: ${firstNotOk ?? "pooled not ok"} fails pooled, passes isolated`;
   }
   if (firstNotOk !== undefined && bodies.some((b) => RUNNER_TIMEOUT_LINE.test(b))) {
@@ -41490,6 +41495,7 @@ import { utcDayWindowMs, utcWeekWindowMs } from "./time-window.js";
 import { spendRoleOf, spendAmountUsd } from "./spend-rows.js";
 import { clarificationAsk, renderClarificationAsk, type ClarificationAsk } from "./clarification-ask.js";
 import { isTaskShardName } from "./task-shard-name.js";
+import { unfinishedTestFileReader } from "./unfinished-test-file.js";
 import { sourceFilesATestReads } from "./affected-suites.js";
 import type { OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import {
