@@ -33,13 +33,30 @@ const LAYOUT = resolveRepoLayout("", () => undefined);
 const TASK_SHARDS = join(LAYOUT.planDir, "tasks.d");
 export const STANDARD_EXCEPTIONS_FILE = join(LAYOUT.stateDir, "fleet-standard.yaml");
 
-const REVIEW_CHECK = "remudero-review";
+export const REVIEW_CHECK = "remudero-review";
 /** The fleet's GitHub App, the one source a pinned review status may come from. */
-const REVIEW_APP_ID = 4648213;
+export const REVIEW_APP_ID = 4648213;
+/** GitHub Actions, the source of every CI check that a workflow reports. */
+export const ACTIONS_APP_ID = 15368;
+
+/**
+ * The repository settings the standard asks for, in the shape GitHub reports and accepts them. The points below read this
+ * object, and `rmd project init` prints it for a new repository, so the check and the setup cannot disagree.
+ */
+export const STANDARD_SETTINGS = {
+  allow_auto_merge: true,
+  delete_branch_on_merge: true,
+  squash_merge_commit_message: "COMMIT_MESSAGES",
+  security_and_analysis: {
+    secret_scanning: { status: "enabled" },
+    secret_scanning_push_protection: { status: "enabled" },
+    dependabot_security_updates: { status: "enabled" },
+  },
+} as const;
 
 /** `appId` is null when any app may report the check, and undefined when GitHub names the check but not its source. */
 interface RequiredCheck { name: string; appId: number | null | undefined }
-interface WorkflowFile { name: string; uses: string[]; languages: string[]; runs: string[]; scheduled: boolean; untimedJobs: string[] }
+export interface WorkflowFile { name: string; uses: string[]; languages: string[]; runs: string[]; scheduled: boolean; untimedJobs: string[] }
 export interface RepositoryFacts {
   owner: string; repo: string;
   /** A repository still in shadow: its review becomes required just before it goes live. */
@@ -59,8 +76,10 @@ type Finding = true | string | undefined;
 export interface StandardPoint { id: string; check: (f: RepositoryFacts) => Finding }
 
 const met = (value: unknown, wanted: unknown, missing: string): Finding => value === undefined || value === null ? undefined : value === wanted || missing;
-const security = (f: RepositoryFacts, key: string, missing: string): Finding =>
-  met(object(object(f.settings.security_and_analysis)[key]).status, "enabled", missing);
+const setting = (f: RepositoryFacts, key: Exclude<keyof typeof STANDARD_SETTINGS, "security_and_analysis">, missing: string): Finding =>
+  met(f.settings[key], STANDARD_SETTINGS[key], missing);
+const security = (f: RepositoryFacts, key: keyof typeof STANDARD_SETTINGS.security_and_analysis, missing: string): Finding =>
+  met(object(object(f.settings.security_and_analysis)[key]).status, STANDARD_SETTINGS.security_and_analysis[key].status, missing);
 const some = (found: readonly string[], missing: string): Finding => found.length === 0 || `${missing}: ${[...new Set(found)].join(", ")}`;
 
 /** A check from a wrong source is a gap; without one, a check whose source GitHub does not name leaves the point unknown. */
@@ -76,9 +95,9 @@ export const FLEET_STANDARD_POINTS: readonly StandardPoint[] = [
     (id) => id !== null, "any app or person can report these required checks") },
   { id: "review-source", check: (f) => f.requiredChecks && sourced(f.requiredChecks.filter((c) => c.name === REVIEW_CHECK),
     (id) => id === REVIEW_APP_ID, "accepted from a source other than the fleet's app") },
-  { id: "auto-merge", check: (f) => met(f.settings.allow_auto_merge, true, "auto-merge is off") },
-  { id: "branch-cleanup", check: (f) => met(f.settings.delete_branch_on_merge, true, "a merged branch is not deleted") },
-  { id: "squash-message", check: (f) => met(f.settings.squash_merge_commit_message, "COMMIT_MESSAGES", "a squash merge does not keep the commit messages") },
+  { id: "auto-merge", check: (f) => setting(f, "allow_auto_merge", "auto-merge is off") },
+  { id: "branch-cleanup", check: (f) => setting(f, "delete_branch_on_merge", "a merged branch is not deleted") },
+  { id: "squash-message", check: (f) => setting(f, "squash_merge_commit_message", "a squash merge does not keep the commit messages") },
   { id: "secret-scan", check: (f) => security(f, "secret_scanning", "secret scanning is off") },
   { id: "push-protection", check: (f) => security(f, "secret_scanning_push_protection", "push protection for secrets is off") },
   { id: "security-updates", check: (f) => security(f, "dependabot_security_updates", "Dependabot security updates are off") },
@@ -90,7 +109,9 @@ export const FLEET_STANDARD_POINTS: readonly StandardPoint[] = [
   } },
   { id: "dependency-scan", check: (f) => f.workflows.some((w) => w.scheduled && (w.uses.some((u) => u.startsWith("google/osv-scanner-action/")) ||
     w.runs.some((r) => r.includes("osv-scanner")))) || "OSV-Scanner does not scan the default branch on a schedule" },
-  { id: "dependency-updates", check: (f) => some(["npm", "github-actions"].filter((e) => !f.ecosystems.includes(e)), "Dependabot does not update") },
+  { id: "dependency-updates", check: (f) => some([
+    ...(f.ecosystems.some((e) => e !== "github-actions") ? [] : ["packages"]), ...(f.ecosystems.includes("github-actions") ? [] : ["github-actions"]),
+  ], "Dependabot does not update") },
   { id: "pinned-actions", check: (f) => some(f.workflows.flatMap((w) => w.uses.filter((u) => !/@[0-9a-f]{40}$/.test(u) && !u.startsWith("./")).map((u) => `${u} in ${w.name}`)),
     "not pinned to a commit") },
   { id: "time-limits", check: (f) => some(f.workflows.flatMap((w) => w.untimedJobs.map((j) => `${j} in ${w.name}`)), "jobs without a time limit") },
@@ -137,6 +158,8 @@ export function workflowFacts(name: string, text: string): WorkflowFile {
     untimedJobs: jobs.filter(([, job]) => object(job).uses === undefined && object(job)["timeout-minutes"] === undefined).map(([id]) => id),
   };
 }
+
+export const dependabotEcosystems = (text: string): string[] => valuesOf(object(parseYaml(text)).updates, ["package-ecosystem"]);
 
 function readExceptions(text: string | undefined): Pick<RepositoryFacts, "exceptions" | "exceptionsFault"> {
   if (text === undefined) return { exceptions: {} };
@@ -191,7 +214,7 @@ export async function readRepositoryFacts(readJson: ReadJson, fullName: string, 
     requiredChecks: branch.protection === undefined && fromRules.length === 0 ? undefined : [...checks].map(([name, appId]) => ({ name, appId })),
     workflows: array(object(files.workflows).entries).map(object).filter((e) => /\.ya?ml$/.test(String(e.name)))
       .map((e) => workflowFacts(String(e.name), String(object(e.object).text))),
-    ecosystems: valuesOf(object(parseYaml(text("dependabot") ?? "")).updates, ["package-ecosystem"]),
+    ecosystems: dependabotEcosystems(text("dependabot") ?? ""),
     hasAgentRules: present("claude") || present("agents"), hasPlan: present("plan") || present("tasks"),
     hasTestFolders: targetProfileFor(owner, repo) !== undefined, ...readExceptions(text("exceptions")),
   };
