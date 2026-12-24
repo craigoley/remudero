@@ -39,11 +39,12 @@ function fixture(t: TestContext) {
   return { pr, deps, effects, run, rows, status: () => status };
 }
 
-const shortOnMemory: SweepDeps["reviewMemoryHigh"] = {
+/** No room for a review while another worker, whose end will free some, still runs (W1-T18794). */
+const shortOnMemory: Partial<SweepDeps> = { readActiveWorkerCount: () => 1, reviewMemoryHigh: {
   read: () => ({ kind: "bounded", cgroupDir: "/fixture", currentMib: 10_000, workingSetMib: 10_000, highMib: 11_000 }),
   estimateMib: () => 1_500,
   residents: () => [],
-};
+} };
 
 test("W1-T17049 criterion 1: a requeue whose review is withheld by a yield posts no pending", async (t) => {
   await t.test("width", async (t) => {
@@ -63,7 +64,7 @@ test("W1-T17049 criterion 1: a requeue whose review is withheld by a yield posts
 
   await t.test("memory", async (t) => {
     const f = fixture(t);
-    const summary = await f.run({ reviewMemoryHigh: shortOnMemory });
+    const summary = await f.run(shortOnMemory);
     assert.equal(f.rows("sweep.disposed").at(-1)?.disposition, "wait");
     assert.match(String(f.rows("sweep.disposed").at(-1)?.stand_down_reason), /memory\.high headroom/);
     assert.equal(summary.actions[0]?.acted, false);
@@ -85,7 +86,7 @@ test("W1-T17049 criterion 2: an admitted requeue still posts one pending and adm
   assert.deepEqual(f.effects, []);
   assert.deepEqual(f.rows("sweep.review_admitted"), []);
 
-  await f.run({ reviewMemoryHigh: shortOnMemory });
+  await f.run(shortOnMemory);
   assert.deepEqual(f.effects, []);
   await f.run();
   assert.deepEqual(f.effects, [`pending ${f.pr.headSha}`, `full-review ${f.pr.headSha}`]);
