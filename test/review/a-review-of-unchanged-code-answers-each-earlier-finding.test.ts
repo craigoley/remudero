@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import * as reviewCommand from "#src/cli/commands/review.js";
 import { appendLedger } from "#src/lib/ledger.js";
-import { answeredFindings, earlierAnswersOfRow, earlierFindingLines, unchangedCodeFindings } from "#src/lib/review-earlier-findings.js";
+import { ANSWER_LINE_RE, answeredFindings, earlierAnswersOfRow, earlierFindingLines, unchangedCodeFindings } from "#src/lib/review-earlier-findings.js";
+import { UNHONOURED_B_RE } from "#src/lib/review.js";
 import { mirroredReviewsOf, renderHeadRecord } from "#src/lib/review-reasons-mirror.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -169,6 +170,13 @@ test("W1-T18547 criterion 3: an answer with no evidence, a wrong word or an unkn
   assert.equal(answer(`REVIEW_EARLIER_FINDING ${finding!.id}: MAYBE it depends`), "missing");
   assert.equal(answer(`REVIEW_EARLIER_FINDING ${"0".repeat(12)}: HOLDS seen`), "missing");
   assert.equal(answer(`- \`REVIEW_EARLIER_FINDING ${finding!.id}: HOLDS seen\``), "holds");
+});
+
+test("W1-T18547: the two patterns read an answer line and a (b) that bound as an (a), and refuse other text", () => {
+  assert.equal(ANSWER_LINE_RE.exec(`REVIEW_EARLIER_FINDING ${"0".repeat(12)}: HOLDS seen`)?.[3], "seen");
+  assert.equal(ANSWER_LINE_RE.exec("REVIEW_VERDICT 1: PASS"), null);
+  assert.equal(UNHONOURED_B_RE.exec(` — NOTE: ${NOTE}; (b) not honoured: the proof did not run, so the FAIL binds as an (a): it shakes`)?.[1], "it shakes");
+  assert.equal(UNHONOURED_B_RE.exec(reasonOf("it shakes")), null);
 });
 
 test("W1-T18547 criterion 4: invariant:a-first-review-is-unchanged", async (t) => {

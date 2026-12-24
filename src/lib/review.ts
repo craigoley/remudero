@@ -8961,7 +8961,7 @@ export function laterRoundRule(newestEarlierHead: string): string {
 export interface PriorHeadFinding { headSha: string; criterion: number; claim: string; clause: string }
 
 const SEMANTIC_DOWNGRADE_MARK = " — NOTE: reviewer judged the proof non-responsive (semantic downgrade): ";
-const UNHONOURED_B_RE = / — NOTE: reviewer judged the proof non-responsive \(semantic downgrade\); \(b\) not honoured: .*? binds as an \(a\): ([\s\S]*)$/;
+export const UNHONOURED_B_RE = / — NOTE: reviewer judged the proof non-responsive \(semantic downgrade\); \(b\) not honoured: .*? binds as an \(a\): ([\s\S]*)$/;
 
 /** The FAIL clause of each criterion a `review.posted` row left unmet on the reviewer's word. */
 export function failClausesOfRow(row: Record<string, unknown>): { criterion: number; claim: string; clause: string }[] {

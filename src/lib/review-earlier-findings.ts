@@ -69,7 +69,7 @@ export function earlierFindingLines(findings: readonly EarlierFinding[]): string
   ];
 }
 
-const ANSWER_LINE_RE = /^[ \t>*`-]*REVIEW_EARLIER_FINDING[ \t]+([a-f0-9]{12})[ \t]*:[ \t]*(HOLDS|REBUTTED)\b[ \t:.-]*([^\r\n]*)$/gim;
+export const ANSWER_LINE_RE = /^[ \t>*`-]*REVIEW_EARLIER_FINDING[ \t]+([a-f0-9]{12})[ \t]*:[ \t]*(HOLDS|REBUTTED)\b[ \t:.-]*([^\r\n]*)$/gim;
 
 /** Each finding with its answer. When a review was sampled more than once, the answer comes from the first sample that
  *  voted as the settled verdict did on that finding's criterion, else from the first sample that answered at all. An
