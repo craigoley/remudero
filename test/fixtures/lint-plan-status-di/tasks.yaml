@@ -10,12 +10,8 @@
   title: fixture task for lintPlanCommand status-DI coverage
   repo: remudero
   type: implement
-  design: |
-    NO-INVARIANTS: synthetic lint fixture with no inherited behavior to preserve
   origin: "test fixture (W1-T180 coverage, not a real plan entry)"
   files: [test/run-task.test.ts]
   acceptance:
     - claim: "the fixture's original criterion"
-      proof: "unit test: test/run-task.test.ts"
-    - claim: "the fixture's amended criterion"
       proof: "unit test: test/run-task.test.ts"
