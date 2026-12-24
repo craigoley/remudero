@@ -1,6 +1,6 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
-import type { OpsCatalogApi, OpsCatalogBoundsIo, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
+import { readLastGoodOpsCatalogSnapshot, type OpsCatalogApi, type OpsCatalogBoundsIo, type OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
 import { catalogOrigins, openFilingOf } from "./lib/catalog-origins.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
@@ -16,6 +16,7 @@ import {
   runFixRung as runFixRungFromModule,
   fixCommand as fixCommandFromModule,
   fixCommandHelpers,
+  prePushStandDown,
   type FixCommandHost,
   type FixRungOptions,
   type ReachableRemedyFileInput,
@@ -148,7 +149,7 @@ import {
 export { COVERAGE_BUILD_PUSH_SITE, IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, RUN_BRANCH_FILED_FORM, RUN_BRANCH_UNFILED_FORM, WORKER_ACTIVITY_LEDGER_STEP, WORKER_RUNAWAY_TURNS_LEDGER_STEP, FALLBACK_PUSH_EVIDENCE_ABSENT, ALREADY_SATISFIED_VERIFY_ATTEMPTS, ImplementBudgetBreach, PLAN_RECORD_ABSENT, RECON_MAX_TURNS, ManagedCheckoutRefreshRefusedError };
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
-import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
+import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, GARDEN_OPS_CACHE_FLAG, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
 import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW } from "./lib/daemon.js";
 import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus as readProcessCwdCensus, type ProcessCwdCensus, type ProcessCwdCensusDeps, type UnreadableCwdDetail } from "./lib/process-cwd-census.js";
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
@@ -160,6 +161,7 @@ import { createIndexedLifetimeAccounting, tallyAuditedLifetimeDispatches, type L
 import { defaultCreditOverridePath, planCreditOverridePath, durableDependencyCredit, loadCreditOverrides, SERVE_KEEPS_CREDITS_IN_MEMORY,
   type CreditOverrideRow, type CreditReadState, type CreditStore, type ProjectPlanPhases } from "./lib/status.js";
 import type { DependencyMergeEvidence } from "./lib/plan.js";
+import { porcelainChangedPaths, porcelainStatusEntries, stagedDeletionPaths } from "./lib/porcelain-status.js";
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
 import { DEFAULT_WORKER_QUIET_FLOOR_MS } from "./lib/worker.js";
 void DEFAULT_WORKER_QUIET_FLOOR_MS;
@@ -3108,6 +3110,7 @@ import {
   runStepsAsync,
   runStepsSync,
   step,
+  type PushExecAsync,
   type PushRunBranchAsyncOpts,
   type Steps,
 } from "./lib/git-push.js";
@@ -6196,8 +6199,8 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
             "main has retired or merged, and propose a PR_ACCEPTANCE without its line" })),
           constraint: [input.lastRefusal, feedbackFixConstraint(pr.pendingAnswer)].filter(Boolean).join("\n\n") || undefined } }));
       if (git(["rev-parse", "HEAD"]).trim() !== pr.headSha) return refuse("the worker moved the plan round head");
-      const touched = git(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]).split("\0")
-        .filter((entry) => entry.length >= 4 && entry[1] !== " ").map((entry) => entry.slice(3));
+      const touched = porcelainStatusEntries(git(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]))
+        .filter((entry) => entry.code[1] !== " ").map((entry) => entry.path);
       const stray = touched.filter((path) => !unmerged.includes(path));
       if (stray.length) return refuse(`plan round changed paths outside the conflicted plan paths: ${stray.join(", ")}`);
       git(["add", "-A", "--", ...unmerged]);
@@ -6315,7 +6318,8 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       harnessCommits: true, evidence: { planGateFindings: [...initial.failures, ...initial.unreadable], ciFailures: pr.ciFailures,
         constraint: [input.lastRefusal, feedbackFixConstraint(pr.pendingAnswer)].filter(Boolean).join("\n\n") || undefined } }));
     if (git(["rev-parse", "HEAD"]).trim() !== pr.headSha) return refuse("the worker moved the plan round head");
-    const changed = workerChangedPaths(git(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]));
+    const status = git(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
+    const changed = workerChangedPaths(status);
     const outside = changed.filter((path) => !files.includes(path));
     if (outside.length) return refuse(`plan round changed paths outside the PR's own plan paths: ${outside.join(", ")}`);
     for (const path of changed.filter((p) => existing.has(p))) {
@@ -6337,7 +6341,9 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       const subject = parseReport(report)?.commitMessage;
       if (!subject || checkCommitMessage(subject).length) return refuse("the plan round needs a valid COMMIT_MESSAGE");
       const message = fixRoundCommitMessage(report, subject);
-      git(["add", "-A", "--", ...changed]);
+      const alreadyDeleted = stagedDeletionPaths(status, worktreePath);
+      const addable = changed.filter((path) => !alreadyDeleted.has(path));
+      if (addable.length > 0) git(["add", "-A", "--", ...addable]);
       const filedTask = taskIdFromRunBranch(pr.headRefName) === input.task.id && namesATask(input.task.id);
       git(["commit", "-m", message, ...(filedTask ? ["-m", `Remudero-Task: ${input.task.id}`] : [])]);
       sha = git(["rev-parse", "HEAD"]).trim();
@@ -10731,7 +10737,18 @@ export async function pushFixRound(
     throw new FixRoundPushError("run-error", { text, censuses: ["merged-tree-typecheck"], offeredBaselines: [] }, text);
   }
   const capture = deps.capture ?? worktreeGitCaptureAsync(wt);
-  const push = deps.exec ?? worktreePushExecAsync(wt);
+  // W1-T14234: asked last, after the typecheck above and the pre-push gate inside the push, which can outlast the PR.
+  let standDownRefusal: string | undefined;
+  const refuseClosedPr = async (): Promise<void> => {
+    const reason = await prePushStandDown.getStore()?.(expectedHeadSha);
+    if (reason === undefined) return;
+    standDownRefusal = `nothing was pushed: ${reason}`;
+    throw new Error(standDownRefusal);
+  };
+  const { exec } = deps;
+  const push: PushExecAsync = exec === undefined
+    ? worktreePushExecAsync(wt, { push: async (...args) => { await refuseClosedPr(); return hostWorktreeGitAsync(...args); } })
+    : async (...args) => { await refuseClosedPr(); return exec(...args); };
   const ownedSessionGuard = deps.ownedSessionGuard;
   let sessionGuardRefusal: string | undefined;
   try {
@@ -10789,6 +10806,9 @@ export async function pushFixRound(
   } catch (err) {
     if (sessionGuardRefusal !== undefined) {
       throw new FixRoundPushError("run-error", { text: sessionGuardRefusal, censuses: ["operator-session-push-guard"], offeredBaselines: [] }, sessionGuardRefusal);
+    }
+    if (standDownRefusal !== undefined) { // a refusal, so the prechecked push never re-applies it as a lost lease
+      throw new FixRoundPushError("run-error", { text: standDownRefusal, censuses: ["pull-request-open"], offeredBaselines: [] }, standDownRefusal);
     }
     if (err instanceof LanePushForeignHeadError && priorHeadSha === undefined) throw err;
     // An unreadable remote simply is not the expected head, so its failure reads as no head at all.
@@ -28598,8 +28618,16 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // the daemon loop; a pass that throws is still ledgered as machine_judge.failed.
     // Paced (gardenPacingDue): a pass that judged nothing new widens the wait, and a changed plan tree or operator release is due at once.
     case "machine-judge": {
-      const ports = productionMachineFilingJudgePorts({ repoRoot, stateDir, worktreesRoot: worktreesDir(config), owner, repo, log, taskFilesLanding: { stateRoot: config.root } });
-      const inputs = () => machineJudgeInputsAsync(repoRoot, stateDir, "origin/main");
+      // W1-T15247: the self target alone takes the daemon's cached ops view, and only under a named destination.
+      const opsView = ctx.isSelf === false ? undefined : ctx.opsCatalog;
+      const ports = productionMachineFilingJudgePorts({ repoRoot, stateDir, worktreesRoot: worktreesDir(config), owner, repo, log, taskFilesLanding: { stateRoot: config.root },
+        ...(opsView !== undefined && planDestinationRepository(stateDir).outcome === "named"
+          ? { opsSnapshot: () => opsView() as OpsCatalogSnapshot | undefined } : {}) });
+      // The stamp names the view only once it answers ok, so a cold or off feed's probe agrees with a child given no view.
+      const inputs = () => {
+        const seen = opsView?.();
+        return machineJudgeInputsAsync(repoRoot, stateDir, "origin/main", seen?.outcome === "ok" ? () => seen : undefined);
+      };
       return withDue(async () => {
         const seen = await inputs();
         let found = false;
@@ -28766,17 +28794,28 @@ export function gardenTargetContext(name: RegisteredGardenName, repoFlag: string
 }
 
 /** The garden child's argv after `garden`: `run <name>` and its flags, or the usage error `gardenCommand` prints. */
-export function parseGardenRunArgs(rest: readonly string[]): { name: RegisteredGardenName; repoFlag?: string; planFlag?: string } | { error: string } {
+export function parseGardenRunArgs(rest: readonly string[]): { name: RegisteredGardenName; repoFlag?: string; planFlag?: string; opsCache?: true } | { error: string } {
   const [sub, name] = rest;
   const flags = rest.slice(2);
   const repoFlag = flagValue(flags, GARDEN_REPO_FLAG), planFlag = flagValue(flags, GARDEN_PLAN_FLAG);
-  const badArg = unknownArgError("garden", flags, [GARDEN_REPO_FLAG, GARDEN_PLAN_FLAG], [GARDEN_HOURLY_FLAG]) ??
+  const badArg = unknownArgError("garden", flags, [GARDEN_REPO_FLAG, GARDEN_PLAN_FLAG], [GARDEN_HOURLY_FLAG, GARDEN_OPS_CACHE_FLAG]) ??
     (repoFlag !== undefined && !/^[^/\s]+\/[^/\s]+$/.test(repoFlag) ? `rmd garden: ${GARDEN_REPO_FLAG} takes <owner/repo>, got '${repoFlag}'` : null) ??
     (planFlag !== undefined && repoFlag === undefined ? `rmd garden: ${GARDEN_PLAN_FLAG} names a managed target's plan and needs ${GARDEN_REPO_FLAG}` : null);
   if (sub !== "run" || name === undefined || !isRegisteredGardenName(name) || badArg) {
     return { error: badArg ?? `rmd garden: usage: ${commandSyntax("garden")} — gardens: ${REGISTERED_GARDEN_NAMES.join(", ")}` };
   }
-  return { name, repoFlag, planFlag };
+  return { name, repoFlag, planFlag, ...(flags.includes(GARDEN_OPS_CACHE_FLAG) ? { opsCache: true as const } : {}) };
+}
+
+/** W1-T15247: the daemon's ops view as a garden child holds it: the named destination's kept last good snapshot, from
+ *  disk, with no GitHub read. None kept answers no view, so the judge reads the destination itself. */
+async function keptDestinationOpsCatalog(stateDir: string): Promise<GardenBuildContext["opsCatalog"]> {
+  const named = planDestinationRepository(stateDir);
+  if (named.outcome !== "named") return undefined;
+  const kept = await readLastGoodOpsCatalogSnapshot({ repository: `${named.owner}/${named.repo}` }, undefined, { stateDir });
+  if (kept.outcome !== "ok") return undefined;
+  const view = { outcome: kept.outcome, plan: kept.plan, opsCommit: kept.binding?.commit, identityDigest: kept.identityDigest };
+  return () => view;
 }
 
 /** `rmd garden run <name> [--hourly] [--repo <owner/repo> [--plan <file>]]` — one pass of one registered garden, the
@@ -28798,7 +28837,7 @@ async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): 
     console.error(`${parsed.error}\n` + USAGE);
     return 2;
   }
-  const { name, repoFlag, planFlag } = parsed;
+  const { name, repoFlag, planFlag, opsCache } = parsed;
   const config = loadConfig();
   const ledgerPath = ledgerPathFor(config);
   const self = resolveOwnerRepo();
@@ -28807,7 +28846,9 @@ async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): 
     appendLedger(ledgerPath, { run_id: runId, task_id: "DAEMON", step, lane: "daemon", ...extra });
   const raiseDuplicate = (e: Escalation): string =>
     escalate({ ...e, runId }, { issues: ghIssueGateway(self.owner, self.repo), ledgerPath, runId });
-  const ctx: GardenBuildContext = { config, repoRoot: source.repoRoot ?? repoRoot, owner: self.owner, repo: self.repo, log, raiseDuplicate };
+  const opsCatalog = opsCache ? await keptDestinationOpsCatalog(join(config.root, "state")) : undefined;
+  const ctx: GardenBuildContext = { config, repoRoot: source.repoRoot ?? repoRoot, owner: self.owner, repo: self.repo, log, raiseDuplicate,
+    ...(opsCatalog ? { opsCatalog } : {}) };
   return await runRegisteredGardenPass(name, rest.slice(2), { ...ctx, ...gardenTargetContext(name, repoFlag, self, config.root, planFlag) });
 }
 
@@ -31829,8 +31870,8 @@ export function commitWorkerEdits(
   // W1-T6639: an index deletion a merge already staged (`D `, absent on disk) matches nothing, so
   // `git add -A -- <it>` dies "pathspec did not match" and takes the whole commit with it. It stays
   // in the index and is committed as the deletion it already is; a worktree-only ` D` is still added.
-  const alreadyStagedDeletion = new Set(status.split("\0").filter((entry) => entry.startsWith("D ") && entry.length > 3)
-    .map((entry) => entry.slice(3)).filter((path) => !existsSync(join(repoDir, path))));
+  // The old path of a staged rename is such a deletion too.
+  const alreadyStagedDeletion = stagedDeletionPaths(status, repoDir);
   const withoutStagedDeletions = staged.filter((path) => !alreadyStagedDeletion.has(path));
 
   // `add -A -- <tracked path>` can refuse an ignored parent directory. Update existing
@@ -32450,12 +32491,7 @@ export function commitLineResume(
 /** Paths from `git status --porcelain -z`. NUL-delimited so a path with a space or a quote is
  *  read literally rather than through porcelain's quoting rules. */
 export function workerChangedPaths(raw: string): string[] {
-  const out: string[] = [];
-  for (const entry of raw.split("\0")) {
-    if (entry.length < 4) continue;          // "XY " + at least one character of path
-    out.push(entry.slice(3));
-  }
-  return out;
+  return porcelainChangedPaths(raw);
 }
 
 /** Is `path` inside the declared surface? A declared entry is either the path itself or a

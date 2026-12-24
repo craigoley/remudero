@@ -48,6 +48,8 @@ export interface InstanceLiveness {
   reasons: string[];
   /** W1-T4601: up in the entrypoint's quiet mode — the queue drained, so it probes instead of sweeping. */
   quiet?: true;
+  /** W1-T17725: a pause is newer than the newest sweep, so that sweep says nothing about now. */
+  pausedSinceSweep?: true;
 }
 
 /** The window every row is read over: the trailing hour the boot count is reported against. */
@@ -148,6 +150,7 @@ export function judgeInstanceLiveness(instance: LivenessInstance, allRows: reado
     repo: instance.repo,
     state: "up",
     ...(sweep ? { lastSweepAgeMs: nowMs - tsOf(sweep) } : {}),
+    ...(sweep && tsOf(sweep) < heartbeatMs ? { pausedSinceSweep: true } : {}),
     bootsLastHour: boots.filter((ms) => ms >= nowMs - LIVENESS_WINDOW_MS).length,
     bootsSinceHeartbeat: boots.filter((ms) => ms > heartbeatMs).length,
     pollIntervalMs,
@@ -242,12 +245,24 @@ export function createLivenessRowReader(fsDeps: LedgerGrepFsDeps = realLedgerFs)
   };
 }
 
+/** The task id an instance's DOWN page carries; the page is found again by it. */
+export function livenessTaskId(instance: string): string {
+  return `FLEET-${instance}`;
+}
+
+/** W1-T17725: the time of the sweep that proves an instance works again. Absent unless it is up AND swept within its
+ *  bound: a paused, stopped or quiet instance is not down either, but it proves nothing about the fault. */
+export function recoveredSweepAtMs(judged: InstanceLiveness, nowMs: number): number | undefined {
+  if (judged.state !== "up" || judged.quiet || judged.pausedSinceSweep || judged.lastSweepAgeMs === undefined || judged.lastSweepAgeMs > judged.staleBoundMs) return undefined;
+  return nowMs - judged.lastSweepAgeMs;
+}
+
 /** The ONE needs-human escalation a DOWN instance opens; its summary is stable so dedup holds. */
 export function livenessEscalation(down: InstanceLiveness): Escalation {
   const age = down.lastSweepAgeMs === undefined ? `none in the trailing ${minutes(LIVENESS_WINDOW_MS)}` : `${minutes(down.lastSweepAgeMs)} ago`;
   return {
     class: "BLOCKED",
-    taskId: `FLEET-${down.instance}`,
+    taskId: livenessTaskId(down.instance),
     summary: `Fleet instance ${down.instance} is down: its daemon is not sweeping`,
     detail: [
       `The gateway's liveness watch judged instance \`${down.instance}\` (${down.repo}) DOWN: ${down.reasons.join("; ")}.`,
