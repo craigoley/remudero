@@ -80,6 +80,8 @@ test("W1-T18436 criterion 1: a second read opens no archive the first one read, 
 test("W1-T18436 criterion 1: one expiry pass, which reads twice, opens each archive once", (t) => {
   const s = site(t);
   assert.deepEqual(openedBy(t, () => assert.deepEqual(expire(s).expired, [DRAFT])), names(s.first, s.second));
+  const torn = s.archive("2026-11-06T00-00-00-000Z", [], '{"ts":"2026-11-05T00:00:00.000Z","task_id":}\n');
+  assert.deepEqual(openedBy(t, () => { expire(s); expire(s); }), names(torn), "an archive with a torn row is opened once too");
 });
 
 test("W1-T18436 criterion 2: a new archive, and one whose size or modification time changed, is read", (t) => {
@@ -123,7 +125,7 @@ test("W1-T18436 criterion 4: a torn archive row, an unread archive and an archiv
     // Whole-looking and without a step: only a parse of the line finds it.
     s.archive("2026-11-06T00-00-00-000Z", [], '{"ts":"2026-11-05T00:00:00.000Z","task_id":}\n');
     refused(s, "0 unread file(s), 1 torn row(s)");
-    assert.deepEqual(openedBy(st, () => refused(s, "0 unread file(s), 1 torn row(s)")), []);
+    refused(s, "0 unread file(s), 1 torn row(s)");
   });
   await t.test("an unread archive, at every read", (st) => {
     const s = site(st);
