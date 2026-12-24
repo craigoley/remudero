@@ -1166,7 +1166,7 @@ export function loadPlanFromYaml(text: string, sourceLabel: string): Plan {
 
 /** The shard files under `plan/tasks.d/`, sorted. Returns `[]` when the directory does not exist —
  *  the back-compat case for a plan that has not migrated to sharding yet (W1-T122). */
-function listShardFiles(shardDir: string): string[] {
+export function listShardFiles(shardDir: string): string[] {
   let entries: string[];
   try {
     entries = readdirSync(shardDir);

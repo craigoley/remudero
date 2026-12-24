@@ -121,7 +121,7 @@ function patternsIntersect(a: string, b: string, i: number, j: number, memo: Map
  * handling and the plain intersection the rarity-weighted advisory further down needs share one
  * glob-comparison loop instead of two hand-written copies that could drift apart.
  */
-function intersectingEntries(filesA: readonly string[], filesB: readonly string[]): string[] {
+export function intersectingEntries(filesA: readonly string[], filesB: readonly string[]): string[] {
   const hits = new Set<string>();
   for (const fa of filesA) {
     for (const fb of filesB) {
