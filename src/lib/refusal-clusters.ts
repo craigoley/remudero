@@ -13,7 +13,8 @@ import { readPlanShards } from "./plan-reconcile.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { POINTER_STAMP_RE } from "./redesign-gardener.js";
 import { resolveRiskJudgeMount } from "./risk-judge.js";
-import { isDispatchStreakReset } from "./status.js";
+import { buildBatchedGithub, isDispatchStreakReset } from "./status.js";
+import { taskIdFromRunBranch } from "./untasked-review.js";
 
 type Row = Record<string, unknown>;
 export type HoldKind = "refusal-amendment" | "independent-block" | "circuit-breaker";
@@ -74,14 +75,35 @@ export function holdTaskStatesOf(shards: readonly RefusalShard[]): HoldTaskState
   return { merged, queued };
 }
 
-export function refusalClusterPorts(cwd: string, stateDir: string, sinceMs: number): RefusalClusterPorts {
+/** The task ids merged PRs credit: a `Remudero-Task:` body trailer, unioned with the `run-<id>-<epochMs>` head branch. */
+export function mergedTaskIdsOfPrs(prs: readonly { state: string; headRefName?: string; body?: string }[]): Set<string> {
+  const ids = new Set<string>();
+  for (const pr of prs) {
+    if (pr.state.toUpperCase() !== "MERGED") continue;
+    for (const match of (pr.body ?? "").matchAll(/^Remudero-Task:\s*(\S+)\s*$/gm)) ids.add(match[1]!);
+    const branchTask = taskIdFromRunBranch(pr.headRefName);
+    if (branchTask) ids.add(branchTask);
+  }
+  return ids;
+}
+
+/** The merged PR rows, or null when the read failed (the hold reader then falls back to the plan's own statuses). */
+export type MergedPrReader = () => Promise<readonly { state: string; headRefName?: string; body?: string }[] | null>;
+
+/** The optional second argument replaces the readings production takes from the plan catalog and merged PRs. */
+export function refusalClusterPorts(cwd: string, stateDir: string, sinceMs: number,
+  seams: Partial<Pick<RefusalClusterPorts, "shards">> & { mergedPrs?: MergedPrReader } = {}): RefusalClusterPorts {
   const issues = async () => {
     const { owner, repo } = await resolveOwnerRepoAtAsync(cwd);
     return ghIssueGatewayAsync(owner, repo, { destination: escalationDestinationAt(stateDir) });
   };
+  const mergedPrs = seams.mergedPrs ?? (async () => {
+    const { owner, repo } = await resolveOwnerRepoAtAsync(cwd);
+    return buildBatchedGithub(owner, repo).listMergedHeadBranches?.() ?? null;
+  });
   // One read serves both the hold ages and the task states, so the catalog is read once per pass.
   let shardRead: Promise<readonly RefusalShard[]> | undefined;
-  const readShards = (): Promise<readonly RefusalShard[]> => shardRead ??= (async () => {
+  const readShards = (): Promise<readonly RefusalShard[]> => shardRead ??= seams.shards?.() ?? (async () => {
     const publicShards = readPlanShards(join(resolveRepoLayout(cwd).planDir, "tasks.d"))
       .map(s => ({ repository: "public", taskId: s.taskId, text: s.text }));
     const ops = await productionPlanGardenOps({ repoRoot: cwd, stateDir, stateRoot: stateDir,
@@ -121,7 +143,12 @@ export function refusalClusterPorts(cwd: string, stateDir: string, sinceMs: numb
       return rows;
     },
     shards: readShards,
-    taskStates: async () => holdTaskStatesOf(await readShards()),
+    taskStates: async () => {
+      const states = holdTaskStatesOf(await readShards());
+      // A gate-side merge leaves the shard queued until a ledger verdict backfills, so the merged PRs speak first.
+      const prs = await mergedPrs();
+      return prs ? { merged: new Set([...states.merged, ...mergedTaskIdsOfPrs(prs)]), queued: states.queued } : states;
+    },
     judge: async prompt => {
       const mounts = loadMounts(mountsPath(cwd));
       return issueRevalidationJudgeText({ cwd, settingsFile: join(cwd, "settings", "worker.json"),

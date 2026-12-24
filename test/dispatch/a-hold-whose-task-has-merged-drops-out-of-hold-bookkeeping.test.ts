@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { clusterRefusalReasons, holdTaskStatesOf, measureHoldAges, type RefusalClusterPorts } from "#src/lib/refusal-clusters.js";
+import { clusterRefusalReasons, holdTaskStatesOf, measureHoldAges, refusalClusterPorts, type RefusalClusterPorts } from "#src/lib/refusal-clusters.js";
 
 type Row = Record<string, unknown>;
 const now = new Date("2026-12-20T12:00:00Z");
@@ -20,7 +20,7 @@ function history(open: string[]): Row[] {
 const overdue = (rows: Row[], states?: ReturnType<typeof queued>) =>
   measureHoldAges(rows, [], now.getTime(), states)[2]!.overdue.map(h => h.taskId);
 
-test("W1-T17658 criterion 1: a hold whose task has merged is never overdue", () => {
+test("W1-T17658 criterion 1: a hold whose task has merged is never overdue", async () => {
   const rows = history(["merged-task", "live-task"]);
   assert.deepEqual(overdue(rows), ["merged-task", "live-task"]);
   const states = { merged: new Set(["merged-task"]), queued: new Set(["merged-task", "live-task"]) };
@@ -29,6 +29,22 @@ test("W1-T17658 criterion 1: a hold whose task has merged is never overdue", () 
   assert.deepEqual(overdue(byLedger, queued("merged-task", "live-task")), ["live-task"]);
   const byVerdict = [...rows, { step: "verdict", verdict: "merged", task_id: "merged-task", ts: iso(-500) }];
   assert.deepEqual(overdue(byVerdict, queued("merged-task", "live-task")), ["live-task"]);
+  // The plan shard still reads queued and no ledger verdict has backfilled: only the merged PR knows.
+  const shards = ["trailer-task", "branch-task", "live-task", "open-pr-task"].map(taskId =>
+    ({ repository: "public", taskId, text: `- id: ${taskId}\n  status: queued\n` }));
+  const prs = [
+    { state: "MERGED", headRefName: "gate-side", body: "Remudero-Task: trailer-task\n" },
+    { state: "MERGED", headRefName: "run-branch-task-1798115293542", body: "no trailer" },
+    { state: "OPEN", headRefName: "run-open-pr-task-1798115293542", body: "Remudero-Task: open-pr-task\n" },
+  ];
+  const ports = refusalClusterPorts("/unused", "/unused", 0, { shards: async () => shards, mergedPrs: async () => prs });
+  const fromPrs = await ports.taskStates!();
+  assert.deepEqual([...fromPrs.merged].sort(), ["branch-task", "trailer-task"]);
+  const gateRows = history(["trailer-task", "branch-task", "live-task", "open-pr-task"]);
+  assert.deepEqual(measureHoldAges(gateRows, [], now.getTime(), fromPrs)[2]!.overdue.map(h => h.taskId), ["live-task", "open-pr-task"]);
+  // An unreadable merged-PR list falls back to the plan's own statuses: nothing is wrongly ended.
+  const blind = refusalClusterPorts("/unused", "/unused", 0, { shards: async () => shards, mergedPrs: async () => null });
+  assert.deepEqual([...(await blind.taskStates!()).merged], []);
 });
 
 test("W1-T17658 criterion 2: a hold whose task left the queue is never overdue", async () => {
