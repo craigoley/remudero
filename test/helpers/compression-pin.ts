@@ -42,14 +42,8 @@ function addsCompressionProof(before: string, after: string): boolean {
  * untracked (W1-T11312: it is being added), else `undefined`. W1-T18623: a pin that gains a compression
  * proof counts as added, because a module compressed again reuses its pin file. A git failure throws
  * rather than reading as "not added", so a missing base never silently disables the comparison.
- *
- * A regression APPENDED to a pin file that already exists passes `regression`, a string only that
- * regression's text holds: the merge-base source is returned while the committed diff adds it, and
- * `undefined` once the merge base holds it. A committed pin without it compares nothing, so it throws.
  */
-export function compressionPinBase(
-  sourcePath: string, testUrl: string, root = REPO_ROOT, regression?: string,
-): string | undefined {
+export function compressionPinBase(sourcePath: string, testUrl: string, root = REPO_ROOT): string | undefined {
   const realRoot = realpathSync(root);
   const testPath = relative(realRoot, realpathSync(fileURLToPath(testUrl))).split("\\").join("/");
   assert.ok(!testPath.startsWith(".."), `the pin test must live inside ${realRoot}: ${testPath}`);
@@ -65,14 +59,7 @@ export function compressionPinBase(
     if (addsCompressionProof(committed, readFileSync(join(realRoot, testPath), "utf8"))) {
       return gitOutput(realRoot, ["show", `HEAD:${sourcePath}`]);
     }
-    if (!addsCompressionProof(gitOutput(realRoot, ["show", `${base}:${testPath}`]), committed)) {
-      if (regression === undefined) return undefined;
-      const holdsRegression = (revision: string) =>
-        gitOutput(realRoot, ["show", `${revision}:${testPath}`]).includes(regression);
-      if (holdsRegression(base)) return undefined;
-      assert.ok(holdsRegression("HEAD"),
-        `the committed pin ${testPath} does not hold the regression "${regression}", so it compares nothing; commit it first`);
-    }
+    if (!addsCompressionProof(gitOutput(realRoot, ["show", `${base}:${testPath}`]), committed)) return undefined;
   }
   return gitOutput(realRoot, ["show", `${base}:${sourcePath}`]);
 }

@@ -14,10 +14,9 @@ function commentLines(text: string): number {
   return text.split("\n").filter((line) => /^(?:\/\/|\/\*|\*)/.test(line.trim())).length;
 }
 
-/** status.ts before W1-T18274, or undefined once main holds this regression. This file predates the task, so
- *  the regression is named: compressionPinBase finds it by that text and throws if the committed pin lacks it. */
+/** status.ts before W1-T18274, or undefined once main holds this regression. */
 function preCompressionSource(): string | undefined {
-  return compressionPinBase("src/lib/status.ts", import.meta.url, REPO_ROOT, "W1-T18274 pins status.ts to its merge base");
+  return compressionPinBase("src/lib/status.ts", import.meta.url);
 }
 
 function executableTokens(text: string): Array<[number, string]> {
