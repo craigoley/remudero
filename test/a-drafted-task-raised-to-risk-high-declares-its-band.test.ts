@@ -239,7 +239,7 @@ test("W1-T8714: a replayed proposal is re-drafted and filed through the inbox pa
   assert.equal(f.store().proposals[REFILE].invalidatedAt, new Date(SEED_MS).toISOString());
 
   // The draft rung re-drafts it READY; the fleet lane's FILE step hands it to the ordinary approve.
-  writeFileSync(join(f.stateDir, "inbox-drafts.json"), JSON.stringify({ [REFILE]: { proposalId: REFILE, fragmentYaml: "[]", stampLine: "", anchorFingerprint: "" } }));
+  writeFileSync(join(f.stateDir, "inbox-drafts.json"), JSON.stringify({ [REFILE]: { proposalId: REFILE, fragmentYaml: inbox.inboxDraftExampleFragmentYaml(), stampLine: `- ${REFILE} (tighten the guard) — RATIFIED 2026-10-12 -> NEW-1.`, anchorFingerprint: "" } }));
   writeClassificationSnapshot(f.stateDir, [{ proposalId: REFILE, state: "ready" }]);
   const approved: string[] = [];
   triageFleetLane({ stateDir: f.stateDir, ledgerPath: f.ledgerPath, mergedLastDay: () => 5, approve: (id) => void approved.push(id), clock: fixedClock(SEED_MS + 1000) });
