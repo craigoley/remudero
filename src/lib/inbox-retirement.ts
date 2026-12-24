@@ -120,6 +120,8 @@ export interface InboxGardenerStore {
   cursor?: { generation: string; after: string };
   /** W1-T13480: when the first pass listed the asks it would close by their tasks' records. */
   recordsListedAt?: string;
+  /** W1-T18548: the same for the leftover release asks, whose own list came later. */
+  releasesListedAt?: string;
 }
 export type InboxGardenerStoreRead = { state: "observed"; store: InboxGardenerStore } | { state: "absent" } | { state: "unavailable"; reason: string };
 export const inboxGardenerPath = (stateDir: string): string => join(stateDir, "inbox-gardener.json");
@@ -144,15 +146,17 @@ export function mechanicalAskPurpose(p: RetirementProposal): MechanicalAskPurpos
  * reversibly") supersedes W1-T9284's no-backfill rule for finished tasks only: such an ask retires solely on a merged-task
  * or plan-retirement proof of ITS task, never on a handoff, a successor, a judge, or a related task's merge.
  */
-export type RetirementAsk = { kind: "mechanical"; taskId: string; purpose: MechanicalAskPurpose } | { kind: "finished-task"; taskId: string };
-const FINISHED_TASK_ASK = /^(?:verify-human|verify-human-automate|machine-judge):([A-Za-z0-9][A-Za-z0-9-]*)$/;
+export type RetirementAsk = { kind: "mechanical"; taskId: string; purpose: MechanicalAskPurpose } | { kind: "finished-task"; taskId: string; release?: true };
+const FINISHED_TASK_ASK = /^(verify-human|verify-human-automate|machine-judge|machine-judge-release):([A-Za-z0-9][A-Za-z0-9-]*)$/;
+/** W1-T18548: the ask that a refused release leaves behind (`refusedReleaseProposal`). It closes on its task's own record alone. */
+const RELEASE_ASK = "machine-judge-release";
 export function retirementAsk(p: RetirementProposal): RetirementAsk | undefined {
   const purpose = mechanicalAskPurpose(p);
   if (purpose) return { kind: "mechanical", taskId: purpose.taskId, purpose };
   // A producer-stamped mechanical purpose that no longer verifies is never re-read as a finished-task ask.
   if (p.automaticRetirement || typeof p.id !== "string") return undefined;
-  const taskId = FINISHED_TASK_ASK.exec(p.id)?.[1];
-  return taskId && taskId.length <= 160 ? { kind: "finished-task", taskId } : undefined;
+  const [, prefix, taskId] = FINISHED_TASK_ASK.exec(p.id) ?? [];
+  return taskId && taskId.length <= 160 ? { kind: "finished-task", taskId, ...(prefix === RELEASE_ASK ? { release: true as const } : {}) } : undefined;
 }
 /** W1-T13480: what a task's own record may say that leaves its human ask with nothing to decide. */
 export type TaskRecordClosure = "merged" | "done" | "retired" | "closed" | "withdrawn" | "released";
@@ -170,6 +174,7 @@ export function validInboxTerminalProof(proof: InboxTerminalProof | undefined, s
   const ask = retirementAsk(p);
   if (!ask || !proof || proof.taskId !== ask.taskId || proof.repository !== scope.repository || proof.instance !== scope.instance) return false;
   if (ask.kind === "finished-task" && proof.kind !== "merged-task" && proof.kind !== "plan-retirement") return false;
+  if (ask.kind === "finished-task" && ask.release && !(proof.kind === "plan-retirement" && proof.byRecord === true)) return false;
   if (proof.kind === "merged-task") {
     if (typeof proof.body !== "string" || typeof proof.headRefName !== "string") return false;
     const ownedBranch = new RegExp(`^run-${ask.taskId}-[0-9]+$`).test(proof.headRefName);
