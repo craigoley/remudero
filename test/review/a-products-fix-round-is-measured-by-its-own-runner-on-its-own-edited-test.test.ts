@@ -39,9 +39,12 @@ files.forEach((file, index) => {
 });
 process.exit(failed ? 1 : 0);
 `;
-const proofFile = (accepted: readonly string[]) => `it("${TITLE}", () => accepts(${JSON.stringify(accepted)}));\n`;
+const whole = (accepts: string) => `it("${TITLE}", () => ${accepts});\n`;
+/** The usual Vitest shape: the full title joins the two names, so no file holds it as written. */
+const joined = (accepts: string) => `describe("the producer", () => {\n  it("rejects a torn row", () => ${accepts});\n});\n`;
 
-function fixture(t: TestContext, product: { repo: string; file: string }, turns: readonly (readonly string[])[]) {
+function fixture(t: TestContext, product: { repo: string; file: string }, turns: readonly (readonly string[])[], declare = whole) {
+  const proofFile = (accepted: readonly string[]) => declare(`accepts(${JSON.stringify(accepted)})`);
   const pr = `https://github.com/craigoley/${product.repo}/pull/18552`;
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch });
@@ -143,11 +146,14 @@ test("W1-T18552 criterion 1: a product's repair is pushed once its edited test f
 });
 
 test("W1-T18552 criterion 2: a product's worker is told which test file must fail on the reviewed code", async (t) => {
-  const f = fixture(t, PRODUCTS[0]!, [["reviewed", "fixed"], ["fixed"]]);
-  await f.execute();
-  assert.deepEqual(f.checks().map(({ state }) => state), ["not-reproduced", "reproduced"]);
-  assert.match(String(f.prompts[1]!.prompt), /REPRODUCTION REQUIRED[\s\S]*file: tests\/unit\/parser\.test\.tsx\)/);
-  assert.deepEqual(f.pushed, [f.commits[1]], "the second turn's commit is the one that reproduced the failure");
+  assert.equal(joined("").includes(TITLE), false, "control: no line of the file holds the joined title");
+  for (const declare of [whole, joined]) {
+    const f = fixture(t, PRODUCTS[0]!, [["reviewed", "fixed"], ["fixed"]], declare);
+    await f.execute();
+    assert.deepEqual(f.checks().map(({ state }) => state), ["not-reproduced", "reproduced"]);
+    assert.match(String(f.prompts[1]!.prompt), /REPRODUCTION REQUIRED[\s\S]*file: tests\/unit\/parser\.test\.tsx\)/);
+    assert.deepEqual(f.pushed, [f.commits[1]], "the second turn's commit is the one that reproduced the failure");
+  }
 });
 
 test("W1-T18552 criterion 3: invariant:red-then-green-still-decides", async (t) => {

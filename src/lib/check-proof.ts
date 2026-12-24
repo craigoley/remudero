@@ -22,6 +22,7 @@ import {
   execWhitelistedProof, type GrepProofTargetReader,
   proofTrackedGrep, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
 } from "./review.js";
+import { sourceCanHoldTitle } from "./proof-test-titles.js";
 import { registeredTestRoots } from "./target-profiles.js";
 
 const CHECK_PROOF_USAGE = "usage: rmd check-proof <proof> [--allow-full-suite] [--base <ref>] [--repo <owner/name>]";
@@ -575,8 +576,9 @@ const TASK_DESCRIBE_PREFIX = /^(?:W\d+|[A-Z][A-Z0-9_]*)-T\d+:\s+/;
  * W1-T10742: the test files under a name-filtered Vitest proof's own suite root that contain its LEAF title, found by
  * fixed string — the label with any leading `<task-id>: ` describe prefix removed (a file holding the whole label also
  * holds its leaf). Mirrors the executor's own scope (test/spec files, never e2e), so what is printed is what runs.
- * `undefined` — no suite root to read, no leaf, or no file naming it — keeps the root-wide run: absence is never a
- * fast-fail for Vitest, because an interpolated or describe-joined title can render to the label.
+ * No file holding the leaf leaves the files whose titles could render to the whole label, as the executor picks them:
+ * a describe title joined to an `it` title, or one a test table fills in (W1-T18552). `undefined` — no suite root to
+ * read, no leaf, or no file of either kind — keeps the run delegated to the executor.
  */
 export function resolveVitestLeafCandidates(
   cwd: string,
@@ -591,14 +593,17 @@ export function resolveVitestLeafCandidates(
   } catch {
     return undefined; // an unreadable root is the executor's to report, not a guess at absence here
   }
-  const files = entries
+  const suite = entries
     .filter((entry) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(entry) && !/(?:^|\/)e2e\//.test(entry))
-    .map((entry) => `${root.replace(/\/$/, "")}/${entry}`)
-    .filter((file) => {
-      try { return readFileSync(join(cwd, file), "utf8").includes(leaf); }
-      catch { return true; /* an unreadable candidate stays in scope, as the executor keeps it */ }
-    });
-  return files.length > 0 ? { files, leaf } : undefined;
+    .map((entry) => `${root.replace(/\/$/, "")}/${entry}`);
+  const holding = (holds: (source: string) => boolean): string[] => suite.filter((file) => {
+    try { return holds(readFileSync(join(cwd, file), "utf8")); }
+    catch { return true; /* an unreadable candidate stays in scope, as the executor keeps it */ }
+  });
+  const files = holding((source) => source.includes(leaf));
+  if (files.length > 0) return { files, leaf };
+  const rendering = holding((source) => sourceCanHoldTitle(source, w.label));
+  return rendering.length > 0 ? { files: rendering, leaf: w.label } : undefined;
 }
 
 /** W1-T10919: true when a test runner's report shows it LOADED NO TEST FILE — the top-level TAP plan `1..0` or a
