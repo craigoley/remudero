@@ -265,6 +265,8 @@ if [ -n "$INSTANCE_NAME" ]; then
       container_config_dir) container_config_dir="$value" ;;
       # W1-T4227: the fleet registry's project layer, read by `rmd serve`'s GET /v1/registry.
       project|github_repo|retired|primary) : ;;
+      # W1-T18239: where the instance's daemon files its escalations (src/lib/plan-destination.ts); no host step reads it.
+      escalation_repository) : ;;
       *) echo "install-host-units: FATAL -- unknown field '${key}' in instance '${INSTANCE_NAME}'." >&2; exit 2 ;;
     esac
   done <<EOF
@@ -758,6 +760,8 @@ render_progress_watchdog_ladder() {
 #                          verdict would otherwise lapse and revive the same input every ~20 min.
 #   none / unreadable   -- everything below runs exactly as before this task.
 WATCHDOG_RECYCLE_GAP_S=1800
+# The watchdog unit's TimeoutStartSec (render_watchdog_service), in seconds; a test holds the two equal.
+WATCHDOG_TICK_LIMIT_S=4500
 WATCHDOG_RECYCLE_AT="$STATE_DIR/state/watchdog-recycle-at"
 WATCHDOG_HOLD="$STATE_DIR/state/watchdog-hold-revive"
 PROGRESS_VERDICT=""
@@ -782,6 +786,7 @@ read_progress_verdict() {
   rmd="$code/bin/rmd"
   PROGRESS_VERDICT=""; PROGRESS_STATE=""; PROGRESS_ACTION=""
   [ -x "$rmd" ] || return 0
+  if declare -F build_host_entries >/dev/null; then build_host_entries; fi
   command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
   # W1-T14732: the verb's stderr is kept so an unreadable verdict can name why (exit code, last line).
   errfile="$(mktemp 2>/dev/null)" || errfile=/dev/null
@@ -823,6 +828,12 @@ restart_in_place_on_verdict() {
 }
 
 note_progress_verdict() {
+  # W1-T17791: every verdict the ladder acts on leaves its whole JSON, reason included, before the act. On 2026-12-22
+  # a live daemon was recycled and this log kept only the state and the action.
+  case "$PROGRESS_ACTION" in
+    capture-diagnostics|restart-in-place|recycle|hold-revive)
+      printf '%s watchdog-reason %s\n' "$(watchdog_stamp)" "$PROGRESS_VERDICT" >> "$REVIVAL_LOG" 2>/dev/null || true ;;
+  esac
   [ "$PROGRESS_ACTION" = "capture-diagnostics" ] || return 0
   local dir; dir="$(verdict_field dir)"
   printf '%s watchdog-verdict state=%s action=%s bundle=%s\n' "$(watchdog_stamp)" "$PROGRESS_STATE" \
@@ -831,21 +842,36 @@ note_progress_verdict() {
 
 # Returns 0 only when it RAN recycle-container.sh, so the caller ends the tick on one action.
 recycle_on_verdict() {
-  local age wait_s
+  local age
   [ "$PROGRESS_ACTION" = "recycle" ] || return 1
   # W1-T6597: the verdict rides along, so the recycle may prove a FROZEN daemon owns what blocks it.
   age="$(printf '%s\n' "$PROGRESS_VERDICT" | sed -n 's/.*"progressAgeMs":\([0-9]*\).*/\1/p' | head -n 1)"
-  # W1-T11320: use the lanes' derived wait unless the environment already supplies one.
-  wait_s="$(verdict_field drainWaitS)"
-  RMD_RECYCLE_WAIT_S="${RMD_RECYCLE_WAIT_S:-$wait_s}" \
-    watchdog_recycle "$1" "progress-watchdog" "${PROGRESS_STATE}" "${PROGRESS_STATE} progressAgeMs=${age:-unknown}"
+  watchdog_recycle "$1" "progress-watchdog" "${PROGRESS_STATE}" "${PROGRESS_STATE} progressAgeMs=${age:-unknown}"
+}
+
+# W1-T18505 -- THE NEXT TICK GOES ON FROM A HANDED-OVER PAUSE. Returns 0 only when it RAN the recycle.
+recycle_handover_open() {
+  local lib="$CHECKOUT/deploy/release-orphan-recycle-pause.sh"
+  [ -f "$STATE_DIR/state/PAUSE" ] && [ -f "$lib" ] || return 1
+  (. "$lib" && orp_handover_open "$(cat "$STATE_DIR/state/PAUSE" 2>/dev/null)") 2>/dev/null
+}
+recycle_continue_handover() {
+  recycle_handover_open || return 1
+  daemon_code_resolve 2>/dev/null || :
+  read_progress_verdict
+  # The gap keeps a daemon that has just booted; under a handed-over pause none has.
+  rm -f "$WATCHDOG_RECYCLE_AT" 2>/dev/null || true
+  watchdog_recycle "$1" "drain handover" "the last recycle ran out of time with work still ending, and its pause is still on"
 }
 
 # One recycle-container.sh run, shared by every rung that hands the daemon to its pause-and-drain
 # swap: $2 names the caller, $3 the reason it logs, $4 an RMD_RECYCLE_VERDICT (empty = none).
 # Returns 0 only when it RAN the script.
+# W1-T18505: EVERY rung passes the lanes' derived wait (W1-T11320) and the second this tick ends at. On 2026-12-23 the
+# deploy-code rung passed neither: the script took its 3000s fallback, and systemd ended the unit under it.
+# SECONDS counts from this launcher's start, as the unit's limit does; the 60s are for the end of the tick.
 watchdog_recycle() {
-  local container="$1" who="$2" why="$3" verdict="${4:-}" now last out rc script="$CHECKOUT/deploy/recycle-container.sh" result reason args=() envs=()
+  local container="$1" who="$2" why="$3" verdict="${4:-}" wait_s now last out rc script="$CHECKOUT/deploy/recycle-container.sh" result reason args=() envs=()
   now="$(date -u +%s)"
   last="$(cat "$WATCHDOG_RECYCLE_AT" 2>/dev/null || true)"
   case "$last" in ''|*[!0-9]*) last="" ;; esac
@@ -864,6 +890,9 @@ watchdog_recycle() {
   fi
   [ -n "$INSTANCE_REGISTRY" ] && envs=(RMD_INSTANCE_REGISTRY="$INSTANCE_REGISTRY")
   [ -z "$verdict" ] || envs+=(RMD_RECYCLE_VERDICT="$verdict")
+  wait_s="${RMD_RECYCLE_WAIT_S:-$(verdict_field drainWaitS)}"
+  [ -z "$wait_s" ] || envs+=(RMD_RECYCLE_WAIT_S="$wait_s")
+  envs+=(RMD_RECYCLE_HANDOVER=1 RMD_RECYCLE_ENDS_AT="$((now - SECONDS + WATCHDOG_TICK_LIMIT_S - 60))")
   echo "rmd-relaunch: ${who} -- ${why}; recycling $container via $script."
   if [ ! -f "$script" ]; then
     out="recycle-container.sh missing at $script"; rc=127
@@ -1004,6 +1033,44 @@ daemon_code_resolve() {
   [ -r "$lib" ] || return 0
   live="$(. "$lib" && scratch_live_checkout "$STATE_DIR" "$DAEMON_CODE_CONTAINER" 2>/dev/null)" || return 0
   [ -z "$live" ] || DAEMON_CODE="$live"
+  return 0
+}
+
+# W1-T17861 -- BUILD THE CLI ONCE PER COMMIT, NOT ONCE PER TICK. MEASURED 2026-12-22: in 6 of 7 checkouts no
+# bundle was current, so every watchdog verb compiled the whole CLI (about 10 s of CPU a call, 0.5 cores in all).
+# A daemon bundles its checkout only when it boots from it, and this tick moves the code between boots. So the tick
+# builds its own copy when the checkout's commit changed. bin/rmd still matches the source hash, so an old copy
+# never runs, and any failure here leaves the verb compiling as before. One builder at a time: a second tick skips,
+# and the kernel drops a killed builder's lock. A checkout from before the flag would build into the daemon's own
+# bundle, so it is never asked.
+# W1-T17925: one build serves every checkout of this host: it is left in the service user's own cache folder, which no container
+# mounts, and the other ticks wait for the build in progress and copy it. MEASURED 2026-12-22: seven checkouts each
+# built the same commit, about 22 s of CPU apiece.
+build_host_entries() {
+  local code head script shared rc=0 tmo=() one=()
+  daemon_code_resolve 2>/dev/null || :
+  code="${DAEMON_CODE:-$STATE_DIR/remudero}"
+  script="$code/scripts/build-child-entries.mjs"
+  grep -q -e '--host-entries' "$script" 2>/dev/null || return 0
+  command -v flock >/dev/null 2>&1 || return 0
+  head="$(git -C "$code" rev-parse HEAD 2>/dev/null)" && [ -n "$head" ] || return 0
+  if [ "$(cat "$code/dist/host-entries.head" 2>/dev/null)" = "$head" ] &&
+     { [ -f "$code/dist/host-entries/manifest.json" ] || [ -f "$code/dist/child-entries/manifest.json" ]; }; then return 0; fi
+  mkdir -p "$code/dist" 2>/dev/null || return 0
+  command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
+  shared="${HOST_ENTRIES_SHARED:-}"
+  if [ -n "$shared" ] && mkdir -p -m 700 "$shared" 2>/dev/null; then one=(flock -w 60 -E 76 "$shared/lock"); else shared=""; fi
+  flock -n -E 75 "$code/dist/host-entries.lock" ${one[@]+"${one[@]}"} ${tmo[@]+"${tmo[@]}"} \
+    node "$script" --root "$code" --host-entries ${shared:+--shared "$shared"} || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf '%s\n' "$head" > "$code/dist/host-entries.head" 2>/dev/null || true
+  elif [ "$rc" -eq 76 ]; then
+    echo "rmd-relaunch: host entries -- another checkout is still building; compiling this time."
+  elif [ "$rc" -eq 75 ]; then
+    echo "rmd-relaunch: host entries -- another tick is building them; compiling this time."
+  else
+    echo "rmd-relaunch: host entries -- build failed; compiling as before." >&2
+  fi
   return 0
 }
 DAEMON_CODE
@@ -1154,6 +1221,56 @@ watchdog_unchanged_tick() {
   return 0
 }
 WATCHDOG_TICK_SNAPSHOT
+}
+
+# W1-T18350: a parked daemon has no process to check, only the pulse its supervisor writes every five minutes. While that
+# pulse is fresh, the full check runs once an hour, also when main stands still. An old or unreadable input takes the full check
+# at once. The supervisor renews the marker each time it starts the daemon, so a pulse from before the marker is an awake
+# daemon's, and that one keeps the ordinary tick. The core instance keeps every full check: its tick also looks after serve.
+render_parked_tick() {
+  case "${INSTANCE_NAME:-core}" in core) printf '%s\n' 'watchdog_parked_tick() { return 1; }' 'watchdog_note_full_check() { :; }'; return 0 ;; esac
+  cat <<'PARKED_TICK'
+WATCHDOG_FULL_CHECK="$STATE_DIR/state/watchdog-full-check"
+WATCHDOG_FULL_CHECK_EVERY_S=3600
+WATCHDOG_PULSE_FRESH_S=600
+watchdog_container_identity() {
+  docker inspect "$1" --format '{{.Id}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}' 2>/dev/null
+}
+# Healthy full checks only, so a problem is asked about again on the next tick.
+watchdog_note_full_check() {
+  local identity
+  watchdog_healthy || return 0
+  identity="$(watchdog_container_identity "$1")" || return 0
+  printf '%s|%s\n' "$(date +%s)" "$identity" > "$WATCHDOG_FULL_CHECK.new" 2>/dev/null &&
+    mv -f "$WATCHDOG_FULL_CHECK.new" "$WATCHDOG_FULL_CHECK" 2>/dev/null || true
+}
+watchdog_epoch_of() {
+  date -u -d "$1" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%S' "${1%%.*}" +%s 2>/dev/null
+}
+watchdog_parked_tick() {
+  local now checked identity extra line ts pulse marker started
+  [ -f "$STATE_DIR/state/idle-starved.marker" ] || return 1
+  line="$(tail -c 65536 "$STATE_DIR/state/ledger.ndjson" 2>/dev/null | grep -F '"step":"daemon.idle_starved.pulse"' | tail -n 1)" || return 1
+  [ -n "$line" ] || return 1
+  ts="$(printf '%s' "$line" | sed -n 's/^.*"ts":"\([0-9T:.-]*Z\)".*$/\1/p')"
+  marker="$(cat "$STATE_DIR/state/idle-starved.marker" 2>/dev/null)" || marker=""
+  pulse="$(watchdog_epoch_of "${ts:-unreadable}")" || pulse=""
+  started="$(watchdog_epoch_of "${marker:-unreadable}")" || started=""
+  if [ -n "$pulse" ] && [ -n "$started" ] && [ "$pulse" -le "$started" ]; then return 1; fi
+  # Parked, or in doubt: from here on it is this short check or the full one, never the ordinary unchanged-main tick.
+  WATCHDOG_FULL_DUE=1
+  [ -n "$pulse" ] && [ -n "$started" ] || return 1
+  [ ! -e "$STATE_DIR/state/DEPLOY_REQUESTED" ] && [ ! -e "$STATE_DIR/state/DAEMON_CRASH_LOOP" ] || return 1
+  now="$(date +%s)"
+  IFS='|' read -r checked identity extra 2>/dev/null < "$WATCHDOG_FULL_CHECK" || return 1
+  case "$checked" in ''|*[!0-9]*|????????????*) return 1 ;; esac
+  [ -z "$extra" ] && [ "$now" -ge "$checked" ] && [ $((now - checked)) -lt "$WATCHDOG_FULL_CHECK_EVERY_S" ] || return 1
+  case "$identity" in *' running '*) : ;; *) return 1 ;; esac
+  [ "$identity" = "$(watchdog_container_identity "$1")" ] || return 1
+  [ "$now" -ge "$pulse" ] && [ $((now - pulse)) -le "$WATCHDOG_PULSE_FRESH_S" ] || return 1
+  echo "rmd-relaunch: $1 parked, pulse $((now - pulse))s old, last full check $((now - checked))s ago -- nothing to check."
+}
+PARKED_TICK
 }
 
 # W1-T9800: the step must end even when deploy-run wrote its decision and then hung. These
@@ -1326,6 +1443,7 @@ CASH_SECRET_DIR=${CASH_SECRET_DIR_SHELL}
 # Re-read that resolver if the default moves; this shell renderer cannot import TypeScript.
 # W1-T2953 — avoid backticks and dollar-paren here: this unquoted heredoc executes them.
 CHECKOUT=${STATE_DIR}/daemon-install
+HOST_ENTRIES_SHARED="\${HOME:+\$HOME/.cache/rmd-host-entries}"
 UNITS_HEAP_MB=${MAX_OLD_SPACE_MB}
 INSTANCE_NAME=${INSTANCE_NAME:-}
 INSTANCE_REGISTRY=${REGISTRY_FILE:-}
@@ -1608,6 +1726,8 @@ $(render_progress_watchdog_ladder)
 
 $(render_watchdog_tick_snapshot)
 
+$(render_parked_tick)
+
 $(render_watchdog_deploy_deadline)
 
 # THE STOP LEVER OUTRANKS THIS SCRIPT, INCLUDING AT BOOT AND FROM THE WATCHDOG.
@@ -1667,8 +1787,11 @@ $(render_serve_memory_tuning)
     \${ORP_TMO[@]+"\${ORP_TMO[@]}"} bash "\$CHECKOUT/deploy/release-orphan-recycle-pause.sh" \\
       --container '${CONTAINER_NAME}' --state-dir "\$STATE_DIR" || true
   fi
-  if [ "\$BOOT" -eq 0 ] && watchdog_unchanged_tick '${CONTAINER_NAME}'; then exit 0; fi
-  rm -f "\$WATCHDOG_SNAPSHOT" 2>/dev/null || true
+  if [ "\$BOOT" -eq 0 ] && recycle_continue_handover '${CONTAINER_NAME}'; then exit 0; fi
+  WATCHDOG_FULL_DUE=0
+  if [ "\$BOOT" -eq 0 ] && watchdog_parked_tick '${CONTAINER_NAME}'; then exit 0; fi
+  if [ "\$BOOT" -eq 0 ] && [ "\$WATCHDOG_FULL_DUE" -eq 0 ] && watchdog_unchanged_tick '${CONTAINER_NAME}'; then exit 0; fi
+  rm -f "\$WATCHDOG_SNAPSHOT" "\$STATE_DIR/state/watchdog-full-check" 2>/dev/null || true
   WATCHDOG_UNCHANGED_TICKS=0
   # CONVERGENCE IS LAST AND ONLY WHEN HEALTHY. A DOWN host needs reviving, not tidying, so nothing
   # here runs before the revive decision; boot is excluded because a host coming up is the worst
@@ -1704,6 +1827,7 @@ $(render_serve_memory_tuning)
     else
       echo "rmd-relaunch: ${CONTAINER_NAME} \${PROGRESS_STATE:-UNKNOWN} action=\${PROGRESS_ACTION:-none} -- \$(verdict_field reason)"
     fi
+    build_host_entries
     DEPLOY_SHADOW_ARGS=()
     if [ -n "\${registry_shadow_session:-}" ] && [ -r "\$DAEMON_CODE/src/run-task.ts" ] && \\
         grep -F -- 'selectedRegistryLifecycleExec(' "\$DAEMON_CODE/src/run-task.ts" >/dev/null; then
@@ -1716,6 +1840,7 @@ $(render_serve_memory_tuning)
       watchdog_deploy_run "\$DAEMON_CODE/bin/rmd" deploy-run --image-drift-only --state-root "\$STATE_DIR" \${DEPLOY_SHADOW_ARGS[@]+"\${DEPLOY_SHADOW_ARGS[@]}"})"; then
       printf '%s\\n' "\$watchdog_deploy_out"
       host_alert_clear deploy-run-problem
+      watchdog_note_full_check '${CONTAINER_NAME}'
       # Exit zero also means deferred: cache only the supervisor's confirmed up-to-date result.
       case "\$watchdog_deploy_out" in *'### rmd deploy-run — no-op: up-to-date ('*)
         WATCHDOG_INSTALL="\$(git -C "\$CHECKOUT" rev-parse HEAD 2>/dev/null || true)"

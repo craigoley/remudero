@@ -6,7 +6,7 @@
  */
 // Why: the "Option A" narrow-scope decision — docs/forensics/board.md#file-header
 
-import { recentEntryFromLine, recentRunId, RECENT_ACTIVITY_HISTORY_CAP, RECENT_ACTIVITY_VERBS, type RecentActivityEntry } from "./recent-projection.js";
+import { recentEntryCode, recentEntryFromLine, recentRunId, RECENT_ACTIVITY_HISTORY_CAP, RECENT_ACTIVITY_VERBS, type RecentActivityEntry } from "./recent-projection.js";
 export { RECENT_ACTIVITY_VERBS } from "./recent-projection.js";
 export type { RecentActivityEntry, RecentActivityVerb } from "./recent-projection.js";
 import type { ServerResponse } from "node:http";
@@ -908,6 +908,10 @@ interface RecentActivityState {
   retainedCandidates?: RecentActivityEntry[];
   /** This identity must not keep an old parsed plan alive between feed reads. */
   plan?: WeakRef<Plan>;
+  /** W1-T18574: the newest candidates of every task, in the order read, for a feed that is saved. Absent otherwise. */
+  log?: Array<{ entry: RecentActivityEntry; operator: boolean }>;
+  /** W1-T18574: `log` was loaded, and the entries are not yet made from it. */
+  replayLog?: boolean;
   /** Classified line cursor: never reclassify or refetch GitHub for an already-minted entry. */
   scannedLines: number;
   /** Minted entries, oldest first, capped to {@link RECENT_ACTIVITY_HISTORY_CAP}. */
@@ -931,6 +935,24 @@ export interface RecentActivityCache {
 export function createRecentActivityCache(): RecentActivityCache {
   return { state: { scannedLines: 0, entries: [], prByRun: new Map(), ledgerTail: createLedgerTailCache() } };
 }
+
+/** W1-T18574: how many candidates a saved feed replays: ten times what the feed holds, so that rows of unfiled tasks leave enough. */
+const RECENT_LOG_CAP = RECENT_ACTIVITY_HISTORY_CAP * 10;
+
+/** W1-T18574: a feed whose fold is saved. What an entry shows depends on the plan and on GitHub as well as on its row, so
+ *  the candidates are saved without either, and a loaded feed replays them under those of its first read, as a full read does. */
+export const savedRecentActivity = {
+  code: (): string => [feedRecentActivity, appendRecentCandidate, recentCandidateIdentity, decoratePrTitle, replayRecentLog, RECENT_LOG_CAP, recentEntryCode(), ...OPERATOR_ACTION_STEPS].join("\n"),
+  create(): RecentActivityCache {
+    const cache = createRecentActivityCache();
+    cache.state.log = [];
+    return cache;
+  },
+  save: ({ state }: RecentActivityCache): unknown => ({ prByRun: state.prByRun, log: state.log!.slice(-RECENT_LOG_CAP) }),
+  load({ state }: RecentActivityCache, saved: unknown): void {
+    Object.assign(state, saved as Pick<RecentActivityState, "prByRun" | "log">, { replayLog: true });
+  },
+};
 
 /** Decorate via prByRef, never gate entries (W1-T184). Missing titles stay silent;
  *  readFailed marks githubUnavailable so outages remain visible (W1-T181). */
@@ -1002,9 +1024,20 @@ function appendRecentCandidate(deps: BoardDeps, cache: RecentActivityCache, entr
   if (state.entries.length > RECENT_ACTIVITY_HISTORY_CAP) state.entries.shift();
 }
 
+/** W1-T18574: makes the entries of a loaded feed from its candidates, by the steps {@link feedRecentActivity} takes per row. */
+function replayRecentLog(deps: BoardDeps, cache: RecentActivityCache): void {
+  const state = cache.state;
+  state.replayLog = false;
+  const log = state.log!.map(({ entry, operator }) => ({ entry: { ...entry, title: deps.plan.byId.get(entry.taskId)?.title ?? entry.taskId }, operator }));
+  state.retainedCandidates = log.slice(-RECENT_ACTIVITY_HISTORY_CAP).map(({ entry }) => entry);
+  for (const { entry, operator } of log) if (operator || deps.plan.byId.has(entry.taskId)) appendRecentCandidate(deps, cache, entry);
+  state.plan = new WeakRef(deps.plan);
+}
+
 /** Replay bounded event projections after a plan replacement; never retain raw worker/tool payloads. */
 export function feedRecentActivity(deps: BoardDeps, cache: RecentActivityCache, newLines: ReadonlyArray<Record<string, unknown>>): void {
   const state = cache.state;
+  if (state.replayLog) replayRecentLog(deps, cache);
   const retained = state.retainedCandidates ??= [];
   if (state.plan !== undefined && state.plan.deref() !== deps.plan) {
     state.entries = state.entries.map(entry => ({ ...entry, title: deps.plan.byId.get(entry.taskId)?.title ?? entry.title }));
@@ -1033,6 +1066,7 @@ export function feedRecentActivity(deps: BoardDeps, cache: RecentActivityCache, 
     const entry = runId ? { ...projected, runId } : projected;
     retained.push(entry);
     if (retained.length > RECENT_ACTIVITY_HISTORY_CAP) retained.shift();
+    if (state.log && state.log.push({ entry, operator: isOperatorAction }) > 2 * RECENT_LOG_CAP) state.log = state.log.slice(-RECENT_LOG_CAP);
     if (!task && !isOperatorAction) continue;
     appendRecentCandidate(deps, cache, entry);
   }

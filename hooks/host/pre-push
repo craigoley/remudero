@@ -1,0 +1,80 @@
+#!/bin/sh
+# hooks/host/pre-push — W1-T18479. NO PUSH PUBLISHES A SECRET.
+#
+# git runs this for every push of a host git call (src/lib/worktree-git.ts HOST_HOOKS_DIR), so a new push site is scanned
+# without anyone remembering, and the pre-open gate asks it first (git-push.ts runPushGate), so a refusal is a repair
+# round. stdin is git's own list, one "<local ref> <local sha> <remote ref> <remote sha>" line for each ref.
+#
+# A pushed commit stays public after its ref is deleted, so a line that one commit adds and the next removes still
+# counts: the diff and the message of every commit origin does not have yet are matched against leak-grep's own list.
+# FAILS CLOSED: a match, a list that cannot be read whole or a git that fails refuses the push. The kind and the file are
+# named, the value never is. Two git calls, however many commits; none for a push that only deletes.
+set -u
+here="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)" || exit 1
+list="$here/../../.github/scripts/leak-grep.sh"
+export LC_ALL=C GIT_NO_REPLACE_OBJECTS=1
+
+refuse() {
+  echo "pre-push: secret-scan REFUSED this push, nothing was pushed: $1" >&2
+  exit 1
+}
+
+commits=""
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  case "$local_sha" in
+    '') continue ;;
+    *[!0-9a-f]*) refuse "the pushed commit could not be read" ;;
+    *[!0]*) commits="$commits $local_sha" ;;
+    *) continue ;;
+  esac
+  case "$remote_sha" in
+    *[!0-9a-f]* | '') refuse "the replaced commit could not be read" ;;
+    *[!0]*) if git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then commits="$commits ^$remote_sha"; fi ;;
+  esac
+done
+[ -n "$commits" ] || exit 0
+
+# One "<pattern><TAB><kind>" row for each entry of leak-grep's PATTERNS; any other row in the list is an error.
+tab="$(printf '\t')"
+rows="$(awk -v quote="'" '
+  /^PATTERNS=\($/ { inside = 1; next }
+  inside && /^\)/ { closed = 1; exit }
+  !inside || /^[ \t]*(#|$)/ { next }
+  {
+    row = $0
+    sub(/^[ \t]*/, "", row)
+    if (substr(row, 1, 1) != quote) { bad = 1; exit }
+    row = substr(row, 2)
+    end = index(row, quote)
+    rest = substr(row, end + 1)
+    if (end < 2 || rest !~ /^[ \t]*(#.*)?$/) { bad = 1; exit }
+    sub(/^[ \t]*#?[ \t]*/, "", rest)
+    print substr(row, 1, end - 1) "\t" (rest == "" ? "a secret" : rest)
+    found = 1
+  }
+  END { exit (bad || !closed || !found) ? 1 : 0 }
+' "$list" 2>/dev/null)" || refuse "leak-grep's pattern list could not be read"
+any="$(printf '%s\n' "$rows" | cut -f1 | sed 's/.*/(&)/' | paste -sd '|' -)"
+[ -n "$any" ] || refuse "leak-grep's pattern list could not be read"
+
+# The commits `git log` finds with one search among the new ones. $commits is split on purpose: hex ids only.
+new_commits() {
+  # shellcheck disable=SC2086
+  git log --no-ext-diff --no-textconv --no-show-signature --extended-regexp "$@" $commits --not --remotes=origin --
+}
+diffs="$(new_commits --format=%H --text --diff-merges=separate "-G$any" 2>/dev/null)" || refuse "the new commits could not be read"
+messages="$(new_commits --format=%H "--grep=$any" 2>/dev/null)" || refuse "the new commits could not be read"
+[ -n "$diffs$messages" ] || exit 0
+
+{
+  echo "pre-push: secret-scan REFUSED this push, nothing was pushed. In commits that are not on origin yet:"
+  printf '%s\n' "$rows" | while IFS="$tab" read -r pattern kind; do
+    new_commits --format= --name-only --text --diff-merges=separate "-G$pattern" 2>/dev/null | sort -u | sed '/^$/d' | head -5 |
+      while read -r file; do echo "  $kind in $file"; done
+    [ -z "$(new_commits --format=%H "--grep=$pattern" 2>/dev/null)" ] || echo "  $kind in a commit message"
+  done
+  echo "Removing it in a new commit is not enough, because the old commit would still be published. Rewrite the commits that"
+  echo "are not on origin yet, for example with git reset --soft to the last pushed commit, and commit again without it."
+  echo "Never print or repeat the value. If it is a real key, say so, so that it can be replaced."
+} >&2
+exit 1

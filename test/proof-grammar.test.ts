@@ -143,12 +143,12 @@ test("tracked-file proofs do not inherit the regular-expression target rules", (
   assert.match(proofScopeViolations(task)[0]?.message ?? "", /bin\/old-script/);
 });
 
-test("the triage prompt no longer points at the W1-T278 exemplar for proofs", () => {
-  // The exemplar is legitimate for STRUCTURE and stays. What broke was the AXIS: "matching
+test("the triage prompt points at an existing shard for structure, never for proofs", () => {
+  // An existing shard is a legitimate model for STRUCTURE. What broke was the AXIS: "matching
   // <file>" was read as covering shape only, so proofs were written in natural prose. The prompt
-  // must therefore name the exemplar AND still state the grammar, not lean on the exemplar alone.
+  // must therefore name the model AND still state the grammar, not lean on the model alone.
   const prompt = triagePrompt(ENTRY, "run-1", "W1-T999");
-  assert.ok(prompt.includes("W1-T278"), "the structural exemplar should still be named");
+  assert.ok(prompt.includes("Any shard already in plan/tasks.d/"), "the structural model should still be named");
   assert.ok(
     /unit test:/.test(prompt) && /grep:/.test(prompt),
     "the prompt must state the dialect outright, not delegate it to the exemplar",

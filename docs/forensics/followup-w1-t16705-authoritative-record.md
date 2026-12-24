@@ -53,3 +53,15 @@ repository does show is the work itself:
 Limits: the local refs are snapshots, not a claim that remote main is current. A public-plan miss is expected
 for a task whose record lives in the ops catalog, and an unavailable lookup is not proof of absence. This
 report does not reproduce private task contents.
+
+## Resolved record
+
+Outcome: not resolved. The lookups were re-run on 2026-12-24 and both failed before reading any catalog data,
+so no catalog revision or record blob is pinned and none is inferred.
+
+- `rmd plan-destination task --pr-body W1-T16705` exited with `Error: listen EPERM: operation not permitted
+  /tmp/claude-1000/tsx-1000/21.pipe` (`syscall: 'listen'`, raised by the `tsx` launcher's IPC server).
+- `rmd case-file W1-T16705` exited with the same error on `/tmp/claude-1000/tsx-1000/4.pipe`.
+
+Pinned catalog revision: none. Record blob: none. A worker whose sandbox allows `tsx` to listen on its IPC
+pipe must re-run both commands and pin the result here.

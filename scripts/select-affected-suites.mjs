@@ -23,7 +23,7 @@ import {
   shadowRecord,
 } from "../src/lib/affected-suites.ts";
 import { callerReachableSuites } from "../src/lib/ci-parity.ts";
-import { readImpactArmInput } from "../src/lib/test-impact-map.ts";
+import { readExecutedSuites, readImpactArmInput } from "../src/lib/test-impact-map.ts";
 import { defaultPreflightSpawn } from "../src/lib/commit-message.ts";
 import { qualifiedSymbolShadow, qualifiedShadowFailures } from "../src/lib/qualified-symbol-shadow.ts";
 
@@ -74,6 +74,8 @@ export function main(argv, { root = REPO_ROOT, summaryPath = process.env.GITHUB_
     if (values["impact-map"]) {
       const diffText = values.diff ? readFileSync(values.diff, "utf8") : "";
       extra.impact = readImpactArmInput(root, values["impact-map"], values.base ?? "HEAD^1", diffText);
+      // W1-T18629: a short run also runs these (scripts/select-executed-suites.mjs), so the record counts them as picked.
+      extra.executed = readExecutedSuites(root, values["impact-map"], changed).suites;
     }
     const input = readAffectedSuitesInput(root, changed, extra);
     if (values["qualified-symbol-shadow"]) qualified = qualifiedSymbolShadow(changed, input, extra.symbolSuites ?? []);

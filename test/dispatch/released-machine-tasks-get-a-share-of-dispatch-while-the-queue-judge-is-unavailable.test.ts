@@ -3,8 +3,8 @@
  *
  * The queue judge was meant to move measured machine work up the queue. It has had no completed pass since
  * 2026-11-12, and garden-origin tasks were not built (ci-friction 0 of 33, scout 0 of 16 in 14 days). While the
- * judge is stale and machine starts are below the share, the eligible machine task that has waited longest sorts
- * first. The share only reorders eligible tasks.
+ * judge is stale and machine starts are below the share, an eligible machine task sorts first. W1-T13992 made that the
+ * first machine task in dispatch order, not the one that has waited longest. The share only reorders eligible tasks.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -103,9 +103,9 @@ test("W1-T12551 criterion 1: availability is the time since the last completed p
   assert.equal(queueJudgeAvailability([], NOW).staleMs, undefined, "no rows is unknown, never stale");
 });
 
-// ── 2. the share moves the longest-waiting machine task ────────────────────────────────────────────────────────
+// ── 2. the share moves the first machine task in dispatch order (W1-T13992) ────────────────────────────────────
 
-test("W1-T12551 criterion 2: a stale judge and machine starts below the share put the longest-waiting machine task first", () => {
+test("W1-T12551 criterion 2: a stale judge and machine starts below the share put the first machine task in dispatch order first", () => {
   const plan = planOf(
     shard("W1-T1"), shard("W1-T2"),
     shard("W1-T40", { machine: true, priority: 3 }), shard("W1-T50", { machine: true, priority: 3 }),
@@ -113,15 +113,16 @@ test("W1-T12551 criterion 2: a stale judge and machine starts below the share pu
   const moved: Array<[string, MachineShareMove]> = [];
   const machineShare = stale({ onMoved: (task, move) => moved.push([task.id, move]) });
   assert.equal(nextRunnable(plan, notMerged)?.id, "W1-T1", "without the share an operator task leads");
-  assert.equal(nextRunnable(plan, notMerged, { machineShare })?.id, "W1-T40", "with no ages, the oldest id has waited longest");
+  assert.equal(nextRunnable(plan, notMerged, { machineShare })?.id, "W1-T40", "the id breaks a tie in dispatch order");
   assert.equal(moved[0]?.[0], "W1-T40");
   assert.deepEqual(moved[0]?.[1], {
     share: MACHINE_DISPATCH_SHARE, machine_starts: 0, starts: 4, queue_judge_fresh: false, queue_judge_stale_ms: QUEUE_JUDGE_STALE_MS + HOUR,
   });
 
   const context = ages([["W1-T1", HOUR], ["W1-T2", HOUR], ["W1-T40", 2 * HOUR], ["W1-T50", 30 * HOUR]]);
-  assert.deepEqual(ids(runnableCandidates(plan, notMerged, 4, { machineShare, dispatchValueContext: context })).slice(0, 1), ["W1-T50"],
-    "the measured filing age names the task that has waited longest");
+  assert.deepEqual(ids(runnableCandidates(plan, notMerged, 4, { machineShare, dispatchValueContext: context })).slice(0, 1), ["W1-T40"],
+    "a longer wait alone does not move a task ahead of the dispatch order");
+  assert.equal(moved.at(-1)?.[1].oldest_task_id, "W1-T50", "the row names the task oldest-first would have moved");
 
   const oneMachineOfFive = [...operatorStarts(4), { taskId: "W1-T40", authorClass: "machine" }];
   assert.equal(nextRunnable(plan, notMerged, { machineShare: stale({ starts: oneMachineOfFive }) })?.id, "W1-T40", "1 of 5 is below the share");
@@ -129,7 +130,7 @@ test("W1-T12551 criterion 2: a stale judge and machine starts below the share pu
 });
 
 for (const count of [199, 200]) {
-  test(`W1-T12551 criterion 2: ${count} operator starts and zero machine starts still promote the longest wait`, () => {
+  test(`W1-T12551 criterion 2: ${count} operator starts and zero machine starts still promote a machine task`, () => {
     const plan = planOf(shard("W1-T1"), shard("W1-T40", { machine: true, priority: 3 }), shard("W1-T50", { machine: true, priority: 3 }));
     const rows = Array.from({ length: count }, (_, i) => ({
       ts: iso(NOW - 10 * HOUR + i * 60_000), step: "run.start", task_id: "W1-T1", run_id: `operator-${i}`,
@@ -139,9 +140,9 @@ for (const count of [199, 200]) {
     const context = ages([["W1-T40", 2 * HOUR], ["W1-T50", 30 * HOUR]]);
     assert.deepEqual(ids(runnableCandidates(plan, notMerged, 3, {
       machineShare: stale({ starts }), dispatchValueContext: context,
-    })), ["W1-T50", "W1-T1", "W1-T40"]);
+    })), ["W1-T40", "W1-T1", "W1-T50"]);
     assert.equal(nextRunnable(plan, notMerged, { machineShare: stale({ starts }) })?.id, "W1-T40",
-      "without measured ages, the oldest machine id leads");
+      "without measured ages, the same machine task leads");
   });
 }
 

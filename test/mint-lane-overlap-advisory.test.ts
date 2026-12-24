@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { readFileSync } from "node:fs";
+import { test, type TestContext } from "node:test";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { declaredFilesForFiledIds, printLaneOverlapAdvisory } from "#src/run-task.js";
-import type { Plan } from "#src/lib/plan.js";
+import { declaredFilesForFiledIds, overlapWarningLinesFor, printLaneOverlapAdvisory } from "#src/run-task.js";
+import { loadPlan, type Plan } from "#src/lib/plan.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 // ── W1-T985: THREE MINTING LANES NEVER TYPE THE ADVISORY ────────────────────────────────────
 //
@@ -205,4 +206,37 @@ test("W1-T985: all three minting lanes reach the advisory, not just the CLI verb
   const src = readFileSync(join(import.meta.dirname, "..", "src", "run-task.ts"), "utf8");
   const callSites = [...src.matchAll(/printLaneOverlapAdvisory\(/g)].length;
   assert.ok(callSites >= 4, `expected the definition plus three lane call sites, found ${callSites}`);
+});
+
+// ── W1-T18554: the lanes parsed the whole plan to learn the files of the task they had just written ──
+
+const record = (id: string, files: string[], extra = ""): string => [`- id: ${id}`, `  title: "Task ${id}"`, "  repo: remudero", "  depends_on: []",
+  "  type: implement", "  verify: auto", "  risk: low", "  status: queued", "  attempts: 0", "  files:", ...files.map((file) => `    - ${file}`),
+  "  acceptance:", `    - claim: "It works"`, `      proof: "unit test: ${id} criterion 1"`, extra].filter(Boolean).join("\n") + "\n";
+/** A record whose id line is plain and whose body the plan parser refuses: a read that parses it throws. */
+const unparsable = (id: string): string => `- id: ${id}\n  title: "never closed\n`;
+
+function planDir(t: TestContext, shards: Record<string, string>, root = ownedFixtureDir(t, "plan").dir): string {
+  mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
+  writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
+  for (const [id, text] of Object.entries(shards)) writeFileSync(join(root, "plan", "tasks.d", `${id}.yaml`), text);
+  return join(root, "plan", "tasks.yaml");
+}
+const filler = (count: number): Record<string, string> => Object.fromEntries(Array.from({ length: count }, (_, i) =>
+  [`W1-T${100 + i}`, record(`W1-T${100 + i}`, [`src/filler-${i}.ts`])]));
+
+test("W1-T18554 criterion 2: the files of a written task and its overlap warning come from the records that name them", (t) => {
+  const planPath = planDir(t, { ...filler(60), "W1-T300": record("W1-T300", ["src/rare.ts", "test/rare.test.ts"]), "W1-T301": unparsable("W1-T301") });
+  assert.deepEqual(declaredFilesForFiledIds(planPath, ["W1-T300"]), ["src/rare.ts", "test/rare.test.ts"]);
+  const lines = overlapWarningLinesFor(["src/rare.ts"], "o", "r", planPath, { scopes: () => [{ id: "#7", files: ["src/rare.ts"] }] });
+  assert.match(lines.join("\n"), /#7[^]*src\/rare\.ts/);
+});
+
+test("W1-T18554 criterion 4: a warning is the same as one from the whole parsed plan", (t) => {
+  const planPath = planDir(t, { ...filler(60), "W1-T300": record("W1-T300", ["src/rare.ts"]), "W1-T302": record("W1-T302", ["src/shared/*.ts"]) });
+  for (const candidate of [["src/rare.ts"], ["src/shared/one.ts"], ["src/filler-3.ts", "src/none.ts"], ["src/none.ts"]]) {
+    const scopes = () => [{ id: "#7", files: ["src/rare.ts", "src/shared/*.ts"] }, { id: "#8", files: ["src/filler-3.ts"] }];
+    assert.deepEqual(overlapWarningLinesFor(candidate, "o", "r", planPath, { scopes }),
+      overlapWarningLinesFor(candidate, "o", "r", planPath, { scopes, plan: (path) => loadPlan(path) }), candidate.join());
+  }
 });

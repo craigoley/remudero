@@ -232,7 +232,7 @@ test("a checkpoint outside the declared scope keeps its undeclared work and name
 });
 
 test("a checkpoint push failure records failure and retains its work", async (t) => {
-  await boundaryRun(t, "checkpoint", false, false, "push");
+  await boundaryRun(t, "checkpoint", true, false, "push");
 });
 
 test("checkpoint recovery refuses a remote head that changed after the handoff", async (t) => {
@@ -252,19 +252,20 @@ test("a restored checkpoint merges current main rather than replaying its commit
 });
 
 test("a restart checkpoint push is not refused by the PR push gate", async (t) => {
-  await boundaryRun(t, "worker", false, false, undefined, false, { refusingGate: true });
+  await boundaryRun(t, "worker", true, false, undefined, false, { refusingGate: true });
 });
 
 test("a pending restart yields before the decision worker resumes", async (t) => {
   await boundaryRun(t, "decision");
 });
 
-test("a pending restart yields directly after a terminal worker turn", async (t) => {
-  await boundaryRun(t, "worker");
+// W1-T18536: a finished build goes on for a freshness restart; a container recycle still stops it at both places.
+test("a pending recycle yields directly after a terminal worker turn", async (t) => {
+  await boundaryRun(t, "worker", true);
 });
 
-test("a restart decided while a passing preopen gate runs yields before opening a pr", async (t) => {
-  await boundaryRun(t, "passed_gate");
+test("a recycle asked for while a passing preopen gate runs yields before opening a pr", async (t) => {
+  await boundaryRun(t, "passed_gate", true);
 });
 
 function history(durationMs: number): string[] {

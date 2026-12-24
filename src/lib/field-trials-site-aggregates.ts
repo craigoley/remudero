@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { PreflightFastDeps } from "./ci-parity.js";
 import { clockFromIsoFn, fixedClock, type Clock } from "./clock.js";
 import { appCloneToken, appWriteProof, SITE_IMPORT_BASE, SITE_IMPORT_OWNER, SITE_IMPORT_REPO, siteTokenFetch,
   type SiteCloneToken } from "./field-trials-site-import.js";
+import { openLedgerUnion } from "./ledger-union.js";
 import type { GhApiFetcher } from "./open-prs-rest.js";
 import { createPlanPrRest, probeExistingPlanPr, ratifyPrCreateRestArgs, ratifyPrProbeRestArgs } from "./plan-pr-emitter.js";
 import { execFileRouted } from "./spawn-helper.js";
@@ -23,8 +24,19 @@ const DAY = 86_400_000;
 const FLEET_SCRIPT = "scripts/generate-fleet-activity.mjs";
 const RECON_SCRIPT = "scripts/recon-task-merges.mjs";
 const MERGES_SCRIPT = "scripts/list-merged-task-prs.mjs";
+const CALLS_SCRIPT = "scripts/derive-model-call-reliability.mjs";
+const ROLES_RECON_SCRIPT = "scripts/recon-model-roles.mjs";
+const ROLES_SCRIPT = "scripts/derive-model-role-reliability.mjs";
+const ROLES_DAYS = 30;
+const DRAFT_LANE = "inbox-draft";
+const DRAFT_ROLE = "long-context-drafting";
 const CALLS_JQ = ".lastGood.cohorts | group_by(.dimensions.model) | map({modelId:.[0].dimensions.model, assignments:(map(.assignments)|add), workerCallsOk:(map(.workerCallSuccess)|add), workerCallsFailed:(map(.workerCallFailure)|add), apiCostUsd:(map(.apiCostUsd)|add), subscriptionNotionalUsd:(map(.subscriptionNotionalUsd)|add), servedModelObserved:(map(.servedModelObserved)|add)})";
-const CALLS_DERIVATION = `jq '${CALLS_JQ}' state/benchmark-cohort-index.json; rows with fewer than 100 calls withheld; USD rounded to cents`;
+const CALLS_DERIVATION_BEFORE = `jq '${CALLS_JQ}' state/benchmark-cohort-index.json; rows with fewer than 100 calls withheld; USD rounded to cents`;
+const CALLS_DERIVATION = `${CALLS_DERIVATION_BEFORE}; a row the site's reader refuses withheld`;
+// What the site's own script records (PORTAL-T100). A file with any other text is refused, so the two repositories cannot drift silently.
+const CALLS_SCRIPT_DERIVATION = "scripts/derive-model-call-reliability.mjs over state/benchmark-cohort-index.json: the last good snapshot's cohorts "
+  + "summed by model; rows with fewer than 100 calls withheld; a failed count of 1 to 9 published as null, with the assignment and served "
+  + "counts beside it; a row the site's reader refuses withheld; USD rounded to cents.";
 const MERGE_DERIVATION = "Tasks whose first implement run started in the cohort window, across the core, Console and site fleets "
   + "(scripts/recon-task-merges.mjs over the host ledgers). A task's first build is its first implement run that reached a worker "
   + "assignment (a run blocked at dispatch before any worker is skipped), and its model is the model selected for that assignment. "
@@ -32,11 +44,17 @@ const MERGE_DERIVATION = "Tasks whose first implement run started in the cohort 
   + "scripts/list-merged-task-prs.mjs) merged into main on or after that run began and no later than asOf; hours to merge run from "
   + "that start to the first such merge. Stepped up means the fleet moved the task to a stronger model at least once. Models with "
   + "fewer than 20 tasks and risk or fleet cells with fewer than 10 tasks are withheld; hours to merge need 10 merged tasks.";
+// What the site's scripts/derive-model-role-reliability.mjs records. As above, any other text is refused.
+const ROLES_DERIVATION = "scripts/recon-model-roles.mjs 30 over the core, Console and site host ledgers: each worker.assignment's selected model, "
+  + "its role from its run's run.start type or else its lane, and its outcome from the last worker.attempt or verdict row naming it; "
+  + "then scripts/derive-model-role-reliability.mjs: lanes mapped to public categories as core LANE_CATEGORIES does, unmapped lanes "
+  + "dropped, rows with fewer than 100 calls withheld, a failed count of 1 to 9 published as null.";
 
 const FLEET = { name: "fleet-activity", parser: "parseFleetActivity" } as const;
 const CALLS = { name: "model-call-reliability", parser: "parseModelCallReliability" } as const;
 const MERGE = { name: "model-task-merge-rate", parser: "parseModelTaskMergeRate" } as const;
-type Artifact = typeof FLEET | typeof CALLS | typeof MERGE;
+const ROLES = { name: "model-role-reliability", parser: "parseModelRoleReliability" } as const;
+type Artifact = typeof FLEET | typeof CALLS | typeof MERGE | typeof ROLES;
 const artifactPath = ({ name }: Artifact) => `data/${name}.json`;
 const byFleet = { core: `${OWNER}/remudero`, console: `${OWNER}/remudero-console`, site: SITE } as const;
 
@@ -54,7 +72,7 @@ export interface SiteAggregateInput extends WeeklyRefresh {
 
 export type SiteAggregateOutcome =
   | { state: "unchanged"; week: string; reason: "already-staged" | "no-changes" }
-  | { state: "staged"; week: string; pr: "opened" | "updated"; prUrl: string; files: string[] }
+  | { state: "staged"; week: string; pr: "opened" | "updated"; prUrl: string; files: string[]; notRefreshed?: string[]; withheldRows?: string[] }
   | { state: "refused" | "write-failed"; week: string; reason: string };
 
 export function planSiteAggregateRefresh(input: WeeklyRefresh): { week: string; closedWeek: string } | null {
@@ -116,6 +134,44 @@ const siteModule = `
   process.stdout.write(JSON.stringify(result));
 `;
 
+// A row alone in the artifact is refused for its own cells only, so one model's small count never withholds the others.
+const siteRowModule = siteModule.replace(/const result = [\s\S]*$/, `
+  const value = JSON.parse(readFileSync(inputs[0], "utf8"));
+  process.stdout.write(JSON.stringify(value.rows.map(row => lib[method]({ ...value, rows: [row] }) !== null)));
+`);
+
+/** The site reader's rule a refused row breaks, so the refresh record names a data fault apart from a small count. */
+function refusedCallsRule(row: { assignments: number; callsOk: number; callsFailed: number; servedObserved: number }): string {
+  if (row.callsOk + row.callsFailed > row.assignments) return `${row.callsOk + row.callsFailed} calls exceed ${row.assignments} assignments`;
+  if (row.servedObserved > row.assignments) return `${row.servedObserved} served calls exceed ${row.assignments} assignments`;
+  if ([row.callsOk, row.callsFailed].some(value => value > 0 && value < 10)) return "a count from 1 to 9";
+  return "refused by the site reader";
+}
+
+/** The drafting calls one ledger holds from `sinceMs` to `untilMs`, and how many of them failed within a second of their assignment. */
+async function draftingCalls(stateDir: string, sinceMs: number, untilMs: number): Promise<{ calls: number; failedAtOnce: number }> {
+  const read = async () => {
+    const assigned = new Map<string, number>(), failed = new Map<string, number>(), unread: string[] = [];
+    const skipped = (path: string) => { unread.push(basename(path)); };
+    for await (const row of openLedgerUnion(stateDir, { step: ["worker.assignment", "worker.attempt"], sinceTs: fixedClock(sinceMs).iso(),
+      onUnreadArchive: skipped, onUnreadLive: skipped, onUnreadDirectory: skipped })) {
+      const ts = Date.parse(String(row.ts));
+      if (row.lane !== DRAFT_LANE || !(ts >= sinceMs && ts <= untilMs)) continue;
+      if (row.step === "worker.assignment") {
+        const { id } = (row.worker_assignment ?? {}) as { id?: unknown };
+        if (typeof id === "string") assigned.set(id, ts);
+      } else if (row.success === false && typeof row.selection_assignment_id === "string") failed.set(row.selection_assignment_id, ts);
+    }
+    return { assigned, failed, unread };
+  };
+  // A rotation can move a file while it is read, so an incomplete read is made once more from a fresh listing.
+  const first = await read();
+  const { assigned, failed, unread } = first.unread.length === 0 ? first : await read();
+  if (unread.length > 0) throw new Error(`drafting calls: ledger read incomplete: ${unread.join(", ")}`);
+  const failedAtOnce = [...assigned].filter(([id, ts]) => (failed.get(id) ?? Number.POSITIVE_INFINITY) - ts <= 1000).length;
+  return { calls: assigned.size, failedAtOnce };
+}
+
 interface SiteBase { baseSha: string; baseTree: string }
 type SiteCheckout = (dir: string, token: string, url: string) => SiteBase | Promise<SiteBase>;
 /** Clone site main into fresh scratch (no tree exists yet to pin, so the leaf's env is applied by hand, as
@@ -158,6 +214,9 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
   const module = (artifact: Artifact, method: string, paths: string[], label: string) =>
     node(["--experimental-strip-types", "--input-type=module", "-e", siteModule, artifact.name, method, ...paths], label);
   const check = (artifact: Artifact, path: string) => module(artifact, artifact.parser, [path], `${artifact.name} parser`);
+  const publishableRows = async (artifact: Artifact, value: { rows: unknown[] }): Promise<boolean[]> =>
+    JSON.parse(await node(["--experimental-strip-types", "--input-type=module", "-e", siteRowModule, artifact.name, artifact.parser,
+      save(`${artifact.name}-rows.json`, JSON.stringify(value))], `${artifact.name} rows`)) as boolean[];
   const save = (file: string, bytes: string | Buffer): string => {
     const path = join(scratch, file);
     writeFileSync(path, bytes, { mode: 0o600 });
@@ -168,13 +227,13 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
     if (!grant.ok) throw new Error(`${repo} read token: ${grant.reason}`);
     return grant.token;
   };
-  async function published<T>(artifact: Artifact, derivation: string): Promise<T> {
+  async function published<T>(artifact: Artifact, ...derivations: string[]): Promise<T> {
     const path = join(dir, artifactPath(artifact));
     const value = readJson(path) as PublishedArtifact | null;
     if (value?.consent?.by !== "owner" || typeof value.consent.at !== "string" || value.consent.at === "") {
       throw new Error(`${artifact.name}: missing consent stamp`);
     }
-    if (value.derivation !== derivation) throw new Error(`${artifact.name}: unsupported recorded derivation`);
+    if (!derivations.includes(value.derivation)) throw new Error(`${artifact.name}: unsupported recorded derivation`);
     await check(artifact, path);
     return value as T;
   }
@@ -194,86 +253,163 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
   }
 
   return async (closedWeek: string) => {
-    const calls = await published<PublishedArtifact>(CALLS, CALLS_DERIVATION);
-    const merge = await published<PublishedMerge>(MERGE, MERGE_DERIVATION);
-    const { dependencies } = readJson(join(dir, "package.json")) as { dependencies?: { commonmark?: string } };
-    const commonmark = dependencies?.commonmark;
-    if (!commonmark || !/^\d+\.\d+\.\d+$/.test(commonmark)) throw new Error("site fleet-activity commonmark version is not pinned");
-    await command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-save", "--package-lock=false",
-      "--prefix", scratch, "--cache", join(scratch, "npm-cache"), `commonmark@${commonmark}`], "site fleet-activity dependency");
-    const fleetPath = join(dir, artifactPath(FLEET));
-    const fleet = JSON.parse(await check(FLEET, fleetPath)) as PublishedFleet;
     const changes: Candidate[] = [];
-    if (fleet.weeks.at(-1)!.weekStart < closedWeek) {
-      const path = join(scratch, "fleet.json");
-      await node(["--experimental-strip-types", FLEET_SCRIPT, "--now", input.nowIso, "--weeks", String(fleet.weeks.length), "--out", path],
-        FLEET.name, await readToken(byFleet.core));
-      const raw = readFileSync(path);
-      const next = JSON.parse(raw.toString("utf8")) as PublishedFleet;
-      if (next.weeks.at(-1)?.weekStart !== closedWeek) throw new Error("fleet-activity: generator omitted the latest closed week");
-      const changed = await candidate(FLEET, fleet, next, next.generatedAt, digest(raw), FLEET_SCRIPT, "weekStart", closedWeek);
-      if (changed) changes.push(changed);
-    }
+    const refusals: string[] = [];
+    const withheldRows: string[] = [];
+    // Each file is refreshed on its own: one file the site refuses never holds back the others.
+    const refresh = async (artifact: Artifact, derive: () => Promise<Candidate | undefined>) => {
+      try {
+        const changed = await derive();
+        if (changed) changes.push(changed);
+      } catch (error) {
+        const reason = message(error);
+        refusals.push(reason.startsWith(artifact.name) ? reason : `${artifact.name}: ${reason}`);
+      }
+    };
+    await refresh(FLEET, async () => {
+      const { dependencies } = readJson(join(dir, "package.json")) as { dependencies?: { commonmark?: string } };
+      const commonmark = dependencies?.commonmark;
+      if (!commonmark || !/^\d+\.\d+\.\d+$/.test(commonmark)) throw new Error("site fleet-activity commonmark version is not pinned");
+      await command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-save", "--package-lock=false",
+        "--prefix", scratch, "--cache", join(scratch, "npm-cache"), `commonmark@${commonmark}`], "site fleet-activity dependency");
+      const fleetPath = join(dir, artifactPath(FLEET));
+      const fleet = JSON.parse(await check(FLEET, fleetPath)) as PublishedFleet;
+      if (fleet.weeks.at(-1)!.weekStart < closedWeek) {
+        const path = join(scratch, "fleet.json");
+        await node(["--experimental-strip-types", FLEET_SCRIPT, "--now", input.nowIso, "--weeks", String(fleet.weeks.length), "--out", path],
+          FLEET.name, await readToken(byFleet.core));
+        const raw = readFileSync(path);
+        const next = JSON.parse(raw.toString("utf8")) as PublishedFleet;
+        if (next.weeks.at(-1)?.weekStart !== closedWeek) throw new Error("fleet-activity: generator omitted the latest closed week");
+        return candidate(FLEET, fleet, next, next.generatedAt, digest(raw), FLEET_SCRIPT, "weekStart", closedWeek);
+      }
+      return undefined;
+    });
 
-    const rawIndex = readFileSync(join(input.ledgers.core, "benchmark-cohort-index.json"));
-    const { lastGood } = JSON.parse(rawIndex.toString("utf8")) as
-      { lastGood?: { asOf: string; cohorts: { dimensions: { day: string | null } }[] } };
-    if (typeof lastGood?.asOf !== "string") throw new Error("model-call-reliability: cohort index has no lastGood snapshot");
-    if (lastGood.asOf > calls.asOf) {
-      const indexPath = save("cohort-index.json", rawIndex);
-      const summed = JSON.parse(await command("jq", ["-c", CALLS_JQ, indexPath], CALLS.name)) as {
-        modelId: string; assignments: number; workerCallsOk: number; workerCallsFailed: number;
-        servedModelObserved: number; apiCostUsd: number; subscriptionNotionalUsd: number;
-      }[];
-      const cents = (amount: number) => Math.round(amount * 100) / 100;
-      const rows = summed.filter(row => row.workerCallsOk + row.workerCallsFailed >= 100 && !withheld(String(row.modelId))).map(row => ({
-        modelId: row.modelId, assignments: row.assignments, callsOk: row.workerCallsOk, callsFailed: row.workerCallsFailed,
-        apiCostUsd: cents(row.apiCostUsd), subscriptionNotionalUsd: cents(row.subscriptionNotionalUsd), servedObserved: row.servedModelObserved,
-      })).sort((a, b) => b.callsOk + b.callsFailed - a.callsOk - a.callsFailed);
-      const days = lastGood.cohorts.flatMap(row => row.dimensions.day === null ? [] : [row.dimensions.day]).sort();
-      const next = { ...calls, asOf: lastGood.asOf, firstDay: days[0], lastDay: days.at(-1), sourceSha256: digest(rawIndex), rows };
-      const changed = await candidate(CALLS, calls, next, next.asOf, next.sourceSha256, calls.derivation, "asOf", next.asOf);
-      if (changed) changes.push(changed);
-    }
+    await refresh(CALLS, async () => {
+      const calls = await published<PublishedArtifact>(CALLS, CALLS_SCRIPT_DERIVATION, CALLS_DERIVATION, CALLS_DERIVATION_BEFORE);
+      const rawIndex = readFileSync(join(input.ledgers.core, "benchmark-cohort-index.json"));
+      const { lastGood } = JSON.parse(rawIndex.toString("utf8")) as
+        { lastGood?: { asOf: string; cohorts: { dimensions: { model: string | null; day: string | null }; assignments: number;
+          workerCallSuccess: number; workerCallFailure: number; servedModelObserved: number }[] } };
+      if (typeof lastGood?.asOf !== "string") throw new Error("model-call-reliability: cohort index has no lastGood snapshot");
+      if (lastGood.asOf > calls.asOf && existsSync(join(dir, CALLS_SCRIPT))) {
+        // W1-T17742: the site's own script hides small counts and leaves out the rows its reader refuses, so one rule decides
+        // what is published. A withheld model is gone before the script sees the index. A site without the script yet keeps
+        // the step below, so the two repositories can land in either order.
+        const cohorts = lastGood.cohorts.filter(({ dimensions }) => !withheld(String(dimensions.model)));
+        const source = cohorts.length === lastGood.cohorts.length ? rawIndex : JSON.stringify({ lastGood: { ...lastGood, cohorts } });
+        const out = join(scratch, "calls-derived.json");
+        const { leftOut } = JSON.parse(await node(["--experimental-strip-types", CALLS_SCRIPT, save("cohort-index.json", source), calls.consent.at, out],
+          CALLS.name)) as { leftOut: { modelId: string }[] };
+        const next = readJson(out) as PublishedArtifact;
+        if (!isDeepStrictEqual(next.consent, calls.consent) || next.derivation !== CALLS_SCRIPT_DERIVATION || next.asOf !== lastGood.asOf) {
+          throw new Error("model-call-reliability: derivation changed the published consent, source time or provenance");
+        }
+        // The script names every model it left out and gives no reason. A model under the site's 100-call floor is routine.
+        for (const { modelId } of leftOut) {
+          const own = cohorts.filter(({ dimensions }) => dimensions.model === modelId);
+          const sum = (key: "assignments" | "workerCallSuccess" | "workerCallFailure" | "servedModelObserved") => own.reduce((total, cohort) => total + cohort[key], 0);
+          const row = { assignments: sum("assignments"), callsOk: sum("workerCallSuccess"), callsFailed: sum("workerCallFailure"), servedObserved: sum("servedModelObserved") };
+          if (row.callsOk + row.callsFailed >= 100) withheldRows.push(`${CALLS.name}: ${modelId}: ${refusedCallsRule(row)}`);
+        }
+        return candidate(CALLS, calls, next, next.asOf, digest(source), next.derivation, "asOf", next.asOf);
+      }
+      if (lastGood.asOf > calls.asOf) {
+        const indexPath = save("cohort-index.json", rawIndex);
+        const summed = JSON.parse(await command("jq", ["-c", CALLS_JQ, indexPath], CALLS.name)) as {
+          modelId: string; assignments: number; workerCallsOk: number; workerCallsFailed: number;
+          servedModelObserved: number; apiCostUsd: number; subscriptionNotionalUsd: number;
+        }[];
+        const cents = (amount: number) => Math.round(amount * 100) / 100;
+        const rows = summed.filter(row => row.workerCallsOk + row.workerCallsFailed >= 100 && !withheld(String(row.modelId))).map(row => ({
+          modelId: row.modelId, assignments: row.assignments, callsOk: row.workerCallsOk, callsFailed: row.workerCallsFailed,
+          apiCostUsd: cents(row.apiCostUsd), subscriptionNotionalUsd: cents(row.subscriptionNotionalUsd), servedObserved: row.servedModelObserved,
+        })).sort((a, b) => b.callsOk + b.callsFailed - a.callsOk - a.callsFailed);
+        const days = lastGood.cohorts.flatMap(row => row.dimensions.day === null ? [] : [row.dimensions.day]).sort();
+        const all = { ...calls, derivation: CALLS_DERIVATION, asOf: lastGood.asOf, firstDay: days[0], lastDay: days.at(-1), sourceSha256: digest(rawIndex), rows };
+        const publishable = await publishableRows(CALLS, all);
+        const next = { ...all, rows: rows.filter((_, index) => publishable[index]) };
+        if (next.rows.length === 0) throw new Error("model-call-reliability: the site refuses every row");
+        withheldRows.push(...rows.filter((_, index) => !publishable[index]).map(row => `${CALLS.name}: ${row.modelId}: ${refusedCallsRule(row)}`));
+        return candidate(CALLS, calls, next, next.asOf, next.sourceSha256, next.derivation, "asOf", next.asOf);
+      }
+      return undefined;
+    });
 
-    // First implement means the first one in retained history, including runs before the rolling cohort.
-    const labels = Object.keys(byFleet) as (keyof typeof byFleet)[];
-    const daysSinceEpoch = Math.ceil(Date.parse(input.nowIso) / DAY) + 1;
-    const rawRecon = await node([RECON_SCRIPT, String(daysSinceEpoch), ...labels.map(label => `${label}=${input.ledgers[label]}`)], MERGE.name);
-    const recon = JSON.parse(rawRecon) as { asOf: string; sources: { label: string; files: number; newestTs: string }[];
-      tasks?: { firstModel?: string | null }[] };
-    const missing = labels.filter(label => recon.sources?.some(source => source.label === label && source.files > 0 && source.newestTs) !== true);
-    if (missing.length > 0) throw new Error(`model-task-merge-rate: recon did not observe these ledgers: ${missing.join(", ")}`);
-    if (recon.asOf > merge.asOf) {
-      const span = Date.parse(merge.cohortEnd) - Date.parse(merge.cohortStart);
-      const end = Date.parse(recon.asOf.slice(0, 10)) - merge.settleDays * DAY;
-      const cohortStart = fixedClock(end - span).iso().slice(0, 10);
-      const cohortEnd = fixedClock(end).iso().slice(0, 10);
-      const prs: unknown[] = [];
+    await refresh(MERGE, async () => {
+      const merge = await published<PublishedMerge>(MERGE, MERGE_DERIVATION);
+      // First implement means the first one in retained history, including runs before the rolling cohort.
+      const labels = Object.keys(byFleet) as (keyof typeof byFleet)[];
+      const daysSinceEpoch = Math.ceil(Date.parse(input.nowIso) / DAY) + 1;
+      const rawRecon = await node([RECON_SCRIPT, String(daysSinceEpoch), ...labels.map(label => `${label}=${input.ledgers[label]}`)], MERGE.name);
+      const recon = JSON.parse(rawRecon) as { asOf: string; sources: { label: string; files: number; newestTs: string }[];
+        tasks?: { firstModel?: string | null }[] };
+      const missing = labels.filter(label => recon.sources?.some(source => source.label === label && source.files > 0 && source.newestTs) !== true);
+      if (missing.length > 0) throw new Error(`model-task-merge-rate: recon did not observe these ledgers: ${missing.join(", ")}`);
+      if (recon.asOf > merge.asOf) {
+        const span = Date.parse(merge.cohortEnd) - Date.parse(merge.cohortStart);
+        const end = Date.parse(recon.asOf.slice(0, 10)) - merge.settleDays * DAY;
+        const cohortStart = fixedClock(end - span).iso().slice(0, 10);
+        const cohortEnd = fixedClock(end).iso().slice(0, 10);
+        const prs: unknown[] = [];
+        for (const label of labels) {
+          const repo = byFleet[label];
+          const list = await node([MERGES_SCRIPT, `${cohortStart}T00:00:00Z`, repo], MERGE.name, await readToken(repo));
+          prs.push(...JSON.parse(list) as unknown[]);
+        }
+        const sourceSha256 = digest(rawRecon);
+        const options = { cohortStart, cohortEnd, sourceSha256, derivation: merge.derivation, consentAt: merge.consent.at };
+        const value = JSON.parse(await module(MERGE, "deriveModelTaskMergeRate",
+          [save("recon.json", JSON.stringify({ ...recon, tasks: (recon.tasks ?? []).filter(task => !withheld(task.firstModel ?? "")) })), save("merges.json", JSON.stringify(prs)), save("merge-options.json", JSON.stringify(options))],
+          `${MERGE.name} derivation`)) as PublishedMerge;
+        if (!isDeepStrictEqual(value.consent, merge.consent) || value.settleDays !== merge.settleDays || value.derivation !== merge.derivation) {
+          throw new Error("model-task-merge-rate: derivation changed the published consent, settlement or provenance");
+        }
+        return candidate(MERGE, merge, value, recon.asOf, sourceSha256, merge.derivation, "asOf", recon.asOf);
+      }
+      return undefined;
+    });
+
+    await refresh(ROLES, async () => {
+      const roles = await published<PublishedArtifact>(ROLES, ROLES_DERIVATION);
+      const labels = Object.keys(byFleet) as (keyof typeof byFleet)[];
+      const recon = JSON.parse(await node([ROLES_RECON_SCRIPT, String(ROLES_DAYS), ...labels.map(label => `${label}=${input.ledgers[label]}`)], ROLES.name)) as
+        { asOf: string; sources?: { label: string; files: number; newestTs: string }[]; cells: Record<string, unknown> };
+      const missing = labels.filter(label => recon.sources?.some(source => source.label === label && source.files > 0 && source.newestTs) !== true);
+      if (missing.length > 0) throw new Error(`recon did not observe these ledgers: ${missing.join(", ")}`);
+      if (!(recon.asOf > roles.asOf)) return undefined;
+      const cells = Object.fromEntries(Object.entries(recon.cells).filter(([key]) => !withheld(key.slice(0, key.lastIndexOf("|")))));
+      const source = JSON.stringify({ ...recon, cells });
+      const out = join(scratch, "roles-derived.json");
+      await node(["--experimental-strip-types", ROLES_SCRIPT, save("roles-recon.json", source), "--out", out], ROLES.name);
+      const next = readJson(out) as PublishedArtifact & { withheldRoles: { role: string }[] };
+      if (!isDeepStrictEqual(next.consent, roles.consent) || next.derivation !== roles.derivation || next.asOf !== recon.asOf) {
+        throw new Error("derivation changed the published consent, source time or provenance");
+      }
+      // The file may withhold the drafting role with the reason that most drafting calls in the window failed within a second.
+      // That is counted here from the ledgers: a reason that is not true is refused, and so are rows that hide such a fault.
+      const until = Date.parse(recon.asOf);
+      let calls = 0, failedAtOnce = 0;
       for (const label of labels) {
-        const repo = byFleet[label];
-        const list = await node([MERGES_SCRIPT, `${cohortStart}T00:00:00Z`, repo], MERGE.name, await readToken(repo));
-        prs.push(...JSON.parse(list) as unknown[]);
+        const drafting = await draftingCalls(input.ledgers[label], until - ROLES_DAYS * DAY, until);
+        calls += drafting.calls;
+        failedAtOnce += drafting.failedAtOnce;
       }
-      const sourceSha256 = digest(rawRecon);
-      const options = { cohortStart, cohortEnd, sourceSha256, derivation: merge.derivation, consentAt: merge.consent.at };
-      const value = JSON.parse(await module(MERGE, "deriveModelTaskMergeRate",
-        [save("recon.json", JSON.stringify({ ...recon, tasks: (recon.tasks ?? []).filter(task => !withheld(task.firstModel ?? "")) })), save("merges.json", JSON.stringify(prs)), save("merge-options.json", JSON.stringify(options))],
-        `${MERGE.name} derivation`)) as PublishedMerge;
-      if (!isDeepStrictEqual(value.consent, merge.consent) || value.settleDays !== merge.settleDays || value.derivation !== merge.derivation) {
-        throw new Error("model-task-merge-rate: derivation changed the published consent, settlement or provenance");
+      const withholdsDrafting = next.withheldRoles.some(({ role }) => role === DRAFT_ROLE);
+      if (withholdsDrafting !== failedAtOnce * 2 > calls) {
+        throw new Error(`the file ${withholdsDrafting ? "withholds" : "publishes"} drafting, but ${failedAtOnce} of ${calls} drafting calls in this window failed within a second`);
       }
-      const changed = await candidate(MERGE, merge, value, recon.asOf, sourceSha256, merge.derivation, "asOf", recon.asOf);
-      if (changed) changes.push(changed);
-    }
-    return changes;
+      return candidate(ROLES, roles, next, next.asOf, digest(source), next.derivation, "asOf", next.asOf);
+    });
+    return { changes, refusals, withheldRows };
   };
 }
 
 const weekMarker = (week: string) => `<!-- field-trials-site-aggregates-week: ${week} -->`;
 
 async function publish(fetch: GhApiFetcher, week: string, changes: Candidate[], { baseSha, baseTree }: SiteBase,
-  scratch: string, open: ReturnType<typeof probeExistingPlanPr>): Promise<SiteAggregateOutcome> {
+  scratch: string, open: ReturnType<typeof probeExistingPlanPr>): Promise<Extract<SiteAggregateOutcome, { state: "staged" }>> {
   const refs = await fetch(["api", `${API}/git/matching-refs/heads/${BRANCH}`]) as { ref: string }[];
   if (!Array.isArray(refs)) throw new Error("site branch lookup returned no ref list");
   const title = `feat(field-trials): refresh weekly site aggregates for ${week}`;
@@ -354,7 +490,8 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
     scratch = mkdtempSync(join(input.checkoutRoot, "weekly-"));
     const dir = join(scratch, "site");
     const base = await (deps.checkout ?? checkout)(dir, grant.token, deps.siteUrl ?? `https://github.com/${SITE}.git`);
-    const changes = await derivations(input, dir, scratch, run, token, deps.withheld ?? namesWithheldModel)(closedWeek);
+    const { changes, refusals, withheldRows } = await derivations(input, dir, scratch, run, token, deps.withheld ?? namesWithheldModel)(closedWeek);
+    if (changes.length === 0 && refusals.length > 0) return { state: "refused", week, reason: refusals.join("; ") };
     if (changes.length === 0) return { state: "unchanged", week, reason: "no-changes" };
     phase = "write-failed";
     let write = deps.fetch;
@@ -363,7 +500,8 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
       if (!permission.ok) throw new Error(`site write grant: ${permission.reason}`);
       write = siteTokenFetch(permission.token);
     }
-    return await publish(write, week, changes, base, scratch, open);
+    return { ...await publish(write, week, changes, base, scratch, open), ...(refusals.length === 0 ? {} : { notRefreshed: refusals }),
+      ...(withheldRows.length === 0 ? {} : { withheldRows }) };
   } catch (error) {
     return { state: phase, week, reason: message(error) };
   } finally {

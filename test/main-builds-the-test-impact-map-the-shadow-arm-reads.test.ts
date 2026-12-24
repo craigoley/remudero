@@ -36,7 +36,7 @@ type Job = { name?: string; "timeout-minutes"?: number; steps: Step[] };
 const workflow = (path: string) => parseYaml(readFileSync(join(REPO_ROOT, path), "utf8")) as { jobs: Record<string, Job> };
 const NIGHTLY = workflow(".github/workflows/coverage-nightly.yml").jobs.merge!;
 const CI = workflow(".github/workflows/ci.yml");
-const SHARD_JOB = Object.values(CI.jobs).find((job) => job.name === "coverage-shard (${{ matrix.shard }}/16)")!;
+const SHARD_JOB = Object.values(CI.jobs).find((job) => job.name === "coverage-shard (${{ matrix.shard }}/24)")!;
 
 function step(job: Job, prefix: string): Step {
   const hit = job.steps.find((s) => s.name?.startsWith(prefix));
@@ -288,10 +288,16 @@ test("W1-T6107: the shadow selector passes --impact-map with --base only when a 
   }
 });
 
-test("W1-T6107: the map reaches only the shadow selector, so no other event's selection changes", () => {
+test("W1-T6107, W1-T18629: the map reaches only the shadow selector and a pull request's short run", () => {
   const text = readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
   const users = SHARD_JOB.steps.filter((s) => (s.run ?? "").includes("impact-map")).map((s) => s.name);
   assert.deepEqual(users, [FETCH, step(SHARD_JOB, "Test with coverage").name]);
-  assert.equal(text.split("impact-map").length - 1, (step(SHARD_JOB, FETCH).run!.split("impact-map").length - 1) + (selectorBlock().split("impact-map").length - 1),
-    "every impact-map mention in ci.yml is the fetch step or the shadow selector block");
+  // The short run's block sits after the narrow selection took, and before the arm that runs the full shard.
+  const run = step(SHARD_JOB, "Test with coverage").run!;
+  const at = run.indexOf('elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ]');
+  const shortRun = run.slice(run.indexOf('SELECTION="narrow"', at), run.indexOf("no usable narrow selection for this shard", at));
+  assert.ok(at > 0 && shortRun.includes("select-executed-suites.mjs"), "only a pull request's short run adds the executed suites");
+  const mentions = (part: string) => part.split("impact-map").length - 1;
+  assert.equal(mentions(text), mentions(step(SHARD_JOB, FETCH).run!) + mentions(selectorBlock()) + mentions(shortRun),
+    "every impact-map mention in ci.yml is the fetch step, the shadow selector block or the short run's additions");
 });

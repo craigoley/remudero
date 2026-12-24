@@ -1035,7 +1035,7 @@ for (const permissionMode of ["bypassPermissions", "plan", "dontAsk"] as const) 
       await spawnWorker(args);
       assert.equal(sink.calls, 1, "the real worker boundary reaches its intercepted SDK query");
       assert.equal(sink.options!.permissionMode, permissionMode);
-      assert.equal(settingsInput, settingsFile, "legacy selection preserves the original settings-file argument");
+      assert.deepEqual(settingsInput, JSON.parse(readFileSync(settingsFile, "utf8")), "legacy selection preserves the caller's settings");
       assert.deepEqual(sink.options!.settings, JSON.parse(readFileSync(settingsFile, "utf8")));
     } finally {
       if (priorHome === undefined) delete process.env.HOME; else process.env.HOME = priorHome;
@@ -2051,7 +2051,8 @@ test(selectedContract
       }
     } else {
       assert.deepEqual(observed, [], "unknown/absent child intent never qualifies using current global defaults");
-      assert.ok(rows.some(row => row.step === "automerge.armed" && row.outcome === "armed"), "legacy effect remains exact");
+      assert.ok(rows.some(row => row.step === "automerge.armed" && row.outcome === "direct-merged"),
+        "legacy effect remains exact: the arm runs, and this fixture's pull request reads merged after it (W1-T17885)");
       if (contract === "unsupported") {
         assert.ok(inheritedRows.length > 0);
         assert.ok(inheritedRows.every(row => row.selected_state === "unknown"));

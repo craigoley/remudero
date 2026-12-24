@@ -3,6 +3,8 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # Remedy: stamp the clock on the allowed call only and count refusals.
+# R129: W1-T18268's harvest asks what keeps refreshing the shared `gh-last-read` stamp on its host, because a worker
+# that needs a GitHub read may only get one by overriding the floor.
 id: P80
 title: 'A rate-limit floor whose clock is stamped by its own refusals cannot be waited out'
 status: open

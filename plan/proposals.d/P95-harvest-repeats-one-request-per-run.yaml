@@ -1,0 +1,18 @@
+# P95 — minted by R133 (RETRO-1798114954490). Highest prior id was P94 across the records and the MASTER-PLAN index.
+# The follow-up harvest emits one task's single request once per run, so a re-dispatched task reads as several asks.
+# `mineFollowups` (src/lib/retro.ts) scores each `report.followups` entry against open task titles and proposal lines
+# only. It never compares two candidates from the same pass, so sibling runs of one task each contribute a near-copy.
+# R132 noted W1-T11776's `docs/security-merge-policy.md` follow-up emitted four times across its fix rounds.
+# R133's harvest repeats it on four tasks: W1-T15239's two runs each ask for its ops-catalog record and the `src/`
+# site of the fix round's security verdict; W1-T18501's two runs each ask for its record and the pre_push stand-down
+# code; W1-T18352's two runs each ask whether a gate reads `src/lib/worker-provider.ts` comments; and W1-T18638's
+# "16 of 47 `fix.done` rows lack `commit_preflight`" appears twice, once from the run and once from its PR.
+# W1-T2619's census (src/lib/followup-dedup-census.ts) measures this gap and wires no remedy, so it is no repair (DR-18(i)).
+# Distinct from P83, which is the selector-shadow filer's per-head filing, and from P70, which is the credit log.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P95
+title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
+status: open
+falsifier: 'grep: dedupeWithinPass in src/lib/retro.ts'
+source: 'R133 mint; DEBT (25)'

@@ -151,8 +151,8 @@ test("W1-T16845 criterion 2: subsequent material advances leave the same head on
   });
 });
 
-test("W1-T16845 criterion 3: other stale verdicts, existing pending reviews and new owner-only heads still get reviewed", async (t) => {
-  for (const [branch, state] of [["run-unfiled-1790000000000", "success"], ["daily-field-note", "success"],
+test("W1-T16845 criterion 3: stale failures, existing pending reviews and new owner-only heads still get reviewed", async (t) => {
+  for (const [branch, state] of [["run-unfiled-1790000000000", "failure"], ["daily-field-note", "failure"],
     [OWNER_HEAD, "failure"]] as const) {
     await t.test(`${branch} with ${state} requeues and posts pending`, async (subtest) => {
       const f = fixture(subtest, branch, state);
