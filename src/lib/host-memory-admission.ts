@@ -986,15 +986,15 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             const oldest = ended && !validation ? oldestHeld(root, request.workerClass, key, waiter!) : undefined;
             const passedOver = oldest !== undefined && oldest.waitingSinceMs < now ? oldest : undefined;
             // With nothing of the class left waiting its hold is over, so the next one alerts as before. A hold an earlier
-            // process recorded may still have a start this one has not heard from: it asks again with its own old clock.
+            // process recorded an hour ago or more may still have a start this one has not heard from, which asks again with
+            // its own old clock.
             if (!holdCarried.has(classKey)) holdCarried.set(classKey, record?.since !== undefined);
-            const keepStarted = ended && !validation && (passedOver !== undefined || holdCarried.get(classKey) === true ||
+            const keepStarted = ended && !validation && (passedOver !== undefined ||
+              (holdCarried.get(classKey) === true && record?.since !== undefined && now - record.since >= MEMORY_ADMISSION_STARVATION_MS) ||
               (record?.started !== undefined && now - record.started < MEMORY_ADMISSION_ALERT_QUIET_MS));
             const started = keepStarted ? { started: now } : undefined;
-            if (keepStarted) {
-              classLastStarted.set(classKey, now);
-              holdCarried.set(classKey, false);
-            }
+            if (keepStarted) classLastStarted.set(classKey, now);
+            if (ended && !validation) holdCarried.set(classKey, false);
             const starved = passedOver !== undefined && now - passedOver.waitingSinceMs >= MEMORY_ADMISSION_STARVATION_MS ? passedOver : undefined;
             const raisedSince = starvationAlerted.get(classKey) ?? (record?.alerted ? record.since : undefined);
             const updateHeldClocks = tier === "shortfall" || (ended && record?.since !== undefined);
