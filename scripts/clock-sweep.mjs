@@ -325,9 +325,17 @@ export function parseShard(spec) {
   return i >= 1 && i <= n && n <= 64 ? { i, n } : null;
 }
 
-/** W1-T5102: shard i of n takes name-sorted positions k with k % n === i - 1, never the git-history order. */
-export function shardSlice(suites, i, n) {
-  return [...suites].sort().filter((_, k) => k % n === i - 1);
+// A standalone sweep copy has neither the packer nor its durations.
+const TIER_MODULE = new URL("./test-tier-manifest.mjs", import.meta.url);
+const tier = existsSync(TIER_MODULE) ? await import(TIER_MODULE.href) : undefined;
+const suiteDurations = () => tier?.loadManifest(join(REPO, tier.DEFAULT_MANIFEST_RELATIVE_PATH));
+
+/** W1-T18722: shard i of n by CI's recorded suite durations; with none, name order in turn. Never the git-history order. */
+export function shardSlice(suites, i, n, manifest = suiteDurations()) {
+  const names = [...suites].sort();
+  if (!tier || !manifest) return names.filter((_, k) => k % n === i - 1);
+  const byFile = new Map(names.map((s) => [`test/${s}.test.ts`, s]));
+  return tier.balanceFilesByDuration([...byFile.keys()], manifest, n)[i - 1].map((file) => byFile.get(file)).sort();
 }
 
 const BROWSER_RE = /chromium\.launch\(|browser-absence/;
