@@ -704,6 +704,9 @@ export function firstFixRoundVerdict(input: FixProgressInput):
   return { verdict: "continue", reason: FIRST_FIX_ROUND_UNJUDGED_REASON, judge_skipped: "first-round" };
 }
 
+/** The refusal `gateLooseningRefusal` writes for a round's edit of a protected file nobody granted (W1-T14449). */
+const GATE_LOOSENING_REFUSAL = "gate-loosening";
+
 /** W1-T12541: why a merge-conflict round was not shown to the progress judge. */
 export const CONFLICT_ROUND_UNJUDGED_REASON =
   "merge-conflict round: decided on the conflict's head, base and files, not on a CI progress verdict";
@@ -718,6 +721,9 @@ export interface ConflictRoundFacts {
  * two earlier merge-conflict rounds at this head, this base and this sorted conflicted file set each ended with no
  * pushed head on the PR; else `continue`. A round sent at the PR's current head that has ended left the PR at that
  * head, so whatever it pushed did not reach the PR. An unknown base matches only another unknown base.
+ *
+ * W1-T18600: a round at this head whose finished work was refused for editing a file that still conflicts escalates at
+ * once, whatever the base: the next round has to edit the same file, and only the operator's yes changes that answer.
  */
 export function conflictRoundProgressVerdict(input: ConflictRoundFacts, ledger: readonly Record<string, unknown>[]):
   | { verdict: "continue"; reason: string; judge_skipped: "conflict-round" }
@@ -726,6 +732,7 @@ export function conflictRoundProgressVerdict(input: ConflictRoundFacts, ledger: 
   const base = input.baseSha ?? null;
   const dispatched = new Map<string, string | undefined>();
   const stuck: { id: string; reason?: string }[] = [];
+  let ownerHeld: { id: string; files: string[] } | undefined;
   for (const row of ledger) {
     const rowPr = rowPrNumber(row);
     if (input.taskId !== undefined ? row.task_id !== input.taskId : rowPr !== input.prNumber) continue;
@@ -736,11 +743,20 @@ export function conflictRoundProgressVerdict(input: ConflictRoundFacts, ledger: 
       const rowFiles = Array.isArray(row.conflicted_files) ? row.conflicted_files.filter((p): p is string => typeof p === "string") : [];
       if ((stringValue(row.base_sha) ?? null) === base && JSON.stringify(sorted(rowFiles)) === files)
         dispatched.set(id, dispatched.get(id) ?? stringValue(row.reason));
-    } else if (row.step === "fix.commit_refused" && dispatched.has(id)) {
+    } else if (row.step === "fix.commit_refused" && row.reason === GATE_LOOSENING_REFUSAL) {
+      const held = (Array.isArray(row.files) ? row.files.map(String) : []).filter(file => input.conflictedFiles.includes(file));
+      if (held.length > 0) ownerHeld = { id, files: sorted(held) };
+    }
+    if (row.step === "fix.commit_refused" && dispatched.has(id)) {
       dispatched.set(id, dispatched.get(id) ?? stringValue(row.reason));
     } else if (row.step === "fix.done" && dispatched.has(id) && !stuck.some(r => r.id === id)) {
       stuck.push({ id, reason: dispatched.get(id) });
     }
+  }
+  if (ownerHeld !== undefined) {
+    return { verdict: "escalate", loop: "conflict", judge_skipped: "conflict-round",
+      reason: `merge-conflict round ${ownerHeld.id} finished at head ${input.headSha} and was not pushed: a fix round may not ` +
+        `edit ${ownerHeld.files.join(", ")} without the operator's yes, and the conflict is in that file. Resolve it by hand` };
   }
   if (stuck.length < 2) return { verdict: "continue", reason: CONFLICT_ROUND_UNJUDGED_REASON, judge_skipped: "conflict-round" };
   const [a, b] = stuck.slice(-2);

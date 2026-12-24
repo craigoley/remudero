@@ -781,7 +781,9 @@ const isFixRoundPushReceipt = (value: unknown): value is FixRoundPushReceipt =>
   typeof value === "object" && value !== null && "fixRoundPushedHead" in value;
 
 export type FixRoundLanding = { landed: true; remoteHead?: string } // W1-T9618: did the round's commit reach the remote branch?
-  | { landed: false; outcome: "failed" | "refused" | "not_on_remote" | "remote_unreadable"; cause?: string; reason: string; remoteHead?: string };
+  | { landed: false; outcome: "failed" | "refused" | "not_on_remote" | "remote_unreadable"; cause?: string; reason: string; remoteHead?: string;
+      /** W1-T18600: the finished commit itself was refused (`fix.commit_refused`), so nothing was pushed and no strike is spent. */
+      commitRefused?: true };
 
 /** W1-T4207: at most this many undeclared paths ride a `fix.commit_refused` row; the rest are counted. */
 const COMMIT_REFUSED_PATH_CAP = 20;
@@ -2258,6 +2260,11 @@ function lastCommitRefusalPromptLines(
   if (!last) return [];
   if (last.reason === "typecheck-red" || last.reason === "affected-suite-red") {
     return ["", `LAST ROUND'S COMMIT WAS REFUSED — ${last.reason}\n${String(last.detail)}`];
+  }
+  if (Array.isArray(last.files) && typeof last.detail === "string") {
+    // W1-T18600: a gate refusal names files the task may well declare, so the declared-files advice below would mislead.
+    return ["", `LAST ROUND'S CHANGE WAS REFUSED — ${last.detail}`,
+      "Repair the PR without editing those files. If that cannot be done, change nothing there and say so in your REPORT."];
   }
   if (last.reason === ASSERTION_REMOVED_REASON) {
     // W1-T16626: a round writes one row per refused test, and the next strike is told every one of them.
@@ -4029,7 +4036,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     deps.say(`fix rung: standing down before push — ${reason}`);
     return (closedBeforePush = { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
   };
-  const landRoundPush = async (push: () => unknown, headSha: string | undefined, site: string): Promise<FixRungOutcome | "refused" | undefined> => {
+  const landRoundPush = async (push: () => unknown, headSha: string | undefined, site: string,
+    // W1-T18600: the round this push belongs to, as its own rows name it. A push with no round names the PR's head.
+    joinFields: { round_id?: string; strike?: number; head_sha: string } = { head_sha: currentPrHeadSha }): Promise<FixRungOutcome | "refused" | undefined> => {
     roundPushFailure = undefined;
     roundPushReceipt = undefined;
     roundCommentContext = { site, priorHead: currentPrHeadSha, redChecks: [...new Set((currentCiFailures ?? []).map((f) => f.name))],
@@ -4064,9 +4073,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     });
     if (gateRefusal) {
       roundCommentContext = undefined;
-      roundPushFailure = { landed: false, outcome: "refused", reason: gateRefusal.reason };
-      deps.log("fix.commit_refused", { site, head_sha: headSha, ...gateRefusal });
-      deps.log("fix.done", { site, head_sha: headSha, subtype: "commit_refused" });
+      roundPushFailure = { landed: false, outcome: "refused", reason: gateRefusal.reason, commitRefused: true };
+      // W1-T18600: the readers that stop a repeated refusal match on the head the round began at, never on its own commit.
+      deps.log("fix.commit_refused", { site, ...joinFields, candidate_head_sha: headSha, ...gateRefusal });
+      // A round writes its own fix.done; a push outside a round has no other.
+      if (joinFields.round_id === undefined) deps.log("fix.done", { site, ...joinFields, subtype: "commit_refused" });
       return { outcome: "stood_down", review, strikes, retriggers,
         reason: gateRefusal.reason, standDownReason: gateRefusal.detail };
     }
@@ -7190,6 +7201,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         .split("\0").filter(Boolean);
       return { head, paths };
     };
+    const pushJoinFields = { round_id: roundId, strike: attempt, head_sha: priorHeadSha };
     const logPushedRoundDone = (landing: FixRoundLanding, waitsNext: boolean): void => { // W1-T9618: only a landed round is FIXED; one that did not land spends no strike
       const pushedHeadSha = landing.landed ? landing.remoteHead ?? expectedHeadShaForPush : undefined;
       // W1-T13991: a round about to wait on CI for its own push keeps its claim through this row instead of releasing it,
@@ -7202,11 +7214,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         logFixDoneRow(pushedHeadSha, undefined, landing,
           { ...kept, ci_wait_holds_claim: true, round_started_at_ms: fixRoundStartedAtMs });
         if (!pushedByThisRound(pushedHeadSha)) recordFixLearningsOutcome("no_push");
-      } else if (!landing.landed && landing.reason === RESOLUTION_EMPTIED_DIFF_REASON) {
+      } else if (!landing.landed && (landing.reason === RESOLUTION_EMPTIED_DIFF_REASON || landing.commitRefused)) {
         // A commit refusal, not a failed push: the landing fields would rename the row `push_failed`.
         logFixDone(undefined, "commit_refused", undefined, { fix_outcome: "NOT_LANDED", worker_fix_outcome: outcome?.kind ?? "unstated" });
       } else logFixDone(pushedHeadSha, undefined, landing);
-      if (!landing.landed) deps.log("fix.strike_refunded", { strike: attempt, head_sha: priorHeadSha, reason: "push-not-landed", push_outcome: landing.outcome });
+      // W1-T18600: a refunded round is dropped from the PR's count, and with it the refusal the next dispatch must see. A
+      // commit refusal spends no strike there, so it needs no refund.
+      if (!landing.landed && !landing.commitRefused) deps.log("fix.strike_refunded", { strike: attempt, head_sha: priorHeadSha, reason: "push-not-landed", push_outcome: landing.outcome });
     };
     const pushThrew = (error: unknown): Extract<FixRoundLanding, { landed: false }> => ({ landed: false, outcome: "failed", reason: String((error as Error)?.message ?? error).slice(0, 500) });
     const unlandedStrikes = () => (strikes === attempt ? attempt - 1 : strikes);
@@ -7551,7 +7565,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // The worker's own commit is pushed as the strike push pushes it: unleased, from the worktree's HEAD.
           const lease = workerCommit === undefined && opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, candidate, lease, ownedSessionPushGuard),
-            candidate, "rung.needs_design");
+            candidate, "rung.needs_design", pushJoinFields);
           const landing = await roundLanding(candidate);
           if (closedBeforePush) return { ended: endClosedRound(closedBeforePush, landing) };
           if (pushed !== undefined && pushed !== "refused") return notLanded(pushed.standDownReason ?? pushed.reason);
@@ -7722,7 +7736,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           if (await refuseRedCandidate(candidate, repair?.typecheck)) return undefined;
           const lease = workerCommit === undefined && opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, partialHead, lease, ownedSessionPushGuard),
-            partialHead, "rung.strike");
+            partialHead, "rung.strike", pushJoinFields);
           landing = await roundLanding(partialHead);
           if (closedBeforePush) return endClosedRound(closedBeforePush, landing);
           return pushed === undefined && landing.landed ? landing.remoteHead : undefined;
@@ -8049,7 +8063,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let landing: FixRoundLanding = { landed: false, outcome: "failed", reason: "the push did not return" };
     try {
       const priorHeadSha = opts.guardRoundHead && fixHarnessOwnsGit && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
-      roundPush = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, expectedHeadShaForPush, priorHeadSha, ownedSessionPushGuard), expectedHeadShaForPush, "rung.strike");
+      roundPush = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, expectedHeadShaForPush, priorHeadSha, ownedSessionPushGuard), expectedHeadShaForPush, "rung.strike", pushJoinFields);
       landing = await roundLanding(expectedHeadShaForPush);
     } catch (error) {
       landing = pushThrew(error);

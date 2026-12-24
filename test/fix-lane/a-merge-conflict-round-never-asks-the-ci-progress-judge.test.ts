@@ -127,6 +127,22 @@ describe("test/fix-lane/a-merge-conflict-round-never-asks-the-ci-progress-judge.
     }
   });
 
+  test("W1-T18600 criterion 2: a conflict round refused for a file only the operator may allow is not run again at that head", () => {
+    const files = ["src/lib/review.ts", "a.ts"];
+    const [dispatch, done] = conflictRound("r1", HEAD, "base-1", files);
+    const refusal = { step: "fix.commit_refused", task_id: TASK, round_id: "r1", head_sha: HEAD, reason: "gate-loosening",
+      files: ["src/lib/review.ts"] };
+    const facts = { taskId: TASK, prNumber: 12541, headSha: HEAD, baseSha: "base-2", conflictedFiles: files };
+    const held = conflictRoundProgressVerdict(facts, [dispatch!, refusal, done!]);
+    assert.equal(held.verdict, "escalate");
+    assert.match(held.reason, /src\/lib\/review\.ts without the operator's yes/);
+    assert.doesNotMatch(held.reason, /a\.ts/);
+    const verdictOf = (row: Row, over = {}) => conflictRoundProgressVerdict({ ...facts, ...over }, [dispatch!, row, done!]).verdict;
+    assert.equal(verdictOf(refusal, { headSha: "new-head" }), "continue", "a new head is a new question");
+    assert.equal(verdictOf(refusal, { conflictedFiles: ["a.ts"] }), "continue", "the protected file no longer conflicts");
+    assert.equal(verdictOf({ ...refusal, reason: "typecheck-red" }), "continue", "another refusal can end differently next time");
+  });
+
   test("W1-T12541 criterion 3: two stuck conflict rounds at one head, base and file set escalate; a new base or file set continues", async () => {
     const files = ["b.ts", "a.ts"];
     const stuck = [...conflictRound("r1", HEAD, "base-1", files), ...conflictRound("r2", HEAD, "base-1", ["a.ts", "b.ts"])];
