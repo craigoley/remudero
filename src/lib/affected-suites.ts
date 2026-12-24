@@ -401,6 +401,15 @@ export function followsImportsUndeclared(text: string): boolean {
     (/\b(?:join|resolve)\(\s*(?:[\w$]+\.)?dirname\([\w$.!]+\)\s*,\s*[\w$.!]+\s*\)/.test(code) && /\\\.[mc]?js\$\/\w*\s*,\s*["'`]\.m?ts["'`]/.test(code));
 }
 
+/** W1-T18546 — the code files a test names by a path relative to itself, outside an import: `"../src/lib/x.ts"` in a list
+ *  that it reads through `new URL(rel, import.meta.url)`. {@link namedPaths} matches only a path from the repo root, so
+ *  a short run left such a reader out (#23573 left out test/ledger-rotation.test.ts). */
+function relativelyNamedPaths(content: string): string[] {
+  return [...content.matchAll(/["'`](?:\.\.\/)+((?:src|scripts|bin)\/[\w./-]+\.(?:ts|mts|mjs|js|cjs))["'`]/g)]
+    .filter((m) => !/\b(?:from|import|import\s*\(|require\s*\()\s*$/.test(content.slice(Math.max(0, m.index - 40), m.index)))
+    .map((m) => m[1]!);
+}
+
 /** What one file's raw text contributes to the graph before it is resolved against a tree. Every field is a pure
  *  function of the text and of which root (src/, test/, other) the file sits under. */
 interface FileGraphFacts { specs: readonly string[]; named: readonly string[]; runsOrReads: readonly string[] }
@@ -439,7 +448,7 @@ function fileGraphFacts(file: string, raw: string, blob?: string): FileGraphFact
     return JSON.parse(JSON.stringify({
       specs: specifiers(content),
       named: runtimeNamedPaths(root === "src", content),
-      runsOrReads: root === "test" ? testFilesASuiteRunsOrReads(content) : [],
+      runsOrReads: root === "test" ? [...testFilesASuiteRunsOrReads(content), ...relativelyNamedPaths(content)] : [],
     })) as FileGraphFacts;
   })();
   let bucket = graphFactsNow.get(root);
@@ -558,7 +567,8 @@ export function buildAffectedSuitesGraph(
       const imported = new Set(facts.specs.map((s) => resolve(file, s, known, aliases))
         .filter((dep): dep is string => dep !== undefined && dep !== file));
       const named = new Set(facts.named.filter((dep) => known.has(dep) && dep !== file));
-      // W1-T13788: a test file's run-or-read edges to other suites, kept out of the import graph (and its reach).
+      // W1-T13788, W1-T18546: a test file's run-or-read edges to other suites, and to code it names by a relative
+      // path, kept out of the import graph (and its reach).
       const runsOrReads = facts.runsOrReads.filter((p) => known.has(p) && p !== file);
       directImports.set(file, imported);
       namedDependencies.set(file, runsOrReads.length === 0 ? named : new Set([...named, ...runsOrReads]));
@@ -1977,6 +1987,8 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
+  // W1-T18546: a path a suite names relative to itself is no edge of the import graph, so the walk above missed it.
+  for (const s of pathNamers) pick(s, "names a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
   // run: a suite whose reads happen in a spawned child, or through `git ls-files`, leaves no record).
   const observed = new Set<string>();
