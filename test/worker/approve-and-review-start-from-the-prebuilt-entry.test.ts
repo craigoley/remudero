@@ -7,7 +7,7 @@
 // @census-reads: bin/rmd scripts/build-child-entries.mjs — copied into executable fixture trees.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -64,14 +64,14 @@ function setup(t: TestContext) {
 type Fixture = ReturnType<typeof setup>;
 
 const treeTools = (f: Fixture) => ({
-  git: () => "", addWorktree: (_repo: string, path: string) => { fillTree(path); }, removeWorktree: () => {},
+  git: () => "", addWorktree: (_repo: string, path: string) => { fillTree(path); }, removeWorktree: (_repo: string, _path: string) => {},
   inspectExistingWorktree: () => "reusable" as const, prepareWorktree: () => true,
   withWorktreeLease: async <T>(_tree: string, action: () => Promise<T>) => action(), worktreeRoot: join(f.root, "trees"),
 });
 
-function gatewayOf(f: Fixture, storeFill: { build?: Fixture["countedBuild"]; waitMs?: number } = {}) {
+function gatewayOf(f: Fixture, storeFill: { build?: Fixture["countedBuild"]; waitMs?: number } = {}, tools: Partial<ReturnType<typeof treeTools>> = {}) {
   return fleetRatifyGateway(REPO_ROOT, join(f.root, "logs"), f.ledgerPath, {
-    ...treeTools(f), mainTip: async () => MAIN,
+    ...treeTools(f), ...tools, mainTip: async () => MAIN,
     spawn: ((command: string, args: string[], options: { cwd: string; stdio: "ignore"; env: NodeJS.ProcessEnv }) =>
       spawn(command, args, { ...options, env: { ...f.env, RMD_SELF_SYNC_DONE: options.env.RMD_SELF_SYNC_DONE } })) as never,
     storeFill: { storeRoot: f.store, log: f.log, build: f.countedBuild, ...storeFill },
@@ -104,6 +104,31 @@ test("W1-T18553 criterion 2: a build that fails or outlasts the wait starts the 
   assert.deepEqual(f.observed().map((seen) => [seen.bundled, seen.args[1]]), [[false, "after-a-failure"], [false, "beside-a-stuck-build"]]);
   assert.deepEqual(f.rows.filter((row) => row.step === "child_entry.store_build_awaited").map((row) => row.outcome), ["failed", "late"]);
   assert.deepEqual(startedRows(f).map((row) => row.entry), ["store-empty", "store-empty"], "each start names why it had no prebuilt entry");
+});
+
+test("W1-T18553 criterion 2: a build that outlasts its start keeps its tree, finishes, and serves the next start", { timeout: 120_000 }, async (t) => {
+  const f = setup(t);
+  const removed: string[] = [];
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let built: Promise<StoreBuildResult> | undefined;
+  const heldBuild = (tree: string, opts: BuildIntoStoreOptions) => {
+    built = buildIntoStore(tree, { ...opts, runScript: async (script, args, cwd) => {
+      if (args.includes("--out")) await held;
+      return runBuildScriptInChild(script, args, cwd);
+    } });
+    return built;
+  };
+  const remover = { removeWorktree: (_repo: string, path: string) => { rmSync(path, { recursive: true }); removed.push(path); } };
+  await gatewayOf(f, { build: heldBuild, waitMs: 20 }, remover).approve("late");
+  assert.deepEqual(removed, [], "the approve has answered, and the tree its build reads is still there");
+  release();
+  assert.equal((await built!).kind, "built", "the late build finishes");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(removed.length, 1, "the tree goes once its build ended");
+  await gatewayOf(f, {}, remover).approve("next");
+  assert.deepEqual(f.observed().map((seen) => [seen.bundled, seen.args[1]]), [[false, "late"], [true, "next"]]);
+  assert.equal(removed.length, 2, "a tree with no running build goes with its attempt");
 });
 
 test("W1-T18553 criterion 3: starts that wait for one source share one build", { timeout: 120_000 }, async (t) => {

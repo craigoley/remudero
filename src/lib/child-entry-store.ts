@@ -451,6 +451,13 @@ function requestOwnTreeFill(treeRoot: string, hash: string | undefined, opts: Ow
   return { answer: "requested", build: pass };
 }
 
+/** The build of the tree at `treeRoot` that runs now, asked for through this module. It reads the tree until it ends. */
+export function runningTreeBuild(treeRoot: string): Promise<unknown> | undefined {
+  const tree = `\0${resolve(treeRoot)}\0`;
+  for (const [key, build] of ownTreeFills) if (build !== "settled" && key.includes(tree)) return build;
+  return undefined;
+}
+
 /** The misses a build answers, meaning the store holds none of this tree's source yet. A refused stored build is not one. */
 export const FILLABLE_MISSES: ReadonlySet<string> = new Set(["no-stored-build", "store-empty"]);
 /**
