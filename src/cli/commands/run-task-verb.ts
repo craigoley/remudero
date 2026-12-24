@@ -49,7 +49,7 @@ import type { RunResult } from "../../lib/run-result.js";
 import { dropTierRowsBeforePush, prePushGateRefusal } from "../../lib/pre-push-refusal.js";
 import { routeSpecialists, taskMetadataFromPrinciples } from "../../lib/specialist-panel.js";
 import { EXTERNAL_DATA_REASON, EXTERNAL_DATA_VERDICT, externalDataEscalation, externalDataRunResult, parseExternalDataUnreachable } from "../../lib/block-reason.js";
-import { type DaemonFreshness, type WorkerBoundaryCheckpoint, keptRunHeadRef, pendingWorkerBoundaryHandoffs, unpushedRunHeadKeptRow } from "../../lib/daemon.js";
+import { type DaemonFreshness, type UnpushedHeadCause, type WorkerBoundaryCheckpoint, keptRunHeadRef, pendingWorkerBoundaryHandoffs, unpushedRunHeadKeptRow } from "../../lib/daemon.js";
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup } from "../../lib/worker-containment.js";
 import { sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "../../lib/tmp.js";
 import { IMAGE_BUILD_SHA_PATH } from "../../lib/deployer.js";
@@ -134,7 +134,7 @@ import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "../../lib/
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
 import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
-import { gitPushRunBranchAsync, pushWithAuthRetry, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
+import { gitPushRunBranchAsync, pushRefusedForSecret, pushWithAuthRetry, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
 import { FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, type DrainLockHandle } from "../../lib/drain-lock.js";
@@ -150,6 +150,7 @@ import { resolveOwnerRepoAtAsync } from "../../lib/owner-repo.js";
 import { managedCheckoutInstallEscalation, stagedInstall, type StagedInstallFailure } from "../../lib/staged-install.js";
 import { buildIntoStore, childEntryStoreRoot } from "../../lib/child-entry-store.js";
 import { buildEngineAfterStore } from "../../lib/engine-tree.js";
+import { fillFromStoredEngine } from "../../lib/compiled-source-store.js";
 import { chainAbortSignal } from "../../lib/run-child.js";
 import { type RollupCheck, fetchCiFailuresAsync, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
 
@@ -5470,11 +5471,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     return /^[0-9a-f]{40}$/.test(pushed) && pushed !== restoredCheckpoint.headSha
       ? { ...restoredCheckpoint, branch, headSha: pushed } : restoredCheckpoint;
   };
-  const keepUnpushedRunHead = (stage: string): void => {
+  const keepUnpushedRunHead = (stage: string, cause?: UnpushedHeadCause): void => {
     try {
       const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
       hostWorktreeGit(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
-      log("implement.checkpoint_kept", unpushedRunHeadKeptRow(taskId, branch, headSha, stage));
+      log("implement.checkpoint_kept", unpushedRunHeadKeptRow(taskId, branch, headSha, stage, cause));
     } catch (error) {
       log("implement.checkpoint_keep_unproven", { task_id: taskId, failed_stage: stage, error: String((error as Error)?.message ?? error) });
     }
@@ -6039,7 +6040,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     storeRoot: childEntryStoreRoot(config.root),
     log,
     liveTrees: () => listRegisteredWorktrees(repoDir).map(({ path }) => path),
-  }).then((stored) => buildEngineAfterStore(worktreePath, join(config.root, "state"), childEntryStoreRoot(config.root), stored, log));
+  }).then((stored) => buildEngineAfterStore(worktreePath, join(config.root, "state"), childEntryStoreRoot(config.root), stored, log).then(() => fillFromStoredEngine(config.root, stored, log)));
   // W1-T2626: worktreeAdd reports each unreadable remote head. Fold those rows into a streak
   // signal so a reader can distinguish persistent lack of measurement from one miss. Diagnostic only.
   const uncheckableStreak = detectWorktreeBaseUncheckableStreak(readLedgerLines(ledgerPath));
@@ -6577,6 +6578,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       } catch (error) {
         log("verdict", { verdict: "no_pr", reason: "restart_checkpoint_failed", waiting_on: waitingOn,
           detail: String((error as Error)?.message ?? error), branch, cost_usd: costUsd, ...terminalVerdictFields(impl) });
+        // W1-T18479: the next run resumes this head, and the gate's own scan makes the finding a repair round.
+        if (pushRefusedForSecret(error)) keepUnpushedRunHead("restart_checkpoint", { cause: "secret-refused", built: atPreopen });
         return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
       }
       const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
@@ -8516,6 +8519,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T4655: the run DID end, so it gets ONE terminal row naming the harness cause.
     endThrownRun(log, verdictWritten, "run.error", err, costUsd);
     if (failedThroughThrow && runErrorCause(err) === "push-auth-refused" && !prOpened) keepUnpushedRunHead("run.error");
+    else if (failedThroughThrow && !prOpened && pushRefusedForSecret(err)) keepUnpushedRunHead("run.error", { cause: "secret-refused", built: true });
     else if (failedThroughThrow) keepCheckpointOnFailedExit("run.error", { failed_cause: runErrorCause(err) });
     // Reclaim the worktree even on an unexpected throw — a dead run must not
     // leave debris that blocks the next one (start-of-run prune is the backstop,

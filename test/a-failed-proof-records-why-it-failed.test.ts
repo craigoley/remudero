@@ -173,7 +173,7 @@ test("W1-T18455 criterion 4: the row of a posted review names the time its proof
   // The line's own row says how long the proof stood in it, so the review's row must name that time, not just some time.
   const line = readFileSync(join(dir, "Remudero", "state", "ledger.ndjson"), "utf8").trim().split("\n")
     .map((row) => JSON.parse(row) as { step: string; wait_ms: number; pr_url: string | null }).filter((row) => row.step === "proof.cpu_admission_wait");
-  assert.deepEqual(line.map((row) => row.pr_url), [null], "setup: this review's one proof stood in line once");
+  assert.deepEqual(line.map((row) => row.pr_url), [prUrl], "setup: this review's one proof stood in line once");
   const stood = line[0]!.wait_ms, waited = posted[0]!.proof_wait_ms as number;
   assert.ok(stood >= 100, `setup: the proof waited ${stood} ms`);
   assert.ok(waited >= stood && waited <= stood + 1_000, `the review's row says ${waited} ms, the line says ${stood} ms`);

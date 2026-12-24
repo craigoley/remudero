@@ -77,7 +77,7 @@ import { singleFlightSpoolDrain, startSpoolDrainTimer, withEscalationSpoolDrain 
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { instanceRegistryRuntimePresent, ledgerSelectedRegistryReadTimeouts, selectedInstanceRegistryEnvPath, withInstanceRegistryRuntime } from "../../lib/instance-registry-selection.js";
 import { escalate, escalateWithJudge, escalationIssueRepositories, realEscalationJudge, ghIssueGateway, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type EscalationJudgeVerdict } from "../../lib/escalate.js";
-import { boardPrsRestArgs, createGhCallPacer, prStateFromRest, singlePrRestArgs, type RestPullRow } from "../../lib/open-prs-rest.js";
+import { boardPrsRestArgs, createGhCallPacer, openPrsRestArgs, prStateFromRest, singlePrRestArgs, type RestPullRow } from "../../lib/open-prs-rest.js";
 import { buildMainHealthRung } from "../../lib/main-health-rung.js";
 import { ghEscalationAnswerGateway } from "../../lib/escalation-answers.js";
 import { feedbackLandingSweepRungs, stagedTaskFiles, type LandingReviewRequest } from "../../lib/feedback-landing.js";
@@ -1089,12 +1089,20 @@ type RunBranchAsyncExec = (cmd: string, args: string[], opts: { encoding: "utf8"
 
 /** The production ports of {@link releaseFinishedHolds}: the sealed ops landing, core's pull requests and the operator's alerts. */
 export function daemonHoldRelease(o: {
-  destination: HoldReleasePorts["destination"]; openPullRequests: HoldReleasePorts["openPullRequests"]; coreCheckout: string; stateRoot: string; owner: string; repo: string;
+  destination: HoldReleasePorts["destination"]; openPullRequests: HoldReleasePorts["openPullRequests"]; openPullRequestsReadAtMs: HoldReleasePorts["openPullRequestsReadAtMs"]; coreCheckout: string; stateRoot: string; owner: string; repo: string;
   ledgerPath: string; runId: string; log: HoldReleasePorts["log"];
 }, io: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & { issues?: AsyncIssueGateway; fetch?: (args: string[]) => Promise<unknown> } = {}): HoldReleasePorts {
   const { issues, fetch = ghJsonAsync, ...landing } = io;
   return {
-    destination: o.destination, openPullRequests: o.openPullRequests, coreCheckout: o.coreCheckout, log: o.log,
+    destination: o.destination, openPullRequests: o.openPullRequests, openPullRequestsReadAtMs: o.openPullRequestsReadAtMs, coreCheckout: o.coreCheckout, log: o.log,
+    readOpenPullRequests: async () => {
+      try {
+        const rows = await fetch(openPrsRestArgs(o.owner, o.repo)) as RestPullRow[];
+        return rows.map((row) => ({ number: row.number, headRefName: row.head?.ref }));
+      } catch {
+        return undefined; // unreadable: this pass goes by the daemon's older list
+      }
+    },
     pullRequest: async (number) => {
       try {
         const row = await fetch(singlePrRestArgs(o.owner, o.repo, number)) as RestPullRow;
@@ -2232,6 +2240,7 @@ export async function daemonCommand(
   // The open rows `projectPlan` observed this pass, kept for the observed-scope producer below:
   // the SAME batch the WIP governor counts, never a second read.
   let lastOpenRows: readonly PrRef[] | undefined;
+  let lastOpenRowsAtMs: number | undefined;
   const refreshMerged: (planOverride?: Plan) => MergedSet = (planOverride = activePlanRef.current) => {
     if (freshReadGeneration(tickReadGeneration, { consumer: "refresh_merged", log })) {
       const projection = lastProj;
@@ -2246,7 +2255,7 @@ export async function daemonCommand(
       planOverride,
       { ledgerPath, github: projectionGithub, skipUncreditedBuildWarning: true,
         creditOverridePath: planCreditOverridePath(targetCheckoutRoot),
-        observeOpenPrCount: (rows) => { lastOpenRows = rows; boardOpenPrCount.observe(rows); } },
+        observeOpenPrCount: (rows) => { lastOpenRows = rows; lastOpenRowsAtMs = systemClock.now(); boardOpenPrCount.observe(rows); } },
       statusPath,
     );
     lastProj = proj;
@@ -2613,7 +2622,7 @@ export async function daemonCommand(
   const holdReadiness = startHoldReadinessObserver({
     planCheckout: holdCatalog()?.checkoutDir ?? daemonTargetCheckoutRoot(target, config.root), creditCheckouts: [repoRoot], log,
   });
-  const holdRelease = startHoldRelease(daemonHoldRelease({ destination: holdCatalog, openPullRequests: () => lastOpenRows,
+  const holdRelease = startHoldRelease(daemonHoldRelease({ destination: holdCatalog, openPullRequests: () => lastOpenRows, openPullRequestsReadAtMs: () => lastOpenRowsAtMs,
     coreCheckout: repoRoot, stateRoot: config.root, owner: self.owner, repo: self.repo, ledgerPath, runId, log }));
   cleanup.push({ resource: "hold_readiness_observer", close: () => holdReadiness.close() }, { resource: "hold_release", close: () => holdRelease.close() });
 
@@ -3086,6 +3095,7 @@ export async function daemonCommand(
       lastProj = projection;
       boardOpenPrCount.reset();
       lastOpenRows = snapshot.facts.openBranches;
+      lastOpenRowsAtMs = snapshot.publishedAtMs;
       boardOpenPrCount.observe(lastOpenRows);
       lastPublishedRead = { atMs: snapshot.publishedAtMs,
         merged: new Set(snapshot.facts.projection.filter(([, value]) => value.merged).map(([id]) => id)) };

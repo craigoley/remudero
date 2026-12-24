@@ -124,6 +124,7 @@ import {
   expediteReason,
   logExpeditePastWip,
   logExpeditePastWipSettled,
+  operatorBuildRoutedLogger,
   wipOnlyHold,
 } from "./drain.js";
 import { queueJudgeAvailability } from "./queue-judge-gardener.js";
@@ -707,9 +708,14 @@ export interface WorkerBoundaryCheckpoint {
 
 export const keptRunHeadRef = (branch: string): string => `refs/rmd-kept/${branch}`;
 
-export function unpushedRunHeadKeptRow(taskId: string, branch: string, headSha: string, stage: string): Record<string, unknown> {
-  return { task_id: taskId, source_branch: branch, head_sha: headSha, failed_stage: stage, failed_cause: "push-auth-refused",
-    resume_at: "push", resume_phase: "preopen", pushed: false, kept_ref: keptRunHeadRef(branch) };
+/** W1-T18479: why an unpushed head was kept, and whether its build had reached the pre-open gate. */
+export interface UnpushedHeadCause { cause: "push-auth-refused" | "secret-refused"; built: boolean }
+
+export function unpushedRunHeadKeptRow(
+  taskId: string, branch: string, headSha: string, stage: string, { cause, built }: UnpushedHeadCause = { cause: "push-auth-refused", built: true },
+): Record<string, unknown> {
+  return { task_id: taskId, source_branch: branch, head_sha: headSha, failed_stage: stage, failed_cause: cause,
+    ...(built ? { resume_at: "push", resume_phase: "preopen" } : { resume_at: "implement" }), pushed: false, kept_ref: keptRunHeadRef(branch) };
 }
 
 const checkpointPhase = (row: Record<string, unknown>): { resumePhase?: "preopen" } =>
@@ -6308,6 +6314,8 @@ export async function runDaemon(
   const circuitEscalated = new Set<string>();
   // W1-T10348: each (task, reason) a released task was filtered under, so a stable filter is named once per process.
   const releasedFilteredNamed = new Set<string>();
+  // W1-T13159: the drain's own routing row, kept for this process: a held task is named once per contract, not per tick.
+  const operatorBuildRouted = operatorBuildRoutedLogger(new Set(), log, preDispatchContractRevision);
   const pauseHoldGovernorStates = new Map<string, PauseHoldGovernorState>();
   // W1-T4685: this run's own repeated-observation tracker — never a module-level singleton, so two
   // unrelated `runDaemon` calls in the same test process never share rows. Alongside (never instead
@@ -11216,6 +11224,8 @@ export async function runDaemon(
       // injected and the parse hoisted (W1-T916).
       ...runBranchDispatchOpts(runBranchStateThisTick, planOnlyReceiptsThisTick, log, reportedRunBranchReleases),
       onFiltered: releasedFilteredLogger(tickReleases, releasedFilteredNamed, idleReasons.onFiltered, log),
+      // A closed record meets the same filter first, but it waits for no build. The lane refill inherits this too.
+      onOperatorBuildRouted: (t) => { if (t.status === "queued") operatorBuildRouted(t); },
       // W1-T10348: the daemon's selector never had a released set, so every released verify:human task
       // was filed under verify-not-auto. The lane refill inherits it through its spread of this literal.
       releasedIds: tickReleases.ids,
