@@ -182,7 +182,9 @@ test("a healthy instance raises nothing", (t) => {
 
   w.tick();
 
-  assert.deepEqual(calls, [], "no gh call at all");
+  // W1-T17725: a gateway that just started asks once whether an earlier one left this instance's page open.
+  w.tick();
+  assert.deepEqual(calls.map((args) => args[0]), ["api"], "one read of the open pages, and no write");
   assert.deepEqual(ledgerSteps(f.ledgerPath), []);
   const [judged] = evaluateFleetLiveness(livenessInstances({ registryPath: f.registryPath, stateBase: f.stateBase }), readLivenessRows, NOW);
   assert.equal(judged.state, "up");

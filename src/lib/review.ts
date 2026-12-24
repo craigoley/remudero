@@ -866,6 +866,8 @@ export interface ReviewEvidence {
   /** The review's ledger and monotonic deadline for adaptive proof limits. */
   proofLedgerPath?: string;
   proofDeadlineMs?: number;
+  /** W1-T18395: the review these proofs run for. Their wait, run and phase rows carry its run id and pull request. */
+  proofReview?: ProofReview;
   signal?: AbortSignal;
   /** W1-T3525: reuse caller-resolved owner/repo (e.g. resolveDaemonTarget, W1-T1062), never re-derive.
    * Absent retains the legacy unconditional two local suite roots. */
@@ -1367,6 +1369,8 @@ export interface WhitelistedProof {
   executionDurationMs?: number;
   /** W1-T14036: milliseconds this run waited on a dependency install; absent when it waited on none. */
   dependencyInstallMs?: number;
+  /** W1-T17820: whether a proof that could not load was run again or not; absent when it loaded. */
+  loadRerun?: "ran" | "skipped";
 }
 
 const TEST_PATH_RE = /\btest\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?\b/;
@@ -3171,25 +3175,38 @@ export type AsyncProofExecutor = (whitelisted: WhitelistedProof, cwd: string) =>
 /** W1-T15002: CPU admission time this process's proof children spent waiting, read off their wait rows. */
 let proofCpuWaitMs = 0;
 
-/** W1-T15002: each wait is ledgered under the review lane's sender, SWEEP, and added to the reviews' wait total. */
+/** The review a proof runs for, as its ledger rows name it. */
+export interface ProofReview { runId: string; prUrl: string }
+/** W1-T18395: that review, carried to the waits of each proof it starts. */
+const proofReview = new AsyncLocalStorage<ProofReview>();
+
+/** W1-T15002: each wait is ledgered under the review lane's sender, SWEEP, and added to the reviews' wait total.
+ *  W1-T18395: it carries the review's own run id and pull request; a proof with no known review keeps the shared id. */
 export function recordProofCpuWait(step: string, fields: Record<string, unknown>): void {
   if (step === PROOF_CPU_ADMISSION_WAIT_STEP && typeof fields.wait_ms === "number") proofCpuWaitMs += fields.wait_ms;
   try {
-    appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), { run_id: "review-proof-cpu", task_id: "SWEEP", step, ...fields });
+    appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), {
+      run_id: proofReview.getStore()?.runId ?? "review-proof-cpu", task_id: "SWEEP", step, ...fields });
   } catch (error) {
     console.error(`review: a proof admission wait was not recorded: ${installFailure(error)}`);
   }
 }
 
-/** W1-T18016: a review waiting for a test slot says so when the wait starts, not only when it ends: the first
- *  `test_slot.waiting` row of a wait names its holders, so it goes to the ledger too, with the checkout under review. */
+/** The rows of a proof's wait for a test slot that go to the ledger. W1-T18016: `waiting` when the wait starts, with the
+ *  slot's holders. W1-T18395: the row that ends it, with `waitedMs`; a proof that got a slot at once writes neither. */
+const PROOF_SLOT_WAIT_STEPS: ReadonlySet<unknown> = new Set(["test_slot.waiting", "test_slot.acquired", "test_slot.wait_bound_exceeded"]);
+
+/** The pull request a proof runs for: its review's, else its lane's. */
+const proofPrUrl = (): string | null => proofReview.getStore()?.prUrl ?? reviewLanePr.getStore()?.prUrl ?? null;
+
+/** Prints a slot row, and ledgers one of a wait with the checkout under review. */
 function logProofSlotWait(line: string, checkout: string): void {
   process.stderr.write(`${line}\n`);
   let row: Record<string, unknown>;
   try { row = JSON.parse(line) as Record<string, unknown>; }
   catch { return; /* Reason: a line that is not a JSON row was printed above and names no wait to record. */ }
   const { step, ...fields } = row;
-  if (step === "test_slot.waiting") recordProofCpuWait(step, { ...fields, checkout, pr_url: reviewLanePr.getStore()?.prUrl ?? null });
+  if (typeof step === "string" && PROOF_SLOT_WAIT_STEPS.has(step)) recordProofCpuWait(step, { ...fields, checkout, pr_url: proofPrUrl() });
 }
 
 /** The time a review stands still: at least one of its proofs waits for a CPU place or a test slot, and none runs. Proofs
@@ -3275,8 +3292,8 @@ async function spawnPreparedProofAsync(command: string, args: readonly string[],
 /** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. W1-T18450: a
  *  review no sweep admitted has none, so its proofs count from its start. */
 function reviewProofCpuPorts(): ProofCpuAdmissionPorts {
-  const prUrl = reviewLanePr.getStore()?.prUrl;
-  return { turnAtMs: reviewLanePr.turnAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl ?? null }) };
+  const prUrl = proofPrUrl();
+  return { turnAtMs: reviewLanePr.turnAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl }) };
 }
 
 export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith(
@@ -3761,6 +3778,25 @@ export function refreshProofToolchain(
       try { remove(backup, { recursive: true, force: true }); }
       catch (error) { console.error("review toolchain old-install cleanup failed", error); }
     }
+  }
+}
+
+/** W1-T17820: what identifies the shared install a proof run loads from, when {@link refreshProofToolchain} would leave it
+ *  alone: a borrowed dependency generation, or an install whose marker matches its own lockfile. Undefined when a refresh
+ *  could change the install, or when that cannot be told. */
+function settledToolchain(cwd: string): string | undefined {
+  if (!reviewerOwnedCheckouts.has(resolve(cwd))) return undefined;
+  try {
+    const link = join(cwd, "node_modules");
+    if (!lstatSync(link).isSymbolicLink()) return undefined;
+    const modules = realpathSync(link), root = dirname(modules);
+    const identity = `${modules}\0${statSync(modules).ino}`;
+    if (existsSync(join(root, "ready.json"))) return identity;
+    const hash = hashInstallInputs(root);
+    return readFileSync(installHashMarkerPath(root), "utf8").trim() === hash ? `${identity}\0${hash}` : undefined;
+  } catch (error) {
+    // Carried, not erased: an unreadable install answers "cannot be told", and the caller runs the proof again.
+    return undefined;
   }
 }
 
@@ -4772,6 +4808,7 @@ export async function execWhitelistedProofAsync(
 ): Promise<ReturnType<ProofExecutor>> {
   const { signal } = whitelisted;
   signal?.throwIfAborted();
+  if (!deps.loadRetried) delete whitelisted.loadRerun;
   if (whitelisted.fileState) {
     return executeFileStateCheckAsync(whitelisted.fileState, cwd, proofTrackedGrep(whitelisted));
   }
@@ -4819,6 +4856,7 @@ export async function execWhitelistedProofAsync(
   delete whitelisted.proofCacheRelease;
   const cache = ownedVitestCache(whitelisted, cwd, args);
   if (cache !== undefined) args = argsWithOwnedCache(args, cache);
+  const installBefore = whitelisted.nameFiltered && !deps.loadRetried ? settledToolchain(cwd) : undefined;
   let output: string | undefined;
   let failure: unknown;
   try {
@@ -4843,6 +4881,12 @@ export async function execWhitelistedProofAsync(
     });
   } catch (error) {
     if (!(error instanceof ProofCannotLoadError) || deps.loadRetried) throw error;
+    if (installBefore !== undefined && MISSING_IMPORT_RE.test(error.loadOutput ?? "") && settledToolchain(cwd) === installBefore) {
+      // W1-T17820: the refresh would change nothing, so a second run would miss the same import.
+      whitelisted.loadRerun = "skipped";
+      throw error;
+    }
+    whitelisted.loadRerun = "ran";
     if (deps.refreshToolchain) deps.refreshToolchain(cwd);
     else await refreshProofToolchainAsync(cwd);
     return execWhitelistedProofAsync(whitelisted, cwd, timeoutMs, spawn, { ...deps, loadRetried: true });
@@ -4960,6 +5004,8 @@ function nodeTestTimedOutOnly(stdout: string): string | undefined {
 }
 
 export const MODULE_LOAD_ERROR_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND/i;
+/** W1-T17820: a file, package or export the checkout does not have. It stays missing while the files and install do. */
+export const MISSING_IMPORT_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND|does not provide an export named/i;
 function recordLoadError(w: WhitelistedProof, output: string): void {
   w.loadError = output.split("\n").find((line) => MODULE_LOAD_ERROR_RE.test(line))?.trim().slice(0, 180) ?? "test files failed to load";
 }
@@ -6905,6 +6951,8 @@ export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
   task: { id: string; sourcePath?: string; sealedRecord?: string }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
+  /** W1-T18395: this review's run, which its proofs' rows carry. */
+  runId?: string;
   /** W1-T16875: told the name of each awaited read as it starts ({@link REVIEW_DECISION_STEP}). */
   onStep?: (name: string) => void;
 }): Promise<{ decisionDigest: string; judge: (evidence: ReviewEvidence) => Promise<ReviewVerdict>;
@@ -6952,6 +7000,7 @@ export async function preparePromisedReviewDecision(args: {
         taskNarrative: reviewTaskNarrative(input),
         priorInconclusiveLoads, priorInconclusiveStartLoads,
         proofLedgerPath: ledgerPath, proofDeadlineMs,
+        ...(args.runId === undefined ? {} : { proofReview: { runId: args.runId, prUrl } }),
         ...(useDefault ? { asyncExecProof: defaultProofExecutor } : {}),
       });
       if (!useDefault) return verdict;
@@ -7400,7 +7449,7 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
   Pick<ProofExecutionMemo, "uniqueRuns" | "reuses"> & { observations: () => readonly AsyncProofExecutionObservation[] } {
   type Observation = ({ outcome: ReturnType<ProofExecutor>; matchedLines?: string[];
     loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } |
-    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord };
+    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord; loadRerun?: WhitelistedProof["loadRerun"] };
   const observations = new Map<string, Promise<Observation>>();
   const records: AsyncProofExecutionObservation[] = [];
   let uniqueRuns = 0, reuses = 0;
@@ -7416,13 +7465,13 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
         return { outcome, matchedLines: whitelisted.matchedLines?.slice(), loadError: whitelisted.loadError,
           failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
-          cancellationOnly: whitelisted.cancellationOnly, load: record.load };
+          cancellationOnly: whitelisted.cancellationOnly, load: record.load, loadRerun: whitelisted.loadRerun };
       } catch (error) {
         record.error = String((error as Error)?.message ?? error).slice(0, STATUS_DESC_MAX);
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
         // W1-T14952: a run that concluded nothing (a timeout, a signal) still keeps its own output tail.
         return { error: error, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
-          load: record.load };
+          load: record.load, loadRerun: whitelisted.loadRerun };
       }
     };
     let identity: string;
@@ -7448,6 +7497,8 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     } else reuses++;
     const prior = await observation;
     whitelisted.executionLoad = prior.load;
+    // W1-T17820: a reused result still says whether its run was repeated.
+    whitelisted.loadRerun = prior.loadRerun;
     if ("error" in prior) {
       whitelisted.failureOutput = prior.failureOutput;
       whitelisted.failureTail = prior.failureTail;
@@ -8173,18 +8224,20 @@ function proofExecutionRowOutcome(observation: ProofObservation): Record<string,
 const PROOF_PHASE_STEP = "review.proof_phase";
 let proofPhases = 0;
 
-/** W1-T14036: the proof phase's timing rows, written only for a review of a checkout the reviewer cut. */
+/** W1-T14036: the proof phase's timing rows, written only for a review of a checkout the reviewer cut, under that
+ *  review's run id (W1-T18395). */
 function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined, repository: string | undefined): {
   executions: (fold: number, slots: number, results: readonly ProofExecutionResult[]) => void;
   phase: (folds: number, outcome: "converged" | "not_converged" | "aborted") => void;
 } {
-  const head = evidence.headCheckoutDir!;
+  const head = evidence.headCheckoutDir!, review = evidence.proofReview;
   const phase = `${process.pid}-${++proofPhases}`, startedMs = performance.now();
   let executions = 0, maxSlots = 0;
   const append = (row: Record<string, unknown> & { step: string }): void => {
     if (ledger === undefined) return;
     try {
-      appendLedger(ledger, { run_id: "review-proof-phase", task_id: "SWEEP", phase, head_checkout: head, ...row });
+      appendLedger(ledger, { run_id: review?.runId ?? "review-proof-phase", task_id: "SWEEP",
+        ...(review === undefined ? {} : { pr_url: review.prUrl }), phase, head_checkout: head, ...row });
     } catch (error) {
       console.error(`review: a ${row.step} row was not recorded: ${installFailure(error)}`);
     }
@@ -8199,6 +8252,7 @@ function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined
         ...(whitelisted.executionDurationMs === undefined ? {} : {
           repository, proof_text: whitelisted.proofText, duration_ms: whitelisted.executionDurationMs,
         }),
+        ...(whitelisted.loadRerun === undefined ? {} : { load_rerun: whitelisted.loadRerun }),
         ...(whitelisted.timing?.rerunAfterLimitMs === undefined ? {} : { rerun_after_limit_ms: whitelisted.timing.rerunAfterLimitMs }),
         slots, ...proofExecutionRowOutcome(observation),
       });
@@ -8243,8 +8297,11 @@ export async function judgeReviewAsync(
   const missingExportNotes = new Map<string, string | undefined>();
   const keyOf = (w: WhitelistedProof, cwd: string) => JSON.stringify([cwd, w.command, [...w.args], w.minMatches?.toString(), w.absent === true,
     w.kind === "test" && ledger !== undefined && repository !== undefined ? w.proofText : undefined]);
-  const asyncExec = memoizeAsyncProofExecutor(evidence.asyncExecProof ??
-    (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync), evidence.sampleLoad);
+  const execProof: AsyncProofExecutor = evidence.asyncExecProof ??
+    (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync);
+  const review = evidence.proofReview;
+  const asyncExec = memoizeAsyncProofExecutor(
+    review === undefined ? execProof : (w, cwd) => proofReview.run(review, () => execProof(w, cwd)), evidence.sampleLoad);
   // The first fold requests head runs. A passing head may request a base run in the next fold.
   // No proof is launched until the existing judge asks for it, preserving filing carve-outs.
   // W1-T15100: each start-check re-run takes one more pass, so the bound counts them, and W1-T17819's one hosted CI read.
