@@ -185,10 +185,8 @@ test("W1-T11596 criterion 1: a selected private registry gives a read-only Codex
   const claude = fixture(t, "claude", "claude");
   const claudeArgs = { ...claude.args, tools: ["Read", "Grep", "Glob", "Bash"] };
   const claudeSelected = await selected(() => workerApi.workerExecutionForProvider(claudeArgs, "claude"));
-  assert.deepEqual(claudeSelected, workerApi.workerExecutionForProvider(claudeArgs, "claude"), "a Claude resume is unchanged");
-  assert.equal(claudeSelected.resumeSessionId, "original-session");
-  await assert.rejects(selected(() => spawnWorker(claudeArgs)), /worker_resume_not_qualified/);
-  assert.equal(claude.captured.length, 0, "a selected-registry Claude resume is still refused before any call");
+  assert.equal(claudeSelected.resumeSessionId, undefined, "W1-T18741: a selected registry starts Claude fresh too");
+  assert.equal(workerApi.workerExecutionForProvider(claudeArgs, "claude").resumeSessionId, "original-session", "with no selected registry Claude resumes");
   const bare = fixture(t, "codex", "codex");
   bare.args.tools = ["Read", "Grep", "Glob", "Bash"];
   delete bare.args.continuation;
