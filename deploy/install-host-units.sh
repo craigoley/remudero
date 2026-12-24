@@ -1223,6 +1223,56 @@ watchdog_unchanged_tick() {
 WATCHDOG_TICK_SNAPSHOT
 }
 
+# W1-T18350: a parked daemon has no process to check, only the pulse its supervisor writes every five minutes. While that
+# pulse is fresh, the full check runs once an hour, also when main stands still. An old or unreadable input takes the full check
+# at once. The supervisor renews the marker each time it starts the daemon, so a pulse from before the marker is an awake
+# daemon's, and that one keeps the ordinary tick. The core instance keeps every full check: its tick also looks after serve.
+render_parked_tick() {
+  case "${INSTANCE_NAME:-core}" in core) printf '%s\n' 'watchdog_parked_tick() { return 1; }' 'watchdog_note_full_check() { :; }'; return 0 ;; esac
+  cat <<'PARKED_TICK'
+WATCHDOG_FULL_CHECK="$STATE_DIR/state/watchdog-full-check"
+WATCHDOG_FULL_CHECK_EVERY_S=3600
+WATCHDOG_PULSE_FRESH_S=600
+watchdog_container_identity() {
+  docker inspect "$1" --format '{{.Id}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}' 2>/dev/null
+}
+# Healthy full checks only, so a problem is asked about again on the next tick.
+watchdog_note_full_check() {
+  local identity
+  watchdog_healthy || return 0
+  identity="$(watchdog_container_identity "$1")" || return 0
+  printf '%s|%s\n' "$(date +%s)" "$identity" > "$WATCHDOG_FULL_CHECK.new" 2>/dev/null &&
+    mv -f "$WATCHDOG_FULL_CHECK.new" "$WATCHDOG_FULL_CHECK" 2>/dev/null || true
+}
+watchdog_epoch_of() {
+  date -u -d "$1" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%S' "${1%%.*}" +%s 2>/dev/null
+}
+watchdog_parked_tick() {
+  local now checked identity extra line ts pulse marker started
+  [ -f "$STATE_DIR/state/idle-starved.marker" ] || return 1
+  line="$(tail -c 65536 "$STATE_DIR/state/ledger.ndjson" 2>/dev/null | grep -F '"step":"daemon.idle_starved.pulse"' | tail -n 1)" || return 1
+  [ -n "$line" ] || return 1
+  ts="$(printf '%s' "$line" | sed -n 's/^.*"ts":"\([0-9T:.-]*Z\)".*$/\1/p')"
+  marker="$(cat "$STATE_DIR/state/idle-starved.marker" 2>/dev/null)" || marker=""
+  pulse="$(watchdog_epoch_of "${ts:-unreadable}")" || pulse=""
+  started="$(watchdog_epoch_of "${marker:-unreadable}")" || started=""
+  if [ -n "$pulse" ] && [ -n "$started" ] && [ "$pulse" -le "$started" ]; then return 1; fi
+  # Parked, or in doubt: from here on it is this short check or the full one, never the ordinary unchanged-main tick.
+  WATCHDOG_FULL_DUE=1
+  [ -n "$pulse" ] && [ -n "$started" ] || return 1
+  [ ! -e "$STATE_DIR/state/DEPLOY_REQUESTED" ] && [ ! -e "$STATE_DIR/state/DAEMON_CRASH_LOOP" ] || return 1
+  now="$(date +%s)"
+  IFS='|' read -r checked identity extra 2>/dev/null < "$WATCHDOG_FULL_CHECK" || return 1
+  case "$checked" in ''|*[!0-9]*|????????????*) return 1 ;; esac
+  [ -z "$extra" ] && [ "$now" -ge "$checked" ] && [ $((now - checked)) -lt "$WATCHDOG_FULL_CHECK_EVERY_S" ] || return 1
+  case "$identity" in *' running '*) : ;; *) return 1 ;; esac
+  [ "$identity" = "$(watchdog_container_identity "$1")" ] || return 1
+  [ "$now" -ge "$pulse" ] && [ $((now - pulse)) -le "$WATCHDOG_PULSE_FRESH_S" ] || return 1
+  echo "rmd-relaunch: $1 parked, pulse $((now - pulse))s old, last full check $((now - checked))s ago -- nothing to check."
+}
+PARKED_TICK
+}
+
 # W1-T9800: the step must end even when deploy-run wrote its decision and then hung. These
 # proposed bounds exceed the measured longest legitimate tick (3,158s): 3,600s step, 75min unit.
 # The unit leaves 900s for surrounding work, the 30s kill grace and recording the named failure.
@@ -1676,6 +1726,8 @@ $(render_progress_watchdog_ladder)
 
 $(render_watchdog_tick_snapshot)
 
+$(render_parked_tick)
+
 $(render_watchdog_deploy_deadline)
 
 # THE STOP LEVER OUTRANKS THIS SCRIPT, INCLUDING AT BOOT AND FROM THE WATCHDOG.
@@ -1736,8 +1788,10 @@ $(render_serve_memory_tuning)
       --container '${CONTAINER_NAME}' --state-dir "\$STATE_DIR" || true
   fi
   if [ "\$BOOT" -eq 0 ] && recycle_continue_handover '${CONTAINER_NAME}'; then exit 0; fi
-  if [ "\$BOOT" -eq 0 ] && watchdog_unchanged_tick '${CONTAINER_NAME}'; then exit 0; fi
-  rm -f "\$WATCHDOG_SNAPSHOT" 2>/dev/null || true
+  WATCHDOG_FULL_DUE=0
+  if [ "\$BOOT" -eq 0 ] && watchdog_parked_tick '${CONTAINER_NAME}'; then exit 0; fi
+  if [ "\$BOOT" -eq 0 ] && [ "\$WATCHDOG_FULL_DUE" -eq 0 ] && watchdog_unchanged_tick '${CONTAINER_NAME}'; then exit 0; fi
+  rm -f "\$WATCHDOG_SNAPSHOT" "\$STATE_DIR/state/watchdog-full-check" 2>/dev/null || true
   WATCHDOG_UNCHANGED_TICKS=0
   # CONVERGENCE IS LAST AND ONLY WHEN HEALTHY. A DOWN host needs reviving, not tidying, so nothing
   # here runs before the revive decision; boot is excluded because a host coming up is the worst
@@ -1786,6 +1840,7 @@ $(render_serve_memory_tuning)
       watchdog_deploy_run "\$DAEMON_CODE/bin/rmd" deploy-run --image-drift-only --state-root "\$STATE_DIR" \${DEPLOY_SHADOW_ARGS[@]+"\${DEPLOY_SHADOW_ARGS[@]}"})"; then
       printf '%s\\n' "\$watchdog_deploy_out"
       host_alert_clear deploy-run-problem
+      watchdog_note_full_check '${CONTAINER_NAME}'
       # Exit zero also means deferred: cache only the supervisor's confirmed up-to-date result.
       case "\$watchdog_deploy_out" in *'### rmd deploy-run — no-op: up-to-date ('*)
         WATCHDOG_INSTALL="\$(git -C "\$CHECKOUT" rev-parse HEAD 2>/dev/null || true)"

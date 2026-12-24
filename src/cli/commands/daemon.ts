@@ -101,6 +101,7 @@ import { filingDatesFromPlanHistory } from "../../lib/dispatch-value.js";
 import { PLAN_DESTINATION_KINDS, planDestinationRepository, planDestinationPath, resolvePlanDestination, type PlanDestinationRepository } from "../../lib/plan-destination.js";
 import { readOperatorReleaseRecords } from "../../lib/machine-filing-judge.js";
 import { readReleaseLedgerLines } from "../../lib/operator-release.js";
+import { readRunningReviewHeartbeats } from "../../lib/overdue-restart-hold.js";
 import { runnerConfigDigest, terminalPreDispatchRefusalRevisions } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath } from "../../lib/mounts.js";
 import { DEFAULT_RESTART_BOUND_CAPS } from "../../lib/deploy-judge.js";
@@ -3262,6 +3263,7 @@ export async function daemonCommand(
         readLedgerLines: () => readReleaseLedgerLines(ledgerPathFor(config)),
         // W1-T10348: the operator releases rotation cannot shed, beside the ledger they were written to.
         readDurableReleases: () => readOperatorReleaseRecords(dirname(ledgerPathFor(config))),
+        readReviewHeartbeats: () => readRunningReviewHeartbeats(ledgerPathFor(config), systemClock.now()),
         readRestartHistory: () => {
           // W1-T14635: a standby's warm rows answer the boot's last union read and are dropped after it.
           const warm = rotationCache?.hook(DAEMON_RESTART_HISTORY_STEPS, restartHistoryDigests(dirname(ledgerPathFor(config)), OPS_RESTART_HISTORY_STEPS));

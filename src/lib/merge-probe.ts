@@ -335,7 +335,7 @@ export function harnessTypecheck(
     if (!warm) place?.release();
     const room: StaticAdmission | undefined = warm
       ? place?.take(peak) ?? await admitStaticWorkAsync("typecheck:merge-probe", { memoryBytes: peak, ...(place ? { holdsMerge: true } : {}), ...testSlot }) : undefined;
-    const slot = room ?? await acquireTestSlotAsync("typecheck:merge-probe", { memoryBytes: peak, ...testSlot });
+    const slot = room ?? await acquireTestSlotAsync("typecheck:merge-probe", { memoryBytes: peak, ...(place ? { holdsMerge: true } : {}), ...testSlot });
     try {
       if (slot.executionAllowed === false) return { status: null, output: `typecheck NOT_RUN (${slot.note})`, timedOut: false };
       const tight = lowMemoryTypecheckArgs((testSlot?.memoryHeadroom ?? readMemoryHeadroom)(), peak);
