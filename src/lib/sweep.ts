@@ -38171,7 +38171,8 @@ function recordLightPassPick(key: string, prNumber: number, pickedAtMs: number):
   lightPassUnstartedPicks.set(key, { seq, prNumber, pickedAtMs, returned: lightPassReturnedHeads.has(key) });
   return (outcome) => {
     if (outcome === "started") lightPassReturnedHeads.delete(key);
-    if (outcome === "refused") lightPassReturnedHeads.add(key);
+    // A start refused behind a drain is the ending run's too: the drain cleared the rest. An intake hold ends no run.
+    if (outcome === "refused" && (!lightPassRefillsClosed || reviewIntakeHolds.size > 0)) lightPassReturnedHeads.add(key);
     if (lightPassUnstartedPicks.get(key)?.seq === seq) lightPassUnstartedPicks.delete(key);
   };
 }
