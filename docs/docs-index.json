@@ -1418,6 +1418,12 @@
       "grepHint": "W1-T15918 source task and producer/cache provenance"
     },
     {
+      "path": "docs/forensics/w1-t16099-original-failure.md",
+      "title": "W1-T16099 original executor timeout: command and output recovery",
+      "summary": "The original command and raw output of the 60-second executor timeout in run",
+      "grepHint": "W1-T16099 original executor timeout: command and output recovery"
+    },
+    {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",
       "title": "W1-T16152 follow-up: authoritative task record and resolution",
       "summary": "This checkout holds no plan record for W1-T16152; its authoritative record is held in the configured ops catalog.",
