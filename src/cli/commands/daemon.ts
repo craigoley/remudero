@@ -1645,11 +1645,15 @@ export function freshnessRestartLadder(rows: FreshnessRestartValues): { scoreLim
 }
 
 /** W1-T12239: start the first tick's read now. The first call for the same plan takes it while it is fresh; a
- *  changed plan, a failed or stale early read, and every later call read again. One `daemon.first_tick_read` row. */
-function firstTickReadOf<I extends { plan: Plan }, T>(
+ *  changed plan, a failed or stale early read, and every later call read again. One `daemon.first_tick_read` row.
+ *  W1-T18559: private tasks make every tick's plan a new object, so `earlyForOtherPlan` offers the fresh early read to
+ *  review and merging, once, and the caller reads again for dispatch only. `done` writes the row. */
+function firstTickReadOf<I extends { plan: Plan }, T extends { openPrError?: string }>(
   read: (input: I) => Promise<ReadGeneration<T>>, plan: Plan, log: (step: string, extra?: Record<string, unknown>) => void,
   clock: Clock, onEarlyRead: (startedAtMs: number) => void,
-): (input: I) => Promise<ReadGeneration<T>> {
+): ((input: I) => Promise<ReadGeneration<T>>) & {
+  earlyForOtherPlan: (other: Plan) => Promise<{ generation: ReadGeneration<T>; done: () => void } | undefined>;
+} {
   const startedAtMs = clock.now();
   let settledAtMs: number | undefined;
   const early: Promise<{ generation?: ReadGeneration<T>; reason?: string }> = read({ plan } as I)
@@ -1657,10 +1661,14 @@ function firstTickReadOf<I extends { plan: Plan }, T>(
     .catch((error: unknown) => ({ reason: String((error as Error)?.message ?? error).slice(0, 300) }))
     .finally(() => { settledAtMs = clock.now(); });
   let taken = false;
-  return async (input) => {
+  let firstAskedAtMs: number | undefined;
+  const writeRow = (askedAtMs: number, source: string, extra: Record<string, unknown>) =>
+    log("daemon.first_tick_read", { source, first_tick_read_ms: clock.now() - askedAtMs,
+      first_tick_read_overlap_ms: Math.max(0, Math.min(settledAtMs ?? askedAtMs, askedAtMs) - startedAtMs), ...extra });
+  const firstRead = async (input: I): Promise<ReadGeneration<T>> => {
     if (taken) return read(input);
     taken = true;
-    const askedAtMs = clock.now();
+    const askedAtMs = firstAskedAtMs ??= clock.now();
     let source = "plan_changed";
     let reason: string | undefined;
     try {
@@ -1672,11 +1680,21 @@ function firstTickReadOf<I extends { plan: Plan }, T>(
       if (fresh) onEarlyRead(startedAtMs);
       return fresh ?? await read(input);
     } finally {
-      log("daemon.first_tick_read", { source, first_tick_read_ms: clock.now() - askedAtMs,
-        first_tick_read_overlap_ms: Math.max(0, Math.min(settledAtMs ?? askedAtMs, askedAtMs) - startedAtMs),
-        ...(reason === undefined ? {} : { reason }) });
+      writeRow(askedAtMs, source, reason === undefined ? {} : { reason });
     }
   };
+  return Object.assign(firstRead, {
+    earlyForOtherPlan: async (other: Plan) => {
+      if (taken || other === plan) return undefined;
+      const askedAtMs = firstAskedAtMs ??= clock.now();
+      const generation = freshReadGeneration((await early).generation, { consumer: "first_tick_read", clock, log });
+      // A read whose open list failed has nothing for review: the full read below tries that list again.
+      if (taken || !generation || generation.facts.openPrError !== undefined) return undefined;
+      taken = true;
+      onEarlyRead(startedAtMs);
+      return { generation, done: () => writeRow(askedAtMs, "plan_changed", { early_published: true }) };
+    },
+  });
 }
 
 /** Keep auto-triage on the last published open-PR facts while a replacement read is in flight. */
@@ -2360,10 +2378,10 @@ export async function daemonCommand(
   // A loop that ends before its first read (max 0, or STOP at the start) gets no early read.
   const earlyRead = readTick !== undefined && opts.max !== 0 && !checkStop();
   const tickReadClock = clockFromMillisFn(deps.now);
-  const firstTickRead = readTick
-    && (earlyRead ? firstTickReadOf(readTick, plan, log, tickReadClock, (startedAtMs) => {
-      tickReadStartedAtMs = Math.min(tickReadStartedAtMs ?? startedAtMs, startedAtMs);
-    }) : readTick);
+  const ownFirstRead = readTick && earlyRead ? firstTickReadOf(readTick, plan, log, tickReadClock, (startedAtMs) => {
+    tickReadStartedAtMs = Math.min(tickReadStartedAtMs ?? startedAtMs, startedAtMs);
+  }) : undefined;
+  const firstTickRead = ownFirstRead ?? readTick;
 
   // Memoize the open-branch read once per boot after dry-run (W1-T414). The breaker and feedback
   // guard share it. Read lazily so a full board walk stays off the boot path (W1-T2318).
@@ -3110,6 +3128,7 @@ export async function daemonCommand(
       read: firstTickRead,
       // Never the joinable tick read: a full pass that joined a dispatch-only one would be served empty views.
       readForDispatch: readTickFacts,
+      earlyForOtherPlan: ownFirstRead?.earlyForOtherPlan,
       plan: () => activePlanRef.current, previous: () => lastProj,
       observePhases: (phases: ProjectPlanPhases) => { pendingRefreshMergedPhases = phases; },
       invalidate: () => { tickReadGeneration = undefined; tickReadStartedAtMs = tickReadClock.now(); },
