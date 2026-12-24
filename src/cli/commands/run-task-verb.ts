@@ -1044,6 +1044,11 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   productionProgressJudge?: boolean;
   /** Test seam for the pre-open fast gate; production runs `runPreopenGate`, an injected spawn skips it. */
   preopenGate?: (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult>;
+  /** W1-T18531 test seam: runs the gate this body builds, its hosted run included. Set, an injected spawn has that gate too. */
+  preopenGateRunner?: typeof runPreopenGate;
+  /** W1-T18531: told each pre-open gate's result. An entry point that has to know one watches it here and never passes a
+   *  gate of its own, because a second gate has no hosted run. */
+  onPreopenGate?: (worktreePath: string, result: PreopenGateResult) => void;
   /** W1-T15527 test seam for the pre-open reviewer self-check; production uses the host's review-lane spawn. */
   implementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   instanceRegistryTextImpl?: (repoRoot: string) => string | undefined;
@@ -4357,6 +4362,8 @@ export async function runTask(
     /** W1-T7096: the drain and the CLI ask the production LLM progress judge in the fix rung. */
     productionProgressJudge?: boolean;
     preopenGate?: RunTaskBodyOptions["preopenGate"];
+    preopenGateRunner?: RunTaskBodyOptions["preopenGateRunner"];
+    onPreopenGate?: RunTaskBodyOptions["onPreopenGate"];
     implementSelfCheck?: RunTaskBodyOptions["implementSelfCheck"];
     /** Frozen at the executing module boundary by default; trial runners may supply pinned artifacts. */
     benchmarkStackEvidence?: BenchmarkStackEvidence;
@@ -7165,7 +7172,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // The harness runs the fast gate itself before opening the PR; a failing step goes back to the worker once.
     const gateHistory = { stateDir: dirname(ledgerPath), readRows: () => readPreopenGateRows(dirname(ledgerPath)) };
     const hosted = hostedPreopenGateRun(task, { owner, branch }, installRoot);
-    const baseGate = opts.preopenGate ?? (spawnInjected ? undefined : (path: string, signal?: AbortSignal) => runPreopenGate(path, { history: gateHistory, signal, hosted }));
+    const gateRunner = opts.preopenGateRunner ?? (spawnInjected ? undefined : runPreopenGate);
+    const ownGate = opts.preopenGate ?? (gateRunner && ((path: string, signal?: AbortSignal) => gateRunner(path, { history: gateHistory, signal, hosted })));
+    const baseGate = ownGate && (async (path: string, signal?: AbortSignal): Promise<PreopenGateResult> => {
+      const result = await ownGate(path, signal);
+      opts.onPreopenGate?.(path, result);
+      return result;
+    });
     // W1-T10752: while main's merge into the restored checkpoint is open, the gate also refuses a tree that still holds unmerged
     // index entries or conflict markers in a conflicted path, as an ordinary repair round naming each path.
     const reconcilePaths = restoredReconcile?.paths ?? [];
