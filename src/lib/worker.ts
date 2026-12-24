@@ -125,7 +125,7 @@ import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntime
 import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
-import { foreignPackage, hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { foreignPackage, hashInstallInputs, installHashMarkerPath, installHoldsLockedPackages } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
@@ -6118,8 +6118,8 @@ type WorktreePrimeReceipt = DependencyGenerationRefusalReceipt | SeedPrimeChildF
 type WorktreeNodeModulesOutcome = NodeModulesLinkOutcome | { outcome: "refused"; receipt: WorktreePrimeReceipt };
 
 /** Thrown by `worktreeAdd`, only when its caller opts in, instead of linking a SAME-package tree whose install inputs differ
- * from the worktree's (W1-T4193). `reasonClass` is the `blocked_toolchain` tag daemon.ts's `isSpawnInfraBlocked` defers
- * WITHOUT a strike: every daemon installs its install root before a freshness restart, so the mismatch clears. */
+ * from the worktree's and whose own package set could not be installed (W1-T4193, W1-T7813). `reasonClass` is the
+ * `blocked_toolchain` tag daemon.ts's `isSpawnInfraBlocked` defers WITHOUT a strike: every daemon installs its install root before a freshness restart, so the mismatch clears. */
 /** W1-T14916: a consumer whose port returns only a transcript throws this on a `notStarted` result, so its caller can
  *  record a round no worker ran instead of judging an empty transcript as the worker's answer. */
 export class WorkerNotStartedError extends RmdError {
@@ -6187,17 +6187,16 @@ function readPackageName(dir: string): PackageNameRead {
   }
 }
 
-/** The implement lane's pre-link check (W1-T4193). Throws {@link WorktreeNodeModulesRefusedError} only when BOTH
- * package.json files name the SAME package and the install-input hashes differ. A cross-package link (a satellite on core's
- * install root) and an unreadable name are ledgered and left to today's link; a package-less side changes nothing. */
-function assertSamePackageInstallInputs(
-  repoDir: string,
-  worktreePath: string,
-  log: ((step: string, extra?: Record<string, unknown>) => void) | undefined,
-  resolveSource = resolveNodeModulesSource,
-): void {
-  const source = resolveSource(repoDir);
-  if (!source) return;
+/** The implement lane's pre-link check (W1-T4193), for a worktree and an install of the SAME package whose install inputs
+ * differ. W1-T7813: the shared checkout cannot be refreshed while a running worker borrows it, so on 2026-12-24 one changed script
+ * in package.json refused 14 builds until a retrospective ended. An install that holds the locked packages is still linked, and any
+ * other worktree gets the set keyed by its own lock file, returned here; {@link WorktreeNodeModulesRefusedError} is left for a set
+ * that cannot be installed. A cross-package link (a satellite on core's install root) and an unreadable name are ledgered and left
+ * to today's link; a package-less side changes nothing. */
+function samePackageNodeModulesSource(repoDir: string, worktreePath: string, deps: WorktreeAddDepsArg): string | undefined {
+  const log = deps.log;
+  const source = (deps.resolveSource ?? resolveNodeModulesSource)(repoDir);
+  if (!source) return undefined;
   const sourceDir = dirname(source);
   const worktreeName = readPackageName(worktreePath);
   const sourceName = readPackageName(sourceDir);
@@ -6208,9 +6207,9 @@ function assertSamePackageInstallInputs(
       worktree_error: worktreeName.kind === "unreadable" ? worktreeName.error : undefined,
       node_modules_error: sourceName.kind === "unreadable" ? sourceName.error : undefined,
     });
-    return;
+    return undefined;
   }
-  if (worktreeName.kind !== "named" || sourceName.kind !== "named") return;
+  if (worktreeName.kind !== "named" || sourceName.kind !== "named") return undefined;
   if (worktreeName.name !== sourceName.name) {
     log?.("worktree.node_modules_cross_package", {
       worktree_package: worktreeName.name,
@@ -6218,10 +6217,18 @@ function assertSamePackageInstallInputs(
       node_modules_package: sourceName.name,
       node_modules_source: source,
     });
-    return;
+    return undefined;
   }
-  if (hashInstallInputs(worktreePath) !== linkedInstallInputsHash(source)) {
-    throw new WorktreeNodeModulesRefusedError(worktreeName.name, worktreePath, source);
+  if (hashInstallInputs(worktreePath) === linkedInstallInputsHash(source)) return undefined;
+  try {
+    return installHoldsLockedPackages(worktreePath, source)
+      ? undefined
+      : provisionDependencyTree(repoDir, worktreePath, worktreeName.name, deps);
+  } catch (e) {
+    // The failed install is ledgered by name, then the run is deferred without a strike, as every mismatch was before W1-T7813.
+    const stage = (e as { depsStage?: string } | null)?.depsStage ?? "unexpected";
+    log?.("deps.install_failed", { package: worktreeName.name, worktreePath, stage, reason: String((e as Error)?.message ?? e), fallback: null });
+    throw new WorktreeNodeModulesRefusedError(worktreeName.name, worktreePath, source, "failed");
   }
 }
 
@@ -7305,8 +7312,9 @@ export function worktreeAdd(
      * carrying the three-way base reading plus `ref` and `behind`, and on the fail-open branch `worktree.base_uncheckable`. A
      * refusal stays the caller's to ledger, since only the caller decides what it means for dispatch (W1-T2621). */
     log?: (step: string, extra?: Record<string, unknown>) => void;
-    /** W1-T4193: set ONLY by runTaskBody's implement path. Refuses a same-package lockfile mismatch before linking;
-     * absent, every caller keeps the warn-and-link baseline byte-identically. */
+    /** W1-T4193: set ONLY by runTaskBody's implement path. A same-package lockfile mismatch gets its own package set, or is
+     * refused before linking when that set cannot be installed (W1-T7813); absent, every caller keeps the warn-and-link
+     * baseline byte-identically. */
     refuseSamePackageLockfileMismatch?: boolean;
     /** Trusted install resolver, shared by the pre-link check and root provisioning. */
     resolveSource?: (repoDir: string) => string | undefined;
@@ -7398,7 +7406,8 @@ function prepareWorktreeDependencies(
   // …and give that hook the `commitlint` it resolves, or it rejects every commit made here. Must run AFTER the hooksPath line
   // and AFTER the worktree exists, and excluding FIRST keeps the link from ever being visible to git as an untracked file.
   exclude();
-  if (deps.refuseSamePackageLockfileMismatch) assertSamePackageInstallInputs(repoDir, worktreePath, deps.log, deps.resolveSource);
+  const ownSet = deps.refuseSamePackageLockfileMismatch ? samePackageNodeModulesSource(repoDir, worktreePath, deps) : undefined;
+  if (ownSet !== undefined) return ownSet;
   // A satellite on core's install root gets its OWN lockfile-keyed tree instead; every other worktree links exactly as
   // before, through the unchanged call below (W1-T4260).
   return satelliteNodeModulesSource(repoDir, worktreePath, deps);

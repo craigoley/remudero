@@ -67,11 +67,11 @@ const lockedPackages = (path: string): LockedPackages => (JSON.parse(readFileSyn
  * read from the lock npm keeps inside the install. A tree that links a shared install can fall behind or run ahead of it: on
  * 2026-12-23 review trees and an engine tree met the other side of a TypeScript upgrade and every child died at import. Versions
  * and not the marker hash, because a changed script in package.json changes no package. A tree or an install without a lock file
- * is not judged; a lock file that does not parse throws.
+ * is not judged; a lock file that does not parse throws. `modules` names an install the tree does not link yet.
  */
-export function foreignPackage(root: string): string | undefined {
+export function foreignPackage(root: string, modules: string = join(root, "node_modules")): string | undefined {
   const wantedPath = join(root, "package-lock.json");
-  const installedPath = join(root, "node_modules", ".package-lock.json");
+  const installedPath = join(modules, ".package-lock.json");
   if (!existsSync(wantedPath) || !existsSync(installedPath)) return undefined;
   const installed = lockedPackages(installedPath);
   for (const [path, wanted] of Object.entries(lockedPackages(wantedPath))) {
@@ -83,4 +83,14 @@ export function foreignPackage(root: string): string | undefined {
     }
   }
   return undefined;
+}
+
+/** W1-T7813: does the install at `modules` hold exactly the packages `root`'s lock file asks for? {@link foreignPackage} finds a missing
+ *  or different one; a package the lock file no longer names counts too. A side without a lock file proves nothing, so it answers no. */
+export function installHoldsLockedPackages(root: string, modules: string): boolean {
+  const wantedPath = join(root, "package-lock.json");
+  const installedPath = join(modules, ".package-lock.json");
+  if (!existsSync(wantedPath) || !existsSync(installedPath) || foreignPackage(root, modules) !== undefined) return false;
+  const wanted = lockedPackages(wantedPath);
+  return Object.keys(lockedPackages(installedPath)).every((path) => wanted[path] !== undefined);
 }
