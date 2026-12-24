@@ -705,9 +705,14 @@ function chooseOwner(action: FlowAction, search: OwnerSearch, kind: LadderKind):
   });
   const whole = reason.join(":");
   let found = owner ? [{ file: owner.file, hits: 0 }] : [];
-  for (const term of owner || suite !== undefined ? [] : [whole, ...reasonSegments(whole), blocker!]) {
-    found = owned(term);
-    if (found.length) break;
+  // W1-T17830: an owner's name says who holds the cause, not where it is, so no search runs on it. The search stops at the
+  // first term that finds a file a remedy may own; with none, the first term's files stand and are refused by name as before.
+  const names = new Set([...action.price.owners, ...action.charges.map(c => c.owner)]);
+  for (const term of owner || suite !== undefined ? [] : [whole, ...reasonSegments(whole), blocker!].filter(t => !names.has(t))) {
+    const hit = owned(term);
+    const ownable = hit.filter(({ file }) => remedyScopeRefusal(file, kind) === undefined);
+    if (ownable.length) { found = ownable; break; }
+    if (!found.length) found = hit;
   }
   const files = (found.length ? found : (kind.fallbackFiles ?? []).filter(f => search.fileExists(f)).map(file => ({ file, hits: 0 })))
     .sort((a, b) => b.hits - a.hits || a.file.localeCompare(b.file));

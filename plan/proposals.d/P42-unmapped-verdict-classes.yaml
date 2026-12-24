@@ -4,6 +4,8 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # Also its converse (R91): `blocked_inflight` is mapped to `inter-agent` though it is a scheduling deferral, not a
 # failure. Remedy is DEBT line (1).
+# R134: one `blocked_external_data` verdict, a class never mined before, and MAST's first coded `verification` member;
+# no gather section names either run, task or reason, so no cause is published (P48).
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
 status: open

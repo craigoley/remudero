@@ -46,6 +46,7 @@ import { NOW_VIEW_NAME } from "./now-view.js";
 import { cgroupFreeMemory } from "./serve-supervisor.js";
 import type { RouteHandler } from "./service.js";
 import type { EffectiveViewMode } from "./views.js";
+import type { ChildProcessMemory } from "./worker-heaps.js";
 
 export { LEGACY_RELIEF_HEADROOM, SERVE_MEMORY_RELIEVED_STEP, SERVE_MEMORY_SAMPLE_MS, SERVE_MEMORY_STEP };
 export const SERVE_MEMORY_SAMPLE_FAILED_STEP = "serve.memory_sample_failed";
@@ -363,6 +364,8 @@ export interface ServeMemorySample {
   holders: HolderReading[];
   /** rss less the main heap, its external memory and every sized worker heap: what no reading names. */
   unattributed_bytes: number;
+  /** W1-T18664: serve's child processes. They share the container's limit but are outside `rss_bytes`, so no holder names them. */
+  child_processes?: ChildProcessMemory[];
 }
 
 /**

@@ -68,7 +68,7 @@ import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
-import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
+import { ghUnauthorizedError, holdReviewRunLive, keepReviewClaimRenewed, renewReviewClaimOnGitHub, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { countingProofWaits, REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, reviewProofWaits, watchReviewerCheckout } from "../../lib/review.js";
 import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/review.js";
@@ -4109,6 +4109,9 @@ export interface ReviewCommandDeps {
   /** W1-T913: injectable so a test can observe the pending post without a real `gh` spawn — see
    *  `postReviewPending`'s call site below. Defaults to the real {@link postReviewPending}. */
   postReviewPending?: typeof postReviewPending;
+  /** W1-T18701: keeps this command's claim renewed on GitHub until the returned call. Off under the test runner unless
+   *  injected; otherwise {@link claimRenewalForLogin} decides. */
+  renewClaim?: RenewReviewClaim;
   /** W1-T17997 test seam: the trusted read of a posted verdict's record. Default {@link readReviewEvidenceRecord}. */
   readReviewEvidenceRecord?: typeof readReviewEvidenceRecord;
   /** REST reader for the pending claim's combined status and newest history entry. */
@@ -4482,6 +4485,16 @@ export async function withMaterializedWorktree<T>(
       }
     }
   }
+}
+
+type RenewReviewClaim = (claim: Omit<Parameters<typeof renewReviewClaimOnGitHub>[0], "io" | "lockOpts">) => () => void;
+
+/** W1-T18701: a review that posts under a person's login keeps its claim renewed. The fleet's own app does not need it: its
+ *  reviews write their heartbeats into the ledger the sweep reads. */
+export function claimRenewalForLogin(env: NodeJS.ProcessEnv): RenewReviewClaim | undefined {
+  if (env.GH_APP_ID) return undefined;
+  return (claim) => keepReviewClaimRenewed(() => renewReviewClaimOnGitHub(claim),
+    (reason) => console.log(`rmd review: the claim on ${claim.sha.slice(0, 7)} was not renewed — ${reason}`));
 }
 
 /** W1-T16993: `rmd review`'s default reviewer-code reading, of the harness checkout even when `--repo-root` names a product.
@@ -5084,6 +5097,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     host.reviewWorkerLockId(runId), { run_id: runId, reclaim: false });
   // W1-T15804: declared outside the try so the catch below sees whether this command's own claim posted.
   let claimPosted = false;
+  let stopRenewing: (() => void) | undefined;
   let worktreeAwaitingReview: string | undefined;
   try {
     let claimHeld: string | undefined;
@@ -5158,6 +5172,9 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       claimPosted = claim?.posted === true;
       // W1-T14872: the claim beats from its post; runReview's own beats follow from its first phase.
       if (claimPosted) log("review.heartbeat", { pr_number: view.number, head_sha: view.headRefOid, phase: "materialize" });
+      // W1-T18701: a review under a person's login runs where core reads no heartbeat, so its claim on GitHub is renewed.
+      const renewClaim = deps.renewClaim ?? (isTestRunner() ? undefined : claimRenewalForLogin(process.env));
+      if (claimPosted) stopRenewing = renewClaim?.({ owner, repo, sha: view.headRefOid, taskId: reviewKey, runId, ledgerPath });
       // The live sha comes from GitHub: keep only hex digits before it reaches a log line.
       if (claim?.headMoved !== undefined) headMovedBeforeClaim = `the head moved from ${view.headRefOid.replace(/[^0-9a-f]/gi, "")} to ${claim.headMoved.replace(/[^0-9a-f]/gi, "")}`;
       else if (claim !== undefined) claimHeld = claim.passKept ? claim.reason : pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid);
@@ -5527,6 +5544,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     return endClaimOnThrow(e, claimPosted, { ledgerPath, runId, taskId: reviewKey, prUrl: view.url, headSha: view.headRefOid,
       reviewInputDigest: inputDigest, reviewAttemptId });
   } finally {
+    stopRenewing?.();
     try {
       if (worktreeAwaitingReview !== undefined) await withMaterialized(worktreeAwaitingReview, subjectRepoDir, async () => {});
     } finally {
