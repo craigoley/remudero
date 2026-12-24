@@ -36,6 +36,26 @@ test("compressionPinBase is inert once the pin exists at the merge base", () => 
   assert.equal(compressionPinBase(SOURCE, pinUrl, repo.dir), undefined);
 });
 
+test("W1-T18274: compressionPinBase returns the merge-base source for a regression appended to an existing pin", () => {
+  const { repo, pinUrl } = fixture(true);
+  assert.equal(compressionPinBase(SOURCE, pinUrl, repo.dir, "pin, edited"),
+    "// a long\n// explanation\nexport const x = 1;\n");
+});
+
+test("W1-T18274: compressionPinBase is inert once the merge base holds the appended regression", () => {
+  const { repo, pinUrl } = fixture(true);
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  writeFileSync(join(repo.dir, SOURCE), "// short\nexport const x = 2;\n");
+  repo.git("commit", "--quiet", "-am", "a later feature edit");
+  assert.equal(compressionPinBase(SOURCE, pinUrl, repo.dir, "pin, edited"), undefined);
+});
+
+test("W1-T18274: compressionPinBase refuses a regression the committed pin does not hold", () => {
+  const { repo, pinUrl } = fixture(true);
+  writeFileSync(join(repo.dir, PIN), "// pin, edited\n// only in the worktree\n");
+  assert.throws(() => compressionPinBase(SOURCE, pinUrl, repo.dir, "only in the worktree"), /does not hold the regression/);
+});
+
 test("compressionPinBase throws when the merge base cannot be resolved", () => {
   const { repo, pinUrl } = fixture(false);
   repo.git("update-ref", "-d", "refs/remotes/origin/main");

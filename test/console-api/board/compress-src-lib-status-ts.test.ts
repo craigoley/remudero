@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createScanner, SyntaxKind } from "typescript/ast";
-import { compressionPinBase } from "#test/helpers/compression-pin.js";
+import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // For a .ts file, the comment-load measure counts lines starting with //, /*, or *.
@@ -14,25 +14,13 @@ function commentLines(text: string): number {
   return text.split("\n").filter((line) => /^(?:\/\/|\/\*|\*)/.test(line.trim())).length;
 }
 
-function git(args: string[]): { status: number | null; stdout: string; stderr: string } {
-  const r = spawnSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
-}
-
-/** status.ts at the merge-base, while the merge-base does not yet carry the W1-T18274 regression
- *  (this pin file is modified, not added, so compressionPinBase cannot find it). Inert once merged. */
+/** status.ts before W1-T18274, or undefined once main holds this regression. This file predates the task, so
+ *  the regression is named: compressionPinBase finds it by that text and throws if the committed pin lacks it. */
 function preCompressionSource(): string | undefined {
-  const base = git(["merge-base", "origin/main", "HEAD"]);
-  assert.equal(base.status, 0, `git merge-base failed: ${base.stderr}`);
-  const sha = base.stdout.trim();
-  const pin = git(["show", `${sha}:test/console-api/board/compress-src-lib-status-ts.test.ts`]);
-  if (pin.status === 0 && pin.stdout.includes("W1-T18274")) return undefined;
-  const src = git(["show", `${sha}:src/lib/status.ts`]);
-  assert.equal(src.status, 0, `git show failed: ${src.stderr}`);
-  return src.stdout;
+  return compressionPinBase("src/lib/status.ts", import.meta.url, REPO_ROOT, "W1-T18274 pins status.ts to its merge base");
 }
 
-function executableDigest(text: string): string {
+function executableTokens(text: string): Array<[number, string]> {
   const scanner = createScanner(true, undefined, text);
   const tokens: Array<[number, string]> = [];
   const braces: number[] = [];
@@ -55,7 +43,11 @@ function executableDigest(text: string): string {
     previous = scanner.getTokenText();
   }
   assert.ok(tokens.length > 0, "the token corpus must be nonempty");
-  return createHash("sha256").update(JSON.stringify(tokens)).digest("hex");
+  return tokens;
+}
+
+function executableDigest(text: string): string {
+  return createHash("sha256").update(JSON.stringify(executableTokens(text))).digest("hex");
 }
 
 test("W1-T10884: comment compression preserves executable code", () => {
@@ -82,19 +74,35 @@ test("W1-T18274: comment compression preserves executable code", () => {
   assert.notEqual(executableDigest(control), executableDigest(control.replace("text", "changed")));
   assert.notEqual(executableDigest(control), executableDigest(control.replace("https?", "http")));
   const comments = commentLines(source);
-  const before = preCompressionSource();
-  if (before === undefined) return;
+  const pinned = preCompressionSource();
+  // Once main holds this regression there is no compression left to judge, so later feature edits stay free.
+  const before = pinned ?? source;
   assert.equal(executableDigest(source), executableDigest(before),
     "all executable token kinds and spellings must survive");
-  assert.ok(comments < commentLines(before), "comment lines decrease from the PR base");
+  if (pinned !== undefined) assert.ok(comments < commentLines(before), "comment lines decrease from the PR base");
 });
 
 test("W1-T18274: the compressed file keeps its executable tokens", () => {
   const control = "const a = 1; // note\nconst b = `x ${a}`; /* more */";
   assert.equal(executableDigest(control), executableDigest("const a = 1;\nconst b = `x ${a}`;"));
   assert.notEqual(executableDigest(control), executableDigest(control.replace("a = 1", "a = 2")));
-  const before = preCompressionSource();
-  if (before === undefined) return;
   const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
-  assert.equal(executableDigest(source), executableDigest(before), "executable tokens are unchanged");
+  const before = preCompressionSource() ?? source;
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens are unchanged");
+});
+
+test("W1-T18274: one changed statement in a temp copy of status.ts fails the token comparison", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-status-pin-"));
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+  const copy = join(dir, "status.ts");
+  const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
+  const before = executableTokens(preCompressionSource() ?? source);
+  const compareCopy = (text: string) => {
+    writeFileSync(copy, text);
+    assertSameTokens(executableTokens(readFileSync(copy, "utf8")), before, "executable tokens are unchanged");
+  };
+  compareCopy(`// one more comment\n${source}`);
+  const mutated = source.replace(/^ {2}return ([^;\n]+);$/m, "  return [$1];");
+  assert.notEqual(mutated, source, "the control must change one statement");
+  assert.throws(() => compareCopy(mutated), /executable tokens are unchanged\nfirst difference at index \d+/);
 });

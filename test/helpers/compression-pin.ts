@@ -35,8 +35,14 @@ function pinIsTracked(root: string, testPath: string): boolean {
  * ADDS the test at `testUrl` (pass `import.meta.url`), HEAD's committed version when that test is
  * untracked (W1-T11312: it is being added), else `undefined`. A git failure throws
  * rather than reading as "not added", so a missing base never silently disables the comparison.
+ *
+ * A regression APPENDED to a pin file that already exists passes `regression`, a string only that
+ * regression's text holds: the merge-base source is returned while the committed diff adds it, and
+ * `undefined` once the merge base holds it. A committed pin without it compares nothing, so it throws.
  */
-export function compressionPinBase(sourcePath: string, testUrl: string, root = REPO_ROOT): string | undefined {
+export function compressionPinBase(
+  sourcePath: string, testUrl: string, root = REPO_ROOT, regression?: string,
+): string | undefined {
   const realRoot = realpathSync(root);
   const testPath = relative(realRoot, realpathSync(fileURLToPath(testUrl))).split("\\").join("/");
   assert.ok(!testPath.startsWith(".."), `the pin test must live inside ${realRoot}: ${testPath}`);
@@ -46,7 +52,14 @@ export function compressionPinBase(sourcePath: string, testUrl: string, root = R
   if (!pinIsTracked(realRoot, testPath)) return gitOutput(realRoot, ["show", `HEAD:${sourcePath}`]);
   const base = gitOutput(realRoot, ["merge-base", "origin/main", "HEAD"]).trim();
   const added = gitOutput(realRoot, ["diff", "--name-only", "--diff-filter=A", `${base}...HEAD`, "--", testPath]);
-  if (added.trim() !== testPath) return undefined;
+  if (added.trim() !== testPath) {
+    if (regression === undefined) return undefined;
+    const holdsRegression = (revision: string) =>
+      gitOutput(realRoot, ["show", `${revision}:${testPath}`]).includes(regression);
+    if (holdsRegression(base)) return undefined;
+    assert.ok(holdsRegression("HEAD"),
+      `the committed pin ${testPath} does not hold the regression "${regression}", so it compares nothing; commit it first`);
+  }
   return gitOutput(realRoot, ["show", `${base}:${sourcePath}`]);
 }
 
