@@ -18,7 +18,7 @@ import {
   type TaskFileInput, type TaskFilesLandingResult,
 } from "./feedback-landing.js";
 import { isRulingShaped } from "./machine-filing-judge.js";
-import { machineShardFilingRefusal, machineShardHeaderLines, machineShardRisk } from "./machine-filing.js";
+import { MACHINE_SHARD_LINT_OPTIONS, machineShardFilingRefusal, machineShardHeaderLines, machineShardRisk } from "./machine-filing.js";
 import { SESSION_DRAFT_ORIGIN, parseTasksFromYaml, type Plan, type Task } from "./plan.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { lintTask, promoteIntroducedPlanOnlyDiagnostics } from "./task-linter.js";
@@ -158,7 +158,7 @@ function refusalOf(folder: string, text: string, catalog: Plan, staged: readonly
   if (refused !== undefined) return refused;
   // A record that lints only while parked would wait for ever: the judge's release writes `verify: auto` and is linted then.
   const forms = isRulingShaped(task!) ? [task!] : [task!, { ...task!, verify: "auto" as const }];
-  const blocks = forms.flatMap((form) => promoteIntroducedPlanOnlyDiagnostics(lintTask(form, { baseAcceptance: [] }).violations, undefined, true))
+  const blocks = forms.flatMap((form) => promoteIntroducedPlanOnlyDiagnostics(lintTask(form, { ...MACHINE_SHARD_LINT_OPTIONS, baseAcceptance: [] }).violations, undefined, true))
     // That release carries the judge's ruling, which is what machine-author-verify asks for.
     .filter((v) => v.severity === "block" && v.check !== "machine-author-verify").map((v) => `${v.check}: ${v.message}`);
   return blocks.length > 0 ? [...new Set(blocks)].join("; ") : undefined;

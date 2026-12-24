@@ -122,6 +122,7 @@ test("W1-T17902 criterion 3: a refused draft reserves no id and its entry carrie
     [draftOf(), /repeats the title of W1-T7/, twin],
     [draftOf({ acceptance: [{ claim: "it is good", proof: "grep: waveCounter in src/hud.ts" }] }), /grep-proof-bare-identifier/, []],
     [draftOf({ files: ["src/hud.ts", "test/hud/one.test.ts", "test/hud/two.test.ts"] }), /sizing: spans \d distinct/, []],
+    [draftOf({ design: "It counts waves." }), /design-invariant-proof: /, []],
     [draftOf({ files: ["src/not-there.ts"] }), /machine-filing-admission: .*src\/not-there\.ts/, []],
     [`${draftOf()}${draftOf({ title: "Another" })}`, /exactly one task record/, []],
     ["- title: [", /not valid YAML/, []],
