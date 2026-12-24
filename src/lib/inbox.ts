@@ -1511,9 +1511,11 @@ export function classifyProposal(
   if (proposal.automaticRetirement && !purpose || purpose && (!purposeTask || purpose.taskDigest !== inboxMechanicalTaskDigest(purposeTask)))
     return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: mechanical producer task facts changed" }], needsTriageReason: "Mechanical purpose no longer matches current task ownership or criteria" };
   const lifecycle = ctx.retirement?.(proposal);
-  if (held) return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: current task dispatch hold requires operator review" }], needsTriageReason: "Current security or dispatch hold preserves this ask for operator review" };
+  // W1-T13480: a hold left on a finished task's record keeps nothing open once that record closed the ask.
+  const finished = lifecycle !== undefined && !("unknown" in lifecycle) && lifecycle.state === "retired" && lifecycle.finishedByRecord === true;
+  if (held && !finished) return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: current task dispatch hold requires operator review" }], needsTriageReason: "Current security or dispatch hold preserves this ask for operator review" };
 
-  if (lifecycle && !held) {
+  if (lifecycle) {
     if ("unknown" in lifecycle) return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: lifecycle evidence unavailable" }], needsTriageReason: lifecycle.unknown,
       ...(isAgeOnlyInboxInformation(proposal) ? { requiresReview: true as const } : {}) };
     if (lifecycle.state === "retired" && lifecycle.proofKind === "merged-task" &&
