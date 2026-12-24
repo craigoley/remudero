@@ -2822,7 +2822,7 @@
     "test/emissions.test.ts": 12000,
     "test/empty-diff-merge-gate.test.ts": 1300,
     "test/enabled-worktree-dependency-seeds.test.ts": 3000,
-    "test/enforcement-data-carveout.test.ts": 1400,
+    "test/enforcement-data-carveout.test.ts": 86000,
     "test/ensure-deps-mistakes-a-symlink-for-an-install.test.ts": 660,
     "test/entanglement-needs-the-patch.test.ts": 2,
     "test/entanglement-split-dispatches-a-worker.test.ts": 2800,
