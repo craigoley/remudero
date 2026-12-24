@@ -83,6 +83,14 @@ export interface ReframeRecord {
   supersedes?: number[];
 }
 
+/** W1-T18636: one draft `rmd approve` would not file, and why. Written only by the fleet lane, never by a person's press. */
+export interface FilingRefusal {
+  /** The fleet lane's fingerprint of the refused draft. */
+  draft: string;
+  reason: string;
+  fragmentYaml: string;
+}
+
 /** One ACTIVE (not-yet-ratified) proposal the inbox tiers. */
 export interface Proposal {
   /** Source-bound planning conversation. Opening or replying does not request drafting or filing. */
@@ -101,6 +109,8 @@ export interface Proposal {
   conflictsWith?: string[];
   /** Oldest-first reframe history, retained until resolution (P25 iii); empty/absent before any reframe. */
   reframeHistory?: ReframeRecord[];
+  /** W1-T18636: the fleet's own last filing of this proposal, refused because of its draft: new input for the next draft. */
+  filingRefusal?: FilingRefusal;
   /** W1-T2451: board referent for retirement with empty anchors; absent outside the board-review family. */
   originatingItemId?: string;
   /** W1-T2702: imported policy_proposals provenance and verified pin; only stageBundleProposals sets this. */
@@ -366,6 +376,11 @@ export interface DraftedCandidate {
   anchorFingerprint: string;
 }
 
+/** W1-T18636: a draft that would file nothing. It is an answer (nothing is left to file), never something to approve. */
+function draftFilesNoTask(draft: Pick<DraftedCandidate, "fragmentYaml">): boolean {
+  return /^\[\s*\]$/.test(draft.fragmentYaml.replace(/^\s*#.*$/gm, "").trim());
+}
+
 /** Order-independent draft invalidation key; string composition detects anchor-set changes without crypto. */
 export function anchorFingerprint(anchors: EvidenceAnchor[]): string {
   return anchors
@@ -453,7 +468,8 @@ export function draftExclusionForProposal(proposal: Proposal, ctx: DraftSelectio
 }
 
 function draftSelectionRank(proposal: Proposal, drafts: DraftCache): number {
-  return drafts[proposal.id] ? 0 : 1;
+  // W1-T18636: a draft the filing refused waits its turn with the findings never drafted; it takes no slot ahead of them.
+  return drafts[proposal.id] && !proposal.filingRefusal ? 0 : 1;
 }
 
 function rankDraftSelection(proposals: Proposal[], drafts: DraftCache): Proposal[] {
@@ -516,9 +532,11 @@ export function inboxDraftLaneForMount(mount: Mount, capabilities: CapabilityLad
     : { leadDeployment, effort: mount.effort };
 }
 
-/** W1-T13864: a draft's input: anchor fingerprint, reframe count and (W1-T17170) any CodeQL-Snapshot alert set. */
-export function draftInputKey(proposal: Pick<Proposal, "evidenceAnchors" | "reframeHistory"> & { summary?: unknown }): string {
-  const base = `${anchorFingerprint(proposal.evidenceAnchors)}::${(proposal.reframeHistory ?? []).length}`;
+/** W1-T13864: a draft's input: anchor fingerprint, reframe count, (W1-T17170) any CodeQL-Snapshot alert set and
+ *  (W1-T18636) the draft a filing refused. */
+export function draftInputKey(proposal: Pick<Proposal, "evidenceAnchors" | "reframeHistory" | "filingRefusal"> & { summary?: unknown }): string {
+  const refused = proposal.filingRefusal ? `::refused=${proposal.filingRefusal.draft}` : "";
+  const base = `${anchorFingerprint(proposal.evidenceAnchors)}::${(proposal.reframeHistory ?? []).length}${refused}`;
   const alerts = codeqlSnapshotAlerts(proposal.summary);
   return alerts === undefined ? base : `${base}::codeql=${createHash("sha256").update(alerts.join(",")).digest("hex").slice(0, 16)}`;
 }
@@ -690,16 +708,18 @@ export function draftsDueOnDaemon(
     const cached = drafts[p.id];
     const completion = cached?.completion;
     const cachedInput = completion?.snapshot?.proposal;
-    // Legacy drafts carry only anchors (never a CodeQL alert set, W1-T17170). A completion read from disk must identify a valid input.
-    const hasCurrentDraft = completion === undefined
-      ? Boolean(cached && !isDraftStale(cached, p.evidenceAnchors) && codeqlSnapshotAlerts(p.summary) === undefined)
+    // W1-T18636: a draft with no task in it that was cached as clean is no draft; its input is due once more.
+    const emptyCached = cached !== undefined && draftFilesNoTask(cached) && completion?.lintClean !== false;
+    // Legacy drafts carry only anchors (never a CodeQL alert set, W1-T17170, nor a refusal, W1-T18636). A completion read from disk must identify a valid input.
+    const hasCurrentDraft = emptyCached ? false : completion === undefined
+      ? Boolean(cached && !isDraftStale(cached, p.evidenceAnchors) && codeqlSnapshotAlerts(p.summary) === undefined && !p.filingRefusal)
       : completion?.lintClean === true && cachedInput?.id === p.id &&
         Array.isArray(cachedInput.evidenceAnchors) &&
         cachedInput.evidenceAnchors.every(anchor => typeof anchor?.pattern === "string" &&
           (anchor.path === undefined || typeof anchor.path === "string")) &&
         (cachedInput.reframeHistory === undefined || Array.isArray(cachedInput.reframeHistory)) &&
         draftInputKey(cachedInput) === inputKey;
-    if (clean.get(p.id)?.has(inputKey)) {
+    if (!emptyCached && clean.get(p.id)?.has(inputKey)) {
       if (!hasCurrentDraft) ctx?.onMissingCleanDraft?.(p.id, inputKey);
       return false;
     }
@@ -1282,6 +1302,8 @@ export interface ApprovePrCandidate { // W1-T9161: the PR, and the approve proce
   host?: string;
 }
 
+const EMPTY_DRAFT = "[draft-empty] the draft holds no task, so there is nothing to file";
+
 /** Parse a fragment's tasks WITHOUT requiring every `depends_on` to resolve inside it — {@link unmetOutsideDeps}
  *  checks that separately. A schema problem is draft-unclean, not a crash. */
 function safeParseFragment(fragmentYaml: string, proposalId: string): { plan: Plan } | { error: string } {
@@ -1660,6 +1682,8 @@ export function classifyProposal(
   const fragment = verdict.parsed;
   if ("error" in fragment) {
     reasons.push({ predicate: "lint_clean", detail: `draft-unclean: fragment failed to parse — ${fragment.error}` });
+  } else if (fragment.plan.tasks.length === 0) {
+    reasons.push({ predicate: "lint_clean", detail: `draft-unclean: ${EMPTY_DRAFT}` });
   } else {
     const stampLine = composeStampLine(proposal.id, draft.stampLine, fragment.plan.tasks.map((t) => t.id), ctx.clock);
     draft = { ...draft, fragmentYaml: verdict.judged, stampLine };
@@ -1993,6 +2017,25 @@ export function inboxDraftExampleFragmentYaml(): string {
   ].join("\n");
 }
 
+/** W1-T18636: what the drafter is told about its refused draft. "It passes on main" has two causes, so it must say which. */
+function filingRefusalLines(refusal: FilingRefusal | undefined): string[] {
+  if (!refusal) return [];
+  return [
+    "=== YOUR LAST DRAFT WAS REFUSED WHEN IT WAS FILED ===",
+    `The refusal: ${refusal.reason}`,
+    "The refused draft:",
+    refusal.fragmentYaml.trim(),
+    "",
+    "Do not send that draft again; the harness refuses an unchanged one. Read the files the refusal names first.",
+    "If it says a proof already passes on main, find out which is true: the proof was too weak (the work is still open), or the work",
+    "is done. Weak proof: draft the open work with a proof that fails on main. If it names a task that is already filed, draft only",
+    "what that task does not cover, and say in the rationale what differs.",
+    "If nothing is left to file, print an empty list, [], as the fragment, and in STAMP: say what shows it (the file and symbol, or",
+    "the task id). An empty list files nothing and closes nothing. Never invent work to avoid it.",
+    "",
+  ];
+}
+
 export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan, runId: string,
   planIndex: PlanDependsOnIndex = dependsOnIndexFor(proposal, projectPlanRows(currentPlanText))): string {
   const parked = parkedProposalTask(proposal.id, currentPlanText);
@@ -2028,6 +2071,7 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     proposal.summary,
     "",
     ...feedbackBlock,
+    ...filingRefusalLines(proposal.filingRefusal),
     ...(parked ? ["=== EXISTING PARKED SHARD ===", stringifyYaml({ title: parked.title, files: parked.files, acceptance: parked.acceptance }),
       "First check whether releasing this shard as it stands satisfies the proposal and every reframe round.",
       `Whenever the reframe rounds do not ask for different work, print RELEASE: ${parked.id} instead of a FRAGMENT.`,
@@ -2942,6 +2986,7 @@ export function lintDraftedFragment(
   } catch (e) {
     return [{ check: "draft-parse", severity: "block", message: `fragment failed to parse — fix before re-emitting: ${String((e as Error)?.message ?? e)}` }];
   }
+  if (tasks.length === 0) return [{ check: "draft-empty", severity: "block", message: EMPTY_DRAFT }];
   const violations: DraftLintViolation[] = [];
   const opts = draftFilingLintOptions({ moduleExists: pathExists, readGrepProofFile, pathIsDirectory }, knownRepos);
   const directory = (path: string): boolean => path.endsWith("/") || pathIsDirectory(path);
@@ -3132,6 +3177,10 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
     const lintAndRepair = (draft: ParsedDraft, attempt: number): { parsed: ParsedDraft; violations: DraftLintViolation[] } => {
       if (draft.releaseTaskId) return { parsed: draft, violations: [] };
       const linted = lintDraftedFragmentWithRepair(draft.fragmentYaml, proposal.id, draft.stampLine, deps.repoFacts, deps.draftAutofix !== false);
+      if (proposal.filingRefusal && linted.fragmentYaml.trim() === proposal.filingRefusal.fragmentYaml.trim()) {
+        linted.violations.push({ check: "draft-refused-unchanged", severity: "block",
+          message: `this is the draft that filing refused, unchanged: ${proposal.filingRefusal.reason}` });
+      }
       if (linted.repaired.length === 0) return { parsed: draft, violations: linted.violations };
       log("inbox.draft_autofixed", { proposal_id: proposal.id, attempt, repaired: linted.repaired, remaining: linted.violations.length });
       return { parsed: { ...draft, fragmentYaml: linted.fragmentYaml }, violations: linted.violations };
@@ -3277,7 +3326,8 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
         if (!parsed) break; // no markers — nothing to lint or usefully retry (handled below)
         parsed = composeDraftStamp(proposal.id, parsed, deps.clock);
         ({ parsed, violations } = lintAndRepair(parsed, attempt));
-        if (violations.length === 0) break; // lint-clean, or repaired clean — cache it
+        // Lint-clean, or repaired clean: cache it. W1-T18636: an empty list is an answer, so no redraft asks for invented work.
+        if (violations.length === 0 || draftFilesNoTask(parsed)) break;
         if (attempt < MAX_DRAFT_LINT_ATTEMPTS) {
           log("inbox.draft_relint", { proposal_id: proposal.id, attempt, checks: violations.map((v) => v.check), violations: violations.map((v) => v.message) });
           const from = draftWorkerModel(worker);
@@ -3289,7 +3339,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
           prompt = `${promptIndex.text}${promptTail}`;
         }
       }
-      if (deps.escalate && (unreadableCash || (lastWorker && !lastWorker.usageRefusal && (!parsed || violations.length > 0)))) {
+      if (deps.escalate && (unreadableCash || (lastWorker && !lastWorker.usageRefusal && (!parsed || (violations.length > 0 && !draftFilesNoTask(parsed)))))) {
         const reason = unreadableCash ? "allowance-unreadable" : parsed ? "dirty-lint" : "fragment-contract";
         // With no failed fragment there is nothing cited: the escalation keeps the prompt as it stands.
         const tailFragment = relintPromptFragment(promptTail);
@@ -4995,6 +5045,17 @@ export function ratificationShardFiles(
     files.push({ relPath: `plan/tasks.d/${id}${stem ? `-${stem}` : ""}.yaml`, contents: `${block.replace(/\s*$/, "")}\n` });
   }
   return { ok: true, files };
+}
+
+/** W1-T18636: why one approve outcome refused the DRAFT, or undefined when the cause lies elsewhere (an id reservation, a time
+ *  limit, an unmerged dependency). `again` is whether this draft was refused before: a plan-PR preflight can be red because of
+ *  main, so its first refusal of a draft proves nothing about the draft. */
+export function draftRefusalReason(row: Record<string, unknown>, again: boolean): string | undefined {
+  const reason = String(row.error ?? row.reason ?? "");
+  const drafts = row.step === "ratify.approve_refused"
+    ? typeof row.duplicate_of === "string" || (row.state === "not_ready" && reason.includes("draft-unclean:"))
+    : row.step === "approve.error" && (/refusing to file /.test(reason) || (again && /plan-PR preflight refused /.test(reason)));
+  return drafts ? reason.slice(0, 4000) : undefined;
 }
 
 /** Injectable filesystem for {@link writeRatificationShards}, testable without a worktree. */
