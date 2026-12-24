@@ -28576,6 +28576,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           openIncidentOrigins: () => openIncidentFeedbackOrigins(repoRoot, config.root),
           escalate: raiseDuplicate,
           closeIssue: buildEscalationCloserAsync(owner, repo),
+        }, standard: {
+          registryText: () => readFileIfExists(join(repoRoot, ".remudero", "daemon-instances.yaml")),
+          escalate: raiseDuplicate,
+          closeIssue: buildEscalationCloserAsync(owner, repo),
         } });
     // W1-T8864: every open issue re-checked against current evidence. Shadow until the operator flips
     // `issueRevalidation.mode` to act; the plan and the judge's mount load on the first pass, not here.
