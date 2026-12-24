@@ -3402,7 +3402,8 @@ export async function daemonCommand(
           refillRunsAsChild: () => runChildModeIsOn(childPolicy, childModeTracker.evidence).on && !flagValue(rest, "--plan"),
         } : {}),
         runOne: (taskId, runOptions) => runFailureWatch.watch(taskId, async () => {
-          const childOptions = { planPath: target.planPath, owner: target.owner, allowStale, skipGitSync: !!flagValue(rest, "--plan"), handOffAtPrOpen: true, pairedTrialHost: "daemon" } as const;
+          const childOptions = { planPath: target.planPath, owner: target.owner, allowStale, skipGitSync: !!flagValue(rest, "--plan"), handOffAtPrOpen: true, pairedTrialHost: "daemon",
+            ...(runOptions?.comparisonHold === undefined ? {} : { comparisonHold: runOptions.comparisonHold }) } as const;
           // W1-T9087: each dispatch asks the mode; under `auto` that is the evidence's current answer, ledgered when it changes.
           const dispatchPolicy = readRunChildPolicy(childPolicy);
           const dispatchMode = dispatchPolicy.mode === undefined ? undefined : runChildModeFor(dispatchPolicy.mode, childModeTracker.evidence());
@@ -3431,6 +3432,7 @@ export async function daemonCommand(
             config,
             allowStale,
             pairedTrialHost: "daemon",
+            comparisonHold: runOptions?.comparisonHold,
             skipGitSync: !!flagValue(rest, "--plan"),
             owner: target.owner,
             onRunCreated: runOptions?.onRunCreated,

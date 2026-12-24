@@ -675,9 +675,11 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
         ...("harnessContract" in result ? { harnessContract: result.harnessContract } : {}),
         billingMode: result.provider === "cash" ? "api" : billingMode(result.childEnvKeys), costUsd: result.costUsd, ...reading, cleanup };
     } catch (error) {
-      if (spent !== undefined && typeof error === "object" && error !== null) spentByLostAttempt.set(error, spent);
+      // A signal throws its own reason, which may be plain text (recycle-yield.ts); only an object can carry what was spent.
+      const lost = typeof error === "object" && error !== null ? error : new Error(String(error));
+      if (spent !== undefined) spentByLostAttempt.set(lost, spent);
       await cleanup();
-      throw error;
+      throw lost;
     }
   };
 }

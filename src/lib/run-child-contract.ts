@@ -38,6 +38,8 @@ export interface RunChildSpecOptions {
   skipGitSync?: boolean;
   handOffAtPrOpen?: boolean;
   pairedTrialHost?: "daemon";
+  /** W1-T18702: why no worker is free for this build's comparison copies. An older reader ignores it. */
+  comparisonHold?: string;
   /** Trusted orchestration input only; never worker options or public status. */
   selectedRegistryIntent?: SelectedRegistryIntent;
 }
@@ -209,7 +211,7 @@ function parseOptions(v: unknown): RunChildSpecOptions | undefined {
   if (v === undefined) return {};
   if (!isRecord(v)) return undefined;
   const out: RunChildSpecOptions = {};
-  for (const key of ["planPath", "owner"] as const) {
+  for (const key of ["planPath", "owner", "comparisonHold"] as const) {
     if (v[key] !== undefined) {
       if (typeof v[key] !== "string") return undefined;
       out[key] = v[key];
