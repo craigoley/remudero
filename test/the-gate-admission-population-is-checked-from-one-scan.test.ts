@@ -28,8 +28,7 @@ import {
 // runPreflightFast — work CI then repeats as ordinary suites.
 //
 // This one suite holds both files' assertions. The live recognizer runs ONCE (`liveScan`, memoised,
-// with its own spawn counter); the cost refusal is read from the recorded duration in
-// scripts/test-tier-manifest.json; and the real runPreflightFast over the census steps lives in
+// with its own spawn counter); and the real runPreflightFast over the census steps lives in
 // exactly ONE place — test/fast-gate-admits-the-census-class.test.ts — which the last group of
 // tests below enforces over the whole test/ directory.
 
@@ -147,10 +146,9 @@ test("the named-members assertion passes against the real CENSUS_SUITE_ROSTER bu
   );
 });
 
-test("the population's re-application of the predicate against EVERY recognizer-discovered candidate finds exactly one REFUSED-for-cost member, and every other member is ADMITTED or carries a named failing clause", () => {
+test("every CENSUS_POPULATION member is ADMITTED or carries a named failing clause, and none is refused for its cost today", () => {
   const refusedForCost = CENSUS_POPULATION.filter((m) => m.verdict.status === "REFUSED" && m.verdict.reason.kind === "cost");
-  assert.equal(refusedForCost.length, 1, refusedForCost.map((m) => m.testFile).join(", "));
-  assert.equal(refusedForCost[0]!.testFile, CARVEOUT);
+  assert.deepEqual(refusedForCost.map((m) => m.testFile), []);
   const refusedForPredicate = CENSUS_POPULATION.filter((m) => m.verdict.status === "REFUSED" && m.verdict.reason.kind === "predicate");
   assert.equal(CENSUS_ADMITTED_MEMBERS.length + refusedForCost.length + refusedForPredicate.length, CENSUS_POPULATION.length);
 });
@@ -205,29 +203,13 @@ test("censusPopulationDrift: a 'git grep' exit-1 (no match) reads as zero discov
   assert.equal(report.stale.length, CENSUS_POPULATION.length);
 });
 
-// ═══════════════ the cost refusal: read from the RECORDED duration, never re-measured here ═══════
+// ═══════════════ W1-T18593: the suite once refused for its cost ══════════════════════════════════
 
-test("test/enforcement-data-carveout.test.ts is a named population member, REFUSED for cost with a measured number, never admitted, never wired into FAST_GATE_STEPS, never silently dropped", () => {
+test("W1-T18593 criterion 1: the enforcement-data census is admitted to the fast gate by its measured time", () => {
   const member = CENSUS_POPULATION.find((m) => m.testFile === CARVEOUT);
-  assert.ok(member, `${CARVEOUT} must be a population member`);
-  assert.equal(member!.verdict.status, "REFUSED");
-  const reason = (member!.verdict as { reason: { kind: string; measuredMs: number } }).reason;
-  assert.equal(reason.kind, "cost");
-  assert.equal(typeof reason.measuredMs, "number");
-  assert.ok(!FAST_GATE_STEPS.some((s) => s.job === member!.job), "a REFUSED suite must not be wired");
-});
-
-test("test/enforcement-data-carveout.test.ts: the recorded duration in scripts/test-tier-manifest.json is over FAST_GATE_CENSUS_BOUND_MS — the cost refusal is a number a reader can re-derive from the manifest, with no nested spawn", () => {
-  const manifest = JSON.parse(readFileSync(join(REPO_ROOT, "scripts", "test-tier-manifest.json"), "utf8")) as {
-    files: Record<string, number>;
-  };
-  const recordedMs = manifest.files[CARVEOUT];
-  assert.equal(typeof recordedMs, "number", `${CARVEOUT} must have a recorded duration in the test-tier manifest`);
-  assert.ok(
-    recordedMs > FAST_GATE_CENSUS_BOUND_MS,
-    `${CARVEOUT} is recorded at ${recordedMs}ms; the cost refusal needs it over ${FAST_GATE_CENSUS_BOUND_MS}ms. ` +
-      `If it is now cheaper, re-derive its CENSUS_POPULATION verdict rather than leaving a stale refusal.`,
-  );
+  assert.ok(member?.verdict.status === "ADMITTED", `${CARVEOUT} must be an ADMITTED population member`);
+  assert.ok(member.verdict.measuredMs < FAST_GATE_CENSUS_BOUND_MS, "admitted by a measurement under the bound");
+  assert.ok(FAST_GATE_STEPS.some((s) => s.job === member.job && s.script === member.script), "an ADMITTED suite is wired");
 });
 
 // ═══════════════ the fast gate's census steps are the population's ADMITTED projection ═══════════
@@ -270,10 +252,10 @@ test("a hand-added FAST_GATE_STEPS-shaped entry with no roster member fails the 
   for (const job of stepJobs) assert.ok(admittedJobs.has(job));
 });
 
-test("CENSUS_POPULATION: exactly seven ADMITTED members today, each under FAST_GATE_CENSUS_BOUND_MS", () => {
+test("CENSUS_POPULATION: exactly eight ADMITTED members today, each under FAST_GATE_CENSUS_BOUND_MS", () => {
   // W1-T2695 authority-census, W1-T2898 ledger-literal-census (452ms median), W1-T4422 no-draft-pr-census
-  // (1296ms median) joined the four W1-T2478 admitted. Named rather than counted, so each addition stays reviewed.
-  assert.equal(CENSUS_ADMITTED_MEMBERS.length, 7);
+  // (1296ms median) and W1-T18593 enforcement-data-carveout-census (1152ms median) joined the four W1-T2478 admitted. Named rather than counted, so each addition stays reviewed.
+  assert.equal(CENSUS_ADMITTED_MEMBERS.length, 8);
   for (const m of CENSUS_ADMITTED_MEMBERS) {
     assert.equal(m.verdict.status, "ADMITTED");
     if (m.verdict.status === "ADMITTED") {
@@ -290,6 +272,7 @@ test("FAST_GATE_CENSUS_BOUND_MS is unchanged at 2000ms, and the census suites ad
       "authority-census",
       "bound-kind-census",
       "catch-erasure-census",
+      "enforcement-data-carveout-census",
       "ledger-literal-census",
       "negative-reachability-census",
       "no-draft-pr-census",
@@ -317,8 +300,11 @@ test("censusRunawayThresholdMs: an entry costing several times the run's TYPICAL
   assert.ok(10_000 > threshold!, `10000ms must exceed the median-derived threshold ${threshold}ms`);
 });
 
+/** Seven steps for the seven figures below, however many the fast gate has. */
+const SEVEN_CENSUS_STEPS = CENSUS_STEPS.slice(0, 7);
+
 test("runPreflightFast: mocked timings reproducing PR #5087's shape — a healthy entry whose own command PASSed is never marked RUNAWAY merely because a sibling finished fast", () => {
-  const steps = CENSUS_STEPS.map((s) => ({ ...s, boundMs: 999_999 })); // soft bound never engages; only PASS TWO is under test
+  const steps = SEVEN_CENSUS_STEPS.map((s) => ({ ...s, boundMs: 999_999 })); // soft bound never engages; only PASS TWO is under test
   const { spawn } = recordingSpawn();
   const result = runPreflightFast(REPO_ROOT, {
     spawn,
@@ -334,7 +320,7 @@ test("runPreflightFast: mocked timings reproducing PR #5087's shape — a health
 });
 
 test("runPreflightFast: mocked timings — an entry costing several times the run's median is still refused as RUNAWAY, so the fix does not merely delete the guard", () => {
-  const steps = CENSUS_STEPS.map((s) => ({ ...s, boundMs: 999_999 }));
+  const steps = SEVEN_CENSUS_STEPS.map((s) => ({ ...s, boundMs: 999_999 }));
   const { spawn } = recordingSpawn();
   const result = runPreflightFast(REPO_ROOT, {
     spawn,
@@ -352,7 +338,7 @@ test("runPreflightFast: mocked timings — an entry costing several times the ru
 });
 
 test("W1-T7272 pins the cause of the intermittent failure", () => {
-  const steps = CENSUS_STEPS.map((s) => ({ ...s, boundMs: 999_999 }));
+  const steps = SEVEN_CENSUS_STEPS.map((s) => ({ ...s, boundMs: 999_999 }));
   const { spawn, calls } = recordingSpawn();
   const now = fakeNow([900, 1600, 1700, 1750, 1800, 1850, 10_000, 10_000, 1750]);
   const result = runPreflightFast(REPO_ROOT, {
@@ -373,7 +359,7 @@ test("W1-T7272 pins the cause of the intermittent failure", () => {
 });
 
 test("runPreflightFast: a passing census just above the bound twice clears the narrow confirmation margin", () => {
-  const steps = CENSUS_STEPS.map((s) => ({ ...s, boundMs: 999_999 }));
+  const steps = SEVEN_CENSUS_STEPS.map((s) => ({ ...s, boundMs: 999_999 }));
   const { spawn } = recordingSpawn();
   const result = runPreflightFast(REPO_ROOT, {
     spawn,

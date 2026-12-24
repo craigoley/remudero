@@ -328,7 +328,7 @@ export function planArchitectPrompt(
     // is how this repo ends up with two implementations of one rule.
     "NEW TASK PLACEMENT — a NEW task MUST be created as its OWN SHARD at",
     "plan/tasks.d/<id>-<kebab-slug>.yaml — one task per file, a single-element YAML list.",
-    "plan/tasks.d/W1-T278-task-id-from-plan-history.yaml is the model for that STRUCTURE (file shape",
+    "Any shard already in plan/tasks.d/ is the model for that STRUCTURE (file shape",
     "and fields) only; for `proof:` values follow the ACCEPTANCE PROOFS rules above, which are what",
     "CI actually enforces.",
     "NEVER append a new task to plan/tasks.yaml: 69 filings appending to one 12.5k-line file all",

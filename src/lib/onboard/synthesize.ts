@@ -16,6 +16,7 @@ import { generateOnboardQuestions, type OnboardAnswer, type OnboardQuestion } fr
 import { lintPlan } from "../task-linter.js";
 import { parseTasksFromYaml, type Plan, type Task } from "../plan.js";
 import { seedProjectLearningsHomeFiles } from "../learnings.js";
+import { scannedPushArgs } from "../worktree-git.js";
 
 /**
  * `rmd onboard <target-dir> --phase synthesize` — phase 4 (and last) of the four-phase
@@ -444,7 +445,7 @@ export async function runOnboardSynthesize(targetDir: string, deps: SynthesizeDe
 
   deps.git.exec(["add", "-A"], targetDir);
   deps.git.exec(["commit", "-m", `onboard: draft MASTER-PLAN.md, plan/tasks.yaml, AGENTS.md (rmd onboard synthesize)`], targetDir);
-  deps.git.exec(["push", "-u", "origin", branch], targetDir);
+  deps.git.exec(scannedPushArgs(["push", "-u", "origin", branch]), targetDir);
 
   // EXACTLY one PR (acceptance criterion 3) — never auto-merged. W1-T2456: the citation here
   // used to read "Standing rule 15", which is the acceptance-criteria goalpost rule and says nothing

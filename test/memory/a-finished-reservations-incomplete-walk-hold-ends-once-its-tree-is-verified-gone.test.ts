@@ -97,6 +97,9 @@ function liveTestEntry(): MemoryReservationEntry {
   };
 }
 
+/** W1-T18604: a process under init, younger than any fixture root: it may have left the tree in the gap, so the hold stays. */
+const STRAY: [number, Proc] = [2_700_000, { parent: 1, start: "proc:30000000" }];
+
 interface Proc { parent: number; start: string; rssKb?: number; swapKb?: number }
 
 /** One container: tini as pid 1, the supervisor bash its only child at rest (as the host's process table read at
@@ -320,12 +323,13 @@ test("uncertain-entry reason criterion 1: a foreign entry past its owner's verif
 test("incomplete-walk hold cause criterion 1: a held live entry keeps the reason and time of the walk that first missed, and a strict refusal names it", () => {
   const live = liveTestEntry();
   const c = container([live]);
+  c.procs.set(...STRAY);
   c.walk.complete = false;
   sweepMemoryReservations(c.deps());
   const firstMiss = { at: new Date(NOW).toISOString(), reason: "time bound 250ms" };
   assert.equal(c.onDisk(live.id)?.holdReason, "incomplete-process-walk");
   assert.deepEqual(c.onDisk(live.id)?.holdCause, firstMiss, "the miss that began the hold is recorded");
-  // Later walks are complete and overwrite `walk`; the entry stays held (its occupancy runs on), and so does its cause.
+  // Later walks are complete and overwrite `walk`; the entry stays held while the stray lives, and so does its cause.
   c.walk.complete = true;
   const later = sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 60_000) }));
   assert.deepEqual(c.onDisk(live.id)?.walk, { at: new Date(NOW + 60_000).toISOString(), complete: true });
@@ -353,9 +357,10 @@ test("incomplete-walk hold cause criterion 2: an entry a daemon without causes h
   const adopted: MemoryReservationEntry = { ...liveTestEntry(), holdReason: "incomplete-process-walk",
     walk: { at: missAt, complete: false, reason: "time bound 250ms" } };
   const c = container([adopted]);
+  c.procs.set(...STRAY);
   // Before any sweep of this daemon (an older peer's entry, left unswept in a staggered rollout), the reading names it.
   assert.deepEqual(readMemoryLedger(c.deps())?.entries[0]?.holdCause, { at: missAt, reason: "time bound 250ms" });
-  // The next sweep's walk is complete: the hold continues (occupancy runs on) and names the adopted miss.
+  // The next sweep's walk is complete: the hold continues while the stray lives, and names the adopted miss.
   const later = sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 60_000) }));
   assert.equal(c.onDisk(adopted.id)?.holdReason, "incomplete-process-walk", "positive control: the hold continues");
   assert.deepEqual(c.onDisk(adopted.id)?.holdCause, { at: missAt, reason: "time bound 250ms" });
@@ -374,6 +379,7 @@ test("incomplete-walk hold cause criterion 3: a hold whose miss a complete walk 
   const heldAt = new Date(NOW - 5 * 60_000).toISOString();
   const adopted: MemoryReservationEntry = { ...liveTestEntry(), holdReason: "incomplete-process-walk", walk: { at: heldAt, complete: true } };
   const c = container([adopted]);
+  c.procs.set(...STRAY);
   const unrecorded = { at: heldAt, reason: UNRECORDED_HOLD_CAUSE };
   assert.deepEqual(readMemoryLedger(c.deps())?.entries[0]?.holdCause, unrecorded, "the reading names it before any sweep");
   const later = sweepMemoryReservations(c.deps({ clock: fixedClock(NOW + 60_000) }));
@@ -421,6 +427,8 @@ test("W1-T13658 criterion 3: each dispatch.lane_target row carries the host numb
 });
 
 test("W1-T13658 criterion 4: invariant:a-live-or-unwalked-tree-stays-held", () => {
+  // W1-T18604: with nothing that can have escaped, a live tree is kept without the doubt.
+  const undoubted = new Set(["a live recorded identity", "an occupancy that has not ended"]);
   const cases: Array<[string, (c: ReturnType<typeof container>, entry: MemoryReservationEntry) => HostMemoryLedgerOptions | void]> = [
     ["a live recorded identity", (c) => void c.procs.set(189943, { parent: 1, start: "proc:22449750" })],
     ["an incomplete current walk", (c) => { c.walk.complete = false; }],
@@ -445,7 +453,8 @@ test("W1-T13658 criterion 4: invariant:a-live-or-unwalked-tree-stays-held", () =
     c.files.set(`${c.dir}/${entry.id}.json`, `${JSON.stringify(entry)}\n`);
     const swept = sweepMemoryReservations(c.deps(over ?? {}));
     assert.deepEqual(swept?.released, [], `${name}: never released`);
-    assert.equal(c.onDisk(entry.id)?.holdReason, "incomplete-process-walk", `${name}: still held`);
+    assert.ok(c.onDisk(entry.id), `${name}: still reserved`);
+    assert.equal(c.onDisk(entry.id)?.holdReason, undoubted.has(name) ? undefined : "incomplete-process-walk", `${name}: its doubt`);
   }
 
   // A verified end of the owning container generation still releases, even with a live orphan.

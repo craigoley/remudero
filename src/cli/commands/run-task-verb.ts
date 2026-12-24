@@ -40,6 +40,7 @@ import { checkpointCommitSubject, checkpointRemaining, classifyRoundTip, isWipSu
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
 import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
+import { findSecretInNewCommits, HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, hostedGateTarget, type HostedGateRun, type HostedGateTarget } from "../../lib/preopen-gate-hosted.js";
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
@@ -48,7 +49,7 @@ import type { RunResult } from "../../lib/run-result.js";
 import { dropTierRowsBeforePush, prePushGateRefusal } from "../../lib/pre-push-refusal.js";
 import { routeSpecialists, taskMetadataFromPrinciples } from "../../lib/specialist-panel.js";
 import { EXTERNAL_DATA_REASON, EXTERNAL_DATA_VERDICT, externalDataEscalation, externalDataRunResult, parseExternalDataUnreachable } from "../../lib/block-reason.js";
-import { type DaemonFreshness, type WorkerBoundaryCheckpoint, keptRunHeadRef, pendingWorkerBoundaryHandoffs, unpushedRunHeadKeptRow } from "../../lib/daemon.js";
+import { type DaemonFreshness, type UnpushedHeadCause, type WorkerBoundaryCheckpoint, keptRunHeadRef, pendingWorkerBoundaryHandoffs, unpushedRunHeadKeptRow } from "../../lib/daemon.js";
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup } from "../../lib/worker-containment.js";
 import { sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "../../lib/tmp.js";
 import { IMAGE_BUILD_SHA_PATH } from "../../lib/deployer.js";
@@ -69,7 +70,7 @@ import { consumeSourceSizeFollowup, classifySourceSizeSummary, type ConsumeSourc
 import { decideGatePosture, type GatePostureDecision, type GatePostureFinding, type GatePostureRuntime } from "../../lib/gate-posture.js";
 import { gatherRuns, parseLedger } from "../../lib/retro.js";
 import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
-import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
+import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { findTaskShard, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import { appendLedger } from "../../lib/ledger.js";
@@ -133,7 +134,7 @@ import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "../../lib/
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
 import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
-import { gitPushRunBranchAsync, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
+import { gitPushRunBranchAsync, pushRefusedForSecret, pushWithAuthRetry, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
 import { FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, type DrainLockHandle } from "../../lib/drain-lock.js";
@@ -142,13 +143,14 @@ import { acquireInflightLock, InflightLockError, inflightLockPath, type Inflight
 import { runDiagnoseThenRetry, type DiagnoseThenRetryResult, type AttemptOutcome, type FailureSignal } from "../../lib/classify.js";
 import { captureLocalQualificationReceipt } from "../../lib/local-qualification-receipt.js";
 import { shouldRecordDecision, reversibilityFactor, type DiffFileChange } from "../../lib/risk-score.js";
-import { assertLiveWriteAllowed } from "../../lib/live-write-guard.js";
+import { assertClaimRefPushAllowedAsync, assertLiveWriteAllowed } from "../../lib/live-write-guard.js";
 import { runChildCredentialSocket } from "../../lib/secret-boundary.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { resolveOwnerRepoAtAsync } from "../../lib/owner-repo.js";
 import { managedCheckoutInstallEscalation, stagedInstall, type StagedInstallFailure } from "../../lib/staged-install.js";
 import { buildIntoStore, childEntryStoreRoot } from "../../lib/child-entry-store.js";
 import { buildEngineAfterStore } from "../../lib/engine-tree.js";
+import { fillFromStoredEngine } from "../../lib/compiled-source-store.js";
 import { chainAbortSignal } from "../../lib/run-child.js";
 import { type RollupCheck, fetchCiFailuresAsync, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
 
@@ -1042,6 +1044,11 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   productionProgressJudge?: boolean;
   /** Test seam for the pre-open fast gate; production runs `runPreopenGate`, an injected spawn skips it. */
   preopenGate?: (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult>;
+  /** W1-T18531 test seam: runs the gate this body builds, its hosted run included. Set, an injected spawn has that gate too. */
+  preopenGateRunner?: typeof runPreopenGate;
+  /** W1-T18531: told each pre-open gate's result. An entry point that has to know one watches it here and never passes a
+   *  gate of its own, because a second gate has no hosted run. */
+  onPreopenGate?: (worktreePath: string, result: PreopenGateResult) => void;
   /** W1-T15527 test seam for the pre-open reviewer self-check; production uses the host's review-lane spawn. */
   implementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   instanceRegistryTextImpl?: (repoRoot: string) => string | undefined;
@@ -1774,6 +1781,7 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
               ...(toolSignature ? { tool_signature: toolSignature } : {}),
               ...(lastToolReason ? { tool_reason: lastToolReason } : {}),
               tool_started_at: eventAt,
+              ...(event.toolOutcome ? { tool_outcome: event.toolOutcome } : {}),
             }
           : {}),
         ...(toolEnded && activeTool
@@ -3580,6 +3588,34 @@ function normalizeRunPrAcceptanceFromPlan(
   }
 }
 
+/**
+ * W1-T17962: a build's hosted pre-open gate run and the writes that start and end it: a scratch ref pushed and deleted,
+ * and one event. Undefined unless `task` builds the core repository `coreRoot` is a checkout of; its catalog does not matter.
+ */
+export function hostedPreopenGateRun(task: { repo: string }, { owner, branch }: Omit<HostedGateTarget, "repo">, coreRoot: string): (worktreePath: string) => Promise<HostedGateRun | undefined> {
+  return async (worktreePath) => {
+    const target = hostedGateTarget({ owner, repo: task.repo, branch }, await resolveOwnerRepoAtAsync(coreRoot));
+    if (target === undefined) return undefined;
+    const git = (args: string[], env?: NodeJS.ProcessEnv) => hostWorktreeGitAsync(worktreePath, args, { timeout: 60_000, ...(env ? { env } : {}) });
+    return {
+      ...target,
+      findSecret: (commits) => findSecretInNewCommits(git, commits),
+      push: async (refspecs) => {
+        await assertClaimRefPushAllowedAsync(async (args) => ({ status: 0, stdout: await git(args), stderr: "" }), HOSTED_GATE_REF_PREFIX);
+        await pushWithAuthRetry(async (env) => { await git(["push", "origin", ...refspecs], env); }, basename(worktreePath));
+      },
+      listRefs: async () => (await git(["ls-remote", "origin", `${HOSTED_GATE_REF_PREFIX}*`])).split("\n").flatMap((line) => line.split("\t")[1] ?? []),
+      sendEvent: async (payload) => {
+        assertLiveWriteAllowed("gh-transport", "start the hosted pre-open gate");
+        await ghTextAsync(["api", "-X", "POST", `repos/${target.owner}/${target.repo}/dispatches`, "-f", `event_type=${HOSTED_GATE_EVENT}`,
+          ...Object.entries(payload).flatMap(([key, value]) => ["-f", `client_payload[${key}]=${value}`])]);
+      },
+      readJson: (args) => ghJsonAsync(args, undefined, undefined, { fresh: true }),
+      readZip: async (args) => Buffer.from(await ghTextAsync(args, { encoding: "latin1" }), "latin1"),
+    };
+  };
+}
+
 /** Private-task normalization uses awaited transport; the public legacy helper keeps its original contract. */
 async function normalizeOpsRunPrPublication(
   helperHost: Pick<RunTaskHelperHost, "prUrlTarget">,
@@ -4326,6 +4362,8 @@ export async function runTask(
     /** W1-T7096: the drain and the CLI ask the production LLM progress judge in the fix rung. */
     productionProgressJudge?: boolean;
     preopenGate?: RunTaskBodyOptions["preopenGate"];
+    preopenGateRunner?: RunTaskBodyOptions["preopenGateRunner"];
+    onPreopenGate?: RunTaskBodyOptions["onPreopenGate"];
     implementSelfCheck?: RunTaskBodyOptions["implementSelfCheck"];
     /** Frozen at the executing module boundary by default; trial runners may supply pinned artifacts. */
     benchmarkStackEvidence?: BenchmarkStackEvidence;
@@ -5440,11 +5478,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     return /^[0-9a-f]{40}$/.test(pushed) && pushed !== restoredCheckpoint.headSha
       ? { ...restoredCheckpoint, branch, headSha: pushed } : restoredCheckpoint;
   };
-  const keepUnpushedRunHead = (stage: string): void => {
+  const keepUnpushedRunHead = (stage: string, cause?: UnpushedHeadCause): void => {
     try {
       const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
       hostWorktreeGit(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
-      log("implement.checkpoint_kept", unpushedRunHeadKeptRow(taskId, branch, headSha, stage));
+      log("implement.checkpoint_kept", unpushedRunHeadKeptRow(taskId, branch, headSha, stage, cause));
     } catch (error) {
       log("implement.checkpoint_keep_unproven", { task_id: taskId, failed_stage: stage, error: String((error as Error)?.message ?? error) });
     }
@@ -6009,7 +6047,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     storeRoot: childEntryStoreRoot(config.root),
     log,
     liveTrees: () => listRegisteredWorktrees(repoDir).map(({ path }) => path),
-  }).then((stored) => buildEngineAfterStore(worktreePath, join(config.root, "state"), childEntryStoreRoot(config.root), stored, log));
+  }).then((stored) => buildEngineAfterStore(worktreePath, join(config.root, "state"), childEntryStoreRoot(config.root), stored, log).then(() => fillFromStoredEngine(config.root, stored, log)));
   // W1-T2626: worktreeAdd reports each unreadable remote head. Fold those rows into a streak
   // signal so a reader can distinguish persistent lack of measurement from one miss. Diagnostic only.
   const uncheckableStreak = detectWorktreeBaseUncheckableStreak(readLedgerLines(ledgerPath));
@@ -6538,7 +6576,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
     const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen): Promise<RunResult | undefined> => {
       noteRestartPhase(phase === "checkpoint" ? "checkpointed" : phase === "decision" ? "implementing" : phase);
-      const freshness = await opts.externalWaitFreshness?.();
+      // W1-T18536: a finished build goes on to its gate and push; sent back, it would only be started again to do nothing.
+      const freshness = waitingOn === "worker" ? undefined : await opts.externalWaitFreshness?.();
       const recycle = freshness ? undefined : (opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)))();
       if (!freshness && !recycle) return undefined;
       let undeclared: readonly string[] = [];
@@ -6547,6 +6586,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       } catch (error) {
         log("verdict", { verdict: "no_pr", reason: "restart_checkpoint_failed", waiting_on: waitingOn,
           detail: String((error as Error)?.message ?? error), branch, cost_usd: costUsd, ...terminalVerdictFields(impl) });
+        // W1-T18479: the next run resumes this head, and the gate's own scan makes the finding a repair round.
+        if (pushRefusedForSecret(error)) keepUnpushedRunHead("restart_checkpoint", { cause: "secret-refused", built: atPreopen });
         return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
       }
       const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
@@ -7107,6 +7148,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       log("verdict", {
         verdict: EXTERNAL_DATA_VERDICT,
         reason: EXTERNAL_DATA_REASON,
+        pre_dispatch_contract_revision: preDispatchContractRevision(task),
         fetch_command: fetchCommand,
         branch,
         worktree: worktreePath,
@@ -7129,7 +7171,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // The harness runs the fast gate itself before opening the PR; a failing step goes back to the worker once.
     const gateHistory = { stateDir: dirname(ledgerPath), readRows: () => readPreopenGateRows(dirname(ledgerPath)) };
-    const baseGate = opts.preopenGate ?? (spawnInjected ? undefined : (path: string, signal?: AbortSignal) => runPreopenGate(path, { history: gateHistory, signal }));
+    const hosted = hostedPreopenGateRun(task, { owner, branch }, installRoot);
+    const gateRunner = opts.preopenGateRunner ?? (spawnInjected ? undefined : runPreopenGate);
+    const ownGate = opts.preopenGate ?? (gateRunner && ((path: string, signal?: AbortSignal) => gateRunner(path, { history: gateHistory, signal, hosted })));
+    const baseGate = ownGate && (async (path: string, signal?: AbortSignal): Promise<PreopenGateResult> => {
+      const result = await ownGate(path, signal);
+      opts.onPreopenGate?.(path, result);
+      return result;
+    });
     // W1-T10752: while main's merge into the restored checkpoint is open, the gate also refuses a tree that still holds unmerged
     // index entries or conflict markers in a conflicted path, as an ordinary repair round naming each path.
     const reconcilePaths = restoredReconcile?.paths ?? [];
@@ -7329,6 +7378,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       log("verdict", {
         verdict: "no_pr",
         reason: "scope_needed",
+        pre_dispatch_contract_revision: preDispatchContractRevision(task),
         paths: scopeNeeded.companions.map((c) => c.path),
         head_sha: harnessCommitted?.sha,
         amendment_outcome: amendment.kind,
@@ -7651,7 +7701,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           opts.prOpenProofRunner ?? ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } })),
           "origin/main", { owner, repo: task.repo },
         );
-        const issueUrl = recordRefusedPrOpen(err, { taskId, branch, headSha, changedFiles, declaredFiles: task.files, proofCorrection }, log, { issues, ledgerPath, runId });
+        const contractRevision = preDispatchContractRevision(task);
+        const previousRefusal = await previousRefusedOpen(ledgerPath, taskId);
+        const issueUrl = recordRefusedPrOpen(err, { taskId, branch, headSha, changedFiles, declaredFiles: task.files, proofCorrection,
+          contractRevision, previousRefusal }, log, { issues, ledgerPath, runId });
         // W1-T10919: the runner's scope refused this, so hold the task (W1-T3959's own record) until main moves that
         // scope or the task is amended; a rebuild on the same tree would be refused identically.
         if (err.refusalClass === "proof-collected-nothing" && err.runnerConfigDigest !== undefined) {
@@ -7659,7 +7712,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             verdict: `proof-collected-nothing: ${boundedVerdictReason(err.message)}`,
             attempts: 1,
             escalated: true,
-            preDispatchContractRevision: preDispatchContractRevision(task),
+            preDispatchContractRevision: contractRevision,
             runnerConfigDigest: err.runnerConfigDigest,
           });
         }
@@ -7673,6 +7726,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           branch,
           head_sha: headSha,
           refusal_class: err.refusalClass,
+          pre_dispatch_contract_revision: contractRevision,
           // W1-T10742: the strike classifiers read this as the harness's outcome, never the worker's miss.
           ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
           ...(err.runnerConfigDigest !== undefined ? { runner_config_digest: err.runnerConfigDigest } : {}),
@@ -8484,6 +8538,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T4655: the run DID end, so it gets ONE terminal row naming the harness cause.
     endThrownRun(log, verdictWritten, "run.error", err, costUsd);
     if (failedThroughThrow && runErrorCause(err) === "push-auth-refused" && !prOpened) keepUnpushedRunHead("run.error");
+    else if (failedThroughThrow && !prOpened && pushRefusedForSecret(err)) keepUnpushedRunHead("run.error", { cause: "secret-refused", built: true });
     else if (failedThroughThrow) keepCheckpointOnFailedExit("run.error", { failed_cause: runErrorCause(err) });
     // Reclaim the worktree even on an unexpected throw — a dead run must not
     // leave debris that blocks the next one (start-of-run prune is the backstop,

@@ -378,13 +378,15 @@ export const CI_FRICTION_LEDGER_STEPS: readonly string[] = [
   "pr.opened", "sweep.disposed", "test.flake_retry", "fix.dispatch", "fix.commit_refused",
   "fix.base_refreshed", "ci-friction.remedy_escalated", "ci-friction.scorecard",
   "ci-friction.own_red_dropped",
+  // W1-T18543: what each measured window says a gate's red runs cost.
+  "gate.fire_rate",
   // W1-T13219: the release step's own streak and release rows.
   "ci-friction.remedy_below_ladder", "ci-friction.remedy_in_ladder", "ci-friction.remedy_released",
 ];
 
 /** Bump whenever {@link CI_FRICTION_LEDGER_STEPS} or {@link ciFrictionHeadWitnesses} changes: each keys a durable
  *  per-rotation digest ({@link ledgerRotationDigests}), and a stale one must not answer for the new reduction. */
-export const CI_FRICTION_DIGEST_VERSION = "3";
+export const CI_FRICTION_DIGEST_VERSION = "4";
 
 /** One rotation's head-to-PR witnesses, reduced the way the association recovery below reads them: the first
  *  row per head sha that names a pull request, as `{ step, head_sha, pr_number }`. */
@@ -503,6 +505,8 @@ export interface CiFrictionRound {
   headSha?: string;
   /** The checks contributing to this round's cause, before matrix legs collapse. */
   coverageShards?: readonly CiCoverageShardObservation[];
+  /** W1-T18543: the red check families this round was dispatched to repair, whatever cause it is priced under. Not enumerable, like `headSha`. */
+  repairedChecks?: readonly string[];
 }
 
 /** A round this old counts half; one twice as old a quarter. A smooth fade, never a cutoff date,
@@ -530,22 +534,79 @@ export interface CiFrictionCausePrice {
 export const CI_FRICTION_PAYBACK_MS = 90 * 24 * 3_600_000;
 
 /**
- * PR minutes each cause lost over the last {@link CI_FRICTION_PAYBACK_MS}, at full weight: what a fix would have saved.
- * A price's `minutes` can't answer that, because its half-life holds a steady cost at about ten days' worth for ever.
- * A cause the gate report prices is left out, since that report dates no run, and so is a hand fix, which a median
- * proxy prices: neither is measured. A round with no date counts, so a gap in the ledger never makes a cause look cheap.
+ * PR minutes a fix of each cause would save over {@link CI_FRICTION_PAYBACK_MS}: the smaller of what the cause lost over the
+ * last such period and what it would lose over the next one at its current rate. A price's `minutes` can't answer that,
+ * because its half-life holds a steady cost at about ten days' worth for ever; scaled up to the period, it is the current
+ * rate. A steady cause reads the same both ways, a burst that stopped months ago is cheap, and a new one is not blown up.
+ * A cause the gate report prices costs what {@link ciFrictionGatePaybackMinutes} measured in the ledger plus the rounds
+ * that repaired its red check, and is left out when that is unmeasured, since the report itself dates no run. A hand fix, which a median
+ * proxy prices, is left out too. A round with no date counts, so a gap in the ledger never makes a cause look cheap.
  */
-export function ciFrictionPaybackMinutes(rounds: readonly CiFrictionRound[], gateFireRates: GateFireRateReport | undefined, nowMs: number): Record<string, number> {
+export function ciFrictionPaybackMinutes(rounds: readonly CiFrictionRound[], gateFireRates: GateFireRateReport | undefined, nowMs: number,
+  records: readonly LedgerRecord[] = []): Record<string, number> {
   const undated = new Set(gateFireRates?.status === "measured"
     ? gateFireRates.gates.filter(gatePricesRedRuns).map((g) => ciFrictionCauseKey({ kind: "check", name: ciCheckFamily(g.gate) })) : []);
-  const minutes = new Map<string, number>();
+  const cost = new Map<string, { lost: number; recent: number }>();
   for (const r of rounds) {
     const key = ciFrictionCauseKey(r.cause);
-    if (r.cause.kind === "hand_fix" || undated.has(key)) continue;
+    if (r.cause.kind === "hand_fix") continue;
     const inPeriod = !(nowMs - Date.parse(r.at ?? "") > CI_FRICTION_PAYBACK_MS);
-    minutes.set(key, (minutes.get(key) ?? 0) + (inPeriod ? r.minutes : 0));
+    // A repair of a gate's red check is priced under the failure it met, so the gate finds it by the check it repaired.
+    const gateKeys = (r.repairedChecks ?? []).map((name) => ciFrictionCauseKey({ kind: "check", name })).filter((gate) => undated.has(gate));
+    for (const to of new Set([key, ...gateKeys])) {
+      const so = cost.get(to) ?? { lost: 0, recent: 0 };
+      cost.set(to, { lost: so.lost + (inPeriod ? r.minutes : 0), recent: so.recent + r.minutes * ciFrictionRecencyWeight(r.at, nowMs) });
+    }
   }
-  return Object.fromEntries([...minutes].map(([key, m]) => [key, Math.round(m * 10) / 10]));
+  // A steady cost weighs in at the half-life over ln 2 (about ten days' worth), so this factor turns that into the period's.
+  const periods = (CI_FRICTION_PAYBACK_MS * Math.LN2) / CI_FRICTION_HALF_LIFE_MS;
+  const minutes = new Map([...cost].map(([key, { lost, recent }]) => [key, Math.min(lost, recent * periods)]));
+  const gates = undated.size > 0 ? ciFrictionGatePaybackMinutes(records, nowMs) : undefined;
+  for (const key of undated) {
+    const measured = gates?.(key);
+    if (measured === undefined) minutes.delete(key);
+    else minutes.set(key, (minutes.get(key) ?? 0) + measured);
+  }
+  return Object.fromEntries([...minutes].map(([key, total]) => [key, Math.round(total * 10) / 10]));
+}
+
+/** Fewer measured days than this say nothing about a gate's rate, so it stays unmeasured. */
+export const CI_FRICTION_GATE_MIN_DAYS = 7;
+
+/**
+ * W1-T18543: what a gate's red runs cost over {@link CI_FRICTION_PAYBACK_MS}, from the `gate.fire_rate` rows of each
+ * measured window. A window covers the time since the window before it, but never more than its own length, so days
+ * nobody measured count for nothing on either side: the cost is the red minutes per measured day, scaled to the period.
+ * Windows overlap and a red run in two of them counts twice, which can only make a gate look dearer.
+ * A window whose rows don't say how far back it reached is not measured, and neither is one that has a red run of the
+ * gate without its minutes. Undefined below {@link CI_FRICTION_GATE_MIN_DAYS} measured days.
+ */
+export function ciFrictionGatePaybackMinutes(records: readonly LedgerRecord[], nowMs: number): (key: string) => number | undefined {
+  const dayMs = 24 * 3_600_000;
+  const windows = new Map<number, { days: number; red: Map<string, number> }>();
+  for (const row of records) {
+    if (row.step !== "gate.fire_rate" || typeof row.gate !== "string") continue;
+    const at = Date.parse(String(row.measured_at));
+    if (!(nowMs - at >= 0 && nowMs - at <= CI_FRICTION_PAYBACK_MS)) continue;
+    const window = windows.get(at) ?? { days: typeof row.window_days === "number" && row.window_days > 0 ? row.window_days : 0, red: new Map<string, number>() };
+    windows.set(at, window);
+    const key = ciFrictionCauseKey({ kind: "check", name: ciCheckFamily(row.gate) });
+    const minutes = typeof row.red_minutes === "number" ? row.red_minutes : row.red_runs === 0 ? 0 : Number.NaN;
+    window.red.set(key, (window.red.get(key) ?? 0) + minutes);
+  }
+  const measured = [...windows].sort(([a], [b]) => a - b)
+    .map(([at, { days, red }], i, all) => ({ days: Math.min(days, i === 0 ? days : (at - all[i - 1]![0]) / dayMs), red }));
+  return (key) => {
+    let days = 0;
+    let minutes = 0;
+    for (const window of measured) {
+      const red = window.red.get(key) ?? 0;
+      if (window.days <= 0 || Number.isNaN(red)) continue;
+      days += window.days;
+      minutes += red;
+    }
+    return days < CI_FRICTION_GATE_MIN_DAYS ? undefined : (minutes / days) * (CI_FRICTION_PAYBACK_MS / dayMs);
+  };
 }
 
 /** Roll up existing prices without changing their pricing or rounding their minutes. */
@@ -1205,6 +1266,8 @@ interface RoundBoundary {
   cause: CiFrictionCause;
   /** A round that repaired several red checks at once: its minutes split evenly across them. */
   split?: CiLogCauseChecks[];
+  /** Every red check the round was dispatched for, kept when a refused commit replaces the split. */
+  dispatchedChecks?: string[];
   /** The round's own worker minutes (`elapsed_ms`, W1-T1219), when the row carries them. */
   elapsed?: number;
   /** The pull request the round's head belongs to, for a run that logged no `pr.opened`. */
@@ -1268,7 +1331,7 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
         : "";
       const conflicted = Array.isArray(r.conflicted_files) ? (r.conflicted_files as unknown[]).filter((f) => typeof f === "string").slice(0, 3).join(", ") : "";
       const detail = [`${String(r.mode)} round`, named, conflicted ? `conflicted: ${conflicted}` : ""].filter(Boolean).join(" — ");
-      const boundary: RoundBoundary = { ts: r.ts, detail, round, cause: causeFromDispatchMode(r.mode), split, elapsed, pr: typeof r.head_sha === "string" ? prByHead.get(r.head_sha) : undefined, prUrl: typeof r.head_sha === "string" ? urlByHead.get(r.head_sha) : undefined, headSha: typeof r.head_sha === "string" ? r.head_sha : undefined, evidence: failureEvidenceOf(r) };
+      const boundary: RoundBoundary = { ts: r.ts, detail, round, cause: causeFromDispatchMode(r.mode), split, dispatchedChecks: split?.flatMap((s) => s.checks), elapsed, pr: typeof r.head_sha === "string" ? prByHead.get(r.head_sha) : undefined, prUrl: typeof r.head_sha === "string" ? urlByHead.get(r.head_sha) : undefined, headSha: typeof r.head_sha === "string" ? r.head_sha : undefined, evidence: failureEvidenceOf(r) };
       list.push(boundary);
       byRun.set(r.run_id, list);
       const key = roundKey(r);
@@ -1298,7 +1361,7 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
       // A gap between two rows of a shared sweep run spans OTHER PRs' work, so it prices nothing.
       const minutes = boundary.elapsed ?? (runPr !== undefined ? minutesBetween(prevTs, boundary.ts) : undefined);
       if (pr !== undefined && minutes !== undefined) {
-        const causes = boundary.split ?? [{ cause: boundary.cause, checks: [] }];
+        const causes = boundary.split ?? [{ cause: boundary.cause, checks: [] as string[] }];
         const prUrl = urlByRun.get(runId) ?? boundary.prUrl;
         // A `test.flake_retry` row whose retry ALSO failed names the titles a round's own log may not have carried.
         const retryEvidence = retriesByPrHead.get(`${pr}@${String(boundary.headSha)}`);
@@ -1313,6 +1376,8 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
             ...(evidence.length > 0 && prUrl !== undefined ? { prUrl } : {}) };
           // W1-T13525: the head only keys the diff read, so it is not enumerable: a round's compared and serialized shape stays as it was.
           if (boundary.headSha !== undefined) Object.defineProperty(round, "headSha", { value: boundary.headSha, enumerable: false });
+          const repairedChecks = [...new Set((boundary.split ? checks : boundary.dispatchedChecks ?? []).map(ciCheckFamily))];
+          if (repairedChecks.length > 0) Object.defineProperty(round, "repairedChecks", { value: repairedChecks, enumerable: false });
           const coverageShards = coverageShardObservations(checks, evidence, retryEvidence?.shards);
           if (coverageShards.length > 0) Object.defineProperty(round, "coverageShards", { value: coverageShards });
           rounds.push(round);
@@ -1923,7 +1988,7 @@ export function operatorCommentIsNewest(comments: readonly CiFrictionIssueCommen
   return newestUnansweredOperatorComment(comments) !== undefined;
 }
 
-/** One escalated cause the pass found due for release: its streak, price and the issue to close. */
+/** One escalated cause the pass found due for release: its streak (from this pass on when its cost released it), price and the issue to close. */
 export interface CiFrictionDueRelease {
   cause: string;
   origins: string[];
@@ -1932,6 +1997,8 @@ export interface CiFrictionDueRelease {
   since: string;
   issueUrl?: string;
   citation: string;
+  /** W1-T18394: why the issue may close and what brings the cause back, when its cost released it and not its rank. */
+  belowCost?: { closing: string; acknowledging: string };
 }
 
 /** What the release step decided for one escalated cause this pass. */
@@ -1958,12 +2025,16 @@ const releaseKept = (log: (step: string, extra?: Record<string, unknown>) => voi
  * pass sees it back inside (which ends the streak). A cause outside for {@link CI_FRICTION_RELEASE_AFTER_MS} on every
  * pass since is DUE, and every due escalation is released in the pass (W1-T14625: no per-pass cap); {@link closeCiFrictionReleases}
  * does the issue I/O. Ranking and pricing are read, never changed.
+ * W1-T18394: a cause that costs less than a fix is due at once, whatever its rank, because the ladder would not send it to
+ * a person today. A cause or a floor that is unmeasured decides nothing here.
  */
 export function releaseCiFrictionEscalations(input: {
   records: readonly LedgerRecord[];
   priced: readonly CiFrictionCausePrice[];
   nowMs: number;
   log: (step: string, extra?: Record<string, unknown>) => void;
+  /** Absent: no cost releases a cause. */
+  costFloor?: CiFrictionPayback;
 }): { due: CiFrictionDueRelease[]; outcomes: CiFrictionReleaseOutcome[] } {
   const due: CiFrictionDueRelease[] = [];
   const outcomes: CiFrictionReleaseOutcome[] = [];
@@ -1983,6 +2054,18 @@ export function releaseCiFrictionEscalations(input: {
     };
     if (!Number.isFinite(minutes)) {
       keep(`the cause's price is unreadable (${String(minutes)})`);
+      continue;
+    }
+    const issueUrl = input.records.filter((r) => r.step === "ci-friction.remedy_escalated" && typeof r.origin === "string" && origins.includes(r.origin) &&
+      typeof r.issue_url === "string" && CI_FRICTION_ISSUE_URL_RE.test(r.issue_url)).at(-1)?.issue_url as string | undefined;
+    if (ciFrictionBelowCost(cause, input.costFloor)) {
+      const { minutes: fix, remedies, causes } = input.costFloor!;
+      const days = CI_FRICTION_PAYBACK_MS / (24 * 3_600_000);
+      due.push({ cause, origins, rank, minutes, since: fixedClock(input.nowMs).iso(), ...(issueUrl ? { issueUrl } : {}),
+        citation: `${cause} costs ${causes[cause]} PR minute(s) over ${days} days, and one fix costs ${fix} (the median of ${remedies} merged fixes).`,
+        belowCost: { closing: "A fix would cost more than it saves, so the gardener releases it; its cost stays on every scorecard, and a cause that grows past the cost of a fix is drafted or escalated again like a new one.",
+          acknowledging: "The cause costs less than a fix." } });
+      outcomes.push({ cause, origins, decision: "due" });
       continue;
     }
     // The streak's newest boundary: a below-ladder row opens it; an in-ladder, escalated or released row ends it.
@@ -2006,8 +2089,6 @@ export function releaseCiFrictionEscalations(input: {
       outcomes.push({ cause, origins, decision: "waiting" });
       continue;
     }
-    const issueUrl = input.records.filter((r) => r.step === "ci-friction.remedy_escalated" && typeof r.origin === "string" && origins.includes(r.origin) &&
-      typeof r.issue_url === "string" && CI_FRICTION_ISSUE_URL_RE.test(r.issue_url)).at(-1)?.issue_url as string | undefined;
     const citation = `${cause} now costs ${minutes} PR minute(s) on the seven-day half-life, ` +
       `${rank === null ? "unranked (no priced round left)" : `rank ${rank}`} of ${input.priced.length} priced cause(s), ` +
       `outside the top ${LADDER_DEPTH} on every pass from ${since} to ${fixedClock(input.nowMs).iso()}.`;
@@ -2057,7 +2138,7 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
         const firstLine = operator.body.split(/[\r\n]/, 1)[0];
         try {
           await issues.comment(issueUrl, `${RELEASE_ACKNOWLEDGEMENT}.\n\n> ${firstLine}\n\n` +
-            `The cause has decayed below the top ${LADDER_DEPTH}. This page releases at the next pass unless you reply again.`);
+            `${d.belowCost?.acknowledging ?? `The cause has decayed below the top ${LADDER_DEPTH}.`} This page releases at the next pass unless you reply again.`);
         } catch (e) {
           // The issue stays open so a later pass can read the thread and try again.
           releaseKept(log, d, `acknowledging the person's comment failed: ${String((e as Error)?.message ?? e)}`);
@@ -2068,8 +2149,8 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
         continue;
       }
       try {
-        await issues.close(issueUrl, `Closed by the ci-friction gardener (W1-T13219): ${d.citation} The escalation's price has decayed, so the gardener ` +
-          `releases it; if the cause climbs back into the top ${LADDER_DEPTH}, it is drafted or escalated again like a new cause.`);
+        await issues.close(issueUrl, `Closed by the ci-friction gardener (W1-T13219): ${d.citation} ${d.belowCost?.closing ??
+          `The escalation's price has decayed, so the gardener releases it; if the cause climbs back into the top ${LADDER_DEPTH}, it is drafted or escalated again like a new cause.`}`);
       } catch (e) {
         // deliberate: a failed close leaves the origin escalated, so the next pass tries again.
         releaseKept(log, d, `closing the issue failed: ${String((e as Error)?.message ?? e)}`);
@@ -2387,6 +2468,12 @@ export interface CiFrictionPayback extends CiFrictionCostFloor {
 /** Fewer merged remedies than this say nothing about the next one's cost, so no floor applies. */
 export const CI_FRICTION_COST_FLOOR_MIN_REMEDIES = 5;
 
+/** Whether a cause costs less than a fix. False while either is unmeasured, so a missing number never drops a cause. */
+function ciFrictionBelowCost(key: string, costFloor: CiFrictionPayback | undefined): boolean {
+  const cost = costFloor?.causes[key];
+  return cost !== undefined && cost < costFloor!.minutes;
+}
+
 /**
  * The PR minutes one remedy costs: the median, over this gardener's merged remedies, of the time the pull request that
  * merged was open, from the ledger's first `pr.opened` for it to its merge on main. An earlier pull request for the same
@@ -2526,7 +2613,7 @@ export function ciFrictionLadder(input: {
     if ("task" in s) line.task = s.task.id;
     if ("effect" in s) line.effect = s.effect.reason;
     if (s.state !== "draft" && s.state !== "escalate") continue;
-    if (input.costFloor !== undefined && input.costFloor.causes[key]! < input.costFloor.minutes) {
+    if (ciFrictionBelowCost(key, input.costFloor)) {
       line.state = "below_cost";
       continue;
     }
@@ -2680,8 +2767,10 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     const pricingNow = clock.now();
     const priced = priceCiFrictionCauses(rounds, gateFireRates, pricingNow);
     const coverageShards = ciCoverageShardBreakdown(priced, rounds, gateFireRates, pricingNow);
+    const remedyCost = ciFrictionRemedyCostFloor(records, plan.tasks);
+    const costFloor = remedyCost && { ...remedyCost, causes: ciFrictionPaybackMinutes(rounds, gateFireRates, pricingNow, records) };
     // W1-T13219: the release decision is read here; its issue I/O runs on the awaited transport. W1-T14624: inventoryAsync waits for it.
-    const due = timed("release_decisions", () => releaseCiFrictionEscalations({ records, priced, nowMs: clock.now(), log: deps.log })
+    const due = timed("release_decisions", () => releaseCiFrictionEscalations({ records, priced, nowMs: clock.now(), log: deps.log, ...(costFloor ? { costFloor } : {}) })
       .due.filter((d) => !releasesInFlight.has(d.cause)));
     if (due.length > 0) {
       for (const d of due) releasesInFlight.add(d.cause);
@@ -2691,8 +2780,6 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     if (plan.degraded) deps.log("ci-friction.origins_degraded", { reason: plan.degraded });
     if (plan.unreadable) deps.log("ci-friction.plan_shard_unreadable", { shards: plan.unreadable });
     if (plan.destination) deps.log("ci-friction.plan_destination", { ...plan.destination });
-    const remedyCost = ciFrictionRemedyCostFloor(records, plan.tasks);
-    const costFloor = remedyCost && { ...remedyCost, causes: ciFrictionPaybackMinutes(rounds, gateFireRates, pricingNow) };
     const ladderRead = ciFrictionLadder({
       priced,
       rounds,

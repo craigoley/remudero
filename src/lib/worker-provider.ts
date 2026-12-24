@@ -85,6 +85,7 @@ import {
   type StderrFailure,
   type StderrSink,
 } from "./worker-containment.js";
+import { recordAbandonedOutput } from "./abandoned-output-record.js";
 import { readBoundedFileTail, type FileTail } from "./bounded-file-tail.js";
 import {
   CASH_WEB_SEARCH_KEY_ENV,
@@ -2866,6 +2867,7 @@ interface CodexJsonEvent {
   error?: { message?: string };
   item?: {
     type?: string; text?: string; command?: string; aggregated_output?: string;
+    exit_code?: unknown;
     /** An `error` item's text; a model reroute is reported this way (see {@link CODEX_REROUTE_RE}). */
     message?: string;
     /** A `file_change` item's changed paths; `kind` is "add", "update" or "delete". */
@@ -3342,7 +3344,8 @@ export class CodexJsonlAccumulator {
 
   constructor(private nowMs: number, private readonly pendingFile?: string, private readonly observeToolLineage?: (raw: unknown) => void,
     private readonly observeMessage?: (text: string, tsMs: number) => void,
-    private readonly observeToolCall?: (toolName: "Bash" | "Edit" | "Write", toolInput: Record<string, string>, tsMs: number) => void) {}
+    private readonly observeToolCall?: (toolName: "Bash" | "Edit" | "Write", toolInput: Record<string, string>, tsMs: number,
+      toolOutcome?: "success" | "error") => void) {}
 
   push(chunk: string, nowMs = this.nowMs): void {
     this.nowMs = nowMs;
@@ -3711,7 +3714,9 @@ export class CodexJsonlAccumulator {
   private observeToolCalls(item: CodexJsonEvent["item"]): void {
     if (!this.observeToolCall) return;
     if (item?.type === "command_execution" && typeof item.command === "string") {
-      this.observeToolCall("Bash", { command: codexCommandScript(item.command) }, this.nowMs);
+      // Reported when it ends.
+      const outcome = typeof item.exit_code !== "number" ? undefined : item.exit_code === 0 ? "success" : "error";
+      this.observeToolCall("Bash", { command: codexCommandScript(item.command) }, this.nowMs, outcome);
     }
     if (item?.type === "file_change" && Array.isArray(item.changes)) {
       for (const change of item.changes) {
@@ -4092,7 +4097,7 @@ export function codexNetworkDomains(domains: readonly string[] = ALLOWED_NETWORK
  * while its egress goes through Codex's allowlist proxy instead of `network_access=true`. The host test
  * slot and the native cache keep their `--add-dir` and are also granted here, so a profile never narrows them.
  */
-function codexWriterProfileArgs(nativeCacheRoot: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
+export function codexWriterProfileArgs(nativeCacheRoot: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
   const slot = env[TEST_SLOT_DIR_ENV] && !env.NODE_TEST_CONTEXT ? env[TEST_SLOT_DIR_ENV] : undefined;
   const writable = [slot, nativeCacheRoot].filter((dir): dir is string => typeof dir === "string" && dir !== "");
   return [
@@ -7838,8 +7843,9 @@ async function spawnCodexWorkerInPrivateTemp(
     }
   },
     (text, tsMs) => args.streamObserver?.({ kind: "message", tsMs, text }),
-    (toolName, toolInput, tsMs) =>
-      args.streamObserver?.({ kind: "tool-executing", tsMs, text: `[tool_use: ${toolName}]`, toolName, toolInput, cwd: args.cwd }));
+    (toolName, toolInput, tsMs, toolOutcome) =>
+      args.streamObserver?.({ kind: "tool-executing", tsMs, text: `[tool_use: ${toolName}]`, toolName, toolInput, cwd: args.cwd,
+        ...(toolOutcome ? { toolOutcome } : {}) }));
   const stdoutDecoder = new StringDecoder("utf8");
   const stdoutValidator = new TextDecoder("utf-8", { fatal: true });
   let stdoutFailure: Omit<FileTail, "text"> | undefined;
@@ -7881,6 +7887,7 @@ async function spawnCodexWorkerInPrivateTemp(
     args.onSpawnError,
   );
   pidRef.pid = contained.pid;
+  void contained.outputAbandoned?.then((output) => recordAbandonedOutput(config, args, "codex", output));
   if (outputLimit) teardownOnce(contained.pid);
   const process = contained.process as unknown as ContainedProcess["process"] & NodeJS.EventEmitter & {
     stdin: NodeJS.WritableStream;
