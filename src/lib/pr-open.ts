@@ -3,18 +3,20 @@ import { childEntryArgv, type ChildEntryStoreOptions } from "./child-entry-argv.
 import { fileURLToPath } from "node:url";
 import { execFile, spawnSync, type ExecFileException } from "node:child_process";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
+import { REPEATED_REFUSAL_PHRASE } from "./escalation-triage.js";
 import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { ledgerRowsFor } from "./ledger-union.js";
 import { openPrsRestArgs, prFilesRestArgs, type RestPullRow } from "./open-prs-rest.js";
 import { runnerConfigDigest } from "./dispatch-repair.js";
 import { loadPlan, type AcceptanceCriterion } from "./plan.js";
 import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
-import { taskIdFromRunBranch } from "./status.js";
+import { isIdenticalPrOpenRefusal, taskIdFromRunBranch } from "./status.js";
 import { STALE_PROOF_AMENDMENT_STEP } from "./refusal-amendment.js";
 import {
   acceptanceAuthorTimeCheck,
@@ -286,6 +288,20 @@ export interface RefusedPrOpenBranch {
   declaredFiles?: readonly string[];
   /** W1-T10355: the harness-derived replacement for a stale proof, from {@link proposeStaleProofReplacement}. */
   proofCorrection?: StaleProofCorrection;
+  /** W1-T17685: the contract revision this run was dispatched on, stamped on the refusal row. */
+  contractRevision?: string;
+  /** W1-T17685: the task's previous `pr.open_refused` row, from {@link previousRefusedOpen}. */
+  previousRefusal?: Record<string, unknown>;
+}
+
+/** W1-T17685: the task's newest `pr.open_refused` row. Repeats land hours apart, so the archives are read too, and only
+ *  those that hold such a row of this task. An unreadable ledger answers undefined: the refusal is then recorded as a first one. */
+export async function previousRefusedOpen(ledgerPath: string, taskId: string): Promise<Record<string, unknown> | undefined> {
+  try {
+    const { rows } = await ledgerRowsFor(dirname(ledgerPath), { taskIds: [taskId], steps: ["pr.open_refused"] });
+    return rows.filter((row) => row.task_id === taskId && row.step === "pr.open_refused" && typeof row.ts === "string")
+      .reduce<Record<string, unknown> | undefined>((newest, row) => newest && String(newest.ts) >= String(row.ts) ? newest : row, undefined);
+  } catch (error) { /* recorded as a first refusal, which a merge releases as before */ return undefined; }
 }
 
 /** A diff that changes something and only under `test/`: a build that found nothing to change in the code. */
@@ -315,7 +331,7 @@ export function recordRefusedPrOpen(
   log: (step: string, extra?: Record<string, unknown>) => void,
   escalation: EscalateDeps,
 ): string | null {
-  log("pr.open_refused", {
+  const refusal = {
     branch: at.branch,
     head_sha: at.headSha,
     refusal_class: err.refusalClass,
@@ -324,9 +340,13 @@ export function recordRefusedPrOpen(
       ? { proof: err.refusedProof.proof, proof_status: err.refusedProof.status, proof_output: boundedTail(err.refusedProof.detail, REFUSED_PROOF_DETAIL_MAX) }
       : {}),
     ...(err.runnerConfigDigest !== undefined ? { runner_config_digest: err.runnerConfigDigest } : {}),
+    ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
+    ...(at.contractRevision !== undefined ? { pre_dispatch_contract_revision: at.contractRevision } : {}),
     ...(at.proofCorrection ? { proof_correction: at.proofCorrection.outcome } : {}),
-  });
-  if (err.refusalClass !== "stale-proof") return null;
+  };
+  log("pr.open_refused", refusal);
+  const repeated = isIdenticalPrOpenRefusal(refusal, at.previousRefusal);
+  if (err.refusalClass !== "stale-proof") return repeated ? escalateRepeatedRefusal(err, at, log, escalation) : null;
   // A test-only build whose proof already passes at the merge base found nothing to change: main
   // already ships the behaviour. That is evidence for retiring the task, not a human decision.
   // A GUARD task declares only tests: its regression test IS the deliverable and passes on a main that
@@ -414,8 +434,47 @@ export function recordRefusedPrOpen(
   if (newTests.length > 0) {
     log("pr.open_guard_proof_amendment", { task_id: at.taskId, branch: at.branch, head_sha: at.headSha, proposed_proofs: newTests.map(guardFileProof) });
   }
-  const issueUrl = tryEscalate(blocked, escalation);
+  const issueUrl = tryEscalate(repeated ? { ...blocked, summary: repeatedRefusalSummary(err, at.taskId) } : blocked, escalation);
   log("pr.open_refused.escalated", { branch: at.branch, issue_url: issueUrl });
+  return issueUrl;
+}
+
+/** Bound kind: display. The part of a proof's output a one-line summary quotes; the detail carries the rest. */
+const REPEATED_REFUSAL_OUTPUT_MAX = 160;
+
+function repeatedRefusalSummary(err: PrOpenRefusedError, taskId: string): string {
+  const output = (err.refusedProof?.detail ?? "").replace(/\s+/g, " ").trim();
+  return `${taskId}: ${REPEATED_REFUSAL_PHRASE} \`${err.refusedProof?.proof ?? ""}\`: ` +
+    (output ? boundedTail(output, REPEATED_REFUSAL_OUTPUT_MAX) : `exit ${err.refusedProof?.status ?? "unknown"}`);
+}
+
+/** W1-T17685: no merge releases a task refused twice on one proof, so the second refusal asks for the record's amendment. */
+function escalateRepeatedRefusal(
+  err: PrOpenRefusedError,
+  at: RefusedPrOpenBranch,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+  escalation: EscalateDeps,
+): string | null {
+  const issueUrl = tryEscalate({
+    class: "BLOCKED",
+    taskId: at.taskId,
+    runId: escalation.runId,
+    headSha: at.headSha,
+    headDedup: "independent",
+    summary: repeatedRefusalSummary(err, at.taskId),
+    detail:
+      `The run pushed branch \`${at.branch}\` (head ${at.headSha}), then the PR opener refused it for the same reason as ` +
+      `the task's previous build (branch \`${String(at.previousRefusal?.branch ?? "unknown")}\`):\n\n${err.message}\n\n` +
+      `The branch is kept on origin. ${at.taskId} is not built again until its record changes, because two builds of the same ` +
+      "record met the same refusal.",
+    options: [
+      { label: "amend-proof", detail: `amend ${at.taskId}'s proof \`${err.refusedProof?.proof ?? ""}\` in a plan-only PR to one its build can satisfy.` },
+      { label: "retire-task", detail: `retire ${at.taskId} if no build can satisfy that criterion.` },
+    ],
+    recommendation: "amend-proof",
+    consequence: `${at.taskId} stays held until its record changes.`,
+  }, escalation);
+  log("pr.open_refused.escalated", { branch: at.branch, issue_url: issueUrl, repeated: true });
   return issueUrl;
 }
 

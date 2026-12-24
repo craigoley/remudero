@@ -162,7 +162,7 @@ test("W1-T5282: the ci wait freshness read lets a timer fire while git fetch is 
   const events: string[] = [];
   const counter = loopTurns();
   let fetchStartTurn: number | undefined;
-  const { externalWaitFreshness } = daemonFreshnessReads("/repo", {}, {
+  const { checkFreshness } = daemonFreshnessReads("/repo", {}, {
     ignoreReentrancyGuard: true,
     git: localGit({ main: MAIN, changed: "src/lib/daemon.ts", commits: 18 }),
     gitAsync: async () => {
@@ -194,7 +194,10 @@ test("W1-T5282: the ci wait freshness read lets a timer fire while git fetch is 
           if (request.includes("/status")) return { statuses: [] };
           throw new Error(`unexpected request: ${request}`);
         },
-        externalWaitFreshness,
+        externalWaitFreshness: async () => {
+          const freshness = await checkFreshness();
+          return freshness.stale ? freshness : undefined;
+        },
         sleep: async () => {
           throw new Error("a restart-worthy advance must yield before the next poll");
         },
