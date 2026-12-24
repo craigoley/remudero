@@ -19623,6 +19623,9 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
       };
     }
     let { violations: lintViolations } = lintTask(task, opts);
+    // W1-T18630: main's copy is held to the rules its edited copy is held to. Without the design-contract flag a finding
+    // main already carries read as this edit's own, and an edit that only ended a hold was refused.
+    const baseLintOpts: LintOpts = { moduleExists: opts.moduleExists, knownRepos, requireDesignInvariantDeclaration: opts.requireDesignInvariantDeclaration };
     // W1-T3814: a plan-only filing is allowed to carry inherited diagnostics, but a newly added
     // or newly warned shard must not auto-merge with shared-proof, call-site, or proof-scope
     // findings. Compare the same task at the base ref; an absent base record fails closed rather
@@ -19630,7 +19633,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
     if (scope && planOnlyFilingDiff === true) {
       const baseTask = oldById?.get(task.id);
       const baseViolations: LintViolation[] | undefined = baseTask
-        ? lintTask(baseTask, { moduleExists: opts.moduleExists, knownRepos }).violations
+        ? lintTask(baseTask, baseLintOpts).violations
         : undefined;
       lintViolations = promoteIntroducedPlanOnlyDiagnostics(
         lintViolations,
@@ -19661,7 +19664,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
       // how many of ITS OWN violations already existed at the base ref. A COUNT, never a set
       // diff: `LintViolation` (task-linter.ts) carries no stable identity across a reword (see
       // this task's own design note), so a per-task count is the only comparison that survives
-      // wording changes. Only `opts.moduleExists` is reused for the base-side lint — every
+      // wording changes. `baseLintOpts` above is all the base-side lint gets — every
       // diff-specific opt above (postMergeAmendment, newMonolithIds, duplicateCorpusOpts,
       // resolveNameFilteredCandidates, readGrepProofFile) describes THIS diff, which the base task was never part of.
       let baseBlockingCount: number | undefined;
@@ -19669,7 +19672,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
         const oldTask = oldById.get(task.id);
         if (oldTask) {
           try {
-            const { violations: baseViolations } = lintTask(oldTask, { moduleExists: opts.moduleExists });
+            const { violations: baseViolations } = lintTask(oldTask, baseLintOpts);
             baseBlockingCount = baseViolations.filter((v) => v.severity === "block").length;
           } catch {
             // Degrades the ANNOTATION only, never the run — the same fail-open the base-plan
