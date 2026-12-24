@@ -56,6 +56,9 @@ test("a compression that cuts a comment in mid-sentence fails its pin, and a who
   assert.throws(() => run("/** Blocks at high risk;\n */\nexport const x = 1;\n// One rule. It reads\nexport const y = 2;\n"),
     (error: Error) => /mid-sentence/.test(error.message)
       && JSON.stringify((error as assert.AssertionError).actual) === JSON.stringify(["1: Blocks at high risk;", "4: One rule. It reads"]));
+  // A rewrite that shortens a line and drops its continuation is a cut too.
+  assert.throws(() => run("/** Blocks at high risk;\n *  a missing value stays silent. Why: the docs. */\nexport const x = 1;\n// One rule reads\nexport const y = 2;\n"),
+    (error: Error) => JSON.stringify((error as assert.AssertionError).actual) === JSON.stringify(["4: One rule reads"]));
   assert.equal(run("/** Blocks at high risk; a missing value stays silent. */\nexport const x = 1;\n// One rule reads two files.\nexport const y = 2;\n"), before);
   assert.equal(run("export const x = 1;\nexport const y = 2;\n"), before, "removing a whole comment cuts no sentence");
 });
