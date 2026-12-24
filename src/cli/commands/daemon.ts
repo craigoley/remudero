@@ -46,6 +46,7 @@ import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, type LightPassScope, type
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
 import { gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
+import { idleStaysUpWatch } from "../../lib/idle-stays-up.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
@@ -3502,6 +3503,8 @@ export async function daemonCommand(
         // the SAME edge `runDaemon` already resets `starvationEscalated` at.
         onStarvationCleared: (info) => escalateStarvationCleared(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
         // W1-T13248: the page for a fleet whose slots go only to refused runs, and its close on the next claim-passing run.
+        idleStaysUp: idleStaysUpWatch({ path: join(dirname(ledgerPath), "idle-stays-up.json"), clock: systemClock,
+          owner: target.owner, repo: target.repo, ledgerPath, runId }),
         onClaimStall: (info) => escalateClaimStall(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
         onClaimStallCleared: (info) => escalateClaimStallCleared(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
         onTargetJobStalled: (info) => escalateTargetJobStalled(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),

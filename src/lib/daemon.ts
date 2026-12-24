@@ -1,4 +1,5 @@
 import { settledSpansByClass } from "./cost-anomaly.js";
+import { type IdleStaysUpWatch } from "./idle-stays-up.js";
 import {
   BLOCKED_ON_LOADED_CODE_STEP,
   blockedOnLoadedCodeRows,
@@ -572,12 +573,17 @@ function medianOf(lengths: number[]): number | undefined {
   return lengths.length % 2 === 1 ? lengths[mid] : (lengths[mid - 1]! + lengths[mid]!) / 2;
 }
 
-/** W1-T9808: the median fix round length, from its start (the `fix.dispatch` row less its spawn's `elapsed_ms`) to
- *  the `fix.done` row for the same round, or undefined with no pair. */
+/** W1-T9808: the median fix round length, from its start to its `fix.done` row, or undefined with none measured. */
 export function medianFixRoundMs(rawLines: readonly string[]): number | undefined {
   return medianOf(fixRoundLengthsMs(rawLines));
 }
 
+/** A fix round's id ends in the time the round started. */
+const FIX_ROUND_START = /:(\d{13})$/;
+
+/** The fix round lengths {@link medianFixRoundMs} takes the median of. As for reviews ({@link reviewRunLengthsMs}), a pair of
+ *  rows survives a ledger rotation only for a short round, so the `fix.done` row gives the start by its round id. A round id
+ *  without one is paired with its `fix.dispatch` row, less that spawn's `elapsed_ms`. */
 function fixRoundLengthsMs(rawLines: readonly string[]): number[] {
   const started = new Map<string, number>();
   const lengths: number[] = [];
@@ -588,7 +594,9 @@ function fixRoundLengthsMs(rawLines: readonly string[]): number[] {
     const at = typeof row?.ts === "string" ? Date.parse(row.ts) : NaN;
     if (!Number.isFinite(at) || typeof row.round_id !== "string") continue;
     if (row.step === "fix.dispatch") started.set(row.round_id, at - (typeof row.elapsed_ms === "number" ? row.elapsed_ms : 0));
-    const startedAt = row.step === "fix.done" ? started.get(row.round_id) : undefined;
+    if (row.step !== "fix.done") continue;
+    const own = FIX_ROUND_START.exec(row.round_id);
+    const startedAt = own !== null ? Number(own[1]) : started.get(row.round_id);
     if (startedAt === undefined) continue;
     started.delete(row.round_id);
     if (at > startedAt) lengths.push(at - startedAt);
@@ -1990,6 +1998,8 @@ export interface DaemonDeps {
   planProductNotes?: (tick: ProductNotesTick) => Promise<ProductNotesReport>;
   /** Only a supervised dedicated daemon may exit into the shell's 30-minute zero-token probe. */
   idleStarvedSupervised?: boolean;
+  /** W1-T18351: keeps how long an idle daemon has stayed up, across restarts, and reports a stretch that lasts for hours. */
+  idleStaysUp?: IdleStaysUpWatch;
   /** True while a Console approval is queued or running in this instance; the daemon stays up for it. */
   approvalJobsWaiting?: () => boolean;
   /** Tell the supervisor which inputs this process already read, so only a later one wakes the parked daemon. */
@@ -5682,8 +5692,18 @@ export async function runDaemon(
   /** The last tick that found every condition to park met but one that needs a second look. */
   let parkConfirmedTick: number | undefined;
   let staysUpSignature: string | undefined;
+  const idleStretch = (use: (watch: IdleStaysUpWatch) => void): void => {
+    try {
+      if (deps.idleStaysUp) use(deps.idleStaysUp);
+    } catch (e) {
+      log("daemon.idle_stays_up.failed", { reason: String((e as Error)?.message ?? e) });
+    }
+  };
   /** An idle daemon that stays up says why, once per reason: 0 parks on six daemons had left no row to explain it. */
   const staysUp = (reason: string, taskId?: string): void => {
+    // A task that can start and does not is the no-start page's subject (W1-T14608).
+    if (taskId === undefined) idleStretch((watch) => watch.staysUp(reason));
+    else idleStretch((watch) => watch.ended());
     const signature = `${reason} ${taskId ?? ""}`;
     if (signature === staysUpSignature) return;
     staysUpSignature = signature;
@@ -5733,6 +5753,7 @@ export async function runDaemon(
       if (outside.has(task.id)) continue;
       if (leftoverBranch.has(task.id)) {
         wakeAtMs = Math.min(wakeAtMs, now + PARK_RECHECK_MS);
+        awaitsEvidence = true; // W1-T18628: this tick's own pass may have just proved the branch has no pull request
         continue;
       }
       if (!blocked.has(task.id)) return { startable: task.id, wakeAtMs, awaitsEvidence };
@@ -11522,13 +11543,16 @@ export async function runDaemon(
       // below requires a complete PR observation and no structurally unblocked task.
       let mayPark = false;
       try {
-        mayPark = !!deps.idleStarvedSupervised && spendThisTick && deps.confirmedOpenPrCount?.() === 0;
+        const openPrs = deps.confirmedOpenPrCount?.();
+        mayPark = !!deps.idleStarvedSupervised && spendThisTick && openPrs === 0;
+        if (openPrs) idleStretch((watch) => watch.ended());
         if (mayPark && [drainedPlan, productNotesReport].some((report) => report?.hold && report.dueAtMs === undefined)) {
           mayPark = false;
           staysUp("plan_run");
         }
       } catch (e) {
         log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });
+        idleStretch((watch) => watch.staysUp("unassessed"));
       }
       // Every tick starts a full pass a moment before this check, so a parked daemon needs that pass to end here. The wait
       // is this tick's own idle sleep, and a pass that outlasts it leaves the daemon on the ordinary poll path.
@@ -11570,12 +11594,14 @@ export async function runDaemon(
             }
             const wakeAt = Number.isFinite(wakeAtMs) ? wakeAtMs : undefined;
             deps.recordIdleBoundary?.(tickStartedAtMs, wakeAt);
+            idleStretch((watch) => watch.ended());
             log("daemon.idle_starved.enter", { repo: deps.targetRepo, open_prs: 0, plan_tasks: planForBatch.tasks.length,
               ...(wakeAt !== undefined ? { wake_at: fixedClock(wakeAt).iso() } : {}) });
             return held("summary", summary("idle_starved", DAEMON_PARK_STOP_DETAIL));
           }
         } catch (e) {
           log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });
+          idleStretch((watch) => watch.staysUp("unassessed"));
         }
       }
       if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue dispatchCycle;
@@ -11584,6 +11610,7 @@ export async function runDaemon(
       continue dispatchCycle;
     }
 
+    idleStretch((watch) => watch.ended());
     // A dispatchable task ends any starvation episode — re-arm so a LATER one escalates again.
     const starvationWasEscalated = starvationEscalated;
     starvationEscalated = false;
