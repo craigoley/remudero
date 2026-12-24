@@ -34,6 +34,15 @@ function dispatchFailures(view: OpenPrView): Row[] {
   }));
 }
 
+/** An earlier row at this head that latched the dispatch hold's escalation (the row an older sweep wrote). With it the
+ *  hold reads `escalated`, a blocker whose table owner is NONE; without it the same hold is the fix lane's own-red wait. */
+function latchedDispatchEscalation(view: OpenPrView): Row {
+  return {
+    ts: ago(1), step: "sweep.disposed", pr_number: view.prNumber, task_id: view.taskId, head_sha: view.headSha,
+    fix_dispatch_failed_escalated: true, reason: "worker launch failed — escalated to the operator",
+  };
+}
+
 function fixture(historyRows: Row[] = [], overrides: Partial<SweepDeps> = {}) {
   const rows = [...historyRows];
   const escalations: Array<{ pr: number; reason: string; cause?: string }> = [];
@@ -70,10 +79,10 @@ test("W1-T8267: a stalled stage names the reason it kept repeating", async () =>
 test("W1-T8267: an ownerless blocker is stalled at once", async () => {
   const view = pr(10842, { checksState: "red", reviewState: "pending",
     ciFailures: [{ name: "ci", logTail: "test failed" }] });
-  const f = fixture(dispatchFailures(view));
+  const f = fixture([...dispatchFailures(view), latchedDispatchEscalation(view)]);
   await runSweep([view], f.deps);
-  const disposed = f.rows("sweep.disposed").find(row => row.pr_number === view.prNumber);
-  // blocker, escalated: a held dispatch still has no lane that can act.
+  const disposed = f.rows("sweep.disposed").findLast(row => row.blocker !== undefined);
+  // blocker, escalated: a held dispatch whose escalation was already latched has no lane that can act.
   assert.equal(disposed?.blocker, "escalated");
   assert.equal(disposed.blocker_owner, "NONE");
   assert.equal(disposed.stage_stuck, true);
@@ -172,7 +181,7 @@ test("W1-T8267: an ownerless stage preserves a repair judge's wait and recovery"
     ciFailures: [{ name: "ci", logTail: "test failed" }] });
   let now = NOW;
   let repairs = 0;
-  const f = fixture(dispatchFailures(view), {
+  const f = fixture([...dispatchFailures(view), latchedDispatchEscalation(view)], {
     actionable: () => true, now: () => now,
     fixProgressJudge: async () => undefined,
     dispatchFix: () => { repairs++; },
@@ -180,7 +189,7 @@ test("W1-T8267: an ownerless stage preserves a repair judge's wait and recovery"
   const held = await runSweep([view], f.deps);
   assert.equal(held.actions[0].disposition, "blocked-fixable");
   assert.equal(held.actions[0].acted, false);
-  const [row] = f.rows("sweep.disposed");
+  const row = f.rows("sweep.disposed").findLast(line => line.blocker !== undefined)!;
   assert.equal(row.blocker, "escalated");
   assert.equal(row.blocker_owner, "NONE");
   assert.equal(row.judge_verdict, "unavailable");
