@@ -82,6 +82,7 @@ import {
   topLevelTapFailures, type ImportClosureRead, type RefreshArm, type RefreshClearance, type RefreshHistorySource,
 } from "./base-reproduction.js";
 import { isRuleSuitePath } from "./rule-suites.js";
+import { failedRuleSuiteFields } from "./operator-interventions.js";
 export { failingTestFilesFromCiFailures } from "./base-reproduction.js";
 import { proofTargetPaths } from "./task-linter.js";
 import { SHARED_COMMITS_DETAIL_PREFIX, SHARED_COMMITS_REFUSED_STEP, type OpenHead } from "./shared-commits-guard.js";
@@ -142,7 +143,7 @@ import { installedDaemonSlackReclaimer, reclaimLedgerFields, type SlackReclaimPo
 import {
   blockerClearedRow, blockerDeadlines, blockerDwellFromLedger, blockerEpisodes, blockerFields, decideSloRung, decideUnansweredEscalationRung,
   judgeSloRebuild, finalBlocker, priorBlockersFromLedger, sloClockFields,
-  type BlockerFacts, type PrBlocker, type SloRung,
+  type BlockerFacts, type DispatchHeld, type PrBlocker, type SloRung,
   ownFilesHoldAtHead, securityArmRefusalAtHead, securityHoldReason, securityPolicyCause, type SecurityArmRefusal,
 } from "./pr-blocker.js";
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "./clock.js";
@@ -20598,6 +20599,18 @@ function* fixDispatchHoldAtHeadSteps(
     ...(escalated ? { dispatch_cause_escalated: escalationKey } : {}) } };
 }
 
+/** W1-T17721: a dispatch hold as the blocker reads it. It is `escalated` only when this pass or an earlier row at this
+ *  head escalated this cause. A latch row from before causes were keyed names none, so it counts for any cause. */
+function dispatchHeldAs(
+  pr: Pick<OpenPrView, "prNumber" | "headSha">, hold: FixDispatchHold, rows: ReadonlyArray<Record<string, unknown>>,
+): DispatchHeld {
+  const unkeyedLatch = (row: Record<string, unknown>) => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
+    row.head_sha === pr.headSha && row.dispatch_cause_escalated === undefined &&
+    (row.fix_dispatch_failed_escalated === true || typeof row.fix_claim_decline_escalated === "string");
+  if (hold.escalated || hold.fields.dispatch_cause_escalated !== undefined || rows.some(unkeyedLatch)) return "escalated";
+  return FIX_LIVE_CI_RUN_CAUSE.test(String(hold.fields.cause)) ? "live-ci" : "retry";
+}
+
 async function holdRepeatedFixClaimDecline(
   pr: OpenPrView, hold: FixDispatchHold | undefined, escalate: SweepDeps["escalate"],
 ): Promise<{ reason: string; fields: Record<string, unknown> } | undefined> {
@@ -29164,13 +29177,15 @@ async function runSweepPinned(
         (original?.issueUrl === undefined ? "" : ` in ${original.issueUrl}`);
       originalEscalationOpen = original?.reason !== undefined && !answered;
       diagnoses.push(original === undefined
-        ? `already escalated (reason unreadable: no escalation of this PR at head ${pr.headSha.slice(0, 7)} is in the ledger)` +
+        // W1-T17721: with no escalation on record nobody was told, so the report never claims one.
+        ? `the fix lane's own hold, not yet escalated: no escalation of this PR at head ${pr.headSha.slice(0, 7)} is in the ledger` +
           (blockerReason ? `; this pass: ${blockerReason}` : "")
         : original.reason === undefined ? `already escalated${at} (reason unreadable)`
           : answered ? `already escalated${at} and answered, yet still stalled: ${original.reason}`
             : `already escalated${at}, still awaiting an operator: ${original.reason}`);
       escalationFields = {
-        original_escalation: originalEscalationOpen ? "open" : answered && original?.reason !== undefined ? "answered" : "unreadable",
+        original_escalation: originalEscalationOpen ? "open" : answered && original?.reason !== undefined ? "answered"
+          : original === undefined ? "none" : "unreadable",
         ...(original?.ts === undefined ? {} : { original_escalation_at: original.ts }),
         ...(original?.issueUrl === undefined ? {} : { original_escalation_issue: original.issueUrl }),
       };
@@ -31318,7 +31333,7 @@ async function runSweepPinned(
         (isBlockedCi(pr) && pr.isPlanFiling === true))) || metadataWait,
       ownRed: disposition === "blocked-fixable" && (isBlockedCi(pr) || bodyProofRepairPrs.has(pr.prNumber)),
       operatorHold: mergeHold !== undefined,
-      dispatchHeld: dispatchHold !== undefined,
+      dispatchHeld: dispatchHold && dispatchHeldAs(pr, dispatchHold, ledgerLines),
       securityArmRefusal: securityHold,
     });
     const planRepairCapable =
@@ -31445,6 +31460,7 @@ async function runSweepPinned(
         // {@link lastBaseCausedTipFromLedger} for the fold that reads it back next pass.
         ...(baseCausedMainTipSha !== undefined ? { main_tip_sha: baseCausedMainTipSha } : {}),
         ...rerunMemory,
+        ...failedRuleSuiteFields(pr.ciFailures), // W1-T18469: which rule a red `rule-checks` broke.
         ...(extraDisposedFields ?? {}),
         ...(deps.lightPassScope ? { light_pass_scope: deps.lightPassScope } : {}),
         ...(sloClockByPr.get(pr.prNumber) ?? {}),
