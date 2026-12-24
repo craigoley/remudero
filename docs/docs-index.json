@@ -1754,6 +1754,12 @@
       "grepHint": "Historical fix.push_failed correlation with the retained-commit lease defect"
     },
     {
+      "path": "docs/recon/fix-round-security-verdict-sites.md",
+      "title": "Fix round: security-policy verdict and no-log cause — sites on main",
+      "summary": "Read-only recon (W1-T18690). Lines are as of this worktree's HEAD (94c935cc51) and drift; every site below still holds.",
+      "grepHint": "Fix round: security-policy verdict and no-log cause — sites on main"
+    },
+    {
       "path": "docs/recon/followup-w1-t16119-ops-blob-move-receipt.md",
       "title": "W1-T16119 acceptance proof and move receipt",
       "summary": "Comparison result: the checkpoint's hash mismatch is confirmed and explained.",
