@@ -2637,6 +2637,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "closeSupersededMainRepair",
   "resequenceCloseReversal", // W1-T12891
   "withDependencyCloseFence",
+  "withRebuildCloseFence", // W1-T11611
   "dispatchFix",
   // W1-T3390 — the plan-only shard-repair rung, dispatched once the body-repair budget above is spent and the caller has wired it (see planCappedRepair, classify.ts).
   "dispatchPlanOnlyRepair",
@@ -3346,6 +3347,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "closeSupersededMainRepair"
   | "resequenceCloseReversal"
   | "withDependencyCloseFence"
+  | "withRebuildCloseFence"
   | "headRehome"
   | "dispatchFix"
   | "dispatchPlanOnlyRepair"
@@ -4815,6 +4817,26 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return { closed: true };
       } catch (error) {
         return { closed: false, reason: `dependency close claim or fresh read/effect refused: ${String(error)}` };
+      } finally { claim?.release(); }
+    },
+
+    // W1-T11611: GitHub cannot bind a close to a head, so the claim keeps fix workers off the branch from this read to the close.
+    withRebuildCloseFence: async (pr, judgedHeadSha, writeNote, close) => {
+      if (!pr.headRefName) return { closed: false, reason: "the pull request's branch is unknown" };
+      let claim: InflightLockHandle | undefined;
+      let observedHeadSha: string | undefined;
+      try {
+        claim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, pr.headRefName), { run_id: runId, reclaim: false });
+        const live = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as
+          { state?: unknown; merged?: unknown; head?: { sha?: unknown; ref?: unknown } } | undefined;
+        if (typeof live?.head?.sha === "string") observedHeadSha = live.head.sha;
+        if (live?.state !== "open" || live.merged !== false || observedHeadSha !== judgedHeadSha || live.head?.ref !== pr.headRefName)
+          return { closed: false, reason: "the pull request changed after the judgment, or its state is unreadable", observedHeadSha };
+        if (!writeNote()) return { closed: false, reason: "the pending rebuild note could not be written", observedHeadSha };
+        await close();
+        return { closed: true, observedHeadSha };
+      } catch (error) {
+        return { closed: false, reason: `rebuild close claim, fresh read or close refused: ${String(error)}`, observedHeadSha };
       } finally { claim?.release(); }
     },
 
@@ -20904,11 +20926,14 @@ export interface SweepDeps {
    *  keeps its retry path. Called once per full pass; omitted, the sweep never looks. */
   draftRefusalAmendments?: (candidates: readonly RefusalCandidate[]) => Promise<readonly RefusalAmendmentResult[]>;
   parkedPr?: ParkedPrHost;
-  /** Close superseded/abandoned PRs with a reason; the dependency fence alone holds the existing branch mutex through fresh reads and close. */
+  /** Close superseded/abandoned PRs with a reason; the two fences below hold the existing branch mutex through fresh reads and close. */
   close: (pr: OpenPrView, reason: string) => void | Promise<void>;
   closeSupersededMainRepair?: (pr: OpenPrView, close: (reason: string) => void | Promise<void>) =>
     Promise<{ mainSha: string; preservedRef: string; reason: string } | undefined>;
   withDependencyCloseFence?: (pr: OpenPrView, close: (supersededBy?: string) => Promise<void>) => Promise<{ closed: boolean; reason?: string }>;
+  /** W1-T11611: closes a judged rebuild only if a fresh read under the branch claim still shows the judged head, and only after `writeNote`. */
+  withRebuildCloseFence?: (pr: OpenPrView, judgedHeadSha: string, writeNote: () => boolean, close: () => Promise<void>) =>
+    Promise<{ closed: boolean; reason?: string; observedHeadSha?: string }>;
   /** Invoke the W1-T54 dep-review lane on a Dependabot PR and return its DECISION, so the disposed
    *  line records the outcome and dedup can tell TERMINAL outcomes — never re-run for the same
    *  head — from "hold" or an incomplete/unknown result, which re-run next sweep because a red
@@ -30623,6 +30648,7 @@ async function runSweepPinned(
         return reason;
       }
       const causeKey = strikeCauseKey(pr, failingTestFilesFromCiFailures(pr.ciFailures ?? []));
+      let judged = false;
       if (deps.fixProgressJudge && decision.rung !== "refresh" && input.requeueable === true && effects && pr.taskId) {
         const history = [...rungHistory];
         while (history.filter(row => row.rung === "rebuild").length < rebuilds) {
@@ -30638,23 +30664,52 @@ async function runSweepPinned(
         deps.fixProgressJudge, record, slo?.held);
         if (progress.rung === "none") return hold(progress.reason);
         decision = { rung: progress.rung, reason: progress.reason };
+        judged = true;
       }
       if (decision.rung === "rebuild") {
         const reason = `${decision.reason}; cause ${causeKey}`;
-        await deps.close(pr, reason);
-        const closed = await deps.readLiveState?.(pr);
-        if (closed?.ok !== true || closed.state?.toUpperCase() !== "CLOSED" || closed.headSha !== pr.headSha) {
-          return hold("close was not confirmed at the expected head; no note written");
+        const appendNote = (author: string, lead: string, closedLine: string): boolean => {
+          const refusals = fixRoundTally(strikeLadderRows, fixLedgerTaskIdFor(pr), pr.headSha).refusals;
+          const note = capStrikeLadderNote(
+            `${lead}${reason}\n${slo?.held === undefined ? "" : `Unanswered escalation it was held on: ${slo.held}\n`}` +
+            closedLine +
+            `Failing checks/tests: ${(pr.ciFailures ?? []).map(f => `${f.name}: ${firstFailingTestTitle(f.logTail) ?? "no failing title"}`).join("; ")}\n` +
+            `Unmet claims: ${pr.unmetCriteria.map(c => `${c.claim}: ${c.reason}`).join("; ")}\n` +
+            `Strike history: ${JSON.stringify(pr.strikeHistory ?? [])}\nfix.commit_refused: ${JSON.stringify(refusals)}`,
+          );
+          return effects!.appendNote({ taskId: pr.taskId!, author, ts: clockFromMillisFn(() => now).iso(), note });
+        };
+        const closedAtHead = (state: LiveStateResult | undefined) =>
+          state?.ok === true && state.state?.toUpperCase() === "CLOSED" && state.headSha === pr.headSha;
+        if (judged) {
+          // W1-T11611: a pending note never counts as a rebuild, and one per head is enough: a retry finds it here.
+          const lead = `Rebuild close started, not yet confirmed. PR: ${pr.prUrl}; head: ${pr.headSha}\n`;
+          let closeTried = false;
+          const fenced = await deps.withRebuildCloseFence?.(pr, pr.headSha,
+            () => notes.some(note => note.author === "strike-ladder-pending" && note.note.startsWith(lead)) ||
+              appendNote("strike-ladder-pending", lead, ""),
+            async () => { closeTried = true; await deps.close(pr, reason); });
+          if (!closeTried) {
+            const held = hold(`rebuild not closed: ${fenced?.reason ?? "the close fence is not wired"}`);
+            record("sweep.strike_ladder.held", { reason: held, judged_head_sha: pr.headSha, observed_head_sha: fenced?.observedHeadSha ?? null });
+            return held;
+          }
+          // A close that threw may still have landed, so GitHub's answer decides. A cached read would replay the fence's "open".
+          const live = await readLiveBeforeRefresh(deps.readLiveState, pr);
+          if (!closedAtHead(live)) {
+            const held = hold(`close was not confirmed at the judged head; no rebuild counted${fenced?.reason ? `: ${fenced.reason}` : ""}`);
+            record("sweep.strike_ladder.close_unconfirmed", { reason: held, expected_head_sha: pr.headSha,
+              observed_head_sha: live?.headSha ?? null, observed_state: live?.state ?? null });
+            return held;
+          }
+        } else {
+          await deps.close(pr, reason);
+          const live = await deps.readLiveState?.(pr);
+          if (!closedAtHead(live)) {
+            return hold("close was not confirmed at the expected head; no note written");
+          }
         }
-        const refusals = fixRoundTally(strikeLadderRows, fixLedgerTaskIdFor(pr), pr.headSha).refusals;
-        const note = capStrikeLadderNote(
-          `${reason}\n${slo?.held === undefined ? "" : `Unanswered escalation it was held on: ${slo.held}\n`}` +
-          `Closed PR: ${pr.prUrl}; head: ${pr.headSha}\n` +
-          `Failing checks/tests: ${(pr.ciFailures ?? []).map(f => `${f.name}: ${firstFailingTestTitle(f.logTail) ?? "no failing title"}`).join("; ")}\n` +
-          `Unmet claims: ${pr.unmetCriteria.map(c => `${c.claim}: ${c.reason}`).join("; ")}\n` +
-          `Strike history: ${JSON.stringify(pr.strikeHistory ?? [])}\nfix.commit_refused: ${JSON.stringify(refusals)}`,
-        );
-        if (!effects!.appendNote({ taskId: pr.taskId!, author: "strike-ladder", ts: clockFromMillisFn(() => now).iso(), note })) {
+        if (!appendNote("strike-ladder", "", `Closed PR: ${pr.prUrl}; head: ${pr.headSha}\n`)) {
           return hold(`closed PR ${pr.prUrl} but the durable failure note could not be written`);
         }
         record("sweep.strike_ladder.requeued", { rebuild: rebuilds + 1, cause_key: causeKey });

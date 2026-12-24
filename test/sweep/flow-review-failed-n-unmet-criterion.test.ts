@@ -81,6 +81,11 @@ function fixture(t: { after: (fn: () => void) => void }, heldForMs: number, cloc
       judged.push(String(input.parkedReason));
       return { verdict: "change-approach", reason: "the same round stood down twice", approach: "publish the proof through the PR body" };
     }),
+    withRebuildCloseFence: async (_pr, _head, writeNote, close) => {
+      if (!writeNote()) return { closed: false };
+      await close();
+      return { closed: true };
+    },
     readTaskContractRevision: () => "contract-A",
     readOpenEscalations: () => { observations.push("read-open"); return open; },
     arm: () => { calls.push("arm"); },
