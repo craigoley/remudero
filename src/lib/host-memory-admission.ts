@@ -897,7 +897,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
       if (validation && request.signal?.aborted) return abandoned();
       if (head === waiter) {
         try {
-          const { inputs, verdict, tier, admitAs, agedBlock, ownTail, validationFailure, validationBasis, starvation, clearAlertStatus, starved } = ports.withLock<AdmissionEvaluation>(() => {
+          const { verdict, tier, admitAs, agedBlock, ownTail, validationFailure, validationBasis, starvation, clearAlertStatus, starved } = ports.withLock<AdmissionEvaluation>(() => {
             const strict = validation ? validationSnapshot(request, root, ports, validation, policy) : undefined;
             const validationBasis = strict?.basis;
             let validationFailure: ValidationFailure | undefined;
