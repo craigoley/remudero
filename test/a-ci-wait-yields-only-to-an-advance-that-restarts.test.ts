@@ -10,6 +10,7 @@ import { loadPlan } from "#src/lib/plan.js";
 import { trackInFlightReview } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { RunResult } from "#src/run-task.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 // W1-T5037 — MEASURED 2026-09-28..30: ~31 of 113 build verdicts were freshness_yield handoffs of a CI wait: a run that
 // yielded to a low-weight advance gave up its wait with no restart following.
@@ -45,6 +46,7 @@ async function daemon(lanes: number, tasks: number) {
   let nowMs = Date.now();
   const sleeps: Array<() => void> = [];
   const deps: DaemonDeps = {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => false,
     checkStop: () => (stop ? "the test is over" : undefined),
     checkFreshness: () => freshness,
