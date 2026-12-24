@@ -131,7 +131,7 @@ test("test/a-fix-round-checks-its-edits-from-a-harness-git-snapshot.test.ts: no 
   const reachArgs = ["--test", "--test-reporter=tap", "--import", "tsx"];
   const clean = run(REACH, reachArgs, f.env);
   assert.equal(clean.status, 0, clean.text);
-  assert.match(clean.text, /^# tests 10$/m);
+  assert.match(clean.text, /^# tests 11$/m);
   writeFileSync(join(f.root, "test/new.test.ts"), IMPORT_CLI);
   const refused = run(REACH, reachArgs, f.env);
   assert.equal(refused.status, 1, refused.text);
@@ -144,6 +144,34 @@ test("test/a-fix-round-checks-its-edits-from-a-harness-git-snapshot.test.ts: no 
   assert.equal(precheck.status, 1, precheck.stdout + precheck.stderr);
   assert.match(precheck.stderr, /census-suite: test\/the-affected-suite-reach-ratchet.test.ts fails/);
   assert.doesNotMatch(precheck.stdout + precheck.stderr, /ENOENT|git merge-base/);
+});
+
+test("W1-T18415: a fix round's reach suite refuses its own new importer, never one main already carries over the ceiling", () => {
+  const f = fixture();
+  const reachArgs = ["--test", "--test-reporter=tap", "--import", "tsx"];
+  const recorded = JSON.parse(readFileSync(join(ROOT, "scripts/affected-reach-baseline.json"), "utf8")).importerCount;
+  // The merge base already holds one importer more than its ceiling: a red main, not this round's work.
+  const saved = JSON.parse(readFileSync(f.snapshot, "utf8"));
+  const inherited = "test/inherited-from-main.test.ts";
+  writeFileSync(join(f.root, inherited), IMPORT_ALIAS);
+  const overMain = { ...saved, headPaths: [...saved.headPaths, inherited], basePaths: [...saved.basePaths, inherited],
+    baseBlobs: { ...saved.baseBlobs, [inherited]: IMPORT_ALIAS } };
+  writeFileSync(f.snapshot, JSON.stringify(overMain));
+  const spared = run(REACH, reachArgs, f.env);
+  assert.equal(spared.status, 0, spared.text);
+
+  // Control: the same tree over a base without that importer is the round's own growth.
+  writeFileSync(f.snapshot, JSON.stringify(saved));
+  const caused = run(REACH, reachArgs, f.env);
+  assert.equal(caused.status, 1, caused.text);
+  assert.ok(caused.text.includes(`importerCount: ${recorded + 1} > ${recorded}`), caused.text);
+
+  // An importer of the round's own is refused on the red main too.
+  writeFileSync(f.snapshot, JSON.stringify(overMain));
+  writeFileSync(join(f.root, "test/new.test.ts"), IMPORT_ALIAS);
+  const grown = run(REACH, reachArgs, f.env);
+  assert.equal(grown.status, 1, grown.text);
+  assert.ok(grown.text.includes(`importerCount: ${recorded + 2} > ${recorded}`), grown.text);
 });
 
 test("snapshot counters compare disk edits and deletions with frozen base blobs, and reject malformed inputs", () => {
@@ -194,14 +222,14 @@ test("harness writes a read-only snapshot through host git, checks before commit
   const prompt = renderFixPrompt({ task: { id: "W1-T7182", title: "snapshot" }, round: 1,
     branch: "run-W1-T7182-1", evidence: { ciFailures: [{ name: "census", logTail: "red" }] },
     harnessCommits: true, censusSnapshotPath: snapshot });
-  assert.ok(prompt.includes(`RMD_CENSUS_SNAPSHOT='${snapshot}' node scripts/census-precheck.mjs`));
+  assert.ok(prompt.includes(`RMD_CENSUS_SNAPSHOT='${snapshot}' node scripts/census-precheck.mjs --counts-only`));
   assert.ok(prompt.includes("Do NOT run git or gh"));
   const oldPath = process.env.PATH;
   process.env.PATH = f.env.PATH;
   try {
     assert.equal(harness.checkFixCensusSnapshot(f.root, snapshot, log).refusal, undefined);
     writeFileSync(join(f.root, "test/new.test.ts"), IMPORT_CLI);
-    assert.match(harness.checkFixCensusSnapshot(f.root, snapshot, log).refusal.text, /census-suite:/);
+    assert.match(harness.checkFixCensusSnapshot(f.root, snapshot, log).refusal.text, /affected-reach: importerCount .* this branch makes test\/new\.test\.ts import src\/run-task\.ts directly/);
   } finally {
     process.env.PATH = oldPath;
   }
@@ -273,7 +301,7 @@ test("a refused saved edit gets one census retry per strike and the next fix rou
   // worker re-saved the same bytes, saved nothing new, so no census turn runs and its refusal carries no retry.
   assert.deepEqual(retries, ["still-refused", undefined]);
   assert.equal(prompts.length, 3);
-  assert.ok(prompts[1]!.includes("census-suite: test/the-affected-suite-reach-ratchet.test.ts fails"));
+  assert.ok(/affected-reach: importerCount .* this branch makes test\/new\.test\.ts import/.test(prompts[1]!));
   assert.equal(refusals.length, 2);
   assert.ok(prompts[2]!.includes(`the harness could not commit it — ${refusals[0]}`));
   assert.equal(repo.git("rev-parse", "HEAD"), head);

@@ -121,8 +121,9 @@ test("W1-T3596: every declared instance carries all seven required fields", () =
   const names = [...text.matchAll(/^ {2}([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
   // ops runs live (W1-T13700), with the same seven fields as every other row; oleyarcade joins as a
   // shadow maintenance instance (W1-T14552), wreckterra as a shadow product instance (W1-T14594), askthebot as a
-  // shadow instance (W1-T17648), and wordisles as a shadow instance (W1-T17908).
-  assert.deepEqual(names.sort(), ["askthebot", "console", "core", "oleyarcade", "ops", "site", "wordisles", "wreckterra"], "W1-T17908: the topology is exactly these eight");
+  // shadow instance (W1-T17648), wordisles as a shadow instance (W1-T17908), and wildtrails and neondrift as shadow
+  // instances (W1-T18662).
+  assert.deepEqual(names.sort(), ["askthebot", "console", "core", "neondrift", "oleyarcade", "ops", "site", "wildtrails", "wordisles", "wreckterra"], "W1-T18662: the topology is exactly these ten");
 
   for (const name of names) {
     // Fields are the 4-space-indented keys following this name, up to the next 2-space key.

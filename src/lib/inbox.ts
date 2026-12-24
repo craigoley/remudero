@@ -4672,6 +4672,13 @@ export function pruneRatifiedProposals(
 // ── W1-T2455: THE DUPLICATE CHECK AT THE RATIFICATION SEAM ──────────────────────────────────
 //
 // `duplicateTitleViolations` (task-linter.ts) has been wired since W1-T1076, but TWO things keep it off this path:
+// its severity is `warn` while `lintPlanCommand` only fails a task inside `if (blocking.length)`; and it is scoped to
+// the `--base` pass and returns `{}` for the whole-plan one. So `rmd approve` can file a task for a defect that
+// already shipped. W1-T2486 corrected a false third reason this comment used to give — `lint-plan` IS required, but a
+// `warn` never enters the `blocking` array. IT KEYS ON THE DRAFTED SHARD SLUG, NEVER ON THE PROPOSAL, because eleven
+// board-review summaries read near-identically yet are legitimately distinct. HONEST RECALL: a LEXICAL check misses
+// drafts in other words, and no cutoff is invented to reach them.
+// Why: the measured 2026-08-29 scores and the named residue — docs/forensics/inbox.md.
 
 /** The slug stem of each shard a drafted fragment would be filed as — the SAME stems {@link ratificationShardFiles}
  *  emits, so the check scores what would land on disk. PLACEHOLDER-TOLERANT BY NECESSITY: at approve time the
@@ -5046,6 +5053,7 @@ export interface RatificationShardFile {
 /**
  * One `plan/tasks.d/` shard per task; the former monolith append first met `monolith-filing` at ratification.
  * Split at column-zero `- `, NEVER reserialize authored YAML. An unreadable `- id:` refuses the fragment:
+ * guessing a filename would prevent lint-plan from matching the task.
  */
 export function ratificationShardFiles(
   fragmentYaml: string,

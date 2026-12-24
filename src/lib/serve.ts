@@ -3778,7 +3778,8 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
           usage: deps.serveMemory?.usage, headroom: deps.serveMemory?.headroom, workerHeaps: await readWorkerHeaps(liveThreads()),
         });
         publishServe("serve-steady");
-        return sample;
+        const child = await readModel?.processMemory?.();
+        return child ? { ...sample, child_processes: [child] } : sample;
       },
       modeOf: (view) => viewMode(readModel, view),
       log: deps.log,

@@ -621,20 +621,25 @@ export function predictMakespanMs(files, manifest, workers, medianMs = medianMea
  *  file goes to the shard whose simulated wall time is lowest WITH it, then to the smaller rise,
  *  the lighter shard, the shorter list, the lower index. A long file is a floor: a file that would
  *  delay its alphabetical start lifts that shard's wall time, so it lands elsewhere. `workers === 1`
- *  is the serial sum, so it is exactly {@link balanceFilesByDuration}. */
-export function packFilesByMakespan(testFiles, manifest, shardCount, workers = COVERAGE_SHARD_WORKERS) {
+ *  is the serial sum, so it is exactly {@link balanceFilesByDuration}.
+ *  W1-T18703: `onto` is an earlier pack's answer. Its files stay on their shards and `testFiles` are placed around
+ *  them, so what `onto` holds never depends on what is added to it. */
+export function packFilesByMakespan(testFiles, manifest, shardCount, workers = COVERAGE_SHARD_WORKERS, onto = undefined) {
   if (!Number.isInteger(workers) || workers < 1) throw new RangeError("workers must be a positive integer");
-  if (workers === 1) return balanceFilesByDuration(testFiles, manifest, shardCount);
+  if (workers === 1 && onto === undefined) return balanceFilesByDuration(testFiles, manifest, shardCount);
   if (!Number.isInteger(shardCount) || shardCount < 1) throw new RangeError("shardCount must be a positive integer");
   const medianMs = medianMeasuredDurationMs(manifest);
   const weight = (file) => weightedDurationMs(file, manifest, medianMs);
-  const shards = Array.from({ length: shardCount }, () => ({ files: [], makespanMs: 0, durationMs: 0 }));
+  const shards = Array.from({ length: shardCount }, (_, index) => {
+    const files = [...(onto?.[index] ?? [])].sort(runOrder);
+    return { files, makespanMs: simulatedMakespanMs(files, weight, workers), durationMs: files.reduce((sum, file) => sum + weight(file), 0) };
+  });
   const ordered = [...testFiles].sort((a, b) => weight(b) - weight(a) || runOrder(a, b));
   ordered.forEach((file, rank) => {
     const ms = weight(file);
     let best;
     shards.forEach((shard, index) => {
-      if (rank < shardCount && index !== rank) return;
+      if (onto === undefined && rank < shardCount && index !== rank) return;
       const at = insertionIndex(shard.files, file);
       const after = simulatedMakespanMs(shard.files, weight, workers, ms, at);
       const key = [after, after - shard.makespanMs, shard.durationMs, shard.files.length, index];
@@ -891,7 +896,10 @@ export function summarizeShardBalance(testFiles, manifest, shardCount, balancedS
  * shard. The caller may execute only this returned subset. Any ambiguity throws so workflow
  * callers can take the complete source-CI fallback instead of manufacturing an empty green. A
  * candidate with no manifest row is NOT ambiguous (W1-T4430): it is the fast tier at duration 0. */
-export function selectPlanReadingShard(candidateText, testFiles, manifest, shard) {
+/** W1-T18703: with `workers` the candidates are packed by makespan, as a full coverage run packs its files. `alsoText`
+ *  lists more suites, placed around the packed candidates: a shard given another list, or none, still runs its own
+ *  candidates. Without either this is the plan-reading lane's split. */
+export function selectPlanReadingShard(candidateText, testFiles, manifest, shard, { workers, alsoText = "" } = {}) {
   if (!shard || !Number.isInteger(shard.index) || !Number.isInteger(shard.count) ||
       shard.count < 1 || shard.index < 1 || shard.index > shard.count) {
     throw new Error("plan-reading candidates require a valid shard index/count");
@@ -903,9 +911,11 @@ export function selectPlanReadingShard(candidateText, testFiles, manifest, shard
     throw new Error("plan-reading candidate set is empty or contains a blank entry");
   }
 
+  const also = alsoText.split(/\r?\n/).filter((line) => line.length > 0);
+  if (also.length > 0 && workers === undefined) throw new Error("added suites need a worker count to be placed by");
   const known = new Set(testFiles);
   const seen = new Set();
-  for (const file of lines) {
+  for (const file of [...lines, ...also]) {
     if (
       file !== file.trim() ||
       file.includes("\\") ||
@@ -929,7 +939,10 @@ export function selectPlanReadingShard(candidateText, testFiles, manifest, shard
   }
 
   const candidates = [...seen].sort();
-  const balanced = balanceFilesByDuration(candidates, manifest, shard.count);
+  const own = [...lines].sort();
+  const balanced = workers === undefined
+    ? balanceFilesByDuration(candidates, manifest, shard.count)
+    : packFilesByMakespan(also, manifest, shard.count, workers, packFilesByMakespan(own, manifest, shard.count, workers));
   const files = balanced[shard.index - 1];
   const balance = summarizeShardBalance(candidates, manifest, shard.count, balanced);
   return {
@@ -938,6 +951,8 @@ export function selectPlanReadingShard(candidateText, testFiles, manifest, shard
     files,
     predictedDurationMs: files.reduce((sum, file) => sum + weightedDurationMs(file, manifest), 0),
     balance,
+    addedCount: also.length,
+    ...(workers === undefined ? {} : { makespansMs: balanced.map((shardFiles) => predictMakespanMs(shardFiles, manifest, workers)) }),
   };
 }
 
@@ -1174,6 +1189,26 @@ function parseShard(raw) {
   const count = Number(match[2]);
   if (count < 1 || index < 1 || index > count) return null;
   return { index, count };
+}
+
+/** The weights and the worker count one coverage split uses, from its flags (W1-T5923, W1-T4071). A full run and a
+ *  short one read them here, so both weigh a file alike (W1-T18703). Throws a RangeError on a bad `--workers`. */
+function coverageWeighing(argv, root, manifest, env) {
+  const instrumentedPath = getFlagValue(argv, "--instrumented-manifest");
+  const snapshotPath = getFlagValue(argv, "--snapshot");
+  const workersRaw = getFlagValue(argv, "--workers");
+  const workers = workersRaw === undefined ? undefined : Number(workersRaw);
+  if (workers !== undefined && (!Number.isInteger(workers) || workers < 1)) {
+    throw new RangeError(`--workers requires a positive integer, got ${JSON.stringify(workersRaw)}`);
+  }
+  const resolvedPath = getFlagValue(argv, "--resolved-ledger");
+  if (argv.includes("--resolved-ledger") && !resolvedPath) throw new Error("resolved coverage ledger requires a choice path");
+  if (resolvedPath !== undefined && (instrumentedPath === undefined || snapshotPath === undefined)) throw new Error("resolved coverage ledger requires an instrumented manifest and the chosen snapshot path");
+  const choice = resolvedPath === undefined ? undefined : readCoverageLedgerChoice(resolve(root, resolvedPath), env);
+  const ledger = instrumentedPath === undefined ? undefined : loadInstrumentedLedger(resolve(root, instrumentedPath),
+    snapshotPath === undefined ? undefined : resolve(root, snapshotPath), choice);
+  if (ledger?.warning) console.error(`test-tier-manifest: warning: ${ledger.warning}`);
+  return { ledger, workers, weighed: ledger === undefined ? manifest : instrumentedManifest(manifest, ledger.manifest) };
 }
 
 // W1-T10171: `log` receives the pool ladder's lines (default stderr); a test running the fast tier over
@@ -1430,11 +1465,14 @@ export default async function* perAttempt(source) {
       return 2;
     }
     try {
+      const { ledger, weighed, workers } = coverageWeighing(argv, root, manifest, env);
+      const alsoPath = getFlagValue(argv, "--also");
       const selection = selectPlanReadingShard(
         readFileSync(resolve(root, candidatePath), "utf8"),
         testFiles,
-        manifest,
+        weighed,
         shard,
+        { workers, alsoText: alsoPath === undefined ? "" : readFileSync(resolve(root, alsoPath), "utf8") },
       );
       console.error(
         "test-tier-manifest: plan-reading shard summary " +
@@ -1448,7 +1486,11 @@ export default async function* perAttempt(source) {
           `binding_floor_file=${selection.balance.bindingFloor?.file ?? "none"} ` +
           `binding_floor_duration_ms=${selection.balance.bindingFloor?.durationMs ?? 0} ` +
           `binding_floor_excess_ms=${selection.balance.bindingFloor?.excessOverMeanMs ?? 0} ` +
-          `fallback=none shard=${shard.index}/${shard.count}`,
+          `fallback=none shard=${shard.index}/${shard.count}` +
+          (selection.makespansMs === undefined
+            ? ""
+            : ` ledger=${ledger === undefined ? "uninstrumented" : `${ledger.source}:${ledger.digest}`} added_count=${selection.addedCount} workers=${workers} ` +
+              `predicted_makespan_ms=${selection.makespansMs[shard.index - 1]} slowest_makespan_ms=${Math.max(...selection.makespansMs)}`),
       );
       if (candidateMode === "select") {
         if (selection.files.length > 0) console.log(selection.files.join("\n"));
@@ -1482,28 +1524,14 @@ export default async function* perAttempt(source) {
     // W1-T5923: the coverage lane passes its instrumented ledger; without the flag this is
     // byte-for-byte the former uninstrumented split. W1-T4071: `--snapshot` names CI's folded
     // ledger, which replaces the committed one only when it is usable; `--workers` packs by makespan.
-    const instrumentedPath = getFlagValue(argv, "--instrumented-manifest");
-    const snapshotPath = getFlagValue(argv, "--snapshot");
-    const workersRaw = getFlagValue(argv, "--workers");
-    const workers = workersRaw === undefined ? undefined : Number(workersRaw);
-    if (workers !== undefined && (!Number.isInteger(workers) || workers < 1)) {
-      console.error(`test-tier-manifest: --workers requires a positive integer, got ${JSON.stringify(workersRaw)}`);
-      return 2;
-    }
-    const resolvedPath = getFlagValue(argv, "--resolved-ledger");
-    let ledger;
+    let weighing;
     try {
-      if (argv.includes("--resolved-ledger") && !resolvedPath) throw new Error("resolved coverage ledger requires a choice path");
-      if (resolvedPath !== undefined && (instrumentedPath === undefined || snapshotPath === undefined)) throw new Error("resolved coverage ledger requires an instrumented manifest and the chosen snapshot path");
-      const choice = resolvedPath === undefined ? undefined : readCoverageLedgerChoice(resolve(root, resolvedPath), env);
-      ledger = instrumentedPath === undefined ? undefined : loadInstrumentedLedger(resolve(root, instrumentedPath),
-        snapshotPath === undefined ? undefined : resolve(root, snapshotPath), choice);
+      weighing = coverageWeighing(argv, root, manifest, env);
     } catch (error) {
       console.error(`test-tier-manifest: ${error.message}`);
-      return 1;
+      return error instanceof RangeError ? 2 : 1;
     }
-    if (ledger?.warning) console.error(`test-tier-manifest: warning: ${ledger.warning}`);
-    const weighed = ledger === undefined ? manifest : instrumentedManifest(manifest, ledger.manifest);
+    const { ledger, weighed, workers } = weighing;
     if (ledger !== undefined) reportManifestFallbacks(testFiles, weighed);
     const balanced = workers === undefined
       ? balanceFilesByDuration(testFiles, weighed, shard.count)
