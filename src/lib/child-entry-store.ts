@@ -13,6 +13,7 @@ import {
 import { createRequire } from "node:module";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { systemClock, type Clock } from "./clock.js";
 
 interface Currency { current: boolean; reason: string; bundle?: string }
@@ -320,16 +321,38 @@ async function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOpti
     touch(stored);
     return { kind: "present", hash };
   }
-  mkdirSync(opts.storeRoot, { recursive: true });
+  // W1-T18553: another tree of the same source is being built into this store: its build serves this tree too.
+  const key = `${resolve(opts.storeRoot)}\0${hash}`;
+  const running = hashBuilds.get(key);
+  if (running) {
+    const result = await running;
+    return result.kind === "built" ? { kind: "present", hash } : result;
+  }
+  const pass = buildAndPublish(script, run, validator, treeRoot, hash, stored, opts.storeRoot, () => clock.now() - started);
+  hashBuilds.set(key, pass);
+  try {
+    return await pass;
+  } finally {
+    hashBuilds.delete(key);
+  }
+}
+
+/** Per (store, source hash): the build of any tree now running in this process. */
+const hashBuilds = new Map<string, Promise<StoreBuildResult>>();
+
+async function buildAndPublish(
+  script: string, run: RunBuildScript, validator: BuildScript, treeRoot: string, hash: string, stored: string, storeRoot: string, elapsedMs: () => number,
+): Promise<StoreBuildResult> {
+  mkdirSync(storeRoot, { recursive: true });
   const tag = builderTag();
-  const temp = mkdtempSync(join(opts.storeRoot, `.build-${hash.slice(0, 12)}-${tag ? `${tag}-` : ""}`));
+  const temp = mkdtempSync(join(storeRoot, `.build-${hash.slice(0, 12)}-${tag ? `${tag}-` : ""}`));
   try {
     const built = sourceHashFrom(await run(script, ["--root", treeRoot, "--out", temp], treeRoot));
     if (built !== hash) return { kind: "failed", reason: `source-moved-during-build (${built ?? "no hash"})`, hash };
     const refusal = storedBuildRefusal(validator, temp, treeRoot, hash);
     if (refusal) return { kind: "failed", reason: `built-${refusal}`, hash };
     publishStored(validator, temp, stored, treeRoot, hash);
-    return { kind: "built", hash, ms: clock.now() - started, bytes: dirBytes(stored) };
+    return { kind: "built", hash, ms: elapsedMs(), bytes: dirBytes(stored) };
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -406,11 +429,16 @@ const ownTreeFills = new Map<string, Promise<StoreBuildResult> | "settled">();
  * a failed one: only a miss at a different hash asks again. Retention after it keeps the hash the tree runs (`liveTrees`).
  */
 export function fillStoreForOwnTree(treeRoot: string, hash: string | undefined, opts: OwnTreeFillOptions): OwnTreeFill {
+  return requestOwnTreeFill(treeRoot, hash, opts).answer;
+}
+
+/** {@link fillStoreForOwnTree}, with the build a caller may wait for; none once it finished. */
+function requestOwnTreeFill(treeRoot: string, hash: string | undefined, opts: OwnTreeFillOptions): { answer: OwnTreeFill; build?: Promise<StoreBuildResult> } {
   const tree = resolve(treeRoot);
   const base = `${resolve(opts.storeRoot)}\0${tree}\0`;
   const key = base + (hash ?? "");
   const seen = ownTreeFills.get(key);
-  if (seen !== undefined) return seen === "settled" ? "already-tried" : "joined";
+  if (seen !== undefined) return seen === "settled" ? { answer: "already-tried" } : { answer: "joined", build: seen };
   opts.log?.("child_entry.store_build_requested", { source: opts.source, tree, hash: hash ?? null });
   const build = opts.build ?? buildIntoStore;
   const buildOpts: BuildIntoStoreOptions = { storeRoot: opts.storeRoot, log: opts.log, runScript: opts.runScript, clock: opts.clock, liveTrees: () => [tree] };
@@ -420,7 +448,51 @@ export function fillStoreForOwnTree(treeRoot: string, hash: string | undefined, 
     return result;
   });
   ownTreeFills.set(key, pass);
-  return "requested";
+  return { answer: "requested", build: pass };
+}
+
+/** The build of the tree at `treeRoot` that runs now, asked for through this module. It reads the tree until it ends. */
+export function runningTreeBuild(treeRoot: string): Promise<unknown> | undefined {
+  const tree = `\0${resolve(treeRoot)}\0`;
+  for (const [key, build] of ownTreeFills) if (build !== "settled" && key.includes(tree)) return build;
+  return undefined;
+}
+
+/** The misses a build answers, meaning the store holds none of this tree's source yet. A refused stored build is not one. */
+export const FILLABLE_MISSES: ReadonlySet<string> = new Set(["no-stored-build", "store-empty"]);
+/**
+ * bound kind: calibrated — how long a start waits for a missing build. Core's 89 builds of 2026-12-23 took 49 s in the
+ * median and 121 s at the 90th percentile, so nine in ten end within it.
+ */
+export const STORE_BUILD_WAIT_MS = 120_000;
+/** What {@link materializeMainEntryFromStore} answered, and how long the caller waited for a missing build. */
+export type PreparedMainEntry = ReturnType<typeof materializeMainEntryFromStore> & { waitedMs?: number };
+
+/**
+ * W1-T18553: {@link materializeMainEntryFromStore} for a caller that can wait. When the store has no build of this
+ * source, one is built and the caller waits for it, because starting beside that build from source compiles every file
+ * again and holds 0.5 GiB more for the whole run. Callers for one source share one build. The wait always ends: a
+ * build that fails, or that is not there after `waitMs`, answers with the miss, and the caller starts from source as
+ * before. A build that outlasts the wait goes on, for the next start.
+ */
+export async function awaitMainEntryFromStore(
+  treeRoot: string, opts: Omit<OwnTreeFillOptions, "storeRoot"> & { storeRoot?: string; waitMs?: number },
+): Promise<PreparedMainEntry> {
+  const { waitMs = STORE_BUILD_WAIT_MS, ...fill } = opts;
+  const prepared = materializeMainEntryFromStore(treeRoot, opts.storeRoot);
+  if (prepared.lookup.outcome !== "miss" || !FILLABLE_MISSES.has(prepared.lookup.reason)) return prepared;
+  const storeRoot = opts.storeRoot ?? defaultChildEntryStoreRoot();
+  const { build } = requestOwnTreeFill(treeRoot, prepared.lookup.hash ?? prepared.source?.hash, { ...fill, storeRoot });
+  if (build === undefined) return prepared;
+  const started = performance.now();
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<"late">((done) => { timer = setTimeout(() => done("late"), waitMs); });
+  const result = await Promise.race([build, late]);
+  clearTimeout(timer);
+  const waitedMs = Math.round(performance.now() - started);
+  const ready = result === "late" ? undefined : result.kind;
+  opts.log?.("child_entry.store_build_awaited", { source: opts.source, outcome: ready ?? "late", waited_ms: waitedMs, hash: prepared.source?.hash ?? null });
+  return ready === "built" || ready === "present" ? { ...materializeMainEntryFromStore(treeRoot, storeRoot), waitedMs } : { ...prepared, waitedMs };
 }
 
 /** The source hash a tree's own published manifest names, if any: what that live tree runs, read without hashing. */
