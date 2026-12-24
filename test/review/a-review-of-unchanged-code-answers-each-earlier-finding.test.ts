@@ -76,9 +76,10 @@ async function review(t: TestContext, earlier: (head: string) => Row[], replies:
     log: (step: string, extra: Row = {}) => appendLedger(ledgerPath, { run_id: "earlier-answers", task_id: TASK, step, ...extra }),
     say: () => {}, account: (worker: unknown) => worker, spawnReviewer: true, runtimeImageSha: null,
     readReviewReuseFacts: () => { digestReads++; return { ownDiffDigest: digest, mergeBaseSha: "e".repeat(40) }; },
-    reviewerSpawnWorker: async ({ prompt }: { prompt: string }) => {
+    // One review in twenty, by a hash of its head, also asks the shadow judge. Its Read/Grep/Glob tools tell it apart; it is no sample.
+    reviewerSpawnWorker: async ({ prompt, tools }: { prompt: string; tools?: readonly string[] }) => {
       const text = replies[Math.min(prompts.length, replies.length - 1)]!(prompt);
-      prompts.push(prompt);
+      if (tools?.join() !== "Read,Grep,Glob") prompts.push(prompt);
       return { sessionId: `s${prompts.length}`, costUsd: 0, numTurns: 1, text, blocks: [], stderr: "",
         subtype: "success", isError: false, apiError: false, exit: { kind: "exit", code: 0 }, permissionDenials: [], childEnvKeys: [],
         model: "gpt-6.2-sol", provider: "codex", servedModel: "gpt-6.2-sol", effort: "high",
