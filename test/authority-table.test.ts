@@ -450,6 +450,7 @@ const ROWS_AS_BEFORE: Record<string, string> = {
   "machine-judge-withdraw-stale-pr": "1c41d52cc9386916",
   "onboard-pr": "a725f1777e5686ac",
   "sre-rerun-failed-ci-job": "f1d4616a6a0b35f4",
+  "play-report-start-play": "403a2e46f110c7d3",
   "head-identity-trailer-commit": "085ad46113c08b28",
   "issue-close-panel-action": "677537872479a8a6",
 };

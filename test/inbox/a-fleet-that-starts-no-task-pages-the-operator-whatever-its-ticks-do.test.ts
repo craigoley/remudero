@@ -74,6 +74,8 @@ interface FleetOpts {
   blocked?: readonly string[];
   /** Queued tasks of another repository, in the same plan. */
   foreign?: readonly string[];
+  /** Tasks whose record says done though nothing credits a merge. */
+  closed?: readonly string[];
   /** Core run children in flight at boot; they never settle. */
   adopted?: readonly string[];
   /** A managed-target job: "closed" comes back refused without a dispatch, so its tick ends in the W1-T10799 branch. */
@@ -153,6 +155,7 @@ async function fleet(opts: FleetOpts) {
   } as unknown as DaemonDeps;
   const tasks = [...(opts.adopted ?? []), ...(opts.core ?? [])].map((id) => task(id))
     .concat((opts.blocked ?? []).map((id) => task(id, "blocked")))
+    .concat((opts.closed ?? []).map((id) => task(id, "done")))
     .concat((opts.foreign ?? []).map((id) => ({ ...task(id), repo: "wreckterra" })));
   const summary = await runDaemon(plan(tasks), deps,
     { laneCount: opts.laneCount, max: 40, pollIntervalMs: 1000, ...(opts.wipLimit !== undefined ? { wipLimit: opts.wipLimit } : {}) });
@@ -229,6 +232,18 @@ test("W1-T18418 a daemon with only another repository's tasks queued pages nothi
   const run = await fleet({ ticks: 12, laneCount: 1, foreign: ["F1", "F2", "F3"] });
   assert.ok(run.rows.some((r) => r.step === "dispatch.selection_timing"), "the ticks reached selection");
   assert.deepEqual([run.pages, run.noStartRows, run.started], [[], [], []]);
+});
+
+test("W1-T18676 a daemon whose only task left is closed on its record pages nothing", async () => {
+  // Ops 7118: the site daemon paged "1 dispatchable task(s)". It was PORTAL-T102, done on its record and never credited.
+  const run = await fleet({ ticks: 12, laneCount: 1, closed: ["C1"] });
+  assert.ok(run.rows.some((r) => r.step === "dispatch.selection_timing"), "the ticks reached selection");
+  assert.deepEqual([run.pages, run.noStartRows, run.started], [[], [], []]);
+});
+
+test("W1-T18676 a stalled daemon's page counts the task held by a failure and not the closed one", async () => {
+  const run = await fleet({ ticks: 12, laneCount: 1, core: ["A1"], closed: ["C1", "C2"], filteredUntilTick: Infinity });
+  assert.equal(assertOnePageAtTickSix(run).dispatchable, 1);
 });
 
 test("W1-T18418 a stalled daemon's page counts only the tasks of its own repository", async () => {

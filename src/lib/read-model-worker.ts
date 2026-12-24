@@ -31,12 +31,12 @@ import { createInstancesView, INSTANCES_VIEW_NAME, INSTANCES_QUALIFICATION_GENER
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerProjector, openProjectorReadModel, watchLedgerDir, type LedgerProjector, type ProjectorTickResult } from "./ledger-projector.js";
 import { createNavBadgeReadModelView, NAV_BADGE_VIEW_NAME } from "./nav-badge-view.js";
-import { createNowView, NOW_VIEW_NAME } from "./now-view.js";
+import { createNowView, NOW_VIEW_NAME, releaseBoardSnapshots } from "./now-view.js";
 import { BOARD_CATALOG_WIRE_VERSION, createBoardCatalogParentBridge, createWorkerBoardCatalogClient,
   isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest } from "./serve-plan-reload.js";
 import { createOperatorAgentRowsView, OPERATOR_AGENT_ROWS_VIEW } from "./operator-agent-read-model.js";
 import { createTaskView, type ReadModelInstanceState as TaskViewInstanceState } from "./task-view.js";
-import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, threadPlanPin, type PinPost } from "./thread-plan.js";
+import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, releaseThreadPlans, threadPlanPin, type PinPost } from "./thread-plan.js";
 import { createWorkstreamsView, WORKSTREAMS_VIEW_NAME } from "./workstreams-view.js";
 import { ACTIONS_VIEW_NAME, createActionsView } from "./actions-view.js";
 import { createDemandBook, TASK_VIEW_NAME, VIEW_DEMAND_EVICT_MS, type DemandBook } from "./view-demand.js";
@@ -1641,9 +1641,31 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
   }
 
   const costKey = (unit: ViewUnit): string => `view_cost:${JSON.stringify([unit.view.name, unit.slot?.instance.name ?? null])}`;
+  /**
+   * W1-T18665: during a container swap the old container keeps the leases for up to a minute, and a view thread opens no
+   * store until they are released. Costs read only then came too late: workstreams was built on the fast lane first and
+   * on the heavy lane after it. They are read without the lease, before the first build; nothing else is.
+   */
   function seedUnitCosts(): void {
-    const home = slots[0]?.db;
-    if (!home || opts.restoreCosts === false) return;
+    if (opts.restoreCosts === false || !units.some((unit) => !unit.costSeeded && unit.costMs === undefined)) return;
+    const attached = slots[0]?.db;
+    if (attached) return seedUnitCostsFrom(attached);
+    const home = slots[0]?.instance.name;
+    if (!viewsOnly || home === undefined || !existsSync(currentReadModelPath(opts.stateDir, home, LEDGER_PROJECTOR_SCHEMA_VERSION))) return;
+    let reader: ReadModelDb | undefined;
+    try {
+      reader = openReadModel({ stateDir: opts.stateDir, instance: home, schemaVersion: LEDGER_PROJECTOR_SCHEMA_VERSION, readOnly: true });
+      seedUnitCostsFrom(reader);
+    } catch (error) {
+      const message = (error as Error).message;
+      if (costReadError !== message) log("read_model.view_cost_read_failed", { error: message });
+      costReadError = message;
+    } finally {
+      reader?.close();
+    }
+  }
+  let costReadError: string | undefined;
+  function seedUnitCostsFrom(home: ReadModelDb): void {
     for (const unit of units) {
       if (unit.costSeeded || unit.costMs !== undefined) continue;
       unit.costSeeded = true;
@@ -2216,6 +2238,11 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     unit.cold = undefined;
     unit.startedAt = undefined;
     unit.peakMs = undefined;
+    // W1-T18665: the view's plans and pull requests are this thread's, not the view's, so they would outlive the move.
+    if (viewsOnly) {
+      releaseThreadPlans();
+      releaseBoardSnapshots();
+    }
   }
   function legacyOf(name: string, key: string, now: number, data: unknown): ShadowLegacy | undefined {
     const spec = views.find((view) => view.name === name);
@@ -2774,6 +2801,10 @@ export function threadViews(opts: {
   const busy = new WeakSet<Worker>();
   let lastReadAt = clock.now();
   let comparison: ComparisonWake | undefined;
+  // W1-T18641: the keys the running heavy thread has built since it started. The fast lane's copy of any other heavy key is an old body.
+  const freshHeavy = new Set<string>();
+  // The requests of samples that were not compared, by key: the next sample brings them, so the traffic bound still counts them.
+  const uncompared = new Map<string, number>();
   let compareDueAt = lastReadAt + READ_MODEL_COMPARE_EVERY_MS;
   let viewModes: Record<string, ViewSwitchMode> = {};
   let status: ReadModelBodyEntry | undefined;
@@ -2795,6 +2826,7 @@ export function threadViews(opts: {
     if (selectedRegistryIntent === undefined) delete data.selectedRegistryIntent;
     const spawned = lane === fast ? spawnViews(opts.workerUrl, data) : spawnHeavyViews(opts.workerUrl, data);
     lane.worker = spawned;
+    if (lane === heavy) freshHeavy.clear();
     lane.building = undefined;
     lane.holds = undefined;
     spawned.unref();
@@ -2831,10 +2863,16 @@ export function threadViews(opts: {
       if (msg.type === "body" && msg.entry.view === READ_MODEL_STATUS_VIEW) status = msg.entry;
       if (msg.type === "body" && lane === heavy) {
         fast.worker?.postMessage({ type: "peer", entry: msg.entry } satisfies ReadModelViewsInput);
-        if (lane.worker === spawned) noteBuilt(msg.entry);
+        if (lane.worker === spawned) {
+          freshHeavy.add(sampleId(msg.entry.view, msg.entry.key));
+          noteBuilt(msg.entry);
+        }
       }
       // A key the heavy lane dropped leaves the fast lane's peer copies too, so a later warming never posts it again.
-      if (msg.type === "drop" && lane === heavy) fast.worker?.postMessage({ type: "peer_drop", view: msg.view, key: msg.key } satisfies ReadModelViewsInput);
+      if (msg.type === "drop" && lane === heavy) {
+        if (lane.worker === spawned) freshHeavy.delete(sampleId(msg.view, msg.key));
+        fast.worker?.postMessage({ type: "peer_drop", view: msg.view, key: msg.key } satisfies ReadModelViewsInput);
+      }
       if (lane.wokeAt !== undefined && lane.worker === spawned && (msg.type === "body" || (msg.type === "view_unit" && msg.phase === "end"))) {
         opts.log("read_model.view_lane_restarted", { lane: lane.name, firstPaintMs: clock.now() - lane.wokeAt, units: heavyUnits.size, ...(lane.wokeFor ? { reason: lane.wokeFor } : {}) });
         lane.wokeAt = lane.wokeFor = undefined;
@@ -3020,12 +3058,20 @@ export function threadViews(opts: {
       const owner = heavyUnits.has(JSON.stringify([request.view, undefined]))
         || heavyUnits.has(JSON.stringify([request.view, instance])) ? heavy : fast;
       const prepare = owner === heavy && request.legacy === undefined && request.paired === undefined;
-      if (comparison?.views.has(request.view)) {
-        const id = sampleId(request.view, request.key), before = comparison.held.get(id);
-        if (prepare && !comparison.keys.has(id)) return void comparison.held.set(id, { ...request, requests: request.requests + (before?.requests ?? 0) });
-        if (request.legacy && !request.legacy.unready) noteCompared(request.view, request.key);
+      const id = sampleId(request.view, request.key);
+      if (prepare && comparison?.views.has(request.view) && !comparison.keys.has(id)) {
+        const before = comparison.held.get(id);
+        return void comparison.held.set(id, { ...request, requests: request.requests + (before?.requests ?? 0) });
       }
-      send({ type: prepare ? "shadow-prepare" : "shadow", request }, [prepare ? heavy : fast]);
+      // W1-T18641: with no thread there is no fresh body, and serve's own legacy side would be compared with the fast lane's old copy.
+      if (owner === heavy && request.paired === undefined && (!heavy.worker || (!prepare && !freshHeavy.has(id)))) {
+        if (request.requests > 0) uncompared.set(id, (uncompared.get(id) ?? 0) + request.requests);
+        return;
+      }
+      if (request.legacy && !request.legacy.unready) noteCompared(request.view, request.key);
+      const requests = request.requests + (uncompared.get(id) ?? 0);
+      uncompared.delete(id);
+      send({ type: prepare ? "shadow-prepare" : "shadow", request: { ...request, requests } }, [prepare ? heavy : fast]);
     },
     accept: (built) => send({ type: "bodies", built }, [fast]),
     snapshot: (write) => send({ type: "snapshot", snapshot: write }),

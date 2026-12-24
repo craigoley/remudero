@@ -118,6 +118,17 @@ test("W1-T17685 a first refusal or a changed proof is released by a merge as bef
   assert.equal(await previousRefusedOpen(join(tmpdir(), "no-such-state", "ledger.ndjson"), TASK_ID), undefined);
 });
 
+test("W1-T18677 the page for a second refusal says what voids the finished build", () => {
+  const pages: string[] = [];
+  const issues = { create: (_title: string, body: string) => (pages.push(body), "https://example.invalid/issues/1"), listOpen: () => [], ensureLabel: () => true };
+  const err = new PrOpenRefusedError("branch-gap", "no", undefined, undefined, undefined, { proof: PROOF, status: 1, detail: "no match" });
+  const previousRefusal = { refusal_class: "branch-gap", proof: PROOF, pre_dispatch_contract_revision: REVISION, branch: "a" };
+  recordRefusedPrOpen(err, { taskId: TASK_ID, branch: "b", headSha: "c", contractRevision: REVISION, previousRefusal },
+    () => {}, { issues, ledgerPath: join(tmpdir(), "unused-ledger.ndjson"), runId: "r2" } as unknown as EscalateDeps);
+  assert.equal(pages.length, 1);
+  assert.match(pages[0]!, /finished build is kept .*a changed title or claim voids it/);
+});
+
 const workerResult = (text: string): WorkerResult => ({
   sessionId: "s", costUsd: 0.02, numTurns: 1, text, blocks: [], stderr: "", subtype: "success", isError: false, apiError: false,
   permissionDenials: [], childEnvKeys: [], model: "test", effort: "test",
