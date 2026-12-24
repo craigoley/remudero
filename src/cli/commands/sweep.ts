@@ -514,7 +514,7 @@ export function buildSweepEffects(
         ...reviewProviderProvenanceLedgerFields(resolveReviewProviderProvenance(readLedgerLines(deps.ledgerPath), key), key),
         review_attempt_id: reviewAttemptId, review_input_digest: pr.reviewInputDigest });
     }
-    const fallbackToFullReview = async (reason: string): Promise<number> => {
+    const fallbackToFullReview = async (reason: string, failedProofNowPasses?: true): Promise<number> => {
       deps.log("sweep.review_reuse_discrimination_fallback", {
         pr_number: pr.prNumber,
         head_sha: pr.headSha,
@@ -522,6 +522,7 @@ export function buildSweepEffects(
         effective_review_mode: fullReviewWithheld ? "none" : "full-review",
         fallback_reason: fullReviewWithheld ? `${reason}; admitted outside the review admission bound, so no full review this pass` : reason,
         ...(mode.kind === "full-review" ? {} : { judged_head_sha: mode.judgedHeadSha }),
+        ...(failedProofNowPasses === undefined ? {} : { failed_proof_now_passes: failedProofNowPasses }),
       });
       return runFullReviewFallback();
     };
@@ -549,6 +550,7 @@ export function buildSweepEffects(
       let worktreePath: string | undefined;
       let baseProof: BaseProofDir | undefined;
       let fallbackReason: string | undefined;
+      let failedProofNowPasses: true | undefined;
       let exitCode: number | undefined;
       let published: ReviewVerdict | undefined;
       try {
@@ -571,6 +573,7 @@ export function buildSweepEffects(
             const diff = await ghPrDiffAsync(pr.prUrl);
             const discriminated = await discriminateReviewReuseAsync({
               prior,
+              priorJudgedThisHead: priorRow?.head_sha === pr.headSha,
               target: { owner: deps.owner, repo: deps.repo },
               diff,
               report: pr.body ?? "",
@@ -587,6 +590,7 @@ export function buildSweepEffects(
             });
             if (!discriminated.ok) {
               fallbackReason = discriminated.reason;
+              failedProofNowPasses = discriminated.failedProofNowPasses;
             } else if (discriminated.verdict.state !== "success" && judgedCode.status !== "fresh") {
               // W1-T17884: only a pass is kept. A re-run that no longer passes is judged in full by the current code.
               fallbackReason = `prior-reviewer-code-${judgedCode.status}`;
@@ -690,7 +694,7 @@ export function buildSweepEffects(
         // The full review claims this head under its own run, so this run ends its claim first. A verdict or a hold that was
         // posted has already replaced the claim.
         await claim.release(fallbackReason);
-        return fallbackToFullReview(fallbackReason);
+        return fallbackToFullReview(fallbackReason, failedProofNowPasses);
       }
       if (published !== undefined) await armKeptPass(published);
       return exitCode ?? 1;

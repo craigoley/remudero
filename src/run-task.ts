@@ -10624,7 +10624,9 @@ function* fixCensusSnapshotSteps(
     log("fix.census_check", { outcome: "refused", refusal: refusal.text, reason });
     return { refusal, unmeasured: reason };
   }
-  const precheck = yield* step(() => run(process.execPath, [join(scriptsRoot, "scripts/census-precheck.mjs"), "--root", root],
+  // W1-T18415: the counts alone. The census suites after them took a round a median 18 minutes and most often timed out
+  // (MEASURED 2026-12-15..22, 298 checks); CI runs every suite before the merge.
+  const precheck = yield* step(() => run(process.execPath, [join(scriptsRoot, "scripts/census-precheck.mjs"), "--counts-only", "--root", root],
     { cwd: scriptsRoot, env, encoding: "utf8", timeout: controllerTimeBoundMs, maxBuffer: 64 * 1024 * 1024 }));
   const output = `${precheck.stdout ?? ""}${precheck.stderr ?? ""}`;
   // W1-T17263: the parts the precheck started, in order; one it was stopped in is the last.
@@ -28617,6 +28619,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         { admission: { owner, repo, settings: config.contributorAdmission }, minutes: {
           handoff: (h) => void stageFeedbackCapture(repoRoot, config.root, { id: h.id, raw: h.raw, origin: h.origin as FeedbackOrigin }),
           openIncidentOrigins: () => openIncidentFeedbackOrigins(repoRoot, config.root),
+          escalate: raiseDuplicate,
+          closeIssue: buildEscalationCloserAsync(owner, repo),
+        }, standard: {
+          registryText: () => readFileIfExists(join(repoRoot, ".remudero", "daemon-instances.yaml")),
           escalate: raiseDuplicate,
           closeIssue: buildEscalationCloserAsync(owner, repo),
         } });

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fixedClock, systemClock } from "#src/lib/clock.js";
 import { appendLedger } from "#src/lib/ledger.js";
-import { postReviewPending, REVIEW_LOCK_TTL_MS } from "#src/lib/review.js";
+import { postReviewPending, REVIEW_LOCK_TTL_MS, UNSEEN_REVIEW_CLAIM_SILENCE_MS } from "#src/lib/review.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { runReview } from "#src/run-task.js";
@@ -67,7 +67,7 @@ function pending(age: number, owner = foreignRun) {
 }
 
 test("W1-T5540: a foreign host's live pending claim stands this review down; a stale claim is taken over", async () => {
-  for (const age of [0, REVIEW_LOCK_TTL_MS - 1]) {
+  for (const age of [0, UNSEEN_REVIEW_CLAIM_SILENCE_MS - 1]) {
     const live = await drive(pending(age));
     assert.equal(live.result.posted, false);
     assert.match(live.result.reason ?? "", /review-foreign/);
@@ -75,7 +75,7 @@ test("W1-T5540: a foreign host's live pending claim stands this review down; a s
     assert.deepEqual(live.posts, []);
     assert.equal(live.ledger.filter(row => row.step === "review.pending_posted").length, 0);
   }
-  for (const age of [REVIEW_LOCK_TTL_MS, REVIEW_LOCK_TTL_MS * 2]) {
+  for (const age of [UNSEEN_REVIEW_CLAIM_SILENCE_MS, REVIEW_LOCK_TTL_MS]) {
     const stale = await drive(pending(age));
     assert.equal(stale.result.posted, true);
     assert.equal(stale.posts.length, 1);

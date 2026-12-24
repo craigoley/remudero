@@ -9,7 +9,8 @@
  *
  * Normal dispatch never waits for it and reads nothing back. There is no count limit: a pair starts when Claude's
  * subscription headroom is above the whole reserve, also in the last day before a reset when live work may spend it, and
- * the host and this container each have memory for it AND for the next live start, which comes first.
+ * the host and this container each have memory for it AND for the next live start, which comes first. A container restart
+ * waits for every live worker, and nothing else starts while it does, so a pair gives way to one (W1-T18712).
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -31,6 +32,7 @@ import { cutStandaloneAttemptTree, gradeHeadOffLoop, lostAttemptSpend, pairIdFor
   type PairedAttemptResult, type PairedGrader, type SealedLiveWork, type SealedPairedAttemptOptions } from "./paired-trial.js";
 import type { AcceptanceCriterion, Task } from "./plan.js";
 import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
+import { recycleYieldDetail, recycleYieldSignal } from "./recycle-yield.js";
 import { experimentTaskIdentity } from "./routing-experiments.js";
 import { deriveTaskClass, implementRouteClass } from "./task-class.js";
 import { providerEligibility, type ProviderCapacity } from "./worker-provider.js";
@@ -139,14 +141,16 @@ export interface TrialBuildInput {
   availableMib?: () => number;
   log: (step: string, fields: Record<string, unknown>) => void;
   grade?: PairedGrader;
+  /** Aborts once a container restart waits, and the pair then ends; `ended` stops its poll. Absent: the PAUSE beside `stateDir`. */
+  restart?: (ended: AbortSignal) => AbortSignal;
   clock?: Clock;
   trials?: () => readonly ModelTrial[];
 }
 
 export type TrialBuildState = "inert" | "refused" | "paired";
 
-/** What kept a task's pair from being built: it had one, the seal hides what it needs, or no quota, no memory or a fault. */
-type TrialBuildSkip = "repeat" | "seal" | "quota" | "memory" | "fault";
+/** What kept a task's pair from being built: it had one, the seal hides what it needs, no quota, no memory, a waiting restart or a fault. */
+type TrialBuildSkip = "repeat" | "seal" | "quota" | "memory" | "restart" | "fault";
 
 type Attempt = Awaited<ReturnType<PairedAttemptDispatch<string>>>;
 
@@ -158,7 +162,8 @@ function ungradable(attempt: PairedAttemptResult, model: string): string | undef
   return attempt.headDir === null ? "no-head-to-grade" : undefined;
 }
 
-async function buildArm(input: TrialBuildInput, trial: ModelTrial, arm: ModelTrialArm, position: 0 | 1, effort: string): Promise<Record<string, unknown>> {
+async function buildArm(input: TrialBuildInput, trial: ModelTrial, arm: ModelTrialArm, position: 0 | 1, effort: string,
+  signal: AbortSignal): Promise<Record<string, unknown>> {
   const clock = input.clock ?? systemClock;
   const started = clock.now();
   const model = trial.arms[arm].modelId;
@@ -171,7 +176,7 @@ async function buildArm(input: TrialBuildInput, trial: ModelTrial, arm: ModelTri
       pin: { provider: "claude", model, effort: trial.arms[arm].effort ?? effort, billing: "subscription", stackHash: "" },
       // Both copies run this process's own prompt, tools and grader, so the trial pins none of them.
       revisions: { harnessRevision: "", promptRevision: "", toolRevision: "", scorerRevision: "", environmentRevision: "" }, stackEvidence: {},
-      isolation: { worktree: "fresh-detached", push: false, openPr: false, merge: false } });
+      isolation: { worktree: "fresh-detached", push: false, openPr: false, merge: false }, signal });
     reason = ungradable(attempt, model);
     if (reason === undefined) {
       const graded = await (input.grade ?? ((head) => gradeHeadOffLoop(head.criteria, head.headDir)))(
@@ -196,7 +201,8 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
   const taskId = experimentTaskIdentity(input.task.id);
   const clock = input.clock ?? systemClock;
   let trial: ModelTrial | undefined;
-  const skip = (kind: TrialBuildSkip, reason: string, measured: Record<string, number | null> = {}): "refused" => {
+  const ended = new AbortController();
+  const skip = (kind: TrialBuildSkip, reason: string, measured: Record<string, unknown> = {}): "refused" => {
     input.log(MODEL_TRIAL_BUILD_STEP, { trial_id: trial?.id ?? null, outcome: "skipped", kind, reason, ...measured });
     return "refused";
   };
@@ -221,10 +227,18 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     if (availableMib < neededMib) {
       return skip("memory", "too little free memory for a copy and the next live start", { available_mib: availableMib, needed_mib: neededMib });
     }
+    const restart = (input.restart ?? ((release) => recycleYieldSignal(dirname(input.stateDir), { release })))(ended.signal);
+    if (recycleYieldDetail(restart) !== undefined) return skip("restart", "a container restart was waiting, so no copy started");
     writeAtomic(taken, JSON.stringify({ at: clock.iso() }));
     const order = trialBuildOrder(trial.id, taskId);
     const arms: Partial<Record<ModelTrialArm, Record<string, unknown>>> = {};
-    for (const [position, arm] of order.entries()) arms[arm] = await buildArm(input, trial, arm, position as 0 | 1, settings.effort);
+    for (const [position, arm] of order.entries()) {
+      arms[arm] = await buildArm(input, trial, arm, position as 0 | 1, settings.effort, restart);
+      // A last copy that was graded before the restart asked is a finished pair; any other is cut short, and its row has no prompt marker.
+      if ((position === 0 || arms[arm]!.outcome === "unmeasurable") && recycleYieldDetail(restart) !== undefined) {
+        return skip("restart", "a container restart was waiting for this pair, so it ended", { order, arms });
+      }
+    }
     input.log(MODEL_TRIAL_BUILD_STEP, { trial_id: trial.id, outcome: "paired", prompt: "live", order, arms });
     return "paired";
   } catch (error) {
@@ -235,5 +249,7 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     } catch {
       return "refused"; // the ledger itself failed, and the line above has the reason
     }
+  } finally {
+    ended.abort();
   }
 }
