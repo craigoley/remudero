@@ -3399,7 +3399,7 @@
     "test/github/a-proof-recheck-claims-its-head-on-github.test.ts": 4000,
     "test/github/a-proof-recheck-runs-a-products-own-tests.test.ts": 3400,
     "test/github/a-proof-that-fails-identically-twice-is-not-rebuilt-unchanged.test.ts": 5900,
-    "test/github/a-ready-pull-request-goes-ahead-of-an-own-file-hold-once.test.ts": 1300,
+    "test/github/a-pull-request-that-cannot-merge-holds-back-none-that-can.test.ts": 1300,
     "test/github/a-refresh-before-a-review-starts-no-own-file-hold.test.ts": 1300,
     "test/github/a-refreshed-ops-task-head-reads-its-contract-from-the-ops-catalog.test.ts": 2200,
     "test/github/a-refreshed-passed-pr-holds-its-own-files.test.ts": 1400,
