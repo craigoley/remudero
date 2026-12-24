@@ -14760,7 +14760,7 @@ export interface PostReviewStatusGuardedOpts {
    * W1-T15559: set by runReview; a subject-freshness refusal then retires the own pending and requeues the head
    * ({@link retireSupersededReview}). `post` is a test seam.
    */
-  retireOnSubjectChange?: { post?: (o: { owner: string; repo: string; sha: string; state: "error"; description?: string }) => void | Promise<void> };
+  retireOnSubjectChange?: { post?: (o: { owner: string; repo: string; sha: string; state: "error" | "pending"; description?: string }) => void | Promise<void> };
 }
 
 type ReviewerCodeFreshness =
@@ -14821,6 +14821,14 @@ export function reviewLiveStatusWriterRun(description: string | undefined): stri
  */
 export function reviewStatusEndedRun(description: string | undefined): string | undefined {
   return /^pending \(owned by run ([^\s)]+)\) — no review running[;:] /.exec(description ?? "")?.[1];
+}
+
+/** W1-T18701: is `runId`'s live claim one only another machine can answer for? True for the text of a running review, never for
+ *  a hold, and only while no row of this ledger names the run. */
+export function reviewClaimUnseenHere(description: string | undefined, runId: string,
+  rows: ReadonlyArray<Record<string, unknown>>): boolean {
+  return /^(?:remudero-review: review in progress|pending) \(owned by run ([^\s)]+)\)(?:$| — (?:took over|re-review of) )/
+    .exec(description ?? "")?.[1] === runId && !rows.some((row) => row.run_id === runId);
 }
 
 /** W1-T14035: pending description naming its run within 140 chars: cut the text, never the marker. */
@@ -15059,6 +15067,8 @@ async function replaceOwnPending(opts: {
   owner: string; repo: string; sha: string; runId: string; description: string;
   read: (args: string[]) => unknown; post?: NonNullable<PostReviewStatusGuardedOpts["retireOnSubjectChange"]>["post"];
   renewToken?: () => Promise<ReviewTokenRenewal>;
+  /** W1-T18701: "pending" renews the claim. A claim that says its review ended is then kept as it is. */
+  state?: "pending";
 }): Promise<string | undefined> {
   try {
     const raw = await opts.read(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as {
@@ -15069,13 +15079,56 @@ async function replaceOwnPending(opts: {
     const writer = reviewLiveStatusWriterRun(live?.description);
     if (live?.state !== "pending") return `the live remudero-review is ${live?.state ?? "absent"}, not this run's pending`;
     if (writer !== opts.runId) return `the live pending is owned by run ${writer ?? "unreadable"}, not this run`;
+    if (opts.state === "pending" && reviewStatusEndedRun(live.description) !== undefined) return "the live pending says this review ended";
     const refused = await postRenewingOnce(opts.post ?? postReviewStatus, { owner: opts.owner, repo: opts.repo, sha: opts.sha,
-      state: "error" as const, description: opts.description }, opts.renewToken);
+      state: opts.state ?? "error", description: opts.description }, opts.renewToken);
     return refused === undefined ? undefined : `GitHub refused the renewed token: ${refused}`;
   } catch (error) {
     // Recorded, not erased: each caller writes this reason on its own ledger row.
     return `the pending could not be replaced: ${String((error as Error)?.message ?? error)}`;
   }
+}
+
+/**
+ * W1-T18701: posts this run's own claim again, so its status on GitHub shows another machine that the review is alive. Under
+ * the review-status lock, and only while the live status is still this run's pending: a verdict is never written over.
+ * Returns why nothing was renewed; never throws.
+ */
+export async function renewReviewClaimOnGitHub(opts: {
+  owner: string; repo: string; sha: string; taskId: string; runId: string; ledgerPath: string;
+  lockOpts?: AcquireReviewStatusLockOpts;
+  io?: ReleaseReviewClaimIo;
+}): Promise<string | undefined> {
+  const read = opts.io?.read ?? ((args: string[], options: { fresh: true }) => ghJsonAsync(args, undefined, undefined, options));
+  let handle: ReviewStatusLockHandle | undefined;
+  try {
+    handle = await acquireReviewStatusLock(join(dirname(opts.ledgerPath), "review-status-locks", `${opts.taskId}.lock`), opts.lockOpts);
+    return await replaceOwnPending({ owner: opts.owner, repo: opts.repo, sha: opts.sha, runId: opts.runId, state: "pending",
+      description: `remudero-review: review in progress (owned by run ${opts.runId})`,
+      read: (args) => read(args, { fresh: true }), post: opts.io?.post });
+  } catch (error) {
+    // Recorded, not erased: the caller prints this reason.
+    return `the claim could not be renewed: ${String((error as Error)?.message ?? error)}`;
+  } finally {
+    handle?.release();
+  }
+}
+
+/**
+ * W1-T18701: renews a claim every {@link REVIEW_CLAIM_RENEW_MS} until the returned call stops it. It stops by itself after
+ * {@link REVIEW_LOCK_TTL_MS}, so a review that hangs gives its pull request back too. The timer never holds the process open.
+ */
+export function keepReviewClaimRenewed(renew: () => Promise<string | undefined>, onKept: (reason: string) => void,
+  timing: { everyMs?: number; forMs?: number } = {}): () => void {
+  const everyMs = timing.everyMs ?? REVIEW_CLAIM_RENEW_MS;
+  let left = Math.floor((timing.forMs ?? REVIEW_LOCK_TTL_MS) / everyMs);
+  const timer = setInterval(() => {
+    left -= 1;
+    if (left <= 0) clearInterval(timer);
+    void renew().then((kept) => { if (kept !== undefined) onKept(kept); });
+  }, everyMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 /** W1-T17032: the description of a given-back claim. `withheld` names the host and the cause; its first clause is kept. */
@@ -15887,6 +15940,13 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
  * plan/policy.yaml "THE 30000 REGRESSION".
  */
 export const REVIEW_LOCK_TTL_MS = 14 * 180_000;
+/** W1-T18701: how often a review that posts under a person's login renews its claim on GitHub ({@link renewReviewClaimOnGitHub}).
+ *  Its heartbeat rows stay on its own machine, so the age of its status is all another machine can see. */
+export const REVIEW_CLAIM_RENEW_MS = 5 * 60_000;
+/** BACKSTOP, bound kind: calibrated — a claim this machine's ledger has no row of is given up after this long with no renewal:
+ *  three missed renewals. OBSERVED 2026-12-23/24: of 170 claims from another machine, 164 ended within 8.3 minutes and 6 were
+ *  never heard of again, each holding its pull request for 14 to 72 minutes. */
+export const UNSEEN_REVIEW_CLAIM_SILENCE_MS = 3 * REVIEW_CLAIM_RENEW_MS;
 
 /**
  * W1-T14764: rows besides terminal `review.posted` that settle a claim; mirrors sweep.ts
@@ -16202,6 +16262,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   let ownerProvenDead = false;
   let ownerOrphaned = false;
   let ownerEnded = false;
+  let claimHoldsMs = REVIEW_LOCK_TTL_MS;
   let liveStatus: { state?: string; description?: string } = {};
   const assessOwner = opts.assessPendingOwner ??
     ((record: PendingReviewStatusRecord) => assessPendingReviewOwner(record, { isPidAlive: defaultIsPidAlive }));
@@ -16281,6 +16342,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
         const foreignLine = lines.findLast(line => line.step === "review.pending_posted" &&
           line.run_id === foreignRun && line.head_sha === opts.sha);
         const foreignPending = foreignLine && pendingReviewStatusRecord(foreignLine);
+        // W1-T18701: a claim with no row here comes from another machine, which renews it while its review runs.
+        claimHoldsMs = reviewClaimUnseenHere(status.description, foreignRun, lines) ? UNSEEN_REVIEW_CLAIM_SILENCE_MS : REVIEW_LOCK_TTL_MS;
         ownerProvenDead = Number.isFinite(ageMs) && foreignPending !== undefined && assessOwner(foreignPending) === "dead";
         // W1-T17255: the owner's own status saying its review ended releases the claim on any machine, as an orphaned
         // owner does; the owner's row, which only its own machine holds, is not needed. A fresh beat still holds below.
@@ -16289,7 +16352,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
         ownerOrphaned = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerEnded &&
           reviewOwnerOrphaned(foreignRun, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
         if (await heartbeatHolds(foreignRun, !Number.isFinite(ageMs) ||
-          (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned && !ownerEnded))) {
+          (ageMs < claimHoldsMs && !ownerProvenDead && !ownerOrphaned && !ownerEnded))) {
           return {
             posted: false,
             reason: `remudero-review is already pending (owned by run ${foreignRun}) — host-independent claim; no-op`,
@@ -16324,7 +16387,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: owner orphaned`
       : takenOverFrom
       ? `remudero-review: review in progress (owned by run ${opts.runId}) — took over a stale claim ` +
-        `(>= ${Math.round(REVIEW_LOCK_TTL_MS / 60_000)}m old) from run ${takenOverFrom.runId} (W1-T3647)`
+        `(>= ${Math.round(claimHoldsMs / 60_000)}m old) from run ${takenOverFrom.runId} (W1-T3647)`
       : finishedPriorRunId !== undefined
       ? `remudero-review: review in progress (owned by run ${opts.runId}) — re-review of this input at reviewer code ` +
         `${opts.reviewEngineRevision?.slice(0, 7) ?? "unknown"} (prior run ${finishedPriorRunId})`
