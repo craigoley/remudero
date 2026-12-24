@@ -16,6 +16,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 const READ = ["pr", "view", "7"];
 const RESPONSE = { stdout: '{"number":7}\n', stderr: "upstream diagnostic\n", exitCode: 7, outcome: "upstream-error" } as const;
 
+// @census-closure: src/lib/gh-read-broker.ts src/lib/config.ts src/lib/policy.ts
 // @source-text-subject: src/** — the broker's local import graph defines the installed manifest.
 function assertManifestCoversBroker(paths: string[]): void {
   const required = new Set(["src/lib/gh-read-broker.ts", "src/lib/config.ts", "src/lib/policy.ts"]);

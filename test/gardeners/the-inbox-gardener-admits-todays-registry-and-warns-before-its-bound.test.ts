@@ -53,15 +53,15 @@ test("W1-T13202 criterion 1: a registry the size of production on 2026-11-16 is 
 });
 
 test("W1-T13202 criterion 2: a source past three quarters of its bound warns once per UTC day and the pass still runs", async t => {
-  const f = await fixture(t, Math.ceil(INBOX_GARDENER_SOURCE_LIMITS.proposals * 0.75) + 1, 0);
+  const f = await fixture(t, 1400, Math.ceil(INBOX_GARDENER_SOURCE_LIMITS.registryBytes * 0.75 / 1400));
   const ledger = join(f.state, "ledger.ndjson");
   await f.refresh();
-  assert.equal((await f.ports().capture()).candidates.length, Math.ceil(INBOX_GARDENER_SOURCE_LIMITS.proposals * 0.75) + 1);
+  assert.equal((await f.ports().capture()).candidates.length, 1400);
   await f.ports(DAY + 60_000).capture();
   const first = warnings(ledger);
   assert.equal(first.length, 1, "one warning across two captures on the same day");
-  assert.deepEqual({ source: first[0]!.source, bound: first[0]!.bound }, { source: "registry-proposals", bound: INBOX_GARDENER_SOURCE_LIMITS.proposals });
-  assert.equal(first[0]!.size, Math.ceil(INBOX_GARDENER_SOURCE_LIMITS.proposals * 0.75) + 1);
+  assert.deepEqual({ source: first[0]!.source, bound: first[0]!.bound }, { source: "registry-bytes", bound: INBOX_GARDENER_SOURCE_LIMITS.registryBytes });
+  assert.equal(first[0]!.size, Buffer.byteLength(readFileSync(f.registry, "utf8")));
   await f.ports(DAY + 24 * 3600_000).capture();
   assert.equal(warnings(ledger).length, 2, "the next UTC day warns again");
   // Below the share nothing is written: a direct call with a healthy size is silent.
@@ -84,8 +84,8 @@ test("W1-T13202 criterion 2: a warning fault never fails the pass and is retried
 });
 
 test("W1-T13202 criterion 3: a source over its bound still refuses the pass and retires nothing", async t => {
-  const f = await fixture(t, INBOX_GARDENER_SOURCE_LIMITS.proposals + 1, 0);
-  await assert.rejects(f.ports().capture(), /population exceeds/);
+  const f = await fixture(t, 1400, Math.ceil(INBOX_GARDENER_SOURCE_LIMITS.registryBytes / 1400) + 64);
+  await assert.rejects(f.ports().capture(), /bound|large|size/i);
   const result = await runInboxGardener({ stateDir: f.state, scope: f.scope, ports: { ...f.ports(), proof: async () => assert.fail("over-bound proof"), judge: async () => assert.fail("over-bound judge") }, mode: "act" });
   assert.equal(result.state, "failed");
   assert.equal("retired" in result ? result.retired : 0, 0);

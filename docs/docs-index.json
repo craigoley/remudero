@@ -314,6 +314,12 @@
       "grepHint": "W1-T17015 authoritative record search"
     },
     {
+      "path": "docs/audits/w1-t17136-operator-transcript-recovery.md",
+      "title": "W1-T17136 operator transcript recovery",
+      "summary": "Run W1-T17136-1797865965368, run head 7633f0d58ee71f3d1b42bf2ff720e5d4fcb95691.",
+      "grepHint": "W1-T17136 operator transcript recovery"
+    },
+    {
       "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
       "title": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run",
       "summary": "GitHub records both cited Actions runs for PR #21229 as failures.",
@@ -1388,6 +1394,12 @@
       "grepHint": "Recover W1-T15798's CI shadow evidence and selector reproduction"
     },
     {
+      "path": "docs/forensics/w1-t15817-cause-ruling.md",
+      "title": "Why W1-T15817 has no public plan shard",
+      "summary": "Cause class: `ops-filed-and-merged`. The W1-T15817 shard is on the private ops catalog's",
+      "grepHint": "Why W1-T15817 has no public plan shard"
+    },
+    {
       "path": "docs/forensics/w1-t15817-ops-catalog-trace.md",
       "title": "Ops catalog trace for W1-T15817",
       "summary": "The W1-T15817 task record was found in the private `craigoley/remudero-ops` catalog.",
@@ -1404,6 +1416,12 @@
       "title": "W1-T15918 source task and producer/cache provenance",
       "summary": "Inspected on 2026-12-18 at worker HEAD and local `origin/main`",
       "grepHint": "W1-T15918 source task and producer/cache provenance"
+    },
+    {
+      "path": "docs/forensics/w1-t16099-original-failure.md",
+      "title": "W1-T16099 original executor timeout: command and output recovery",
+      "summary": "The original command and raw output of the 60-second executor timeout in run",
+      "grepHint": "W1-T16099 original executor timeout: command and output recovery"
     },
     {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",
@@ -1476,6 +1494,12 @@
       "title": "W1-T17164 task record on origin/main",
       "summary": "origin/main commit: `8b53587c658f66d0afc0b439e0a00497760c1449`",
       "grepHint": "W1-T17164 task record on origin/main"
+    },
+    {
+      "path": "docs/forensics/w1-t17175-recovery-reference.md",
+      "title": "W1-T17175 recovery reference",
+      "summary": "Read-only research. Follow-up run: W1-T17175-1797752913856 (checked head 3d03cdcb339c68b1c48d15e91cb8f43276928866).",
+      "grepHint": "W1-T17175 recovery reference"
     },
     {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
@@ -1668,6 +1692,12 @@
       "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
       "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
+    },
+    {
+      "path": "docs/recon/codeql-useless-assignment-to-local.md",
+      "title": "Alert inventory for js/useless-assignment-to-local",
+      "summary": "W1-T18219, written 2026-12-23 against source commit `8c69387422`.",
+      "grepHint": "Alert inventory for js/useless-assignment-to-local"
     },
     {
       "path": "docs/recon/direct-merge-update-failed-causes.md",

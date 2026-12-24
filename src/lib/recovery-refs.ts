@@ -1,6 +1,8 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
+import { pushRefusedForSecret } from "./git-push.js";
 import { assertClaimRefPushAllowedAsync } from "./live-write-guard.js";
+import { scannedPushArgs } from "./worktree-git.js";
 
 /**
  * A DURABLE HOME FOR PRESERVED WORK. The live-edit ladder (live-edit-ladder.ts) and the fix-owner
@@ -64,6 +66,8 @@ export interface RecoveryPublishResult {
   durable: number;
   conflicts: string[];
   failed: string[];
+  /** W1-T18479: refs the secret scan refused. They stay on this host, and are asked again only when the local refs change. */
+  refused: string[];
   /** Set when origin could not be read: nothing was pushed and nothing counts as durable. */
   unreachable?: string;
   /** origin's recovery refs after the pass, when it was read. */
@@ -73,7 +77,7 @@ export interface RecoveryPublishResult {
 /** Push every local recovery ref origin lacks, create-only (`--force-with-lease=<ref>:`, empty: must not exist). */
 export async function publishRecoveryRefs(run: RecoveryGitRunner, log: RecoveryLog): Promise<RecoveryPublishResult> {
   const local = await localRecoveryRefs(run);
-  const result: RecoveryPublishResult = { local: local.size, published: [], durable: 0, conflicts: [], failed: [] };
+  const result: RecoveryPublishResult = { local: local.size, published: [], durable: 0, conflicts: [], failed: [], refused: [] };
   if (local.size === 0) return result;
   const origin = await originRecoveryRefs(run);
   if (!origin) {
@@ -88,10 +92,20 @@ export async function publishRecoveryRefs(run: RecoveryGitRunner, log: RecoveryL
     else if (there !== undefined) result.conflicts.push(ref);
     else missing.push([ref, sha]);
   }
-  for (let i = 0; i < missing.length; i += PUSH_CHUNK) {
-    const chunk = missing.slice(i, i + PUSH_CHUNK);
+  const chunks: Array<Array<[string, string]>> = [];
+  for (let i = 0; i < missing.length; i += PUSH_CHUNK) chunks.push(missing.slice(i, i + PUSH_CHUNK));
+  for (let chunk = chunks.shift(); chunk !== undefined; chunk = chunks.shift()) {
     for (const [ref] of chunk) await assertClaimRefPushAllowedAsync(run, ref);
-    const res = await run(["push", "--porcelain", "origin", ...chunk.map(([ref]) => `--force-with-lease=${ref}:`), ...chunk.map(([ref, sha]) => `${sha}:${ref}`)]);
+    const res = await run(scannedPushArgs(["push", "--porcelain", "origin", ...chunk.map(([ref]) => `--force-with-lease=${ref}:`), ...chunk.map(([ref, sha]) => `${sha}:${ref}`)]));
+    if (res.status !== 0 && pushRefusedForSecret(res.stderr)) {
+      // One refused ref stops its whole push, so each ref of the chunk is asked alone.
+      if (chunk.length > 1) chunks.unshift(...chunk.map((one) => [one]));
+      else {
+        result.refused.push(chunk[0]![0]);
+        log(RECOVERY_REF_STEPS.publishFailed, { reason: res.stderr.trim().slice(0, 512), ref: chunk[0]![0] });
+      }
+      continue;
+    }
     const lines = new Map<string, { flag: string; summary: string }>();
     for (const line of res.stdout.split("\n")) {
       const m = /^(.)\t[0-9a-f]+:(\S+)\t(.*)$/.exec(line);

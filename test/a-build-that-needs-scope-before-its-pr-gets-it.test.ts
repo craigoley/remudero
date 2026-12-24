@@ -155,6 +155,8 @@ test("W1-T10070: a build with no PR opens a shard amendment for its companions",
     assert.equal(result.verdict, "no_pr");
     assert.equal(created.length, 0);
     assert.equal(amendment.prs.length, 1);
+    const stop = f.rows().find((r) => r.step === "verdict" && r.reason === "scope_needed");
+    assert.match(String(stop?.pre_dispatch_contract_revision), /^pre-dispatch-v1:[a-f0-9]{64}$/, "the stop saves which record it saw (W1-T18537)");
     const pr = amendment.prs[0]!;
     assert.match(pr.head, new RegExp(`^scope-amendment/${TASK_ID}-build-[a-f0-9]{20}$`));
     assert.match(pr.title, /files for its build$/);
