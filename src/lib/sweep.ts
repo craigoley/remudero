@@ -14232,11 +14232,14 @@ export type BaseRedDecision = { kind: "own" } | { kind: "wait" | "refresh"; chec
 
 /** W1-T4351 — a failing check main's latest run ALSO fails is a base red that no fix worker can
  *  commit away. Wait while main is red (or not yet green after a recorded base red), refresh the
- *  branch once main is green, and only after that one refresh fall back to the PR's own lane. */
+ *  branch once main is green, and only after that one refresh fall back to the PR's own lane.
+ *  W1-T9375 — `probe`: the caller can run a failing test at main's tip, so a refresh that rests on a check main's
+ *  own run never observed is `own` until that probe answers. */
 export function decideBaseRed(
   pr: OpenPrView,
   main: MainLatestRun | undefined,
   history: ReturnType<typeof baseRedHistoryFromLedger>,
+  opts: { probe?: boolean } = {},
 ): BaseRedDecision {
   if (!isBlockedCi(pr)) return { kind: "own" };
   // W1-T8575: the PR that repairs main is never held until main is green.
@@ -14258,9 +14261,16 @@ export function decideBaseRed(
   if (history.refreshed.has(key)) return { kind: "own" };
   // W1-T9930: a red cleared at the head by its own failing tests releases the holds it caused, as green does.
   const released = main?.state === "green" || (main?.state === "undetermined" && main.headReproduction === "cleared");
-  if (recorded !== undefined && names.includes(recorded) && !PR_OWN_INPUT_CHECKS.includes(recorded)) return { kind: released ? "refresh" : "wait", check: recorded };
+  const unobserved = (name: string) => main?.observedChecks !== undefined && !main.observedChecks.includes(name);
+  const probeFirst = opts.probe === true &&
+    (pr.ciFailures ?? []).some((failure) => unobserved(failure.name) && baseReproductionFiles([failure]).length > 0);
+  if (recorded !== undefined && names.includes(recorded) && !PR_OWN_INPUT_CHECKS.includes(recorded)) {
+    if (!released) return { kind: "wait", check: recorded };
+    return probeFirst && unobserved(recorded) ? { kind: "own" } : { kind: "refresh", check: recorded };
+  }
   // W1-T6024: a head whose failing tests a probe reproduced on main is main's red, whatever its check is called.
   const named = names[0];
+  if (named !== undefined && probeFirst && unobserved(named)) return { kind: "own" };
   return main?.state === "green" && named !== undefined && history.reproducedBeforeGreen.has(key) ? { kind: "refresh", check: named } : { kind: "own" };
 }
 
@@ -34876,12 +34886,7 @@ async function runSweepPinned(
                 break;
               }
               // W1-T4351 — A RED MAIN ALSO CARRIES IS NOT THIS DIFF'S: wait while main is red, then admit a refresh.
-              let baseRed = decideBaseRed(pr, mainLatestRun, baseRedHistory);
-              if (baseRed.kind === "refresh") {
-                await readRefreshHistory(pr);
-                baseRed = decideBaseRed(pr, mainLatestRun, baseRedHistory);
-              }
-              if (baseRed.kind !== "own") {
+              const standDownBaseRed = async (baseRed: Exclude<BaseRedDecision, { kind: "own" }>, assessed = false): Promise<void> => {
                 baseRedStandDownPrs.add(pr.prNumber);
                 acted = false;
                 const mainSha = mainLatestRun?.sha ?? "unread";
@@ -34896,7 +34901,7 @@ async function runSweepPinned(
                 if (baseRed.kind === "refresh" && (deps.updateBranch || handOff)) {
                   const check = baseRed.check;
                   const admit = { pr, arm: "base-red" as const, heldSinceMs: heldSinceMs(pr), row: { ...row, step: BASE_RED_REFRESH_STEP } };
-                  if ((await readRefreshHistory(pr)).source === "unreadable") {
+                  if (!assessed && (await readRefreshHistory(pr)).source === "unreadable") {
                     // A handed head is assessed once per head, main and red, like a head the admission holds.
                     const redFiles = baseReproductionFiles(pr.ciFailures ?? []);
                     const clearance = handOff && clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainSha, redFiles)) ? { refresh: true as const }
@@ -34904,7 +34909,7 @@ async function runSweepPinned(
                     if (!clearance.refresh) {
                       if (!handOff) refreshAdmission.refuse(admit, clearance.evidence);
                       standDownReason = `base red refresh refused: ${clearance.evidence} — ${clearance.reason}`;
-                      break;
+                      return;
                     }
                   }
                   if (handOff) {
@@ -34919,7 +34924,7 @@ async function runSweepPinned(
                         ? `base red: ${check} was held while main was red; main is green at ${mainSha}, ${verdict.outcome === REFRESH_VALUE_SKIP ? `but ${REFRESH_SKIP_HOLD}` : `so the branch refresh was requested (${verdict.outcome})`} — no fix dispatched`
                         : `base red: ${check} was held while main was red; main is green, but ${verdict.hold} — no fix dispatched`) });
                     standDownReason = `base red: ${check} was held while main was red; main is green at ${mainSha} — queued for refresh admission, no fix dispatched`;
-                    break;
+                    return;
                   }
                   refreshHold = held;
                 }
@@ -34933,6 +34938,56 @@ async function runSweepPinned(
                     : mainLatestRun?.state === "red"
                       ? `base red: ${baseRed.check} also fails on main's latest run (${decidedSha}) — not this diff's; no fix dispatched, the branch refreshes once main is green`
                       : `base red: ${baseRed.check} was held while main was red; main is ${mainLatestRun?.state ?? "unread"} at ${mainSha}, not yet green — no fix dispatched, the branch refreshes once main is green`;
+              };
+              let baseRed = decideBaseRed(pr, mainLatestRun, baseRedHistory);
+              if (baseRed.kind === "refresh") {
+                await readRefreshHistory(pr);
+                baseRed = decideBaseRed(pr, mainLatestRun, baseRedHistory);
+              }
+              // W1-T9375 — A GREEN MAIN SAYS NOTHING ABOUT A CHECK ITS RUN NEVER OBSERVED (`rule-checks`), so the held head's
+              // failing tests run at the tip first. They still fail: hold for a newer tip. They pass: refresh if the merge can
+              // clear the red, else it is the PR's own. No answer, or one main's own CI overrules: refresh, as before the probe.
+              const failures = pr.ciFailures ?? [];
+              const files = baseReproductionFiles(failures);
+              // One probe per head and tip: a setup failure is not in the probe cache, and must not run again every pass.
+              const answered = baseRed.kind !== "refresh" ? undefined : ledgerLines.findLast((line) => line.step === "sweep.base_reproduction" &&
+                line.pr_number === pr.prNumber && line.head_sha === pr.headSha && line.main_sha === mainTipSha && Array.isArray(line.files) &&
+                (files.length > BASE_REPRODUCTION_MAX_FILES || files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file))));
+              // This head's own answer puts rule-checks in main's census, and still decides: a refused refresh stays refused.
+              if (baseRed.kind === "refresh" && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain &&
+                  ((baseRed.check === RULE_CHECKS_CHECK && answered !== undefined) ||
+                    decideBaseRed(pr, mainLatestRun, baseRedHistory, { probe: true }).kind === "own")) {
+                const probed = answered === undefined ? (await probeMain(pr, files, mainTipSha, deps.reproduceFailingTestsOnMain))?.files
+                  : answered.files as BaseProbeFile[];
+                if (probed === undefined) {
+                  baseRedStandDownPrs.add(pr.prNumber);
+                  acted = false;
+                  standDownReason = `${BASE_PROBE_RUNNING_REASON} at main ${mainTipSha}: ${files.join(", ")} — ${baseRed.check} was held, and its branch refresh waits for the answer; no fix dispatched`;
+                  break;
+                }
+                const suites = failingRuleSuitesFromCiFailures(failures);
+                observeRuleChecks(pr, mainTipSha, decideBaseReproduction(suites, probed), suites);
+                const overruled = ciContradictedProbeFiles([...ledgerLines, { step: "sweep.base_reproduction", main_sha: mainTipSha, files: probed }]);
+                const stillFailing = probed.filter((probe) => files.includes(probe.file) && probe.outcome === "fails" &&
+                  (suites.includes(probe.file) || !overruled.has(probe.file))).map((probe) => probe.file);
+                if (stillFailing.length > 0) {
+                  baseRedStandDownPrs.add(pr.prNumber);
+                  acted = false;
+                  standDownReason = `base red: ${baseRed.check} was held, and a probe at main ${mainTipSha} still fails ${stillFailing.join(", ")} — no refresh requested or fix dispatched; the next main tip is probed again`;
+                  break;
+                }
+                if (decideBaseReproduction(files, probed) === "clear") {
+                  const cleared = clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainTipSha, files)) ||
+                    (await admissionClearance(pr, "base-red", failures.map((failure) => failure.name), files, mainTipSha)).refresh;
+                  if (cleared) {
+                    await standDownBaseRed(baseRed, true);
+                    break;
+                  }
+                  baseRed = { kind: "own" };
+                }
+              }
+              if (baseRed.kind !== "own") {
+                await standDownBaseRed(baseRed);
                 break;
               }
               // W1-T12945: the light admission's refresh of this head took, so this view predates the head it produced.
