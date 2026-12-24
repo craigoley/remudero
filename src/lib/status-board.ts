@@ -45,9 +45,13 @@ import {
   type OperatorMessageCheckResult,
   type OperatorMessagePart,
 } from "./operator-message.js";
+import { fixedClock } from "./clock.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { describeActorEvidence } from "./actor-evidence.js";
-import { IDLE_REASON_ID_CAP, resolveReleases, runBranchTaskIds, runnableCandidates, type DispatchFilterReason, type MergedSet } from "./drain.js";
+import {
+  IDLE_REASON_ID_CAP, resolveReleases, runBranchTaskIds, runnableCandidateIds, runnableCandidates, tallyDispatchFilters, workflowPaths,
+  type DispatchFilterReason, type MergedSet,
+} from "./drain.js";
 import { heldDependencyRoots, type HeldDependencyRoot } from "./held-dependency-roots.js";
 import {
   drainNowFilePath,
@@ -362,6 +366,33 @@ export interface QueueHeadStall {
   boundDerivation: string;
 }
 
+// ── OPERATOR BUILDS (W1-T13159) — every queued task dispatch leaves for a person because its `files:`
+// name a workflow file. QUEUE HEAD names only what sits at its head; this list is in full ─────────
+
+export interface OperatorBuildRow {
+  taskId: string;
+  /** Absent when the record declares none; such a task sorts last, as dispatch sorts it. */
+  priority?: number;
+  workflowPaths: string[];
+  /** Absent when the record carries no filing time: rendered as unknown, never as a fresh filing. */
+  filedAt?: string;
+  ageMs?: number;
+  /** `reservation` is the instant the task's id was reserved; `origin` is only the date in its `origin:`. */
+  ageSource?: "reservation" | "origin";
+}
+
+export interface OperatorBuildsSection {
+  rows: OperatorBuildRow[];
+  /** Tasks with a workflow path whose merge credit could not be read, so they may be built already. */
+  creditUnread: string[];
+  /** Every held task of the ops catalog, oldest id first. W1-T12211 lets only the id and the title onto this board: not the
+   *  paths, not the priority, and no order that would show one. Absent when that catalog was not read. */
+  opsRows?: Array<{ taskId: string; title: string }>;
+  opsUnreadableReason?: string;
+  unknownReason?: string;
+  nextAction?: string;
+}
+
 // ── INBOX (W1-T280) — ready/not-ready COUNTS from inbox.ts's own InboxState; `rmd inbox`
 // remains the detail surface, this board only summarizes ─────────────────────────────────────
 
@@ -570,6 +601,8 @@ export interface StatusBoardModel {
   lastCycle: LastCycleSection;
   blockers: BlockersSection;
   queueHead: QueueHeadSection;
+  /** W1-T13159. Optional as `idleLane` is; `buildStatusBoard` always sets it. */
+  operatorBuilds?: OperatorBuildsSection;
   inbox: InboxSection;
   headroom: HeadroomSection;
   cacheHit: CacheHitSection;
@@ -1914,6 +1947,52 @@ const QUEUE_HEAD_NEXT_ACTIONS: readonly NextActionRule<QueueHeadSection>[] = [
 
 // ── INBOX derivation ─────────────────────────────────────────────────────────────────────────
 
+/** When a task was filed, read from its own record: the board reads no git history. A reservation hand-off note ends its
+ *  branch name in the epoch at which the id was reserved; failing that, `origin:` often ends in the finding's date. */
+function recordFilingTime(task: Task, nowMs: number): Pick<OperatorBuildRow, "filedAt" | "ageMs" | "ageSource"> {
+  const reservedAt = /reservation hand-off: \S*-(\d{13}) -> /.exec(task.note ?? "")?.[1];
+  const at = reservedAt !== undefined ? Number(reservedAt) : Date.parse(/\d{4}-\d{2}-\d{2}$/.exec(task.origin ?? "")?.[0] ?? "");
+  if (!Number.isFinite(at) || at > nowMs) return {};
+  return { filedAt: fixedClock(at).iso(), ageMs: nowMs - at, ageSource: reservedAt !== undefined ? "reservation" : "origin" };
+}
+
+/** Runs the dispatcher's own eligibility chain over the queued tasks that name a workflow file, and lists what its
+ *  filter tally holds as `operator-build`. A task held for another reason first (a dispatch hold, an unreleased
+ *  `verify: human`) is not waiting for a build yet, so it is not listed. */
+function deriveOperatorBuilds(
+  plan: Plan | undefined,
+  projections: ReadonlyMap<string, StatusProjection> | undefined,
+  unknownReason: string | undefined,
+  releasedIds: ReadonlySet<string>,
+  catalog: BoardCatalogContext | undefined,
+  nowMs: number,
+): OperatorBuildsSection {
+  if (!plan || !projections) return { rows: [], creditUnread: [], unknownReason: unknownReason ?? "merge state is unavailable" };
+  const tally = tallyDispatchFilters();
+  const candidates = plan.tasks.filter((t) => t.status === "queued" && workflowPaths(t).length > 0);
+  runnableCandidateIds({ tasks: candidates, byId: plan.byId }, (id) => projections.get(id)?.merged === true, {
+    releasedIds, isCreditIndeterminate: (id) => projections.get(id)?.indeterminate === true, onFiltered: tally.onFiltered,
+  });
+  const declined = tally.all();
+  const held = new Set(declined["operator-build"]);
+  const isOps = (id: string) => catalog?.opsIds.has(id) === true;
+  const rows = candidates.filter((t) => held.has(t.id) && !isOps(t.id)).map((t): OperatorBuildRow => ({
+    taskId: t.id, ...(t.priority === undefined ? {} : { priority: t.priority }), workflowPaths: workflowPaths(t), ...recordFilingTime(t, nowMs),
+  }));
+  // Ids are minted in order, so between two tasks of unknown age the lower number is the older.
+  const byNumber = (a: number, b: number) => (a === b ? 0 : a - b);
+  const byId = (a: { taskId: string }, b: { taskId: string }) => a.taskId.localeCompare(b.taskId, "en", { numeric: true });
+  rows.sort((a, b) => byNumber(a.priority ?? Infinity, b.priority ?? Infinity) || byNumber(b.ageMs ?? -1, a.ageMs ?? -1) || byId(a, b));
+  const opsRows = candidates.filter((t) => held.has(t.id) && isOps(t.id)).map(publicOpsTaskFields).map(({ taskId, title }) => ({ taskId, title })).sort(byId);
+  return {
+    rows,
+    creditUnread: declined["credit-indeterminate"],
+    ...(catalog?.outcome === "ok" ? { opsRows } : {}),
+    ...(catalog?.outcome === "unreadable" ? { opsUnreadableReason: catalog.reason } : {}),
+    ...(rows[0] ? { nextAction: `build ${rows[0].taskId} by hand, or move its workflow edit to its own task so the fleet can build the rest` } : {}),
+  };
+}
+
 function deriveInbox(
   plan: Plan | undefined,
   lines: Array<Record<string, unknown>>,
@@ -2580,6 +2659,10 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
   const queueHead = deriveQueueHead(plan, lines, projections, ghUnknownReason, queueHeadLimit, nowMs, (id) =>
     pushedRunBranchIds.has(id), ledgerIndex,
   );
+  const operatorReleases = readOperatorReleaseRecordsForBoard(root, plan, lines);
+  // A release counts only against the plan that holds its task, so the ops tasks' releases need the composed plan.
+  const buildReleases = catalog?.plan === undefined ? operatorReleases : readOperatorReleaseRecordsForBoard(root, catalog.plan, lines);
+  const operatorBuilds = deriveOperatorBuilds(catalog?.plan ?? plan, catalogProjections, ghUnknownReason, buildReleases.ids, catalog, nowMs);
   const grepAnchorTrue = deps.grepAnchorTrue ?? ((a: EvidenceAnchor) => gitGrepAnchorTrue(deps.repoDir, "origin/main", a));
   const readProposalRegistry =
     deps.readProposalRegistry ?? (() => parseProposalRegistry(readTextFileIfExists(join(root, "state", "inbox-proposals.json"))));
@@ -2609,7 +2692,6 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
   const selectorShadowUnreplayable = readSelectorShadowUnreplayable(ledgerPath, { nowMs, rows: deps.readLedger ? lines : undefined });
 
   // W1-T931: NEEDS ME is another pure fold of that window, without another ledger read.
-  const operatorReleases = readOperatorReleaseRecordsForBoard(root, plan, lines);
   const needsMe = deriveNeedsMe(lines, blockedPrSections.mergeHeld, projections, plan, operatorReleases.ids, operatorReleases.reason, nowMs);
   needsMe.dispatchClaims = staleDispatchClaimEscalations(
     dispatchClaims.status === "held" ? dispatchClaims.claims : [], nowMs, deps.localHost ?? hostname(),
@@ -2629,6 +2711,7 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
     lastCycle,
     blockers,
     queueHead,
+    operatorBuilds,
     inbox,
     headroom,
     cacheHit,
@@ -2856,6 +2939,25 @@ export function renderQueueHeadBlock(q: QueueHeadSection, enabled = false): stri
     }
   }
   if (q.nextAction) out.push(`next action: ${q.nextAction}`);
+  return out;
+}
+
+function renderOperatorBuildsBlock(o: OperatorBuildsSection): string[] {
+  const out = [sectionRule("OPERATOR BUILDS", SECTION_RULE_WIDTH)];
+  if (o.unknownReason) return [...out, `unknown — ${o.unknownReason}`];
+  for (const r of o.rows) {
+    const age = r.ageMs === undefined ? "filing age unknown" : `filed ${r.ageSource === "origin" ? "about " : ""}${formatAgeMs(r.ageMs)} ago`;
+    out.push(`${r.taskId} — priority ${r.priority ?? "unset"}, ${age}: ${r.workflowPaths.join(", ")}`);
+  }
+  if (o.creditUnread.length > 0) out.push(`not judged, because the merge credit could not be read: ${o.creditUnread.join(", ")}`);
+  if (o.opsRows?.length) {
+    out.push(`ops catalog: ${o.opsRows.length} held, oldest id first. Their paths and priority are private (W1-T12211): read the task record, ` +
+      "or the ledger's dispatch.operator_build_routed row for the paths");
+    for (const r of o.opsRows) out.push(`${r.taskId} — ${r.title}`);
+  }
+  if (o.opsUnreadableReason) out.push(`ops catalog: unreadable (${o.opsUnreadableReason}), so its held tasks are not listed`);
+  if (out.length === 1) out.push("no task is held for an operator build");
+  if (o.nextAction) out.push(`next action: ${o.nextAction}`);
   return out;
 }
 
@@ -3175,6 +3277,7 @@ export function renderStatusBoardText(model: StatusBoardModel, opts: { colourEna
     { label: "last cycle", section: model.lastCycle, rendered: renderLastCycleBlock(model.lastCycle) },
     { label: "blockers", section: model.blockers, rendered: renderBlockersBlock(model.blockers) },
     { label: "queue head", section: model.queueHead, rendered: renderQueueHeadBlock(model.queueHead, enabled) },
+    ...(model.operatorBuilds ? [{ label: "operator builds", section: model.operatorBuilds, rendered: renderOperatorBuildsBlock(model.operatorBuilds) }] : []),
     { label: "inbox", section: model.inbox, rendered: renderInboxBlock(model.inbox) },
     { label: "headroom", section: model.headroom, rendered: renderHeadroomBlock(model.headroom) },
     { label: "cache hit", section: model.cacheHit, rendered: renderCacheHitBlock(model.cacheHit) },

@@ -24,7 +24,8 @@ import {
   type ObservedScopeByTask,
 } from "./dispatch-overlap.js";
 import { taskIdFromRunBranch } from "./status.js";
-import { isRecordTask, taskRulingPin } from "./task-linter.js";
+import { isRecordTask, taskRulingPin, workflowPaths } from "./task-linter.js";
+export { workflowPaths };
 import type { OpenSiblingBuild, StatusProjection } from "./status.js";
 import { measuredDispatchValue, redealFanoutOver, stridePassInputs, type DispatchValueContext } from "./dispatch-value.js";
 import type { computeFlowAllocation, FlowAllocationMode } from "./flow-allocation.js";
@@ -2123,21 +2124,22 @@ export function recordTaskRoutedLogger(
   };
 }
 
-/** W1-T5351: the `files:` entries under `.github/workflows/` — what the fleet App cannot push. */
-export function workflowPaths(t: Task): string[] {
-  return (t.files ?? []).filter((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
-}
-
 /** W1-T5351: `recordTaskRoutedLogger`'s twin — one `dispatch.operator_build_routed` row per task id
- *  per drain run, naming the workflow paths so an operator sees what to hand-build. */
+ *  per drain run, naming the workflow paths so an operator sees what to hand-build. The daemon runs on across plan
+ *  reloads, so it passes `revisionOf` (W1-T13159): one row per task and contract revision, with the revision on it. */
 export function operatorBuildRoutedLogger(
   seen: Set<string>,
   log: (event: string, detail: Record<string, unknown>) => void,
+  revisionOf?: (task: Task) => string,
 ): (task: Task) => void {
   return (t) => {
-    if (seen.has(t.id)) return;
-    seen.add(t.id);
-    log("dispatch.operator_build_routed", { task: t.id, paths: workflowPaths(t) });
+    const revision = revisionOf?.(t);
+    const key = revision === undefined ? t.id : `${t.id}\u0000${revision}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    log("dispatch.operator_build_routed", {
+      task: t.id, paths: workflowPaths(t), ...(revision === undefined ? {} : { contract_revision: revision }),
+    });
   };
 }
 
