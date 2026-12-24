@@ -253,7 +253,10 @@ function moduleUrlPlugin(bundleDir) {
         const prelude = `const __rmd_module_url = new URL(${JSON.stringify(rel)}, __rmd_bundle_url).href; `;
         const ts = /\.[cm]?tsx?$/.test(args.path);
         const loader = args.path.endsWith("x") ? (ts ? "tsx" : "jsx") : ts ? "ts" : "js";
-        const text = readFileSync(args.path, "utf8");
+        let text = readFileSync(args.path, "utf8");
+        // An installed package's own map names sources that it does not ship. The bundle's map names the package's file
+        // instead, or a reader that opens every source, such as Node's coverage report, fails (W1-T18506).
+        if (args.path.includes(`${sep}node_modules${sep}`)) text = text.replace(/\n\/\/# sourceMappingURL=\S*\s*$/, "\n");
         // A hashbang must stay the first line, so the prelude goes after it.
         const cut = text.startsWith("#!") ? text.indexOf("\n") + 1 || text.length : 0;
         return { contents: text.slice(0, cut) + prelude + text.slice(cut), loader };

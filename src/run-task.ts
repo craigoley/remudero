@@ -16,6 +16,7 @@ import {
   runFixRung as runFixRungFromModule,
   fixCommand as fixCommandFromModule,
   fixCommandHelpers,
+  prePushStandDown,
   type FixCommandHost,
   type FixRungOptions,
   type ReachableRemedyFileInput,
@@ -160,6 +161,7 @@ import { createIndexedLifetimeAccounting, tallyAuditedLifetimeDispatches, type L
 import { defaultCreditOverridePath, planCreditOverridePath, durableDependencyCredit, loadCreditOverrides, SERVE_KEEPS_CREDITS_IN_MEMORY,
   type CreditOverrideRow, type CreditReadState, type CreditStore, type ProjectPlanPhases } from "./lib/status.js";
 import type { DependencyMergeEvidence } from "./lib/plan.js";
+import { porcelainChangedPaths, porcelainStatusEntries, stagedDeletionPaths } from "./lib/porcelain-status.js";
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
 import { DEFAULT_WORKER_QUIET_FLOOR_MS } from "./lib/worker.js";
 void DEFAULT_WORKER_QUIET_FLOOR_MS;
@@ -3108,6 +3110,7 @@ import {
   runStepsAsync,
   runStepsSync,
   step,
+  type PushExecAsync,
   type PushRunBranchAsyncOpts,
   type Steps,
 } from "./lib/git-push.js";
@@ -6196,8 +6199,8 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
             "main has retired or merged, and propose a PR_ACCEPTANCE without its line" })),
           constraint: [input.lastRefusal, feedbackFixConstraint(pr.pendingAnswer)].filter(Boolean).join("\n\n") || undefined } }));
       if (git(["rev-parse", "HEAD"]).trim() !== pr.headSha) return refuse("the worker moved the plan round head");
-      const touched = git(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]).split("\0")
-        .filter((entry) => entry.length >= 4 && entry[1] !== " ").map((entry) => entry.slice(3));
+      const touched = porcelainStatusEntries(git(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]))
+        .filter((entry) => entry.code[1] !== " ").map((entry) => entry.path);
       const stray = touched.filter((path) => !unmerged.includes(path));
       if (stray.length) return refuse(`plan round changed paths outside the conflicted plan paths: ${stray.join(", ")}`);
       git(["add", "-A", "--", ...unmerged]);
@@ -6315,7 +6318,8 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       harnessCommits: true, evidence: { planGateFindings: [...initial.failures, ...initial.unreadable], ciFailures: pr.ciFailures,
         constraint: [input.lastRefusal, feedbackFixConstraint(pr.pendingAnswer)].filter(Boolean).join("\n\n") || undefined } }));
     if (git(["rev-parse", "HEAD"]).trim() !== pr.headSha) return refuse("the worker moved the plan round head");
-    const changed = workerChangedPaths(git(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]));
+    const status = git(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
+    const changed = workerChangedPaths(status);
     const outside = changed.filter((path) => !files.includes(path));
     if (outside.length) return refuse(`plan round changed paths outside the PR's own plan paths: ${outside.join(", ")}`);
     for (const path of changed.filter((p) => existing.has(p))) {
@@ -6337,7 +6341,9 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       const subject = parseReport(report)?.commitMessage;
       if (!subject || checkCommitMessage(subject).length) return refuse("the plan round needs a valid COMMIT_MESSAGE");
       const message = fixRoundCommitMessage(report, subject);
-      git(["add", "-A", "--", ...changed]);
+      const alreadyDeleted = stagedDeletionPaths(status, worktreePath);
+      const addable = changed.filter((path) => !alreadyDeleted.has(path));
+      if (addable.length > 0) git(["add", "-A", "--", ...addable]);
       const filedTask = taskIdFromRunBranch(pr.headRefName) === input.task.id && namesATask(input.task.id);
       git(["commit", "-m", message, ...(filedTask ? ["-m", `Remudero-Task: ${input.task.id}`] : [])]);
       sha = git(["rev-parse", "HEAD"]).trim();
@@ -10731,7 +10737,18 @@ export async function pushFixRound(
     throw new FixRoundPushError("run-error", { text, censuses: ["merged-tree-typecheck"], offeredBaselines: [] }, text);
   }
   const capture = deps.capture ?? worktreeGitCaptureAsync(wt);
-  const push = deps.exec ?? worktreePushExecAsync(wt);
+  // W1-T14234: asked last, after the typecheck above and the pre-push gate inside the push, which can outlast the PR.
+  let standDownRefusal: string | undefined;
+  const refuseClosedPr = async (): Promise<void> => {
+    const reason = await prePushStandDown.getStore()?.(expectedHeadSha);
+    if (reason === undefined) return;
+    standDownRefusal = `nothing was pushed: ${reason}`;
+    throw new Error(standDownRefusal);
+  };
+  const { exec } = deps;
+  const push: PushExecAsync = exec === undefined
+    ? worktreePushExecAsync(wt, { push: async (...args) => { await refuseClosedPr(); return hostWorktreeGitAsync(...args); } })
+    : async (...args) => { await refuseClosedPr(); return exec(...args); };
   const ownedSessionGuard = deps.ownedSessionGuard;
   let sessionGuardRefusal: string | undefined;
   try {
@@ -10789,6 +10806,9 @@ export async function pushFixRound(
   } catch (err) {
     if (sessionGuardRefusal !== undefined) {
       throw new FixRoundPushError("run-error", { text: sessionGuardRefusal, censuses: ["operator-session-push-guard"], offeredBaselines: [] }, sessionGuardRefusal);
+    }
+    if (standDownRefusal !== undefined) { // a refusal, so the prechecked push never re-applies it as a lost lease
+      throw new FixRoundPushError("run-error", { text: standDownRefusal, censuses: ["pull-request-open"], offeredBaselines: [] }, standDownRefusal);
     }
     if (err instanceof LanePushForeignHeadError && priorHeadSha === undefined) throw err;
     // An unreadable remote simply is not the expected head, so its failure reads as no head at all.
@@ -31824,8 +31844,8 @@ export function commitWorkerEdits(
   // W1-T6639: an index deletion a merge already staged (`D `, absent on disk) matches nothing, so
   // `git add -A -- <it>` dies "pathspec did not match" and takes the whole commit with it. It stays
   // in the index and is committed as the deletion it already is; a worktree-only ` D` is still added.
-  const alreadyStagedDeletion = new Set(status.split("\0").filter((entry) => entry.startsWith("D ") && entry.length > 3)
-    .map((entry) => entry.slice(3)).filter((path) => !existsSync(join(repoDir, path))));
+  // The old path of a staged rename is such a deletion too.
+  const alreadyStagedDeletion = stagedDeletionPaths(status, repoDir);
   const withoutStagedDeletions = staged.filter((path) => !alreadyStagedDeletion.has(path));
 
   // `add -A -- <tracked path>` can refuse an ignored parent directory. Update existing
@@ -32445,12 +32465,7 @@ export function commitLineResume(
 /** Paths from `git status --porcelain -z`. NUL-delimited so a path with a space or a quote is
  *  read literally rather than through porcelain's quoting rules. */
 export function workerChangedPaths(raw: string): string[] {
-  const out: string[] = [];
-  for (const entry of raw.split("\0")) {
-    if (entry.length < 4) continue;          // "XY " + at least one character of path
-    out.push(entry.slice(3));
-  }
-  return out;
+  return porcelainChangedPaths(raw);
 }
 
 /** Is `path` inside the declared surface? A declared entry is either the path itself or a
