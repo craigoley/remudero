@@ -584,6 +584,12 @@
       "grepHint": "Forensics: scripts/clock-shift.mjs"
     },
     {
+      "path": "docs/forensics/codeql-file-access-to-http.md",
+      "title": "CodeQL `js/file-access-to-http`: the ten open alerts",
+      "summary": "This page classifies ten alerts of the CodeQL rule `js/file-access-to-http`. For each one it names",
+      "grepHint": "CodeQL `js/file-access-to-http`: the ten open alerts"
+    },
+    {
       "path": "docs/forensics/codex-subscription-notional-cost.md",
       "title": "Codex subscription calls and their notional cost (W1-T14476)",
       "summary": "Read-only recon, 2026-11-23. Code read at core `origin/main` 0a05a6a. Ledger read on the core fleet's host",
@@ -1836,6 +1842,12 @@
       "title": "Review finding identity and anchor/category dedup across modules",
       "summary": "Finding receipts, cross-round lineage, fix-progress anchors and cross-task classes answer different identity questions.",
       "grepHint": "Review finding identity and anchor/category dedup across modules"
+    },
+    {
+      "path": "docs/recon/review-scope-open-pr-overlap.md",
+      "title": "Review-scope file overlap for PRs #22792 and #22874 (W1-T18657)",
+      "summary": "Read on 2026-12-24 (git reads at 13:07:11Z) from host `5a905ed758c9`.",
+      "grepHint": "Review-scope file overlap for PRs #22792 and #22874 (W1-T18657)"
     },
     {
       "path": "docs/recon/rmd-instance-registry-has-two-meanings.md",
