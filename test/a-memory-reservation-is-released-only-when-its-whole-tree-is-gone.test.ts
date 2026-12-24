@@ -148,7 +148,7 @@ test("the real process walk uses the injected Clock for its deadline", { skip: !
   assert.equal(firstReservation(w).walk.reason, "time bound 1000ms");
 });
 
-test("the process walk treats only ENOENT as a process-exit race; other stat read errors make it incomplete", { skip: !existsSync("/proc/self/stat") }, () => {
+test("the process walk treats only ENOENT and ESRCH as a process-exit race; other stat read errors make it incomplete", { skip: !existsSync("/proc/self/stat") }, () => {
   const limits = { maxEntries: 100_000, maxMs: 60_000 };
   const ownStat = `/proc/${process.pid}/stat`;
   const unreadable = defaultListProcesses(limits, undefined, (path) => {
@@ -158,11 +158,13 @@ test("the process walk treats only ENOENT as a process-exit race; other stat rea
   assert.equal(unreadable.complete, false);
   assert.match(unreadable.reason ?? "", new RegExp(`process ${process.pid} stat unreadable`));
 
-  const exited = defaultListProcesses(limits, undefined, (path) => {
-    if (path === ownStat) throw Object.assign(new Error("process exited"), { code: "ENOENT" });
-    return readFileSync(path, "utf8");
-  });
-  assert.equal(exited.complete, true, "a process that vanished after readdir does not poison the whole walk");
+  for (const code of ["ENOENT", "ESRCH"]) { // W1-T18604: ESRCH is the exit between the open and the read
+    const exited = defaultListProcesses(limits, undefined, (path) => {
+      if (path === ownStat) throw Object.assign(new Error("process exited"), { code });
+      return readFileSync(path, "utf8");
+    });
+    assert.equal(exited.complete, true, `a process that vanished after readdir (${code}) does not poison the whole walk`);
+  }
 });
 
 test("a reservation survives its root's exit while a recorded descendant lives, and is released once every recorded (pid, start time) is gone", () => {
@@ -193,9 +195,9 @@ test("an incomplete tree walk cannot release after its root exits before omitted
   const w = world();
   const handle = openMemoryReservation({ workerClass: "implement" }, w.deps());
   w.procs.set(200, { start: "proc:20", parent: OWNER });
-  w.procs.set(300, { start: "proc:30", parent: 200 });
   handle.bindRoot(200);
-  handle.releaseOccupancy();
+  handle.releaseOccupancy(); // walks the tree, so the descendant starts after it: no complete walk sees it below the root
+  w.procs.set(300, { start: "proc:30", parent: 200 });
 
   const incomplete = w.deps({
     listProcesses: () => ({ rows: [{ pid: 200, parent: OWNER, start: "proc:20" }], complete: false, reason: "entry bound" }),
@@ -220,11 +222,12 @@ test("an incomplete tree walk cannot release after its root exits before omitted
   );
 });
 
-test("a complete retry captures visible descendants but cannot erase an earlier incomplete ancestry gap", () => {
+test("a complete retry captures visible descendants and ends an earlier gap only while no escaped process could be alive", () => {
   const w = world();
   const handle = openMemoryReservation({ workerClass: "implement" }, w.deps());
   w.procs.set(200, { start: "proc:20", parent: OWNER });
   w.procs.set(300, { start: "proc:30", parent: 200 });
+  w.procs.set(400, { start: "proc:40", parent: 1 }); // under init since the root started: it may have left the tree in the gap
   handle.bindRoot(200);
   handle.releaseOccupancy();
   sweepMemoryReservations(w.deps({
@@ -233,11 +236,13 @@ test("a complete retry captures visible descendants but cannot erase an earlier 
 
   sweepMemoryReservations(w.deps());
   assert.deepEqual(firstReservation(w).tree, [{ pid: 200, start: "proc:20" }, { pid: 300, start: "proc:30" }]);
-  assert.equal(firstReservation(w).holdReason, "incomplete-process-walk", "a later snapshot cannot prove no child escaped during the gap");
+  assert.equal(firstReservation(w).holdReason, "incomplete-process-walk", "while 400 lives, a later snapshot cannot prove no child escaped during the gap");
   w.procs.delete(200);
   w.procs.set(300, { start: "proc:30", parent: 1 });
   assert.equal(sweepMemoryReservations(w.deps())?.released.length, 0, "the earlier incomplete ancestry gap remains fail-closed");
   w.procs.delete(300);
+  assert.equal(sweepMemoryReservations(w.deps())?.released.length, 0, "400 still holds it");
+  w.procs.delete(400);
   assert.deepEqual(sweepMemoryReservations(w.deps())?.released.map((r) => r.rule), ["tree-gone-after-gap"], "W1-T13658: once known identities exit, the orphan scan rules unseen descendants out");
 });
 

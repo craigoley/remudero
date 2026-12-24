@@ -124,9 +124,9 @@ async function runTriage(fileIds: string[]) {
         for (const id of fileIds) {
           writeFileSync(join(args.cwd, "plan", "tasks.d", `${id}-fixture.yaml`), [
             `- id: ${id}`, `  title: "a clean task ${id} filed for the W1-T9488 proof"`, TASK_FIELDS, "  origin: architect",
-            "  files: [test/a-lane-releases-the-reserved-ids-it-never-filed.test.ts]", "  acceptance:",
+            "  files: [test/filed-fixture.test.ts]", "  acceptance:",
             '    - claim: "the thing holds"',
-            '      proof: "unit test: test/a-lane-releases-the-reserved-ids-it-never-filed.test.ts"', "",
+            '      proof: "grep: the filed line in test/filed-fixture.test.ts"', "",
           ].join("\n"));
         }
         return fakeWorker(`PROPOSED: file ${fileIds.join(", ")} for feedback#${feedbackId}`);
@@ -176,7 +176,7 @@ test("a lane whose push outcome is unknown releases nothing, and a lane that pus
   const sha = "a".repeat(40);
   const mk = () => ["W1-T1", "W1-T2"].map((taskId) => ({ taskId, sha }));
   const run = (args: string[]) => { calls.push(args); return { status: 0, stdout: "", stderr: "" }; };
-  const opts = { run, lane: "triage", reason: "r", log: (step: string, fields: Record<string, unknown>) => void rows.push({ step, ...fields }) };
+  const opts = { run, lane: "triage", reason: "r", filed: () => ({ filed: false }) as const, log: (step: string, fields: Record<string, unknown>) => void rows.push({ step, ...fields }) };
   const unknown = mk();
   releaseUnfiledReservations(unknown, "unknown", opts);
   assert.equal(calls.length, 0, "no git call: the branch may carry the id");

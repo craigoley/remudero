@@ -61,6 +61,12 @@ was built and unit-tested by W1-T1C but **nothing called it** until now. In
      required status nothing posts deadlocks every merge on the repo (the exact
      regression this task fixed).
    - ledgers `review.posted` with the state, head sha, and reasons.
+
+   **Records need no reviewer (W1-T18397).** When a PR only adds or edits Markdown under `docs/archive`, `docs/audits`,
+   `docs/findings`, `docs/forensics`, `docs/recon`, `docs/research` or `reports` (and `docs/docs-index.json`), the proofs
+   run first. If every one ran and passed, no reviewer is spawned and the row carries
+   `reviewer_outcome: not_attempted_record_notes`. If one did not, the review goes on as described above. Guides,
+   doctrine and the root rule files always get the reviewer.
 3. Only **after** a `remudero-review=success` does the runner arm auto-merge and
    poll to the gate. A `review=failure` is `blocked_review`: the required check is
    red, the PR is left OPEN, GitHub will not merge.

@@ -105,6 +105,10 @@ exec 9>"$LOCK"
 if ! flock -n 9; then echo "field-trials-refresh: another pass is active"; exit 0; fi
 IMAGE="$(docker inspect remudero-daemon --format '{{.Image}}')"
 test -n "$IMAGE" || { echo "field-trials-refresh: core image unavailable" >&2; exit 2; }
+# W1-T18273: a recycle deletes the daemon's /tmp directory (scratch_fresh_tmp), and --volumes-from would leave a pass that
+# is still running with a deleted /tmp, where every mkdir fails with ENOENT. The two steps that run for hours get their own
+# volume there. An explicit --mount wins over --volumes-from, and --rm removes it.
+OWN_TMP=(--mount type=volume,dst=/tmp)
 # Review local evidence BEFORE GitHub collection: a remote outage cannot suppress the daily
 # routing review. Use the mounted installation checkout, whose main branch can satisfy the normal
 # freshness guard; serving generations are deliberately detached.
@@ -144,7 +148,7 @@ else
   collect_cases() {
     registry_shadow_observe field-trials core craigoley/remudero host "$CORE"
     if (( CREDENTIAL_EXIT != 0 )); then return "$CREDENTIAL_EXIT"; fi
-  docker run --rm --network host --volumes-from remudero-daemon \
+  docker run --rm --network host --volumes-from remudero-daemon "${OWN_TMP[@]}" \
     --env "GH_APP_ID=$APP_ID" --env "GH_APP_INSTALLATION_ID=$INSTALLATION_ID" \
     --env "GH_APP_PRIVATE_KEY_PATH=$KEY_PATH" \
     --env RMD_FIELD_TRIALS_REPO_ROOT=/home/node/Remudero/daemon-install \
@@ -182,7 +186,7 @@ fi
 rm -f "$PRIVATE_OUT/weekly-site-input"
 ( set -C; printf '%s\n' /tmp/field-trials-site-aggregates /field-trials/site /field-trials/console \
   > "$PRIVATE_OUT/weekly-site-input" ) || echo "field-trials-refresh: could not pass weekly site inputs" >&2
-docker run --rm --network host --volumes-from remudero-daemon \
+docker run --rm --network host --volumes-from remudero-daemon "${OWN_TMP[@]}" \
   --mount "type=bind,src=$SITE/state,dst=/field-trials/site,readonly" \
   --mount "type=bind,src=$CONSOLE/state,dst=/field-trials/console,readonly" \
   ${CASE_MOUNT[@]+"${CASE_MOUNT[@]}"} ${CONSENT_MOUNT[@]+"${CONSENT_MOUNT[@]}"} \

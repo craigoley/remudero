@@ -87,7 +87,7 @@ test("unit test: the daemon heartbeat worker-heap integration runs outside the s
   assert.deepEqual(synthetic, { admitted: false, reasons: ["daemon heartbeat worker-heap integration"] });
 
   const actual = pool.censusFile("test/the-daemon-heartbeat-names-its-worker-thread-heaps.test.ts", { root: REPO_ROOT });
-  assert.deepEqual(actual, { admitted: false, reasons: ["daemon heartbeat worker-heap integration"] });
+  assert.deepEqual(actual, { admitted: false, reasons: ["V8 flags", "daemon heartbeat worker-heap integration"] });
 });
 
 test("unit test: a fixture that assigns process.env is never found in the pool (the falsifier)", () => {

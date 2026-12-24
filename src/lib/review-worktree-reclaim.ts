@@ -33,7 +33,7 @@ import type { Config } from "./config.js";
 import { DEFAULT_WORKTREE_REAP_GRACE_MS, readRunLock, removeRunLock, reviewWorktreeHoldState, worktreesDir, worktreeRemove,
   worktreeRemoveAsync } from "./worker.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
-import { reviewerTreeCutRoot } from "./reviewer-tree-reaper.js";
+import { reviewerTreeCutRoots } from "./reviewer-tree-reaper.js";
 import { removeUnderReviewerLease } from "./reviewer-worktree-lease.js";
 import { readPidNamespace } from "./test-slot.js";
 export { holdReviewWorktree, releaseReviewWorktree, reviewWorktreeIsHeld } from "./worker.js";
@@ -120,7 +120,7 @@ export interface ReviewWorktreeSweepOptions {
   listRegisteredWorktrees?: (repoDir: string) => string[] | undefined;
   /** W1-T14928: removes an unregistered tree, which `git worktree remove` cannot. "leased" = a reviewer holds it. */
   removeUnregisteredTree?: (path: string) => void | "leased";
-  /** W1-T14928: other directories healed trees are cut in. Defaults to the reviewer tree cut root. */
+  /** W1-T14928: other directories healed trees are cut in. Defaults to every reviewer tree cut root. */
   healedTreeRoots?: string[];
   /** W1-T14928: the bytes a tree holds, for the ledger row. */
   measureTreeBytes?: (path: string) => number;
@@ -317,7 +317,7 @@ function* strandedReviewWorktreeSteps(config: Config, log: (step: string, extra?
     }
   }
 
-  const cutRoots = opts.healedTreeRoots ?? [reviewerTreeCutRoot(installRootDir())];
+  const cutRoots = opts.healedTreeRoots ?? reviewerTreeCutRoots(config, installRootDir());
   for (const dir of new Set(cutRoots.map((r) => resolve(r)))) {
     if (dir === resolve(root)) continue;
     let entries: string[];

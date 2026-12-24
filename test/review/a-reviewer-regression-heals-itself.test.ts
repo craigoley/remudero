@@ -22,6 +22,7 @@ import type { AsyncIssueGateway } from "#src/lib/escalate.js";
 import { reviewerRegressionRevertText } from "#src/lib/main-health-rung.js";
 import { assigningIssueGateway, buildReviewerHealthRoute, mainRepairRevertBody, reviewCommand, reviewerRevertLane, runReview, spawnRmdReviewForFreshTree, type FreshTreeExit, type FreshTreeReviewSeams } from "#src/run-task.js";
 import type { Config } from "#src/lib/config.js";
+import { reportReviewPhase } from "#src/lib/sweep.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -238,6 +239,54 @@ test("W1-T10269: an outcome mix inside the baseline opens no incident", async (t
   assert.equal(health.judgeReviewerSha(state, fake("never-seen")).reason, "no-outcomes");
 });
 
+/** Lets pending work run until `done` holds; a condition that never comes fails by name, never by a hang. */
+async function eventually(done: () => boolean, what: string): Promise<void> {
+  for (let turn = 0; turn < 2_000 && !done(); turn++) await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(done(), `${what} never came`);
+}
+
+/** An open incident whose current reviewer has no judgment yet, so every review runs with a shadow, and that route. */
+async function shadowedRoute(t: TestContext, spawn: (kind: "healed" | "shadow", onPhase: (phase: string) => void) => Promise<number>) {
+  health.resetHealedReviewerTrees();
+  const { f, h } = await openTenTwenty(t);
+  pushMain(f, { "docs/other.md": "other\n" }, "docs: another page (#103)");
+  const events: string[] = [];
+  const route = buildReviewerHealthRoute(f.daemon.dir, { root: f.root } as Config, h.ledgerPath, (step) => { events.push(step); },
+    freshTree(f, (_tree, args, _failure, _env, _entry, _store, _exit, onPhase) => {
+      const kind = args.includes(health.REVIEWER_SHADOW_FLAG) ? "shadow" : "healed";
+      events.push(`${kind} starts`);
+      return spawn(kind, onPhase ?? reportReviewPhase);
+    }), h.issues, h.lane);
+  f.daemon.git("fetch", "-q", "origin", "main");
+  return { route, events };
+}
+
+test("W1-T18143: the real review ends while its shadow still waits, and the shadow starts behind it", async (t) => {
+  let endShadow!: (code: number) => void;
+  const { route, events } = await shadowedRoute(t, async (kind, onPhase) => {
+    if (kind === "shadow") return new Promise<number>((resolve) => { endShadow = resolve; });
+    assert.deepEqual(events, ["healed starts"], "no shadow before the real review reached its first phase");
+    onPhase("proofs");
+    await eventually(() => events.includes("shadow starts"), "the shadow beside the running review");
+    onPhase("posted");
+    return 0;
+  });
+  assert.equal(await route("218", [], {}, async () => assert.fail("the healed tree reviews")), 0);
+  assert.deepEqual(events, ["healed starts", "shadow starts", "review.ran_from_healed_tree"], "one shadow, and nothing waited for it");
+  endShadow(0);
+  await eventually(() => events.includes("reviewer.shadow_ran"), "the shadow's row");
+});
+
+test("W1-T18143: a review that reports no phase still gets its shadow, and a shadow's phases never move the review's", async (t) => {
+  const readers = new Map<string, (phase: string) => void>();
+  const { route, events } = await shadowedRoute(t, async (kind, onPhase) => { readers.set(kind, onPhase); return 0; });
+  assert.equal(await route("219", [], {}, async () => assert.fail("the healed tree reviews")), 0);
+  await eventually(() => events.includes("reviewer.shadow_ran"), "the shadow's row");
+  assert.deepEqual(events.filter((event) => event.endsWith("starts")), ["healed starts", "shadow starts"]);
+  assert.notEqual(readers.get("shadow"), reportReviewPhase, "a phase the shadow reaches would free the real review's slot");
+  assert.notEqual(readers.get("shadow"), readers.get("healed"), "or start another shadow");
+});
+
 test("W1-T10269: the healed reviewer is origin/main plus the revert and W1-T228 reads it fresh", async (t) => {
   health.resetHealedReviewerTrees();
   const { f, h } = await openTenTwenty(t);
@@ -311,22 +360,30 @@ test("W1-T10269: the healed reviewer follows origin/main and escalates a conflic
   assert.equal(moved.originMainSha, m3, "rebuilt when origin/main moves");
   assert.notEqual(moved.path, first.path);
   assert.equal(execFileSync("git", ["-C", moved.path, "rev-parse", "HEAD^1"], { encoding: "utf8" }).trim(), m3);
-  // Today's code (m3) has no judgment yet: the route shadows it from a fresh origin/main tree; a healed
-  // child that cannot run falls back to today's path.
+  // Today's code (m3) has no judgment yet: the route shadows it from a fresh origin/main tree beside the healed review.
   const shadowLogs: Array<{ step: string; extra: Row }> = [];
   const calls: Array<{ tree: string; args: string[] }> = [];
   let fellBack = 0;
+  let healedRuns = true;
   const shadowRoute = buildReviewerHealthRoute(f.daemon.dir, { root: f.root } as Config, h.ledgerPath,
     (step, extra = {}) => shadowLogs.push({ step, extra }), freshTree(f, async (tree, args, onFailure) => {
       calls.push({ tree, args });
       if (args.includes(health.REVIEWER_SHADOW_FLAG)) { onFailure?.("shadow child died"); return 1; }
+      if (healedRuns) return 0;
       throw new Error("spawn ENOENT");
     }), h.issues, h.lane);
-  assert.equal(await shadowRoute("216", [], {}, async () => { fellBack++; return 7; }), 7);
+  assert.equal(await shadowRoute("216", [], {}, async () => { fellBack++; return 7; }), 0);
+  await eventually(() => shadowLogs.some((l) => l.step === "reviewer.shadow_ran"), "the shadow's row");
   const shadow = calls.find((c) => c.args.includes(health.REVIEWER_SHADOW_FLAG))!;
   assert.equal(execFileSync("git", ["-C", shadow.tree, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), m3, "today's reviewer, at origin/main, in shadow");
-  assert.deepEqual(shadowLogs.map((l) => l.step), ["reviewer.shadow_ran", "reviewer.healed_review_failed"]);
-  assert.equal(shadowLogs[0]!.extra.failure, "shadow child died");
+  assert.equal(shadowLogs.find((l) => l.step === "reviewer.shadow_ran")!.extra.failure, "shadow child died");
+  assert.equal(fellBack, 0);
+  // A healed child that cannot run falls back to today's path, which judges in the open: no shadow repeats it.
+  healedRuns = false;
+  calls.length = shadowLogs.length = 0;
+  assert.equal(await shadowRoute("217", [], {}, async () => { fellBack++; return 7; }), 7);
+  assert.equal(calls.length, 1, "the healed child only");
+  assert.deepEqual(shadowLogs.map((l) => l.step), ["reviewer.healed_review_failed"]);
   assert.equal(fellBack, 1);
   assert.equal((await health.gitIn(f.daemon.dir)(["rev-parse", "origin/main"])).trim(), m3, "the default git is the hardened leaf");
   // A later merge rewrites the offending lines: the revert no longer applies.

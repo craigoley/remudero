@@ -39,9 +39,11 @@ import { loadConfig } from "./config.js";
 import { ghInteractiveRead } from "./github-transport.js";
 import { startInstallationTokenRefresh } from "./github-app.js";
 import { coreVerifiedOutcomeReceipts, syncFieldNoteSiteImport, VERIFIED_OUTCOME_SOURCE_REPO, type FieldNoteExport, type SiteCrossLabReviewSource,
-  type SiteDecisionModelsSource, type SiteImportOutcome, type SiteRelease } from "./field-trials-site-import.js";
+  type SiteDecisionModelsSource, type SiteImportOutcome, type SiteModelTrialsSource, type SiteRelease } from "./field-trials-site-import.js";
 import { decisionModelsTriageRequests, deriveDecisionModelsInput } from "./field-trials-decision-models.js";
 import { deriveCrossLabReviewInput, readCrossLabReviewLines } from "./field-trials-cross-lab-review.js";
+import { deriveModelTrialsInput, readModelTrialRows } from "./field-trials-model-trials.js";
+import { readModelTrials, type ModelTrial } from "./model-trial.js";
 import { readReviewTriageLines, REVIEW_TRIAGE_ROLE, reviewTriageScores } from "./review-triage.js";
 import { BENCHMARK_PAID_PILOT_VERSION, loadPaidPilotProtocol } from "./benchmark-paid-pilot.js";
 import { parseRefreshSteps, recordFieldTrialsRefresh, refreshSection, type FieldTrialsRefresh, type RefreshStep } from "./field-trials-refresh.js";
@@ -57,7 +59,7 @@ import { loadPlanForLayout } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { readLastGoodOpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { deriveReviewFindingOutcomes, type FindingOutcomeReport, type VerifiedFindingEvidence } from "./review-finding-outcomes.js";
+import { deriveReviewFindingOutcomes, findingAnswerFacts, type FindingAnswerFacts, type FindingOutcomeReport, type VerifiedFindingEvidence } from "./review-finding-outcomes.js";
 import { deriveVerifiedReviewFindingEvidence, readReviewFindingEvidence, type FindingEvidenceInput, type FindingEvidenceReport } from "./review-finding-evidence.js";
 import type { TaskCaseFile } from "./task-case-file.js";
 import { attributeAttemptOutcome } from "./attempt-outcome-attribution.js";
@@ -85,7 +87,7 @@ export const SAFE_LABEL_RE = /^[a-z][a-z0-9_-]{0,39}$/;
 export const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
 const DAY_MS = 86_400_000;
-const FLOW_STEPS = new Set(["run.start", "worker.assignment", "worker.attempt", "verdict", "pr.opened", "review.posted", "review.reviewer", "review.finding",
+const FLOW_STEPS = new Set(["run.start", "worker.assignment", "worker.attempt", "verdict", "pr.opened", "review.posted", "review.reviewer", "review.finding", "fix.finding_disposition",
   "fix.dispatch", "fix.remedy_path_execution", "escalation.issue_opened", "daemon.boot", "evidence_coverage.filed"]);
 const LEARNING_CHECKS_STEP = "gate.fire_rates";
 const REVIEW_GATE = "remudero-review";
@@ -179,6 +181,8 @@ export interface FlowRow {
   /** W1-T15383: a review.finding's task-free class digest (category, path, normalized mechanism); its prose never leaves. */
   findingClassKey?: string | null;
   findingDecisionDigest?: string | null;
+  /** W1-T17143: what a dispute label is judged from. Private: digests, a path and verdict booleans, never prose. */
+  answerFacts?: FindingAnswerFacts;
   /** W1-T15383: the check names a fix.dispatch row's `ci_failures` carried. */
   ciFailureChecks?: string[];
   reviewGateState?: "success" | "failure";
@@ -323,6 +327,7 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
     ...(row.step === "review.posted" && row.context === REVIEW_GATE && (row.state === "success" || row.state === "failure")
       ? { reviewGateState: row.state } : {}),
     ...(row.step === "review.finding" || row.step === "review.posted" ? { findingDecisionDigest: text(row.review_decision_digest) } : {}),
+    ...findingAnswerFacts(row),
     ...(row.step === "fix.dispatch" && Array.isArray(row.ci_failures)
       ? { ciFailureChecks: row.ci_failures.flatMap((failure) => text(record(failure)?.check) ?? []) } : {}),
     ...(row.step === LEARNING_CHECKS_STEP && Array.isArray(row.lesson_checks)
@@ -1087,9 +1092,10 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
       for (const key of settlement.kind === "main-ci" ? [settlement.sha] : [settlement.head]) if (key !== null) privateKeys.add(key);
     for (const row of judgeRows) for (const key of [row.taskId, row.host, row.headSha]) if (key !== null) privateKeys.add(key);
     for (const row of judged.rows) units.judges.push(withDigest({ key: judgeTrialCellKey(row, periodOf), row, cellVersion: JUDGE_TRIAL_CELL_VERSION }));
-    // Only these three bounded schemas feed the private finding fold. Avoid a second copy
+    // Only these four bounded schemas feed the private finding fold. Avoid a second copy
     // of the entire fleet ledger and an unbounded spread-argument list on large rotations.
-    for (const row of ledgerRows) if (row.step === "review.posted" || row.step === "review.reviewer" || row.step === "review.finding")
+    for (const row of ledgerRows) if (row.step === "review.posted" || row.step === "review.reviewer" || row.step === "review.finding"
+      || row.step === "fix.finding_disposition")
       findingRows.push(row);
     if (ledger.state !== "observed") reasons.push(`${source.label}:ledger:${ledger.reason}`);
     const pullsCursor = store?.cursors.pulls ?? null;
@@ -1805,7 +1811,8 @@ function fieldNoteMode(args: { outDir: string; out: string; nowIso: string; json
  */
 async function siteImportPass(args: { outDir: string; nowIso: string; consent: FieldTrialsConsent | string | null; offline: boolean;
   cohortIndexPath: string; decisionModels?: (consent: FieldTrialsConsent) => Promise<SiteDecisionModelsSource>;
-  crossLabReview?: (consent: FieldTrialsConsent) => Promise<SiteCrossLabReviewSource>; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
+  crossLabReview?: (consent: FieldTrialsConsent) => Promise<SiteCrossLabReviewSource>;
+  modelTrials?: (consent: FieldTrialsConsent) => Promise<SiteModelTrialsSource>; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
   const outcome: SiteImportOutcome = args.consent === null ? { state: "withheld", reason: "no-consent-receipt" }
     : typeof args.consent === "string" ? { state: "withheld", reason: args.consent }
     : args.offline ? { state: "withheld", reason: "offline-pass" }
@@ -1816,6 +1823,8 @@ async function siteImportPass(args: { outDir: string; nowIso: string; consent: F
       ...(args.decisionModels === undefined ? {} : { decisionModels: await args.decisionModels(args.consent) }),
       // W1-T16225: the Cross-lab review aggregate, from the consenting sources only.
       ...(args.crossLabReview === undefined ? {} : { crossLabReview: await args.crossLabReview(args.consent) }),
+      // W1-T17712: the registered model trials, from core's own ledger only.
+      ...(args.modelTrials === undefined ? {} : { modelTrials: await args.modelTrials(args.consent) }),
       exportCandidate: (released): FieldNoteExport => {
         const result = exportFieldNoteCandidate({ outDir: args.outDir, out: join(args.outDir, "field-note-candidate-latest.json"),
           nowIso: args.nowIso, consent: args.consent, registryPath: undefined, released });
@@ -1855,6 +1864,24 @@ export async function crossLabReviewSource(args: { sources: readonly { label: st
   const core = args.sources.find((source) => source.repo.toLowerCase() === VERIFIED_OUTCOME_SOURCE_REPO);
   const lines = receipts.length > 0 && core?.dir !== undefined ? await (args.readLines ?? readCrossLabReviewLines)(core.dir) : [];
   return { receipts, derivation: deriveCrossLabReviewInput(lines) };
+}
+
+/**
+ * W1-T17712: the Model trials source of one pass: core's own result rows, under core's own live aggregate grant, as
+ * {@link crossLabReviewSource} reads them. A registration this checkout cannot read withholds the trials and no other file.
+ */
+export async function modelTrialsSource(args: { sources: readonly { label: string; repo: string; dir: string | undefined }[];
+  consent: FieldTrialsConsent; readRows?: (dir: string) => Promise<Record<string, unknown>[]>;
+  trials?: () => readonly ModelTrial[] }): Promise<SiteModelTrialsSource> {
+  const receipts = coreVerifiedOutcomeReceipts(args.consent.repos);
+  const core = args.sources.find((source) => source.repo.toLowerCase() === VERIFIED_OUTCOME_SOURCE_REPO);
+  if (receipts.length === 0 || core?.dir === undefined) return { receipts, derivation: { state: "withheld", reason: "no-consented-core-ledger" } };
+  try {
+    const trials = (args.trials ?? readModelTrials)();
+    return { receipts, derivation: deriveModelTrialsInput(trials.length === 0 ? [] : await (args.readRows ?? readModelTrialRows)(core.dir), trials) };
+  } catch (error) {
+    return { receipts, derivation: { state: "withheld", reason: `trial-unreadable: ${error instanceof Error ? error.message : String(error)}` } };
+  }
 }
 
 function labelOf(repo: string): string {
@@ -2098,6 +2125,8 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
       decisionModels: (granted) => decisionModelsSource({ snapshot, consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
       crossLabReview: (granted) => crossLabReviewSource({ consent: granted,
+        sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
+      modelTrials: (granted) => modelTrialsSource({ consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }) });
     if (values.json !== true) print(`  site import: ${siteImport.state}${"reason" in siteImport ? ` (${siteImport.reason})` : ""}`
       + `${"prUrl" in siteImport ? ` ${siteImport.pr} ${siteImport.prUrl}` : ""}`);

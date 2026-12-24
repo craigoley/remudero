@@ -19,8 +19,8 @@ const SCRIPT = join(REPO_ROOT, "deploy", "recycle-container.sh");
  *
  * THE TECHNIQUE, shared with test/recycle-container.test.ts: stub `docker` and `az` on PATH, run
  * the REAL script, and assert on stdout/stderr and exit status. NO DOCKER DAEMON IS REQUIRED. This
- * suite additionally stubs `sleep` as a no-op, so the wait LOOP's bookkeeping (`waited` accumulates
- * real seconds via `POLL_INTERVAL_S` even though nothing here actually sleeps) can be driven up to
+ * suite additionally stubs `sleep` and `date` as one simulated clock (a sleep returns at once and
+ * moves the clock on by its length), so the wait LOOP, which measures `waited` with `date`, can be driven up to
  * production-scale values (hundreds to thousands of "seconds") in test time that stays well under a
  * second of real wall clock.
  */
@@ -112,18 +112,27 @@ function writeStubs(dir: string): void {
     "",
   ].join("\n");
 
-  // NO-OP SLEEP — the whole point of this suite. `waited` in the script accumulates real seconds via
-  // `sleep "${POLL_INTERVAL_S}"` followed by `waited=$((waited + POLL_INTERVAL_S))`; stubbing sleep
-  // to return instantly lets the loop reach production-scale WAIT_SECONDS values (3000s and up)
-  // without this suite actually blocking for them.
-  const sleepStub = ["#!/usr/bin/env bash", "exit 0", ""].join("\n");
+  // A SIMULATED CLOCK — the whole point of this suite. The script measures `waited` with `date -u +%s`
+  // (W1-T18505), so a sleep returns at once and moves that clock on by its length. The loop reaches
+  // production-scale WAIT_SECONDS values (3000s and up) without this suite actually blocking for them.
+  const sleepStub = ["#!/usr/bin/env bash", 'case "$1" in ""|*[!0-9]*) ;; *) printf "%s\\n" "$1" >> "$STUB_REC/slept" ;; esac', ""].join("\n");
+  const dateStub = [
+    "#!/usr/bin/env bash",
+    '[ "$*" = "-u +%s" ] || exec /bin/date "$@"',
+    "slept=0",
+    'if [ -f "$STUB_REC/slept" ]; then while read -r s; do slept=$((slept + s)); done < "$STUB_REC/slept"; fi',
+    "echo $(($(/bin/date -u +%s) + slept))",
+    "",
+  ].join("\n");
 
   writeFileSync(join(dir, "docker"), docker, { mode: 0o755 });
   writeFileSync(join(dir, "az"), az, { mode: 0o755 });
   writeFileSync(join(dir, "sleep"), sleepStub, { mode: 0o755 });
+  writeFileSync(join(dir, "date"), dateStub, { mode: 0o755 });
   chmodSync(join(dir, "docker"), 0o755);
   chmodSync(join(dir, "az"), 0o755);
   chmodSync(join(dir, "sleep"), 0o755);
+  chmodSync(join(dir, "date"), 0o755);
 }
 
 interface RunOpts {
@@ -221,8 +230,8 @@ test("W1-T2598: the wait stays bounded at the derived default — it times out a
   const state = mkdtempSync(join(tmpdir(), "recycle-wait-state-"));
   writeLock(state, "W1-T2598-b", "2020-01-01T00:00:00Z");
 
-  // POLL_INTERVAL_S=1000 reaches the derived 3000s default in exactly 3 polls; `sleep` is stubbed to
-  // a no-op above, so this costs no real wall-clock despite "waiting" 3000 simulated seconds.
+  // POLL_INTERVAL_S=1000 reaches the derived 3000s default in exactly 3 polls; `sleep` only
+  // moves the simulated clock above, so this costs no real wall-clock despite "waiting" 3000 simulated seconds.
   const run = runRecycle({ stateDir: state, extraEnv: { RMD_RECYCLE_POLL_S: "1000" } });
   assert.notEqual(run.status, 0, "the wait must still time out rather than block forever");
   assert.match(run.stderr, /still in flight after 3000s/);

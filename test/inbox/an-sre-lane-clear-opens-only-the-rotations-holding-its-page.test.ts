@@ -60,6 +60,9 @@ test("W1-T15633 criterion 1: a warmed SRE-lane clear opens only the rotation hol
   const f = fleet(t);
   await escalateSreLaneUnresolvedCleared({ stateRoot: "/srv/elsewhere", instance: "core" }, f.ctx); // builds the manifests
   assert.deepEqual(f.closed, [], "no page is open for another state root");
+  assert.deepEqual(await opened(() => escalateSreLaneUnresolvedCleared({ stateRoot: "/srv/elsewhere", instance: "core" }, f.ctx)), [],
+    "W1-T18634: an archive this read has seen is not opened again");
+  fs.rmSync(join(f.dir, "cache", "rotation-digests", "dispatch-pages"), { recursive: true }); // the manifests stay; the kept rows go
   const paths = await opened(() => escalateSreLaneUnresolvedCleared({ stateRoot: "/srv/a", instance: "core" }, f.ctx));
   assert.deepEqual(paths, [PAGE], "only the rotation whose manifest holds a page step is opened");
   assert.deepEqual(f.closed, [URL_A], "the page an archived row left open is closed");

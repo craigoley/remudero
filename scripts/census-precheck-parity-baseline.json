@@ -39,7 +39,6 @@
     "test/coverage-ratchet.test.ts",
     "test/dependency-declarations-match-use.test.ts",
     "test/deploy-scripts-use-mktemp.test.ts",
-    "test/enforcement-data-carveout.test.ts",
     "test/every-shard-on-main-is-lintable.test.ts",
     "test/expiring-fixture-census.test.ts",
     "test/fast-gate-admits-the-census-class.test.ts",

@@ -214,3 +214,55 @@ No invocation is inferred from `scripts/preflight-author.mjs` or current command
 construction. The original invocation, capture and termination receipt remain
 unresolved evidence for W1-T52 and W1-T71; these retrieval outcomes identify no
 terminal cause.
+
+## Follow-up retrieval for W1-T17370-1797616237682
+
+Retrieved on 2026-12-24 from checkout HEAD
+`25a07f91f5162def3f62d42ba76c965c57422e1d`. This section records retrieval
+only, not cause, for the W1-T17370 run; it asserts no pass/fail count and
+cross-references W1-T52 (terminal-cause triage of incomplete runs) and W1-T71
+(run receipt). The W1-T16083 section above is unchanged.
+
+TASK_RECORD_W1-T17370: FOUND in `craigoley/remudero-ops`, path
+`plan/tasks.d/W1-T17370-retrieve-the-incomplete-run-s-task-record-receipt-and-invocation-into-th.yaml`
+at pinned `origin/main` revision `9753dd687981c0d27b6a72feb3abb47e070ffcd7`
+(committed 2026-12-24T08:45:43Z), record blob
+`b64dfe1ce156feb00f6dd6634424a5ab0b1515b2`, read with
+`git -C /home/node/Remudero/repos/remudero-ops show 9753dd687981c0d27b6a72feb3abb47e070ffcd7:<path>`.
+Its first line is `- id: W1-T17370`; its title is "Retrieve the incomplete
+run's task record, receipt and invocation into the existing precheck research
+note, with named UNAVAILABLE fallbacks"; `status: merged`. The ref is the local
+cached `origin/main` of the ops catalog; its live remote freshness was not
+checked. The merge is PR #22787 in this repository (found by
+`git log origin/main -S'W1-T17370' --oneline -- docs plan`, hit
+`679962c1e3`). The ops tree has exactly one `plan/tasks.d` path containing
+`W1-T17370`.
+
+RECEIPT_RETRIEVAL_W1-T17370-1797616237682: UNAVAILABLE — the run's worktree is
+absent and the operator ledger was not read, because this task forbids reading
+the operator state directory.
+
+Searches actually run:
+
+```sh
+ls -ld /home/node/Remudero/worktrees/run-W1-T17370-1797616237682 /home/node/Remudero/worktrees/run-W1-T17370-1797616237682/coverage coverage
+git worktree list --porcelain | grep -c T17370
+```
+
+Both `ls` paths under the run worktree returned `No such file or directory`, as
+did `coverage` in this checkout; the worktree count was 0. No
+`coverage/rmd-author-*` receipt or step log could be listed. This does not
+establish absence from private host archives or from the ledger; no ledger
+search for `W1-T17370-1797616237682` was made and no row numbers are claimed.
+No receipt is inferred from the W1-T16083 section.
+
+INVOCATION_RETRIEVAL_W1-T17370-1797616237682: UNAVAILABLE — no captured
+`native-result.json` or readable ledger step row for W1-T17370-1797616237682
+was recovered.
+
+The only searches are those above (absent worktree, no coverage directory) plus
+the unread ledger. There is no captured argv to quote with a source path and
+line, and none is inferred from the W1-T16083 section or from current
+construction code such as `scripts/preflight-author.mjs`. The invocation,
+capture and termination receipt remain unresolved evidence for W1-T52 and
+W1-T71.

@@ -1,4 +1,5 @@
 import { stripTypeScriptTypes } from "node:module";
+import { posix } from "node:path";
 import { parse, type AnyNode, type Token } from "acorn";
 import { judgeSelfServeRound, WRITE_ONLY_LEDGER_BASELINE, type SelfServeGit } from "./baseline-self-serve.js";
 
@@ -6,6 +7,7 @@ import { judgeSelfServeRound, WRITE_ONLY_LEDGER_BASELINE, type SelfServeGit } fr
  * W1-T17470 invariant only-judged-edits-leave-the-scope-check: the paths outside an ops record's plain files: that review's
  * scope check may drop, because a merged judge admits their edit. A self-serve ledger row passes only when
  * judgeSelfServeRound admits it; a file#key grant passes only when the edit is confined to that key's one element.
+ * W1-T17883: a declared new test passes at its computed folder only when the W1-T11501 placement rule admits it.
  * Every refused, unread or unproven edit admits nothing, so the scope check judges it as before.
  */
 export interface ScopeAdmission {
@@ -22,6 +24,8 @@ export async function admittedOutsideScope(input: {
   headSha: string;
   git: SelfServeGit;
   scan?: Scan;
+  /** The new tests the placement rule admits as a declared test's computed-folder home, judged against `files`. */
+  placedTests?: ReadonlySet<string>;
 }): Promise<ScopeAdmission> {
   const paths = new Set<string>();
   const notes: string[] = [];
@@ -42,6 +46,12 @@ export async function admittedOutsideScope(input: {
       // An unread judgement admits nothing: the ledger stays in the scope check and is refused as before.
       notes.push(`self-serve baseline edit unread: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     }
+  }
+  for (const path of input.diffPaths) {
+    if (plain.has(path) || input.placedTests?.has(path) !== true) continue;
+    const declared = [...plain].filter((entry) => posix.basename(entry) === posix.basename(path));
+    paths.add(path);
+    notes.push(`declared test admitted in its computed folder: ${path} stands for ${declared.join(", ")}`);
   }
   for (const entry of input.files) {
     const at = entry.indexOf("#");

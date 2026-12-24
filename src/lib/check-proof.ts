@@ -19,14 +19,22 @@ import {
   explainGrepProofRefusal, explainUnitTestProofRefusal, materialiseBaseProofBlobs,
   grepProofTargetKindAt,
   commentOnlyGrepProofRefusal, parseWhitelistedProof, resolveNameFilteredCandidates, narrowNameFilteredArgs, resolveProofTestPath, wrappedGrepPattern,
-  execWhitelistedProof, type GrepProofTargetReader,
+  execWhitelistedProof, runnerLoadedNoTestFile, type GrepProofTargetReader,
   proofTrackedGrep, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
 } from "./review.js";
+export { runnerLoadedNoTestFile };
+import { sourceCanHoldTitle } from "./proof-test-titles.js";
+import { registeredTestRoots } from "./target-profiles.js";
 
 const CHECK_PROOF_USAGE = "usage: rmd check-proof <proof> [--allow-full-suite] [--base <ref>] [--repo <owner/name>]";
 export const CHECK_PROOF_CHILD_ENTRY = "src/check-proof-main.ts";
 export const COMMENT_ONLY_DISCRIMINATION_LINE = "discrimination: executed_stale — every matching line is a comment";
 export const MISSING_EXPORT_OBSERVATION_FLAG = "--observe-missing-exports";
+
+/** W1-T18428: a proof's own output is indented, so a line it prints never reads as one of this verb's result lines. */
+export function indentedProofOutput(text: string): string {
+  return text.split(/\r\n|\r|\n/).map((line) => `  ${line}`).join("\n");
+}
 
 function executeCliProof(proof: WhitelistedProof, cwd: string, spawn: ProofSpawner): ReturnType<typeof execWhitelistedProof> {
   const timeout = checkProofTimeoutMs();
@@ -124,6 +132,9 @@ export interface BaseProofDir {
    *  the same set the copy used: a `grep:` naming one would otherwise find the copy and read as
    *  non-discriminating about a file the merge-base never had. Empty when no copy happened. */
   addedTestFiles: ReadonlySet<string>;
+  /** (W1-T18472) Added test files that hold the title of a `unit test:` proof and did NOT reach the base checkout. The
+   *  base run of such a proof cannot find its test, so its answer says nothing about the change. Absent when none. */
+  namedTestsNotCopied?: readonly { file: string; title: string; why: string }[];
 }
 
 /** W1-T10407: the base reads must not vary with the host's git config (e.g. `diff.renames`). */
@@ -148,9 +159,13 @@ const MERGE_BASE_ARGS = ["merge-base", "origin/main", "HEAD"];
 // discrimination, verdict unchanged" — and with `A` the file is 8/8. That case is this rule's
 // falsifier; restore the `M` and it fails again.
 //
-// The pathspec restricts the walk to `test/` itself, matching design (iv): only files a
-// `unit test:` proof could ever name are ever copied.
-const addedTestArgs = (base: string): string[] => ["diff", "--name-only", "--diff-filter=A", base, "HEAD", "--", "test/"];
+// W1-T18472: the walk covers the suite roots of every registered target, read from `contracts/target-profiles.json`.
+// It covered `test/` alone, so a product with its tests in `tests/` or `__tests__/` never had a new test at the base,
+// and each base run searched its whole suite for a title that was not there. The two globs bring in added tests under
+// no registered root: those are never copied, only reported ({@link BaseProofDir.namedTestsNotCopied}).
+const underTestRoot = (path: string, roots: readonly string[]): boolean => roots.some((root) => path.startsWith(root));
+const addedTestArgs = (base: string): string[] =>
+  ["diff", "--name-only", "--diff-filter=A", base, "HEAD", "--", ...registeredTestRoots(), ":(glob)**/*.test.*", ":(glob)**/*.spec.*"];
 const nameLines = (out: string): string[] => out.split("\n").map((l) => l.trim()).filter(Boolean);
 
 function noBaseProof(): BaseProofDir {
@@ -198,21 +213,52 @@ function copyBaseFile(src: string, dest: string): void {
 /** (W1-T3098) THE DIFFERENTIAL RUN: a bare `git worktree add --detach <dir> <base>` (R-11) is a
  *  checkout of the MERGE-BASE and so never contains a test the PR itself added — `node --test`
  *  there finds nothing, exits nonzero, and the classifier used to read that as `discriminates`.
- *  Copy the diff's ADDED `test/**` files in at the same repo-relative paths so the SAME
+ *  Copy the diff's ADDED test files in at the same repo-relative paths so the SAME
  *  proof that just passed on the head can actually be re-run here. Best-effort per file: a copy
  *  failure narrows what gets re-run — that one file's proof falls back to whatever it graded
  *  before — it never downgrades `baseIsCheckout`, a fact about the WORKTREE, already true here. */
-function copyAddedTests(headCheckoutDir: string, dir: string, added: readonly string[], copyFile: (src: string, dest: string) => void): Set<string> {
+function baseProofWithAddedTests(
+  criteria: ReadonlyArray<{ proof?: string }>, headCheckoutDir: string, dir: string, added: readonly string[],
+  copyFile: (src: string, dest: string) => void,
+): BaseProofDir {
+  const roots = registeredTestRoots();
   const copied = new Set<string>();
+  const left = new Map<string, string>();
   for (const rel of added) {
+    if (!underTestRoot(rel, roots)) {
+      left.set(rel, `it is under none of the registered test folders (${roots.join(", ")})`);
+      continue;
+    }
     try {
       copyFile(join(headCheckoutDir, rel), join(dir, rel));
       copied.add(rel); // W1-T3190: only on SUCCESS, so set and tree agree
-    } catch {
+    } catch (error) {
       // per-file: leave this one path absent from the base tree, exactly as before W1-T3098
+      left.set(rel, `the copy failed: ${String((error as Error)?.message ?? error).split("\n")[0]}`);
     }
   }
-  return copied;
+  const namedTestsNotCopied = namedTestsIn(criteria, headCheckoutDir, left);
+  return { ...checkedOutBaseProof(dir, copied), ...(namedTestsNotCopied.length > 0 ? { namedTestsNotCopied } : {}) };
+}
+
+/** The files in `left` that hold the title of a name-filtered proof. An unreadable file is named too: it may hold one. */
+function namedTestsIn(
+  criteria: ReadonlyArray<{ proof?: string }>, headCheckoutDir: string, left: ReadonlyMap<string, string>,
+): { file: string; title: string; why: string }[] {
+  if (left.size === 0) return [];
+  const titles = criteria.flatMap((c) => {
+    const proof = typeof c.proof === "string" ? parseWhitelistedProof(c.proof) : null;
+    return proof?.nameFiltered ? [proof.label] : [];
+  });
+  return [...left].flatMap(([file, why]) => {
+    try {
+      const text = readFileSync(join(headCheckoutDir, file), "utf8");
+      return titles.filter((title) => text.includes(title)).map((title) => ({ file, title, why }));
+    } catch (error) {
+      const reason = String((error as Error)?.message ?? error);
+      return titles.map((title) => ({ file, title, why: `${why}; it could not be read: ${reason}` }));
+    }
+  });
 }
 
 function checkedOutBaseProof(dir: string, copied: Set<string>): BaseProofDir {
@@ -320,7 +366,7 @@ export function buildBaseProofDir(
       // still classifies `discriminates`; nothing is copied, since no test re-runs in a grep tree.
       let added: string[] = [];
       try {
-        if (grepTargets.some((t) => t.startsWith("test/"))) added = changedTestFiles(headCheckoutDir, base);
+        if (grepTargets.some((t) => underTestRoot(t, registeredTestRoots()))) added = changedTestFiles(headCheckoutDir, base);
       } catch {
         // `git diff` broke: no added file is known, which is the pre-W1-T3098 reading and never a false stale.
       }
@@ -340,7 +386,7 @@ export function buildBaseProofDir(
       // `changedTestFiles` itself failed to run (e.g. `git diff` broke) — no files copied, no worse
       // than the pre-W1-T3098 checkout.
     }
-    return checkedOutBaseProof(dir, copyAddedTests(headCheckoutDir, dir, added, copyFile));
+    return baseProofWithAddedTests(criteria, headCheckoutDir, dir, added, copyFile);
   } catch (e) {
     // Not erased: the reason rides out on `baseWorktreeFailure` below, where `rmd check-proof`
     // prints it and the classifier reads the fallback's `baseIsCheckout: false` (R-11).
@@ -461,7 +507,7 @@ export async function buildBaseProofDirAsync(
     if (tree.needsCheckout.length === 0) {
       let added: string[] = [];
       try {
-        if (grepTargets.some((t) => t.startsWith("test/"))) added = await addedTests();
+        if (grepTargets.some((t) => underTestRoot(t, registeredTestRoots()))) added = await addedTests();
       } catch {
         // `git diff` broke: no added file is known, which is the pre-W1-T3098 reading and never a false stale.
       }
@@ -489,7 +535,7 @@ export async function buildBaseProofDirAsync(
     } catch {
       // no files copied, no worse than the pre-W1-T3098 checkout
     }
-    return checkedOutBaseProof(dir, copyAddedTests(at, dir, added, deps.copyFile ?? copyBaseFile));
+    return baseProofWithAddedTests(criteria, at, dir, added, deps.copyFile ?? copyBaseFile);
   } catch (e) {
     // Not erased: the reason rides out on `baseWorktreeFailure`, as the sync builder's does (R-11).
     worktreeFailure = String((e as Error)?.message ?? e);
@@ -508,9 +554,11 @@ export async function buildBaseProofDirAsync(
   });
 }
 
+/** W1-T18552: only a file in a registered test folder is copied. The folders come from core's own registry
+ *  (`contracts/target-profiles.json`), never from the pull request or its task record. */
 function assertProofOverlayPath(head: string, detached: string, path: string): void {
   const parts = path.split("/");
-  if (parts[0] !== "test" || parts.length < 2 || parts.some((part) => !part || part === "." || part === ".." || part.includes("\\"))) {
+  if (!underTestRoot(path, registeredTestRoots()) || parts.some((part) => !part || part === "." || part === ".." || part.includes("\\"))) {
     throw new Error(`invalid proof overlay path: ${path}`);
   }
   let prefix = "";
@@ -529,8 +577,9 @@ const TASK_DESCRIBE_PREFIX = /^(?:W\d+|[A-Z][A-Z0-9_]*)-T\d+:\s+/;
  * W1-T10742: the test files under a name-filtered Vitest proof's own suite root that contain its LEAF title, found by
  * fixed string — the label with any leading `<task-id>: ` describe prefix removed (a file holding the whole label also
  * holds its leaf). Mirrors the executor's own scope (test/spec files, never e2e), so what is printed is what runs.
- * `undefined` — no suite root to read, no leaf, or no file naming it — keeps the root-wide run: absence is never a
- * fast-fail for Vitest, because an interpolated or describe-joined title can render to the label.
+ * No file holding the leaf leaves the files whose titles could render to the whole label, as the executor picks them:
+ * a describe title joined to an `it` title, or one a test table fills in (W1-T18552). `undefined` — no suite root to
+ * read, no leaf, or no file of either kind — keeps the run delegated to the executor.
  */
 export function resolveVitestLeafCandidates(
   cwd: string,
@@ -545,24 +594,17 @@ export function resolveVitestLeafCandidates(
   } catch {
     return undefined; // an unreadable root is the executor's to report, not a guess at absence here
   }
-  const files = entries
+  const suite = entries
     .filter((entry) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(entry) && !/(?:^|\/)e2e\//.test(entry))
-    .map((entry) => `${root.replace(/\/$/, "")}/${entry}`)
-    .filter((file) => {
-      try { return readFileSync(join(cwd, file), "utf8").includes(leaf); }
-      catch { return true; /* an unreadable candidate stays in scope, as the executor keeps it */ }
-    });
-  return files.length > 0 ? { files, leaf } : undefined;
-}
-
-/** W1-T10919: true when a test runner's report shows it LOADED NO TEST FILE — the top-level TAP plan `1..0` or a
- *  node `# tests 0` with no top-level `ok`/`not ok` line, or Vitest's own "No test files found". A runner that
- *  loaded a file and matched no title still prints that file's top-level wrapper, so this never reads a worker's
- *  miss as an empty scope; and no output at all is no evidence either way. */
-export function runnerLoadedNoTestFile(stdout: string, stderr = ""): boolean {
-  if (/No test files found/i.test(`${stdout}\n${stderr}`)) return true;
-  if (/^(?:not )?ok \d+/m.test(stdout)) return false;
-  return /^1\.\.0\s*$/m.test(stdout) || /^# tests 0\s*$/m.test(stdout);
+    .map((entry) => `${root.replace(/\/$/, "")}/${entry}`);
+  const holding = (holds: (source: string) => boolean): string[] => suite.filter((file) => {
+    try { return holds(readFileSync(join(cwd, file), "utf8")); }
+    catch { return true; /* an unreadable candidate stays in scope, as the executor keeps it */ }
+  });
+  const files = holding((source) => source.includes(leaf));
+  if (files.length > 0) return { files, leaf };
+  const rendering = holding((source) => sourceCanHoldTitle(source, w.label));
+  return rendering.length > 0 ? { files: rendering, leaf: w.label } : undefined;
 }
 
 /** W1-T10919: the `include` a checkout's Vitest config declares, read best-effort from the config's source text for
@@ -733,6 +775,10 @@ export function checkProofCommand(
       console.log(`candidates: ${r.files.length} file(s) — ${r.files.join(", ")}`);
       titledFiles = r.files;
       args = narrowNameFilteredArgs(w.args, r.files);
+    } else if (r.status === "unresolvable" && r.files !== undefined) {
+      // W1-T18474: no file holds the title, but these declare one built from a variable. The reviewer runs them alone.
+      console.log(`candidates: ${r.files.length} file(s) whose title is built from a variable — ${r.files.join(", ")}`);
+      args = narrowNameFilteredArgs(w.args, r.files);
     } else {
       console.log(`candidates: ${r.status}${"reason" in r ? ` — ${r.reason}` : ""}`);
       if (r.status === "absent") {
@@ -748,10 +794,7 @@ export function checkProofCommand(
       // including several that drive a real headless browser and hang when the name filter matches
       // none of their tests".
       //
-      // The trigger is not exotic. `resolveNameFilteredCandidates` answers `unresolvable` whenever
-      // `couldBeInterpolatedTitle` is true — i.e. whenever the proof's title merely SHARES A
-      // STATIC CHUNK with any template-literal title in the corpus — which happens in a perfectly
-      // ordinary checkout, and is indistinguishable to the author from a title that simply typo'd.
+      // This is left only for a checkout whose tests could not be read at all.
       //
       // So: report, and decline to be the thing that runs the suite. Everything an author came for
       // (parse kind, the resolution and its reason, the exact argv) is printed either way; only
@@ -865,7 +908,7 @@ export function checkProofCommand(
   // not its entire output (or credentials), and must never turn that evidence into a new verdict.
   function printFailureOutput(side: "head" | "base", observed: SpawnDiagnostics | undefined, tail?: string): void {
     const kept = tail ?? proofFailureTail(observed?.stdout ?? "", observed?.stderr ?? "");
-    console.log(`${side} output:\n${kept === "" ? "(no output captured)" : kept}`);
+    console.log(`${side} output:\n${kept === "" ? "(no output captured)" : indentedProofOutput(kept)}`);
   }
   let diag: SpawnDiagnostics | undefined;
   const capturingSpawn: ProofSpawner = (command, spawnArgs, spawnCwd, spawnTimeoutMs) => {
@@ -948,7 +991,7 @@ export function checkProofCommand(
     console.log(`exit:       ${diag.status === null ? `killed by ${diag.signal}` : diag.status}`);
     const hits = diag.stdout.split("\n").filter((l) => l.trim() !== "").length;
     console.log(`hits:       ${hits}`);
-    if (outcome !== "fail" && diag.stdout.trim()) console.log(diag.stdout.trimEnd().split("\n").slice(0, 10).join("\n"));
+    if (outcome !== "fail" && diag.stdout.trim()) console.log(indentedProofOutput(diag.stdout.trimEnd().split("\n").slice(0, 10).join("\n")));
   }
   if (outcome === "fail") printFailureOutput("head", diag, w.failureTail);
   console.log(`verdict:    ${outcome}`);
@@ -1082,7 +1125,7 @@ export function checkProofCommand(
 
     if (baseW.kind === "test" && baseW.nameFiltered && baseW.runner !== "vitest" && !allowFullSuite) {
       const resolution = resolveNameFilteredCandidates(baseCheckoutDir, baseW.label);
-      if (resolution.status === "unresolvable") {
+      if (resolution.status === "unresolvable" && resolution.files === undefined) {
         console.log(`base:       UNKNOWN — unresolvable title; a whole-suite fallback requires ${CHECK_PROOF_FULL_SUITE_FLAG}.`);
         console.log("discrimination: unknown — no unrequested base suite was executed; head verdict stands unchanged.");
         return headExit;

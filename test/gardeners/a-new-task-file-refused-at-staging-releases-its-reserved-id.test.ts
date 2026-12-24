@@ -234,7 +234,7 @@ test("W1-T12456 criterion 2: a failed holder search for a preflight-refused new 
         return execFileSync("git", ["-C", w.repo.dir, ...args], { encoding: "utf8", env: opts?.env ?? process.env, stdio: "pipe" });
       };
       const result = await w.land([input(id)]);
-      assert.equal(searches, 1);
+      assert.equal(searches, releases ? 2 : 1, "main, then every live branch before the delete (W1-T17987)");
       assert.equal(result.refused.length, 1);
       assert.match(result.refused[0]!.reason, /the plan preflight refused it/);
       assert.equal(result.refused[0]?.id_release, releases ? "released" : "kept_main_holds_path");

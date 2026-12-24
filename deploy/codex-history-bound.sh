@@ -23,8 +23,10 @@
 #
 # WHEN. Only when no process holds the files: no running container mounts the Codex home (docker ps +
 # inspect), and no database has a -journal file or a non-empty -wal. Otherwise it deletes nothing
-# and names the holder. No other caller deletes these rows (INVARIANT
-# codex-history-pruned-only-when-unheld); deploy/recycle-container.sh section 6.5 is the one caller.
+# and names the holder (INVARIANT codex-history-pruned-only-when-unheld, for this step);
+# deploy/recycle-container.sh section 6.5 is the one caller. On a host where a sibling instance always
+# mounts the home this never runs, so the nightly deploy/codex-history-live.mjs prunes by the same rule
+# under SQLite's own write lock.
 #
 # COMPACTION. A database this run deleted rows from, or whose free pages are a quarter of it, is
 # VACUUMed only when its filesystem has at least twice its size free; otherwise the skip is reported.

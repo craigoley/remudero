@@ -44,7 +44,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   checkProofAtAuthorTime: 1,
   ciLearningTaskIdMinter: 1,
   codeScanningJudgeDeps: 1,
-  couldBeInterpolatedTitle: 1,
   createGhCallPacer: 1,
   createHeadRehomePorts: 1,
   createTickReadProducer: 1,
@@ -153,6 +152,7 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   handedOffHeadRiskJudge: 1,
   hostWorktreeGit: 1,
   installPinnedChromium: 1,
+  interpolatedTitleFiles: 1,
   isPrMergedNow: 1,
   ladderGardenSpec: 1,
   listRegisteredWorktrees: 1,
@@ -202,7 +202,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   readMutationVerdictZip: 1,
   readOperatorInterventions: 2,
   readOutcomes: 1,
-  readRequiredStatusCheckContexts: 1,
   readTaskPrecondition: 1,
   readyDraftViaGh: 1,
   realArmDeps: 7, // +1 2026-10-11: the closing-reference guard reads the PR body before a sync arm (ghJson handed over); +1 W1-T9536: the sync own-files compare reader (realArmDepsAsync overrides it)

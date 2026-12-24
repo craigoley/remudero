@@ -122,7 +122,7 @@ async function runToFirstAgentWait(
 }
 
 test("a run child's parsed plan is collectable when its first agent wait starts", { timeout: 120_000 }, async () => {
-  setFlagsFromString("--expose-gc"); // TESTS ONLY: production collects through vm.measureMemory (src/lib/agent-wait-heap.ts)
+  setFlagsFromString("--expose-gc"); // production collects through fullCollection (src/lib/agent-wait-heap.ts)
   const gc = runInNewContext("gc") as () => void;
   let reachable: boolean | undefined;
   let sawPlan = false;

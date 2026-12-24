@@ -11,7 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { Worker } from "node:worker_threads";
 import type { Clock } from "#src/lib/clock.js";
-import { READ_MODEL_HEAVY_IDLE_MS, threadViews, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
+import { READ_MODEL_COMPARE_AWAKE_MS, READ_MODEL_COMPARE_EVERY_MS, READ_MODEL_HEAVY_IDLE_MS, READ_MODEL_SWITCH_RECHECK_MS, threadViews, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
 import { trackWorkerThreads } from "#src/lib/worker-heaps.js";
 import { onReadModelClose, readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
 
@@ -92,8 +92,14 @@ function rig(t: Parameters<typeof readModelFixtureDir>[0], name: string) {
     lanes.want("move", "");
     await until(() => said("fixture.lane").some((row) => row.lane === "heavy"), "the heavy lane was spawned and handed its unit");
   };
+  /** Lanes on another stand-in, after the first pair was closed. */
+  const reopen = (workerUrl: URL): typeof lanes => {
+    const again = threadViews({ ...options, workerUrl });
+    onReadModelClose(t, () => again.close());
+    return again;
+  };
   return {
-    lanes, rows, said, heavyThreads, moved, options, dyingUrl: pathToFileURL(dyingPath), stubbornUrl: pathToFileURL(stubbornPath), laneUrl: pathToFileURL(lanePath),
+    reopen, lanes, rows, said, heavyThreads, moved, options, dyingUrl: pathToFileURL(dyingPath), stubbornUrl: pathToFileURL(stubbornPath), laneUrl: pathToFileURL(lanePath),
     advance: (by: number) => void (ms += by),
     check: () => { assert.ok(check, "the lane watch is scheduled"); check(); },
   };
@@ -207,4 +213,163 @@ test("W1-T11937 criterion 4: a lane that fails to restart reports it to the call
   assert.deepEqual(r.lanes.read("/v1/now"), { woke: "restarted" }, "the next read retries the restart");
   await until(() => r.rows("read_model.view_lane_restarted").length === 1, "the retried restart painted");
   assert.equal(r.heavyThreads().length, 1);
+});
+
+/**
+ * W1-T18498's lanes: the fast one hands four units to the heavy one and posts the readiness it is told; the heavy one keeps
+ * 32 MiB alive, builds each unit it is handed into a body, and prepares a comparison of any body it built.
+ */
+const COMPARING = `import { parentPort, workerData } from "node:worker_threads";
+const lane = workerData.lane;
+const kept = lane === "heavy" ? Array.from({ length: 4 * 1024 * 1024 }, (_, i) => i + 0.5) : [];
+const alive = setInterval(() => kept.length, 1000);
+const say = (step, extra = {}) => parentPort.postMessage({ type: "log", step, extra: { lane, ...extra } });
+const body = (view, key, data) => ({ type: "body", entry: { view, key, version: 1, generation: 1, etag: "e", body: { view, version: 1, generatedAt: "", asOf: null, stale: false, sources: [], data } } });
+const built = new Set();
+parentPort.on("message", (msg) => {
+  if (msg.type === "stop") { say("fixture.stopped", { save: msg.save === true }); clearInterval(alive); return parentPort.close(); }
+  if (msg.type === "lane" && lane === "heavy" && msg.heavy) {
+    const key = msg.instance ? "instance=" + msg.instance : "";
+    parentPort.postMessage({ type: "view_unit", view: msg.view, phase: "start" });
+    if (msg.view !== "stuck") { built.add(msg.view + key); parentPort.postMessage(body(msg.view, key, {})); }
+    parentPort.postMessage({ type: "view_unit", view: msg.view, phase: "end" });
+    say("fixture.lane", { view: msg.view, ...(msg.instance ? { instance: msg.instance } : {}) });
+  }
+  if (msg.type === "shadow-prepare" && built.has(msg.request.view + msg.request.key)) {
+    parentPort.postMessage({ type: "shadow_prepared", request: { ...msg.request, paired: { ...body(msg.request.view, msg.request.key, {}).entry, legacy: { data: {}, asOfMs: 0 } } } });
+  }
+  if (msg.type === "shadow") say("fixture.compared", { view: msg.request.view, requests: msg.request.requests });
+  if (msg.type !== "want" || lane !== "fast") { if (msg.type === "want" && msg.view === "die") process.exit(3); return; }
+  if (msg.view === "move") for (const [view, instance] of [["workstreams"], ["now", "core"], ["now", "site"], ["agent", "core"]]) {
+    parentPort.postMessage({ type: "view_lane", view, ...(instance ? { instance } : {}), heavy: true, dueAt: 0, costMs: 2000 });
+  }
+  if (msg.view === "stick") parentPort.postMessage({ type: "view_lane", view: "stuck", heavy: true, dueAt: 0, costMs: 2000 });
+  if (msg.view === "ready") { parentPort.postMessage(body("read-model", "", { shadow: JSON.parse(msg.key).map(([view, ready]) => ({ view, ready, reason: "", samples: 1, lastRealMs: null })) })); say("fixture.status"); }
+});
+say("fixture.started");
+`;
+
+type Rig = ReturnType<typeof rig>;
+/** The lanes with their heavy one asleep, `switches` and `ready` told, and `advance` left to pass the hour. */
+async function asleep(t: Parameters<typeof readModelFixtureDir>[0], name: string, switches: Record<string, "auto" | "shadow" | "serve" | "off">, ready: Array<[string, boolean]>, stuck = false): Promise<Rig & { handed: () => string[]; ended: () => Array<Record<string, unknown>> }> {
+  const r = rig(t, name);
+  writeFileSync(new URL("comparing.mjs", r.laneUrl), COMPARING);
+  r.lanes.close();
+  const lanes = r.reopen(new URL("comparing.mjs", r.laneUrl));
+  const handed = (): string[] => r.said("fixture.lane").filter((row) => row.lane === "heavy").map((row) => `${String(row.view)}${row.instance ? `@${String(row.instance)}` : ""}`);
+  lanes.want("move", "");
+  if (stuck) lanes.want("stick", "");
+  await until(() => handed().length === (stuck ? 5 : 4), "the heavy lane holds its units");
+  lanes.state([], switches);
+  lanes.want("ready", JSON.stringify(ready));
+  await until(() => r.said("fixture.status").length === 1, "the readiness was shown");
+  r.advance(READ_MODEL_HEAVY_IDLE_MS);
+  r.check();
+  await until(() => r.heavyThreads().length === 0, "control: with no read the lane sleeps");
+  return { ...r, lanes, handed: () => handed().slice(stuck ? 5 : 4), ended: () => r.rows("read_model.view_lane_idle_ended").slice(1) };
+}
+
+test("W1-T18498 criterion 1: a sleeping lane wakes once an hour for an unproven view, builds only that view, and gives its memory back once it is compared", async (t) => {
+  assert.equal(READ_MODEL_COMPARE_EVERY_MS, 60 * 60_000);
+  assert.equal(READ_MODEL_COMPARE_AWAKE_MS, 3 * 60_000);
+  const r = await asleep(t, "compare-wakes", { workstreams: "auto", now: "auto", agent: "serve" }, [["workstreams", false], ["now", true]]);
+  r.advance(READ_MODEL_COMPARE_EVERY_MS - 1);
+  r.check();
+  assert.equal(r.heavyThreads().length, 0, "one millisecond short of the hour the lane sleeps on");
+  r.advance(1);
+  r.check();
+  const [woken] = r.heavyThreads();
+  assert.ok(woken, "the hour woke it");
+  // Offered before the body is built, and once more: the lane is sent one sample, with every request it stands for.
+  r.lanes.shadow({ view: "workstreams", key: "", requests: 2 });
+  r.lanes.shadow({ view: "workstreams", key: "", requests: 1 });
+  await until(() => r.said("fixture.compared").length === 1, "the held sample was compared once the body was built");
+  assert.deepEqual(r.said("fixture.compared"), [{ lane: "fast", view: "workstreams", requests: 3 }]);
+  assert.deepEqual(r.handed(), ["workstreams"], "the proven and the served views are not built");
+  assert.deepEqual(r.rows("read_model.view_lane_restarted"), [{ lane: "heavy", firstPaintMs: 0, units: 4, reason: "comparison" }]);
+  assert.equal(r.heavyThreads().length, 1, "control: it is awake until the next watch");
+
+  r.advance(READ_MODEL_SWITCH_RECHECK_MS);
+  r.check();
+  await until(() => r.ended().length === 1, "the wake ended");
+  const { cpuMs, peakHeapBytes, ...row } = r.ended()[0]!;
+  assert.deepEqual(row, { lane: "heavy", idleMs: READ_MODEL_HEAVY_IDLE_MS + READ_MODEL_COMPARE_EVERY_MS + READ_MODEL_SWITCH_RECHECK_MS, units: 4, reason: "compared", awakeMs: READ_MODEL_SWITCH_RECHECK_MS, views: ["workstreams"], keys: 1, compared: 1 });
+  assert.ok(Number(cpuMs) > 0, "the row carries the thread's CPU time");
+  assert.ok(Number(peakHeapBytes) > 32 * 1024 * 1024, `the row carries the heap the thread held (${String(peakHeapBytes)})`);
+  await until(() => r.heavyThreads().length === 0, "the thread exited");
+  assert.equal(woken.thread.threadId, -1, "its isolate is gone, and its heap with it");
+  await assert.rejects(Promise.resolve().then(() => woken.thread.getHeapStatistics()), "an ended thread has no heap left to read");
+  assert.equal(r.said("fixture.stopped").filter((said) => said.lane === "heavy").every((said) => said.save === true), true);
+
+  r.advance(READ_MODEL_COMPARE_EVERY_MS - READ_MODEL_SWITCH_RECHECK_MS - 1);
+  r.check();
+  assert.equal(r.heavyThreads().length, 0, "it sleeps until an hour after its last wake");
+  r.advance(1);
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "and wakes again then");
+});
+
+test("W1-T18498 criterion 1: a wake that compares nothing ends inside three minutes", async (t) => {
+  const r = await asleep(t, "compare-limit", { stuck: "shadow", workstreams: "off" }, [], true);
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.handed().length === 1, "the view with no known readiness is built");
+  r.lanes.shadow({ view: "stuck", key: "", requests: 0 });
+  r.advance(READ_MODEL_COMPARE_AWAKE_MS - READ_MODEL_SWITCH_RECHECK_MS);
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "it may stay to the last watch inside the limit");
+  r.advance(READ_MODEL_SWITCH_RECHECK_MS - 1);
+  r.check();
+  await until(() => r.ended().length === 1, "the wake ended");
+  const [row] = r.ended();
+  assert.deepEqual([row!.reason, row!.awakeMs, row!.views, row!.keys, row!.compared], ["comparison time limit", READ_MODEL_COMPARE_AWAKE_MS - 1, ["stuck"], 0, 0]);
+  await until(() => r.heavyThreads().length === 0, "the thread exited");
+});
+
+test("W1-T18498 criterion 1: a wake whose thread dies leaves the lane asleep until the next hour", async (t) => {
+  const r = await asleep(t, "compare-dies", { workstreams: "auto" }, []);
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.handed().length === 1, "the wake built its view");
+  const [woken] = r.heavyThreads();
+  await (woken!.thread as Worker).terminate();
+  await until(() => r.rows("read_model.view_lane_restart_failed").length === 1, "the death was logged");
+  assert.deepEqual([r.rows("read_model.views_exited"), r.rows("read_model.view_lane_reclaimed")], [[], []], "the fast lane is not given the units, and no respawn is scheduled");
+  r.check();
+  assert.equal(r.heavyThreads().length, 0);
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "the next hour tries again");
+});
+
+test("W1-T18498 criterion 2: a lane with no unproven sampled view is never woken", async (t) => {
+  const r = await asleep(t, "compare-none", { workstreams: "auto", now: "off", agent: "serve", inbox: "auto" }, [["workstreams", true], ["inbox", false]]);
+  for (let hour = 0; hour < 3; hour++) {
+    r.advance(READ_MODEL_COMPARE_EVERY_MS);
+    r.check();
+  }
+  assert.equal(r.heavyThreads().length, 0, "a proven, an off, a served view and one built in another lane wake nothing");
+  r.lanes.state([], { workstreams: "auto", now: "shadow" });
+  r.check();
+  await until(() => r.handed().length === 2, "control: an unproven view in the lane does");
+  assert.deepEqual(r.handed(), ["now@core", "now@site"], "both of its units are built, and nothing else");
+});
+
+test("W1-T18498 criterion 2: a comparison wake is no Console read, and a read during one takes the lane over", async (t) => {
+  const r = await asleep(t, "compare-read", { workstreams: "auto" }, []);
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.handed().length === 1, "the wake built its view");
+  r.advance(READ_MODEL_SWITCH_RECHECK_MS);
+  assert.deepEqual(r.lanes.read("/v1/now"), { woke: "none" }, "the lane is awake already");
+  await until(() => r.handed().length === 4, "the read hands it the units it slept on");
+  assert.deepEqual(r.handed().slice(1), ["now@core", "now@site", "agent@core"]);
+  await until(() => r.rows("read_model.view_lane_restarted").length === 2, "their first paint is logged");
+  assert.equal(r.rows("read_model.view_lane_restarted")[1]!.reason, "read during a comparison");
+  r.advance(READ_MODEL_HEAVY_IDLE_MS - 1);
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "it now has the idle window of a read, past the three minutes");
+  r.advance(1);
+  r.check();
+  assert.deepEqual(r.ended(), [{ lane: "heavy", idleMs: READ_MODEL_HEAVY_IDLE_MS, units: 4 }], "and ends as a read lane does");
 });

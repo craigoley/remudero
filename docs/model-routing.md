@@ -41,6 +41,34 @@ and cash economy row stay unchanged. A catalog-listed Terra with the readiness r
 ready by the successor watcher even when the checkout already routes Terra 6.1. These trial entries
 do not promote an inbox-draft winner.
 
+**A Claude release is noticed at the source.** The measurement cadence's model watch also reads
+Anthropic's [pricing](https://platform.claude.com/docs/en/about-claude/pricing.md) and
+[lifecycle](https://platform.claude.com/docs/en/about-claude/model-deprecations.md) pages
+(`src/lib/claude-release-watch.ts`). It compares the newest active model of each routed Claude family
+with that family's lead. A successor that costs no more in every price tier is recorded as cleared for
+a trial; a dearer one raises one operator ask with both prices; one with no price row waits. It also
+names each routed candidate Anthropic has retired. The rows are `model.successor.read`, `.refused` and
+`.alerted` with source `claude-docs`, and the last reading is `state/claude-release-watch.json`. When
+either page has no row for a routed lead, the whole reading is refused: a moved table never reads as
+"nothing new". Astra and Fable stay human-gated and are never reported as a release to trial.
+
+**A same-price Claude release is adopted by the fleet itself.** The `model-adoption` garden
+(`src/lib/model-adoption-gardener.ts`) reconciles `.remudero/mounts.yaml` and
+`.remudero/model-trials.json` with settled evidence, one reviewed PR at a time:
+
+| Step | When | Change |
+| --- | --- | --- |
+| `start-trial` | the watch cleared the model, and one short call answered under its own name | its ladder rows and a trial record that copies the capability's latest rules and length, placed first in the file because the router takes the first match; the alias lead stays on the incumbent, so no traffic moves |
+| `adopt` | its trial makes it the default arm, which can come while a holdout of tasks still runs the incumbent | `claude_alias_lead` and every exact pin of the incumbent move to it |
+| `roll-back` | the trial returns the default to the incumbent | the same rows move back |
+| `prune` | Anthropic retired the model, or its trial ended against it | its ladder rows leave, and its trial record stays with `closed: true` so a release that lost is not tried again; never while a pin (with or without its date), an alias, another capability or a running trial names it. A test that names a release reads `fixedClaudeTable()`, so a removal passes its own checks |
+
+The balanced capability also carries the reviews, so it adopts only on a trial record with
+`reviews: true`. A release the installed CLI does not know yet simply waits: the call is tried again
+in each six-hour read bucket, and the trial starts once the CLI update lands. A dearer release never
+reaches this garden. To stop one step, create `state/MODEL-ADOPTION_OFF-<step>`; to decline one change,
+close its PR.
+
 **2026-10-07 Haiku 5.5 switch.** Claude subscription economy aliases resolve to
 `claude-haiku-5-5`, with Haiku 4.5 retained as the same-capability health fallback. Cash economy
 retains OSS 120B, nano and both Luna generations ahead of Haiku; balanced and frontier ordering
@@ -598,3 +626,8 @@ rule, and provider. Revert through the normal reviewed PR path if the routing ag
 material quality, terminal-success, capacity, or latency regression. Do not restart or recycle a
 daemon merely to change a mount policy; deployment remains governed by the established graceful
 lifecycle scripts.
+
+A new kind of rule is different: it takes effect at the daemon restart that brings its code. When the
+table holds a key the running code does not know, the daemon keeps the last table it understood and
+prints one `mounts.newer_than_code` row that names the key. The first table a process reads has
+nothing to fall back to: it loads without the unknown rule, and the row says `kept: false`.

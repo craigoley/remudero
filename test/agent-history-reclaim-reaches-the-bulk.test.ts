@@ -67,6 +67,9 @@ function writeDockerStub(dir: string): void {
   // W1-T12495: the open files beside a live fleet come from this `lsof`, never the host's.
   writeFileSync(join(dir, "lsof"), '#!/usr/bin/env bash\nexit "${STUB_LSOF_RC:-0}"\n', { mode: 0o755 });
   chmodSync(join(dir, "lsof"), 0o755);
+  // W1-T18120: a host whose kernel can't say whether a file is open, so an unreadable list still refuses.
+  writeFileSync(join(dir, "python3"), "#!/usr/bin/env bash\nexit 3\n", { mode: 0o755 });
+  chmodSync(join(dir, "python3"), 0o755);
 }
 
 interface Run {
