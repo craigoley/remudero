@@ -106,6 +106,21 @@ test("W1-T4115: a window it could not read is never reported as gates that never
   assert.equal(measureGateFireRates({ prs: [{ number: 9, commits: [{ sha: "x", rollup: [run("g", "SUCCESS")] }] }] }).status, "measured");
 });
 
+test("the scheduled measurement records how far back it read and what the red runs cost", async () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}gate-window-`));
+  await buildCiLearningCadenceRunner({
+    root, checkoutRoot: root, windowDays: 1.25, planOrigins: [], pendingOrigins: () => [], mergedOrigins: () => [], recordFire: () => {},
+    loadWindow: () => window() as never, fileShards: (() => ({ filed: [], skipped: [], refused: [] })) as never,
+    loadLessons: () => ({ status: "measured", lessons: [] }) as never,
+  })();
+  const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+  const of = (gate: string) => rows.filter((r) => r.step === "gate.fire_rate" && r.gate === gate).map((r) => [r.window_days, r.red_minutes, r.minutes]);
+  assert.deepEqual(of("lint"), [[1.25, 1, 2]], "one of its two minutes was red");
+  assert.deepEqual(of("quiet"), [[1.25, 0, 12]], "a gate that never fired cost nothing");
+  const kept = JSON.parse(readFileSync(gateFireRatesPath(join(root, "state")), "utf8")) as { windowDays?: number };
+  assert.equal(kept.windowDays, 1.25, "the kept report says it too");
+});
+
 test("W1-T4115: the digest names the gates that never fire and the ones that always do", () => {
   const report = measureGateFireRates(window());
   const at = "2026-09-23T11:00:00.000Z";

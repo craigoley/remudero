@@ -191,7 +191,8 @@ test("a review proof stops waiting for a test slot before its review's ceiling",
     let handedOn: string | undefined;
     await runDetachedReview(work, { runId: "child-16300", taskId: "PR-16300" }, async () => {
       handedOn = reviewAdmissionEnv({}).RMD_REVIEW_ADMITTED_AT_MS;
-      await assertSlotWaitEndsAt(t, dir, 40 * 60_000 - PROOF_TIMEOUT_MS);
+      // The child began 20 minutes after its admission, and its time runs from there.
+      await assertSlotWaitEndsAt(t, dir, REVIEW_PENDING_CEILING_MINUTES * 60_000 - PROOF_TIMEOUT_MS);
       return 0;
     });
     assert.equal(handedOn, String(admittedAtMs), "a fresh tree the child starts is handed the same admission");
@@ -215,6 +216,45 @@ test("a review proof stops waiting for a test slot before its review's ceiling",
     await reviewLanePr.admitted({}, Date.now() + 60 * 60_000, () =>
       assertSlotWaitEndsAt(t, dir, 60 * 60_000 - PROOF_TIMEOUT_MS));
   });
+});
+
+test("W1-T18375 criterion 1: a review child that waited an hour for memory still gives its proofs time to get a slot", async (t) => {
+  if (heldPoolNeedsLinux(t)) return;
+  const dir = heldPool(t), admittedAtMs = Date.now();
+  // Console #4474, 2026-12-23: the child began more than 57 minutes after its admission, and five proofs gave up within 9 ms.
+  t.mock.timers.tick(70 * 60_000);
+  await runDetachedReview({ kind: "review", prNumber: 4474, headSha: "a".repeat(40), admittedAtMs, inputs: {} } as DetachedWorkSpec,
+    { runId: "child-4474", taskId: "PR-4474" }, async () => {
+      t.mock.timers.tick(5 * 60_000);
+      await assertSlotWaitEndsAt(t, dir, 55 * 60_000 - PROOF_TIMEOUT_MS);
+      return 0;
+    });
+});
+
+test("W1-T18375 criterion 2: a fresh-tree review the child starts counts from the child's start too", async (t) => {
+  if (heldPoolNeedsLinux(t)) return;
+  const dir = heldPool(t), admittedAtMs = Date.now();
+  t.mock.timers.tick(70 * 60_000);
+  const startedAtMs = Date.now();
+  let env: NodeJS.ProcessEnv = {};
+  await runDetachedReview({ kind: "review", prNumber: 4474, headSha: "a".repeat(40), admittedAtMs, inputs: {} } as DetachedWorkSpec,
+    { runId: "child-4474", taskId: "PR-4474" }, async () => { env = reviewAdmissionEnv({ RMD_REVIEW_STARTED_AT_MS: "1" }); return 0; });
+  assert.equal(env.RMD_REVIEW_STARTED_AT_MS, String(startedAtMs), "an inherited start is replaced");
+  t.mock.timers.tick(10 * 60_000);
+  await underHandedReviewAdmission(async () => {
+    assert.deepEqual([env.RMD_REVIEW_ADMITTED_AT_MS, env.RMD_REVIEW_STARTED_AT_MS], [undefined, undefined], "no proof child inherits either");
+    await assertSlotWaitEndsAt(t, dir, 50 * 60_000 - PROOF_TIMEOUT_MS);
+  }, env);
+});
+
+test("W1-T18375 criterion 3: invariant:a-review-keeps-its-turn", async () => {
+  const admittedAtMs = Date.now() - 70 * 60_000;
+  let turn: number | undefined;
+  await runDetachedReview({ kind: "review", prNumber: 4474, headSha: "a".repeat(40), admittedAtMs, inputs: {} } as DetachedWorkSpec,
+    { runId: "child-4474", taskId: "PR-4474" }, async () => { turn = reviewLanePr.admittedAtMs(); return 0; });
+  assert.equal(turn, admittedAtMs, "the line for a slot and for CPU still orders it by its admission");
+  // A review with no process of its own is reclaimed by its admission, so its time still runs from there.
+  assert.equal(reviewLanePr.admitted({}, admittedAtMs, () => reviewLanePr.startedAtMs()), undefined);
 });
 
 test("W1-T16914 criterion 1: darwin skips held-pool work with both Linux dependency reasons", () => {

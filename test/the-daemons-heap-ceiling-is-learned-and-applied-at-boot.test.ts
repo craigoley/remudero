@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -37,7 +37,7 @@ function launcherFixture(): Fixture {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t9106-`));
   mkdirSync(join(dir, "pkg", "bin"), { recursive: true });
   mkdirSync(join(dir, "pkg", "scripts"));
-  mkdirSync(join(dir, "pkg", "node_modules", ".bin"), { recursive: true });
+  mkdirSync(join(dir, "pkg", "node_modules"), { recursive: true });
   copyFileSync(join(REPO_ROOT, "bin", "rmd"), join(dir, "pkg", "bin", "rmd"));
   chmodSync(join(dir, "pkg", "bin", "rmd"), 0o755);
   writeFileSync(join(dir, "pkg", "scripts", "build-child-entries.mjs"),
@@ -47,9 +47,16 @@ function launcherFixture(): Fixture {
     `import { getHeapStatistics } from "node:v8";`,
     `writeFileSync(process.env.FIXTURE_OUT, JSON.stringify({ entry: "daemon-main", node_options: process.env.NODE_OPTIONS ?? null, heap_size_limit: getHeapStatistics().heap_size_limit }));`,
   ].join("\n"));
-  const tsx = join(dir, "pkg", "node_modules", ".bin", "tsx");
-  writeFileSync(tsx, `#!/usr/bin/env bash\nprintf '{"entry":"tsx","node_options":"%s"}' "\${NODE_OPTIONS-}" > "$FIXTURE_OUT"\n`);
-  chmodSync(tsx, 0o755);
+  // W1-T15576: every other verb starts src/run-task.ts under `node --import <tsx loader>`, the loader resolved from this
+  // tree's node_modules/tsx — so the fixture links the real tsx and holds a TypeScript stub entry that reports what it saw.
+  writeFileSync(join(dir, "pkg", "package.json"), '{"type":"module"}\n');
+  symlinkSync(join(REPO_ROOT, "node_modules", "tsx"), join(dir, "pkg", "node_modules", "tsx"));
+  mkdirSync(join(dir, "pkg", "src"));
+  writeFileSync(join(dir, "pkg", "src", "run-task.ts"), [
+    `import { writeFileSync } from "node:fs";`,
+    `const report: { entry: string; node_options: string | null } = { entry: "tsx", node_options: process.env.NODE_OPTIONS ?? null };`,
+    `writeFileSync(process.env.FIXTURE_OUT as string, JSON.stringify(report));`,
+  ].join("\n"));
   const home = join(dir, "home");
   mkdirSync(join(home, ".config", "remudero"), { recursive: true });
   const root = join(dir, "root");

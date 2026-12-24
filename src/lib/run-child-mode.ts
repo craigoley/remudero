@@ -11,6 +11,7 @@
 // still holds promotion for its window. There is no count and no cooldown: the window moves one boot at a time.
 
 import { resolve } from "node:path";
+import { bootLedgerDigests } from "./boot-ledger-digests.js";
 import { systemClock, type Clock } from "./clock.js";
 import { readLedgerUnionRecordsSync, type LedgerRotationHook } from "./ledger-union.js";
 import type { RunChildMode } from "./policy.js";
@@ -237,14 +238,17 @@ export function readRunChildPolicy(read: () => RunChildMode): { mode: RunChildMo
   }
 }
 
+/** W1-T17905: the archives of {@link readRunChildModeUnion}, from the digests earlier starts kept. */
+export const runChildModeDigests = (stateDir: string): LedgerRotationHook =>
+  bootLedgerDigests(stateDir, "boot.run-child-mode", [...RUN_CHILD_MODE_EVIDENCE_STEPS], RUN_CHILD_MODE_EVIDENCE_PATTERN);
+
 /** W1-T9816: every evidence row of the ledger union under `stateDir`, plus what could not be read. */
 export function readRunChildModeUnion(
   stateDir: string, read: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync,
   /** W1-T14635: a standby's rotation cache, so a boot after the warm read parses only the live file. */
-  rotationRecords?: LedgerRotationHook,
+  rotationRecords: LedgerRotationHook = runChildModeDigests(stateDir),
 ): { rows: Array<Record<string, unknown>>; unread: string[] } {
-  const union = read(stateDir, { step: [...RUN_CHILD_MODE_EVIDENCE_STEPS], pattern: RUN_CHILD_MODE_EVIDENCE_PATTERN, refuseIncomplete: true,
-    ...(rotationRecords ? { rotationRecords } : {}) });
+  const union = read(stateDir, { step: [...RUN_CHILD_MODE_EVIDENCE_STEPS], pattern: RUN_CHILD_MODE_EVIDENCE_PATTERN, refuseIncomplete: true, rotationRecords });
   return { rows: union.rows, unread: union.ok ? [] : [...union.unread] };
 }
 

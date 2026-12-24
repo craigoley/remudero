@@ -5,6 +5,8 @@
 # R123's goal section names no goal. No remedy or priority change is proposed while it holds.
 # R126: the goal section names G-ci-redesign, G-model-evidence and G-pr-flow, each with a `null` after-value and
 # incomplete cost, printed beside a 'propose a lower priority or another remedy' prompt rather than PENDING.
+# R134: G-ci-redesign, G-model-evidence and G-pr-flow print a before-value against an after of null over 7 days, cost
+# incomplete, beside the 'propose a lower priority or another remedy' prompt; no PENDING state is printed.
 id: P90
 title: 'The goal-outcome rung judges a remedy on a trailing window read hours after it merged'
 status: open

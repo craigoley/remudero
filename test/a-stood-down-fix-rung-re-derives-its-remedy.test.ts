@@ -182,15 +182,18 @@ for (const mode of ["conflict", "ci"] as const) {
     f.deps.updateBranch = async () => { refreshed++; return "updated" as const; };
     // W1-T12544: a conflicted head gets its conflict round under the hold instead of the escalation.
     const conflictRounds = mode === "conflict" ? 1 : 0;
+    // W1-T13953: GitHub cannot merge main into a conflicted head, so only the clean head adopts main here.
+    const adoptions = mode === "conflict" ? 0 : 1;
     await runSweep([f.pr], f.deps);
     assert.equal(f.effects.escalations.length, 1 - conflictRounds); assert.equal(refreshed, 0);
     revision = "contract-B";
     await runSweep([f.pr], f.deps);
-    assert.equal(refreshed, 1, "a protected-main operator amendment must reach the existing ordinary base-adoption path");
+    assert.equal(refreshed, adoptions, "a protected-main operator amendment must reach the existing ordinary base-adoption path");
     assert.equal(f.effects.admissions, conflictRounds, "base adoption cannot consume a new code-fix admission");
     assert.equal(f.effects.fixes, conflictRounds); assert.equal(f.effects.escalations.length, 1 - conflictRounds);
     await runSweep([f.pr], f.deps);
-    assert.equal(refreshed, 1, "an unchanged head and amendment is taken only once");
+    assert.equal(refreshed, adoptions, "an unchanged head and amendment is taken only once");
+    assert.equal(f.effects.fixes, conflictRounds, "the conflict round already dispatched at this head is not repeated");
   });
 }
 

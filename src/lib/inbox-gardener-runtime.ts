@@ -2,6 +2,7 @@
 import { join } from "node:path";
 import { loadedHarnessRevision, benchmarkNonDispatchSpawn, withReceiptIdentity } from "./benchmark-run.js";
 import { defaultInboxGardenerPorts } from "./inbox-gardener.js";
+import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { inboxSemanticDigest } from "./inbox-retirement.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { loadMounts, mountsPath, type Mount } from "./mounts.js";
@@ -15,7 +16,7 @@ export interface InboxGardenerRuntimeContext {
   log(step: string, extra?: Record<string, unknown>): void;
 }
 
-export async function inboxGardenerRunTaskPorts(ctx: InboxGardenerRuntimeContext, seams: { spawn?: typeof spawnWorker; mount?: () => Mount; githubJson?: typeof ghJsonAsync; readCodeSha?: () => Promise<string> } = {}) {
+export async function inboxGardenerRunTaskPorts(ctx: InboxGardenerRuntimeContext, seams: { spawn?: typeof spawnWorker; mount?: () => Mount; githubJson?: typeof ghJsonAsync; readCodeSha?: () => Promise<string>; opsSnapshot?: () => ReturnType<typeof readEscalationOpsSnapshot> } = {}) {
   const scope = { instance: process.env.RMD_INSTANCE_NAME ?? "core", repository: `${ctx.owner}/${ctx.repo}`, root: ctx.config.root };
   let codeSha = ctx.codeSha ?? "unknown";
   if (ctx.codeSha === undefined) {
@@ -27,6 +28,7 @@ export async function inboxGardenerRunTaskPorts(ctx: InboxGardenerRuntimeContext
   }
   return { scope, ports: defaultInboxGardenerPorts({ stateDir: join(ctx.config.root, "state"), scope, planPath: resolveRepoLayout(ctx.repoRoot).planMonolith,
     creditOverridePath: join(resolveRepoLayout(ctx.repoRoot).planDir, "credit-overrides.yaml"), codeSha, githubJson: seams.githubJson,
+    opsSnapshot: seams.opsSnapshot ?? (() => readEscalationOpsSnapshot(join(ctx.config.root, "state"))),
     judge: async (prompt, candidate) => {
       const mount = seams.mount?.() ?? resolveVerifyHumanJudgeMount(loadMounts(mountsPath(ctx.repoRoot)));
       const spawn = seams.spawn ?? benchmarkNonDispatchSpawn("inbox-gardener");

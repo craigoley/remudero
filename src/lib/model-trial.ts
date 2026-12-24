@@ -41,6 +41,8 @@ import { experimentTaskIdentity, routingDayValid } from "./routing-experiments.j
 /** The registrations' file, beside the mounts table. */
 export const MODEL_TRIALS_FILE = "model-trials.json";
 export const MODEL_TRIAL_RESULT_STEP = "model_trial.result" as const;
+/** One task both models of a trial built in sealed copies (model-trial-builds.ts). */
+export const MODEL_TRIAL_BUILD_STEP = "model_trial.build_pair" as const;
 /** The share of tasks the baseline keeps once the candidate is the default: enough to see harm, and to roll back on it. */
 export const HOLDOUT_BASELINE_SHARE = 0.25;
 /** The most of an arm's work another model may have answered, and the least whose served model must be known, for the trial to
@@ -70,6 +72,11 @@ export interface ModelTrial {
   closed?: boolean;
   /** The capability's models review pull requests, so the candidate must also be no worse a reviewer. */
   reviews?: boolean;
+  /** The trial of the same capability that this one waits for. Until that one ends, a spawn meets it first, so this trial has
+   *  sealed builds only. */
+  after?: string;
+  /** Both models also build newly dispatched tasks in sealed copies. */
+  pairedBuilds?: boolean;
   /** UTC days, inclusive. No spawn is assigned outside them. */
   startedOn: string;
   decision: {
@@ -91,10 +98,15 @@ export interface ModelTrialArmResult {
   arm: ModelTrialArm;
   modelId: string;
   assigned: number;
+  /** Tasks drawn for this arm whose every build and fix went to another provider: in neither arm. The arms share one provider draw, so a clear
+   *  imbalance here means that the draw was not fair. */
+  elsewhere: number;
   settled: number;
   successes: number;
   pending: number;
   refusals: number;
+  /** Calls whose outcome is in: the total that `servedOther` and `servedUnknown` are shares of. */
+  calls: number;
   /** Attempts whose served model was read and was not the assigned one. */
   servedOther: number;
   /** Calls with no served-model receipt, a settled task's call that left no attempt row included: never read as served by the assigned model. */
@@ -109,6 +121,21 @@ export interface ModelTrialArmResult {
 export interface TrialDifference { estimate: number; lower: number; upper: number }
 
 export type ModelTrialReviewResult = Record<ReviewMetric, TrialReviewCounts & { difference: TrialDifference | null }>;
+
+/** Tasks both models built, graded by the tasks' own proofs. */
+export interface ModelTrialBuildResult {
+  bothRight: number;
+  onlyBaseline: number;
+  onlyCandidate: number;
+  neither: number;
+  /** Pairs with a copy that could not be graded; they decide nothing. */
+  ungraded: number;
+  difference: TrialDifference | null;
+  /** Total cost of each model's copies over the graded pairs that name both costs, and how many those are. */
+  costUsd: Record<ModelTrialArm, number>;
+  costPairs: number;
+  medianMinutes: Record<ModelTrialArm, number | null>;
+}
 
 export interface ModelTrialResult {
   trial_id: string;
@@ -127,6 +154,8 @@ export interface ModelTrialResult {
   difference: TrialDifference | null;
   /** Both models' reviews of the same heads; null for a trial that compares none. */
   reviews: ModelTrialReviewResult | null;
+  /** The sealed paired builds; null for a trial that runs none. */
+  builds: ModelTrialBuildResult | null;
   /** Candidate mean cost per settled task over the baseline's; null when either arm has none. */
   cost_ratio: number | null;
   arms: Record<ModelTrialArm, ModelTrialArmResult>;
@@ -152,7 +181,7 @@ const between = (value: unknown, low: number, high: number): value is number => 
 export function parseModelTrials(source: string): ModelTrial[] {
   const trials = record(JSON.parse(source)).trials;
   if (!Array.isArray(trials)) throw new Error(`${MODEL_TRIALS_FILE}: "trials" is not a list`);
-  const seen = new Set<string>();
+  const seen = new Map<string, string>();
   return trials.map((entry) => {
     const trial = record(entry) as unknown as ModelTrial;
     const { baseline, candidate } = record(trial.arms) as Partial<ModelTrial["arms"]>;
@@ -164,6 +193,9 @@ export function parseModelTrials(source: string): ModelTrial[] {
       : baseline!.modelId === candidate!.modelId && baseline!.effort === candidate!.effort ? "arms (identical)"
       : trial.closed !== undefined && typeof trial.closed !== "boolean" ? "closed"
       : trial.reviews !== undefined && typeof trial.reviews !== "boolean" ? "reviews"
+      : trial.pairedBuilds !== undefined && typeof trial.pairedBuilds !== "boolean" ? "pairedBuilds"
+      : trial.after !== undefined && (seen.get(trial.after) !== trial.capability || trial.pairedBuilds !== true)
+        ? "after (it names a trial of the same capability listed before it, and needs pairedBuilds)"
       : trial.reviews === true && ARMS.some((arm) => trial.arms[arm].effort !== undefined) ? "reviews (a review runs at its mount's effort, so the arms may name none)"
       : !routingDayValid(trial.startedOn) ? "startedOn"
       : !between(d.nonInferiorityMargin, 0, 1) ? "decision.nonInferiorityMargin"
@@ -173,7 +205,7 @@ export function parseModelTrials(source: string): ModelTrial[] {
       : !routingDayValid(d.stopOn ?? "") || d.stopOn! < trial.startedOn ? "decision.stopOn"
       : undefined;
     if (bad) throw new Error(`${MODEL_TRIALS_FILE}: trial ${String(trial.id)} has an invalid ${bad}`);
-    seen.add(trial.id);
+    seen.set(trial.id, trial.capability);
     return trial;
   });
 }
@@ -240,13 +272,20 @@ export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort
   if (!task || !capability || (spawn.workerClass !== "implement" && spawn.workerClass !== "fix")) return undefined;
   const today = spawn.today ?? systemClock.iso().slice(0, 10);
   try {
-    for (const trial of (spawn.trials ?? readModelTrials)()) {
+    const trials = (spawn.trials ?? readModelTrials)();
+    // A decided trial gives way to one that waited for it, while that one compares its models and after its candidate wins.
+    const followed = (id: string): boolean => trials.some((next) => {
+      const latest = next.after === id ? readModelTrialResult(spawn.stateDir, next.id) : undefined;
+      return next.after === id && (modelTrialActive(next, latest, today) || latest?.winner === "candidate") && next.closed !== true;
+    });
+    for (const trial of trials) {
       if (trial.closed === true || trial.capability !== capability || today < trial.startedOn) continue;
       // A checkout whose own table does not name both models would route the arms differently, so its tasks stay out.
       if (ARMS.some((arm) => spawn.capabilities!.claude[trial.arms[arm].modelId] !== capability)) continue;
       const latest = readModelTrialResult(spawn.stateDir, trial.id);
       const stage = latest?.stage ?? "safety";
       if (latest === undefined || latest.status === "running" ? today > trial.decision.stopOn : latest.winner === null) continue;
+      if (latest?.winner && followed(trial.id)) continue;
       const drawn = latest === undefined || latest.winner === null;
       const entered: EnteredTask = latest?.winner ? { arm: latest.winner, stage, probability: 1 } : enteredArm(spawn.stateDir, trial.id, task, stage);
       const { modelId, effort } = trial.arms[entered.arm];
@@ -297,13 +336,24 @@ function difference(table: StageTable, d: ModelTrial["decision"]): ModelTrialRes
 }
 
 /** The paired difference on heads both models reviewed, with the sequence's bounds; null before `minPerArm` heads. */
-function pairedDifference(counts: TrialReviewCounts, d: ModelTrial["decision"]): TrialDifference | null {
+function pairedDifference(counts: Pick<TrialReviewCounts, "bothRight" | "onlyBaseline" | "onlyCandidate" | "neither">, d: ModelTrial["decision"]): TrialDifference | null {
   const n = counts.bothRight + counts.neither + counts.onlyBaseline + counts.onlyCandidate;
   if (n < d.minPerArm) return null;
   const estimate = (counts.onlyCandidate - counts.onlyBaseline) / n;
   const spread = (counts.onlyCandidate + counts.onlyBaseline + 1) / (n + 2) - estimate ** 2;
   const radius = confidenceSequenceRadius(Math.max(spread, 1 / (n + 2)) / n, n, 1 - d.confidence, SEQUENCE_TUNED_AT);
   return { estimate, lower: Math.max(-1, estimate - radius), upper: Math.min(1, estimate + radius) };
+}
+
+/** The arm of a build or fix call that this trial drew and another provider then served, or undefined for any other call. A row
+ *  written before `model_trial_elsewhere` existed names the arm only by the exact model it asked for, which a retro asks for too, so
+ *  it must also be the arm that the task draws. */
+function elsewhereArm(task: string, assignment: Row, trial: ModelTrial): ModelTrialArm | undefined {
+  const away = record(record(assignment.routing).model_trial_elsewhere);
+  if (away.id !== undefined) return away.id === trial.id && away.drawn === true ? ARMS.find((arm) => arm === away.arm) : undefined;
+  const provider = text(record(assignment.selected).provider);
+  return provider === undefined || provider === "claude" || task.startsWith("RETRO-") ? undefined
+    : ARMS.find((arm) => arm === modelTrialArm(trial.id, task) && trial.arms[arm].modelId === text(record(assignment.requested).model));
 }
 
 interface TrialTask {
@@ -321,9 +371,36 @@ const median = (values: number[]): number | null => {
   return sorted.length === 0 ? null : sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 };
 
+/** The paired counts of a trial's sealed builds. A task is counted once, from its first pair. Only a pair whose copies were
+ *  sent the live build's own prompt counts: rows from before that (2026-12-23) had only the title, and a skip has no copies. */
+function scoreTrialBuilds(rows: readonly Row[], trial: ModelTrial): ModelTrialBuildResult {
+  const pairs = new Map<string, Record<ModelTrialArm, Row>>();
+  for (const row of rows) {
+    if (row.step !== MODEL_TRIAL_BUILD_STEP || row.prompt !== "live" || row.trial_id !== trial.id || pairs.has(String(row.task_id))) continue;
+    const arms = record(row.arms);
+    pairs.set(String(row.task_id), { baseline: record(arms.baseline), candidate: record(arms.candidate) });
+  }
+  const graded = [...pairs.values()].filter((pair) => ARMS.every((arm) => pair[arm].outcome === "pass" || pair[arm].outcome === "fail"));
+  const count = (baseline: string, candidate: string): number =>
+    graded.filter((pair) => pair.baseline.outcome === baseline && pair.candidate.outcome === candidate).length;
+  const counts = { bothRight: count("pass", "pass"), onlyBaseline: count("pass", "fail"), onlyCandidate: count("fail", "pass"), neither: count("fail", "fail") };
+  const priced = graded.filter((pair) => ARMS.every((arm) => (finite(pair[arm].cost_usd) ?? 0) > 0));
+  const perArm = <T>(of: (arm: ModelTrialArm) => T): Record<ModelTrialArm, T> => ({ baseline: of("baseline"), candidate: of("candidate") });
+  return { ...counts, ungraded: pairs.size - graded.length, difference: pairedDifference(counts, trial.decision),
+    costUsd: perArm((arm) => priced.reduce((sum, pair) => sum + finite(pair[arm].cost_usd)!, 0)), costPairs: priced.length,
+    medianMinutes: perArm((arm) => median(graded.flatMap((pair) => finite(pair[arm].minutes) ?? []))) };
+}
+
+/** Whether an arm's own model answered its calls, and whether enough of them recorded which model did. A trial promotes only when
+ *  both hold for both arms; model-trial-health.ts names a running trial that breaks either. */
+export function armDelivery(arm: Pick<ModelTrialArmResult, "calls" | "servedOther" | "servedUnknown">): { ownModel: boolean; recorded: boolean } {
+  const known = arm.calls - arm.servedUnknown;
+  return { ownModel: arm.servedOther <= known * MAX_SERVED_OTHER_SHARE, recorded: known > 0 && known >= arm.calls * MIN_SERVED_KNOWN_SHARE };
+}
+
 /** The ledger steps {@link evaluateModelTrial} reads. */
 export const MODEL_TRIAL_STEPS: readonly string[] = ["worker.assignment", "worker.attempt", "fix.dispatch", "fix.retrigger",
-  "pr.opened", "verdict", "verdict.merged", "pr.terminal"];
+  "pr.opened", "verdict", "verdict.merged", "pr.terminal", MODEL_TRIAL_BUILD_STEP];
 
 /** One trial's result as of `nowMs`, over a whole ledger union, from the stage it had reached. Pure: the same inputs give
  *  the same result. */
@@ -335,6 +412,7 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
   const tasks = new Map<string, TrialTask>();
   const attempts = new Map<string, Row>();
   const pullTask = new Map<string, string>();
+  const elsewhere = new Map<string, ModelTrialArm>();
   for (const row of ordered) {
     const task = experimentTaskIdentity(text(row.task_id));
     const url = text(row.pr_url);
@@ -347,6 +425,8 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
     if (row.step !== "worker.assignment" || !task) continue;
     const assignment = record(row.worker_assignment);
     const drawn = record(record(assignment.routing).model_trial);
+    const away = elsewhereArm(task, assignment, trial);
+    if (away) elsewhere.set(task, away);
     const arm = ARMS.find((name) => name === drawn.arm);
     if (drawn.id !== trial.id || drawn.drawn !== true || !arm || (!tasks.has(task) && stamp(row) >= lastEntry)) continue;
     const stage = drawn.stage === "holdout" ? "holdout" : "safety";
@@ -356,6 +436,10 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
     tasks.set(task, entry);
   }
   for (const row of ordered) {
+    const ownId = experimentTaskIdentity(text(row.task_id)) ?? "";
+    const own = tasks.get(ownId);
+    if (own && row.step === "worker.assignment" && stamp(row) > own.at && (own.mergedAt === undefined || stamp(row) < own.mergedAt)
+      && elsewhereArm(ownId, record(row.worker_assignment), trial)) own.refixed = true;
     const entry = tasks.get(pullTask.get(text(row.pr_url) ?? "") ?? text(row.task_id) ?? "");
     if (!entry) continue;
     if ((row.step === "fix.dispatch" || row.step === "fix.retrigger") && row.kind !== "proof_amendment" && stamp(row) > entry.at
@@ -381,8 +465,10 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
     });
     return [arm, {
       arm, modelId: trial.arms[arm].modelId, assigned: own.length, settled: settled.length,
+      elsewhere: [...elsewhere].filter(([task, drawnArm]) => drawnArm === arm && !tasks.has(task)).length,
       successes: settled.filter(succeeded).length,
       pending: own.length - settled.length,
+      calls: served.length,
       refusals: receipts.filter((row) => Object.hasOwn(row, "safeguard_refusal_category")).length,
       servedOther: served.filter((model) => model !== undefined && model !== trial.arms[arm].modelId).length,
       servedUnknown: served.filter((model) => model === undefined).length,
@@ -401,24 +487,28 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
   const scored = trial.reviews === true ? scoreTrialReviews(ordered, trial.id, d.horizonHours, nowMs) : null;
   const reviews = scored === null ? null : Object.fromEntries(REVIEW_METRICS.map((metric) =>
     [metric, { ...scored[metric], difference: pairedDifference(scored[metric], d) }])) as ModelTrialReviewResult;
+  const builds = trial.pairedBuilds === true ? scoreTrialBuilds(ordered, trial) : null;
   const compared = [diff, ...(reviews === null ? [] : REVIEW_METRICS.map((metric) => reviews[metric].difference))];
   const noWorse = compared.includes(null) ? null : compared.every((entry) => entry!.lower > -d.nonInferiorityMargin);
-  const harm = compared.some((entry) => entry !== null && entry.upper < 0);
+  const harm = [...compared, builds?.difference ?? null].some((entry) => entry !== null && entry.upper < 0);
   const ended = nowMs >= lastEntry + horizon;
-  const served = ARMS.map((arm) => {
-    const { servedOther, servedUnknown } = arms[arm];
-    const calls = [...tasks.values()].filter((task) => task.arm === arm).reduce((sum, task) => sum + answered(task).length, 0);
-    const known = calls - servedUnknown;
-    return { ownModel: servedOther <= known * MAX_SERVED_OTHER_SHARE, recorded: known > 0 && known >= calls * MIN_SERVED_KNOWN_SHARE };
-  });
+  const served = ARMS.map((arm) => ({ calls: arms[arm].calls, ...armDelivery(arms[arm]) }));
   const ownModels = served.every((arm) => arm.ownModel);
   const delivered = ownModels && served.every((arm) => arm.recorded);
   const affordable = costRatio !== null && costRatio <= promotionCeiling("canaryMaxCostRatio");
   const promote = noWorse === true && !harm && affordable && delivered;
-  const close = compared.every((entry) => entry !== null && entry.estimate >= -d.nonInferiorityMargin / 2) && affordable && delivered;
+  const near = (entry: TrialDifference | null): boolean => entry !== null && entry.estimate >= -d.nonInferiorityMargin / 2;
+  const close = compared.every(near) && affordable && delivered;
+  // The sealed builds stand in for the live tasks in the safety check only, on their own bound and cost, and never against live calls
+  // that another model answered or that left no served model.
+  // While a trial waits for another, its candidate leads nothing, whatever the sealed builds show.
+  const waiting = trial.after !== undefined && ARMS.every((arm) => arms[arm].assigned === 0);
+  const provenApart = !waiting && builds !== null && builds.difference !== null && builds.difference.lower > -d.nonInferiorityMargin && builds.costPairs > 0
+    && builds.costUsd.candidate / builds.costUsd.baseline <= promotionCeiling("canaryMaxCostRatio")
+    && (diff === null || near(diff)) && compared.slice(1).every(near) && served.every((arm) => arm.calls === 0 || (arm.ownModel && arm.recorded));
   // A noisy rate does not end the holdout; a candidate whose own model no longer does its work, or whose reviews are not compared, does,
   // and tasks split evenly again.
-  const safe = close || (reached === "holdout" && delivered && !compared.includes(null));
+  const safe = close || provenApart || (reached === "holdout" && delivered && !compared.includes(null));
   const lead = promote || (ended ? close : safe);
   return {
     trial_id: trial.id, day: fixedClock(nowMs).iso().slice(0, 10),
@@ -426,13 +516,15 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
     stage: safe ? "holdout" : "safety", default_arm: !harm && lead ? "candidate" : "baseline",
     winner: harm ? "baseline" : promote ? "candidate" : null, no_worse: noWorse,
     baseline_model: trial.arms.baseline.modelId, candidate_model: trial.arms.candidate.modelId, capability: trial.capability,
-    decision: { ...d }, difference: diff, reviews, cost_ratio: costRatio, arms,
+    decision: { ...d }, difference: diff, reviews, builds, cost_ratio: costRatio, arms,
   };
 }
 
 /** One result row per trial and UTC day. The latest result is kept beside the ledger, where the next spawn reads its stage
  *  and winner. A decided one is written again unchanged on later days: a sequence that has stopped is not read again. */
-export async function recordModelTrialResults(opts: { stateDir: string; nowMs?: number; trials?: readonly ModelTrial[] }): Promise<ModelTrialResult[]> {
+export async function recordModelTrialResults(opts: { stateDir: string; nowMs?: number; trials?: readonly ModelTrial[];
+  /** Called once for each result written, with the trial's earlier ones (model-trial-health.ts). */
+  onResult?: (trial: ModelTrial, result: ModelTrialResult, earlier: readonly ModelTrialResult[]) => void }): Promise<ModelTrialResult[]> {
   const nowMs = opts.nowMs ?? systemClock.now();
   const day = fixedClock(nowMs).iso().slice(0, 10);
   const trials = (opts.trials ?? readModelTrials()).filter((trial) => trial.startedOn <= day);
@@ -444,11 +536,13 @@ export async function recordModelTrialResults(opts: { stateDir: string; nowMs?: 
     onUnreadArchive: (path) => unread.push(path), onUnreadLive: (path) => unread.push(path), onUnreadDirectory: (path) => unread.push(path) });
   if (unread.length > 0) throw new Error(`model trial ledger unreadable: ${unread.join(", ")}`);
   return trials.flatMap((trial) => {
-    if (rows.some((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id && row.day === day)) return [];
+    const earlier = rows.filter((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id) as Array<Row & ModelTrialResult>;
+    if (earlier.some((row) => row.day === day)) return [];
     const latest = readModelTrialResult(opts.stateDir, trial.id);
     const result = latest && latest.status !== "running" ? { ...latest, day } : evaluateModelTrial(rows, trial, nowMs, latest?.stage);
     writeAtomic(modelTrialResultPath(opts.stateDir, trial.id), `${JSON.stringify(result, null, 2)}\n`);
     appendLedger(join(opts.stateDir, LEDGER_FILENAME), { run_id: `MODEL-TRIAL-${trial.id}-${day}`, task_id: trial.id, step: MODEL_TRIAL_RESULT_STEP, ...result });
+    opts.onResult?.(trial, result, earlier);
     return [result];
   });
 }
@@ -468,8 +562,8 @@ export interface ModelTrialPublication {
   rule: { registeredAt: string; primaryMetric: string; minPerArm: number; confidence: number; nonInferiorityMargin: number; intervalMethod: string };
   comparisons: Array<{
     role: "worker" | "reviewer-detection" | "reviewer-false-fail";
-    kind: "concurrent-ab" | "judge-replay";
-    arms: Record<ModelTrialArm, Omit<ModelTrialArmResult, "arm" | "servedUnknown"> & { effort: string | null; costBasis: "notional" }>;
+    kind: "concurrent-ab" | "judge-replay" | "paired-build";
+    arms: Record<ModelTrialArm, Omit<ModelTrialArmResult, "arm" | "calls" | "servedUnknown" | "elsewhere"> & { effort: string | null; costBasis: "notional" }>;
     /** Heads both models reviewed: which of them were right. */
     paired: Pick<TrialReviewCounts, "bothRight" | "onlyBaseline" | "onlyCandidate" | "neither"> | null;
     decision: { difference: number; lower: number; upper: number; noWorse: boolean } | null;
@@ -494,6 +588,22 @@ function reviewComparison(metric: ReviewMetric, result: ModelTrialResult, margin
     decision: publishedDecision(difference, margin) };
 }
 
+/** The sealed builds as published. */
+function buildComparison(result: ModelTrialResult, builds: ModelTrialBuildResult, trial: ModelTrial): PublishedComparison {
+  const { bothRight, onlyBaseline, onlyCandidate, neither, ungraded } = builds;
+  const graded = bothRight + onlyBaseline + onlyCandidate + neither;
+  const armOf = (arm: ModelTrialArm): PublishedComparison["arms"][ModelTrialArm] => ({
+    modelId: result.arms[arm].modelId, effort: trial.arms[arm].effort ?? null, assigned: graded + ungraded, settled: graded,
+    successes: bothRight + (arm === "baseline" ? onlyBaseline : onlyCandidate), pending: 0, refusals: 0, servedOther: 0,
+    costUsd: builds.costPairs === 0 ? null : builds.costUsd[arm], costTasks: builds.costPairs, costBasis: "notional", medianMinutes: builds.medianMinutes[arm] });
+  return { role: "worker", kind: "paired-build", arms: { baseline: armOf("baseline"), candidate: armOf("candidate") },
+    paired: { bothRight, onlyBaseline, onlyCandidate, neither }, decision: publishedDecision(builds.difference, trial.decision.nonInferiorityMargin) };
+}
+
+/** The tasks both models of a trial have built in sealed copies, graded or not. */
+export const trialPairs = ({ builds }: Pick<ModelTrialResult, "builds">): number =>
+  builds ? builds.bothRight + builds.onlyBaseline + builds.onlyCandidate + builds.neither + builds.ungraded : 0;
+
 /** One trial as published: its latest result row, or zeros from its registration until the first one. */
 export function modelTrialPublication(rows: readonly Row[], trial: ModelTrial, asOfMs: number): ModelTrialPublication {
   const own = rows.filter((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id && Date.parse(text(row.ts) ?? "") <= asOfMs)
@@ -502,7 +612,7 @@ export function modelTrialPublication(rows: readonly Row[], trial: ModelTrial, a
   const result = decided ?? own.at(-1) ?? evaluateModelTrial([], trial, asOfMs);
   const { nonInferiorityMargin, confidence, minPerArm, horizonHours } = trial.decision;
   const status = { running: "collecting", concluded: "promoted", "stopped-harm": "stopped-harm", underpowered: "stopped-inconclusive" } as const;
-  const started = ARMS.some((arm) => result.arms[arm].assigned > 0);
+  const started = ARMS.some((arm) => result.arms[arm].assigned > 0) || trialPairs(result) > 0;
   return {
     trialId: trial.id, baselineModel: result.baseline_model, candidateModel: result.candidate_model, asOf: fixedClock(asOfMs).iso(),
     startedAt: started ? `${trial.startedOn}T00:00:00.000Z` : null, decidedAt: decided ? String(decided.ts) : null, status: status[result.status],
@@ -515,10 +625,11 @@ export function modelTrialPublication(rows: readonly Row[], trial: ModelTrial, a
     comparisons: [{
       role: "worker", kind: "concurrent-ab", paired: null,
       arms: Object.fromEntries(ARMS.map((arm) => {
-        const { arm: _arm, servedUnknown: _unknown, ...counts } = result.arms[arm];
+        const { arm: _arm, calls: _calls, servedUnknown: _unknown, elsewhere: _elsewhere, ...counts } = result.arms[arm];
         return [arm, { ...counts, effort: trial.arms[arm].effort ?? null, costBasis: "notional" }];
       })) as ModelTrialPublication["comparisons"][number]["arms"],
       decision: publishedDecision(result.difference, nonInferiorityMargin),
-    }, ...(result.reviews ? REVIEW_METRICS.map((metric) => reviewComparison(metric, result, nonInferiorityMargin)) : [])],
+    }, ...(result.reviews ? REVIEW_METRICS.map((metric) => reviewComparison(metric, result, nonInferiorityMargin)) : []),
+    ...(result.builds ? [buildComparison(result, result.builds, trial)] : [])],
   };
 }

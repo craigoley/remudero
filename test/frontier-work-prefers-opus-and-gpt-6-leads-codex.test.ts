@@ -17,6 +17,7 @@ import {
   type WorkerSelectionAssignment,
 } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
+import { fixedClaudeLadder } from "#test/helpers/claude-ladder.js";
 
 // 2026-09-22 model change: Opus 5 -> Opus 5.5, GPT-5.6 Luna -> GPT-6 Luna, Terra phased out, and
 // Sol 6 "only if absolutely necessary". Measured before this change: 84 of 127 Opus-requested runs
@@ -81,7 +82,7 @@ test("the Architect and retro ride the model the opus alias leads with", () => {
   const table = mounts();
   const lead = resolveClaudeModelAlias("opus", table.capabilities);
   assert.equal(table.capabilities?.claude[lead], "frontier");
-  assert.ok(claudeCandidatesFrom("opus", table.capabilities!).length > 1, "older frontier models trail as same-capability fallbacks");
+  assert.ok(claudeCandidatesFrom("opus", fixedClaudeLadder()).length > 1, "older frontier models trail as same-capability fallbacks");
   assert.equal(table.architect.model, lead);
   assert.equal(table.synthesis.retro.model, lead);
 });
@@ -277,14 +278,15 @@ async function spawnFrontier(root: string, claudeUsed: number, model = "opus") {
   return { result, assignments, claudeModel, codexSpawned };
 }
 
-test("an opus lane with Claude headroom runs on claude-opus-5-5 and its assignment names the preference", async () => {
+test("an opus lane with Claude headroom runs on the frontier lead and its assignment names the preference", async () => {
   const root = workerFixtureRoot("rmd-frontier-claude-");
   try {
-    for (const model of ["opus", "claude-opus-5-5"]) {
+    const lead = resolveClaudeModelAlias("opus", loadMounts(mountsPath(REPO_ROOT)).capabilities);
+    for (const model of ["opus", lead]) {
       const run = await spawnFrontier(root, 80, model);
       assert.equal(run.codexSpawned, 0, "Codex has 95% headroom and still must not take frontier work");
       assert.equal(run.result.provider, "claude");
-      assert.equal(run.claudeModel, "claude-opus-5-5");
+      assert.equal(run.claudeModel, lead);
       const assignment = run.assignments.at(-1);
       assert.equal(assignment?.selected.provider, "claude");
       assert.deepEqual(assignment?.routing.capabilityPreference, { capability: "frontier", provider: "claude" });

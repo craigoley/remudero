@@ -18,7 +18,8 @@ const SOURCE_MARK = "the public source the worker reads";
 const OPS = "fixture/remudero-ops";
 
 type Worker = "new" | "both" | "bypass";
-interface Observed { cwdOrigin?: string; viewSource?: string; viewReadOnly?: boolean; prompt?: string }
+interface Floor { named: number[]; beside: number[]; otherRun: number[]; writeBeside: number }
+interface Observed { cwdOrigin?: string; viewSource?: string; viewReadOnly?: boolean; copyReadOnly?: boolean; gitStatus?: string; floor?: Floor; prompt?: string }
 
 function publicTask(extra = ""): string {
   return ["- id: W1-T3", "  title: a public task", "  repo: remudero", "  depends_on: []", "  type: implement",
@@ -101,7 +102,7 @@ function fixture(t: TestContext, kinds: string[] | undefined, privateFeedback = 
   const child = String.raw`
     import {readFileSync,writeFileSync,mkdirSync,statSync} from "node:fs";
     import {join} from "node:path";
-    import {execFileSync} from "node:child_process";
+    import {execFileSync,spawnSync} from "node:child_process";
     import {planCommand,triageCommand} from "#test/helpers/run-task-test.js";
     import {withLiveWritesAllowed} from "#src/lib/live-write-guard.js";
     const {root,REPO_ROOT,ID,NEW_TASK,PUBLIC_TASK,SOURCE,diffFile,observedPath,outcomePath,command,worker}=JSON.parse(process.env.ARCHITECT_CASE);
@@ -121,8 +122,19 @@ function fixture(t: TestContext, kinds: string[] | undefined, privateFeedback = 
       if(view){
         observed.viewSource=readFileSync(join(view[1],SOURCE),"utf8");
         // The mode bits, not a refused write: a write is refused for every uid but 0.
-        observed.viewReadOnly=[SOURCE,"src","plan"].every((p)=>(statSync(join(view[1],p)).mode&0o222)===0);
-        if(worker==="bypass")execFileSync("git",["-C",view[1],"commit","--allow-empty","--quiet","-m","the worker wrote here"]);
+        const beside=args.cwd+"-source";
+        observed.viewReadOnly=[SOURCE,"src","plan"].every((p)=>(statSync(join(beside,p)).mode&0o222)===0);
+        observed.copyReadOnly=[SOURCE,PUBLIC_TASK].every((p)=>(statSync(join(view[1],p)).mode&0o222)===0);
+        observed.gitStatus=execFileSync("git",["status","--porcelain","--untracked-files=all"],{cwd:args.cwd,encoding:"utf8"});
+        // The real deny floor, as the worker's own settings call it: the exit code is its answer.
+        const floor=(name,input)=>spawnSync("bash",[join(REPO_ROOT,"hooks","deny-floor.sh"),"--confine-file-tools"],{encoding:"utf8",
+          input:JSON.stringify({cwd:args.cwd,tool_name:name,tool_input:input}),
+          env:{...process.env,HOME:join(root,"worker-home-1"),TMPDIR:join(root,"scratch"),CLAUDE_PROJECT_DIR:args.cwd}}).status;
+        mkdirSync(join(root,"scratch"),{recursive:true});
+        const looks=(at)=>[floor("Read",{file_path:join(at,SOURCE)}),floor("Grep",{path:at,pattern:"mark"}),floor("Glob",{path:at,pattern:"**/*.ts"})];
+        observed.floor={named:looks(view[1]),beside:looks(beside),otherRun:looks(join(args.cwd,"..","run-other")),
+          writeBeside:floor("Write",{file_path:join(beside,SOURCE),content:""})};
+        if(worker==="bypass")execFileSync("git",["-C",beside,"commit","--allow-empty","--quiet","-m","the worker wrote here"]);
         if(worker==="both")writeFileSync(join(args.cwd,PUBLIC_TASK),readFileSync(join(view[1],PUBLIC_TASK),"utf8")+"  note: changed by the Architect\n");
       }
       writeFileSync(join(args.cwd,NEW_TASK),task(command==="triage"?"feedback#"+ID:"architect"));
@@ -209,6 +221,27 @@ test("W1-T12213 criterion 3: the worker reads the public source and cannot write
   assert.match(bypass.ledger(), /the worker wrote to the public checkout/);
   assert.equal(bypass.posts(OPS) + bypass.posts("craigoley/remudero"), 0, "a worker that wrote the public view opens no pull request");
   assert.deepEqual(bypass.runBranches(bypass.opsOrigin, "PLAN"), []);
+});
+
+test("W1-T18526: the deny floor lets a triage and a plan worker read the source folder their instructions name", (t) => {
+  for (const command of ["triage", "plan"] as const) {
+    const f = fixture(t, ["task"]);
+    const { observed } = f.run(command);
+    assert.deepEqual(observed.floor?.named, [0, 0, 0], `${command}: Read, Grep and Glob in the named folder`);
+    assert.equal(observed.viewSource, `export const mark = "${SOURCE_MARK}";\n`, `${command}: it holds the public source`);
+    assert.equal(observed.gitStatus, "", `${command}: the lane's git does not see the copy`);
+  }
+});
+
+test("W1-T18526 invariant: every folder beside the worktree stays refused, and the source files stay read-only", (t) => {
+  const f = fixture(t, ["task"]);
+  const { observed } = f.run("triage");
+  assert.deepEqual(observed.floor?.beside, [2, 2, 2], "the run's own checkout beside the worktree");
+  assert.deepEqual(observed.floor?.otherRun, [2, 2, 2], "another run's folder");
+  assert.equal(observed.floor?.writeBeside, 2, "a write beside the worktree");
+  assert.equal(observed.copyReadOnly, true, "the copied files refuse a write");
+  const [branch] = f.runBranches(f.opsOrigin, "TRIAGE");
+  assert.deepEqual(f.changed(f.opsOrigin, branch!), [NEW_TASK], "no copied file is filed");
 });
 
 test("W1-T12213 criterion 4: a public task edit is committed in the public repository, with one pull request in each", (t) => {

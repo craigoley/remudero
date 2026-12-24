@@ -421,7 +421,7 @@ test("W1-T10823: an old completed plan never becomes evidence for a newer object
   assert.equal(f.calls.length, 1);
 });
 
-test("W1-T10823: the real CLI launcher correlates the native plan brief across distinct PIDs", async (t) => {
+test("W1-T10823: the real CLI launcher correlates the native plan brief", async (t) => {
   const f = fixture(t);
   const realRoot = repoRoot();
   const cli = join(f.root, "controlled-cli");
@@ -471,7 +471,7 @@ test("W1-T10823: the real CLI launcher correlates the native plan brief across d
   const rows = readFileSync(f.ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   const started = rows.find((row) => row.step === "ratify.cli_started"), native = rows.find((row) => row.step === "plan.start");
   assert.ok(native, JSON.stringify({ rows, childLogs: readdirSync(join(f.root, "logs")).map((name) => readFileSync(join(f.root, "logs", name), "utf8")) }));
-  assert.notEqual(started.pid, native.actor_pid, "the maintained tsx launcher starts a different runtime PID");
+  assert.equal(started.pid, native.actor_pid, "the launcher execs into the runtime, so the started PID is the native one");
   const again = await ok(service.execute(actor, f.command()));
   assert.equal(again.observation.state, "proposed");
   assert.equal(again.observation.proposal, PR_URL);

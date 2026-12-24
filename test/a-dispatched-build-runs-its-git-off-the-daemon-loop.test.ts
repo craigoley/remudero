@@ -195,7 +195,7 @@ test("W1-T7744: checkFixCensusSnapshotAsync returns the census refusal with sync
   assert.deepEqual(actual, expected, "the awaited check returns the sync form's refusal");
   assert.deepEqual(asyncLog, syncLog, "and ledgers the same fix.census_check row");
   assert.equal(seen.length, 1, "a refused precheck runs no reach-ratchet child");
-  assert.deepEqual(seen[0]!.args.slice(1), ["--root", wt]);
+  assert.deepEqual(seen[0]!.args.slice(1), ["--counts-only", "--root", wt]);
   assert.equal(seen[0]!.env, snapshot, "the child reads the snapshot the harness wrote");
   assert.equal(await checkFixCensusSnapshotAsync(wt, undefined, () => assert.fail("no snapshot, no check")), undefined);
 });

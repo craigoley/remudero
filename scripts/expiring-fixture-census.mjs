@@ -1048,15 +1048,23 @@ export function baseArg(argv) {
 
 /** A reader for `<baseRef>:<path>`, or undefined when the ref does not resolve (a shallow clone, a
  *  fresh local repo, a root commit's absent parent) -- the gate then reads strict, as it always has. */
-function baseFileReader(execFile, baseRef) {
+function baseFileReader(execFile, baseRef, { fromMergeBase }) {
+  let base = baseRef;
   try {
     execFile("git", ["rev-parse", "--verify", `${baseRef}^{commit}`], { encoding: "utf8", stdio: "pipe" });
   } catch {
     return undefined;
   }
+  if (fromMergeBase) {
+    try {
+      base = execFile("git", ["merge-base", baseRef, "HEAD"], { encoding: "utf8", stdio: "pipe" }).trim() || baseRef;
+    } catch {
+      base = baseRef; // no shared history in this clone ⇒ read the base's tip
+    }
+  }
   return (path) => {
     try {
-      return execFile("git", ["show", `${baseRef}:${path}`], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: "pipe" });
+      return execFile("git", ["show", `${base}:${path}`], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: "pipe" });
     } catch {
       return undefined; // absent at base ⇒ the file is this diff's own
     }
@@ -1125,7 +1133,9 @@ export async function main({
   // EXPLICIT base -- ci.yml's `--base HEAD^`, the push's parent -- is read; without one, strict.
   const mainLane = Boolean(env[CENSUS_MAIN_BRANCH_RUN]);
   const baseRef = mainLane ? baseRefOverride : (baseRefOverride ?? "origin/main");
-  const readBaseFile = baseRef ? baseFileReader(execFile, baseRef) : undefined;
+  // The default base is read where this branch LEFT it. Main's tip may have just repaired a stamp the
+  // branch still carries, and the branch did not plant that one (core #23385, #23399, #23400).
+  const readBaseFile = baseRef ? baseFileReader(execFile, baseRef, { fromMergeBase: baseRefOverride === undefined }) : undefined;
   const result = censusExpiringFixtures({
     files,
     readFile,

@@ -722,6 +722,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "panel.question_answered", // W1-T13940: taskInputAnswerWithLedger releases a needs_input task from this row.
   "queue_judge.scorecard", // W1-T12551: the machine dispatch share reads the last completed queue-judge pass.
   "queue_judge.unavailable", // W1-T12551: and the unavailable passes after it.
+  "queue_judge.packs_left_out", // W1-T15361: queue-judge-gardener.ts:869 carries the newest left-out packs into the next pass; pruned, the carry silently resets.
   "daemon.in_flight_review_abandoned", // W1-T12229: restart-cycle recovery needs the pre-cancel review identity and age after rotation.
   DISPATCH_PICK_SCORED_STEP, // W1-T15198: boot restores measured waits even after a quiet week.
   "dispatch.claim", // W1-T9001: promise recovery uses the earliest claim to bound its archive read.
@@ -756,6 +757,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "repair.lease_posted",
   PARKED_PR_REMEDY_LEDGER_STEP, // W1-T13405: standDownHoldRemedied/openEscalationRelease/takeParkedPrRemedy; boundParkedPrRemedyRows carries the newest row per outcome and key.
   "pr.opened",
+  "pr.open_refused", // W1-T17685: the next identical refusal is compared with it; rotated away, the task is rebuilt unchanged.
   "pr.open_satisfied_by_main", // the backlog gardener retires the task from it; rotated away, a satisfied task is rebuilt.
   "pr.identity_trailer.started", // W1-T9055: a retried trailer commit on the same head reuses its started row; rotated away, it writes a second.
   "pr.identity_trailered", // W1-T9055: a completed trailer commit is never repeated for the same head.
@@ -812,6 +814,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T215: `escalateCrashLoop`'s (run-task.ts) dedup marker, read per boot; dropping it re-opens
   // one duplicate needs-human issue per boot, roughly one a minute while the storm lasts.
   "daemon.crashloop.escalated",
+  // W1-T18045: `createSharedRunFailureWatch`'s dedup marker; dropping it repeats the notice for an error already reported.
+  "daemon.shared_run_failure.escalated",
   // W1-T11421: the crash sentinel learns each instance's clean lifetime from these per-process rows, and finds an open
   // incident from the cleared marker. The live tail keeps only the newest boot, so losing them relearns from nothing.
   "daemon.crash.abnormal_exit",
@@ -973,6 +977,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "inbox.draft_batch.deferred",
   "inbox.draft_rung.error",
   "ratify.approved",
+  "ratify.approve_refused", // `rmd approve --each` tells the ids already answered from those to try again (W1-T18376).
+  "approve.error", // The fleet lane tells a refused draft from another failure by it (W1-T18636).
   "approve.id_materialized", // The saved improvement filing receipt recovers the actual task identities from this row.
   "ratify.reframed",
   // W1-T2604: inbox.ts's `declinedReasonInLedger` reads this row — the decline's one receipt.
@@ -1074,6 +1080,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   PLAN_ONLY_REVIEW_MARKER_STEP,
   "review.post_refused",
   "review.capped_pass_held", // W1-T16614: a settled capped hold must not reopen its claim after rotation.
+  "review.dispatch_hold_held", // W1-T17940: the retry wait counts these rows, so a rotation must not reset it.
   // review.ts and sweep.ts need these receipts to settle claims retained by review.pending_posted.
   "review.stood_down",
   "review.replay_input",
@@ -2433,10 +2440,11 @@ function rotateLedgerLocked(
   const sample = prefixBytes !== undefined && elapsedMs >= LEDGER_ROTATION_MIN_RATE_SAMPLE_MS
     ? (size0 - prefixBytes) * 3_600_000 / elapsedMs : 0;
   const priorRate = previous?.rateBytesPerHour;
+  const keptRate = typeof priorRate === "number" && Number.isFinite(priorRate) && priorRate > 0 ? priorRate : undefined;
+  // W1-T17992: with no sample the last measured rate stands; read as zero, the shed below cut decision rows by age.
   const rateBytesPerHour = sample > 0 && Number.isFinite(sample)
-    ? typeof priorRate === "number" && Number.isFinite(priorRate) && priorRate > 0
-      ? priorRate / 2 + sample / 2 : sample
-    : 0;
+    ? keptRate === undefined ? sample : keptRate / 2 + sample / 2
+    : keptRate ?? 0;
   const lastArchiveMs = reconcileArchiveStamps(dir, archiveFsDeps);
   let requestedMs = now ? now().getTime() : systemClock.now();
   if (lastArchiveMs !== undefined && requestedMs <= lastArchiveMs) requestedMs = lastArchiveMs + 1;
@@ -2882,9 +2890,9 @@ export const STATE_BACKUP_PROPOSALS_REGISTER_RELPATH = "inbox-proposals.json";
  *  leased reviewer checkouts rebuilt from a revision, 1.3 GB on the host, one of which was reaped mid-walk on 2026-11-16,
  *  daemon-slots (W1-T14890): the deploy slots' git checkouts and their reviewer trees, rebuilt from git at the next
  *  handoff, 5.1 GB on the host on 2026-11-25, when a dangling node_modules/.bin link under it failed core's snapshot,
- *  and proof-dependency-seeds (W1-T15921, review.ts REVIEWER_PROOF_SEED_STORE): lockfile-keyed npm installs a proof
- *  primes again on a miss, about 90% of the console and site backups on 2026-12-03 (1.85 of 2.11 GB, 0.90 of 1.01 GB). */
-export const STATE_BACKUP_EXCLUDED_RELPATHS: ReadonlySet<string> = new Set(["status.json", "engines/worktrees", "daemon-slots", "proof-dependency-seeds"]);
+ *  proof-dependency-seeds (W1-T15921, review.ts REVIEWER_PROOF_SEED_STORE): lockfile-keyed npm installs a proof primes again
+ *  on a miss, and cache/rotation-digests: each reader re-reads an archive whose digest is absent, 7.7 GiB on 2026-12-22. */
+export const STATE_BACKUP_EXCLUDED_RELPATHS: ReadonlySet<string> = new Set(["status.json", "engines/worktrees", "daemon-slots", "proof-dependency-seeds", "cache/rotation-digests"]);
 
 /** One completed snapshot. */
 export interface StateBackupSnapshot {

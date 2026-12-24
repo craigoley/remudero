@@ -109,6 +109,23 @@ reads no file and no SQLite.
     `/v1/views/read-model`) reads `ready`, and as `shadow` otherwise, unknown readiness included.
     The comparator keeps sampling it while it is served, so a real diff demotes it. Each change of
     its effective mode writes one `view.auto_promoted` or `view.auto_demoted` row with the reason.
+- **Comparing a view that nobody reads (W1-T18498).** Views too slow for the fast lane are built in the heavy view
+  lane, which ends when no Console reads. A view there takes no samples while the lane is ended, so it could not
+  become ready. Once an hour (`READ_MODEL_COMPARE_EVERY_MS`) an ended lane that holds a view set to `auto` or `shadow` and
+  not ready starts again for that view only.
+  - The wake builds only those views. It ends as soon as each key it built has been compared, and within three
+    minutes in any case (`READ_MODEL_COMPARE_AWAKE_MS`; a build under way finishes first). Its thread then exits and its
+    memory goes back.
+  - It does not count as a read. A Console read during the wake takes the lane over: the other views are built too, and
+    the 10 minutes apply again.
+  - `read_model.view_lane_restarted` with `reason: "comparison"` marks the wake. `read_model.view_lane_idle_ended` marks its end, with
+    `reason` (`compared` or `comparison time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
+    `peakHeapBytes`.
+- **Two ways to be ready.** A view is ready after a full day of samples, one a minute per key, with no real
+  difference. It is also ready after matching samples in 72 different hours, with at least one per key per hour
+  on average (`SHADOW_READY_HOURS`). Both ask for at least three times the view's daily requests in samples. A real difference
+  starts both again. More than six hours with no matching sample (`SHADOW_HOURS_GAP_MS`) starts an unfinished count of hours
+  again; a full one stays, because a ready view is no longer woken. Views judged page by page (`inbox`) use the daily rule only.
 - **GitHub fetcher (Phase 1 cutover).** `"github"?: "serve"|"worker"` in the same file picks who keeps
   serve's GitHub gateway warm. Absent or `serve`, serve does. `worker` hands the keep-warm to the
   read-model worker only while its thread is heard from and holds the core lease; otherwise serve's
@@ -282,9 +299,9 @@ answers from memory. Schema: `InboxView` in `openapi/daemon.yaml`.
 - The worker materializes it unless `now` is `off`, and serve answers only under `serve`, or under `auto` while
   its readiness reads `ready`. Otherwise it answers 404 (`view_disabled`, or `view_shadow` under `shadow`
   and a not-ready `auto`), and the console reads `/v1/status` and `/v1/recent` as before.
-- While `now` is switched `serve` or `auto`, the worker's heavy view lane is never ended for idleness, so the
-  board is never rebuilt cold under a served view (W1-T14444, `heavyLaneKeptWarm`). Under `shadow` and `off`, the
-  lane still ends after 10 minutes with no read (`READ_MODEL_HEAVY_IDLE_MS`).
+- The worker builds `now` in its heavy view lane, which ends after 10 minutes with no Console read
+  (`READ_MODEL_HEAVY_IDLE_MS`), whatever the switches say (W1-T15003). The next read starts it again and is answered
+  from the last body while the board is rebuilt. See "Comparing a view that nobody reads" for its one other wake.
 
 `data`: `{ instance, board{ counts, spendTodayUsd, taskProjection, tasks[], groups{ running,
 needsYou, blocked, queued } }, prQueue, actions[], recent{ entries[], mergedToday{ count, day } }, health{
@@ -348,11 +365,14 @@ diskFreeBytes?, rateLimitRemaining?, daemon{ state, at?, reason? }, reasons? }, 
 Built in the read-model worker's view thread, re-sampled at most once a minute (`HOST_PROBE_INTERVAL_MS`).
 `gh api rate_limit` and the self-measurement ledger union are read asynchronously there; each answer lands
 in the next build without a file re-read. Sources: `host-probe:<i>` (the sample time), `account:<i>` (the
-account cache's `usageAsOf`, stale while the usage is unknown) and `ledger:<i>`.
+account cache's `usageAsOf`, stale while the usage is unknown), `ledger:<i>` and `host-readings:core` (the
+newest reading in `gauges` and `selfMeasurement`, so it also moves when an asynchronous answer lands).
 - The GET writes nothing. The credit-state edge is ledgered by the slow lane's credit-edge unit, once
   per change, whether or not anyone reads (§5 GET write 1).
 - Shadow side: serve's computation over the same deps its routes answer with, the gauges and the
-  measurement taken from the view's latest body (as `now` takes its probe gauges).
+  measurement taken from the view's latest body (as `now` takes its probe gauges). Serve can hold a body one
+  sample behind the worker's, so those two parts are paired by `host-readings:core`: a difference between two
+  times is `timing`, and one at the same time is `real`.
 
 ## `workstreams` (version 1)
 

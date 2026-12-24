@@ -395,3 +395,18 @@ test("the judge's production port carries what a CI-friction cause and one fix c
   const task = { id: "W1-T9", origin: "ci-friction:check:ci-log:slow" } as never;
   assert.deepEqual(port.read([task]).symptom(task)?.cost, { minutes: 5.5, floor: 60, remedies: 5, at: "2026-12-21T11:00:00.000Z" });
 });
+
+test("the judge counts a filed step the way the scout does", (t: TestContext) => {
+  const now = Date.parse("2026-12-23T12:00:00Z");
+  const count = (remedies: string[]): number | undefined => {
+    const stateDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}scout-waits-`));
+    t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+    writeFileSync(join(stateDir, "ledger.ndjson"), remedies.map((remedy, i) => `${JSON.stringify({
+      step: "automerge.direct_merge_preflight_refused", ts: fixedClock(now - (i + 1) * 3_600_000).iso(), pr_number: i, prior_head_sha: `h${i}`, remedy, reason: "own_files_held",
+    })}\n`).join(""));
+    const task = { id: "W1-T9002", origin: "scout:automerge.direct_merge_preflight_refused" } as never;
+    return productionMechanicalPort({ repoRoot: stateDir, stateDir, clock: fixedClock(now) }).read([task]).symptom(task)?.count;
+  };
+  assert.equal(count(["retry-later", "retry-later"]), 0);
+  assert.equal(count(["retry-later", "operator", "operator"]), 2);
+});

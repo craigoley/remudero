@@ -14,6 +14,7 @@ import { writeAtomic } from "./fs-race-safe.js";
 import { runStepsAsync, runStepsSync, step, type StepEffect, type Steps } from "./git-push.js";
 import { parseTasksFromYaml } from "./plan.js";
 import { stagedTaskFiles } from "./feedback-landing.js";
+import type { RememberedTaskId } from "./task-id-release.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { sampleBeta, seededRandom } from "./knowledge-value.js";
 
@@ -681,6 +682,12 @@ export async function freshMergedPlanLintAsync(root: string, paths: readonly str
 export interface GardenTaskIdRelease {
   release?: (taskId: string, reason: string) => void;
   releaseAsync?: (taskId: string, reason: string) => Promise<void>;
+  /** The sha this minter left the id's reservation at, while it holds it. */
+  heldSha?: (taskId: string) => string | undefined;
+  /** W1-T17987: may a retry file under this remembered id? False when another writer holds it, a task file names it,
+   *  or neither can be read; the filing then mints another. A minter without it reuses the id as it is. */
+  retake?: (kept: RememberedTaskId, branch: string) => boolean;
+  retakeAsync?: (kept: RememberedTaskId, branch: string) => Promise<boolean>;
 }
 
 export type GardenTaskIdMinter = ((branch: string) => string) & { async?: (branch: string) => Promise<string> } & GardenTaskIdRelease;
@@ -696,7 +703,7 @@ interface HeldGardenIds {
 }
 
 /** W1-T12834: the ids refused findings hold, by origin key. */
-export type RefusedFindingIds = Record<string, { id: string; branch: string; at: string }>;
+export type RefusedFindingIds = Record<string, { id: string; branch: string; at: string; sha?: string }>;
 
 /** W1-T12834: the finding an action files — the `origin:` key its task carries. An action with none names no finding
  *  that outlives the pass, so its id is minted and released as before. */
@@ -860,19 +867,29 @@ export function prepareGardenTaskIds(ws: GardenFilingWorkspace, count: number, m
   const pass = gardenFindingIds.get(ws);
   if (pass) gardenMinters.set(pass.name, mint);
   const keys = pass ? mintedFindings(pass.actions, count) : [];
-  const prior = (i: number): string | undefined => {
+  // W1-T17987: the refusal may have released that id's ref, so the minter confirms it still holds the id, or takes it again.
+  const prior = (i: number): RememberedTaskId | undefined => {
     const kept = keys[i] === undefined ? undefined : pass!.held[keys[i]!];
-    return kept?.branch === branch ? kept.id : undefined;
+    return kept?.branch === branch ? { taskId: kept.id, sha: kept.sha } : undefined;
   };
   const keep = (i: number, id: string) => {
     held.ids.push(id);
     if (keys[i] !== undefined) held.findings.set(id, keys[i]!);
     return id;
   };
-  if (!async) return Array.from({ length: count }, (_, i) => keep(i, prior(i) ?? mint(branch)));
+  if (!async) {
+    return Array.from({ length: count }, (_, i) => {
+      const kept = prior(i);
+      return keep(i, kept && (mint.retake?.(kept, branch) ?? true) ? kept.taskId : mint(branch));
+    });
+  }
   return (async () => {
     const ids: string[] = [];
-    for (let i = 0; i < count; i++) ids.push(keep(i, prior(i) ?? await (mint.async ?? mint)(branch)));
+    for (let i = 0; i < count; i++) {
+      const kept = prior(i);
+      const usable = kept !== undefined && (await (mint.retakeAsync ?? mint.retake)?.(kept, branch) ?? true);
+      ids.push(keep(i, usable ? kept.taskId : await (mint.async ?? mint)(branch)));
+    }
     return ids;
   })();
 }
@@ -887,7 +904,8 @@ function settleFindingIds(ws: object, prior: RefusedFindingIds, refused: boolean
   const held = { ...prior };
   const used = new Set(ids?.findings.keys() ?? []);
   for (const [id, key] of ids?.findings ?? []) {
-    if (refused && branch !== undefined) held[key] = { id, branch, at: prior[key]?.id === id ? prior[key]!.at : at };
+    const sha = ids!.mint.heldSha?.(id);
+    if (refused && branch !== undefined) held[key] = { id, branch, at: prior[key]?.id === id ? prior[key]!.at : at, ...(sha === undefined ? {} : { sha }) };
     else delete held[key];
   }
   if (refused && ids) ids.ids = ids.ids.filter((id) => !ids.findings.has(id));

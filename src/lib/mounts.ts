@@ -1,5 +1,6 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { canonicalWorkerProviderId, isWorkerProviderId, WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config.js";
 import { DEFAULT_TASK_CLASS, DESIGN_TASK_CLASS } from "./task-class.js";
@@ -662,6 +663,11 @@ function enforceTierInvariant(m: Mounts, thinkingDefault?: string): void {
   }
 }
 
+/** Every key {@link parseCapabilities} reads under `capabilities`. It types that function's `raw`, so reading a key missing here does not compile. */
+const CAPABILITY_KEYS = [
+  "ladder", "claude", "claude_candidates", "claude_alias_lead", "codex", "cash", "openweight", "provider_preference", "role_preference", "subscription_only",
+] as const;
+
 /**
  * Validate the OPTIONAL `capabilities` block (W1-T2573) — see {@link CapabilityLadder}. Only
  * called when `raw.capabilities` is present at all; a table that omits the key entirely gets
@@ -672,11 +678,12 @@ function enforceTierInvariant(m: Mounts, thinkingDefault?: string): void {
  * so a gap in the table is a load-time refusal, not a runtime guess.
  */
 function parseCapabilities(
-  raw: unknown,
+  block: unknown,
   tiers: Record<string, number>,
   efforts: Record<string, number>,
 ): CapabilityLadder {
-  if (!isObject(raw)) throw new MountsError("'capabilities' must be a mapping of ladder/claude/codex.");
+  if (!isObject(block)) throw new MountsError("'capabilities' must be a mapping of ladder/claude/codex.");
+  const raw: Partial<Record<(typeof CAPABILITY_KEYS)[number], unknown>> = block;
   const ladder = parseOrdering(raw.ladder, "capabilities.ladder");
 
   if (!isObject(raw.claude)) {
@@ -909,12 +916,19 @@ export interface MountsOptions {
   thinkingDefault?: string;
 }
 
+/** Every key {@link validateMounts} reads at the top level. It types that function's `raw`, as {@link CAPABILITY_KEYS} does. */
+const TABLE_KEYS = [
+  "tiers", "efforts", "capabilities", "architect", "judge", "escalation_judge", "decision_models", "verify_human_judge", "machine_filing_judge", "ci_judge",
+  "fix_progress_judge", "risk_judge", "feedback_summary", "step_up", "judge_shadows", "synthesis", "routes",
+] as const;
+
 /**
  * Validate a raw (parsed-YAML) value into a {@link Mounts}, enforcing the Tier Invariant. Throws
  * {@link MountsError} / {@link TierInvariantError} on any structural or semantic violation.
  */
-export function validateMounts(raw: unknown, opts: MountsOptions = {}): Mounts {
-  if (!isObject(raw)) throw new MountsError("mounts.yaml must be a mapping.");
+export function validateMounts(table: unknown, opts: MountsOptions = {}): Mounts {
+  if (!isObject(table)) throw new MountsError("mounts.yaml must be a mapping.");
+  const raw: Partial<Record<(typeof TABLE_KEYS)[number], unknown>> = table;
   const tiers = parseOrdering(raw.tiers, "tiers");
   const efforts = parseOrdering(raw.efforts, "efforts");
   // W1-T2573: OPTIONAL — present in `.remudero/mounts.yaml` itself; absent in every fixture
@@ -1012,7 +1026,6 @@ function enforceSubscriptionOnly(m: Mounts): void {
   }
 }
 
-/** Load, parse, and validate `.remudero/mounts.yaml` from `path`. */
 /**
  * W1-T15901: the mounts table under `primaryRoot` when it has one, otherwise the one under `fallbackRoot`. `rmd plan`
  * reads a product checkout first and the instance install root second, because a product repository (remudero-site,
@@ -1036,7 +1049,55 @@ export function loadMountsWithFallback(primaryRoot: string, fallbackRoot: string
   }
 }
 
-export function loadMounts(path: string, opts: MountsOptions = {}): Mounts {
+/** The tree this code runs from, from src/lib and a dist/child-entries bundle alike (run-child.ts's OWN_TREE). */
+const OWN_TREE = fileURLToPath(new URL("../../", import.meta.url));
+
+/**
+ * W1-T17864: the mounts table for a caller that only has `config.root`. On the fleet that folder holds the daemon's
+ * state and no `.remudero/`, so the table of the code that is running answers. A table under `config.root` still wins,
+ * and a malformed one still throws.
+ */
+export function loadMountsForConfigRoot(configRoot: string, ownTree: string = OWN_TREE): Mounts {
+  return loadMountsWithFallback(configRoot, ownTree);
+}
+
+/** The keys of a table, at the top level and under `capabilities`, that this code does not read. */
+function unknownKeys(table: Record<string, unknown>): string[] {
+  const { capabilities } = table;
+  return [
+    ...Object.keys(table).filter((key) => !(TABLE_KEYS as readonly string[]).includes(key)),
+    ...(isObject(capabilities) ? Object.keys(capabilities) : [])
+      .filter((key) => !(CAPABILITY_KEYS as readonly string[]).includes(key)).map((key) => `capabilities.${key}`),
+  ].sort();
+}
+
+/** The file `path` names once symlinks are followed: the running tree's own path is a real one, a caller's need not be. */
+function realFile(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path); // no such file, for a running tree with no table of its own
+  }
+}
+
+/** W1-T17914, for this process only: the last table whose keys were all known, by path, and the unknown keys already reported. */
+const understoodTables = new Map<string, unknown>();
+const reportedUnknownKeys = new Set<string>();
+
+/**
+ * Load, parse, and validate `.remudero/mounts.yaml` from `path`. W1-T17914: the table can be newer than the running code.
+ * When it holds an unknown key, the last table this process understood at that path answers, and one row names the keys.
+ * With none, the table answers without the unknown rule. A table this code refuses still throws. Only the install root's
+ * own table is remembered: a worker checkout's path is short-lived, also when the checkout is inside the install root.
+ */
+export function loadMounts(path: string, opts: MountsOptions = {}, ownTree: string = OWN_TREE): Mounts {
+  return loadMountsNamingUnknownKeys(path, opts, ownTree).mounts;
+}
+
+/** W1-T18467: {@link loadMounts}, which also tells the caller the keys of the table at `path` that this code does not know. */
+export function loadMountsNamingUnknownKeys(
+  path: string, opts: MountsOptions = {}, ownTree: string = OWN_TREE,
+): { mounts: Mounts; unknownKeys: string[] } {
   let raw: unknown;
   try {
     raw = parseYaml(readFileSync(path, "utf8"));
@@ -1044,7 +1105,20 @@ export function loadMounts(path: string, opts: MountsOptions = {}): Mounts {
     if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") throw new MountsMissingError(path);
     throw new MountsError(`mounts.yaml is not valid YAML (${path}): ${String(err)}`);
   }
-  return validateMounts(raw, opts);
+  const mounts = validateMounts(raw, opts);
+  const keys = unknownKeys(raw as Record<string, unknown>);
+  const file = realFile(path);
+  if (keys.length === 0) {
+    if (file === realFile(mountsPath(ownTree))) understoodTables.set(file, raw);
+    return { mounts, unknownKeys: keys };
+  }
+  const understood = understoodTables.get(file);
+  const report = JSON.stringify([file, keys]);
+  if (!reportedUnknownKeys.has(report)) {
+    reportedUnknownKeys.add(report);
+    console.error(JSON.stringify({ event: "mounts.newer_than_code", path, keys, kept: understood !== undefined }));
+  }
+  return { mounts: understood === undefined ? mounts : validateMounts(understood, opts), unknownKeys: keys };
 }
 
 /**

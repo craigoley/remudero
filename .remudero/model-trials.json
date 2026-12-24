@@ -4,6 +4,7 @@
     {
       "id": "opus-5-6-vs-5-5",
       "capability": "frontier",
+      "pairedBuilds": true,
       "startedOn": "2026-12-22",
       "arms": {
         "baseline": {
@@ -25,6 +26,7 @@
       "id": "sonnet-5-6-vs-5-5",
       "capability": "balanced",
       "reviews": true,
+      "pairedBuilds": true,
       "startedOn": "2026-12-22",
       "arms": {
         "baseline": {
@@ -40,6 +42,29 @@
         "minPerArm": 20,
         "horizonHours": 48,
         "stopOn": "2027-02-01"
+      }
+    },
+    {
+      "id": "sonnet-5-6-low-vs-5-5",
+      "capability": "balanced",
+      "after": "sonnet-5-6-vs-5-5",
+      "pairedBuilds": true,
+      "startedOn": "2026-12-27",
+      "arms": {
+        "baseline": {
+          "modelId": "claude-sonnet-5-5"
+        },
+        "candidate": {
+          "modelId": "claude-sonnet-5-6",
+          "effort": "low"
+        }
+      },
+      "decision": {
+        "nonInferiorityMargin": 0.1,
+        "confidence": 0.9,
+        "minPerArm": 20,
+        "horizonHours": 48,
+        "stopOn": "2027-03-15"
       }
     }
   ]

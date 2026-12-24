@@ -186,9 +186,9 @@ test("W1-T12670 criterion 5: the real daemon start in a core-like container logs
   assert.equal(row.instance, "core");
   assert.equal(row.installation_id, INSTALLATION);
   assert.equal(row.role, "daemon");
-  // Every unretired registry row takes a share, the oleyarcade (W1-T14552), wreckterra (W1-T14594) and askthebot (W1-T17648)
-  // rows included.
-  assert.equal(row.consumers, 10, "W1-T17648: core, site, console, ops, oleyarcade, wreckterra and askthebot plus the hand-run, run-child and serve shares");
+  // Every unretired registry row takes a share, the oleyarcade (W1-T14552), wreckterra (W1-T14594), askthebot (W1-T17648) and
+  // wordisles (W1-T17908), wildtrails and neondrift (W1-T18662) rows included.
+  assert.equal(row.consumers, 13, "W1-T18662: core, site, console, ops, oleyarcade, wreckterra, askthebot, wordisles, wildtrails and neondrift plus the hand-run, run-child and serve shares");
   assert.equal(row.source, CHECKOUT_REGISTRY);
 });
 

@@ -58,7 +58,7 @@ const recorded = new WeakSet<AbortSignal>();
  *
  * WHY A LANE-LESS RUN. The recycle's drain waits for a lane-less worker for as long as it lives, and
  * the retro, which gates nothing, held whole recycles to their refusal. W1-T17788 adds one lane-holding reader: a build,
- * only while its pre-open gate runs. Workers, fix rounds and reviews keep their own handling.
+ * only while its pre-open gate runs. W1-T18712 adds a trial's pair, whose sealed copies are lane-less too. Workers, fix rounds and reviews keep their own handling.
  */
 export function recycleYieldSignal(root: string, opts: RecycleYieldSignalOptions = {}): AbortSignal {
   const controller = new AbortController();
@@ -169,4 +169,17 @@ export function undoRetroAttempt(claim: RetroAttemptClaim, save: (path: string, 
   }
   save(claim.path, claim.prior);
   return "restored";
+}
+
+/** W1-T18445: work a retro queues for after it has ended, so that nothing optional delays its writing. */
+export type AfterRetroWork = (() => Promise<void>)[];
+
+/** Run a finished retro's queued work and return the retro's own exit `code`. Work left when the retro, or an earlier
+ *  piece, yielded to a container recycle is skipped: the recycle waits for this process, and the next retro queues it again. */
+export async function runAfterRetro(code: number, queued: AfterRetroWork, signal: AbortSignal | undefined): Promise<number> {
+  for (const work of queued) {
+    if (recycleYieldDetail(signal) !== undefined) break;
+    await work();
+  }
+  return code;
 }

@@ -78,7 +78,7 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
     assert.doesNotMatch(steps.map(step => step.run ?? "").join("\n"),
       /\b(?:npm|npx|pnpm|yarn)\b|\bbun\s+(?:install|add|x)\b/,
       `${context} must not install dependencies anywhere in the job`);
-    assert.equal(steps.length, 9, `${context} must retain ledger resolution and the three floor admission steps`);
+    assert.equal(steps.length, 10, `${context} must retain ledger resolution, the refresh decision (W1-T17961) and the three floor admission steps`);
     assert.equal(index, 2, `${context} must set up Node immediately after the runner Node check`);
     const [checkout, check, setup, resolve, publish, finish] = steps;
     assertNodeCheck(check, context);
@@ -110,8 +110,8 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
       .map(line => line.trim()).filter(line => /\bnode\s/.test(line));
     assert.deepEqual([...runBodies.matchAll(/\bnode\s+(\S+)/g)].map(match => match[1]),
       ["scripts/diff-class.mjs", "scripts/test-tier-manifest.mjs", "scripts/test-tier-manifest.mjs",
-        "scripts/coverage-floor.mjs"],
-      `${context} must run only the dependency-free classifier, ledger and floor CLIs`);
+        "scripts/refresh-short-run.mjs", "scripts/coverage-floor.mjs"],
+      `${context} must run only the dependency-free classifier, ledger, refresh and floor CLIs`);
     assert.match(nodeCommands[0]!, /--coverage-class\b/);
     assert.match(nodeCommands[0]!, /--changed-files\s+ledger-changed-files\.txt\b/);
     for (const [command, verb, directory] of [
@@ -142,7 +142,10 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
     assert.ok(finish?.run?.includes('[[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] ||'),
       `${context} must refuse an unpublished identity`);
     for (const step of [checkout, setup, publish]) assert.equal(step?.run, undefined);
-    const [select, floorPublish, floorFinish] = steps.slice(6);
+    const [refresh, select, floorPublish, floorFinish] = steps.slice(6);
+    assert.equal(refresh?.id, "refresh");
+    assert.equal(refresh?.if, undefined);
+    assert.match(refresh?.run ?? "", /timeout 20s node scripts\/refresh-short-run\.mjs decide/);
     assert.equal(select?.id, "floor-select");
     assert.equal(select?.if, undefined);
     assert.match(select?.run ?? "", /timeout 30s node scripts\/coverage-floor\.mjs select/);
@@ -162,6 +165,15 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
     return;
   }
   const step = steps[index]!;
+  // W1-T17962: this job runs an unreviewed head on an event that may write main's cache scope, so here a cache is the
+  // defect. The operator approved the exemption on #23493. It covers this one job, and only while every cache is off.
+  if (file === "preopen-gate.yml" && jobId === "preopen-gate") {
+    const context = "preopen-gate.yml: the hosted gate of an unreviewed head";
+    assert.equal(step.with?.cache, undefined, `${context} must not cache packages`);
+    assert.equal(step.with?.["package-manager-cache"], false, `${context} must switch setup-node's automatic cache off`);
+    assert.ok(!steps.some(candidate => candidate.uses?.startsWith("actions/cache")), `${context} must use no cache action`);
+    return;
+  }
   if (step.with?.cache === "npm") return;
   const context = `${file}: job '${jobId}'s uncached setup-node`;
   assert.equal(file, "ci.yml", `${context} must not permit cold installs in other workflows`);
@@ -220,6 +232,25 @@ test("npm cache census refuses a missing cache, mismatched guard or installer be
   assert.throws(() => assertSetupCache("other.yml", "ci", steps, index), /other workflows/);
 });
 
+test("the hosted pre-open gate is exempt from the npm cache only while every cache is off, and no other job is", async () => {
+  const doc = parseYaml(await readFile(join(WORKFLOWS_DIR, "preopen-gate.yml"), "utf8")) as WorkflowDoc;
+  const steps = doc.jobs["preopen-gate"]!.steps!;
+  const index = steps.findIndex(step => step.uses?.startsWith("actions/setup-node@"));
+  assert.ok(index >= 0);
+  assertSetupCache("preopen-gate.yml", "preopen-gate", steps, index);
+  const cached = structuredClone(steps);
+  cached[index]!.with!.cache = "npm";
+  assert.throws(() => assertSetupCache("preopen-gate.yml", "preopen-gate", cached, index), /must not cache packages/);
+  const automatic = structuredClone(steps);
+  delete automatic[index]!.with!["package-manager-cache"];
+  assert.throws(() => assertSetupCache("preopen-gate.yml", "preopen-gate", automatic, index), /automatic cache off/);
+  for (const uses of ["actions/cache@0", "actions/cache/save@0"]) {
+    assert.throws(() => assertSetupCache("preopen-gate.yml", "preopen-gate", [...steps, { uses }], index), /no cache action/);
+  }
+  assert.throws(() => assertSetupCache("preopen-gate.yml", "another-job", steps, index), /other workflows/);
+  assert.throws(() => assertSetupCache("other.yml", "preopen-gate", steps, index), /other workflows/);
+});
+
 test("uncached ledger bootstrap preserves its pin and identity without admitting another installer", async () => {
   const doc = parseYaml(await readFile(CI_YAML_PATH, "utf8")) as WorkflowDoc;
   const job = doc.jobs["coverage-ledger"]!;
@@ -233,6 +264,9 @@ test("uncached ledger bootstrap preserves its pin and identity without admitting
     floor_reason: "${{ steps.floor-finish.outputs.reason }}",
     floor_pin_digest: "${{ steps.floor-select.outputs.pin_digest }}",
     floor_artifact: "coverage-floor-pin-${{ github.run_attempt }}",
+    refresh_decision: "${{ steps.refresh.outputs.decision }}",
+    refresh_previous: "${{ steps.refresh.outputs.previous }}",
+    refresh_main_to: "${{ steps.refresh.outputs.main_to }}",
   });
   assert.match(await readFile(join(REPO_ROOT, ".nvmrc"), "utf8"), /^\d+\.\d+\.\d+\s*$/);
   assertSetupCache("ci.yml", "coverage-ledger", steps, index);
@@ -549,7 +583,7 @@ test("W1-T16733 criterion 3: the resolve, publish, finish and floor steps keep t
   assert.deepEqual(steps.slice(0, setupAt + 1).map(step => step.id ?? step.uses?.replace(/@.*/, "")),
     ["actions/checkout", "node-check", "actions/setup-node"]);
   assert.deepEqual(steps.slice(setupAt + 1).map(step => step.id),
-    ["resolve", "publish", "finish", "floor-select", "floor-publish", "floor-finish"]);
+    ["resolve", "publish", "finish", "refresh", "floor-select", "floor-publish", "floor-finish"]);
   for (const step of steps.slice(setupAt + 1)) {
     assert.doesNotMatch(JSON.stringify(step), /node-check/, `${step.id} must not read the node check`);
   }

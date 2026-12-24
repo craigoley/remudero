@@ -12,7 +12,6 @@ import { observeFeedbackAdmission } from "./authority.js";
 import type { FeedbackAdmissionContext } from "./contributor-admission.js";
 import { assertOneFeedbackCopy, feedbackReadRoots, instanceStateDir } from "./feedback.js";
 import { planDestinationRepository } from "./plan-destination.js";
-import { TRIAGE_REPLY_PARENT_UNREADABLE_STEP } from "./triage.js";
 
 /**
  * The daemon's second work-generating rung (recon-DC #2): claims and fires at most one feedback
@@ -630,6 +629,8 @@ export function autoTriageMarkerPath(root: string): string {
 export interface AutoTriageMarker {
   /** ISO timestamps of recent fires, newest last. Trimmed to the rolling window by the writer. */
   fires: string[];
+  /** W1-T18218: when the last weekly follow-up batch started; absent when none did, or when the last one failed. */
+  followUpBatchAt?: string;
 }
 
 export type MarkerResolution =
@@ -649,7 +650,9 @@ export function readAutoTriageMarker(path: string): MarkerResolution {
     if (!raw || typeof raw !== "object") return { kind: "corrupt" };
     const fires = (raw as AutoTriageMarker).fires;
     if (!Array.isArray(fires) || fires.some((f) => typeof f !== "string")) return { kind: "corrupt" };
-    return { kind: "ok", marker: { fires } };
+    const { followUpBatchAt } = raw as AutoTriageMarker;
+    if (followUpBatchAt !== undefined && (typeof followUpBatchAt !== "string" || Number.isNaN(Date.parse(followUpBatchAt)))) return { kind: "corrupt" };
+    return { kind: "ok", marker: { fires, ...(followUpBatchAt === undefined ? {} : { followUpBatchAt }) } };
   } catch {
     return { kind: "corrupt" };
   }
@@ -662,13 +665,28 @@ export function recordAutoTriageFire(path: string, at: Date, windowMs: number): 
     prior.kind === "ok"
       ? prior.marker.fires.filter((f) => at.getTime() - Date.parse(f) < windowMs && !Number.isNaN(Date.parse(f)))
       : [];
-  const marker: AutoTriageMarker = { fires: [...kept, at.toISOString()] };
+  const batchAt = prior.kind === "ok" ? prior.marker.followUpBatchAt : undefined;
+  const marker: AutoTriageMarker = { fires: [...kept, at.toISOString()], ...(batchAt === undefined ? {} : { followUpBatchAt: batchAt }) };
+  writeAutoTriageMarker(path, marker);
+  return marker;
+}
+
+/**
+ * W1-T18218: record that a follow-up batch starts at `at`, or, with `undefined`, that it failed. A failed batch is due
+ * again, and {@link failedFireBackoff} spaces its retries. A corrupt marker is left alone, so it still fails closed.
+ */
+export function recordFollowUpBatch(path: string, at: Date | undefined): void {
+  const prior = readAutoTriageMarker(path);
+  if (prior.kind === "corrupt") return;
+  writeAutoTriageMarker(path, { fires: prior.kind === "ok" ? prior.marker.fires : [], ...(at === undefined ? {} : { followUpBatchAt: at.toISOString() }) });
+}
+
+function writeAutoTriageMarker(path: string, marker: AutoTriageMarker): void {
   // The directory is created, not assumed, or an absent marker reads as "no prior fire" forever
   // and every tick pays for a re-read.
   // Why: the incident this fixed — docs/forensics/auto-triage.md#recordautotriagefire.
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(marker, null, 2));
-  return marker;
 }
 
 export interface AutoTriagePolicy {
@@ -686,7 +704,7 @@ const TRIAGE_PROGRESS_STEPS = ["pr.opened", "triage.grill_opened", "verdict"] as
 const TRIAGE_PROGRESS: ReadonlySet<unknown> = new Set(TRIAGE_PROGRESS_STEPS);
 
 export const AUTO_TRIAGE_FAILURE_STEPS = [
-  "auto_triage.fired", "auto_triage.run_failed", "triage.relint_refused", "triage.error", TRIAGE_REPLY_PARENT_UNREADABLE_STEP,
+  "auto_triage.fired", "auto_triage.run_failed", "triage.relint_refused", "triage.error",
   ...TRIAGE_PROGRESS_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP,
 ] as const;
 
@@ -741,9 +759,7 @@ export function failedFireBackoff(
       lastEnd = ts;
       failedRuns.clear();
       if (actor !== undefined && daemonFires.has(actor)) daemonFires.set(actor, false);
-    } else if (row.task_id === taskId && (row.step === "triage.relint_refused" || row.step === "triage.error" ||
-      // W1-T17653: a reply left for a later pass because a catalog was unreadable backs off like any failed fire.
-      row.step === TRIAGE_REPLY_PARENT_UNREADABLE_STEP)) {
+    } else if (row.task_id === taskId && (row.step === "triage.relint_refused" || row.step === "triage.error")) {
       const runId = typeof row.run_id === "string" ? row.run_id : undefined;
       const prior = runId === undefined ? undefined : failedRuns.get(runId);
       const fire = prior ?? { ts, checks: new Set<string>() };
@@ -1222,6 +1238,24 @@ export function orderFeedbackByClass(candidates: readonly string[]): string[] {
   const rank = (id: string): number => FEEDBACK_CLASS_ORDER.indexOf(feedbackClassOf(id));
   return candidates.map((id, at) => ({ id, at, rank: rank(id) }))
     .sort((a, b) => a.rank - b.rank || a.at - b.at).map((e) => e.id);
+}
+
+/** The one id a weekly batch of reviewer follow-ups fires, claims and ledgers under (W1-T18218). No entry has it. */
+export const FOLLOW_UP_BATCH_ID: string = "review-follow-up-batch";
+
+const FOLLOW_UP_BATCH_EVERY_MS = 7 * DAY_MS;
+
+/**
+ * W1-T18218: the queue auto-triage picks from. Reviewer follow-ups never wait in it one by one. While any is at `status:
+ * new` and the last batch started a week or more ago, {@link FOLLOW_UP_BATCH_ID} stands first for all of them: behind the
+ * incidents it would never run (205 were waiting on 2026-12-23). {@link decideAutoTriage} applies its bounds to it unchanged.
+ */
+export function withFollowUpBatch(candidates: readonly string[], marker: MarkerResolution, now: Date): string[] {
+  const rest = candidates.filter((id) => feedbackClassOf(id) !== "review-follow-up");
+  if (rest.length === candidates.length) return rest;
+  const last = marker.kind === "ok" ? marker.marker.followUpBatchAt : undefined;
+  const due = last === undefined || now.getTime() - Date.parse(last) >= FOLLOW_UP_BATCH_EVERY_MS;
+  return due ? [FOLLOW_UP_BATCH_ID, ...rest] : rest;
 }
 
 /** How many candidates wait in each class, in class order: `operator=2 evidence=0 incident=9 review-follow-up=40`. */

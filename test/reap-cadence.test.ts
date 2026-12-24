@@ -3,7 +3,7 @@
  * set is checked cheaply on every full sweep. The light in-flight pass never reaches the delete.
  */
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -14,6 +14,7 @@ import {
   type AutomaticBranchReapState,
 } from "#src/lib/branch-reaper.js";
 import { runAutomaticBranchReapRung } from "#src/run-task.js";
+import { orphanRunBranchReleased } from "#src/lib/drain.js";
 import type { Config } from "#src/lib/config.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
@@ -201,4 +202,92 @@ test("a reap pass names a failed or refused prune as its cause", async () => {
     return failing(cmd, args);
   });
   assert.match(String(refused.reason), /^prune-refused: the open pull requests could not be re-read/);
+});
+
+// W1-T18628. On 2026-12-24 the branch clean-up listed WRECK-T40's run branch at 06:12:32Z and recorded "no pull request" for
+// its tip. Four seconds later the build pushed a new tip. The clean-up ran again only when a branch NAME changed or after six
+// hours, so its proof kept naming the old commit, and the dispatcher held a finished, repaired task.
+const MOVED_RUN = "run-SITE-T1-1791800000000";
+
+/** The real clean-up rung over a remote whose tips the test moves. No branch has a pull request. */
+function movingRemote(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}moved-run-branch-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const tips = new Map([["main", "m1"], [MOVED_RUN, "a1"]]);
+  /** The checkout's own remote-tracking refs, as they stood when the pass began. */
+  let local = new Map(tips);
+  const state: AutomaticBranchReapState = {};
+  const started: unknown[] = [];
+  let pullReads: "none" | "broken" = "none";
+  let duringPass: (() => void) | undefined;
+  const exec = (cmd: string, args: string[]): string => {
+    if (cmd === "gh") {
+      duringPass?.();
+      duringPass = undefined;
+      if (pullReads === "broken") throw new Error("GitHub is away");
+      return "";
+    }
+    if (args[0] === "ls-remote") return [...tips].map(([name, sha]) => `${sha}\trefs/heads/${name}`).join("\n");
+    if (args[0] === "for-each-ref") return args.some((arg) => arg.startsWith("--merged")) ? "origin/main"
+      : [...local].map(([name, sha]) => `origin/${name}\t${sha}\t1`).join("\n");
+    if (args[0] === "grep" && !args.includes("-o")) throw new Error("exit 1: no source match");
+    return "";
+  };
+  let now = 1_000;
+  return {
+    state, tips, started,
+    breakPullReads: () => { pullReads = "broken"; },
+    duringNextPass: (act: () => void) => { duringPass = act; },
+    pass: (afterMs = 1) => {
+      now += afterMs;
+      local = new Map(tips);
+      const before = started.length;
+      runAutomaticBranchReapRung("other-owner", "target-repo", { root, claudeBin: "/bin/true" } as Config, join(root, "ledger.ndjson"), "SWEEP-1",
+        (step, extra = {}) => { if (step === "branch_reap.sweep.started") started.push(extra.reason); }, state,
+        { root, exec, plan: () => undefined, clock: { now: () => now } });
+      return started.slice(before);
+    },
+  };
+}
+const released = (state: AutomaticBranchReapState, sha: string) => orphanRunBranchReleased({ ref: MOVED_RUN, sha, taskId: "SITE-T1" }, {
+  noPrHeadShas: state.noPrHeadShas ?? {}, nowMs: 1, liveTaskIds: new Set(), endedRunIds: new Set([MOVED_RUN.slice("run-".length)]),
+});
+
+test("W1-T18628 criterion 1: a run branch that moves under the same name is proven again on the next pass and frees its task", (t) => {
+  const r = movingRemote(t);
+  assert.deepEqual(r.pass(), ["first-pass"]);
+  assert.equal(released(r.state, "a1"), true);
+  assert.deepEqual(r.pass(), [], "an unmoved branch starts no pass");
+
+  r.tips.set(MOVED_RUN, "a2");
+  assert.equal(released(r.state, "a2"), false, "the old proof frees nothing at the new tip");
+  assert.deepEqual(r.pass(), ["run-branch-moved"]);
+  assert.equal(released(r.state, "a2"), true);
+  assert.deepEqual(r.pass(), [], "one extra pass per move");
+});
+
+test("W1-T18628 criterion 2: a branch or tip pushed while a pass runs gets the next pass", (t) => {
+  const r = movingRemote(t);
+  r.duringNextPass(() => r.tips.set("run-SITE-T2-1791800000001", "b1"));
+  assert.deepEqual(r.pass(), ["first-pass"]);
+  assert.deepEqual(r.pass(), ["branch-set-changed"], "the first pass never saw the new branch");
+  assert.equal(r.state.noPrHeadShas?.["run-SITE-T2-1791800000001"], "b1");
+
+  r.tips.set(MOVED_RUN, "a2");
+  r.duringNextPass(() => r.tips.set(MOVED_RUN, "a3"));
+  assert.deepEqual(r.pass(), ["run-branch-moved"]);
+  assert.deepEqual(r.pass(), ["run-branch-moved"], "the tip moved again under that pass");
+  assert.equal(released(r.state, "a3"), true);
+  assert.deepEqual(r.pass(), []);
+});
+
+test("W1-T18628 criterion 3: a moved tip that cannot be proven frees nothing and does not start a pass on every sweep", (t) => {
+  const r = movingRemote(t);
+  r.pass();
+  r.breakPullReads();
+  r.tips.set(MOVED_RUN, "a2");
+  assert.deepEqual(r.pass(), ["run-branch-moved"]);
+  assert.equal(released(r.state, "a2"), false);
+  assert.deepEqual(r.pass(), []);
+  assert.deepEqual(r.pass(AUTOMATIC_BRANCH_REAP_INTERVAL_MS), ["interval-elapsed"]);
 });

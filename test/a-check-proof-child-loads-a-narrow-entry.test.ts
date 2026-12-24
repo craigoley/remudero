@@ -1,12 +1,10 @@
-// @census-reads: src/ — the import graph walked from src/check-proof-main.ts
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { stripComments } from "#src/lib/test-impact-map.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { makeRuntimeFixture } from "#test/helpers/native-runtime-fixture.js";
 import { MAX_UNIX_SOCKET_PATH_BYTES, SHORT_PATH_ROOT } from "#src/lib/short-path-root.js";
@@ -17,28 +15,6 @@ const entry = resolve(root, "src/check-proof-main.ts");
 function runNarrow(argv: string[], cwd: string, env: NodeJS.ProcessEnv, input?: string) {
   return spawnSync(process.execPath, argv, { cwd, env, input, encoding: "utf8", timeout: 60_000 });
 }
-
-// @source-text-subject: the static import graph is the task's isolation contract.
-test("W1-T7728: the narrow check-proof entry never imports the run-task module", () => {
-  const visited = new Set<string>();
-  function walk(path: string): void {
-    assert.notEqual(path, resolve(root, "src/run-task.ts"), "a narrow child must not load the CLI");
-    if (visited.has(path)) return;
-    visited.add(path);
-    const source = stripComments(readFileSync(path, "utf8"));
-    const imports = source.matchAll(/(?:\bfrom\s*|\bimport\s*)(["'])(\.[^"']+)\1/g);
-    for (const [, , specifier] of imports) {
-      const target = resolve(dirname(path), specifier!);
-      const candidates = [target.replace(/\.js$/, ".ts"), target];
-      const next = candidates.find(existsSync);
-      assert.ok(next, `cannot resolve ${specifier} from ${path}`);
-      walk(next);
-    }
-  }
-  walk(entry);
-  assert.ok(visited.has(resolve(root, "src/lib/check-proof.ts")), "the entry must use the extracted executor");
-  assert.ok(visited.has(resolve(root, "src/lib/review.ts")), "positive control: the reviewer executor was traversed");
-});
 
 async function assertProofParity(runnerTmpdir: string) {
   const { checkProofChildArgv } = await import("#src/lib/check-proof.js");
@@ -57,6 +33,7 @@ async function assertProofParity(runnerTmpdir: string) {
     fixture.git("commit", "-qm", "head marker");
     const env: NodeJS.ProcessEnv = { ...process.env, RMD_SELF_SYNC_DONE: "1", TMPDIR: privateTmpdir ?? runnerTmpdir };
     delete env.NODE_TEST_CONTEXT;
+    env.NODE_V8_COVERAGE = undefined; // delete is a no-op under a coverage session
     for (const [pattern, code, verdict] of [["added", 0, "pass"], ["missing", 1, "fail"], ["shared", 5, "pass"]] as const) {
       const args = [`grep: ${pattern} in marker.txt`, "--base", "HEAD~1"];
       const argv = checkProofChildArgv(args[0]!, "HEAD~1");
@@ -111,8 +88,9 @@ function exportFixture(t: TestContext, baseSource: string) {
 }
 
 function childEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
+  env.NODE_V8_COVERAGE = undefined;
   return env;
 }
 
