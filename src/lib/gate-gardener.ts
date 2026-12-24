@@ -9,7 +9,7 @@ import { catalogOrigins } from "./catalog-origins.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogOutcome, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
-import { landedPrUrl, prepareGardenTaskIds, type GardenLandResult, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type Outcome } from "./gardener.js";
+import { isGardenLandRefused, isGardenLandWaiting, landedPrUrl, prepareGardenTaskIds, type GardenLandResult, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type Outcome } from "./gardener.js";
 import { gateFireRatesPath, type GateFireRate, type GateFireRateReport } from "./gate-fire-rate.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -1124,7 +1124,10 @@ function applyDefuseActions(ws: GardenCheckout, actions: GateGardenAction[], dep
   // W1-T12221: the daemon's checkout lands awaited, so the rows follow the PR url, never a promise or a wait.
   const filed = (result: GardenLandResult): string | undefined => {
     const url = landedPrUrl(result, "gate gardener");
-    if (url) for (const a of actions) {
+    // W1-T15256: a landing that opened for some paths and refused others filed only the actions whose own shard it carried.
+    const refusedPaths = new Set((isGardenLandRefused(result) ? result.refused : isGardenLandWaiting(result) ? result.refused ?? [] : []).map((r) => r.path));
+    if (url) for (const [i, a] of actions.entries()) {
+      if (refusedPaths.has(paths[i]!)) continue;
       if (a.edit.kind === "defuse") deps.log("gate_garden.defuse_filed", defuseEvidence(a.edit.finding, a.edit.leadDays));
       if (a.edit.kind === "false-positive") deps.log("gate.false_positive_filed", { gate: a.edit.rule.gate, recognizer: a.file, classification: a.edit.classification });
       if (a.edit.kind === "compress") deps.log("gate_garden.comment_compression_filed", { file: a.edit.finding.file, observed_comments: a.edit.finding.comments, priority: 1, origin: a.target });
