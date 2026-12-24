@@ -724,9 +724,10 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "fleet_standard.notice",
-    meaning: "The one notice that lists every gap was raised, or closed because no gap is left or a newer list replaces it.",
+    meaning: "The one notice that lists every gap was raised, or closed because no gap is left or a newer list replaces it. " +
+      "`undelivered`: the open notices could not be read, so it is raised again within the hour.",
     writer: ["runFleetStandardPass"],
-    outcomes: ["raised", "closed"],
+    outcomes: ["raised", "closed", "undelivered"],
   },
   {
     step: "fleet_standard.failed",

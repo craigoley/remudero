@@ -37,7 +37,8 @@ const REVIEW_CHECK = "remudero-review";
 /** The fleet's GitHub App, the one source a pinned review status may come from. */
 const REVIEW_APP_ID = 4648213;
 
-interface RequiredCheck { name: string; appId: number | undefined }
+/** `appId` is null when any app may report the check, and undefined when GitHub names the check but not its source. */
+interface RequiredCheck { name: string; appId: number | null | undefined }
 interface WorkflowFile { name: string; uses: string[]; languages: string[]; runs: string[]; scheduled: boolean; untimedJobs: string[] }
 export interface RepositoryFacts {
   owner: string; repo: string;
@@ -62,13 +63,19 @@ const security = (f: RepositoryFacts, key: string, missing: string): Finding =>
   met(object(object(f.settings.security_and_analysis)[key]).status, "enabled", missing);
 const some = (found: readonly string[], missing: string): Finding => found.length === 0 || `${missing}: ${[...new Set(found)].join(", ")}`;
 
+/** A check from a wrong source is a gap; without one, a check whose source GitHub does not name leaves the point unknown. */
+const sourced = (checks: readonly RequiredCheck[], right: (appId: number | null) => boolean, missing: string): Finding => {
+  const wrong = some(checks.filter((c) => c.appId !== undefined && !right(c.appId)).map((c) => c.name), missing);
+  return wrong === true && checks.some((c) => c.appId === undefined) ? undefined : wrong;
+};
+
 export const FLEET_STANDARD_POINTS: readonly StandardPoint[] = [
   { id: "required-ci", check: (f) => f.requiredChecks && (f.requiredChecks.some((c) => c.name !== REVIEW_CHECK) || "no CI check is required on the default branch") },
   { id: "required-review", check: (f) => f.shadow || (f.requiredChecks && (f.requiredChecks.some((c) => c.name === REVIEW_CHECK) || `${REVIEW_CHECK} is not a required check`)) },
-  { id: "ci-source", check: (f) => f.requiredChecks && some(f.requiredChecks.filter((c) => c.name !== REVIEW_CHECK && c.appId === undefined).map((c) => c.name),
-    "any app or person can report these required checks") },
-  { id: "review-source", check: (f) => f.requiredChecks && (f.requiredChecks.every((c) => c.name !== REVIEW_CHECK || c.appId === REVIEW_APP_ID) ||
-    `${REVIEW_CHECK} is accepted from a source other than the fleet's app`) },
+  { id: "ci-source", check: (f) => f.requiredChecks && sourced(f.requiredChecks.filter((c) => c.name !== REVIEW_CHECK),
+    (id) => id !== null, "any app or person can report these required checks") },
+  { id: "review-source", check: (f) => f.requiredChecks && sourced(f.requiredChecks.filter((c) => c.name === REVIEW_CHECK),
+    (id) => id === REVIEW_APP_ID, "accepted from a source other than the fleet's app") },
   { id: "auto-merge", check: (f) => met(f.settings.allow_auto_merge, true, "auto-merge is off") },
   { id: "branch-cleanup", check: (f) => met(f.settings.delete_branch_on_merge, true, "a merged branch is not deleted") },
   { id: "squash-message", check: (f) => met(f.settings.squash_merge_commit_message, "COMMIT_MESSAGES", "a squash merge does not keep the commit messages") },
@@ -168,12 +175,17 @@ export async function readRepositoryFacts(readJson: ReadJson, fullName: string, 
   const text = (key: string) => present(key) ? String(object(files[key]).text) : undefined;
 
   const fromRules = rules.map(object).filter((r) => r.type === "required_status_checks")
-    .flatMap((r) => array(object(r.parameters).required_status_checks)).map(object).map((c) => ({ name: String(c.context), appId: c.integration_id }));
+    .flatMap((r) => array(object(r.parameters).required_status_checks)).map(object).map((c) => ({ name: String(c.context), appId: c.integration_id ?? null }));
   const protection = object(branch.protection).required_status_checks;
-  const fromProtection = array(object(protection).checks).map(object).map((c) => ({ name: String(c.context), appId: c.app_id }));
+  const listed = array(object(protection).checks).map(object).map((c) => ({ name: String(c.context), appId: c.app_id ?? null }));
+  // `contexts` holds the same names without their source. Alone, it still shows what is required.
+  const bare = array(object(protection).contexts).map(String).filter((name) => !listed.some((c) => c.name === name)).map((name) => ({ name, appId: undefined }));
   // GitHub enforces both lists, so a check pinned in either one is pinned.
-  const checks = new Map<string, number | undefined>();
-  for (const { name, appId } of [...fromRules, ...fromProtection]) checks.set(name, typeof appId === "number" ? appId : checks.get(name));
+  const checks = new Map<string, RequiredCheck["appId"]>();
+  for (const { name, appId } of [...fromRules, ...listed, ...bare]) {
+    if (typeof appId === "number") checks.set(name, appId);
+    else if (typeof checks.get(name) !== "number") checks.set(name, appId === undefined ? undefined : checks.has(name) ? checks.get(name) : null);
+  }
   return {
     owner, repo, shadow, settings,
     requiredChecks: branch.protection === undefined && fromRules.length === 0 ? undefined : [...checks].map(([name, appId]) => ({ name, appId })),
@@ -186,6 +198,7 @@ export async function readRepositoryFacts(readJson: ReadJson, fullName: string, 
 }
 
 interface StandardState {
+  /** `retry`: a repository could not be read, or the notice could not be raised. */
   lastPassMs?: number; registry?: string; retry?: boolean;
   /** Gaps by repository, then point. A repository or point that is unknown today keeps yesterday's. */
   gaps: Record<string, Record<string, string>>;
@@ -209,7 +222,7 @@ function readState(stateDir: string): StandardState {
 }
 const digest = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
 
-/** Once a day, at once when the registry changed, and within the hour while a repository could not be read. */
+/** Once a day, at once when the registry changed, and within the hour while a repository could not be read or a notice not raised. */
 export function fleetStandardDue(ports: Pick<FleetStandardPorts, "stateDir" | "registryText">, clock: Clock = systemClock): boolean {
   const registry = ports.registryText();
   if (registry === undefined) return false;
@@ -295,6 +308,13 @@ export async function runFleetStandardPass(ports: FleetStandardPorts): Promise<v
   }
   if (!added) return;
   const url = ports.escalate(gapNotice(state.gaps, clock.iso().slice(0, 10)));
+  if (url === "") {
+    // The open notices could not be read, so nothing was raised. The next hour tries again.
+    state.retry = true;
+    save();
+    ports.log(FLEET_STANDARD_NOTICE_STEP, { outcome: "undelivered", gaps: items.length });
+    return;
+  }
   state.notice = { url, items };
   save();
   ports.log(FLEET_STANDARD_NOTICE_STEP, { outcome: "raised", issue_url: url, gaps: items.length });

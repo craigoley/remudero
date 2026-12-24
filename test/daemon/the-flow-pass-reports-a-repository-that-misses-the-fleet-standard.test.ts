@@ -67,7 +67,7 @@ function world(t: FixtureScope, repos: Record<string, FakeRepo>, registry = `ins
   const closed: string[] = [];
   const broken = new Set<string>();
   const reads: string[] = [];
-  const box = { registry: registry as string | undefined };
+  const box = { registry: registry as string | undefined, undeliverable: false };
   const readJson = async (args: string[]): Promise<unknown> => {
     reads.push(args[1]!);
     assert.equal(args.some((a) => /^-X|--method|mutation/.test(a)), false, "the pass only reads");
@@ -88,7 +88,7 @@ function world(t: FixtureScope, repos: Record<string, FakeRepo>, registry = `ins
   };
   const sinks = {
     registryText: () => box.registry,
-    escalate: (e: ActionsMinutesNotice) => { notices.push(e); return `https://github.com/acme/private/issues/${notices.length}`; },
+    escalate: (e: ActionsMinutesNotice) => { if (box.undeliverable) return ""; notices.push(e); return `https://github.com/acme/private/issues/${notices.length}`; },
     closeIssue: (url: string, comment: string) => { closed.push(`${url.split("/").at(-1)} ${comment}`); },
   };
   const log = (step: string, extra: Record<string, unknown> = {}) => { events.push({ step, fields: extra }); };
@@ -148,6 +148,21 @@ test("W1-T18666 criterion 1: the other forms of a met or missed point are read t
   rules.repos[SITE]!.workflows["osv-scanner.yml"] = "on: {schedule: [{cron: 1 2 * * *}]}\njobs: {scan: {timeout-minutes: 5, steps: [{run: ./osv-scanner --recursive .}]}}";
   await rules.pass();
   assert.deepEqual(rules.gaps(), [[]], "a ruleset and a downloaded scanner count too");
+
+  // Names alone still show what is required. Their source stays unknown, unless a ruleset names it.
+  const names = world(t, { [SITE]: good() });
+  names.repos[SITE]!.protection = { required_status_checks: { contexts: ["ci", "remudero-review"] } };
+  await names.pass();
+  assert.deepEqual(names.gaps(), [[]]);
+  const unknown = () => (names.fields(FLEET_STANDARD_REPORT_STEP).at(-1)!.repositories as Array<{ unknown: string[] }>)[0]!.unknown;
+  assert.deepEqual(unknown(), ["ci-source", "review-source"]);
+  names.repos[SITE]!.rules = rules.repos[SITE]!.rules;
+  await names.pass(START + 24 * HOUR);
+  assert.deepEqual([names.gaps(), unknown()], [[[]], []]);
+  names.repos[SITE]!.rules = [];
+  names.repos[SITE]!.protection = { required_status_checks: { contexts: ["ci"], checks: [{ context: "ci", app_id: null }] } };
+  await names.pass(START + 48 * HOUR);
+  assert.deepEqual(names.gaps(), [["required-review", "ci-source"]], "a check that any app may report is a gap, listed twice or not");
 
   const h = world(t, { [SITE]: good(), [APP]: good() });
   delete h.repos[SITE]!.workflows["codeql.yml"];
@@ -239,6 +254,8 @@ test("W1-T18666 criterion 5: one notice lists every gap, a new gap replaces it, 
   h.repos[APP]!.settings.delete_branch_on_merge = false;
   await h.pass();
   assert.equal(h.notices[0]!.summary, "2 gaps between the managed repositories and the fleet standard");
+  const listed = (i: number) => h.notices[i]!.detail.split("\n").filter((l) => /:$|^- /.test(l));
+  assert.deepEqual(listed(0), [`${SITE}:`, "- auto-merge: auto-merge is off", `${APP}:`, "- branch-cleanup: a merged branch is not deleted"]);
   await h.pass(START + 24 * HOUR);
   h.repos[APP]!.settings.delete_branch_on_merge = true;
   await h.pass(START + 48 * HOUR);
@@ -249,11 +266,24 @@ test("W1-T18666 criterion 5: one notice lists every gap, a new gap replaces it, 
   await h.pass(START + 72 * HOUR);
   assert.equal(h.notices.length, 2);
   assert.deepEqual(h.closed, ["1 A new gap appeared. A newer notice lists all of them."]);
+  assert.deepEqual(listed(1), [`${SITE}:`, "- auto-merge: auto-merge is off", `${APP}:`, "- squash-message: a squash merge does not keep the commit messages"], "the old gap is listed again beside the new one");
   Object.assign(h.repos, { [SITE]: good(), [APP]: good() });
   await h.pass(START + 96 * HOUR);
   assert.deepEqual(h.closed.slice(1), ["2 Every managed repository meets the standard again."]);
   assert.deepEqual(h.fields(FLEET_STANDARD_NOTICE_STEP).map((f) => f.outcome), ["raised", "closed", "raised", "closed"]);
   assert.equal(h.fields(FLEET_STANDARD_REPORT_STEP).at(-1)!.outcome, "met");
+
+  // A notice that could not be raised is not taken for a raised one: the same gap is told within the hour.
+  const late = world(t, { [SITE]: good() });
+  late.repos[SITE]!.settings.allow_auto_merge = false;
+  late.box.undeliverable = true;
+  await late.pass();
+  assert.deepEqual(late.fields(FLEET_STANDARD_NOTICE_STEP).map((f) => f.outcome), ["undelivered"]);
+  assert.equal(late.due(START + HOUR), true);
+  late.box.undeliverable = false;
+  await late.pass(START + HOUR);
+  assert.equal(late.notices.length, 1);
+  assert.equal(late.due(START + 2 * HOUR), false);
 });
 
 test("W1-T18666 criterion 6: the self flow pass runs the check, a managed pass never does, and a failure holds nothing else", async (t) => {
