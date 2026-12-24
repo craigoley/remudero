@@ -328,7 +328,9 @@ const sameInterval = (intervalMs: number) => intervalMs;
 
 /** The flow garden reports once a UTC day; an hourly due probe finds the new day without a child per poll. */
 const FLOW_DUE_PROBE_INTERVAL_MS = 60 * 60 * 1000;
-const PAPERCUTS_DEFERRAL_RETRY_MS = 5 * 60_000;
+/** W1-T18678: how soon a garden refused a start asks again when its next regular turn is further away. MEASURED 2026-12-24:
+ *  the scout asked once an hour, was refused 13 times in 14 h and never ran; gardens that ask every minute got 3 to 8 starts. */
+const DEFERRAL_RETRY_MS = 5 * 60_000;
 
 /** Recover the efficiency pass's measured history and filings if its local state is lost. */
 export function efficiencyReceipts(rows: readonly Record<string, unknown>[]) {
@@ -595,7 +597,10 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       const finishedMs = clock.now();
       let dueIntervalMs: number | undefined;
       if (deferred) {
-        scheduleDeferredRetry(finishedMs);
+        // Re-ask for the same due period without moving the timer. A garden whose regular turn comes sooner waits for that.
+        // A refused ask did not start, so the garden's minimum gap between starts holds the re-ask no longer than the retry.
+        lastStartMs = Math.min(lastStartMs, finishedMs + DEFERRAL_RETRY_MS - schedule.minIntervalMs);
+        scheduleRetry(finishedMs, DEFERRAL_RETRY_MS);
       } else {
         if (lastCompletionMs !== undefined && periodFirstAskMs !== undefined) {
           dueIntervalMs = Math.max(0, periodFirstAskMs - lastCompletionMs);
@@ -697,10 +702,6 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     }, delayMs);
     timer.unref?.();
     deferredRetry = { at, timer };
-  };
-  const scheduleDeferredRetry = (finishedMs: number): void => {
-    // Re-ask for the same due period after boot pressure eases, without moving the hourly timer.
-    if (name === "papercuts") scheduleRetry(finishedMs, PAPERCUTS_DEFERRAL_RETRY_MS);
   };
   tick();
   const timer = setInterval(tick, timerIntervalMs);

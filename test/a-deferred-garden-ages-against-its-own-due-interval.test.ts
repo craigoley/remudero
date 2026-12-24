@@ -7,11 +7,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { mock, test } from "node:test";
+import { mock, test, type TestContext } from "node:test";
 
 import { ENFORCE_ADMIT_STEP, ENFORCE_DEFER_STEP, resetMemoryAdmissionStateForTests, type AdmissionPorts, type AdmissionRequest } from "#src/lib/host-memory-admission.js";
 import type { HostMemoryReading, ReadingEntry } from "#src/lib/host-memory-ledger.js";
-import { childGardenPassSpawn, gardenCadenceWithCarried, startGardenOffLoop, type GardenDeferral, type GardenPassOutcome } from "#src/lib/garden-registry.js";
+import { childGardenPassSpawn, gardenCadenceWithCarried, startGardenOffLoop, type GardenDeferral, type GardenPassOutcome, type RegisteredGardenName } from "#src/lib/garden-registry.js";
 import { createGardenerRuntimeWriter, readGardenerRuntime, type GardenerRuntimeEvent } from "#src/lib/gardener-runtime.js";
 import { resetShadowMemoryStateForTests, type HostMemoryBudgetPolicy } from "#src/lib/host-memory-shadow.js";
 import type { LedgerLine } from "#src/lib/ledger.js";
@@ -253,7 +253,7 @@ test("papercuts retries a deferred pass before its next hourly check", async t =
   assert.equal(dueChecks, asks.length, "every retry used the regular due probe");
 });
 
-test("the papercuts admission retry stops with its loop and leaves other gardens hourly", async t => {
+test("an admission retry stops with its own loop and leaves the other loops running", async t => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   let now = NOW;
   const starts: string[] = [];
@@ -273,18 +273,62 @@ test("the papercuts admission retry stops with its loop and leaves other gardens
   const dueChecks = Object.fromEntries(events.filter(event => event.phase === "idle").map(event => [event.name, event.nextDueAt]));
   assert.deepEqual(dueChecks, {
     papercuts: new Date(NOW + 5 * TICK_MS).toISOString(),
-    flow: new Date(NOW + 60 * TICK_MS).toISOString(),
-  }, "papercuts must have a pending short retry to cancel");
+    flow: new Date(NOW + 5 * TICK_MS).toISOString(),
+  }, "both must have a pending short retry, one of them to cancel");
   papers.stop();
 
   now += 5 * TICK_MS;
   t.mock.timers.tick(5 * TICK_MS);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(starts, ["papercuts", "flow"]);
+  assert.deepEqual(starts, ["papercuts", "flow", "flow"]);
+  flow.stop();
   now += 55 * TICK_MS;
   t.mock.timers.tick(55 * TICK_MS);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(starts, ["papercuts", "flow", "flow"]);
+  assert.deepEqual(starts, ["papercuts", "flow", "flow"], "a stopped loop asks no more");
+});
+
+/** Ask minutes of one garden over its first `minutes`, its first `refusals` asks refused and every later pass completed. */
+async function askMinutes(t: TestContext, name: RegisteredGardenName, refusals: number, minutes: number): Promise<number[]> {
+  let now = NOW;
+  const asks: number[] = [];
+  const loop = startGardenOffLoop(name, TICK_MS, {
+    clock: clockOf(() => now), log: () => undefined,
+    spawnPass: async (_name, _args, signal) => {
+      asks.push((now - NOW) / TICK_MS);
+      if (asks.length <= refusals) return { kind: "deferred", reason: "memory-budget-shortfall" };
+      signal.admitted?.();
+      return 0;
+    },
+  });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    for (let minute = 0; minute < minutes; minute++) {
+      now += TICK_MS;
+      t.mock.timers.tick(TICK_MS);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  } finally {
+    loop.stop();
+  }
+  return asks;
+}
+
+test("a refused garden with a long turn asks again after five minutes", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  for (const name of ["scout", "overseer", "flow", "fix-lane"] as const) {
+    assert.deepEqual(await askMinutes(t, name, 2, 60), [0, 5, 10, 60], `${name} asks again until it runs, then keeps its hourly turn`);
+  }
+  for (const name of ["efficiency", "issue-revalidation"] as const) {
+    assert.deepEqual(await askMinutes(t, name, 2, 60), [0, 5, 10], `${name} keeps its 60 minute gap after the run at minute 10`);
+  }
+  assert.deepEqual(await askMinutes(t, "inbox", 2, 29), [0, 5, 10], "a run starts the minimum gap again");
+  assert.deepEqual(await askMinutes(t, "host-resource", 2, 40), [0, 5, 10, 40], "its 30 minute gap counts from the run, not from a refusal");
+});
+
+test("a refused garden with a turn every minute still asks at its next turn", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  assert.deepEqual(await askMinutes(t, "gate", 5, 5), [0, 1, 2, 3, 4, 5]);
 });
 
 test("papercuts uses the hourly check when it comes first", async t => {
