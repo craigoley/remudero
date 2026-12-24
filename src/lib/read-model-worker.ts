@@ -2774,6 +2774,10 @@ export function threadViews(opts: {
   const busy = new WeakSet<Worker>();
   let lastReadAt = clock.now();
   let comparison: ComparisonWake | undefined;
+  // W1-T18641: the keys the running heavy thread has built since it started. The fast lane's copy of any other heavy key is an old body.
+  const freshHeavy = new Set<string>();
+  // The requests of samples that were not compared, by key: the next sample brings them, so the traffic bound still counts them.
+  const uncompared = new Map<string, number>();
   let compareDueAt = lastReadAt + READ_MODEL_COMPARE_EVERY_MS;
   let viewModes: Record<string, ViewSwitchMode> = {};
   let status: ReadModelBodyEntry | undefined;
@@ -2795,6 +2799,7 @@ export function threadViews(opts: {
     if (selectedRegistryIntent === undefined) delete data.selectedRegistryIntent;
     const spawned = lane === fast ? spawnViews(opts.workerUrl, data) : spawnHeavyViews(opts.workerUrl, data);
     lane.worker = spawned;
+    if (lane === heavy) freshHeavy.clear();
     lane.building = undefined;
     lane.holds = undefined;
     spawned.unref();
@@ -2831,10 +2836,16 @@ export function threadViews(opts: {
       if (msg.type === "body" && msg.entry.view === READ_MODEL_STATUS_VIEW) status = msg.entry;
       if (msg.type === "body" && lane === heavy) {
         fast.worker?.postMessage({ type: "peer", entry: msg.entry } satisfies ReadModelViewsInput);
-        if (lane.worker === spawned) noteBuilt(msg.entry);
+        if (lane.worker === spawned) {
+          freshHeavy.add(sampleId(msg.entry.view, msg.entry.key));
+          noteBuilt(msg.entry);
+        }
       }
       // A key the heavy lane dropped leaves the fast lane's peer copies too, so a later warming never posts it again.
-      if (msg.type === "drop" && lane === heavy) fast.worker?.postMessage({ type: "peer_drop", view: msg.view, key: msg.key } satisfies ReadModelViewsInput);
+      if (msg.type === "drop" && lane === heavy) {
+        if (lane.worker === spawned) freshHeavy.delete(sampleId(msg.view, msg.key));
+        fast.worker?.postMessage({ type: "peer_drop", view: msg.view, key: msg.key } satisfies ReadModelViewsInput);
+      }
       if (lane.wokeAt !== undefined && lane.worker === spawned && (msg.type === "body" || (msg.type === "view_unit" && msg.phase === "end"))) {
         opts.log("read_model.view_lane_restarted", { lane: lane.name, firstPaintMs: clock.now() - lane.wokeAt, units: heavyUnits.size, ...(lane.wokeFor ? { reason: lane.wokeFor } : {}) });
         lane.wokeAt = lane.wokeFor = undefined;
@@ -3020,12 +3031,20 @@ export function threadViews(opts: {
       const owner = heavyUnits.has(JSON.stringify([request.view, undefined]))
         || heavyUnits.has(JSON.stringify([request.view, instance])) ? heavy : fast;
       const prepare = owner === heavy && request.legacy === undefined && request.paired === undefined;
-      if (comparison?.views.has(request.view)) {
-        const id = sampleId(request.view, request.key), before = comparison.held.get(id);
-        if (prepare && !comparison.keys.has(id)) return void comparison.held.set(id, { ...request, requests: request.requests + (before?.requests ?? 0) });
-        if (request.legacy && !request.legacy.unready) noteCompared(request.view, request.key);
+      const id = sampleId(request.view, request.key);
+      if (prepare && comparison?.views.has(request.view) && !comparison.keys.has(id)) {
+        const before = comparison.held.get(id);
+        return void comparison.held.set(id, { ...request, requests: request.requests + (before?.requests ?? 0) });
       }
-      send({ type: prepare ? "shadow-prepare" : "shadow", request }, [prepare ? heavy : fast]);
+      // W1-T18641: with no thread there is no fresh body, and serve's own legacy side would be compared with the fast lane's old copy.
+      if (owner === heavy && request.paired === undefined && (!heavy.worker || (!prepare && !freshHeavy.has(id)))) {
+        if (request.requests > 0) uncompared.set(id, (uncompared.get(id) ?? 0) + request.requests);
+        return;
+      }
+      if (request.legacy && !request.legacy.unready) noteCompared(request.view, request.key);
+      const requests = request.requests + (uncompared.get(id) ?? 0);
+      uncompared.delete(id);
+      send({ type: prepare ? "shadow-prepare" : "shadow", request: { ...request, requests } }, [prepare ? heavy : fast]);
     },
     accept: (built) => send({ type: "bodies", built }, [fast]),
     snapshot: (write) => send({ type: "snapshot", snapshot: write }),
