@@ -2,11 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Manifest = { files: Record<string, number> };
-const { shardSlice, deriveCandidates, runnableCandidates } = (await import(pathToFileURL(join(REPO_ROOT, "scripts", "clock-sweep.mjs")).href)) as {
+const { shardSlice, deriveCandidates, runnableCandidates } = (await import("#scripts/clock-sweep.mjs")) as {
   shardSlice: (suites: string[], i: number, n: number, manifest?: Manifest) => string[];
   deriveCandidates: () => string[];
   runnableCandidates: (candidates: string[]) => string[];
