@@ -302,7 +302,10 @@ export async function clusterRefusalReasons(opts: {
     const excerpts = [...latest].map(([taskId, row]) => ({ taskId,
       excerpt: String(row.report_excerpt ?? row.reason ?? "report unavailable") }));
     result.taskCount = excerpts.length;
-    result.holdAges = measureHoldAges(rows, await ports.shards(), nowMs, await ports.taskStates?.());
+    const shards = await ports.shards();
+    result.holdAges = measureHoldAges(rows, shards, nowMs);
+    // Task states cost a GitHub read of merged PRs, so they are read only when a hold looks overdue.
+    if (result.holdAges.some(age => age.overdue.length > 0)) result.holdAges = measureHoldAges(rows, shards, nowMs, await ports.taskStates?.());
     const priorIds = new Set<string>();
     for (const row of prior) {
       const saved = row.refusal_clusters as RefusalClusterResult;

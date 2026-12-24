@@ -77,6 +77,18 @@ test("W1-T17658 criterion 2: a hold whose task left the queue is never overdue",
   assert.doesNotMatch(opened[0]!, /DAEMON|gone|shipped/);
 });
 
+test("W1-T17658: with no overdue hold, the merged pull requests are never read", async () => {
+  let reads = 0;
+  const ports: RefusalClusterPorts = {
+    rows: async () => history([]), shards: async () => [], taskStates: async () => { reads++; return queued(); },
+    judge: async () => "[]", openIssues: async () => [], escalate: async () => "https://example.test/issues/1",
+  };
+  const run = await clusterRefusalReasons({ cwd: "/unused", stateDir: "/unused", now, windowMs: 60_000, ports });
+  assert.equal(run.status, "measured");
+  assert.equal(run.holdAges[2]!.resolvedCount, 3);
+  assert.equal(reads, 0);
+});
+
 test("W1-T17658 invariant: a live hold past the bound is still overdue", () => {
   const rows = history(["live-task"]);
   const before = overdue(rows);
