@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn as spawnChild, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -281,4 +281,29 @@ test("W1-T18318 criterion 6: the fast tier keeps its per-test timeout and force-
       assert.ok(args.includes("--test-force-exit"));
     }
   }
+});
+
+test("W1-T18318 criterion 7: the retry wrapper keeps a shard cut at its deadline red", (t) => {
+  const stallsOnce = (marker: string) => `import { existsSync, writeFileSync } from "node:fs";
+test("stalls once", async () => {
+  if (existsSync(${JSON.stringify(marker)})) return;
+  writeFileSync(${JSON.stringify(marker)}, "");
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+});`;
+  const { dir: seen } = ownedFixtureDir(t, "fast-deadline-seen");
+  const marker = join(seen, "stalled");
+  const repo = fixture(t, { "test/a-done.test.ts": PASS, "test/b-stalls-once.test.ts": stallsOnce(marker) });
+  const { env, argv } = repo.setup({ budget: 10_000, env: { TEST_RETRY: "1", TEST_RETRY_BUDGET_SECONDS: "", GITHUB_STEP_SUMMARY: "", RUNNER_TEMP: join(repo.dir, "tmp") } });
+  const wrapped = () => {
+    const run = spawnSync(process.execPath, [join(REPO_ROOT, "scripts/test-with-retry.mjs"), process.execPath, ENTRY, ...argv],
+      { cwd: repo.dir, env, encoding: "utf8", timeout: 90_000, killSignal: "SIGKILL" });
+    assert.ifError(run.error);
+    return { status: run.status, output: run.stdout + run.stderr };
+  };
+  const cut = wrapped();
+  assert.ok(existsSync(marker), "control: the first pass reached the stall, so a second pass would go green");
+  assert.equal(cut.status, 1, cut.output);
+  assert.match(cut.output, /^FLAKE-RETRY: declined retry — the shard reached its own deadline/m);
+  assert.match(cut.output, /UNREPORTED FILE test\/b-stalls-once\.test\.ts/);
 });
