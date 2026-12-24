@@ -2481,9 +2481,11 @@ function ciFrictionBelowCost(key: string, costFloor: CiFrictionPayback | undefin
  * not worth a fix, so it is neither drafted nor sent to a person; it stays priced in every scorecard, and is drafted as
  * soon as it has cost more, which a small steady cause reaches too. A remedy whose merged pull request is not known (its
  * record's status is all that says it merged) or has no recorded opening is unmeasured; so is the cost, below the
- * minimum number of measured remedies: no floor.
+ * minimum number of measured remedies: no floor. `isRemedy` picks the gardener's own remedies by origin; the flow ladder
+ * passes its own (W1-T18370).
  */
-export function ciFrictionRemedyCostFloor(records: readonly LedgerRecord[], tasks: ReadonlyArray<CiFrictionRemedyTask & CiFrictionMergedPr>): CiFrictionCostFloor | undefined {
+export function ciFrictionRemedyCostFloor(records: readonly LedgerRecord[], tasks: ReadonlyArray<CiFrictionRemedyTask & CiFrictionMergedPr>,
+  isRemedy = (origin: string) => parseCiFrictionOrigin(origin) !== undefined): CiFrictionCostFloor | undefined {
   const opened = new Map<string, number>();
   for (const row of records) {
     if (row.step !== "pr.opened") continue;
@@ -2497,7 +2499,7 @@ export function ciFrictionRemedyCostFloor(records: readonly LedgerRecord[], task
   const minutes = tasks.flatMap((task) => {
     const from = task.mergedPr === undefined ? undefined : opened.get(`${task.id}#${task.mergedPr}`);
     const to = Date.parse(task.mergedAt ?? "");
-    return parseCiFrictionOrigin(task.origin) !== undefined && from !== undefined && to > from ? [(to - from) / 60_000] : [];
+    return isRemedy(task.origin) && from !== undefined && to > from ? [(to - from) / 60_000] : [];
   });
   const median = medianCount(minutes);
   return median === undefined || minutes.length < CI_FRICTION_COST_FLOOR_MIN_REMEDIES ? undefined
