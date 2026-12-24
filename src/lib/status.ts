@@ -917,6 +917,8 @@ export type LedgerLines = Array<Record<string, unknown>> & {
   /**
    * Whether the ledger FILE existed for this read. `false` is the ONLY thing distinguishing "there is no ledger
    * at this path" from "the ledger is there and has nothing to say" — both return an empty array (the same
+   * defect `torn` was added for, W1-T206). NOT SET BY AN INJECTED READER, so `undefined` reads as "did not
+   * report presence", never "absent". Why: a dead daemon and an absent ledger both read `daemonLive: undefined`
    */
   readonly present: boolean;
 };
@@ -932,6 +934,7 @@ function withReadMeta(out: Array<Record<string, unknown>>, torn: number, present
 /** PRIMARY CONTROL: how far back {@link readLedgerUnionBounded} reads, as rotations stamped within this long of
  *  the newest. It replaced a 24-FILE cap, which covered about a week only because every rotation re-copied the
  *  same week-long retained core (adjacent archives shared 99.3% of rows, 2026-09-23); archives holding only new
+ *  rows would shrink 24 files to about an hour. A week is what those 24 files held: their oldest row was 6-8
  *  days back. */
 export const STATUS_BOARD_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -944,6 +947,10 @@ export const STATUS_BOARD_MIN_ROTATIONS = 24;
 /**
  * Every task id the ledger has EVER recorded merge credit for, across all three ledger forms, newest-first,
  * stopping as soon as every candidate resolves. NO FILE CAP: a credit it misses re-credits the task, and a
+ * count of archives says nothing about how far back they reach. WHY THIS EXISTS: asking the same question of the live file
+ * alone assumes registering a credit step stops rotation dropping it. THAT BELIEF IS FALSE — registration stops
+ * a step being shed COMPLETELY and says nothing about the per-step row cap, so older credit leaves the live
+ * file, the task is re-credited, and the fresh row evicts another. Why: docs/forensics/status.md
  */
 export function readMergeCreditedTaskIds(
   path: string,
@@ -982,6 +989,8 @@ export function readMergeCreditedTaskIds(
   const fsDeps = statusLedgerUnionFsDeps(ledgerFs, opts);
   // A rotation is written once, so its credit rows are parsed once and answered from a memo; an unmemoized
   // or changed rotation is parsed inline, exactly as before. Each open PR's resequence check
+  // (buildOpenPrViews) used to re-parse the whole corpus per PR. Its own memo, not the async scan's: a
+  // memo this warmed would let that scan skip the load that gives the event loop its turn.
   const pass = syncCreditScanMemo.pass({ parseMissing: true });
   const read = readLedgerUnionRecordsSync(
     dirname(path),
@@ -1166,6 +1175,9 @@ export async function readLedgerUnionMemoized(path: string, memo: LedgerRotation
 /**
  * THE LIVE FILE ALONE — one path, opened, parsed, returned; it never resolves rotations. THAT MAKES A BARE CALL
  * AMBIGUOUS AT THE CALL SITE (W1-T1262), since a live read and "the first step of a union read" are the SAME
+ * call, so every call — checked by {@link ledgerReadIntentViolations} — must declare `ledger-read-intent: live`
+ * or `ledger-read-intent: union` on the same line or the one above. A torn line is LOUD in TWO ways (W1-T206):
+ * stderr for a human, and `.torn` for a consumer with no stderr, where the old fabricated-`{}` told neither.
  */
 export function readLedgerLines(
   path: string, ledgerFs: LedgerFsDeps = realLedgerFs, onTorn?: (raw: string) => void, keep?: (line: string) => boolean,
@@ -1381,6 +1393,9 @@ function fromPrState(state: string): { status: TaskStatus; merged: boolean } {
 /**
  * ONE PASS OVER THE LEDGER, SHARED BY EVERY PER-TASK HELPER (R-23). The ledger is already read once (W1-T187),
  * but each of the ten helpers then walks that whole array once per task. BUCKETED ON THE TWO ID FIELDS, NOT
+ * ONE: nine helpers filter on `task_id` but one filters on `task`. Each helper re-filters its own bucket, so
+ * the bucket need only be a SUPERSET in ledger order — which makes the substitution an identity, and a drifted
+ * index falls back to a full scan. Why: 776 ms per projection at 1,393 tasks x 29,567 rows
  */
 export interface LedgerIndex {
   /** The exact array this index was built over — identity-compared, never re-read. */
@@ -1576,6 +1591,8 @@ export const DEFAULT_MAX_TASK_DISPATCHES = 5;
 /**
  * Does this ledger line record a MERGE CREDIT for its task? ONE DEFINITION, TWO CONSUMERS: the defect it was
  * extracted for is two mechanisms holding the same fact and never comparing notes. CORRECTED 2026-08-13 — this
+ * comment used to conclude "so rotation cannot drop either out from under a reader", AND THAT WAS FALSE; it is
+ * the belief that hid a live defect for months. "Was this EVER credited" needs {@link readMergeCreditedTaskIds}.
  */
 export function isMergeCreditLine(line: Record<string, unknown>): boolean {
   return line.step === "verdict.merged" || (line.step === "verdict" && line.verdict === "merged");
@@ -1584,6 +1601,8 @@ export function isMergeCreditLine(line: Record<string, unknown>): boolean {
 /** W1-T2425: seed the prior count across rotation plus restart; per-invocation Maps miss that case.
  *  Trap: W1-T1279 stayed refused for 84 hours, then a restart mistook the shortened ledger for progress.
  *  Resets use `task_id`; daemon refusals carry the task elsewhere. Keep both keys and inline step
+ *  literals: the rotation test scans consumer text, so replacing literals with symbols blinds it.
+ *  W1-T4691: attributable `dispatch.breaker_released` (`rmd release`) joins PR/merge resets without
  *  archive reads. A halted task cannot open a new PR; without this reset it could never resume. */
 export function seedCountFromCircuitBreak(
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -1643,6 +1662,10 @@ function latestLedgerTsMs(lines: ReadonlyArray<Record<string, unknown>>): number
 /** W1-T3523: orphaned historical run_ids have only their own `run.start` and exceed
  *  {@link DEFAULT_LIVENESS_BOUND_MS}, the same bound {@link deriveStatus} uses. Quiet is not stale:
  *  a start ten seconds behind ledger "now" still counts as running.
+ *  Derive from existing rows via {@link latestLedgerTsMs}; no writer/schema change needed.
+ *  Missing run_id (pre-W1-T2423), start timestamp, or ledger "now" means unknown stays counted
+ *  by {@link dispatchesWithoutNewOwnedPr}; malformed rows never buy extra dispatches.
+ *  Evidence, 2026-09-13: 97/203 runs (47%) had only a start. deploy/recycle-container.sh's
  *  `docker stop` kills process-probed workers before they can write another row. */
 export function orphanedRunIds(
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -1660,6 +1683,10 @@ export function orphanedRunIds(
 /** P29(ii): starts since the latest owned `pr.opened` or {@link isMergeCreditLine} reset.
  *  Merge resets prevent slug-branch tasks reading merged to backfill but stalled here;
  *  docs/forensics/status.md#second-pass-2026-09-06. Successful loops belong to {@link dispatchesEver}.
+ *  Exclude W1-T2423 preflight refusals and W1-T3523 {@link orphanedRunIds}: host death must not
+ *  spend task budget. Any other run-produced row defeats orphan status; only recognized infrastructure
+ *  refusals can then exclude it. Unrecognized failures count.
+ *  W1-T4691: attributable `dispatch.breaker_released` resets halted tasks without a new PR;
  *  {@link seedCountFromCircuitBreak} handles the cross-restart half. */
 interface DispatchStreakTally {
   count: number;
@@ -1672,10 +1699,12 @@ interface DispatchStreakTally {
 /** `taskId`'s rows in timestamp order. A rotation union is live-first, then newest-first
  *  ({@link readLedgerUnionBounded}), and the streak resets on the first forward-progress row it walks,
  *  so walking a union in input order counted archived dispatches AFTER a live reset (measured
+ *  2026-09-29: six released tasks still read circuit-broken). Already-ordered rows, and rows missing a
  *  `ts`, keep input order; the sort is stable. */
 function taskRowsInTimeOrder(rows: ReadonlyArray<Record<string, unknown>>, taskId: string): ReadonlyArray<Record<string, unknown>> {
   // Each rotation re-archives the rows the live file retained, so a union carries up to one copy per
   // archive (measured 2026-09-29: W1-T2982's 32 dispatches read as 1,584). One step for one run at
+  // one instant is one event, so its copies collapse here; rows without a ts or run_id are kept as they are.
   const seen = new Set<string>();
   const own = rows.filter((line) => {
     if (line.task_id !== taskId) return false;
@@ -1749,6 +1778,7 @@ export function dispatchesWithoutNewOwnedPr(
 /** True once `taskId` has been dispatched {@link DEFAULT_MAX_TASK_DISPATCHES} times with no new owned PR since
  *  — dispatch nothing further and escalate exactly once (P29(ii)). Re-derived FRESH from the ledger every call,
  *  so unlike an in-memory flip it PERSISTS across restarts, which is what the W1-T1 storm needed. `opts` reaches
+ *  {@link dispatchesWithoutNewOwnedPr}'s own {@link orphanedRunIds} clock/bound override — tests only; every
  *  real caller gets the wall clock and {@link DEFAULT_LIVENESS_BOUND_MS} untouched. */
 export function isDispatchBreakerTripped(
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -1763,6 +1793,12 @@ export function isDispatchBreakerTripped(
 /** SIBLING LIFETIME DISPATCH COUNTER (W1-T271). The streak counter resets on every `pr.opened` — correct for
  *  the failure IT guards, but BLIND BY CONSTRUCTION to a task that re-dispatches forever while merging a
  *  genuine no-op PR each time. This counts EVERY `run.start` and no step resets it.
+ *  Why: W1-T254 dispatched five times in eighty minutes, each merge resetting the streak counter
+ *
+ *  W1-T3523 design (ii): DELIBERATELY UNTOUCHED BY THE ORPHAN EXCLUSION ABOVE. This guards a DIFFERENT failure
+ *  — a task that keeps getting re-dispatched at all, streak resets notwithstanding — and an orphan dispatch is
+ *  still a dispatch by that measure: the host spent a worker slot on it whether or not the worker ever wrote a
+ *  second row. Excluding orphans here would let a task that reliably kills its own worker (an OOM, a poison
  *  input) re-dispatch forever with NOTHING counting it — exactly what this task's own rationale forbids. */
 export function dispatchesEver(
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -1870,6 +1906,7 @@ export const DEFAULT_MAX_TASK_ORPHANED_DISPATCHES = 5;
 /** WHAT {@link isOrphanFaultTripped} SAW — {@link DispatchBreakerDetail}'s host-fault sibling. `reason` is
  *  the text an escalation call site (mirroring `escalateCircuitBreak`/`escalateLifetimeCapExceeded`, both in
  *  lib/escalation-catalogue.ts, neither wired to this yet — see this task's PR body) would surface verbatim;
+ *  it names the HOST and the run_ids so an operator reading only a title can tell this apart from the
  *  per-task circuit breaker's own reason. */
 export interface OrphanFaultDetail {
   tripped: boolean;
@@ -1882,6 +1919,7 @@ export interface OrphanFaultDetail {
 /** {@link orphanedRunIds}, judged against a bound (design iii) — `taskId`'s worker has been killed by its
  *  host, with no evidence of ever running, at least `maxOrphanedDispatches` times. Never resets on `pr.opened`
  *  the way {@link dispatchesWithoutNewOwnedPr} does: a host that kills a worker five times and then happens to
+ *  let one succeed is still a host worth naming, so this counts every orphan `orphanedRunIds` finds, not a
  *  streak since the last success. */
 export function evaluateOrphanFault(
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -1929,6 +1967,8 @@ export function createDispatchBreakerCache(): DispatchBreakerCache {
 /**
  * One dispatch-breaker outcome. `"indeterminate"` fires instead of a false `"clear"` in the two cases where
  * trusting a fresh count would be trusting an ABSENCE as proof (W1-T206): the ledger file is gone after this
+ * cache has seen a nonzero count, or the fresh count is LOWER with no `pr.opened` line to explain the drop. The
+ * caller treats it as skip-this-tick — never escalates on it alone, never folds it into escalate-now.
  */
 export type DispatchBreakerState = "tripped" | "clear" | "indeterminate";
 
@@ -1985,6 +2025,7 @@ export function evaluateDispatchBreakerDetailed(
   let priorCount = cache.lastCounts.get(taskId);
   // W1-T2425: FIRST OBSERVATION OF THIS TASK IN THIS PROCESS — seed the baseline from the breaker's own on-disk
   // record so the regression arm below is reachable across a restart. Only ever on a MISS (a live process's own
+  // observation outranks the ledger's), and only from the lines already read here.
   if (priorCount === undefined) {
     const seeded = seedCountFromCircuitBreak(lines, taskId, index);
     if (seeded !== undefined) {
@@ -2010,6 +2051,7 @@ export function evaluateDispatchBreakerDetailed(
   }
   // W1-T2318: RESOLVED HERE, PAST THE GUARD — the only line that may read the list, reached only for a task
   // already tripped. Resolving the thunk at the call site would evaluate it on every call, clear tasks
+  // included. An array, null or undefined passes through untouched.
   const branches = resolveOpenHeadBranches(opts.openHeadBranches);
   const corroboration = corroboratesForwardProgress(branches, taskId);
   return { ...base, ledgerState, corroboration, state: corroboration === "corroborated" ? "clear" : "tripped" };
@@ -2108,6 +2150,8 @@ function debunkedTrailerUrls(
 /**
  * CORRECTIONS WIN, SUPREME (P9-iv / W1-T75): the line debunks a claimed url AND names the actual one, credited
  * directly and checked BEFORE rungs (a)/(b)/(c), a stale `pr.opened` being no more trustworthy than the fuzzy
+ * search this outranked. The actual PR is NOT re-subjected to the ownership and anchor asserts — a deliberate
+ * human act SUPERSEDES them, and the real PR is often hand-authored from a non-`run-` branch. Last wins.
  */
 function latestActualPrUrl(
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -2132,6 +2176,9 @@ export { taskIdFromRunBranch };
 /**
  * Extract the task id a SLUG branch declares in its own name — the shape {@link taskIdFromRunBranch} cannot
  * read, having no `run-` prefix (W1-T2629). PURE: the caller decides whether the id is credited. TRAP 1,
+ * REUSED RATHER THAN REINVENTED: a bare prefix match would let `W1-T15` credit from a `W1-T152` branch, so
+ * normalisation DELETES the hyphen boundary and one check replaces it — a candidate matches at the START of the
+ * normalised head AND the next character is NOT A DIGIT. LONGEST MATCH WINS, the candidates being unordered.
  */
 export function taskIdFromSlugBranch(
   head: string | undefined,
@@ -2160,6 +2207,7 @@ export function taskIdFromSlugBranch(
 /** RUNG (c) OWNERSHIP-ASSERT (MASTER-PLAN P16 / W1-T69): a trailer credit is only trustworthy if the PR was
  *  opened from THIS task's own branch. LOAD-BEARING for the fix rung too (W1-T76), which amends the SAME run
  *  branch. SCOPE NARROWED 2026-07-30 (operator ruling): for a MERGED PR an anchored trailer is sufficient and
+ *  the branch NAME may not veto it, but this REMAINS the gate for non-merged PRs and for rung (c2).
  *  Why: the old rule stranded W1-T64's real PR #115 permanently */
 function ownsBranch(head: string | undefined, taskId: string): boolean {
   if (!head) return false;
@@ -2247,6 +2295,11 @@ export interface BranchReapPlan {
 /**
  * Classify remote branches for a DRY-RUN reap. PURE: no git, no network, no deletion.
  *
+ * PROTECTION IS EVALUATED FIRST AND WINS OUTRIGHT — the whole safety argument: a landing branch can be both a
+ * MERGED PR head and a live code constant, so the other order would delete a branch its own source names.
+ * DELETABLE IS THREE DISJUNCTS and the third needs no trust: a merged head, a closed-unmerged head, or no PR
+ * with a tip already in main. `"unknown"` NEVER SATISFIES ONE. `undeclaredGuards` IS AN ALARM, NOT A RESULT.
+ * Why: `heartbeat` and the ephemeral landing branches — docs/forensics/status.md
  */
 export function planBranchReap(
   facts: readonly BranchFacts[],
@@ -2264,6 +2317,7 @@ export function planBranchReap(
   };
   // THE RAW CANDIDATE, computed against the declared list rather than `facts`, which has no row for a branch no
   // longer on origin. PURE and UNCONDITIONAL: this function has no citation information, so the caller, which
+  // has the citation scan, decides a dead declaration from an ephemeral one (W1-T2228 (v)).
   const factNames = new Set(facts.map((f) => f.name));
   for (const name of declaredGuards) {
     if (name !== "main" && !factNames.has(name)) plan.missingBranches.push(name);
@@ -2281,6 +2335,7 @@ export function planBranchReap(
     }
     // MERGED AND CLOSED ARE DECIDED BY `prState` ALONE, BEFORE PATCH ID IS EVEN CONSULTED (W1-T2247: a
     // squash-merged branch must never read "absent" merely because its patch id differs). `patchIdEquivalentIn-
+    // Main` only ever SPLITS THE REASON for an already-deletable merged head.
     if (f.prState === "merged") {
       plan.deletable.push(f.name);
       plan.reasons[f.name] = f.patchIdEquivalentInMain === false ? "merged_squash_patch_id_differs" : "merged";
@@ -2298,6 +2353,7 @@ export function planBranchReap(
     }
     // THE FOURTH DISJUNCT (W1-T2247): no PR at all, and every commit patch-id equivalent to one already in main
     // — content-identical even where the tip check reads `false` or `"unknown"`, since a rebase changes the sha
+    // without changing the patch. Removing the ref cannot lose information.
     if (f.prState === "none" && f.patchIdEquivalentInMain === true) {
       plan.deletable.push(f.name);
       plan.reasons[f.name] = "patch_id_equivalent";
@@ -2314,6 +2370,7 @@ export function planBranchReap(
     } else if (f.namedTaskId !== undefined) {
       // W1-T2629: the branch's name declares a task id the run-anchored extractor cannot read. NEITHER outcome
       // moves this branch out of `hold`: a task shipping by another route does not prove THIS branch's commits
+      // are in main, so this is a mechanically-checkable CITATION for the same adjudication, never a verdict.
       plan.reasons[f.name] = f.namedTaskCredited === true ? "named_task_credited" : "named_task_open";
     } else {
       // Confirmed: no PR ever, tip not an ancestor, not patch-id equivalent, and no resolvable task named —
@@ -2373,6 +2430,9 @@ function isBareRunBranch(head: string, taskId: string): boolean {
 /**
  * The SLUG run-branch form — the task's own branch under a descriptive name rather than a timestamp. Third
  * accepted claim form: the old rule refused merged, correctly-trailered PRs whose branches "lacked only the
+ * `-<epochMs>` suffix", so such a PR vetoed its own credit permanently, a merged PR's head never changing. THE
+ * TRAILING `-` IS THE ENTIRE PREFIX-COLLISION GUARD (TRAP 1), KEPT OUT OF `ownsBranch`: widening that would
+ * reach the corroboration rungs and grant credit the ruling deliberately refused.
  */
 function isOwnedSlugBranch(head: string, taskId: string): boolean {
   return head.startsWith(`run-${taskId}-`);
@@ -2381,12 +2441,15 @@ function isOwnedSlugBranch(head: string, taskId: string): boolean {
 /**
  * RUNG (c) FOREIGN-BRANCH VETO (operator ruling 2026-07-30). `true` iff `head` is a run-branch claiming a
  * DIFFERENT task — that, and ONLY that, still vetoes a trailer credit, a branch carrying no task claim vetoing
+ * nothing. PREFIX COLLISION (TRAP 1) is held off by the BOUNDARY CHARACTER, not by avoiding prefix matching:
+ * {@link isOwnedSlugBranch} does prefix-match, and the required hyphen is what makes it safe.
  */
 function branchClaimsOtherTask(head: string | undefined, taskId: string): boolean {
   if (!head) return false; // unresolved head ref carries no claim — cannot veto
   if (!head.startsWith("run-")) return false; // no task claim encoded at all
   // `run-unfiled-<…>` is the head-identity gate's shape for a code PR that names NO task, so it claims
   // none. Read as `run-<id>-<epoch>` it vetoed every trailer credit on such a PR: W1-T3991 (#6569)
+  // was re-dispatched four times as already_satisfied (measured 2026-09-22).
   if (head.startsWith("run-unfiled-")) return false;
   return !ownsBranch(head, taskId) && !isBareRunBranch(head, taskId) && !isOwnedSlugBranch(head, taskId);
 }
@@ -2394,6 +2457,9 @@ function branchClaimsOtherTask(head: string | undefined, taskId: string): boolea
 /**
  * RUNG (c) ACCEPT TEST — the operator's 2026-07-30 ruling, implemented verbatim: an exactly-anchored trailer on
  * a MERGED PR is sufficient evidence and the head-branch NAME may no longer veto it, WITH a guard that a branch
+ * clearly belonging to a different task can never credit. TRAP 2 — NO NON-MERGED CREDIT PATH: `state` is
+ * asserted MERGED **here**, from the PrRef, not trusted from a method name a fixture may implement with any
+ * state. Why: the old assert refused seven merged, correctly-trailered PRs — docs/forensics/status.md
  */
 export function creditsByAnchoredTrailer(
   state: string,
@@ -2432,6 +2498,9 @@ export function isBookkeepingOnlyChangeset(files: readonly string[]): boolean {
 /**
  * Prefer the merged PR that IMPLEMENTED `taskId` over a later bookkeeping close (W1-T441). ONE LAYER, AND
  * NEWEST-WINS SURVIVES AS THE FALLBACK, so this can only NARROW. A candidate whose files cannot be read is
+ * KEPT: unreadable is missing information, not evidence. A SECOND LAYER (prefer a candidate touching `src/`)
+ * WAS BUILT, MEASURED AND REMOVED — it changed the chosen PR in ZERO of the 16 multi-hit ids.
+ * Why: this isolates 8 of the 16, including 5/5 generators
  */
 export function preferImplementingPr(
   candidates: readonly PrRef[],
@@ -2470,6 +2539,9 @@ export function refusesAsPlanOnly(task: Pick<Task, "id" | "files">, files: reado
 /**
  * Persist a VERIFIED already_satisfied credit where deriveStatus reads first (the durable store's
  * `trailer` entry), applying rung (c)'s plan-only refusal first. Without it the worker's verified
+ * verdict credited only its own run, the dispatcher's projection disagreed, and the task looped:
+ * W1-T3990 re-dispatched four times for $526 against #6492 (measured 2026-09-22). An unreadable file
+ * list records nothing, never a guess.
  */
 export function persistVerifiedCredit(
   ledgerPath: string,
@@ -2572,6 +2644,7 @@ function isPlanOnlyReviewEvidence(l: Record<string, unknown>): boolean {
 /** W1-T5353 — the override record as ONE derivation's per-PAIRING exclusion. The walk asks
  *  {@link CreditOverrideExclusion.excludes} at every rung that would credit a PR, so an overridden pairing is
  *  skipped where it sits and every LATER rung still answers. Applied to the walk's RESULT instead (the
+ *  W1-T2970 shape), the durable rung's overridden entry returned first and masked every later legitimate
  *  merge of the same task, forever. */
 interface CreditOverrideExclusion {
   /** Whether (task, prNumber) is overridden or reverted. Remembers the FIRST row and revert that excluded one. */
@@ -2627,6 +2700,8 @@ function creditOverrideExclusion(task: Pick<Task, "id" | "repo">, deps: DeriveDe
 /** SUBTRACT-ONLY: an uncredited projection is never credited, so no row can manufacture credit. Two arms:
  *  - an UNCREDITED projection whose walk excluded a pairing carries that ruling's reason, so the board still
  *    says why a task that once read merged reads queued now;
+ *  - BACKSTOP: a merged projection whose own pairing is overridden (a credit carried forward unexamined, e.g.
+ *    the dark-cycle monotonic carry of a prior projection) is refused, keeping the PR it was credited by so a
  *    reader sees WHICH pairing was corrected. */
 function applyCreditOverride(p: StatusProjection, overrides: CreditOverrideExclusion): StatusProjection {
   if (!p.merged) {
@@ -2666,6 +2741,9 @@ function derivePrPrecedence(
     deps.mergedPathsByPr?.get(prNumber) ?? deps.github.localMergedPaths?.(prNumber);
   // SUPREMACY (MASTER-PLAN P9 / W1-T75): an operator correction is checked FIRST, above rungs (a)/(b)/(c). It
   // is DECLARED credit, not INFERRED evidence, so it is EXEMPT from the ownership-assert, which guards the
+  // fuzzy search and not a human declaration. SUPREME OFFLINE (W1-T130): `applyCorrection` already resolved the
+  // ref through a real gateway call at WRITE time, so this returns BEFORE any `deps.github` call and no read
+  // result may demote it. Why: under quota exhaustion this rung re-dispatched a satisfied task
   const ledgerIndex = deps.ledgerIndex;
   const readCreditStore = deps.readCreditStore ?? (() => loadCreditStore(deps.creditStorePath ?? defaultCreditStorePath(deps.ledgerPath)));
   const writeCreditStore =
@@ -2691,17 +2769,21 @@ function derivePrPrecedence(
 
   // W1-T951 DURABLE CREDIT RUNG — directly UNDER `correction`, which must still override a stale entry, and
   // ABOVE every rung that reads a live PR record. That ordering is DELIVERABLE A's point: once credit is
+  // durable, resolving it again costs NO PR-record read.
   const durableCredit = creditStore[task.id];
   // W1-T5552: PRs quarantined under EITHER source — no rung below may credit or re-persist one.
   const quarantinedUrls = quarantinedCreditUrls(durableCredit);
   if (durableCredit) {
     // Trailer is the STURDIER of the two evidentially — an anchored body hit, not a ref GitHub deletes on merge
     // — but either alone suffices: this is a tie-break for which url to report. W1-T5353: an OVERRIDDEN
+    // entry (W1-T5552: or a QUARANTINED one) is skipped for its sibling; none left, the live rungs answer.
     for (const entry of [durableCredit.trailer, durableCredit["head-branch"]]) {
       if (entry === undefined || overrides.excludes(entry.prNumber)) continue;
       if (quarantinedUrls.has(entry.prUrl)) continue;
       // W1-T3996 DURABLE-CREDIT REVALIDATION — ONE more look from FREE local `mergedPathsByPr` evidence; no
       // row is no opinion. HEAD-BRANCH: its writer once skipped the diff check (W1-T3990/#6468). TRAILER
+      // (W1-T5552): an entry saved before the diff refusal (W1-T413/W1-T3067) was never checked — W1-T380
+      // stayed credited by plan-only #1437 until #8962. The `prByRef` review arm stays head-branch only.
       const planOnlyPaths = localMergePaths(entry.prNumber) ?? [];
       const reviewedPr = entry.source === "head-branch" && !isPlanTextDeliverable(task, planOnlyPaths) &&
         hasPlanOnlyReviewForPr(ledgerLines, entry.prUrl, ledgerIndex)
@@ -2713,6 +2795,9 @@ function derivePrPrecedence(
       if (isRevalidatedPlanOnly) {
         // durable-credit-plan-only: SUBTRACT ONLY, tied to the EXACT recorded PR — never inferred from the
         // branch name, a task status field, or an operator override. Persisted so a LATER call with no path
+        // map in hand (the ordinary case: the map is one bounded `git log` per PASS, not every derivation)
+        // reads this mark instead of re-deriving it, and so `corroborateByBranch` and rung (c) below — reached
+        // in THIS very call once the durable rung declines — cannot silently re-persist the same known-bad PR.
         creditStore = invalidateDurableCredit(creditStore, task.id, entry.source, {
           prUrl: entry.prUrl,
           prNumber: entry.prNumber,
@@ -2732,10 +2817,12 @@ function derivePrPrecedence(
         prState: entry.prState,
         // DELIVERABLE B: the discoverable signal (design (iii)) — a task credited by exactly one
         // of the two durable paths says so right here, in the SAME projection every existing
+        // caller of `merged`/`source` already reads, no second query required.
         ...(isSinglePathCredited(creditStore, task.id) ? { singlePathCredit: true as const } : {}),
       };
       // W1-T119/W1-T179 PARITY: the durable record proves the MERGE beyond doubt, but `indeterminate` asks
       // whether THIS cycle's read succeeded, so a dark cycle is still surfaced — from cheap flags the gateway
+      // already computed, never a NEW PR-record read.
       if (deps.github.readFailed?.() || deps.github.readTruncated?.()) {
         const previous = deps.previousProjection?.(task.id);
         const now = deps.now ?? Date.now;
@@ -2752,6 +2839,7 @@ function derivePrPrecedence(
 
   // (b2) LEDGER-RECORDED MANUAL COMPLETION (W1-T1029) — rung (b) widened to the two shapes a `pr:` number
   // cannot express: a PR in ANOTHER repository, and a completion with NO PR. DECLARED credit, never re-verified
+  // (there is no live read this rung COULD perform), checked BEFORE (a)/(b) and reversible by a correction.
   const manualCompletion = latestManualCompletion(ledgerLines, task.id, ledgerIndex);
   if (manualCompletion && !(manualCompletion.prUrl && overrides.excludes(prNumberFromRef(manualCompletion.prUrl), manualCompletion.prUrl))) {
     return {
@@ -2805,6 +2893,8 @@ function derivePrPrecedence(
 
   // (a) ledger `pr.opened` -> query that PR. A MERGED resolution returns immediately; a NON-merged one is
   // stashed rather than returned — SIBLING CREDIT (P29(i)): a later redispatch's own closed or open PR must
+  // never permanently mask an earlier sibling run's already-merged credit found at rung (c).
+  // Why: this was the W1-T1 spin's mechanism — docs/forensics/status.md#second-pass-2026-09-06
   let ownResult: StatusProjection | undefined;
   const openedUrl = lastPrOpened(ledgerLines, task.id, ledgerIndex);
   if (openedUrl) {
@@ -2821,6 +2911,8 @@ function derivePrPrecedence(
 
   // (b) explicit `pr:` field — W1-T116: ALWAYS consulted, even when (a) captured a non-merged result. THE
   // INVARIANT: an open-PR ledger claim is the WEAKEST evidence in the system and must never outrank a
+  // VERIFIED-MERGED credit found anywhere else. A non-merged (b) result still never displaces an existing one.
+  // Why: docs/forensics/status.md#second-pass-2026-09-06
   if (task.pr !== undefined) {
     const pr = deps.github.prByRef(task.pr);
     if (pr) {
@@ -2835,6 +2927,11 @@ function derivePrPrecedence(
 
   // (c) a merged PR carrying the anchored `Remudero-Task:` trailer — ownership-asserted and correction-aware
   // (P16 / W1-T69). deriveStatus GATES DISPATCH, so a false credit makes the daemon BUILD against an unmet dep.
+  // SIBLING CREDIT (P29(i)): reached even when (a)/(b) captured a non-merged result, ownership assert UNCHANGED.
+  // (c2) HEAD-BRANCH CORROBORATION (W1-T256): rung (c) reads the eventually-consistent BODY index, where an
+  // exit-0 EMPTY result is INDETERMINATE rather than "not merged", so corroborate deterministically by head
+  // branch and RE-ASSERT ownership. null on FAILURE and [] on a genuine miss keep the two apart.
+  // Why: one body-index miss caused four spurious 07-24 re-dispatches
   const changedFilesByPr = new Map<string, string[] | undefined>();
   const changedFiles = (pr: PrRef): string[] | undefined => {
     if (!changedFilesByPr.has(pr.url)) changedFilesByPr.set(pr.url, deps.github.changedFiles?.(pr.url));
@@ -2857,6 +2954,8 @@ function derivePrPrecedence(
     const debunked = debunkedTrailerUrls(ledgerLines, task.id, ledgerIndex);
     // W1-T3996: the durable rung above may have JUST quarantined this exact PR this very call (or on a
     // previous one) — without this, a plan-only filing whose ledger row carries no `plan_only` marker
+    // would sail past `isPlanOnlyFilingPr` below and get re-persisted in the SAME projection that just
+    // refused it, undoing the revalidation before this function even returns. W1-T5552: under EITHER source.
     const planOnlyByDiff = (pr: PrRef): boolean => {
       const files = localMergePaths(pr.number) ?? changedFiles(pr);
       return files !== undefined && refusesAsPlanOnly(task, files);
@@ -2871,12 +2970,14 @@ function derivePrPrecedence(
         !overrides.excludes(pr.number) &&
         // W1-T1004: this rung had NO plan-only guard at all before — a filing PR dispatched from this task's
         // OWN worktree, which the retro, triage and plan flows reuse, would otherwise credit the task it just
+        // filed unconditionally.
         !isPlanOnlyFilingPr(ledgerLines, pr.url, ledgerIndex, reviewHead(pr)) &&
         !planOnlyByDiff(pr),
     );
     if (!hit) return undefined;
     // W1-T951 DELIVERABLE A: a merged branch hit is a NEW live credit the durable store lacks — the durable
     // rung above returned early if it had it — so persist it now, and the NEXT derivation resolves from the
+    // store even after GitHub deletes the head ref. Best-effort: a write failure never blocks this projection.
     writeCreditStore(recordCredit(creditStore, task.id, { source: "head-branch", prUrl: hit.url, prNumber: hit.number, prState: hit.state }));
     return { taskId: task.id, source: "head-branch", ...fromPrState(hit.state), prNumber: hit.number, prUrl: hit.url, prState: hit.state };
   };
@@ -2884,6 +2985,8 @@ function derivePrPrecedence(
   /**
    * (c3) OPEN HEAD-BRANCH CORROBORATION (W1-T377) — the LAST rung, consulted only once every merged path has
    * declined. THE GAP IT CLOSES: rung (a) is the only route to an OPEN credit and it reads the LEDGER, while
+   * (c2) covers MERGED only, so an open PR whose `pr.opened` line never landed is invisible. NEWEST WINS. FAIL
+   * DIRECTION, deliberately: a false OPEN credit DEFERS a dispatch while a missed one DUPLICATES a build.
    */
   const corroborateOpenByBranch = (): StatusProjection | undefined => {
     const cands = deps.openHeadBranches?.(task.id) ?? deps.github.listOpenHeadBranches?.();
@@ -2902,9 +3005,14 @@ function derivePrPrecedence(
 
   // W1-T3763: projectPlan captures the batched gateway's merged rows once before its task loop. Using that
   // lookup here keeps body-first/commit-fallback credit semantics while avoiding one full merged-body scan per
+  // task. Standalone derivations and non-batched gateways have no captured lookup, so their established path
+  // remains the direct query.
   const firstTrailerPr = deps.mergedTrailerLookup ? deps.mergedTrailerLookup(task.id) : deps.github.findMergedByTrailer(task.id);
   // W1-T5353: an OVERRIDDEN trailer hit is not this task's answer, but a later merge carrying the same trailer may
   // be — so widen to every trailered candidate (newest first) and take the first pairing the override leaves
+  // standing. Paid ONLY when an override actually names the first hit. None standing reads as no hit at all.
+  // W1-T5552: a QUARANTINED hit is skipped the same way, so an older build behind it still answers
+  // (W1-T2318: build #2972, then plan-only amendment #3059).
   const skipsTrailerPr = (pr: PrRef): boolean => overrides.excludes(pr.number) || quarantinedUrls.has(pr.url);
   const trailerPr =
     firstTrailerPr && skipsTrailerPr(firstTrailerPr)
@@ -2919,6 +3027,7 @@ function derivePrPrecedence(
     const wouldCredit = creditsByAnchoredTrailer(trailerPr.state, head, body, task.id, commitCredits);
     // W1-T1004: the ledger-backed plan-only-FILING refusal, checked BEFORE and INDEPENDENTLY of
     // `ownsOwnRunBranch`, unlike the diff-based refusal below — a filing PR dispatched from this task's OWN run
+    // branch sits on that branch too, so that test would wave it through by construction.
     const planOnlyFilingRefusal = wouldCredit && isPlanOnlyFilingPr(ledgerLines, trailerPr.url, ledgerIndex, reviewHead(trailerPr));
     // W1-T413: the DIFF-BASED plan-only refusal, for any hit that would otherwise credit and that the ledger
     // check did not refuse.
@@ -2931,6 +3040,10 @@ function derivePrPrecedence(
             if (local && local.length > 0) return refusesAsPlanOnly(task, local);
             // ⚠ NO LOCAL ANSWER: FALL BACK TO EXACTLY THE PRE-W1-T3067 BEHAVIOUR, INCLUDING THE
             // SHORTCUT. That shortcut is a TESTED COST GUARANTEE, not an oversight — "a worker's own
+            // run- branch credits without ever reading the changed-file list" is an existing test,
+            // and `deriveStatus` runs once per plan task (~1,400 a pass). Paying a GitHub call here
+            // would trade a rare wrong credit for 1,400 requests. So the fix is NARROW: the shortcut
+            // no longer decides when free local evidence exists, and is untouched when it does not.
             if (ownsOwnRunBranch(head, task.id)) return false;
             if (changedFilesByPr.has(trailerPr.url)) return refusesAsPlanOnly(task, changedFilesByPr.get(trailerPr.url) ?? []);
             const files = deps.github.changedFiles?.(trailerPr.url);
@@ -2950,6 +3063,7 @@ function derivePrPrecedence(
     }
     // Rejected: a branch claiming ANOTHER task, a non-merged PR off a foreign branch, or an unanchored hit.
     // Corroborate by head branch first, so a foreign trailer hit cannot mask this task's own merged run, then
+    // surface WHY (W1-T69) only when (a)/(b) found nothing either.
     if (!ownResult) {
       const branchCredit = corroborateByBranch();
       if (branchCredit) return branchCredit;
@@ -2978,6 +3092,7 @@ function derivePrPrecedence(
 
   // (c2, continued) The trailer search credited nothing — empty, debunked, or foreign with an own PR — so
   // corroborate by head branch first. A merged, ownership-asserted branch hit is a sibling credit exactly like
+  // rung (c)'s, and WINS over (a)/(b)'s non-merged `ownResult`.
   const branchCredit = corroborateByBranch();
   if (branchCredit) return branchCredit;
 
@@ -2986,15 +3101,18 @@ function derivePrPrecedence(
 
   // (c3) Nothing merged anywhere and NO association of this task's own — the one state in which an open PR the
   // ledger never recorded is the best evidence available. Strictly BELOW every rung above, so it only ever
+  // fills a hole.
   const openCredit = corroborateOpenByBranch();
   if (openCredit) return openCredit;
 
   // No GitHub evidence: not merged. EXCEPT (W1-T119) when that "no evidence" is really "GitHub could not be
   // read", which must defer — a PARTIAL read too (W1-T415): by this line every rung has credited anything the
+  // truncated view DID contain, so this arm catches only an absence, as unsound partial as failed.
   if (deps.github.readFailed?.() || deps.github.readTruncated?.()) {
     const unavailableReason = deps.github.readFailureReason?.() ?? "unknown";
     // MONOTONIC UNDER DARKNESS (W1-T179): a genuine FAILURE must never regress a previously observed status to
     // `queued`. Carry the prior conclusion forward and mark the gap. The stamp is the START of the current
+    // unbroken run of failures, so consecutive failures report the same instant.
     const previous = deps.previousProjection?.(task.id);
     if (previous) {
       const now = deps.now ?? Date.now;
@@ -3142,6 +3260,8 @@ function deriveRunState(
     if (line.task_id !== taskId) continue;
     // Read into a bare local BEFORE the typeof guard, never inline off the property access: the rotation test's
     // consumer scan greps every consumer file's raw TEXT, comments included, for a property-access equality
+    // check quoting a literal, and is not fussy about WHICH literal follows. Same reason the lane tables are
+    // Set-membership checks rather than case labels: this function's reads are display-only.
     const rawStep = line.step;
     const step = typeof rawStep === "string" ? rawStep : undefined;
     if (step !== undefined && LANE_START_STEPS.has(step)) {
@@ -3565,6 +3685,12 @@ export function isIdenticalPrOpenRefusal(
 /** W1-T7533: a `failed`/`no_pr` latch blocked the run.start that alone could clear it. It now releases
  * once main moved (a merge credit after the block) or the task's contract revision changed, AND the block
  * is older than a back-off doubling per consecutive latch. A stop for data the build could not fetch follows the
+ * same rule. Other verdict classes keep their own rules.
+ * W1-T18537: a stop that asked for more files releases at once when the record declares them all (`declaredFiles`): the
+ * record holds the very answer the build waited for. A stop that already saw this record's revision stays.
+ * W1-T8676: a `failed` latch from a worker error releases at once when the same provider later ends a worker
+ * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back.
+ * W1-T17685: when the latched run's PR open was refused exactly as the task's previous refused one, a merge is no evidence
  * and only a revised contract releases it. A run handed off before it opened a PR keeps the streak. */
 export function independentFailureLatch(
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -3814,6 +3940,7 @@ export function resolveEscalation(
     try {
       // A THROWING issueByUrl — an injected fixture that raises, or an unanticipated gateway — must NEVER
       // propagate out of deriveStatus and crash the whole projection instead of degrading this ONE task to
+      // unverified. This call is EXTERNALLY supplied, so it gets its own catch.
       issue = github.issueByUrl?.(latest.issueUrl) ?? null;
     } catch {
       issue = null;
@@ -3874,6 +4001,7 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
     if (runState.inFlight && runState.phase) {
       // LIVENESS BOUND (W1-T179 design (ii), W1-T155's amended criterion): a ledger-only in-flight trace is only
       // "running" while BACKED by an open PR — independent, stronger GitHub evidence, never subject to this
+      // bound — OR by ledger activity within it. Absent both, it is a stale dispatch and must not render.
       const hasOpenPr = base.status === "running";
       const livenessBoundMs = deps.livenessBoundMs ?? DEFAULT_LIVENESS_BOUND_MS;
       const recentActivity =
@@ -3890,6 +4018,7 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
         projection.phase = runState.phase;
         // PROCESS-UNEVIDENCED (design note ii): held SEPARATELY from the disjunction just evaluated. When an
         // open PR is the ONLY reason this row entered the branch, the decoration is honest about resting on a
+        // remote fact. Never flips the status word, and never turns a skipped lock read into "dead".
         if (hasOpenPr && !recentActivity && !hasLiveLock) {
           projection.processUnevidenced = true;
         }
@@ -3910,6 +4039,7 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
       } else {
         // Dispatched, no terminal verdict, no open PR, no recent activity and no live lock: orphaned, never
         // running — the falsifier being an orphaned dispatch rendered as running. A lock held by a DEAD pid
+        // lands here too: a stale lock must not resurrect the very defect this rung prevents.
         projection.orphaned = true;
       }
     }
@@ -3917,6 +4047,8 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
 
   // W1-T2392: reaching here already proves NOT merged, so this only asks the remaining question, "did a build
   // for this land anyway?". The index is SUPPLIED by `projectPlan` off the merged list it already fetched —
+  // W1-T257's guard counts batched calls and a second one would break it. A declared file scope prevents prose
+  // mentions in unrelated PRs from becoming warnings; an unscoped task preserves the historical fail-open path.
   if (task.repo !== "none" && task.status !== "blocked" && !deps.skipUncreditedBuildWarning) {
     const uncredited = uncreditedBuildWarning(
       task.id,
@@ -3944,6 +4076,10 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
 
   // W1-T507: the OTHER reason a row needs a person — a task filed `verify: human`. Three call sites treat that
   // as an EXCLUSION from machine attention and nothing else, so nothing before this point tells a person such a
+  // task is theirs. COMPUTED HERE rather than at the projectPlan level: a pure function of `task` plus this
+  // call's own resolved state, which keeps every caller DERIVATION-EQUIVALENT. `merged` is always false here,
+  // so only `indeterminate` needs checking — flagging off an unread state is the fail-open direction W1-T119
+  // prevents.
   if (task.verify === "human" && !projection.indeterminate) {
     projection.verifyHumanPending = true;
   }
@@ -3971,6 +4107,9 @@ function taskIdsWithEscalationLines(
 
 // ── W1-T485: SUBSTANCE THAT SHIPPED UNDER ANOTHER TASK'S TRAILER ─────────────────────────────
 // THE GAP THIS FILLS: W1-T458's `unresolved_task_scope` advisory fires when a merging diff resolves NO task, so
+// it answers "no task at all" and cannot answer "the WRONG task". A REPORT, NEVER A GATE: a merge-time refusal
+// keyed on a trailer mismatch would fire on every FILING, since filings must omit the trailer (#1527).
+// Why: a PR merged carrying one task's trailer while shipping another's — docs/forensics/status.md
 
 /** One commit `git log -S` attributes to a symbol, with whatever trailer it carries. */
 export interface SupersessionCommit {
@@ -4012,6 +4151,10 @@ export function prOwningTaskIds(pr: Pick<PrRef, "headRefName" | "body">): string
 /**
  * A task's proof-derived symbols paired with every path the task declared. W1-T506 WIDENED THIS FROM
  * `grep:`-ONLY, which was dialect-gated and getting worse as convention moves proofs to `unit test:`, whose
+ * body carries a TITLE and never a path; `files:` supplies one for EVERY task. WHY THE PROOF TEXT AND NOT THE
+ * FILE PATH ALONE: the cheap predicate was measured and REJECTED — a task naming a busy file is flagged by a
+ * file that moves daily, while a proof pattern is forced by the linter to be distinctive.
+ * Why: both motivating cases were all-`unit test:` and invisible to the old predicate
  */
 export function proofGrepTargets(task: Task): Array<{ symbol: string; path: string }> {
   const declared = task.files ?? [];
@@ -4041,6 +4184,10 @@ export function proofGrepTargets(task: Task): Array<{ symbol: string; path: stri
 /**
  * The evidence that this task's substance shipped under a DIFFERENT task's trailer, or `undefined`. FOUR
  * OUTCOMES ARE DELIBERATELY COLLAPSED TO "NO EVIDENCE": `opts.merged` contradicts a stronger signal — and THIS
+ * GUARD LIVES HERE, NOT ONLY AT THE CALL SITE (W1-T506); a commit with THIS task's trailer is CREDIT; one with
+ * NO trailer is W1-T458's territory; and a `null` search is a FAILED READ. THE OLDEST QUALIFYING COMMIT WINS,
+ * the search returning newest-first, so the first hit would credit whichever task most recently touched the
+ * symbol rather than the one that introduced it.
  */
 export function findSupersessionEvidence(
   task: Task,
@@ -4193,11 +4340,14 @@ export function buildCommitTrailerIndex(opts: {
         stdio: ["ignore", "pipe", "pipe"],
         // NOT OPTIONAL HARDENING — MEASURED: this repo's history renders 3.6 MB through this format and Node's
         // default `maxBuffer` is 1 MiB, so the default throws ENOBUFS and the index reads `null` on every real
+        // repository. The first probe against the live corpus returned exactly that.
         maxBuffer: COMMIT_TRAILER_LOG_MAX_BYTES,
       }));
   const read = (requireSha: boolean): CommitHistoryIndexes | null => {
     // THE CHECKOUT MUST BE THIS GATEWAY'S OWN REPO, AND THIS IS A DEFECT THIS TASK SHIPPED ONCE AND CAUGHT. A
     // gateway is constructed for an explicit owner and repo, but `git log` reads whatever checkout the PROCESS
+    // sits in, and the first draft consulted it unconditionally, so a fixture asking about one repo was
+    // answered from another's history. AN EMPTY MAP, NOT `null`: a foreign checkout is a genuine ABSENCE (W1-T119).
     let originUrl: string;
     try {
       originUrl = exec(["config", "--get", "remote.origin.url"]).trim();
@@ -4295,6 +4445,9 @@ export interface ProjectPlanPhase { ms: number; records: number }
 /**
  * W1-T14644: where one {@link projectPlan} pass spent its time, the answer to "what did the refreshMerged probe wait for".
  * `ledger_credit_reads`: the ledger read, its index, the credit store and override load (records: ledger rows + credit
+ * store entries). `credited_merged`: deriving the tasks that came out merged (records: those tasks). `open`: deriving
+ * every other task (records: those tasks). `github_reads`: the batched merged and open listings (records: PR rows
+ * returned). A per-task GitHub fallback read inside a derivation is counted in the derivation phase that made it.
  */
 export interface ProjectPlanPhases {
   ledger_credit_reads: ProjectPlanPhase;
@@ -4323,6 +4476,7 @@ export function projectPlan(
   const phaseStart = phaseNow?.() ?? 0;
   // READ THE LEDGER ONCE (W1-T187): `deriveStatus` parses the WHOLE ledger per call and the loop below calls it
   // once PER TASK — clocked at 5-8s per projection against the console's <2s budget. The path cannot change
+  // mid-loop, so it is parsed once and every task is handed the SAME array.
   const readLedgerOnce = effectiveDeps.readLedger ?? readLedgerLines;
   const ledgerLinesOnce = readLedgerOnce(effectiveDeps.ledgerPath);
   // R-23: AND INDEX IT ONCE. Reading once was half the fix — the ten per-task helpers each still walked the
@@ -4358,6 +4512,8 @@ export function projectPlan(
   let githubReadRecords = 0;
   // BATCHED rung (c2) CORROBORATION (W1-T257): the per-task corroboration fires for EVERY uncredited task on
   // EVERY projection — the 07-23 GraphQL-exhaustion multiplier. Fetch every merged PR's head ref ONCE and match
+  // CLIENT-SIDE, on the STRUCTURED ref. A FAILED batch yields `null` for every task, so derivation falls back
+  // per-task and, failing that, W1-T119 defers.
   const mergedReadAt = phaseNow?.() ?? 0;
   const allMerged = effectiveDeps.github.listMergedHeadBranches?.();
   if (phaseNow) { githubReadMs += phaseNow() - mergedReadAt; githubReadRecords += allMerged?.length ?? 0; }
@@ -4381,6 +4537,7 @@ export function projectPlan(
       : undefined;
     // W1-T3763: capture the exact trailer lookup from this projection's SAME merged snapshot. A failed merged
     // read must stay a failure for every task, never fall back into N direct probes that can restart the board
+    // walk. A gateway without this optional batched surface keeps its existing direct lookup.
     const batchedTrailerLookup = allMerged === null ? null : effectiveDeps.github.mergedTrailerLookup?.();
     const trailerLookup = batchedTrailerLookup === null ? (() => null) : batchedTrailerLookup;
     effectiveDeps = {
@@ -4394,12 +4551,16 @@ export function projectPlan(
   let openForSiblings: readonly PrRef[] | undefined;
   // BATCHED rung (c3) CORROBORATION (W1-T377) — the same batch-once shape, over the OPEN slice of the SAME
   // fetch. Free on `buildBatchedGithub`; one extra list read on `ghGateway`. A FAILED read yields `null` for
+  // every task, so the rung skips and W1-T119 does the deferring — never a false "no open PR".
   const openReadAt = phaseNow?.() ?? 0;
   const allOpen = effectiveDeps.github.listOpenHeadBranches?.();
   if (phaseNow) { githubReadMs += phaseNow() - openReadAt; githubReadRecords += allOpen?.length ?? 0; }
   if (allOpen !== undefined) {
     // W1-T3144: one board read, two consumers. Dispatch's WIP governor needs every open PR, while
     // the projection below intentionally indexes only plan tasks. Hand the already-fetched batch
+    // outward before grouping; never reconstruct board depth from the smaller task-indexed Map.
+    // W1-T4465: the FULL rows, not merely their count, so the governor's ownership split (design
+    // (i)) can read each PR's `headRefName` off this SAME fetch.
     effectiveDeps.observeOpenPrCount?.(allOpen === null ? undefined : allOpen);
     let openByTask: Map<string, PrRef[]> | null = null;
     if (allOpen !== null) {
@@ -4424,6 +4585,8 @@ export function projectPlan(
   const byId = new Map<string, StatusProjection>();
   // W1-T17686: the open-sibling check asks every open PR's changed files for every task, so one pass asked
   // tasks x open PRs times (169,280 calls for 2,800 tasks and 40 open PRs, each a cross-thread round trip in
+  // the board worker). The answer is a property of the PR, not the task: held per url for this pass, as
+  // deriveStatus's changedFilesByPr is, and asked again by the next pass.
   const passChangedFiles = siblingChangedFilesOf(effectiveDeps.github);
   const creditedMergedPhase: ProjectPlanPhase = { ms: 0, records: 0 };
   const openPhase: ProjectPlanPhase = { ms: 0, records: 0 };
@@ -4466,6 +4629,8 @@ export function projectPlan(
   if (creditStoreLive !== creditStoreAtStart) flushCreditStore(creditStoreLive);
   // W1-T485 — attached HERE rather than inside `deriveStatus`, so that function, which every precedence rung
   // and every existing test drives, is left byte-identical: an additive observation about already-resolved
+  // tasks, not a new rung. Skips merged, and skips `indeterminate`, whose `merged: false` was never observed —
+  // reporting off an unread state would be the fail-open direction W1-T119 prevents.
   const supersessionSearch = effectiveDeps.supersessionSearch;
   if (supersessionSearch) {
     for (const task of plan.tasks) {
@@ -4479,6 +4644,9 @@ export function projectPlan(
   }
   // TASK-LESS ESCALATIONS (W1-T283): the loop above is a function of plan.tasks ALONE, so an escalation whose
   // `task_id` names no plan task had no row to attach to — the panel read "nothing needs you" while dozens were
+  // open. A SECOND, INDEPENDENT source. An id the plan DOES own is skipped.
+  // An in-place selection edit rebinds the same issue URL to its delivered digest.
+  // Pending observations must not change what an operator acknowledges on the board.
   const primaryShadowCurrent = new Map<string, string>();
   // A published edit follows its issue's actual creation; each bucket preserves append order.
   for (const row of [...indexedStepRows(ledgerLinesOnce, "escalation.issue_opened", ledgerIndex),
@@ -4517,6 +4685,8 @@ export function projectPlan(
     };
     // ATOMIC WRITE: four call sites share this path and a 250ms-polled reader can land mid-write. A torn read
     // parses as garbage and the reader fails soft to `undefined`, silently discarding the very "last
+    // successfully observed projection" W1-T179 depends on. Temp file then rename, salted by pid and a random
+    // suffix so two writers never collide.
     const tmpPath = `${cachePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(projection, null, 2) + "\n");
     fs.renameSync(tmpPath, cachePath);
@@ -4541,6 +4711,8 @@ function readCachedProjections(cachePath: string): Map<string, StatusProjection>
 /**
  * W1-T2399 — THE THREE READINGS THAT USED TO COLLAPSE INTO ONE `undefined`: no required contexts, an empty
  * list, and a read that FAILED OUTRIGHT. The caller sets one boolean from it, so a repo-wide outage was
+ * reported as a claim about the PR's own checks. The same split W1-T2370 made between `unverifiable` and
+ * `refuted`. FAIL-SOFT IS UNCHANGED (W1-T176 (ii) is NOT reopened).
  */
 export type RequiredContextsRead =
   | { kind: "contexts"; contexts: string[] }
@@ -4557,6 +4729,7 @@ export function readRequiredStatusCheckContexts(owner: string, repo: string, bra
   } catch (e) {
     // THE FACT THIS TASK EXISTS TO PRESERVE. Classified at the point of failure, because nothing downstream can
     // recover it: an absent binary, an unprivileged token, a network error and a 404 on an unprotected branch
+    // all land here and all used to become a bare `undefined`.
     return { kind: "unreadable", branch, reason: firstLine((e as Error)?.message) || "gh read failed" };
   }
   return requiredContextsFromProtection(raw, branch);
@@ -4665,6 +4838,7 @@ export async function ghRequiredStatusCheckContexts(
 ): Promise<string[] | undefined> {
   // W1-T2399: a THIN WRAPPER over the classified read, so every pre-existing caller keeps the
   // `string[] | undefined` answer. `none` and `unreadable` both answer `undefined` here — precisely the
+  // collapse the classified form avoids, so a caller needing them apart calls that directly.
   const read = await readRequiredStatusCheckContextsAsync(owner, repo, branch, readText);
   return read.kind === "contexts" ? read.contexts : undefined;
 }
@@ -4689,6 +4863,7 @@ export function ghGateway(
   const localPathsCwd = opts.cwd ?? (opts.exec === undefined ? process.cwd() : undefined);
   // W1-T2387 — THE COMMIT SURFACE, MEMOIZED AND LAZY: built at most ONCE per gateway instance and only once a
   // task has missed on the body surface. NOT TTL'd, commits being append-only, so a stale index can only LACK a
+  // very recent merge — the case the body surface answers.
   const trailerSource = opts.commitTrailerIndex ?? buildCommitTrailerIndex({ slug });
   let commitIndex: Map<string, PrRef[]> | null | undefined;
   const commitTrailerFallback = (taskId: string): PrRef[] => {
@@ -4709,6 +4884,7 @@ export function ghGateway(
     opts.exec ??
     // stdio's 3rd fd is `pipe`, not `ignore` (W1-T119): the pre-fix triple discarded stderr, the one place a
     // rate-limit or auth message appears. `timeout` is not optional hardening — this call is synchronous, so an
+    // unbounded one parks the whole process (see {@link GH_CALL_TIMEOUT_MS}).
     ((args: string[]) =>
       ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GH_CALL_TIMEOUT_MS }));
   // W1-T2219: these back `readState()`. Wrapping the ONE call point every query method funnels through means
@@ -4767,6 +4943,7 @@ export function ghGateway(
   }
   // Body and head-branch search over REST's search endpoint, not the CLI's list verb, which is answered off
   // GraphQL's search connection whatever flags are passed. The qualifier language is shared verbatim, so only
+  // the transport changes. Sorting is pinned to creation order, which the pre-conversion callers relied on.
   const searchMergedPrs = (query: string, limit: number): PrRef[] | null => {
     const q = `repo:${slug} is:pr is:merged ${query}`;
     const res = tryJson<{ items?: RestSearchItem[] }>([
@@ -4819,6 +4996,7 @@ export function ghGateway(
     findMergedByHeadBranch(taskId) {
       // W1-T256's STRUCTURED qualifier. Fuzzy, since a prefix can over-match, so the head ref rides along and
       // the caller re-asserts ownership. REST's search result carries no head field, being an Issue shape, so
+      // each bounded hit pays one more read to recover it.
       const hits = searchMergedPrs(`head:run-${taskId}-`, 10);
       if (hits === null) return null;
       return hits.map((h) => {
@@ -4841,6 +5019,7 @@ export function ghGateway(
       if (rows === null) return null;
       // W1-T13957: the body rides this SAME list fetch (REST `null` is an empty body, read as ""), so the Inbox CLI's
       // inboxBoardReferents can tell a run branch's own Remudero-Task trailer from a conflicting one. A row whose
+      // `body` key is absent stays body-less, so ownership reads unknown rather than trailer-free.
       return rows.map((r) => ({ number: r.number, url: r.html_url, state: "OPEN", headRefName: r.head?.ref ?? "",
         ...(r.body === undefined ? {} : { body: r.body ?? "" }) }));
     },
@@ -4892,6 +5071,7 @@ export function ghGateway(
     },
     // Shares the same sticky flag as `readFailed()` (W1-T119's "one outage taints every read since"
     // discipline): this per-task gateway makes one call per query, so there is no separate batched issue fetch
+    // to distinguish.
     issueReadFailed() {
       return failed;
     },
@@ -4950,6 +5130,9 @@ function reviewStateFromCombinedStatus(raw: { statuses?: Array<{ context?: strin
 /**
  * W1-T1005: the process-lifetime {@link GhCallPacer} every gateway shares when its caller omits `opts.pacer`.
  * Module scope, not function scope, is what makes "shared" true — a pacer per construction gives each gateway
+ * its own gap state, which is the defect under a new name. ITS BLOCKING WAIT IS REAL EVERYWHERE EXCEPT UNDER
+ * THE NODE TEST RUNNER: measured on test/status.test.ts alone, 1.3s before this existed, 64.4s with a plain
+ * default.
  */
 let defaultGhCallPacer: GhCallPacer | undefined;
 
@@ -4962,6 +5145,12 @@ export function resetDefaultGhCallPacerForTest(pacer?: GhCallPacer): void {
 
 // ── W1-T2440 — THE PRE-WARM'S WALK, OFF THE REQUEST-SERVING THREAD ──────────────────────────
 // `GitHub.warm?(): void` is fire-and-forget and cannot be awaited. Before this task it called the two index
+// builders DIRECTLY, and both walk the same synchronous call {@link GH_CALL_TIMEOUT_MS} names as parking the
+// whole process: a COLD walk is 18-22s, so a request arriving during it queued behind a refresh it never asked
+// for. Widening the signature to a promise reaches every implementer and caller, which this task does not own.
+// SO THE WALK MOVES TO A SEPARATE OS THREAD, reusing the same exported fetch helpers UNCHANGED. THIS FILE IS
+// LOADED TWICE, `isMainThread`/`workerData` gating the branch; `workerData` is structured-cloned, so an
+// injected exec keeps the sync path.
 /** W1-T14998 — the board's needs-human issues: those where the fleet files them (the private route) and, when that is
  *  another repository, the legacy ones still on the code repository, which keep their open or closed state there. Each
  *  repository walks its own delta from the `known` rows whose URL names it, so two repositories' equal issue numbers
@@ -5071,6 +5260,7 @@ function runPrewarmChannelsSync(req: PrewarmWorkerRequest): PrewarmWorkerRespons
   if (!isMainThread && req.budget !== undefined) configureGithubInstallationBudget(installationBudgetForThread(req.budget, systemClock));
   // Its OWN pacer, not the main thread's module-scoped default — a `Worker` has its own heap, so the two cannot
   // share one gap-tracking object. Priced, not hidden: a narrower rate-limit exposure, worth a follow-up, never
+  // a reason to keep the walk on the serving thread.
   const walkPacer = createGhCallPacer(isTestRunner() ? { sleepSync: () => {} } : {});
   const runSync = (args: string[]): string =>
     ghExecFile(req.ghBin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26, timeout: GH_CALL_TIMEOUT_MS });
@@ -5124,6 +5314,8 @@ function runPrewarmChannelsSync(req: PrewarmWorkerRequest): PrewarmWorkerRespons
 /**
  * THE WORKER BRANCH's whole body, as a named function rather than an inline statement. EXTRACTED FOR COVERAGE,
  * AND THE EXEMPTION ROUTE IS CLOSED BY DESIGN: Node's coverage instruments the PARENT only, so a statement
+ * running solely inside a spawned `Worker` records zero hits, and diff-coverage refuses the process-boundary
+ * directive unless the declaration is re-exec or exit glue. The guard below stays a ONE-LINE `if` on purpose.
  */
 export function postPrewarmWorkerResponse(
   port: { postMessage: (value: unknown) => void } | null,
@@ -5160,6 +5352,12 @@ function mergedTrailerIndex<T extends { body?: string }>(list: readonly T[]): Ma
 /**
  * A GitHub gateway answering ALL of {@link GitHub}'s methods from ONE batched fetch of the repo's PRs, held in
  * memory with a short TTL, instead of one subprocess PER call: {@link ghGateway}'s trailer search runs one
+ * search PER task, so `projectPlan` over 183 tasks made O(N) sequential subprocesses and took ~74s. Its trailer
+ * search matches the ANCHORED line, so `W1-T1` never mis-selects a `W1-T15` PR.
+ *
+ * W1-T181: a THROWING fetch was the deep defect, the pre-fix catch converting "I could not read GitHub" into
+ * "GitHub says there are zero PRs". The catch now wraps `fetchAll` itself, and the flags back `readFailed()`,
+ * consulted BEFORE trusting an empty result. Why: ENOBUFS carries no stderr — docs/forensics/status.md
  */
 export function buildBatchedGithub(
   owner: string,
@@ -5208,6 +5406,10 @@ export function buildBatchedGithub(
   const ttlMs = opts.ttlMs ?? 15_000;
   // W1-T2323: A CACHE MUST SERVE FOR AT LEAST AS LONG AS IT COST TO BUILD. WHAT IT DOES NOT BUY, SAID PLAINLY:
   // the expensive walks are the FULL ones, and they come from COLD GATEWAY INSTANCES, not from TTL expiry, so
+  // this DOES NOT REDUCE THAT COUNT. ONE FLOOR PER HALF, NOT ONE PER GATEWAY: a SHARED floor would let the
+  // merged walk's duration govern the open clock. `ttlMs === 0` IS EXEMPT ON BOTH HALVES, being the suite's
+  // never-cache idiom (#2998's carve-out). Why: the measured per-half walk costs are in
+  // docs/forensics/status.md
   const mergedTtlMs = opts.mergedTtlMs ?? ttlMs;
   let openFetchDurationMs = 0;
   let mergedFetchDurationMs = 0;
@@ -5240,6 +5442,7 @@ export function buildBatchedGithub(
   };
   // W1-T4771: off-loop mode (serve). The pacer it runs under refuses rather than sleeping the thread, and a due
   // read is only ever REQUESTED of the background walk, at most once per `warmRetryGapMs`, so a walk that keeps
+  // failing is not respawned by every board read.
   let offLoop = opts.offLoop ?? false;
   const offLoopPacer = createNonBlockingGhCallPacer();
   const activePacer = (injected: boolean): GhCallPacer => (offLoop && !injected ? offLoopPacer : pacer);
@@ -5248,6 +5451,8 @@ export function buildBatchedGithub(
   /**
    * W1-T2323: PER HALF, because the halves attempt independently and a single pair of flags would let the
    * second attempt ERASE the first one's verdict — an open-half outage masked by a merged-half success is the
+   * "GitHub says zero PRs" reading W1-T181 prevents, arriving by a new route. `readFailed()` reports their OR,
+   * strictly no weaker than the single flag it replaces. Each reflects only the MOST RECENT attempt (W1-T119).
    */
   interface FetchOutcome {
     failed: boolean;
@@ -5258,6 +5463,7 @@ export function buildBatchedGithub(
   let fetchInFlight = false;
   // W1-T2440: true from the moment `runPrewarmWorker` spawns a worker for this channel until its result is
   // applied. The row readers check these FIRST, so a request arriving mid-warm is served the existing cache
+  // instead of racing the worker with a second, synchronous fetch on this thread.
   let openWarmInFlight = false;
   let mergedWarmInFlight = false;
   let issuesWarmInFlight = false;
@@ -5270,6 +5476,7 @@ export function buildBatchedGithub(
     (openOutcome?.failed ? openOutcome.reason : undefined) ?? (mergedOutcome?.failed ? mergedOutcome.reason : undefined);
   // W1-T2219: backs `readState()` — not attempted until the index first runs, in flight for one attempt
   // (observable only from a REENTRANT call), then mirroring the failure flag. Unlike that flag, never forced
+  // true by an accessor: only an actual query or `warm()` advances this.
   const fetchState = (): GhReadState => {
     if (fetchInFlight) return "in_flight";
     if (!openOutcome && !mergedOutcome) return "not_attempted";
@@ -5277,6 +5484,7 @@ export function buildBatchedGithub(
   };
   // W1-T415: set on every fetch this default performs; an INJECTED `opts.fetchAll` never touches it, leaving it
   // `false`. W1-T2323: retained PER HALF, since a later untruncated refresh of one must not clear a truncation
+  // the other still carries. The accessor reports their OR.
   let lastOpenTruncated = false;
   let lastClosedTruncated = false;
   let lastClosedFloor: string | undefined;
@@ -5285,10 +5493,15 @@ export function buildBatchedGithub(
     opts.exec ??
     // 3rd fd is `pipe` (W1-T119), not `ignore` — the stderr-capture fix, so this gateway's failure reason is
     // real rather than always "unknown". maxBuffer is 64 MiB (W1-T181), and `timeout` bounds the call the
+    // 2026-08-13 hour-long sweep was parked on. W1-T2440: the binary comes from `opts.ghBin`, since this
+    // closure is EVERY synchronous call made OUTSIDE the warm worker — a test that sets it must get the SAME
+    // fake binary here, or a read landing between warms reaches the real one.
     ((args: string[]) =>
       ghExecFile(opts.ghBin ?? "gh", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26, timeout: GH_CALL_TIMEOUT_MS }));
   // W1-T265: the cross-refresh row cache the REST delta stops against, held at gateway scope rather than inside
   // the index builder, which deliberately replaces its cache with an EMPTY one on a failed fetch (the W1-T181
+  // pairing) — reusing that as the delta base would turn one transient failure into a permanent cold re-walk.
+  // W1-T2323: IN SPLIT MODE THIS HOLDS CLOSED ROWS ONLY, so the stop test compares like with like.
   let snapshotCache = opts.snapshotCache;
   let knownBoardPrs: Map<number, BoardPrRest> | undefined = snapshotCache?.closedSeed();
   // W1-T2222: the issue fetch's OWN cross-refresh cache, same reasoning and same untouched-on-a-throw
@@ -5310,6 +5523,9 @@ export function buildBatchedGithub(
   /**
    * W1-T914: per-URL memo for {@link GitHub.reviewState}, TTL-matched to the index's own clock for an OPEN row.
    * W1-T2217 tried memoising a terminal row forever; W1-T2235 found that memo UNREACHABLE for exactly those
+   * rows, the guard consulting the cached state only on a cache HIT, so a terminal row fell through to a call
+   * keyed on a branch name GitHub deletes on merge — a 404 the catch never cached. The fix: a MERGED or CLOSED
+   * row never reaches this cache at all.
    */
   const reviewStateCache = new Map<string, { at: number; state: ReviewStateValue }>();
   const reviewsWarmInFlight = new Set<string>();
@@ -5320,6 +5536,8 @@ export function buildBatchedGithub(
   const restFetchHalf = (half: BoardFetchHalf): BatchedPr[] => {
       // W1-T265: REST, not the CLI's all-states list verb, which is implemented over GraphQL and MEASURED at 12
       // GraphQL points and 2,888,862 bytes per call for this repo's 687 PRs — at a 15 s TTL, one console tab
+      // drove ~58% of the account's whole GraphQL budget, and when it ran out long-merged tasks stayed pinned
+      // at the head of UP NEXT. The three decoration fields still ride the SAME fetch.
       let bytes = 0;
       const fetchJson = (args: string[]): unknown => {
         const raw = runBoardApiRead(() => run(args), pacer.sleepSync);
@@ -5328,6 +5546,7 @@ export function buildBatchedGithub(
       };
       // W1-T2323: THE OPEN HALF IS GIVEN NO DELTA BASE AND WRITES NONE. It re-reads the open set completely
       // every call, so the rows it returns ARE the open set, and a PR that merged since is absent from GitHub's
+      // answer rather than resurrected from a cache. Seeding it would be the bug.
       if (half !== "open") seedFromInstance();
       const known = half === "open" ? undefined : knownBoardPrs;
       const fetched = fetchBoardPrsRest(owner, repo, fetchJson, known, half);
@@ -5338,6 +5557,8 @@ export function buildBatchedGithub(
       }
       // W1-T415: ledgered on every successful fetch and RETAINED so `readTruncated()` can surface it — a
       // truncated view is a SUCCESS that still hit the page ceiling, distinct from a failure, which the catch
+      // sets only on a THROW. W1-T2323: recorded against the half that produced it. Only the two real halves
+      // reach here, so a third arm would be dead code no fixture could exercise.
       if (half === "open") lastOpenTruncated = fetched.truncated;
       else {
         lastClosedTruncated = fetched.truncated;
@@ -5354,6 +5575,8 @@ export function buildBatchedGithub(
 
   // W1-T182: an INDEPENDENT batched fetch and cache pair for escalation issues, deliberately not folded into
   // the PR fetch — a PR-fetch outage and an issue-fetch outage are different failures with different classified
+  // reasons, and the fail-closed escalation join needs its OWN signal. Scoped to the needs-human label:
+  // MEASURED 2026-08-24, that set is 523-524 rows (~3.04 MB).
   let lastIssueFetchFailed = false;
   let lastIssueFetchFailureReason: GhFailureReason | undefined;
   const fetchAllIssues =
@@ -5361,6 +5584,7 @@ export function buildBatchedGithub(
     (() => {
       // W1-T2222: REST, page-walked under this module's own control — never a paginating flag, which issues
       // every page inside one exec call and cannot be interrupted mid-walk. The delta cache carries the COLD PR
+      // half's proven stop test over rather than a second mechanism.
       let bytes = 0;
       const fetchJson = (args: string[]): unknown => {
         const raw = runBoardApiRead(() => run(args), pacer.sleepSync);
@@ -5457,6 +5681,8 @@ export function buildBatchedGithub(
   /**
    * THE MEMO KEY, AND WHY IT IS NOT A TIMESTAMP. Keyed on millisecond readings, two refreshes completing inside
    * ONE millisecond made the key match and the index hand back the PREVIOUS union. Reachable, not theoretical:
+   * a failed fetch empties both halves (the W1-T181 pairing), and the next SUCCESSFUL refresh often lands in
+   * the same millisecond. A monotonic counter per half cannot collide. Why: MEASURED at 8-14 failures per 60
    */
   let openEpoch = 0;
   let mergedEpoch = 0;
@@ -5475,6 +5701,7 @@ export function buildBatchedGithub(
       };
       // W1-T181: the catch lives HERE, wrapping `fetchAll()` itself rather than only inside the default
       // implementation, so an INJECTED `fetchAll` that throws is classified and marked exactly like a real
+      // failure instead of propagating uncaught out of every GitHub method this gateway returns.
       let all: BatchedPr[];
       // W1-T2219: flips BEFORE the attempt so a REENTRANT `readState()` from inside an injected `fetchAll`
       // observes "in_flight" rather than whatever the PREVIOUS attempt left behind.
@@ -5491,11 +5718,14 @@ export function buildBatchedGithub(
         record({ failed: true, reason: classifyGhFailure(e?.status, e?.stderr != null ? String(e.stderr) : undefined, e?.code) });
         // LOUD (W1-T181 design (ii)/(v)): the pre-fix catch was silent for hours, with zero error lines, ENOBUFS
         // classifying "unknown" and nothing surfacing it. `console.error` guarantees this reaches whatever log
+        // the process is redirected into even if a caller never wires `opts.log`; the injectable log ALSO fires.
         console.error(`board gateway: batched PR fetch failed (${lastFetchFailureReason()}): ${e?.message ?? String(err)}`);
         failedChannels.add(channel);
         log("board_gateway.fetch_failed", { reason: lastFetchFailureReason(), message: e?.message ?? String(err), channel });
         // W1-T181 design (v): a bare [] here is what converted "I could not read GitHub" into "GitHub says there
         // are zero PRs". The [] below is now always PAIRED with the failure flags, which
+        // `readFailed()`/`readFailureReason()` surface to `derivePrPrecedence`: a caller that consults those
+        // BEFORE trusting an empty result sees a MARKED failure, never a bare absence.
         all = [];
       } finally {
         fetchInFlight = false;
@@ -5515,6 +5745,7 @@ export function buildBatchedGithub(
     if (!splitHalves) return bothHalves().open;
     // W1-T2440: a background worker already owns this channel's refresh, and serving the possibly stale cache
     // beats a SECOND synchronous walk racing it on THIS thread. A caller needing to tell "no PRs" from "not
+    // fetched yet" has `readState()`, which reports `"in_flight"` for the whole time this guard is taken.
     if (openWarmInFlight) return openHalf?.rows ?? [];
     if (offLoop) {
       if (!openHalf || now() - openHalf.at >= effectiveOpenTtlMs()) requestWarm();
@@ -5529,6 +5760,10 @@ export function buildBatchedGithub(
       openEpoch += 1;
       // W1-T2323: WHAT SEPARATE CLOCKS COST, AND THE ONE LINE THAT PAYS MOST OF IT BACK. The merged half can now
       // be older, so the merged searches can answer "not merged" about a PR that has in fact merged — and the
+      // consumer acting on that decides a task's disposition, not a display. A PR IN THIS REPO ALWAYS MERGES
+      // OUT OF THE OPEN SET, so a successful open pass returning without a number the previous one had IS the
+      // merge or close, observed, and expiring the merged clock here makes the miss window ZERO. GUARDED ON A
+      // SUCCESSFUL FETCH: a failed pass's `[]` read as "every open PR just merged" is the W1-T181 hazard again.
       if (!lastFetchFailed() && previouslyOpen) {
         const stillOpen = new Set(openHalf.rows.map((p) => p.number));
         for (const number of previouslyOpen) {
@@ -5569,6 +5804,7 @@ export function buildBatchedGithub(
     if (!openHalf || !mergedHalf || now() - openHalf.at >= effectiveOpenTtlMs()) {
       // `bothHalves` is only ever reached through the two split-mode guards above, so `opts.fetchAll` is always
       // set on every path that lands here. The assertion states that invariant rather than carrying a fallback
+      // that could never run — the dead branch coverage-ratchet flagged.
       const all = attemptFetch(opts.fetchAll as () => BatchedPr[], "both");
       const at = now();
       openHalf = { at, rows: all.filter((p) => p.state === "OPEN") };
@@ -5585,6 +5821,7 @@ export function buildBatchedGithub(
   const index = (): Index => {
     // W1-T2323: ON THE COMBINED PATH THIS MUST BE ONE CALL, NOT TWO. Asking for each half in turn would enter
     // `bothHalves()` twice, and at `ttlMs: 0` — which several fixtures use — the second entry sees an already-
+    // stale stamp and fetches AGAIN, doubling the injected fetch count, the pacer's retry budget and the rows.
     const both = splitHalves ? undefined : bothHalves();
     const open = both ? both.open : openRows();
     const merged = both ? both.merged : mergedRows();
@@ -5613,6 +5850,9 @@ export function buildBatchedGithub(
   /**
    * R-24 — THE PER-TICK VERDICT RESET; see {@link GitHub.resetFailureFlags} for the contract. PER HALF,
    * mirroring the outcome split (W1-T2323): a half whose last attempt SUCCEEDED keeps verdict and rows, so a
+   * reset never costs a re-fetch it did not have to pay, while a FAILED half loses both together — the verdict
+   * AND the stamped EMPTY half it is the only safe pairing for. The delta caches are DELIBERATELY UNTOUCHED:
+   * they are the reason a caller holds one gateway across ticks.
    */
   const resetFailureFlags = (): void => {
     if (openOutcome?.failed) {
@@ -5646,6 +5886,7 @@ export function buildBatchedGithub(
   const proseByIndex = new WeakMap<Index, Map<string, UncreditedBuildWarning[]>>();
   // W1-T2387 — the COMMIT surface, memoized and lazy; mirrors {@link ghGateway}'s own fallback exactly, same
   // doc and same precedence. Built at most ONCE per gateway and only after a task has missed on the body index,
+  // so a board whose PRs all carry the body trailer never shells out. Deliberately NOT TTL'd.
   const trailerSource = opts.commitTrailerIndex ?? buildCommitTrailerIndex({ slug: `${owner}/${repo}` });
   let commitIndex: Map<string, PrRef[]> | null | undefined;
   const commitTrailerFallback = (taskId: string): PrRef[] => {
@@ -5705,6 +5946,8 @@ export function buildBatchedGithub(
 
   // ── W1-T2440 — APPLYING A WORKER'S RESULT, ON THIS THREAD ──────────────────────────────────
   // These three mirror the synchronous success and failure bookkeeping exactly — same fields, same log events,
+  // same W1-T119/W1-T181 discipline. They exist because a worker's result arrives on a MESSAGE, not a return
+  // value, so there is no call site left to wrap. Only WHEN it runs changes.
   const applyOpenOutcome = (outcome: PrewarmChannelOutcome<BoardPrRest>, elapsedMs: number, previouslyOpen: Set<number> | undefined): void => {
     openFetchDurationMs = elapsedMs;
     if (!outcome.ok) {
@@ -5843,6 +6086,8 @@ export function buildBatchedGithub(
     } catch (err) {
       // Spawning itself failed (e.g. no worker_threads support) — fall back to the SAME channel walk
       // synchronously on THIS thread, applied through the SAME bookkeeping a landed message uses. The ONE place
+      // this fix degrades to a blocking call on the request-serving thread, and even degraded it stays
+      // binary-aware.
       finish();
       const elapsedMs = Math.max(0, now() - startedAt);
       if (offLoop) {
@@ -5866,6 +6111,8 @@ export function buildBatchedGithub(
     prewarmWorker = worker;
     // EVERY TERMINAL PATH MUST REACH `finish()` EXACTLY ONCE, AND `exit` IS A TERMINAL PATH. `message` and
     // `error` are not exhaustive — an in-worker exit emits neither — and before this guard that left the handle
+    // SET, so every LATER warm became a permanent no-op. The latch is not three independent handlers, because
+    // `error` and `exit` BOTH fire for a crashed worker.
     let settled = false;
     const settle = (apply: () => void, msg?: PrewarmWorkerResponse): void => {
       if (settled) return;
@@ -5965,6 +6212,7 @@ export function buildBatchedGithub(
     listOpenHeadBranches() {
       // W1-T2323: THE OPEN HALF ONLY — the single behavioural change to a public method. MEASURED, a cold
       // gateway answering this walked 26 REST requests over 22.2 s for 6 open rows; it now walks 1 request over
+      // 432 ms. THE VALUE IS UNCHANGED: the rows come from GitHub's own open-state query.
       const open = openRows();
       return unreadable()
         ? null
@@ -5987,6 +6235,8 @@ export function buildBatchedGithub(
     changedFiles(prUrl, snapshotPr) {
       // W1-T413, AND THE O(N) QUESTION ANSWERED RATHER THAN DODGED. The REST PR *list* does not carry changed
       // files at any page size, so this cannot ride the one fetch the way body, head ref and title do. It is
+      // O(1) per PR that reaches the refusal, MEMOISED for the gateway's lifetime, and pre-filtered by the free
+      // own-run-branch test.
       if (opts.changedFilesCache) {
         const row = snapshotPr ?? cache?.byUrl.get(prUrl);
         return opts.changedFilesCache.lookup(prUrl, row?.state, row?.headRefOid);
@@ -6036,6 +6286,8 @@ export function buildBatchedGithub(
       if (!entry) return undefined; // this prUrl isn't in the current index -> undetermined
       // W1-T2235: a MERGED or CLOSED row has NO live check state to show, full stop — checked FIRST, ahead of
       // any cache lookup and any call. That ordering was the whole defect: the head ref is a branch name GitHub
+      // deletes on merge, so the call below 404s for every terminal row, and the catch caches nothing, so the
+      // row re-failed on every paint forever.
       if (entry.state !== "OPEN") return "not-applicable";
       const headRef = entry.headRefName;
       if (!headRef) return undefined; // open PR with no resolvable head ref -> undetermined
@@ -6059,6 +6311,9 @@ export function buildBatchedGithub(
     },
     // W1-T154: forces a fetch NOW. Boot calls this once with an empty cache, and a background timer paced to
     // `ttlMs` calls it again every tick — by construction the cache is always at or past its TTL when that
+    // fires, so no separate force branch is needed. W1-T182: warms the issue index on the same cadence.
+    // W1-T2440: an INJECTED gateway keeps calling the index builders directly and SYNCHRONOUSLY, since a
+    // `Worker` cannot receive a closure; the real, unconfigured default takes `runPrewarmWorker`.
     warm() {
       if (opts.fetchAll || opts.fetchAllIssues || (opts.exec && !offLoop)) {
         index();
@@ -6075,6 +6330,9 @@ export function buildBatchedGithub(
     },
     // W1-T2219: these accessors no longer force a fetch. Pre-fix, EITHER alone did, so asking "did the read
     // fail" PERFORMED the read and blocked the caller while reporting the PREVIOUS attempt's verdict
+    // throughout. Every real caller reaches these AFTER a query method that fetches, so the reported verdict is
+    // UNCHANGED; only a caller that asks FIRST changes, and it now gets the honest "not attempted" reading
+    // rather than a forced, blocking fetch.
     readFailed() {
       return unreadable();
     },
@@ -6106,6 +6364,8 @@ export function buildBatchedGithub(
     },
     // W1-T2219: closes rationale (2)(c) — the issue-channel failure reason was already classified and logged
     // but had no accessor, so it was reachable only by reading the ledger, never by a caller. Non-forcing, like
+    // `readFailureReason()` above: a caller consults this only after `issueReadFailed()`, which already forces
+    // the issue index, is `true`.
     issueReadFailureReason() {
       return lastIssueFetchFailureReason ?? (offLoop && !opts.fetchAllIssues && !issueCache ? "not_yet_collected" : undefined);
     },
@@ -6153,6 +6413,9 @@ function proseNamesTaskId(text: string | undefined, taskId: string): boolean {
 /**
  * W1-T2392 — THE SCAN IS INVERTED, AND THAT IS A COST DECISION RATHER THAN A STYLE ONE. The naive shape asks,
  * per task, "does any merged PR name me?" — roughly 2,400 merged PRs times roughly 900 plan tasks over
+ * multi-kilobyte bodies, tens of gigabytes per projection. So this walks the merged set ONCE. Titles AND bodies
+ * are read because the measurement says so: of the 19 uncredited builds naming an id at head, only 5 name it
+ * in the TITLE.
  */
 export function indexProseNamedTaskIds(prs: readonly PrRef[]): Map<string, UncreditedBuildWarning[]> {
   const ID = /W1-T[0-9]+/g;
@@ -6177,6 +6440,11 @@ export function indexProseNamedTaskIds(prs: readonly PrRef[]): Map<string, Uncre
 /**
  * W1-T2392 — DOES THIS TASK HAVE A MERGED BUILD NOBODY CREDITED? THE CREDIT CHECK IS NOT RE-IMPLEMENTED HERE:
  * this is consulted only on a projection that is NOT merged, and "not merged" already means all three paths
+ * came back empty. THE PLAN-ONLY REFUSAL IS LOAD-BEARING, not hygiene: the largest naming population is shard
+ * FILINGS, whose titles name their own id by convention, so without it every filed task would warn about the
+ * PR that filed it. When a task declares files, the merged diff must overlap that scope; tasks without a declared
+ * scope retain the historical fail-open warning because there is no safe way to infer ownership. It fails OPEN,
+ * exactly as rung (c)'s own plan-only refusal does (W1-T413).
  */
 export function uncreditedBuildWarning(
   taskId: string,
@@ -6207,6 +6475,10 @@ export function uncreditedBuildWarning(
 /**
  * W1-T2397 — WHAT AN OPEN SIBLING BUILD LOOKS LIKE, AND WHY IT IS ONLY EVER A REPORT. THE ASYMMETRY THIS
  * NAMES: the eligibility check already sees open PRs but attributes them by {@link ownsBranch} alone — ONE
+ * surface, where the merged side now has three — so an operator-briefed build on a `fix/` branch is invisible
+ * and the task is dispatched again. A WARN, AND THE MEASUREMENT IS WHY: the naive predicate fired four times in
+ * 72 hours and THREE OF THOSE MERGED, and no staleness bound rescues it. IT MUST NEVER FEED THE ELIGIBILITY
+ * SIGNAL. Why: the time-to-merge distribution is in docs/forensics/status.md
  */
 export interface OpenSiblingBuild {
   prNumber: number;
@@ -6229,6 +6501,9 @@ export function siblingChangedFilesOf(github: Pick<GitHub, "changedFiles">): ((p
 /**
  * W1-T2397 — IS THERE AN OPEN PR BUILDING THIS TASK THAT IS NOT ITS OWN RUN BRANCH? FILE OVERLAP IS THE SIGNAL,
  * NOT THE PROSE, and that is what makes it quiet: of the four naive firings, two siblings were plan FILINGS and
+ * two were builds of DIFFERENT tasks mentioning the id in passing, and requiring a path in the dispatched
+ * task's own declared `files:` drops both classes by construction. THE TASK'S OWN RUN BRANCH IS EXCLUDED.
+ * `changedFiles` UNREADABLE ⇒ NO OBSERVATION, never a guess.
  */
 export function openSiblingBuild(
   taskId: string,
