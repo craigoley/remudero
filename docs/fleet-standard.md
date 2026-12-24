@@ -7,6 +7,10 @@ Core checks it once a day, and at once when `.remudero/daemon-instances.yaml` ch
 repository is covered from the moment it has a row there. Gaps go into one notice, which closes by
 itself. The check only reads. It never holds a pull request, a build or a merge.
 
+When a repository cannot be read, or the notice cannot be raised, core tries again within the hour.
+What GitHub does not show, such as a hidden setting or the app behind a required check, is reported
+as unknown. It is never a gap.
+
 The list in the code is `FLEET_STANDARD_POINTS` in `src/lib/fleet-standard.ts`. A test keeps this
 page and that list equal.
 
