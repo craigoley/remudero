@@ -2058,7 +2058,7 @@ const asyncIssueTwins = new WeakMap<IssueGateway, AsyncIssueGateway>();
 /** W1-T14998: the repository each real gateway files in, and the reason a gateway files nowhere. */
 const gatewayRepository = new WeakMap<object, string>();
 const unfiledGateways = new WeakMap<object, string>();
-/** Also own symbol properties, so a producer's `{ ...issues }` wrapper carries them: an unrouted engine escalation
+/** Also own symbol properties, so a producer's `{ ...issues }` wrapper carries them: an unrouted escalation
  *  through a wrapper stays a ledger row, never a thrown create. */
 const GATEWAY_REPOSITORY_MARK: unique symbol = Symbol("rmd.escalation-gateway.repository");
 const GATEWAY_UNFILED_MARK: unique symbol = Symbol("rmd.escalation-gateway.unfiled");

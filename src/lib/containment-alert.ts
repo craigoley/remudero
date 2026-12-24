@@ -26,8 +26,8 @@ function weekOf(now: number): string {
 /**
  * One incident per instance and provider while a worker safety check fails, closed by that provider's own next good result.
  * It reports and refuses nothing. The spool drops a repeat of the same text, so the text changes once a week: a failure whose
- * issue was closed without a repair is raised again. TRAP: an instance with no private route files in its own repository,
- * which can be public, so the text names the row to read and never what failed.
+ * issue was closed without a repair is raised again. TRAP: the text leaves the host in an issue, so it names the row to read and
+ * never what failed. With no private route nothing is filed (W1-T15500).
  */
 export function updateContainmentAlert(
   config: Config,
