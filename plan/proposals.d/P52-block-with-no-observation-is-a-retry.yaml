@@ -11,6 +11,10 @@
 # 2026-12-19T01:16Z; its sibling run merged #22815. The guard table read 0 fires over 15 markers. wt-sbx-28-1797631597574
 # ended `blocked_git_fetch` at `dispatch.claim` after `git push` to the sandbox origin timed out (300 s, SSL timeout):
 # a correct refusal with nothing observed, printed as an unmapped verdict class while infrastructure events read None.
+# R129: the guard table prints containment's first fire after fifteen zero markers, W1-T17622-1797967179980
+# (`outside-cwd-denial`, observed `probe-never-ran`), so the first non-zero is itself a non-execution. Out of band the
+# ledger carries two more `blocked_containment` rows of that text (W1-T18109-1797996595970, W1-T18249-1798028637188)
+# whose tasks merged on sibling runs; the census counts one.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
 status: open
