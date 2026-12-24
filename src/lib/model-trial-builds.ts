@@ -145,6 +145,9 @@ export interface TrialBuildInput {
 
 export type TrialBuildState = "inert" | "refused" | "paired";
 
+/** What kept a task's pair from being built: it had one, the seal hides what it needs, or no quota, no memory or a fault. */
+type TrialBuildSkip = "repeat" | "seal" | "quota" | "memory" | "fault";
+
 type Attempt = Awaited<ReturnType<PairedAttemptDispatch<string>>>;
 
 /** Why an attempt's head cannot be graded, or undefined when it can. */
@@ -187,27 +190,37 @@ async function buildArm(input: TrialBuildInput, trial: ModelTrial, arm: ModelTri
     minutes: (clock.now() - started) / 60_000, ...(reason === undefined ? {} : { reason }) };
 }
 
-/** One task's pair of sealed builds. Never throws: a caller starts it and goes on dispatching. */
+/** One task's pair of sealed builds. Never throws: a caller starts it and goes on dispatching. Every task a trial takes leaves
+ *  one row, so a pair that is rarely admitted can be told from one that never starts. */
 export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBuildState> {
   const taskId = experimentTaskIdentity(input.task.id);
   const clock = input.clock ?? systemClock;
+  let trial: ModelTrial | undefined;
+  const skip = (kind: TrialBuildSkip, reason: string, measured: Record<string, number | null> = {}): "refused" => {
+    input.log(MODEL_TRIAL_BUILD_STEP, { trial_id: trial?.id ?? null, outcome: "skipped", kind, reason, ...measured });
+    return "refused";
+  };
   try {
     if (!taskId || input.dispatchAttempt === undefined || input.task.type !== "implement" || (input.task.acceptance ?? []).length === 0) return "inert";
-    const trial = buildingTrial(taskId, input.stateDir, clock.iso().slice(0, 10), (input.trials ?? readModelTrials)());
+    trial = buildingTrial(taskId, input.stateDir, clock.iso().slice(0, 10), (input.trials ?? readModelTrials)());
     if (trial === undefined) return "inert";
     const taken = join(input.stateDir, "model-trials", trial.id, "builds", `${taskId}.json`);
-    if (existsSync(taken)) return "refused"; // a task dispatched again already has its pair, and may by now have an answer to read
-    if (input.misses !== undefined) {
-      input.log(MODEL_TRIAL_BUILD_STEP, { trial_id: trial.id, outcome: "skipped", reason: input.misses });
-      return "refused";
-    }
+    // A task dispatched again may by now have an answer to read.
+    if (existsSync(taken)) return skip("repeat", "the task already has its pair");
+    if (input.misses !== undefined) return skip("seal", input.misses);
     const settings = input.settings();
     const capacity = await input.capacity();
     // One rung whatever the reset: the reserve that live work may spend in a window's last day is never a pair's.
     const wholeReserve = { nowMs: clock.now(), policy: [{ maxHoursToReset: Infinity, limitPct: 100 - settings.reservePercent }] };
     const room = capacity === undefined ? undefined : providerEligibility(capacity, settings.reservePercent, wholeReserve);
-    if (room === undefined || !room.eligible || room.lane !== undefined) return "refused";
-    if ((input.availableMib ?? availableMemoryMib)() < 2 * settings.memoryFloorMib) return "refused";
+    if (room === undefined || !room.eligible || room.lane !== undefined) {
+      return skip("quota", room?.eligible === false && room.reason === "below-reserve"
+        ? "Claude's subscription is inside its reserve" : "Claude's subscription headroom could not be read", { headroom_percent: room?.headroomPercent ?? null });
+    }
+    const [availableMib, neededMib] = [(input.availableMib ?? availableMemoryMib)(), 2 * settings.memoryFloorMib];
+    if (availableMib < neededMib) {
+      return skip("memory", "too little free memory for a copy and the next live start", { available_mib: availableMib, needed_mib: neededMib });
+    }
     writeAtomic(taken, JSON.stringify({ at: clock.iso() }));
     const order = trialBuildOrder(trial.id, taskId);
     const arms: Partial<Record<ModelTrialArm, Record<string, unknown>>> = {};
@@ -215,7 +228,12 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     input.log(MODEL_TRIAL_BUILD_STEP, { trial_id: trial.id, outcome: "paired", prompt: "live", order, arms });
     return "paired";
   } catch (error) {
-    console.error(JSON.stringify({ event: "model_trial.build_pair_failed", task_id: input.task.id, reason: String((error as Error)?.message ?? error) }));
-    return "refused";
+    const reason = String((error as Error)?.message ?? error);
+    console.error(JSON.stringify({ event: "model_trial.build_pair_failed", task_id: input.task.id, reason }));
+    try {
+      return skip("fault", reason);
+    } catch {
+      return "refused"; // the ledger itself failed, and the line above has the reason
+    }
   }
 }
