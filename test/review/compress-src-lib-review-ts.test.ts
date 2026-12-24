@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { parse } from "@babel/parser";
 import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -29,34 +29,60 @@ function snapshot(source: string) {
   };
 }
 
-test("W1-T12217: comment compression preserves executable code", (t) => {
+// Existing pin file: compare against the merge base until the title reaches it, then retire.
+function preCompressionSource(sourcePath: string, title: string): string | undefined {
+  const added = compressionPinBase(sourcePath, import.meta.url);
+  if (added !== undefined) return added;
+  const git = (args: string[]) => {
+    const result = spawnSync("git", args, {
+      cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+    });
+    assert.equal(result.status, 0, `git ${args[0]} failed: ${result.error ?? result.stderr}`);
+    return result.stdout;
+  };
+  const base = git(["merge-base", "origin/main", "HEAD"]).trim();
+  if (git(["show", `${base}:test/review/compress-src-lib-review-ts.test.ts`]).includes(title)) return undefined;
+  return git(["show", `${base}:${sourcePath}`]);
+}
+
+function assertSameExecutableCode(actual: ReturnType<typeof snapshot>, previous: ReturnType<typeof snapshot>) {
+  assertSameTokens(actual.tokens, previous.tokens, "executable tokens must remain unchanged");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax including automatic semicolon insertion is preserved");
+}
+
+function assertMeasurablyCompressed(t: TestContext, title: string) {
   const sourcePath = "src/lib/review.ts";
   const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
-  let before = compressionPinBase(sourcePath, import.meta.url);
-  if (before === undefined) {
-    // Existing pin file: compare until this task's title reaches the merge base, then retire.
-    const git = (args: string[]) => {
-      const result = spawnSync("git", args, {
-        cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
-      });
-      assert.equal(result.status, 0, `git ${args[0]} failed: ${result.error ?? result.stderr}`);
-      return result.stdout;
-    };
-    const base = git(["merge-base", "origin/main", "HEAD"]).trim();
-    if (git(["show", `${base}:test/review/compress-src-lib-review-ts.test.ts`]).includes(
-      "W1-T12217: comment compression preserves executable code")) return;
-    before = git(["show", `${base}:${sourcePath}`]);
-  }
+  const before = preCompressionSource(sourcePath, title);
+  if (before === undefined) return;
   const previous = snapshot(before);
   t.diagnostic(`comments: ${previous.commentLines} -> ${actual.commentLines} lines; ` +
     `${previous.commentBytes} -> ${actual.commentBytes} bytes`);
-  assertSameTokens(actual.tokens, previous.tokens, "executable tokens must remain unchanged");
-  assert.equal(actual.astDigest, previous.astDigest, "syntax including automatic semicolon insertion is preserved");
+  assertSameExecutableCode(actual, previous);
   assert.ok(actual.commentLines > 0 && previous.commentLines > 0, "both sources contain measurable comments");
   assert.ok(actual.commentLines < previous.commentLines,
     `comment lines decrease: ${actual.commentLines} >= ${previous.commentLines}`);
   assert.ok(actual.commentBytes < previous.commentBytes,
     `comment bytes decrease: ${actual.commentBytes} >= ${previous.commentBytes}`);
+}
+
+test("W1-T12217: comment compression preserves executable code", (t) => {
+  assertMeasurablyCompressed(t, "W1-T12217: comment compression preserves executable code");
+});
+
+test("W1-T18111: comment compression preserves executable code", (t) => {
+  assertMeasurablyCompressed(t, "W1-T18111: comment compression preserves executable code");
+});
+
+test("W1-T18111: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/review.ts";
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  const actual = snapshot(source);
+  const before = preCompressionSource(sourcePath, "W1-T18111: the compressed file keeps its executable tokens");
+  if (before !== undefined) assertSameExecutableCode(actual, snapshot(before));
+  // Falsifier: one changed statement must fail the same comparison.
+  const changed = snapshot(`${source}\nconst changedStatement = 1;\n`);
+  assert.throws(() => assertSameExecutableCode(changed, actual), /executable tokens/);
 });
 
 function assertCompression(source: string, before: string | undefined) {

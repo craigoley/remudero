@@ -17,7 +17,8 @@
  * so where the route answers `ledger-partial` this answers what it holds, and the shadow shows the diff.
  *
  * A newly applied reconciled fact or a move of the window rebuilds the body: each tick reads the facts past
- * the last `seq` folded, on the fact table's primary key. Source: `ledger:<i>` per instance.
+ * the last `seq` folded, on the fact table's primary key. Source: `ledger:<i>` per instance, `warming` while its
+ * store is not open in this thread.
  */
 import { join } from "node:path";
 import { buildActionResultsProjection, tornRowCouldBeExternalEffect, type ActionResultsEnvelope } from "./action-results.js";
@@ -113,7 +114,12 @@ export function createActionsView<S extends { instance: string; newestTs: string
         shown.set(body, { builtMs: now, newestMs: new Map(slots.map(({ state }) => [state.instance, state.newestTs ? Date.parse(state.newestTs) : Number.NEGATIVE_INFINITY])) });
         builtKey = key;
       }
-      return [{ key: "", data: body, sources: slots.map(({ state }) => opts.ledgerSource(state, now)) }];
+      return [{ key: "", data: body, sources: slots.map(({ state, db }) => {
+        const source = opts.ledgerSource(state, now);
+        // W1-T18533: an instance this thread has no open store for answers `ledger-unavailable` while the route reads its
+        // ledger, so its source says warming, whatever the projector's own state, and the shadow skips the sample.
+        return db ? source : { ...source, state: "stale", phase: "warming", reason: `the ${state.instance} store is not open in this thread yet` };
+      }) }];
     },
     /**
      * The shadow side: what GET /v1/action-results answers, read the route's way (the memoized ledger

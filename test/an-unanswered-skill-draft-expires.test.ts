@@ -106,6 +106,9 @@ function writeArchive(s: Site, stamp: string, entries: Record<string, unknown>[]
   return path;
 }
 
+/** W1-T18436: a read parses an archive only once. A test that acts while an archive is parsed starts from no stored rows. */
+const forgetStoredRows = (s: Site) => rmSync(join(s.stateDir, "cache"), { recursive: true, force: true });
+
 function publishCompactedArchives(s: Site, maxSources: number): string[] {
   const removals: string[] = [];
   const errors: string[] = [];
@@ -149,6 +152,7 @@ function replaceArchivesAfterReadingEarlier(
   s: Site,
   archives: ReturnType<typeof compactionAnswers>,
 ) {
+  forgetStoredRows(s);
   const read = realLedgerFs.readFileSync;
   const archiveNames = () => readdirSync(s.stateDir).filter((name) => name.endsWith(".ndjson.gz")).sort();
   const names = archiveNames();
@@ -489,6 +493,7 @@ function transitDrafts(s: Site): string {
 
 /** Run the production compactor and inspect the ledger immediately after its first publication. */
 function compactWithReadBetweenReplacements(t: TestContext, s: Site, x: string, between: () => void) {
+  forgetStoredRows(s); // stored rows also make the compactor count a rewrite's re-reads, and it skips archives this small
   const originalNames = new Set(readdirSync(s.stateDir));
   const write = realWriteAtomicIo.writeFileSync;
   const source = readFileSync(x);
@@ -525,8 +530,9 @@ test("W1-T13859 criterion 1: the production compactor waits while the bound is r
     const x = transitDrafts(s);
     const complete = { bound: 16.5 * DAY, sample: 3 };
     assert.deepEqual(skillDraftExpiryBound(s.stateDir), complete);
-    const corpus = () => readdirSync(s.stateDir).sort().map((name) => `${name}:${sha(readFileSync(join(s.stateDir, name)).toString("base64"))}`);
+    const corpus = () => readdirSync(s.stateDir).filter((name) => name !== "cache").sort().map((name) => `${name}:${sha(readFileSync(join(s.stateDir, name)).toString("base64"))}`);
     const before = corpus();
+    forgetStoredRows(s);
     const read = realLedgerFs.readFileSync;
     const outcome: { code?: number; errors: string[] } = { errors: [] };
     t.mock.method(realLedgerFs, "readFileSync", (path: string) => {

@@ -9,6 +9,11 @@
  *   3. LIVE AND LOW-PRIVILEGE -> release.
  *   4. TOO THIN (recurs below its family's median, or below its own filing rate) -> hold, quietly.
  *
+ * A fifth came with the operator's 2026-12-21 rulings (accept the cost of 18, then 18 more, small CI-friction causes;
+ * "make things less strict and reduce our overhead"):
+ *
+ *   5. COSTS LESS THAN A FIX (the gardener measured both) -> retire; the cause may be filed again when it costs more.
+ *
  * Only what the rules cannot decide goes to a person: a privileged path class, a remedy that could weaken a
  * gate, and a judge disagreement on privileged scope. This module is PURE: it reads a record and the evidence a
  * port gathered, and returns a decision. It holds no fixed threshold: every bound is the gardener's own
@@ -32,6 +37,9 @@ export interface SymptomReading {
   /** W1-T12838: the span of history the reader's corpus provably holds, ISO-8601. A zero is evidence only across a
    *  window the corpus covers ({@link corpusCoversWindow}). Absent: the reader cannot say what it saw. */
   corpus?: { from: string; through: string };
+  /** What the cause cost over its gardener's payback period (90 days for ci-friction) and what one fix of its family costs, in PR minutes, both measured by its gardener at
+   *  `at`. Absent: at least one is unmeasured, and rule 5 decides nothing. */
+  cost?: { minutes: number; floor: number; remedies: number; at: string };
 }
 
 /** W1-T12838: true when the reading's corpus reaches back to the start of its window, so a zero in it is a measurement. */
@@ -56,7 +64,7 @@ export interface MechanicalEvidence {
   familyCounts: readonly number[];
 }
 
-export type MechanicalRuleNumber = 1 | 2 | 3 | 4;
+export type MechanicalRuleNumber = 1 | 2 | 3 | 4 | 5;
 
 export interface MechanicalDecision {
   rule: MechanicalRuleNumber;
@@ -84,6 +92,7 @@ const RULE_NAMES: Record<MechanicalRuleNumber, string> = {
   2: "rule 2 (cause stopped)",
   3: "rule 3 (live and low-privilege)",
   4: "rule 4 (too thin)",
+  5: "rule 5 (costs less than a fix)",
 };
 
 export const mechanicalRuleName = (rule: MechanicalRuleNumber): string => RULE_NAMES[rule];
@@ -136,6 +145,8 @@ const describe = (s: SymptomReading): string =>
  * Decide ONE record, in this order, or say the rules cannot.
  *  - an operator-released record is never touched (undefined);
  *  - rule 1 retires a shipped or operator-declined record whatever its path class, because a person already decided;
+ *  - rule 5 retires a cause measured below the cost of a fix, whatever its path class: not building a remedy leaves
+ *    every gate as it is;
  *  - a privileged path or a gate cause escalates, so no rule below retires or releases it;
  *  - a family with no symptom reader is undecided (undefined);
  *  - rule 2 retires a stopped cause; rule 4 holds a thin one; rule 3 releases a live low-privilege one,
@@ -148,6 +159,8 @@ export function mechanicalRuling(
   if (evidence.operatorReleased) return undefined;
   if (evidence.shipped) return { rule: 1, verdict: "retire", evidence: "a merged pull request on main carries this record's Remudero-Task trailer" };
   if (evidence.declined) return { rule: 1, verdict: "retire", evidence: "the operator declined this record's ask and no later rmd restore reversed it" };
+  const cheap = belowCostRuling(evidence.symptom);
+  if (cheap !== undefined) return cheap;
   const escalate = mechanicalEscalation(task);
   if (escalate !== undefined) return { escalate };
   const symptom = evidence.symptom;
@@ -174,11 +187,20 @@ export function mechanicalRuling(
   return { rule: 3, verdict: "release", evidence: `the symptom is live, ${describe(symptom)}, and the record declares no privileged path` };
 }
 
+/** Rule 5: both costs are measured and the cause's is the smaller. A cost of zero is rule 2's question, not this one's. */
+function belowCostRuling(symptom: SymptomReading | undefined): MechanicalDecision | undefined {
+  const cost = symptom?.cost;
+  if (cost === undefined || !(cost.minutes > 0) || !(cost.minutes < cost.floor)) return undefined;
+  return { rule: 5, verdict: "retire", evidence: `the cause cost ${cost.minutes} PR minute(s) in the last 90 days and one fix costs ${cost.floor}, ` +
+    `the median of ${cost.remedies} merged fix(es), as its gardener measured both at ${cost.at}` };
+}
+
 /** True for a decision a rule made (retire, release or hold) rather than an escalation or no decision. */
 export const isMechanicalDecision = (r: MechanicalRuling): r is MechanicalDecision => r !== undefined && "rule" in r;
 
 /**
- * W1-T12838: rule 2 alone, for a machine record already released into the queue (`verify: auto`). Its symptom must read
+ * W1-T12838: rules 2 and 5 alone, for a machine record already released into the queue (`verify: auto`). Rule 5 needs
+ * both costs measured, and a record the operator released or declined, or that shipped, is left alone. For rule 2 the symptom must read
  * 0 occurrences across a window its reader's corpus covers; anything else (no reader, a live count, a corpus that starts
  * inside the window, a gate or privileged record, a shipped or declined one) leaves the record as it is (undefined).
  */
@@ -187,6 +209,10 @@ export function queuedStoppedCauseRuling(
   evidence: MechanicalEvidence,
 ): MechanicalDecision | undefined {
   const symptom = evidence.symptom;
+  if (!evidence.operatorReleased && !evidence.shipped && !evidence.declined) {
+    const cheap = belowCostRuling(symptom);
+    if (cheap !== undefined) return cheap;
+  }
   if (symptom === undefined || symptom.count !== 0 || !corpusCoversWindow(symptom)) return undefined;
   const ruling = mechanicalRuling(task, evidence);
   return isMechanicalDecision(ruling) && ruling.rule === 2 && ruling.verdict === "retire" ? ruling : undefined;
@@ -220,7 +246,7 @@ export function taskActivity(rows: readonly Record<string, unknown>[], taskId: s
 
 /** W1-T12838: what a ladder reads about a retired remedy record: when its retirement may be overtaken by new cost. */
 export interface RetirementDated {
-  /** Set only for a rule-2 (cause stopped) retirement or a withdrawal whose note carries its date, ISO-8601. */
+  /** Set only for a rule-2 (cause stopped) or rule-5 (costs less than a fix) retirement or a withdrawal whose note carries its date, ISO-8601. */
   reopensAt?: string;
 }
 
@@ -228,21 +254,22 @@ const TRAILING_ISO = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s*$/;
 
 /**
  * W1-T12838: the date after which a record's retirement no longer closes its cause, read from its shard text. Only a
- * rule-2 retirement ("the symptom stopped") and a withdrawal ("re-files the cause if it still costs") qualify, and only
+ * rule-2 retirement ("the symptom stopped"), a rule-5 one ("costs less than a fix") and a withdrawal ("re-files the cause if it still costs") qualify, and only
  * when the note ends with the date the judge wrote. Any other retirement is a decision and stays: undefined.
  */
 export function retirementReopensAt(shardText: string): string | undefined {
   if ((shardText.match(/^- id:/gm) ?? []).length !== 1) return undefined;
   const m = /^ {2}retirement:\s*(retired|withdrawn)\s+#\s*(.*)$/m.exec(shardText);
   if (m === null) return undefined;
-  if (m[1] === "retired" && !m[2]!.includes(`retired by ${mechanicalRuleName(2)}`)) return undefined;
+  if (m[1] === "retired" && ![2, 5].some((rule) => m[2]!.includes(`retired by ${mechanicalRuleName(rule as MechanicalRuleNumber)}`))) return undefined;
   const at = TRAILING_ISO.exec(m[2]!)?.[1];
   return at !== undefined && Number.isFinite(Date.parse(at)) ? at : undefined;
 }
 
-/** The `retirement:` note a rule-1 or rule-2 retirement carries: the rule, its evidence, and who retired it. */
+/** The `retirement:` note a rule-1, rule-2 or rule-5 retirement carries: the rule, its evidence, and who retired it. */
 export function mechanicalRetirementReason(d: MechanicalDecision, atIso: string): string {
-  return `retired by ${mechanicalRuleName(d.rule)} of the operator's mechanical rulings (2026-10-21, W1-T10371): ${d.evidence}. ` +
+  const ruled = d.rule === 5 ? "2026-12-21" : "2026-10-21, W1-T10371";
+  return `retired by ${mechanicalRuleName(d.rule)} of the operator's mechanical rulings (${ruled}): ${d.evidence}. ` +
     `Retired by the machine-filing judge, ${atIso}`;
 }
 

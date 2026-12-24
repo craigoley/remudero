@@ -7,16 +7,13 @@ import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 
 // scripts/ is outside tsconfig's include; load the real counter with its explicit runtime contract.
 const COMMENT_LOAD_SCRIPT = "#scripts/comment-load-ratchet.mjs";
 const { countCommentLines } = await import(COMMENT_LOAD_SCRIPT) as {
   countCommentLines: (text: string, path: string) => { comments: number; code: number };
 };
-
-// Pre-compression comment baseline at 3b28ef9e3. Historical fingerprints live in the sibling suite.
-const BEFORE_COMMENT_LINES = 2018;
 
 function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> {
   const scanner = createScanner(true, undefined, source);
@@ -41,18 +38,10 @@ function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> 
   return tokens;
 }
 
-test("W1-T10879: current worker retains the maintained comment reduction", () => {
-  const source = readFileSync(join(REPO_ROOT, "src/lib/worker.ts"), "utf8");
-  const { comments } = countCommentLines(source, "src/lib/worker.ts");
-  assert.ok(comments < BEFORE_COMMENT_LINES, `expected a real reduction from ${BEFORE_COMMENT_LINES} comment lines, observed ${comments}`);
-});
-
 // Historical fingerprint assertions are retained in the sibling historical suite.
 test("W1-T10879: comment compression preserves executable code: current PR-base comparison", () => {
   const source = readFileSync(join(REPO_ROOT, "src/lib/worker.ts"), "utf8");
   const { comments } = countCommentLines(source, "src/lib/worker.ts");
-  assert.ok(comments < BEFORE_COMMENT_LINES,
-    `expected a real reduction from ${BEFORE_COMMENT_LINES} comment lines, observed ${comments}`);
   const before = compressionPinBase("src/lib/worker.ts", import.meta.url);
   if (before === undefined) return;
   // Only on the PR that adds this pin: later feature edits to the module stay free.
@@ -71,26 +60,48 @@ test("worker compression fingerprint ignores comments and catches executable edi
   assert.notDeepEqual(executableTokens("return value"), executableTokens("return\nvalue"));
 });
 
+// This file already exists. Keep a comparison active while its proof title is absent at the PR base.
+function workerCompressionBase(sourcePath: string, title: string): string | undefined {
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before !== undefined) return before;
+  const git = (...args: string[]) => execFileSync("git", args, {
+    cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  });
+  const base = git("merge-base", "origin/main", "HEAD").trim();
+  const baseTest = git("show", `${base}:test/worker/spawn/compress-src-lib-worker-ts.test.ts`);
+  return baseTest.includes(title) ? undefined : git("show", `${base}:${sourcePath}`);
+}
+
 test("W1-T12280: comment compression preserves executable code", () => {
   const sourcePath = "src/lib/worker.ts";
   const title = "W1-T12280: comment compression preserves executable code";
   const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
-  let before = compressionPinBase(sourcePath, import.meta.url);
-  if (before === undefined) {
-    // This task extends an existing pin file; the shared helper activates only for added files.
-    // Compare while this title is new at the PR base, then release later feature edits as usual.
-    const git = (...args: string[]) => execFileSync("git", args, {
-      cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
-    });
-    const base = git("merge-base", "origin/main", "HEAD").trim();
-    const baseTest = git("show", `${base}:test/worker/spawn/compress-src-lib-worker-ts.test.ts`);
-    if (baseTest.includes(title)) return;
-    before = git("show", `${base}:${sourcePath}`);
-  }
+  const before = workerCompressionBase(sourcePath, title);
+  if (before === undefined) return;
   assertSameTokens(executableTokens(source), executableTokens(before),
     "all PR-base executable tokens, literals and line-break boundaries must remain unchanged");
   const oldComments = countCommentLines(before, sourcePath).comments;
   const comments = countCommentLines(source, sourcePath).comments;
   assert.ok(comments < oldComments,
     `expected fewer than the PR base's ${oldComments} comment lines, observed ${comments}`);
+});
+
+test("W1-T18262: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/worker.ts";
+  const before = workerCompressionBase(sourcePath, t.name);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
+  const oldComments = countCommentLines(before, sourcePath).comments;
+  const comments = countCommentLines(source, sourcePath).comments;
+  assert.ok(comments < oldComments, `comment lines must decrease from ${oldComments}, observed ${comments}`);
+  t.diagnostic(`comment lines: ${oldComments} -> ${comments}`);
+});
+
+test("W1-T18262: the compressed file keeps its executable tokens", (t) => {
+  const sourcePath = "src/lib/worker.ts";
+  const before = workerCompressionBase(sourcePath, t.name);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
 });

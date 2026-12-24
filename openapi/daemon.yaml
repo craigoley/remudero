@@ -4095,6 +4095,93 @@ components:
             staging or its queue confirmation fails, with `landing_error` recorded in the
             `panel.feedback_submitted` ledger row (W1-T5731).
 
+    ProductNote:
+      type: object
+      required:
+        - id
+        - text
+        - submittedAt
+        - state
+      properties:
+        id:
+          type: string
+        text:
+          type: string
+        submittedAt:
+          type: string
+          format: date-time
+        state:
+          type: string
+          description: >
+            `built` means that every task the note led to is merged; it does not say that a release is live.
+            `stuck` still retries, no sooner than `retryAt`.
+          enum:
+            - received
+            - planning
+            - stuck
+            - question
+            - covered
+            - plan_change_open
+            - closed
+            - planned
+            - built
+        detail:
+          type: string
+        retryAt:
+          type: string
+          format: date-time
+        prUrl:
+          type: string
+        issueUrl:
+          type: string
+        tasks:
+          type: array
+          items:
+            type: string
+
+    ProductNotesResult:
+      type: object
+      required:
+        - repository
+        - accepts
+        - notes
+      properties:
+        repository:
+          type: string
+        accepts:
+          type: boolean
+        notes:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProductNote"
+
+    SubmitProductNoteRequest:
+      type: object
+      required:
+        - text
+        - submissionKey
+      properties:
+        text:
+          type: string
+          description: At most 8192 bytes of UTF-8, with no NUL character.
+        submissionKey:
+          type: string
+          pattern: "^[\\w-]{8,128}$"
+
+    SubmitProductNoteResult:
+      type: object
+      required:
+        - ok
+        - replayed
+        - note
+      properties:
+        ok:
+          type: boolean
+        replayed:
+          type: boolean
+        note:
+          $ref: "#/components/schemas/ProductNote"
+
     OperatorActivityItem:
       type: object
       description: One bounded activity, workstream, or authoritative artifact row.
@@ -9896,7 +9983,7 @@ components:
           enum: [claude, codex, cash, openweight]
         reason:
           type: string
-          enum: [unreadable, below-reserve]
+          enum: [unreadable, below-reserve, excluded]
 
     ProviderRoutingStatus:
       type: object
@@ -9939,6 +10026,9 @@ components:
         blockedReason:
           type: string
           enum: [no-provider-headroom]
+        policyObservedAt:
+          type: string
+          description: When `modelHealth` and the stored `policy` were observed. A newer policy refresh file replaces both and leaves `observedAt` as it is.
         modelHealth:
           $ref: "#/components/schemas/ProviderRoutingModelHealthStatus"
         policy:
@@ -11927,6 +12017,19 @@ components:
             coverage: {type: string, enum: [partial, unavailable]}
             countSemantics: {type: string, enum: [observed_snapshot_not_verified]}
 
+    InboxApprovalProgress:
+      type: object
+      description: >
+        W1-T18005: where the operator's approval of this item stands while it is not filed yet. `queued`, `running` and
+        `waiting` need nothing from the operator; `returned` was handed back and asks them again.
+      required: [state, approvedAt, tries]
+      properties:
+        state: {type: string, enum: [queued, running, waiting, returned]}
+        approvedAt: {type: string, format: date-time}
+        tries: {type: integer, minimum: 0, description: How many tries ended without filing.}
+        nextTryAt: {type: string, format: date-time}
+        reason: {type: string, description: Why the last try did not file it.}
+
     InboxViewItem:
       type: object
       description: >
@@ -11939,6 +12042,8 @@ components:
         keptChanged:
           type: string
           description: Why the previous keep decision lapsed after a material state change.
+        approval:
+          $ref: "#/components/schemas/InboxApprovalProgress"
         from:
           $ref: "#/components/schemas/InboxSender"
         receivedAt:
@@ -13896,6 +14001,8 @@ components:
         keptChanged:
           type: string
           description: Why the previous keep decision lapsed after a material state change.
+        approval:
+          $ref: "#/components/schemas/InboxApprovalProgress"
         from:
           $ref: "#/components/schemas/InboxSender"
         receivedAt:
@@ -13944,6 +14051,8 @@ components:
         keptChanged:
           type: string
           description: Why the previous keep decision lapsed after a material state change.
+        approval:
+          $ref: "#/components/schemas/InboxApprovalProgress"
         from:
           $ref: "#/components/schemas/InboxSender"
         receivedAt:
@@ -13987,6 +14096,8 @@ components:
         keptChanged:
           type: string
           description: Why the previous keep decision lapsed after a material state change.
+        approval:
+          $ref: "#/components/schemas/InboxApprovalProgress"
         retirement:
           $ref: '#/components/schemas/InboxRetirement'
         needsTriageReason:
@@ -18985,6 +19096,70 @@ paths:
             The landing queue could not be read before capture (W1-T5731), so the response is
             `landing_queue_unreadable` and nothing is captured or staged. Logs
             `serve.feedback_landing_queue_unreadable` with route `/v1/feedback` and the reason.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/i/{instance}/product-notes:
+    parameters:
+      - name: instance
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: What the operator said about this product, newest first, with what became of each note.
+      description: >
+        W1-T18324 (src/lib/product-notes.ts). `accepts` is false for an instance whose repository is
+        not in the managed set, so no daemon would plan a note there. The core instance has no such
+        route: its notes are `/v1/feedback`.
+      security:
+        - bearerRead: []
+      responses:
+        "200":
+          description: The notes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductNotesResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      summary: Save one note about this product; its daemon turns it into a task in the product's plan.
+      description: >
+        Idempotent per `submissionKey`: the same key with the same text answers `replayed: true`, and
+        with another text answers 409 `conflict`. An instance that does not accept notes answers 409
+        `not_a_product` and saves nothing.
+      security:
+        - bearerWrite: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmitProductNoteRequest"
+      responses:
+        "200":
+          description: The saved note.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmitProductNoteResult"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The key already saved another text, or this instance does not accept notes. Nothing was saved.
           content:
             application/json:
               schema:

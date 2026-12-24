@@ -415,6 +415,10 @@ export const DRAIN_WAIT_GRANULARITY_S = 5;
 /** What the script waits when nothing supplies a wait; labelled `no_history_fallback` wherever it is used. */
 export const DRAIN_WAIT_FALLBACK_S = 3000;
 
+/** W1-T18169: the fewest measured fix rounds a fix lane is predicted from. Under it the {@link DRAIN_WAIT_QUANTILE} of
+ *  the sample is only its longest round, so the lane keeps the prediction from builds. */
+export const FIX_ROUND_MIN_SAMPLES = Math.ceil(1 / (1 - DRAIN_WAIT_QUANTILE));
+
 /** One in-flight lane as the supervisor reads it. */
 export interface DrainWaitLane {
   runId: string;
@@ -434,6 +438,8 @@ export interface DrainWaitLaneRead {
   /** `ended`: not waited for. `conditioned_quantile`: the high quantile of runs at least this old, less its age.
    *  `beyond_history`: older than every observed run, so nothing observed bounds it — the fallback applies. */
   basis: "ended" | "conditioned_quantile" | "beyond_history";
+  /** W1-T18169: the lane is a fix round, predicted from measured fix rounds. Absent = predicted from the runs given. */
+  measured_from?: "fix_rounds";
 }
 
 export interface DerivedDrainWait {
@@ -448,26 +454,53 @@ function quantileOf(sorted: readonly number[], q: number): number {
   return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))]!;
 }
 
+/** W1-T18169: a fix round holds its branch under its own claim id (sweep.ts `fixRoundClaimId`), which ends in the PR
+ *  number and the time of the claim in ms. */
+const FIX_CLAIM_RUN_ID = /:fix-claim:\d+:(\d+)$/;
+
+/** Is this lane held by a fix round? */
+export function fixRoundClaimLane(lane: Pick<DrainWaitLane, "runId">): boolean {
+  return FIX_CLAIM_RUN_ID.test(lane.runId);
+}
+
+/** W1-T18169: how long each fix round whose worker ran held its lane, in ms: from its claim to its `fix.done` row.
+ *  A lane's age counts from the claim too. */
+export function readFixRoundDurationsMs(rows: ReadonlyArray<Record<string, unknown>>): number[] {
+  const out: number[] = [];
+  for (const row of rows) {
+    if (row.step !== "fix.done" || typeof row.worker_duration_ms !== "number" || typeof row.branch_claim_run_id !== "string") continue;
+    const ms = Date.parse(String(row.ts)) - Number(FIX_CLAIM_RUN_ID.exec(row.branch_claim_run_id)?.[1]);
+    if (Number.isFinite(ms) && ms > 0) out.push(ms);
+  }
+  return out;
+}
+
 /** The drain wait the in-flight lanes need: over all lanes, the largest of each lane's expected remainder,
  *  where a lane's remainder is the {@link DRAIN_WAIT_QUANTILE} of the observed run lengths that were at least
  *  as old as the lane, less its age. A lane that ended its round is not waited for; one whose end failed is
- *  waited for like any other. No lane in flight reads as one that dispatches now (age 0). */
+ *  waited for like any other. No lane in flight reads as one that dispatches now (age 0).
+ *  W1-T18169: a fix round's lane is read against `fixRoundsMs` once it holds {@link FIX_ROUND_MIN_SAMPLES} rounds. */
 export function deriveDrainWait(
   durationsMs: readonly number[],
   lanes: readonly DrainWaitLane[],
   fallbackS: number = DRAIN_WAIT_FALLBACK_S,
+  fixRoundsMs: readonly number[] = [],
 ): DerivedDrainWait {
-  const sorted = durationsMs.filter((d) => Number.isFinite(d) && d > 0).sort((a, b) => a - b);
-  if (sorted.length === 0) {
+  const usable = (values: readonly number[]): number[] => values.filter((d) => Number.isFinite(d) && d > 0).sort((a, b) => a - b);
+  const sorted = usable(durationsMs);
+  const fixRounds = usable(fixRoundsMs);
+  const fromFixRounds = (lane: DrainWaitLane): boolean => fixRounds.length >= FIX_ROUND_MIN_SAMPLES && fixRoundClaimLane(lane);
+  if (sorted.length === 0 && (lanes.length === 0 || !lanes.every(fromFixRounds))) {
     return { waitS: fallbackS, source: "no_history_fallback", samples: 0, quantile: DRAIN_WAIT_QUANTILE, lanes: [] };
   }
   const considered: DrainWaitLane[] = lanes.length > 0 ? [...lanes] : [{ runId: "(none in flight)", ageS: 0 }];
   let beyond = false;
   const reads = considered.map((lane): DrainWaitLaneRead => {
-    const base = { run_id: lane.runId, ...(lane.taskId ? { task_id: lane.taskId } : {}), age_s: lane.ageS, ...(lane.judged ? { judged: lane.judged } : {}) };
+    const base = { run_id: lane.runId, ...(lane.taskId ? { task_id: lane.taskId } : {}), age_s: lane.ageS, ...(lane.judged ? { judged: lane.judged } : {}),
+      ...(fromFixRounds(lane) ? { measured_from: "fix_rounds" as const } : {}) };
     if (lane.judged === "ended") return { ...base, remaining_s: 0, basis: "ended" };
     const ageMs = Math.round(lane.ageS * 1000);
-    const older = sorted.filter((d) => d >= ageMs);
+    const older = (fromFixRounds(lane) ? fixRounds : sorted).filter((d) => d >= ageMs);
     if (older.length === 0) {
       beyond = true;
       return { ...base, remaining_s: fallbackS, basis: "beyond_history" };
@@ -1557,8 +1590,12 @@ export interface RestartBackend {
   /** Perform the real restart. A script's own refusal (workers past the wait, a failed pull, an
    *  image-id mismatch) THROWS; the caller reports it verbatim and never retries past it,
    *  suppresses it, or falls back to a different backend or a bare `docker restart`
-   *  (design (iii)). */
-  restart: () => void;
+   *  (design (iii)). `bootedImage` starts that local image instead of the newest published one. */
+  restart: (bootedImage?: string) => void;
+  /** Keep the image the healthy daemon now runs, so that a later rollback can start it. Never throws. */
+  keepBootedImage?: () => void;
+  /** The image a rollback starts, or why there is none. Omitted where the checkout alone is the code (launchd). */
+  rollbackImage?: () => { image: string } | { image?: undefined; reason: string };
   /** W1-T6249 — the backend PAUSES dispatch and waits (bounded) for in-flight work itself, refusing
    *  if it outlasts that wait. A busy automatic recycle is handed to it rather than idle-gated. */
   drainsItself?: boolean;
@@ -1602,7 +1639,7 @@ export type DeployFailureKind = "dirty-tree-conflict" | "health-check-rollback" 
  *  rather than assumed — assuming is exactly the defect this replaced. */
 export function describeFailureKind(kind: DeployFailureKind | undefined): string {
   if (kind === "dirty-tree-conflict") return "dirty-tree conflict — local files block the fast-forward";
-  if (kind === "health-check-rollback") return "failed health-check, rolled back";
+  if (kind === "health-check-rollback") return "failed health-check";
   if (kind === "restart-refused") return "pulled but not restarted — no usable restart backend, or the backend refused";
   return "reason not recorded";
 }
@@ -1659,6 +1696,22 @@ export type BootProgressStep = (typeof BOOT_PROGRESS_STEPS)[number];
  *  images that then booted (one boot held ~75 s). No progress row at all still fails at 45 s. */
 export const BOOT_IN_PROGRESS_WINDOW_MS = 180_000;
 
+/** BACKSTOP (W1-T18399): a container that Docker shows running since the kickstart, never restarted, is still in the work its
+ *  entrypoint does before node writes a first row. On 2026-12-23, at a load of 55 on 8 cores, `daemon.boot` came 67 to 134 s
+ *  after the old container stopped, and seven daemons that booted were rolled back at 45 s. Over twice the slowest of them. */
+export const CONTAINER_STARTING_WINDOW_MS = 300_000;
+
+/** What Docker says about the container a recycle started; `unknown` when it could not be read. */
+export type StartedContainer = "starting" | "stopped-or-restarted" | "unknown";
+
+/** Judge one `docker inspect` answer, `{"State":{…},"RestartCount":n}`. Throws on text that is not JSON. */
+export function startedContainerFrom(inspected: string, sinceMs: number): StartedContainer {
+  const row = JSON.parse(inspected) as { State?: { Running?: unknown; Restarting?: unknown; StartedAt?: unknown } | null; RestartCount?: unknown } | null;
+  const startedMs = Date.parse(String(row?.State?.StartedAt));
+  if (typeof row?.State?.Running !== "boolean" || typeof row.RestartCount !== "number" || !Number.isFinite(startedMs)) return "unknown";
+  return row.State.Running && row.State.Restarting !== true && row.RestartCount === 0 && startedMs > sinceMs ? "starting" : "stopped-or-restarted";
+}
+
 export interface HealthInputs {
   /** A `daemon.boot` heartbeat was observed AFTER the kickstart instant. */
   bootObserved: boolean;
@@ -1666,6 +1719,8 @@ export interface HealthInputs {
   crashCount: number;
   /** Boot-progress rows seen after the kickstart, for the verdict row. Omitted ⇒ none seen. */
   rowsSeen?: BootProgressStep[];
+  /** Docker's last answer about the started container, for the verdict row. Omitted ⇒ never asked. */
+  container?: StartedContainer;
 }
 
 export interface HealthOpts {
@@ -2529,6 +2584,7 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     deps.clearFailure?.(toHead);
     retractRefusal(deps, toHead, lastFailedHead);
     deps.log("deploy.ok", { to: short(toHead), reason: health.reason, observed_rows: observedRows });
+    selection.backend.keepBootedImage?.();
     deps.setRestartPressureState?.(
       resetDeployRestartPressure(deps.restartPressureState?.() ?? { total: 0, scoredShas: [] }, deps.now()),
     );
@@ -2551,6 +2607,23 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     };
   }
 
+  // A restart starts the newest published image, which is the one that just failed. So without another image that
+  // booted, a rollback would only stop the daemon a second time: it is left as it is, and the operator is told.
+  const booted = selection.backend.rollbackImage?.();
+  const leftRunning = (why: string): DeployResult => {
+    deps.log("deploy.unhealthy_left_running", {
+      failed: short(toHead),
+      reason: health.reason,
+      no_rollback: why,
+      observed_rows: observedRows,
+      ...(healthInputs.container === undefined ? {} : { container: healthInputs.container }),
+    });
+    deps.alert(`deploy of ${toHead} failed health-check (${health.reason}); the daemon was left as it is: ${why}`, toHead, "health-check-rollback");
+    deps.clearMarker();
+    return { deployed: false, reason: `health-check-failed-left-running: ${health.reason}`, fromHead, toHead };
+  };
+  if (booted !== undefined && booted.image === undefined) return leftRunning(booted.reason);
+
   // ROLLBACK — restore a head the daemon is OBSERVED to have booted on. NOT `fromHead`: it can
   // itself already be the bad head (see {@link readLastGoodBootSha}); it is only the fallback.
   const bootedSha = deps.lastGoodBootSha?.(toHead);
@@ -2560,17 +2633,28 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     reason: health.reason,
     rolling_back_to: short(rollbackTo),
     observed_rows: observedRows,
+    ...(healthInputs.container === undefined ? {} : { container: healthInputs.container }),
     // Distinguishes a rollback aimed by observed evidence from one that fell back to the install's
     // own head — the latter is the shape that silently did nothing, so it must be legible in the
     // ledger rather than inferred from two shas happening to match.
     anchor: bootedSha ? "booted" : "install-head",
+    ...(booted === undefined ? {} : { image: booted.image }),
   });
-  deps.resetHard(rollbackTo);
+  if (booted === undefined) deps.resetHard(rollbackTo);
   // The SAME backend selected above, not the raw `kickstart` field — this host may have no
   // launchctl at all, and the rollback restart must use whichever backend just proved itself
   // usable (design (i)/(iii): capability decided once this cycle, and a script's earlier success
   // is never second-guessed by falling back to a different mechanism here).
-  selection.backend.restart();
+  if (booted === undefined) selection.backend.restart();
+  else {
+    // The image first, the checkout after it: an older checkout's script may not know how to start a kept image.
+    try {
+      selection.backend.restart(booted.image);
+    } catch (err) {
+      return leftRunning(`the rollback was refused: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    deps.resetHard(rollbackTo);
+  }
   deps.alert(`deploy of ${toHead} failed health-check (${health.reason}); rolled back to ${rollbackTo}`, toHead, "health-check-rollback");
   deps.clearMarker();
   return { deployed: false, reason: `health-check-failed-rolled-back: ${health.reason}`, fromHead, toHead, rolledBackTo: rollbackTo };
@@ -2666,6 +2750,9 @@ export interface RealDeployOpts {
   closeRefusalIssue?: (url: string, comment: string) => void;
   /** Withdraw a spooled refusal escalation once a recycle is verified healthy. */
   withdrawRefusal?: (refusal: { instance: string; key: string }, comment: string) => void;
+  /** W1-T18169 — the recent `fix.done` rows, archives included, read only while a fix round is in flight.
+   *  INJECTED, so the ledger memo stays out of the deploy logic's import closure. OMITTED ⇒ no fix round is measured. */
+  readDrainRows?: () => ReadonlyArray<Record<string, unknown>>;
   /** Injected subprocess runner (tests fake it; default = execFileSync, utf8, RAW — callers
    *  trim, since `git status --porcelain`'s leading status column is significant). Throws on
    *  a non-zero exit, like execFileSync — callers catch where that is expected (e.g. `pgrep`
@@ -3038,6 +3125,15 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       return undefined; // absent or unreadable: no deferral yet, so this tick starts one
     }
   };
+  /** W1-T18169: every measured fix round. A failed read is no sample, so the lane keeps the prediction from builds and
+   *  the derived-wait row names the error. */
+  const readFixRounds = (): { durationsMs: number[]; error?: string } => {
+    try {
+      return { durationsMs: readFixRoundDurationsMs(o.readDrainRows?.() ?? []) };
+    } catch (err) {
+      return { durationsMs: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  };
   /** W1-T8138: derive the drain wait from the ledger and the in-flight locks, and ledger what it read. */
   const deriveWaitFromState = (): (DerivedDrainWait & { runsInFlight: number; restS: number | undefined;
     bound: { bound_s: number; bound_source: "observed" | "no_history_fallback" } }) | undefined => {
@@ -3045,7 +3141,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       const text = readLedgerText();
       const lanes = readDrainWaitLanes(join(o.stateRoot, "state"), text, clock);
       const durationsMs = readImplementDurationsMs(text);
-      const derived = deriveDrainWait(durationsMs, lanes);
+      const fixRounds = lanes.some(fixRoundClaimLane) ? readFixRounds() : undefined;
+      const derived = deriveDrainWait(durationsMs, lanes, DRAIN_WAIT_FALLBACK_S, fixRounds?.durationsMs);
       const restS = readRecycleRestS(text);
       log("deploy.recycle_wait_derived", {
         wait_s: derived.waitS,
@@ -3053,6 +3150,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         samples: derived.samples,
         quantile: derived.quantile,
         lanes: derived.lanes,
+        ...(fixRounds === undefined ? {} : { fix_samples: fixRounds.durationsMs.length }),
+        ...(fixRounds?.error === undefined ? {} : { fix_read_error: fixRounds.error }),
       });
       return {
         ...derived,
@@ -3063,6 +3162,32 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
     } catch (err) {
       log("deploy.recycle_wait_derive_failed", { error: err instanceof Error ? err.message : String(err) });
       return undefined; // unreadable ledger or lock dir: the script's labelled fallback applies
+    }
+  };
+  // The record of the last image that booted IS a container made from it that never starts: Docker keeps every image
+  // a container uses, so no image prune removes it, and the record cannot name an image that is gone. Its label
+  // keeps it through deploy/host-update.sh's container prune. While the daemon runs that image it takes no extra disk.
+  const keptName = `${imageShaContainer}-last-booted`;
+  const imageOf = (container: string): string | undefined => {
+    try {
+      const id = exec("docker", ["container", "inspect", "--format", "{{.Image}}", container]).trim();
+      return /^sha256:[0-9a-f]{64}$/.test(id) ? id : undefined;
+    } catch (err) {
+      // No such container, or no Docker: nothing is known about its image.
+      log("deploy.container_image_unread", { container, error: err instanceof Error ? err.message : String(err) });
+      return undefined;
+    }
+  };
+  const keepBootedImage = (): void => {
+    const image = imageOf(imageShaContainer), kept = imageOf(keptName);
+    if (image !== undefined && image === kept) return;
+    try {
+      if (image === undefined) throw new Error(`the image of ${imageShaContainer} could not be read`);
+      if (kept !== undefined) exec("docker", ["container", "rm", keptName]);
+      exec("docker", ["container", "create", "--name", keptName, "--label", "rmd.keep=last-booted", image, "true"]);
+      log("deploy.booted_image_kept", { image });
+    } catch (err) {
+      log("deploy.booted_image_not_kept", { error: err instanceof Error ? err.message : String(err) });
     }
   };
   const recycleContainerBackend: RestartBackend = {
@@ -3085,7 +3210,13 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
     describe: () =>
       `${recycleContainerScript}${recycleInstance ? ` --instance ${recycleInstance}` : ""} ` +
       `(pause, drain, pull and replace the ${o.daemonLabel} container)`,
-    restart: () => observeSelectedRegistry(selectedObserver, "deploy-recycle", lifecycleTarget, () => {
+    keepBootedImage,
+    rollbackImage: () => {
+      const image = imageOf(keptName);
+      if (image === undefined) return { reason: "no image is recorded as booted" };
+      return image === imageOf(imageShaContainer) ? { reason: "the last image that booted is the one that failed" } : { image };
+    },
+    restart: (bootedImage) => observeSelectedRegistry(selectedObserver, "deploy-recycle", lifecycleTarget, () => {
       if (selectedPacket !== undefined && trustedInstanceRegistryLaunchPacket(selectedInstance) !== selectedPacket) {
         throw new InstanceRegistryRuntimeError("revision_changed");
       }
@@ -3095,7 +3226,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       // `deploy.restart_refused`, "Declared: core site console", after the image had already been
       // pulled. An unresolved instance still invokes the script bare, so the refusal stands wherever
       // there is no answer rather than being replaced by a guess.
-      const script = recycleInstance ? [recycleContainerScript, "--instance", recycleInstance] : [recycleContainerScript];
+      const script = [recycleContainerScript, ...(recycleInstance ? ["--instance", recycleInstance] : []),
+        ...(bootedImage === undefined ? [] : ["--local-image", bootedImage])];
       const options = { env: { ...process.env, RMD_RECYCLE_CALLER: "deploy-tick" } };
       const runScript = (command: string[]) => {
         if (selectedPacket === undefined) return exec("bash", command, options);
@@ -3553,14 +3685,28 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       // W1-T5722: a boot in progress with no boot yet earns the backstop; else the ordinary window.
       const limit = (): number =>
         boots === 0 && seen.length > 0 ? Math.max(windowMs, BOOT_IN_PROGRESS_WINDOW_MS) : windowMs;
-      while (waited < limit()) {
+      // W1-T18399: no boot by then is a slow start, not a failed one, while the new container runs. A container that stopped or
+      // restarted, or that Docker cannot show, gets no more time.
+      let container: StartedContainer | undefined;
+      const stillStarting = (): boolean => {
+        if (boots > 0 || waited >= CONTAINER_STARTING_WINDOW_MS) return false;
+        try {
+          container = startedContainerFrom(
+            exec("docker", ["inspect", imageShaContainer, "--format", '{"State":{{json .State}},"RestartCount":{{json .RestartCount}}}']), sinceMs);
+        } catch (err) {
+          container = "unknown";
+          log("deploy.started_container_unread", { error: err instanceof Error ? err.message : String(err) });
+        }
+        return container === "starting";
+      };
+      while (waited < limit() || stillStarting()) {
         sleep(pollMs);
         waited += pollMs;
         ({ boots, seen } = readBootProgressAfter(ledgerPath, sinceMs));
         // Keep watching for the whole window to catch a restart-storm; a single boot
         // that stays is confirmed only once the window has elapsed with boots === 1.
       }
-      return { bootObserved: boots >= 1, crashCount: Math.max(0, boots - 1), rowsSeen: seen };
+      return { bootObserved: boots >= 1, crashCount: Math.max(0, boots - 1), rowsSeen: seen, ...(container === undefined ? {} : { container }) };
     },
     alert: (message, failedHead, kind) => {
       // `kind` is persisted so the NEXT poll's skip line can state the real cause. Without it the

@@ -107,6 +107,9 @@ export const ANTHROPIC_STANDARD_PRICES: Readonly<Record<string, OpenWeightPrice>
     longContext: { thresholdInputTokens: 100_000, inputUsdPerMillion: 0.5, outputUsdPerMillion: 2.5 } },
   "claude-sonnet-5-5": { inputUsdPerMillion: 2, outputUsdPerMillion: 10, readAt: "2026-11-12" },
   "claude-opus-5-5": { inputUsdPerMillion: 4, outputUsdPerMillion: 20, readAt: "2026-11-12" },
+  // https://platform.claude.com/docs/en/about-claude/pricing
+  "claude-sonnet-5-6": { inputUsdPerMillion: 2, outputUsdPerMillion: 10, readAt: "2026-12-21" },
+  "claude-opus-5-6": { inputUsdPerMillion: 4, outputUsdPerMillion: 20, readAt: "2026-12-21" },
 };
 
 /** The batch price row of a model: every rate of its standard row times {@link BATCH_PRICE_FACTOR}. */

@@ -368,7 +368,7 @@ test("W1-T5127: a recycle PAUSE hands a CI wait off as recycle_yield and release
   }
 });
 
-test("DAEMON WIRING: the production runOne supplies a material freshness handoff only after an origin advance", async (t) => {
+test("DAEMON WIRING: the production runOne hands a run the daemon's own restart decision", async (t) => {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}daemon-external-wait-daemon-root-`));
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}daemon-external-wait-daemon-home-`));
   const planPath = join(root, "tasks.yaml");
@@ -398,7 +398,7 @@ test("DAEMON WIRING: the production runOne supplies a material freshness handoff
 
   try {
     let captured: DaemonDeps | undefined;
-    let forwarded: Parameters<typeof runTask>[1] | undefined;
+    let forwarded = undefined as Parameters<typeof runTask>[1] | undefined;
     const code = await daemonCommand(["--repo", "acme/remudero", "--plan", planPath, "--max", "0"], {
       repoRoot,
       githubFactory: () => OFFLINE_GITHUB,
@@ -415,32 +415,13 @@ test("DAEMON WIRING: the production runOne supplies a material freshness handoff
     assert.ok(captured, "the composition root supplies its real runOne closure");
     const capturesAtBoot = bootCaptures;
     assert.ok(capturesAtBoot > 0, "the fixture supplies the daemon module's loaded source identity");
-    const oldSha = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-    const originHead = () =>
-      execFileSync("git", ["-C", repoRoot, "ls-remote", "origin", "refs/heads/main"], { encoding: "utf8" }).trim().split(/\s+/)[0];
     cleanupGit.advanceOrigin();
-    const lowSha = originHead();
     const result = await captured.runOne("T-FRESHNESS-HANDOFF");
     assert.equal(result.verdict, "handed_off");
     assert.ok(forwarded, "the daemon runOne invokes its configured runTask implementation");
-    assert.equal(
-      await forwarded.externalWaitFreshness?.(),
-      undefined,
-      "a low-weight advance a busy daemon defers does not end the run's CI wait (W1-T5037)",
-    );
-    // W1-T9089: the daemon's own code weighs the source floor of 1 like any other source, so one commit to the daemon
-    // loop still defers; the CI wait hands off once the advance carries the restart threshold's worth of source commits.
-    const advanced = [{ sha: lowSha, subject: "advance source for freshness handoff", files: ["src/freshness.ts"] }];
-    cleanupGit.advanceOrigin("src/lib/daemon.ts", "advance the daemon loop");
-    advanced.push({ sha: originHead(), subject: "advance the daemon loop", files: ["src/lib/daemon.ts"] });
-    assert.equal(await forwarded.externalWaitFreshness?.(), undefined, "the daemon's own loop alone is the floor: a busy daemon defers it");
-    while (advanced.length < DEPLOY_RESTART_SCORE_THRESHOLD.value) {
-      const file = `src/lib/advance-${advanced.length}.ts`;
-      const subject = `advance source ${advanced.length}`;
-      cleanupGit.advanceOrigin(file, subject);
-      advanced.push({ sha: originHead(), subject, files: [file] });
-    }
-    const newSha = originHead();
+    assert.equal(forwarded.externalWaitFreshness, undefined, "an advance the daemon has not judged gives a run nothing to judge by itself");
+    await captured.runOne("T-FRESHNESS-HANDOFF", { restartAwaitsRun: () => STALE });
+    assert.equal(await (forwarded as Parameters<typeof runTask>[1])?.externalWaitFreshness?.(), STALE, "the daemon's own restart decision is the run's only answer (W1-T18536)");
     assert.equal(forwarded.externalWaitRecycle?.(), undefined, "no recycle PAUSE: the CI wait is not handed off (W1-T5127)");
     mkdirSync(join(root, "state"), { recursive: true });
     writeFileSync(join(root, "state", "PAUSE"), JSON.stringify({ reason: "container recycle (deploy/recycle-container.sh)", requestedAt: "2026-10-01T11:59:34.000Z", pid: 1, host: "Remudero" }));
@@ -450,19 +431,7 @@ test("DAEMON WIRING: the production runOne supplies a material freshness handoff
       "the production runOne reads the recycle PAUSE from the daemon's own config root (W1-T5127)",
     );
     rmSync(join(root, "state", "PAUSE"), { force: true });
-    assert.deepEqual(
-      await forwarded.externalWaitFreshness?.(),
-      {
-        stale: true,
-        oldSha,
-        newSha,
-        // W1-T12230: the reading classes each commit. This fixture's tree holds no daemon entry, so its closure is
-        // unreadable and every commit fails toward `loop`, which scores 1 as before.
-        changes: [...advanced].reverse().map((change) => ({ ...change, changeClass: "loop" })),
-      },
-      "an advance that restarts a busy daemon crosses the handoff boundary, carrying the commits it advanced by (W1-T4945)",
-    );
-    assert.equal(bootCaptures, capturesAtBoot, "the CI-wait reads never recapture disk HEAD as the loaded baseline");
+    assert.equal(bootCaptures, capturesAtBoot, "a run's boundary never recaptures disk HEAD as the loaded baseline");
   } finally {
     loadedSource.mock.restore();
     syncBuiltinESMExports();

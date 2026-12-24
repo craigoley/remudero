@@ -202,13 +202,13 @@ test("W1-T13977 criterion 3: keep UID slice directives and fleet CPU and memory 
   const limitArgs = (output: string) => output.trim().split("\n")
     .filter(arg => /^(--cpu-shares=|--memory=|--memory-swap=)/.test(arg) || arg.startsWith(memoryHigh));
   // Capture the arguments the launchers use for memory.max, memory.high and CPU shares.
-  for (const [name, max, swap, high] of [
-    ["remudero-daemon", 20054, 24150, 16256073728],
-    ["remudero-console-daemon", 13910, 18006, 3047161856],
-    ["remudero-site-daemon", 14166, 18262, 2415919104],
+  for (const [name, shares, max, swap, high] of [
+    ["remudero-daemon", 2800, 20054, 24150, 16256073728],
+    ["remudero-console-daemon", 232, 13910, 18006, 3047161856],
+    ["remudero-site-daemon", 232, 14166, 18262, 2415919104],
   ] as const) {
     const args = fx.policy(`resource_policy_build_args ${name}; printf '%s\\n' "\${RESOURCE_POLICY_BUILD_ARGS[@]}"`);
-    assert.deepEqual(limitArgs(args), ["--cpu-shares=512", `--memory=${max}m`, `--memory-swap=${swap}m`, memoryHigh + high]);
+    assert.deepEqual(limitArgs(args), [`--cpu-shares=${shares}`, `--memory=${max}m`, `--memory-swap=${swap}m`, memoryHigh + high]);
   }
   const serve = fx.policy('resource_policy_serve_args; printf "%s\\n" "${RESOURCE_POLICY_SERVE_ARGS[@]}"');
   assert.deepEqual(limitArgs(serve), ["--cpu-shares=4096", "--memory=17494m", "--memory-swap=19542m", memoryHigh + 10159652864]);

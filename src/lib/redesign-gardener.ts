@@ -794,7 +794,7 @@ function splitDesignWithLine(design: string, line: string): string {
 }
 
 /** Child fields a split never copies: the parent's progress, pointers, ruling and retirement are its own. */
-const SPLIT_DROPPED = new Set(["#", "title", "status", "attempts", "pr", "retirement", "superseded_by", "risk_ruling",
+const SPLIT_DROPPED = new Set(["#", "title", "status", "attempts", "pr", "retirement", "retired_status", "superseded_by", "risk_ruling",
   "hand_built", "expedite", "expedite_invalid", "amendment", "files", "acceptance", "dispatch_hold", "origin", "moved_from"]);
 
 export interface RedesignSplitDraft {

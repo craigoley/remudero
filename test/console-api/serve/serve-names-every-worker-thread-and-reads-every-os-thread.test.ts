@@ -8,7 +8,7 @@ import {
   SERVE_THREAD_LOAD_SAMPLE_MS, SERVE_THREAD_LOAD_STEP, startServeThreadLoad,
   type OsThreadCpu, type ServeThreadLoadRow,
 } from "#src/lib/serve-thread-load.js";
-import { OS_THREAD_NAME_MAX, THREAD_NAMES } from "#src/lib/thread-names.js";
+import { OS_THREAD_NAME_MAX, THREAD_NAMES, threadName } from "#src/lib/thread-names.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = { step: string } & Record<string, unknown>;
@@ -39,6 +39,10 @@ test("W1-T13441 criterion 1: every worker thread name is unique and fits the OS'
   assert.equal(new Set(names).size, names.length, "two spawn sites sharing a name would share one line");
   for (const name of names) assert.ok(Buffer.byteLength(name) <= OS_THREAD_NAME_MAX, `${name} is cut by the OS`);
 });
+test("threadName returns the declared name for every spawn site", () => {
+  for (const site of Object.keys(THREAD_NAMES) as (keyof typeof THREAD_NAMES)[]) assert.equal(threadName(site), THREAD_NAMES[site], site);
+});
+
 test("W1-T13441 criterion 1: every worker spawn site in src passes a name from threadName()", () => {
   const files = execFileSync("git", ["grep", "-lE", "new Worker\\(|startWorker\\(", "--", "src"], { cwd: REPO_ROOT, encoding: "utf8" }).trim().split("\n");
   // The two forwarders hand on the caller's options (and with them its name); they are not spawn sites of their own.

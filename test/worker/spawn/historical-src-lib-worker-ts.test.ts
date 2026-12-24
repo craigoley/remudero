@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { test } from "node:test";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 
 // scripts/ is outside tsconfig's include; load the real counter with its explicit runtime contract.
 const COMMENT_LOAD_SCRIPT = "#scripts/comment-load-ratchet.mjs";
@@ -13,26 +13,27 @@ const { countCommentLines } = await import(COMMENT_LOAD_SCRIPT) as {
 };
 
 // Comment baseline at 3b28ef9e3, before compression: 2,018 lines (the filing measured 2,008).
-// Fingerprint token kinds, raw literal contents and preceding line breaks (ASI), including types.
+// Fingerprint token texts, raw literal contents and preceding line breaks (ASI), including types.
 // W1-T9855's reviewed root-provisioning and refusal edits changed the executable fingerprint.
 // W1-T11072 swaps the capacity call to claudeCapacityFromUsageCase over sdkUsageReadingCase.
 // W1-T10962's reviewed bounded output and incomplete-evidence handling changed it again.
 // Its final stderr drain, error-result subtypes and terminal completion evidence are included here.
 // Include the subsequent pipe-closure wait and stderr failure evidence before judging completeness.
 // Intentional future code edits must review this hash before updating it.
-const REVIEWED_TOKENS_SHA256 = "9e145b5e634cb45e91920d6340eed8c3b498727d2e8acc33f042d133d9937b52";
+const REVIEWED_TOKENS_SHA256 = "d6f843b5e59b65fc16cc6dd82159bf9fdc764898cdf24b04f647078022a173e8";
 // W1-T10573 retains the earlier shipped source as an immutable comment-compression fixture.
-const HISTORICAL_TOKENS_SHA256 = "72db6076a400b40434b831299e52b4ace83e910d641d124a7bffc9424758148a";
+const HISTORICAL_TOKENS_SHA256 = "78c559c9562a6c1fa58f49a415296cba7295bed45e39ad529a573171f10067c9";
 const BEFORE_COMMENT_LINES = 2018;
 
-function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> {
+/** Token text and line breaks only: a kind follows from its text, and its number and name move between TypeScript releases. */
+function executableTokens(source: string): Array<[string, boolean]> {
   const scanner = createScanner(true, undefined, source);
-  const tokens: Array<[SyntaxKind, string, boolean]> = [];
+  const tokens: Array<[string, boolean]> = [];
   const braceDepths: number[] = [];
   for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
     // As in runtimeSpecifiers: rescan regexes and template substitutions so their contents stay literal.
     if ((kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) &&
-        /^(?:=|\(|\[|\{|,|:|\?|return|case|=>|!|&&|\|\||\?\?)$/.test(tokens.at(-1)?.[1] ?? "=")) {
+        /^(?:=|\(|\[|\{|,|:|\?|return|case|=>|!|&&|\|\||\?\?)$/.test(tokens.at(-1)?.[0] ?? "=")) {
       kind = scanner.reScanSlashToken();
     }
     if (kind === SyntaxKind.TemplateHead) braceDepths.push(0);
@@ -43,7 +44,7 @@ function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> 
         if (kind === SyntaxKind.TemplateTail) braceDepths.pop();
       } else braceDepths[braceDepths.length - 1]--;
     }
-    tokens.push([kind, scanner.getTokenText(), scanner.hasPrecedingLineBreak()]);
+    tokens.push([scanner.getTokenText(), scanner.hasPrecedingLineBreak()]);
   }
   return tokens;
 }

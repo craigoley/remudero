@@ -1,4 +1,4 @@
-import type { Mount, Mounts } from "./mounts.js";
+import { claudeAliasLeadOf, type Mount, type Mounts } from "./mounts.js";
 import type { BillingMode } from "./env.js";
 import type { RoutingExperimentResult } from "./routing-experiment-result.js";
 import type { RoutingExperiment } from "./routing-experiments.js";
@@ -745,7 +745,7 @@ function newestEvidence(rows: readonly EvidenceRow[], step: RandomisedStep, keyF
 
 /** What a routes row's `provider:` pin runs on this host. The pin takes worker.ts's mount-affinity path, which skips
  *  model selection: a `provider: codex` row runs `workerProviders.codexModel`, and with none set its spawn refuses
- *  (worker-provider.ts `codexExecArgs`); a `provider: claude` row runs the first healthy `claude_candidates` entry. */
+ *  (worker-provider.ts `codexExecArgs`); a `provider: claude` row runs the first healthy `claude_candidates` entry from its `claude_alias_lead` on. */
 export interface RandomisedHost {
   codexModel: string | undefined;
 }
@@ -762,7 +762,7 @@ function offered(mounts: Mounts, provider: RandomisedProvider, capability: strin
 
 /** The model a routes row pinned to `provider` runs, and the setting that holds it ({@link RandomisedHost}). */
 function pinnedModel(mounts: Mounts, host: RandomisedHost, provider: RandomisedProvider, capability: string, effort: string): { setting: string; model: string | undefined } {
-  return provider === "claude" ? { setting: offered(mounts, "claude", capability, effort).setting, model: offered(mounts, "claude", capability, effort).models[0] }
+  return provider === "claude" ? { setting: offered(mounts, "claude", capability, effort).setting, model: claudeAliasLeadOf(mounts.capabilities, capability) }
     : { setting: CODEX_PIN_SETTING, model: host.codexModel };
 }
 

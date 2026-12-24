@@ -3,6 +3,8 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # Remedy: warn and file rather than block unrelated PRs.
+# R132: PR-23652's test gardener adopted a manifest duration (1400ms -> 3800ms) across the 2000ms bound a cost-refusal
+# test reads, so the gardener's own PR went red; its fix worker asks that the test stop depending on a figure the gardener rewrites.
 id: P79
 title: 'A required check fed by the wall clock or a shared counter goes red for every PR and none may clear it'
 status: open

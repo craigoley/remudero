@@ -70,6 +70,7 @@ function fakePorts(rows: Row[], o: { capacity?: ProviderCapacity | undefined; ou
     },
     log: (row) => logged.push(row),
     clock: fixedClock(Date.parse("2026-12-01T05:10:00.000Z")),
+    prState: async () => "open",
   };
   return { ports, runs, logged };
 }
@@ -113,7 +114,7 @@ test("W1-T15448 a live PASS and fresh shadow FAIL yield a disagreement and a sco
       // (so no row carries it), and it judges the head GitHub holds NOW, declining unjudged when the pin names another.
       let currentHead = HEAD;
       const ports = liveShadowPairPorts({
-        config: { root } as never, ledgerPath, repo: "remudero", runId: "t15448",
+        config: { root } as never, ledgerPath, owner: "acme", repo: "remudero", runId: "t15448", readPull: async () => ({ state: "open" }),
         reviewCommand: async (pr, args, opts) => {
           calls.push({ pr, args, opts: opts as Record<string, unknown> });
           const id = REAL_ATTEMPT_ID.test(String(opts.reviewAttemptId)) && String(opts.reviewAttemptId).startsWith(`review-PR${pr}-`) ? opts.reviewAttemptId : undefined;
@@ -226,7 +227,7 @@ test("W1-T15448 a live PASS and fresh shadow FAIL yield a disagreement and a sco
       const callsBeforeShadow = shim.calls().length;
       let shadowReviewCalls = 0;
       const ports = liveShadowPairPorts({
-        config, ledgerPath, repo: "acme/remudero", runId: "t15448-pair",
+        config, ledgerPath, owner: "acme", repo: "acme/remudero", runId: "t15448-pair", readPull: async () => ({ state: "open" }),
         reviewCommand: async (_pr, args, opts) => {
           shadowReviewCalls++;
           const [provider, model] = args[args.indexOf(REVIEWER_MODEL_PIN_FLAG) + 1]!.split(":");

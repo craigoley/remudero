@@ -731,8 +731,8 @@ test("W1-T15364: the selector still selects every suite it selected before the r
     }
   }
   const unrelated = selectAffectedSuites(["src/a.ts"], ledgerRotationInput);
-  assert.deepEqual(unrelated.suites, ["test/b.test.ts"]);
-  assert.deepEqual(unrelated.narrow, []);
+  assert.deepEqual(unrelated.suites, ["test/b.test.ts", "test/census.test.ts"]);
+  assert.deepEqual(unrelated.narrow, ["test/census.test.ts"], "it names src/a.ts by a relative path (W1-T18546)");
 });
 
 const planBaseReaderSuite = "test/plan/plan-base-reader.test.ts";
@@ -1152,8 +1152,11 @@ test("W1-T4404: the selector includes callers and path-reading suites of a chang
   assert.deepEqual(sel.suites, ["test/b.test.ts", "test/census.test.ts"]);
   assert.ok(sel.reasons.includes("test/b.test.ts: reaches src/a.ts"));
   assert.ok(sel.reasons.includes("test/census.test.ts: reads a changed file by path"));
-  // Falsifier: the import graph alone misses the census suite that greps the changed file.
-  assert.deepEqual(select(["src/a.ts"], { pathReaders: [] }).suites, ["test/b.test.ts"]);
+  // Falsifier: the import graph alone misses the census suite that greps the changed file. Without the path readers it
+  // is found by the relative path it writes whole (W1-T18546), and no longer when it computes that path.
+  assert.deepEqual(select(["src/a.ts"], { pathReaders: [] }).suites, ["test/b.test.ts", "test/census.test.ts"]);
+  const computed = new Map(Object.entries({ ...TREE, "test/census.test.ts": 'await readFile(new URL(`../src/${name}.ts`, import.meta.url), "utf8");\n' }));
+  assert.deepEqual(select(["src/a.ts"], { pathReaders: [], files: computed }).suites, ["test/b.test.ts"]);
   // A script a suite spawns by a joined path is an edge too; a changed suite selects itself.
   assert.deepEqual(select(["scripts/tool.mjs"]).suites, ["test/tool.test.ts"]);
   assert.deepEqual(select(["test/unrelated.test.ts"]).suites, ["test/unrelated.test.ts"]);

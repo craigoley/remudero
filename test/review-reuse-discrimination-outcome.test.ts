@@ -48,6 +48,7 @@ test("W1-T3901 base-only review runs proof discrimination without semantic spawn
   calls.length = 0;
 
   const result = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior,
     diff: DIFF,
     report: BODY,
@@ -74,6 +75,7 @@ test("W1-T3901 discrimination preserves criteria and failure semantics", () => {
   assert.equal(prior.criteria[0]?.met, false);
 
   const result = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior,
     diff: DIFF,
     report: BODY,
@@ -95,6 +97,7 @@ test("W1-T3901 unreadable evidence falls back with a durable reason", () => {
   // W1-T3901 unreadable evidence falls back with a durable reason in test/review-reuse-discrimination-outcome.test.ts
   const prior = priorVerdict(() => "pass");
   const result = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior,
     diff: DIFF,
     report: BODY,
@@ -116,6 +119,7 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
   const prior = priorVerdict(() => "pass");
   const unreadableCriterion = { ...prior, criteria: [{ ...prior.criteria[0], claim: "", proof: "" }] } as ReviewVerdict;
   const unreadable = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior: unreadableCriterion,
     diff: DIFF,
     report: BODY,
@@ -126,6 +130,7 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
   if (!unreadable.ok) assert.match(unreadable.reason, /unreadable criterion/);
 
   const empty = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior: { ...prior, criteria: [] },
     diff: DIFF,
     report: BODY,
@@ -136,6 +141,7 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
   if (!empty.ok) assert.match(empty.reason, /no criteria/);
 
   const missingTree = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior,
     diff: DIFF,
     report: BODY,
@@ -152,6 +158,7 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
     execProof: () => "pass",
   });
   const unavailableTestBase = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior: testPrior,
     diff: DIFF,
     report: "current head observation",
@@ -164,6 +171,7 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
   if (!unavailableTestBase.ok) assert.match(unavailableTestBase.reason, /unit-test base discrimination/);
 
   const unobserved = discriminateReviewReuse({
+    target: { owner: "craigoley", repo: "remudero" },
     prior: testPrior,
     diff: DIFF,
     report: "current head observation",
@@ -178,6 +186,8 @@ test("W1-T3901 discrimination rejects unreadable criteria, missing trees, test b
 
 type AdapterFixtureOptions = {
   lifecycle?: "open" | "closed";
+  /** The prior verdict's state, judged by reviewer code that main has since changed. */
+  staleFrom?: "success" | "failure";
   materialize?: () => unknown;
   baseProof?: () => unknown;
   execProof?: ProofExecutor;
@@ -193,6 +203,7 @@ function adapterFixture(options: AdapterFixtureOptions = {}) {
   const head = "cafef00dcafef00dcafef00dcafef00dcafef00d";
   const priorHead = "d00dfeedd00dfeedd00dfeedd00dfeedd00dfeed";
   const calls: string[] = [];
+  const fallbacks: string[] = [];
   const lifecycle = options.lifecycle === "closed" ? '{"state":"closed","merged":false}' : '{"state":"open","merged":false}';
   writeFileSync(
     join(bin, "gh"),
@@ -208,7 +219,7 @@ function adapterFixture(options: AdapterFixtureOptions = {}) {
     ].join("\n"),
     { mode: 0o755 },
   );
-  const prior = priorVerdict(() => "pass");
+  const prior = priorVerdict(() => (options.staleFrom === "failure" ? "fail" : "pass"));
   appendLedger(ledgerPath, {
     run_id: "prior",
     task_id: taskId,
@@ -229,8 +240,13 @@ function adapterFixture(options: AdapterFixtureOptions = {}) {
     ledgerPath,
     runId: "reuse-adapter",
     plan: { tasks: [], byId: new Map([[taskId, { id: taskId, files: [] }]]) } as never,
-    log: (step) => calls.push(step),
+    log: (step, fields) => {
+      calls.push(step);
+      if (fields?.fallback_reason !== undefined) fallbacks.push(String(fields.fallback_reason));
+    },
     reviewerCodeFreshnessImpl: CURRENT_CODE,
+    ...(options.staleFrom === undefined ? {} : { judgeReviewerCodeImpl: async () => ({
+      status: "stale" as const, codeSha: REVIEWER_CODE, originMainSha: "e".repeat(40), changedPaths: ["src/lib/review.ts"] }) }),
     reviewRunner: async () => {
       calls.push("fallback-review");
       return 0;
@@ -267,6 +283,7 @@ function adapterFixture(options: AdapterFixtureOptions = {}) {
     effects,
     pr,
     calls,
+    fallbacks,
     ledgerPath,
     priorHead,
     cleanup: () => {
@@ -286,6 +303,39 @@ test("W1-T4739 direct adapter review path is independent of stale-days dispositi
     assert.equal(posted?.effective_review_mode, "proof-only-discrimination", "expiring-fixture: exempt -- direct postReview adapterFixture bypasses stale-days disposition");
   } finally {
     fixture.cleanup();
+  }
+});
+
+test("W1-T17884 criterion 3: a passed pull request that only took main keeps its pass after reviewer code advances", async () => {
+  for (const kind of ["reuse", "discriminate-only"] as const) {
+    const fixture = adapterFixture({ staleFrom: "success" });
+    try {
+      await withLiveWritesAllowed(() => fixture.effects.postReview!(fixture.pr, { kind, judgedHeadSha: fixture.priorHead }));
+      const posted = readLedgerLines(fixture.ledgerPath).filter((line) => line.step === "review.posted" && line.head_sha === fixture.pr.headSha);
+      assert.deepEqual(posted.map((line) => [line.state, line.reviewer_code_sha]), [["success", REVIEWER_CODE]],
+        `${kind}: the pass carries over and still names the code that judged it: ${fixture.fallbacks.join("; ")}`);
+      assert.equal(fixture.calls.includes("fallback-review"), false, `${kind}: no full review runs`);
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("W1-T17884 criterion 4: invariant:only-a-pass-is-kept — a refreshed head whose verdict failed, or whose proof no longer passes, gets a full review by the current code", async () => {
+  for (const [label, kind, options] of [
+    ["a failure re-posted", "reuse", { staleFrom: "failure" }],
+    ["a failure re-checked", "discriminate-only", { staleFrom: "failure" }],
+    ["a pass whose proof now fails", "discriminate-only", { staleFrom: "success", execProof: () => "fail" as const }],
+  ] as const) {
+    const fixture = adapterFixture(options);
+    try {
+      await withLiveWritesAllowed(() => fixture.effects.postReview!(fixture.pr, { kind, judgedHeadSha: fixture.priorHead }));
+      assert.deepEqual(fixture.fallbacks, ["prior-reviewer-code-stale"], label);
+      assert.equal(fixture.calls.filter((call) => call === "fallback-review").length, 1, `${label}: one full review`);
+      assert.equal(readLedgerLines(fixture.ledgerPath).some((line) => line.step === "review.posted" && line.head_sha === fixture.pr.headSha), false, label);
+    } finally {
+      fixture.cleanup();
+    }
   }
 });
 
