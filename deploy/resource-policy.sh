@@ -386,6 +386,18 @@ resource_policy_running_max() {
   return 0
 }
 
+# The memory.high (bytes) container $1 runs with NOW, from its cgroup. W1-T18693: a value raised on the running container
+# is not in its create-time annotation, so the drift check reads it here. Status 1 when there is no number to read.
+resource_policy_live_high() {
+  local id raw
+  id="$(docker inspect --format '{{.Id}}' "$1" 2>/dev/null)" || return 1
+  case "${id}" in '' | *[!0-9a-f]*) return 1 ;; esac
+  raw="$(cat "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-${id}.scope/memory.high" 2>/dev/null)" ||
+    raw="$(cat "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/docker/${id}/memory.high" 2>/dev/null)" || return 1
+  case "${raw}" in '' | *[!0-9]*) return 1 ;; esac
+  printf '%s' "${raw}"
+}
+
 # Where the last host.memory_max.overcommitted values written for container $1 are kept: beside
 # memory-peak-<container>.json in the caller's state dir, the dir whose ledger.ndjson gets the row.
 resource_policy_overcommit_file() {

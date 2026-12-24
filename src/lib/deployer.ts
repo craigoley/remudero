@@ -168,6 +168,9 @@ const POLICY_FIELD_BY_FLAG = {
  *  learned a memory.high for the container: the policy's own value in bytes, the tuner's floor. */
 export const LEARNED_MEMORY_HIGH_FLOOR = "learned-memory-high-floor=";
 
+/** W1-T18693: the line readResourcePolicyDrift adds for serve: the memory.high its cgroup holds now, in bytes. */
+export const LIVE_MEMORY_HIGH = "live-memory-high=";
+
 /** W1-T4267: the policy's `docker run` flags (one per line) against `docker inspect`'s HostConfig
  *  JSON. A flag the policy omits expects Docker's own 0; unparseable JSON or a non-numeric field is
  *  UNKNOWN (`undefined`), never drift.
@@ -176,17 +179,23 @@ export const LEARNED_MEMORY_HIGH_FLOOR = "learned-memory-high-floor=";
  *  value (a {@link LEARNED_MEMORY_HIGH_FLOOR} line), it sets the live memory.high at runtime and the
  *  annotation is only the value the container STARTED from. Any annotation at or above the policy's
  *  floor is then current: comparing it with the learned value would recycle the container back to
- *  policy after every tuner step, the two fighting forever. Below the floor (or absent) is still drift. */
+ *  policy after every tuner step, the two fighting forever. Below the floor (or absent) is still drift.
+ *
+ *  W1-T18693: an annotation cannot be changed on a running container, so once a policy that grew was applied to the live
+ *  cgroup, an annotation below it is current as long as the {@link LIVE_MEMORY_HIGH} line reads at or above the policy. */
 export function resourcePolicyDriftFrom(expectedArgs: string, hostConfigJson: string): ResourcePolicyDrift[] | undefined {
   const expected: Record<ResourcePolicyDrift["field"], number> = { Memory: 0, MemorySwap: 0, CpuShares: 0, MemoryReservation: 0, MemoryHigh: 0 };
   const highArg = `--annotation=${MEMORY_HIGH_ANNOTATION}=uint64 `;
   let learnedFloor: number | undefined;
+  let liveHigh: number | undefined;
   for (const arg of expectedArgs.split("\n")) {
     const m = /^--(memory|memory-swap|cpu-shares|memory-reservation)=(\d+)(m?)$/.exec(arg.trim());
     if (m) expected[POLICY_FIELD_BY_FLAG[m[1] as keyof typeof POLICY_FIELD_BY_FLAG]] = Number(m[2]) * (m[3] ? 1024 * 1024 : 1);
     if (arg.trim().startsWith(highArg) && /^\d+$/.test(arg.trim().slice(highArg.length))) expected.MemoryHigh = Number(arg.trim().slice(highArg.length));
     const floor = arg.trim().startsWith(LEARNED_MEMORY_HIGH_FLOOR) ? arg.trim().slice(LEARNED_MEMORY_HIGH_FLOOR.length) : "";
     if (/^\d+$/.test(floor) && Number(floor) > 0) learnedFloor = Number(floor);
+    const live = arg.trim().startsWith(LIVE_MEMORY_HIGH) ? arg.trim().slice(LIVE_MEMORY_HIGH.length) : "";
+    if (/^\d+$/.test(live)) liveHigh = Number(live);
   }
   let hostConfig: Record<string, unknown>;
   try {
@@ -212,7 +221,9 @@ export function resourcePolicyDriftFrom(expectedArgs: string, hostConfigJson: st
     actualHigh = Number(m[1]);
   }
   const learnedCurrent = learnedFloor !== undefined && expected.MemoryHigh > 0 && actualHigh >= Math.min(learnedFloor, expected.MemoryHigh);
-  if (actualHigh !== expected.MemoryHigh && !learnedCurrent) drift.push({ field: "MemoryHigh", expected: expected.MemoryHigh, actual: actualHigh });
+  const grownLive = liveHigh !== undefined && actualHigh > 0 && actualHigh < expected.MemoryHigh
+    && liveHigh >= Math.min(learnedFloor ?? expected.MemoryHigh, expected.MemoryHigh);
+  if (actualHigh !== expected.MemoryHigh && !learnedCurrent && !grownLive) drift.push({ field: "MemoryHigh", expected: expected.MemoryHigh, actual: actualHigh });
   return drift;
 }
 
@@ -230,7 +241,8 @@ export function readResourcePolicyDrift(
       "-c",
       'STATE_DIR="$4"; source "$1" || exit 2; if [ "$2" = serve ]; then resource_policy_serve_args; a=("${RESOURCE_POLICY_SERVE_ARGS[@]}"); ' +
         'else resource_policy_build_args "$3"; a=("${RESOURCE_POLICY_BUILD_ARGS[@]}"); fi; printf "%s\\n" "${a[@]}"; ' +
-        `if [ -n "\${RP_HIGH_LEARNED:-}" ] && [ -n "\${RP_HIGH_POLICY:-}" ]; then printf '${LEARNED_MEMORY_HIGH_FLOOR}%s\\n' "$((RP_HIGH_POLICY * 1024 * 1024))"; fi`,
+        `if [ -n "\${RP_HIGH_LEARNED:-}" ] && [ -n "\${RP_HIGH_POLICY:-}" ]; then printf '${LEARNED_MEMORY_HIGH_FLOOR}%s\\n' "$((RP_HIGH_POLICY * 1024 * 1024))"; fi; ` +
+        `if [ "$2" = serve ] && live="$(resource_policy_live_high "$3")"; then printf '${LIVE_MEMORY_HIGH}%s\\n' "$live"; fi`,
       "resource-policy",
       join(installPath, "deploy", "resource-policy.sh"),
       role,
@@ -1889,6 +1901,8 @@ export interface DeployDeps {
    *  pressure refusal before the launcher's first destructive step RETURNS a {@link ServeReplaceHold}: the old
    *  console is untouched, so it is a hold, never a failure. */
   replaceServe?: () => void | ServeReplaceHold;
+  /** W1-T18693: raise the running container's limits to `drift`'s expected values; throws when one does not take. */
+  growServe?: (drift: ResourcePolicyDrift[]) => void;
   servePolicyLastFailedAtMs?: () => number | undefined;
   recordServePolicyFailure?: (message: string, atMs: number) => void;
   clearServePolicyFailure?: () => void;
