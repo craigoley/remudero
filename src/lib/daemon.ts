@@ -5707,6 +5707,7 @@ export async function runDaemon(
       if (outside.has(task.id)) continue;
       if (leftoverBranch.has(task.id)) {
         wakeAtMs = Math.min(wakeAtMs, now + PARK_RECHECK_MS);
+        awaitsEvidence = true; // W1-T18628: this tick's own pass may have just proved the branch has no pull request
         continue;
       }
       if (!blocked.has(task.id)) return { startable: task.id, wakeAtMs, awaitsEvidence };
