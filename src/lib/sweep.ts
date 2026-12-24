@@ -4201,12 +4201,20 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const publicRepoName = localRepoName.slice(localRepoName.lastIndexOf("/") + 1).trim().toLowerCase();
   const planHoldsPublicRecords = (): boolean => (plan?.tasks ?? []).some((t) => typeof t.repo === "string" &&
     t.repo.slice(t.repo.lastIndexOf("/") + 1).trim().toLowerCase() === publicRepoName);
+  const isOwnPlanDestination = (target: { owner: string; repo: string }): boolean =>
+    repo !== localRepoName && target.owner === owner && target.repo === repo && planHoldsPublicRecords();
+  // W1-T18595: an instance whose own repository is the plan destination has no plan checks in its tree, so a plan round's
+  // checks take the public code root, as its landings do. Every other instance keeps the preflight's own choice.
+  const planRoundPreflight: NonNullable<PlanScopedFixRoundInput["deps"]["preflight"]> = async (tree, sha, pr) => {
+    const publicRoot = isOwnPlanDestination({ owner, repo }) && existsSync(join(taskIdAuthority.checkoutDir, ".git"));
+    return await planPrPreflightImpl(tree, sha, publicRoot ? { ...pr, codeRoot: taskIdAuthority.checkoutDir } : pr);
+  };
   const landingPreflight = withPlanPrRefusalMemo(
     async (checkout, sha, pr) => await planPrPreflightImpl(checkout, sha, pr, { log }),
     { stateDir: join(config.root, "state"), runtimeRoot: entrypointRepoRoot, log },
   );
   const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
-    const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo && planHoldsPublicRecords();
+    const ownPlanDestination = isOwnPlanDestination(target);
     const publicCheckout = taskIdAuthority.checkoutDir;
     const hasReservationCheckout = !ownPlanDestination || existsSync(join(publicCheckout, ".git"));
     const codeRoot = ownPlanDestination
@@ -5509,7 +5517,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           return { outcome: "refused", reason: "the filing's stale-proof failure is no longer current" };
         }
         const roundEffects: PlanScopedFixRoundInput["deps"] = {
-          preflight: planPrPreflightImpl,
+          preflight: planRoundPreflight,
           spawn: async (prompt: string) => {
             const result = await (spawnImpl ?? benchmarkNonDispatchSpawn("plan-gate"))({
               cwd: worktreePath, permissionMode: "bypassPermissions", settingsFile, model: mount.model, mountProvider: mount.provider, effort: mount.effort,
