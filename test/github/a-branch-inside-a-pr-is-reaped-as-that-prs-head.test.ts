@@ -48,7 +48,7 @@ function fixture(t: TestContext, siblingCount = 0, addMainAncestor = false) {
     git(origin, ["update-ref", `refs/pull/${number}/head`, String(sha)]);
   }
   const { dir: checkout } = gitRepo({ scope: t, cloneFrom: origin, kind: "reap-pull-checkout" });
-  return { origin, checkout, ledgerPath: join(checkout, "ledger.ndjson"), git, branches, open, mergedHead, closedHead };
+  return { origin, checkout, ledgerPath: join(checkout, "ledger.ndjson"), git, commit, base, branches, open, mergedHead, closedHead };
 }
 
 function run(
@@ -58,12 +58,18 @@ function run(
     reopened?: boolean;
     movedOpen?: boolean;
     movedMerged?: boolean;
+    /** Runs before each read of the open pull requests, with how many went before it. */
+    beforeOpenRead?: (earlier: number) => void;
+    /** The head that PR 103 has on GitHub when its open state is read. */
+    openHead?: () => string;
+    beforePush?: () => void;
     fail?: "shallow" | "fetch" | "list" | "walk" | "metadata" | "open" | "leftovers" | "claims";
     leftoverPullSets?: Record<string, number>;
     nowMs?: number;
   } = {},
 ) {
   const calls: string[][] = [];
+  let openReads = 0;
   let failList = opts.fail === "list";
   const exec = (cmd: string, args: string[], input?: string): string => {
     calls.push([cmd, ...args]);
@@ -77,8 +83,9 @@ function run(
         } } });
       }
       if (args[1].includes("state=open")) {
+        opts.beforeOpenRead?.(openReads++);
         if (opts.fail === "open") throw new Error("open PRs unavailable");
-        return opts.open || opts.reopened ? `open-feature\t103\t${opts.movedOpen ? repo.branches.main : repo.open}` : "";
+        return opts.open || opts.reopened ? `open-feature\t103\t${opts.openHead?.() ?? (opts.movedOpen ? repo.branches.main : repo.open)}` : "";
       }
       return "";
     }
@@ -86,6 +93,7 @@ function run(
       if (opts.fail === "claims") throw new Error("dispatch claims unavailable");
       return `${repo.branches.main}\trefs/rmd-dispatch/${claimedTask}`;
     }
+    if (args[0] === "push") opts.beforePush?.();
     if (args[0] === "push") return repo.git(repo.checkout, ["push", "--dry-run", ...args.slice(1)]);
     if (args[0] === "grep") {
       return args.includes("-E") ? DECLARED_BRANCH_GUARDS.map((name) => `src/reaper.ts:1:${name}`).join("\n") : "";
@@ -169,6 +177,42 @@ test("a moved open PR head blocks containment-based pruning", (t) => {
   assert.deepEqual(result.prune.deleted_branches, []);
 });
 
+const pullWalks = (calls: readonly string[][]) => calls.filter(([cmd, verb]) => cmd === "git" && verb === "rev-list").length;
+
+test("an open PR that moves during the pass is walked again, so branches outside it are still pruned", (t) => {
+  const repo = fixture(t);
+  let head = repo.open;
+  const result = run(repo, { open: true, openHead: () => head, beforeOpenRead: (earlier) => {
+    if (earlier > 0) return;
+    head = repo.commit("pushed during the pass", [repo.open]);
+    repo.git(repo.origin, ["update-ref", "refs/pull/103/head", head]);
+  } });
+  assert.equal(pullWalks(result.calls), 2);
+  assert.ok(result.prune.withheld_branches.every((name: string) => name === "recent-alias" || name === claimedBranch), result.prune.withheld_branches.join());
+  assert.equal(result.prune.open_pulls_moved, false);
+  assert.ok(result.dryRun.held_branches.includes("shared-alias"));
+});
+
+test("the second walk holds a branch that an open PR took in during the pass", (t) => {
+  const repo = fixture(t);
+  let head = repo.open;
+  const result = run(repo, { reopened: true, openHead: () => head, beforeOpenRead: (earlier) => {
+    if (earlier > 0) return;
+    head = repo.commit("takes in the unmerged branch", [repo.closedHead]);
+    repo.git(repo.origin, ["update-ref", "refs/pull/103/head", head]);
+  } });
+  assert.equal(result.dryRun.reasons["closed-alias"], "closed_via_pr");
+  assert.ok(result.prune.withheld_branches.includes("closed-alias"));
+  assert.ok(!result.prune.deleted_branches.includes("closed-alias"));
+});
+
+test("an open PR that never settles is walked twice at most, and the row says why nothing was deleted", (t) => {
+  const result = run(fixture(t), { reopened: true, movedOpen: true });
+  assert.equal(pullWalks(result.calls), 2);
+  assert.deepEqual(result.prune.deleted_branches, []);
+  assert.equal(result.prune.open_pulls_moved, true);
+});
+
 test("a terminal state cannot certify a different PR head SHA", (t) => {
   const result = run(fixture(t), { movedMerged: true });
   assert.equal(result.dryRun.reasons["merged-alias"], "state_undetermined");
@@ -176,11 +220,45 @@ test("a terminal state cannot certify a different PR head SHA", (t) => {
   assert.ok(!result.prune.deleted_branches.includes("merged-alias"));
 });
 
-test("the single walk also protects a tip shared by main and an open PR", (t) => {
-  const result = run(fixture(t, 0, true), { open: true });
-  assert.equal(result.dryRun.reasons["base-alias"], "open");
-  assert.ok(result.dryRun.held_branches.includes("base-alias"));
-  assert.equal(result.calls.filter(([cmd, verb]) => cmd === "git" && verb === "rev-list").length, 1);
+test("a tip already in main is deleted while an open PR cut from later main contains it", (t) => {
+  const repo = fixture(t, 0, true);
+  const result = run(repo, { open: true });
+  assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
+  assert.ok(result.prune.deleted_branches.includes("base-alias"));
+  assert.ok(result.calls.some((call) => call.includes(`--force-with-lease=refs/heads/base-alias:${repo.base}`)));
+  assert.equal(result.dryRun.reasons["shared-alias"], "open", "a tip that main lacks is still the open PR's work");
+  assert.ok(!result.prune.deleted_branches.includes("shared-alias"));
+});
+
+test("a branch in main is kept while its tip is young, its task is claimed, or a PR is open on its name", (t) => {
+  const young = `run-W1-T999998-1700000000000`, named = "open-feature";
+  const repo = fixture(t);
+  const recent = repo.commit("recent main", [repo.branches.main], new Date().toISOString());
+  for (const [name, sha] of [["main", recent], [young, recent], [claimedBranch, repo.branches.main], [named, repo.branches.main]]) {
+    repo.git(repo.origin, ["update-ref", `refs/heads/${name}`, sha]);
+  }
+  repo.git(repo.checkout, ["fetch", "--quiet", "origin"]);
+  const result = run(repo, { reopened: true });
+  for (const name of [young, claimedBranch, named]) {
+    assert.equal(result.dryRun.reasons[name], "tip_in_main", name);
+    assert.ok(result.prune.withheld_branches.includes(name), name);
+    assert.ok(!result.prune.deleted_branches.includes(name), name);
+  }
+});
+
+test("a branch in main that gains a commit after it was judged survives the prune", (t) => {
+  const repo = fixture(t, 0, true);
+  const result = run(repo, { open: true, beforePush: () =>
+    repo.git(repo.origin, ["update-ref", "refs/heads/base-alias", repo.commit("first commit of the build", [repo.base])]) });
+  assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
+  assert.ok(!result.prune.deleted_branches.includes("base-alias"));
+});
+
+test("a branch in main is kept when the live claims cannot be read", (t) => {
+  const result = run(fixture(t, 0, true), { fail: "claims" });
+  assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
+  assert.ok(result.prune.withheld_branches.includes("base-alias"));
+  assert.deepEqual(result.prune.deleted_branches, []);
 });
 
 test("a stale tracking ref cannot certify that the live tip is in main", (t) => {
@@ -191,11 +269,12 @@ test("a stale tracking ref cannot certify that the live tip is in main", (t) => 
   assert.ok(!result.prune.deleted_branches.includes("base-alias"));
 });
 
-test("an unreadable containment walk preserves the main verdict and blocks pruning", (t) => {
-  const result = run(fixture(t, 0, true), { fail: "fetch", open: true });
-  assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
-  assert.ok(result.prune.withheld_branches.includes("base-alias"));
-  assert.deepEqual(result.prune.deleted_branches, []);
+test("an open PR that moves mid-pass, or an unreadable containment walk, holds only what main lacks", (t) => {
+  for (const opts of [{ open: true, movedOpen: true }, { open: true, fail: "fetch" }] as const) {
+    const result = run(fixture(t, 0, true), opts);
+    assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
+    assert.deepEqual(result.prune.deleted_branches, ["base-alias"], JSON.stringify(opts));
+  }
 });
 
 for (const fail of ["shallow", "fetch", "list", "walk", "metadata", "open", "claims"] as const) {

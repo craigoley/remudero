@@ -208,20 +208,41 @@ export function partitionPool(files, { fast, root = ".", readFile } = {}) {
  * A PASSED shard given {@link LEAK_HANDOFF_ENV} does not search at all: it hands the search to another
  * job ({@link handOffLeakSearch}) and returns, so its result is never held by a diagnostic.
  *
- * @returns {{ status: number, poolDefect: null | { leaker: string | null, victim: string | null, stopped?: true, narrowed?: string[], handedOff?: true } }}
+ * W1-T18318: `deadlineMs` bounds the WHOLE shard. Each run gets what is left of it and names, through
+ * `onCut`, the files it did not finish; no later run starts. A cut shard has status 1 and `unreported`.
+ *
+ * @returns {{ status: number, poolDefect: null | { leaker: string | null, victim: string | null, stopped?: true, narrowed?: string[], handedOff?: true }, unreported?: string[] }}
  */
-export function runShardWithPool(files, { fast, root = ".", readFile, run, log = (line) => console.error(line), now = Date.now, env = process.env }) {
+export function runShardWithPool(files, { fast, root = ".", readFile, run: spawnRun, log = (line) => console.error(line), now = Date.now, env = process.env, deadlineMs }) {
+  const deadlineAt = deadlineMs === undefined ? undefined : now() + deadlineMs;
+  let unreported;
+  const run = (subset, opts) => {
+    if (deadlineAt === undefined || opts.role === "locate") return spawnRun(subset, opts);
+    const leftMs = Math.ceil(deadlineAt - now());
+    let unfinished = subset;
+    const status = leftMs > 0
+      ? spawnRun(subset, { ...opts, deadlineMs: leftMs, onCut: (names) => { unfinished = names; } })
+      : RUN_PAST_DEADLINE;
+    if (status !== RUN_PAST_DEADLINE) return status;
+    unreported = [...(unreported ?? []), ...unfinished];
+    return 1;
+  };
   const { pooled, isolated } = partitionPool(files, { fast, root, readFile });
-  if (pooled.length < 2) return { status: run(files, { pool: false, role: "rest" }), poolDefect: null };
+  if (pooled.length < 2) {
+    const only = run(files, { pool: false, role: "rest" });
+    return { status: only, poolDefect: null, ...(unreported ? { unreported } : {}) };
+  }
 
   let status = 0;
   let leaked = false;
   const poolStarted = now();
   const poolStatus = run(pooled, { pool: true, role: "pool" });
   const poolMs = Math.max(1, now() - poolStarted);
+  if (unreported) return { status: 1, poolDefect: null, unreported: [...unreported, ...isolated] };
   if (poolStatus !== 0) {
     log(`pure-test-pool: the pool of ${pooled.length} file(s) failed (status ${poolStatus}); re-running them isolated once.`);
     const again = run(pooled, { pool: false, role: "rerun" });
+    if (unreported) return { status: 1, poolDefect: null, unreported: [...unreported, ...isolated] };
     if (again !== 0) {
       status = again;
       log("pure-test-pool: the pooled files also fail isolated — a test failure, not a pool defect.");
@@ -239,9 +260,10 @@ export function runShardWithPool(files, { fast, root = ".", readFile, run, log =
       return { status, poolDefect: { leaker: null, victim: null, handedOff: true } };
     }
     log(`pure-test-pool: every pooled file passes isolated; locating the leak among ${pooled.length} file(s) (shard status ${status} is already final).`);
-    poolDefect = searchLeak(pooled, { poolMs, run, log, now, cancelAtMs: jobCancelAtMs(env) });
+    const cancelAtMs = Math.min(jobCancelAtMs(env) ?? Infinity, deadlineAt ?? Infinity);
+    poolDefect = searchLeak(pooled, { poolMs, run, log, now, cancelAtMs: cancelAtMs === Infinity ? undefined : cancelAtMs });
   }
-  return { status, poolDefect };
+  return { status, poolDefect, ...(unreported ? { unreported } : {}) };
 }
 
 /** Where a PASSED shard writes its leak search for the job that runs it later (.github/workflows/pool-leak-search.yml). */
@@ -578,21 +600,51 @@ export function unreportedFilesIn(output) {
   return [...files].filter(Boolean);
 }
 
-/** Keep each attempt's selection and summaries even if the final tally never gets written. */
+/** Keep each attempt's selection and summaries even if the final tally never gets written.
+ *  A pool gives no file its own summary, so there each top-level test leaves its file and result. */
 export async function* recordTestFileSummaries(source, path) {
+  const pooled = process.execArgv.includes(POOL_ISOLATION_FLAG);
   appendFileSync(path, `${JSON.stringify(process.argv.slice(1))}\n`);
   for await (const event of source) {
     if (event.type === "test:summary" && typeof event.data.file === "string") {
       appendFileSync(path, `${JSON.stringify(event.data.file)}\n`);
+    } else if (pooled && event.data?.nesting === 0 && (event.type === "test:enqueue" || event.type === "test:complete")) {
+      const { testId: id, file, details } = event.data;
+      appendFileSync(path, `${JSON.stringify({ id, file, passed: details?.passed === true })}\n`);
     }
     yield event;
   }
+}
+
+/** The pooled files whose every top-level test passed. The pool enqueues all its tests, in file order, before
+ *  it runs one. A test a helper created names the helper, so it counts for the files on both sides of it. */
+function passedPooledFiles(tests, selection, root) {
+  const given = new Set(selection.map((file) => realOrResolved(resolve(root, file))));
+  const seen = new Set();
+  const open = new Set();
+  let previous;
+  let orphanOpen = false;
+  for (const { file, passed } of tests.values()) {
+    const own = typeof file === "string" ? realOrResolved(resolve(root, file)) : undefined;
+    if (!given.has(own)) {
+      if (passed) continue;
+      orphanOpen = true;
+      open.add(previous);
+      continue;
+    }
+    seen.add(own);
+    if (!passed || orphanOpen) open.add(own);
+    orphanOpen = false;
+    previous = own;
+  }
+  return [...seen].filter((file) => !open.has(file));
 }
 
 export function unfinishedTestFiles(files, path, root) {
   const text = readFileSync(path, "utf8");
   let selection = files;
   const finished = new Set();
+  const pooledTests = new Map();
   // A kill can cut short the retry's selection record. Keep the earlier evidence until a
   // complete record establishes that another attempt has begun.
   for (const line of text.split("\n").slice(0, -1)) {
@@ -600,11 +652,27 @@ export function unfinishedTestFiles(files, path, root) {
     if (Array.isArray(record)) {
       selection = record;
       finished.clear();
+    } else if (typeof record === "object") {
+      pooledTests.set(record.id, record);
     } else {
       finished.add(realOrResolved(resolve(root, record)));
     }
   }
+  for (const file of passedPooledFiles(pooledTests, selection, root)) finished.add(file);
   return selection.filter((file) => !finished.has(realOrResolved(resolve(root, file))));
+}
+
+/** Every live process of the ended run `group` in `ps` output: its process group, and each descendant of
+ *  one, because a test's child may have moved to a group of its own. */
+function survivorsOf(group, psOutput) {
+  const rows = psOutput.split("\n").map((line) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line)).filter(Boolean)
+    .map(([, pgid, pid, ppid, stat, args]) => ({ pgid: Number(pgid), pid: Number(pid), ppid: Number(ppid), stat, args }));
+  const ours = new Set(rows.filter(({ pgid }) => pgid === group).map(({ pid }) => pid));
+  for (let before = -1; before !== ours.size;) {
+    before = ours.size;
+    for (const { pid, ppid } of rows) if (ours.has(ppid)) ours.add(pid);
+  }
+  return rows.filter(({ pid, stat }) => ours.has(pid) && !stat.startsWith("Z"));
 }
 
 /** Keep the inherited output streaming. With a deadline, isolate the runner's process group
@@ -614,20 +682,20 @@ export function spawnWithinTestDeadline(spawn, args, options, { deadlineMs, pool
   const detached = !pool && process.platform !== "win32";
   const result = spawn(process.execPath, args, { ...options, timeout: deadlineMs, killSignal: "SIGKILL", ...(detached ? { detached } : {}) });
   if (detached && result.error?.code === "ETIMEDOUT" && result.pid > 0) {
+    let moved = [];
     try {
-      const members = spawn("ps", ["-ww", "-g", String(result.pid), "-o", "pgid=,pid=,stat=,args="], { encoding: "utf8" });
-      for (const line of (members.stdout ?? "").trim().split("\n")) {
-        const member = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-        if (member && Number(member[1]) === result.pid && !member[3].startsWith("Z")) {
-          log(`test-judge: ending descendant ${member[2]}: ${member[4]}`);
-        }
-      }
+      const listed = spawn("ps", ["-ww", "-e", "-o", "pgid=,pid=,ppid=,stat=,args="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+      const survivors = survivorsOf(result.pid, listed.stdout ?? "");
+      for (const { pid, args: command } of survivors) log(`test-judge: ending descendant ${pid}: ${command}`);
+      moved = survivors.filter(({ pgid }) => pgid !== result.pid);
     } finally {
-      try {
-        process.kill(-result.pid, "SIGKILL");
-      } catch (error) {
-        // The descendants may have exited on their own while ps was running.
-        if (error.code !== "ESRCH") throw error;
+      for (const target of [-result.pid, ...moved.map(({ pid }) => pid)]) {
+        try {
+          process.kill(target, "SIGKILL");
+        } catch (error) {
+          // The descendants may have exited on their own while ps was running.
+          if (error.code !== "ESRCH") log(`test-judge: could not end ${target}: ${error.code}`);
+        }
       }
     }
   }
@@ -651,7 +719,8 @@ export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, r
       stdio: quiet ? "ignore" : "inherit",
       // A test that drives runShardWithPool itself must never write this shard's handoff.
       env: { ...env, ...judged.env, [LEAK_HANDOFF_ENV]: undefined },
-    }, { deadlineMs, pool, log });
+      // A quiet pool is a leak probe: one process, left in its caller's group.
+    }, { deadlineMs, pool: pool && quiet, log });
     const pastDeadline = deadlineMs > 0 && result.error?.code === "ETIMEDOUT";
     if (pastDeadline && !pool) return RUN_PAST_DEADLINE;
     const status = result.status ?? (result.signal ? 1 : 0);

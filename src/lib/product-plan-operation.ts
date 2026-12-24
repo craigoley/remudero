@@ -1369,17 +1369,29 @@ export interface DrainedQueuePlannerOptions {
   isAlive?: (pid: number) => boolean;
 }
 
-/** What a handed-off plan run is doing. Its own `ratify.cli_*` rows answer, also across a restart of this process. */
+/**
+ * What a handed-off plan run is doing. Its own `ratify.cli_*` rows answer, also across a restart of this process. A nonzero
+ * exit after its plan pull request opened is still `ended` (W1-T18380): the gate did not pass, but there is a plan.
+ */
 export async function planRunState(source: { ledgerPath: string; ports: readonly PlanHandoffPort[]; isAlive?: (pid: number) => boolean },
   run: { operationId: string; since: string }): Promise<"live" | "ended" | "failed" | "unread"> {
   const taskId = productPlanLedgerTaskId(run.operationId);
   if (source.ports.some((port) => port.inFlight?.(taskId))) return "live";
   const read = await readLedgerUnionRawLinesAsync(dirname(source.ledgerPath),
-    { sinceTs: run.since, refuseIncomplete: true, keep: (line) => line.includes(taskId) });
+    { sinceTs: run.since, refuseIncomplete: true, keep: (line) => line.includes(taskId) || line.includes("pr.opened") });
   if (read.unread.length > 0) return "unread";
-  const rows = parseEvidenceLines(read.rawLines).filter((row) => row.task_id === taskId);
+  const all = parseEvidenceLines(read.rawLines);
+  const rows = all.filter((row) => row.task_id === taskId);
   const exit = rows.find((row) => row.step === "ratify.cli_exited" || row.step === "ratify.handoff_failed");
-  if (exit !== undefined) return exit.step === "ratify.cli_exited" && exit.code === 0 ? "ended" : "failed";
+  if (exit !== undefined) {
+    if (exit.step !== "ratify.cli_exited") return "failed";
+    if (exit.code === 0) return "ended";
+    // `rmd plan` writes `pr.opened` under its own run id, so it is matched by lane and time, not by operation id.
+    const at = (row: Record<string, unknown>) => Date.parse(String(row.ts));
+    const opened = all.some((row) => row.step === "pr.opened" && row.lane === "plan" && row.plan_only === true &&
+      at(row) >= Date.parse(run.since) && at(row) <= at(exit));
+    return opened ? "ended" : "failed";
+  }
   const pid = rows.find((row) => row.step === "ratify.cli_started")?.pid;
   return typeof pid === "number" && (source.isAlive ?? processAlive)(pid) ? "live" : "failed";
 }

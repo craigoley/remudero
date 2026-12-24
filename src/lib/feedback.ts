@@ -108,6 +108,10 @@ export interface FeedbackEntry {
   /** W1-T17970: why triage closed this entry with no new task, in its own words (what it cited). One line, set in the
    *  same write as `status: rejected`; absent on an entry that was closed another way or before this field. */
   settled_reason?: string | null;
+  /** W1-T17902: the text of one complete task record with no id, which the host files (triage-session-drafts.ts). */
+  task_draft?: string;
+  /** W1-T17902: what became of `task_draft`: the task id it was filed under, or why it was refused. */
+  draft_outcome?: string;
   /** Set once `rmd triage` (W1-T41) opens a proposal PR for this entry; null until then. */
   proposal_pr: string | null;
   /** A machine-written plain-language decision card, generated ONCE when this entry moves to
@@ -145,6 +149,9 @@ export interface FeedbackEntry {
    *  evidence for the weekly docket, never a reply, a grill answer or an authority grant. */
   console_correction?: ConsoleCorrection | null;
 }
+
+/** W1-T17902: an entry whose text matches carries a task draft. The key starts a line, so prose that quotes it does not match. */
+export const WAITING_TASK_DRAFT = /^task_draft:/m;
 
 // ── Decision summaries (W1-T313) ─────────────────────────────────────────────
 //
@@ -1402,6 +1409,8 @@ export function setFeedbackStatus(
     /** Internal W1-T10789 continuation only. Its caller rechecks the pending capture immediately
      * before creating the reply; this carries the complete canonical metadata into that same writer. */
     canonicalBase?: FeedbackEntry;
+    /** W1-T17902: the answer to a task draft, over the entry as the plan destination's main holds it. */
+    draft?: { entry: FeedbackEntry; outcome: string };
   } = {},
 ): FeedbackEntry {
   if (!(FEEDBACK_STATUSES as readonly string[]).includes(status)) {
@@ -1413,7 +1422,7 @@ export function setFeedbackStatus(
     || opts.canonicalBase.status !== "grilling" || status !== "answered" || opts.land?.stateRoot === undefined)) {
     throw new FeedbackError("canonical reply parent must name this grilling entry and its queued answered transition");
   }
-  const entry = opts.canonicalBase ?? (queued as unknown as FeedbackEntry | undefined) ?? readFeedbackEntry(root, id);
+  const entry = opts.canonicalBase ?? opts.draft?.entry ?? (queued as unknown as FeedbackEntry | undefined) ?? readFeedbackEntry(root, id);
   const updated: FeedbackEntry = {
     ...entry,
     status,
@@ -1425,6 +1434,7 @@ export function setFeedbackStatus(
     summary: opts.summary !== undefined ? opts.summary : (entry.summary ?? null),
     answered_by: opts.answeredBy !== undefined ? opts.answeredBy : (entry.answered_by ?? null),
     ...(opts.settledReason === undefined ? {} : { settled_reason: settledReasonLine(opts.settledReason) }),
+    ...(opts.draft === undefined ? {} : { draft_outcome: opts.draft.outcome }),
   };
   const content = stringifyYaml(updated);
   // W1-T12203: a queued write waits for the daemon sweep, which lands it where the record is held.

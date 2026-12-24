@@ -19,6 +19,7 @@ import { childEntryArgv } from "./child-entry-argv.js";
 import { withoutOneMovedFromLine, type AcceptanceCriterion } from "./plan.js";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import {
   closeSync, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync,
 } from "node:fs";
@@ -671,6 +672,8 @@ export interface PlanPrPreflightInput {
   publicCommit?: string;
   /** Check PR-body proofs against the candidate plan checkout when they assert plan-file contents. */
   bodyProofRoot?: "code" | "plan";
+  /** W1-T17810: set by a task-file landing: a tree with no lint script of its own is linted by this harness's lint. */
+  fleetLint?: true;
 }
 export interface PlanPrDestinationChecks {
   destinationStateDir?: () => string | undefined;
@@ -740,18 +743,20 @@ export interface PlanPrPreflightFinding {
   firstLine: string;
   lines?: string[];
   task_ids?: string[];
+  couldNotRun?: true; // W1-T17810: in `timedOut` for a check that never gave a verdict, not for one its budget ended
 }
 export interface PlanPrPreflightResult {
   ok: boolean;
   failures: PlanPrPreflightFinding[];
   unreadable: PlanPrPreflightFinding[];
-  timedOut?: PlanPrPreflightFinding[]; // killed at their inTreeCheckBudgetMs: no verdict, so the push waits for a later pass
+  timedOut?: PlanPrPreflightFinding[]; // no verdict (killed at inTreeCheckBudgetMs, or couldNotRun): the push waits for a later pass
 }
 /** One check's reading: 0 green, 1 red, anything else (null included) could not run. */
 export interface PlanPrPreflightReading {
   status: number | null;
   output: string;
   timedOutMs?: number; // killed at this budget: `status` is no verdict at all
+  couldNotRun?: string; // W1-T17810: why a check that must answer did not: the push waits, as for a timeout
 }
 export type ProofCheckStatus = number | null | { timedOutMs: number } | { commentOnly: true }; // check-proof's exit, the budget it was killed at, or its comment-only exit 5
 export { inTreeCheckBudgetMs };
@@ -982,9 +987,39 @@ function codeRootTaskIds(codeRoot: string, headRef?: string, publicCommit?: stri
   return { entry, args: [entry, ...taskIdArgv(headRef).slice(1), "--code-root", codeRoot, "--baseline", join(codeRoot, "scripts/task-id-existence-baseline.json"),
     ...(publicCommit === undefined ? [] : ["--public-commit", publicCommit])] };
 }
+/**
+ * W1-T17810: a managed repository that carries no plan-lint script is linted by this harness's own lint-plan child, as the
+ * review lints it (run-task.ts lintPlanForReview). Its landing used to read "could not run" as passed, and the review then
+ * refused what the landing had pushed. Only for a landing's request, and never for a tree with its own script or no plan.
+ */
+function lintsWithFleet(cwd: string, codeRoot: string | undefined, asked: true | undefined): boolean {
+  return asked === true && codeRoot === undefined && !existsSync(join(cwd, LINT_PLAN_SCRIPT)) && existsSync(join(cwd, "plan", "tasks.yaml"));
+}
+const HARNESS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const RUN_TASK_ENTRY = "src/run-task.ts";
+/** The child finds the merge base itself: the daemon loop reaches the sync form below, which may gain no blocking git call. */
+const fleetLintArgv = (cwd: string): string[] => childEntryArgv(HARNESS_ROOT, "run-task", RUN_TASK_ENTRY,
+  ["lint-plan", "--plan", join(cwd, "plan", "tasks.yaml"), "--base", "origin/main", "--merge-base", "--offline", "--repo-root", cwd]).argv;
+/** Exit 0 and 1 are verdicts only beside the lint's own summary; without one the child never linted. */
+function fleetLintReading(cwd: string, reading: PlanPrPreflightReading): PlanPrPreflightReading {
+  if (reading.timedOutMs !== undefined) return reading;
+  const output = reading.output.replaceAll(cwd, "."); // the tree's path is new on each pass and would make one cause read as many
+  if ((reading.status === 0 || reading.status === 1) && /rmd lint-plan: \d+ task\(s\) checked/.test(output)) return { ...reading, output };
+  return fleetLintHeld(`exit ${reading.status}: ${outputLines(output).at(-1) ?? "it printed nothing"}`);
+}
+const fleetLintHeld = (cause: string): PlanPrPreflightReading =>
+  ({ status: null, output: cause, couldNotRun: `the fleet's own plan lint could not run on this tree (${cause.slice(0, 300)})` });
 /** The four checks that shell out inside `cwd` (`checkProof` answers check-proof's exit), sync and awaited, budgeted. */
 const defaultPreflightChecks = {
-  lintPlan: (cwd: string, budgetMs: number, codeRoot?: string): PlanPrPreflightReading => {
+  lintPlan: (cwd: string, budgetMs: number, codeRoot?: string, fleetLint?: true): PlanPrPreflightReading => {
+    if (lintsWithFleet(cwd, codeRoot, fleetLint)) {
+      try {
+        return fleetLintReading(cwd, runInTree(HARNESS_ROOT, RUN_TASK_ENTRY, fleetLintArgv(cwd), budgetMs));
+      } catch (error) {
+        const reason = errorText(error).split("\n")[0]!;
+        return fleetLintHeld(reason);
+      }
+    }
     if (codeRoot === undefined) return runInTree(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
     const launch = codeRootLint(cwd, codeRoot); return runInTree(cwd, launch.entry, launch.args, budgetMs);
   },
@@ -1011,7 +1046,15 @@ function answeredOnce(answers: ProofAnswers | undefined, cwd: string, proof: str
   return status;
 }
 const defaultPreflightChecksAsync = {
-  lintPlan: (cwd: string, budgetMs: number, codeRoot?: string): Promise<PlanPrPreflightReading> => {
+  lintPlan: async (cwd: string, budgetMs: number, codeRoot?: string, fleetLint?: true): Promise<PlanPrPreflightReading> => {
+    if (lintsWithFleet(cwd, codeRoot, fleetLint)) {
+      try {
+        return fleetLintReading(cwd, await runInTreeAsync(HARNESS_ROOT, RUN_TASK_ENTRY, fleetLintArgv(cwd), budgetMs));
+      } catch (error) {
+        const reason = errorText(error).split("\n")[0]!;
+        return fleetLintHeld(reason);
+      }
+    }
     if (codeRoot === undefined) return runInTreeAsync(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
     const launch = codeRootLint(cwd, codeRoot); return runInTreeAsync(cwd, launch.entry, launch.args, budgetMs);
   },
@@ -1219,6 +1262,10 @@ function preflightTally() {
         timedOut.push(timedOutFinding(check, reading.timedOutMs));
         return;
       }
+      if (reading.couldNotRun !== undefined) {
+        timedOut.push({ check, firstLine: reading.couldNotRun, couldNotRun: true });
+        return;
+      }
       if (reading.status === 0) return;
       if (reading.status === 1) failures.push(redFinding(check, reading.output, reading.status));
       else unreadable.push({ check, firstLine: firstLineOf(reading.output, reading.status) });
@@ -1276,7 +1323,7 @@ export function planPrPreflight(input: PlanPrPreflightInput, checks: PlanPrPrefl
     }
     tally.record(check, reading);
   };
-  read("lint-plan", () => codeRoot === undefined ? d.lintPlan(input.cwd, budgetMs()) : d.lintPlan(input.cwd, budgetMs(), codeRoot));
+  read("lint-plan", () => codeRoot === undefined ? d.lintPlan(input.cwd, budgetMs(), undefined, input.fleetLint) : d.lintPlan(input.cwd, budgetMs(), codeRoot));
   read("task-id-existence", () => codeRoot === undefined ? d.taskIdExistence(input.cwd, input.headRef, budgetMs()) : d.taskIdExistence(input.cwd, input.headRef, budgetMs(), codeRoot, input.publicCommit));
   read("proof-discrimination", () => proofDiscrimination(
     input.cwd,
@@ -1368,7 +1415,7 @@ export async function planPrPreflightAsync(
     await read("pr-title", () => prTitleReading(input.title));
     return tally.result();
   }
-  await read("lint-plan", () => codeRoot === undefined ? d.lintPlan(input.cwd, budgetMs()) : d.lintPlan(input.cwd, budgetMs(), codeRoot));
+  await read("lint-plan", () => codeRoot === undefined ? d.lintPlan(input.cwd, budgetMs(), undefined, input.fleetLint) : d.lintPlan(input.cwd, budgetMs(), codeRoot));
   await read("task-id-existence", async () => {
     if (codeRoot === undefined) return d.taskIdExistence(input.cwd, input.headRef, budgetMs());
     const taskIds = async (cwd: string) => d.taskIdExistence(cwd, input.headRef, budgetMs(), codeRoot, input.publicCommit);
@@ -1569,7 +1616,9 @@ export function planPrPreflightAllows(
     return false;
   }
   if (result.timedOut === undefined) return true;
-  ctx.log?.("plan_pr.preflight_timed_out", { lane: ctx.lane, branch: ctx.branch, timed_out: result.timedOut });
+  const [held, late] = [result.timedOut.filter((f) => f.couldNotRun), result.timedOut.filter((f) => !f.couldNotRun)];
+  if (held.length > 0) ctx.log?.("plan_pr.preflight_unreadable", { lane: ctx.lane, branch: ctx.branch, unreadable: held });
+  if (late.length > 0) ctx.log?.("plan_pr.preflight_timed_out", { lane: ctx.lane, branch: ctx.branch, timed_out: late });
   return false;
 }
 

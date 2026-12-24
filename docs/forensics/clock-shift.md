@@ -78,3 +78,27 @@ that call `main()` appended five `cli.invoked` rows dated 2027-10-14 to the live
 refuses to load unless `test/setup/tmp-hygiene.ts` ran first. The command is:
 
     FK_SHIFT_DAYS=400 node --test --import tsx --import ./test/setup/tmp-hygiene.ts --import scripts/clock-shift.mjs <file>
+
+## Child processes and bigint stats (W1-T17723)
+
+The header's old TRAP paragraph read: "a CHILD PROCESS's clock (git, find, docker) and a Playwright browser's do not
+move". Seven suites that passed on every real day were reported as time bombs by the clock sweep for that reason:
+the cadence suite compared a git commit time with the shifted `Date.now()`, the two recycle suites ran a shell
+`date` against ledger rows stamped at the shifted now, and any suite that read `statSync(f, { bigint: true })`
+got a time a shift away from its number-form twin. The preload now moves each of those:
+
+- Once shifted, it appends `--import=<its own file URL>` to `process.env.NODE_OPTIONS` (once), so a Node child and
+  that child's children load it. A child given the preload through `NODE_OPTIONS` but without the isolation marker
+  (`RMD_TEST_LIVE_DENY_ROOT`) stays unshifted rather than throwing. A process given `--import <this file>` on its own
+  command line still refuses without the marker (W1-T14780).
+- Bigint stats move `atimeMs`, `mtimeMs`, `ctimeMs`, `birthtimeMs` by the shift and the `Ns` fields by the shift
+  times 1,000,000, as BigInt.
+- A `date` shim is placed first on `PATH`. It adds the shift only when no instant is named (`-d`, `-r`, `-s`, `-f`
+  or a cluster holding one); the real `date` is baked in by absolute path, and `FK_SHIFT_DAYS` is read each time it
+  runs, so a child that overrides or drops it moves with it.
+- A git child's own clock still does not move. A suite that commits and then compares the commit time with now sets
+  `GIT_COMMITTER_DATE` from its own clock when it commits (the cadence suite does).
+
+The invariant is unchanged: `Date.parse`, `Date.UTC` and a dated `new Date(...)` keep their real instants, in the
+parent and in a child, so a fixed date literal still ages. Falsifier:
+`test/infra/a-shifted-clock-reaches-child-processes.test.ts`.

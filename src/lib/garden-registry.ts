@@ -31,6 +31,7 @@ import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { runFlakeIncidentGardener } from "./flake-incident-gardener.js";
 import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiGateReader, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
 import { ACTIONS_MINUTES_FAILED_STEP, actionsMinutesDue, runActionsMinutesPass, type ActionsMinutesPorts } from "./actions-minutes.js";
+import { FLEET_STANDARD_FAILED_STEP, fleetStandardDue, runFleetStandardPass, type FleetStandardPorts } from "./fleet-standard.js";
 import { HOST_RESOURCE_MIN_INTERVAL_MS } from "./host-resource-gardener.js";
 import { OVERSEER_MIN_INTERVAL_MS } from "./gardener-overseer.js";
 import { readOriginMainSha } from "./inbox.js";
@@ -328,7 +329,9 @@ const sameInterval = (intervalMs: number) => intervalMs;
 
 /** The flow garden reports once a UTC day; an hourly due probe finds the new day without a child per poll. */
 const FLOW_DUE_PROBE_INTERVAL_MS = 60 * 60 * 1000;
-const PAPERCUTS_DEFERRAL_RETRY_MS = 5 * 60_000;
+/** How soon a pass refused at admission asks again. A garden's first ask after a restart ranks as brand new; its real
+ *  wait counts from the second (W1-T18671), so that second ask must not wait for an hourly timer another restart resets. */
+export const DEFERRAL_RETRY_MS = 5 * 60_000;
 
 /** Recover the efficiency pass's measured history and filings if its local state is lost. */
 export function efficiencyReceipts(rows: readonly Record<string, unknown>[]) {
@@ -516,6 +519,8 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
   const signal = { stopped: false };
   let running = false;
   let lastStartMs = -Infinity;
+  /** The gap the last start imposes: the schedule's own after a pass that ran, the retry delay after a refused ask. */
+  let minGapMs = schedule.minIntervalMs;
   let reportedBucket: number | undefined;
   let idleBucket: number | undefined;
   let deferredRetry: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
@@ -532,7 +537,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     catch { wiring.log("garden.telemetry_failed", { name, reason: "observer-failed" }); }
   };
   const nextRegularCheck = (now: number): number => {
-    const earliest = Math.max(now, lastStartMs + schedule.minIntervalMs);
+    const earliest = Math.max(now, lastStartMs + minGapMs);
     const ticks = Math.max(1, Math.ceil((earliest - timerAnchorMs) / timerIntervalMs));
     const next = timerAnchorMs + ticks * timerIntervalMs;
     return next <= now ? next + timerIntervalMs : next;
@@ -563,6 +568,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     running = true;
     const startedMs = clock.now();
     lastStartMs = startedMs;
+    minGapMs = schedule.minIntervalMs;
     periodFirstAskMs ??= startedMs; // a deferred re-ask of the same due period does not open a new one
     const passId = randomUUID();
     let admittedMs: number | undefined;
@@ -595,7 +601,9 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       const finishedMs = clock.now();
       let dueIntervalMs: number | undefined;
       if (deferred) {
-        scheduleDeferredRetry(finishedMs);
+        // Refused before any child started: only the retry delay holds the next ask.
+        minGapMs = Math.min(schedule.minIntervalMs, DEFERRAL_RETRY_MS);
+        scheduleRetry(finishedMs, DEFERRAL_RETRY_MS);
       } else {
         if (lastCompletionMs !== undefined && periodFirstAskMs !== undefined) {
           dueIntervalMs = Math.max(0, periodFirstAskMs - lastCompletionMs);
@@ -658,7 +666,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     runPass(bucket, hourly);
   };
   const tick = (): void => {
-    if (running || signal.stopped || clock.now() - lastStartMs < schedule.minIntervalMs) return;
+    if (running || signal.stopped || clock.now() - lastStartMs < minGapMs) return;
     clearDeferredRetry();
     const bucket = gardenLedgerBucket(clock);
     const hourly = schedule.hourly && bucket !== reportedBucket;
@@ -697,10 +705,6 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     }, delayMs);
     timer.unref?.();
     deferredRetry = { at, timer };
-  };
-  const scheduleDeferredRetry = (finishedMs: number): void => {
-    // Re-ask for the same due period after boot pressure eases, without moving the hourly timer.
-    if (name === "papercuts") scheduleRetry(finishedMs, PAPERCUTS_DEFERRAL_RETRY_MS);
   };
   tick();
   const timer = setInterval(tick, timerIntervalMs);
@@ -1176,12 +1180,16 @@ export interface FlowGardenIo extends Pick<SelectorShadowGhReads, "readJson"> {
   admission?: AdmissionFlowInput; shadow?: boolean;
   /** W1-T18358: the self pass's watch on billed Actions minutes; a managed target's shadow pass never runs it. */
   minutes?: Pick<ActionsMinutesPorts, "handoff" | "openIncidentOrigins" | "escalate" | "closeIssue">;
+  /** W1-T18666: the self pass's daily check of every registered repository; a managed target's shadow pass never runs it. */
+  standard?: Pick<FleetStandardPorts, "registryText" | "escalate" | "closeIssue">;
 }
 export function flowGardenPass(
   d: GardenerDeps, owner: string, repo: string, mintTaskId: (filingBranch: string) => string, io: FlowGardenIo = {},
 ): (() => Promise<void>) & { due: () => boolean | Promise<boolean> } {
   const shadowRepository = io.shadow ? `${owner}/${repo}` : undefined;
   const minutes = io.shadow ? undefined : io.minutes;
+  const standard = io.shadow || io.standard === undefined ? undefined
+    : { ...io.standard, stateDir: d.stateDir, clock: d.clock, log: d.log, readJson: io.readJson ?? ((args: string[]) => ghJsonAsync(args)) };
   const pass = async (): Promise<void> => {
     const deps: GardenerDeps = shadowRepository === undefined ? d
       : { ...d, log: (step, extra = {}) => d.log(step, { ...extra, repository: shadowRepository }) };
@@ -1197,6 +1205,13 @@ export function flowGardenPass(
     } catch (e) {
       deps.log(FLOW_GARDENER_FAILED_STEP, { error: String((e as Error)?.message ?? e) });
     }
+    if (standard !== undefined && fleetStandardDue(standard, d.clock)) {
+      try {
+        await runFleetStandardPass(standard);
+      } catch (e) {
+        d.log(FLEET_STANDARD_FAILED_STEP, { stage: "pass", error: String((e as Error)?.message ?? e) });
+      }
+    }
     if (minutes === undefined || !actionsMinutesDue(d.stateDir, d.clock)) return;
     try {
       await runActionsMinutesPass({ ...minutes, stateDir: d.stateDir, clock: d.clock, log: d.log, readJson: io.readJson ?? ((args) => ghJsonAsync(args)) });
@@ -1205,7 +1220,7 @@ export function flowGardenPass(
     }
   };
   return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) ||
-    (minutes !== undefined && actionsMinutesDue(d.stateDir, d.clock)) });
+    (minutes !== undefined && actionsMinutesDue(d.stateDir, d.clock)) || (standard !== undefined && fleetStandardDue(standard, d.clock)) });
 }
 
 /** The conflict pass stays beside the full sweep's snapshot, claims and broker. */

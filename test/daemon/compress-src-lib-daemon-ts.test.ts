@@ -164,3 +164,11 @@ test("W1-T18127: the compressed file keeps its executable tokens", () => {
   assertSameTokens(executableTokens(source), executableTokens(before),
     "executable tokens match the pre-compression source");
 });
+
+test("daemon.ts keeps the whole sentences that a comment compression had cut", () => {
+  const comments = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8").replace(/\n\s*(?:\*|\/\/)\s*/g, " ");
+  for (const sentence of [
+    "Never clamped to the policy row's max: no fixed ceiling. A hang never settles, so it never widens the sample.",
+    "this interval is itself a route into a concurrent pass that the wall-clock bound does not cover, so {@link SweepLiveness} excludes the duplicate (W1-T2582).",
+  ]) assert.ok(comments.includes(sentence), sentence);
+});

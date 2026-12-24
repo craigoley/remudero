@@ -93,10 +93,10 @@ import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWE
 import { forcedRefreshFields, REFRESH_DECIDED_STEP } from "../../lib/refresh-value.js";
 import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNothingChanged } from "../../lib/fix-rung-classify.js";
 import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-retry.js";
-import { readCiGateRequiredNames, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
-import { FIX_CI_WAIT_HANDOFF_STEP, mergeBaseScopeQuotedPaths, SCOPE_EXCEEDED_GATE_REFUSAL, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
+import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
+import { FIX_CI_WAIT_HANDOFF_STEP, mergeBaseScopeQuotedPaths, SCOPE_EXCEEDED_GATE_REFUSAL, pendingChecksField, pendingForJudge, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
-import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
+import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, resolveWorkerCapabilities, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
 import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
@@ -2373,7 +2373,7 @@ async function routeFix(
     const ledgerPath = deps.ledgerPath;
     const input = await buildFixProgressInputWithHostedProofs({ taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
       ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined,
-      strikesSpent: pr.priorStrikes,
+      strikesSpent: pr.priorStrikes, pendingChecks: pendingForJudge(pr),
       currentRed: isBlockedCi(pr) || securityFix ? ciFailures.map((f) => f.name)
         : pr.unmetCriteria.filter((c) => !c.met).map((c) => `review:${c.claim}`),
       ledger: persisted, formerCeiling: policy.strikeCap,
@@ -2382,7 +2382,7 @@ async function routeFix(
     // W1-T15386: a refused answer is asked again now, not deferred to the next pass.
     const decision = await judgeFixProgress(input, judge, { reaskThenHold: true });
     log("fix.progress_judged", { pr_number: pr.prNumber, head_sha: pr.headSha, prior_strikes: pr.priorStrikes,
-      site: "fix-strike", parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, ...decision });
+      site: "fix-strike", parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, ...pendingChecksField(input), ...decision });
     const redesign = newFindingsRedesignReason(decision, input.signals);
     if (redesign !== undefined) {
       log("fix.stood_down", { site: FIX_PROGRESS_REDESIGN_SITE, task_id: pr.taskId,
@@ -2865,6 +2865,8 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
 export function fixPromptLessonWorkerArgs(args: SpawnWorkerArgs, context: {
   stateDir: string; repo: string; roundId: string; clock?: Clock;
   log: (step: string, fields: Record<string, unknown>) => void;
+  /** The install root whose routing table backs the checkout's; for a test. */
+  installRoot?: string;
 }): SpawnWorkerArgs {
   const taskId = args.taskId;
   if (!taskId) return args;
@@ -2897,16 +2899,11 @@ export function fixPromptLessonWorkerArgs(args: SpawnWorkerArgs, context: {
 
   let claudeModel: string | undefined;
   const readClaudeHealth = async () => {
-    let mounts;
-    try { mounts = loadMounts(mountsPath(args.cwd)); }
-    catch (error) {
-      // The worker uses the installed table if its worktree has no readable table.
-      try { mounts = loadMounts(mountsPath(fileURLToPath(new URL("../../../", import.meta.url)))); }
-      catch (installedError) { throw new Error("fix prompt lesson could not read the routing table", { cause: [error, installedError] }); }
-    }
-    const { capabilities } = mounts;
+    // W1-T18467: the worker's own lookup, so the lesson is the one for the model the worker is routed to.
+    const capabilities = resolveWorkerCapabilities(args.cwd, context.installRoot);
+    if (!capabilities) throw new Error("fix prompt lesson could not read the routing table");
     const reading = routing?.readClaudeHealth ? await routing.readClaudeHealth()
-      : args.queryFn || !capabilities ? { degradedModels: [], source: "unknown" as const }
+      : args.queryFn ? { degradedModels: [], source: "unknown" as const }
         : await readClaudeModelHealth(capabilities, { now: routing?.now });
     const route = resolveClaudeModelHealth(args.model, capabilities, reading);
     claudeModel = route.routedModel && resolveClaudeModelAlias(route.routedModel, capabilities);
@@ -3700,6 +3697,19 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const state = host.ciGateState(ci);
     checksRead = { state: state === "timeout" ? "pending" : state, waited: true };
   };
+  const ciGateSource = () => resolveCiGateRequiredSource({ owner: opts.reviewBase.owner, repo: opts.reviewBase.repo },
+    { self: resolveOwnerRepo(), selfRoot: repoRoot, configRoot: opts.config.root });
+  /** The names the sweep gives the progress judge (W1-T10818), or `unread` when there is no required list to read. They are
+   *  evidence only, so a failed read never reaches the caller, whose own checks still need the rollup. */
+  const pendingChecksForJudge = (rollup: RollupCheckEntry[], unread: string[]): string[] => {
+    try {
+      const source = ciGateSource(), required = readCiGateRequiredNames(source, deps.log);
+      return required.length > 0 ? pendingQualityGateNames(rollup, required, readPostedGates(source, deps.log)) : unread;
+    } catch (error) {
+      deps.log("fix.gate_read_error", { site: "rung.strike", read: "pending_checks", error: String(error) });
+      return unread;
+    }
+  };
   /** W1-T14871: what an empty-evidence stand-down records, read by the sweep's own two readers so its hold compares
    *  like with like. An unreadable rollup records no red names rather than stale ones. */
   const readStandDownChecks = async (headSha: string): Promise<{ checksState?: string; redChecks?: readonly string[] }> => {
@@ -3709,10 +3719,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const rollup = await deps.readCiRollup(opts.prUrl);
       const { owner, repo } = opts.reviewBase;
       const required = opts.requiredContexts ?? await ghRequiredStatusCheckContexts(owner, repo);
-      const source = resolveCiGateRequiredSource({ owner, repo },
-        { self: resolveOwnerRepo(), selfRoot: repoRoot, configRoot: opts.config.root });
       return { checksState: checksStateFromRollup(rollup, required),
-        redChecks: redQualityGateNames(rollup, readCiGateRequiredNames(source, deps.log)) };
+        redChecks: redQualityGateNames(rollup, readCiGateRequiredNames(ciGateSource(), deps.log)) };
     } catch (error) {
       deps.log("fix.stand_down_checks_unread", { head_sha: headSha, reason: String(error) });
       return known;
@@ -4400,6 +4408,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       },
     );
     let pendingFixChecks = noReviewYet && partialFixCi ? ["CI"] : [];
+    let judgePendingChecks = pendingFixChecks;
     let scopeAnswered = false;
     let preStrikeStandDown = await fixRungStandDownReason(
       deps.readLiveState,
@@ -4436,6 +4445,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { redNames: currentCiFailures.map((f) => f.name), readRollup: async (url) => {
           const rollup = await deps.readCiRollup!(url);
           pendingFixChecks = pendingQualityGateNames(rollup, opts.requiredContexts);
+          judgePendingChecks = pendingChecksForJudge(rollup, judgePendingChecks);
           return rollup;
         } }
         : undefined,
@@ -4838,7 +4848,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       } else {
         const input = await buildFixProgressInputWithHostedProofs({ taskId: opts.taskId, prNumber,
           ciFailures: currentCiFailures, reviewFailures: currentMergeConflict === undefined && !noReviewYet ? review.criteria : undefined,
-          headSha: currentPrHeadSha, currentRed, ledger,
+          headSha: currentPrHeadSha, currentRed, pendingChecks: judgePendingChecks, ledger,
           strikesSpent: Math.max(strikes, priorStrikesFor([...persisted, ...roundRows], opts.taskId,
             strikeRegimeForDispatch(review.criteria), review.headSha)),
           operatorAnswer: opts.constraint, formerCeiling: retriggers >= retriggerCap ? retriggerCap : opts.strikeCap,
@@ -4854,7 +4864,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         judgmentLink = { input_key, ...(judged_at === undefined ? {} : { judged_at }) };
         deps.log(judged.receipt.step, { pr_number: prNumber, head_sha: currentPrHeadSha, site,
           parked_reason: input.parkedReason, former_ceiling: input.formerCeiling, red_class: input.redClass,
-          round_count: input.rounds.length, signals: input.signals, ...decision, ...judged.receipt });
+          round_count: input.rounds.length, signals: input.signals, ...pendingChecksField(input), ...decision, ...judged.receipt });
         const redesign = newFindingsRedesignReason(decision, input.signals);
         if (redesign !== undefined) return standDownForRedesign(redesign);
       }
@@ -8909,6 +8919,7 @@ export async function fixCommand(
   const checksState = checksStateFromRollup(raw.statusCheckRollup, requiredContexts);
   const ciGateSource = resolveCiGateRequiredSource({ owner, repo }, { self, selfRoot: repoRoot, configRoot: config.root });
   const ciGateRequired = readCiGateRequiredNames(ciGateSource, log);
+  const postedGates = ciGateRequired.length > 0 ? readPostedGates(ciGateSource, log) : [];
   const redRequiredChecks = redQualityGateNames(raw.statusCheckRollup, ciGateRequired);
   const falsePositive = ledger.some(row => row.step === CODE_SCANNING_FALSE_POSITIVE_STEP &&
     row.pr_number === raw.number && row.head_sha === raw.headRefOid);
@@ -8959,6 +8970,7 @@ export async function fixCommand(
     codeqlHeadAlerts,
     redRequiredChecks,
     pendingRequiredChecks: pendingQualityGateNames(raw.statusCheckRollup, ciGateRequired),
+    judgePendingChecks: pendingQualityGateNames(raw.statusCheckRollup, ciGateRequired, postedGates),
     mergeConflictSource: undefined,
   };
 

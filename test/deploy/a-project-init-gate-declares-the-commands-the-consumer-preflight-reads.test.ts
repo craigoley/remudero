@@ -90,10 +90,10 @@ test("W1-T16292 criterion 4: preflight still refuses unknown targets and missing
 });
 
 test("W1-T16292 criterion 4: Python and .NET workflows are byte-identical to the baseline", () => {
-  // SHA-256 of buildProjectInit's ci.yml on origin/main at 0cc8cd80d3.
+  // SHA-256 of buildProjectInit's ci.yml, last changed by W1-T18681 (pinned actions, a time limit, and a newer push cancels the older run).
   const baseline = {
-    python: "829b46fc613179899db1ae0fcdaea0166a18d3f5d9c814a463a88df10814cb91",
-    dotnet: "a51e9ab164c8058464a4271ba8a17174fe514c2accc15cca1fdcffcea9b3af79",
+    python: "6858a76240bd4395ce9e4a4cd7c24bebdc1f999577b5601ad2b6fdc48f7f68e3",
+    dotnet: "381e20a67c7e2f66ea2752d44e7700e5039b6d796ac36a56055ec1a0c6a33aa7",
   } as const;
   for (const profile of ["python", "dotnet"] as const) {
     assert.equal(createHash("sha256").update(generatedCi(profile)).digest("hex"), baseline[profile], profile);

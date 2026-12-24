@@ -105,3 +105,11 @@ test("W1-T18274: one changed statement in a temp copy of status.ts fails the tok
   assert.notEqual(mutated, source, "the control must change one statement");
   assert.throws(() => compareCopy(mutated), /executable tokens are unchanged\nfirst difference at index \d+/);
 });
+
+test("status.ts keeps the whole sentences that a comment compression had cut", () => {
+  const comments = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8").replace(/\n\s*(?:\*|\/\/)\s*/g, " ");
+  for (const sentence of [
+    'NOT SET BY AN INJECTED READER, so `undefined` reads as "did not report presence", never "absent".',
+    "THAT BELIEF IS FALSE — registration stops a step being shed COMPLETELY and says nothing about the per-step row cap, so older credit leaves the live file,",
+  ]) assert.ok(comments.includes(sentence), sentence);
+});

@@ -29,7 +29,7 @@ test("project init --write: every generated file lands on disk with the generato
     assert.ok(written.includes(".remudero/principles.yaml"));
     for (const [rel, content] of expected) assert.equal(readFileSync(join(dir, rel), "utf8"), content);
     const protection = JSON.parse(readFileSync(join(dir, ".remudero/branch-protection.json"), "utf8"));
-    assert.deepEqual(protection.required_status_checks.contexts, ["ci-gate", "remudero-review"]);
+    assert.deepEqual(protection, generated.branchProtection);
   });
 });
 

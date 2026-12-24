@@ -42,6 +42,21 @@ test("W1-T5351: a task whose files list a path under .github/workflows/ is decli
   assert.equal(drain.nextRunnable(planOf(wf), NONE_MERGED, opts), undefined);
 });
 
+test("a closed task that edits a workflow is named retired or blocked, never as waiting for an operator build", () => {
+  const withdrawn: Task = { ...shard("W1-T9111", WORKFLOW_FILES), status: "blocked", retirement: "withdrawn" };
+  const blocked: Task = { ...shard("W1-T9112", WORKFLOW_FILES), status: "blocked" };
+  const queued = shard("W1-T9113", WORKFLOW_FILES);
+  const filtered: Array<[string, string]> = [];
+  const routed: string[] = [];
+  const opts = {
+    onFiltered: (t: Task, reason: string) => filtered.push([t.id, reason]),
+    onOperatorBuildRouted: (t: Task) => routed.push(t.id),
+  } as drain.NextRunnableOpts;
+  assert.deepEqual(drain.runnableCandidates(planOf(withdrawn, blocked, queued), NONE_MERGED, 4, opts), []);
+  assert.deepEqual(filtered, [["W1-T9111", "retired"], ["W1-T9112", "blocked"], ["W1-T9113", "operator-build"]]);
+  assert.deepEqual(routed, ["W1-T9113"], "only the queued task is routed to a person");
+});
+
 test("W1-T5351: an operator-released id is still declined — release lifts verify: human, not the App's missing permission", () => {
   const human = shard("W1-T9103", "[./.github/workflows/release.yml]", "human");
   const auto = shard("W1-T9104", WORKFLOW_FILES);

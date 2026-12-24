@@ -50,7 +50,14 @@ a trial; a dearer one raises one operator ask with both prices; one with no pric
 names each routed candidate Anthropic has retired. The rows are `model.successor.read`, `.refused` and
 `.alerted` with source `claude-docs`, and the last reading is `state/claude-release-watch.json`. When
 either page has no row for a routed lead, the whole reading is refused: a moved table never reads as
-"nothing new". Astra and Fable stay human-gated and are never reported as a release to trial.
+"nothing new". A model marked Legacy is read like any other. A row with a state word the watch does not know is recorded
+with `state: "unknown"` and starts nothing, and a page where no row has a known word is refused. Astra and Fable stay human-gated and are never reported as a release to trial.
+
+**A model a task waits for is noticed when it arrives.** Some Azure models are open to approved accounts only. The same
+daily read of the account's catalog compares it with `plan/wanted-models.yaml` in the private plan repository, where each
+entry names the waiting task, the model and a control model the account is known to list. A listed model raises one ask
+that names only the task. While the control is missing or an account is unreadable, the answer is `unknown`, never "not
+listed". The rows are `model.successor.*` with source `wanted-models`; none carries a model name.
 
 **A same-price Claude release is adopted by the fleet itself.** The `model-adoption` garden
 (`src/lib/model-adoption-gardener.ts`) reconciles `.remudero/mounts.yaml` and

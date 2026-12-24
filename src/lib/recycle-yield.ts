@@ -58,7 +58,7 @@ const recorded = new WeakSet<AbortSignal>();
  *
  * WHY A LANE-LESS RUN. The recycle's drain waits for a lane-less worker for as long as it lives, and
  * the retro, which gates nothing, held whole recycles to their refusal. W1-T17788 adds one lane-holding reader: a build,
- * only while its pre-open gate runs. Workers, fix rounds and reviews keep their own handling.
+ * only while its pre-open gate runs. W1-T18712 adds a trial's pair, whose sealed copies are lane-less too. Workers, fix rounds and reviews keep their own handling.
  */
 export function recycleYieldSignal(root: string, opts: RecycleYieldSignalOptions = {}): AbortSignal {
   const controller = new AbortController();

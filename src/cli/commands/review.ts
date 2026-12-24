@@ -68,7 +68,7 @@ import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
-import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
+import { ghUnauthorizedError, holdReviewRunLive, keepReviewClaimRenewed, renewReviewClaimOnGitHub, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { countingProofWaits, REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, reviewProofWaits, watchReviewerCheckout } from "../../lib/review.js";
 import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/review.js";
@@ -2086,6 +2086,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   onPhase?: (phase: string) => void;
   /** W1-T10269: judge, then stop before any arm, status or comment — the reviewer-health shadow. */
   shadow?: boolean;
+  /** W1-T18708: the head a comparison shadow judges after its pull request has moved on, in place of the one GitHub names now. */
+  comparedHeadSha?: string;
   /** W1-T12145: a calibration case review. Its shadow judge never starts, so a case spends nothing outside the pass's
    *  idle gate and evaluator cap. */
   calibrationCase?: boolean;
@@ -2271,7 +2273,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   const { owner, repo, prUrl, task, report, log: writeRow, say } = args;
   const laneSignal = currentReviewSignal();
   const signal = args.signal && laneSignal ? AbortSignal.any([args.signal, laneSignal]) : args.signal ?? laneSignal;
-  const headSha = await readHeadShaRest(prUrl);
+  const headSha = args.shadow && args.comparedHeadSha !== undefined ? args.comparedHeadSha : await readHeadShaRest(prUrl);
   // W1-T15782: every review.reviewer row this review writes names its pull request and head, whichever site writes it;
   // the duration-tail stop's row was the one the per-site spreads missed (32 of 887 rows, 2026-12-03..05).
   const log: typeof writeRow = (step, extra) =>
@@ -3896,6 +3898,11 @@ export async function refreshReviewSubjectInstallAsync(
   await Promise.all(escalations);
 }
 
+/** One commit by its sha. GitHub serves a commit that a pull request once held after its branch moves or is rewritten. */
+export async function fetchReviewCommit(repoDir: string, sha: string): Promise<void> {
+  await hostWorktreeGitAsync(repoDir, ["fetch", "--quiet", "--no-write-fetch-head", "origin", sha]);
+}
+
 /** Result of {@link materializeReviewWorktree}: either a usable path, or a
  * clean workspace (nothing left behind) plus the named reason it failed. */
 export type MaterializeReviewWorktreeResult =
@@ -4109,6 +4116,9 @@ export interface ReviewCommandDeps {
   /** W1-T913: injectable so a test can observe the pending post without a real `gh` spawn — see
    *  `postReviewPending`'s call site below. Defaults to the real {@link postReviewPending}. */
   postReviewPending?: typeof postReviewPending;
+  /** W1-T18701: keeps this command's claim renewed on GitHub until the returned call. Off under the test runner unless
+   *  injected; otherwise {@link claimRenewalForLogin} decides. */
+  renewClaim?: RenewReviewClaim;
   /** W1-T17997 test seam: the trusted read of a posted verdict's record. Default {@link readReviewEvidenceRecord}. */
   readReviewEvidenceRecord?: typeof readReviewEvidenceRecord;
   /** REST reader for the pending claim's combined status and newest history entry. */
@@ -4116,6 +4126,8 @@ export interface ReviewCommandDeps {
   /** W1-T2511: fetch before criteria resolution. {@link ReviewWorktreeDeps.fetch} uses the same
    * default, so materialization can repeat a successful fetch without another full fetch. */
   fetchHead?: (repoDir: string, prNumber: number, headSha?: string) => unknown;
+  /** W1-T18708: fetch one commit that the pull request may no longer hold. Default {@link fetchReviewCommit}. */
+  fetchCommit?: (repoDir: string, sha: string) => unknown;
   /** The CLI verb defaults to semantic through operatorReviewArgs; internal callers that pass no flag stay deterministic. */
   executionMode?: "deterministic" | "semantic";
   /** Providers to avoid on a re-admitted review after a reviewer-unavailable result. */
@@ -4484,6 +4496,16 @@ export async function withMaterializedWorktree<T>(
   }
 }
 
+type RenewReviewClaim = (claim: Omit<Parameters<typeof renewReviewClaimOnGitHub>[0], "io" | "lockOpts">) => () => void;
+
+/** W1-T18701: a review that posts under a person's login keeps its claim renewed. The fleet's own app does not need it: its
+ *  reviews write their heartbeats into the ledger the sweep reads. */
+export function claimRenewalForLogin(env: NodeJS.ProcessEnv): RenewReviewClaim | undefined {
+  if (env.GH_APP_ID) return undefined;
+  return (claim) => keepReviewClaimRenewed(() => renewReviewClaimOnGitHub(claim),
+    (reason) => console.log(`rmd review: the claim on ${claim.sha.slice(0, 7)} was not renewed — ${reason}`));
+}
+
 /** W1-T16993: `rmd review`'s default reviewer-code reading, of the harness checkout even when `--repo-root` names a product.
  *  W1-T17931: it judges the code this process loaded. A daemon's checkout can move under it, and a reading of that HEAD
  *  called old code fresh, ran the review here and signed its verdict with the newer commit. */
@@ -4617,17 +4639,23 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // carried from here to the record: a checkout moved during the review never stands in for the code that judged.
   const loadedAtStart = recordOnlyPath !== undefined ? (deps.loadedCodeSha ?? codeShaAtLoad)() : null;
   // W1-T15448: a shadow pinned to a head judges that head or nothing. GitHub can advance an open pull request after
-  // the live review it shadows posted, and this command reads the CURRENT head, so a moved head is declined unjudged.
+  // the live review it shadows posted, and this command reads the CURRENT head. W1-T18708: a comparison shadow then
+  // judges its own head, with that head's commit and diff, and records the comparison only. A record-only review, whose
+  // decision another host posts, still judges nothing.
   const pinnedHead = shadow ? flagValue(rest, CALIBRATION_HEAD_FLAG) : undefined;
+  const judgesMovedHead = pinnedHead !== undefined && /^[0-9a-f]{40}$/i.test(pinnedHead) && pinnedHead !== view.headRefOid && recordOnlyPath === undefined;
   if (pinnedHead !== undefined && pinnedHead !== view.headRefOid) {
     appendLedger(ledgerPathFor(loadConfigDep()), {
       run_id: runId, task_id: `PR-${view.number}`, lane: "review", step: reviewerShadowStep(REVIEW_SHADOW_HEAD_MOVED_STEP, true),
-      pr_number: view.number, pinned_head_sha: pinnedHead, current_head_sha: view.headRefOid,
+      pr_number: view.number, pinned_head_sha: pinnedHead, current_head_sha: view.headRefOid, judged: judgesMovedHead,
       ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId }),
     });
-    console.log(`rmd review: PR #${view.number} moved from ${pinnedHead} to ${view.headRefOid}; the pinned shadow judged nothing`);
-    exit.as("shadow-head-moved");
-    return 2;
+    if (!judgesMovedHead) {
+      console.log(`rmd review: PR #${view.number} moved from ${pinnedHead} to ${view.headRefOid}; the pinned shadow judged nothing`);
+      exit.as("shadow-head-moved");
+      return 2;
+    }
+    view.headRefOid = pinnedHead;
   }
   const startPhasesStep = reviewerShadowStep("review.start_phases", shadow);
   const inputDigest = reviewInputDigest(view.headRefOid, body);
@@ -4792,6 +4820,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const fetchHeadStartedAt = systemClock.now();
   try {
     await fetchHead(subjectRepoDir, view.number, view.headRefOid);
+    // A rewritten branch no longer holds the pinned commit, so it is fetched by its own sha.
+    if (judgesMovedHead) await (deps.fetchCommit ?? fetchReviewCommit)(subjectRepoDir, view.headRefOid);
     recordStartPhase("fetch_head", fetchHeadStartedAt);
   } catch (e) {
     recordStartPhase("fetch_head", fetchHeadStartedAt, e ?? "thrown");
@@ -5084,6 +5114,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     host.reviewWorkerLockId(runId), { run_id: runId, reclaim: false });
   // W1-T15804: declared outside the try so the catch below sees whether this command's own claim posted.
   let claimPosted = false;
+  let stopRenewing: (() => void) | undefined;
   let worktreeAwaitingReview: string | undefined;
   try {
     let claimHeld: string | undefined;
@@ -5158,6 +5189,9 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       claimPosted = claim?.posted === true;
       // W1-T14872: the claim beats from its post; runReview's own beats follow from its first phase.
       if (claimPosted) log("review.heartbeat", { pr_number: view.number, head_sha: view.headRefOid, phase: "materialize" });
+      // W1-T18701: a review under a person's login runs where core reads no heartbeat, so its claim on GitHub is renewed.
+      const renewClaim = deps.renewClaim ?? (isTestRunner() ? undefined : claimRenewalForLogin(process.env));
+      if (claimPosted) stopRenewing = renewClaim?.({ owner, repo, sha: view.headRefOid, taskId: reviewKey, runId, ledgerPath });
       // The live sha comes from GitHub: keep only hex digits before it reaches a log line.
       if (claim?.headMoved !== undefined) headMovedBeforeClaim = `the head moved from ${view.headRefOid.replace(/[^0-9a-f]/gi, "")} to ${claim.headMoved.replace(/[^0-9a-f]/gi, "")}`;
       else if (claim !== undefined) claimHeld = claim.passKept ? claim.reason : pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid);
@@ -5212,6 +5246,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     }
     const worktreePath = materialized.worktreePath;
     worktreeAwaitingReview = worktreePath;
+    if (judgesMovedHead && worktreePath === undefined) {
+      // The live review ran its proofs, so a keyword-only one is no comparison.
+      log("review.reviewer.skipped", { reason: "moved-head-unavailable", pr_url: view.url, pr_number: view.number, head_sha: view.headRefOid,
+        detail: materialized.failure.message });
+      exit.as("shadow-head-moved");
+      return 2;
+    }
     if (worktreePath !== undefined && recordedDecision === undefined) {
       const missing = await prepareReviewWorktreeDependencies(worktreePath, criteria, { owner, repo },
         (step, fields) => log(step, { pr_number: view.number, head_sha: view.headRefOid, ...fields }), signal);
@@ -5339,7 +5380,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             openTaskIds,
             ...(moverRemoval === undefined ? {} : { moverRemoval }),
             ...(shadow ? { shadow: true } : {}),
-            ...(recordOnlyPath === undefined ? {} : { diffSource: pinnedPrDiffSource({ owner, repo,
+            ...(judgesMovedHead ? { comparedHeadSha: view.headRefOid } : {}),
+            ...(recordOnlyPath === undefined && !judgesMovedHead ? {} : { diffSource: pinnedPrDiffSource({ owner, repo,
               baseSha: prBaseSha(raw), headSha: view.headRefOid,
               repoRoot, ...(deps.pinnedDiffExec === undefined ? {} : { exec: deps.pinnedDiffExec }) }) }),
             ...(calibrationCase ? { calibrationCase: true } : {}),
@@ -5527,6 +5569,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     return endClaimOnThrow(e, claimPosted, { ledgerPath, runId, taskId: reviewKey, prUrl: view.url, headSha: view.headRefOid,
       reviewInputDigest: inputDigest, reviewAttemptId });
   } finally {
+    stopRenewing?.();
     try {
       if (worktreeAwaitingReview !== undefined) await withMaterialized(worktreeAwaitingReview, subjectRepoDir, async () => {});
     } finally {

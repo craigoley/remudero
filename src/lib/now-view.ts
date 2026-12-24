@@ -600,6 +600,11 @@ interface ClosedHalf {
 const sharedBoardSnapshots = createBoardSnapshotReader();
 const closedHalves = new WeakMap<SharedBoardSnapshotRows, ClosedHalf>();
 
+/** A gateway keeps the rows it was built over, so a reader that keeps one keeps its parse from being repeated. */
+const gatewayRows = new WeakMap<GitHub, SharedBoardSnapshotRows>();
+/** W1-T18665: gives back this thread's parsed board snapshots that no view keeps a gateway over. */
+export const releaseBoardSnapshots = (): void => sharedBoardSnapshots.release();
+
 function closedHalfOf(rows: SharedBoardSnapshotRows): ClosedHalf {
   const hit = closedHalves.get(rows);
   if (hit) return hit;
@@ -624,7 +629,8 @@ export function snapshotGithub(
   root: string, owner: string, repo: string, clock: Clock = systemClock,
   opts: { refuseIncomplete?: boolean; read?: (root: string, owner: string, repo: string) => SharedBoardSnapshotRows } = {},
 ): { github: GitHub; generation: string; content?: string; projectionKey?: string; source: Omit<ViewSource, "name">; unavailable?: string } {
-  const half = closedHalfOf((opts.read ?? sharedBoardSnapshots)(root, owner, repo));
+  const rows = (opts.read ?? sharedBoardSnapshots)(root, owner, repo);
+  const half = closedHalfOf(rows);
   const open = readOpenBoardSnapshot(root, owner, repo);
   const openRows = open.ok ? open.snapshot.rows.map(asBatched) : [];
   // An incomplete snapshot read as complete would say no PR ever merged; refused, the gateway reads failed instead.
@@ -649,6 +655,7 @@ export function snapshotGithub(
       },
     });
     half.gateway = { key, github };
+    gatewayRows.set(github, rows);
   }
   const source = unavailable !== undefined ? { asOf: null, state: "unavailable" as const, reason: unavailable } : snapshotSource(open.ok ? open.snapshot.savedAt : null, open.ok ? undefined : open.reason, clock.now());
   return { github: half.gateway.github, generation: snapshotFileGeneration(root, owner, repo, main), content, projectionKey: key, source, ...(unavailable !== undefined ? { unavailable } : {}) };

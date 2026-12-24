@@ -514,7 +514,7 @@ export function buildSweepEffects(
         ...reviewProviderProvenanceLedgerFields(resolveReviewProviderProvenance(readLedgerLines(deps.ledgerPath), key), key),
         review_attempt_id: reviewAttemptId, review_input_digest: pr.reviewInputDigest });
     }
-    const fallbackToFullReview = async (reason: string): Promise<number> => {
+    const fallbackToFullReview = async (reason: string, failedProofNowPasses?: true): Promise<number> => {
       deps.log("sweep.review_reuse_discrimination_fallback", {
         pr_number: pr.prNumber,
         head_sha: pr.headSha,
@@ -522,6 +522,7 @@ export function buildSweepEffects(
         effective_review_mode: fullReviewWithheld ? "none" : "full-review",
         fallback_reason: fullReviewWithheld ? `${reason}; admitted outside the review admission bound, so no full review this pass` : reason,
         ...(mode.kind === "full-review" ? {} : { judged_head_sha: mode.judgedHeadSha }),
+        ...(failedProofNowPasses === undefined ? {} : { failed_proof_now_passes: failedProofNowPasses }),
       });
       return runFullReviewFallback();
     };
@@ -549,6 +550,7 @@ export function buildSweepEffects(
       let worktreePath: string | undefined;
       let baseProof: BaseProofDir | undefined;
       let fallbackReason: string | undefined;
+      let failedProofNowPasses: true | undefined;
       let exitCode: number | undefined;
       let published: ReviewVerdict | undefined;
       try {
@@ -571,6 +573,7 @@ export function buildSweepEffects(
             const diff = await ghPrDiffAsync(pr.prUrl);
             const discriminated = await discriminateReviewReuseAsync({
               prior,
+              priorJudgedThisHead: priorRow?.head_sha === pr.headSha,
               target: { owner: deps.owner, repo: deps.repo },
               diff,
               report: pr.body ?? "",
@@ -587,6 +590,7 @@ export function buildSweepEffects(
             });
             if (!discriminated.ok) {
               fallbackReason = discriminated.reason;
+              failedProofNowPasses = discriminated.failedProofNowPasses;
             } else if (discriminated.verdict.state !== "success" && judgedCode.status !== "fresh") {
               // W1-T17884: only a pass is kept. A re-run that no longer passes is judged in full by the current code.
               fallbackReason = `prior-reviewer-code-${judgedCode.status}`;
@@ -690,7 +694,7 @@ export function buildSweepEffects(
         // The full review claims this head under its own run, so this run ends its claim first. A verdict or a hold that was
         // posted has already replaced the claim.
         await claim.release(fallbackReason);
-        return fallbackToFullReview(fallbackReason);
+        return fallbackToFullReview(fallbackReason, failedProofNowPasses);
       }
       if (published !== undefined) await armKeptPass(published);
       return exitCode ?? 1;
@@ -1785,6 +1789,8 @@ export function buildSweepLightHook(
       const openPrs = first.views;
       // A served list is older than the pass: a pass of any scope but boot acts on it as on the last good list.
       const onLastGoodList = first.fallback || (first.source === "tick_read" && scope?.scope !== "boot");
+      // W1-T18718: the boot pass may arm, so a list it was served guards its merges the same way. Its reviews stay unguarded.
+      const bootOnServedList = first.source === "tick_read" && scope?.scope === "boot";
       compares.retain(openPrs);
       const activePlan = planAccessor?.() ?? plan;
       const context = sweepPlanContext(activePlan, join(config.root, "state"));
@@ -1801,13 +1807,13 @@ export function buildSweepLightHook(
         policy,
         feedbackLandingStateRoot: config.root,
         ciGateSource,
-        ...(onLastGoodList ? mergeAtListHead(new Map(openPrs.map((pr) => [pr.prNumber, pr.headSha])), ledgerPath) : {}),
+        ...(onLastGoodList || bootOnServedList ? mergeAtListHead(new Map(openPrs.map((pr) => [pr.prNumber, pr.headSha])), ledgerPath) : {}),
       }));
       // W1-T1211: ONE read per tick. `readLedgerLines` is the same reader every other rung in this
       // file uses, and the in-flight ids come from lock FILENAMES — no pid probe, no lock content.
       // W1-T9808: after a restart latched, a fix that would outlast the drain's time left closes the fix rung.
       let fixAdmitted = lightPassFixAdmitted(scope);
-      // W1-T11510: an interphase-review pass may arm through the ordinary pass's guarded path; no other review-only scope may.
+      // W1-T11510: a review-only pass whose scope may arm does so through the ordinary pass's guarded path.
       const armAdmitted = lightPassArmAdmitted(scope);
       let fixRungAllowed = timing.run(() => fixAdmitted && fixRungAllowedBesideInFlight(
         readLedgerLines(ledgerPath),
@@ -1824,6 +1830,7 @@ export function buildSweepLightHook(
       // that may arm forms them too, so its ready head takes the same compare read and the same held batches.
       const readyPrs = !armAdmitted ? [] : openPrs.filter((pr) =>
         pr.isDraft !== true && pr.checksState === "green" && pr.reviewState === "success");
+      const readyNumbers = new Set(readyPrs.map((pr) => pr.prNumber));
       // The one head-contract refresh selection is read after the whole-snapshot refresh decisions below. W1-T17738: its
       // answer is used only for a blocked-fixable head, so only the batch of the other heads carries it and waits for it.
       type HeadContractRefresh = Awaited<ReturnType<typeof lightPassHeadContractRefresh>>;
@@ -1854,7 +1861,8 @@ export function buildSweepLightHook(
           // W1-T11510: a held head that derives another disposition keeps its scope's own stand-down text.
           ...(mergeHold !== undefined ? { standDownReasonFor: (d: Disposition) => d === "mergeable"
             ? mergeHold : scopeDeps.standDownReasonFor?.(d) } : {}),
-          readLiveStateAtAct: onLastGoodList ? headReadOrStandDown(effects.readLiveState) : effects.readLiveState,
+          readLiveStateAtAct: onLastGoodList || (bootOnServedList && passPrs.every((pr) => readyNumbers.has(pr.prNumber)))
+            ? headReadOrStandDown(effects.readLiveState) : effects.readLiveState,
           ...(onLastGoodList ? { guardEveryHeadAtAct: true } : {}),
           snapshotOpenPrs: openPrs,
           // W1-T11153: a refill re-reads the open PRs. One tick's snapshot is split into batches, each with its
@@ -1890,7 +1898,6 @@ export function buildSweepLightHook(
         else await timing.run(() => runBatches([passed]));
         return;
       }
-      const readyNumbers = new Set(readyPrs.map((pr) => pr.prNumber));
       const ordinaryPrs = openPrs.filter((pr) => !readyNumbers.has(pr.prNumber));
       // Publish ordinary eligibility now. The action batch follows the whole-snapshot refresh
       // decisions, so its ledger rows cannot change which held or armed head gets refreshed.

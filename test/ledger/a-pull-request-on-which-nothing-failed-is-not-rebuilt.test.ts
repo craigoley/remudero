@@ -70,6 +70,11 @@ async function fixture(t: TestContext, over: Partial<OpenPrView> = {}) {
     readLiveState: (candidate: OpenPrView) => ({ ok: true, state: "OPEN", headSha: candidate.headSha }),
     arm: () => "armed", updateBranch: () => "updated",
     close: (_candidate: OpenPrView, reason: string) => { calls.closed.push(reason); },
+    withRebuildCloseFence: async (_pr: OpenPrView, _head: string, writeNote: () => boolean, close: () => Promise<void>) => {
+      if (!writeNote()) return { closed: false };
+      await close();
+      return { closed: true };
+    },
     dispatchFix: () => { calls.fixed++; },
     escalate: (_candidate: OpenPrView, reason: string) => { calls.asked.push(reason); },
     postReview: async () => { calls.reviewed++; await cappedReview(`review-again-${calls.reviewed}`); },

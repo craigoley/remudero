@@ -432,7 +432,6 @@ export interface CodexModelDecision {
    * {@link capabilityFallbackReason} to the lane that downgraded. */
   requestedModel?: string;
   /** W1-T3097: present ONLY for an unreadable capability table; see {@link resolveCodexCapability}.
-   * A loaded table with no model row uses the documented "balanced" default without a reason.
    * Keep read failure distinct from policy when attributing `served_model`. */
   capabilityFallbackReason?: CodexCapabilityFallbackReason;
   /** W1-T3958: the routing-pool-v1 receipt, present only when the read was given a pool. */
@@ -698,6 +697,16 @@ export function providerEligibility(capacity: ProviderCapacity, reservePercent: 
     return { eligible: true, lane: "codex-credits", headroomPercent };
   }
   return { eligible: false, reason: "below-reserve", headroomPercent };
+}
+
+/** The reserve at which a model comparison (a sealed build pair, a second review) stops: 5 points before ordinary work does (W1-T18697). */
+export const comparisonReservePercent = (reservePercent: number): number => reservePercent + 5;
+
+/** Whether a subscription has room for a comparison. Its curve is one rung whatever the reset: the reserve that ordinary work may spend in a
+ *  window's last day is never a comparison's. A caller also refuses a verdict that names a lane, which is credits and not headroom. */
+export function comparisonEligibility(capacity: ProviderCapacity, reservePercent: number): ProviderEligibility {
+  const reserve = comparisonReservePercent(reservePercent);
+  return providerEligibility(capacity, reserve, { nowMs: 0, policy: [{ maxHoursToReset: Infinity, limitPct: 100 - reserve }] });
 }
 
 /** W1-T4617: record selection probability for outcome weighting. One uniform draw uses FNV-1a
@@ -2096,8 +2105,6 @@ export async function readCodexRuntime(
     const cancelDeadline = loopAvailableDeadline(systemClock, timeoutMs, () => {
       const malformed = malformedStdoutLines > 0 ? `; malformed app-server stdout: ${malformedStdoutLines} line(s)` : "";
       // THE DEADLINE OVERRAN => WE STALLED, NOT THE APP-SERVER. See CODEX_DEADLINE_OVERRUN_MS.
-      // The child's reply may be sitting unread in the poll queue right now; this exchange
-      // observed nothing about Codex and must not be reported as evidence against it.
       const elapsedMs = monotonicNow() - deadlineSetAt;
       if (malformedStdoutLines === 0 && elapsedMs >= timeoutMs + CODEX_DEADLINE_OVERRUN_MS) {
         // Timers run before the poll phase that delivers child stdout. Give a reply already
@@ -3800,18 +3807,6 @@ function codexSpawnEnv(config: Config, args: CodexSpawnEnvArgs, nativeCacheRoot?
     if (!/^ANTHROPIC_|^OPENAI_API_KEY$|^RMD_INSTANCE_REGISTRY$/.test(key)) env[key] = value;
   }
   // W1-T2800 — ASSIGNED AFTER `args.env` IS COPIED, AND FROM THE THREADED HOME ONLY.
-  //
-  // MEASURED against pinned codex-cli 0.152.0, with a sentinel exported only from `$HOME/.bashrc`
-  // and this function's own filter plus `shell_environment_policy.exclude` both in force:
-  // `/proc/self/environ` in the child carried ZERO ANTHROPIC keys and a bare `env` (no shell)
-  // carried zero — BOTH EXCLUSIONS HELD — while the worker's SHELL-VISIBLE value was the
-  // sentinel. Plain `bash -c` under the same HOME without Codex read empty, which is the
-  // discriminating control. The exclusions act at the PROCESS BOUNDARY and cannot stop a shell
-  // that re-reads the value FROM DISK afterwards; only a redirected HOME whose rc files are blank
-  // can. Removing `.bashrc` closed the leak and restoring it re-opened it.
-  //
-  // So neither exclusion above is wrong and neither is edited here — this is the missing THIRD
-  // boundary, not a replacement for the two that already work.
   env.HOME = args.workerHome;
   if (nativeCacheRoot !== undefined) env.SWC_NATIVE_BINDING_CACHE = nativeCacheRoot;
   if (args.zdotdir !== undefined) env.ZDOTDIR = args.zdotdir;
@@ -4151,15 +4146,9 @@ function codexExecArgs(args: CodexSpawnArgs, config: Config, selection?: Pick<Pr
     "-c", 'shell_environment_policy.exclude=["CODEX_HOME","OPENAI_API_KEY","ANTHROPIC_API_KEY"]',
     ...(nativeCacheRoot === undefined ? [] : ["-c", `shell_environment_policy.set.SWC_NATIVE_BINDING_CACHE=${JSON.stringify(nativeCacheRoot)}`]),
     // W1-T3135/W1-T3267 — THE CODEX LANE'S PROJECT-DOC ROUTE, AND BOTH FLAGS OR NEITHER.
-    // The generated AGENTS.md is the preferred, compact index; CLAUDE.md stays in the same list as
-    // the maintained fallback for a checkout that lacks the generated file. The cap is unchanged:
-    // without it, a fallback to CLAUDE.md can still truncate at Codex's smaller default. Falsifiers
-    // for the cap and fallback live in test/the-codex-lane-auto-loads-no-doctrine.test.ts and
-    // test/a-dispatched-codex-worker-loads-the-whole-file.test.ts.
     "-c", 'project_doc_fallback_filenames=["AGENTS.md","CLAUDE.md"]',
     "-c", `project_doc_max_bytes=${CODEX_PROJECT_DOC_MAX_BYTES}`,
     // W1-T15260: with no .git at or above cwd, disable the walk; Codex still reads cwd's instructions.
-    // A checkout subfolder (no .git in cwd itself) keeps the walk, exactly as before.
     ...(hasGitMarkerAtOrAbove(args.cwd) ? [] : ["-c", "project_root_markers=[]"]),
   ];
   // W1-T2748 narrows W1-T2754's trust bypass to the two call-site properties that make it safe:
@@ -4264,10 +4253,6 @@ async function withPrivateRegistryCodexProfile<T>(
       }
     }
     // A positive public read scope must never include the selected source or its invocation artifact.
-    // The file-backed profile alone was insufficient in a real exec tool call; the same public-only
-    // policy is therefore also supplied through supported CLI overrides. Neither surface names private paths.
-    // --add-dir also expands :workspace_roots. Its verified cache grant must remain disjoint
-    // from both private inputs, even though the public-only profile never names those inputs.
     const executableReads = codexPrivateProfileExecutableReads(resolveCodexBin(config), realpathSync(codexHome(config)));
     const grantRoots = nativeCacheRoot === undefined ? [...roots, ...executableReads]
       : [...roots, ...executableReads, directory(nativeCacheRoot)];
@@ -5466,8 +5451,6 @@ export function openWeightUtcDay(atIso: string): string {
 }
 
 /** One day's committed allowance. Unknown requests count at their full reservation.
- * Identity binds new receipts to their request, attempt, provider endpoint and deployment.
- * Rated usage and known unbilled refusals remain separate from invoice cash (W1-T10954).
  */
 export interface OpenWeightAllowanceState {
   utcDay: string;
@@ -6401,10 +6384,6 @@ export class OpenWeightUnlistedCheckError extends RmdError {
 }
 
 /** Fixed argv only: the model selects a NAME and supplies no arguments, including paths.
- * Containment via {@link openWeightContainedPath} did not satisfy CodeQL's command provenance
- * check; keep arguments internally derived (.github/codeql/codeql-config.yml excludes only tests).
- * W1-T6091: {@link openWeightUnitTestPlan} must append an explicit harness-selected suite list
- * from {@link selectOpenWeightUnitTestSuites}; consumer trees use changed tests/basename matches.
  * This is only the prefix: the model cannot scope unit_test itself. */
 export function openWeightCheckArgv(check: unknown, paths: unknown, cwd?: string): string[] {
   if (typeof check !== "string" || !Object.prototype.hasOwnProperty.call(OPENWEIGHT_CHECKS, check)) {

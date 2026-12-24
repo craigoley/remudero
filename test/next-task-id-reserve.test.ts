@@ -444,3 +444,23 @@ test("W1-T13824 criterion 4: the destination batch gets the bound readBlobsAtRef
   assert.equal(batch.maxBuffer, batch.bytes, "the batch bound is exactly the bytes git wrote");
   assert.deepEqual(calls.map(call => call.maxBuffer), [undefined, undefined, undefined, undefined]);
 });
+
+// W1-T18554: an approval parsed every record of the private plan (2.7 CPU seconds, 230 MiB) to learn its ids.
+test("W1-T18554 criterion 1: the ids of the plan destination are read without parsing its records, and an id declared twice still refuses", async t => {
+  const idsOf = async (shards: Record<string, string>): Promise<string[]> => {
+    const origin = gitRepo({ bare: true, scope: t }), seed = gitRepo({ scope: t }), root = gitRepo({ scope: t });
+    mkdirSync(join(seed.dir, "plan", "tasks.d"), { recursive: true });
+    writeFileSync(join(seed.dir, "plan", "tasks.yaml"), "[]\n");
+    for (const [name, text] of Object.entries(shards)) writeFileSync(join(seed.dir, "plan", "tasks.d", `${name}.yaml`), text);
+    seed.git("add", "plan"); seed.git("commit", "--quiet", "-m", "test: an ops plan");
+    seed.addRemote("origin", origin.dir); seed.git("push", "--quiet", "origin", "main");
+    const stateDir = join(root.dir, "state"); mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "plan-destination.json"), JSON.stringify({ repository: "fixture-owner/ops", kinds: [] }));
+    mkdirSync(join(root.dir, "repos"), { recursive: true });
+    root.git("clone", "--quiet", "--no-checkout", origin.dir, join(root.dir, "repos", "ops"));
+    return [...(await taskIdDestinationSnapshot({ destinationStateDir: () => stateDir, destinationPrFetch: async () => [] }))!.ids].sort();
+  };
+  // The second record's body is one the plan parser refuses, so a read that parses it answers nothing.
+  assert.deepEqual(await idsOf({ a: "- id: W1-T200\n  title: one\n", b: '- id: W1-T201\n  title: "never closed\n' }), ["W1-T200", "W1-T201"]);
+  await assert.rejects(idsOf({ a: "- id: W1-T200\n  title: one\n", b: "- id: W1-T200\n  title: two\n" }), /unreadable at plan/);
+});

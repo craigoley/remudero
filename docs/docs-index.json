@@ -140,6 +140,12 @@
       "grepHint": "Live fix preflight head move frequency"
     },
     {
+      "path": "docs/audits/followup-w1-t17463-head-moved-rate-48h.md",
+      "title": "Fix preflight head-moved rate, trailing 48 hours",
+      "summary": "",
+      "grepHint": "Fix preflight head-moved rate, trailing 48 hours"
+    },
+    {
       "path": "docs/audits/gardener-sealed-landing-last-test-hang-2026-12.md",
       "title": "Sealed-landing gardener final-test stall audit",
       "summary": "The final-test stall did not recur in eight matched runs, and its historical cause remains undetermined.",
@@ -476,6 +482,12 @@
       "grepHint": "Causes of the two fix-round push failures"
     },
     {
+      "path": "docs/fleet-standard.md",
+      "title": "The fleet standard",
+      "summary": "What every repository that Remudero manages must have. It is for whoever adds a repository, changes",
+      "grepHint": "The fleet standard"
+    },
+    {
       "path": "docs/forensics/README.md",
       "title": "Forensics",
       "summary": "This directory holds the measured forensic detail compacted out of source-file comments. Every",
@@ -576,6 +588,12 @@
       "title": "Forensics: scripts/clock-shift.mjs",
       "summary": "Every measured fact, incident and design argument the comments in `scripts/clock-shift.mjs` used",
       "grepHint": "Forensics: scripts/clock-shift.mjs"
+    },
+    {
+      "path": "docs/forensics/codeql-file-access-to-http.md",
+      "title": "CodeQL `js/file-access-to-http`: the ten open alerts",
+      "summary": "This page classifies ten alerts of the CodeQL rule `js/file-access-to-http`. For each one it names",
+      "grepHint": "CodeQL `js/file-access-to-http`: the ten open alerts"
     },
     {
       "path": "docs/forensics/codex-subscription-notional-cost.md",
@@ -1736,6 +1754,12 @@
       "grepHint": "Historical fix.push_failed correlation with the retained-commit lease defect"
     },
     {
+      "path": "docs/recon/fix-round-security-verdict-sites.md",
+      "title": "Fix round: security-policy verdict and no-log cause — sites on main",
+      "summary": "Read-only recon (W1-T18690). Lines are as of this worktree's HEAD (94c935cc51) and drift; every site below still holds.",
+      "grepHint": "Fix round: security-policy verdict and no-log cause — sites on main"
+    },
+    {
       "path": "docs/recon/followup-w1-t16119-ops-blob-move-receipt.md",
       "title": "W1-T16119 acceptance proof and move receipt",
       "summary": "Comparison result: the checkpoint's hash mismatch is confirmed and explained.",
@@ -1830,6 +1854,12 @@
       "title": "Review finding identity and anchor/category dedup across modules",
       "summary": "Finding receipts, cross-round lineage, fix-progress anchors and cross-task classes answer different identity questions.",
       "grepHint": "Review finding identity and anchor/category dedup across modules"
+    },
+    {
+      "path": "docs/recon/review-scope-open-pr-overlap.md",
+      "title": "Review-scope file overlap for PRs #22792 and #22874 (W1-T18657)",
+      "summary": "Read on 2026-12-24 (git reads at 13:07:11Z) from host `5a905ed758c9`.",
+      "grepHint": "Review-scope file overlap for PRs #22792 and #22874 (W1-T18657)"
     },
     {
       "path": "docs/recon/rmd-instance-registry-has-two-meanings.md",

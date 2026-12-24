@@ -175,7 +175,7 @@ real self-sync re-exec sets on its own child, so it skips the whole check, not e
 | `rmd digest [--since <iso>] [--dry-run]` | Roll up the ledger since `<iso>` (default 24h ago) into one digest ping. |
 | `rmd digest-plist [--hour <h>] [--write]` | Generate the `launchd` unit for the daily `rmd digest` pulse (default 8am local). Loading it is an operator action. |
 | `rmd init [--tier <pro\|max5x\|max20x>] [--yes]` | Headless-safe first-run tier wizard. `--tier` wins outright; confident evidence writes with no prompt; a prompt fires **only** with a real TTY; a TTY-absent run never blocks (Standing rule 18). |
-| `rmd project init <repo> [--profile ts-node\|ts-web\|python\|dotnet] --coverage-pct <n> --branches-pct <n> --mutation-pct <n> --dup-pct <n>` | Fleet-inheritance onboarding: generates the target repo's whole gate stack with the given numbers as ratchet floors. Prints next steps; does not push/PR/arm protection itself. |
+| `rmd project init <repo> [--profile ts-node\|ts-web\|python\|dotnet] --coverage-pct <n> --branches-pct <n> --mutation-pct <n> --dup-pct <n> [--private] [--live-url <https-origin>] [--write <abs-dir>]` | Fleet-inheritance onboarding: generates the target repo's whole gate stack to [the fleet standard](fleet-standard.md), with the given numbers as ratchet floors. Prints next steps and the points still open; does not push/PR/arm protection itself. |
 | `rmd onboard <target-dir> --phase inventory [--owner <o> --repo <r>]` | Phase 1 of the `rmd onboard` family (brownfield repo onboarding): a deterministic, no-LLM inventory of a target checkout — languages, build/CI systems, docs presence, branch-protection state, issue/milestone counts, test-signal presence. Read-only against the target + `gh api`; writes only `<target-dir>/plan/onboarding/inventory.json`. Phases 2-4 (recon, planning session, synthesis) are future work, not yet built. |
 | `rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>]` | Shadow only (W1-T12416): asks one decision model named in `decision_models` (.remudero/mounts.yaml) one typed question set about one input, in one budgeted cash request, then writes one `decision_answered` ledger row (each answer's probabilities, cost and latency) and prints it. No judge reads these answers yet. See docs/cli-reference.md. |
 | `rmd deploy [--reason <text>]` | Operator trigger for the deploy supervisor (human-gated): requests a fast-forward + daemon restart at the next idle gap, health-checked with rollback on failure. |
@@ -884,6 +884,41 @@ reading the ops repository, and its tasks and feedback are no longer seen on thi
 
 The doctrine page for a hand filing says which commands to run in the destination:
 [file from the operator checkout](../doctrine/plan-and-task-hygiene/file-from-the-operator-checkout.md).
+
+#### File a task without an id
+
+A session that cannot reserve a task id sends the record as feedback, and the host files it (W1-T17902).
+Add one feedback entry to the plan destination in an ordinary plan pull request:
+
+```yaml
+# plan/feedback/fb-1798000000000-ab12cd.yaml
+id: fb-1798000000000-ab12cd
+ts: 2026-12-24T12:00:00.000Z
+raw: file this task
+attachments: []
+origin: cli
+status: new
+proposal_pr: null
+task_draft: |
+  - title: The wave counter shows the current wave
+    repo: remudero
+    # and the rest of one complete record, with no id
+```
+
+The daemon's plan garden reads the entry once it is on main. It checks the draft, reserves the id, and
+files the record at `verify: human` for the machine-filing judge. The entry then answers in `draft_outcome`:
+
+| `status` | `draft_outcome` | What to do |
+|---|---|---|
+| `accepted` | the task id | Nothing. The judge rules on the task before it can start. |
+| `rejected` | why the draft was refused | Correct the draft and send it in a new entry. |
+| `new` | absent | It waits. `session_draft.waiting` in the ledger names the cause, and the host tries again. |
+
+- The host writes `id`, `origin`, `verify`, `author_class`, `status`, `attempts` and `risk_ruling`, whatever the
+  draft says. It keeps the draft's `risk` only when that is higher than the declared files earn.
+- A draft that sets `expedite`, `operator_build` or another field only the operator grants is refused.
+- A declared file must exist, unless it is a new test. Any other new file needs a filing by hand.
+- A host files only the drafts for its own repository. A draft that names another `repo` stays `new`.
 
 For a hand build of an existing ops task, run this from the code worktree with your task ID to
 save the pull request body before pushing:

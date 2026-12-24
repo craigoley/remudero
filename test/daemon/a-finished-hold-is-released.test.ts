@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { daemonHoldRelease } from "#src/cli/commands/daemon.js";
 import { fixedClock } from "#src/lib/clock.js";
@@ -10,6 +10,7 @@ import type { TaskFileInput, TaskFilesLandingResult } from "#src/lib/feedback-la
 import { mergedTaskIds } from "#src/lib/hold-readiness.js";
 import { HOLD_RELEASE_INTERVAL_MS, holdConditions, readHoldCondition, releasedRecordText, releaseFinishedHolds, startHoldRelease, type HoldPullRequest, type HoldReleasePorts } from "#src/lib/hold-release.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const NOW = Date.parse("2026-12-23T14:00:00Z");
 const record = (id: string, hold: string, status = "queued"): string => `- id: ${id}
@@ -229,6 +230,53 @@ test("W1-T18356 criterion 6: a released build whose pull request closed unmerged
     assert.deepEqual(w.rows, [{ step: "dispatch_hold.release", hold_task: "W1-T21", outcome: "build_closed", buildable: true, pr_number: 201 }]);
     assert.deepEqual(asked, [201, 202, 299, 299], "a settled answer is not asked again; an unread one is");
   } finally { w.close(); }
+});
+
+const closedBuild = (id: string, more = ""): string =>
+  record(id, more).replace("dispatch_hold: true  #", `hold_released: "2026-12-24: every condition is met (open:run-${id}-1 as remudero#201)"  #`);
+
+test("a retired task whose released build closed unmerged asks nobody anything", async () => {
+  const w = world({ "W1-T25-a.yaml": closedBuild("W1-T25", "  retirement: withdrawn  # shipped as W1-T26\n"), "W1-T27-b.yaml": closedBuild("W1-T27") });
+  try {
+    await releaseFinishedHolds(w.deps, new Map());
+    assert.deepEqual(w.reports.map((report) => report.taskId), ["HOLD:W1-T27:closed-build:201"], "only the task the fleet can still build");
+  } finally { w.close(); }
+});
+
+/** `boot` is one start of the daemon: new memory, the same state directory. `filed` holds the title of each question opened. */
+function restarts(t: TestContext, records: Record<string, string>) {
+  const w = world(records), stateRoot = ownedFixtureDir(t, "hold-questions").dir, filed: string[] = [];
+  t.after(w.close);
+  const boot = async (create = (title: string): string => `https://github.com/o/core/issues/${filed.push(title)}`): Promise<void> => {
+    const ports = daemonHoldRelease({ destination: w.deps.destination, openPullRequests: () => [], openPullRequestsReadAtMs: () => NOW, coreCheckout: w.core.dir,
+      stateRoot, owner: "o", repo: "core", ledgerPath: join(stateRoot, "ledger.ndjson"), runId: "run", log: () => {} }, {
+      fetch: async () => ({ state: "closed", merged_at: null }),
+      landTaskFiles: async (_root, inputs) => landing({ refused: inputs.map(({ relPath: path }) => ({ path, reason: "a rule refused it" })) }),
+      issues: { findOpen: async () => null, create: async (title: string) => create(title), comment: async () => {} } as never,
+    });
+    await releaseFinishedHolds(ports, new Map());
+  };
+  return { w, stateRoot, filed, boot };
+}
+
+test("a hold question that was filed is not asked again after the daemon restarts", async (t) => {
+  const { filed, boot } = restarts(t, { "W1-T27-b.yaml": closedBuild("W1-T27"), "W1-T18-closed.yaml": record("W1-T18", until("remudero#201")),
+    "W1-T19-ready.yaml": record("W1-T19", until("remudero#100")) });
+  await boot();
+  assert.deepEqual(filed.map((title) => /W1-T\d+/.exec(title)![0]).sort(), ["W1-T18", "W1-T19", "W1-T27"], "each kind of question is asked once");
+  await boot();
+  assert.equal(filed.length, 3, "its owner may have closed it, and nothing changed since");
+});
+
+test("a hold question that could not be filed, or whose memory is unreadable, is asked again", async (t) => {
+  const { stateRoot, filed, boot } = restarts(t, { "W1-T27-b.yaml": closedBuild("W1-T27") });
+  await boot(() => { throw new Error("HTTP 502"); });
+  assert.equal(filed.length, 0);
+  await boot();
+  assert.equal(filed.length, 1, "a question nobody received is still open");
+  writeFileSync(join(stateRoot, "hold-questions-asked.json"), "{ torn");
+  await boot();
+  assert.equal(filed.length, 2);
 });
 
 test("W1-T18356: no private catalog, or no hold in it, costs nothing", async () => {

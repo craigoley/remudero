@@ -309,6 +309,11 @@ function staleProofReplacementEvidence(taskId: string, r: StaleProofReplacement)
     `could not open a PR. The harness verified \`${r.newProof}\` fails at the merge base and passes at that head.`;
 }
 
+/** W1-T18677: what `refusedBuildToReopen` (refused-build-head.ts) asks of whoever corrects a refused proof. OBSERVED 2026-12-24:
+ *  a second edit reworded WRECK-T40's claim to fit its new proof, and the finished build was thrown away and built again. */
+export const FINISHED_BUILD_KEPT_NOTE =
+  "the finished build is kept and opened once the proof is corrected; a changed title or claim voids it, and the task is built anew";
+
 function staleProofReplacementComment(taskId: string, runId: string, r: StaleProofReplacement, at: string): string[] {
   return [
     `${REFUSAL_AMENDMENT_MARKER}${taskId}, run ${runId}, ${at}): the harness replaced a ${r.commentOnly ? "comment-only " : ""}stale proof ` +
@@ -316,6 +321,7 @@ function staleProofReplacementComment(taskId: string, runId: string, r: StalePro
     `  was: ${r.oldProof}`,
     `  now: ${r.newProof} (fails at the merge base, passes at ${r.headSha} on ${r.branch})`,
     "  this task is held from dispatch until its record changes",
+    `  ${FINISHED_BUILD_KEPT_NOTE}`,
   ];
 }
 
@@ -665,6 +671,8 @@ export interface RefusalAmendmentResult {
   readonly sourceRunId: string;
   readonly outcome: RefusalAmendmentOutcome;
   readonly prUrl?: string;
+  /** W1-T17753: true when the amendment writes a new proof in place of the refused one; absent when it adds a pointer comment. */
+  readonly proofReplaced?: boolean;
   readonly classes: readonly CriterionRefusalClass[];
   readonly error?: string;
   readonly code?: string;
@@ -758,13 +766,40 @@ async function draftStaleProofReplacement(
     claim: `the shard records the harness's replacement of ${taskId}'s stale proof`,
     proof: refusalAmendmentProof(taskId, runId, shard.relPath),
   });
-  return created.prUrl ? { ...base, outcome: "drafted", prUrl: created.prUrl } : { ...base, outcome: "waiting" };
+  return created.prUrl ? { ...base, outcome: "drafted", prUrl: created.prUrl, proofReplaced: true }
+    : { ...base, outcome: "waiting", proofReplaced: true };
 }
 
-/** W1-T12199: what the escalation triage reports for a proof amendment: its PR, or that it waits for the next task-file landing. */
-export function planAmendmentReceipt(taskId: string, result: { outcome: string; prUrl?: string } | undefined): string {
+/**
+ * W1-T17753: whether `taskId`'s record in `text` no longer holds `refusedProof`. False when the text cannot be read as that
+ * task's record: only a proof seen to be gone counts as replaced.
+ */
+export function recordReplacedProof(text: string, taskId: string, refusedProof: string): boolean {
+  let records: unknown;
+  try {
+    records = parseYaml(text);
+  } catch {
+    return false; // a record that does not parse proves nothing about its proofs
+  }
+  const record = (Array.isArray(records) ? records as unknown[] : []).find((r) => (r as { id?: unknown } | null)?.id === taskId);
+  const criteria = (record as { acceptance?: unknown } | undefined)?.acceptance;
+  const proofs = Array.isArray(criteria) ? criteria.map((c) => (c as { proof?: unknown } | null)?.proof) : [];
+  return proofs.length > 0 && proofs.every((proof) => typeof proof === "string" && proof.trim() !== refusedProof.trim());
+}
+
+/**
+ * W1-T12199: what the escalation triage reports for a proof amendment: its PR, or that it waits for the next task-file landing.
+ * W1-T17753: an amendment that left the refused proof in place fixed nothing, so it gives no receipt and the page stays.
+ */
+export function planAmendmentReceipt(
+  taskId: string, result: { outcome: string; prUrl?: string; proofReplaced?: boolean } | undefined,
+): string {
+  if (result !== undefined && ["drafted", "waiting", "deduped"].includes(result.outcome) && result.proofReplaced !== true) {
+    const amendment = result.prUrl ?? `the amendment for ${taskId} that waits for the next landing pull request`;
+    throw new Error(`the refused proof is unchanged: ${amendment} does not replace it, so the task stays held`);
+  }
   if (result?.prUrl) return `${result.prUrl} proposes the proof amendment; decline the PR to undo`;
-  if (result?.outcome === "waiting") {
+  if (result?.outcome === "waiting" || result?.outcome === "deduped") {
     return `the proof amendment for ${taskId} waits for the next landing pull request of task files; remove its staged file to undo`;
   }
   throw new Error(`amendment not opened: ${result?.outcome ?? "unavailable"}`);

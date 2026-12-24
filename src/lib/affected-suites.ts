@@ -100,6 +100,8 @@ export interface AffectedSuitesInput {
   recentFailures?: readonly string[];
   /** Suites naming a changed symbol or one of its src/ callers (ci-parity's callerReachableSuites). */
   symbolSuites?: readonly string[];
+  /** W1-T18629: suites the impact map saw execute the changed code (test-impact-map's executedSuites); CI adds them to a short run. */
+  executed?: readonly string[];
   /** W1-T6083: main's impact map and the change's place against it — enables `impact`. */
   impact?: ImpactArmInput;
   /** W1-T6084: main's read map — which suites READ or LISTED each non-code path — and its drift. */
@@ -412,7 +414,11 @@ function relativelyNamedPaths(content: string): string[] {
 
 /** What one file's raw text contributes to the graph before it is resolved against a tree. Every field is a pure
  *  function of the text and of which root (src/, test/, other) the file sits under. */
-interface FileGraphFacts { specs: readonly string[]; named: readonly string[]; runsOrReads: readonly string[] }
+interface FileGraphFacts {
+  specs: readonly string[]; named: readonly string[]; runsOrReads: readonly string[];
+  /** W1-T18704: the text's {@link sourceWalks}, found when a selection first asks for them. */
+  walks?: SourceWalks;
+}
 
 /** The parse of each file text, by root then by {@link textKey}. A build reads what the build before it parsed or reused and
  *  writes what it uses now; when it ends, anything it did not use is dropped. Concurrent selections' trees share
@@ -422,13 +428,32 @@ interface FileGraphFacts { specs: readonly string[]; named: readonly string[]; r
 let graphFactsNow = new Map<string, Map<string, FileGraphFacts>>();
 let graphFactsBefore = new Map<string, Map<string, FileGraphFacts>>();
 let graphFileParses = 0;
+let sourceWalkScans = 0;
 
 /** W1-T18478: the git blob sha of each unmodified file in a listing's `files`, so a graph build need not hash its text. */
 const listedBlobs = new WeakMap<ReadonlyMap<string, string>, ReadonlyMap<string, string>>();
 
-/** A short name for one text: its git blob when the listing read it from one, else a hash of the text. */
-function textKey(blob: string | undefined, raw: string): string {
-  return blob === undefined ? `text:${createHash("sha256").update(raw).digest("base64")}` : `blob:${blob}`;
+/** W1-T18704: the hash of each text of a `files` map no listing named. Kept no longer than the map, which holds the
+ *  same texts itself, and used only while the map still holds the text that was hashed. */
+const hashedTexts = new WeakMap<ReadonlyMap<string, string>, Map<string, { raw: string; key: string }>>();
+
+/** A short name for the text of one file: its git blob when the listing read it from one, else a hash of the text. */
+function textKey(files: ReadonlyMap<string, string>, file: string): string {
+  const blob = listedBlobs.get(files)?.get(file);
+  if (blob !== undefined) return `blob:${blob}`;
+  const raw = files.get(file)!;
+  let hashed = hashedTexts.get(files);
+  if (hashed === undefined) hashedTexts.set(files, hashed = new Map());
+  const known = hashed.get(file);
+  if (known?.raw === raw) return known.key;
+  const key = `text:${createHash("sha256").update(raw).digest("base64")}`;
+  hashed.set(file, { raw, key });
+  return key;
+}
+
+/** Which of the three ways to parse a file's text applies to it. */
+function graphRoot(file: string): "src" | "test" | "other" {
+  return file.startsWith("src/") ? "src" : file.startsWith("test/") ? "test" : "other";
 }
 
 /** How many file texts graph builds have parsed in this process: a cached text adds nothing. */
@@ -436,13 +461,18 @@ export function affectedGraphFileParses(): number {
   return graphFileParses;
 }
 
-function fileGraphFacts(file: string, raw: string, blob?: string): FileGraphFacts {
-  const root = file.startsWith("src/") ? "src" : file.startsWith("test/") ? "test" : "other";
-  const key = textKey(blob, raw);
+/** How many file texts selections have searched for walks of src/ in this process: a kept answer adds nothing. */
+export function affectedSourceWalkScans(): number {
+  return sourceWalkScans;
+}
+
+function fileGraphFacts(files: ReadonlyMap<string, string>, file: string): FileGraphFacts {
+  const root = graphRoot(file);
+  const key = textKey(files, file);
   const cached = graphFactsNow.get(root)?.get(key) ?? graphFactsBefore.get(root)?.get(key);
   const facts = cached ?? (() => {
     graphFileParses += 1;
-    const content = stripComments(raw);
+    const content = stripComments(files.get(file)!);
     // W1-T17904: copied, because V8 keeps a matched string of 13 characters or more as a view of the whole text it came
     // from. The copies end with this call, so `content` does too (MEASURED on core 2026-12-22: 167 -> 5 MiB kept).
     return JSON.parse(JSON.stringify({
@@ -560,10 +590,9 @@ export function buildAffectedSuitesGraph(
   const importers = new Map<string, Set<string>>();
   const directImports = new Map<string, Set<string>>();
   const namedDependencies = new Map<string, Set<string>>();
-  const blobs = listedBlobs.get(files);
   try {
     for (const file of all) {
-      const facts = fileGraphFacts(file, files.get(file)!, blobs?.get(file));
+      const facts = fileGraphFacts(files, file);
       const imported = new Set(facts.specs.map((s) => resolve(file, s, known, aliases))
         .filter((dep): dep is string => dep !== undefined && dep !== file));
       const named = new Set(facts.named.filter((dep) => known.has(dep) && dep !== file));
@@ -887,6 +916,19 @@ function sourceWalks(raw: string): SourceWalks {
   return { own, byFunction };
 }
 
+/** {@link sourceWalks} of one file of the tree the last graph was built from, kept beside that file's other facts. */
+function keptSourceWalks(files: ReadonlyMap<string, string>, file: string): SourceWalks {
+  const facts = graphFactsBefore.get(graphRoot(file))?.get(textKey(files, file));
+  if (facts?.walks !== undefined) return facts.walks;
+  sourceWalkScans += 1;
+  const found = sourceWalks(files.get(file)!);
+  if (facts === undefined) return found;
+  // Copied for the reason fileGraphFacts copies: a matched name would keep the whole scanned text alive.
+  const [own, byFunction] = JSON.parse(JSON.stringify([[...found.own], [...found.byFunction].map(([name, roots]) => [name, [...roots]])])) as
+    [string[], Array<[string, string[]]>];
+  return facts.walks = { own: new Set(own), byFunction: new Map(byFunction.map(([name, roots]) => [name, new Set(roots)])) };
+}
+
 /** W1-T11916 — the suites that list a directory of src/ holding a changed file: in their own code, or by a name they
  *  import from a test/ helper that does. No import edge and no symbol connects such a census to what it reads. */
 function suitesWalkingSource(
@@ -897,7 +939,7 @@ function suitesWalkingSource(
   const walks = new Map<string, SourceWalks>();
   for (const [file, text] of files) {
     if (!file.startsWith("test/") || !/readdir|opendir|globSync|-files/.test(text) || !text.includes("src")) continue;
-    const found = sourceWalks(text);
+    const found = keptSourceWalks(files, file);
     if (found.own.size > 0) walks.set(file, found);
   }
   const holdsAChange = (roots: Iterable<string>) => [...roots].some((root) => source.some((f) => f.startsWith(`${root}/`)));
@@ -2074,7 +2116,7 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.symbolSuites) {
     const changedTests = files.filter((f) => SUITE.test(f));
     const walkers = suitesWalkingSource(files, input.files, directImports);
-    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...pathReaders, ...pathNamers, ...observed, ...walkers]);
+    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...(input.executed ?? []), ...pathReaders, ...pathNamers, ...observed, ...walkers]);
     const narrow = new Set([...narrowStructural, ...recent]);
     selection.narrow = [...narrow].filter((s) => SUITE.test(s)).sort();
     selection.recentOnly.narrow = selection.narrow.filter((s) => !narrowStructural.has(s));
@@ -2202,7 +2244,7 @@ function listingLines(r: ListingChild, what: string): string[] {
 export function readAffectedSuitesInput(
   repoRoot: string,
   changed: readonly string[],
-  extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[]; readMap?: ReadMapInput } = {},
+  extra: Pick<AffectedSuitesInput, "recentFailures" | "symbolSuites" | "readMap" | "executed" | "impact"> = {},
 ): AffectedSuitesInput {
   const run = (cmd: string, args: string[]) =>
     listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);

@@ -7,12 +7,14 @@
  * it knows what the live worker knows; the task's record is not in a checkout. The order is drawn per task, and a copy
  * holds no GitHub token, and is never pushed, reviewed or merged (paired-trial.ts's seal). The task's own proofs grade it.
  *
- * Normal dispatch never waits for it and reads nothing back. There is no count limit: a pair starts when Claude's
- * subscription headroom is above the whole reserve, also in the last day before a reset when live work may spend it, and
- * the host and this container each have memory for it AND for the next live start, which comes first.
+ * Normal dispatch never waits for it and reads nothing back. There is no count limit: a pair starts when a worker is free
+ * beside the running work and the reviews that want one (review-precedence.ts `comparisonBuildHold`), when Claude's
+ * subscription has room for a comparison (worker-provider.ts `comparisonEligibility`: it stops before live work does), and
+ * the host and this container each have memory for it AND for the next live start, which comes first. A container restart
+ * waits for every live worker, and nothing else starts while it does, so a pair gives way to one (W1-T18712).
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
@@ -31,9 +33,10 @@ import { cutStandaloneAttemptTree, gradeHeadOffLoop, lostAttemptSpend, pairIdFor
   type PairedAttemptResult, type PairedGrader, type SealedLiveWork, type SealedPairedAttemptOptions } from "./paired-trial.js";
 import type { AcceptanceCriterion, Task } from "./plan.js";
 import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
+import { recycleYieldDetail, recycleYieldSignal } from "./recycle-yield.js";
 import { experimentTaskIdentity } from "./routing-experiments.js";
 import { deriveTaskClass, implementRouteClass } from "./task-class.js";
-import { providerEligibility, type ProviderCapacity } from "./worker-provider.js";
+import { comparisonEligibility, type ProviderCapacity } from "./worker-provider.js";
 import { CONSOLE_HOST, type spawnWorker } from "./worker.js";
 
 const draw = (...parts: string[]): number => createHash("sha256").update(parts.join("\0")).digest().readUInt32BE(0) / 0x1_0000_0000;
@@ -42,10 +45,28 @@ const draw = (...parts: string[]): number => createHash("sha256").update(parts.j
 export const trialBuildOrder = (trialId: string, taskId: string): readonly [ModelTrialArm, ModelTrialArm] =>
   (draw("build-order/v1", trialId, taskId) < 0.5 ? ["baseline", "candidate"] : ["candidate", "baseline"]);
 
-/** The trial that takes a task: one of those building pairs today, drawn from the task so that each gets an equal share. */
+const buildsDir = (stateDir: string, trialId: string): string => join(stateDir, "model-trials", trialId, "builds");
+
+/** How many tasks a trial has already taken for a pair. It counts files and never reads how a pair ended, so the choice of a
+ *  trial cannot favour a model. Any failure but a missing folder reaches the caller, which records it as a fault. */
+function pairsTaken(stateDir: string, trialId: string): number {
+  try {
+    return readdirSync(buildsDir(stateDir, trialId)).filter((name) => name.endsWith(".json")).length;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0; // no folder: the trial has taken no task yet
+    throw error;
+  }
+}
+
+/** The trial that takes a task: of those building pairs today, the one that already has this task, else the one with the fewest
+ *  pairs (W1-T18702: when few pairs find room, the trial that lacks them goes first). A tie is drawn from the task. */
 export function buildingTrial(taskId: string, stateDir: string, today: string, trials: readonly ModelTrial[] = readModelTrials()): ModelTrial | undefined {
   const open = trials.filter((trial) => trial.pairedBuilds === true && modelTrialActive(trial, readModelTrialResult(stateDir, trial.id), today));
-  return open[Math.floor(draw("build-trial/v1", taskId) * open.length)];
+  const holder = open.find((trial) => existsSync(join(buildsDir(stateDir, trial.id), `${taskId}.json`)));
+  if (holder !== undefined || open.length < 2) return holder ?? open[0];
+  const taken = open.map((trial) => pairsTaken(stateDir, trial.id));
+  const fewest = open.filter((_, index) => taken[index] === Math.min(...taken));
+  return fewest[Math.floor(draw("build-trial/v1", taskId) * fewest.length)];
 }
 
 /** The operator's `.gitconfig` is hidden from a copy with the rest of their home, so its commits are named here. */
@@ -133,20 +154,25 @@ export interface TrialBuildInput {
   dispatchAttempt?: PairedAttemptDispatch<string>;
   /** Why this task's copies could not do the live worker's job ({@link sealedCopyMisses}): recorded, and no copy starts. */
   misses?: string;
+  /** W1-T18702: why the daemon has no worker free for the copies: recorded, and no copy starts. */
+  noPlace?: string;
   capacity: () => Promise<ProviderCapacity | undefined>;
   /** Read only once a trial takes the task, so a table that cannot be read never reaches dispatch. */
   settings: () => TrialBuildSettings;
   availableMib?: () => number;
   log: (step: string, fields: Record<string, unknown>) => void;
   grade?: PairedGrader;
+  /** Aborts once a container restart waits, and the pair then ends; `ended` stops its poll. Absent: the PAUSE beside `stateDir`. */
+  restart?: (ended: AbortSignal) => AbortSignal;
   clock?: Clock;
   trials?: () => readonly ModelTrial[];
 }
 
 export type TrialBuildState = "inert" | "refused" | "paired";
 
-/** What kept a task's pair from being built: it had one, the seal hides what it needs, or no quota, no memory or a fault. */
-type TrialBuildSkip = "repeat" | "seal" | "quota" | "memory" | "fault";
+/** What kept a task's pair from being built: it had one, the seal hides what it needs, reviews need the worker, or no quota, no
+ *  memory, a waiting restart or a fault. */
+type TrialBuildSkip = "repeat" | "seal" | "review" | "quota" | "memory" | "restart" | "fault";
 
 type Attempt = Awaited<ReturnType<PairedAttemptDispatch<string>>>;
 
@@ -158,7 +184,8 @@ function ungradable(attempt: PairedAttemptResult, model: string): string | undef
   return attempt.headDir === null ? "no-head-to-grade" : undefined;
 }
 
-async function buildArm(input: TrialBuildInput, trial: ModelTrial, arm: ModelTrialArm, position: 0 | 1, effort: string): Promise<Record<string, unknown>> {
+async function buildArm(input: TrialBuildInput, trial: ModelTrial, arm: ModelTrialArm, position: 0 | 1, effort: string,
+  signal: AbortSignal): Promise<Record<string, unknown>> {
   const clock = input.clock ?? systemClock;
   const started = clock.now();
   const model = trial.arms[arm].modelId;
@@ -171,7 +198,7 @@ async function buildArm(input: TrialBuildInput, trial: ModelTrial, arm: ModelTri
       pin: { provider: "claude", model, effort: trial.arms[arm].effort ?? effort, billing: "subscription", stackHash: "" },
       // Both copies run this process's own prompt, tools and grader, so the trial pins none of them.
       revisions: { harnessRevision: "", promptRevision: "", toolRevision: "", scorerRevision: "", environmentRevision: "" }, stackEvidence: {},
-      isolation: { worktree: "fresh-detached", push: false, openPr: false, merge: false } });
+      isolation: { worktree: "fresh-detached", push: false, openPr: false, merge: false }, signal });
     reason = ungradable(attempt, model);
     if (reason === undefined) {
       const graded = await (input.grade ?? ((head) => gradeHeadOffLoop(head.criteria, head.headDir)))(
@@ -196,7 +223,8 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
   const taskId = experimentTaskIdentity(input.task.id);
   const clock = input.clock ?? systemClock;
   let trial: ModelTrial | undefined;
-  const skip = (kind: TrialBuildSkip, reason: string, measured: Record<string, number | null> = {}): "refused" => {
+  const ended = new AbortController();
+  const skip = (kind: TrialBuildSkip, reason: string, measured: Record<string, unknown> = {}): "refused" => {
     input.log(MODEL_TRIAL_BUILD_STEP, { trial_id: trial?.id ?? null, outcome: "skipped", kind, reason, ...measured });
     return "refused";
   };
@@ -204,27 +232,34 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     if (!taskId || input.dispatchAttempt === undefined || input.task.type !== "implement" || (input.task.acceptance ?? []).length === 0) return "inert";
     trial = buildingTrial(taskId, input.stateDir, clock.iso().slice(0, 10), (input.trials ?? readModelTrials)());
     if (trial === undefined) return "inert";
-    const taken = join(input.stateDir, "model-trials", trial.id, "builds", `${taskId}.json`);
+    const taken = join(buildsDir(input.stateDir, trial.id), `${taskId}.json`);
     // A task dispatched again may by now have an answer to read.
     if (existsSync(taken)) return skip("repeat", "the task already has its pair");
     if (input.misses !== undefined) return skip("seal", input.misses);
+    if (input.noPlace !== undefined) return skip("review", input.noPlace);
     const settings = input.settings();
     const capacity = await input.capacity();
-    // One rung whatever the reset: the reserve that live work may spend in a window's last day is never a pair's.
-    const wholeReserve = { nowMs: clock.now(), policy: [{ maxHoursToReset: Infinity, limitPct: 100 - settings.reservePercent }] };
-    const room = capacity === undefined ? undefined : providerEligibility(capacity, settings.reservePercent, wholeReserve);
+    const room = capacity === undefined ? undefined : comparisonEligibility(capacity, settings.reservePercent);
     if (room === undefined || !room.eligible || room.lane !== undefined) {
       return skip("quota", room?.eligible === false && room.reason === "below-reserve"
-        ? "Claude's subscription is inside its reserve" : "Claude's subscription headroom could not be read", { headroom_percent: room?.headroomPercent ?? null });
+        ? "Claude's subscription has no room for a comparison beside ordinary work" : "Claude's subscription headroom could not be read", { headroom_percent: room?.headroomPercent ?? null });
     }
     const [availableMib, neededMib] = [(input.availableMib ?? availableMemoryMib)(), 2 * settings.memoryFloorMib];
     if (availableMib < neededMib) {
       return skip("memory", "too little free memory for a copy and the next live start", { available_mib: availableMib, needed_mib: neededMib });
     }
+    const restart = (input.restart ?? ((release) => recycleYieldSignal(dirname(input.stateDir), { release })))(ended.signal);
+    if (recycleYieldDetail(restart) !== undefined) return skip("restart", "a container restart was waiting, so no copy started");
     writeAtomic(taken, JSON.stringify({ at: clock.iso() }));
     const order = trialBuildOrder(trial.id, taskId);
     const arms: Partial<Record<ModelTrialArm, Record<string, unknown>>> = {};
-    for (const [position, arm] of order.entries()) arms[arm] = await buildArm(input, trial, arm, position as 0 | 1, settings.effort);
+    for (const [position, arm] of order.entries()) {
+      arms[arm] = await buildArm(input, trial, arm, position as 0 | 1, settings.effort, restart);
+      // A last copy that was graded before the restart asked is a finished pair; any other is cut short, and its row has no prompt marker.
+      if ((position === 0 || arms[arm]!.outcome === "unmeasurable") && recycleYieldDetail(restart) !== undefined) {
+        return skip("restart", "a container restart was waiting for this pair, so it ended", { order, arms });
+      }
+    }
     input.log(MODEL_TRIAL_BUILD_STEP, { trial_id: trial.id, outcome: "paired", prompt: "live", order, arms });
     return "paired";
   } catch (error) {
@@ -235,5 +270,7 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     } catch {
       return "refused"; // the ledger itself failed, and the line above has the reason
     }
+  } finally {
+    ended.abort();
   }
 }

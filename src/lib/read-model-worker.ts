@@ -31,12 +31,12 @@ import { createInstancesView, INSTANCES_VIEW_NAME, INSTANCES_QUALIFICATION_GENER
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerProjector, openProjectorReadModel, watchLedgerDir, type LedgerProjector, type ProjectorTickResult } from "./ledger-projector.js";
 import { createNavBadgeReadModelView, NAV_BADGE_VIEW_NAME } from "./nav-badge-view.js";
-import { createNowView, NOW_VIEW_NAME } from "./now-view.js";
+import { createNowView, NOW_VIEW_NAME, releaseBoardSnapshots } from "./now-view.js";
 import { BOARD_CATALOG_WIRE_VERSION, createBoardCatalogParentBridge, createWorkerBoardCatalogClient,
-  isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest } from "./serve-plan-reload.js";
+  isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest, type PlanText } from "./serve-plan-reload.js";
 import { createOperatorAgentRowsView, OPERATOR_AGENT_ROWS_VIEW } from "./operator-agent-read-model.js";
 import { createTaskView, type ReadModelInstanceState as TaskViewInstanceState } from "./task-view.js";
-import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, threadPlanPin, type PinPost } from "./thread-plan.js";
+import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, releaseThreadPlans, threadPlanPin, type PinPost } from "./thread-plan.js";
 import { createWorkstreamsView, WORKSTREAMS_VIEW_NAME } from "./workstreams-view.js";
 import { ACTIONS_VIEW_NAME, createActionsView } from "./actions-view.js";
 import { createDemandBook, TASK_VIEW_NAME, VIEW_DEMAND_EVICT_MS, type DemandBook } from "./view-demand.js";
@@ -81,7 +81,7 @@ import { commitDailyProgressPublication, type DailyProgressPublication } from ".
 import { createDailyProgressView, DAILY_PROGRESS_VIEW_NAME } from "./daily-progress-view.js";
 import { readModelCommand } from "./read-model-cli.js";
 import { createRepositoriesReadModelView } from "./repositories-view.js";
-import { answerThreadHeaps, askNestedThreadHeaps, workerThreads, type ThreadHeapsAnswer, type ThreadHolds, type ThreadHoldsSnapshot } from "./worker-heaps.js";
+import { answerThreadHeaps, askNestedThreadHeaps, ownHeapReading, readChildProcessMemory, threadHeapsAsker, workerThreads, type ChildProcessMemory, type ThreadHeapsAnswer, type ThreadHolds, type ThreadHoldsSnapshot } from "./worker-heaps.js";
 import { createViewShadow, fileShadowStore, readShadowEvidence, storedShadowReadinessReader, unreadySources, viewShadowPath, type ShadowLegacy, type ShadowPopulation, type ShadowReadiness, type ShadowRequest, type ShadowSample, type ShadowSampleIdentity, type ViewShadow } from "./view-shadow.js";
 import { INBOX_VIEW_NAME, INBOX_QUALIFICATION_ERROR_META, INBOX_QUALIFICATION_PENDING, INBOX_QUALIFICATION_POPULATION_META, inboxQualificationPolicy, inboxShadowPopulation, inboxShadowSampleKey, parseInboxShadowPopulation, restoreInboxShadowPopulation, type InboxQualificationScope } from "./inbox-view.js";
 import { effectiveViewMode, oldestAsOf, READ_MODEL_STATUS_VIEW, shadowSampled, shownReadiness, viewEtag, viewKey, type EffectiveViewMode, type ViewBody, type ViewBodyEntry, type ViewSource, type ViewSwitchMode } from "./views.js";
@@ -140,11 +140,11 @@ function catalogReplyFromParent(msg: unknown): unknown {
 }
 
 /** W1-T14052: a plan pin as it crosses to the read-model child: its SharedArrayBuffer of blobs travels as bytes. */
-type PlanPinWire = { type: "plan_pin"; pin: PinPost["pin"]; gitMs?: number; text?: { bytes: Uint8Array; labels: string[]; ends: number[] } };
+type PlanPinWire = { type: "plan_pin"; pin: PinPost["pin"]; gitMs?: number; text?: Omit<PlanText, "buffer"> & { bytes: Uint8Array } };
 
 function planPinForChild({ pin, text, gitMs }: PinPost): PlanPinWire {
   return { type: "plan_pin", pin, ...(gitMs === undefined ? {} : { gitMs }),
-    ...(text ? { text: { bytes: Buffer.from(new Uint8Array(text.buffer)), labels: text.labels, ends: text.ends } } : {}) };
+    ...(text ? { text: { bytes: Buffer.from(new Uint8Array(text.buffer)), labels: text.labels, ends: text.ends, ...(text.hashes ? { hashes: text.hashes } : {}) } } : {}) };
 }
 
 /** The child's side of {@link planPinForChild}, or undefined for any other message. */
@@ -154,7 +154,7 @@ function planPinFromParent(msg: unknown): PinPost | undefined {
   if (!wire.text || !(wire.text.bytes instanceof Uint8Array)) return { pin: wire.pin, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
   const buffer = new SharedArrayBuffer(wire.text.bytes.byteLength);
   new Uint8Array(buffer).set(wire.text.bytes);
-  return { pin: wire.pin, text: { buffer, labels: wire.text.labels, ends: wire.text.ends }, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
+  return { pin: wire.pin, text: { buffer, labels: wire.text.labels, ends: wire.text.ends, ...(wire.text.hashes ? { hashes: wire.text.hashes } : {}) }, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
 }
 
 /** W1-T13205: wrap a forked read-model child as a {@link ReadModelWorkerPort}. */
@@ -1641,9 +1641,31 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
   }
 
   const costKey = (unit: ViewUnit): string => `view_cost:${JSON.stringify([unit.view.name, unit.slot?.instance.name ?? null])}`;
+  /**
+   * W1-T18665: during a container swap the old container keeps the leases for up to a minute, and a view thread opens no
+   * store until they are released. Costs read only then came too late: workstreams was built on the fast lane first and
+   * on the heavy lane after it. They are read without the lease, before the first build; nothing else is.
+   */
   function seedUnitCosts(): void {
-    const home = slots[0]?.db;
-    if (!home || opts.restoreCosts === false) return;
+    if (opts.restoreCosts === false || !units.some((unit) => !unit.costSeeded && unit.costMs === undefined)) return;
+    const attached = slots[0]?.db;
+    if (attached) return seedUnitCostsFrom(attached);
+    const home = slots[0]?.instance.name;
+    if (!viewsOnly || home === undefined || !existsSync(currentReadModelPath(opts.stateDir, home, LEDGER_PROJECTOR_SCHEMA_VERSION))) return;
+    let reader: ReadModelDb | undefined;
+    try {
+      reader = openReadModel({ stateDir: opts.stateDir, instance: home, schemaVersion: LEDGER_PROJECTOR_SCHEMA_VERSION, readOnly: true });
+      seedUnitCostsFrom(reader);
+    } catch (error) {
+      const message = (error as Error).message;
+      if (costReadError !== message) log("read_model.view_cost_read_failed", { error: message });
+      costReadError = message;
+    } finally {
+      reader?.close();
+    }
+  }
+  let costReadError: string | undefined;
+  function seedUnitCostsFrom(home: ReadModelDb): void {
     for (const unit of units) {
       if (unit.costSeeded || unit.costMs !== undefined) continue;
       unit.costSeeded = true;
@@ -2216,6 +2238,11 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     unit.cold = undefined;
     unit.startedAt = undefined;
     unit.peakMs = undefined;
+    // W1-T18665: the view's plans and pull requests are this thread's, not the view's, so they would outlive the move.
+    if (viewsOnly) {
+      releaseThreadPlans();
+      releaseBoardSnapshots();
+    }
   }
   function legacyOf(name: string, key: string, now: number, data: unknown): ShadowLegacy | undefined {
     const spec = views.find((view) => view.name === name);
@@ -2774,6 +2801,10 @@ export function threadViews(opts: {
   const busy = new WeakSet<Worker>();
   let lastReadAt = clock.now();
   let comparison: ComparisonWake | undefined;
+  // W1-T18641: the keys the running heavy thread has built since it started. The fast lane's copy of any other heavy key is an old body.
+  const freshHeavy = new Set<string>();
+  // The requests of samples that were not compared, by key: the next sample brings them, so the traffic bound still counts them.
+  const uncompared = new Map<string, number>();
   let compareDueAt = lastReadAt + READ_MODEL_COMPARE_EVERY_MS;
   let viewModes: Record<string, ViewSwitchMode> = {};
   let status: ReadModelBodyEntry | undefined;
@@ -2795,6 +2826,7 @@ export function threadViews(opts: {
     if (selectedRegistryIntent === undefined) delete data.selectedRegistryIntent;
     const spawned = lane === fast ? spawnViews(opts.workerUrl, data) : spawnHeavyViews(opts.workerUrl, data);
     lane.worker = spawned;
+    if (lane === heavy) freshHeavy.clear();
     lane.building = undefined;
     lane.holds = undefined;
     spawned.unref();
@@ -2831,10 +2863,16 @@ export function threadViews(opts: {
       if (msg.type === "body" && msg.entry.view === READ_MODEL_STATUS_VIEW) status = msg.entry;
       if (msg.type === "body" && lane === heavy) {
         fast.worker?.postMessage({ type: "peer", entry: msg.entry } satisfies ReadModelViewsInput);
-        if (lane.worker === spawned) noteBuilt(msg.entry);
+        if (lane.worker === spawned) {
+          freshHeavy.add(sampleId(msg.entry.view, msg.entry.key));
+          noteBuilt(msg.entry);
+        }
       }
       // A key the heavy lane dropped leaves the fast lane's peer copies too, so a later warming never posts it again.
-      if (msg.type === "drop" && lane === heavy) fast.worker?.postMessage({ type: "peer_drop", view: msg.view, key: msg.key } satisfies ReadModelViewsInput);
+      if (msg.type === "drop" && lane === heavy) {
+        if (lane.worker === spawned) freshHeavy.delete(sampleId(msg.view, msg.key));
+        fast.worker?.postMessage({ type: "peer_drop", view: msg.view, key: msg.key } satisfies ReadModelViewsInput);
+      }
       if (lane.wokeAt !== undefined && lane.worker === spawned && (msg.type === "body" || (msg.type === "view_unit" && msg.phase === "end"))) {
         opts.log("read_model.view_lane_restarted", { lane: lane.name, firstPaintMs: clock.now() - lane.wokeAt, units: heavyUnits.size, ...(lane.wokeFor ? { reason: lane.wokeFor } : {}) });
         lane.wokeAt = lane.wokeFor = undefined;
@@ -3020,12 +3058,20 @@ export function threadViews(opts: {
       const owner = heavyUnits.has(JSON.stringify([request.view, undefined]))
         || heavyUnits.has(JSON.stringify([request.view, instance])) ? heavy : fast;
       const prepare = owner === heavy && request.legacy === undefined && request.paired === undefined;
-      if (comparison?.views.has(request.view)) {
-        const id = sampleId(request.view, request.key), before = comparison.held.get(id);
-        if (prepare && !comparison.keys.has(id)) return void comparison.held.set(id, { ...request, requests: request.requests + (before?.requests ?? 0) });
-        if (request.legacy && !request.legacy.unready) noteCompared(request.view, request.key);
+      const id = sampleId(request.view, request.key);
+      if (prepare && comparison?.views.has(request.view) && !comparison.keys.has(id)) {
+        const before = comparison.held.get(id);
+        return void comparison.held.set(id, { ...request, requests: request.requests + (before?.requests ?? 0) });
       }
-      send({ type: prepare ? "shadow-prepare" : "shadow", request }, [prepare ? heavy : fast]);
+      // W1-T18641: with no thread there is no fresh body, and serve's own legacy side would be compared with the fast lane's old copy.
+      if (owner === heavy && request.paired === undefined && (!heavy.worker || (!prepare && !freshHeavy.has(id)))) {
+        if (request.requests > 0) uncompared.set(id, (uncompared.get(id) ?? 0) + request.requests);
+        return;
+      }
+      if (request.legacy && !request.legacy.unready) noteCompared(request.view, request.key);
+      const requests = request.requests + (uncompared.get(id) ?? 0);
+      uncompared.delete(id);
+      send({ type: prepare ? "shadow-prepare" : "shadow", request: { ...request, requests } }, [prepare ? heavy : fast]);
     },
     accept: (built) => send({ type: "bodies", built }, [fast]),
     snapshot: (write) => send({ type: "snapshot", snapshot: write }),
@@ -3235,7 +3281,7 @@ export function runReadModelWorker(
       slowLane?.catalog(msg);
       return void views.catalog(msg);
     }
-    if (answerThreadHeaps(port, msg, threads, views.holdsOf)) return;
+    if (answerThreadHeaps(port, msg, threads, views.holdsOf, systemClock, isMainThread ? ownHeapReading : undefined)) return;
     if (msg.type === "shadow") return void views.shadow(msg as unknown as ShadowRequest);
     if (msg.type === "want") return void views.want((msg as unknown as { view: string }).view, (msg as unknown as { key: string }).key);
     if (msg.type === "read") {
@@ -3387,6 +3433,8 @@ export interface ReadModelWorkerHandle {
   shadow(request: ShadowRequest): void;
   /** W1-T17589: asks the read-model child process to profile its threads and log one serve.thread_profile row. */
   threadProfile?(reason: string): void;
+  /** W1-T18664: the read-model child process's memory; undefined while the worker is a thread, whose heaps serve reads as its own. */
+  processMemory?(): Promise<ChildProcessMemory | undefined>;
   /** Asks the worker to materialize a key of an on-demand view (view-demand.ts); false when no worker is running to ask. */
   want?(view: string, key: string): boolean;
   /** While started, offers `sample` every key of each view switched `shadow` or `auto` on each switch recheck; its throttle keeps one per sample period. */
@@ -3556,6 +3604,8 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
   // last handed to it.
   let stopReceipt: string | undefined;
   let sentToken: string | undefined;
+  /** W1-T18664: how the running child is asked for its memory. */
+  let readProcessMemory: (() => Promise<ChildProcessMemory>) | undefined;
   // W1-T13683: the environment switch, or else switches.json's `process`; one row names which.
   const processMode = readModelProcessMode(process.env, readModelSwitchesPath(opts.stateDir));
   opts.log?.(READ_MODEL_PROCESS_MODE_STEP, processMode);
@@ -3747,7 +3797,12 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       const { signal: _signal, ...plain } = data;
       const launched = (opts.fork ?? forkWorkerEntry)(import.meta.url, [READ_MODEL_PROCESS_CHILD_ARG],
         { execArgv: [...process.execArgv], serialization: "advanced", stdio: ["ignore", "inherit", "inherit", "ipc"] }, { override: opts.workerUrl });
-      spawned = childPort(launched.child);
+      const port = childPort(launched.child);
+      spawned = port;
+      const asker = threadHeapsAsker((request) => port.postMessage(request));
+      heapAnswer = asker.settle;
+      const pid = launched.child.pid;
+      readProcessMemory = pid === undefined ? undefined : () => readChildProcessMemory({ name: "read-model", pid, ask: asker.ask });
       sentToken = undefined;
       launched.child.send({ type: "init", data: plain, stopReceipt } as never);
       signal = undefined;
@@ -3788,6 +3843,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       if (worker === spawned) stopPlanForward();
       if (worker !== spawned || stopping) return;
       worker = undefined;
+      readProcessMemory = undefined;
       deaths++;
       const delayMs = Math.min((opts.tickMs ?? READ_MODEL_TICK_MS) * 2 ** deaths, READ_MODEL_MAX_BACKOFF_MS);
       opts.log?.("read_model.worker_exited", { code, deaths, respawnInMs: delayMs });
@@ -3888,6 +3944,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
     },
     shadow: (request) => worker?.postMessage({ type: "shadow", ...request }),
     // W1-T17589: only the child process answers; a worker thread is profiled with the generation that holds it.
+    processMemory: async () => worker ? readProcessMemory?.() : undefined,
     threadProfile: (reason) => worker?.postMessage({ type: READ_MODEL_THREAD_PROFILE_MESSAGE, reason }),
     want: (view, key) => {
       if (!worker) return false;

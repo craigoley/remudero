@@ -58,6 +58,7 @@ import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/i
 import { censusRunDirs } from "../../lib/run-child-contract.js";
 import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent, plannedSequence, resolveReleasedIds, runDrain, targetPlanRevisionStore, type DrainDeps, type MergedSet, type OpenPrCheck } from "../../lib/drain.js";
 import { bootstrapConfirmed, fileTargetJobStore, ghProductBuildTarget, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
+import { playReportIntake, type PlayReportsOptions } from "../../lib/play-reports.js";
 import { productNotesPlanner, productNotesRunRecorded, type ProductNotesPlannerOptions } from "../../lib/product-notes.js";
 import { gardenPrState } from "../../lib/gardener.js";
 import { drainedQueuePlanner, findRegisteredProduct, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
@@ -133,7 +134,7 @@ import { focusGateFor } from "../../lib/focus-gardener.js";
 import { captureHeavyNewBuildStartupGate } from "../../lib/heavy-ready-startup.js";
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { startHoldReadinessObserver } from "../../lib/hold-readiness.js";
-import { startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
+import { askedOnce, startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
 import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { mainEvidenceReader } from "../../lib/stall-verifier.js";
 import { step } from "../../lib/git-push.js";
@@ -149,6 +150,7 @@ import { asyncGit, checkReviewerCodeFreshnessAsync, testRunnerOnItsOwnCheckout }
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, isRecyclePauseDetail, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
 import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, watchPostedPasses, wireSweepWakeToDaemon, type SweepWakeWiring } from "../../lib/github-event-wake.js";
+import { watchMergedHeadPasses } from "../../lib/merged-head-check.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
 import { createLiveMergeHold, createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
 import { startInstallationTokenRefresh } from "../../lib/github-app.js";
@@ -190,6 +192,7 @@ export function daemonDrainedQueueDeps(ctx: {
   /** Test seams for the product operation's GitHub reads; production omits them. */
   operation?: Partial<ProductPlanOperationOptions>;
   prState?: ProductNotesPlannerOptions["prState"];
+  plays?: Partial<PlayReportsOptions>;
 }): Pick<DaemonDeps, "drainedQueuePlan" | "planProductNotes"> {
   const { target } = ctx;
   if (target.isSelf || target.dryRun || ctx.explicitPlan) return {};
@@ -213,12 +216,24 @@ export function daemonDrainedQueueDeps(ctx: {
   });
   const stateDir = join(ctx.root, "state");
   const expand = ctx.expandGateway(planExpandSpawn());
+  const planNotes = productNotesPlanner({
+    repository, stateDir, checkout: ctx.checkout, ledgerPath: ctx.ledgerPath, gateway: ctx.gateway, otherGateways: [expand],
+    prState: ctx.prState ?? ((prUrl) => gardenPrState(target.owner, target.repo, prUrl, ghJsonAsync)),
+  });
+  // W1-T18667: what the fleet saw when it played this game becomes a note too, looked at after everything a person asked.
+  const readPlays = playReportIntake({
+    repository, stateDir, readJson: (args) => ghJsonAsync(args), startPlay: (args) => ghTextAsync(args),
+    readZip: async (args) => Buffer.from(await ghTextAsync(args, { encoding: "latin1" }), "latin1"),
+    log: (step, extra) => appendLedger(ctx.ledgerPath, { run_id: `plays-${target.repo}`, task_id: "DAEMON", step, lane: "daemon", ...extra }),
+    ...ctx.plays,
+  });
   return {
     // W1-T18324: the operator's notes on this product, planned even while other tasks are queued.
-    planProductNotes: productNotesPlanner({
-      repository, stateDir, checkout: ctx.checkout, ledgerPath: ctx.ledgerPath, gateway: ctx.gateway, otherGateways: [expand],
-      prState: ctx.prState ?? ((prUrl) => gardenPrState(target.owner, target.repo, prUrl, ghJsonAsync)),
-    }),
+    planProductNotes: async (tick) => {
+      const nextLookMs = await readPlays();
+      const report = await planNotes(tick);
+      return report.outcome === "none" && nextLookMs !== undefined ? { ...report, dueAtMs: nextLookMs } : report;
+    },
     drainedQueuePlan: drainedQueuePlanner({
       repository, stateDir, notesRunRecorded: () => productNotesRunRecorded(stateDir), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
       findProduct: () => findRegisteredProduct(ctx.root, ctx.operatorUserIds().map((id) => `operator:${id}`), repository),
@@ -1118,7 +1133,8 @@ export function daemonHoldRelease(o: {
     },
     staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
     land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),
-    report: (escalation) => tryEscalateAsync(escalation, { issues: issues ?? ghIssueGatewayAsync(o.owner, o.repo), ledgerPath: o.ledgerPath, runId: o.runId }),
+    report: askedOnce(join(o.stateRoot, "hold-questions-asked.json"), (escalation) =>
+      tryEscalateAsync(escalation, { issues: issues ?? ghIssueGatewayAsync(o.owner, o.repo), ledgerPath: o.ledgerPath, runId: o.runId })),
   };
 }
 
@@ -3316,7 +3332,7 @@ export async function daemonCommand(
           // W1-T14874: then every claim the landed sweep left is judged by the W1-T9432 silence judge, which no lane
           // reaches for a task selection defers as claim-held; a claim silent for 2W is dropped, and nothing is minted.
           return Object.assign(landed.then(async (released) => [...released, ...(await (deps.sweepSilentClaims ?? sweepSilentDispatchClaims)(reserver, await listing, {
-            run: gitClaimRunnerAsync(claimDir), stateDir: dirname(ledgerPath), log, localHost: hostname(),
+            run: gitClaimRunnerAsync(claimDir), stateDir: dirname(ledgerPath), log, localHost: hostname(), hostProbe: realBootSweepHostProbe,
             skip: new Set(released.filter((r) => r.dropped).map((r) => r.taskId)),
           }))]), { listing });
         },
@@ -3388,7 +3404,8 @@ export async function daemonCommand(
           refillRunsAsChild: () => runChildModeIsOn(childPolicy, childModeTracker.evidence).on && !flagValue(rest, "--plan"),
         } : {}),
         runOne: (taskId, runOptions) => runFailureWatch.watch(taskId, async () => {
-          const childOptions = { planPath: target.planPath, owner: target.owner, allowStale, skipGitSync: !!flagValue(rest, "--plan"), handOffAtPrOpen: true, pairedTrialHost: "daemon" } as const;
+          const childOptions = { planPath: target.planPath, owner: target.owner, allowStale, skipGitSync: !!flagValue(rest, "--plan"), handOffAtPrOpen: true, pairedTrialHost: "daemon",
+            ...(runOptions?.comparisonHold === undefined ? {} : { comparisonHold: runOptions.comparisonHold }) } as const;
           // W1-T9087: each dispatch asks the mode; under `auto` that is the evidence's current answer, ledgered when it changes.
           const dispatchPolicy = readRunChildPolicy(childPolicy);
           const dispatchMode = dispatchPolicy.mode === undefined ? undefined : runChildModeFor(dispatchPolicy.mode, childModeTracker.evidence());
@@ -3417,6 +3434,7 @@ export async function daemonCommand(
             config,
             allowStale,
             pairedTrialHost: "daemon",
+            comparisonHold: runOptions?.comparisonHold,
             skipGitSync: !!flagValue(rest, "--plan"),
             owner: target.owner,
             onRunCreated: runOptions?.onRunCreated,
@@ -3719,7 +3737,8 @@ export async function daemonCommand(
         // interruptible clock with a heartbeat ticker could consume a wake without reconciling.
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         sleepUntilSweepWake: githubEventWake.sleep,
-        watchPostedPasses: (onPass) => watchPostedPasses(config.root, onPass, log).close, // W1-T18328
+        // W1-T18328; W1-T18721: a head whose merge with main just passed its check takes the same lane.
+        watchPostedPasses: (onPass) => { const posted = watchPostedPasses(config.root, onPass, log), unwatch = watchMergedHeadPasses(onPass); return () => { posted.close(); unwatch(); }; },
         acknowledgeSweepWake: () => {
           // W1-T14893: the refill reader sees each wake the full sweep consumes.
           refillReader?.observeWake(readSweepWakeMarker(wakeMarkerPath));
