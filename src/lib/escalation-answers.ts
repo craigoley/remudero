@@ -299,7 +299,7 @@ export function ghEscalationAnswerGateway(
       return read;
     },
     // Routed, its alarm lists, dedupes onto and stamps only this code repository's pooled issues, the pool being this
-    // repository itself included; unrouted, it is the repository's own gateway, unfiltered and unstamped.
+    // repository itself included; unrouted, it files nowhere (W1-T15500), so the alarm is a ledger row.
     refusalIssues: scopedToCodeRepository(refusalRaw, repoArg, codeRepository, routed),
     async listOpen(label) {
       adminReads.clear(); // Share permission reads within a walk and recheck authority on the next one.
