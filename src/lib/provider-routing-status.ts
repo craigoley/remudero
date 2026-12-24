@@ -143,6 +143,8 @@ export interface ProviderRoutingStatus {
   reservePercent?: number;
   observedAt?: string;
   freshUntil?: string;
+  /** W1-T18618: when `modelHealth` and the stored `policy` were observed: the refresh file's time when they come from it. */
+  policyObservedAt?: string;
   providers?: ProviderRoutingProviderStatus[];
   selected?: ProviderRoutingSelectedStatus;
   blockedReason?: "no-provider-headroom";
@@ -847,6 +849,10 @@ export function readProviderRoutingStatus(
   const nowMs = (deps.now ?? Date.now)();
   const status = readSnapshot(providerRoutingStatusPath(root), nowMs, readFile);
   const refresh = readSnapshot(policyRefreshPath(root), nowMs, readFile);
+  // W1-T18618: `observedAt` stays the status file's, so the parts a refresh replaces carry the time of the file they came from.
+  for (const reading of [status, refresh]) {
+    if (reading.observedAt !== undefined && (reading.policy || reading.modelHealth)) reading.policyObservedAt = reading.observedAt;
+  }
   if (refresh.state === "not-probed" && (status.state === "unknown" || status.state === "not-probed")) return refresh;
   // A refresh file that exists but cannot be trusted is refused as what it is (malformed, unreadable,
   // unsupported-version); it is never hidden behind the probed file's mere absence.
@@ -856,6 +862,7 @@ export function readProviderRoutingStatus(
       status.observedAt !== undefined && Date.parse(refresh.observedAt) >= Date.parse(status.observedAt)) {
     if (refresh.policy) status.policy = refresh.policy;
     if (refresh.modelHealth) status.modelHealth = refresh.modelHealth;
+    if (refresh.policyObservedAt) status.policyObservedAt = refresh.policyObservedAt;
   }
   if (status.providers?.some((row) => row.creditsLane) && status.observedAt !== undefined &&
       Date.parse(status.observedAt) <= creditsCutoffMs(root)) {
