@@ -3324,6 +3324,7 @@ export function buildInboxAttentionCensusRoute(deps: PanelGraphDeps, readPlanSna
         return;
       }
       if (builtAtMs - classifiedAtMs > INBOX_STALE_AFTER_MS) {
+        if (inboxRenewing(deps)) return void sendJson(res, 503, INBOX_RENEWING);
         sendJson(res, 503, { error: "attention_snapshot_stale", detail: "The slow lane's Inbox classification is stale; a fresh classification is required before reporting current attention counts." });
         return;
       }

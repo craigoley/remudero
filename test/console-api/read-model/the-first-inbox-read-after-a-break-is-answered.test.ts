@@ -67,7 +67,8 @@ test("W1-T18573 criterion 1: the first inbox read after a break is answered from
   const reads: Array<[string, (deps: PanelGraphDeps) => Route[], string, unknown?]> = [
     ["the inbox route", (deps) => [buildInboxRoute(deps)], "/v1/inbox"],
     ["the cached inbox route", (deps) => [cached(buildInboxRoute(deps))], "/v1/inbox"],
-    ["the attention census", (deps) => [cached(buildInboxAttentionCensusRoute(deps))], "/v1/inbox/attention-census"],
+    ["the attention census", (deps) => [buildInboxAttentionCensusRoute(deps)], "/v1/inbox/attention-census"],
+    ["the cached attention census", (deps) => [cached(buildInboxAttentionCensusRoute(deps))], "/v1/inbox/attention-census"],
     ["the inbox view", viewRoutes, "/v1/views/inbox?section=notReady"],
     ["the inbox view in a batch", viewRoutes, "/v1/views/batch", { reads: [{ view: "inbox", params: { section: "notReady" } }] }],
   ];
@@ -115,13 +116,19 @@ test("W1-T18573 criterion 3: a read waits only for a running renewal of a copy t
 test("W1-T18573 criterion 4: a renewal that outlasts the wait is reported as pending, never as a stale or failed Inbox, and the next read is answered", async (t) => {
   const w = await afterABreak(t);
   w.holdBuilds();
-  const get = await serve(t, [cached(buildInboxRoute(w.deps)), ...viewRoutes(w.deps)]);
-  const [route, view] = await Promise.all([get("/v1/inbox"), get("/v1/views/inbox?section=notReady")]);
-  for (const answer of [route, view]) {
+  // serve answers the census without the route cache, so both forms of each route are read.
+  const bare = await serve(t, [buildInboxRoute(w.deps), buildInboxAttentionCensusRoute(w.deps), ...viewRoutes(w.deps)]);
+  const held = await serve(t, [cached(buildInboxRoute(w.deps)), cached(buildInboxAttentionCensusRoute(w.deps))]);
+  const batch = { reads: [{ view: "inbox", params: { section: "notReady" } }] };
+  const reads = (): Array<Promise<{ status: number; body: Record<string, any> }>> => [bare("/v1/inbox"), bare("/v1/inbox/attention-census"),
+    bare("/v1/views/inbox?section=notReady"), held("/v1/inbox"), held("/v1/inbox/attention-census")];
+  const [late, lateBatch] = await Promise.all([Promise.all(reads()), bare("/v1/views/batch", batch)]);
+  for (const answer of late) {
     assert.deepEqual([answer.status, answer.body.error], [503, "inbox_snapshot_pending"]);
     assert.match(String(answer.body.detail), /read again/);
   }
+  assert.match(JSON.stringify(lateBatch.body), /inbox_snapshot_pending/);
   w.release();
-  for (const path of ["/v1/inbox", "/v1/views/inbox?section=notReady"]) assert.equal((await get(path)).status, 200, path);
+  for (const answer of await Promise.all(reads())) assert.equal(answer.status, 200, JSON.stringify(answer.body));
   assert.equal(w.builds.length, 1);
 });
