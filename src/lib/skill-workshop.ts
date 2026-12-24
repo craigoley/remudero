@@ -26,7 +26,7 @@ import { TASK_TYPES, type Task } from "./plan.js";
 import { WORKER_PROVIDER_IDS } from "./config-schema.js";
 import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
 import { LedgerAppendConflict, ledgerFileVersion, ledgerRotationLockPath, readLiveLedgerGrowth, tryAcquireRotationLock } from "./ledger.js";
-import { ledgerLivePath, ledgerRotationEntries, readLedgerUnionRecordsSync, realLedgerFs, type LedgerUnionRecordRead } from "./ledger-union.js";
+import { ledgerLivePath, ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, realLedgerFs, type LedgerRotationHook, type LedgerUnionRecordRead } from "./ledger-union.js";
 import { seededRandom, seedOf } from "./knowledge-value.js";
 import { mergeDifferenceSequence, type MergeDifferenceObservation, type MergeDifferenceSequence } from "./sequential-test.js";
 import { TASK_ARM_UNIT } from "./task-arm.js";
@@ -1896,6 +1896,19 @@ function archiveVersion(path: string): string | undefined {
 }
 
 /**
+ * W1-T18436: the archives' verdict rows, kept beside the ledger. An archive is written once, but every read parsed all
+ * of them again, 33 GiB unpacked in one retro run. A stored answer is used only while its archive has the same
+ * {@link archiveVersion}, and it carries that archive's torn lines, so a read refuses on them each time. Every line of a
+ * new archive is parsed: a filter on the raw text could pass over a torn row. `names` is the reading union's own listing.
+ */
+function skillDraftArchiveRows(stateDir: string, names: string[]): LedgerRotationHook {
+  return ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => SKILL_DRAFT_VERDICT_STEPS.includes(String(row.step))), {
+    holder: "skill-draft-verdicts", reducerVersion: `1:${SKILL_DRAFT_VERDICT_STEPS.join(",")}`,
+    statKey: (path) => archiveVersion(path) ?? "gone",
+  }, { ...realLedgerFs, readdirSync: (dir) => dir === stateDir ? names : readdirSync(dir) }).rotationRecords;
+}
+
+/**
  * Read the answer rows from a complete ledger union. Rotation and `rmd ledger-compact` move rows between
  * files while they hold the ledger rotation lock, so a read taken without the lock can finish between two
  * replacements and see neither copy of a row. This read holds that lock, and refuses while anyone else
@@ -1940,8 +1953,9 @@ function readLockedSkillDraftLedger(stateDir: string, livePath: string, step: re
     let archiveTorn = 0;
     let liveVersion: string | undefined;
     const versions = new Map<string, string | undefined>();
-    const union = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete: true, rotationRecords: (_entry, parse) => {
-      const read = parse();
+    let stored: LedgerRotationHook | undefined;
+    const union = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete: true, rotationRecords: (entry, parse) => {
+      const read = stored!(entry, parse);
       archiveTorn += read.torn;
       return read;
     } }, {
@@ -1950,6 +1964,7 @@ function readLockedSkillDraftLedger(stateDir: string, livePath: string, step: re
         const names = realLedgerFs.readdirSync(dir);
         // Compaction can move a row between archives while keeping both filenames.
         for (const { path } of ledgerRotationEntries(names, dir)) versions.set(path, archiveVersion(path));
+        stored = skillDraftArchiveRows(stateDir, names);
         return names;
       },
       readFileSync: (path) => {
