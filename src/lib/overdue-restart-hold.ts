@@ -1,5 +1,6 @@
+import { readFile } from "node:fs/promises";
 import { fixedClock } from "./clock.js";
-import { REVIEW_HEARTBEAT_STEP, reviewClaimHeartbeats } from "./review.js";
+import { readReviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
 
 // W1-T18594 — A DUE RESTART IS NOT PUT OFF FOR GOOD BY ONE REVIEW AFTER ANOTHER. 2026-12-23 23:16Z..04:43Z a daemon whose
 // reviews run inside it, with no standby to hand over to, put off a due restart at 226 of 227 decisions: each time one
@@ -18,16 +19,27 @@ export interface RunningReview { prNumber?: number; heads: readonly string[]; ad
 export interface OverdueRestartHoldPorts {
   nowMs: () => number;
   reviews: () => readonly RunningReview[];
-  /** The ledger, whose `review.heartbeat` rows are the signs of life; throws when it is unread. */
-  ledgerLines: () => readonly string[];
+  /** A standby can take over: then the restart waits for no review, and nothing is held. Asked each time, because an operator can
+   *  turn the hand-over on while a restart waits. */
+  standby: () => boolean;
+  /** The reviews' signs of life; undefined or a throw when they are unread. */
+  heartbeats: () => Promise<ReviewClaimHeartbeats | undefined>;
   log: (step: string, extra: Record<string, unknown>) => void;
   limitMs?: number;
 }
 
-/** Each head's newest heartbeat, and how long a healthy review stays silent between two. */
-function readHeartbeats(lines: readonly string[]): { newest: Map<string, number>; boundMs: number } {
+/** The review heartbeats beside `ledgerPath`, archives included: a rotation takes a beat, and the gaps the bound is measured from,
+ *  out of the live file. */
+export async function readRunningReviewHeartbeats(ledgerPath: string, readAtMs: number): Promise<ReviewClaimHeartbeats | undefined> {
   const rows: Array<Record<string, unknown>> = [];
-  for (const line of lines) {
+  let live = "";
+  try {
+    live = await readFile(ledgerPath, "utf8");
+  } catch (error) {
+    // Between a rotation's rename and the next write there is no live file, and its rows are in the archives read below.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  for (const line of live.split("\n")) {
     if (!line.includes('"step":"review.')) continue;
     try {
       rows.push(JSON.parse(line) as Record<string, unknown>);
@@ -36,12 +48,7 @@ function readHeartbeats(lines: readonly string[]): { newest: Map<string, number>
       void error;
     }
   }
-  const newest = new Map<string, number>();
-  for (const row of rows) {
-    const at = Date.parse(String(row.ts ?? ""));
-    if (row.step === REVIEW_HEARTBEAT_STEP && Number.isFinite(at)) newest.set(String(row.head_sha), Math.max(newest.get(String(row.head_sha)) ?? at, at));
-  }
-  return { newest, boundMs: reviewClaimHeartbeats(rows).boundMs ?? OVERDUE_RESTART_SILENCE_MS };
+  return readReviewClaimHeartbeats(ledgerPath, rows, readAtMs);
 }
 
 export function overdueRestartHold(ports: OverdueRestartHoldPorts): {
@@ -59,31 +66,67 @@ export function overdueRestartHold(ports: OverdueRestartHoldPorts): {
   let waitMs = limitMs;
   let hold: { startedAtMs: number; lastReviewAtMs: number } | undefined;
   let nextLookMs = Number.NEGATIVE_INFINITY;
-
-  const look = (nowMs: number): { silent?: string; reviews: Array<Record<string, unknown>> } => {
-    const running = ports.reviews();
-    let beats: ReturnType<typeof readHeartbeats>;
-    try {
-      beats = readHeartbeats(ports.ledgerLines());
-    } catch (error) {
-      // Unread is not "alive": without its signs of life no review may hold the others back, and the row says why.
-      return { silent: `the review heartbeats are unread: ${String((error as Error)?.message ?? error)}`, reviews: [] };
-    }
-    const reviews = running.map((review) => ({ pr_number: review.prNumber, head_sha: review.heads[0],
-      age_ms: Math.max(0, nowMs - review.admittedAtMs),
-      silent_ms: Math.max(0, nowMs - Math.max(review.admittedAtMs, ...review.heads.map((head) => beats.newest.get(head) ?? 0))) }));
-    if (reviews.length > 0 && hold) hold.lastReviewAtMs = nowMs;
-    if (reviews.some((review) => review.silent_ms >= beats.boundMs)) return { silent: "a running review shows no progress", reviews };
-    if (hold && nowMs - hold.lastReviewAtMs >= beats.boundMs) return { silent: "the reviews ended, and other work still holds the restart", reviews };
-    return { reviews };
-  };
+  let looking = false;
+  /** Whether a look has finished since this wait passed its limit. Until then a review that asks waits for that first answer. */
+  let answered = false;
 
   const end = (nowMs: number, reason: string, reviews: Array<Record<string, unknown>>): void => {
     ports.log("daemon.overdue_restart.hold_ended", { new_sha: waiting!.newSha, due_since: fixedClock(waiting!.sinceMs).iso(),
       held_ms: nowMs - hold!.startedAtMs, reason, reviews });
     hold = undefined;
+    answered = false;
     waitMs *= 2;
     waiting = { ...waiting!, sinceMs: nowMs };
+  };
+  const clear = (reason: string): void => {
+    if (hold) end(ports.nowMs(), reason, []);
+    waiting = undefined;
+    answered = false;
+  };
+  /** A wait that still counts and has passed its limit, or is being held. Ends one that a standby made pointless. */
+  const overdue = (): boolean => {
+    if (waiting === undefined) return false;
+    if (ports.standby()) {
+      clear("a standby can take over");
+      return false;
+    }
+    return waiting.builds <= 1 && (hold !== undefined || ports.nowMs() - waiting.sinceMs >= waitMs);
+  };
+
+  const judge = (beats: ReviewClaimHeartbeats | undefined, unread?: string): void => {
+    if (!overdue()) return;
+    answered = true;
+    // Silence is measured to the read, never past it: a later beat is not in it.
+    const nowMs = Math.min(ports.nowMs(), beats?.readAtMs ?? Infinity);
+    if (beats === undefined) {
+      // Unread is not "alive": without its signs of life no review may hold the others back, and the row says why.
+      if (hold) end(nowMs, `the review heartbeats are unread${unread === undefined ? "" : `: ${unread}`}`, []);
+      return;
+    }
+    const boundMs = beats.boundMs ?? OVERDUE_RESTART_SILENCE_MS;
+    const newestBeat = (head: string): number => Math.max(0, ...[...beats.newest].filter(([claim]) => claim.endsWith(`|${head}`)).map(([, at]) => at));
+    const reviews = ports.reviews().map((review) => ({ pr_number: review.prNumber, head_sha: review.heads[0],
+      age_ms: Math.max(0, nowMs - review.admittedAtMs),
+      silent_ms: Math.max(0, nowMs - Math.max(review.admittedAtMs, ...review.heads.map(newestBeat))) }));
+    const silent = reviews.some((review) => review.silent_ms >= boundMs);
+    if (hold) {
+      if (reviews.length > 0) hold.lastReviewAtMs = nowMs;
+      if (silent) end(nowMs, "a running review shows no progress", reviews);
+      else if (nowMs - hold.lastReviewAtMs >= boundMs) end(nowMs, "the reviews ended, and other work still holds the restart", reviews);
+    } else if (!silent && reviews.length > 0) {
+      hold = { startedAtMs: nowMs, lastReviewAtMs: nowMs };
+      ports.log("daemon.overdue_restart.hold_started", { new_sha: waiting!.newSha,
+        due_since: fixedClock(waiting!.sinceMs).iso(), waited_ms: nowMs - waiting!.sinceMs, waits_for: reviews });
+    }
+  };
+
+  /** Looks for signs of life at most once per {@link LOOK_MS}, off the caller's turn; the answer stands until the next look. */
+  const look = (): void => {
+    if (looking || !overdue() || ports.nowMs() < nextLookMs) return;
+    nextLookMs = ports.nowMs() + LOOK_MS;
+    looking = true;
+    void ports.heartbeats().then((beats) => judge(beats), (error: unknown) => judge(undefined, String((error as Error)?.message ?? error)))
+      .finally(() => { looking = false; });
   };
 
   return {
@@ -91,26 +134,14 @@ export function overdueRestartHold(ports: OverdueRestartHoldPorts): {
     due: (newSha, builds) => {
       waiting = { newSha, builds, sinceMs: waiting?.sinceMs ?? ports.nowMs() };
       if (hold && builds > 1) end(ports.nowMs(), "more than one build holds the restart", []);
+      look();
     },
-    clear: (reason) => {
-      if (hold) end(ports.nowMs(), reason, []);
-      waiting = undefined;
-    },
+    clear,
     holds: () => {
-      if (waiting === undefined || waiting.builds > 1) return false;
-      const nowMs = ports.nowMs();
-      if (!hold && nowMs - waiting.sinceMs < waitMs) return false;
-      if (nowMs < nextLookMs) return hold !== undefined;
-      nextLookMs = nowMs + LOOK_MS;
-      const seen = look(nowMs);
-      if (hold) {
-        if (seen.silent !== undefined) end(nowMs, seen.silent, seen.reviews);
-      } else if (seen.silent === undefined && seen.reviews.length > 0) {
-        hold = { startedAtMs: nowMs, lastReviewAtMs: nowMs };
-        ports.log("daemon.overdue_restart.hold_started", { new_sha: waiting.newSha,
-          due_since: fixedClock(waiting.sinceMs).iso(), waited_ms: nowMs - waiting.sinceMs, waits_for: seen.reviews });
-      }
-      return hold !== undefined;
+      look();
+      // The first answer takes a file read, so it is waited for, but never longer than one look: a read that hangs holds nothing.
+      const firstAnswerDue = !answered && looking && ports.nowMs() < nextLookMs && ports.reviews().length > 0;
+      return overdue() && (hold !== undefined || firstAnswerDue);
     },
   };
 }

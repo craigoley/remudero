@@ -61,6 +61,7 @@ import { buildMeasurementCadenceRow, wipeTestCadenceEvidenceFields } from "./mea
 import { runOpportunityIntake, openOpportunityIntakePorts, type OpportunityIntakePorts } from "./opportunity-intake.js";
 import { reconcileOpportunityOutcomesAsync, openOpportunityOutcomePorts, type OpportunityOutcomePorts } from "./opportunity-outcomes.js";
 import type { BoardReviewCadenceDecision, BoardReviewReport } from "./board-review.js";
+import type { ReviewClaimHeartbeats } from "./review.js";
 import type { DigestCadenceRunResult } from "./digest.js";
 import type { LedgerCompactionDecision, LedgerCompactionOutcome } from "./ledger-compaction-rung.js";
 import type { BenchmarkCohortPassResult } from "./benchmark-cohort.js";
@@ -2025,6 +2026,8 @@ export interface DaemonDeps {
   hostHeadroomPage?: HostHeadroomPagePorts;
   /** Complete archive union for the boot-time restart estimates and sweep-bound seed (W1-T9632); unreadable disables holdouts. */
   readRestartHistory?: () => readonly string[];
+  /** W1-T18594: the running reviews' heartbeats, archives included. Absent, an overdue restart holds no review back. */
+  readReviewHeartbeats?: () => Promise<ReviewClaimHeartbeats | undefined>;
   bootPhases?: BootPhases;
   /** Re-read the plan from the same source the boot used, returning the fresh plan or `null` when
    *  nothing changed; omitted means the plan stays frozen at boot. The dep owns change detection
@@ -4108,6 +4111,12 @@ const heapAdmissionLatches = new WeakMap<DaemonDeps, HeapAdmissionHoldLatch>();
  *  clock or ticker runs it, and every full pass's gate asks it, so nothing new is admitted beside a drain the process
  *  exits after. */
 const signalAdmissionHolds = new WeakMap<DaemonDeps, RestartAdmission>();
+/** W1-T18594: whether this daemon's due restart has waited too long. Read where every light pass and every full pass gets its
+ *  admission, so no caller has to pass it on, and read live, so a pass that outlives its reviews does not refill the freed lane. */
+const overdueRestartHolds = new WeakMap<DaemonDeps, () => boolean>();
+const OVERDUE_RESTART_HELD_BY = "a due restart has waited too long: the running reviews finish, and none starts before it";
+const heldForOverdueRestart = (deps: DaemonDeps, kind: Parameters<RestartAdmission>[0]): boolean =>
+  (kind === "review" || kind === "plan-review") && overdueRestartHolds.get(deps)?.() === true;
 
 function heapAdmissionHold(deps: DaemonDeps, surface: string, sample: NearLimitSample | undefined) {
   return heapAdmissionLatches.get(deps)?.read(surface, sample);
@@ -4201,14 +4210,15 @@ function heapHeldLightPass<S extends LightPassScope | undefined>(
 ): S | LightPassScope {
   const hold = heapHoldWhileLatched(deps, "light-pass", log);
   const prior = hold ? Object.assign(() => false, { heldBy: hold.reason }) : scope?.admit;
-  if (!deps.registerSignalDrain) return hold ? { ...(scope ?? { reviewOnly: false }), admit: prior } : scope;
+  if (!deps.registerSignalDrain && !overdueRestartHolds.has(deps)) return hold ? { ...(scope ?? { reviewOnly: false }), admit: prior } : scope;
   // A pass can be awaiting GitHub when SIGTERM arrives. Its captured callback must read the live hold.
   const current = () => signalAdmissionHolds.get(deps) ?? prior;
   const admit: RestartAdmission = Object.assign(
-    (...args: Parameters<RestartAdmission>) => current()?.(...args) !== false,
+    (...args: Parameters<RestartAdmission>) => current()?.(...args) !== false && !heldForOverdueRestart(deps, args[0]),
     { recycleWait: scope?.admit?.recycleWait },
   );
-  Object.defineProperty(admit, "heldBy", { get: () => current()?.heldBy });
+  Object.defineProperty(admit, "heldBy", { get: () => signalAdmissionHolds.get(deps)?.heldBy ??
+    (heldForOverdueRestart(deps, "review") ? OVERDUE_RESTART_HELD_BY : prior?.heldBy) });
   return { ...(scope ?? { reviewOnly: false }), admit };
 }
 
@@ -4690,7 +4700,7 @@ async function runGatedSweep(
     // W1-T15427 (#21395 review): a top-of-tick pass carries no latch, so a signal drain closes it here too.
     const latched = (): RestartAdmission | undefined => signalAdmissionHolds.get(deps) ?? latchedAdmission?.();
     const continueReviewAdmissions = ((reviewClass: "review" | "plan-review" = "review") => deps.checkStop?.() === undefined &&
-      deps.checkPause?.() === undefined && latched()?.(reviewClass, "full-sweep") !== false &&
+      deps.checkPause?.() === undefined && latched()?.(reviewClass, "full-sweep") !== false && !heldForOverdueRestart(deps, reviewClass) &&
       !heapHoldWhileLatched(deps, "full-sweep", log)) as ReviewAdmissionGate;
     const workerAdmissionHold = (kind?: "review"): string | undefined => {
       const signalHold = signalAdmissionHolds.get(deps);
@@ -7760,7 +7770,7 @@ export async function runDaemon(
   let restartOnceIdle: Extract<DaemonFreshness, { stale: true }> | undefined;
   // W1-T18594: with no standby to hand over to, a due restart that waited too long keeps new reviews from starting.
   const overdueRestart = overdueRestartHold({ nowMs: () => daemonClock.now(), reviews: inFlightReviewsNow, log,
-    ledgerLines: () => deps.readLedgerLines?.() ?? [] });
+    standby: () => deps.handoff?.enabled() === true, heartbeats: async () => deps.readReviewHeartbeats?.() });
   let safeHandoverDrain: { newSha: string; atMs: number; deadline: DrainDeadline } | undefined;
   // W1-T12231: the last score's change weight and stale reading, used with the current stall share to predict release.
   let freshnessOutlook: { weight: number; staleSinceMs: number } | undefined;
@@ -7833,7 +7843,10 @@ export async function runDaemon(
     sweepLiveness.restartWaiting = action === "defer" && decision.pressure >= bounds.threshold.value &&
       lifetimeEvidence.lifetime_ms >= lifetimeEvidence.effective_min_lifetime_ms;
     restartOnceIdle = sweepLiveness.restartWaiting && coalesce(onceIdle).action === "restart" ? freshness : undefined;
-    if (restartOnceIdle && deps.handoff?.enabled() !== true) overdueRestart.due(freshness.newSha, lanes.length);
+    if (restartOnceIdle) {
+      overdueRestart.due(freshness.newSha, lanes.length);
+      overdueRestartHolds.set(deps, overdueRestart.holds);
+    }
     if (action === "restart") {
       freshnessDecidedAtMs ??= nowMs;
       if (handover?.safe && handoverDrain) {
@@ -8041,9 +8054,7 @@ export async function runDaemon(
     return false;
   };
   const restartAdmission: RestartAdmission = (kind, surface, candidateMs) => {
-    // Asked here, not once per pass: a pass that outlives its reviews refills the freed lane through the same predicate.
-    if (restartWindow === undefined) return (kind === "review" || kind === "plan-review") && overdueRestart.holds()
-      ? false : likelyRestartAdmission(kind, surface, candidateMs);
+    if (restartWindow === undefined) return likelyRestartAdmission(kind, surface, candidateMs);
     const lengthMs = kind === "dispatch-refill" ? candidateMs : restartWindow.lengths[kind];
     if (lengthMs === undefined) return true;
     const leftMs = restartWindow.deadlineMs - daemonClock.now();
@@ -8060,12 +8071,11 @@ export async function runDaemon(
     log("daemon.admission_held", { surface, kind, reason: "restart latched", time_left_ms: Math.max(0, leftMs), measured_length_ms: lengthMs });
     return false;
   };
-  const likelyAdmission: RestartAdmission = (...args) => restartAdmission(...args);
-  Object.defineProperty(likelyAdmission, "heldBy", { get: () => overdueRestart.holds()
-    ? "a due restart has waited too long: the running reviews finish, and none starts before it"
-    : "restart likely, and the work would outlast the predicted restart and its drain" });
-  const latchedAdmission = (): RestartAdmission | undefined => signalAdmissionHolds.get(deps) ??
-    (restartWindow ? restartAdmission : overdueRestart.holds() || restartLikely() ? likelyAdmission : undefined);
+  const likelyAdmission: RestartAdmission = Object.assign(
+    (...args: Parameters<RestartAdmission>) => restartAdmission(...args),
+    { heldBy: "restart likely, and the work would outlast the predicted restart and its drain" });
+  const latchedAdmission = (): RestartAdmission | undefined =>
+    signalAdmissionHolds.get(deps) ?? (restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined);
   // W1-T18477: a restart that is only LIKELY has not closed merging, so it drops no posted pass; a decided one does.
   // Declared before the lane starts: a pass left from before the boot is read at once.
   let preparedFreshnessExit: Promise<FreshnessPass> | undefined;
