@@ -210,3 +210,45 @@ test("an aliased proof root attributes real Node output only inside its canonica
   rmSync(baseAlias); symlinkSync(baseAlias, baseAlias);
   assert.equal(await baseLacksPrAddedExports(base.stdout + base.stderr, baseAlias, headAlias), undefined, "an unresolvable trusted root stays unknown");
 });
+
+/** Node's real TAP output for `source` run at the fixture's base. */
+function runAtBase(f: ReturnType<typeof fixture>, source: string): string {
+  f.put(f.base, "test/probe.test.ts", source);
+  const env: NodeJS.ProcessEnv = { ...process.env, TSX_DISABLE_CACHE: "1" };
+  delete env.NODE_TEST_CONTEXT;
+  const run = spawnSync(process.execPath, ["--import", join(process.cwd(), "node_modules/tsx/dist/loader.mjs"),
+    "--test", "--test-reporter=tap", "test/probe.test.ts"], { cwd: f.base, env, encoding: "utf8", timeout: 10000, maxBuffer: 1024 ** 2 });
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  return run.stdout + run.stderr;
+}
+const probe = (specifier: string) => `import {test} from "node:test";import * as m from "${specifier}";test("probe",()=>{void m;});\n`;
+
+test("W1-T18404 criterion 2: a test that cannot load at the base because the diff adds the module it imports is a genuine miss", async t => {
+  const f = fixture(t);
+  f.put(f.head, "src/fresh.ts", "export const added = 3;\n");
+  for (const specifier of ["#src/fresh.js", "../src/fresh.js"]) {
+    assert.equal(await baseLacksPrAddedExports(runAtBase(f, probe(specifier)), f.base, f.head),
+      "base lacks module(s) src/fresh.ts that the PR adds — the test cannot link there, a genuine miss", specifier);
+  }
+});
+
+test("W1-T18404 criterion 3: a test that cannot load at the base for any other reason stays unknown", async t => {
+  const f = fixture(t);
+  const output = runAtBase(f, probe("#src/fresh.js"));
+  assert.equal(await baseLacksPrAddedExports(output, f.base, f.head), undefined, "the head lacks the module too");
+  f.put(f.head, "src/fresh.ts", "export const added = 3;\n");
+  assert.match(String(await baseLacksPrAddedExports(output, f.base, f.head)), /base lacks module/);
+  assert.equal(await baseLacksPrAddedExports(`${output}# TypeError: broken\n`, f.base, f.head), undefined, "another error beside it");
+  f.put(f.base, "src/fresh.tsx", "export const added = 3;\n");
+  assert.equal(await baseLacksPrAddedExports(output, f.base, f.head), undefined, "the base holds the module");
+
+  assert.equal(await baseLacksPrAddedExports(runAtBase(f, probe("a-package-nobody-installed")), f.base, f.head), undefined, "a missing package");
+  f.put(f.base, "src/broken.ts", "export const = ;\n");
+  f.put(f.head, "src/broken.ts", "export const added = 3;\n");
+  assert.equal(await baseLacksPrAddedExports(runAtBase(f, probe("#src/broken.js")), f.base, f.head), undefined, "a broken file at the base");
+  const moved = (path: string) => `# Error [ERR_MODULE_NOT_FOUND]: Cannot find module '${path}' imported from ${realpathSync(f.base)}/test/probe.test.ts\n`;
+  f.put(f.dir, "outside.ts", "export {};\n");
+  assert.equal(await baseLacksPrAddedExports(moved(join(realpathSync(f.dir), "outside.js")), f.base, f.head), undefined, "a module outside the base");
+  f.put(f.head, "node_modules/dep/index.js", "export {};\n");
+  assert.equal(await baseLacksPrAddedExports(moved(join(realpathSync(f.base), "node_modules/dep/index.js")), f.base, f.head), undefined, "an installed package's file");
+});

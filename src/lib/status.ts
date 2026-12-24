@@ -24,6 +24,7 @@ import { findTaskInCatalogs } from "./task-lookup.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { NEEDS_HUMAN_LABEL } from "./poll-interval.js";
 import { escalationIssueRepositories, issueUrlRepository } from "./escalate.js";
+import { EXTERNAL_DATA_VERDICT } from "./block-reason.js";
 import { isHolderStale } from "./fs-race-safe.js";
 import { isTestRunner } from "./live-write-guard.js";
 import { boardRefreshRollup, instanceBoardSnapshotCache, type BoardSnapshotCache } from "./board-snapshot-cache.js";
@@ -37,6 +38,7 @@ import {
   combinedStatusRestArgs,
   createGhCallPacer,
   fetchBoardPrsRest,
+  type BoardFetchResult,
   fetchLabelledIssuesRest,
   type GhCallPacer,
   mapRestPr,
@@ -322,6 +324,9 @@ export interface StatusProjection {
   independentFailureBlocked?: true;
   /** When the clock alone may lift that block; absent once only new evidence can. */
   independentFailureRetryAtMs?: number;
+  /** W1-T17685: why no merge lifts that block: two PR opens in a row were refused on the same proof, so only a change to
+   *  the task's record can. */
+  independentFailureHold?: "identical-refusal";
   categorizedRefusalRejoin?: CategorizedRefusalRejoin;
   /** W1-T7533: a `failed`/`no_pr` latch released because its evidence changed and its back-off elapsed. */
   independentBlockRelease?: IndependentBlockRelease;
@@ -569,7 +574,6 @@ function statusLedgerUnionFsDeps(
 
 // W1-T951 decision (i): persist in derivePrPrecedence; all projection.merged consumers pass through
 // deriveStatus/projectPlan, covering both credit rungs without run-task.ts changes (W1-T471).
-// Rejected new module/ledger step: docs/forensics/status.md.
 
 /** One path's persisted merge credit for a task — see {@link CreditStore}. */
 export interface CreditStoreEntry {
@@ -633,8 +637,6 @@ export function defaultCreditStorePath(ledgerPath: string): string {
 
 // W1-T2970: reviewable credit overrides replace unreasoned edits to merged PR bodies/history.
 // INVARIANT — SUBTRACT ONLY: only remove-credit is legal; refuse grants by name (Law 5).
-// INVARIANT — FAIL TOWARD THE STATUS QUO: absent/unreadable/unparseable means no rows, preventing
-// one malformed edit from redispatching the merged backlog. Rationale: plan/credit-overrides.yaml.
 
 /** One operator ruling that a (task, pull request) credit pairing does not stand. */
 export interface CreditOverrideRow {
@@ -1733,7 +1735,7 @@ function dispatchStreakTally(
   const refusalByRunId = new Map<string, string>();
   const runRows = runErrorRunRows(rows);
   for (const line of rows) {
-    const refusal = line.task_id === taskId && line.step === "verdict" ? streakRefusal(line, typeof line.run_id === "string" ? runRows.get(line.run_id) : undefined) : undefined;
+    const refusal = line.task_id === taskId && line.step === "verdict" ? streakRefusal(line, typeof line.run_id === "string" ? runRows.get(line.run_id) : undefined) ?? (environmentalCause(line.cause) ? line.cause : undefined) : undefined;
     if (refusal !== undefined && typeof line.run_id === "string") refusalByRunId.set(line.run_id, refusal);
   }
   const orphanRunIds = orphanedRunIds(lines, taskId, index, opts);
@@ -2591,9 +2593,6 @@ export interface RunBranchClaimGap {
 /**
  * W1-T2429 — DETECTION, AND NOTHING ELSE (rationale §5). Does `pr` carry `taskId`'s anchored trailer on a head
  * branch that claims the task in NONE of the three accepted forms? A PLAN FILING NAMES NOTHING (acceptance 3):
- * {@link hasAnchoredTrailer} is the FIRST gate, so a filing returns `undefined` before the head is inspected.
- * OWNERSHIP IS RE-USED, NEVER RE-DERIVED (4). A MERGED PR IS STILL CREDITED (1 REPORTS, never DENIES). PURE
- * (6), and NEVER CONSULTED BY DISPATCH (5).
  */
 export function runBranchClaimGap(pr: PrRef, taskId: string): RunBranchClaimGap | undefined {
   if (!hasAnchoredTrailer(pr.body, taskId)) return undefined;
@@ -3032,22 +3031,6 @@ function derivePrPrecedence(
     const planOnlyFilingRefusal = wouldCredit && isPlanOnlyFilingPr(ledgerLines, trailerPr.url, ledgerIndex, reviewHead(trailerPr));
     // W1-T413: the DIFF-BASED plan-only refusal, for any hit that would otherwise credit and that the ledger
     // check did not refuse.
-    //
-    // ⚠ W1-T3067 — `ownsOwnRunBranch` NO LONGER SUPPRESSES THIS, AND THAT SUPPRESSION WAS THE BUG.
-    // The removed clause read `&& !ownsOwnRunBranch(head, task.id)`, justified as "a worker's own
-    // run-branch PR is an implementation by construction". IT IS NOT: a worker dispatched on a task
-    // opens its PR from `run-<id>-<epoch>`, and a lane that decides the right move is an AMENDMENT
-    // files one from that same branch. MEASURED: #3195 (head `run-W1-T2371-<epochMs>`, whole
-    // diff `plan/tasks.d/W1-T2371-*.yaml`) and #3896 (head `run-W1-T2648-<epochMs>`) are exactly
-    // that shape, and the ledger arm above cannot catch them either — so nothing did, and W1-T2794's
-    // supersession rung closed the validated build in #4461 against #3195.
-    //
-    // A run branch says WHO opened the PR; the changed paths say WHAT is in it. Only the second
-    // answers this question.
-    //
-    // THE SHORTCUT WAS A COST CONTROL, SO THE COST IS PAID LOCALLY INSTEAD: `mergedPathsByPr` is one
-    // `git log` per pass. The `changedFiles` network call remains the fallback for a PR outside that
-    // window, which keeps behaviour there byte-identical to before.
     const planOnlyDiffRefusal =
       wouldCredit && !planOnlyFilingRefusal
         ? (() => {
@@ -3469,6 +3452,8 @@ export const ENVIRONMENTAL_BLOCK_VERDICTS: ReadonlySet<string> = new Set([
 ]);
 /** W1-T4597: `failed` verdict stages that are environmental (the Codex output cap, W1-T4595). */
 export const ENVIRONMENTAL_BLOCK_STAGES: ReadonlySet<string> = new Set(["worker.bounded_output"]);
+/** W1-T9854: `failed` verdict causes that are environmental: the harness process could not load one of its own modules. */
+export const ENVIRONMENTAL_BLOCK_CAUSES: ReadonlySet<string> = new Set(["harness-module-unresolved"]);
 /** W1-T4655/W1-T4701: the stages of the verdict a THROWN run writes (run-task.ts `endThrownRun`) — its
  *  ending, never a new signal about the task, so each leaves the streak where its verdict-less run did. */
 export const THROWN_RUN_VERDICT_STAGE_LIST = [
@@ -3493,9 +3478,13 @@ export const ENVIRONMENTAL_BLOCK_COOLDOWN_MS = 6 * 60 * 60 * 1000;
  *  cooldown starts to double. A block that outlived the fault held three console tasks for good after one bad day. */
 export const MAX_ENVIRONMENTAL_REOFFERS = 2;
 
-export function isEnvironmentalBlock(verdict: unknown, stage: unknown): boolean {
+export function isEnvironmentalBlock(verdict: unknown, stage: unknown, cause?: unknown): boolean {
   if (typeof verdict === "string" && ENVIRONMENTAL_BLOCK_VERDICTS.has(verdict)) return true;
-  return verdict === "failed" && typeof stage === "string" && ENVIRONMENTAL_BLOCK_STAGES.has(stage);
+  return verdict === "failed" && ((typeof stage === "string" && ENVIRONMENTAL_BLOCK_STAGES.has(stage)) || environmentalCause(cause));
+}
+
+function environmentalCause(cause: unknown): cause is string {
+  return typeof cause === "string" && ENVIRONMENTAL_BLOCK_CAUSES.has(cause);
 }
 
 /** W1-T4597: has the environment plausibly changed since an environmental block at `blockMs` — a
@@ -3528,8 +3517,31 @@ function environmentChangedSince(
   return before !== undefined && afterShas.some((sha) => sha !== before.sha);
 }
 
+/** W1-T18448: the preflight check behind each verdict that refuses a run without proof, and its row's field for a pass. */
+const PREFLIGHT_CHECKS: Readonly<Record<string, { step: string; proven: string }>> = {
+  blocked_containment: { step: "containment.probe", proven: "contained" },
+  blocked_isolation: { step: "isolation.probe", proven: "isolated" },
+};
+
+/** W1-T18448: true when the check that refused a run was proven (for any task) strictly after `blockMs`, on `provider`
+ *  when the refused row named one. It shortens a wait, never a check: the next run proves its own or is refused again. */
+function checkProvenSince(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  blockMs: number,
+  check: { step: string; proven: string },
+  provider: string | undefined,
+  index: LedgerIndex | undefined,
+): boolean {
+  return indexedStepRows(lines, check.step, index).some((line) =>
+    line.step === check.step && line[check.proven] === true && (provider === undefined || line.provider === provider) &&
+    typeof line.ts === "string" && Date.parse(line.ts) > blockMs);
+}
+
 /** W1-T7533: the first back-off a released `failed`/`no_pr` latch serves; each consecutive latch doubles it. */
 export const INDEPENDENT_BLOCK_BASE_BACKOFF_MS = 60 * 60 * 1000;
+/** The stops that release on a back-off plus new evidence. Data a build could not fetch arrives as a merge or a changed
+ *  record, and until this list named that stop nothing could start such a task again. */
+const LATCH_RELEASING_VERDICTS: ReadonlySet<string> = new Set(["failed", "no_pr", EXTERNAL_DATA_VERDICT]);
 /** W1-T7533: the ledger step a writer records once per released latch, keyed by `blocking_run_id`. */
 export const INDEPENDENT_BLOCK_RELEASED_STEP = "dispatch.independent_block_released";
 
@@ -3538,7 +3550,8 @@ export const INDEPENDENT_BLOCK_RELEASED_STEP = "dispatch.independent_block_relea
 export interface IndependentBlockRelease {
   blockingRunId: string;
   blockedAt: string;
-  evidence: "main_moved" | "contract_revised" | "provider_recovered";
+  /** W1-T18537, `scope_granted`: the record now declares every file that the stopped build asked for. */
+  evidence: "main_moved" | "contract_revised" | "provider_recovered" | "scope_granted";
   /** For `main_moved`: the first merge credit (any task) dated after the block. */
   mergedTaskId?: string;
   mergedAt?: string;
@@ -3553,6 +3566,13 @@ export interface IndependentBlockRelease {
   backoffMs: number;
   /** A {@link INDEPENDENT_BLOCK_RELEASED_STEP} row already names this blocking run, so it is not re-ledgered. */
   receiptRecorded: boolean;
+}
+
+/** W1-T18537: every path a `scope_needed` stop asked for is declared, by its own name or by a folder that holds it. A stop
+ *  that names no path asked for nothing that a record can grant. */
+function scopeGranted(asked: unknown, declared: readonly string[]): boolean {
+  return Array.isArray(asked) && asked.length > 0 && asked.every((path) => typeof path === "string" &&
+    declared.some((entry) => path === entry || path.startsWith(entry.endsWith("/") ? entry : `${entry}/`)));
 }
 
 /** W1-T7533: the first merge credit (any task) dated strictly after `blockMs`, if main has moved since. */
@@ -3581,7 +3601,7 @@ const WORKER_RESULT_STEPS: ReadonlySet<string> = new Set(["recon.done", "impleme
  *  `ts` anywhere. A reader feeding it only plan tasks' rows must keep these too. */
 export const PROJECTION_STEP_READS: ReadonlySet<string> = new Set([
   "pr.opened", "review.posted", PLAN_ONLY_REVIEW_MARKER_STEP, "daemon.boot", "verdict", "verdict.merged",
-  "escalation.issue_opened", "primary_shadow.issue_published", ...WORKER_RESULT_STEPS,
+  "escalation.issue_opened", "primary_shadow.issue_published", "containment.probe", "isolation.probe", ...WORKER_RESULT_STEPS,
 ]);
 /** W1-T8676: the reasons `workerErrorVerdict` (src/run-task.ts) gives a non-budget worker error. W1-T9034: only the
  *  fallback for a verdict row carrying neither `stage` nor `subtype`, since `failOnWorkerError` may overwrite it. */
@@ -3635,10 +3655,6 @@ export function independentBlockReleasesFrom(
 /** Latest durable independent-failure block, unless superseded by dispatch.
  *  Historical `blocked_illformed` is zero-cost, before lock/worker creation; keep the row but readmit.
  *  Unknown/absent verdicts remain durable: only proven pre-dispatch refusals qualify.
- *  W1-T3979: historical `blocked_inflight` records scheduling contention with a real worker, not task failure.
- *  Keep that row but never exclude after its lock releases; daemon.ts no longer writes fresh instances.
- *  W1-T3978: producer-owned refusal after substantive shell-less edits gets one pending retry marker,
- *  spent at retry `run.start`; a second refusal stays blocked. Ordinary `no_pr` never enters this machine.
  *  W1-T7533: see {@link independentFailureLatch}. */
 export function latestIndependentFailureBlock(
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -3651,11 +3667,31 @@ export function latestIndependentFailureBlock(
   return independentFailureLatch(lines, taskId, index, nowMs, categorizedRefusalRunId, currentContractRevision).blocked;
 }
 
+/** W1-T17685: whether two refused PR opens, read as their `pr.open_refused` rows, are the SAME refusal: one proof, one class,
+ * one task contract and one runner scope. A rebuild cannot change that answer; the record can. A proof that could not be run
+ * (`proof_exec`) says nothing about the record, so it never counts. */
+export function isIdenticalPrOpenRefusal(
+  latest: Record<string, unknown> | undefined,
+  previous: Record<string, unknown> | undefined,
+): boolean {
+  if (latest === undefined || previous === undefined) return false;
+  if (latest.proof_exec !== undefined || previous.proof_exec !== undefined) return false;
+  if (typeof latest.proof !== "string" || typeof latest.pre_dispatch_contract_revision !== "string") return false;
+  return latest.proof === previous.proof && latest.refusal_class === previous.refusal_class &&
+    latest.pre_dispatch_contract_revision === previous.pre_dispatch_contract_revision &&
+    latest.runner_config_digest === previous.runner_config_digest;
+}
+
 /** W1-T7533: a `failed`/`no_pr` latch blocked the run.start that alone could clear it. It now releases
  * once main moved (a merge credit after the block) or the task's contract revision changed, AND the block
- * is older than a back-off doubling per consecutive latch. Other verdict classes keep their own rules.
+ * is older than a back-off doubling per consecutive latch. A stop for data the build could not fetch follows the
+ * same rule. Other verdict classes keep their own rules.
+ * W1-T18537: a stop that asked for more files releases at once when the record declares them all (`declaredFiles`): the
+ * record holds the very answer the build waited for. A stop that already saw this record's revision stays.
  * W1-T8676: a `failed` latch from a worker error releases at once when the same provider later ends a worker
- * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back. */
+ * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back.
+ * W1-T17685: when the latched run's PR open was refused exactly as the task's previous refused one, a merge is no evidence
+ * and only a revised contract releases it. A run handed off before it opened a PR keeps the streak. */
 export function independentFailureLatch(
   lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
@@ -3663,15 +3699,20 @@ export function independentFailureLatch(
   nowMs?: number,
   categorizedRefusalRunId?: string,
   currentContractRevision?: string | (() => string),
-): { blocked: boolean; release?: IndependentBlockRelease; retryAtMs?: number } {
+  declaredFiles?: readonly string[],
+): { blocked: boolean; release?: IndependentBlockRelease; retryAtMs?: number; hold?: "identical-refusal" } {
   let retryAtMs: number | undefined;
   let last: "run" | "blocked" | "admission_refused" | "inflight_deferral" | "credit_refused" | undefined;
   // W1-T4597: the stage each run's verdict named, the current streak of consecutive environmental
   // blocks, and when the latest one landed.
   const stageByRun = new Map<string, unknown>();
+  const causeByRun = new Map<string, unknown>();
   const environmentalRuns = new Set<string>();
   let environmentalBlockMs: number | undefined;
   let environmentalBlockHost: string | undefined;
+  // W1-T18448: the run and the check behind the latest environmental block, and the provider each refused check ran on.
+  let refusedCheck: { runId: string; step: string; proven: string } | undefined;
+  const refusedProviders = new Map<string, string>();
   // W1-T17841: the run whose refusal still blocks. A later run that ends another way clears it, and so does
   // the start of a run that the released latch allowed. A re-offer's start alone does not: it is spent, not judged.
   let harnessRefusalRun: string | undefined;
@@ -3689,6 +3730,7 @@ export function independentFailureLatch(
   // W1-T7533: the latest `failed`/`no_pr` latch, how many consecutive runs latched that way, and the
   // contract revision each run's verdict saw. A run that ends without any block resets the streak.
   const revisionByRun = new Map<string, unknown>();
+  const scopeAskedByRun = new Map<string, unknown>();
   // W1-T8676: each run's worker-error verdict (when, and which provider), and the provider its worker rows name.
   const workerErrorByRun = new Map<string, { ms: number; provider: unknown }>();
   const providerByRun = new Map<string, string>();
@@ -3697,26 +3739,44 @@ export function independentFailureLatch(
   let failureStreak = 0;
   let runOpen = false;
   let runLatched = false;
+  let runHandedOffUnopened = false;
+  let runOpenedPr = false;
+  let refusedOpen: Record<string, unknown> | undefined;
+  let previousRefusedOpen: Record<string, unknown> | undefined;
   for (const line of indexedTaskRows(lines, taskId, index)) {
     if (line.task_id !== taskId && line.task !== taskId) continue;
     if (line.step === INDEPENDENT_BLOCK_RELEASED_STEP && typeof line.blocking_run_id === "string") {
       releasedRuns.add(line.blocking_run_id);
     }
     if (line.step === "run.start") {
-      if (runOpen && !runLatched) failureStreak = 0;
+      if (runOpen && !runLatched && (runOpenedPr || !runHandedOffUnopened)) failureStreak = 0;
       runOpen = true;
       runLatched = false;
+      runHandedOffUnopened = false;
+      runOpenedPr = false;
+    }
+    if (line.step === "pr.opened") runOpenedPr = true;
+    if (line.step === "verdict" && line.verdict === "handed_off") runHandedOffUnopened = !line.pr_url;
+    if (line.step === "pr.open_refused") {
+      if (line.run_id !== refusedOpen?.run_id) previousRefusedOpen = refusedOpen; // a rotated ledger can carry one row twice
+      refusedOpen = line;
     }
     if (typeof line.step === "string" && WORKER_RESULT_STEPS.has(line.step) && typeof line.run_id === "string" &&
       typeof line.provider === "string") providerByRun.set(line.run_id, line.provider);
+    if (typeof line.run_id === "string" && typeof line.provider === "string" &&
+      Object.values(PREFLIGHT_CHECKS).some((check) => check.step === line.step && line[check.proven] === false)) {
+      refusedProviders.set(`${line.step} ${line.run_id}`, line.provider);
+    }
     if (line.step === "verdict" && typeof line.run_id === "string") {
       stageByRun.set(line.run_id, line.stage);
+      causeByRun.set(line.run_id, line.cause);
       revisionByRun.set(line.run_id, line.pre_dispatch_contract_revision);
+      if (line.verdict === "no_pr" && line.reason === "scope_needed") scopeAskedByRun.set(line.run_id, line.paths);
       const verdictMs = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
       if (isWorkerErrorVerdict(line) && Number.isFinite(verdictMs)) workerErrorByRun.set(line.run_id, { ms: verdictMs, provider: line.provider });
       // W1-T4655/W1-T4701: a thrown run's verdict keeps the streak, as its verdict-less row did.
       const thrownRunEnding = typeof line.stage === "string" && THROWN_RUN_VERDICT_STAGES.has(line.stage);
-      if (!thrownRunEnding && !isEnvironmentalBlock(line.verdict, line.stage)) environmentalRuns.clear();
+      if (!thrownRunEnding && !isEnvironmentalBlock(line.verdict, line.stage, line.cause)) environmentalRuns.clear();
     }
     if (line.step === "run.start") {
       if (retryPending) retrySpent = true;
@@ -3742,6 +3802,17 @@ export function independentFailureLatch(
       // refused says so in its verdict (above), so any other verdict means the refusal inside that run did not stand.
       if (typeof line.run_id === "string" && startedSinceRefusal.has(line.run_id)) harnessRefusalRuns.delete(line.run_id);
       endedAnotherWay(line.run_id);
+      // W1-T9854: a run that throws gets no block row, so this verdict is itself the environmental block. Without it a paid
+      // run would be offered again at once, and fail at the same missing module.
+      if (typeof line.run_id === "string" && line.verdict === "failed" && environmentalCause(line.cause)) {
+        const ms = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
+        last = "blocked";
+        environmentalRuns.add(line.run_id);
+        environmentalBlockMs = Number.isFinite(ms) ? ms : undefined;
+        environmentalBlockHost = typeof line.host === "string" ? line.host : undefined;
+        failureLatch = undefined;
+        runLatched = true;
+      }
     } else if (line.step === "dispatch.blocked_independent") {
       const runId = typeof line.run_id === "string" ? line.run_id : "";
       const exactHarnessRefusal =
@@ -3761,18 +3832,20 @@ export function independentFailureLatch(
             : line.verdict === "task_already_merged"
               ? "credit_refused" // W1-T4413: a refusal about credit, not a task failure
               : "blocked";
-      const environmental = last === "blocked" && isEnvironmentalBlock(line.verdict, line.stage ?? stageByRun.get(runId));
+      const environmental = last === "blocked" && isEnvironmentalBlock(line.verdict, line.stage ?? stageByRun.get(runId), line.cause ?? causeByRun.get(runId));
       const ms = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
       if (environmental) {
         environmentalRuns.add(runId || String(line.ts)); // by run: a rotated ledger can carry one block's row twice
         environmentalBlockMs = Number.isFinite(ms) ? ms : undefined;
         environmentalBlockHost = typeof line.host === "string" ? line.host : undefined;
+        const check = PREFLIGHT_CHECKS[String(line.verdict)];
+        refusedCheck = check && { runId, ...check };
       } else if (last === "blocked") {
         environmentalRuns.clear();
         environmentalBlockMs = undefined;
         environmentalBlockHost = undefined;
       }
-      if (last === "blocked" && !environmental && (line.verdict === "failed" || line.verdict === "no_pr") &&
+      if (last === "blocked" && !environmental && typeof line.verdict === "string" && LATCH_RELEASING_VERDICTS.has(line.verdict) &&
         runId && typeof line.ts === "string" && Number.isFinite(ms)) {
         if (!runLatched) failureStreak += 1;
         failureLatch = { runId, ts: line.ts, ms, verdict: line.verdict };
@@ -3793,6 +3866,7 @@ export function independentFailureLatch(
     }
   }
   if (retryPending) return { blocked: false };
+  let hold: "identical-refusal" | undefined;
   // W1-T7533: the latest block is a task-caused `failed`/`no_pr` latch (any W1-T3978 retry already
   // spent, since a pending one returned above) and not a W1-T6593 categorized refusal.
   if (last === "blocked" && failureLatch !== undefined && failureLatch.runId !== categorizedRefusalRunId) {
@@ -3806,16 +3880,26 @@ export function independentFailureLatch(
         receiptRecorded: releasedRuns.has(failureLatch.runId), evidence: "provider_recovered", provider,
         recoveredAt: recovered.ts, recoveredTaskId: recovered.taskId, recoveredStep: recovered.step } };
     }
+    const seenRevision = revisionByRun.get(failureLatch.runId);
+    const revision = (): string | undefined =>
+      typeof currentContractRevision === "function" ? currentContractRevision() : currentContractRevision;
+    if (scopeGranted(scopeAskedByRun.get(failureLatch.runId), declaredFiles ?? []) &&
+      (typeof seenRevision !== "string" || seenRevision !== revision())) {
+      return { blocked: false, release: { blockingRunId: failureLatch.runId, blockedAt: failureLatch.ts, latchCount, backoffMs: 0,
+        receiptRecorded: releasedRuns.has(failureLatch.runId), evidence: "scope_granted" } };
+    }
     const backoffMs = INDEPENDENT_BLOCK_BASE_BACKOFF_MS * 2 ** (latchCount - 1);
     if (now - failureLatch.ms >= backoffMs) {
-      const seenRevision = revisionByRun.get(failureLatch.runId);
       const served = { blockingRunId: failureLatch.runId, blockedAt: failureLatch.ts, latchCount, backoffMs,
         receiptRecorded: releasedRuns.has(failureLatch.runId) };
-      const current = typeof currentContractRevision === "function" ? currentContractRevision() : currentContractRevision;
+      const current = revision();
       if (typeof seenRevision === "string" && current !== undefined && seenRevision !== current) {
         return { blocked: false, release: { ...served, evidence: "contract_revised" } };
       }
-      const merge = firstMergeAfter(lines, failureLatch.ms, index);
+      if (refusedOpen?.run_id === failureLatch.runId && isIdenticalPrOpenRefusal(refusedOpen, previousRefusedOpen)) {
+        hold = "identical-refusal";
+      }
+      const merge = hold === undefined ? firstMergeAfter(lines, failureLatch.ms, index) : undefined;
       if (merge) {
         return { blocked: false, release: { ...served, evidence: "main_moved", mergedTaskId: merge.taskId, mergedAt: merge.ts } };
       }
@@ -3825,12 +3909,16 @@ export function independentFailureLatch(
   if (last === "blocked" && environmentalBlockMs !== undefined) {
     const now = nowMs ?? (index?.rows === lines ? index.latestTsMs : latestLedgerTsMs(lines)) ?? environmentalBlockMs;
     const past = environmentalRuns.size - MAX_ENVIRONMENTAL_REOFFERS;
+    // W1-T18448: the doubled wait stands for a fault that lasts. A check proven since says it is over: one cooldown is enough.
+    const over = past > 0 && refusedCheck !== undefined && checkProvenSince(
+      lines, environmentalBlockMs, refusedCheck, refusedProviders.get(`${refusedCheck.step} ${refusedCheck.runId}`), index);
+    const waitMs = ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** (over ? 0 : Math.max(0, past));
     if (past > 0
-      ? now - environmentalBlockMs >= ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** past
+      ? now - environmentalBlockMs >= waitMs
       : environmentChangedSince(lines, environmentalBlockMs, environmentalBlockHost, now, index)) return { blocked: false };
-    retryAtMs = environmentalBlockMs + ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** Math.max(0, past);
+    retryAtMs = environmentalBlockMs + waitMs;
   }
-  return { blocked: last === "blocked", ...(retryAtMs !== undefined ? { retryAtMs } : {}) };
+  return { blocked: last === "blocked", ...(retryAtMs !== undefined ? { retryAtMs } : {}), ...(hold ? { hold } : {}) };
 }
 
 /** JOIN LIVE STATE, DO NOT PATCH THE HISTORY SCAN (W1-T182). Returns `undefined` ONLY when the issue is
@@ -3879,9 +3967,6 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
   const ledgerLines = readLedger(deps.ledgerPath);
   // W1-T2970 / W1-T5353 — THE OVERRIDE RULING, as a per-PAIRING exclusion INSIDE the walk: an overridden
   // (task, PR) pairing is skipped at the rung that would credit it, so a later legitimate merge still answers.
-  // It only ever SUBTRACTS: there is no path here that can turn an uncredited task into a merged one. The
-  // backstop below runs ABOVE the merged-is-terminal return, because that return is exactly what an override
-  // exists to prevent.
   const overrides = creditOverrideExclusion(task, deps);
   const credited = derivePrPrecedence(task, deps, ledgerLines, overrides);
   const base = applyCreditOverride(credited, overrides);
@@ -3895,7 +3980,7 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
   const taskRows = indexedTaskRows(ledgerLines, task.id, deps.ledgerIndex);
   const refusalSource = activeCategorizedRefusal(task.id, taskRows);
   const latch = independentFailureLatch(
-    ledgerLines, task.id, deps.ledgerIndex, now(), refusalSource?.runId, () => preDispatchContractRevision(task),
+    ledgerLines, task.id, deps.ledgerIndex, now(), refusalSource?.runId, () => preDispatchContractRevision(task), task.files,
   );
   if (latch.release) projection.independentBlockRelease = latch.release;
   if (latch.blocked) {
@@ -3905,6 +3990,7 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
       projection.status = "blocked";
       projection.independentFailureBlocked = true;
       if (latch.retryAtMs !== undefined) projection.independentFailureRetryAtMs = latch.retryAtMs;
+      if (latch.hold) projection.independentFailureHold = latch.hold;
     }
   }
 
@@ -3922,7 +4008,6 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
         runState.lastActivityTs !== undefined && now() - Date.parse(runState.lastActivityTs) <= livenessBoundMs;
       // THE THIRD DISJUNCT (see {@link DeriveDeps.inflightHolder}): a HELD lock whose holder is judged STILL
       // ALIVE by `isHolderStale` (W1-T368 — pid liveness alone is not enough, a recycled pid must not count).
-      // Both halves are required and neither suffices; absent the dependency the disjunct is skipped.
       const holder = deps.inflightHolder?.(task.id) ?? null;
       const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
       const hasLiveLock =
@@ -4447,7 +4532,6 @@ export function projectPlan(
     const captured = byTask;
     // W1-T2392: the SAME rows, walked once more in memory for the prose index — no second fetch, and skipped
     // entirely when the batched read failed.
-    // Only the uncredited-build warning reads the index, so a pass that skips the warning skips the walk too.
     const prose = allMerged !== null && !effectiveDeps.skipUncreditedBuildWarning
       ? effectiveDeps.github.mergedProseIndex?.(allMerged) ?? indexProseNamedTaskIds(allMerged)
       : undefined;
@@ -5094,8 +5178,8 @@ const issueSeedRows = (seed: ReadonlyMap<string, BoardIssueRest> | undefined): B
 const BOARD_PREWARM_WORKER_KIND = "remudero-board-prewarm-walk" as const;
 
 /** What the main thread hands the worker — plain data only, per `workerData`'s structured-clone contract. The
- *  two `known` maps are the SAME delta caches the fetch helpers carry between refreshes; a Map clones
- *  structurally, so the worker's copy is a snapshot, never a live handle into this process's memory. */
+ *  `known` values are what the delta walks stop against; they clone structurally, so the worker's copy is a
+ *  snapshot, never a live handle into this process's memory. */
 interface PrewarmWorkerRequest {
   kind: typeof BOARD_PREWARM_WORKER_KIND;
   owner: string;
@@ -5104,7 +5188,8 @@ interface PrewarmWorkerRequest {
   fetchOpen: boolean;
   fetchMerged: boolean;
   fetchIssues: boolean;
-  knownBoardPrs?: Map<number, BoardPrRest>;
+  /** W1-T18482: each held closed PR's `updatedAt`, all the delta walk reads of it. The rows stay on the main thread. */
+  knownClosed?: Map<number, string>;
   knownIssues?: BoardIssueRest[];
   /** Open PRs whose review state the walk refreshes, so a board recompute never shells one per row. */
   reviewRefs?: Array<{ url: string; headRef: string }>;
@@ -5152,6 +5237,22 @@ function prewarmRunChannel<T, R extends { rows: T[]; truncated: boolean; calls: 
   }
 }
 
+/** W1-T18482: the closed walk against the held rows' stamps. A delta answers ONLY the rows it read, never the held ones:
+ *  a reply with every closed PR was a second copy of the board in the main heap after each refresh. */
+function closedRowsRead(req: PrewarmWorkerRequest, fetchJson: (args: string[]) => unknown): BoardFetchResult {
+  const known = new Map([...(req.knownClosed ?? [])].map(([number, updatedAt]) => [number, { number, updatedAt } as BoardPrRest]));
+  const fetched = fetchBoardPrsRest(req.owner, req.repo, fetchJson, known, "closed");
+  return { ...fetched, rows: fetched.rows.filter((row) => known.get(row.number) !== row) };
+}
+
+/** W1-T18482: the whole closed half a walk answers: the rows held when it started, each row it read in its place. */
+function withHeldClosed(outcome: PrewarmChannelOutcome<BoardPrRest>, held: ReadonlyMap<number, BoardPrRest> | undefined): PrewarmChannelOutcome<BoardPrRest> {
+  if (!outcome.ok || outcome.mode !== "delta" || held === undefined) return outcome;
+  const rows = new Map(held);
+  for (const row of outcome.rows) rows.set(row.number, row);
+  return { ...outcome, rows: [...rows.values()] };
+}
+
 /** THE WALK ITSELF — one channel set, run synchronously wherever it is CALLED FROM. Factored out of the worker
  *  branch so it has exactly ONE body: the worker calls it in the spawned thread, and the spawn-failure fallback
  *  calls it on the main thread, which keeps that fallback binary-aware and gives every line real coverage. */
@@ -5185,7 +5286,7 @@ function runPrewarmChannelsSync(req: PrewarmWorkerRequest): PrewarmWorkerRespons
   }
   if (req.fetchMerged) {
     const { fetchJson, bytes } = makeFetchJson();
-    response.merged = prewarmRunChannel(() => fetchBoardPrsRest(req.owner, req.repo, fetchJson, req.knownBoardPrs, "closed"), bytes);
+    response.merged = prewarmRunChannel(() => closedRowsRead(req, fetchJson), bytes);
   }
   if (req.fetchIssues) {
     const { fetchJson, bytes } = makeFetchJson();
@@ -5965,6 +6066,7 @@ export function buildBatchedGithub(
     };
     if (fetchMerged || fetchIssues) seedFromInstance();
     const budget = githubInstallationBudget().threadInput();
+    const heldClosed = knownBoardPrs;
     const req: PrewarmWorkerRequest = {
       kind: BOARD_PREWARM_WORKER_KIND,
       owner,
@@ -5973,7 +6075,7 @@ export function buildBatchedGithub(
       fetchOpen,
       fetchMerged,
       fetchIssues,
-      knownBoardPrs,
+      ...(fetchMerged && heldClosed ? { knownClosed: new Map([...heldClosed.values()].map((row) => [row.number, row.updatedAt])) } : {}),
       knownIssues,
       reviewRefs,
       ...(budget === undefined ? {} : { budget }),
@@ -6000,7 +6102,7 @@ export function buildBatchedGithub(
       console.error(`board gateway: prewarm worker spawn failed, falling back to a synchronous walk: ${err instanceof Error ? err.message : String(err)}`);
       const response = runPrewarmChannelsSync(req);
       if (response.open) applyOpenOutcome(response.open, elapsedMs, previouslyOpen);
-      if (response.merged) applyMergedOutcome(response.merged, elapsedMs);
+      if (response.merged) applyMergedOutcome(withHeldClosed(response.merged, heldClosed), elapsedMs);
       if (response.issues) applyIssuesOutcome(response.issues);
       applyReviews(response.reviews);
       recordWarm(response);
@@ -6036,7 +6138,7 @@ export function buildBatchedGithub(
       settle(() => {
         const elapsedMs = Math.max(0, now() - startedAt);
         if (msg.open) applyOpenOutcome(msg.open, elapsedMs, previouslyOpen);
-        if (msg.merged) applyMergedOutcome(msg.merged, elapsedMs);
+        if (msg.merged) applyMergedOutcome(withHeldClosed(msg.merged, heldClosed), elapsedMs);
         if (msg.issues) applyIssuesOutcome(msg.issues);
         applyReviews(msg.reviews);
       }, msg);

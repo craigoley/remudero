@@ -196,6 +196,9 @@ SERVE_GENS_DIR_OVERRIDE="${RMD_SERVE_GENS_DIR:-}"
 SERVE_GENS_DIR="${SERVE_GENS_DIR_OVERRIDE:-${HOME:-/root}/rmd-serve-gens}"
 SERVE_GENS_MOUNT_DEST="/home/node/rmd-serve-gens"
 SERVE_SUPERVISOR_ENTRY="/app/src/lib/serve-supervisor-main.ts"
+# W1-T9117 (docs/adr/0008-the-daemon-main-runs-from-the-bundle.md, "Serve"): the image's resolver, asked whether the
+# supervisor may start from its own bundle (a CHILD_ENTRIES entry built at image build). BAKED: it ships with the image.
+SERVE_SUPERVISOR_RESOLVER="/app/scripts/build-child-entries.mjs"
 SERVE_NETWORK_ENV_VALUE="container"
 
 BANNER_WAIT_S="${RMD_SERVE_BANNER_WAIT_S:-60}"
@@ -999,7 +1002,11 @@ SERVE_GENS_ARGS=()
 SERVE_CMD=(./bin/rmd serve --host "${SERVE_BIND_HOST}" --port "${SERVE_PORT}")
 if [ "${SERVE_SUPERVISOR}" = "on" ]; then
   SERVE_GENS_ARGS=(-v "${SERVE_GENS_DIR}:${SERVE_GENS_MOUNT_DEST}" -e "RMD_SERVE_GENS_DIR=${SERVE_GENS_MOUNT_DEST}")
-  SERVE_CMD=(sh -c "if [ -f ${SERVE_SUPERVISOR_ENTRY} ]; then exec node --import /app/node_modules/tsx/dist/loader.mjs ${SERVE_SUPERVISOR_ENTRY} -- serve --host ${SERVE_BIND_HOST} --port ${SERVE_PORT}; fi; echo 'rmd-serve: this image has no serve supervisor; serving directly' >&2; exec ./bin/rmd serve --host ${SERVE_BIND_HOST} --port ${SERVE_PORT}")
+  # W1-T9117: the supervisor starts from the image's bundle under plain node with source maps on when the image's resolver
+  # answers bundle (current, maps beside it, no unsettled attempt of this source); on any doubt, today's tsx line.
+  # RMD_MAIN_ENTRY names the choice for serve.supervisor_start, which settles a bundled start's attempt.
+  SERVE_SUPERVISOR_PICK="c=\$(node ${SERVE_SUPERVISOR_RESOLVER} --root /app --main-entry serve-supervisor 2>/dev/null); k=\$(printf '%s' \"\$c\" | cut -f1); r=\$(printf '%s' \"\$c\" | cut -f2); b=\$(printf '%s' \"\$c\" | cut -f3); if [ \"\$k\" = bundle ] && [ -f \"\$b\" ]; then export RMD_MAIN_ENTRY=\"bundle:\$r\"; exec node --enable-source-maps \"\$b\" -- serve --host ${SERVE_BIND_HOST} --port ${SERVE_PORT}; fi; export RMD_MAIN_ENTRY=\"tsx:\${r:-resolver-gave-no-answer}\";"
+  SERVE_CMD=(sh -c "if [ -f ${SERVE_SUPERVISOR_ENTRY} ]; then ${SERVE_SUPERVISOR_PICK} exec node --import /app/node_modules/tsx/dist/loader.mjs ${SERVE_SUPERVISOR_ENTRY} -- serve --host ${SERVE_BIND_HOST} --port ${SERVE_PORT}; fi; echo 'rmd-serve: this image has no serve supervisor; serving directly' >&2; exec ./bin/rmd serve --host ${SERVE_BIND_HOST} --port ${SERVE_PORT}")
 fi
 # W1-T13278: a blue-green replacement starts under its own name, off the tunnel's network, carrying
 # its colour; with the switch off these are the container's name, the network and nothing.

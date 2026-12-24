@@ -472,6 +472,33 @@ export function instanceBoardSnapshotCache(owner: string, repo: string, env: Nod
   return root === undefined ? undefined : createBoardSnapshotCache(root, owner, repo, options);
 }
 
+/**
+ * W1-T18482: the instance's closed rows as a seed only, for a reader that checks the board and must not share its copy or
+ * write its file. The cache that read them goes with this call, and its line buffers with it; the reader's own walk
+ * brings the rows up to date. Undefined where {@link instanceBoardSnapshotCache} is.
+ */
+export function instanceBoardSnapshotSeed(owner: string, repo: string, env: NodeJS.ProcessEnv = process.env,
+  options: SnapshotOptions = {}): BoardSnapshotCache | undefined {
+  const cache = instanceBoardSnapshotCache(owner, repo, env, options);
+  if (cache === undefined) return undefined;
+  let closed = cache.closedSeed();
+  let issues = cache.issueSeed();
+  return {
+    closedSeed: () => {
+      const rows = closed;
+      closed = undefined;
+      return rows;
+    },
+    issueSeed: () => {
+      const rows = issues;
+      issues = undefined;
+      return rows;
+    },
+    commitClosed: () => false,
+    commitIssues: () => false,
+  };
+}
+
 export function createBoardSnapshotCache(root: string, owner: string, repo: string, options: SnapshotOptions = {}): BoardSnapshotCache {
   const io = options.io ?? defaultIo;
   const emit = options.log ?? (() => {});
@@ -1087,9 +1114,19 @@ export interface SharedBoardSnapshotRows {
 
 /** One parse per file identity (inode, mtime, size; no mtime, no reuse), shared read-only by every caller in the thread (E33).
  *  W1-T8912: a changed observation sidecar alone is re-validated against the held content identity; history is not re-parsed. */
-export function createBoardSnapshotReader(options: SnapshotOptions = {}): (root: string, owner: string, repo: string) => SharedBoardSnapshotRows {
+export interface BoardSnapshotReader {
+  (root: string, owner: string, repo: string): SharedBoardSnapshotRows;
+  /** W1-T18665: gives back every file's rows that no reader keeps; rows still kept are answered again, not parsed again. */
+  release(): void;
+}
+
+export function createBoardSnapshotReader(options: SnapshotOptions = {}): BoardSnapshotReader {
   const io = options.io ?? defaultIo;
-  const held = new Map<string, { identity: string; observation: string | undefined; cache: BoardSnapshotCache; rows: SharedBoardSnapshotRows }>();
+  type Held = { identity: string; observation: string | undefined; cache: BoardSnapshotCache; rows: SharedBoardSnapshotRows };
+  const held = new Map<string, Held>();
+  const idle = new Map<string, WeakRef<Held>>();
+  /** The rows keep their entry, and with it the file's identity, for as long as a reader keeps the rows. */
+  const entryOf = new WeakMap<SharedBoardSnapshotRows, Held>();
   const identityOf = (path: string): string | undefined => {
     try {
       const st = io.stat(path);
@@ -1099,11 +1136,12 @@ export function createBoardSnapshotReader(options: SnapshotOptions = {}): (root:
       return "missing";
     }
   };
-  return (root, owner, repo) => {
+  const read = (root: string, owner: string, repo: string): SharedBoardSnapshotRows => {
     const path = boardSnapshotPath(root, owner, repo);
     const identity = identityOf(path);
     const observation = identityOf(boardObservationPath(root, owner, repo));
-    const hit = held.get(path);
+    const hit = held.get(path) ?? idle.get(path)?.deref();
+    if (idle.delete(path) && hit) held.set(path, hit);
     if (hit && hit.identity === identity) {
       if (observation === undefined || hit.observation !== observation) {
         hit.rows = reobservers.get(hit.cache)!();
@@ -1117,6 +1155,14 @@ export function createBoardSnapshotReader(options: SnapshotOptions = {}): (root:
     else held.set(path, { identity, observation, cache, rows });
     return rows;
   };
+  const release = (): void => {
+    for (const [path, entry] of held) {
+      entryOf.set(entry.rows, entry);
+      idle.set(path, new WeakRef(entry));
+    }
+    held.clear();
+  };
+  return Object.assign(read, { release });
 }
 
 interface SnapshotOptions {

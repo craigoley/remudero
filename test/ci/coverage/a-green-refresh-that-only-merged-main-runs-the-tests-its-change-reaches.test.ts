@@ -1,7 +1,7 @@
 /**
- * W1-T17961 — a green pull request that only took in main runs the tests its change reaches, and nothing else does.
+ * W1-T17961 — a green pull request that only took in main runs the tests its change reaches on its last head's gates.
  *
- * `decide` is driven over real git repositories with a scripted `gh`; the workflow steps are the real step bodies of
+ * `decideRefresh` is driven over real git repositories with a scripted `gh`; the workflow steps are the real step bodies of
  * ci.yml with stub binaries; the miss pass runs over real artifact zips and a scripted GitHub.
  */
 import assert from "node:assert/strict";
@@ -14,7 +14,7 @@ import { deflateRawSync } from "node:zlib";
 import { parse as parseYaml } from "yaml";
 
 // @ts-expect-error -- plain .mjs script, no type declarations
-import { buildRecord, commitParents, decide, main, needsFullRun } from "#scripts/refresh-short-run.mjs";
+import { buildRecord, commitParents, decideRefresh as decide, main, needsFullRun } from "#scripts/refresh-short-run.mjs";
 import { fixedClock } from "#src/lib/clock.js";
 import {
   parseRefreshShortRunRecord, REFRESH_SHORT_RUN_MISS_STEP, REFRESH_SHORT_RUN_REPORT_STEP, runRefreshShortRunMisses,
@@ -199,7 +199,7 @@ function runStep(text: string, env: Record<string, string>, dir = scratch("step"
 }
 
 test("W1-T17961 criterion 4: one decision reaches every shard, and only a pull request asks for it", () => {
-  const text = body("coverage-ledger", "Decide whether this head only merged main");
+  const text = body("coverage-ledger", "Decide whether this pull request runs only");
   assert.equal(runStep(text, {}).read("outputs.txt"), "decision=narrow\n");
   assert.equal(runStep(text, { DECIDE_EXIT: "1" }).read("outputs.txt"), "decision=full\n", "a failed check is a full run, not a red job");
   const push = runStep(text, { GITHUB_EVENT_NAME: "merge_group" });
@@ -211,8 +211,8 @@ test("W1-T17961 criterion 4: one decision reaches every shard, and only a pull r
   }
 });
 
-test("W1-T17961 criterion 4: a shard runs the short selection for that head only, and the flag for every pull request stays off", () => {
-  assert.equal(CI.env.RMD_AFFECTED_SUITE_LIVE, "0", "Craig approved the short run for a green refresh and for nothing else");
+test("W1-T17961 criterion 4: a shard runs the short selection for that head only, and the older flag stays off", () => {
+  assert.equal(CI.env.RMD_AFFECTED_SUITE_LIVE, "0", "its floor pin is another lane's; the short run rests on the run's own decision");
   const text = body("coverage-ratchet", "Test with coverage");
   const short = runStep(text, { REFRESH_DECISION: "narrow" });
   assert.equal(short.status, 0, short.out);
@@ -256,9 +256,9 @@ test("W1-T17961 criterion 5: the coverage gates of a short run rest on the previ
   assert.doesNotMatch(ratchet.read("calls.log"), /coverage-ratchet\.mjs/);
   assert.equal(ratchet.read("coverage/lcov.info"), "", "a partial report never reaches a reader of the whole repository's coverage");
   const record = JSON.parse(ratchet.read("refresh-short-run/record.json"));
-  assert.deepEqual({ ...record, ran: record.ran.length }, { schema: 1, pr: 9, head_sha: HEAD, run_id: 77, previous_head: "a".repeat(40),
+  assert.deepEqual({ ...record, ran: record.ran.length }, { schema: 1, pr: 9, head_sha: HEAD, run_id: 77, kind: "", previous_head: "a".repeat(40),
     main_sha: "c".repeat(40), short_shards: 15, full_shards: 1, ran: 16 });
-  const upload = step("coverage-ratchet-required", "Upload the short refresh run's record");
+  const upload = step("coverage-ratchet-required", "Upload the short run's record");
   assert.deepEqual([upload.with!.name, upload.with!.path, upload.with!["if-no-files-found"]], ["refresh-short-run", "refresh-short-run", "ignore"]);
 });
 
@@ -326,6 +326,7 @@ function world() {
   };
   const pass = () => runRefreshShortRunMisses({ owner: "o", repo: "r", stateDir, clock: fixedClock(Date.parse(at(30))),
     log: (name, extra) => { rows.push({ step: name, ...extra }); }, mainFailures: async () => gh.failed,
+    escalate: async () => assert.fail("one miss is no reason to switch"),
     readZip: (args) => { gh.downloads++; return zip("record.json", gh.artifacts[/artifacts\/(\d+)\/zip/.exec(args[1]!)![1]!]!); },
     readJson: async (args) => {
       const path = args[1]!;
@@ -366,7 +367,7 @@ test("W1-T17961 criterion 6: a red run of main is matched only to merges since m
 test("W1-T17961 criterion 6: an unreadable answer from GitHub fails the pass and is never read as no miss", async () => {
   for (const broken of ["/actions/artifacts?", "/pulls?", "status=success"]) {
     const stateDir = scratch("broken");
-    await assert.rejects(runRefreshShortRunMisses({ owner: "o", repo: "r", stateDir, log: () => undefined, mainFailures: async () => [],
+    await assert.rejects(runRefreshShortRunMisses({ owner: "o", repo: "r", stateDir, log: () => undefined, mainFailures: async () => [], escalate: async () => "",
       clock: fixedClock(Date.parse(at(30))), readZip: () => zip("record.json", record(1, sha("1"), ["test/a.test.ts"])),
       readJson: async (args) => (args[1]!.includes(broken) ? null : args[1]!.includes("/actions/artifacts?") ? [1]
         : args[1]!.includes("/pulls?") ? [{ number: 1, merged_at: at(10), head: sha("1") }] : []) }), /refresh short run: /, broken);

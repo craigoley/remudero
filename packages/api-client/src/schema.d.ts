@@ -1821,6 +1821,33 @@ export interface components {
       /** W1-T5626: `queued` when this write's feedback record was staged under the state root for the daemon's landing sweep (W1-T5460) and is not yet on origin/main; absent when staging or its queue confirmation fails, with `landing_error` recorded in the `panel.feedback_submitted` ledger row (W1-T5731). */
       landing?: "queued";
     };
+    ProductNote: {
+      id: string;
+      text: string;
+      submittedAt: string;
+      /** `built` means that every task the note led to is merged; it does not say that a release is live. `stuck` still retries, no sooner than `retryAt`. */
+      state: "received" | "planning" | "stuck" | "question" | "covered" | "plan_change_open" | "closed" | "planned" | "built";
+      detail?: string;
+      retryAt?: string;
+      prUrl?: string;
+      issueUrl?: string;
+      tasks?: (string)[];
+    };
+    ProductNotesResult: {
+      repository: string;
+      accepts: boolean;
+      notes: (ProductNote)[];
+    };
+    SubmitProductNoteRequest: {
+      /** At most 8192 bytes of UTF-8, with no NUL character. */
+      text: string;
+      submissionKey: string;
+    };
+    SubmitProductNoteResult: {
+      ok: boolean;
+      replayed: boolean;
+      note: ProductNote;
+    };
     /** One bounded activity, workstream, or authoritative artifact row. */
     OperatorActivityItem: {
       id: string;
@@ -4085,6 +4112,8 @@ export interface components {
       providers?: (ProviderRoutingProviderStatus)[];
       selected?: ProviderRoutingSelectedStatus;
       blockedReason?: "no-provider-headroom";
+      /** When `modelHealth` and the stored `policy` were observed. A newer policy refresh file replaces both and leaves `observedAt` as it is. */
+      policyObservedAt?: string;
       modelHealth?: ProviderRoutingModelHealthStatus;
       policy?: ProviderRoutingPolicyStatus;
       preferenceBypass?: ProviderRoutingPreferenceBypass;
@@ -7823,6 +7852,26 @@ export interface paths {
           "403": Error;
           "404": Error;
           "503": Error;
+        };
+    };
+  };
+  "/v1/i/{instance}/product-notes": {
+    get: {
+      responses: {
+          "200": ProductNotesResult;
+          "401": Error;
+          "403": Error;
+          "404": Error;
+        };
+    };
+    post: {
+      responses: {
+          "200": SubmitProductNoteResult;
+          "400": Error;
+          "401": Error;
+          "403": Error;
+          "404": Error;
+          "409": Error;
         };
     };
   };

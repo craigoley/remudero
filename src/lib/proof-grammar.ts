@@ -45,6 +45,19 @@ export const ACCEPTANCE_PROOF_GRAMMAR: readonly string[] = [
 ];
 
 /**
+ * W1-T18627 — when a criterion is a guard, worded ONCE for every prompt that files a task (`rmd plan`, `rmd triage`, the
+ * inbox drafter). PORTAL-T145 and WORDISLES-T22 marked each `invariant:` claim and missed a plain "still" claim, so two
+ * finished builds got no pull request. Those two claims are the examples.
+ */
+export const GUARD_CRITERION_RULES: readonly string[] = [
+  "A criterion that says something main ALREADY does still holds after the change MUST carry `kind: guard`: every such `invariant:` claim, and any",
+  "other claim of that sort (\"still refuses X\", \"never writes Y\", \"parses as before\"). Behaviour the task creates is never a guard, whatever its label,",
+  "and at least one criterion of a task that changes source must not be a guard.",
+  "Example of a guard with no `invariant:` label: \"a score from the current hour's puzzle is still sent\", when main sends it today.",
+  "Never join new and kept behaviour in one claim (\"records the new revision and still copies nine files\"): write two criteria, the kept one a guard.",
+];
+
+/**
  * W1-T8625 — the PR-BODY sibling, for a worker writing the body of the PR that carries its own change (alert-fix;
  * W1-T8572 main repair next). Not the filing grammar as it stands: that one teaches YAML `proof:` lines and the
  * whole-file `unit test:` form, and a test file already passing on main passes at base too, so proof-discrimination

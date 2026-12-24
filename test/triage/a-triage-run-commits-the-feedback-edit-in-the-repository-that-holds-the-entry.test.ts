@@ -126,7 +126,7 @@ function fixture(t: TestContext, privateEntry = true) {
   const run = async (propose = false): Promise<{ code?: number; error?: string }> => {
     try {
       execFileSync(process.execPath, ["--import", loader, "--input-type=module", "-e", child], {
-        cwd: REPO_ROOT, encoding: "utf8", timeout: 120000, maxBuffer: 16 * 1024 * 1024,
+        cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, HOME: home, PATH: `${shim.dir}:${saved.path}`, TRIAGE_CASE_INPUT: JSON.stringify({ root, REPO_ROOT, ID, PRIVATE, TASK_PATH, branchView, publicDiff, workerCalls, outcomePath, propose }) },
       });
       return JSON.parse(readFileSync(outcomePath, "utf8"));

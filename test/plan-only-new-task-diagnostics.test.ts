@@ -104,3 +104,73 @@ test("W1-T3814: the real --base plan-only path blocks an introduced shared-proof
     console.error = original.error;
   }
 });
+
+// W1-T17762's hold named its own pull request, core 23676. Ending it was refused at 09:18Z on 2026-12-24 for two unmarked
+// `invariant:` claims main's copy already had: "2 violation(s) (0 pre-existing on base)".
+const HOLD = "  dispatch_hold: true\n";
+const UNMARKED = "invariant:the-reader-stays: the reader answers as before";
+interface Shape { hold?: boolean; claims?: readonly string[]; design?: string }
+const shard = (id: string, { hold = false, claims = [UNMARKED], design = "INVARIANT the-reader-stays: the reader answers as before" }: Shape) => `- id: ${id}
+  title: "inherited finding fixture ${id}"
+  repo: remudero
+  depends_on: []
+  type: implement
+  verify: auto
+  risk: low
+${hold ? HOLD : ""}  status: queued
+  attempts: 0
+  origin: architect
+  files: [src/lib/plan.ts]
+  design: |
+    ${design}
+  acceptance:
+    - claim: "the build adds the new behaviour"
+      proof: "unit test: ${id} the new behaviour is there"
+${claims.map((claim, i) => `    - claim: "${claim}"\n      proof: "unit test: ${id} claim ${i} still holds"\n`).join("")}`;
+
+/** Commit `before` as main's record, then `after` as a plan-only edit of it, and lint the edit as its pull request is linted. */
+async function lintEdit(id: string, before: Shape, after: Shape): Promise<{ exitCode: number; output: string }> {
+  const git = (...args: string[]) => execFileSync("git", ["-C", FIXTURE.root, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", ...args], { encoding: "utf8" }).trim();
+  const rel = `plan/tasks.d/${id}-fixture.yaml`;
+  mkdirSync(join(FIXTURE.root, "plan", "tasks.d"), { recursive: true });
+  for (const shape of [before, after]) {
+    writeFileSync(join(FIXTURE.root, rel), shard(id, shape));
+    git("add", rel);
+    git("commit", "-q", "-m", `fixture(plan): ${id}`);
+  }
+  const lines: string[] = [];
+  const original = { log: console.log, warn: console.warn, error: console.error };
+  console.log = console.warn = console.error = (m?: unknown) => void lines.push(String(m));
+  try {
+    const exitCode = await lintPlanCommand(["--plan", join(FIXTURE.root, "plan", "tasks.yaml"), "--base", git("rev-parse", "HEAD~1")], { repoRoot: FIXTURE.root, offline: true });
+    return { exitCode, output: lines.join("\n") };
+  } finally {
+    Object.assign(console, original);
+  }
+}
+
+test("W1-T18630 criterion 1: an edit that only ends a hold passes the lint although main's record has an unmarked invariant claim", async () => {
+  const { exitCode, output } = await lintEdit("W1-T9918630", { hold: true }, {});
+  assert.match(output, /⚠ W1-T9918630: \[invariant-unguarded\]/, "the finding stays visible");
+  assert.doesNotMatch(output, /introduced by this plan-only shard/);
+  assert.equal(exitCode, 0, output);
+});
+
+test("W1-T18630 criterion 2: a design finding main's record already has is counted as pre-existing", async () => {
+  // The design names an invariant no claim maps, which blocks under the same flag.
+  const design = "INVARIANT nobody-maps-this: it holds";
+  const { output } = await lintEdit("W1-T9918631", { hold: true, design }, { design });
+  const [, all, inherited] = /✗ W1-T9918631: (\d+) violation\(s\) \((\d+) pre-existing on base/.exec(output) ?? assert.fail(output);
+  assert.ok(Number(all) > 0);
+  assert.equal(inherited, all);
+});
+
+test("W1-T18630 criterion 3: a finding the edit adds is still refused, beside one main already has", async () => {
+  const added = "invariant:the-writer-stays: the writer answers as before";
+  const design = "INVARIANT the-reader-stays: it holds\n    INVARIANT the-writer-stays: it holds";
+  const { exitCode, output } = await lintEdit("W1-T9918632", {}, { claims: [UNMARKED, added], design });
+  assert.equal(exitCode, 1, output);
+  const introduced = output.split("\n").filter((line) => line.includes("introduced by this plan-only shard"));
+  assert.equal(introduced.length, 1, output);
+  assert.match(introduced[0]!, /acceptance claim 3 is an invariant/);
+});

@@ -185,6 +185,21 @@ test("W1-T16878 criterion 1: refills that have not reached their review leave th
   await assertEveryChargeReturned();
 });
 
+test("W1-T17646: a start refused while a drain runs gives its head no turn in the run after it", { timeout: 60_000 }, async () => {
+  for (const run of ["the drained run", "the run after it"]) {
+    const h = harness();
+    try {
+      await h.holdFourRefills();
+      h.setOpen(prs(105, 112));
+      await runSweepLightPass(prs(105, 112), h.deps, fourLanes);
+      await eventually(() => h.started.includes(112), `${run}: the later pass did not admit the queued heads`);
+    } finally {
+      // The four later reviews hold every slot, so the drain refuses the four held refills at their start.
+      await h.finish();
+    }
+  }
+});
+
 test("W1-T16878 criterion 2: started reviews never exceed the width; each excess head stands down at its start and refills later", { timeout: 60_000 }, async () => {
   const h = harness();
   let pass: Promise<unknown> | undefined;

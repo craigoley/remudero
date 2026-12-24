@@ -119,15 +119,15 @@ interface Run {
   calls: string[];
 }
 
-/** W1-T17798: main holds a correction of this head's task record. That is the one cause left that refreshes a head before its
- *  review, so the suites that prove what such a refresh does, and what refuses it, ask with one due. */
-const correctedRecord = (ctx: Parameters<typeof arm.refreshHeadBeforeReview>[0]) =>
-  arm.refreshHeadBeforeReview({ ...ctx, recordCorrection: async () => ({ state: "due", files: [OWN] }) });
+/** W1-T18401: a head next in line, whose merge step cannot judge main's change on the merged tree. That is the one cause left
+ *  that refreshes a head before its review, so the suites that prove what such a refresh does, and what refuses it, ask with one. */
+const refreshDue: typeof arm.refreshHeadBeforeReview = (ctx, base = arm.realArmDepsAsync, exec) =>
+  arm.refreshHeadBeforeReview({ ...ctx, nextInLine: true }, () => ({ ...base(), judgeMergedHead: undefined }), exec);
 
 interface Options {
   world?: World;
-  /** Judge the head with no correction of its task's record, as production finds nearly every head. */
-  uncorrected?: true;
+  /** Judge the head with no refresh due, as production finds nearly every head. */
+  notNext?: true;
   seed?: Row[];
   rest?: string[];
   deps?: Partial<ReviewCommandDeps>;
@@ -160,7 +160,7 @@ async function review(t: TestContext, options: Options = {}): Promise<Run> {
         withMaterialized: async (_path, _repo, run) => run(),
         buildBaseProof: () => ({ baseCheckoutDir: undefined, baseUnreadablePaths: new Set<string>(), baseIsCheckout: false, addedTestFiles: new Set<string>() }),
         reviewerCodeFreshness: () => ({ status: "fresh", codeSha: HEAD, originMainSha: HEAD, advance: "none" }),
-        refreshBeforeReview: options.uncorrected ? arm.refreshHeadBeforeReview : correctedRecord,
+        refreshBeforeReview: options.notNext ? arm.refreshHeadBeforeReview : refreshDue,
         runReview: async (args) => {
           if (args.spawnReviewer === true) reviews++;
           if (options.runReview) return options.runReview(args, shim, ledgerPath);
@@ -222,12 +222,12 @@ test("W1-T17021 criterion 1: a head whose own file main already changed is refre
 const SHARED = ["package.json", "package-lock.json", "scripts/write-only-ledger-step-baseline.json"];
 
 test("W1-T17774 criterion 1: a head is reviewed as it stands when main changed only shared refresh paths and none of its files", async (t) => {
-  for (const path of SHARED) assertReviewed(await review(t, { world: { mainFiles: [path, "docs/reviews.md"] }, uncorrected: true }), path);
-  assertReviewed(await review(t, { world: { mainFiles: SHARED }, uncorrected: true }), "all of them");
+  for (const path of SHARED) assertReviewed(await review(t, { world: { mainFiles: [path, "docs/reviews.md"] }, notNext: true }), path);
+  assertReviewed(await review(t, { world: { mainFiles: SHARED }, notNext: true }), "all of them");
 });
 
 test("W1-T17798 criterion 1: a head is reviewed as it stands when main changed its own files, and no file list is read for it", async (t) => {
-  const run = await review(t, { world: { mainFiles: [OWN, "package.json"] }, uncorrected: true });
+  const run = await review(t, { world: { mainFiles: [OWN, "package.json"] }, notNext: true });
   assertReviewed(run, "main changed its own file");
   assert.ok(!run.calls.some((call) => call.includes(`/compare/${MERGE_BASE}...${MAIN_TIP}`)), "main's own changes are not asked for");
 });
@@ -243,13 +243,6 @@ test("W1-T17798 criterion 2: invariant:arm-refreshes-after-a-pass — after a pa
   const again = await armStep(t, {}, [refreshRow(HEAD)]);
   assert.equal(again.outcome, "direct-merge-preflight-refused");
   assert.deepEqual(again.updates, []);
-});
-
-test("W1-T17798 criterion 5: invariant:corrected-record-still-refreshes — a corrected task record still refreshes the head before its review", async (t) => {
-  const run = await review(t, { world: { mainFiles: ["docs/reviews.md"] } });
-  assert.equal(run.reviews, 0);
-  assert.equal(run.updates.length, 1);
-  assert.equal(steps(run, "review.stood_down")[0]?.cause, "task_record_corrected");
 });
 
 test("W1-T17021 criterion 1: the model reviewer is queried for an untouched head and never for a refreshed one", async (t) => {
@@ -318,8 +311,8 @@ test("W1-T17021 criterion 2: the early refresh writes the arm step's own row and
   const armFields = (rows: Row[]) => rows.filter((row) => row.step === "automerge.direct_merge_updated")
     .map(({ ts: _ts, run_id: _run, host: _host, actor: _actor, actor_pid: _pid, ...row }) => row);
   assert.equal(armFields(early.rows).length, 1);
-  // W1-T17030: the same row, plus the field that says no review ran, which keeps it out of the own-file holds.
-  assert.deepEqual(armFields(early.rows), armFields(after.written).map((row) => ({ ...row, before_review: true })));
+  // W1-T17030: the same row, plus the field that says no review ran, which keeps it out of the own-file holds, and W1-T17850's.
+  assert.deepEqual(armFields(early.rows), armFields(after.written).map((row) => ({ ...row, before_review: true, next_in_line: true })));
   assert.equal(ownFilesRefreshCounts(early.rows).get(PR_URL), 1);
 });
 
@@ -330,7 +323,7 @@ test("W1-T17021 criterion 2: past the bound, or with its head already refreshed,
 
   const past = earlier(OWN_FILES_REFRESH_BOUND);
   assert.equal((await armStep(t, {}, past)).outcome, "armed", "the arm step merges it past main's changes");
-  assertReviewed(await review(t, { seed: past, uncorrected: true }), "past the bound");
+  assertReviewed(await review(t, { seed: past, notNext: true }), "past the bound");
   // The bound covers own-file overlaps only; a refresh-relevant change still refreshes, in both places.
   const baseline = { mainFiles: [OWN, "package.json"] };
   assert.equal((await armStep(t, baseline, past)).outcome, "direct-merge-updated");
@@ -357,7 +350,7 @@ test("W1-T17021 criterion 3: a head with nothing to refresh is reviewed as befor
     ["only its owner merges it", { branch: "field-trials/daily-field-note" }],
     ["it is a draft", { draft: true }],
   ];
-  for (const [label, world] of worlds) assertReviewed(await review(t, { world, uncorrected: true }), label);
+  for (const [label, world] of worlds) assertReviewed(await review(t, { world, notNext: true }), label);
 });
 
 test("W1-T17021 criterion 3: a red check, a plan-only PR, a shadow and a recorded verdict never refresh the head", async (t) => {
@@ -416,8 +409,7 @@ test("W1-T17021 criterion 3: a head another review or writer holds is settled by
 
   // A fix round that takes the branch while the rule is being read is seen by the last check before the update.
   let reads = 0;
-  const fixing = await review(t, { deps: { refreshBeforeReview: (ctx) => arm.refreshHeadBeforeReview({ ...ctx,
-    recordCorrection: async () => ({ state: "due", files: [OWN] }), heldBecause: async () => { reads++; return (await ctx.heldBecause()) ?? "fix round fix-run-1 holds the branch"; } }) } });
+  const fixing = await review(t, { deps: { refreshBeforeReview: (ctx) => refreshDue({ ...ctx, heldBecause: async () => { reads++; return (await ctx.heldBecause()) ?? "fix round fix-run-1 holds the branch"; } }) } });
   assert.equal(reads, 1);
   assertReviewed(fixing, "a fix round in flight");
 });
@@ -454,7 +446,7 @@ test("W1-T17021 criterion 3: every refusal the arm step makes before its own-fil
       armAuto: unexpected, mergeDirect: unexpected, disableAuto: unexpected, say: () => {}, ...over } as arm.ArmDeps<true>;
     const answer = await withLiveWritesAllowed(() => arm.refreshHeadBeforeReview({ prUrl: PR_URL, taskId: `PR-${PR}`, headSha: HEAD, ledgerPath,
       headRefName: BRANCH, log: (step, extra) => { written.push({ step, ...extra }); }, ownReviewRunIds: ["review-PR4242-2"],
-      heldBecause: async () => undefined, recordCorrection: async () => ({ state: "due", files: [OWN] }), ...ctx }, () => deps, (args) => { updates.push(args); return ""; }));
+      heldBecause: async () => undefined, nextInLine: true, ...ctx }, () => deps, (args) => { updates.push(args); return ""; }));
     return { answer, written, updates };
   };
   const due = await ruling({});
@@ -492,7 +484,7 @@ test("W1-T17021 criterion 4: a file main changes while the review runs is still 
   const armed: string[] = [];
   const run = await review(t, {
     world: { mainFiles: ["docs/reviews.md"] },
-    uncorrected: true,
+    notNext: true,
     runReview: async (args, shim, ledgerPath) => {
       // Main merges a change to this PR's own file while the reviewer reads the head.
       shim.addRoute(routes({}).find((route) => route.when === `/compare/${MERGE_BASE}...${MAIN_TIP}`)!);

@@ -666,13 +666,22 @@ export function writeAutomaticBranchReapState(path: string, state: AutomaticBran
 
 export interface AutomaticBranchReapDecision {
   fire: boolean;
-  reason: "first-pass" | "branch-set-changed" | "interval-elapsed" | "unchanged";
+  reason: "first-pass" | "branch-set-changed" | "run-branch-moved" | "interval-elapsed" | "unchanged";
   branchFingerprint: string;
 }
 
 /** Stable, order-independent identity for the remote branch corpus. */
 export function branchNamesFingerprint(names: readonly string[]): string {
   return [...new Set(names)].sort().join("\u0000");
+}
+
+/** W1-T18628: run branches whose tip moved after the reaper recorded "no PR" for an earlier one, each as `name@tip`. The
+ * dispatcher frees a leftover branch only on a proof for its exact tip. On 2026-12-24 a build pushed again 4 s after the
+ * listing; the names stayed the same, so its task was held for hours. */
+export function movedNoPrRunBranches(state: AutomaticBranchReapState, heads: ReadonlyMap<string, string>): string[] {
+  const proven = state.noPrHeadShas ?? {};
+  return [...heads].filter(([name, sha]) => name.startsWith("run-") && Object.hasOwn(proven, name) && proven[name] !== sha)
+    .map(([name, sha]) => `${name}@${sha}`);
 }
 
 /** Callers must reject unreadable/empty branch listings before cadence selection:
@@ -682,11 +691,14 @@ export function decideAutomaticBranchReap(
   names: readonly string[],
   nowMs: number,
   intervalMs: number = AUTOMATIC_BRANCH_REAP_INTERVAL_MS,
+  moved: readonly string[] = [],
 ): AutomaticBranchReapDecision {
-  const branchFingerprint = branchNamesFingerprint(names);
+  // A moved tip is part of the identity, so a pass that could not prove it does not run again before the next move or the bound.
+  const branchFingerprint = branchNamesFingerprint([...names, ...moved]);
   if (state.lastRunAtMs === undefined) return { fire: true, reason: "first-pass", branchFingerprint };
   if (state.lastBranchFingerprint !== branchFingerprint) {
-    return { fire: true, reason: "branch-set-changed", branchFingerprint };
+    const sameNames = moved.length > 0 && state.lastBranchFingerprint === branchNamesFingerprint(names);
+    return { fire: true, reason: sameNames ? "run-branch-moved" : "branch-set-changed", branchFingerprint };
   }
   if (nowMs - state.lastRunAtMs >= intervalMs) {
     return { fire: true, reason: "interval-elapsed", branchFingerprint };

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ownedFixtureDir, type FixtureScope } from "./owned-fixture-dir.js";
+import { Worker } from "node:worker_threads";
+import { ownedFixtureDir, removeWhileWritten, type FixtureScope } from "./owned-fixture-dir.js";
 import { writeLedger } from "./ledger-fixture.js";
 import { gitRepo } from "./git-repo.js";
 import { fixtureRetentionReason } from "../setup/retained-fixtures.js";
@@ -94,4 +96,38 @@ test("shared Git and ledger fixtures actually use their caller's lifetime", asyn
   const outer = ownedFixtureDir(t, "fixture-caller");
   await t.test("borrowed", (scope) => { writeLedger([], { dir: outer.dir, scope }); });
   assert.ok(existsSync(outer.dir), "a supplied shared path is never retired by the borrower");
+});
+
+/** Three worker threads that keep making directories in `dir` for 250 ms; resolves once all of them write. */
+async function lateWriters(dir: string) {
+  const writers = [1, 2, 3].map((id) => new Worker(`
+    const { mkdirSync } = require("node:fs");
+    const { parentPort, workerData } = require("node:worker_threads");
+    const end = Date.now() + 250;
+    for (let n = 0; Date.now() < end; n++) {
+      try { mkdirSync(workerData + (n % 8)); } catch {}
+      if (n === 50) parentPort.postMessage("writing");
+    }`, { eval: true, workerData: join(dir, `entry-${id}-`) }));
+  const ended = Promise.all(writers.map((writer) => once(writer, "exit")));
+  await Promise.all(writers.map((writer) => once(writer, "message")));
+  return { ended };
+}
+
+test("fixture retirement outlasts a worker thread that is still writing into the directory", async () => {
+  const { scope, finish } = capturedScope(), fixture = ownedFixtureDir(scope, "fixture-late-writer");
+  const { ended } = await lateWriters(fixture.dir);
+  try {
+    await finish();
+    assert.equal(existsSync(fixture.dir), false);
+  } finally { await ended; rmSync(fixture.dir, { recursive: true, force: true }); }
+});
+
+test("a test can remove a directory in its middle while a worker thread still writes into it", async (t) => {
+  const state = join(ownedFixtureDir(t, "fixture-mid-test").dir, "state");
+  mkdirSync(state);
+  const { ended } = await lateWriters(state);
+  try {
+    await removeWhileWritten(state);
+    assert.equal(existsSync(state), false);
+  } finally { await ended; }
 });

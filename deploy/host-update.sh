@@ -1504,7 +1504,7 @@ fi
 if [ "${DRY_RUN}" -eq 1 ]; then
   echo
   echo "host-update: DRY RUN — would run, in this order:"
-  if [ "${RECLAIM_ONLY}" -eq 0 ]; then echo "    docker container prune -f"; else echo "    (docker container prune -f SKIPPED under --reclaim-only)"; fi
+  if [ "${RECLAIM_ONLY}" -eq 0 ]; then echo "    docker container prune -f --filter 'label!=rmd.keep'"; else echo "    (docker container prune -f SKIPPED under --reclaim-only)"; fi
   echo "    docker image prune -af"
   echo "    docker builder prune -af"
   if [ "${RECLAIM_ONLY}" -eq 0 ]; then echo "    docker pull ${REF}"; else echo "    (no pull, no restart under --reclaim-only)"; fi
@@ -1523,8 +1523,9 @@ else
   # STOPPED containers, and an ad-hoc worker that has exited looks identical to junk from here.
   # That is what section 1's refusal protects, so `--reclaim-only` (which runs with the fleet UP)
   # must not run it. The other two cannot reach a running container's image or cache.
+  # A container labelled rmd.keep holds the last image a daemon booted, for a rollback (src/lib/deployer.ts).
   if [ "${RECLAIM_ONLY}" -eq 0 ]; then
-    docker container prune -f 2>&1 | sed 's/^/  /' || true
+    docker container prune -f --filter 'label!=rmd.keep' 2>&1 | sed 's/^/  /' || true
   else
     echo "  (skipping 'docker container prune' — --reclaim-only never removes a container)"
   fi
@@ -1706,8 +1707,10 @@ fi
 # lane may still write the very session/thread file this would remove. So the rung reads one lsof
 # list of the open files of this user (the fleet containers run as the same uid; a container that
 # does not makes the list incomplete), maps each container path to its host path by the containers'
-# mount sources, and keeps an old file a process holds open (`open-by-process`). A list it cannot
-# read in full removes nothing (`open-check-unreadable`, verdict REFUSED). No database is compacted
+# mount sources, and keeps an old file a process holds open (`open-by-process`). When it cannot read
+# that list in full, which is every night while a sandbox runs, it asks the kernel file by file (W1-T18120,
+# agent_history_lease_sweep). A host whose kernel can't answer removes nothing (`open-check-unreadable`,
+# verdict REFUSED). No database is compacted
 # beside a live fleet; its free pages are reported as `live-fleet-container`.
 #
 # NEVER STATE CLEANING: this reclaim never reads STATE_DIR state — it only ever walks ${CODEX_DIR}
@@ -1728,7 +1731,8 @@ fi
 #
 # AND EVERY TREE SAYS WHAT IT COULD NOT REACH, AND WHY: `could not reach <bytes> — reason: <r>`, one
 # line per reason — within-age-tier, live-rows (still held by rows the owning tool keeps),
-# no-sqlite-engine, insufficient-free-space, compaction-failed, live-fleet-container, open-by-process
+# no-sqlite-engine, insufficient-free-space, compaction-failed, live-fleet-container, open-by-process,
+# another-owner, unproved
 # and open-check-unreadable. A refusal is a refusal, not a run with nothing to do: section 4c prints
 # the closing verdict `agent history reclaim: REFUSED` or `COMPLETED`. The exit code stays 0 on a
 # refusal, on purpose — this fleet is always up, so a non-zero refusal would fail every nightly and bury the
@@ -1860,6 +1864,93 @@ if [ "${RECLAIM_ONLY}" -eq 1 ]; then
         for (i in dst) if (dst[i] != "" && (p == dst[i] || index(p, dst[i] "/") == 1)) print src[i] substr(p, length(dst[i]) + 1) }')"
     AGENT_HISTORY_OPEN_STATE=ok
   }
+  # W1-T18120: the kernel's own answer, for when the list can't be read in full. Linux grants a write lease only while no
+  # process has the file open, in any container and for any user. <remove|check>, old files on stdin (NUL-separated): one
+  # "removed" line per file, then one "total <closed|open|another-owner|unproved> <files> <bytes>" line each. Exit 3: this
+  # host can't answer, nothing was touched. The lease covers the last age check and the removal of one file, no more: whoever
+  # opens that file waits for it. A database is never asked.
+  agent_history_lease_sweep() {
+    command -v python3 >/dev/null 2>&1 || return 3
+    python3 -I -c '
+import collections, errno, fcntl, os, signal, stat, sys, tempfile, time
+mode, days = sys.argv[1], int(sys.argv[2])
+if not hasattr(fcntl, "F_SETLEASE"):
+    sys.exit(3)
+signal.signal(signal.SIGIO, signal.SIG_IGN)  # the default for a broken lease ends the process
+
+def lease(fd):
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        return True
+    except OSError as error:
+        return False if error.errno == errno.EAGAIN else None
+
+# The kernel must grant a lease on a closed file and refuse one on an open file, or its answers mean nothing here.
+with tempfile.NamedTemporaryFile() as held:
+    probe = os.open(held.name, os.O_RDONLY)
+    refused = lease(probe)
+    held.file.close()
+    granted = lease(probe)
+    os.close(probe)
+if refused is not False or granted is not True:
+    sys.exit(3)
+
+files, size = collections.Counter(), collections.Counter()
+limit = time.time() - (days + 1) * 86400  # as find -mtime +N, which counts whole days
+for path in sys.stdin.buffer.read().split(b"\0"):
+    if not path:
+        continue
+    found = b".sqlite" not in os.path.basename(path) and os.path.lexists(path) and os.lstat(path)
+    if not found or not stat.S_ISREG(found.st_mode):
+        continue
+    verdict = "another-owner"
+    if found.st_uid == os.geteuid():
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            fd = None
+        verdict = "unproved"
+        if fd is not None:
+            try:
+                answer = lease(fd)
+                verdict = {True: "closed", False: "open", None: "unproved"}[answer]
+                if answer:
+                    if os.fstat(fd).st_mtime > limit:
+                        continue
+                    if mode == "remove":
+                        os.unlink(path)
+                        print("  removed " + os.fsdecode(path).encode("utf8", "replace").decode())
+            except OSError:
+                verdict = "unproved"
+            finally:
+                os.close(fd)  # gives the lease back
+    files[verdict] += 1
+    size[verdict] += found.st_size
+for verdict in ("closed", "open", "another-owner", "unproved"):
+    print("total", verdict, files[verdict], size[verdict])
+' "$1" "${AGENT_HISTORY_MAX_AGE_DAYS}"
+  }
+  # <tree>: sweep it by lease and report. Returns 1 when this host can't answer.
+  agent_history_sweep_by_lease() {
+    local mode=remove label="" out rc=0 word verdict n bytes
+    [ "${DRY_RUN}" -eq 0 ] || { mode=check; label=" (DRY RUN)"; }
+    out="$(agent_history_old_removable "$1" | agent_history_lease_sweep "${mode}")" || rc=$?
+    [ "${rc}" -eq 0 ] || return 1
+    printf '%s\n' "${out}" | grep '^  removed ' || true
+    while read -r word verdict n bytes; do
+      [ "${word}" = total ] || continue
+      case "${verdict}" in
+        closed)
+          if [ "${mode}" = check ]; then
+            echo "host-update: agent history reclaim (DRY RUN) — $1: would free $(human_kb $((bytes / 1024))) across files older than ${AGENT_HISTORY_MAX_AGE_DAYS}d; nothing removed"
+          else
+            echo "host-update: agent history reclaim — $1: freed $(human_kb $((bytes / 1024))) across ${n} file(s) older than ${AGENT_HISTORY_MAX_AGE_DAYS}d, each proved closed by the kernel"
+          fi ;;
+        open) [ "${n}" -eq 0 ] || agent_history_unreached "$1" "${label}" "${bytes}" open-by-process "${n}" "older than ${AGENT_HISTORY_MAX_AGE_DAYS}d, but a process holds it open; kept" ;;
+        *) [ "${n}" -eq 0 ] || agent_history_unreached "$1" "${label}" "${bytes}" "${verdict}" "${n}" "older than ${AGENT_HISTORY_MAX_AGE_DAYS}d, but the kernel could not prove it closed for this user; kept" ;;
+      esac
+    done <<<"${out}"
+  }
   # <file>: held open, by its own path or its physical one?
   agent_history_is_open() {
     local dir
@@ -1989,6 +2080,11 @@ if (mode === 'measure') {
     if [ -n "${LIVE}" ]; then
       agent_history_read_open
       if [ "${AGENT_HISTORY_OPEN_STATE}" != ok ]; then
+        if agent_history_sweep_by_lease "${hdir}"; then
+          agent_history_report_kept "${hdir}" "$([ "${DRY_RUN}" -eq 0 ] || echo ' (DRY RUN)')"
+          agent_history_compact_tree "${hdir}"
+          continue
+        fi
         [ "${DRY_RUN}" -eq 1 ] || agent_history_verdict=refused
         unread_bytes=0
         while IFS= read -r -d '' path; do

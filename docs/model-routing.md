@@ -627,3 +627,8 @@ rule, and provider. Revert through the normal reviewed PR path if the routing ag
 material quality, terminal-success, capacity, or latency regression. Do not restart or recycle a
 daemon merely to change a mount policy; deployment remains governed by the established graceful
 lifecycle scripts.
+
+A new kind of rule is different: it takes effect at the daemon restart that brings its code. When the
+table holds a key the running code does not know, the daemon keeps the last table it understood and
+prints one `mounts.newer_than_code` row that names the key. The first table a process reads has
+nothing to fall back to: it loads without the unknown rule, and the row says `kept: false`.
