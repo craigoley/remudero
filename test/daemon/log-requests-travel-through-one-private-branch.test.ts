@@ -179,7 +179,7 @@ test("W1-T18063 criterion 8: invariant:answers-change-nothing: only the log-requ
     for (const { args } of w.gh.calls.slice(from)) {
       const method = args.includes("--method") ? args[args.indexOf("--method") + 1]! : "GET";
       const path = args.find((a) => a.startsWith("repos/"))!;
-      if (method === "GET") { assert.match(path, /^repos\/acme\/remudero-ops(\/git\/(ref\/heads\/log-requests|commits\/|trees\/|blobs\/).*)?$/); continue; }
+      if (method === "GET") { assert.match(path, /^repos\/acme\/remudero-ops(\/git\/(ref\/heads\/log-requests|commits\/|trees\/|blobs\/).*|\/commits\?sha=log-requests&until=.*)?$/); continue; }
       assert.match(`${method} ${path}`, /^(POST repos\/acme\/remudero-ops\/git\/(trees|commits|refs)|PATCH repos\/acme\/remudero-ops\/git\/refs\/heads\/log-requests)$/);
       assert.ok(!args.includes("force=true"));
     }
