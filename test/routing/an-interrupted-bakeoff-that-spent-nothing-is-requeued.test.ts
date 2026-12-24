@@ -147,7 +147,9 @@ if (process.argv[2] === abruptFixtureArg) {
 }
 
 function runAbruptFixture(command: AbruptFixture): number {
-  const child = spawnSync(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), abruptFixtureArg, JSON.stringify(command)],
+  // The clock sweep shifts this process only, so the child has to load the same shift.
+  const clockShift = process.env.FK_SHIFT_DAYS ? ["--import", join(REPO_ROOT, "scripts", "clock-shift.mjs")] : [];
+  const child = spawnSync(process.execPath, ["--import", "tsx", ...clockShift, fileURLToPath(import.meta.url), abruptFixtureArg, JSON.stringify(command)],
     { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 });
   const expectedStatus = command.kind === "replay" && command.phase === "complete-after-refusals" ? 0 : 23;
   assert.equal(child.status, expectedStatus, child.error?.message ?? child.stderr);

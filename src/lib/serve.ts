@@ -1,7 +1,7 @@
 import { readDaemonMemoryPolicy, recordChildHeapGrowingPercent } from "./daemon-memory-policy.js";
 import { buildImprovementThreadRoutes } from "./improvement-thread.js";
 import { buildEscalationConversationRoute, createEscalationConversationReader } from "./escalation-conversation.js";
-import { boardFlagsOf, buildEscalationConversationIndexRoute, createEscalationConversationIndexReader } from "./escalation-conversation-index.js";
+import { boardFlagsOf, boardFlagsOfNow, buildEscalationConversationIndexRoute, createEscalationConversationIndexReader, keepLastFlags, type EscalationIndexBoard } from "./escalation-conversation-index.js";
 /**
  * `rmd serve` assembler: route builders, GET / shell, port resolution and token persistence
  * (W1-T139, MASTER-PLAN §7/§7B). Reuse service.ts, board.ts, panel-actions.ts and panel-graph.ts
@@ -87,8 +87,8 @@ import { createThreadProfileResponder } from "./serve-thread-profile.js";
 import { createViewEvents, VIEW_EVENTS_PATH, type ViewEvents } from "./view-events.js";
 import { analyticsLegacyView, captureHostModelApprovals, type HostModelApprovalConfig } from "./analytics-view.js";
 import { NAV_BADGE_NO_COMPOSITE, navBadgeView, navBadgeWithDecisions, startNavBadgeSourcePublisher, type NavBadgeScope } from "./nav-badge-view.js";
-import { NOW_VIEW_NAME } from "./now-view.js";
-import { HOST_VIEW_NAME, hostLegacyView, providerPolicyConfigFromStatus, providerRoutingBody, type HostViewData } from "./host-view.js";
+import { NOW_VIEW_NAME, NOW_VIEW_VERSION, type NowViewData } from "./now-view.js";
+import { HOST_VIEW_NAME, hostLegacyView, providerPolicyConfigFromStatus, providerRoutingBody } from "./host-view.js";
 import { FEEDBACK_VIEW_NAME, feedbackLegacyView } from "./feedback-view.js";
 import { INBOX_VIEW_NAME, inboxLegacyView } from "./inbox-view.js";
 import { INBOX_THREADS_VIEW_NAME, validateInboxThreadsRequest } from "./inbox-threads-view.js";
@@ -3316,9 +3316,16 @@ function assembleServeRoutes(
     }, ...deps.escalationConversation });
   // W1-T11110: the mailbox index reads the same saved thread store and the same board snapshot the
   // detail reader's provenance check uses, and projects correspondence through the same function.
+  // W1-T18570: a product has only its own now body to read; core falls back on its one while its board snapshot is late.
+  const nowBoard = (instance: string): EscalationIndexBoard => {
+    const key = `instance=${encodeURIComponent(instance)}`, entry = readModel?.body(NOW_VIEW_NAME, key);
+    if (!readModel || entry?.version !== NOW_VIEW_VERSION) return boardFlagsOfNow(undefined);
+    return boardFlagsOfNow({ sources: readModel.judge(entry.body.sources, systemClock.now(), { view: NOW_VIEW_NAME, key }), data: entry.body.data as NowViewData });
+  };
   const readEscalationIndex = createEscalationConversationIndexReader({ repository: deps.assistantRepository,
     ...(escalationIssueRepositoryList ? { issueRepositories: escalationIssueRepositoryList } : {}),
-    threadStorePath: inboxThreadStorePath(deps.fleetControlRoot), readBoard: () => boardFlagsOf(deps.boardSnapshotSource?.current()) });
+    threadStorePath: inboxThreadStorePath(deps.fleetControlRoot),
+    readBoard: () => keepLastFlags(boardFlagsOf(deps.boardSnapshotSource?.current()), () => nowBoard(deps.instances?.coreInstance ?? CORE_INSTANCE)) });
   const fleetControlDeps: PanelActionDeps = {
     root: deps.fleetControlRoot,
     ledgerPath: deps.ledgerPath,
@@ -3451,7 +3458,7 @@ function assembleServeRoutes(
   const navBadge = navBadgeView({ inboxRoot: deps.fleetControlRoot, scopes: navBadgeScopes });
   // W1-T5053: the host view's legacy side reads through the same deps its four routes answer with.
   const hostLegacy = hostLegacyView({ control: controlStatusDeps, account: accountUsageDeps, providerRouting: { root: deps.fleetControlRoot, ...deps.providerRouting }, skillsRoot: deps.questionsRoot },
-    () => readModel?.body(HOST_VIEW_NAME)?.body.data as HostViewData | undefined);
+    () => readModel?.body(HOST_VIEW_NAME)?.body);
   // W1-T5055: the analytics view's legacy side merges serve's own per-instance caches, as the worker merges their snapshots.
   const analyticsLegacy = analyticsLegacyView({ scopes: () => navBadgeScopes().map((scope) => ({ instanceId: scope.instanceId, repository: scope.repository, analytics: scope.analytics })), modelApprovalConfig: deps.modelApprovalConfig });
   // The shadow compares the worker's badge with the undecorated legacy one; only the served badge carries decisions.
@@ -3709,6 +3716,7 @@ function assembleServeRoutes(
       registryPath: daemonInstanceRegistryPath(deps.questionsRoot),
       github: (repo) => buildBatchedGithub(repo.split("/")[0], repo.split("/")[1], { ttlMs: DEFAULT_BOARD_POLL_TTL_MS, log: deps.log, offLoop: true }),
       issues: deps.issues,
+      escalationBoard: nowBoard,
       controlStatus: deps.controlStatus,
       log: deps.log,
       bound: (reads, board, instance) => boundConsoleReadRoutes(reads.map((r) => projectConsoleStatusRoute(r, modelApprovals)), {

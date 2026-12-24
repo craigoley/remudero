@@ -395,3 +395,27 @@ test("serve is a projection only: no provider probes or credentials/config mount
   const consoleBlock = hostUpdate.slice(hostUpdate.indexOf("docker run -d --name remudero-serve"), hostUpdate.indexOf("./bin/rmd serve") + "./bin/rmd serve".length);
   assert.doesNotMatch(consoleBlock, /CODEX_MOUNT|CRED_MOUNT|CONTAINER_CONFIG_MOUNT|\.codex|\.claude|\.config\/remudero/);
 });
+
+test("W1-T18618 criterion 1: the status names when its model health and policy were observed, whichever file they come from", () => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-provider-policy-time-"));
+  const health = (requestedModel: string) => ({ requestedModel, routedModel: requestedModel, state: "healthy" as const, source: "fresh" as const, eligible: true, degradedModels: [] });
+  const refresh = (observedAtMs: number): void =>
+    writeProviderRoutingStatus(root, { state: "not-probed", enabledProviders: ["claude"], reservePercent: 10, observedAtMs, cacheValidMs: 60_000, modelHealth: health("opus") });
+  const seen = () => {
+    const status = readProviderRoutingStatus(root, { now: () => NOW });
+    return [status.observedAt, status.policyObservedAt, status.modelHealth?.requestedModel];
+  };
+  const [older, at, newer] = [NOW - 5_000, NOW, NOW + 5_000].map((ms) => new Date(ms).toISOString());
+  writeProviderRoutingStatus(root, selectedInput());
+  assert.deepEqual(seen(), [at, undefined, undefined], "a status with neither names no time for them");
+  writeProviderRoutingStatus(root, { ...selectedInput(), modelHealth: health("sonnet") });
+  assert.deepEqual(seen(), [at, at, "sonnet"], "the status file's own");
+  refresh(NOW - 5_000);
+  assert.deepEqual(seen(), [at, at, "sonnet"], "an older refresh replaces nothing");
+  refresh(NOW + 5_000);
+  assert.deepEqual(seen(), [at, newer, "opus"], "a newer refresh gives its own time and leaves observedAt");
+  const alone = mkdtempSync(join(tmpdir(), "rmd-provider-policy-time-"));
+  writeProviderRoutingStatus(alone, { state: "not-probed", enabledProviders: ["claude"], reservePercent: 10, observedAtMs: NOW - 5_000, cacheValidMs: 60_000, modelHealth: health("opus") });
+  const only = readProviderRoutingStatus(alone, { now: () => NOW });
+  assert.deepEqual([only.observedAt, only.policyObservedAt], [older, older], "a refresh file alone names its one time");
+});

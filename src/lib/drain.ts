@@ -24,7 +24,8 @@ import {
   type ObservedScopeByTask,
 } from "./dispatch-overlap.js";
 import { taskIdFromRunBranch } from "./status.js";
-import { isRecordTask, taskRulingPin } from "./task-linter.js";
+import { isRecordTask, taskRulingPin, workflowPaths } from "./task-linter.js";
+export { workflowPaths };
 import type { OpenSiblingBuild, StatusProjection } from "./status.js";
 import { measuredDispatchValue, redealFanoutOver, stridePassInputs, type DispatchValueContext } from "./dispatch-value.js";
 import type { computeFlowAllocation, FlowAllocationMode } from "./flow-allocation.js";
@@ -869,6 +870,23 @@ function hasClosedRecordStatus(task: Task): boolean {
   return task.status === "done" || task.status === "merged";
 }
 
+/** W1-T18461: the options a closed record's later guards run with. The record is already named once, as
+ *  `status-done-without-credit`, and nobody can act on what a later guard would add, so each hook that names a task as
+ *  held, broken or in need of a person is dropped: a finished task's old breaker trip paged as the blocker of a queue
+ *  that had none. Every predicate stays, so the guards still give the same answer. */
+function quietForClosedRecord(opts: NextRunnableOpts): NextRunnableOpts {
+  return {
+    ...opts,
+    onFiltered: undefined,
+    onCircuitBreak: undefined,
+    onIndeterminate: undefined,
+    onLifetimeCapExceeded: undefined,
+    onLifetimePressure: undefined,
+    onRecordTaskRouted: undefined,
+    onOperatorBuildRouted: undefined,
+  };
+}
+
 /** Shared, ordered eligibility chain for {@link nextRunnable} and {@link runnableCandidates}.
  *  Solo-ineligible tasks must never become concurrent candidates; guard order is load-bearing. */
 function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
@@ -898,7 +916,7 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
   // withholds it from dispatch (see `closed` in dispatchEligibleCandidates).
   if (hasClosedRecordStatus(t)) {
     opts.onFiltered?.(t, "status-done-without-credit");
-    return eligibleAfterCredit(plan, t, isMerged, { ...opts, onFiltered: undefined });
+    return eligibleAfterCredit(plan, t, isMerged, quietForClosedRecord(opts));
   }
   return eligibleAfterCredit(plan, t, isMerged, opts);
 }
@@ -1749,7 +1767,7 @@ function judgeCurated(plan: Plan, id: string, isMerged: MergedSet, opts: NextRun
   const closedRecord = hasClosedRecordStatus(t);
   if (closedRecord) opts.onFiltered?.(t, "status-done-without-credit");
   // A closed record is named once, above; origin/main's checks then answer for it quietly.
-  const checks: NextRunnableOpts = closedRecord ? { ...opts, onFiltered: undefined } : opts;
+  const checks: NextRunnableOpts = closedRecord ? quietForClosedRecord(opts) : opts;
   if (checks.excludeIds?.has(id)) {
     checks.onFiltered?.(t, "continued-this-pass");
     return undefined;
@@ -2106,21 +2124,22 @@ export function recordTaskRoutedLogger(
   };
 }
 
-/** W1-T5351: the `files:` entries under `.github/workflows/` — what the fleet App cannot push. */
-export function workflowPaths(t: Task): string[] {
-  return (t.files ?? []).filter((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
-}
-
 /** W1-T5351: `recordTaskRoutedLogger`'s twin — one `dispatch.operator_build_routed` row per task id
- *  per drain run, naming the workflow paths so an operator sees what to hand-build. */
+ *  per drain run, naming the workflow paths so an operator sees what to hand-build. The daemon runs on across plan
+ *  reloads, so it passes `revisionOf` (W1-T13159): one row per task and contract revision, with the revision on it. */
 export function operatorBuildRoutedLogger(
   seen: Set<string>,
   log: (event: string, detail: Record<string, unknown>) => void,
+  revisionOf?: (task: Task) => string,
 ): (task: Task) => void {
   return (t) => {
-    if (seen.has(t.id)) return;
-    seen.add(t.id);
-    log("dispatch.operator_build_routed", { task: t.id, paths: workflowPaths(t) });
+    const revision = revisionOf?.(t);
+    const key = revision === undefined ? t.id : `${t.id}\u0000${revision}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    log("dispatch.operator_build_routed", {
+      task: t.id, paths: workflowPaths(t), ...(revision === undefined ? {} : { contract_revision: revision }),
+    });
   };
 }
 

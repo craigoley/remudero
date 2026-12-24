@@ -330,9 +330,10 @@ export function defaultListProcesses(
       if (!stat) return { rows, complete: false, reason: `process ${name} stat unreadable` };
       if (!stat.zombie) rows.push({ pid: Number(name), parent: stat.parent, start: stat.start });
     } catch (error) {
-      // Only ENOENT proves a harmless process-exit race. EACCES, I/O errors, etc. make the
-      // listing incomplete; they must not turn an unreadable subtree into an empty one.
-      if (errnoOf(error) !== "ENOENT") {
+      // Two errors prove a harmless process-exit race: ENOENT, the process ended before its file was opened, and ESRCH, it
+      // ended between the open and the read (W1-T18604). EACCES, I/O errors, etc. make the listing incomplete; they must
+      // not turn an unreadable subtree into an empty one.
+      if (!["ENOENT", "ESRCH"].includes(errnoOf(error) ?? "")) {
         return { rows, complete: false, reason: `process ${name} stat unreadable: ${error instanceof Error ? error.message : String(error)}` };
       }
     }
@@ -728,10 +729,13 @@ function procTick(start: string): number | undefined {
  * W1-T13658: the processes a once-missed walk could have lost. A descendant whose parent exits is reparented to the
  * container's reaper, and a descendant starts after its tree's root, so a lost process can only be a live child of the
  * reaper started at or after the entry's earliest root. One held by a live entry (in its tree, or its owner) is that
- * entry's. Each candidate counts with every descendant. A candidate start that is not a `proc:` tick counts (fail
+ * entry's. W1-T18604: a row whose parent is not in the listing (it ended while /proc was read) is a candidate too, since
+ * it is about to be reparented. Each candidate counts with every descendant. A candidate start that is not a `proc:` tick counts (fail
  * closed); an entry whose own root start is not one gets undefined, and is never released by this rule.
  */
-function orphansSince(entry: MemoryReservationEntry, listing: ProcessListing, live: readonly MemoryReservationEntry[]): ProcessIdentity[] | undefined {
+function orphansSince(
+  entry: MemoryReservationEntry, listing: ProcessListing, live: readonly MemoryReservationEntry[], sweeperPid: number,
+): ProcessIdentity[] | undefined {
   const ticks = entry.roots.map((root) => procTick(root.start));
   if (ticks.length === 0 || ticks.some((tick) => tick === undefined)) return undefined;
   const earliest = Math.min(...(ticks as number[]));
@@ -740,10 +744,15 @@ function orphansSince(entry: MemoryReservationEntry, listing: ProcessListing, li
     held.add(keyOf(other.owner));
     if (other.id !== entry.id) for (const identity of other.tree) held.add(keyOf(identity));
   }
+  // The entry's own recorded processes are known, wherever they hang now.
+  for (const identity of entry.tree) held.add(keyOf(identity));
   const children = new Map<number, ProcessRow[]>();
   for (const row of listing.rows) children.set(row.parent, [...(children.get(row.parent) ?? []), row]);
-  const queue = (children.get(REAPER_PID) ?? []).filter((row) => {
-    if (row.pid === REAPER_PID || held.has(keyOf(row))) return false;
+  const listed = new Set(listing.rows.map((row) => row.pid));
+  // Parent 0 is the kernel's own: the reaper and a process entered from outside the container, never a lost descendant.
+  const queue = listing.rows.filter((row) => row.parent === REAPER_PID || (row.parent !== 0 && !listed.has(row.parent))).filter((row) => {
+    // The sweeping daemon itself: after a restart in place it hangs under the reaper, younger than the work it took over.
+    if (row.pid === REAPER_PID || row.pid === sweeperPid || held.has(keyOf(row))) return false;
     const tick = procTick(row.start);
     return tick === undefined || tick >= earliest;
   });
@@ -773,28 +782,33 @@ function carriedHoldCause(entry: MemoryReservationEntry): MemoryReservationEntry
 }
 
 /** W1-T13658: an entry held for a once-missed walk, judged against a COMPLETE listing. It is released only when its
- *  occupancy is over, every recorded identity is verified gone, and no orphan survives; otherwise it stays held. */
+ *  occupancy is over, every recorded identity is verified gone, and no orphan survives.
+ *  W1-T18604: with work still running, the same proof ends the HOLD: no process the missed walk could have lost is alive,
+ *  so the recorded tree is the whole tree again. While such a process lives, or can't be ruled out, the entry stays held. */
 function judgeAfterGap(
   ctx: Context, entry: MemoryReservationEntry, walked: MemoryReservationEntry, listing: ProcessListing,
-  live: readonly MemoryReservationEntry[],
+  live: readonly MemoryReservationEntry[], sweeperPid: number,
 ): Verdict {
   const cause = carriedHoldCause(entry);
   const hold: MemoryReservationEntry = { ...walked, holdReason: INCOMPLETE_WALK_HOLD, ...(cause ? { holdCause: cause } : {}) };
-  const occupancyOver = entry.occupancyReleasedAt !== undefined || identityState(ctx, entry.owner) === "gone";
-  if (!occupancyOver) return { keep: hold };
-  if (!walked.tree.every((identity) => identityState(ctx, identity) === "gone")) return { keep: hold };
-  const orphans = orphansSince(entry, listing, live);
+  const orphans = orphansSince(walked, listing, live, sweeperPid);
   if (orphans === undefined) return { keep: hold };
+  const occupancyOver = entry.occupancyReleasedAt !== undefined || identityState(ctx, entry.owner) === "gone";
+  // While the work runs its tree is judged by the walk alone, as an entry never held is.
+  const states = occupancyOver ? walked.tree.map((identity) => identityState(ctx, identity)) : ["alive"];
+  if (states.some((state) => state !== "gone")) return { keep: orphans.length > 0 || states.includes("unknown") ? hold : walked };
   if (orphans.length === 0) return { release: "tree-gone-after-gap" };
   return { keep: { ...hold, orphans } };
 }
 
-function judgeOwned(ctx: Context, entry: MemoryReservationEntry, listing: ProcessListing, live: readonly MemoryReservationEntry[]): Verdict {
+function judgeOwned(
+  ctx: Context, entry: MemoryReservationEntry, listing: ProcessListing, live: readonly MemoryReservationEntry[], sweeperPid: number,
+): Verdict {
   const nowIso = ctx.clock.iso();
   // Once ancestry was missed, a later complete /proc snapshot cannot reconstruct descendants
   // that have already been reparented. Preserve that uncertainty across retries, including when
-  // the incomplete snapshot happened before occupancy ended, until a complete listing shows the
-  // whole tree gone and no reparented process that could be one of them (judgeAfterGap).
+  // the incomplete snapshot happened before occupancy ended, until a complete listing shows no
+  // reparented process that could be one of them (judgeAfterGap).
   const hadIncompleteWalk = entry.walk?.complete === false || entry.holdReason?.startsWith(INCOMPLETE_WALK_HOLD) === true;
   const tree = union(entry.tree, walkDescendants(entry, listing));
   const walked: MemoryReservationEntry = {
@@ -812,7 +826,7 @@ function judgeOwned(ctx: Context, entry: MemoryReservationEntry, listing: Proces
     const holdCause = carried ?? { at: nowIso, reason: listing.reason ?? "incomplete" };
     return { keep: { ...walked, holdReason: INCOMPLETE_WALK_HOLD, holdCause } };
   }
-  if (entry.roots.length > 0 && hadIncompleteWalk) return judgeAfterGap(ctx, entry, walked, listing, live);
+  if (entry.roots.length > 0 && hadIncompleteWalk) return judgeAfterGap(ctx, entry, walked, listing, live, sweeperPid);
   const occupancyOver = entry.occupancyReleasedAt !== undefined || identityState(ctx, entry.owner) === "gone";
   if (!occupancyOver) return { keep: walked };
   if (entry.roots.length === 0) return { release: "never-spawned" };
@@ -1007,7 +1021,7 @@ function sweepWith(ctx: Context, deps: HostMemoryLedgerOptions): SweepResult {
         }
         continue;
       }
-      const verdict = judgeOwned(ctx, entry, listing, owned.map((own) => own.entry));
+      const verdict = judgeOwned(ctx, entry, listing, owned.map((own) => own.entry), deps.ownerPid ?? process.pid);
       if ("release" in verdict) {
         if (mayRelease) {
           ctx.remove(path);

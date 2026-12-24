@@ -498,7 +498,7 @@ test("acceptance 3: the complete-answers fixture flow opens exactly one branch a
   // git add/commit/push each happened exactly once, after the branch and before the PR.
   assert.equal(git.calls.filter((c) => c.args[0] === "add").length, 1);
   assert.equal(git.calls.filter((c) => c.args[0] === "commit").length, 1);
-  assert.equal(git.calls.filter((c) => c.args[0] === "push").length, 1);
+  assert.equal(git.calls.filter((c) => c.args.includes("push")).length, 1);
 });
 
 test("acceptance 3: the regenerate-then-clean flow opens the PR with the CLEAN drafted content, never the dirty attempt", async (t) => {

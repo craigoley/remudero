@@ -47,6 +47,8 @@ import { appendLedger, appendLedgerWhole, deriveLedgerActor, type LedgerLine, RE
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest, UNTASKED_NO_CRITERIA_FAIL_SUMMARY } from "../../lib/required-semantic-review.js";
 import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
+import { answeredFindings, earlierDigestToCompare, earlierFindingFields, earlierFindingLines, unchangedCodeFindings,
+  type EarlierFinding } from "../../lib/review-earlier-findings.js";
 import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settledRequiresCompleteVerdicts as settledRequiresCompleteVerdictsOf,
   settleSemanticSamples } from "../../lib/review-verdict-settle.js";
 import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, REVIEWER_TAIL_STOPPED_STEP, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "../../lib/reviewer-duration-tail.js";
@@ -88,7 +90,7 @@ import { engineModules, listEngines, workerWritableRoots } from "../../lib/engin
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/merged-ratchet-verdict.ts imports its siblings.
-import { PROOF_DISCRIMINATION_JOB, PROOF_DISCRIMINATION_WORKFLOW, RECORD_SANDBOXED, RESULT_FORMAT, RESULT_MARKER, bodyDigest, discriminationProofs, proofDiscriminationDigests } from "../../../scripts/proof-discrimination-gate.mjs";
+import { PROOF_DISCRIMINATION_JOB, PROOF_DISCRIMINATION_WORKFLOW, RECORD_SANDBOXED, RESULT_FORMAT, RESULT_MARKER, bodyDigest, decidesProofSetup, discriminationProofs, proofDiscriminationDigests } from "../../../scripts/proof-discrimination-gate.mjs";
 import { releaseReviewWorktree } from "../../lib/review-worktree-reclaim.js";
 import { step } from "../../lib/git-push.js";
 import { acquireDrainLock, type DrainLockHandle } from "../../lib/drain-lock.js";
@@ -418,6 +420,17 @@ async function readBoundPendingClaimStatus(owner: string, repo: string, sha: str
     return { reason: "GitHub's live remudero-review status id does not match its newest history entry" };
   } catch (error) {
     return { reason: `GitHub's live remudero-review status could not be verified: ${String(error)}` };
+  }
+}
+
+/** W1-T18515: the head's status as GitHub has it now. Undefined when that read fails: the claim then makes its own plain read. */
+async function readFreshStatusForClaim(owner: string, repo: string, sha: string, read: GhApiFetcher):
+  Promise<{ combined: unknown; reason?: never } | undefined> {
+  try {
+    return { combined: await read(combinedStatusRestArgs(owner, repo, sha)) };
+  } catch (error) {
+    console.error(`rmd review: the fresh review status was not read: ${JSON.stringify(String((error as Error)?.message ?? error))}`);
+    return undefined;
   }
 }
 
@@ -1256,7 +1269,7 @@ export const PROOF_REUSE_SHADOW_STEP = "review.proof_reuse_shadow";
 interface HostedProofOutcome { proof: string; head: string; base: string; verdict: string }
 interface ProofDiscriminationRecord {
   format?: string; head_sha?: string; base_sha?: string; body_digest?: string; criteria_source?: string;
-  executor_digest?: string | null; workflow_digest?: string | null; proof_sandbox?: string; too_large?: boolean; proofs?: HostedProofOutcome[];
+  executor_digest?: string | null; workflow_digest?: string | null; proof_sandbox?: string; check_sha?: string; too_large?: boolean; proofs?: HostedProofOutcome[];
 }
 export type ProofDiscriminationRecordRead =
   | { kind: "record"; record: ProofDiscriminationRecord; runId: number; jobId: number }
@@ -1332,15 +1345,27 @@ async function trackedPathsAsync(dir: string): Promise<string[]> {
   return (await hostWorktreeGitAsync(dir, ["ls-files", "-z"], { maxBuffer: 1 << 26 })).split("\0").filter(Boolean);
 }
 
+/** Whether main, as this checkout last fetched it, holds `sha`. Any other answer, an unknown commit included, is no. */
+async function isCommitOnMain(dir: string, sha: string): Promise<boolean> {
+  if (!/^[0-9a-f]{40}$/.test(sha)) return false;
+  try {
+    await hostWorktreeGitAsync(dir, ["merge-base", "--is-ancestor", sha, "origin/main"]);
+    return true;
+  } catch (error) {
+    return false; // exit 1: not on main; exit 128: a commit this checkout lacks. Both leave the proofs to the host.
+  }
+}
+
 interface ProofReuseShadowInput {
   prUrl: string; headSha: string; diff: string; body: string | undefined; criteria: readonly AcceptanceCriterion[];
   headCheckoutDir: string; hostCriteria: readonly Pick<CriterionVerdict, "proof" | "proof_exec">[]; hostProofMs: number;
   listTracked?: (dir: string) => Promise<string[]>;
+  isOnMain?: (dir: string, sha: string) => Promise<boolean>;
 }
 
 type ProofReuseInput = Omit<ProofReuseShadowInput, "hostCriteria" | "hostProofMs">;
 type ProofReuseComparison = { eligible: false; reason: string; hosted_run_id?: number; hosted_job_id?: number } |
-  { eligible: true; record: ProofDiscriminationRecord; hosted_run_id: number; hosted_job_id: number };
+  { eligible: true; record: ProofDiscriminationRecord; hosted_run_id: number; hosted_job_id: number; hosted_check_sha?: string };
 
 export async function proofReuseShadowRow(read: ProofDiscriminationRecordRead, input: ProofReuseShadowInput): Promise<Record<string, unknown>> {
   try {
@@ -1368,6 +1393,14 @@ async function compareProofReuse(read: ProofDiscriminationRecordRead, input: Pro
   const hostedProofs = (record.proofs ?? []).map(outcome => outcome.proof);
   if (JSON.stringify([...hostProofs].sort()) !== JSON.stringify([...hostedProofs].sort())) {
     return ineligible(`criteria mismatch: ${hostedProofs.length} hosted proof(s), ${hostProofs.length} at the host`);
+  }
+  // W1-T18429: main's copy judged this head, so the pull request's own change to the check had no part in the result.
+  // Only the setup both copies share still counts, and the copy must be one that main holds.
+  if (record.check_sha !== undefined && record.check_sha !== record.head_sha) {
+    const setup = diffTouchedPaths(input.diff).filter(decidesProofSetup);
+    if (setup.length > 0) return ineligible(`diff touches the proof setup: ${setup.slice(0, 5).join(", ")}`);
+    if (!await (input.isOnMain ?? isCommitOnMain)(input.headCheckoutDir, record.check_sha)) return ineligible("the check's copy is not a commit of main");
+    return { eligible: true, record, hosted_run_id: read.runId, hosted_job_id: read.jobId, hosted_check_sha: record.check_sha };
   }
   let digests: { files: string[]; executor_digest: string; workflow_digest: string | null };
   try {
@@ -2461,7 +2494,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       } : undefined, ...narrative },
     // W1-T16881: a review with no lane store (a feedback landing) bounds its prior-verdict archive scan by this lifetime.
     headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl, prCreatedAt,
-    onStep: markDecisionStep,
+    runId: args.runId, onStep: markDecisionStep,
   });
   const comparison = proofReuseRead === undefined ? undefined :
     await decisionStep("proof-reuse-compare", async () => compareProofReuse(await proofReuseRead, proofReuseInput!)).catch(error =>
@@ -2717,6 +2750,12 @@ export async function runReview(host: ReviewCommandHost, args: {
   let settledVerdictLines: string[] | undefined;
   let settledHistoryEvidence: ReturnType<typeof semanticSample>["historyEvidence"] | undefined;
   let settledRequiresCompleteVerdicts = false;
+  // W1-T18547: what earlier reviews found in this same code, and every sample's transcript to read the answers from.
+  let earlierFindings: EarlierFinding[] = [];
+  const reviewerSamples: { transcript: string; semantic: readonly (boolean | undefined)[] }[] = [];
+  let reuseFactsRead = retryReuseFacts;
+  const readReuseFacts = (): ReviewReuseFacts | undefined =>
+    reuseFactsRead ??= (args.readReviewReuseFacts ?? (() => tryFetchReviewReuseFacts(owner, repo, "main", headSha, ghJson)))();
   if (planOnlySkip) {
     // The ledger must say WHICH PATH RAN. Without this row a skipped review and a completed one
     // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
@@ -2730,10 +2769,10 @@ export async function runReview(host: ReviewCommandHost, args: {
     if (abortedBeforeReviewer !== undefined) return abortedBeforeReviewer;
     try {
       const reviewerHistory = priorReviewRows();
-      const priorHeadFindings = priorHeadFindingsFromLedger(
-        await priorHeadReviewRows(args.ledgerPath, reviewerHistory, task.id, prUrl, { prCreatedAt, signal }),
-        task.id, prUrl, headSha,
-      );
+      const earlierRows = await priorHeadReviewRows(args.ledgerPath, reviewerHistory, task.id, prUrl, { prCreatedAt, signal });
+      const priorHeadFindings = priorHeadFindingsFromLedger(earlierRows, task.id, prUrl, headSha);
+      earlierFindings = unchangedCodeFindings(earlierRows, { taskId: task.id, prUrl, headSha, criteria,
+        ownDiffDigest: earlierDigestToCompare(earlierRows, task.id, prUrl, headSha) ? readReuseFacts()?.ownDiffDigest : undefined });
       // W1-T115: withTempDir cleans up after throws too. Leaked rmd-review-* dirs drove the ENOSPC incident.
       await withTempDir("review", async (reviewRoot) => {
         const snapshot = await materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha, { stateDir: dirname(args.ledgerPath) });
@@ -2778,6 +2817,7 @@ export async function runReview(host: ReviewCommandHost, args: {
             ...scopeContext,
             priorReproducedFailures: initialStatusHistory.kind === "readable" ? initialStatusHistory.failures : [],
             priorHeadFindings,
+            earlierFindingLines: earlierFindingLines(earlierFindings),
           }) +
           "\n" +
           reviewerVerdictContract(criteria.length);
@@ -2812,7 +2852,7 @@ export async function runReview(host: ReviewCommandHost, args: {
         const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};
         // W1-T4615: assigned before the provider call, so every later stream event names the routed model.
         let reviewerAssignment: WorkerSelectionAssignment | undefined;
-        const reviewerSpawnWorker = async (spawnArgs: SpawnWorkerArgs): Promise<WorkerResult> => {
+        const reviewerSpawnWorker = async (spawnArgs: SpawnWorkerArgs, tailDoublings: number): Promise<WorkerResult> => {
           const stop = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
           // W1-T14872: a reviewer whose checkout disappears is stopped at once, and the run stands down below.
@@ -2831,7 +2871,7 @@ export async function runReview(host: ReviewCommandHost, args: {
                 const model = assignment.selected.model;
                 const boundMs = model === undefined ? undefined
                   : escalatedReviewerTailBound(
-                    reviewerDurationTail(reviewerHistory, model, reviewerTailRecordOnlyNames), priorTailStops, reviewerClockBoundMs);
+                    reviewerDurationTail(reviewerHistory, model, reviewerTailRecordOnlyNames), tailDoublings, reviewerClockBoundMs);
                 if (boundMs === undefined) return;
                 const startedAt = systemClock.now();
                 timer = setTimeout(() => {
@@ -2865,7 +2905,9 @@ export async function runReview(host: ReviewCommandHost, args: {
           .filter((execution) => execution.cwd === args.headCheckoutDir)
           .map(({ command, args: argv, cwd }) => ({ command, args: [...argv], cwd }));
         // W1-T15413: one semantic sample of this exact input, run again (fresh) by the flip settle below.
-        const askReviewer = async (): Promise<WorkerResult> => {
+        // W1-T18538: stopping an extra sample throws away the finished samples beside it, so it gets the room a repeat review
+        // gets: twice the bound. OBSERVED on #23570: two finished samples were lost when the third was stopped.
+        const askReviewer = async (extraSample = false): Promise<WorkerResult> => {
           let reviewer: WorkerResult;
           let priorSignal: string | undefined;
           for (;;) {
@@ -2905,7 +2947,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               reviewer: { recordedProofCommands, cwd: snapshot.cwd, onCommand: (call) => { reviewerLast.call = call; } },
               promptTemplate,
               prompt, // NEVER resumeSessionId, NEVER forkSession — fresh by construction.
-            });
+            }, priorTailStops + (extraSample ? 1 : 0));
             await assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha, { lastCall: reviewerLast.call });
             if (priorSignal !== undefined && reviewer.exit?.kind === "signal") {
               log("review.reviewer.signal_ended_twice", {
@@ -3012,6 +3054,7 @@ export async function runReview(host: ReviewCommandHost, args: {
         // a tunable bound. Only the semantic judgment is sampled: the proofs already ran and stand.
         const usable = (result: WorkerResult) => result.subtype === "success" && !result.apiError && !result.isError;
         const first = semanticSample(reviewerFindingText, criteria.length, usable(reviewer));
+        reviewerSamples.push({ transcript: reviewerFindingText, semantic: first.semantic });
         if (usable(reviewer) && sampleFails(first)) {
           const samples = [first];
           const sessions: (string | null)[] = [reviewer.sessionId ?? null];
@@ -3019,10 +3062,11 @@ export async function runReview(host: ReviewCommandHost, args: {
           const takeSample = async () => {
             const stopSampleTelemetry = args.workerTelemetry?.startPolling();
             try {
-              const extra = await askReviewer();
+              const extra = await askReviewer(true);
               const extraTranscript = workerTranscript(extra);
               const extraSemantic = semanticSample(extraTranscript, criteria.length, usable(extra));
               samples.push(extraSemantic);
+              reviewerSamples.push({ transcript: extraTranscript, semantic: extraSemantic.semantic });
               sessions.push(extra.sessionId ?? null);
               errors.push(usable(extra) ? null : String(extra.subtype));
               // Calibration prices each reviewer call by summing `review.reviewer` rows carrying its attempt id.
@@ -3274,7 +3318,7 @@ export async function runReview(host: ReviewCommandHost, args: {
 
   // W1-T3704: attach reuse provenance after applyVerdictStability so it cannot change the verdict.
   // Missing compare evidence omits both fields and forces reviewReuseVerdict to review in full.
-  const reuseFacts = retryReuseFacts ?? (args.readReviewReuseFacts ?? (() => tryFetchReviewReuseFacts(owner, repo, "main", headSha, ghJson)))();
+  const reuseFacts = readReuseFacts();
   if (reuseFacts) verdict = { ...verdict, ...reuseFacts };
 
   let decisionDisposition: "computed" | "conflict" = "computed";
@@ -3639,6 +3683,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     finding_unverified_count: findingCapture.findings.length - findingCapture.verifiedCount,
     finding_invalid_count: findingCapture.invalidCount,
     finding_dropped_count: findingCapture.droppedCount,
+    ...earlierFindingFields(answeredFindings(earlierFindings, reviewerSamples, semantic)),
     // W1-T65/P15: per-criterion proof_exec, index-aligned to verdict.criteria.
     proof_exec: proofExec,
     // The review width judges how long reviews take without this time (review-capacity.ts summarizeReviewSettlements).
@@ -5087,8 +5132,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         onUnreadLive: () => { claimHeld = "the action-time review ledger could not be read"; },
       });
       const hasClaim = claimLedger.some(row => row.step === "review.pending_posted");
-      const checkedStatus = hasClaim ? await readBoundPendingClaimStatus(owner, repo, view.headRefOid,
-        deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) : undefined;
+      const readFresh: GhApiFetcher = deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
+      // W1-T18515: a claim made on another machine leaves no row here, so the status is read fresh without one too.
+      const checkedStatus = hasClaim ? await readBoundPendingClaimStatus(owner, repo, view.headRefOid, readFresh)
+        : deps.fetchPendingStatus === undefined && isTestRunner() ? undefined
+        : await readFreshStatusForClaim(owner, repo, view.headRefOid, readFresh);
       claimHeld ??= checkedStatus?.reason;
       const claim = claimHeld !== undefined ? undefined : await postReviewPendingDep({
         owner,

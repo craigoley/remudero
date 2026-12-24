@@ -167,7 +167,7 @@ export function triagePrompt(
     "  PROPOSED — the ask is CLEAR and NOVEL. Edit ONLY plan files in this working directory",
     "  (NEVER src/ or test/) to add or rewire whatever the feedback calls for.",
     "  A NEW task MUST be created as its OWN SHARD at plan/tasks.d/<id>-<kebab-slug>.yaml — one task",
-    "  per file, a single-element YAML list. plan/tasks.d/W1-T278-task-id-from-plan-history.yaml is the",
+    "  per file, a single-element YAML list. Any shard already in plan/tasks.d/ is the",
     "  model for that STRUCTURE (file shape and fields) only; for `proof:` values follow the ACCEPTANCE",
     "  PROOFS rules below, which are what CI actually enforces.",
     "  NEVER append a new task to plan/tasks.yaml: 69 filings appending to one 12.5k-line file all",
