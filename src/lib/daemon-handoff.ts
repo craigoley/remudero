@@ -63,7 +63,7 @@ export interface HandoffPorts {
   readonly pollMs: number;
 }
 
-export type HandoffCriterion = "headroom" | "slot" | "spawn" | "standby_exited" | "ready_timeout";
+export type HandoffCriterion = "headroom" | "slot" | "spawn" | "standby_exited" | "ready_timeout" | "restart_withdrawn";
 
 /** A started handoff: the standby runs; the caller asks whether it became ready, then yields or aborts. */
 export interface HandoffAttempt {

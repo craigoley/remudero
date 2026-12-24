@@ -85,7 +85,7 @@ test("CodeQL is not in the required contexts a skip could strand", () => {
     profile: "ts-node",
     baselines: REAL_BASELINES,
     now: FIXED_NOW,
-  }).branchProtection.required_status_checks.contexts;
+  }).branchProtection.required_status_checks.checks.map((c) => c.context);
   assert.ok(contexts.length > 0, "the required contexts must be readable — a vacuous pass proves nothing");
   assert.ok(!contexts.some((n) => /codeql/i.test(n)), `CodeQL must not be a required context, got ${JSON.stringify(contexts)}`);
 

@@ -61,8 +61,9 @@ function slowTaskIdCheck(dir: string, marker: string): void {
   mkdirSync(join(dir, "scripts"), { recursive: true });
   writeFileSync(join(dir, "scripts", "task-id-existence-check.mjs"), [
     'import { appendFileSync } from "node:fs";',
-    "const start = Date.now();",
-    `setTimeout(() => { appendFileSync(${JSON.stringify(marker)}, \`\${start} \${Date.now()}\\n\`); process.exit(0); }, 2000);`, "",
+    "const now = () => Math.floor(performance.timeOrigin + performance.now());",
+    "const start = now();",
+    `setTimeout(() => { appendFileSync(${JSON.stringify(marker)}, \`\${start} \${now()}\\n\`); process.exit(0); }, 2000);`, "",
   ].join("\n"));
 }
 
@@ -383,8 +384,8 @@ test("W1-T12198 criterion 6: the test goes through the rmd triage command, and t
 });
 
 /** W1-T12790: when a 50 ms timer started before `call` fired, in epoch ms. A synchronous spawn holds it back.
- *  The firings are read on the host clock, as the slow check's child stamps its window: a child's clock does not
- *  follow a shifted test clock, and the two windows then never overlap (W1-T14786). */
+ *  The firings and the slow check's window are both read on the host clock, which no shifted test clock moves:
+ *  on two different clocks the windows never overlap (W1-T14786, W1-T17723). */
 async function timerFirings<T>(call: () => Promise<T>): Promise<{ result: T; firings: number[] }> {
   const firings: number[] = [];
   const timer = setInterval(() => firings.push(Math.floor(performance.timeOrigin + performance.now())), 50);

@@ -297,7 +297,7 @@ import {
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
 import type { BuildShareBook } from "./product-build-share.js";
-import { greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold, reviewRoomAtStart, reviewRoomHold } from "./review-precedence.js";
+import { comparisonBuildHold, greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold, reviewRoomAtStart, reviewRoomHold } from "./review-precedence.js";
 import { OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP, opsPendingHoldSpans, opsPendingWaitDecision } from "./ops-pending-wait.js";
 
 export { OPS_CATALOG_HOLD_CLEARED_STEP } from "./ops-pending-wait.js";
@@ -2249,6 +2249,8 @@ export interface DaemonDeps {
     /** W1-T18536: asked by an in-process run at its own boundaries: the advance whose restart follows once this run is
      *  out of the way, else undefined. A run never judges that by itself, because it cannot see what else keeps the daemon. */
     restartAwaitsRun?: () => Extract<DaemonFreshness, { stale: true }> | undefined;
+    /** W1-T18702: why no worker is free for this build's comparison copies. Absent, they may start. */
+    comparisonHold?: string;
   }) => Promise<RunResult>;
   /** `laneDispatchBudget`'s other input: the same open-PR-count closure the real wiring already
    *  builds for `checkQueueGovernor`, never a second read path. Consulted only at two or more lanes.
@@ -8483,6 +8485,20 @@ export async function runDaemon(
       standbyReady ? plannedExitDrain : undefined);
     return preExitPass;
   };
+  // W1-T18714: a pause outranks a decided restart, so the loop goes on instead of exiting. Everything the decision set is
+  // undone here. On 2026-12-24 the prepared exit stayed set for the 57 minutes of a container recycle: it reads as "a restart
+  // is decided", so all 11 sweeps of that wait ended before their walk and no passed pull request was merged by one.
+  const withdrawDecidedRestart = (): void => {
+    restartWindow = undefined;
+    latchDrain = undefined;
+    preparedFreshnessExit = undefined;
+    sweepEndedEarly = false;
+    measuredStandbyReady = undefined;
+    // The standby runs the code of this decision; the next one starts its own.
+    void handoffStart?.then((attempt) => attempt?.abort("restart_withdrawn", "a pause outranked the decided restart"));
+    handoffStart = undefined;
+    openDirectMergeAdmissions();
+  };
   const stopForFreshness = async (
     freshness: Extract<DaemonFreshness, { stale: true }>, dispatchLatchAtMs?: number, advanceSinceMs?: number,
   ): Promise<DaemonSummary> => {
@@ -8996,15 +9012,39 @@ export async function runDaemon(
     return reviewRoomHold(surface, nowMs, pollIntervalMs, reviewRoomSinceMs,
       () => workerPlaces(readWorkerPlaces, startingBuilds, lanes), log, lightReviewLanesNotStarted(nowMs));
   };
+  const placesWithout = (started: Task, builds: Iterable<Task>, read: NonNullable<DaemonDeps["readWorkerPlaces"]>) => {
+    const now = read();
+    const countsItself = pendingChildren.has(started.id) || now.workerTasks.has(started.id);
+    return workerPlaces(() => now, countsItself ? -1 : 0, [...builds].filter((task) => task.id !== started.id));
+  };
+  // W1-T18702: the builds let start with comparison copies. Such a pair takes one more worker than the build's own place, so each
+  // that is still in flight holds one. A pair another rule skipped still counts here: the daemon cannot see that, and it only errs
+  // towards fewer copies. A build adopted at boot counts for itself alone.
+  const buildsWithCopies = new Set<string>();
+  // W1-T18702: a pair is optional, so places that cannot be counted hold it, and the reason names why. The build still starts.
+  const holdComparisonBuilds = (started: Task, builds: Iterable<Task>): string | undefined => {
+    const { readWorkerPlaces } = deps;
+    if (readWorkerPlaces === undefined) return undefined;
+    try {
+      const nowMs = daemonClock.now();
+      const places = placesWithout(started, builds, readWorkerPlaces);
+      const copies = [...builds].filter(({ id }) => id !== started.id && buildsWithCopies.has(id)).length;
+      const hold = comparisonBuildHold(nowMs, pollIntervalMs, reviewRoomSinceMs, { ...places, startingBuilds: places.startingBuilds + copies },
+        lightReviewLanesNotStarted(nowMs));
+      if (hold === undefined) buildsWithCopies.add(started.id);
+      else buildsWithCopies.delete(started.id);
+      return hold;
+    } catch (error) {
+      return `the worker places could not be counted: ${String((error as Error)?.message ?? error).slice(0, 200)}`; // carried on the pair's own row
+    }
+  };
   // W1-T18562: what the rule reads as this build starts, without the build itself. An unreadable count leaves the row without it.
   const reviewRoomCounts = (started: Task, builds: Iterable<Task>): Record<string, unknown> => {
     const { readWorkerPlaces } = deps;
     if (readWorkerPlaces === undefined) return {};
     try {
       const nowMs = daemonClock.now();
-      const now = readWorkerPlaces();
-      const countsItself = pendingChildren.has(started.id) || now.workerTasks.has(started.id);
-      const places = workerPlaces(() => now, countsItself ? -1 : 0, [...builds].filter((task) => task.id !== started.id));
+      const places = placesWithout(started, builds, readWorkerPlaces);
       return reviewRoomAtStart(nowMs, pollIntervalMs, reviewRoomSinceMs, places, lightReviewLanesNotStarted(nowMs));
     } catch (error) {
       // The row is evidence only: a failed count is named on it and never stops a build that has started.
@@ -12919,7 +12959,7 @@ export async function runDaemon(
       if (expedited) settleExpeditePastWip(id, lane, () => boundRunId);
       return lane;
       // Preserve the current worker-boundary handoff; a reservation never preempts it.
-      function launchLane(): Promise<RunResult> { return deps.runOne(id, { onRunCreated: bindRun, restartAwaitsRun, onChild: (child) => {
+      function launchLane(): Promise<RunResult> { return deps.runOne(id, { onRunCreated: bindRun, restartAwaitsRun, comparisonHold: holdComparisonBuilds(task, inFlightTasks), onChild: (child) => {
         bindRun(child.runId);
         childMode = true;
         children.set(child.runId, { ...child, taskId: id });
@@ -13237,8 +13277,7 @@ export async function runDaemon(
       return held("stop_for_freshness", stopForFreshness(restartDecided, restartWait.decidedAtMs));
     }
     setIdleLaneFreshnessDrain(false);
-    restartWindow = undefined;
-    openDirectMergeAdmissions();
+    withdrawDecidedRestart();
 
     if (apiWindowHoldMs > 0) {
       // Consecutive different-task transient refusals at or above the floor: hold dispatch rather than let
