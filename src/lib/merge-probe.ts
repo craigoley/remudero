@@ -12,7 +12,7 @@ import {
 } from "./typecheck-buildinfo.js";
 import { combinedObservation, newDiagnostics, planTypecheckPartsAsync } from "./typecheck-parts.js";
 import { typecheckAdmissionPeak, typecheckPeakWriter } from "./typecheck-run.js";
-import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, writeTestSlotLedgerRow, type TestSlotOptions } from "./test-slot.js";
+import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, writeTestSlotLedgerRow, type StaticAdmission, type StaticPlace, type TestSlotOptions } from "./test-slot.js";
 import { rankChildForOutOfMemory } from "./run-child.js";
 import { pinWorktreeGit } from "./worktree-git.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
@@ -268,6 +268,8 @@ export type MergedTypecheckPorts = {
   /** The ref the head is merged with. */
   mainRef?: string;
   testSlot?: Omit<TestSlotOptions, "sleep">;
+  /** The memory place this check shares with the merge checks in line behind it. */
+  place?: StaticPlace;
 };
 
 /** W1-T6155: the harness's OWN typescript, found from this module's location — never from a worktree, whose
@@ -305,7 +307,7 @@ export function mergedTypecheckArgv(tsc: string, buildInfo: string, config: stri
 export function harnessTypecheck(
   tsc: string, scratch: string, spawnChild: TypecheckSpawn, state: ProbeBuildInfo,
   writePeak: (row: TypecheckPeakRow) => void, peakOf: (warm: boolean) => number, testSlot?: Omit<TestSlotOptions, "sleep">,
-  partBytes?: number,
+  partBytes?: number, place?: StaticPlace,
 ): (dir: string, nodeModules: string) => Promise<TypecheckRun> {
   let n = 0;
   let previous = state.canonical;
@@ -329,8 +331,11 @@ export function harnessTypecheck(
     const warm = parts.every((part) => hasUsableTypecheckBuildInfo(at(self, part).buildInfo, state.tsVersion));
     const peak = peakOf(warm);
     // W1-T14145: a cold check takes a slot; a warm one waits on memory headroom alone, at the learned warm peak.
-    const slot = warm ? await admitStaticWorkAsync("typecheck:merge-probe", { memoryBytes: peak, ...testSlot })
-      : await acquireTestSlotAsync("typecheck:merge-probe", { memoryBytes: peak, ...testSlot });
+    // W1-T18591: a merge check takes the memory place the one before it in line left; a cold one gives it back first.
+    if (!warm) place?.release();
+    const room: StaticAdmission | undefined = warm
+      ? place?.take(peak) ?? await admitStaticWorkAsync("typecheck:merge-probe", { memoryBytes: peak, ...(place ? { holdsMerge: true } : {}), ...testSlot }) : undefined;
+    const slot = room ?? await acquireTestSlotAsync("typecheck:merge-probe", { memoryBytes: peak, ...(place ? { holdsMerge: true } : {}), ...testSlot });
     try {
       if (slot.executionAllowed === false) return { status: null, output: `typecheck NOT_RUN (${slot.note})`, timedOut: false };
       const tight = lowMemoryTypecheckArgs((testSlot?.memoryHeadroom ?? readMemoryHeadroom)(), peak);
@@ -385,7 +390,8 @@ export function harnessTypecheck(
       }
       return run;
     } finally {
-      slot.release();
+      if (room !== undefined && place !== undefined) place.keep(room, peak);
+      else slot.release();
     }
   };
 }
@@ -425,7 +431,7 @@ function materializedTypecheck(
   const { realModules, harness } = inputs;
   const typecheck = ports.typecheck ?? harnessTypecheck(harness.tsc, root, ports.spawn ?? spawn, {
     canonical: useCanonicalBuildInfo ? canonicalBuildInfo(wt) : undefined, tsVersion: harness.version,
-  }, typecheckPeakWriter(wt), (warm) => typecheckAdmissionPeak(wt, warm), ports.testSlot);
+  }, typecheckPeakWriter(wt), (warm) => typecheckAdmissionPeak(wt, warm), ports.testSlot, undefined, ports.place);
   const materialise = async (treeish: string, name: string): Promise<string | undefined> => {
     const tar = join(root, `${name}.tar`);
     const dir = join(root, name);

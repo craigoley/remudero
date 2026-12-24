@@ -4201,12 +4201,20 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const publicRepoName = localRepoName.slice(localRepoName.lastIndexOf("/") + 1).trim().toLowerCase();
   const planHoldsPublicRecords = (): boolean => (plan?.tasks ?? []).some((t) => typeof t.repo === "string" &&
     t.repo.slice(t.repo.lastIndexOf("/") + 1).trim().toLowerCase() === publicRepoName);
+  const isOwnPlanDestination = (target: { owner: string; repo: string }): boolean =>
+    repo !== localRepoName && target.owner === owner && target.repo === repo && planHoldsPublicRecords();
+  // W1-T18595: an instance whose own repository is the plan destination has no plan checks in its tree, so a plan round's
+  // checks take the public code root, as its landings do. Every other instance keeps the preflight's own choice.
+  const planRoundPreflight: NonNullable<PlanScopedFixRoundInput["deps"]["preflight"]> = async (tree, sha, pr) => {
+    const publicRoot = isOwnPlanDestination({ owner, repo }) && existsSync(join(taskIdAuthority.checkoutDir, ".git"));
+    return await planPrPreflightImpl(tree, sha, publicRoot ? { ...pr, codeRoot: taskIdAuthority.checkoutDir } : pr);
+  };
   const landingPreflight = withPlanPrRefusalMemo(
     async (checkout, sha, pr) => await planPrPreflightImpl(checkout, sha, pr, { log }),
     { stateDir: join(config.root, "state"), runtimeRoot: entrypointRepoRoot, log },
   );
   const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
-    const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo && planHoldsPublicRecords();
+    const ownPlanDestination = isOwnPlanDestination(target);
     const publicCheckout = taskIdAuthority.checkoutDir;
     const hasReservationCheckout = !ownPlanDestination || existsSync(join(publicCheckout, ".git"));
     const codeRoot = ownPlanDestination
@@ -5509,7 +5517,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           return { outcome: "refused", reason: "the filing's stale-proof failure is no longer current" };
         }
         const roundEffects: PlanScopedFixRoundInput["deps"] = {
-          preflight: planPrPreflightImpl,
+          preflight: planRoundPreflight,
           spawn: async (prompt: string) => {
             const result = await (spawnImpl ?? benchmarkNonDispatchSpawn("plan-gate"))({
               cwd: worktreePath, permissionMode: "bypassPermissions", settingsFile, model: mount.model, mountProvider: mount.provider, effort: mount.effort,
@@ -33070,17 +33078,23 @@ async function runSweepPinned(
     }
     // W1-T10653: an already-open-escalation stand-down is not a hold, so it never reached the SLO below; once it has aged past
     // the SLO it is read as one, so the ladder's rebuild clears it instead of the fix lane standing down for good.
-    if (heldEscalationAt === undefined && disposition === "blocked-fixable" && !deps.dryRun) {
+    // W1-T18607: a merge conflict whose question went to a person ages the same way. No review or check round clears a
+    // conflict, so the parked-PR remedy below leaves it to the ladder: a rebuild on today's main meets no conflict.
+    const conflictAsked = disposition === "conflicted" && hasCapturedMergeConflictEvidence(pr.mergeConflict) && escalationHoldKept === undefined;
+    let conflictAskExpired = false;
+    if (heldEscalationAt === undefined && (disposition === "blocked-fixable" || conflictAsked) && !deps.dryRun) {
       const openSince = await openEscalationSince(pr);
       if (openSince !== undefined && now - Date.parse(openSince) >= HELD_ESCALATION_SLO_MS) {
         const issues = await readOpenEscalations();
         const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha,
           pr.mergeConflict !== undefined, isBlockedCi(pr), deps.readTaskContractRevision?.(escalationTaskIdFor(pr)));
         const stillOpen = openEscalationStandDownReason(pr.headSha, matchDuplicateEscalation(key, issues),
-          key.contractRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha },
+          key.contractRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha,
+            ...(conflictAsked ? { conflictRound: true as const } : {}) },
           isBlockedCi(pr) ? redCheckNames(pr) : undefined, pr.pendingAnswer) !== undefined;
         if (stillOpen) {
           heldEscalationAt = openSince;
+          conflictAskExpired = conflictAsked;
           disposition = "refused-escalate";
           reason = `fix stood down on an already-open needs-human escalation since ${openSince} (head ${pr.headSha.slice(0, 7)}) — ` +
             "unanswered past the held-escalation SLO, so the ladder's rebuild acts";
@@ -33097,7 +33111,7 @@ async function runSweepPinned(
     // writes its remedy row (standDownHoldRemedy) in place of the needs-human issue.
     const ownStandDownHold = standDownHold !== undefined && !standDownHold.reason.includes("ALREADY OPEN");
     if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && !designAdoptionDeferred &&
-        (disposition === "refused-escalate" ||
+        !conflictAskExpired && (disposition === "refused-escalate" ||
         disposition === "blocked-ambiguous" && (noFailureRemedyDue || ruleBlockerByIndex.get(prIndex) === "escalated"))) {
       const designQuestion = terminalDesignHold !== undefined && disposition === "refused-escalate" ? reason : undefined;
       // W1-T13046: refused-escalate means the hold's one main adoption is not due (invariant main-first), so the hold's

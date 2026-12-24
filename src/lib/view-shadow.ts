@@ -597,6 +597,8 @@ export interface ShadowLegacy {
   readings?: Readonly<Record<string, ShadowReadingSpec | readonly ShadowReadingSpec[]>>;
   /** When legacy read and judged those readings: the instant serve rendered it. */
   readAtMs?: number;
+  /** W1-T18618: legacy's read of this key before this one, and the body source that dates the view's ({@link ViewDefinition.shadowPrevious}). */
+  previous?: { data: unknown; readAtMs: number; viewReadAt: string };
   /** Why legacy's own sources say it is not ready ({@link unreadySources}): the sample is skipped, not compared. */
   unready?: string;
   /** Per data path, the source it is computed from wholly and the as-of legacy read it at: a diff there when the
@@ -671,6 +673,33 @@ function unreadReading(path: string, legacy: ShadowLegacy, body: { data: unknown
     }
   }
   return undefined;
+}
+
+/** The value at a path {@link diffViewData} names, whose list elements are `[key=id]` or `[index]`. */
+function valueAtDiffPath(data: unknown, path: string): unknown {
+  let at: unknown = data;
+  for (const [, field, key, id, index] of path.matchAll(/([^.[\]]+)|\[([^=\]]+)=([^\]]*)\]|\[(\d+)\]/g)) {
+    if (field !== undefined) at = isRecord(at) ? at[field] : undefined;
+    else if (!Array.isArray(at)) return undefined;
+    else at = index !== undefined ? at[Number(index)] : at.find((item) => isRecord(item) && String(item[key!]) === id);
+  }
+  return at;
+}
+
+/**
+ * W1-T18618: a value that moved between the two reads, on legacy's own word: the view's read came before this one of
+ * legacy's, and legacy's previous read of the key held exactly what the view holds. A value legacy never read, and a
+ * view that still holds the old value at the next sample, are left to {@link classifyShadowDiff}.
+ */
+function readBefore(diff: ShadowFieldDiff, legacy: ShadowLegacy, body: { data: unknown; sources?: readonly ViewSource[] }): { classification: ShadowClassification; reason: string } | undefined {
+  const { previous, readAtMs } = legacy;
+  if (previous === undefined || readAtMs === undefined || previous.readAtMs >= readAtMs) return undefined;
+  const viewRead = body.sources?.find((source) => source.name === previous.viewReadAt)?.asOf;
+  if (!viewRead || !(Date.parse(viewRead) < readAtMs)) return undefined;
+  // A path this reads otherwise than the diff did proves nothing.
+  const [legacySeen, viewSeen, before] = [legacy.data, body.data, previous.data].map((data) => canonical(valueAtDiffPath(data, diff.path)));
+  if (legacySeen !== canonical(diff.legacy) || viewSeen !== canonical(diff.view) || before !== viewSeen) return undefined;
+  return { classification: "timing", reason: `legacy read the view's value itself at ${fixedClock(previous.readAtMs).iso()}, and this one at ${fixedClock(readAtMs).iso()}: it changed between the two reads` };
 }
 
 /** What legacy read of each source its definition pairs ({@link ViewDefinition.shadowSources}). */
@@ -1085,7 +1114,7 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
         ...(legacy.rows ? { legacyRows: legacy.rows } : {}), ...(legacy.orderRows ? { orderRows: legacy.orderRows } : {}),
       });
       const judged = raw.filter((d) => !legacy.derived?.[d.path])
-        .map((d) => ({ path: d.path, ...(unpairedRead(d.path, legacy.paired, body.sources) ?? unreadReading(d.path, legacy, body) ?? classifyShadowDiff(d, ev)) }));
+        .map((d) => ({ path: d.path, ...(unpairedRead(d.path, legacy.paired, body.sources) ?? unreadReading(d.path, legacy, body) ?? readBefore(d, legacy, body) ?? classifyShadowDiff(d, ev)) }));
       const diffs = raw.map((d) => {
         const inputs = legacy.derived?.[d.path];
         return inputs ? { path: d.path, ...classifyDerived(inputs, judged) } : judged.find((j) => j.path === d.path)!;
@@ -1191,6 +1220,8 @@ export interface ShadowRequest {
 export function legacyViewSampler(opts: { legacy: readonly ViewDefinition[]; post: (request: ShadowRequest) => void; clock?: Clock; defer?: (run: () => void) => void; identity?: (view: string, key: string) => ShadowSampleIdentity | undefined }): ShadowSample {
   const clock = opts.clock ?? systemClock;
   const legacy = new Map(opts.legacy.map((view) => [view.name, view]));
+  // Legacy's last read of each key whose view asks for it.
+  const lastRead = new Map<string, { data: unknown; readAtMs: number }>();
   return createShadowSampler({
     clock, ...(opts.defer ? { defer: opts.defer } : {}), ...(opts.identity ? { identity: opts.identity } : {}),
     send: ({ view, key, params, requests }) => {
@@ -1202,7 +1233,11 @@ export function legacyViewSampler(opts: { legacy: readonly ViewDefinition[]; pos
       const unready = unreadySources(rendered.body.sources);
       const paired = pairedReads(definition!.shadowSources, rendered.body.sources);
       const readings = definition!.shadowReadings ? { readings: definition!.shadowReadings, readAtMs: Date.parse(rendered.body.generatedAt) } : {};
-      opts.post({ view, key, requests, legacy: { data: rendered.body.data, asOfMs: Number.isFinite(asOf) ? asOf : clock.now(), ...(unready ? { unready } : {}), ...(paired ? { paired } : {}), ...readings } });
+      const viewReadAt = definition!.shadowPrevious, readAtMs = Date.parse(rendered.body.generatedAt), stamp = `${view}\u0000${key}`;
+      const before = viewReadAt === undefined ? undefined : lastRead.get(stamp);
+      const previous = before && viewReadAt !== undefined ? { readAtMs, previous: { ...before, viewReadAt } } : {};
+      if (viewReadAt !== undefined && !unready) lastRead.set(stamp, { data: rendered.body.data, readAtMs });
+      opts.post({ view, key, requests, legacy: { data: rendered.body.data, asOfMs: Number.isFinite(asOf) ? asOf : clock.now(), ...(unready ? { unready } : {}), ...(paired ? { paired } : {}), ...readings, ...previous } });
     },
   });
 }
