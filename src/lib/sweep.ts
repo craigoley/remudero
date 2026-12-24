@@ -30326,11 +30326,12 @@ async function runSweepPinned(
     }
     return { repaired: false, reason: `; plan repair (${decision.signature}) did not take: ${result.outcome}${result.reason ? ` — ${result.reason}` : ""}` };
   };
-  // W1-T13347: a plan filing red only on title/body checks, acceptance-author-gate among them, gets the title/body repair
-  // the metadata arm gives every other PR, once per head. It edits no plan file; the gate re-judges the edited body.
+  // W1-T13347, W1-T13559: a plan filing red only on title/body checks, commitlint or acceptance-author-gate among them, gets the
+  // title/body repair the metadata arm gives every other PR, once per head. It edits no plan file; the check re-judges the edit.
   const tryPlanMetadataRepair = async (pr: OpenPrView, prior: { repaired: boolean; reason: string }) => {
     const checks = metadataOnlyRed(pr), key = `${pr.prNumber}@${pr.headSha}@metadata`;
-    if (prior.repaired || checks === undefined || !checks.includes("acceptance-author-gate") || !deps.repairMetadata || deps.dryRun ||
+    const gateRed = checks?.includes("acceptance-author-gate") === true;
+    if (prior.repaired || checks === undefined || !(gateRed || checks.includes("commitlint")) || !deps.repairMetadata || deps.dryRun ||
         !(deps.actionable?.("blocked-fixable", pr) ?? true) || planRepairHistory.has(key)) return prior;
     let result: MetadataRepairResult;
     try {
@@ -30343,7 +30344,7 @@ async function runSweepPinned(
       outcome: result.repaired ? "repaired" : "refused", reason: result.reason });
     planRepairHistory.add(key);
     return result.repaired
-      ? { repaired: true, reason: `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the edited body` }
+      ? { repaired: true, reason: `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the edited ${gateRed ? "body" : "title"}` }
       : { repaired: false, reason: `${prior.reason}; plan repair (metadata) did not take: ${result.reason}` };
   };
   // W1-T2789 — unlike W1-T2620's cohort-wide release above, this is exact-path evidence for the
