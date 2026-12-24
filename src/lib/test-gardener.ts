@@ -646,6 +646,9 @@ interface RecentRedIo {
 }
 interface ListedPullRequestRun { id: number; status: string; conclusion: string | null; head_branch: string; head_sha: string; created_at: string }
 
+// expiring-fixture: exempt -- `at` is copied from GitHub's created_at; tests derive it from the clock they inject.
+const inRedWindow = (run: RecentRedRun, now: number): boolean => Date.parse(run.at) >= now - RECENT_RED_WINDOW_MS;
+
 export function recentRedRunsPath(stateDir: string): string {
   return join(stateDir, "recent-red-suites.runs.json");
 }
@@ -694,8 +697,8 @@ export async function refreshRecentRedRunsAsync(owner: string, repo: string, sta
   const readJson = io.readJson ?? ghJsonAsync;
   const readLines = io.readLines ?? ghLinesAsync;
   const api = `repos/${owner}/${repo}`;
-  const since = (io.clock ?? systemClock).now() - RECENT_RED_WINDOW_MS;
-  const runs = readRecentRedRuns(stateDir).filter((run) => Date.parse(run.at) >= since);
+  const now = (io.clock ?? systemClock).now(), since = now - RECENT_RED_WINDOW_MS;
+  const runs = readRecentRedRuns(stateDir).filter((run) => inRedWindow(run, now));
   const known = new Set(runs.map((run) => run.runId));
   let reads = 0, read = 0;
   const rows = async <T>(path: string, jq: string): Promise<T[]> => {
@@ -760,7 +763,7 @@ export function recentRedSuites(runs: readonly RecentRedRun[], testFiles: readon
   const current = { files: Object.fromEntries(testFiles.map((file) => [file, file])) };
   const branches = new Map<string, Set<string>>();
   for (const run of runs) {
-    if (!(Date.parse(run.at) >= now - RECENT_RED_WINDOW_MS)) continue;
+    if (!inRedWindow(run, now)) continue;
     for (const recorded of run.suites) {
       const suite = manifestEntryFor(current, recorded) as string | undefined;
       if (suite !== undefined) branches.set(suite, (branches.get(suite) ?? new Set()).add(run.branch));
@@ -782,7 +785,7 @@ const sameSuites = (a: Record<string, number>, b: Record<string, number>): boole
  *  one main holds (a changed count alone is not worth a PR), or within a day of the list's last change or draft. */
 function recentRedCandidates(repoRoot: string, stateDir: string, testFiles: readonly string[], now: number,
   changedAtMs: (path: string) => number | undefined = (path) => manifestLastCommitMs(repoRoot, path, "origin/main")): TestGardenAction[] {
-  const runs = readRecentRedRuns(stateDir).filter((run) => Date.parse(run.at) >= now - RECENT_RED_WINDOW_MS);
+  const runs = readRecentRedRuns(stateDir).filter((run) => inRedWindow(run, now));
   if (runs.length === 0) return []; // nothing was read this week, which is not "nothing failed"
   const listed = listedRedSuites(repoRoot), red = recentRedSuites(runs, testFiles, now);
   if (sameSuites(listed, red)) return [];
