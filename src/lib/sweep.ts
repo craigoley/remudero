@@ -4201,12 +4201,20 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const publicRepoName = localRepoName.slice(localRepoName.lastIndexOf("/") + 1).trim().toLowerCase();
   const planHoldsPublicRecords = (): boolean => (plan?.tasks ?? []).some((t) => typeof t.repo === "string" &&
     t.repo.slice(t.repo.lastIndexOf("/") + 1).trim().toLowerCase() === publicRepoName);
+  const isOwnPlanDestination = (target: { owner: string; repo: string }): boolean =>
+    repo !== localRepoName && target.owner === owner && target.repo === repo && planHoldsPublicRecords();
+  // W1-T18595: an instance whose own repository is the plan destination has no plan checks in its tree, so a plan round's
+  // checks take the public code root, as its landings do. Every other instance keeps the preflight's own choice.
+  const planRoundPreflight: NonNullable<PlanScopedFixRoundInput["deps"]["preflight"]> = async (tree, sha, pr) => {
+    const publicRoot = isOwnPlanDestination({ owner, repo }) && existsSync(join(taskIdAuthority.checkoutDir, ".git"));
+    return await planPrPreflightImpl(tree, sha, publicRoot ? { ...pr, codeRoot: taskIdAuthority.checkoutDir } : pr);
+  };
   const landingPreflight = withPlanPrRefusalMemo(
     async (checkout, sha, pr) => await planPrPreflightImpl(checkout, sha, pr, { log }),
     { stateDir: join(config.root, "state"), runtimeRoot: entrypointRepoRoot, log },
   );
   const taskFilesLandingOpts = (target: PlanDestinationRepository): LandTaskFilesOpts => {
-    const ownPlanDestination = repo !== localRepoName && target.owner === owner && target.repo === repo && planHoldsPublicRecords();
+    const ownPlanDestination = isOwnPlanDestination(target);
     const publicCheckout = taskIdAuthority.checkoutDir;
     const hasReservationCheckout = !ownPlanDestination || existsSync(join(publicCheckout, ".git"));
     const codeRoot = ownPlanDestination
@@ -5509,7 +5517,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           return { outcome: "refused", reason: "the filing's stale-proof failure is no longer current" };
         }
         const roundEffects: PlanScopedFixRoundInput["deps"] = {
-          preflight: planPrPreflightImpl,
+          preflight: planRoundPreflight,
           spawn: async (prompt: string) => {
             const result = await (spawnImpl ?? benchmarkNonDispatchSpawn("plan-gate"))({
               cwd: worktreePath, permissionMode: "bypassPermissions", settingsFile, model: mount.model, mountProvider: mount.provider, effort: mount.effort,
@@ -10613,6 +10621,8 @@ export interface OpenPrView {
   redRequiredChecks?: string[];
   /** W1-T10067 — the same contract's children that have not concluded ({@link pendingQualityGateNames}). */
   pendingRequiredChecks?: string[];
+  /** W1-T10818 — those names plus each gate still seen only as its skipped stub. The progress judge alone reads it. */
+  judgePendingChecks?: string[];
   /** W1-T12951 — each check's own state, for a Dependabot PR only ({@link dependabotCheckStates}). */
   checkStates?: readonly DependabotCheckState[];
   /** W1-T2340 — this head's own workflow runs, the raw input {@link stalledRunReason} reads.
@@ -10839,8 +10849,10 @@ function depReviewHoldEscalationFiled(ledgerPath: string, pr: Pick<OpenPrView, "
   }
 }
 
+const isPostedCheck = (c: RollupCheckEntry): boolean => /^(?:run:\d+:\d+:)?job:\d+$/.test(c.externalId ?? "");
+
 export function rollupProducerKey(c: RollupCheckEntry): { key: string; known: boolean } {
-  const posted = /^(?:run:\d+:\d+:)?job:\d+$/.test(c.externalId ?? "");
+  const posted = isPostedCheck(c);
   const kind = c.context !== undefined && c.name === undefined ? "status" : "check";
   const identifiedWorkflow = c.workflowId !== undefined ? `workflow:${c.workflowId}`
     : c.workflowName ? `workflow-name:${c.workflowName}` : undefined;
@@ -11220,13 +11232,19 @@ export const redQualityGateNames = (rollup: RollupCheckEntry[] | undefined, requ
 }; // W1-T2504
 
 /** W1-T10067: the required checks {@link redQualityGateNames} reads that have not concluded on this head —
- *  registered and still running, or not yet registered at all. Sorted. */
-export function pendingQualityGateNames(rollup: RollupCheckEntry[] | undefined, requiredCheckNames: Iterable<string> | undefined): string[] {
+ *  registered and still running, or not yet registered at all. Sorted.
+ *  W1-T10818: also each of `postedGates` seen only as its skipped stub, until its own result is posted. */
+export function pendingQualityGateNames(rollup: RollupCheckEntry[] | undefined, requiredCheckNames: Iterable<string> | undefined,
+  postedGates: readonly string[] = []): string[] {
   const gate = qualityGate(rollup, requiredCheckNames);
   const seen = new Set(gate.flatMap((c) => [c.name, c.context]));
   const running = gate.filter((c) => !REQUIRED_CHECK_FAIL.has(rollupState(c)) && !REQUIRED_CHECK_OK.has(rollupState(c)));
   const unregistered = [...new Set(requiredCheckNames ?? [])].filter((name) => name !== REVIEW_CONTEXT && !seen.has(name));
-  return [...new Set([...running.map((c) => c.name ?? c.context ?? "unknown"), ...unregistered])].sort();
+  const unposted = postedGates.filter((name) => {
+    const entries = gate.filter((c) => c.name === name);
+    return entries.length > 0 && entries.every((c) => rollupState(c) === "SKIPPED" && !isPostedCheck(c));
+  });
+  return [...new Set([...running.map((c) => c.name ?? c.context ?? "unknown"), ...unregistered, ...unposted])].sort();
 }
 
 /** The fresh exact-head gate must still agree with the sweep's settled snapshot. */
@@ -20150,7 +20168,7 @@ export async function adoptMovedFixHead(
     return { deferred: reason };
   }
   if (failures.length === 0) return { deferred: "failures_unreadable" };
-  const adopted: OpenPrView = { ...pr, headSha: headRef.headRefOid, checksState: "red", ciFailures: failures, pendingRequiredChecks };
+  const adopted: OpenPrView = { ...pr, headSha: headRef.headRefOid, checksState: "red", ciFailures: failures, pendingRequiredChecks, judgePendingChecks: undefined };
   adoptedMovedFixHeads.add(adopted);
   return { adopted, evidence: { ...evidence, ciFailures: failures } };
 }
@@ -24375,6 +24393,9 @@ export async function buildFixProgressInputWithHostedProofs(
     return { ...input, harnessGuidance: `hosted proof evidence unavailable: ${reason}` };
   }
 }
+
+/** W1-T10818: a view that did not read the posted gates (`rmd fix`, an adopted head) gives the judge the plain list. */
+const pendingForJudge = (pr: OpenPrView): string[] | undefined => pr.judgePendingChecks ?? pr.pendingRequiredChecks;
 
 /** W1-T10067: a `fix.progress_judged` row names the checks its input saw unreported. */
 const pendingChecksField = (input: { pendingChecks?: string[] }) => input.pendingChecks ? { pending_checks: input.pendingChecks } : {};
@@ -29483,7 +29504,7 @@ async function runSweepPinned(
       const parkedReason = pr.repeatedFixRefusal ? `refused-twice: ${pr.repeatedFixRefusal}` :
         (!isFixStrikeExhausted(pr, policy) && pr.reviewState === "failure" && fixRungRepeatsIdenticalFailure(pr)
           ? "fix strike repeated the identical unmet criteria" : undefined);
-      const input = await buildSweepProgressInput({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha,
+      const input = await buildSweepProgressInput({ redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha,
         strikesSpent: pr.priorStrikes,
         currentRed: [...redCheckNames(pr).filter(r => !r.startsWith("review:")), ...pr.unmetCriteria.map(c => `review:${c.claim}`)],
         ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
@@ -30567,7 +30588,7 @@ async function runSweepPinned(
           blocker: slo?.blocker ?? "strikes-exhausted", owner: slo?.owner ?? "strike-ladder",
           blockerAgeMs: slo?.ageMs ?? 0, deadlineMs: slo?.deadlineMs, repairAlreadySelected: true, reasonClass: "no-op-hold",
           nowMs: now, rungHistory: history, unavailable: ["refresh"],
-        }, await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
+        }, await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
           currentRed: redCheckNames(pr), ledger: strikeLadderRows, operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults),
         deps.fixProgressJudge, record, slo?.held);
         if (progress.rung === "none") return hold(progress.reason);
@@ -32682,7 +32703,7 @@ async function runSweepPinned(
                   repair.reason = parkedReason;
                   return;
                 }
-                const input = await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
+                const input = await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
                   currentRed: redCheckNames(pr), ledger: ledgerLines, formerCeiling: 2,
                   parkedReason: `${parkedReason}; ${JSON.stringify(history)}` }, deps.readHostedProofResults);
                 input.remedyHistory = history;
@@ -32816,7 +32837,7 @@ async function runSweepPinned(
         const planRepairCapable = typeof deps.dispatchPlanOnlyRepair === "function" && !bodyRepairOnly;
         const planRepairStrikes = priorPlanRepairStrikesFromLedger(pr, ledgerLines);
         const cappedInput = deps.fixProgressJudge ? await buildSweepProgressInput({
-          redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures,
+          redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures,
           reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr),
           prNumber: pr.prNumber, headSha: pr.headSha, currentRed: proofDiscrimination.proofs.map(proof => `proof:${proof.proof}`),
           ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
@@ -33324,7 +33345,7 @@ async function runSweepPinned(
         let rearmUnavailable = false;
         let rearmExhausted = disarmedByGitHub && rearmCounted && rearms >= MAX_REARMS_AFTER_DISARM_PER_HEAD;
         if (rearmExhausted && deps.fixProgressJudge && !deps.dryRun && !rearmEscalated) {
-          const input = await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
+          const input = await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
             strikesSpent: rearms, ledger: ledgerLines, currentRed: redCheckNames(pr),
             formerCeiling: MAX_REARMS_AFTER_DISARM_PER_HEAD,
             parkedReason: `re-arm: ${rearms} merge queue ejections at this head`, operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults);
@@ -34235,7 +34256,7 @@ async function runSweepPinned(
                   standDownReason = unavailable;
                   return false;
                 }
-                const facts = { redClassNames: prRedClassNames(pr), pendingChecks: pr.pendingRequiredChecks, ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber,
+                const facts = { redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber,
                   headSha: pr.headSha,
                   strikesSpent: Math.max(pr.priorStrikes, fixRoundTally(ledgerLines, fixLedgerTaskIdFor(pr), pr.headSha).strikes),
                   currentRed: [...redCheckNames(pr).filter(r => !r.startsWith("review:")),

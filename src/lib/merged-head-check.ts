@@ -15,6 +15,7 @@ import { originTipsSteps, type OriginTips } from "./merged-ratchet-verdict.js";
 import { distanceRefreshCause, onlyOwnFilesRefresh, planSafetyGitAsync, WRITE_ONLY_LEDGER_GATE_SCRIPT, type PlanSafetyGit } from "./plan-pr-merge-safety.js";
 import { proofChildEnv, proofSandboxArgv, proofSandboxStatus, type ProofSandboxStatus } from "./review.js";
 import { execFileRouted } from "./spawn-helper.js";
+import { StaticPlace } from "./test-slot.js";
 import { makeTempDir } from "./tmp.js";
 import { linkWorktreeNodeModules } from "./worker.js";
 
@@ -34,7 +35,7 @@ export interface MergedHeadJudgement {
 export interface MergedHeadTarget { prNumber: number; baseRef: string; headSha: string }
 
 /** The merged-tree type check this module uses, in the shape `mergedHeadTypechecks` (merge-probe.ts) answers. */
-export type MergedTreeTypecheck = (wt: string, ports: { mainRef: string }) => Promise<
+export type MergedTreeTypecheck = (wt: string, ports: { mainRef: string; place?: StaticPlace }) => Promise<
   { outcome: "passes" | "head_fails" } | { outcome: "merged_fails"; text: string } | { outcome: "skipped"; reason: string }>;
 
 let typecheckMergedTree: MergedTreeTypecheck | undefined;
@@ -49,6 +50,8 @@ export interface MergedHeadPorts {
   sandbox?: () => ProofSandboxStatus;
   /** W1-T18348: whether the pull request has merged or closed, read from GitHub. Asked when a check's turn comes after a wait, and before any answer but a pass. */
   pullRequestEnded?: () => Promise<boolean>;
+  /** The memory place the checks in this line share. */
+  place?: StaticPlace;
 }
 
 const REASON_CAP = 600;
@@ -172,7 +175,7 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     const linked = linkWorktreeNodeModules(clone, wt, { warn: () => {} });
     if (linked !== "linked") throw new NoAnswer(`the clone's node_modules is not this head's install: ${linked}`);
     if (typecheckMergedTree === undefined) throw new NoAnswer("no type check: none is registered in this process");
-    const types = await typecheckMergedTree(wt, { mainRef: mainSha });
+    const types = await typecheckMergedTree(wt, { mainRef: mainSha, ...(ports.place ? { place: ports.place } : {}) });
     if (types.outcome === "merged_fails") return answer("refused", { reason: `the merge with main does not type-check: ${types.text}`.slice(0, REASON_CAP) });
     if (types.outcome !== "passes") throw new NoAnswer(`no type check: ${types.outcome === "skipped" ? types.reason : types.outcome}`);
     if (!mainFiles.includes(WRITE_ONLY_LEDGER_BASELINE)) return answer("pass");
@@ -197,8 +200,9 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
 const checks = new Map<string, { done: Promise<MergedHeadJudgement>; settled?: MergedHeadJudgement }>();
 
 /** The newest check in line for each lock file. A check asked for while another runs here starts when that one ends (W1-T18362):
- *  the sweep asks for every passed pull request in one pass, and one start a pass made each wait for a pass of its own. */
-const lines = new Map<string, Promise<unknown>>();
+ *  the sweep asks for every passed pull request in one pass, and one start a pass made each wait for a pass of its own.
+ *  W1-T18591: they share one memory place, given back when the line is empty, so the line waits for memory once. */
+const lines = new Map<string, { last: Promise<unknown>; place: StaticPlace }>();
 
 function takeLock(lockPath: string, headSha: string): DrainLockHandle | MergedHeadJudgement {
   try {
@@ -235,18 +239,21 @@ export async function judgeMergedHead(clone: string, target: MergedHeadTarget, l
   const key = headKey(clone, target);
   let check = checks.get(key);
   if (check === undefined) {
-    const before = lines.get(lockPath);
+    const line = lines.get(lockPath), place = line?.place ?? new StaticPlace();
+    const inLine = { ...ports, place };
     let done: Promise<MergedHeadJudgement>;
-    if (before === undefined) {
+    if (line === undefined) {
       const lock = takeLock(lockPath, target.headSha);
       if ("verdict" in lock) return lock;
-      done = checkUnderLock(lock, clone, target, ports);
-    } else done = checkInTurn(before, clone, target, lockPath, ports);
+      done = checkUnderLock(lock, clone, target, inLine);
+    } else done = checkInTurn(line.last, clone, target, lockPath, inLine);
     const started: { done: Promise<MergedHeadJudgement>; settled?: MergedHeadJudgement } = { done };
-    lines.set(lockPath, done);
+    lines.set(lockPath, { last: done, place });
     void done.then((judgement) => {
       started.settled = judgement;
-      if (lines.get(lockPath) === done) lines.delete(lockPath);
+      if (lines.get(lockPath)?.last !== done) return;
+      lines.delete(lockPath);
+      place.release();
     });
     checks.set(key, started);
     check = started;
