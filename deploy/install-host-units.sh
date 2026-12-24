@@ -1224,8 +1224,9 @@ WATCHDOG_TICK_SNAPSHOT
 }
 
 # W1-T18350: a parked daemon has no process to check, only the pulse its supervisor writes every five minutes. While that
-# pulse is fresh, the full check runs once an hour. A missing, old or unreadable input takes the full check at once. The core
-# instance keeps every full check, because its tick also looks after serve.
+# pulse is fresh, the full check runs once an hour, also when main stands still. An old or unreadable input takes the full check
+# at once. The supervisor renews the marker each time it starts the daemon, so a pulse from before the marker is an awake
+# daemon's, and that one keeps the ordinary tick. The core instance keeps every full check: its tick also looks after serve.
 render_parked_tick() {
   case "${INSTANCE_NAME:-core}" in core) printf '%s\n' 'watchdog_parked_tick() { return 1; }' 'watchdog_note_full_check() { :; }'; return 0 ;; esac
   cat <<'PARKED_TICK'
@@ -1247,9 +1248,18 @@ watchdog_epoch_of() {
   date -u -d "$1" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%S' "${1%%.*}" +%s 2>/dev/null
 }
 watchdog_parked_tick() {
-  local now checked identity extra line ts pulse
-  # The supervisor removes the marker before it starts the daemon again.
+  local now checked identity extra line ts pulse marker started
   [ -f "$STATE_DIR/state/idle-starved.marker" ] || return 1
+  line="$(tail -c 65536 "$STATE_DIR/state/ledger.ndjson" 2>/dev/null | grep -F '"step":"daemon.idle_starved.pulse"' | tail -n 1)" || return 1
+  [ -n "$line" ] || return 1
+  ts="$(printf '%s' "$line" | sed -n 's/^.*"ts":"\([0-9T:.-]*Z\)".*$/\1/p')"
+  marker="$(cat "$STATE_DIR/state/idle-starved.marker" 2>/dev/null)" || marker=""
+  pulse="$(watchdog_epoch_of "${ts:-unreadable}")" || pulse=""
+  started="$(watchdog_epoch_of "${marker:-unreadable}")" || started=""
+  if [ -n "$pulse" ] && [ -n "$started" ] && [ "$pulse" -le "$started" ]; then return 1; fi
+  # Parked, or in doubt: from here on it is this short check or the full one, never the ordinary unchanged-main tick.
+  WATCHDOG_FULL_DUE=1
+  [ -n "$pulse" ] && [ -n "$started" ] || return 1
   [ ! -e "$STATE_DIR/state/DEPLOY_REQUESTED" ] && [ ! -e "$STATE_DIR/state/DAEMON_CRASH_LOOP" ] || return 1
   now="$(date +%s)"
   IFS='|' read -r checked identity extra 2>/dev/null < "$WATCHDOG_FULL_CHECK" || return 1
@@ -1257,9 +1267,6 @@ watchdog_parked_tick() {
   [ -z "$extra" ] && [ "$now" -ge "$checked" ] && [ $((now - checked)) -lt "$WATCHDOG_FULL_CHECK_EVERY_S" ] || return 1
   case "$identity" in *' running '*) : ;; *) return 1 ;; esac
   [ "$identity" = "$(watchdog_container_identity "$1")" ] || return 1
-  line="$(tail -c 65536 "$STATE_DIR/state/ledger.ndjson" 2>/dev/null | grep -F '"step":"daemon.idle_starved.pulse"' | tail -n 1)" || return 1
-  ts="$(printf '%s' "$line" | sed -n 's/^.*"ts":"\([0-9T:.-]*Z\)".*$/\1/p')"
-  [ -n "$ts" ] && pulse="$(watchdog_epoch_of "$ts")" || return 1
   [ "$now" -ge "$pulse" ] && [ $((now - pulse)) -le "$WATCHDOG_PULSE_FRESH_S" ] || return 1
   echo "rmd-relaunch: $1 parked, pulse $((now - pulse))s old, last full check $((now - checked))s ago -- nothing to check."
 }
@@ -1781,9 +1788,10 @@ $(render_serve_memory_tuning)
       --container '${CONTAINER_NAME}' --state-dir "\$STATE_DIR" || true
   fi
   if [ "\$BOOT" -eq 0 ] && recycle_continue_handover '${CONTAINER_NAME}'; then exit 0; fi
+  WATCHDOG_FULL_DUE=0
   if [ "\$BOOT" -eq 0 ] && watchdog_parked_tick '${CONTAINER_NAME}'; then exit 0; fi
-  if [ "\$BOOT" -eq 0 ] && watchdog_unchanged_tick '${CONTAINER_NAME}'; then exit 0; fi
-  rm -f "\$WATCHDOG_SNAPSHOT" 2>/dev/null || true
+  if [ "\$BOOT" -eq 0 ] && [ "\$WATCHDOG_FULL_DUE" -eq 0 ] && watchdog_unchanged_tick '${CONTAINER_NAME}'; then exit 0; fi
+  rm -f "\$WATCHDOG_SNAPSHOT" "\$STATE_DIR/state/watchdog-full-check" 2>/dev/null || true
   WATCHDOG_UNCHANGED_TICKS=0
   # CONVERGENCE IS LAST AND ONLY WHEN HEALTHY. A DOWN host needs reviving, not tidying, so nothing
   # here runs before the revive decision; boot is excluded because a host coming up is the worst

@@ -327,10 +327,14 @@ test("a pending image build or deploy request keeps the supervisor reachable", (
   fullTick(h.tick());
 });
 
-/** Puts the fixture's daemon in the parked state: the supervisor's marker, and its newest pulse this many seconds old. */
+/** The supervisor writes the marker each time it starts the daemon, before the daemon can decide to park. */
+function startDaemon(h: ReturnType<typeof host>, ageS = 0) {
+  writeFileSync(join(h.state, "state", "idle-starved.marker"), new Date(Date.now() - ageS * 1000).toISOString() + "\n");
+}
+/** Puts the fixture's daemon in the parked state: started two hours ago, and its newest pulse this many seconds old. */
 function park(h: ReturnType<typeof host>, pulseAgeS = 60) {
   const ts = new Date(Date.now() - pulseAgeS * 1000).toISOString();
-  writeFileSync(join(h.state, "state", "idle-starved.marker"), ts + "\n");
+  startDaemon(h, 7200);
   writeFileSync(h.ledger, JSON.stringify({ ts, run_id: "IDLE-1", task_id: "DAEMON", step: "daemon.idle_starved.pulse", lane: "daemon" }) + "\n");
 }
 const heavy = (calls: string[]) => calls.filter((line) => /^(git |rmd |units |docker top)/.test(line));
@@ -347,14 +351,26 @@ test("W1-T18350: a parked daemon with a fresh pulse costs no git and no node wor
 });
 
 test("W1-T18350: a parked daemon gets the full check once an hour", (t) => {
+  for (const mainMoves of [false, true]) {
+    const h = host(t, "site");
+    park(h);
+    fullTick(h.tick());
+    const [, identity] = readFileSync(fullCheckFile(h), "utf8").trim().split("|");
+    writeFileSync(fullCheckFile(h), `${Math.floor(Date.now() / 1000) - 3601}|${identity}\n`);
+    if (mainMoves) h.put("remote", "b".repeat(40));
+    fullTick(h.tick());
+    assert.deepEqual(heavy(h.tick()), []);
+  }
+});
+
+test("W1-T18350: a daemon that woke gets the full check at once, while its last parked pulse is still fresh", (t) => {
   const h = host(t, "site");
   park(h);
   fullTick(h.tick());
-  const [, identity] = readFileSync(fullCheckFile(h), "utf8").trim().split("|");
-  writeFileSync(fullCheckFile(h), `${Math.floor(Date.now() / 1000) - 3601}|${identity}\n`);
+  assert.deepEqual(heavy(h.tick()), []);
+  startDaemon(h);
   h.put("remote", "b".repeat(40));
   fullTick(h.tick());
-  assert.deepEqual(heavy(h.tick()), []);
 });
 
 test("W1-T18350: a pulse that is missing, old, ahead of the clock or unreadable gets the full check at once", (t) => {
@@ -364,6 +380,7 @@ test("W1-T18350: a pulse that is missing, old, ahead of the clock or unreadable 
     (h) => park(h, -120),
     (h) => writeFileSync(h.ledger, '{"ts":"soon","step":"daemon.idle_starved.pulse"}\n'),
     (h) => rmSync(join(h.state, "state", "idle-starved.marker")),
+    (h) => writeFileSync(join(h.state, "state", "idle-starved.marker"), "soon\n"),
     (h) => rmSync(fullCheckFile(h)),
     (h) => writeFileSync(fullCheckFile(h), "corrupt\n"),
     (h) => h.put("container", "container-one running 1 started-two"),
@@ -390,6 +407,15 @@ test("W1-T18350: an unhealthy full check is asked again on the next tick", (t) =
     park(h);
     fullTick(h.tick());
   }
+  // A full check that finds a problem also ends the rest that an earlier healthy one gave.
+  const h = host(t, "site");
+  park(h);
+  fullTick(h.tick());
+  park(h, 700);
+  h.put("verdict", '{"state":"STALLED","action":"capture-diagnostics"}');
+  fullTick(h.tick());
+  park(h);
+  fullTick(h.tick());
 });
 
 test("W1-T18350: the core instance keeps every full check, because its tick also looks after serve", (t) => {
