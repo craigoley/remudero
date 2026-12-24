@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
 
 import { systemClock, type Clock } from "./clock.js";
 import type { Escalation } from "./escalate.js";
 import type { TaskFileInput, TaskFilesLandingResult } from "./feedback-landing.js";
+import { writeAtomic } from "./fs-race-safe.js";
 import { heldQueuedShards, heldShardDir, heldShardPaths } from "./hold-readiness.js";
 import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
 import type { PlanDestinationRepository } from "./plan-destination.js";
@@ -140,9 +142,33 @@ export interface HoldReleasePorts extends HoldConditionSources {
   staged: () => ReadonlySet<string>;
   /** Every ready record in one call, so one pass costs at most one pull request. */
   land: (at: PlanDestinationRepository, inputs: TaskFileInput[], pin: string) => Promise<TaskFilesLandingResult>;
-  report: (escalation: Escalation) => Promise<unknown>;
+  /** `about` names the facts the question rests on: the same facts are the same question, also after a restart. */
+  report: (escalation: Escalation, about: string) => Promise<unknown>;
   log: (step: string, extra?: Record<string, unknown>) => void;
   clock?: Clock;
+}
+
+/**
+ * `ask`, but once per question over the daemon's life. `settled` is memory: without this file each restart of the daemon
+ * opened a question again that its owner had already closed. Only a question that was filed (`ask` gives its URL) is kept.
+ */
+export function askedOnce(file: string, ask: (escalation: Escalation) => Promise<string | null>): HoldReleasePorts["report"] {
+  const asked = (): string[] => {
+    if (!existsSync(file)) return [];
+    try {
+      const kept: unknown = JSON.parse(readFileSync(file, "utf8"));
+      return Array.isArray(kept) ? kept.map(String) : [];
+    } catch {
+      return []; // unreadable: asking twice is better than never asking
+    }
+  };
+  return async (escalation, about) => {
+    const question = `${escalation.taskId} ${createHash("sha256").update(about).digest("hex")}`;
+    if (asked().includes(question)) return null;
+    const url = await ask(escalation);
+    if (url) writeAtomic(file, `${JSON.stringify([...asked(), question])}\n`);
+    return url;
+  };
 }
 
 function closedPrerequisiteReport(task: string, names: readonly string[]): Escalation {
@@ -195,9 +221,12 @@ async function reportClosedBuilds(deps: HoldReleasePorts, at: PlanDestinationRep
   const open = deps.openPullRequests();
   if (open === undefined) return;
   // `git grep` exits 1 on no match, so the id line, which every catalog holds, is asked for too.
-  const listing = await git(at.checkoutDir, ["grep", "-n", "-E", "-e", "^  hold_released: .*open:run-", "-e", "^- id:", "origin/main", "--", heldShardDir(at.checkoutDir)],
+  const listing = await git(at.checkoutDir, ["grep", "-n", "-E", "-e", "^  hold_released: .*open:run-", "-e", "^  retirement: ", "-e", "^- id:", "origin/main", "--", heldShardDir(at.checkoutDir)],
     { maxBuffer: 64 * 1024 * 1024 });
-  for (const [, task, pull] of listing.matchAll(/:  hold_released: .*?open:run-([A-Z][A-Z0-9]*-T\d+)-\d+ as remudero#(\d+)/g)) {
+  // The fleet never builds a retired task again, so its closed pull request leaves nothing to decide.
+  const retired = new Set([...listing.matchAll(/^(.+?):\d+:  retirement: /gm)].map(([, path]) => path));
+  for (const [, path, task, pull] of listing.matchAll(/^(.+?):\d+:  hold_released: .*?open:run-([A-Z][A-Z0-9]*-T\d+)-\d+ as remudero#(\d+)/gm)) {
+    if (retired.has(path)) continue;
     const number = Number(pull), key = `${task}#${number}`;
     if (settled.has(key) || open.some((row) => row.number === number)) continue;
     const state = (await deps.pullRequest(number))?.state;
@@ -205,7 +234,7 @@ async function reportClosedBuilds(deps: HoldReleasePorts, at: PlanDestinationRep
     settled.set(key, state);
     if (state === "MERGED") continue;
     deps.log(HOLD_RELEASE_STEP, { hold_task: task, outcome: "build_closed", buildable: true, pr_number: number });
-    await deps.report(closedBuildReport(task!, number));
+    await deps.report(closedBuildReport(task!, number), key);
   }
 }
 
@@ -225,7 +254,7 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
   if (paths.length === 0) return pass;
   const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths }, (args) => git(at.checkoutDir, args, { maxBuffer: 1 << 26 }));
   const staged = deps.staged();
-  const refusals: Escalation[] = [];
+  const refusals: Array<{ escalation: Escalation; text: string }> = [];
   const ready: Array<{ input: TaskFileInput; settle: (landed: TaskFilesLandingResult) => void }> = [];
   let from: HoldConditionSources = deps;
   for (const { path, shard } of heldQueuedShards([...files].map(([path, file]) => ({ path, text: file.text })))) {
@@ -260,7 +289,7 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
     if (closed.length > 0) {
       const known = settled.get(task);
       answer("prerequisite_closed", { conditions: read });
-      if (settled.get(task) !== known) await deps.report(closedPrerequisiteReport(task, closed));
+      if (settled.get(task) !== known) await deps.report(closedPrerequisiteReport(task, closed), text);
       continue;
     }
     if ([...readings.values()].some((reading) => reading !== "met")) { answer("waiting", { conditions: read }); continue; }
@@ -271,7 +300,7 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
       const key = `${task}:refused`;
       if (settled.get(key) === text) return;
       settled.set(key, text);
-      refusals.push(refusedReleaseReport(task, path, why));
+      refusals.push({ escalation: refusedReleaseReport(task, path, why), text });
     };
     const edited = releasedRecordText(text, reason);
     if ("refused" in edited) { answer("refused", { reason: edited.refused, conditions: read }); reportRefusal(edited.refused); continue; }
@@ -293,7 +322,7 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
     const landed = await deps.land(at, ready.map(({ input }) => input), sha);
     for (const { settle } of ready) settle(landed);
   }
-  for (const refusal of refusals) await deps.report(refusal);
+  for (const { escalation, text } of refusals) await deps.report(escalation, text);
   return pass;
 }
 
