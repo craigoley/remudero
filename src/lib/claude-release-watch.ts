@@ -11,7 +11,8 @@
  * It also names every routed candidate the vendor has retired, so the table can be pruned.
  *
  * A page whose shape moved must never read as "nothing new". Each read first finds the lead of every routed family in
- * BOTH tables (the positive control) and refuses the whole reading when one is absent.
+ * BOTH tables (the positive control) and refuses the whole reading when one is absent. One row with a state word this
+ * module does not know is recorded and starts nothing; a page where no row has a known word is refused.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -37,10 +38,14 @@ export interface ClaudePriceTier {
   outputUsdPerMillion: number;
 }
 
-export type ClaudeLifecycleState = "active" | "deprecated" | "retired";
+const CLAUDE_LIFECYCLE_STATES = ["active", "legacy", "deprecated", "retired"] as const;
+/** The page's own four words; `unknown` is any other, which never makes a model a release or a retired one by itself. */
+export type ClaudeLifecycleState = (typeof CLAUDE_LIFECYCLE_STATES)[number] | "unknown";
 export interface ClaudeLifecycleRow {
   model: string;
   state: ClaudeLifecycleState;
+  /** The page's word, kept only for an `unknown` state. */
+  stateText?: string;
   /** The announced retirement day, `YYYY-MM-DD`; absent for "Not sooner than" and "To be announced". */
   retiresOn?: string;
 }
@@ -68,6 +73,8 @@ export interface ClaudeReleaseReading {
   readAt: string;
   releases: ClaudeRelease[];
   retired: RetiredClaudeCandidate[];
+  /** The models whose state word is new to this module, each with that word. */
+  unknownStates?: { model: string; stateText: string }[];
   refusedReason?: string;
 }
 
@@ -125,14 +132,15 @@ function announcedDay(cell: string): string | undefined {
   return month < 0 ? undefined : `${match![3]}-${String(month + 1).padStart(2, "0")}-${match![2]!.padStart(2, "0")}`;
 }
 
-/** The model status table: exact API ids with their state. An unknown state word is skipped, never guessed. */
+/** The model status table: exact API ids with their state. An unknown state word is kept as unknown, never guessed. */
 export function parseClaudeLifecycle(markdown: string): ClaudeLifecycleRow[] {
   return tableRows(markdown, "## Model status").flatMap((row): ClaudeLifecycleRow[] => {
     const model = (row[0] ?? "").replace(/`/g, "");
-    const state = (row[1] ?? "").toLowerCase();
-    if (!/^claude-[a-z0-9-]+$/.test(model) || (state !== "active" && state !== "deprecated" && state !== "retired")) return [];
+    if (!/^claude-[a-z0-9-]+$/.test(model)) return [];
+    const stateText = (row[1] ?? "").slice(0, 40);
+    const state = CLAUDE_LIFECYCLE_STATES.find((known) => known === stateText.toLowerCase());
     const retiresOn = announcedDay(row[3] ?? "");
-    return [{ model, state, ...(retiresOn ? { retiresOn } : {}) }];
+    return [{ model, ...(state === undefined ? { state: "unknown" as const, stateText } : { state }), ...(retiresOn ? { retiresOn } : {}) }];
   });
 }
 
@@ -157,9 +165,10 @@ export function classifyClaudeReleases(
   capabilities: Pick<CapabilityLadder, "claudeCandidates" | "claudeAliasLead">,
   pages: { pricing: string; lifecycle: string },
   today: string,
-): Pick<ClaudeReleaseReading, "releases" | "retired"> {
+): Pick<ClaudeReleaseReading, "releases" | "retired" | "unknownStates"> {
   const prices = parseClaudePricing(pages.pricing);
   const lifecycle = parseClaudeLifecycle(pages.lifecycle);
+  if (lifecycle.length > 0 && lifecycle.every((row) => row.state === "unknown")) throw new Error("the lifecycle page has no row with a state this watch knows");
   const releases: ClaudeRelease[] = [];
   const retired: RetiredClaudeCandidate[] = [];
   for (const [capability, candidates] of Object.entries(capabilities.claudeCandidates ?? {})) {
@@ -189,7 +198,8 @@ export function classifyClaudeReleases(
       retired.push({ model, capability, retiredOn: row.retiresOn ?? null });
     }
   }
-  return { releases, retired };
+  const unknownStates = lifecycle.flatMap(({ model, stateText }) => (stateText === undefined ? [] : [{ model, stateText }]));
+  return { releases, retired, ...(unknownStates.length > 0 ? { unknownStates } : {}) };
 }
 
 /** Read one public docs page: bounded in time and size, and refused unless it is markdown. */
@@ -244,7 +254,7 @@ const nextStepFor = (release: ClaudeRelease): string =>
 export async function watchClaudeReleases(opts: ClaudeReleaseWatchOptions): Promise<ClaudeReleaseReading> {
   const readAt = (opts.clock ?? systemClock).iso();
   const readDoc = opts.readDoc ?? ((url: string) => readClaudeDoc(url));
-  let found: Pick<ClaudeReleaseReading, "releases" | "retired">;
+  let found: ReturnType<typeof classifyClaudeReleases>;
   try {
     const capabilities = loadMounts(mountsPath(opts.checkoutRoot)).capabilities;
     if (capabilities === undefined) throw new Error("the mounts table declares no capabilities");
@@ -271,6 +281,10 @@ export async function watchClaudeReleases(opts: ClaudeReleaseWatchOptions): Prom
   for (const gone of found.retired) {
     opts.ledger({ step: "model.successor.read", sources: [CLAUDE_DOCS_SOURCE], model: gone.model, capability: gone.capability,
       state: "retired", retired_on: gone.retiredOn, next_step: "remove it from the routed candidates" });
+  }
+  for (const { model, stateText } of found.unknownStates ?? []) {
+    opts.ledger({ step: "model.successor.read", sources: [CLAUDE_DOCS_SOURCE], model, state: "unknown", state_text: stateText,
+      next_step: "teach the release watch this state word" });
   }
   if (found.releases.length === 0 && found.retired.length === 0) {
     opts.ledger({ step: "model.successor.read", sources: [CLAUDE_DOCS_SOURCE], successor_count: 0 });

@@ -81,7 +81,7 @@ import { commitDailyProgressPublication, type DailyProgressPublication } from ".
 import { createDailyProgressView, DAILY_PROGRESS_VIEW_NAME } from "./daily-progress-view.js";
 import { readModelCommand } from "./read-model-cli.js";
 import { createRepositoriesReadModelView } from "./repositories-view.js";
-import { answerThreadHeaps, askNestedThreadHeaps, workerThreads, type ThreadHeapsAnswer, type ThreadHolds, type ThreadHoldsSnapshot } from "./worker-heaps.js";
+import { answerThreadHeaps, askNestedThreadHeaps, ownHeapReading, readChildProcessMemory, threadHeapsAsker, workerThreads, type ChildProcessMemory, type ThreadHeapsAnswer, type ThreadHolds, type ThreadHoldsSnapshot } from "./worker-heaps.js";
 import { createViewShadow, fileShadowStore, readShadowEvidence, storedShadowReadinessReader, unreadySources, viewShadowPath, type ShadowLegacy, type ShadowPopulation, type ShadowReadiness, type ShadowRequest, type ShadowSample, type ShadowSampleIdentity, type ViewShadow } from "./view-shadow.js";
 import { INBOX_VIEW_NAME, INBOX_QUALIFICATION_ERROR_META, INBOX_QUALIFICATION_PENDING, INBOX_QUALIFICATION_POPULATION_META, inboxQualificationPolicy, inboxShadowPopulation, inboxShadowSampleKey, parseInboxShadowPopulation, restoreInboxShadowPopulation, type InboxQualificationScope } from "./inbox-view.js";
 import { effectiveViewMode, oldestAsOf, READ_MODEL_STATUS_VIEW, shadowSampled, shownReadiness, viewEtag, viewKey, type EffectiveViewMode, type ViewBody, type ViewBodyEntry, type ViewSource, type ViewSwitchMode } from "./views.js";
@@ -3281,7 +3281,7 @@ export function runReadModelWorker(
       slowLane?.catalog(msg);
       return void views.catalog(msg);
     }
-    if (answerThreadHeaps(port, msg, threads, views.holdsOf)) return;
+    if (answerThreadHeaps(port, msg, threads, views.holdsOf, systemClock, isMainThread ? ownHeapReading : undefined)) return;
     if (msg.type === "shadow") return void views.shadow(msg as unknown as ShadowRequest);
     if (msg.type === "want") return void views.want((msg as unknown as { view: string }).view, (msg as unknown as { key: string }).key);
     if (msg.type === "read") {
@@ -3433,6 +3433,8 @@ export interface ReadModelWorkerHandle {
   shadow(request: ShadowRequest): void;
   /** W1-T17589: asks the read-model child process to profile its threads and log one serve.thread_profile row. */
   threadProfile?(reason: string): void;
+  /** W1-T18664: the read-model child process's memory; undefined while the worker is a thread, whose heaps serve reads as its own. */
+  processMemory?(): Promise<ChildProcessMemory | undefined>;
   /** Asks the worker to materialize a key of an on-demand view (view-demand.ts); false when no worker is running to ask. */
   want?(view: string, key: string): boolean;
   /** While started, offers `sample` every key of each view switched `shadow` or `auto` on each switch recheck; its throttle keeps one per sample period. */
@@ -3602,6 +3604,8 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
   // last handed to it.
   let stopReceipt: string | undefined;
   let sentToken: string | undefined;
+  /** W1-T18664: how the running child is asked for its memory. */
+  let readProcessMemory: (() => Promise<ChildProcessMemory>) | undefined;
   // W1-T13683: the environment switch, or else switches.json's `process`; one row names which.
   const processMode = readModelProcessMode(process.env, readModelSwitchesPath(opts.stateDir));
   opts.log?.(READ_MODEL_PROCESS_MODE_STEP, processMode);
@@ -3793,7 +3797,12 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       const { signal: _signal, ...plain } = data;
       const launched = (opts.fork ?? forkWorkerEntry)(import.meta.url, [READ_MODEL_PROCESS_CHILD_ARG],
         { execArgv: [...process.execArgv], serialization: "advanced", stdio: ["ignore", "inherit", "inherit", "ipc"] }, { override: opts.workerUrl });
-      spawned = childPort(launched.child);
+      const port = childPort(launched.child);
+      spawned = port;
+      const asker = threadHeapsAsker((request) => port.postMessage(request));
+      heapAnswer = asker.settle;
+      const pid = launched.child.pid;
+      readProcessMemory = pid === undefined ? undefined : () => readChildProcessMemory({ name: "read-model", pid, ask: asker.ask });
       sentToken = undefined;
       launched.child.send({ type: "init", data: plain, stopReceipt } as never);
       signal = undefined;
@@ -3834,6 +3843,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       if (worker === spawned) stopPlanForward();
       if (worker !== spawned || stopping) return;
       worker = undefined;
+      readProcessMemory = undefined;
       deaths++;
       const delayMs = Math.min((opts.tickMs ?? READ_MODEL_TICK_MS) * 2 ** deaths, READ_MODEL_MAX_BACKOFF_MS);
       opts.log?.("read_model.worker_exited", { code, deaths, respawnInMs: delayMs });
@@ -3934,6 +3944,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
     },
     shadow: (request) => worker?.postMessage({ type: "shadow", ...request }),
     // W1-T17589: only the child process answers; a worker thread is profiled with the generation that holds it.
+    processMemory: async () => worker ? readProcessMemory?.() : undefined,
     threadProfile: (reason) => worker?.postMessage({ type: READ_MODEL_THREAD_PROFILE_MESSAGE, reason }),
     want: (view, key) => {
       if (!worker) return false;

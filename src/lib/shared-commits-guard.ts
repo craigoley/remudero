@@ -10,6 +10,10 @@
  * `remudero-review` at its head, the arm is refused, one ledger row names both PRs and the shared commits, and the
  * refusal's detail names the parent so the sweep's disposed row carries it as the blocker's cause.
  *
+ * W1-T18706 — THE BASE OF A STACK IS NOT REFUSED FOR ITS OWN CHILD. Shared commits say nothing about whose they are:
+ * a base PR that passed its review waited for the PR stacked on it, because that one also holds the base's commits.
+ * {@link stackedOnThisHeadSteps} reads the owner from git; whatever git leaves open is still refused.
+ *
  * COST. No GitHub read is added when the caller already holds the open-PR list (the sweep's own list carries each
  * head and its review state); an open PR whose review passed at its head is never compared at all. The comparison is
  * one `git rev-list <head> --not <main>` for the PR and one for each remaining open head, after one fetch.
@@ -69,6 +73,39 @@ export function sharedCommitsDetail(parents: readonly SharedCommitsParent[]): st
     "at its head — merging this one would ship them unreviewed; it arms once they merge or their commits are on main";
 }
 
+/** `stacked`: git proves the other PR was built on this one. `unproven`: it does not, so the other may be the parent. */
+type Stacking = { state: "stacked" | "unproven" } | { state: "unreadable"; detail: string };
+
+/**
+ * Whether open PR `other` is stacked on this one, so that the shared commits are this PR's own and its own review
+ * judged them. Asked only for an `other` opened after this PR, and proven in one of two ways:
+ *  - every commit of this head that is off main is on the other head too, and the heads differ: this PR carries
+ *    nothing that the other adds;
+ *  - the other merged this branch in: each shared commit is on this head's first-parent line, and none is on the other's.
+ */
+function* stackedOnThisHeadSteps(
+  child: { prNumber: number; headSha: string },
+  other: OpenHead,
+  ownCommits: readonly string[],
+  shared: readonly string[],
+  git: PlanSafetyGit,
+  mainRef: string,
+): Steps<Stacking> {
+  if (other.prNumber < child.prNumber || other.headSha === child.headSha) return { state: "unproven" };
+  if (shared.length === ownCommits.length) return { state: "stacked" };
+  const lines: Set<string>[] = [];
+  for (const head of [child, other]) {
+    const res = yield* step(() => git(["rev-list", "--first-parent", head.headSha, "--not", mainRef]));
+    if (res.status !== 0) {
+      return { state: "unreadable",
+        detail: `could not list the first-parent commits of #${head.prNumber} (head ${short(head.headSha)}) not on main (${failure(res)})` };
+    }
+    lines.push(new Set(revList(res.stdout)));
+  }
+  const [ownLine, otherLine] = lines as [Set<string>, Set<string>];
+  return { state: shared.every((sha) => ownLine.has(sha) && !otherLine.has(sha)) ? "stacked" : "unproven" };
+}
+
 /**
  * The pure comparison. `heads` are the other open PRs (the child's own row is skipped). Each head is compared in git
  * only while its review is not known to have passed; `reviewPassed` is asked only for a head that shares commits.
@@ -103,6 +140,12 @@ export function* sharedUnpassedCommitsSteps(
     }
     const shared = ownCommits.filter((sha) => theirs.has(sha));
     if (shared.length === 0) continue;
+    const stacking = yield* stackedOnThisHeadSteps(child, other, ownCommits, shared, git, mainRef);
+    if (stacking.state === "stacked") continue;
+    if (stacking.state === "unreadable") {
+      return { state: "unreadable", parents: [...parents, { prNumber: other.prNumber, headSha: other.headSha, sharedCommits: shared }],
+        detail: `${SHARED_COMMITS_DETAIL_PREFIX} ${stacking.detail}` };
+    }
     let passed: boolean;
     try {
       passed = (yield* step(() => reviewPassed(other))) === true;

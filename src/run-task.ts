@@ -585,7 +585,7 @@ import { prePushGateRefusal } from "./lib/pre-push-refusal.js";
 export type { RunResult };
 import { InitError, readClaudeJsonKeys, runInit } from "./lib/init.js";
 import type { Tier, TierDetection } from "./lib/tier.js";
-import { buildProjectInit, parseProjectInitArgs, ProjectInitError } from "./lib/project-init.js";
+import { buildProjectInit, parseProjectInitArgs, ProjectInitError, projectInitSteps } from "./lib/project-init.js";
 import { writeProjectInit } from "./lib/project-init-write.js";
 import {
   OnboardError,
@@ -10623,7 +10623,9 @@ function* fixCensusSnapshotSteps(
     log("fix.census_check", { outcome: "refused", refusal: refusal.text, reason });
     return { refusal, unmeasured: reason };
   }
-  const precheck = yield* step(() => run(process.execPath, [join(scriptsRoot, "scripts/census-precheck.mjs"), "--root", root],
+  // W1-T18415: the counts alone. The census suites after them took a round a median 18 minutes and most often timed out
+  // (MEASURED 2026-12-15..22, 298 checks); CI runs every suite before the merge.
+  const precheck = yield* step(() => run(process.execPath, [join(scriptsRoot, "scripts/census-precheck.mjs"), "--counts-only", "--root", root],
     { cwd: scriptsRoot, env, encoding: "utf8", timeout: controllerTimeBoundMs, maxBuffer: 64 * 1024 * 1024 }));
   const output = `${precheck.stdout ?? ""}${precheck.stderr ?? ""}`;
   // W1-T17263: the parts the precheck started, in order; one it was stopped in is the last.
@@ -28584,6 +28586,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           openIncidentOrigins: () => openIncidentFeedbackOrigins(repoRoot, config.root),
           escalate: raiseDuplicate,
           closeIssue: buildEscalationCloserAsync(owner, repo),
+        }, standard: {
+          registryText: () => readFileIfExists(join(repoRoot, ".remudero", "daemon-instances.yaml")),
+          escalate: raiseDuplicate,
+          closeIssue: buildEscalationCloserAsync(owner, repo),
         } });
     // W1-T8864: every open issue re-checked against current evidence. Shadow until the operator flips
     // `issueRevalidation.mode` to act; the plan and the judge's mount load on the first pass, not here.
@@ -41966,6 +41972,8 @@ async function projectCommand(rest: string[]): Promise<number> {
     repo: parsed.args.repo,
     profile: parsed.args.profile,
     baselines: parsed.args.baselines,
+    isPrivate: parsed.args.isPrivate,
+    liveUrl: parsed.args.liveUrl,
   });
 
   console.log(`### rmd project init — generated gate stack for ${owner}/${parsed.args.repo} (profile: ${parsed.args.profile})`);
@@ -41986,19 +41994,7 @@ async function projectCommand(rest: string[]): Promise<number> {
     return 2;
   }
   if (written) console.log(`wrote ${written.length} file(s) under ${parsed.args.writeDir}: ${written.join(", ")}`);
-  console.log(
-    "\nThis command GENERATES the stack; it does not push/open a PR or arm branch protection " +
-      "itself (manual next steps):",
-  );
-  console.log(
-    `  1. ${written ? "Commit the written files to" : "Write the files listed above into"} a branch of ${owner}/${parsed.args.repo} and open a PR gated by ci-gate + remudero-review.`,
-  );
-  console.log(`  2. Once that PR is merged, arm branch protection:`);
-  console.log(
-    `     gh api -X PUT repos/${owner}/${parsed.args.repo}/branches/main/protection --input - <<'JSON'\n` +
-      JSON.stringify(payload.branchProtection, null, 2) +
-      `\nJSON`,
-  );
+  console.log(projectInitSteps(`${owner}/${parsed.args.repo}`, payload, written !== undefined));
   return 0;
 }
 
@@ -44068,9 +44064,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "project",
-    syntax: "rmd project init <repo> [--profile ts-node|ts-web|python|dotnet] --coverage-pct <n> --branches-pct <n> --mutation-pct <n> --dup-pct <n> [--write <abs-dir>]",
+    syntax: "rmd project init <repo> [--profile ts-node|ts-web|python|dotnet] --coverage-pct <n> --branches-pct <n> --mutation-pct <n> --dup-pct <n> [--private] [--live-url <https-origin>] [--write <abs-dir>]",
     summary: "Fleet-inheritance onboarding: generate the whole gate stack for a target repo.",
-    detail: "fleet-inheritance onboarding primitive (W1-T27): generates the whole gate stack (workflows/configs/SECURITY.md/.remudero/principles.yaml) plus the branch-protection payload for a target repo; prints the file list + manual next steps; --write <abs-dir> also writes every file (and .remudero/branch-protection.json) into that checkout, refusing before any write if one already exists; does not push/PR/arm protection itself",
+    detail: "fleet-inheritance onboarding primitive (W1-T27): generates the whole gate stack (workflows/configs/SECURITY.md/.remudero/principles.yaml) plus the branch-protection and repository-settings payloads for a target repo, all to the fleet standard (docs/fleet-standard.md); prints the file list, the manual next steps and the points of the standard still open; --live-url adds an hourly live check of the deployed site; --private runs the scans and the live check less often, because a private repository pays for its Actions minutes; --write <abs-dir> also writes every file (and .remudero/branch-protection.json) into that checkout, refusing before any write if one already exists; does not push/PR/arm protection itself",
   },
   {
     name: "onboard",

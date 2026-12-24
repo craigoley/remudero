@@ -278,12 +278,13 @@ test("W1-T10279: pacing follows retry-after, x-ratelimit and secondary-limit ref
   assert.equal(status.limiters.core.gap_ms, 1_500, "doubled on the refusal, halved back to the starting guess after the success (W1-T15742)");
 });
 
-/** Fire one PreToolUse call at the real hook with an isolated cache root. */
+/** Fire one PreToolUse call at the real hook with an isolated cache root. The hook compares `date` with a file's `stat` time, and
+ *  only `date` follows a shifted test clock (W1-T17723), so the hook runs on the host clock, which wrote both files' times. */
 function fireHook(command: string, cacheHome: string, extra: Record<string, unknown> = {}): { status: number | null; stderr: string } {
   const r = spawnSync("bash", [HOOK], {
     input: JSON.stringify({ tool_input: { command }, ...extra }),
     encoding: "utf8",
-    env: { ...process.env, RMD_GH_CACHE_HOME: cacheHome, XDG_CACHE_HOME: cacheHome, RMD_GH_COOLDOWN_S: "" },
+    env: { ...process.env, RMD_GH_CACHE_HOME: cacheHome, XDG_CACHE_HOME: cacheHome, RMD_GH_COOLDOWN_S: "", FK_SHIFT_DAYS: undefined },
   });
   return { status: r.status, stderr: r.stderr };
 }

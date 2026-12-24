@@ -18,6 +18,7 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { gitRepo, GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { removeGithubReadGap } from "#test/helpers/no-github-read-gap.js";
 import { daemonCommand } from "#test/helpers/run-task-daemon.js";
 import { runTask } from "#test/helpers/run-task-test.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
@@ -121,6 +122,7 @@ async function selectedRun(enabled: unknown, scenario: Scenario = {}): Promise<{
   const priorHome = process.env.HOME, priorPath = process.env.PATH;
   process.env.HOME = home;
   process.env.PATH = `${shim.dir}:${priorPath ?? ""}`;
+  const restoreReadGap = removeGithubReadGap();
   let entered = false;
   const deps: CommandDeps = {
     config: { root, claudeBin: "/bin/false" }, repoRoot: primary.dir, opsCatalogApi: api, now: () => opsNow,
@@ -332,6 +334,7 @@ async function selectedRun(enabled: unknown, scenario: Scenario = {}): Promise<{
     releasePublic.resolve();
     publicStartedResolve();
     scenario.signal?.removeEventListener("abort", onAbort);
+    restoreReadGap();
     if (priorHome === undefined) delete process.env.HOME; else process.env.HOME = priorHome;
     if (priorPath === undefined) delete process.env.PATH; else process.env.PATH = priorPath;
     rmSync(shim.dir, { recursive: true, force: true });
