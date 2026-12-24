@@ -507,6 +507,7 @@ async function productionCensusCaller(t: TestContext, competingOwner: boolean | 
   writeFileSync(join(repo.dir, "plan/tasks.yaml"), planText);
   // The real proof sandbox sees only its checkout and dependencies. Carry the unchanged suite
   // and its local import closure into the fixture, rather than reaching outside that sandbox.
+  // @census-closure: none — the copy follows every import as it is, so a changed import cannot change the answer.
   const copied = new Set<string>(["src/run-task.ts"]);
   const copyTrusted = (path: string) => {
     if (copied.has(path)) return;

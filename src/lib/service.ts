@@ -80,6 +80,8 @@ export interface Route {
   handler: RouteHandler;
   /** Qualifies a cached read before any buffer/304 answers. No compute. */
   cacheQualification?: (req: IncomingMessage) => { key: string } | { status: number; body: unknown } | undefined;
+  /** Awaited before `cacheQualification`, when a held source is too old to answer and its renewal is already running. */
+  settle?: () => Promise<void> | undefined;
   /** Also accepts the bearer via `?token=`. ONLY on the HTML shell (`GET /`): a browser navigation
    *  can't send `Authorization` (W1-T139). NEVER on an API route — a URL token leaks via `Referer`/logs. */
   allowQueryToken?: boolean;

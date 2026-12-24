@@ -445,7 +445,7 @@ const scoutWrote = (r: Record<string, unknown>): boolean => (r.gardener_origin a
 
 /** The reasons a refused merge gives for waiting its turn. "Retry later" alone is no wait: a failed read
  *  (`plan_merge_unread`, `fleet_ledger_missing`) and a bound left to a person say it too, often without an error. */
-const SCOUT_WAIT_REASONS: ReadonlySet<unknown> = new Set(["own_files_held", "merged_head_check_running", "freshness_latch", "direct_merge_in_flight"]);
+const SCOUT_WAIT_REASONS: ReadonlySet<unknown> = new Set(["own_files_held", "own_checks_not_green", "merged_head_check_running", "freshness_latch", "direct_merge_in_flight"]);
 
 /** A wait row says at which head it waits and why. Undefined: the row is no wait. */
 function waitOf(r: Record<string, unknown>): string | undefined {

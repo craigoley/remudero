@@ -3248,6 +3248,13 @@ export function reviewProofWaits(): ReviewProofWaits | undefined {
   return proofWaits.getStore();
 }
 
+/** W1-T18587: the dialect's own grep over one regular file. It costs a fraction of a second, so it takes no CPU place:
+ *  one waited 27 minutes behind long test runs. A folder search or an argv its author chose can cost more, and waits. */
+function searchesOneFile(command: string, args: readonly string[], cwd: string): boolean {
+  return command === "grep" && args.length === 4 && args[0] === "-arn" && args[1] === "--" &&
+    statSync(join(cwd, args[3]!), { throwIfNoEntry: false })?.isFile() === true;
+}
+
 /** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). A proof that needs
  *  a test slot too takes both at once through `cpuLine` (W1-T18129), so it holds neither while it waits for the other. */
 export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<ProofCpuAdmission>, cpuLine?: () => ProofCpuLine): AsyncProofSpawner {
@@ -3266,7 +3273,7 @@ export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<P
       admission = slot?.proofCpu;
       signal?.throwIfAborted();
       if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
-      admission ??= await admit(signal);
+      if (!searchesOneFile(command, args, cwd)) admission ??= await admit(signal);
       waits?.count("running", 1);
       waits?.count("waiting", -1);
       state = "running";

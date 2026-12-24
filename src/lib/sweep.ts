@@ -340,7 +340,7 @@ import {
 import {
   buildHeldForHostMemorySince, flushLateSharedHostMemoryPass, flushSharedHostMemoryPass, openSharedHostMemoryPass, type SharedHostMemoryPass,
 } from "./lane-governor.js";
-import { fixChildPrecedenceHold, recordChildAdmissionReading, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
+import { BUILD_HOLD_MAX_READING_AGE_MS, fixChildPrecedenceHold, recordChildAdmissionReading, recordReviewStarted, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
 import {
   capacityDecisionText,
   publishReviewDemand,
@@ -13377,6 +13377,27 @@ export function lastKnownMergeStateFromLedger(
   return out;
 }
 
+/**
+ * W1-T13953: GitHub refused, as a conflict, to take main into this exact head for an amended design handoff. The head reads
+ * dirty until a later answer or a clean test merge at the same head says otherwise; a new head has no such row.
+ */
+function conflictedDesignRefresh(lines: ReadonlyArray<Record<string, unknown>>, prNumber: number, headSha: string): KnownMergeState | undefined {
+  let out: KnownMergeState | undefined;
+  let conflictFiles: ConflictFileDiff[] | undefined;
+  for (const line of lines) {
+    if (line.pr_number !== prNumber || line.head_sha !== headSha) continue;
+    if (line.step === CONTRACT_AMENDED_REFRESH_STEP) {
+      if (refusedDesignRefresh(line)) out = { state: "dirty", ...(typeof line.ts === "string" ? { observedAt: line.ts } : {}) };
+      else if (["updated", "head-moved", "up-to-date"].includes(String(line.outcome))) out = undefined;
+    } else if (line.step === "sweep.merge_probe") {
+      if (line.verdict === "clean") out = undefined;
+      const evidence = line.conflict_evidence as MergeConflictEvidence | undefined;
+      if (line.verdict === "conflict" && Array.isArray(evidence?.files) && hasCapturedMergeConflictEvidence(evidence)) conflictFiles = evidence!.files;
+    } else if (line.step === "sweep.disposed") conflictFiles = conflictFilesFromRow(line.conflict_files) ?? conflictFiles;
+  }
+  return out && { ...out, ...(conflictFiles ? { conflictFiles } : {}) };
+}
+
 export function mergeInheritanceRefused(known: KnownMergeState | undefined, mainTipSha: string | undefined): boolean {
   return known !== undefined && known.state !== "dirty" && mainTipSha !== undefined && known.mainSha !== mainTipSha;
 }
@@ -13410,15 +13431,25 @@ function disposedMergeFacts(
  * `pr` is used for EVERYTHING the rest of this PR's reconciliation reads — disposition, the
  * zero-check-run remedies, and the ledgered `sweep.disposed` row itself — so the inheritance is not
  * a second opinion, it IS this pass's fact. W1-T9723: a dirty head also takes its last recorded conflict_files.
+ * W1-T13953: one observed read does yield, to GitHub's own later refusal to merge main into this head. With no conflict
+ * files recorded, the two answers disagree, so mergeability is unknown and that rule's bounded wait applies.
  */
 export function withInheritedMergeState(
   pr: OpenPrView,
   ledgerLines: ReadonlyArray<Record<string, unknown>>,
   mainTipSha?: string,
-): { pr: OpenPrView; inherited?: KnownMergeState; refused?: KnownMergeState } {
+): { pr: OpenPrView; inherited?: KnownMergeState; refused?: KnownMergeState; refusedUpdate?: KnownMergeState } {
   const captured = hasCapturedMergeConflictEvidence(pr.mergeConflict);
-  if (pr.mergeState !== undefined && (pr.mergeState !== "dirty" || captured)) return { pr };
-  const known = lastKnownMergeStateFromLedger(ledgerLines, pr.prNumber, pr.headSha);
+  if (pr.mergeState === "dirty" && captured) return { pr };
+  const conflicted = conflictedDesignRefresh(ledgerLines, pr.prNumber, pr.headSha);
+  if (conflicted !== undefined && pr.mergeState !== "dirty") {
+    const files = conflicted.conflictFiles;
+    return { refusedUpdate: conflicted, pr: { ...pr, mergeState: "dirty", ...(captured ? {} : files
+      ? { mergeConflict: { files, oursLog: "", theirsLog: "" }, mergeConflictSource: "inherited" as const }
+      : { mergeableState: "unknown", mergeConflictGap: `update-branch refused head ${pr.headSha.slice(0, 7)} as conflicted, and no pass recorded its conflict files` }) } };
+  }
+  if (pr.mergeState !== undefined && pr.mergeState !== "dirty") return { pr };
+  const known = conflicted ?? lastKnownMergeStateFromLedger(ledgerLines, pr.prNumber, pr.headSha);
   const refused = pr.mergeState === undefined && mergeInheritanceRefused(known, mainTipSha) ? known : undefined;
   const inherited = pr.mergeState === undefined && !refused ? known : undefined;
   let next = inherited ? { ...pr, mergeState: inherited.state } : pr;
@@ -13537,6 +13568,9 @@ export const BASE_FIXED_INHERITED_STEP = "sweep.base_fixed.inherited";
 /** remudero-console #2035 — an escalated head whose task contract was amended on main took main once. */
 export const CONTRACT_AMENDED_REFRESH_STEP = "sweep.contract_amended.refresh";
 const HEAD_CONTRACT_REFRESH_ATTEMPT_STEP = "sweep.head_contract_refresh.attempted";
+/** W1-T13953: a refresh for an amended design handoff names its round. Only its conflict marks the head conflicted. */
+const refusedDesignRefresh = (row: Readonly<Record<string, unknown>>): boolean =>
+  typeof row.needs_design_round_id === "string" && row.outcome === "conflict";
 let headContractRefreshInFlight = false;
 let headContractHistoryReader: EscalationTriageHistoryReader | undefined;
 
@@ -23463,7 +23497,7 @@ function priorActionsFromLedger(
 export const DESIGN_HOLD_MAIN_ADOPTION_FIELD = "design_hold_main_adoption";
 
 type DesignHoldMainAdoptionDecision = "due" | "updater-unavailable" | "main-tip-unavailable" |
-  "distance-unavailable" | "not-behind" | "already-attempted" | "contract-amended" | "pass-budget-spent";
+  "distance-unavailable" | "not-behind" | "already-attempted" | "contract-amended" | "pass-budget-spent" | "conflicted";
 
 /**
  * W1-T10608 — A DESIGN HOLD ON A HEAD BEHIND MAIN TAKES MAIN ONCE BEFORE A PERSON IS ASKED. PR #13416 sat 39.6 h at
@@ -23552,6 +23586,28 @@ export function terminalFixDesignHandoff(
   return resolved.kind === "handoff" || live.kind === "none" ? resolved : live;
 }
 
+/**
+ * W1-T13953: the conflict round this exact head got for one amendment (`key`) of its design handoff. `dispatched` is false
+ * while the newest round here is one that asked a design question: it read the old record. `asked` is a question newer than
+ * the one that round started from: the amendment did not answer it, so a person is asked. A further amendment earns a round.
+ */
+function amendmentConflictRound(lines: ReadonlyArray<Record<string, unknown>>, pr: Pick<OpenPrView, "taskId" | "prNumber" | "headSha">,
+  key: string, producer: Readonly<Record<string, unknown>>): { dispatched: boolean; questionAt: string; asked?: Record<string, unknown> } {
+  const disposed = (row: Record<string, unknown>) => row.step === "sweep.disposed" && row.pr_number === pr.prNumber;
+  const question = (row: Record<string, unknown>) => row.step === "fix.needs_design" && row.task_id === fixLedgerTaskIdFor(pr) &&
+    row.head_sha === pr.headSha && typeof row.ts === "string";
+  const questionAt = String((lines.findLast(question) ?? producer).ts);
+  const seed = (row: Record<string, unknown>) => disposed(row) && row.head_sha === pr.headSha && row.acted === true &&
+    (row.disposition === "conflicted" || row.disposition === "blocked-fixable");
+  const own = lines.find(row => seed(row) && row.design_amendment_round === key);
+  if (own) return { dispatched: true, questionAt, asked: lines.findLast(row => question(row) && String(row.ts) > String(own.design_question_at)) };
+  const newest = lines.findLastIndex(seed);
+  // A detached round writes after its seed row; a synchronous one, under the same run, between the row before it and the seed.
+  const from = lines.slice(0, Math.max(newest, 0)).findLastIndex(disposed), run = String(lines[newest]?.run_id);
+  return { questionAt, dispatched: newest >= 0 && !lines.some((row, at) => question(row) &&
+    (at > newest || at > from && (row.run_id === run || String(row.run_id).startsWith(`${run}-`)))) };
+}
+
 function conflictRoundOutranksEscalationHold(
   pr: { disposition: Disposition; mergeConflict?: MergeConflictEvidence },
   hold: { kind: "design" } | { kind: "escalation"; cause: string | undefined },
@@ -23572,6 +23628,9 @@ export function conflictRoundHeldHead(pr: Pick<OpenPrView, "taskId" | "prNumber"
     // A new question can arrive after an earlier conflict push. The nearest held head owns the
     // question carried by the next push; walking unconditionally to the oldest ancestor loses it.
     if (holdsAtHead?.(head, history)) return head;
+    // W1-T13953: this pushed head already held the main that carries the amendment, so an ancestor's question is answered.
+    if (lines.some(row => row.step === CONTRACT_AMENDED_REFRESH_STEP && row.pr_number === pr.prNumber && row.head_sha === head &&
+        typeof row.needs_design_round_id === "string" && row.outcome === "up-to-date")) return head;
     // Rotation also archives an ancestor's own question, so an ancestor is read with the archive before it is released.
     if (head !== pr.headSha && !archiveRead && readArchive !== undefined) {
       archiveRead = true;
@@ -24327,9 +24386,10 @@ export interface MetadataRepairResult {
   repaired: boolean;
   reason: string;
   notMetadata?: true;
-  /** W1-T5544: the body red has no deterministic cure (as opposed to an unreadable body or a failed write) — the
-   *  only shape a stale-proof red may be routed past the escalation on. */
+  /** W1-T5544: the body red has no deterministic cure; only this shape may route a stale-proof red past the escalation. */
   noCure?: true;
+  /** W1-T10336: the live body already passes its gate, so the red this pass sees is older than the body. */
+  alreadyHealthy?: true;
 }
 
 /** A prior pass at this head found this metadata-only red set NOT a metadata defect. */
@@ -25355,6 +25415,7 @@ export function trackInFlightReview(start: Promise<void> | ((registration: Revie
   );
   registration.laneId = `review-${++reviewLaneSeq}`;
   reviewLaneTransition(() => inFlightReviewRuns.set(held, registration));
+  if (registration.prNumber !== undefined) recordReviewStarted(registration.prNumber);
   inFlightReviewStops.set(held, stop);
   void held.finally(() => {
     if (inFlightReviewRuns.has(held)) reviewLaneTransition(() => inFlightReviewRuns.delete(held));
@@ -31515,8 +31576,8 @@ async function runSweepPinned(
   // this decision is NAMED on the row, never thrown past it: the walk then meets the same fault after the heartbeat.
   try {
     openPrs.forEach((open, index) => {
-      if (open.mergeState !== "dirty" && open.mergeState !== undefined) return;
       const view = withInheritedMergeState(open, ledgerLines, mainTipSha).pr;
+      if (view.mergeState !== "dirty") return;
       if (deriveDisposition(view, policy, conflictRankedAtMs).disposition === "conflicted") dueConflictRound.add(index);
     });
     if (deps.actionable !== undefined && !deps.actionable("conflicted")) {
@@ -31568,7 +31629,7 @@ async function runSweepPinned(
     // zero-check-run remedies, and the ledgered row itself. Without this, `pr.mergeState` stayed
     // `undefined` on a lazy-recompute miss and a conflicted PR (zero check runs, by construction)
     // fell through to the checks-none rules meant for a genuinely mergeable-but-quiet head.
-    let { pr, inherited: inheritedMergeState } = withInheritedMergeState(openPrs[prIndex], ledgerLines, mainTipSha);
+    let { pr, inherited: inheritedMergeState, refusedUpdate } = withInheritedMergeState(openPrs[prIndex], ledgerLines, mainTipSha);
     noteHeadObservation(pr.prNumber, pr.headSha, passClockMs());
     if (!deps.dryRun && pr.headRefName?.startsWith("run-main-repair-") && deps.closeSupersededMainRepair &&
         (deps.actionable?.("stale", pr) ?? true)) {
@@ -31770,7 +31831,7 @@ async function runSweepPinned(
       row: { acted: (value: boolean) => void; fields: (fields: Record<string, unknown>) => void },
       latched: readonly Record<string, unknown>[], inputKey?: string, observedRevision?: string,
       semantic?: { standingOn: string; observed: string },
-      updateBranch = deps.updateBranch,
+      updateBranch = deps.updateBranch, designRoundId?: string,
     ): Promise<string | undefined> => {
       const current = pr.taskId !== undefined ? deps.readTaskContractRevision?.(pr.taskId) : undefined;
       let currentSemantic: string | undefined, semanticReadError: { reason: string } | undefined;
@@ -31801,7 +31862,8 @@ async function runSweepPinned(
       if (semantic !== undefined && ledgerLines.some(line => line.step === CONTRACT_AMENDED_REFRESH_STEP &&
           line.task_id === fixLedgerTaskIdFor(pr) && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
           line.escalated_under_semantic === semantic.standingOn && line.task_semantic_revision === currentSemantic &&
-          line.contract_revision === current && line.outcome !== "updated" && line.outcome !== "head-moved" && !refreshHeldByReview(line))) {
+          line.contract_revision === current && line.outcome !== "updated" && line.outcome !== "head-moved" && !refreshHeldByReview(line) &&
+          !refusedDesignRefresh(line))) {
         return "amendment refresh failed; awaiting new evidence/operator answer — no repeat update or fix admitted";
       }
       if (!updateBranch) {
@@ -31810,7 +31872,12 @@ async function runSweepPinned(
       const waits = await correctedRecordWait(row.fields); // the latch stays on `standingOn`, so a later pass takes main in
       if (waits !== undefined) return waits;
       const outcome = await updateAmendedContract(updateBranch, { escalated_under: standingOn, contract_revision: current,
-        ...(semantic === undefined ? {} : { escalated_under_semantic: semantic.standingOn, task_semantic_revision: currentSemantic }) });
+        ...(semantic === undefined ? {} : { escalated_under_semantic: semantic.standingOn, task_semantic_revision: currentSemantic }),
+        ...(designRoundId === undefined ? {} : { needs_design_round_id: designRoundId }) });
+      if (designRoundId !== undefined && outcome === "conflict") {
+        // The amendment stays unadopted at this head: its conflict round runs next, and the head that round pushes adopts it.
+        return "task contract amended since this head was escalated — branch refresh conflict; the next pass reads this head as conflicted";
+      }
       record(current);
       if (outcome === UPDATE_BRANCH_HELD_BY_REVIEW) {
         return "task contract amended since this head was escalated — a live review holds this head; the refresh waits for its verdict";
@@ -32245,6 +32312,10 @@ async function runSweepPinned(
         `${reason} — mergeability unread this pass; inherited last known "${inheritedMergeState.state}" ` +
         `observed ${inheritedMergeState.observedAt ?? "at an undated prior pass"} for this exact head ` +
         `${pr.headSha.slice(0, 7)} (W1-T4470)`;
+    }
+    if (refusedUpdate) {
+      reason = `${reason} — update-branch refused this exact head ${pr.headSha.slice(0, 7)} as conflicted ` +
+        `${refusedUpdate.observedAt ?? "at an undated prior pass"}, so it reads conflicted here (W1-T13953)`;
     }
     // W1-T9932: a plan-only red that is EVERY failure a classified infrastructure step takes W1-T3194's re-run,
     // admitted as that re-run is, and never the plan route: no plan repair is due (#12415).
@@ -32810,6 +32881,7 @@ async function runSweepPinned(
     let heldEscalationAt: string | undefined;
     let heldEscalationDedup: string | undefined;
     let designHoldKept = false;
+    let designAmendmentRound: { key: string; dispatched: boolean; questionAt: string } | undefined;
     let escalationHoldKept: string | undefined;
     const holdable = disposition === "conflicted" || disposition === "blocked-fixable";
     const openForHead = holdable && !deps.dryRun ? await readOpenEscalations() : [];
@@ -32827,10 +32899,10 @@ async function runSweepPinned(
     if ((disposition === "conflicted" || disposition === "blocked-fixable") &&
         !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr) ?? ""}@${pr.headSha}`) &&
         !dispatchCauseHolds.get(pr.prNumber)) {
-      const handoff = terminalFixDesignHandoff(holdHead === pr.headSha ? pr : { ...pr, headSha: holdHead }, ledgerLines,
+      const found = terminalFixDesignHandoff(holdHead === pr.headSha ? pr : { ...pr, headSha: holdHead }, ledgerLines,
         () => repairArchive);
-      if (handoff.kind === "handoff") {
-        const held = handoff.producer;
+      if (found.kind === "handoff") {
+        let handoff = found, held = found.producer;
         const recorded = ledgerLines.findLast(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
           row.head_sha === pr.headSha && row.needs_design_hold === true && typeof row.progress_contract_revision === "string");
         const standingOn = (recorded?.progress_contract_revision as string | undefined) ??
@@ -32857,9 +32929,23 @@ async function runSweepPinned(
         } else {
           const semantic = semanticStandingOn !== undefined && semanticCurrent !== undefined && /^narrative-v1:[a-f0-9]{64}$/.test(semanticCurrent)
             ? { standingOn: semanticStandingOn, observed: semanticCurrent } : undefined;
-          const amended = current !== undefined && standingOn !== undefined &&
+          const recordAmended = current !== undefined && standingOn !== undefined &&
             (current !== standingOn || semantic !== undefined && semantic.standingOn !== semantic.observed);
-          if (!amended && conflictRoundOutranksEscalationHold({ disposition, mergeConflict: pr.mergeConflict }, { kind: "design" })) {
+          const amendmentKey = `${current ?? ""}+${semantic?.observed ?? ""}`;
+          const conflictRound = recordAmended && disposition === "conflicted"
+            ? amendmentConflictRound(ledgerLines, pr, amendmentKey, held) : undefined;
+          if (conflictRound?.asked !== undefined) {
+            held = conflictRound.asked;
+            handoff = { ...handoff, reason: String(held.reason), producer: held };
+          }
+          const amended = recordAmended && conflictRound?.asked === undefined;
+          if (amended && conflictRound !== undefined) {
+            // W1-T13953: update-branch cannot merge a conflicted head, so its conflict round goes first, once per amendment.
+            designHoldKept = true;
+            designAmendmentRound = { key: amendmentKey, ...conflictRound };
+            reason = `task contract amended under the design handoff at ${holdHead.slice(0, 7)} (round ${handoff.roundId}), but this head is ` +
+              `conflicted and update-branch cannot merge it — the conflict round runs, and the head it pushes adopts the amendment: ${handoff.reason}`;
+          } else if (conflictRound === undefined && !amended && conflictRoundOutranksEscalationHold({ disposition, mergeConflict: pr.mergeConflict }, { kind: "design" })) {
             designHoldKept = true;
             reason = `fix needs design at ${holdHead.slice(0, 7)} (round ${handoff.roundId}), but the merge conflict is not that ` +
               `question — the conflict round runs, and the design hold still applies at the head it pushes: ${handoff.reason}`;
@@ -32868,7 +32954,7 @@ async function runSweepPinned(
             const { behindBy, lacksMainTip, unread: mainTipUnread } = amended
               ? { behindBy: deps.behindMainByPr?.get(pr.prNumber), lacksMainTip: false, unread: undefined }
               : await designHoldBehindMainTip(pr, deps.behindMainByPr?.get(pr.prNumber), mainTipSha, deps.mainInheritance);
-            const mainAdoptionDecision = amended ? "contract-amended" : designMainAdoptionSpent ? "pass-budget-spent" :
+            const mainAdoptionDecision = amended ? "contract-amended" : conflictRound !== undefined ? "conflicted" : designMainAdoptionSpent ? "pass-budget-spent" :
               designHoldMainAdoptionDecision(pr, ledgerLines, behindBy, mainTipSha, deps.updateBranch !== undefined);
             const mainAdoption = mainAdoptionDecision === "due";
             terminalDesignHold = { amended, mainAdoptionDecision, ...(mainAdoption ? { mainAdoption: true as const } : {}),
@@ -32915,9 +33001,9 @@ async function runSweepPinned(
             }
           }
         }
-      } else if (handoff.kind === "unavailable") {
+      } else if (found.kind === "unavailable") {
         disposition = "wait";
-        reason = handoff.reason;
+        reason = found.reason;
       }
     }
     // W1-T10339 — A STOOD-DOWN REPAIR IS NOT RE-DISPATCHED ON INPUTS THAT HAVE NOT CHANGED. The newest `fix.stood_down`
@@ -33345,7 +33431,8 @@ async function runSweepPinned(
           !metadataRedRuledOut(ledgerLines, pr);
         // W1-T9999: the seed's own rung decides, never an earlier rung's; an earlier run's seed with no rung row is settled.
         const seedRead = dispatchedThisHead ? fixSeedRead(ledgerLines, pr, deps.runId) : undefined;
-        alreadyDone = terminalDesignHold?.amended === true || terminalDesignHold?.mainAdoption === true || designReleasedByBody || metadataRed || emptyDiffReviewFailure(pr)
+        // W1-T13953: the round that asked the design question read the old record, so it is not this amendment's conflict round.
+        alreadyDone = designAmendmentRound?.dispatched === false || terminalDesignHold?.amended === true || terminalDesignHold?.mainAdoption === true || designReleasedByBody || metadataRed || emptyDiffReviewFailure(pr)
           ? false
           : dispatchedThisHead && (seedRead?.kind ?? "live") === "live"; // no read: a taskless PR's key (W1-T9955)
         settleOrphanedFixSeed(pr, seedRead, ledgerLines);
@@ -33566,7 +33653,8 @@ async function runSweepPinned(
     if (standDownHold) extraDisposedFields = { ...extraDisposedFields, stand_down_hold: true, stand_down_site: standDownHold.site,
       ...(standDownHold.site === "rung.strike" && standDownHold.reason === CONFLICT_REPAIR_HANDOFF_REASON && mainTipSha !== undefined
         ? { stand_down_at: standDownHold.at, stand_down_main_sha: mainTipSha } : {}) };
-    if (designHoldKept) extraDisposedFields = { ...extraDisposedFields, design_hold_kept: true };
+    if (designHoldKept) extraDisposedFields = { ...extraDisposedFields, design_hold_kept: true,
+      ...(designAmendmentRound === undefined ? {} : { design_amendment_round: designAmendmentRound.key, design_question_at: designAmendmentRound.questionAt }) };
     if (escalationHoldKept !== undefined) extraDisposedFields = { ...extraDisposedFields, escalation_hold_kept: escalationHoldKept };
     if (holdHead !== pr.headSha) extraDisposedFields = { ...extraDisposedFields, hold_head_sha: holdHead };
     if (terminalDesignHold) extraDisposedFields = { ...extraDisposedFields, needs_design_hold: true, needs_design_round_id: terminalDesignHold.roundId,
@@ -33600,11 +33688,11 @@ async function runSweepPinned(
     };
     const refreshAmendedContract = (
       latched: readonly Record<string, unknown>[], inputKey?: string, observedRevision?: string,
-      semantic?: { standingOn: string; observed: string }, updateBranch = deps.updateBranch,
+      semantic?: { standingOn: string; observed: string }, updateBranch = deps.updateBranch, designRoundId?: string,
     ): Promise<string | undefined> => refreshOnAmendment({
       acted: (value) => { acted = value; },
       fields: (fields) => { extraDisposedFields = { ...extraDisposedFields, ...fields }; },
-    }, latched, inputKey, observedRevision, semantic, updateBranch);
+    }, latched, inputKey, observedRevision, semantic, updateBranch, designRoundId);
     let contradictoryEscalated = false;
     // W1-T254 — PER-PR THROW CONTAINMENT: a thrown action used to propagate straight out of
     // `runSweep` as one unattributed error, aborting the WHOLE pass. Named here and ledgered on THIS PR's own line instead, so the loop always reaches the next PR.
@@ -34033,7 +34121,8 @@ async function runSweepPinned(
                 }
               }
               if (terminalDesignHold?.amended) {
-                const amended = await refreshAmendedContract([{ progress_contract_revision: terminalDesignHold.revision }], undefined, terminalDesignHold.observedRevision, terminalDesignHold.semantic);
+                const amended = await refreshAmendedContract([{ progress_contract_revision: terminalDesignHold.revision }], undefined, terminalDesignHold.observedRevision, terminalDesignHold.semantic,
+                  deps.updateBranch, terminalDesignHold.roundId);
                 if (amended === undefined) acted = false;
                 standDownReason = amended ?? "task contract changed during design-handoff observation — no fix admitted";
                 break;
@@ -34399,7 +34488,7 @@ async function runSweepPinned(
                   line.step === "sweep.disposed" && line.pr_number === pr.prNumber &&
                   line.head_sha === pr.headSha && JSON.stringify(line.metadata_red_checks) === JSON.stringify(metadataChecks));
                 const priorRepair = atThisRed.find((line) =>
-                  line.metadata_repair_outcome === "repaired" || line.metadata_repair_outcome === "escalated");
+                  ["repaired", "already-healthy", "escalated"].includes(String(line.metadata_repair_outcome)));
                 // W1-T9278: no code round cures a red that is proof-discrimination alone. Once the judge releases its wait, it
                 // takes the proof-repair route, or with no evidence stays on its escalation. That release is asked for once.
                 let proofWait: "route" | "parked" | undefined;
@@ -34409,7 +34498,7 @@ async function runSweepPinned(
                   if (proofRepairRoute) proofWait = "route";
                   else if (metadataChecks.every((name) => name === "proof-discrimination") && !operatorAnswered) proofWait = "parked";
                   if (proofWait === undefined || !atThisRed.some((line) => line.metadata_wait_released === true)) {
-                    progressParkedReason = `metadata red already ${priorRepair.metadata_repair_outcome} at this head and red set; awaiting a fresh edited-event verdict`;
+                    progressParkedReason = `metadata red ${priorRepair.metadata_repair_outcome === "already-healthy" ? "" : "already "}${priorRepair.metadata_repair_outcome} at this head and red set; awaiting a fresh edited-event verdict`;
                     if (!await askProgress()) break;
                   }
                 }
@@ -34438,6 +34527,8 @@ async function runSweepPinned(
                   ? "proof-repair"
                   : result.notMetadata
                   ? "not-metadata"
+                  : result.alreadyHealthy
+                  ? "already-healthy"
                   : "escalated";
                 extraDisposedFields = { metadata_red_checks: metadataChecks, metadata_repair_outcome: outcome,
                   ...(proofWait ? { metadata_wait_released: true } : {}) };
@@ -34445,11 +34536,11 @@ async function runSweepPinned(
                   reason = `proof-repair: plan criteria pass at base — ${proofRepairRoute.proofs.map((p) => p.proof).join("; ")}`;
                 } else if (proofWait === "parked") reason = "proof-discrimination is the only red and names no readable stale plan proof";
                 if (!result.notMetadata && !proofRepairRoute) {
-                  if (result.repaired && metadataChecks.length === 1 && metadataChecks[0] === "acceptance-author-gate") {
+                  if (outcome !== "escalated" && metadataChecks.length === 1 && metadataChecks[0] === "acceptance-author-gate") {
                     disposition = "wait";
-                    reason = `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the repaired body`;
+                    reason = `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the ${result.repaired ? "repaired" : "live"} body`;
                   }
-                  if (!result.repaired && !atThisRed.some((line) => line.metadata_repair_outcome === "escalated")) {
+                  if (outcome === "escalated" && !atThisRed.some((line) => line.metadata_repair_outcome === "escalated")) {
                     await deps.escalate(
                       pr,
                       `metadata-only required checks ${metadataChecks.join(", ")} need title/body repair: ${result.reason}`,
@@ -38037,6 +38128,16 @@ function recordLightPassPick(key: string, prNumber: number, pickedAtMs: number):
     if (outcome === "refused") lightPassReturnedHeads.add(key);
     if (lightPassUnstartedPicks.get(key)?.seq === seq) lightPassUnstartedPicks.delete(key);
   };
+}
+
+/** W1-T18562: the heads a light pass or refill gave a review lane whose review has not begun, so they want a worker and none
+ *  counts them yet. A pick ends when it starts, is refused or is released, however its pass ended. One that does neither
+ *  counts for {@link BUILD_HOLD_MAX_READING_AGE_MS} at most, so it holds no build for good. */
+export function lightReviewLanesNotStarted(nowMs: number): number {
+  const running = new Set([...inFlightReviewRuns.values()].map((review) => `${review.prNumber}@${review.headSha}`));
+  for (const work of childWork.values()) if (work.kind === "review") running.add(`${work.prNumber}@${work.headSha}`);
+  return [...lightPassUnstartedPicks].filter(([key, pick]) =>
+    !running.has(key) && nowMs - pick.pickedAtMs <= BUILD_HOLD_MAX_READING_AGE_MS).length;
 }
 
 /** W1-T17646: how long an unstarted pick holds its turn — the p95 of measured reservation-to-start waits (W1-T16879's
