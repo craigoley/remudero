@@ -26947,7 +26947,7 @@ export function buildCiLearningCadenceRunner(deps: {
       }
     }
     // W1-T4115: the same window, read once, also says how often each gate fires and what it costs.
-    const gateFireRates = measureGateFireRates(window);
+    const gateFireRates = { ...measureGateFireRates(window), windowDays };
     const stateDir = join(deps.root, "state");
     recordGateFireRates(
       gateFireRates,

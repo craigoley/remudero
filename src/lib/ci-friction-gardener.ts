@@ -378,13 +378,15 @@ export const CI_FRICTION_LEDGER_STEPS: readonly string[] = [
   "pr.opened", "sweep.disposed", "test.flake_retry", "fix.dispatch", "fix.commit_refused",
   "fix.base_refreshed", "ci-friction.remedy_escalated", "ci-friction.scorecard",
   "ci-friction.own_red_dropped",
+  // W1-T18543: what each measured window says a gate's red runs cost.
+  "gate.fire_rate",
   // W1-T13219: the release step's own streak and release rows.
   "ci-friction.remedy_below_ladder", "ci-friction.remedy_in_ladder", "ci-friction.remedy_released",
 ];
 
 /** Bump whenever {@link CI_FRICTION_LEDGER_STEPS} or {@link ciFrictionHeadWitnesses} changes: each keys a durable
  *  per-rotation digest ({@link ledgerRotationDigests}), and a stale one must not answer for the new reduction. */
-export const CI_FRICTION_DIGEST_VERSION = "3";
+export const CI_FRICTION_DIGEST_VERSION = "4";
 
 /** One rotation's head-to-PR witnesses, reduced the way the association recovery below reads them: the first
  *  row per head sha that names a pull request, as `{ step, head_sha, pr_number }`. */
@@ -534,23 +536,71 @@ export const CI_FRICTION_PAYBACK_MS = 90 * 24 * 3_600_000;
  * last such period and what it would lose over the next one at its current rate. A price's `minutes` can't answer that,
  * because its half-life holds a steady cost at about ten days' worth for ever; scaled up to the period, it is the current
  * rate. A steady cause reads the same both ways, a burst that stopped months ago is cheap, and a new one is not blown up.
- * A cause the gate report prices is left out, since that report dates no run, and so is a hand fix, which a median
- * proxy prices: neither is measured. A round with no date counts, so a gap in the ledger never makes a cause look cheap.
+ * A cause the gate report prices costs what {@link ciFrictionGatePaybackMinutes} measured in the ledger plus its repair
+ * rounds, and is left out when that is unmeasured, since the report itself dates no run. A hand fix, which a median
+ * proxy prices, is left out too. A round with no date counts, so a gap in the ledger never makes a cause look cheap.
  */
-export function ciFrictionPaybackMinutes(rounds: readonly CiFrictionRound[], gateFireRates: GateFireRateReport | undefined, nowMs: number): Record<string, number> {
+export function ciFrictionPaybackMinutes(rounds: readonly CiFrictionRound[], gateFireRates: GateFireRateReport | undefined, nowMs: number,
+  records: readonly LedgerRecord[] = []): Record<string, number> {
   const undated = new Set(gateFireRates?.status === "measured"
     ? gateFireRates.gates.filter(gatePricesRedRuns).map((g) => ciFrictionCauseKey({ kind: "check", name: ciCheckFamily(g.gate) })) : []);
   const cost = new Map<string, { lost: number; recent: number }>();
   for (const r of rounds) {
     const key = ciFrictionCauseKey(r.cause);
-    if (r.cause.kind === "hand_fix" || undated.has(key)) continue;
+    if (r.cause.kind === "hand_fix") continue;
     const inPeriod = !(nowMs - Date.parse(r.at ?? "") > CI_FRICTION_PAYBACK_MS);
     const so = cost.get(key) ?? { lost: 0, recent: 0 };
     cost.set(key, { lost: so.lost + (inPeriod ? r.minutes : 0), recent: so.recent + r.minutes * ciFrictionRecencyWeight(r.at, nowMs) });
   }
   // A steady cost weighs in at the half-life over ln 2 (about ten days' worth), so this factor turns that into the period's.
   const periods = (CI_FRICTION_PAYBACK_MS * Math.LN2) / CI_FRICTION_HALF_LIFE_MS;
-  return Object.fromEntries([...cost].map(([key, { lost, recent }]) => [key, Math.round(Math.min(lost, recent * periods) * 10) / 10]));
+  const minutes = new Map([...cost].map(([key, { lost, recent }]) => [key, Math.min(lost, recent * periods)]));
+  const gates = undated.size > 0 ? ciFrictionGatePaybackMinutes(records, nowMs) : undefined;
+  for (const key of undated) {
+    const measured = gates?.(key);
+    if (measured === undefined) minutes.delete(key);
+    else minutes.set(key, (minutes.get(key) ?? 0) + measured);
+  }
+  return Object.fromEntries([...minutes].map(([key, total]) => [key, Math.round(total * 10) / 10]));
+}
+
+/** Fewer measured days than this say nothing about a gate's rate, so it stays unmeasured. */
+export const CI_FRICTION_GATE_MIN_DAYS = 7;
+
+/**
+ * W1-T18543: what a gate's red runs cost over {@link CI_FRICTION_PAYBACK_MS}, from the `gate.fire_rate` rows of each
+ * measured window. A window covers the time since the window before it, but never more than its own length, so days
+ * nobody measured count for nothing on either side: the cost is the red minutes per measured day, scaled to the period.
+ * Windows overlap and a red run in two of them counts twice, which can only make a gate look dearer.
+ * A window whose rows don't say how far back it reached is not measured, and neither is one that has a red run of the
+ * gate without its minutes. Undefined below {@link CI_FRICTION_GATE_MIN_DAYS} measured days.
+ */
+export function ciFrictionGatePaybackMinutes(records: readonly LedgerRecord[], nowMs: number): (key: string) => number | undefined {
+  const dayMs = 24 * 3_600_000;
+  const windows = new Map<number, { days: number; red: Map<string, number> }>();
+  for (const row of records) {
+    if (row.step !== "gate.fire_rate" || typeof row.gate !== "string") continue;
+    const at = Date.parse(String(row.measured_at));
+    if (!(nowMs - at >= 0 && nowMs - at <= CI_FRICTION_PAYBACK_MS)) continue;
+    const window = windows.get(at) ?? { days: typeof row.window_days === "number" && row.window_days > 0 ? row.window_days : 0, red: new Map<string, number>() };
+    windows.set(at, window);
+    const key = ciFrictionCauseKey({ kind: "check", name: ciCheckFamily(row.gate) });
+    const minutes = typeof row.red_minutes === "number" ? row.red_minutes : row.red_runs === 0 ? 0 : Number.NaN;
+    window.red.set(key, (window.red.get(key) ?? 0) + minutes);
+  }
+  const measured = [...windows].sort(([a], [b]) => a - b)
+    .map(([at, { days, red }], i, all) => ({ days: Math.min(days, i === 0 ? days : (at - all[i - 1]![0]) / dayMs), red }));
+  return (key) => {
+    let days = 0;
+    let minutes = 0;
+    for (const window of measured) {
+      const red = window.red.get(key) ?? 0;
+      if (window.days <= 0 || Number.isNaN(red)) continue;
+      days += window.days;
+      minutes += red;
+    }
+    return days < CI_FRICTION_GATE_MIN_DAYS ? undefined : (minutes / days) * (CI_FRICTION_PAYBACK_MS / dayMs);
+  };
 }
 
 /** Roll up existing prices without changing their pricing or rounding their minutes. */
@@ -2708,7 +2758,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     const priced = priceCiFrictionCauses(rounds, gateFireRates, pricingNow);
     const coverageShards = ciCoverageShardBreakdown(priced, rounds, gateFireRates, pricingNow);
     const remedyCost = ciFrictionRemedyCostFloor(records, plan.tasks);
-    const costFloor = remedyCost && { ...remedyCost, causes: ciFrictionPaybackMinutes(rounds, gateFireRates, pricingNow) };
+    const costFloor = remedyCost && { ...remedyCost, causes: ciFrictionPaybackMinutes(rounds, gateFireRates, pricingNow, records) };
     // W1-T13219: the release decision is read here; its issue I/O runs on the awaited transport. W1-T14624: inventoryAsync waits for it.
     const due = timed("release_decisions", () => releaseCiFrictionEscalations({ records, priced, nowMs: clock.now(), log: deps.log, ...(costFloor ? { costFloor } : {}) })
       .due.filter((d) => !releasesInFlight.has(d.cause)));
