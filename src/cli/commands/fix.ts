@@ -4173,12 +4173,23 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const judgeIsStandIn = deps.fixProgressJudge === undefined && !opts.useProductionProgressJudge;
   // `forJudge`: whether a wired judge sees the site reason as parked. A reached bound or unchanged tree is already in
   // its signals; a false-block or merge refusal is not. W1-T12541: a merge-conflict round never asks the CI judge.
-  const conflictRoundDecision = (persisted: readonly Record<string, unknown>[], site: string) => {
+  /** W1-T18600: the protected paths the push gate would let this rung edit, read now: an answer can land mid-rung. */
+  const grantedGateFiles = async (): Promise<string[]> => {
+    if (!unfiledScope) return declaredGateGrants(opts.task.files);
+    try { return [...((await unfiledGrantNow())?.paths ?? [])]; }
+    catch (error) {
+      // deliberate: a grant that cannot be read releases nothing here, as the push gate refuses without one.
+      deps.log("fix.gate_read_error", { site: "conflict-round", read: "granted_paths", error: String(error) });
+      return [];
+    }
+  };
+  const conflictRoundDecision = async (persisted: readonly Record<string, unknown>[], site: string) => {
     // A landed push can be observed by the CI gate even when no review runs (for example on timeout).
     // In that case review still names the old head, while the gate names the PR's current head.
     const headSha = currentPinnedSha ?? review.headSha;
     const decision = conflictRoundProgressVerdict({ taskId: opts.taskId, prNumber, headSha,
-      baseSha: opts.baseSha, conflictedFiles: conflictedFilePaths(currentMergeConflict) ?? [] }, [...persisted, ...roundRows]);
+      baseSha: opts.baseSha, conflictedFiles: conflictedFilePaths(currentMergeConflict) ?? [],
+      grantedFiles: await grantedGateFiles() }, [...persisted, ...roundRows]);
     deps.log("fix.progress_judged", { pr_number: prNumber, head_sha: headSha, site, ...decision });
     return decision;
   };
@@ -4817,7 +4828,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       let decision: FixProgressResult;
       let judgmentLink: { input_key?: string; judged_at?: string } = {};
       if (conflictConsultation) {
-        decision = conflictRoundDecision(persisted, site);
+        decision = await conflictRoundDecision(persisted, site);
       } else {
         const input = await buildFixProgressInputWithHostedProofs({ taskId: opts.taskId, prNumber,
           ciFailures: currentCiFailures, reviewFailures: currentMergeConflict === undefined && !noReviewYet ? review.criteria : undefined,

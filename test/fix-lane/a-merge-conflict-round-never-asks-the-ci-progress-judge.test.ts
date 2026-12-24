@@ -139,7 +139,18 @@ describe("test/fix-lane/a-merge-conflict-round-never-asks-the-ci-progress-judge.
     assert.doesNotMatch(held.reason, /a\.ts/);
     const verdictOf = (row: Row, over = {}) => conflictRoundProgressVerdict({ ...facts, ...over }, [dispatch!, row, done!]).verdict;
     assert.equal(verdictOf(refusal, { headSha: "new-head" }), "continue", "a new head is a new question");
+    assert.equal(verdictOf(refusal, { grantedFiles: ["src/lib/review.ts"] }), "continue", "the operator said yes to the file");
+    assert.equal(verdictOf(refusal, { grantedFiles: ["a.ts"] }), "escalate", "a yes to another file releases nothing");
     assert.equal(verdictOf(refusal, { conflictedFiles: ["a.ts"] }), "continue", "the protected file no longer conflicts");
+    const owner = { ...refusal, reason: "owner-refusal" };
+    assert.equal(verdictOf(owner), "escalate", "a person's instruction on the pull request holds the file too");
+    assert.equal(verdictOf(owner, { grantedFiles: ["src/lib/review.ts"] }), "escalate", "the gate reads that instruction before any grant");
+    const census = { ...refusal, reason: "census-map-key-added", files: ["a.ts"], keys: ["a.ts#one", "a.ts#two"] };
+    assert.equal(verdictOf(census), "escalate");
+    assert.equal(verdictOf(census, { grantedFiles: ["a.ts#one"] }), "escalate", "one of its two keys still needs a yes");
+    assert.equal(verdictOf(census, { grantedFiles: ["a.ts#one", "a.ts#two"] }), "continue");
+    assert.equal(verdictOf({ ...refusal, error: "EIO" }), "continue", "the grant could not be read, so the next round can end differently");
+    assert.equal(verdictOf({ ...refusal, reason: "pr-conversation-unreadable" }), "continue");
     assert.equal(verdictOf({ ...refusal, reason: "typecheck-red" }), "continue", "another refusal can end differently next time");
   });
 
