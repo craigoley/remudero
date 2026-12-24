@@ -378,6 +378,33 @@ test("W1-T17929: a tree that copied a build keeps running it after the store dro
   }
 });
 
+test("W1-T18528: a checkout put back to its last good revision starts from the stored build", async () => {
+  const { main, store, hash: good, cleanup } = await filledStore();
+  const minutes = (n: number): number => Date.now() + n * 60_000;
+  const shortWindow = 60 * 60_000;
+  try {
+    assert.equal(materializeFromStore(main, store).outcome, "hit");
+    // The daemon ran the good revision for a day, then moved to one that turns out to be bad.
+    const dayAgo = new Date(minutes(-24 * 60));
+    utimesSync(join(store, good), dayAgo, dayAgo);
+    const source = join(main, "src", "lib", "where.ts");
+    const before = readFileSync(source, "utf8");
+    appendFileSync(source, "export const bad = 1;\n");
+    const built = await buildIntoStore(main, { storeRoot: store, liveTrees: () => [main] });
+    assert.equal(built.kind, "built");
+    assert.equal(materializeFromStore(main, store).outcome, "hit");
+    // 50 minutes later the disk is short and nothing runs the good build any more.
+    assert.deepEqual(pruneChildEntryStore(store, { liveTrees: [main], now: minutes(50), idleMs: shortWindow }), []);
+    writeFileSync(source, before);
+    assert.deepEqual(materializeFromStore(main, store), { outcome: "hit", hash: good });
+    assert.equal(childEntryArgv(main, NAME, SOURCE, [], undefined, { root: store }).kind, "bundle");
+    // It is kept for the window, not for ever: the bad build, last used now, goes once that is over.
+    assert.deepEqual(pruneChildEntryStore(store, { liveTrees: [main], now: minutes(61), idleMs: shortWindow }), [(built as { hash: string }).hash]);
+  } finally {
+    clean(cleanup);
+  }
+});
+
 test("W1-T8776: retention drops a stored hash no recent main revision and no live worktree uses", async () => {
   const { store, hash, cleanup } = await filledStore();
   const live = freshTree(cleanup[0]);
