@@ -10,9 +10,9 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { forkWorkerEntry } from "#src/lib/child-entry-argv.js";
-import { mergePlanBlobsQuarantiningDuplicates } from "#src/lib/plan.js";
+import { mergePlanBlobsQuarantiningDuplicates, PlanBlobCache } from "#src/lib/plan.js";
 import { createReadModelWorker, READ_MODEL_PROCESS_SWITCH } from "#src/lib/read-model-worker.js";
-import { packPlanBlobs } from "#src/lib/serve-plan-reload.js";
+import { packParsedPlan } from "#src/lib/serve-plan-reload.js";
 import { PLAN_PIN_ADOPTED_STEP, publishThreadPlan } from "#src/lib/thread-plan.js";
 import { onReadModelClose, readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -61,8 +61,9 @@ export default [
 /** What serve's main thread does after reloadServePlan: publish the plan it read at `ref` to every thread. */
 function pin(fixture: ReturnType<typeof world>, ref: string, ids: string[]): void {
   const blobs = [{ label: `${ref}:plan/tasks.yaml`, text: ids.map(record).join("") }];
-  const read = mergePlanBlobsQuarantiningDuplicates(blobs);
-  publishThreadPlan({ path: fixture.planPath, repoDir: fixture.repoDir, ref }, { ...read, text: packPlanBlobs(blobs) });
+  const cache = new PlanBlobCache();
+  const read = mergePlanBlobsQuarantiningDuplicates(blobs, cache);
+  publishThreadPlan({ path: fixture.planPath, repoDir: fixture.repoDir, ref }, { ...read, text: packParsedPlan(blobs, cache) });
 }
 
 function withSwitch(t: TestCtx, value: string): void {
@@ -94,6 +95,21 @@ test("W1-T14052 criterion 1: a read-model child process's views read the plan se
   await until(() => seen()?.pin === `ref:${w.repoDir}@sha-two`, "a pin published while the child runs reached its views", w.poke);
   assert.deepEqual(seen()!.ids, ["W1-T1", "W1-T2", "W1-T3"]);
   assert.ok(logs.some((l) => l.step === PLAN_PIN_ADOPTED_STEP && l.extra?.ref === "sha-two"), "the child's adoption is logged in serve's ledger");
+});
+
+test("W1-T18746 criterion 2: the read-model child takes over the parse serve made and parses no plan file", async (t) => {
+  const w = world(t, "pin-parsed");
+  const logs: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  withSwitch(t, "on");
+  pin(w, "sha-parsed", ["W1-T1", "W1-T5"]);
+  const handle = createReadModelWorker({ stateDir: w.stateDir, instances: [{ name: "core", ledgerDir: w.ledgerDir }], viewsModule: w.viewsModule,
+    tickMs: 100, every: () => () => undefined, log: (step, extra) => void logs.push({ step, ...(extra ? { extra } : {}) }) });
+  onReadModelClose(t, () => void handle.stop());
+  handle.start();
+  const adopted = () => logs.find((l) => l.step === PLAN_PIN_ADOPTED_STEP && l.extra?.ref === "sha-parsed")?.extra;
+  await until(() => adopted() !== undefined, "the child adopted the pin", w.poke);
+  assert.equal(adopted()!.tasks, 2);
+  assert.equal(adopted()!.parsedBlobs, 0, "the parse crossed the process boundary with the pin");
 });
 
 test("W1-T14052 invariant: a respawned read-model child starts on the newest pin serve published", async (t) => {

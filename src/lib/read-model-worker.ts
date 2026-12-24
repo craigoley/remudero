@@ -33,7 +33,7 @@ import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerP
 import { createNavBadgeReadModelView, NAV_BADGE_VIEW_NAME } from "./nav-badge-view.js";
 import { createNowView, NOW_VIEW_NAME, releaseBoardSnapshots } from "./now-view.js";
 import { BOARD_CATALOG_WIRE_VERSION, createBoardCatalogParentBridge, createWorkerBoardCatalogClient,
-  isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest } from "./serve-plan-reload.js";
+  isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest, type PlanText } from "./serve-plan-reload.js";
 import { createOperatorAgentRowsView, OPERATOR_AGENT_ROWS_VIEW } from "./operator-agent-read-model.js";
 import { createTaskView, type ReadModelInstanceState as TaskViewInstanceState } from "./task-view.js";
 import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, releaseThreadPlans, threadPlanPin, type PinPost } from "./thread-plan.js";
@@ -140,11 +140,11 @@ function catalogReplyFromParent(msg: unknown): unknown {
 }
 
 /** W1-T14052: a plan pin as it crosses to the read-model child: its SharedArrayBuffer of blobs travels as bytes. */
-type PlanPinWire = { type: "plan_pin"; pin: PinPost["pin"]; gitMs?: number; text?: { bytes: Uint8Array; labels: string[]; ends: number[] } };
+type PlanPinWire = { type: "plan_pin"; pin: PinPost["pin"]; gitMs?: number; text?: Omit<PlanText, "buffer"> & { bytes: Uint8Array } };
 
 function planPinForChild({ pin, text, gitMs }: PinPost): PlanPinWire {
   return { type: "plan_pin", pin, ...(gitMs === undefined ? {} : { gitMs }),
-    ...(text ? { text: { bytes: Buffer.from(new Uint8Array(text.buffer)), labels: text.labels, ends: text.ends } } : {}) };
+    ...(text ? { text: { bytes: Buffer.from(new Uint8Array(text.buffer)), labels: text.labels, ends: text.ends, ...(text.hashes ? { hashes: text.hashes } : {}) } } : {}) };
 }
 
 /** The child's side of {@link planPinForChild}, or undefined for any other message. */
@@ -154,7 +154,7 @@ function planPinFromParent(msg: unknown): PinPost | undefined {
   if (!wire.text || !(wire.text.bytes instanceof Uint8Array)) return { pin: wire.pin, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
   const buffer = new SharedArrayBuffer(wire.text.bytes.byteLength);
   new Uint8Array(buffer).set(wire.text.bytes);
-  return { pin: wire.pin, text: { buffer, labels: wire.text.labels, ends: wire.text.ends }, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
+  return { pin: wire.pin, text: { buffer, labels: wire.text.labels, ends: wire.text.ends, ...(wire.text.hashes ? { hashes: wire.text.hashes } : {}) }, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
 }
 
 /** W1-T13205: wrap a forked read-model child as a {@link ReadModelWorkerPort}. */
