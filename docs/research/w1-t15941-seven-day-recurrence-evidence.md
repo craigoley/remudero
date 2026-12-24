@@ -121,3 +121,88 @@ acceptance markers are internally consistent. Independent per-form coverage, tim
 bounds, positive controls and stable operational row identities remain unmeasured in this
 inspection. There is no measured absence of violations and no finding that the earlier
 concurrent-review defect returned. No threshold, policy or repair change is proposed.
+
+## MEASURED LEDGER COVERAGE
+
+Appended 2026-12-24 (W1-T18497). The sections above record the earlier inspection, which had no
+ledger extract. These four sections measure one that the daemon staged, and leave the earlier
+matrix, verdict and timestamps unedited.
+
+**OBSERVED.** The extract selects `feedback.landing_review.failed` from
+2026-11-24T02:12:08.363Z (inclusive) to 2026-12-24T02:12:08.363Z (exclusive). It holds 65 rows,
+all 65 lines distinct. This covers the whole published interval. Counting only
+`ts >= 2026-12-09T08:46:17.000Z` and `ts < 2026-12-16T08:46:17.000Z`:
+
+| Measure | Published | Measured | Result |
+| --- | --- | --- | --- |
+| In-window rows | 23 | 23 | Reproduced |
+| First timestamp | 2026-12-10T17:47:57.250Z | 2026-12-10T17:47:57.250Z | Reproduced |
+| Last timestamp | 2026-12-15T15:16:59.397Z | 2026-12-15T15:16:59.397Z | Reproduced |
+
+**OBSERVED, outside the window and not added to it.** Two rows of the same step follow the
+interval's end, both before the extract's end: 2026-12-19T14:48:38.172Z (PR 22865, `error` is a
+failed `gh api` pull read ending `UND_ERR_SOCKET other side closed`) and
+2026-12-23T06:53:19.529Z (PR 23376, `exit_code: 1`). The other 40 extracted rows precede the
+interval (23 + 2 + 40 = 65).
+
+**COULDN'T-VERIFY.** The host ledger itself was not opened, so these counts rest on the staged
+extract being complete for its selection.
+
+## MEASURED ROW GROUPS
+
+**OBSERVED.** Regrouping the 23 in-window rows by field presence and value of `reason`,
+`exit_code` and `error` gives exactly two groups. Both published groups are reproduced.
+
+| Group | `reason` | `exit_code` | `error` | Rows | Distinct PRs | First | Last |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A | absent | 2 | absent | 18 | 13 | 2026-12-10T17:47:57.250Z | 2026-12-15T15:16:59.397Z |
+| B | absent | absent | `This operation was aborted` | 5 | 4 | 2026-12-11T15:03:33.108Z | 2026-12-14T03:02:34.207Z |
+
+The two groups share no PR: 17 distinct PRs in total.
+
+- Group A, one row each unless counted: 21994, 22014, 22022, 22069, 22099, 22146, 22167,
+  22173 (4), 22228, 22239 (2), 22266, 22279 (2), 22348.
+- Group B: 22033, 22077, 22201, 22209 (2).
+
+**INFERRED.** The group A per-PR counts match the four exit-code-2 dispositions tabulated above
+(13 + 2 + 2 + 1 = 18).
+
+**COULDN'T-VERIFY.** The extract holds only the failure step, not the `review.*` companion rows.
+The dispositions, including the 13 stale-code refusals on nine PRs, are therefore not reproduced
+here, and neither is any cause.
+
+## RECOVERED CONTRACT CHECK
+
+**COULDN'T-VERIFY.** The pinned blob `c27df989ab5d289131466870c1bb89adc1b3b455` was not re-read,
+so its three acceptance criteria were **not** compared with the CONTRACT MATRIX in this run.
+
+**OBSERVED.** One fetch was attempted,
+`gh api repos/craigoley/remudero-ops/git/blobs/c27df989ab5d289131466870c1bb89adc1b3b455`. The
+host's deny-floor hook refused it before it ran (the 180 s floor between read-shaped `gh` calls,
+W1-T3275) and it was not retried. The object is also not in this repository's local git store.
+
+The matrix's wording therefore still rests on the earlier inspection's read alone. This is
+neither a confirmed match nor a mismatch.
+
+## MEASURED READ SOURCES
+
+**OBSERVED.** The reader's own tally, from the staged summary:
+
+- `sourcesRead`: 1 live, 0 plain, 338 gzip.
+- `unreadArchives`: empty. No unread archive is reported, so the tally names no coverage gap of
+  that kind.
+- `newestTs`: 2026-12-23T06:53:19.529Z. This is the newest **selected** row, not the newest row
+  in the ledger.
+
+**OBSERVED, from source at `31b076710f924abfad39a8a0ac91c751eaac673f`.**
+[`openLedgerUnion`](../../src/lib/ledger-union.ts) does not open, or count, a rotation whose
+filename stamp precedes the requested window start. Its step filter discards lines inside an
+opened file; no step-manifest skip of whole files was found on the path
+[`stageLedgerEvidence`](../../src/lib/ledger-evidence.ts) uses by default.
+
+**INFERRED.** The gzip tally of 338 against the published 581 reflects which files the reader
+selected, chiefly that date cut, and is not evidence of unread archives. The two tallies count
+different selections and are not comparable as coverage.
+
+**COULDN'T-VERIFY.** The archive inventory was not listed, so the number of skipped rotations,
+and whether the running daemon's code matches this source, are unknown.
