@@ -42,7 +42,8 @@ import { basename, delimiter, dirname, join, posix, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { parseArgs } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+// By its file, as src/lib/typescript-scanner.ts explains: the daemon's bundle hoists this import to its own start.
+import { createScanner, SyntaxKind } from "../node_modules/typescript/dist/ast/index.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { git } from "./lib/git.mjs";
 // A static import keeps the codemod an ES module: require()-ing it under tsx compiles it as
@@ -1863,6 +1864,14 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "test/rules/a-newer-proof-discrimination-run-cancels-the-older-one.test.ts",
     ].includes(p)) && readHead?.("test/rules/a-newer-proof-discrimination-run-cancels-the-older-one.test.ts") != null,
     remedy: "keep proof-discrimination-gate.yml's per-PR concurrency group with cancel-in-progress, its four pull_request trigger types and its 20-minute bound" },
+  // W1-T18572: a suite that follows imports by reading files has to say where it starts. A fixture tree that never had the
+  // suite starts no child.
+  { testFile: "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts",
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      "src/lib/affected-suites.ts", "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts",
+    ].includes(p) || (/^test\/.*\.test\.ts$/.test(p) && /\bruntimeSpecifiers\s*\(|\.[mc]?js\$\//.test(readHead?.(p) ?? "")))
+      && readHead?.("test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts") != null,
+    remedy: "name the files where the suite's import walk starts in a `// @census-closure: src/lib/x.ts` line, or `none` with the reason" },
   { testFile: "test/rules/the-root-scratch-ignore-stays-root-only.test.ts",
     trigger: ({ changed }) => changed.some((p) => [".gitignore", "scripts/census-precheck.mjs",
       "test/rules/the-root-scratch-ignore-stays-root-only.test.ts"].includes(p)),
@@ -2205,6 +2214,7 @@ export const PRECHECK_PARITY = {
   "test/authority-ratchet.test.ts": { run: "census:authority" },
   "test/no-shallowing-of-the-canonical-checkout.test.ts": { run: "census:no-shallowing" },
   "test/no-draft-pull-request-ever-sits-on-the-board.test.ts": { run: "census:no-draft-pr" },
+  "test/enforcement-data-carveout.test.ts": { run: "census:enforcement-data-carveout" },
   ...Object.fromEntries(PRECHECK_ADDITIONAL_RUNS.map((m) => [m.testFile, { run: m.script }])),
   ...Object.fromEntries(PRECHECK_TRIGGERED_SUITES.map((m) => [m.testFile, { run: m.script }])),
   ...Object.fromEntries(PRECHECK_PATH_TRIGGERED_SUITES.map((m) => [m.testFile, { modeled: evaluateAdmittedCensusSuites }])),

@@ -28,6 +28,12 @@ import {
   ledgerExceedsRotationCeiling,
   rotateLedger,
 } from "#src/lib/ledger.js";
+import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
+import type { Clock } from "#src/lib/clock.js";
+import type { GardenerDeps } from "#src/lib/gardener.js";
+import { parseTasksFromYaml } from "#src/lib/plan.js";
+import { buildQueueJudgeSources, queueJudgeInventory } from "#src/lib/queue-judge-gardener.js";
+import { OPENWEIGHT_MAX_COMPLETION_TOKENS } from "#src/lib/worker-provider.js";
 import { dispatchesWithoutNewOwnedPr, isDispatchBreakerTripped, readLedgerLines } from "#src/lib/status.js";
 import { DEFAULT_SWEEP_POLICY, runCreditBackfill, runSweep, type OpenPrView } from "#test/helpers/sweep-test.js";
 import * as sweepModule from "#test/helpers/sweep-test.js";
@@ -40,6 +46,8 @@ import { alreadyFiledForSignature } from "#src/lib/coverage-improvement.js";
 import { parseWhitelistedProof, narrowNameFilteredArgs, REVIEW_CLAIM_SETTLING_STEPS } from "#src/lib/review.js";
 import { pendingClaimHeldByAnotherRun } from "#src/cli/commands/review.js";
 import { verifyStalledTask, type StallEvidence } from "#src/lib/stall-verifier.js";
+import { affectedSelectionOrFull, readAffectedSuitesInput } from "#src/lib/affected-suites.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 // ── W1-T209: "the ledger grows unbounded with no archival, and any rotation that hides a
@@ -83,25 +91,25 @@ function noiseLine(n: number): string {
 // `.step === "..."` (or a new `case "...":` in a `switch (line.step)`) without updating
 // DECISION_RELEVANT_LEDGER_STEPS fails HERE, rather than shipping a breaker/dedup that
 // silently resets on the next rotation. ───────────────────────────────────────────────────
-test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_RELEVANT_LEDGER_STEPS is derived from consumers", () => {
-  // Every file this module's own doc names as reading a ledger `step` to decide something
-  // (the dispatch breaker, escalation/credit/ratify/sweep dedup, the fix-strike amnesty
-  // regime, and the review verdict-stability / capped-override reads).
-  const consumerFiles = [
-    "../src/lib/status.ts",
-    "../src/run-task.ts",
-    "../src/lib/sweep.ts",
-    "../src/lib/inbox.ts",
-    "../src/lib/ops.ts",
-    "../src/lib/drain.ts",
-    "../src/lib/review.ts",
-    "../src/lib/stall-verifier.ts",
-    "../src/lib/restart-cycle.ts",
-    "../src/lib/headroom-recovery.ts", // W1-T14450: buildHeadroomRecoveryCandidates skips escalations a daemon.headroom_reserve.retired row closed.
-    "../src/lib/plan.ts", // W1-T13940: newestLedgerTaskAnswer releases a needs_input task from a panel.question_answered row.
-    "../src/lib/main-health-rung.ts",
-  ];
+// Every file this module's own doc names as reading a ledger `step` to decide something
+// (the dispatch breaker, escalation/credit/ratify/sweep dedup, the fix-strike amnesty
+// regime, and the review verdict-stability / capped-override reads).
+const consumerFiles = [
+  "src/lib/status.ts",
+  "src/run-task.ts",
+  "src/lib/sweep.ts",
+  "src/lib/inbox.ts",
+  "src/lib/ops.ts",
+  "src/lib/drain.ts",
+  "src/lib/review.ts",
+  "src/lib/stall-verifier.ts",
+  "src/lib/restart-cycle.ts",
+  "src/lib/headroom-recovery.ts", // W1-T14450: buildHeadroomRecoveryCandidates skips escalations a daemon.headroom_reserve.retired row closed.
+  "src/lib/plan.ts", // W1-T13940: newestLedgerTaskAnswer releases a needs_input task from a panel.question_answered row.
+  "src/lib/main-health-rung.ts",
+];
 
+test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_RELEVANT_LEDGER_STEPS is derived from consumers", () => {
   // VERIFIED non-deciding despite living in a deciding-reader file: status.ts's
   // deriveRunState reads these only to label a cosmetic phase/elapsedMs for the
   // board/status display. daemon.ts's reconstructOrphan proves they never gate a real
@@ -121,7 +129,7 @@ test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_R
   // mainRepairRecordsFromLedger also compares against this named step.
   const discovered = new Set<string>([sweepModule.MAIN_INHERITED_RED_STEP]);
   for (const rel of consumerFiles) {
-    const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
+    const src = readFileSync(join(REPO_ROOT, rel), "utf8");
     for (const m of src.matchAll(equalityRead)) {
       // `typeof row.step === "string"` validates a row shape; it does not consult a ledger
       // step to make a decision. The source census must not turn that type guard into a literal
@@ -148,6 +156,21 @@ test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_R
   );
 });
 
+// The census above reads its consumers as text. The affected-suite selector finds such a read by a repository path in
+// quotes, so the list holds plain paths: as "../src/..." it was not found, and a new step read skipped this suite.
+test("W1-T18544 criterion 1: a change to any one file the retained-step check reads selects this suite in the short run", () => {
+  // The real tree's input, cut to this suite and its consumers: the whole graph costs 2 s for each file.
+  const suite = "test/ledger-rotation.test.ts";
+  const tree = readAffectedSuitesInput(REPO_ROOT, consumerFiles, { symbolSuites: [] });
+  const files = new Map([...tree.files].filter(([path]) => path === suite || consumerFiles.includes(path)));
+  const input = { ...tree, files, selectorEdges: new Map<string, string>() };
+  for (const file of consumerFiles) {
+    const selection = affectedSelectionOrFull([file], () => input);
+    assert.equal(selection.fullRun, false, `${file}: ${selection.reasons[0]}`);
+    assert.ok(selection.narrow?.includes(suite), `a change to ${file} must select this suite`);
+  }
+});
+
 // The literal census above cannot see named step constants. Inspect the consumer's
 // exported receipt population at runtime; the real rotation tests exercise its decisions.
 test("security decision receipts exported by the consumer belong to the live retention core", () => {
@@ -156,6 +179,86 @@ test("security decision receipts exported by the consumer belong to the live ret
   for (const [name, step] of declared) {
     assert.equal(typeof step, "string", `${name} names a ledger receipt`);
     assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has(step as string), `${step} is consumed by the live-only sweep and must survive rotation`);
+  }
+});
+
+// W1-T15361: the queue judge reads its carry marker through the non-exported constant PACKS_LEFT_OUT_STEP, so the
+// literal census above cannot see it. Drive a pass whose prompt bound leaves packs out and take the step it WRITES, and
+// the step its carry read asks the ledger for: a rename of the constant then moves both, and this test with them.
+async function queueJudgePacksLeftOutStep(t: TestContext): Promise<string> {
+  const root = ownedFixtureDir(t, "queue-judge-carry").dir;
+  const shard = ["A", "B"].map((n) => [
+    `- id: W1-TCARRY${n}`, `  title: "task ${n}"`, "  repo: remudero", "  depends_on: []", "  type: implement", "  verify: auto", "  risk: low",
+    "  files:", `    - src/${n}.ts`, "  status: queued", "  attempts: 0", "",
+  ].join("\n")).join("");
+  const rel = "plan/tasks.d/carry.yaml";
+  mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
+  mkdirSync(join(root, "state"), { recursive: true });
+  writeFileSync(join(root, rel), shard);
+  const all = parseTasksFromYaml(shard, rel);
+  const now = Date.parse("2026-10-26T12:00:00.000Z");
+  const clock: Clock = { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() };
+  const logged: Array<{ step: string; extra: Record<string, unknown> }> = [];
+  const asked: string[][] = [];
+  const deps: GardenerDeps = {
+    stateDir: join(root, "state"), repoRoot: root, clock, seed: 1,
+    log: (step, extra = {}) => { logged.push({ step, extra }); },
+    escalate: () => "https://example.test/issues/1",
+    openWorkspace: () => { throw new Error("no checkout is opened by an inventory"); },
+  };
+  const sources = buildQueueJudgeSources(deps, {
+    clock, plan: () => ({ open: all, all, shards: new Map(all.map((t) => [t.id, rel])) }), readShard: (r) => readFileSync(join(root, r), "utf8"),
+    ledger: (steps) => { asked.push([...steps]); return []; },
+    incidents: () => [], openPrNumbers: () => new Set(), filingDates: () => new Map(), history: () => [],
+    churn: () => 99, credited: () => 0,
+    promptWindow: () => ({ tokens: OPENWEIGHT_MAX_COMPLETION_TOKENS + 1, model: "test-model" }),
+    judgeText: async () => '{"moves":[]}',
+  });
+  // The bound is so tight that no pack fits, so the pass also reports itself unavailable; what it recorded first is the subject.
+  await assert.rejects(queueJudgeInventory(sources, deps), (error: unknown) => /no evidence pack fits the prompt bound/.test(String((error as Error).message)));
+  const written = logged.filter((l) => Array.isArray(l.extra.task_ids) && typeof l.extra.left_out === "number");
+  assert.equal(written.length, 1, "positive control: the pass left packs out and recorded them under one step");
+  const step = written[0]!.step;
+  assert.ok(asked.some((steps) => steps.length === 1 && steps[0] === step), "the carry read asks the ledger for the very step the pass writes");
+  return step;
+}
+
+test("the queue judge named packs-left-out step is retained", async (t) => {
+  const step = await queueJudgePacksLeftOutStep(t);
+  assert.equal(step, "queue_judge.packs_left_out", "the constant still names the carry marker");
+  assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has(step), `${step} is read by the queue judge's carry and must survive rotation`);
+});
+
+test("the newest queue-judge packs-left-out row survives ledger rotation", async (t) => {
+  const step = await queueJudgePacksLeftOutStep(t);
+  const dir = tmpDir();
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    const row = (ts: string, ids: string[]) => ({ run_id: `queue-judge-${ts}`, task_id: "queue-judge", step, ts, task_ids: ids });
+    writeFileSync(
+      ledgerPath,
+      [row("2026-01-01T00:00:00.000Z", ["W1-OLD"]), row("2026-01-02T00:00:00.000Z", ["W1-NEWEST"])].map((r) => JSON.stringify(r)).join("\n") + "\n" +
+        noiseBlock(300),
+    );
+
+    assert.ok(ledgerExceedsRotationCeiling(ledgerPath, 4_000), "test setup sanity: padded past the ceiling");
+    const result = rotateLedger(ledgerPath, { ceilingBytes: 4_000 });
+    assert.equal(result.rotated, true);
+
+    const live = readLedgerLines(ledgerPath).filter((l) => l.step === step);
+    assert.ok(live.some((l) => (l.task_ids as string[])[0] === "W1-NEWEST"), "the newest carry row must remain in the live ledger");
+    assert.ok(!readLedgerLines(ledgerPath).some((l) => l.step === "ci.polling"), "the rotation really removed ordinary rows");
+
+    // The queue judge's own read: the ledger union, newest row by ts.
+    const read = readLedgerUnionRecordsSync(dir, { step: [step], refuseIncomplete: true });
+    assert.equal(read.ok, true);
+    const newest = read.rows.reduce<Record<string, unknown> | undefined>(
+      (a, r) => (a === undefined || String(r.ts) >= String(a.ts) ? r : a),
+      undefined,
+    );
+    assert.deepEqual(newest?.task_ids, ["W1-NEWEST"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

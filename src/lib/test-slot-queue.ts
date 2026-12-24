@@ -33,7 +33,7 @@ export interface TestSlotTicket {
   heartbeatAt: string;
   /** The poll interval this waiter really beats at; a foreign ticket's staleness bound is derived from it. */
   heartbeatIntervalMs: number;
-  /** W1-T18020: true for a review proof, which goes ahead of other waiting work. The WRITER says so, never a reader from
+  /** W1-T18020: true for a review proof, and for a check a merge waits for (W1-T18592), which go ahead of other waiting work. The WRITER says so, never a reader from
    *  the label: a waiter on older code then never sees this order while its peers follow it, so no line stands still. */
   reviewProof?: true;
   /** W1-T18129: when this waiter's turn in the CPU line counts from, where that is before it arrived; the line reads it. */

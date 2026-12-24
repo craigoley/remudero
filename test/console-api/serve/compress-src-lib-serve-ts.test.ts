@@ -84,3 +84,40 @@ test("W1-T10905: comment compression preserves executable code: current PR-base 
   assert.notEqual(snapshot("function f() { return 1; }").astDigest,
     snapshot("function f() { return\n1; }").astDigest);
 });
+
+// W1-T18452 retires once its own title reaches the merge base: this file predates the task, so
+// compressionPinBase alone would never arm the comparison. A git failure throws.
+function w1T18452Snapshots() {
+  const sourcePath = "src/lib/serve.ts";
+  const git = (args: string[]) => {
+    const result = spawnSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    assert.equal(result.status, 0, `git ${args[0]} failed: ${result.error ?? result.stderr}`);
+    return result.stdout;
+  };
+  const base = git(["merge-base", "origin/main", "HEAD"]).trim();
+  if (git(["show", `${base}:test/console-api/serve/compress-src-lib-serve-ts.test.ts`])
+    .includes('test("W1-T18452: the compressed file keeps its executable tokens"')) return undefined;
+  return {
+    previous: snapshot(git(["show", `${base}:${sourcePath}`])),
+    actual: snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8")),
+  };
+}
+
+test("W1-T18452: the compressed file keeps its executable tokens", () => {
+  const pair = w1T18452Snapshots();
+  if (pair === undefined) return;
+  assertSameTokens(pair.actual.tokens, pair.previous.tokens, "all executable tokens survive compression");
+  assert.equal(pair.actual.astDigest, pair.previous.astDigest, "syntax and automatic semicolon insertion survive");
+});
+
+test("W1-T18452: comment compression preserves executable code", (t) => {
+  const pair = w1T18452Snapshots();
+  if (pair === undefined) return;
+  const { previous, actual } = pair;
+  t.diagnostic(`comments: ${previous.commentLines} -> ${actual.commentLines} lines; ` +
+    `${previous.commentBytes} -> ${actual.commentBytes} bytes`);
+  assertSameTokens(actual.tokens, previous.tokens, "all executable tokens survive compression");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax and automatic semicolon insertion survive");
+  assert.ok(actual.commentLines > 0 && actual.commentLines < previous.commentLines, "comment lines decrease");
+  assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
+});

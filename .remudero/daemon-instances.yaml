@@ -155,8 +155,9 @@ instances:
     project: remudero
     github_repo: craigoley/v0-word-archipelago
     escalation_repository: craigoley/remudero-ops
-    # W1-T17908 — joins as a shadow instance (operator ask 2026-12-22: "onboard v0-word-archipelago").
-    mode: shadow
+    # W1-T18035 — PROMOTED TO LIVE (operator ruling 2026-12-23: Word Isles goes live). Host step, an operator act after this
+    # merges: set this row of /etc/remudero/daemon-instances.yaml to `mode: live`, then restart the daemon.
+    mode: live
     container_name: remudero-wordisles-daemon
     state_dir: /mnt/rmd/remudero-wordisles-state
     claude_dir: /home/craigoleyagent/.claude

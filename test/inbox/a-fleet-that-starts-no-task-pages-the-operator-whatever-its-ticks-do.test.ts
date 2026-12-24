@@ -8,14 +8,16 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync, rmSync } from "node:fs";
+import { dirname } from "node:path";
 import { test } from "node:test";
 
 import {
-  noStartBound, runDaemon, type DaemonDeps, type DaemonKick, type NoTaskStartedClearedInfo, type NoTaskStartedInfo,
+  noStartBound, readRestartHistoryLines, runDaemon, type DaemonDeps, type DaemonKick, type NoTaskStartedClearedInfo, type NoTaskStartedInfo,
 } from "#src/lib/daemon.js";
 import { escalateNoTaskStarted, escalateNoTaskStartedCleared } from "#src/lib/escalation-catalogue.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import { isRecyclePauseDetail } from "#src/lib/fleet-control.js";
+import { rotateLedger } from "#src/lib/ledger.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -70,6 +72,10 @@ interface FleetOpts {
   core?: readonly string[];
   /** Tasks whose status is blocked, so no tick may dispatch them. */
   blocked?: readonly string[];
+  /** Queued tasks of another repository, in the same plan. */
+  foreign?: readonly string[];
+  /** Tasks whose record says done though nothing credits a merge. */
+  closed?: readonly string[];
   /** Core run children in flight at boot; they never settle. */
   adopted?: readonly string[];
   /** A managed-target job: "closed" comes back refused without a dispatch, so its tick ends in the W1-T10799 branch. */
@@ -80,6 +86,8 @@ interface FleetOpts {
   wipLimit?: number;
   openPrCount?: number;
   seed?: readonly Row[];
+  /** The boot's read of the archives and the live file; absent leaves the daemon with the live rows. */
+  history?: () => readonly string[];
   /** false leaves onNoTaskStarted and its cleared half unwired. */
   wired?: boolean;
   pageThrows?: boolean;
@@ -106,9 +114,11 @@ async function fleet(opts: FleetOpts) {
     sleep: async () => {},
     refreshMerged: () => (id: string) => done.has(id),
     checkFreshness: () => ({ stale: false }),
+    targetRepo: "remudero",
     checkStop: () => (tick > opts.ticks ? "test tick cap" : undefined),
     ...(opts.pause !== undefined ? { checkPause: () => opts.pause } : {}),
     readLedgerLines: () => { calls.ledgerReads++; return ledger.map((row) => JSON.stringify(row)); },
+    ...(opts.history ? { readRestartHistory: opts.history } : {}),
     adoptRunChildren: () => adopted,
     isOpenPr: () => { calls.isOpenPr++; return undefined; },
     isIndependentFailureBlocked: () => tick < (opts.filteredUntilTick ?? 0),
@@ -144,7 +154,9 @@ async function fleet(opts: FleetOpts) {
     }),
   } as unknown as DaemonDeps;
   const tasks = [...(opts.adopted ?? []), ...(opts.core ?? [])].map((id) => task(id))
-    .concat((opts.blocked ?? []).map((id) => task(id, "blocked")));
+    .concat((opts.blocked ?? []).map((id) => task(id, "blocked")))
+    .concat((opts.closed ?? []).map((id) => task(id, "done")))
+    .concat((opts.foreign ?? []).map((id) => ({ ...task(id), repo: "wreckterra" })));
   const summary = await runDaemon(plan(tasks), deps,
     { laneCount: opts.laneCount, max: 40, pollIntervalMs: 1000, ...(opts.wipLimit !== undefined ? { wipLimit: opts.wipLimit } : {}) });
   const noStartRows = rows.filter((r) => r.step.startsWith("dispatch.no_start."));
@@ -213,6 +225,37 @@ test("W1-T14608 criterion 1: every tick ends in the idle branch with the dispatc
   assert.ok(run.rows.some((r) => r.tick === 5 && r.step === "dispatch.selection_timing"), "the ticks reached core selection");
   const info = assertOnePageAtTickSix(run);
   assert.equal(info.endStep, "daemon.idle", "the page names the idle branch that ended the newest tick");
+});
+
+test("W1-T18418 a daemon with only another repository's tasks queued pages nothing", async () => {
+  // Ops 6137: the ops daemon had no task of its own left, and paged "2284 dispatchable task(s)", all of them core's.
+  const run = await fleet({ ticks: 12, laneCount: 1, foreign: ["F1", "F2", "F3"] });
+  assert.ok(run.rows.some((r) => r.step === "dispatch.selection_timing"), "the ticks reached selection");
+  assert.deepEqual([run.pages, run.noStartRows, run.started], [[], [], []]);
+});
+
+test("W1-T18676 a daemon whose only task left is closed on its record pages nothing", async () => {
+  // Ops 7118: the site daemon paged "1 dispatchable task(s)". It was PORTAL-T102, done on its record and never credited.
+  const run = await fleet({ ticks: 12, laneCount: 1, closed: ["C1"] });
+  assert.ok(run.rows.some((r) => r.step === "dispatch.selection_timing"), "the ticks reached selection");
+  assert.deepEqual([run.pages, run.noStartRows, run.started], [[], [], []]);
+});
+
+test("W1-T18676 a stalled daemon's page counts the task held by a failure and not the closed one", async () => {
+  const run = await fleet({ ticks: 12, laneCount: 1, core: ["A1"], closed: ["C1", "C2"], filteredUntilTick: Infinity });
+  assert.equal(assertOnePageAtTickSix(run).dispatchable, 1);
+});
+
+test("W1-T18418 a stalled daemon's page counts only the tasks of its own repository", async () => {
+  const run = await fleet({ ticks: 12, laneCount: 1, core: ["A1"], foreign: ["F1", "F2", "F3"], filteredUntilTick: Infinity });
+  assert.equal(assertOnePageAtTickSix(run).dispatchable, 1);
+  const fx = scratch();
+  try {
+    const gw = gateway();
+    await escalateNoTaskStarted(INFO, { owner: "o", repo: "remudero-ops", ledgerPath: fx.path, runId: "daemon-run", issues: gw.issues });
+    assert.match(gw.created[0]!.body, /The remudero-ops daemon is live/);
+    assert.match(gw.created[0]!.body, /Read the remudero-ops daemon's rows/);
+  } finally { fx.cleanup(); }
 });
 
 test("W1-T14608 criterion 2: noStartBound is the p90 (nearest rank) of the newest 50 started-task gaps within 7 days", () => {
@@ -373,4 +416,50 @@ test("W1-T14608 criterion 3: with onNoTaskStarted not wired the daemon makes the
       assert.ok(wired.calls.isOpenPr > 0, "wired, it runs past the bound");
     }
   }
+});
+
+const daemonRow = (step: "daemon.boot" | "daemon.idle_starved.enter", beforeMin: number): Row =>
+  ({ ts: iso(T0 - beforeMin * MIN), run_id: "D-1", task_id: "DAEMON", step });
+/** The newest task started two hours ago, and the daemon has run these minutes since. */
+const beforeWake = startedTasks(10, 20 * MIN, T0 - 120 * MIN);
+const waking = (...rows: Row[]) =>
+  fleet({ ticks: 12, laneCount: 1, core: ["A1"], filteredUntilTick: Infinity, seed: [...beforeWake, ...rows] });
+
+test("W1-T18392: a daemon that wakes from a park is not reported for the time it was parked", async () => {
+  assert.deepEqual((await waking()).pages.map((p) => p.tick), [3], "the control: two hours with no park are reported at once");
+  const run = await waking(daemonRow("daemon.idle_starved.enter", 120), daemonRow("daemon.boot", 0));
+  assert.deepEqual(run.pages.map((p) => p.tick), [6], "only the 20 minutes after the wake reach the bound");
+  assert.equal(run.pages[0]!.info.lastStartAt, iso(T0 - 120 * MIN), "the report still names the real last start");
+  const wakeRowLost = await waking(daemonRow("daemon.idle_starved.enter", 120));
+  assert.deepEqual(wakeRowLost.pages.map((p) => p.tick), [6]);
+
+  // A rotation during the sleep archives the park row and leaves the task starts in the live file.
+  const s = scratch();
+  try {
+    for (const row of [...beforeWake, daemonRow("daemon.idle_starved.enter", 118), daemonRow("daemon.boot", 60),
+      daemonRow("daemon.idle_starved.enter", 57)]) s.append(row);
+    const ceilingBytes = 64 * 1024;
+    s.append({ ...daemonRow("daemon.boot", 90), step: "daemon.tick", filler: "x".repeat(ceilingBytes) });
+    assert.equal(rotateLedger(s.path, { ceilingBytes, smoothingWindowMs: 0, now: () => new Date(T0 - 10 * MIN) }).rotated, true);
+    s.append(daemonRow("daemon.boot", 0));
+    const live = s.rows();
+    assert.equal(live.some((row) => row.step === "daemon.idle_starved.enter"), false, "the live file no longer holds a park");
+    assert.equal(live.filter((row) => row.step === "run.start").length, 11, "and it still holds every task start");
+    const wake = { ticks: 12, laneCount: 1, core: ["A1"], filteredUntilTick: Infinity, seed: live };
+    assert.deepEqual((await fleet(wake)).pages.map((p) => p.tick), [3], "the control: without the archives the sleep is reported");
+    const rotated = await fleet({ ...wake, history: () => readRestartHistoryLines(dirname(s.path), T0) });
+    assert.deepEqual(rotated.pages.map((p) => p.tick), [5], "the five minutes awake before the two parks still count");
+  } finally { s.cleanup(); }
+});
+
+test("W1-T18392: a daemon that keeps waking and parking without starting its task is still reported", async () => {
+  const run = await waking(
+    daemonRow("daemon.idle_starved.enter", 110), daemonRow("daemon.boot", 60),
+    daemonRow("daemon.idle_starved.enter", 50), daemonRow("daemon.boot", 0));
+  assert.deepEqual(run.pages.map((p) => p.tick), [3], "ten minutes awake before each park add up to the bound");
+});
+
+test("W1-T18392: a restart without a park, or a park before the newest started task, takes nothing off the clock", async () => {
+  assert.deepEqual((await waking(daemonRow("daemon.boot", 30), daemonRow("daemon.boot", 0))).pages.map((p) => p.tick), [3]);
+  assert.deepEqual((await waking(daemonRow("daemon.idle_starved.enter", 500), daemonRow("daemon.boot", 400))).pages.map((p) => p.tick), [3]);
 });

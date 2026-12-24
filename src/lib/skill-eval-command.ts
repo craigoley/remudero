@@ -191,7 +191,16 @@ export async function evaluateStagedSkillDraft(proposalId: string, approval: Ski
   // would date it after the stamp, so a partial read refuses rather than draws.
   const unread: string[] = [];
   const rows: Record<string, unknown>[] = [];
-  for await (const row of (input.readLedger ?? readCorpusRows)(input.stateDir(), (path) => unread.push(path))) rows.push(row);
+  for await (const row of (input.readLedger ?? readCorpusRows)(input.stateDir(), (path) => unread.push(path))) {
+    // W1-T18445: this read takes minutes, and a container recycle waits for the process that does it.
+    if (input.control?.signal?.aborted) {
+      const cancelledDetail = String(input.control.signal.reason);
+      write(SKILL_EVAL_STEPS.cancelled, { detail: cancelledDetail });
+      print(`skill-eval: cancelled ${proposalId} while it read the ledger: ${cancelledDetail}`);
+      return { ...ended(2, true), cancelledDetail };
+    }
+    rows.push(row);
+  }
   if (unread.length > 0) return refuse(2, "ledger-unreadable", `unread ledger source(s): ${unread.join(", ")}`);
   const tasks = input.loadPlanTasks();
   const taskById = new Map(tasks.map((task) => [task.id, task]));

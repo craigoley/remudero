@@ -551,7 +551,7 @@ test("check-proof refuses --repo when its owner/name value is missing or malform
 test("a check-proof base never expands an ambiguous title without the full-suite opt-in", () => {
   // The proof child may run inside the reviewer's bwrap sandbox, where only its own cwd (the base
   // worktree) and a throwaway HOME are writable: a marker at a host /tmp path is invisible there, so
-  // the positive control could never observe it. The unrelated suite therefore writes a RELATIVE
+  // this test could never observe it. The unrelated suite therefore writes a RELATIVE
   // marker (its cwd is the base worktree), and the test pins each base worktree's directory through
   // `makeDir` and keeps it past the verb's own teardown (`removeWorktree` no-op) to read it back.
   const MARKER = "unrelated-suite-loaded.marker";
@@ -572,18 +572,32 @@ test("a check-proof base never expands an ambiguous title without the full-suite
     "test/proof.test.ts": `import { test } from "node:test"; test(${JSON.stringify(title)}, () => {});\n`,
   });
   try {
-    const refused = pinnedBase();
-    const result = runCheckProof(["--base", "HEAD~1", "unit test:", title], repo, { baseBlobDeps: refused.baseBlobDeps });
-    assert.equal(result.code, CHECK_PROOF_EXIT.pass, "the head verdict remains distinct from unknown base evidence");
+    // W1-T18474: the base declares one title built from a variable, so its file runs, and only that file.
+    const narrowed = pinnedBase();
+    const result = runCheckProof(["--base", "HEAD~1", "unit test:", title], repo, { baseBlobDeps: narrowed.baseBlobDeps });
+    assert.equal(result.code, CHECK_PROOF_EXIT.pass, result.out);
     assert.equal(existsSync(join(baseDirs[0]!, "test", "unrelated.test.ts")), true, "the base worktree really holds the unrelated suite");
-    assert.equal(existsSync(refused.marker), false, "the base must not import an unrelated suite without explicit opt-in");
-    assert.match(result.out, /base:.*UNKNOWN.*unresolvable/);
-    assert.match(result.out, /discrimination: unknown/);
-    assert.match(result.out, /--allow-full-suite/);
-    const optedIn = pinnedBase();
-    const allowed = runCheckProof(["--allow-full-suite", "--base", "HEAD~1", "unit test:", title], repo, { baseBlobDeps: optedIn.baseBlobDeps });
-    assert.equal(allowed.code, CHECK_PROOF_EXIT.pass, allowed.out);
-    assert.equal(existsSync(optedIn.marker), true, `positive control: explicit opt-in still executes the bounded two-file fixture pool\n${allowed.out}`);
+    assert.equal(existsSync(narrowed.marker), false, "the base must not import an unrelated suite without explicit opt-in");
+    assert.match(result.out, /base:\s+no-match/);
+    assert.match(result.out, /discrimination: discriminates/);
+    execFileSync(process.execPath, ["--import", "tsx", "test/unrelated.test.ts"], { cwd: baseDirs[0]!, stdio: "ignore" });
+    assert.equal(existsSync(narrowed.marker), true, "positive control: a run of the unrelated suite does leave its marker");
+
+    // With no test folder to search, nothing says which files could hold the title, so the base is refused.
+    const unsearchable = pinnedBase();
+    const refused = runCheckProof(["--base", "HEAD~1", "unit test:", title], repo, {
+      baseBlobDeps: {
+        ...unsearchable.baseBlobDeps,
+        addWorktree: (from, to, revision) => {
+          git(from, "worktree", "add", "--quiet", "--force", "--detach", to, revision);
+          rmSync(join(to, "test"), { recursive: true });
+        },
+      },
+    });
+    assert.equal(refused.code, CHECK_PROOF_EXIT.pass, "the head verdict remains distinct from unknown base evidence");
+    assert.match(refused.out, /base:.*UNKNOWN.*unresolvable/);
+    assert.match(refused.out, /discrimination: unknown/);
+    assert.match(refused.out, /--allow-full-suite/);
   } finally {
     rmSync(repo, { recursive: true, force: true });
     for (const dir of baseDirs) rmSync(dir, { recursive: true, force: true });

@@ -10,6 +10,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_STOP_BYTES, logRequestChildRunner } from "#src/lib/log-request-answers.js";
+import { readLedgerKeyManifest } from "#src/lib/ledger-key-manifest.js";
 import { fieldNameRefusal, logRequestGuide, parseLogRequest, renderLogAnswer, type LogRequestAnswer } from "#src/lib/log-request.js";
 import { answerLogRequests, logRequestChildMain } from "#src/log-request-child.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -192,6 +193,24 @@ test("W1-T18063: the guide's example is a request the form accepts", () => {
 const CHILD = fileURLToPath(import.meta.resolve("#src/log-request-child.js"));
 const COUNT = JSON.stringify({ instance: "core", form: "count", per: "day", since: SINCE, steps: ["build.done"] });
 
+/** The names in a child's environment that its runner should not have passed. Node itself adds NODE_V8_COVERAGE, a folder
+ *  name, to every child of a run with coverage. */
+const namesBeyondTheChildsOwn = (env: NodeJS.ProcessEnv): string[] =>
+  Object.keys(env).filter((k) => !["PATH", "HOME", "TMPDIR", "LANG", "TZ", "NODE_V8_COVERAGE"].includes(k));
+
+test("W1-T18522 criterion 1: in a run with coverage the child gets Node's coverage folder and no other name", async (t) => {
+  const before = process.env.NODE_V8_COVERAGE;
+  t.after(() => { process.env.NODE_V8_COVERAGE = before ?? ""; });
+  const dir = ledger(t);
+  process.env.NODE_V8_COVERAGE = before || join(dir, "coverage");
+  let env: NodeJS.ProcessEnv = {};
+  const run = logRequestChildRunner({ entry: CHILD, stateDir: dir, env: { ...process.env, GH_TOKEN: "x" }, setPriority: () => {},
+    spawnChild: ((file: string, args: string[], o: { env: NodeJS.ProcessEnv }) => { env = o.env; return spawn(file, args, o as object); }) as unknown as typeof spawn });
+  assert.equal((await run([COUNT])).outcome, "answered");
+  assert.equal(env.NODE_V8_COVERAGE, process.env.NODE_V8_COVERAGE, "Node adds the folder itself");
+  assert.deepEqual(namesBeyondTheChildsOwn(env), []);
+});
+
 test("W1-T18063 criterion 4: a real child answers at the lowest priority with no credential in its environment", async (t) => {
   const dir = ledger(t);
   const started: { env?: NodeJS.ProcessEnv; nice?: number } = {};
@@ -202,7 +221,7 @@ test("W1-T18063 criterion 4: a real child answers at the lowest priority with no
   assert.ok(result.outcome === "answered", JSON.stringify(result));
   assert.equal(result.answers[0]!.read.rows, 3);
   assert.equal(started.nice, 19);
-  assert.deepEqual(Object.keys(started.env!).filter((k) => !["PATH", "HOME", "TMPDIR", "LANG", "TZ"].includes(k)), []);
+  assert.deepEqual(namesBeyondTheChildsOwn(started.env!), []);
   const refused = await run(["{}"]);
   assert.ok(refused.outcome === "failed" && /instance must name/.test(refused.why), JSON.stringify(refused));
 });
@@ -276,4 +295,31 @@ test("W1-T18374: an archive that a shorter request does not reach does not make 
     return one.request;
   });
   assert.deepEqual((await answerLogRequests(dir, asked)).map((a) => [a.read.unread, a.read.coldArchives, a.read.files]), [[1, 1, 2], [0, 0, 2]]);
+});
+
+test("W1-T18449 criterion 2: an archive known to hold no row of any request's window stays closed, and the answers do not change", async (t) => {
+  const done = (day: number, id: string): Row => row("build.done", at(1, 0, day), { run_id: id, outcome: "merged" });
+  const { dir } = writeLedger([done(22, "r-9")], { scope: t, rotations: [
+    { at: "2026-12-10T02:00:00.000Z", gz: true, rows: [done(10, "r-1"), row("fix.done", at(1, 30, 10), { run_id: "r-1" })] },
+    // Carried forward from the first archive, so the day asked about reaches into this one and it is read.
+    { at: "2026-12-11T02:00:00.000Z", gz: true, rows: [done(10, "r-1"), done(11, "r-2")] },
+    { at: "2026-12-15T02:00:00.000Z", gz: true, rows: [done(15, "r-3")] },
+    { at: "2026-12-20T02:00:00.000Z", rows: [done(20, "r-4")] },
+  ] });
+  const day = { form: "count", per: "day", steps: ["build.done"], since: "2026-12-10T00:00:00Z", until: "2026-12-11T00:00:00Z" };
+  const followed = { ...day, form: "next", per: undefined, then: { steps: ["build.done"], match: "run_id", within_minutes: 60 * 24 * 6 } };
+  const before = await ask(dir, day);
+  assert.deepEqual([before.read.files, before.read.rows, before.read.replayed], [5, 1, 1]);
+  const archives = readdirSync(dir).filter((name) => /^ledger\..+Z\.ndjson/.test(name)).sort();
+  for (const name of archives) assert.equal((await readLedgerKeyManifest(dir, { path: join(dir, name), form: name.endsWith(".gz") ? "gzip" : "plain" })).kind, "built");
+  const after = await ask(dir, day);
+  assert.deepEqual(after, { ...before, read: { ...before.read, files: 3 } });
+  // `next` looks past `until`, so an archive inside its limit is still read; a second window opens its own archives.
+  assert.equal((await ask(dir, followed)).read.files, 4);
+  const both = [day, { ...day, since: "2026-12-20T00:00:00Z", until: "2026-12-21T00:00:00Z" }].map((r) => {
+    const parsed = parseLogRequest(JSON.stringify({ instance: "core", ...r }));
+    assert.ok(parsed.ok);
+    return parsed.request;
+  });
+  assert.deepEqual((await answerLogRequests(dir, both)).map((a) => [a.read.rows, a.read.files]), [[1, 4], [1, 2]]);
 });

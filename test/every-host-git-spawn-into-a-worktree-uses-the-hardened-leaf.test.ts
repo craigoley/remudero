@@ -239,7 +239,7 @@ export const WIDENED_SITE_EXCEPTIONS: Readonly<Record<string, { count: number; r
   "src/lib/synthetic-tasks.ts": { count: 2, reason: "CHECKOUT: git/mergedCommit read the managed checkout" },
   "src/lib/task-id-reservation.ts": { count: 2, reason: "CHECKOUT: reservation reads of the harness module checkout and the managed checkout" },
   "src/lib/test-gardener.ts": { count: 1, reason: "CHECKOUT: manifestLastCommitMs reads the repo root" },
-  "src/lib/test-impact-map.ts": { count: 2, reason: "CHECKOUT: impactDrift/readImpactArmInput read the repo root (cwd: root)" },
+  "src/lib/test-impact-map.ts": { count: 1, reason: "CHECKOUT: gitIn reads the repo root (cwd: root)" },
   "src/lib/wipe-test.ts": { count: 2, reason: "CHECKOUT: runWipeTestPair reads its own scratch checkout (-C repoDir)" },
   "src/lib/worker-provider.ts": {
     count: 6,

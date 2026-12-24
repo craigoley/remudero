@@ -243,6 +243,11 @@ export const DAEMON_CLEAN_EXIT_STEPS: ReadonlySet<string> = new Set([
  *  the newest boot, so these rows are the instance's lifetime history. */
 export const DAEMON_ABNORMAL_EXIT_STEP = "daemon.crash.abnormal_exit";
 export const DAEMON_CLEAN_EXIT_OBSERVED_STEP = "daemon.clean_exit.observed";
+/** An idle product daemon parks on purpose: it writes this row and this summary, and the entrypoint records exit 78.
+ *  The code alone proves nothing, so a 78 without that record stays an abnormal exit. */
+export const DAEMON_PARK_STEP = "daemon.idle_starved.enter";
+export const DAEMON_PARK_EXIT_CODE = 78;
+export const DAEMON_PARK_STOP_DETAIL = "confirmed empty PR board and no task that can start";
 
 /** W1-T17385: the row a daemon process writes as an exception nothing caught ends it. It sits beside
  *  `cli.unhandled_rejection` and, like it, carries a `CLI-` run id: the listener cannot know the daemon's own run id, so
@@ -391,7 +396,9 @@ export function classifyEndedDaemonProcesses(
     // Without it, only stop reasons whose exit mapping is clean may teach clean lifetime history.
     const cleanSummary = summary && ["stopped", "max_reached", "stale", "heap_pressure"].includes(String(summary.stopReason))
       ? { row: summary } : undefined;
-    const clean = exit
+    const parked = (exit === undefined || exit.exit_code === DAEMON_PARK_EXIT_CODE) &&
+      (summary?.stopReason === "idle_starved" || own.some(({ row }) => row.step === DAEMON_PARK_STEP));
+    const clean = parked ? { row: { step: DAEMON_PARK_STEP } } : exit
       ? (exit.clean_exit === true ? { row: exit } : undefined)
       : (own.find(({ row }) => DAEMON_CLEAN_EXIT_STEPS.has(String(row.step))) ?? cleanSummary);
     const memory = own.filter(({ row }) => row.step === "daemon.memory").at(-1)?.row;
@@ -440,6 +447,8 @@ export interface DaemonLifetimeRecord {
   endedTs: string;
   lifetimeMs: number;
   clean: boolean;
+  /** An idle park. It ends a run of crashes, but how long it lived says nothing about how long a busy daemon lives. */
+  parked?: boolean;
   /** W1-T14733: what an abnormal exit stopped on, when its summary said; null when it said nothing. */
   stopDetail?: string | null;
 }
@@ -494,6 +503,10 @@ function lifetimeRecordOf(row: Record<string, unknown>): DaemonLifetimeRecord | 
   if (row.step !== DAEMON_ABNORMAL_EXIT_STEP && row.step !== DAEMON_CLEAN_EXIT_OBSERVED_STEP) return undefined;
   const lifetimeMs = row.lifetime_ms;
   if (typeof row.prior_run_id !== "string" || typeof row.ended_ts !== "string" || typeof lifetimeMs !== "number") return undefined;
+  // Rows written before parks were told apart hold a park as an abnormal exit; its code and detail still name it.
+  const parked = row.clean_step === DAEMON_PARK_STEP ||
+    (row.exit_code === DAEMON_PARK_EXIT_CODE && row.stop_detail === DAEMON_PARK_STOP_DETAIL);
+  if (parked) return { runId: row.prior_run_id, endedTs: row.ended_ts, lifetimeMs, clean: true, parked };
   return { runId: row.prior_run_id, endedTs: row.ended_ts, lifetimeMs, clean: row.step === DAEMON_CLEAN_EXIT_OBSERVED_STEP,
     ...(row.step === DAEMON_ABNORMAL_EXIT_STEP ? { stopDetail: typeof row.stop_detail === "string" ? row.stop_detail : null } : {}) };
 }
@@ -645,7 +658,7 @@ export function runDaemonCrashSentinel(
   for (const row of newRows) appendLedger(ctx.ledgerPath, row);
   const allRows = [...lines.filter((l) => lifetimeRecordOf(l) !== undefined), ...newRows];
   const history = allRows.map(lifetimeRecordOf).filter((r): r is DaemonLifetimeRecord => r !== undefined);
-  const learned = learnedCleanLifetime(history.filter((r) => r.clean).map((r) => r.lifetimeMs));
+  const learned = learnedCleanLifetime(history.filter((r) => r.clean && !r.parked).map((r) => r.lifetimeMs));
   if (!learned) return {};
   const abnormalRows = newRows.filter((row) => row.step === DAEMON_ABNORMAL_EXIT_STEP);
   const state = incidentState(lines);
@@ -656,6 +669,12 @@ export function runDaemonCrashSentinel(
   const outlived = newestEnd?.cleanStep && newestEnd.lifetimeMs > recoveryP90 ? newestEnd : undefined;
   if (open && outlived) {
     clearDaemonCrashLoopIncident(open, `${outlived.runId} lived ${minutes(outlived.lifetimeMs)} min, past the learned p90 (${learnedLine(learned)})`, ctx);
+    open = undefined;
+    incident = "cleared";
+  }
+  const openedOn = open?.runFirst;
+  if (open && history.some((r) => r.runId === openedOn && r.parked)) {
+    clearDaemonCrashLoopIncident(open, `${openedOn} stopped on purpose because it had no work`, ctx, "there was no crash loop");
     open = undefined;
     incident = "cleared";
   }
@@ -1951,9 +1970,13 @@ export const CLAIM_STALL_CLEARED_STEP = "dispatch.claim_stall.cleared";
 type ClaimStallCtx = { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway };
 
 /** The page's own rows, read off the event loop from the ledger union (live file and rotations). W1-T15633: through the
- *  key manifests, so only rotations holding one of `steps` are opened; a boot's page had streamed every rotation. */
+ *  key manifests, so only rotations holding one of `steps` are opened; a boot's page had streamed every rotation.
+ *  W1-T18634: every task start asks for the page markers, so those few rows are kept per archive and each archive is
+ *  opened once. A read that also asks for a common step (`run.start`, `dispatch.claim`) runs only to open a page. */
 async function claimStallRows(ctx: ClaimStallCtx, steps: readonly string[]): Promise<Array<Record<string, unknown>>> {
-  return (await ledgerRowsFor(dirname(ctx.ledgerPath), { steps: [...steps] })).rows;
+  const stateDir = dirname(ctx.ledgerPath);
+  return (await ledgerRowsFor(stateDir, { steps: [...steps] }, steps.every((step) => PAGE_MARKER_STEPS.includes(step))
+    ? { rotationLines: ledgerLineDigests(stateDir, { holder: "dispatch-pages", version: "1", steps: PAGE_MARKER_STEPS }) } : {})).rows;
 }
 
 /**
@@ -2187,11 +2210,11 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
         `W1-T14608: the newest task started at ${info.lastStartAt}, ${minutes(info.sinceLastStartMs)} ago, past the bound of ` +
         `${minutes(info.boundMs)} (${info.source}: ${bound}). For ${info.ticksWithoutStart} ticks in a row past that bound, ` +
         `${info.freeLanes} lane(s) were free and ${info.dispatchable} task(s) were dispatchable, and no task started. The newest ` +
-        `tick ended on \`${ended}\`. The daemon is live; it closes this issue when a task next starts.`,
+        `tick ended on \`${ended}\`. The ${ctx.repo} daemon is live; it closes this issue when a task next starts.`,
       options: [
         {
           label: "inspect the stalled path",
-          detail: `Read the core daemon's rows for \`${ended}\` and the branch that writes them: each tick ended there before a task started.`,
+          detail: `Read the ${ctx.repo} daemon's rows for \`${ended}\` and the branch that writes them: each tick ended there before a task started.`,
         },
         {
           label: "acknowledge and wait",
@@ -2550,6 +2573,10 @@ export function escalateReplayStranded(
 /** W1-T14611: the ledger markers of the unresolved-instance SRE lane page — one per open, one per clear. */
 export const SRE_LANE_UNRESOLVED_ESCALATED_STEP = "sre_lane.unresolved_escalated";
 export const SRE_LANE_UNRESOLVED_CLEARED_STEP = "sre_lane.unresolved_cleared";
+
+/** W1-T18634: the open and cleared markers of the pages {@link claimStallRows} serves: a few rows a week. */
+const PAGE_MARKER_STEPS: readonly string[] = [CLAIM_STALL_ESCALATED_STEP, CLAIM_STALL_CLEARED_STEP, NO_START_ESCALATED_STEP,
+  NO_START_CLEARED_STEP, SRE_LANE_UNRESOLVED_ESCALATED_STEP, SRE_LANE_UNRESOLVED_CLEARED_STEP];
 
 export interface SreLaneUnresolvedInfo {
   primary: string;

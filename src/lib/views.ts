@@ -79,10 +79,18 @@ export interface ViewDefinition<T = unknown> {
   version: number;
   /** Per data path, the reading (or each reading) it is copied from ({@link ShadowReadingSpec}): the shadow pairs the two reads by it. */
   shadowReadings?: Readonly<Record<string, ShadowReadingSpec | readonly ShadowReadingSpec[]>>;
+  /**
+   * W1-T18618: for a view whose parts both sides read from files that carry no time of their own, the body source whose
+   * as-of is the instant the view read them. The shadow then also shows legacy's previous read of the same key: a value
+   * the view holds and legacy itself read the last time changed between the two reads (view-shadow.ts).
+   */
+  shadowPrevious?: string;
   /** A view's query parameters narrow it; an unusable one is `{ error }`, answered 400 `invalid_request`. */
   compute: (params: URLSearchParams) => { data: T; sources: ViewSource[] } | ViewRequestFailure;
   /** A maintained page may reject a cursor before a held body or its ETag can answer. Memory only. */
   validateRequest?: (params: URLSearchParams, source?: ViewBodySource) => ViewRequestFailure | undefined;
+  /** Awaited before `compute` answers a read, when the held source is too old and its renewal is already running. */
+  settle?: () => Promise<void> | undefined;
   /** Per data path, the source (or every source) its value is computed from wholly: the shadow pairs the two sides' reads of each (view-shadow.ts). */
   shadowSources?: Readonly<Record<string, string | readonly string[]>>;
 }
@@ -416,7 +424,10 @@ export function buildReadModelViewRoutes(opts: ReadModelViewRoutesOptions): Rout
       staleOf.set(read, body.stale === true);
       return read;
     };
-    if (mode !== "serve" || !opts.readModel || !demandViews.has(name) || probe) return { shadowSampled: sampled, answer: answer(entry) };
+    if (mode !== "serve" || !opts.readModel || !demandViews.has(name) || probe) {
+      const settling = entry || probe ? undefined : fallback?.settle?.();
+      return { shadowSampled: sampled, answer: settling ? settling.then(() => answer(entry)) : answer(entry) };
+    }
     // An on-demand view: a key it holds is re-wanted now and then so it stays; a key it lacks is asked for and awaited, off the loop.
     if (entry) {
       touchViewDemand(opts.readModel, name, key, clock.now());
