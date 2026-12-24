@@ -3248,6 +3248,7 @@ async function reportWorkerSourceSizeFollowupWithGatePosture(
       log,
       // Both labels have the same bounded effect for this pilot: file the existing, deduped
       // decomposition follow-up. The judge chooses whether the work is ordinary repair or debt;
+      // it never receives authority to rewrite the deterministic hotspot finding.
       repair: applyFollowup,
       fileDebt: applyFollowup,
     },
@@ -6409,6 +6410,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── Render + provenance-lint the prompt.
     // W1-T2761: the `rule_headlines` part — "" (identical to every render before this task)
+    // unless `workerRuleHeadlines.enabled` is on AND this isn't a RULES-factor wipe-test arm B.
+    // Read from THIS dispatch's own worktree (W1-T501's "the worker's own tree, never the
+    // orchestrator's" discipline `recordPath` above already follows), never the orchestrator's
+    // own checkout, so a worker is only ever handed an index of the CLAUDE.md it can itself see.
     const ruleHeadlinesEnabled = opts.maskRules
       ? false
       : opts.workerRuleHeadlinesEnabled ?? loadDefaultPolicy().values.workerRuleHeadlines.enabled;
@@ -6583,6 +6588,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           permissionMode: "bypassPermissions",
           // model/effort/max_turns come from the MOUNT (task_type × risk, §9), never a
           // hardcoded literal. max_turns is the runaway-LOOP guard; dollars (maxBudgetUsd)
+          // are the real backstop. Recalibrated in mounts.yaml from OBSERVED runs (W1-T6
+          // needed >61 turns — docs/archive/DIAGNOSIS.md), an order of magnitude above expected.
           model: attemptMount.model,
           mountProvider: attemptMount.provider,
           effort: attemptMount.effort,

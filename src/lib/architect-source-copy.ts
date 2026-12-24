@@ -6,12 +6,16 @@ import { dirname, join } from "node:path";
 
 export const ARCHITECT_SOURCE_DIR = "public-source";
 
-/** Copy every file of the read-only `view` into `<lane>/public-source`, and hide that folder from the lane's git. A real
- * copy, never a link: nothing done to it can reach the view. A file keeps its read-only mode. The folders stay writable,
+/** Copy every file of the read-only `view` into `<lane>/public-source`. */
+export const copySourceIntoLane = (view: string, lane: string, git: (cwd: string, args: string[]) => Promise<string>): Promise<string> =>
+  copyIntoLane(view, lane, ARCHITECT_SOURCE_DIR, git);
+
+/** Copy every file of `from` into `<lane>/<folder>`, and hide that folder from the lane's git. A real
+ * copy, never a link: nothing done to it can reach the original. A file keeps its read-only mode. The folders stay writable,
  * so removing the lane removes the copy too. */
-export async function copySourceIntoLane(view: string, lane: string, git: (cwd: string, args: string[]) => Promise<string>): Promise<string> {
+export async function copyIntoLane(from: string, lane: string, folder: string, git: (cwd: string, args: string[]) => Promise<string>): Promise<string> {
   const exclude = (await git(lane, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"])).trim();
-  const rule = `/${ARCHITECT_SOURCE_DIR}/`;
+  const rule = `/${folder}/`;
   const existing = await readFile(exclude, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return "";
     throw error;
@@ -20,8 +24,8 @@ export async function copySourceIntoLane(view: string, lane: string, git: (cwd: 
     await mkdir(dirname(exclude), { recursive: true });
     await appendFile(exclude, `${existing === "" || existing.endsWith("\n") ? "" : "\n"}${rule}\n`);
   }
-  const copy = join(lane, ARCHITECT_SOURCE_DIR);
-  await copyTree(view, copy);
+  const copy = join(lane, folder);
+  await copyTree(from, copy);
   return copy;
 }
 

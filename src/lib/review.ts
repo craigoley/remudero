@@ -4520,8 +4520,8 @@ export function execWhitelistedProof(
     return "fail";
   };
   const checkPerTestTimeout = (stdout: string): void => {
-    if (whitelisted.kind !== "test" || whitelisted.runner === "vitest") return;
-    const timeout = nodeTestTimedOutOnly(stdout);
+    if (whitelisted.kind !== "test") return;
+    const timeout = whitelisted.runner === "vitest" ? vitestTestTimedOutOnly(stdout) : nodeTestTimedOutOnly(stdout);
     if (timeout !== undefined) throw new ProofPerTestTimeoutError(timeout);
   };
   try {
@@ -5045,6 +5045,53 @@ export const VITEST_TAP_PLAN_RE = /^1\.\.(\d+)\s*$/m;
 /** Vitest marks a SKIPPED leaf with a trailing `# SKIP` comment on an `ok` line — never a `not ok`,
  *  whatever the reason for the skip (name-filtered out, or `test.skip()` in the source). */
 export const VITEST_TAP_SKIP_RE = /#\s*SKIP\b/i;
+
+/** W1-T18683: the Vitest twin of {@link nodeTestTimedOutOnly}: the first timeout's diagnostic when, in a run that
+ * finished, every failed test failed only by its own time limit. A suite or file that failed with no failed test under it
+ * failed by itself (a hook, a load error), and an error of any other name is a real failure: both answer `undefined`. */
+function vitestTestTimedOutOnly(stdout: string): string | undefined {
+  const lines = stdout.split(/\r?\n/);
+  const open: Array<{ indent: string; failed: boolean; timedOutBelow: boolean }> = [];
+  let finished = 0;
+  let firstTimeout: string | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const group = open.at(-1);
+    if (group !== undefined && lines[i] === `${group.indent}}`) {
+      open.pop();
+      if (group.failed && !group.timedOutBelow) return undefined;
+      const parent = open.at(-1);
+      if (parent === undefined) finished++;
+      else parent.timedOutBelow ||= group.timedOutBelow;
+      continue;
+    }
+    const result = VITEST_TAP_RESULT_LINE_RE.exec(lines[i]);
+    if (result === null) continue;
+    const [, indent, status, title] = result;
+    if (title.endsWith(" {")) {
+      open.push({ indent, failed: status === "not ok", timedOutBelow: false });
+      continue;
+    }
+    if (group === undefined) {
+      if (status === "not ok") return undefined; // a file that never ran a test
+      finished++;
+      continue;
+    }
+    if (status !== "not ok") continue;
+    // One `name:` line per error; Vitest prints them all, so a real failure beside the timeout is seen.
+    const names: string[] = [];
+    let limit: string | undefined;
+    while (++i < lines.length && lines[i] !== `${indent}    ...`) {
+      const name = lines[i].startsWith(`${indent}        name: `) ? lines[i].trim().slice("name: ".length) : undefined;
+      if (name !== undefined) names.push(name);
+      limit ??= /^\s*message: "(Test timed out in \d+(?:\.\d+)?ms)\./.exec(lines[i])?.[1];
+    }
+    if (names.length === 0 || names.some((name) => name !== '"TestTimeoutError"')) return undefined;
+    group.timedOutBelow = true;
+    firstTimeout ??= `${limit ?? "test hit its per-test timeout"} (${redactProofOutput(title.replace(/ # time=\S+$/, ""))})`;
+  }
+  const planned = VITEST_TAP_PLAN_RE.exec(stdout)?.[1];
+  return open.length === 0 && planned !== undefined && finished >= Number(planned) ? firstTimeout : undefined;
+}
 
 /**
  * (W1-T3525) Vitest sibling of {@link nameFilteredOutcome}: own parse, because Vitest exits 0 when every test is

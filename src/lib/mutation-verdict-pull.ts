@@ -87,12 +87,14 @@ export function ledgerTextFromArtifactZip(zip: Buffer): string | undefined {
 
 /** Every stored or deflated member of an artifact zip whose base name `accept` takes, in archive
  *  order, as text. W1-T7853's fold-debt pull reads its entries through this same reader. */
-export function zipTextMembers(zip: Buffer, accept: (name: string) => boolean = () => true): Array<{ name: string; text: string }> {
+export function zipTextMembers(zip: Buffer, accept: (name: string) => boolean = () => true): Array<{ name: string; text: string; body: Buffer }> {
   const lowest = Math.max(0, zip.length - 65_557);
   let eocd = zip.length - 22;
   while (eocd >= lowest && zip.readUInt32LE(eocd) !== 0x06054b50) eocd--;
   if (eocd < lowest) throw new Error("not a zip: no end-of-central-directory record");
-  const members: Array<{ name: string; text: string }> = [];
+  const members: Array<{ name: string; text: string; body: Buffer }> = [];
+  // `body` keeps the member's own bytes, for a picture.
+  const add = (name: string, body: Buffer) => { members.push({ name, text: body.toString("utf8"), body }); };
   let at = zip.readUInt32LE(eocd + 16);
   for (let n = zip.readUInt16LE(eocd + 10); n > 0 && at + 46 <= zip.length; n--) {
     if (zip.readUInt32LE(at) !== 0x02014b50) throw new Error("corrupt zip: bad central-directory entry");
@@ -106,8 +108,8 @@ export function zipTextMembers(zip: Buffer, accept: (name: string) => boolean = 
     if (!accept(name) || local + 30 > zip.length) continue;
     const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
     const body = zip.subarray(start, start + size);
-    if (method === 0) members.push({ name, text: body.toString("utf8") });
-    if (method === 8) members.push({ name, text: inflateRawSync(body).toString("utf8") });
+    if (method === 0) add(name, body);
+    if (method === 8) add(name, inflateRawSync(body));
   }
   return members;
 }

@@ -19,14 +19,11 @@ const DAY = 24 * HOUR;
 const MONTH = Date.parse("2026-11-01T00:00:00Z");
 const nov = (day: number, hour = 0) => MONTH + (day - 1) * DAY + hour * HOUR;
 /** One job of one run. `minutes` is its wall clock; `label` is null for a check run a step wrote itself. */
-interface FakeJob { name: string; minutes: number; conclusion?: string | null; label?: string | null }
-interface FakeRun { repo: string; atMs: number; path: string; event: string; jobs: FakeJob[]; tree?: string }
-
-/** A commit on the default branch that changed the workflow files. */
-interface FakeChange { oid: string; atMs: number }
+interface FakeJob { name: string; minutes: number; conclusion?: string | null; label?: string | null; group?: string }
+interface FakeRun { repo: string; atMs: number; path: string; event: string; jobs: FakeJob[]; tree?: string | null }
 
 /** GitHub as the pass reads it: the installation's repositories, runs by creation window, suites, jobs and merges. */
-function actionsApi(repos: Record<string, boolean>, runs: FakeRun[], merges: Array<{ repo: string; atMs: number }>, changes: FakeChange[]) {
+function actionsApi(repos: Record<string, boolean>, runs: FakeRun[], merges: Array<{ repo: string; atMs: number }>) {
   const reads: string[] = [];
   const broken = new Set<string>();
   const at = (r: FakeRun) => new Date(r.atMs).toISOString();
@@ -46,10 +43,14 @@ function actionsApi(repos: Record<string, boolean>, runs: FakeRun[], merges: Arr
         return { data: { search: { issueCount: merges.filter((m) => m.repo === search[1] && m.atMs >= from && m.atMs <= to).length } } };
       }
       const ids = JSON.parse(/nodes\(ids:(\[[^\]]*\])/.exec(args[3]!)![1]!) as string[];
-      const until = Date.parse(/until:"([^"]+)"/.exec(args[3]!)![1]!);
-      const history = changes.filter((c) => c.atMs <= until).sort((a, b) => b.atMs - a.atMs).map((c) => ({ oid: c.oid, committedDate: new Date(c.atMs).toISOString() }));
+      // `file` fails the whole query for a commit without workflow files; `object` answers null.
+      if (args[3]!.includes("file(")) throw new Error("gh: Could not resolve file for path '.github/workflows'.");
+      const versions = Object.fromEntries([...args[3]!.matchAll(/(f\d+):object\(expression:"sha(\d+):([^"]+)"\)/g)].map((m) => {
+        const run = runs[Number(m[2])]!;
+        return [m[1], run.tree === null || run.path !== m[3] ? null : { oid: run.tree ?? "same" }];
+      }));
       // The suite of a run with the path "long" does not fit one page.
-      return { data: { repository: { defaultBranchRef: { target: { history: { nodes: history } } } }, nodes: ids.map((id) => { const run = runs[Number(id)]!; return { id, commit: { file: { oid: run.tree ?? "tree" } }, checkRuns: { pageInfo: { hasNextPage: run.path === "long" }, nodes: checks(run).slice(0, run.path === "long" ? 1 : undefined) } }; }) } };
+      return { data: { repository: versions, nodes: ids.map((id) => { const run = runs[Number(id)]!; return { id, checkRuns: { pageInfo: { hasNextPage: run.path === "long" }, nodes: checks(run).slice(0, run.path === "long" ? 1 : undefined) } }; }) } };
     }
     const repo = path.split("/").slice(1, 3).join("/");
     if ([...broken].some((part) => path.includes(part))) throw new Error("HTTP 502");
@@ -58,7 +59,7 @@ function actionsApi(repos: Record<string, boolean>, runs: FakeRun[], merges: Arr
     if (jobsOf) {
       const run = runs[Number(jobsOf[1])]!;
       const jobs = run.jobs.map((j, i) => ({ name: j.name, conclusion: checks(run)[i]!.conclusion, started_at: checks(run)[i]!.startedAt, completed_at: checks(run)[i]!.completedAt,
-        labels: j.label === undefined ? ["ubuntu-latest"] : [j.label] })).filter((j) => j.labels[0] !== null);
+        labels: j.label === undefined ? ["ubuntu-latest"] : [j.label], runner_group_name: j.group ?? "GitHub Actions" })).filter((j) => j.labels[0] !== null);
       return { total_count: jobs.length, jobs };
     }
     const query = new URLSearchParams(path.split("?")[1]);
@@ -66,14 +67,14 @@ function actionsApi(repos: Record<string, boolean>, runs: FakeRun[], merges: Arr
     const found = runs.map((r, id) => ({ r, id })).filter(({ r }) => r.repo === repo && r.atMs >= from && r.atMs <= to);
     const page = Number(query.get("page"));
     return { total_count: found.length, workflow_runs: page * 100 > 1000 ? [] : found.slice((page - 1) * 100, page * 100)
-      .map(({ r, id }) => ({ id, path: r.path, event: r.event, created_at: at(r), check_suite_node_id: String(id) })) };
+      .map(({ r, id }) => ({ id, path: r.path, event: r.event, created_at: at(r), head_sha: `sha${id}`, check_suite_node_id: String(id) })) };
   };
   return { readJson, reads, broken };
 }
 
-function world(t: FixtureScope, runs: FakeRun[], opts: { merges?: Array<{ repo: string; atMs: number }>; repos?: Record<string, boolean>; readsPerPass?: number; changes?: FakeChange[] } = {}) {
+function world(t: FixtureScope, runs: FakeRun[], opts: { merges?: Array<{ repo: string; atMs: number }>; repos?: Record<string, boolean>; readsPerPass?: number } = {}) {
   const { dir: stateDir } = ownedFixtureDir(t, "actions-minutes");
-  const hub = actionsApi(opts.repos ?? { "acme/app": true }, runs, opts.merges ?? [], opts.changes ?? []);
+  const hub = actionsApi(opts.repos ?? { "acme/app": true }, runs, opts.merges ?? []);
   const events: Array<{ step: string; fields: Record<string, unknown> }> = [];
   const incidents: Array<{ id: string; raw: string; origin: string }> = [];
   const open = new Set<string>();
@@ -124,19 +125,70 @@ test("W1-T18358 criterion 1: each attempt is rounded up and a skipped job is fre
 
 test("W1-T18358 criterion 1: a job moved to another runner is priced at once, on the default branch and on a pull request", async (t) => {
   const on = (hour: number, label: string, tree?: string) => ({ ...ci("acme/app", nov(10, hour), [{ name: "build", minutes: 30, label }]), tree });
-  const cost = async (runs: FakeRun[], changes: FakeChange[]) => {
-    const h = world(t, runs, { changes });
+  const cost = async (runs: FakeRun[]) => {
+    const h = world(t, runs);
     await h.pass(nov(11, 1));
     return h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.used;
   };
-  const before = { oid: "one", atMs: nov(1) };
-  assert.equal(await cost([on(1, "ubuntu-latest"), on(3, "macos-15")], [before, { oid: "two", atMs: nov(10, 2) }]), 30 + 310, "the default branch moved it");
-  assert.equal(await cost([on(1, "ubuntu-latest"), on(3, "macos-15", "edited")], [before]), 30 + 310, "a pull request moved it");
+  assert.equal(await cost([on(1, "ubuntu-latest"), on(3, "macos-15")]), 30 + 310, "the default branch moved it");
+  assert.equal(await cost([on(1, "ubuntu-latest"), on(2, "macos-15", "edited"), on(3, "ubuntu-latest")]), 60 + 310, "a pull request moved it for itself");
+});
 
-  // The control: an unchanged file is asked for its runner once.
-  const same = world(t, [on(1, "ubuntu-latest"), on(2, "ubuntu-latest"), on(3, "ubuntu-latest")], { changes: [before] });
-  await same.pass(nov(11, 1));
-  assert.equal(same.hub.reads.filter((r) => r.includes("/jobs?")).length, 1);
+test("a repository variable moves a job to our own machine and back without a file change, and each run is priced where it ran", async (t) => {
+  const own = { label: "own-box", group: "Default" };
+  // 64 runs ten minutes apart across three slices: runs 20 to 44 ran on our own machine.
+  const runs = Array.from({ length: 64 }, (_, i) => ci("acme/app", nov(10, 1) + i * 600_000, [{ name: "build", minutes: 10, ...(i >= 20 && i < 45 ? own : {}) }]));
+  const h = world(t, runs);
+  await h.pass(nov(11, 1));
+  assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.used, (64 - 25) * 10);
+  const asked = h.hub.reads.filter((r) => r.includes("/jobs?")).length;
+  assert.ok(asked <= 16, `${asked} of 64 runs were asked for their runner`);
+  assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.estimated_minutes, (64 - asked) * 10, "the minutes of the other runs are marked as estimated");
+
+  // The control: with one runner throughout, only the ends are asked, and the next slice asks for its own end alone.
+  const same = world(t, runs.map((r) => ({ ...r, jobs: [{ name: "build", minutes: 10 }] })));
+  await same.pass(nov(10, 5));
+  assert.equal(same.hub.reads.filter((r) => r.includes("/jobs?")).length, 2);
+  await same.pass(nov(10, 9));
+  assert.equal(same.hub.reads.filter((r) => r.includes("/jobs?")).length, 3);
+});
+
+test("a runner of our own is free whatever its label, a larger GitHub runner is not, and a job that never got a runner says nothing", async (t) => {
+  assert.equal(runnerRate(["own-box"], "Default"), 0);
+  assert.equal(runnerRate(["big-box"], "Default Larger Runners"), 6);
+  assert.equal(runnerRate(["own-box"]), 6, "an unknown runner is priced as standard");
+  assert.equal(runnerRate(["ubuntu-24.04"], "Default"), 6);
+  const h = world(t, [ci("acme/app", nov(10, 1), [{ name: "build", minutes: 30, label: "own-box", conclusion: "CANCELLED", group: "" }]),
+    ci("acme/app", nov(10, 2), [{ name: "build", minutes: 30 }])]);
+  await h.pass(nov(11, 1));
+  assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.used, 30);
+});
+
+test("a repository whose commits have no workflow files is counted, not unread", async (t) => {
+  const h = world(t, [{ ...ci("acme/app", nov(10, 1), [{ name: "analyze", minutes: 4 }]), path: "dynamic/github-code-scanning/codeql", tree: null }]);
+  await h.pass(nov(11, 1));
+  assert.deepEqual(h.fields(ACTIONS_MINUTES_UNREAD_STEP), []);
+  assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.used, 4);
+});
+
+test("a month that is only partly counted is reported as counting, with no projection", async (t) => {
+  const h = world(t, daily(1, 10, 20, 3), { readsPerPass: 30 });
+  await h.pass(nov(11, 1));
+  const part = h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!;
+  assert.ok(Number(part.unread_slots) > 0);
+  assert.deepEqual([part.outcome, part.projected, part.run_out_day], ["counting", null, null]);
+  for (let hour = 2; h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.unread_slots !== 0; hour++) await h.pass(nov(11, hour));
+  assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.outcome, "within");
+  assert.equal(typeof h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.projected, "number");
+});
+
+test("a count from before runners were observed starts over once", async (t) => {
+  const h = world(t, [ci("acme/app", nov(10, 1), [{ name: "build", minutes: 30, label: "own-box", group: "Default" }])]);
+  writeFileSync(join(h.stateDir, ACTIONS_MINUTES_STATE_FILE), JSON.stringify({ rates: {}, handedOff: { kept: 1 },
+    slices: [{ repo: "acme/app", startMs: nov(10), hours: 4, cost: 180, merged: 0, jobs: {} }] }));
+  await h.pass(nov(11, 1));
+  assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.used, 0);
+  assert.equal((JSON.parse(readFileSync(join(h.stateDir, ACTIONS_MINUTES_STATE_FILE), "utf8")) as { handedOff: Record<string, number> }).handedOff.kept, 1);
 });
 
 test("W1-T18358 criterion 1: a skipped attempt does not set the price of the one that ran", async (t) => {

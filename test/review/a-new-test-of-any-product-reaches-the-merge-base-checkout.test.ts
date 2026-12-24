@@ -131,7 +131,7 @@ test("W1-T18472: a named new test that does not reach the merge base is reported
       ["spec/elsewhere.test.ts", NEEDS_THE_CHANGE], ["tests/gone.test.ts", NEEDS_THE_CHANGE], ["tests/refused.test.ts", NEEDS_THE_CHANGE],
     ]);
     const why = (file: string): string => missed.find((m) => m.file === file)!.why;
-    assert.match(why("spec/elsewhere.test.ts"), /none of the registered test folders \(test\/, tests\/, __tests__\/\)/);
+    assert.match(why("spec/elsewhere.test.ts"), /none of the registered test folders \(test\/, tests\/, __tests__\/, src\/audio\/__tests__\/, .*src\/zen\/__tests__\/\)/);
     assert.equal(why("tests/refused.test.ts"), "the copy failed: disk full");
     assert.match(why("tests/gone.test.ts"), /could not be read: ENOENT/);
   } finally {
