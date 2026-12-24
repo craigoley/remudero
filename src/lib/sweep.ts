@@ -20867,7 +20867,7 @@ export interface SweepDeps {
   fixDispatchFleetHold?: () => string | undefined;
   /** W1-T13750: the stuck-state registry's probe for a fix-dispatch cause it names; undefined for any other cause. */
   fixDispatchCauseProbe?: (cause: string, reading?: { pressure: FixHostPressure; activeWorkers: number }) => Promise<"clear" | "present" | undefined>;
-  restartAdmission?: ((kind: ReviewLaneClass, surface: "light" | "light-refill") => boolean) & { readonly heldBy?: string; readonly recycleWait?: true };
+  restartAdmission?: ((kind: ReviewLaneClass, surface?: "light" | "light-refill") => boolean) & { readonly heldBy?: string; readonly recycleWait?: true };
   /** W1-T11148: the head diff (reviewer's source) and the plan-lane bound's readings; absent: code lane, review-width bound. */
   readPrHeadDiff?: (pr: OpenPrView) => Promise<string>;
   readPlanLaneCapacity?: (policy: SweepPolicy) => PlanLaneCapacityReading;
@@ -39118,7 +39118,19 @@ async function runSweepLightPassCore(
   // W1-T16878: with no flow plan, every start charges only the reviews that already started, at the width this pass
   // decided (with no flow share that is its ordinary width); a start never runs the width selector again.
   const startRoom = () => reviewAdmissionBound(policySemanticBound, undefined, lightPassUnstartedReviews.size);
+  // A recycle wait answers again as each review starts: the last run it waits for may have ended since the pick. A head the selection
+  // passed over because its task's hold was still being read was never asked about, so its answer is recorded here (2026-12-23: #23533).
+  const recycleWaitRefusal = (pr: OpenPrView): string | undefined => {
+    const recycleWait = deps.restartAdmission?.recycleWait === true ? deps.restartAdmission : undefined;
+    return recycleWait === undefined || recycleWait(reviewsInPlanLane(pr) ? "plan-review" : "review", releases.has(pr.prNumber) ? undefined : "light")
+      ? undefined : `not admitted this pass: ${recycleWait.heldBy ?? "recycle pause"}`;
+  };
   const beforeLightReviewStart = (pr: OpenPrView, sharedSlot: boolean): string | undefined => {
+    const recycleHeld = recycleWaitRefusal(pr);
+    if (recycleHeld !== undefined) {
+      pickEnds.get(pr.prNumber)?.("refused");
+      return recycleHeld;
+    }
     if (!spawningHeads.has(pr.prNumber)) return undefined;
     const room = sharedSlot ? undefined : flowShares !== undefined ? ordinaryReviewRoom() : startRoom();
     const heldForEarlier = room === undefined || room.bound === 0 ? undefined
