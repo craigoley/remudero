@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
-import fsDefault, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fsDefault, { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 import {
   renderVerbCensusDigestLine,
   runMeasurementCadenceReport,
+  runMeasurementCadenceReportAsync,
   runVerbCensus,
   type VerbCensusCadenceResult,
 } from "../src/lib/measurement-cadence.js";
 import { resolveLedgerUnion } from "../src/lib/ledger-grep.js";
+import { ledgerStepsSeen } from "../src/lib/ledger-union.js";
 import { buildDigestCadenceDaemonHooks } from "../src/run-task.js";
 import type { Config } from "../src/lib/config.js";
 
@@ -422,6 +425,114 @@ test("CONTROL: the same fixture WITHOUT the injected failure measures — so the
     const r = runVerbCensus({ checkoutDir, stateDir, ledgerUnion: resolveLedgerUnion });
     assert.equal(r.status, "measured", "the readable walk measures — the subtree IS load-bearing input");
     assert.equal(r.measurableCount, 3);
+  } finally {
+    rmSync(checkoutDir, { recursive: true, force: true });
+  }
+});
+
+// ── W1-T18682: THE CENSUS ASKS THE ARCHIVES' KEY MANIFESTS, NOT THE ARCHIVES ───────────────────
+
+const row = (step: string): string => `${JSON.stringify({ ts: "2026-08-01T00:00:00.000Z", run_id: "r1", task_id: "T", step })}\n`;
+
+/** Replaces an archive's bytes, keeping its size and mtime: whoever opens it afterwards finds no row. */
+function spoil(path: string): void {
+  const { size, atime, mtime } = statSync(path);
+  writeFileSync(path, Buffer.alloc(size, 0x21));
+  utimesSync(path, atime, mtime);
+}
+
+function censusFixture(): { checkoutDir: string; stateDir: string; archive: string } {
+  const checkoutDir = buildVerbCensusFixtureCheckout();
+  const stateDir = join(checkoutDir, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const archive = join(stateDir, "ledger.2026-08-01T00-00-00-000Z.ndjson.gz");
+  writeFileSync(archive, gzipSync(row("gamma.thing") + row("garden.thing")));
+  utimesSync(archive, 1_785_542_400, 1_785_542_400);
+  writeFileSync(join(stateDir, "ledger.ndjson"), row("beta.thing"));
+  return { checkoutDir, stateDir, archive };
+}
+
+test("W1-T18682 criterion 1: the daily digest opens no archive whose key manifest is stored", async () => {
+  const { checkoutDir: root, archive } = censusFixture();
+  try {
+    const sent: string[] = [];
+    const hooks = buildDigestCadenceDaemonHooks({
+      config: { root } as Config,
+      now: () => new Date("2026-08-30T12:00:00Z"),
+      channel: { send: (msg: string) => sent.push(msg) },
+    });
+    await hooks.runDigestCadence();
+    spoil(archive);
+    await hooks.runDigestCadence();
+    assert.equal(sent.length, 2);
+    for (const text of sent) {
+      const line = /verb census \(measured\).*/.exec(text)?.[0] ?? "";
+      assert.match(line, /\breview\b/, "a verb no row names is silent");
+      assert.doesNotMatch(line, /\bgarden\b/, "only the archive holds a garden row, so a census that opened it again would call garden silent");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T18682 criterion 2: the measurement cadence takes its census from the same manifests", async () => {
+  const { checkoutDir, stateDir, archive } = censusFixture();
+  try {
+    await ledgerStepsSeen(stateDir);
+    spoil(archive);
+    const empty = { ok: true, stateDir, archiveFiles: [], archiveCount: 1, liveFileRead: true, unread: [], unclassified: [], auxiliary: [], matches: [] };
+    const report = await runMeasurementCadenceReportAsync({
+      stateDir, cwd: checkoutDir, checkoutDir, escalate: false,
+      gitLog: () => ({ dump: "", ref: "main" }), shipDateForAsync: async () => "unknown",
+      ledgerDigestUnion: { ledgerUnion: () => empty, counts: () => ({ hits: 0, parsed: 0, writeFailed: 0, pruned: 0, fallbacks: 0 }) },
+    });
+    assert.equal(report.verbCensus?.status, "measured");
+    assert.deepEqual(report.verbCensus?.silentVerbs, ["alpha"]);
+  } finally {
+    rmSync(checkoutDir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T18682 criterion 3: the census is the one a scan of every archive gives", async () => {
+  const { checkoutDir, stateDir } = censusFixture();
+  try {
+    writeFileSync(join(stateDir, "ledger.2026-08-02T00-00-00-000Z.ndjson"), row("nodot") + "{\"step\":\"alp");
+    const scanned = runVerbCensus({ checkoutDir, stateDir, ledgerUnion: resolveLedgerUnion });
+    assert.deepEqual(scanned.silentVerbs, ["alpha"]);
+    const cut = gzipSync(row("gamma.thing").repeat(200) + row("alpha.thing"));
+    for (const pass of ["manifests built", "manifests stored", "a truncated archive"]) {
+      if (pass === "a truncated archive") writeFileSync(join(stateDir, "ledger.2026-08-03T00-00-00-000Z.ndjson.gz"), cut.subarray(0, cut.length - 12));
+      const stepsSeen = await ledgerStepsSeen(stateDir);
+      assert.deepEqual(runVerbCensus({ checkoutDir, stateDir, ledgerUnion: resolveLedgerUnion, stepsSeen }),
+        runVerbCensus({ checkoutDir, stateDir, ledgerUnion: resolveLedgerUnion }), pass);
+    }
+  } finally {
+    rmSync(checkoutDir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T18682 criterion 4: an unreadable archive, an unreadable live file and an empty corpus each refuse", async () => {
+  const { checkoutDir, stateDir, archive } = censusFixture();
+  const census = async () => {
+    const stepsSeen = await ledgerStepsSeen(stateDir);
+    return { stepsSeen, result: runVerbCensus({ checkoutDir, stateDir, ledgerUnion: resolveLedgerUnion, stepsSeen }) };
+  };
+  try {
+    rmSync(archive);
+    mkdirSync(archive);
+    const damaged = await census();
+    assert.deepEqual(damaged.stepsSeen.unread, [archive]);
+    assert.equal(damaged.result.status, "refused");
+    rmSync(archive, { recursive: true });
+    const none = await census();
+    assert.deepEqual([none.stepsSeen.archiveCount, none.stepsSeen.ok, none.result.status], [0, false, "refused"]);
+    writeFileSync(archive, gzipSync(row("gamma.thing")));
+    rmSync(join(stateDir, "ledger.ndjson"));
+    assert.equal((await census()).result.status, "measured", "a fleet whose live file was just rotated is complete");
+    mkdirSync(join(stateDir, "ledger.ndjson"));
+    const live = await census();
+    assert.deepEqual(live.stepsSeen.unread, [join(stateDir, "ledger.ndjson")]);
+    assert.equal(live.result.status, "refused");
   } finally {
     rmSync(checkoutDir, { recursive: true, force: true });
   }

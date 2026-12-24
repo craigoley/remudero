@@ -16,7 +16,7 @@ import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "./task-linter.js";
-import { bestNearDuplicate, DEFAULT_DUPLICATE_CUTOFF, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
+import { bestNearDuplicate, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
 import { isGhRateLimitError } from "./status.js";
 
@@ -4672,6 +4672,13 @@ export function pruneRatifiedProposals(
 // ── W1-T2455: THE DUPLICATE CHECK AT THE RATIFICATION SEAM ──────────────────────────────────
 //
 // `duplicateTitleViolations` (task-linter.ts) has been wired since W1-T1076, but TWO things keep it off this path:
+// its severity is `warn` while `lintPlanCommand` only fails a task inside `if (blocking.length)`; and it is scoped to
+// the `--base` pass and returns `{}` for the whole-plan one. So `rmd approve` can file a task for a defect that
+// already shipped. W1-T2486 corrected a false third reason this comment used to give — `lint-plan` IS required, but a
+// `warn` never enters the `blocking` array. IT KEYS ON THE DRAFTED SHARD SLUG, NEVER ON THE PROPOSAL, because eleven
+// board-review summaries read near-identically yet are legitimately distinct. HONEST RECALL: a LEXICAL check misses
+// drafts in other words, and no cutoff is invented to reach them.
+// Why: the measured 2026-08-29 scores and the named residue — docs/forensics/inbox.md.
 
 /** The slug stem of each shard a drafted fragment would be filed as — the SAME stems {@link ratificationShardFiles}
  *  emits, so the check scores what would land on disk. PLACEHOLDER-TOLERANT BY NECESSITY: at approve time the
@@ -4702,6 +4709,12 @@ export interface DraftedDuplicate {
   score: number;
 }
 
+/** The similarity at which an APPROVAL is refused as a duplicate. It refuses, where the plan lint and the learnings check
+ *  only warn at `DEFAULT_DUPLICATE_CUTOFF` (0.2), so it needs stronger evidence. MEASURED 2026-12-24 over the slugs of
+ *  9,076 filed tasks: 28% match another at 0.2 and 11% at 0.4; of 120 recorded duplicate pairs 30 reach 0.2 and 26 reach
+ *  0.4. Of 43 refused approvals 40 score below 0.4, and none of the 15 read by hand was a duplicate. */
+export const APPROVAL_DUPLICATE_CUTOFF = 0.4;
+
 /** The FIRST drafted shard at or above the cutoff, or `undefined`. Pure. AN EMPTY `corpus` YIELDS `undefined`, never
  *  a refusal — a corpus-build failure must not block a ratification. */
 export function draftedDuplicate(
@@ -4710,7 +4723,7 @@ export function draftedDuplicate(
   opts: { cutoff?: number; k?: number } = {},
 ): DraftedDuplicate | undefined {
   if (corpus.length === 0) return undefined;
-  const cutoff = opts.cutoff ?? DEFAULT_DUPLICATE_CUTOFF;
+  const cutoff = opts.cutoff ?? APPROVAL_DUPLICATE_CUTOFF;
   const k = opts.k ?? DUPLICATE_SLUG_SHINGLE_K;
   for (const candidate of draftedShardSlugs(fragmentYaml)) {
     const match = bestNearDuplicate(candidate, corpus, { k });
@@ -4721,16 +4734,16 @@ export function draftedDuplicate(
   return undefined;
 }
 
-/** The refusal text a {@link DraftedDuplicate} produces — the score, the cutoff, the filed id, and the TWO additive
- *  answers: cite the prior task, or say why this differs. Never "file less work". */
-export function draftedDuplicateRefusal(proposalId: string, dup: DraftedDuplicate, cutoff = DEFAULT_DUPLICATE_CUTOFF): string {
+/** The refusal text a {@link DraftedDuplicate} produces — the score, the cutoff, the filed id, what the check
+ *  compares, and the two answers that change its result. Never "file less work". */
+export function draftedDuplicateRefusal(proposalId: string, dup: DraftedDuplicate, cutoff = APPROVAL_DUPLICATE_CUTOFF): string {
   return (
     `${proposalId} would file ${dup.draftedPath}, which scores ${dup.score.toFixed(2)} ` +
     `(>= cutoff ${cutoff}) against ${dup.duplicateOf} — a task record already on origin/main. ` +
-    `Ratifying it would mint a second task for work that is already filed. TWO ANSWERS BOTH ` +
-    `CLEAR THIS, and both are additive: REFRAME the proposal so its draft cites ${dup.duplicateOf} ` +
-    `and names what it does NOT already cover, or RETIRE the proposal if ${dup.duplicateOf} ` +
-    `covers it. Never answer this by deleting a proof or narrowing files:.`
+    `Ratifying it would mint a second task for work that is already filed. This check ` +
+    `compares only the words of the two file names, which come from the titles, and reads nothing else in ` +
+    `the draft. If ${dup.duplicateOf} covers the work, RETIRE the proposal. If it does not, REDRAFT it with a ` +
+    `title that says what ${dup.duplicateOf} does not cover. Never answer this by deleting a proof or narrowing files:.`
   );
 }
 
@@ -5040,6 +5053,7 @@ export interface RatificationShardFile {
 /**
  * One `plan/tasks.d/` shard per task; the former monolith append first met `monolith-filing` at ratification.
  * Split at column-zero `- `, NEVER reserialize authored YAML. An unreadable `- id:` refuses the fragment:
+ * guessing a filename would prevent lint-plan from matching the task.
  */
 export function ratificationShardFiles(
   fragmentYaml: string,
