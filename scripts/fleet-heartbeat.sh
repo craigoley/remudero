@@ -115,13 +115,17 @@ fi
 if [ -n "$RELIEF_TOOL" ] && [ -d "$RELIEF_DISK" ] && [ "$(uname -s 2>/dev/null)" = "Linux" ] && command -v node >/dev/null 2>&1; then
   RELIEF_USED_PCT="$(df -Pk / "$RELIEF_DISK" 2>/dev/null | awk 'NR>1 {sub(/%/, "", $5); if ($5+0 > m) m=$5+0} END {print m+0}')"
   # W1-T18034: since when a disk is short, for the beat's verdict on the cleanup. A `df` that read nothing changes nothing.
+  # The cleanup starts at SHORT_PCT of scripts/disk-relief.mjs; the clock of the verdict still starts at 80%.
   RELIEF_SINCE_FILE="${RMD_ROOT}/state/disk-relief-short-since"
   RELIEF_START=""
   if [ "${RELIEF_USED_PCT:-0}" -ge "${RMD_HEARTBEAT_RELIEF_PCT:-80}" ]; then
     [ -s "$RELIEF_SINCE_FILE" ] || date -u +%s >"$RELIEF_SINCE_FILE" 2>/dev/null || true
-    RELIEF_START=1
   elif [ "${RELIEF_USED_PCT:-0}" -gt 0 ]; then
     rm -f "$RELIEF_SINCE_FILE"
+  fi
+  if [ "${RELIEF_USED_PCT:-0}" -ge "${RMD_HEARTBEAT_RELIEF_PCT:-76}" ]; then
+    RELIEF_START=1
+  elif [ "${RELIEF_USED_PCT:-0}" -gt 0 ]; then
     # W1-T18131: a cleanup that left a disk above its goal goes on below the start mark; the tool ends it at the goal.
     grep -q '"unfinished":\["' "${RMD_ROOT}/state/disk-relief-last.json" 2>/dev/null && RELIEF_START=1
   fi

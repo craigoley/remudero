@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { secretScanArgs } from "./worktree-git.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
   closeSync,
@@ -259,7 +260,7 @@ type PlanPrPreflightAsk = { commitSha: string; pr: { title: string; body: string
 type PlanPrPreflightFn = (commitSha: string, pr: PlanPrPreflightAsk["pr"]) => PlanPrPreflightResult;
 type PlanPrPreflightAsyncFn = (commitSha: string, pr: PlanPrPreflightAsk["pr"]) => PlanPrPreflightResult | Promise<PlanPrPreflightResult>;
 /** W1-T5672: a child-process ask; the sync driver runs `run`, the async one awaits `runAsync` so the loop turns meanwhile. */
-type NetAsk = { run: () => string; runAsync: () => Promise<string>; verb?: "git" | "gh" };
+type NetAsk = { run: () => string; runAsync: () => Promise<string>; verb?: "git" | "gh"; scanned?: boolean };
 type LandingAsk = PlanPrPreflightAsk | NetAsk;
 type AskReply = PlanPrPreflightResult | string;
 type PreflightSteps<R> = Generator<LandingAsk, R, AskReply>;
@@ -279,6 +280,7 @@ function landingNet(git: GitExec, gh: GhExec, seam: { gitAsync?: GitExecAsync; g
     *git(args, opts) {
       return (yield {
         verb: "git",
+        scanned: secretScanArgs(args) !== undefined,
         run: () => git(args, opts),
         runAsync: () => (seam.gitAsync ? seam.gitAsync(args, opts) : Promise.resolve().then(() => git(args, opts))),
       }) as string;
@@ -317,7 +319,8 @@ const newGitMeter = (driver: LandingGitMeter["driver"]): LandingGitMeter => ({ d
 
 function meterGit(meter: LandingGitMeter | undefined, ask: NetAsk, loopMs: number, wallMs: number): void {
   if (meter === undefined || ask.verb !== "git") return;
-  meter.calls++;
+  // W1-T18479: a push is two children, its secret scan and itself.
+  meter.calls += ask.scanned ? 2 : 1;
   meter.loopMs += loopMs;
   meter.wallMs += wallMs;
 }
@@ -384,13 +387,17 @@ const syncPreflightOf = (root: string, opts: LandFeedbackOpts): PlanPrPreflightF
 const GIT_OUTPUT_BYTES = 1 << 26;
 
 function defaultGit(root: string): GitExec {
-  return (args, opts) =>
-    execFileSync("git", ["-C", root, ...args], {
+  return (args, opts) => {
+    const run = (argv: string[]) => execFileSync("git", ["-C", root, ...argv], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: GIT_OUTPUT_BYTES,
       env: opts?.env ?? process.env,
     });
+    const scan = secretScanArgs(args);
+    if (scan) run(scan);
+    return run(args);
+  };
 }
 
 function defaultGh(): GhExec {
@@ -401,8 +408,13 @@ const execFileAsync = promisify(execFile);
 
 /** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here. */
 function defaultGitAsync(root: string): GitExecAsync {
-  return async (args, opts) =>
-    (await execFileAsync("git", ["-C", root, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+  return async (args, opts) => {
+    const run = async (argv: string[]) =>
+      (await execFileAsync("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+    const scan = secretScanArgs(args);
+    if (scan) await run(scan);
+    return run(args);
+  };
 }
 
 /** {@link defaultGh} through the paced, timeout-bound async transport (W1-T5672). */

@@ -47,7 +47,7 @@ test("W1-T14038 criterion 1: the routed model's successful durations set its own
   assert.equal(reviewerDurationTail(successful.slice(0, 3), ROUTED), undefined);
 });
 
-type Sample = { ms: number; routedModel?: string; signal?: boolean; rejectOnAbort?: boolean };
+type Sample = { ms: number; routedModel?: string; signal?: boolean; rejectOnAbort?: boolean; votes?: "PASS" | "FAIL" };
 
 async function review(t: TestContext, samples: Sample[],
   { missingProof = false, withPriorWithhold = false, passes = 1, clockBoundMs = IDLE_BOUND, priorAsShadow = undefined as "record-only" | "legacy-record-only" | "comparison" | undefined } = {}) {
@@ -115,7 +115,7 @@ async function review(t: TestContext, samples: Sample[],
         t.mock.timers.tick(sample.ms);
         if (args.signal?.aborted && sample.rejectOnAbort) throw new Error("provider aborted");
         const signalled = args.signal?.aborted || sample.signal;
-        return { sessionId: `fixture-${index}`, text: "REVIEW_VERDICT 1: PASS", blocks: [], stderr: "",
+        return { sessionId: `fixture-${index}`, text: sample.votes === "FAIL" ? "REVIEW_VERDICT 1: FAIL (c) — the change does not do what the claim says" : "REVIEW_VERDICT 1: PASS", blocks: [], stderr: "",
           exit: signalled ? { kind: "signal", signal: "SIGTERM" } : { kind: "exit", code: 0 },
           subtype: signalled ? "error_codex" : "success", isError: signalled === true, apiError: false,
           numTurns: 1, permissionDenials: [], childEnvKeys: [], model: MOUNT.model, routedModel: model,
@@ -237,6 +237,30 @@ test("each duration-tail stop already withheld at an input doubles the next revi
   const comparison = await review(t, [{ ms: 101 }, { ms: 150 }], { passes: 2, priorAsShadow: "comparison" });
   assert.deepEqual(comparison.aborted, [0, 1]);
   assert.deepEqual(comparison.stopped.map(row => [row.bound_ms, row.prior_tail_stops]), [[100, 0], [100, 0]]);
+});
+
+test("W1-T18538: an extra sample gets twice the first sample's bound, so a slow one no longer ends the review", async (t) => {
+  const second = await review(t, [{ ms: 90, votes: "FAIL" }, { ms: 150, votes: "FAIL" }]);
+  assert.deepEqual(second.aborted, []);
+  assert.deepEqual(second.posted.map(row => row.state), ["failure"]);
+  const third = await review(t, [{ ms: 90, votes: "FAIL" }, { ms: 90 }, { ms: 150, votes: "FAIL" }]);
+  assert.deepEqual(third.aborted, []);
+  assert.deepEqual(third.posted.map(row => row.state), ["failure"], "the third sample's majority stands");
+  const passed = await review(t, [{ ms: 90, votes: "FAIL" }, { ms: 90 }, { ms: 150 }]);
+  assert.deepEqual(passed.posted.map(row => row.state), ["success"], "two finished passes of three stand, as before");
+  const first = await review(t, [{ ms: 150, votes: "FAIL" }]);
+  assert.deepEqual(first.aborted, [0], "the first sample keeps its own bound");
+});
+
+test("W1-T18538: a stopped extra sample never turns a fail or a disagreement into a verdict", async (t) => {
+  const failThenStopped = await review(t, [{ ms: 90, votes: "FAIL" }, { ms: 201 }]);
+  const splitThenStopped = await review(t, [{ ms: 90, votes: "FAIL" }, { ms: 90 }, { ms: 201 }]);
+  for (const [result, stoppedAt] of [[failThenStopped, 1], [splitThenStopped, 2]] as const) {
+    assert.deepEqual(result.aborted, [stoppedAt]);
+    assert.equal(result.verdict.verdictWithheld, REASON);
+    assert.deepEqual(result.posted, []);
+    assert.deepEqual(result.stopped.map(row => [row.bound_ms, row.prior_tail_stops]), [[200, 0]]);
+  }
 });
 
 test("once the doubled bound reaches the reviewer's clock bound, no duration-tail stop is armed", async (t) => {
