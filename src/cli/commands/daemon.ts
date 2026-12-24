@@ -3399,10 +3399,9 @@ export async function daemonCommand(
             githubFor: laneGithubFor,
             // W1-T2513/W1-T9763: the coalescer above, over the daemon's plan store; inert under `skipGitSync`.
             planSnapshot: tapPlanSnapshot(admittedPlan, planSyncCoalescer.sync),
-            // W1-T3793: only the daemon offers the cooperative external-CI-wait handoff. The
-            // existing adapter is material-and-clean only; unassessed, dirty, and degraded
-            // readings remain undefined and therefore cannot manufacture a restart.
-            externalWaitFreshness: daemonFreshnessReads(effectiveRepoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).externalWaitFreshness,
+            // W1-T3793/W1-T18536: only the daemon offers the cooperative handoff, and the daemon's own restart decision
+            // answers it, so a run never gives way to a restart this daemon would defer.
+            externalWaitFreshness: runOptions?.restartAwaitsRun,
             externalWaitRecycle: () => recyclePauseDetail(config.root),
             // W1-T5345: a daemon lane is free once its PR is open — the sweep owns CI wait and review.
             handOffAtPrOpen: true,
