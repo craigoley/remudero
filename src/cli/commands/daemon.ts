@@ -3332,7 +3332,7 @@ export async function daemonCommand(
           // W1-T14874: then every claim the landed sweep left is judged by the W1-T9432 silence judge, which no lane
           // reaches for a task selection defers as claim-held; a claim silent for 2W is dropped, and nothing is minted.
           return Object.assign(landed.then(async (released) => [...released, ...(await (deps.sweepSilentClaims ?? sweepSilentDispatchClaims)(reserver, await listing, {
-            run: gitClaimRunnerAsync(claimDir), stateDir: dirname(ledgerPath), log, localHost: hostname(),
+            run: gitClaimRunnerAsync(claimDir), stateDir: dirname(ledgerPath), log, localHost: hostname(), hostProbe: realBootSweepHostProbe,
             skip: new Set(released.filter((r) => r.dropped).map((r) => r.taskId)),
           }))]), { listing });
         },
