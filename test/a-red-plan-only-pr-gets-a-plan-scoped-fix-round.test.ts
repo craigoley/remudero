@@ -256,8 +256,9 @@ test("the plan round carries read, spawn, metadata and push errors as refusals",
   assert.match((await runner.runPlanScopedFixRound(moved.input)).reason!, /head moved/);
   assert.equal(moved.spawned(), 0);
   const missing = roundFixture({ report: "no commit subject" });
-  assert.match((await runner.runPlanScopedFixRound(missing.input)).reason!, /COMMIT_MESSAGE/);
-  assert.deepEqual(missing.pushed, []);
+  assert.equal((await runner.runPlanScopedFixRound(missing.input)).outcome, "pushed");
+  assert.deepEqual(missing.pushed, [NEXT]);
+  assert.match(missing.calls.find((c) => c[0] === "commit")![2]!, /^chore\(plan\): repair lint-plan on #9000\n/);
 });
 
 test("the plan round's default git seam commits in a detached tree", async () => {
