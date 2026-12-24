@@ -1536,6 +1536,7 @@ import {
   planShardSlugCorpus,
   proofGrepUnmatchableViolations,
   proofGrepSelfCertifyingViolations,
+  rulingVerifyViolation,
   // Source-text compatibility: GENERATED_LEDGER_CLASSES and isCompanionPath moved with
   // scopeGuardOutOfScopeFiles into lib/prompt-render.ts.
   type AddedExport,
@@ -38981,6 +38982,13 @@ export function namesATask(token: string): boolean {
   return /^W\d+-T[0-9A-Za-z]+$/.test(token);
 }
 
+/** W1-T18439: the parked task a `verify-human:<id>` or `machine-judge:<id>` ask is about, or undefined for any other ask. */
+function parkedTaskOfAsk(askId: string, plan: Plan): string | undefined {
+  const taskId = /^(?:verify-human|machine-judge):/.test(askId) ? deriveTaskReferent(askId) : undefined;
+  const task = taskId === undefined ? undefined : plan.byId.get(taskId);
+  return task?.verify === "human" && task.status === "queued" ? taskId : undefined;
+}
+
 /** W1-T4050 — the proposal `approveParkedTask` stages when `risk.verifyHumanReleaseEnabled` is
  *  `false`, rather than writing the release row directly. Derived from `taskId` alone, so
  *  naming the same parked task twice while the switch stays off stages one proposal, not two
@@ -39049,6 +39057,10 @@ export function approveParkedTask(
   }
   if (task.status !== "queued") {
     return { code: 2, message: `rmd approve: ${taskId} is status:${task.status} — only a queued task can be released` };
+  }
+  // W1-T18439: the linter refuses a task that lists the decision log at verify auto; the same test says it cannot be released.
+  if (rulingVerifyViolation({ ...task, verify: "auto" }) !== undefined) {
+    return { code: 2, message: `rmd approve: ${taskId} lists DECISIONS.md, and no build can record a person's ruling — the ruling must reach DECISIONS.md by pull request; nothing released` };
   }
   // The writer is the last authority boundary: callers other than the cadence helper may supply
   // machine provenance. Neither a stale release nor a low model verdict can lift a plan hold or
@@ -39404,7 +39416,13 @@ export async function approveCommand(
     console.error(`rmd approve: unknown proposal '${proposalId}' — not in the ACTIVE registry (state/inbox-proposals.json)`);
     return 2;
   }
-  if (needsDraftBeforeApprove(proposal, classification)) {
+  // W1-T18439: approving a parked task's ask releases that task, whatever draft the ask holds: the draft used to be filed as a
+  // new task while the approved one stayed parked. A settled ask is refused below, and an ask the operator reframed is drafted and
+  // filed with that feedback, both as before.
+  const settled = classification.state === "ratified" || classification.state === "declined" || classification.state === "retired";
+  const reframed = (proposal.reframeHistory ?? []).some((round) => !round.retracted);
+  const parkedTaskId = settled || reframed ? undefined : parkedTaskOfAsk(proposalId, plan);
+  if (parkedTaskId === undefined && needsDraftBeforeApprove(proposal, classification)) {
     // W1-T14312: the daemon left this operator-only proposal undrafted; the operator's approve is the ask that drafts it.
     const drafting = await draftOnApprove(proposal, { config, owner, repo, inboxRoot, ledgerPath, draftBatch: deps.draftBatch });
     if (!drafting.ok) {
@@ -39423,11 +39441,12 @@ export async function approveCommand(
     return 1;
   }
 
-  if (classification.state === "ready" && classification.releaseTaskId) {
-    const code = await approveCommand([classification.releaseTaskId], deps);
-    if (code === 0 && releasedTaskIds(readLedgerRawLines(ledgerPath), plan).has(classification.releaseTaskId)) {
+  const releaseTaskId = parkedTaskId ?? (classification.state === "ready" ? classification.releaseTaskId : undefined);
+  if (releaseTaskId) {
+    const code = await approveCommand([releaseTaskId], deps);
+    if (code === 0 && releasedTaskIds(readLedgerRawLines(ledgerPath), plan).has(releaseTaskId)) {
       appendLedger(ledgerPath, { run_id: `APPROVE-${proposalId}`, task_id: proposalId,
-        step: "ratify.approved", release_task_id: classification.releaseTaskId });
+        step: "ratify.approved", release_task_id: releaseTaskId });
       approveNoteChain(rest, proposalId, config, deps);
     }
     return code;
