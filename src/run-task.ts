@@ -14292,7 +14292,7 @@ function* reapBranchesSteps(
   const containmentError = (why: string) => printError(`rmd reap-branches: PR-head containment: ${why}`);
   const containmentGit = opts.exec?.bind(undefined, "git") ??
     ((args: string[], input?: string) => gitLeaf(checkoutRoot, args, { input, maxBuffer: 1 << 26 }));
-  const containment = candidateShas.size === 0 ? undefined : yield* readPullHeadContainmentSteps(
+  let containment = candidateShas.size === 0 ? undefined : yield* readPullHeadContainmentSteps(
     containmentGit, candidateShas, containmentError,
   );
   const leftoverPullSets = opts.onLeftoverPullSetsUpdate && (yield* removeLeftoverPullSetsSteps(
@@ -14560,20 +14560,32 @@ function* reapBranchesSteps(
   const openNumbers = new Set<string>();
   let openSnapshotMatches = true;
   try {
-    const readShas = containment !== undefined;
-    const raw = yield* step(() => exec("gh", [
-      "api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`, "--jq",
-      readShas ? '.[]|"\\(.head.ref)\\t\\(.number)\\t\\(.head.sha)"' : ".[].head.ref",
-      ...(readShas ? ["--paginate"] : []),
-    ]));
-    openHeads = new Set();
-    for (const line of raw.split("\n").filter((l) => l.trim())) {
-      const [name, number, sha] = line.trim().split("\t");
-      openHeads.add(name);
-      if (readShas) {
-        openNumbers.add(number);
-        if (!sha || containment.headShas.get(number) !== sha) openSnapshotMatches = false;
+    // The patch-id reads above take minutes on a large corpus, and any open PR that moves meanwhile voids the whole
+    // walk. So a stale walk is read once more here, seconds before the open heads it is compared with.
+    for (let walkedAgain = false; ; walkedAgain = true) {
+      openHeads = undefined;
+      openNumbers.clear();
+      openSnapshotMatches = true;
+      const readShas = containment !== undefined;
+      const raw = yield* step(() => exec("gh", [
+        "api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`, "--jq",
+        readShas ? '.[]|"\\(.head.ref)\\t\\(.number)\\t\\(.head.sha)"' : ".[].head.ref",
+        ...(readShas ? ["--paginate"] : []),
+      ]));
+      openHeads = new Set();
+      for (const line of raw.split("\n").filter((l) => l.trim())) {
+        const [name, number, sha] = line.trim().split("\t");
+        openHeads.add(name);
+        if (containment !== undefined) {
+          openNumbers.add(number);
+          if (!sha || containment.headShas.get(number) !== sha) openSnapshotMatches = false;
+        }
       }
+      if (openSnapshotMatches || walkedAgain) break;
+      const fresh = yield* readPullHeadContainmentSteps(containmentGit, candidateShas, containmentError);
+      if (fresh === undefined) break;
+      containment = fresh;
+      for (const f of eligible) pullsByBranch.set(f.name, fresh.pullsByTip.get(liveHeads.get(f.name)!) ?? []);
     }
   } catch (err) {
     const why = String((err as Error)?.message ?? err);
@@ -14643,6 +14655,8 @@ function* reapBranchesSteps(
         ...("error" in claims ? { claims_error: claims.error } : {}),
         open_heads_read: openHeads !== undefined,
         would_reap: staleHolds.length,
+        withheld: staleHolds.length - actable.length,
+        open_pulls_moved: !openSnapshotMatches,
         archived: outcome.archived,
         failed: outcome.failed,
         capped: outcome.capped,
@@ -14674,6 +14688,7 @@ function* reapBranchesSteps(
         step: "branch_reap.pruned",
         withheld: screen!.withheld.length,
         withheld_branches: screen!.withheld.map((w) => w.name),
+        open_pulls_moved: !openSnapshotMatches,
         deleted: outcome.deleted.length,
         skipped: outcome.skipped.length,
         failed: outcome.failed.reduce((n, f) => n + f.names.length, 0),

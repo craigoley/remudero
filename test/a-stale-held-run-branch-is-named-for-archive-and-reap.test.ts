@@ -149,12 +149,16 @@ const ATOMIC_PUSH = ["git", "push", "--atomic", `--force-with-lease=refs/heads/$
   `${SHA}:refs/rmd-recovery/reaped/${BRANCH}/${SHA}`, `:refs/heads/${BRANCH}`];
 
 /** One reap pass over a corpus holding one stale unshipped run branch (30 days, no PR, tip not in main). */
-function pass(rest: string[], opts: { armed?: boolean; root?: string; pushFails?: boolean } = {}) {
+function pass(rest: string[], opts: { armed?: boolean; root?: string; pushFails?: boolean; openPullMoves?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}reap-act-`));
   const ledgerPath = join(dir, "ledger.ndjson");
   const calls: string[][] = [];
   const exec = (cmd: string, args: string[]): string => {
     calls.push([cmd, ...args]);
+    if (opts.openPullMoves && args[0] === "for-each-ref" && args.at(-1) === "refs/rmd-branch-reap/pulls") {
+      return `refs/rmd-branch-reap/pulls/7\t${calls.filter((c) => c[1] === "fetch").length > 1 ? "after" : "before"}`;
+    }
+    if (opts.openPullMoves && cmd === "gh" && args[1].includes("state=open")) return "some-feature\t7\tafter";
     if (args[0] === "ls-remote") return args.includes("refs/rmd-dispatch/*") ? "" : `a1\trefs/heads/main\n${SHA}\trefs/heads/${BRANCH}\n`;
     if (args[0] === "for-each-ref") return args.includes("--merged=origin/main") ? "origin/main\n" : `origin/main\ta1\t1\norigin/${BRANCH}\t${SHA}\t${Math.floor((NOW - 30 * DAY) / 1000)}\n`;
     if (args[0] === "merge-base") throw new Error("not an ancestor");
@@ -197,6 +201,12 @@ test("armed, a stale held branch is archived and deleted in ONE atomic push leas
   assert.equal(shadow, undefined, "act mode replaces the shadow row");
   const ref = `refs/rmd-recovery/reaped/${BRANCH}/${SHA}`;
   assert.ok(out.includes(`  restore: git fetch origin ${ref}:${ref} && git push origin ${ref}:refs/heads/${BRANCH}`));
+});
+
+test("a stale held branch is archived although an unrelated open PR moved during the pass", () => {
+  const { archived, pushes } = pass(["--archive-stale"], { armed: true, openPullMoves: true });
+  assert.deepEqual(pushes, [ATOMIC_PUSH]);
+  assert.deepEqual([archived.would_reap, archived.withheld, archived.open_pulls_moved], [1, 0, false]);
 });
 
 test("unarmed, the stale held branch is only ledgered in shadow and nothing is pushed", () => {
