@@ -9,7 +9,7 @@ import { legacyHostScript, withoutRegistrySelection } from "#test/helpers/gh-shi
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -307,8 +307,9 @@ test("an instance whose state is unreadable answers unavailable with the reason"
     assert.equal((await get(url, "/v1/i/console/repos")).status, 503, "a missing instance cannot fall back to core's repository projection");
     assert.equal((await post(url, "/v1/i/console/control/pause")).status, 503, "a control on an unavailable instance writes nothing");
 
-    // A state directory that disappears after startup is noticed per request.
-    rmSync(join(stateBase, "site", "state"), { recursive: true, force: true });
+    // A state directory that disappears after startup is noticed per request. It is renamed away, not removed: serve's
+    // analytics worker may still save its checkpoint there, and a removal then fails with ENOTEMPTY.
+    renameSync(join(stateBase, "site", "state"), join(stateBase, "site", "state-gone"));
     const gone = await get(url, "/v1/i/site/status");
     assert.equal(gone.status, 503);
     assert.match(String(gone.body.reason), /state directory .*site.*unreadable: ENOENT/);
