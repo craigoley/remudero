@@ -8,6 +8,7 @@ import { CHECKOUT_LOCK_HOLDER_PATIENCE_MS, CHECKOUT_LOCK_POLL_MS, waitOutLockHol
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { isManagedCheckoutLockBusy, ManagedCheckoutRefreshRefusedError, refreshManagedCheckout } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T18779: on 2026-12-24 at 20:16Z one build held the checkout lock for 198 s while it cut its worktree. The builds behind it
 // waited 75 s each, and four of them were thrown away within 15 s of each other.
@@ -79,6 +80,6 @@ test("W1-T18779 criterion 3: any other refusal is not waited on", async () => {
 });
 
 test("W1-T18779 criterion 1: the build path waits for the checkout this way", () => {
-  const verb = readFileSync(new URL("../../src/cli/commands/run-task-verb.ts", import.meta.url), "utf8");
+  const verb = readFileSync(join(REPO_ROOT, "src/cli/commands/run-task-verb.ts"), "utf8");
   assert.match(verb, /checkoutRefresh = await waitOutLockHolders\(\s*\(\) => refreshManagedCheckout\(repoDir, /);
 });
