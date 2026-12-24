@@ -38,11 +38,12 @@ export type HoldConditionReading = "met" | "waiting" | "closed" | "unreadable";
 /** `pullRequest` is the open pull request that met an own-build condition. */
 export interface HoldConditionAnswer { reading: HoldConditionReading; pullRequest?: number }
 export interface HoldPullRequest { state: string; branch: string; draft: boolean; ownRepository: boolean }
+export type OpenPullRequests = readonly { number: number; headRefName?: string }[];
 /** What a condition is read from: core's git history, the open rows the daemon already holds, and one pull request by number. */
 export interface HoldConditionSources {
   coreCheckout: string;
   /** `undefined`: the daemon's last list read failed. */
-  openPullRequests: () => readonly { number: number; headRefName?: string }[] | undefined;
+  openPullRequests: () => OpenPullRequests | undefined;
   pullRequest: (number: number) => Promise<HoldPullRequest | undefined>;
   git?: Git;
 }
@@ -131,6 +132,10 @@ export function releasedRecordText(text: string, reason: string): { text: string
 export interface HoldReleasePorts extends HoldConditionSources {
   /** Read on each pass, so a host that names or drops its private catalog needs no restart. */
   destination: () => PlanDestinationRepository | undefined;
+  /** When the daemon read the list `openPullRequests` answers with. A long tick leaves it old (W1-T18530). */
+  openPullRequestsReadAtMs: () => number | undefined;
+  /** One direct read of that list, asked only when the daemon's own is older than the interval. `undefined`: it failed. */
+  readOpenPullRequests: () => Promise<OpenPullRequests | undefined>;
   /** The paths an earlier pass handed to the landing and that main does not hold yet. */
   staged: () => ReadonlySet<string>;
   /** Every ready record in one call, so one pass costs at most one pull request. */
@@ -152,6 +157,21 @@ function closedPrerequisiteReport(task: string, names: readonly string[]): Escal
     ],
     recommendation: release,
     consequence: `${task} stays queued and is never built.`,
+  };
+}
+
+function refusedReleaseReport(task: string, path: string, reason: string): Escalation {
+  const repair = "Correct the record";
+  return {
+    class: "MANUAL", taskId: `HOLD:${task}:refused`,
+    summary: `${task} stays on hold although every condition is met: its release was refused`,
+    detail: `The fleet tried to end the hold in ${path}. The edit was refused: ${reason}`,
+    options: [
+      { label: repair, detail: "Fix what the refusal names. The next pass then ends the hold by itself.", kind: { type: "operator-only" } },
+      { label: "End the hold by hand", detail: "Remove dispatch_hold and dispatch_hold_until from the record.", kind: { type: "operator-only" } },
+    ],
+    recommendation: repair,
+    consequence: `${task} stays on hold, and so does the review of its pull request.`,
   };
 }
 
@@ -189,19 +209,25 @@ async function reportClosedBuilds(deps: HoldReleasePorts, at: PlanDestinationRep
   }
 }
 
+/** What one pass saw. Unchanged answers are not ledgered again, so without this a silent pass and a missing one read alike. */
+export interface HoldReleasePass { holds: number; ready: number; list: "daemon" | "direct" | "not_needed"; list_age_ms: number | null }
+
 /** One pass. `settled` remembers each record whose answer cannot change until its bytes do, so it is ledgered once. */
-export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<string, string>): Promise<void> {
+export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<string, string>): Promise<HoldReleasePass | undefined> {
   const git = deps.git ?? hostWorktreeGitAsync;
   const at = deps.destination();
-  if (at === undefined) return;
+  if (at === undefined) return undefined;
   const listing = await git(at.checkoutDir, ["grep", "-n", "-e", "^  dispatch_hold: true", "-e", "^- id:", "origin/main", "--", heldShardDir(at.checkoutDir)],
     { maxBuffer: 64 * 1024 * 1024 });
   await reportClosedBuilds(deps, at, git, settled);
   const paths = heldShardPaths(listing.replace(/^origin\/main:/gm, ""));
-  if (paths.length === 0) return;
+  const pass: HoldReleasePass = { holds: 0, ready: 0, list: "not_needed", list_age_ms: null };
+  if (paths.length === 0) return pass;
   const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths }, (args) => git(at.checkoutDir, args, { maxBuffer: 1 << 26 }));
   const staged = deps.staged();
+  const refusals: Escalation[] = [];
   const ready: Array<{ input: TaskFileInput; settle: (landed: TaskFilesLandingResult) => void }> = [];
+  let from: HoldConditionSources = deps;
   for (const { path, shard } of heldQueuedShards([...files].map(([path, file]) => ({ path, text: file.text })))) {
     const conditions = holdConditions(shard);
     if (conditions === undefined || staged.has(path)) continue;
@@ -213,9 +239,19 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
       deps.log(HOLD_RELEASE_STEP, { hold_task: task, path, outcome, ...fields });
     };
     if ("malformed" in conditions) { answer("malformed", { entry: conditions.malformed }); continue; }
+    pass.holds += 1;
+    if (pass.list === "not_needed" && conditions.some(({ kind }) => kind === "own_build")) {
+      const readAtMs = deps.openPullRequestsReadAtMs();
+      pass.list_age_ms = readAtMs === undefined ? null : (deps.clock ?? systemClock).now() - readAtMs;
+      pass.list = pass.list_age_ms !== null && pass.list_age_ms <= HOLD_RELEASE_INTERVAL_MS ? "daemon" : "direct";
+      if (pass.list === "direct") {
+        const open = await deps.readOpenPullRequests() ?? deps.openPullRequests(); // a failed read leaves the older list
+        from = { ...deps, openPullRequests: () => open };
+      }
+    }
     const readings = new Map<string, HoldConditionReading>(), met: string[] = [];
     for (const condition of conditions) {
-      const { reading, pullRequest } = await readHoldCondition(condition, deps);
+      const { reading, pullRequest } = await readHoldCondition(condition, from);
       readings.set(condition.name, reading);
       met.push(pullRequest === undefined ? condition.name : `${condition.name} as remudero#${pullRequest}`);
     }
@@ -230,8 +266,15 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
     if ([...readings.values()].some((reading) => reading !== "met")) { answer("waiting", { conditions: read }); continue; }
     const day = (deps.clock ?? systemClock).iso().slice(0, 10);
     const reason = `${day}: every condition is met (${met.join(", ")})`;
+    // The same bytes refuse again on each main, so the owner hears of them once.
+    const reportRefusal = (why: string): void => {
+      const key = `${task}:refused`;
+      if (settled.get(key) === text) return;
+      settled.set(key, text);
+      refusals.push(refusedReleaseReport(task, path, why));
+    };
     const edited = releasedRecordText(text, reason);
-    if ("refused" in edited) { answer("refused", { reason: edited.refused, conditions: read }); continue; }
+    if ("refused" in edited) { answer("refused", { reason: edited.refused, conditions: read }); reportRefusal(edited.refused); continue; }
     ready.push({
       input: { relPath: path, content: edited.text, claim: `The hold on ${task} ends because every condition it names is met`,
         proof: `grep: hold_released: "${day} in ${path}` },
@@ -239,16 +282,22 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
         const refusal = [...landed.refused, ...landed.setAside].find((entry) => entry.path === path);
         const accepted = landed.landed.includes(path) || landed.waiting.includes(path);
         if (refusal !== undefined || !accepted) answer("refused", { reason: refusal?.reason ?? landed.error ?? "the landing staged nothing", conditions: read });
-        else answer("released", { reason, conditions: read, pr_url: landed.prUrl ?? null });
+        // A red that main causes, or a failed push, can clear by itself; only the record's own refusal needs its owner.
+        if (refusal !== undefined && refusal.mainRed !== true) reportRefusal(refusal.reason);
+        if (refusal === undefined && accepted) answer("released", { reason, conditions: read, pr_url: landed.prUrl ?? null });
       },
     });
   }
-  if (ready.length === 0) return;
-  const landed = await deps.land(at, ready.map(({ input }) => input), sha);
-  for (const { settle } of ready) settle(landed);
+  pass.ready = ready.length;
+  if (ready.length > 0) {
+    const landed = await deps.land(at, ready.map(({ input }) => input), sha);
+    for (const { settle } of ready) settle(landed);
+  }
+  for (const refusal of refusals) await deps.report(refusal);
+  return pass;
 }
 
-/** The daemon's timer. A pass still running makes the next tick a no-op, and a failed pass is ledgered, never thrown. */
+/** The daemon's timer: one row per pass. A pass still running makes the next tick a no-op, and a failed one is ledgered, never thrown. */
 export function startHoldRelease(deps: HoldReleasePorts, intervalMs = HOLD_RELEASE_INTERVAL_MS): { close: () => void } {
   const settled = new Map<string, string>();
   let running = false;
@@ -256,6 +305,7 @@ export function startHoldRelease(deps: HoldReleasePorts, intervalMs = HOLD_RELEA
     if (running) return;
     running = true;
     void releaseFinishedHolds(deps, settled)
+      .then((pass) => { if (pass) deps.log(HOLD_RELEASE_STEP, { outcome: "pass", ...pass }); })
       .catch((error: unknown) => deps.log(HOLD_RELEASE_STEP, { outcome: "pass_failed", reason: String((error as Error)?.message ?? error).slice(0, 300) }))
       .finally(() => { running = false; });
   }, intervalMs);

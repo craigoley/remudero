@@ -52,7 +52,7 @@ and bundlemain-measure2.jsonl (tsx cache warm).
    tsx (`demoted: …`), and a new source hash tries the bundle again. `dist/child-entries/main-entry.off` sends every
    boot of that tree to tsx.
 5. Serve stays on tsx until its own change. Its supervisor and generations start through
-   `src/lib/serve-supervisor.ts`, not `bin/rmd daemon`.
+   `src/lib/serve-supervisor.ts`, not `bin/rmd daemon`. W1-T9117 made that change: see "Serve" below.
 
 ADR 0006 decision 1 is superseded for the daemon verb only.
 
@@ -76,3 +76,44 @@ ADR 0006 decision 1 is superseded for the daemon verb only.
   (OBSERVED, `--main-entry` cold build). A boot with a current build spends 0.1-0.8 s hashing the tree.
 - Rollback is a revert of bin/rmd. It takes effect at each daemon's next start, and no bundle needs deleting. The
   per-tree `dist/child-entries/main-entry.off` file is a rollback that needs no deploy.
+
+## Serve
+
+Built in W1-T9117. Serve is the fourth main to start from the bundle, through the same resolver, demotion marker and
+linked maps. No second mechanism was added. `rmd serve` itself, unsupervised, stays on tsx.
+
+1. GENERATIONS. Before it forks a generation, `generationCommand` (src/lib/serve-supervisor.ts) asks the slot's OWN
+   resolver, `node <slot>/scripts/build-child-entries.mjs --root <slot> --main-entry serve-generation`. That is the
+   line bin/rmd runs, so the slot is judged by its own recipe and source hash. When the answer is bundle, the
+   generation starts as `<slot>/dist/child-entries/run-task.mjs serve …` under plain node with `--expose-gc` and
+   `--enable-source-maps`, and no tsx loader. On any doubt it returns the tsx command exactly as before. Examples of
+   doubt: no resolver in the slot (a sha from before this change), no current build, a missing map or worker
+   bundle, the off switch, an unsettled attempt, or a resolver that fails or exceeds its 30 s backstop.
+   `serve.generation_forked` names the entry and the reason (`entry_kind`, `entry_reason`).
+
+   The verb uses only an existing bundle. The slot's build is made and verified when the slot is prepared
+   (src/lib/serve-slots.ts), so the supervisor never runs esbuild. The resolver runs synchronously, because a
+   generation is forked synchronously. It hashes the slot's tree, about 0.1-0.8 s by the daemon's measure. The active
+   generation keeps serving through it, because the supervisor is never on the data path.
+2. DEMOTION. A bundled generation's resolver writes the attempt marker beside the slot's bundle. The supervisor settles
+   it when that generation reaches ready: a handoff standby that passed readiness, or a cold generation whose
+   readiness gate is met. `serve.generation_entry_settled` records the settle. If a bundled generation exits before
+   ready, the attempt stays unsettled, and the next generation of that source starts on tsx (`demoted: a bundled
+   serve-generation boot of this source never reached ready`).
+   Every bundled serve start arms the attempt again, so an earlier ready does not cover a later start in the same slot.
+3. THE SUPERVISOR. `serve-supervisor-main` is a CHILD_ENTRIES entry, so the image build (deploy/Dockerfile) bundles it.
+   It is built wherever its source exists. deploy/serve-container.sh asks the image's resolver about the
+   `serve-supervisor` verb (an existing bundle only, with an attempt). When the answer is bundle, it starts
+   `node --enable-source-maps /app/dist/child-entries/serve-supervisor-main.mjs`. Otherwise it runs today's tsx line.
+   `RMD_MAIN_ENTRY` carries the choice to `serve.supervisor_start`, and a bundled supervisor settles its attempt at
+   that row. If a bundled supervisor dies before then, the next start of the container begins on tsx.
+
+   This path is BAKED: it ships with an image build and a replace, not at merge. Confirm it with `docker inspect` on
+   the running serve container.
+4. CHILDREN KEEP TSX. A bundled generation is given a `data:` preload that loads no tsx. The preload appends the
+   slot's tsx loader to `process.execArgv` before serve starts, so every child that serve starts from a .ts source
+   inherits the loader, as children did under a tsx generation. This is the daemon's rule (src/lib/main-entry.ts). A
+   child started from a bundle drops the loader (`execArgvWithoutTsx`).
+
+Rollback is a revert. A slot's or the image's `dist/child-entries/main-entry.off` sends every start of that tree to
+tsx, and that needs no deploy.

@@ -221,7 +221,7 @@ test("W1-T5053: the host view carries each host route's body over the same input
     assert.deepEqual([data.control.paused, data.control.daemonLive, data.skills.map((s) => s.name), data.providerRouting.state], [true, true, ["review"], "not-probed"]);
     assert.deepEqual(data.selfMeasurement.status === "ok" ? data.selfMeasurement.rows.map((r) => r.ts) : data.selfMeasurement, ["2026-09-22T11:30:00.000Z", "2026-09-21T11:00:00.000Z"], "the archive and the live file were both read");
     assert.deepEqual(data.gauges, { diskFreeBytes: 123_456_789, rateLimitRemaining: 4321 }, "the gauges are exact, never banded");
-    assert.deepEqual(body!.sources.map((s) => [s.name, s.state]), [["host-probe:core", "fresh"], ["account:core", "fresh"], ["ledger:core", "fresh"]]);
+    assert.deepEqual(body!.sources.map((s) => [s.name, s.state]), [["host-probe:core", "fresh"], ["account:core", "fresh"], ["ledger:core", "fresh"], ["host-readings:core", "fresh"]]);
   } finally {
     server.close();
     w.cleanup();
@@ -292,8 +292,9 @@ test("W1-T5053: the host legacy side computes the route parts and takes the view
   const at = { ms: NOW };
   try {
     const view = createHostView({ config: w.config, ledgerSource, clock: clockAt(at), read: pinned(w.config), diskFree: () => 7, rateLimit: async () => 9, selfMeasurement: async () => ({ status: "ok", rows: [] }) });
-    const sampled = view.materialize(ctx(at.ms))[0]!.data as HostViewData;
-    const withView = hostLegacyView(pinned(w.config), () => sampled).compute(new URLSearchParams());
+    const body = view.materialize(ctx(at.ms))[0]!;
+    const sampled = body.data as HostViewData;
+    const withView = hostLegacyView(pinned(w.config), () => body).compute(new URLSearchParams());
     assert.ok(!("error" in withView));
     assert.deepEqual(withView.data, sampled, "over the same inputs the legacy side equals the view");
     const cold = hostLegacyView(pinned(w.config), () => undefined).compute(new URLSearchParams());
@@ -378,7 +379,7 @@ function compareHost(w: ReturnType<typeof world>, viewAt: number, legacyAt: numb
   between();
   tamper?.(body.data as HostViewData);
   const posted: ShadowRequest[] = [];
-  const legacy = hostLegacyView(readsAt(legacyAt), () => body.data as HostViewData);
+  const legacy = hostLegacyView(readsAt(legacyAt), () => body);
   legacyViewSampler({ legacy: [legacy], clock: clockAt({ ms: legacyAt }), defer: (run) => run(), post: (request) => void posted.push(request) })(HOST_VIEW_NAME, "", new URLSearchParams());
   assert.ok(posted[0]?.legacy, "legacy rendered the sample");
   const shadow = createViewShadow({ clock: clockAt({ ms: legacyAt }), log: () => {}, evidence: () => NO_EVIDENCE });
@@ -471,6 +472,96 @@ test("a host governor posture no row between the two reads explains stays real",
     const beside = accountDiffs(compareHost(w, viewAt, legacyAt, () => appendFileSync(w.ledgerPath, HEADROOM("2026-10-06T21:00:35.781Z", true)),
       (data) => void (data.accountUsage.measures = "tampered")));
     assert.deepEqual(beside.map((d) => [d.path, d.classification]).sort(), [["accountUsage.governorAsOf", "timing"], ["accountUsage.measures", "real"]]);
+  } finally {
+    w.cleanup();
+  }
+});
+
+// Serve reading 2026-12-24 00:20:33Z: one comparison of host found diskFreeBytes (29162147840 against 29156372480) and
+// rateLimitRemaining (12936 against 13102) real, and its streak was reset. Serve has no reading of its own for either:
+// it copied them from the body it held, one sample behind the body the worker compared it with.
+type HostBodyOf = ReturnType<ReturnType<typeof createHostView>["materialize"]>[number];
+const readingDiffs = (compared: { diffs: Array<{ path: string; classification: string; reason: string }> }) =>
+  compared.diffs.filter((d) => /^(gauges|selfMeasurement)/.test(d.path));
+
+/** Serve renders legacy from the body it `held` at `legacyAt`, and the worker compares that with its own `newest`. */
+function compareHeld(w: ReturnType<typeof world>, held: HostBodyOf, newest: HostBodyOf, legacyAt: number) {
+  const posted: ShadowRequest[] = [];
+  legacyViewSampler({ legacy: [hostLegacyView(pinned(w.config), () => held)], clock: clockAt({ ms: legacyAt }), defer: (run) => run(), post: (request) => void posted.push(request) })(HOST_VIEW_NAME, "", new URLSearchParams());
+  const shadow = createViewShadow({ clock: clockAt({ ms: legacyAt }), log: () => {}, evidence: () => NO_EVIDENCE });
+  return shadow.compare({ view: HOST_VIEW_NAME, key: "", requests: 0, legacy: posted[0]!.legacy!, body: { data: newest.data, asOf: oldestAsOf(newest.sources), sources: newest.sources } });
+}
+
+/** A view whose disk, rate limit and measurement readings are set by hand, each async one landing when told to. */
+function steppedView(w: ReturnType<typeof world>, at: { ms: number }) {
+  const readings = { disk: 29_162_147_840 };
+  const answers: { rate?: (n: number) => void; rows?: (r: LatestMeasurementRowsResult) => void } = {};
+  const view = createHostView({
+    config: w.config, ledgerSource, clock: clockAt(at), read: pinned(w.config), diskFree: () => readings.disk,
+    rateLimit: () => new Promise((resolve) => (answers.rate = resolve)), selfMeasurement: () => new Promise((resolve) => (answers.rows = resolve)),
+  });
+  return { readings, answers, build: () => view.materialize(ctx(at.ms))[0]! };
+}
+
+test("W1-T18535 criterion 1: gauges and self-measurement from two samples taken at different times differ as timing", async () => {
+  const w = world();
+  const at = { ms: NOW };
+  try {
+    const { readings, answers, build } = steppedView(w, at);
+    const first = build();
+    // The rate limit lands between two probes: the body is composed again and its probe time stays.
+    at.ms += 2_000;
+    answers.rate!(12_936);
+    await settle();
+    const rated = build();
+    assert.equal(rated.sources[0]!.asOf, first.sources[0]!.asOf, "control: no new probe ran");
+    const landing = readingDiffs(compareHeld(w, first, rated, at.ms + 5));
+    assert.deepEqual(landing.map((d) => d.path).sort(), ["gauges.rateLimitRemaining", "gauges.reasons"], "the landing differs: not vacuous");
+    assert.deepEqual(landing.filter((d) => d.classification !== "timing"), []);
+    // So does the self-measurement.
+    at.ms += 1_000;
+    answers.rows!({ status: "ok", rows: [] });
+    await settle();
+    const measured = build();
+    const rows = readingDiffs(compareHeld(w, rated, measured, at.ms + 5));
+    assert.ok(rows.length > 0 && rows.every((d) => d.path.startsWith("selfMeasurement") && d.classification === "timing"), JSON.stringify(rows));
+    // The next probe samples the disk while serve still holds the body before it.
+    at.ms = NOW + HOST_PROBE_INTERVAL_MS;
+    readings.disk = 29_156_372_480;
+    const probed = build();
+    const disk = readingDiffs(compareHeld(w, measured, probed, at.ms + 5));
+    assert.deepEqual(disk.map((d) => [d.path, d.classification]), [["gauges.diskFreeBytes", "timing"]]);
+    assert.match(disk[0]!.reason, /legacy read host-readings:core as of 2026-09-22T12:00:03.000Z, the body as of 2026-09-22T12:01:00.000Z/);
+    assert.deepEqual(compareHeld(w, probed, probed, at.ms + 5).diffs, [], "one body on both sides has no difference");
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("W1-T18535 criterion 2: two gauges or measurements of one sample time with different values are a real difference", async () => {
+  const w = world();
+  const at = { ms: NOW };
+  try {
+    const { answers, build } = steppedView(w, at);
+    build();
+    answers.rate!(12_936);
+    answers.rows!({ status: "ok", rows: [] });
+    await settle();
+    const body = build();
+    const tampered = structuredClone(body);
+    tampered.data.gauges.rateLimitRemaining = 13_102;
+    tampered.data.selfMeasurement = { status: "unreadable", reason: "tampered" };
+    const diffs = readingDiffs(compareHeld(w, tampered, body, at.ms + 60_000));
+    assert.ok(diffs.some((d) => d.path === "gauges.rateLimitRemaining") && diffs.some((d) => d.path.startsWith("selfMeasurement")), JSON.stringify(diffs));
+    assert.deepEqual(diffs.filter((d) => d.classification !== "real"), []);
+    // A sample at another time explains its own readings only: a differing control part beside them stays real.
+    const older = structuredClone(body);
+    older.sources = older.sources.map((source) => (source.name === "host-readings:core" ? { ...source, asOf: new Date(NOW - 1_000).toISOString() } : source));
+    const other = structuredClone(body);
+    other.data.control.stopped = !other.data.control.stopped;
+    other.data.gauges.diskFreeBytes = 1;
+    const beside = compareHeld(w, older, other, at.ms + 60_000).diffs.filter((d) => /^(gauges|control)/.test(d.path));
+    assert.deepEqual(beside.map((d) => [d.path, d.classification]).sort(), [["control.stopped", "real"], ["gauges.diskFreeBytes", "timing"]]);
   } finally {
     w.cleanup();
   }

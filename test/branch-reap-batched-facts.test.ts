@@ -170,12 +170,13 @@ test("a head that gains a pull request outranks a cached no-pull-request verdict
   const base = batchExec(["main", "old"], calls);
   let nextNone: Readonly<Record<string, string>> | undefined;
   reapBranchesCommand([], {
-    exec: (cmd, args) => (cmd === "gh" && args.join(" ").includes("page=1") ? (calls.push([cmd, ...args]), "old\topen\tfalse") : base(cmd, args)),
+    exec: (cmd, args) => (cmd === "gh" && args.join(" ").includes("&page=1") ? (calls.push([cmd, ...args]), "old\topen\tfalse") : base(cmd, args)),
     noPrHeadShaCache: new Map([["old", "tip-old"]]),
     onNoPrHeadCacheUpdate: (next) => { nextNone = next; },
     quiet: true,
   });
-  assert.deepEqual(nextNone, {}, "the bulk walk's open PR drops the stale no-PR entry");
+  assert.ok(nextNone, "the pass reported its cache");
+  assert.equal(nextNone.old, undefined, "the bulk walk's open PR drops the stale no-PR entry");
 });
 
 test("a failed bulk pull request walk keeps the no-pull-request cache", () => {

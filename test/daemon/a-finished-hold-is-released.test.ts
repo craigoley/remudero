@@ -8,7 +8,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import type { TaskFileInput, TaskFilesLandingResult } from "#src/lib/feedback-landing.js";
 import { mergedTaskIds } from "#src/lib/hold-readiness.js";
-import { holdConditions, readHoldCondition, releasedRecordText, releaseFinishedHolds, startHoldRelease, type HoldPullRequest, type HoldReleasePorts } from "#src/lib/hold-release.js";
+import { HOLD_RELEASE_INTERVAL_MS, holdConditions, readHoldCondition, releasedRecordText, releaseFinishedHolds, startHoldRelease, type HoldPullRequest, type HoldReleasePorts } from "#src/lib/hold-release.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const NOW = Date.parse("2026-12-23T14:00:00Z");
@@ -55,7 +55,8 @@ function world(records: Record<string, string>) {
   const rows: Array<Record<string, unknown>> = [], landed: TaskFileInput[] = [], reports: Escalation[] = [];
   const deps: HoldReleasePorts = {
     destination: () => at, coreCheckout: core.dir, clock: fixedClock(NOW), staged: () => new Set(),
-    openPullRequests: () => [], pullRequest: async (number) => live({ state: { 200: "OPEN", 201: "CLOSED", 202: "MERGED" }[number] }),
+    openPullRequests: () => [], openPullRequestsReadAtMs: () => NOW, readOpenPullRequests: async () => { throw new Error("a recent list is not read again"); },
+    pullRequest: async (number) => live({ state: { 200: "OPEN", 201: "CLOSED", 202: "MERGED" }[number] }),
     land: async (_at, inputs) => { landed.push(...inputs); return landing({ landed: inputs.map((input) => input.relPath), prUrl: "https://github.com/o/ops/pull/1" }); },
     report: async (escalation) => { reports.push(escalation); },
     log: (step, fields) => void rows.push({ step, ...fields }),
@@ -244,9 +245,10 @@ test("W1-T18356: the daemon's ports read one pull request, land through the seal
   const w = world({ "W1-T20-built.yaml": record("W1-T20", until(`open:${BRANCH}`)), "W1-T18-closed.yaml": record("W1-T18", until("remudero#201")) });
   try {
     const roots: string[] = [], bodies: string[] = [];
-    const ports = daemonHoldRelease({ destination: w.deps.destination, openPullRequests: () => [{ number: 300, headRefName: BRANCH }], coreCheckout: w.core.dir,
+    const ports = daemonHoldRelease({ destination: w.deps.destination, openPullRequests: () => [], openPullRequestsReadAtMs: () => undefined, coreCheckout: w.core.dir,
       stateRoot: join(w.core.dir, "absent-state"), owner: "o", repo: "core", ledgerPath: join(w.core.dir, "ledger.ndjson"), runId: "run", log: w.deps.log }, {
       fetch: async (args) => {
+        if (args[1] === "repos/o/core/pulls?state=open&per_page=100") return [{ number: 300, head: { ref: BRANCH } }];
         if (args[1] === "repos/o/core/pulls/300") return { state: "open", draft: false, head: { ref: BRANCH, repo: { full_name: "O/core" } } };
         if (args[1] === "repos/o/core/pulls/201") return { state: "closed", merged_at: null };
         throw new Error(`HTTP 502 ${args[1]}`);
@@ -271,10 +273,85 @@ test("W1-T18356: the timer runs one pass at a time and ledgers a failed one", as
   const at = { owner: "o", repo: "ops", checkoutDir: "/absent" };
   await new Promise<void>((resolve) => {
     const timer = startHoldRelease({ destination: () => at, coreCheckout: "/absent", openPullRequests: () => undefined, pullRequest: async () => undefined,
-      staged: () => new Set(), land: async () => landing(), report: async () => {},
+      openPullRequestsReadAtMs: () => undefined, readOpenPullRequests: async () => undefined, staged: () => new Set(), land: async () => landing(), report: async () => {},
       git: () => { calls += 1; return new Promise((_ok, reject) => { fail = reject; }); },
       log: (step, extra) => { rows.push([step, extra]); timer.close(); resolve(); } }, 1);
     setTimeout(() => { assert.equal(calls, 1, "a pass in flight makes the next tick a no-op"); fail(new Error("no such checkout")); }, 40);
   });
   assert.deepEqual(rows, [["dispatch_hold.release", { outcome: "pass_failed", reason: "no such checkout" }]]);
+});
+
+test("W1-T18530 criterion 1: a pass whose open pull request list is older than the interval reads it once itself", async () => {
+  const other = "run-W1-T25-1797926004956";
+  const w = world({ "W1-T20-built.yaml": record("W1-T20", until(`open:${BRANCH}`)), "W1-T25-built.yaml": record("W1-T25", until(`open:${other}`)) });
+  try {
+    let reads = 0;
+    const deps: HoldReleasePorts = { ...w.deps, openPullRequestsReadAtMs: () => NOW - HOLD_RELEASE_INTERVAL_MS - 1,
+      readOpenPullRequests: async () => { reads += 1; return [{ number: 300, headRefName: BRANCH }, { number: 301, headRefName: other }]; },
+      pullRequest: async (number) => live({ branch: number === 300 ? BRANCH : other }) };
+    assert.deepEqual(await releaseFinishedHolds(deps, new Map()), { holds: 2, ready: 2, list: "direct", list_age_ms: HOLD_RELEASE_INTERVAL_MS + 1 });
+    assert.equal(reads, 1, "one read serves every hold in the pass");
+    assert.equal(w.landed.length, 2);
+  } finally { w.close(); }
+});
+
+test("W1-T18530 criterion 2: a recent list, or a hold that waits for no build, costs no read, and a failed read keeps the older list", async () => {
+  const built = world({ "W1-T20-built.yaml": record("W1-T20", until(`open:${BRANCH}`)) }), merged = world({ "W1-T12-open.yaml": record("W1-T12", until("remudero#200")) });
+  try {
+    assert.deepEqual(await releaseFinishedHolds({ ...built.deps, openPullRequestsReadAtMs: () => NOW - HOLD_RELEASE_INTERVAL_MS }, new Map()),
+      { holds: 1, ready: 0, list: "daemon", list_age_ms: HOLD_RELEASE_INTERVAL_MS });
+    assert.deepEqual(await releaseFinishedHolds({ ...merged.deps, openPullRequestsReadAtMs: () => undefined }, new Map()),
+      { holds: 1, ready: 0, list: "not_needed", list_age_ms: null });
+    const older: HoldReleasePorts = { ...built.deps, openPullRequestsReadAtMs: () => undefined, readOpenPullRequests: async () => undefined,
+      openPullRequests: () => [{ number: 300, headRefName: BRANCH }], pullRequest: async () => live({ branch: BRANCH }) };
+    assert.deepEqual(await releaseFinishedHolds(older, new Map()), { holds: 1, ready: 1, list: "direct", list_age_ms: null });
+    const ports = daemonHoldRelease({ destination: built.deps.destination, openPullRequests: () => [], openPullRequestsReadAtMs: () => undefined, coreCheckout: built.core.dir,
+      stateRoot: built.core.dir, owner: "o", repo: "core", ledgerPath: join(built.core.dir, "ledger.ndjson"), runId: "run", log: built.deps.log },
+    { fetch: async () => { throw new Error("HTTP 502"); } });
+    assert.equal(await ports.readOpenPullRequests(), undefined);
+  } finally { built.close(); merged.close(); }
+});
+
+test("W1-T18530 criterion 3: every pass writes one row, also when no answer changed", async () => {
+  const w = world({ "W1-T20-built.yaml": record("W1-T20", until(`open:${BRANCH}`)) });
+  try {
+    await new Promise<void>((resolve) => {
+      const passes = (): number => w.rows.filter((row) => row.outcome === "pass").length;
+      const timer = startHoldRelease({ ...w.deps, log: (step, fields) => { w.rows.push({ step, ...fields }); if (passes() === 2) { timer.close(); resolve(); } } }, 1);
+    });
+    const pass = { step: "dispatch_hold.release", outcome: "pass", holds: 1, ready: 0, list: "daemon", list_age_ms: 0 };
+    assert.deepEqual(w.rows.map((row) => row.outcome), ["waiting", "pass", "pass"]);
+    assert.deepEqual(w.rows.slice(1), [pass, pass]);
+  } finally { w.close(); }
+});
+
+test("W1-T18564 criterion 3: a release refused for the record itself is reported to its owner once, and one that can clear by itself is not", async () => {
+  const path = "plan/tasks.d/W1-T10-ready.yaml";
+  const text = record("W1-T10", until("remudero#100"));
+  for (const [result, reports] of [
+    [landing({ refused: [{ path, reason: "red lint" }] }), 1],
+    [landing({ refused: [{ path, reason: "main is red too", mainRed: true }] }), 0],
+    [landing({ error: "lock held" }), 0],
+  ] as const) {
+    const w = world({ "W1-T10-ready.yaml": text });
+    try {
+      const reasons = ["on main 1", "on main 2"];
+      w.deps.land = async () => ({ ...result, refused: result.refused.map((entry) => ({ ...entry, reason: `${entry.reason} ${reasons.shift()}` })) });
+      const settled = new Map<string, string>();
+      await releaseFinishedHolds(w.deps, settled);
+      await releaseFinishedHolds(w.deps, settled);
+      assert.equal(w.reports.length, reports, "the same record refused again on a newer main is not reported again");
+      for (const report of w.reports) {
+        assert.deepEqual([report.class, report.taskId], ["MANUAL", "HOLD:W1-T10:refused"]);
+        assert.match(report.detail, /plan\/tasks\.d\/W1-T10-ready\.yaml.*red lint on main 1/);
+        assert.ok(report.options.some((option) => option.label === report.recommendation));
+      }
+    } finally { w.close(); }
+  }
+  // An edit that cannot be made is the record's own fault too.
+  const unedited = world({ "W1-T10-ready.yaml": record("W1-T10", '  dispatch_hold_until:\n\n    - "remudero#100"\n') });
+  try {
+    await releaseFinishedHolds(unedited.deps, new Map());
+    assert.deepEqual([unedited.landed, unedited.reports.map((report) => report.taskId)], [[], ["HOLD:W1-T10:refused"]]);
+  } finally { unedited.close(); }
 });

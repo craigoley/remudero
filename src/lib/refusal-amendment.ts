@@ -164,13 +164,18 @@ export interface StaleProofReplacement {
   readonly headSha: string;
   /** W1-T17657: true when the old proof matched only comment lines (W1-T17680); absent for W1-T10355's unit-test proposal. */
   readonly commentOnly?: boolean;
+  /** W1-T18389: true when the old proof named a test main already held and the build edited. */
+  readonly editedTest?: boolean;
 }
+
+/** The task that owns each kind of verified replacement, named in the record comment and the plan PR. */
+const replacementTask = (r: StaleProofReplacement): string => r.commentOnly ? "W1-T17680" : r.editedTest ? "W1-T18389" : "W1-T10355";
 
 /** W1-T17657: the expedite reason a proof-replacing amendment writes, so the rebuilt task goes through the expedite lane. */
 export const STALE_PROOF_EXPEDITE_REASON = "proof amended after a stale-proof refusal";
 
 /**
- * W1-T17680: one candidate per task for the newest `comment_only` stale-proof replacement the opener ledgered, unless a
+ * W1-T17680: one candidate per task for the newest `comment_only` (W1-T18389: or `edited_test`) stale-proof replacement the opener ledgered, unless a
  * refusal-amendment row already settled that source run. Keyed on the build's run id, so a later refusal of the same task
  * is a new candidate. PURE.
  */
@@ -187,13 +192,14 @@ export function commentOnlyStaleProofCandidates(
       settled.add(`${row.task_id}\u0000${row.source_run_id}`);
       continue;
     }
-    if (row.step !== STALE_PROOF_AMENDMENT_STEP || row.comment_only !== true) continue;
+    if (row.step !== STALE_PROOF_AMENDMENT_STEP || (row.comment_only !== true && row.edited_test !== true)) continue;
     const { run_id: runId, proof, proposed_proof: proposed, branch, head_sha: headSha, ts } = row;
     if (typeof runId !== "string" || typeof proof !== "string" || typeof proposed !== "string" ||
       typeof branch !== "string" || typeof headSha !== "string") continue;
     const at = typeof ts === "string" ? Date.parse(ts) : Number.NaN;
     if (!Number.isFinite(at) || nowMs - at > maxAgeMs) continue;
-    latest.set(row.task_id, { runId, replacement: { oldProof: proof, newProof: proposed, branch, headSha, commentOnly: true } });
+    latest.set(row.task_id, { runId, replacement: { oldProof: proof, newProof: proposed, branch, headSha,
+      ...(row.edited_test === true ? { editedTest: true } : { commentOnly: true }) } });
   }
   const candidates: RefusalCandidate[] = [];
   for (const [taskId, { runId, replacement }] of latest) {
@@ -238,7 +244,7 @@ export function verifiedProofProposal(
 ): StaleProofReplacement | undefined {
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
-    if (row.step !== STALE_PROOF_AMENDMENT_STEP || row.task_id !== taskId || row.comment_only === true) continue;
+    if (row.step !== STALE_PROOF_AMENDMENT_STEP || row.task_id !== taskId || row.comment_only === true || row.edited_test === true) continue;
     const { proof, proposed_proof: proposed, branch, head_sha: head } = row;
     if (typeof proof !== "string" || typeof proposed !== "string" || typeof branch !== "string" || typeof head !== "string") continue;
     if (headSha !== undefined && head !== headSha) continue;
@@ -281,7 +287,8 @@ export function withExpediteReason(shardText: string, taskId: string, reason: st
 }
 
 function staleProofReplacementEvidence(taskId: string, r: StaleProofReplacement): string {
-  const why = r.commentOnly ? "matched only comment lines" : "already passed at the merge base";
+  const why = r.commentOnly ? "matched only comment lines"
+    : r.editedTest ? "named a test main already held, which the build edited" : "already passed at the merge base";
   return `${taskId}: the filed proof \`${r.oldProof}\` ${why}, so branch ${r.branch} (head ${r.headSha}) ` +
     `could not open a PR. The harness verified \`${r.newProof}\` fails at the merge base and passes at that head.`;
 }
@@ -289,7 +296,7 @@ function staleProofReplacementEvidence(taskId: string, r: StaleProofReplacement)
 function staleProofReplacementComment(taskId: string, runId: string, r: StaleProofReplacement, at: string): string[] {
   return [
     `${REFUSAL_AMENDMENT_MARKER}${taskId}, run ${runId}, ${at}): the harness replaced a ${r.commentOnly ? "comment-only " : ""}stale proof ` +
-      `(${r.commentOnly ? "W1-T17680" : "W1-T10355"})`,
+      `(${replacementTask(r)})`,
     `  was: ${r.oldProof}`,
     `  now: ${r.newProof} (fails at the merge base, passes at ${r.headSha} on ${r.branch})`,
     "  this task is held from dispatch until its record changes",
@@ -714,7 +721,7 @@ async function draftStaleProofReplacement(
       `${staleProofReplacementEvidence(taskId, r)} This filing replaces that proof, expedites the task, and holds it ` +
       "until the record changes.",
     prIntro:
-      `AUTOMATED PROOF AMENDMENT (${r.commentOnly ? "W1-T17680" : "W1-T10355"}): ${staleProofReplacementEvidence(taskId, r)}\n\n` +
+      `AUTOMATED PROOF AMENDMENT (${replacementTask(r)}): ${staleProofReplacementEvidence(taskId, r)}\n\n` +
       "This plan-only PR replaces that one `proof:` scalar, sets the task's expedite reason when it has none (W1-T17657), " +
       "and adds a comment beside the task. It edits no claim or files field.",
     claim: `the shard records the harness's replacement of ${taskId}'s stale proof`,
