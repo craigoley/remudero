@@ -125,7 +125,7 @@ import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntime
 import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
-import { foreignPackage, hashInstallInputs, installHashMarkerPath, installHoldsLockedPackages } from "./install-hash.js";
+import { foreignPackage, hashInstallInputs, installHoldsLockedPackages, linkedInstallInputsHash, lockedPackagesHash } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
@@ -6223,33 +6223,13 @@ function samePackageNodeModulesSource(repoDir: string, worktreePath: string, dep
   try {
     return installHoldsLockedPackages(worktreePath, source)
       ? undefined
-      : provisionDependencyTree(repoDir, worktreePath, worktreeName.name, deps);
+      : provisionDependencyTree(repoDir, worktreePath, worktreeName.name, deps, lockedPackagesHash(worktreePath));
   } catch (e) {
     // The failed install is ledgered by name, then the run is deferred without a strike, as every mismatch was before W1-T7813.
     const stage = (e as { depsStage?: string } | null)?.depsStage ?? "unexpected";
     log?.("deps.install_failed", { package: worktreeName.name, worktreePath, stage, reason: String((e as Error)?.message ?? e), fallback: null });
     throw new WorktreeNodeModulesRefusedError(worktreeName.name, worktreePath, source, "failed");
   }
-}
-
-/** The install-input hash `source` was really installed from: the marker `ensureInstallFresh` (run-task.ts) writes inside the
- *  RESOLVED install, else that install's own package files. Never the linking tree's: an engine tree links the canonical
- *  install, which a restart re-installs, while its own package files stay at the revision it was cut from — on
- *  2026-10-17 that refused every implement run for 4 h against engine 649bcb7, an install current since 14:53Z. */
-export function linkedInstallInputsHash(source: string): string {
-  let real = source;
-  try {
-    real = realpathSync(source);
-  } catch (error) {
-    void error; // an unresolvable link is judged where it sits
-  }
-  try {
-    const marker = readFileSync(installHashMarkerPath(dirname(real)), "utf8").trim();
-    if (/^[0-9a-f]{64}$/.test(marker)) return marker;
-  } catch (error) {
-    void error; // no marker: the install's own package files are the record
-  }
-  return hashInstallInputs(dirname(real));
 }
 
 /** Give a fresh worktree a `node_modules`, by SYMLINK — never by installing. INVARIANT: a symlink, never `npm ci`. An install
@@ -6493,16 +6473,33 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+/** W1-T7813: a set is installed from the package files alone, so npm finds no workspace folder and leaves each workspace's link out
+ *  without a word; core's typecheck then fails on `@remudero/api-client`. Link each one to `repoDir`, where the shared packages'
+ *  own links lead. The lock file may come from a pull request, so only a plain path below each folder is linked. */
+function linkWorkspacePackages(repoDir: string, setDir: string): void {
+  const lock = join(setDir, "package-lock.json");
+  if (!existsSync(lock)) return;
+  const packages = (JSON.parse(readFileSync(lock, "utf8")) as { packages?: Record<string, { link?: boolean; resolved?: string } | undefined> }).packages ?? {};
+  for (const [path, entry] of Object.entries(packages)) {
+    if (!entry?.link || !/^node_modules\/(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(path)) continue;
+    if (!entry.resolved || entry.resolved.includes("*") || !isSafeWorkspaceGlob(entry.resolved)) continue;
+    const dest = join(setDir, path);
+    if (lstatSync(dest, { throwIfNoEntry: false })) continue;
+    mkdirSync(dirname(dest), { recursive: true });
+    symlinkSync(join(repoDir, entry.resolved), dest, "dir");
+  }
+}
+
 /** Install (or reuse) `<depsRoot>/<package>/<hash>/node_modules` for `worktreePath` and return it. Installed into a temp dir
  * BESIDE the target under an exclusive lock, then renamed, so a reader never sees half a tree; the tree dir carries copies of
  * the worktree's install inputs ({@link resolveInstallTool}), so `linkWorktreeNodeModules`' hash compare reads a match. Throws
  * {@link DepsProvisionFailure} on every failure. */
-function provisionDependencyTree(repoDir: string, worktreePath: string, packageName: string, opts: WorktreeAddDepsArg): string {
+function provisionDependencyTree(repoDir: string, worktreePath: string, packageName: string, opts: WorktreeAddDepsArg,
+  hash = hashInstallInputs(worktreePath)): string {
   const clock = opts.clock ?? systemClock;
   const now = () => clock.now();
   const segment = depsPackageSegment(packageName);
   const pkgDir = join(depsRootFor(repoDir, opts.depsRoot), segment);
-  const hash = hashInstallInputs(worktreePath);
   const tree = join(pkgDir, hash);
   const treeNm = join(tree, "node_modules");
   const reused = (): string => {
@@ -6531,6 +6528,8 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
     (opts.installDependencies ?? defaultInstallDependencies)(tmp, DEPS_INSTALL_TIMEOUT_MS);
     // An empty dependency set is a real, empty tree: `npm ci` then creates no node_modules at all (measured, npm 10.9).
     mkdirSync(join(tmp, "node_modules"), { recursive: true });
+    stage = "workspace_links";
+    linkWorkspacePackages(repoDir, tmp);
     stage = "rename";
     (opts.renameDir ?? renameSync)(tmp, tree);
     opts.log?.("deps.installed", {
