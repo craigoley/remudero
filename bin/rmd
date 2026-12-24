@@ -138,4 +138,16 @@ if [ -n "$RMD_MAIN_VERB" ]; then
 fi
 unset RMD_MAIN_VERB
 
-exec "$DIR/node_modules/.bin/tsx" "$DIR/src/run-task.ts" "$@"
+# W1-T15576: run-task starts under node with the tsx loader, not through the tsx CLI binary. The CLI opens a unix
+# socket for its own IPC before any rmd code runs, and the worker sandbox refuses that listen with EPERM
+# (docs/forensics/rmd-launcher-worker-sandbox-eperm.md); `node --import <loader>` opens no socket and runs the same
+# entry. The loader is resolved from this tree's node_modules/tsx, never from the cwd: rmd runs from target checkouts
+# that carry no tsx. src/run-task.ts stays argv[1] (its main-module guard), and every argument passes on in order.
+RMD_TSX_LOADER="$(node -e '
+const { createRequire } = require("module"), { pathToFileURL } = require("url");
+try { process.stdout.write(pathToFileURL(createRequire(process.argv[1]).resolve("tsx")).href); }
+catch (e) { process.stderr.write(String(e && e.message || e).split("\n")[0] + "\n"); process.exit(1); }' "$DIR/package.json")" || {
+  echo "rmd: cannot resolve the tsx loader from $DIR/node_modules/tsx (reason above); run npm ci in $DIR" >&2
+  exit 1
+}
+exec node --import "$RMD_TSX_LOADER" "$DIR/src/run-task.ts" "$@"
