@@ -1385,6 +1385,7 @@
     "auto_triage.main_fetch_failed": "W1-T17580: names the feedback root whose main could not be fetched before a would-be fire, and why, for the operator; the pass keeps that root's previous view and nothing decides on this row.",
     "automerge.mode_undeclared": "W1-T18118: tells the operator that an arm ran as live because no instance registry declares its repository; the arm already took that answer in the same call, so nothing reads this row.",
     "cash.reservation.trued_up": "W1-T14519: an audit row preserving each held reservation's original and settled amount after its invoice is reconciled; no production decision reads this receipt.",
+    "child_entry.store_build_awaited": "W1-T18553: how long one approve or review waited for its prebuilt entry, and whether that ended built, failed or late. Operators read it to judge the wait; the start itself goes by the store.",
     "ci-friction.gardener_failed": "The shadow garden records its unreadable-ledger failure for operator diagnosis and retries on a later pass; nothing reads this diagnostic row.",
     "ci-friction.own_red_dropped": "W1-T13525: records the cause, PRs, and reached paths when every red round was its own PR's change; the decision is complete in the pass and nothing reads this audit receipt.",
     "ci-friction.own_red_unread": "W1-T13525: records unreadable PR diff evidence while keeping those rounds priced; the decision is complete in the pass and nothing reads this audit receipt.",
