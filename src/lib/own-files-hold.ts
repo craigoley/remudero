@@ -66,6 +66,14 @@ export interface OwnFilesHoldVerdict {
   laps: number;
   /** True when main reads red, which lifts every hold. */
   mainRed?: boolean;
+  /** The live holders this ready PR goes ahead of because their refreshed heads have no pass. */
+  passedHolders?: string[];
+}
+
+/** W1-T18576: how often other PRs have gone ahead of `holder`, by the `automerge.armed` rows that name it. */
+export function timesPassedOver(rows: readonly Row[], holder: string): number {
+  return rows.filter((row) => row.step === "automerge.armed" && Array.isArray(row.own_files_passed_holders) &&
+    row.own_files_passed_holders.includes(holder)).length;
 }
 
 /** Whether the newest review of a head later than the one this hold's refresh replaced is a pass. */
@@ -130,13 +138,17 @@ export function ownFilesHoldFor(
   const holds = liveOwnFilesHolds(rows, nowMs, expiryMs);
   const own = holds.find((h) => h.prUrl === prUrl);
   const mine = prFiles === undefined ? undefined : new Set(prFiles);
+  const passedHolders: string[] = [];
   for (const hold of holds) {
     if (hold.prUrl === prUrl || freeHolders?.has(hold.prUrl) === true) continue;
     if (own !== undefined && Date.parse(hold.since) >= Date.parse(own.since)) continue;
     const shared = mine === undefined ? hold.files : hold.files.filter((f) => mine.has(f));
     if (shared.length === 0) continue;
-    if (readyPassed && mine !== undefined && !refreshedHeadPassed(rows, hold)) continue;
+    if (readyPassed && mine !== undefined && !refreshedHeadPassed(rows, hold)) {
+      passedHolders.push(hold.prUrl);
+      continue;
+    }
     return { heldBy: hold, files: shared, expiryMs, laps: laps.length };
   }
-  return { files: [], expiryMs, laps: laps.length };
+  return { files: [], expiryMs, laps: laps.length, ...(passedHolders.length > 0 ? { passedHolders } : {}) };
 }

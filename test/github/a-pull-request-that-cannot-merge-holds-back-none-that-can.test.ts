@@ -128,6 +128,7 @@ test("W1-T18576 criterion 3: a holder that passed but that GitHub would not merg
   for (const holderFacts of refused) {
     const ready = run(OTHER, rows, { holderFacts });
     assert.equal(ready.result.outcome, "direct-merged", JSON.stringify(holderFacts));
+    assert.deepEqual(ready.written.find((row) => row.step === "automerge.armed")?.own_files_passed_holders, [HOLDER]);
     assert.deepEqual(ready.calls, ["arm", "merge"]);
   }
 });
@@ -163,6 +164,29 @@ test("W1-T18576 criterion 5: invariant:only-a-ready-pull-request-goes-ahead — 
     if (options.factsUnread) assert.equal(waiting.result.directMergePreflight?.error, "merge facts unavailable");
     assert.deepEqual(waiting.calls, []);
   }
+});
+
+test("W1-T18576 criterion 6: a holder that was passed over several times merges next once it is green and passed, and the ledger counts how often", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  const ahead = [OTHER, NEXT, "https://github.com/craigoley/remudero/pull/22401"];
+  const rows = [...held(), ...ahead.map((prUrl) => pass(prUrl))];
+  ahead.forEach((prUrl, i) => {
+    const ready = run(prUrl, rows, { arm: i === 1 });
+    assert.equal(ready.result.outcome, i === 1 ? "armed" : "direct-merged");
+    const armed = ready.written.filter((row) => row.step === "automerge.armed");
+    assert.deepEqual(armed.map((row) => [row.own_files_passed_holders, row.own_files_times_passed_over]), [[[HOLDER], i + 1]]);
+    rows.push(...ready.written);
+  });
+
+  // The three changed the holder's file on main. Its refreshed head is green and passed: the others wait, and it merges without an update.
+  const late = "https://github.com/craigoley/remudero/pull/22402";
+  rows.push(pass(HOLDER), pass(late));
+  assert.equal(run(late, rows).result.directMergePreflight?.ownFilesHeldBy, HOLDER);
+  const { deps, calls } = prepared(rows, { mainFiles: [OWN] });
+  const turn = armAutoMergeDetailed(HOLDER, "W1-T18576", { ...deps, mergedHeadMoved: () => undefined,
+    judgeMergedHead: () => ({ verdict: "pass", headSha: HEAD, mainSha: OLD }) });
+  assert.equal(turn.outcome, "direct-merged");
+  assert.deepEqual(calls, ["merge"]);
 });
 
 test("only the holder that can merge now is named when two hold the same file", (t) => {

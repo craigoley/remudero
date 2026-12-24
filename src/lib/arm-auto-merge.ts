@@ -38,7 +38,7 @@ import { parse as parseYaml } from "yaml";
 import { loadConfig, type Config } from "./config.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { resolveInstallRoot } from "./install-root.js";
-import { ownFilesHoldFor, type OwnFilesHoldVerdict } from "./own-files-hold.js";
+import { ownFilesHoldFor, timesPassedOver, type OwnFilesHoldVerdict } from "./own-files-hold.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
 import {
@@ -1404,6 +1404,8 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
   /** The passed PR whose own-file hold this PR waits for, and the files both touch. */
   ownFilesHeldBy?: string;
   ownFilesHeldFiles?: string[];
+  /** W1-T18576 — the holders this successful arm or merge went ahead of, and the most often any of them has now been passed over. */
+  ownFilesPassedHolders?: { holders: string[]; timesPassedOver: number };
   /** W1-T15505 — the gate's answer on the merged tree when its baseline was the only refresh cause. */
   writeOnlyBaseline?: WriteOnlyBaselineJudgement;
   /** W1-T17930 — the check of this head's merge with main, asked when it judges every refresh cause ({@link onlyOwnFilesRefresh}). */
@@ -1519,7 +1521,7 @@ function* armDetailedSteps(
     deps.say(`automerge.ledger_refused (W1-T230): ${decision.reason} — ${prUrl}`);
     return { outcome: "ledger-refused" };
   }
-  return yield* attemptArmSteps(prUrl, deps, headSha, isDraft);
+  return yield* attemptArmNamingPassedSteps(prUrl, deps, headSha, isDraft);
 }
 
 /**
@@ -2104,6 +2106,7 @@ function* openOwnFilesHoldSteps(
   prUrl: string,
   deps: Partial<Pick<ArmDeps<true>, "isClosed" | "readMergeFacts">> & Pick<ArmDeps<true>, "say">,
   ready = false,
+  passedOver: string[] = [],
 ): Steps<OwnFilesHoldVerdict> {
   for (;;) {
     const verdict = judge(freeHolders);
@@ -2116,7 +2119,10 @@ function* openOwnFilesHoldSteps(
         const { mergeable, mergeableState } = yield* step(() => deps.readMergeFacts!(holder));
         // GitHub computes both fields late; only an answer it has settled on frees the files.
         if (mergeable === "CONFLICTING" || (mergeable === "MERGEABLE" && mergeableState !== undefined && mergeableState !== "unknown" &&
-          !MERGES_NOW.has(mergeableState))) free = `cannot merge now (${mergeableState ?? "conflict"})`;
+          !MERGES_NOW.has(mergeableState))) {
+          free = `cannot merge now (${mergeableState ?? "conflict"})`;
+          passedOver.push(holder);
+        }
       }
     } catch (error) {
       const reason = String((error as Error)?.message ?? error);
@@ -2129,6 +2135,8 @@ function* openOwnFilesHoldSteps(
   }
 }
 
+type OwnFilesPassed = NonNullable<DirectMergePreflightEvidence["ownFilesPassedHolders"]>;
+
 /** Read overlapping holds. A passed PR that can merge now goes ahead of every holder that cannot (W1-T18576).
  *  Reads this PR's own files only when a live hold exists. */
 function* ownFilesHoldSteps(
@@ -2136,7 +2144,7 @@ function* ownFilesHoldSteps(
   deps: Partial<Pick<ArmDeps<true>, "ledgerLines" | "holdLedgerLines" | "readOwnFiles" | "requireSweepLedger" | "readMergeFacts" | "isClosed" |
     "checksGreenReviewed" | "readChecksGreenReviewed">> & Pick<ArmDeps<true>, "say">,
   priorHeadSha?: string,
-): Steps<ArmAttemptResult | undefined> {
+): Steps<ArmAttemptResult | { passed: OwnFilesPassed } | undefined> {
   // The holder's own passing review decides whether this PR may go ahead, so another PR's rows must be here.
   const readHoldRows = deps.holdLedgerLines ?? deps.ledgerLines;
   if (!readHoldRows || (!deps.requireSweepLedger && !deps.readOwnFiles)) return undefined;
@@ -2152,6 +2160,7 @@ function* ownFilesHoldSteps(
   const readings = yield* readOwnFilesOrError(prUrl, deps);
   const prFiles = readings.error === undefined ? readings.prFiles : undefined;
   const freeHolders = new Set<string>();
+  const passedOver: string[] = [];
   let verdict = yield* openOwnFilesHoldSteps(free => ownFilesHoldFor(rows, prUrl, prFiles, now, false, free), freeHolders, prUrl, deps);
   let heldBy = verdict.heldBy;
   if (heldBy === undefined) return undefined;
@@ -2166,8 +2175,11 @@ function* ownFilesHoldSteps(
           (yield* step(() => deps.readChecksGreenReviewed!(prUrl, priorHeadSha))) === true));
       if (facts.mergeable === "MERGEABLE" && (greenBlocked || MERGES_NOW.has(facts.mergeableState ?? ""))) {
         const ready = yield* openOwnFilesHoldSteps(free => ownFilesHoldFor(readHoldRows(), prUrl, prFiles, systemClock.now(), true, free),
-          freeHolders, prUrl, deps, true);
-        if (ready.heldBy === undefined) return undefined;
+          freeHolders, prUrl, deps, true, passedOver);
+        if (ready.heldBy === undefined) {
+          const holders = [...(ready.passedHolders ?? []), ...passedOver];
+          return holders.length === 0 ? undefined : { passed: { holders, timesPassedOver: 1 + Math.max(...holders.map((h) => timesPassedOver(readHoldRows(), h))) } };
+        }
         verdict = ready;
         heldBy = ready.heldBy;
       }
@@ -2332,7 +2344,7 @@ export function attemptArm(
   // W1-T1000002 hold gate immediately below: gate WHERE ARMS ORIGINATE, not at every call site.
   isDraft?: boolean,
 ): ArmAttemptResult {
-  return runStepsSync(attemptArmSteps(prUrl, deps, priorHeadSha, isDraft));
+  return runStepsSync(attemptArmNamingPassedSteps(prUrl, deps, priorHeadSha, isDraft));
 }
 
 /** W1-T5284/W1-T5741 — {@link attemptArm} with GitHub calls and retry sleeps awaited: the SAME steps
@@ -2344,13 +2356,26 @@ export function attemptArmAsync(
   priorHeadSha?: string,
   isDraft?: boolean,
 ): Promise<ArmAttemptResult> {
-  return runStepsAsync(attemptArmSteps(prUrl, deps, priorHeadSha, isDraft));
+  return runStepsAsync(attemptArmNamingPassedSteps(prUrl, deps, priorHeadSha, isDraft));
+}
+
+type OwnFilesPassContext = { passed?: OwnFilesPassed };
+
+function* attemptArmNamingPassedSteps(
+  prUrl: string, deps: Parameters<typeof attemptArmSteps>[1], priorHeadSha?: string, isDraft?: boolean,
+): Steps<ArmAttemptResult> {
+  const context: OwnFilesPassContext = {};
+  const result = yield* attemptArmSteps(prUrl, deps, context, priorHeadSha, isDraft);
+  if (context.passed === undefined || !armOutcomeArmed(result.outcome)) return result;
+  return { ...result, directMergePreflight: { remedy: result.outcome === "armed" ? "arm" : "direct-merge", ...result.directMergePreflight,
+    ownFilesPassedHolders: context.passed } };
 }
 
 function* attemptArmSteps(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "armAuto" | "mergeDirect" | "isMerged" | "say"> &
     Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "requireSweepLedger" | "readMergeFacts" | "isClosed" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "armStanding" | "checksGreenReviewed" | "readChecksGreenReviewed" | "sleep" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
+  passContext: OwnFilesPassContext,
   priorHeadSha?: string,
   isDraft?: boolean,
   baseMovedRetries = 0,
@@ -2425,7 +2450,9 @@ function* attemptArmSteps(
   }
   // Before every arm, enqueue and merge below: another passed PR's refreshed head holds the files they share.
   const ownFilesHeld = yield* ownFilesHoldSteps(prUrl, deps, priorHeadSha);
-  if (ownFilesHeld) return ownFilesHeld;
+  if (ownFilesHeld && "outcome" in ownFilesHeld) return ownFilesHeld;
+  // One place names them on the row, whichever way below arms or merges.
+  if (ownFilesHeld) passContext.passed = ownFilesHeld.passed;
   if (yield* step(() => deps.mergeQueue?.(prUrl))) return yield* attemptQueueArmSteps(prUrl, deps);
   // W1-T5615: A PLAN PR IS NEVER ARMED. GitHub merges an armed PR the moment its checks go green,
   // behind or not, and those checks linted a plan that may not be the one landing: #8996 and
@@ -2481,7 +2508,7 @@ function* attemptArmSteps(
         deps.say(`automerge.arm_base_moved_retry (W1-T17874): main moved during the merge; retry ` +
           `${baseMovedRetries + 1}/${ARM_BASE_MOVED_MAX_RETRIES} starts over with every check: ${prUrl}`);
         yield* step(() => (deps.sleep ?? deps.sleepSync)?.(REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS));
-        return yield* attemptArmSteps(prUrl, deps, priorHeadSha, isDraft, baseMovedRetries + 1);
+        return yield* attemptArmSteps(prUrl, deps, passContext, priorHeadSha, isDraft, baseMovedRetries + 1);
       }
     }
     // GitHub REFUSES to enable auto-merge on an ALREADY-mergeable PR ("Pull request is in clean
@@ -3147,7 +3174,7 @@ function* armAtOpenSteps(
     );
     return { outcome: "irreversible-refused" };
   }
-  return yield* attemptArmSteps(prUrl, deps, undefined, isDraft);
+  return yield* attemptArmNamingPassedSteps(prUrl, deps, undefined, isDraft);
 }
 
 /**
@@ -3382,6 +3409,8 @@ export function logArmAttribution(
     pr_number: prNumber,
     pr_url: prUrl,
     lane,
+    ...(directMergePreflight?.ownFilesPassedHolders !== undefined ? { own_files_passed_holders: directMergePreflight.ownFilesPassedHolders.holders,
+      own_files_times_passed_over: directMergePreflight.ownFilesPassedHolders.timesPassedOver } : {}),
   });
   if (outcome === "direct-merged") {
     log("automerge.clean_status_direct_merge", {
