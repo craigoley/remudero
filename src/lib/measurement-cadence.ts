@@ -9,7 +9,9 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { readFile } from "node:fs/promises";
 import { getHeapStatistics } from "node:v8";
 import { basename, dirname, join, posix, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
+import { childEntryArgv } from "./child-entry-argv.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { defaultPreflightSpawn } from "./commit-message.js";
 import { runStepsAsync, runStepsSync, step } from "./git-push.js";
@@ -4824,6 +4826,9 @@ export function childWipeTestCadenceSpawn(opts: CadenceChildSpawnOptions): Caden
   return cadenceChildSpawn(opts, WIPE_TEST_CADENCE_CHILD_FLAG);
 }
 
+/** The tree the cadence children are launched from: this package's own root. */
+const CADENCE_HARNESS_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+
 function cadenceChildSpawn<Input>(opts: CadenceChildSpawnOptions, flag: string): CadenceChildSpawn<Input> {
   return (runId, statePath, input, attempt) => {
     const baseEnv = opts.env ?? process.env;
@@ -4834,7 +4839,14 @@ function cadenceChildSpawn<Input>(opts: CadenceChildSpawnOptions, flag: string):
     const heapLimitMb = opts.heapLimitMb ?? (measurement
       ? nextMeasurementCadenceChildHeapLimitMb(statePath, opts.parentHeapLimitBytes?.())
       : measurementCadenceChildHeapLimitMb(opts.parentHeapLimitBytes?.()));
-    const argv = [...(opts.execArgv ?? process.execArgv), `--max-old-space-size=${heapLimitMb}`, opts.entry, flag, statePath, runId];
+    const cap = `--max-old-space-size=${heapLimitMb}`;
+    const args = [flag, statePath, runId];
+    // W1-T9091: with no caller-given execArgv the child starts its own entry through childEntryArgv, never the daemon's
+    // execArgv (a loader or preload only the daemon needs). An explicit execArgv keeps the caller's own invocation.
+    const argv = opts.execArgv === undefined
+      ? [cap, ...childEntryArgv(CADENCE_HARNESS_ROOT, measurement ? "measurement-cadence-child" : "wipe-test-cadence-child",
+        resolve(opts.cwd ?? process.cwd(), opts.entry), args, undefined, { root: false }).argv]
+      : [...opts.execArgv, cap, opts.entry, ...args];
     if (input !== undefined) argv.push(JSON.stringify(input), String(attempt));
     const logPath = measurementCadenceChildLogPath(statePath);
     let stderrFd: number | undefined;
