@@ -60,11 +60,13 @@ export const COVERAGE_CLASSES = Object.freeze({ ...CLASSES, TEST_ONLY: "TEST_ONL
  * W1-T5699 — whether a changed path can move instrumented coverage: a src/ path, or config that
  * steers the coverage run or its toolchain (package*.json, tsconfig*, .nvmrc, ci.yml, ci-gate.yml,
  * the coverage gate scripts). A diff carrying one stays SOURCE; a non-string fails closed.
+ * W1-T17907: a prose file under src/ (.md, .txt) is never instrumented, so it cannot move coverage and
+ * the coverage-ledger job takes its no-split exit instead of resolving a ledger it cannot use.
  */
 export function steersCoverage(path) {
   return (
     typeof path !== "string" ||
-    path.startsWith("src/") ||
+    (path.startsWith("src/") && !/\.(?:md|txt)$/i.test(path)) ||
     /(?:^|\/)(?:package[^/]*\.json|tsconfig[^/]*)$/.test(path) ||
     path === ".nvmrc" ||
     path === ".github/workflows/ci.yml" ||
