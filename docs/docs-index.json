@@ -314,6 +314,12 @@
       "grepHint": "W1-T17015 authoritative record search"
     },
     {
+      "path": "docs/audits/w1-t17136-operator-transcript-recovery.md",
+      "title": "W1-T17136 operator transcript recovery",
+      "summary": "Run W1-T17136-1797865965368, run head 7633f0d58ee71f3d1b42bf2ff720e5d4fcb95691.",
+      "grepHint": "W1-T17136 operator transcript recovery"
+    },
+    {
       "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
       "title": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run",
       "summary": "GitHub records both cited Actions runs for PR #21229 as failures.",
