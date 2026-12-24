@@ -65,6 +65,59 @@ pass and the separate per-home archive provide evidence about their own work.
 [Temp-only adapter](../../deploy/rmd-tmp-sweep.sh#L14) ·
 [Full-pass transcript calls](../../deploy/rmd-host-cleanup.sh#L4299)
 
+## Azure ledger archive receipt, 2026-12-24
+
+**Window and corpus.** Ledger rows stamped from 2026-12-10T08:57:06.877Z
+(inclusive) to 2026-12-24T08:57:06.877Z (exclusive), step
+`host_resource.janitor_pass`. The extraction read 1 live and 248 gzip sources,
+left none unread, and returned 106 rows, all from host `azure`. Their pass times
+(`janitor_ts`) run from 2026-12-10T12:16:03Z to 2026-12-24T04:03:04Z.
+
+| Phase | Rows | Entries | Bytes |
+| --- | --- | --- | --- |
+| `claude-fleet-archive` | 0 | 0 | 0 |
+| `claude-fleet-transcripts` | 17 | 7,463 | 834,043,904 |
+
+**17 rows carry one of the two phases, all of them `claude-fleet-transcripts`.
+No `claude-fleet-archive` row exists in the window**, so there is no latest
+archive timestamp, entry count or byte count to give.
+
+The latest `claude-fleet-transcripts` row is not an archive receipt. Its pass
+time is 2026-12-23T12:34:44Z (ledgered 2026-12-23T12:56:30.897Z), with 496
+entries and 81,735,680 bytes under
+`/home/craigoleyagent/.claude/fleet-auth/claude/projects`.
+
+**What this shows.** The heartbeat builds a phase from a `reclaimed` tally line
+and skips a pass marked as a dry run
+([scripts/fleet-heartbeat.sh:774](../../scripts/fleet-heartbeat.sh#L774)). In the
+source at checkout `25a07f91f5162def3f62d42ba76c965c57422e1d`, the
+`claude-fleet-transcripts` tally follows a successful `rm -f`, on the branch taken
+only when the fleet archive root is empty
+([deploy/rmd-host-cleanup.sh:3840](../../deploy/rmd-host-cleanup.sh#L3840),
+[deploy/rmd-host-cleanup.sh:3863](../../deploy/rmd-host-cleanup.sh#L3863)).
+Archive mode tallies `claude-fleet-archive` instead
+([deploy/rmd-host-cleanup.sh:3755](../../deploy/rmd-host-cleanup.sh#L3755)).
+If the deployed script matches that source, the 17 passes deleted fleet
+transcripts and did not archive them. The deployed script was not inspected.
+
+**What this does not show.** An absent archive phase is not evidence that archive
+mode is disabled: a pass that moves nothing logs no tally, whether nothing was
+idle or a guard held the store. So the
+absent phase is not evidence of disabled archive mode, either for passes without
+a fleet phase or for the present configuration.
+
+The archive `MANIFEST` and its digests are host-only and unverified from the
+ledger. A ledger row holds host, pass time, freed bytes, entry count and phase
+totals, not file names or digests
+([src/lib/host-resource-gardener.ts:1239](../../src/lib/host-resource-gardener.ts#L1239)).
+Even a `claude-fleet-archive` row would not verify an archived copy.
+
+The rows are also not a complete pass history. The heartbeat reports only the
+newest completed result at each beat, so a pass superseded between beats may
+never be ledgered. No row here carries more than five phases, below the
+heartbeat's limit of eight
+([scripts/fleet-heartbeat.sh:873](../../scripts/fleet-heartbeat.sh#L873)).
+
 ## Janitor entry points
 
 The Azure root-disk janitor is `deploy/rmd-host-cleanup.sh` (W1-T4770), identified
