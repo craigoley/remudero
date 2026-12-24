@@ -121,7 +121,8 @@ test("W1-T18636 criterion 2: invariant: a refusal that is not about the draft le
 
 test("W1-T18636 criterion 3: a draft with no task in it is never ready, and the drafter is asked once, not pushed to invent work", async () => {
   const ctx: ReadinessContext = { plan: { tasks: [], byId: new Map() }, isMerged: () => true, isRatified: () => false, grepAnchorTrue: () => true, openProposalIds: new Set([ID]) };
-  for (const empty of ["[]", "[ ]\n", "# nothing left\n[]"]) {
+  const empties = ["[]", "[ ]\n", "# nothing left\n[]", "[] # nothing left", "---\n[]"];
+  for (const empty of empties) {
     assert.deepEqual(lintDraftedFragment(empty, ID).map((v) => v.check), ["draft-empty"], JSON.stringify(empty));
     const seen = classifyProposal(PROPOSAL, drafted(PROPOSAL, empty), ctx);
     assert.equal(seen.state, "not_ready");
@@ -134,12 +135,15 @@ test("W1-T18636 criterion 3: a draft with no task in it is never ready, and the 
   assert.equal(due(drafted(PROPOSAL, "[]", false), { [ID]: draftAttemptKey(PROPOSAL, LANE) }), 0, "an empty answer is not asked for again");
 
   assert.deepEqual(lintDraftedFragment("", ID).map((v) => v.check), ["draft-parse"], "a blank fragment is a broken answer, not an empty list");
-  let calls = 0, escalated = 0;
-  const [outcome] = await runDraftRung([PROPOSAL], "- id: W1-T1\n", { spawn: async () => { calls++; return worker("[]"); },
-    escalate: async () => { escalated++; return undefined; }, causalScope: SCOPE, log: () => undefined }, "run-1");
-  assert.deepEqual([calls, escalated], [1, 0]);
-  assert.ok(outcome?.ok);
-  assert.equal(outcome.candidate.completion?.lintClean, false, "it is cached as a draft that cannot be filed");
+  const json = { ...worker(""), text: "=== FRAGMENT JSON START ===\n[]\n=== FRAGMENT JSON END ===\nSTAMP: W1-T5 covers it" };
+  for (const answer of [...empties.map(worker), json]) {
+    let calls = 0, escalated = 0;
+    const [outcome] = await runDraftRung([PROPOSAL], "- id: W1-T1\n", { spawn: async () => { calls++; return answer; },
+      escalate: async () => { escalated++; return undefined; }, causalScope: SCOPE, log: () => undefined }, "run-1");
+    assert.deepEqual([calls, escalated], [1, 0], answer.text);
+    assert.ok(outcome?.ok);
+    assert.equal(outcome.candidate.completion?.lintClean, false, "it is cached as a draft that cannot be filed");
+  }
 });
 
 test("W1-T18636 criterion 4: a draft that comes back unchanged is refused before it is cached, and one that differs is taken", async () => {
@@ -154,6 +158,19 @@ test("W1-T18636 criterion 4: a draft that comes back unchanged is refused before
   assert.equal(calls, 2);
   assert.ok(outcome?.ok && outcome.candidate.completion?.lintClean);
   assert.match(outcome.candidate.fragmentYaml, /Narrow the empty-input guard/);
+
+  // Every answer is the refused draft, only laid out differently: the last one is not cached either.
+  const errors: string[] = [];
+  const same = `# second look\n${FRAGMENT}`;
+  let tries = 0, escalated = 0;
+  const [stuck] = await runDraftRung([proposal], "- id: W1-T1\n", { spawn: async () => { tries++; return worker(same); },
+    escalate: async () => { escalated++; return worker(same); },
+    causalScope: SCOPE, log: (step, extra) => void (step === "inbox.draft_error" && errors.push(String(extra?.error))) }, "run-1");
+  assert.ok(tries > 1 && escalated === 1, "it was asked again first");
+  assert.equal(stuck?.ok, false, "there is no candidate to cache");
+  assert.ok(stuck && !stuck.ok && stuck.refused === undefined, "so the try counts, and is not repeated for the same input");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]!, /unchanged: rmd approve: refusing to file/);
 });
 
 test("W1-T18636 criterion 5: each new draft that is refused again waits twice as long before it is filed", (t) => {

@@ -35,6 +35,7 @@ import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { buildPlanPrBody, buildPlanPrCommitMessage, CHANGED_FILES_HEADING, filingAcceptanceCriteria, type PlanPrBodyOpts } from "./plan-pr-emitter.js";
 import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { placeTest } from "./test-placement.js";
 import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
@@ -376,9 +377,22 @@ export interface DraftedCandidate {
   anchorFingerprint: string;
 }
 
-/** W1-T18636: a draft that would file nothing. It is an answer (nothing is left to file), never something to approve. */
+/** W1-T18636: a draft that would file nothing. It is an answer (nothing is left to file), never something to approve.
+ *  The parse decides, as it does in the lint; a fragment that names an id is never parsed here, so a pass stays cheap. */
 function draftFilesNoTask(draft: Pick<DraftedCandidate, "fragmentYaml">): boolean {
-  return /^\[\s*\]$/.test(draft.fragmentYaml.replace(/^\s*#.*$/gm, "").trim());
+  if (/\bid["']?\s*:/.test(draft.fragmentYaml)) return false;
+  const parsed = safeParseFragment(draft.fragmentYaml, "empty check");
+  return !("error" in parsed) && parsed.plan.tasks.length === 0;
+}
+
+/** W1-T18636: the same tasks, however the YAML is laid out: a comment, a quote or a moved key is not a new draft. */
+function sameFragment(a: string, b: string): boolean {
+  try {
+    return isDeepStrictEqual(parseYaml(a), parseYaml(b));
+  } catch (_err) {
+    // Deliberate: a fragment that does not parse is only ever the same as its own text; the lint reports the parse error.
+    return a.trim() === b.trim();
+  }
 }
 
 /** Order-independent draft invalidation key; string composition detects anchor-set changes without crypto. */
@@ -1302,6 +1316,7 @@ export interface ApprovePrCandidate { // W1-T9161: the PR, and the approve proce
   host?: string;
 }
 
+const DRAFT_UNCHANGED = "draft-refused-unchanged";
 const EMPTY_DRAFT = "[draft-empty] the draft holds no task, so there is nothing to file";
 
 /** Parse a fragment's tasks WITHOUT requiring every `depends_on` to resolve inside it — {@link unmetOutsideDeps}
@@ -2031,7 +2046,8 @@ function filingRefusalLines(refusal: FilingRefusal | undefined): string[] {
     "is done. Weak proof: draft the open work with a proof that fails on main. If it names a task that is already filed, draft only",
     "what that task does not cover, and say in the rationale what differs.",
     "If nothing is left to file, print an empty list, [], as the fragment, and in STAMP: say what shows it (the file and symbol, or",
-    "the task id). An empty list files nothing and closes nothing. Never invent work to avoid it.",
+    "the task id). Here an empty list is allowed, also in the JSON form, whatever the schema says about its length. It files nothing",
+    "and closes nothing. Never invent work to avoid it.",
     "",
   ];
 }
@@ -3177,8 +3193,8 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
     const lintAndRepair = (draft: ParsedDraft, attempt: number): { parsed: ParsedDraft; violations: DraftLintViolation[] } => {
       if (draft.releaseTaskId) return { parsed: draft, violations: [] };
       const linted = lintDraftedFragmentWithRepair(draft.fragmentYaml, proposal.id, draft.stampLine, deps.repoFacts, deps.draftAutofix !== false);
-      if (proposal.filingRefusal && linted.fragmentYaml.trim() === proposal.filingRefusal.fragmentYaml.trim()) {
-        linted.violations.push({ check: "draft-refused-unchanged", severity: "block",
+      if (proposal.filingRefusal && sameFragment(linted.fragmentYaml, proposal.filingRefusal.fragmentYaml)) {
+        linted.violations.push({ check: DRAFT_UNCHANGED, severity: "block",
           message: `this is the draft that filing refused, unchanged: ${proposal.filingRefusal.reason}` });
       }
       if (linted.repaired.length === 0) return { parsed: draft, violations: linted.violations };
@@ -3418,6 +3434,14 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
             ? { refused: { matched: refusal.matched, ...(refusal.resetsAtMs === undefined ? {} : { resetsAtMs: refusal.resetsAtMs }) } }
             : {}),
         };
+      }
+      // W1-T18636: the readiness check can't tell this draft from a good one, so it is never cached: the try is spent and
+      // the refused draft stays as it was, with its own wait.
+      const unchanged = violations.find((v) => v.check === DRAFT_UNCHANGED);
+      if (unchanged) {
+        log("inbox.draft_error", { proposal_id: proposal.id, ...draftModelFields(lastWorker), error: unchanged.message });
+        settleDraftAccount(accounts, proposal.id, violations.map((v) => v.check));
+        return { proposalId: proposal.id, ok: false, error: unchanged.message };
       }
       const candidate: DraftedCandidate = {
         ...(snapshot ? { completion: { snapshot, lintClean: violations.length === 0, violations: violations.map(v => v.message), modelFields: draftModelFields(lastWorker) } } : {}),
