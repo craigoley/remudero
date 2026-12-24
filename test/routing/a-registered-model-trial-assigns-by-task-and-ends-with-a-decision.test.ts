@@ -298,6 +298,23 @@ test("a candidate that is clearly worse stops early, and an undecided trial ends
   assert.deepEqual([ended.status, ended.winner], ["underpowered", null]);
 });
 
+test("a trial that waits for another gets live tasks only once that one has ended", (t) => {
+  const stateDir = join(scratch(t), "state");
+  const waiting: ModelTrial = { ...TRIAL, id: "newer-low", after: TRIAL.id, pairedBuilds: true, arms: { baseline: TRIAL.arms.baseline, candidate: { ...TRIAL.arms.candidate, effort: "low" } } };
+  const drawn = () => Array.from({ length: 40 }, (_, i) => spawnOf(stateDir, { taskId: `W1-T${i}`, effort: "high", trials: () => [TRIAL, waiting] })!);
+  assert.deepEqual([...new Set(drawn().map(({ assignment }) => assignment.id))], [TRIAL.id]);
+  const undecided = { ...evaluateModelTrial([], TRIAL, START), status: "underpowered" };
+  mkdirSync(dirname(modelTrialResultPath(stateDir, TRIAL.id)), { recursive: true });
+  writeFileSync(modelTrialResultPath(stateDir, TRIAL.id), JSON.stringify(undecided));
+  const after = drawn();
+  assert.deepEqual([...new Set(after.map(({ assignment }) => assignment.id))], ["newer-low"]);
+  assert.deepEqual([...new Set(after.map(({ assignment, effort }) => `${assignment.arm}:${effort ?? "the mount's"}`))].sort(), ["baseline:the mount's", "candidate:low"]);
+  for (const [trials, why] of [[[waiting, TRIAL], "listed first"], [[{ ...TRIAL, capability: "other" }, waiting], "another capability"], [[TRIAL, { ...waiting, pairedBuilds: false }], "nothing to do while it waits"]] as const) {
+    assert.throws(() => parseModelTrials(JSON.stringify({ trials })), /invalid after/, why);
+  }
+  assert.equal(parseModelTrials(JSON.stringify({ trials: [TRIAL, waiting] })).length, 2);
+});
+
 test("the candidate becomes the default after the safety stage, and harm in the holdout rolls it back", () => {
   const now = START + 10 * 24 * HOUR;
   const early = [...cohort("baseline", 40, 30), ...cohort("candidate", 40, 29)];

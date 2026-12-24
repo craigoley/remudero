@@ -6,7 +6,7 @@
  * here into an incident, which the incident lane files as a fix. The trial's own decision, stage and shares do not change.
  */
 import type { InvariantFinding } from "./incident-invariants.js";
-import { armDelivery, type ModelTrial, type ModelTrialResult } from "./model-trial.js";
+import { armDelivery, trialPairs, type ModelTrial, type ModelTrialResult } from "./model-trial.js";
 
 export const MODEL_TRIAL_FAULT_RULE_ID = "model-trial-fault";
 /** Days without a task after which a trial, or an arm of a new one, is starved. */
@@ -16,7 +16,7 @@ const MIN_CALLS = 10;
 const MIN_SETTLED = 5;
 const DAY_MS = 24 * 3_600_000;
 
-const taken = (arms: ModelTrialResult["arms"]): number => arms.baseline.assigned + arms.candidate.assigned;
+const live = ({ arms }: ModelTrialResult): number => arms.baseline.assigned + arms.candidate.assigned;
 
 /** The faults of one trial's result today, given its earlier results. Pure; empty for a healthy, young, closed or decided trial. */
 export function modelTrialFaults(trial: ModelTrial, today: ModelTrialResult, earlier: readonly ModelTrialResult[]): InvariantFinding[] {
@@ -26,11 +26,14 @@ export function modelTrialFaults(trial: ModelTrial, today: ModelTrialResult, ear
   const arms = [today.arms.baseline, today.arms.candidate];
   // Past its stop date a trial takes no new task by design; it only waits for the last ones to settle.
   if (today.day <= trial.decision.stopOn && daysBefore(trial.startedOn) >= STARVED_DAYS) {
-    const total = taken(today.arms);
+    // A trial that waits for another has only sealed builds, so those are its tasks until the first live one.
+    const waiting = trial.after !== undefined && live(today) === 0;
+    const taken = waiting ? trialPairs : live;
+    const total = taken(today);
     const then = earlier.filter((row) => daysBefore(row.day) >= STARVED_DAYS).sort((a, b) => a.day.localeCompare(b.day)).at(-1);
-    if (total === 0 || (then !== undefined && total <= taken(then.arms))) {
+    if (total === 0 || (then !== undefined && total <= taken(then))) {
       faults.push(`no new task since ${total === 0 ? trial.startedOn : then!.day}, ${total} in all`);
-    } else {
+    } else if (!waiting) {
       for (const arm of arms) {
         if (arm.assigned === 0) faults.push(`the ${arm.arm} arm got none of ${total} tasks since ${trial.startedOn}; ${arm.elsewhere} drawn for it ran elsewhere`);
       }
