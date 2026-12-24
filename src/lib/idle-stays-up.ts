@@ -15,14 +15,32 @@ export const IDLE_STAYS_UP_REPORT_MS = 6 * 3_600_000;
 /** Two looks further apart than this are two separate stretches: nothing saw the daemon in between. */
 export const IDLE_LOOK_GAP_MS = 30 * 60_000;
 
+/** GitHub could not be reached: when to try again, and how often it failed so far. */
+interface Retry {
+  atMs: number;
+  failures: number;
+}
+
 interface IdleStretch {
   sinceMs: number;
   lastMs: number;
   /** How many looks gave each reason. */
   reasons: Record<string, number>;
-  reported?: true;
   issueUrl?: string;
+  reportRetry?: Retry;
 }
+
+interface IdleRecord {
+  stretch?: IdleStretch;
+  /** Reports of stretches that are over and whose issue is still open, because closing it failed. */
+  closing?: { issueUrls: string[]; retry: Retry };
+}
+
+/** After a failure wait one look gap, then twice as long each time: an outage must not cost a GitHub call at every look. */
+const nextRetry = (nowMs: number, before: Retry | undefined): Retry => {
+  const failures = (before?.failures ?? 0) + 1;
+  return { atMs: nowMs + IDLE_LOOK_GAP_MS * 2 ** (failures - 1), failures };
+};
 
 export interface IdleStaysUpWatch {
   /** The daemon had nothing to do and did not park. */
@@ -41,21 +59,24 @@ export interface IdleStaysUpCtx {
   issues?: IssueGateway;
 }
 
-function readStretch(path: string, log: (step: string, fields: Record<string, unknown>) => void): IdleStretch | undefined {
+function readRecord(path: string, log: (step: string, fields: Record<string, unknown>) => void): IdleRecord {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw e;
   }
   try {
-    const stretch = JSON.parse(text) as IdleStretch;
-    return Number.isFinite(stretch.sinceMs) && Number.isFinite(stretch.lastMs) && stretch.reasons ? stretch : undefined;
+    const { stretch, closing } = JSON.parse(text) as IdleRecord;
+    return {
+      ...(stretch && Number.isFinite(stretch.sinceMs) && Number.isFinite(stretch.lastMs) && stretch.reasons ? { stretch } : {}),
+      ...(closing && Array.isArray(closing.issueUrls) && Number.isFinite(closing.retry?.atMs) ? { closing } : {}),
+    };
   } catch (e) {
     // A damaged record starts a new stretch: the report comes later, never falsely.
     log("daemon.idle_stays_up.record_damaged", { error: String((e as Error)?.message ?? e) });
-    return undefined;
+    return {};
   }
 }
 
@@ -85,40 +106,51 @@ export function idleStaysUpWatch(ctx: IdleStaysUpCtx): IdleStaysUpWatch {
       issue_url: issueUrl, delivered: issueUrl !== null });
     return issueUrl ?? undefined;
   };
-  const close = (issueUrl: string): void => {
+  const close = (issueUrl: string): boolean => {
     try {
       const issues = ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo);
       if (!issues.closeWithComment) throw new Error("issue gateway cannot close issues");
       issues.closeWithComment(issueUrl, "The daemon parked or started work, so this stretch is over. A new one opens its own issue.");
       log("daemon.idle_stays_up.cleared", { issue_url: issueUrl, delivered: true });
+      return true;
     } catch (e) {
       log("daemon.idle_stays_up.cleared", { issue_url: issueUrl, delivered: false, failure: String((e as Error)?.message ?? e) });
+      return false;
     }
   };
-  const ended = (): void => {
-    const stretch = readStretch(ctx.path, log);
-    if (stretch === undefined) return;
-    rmSync(ctx.path, { force: true });
-    if (stretch.issueUrl !== undefined) close(stretch.issueUrl);
+  const write = (record: IdleRecord): void => {
+    if (record.stretch === undefined && record.closing === undefined) rmSync(ctx.path, { force: true });
+    else writeAtomic(ctx.path, `${JSON.stringify(record)}\n`);
+  };
+  /** Ends the stretch and closes its report. A close that failed stays in the record and is tried again at a later look. */
+  const endStretch = ({ stretch, closing }: IdleRecord): IdleRecord => {
+    const now = ctx.clock.now();
+    const due = stretch?.issueUrl !== undefined || (closing !== undefined && now >= closing.retry.atMs);
+    if (!due) return closing === undefined ? {} : { closing };
+    const issueUrls = [...(closing?.issueUrls ?? []), ...(stretch?.issueUrl !== undefined ? [stretch.issueUrl] : [])];
+    const open = issueUrls.filter((issueUrl) => !close(issueUrl));
+    return open.length === 0 ? {} : { closing: { issueUrls: open, retry: nextRetry(now, closing?.retry) } };
   };
   return {
-    ended,
+    ended() {
+      const record = readRecord(ctx.path, log);
+      if (record.stretch !== undefined || record.closing !== undefined) write(endStretch(record));
+    },
     staysUp(reason) {
       const now = ctx.clock.now();
-      let stretch = readStretch(ctx.path, log);
-      if (stretch !== undefined && (now < stretch.lastMs || now - stretch.lastMs > IDLE_LOOK_GAP_MS)) {
-        ended();
-        stretch = undefined;
-      }
-      stretch ??= { sinceMs: now, lastMs: now, reasons: {} };
+      const record = readRecord(ctx.path, log);
+      const { stretch: before } = record;
+      const goesOn = before !== undefined && now >= before.lastMs && now - before.lastMs <= IDLE_LOOK_GAP_MS;
+      const { closing } = endStretch(goesOn ? { closing: record.closing } : record);
+      const stretch = goesOn ? before : { sinceMs: now, lastMs: now, reasons: {} } as IdleStretch;
       stretch.lastMs = now;
       stretch.reasons[reason] = (stretch.reasons[reason] ?? 0) + 1;
-      if (stretch.reported === undefined && now - stretch.sinceMs >= IDLE_STAYS_UP_REPORT_MS) {
-        stretch.reported = true;
+      if (stretch.issueUrl === undefined && now - stretch.sinceMs >= IDLE_STAYS_UP_REPORT_MS && now >= (stretch.reportRetry?.atMs ?? now)) {
         const issueUrl = report(stretch);
         if (issueUrl !== undefined) stretch.issueUrl = issueUrl;
+        else stretch.reportRetry = nextRetry(now, stretch.reportRetry);
       }
-      writeAtomic(ctx.path, `${JSON.stringify(stretch)}\n`);
+      write({ stretch, closing });
     },
   };
 }

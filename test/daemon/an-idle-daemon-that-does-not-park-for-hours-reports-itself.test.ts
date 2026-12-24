@@ -75,19 +75,48 @@ test("W1-T18351: time that nothing watched does not count, and a damaged record 
   assert.equal(f.opened.length, 0);
 });
 
-test("W1-T18351: a report or a close that fails is recorded and tried once", (t) => {
-  const refused = fixture(t, { create: () => { throw new Error("no network"); } });
-  refused.watch().staysUp("plan_run");
-  refused.looks(IDLE_STAYS_UP_REPORT_MS + 2 * LOOK);
-  assert.deepEqual(refused.rows().map((row) => row.delivered), [false]);
-  for (const closeWithComment of [undefined, () => { throw new Error("no network"); }]) {
-    const f = fixture(t, { closeWithComment });
-    f.watch().staysUp("plan_run");
-    f.looks(IDLE_STAYS_UP_REPORT_MS);
-    f.watch().ended();
-    assert.deepEqual(f.rows().map((row) => row.delivered), [true, false]);
-    assert.match(String(f.rows()[1]!.failure), /cannot close|no network/);
-  }
+test("W1-T18351: a report that fails is tried again, less often each time, and files one issue", (t) => {
+  let online = false, tries = 0;
+  const f = fixture(t, { create: () => { tries++; if (!online) throw new Error("no network"); return "https://example.invalid/issues/7"; } });
+  f.watch().staysUp("plan_run");
+  f.looks(IDLE_STAYS_UP_REPORT_MS + 3 * IDLE_LOOK_GAP_MS);
+  assert.equal(tries, 3, "at the bound, 30 minutes later, and an hour after that");
+  online = true;
+  f.looks(4 * IDLE_LOOK_GAP_MS - LOOK);
+  assert.equal(tries, 3);
+  f.looks(IDLE_STAYS_UP_REPORT_MS);
+  assert.equal(tries, 4);
+  assert.deepEqual(f.rows().map((row) => row.delivered), [false, false, false, true]);
+  f.watch().ended();
+  assert.deepEqual(f.closed, ["https://example.invalid/issues/7"]);
+});
+
+test("W1-T18351: a close that fails is tried again after the daemon parked, also while a new stretch runs", (t) => {
+  let online = false;
+  const closed: string[] = [];
+  const f = fixture(t, { closeWithComment: (url) => { if (!online) throw new Error("no network"); closed.push(url); } });
+  f.watch().staysUp("plan_run");
+  f.looks(IDLE_STAYS_UP_REPORT_MS);
+  f.watch().ended();
+  f.watch().ended();
+  assert.deepEqual(f.rows().map((row) => row.delivered), [true, false], "a failed close is not tried again at once");
+  assert.match(String(f.rows()[1]!.failure), /no network/);
+  online = true;
+  f.watch().staysUp("plan_run");
+  assert.deepEqual(closed, []);
+  f.looks(IDLE_LOOK_GAP_MS);
+  assert.deepEqual(closed, ["https://example.invalid/issues/1"]);
+  f.watch().ended();
+  assert.equal(existsSync(f.path), false);
+  assert.equal(closed.length, 1);
+});
+
+test("W1-T18351: an issue gateway that cannot close is recorded, not thrown", (t) => {
+  const f = fixture(t, { closeWithComment: undefined });
+  f.watch().staysUp("plan_run");
+  f.looks(IDLE_STAYS_UP_REPORT_MS);
+  f.watch().ended();
+  assert.match(String(f.rows()[1]!.failure), /cannot close/);
 });
 
 test("W1-T18351: a record that cannot be read is an error, not a new stretch", (t) => {
