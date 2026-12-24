@@ -54,3 +54,29 @@ test("W1-T10884: comment compression preserves executable code", () => {
     "all executable token kinds and spellings must survive");
   assert.ok(comments < commentLines(before), "comment lines decrease from the PR base");
 });
+
+test("W1-T18274: comment compression preserves executable code", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
+  const control = 'const re = /https?:\\/\\//; const s = `// ${name} /* text */`;';
+  assert.equal(executableDigest(control), executableDigest(`// explanation\n${control}\n/* detail */`));
+  assert.notEqual(executableDigest(control), executableDigest(control.replace("name", "other")));
+  assert.notEqual(executableDigest(control), executableDigest(control.replace("text", "changed")));
+  assert.notEqual(executableDigest(control), executableDigest(control.replace("https?", "http")));
+  const comments = commentLines(source);
+  const before = compressionPinBase("src/lib/status.ts", import.meta.url);
+  if (before === undefined) return;
+  // Only on the PR that adds this pin: later feature edits to the module stay free.
+  assert.equal(executableDigest(source), executableDigest(before),
+    "all executable token kinds and spellings must survive");
+  assert.ok(comments < commentLines(before), "comment lines decrease from the PR base");
+});
+
+test("W1-T18274: the compressed file keeps its executable tokens", () => {
+  const control = "const a = 1; // note\nconst b = `x ${a}`; /* more */";
+  assert.equal(executableDigest(control), executableDigest("const a = 1;\nconst b = `x ${a}`;"));
+  assert.notEqual(executableDigest(control), executableDigest(control.replace("a = 1", "a = 2")));
+  const before = compressionPinBase("src/lib/status.ts", import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
+  assert.equal(executableDigest(source), executableDigest(before), "executable tokens are unchanged");
+});
