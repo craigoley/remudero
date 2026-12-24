@@ -254,6 +254,11 @@ export const READ_MODEL_VERSIONS_VIEWS_PARAM = "views";
  * `/v1/recent` the now view's recent feed (serve-memory.ts LEGACY_CACHE_VIEWS).
  */
 const READ_MODEL_LEGACY_VIEW_READS: Readonly<Record<string, string>> = { "/v1/status": "needs-you", "/v1/recent": NOW_VIEW_NAME };
+/**
+ * W1-T18570: reads that serve a per-instance view's body only in their `/v1/i/<x>/` copy. A product's conversation list
+ * takes its board flags from its own `now` body; core's list has its own board and must not keep every `now` building.
+ */
+const READ_MODEL_INSTANCE_VIEW_READS: Readonly<Record<string, string>> = { "/v1/escalation/threads": NOW_VIEW_NAME };
 /** Work outstanding without a commit for this long is stalled; serve watches silent workers too. */
 export const READ_MODEL_STALL_MS = 60_000;
 /**
@@ -618,13 +623,19 @@ export function readModelViewBuilt(view: string, switches: ReadModelSwitches, re
   return readModelViewRead(view, switches, readers, new Set());
 }
 
+/** The view a product's copy of a route reads ({@link READ_MODEL_INSTANCE_VIEW_READS}); `core`'s own copy is core's route, so it reads none. */
+function productViewRead(route: string, core: string | undefined): string | undefined {
+  const [, instance, rest] = /^\/v1\/i\/([^/]+)\/(.*)$/.exec(route) ?? [];
+  return instance === undefined || instance === core ? undefined : READ_MODEL_INSTANCE_VIEW_READS[`/v1/${rest}`];
+}
+
 /**
  * The views a read of `path` reads, directly or through a view built from them ({@link READ_MODEL_VIEW_READERS}):
  * `/v1/views/nav-badge` reads `nav-badge`, `needs-you` and `now`. A per-instance copy (`/v1/i/<x>/...`) reads what
  * its core path does; `/v1/views/versions` reads every view in `names`, or with a `views` parameter only the known
  * views it names; any other path reads none.
  */
-export function viewsReadBy(path: string, names: readonly string[], readers: ReadModelViewReaders = READ_MODEL_VIEW_READERS): string[] {
+export function viewsReadBy(path: string, names: readonly string[], readers: ReadModelViewReaders = READ_MODEL_VIEW_READERS, core?: string): string[] {
   const [route = "", query = ""] = path.split("?");
   const base = route.replace(/^\/v1\/i\/[^/]+\//, "/v1/");
   if (READ_MODEL_EVERY_VIEW_PATHS.has(base)) {
@@ -636,7 +647,8 @@ export function viewsReadBy(path: string, names: readonly string[], readers: Rea
     const known = new Set(names);
     return withSourceViews(named.split(",").map((name) => name.trim()).filter(Boolean), readers).filter((name) => known.has(name));
   }
-  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length) : READ_MODEL_LEGACY_VIEW_READS[base];
+  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length)
+    : READ_MODEL_LEGACY_VIEW_READS[base] ?? productViewRead(route, core);
   if (!direct) return [];
   return withSourceViews([direct], readers);
 }
@@ -688,11 +700,11 @@ function withSourceViews(direct: readonly string[], readers: ReadModelViewReader
 }
 
 /** The instance a read names (`?instance=` or a `/v1/i/<x>/` copy) and the view it reads directly: only that view's unit for that instance is warmed. */
-export function readScopeOf(path: string): { direct?: string; instance?: string } {
+export function readScopeOf(path: string, core?: string): { direct?: string; instance?: string } {
   const [route = "", query = ""] = path.split("?");
   const instance = new URLSearchParams(query).get("instance") ?? /^\/v1\/i\/([^/]+)\//.exec(route)?.[1];
   const base = route.replace(/^\/v1\/i\/[^/]+\//, "/v1/");
-  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length) : undefined;
+  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length) : productViewRead(route, core);
   return { ...(direct ? { direct } : {}), ...(instance ? { instance } : {}) };
 }
 
@@ -2404,9 +2416,10 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     },
     read(path: string, subscribed = false): void {
       const now = clock.now();
+      const core = opts.instances[0]?.name; // serve.ts readModelInstances puts core first
       // W1-T12270 invariant unpaced-views-unchanged: a subscriber's read reaches only read-paced views.
-      const read = new Set(viewsReadBy(path, views.map((view) => view.name), readers).filter((name) => !subscribed || views.some((view) => view.name === name && view.readPaced === true)));
-      const { direct, instance } = readScopeOf(path);
+      const read = new Set(viewsReadBy(path, views.map((view) => view.name), readers, core).filter((name) => !subscribed || views.some((view) => view.name === name && view.readPaced === true)));
+      const { direct, instance } = readScopeOf(path, core);
       const only = (name: string): string | undefined =>
         instance !== undefined && name === direct && views.some((view) => view.name === name && view.perInstance) ? instance : undefined;
       for (const view of read) readAt.set(only(view) === undefined ? view : `${view}@${only(view)}`, now);

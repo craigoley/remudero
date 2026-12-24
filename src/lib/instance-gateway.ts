@@ -61,7 +61,7 @@ import {
   type IssueCloser,
 } from "./panel-actions.js";
 import { buildEscalationConversationRoute, createEscalationConversationReader } from "./escalation-conversation.js";
-import { buildEscalationConversationIndexRoute, createEscalationConversationIndexReader } from "./escalation-conversation-index.js";
+import { buildEscalationConversationIndexRoute, createEscalationConversationIndexReader, type EscalationIndexBoard } from "./escalation-conversation-index.js";
 import { taskTargetsRepo } from "./drain.js";
 import { loadPlan, loadPlanKeepingUnseenDependencies, type Plan } from "./plan.js";
 import { planSourceFailed, planSourceLoaded, type PlanSourceOutcome } from "./serve-plan-reload.js";
@@ -107,6 +107,8 @@ export interface InstanceGatewayOptions {
   /** The GitHub gateway for one instance's `owner/name`; serve.ts defaults it to a batched gateway. */
   github?: (repo: string) => GitHub;
   probe?: (root: InstanceStateRoot) => Promise<InstanceAvailability>;
+  /** W1-T18570: one non-core instance's open escalations, from the board the read model keeps for it. */
+  escalationBoard?: (instance: string) => EscalationIndexBoard;
   issues?: IssueCloser;
   controlStatus?: Omit<ControlStatusDeps, "root" | "ledgerPath">;
   log?: (step: string, extra?: Record<string, unknown>) => void;
@@ -259,7 +261,7 @@ export function instanceRouteSet(
     buildEscalationMarkHandledRoute(panel),
     // W1-T13940: a held task's answer lands in this instance's ledger and its checkout's store, which its daemon reads.
     buildAnswerQuestionRoute({ ...panel, root: join(root.root, "repos", name ?? repository) }),
-    ...instanceEscalationConversationRoutes(root, repository, panel),
+    ...instanceEscalationConversationRoutes(root, repository, panel, opts.escalationBoard),
     ...(assistantControl ? [buildAssistantControlRoute(assistantControl), buildAssistantControlCapabilityRoute(assistantControl),
       buildAssistantControlReceiptRoute(assistantControl), buildAssistantActionDiscoveryRoute(assistantControl)] : []),
   ];
@@ -268,18 +270,19 @@ export function instanceRouteSet(
 /**
  * W1-T11110: the escalation conversation read, reply and mailbox index for ONE instance, built over
  * that instance's own repository, ledger and thread store. Core's handlers and message store are
- * never shared. There is no cached board snapshot for a non-core instance and the index never fans
- * out to GitHub, so its board source is explicitly unavailable and its counts report incomplete.
+ * never shared. W1-T18570: its board flags come from the instance's own `now` body (`escalationBoard`), so the
+ * index never fans out to GitHub; without that reader the board source is explicitly unavailable.
  */
 function instanceEscalationConversationRoutes(
   root: InstanceStateRoot, repository: string, panel: { root: string; ledgerPath: string; issues: IssueCloser },
+  escalationBoard: InstanceGatewayOptions["escalationBoard"],
 ): Route[] {
   const threadStorePath = inboxThreadStorePath(root.root);
   // W1-T14998: this instance's escalations are filed where its own state directory routes them, beside its legacy ones.
   const issueRepositories = instanceEscalationIssueRepositories(root.ledgerPath, repository);
   const readEscalationConversation = createEscalationConversationReader({ repository, issueRepositories, threadStorePath, ledgerPath: root.ledgerPath });
   const readIndex = createEscalationConversationIndexReader({ repository, issueRepositories, threadStorePath,
-    readBoard: () => ({ state: "unavailable", reason: "no cached board snapshot for this instance" }) });
+    readBoard: () => escalationBoard?.(root.instance) ?? { state: "unavailable", reason: "no board reader for this instance" } });
   return [
     buildEscalationConversationRoute(readEscalationConversation),
     buildEscalationConversationIndexRoute(readIndex),
