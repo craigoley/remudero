@@ -72,7 +72,7 @@ import type { RunResult } from "./run-result.js";
 import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
 import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
-import { INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
+import { EXTERNAL_DATA_VERDICT, INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
   nextRunnable,
   runnableCandidates,
@@ -123,6 +123,7 @@ import {
   expediteReason,
   logExpeditePastWip,
   logExpeditePastWipSettled,
+  operatorBuildRoutedLogger,
   wipOnlyHold,
 } from "./drain.js";
 import { queueJudgeAvailability } from "./queue-judge-gardener.js";
@@ -529,13 +530,18 @@ export function dispatchRunHistory(rawLines: readonly string[], runs?: MeasuredR
   return { totalMs, samples };
 }
 
-/** W1-T8172: the median review run length, `sweep.review_started` to the next `review.posted` for the same PR (W1-T11148: whose
- *  `plan_only` matches `planOnly` when given), or undefined with no pair. Torn rows and unpaired or reversed ends contribute nothing. */
+/** W1-T8172: the median review run length (W1-T11148: of the reviews whose `plan_only` matches `planOnly` when given), or
+ *  undefined with none measured. Torn rows and unpaired or reversed ends contribute nothing. */
 export function medianReviewRunMs(rawLines: readonly string[], planOnly?: boolean): number | undefined {
   return medianOf(reviewRunLengthsMs(rawLines, planOnly));
 }
 
-/** The review run lengths {@link medianReviewRunMs} takes the median of (W1-T12231: the drain predicts from all of them). */
+/** A review process names itself after its PR and the time it started. */
+const REVIEW_RUN_ID = /^review-PR(\d+)-(\d{13})$/;
+
+/** The review run lengths {@link medianReviewRunMs} takes the median of (W1-T12231: the drain predicts from all of them).
+ *  `rawLines` hold the time since the last ledger rotation, often under half an hour, so a pair of rows survives only for a
+ *  short review. The end row therefore gives the start by its run id; `sweep.review_started` serves the rows without one. */
 function reviewRunLengthsMs(rawLines: readonly string[], planOnly?: boolean): number[] {
   const started = new Map<number, number>();
   const lengths: number[] = [];
@@ -547,9 +553,12 @@ function reviewRunLengthsMs(rawLines: readonly string[], planOnly?: boolean): nu
     if (!Number.isFinite(at)) continue;
     if (row.step === "sweep.review_started" && typeof row.pr_number === "number") started.set(row.pr_number, at);
     const pr = row.step === "review.posted" && typeof row.pr_url === "string" ? Number(/\/pull\/(\d+)$/.exec(row.pr_url)?.[1]) : NaN;
-    const startedAt = started.get(pr);
-    if (startedAt === undefined) continue;
+    if (Number.isNaN(pr)) continue;
+    const own = REVIEW_RUN_ID.exec(String(row.run_id));
+    const startedAt = own !== null && Number(own[1]) === pr ? Number(own[2]) : started.get(pr);
     started.delete(pr);
+    // A verdict posted again from an earlier review took no review time.
+    if (startedAt === undefined || row.review_reused === true) continue;
     if (at > startedAt && (planOnly === undefined || (row.plan_only === true) === planOnly)) lengths.push(at - startedAt);
   }
   return lengths;
@@ -6261,8 +6270,8 @@ export async function runDaemon(
   // Library fallback for callers that do not wire the status projection: independent failures are
   // still recorded in the ledger, but the same in-process loop must not re-spend on the id before a
   // projection reader has a chance to observe that row. Not a Task mutation, so plan reloads cannot
-  // erase it.
-  const independentFailureBlocksThisRun = new Set<string>();
+  // erase it. Each hold names its run, so that only a release of that same run can lift it.
+  const independentFailureBlocksThisRun = new Map<string, { runId?: string; verdict: string }>();
   // W1-T4597: an ENVIRONMENTAL block (containment probe, isolation preflight, transient, git fetch) is
   // held in process only until its cooldown, then the projection decides, so one long-lived daemon can
   // still re-offer it; a restart on new code clears this map anyway.
@@ -6299,6 +6308,8 @@ export async function runDaemon(
   const circuitEscalated = new Set<string>();
   // W1-T10348: each (task, reason) a released task was filtered under, so a stable filter is named once per process.
   const releasedFilteredNamed = new Set<string>();
+  // W1-T13159: the drain's own routing row, kept for this process: a held task is named once per contract, not per tick.
+  const operatorBuildRouted = operatorBuildRoutedLogger(new Set(), log, preDispatchContractRevision);
   const pauseHoldGovernorStates = new Map<string, PauseHoldGovernorState>();
   // W1-T4685: this run's own repeated-observation tracker — never a module-level singleton, so two
   // unrelated `runDaemon` calls in the same test process never share rows. Alongside (never instead
@@ -8808,7 +8819,7 @@ export async function runDaemon(
         const harnessCommitRefused = refusal.harnessCommitRefused === true && result.verdict === "no_pr";
         const environmental = !harnessCommitRefused && isEnvironmentalBlock(result.verdict, undefined);
         if (environmental) environmentalBlocksThisRun.set(task.id, daemonClock.now());
-        else if (!harnessCommitRefused) independentFailureBlocksThisRun.add(task.id);
+        else if (!harnessCommitRefused) independentFailureBlocksThisRun.set(task.id, { runId: result.runId, verdict: result.verdict });
         report("dispatch.blocked_independent", {
           task_id: task.id,
           task: task.id,
@@ -11207,6 +11218,8 @@ export async function runDaemon(
       // injected and the parse hoisted (W1-T916).
       ...runBranchDispatchOpts(runBranchStateThisTick, planOnlyReceiptsThisTick, log, reportedRunBranchReleases),
       onFiltered: releasedFilteredLogger(tickReleases, releasedFilteredNamed, idleReasons.onFiltered, log),
+      // A closed record meets the same filter first, but it waits for no build. The lane refill inherits this too.
+      onOperatorBuildRouted: (t) => { if (t.status === "queued") operatorBuildRouted(t); },
       // W1-T10348: the daemon's selector never had a released set, so every released verify:human task
       // was filed under verify-not-auto. The lane refill inherits it through its spread of this literal.
       releasedIds: tickReleases.ids,
@@ -11267,7 +11280,14 @@ export async function runDaemon(
       isIndependentFailureBlocked: (taskId) => {
         if (deps.categorizedRefusalRejoinFor?.(taskId)) independentFailureBlocksThisRun.delete(taskId);
         // W1-T8676: a worker-error hold defers to the ledger's provider release, so this process cannot outlast it.
-        if (independentBlockReleasesThisPass.get(taskId)?.evidence === "provider_recovered") independentFailureBlocksThisRun.delete(taskId);
+        const release = independentBlockReleasesThisPass.get(taskId);
+        if (release?.evidence === "provider_recovered") independentFailureBlocksThisRun.delete(taskId);
+        // W1-T18393: so does a stop for missing data, once the ledger has released that very run. A daemon that stays up for days
+        // would otherwise hold the task until its next restart.
+        const hold = independentFailureBlocksThisRun.get(taskId);
+        if (hold?.verdict === EXTERNAL_DATA_VERDICT && hold.runId !== undefined && release?.blockingRunId === hold.runId) {
+          independentFailureBlocksThisRun.delete(taskId);
+        }
         const environmentalAt = environmentalBlocksThisRun.get(taskId);
         const claimHeld = claimHeldDeferrals.get(taskId);
         if (claimHeld !== undefined && daemonClock.now() >= claimHeld.untilMs) claimHeldDeferrals.delete(taskId);
