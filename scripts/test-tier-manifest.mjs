@@ -200,13 +200,24 @@ export const COVERAGE_HANG_MANIFEST_ENV = "RMD_COVERAGE_HANG_MANIFEST";
 /** `args` (a `node ... --test ...` argv) with {@link coverageShardHangBoundArgs} for its own test files
  *  inserted after `--test`, priced from the manifest at `manifestPath`. A missing or unreadable manifest
  *  throws: the shard must not run unbounded, or bounded by an empty manifest's guess. An explicit
- *  `--test-timeout` the caller wrote is kept, and nothing is added. */
-export function withCoverageHangBound(args, manifestPath, root = ".") {
+ *  `--test-timeout` the caller wrote is kept, and nothing is added.
+ *
+ *  A file the instrumented manifest has never recorded is priced from the ordinary manifest under `root`, when that
+ *  one is there. A shard at the shortest bound names its files that neither has recorded. Unpriced, such files left their shard at that bound: the clock-drift suite,
+ *  recorded at 195 s, had 120 s for a test that needs 106 to 131 s once an even split gave it a shard of its own. */
+export function withCoverageHangBound(args, manifestPath, root = ".", log = console.error) {
   if (!args.includes("--test") || args.some((arg) => arg === "--test-timeout" || arg.startsWith("--test-timeout="))) return [...args];
   const manifest = JSON.parse(readFileSync(resolve(root, manifestPath), "utf8"));
   if (!manifest || typeof manifest.files !== "object") throw new Error(`${manifestPath} is not a duration manifest`);
+  const files = testFilesInArgv(args, root);
+  const ordinary = loadManifest(resolve(root, DEFAULT_MANIFEST_RELATIVE_PATH));
+  const priced = { ...manifest, files: { ...ordinary.files, ...manifest.files } };
+  const unpriced = files.filter((file) => !(manifestEntryFor(priced, isAbsolute(file) ? relative(root, file) : file) > 0));
+  if (unpriced.length > 0 && derivedNodeTestTimeoutMs(files, priced, root) === derivedNodeTestTimeoutMs([], priced, root)) {
+    log(`test-tier-manifest: shortest per-test bound, with no recorded duration for ${unpriced.length} file(s): ${unpriced.join(", ")}`);
+  }
   const at = args.indexOf("--test") + 1;
-  return [...args.slice(0, at), ...coverageShardHangBoundArgs(testFilesInArgv(args, root), manifest, root), ...args.slice(at)];
+  return [...args.slice(0, at), ...coverageShardHangBoundArgs(files, priced, root), ...args.slice(at)];
 }
 
 /** W1-T11206 — test-slow-shard's `timeout-minutes` in ci.yml, as milliseconds. A shard cancelled at
