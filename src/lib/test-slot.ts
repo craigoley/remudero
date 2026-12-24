@@ -2263,7 +2263,7 @@ export interface TestSlotOptions {
    *  other live holder's named peak; unset, memory sizes nothing (today's count-only admission). */
   memoryBytes?: number;
   /** A passed pull request's merge waits for this run. While a static stage says so and waits, the host memory projection
-   *  charges its named peak, so no newer start takes the room it waits for. */
+   *  charges its named peak, so no newer start takes the room it waits for. In the test-slot line it stands level with reviews. */
   holdsMerge?: true;
   /** A test run's per-file peak (bytes). Set, the run is sized by memory too: its concurrency is the smaller of the
    *  CPU-derived count and what the headroom, less the live holders' named peaks, holds at this much per file; its
@@ -2573,6 +2573,9 @@ function ticketPrice(costMs: unknown): { costMs?: number } {
  * price. The rule above orders the rest, and the whole line when no review waits.
  * OBSERVED 2026-12-22: four review proofs, none priced, stood behind one background check that holds its slot for up to
  * an hour, while the 13 newest review proofs held theirs for 32 seconds at most.
+ *
+ * A MERGE CHECK STANDS LEVEL WITH REVIEWS (W1-T18592): a passed pull request's merge waits for it, so its ticket carries the
+ * reviews' mark and it takes its turn among them by when it came. OBSERVED 2026-12-24: such a check waited 22 minutes here.
  *
  * THE OLDEST REVIEW FIRST (W1-T18487): review proofs go by their review's turn, as in the line for CPU
  * ({@link proofCpuLine}). OBSERVED 2026-12-23: here they went by each proof's own arrival, so the first in this line could be
@@ -2957,7 +2960,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     try {
       ticket = takeTestSlotTicket(dir, { pid: opts.pid ?? process.pid, host: host(), bootId: bootId(), pidNs: pidNamespace(), processStart,
         label, arrivedAt: startedIso, heartbeatAt: clock.iso(), heartbeatIntervalMs: pollMs, ...ticketPrice(opts.costMs),
-        ...(label === REVIEW_PROOF_SLOT_LABEL ? { reviewProof: true as const } : {}),
+        ...(label === REVIEW_PROOF_SLOT_LABEL || opts.holdsMerge ? { reviewProof: true as const } : {}),
         ...(opts.proofCpu?.turnAtMs === undefined ? {} : { turnAt: fixedClock(Math.min(opts.proofCpu.turnAtMs, startedAt)).iso() }) });
     } catch (error) {
       // Collapses "cannot queue" into today's unqueued polling — never a refusal; queueFailed logs the reason.

@@ -2456,9 +2456,10 @@ function needsInputViolations(task: Task): LintViolation[] {
   if (task.needs_input.question.trim() === "") {
     out.push({ check: "needs-input", severity: "block", message: `task ${task.id} has a needs_input block with an empty question` });
   }
-  if (task.status !== "queued") {
+  const writtenStatus = task.retired_status ?? task.status;
+  if (writtenStatus !== "queued") {
     out.push({ check: "needs-input", severity: "block",
-      message: `task ${task.id} carries needs_input at status: ${task.status}; only a queued task can wait for an answer` });
+      message: `task ${task.id} carries needs_input at status: ${writtenStatus}; only a queued task can wait for an answer` });
   }
   return out;
 }
@@ -2468,9 +2469,10 @@ export function blockedDispositionViolations(task: Task, opts: LintOpts = {}): L
   if (!ctx) return []; // whole-plan pass: no base to compare against, so no opinion at all
   // A disposition on a still-runnable record is inert at every retirement consumer. Diagnose
   // the changed record before publication; only the operator performs the status transition.
-  if (task.retirement !== undefined && task.status !== "blocked") {
+  const writtenStatus = task.retired_status ?? task.status; // W1-T18606: the plan reader turns an open one into `blocked`
+  if (task.retirement !== undefined && writtenStatus !== "blocked") {
     return [{ check: "blocked-task-disposition", severity: "block", message:
-      `task ${task.id} carries retirement: ${task.retirement} at status: ${task.status}; ` +
+      `task ${task.id} carries retirement: ${task.retirement} at status: ${writtenStatus}; ` +
       "retirement requires status: blocked to reach its reader and stop dispatch" }];
   }
   if (task.status !== "blocked") return [];

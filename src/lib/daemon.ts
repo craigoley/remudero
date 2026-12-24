@@ -59,6 +59,7 @@ import { buildMeasurementCadenceRow, wipeTestCadenceEvidenceFields } from "./mea
 import { runOpportunityIntake, openOpportunityIntakePorts, type OpportunityIntakePorts } from "./opportunity-intake.js";
 import { reconcileOpportunityOutcomesAsync, openOpportunityOutcomePorts, type OpportunityOutcomePorts } from "./opportunity-outcomes.js";
 import type { BoardReviewCadenceDecision, BoardReviewReport } from "./board-review.js";
+import type { ReviewClaimHeartbeats } from "./review.js";
 import type { DigestCadenceRunResult } from "./digest.js";
 import type { LedgerCompactionDecision, LedgerCompactionOutcome } from "./ledger-compaction-rung.js";
 import type { BenchmarkCohortPassResult } from "./benchmark-cohort.js";
@@ -70,6 +71,7 @@ import {
 import type { RunResult } from "./run-result.js";
 import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
+import { overdueRestartHold } from "./overdue-restart-hold.js";
 import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
 import { EXTERNAL_DATA_VERDICT, INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
@@ -193,6 +195,7 @@ import {
   inFlightReviewCount,
   inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
+  inFlightReviewsNow,
   lightPassActionLengthsMs,
   lightReviewLanesNotStarted,
   installReviewLaneTransition,
@@ -225,7 +228,9 @@ import { explainDispatchScore, openDependentFanout, type DispatchValueContext } 
 import {
   DISPATCH_STARVED_STEP, dispatchReadySince, indexStarvationLedger, observeDispatchStarvation, utcDayOf,
 } from "./dispatch-starvation.js";
-import { DISPATCH_FRONTIER_SUMMARY_STEP, indexFrontierSummaryDays, observeDispatchFrontier } from "./dispatch-frontier-summary.js";
+import {
+  DISPATCH_FRONTIER_SUMMARY_STEP, indexFrontierSummaryDays, observeDispatchFrontier, RETIRED_STILL_OPEN_REASON, retiredStillOpenIds,
+} from "./dispatch-frontier-summary.js";
 import { CLAIM_SILENCE_FLOOR_MS, claimSilenceWindow, dispatchClaimRef, type DispatchClaimListing } from "./dispatch-claim.js";
 import {
   OPS_CATALOG_OUTCOMES, opsCatalogRefusalStage, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogOutcome, type OpsCatalogShadowInput,
@@ -1985,6 +1990,8 @@ export interface DaemonDeps {
   hostHeadroomPage?: HostHeadroomPagePorts;
   /** Complete archive union for the boot-time restart estimates and sweep-bound seed (W1-T9632); unreadable disables holdouts. */
   readRestartHistory?: () => readonly string[];
+  /** W1-T18594: the running reviews' heartbeats, archives included. Absent, an overdue restart holds no review back. */
+  readReviewHeartbeats?: () => Promise<ReviewClaimHeartbeats | undefined>;
   bootPhases?: BootPhases;
   /** Re-read the plan from the same source the boot used, returning the fresh plan or `null` when
    *  nothing changed; omitted means the plan stays frozen at boot. The dep owns change detection
@@ -4025,6 +4032,12 @@ const heapAdmissionLatches = new WeakMap<DaemonDeps, HeapAdmissionHoldLatch>();
  *  clock or ticker runs it, and every full pass's gate asks it, so nothing new is admitted beside a drain the process
  *  exits after. */
 const signalAdmissionHolds = new WeakMap<DaemonDeps, RestartAdmission>();
+/** W1-T18594: whether this daemon's due restart has waited too long. Read where every light pass and every full pass gets its
+ *  admission, so no caller has to pass it on, and read live, so a pass that outlives its reviews does not refill the freed lane. */
+const overdueRestartHolds = new WeakMap<DaemonDeps, () => boolean>();
+const OVERDUE_RESTART_HELD_BY = "a due restart has waited too long: the running reviews finish, and none starts before it";
+const heldForOverdueRestart = (deps: DaemonDeps, kind: Parameters<RestartAdmission>[0]): boolean =>
+  (kind === "review" || kind === "plan-review") && overdueRestartHolds.get(deps)?.() === true;
 
 function heapAdmissionHold(deps: DaemonDeps, surface: string, sample: NearLimitSample | undefined) {
   return heapAdmissionLatches.get(deps)?.read(surface, sample);
@@ -4118,14 +4131,15 @@ function heapHeldLightPass<S extends LightPassScope | undefined>(
 ): S | LightPassScope {
   const hold = heapHoldWhileLatched(deps, "light-pass", log);
   const prior = hold ? Object.assign(() => false, { heldBy: hold.reason }) : scope?.admit;
-  if (!deps.registerSignalDrain) return hold ? { ...(scope ?? { reviewOnly: false }), admit: prior } : scope;
+  if (!deps.registerSignalDrain && !overdueRestartHolds.has(deps)) return hold ? { ...(scope ?? { reviewOnly: false }), admit: prior } : scope;
   // A pass can be awaiting GitHub when SIGTERM arrives. Its captured callback must read the live hold.
   const current = () => signalAdmissionHolds.get(deps) ?? prior;
   const admit: RestartAdmission = Object.assign(
-    (...args: Parameters<RestartAdmission>) => current()?.(...args) !== false,
+    (...args: Parameters<RestartAdmission>) => current()?.(...args) !== false && !heldForOverdueRestart(deps, args[0]),
     { recycleWait: scope?.admit?.recycleWait },
   );
-  Object.defineProperty(admit, "heldBy", { get: () => current()?.heldBy });
+  Object.defineProperty(admit, "heldBy", { get: () => signalAdmissionHolds.get(deps)?.heldBy ??
+    (heldForOverdueRestart(deps, "review") ? OVERDUE_RESTART_HELD_BY : prior?.heldBy) });
   return { ...(scope ?? { reviewOnly: false }), admit };
 }
 
@@ -4593,7 +4607,7 @@ async function runGatedSweep(
     // W1-T15427 (#21395 review): a top-of-tick pass carries no latch, so a signal drain closes it here too.
     const latched = (): RestartAdmission | undefined => signalAdmissionHolds.get(deps) ?? latchedAdmission?.();
     const continueReviewAdmissions = ((reviewClass: "review" | "plan-review" = "review") => deps.checkStop?.() === undefined &&
-      deps.checkPause?.() === undefined && latched()?.(reviewClass, "full-sweep") !== false &&
+      deps.checkPause?.() === undefined && latched()?.(reviewClass, "full-sweep") !== false && !heldForOverdueRestart(deps, reviewClass) &&
       !heapHoldWhileLatched(deps, "full-sweep", log)) as ReviewAdmissionGate;
     const workerAdmissionHold = (kind?: "review"): string | undefined => {
       const signalHold = signalAdmissionHolds.get(deps);
@@ -6326,9 +6340,10 @@ export async function runDaemon(
   };
   // W1-T17269: every eligible task the pick leaves and every filtered task is named once per UTC day, uncapped.
   const frontierSummaryDays = indexFrontierSummaryDays(bootLedgerLines);
-  const logDispatchFrontier = (eligible: readonly Task[], picked: readonly Task[],
-    filtered: Readonly<Record<string, readonly string[]>>, context: DispatchValueContext | undefined) => {
+  const logDispatchFrontier = (current: Plan, eligible: readonly Task[], picked: readonly Task[],
+    declined: Readonly<Record<string, readonly string[]>>, context: DispatchValueContext | undefined) => {
     const nowMs = daemonClock.now();
+    const filtered = { ...declined, [RETIRED_STILL_OPEN_REASON]: retiredStillOpenIds(current.tasks) };
     for (const row of observeDispatchFrontier({ eligible, picked, filtered, context, nowMs,
       readySinceById: readySinceFor(eligible, context, nowMs), lastRowDayByReason: frontierSummaryDays })) {
       frontierSummaryDays.set(row.reason, utcDayOf(nowMs));
@@ -7500,6 +7515,7 @@ export async function runDaemon(
   const logNotStaleFreshness = (freshness: DaemonFreshness | undefined): void => {
     if (!freshness || freshness.stale || !freshness.notStale) return;
     const outcome = freshness.notStale;
+    if (outcome.arm !== "unassessed") overdueRestart.clear(`no newer commit waits: ${outcome.arm}`);
     let pressureEvidence: Record<string, unknown> = {};
     if (outcome.arm === "dirty" && outcome.behind && outcome.newSha) {
       const nowMs = daemonClock.now();
@@ -7628,6 +7644,9 @@ export async function runDaemon(
   let freshnessDecidedAtMs: number | undefined;
   // W1-T18536: the advance of the newest decision that deferred a due restart only because work is in flight.
   let restartOnceIdle: Extract<DaemonFreshness, { stale: true }> | undefined;
+  // W1-T18594: with no standby to hand over to, a due restart that waited too long keeps new reviews from starting.
+  const overdueRestart = overdueRestartHold({ nowMs: () => daemonClock.now(), reviews: inFlightReviewsNow, log,
+    standby: () => deps.handoff?.enabled() === true, heartbeats: async () => deps.readReviewHeartbeats?.() });
   let safeHandoverDrain: { newSha: string; atMs: number; deadline: DrainDeadline } | undefined;
   // W1-T12231: the last score's change weight and stale reading, used with the current stall share to predict release.
   let freshnessOutlook: { weight: number; staleSinceMs: number } | undefined;
@@ -7700,6 +7719,10 @@ export async function runDaemon(
     sweepLiveness.restartWaiting = action === "defer" && decision.pressure >= bounds.threshold.value &&
       lifetimeEvidence.lifetime_ms >= lifetimeEvidence.effective_min_lifetime_ms;
     restartOnceIdle = sweepLiveness.restartWaiting && coalesce(onceIdle).action === "restart" ? freshness : undefined;
+    if (restartOnceIdle) {
+      overdueRestart.due(freshness.newSha, lanes.length);
+      overdueRestartHolds.set(deps, overdueRestart.holds);
+    }
     if (action === "restart") {
       freshnessDecidedAtMs ??= nowMs;
       if (handover?.safe && handoverDrain) {
@@ -11398,7 +11421,7 @@ export async function runDaemon(
         lastIdleSignature = idleSignature;
         log("daemon.idle_reasons", { tick: ticks, ...idleReasons.snapshot() });
       }
-      logDispatchFrontier(tickEligible, [], idleReasons.all(), tickContext); // W1-T17269: an idle tick's empty pick is final
+      logDispatchFrontier(planForBatch, tickEligible, [], idleReasons.all(), tickContext); // W1-T17269: an idle tick's empty pick is final
 
       // Queue starvation. A queue that has run OUT of dispatchable work was indistinguishable in the ledger
       // from one quietly healthy between tasks: both emitted only an idle row. Starved means zero dispatchable
@@ -12654,7 +12677,7 @@ export async function runDaemon(
       try {
         const tickStarted = admitted.filter(t => !occupiedChildren.has(t));
         logDispatchPicks("tick", tickEligible, tickStarted, occupiedTasks, tickContext);
-        logDispatchFrontier(tickEligible, tickStarted, tickFiltered, tickContext);
+        logDispatchFrontier(planForBatch, tickEligible, tickStarted, tickFiltered, tickContext);
         if (dispatchSet.length > 1 && admitted.length > 0) {
           log("dispatch.concurrent_set", { tasks: admitted.map((t) => t.id), lane_count: laneCount });
         }
