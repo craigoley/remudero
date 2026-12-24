@@ -53,6 +53,7 @@ export function readSharedDaemonFootprint(
   try {
     text = readFile(sharedDaemonFootprintPath(dir, instance));
   } catch (error) {
+    // Not published yet, or unreadable: a third answer, never an empty series. The caller keeps the allowance and names it.
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     return { unread: code ?? String((error as Error)?.message ?? error).slice(0, 120) };
   }
