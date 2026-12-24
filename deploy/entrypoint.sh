@@ -609,7 +609,7 @@ supervise_fallback() {
     >> "$LEDGER_FILE" || log "  (the entrypoint.supervise_fallback row could not be written; this log line stands)"
 }
 
-# The loop calls this after each sync_tree for a freshness, blocked or environmental restart. A
+# The loop calls this after each sync_tree for a freshness, blocked, environmental or park-wake restart. A
 # changed checkout copy that may run replaces the running one; the counters go in the environment.
 supervise_follow_checkout() {
   local next refusal

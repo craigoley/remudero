@@ -309,7 +309,7 @@ test("full-history results tag legacy_horizon diffs", (t) => {
   legacy.set("W1-T2", { ...legacy.get("W1-T2")!, needsHuman: true });
   const diffs = classifyBoardShadowDiffs(board.projections(), legacy, board.rows(), horizon);
   assert.deepEqual(diffs, [
-    { taskId: "W1-T1", fields: ["independentFailureBlocked", "status"], classification: "legacy_horizon" },
+    { taskId: "W1-T1", fields: ["independentFailureBlocked", "independentFailureRetryAtMs", "status"], classification: "legacy_horizon" },
     { taskId: "W1-T2", fields: ["needsHuman"], classification: "bug" },
   ]);
 });

@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { clockFromMillisFn } from "#src/lib/clock.js";
 import { asyncProofSpawnerWith, recordProofCpuWait } from "#src/lib/review.js";
 import {
-  acquireProofCpuAdmission, PROOF_CPU_ADMISSION_WAIT_STEP, readHostPressure, readProofCpuAdmission,
+  acquireProofCpuAdmission, PROOF_CPU_ADMISSION_WAIT_STEP, PROOF_CPU_WAITING_STEP, readHostPressure, readProofCpuAdmission,
   type HostPressure, type ProofCpuAdmissionPorts,
 } from "#src/lib/test-slot.js";
 
@@ -93,8 +93,8 @@ test("W1-T15002 criterion 2: a CPU admission wait is ledgered with its reading",
   try {
     fixture.holdOther();
     (await acquireProofCpuAdmission({ ...fixture.value, pollMs: 1_500 })).release();
-    assert.deepEqual(fixture.rows, [{ step: PROOF_CPU_ADMISSION_WAIT_STEP, fields: {
-      cpu_stall_percent: 70, cores: 8, width: 2, in_flight: 1, wait_ms: 3_000 } }]);
+    assert.deepEqual(fixture.rows.map((row) => row.step), [PROOF_CPU_WAITING_STEP, PROOF_CPU_ADMISSION_WAIT_STEP]);
+    assert.deepEqual(fixture.rows[1]!.fields, { cpu_stall_percent: 70, cores: 8, width: 2, in_flight: 1, wait_ms: 3_000, place_free_ms: 0 });
 
     const prompt = ports([freed]);
     (await acquireProofCpuAdmission(prompt.value)).release();
@@ -109,7 +109,7 @@ test("W1-T15002 criterion 2: a CPU admission wait is ledgered with its reading",
       writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ root: join(home, "instance") }));
       mkdirSync(join(home, "instance", "state"), { recursive: true });
       process.env.HOME = home;
-      recordProofCpuWait(PROOF_CPU_ADMISSION_WAIT_STEP, fixture.rows[0]!.fields);
+      recordProofCpuWait(PROOF_CPU_ADMISSION_WAIT_STEP, fixture.rows[1]!.fields);
       const rows = readFileSync(join(home, "instance", "state", "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
       assert.deepEqual(rows.map((row) => [row.step, row.task_id, row.wait_ms, row.in_flight]),
         [[PROOF_CPU_ADMISSION_WAIT_STEP, "SWEEP", 3_000, 1]]);

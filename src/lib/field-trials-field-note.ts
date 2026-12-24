@@ -18,6 +18,7 @@
  */
 import { createHash, createHmac } from "node:crypto";
 import { fixedClock } from "./clock.js";
+import { namesWithheldModel } from "./withheld-models.js";
 
 /** Counts per selected model; outcome availability is independent of failure attribution. */
 export interface AdoptionSelectedCell { assigned: number; servedKnown: number; callOutcomeKnown: number;
@@ -126,6 +127,8 @@ export interface ModelFieldNoteInput {
   windows: FieldNoteWindows;
   salt: string;
   nowIso: string;
+  /** A model whose vendor has not released its results never becomes a row (lib/withheld-models.ts). */
+  withheldModel?: (model: string) => boolean;
 }
 
 const DAY_MS = 86_400_000;
@@ -248,6 +251,7 @@ export function buildModelFieldNoteCandidate(input: ModelFieldNoteInput): ModelF
   const withhold = (reason: string) => { reasons[reason] = (reasons[reason] ?? 0) + 1; };
   for (const { taskClass, partition } of inWindow) {
     for (const [modelId, cell] of Object.entries(partition.cells.bySelected)) {
+      if ((input.withheldModel ?? namesWithheldModel)(modelId)) continue;
       const id = JSON.stringify([modelId, taskClass]);
       const total = totals.get(id) ?? { modelId, taskClass, assigned: 0, servedKnown: 0, callOutcomeKnown: 0,
         verifiedOutcomes: 0, verifiedSuccesses: 0 };

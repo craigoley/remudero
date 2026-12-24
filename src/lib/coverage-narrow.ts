@@ -34,6 +34,9 @@ export interface NarrowGroups {
   readers?: ReadonlyMap<string, readonly string[]>;
 }
 
+/** PRIMARY CONTROL (W1-T4108): the suites one scoped local run may hold; a wider listing is cut or not run. */
+export const SCOPED_COVERAGE_SUITE_CEILING = 40;
+
 const NARROW_GROUPS = new WeakMap<readonly string[], NarrowGroups>();
 
 /** The narrow listing {@link coverageNarrowSuites} returns: the union of `groups`, sorted, carrying its groups. */

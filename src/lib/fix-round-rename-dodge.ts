@@ -2,7 +2,7 @@ import { readFile as readTextFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { join, matchesGlob } from "node:path";
 import { parse, tokenizer, tokTypes, type AnyNode, type Pattern, type Program } from "acorn";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import { CST, Parser } from "yaml";
 import { declaredRemedySwap } from "./census-remedy-swaps.js";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";

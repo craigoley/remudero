@@ -23,7 +23,7 @@
  * it no handoff row and the next tick replaced serve; it now reads the live file and the newest rotations.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { fixedClock } from "./clock.js";
 import {
@@ -48,7 +48,7 @@ import {
 } from "./deployer.js";
 import { InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile, runtimeInstanceRegistryText,
   runtimeInstanceRegistryInstanceName, trustedInstanceRegistryLaunchPacket } from "./instance-registry-selection.js";
-import { ghIssueGateway, tryEscalate, type Escalation, type IssueGateway } from "./escalate.js";
+import { escalationTaskId, ghIssueGateway, issueGatewayUnfiled, NEEDS_HUMAN_LABEL, tryEscalate, type Escalation, type IssueGateway } from "./escalate.js";
 import { isPaused } from "./fleet-control.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { loadHostMemoryBudgetPolicy, type HostMemoryBudgetPolicy } from "./host-memory-shadow.js";
@@ -61,6 +61,13 @@ export const SERVE_POLICY_FAILED_FILE = "SERVE_POLICY_FAILED";
 export const SERVE_INSTANCE_MOUNT_SETTLE_MS = 5 * 60_000;
 /** W1-T14591: state/<this>.json holds { name: firstSeenAtMs } for each planned instance serve does not mount. */
 export const SERVE_UNMOUNTED_INSTANCES_FILE = "SERVE_UNMOUNTED_INSTANCES";
+/** W1-T17725: state/<this>.json holds { at }, the last time a serve that matches its policy left no page open. */
+export const SERVE_POLICY_PAGES_CHECKED_FILE = "SERVE_POLICY_PAGES_CHECKED";
+/** How long that check stands while no failure is on record. A page can outlive its record: the alert can be posted after the
+ *  repair, and before W1-T17725 a successful replace dropped the record and left the page open. */
+export const SERVE_POLICY_PAGES_RECHECK_MS = 24 * 60 * 60_000;
+/** The task id of the page a failed serve replace opens; the page is found again by it. */
+const SERVE_POLICY_TASK_ID = "SERVE-POLICY";
 /** W1-T14591: instances-view.ts's SERVE_MOUNT_ACTION, pinned equal by test; importing it would grow the largest module cycle. */
 const SERVE_MOUNT_ACTION = "deploy/serve-container.sh --replace";
 
@@ -152,6 +159,37 @@ export function serveLastRestartMsFromLedger(stateDir: string, fsDeps: LedgerGre
   }
 }
 
+/** W1-T18462: the rows each deploy tick writes while serve's image drifts: a hold, or a replace it asked for. */
+const SERVE_IMAGE_SWAP_STEPS = ["deploy.serve_policy_held", "deploy.serve_policy_replace"];
+
+/**
+ * W1-T18462: when the image swap away from `actual` (the build serve runs now) was first seen: the oldest row naming that
+ * build as its `imageDrift.actual`. A code handoff counts as a restart and is spaced by the same 2 h, so each one started
+ * the swap's wait again; this time bounds the wait. The rotations read reach back the spacing plus one rotation's span.
+ * Null is a complete read with no such row; undefined is an unread ledger, which leaves the restart spacing deciding.
+ */
+export function serveImageSwapFirstSeenMsFromLedger(stateDir: string, actual: string, fsDeps: LedgerGrepFsDeps = realLedgerFs): number | null | undefined {
+  try {
+    const union = readLedgerUnionRawLinesSync(stateDir, {
+      step: SERVE_IMAGE_SWAP_STEPS,
+      rotationWindowMs: SERVE_IMAGE_REPLACE_SPACING_MS + SERVE_HANDOFF_ROTATION_WINDOW_MS,
+      minRotations: 1,
+      refuseIncomplete: true,
+    }, fsDeps);
+    if (!union.ok) return undefined;
+    let oldest: number | null = null;
+    for (const line of union.rawLines) {
+      const row = JSON.parse(line) as { ts?: unknown; imageDrift?: { actual?: unknown } };
+      if (row.imageDrift?.actual !== actual) continue;
+      const at = Date.parse(String(row.ts));
+      if (!Number.isNaN(at) && (oldest === null || at < oldest)) oldest = at;
+    }
+    return oldest;
+  } catch {
+    return undefined; // an unreadable ledger gives no due time, so the swap waits out the restart spacing
+  }
+}
+
 /** deploy/serve-container.sh's exit when fresh host pressure refuses the replace; nothing was changed. */
 export const SERVE_REPLACE_HELD_EXIT = 75;
 
@@ -190,6 +228,8 @@ export interface ServePolicyInputs {
   lastFailedAtMs: number | undefined;
   /** W1-T13623: when serve last restarted; null when the ledger holds none, undefined when unknown. Absent, never read. */
   lastRestartAtMs?: number | null | undefined;
+  /** W1-T18462: when this image swap was first seen; null when no row names it, undefined when unknown. Absent, never read. */
+  imageSwapFirstSeenAtMs?: number | null | undefined;
   nowMs: number;
   dryRun?: boolean;
 }
@@ -286,17 +326,24 @@ export function decideServePolicyConvergence(i: ServePolicyInputs): { replace: b
   if (known.length === 0 && i.imageDrift && "kind" in i.imageDrift) return { replace: false, reason: `serve image unreadable — unknown is never drift (${i.imageDrift.reason})` };
   if (known.length === 0 && i.drift === undefined) return { replace: false, reason: "serve resource policy unreadable — unknown is never drift" };
   if (known.length === 0) return { replace: false, reason: "serve is on its resource policy and mount plan, or the plan is unknown" };
-  const details = known.join("; ");
+  const imageOnly = known.length === 1 && i.imageDrift !== undefined && "expected" in i.imageDrift;
+  // W1-T18462: a swap no row names yet is first seen now; an unread ledger gives no due time.
+  const swapSeenMs = imageOnly && "imageSwapFirstSeenAtMs" in i
+    ? i.imageSwapFirstSeenAtMs === null ? i.nowMs : i.imageSwapFirstSeenAtMs : undefined;
+  const swapDueMs = swapSeenMs === undefined ? undefined : swapSeenMs + SERVE_IMAGE_REPLACE_SPACING_MS;
+  const details = swapDueMs === undefined ? known.join("; ")
+    : `${known[0]}; this image swap has waited ${Math.round((i.nowMs - swapSeenMs!) / 60_000)} min and is due at ${fixedClock(swapDueMs).iso()} at the latest`;
   if (i.stopPresent !== false) return { replace: false, reason: `${details}, but STOP is set or unknown — no automatic replace` };
   if (i.pausePresent !== false) return { replace: false, reason: `${details}, but PAUSE is set or unknown — no automatic replace` };
   if (i.lastFailedAtMs !== undefined && i.nowMs - i.lastFailedAtMs < IMAGE_RECYCLE_FAILURE_BACKOFF_MS) {
     return { replace: false, reason: `${details}; a serve replace failed under an hour ago — backing off` };
   }
   // W1-T13623: an image is the one drift a later image also fixes, so image drift ALONE waits out the restart spacing.
-  if ("lastRestartAtMs" in i && known.length === 1 && i.imageDrift && "expected" in i.imageDrift) {
+  // W1-T18462: once the swap itself is that old it is due, whatever restarted since; every other hold still applies.
+  if ("lastRestartAtMs" in i && imageOnly) {
     if (i.lastRestartAtMs === undefined) return { replace: false, reason: `${details}, but serve's last restart is unreadable — an image-only replace waits for it` };
     const waitMs = i.lastRestartAtMs === null ? 0 : i.lastRestartAtMs + SERVE_IMAGE_REPLACE_SPACING_MS - i.nowMs;
-    if (waitMs > 0) {
+    if (waitMs > 0 && !(swapDueMs !== undefined && i.nowMs >= swapDueMs)) {
       return { replace: false, reason: `${details}, but serve restarted ${Math.round((i.nowMs - i.lastRestartAtMs!) / 60_000)} min ago — an image-only replace waits out the ${SERVE_IMAGE_REPLACE_SPACING_MS / 60_000} min restart spacing (${Math.ceil(waitMs / 60_000)} min left) and then takes the newest image` };
     }
   }
@@ -312,7 +359,7 @@ export function servePolicyEscalation(drift: ResourcePolicyDrift[], error: strin
   unmountedInstances: string[] = []): Escalation {
   return {
     class: "BLOCKED",
-    taskId: "SERVE-POLICY",
+    taskId: SERVE_POLICY_TASK_ID,
     summary: "remudero-serve could not be replaced onto its resource policy, mounts or daemon image",
     detail: [
       `The watchdog tick found remudero-serve drift and its automatic`,
@@ -358,6 +405,12 @@ function readServeImage(deps: Parameters<typeof runServePolicyCycle>[0]): ServeI
 export function runServePolicyCycle(
   deps: DeployDeps & {
     escalate?: (e: Escalation) => void;
+    /** W1-T17725: close every open SERVE-POLICY page, naming each one as it closes. Throws when they cannot be read or closed. */
+    closeServePolicyPages?: (comment: string, onClosed: (url: string) => void) => void;
+    servePolicyPagesCheckedAtMs?: () => number | undefined;
+    recordServePolicyPagesChecked?: (atMs: number) => void;
+    /** Drop that record, so the next pass that can read everything looks for an open page. */
+    forgetServePolicyPagesChecked?: () => void;
     serveMountPlanDrift?: () => MountPlanDrift[] | undefined;
     /** W1-T14591: the planned instances serve does not mount, settled unless `raw`; undefined is unknown. */
     serveUnmountedInstances?: (nowMs: number, raw?: boolean) => string[] | undefined;
@@ -365,6 +418,8 @@ export function runServePolicyCycle(
     serveImageInputs?: () => ServeImageInputs | undefined;
     /** W1-T13623: when serve last restarted ({@link serveLastRestartMsFromLedger}); absent, image drift is never spaced. */
     serveLastRestartAtMs?: () => number | null | undefined;
+    /** W1-T18462: when the swap away from this build was first seen ({@link serveImageSwapFirstSeenMsFromLedger}). */
+    serveImageSwapFirstSeenAtMs?: (actual: string) => number | null | undefined;
   },
   opts: { dryRun?: boolean; imageDriftOnly?: boolean } = {}): ServePolicyOutcome {
   if (opts.imageDriftOnly !== true || !deps.servePolicyDrift || !deps.replaceServe) {
@@ -386,6 +441,8 @@ export function runServePolicyCycle(
     healthy: deps.serveHealthy?.(),
     lastFailedAtMs: deps.servePolicyLastFailedAtMs?.(),
     ...(deps.serveLastRestartAtMs ? { lastRestartAtMs: deps.serveLastRestartAtMs() } : {}),
+    ...(deps.serveImageSwapFirstSeenAtMs && imageDrift && "expected" in imageDrift
+      ? { imageSwapFirstSeenAtMs: deps.serveImageSwapFirstSeenAtMs(imageDrift.actual) } : {}),
     nowMs,
     dryRun: opts.dryRun,
   });
@@ -394,7 +451,41 @@ export function runServePolicyCycle(
     ...(counted ? { unmountedInstances: counted, action: SERVE_MOUNT_ACTION } : {}) };
   const outcome = (replaced: boolean, reason: string): ServePolicyOutcome =>
     ({ replaced, reason, drift, mountDrift, imageDrift, ...(counted ? { unmountedInstances: counted } : {}) });
-  if (driftDetails(drift, mountDrift, imageDrift, counted).length === 0) return outcome(false, decision.reason);
+  /** W1-T17725: close the pages, then drop the recorded failure. The record is kept until the pages are closed: a failed
+   *  close is tried again on the next pass. */
+  const settleFailure = (evidence: string): void => {
+    if (deps.closeServePolicyPages) {
+      try {
+        deps.closeServePolicyPages(`${evidence}. Closing automatically; a new failure opens its own page.`, (url) =>
+          deps.log("escalation.auto_resolved", { task_id: SERVE_POLICY_TASK_ID, issue_url: url, evidence }));
+        deps.recordServePolicyPagesChecked?.(nowMs);
+      } catch (err) {
+        deps.log("escalation.auto_resolve_observation_failed", { task_id: SERVE_POLICY_TASK_ID, issue_url: null,
+          reason: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+    }
+    deps.clearServePolicyFailure?.();
+  };
+  /** A failure on record means that a page may be open. Without one, GitHub is asked once a day. */
+  const pagesDue = (): boolean => {
+    if (deps.servePolicyLastFailedAtMs?.() !== undefined) return true;
+    const checkedAtMs = deps.servePolicyPagesCheckedAtMs?.();
+    return checkedAtMs === undefined || nowMs - checkedAtMs >= SERVE_POLICY_PAGES_RECHECK_MS;
+  };
+  // Every reading this host takes must be known before a page closes, since an unreadable one also shows no drift.
+  const allRead = drift !== undefined && !(imageDrift && "kind" in imageDrift)
+    && (deps.serveMountPlanDrift === undefined || mountDrift !== undefined)
+    && (deps.serveUnmountedInstances === undefined || unmountedInstances !== undefined);
+  const matches = "matches its resource policy, mount plan and image";
+  if (driftDetails(drift, mountDrift, imageDrift, counted).length === 0) {
+    // A stopped or paused instance is left as it is, and a serve that isn't running can match its policy and still be at fault.
+    const settled = allRead && deps.serveHealthy?.() === true && deps.stopPresent?.() === false && deps.pausePresent?.() === false;
+    if (settled && opts.dryRun !== true && pagesDue()) {
+      settleFailure(`${SERVE_POLICY_CONTAINER} is healthy and ${matches}`);
+    }
+    return outcome(false, decision.reason);
+  }
   if (!decision.replace) {
     deps.log("deploy.serve_policy_held", { reason: decision.reason, ...rows });
     return outcome(false, decision.reason);
@@ -431,14 +522,27 @@ export function runServePolicyCycle(
     error = err instanceof Error ? err.message : String(err);
   }
   if (error === undefined) {
-    deps.clearServePolicyFailure?.();
     deps.log("deploy.serve_policy_replaced", rows);
+    // A replace means that a page may be open, also with no failure on record. Until the pages are closed, no earlier check
+    // stands: a failed close, or a reading missing now, is made good by the first pass that can read everything.
+    deps.forgetServePolicyPagesChecked?.();
+    if (allRead) settleFailure(`${SERVE_POLICY_CONTAINER} was replaced, is healthy and now ${matches}`);
     return outcome(true, decision.reason);
   }
   deps.recordServePolicyFailure?.(error, nowMs);
   deps.log("deploy.serve_policy_failed", { ...rows, error });
   deps.escalate?.(servePolicyEscalation(drift ?? [], error, mountDrift, imageDrift, counted));
   return outcome(false, `serve replace failed: ${error}`);
+}
+
+/** The `at` of a small state record, or undefined when there is none or it can't be read. */
+function recordedAtMs(path: string): number | undefined {
+  try {
+    const at = Date.parse((JSON.parse(readFileSync(path, "utf8")) as { at?: string }).at ?? "");
+    return Number.isFinite(at) ? at : undefined;
+  } catch {
+    return undefined; // no such record, or an unreadable one: each caller says what that means for it
+  }
 }
 
 /** The real serve seams, or none when this state root is not the registry's primary instance. */
@@ -475,6 +579,7 @@ export function realServePolicyDeps(
   const selectedPacket = selectedFile === undefined ? undefined : trustedInstanceRegistryLaunchPacket(selectedInstance);
   const ledgerPath = deployLedgerPath(o.stateRoot);
   const failedPath = join(o.stateRoot, "state", SERVE_POLICY_FAILED_FILE);
+  const pagesCheckedPath = join(o.stateRoot, "state", `${SERVE_POLICY_PAGES_CHECKED_FILE}.json`);
   const unmountedPath = join(o.stateRoot, "state", `${SERVE_UNMOUNTED_INSTANCES_FILE}.json`);
   const launcher = join(o.installPath, "deploy", "serve-container.sh");
   const git = (args: readonly string[]): string => exec("git", ["-C", o.installPath, ...args]);
@@ -541,6 +646,7 @@ export function realServePolicyDeps(
     pausePresent: () => isPaused(o.stateRoot),
     serveHandoffInProgress: () => serveHandoffInProgressFromLedger(dirname(ledgerPath)),
     serveLastRestartAtMs: () => serveLastRestartMsFromLedger(dirname(ledgerPath)),
+    serveImageSwapFirstSeenAtMs: (actual) => serveImageSwapFirstSeenMsFromLedger(dirname(ledgerPath), actual),
     serveHealthy: () => {
       try {
         return exec("docker", ["inspect", SERVE_POLICY_CONTAINER, "--format", "{{.State.Running}} {{.State.Restarting}}"]).trim() === "true false";
@@ -595,14 +701,7 @@ export function realServePolicyDeps(
       }
       return undefined;
     }),
-    servePolicyLastFailedAtMs: () => {
-      try {
-        const at = Date.parse((JSON.parse(readFileSync(failedPath, "utf8")) as { at?: string }).at ?? "");
-        return Number.isFinite(at) ? at : undefined;
-      } catch {
-        return undefined; // no failure recorded (or unreadable) — no back-off applies
-      }
-    },
+    servePolicyLastFailedAtMs: () => recordedAtMs(failedPath), // unreadable reads as none: no back-off applies
     recordServePolicyFailure: (message, atMs) => {
       writeAtomic(failedPath, JSON.stringify({ message, at: fixedClock(atMs).iso() }, null, 2));
     },
@@ -611,6 +710,23 @@ export function realServePolicyDeps(
         unlinkSync(failedPath);
       } catch {
         /* already gone — nothing recorded to retract */
+      }
+    },
+    servePolicyPagesCheckedAtMs: () => recordedAtMs(pagesCheckedPath), // unreadable reads as never: the pages are read again
+    recordServePolicyPagesChecked: (atMs) => writeAtomic(pagesCheckedPath, JSON.stringify({ at: fixedClock(atMs).iso() })),
+    forgetServePolicyPagesChecked: () => rmSync(pagesCheckedPath, { force: true }),
+    closeServePolicyPages: (comment, onClosed) => {
+      const slug = githubSlugOf(git(["remote", "get-url", "origin"]).trim());
+      if (!slug) return; // `escalate` below opens no page without a GitHub origin
+      const [owner, repo] = slug.split("/");
+      const issues = issuesFor(owner!, repo!);
+      const unfiled = issueGatewayUnfiled(issues); // such a gateway lists nothing, which says nothing about an open page
+      if (unfiled !== undefined) throw new Error(unfiled);
+      if (!issues.listOpen || !issues.closeWithComment) throw new Error("issue gateway cannot list or close issues");
+      const pages = issues.listOpen(NEEDS_HUMAN_LABEL).filter((issue) => escalationTaskId(issue.body) === SERVE_POLICY_TASK_ID);
+      for (const page of pages) {
+        issues.closeWithComment(page.url, comment);
+        onClosed(page.url);
       }
     },
     escalate: (e) => {

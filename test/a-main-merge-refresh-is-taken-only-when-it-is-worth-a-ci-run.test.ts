@@ -502,26 +502,38 @@ test("a green summary does not erase active CI when a refresh settles", async ()
     else await runSweep([ready], h.deps, POLICY);
     assert.deepEqual(h.updated, [], "an independent run in flight must not be cancelled by a refresh");
     assert.deepEqual(reads, [ready.headSha], "read current-head CI exactly at settlement");
-    assert.equal(asked.length, 1);
-    assert.equal(asked[0]!.ciInFlight, true);
+    assert.equal(asked.length, 0, "a passed head waits for its own run, so no judge is asked");
     assert.equal(decided(h.rows)[0]!.ci_in_flight, true);
     assert.equal(decided(h.rows)[0]!.decision, "skip");
   }
 });
 
-test("the active-CI refresh guard preserves terminal-CI and judge-overlap decisions", async () => {
-  for (const active of [false, true]) {
-    const ready = pr(7334);
-    const asked: RefreshJudgeQuestion[] = [];
-    const h = harness({ behindMainByPr: one(7334, 2), baseChangedFilesByPr: one(7334, base(["src/mine.ts"])),
-      readBranchProtectionStrict: () => false, refreshCiRunForHead: () => active,
-      refreshJudge: async question => { asked.push(question); return "overlap"; } });
-    assert.equal(await runLightPassReadyRefresh([ready], h.deps, POLICY), 7334);
-    assert.deepEqual(h.updated.map(x => x.prNumber), [7334]);
-    assert.equal(asked.length, active ? 1 : 0);
-    assert.equal(decided(h.rows)[0]!.ci_in_flight, active);
-    assert.equal(decided(h.rows)[0]!.decision, "refresh");
+test("a passed head is refreshed for an overlap only once its own checks have ended, whatever a judge ruled", async () => {
+  for (const light of [false, true]) {
+    for (const active of [false, true]) {
+      const ready = pr(7334);
+      const asked: RefreshJudgeQuestion[] = [];
+      // A ruling already spent on this head must not order the refresh either (#23709, #23711).
+      const ruled = { step: REFRESH_DECIDED_STEP, pr_number: 7334, head_sha: ready.headSha, judge: "overlap", decision: "skip" };
+      const h = harness({ behindMainByPr: one(7334, 2), baseChangedFilesByPr: one(7334, base(["src/mine.ts"])),
+        readBranchProtectionStrict: () => false, refreshCiRunForHead: () => active,
+        refreshJudge: async question => { asked.push(question); return "overlap"; } }, active ? [ruled] : []);
+      if (light) await runLightPassReadyRefresh([ready], h.deps, POLICY);
+      else await runSweep([ready], h.deps, POLICY);
+      assert.deepEqual(h.updated.map(x => x.prNumber), active ? [] : [7334]);
+      assert.equal(asked.length, 0);
+      const row = decided(h.rows).at(-1)!;
+      assert.equal(row.ci_in_flight, active);
+      assert.equal(row.decision, active ? "skip" : "refresh");
+      if (active) assert.match(String(row.reason), /CI in flight on a passed head/);
+    }
   }
+  // The open list still says pending: the slot's pending-head path asks and refreshes nothing.
+  const h = harness({ behindMainByPr: one(7334, 12), baseChangedFilesByPr: one(7334, base(["src/mine.ts"])),
+    readBranchProtectionStrict: () => false, refreshJudge: async () => "overlap" });
+  await runSweep([pr(7334, { checksState: "pending" })], h.deps, POLICY);
+  assert.deepEqual(h.updated, []);
+  assert.equal(decided(h.rows).at(-1)?.decision, "skip");
 });
 
 

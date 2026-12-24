@@ -7,6 +7,7 @@ import { judgeSelfServeRound, WRITE_ONLY_LEDGER_BASELINE } from "#src/lib/baseli
 import type { Config } from "#src/lib/config.js";
 import type { Mount } from "#src/lib/mounts.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
+import { fixRoundTally } from "#src/lib/sweep.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { anchoredFixOutcome } from "#src/lib/fix-outcome.js";
 import { harnessCommitForShellLessWorker, runFixRung } from "#test/helpers/run-task-test.js";
@@ -32,6 +33,8 @@ async function round(t: TestContext, options: {
   outsideFile?: boolean;
   /** W1-T17632: run as this filed task (its run- branch) instead of the run-unfiled PR-14449. */
   filed?: string;
+  /** Ledger rows an earlier round of the task left. */
+  earlier?: Record<string, unknown>[];
 } = {}) {
   const fixture = gitRepo({ kind: "w1-t14449" });
   t.after(() => fixture.cleanup());
@@ -63,7 +66,7 @@ async function round(t: TestContext, options: {
     options.scopeHold ?? { step: "fix.scope_amendment", task_id: "PR-14449", pr_number: 14449, outcome: "unfiled-escalated",
       paths: options.grant, issue_url: "https://github.com/acme/repo/issues/1", head_sha: prHead },
     { step: "panel.question_answered", task_id: "PR-14449", answer: "revise-pr", origin: `issue#${grantIssue}:operator`, bare_option: true },
-  ] : [];
+  ] : [...(options.earlier ?? [])];
   const verdict = (success = false): ReviewVerdict & { headSha: string; reviewerOutcome: string } => ({
     state: success ? "success" : "failure", headSha: prHead, reviewerOutcome: success ? "success" : "failure",
     testTheater: false, summary: "repair required", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
@@ -522,4 +525,43 @@ test("W1-T17632 criterion 2: the remaining gate refusals still fire", async t =>
     assert.deepEqual(run.pushes, []);
     assert.equal(run.result.reason, "gate-loosening");
   });
+});
+
+test("W1-T18600 criterion 1: a refused gate edit is logged on its own round and the head the round began at", async t => {
+  const run = await round(t, { file: "src/lib/review.ts", before: "export const a = 1;\n", after: "export const a = 2;\n", filed: "W1-T18600" });
+  assert.equal(run.result.reason, "gate-loosening");
+  assert.deepEqual(run.pushes, []);
+  const dispatch = run.rows.find(row => row.step === "fix.dispatch")!;
+  const refused = run.rows.filter(row => row.step === "fix.commit_refused");
+  assert.equal(refused.length, 1);
+  assert.equal(typeof dispatch.round_id, "string");
+  assert.equal(refused[0]!.round_id, dispatch.round_id);
+  assert.equal(refused[0]!.head_sha, dispatch.head_sha);
+  assert.equal(refused[0]!.candidate_head_sha, run.head);
+  assert.notEqual(run.head, dispatch.head_sha);
+  const done = run.rows.filter(row => row.step === "fix.done");
+  assert.deepEqual(done.map(row => [row.round_id, row.head_sha, row.subtype]), [[dispatch.round_id, dispatch.head_sha, "commit_refused"]]);
+
+  // The sweep's own count of the round: a refusal that spends no strike, and the second equal one stops the PR's rounds.
+  const task_id = "W1-T18600";
+  const first: Record<string, unknown>[] = run.rows.map(row => ({ ...row, task_id }));
+  const second = first.map(row => ({ ...row, ...(row.round_id === undefined ? {} : { round_id: `${row.round_id}:again` }) }));
+  const once = fixRoundTally(first, task_id, String(dispatch.head_sha), "keyword_only");
+  assert.deepEqual([once.strikes, once.refusals.map(entry => entry.reason), once.repeatedRefusal], [0, ["gate-loosening"], undefined]);
+  assert.equal(fixRoundTally([...first, ...second], task_id, String(dispatch.head_sha), "keyword_only").repeatedRefusal, "gate-loosening");
+});
+
+test("W1-T18600 criterion 3: the round after a refused gate edit is told which file it may not edit", async t => {
+  const edit = { file: "src/lib/review.ts", before: "export const a = 1;\n", after: "export const a = 2;\n", filed: "W1-T18600" };
+  const first = await round(t, edit);
+  const next = await round(t, { ...edit, earlier: first.rows.map(row => ({ ...row, task_id: "W1-T18600" })) });
+  assert.match(next.prompt, /LAST ROUND'S CHANGE WAS REFUSED — gate-loosening: .*src\/lib\/review\.ts/);
+  assert.doesNotMatch(next.prompt, /Keep this strike's change inside/);
+});
+
+test("W1-T18600 criterion 4: invariant:the-gate-stays — a filed task's edit of the review file is still refused before push", async t => {
+  const run = await round(t, { file: "src/lib/review.ts", before: "export const a = 1;\n", after: "export const a = 2;\n", filed: "W1-T18600" });
+  assert.deepEqual(run.pushes, []);
+  assert.equal(run.result.outcome, "stood_down");
+  assert.match(run.result.standDownReason!, /operator's yes naming the exact path.*src\/lib\/review\.ts/);
 });

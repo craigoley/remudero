@@ -4,6 +4,8 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R123: calibration reads 11 merged over 23 implement runs; closure reads 29 src merges; SHIPPED union reads 29;
 # implement verdict rows price $89.11 over 48 rows against $43.211 over 23.
+# R131: closure prints docs at 1.25 (20 merges of 16 attempts), a rate above one; the type table reads 40 runs /
+# $21.481 and the class table 38 / $21.236 over the same 13 merges, so R130's first reconciled pair did not hold.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open

@@ -556,7 +556,8 @@ Archived from `src/lib/drain.ts` lines 865-873 at the merge base.
 `src/lib/drain.ts` defines `MACHINE_SHARE_STEP` as `dispatch.machine_share`.
 When a machine-share promotion changes the candidate order, `applyMachineShare`
 invokes `onMoved` with the promoted task and move details, triggering emission
-of the ledger step through that callback.
+of the ledger step through that callback. W1-T13992: the promoted task is the first in dispatch
+order that no running task blocks, and the row names each blocked machine task and its holders.
 
 In `src/lib/daemon.ts`, the `machineShareFor` closure wires `onMoved` for both
 the dispatch tick and lane refill. The callback suppresses consecutive duplicates

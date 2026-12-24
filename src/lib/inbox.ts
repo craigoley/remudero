@@ -35,6 +35,7 @@ import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { buildPlanPrBody, buildPlanPrCommitMessage, CHANGED_FILES_HEADING, filingAcceptanceCriteria, type PlanPrBodyOpts } from "./plan-pr-emitter.js";
 import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
+import { GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { placeTest } from "./test-placement.js";
 import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
 import { readInstanceRegistryText } from "./instance-mode.js";
@@ -54,8 +55,6 @@ import { DEFAULT_DEPENDS_ON_SHORTLIST_K, dependsOnShortlistWithDependencies, pat
 /**
  * Ratification core (MASTER-PLAN P25(i), W1-T110; docs/forensics/inbox.md): only READY surfaces
  * [research: hitl-approval-fatigue-2026]. runDraftRung uses an LLM; classifyProposal is pure.
- * READY needs merged deps, grep-true main anchors, lint-clean fragments and no open conflicts;
- * unfired triggers take precedence as DEFERRED_WITH_TRIGGER (P19/WS-2).
  */
 
 // ── Evidence anchors + triggers (proposal-level facts, supplied by the registry) ──────────
@@ -217,7 +216,6 @@ export interface StageBundleProposalsResult {
 /**
  * W1-T2702(ii): bundle import stages via updateProposalRegistry, NEVER writes policy files.
  * bundlePolicyProposalId deduplicates row hashes into alreadyStaged; changed rows need fresh ratification.
- * Prior proposals remain for explicit reframe/conflict reconciliation, never silent retirement.
  */
 export function stageBundleProposals(
   registryPath: string,
@@ -312,9 +310,6 @@ function deriveLegacyReferent(proposalId: string): string | undefined {
 /**
  * W1-T3385: read task referents from `proof-debt:<taskId>[:<criterionIndex>]`, `verify-human:<taskId>`,
  * `verify-human-automate:<taskId>` and `machine-judge:<taskId>` only; never guess from run/symbol/hash ids.
- * Unlike board referents, merged tasks previously left their proposals READY indefinitely.
- * Measured 2026-09-11: 36 of 207 ready proposals requested proof repairs on merged tasks,
- * each requiring manual clearance despite the producer already excluding merged work.
  */
 export function deriveTaskReferent(proposalId: string): string | undefined {
   const match = /^(?:verify-human|verify-human-automate|machine-judge):([A-Za-z0-9][A-Za-z0-9-]*)$|^proof-debt:([A-Za-z0-9][A-Za-z0-9-]*?)(?::\d+)?$/.exec(proposalId);
@@ -325,8 +320,6 @@ export function deriveTaskReferent(proposalId: string): string | undefined {
  * W1-T3511: derive only the strict `proof-debt:<task>:<n>` → `proof-debt:<task>` successor.
  * W1-T3385b consolidated new mints but left predecessors open: measured 2026-09-13, two days later,
  * 22 per-criterion proposals remained against one per-task successor; the inbox grew 139 → 143.
- * Mint filtering alone cannot shrink that backlog. W1-T3385c skill-draft run-set/procedure hashes
- * have no derivable relationship, so those predecessors still require separate disposition.
  */
 export function supersedingProposalId(proposalId: string): string | undefined {
   return /^(proof-debt:[A-Za-z0-9][A-Za-z0-9-]*):\d+$/.exec(proposalId)?.[1];
@@ -547,7 +540,6 @@ function codeqlSnapshotAlerts(summary: unknown): string[] | undefined {
  * Every draft_input_key that has a lint-clean inbox.drafted row, per proposal. Design item 2 (invariant
  * one-clean-draft-per-input): each clean input stays retired, so a proposal that returns to an input it already had
  * (a retired proposal recreated under its stable id at the same anchors and reframe count) is not drafted again.
- * Row order and `ts` do not decide which keys count, so a clock rollback cannot bring an input back.
  */
 export function cleanDraftInputKeys(rows: readonly Record<string, unknown>[]): Map<string, Set<string>> {
   const clean = new Map<string, Set<string>>();
@@ -721,12 +713,6 @@ export function draftsDueOnDaemon(
  * W1-T2564 MIGRATION: re-open every attempt key that never produced a draft. Not writing a key for a refusal fixes
  * the write path forward and repairs nothing on disk, because `draftsDueOnDaemon` compares against a routed
  * follow-up's key of literal `::0` and that is false forever.
- *
- * ⚠ THE PREDICATE IS "keyed, live, no cached draft" — not refusal-specific, because a refusal leaves its evidence in
- * the ledger, not in either cache, so genuine failures W1-T192 throttled get one more attempt each. ⚠ CALLED PER POLL
- * IT IS AN UNBOUNDED RETRY LOOP that evicts the key W1-T192 just wrote; once per daemon start it is one extra attempt
- * per boot. Falsifier: the per-poll form reddened test/run-task.test.ts's "an ORDINARY failure still writes its
- * attempt key". Why: the 353/267 measurement — docs/forensics/inbox.md.
  */
 export function evictRefusalPoisonedKeys(
   attempts: DraftAttemptCache,
@@ -769,11 +755,6 @@ export function mergeDraftCaches(
  * W1-T2590: `state/inbox-draft-deferred-until.json` — the instant the account itself said its window reopens, after a
  * draft was refused for a usage or session limit. A refusal now writes no attempt key and retries next poll
  * (W1-T2564), which made {@link DAEMON_DRAFT_BATCH_CAP} the only limit on a retry storm during an outage.
- *
- * ⚠ AN ABSENT RESET IS NOT A LICENCE TO DEFER FOREVER, and it is common enough: `resetsAtMs` is present only when the
- * refusal stated a time with an explicit UTC marker, because guessing the operator's zone gives a confident wrong
- * resume time, so {@link decideDraftDeferral} must then decline to defer. Why: the 494 refusals in seven hours —
- * docs/forensics/inbox.md.
  */
 export interface DraftDeferralCache {
   /** Epoch ms the provider said its window reopens. */
@@ -960,7 +941,6 @@ interface FragmentVerdict {
 /**
  * W1-T4261: cache parse/lint by fragment, proposal id (used in errors) and plan object identity.
  * Measured on 700 proposals: ~500 ms of ~750 ms recompute, repeated on ledger/registry changes.
- * A new plan clears the memo; {@link beginFragmentPass} retains at most two passes' drafts.
  */
 export interface FragmentMemo {
   plan?: Plan;
@@ -1025,8 +1005,6 @@ export function isRatifiedInLedger(ledgerLines: { step?: unknown; task_id?: unkn
  * W1-T2604/W1-T3407: latest decline/restore wins; decline reasons remain verbatim.
  * Measured 2026-09-11: 16 proposals declined on a source-refuted `proofQueueAudit` claim could
  * only receive another decline explaining the mistake, leaving them declined. Restore makes it reversible.
- * Like review.ts's `automergeHoldFromLedger`, engage sets and release clears state in one pass.
- * Both steps must stay in `DECISION_RELEVANT_LEDGER_STEPS`: rotating either away inverts the answer.
  */
 export function declinedReasonInLedger(
   ledgerLines: { step?: unknown; task_id?: unknown; reason?: unknown }[],
@@ -1080,7 +1058,7 @@ export interface ThreadEventDraft {
 /** The ledger steps {@link threadEventsForRow} reads: a boot backfill filters its union read on these. */
 export const THREAD_EVENT_STEPS: readonly string[] = [
   "ratify.reframed", "panel.proposal_declined", "panel.proposal_restored", "ratify.approved",
-  "ratify.approve_refused", "approve.shards_written", "inbox.drafted",
+  "ratify.approve_refused", "ratify.approval_retry_scheduled", "ratify.approval_returned", "approve.shards_written", "inbox.drafted",
   "inbox.gardener_retired", "inbox.gardener_restored", "inbox.gardener_outcome",
 ];
 
@@ -1096,9 +1074,6 @@ function taskIdsOfPaths(paths: unknown): string[] {
  * live tail and the boot backfill all read a row through here, so they cannot disagree about its key
  * (`run_id|step|ts`) or its text. `proposals` bounds the answer to the proposals the registry holds; absent,
  * a row's own proposal is taken as given and a release has no known targets.
- *
- * A decline or restore the daemon's responder took (`origin: inbox-responder`) is NOT mapped: the
- * responder writes its own `did` message, and a second event would echo the same action.
  */
 export function threadEventsForRow(
   row: Record<string, unknown>,
@@ -1149,6 +1124,10 @@ export function threadEventsForRow(
     }
     case "ratify.approve_refused":
       return taskId ? draft(taskId, "refused", `The fleet did not file this: ${clip(row.reason, "it is not ready")}`) : [];
+    case "ratify.approval_retry_scheduled":
+      return taskId ? draft(taskId, "refused", `The fleet could not file this yet and will try again by itself: ${clip(row.reason, "the run gave no reason")}`) : [];
+    case "ratify.approval_returned":
+      return taskId ? draft(taskId, "refused", `Your approval was not used, so this needs your decision again: ${clip(row.reason, "the draft was refused")}`) : [];
     case "approve.shards_written": {
       const ids = [...(typeof row.proposal_id === "string" ? [row.proposal_id] : []), ...(Array.isArray(row.proposal_ids) ? row.proposal_ids.filter((id): id is string => typeof id === "string") : [])];
       const filed = taskIdsOfPaths(row.paths);
@@ -1240,12 +1219,6 @@ export function applyProposalVerdict(
  * THE ONE PLACE an approve run's `run_id` becomes a GIT REF NAME (and a worktree directory name). Sanitising happens
  * HERE and NEVER on the proposal id, which is a registry key and a `task_id` on every ledger row the proposal wrote,
  * so rewriting it would orphan both.
- *
- * THE TRAP IT CLOSES. A COLON IS ILLEGAL IN A GIT REF, and board-review.ts mints ids like
- * `board-review:escalation:#3039`, so the worktree add died and no proposal had ever been ratified. Three minted
- * shapes carry a colon while `FD-…` and `P<N>` are legal, so the transform below is TOTAL. INJECTIVITY rests entirely
- * on the 12-hex SHA-256 prefix of the ORIGINAL `runId`, appended UNCONDITIONALLY, because the readable half is lossy.
- * Why: the measured ledger evidence — docs/forensics/inbox.md.
  */
 export function approveRunBranch(runId: string): string {
   const slug = runId
@@ -1376,13 +1349,6 @@ export function blockingLintMessages(
   // nothing else, but this asked for every task in the merged plan — 1,849 of them on the live
   // fleet — and discarded all but one or two. `classifyProposal` calls this once per proposal, so
   // GET /v1/inbox ran ~783,000 task lints per request, synchronously, on the daemon's only thread.
-  //
-  // MEASURED 2026-09-16 against the live state: 61.9s inside this loop, 90% of it in task-linter.ts
-  // (surfaceOf, duplicateSurfaceViolations, advisoryRoutingViolations and its regex lexicon). A
-  // 296-byte GET /v1/daemon-health issued alongside took 61.2s; the same request took 0.25s once
-  // the inbox read finished. That is the whole of the console's "Inbox unavailable", and of Board
-  // and Analytics beside it: `boundConsoleReadRoute`'s 750ms budget is a `setTimeout` racing the
-  // handler, and a `setTimeout` cannot fire while the event loop is blocked.
   const fragmentIds = new Set(fragmentPlan.tasks.map((t) => t.id));
   const filingOpts = facts ? draftFilingLintOptions(facts) : {};
   // W1-T14310: the declaration is asked of a task exactly as the plan PR preflight asks it (run-task.ts lintPlanCommand):
@@ -1507,9 +1473,11 @@ export function classifyProposal(
   if (proposal.automaticRetirement && !purpose || purpose && (!purposeTask || purpose.taskDigest !== inboxMechanicalTaskDigest(purposeTask)))
     return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: mechanical producer task facts changed" }], needsTriageReason: "Mechanical purpose no longer matches current task ownership or criteria" };
   const lifecycle = ctx.retirement?.(proposal);
-  if (held) return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: current task dispatch hold requires operator review" }], needsTriageReason: "Current security or dispatch hold preserves this ask for operator review" };
+  // W1-T13480: a hold left on a finished task's record keeps nothing open once that record closed the ask.
+  const finished = lifecycle !== undefined && !("unknown" in lifecycle) && lifecycle.state === "retired" && lifecycle.finishedByRecord === true;
+  if (held && !finished) return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: current task dispatch hold requires operator review" }], needsTriageReason: "Current security or dispatch hold preserves this ask for operator review" };
 
-  if (lifecycle && !held) {
+  if (lifecycle) {
     if ("unknown" in lifecycle) return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: lifecycle evidence unavailable" }], needsTriageReason: lifecycle.unknown,
       ...(isAgeOnlyInboxInformation(proposal) ? { requiresReview: true as const } : {}) };
     if (lifecycle.state === "retired" && lifecycle.proofKind === "merged-task" &&
@@ -1564,11 +1532,6 @@ export function classifyProposal(
   }
   // W1-T3518: the same terminal override, for an ADOPTION proposal whose finding the current scan no
   // longer reports. Third sibling, same reason they sit together.
-  //
-  // DERIVED, NEVER A LEDGER DECLINE, and that is the point. A decline records an operator's
-  // judgement and needs an operator to reverse it; this restates a live measurement. If the
-  // mechanism loses its adopter again, the next scan reports the finding again and the proposal
-  // stops being retired on its own — no restore, no re-mint, nothing for anyone to notice.
   if (automaticTerminal && proposal.id.startsWith("adoption:") && ctx.adoptionFindingGone?.(proposal.id) === true) {
     return {
       proposalId: proposal.id,
@@ -1585,9 +1548,6 @@ export function classifyProposal(
   // W1-T3385: the same terminal override, for a proposal whose referent is a PLAN TASK rather than a
   // board item. Checked HERE, beside its sibling, so both resolutions read together and neither can
   // be reached only through the draft rung — these proposals already HAVE drafts.
-  // W1-T3511: a predecessor retires once its CONSOLIDATED successor is open. Checked beside the
-  // other terminal overrides, and gated on the successor being genuinely open — `openProposalIds`
-  // is every registry id, so a DECLINED successor must not retire the finding it was meant to carry.
   const successor = supersedingProposalId(proposal.id);
   if (automaticTerminal && successor !== undefined && ctx.openProposalIds.has(successor) && ctx.isDeclined?.(successor) === undefined) {
     return {
@@ -1665,9 +1625,6 @@ export function classifyProposal(
 
   if (!draft) {
     // W1-T14977 (operator ruling 2026-11-26 15:10Z): a parked verify:human task's own ask needs no Architect draft.
-    // The only draft it can take is `RELEASE: <task>`, which `rmd approve <task>` does directly, so waiting on a
-    // draft that failed once and is never retried left these asks with no way to approve. An ask the operator
-    // reframed still waits for its redraft, and the release draft's checks still apply.
     const parkedId = /^(?:verify-human|machine-judge):([A-Za-z0-9][A-Za-z0-9-]*)$/.exec(proposal.id)?.[1];
     const reframed = (proposal.reframeHistory ?? []).some((round) => !round.retracted);
     // A task already released to the fleet is never offered for release again. A caller that cannot say whether the
@@ -2009,15 +1966,6 @@ function projectPlanRows(plan: DraftPlan): ProjectedPlanRow[] {
 /**
  * W1-T4442 — the ONE worked example the draft prompt shows the shape it parses against, so the
  * drafting model no longer has to GUESS what "acceptance" or "type" mean from a bare field list.
- * Every 6-of-6 `inbox.draft_relint` `draft-parse` failure measured 2026-09-24 was exactly this
- * guess going wrong: a string `acceptance`, a claim-less criterion, or an invalid `type`. This
- * example is run through the SAME {@link lintDraftedFragment} pipeline a real draft is (a test
- * asserts it lints clean), so the example itself can never silently drift from what the parser
- * and linter actually accept.
- *
- * `type:` is taken from {@link TASK_TYPES} — the plan schema's own closed enum — rather than
- * hand-typed, so a future enum change cannot leave this example naming a value the parser no
- * longer accepts.
  */
 export function inboxDraftExampleFragmentYaml(): string {
   const exampleType: (typeof TASK_TYPES)[number] = TASK_TYPES.includes("implement") ? "implement" : TASK_TYPES[0];
@@ -2128,9 +2076,7 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     "Every files: path must exist in this checkout or origin/main: confirm with Glob before listing it.",
     "A new file is either test/<folder>/<task-title-slug>.test.ts, where <folder> is the folder placeTest computes from the src modules in files: (see `rmd test-place`; never directly under test/), or declared in design on its own CREATES: <path> line.",
     "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main, except a `kind: guard` criterion's.",
-    "A criterion that says something main ALREADY does still holds after the change MUST carry `kind: guard`: every such `invariant:` claim, and any",
-    "other claim of that sort (\"still refuses X\", \"never writes Y\", \"parses as before\"). Behaviour the task creates is never a guard, whatever its label,",
-    "and at least one criterion of a task that changes source must not be a guard.",
+    ...GUARD_CRITERION_RULES,
     "Title every `unit test:` proof `NEW-<n> criterion <k>: <what it proves>` (n: the task's placeholder, k: the criterion's position), invariant and kind: guard criteria included: a title an existing test already carries passes on main, and the draft is refused.",
     'Every acceptance `proof:` value MUST be double-quoted (for example, `proof: "grep: symbol in src/file.ts"`): a proof contains a colon and unquoted YAML is invalid.',
     "RAW YAML ONLY between the FRAGMENT markers — do NOT wrap it in a markdown code fence",
@@ -2772,7 +2718,7 @@ function draftResolvingProofViolations(task: import("./plan.js").Task, baseTestT
     const held = baseTestTitles().find((title) => title.includes(label)); // W1-T16813: review's escaped name filter
     if (held !== undefined) out.push({ check: "draft-proof-already-resolves", severity: "block",
       message: `${task.id}: criterion ${i + 1} proof ${JSON.stringify(criterion.proof.trim())} names the existing test ${JSON.stringify(held)} ` +
-        "in test/, so it passes at origin/main and the plan-PR preflight refuses it, kind: guard and invariant criteria included. " +
+        "in test/, so it passes at origin/main and shows nothing about this task, kind: guard and invariant criteria included. " +
         `Title the test the task adds "${task.id} criterion ${i + 1}: <what it proves>"` });
   }
   return out;
@@ -3679,7 +3625,6 @@ export const ANCHOR_GREP_WARM_CONCURRENCY = 4;
  * async `grep`, so the daemon loop never waits on a `git grep` child (2026-10-06: up to 29 s a spawn). A failed or
  * timed-out grep is NOT cached, as {@link cachedAnchorGrep} never caches a throw; it is returned by key so
  * {@link warmedAnchorGrep} rethrows it where the sync grep would have thrown, and the next pass retries it.
- * `sha` undefined (origin/main unresolvable) warms nothing and keeps the uncached sync grep, as before.
  */
 export async function warmAnchorGrepCache(
   cache: AnchorGrepCache,
@@ -4136,12 +4081,6 @@ export function loadProposalRegistry(registryPath: string): Proposal[] {
 // is a long-lived daemon, so any concurrent CLI invocation overlaps it. Two failure modes result — a TORN FILE, which
 // {@link parseProposalRegistry}'s fail-soft "malformed -> []" turns into a SILENT empty registry rather than a
 // visible error; and a LOST UPDATE, where whichever updater writes last wins.
-//
-// This is the ONLY sanctioned writer, so a fifth caller inherits the property. An O_EXCL lockfile serialises every
-// call ACROSS PROCESSES, which an in-process single-writer function cannot do, and the write lands via a temp file
-// plus `renameSync`. Async holders may span awaited shard reads: async contenders yield, while synchronous callers
-// keep a bounded compatibility wait. STALENESS IS NEVER PID-LIVENESS ALONE, so {@link reclaimStaleLock} (W1-T289/W1-T368) conditions its
-// delete on the lock's on-disk identity and two reclaimers cannot both believe they hold it.
 
 export interface UpdateProposalRegistryOpts {
   /** Bounded synchronous compatibility wait (default 2000ms), not evidence that a holder is dead. */
@@ -4346,7 +4285,6 @@ function updateLockedProposalRegistry(registryPath: string, update: (current: Pr
     // A `next` proposal that is NEW, or already had a shard mirror, gets its OWN file atomically — MIRRORED alongside
     // the blob write below, never instead of it, so every existing reader keeps seeing the same population. Promoting
     // an UNTOUCHED legacy entry is a migration, not a side effect of an unrelated write.
-    // W1-T9443: an unchanged shard is left alone, so the digest reader re-reads only what an update moved.
     for (const proposal of next) {
       const isNew = !currentIds.has(proposal.id);
       const prior = shards.get(proposal.id);
@@ -4407,7 +4345,6 @@ export function writeDraftAttemptPair(draftsPath: string, attemptsPath: string, 
  * W1-T4118 — drop cached drafts whose proposal has left the registry. The cache had writers and no collector:
  * on 2026-09-23 482 of 728 drafts (8.5 MB) were orphans every inbox read still parsed. Runs under the registry's
  * own lock, against the blob-plus-shard population that lock guards, and lands by temp file plus rename.
- * `undefined` when it did not look: an unreadable registry would make every draft read as an orphan.
  */
 export function pruneOrphanedDrafts(draftsPath: string, registryPath: string): { count: number; bytesBefore: number; bytesAfter: number } | undefined {
   const blob = parseProposalRegistryResult(fs.existsSync(registryPath) ? fs.readFileSync(registryPath, "utf8") : undefined);
@@ -4661,13 +4598,6 @@ export function pruneRatifiedProposals(
 // ── W1-T2455: THE DUPLICATE CHECK AT THE RATIFICATION SEAM ──────────────────────────────────
 //
 // `duplicateTitleViolations` (task-linter.ts) has been wired since W1-T1076, but TWO things keep it off this path:
-// its severity is `warn` while `lintPlanCommand` only fails a task inside `if (blocking.length)`; and it is scoped to
-// the `--base` pass and returns `{}` for the whole-plan one. So `rmd approve` can file a task for a defect that
-// already shipped. W1-T2486 corrected a false third reason this comment used to give — `lint-plan` IS required, but a
-// `warn` never enters the `blocking` array. IT KEYS ON THE DRAFTED SHARD SLUG, NEVER ON THE PROPOSAL, because eleven
-// board-review summaries read near-identically yet are legitimately distinct. HONEST RECALL: a LEXICAL check misses
-// drafts in other words, and no cutoff is invented to reach them.
-// Why: the measured 2026-08-29 scores and the named residue — docs/forensics/inbox.md.
 
 /** The slug stem of each shard a drafted fragment would be filed as — the SAME stems {@link ratificationShardFiles}
  *  emits, so the check scores what would land on disk. PLACEHOLDER-TOLERANT BY NECESSITY: at approve time the
@@ -5036,7 +4966,6 @@ export interface RatificationShardFile {
 /**
  * One `plan/tasks.d/` shard per task; the former monolith append first met `monolith-filing` at ratification.
  * Split at column-zero `- `, NEVER reserialize authored YAML. An unreadable `- id:` refuses the fragment:
- * guessing a filename would prevent lint-plan from matching the task.
  */
 export function ratificationShardFiles(
   fragmentYaml: string,
@@ -5648,8 +5577,9 @@ export interface DraftTaskIdMintDeps {
    *  placeholder count is known, before anything is reserved. */
   mint(): { n: number; degraded: { source: string; reason: string }[] };
   /** Reserve `count` ids at or above `startId` as a block; THROWS on a non-contention failure, such as an unwritable
-   *  state dir. */
-  reserveBlock(startId: number, count: number): { ids: number[] };
+   *  state dir. `taskIds` are the ids as reserved: a product repository's carry its own prefix (W1-T18017). Without it
+   *  they are W1 ids. */
+  reserveBlock(startId: number, count: number): { ids: number[]; taskIds?: string[] };
 }
 
 export type DraftTaskIdMaterialization =
@@ -5670,7 +5600,7 @@ function undeclaredInvariantRefusals(fragmentYaml: string, proposalId: string): 
   return out.length > 0 ? { ok: false, reason: out.join("; ") } : { ok: true };
 }
 
-/** Materialize `NEW-…` placeholders into concrete, RESERVED `W1-Tnnn` ids. DEGRADE HONESTLY, NEVER GUESS: a degraded
+/** Materialize `NEW-…` placeholders into concrete, RESERVED ids. DEGRADE HONESTLY, NEVER GUESS: a degraded
  *  mint, a reservation failing for anything but contention, or an id that would land unminted (W1-T9292, #11402)
  *  REFUSES, and the caller must treat `{ ok: false }` as "write nothing, open no PR" (it releases what was reserved). */
 export function materializeDraftTaskIds(
@@ -5696,14 +5626,14 @@ export function materializeDraftTaskIds(
     return { ok: false, reason: `task-id mint degraded — refusing rather than risk a collision: ${sources}` };
   }
 
-  let block: { ids: number[] };
+  let block: { ids: number[]; taskIds?: string[] };
   try {
     block = deps.reserveBlock(mint.n, placeholders.length);
   } catch (e) {
     return { ok: false, reason: `task-id reservation failed: ${String((e as Error)?.message ?? e)}` };
   }
 
-  const mapping = new Map<string, string>(placeholders.map((placeholder, i) => [placeholder, `W1-T${block.ids[i]}`]));
+  const mapping = new Map<string, string>(placeholders.map((placeholder, i) => [placeholder, block.taskIds?.[i] ?? `W1-T${block.ids[i]}`]));
   const fragmentYaml = substitutePlaceholderIds(payload.fragmentYaml, mapping);
   const stampLine = substitutePlaceholderIds(payload.stampLine, mapping);
   const residue = unmintedDraftResidue(fragmentYaml, stampLine, new Set());

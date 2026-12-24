@@ -89,19 +89,19 @@ const refusal = async (f: ReturnType<typeof fixture>) => {
   return result.code;
 };
 
-test("a target without runner configuration refuses runner_config_missing before any journal, product write or handoff", async (t) => {
+test("a target that commits no runner configuration plans on the install's table with exactly one handoff", async (t) => {
   const f = fixture(t);
-  assert.equal(await refusal(f), "runner_config_missing");
-  f.nothingFrozen("absent");
+  const result = await f.propose();
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.deepEqual(f.calls.map((call) => [call.repoRoot, call.journaled]), [[f.repo.dir, true]], "one handoff, journaled first");
   assert.deepEqual(await readTargetRunnerConfig(f.repo.dir, f.target.head), { state: "absent", head: f.target.head, path: ".remudero/mounts.yaml" });
 });
 
-test("a dirty working-tree mounts table absent from the committed head is still missing", async (t) => {
+test("a dirty working-tree mounts table absent from the committed head still reads as absent", async (t) => {
   const f = fixture(t);
   mkdirSync(join(f.repo.dir, ".remudero"), { recursive: true });
   writeFileSync(join(f.repo.dir, ".remudero", "mounts.yaml"), VALID);
-  assert.equal(await refusal(f), "runner_config_missing", "only the committed tree at the frozen head counts");
-  f.nothingFrozen("dirty");
+  assert.equal((await readTargetRunnerConfig(f.repo.dir, f.target.head)).state, "absent", "only the committed tree at the frozen head counts");
 });
 
 test("a malformed, Tier-Invariant-violating or symlinked table refuses runner_config_invalid", async (t) => {
@@ -188,8 +188,9 @@ test("the committed-tree reader refuses a retargeted head, a non-blob, an oversi
 
 test("a present valid table reaches exactly one handoff, and a retry after the configuration lands starts exactly one plan", async (t) => {
   const f = fixture(t);
-  assert.equal(await refusal(f), "runner_config_missing");
-  f.nothingFrozen("before the configuration lands");
+  f.target.head = commit(f.repo, { ".remudero/mounts.yaml": G17 });
+  assert.equal(await refusal(f), "runner_config_invalid");
+  f.nothingFrozen("before the configuration is fixed");
   f.target.head = commit(f.repo, { ".remudero/mounts.yaml": VALID });
   const read = await readTargetRunnerConfig(f.repo.dir, f.target.head);
   assert.equal(read.state, "present");

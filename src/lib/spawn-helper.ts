@@ -22,6 +22,22 @@ const monotonicClock = (): Clock => clockFromMillisFn(() => performance.now());
 
 export type SpawnVia = "helper" | "direct";
 
+let keepsLoopPriority = false;
+
+/**
+ * W1-T18527: run `start`, a synchronous spawn call, so that the child it starts keeps the daemon loop's own priority
+ * (daemon-child-priority.ts, the rule and its exceptions). It lives here because the serve supervisor's image carries
+ * this file and has no use for that one.
+ */
+export function atLoopPriority<T>(start: () => T): T {
+  const outer = keepsLoopPriority;
+  keepsLoopPriority = true;
+  try { return start(); }
+  finally { keepsLoopPriority = outer; }
+}
+/** Whether a child started now was asked to keep the loop's priority. */
+export const startsAtLoopPriority = (): boolean => keepsLoopPriority;
+
 export interface SpawnRequest {
   file: string;
   args?: readonly string[];
@@ -32,6 +48,15 @@ export interface SpawnRequest {
   timeoutMs?: number;
   killSignal?: NodeJS.Signals;
   maxBuffer?: number;
+  /** W1-T17788: once this aborts the child is sent SIGTERM; the request still settles only when the child has exited. */
+  stop?: AbortSignal;
+}
+
+/** Call `send` once `stop` aborts, or now when it already has. Returns the release for a child that has settled. */
+function onStop(stop: AbortSignal | undefined, send: () => void): () => void {
+  if (stop?.aborted) send();
+  else stop?.addEventListener("abort", send, { once: true });
+  return () => stop?.removeEventListener("abort", send);
 }
 
 export interface SpawnResult {
@@ -69,23 +94,29 @@ export interface SpawnHelperOptions {
   clock?: Clock;
   /** The helper's program; absent, {@link HELPER_SOURCE}. A test seam for a helper that dies or garbles. */
   source?: string;
+  /** W1-T18527: the niceness a routed child running `file` starts at; absent or undefined, it keeps the helper's. */
+  niceness?: (file: string) => number | undefined;
 }
 
 /** The helper's whole program: CommonJS on `node -e`, so it loads nothing from this repository. */
 export const HELPER_SOURCE = String.raw`
 const cp = require("node:child_process");
+const os = require("node:os");
 const rl = require("node:readline").createInterface({ input: process.stdin });
+const running = new Map();
 const b64 = (v) => Buffer.isBuffer(v) ? v.toString("base64") : Buffer.from(String(v ?? "")).toString("base64");
 rl.on("line", (line) => {
   let req;
   try { req = JSON.parse(line); } catch (error) {
     return; /* Reason: the parent writes only JSON lines; a line with no id has no request to answer. */
   }
+  if (req.stop) return void running.get(req.id)?.kill("SIGTERM");
   let child;
   let timer;
   let timedOut = false;
   const answer = (err, stdout, stderr) => {
     clearTimeout(timer);
+    running.delete(req.id);
     process.stdout.write(JSON.stringify({ id: req.id, code: err ? err.code : 0, signal: err ? err.signal ?? null : null,
       timedOut, stdout: b64(stdout), stderr: b64(stderr) }) + "\n");
   };
@@ -95,6 +126,10 @@ rl.on("line", (line) => {
     answer(error, "", ""); /* Reason: a spawn that throws settles as that error, as execFile's own does. */
   }
   if (!child) return;
+  running.set(req.id, child);
+  if (req.niceness !== undefined && child.pid !== undefined) {
+    try { if (os.getPriority(child.pid) < req.niceness) os.setPriority(child.pid, req.niceness); } catch { /* Reason: the child has ended, or the host refuses; it runs on as it is. */ }
+  }
   if (req.timeoutMs > 0) {
     // This loop is never held, so a plain timer is the budget; the kill is child.kill, which keeps the unread stdout.
     timer = setTimeout(() => {
@@ -129,8 +164,10 @@ export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock()
   let syncMs = 0;
   return new Promise((resolve) => {
     let bound: LoopBound | undefined;
+    let release = (): void => {};
     const answer = (err: (Error & { code?: unknown; signal?: unknown }) | null, stdout: unknown, stderr: unknown): void => {
       bound?.cancel();
+      release();
       resolve({ ...settled(err?.code, err?.signal, String(stdout ?? ""), String(stderr ?? "")), via: "direct",
         ...(bound?.timedOut ? { timedOut: true } : {}),
         ...(reason === undefined ? {} : { reason }), sync_ms: syncMs });
@@ -151,6 +188,7 @@ export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock()
     }
     child.stdin?.on("error", () => { /* Reason: a child that exits before reading its input settles by its exit. */ });
     child.stdin?.end(request.input);
+    release = onStop(request.stop, () => { child.kill("SIGTERM"); });
     syncMs = now() - began;
   });
 }
@@ -165,8 +203,8 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
   let nextId = 1;
   let dead: string | undefined;
   // The one fork this process pays for the helper, at boot while the daemon is still small.
-  const child = spawn(process.execPath, [`--max-old-space-size=${options.heapMb ?? 256}`, "-e",
-    options.source ?? HELPER_SOURCE], { stdio: ["pipe", "pipe", "ignore"] });
+  const child = atLoopPriority(() => spawn(process.execPath, [`--max-old-space-size=${options.heapMb ?? 256}`, "-e",
+    options.source ?? HELPER_SOURCE], { stdio: ["pipe", "pipe", "ignore"] }));
   const refs = (): void => {
     const ref = pending.size > 0 ? "ref" : "unref";
     child[ref]();
@@ -229,13 +267,17 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
       const id = nextId++;
       const line = JSON.stringify({ id, file: request.file, args: request.args ?? [], cwd: request.cwd,
         env: request.env ?? process.env, timeoutMs: request.timeoutMs, killSignal: request.killSignal,
-        maxBuffer: request.maxBuffer,
+        niceness: options.niceness?.(request.file),
+        // JSON has no Infinity: it would arrive as null, which execFile reads as a bound of nothing at all.
+        maxBuffer: request.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : request.maxBuffer,
         input: request.input === undefined ? undefined : Buffer.from(request.input).toString("base64") });
       return routed(new Promise<SpawnResult>((resolve) => {
-        const waiting: Pending = { resolve, syncMs: 0 };
+        let release = (): void => {};
+        const waiting: Pending = { resolve: (result) => { release(); resolve(result); }, syncMs: 0 };
         pending.set(id, waiting);
         refs();
         child.stdin?.write(`${line}\n`);
+        release = onStop(request.stop, () => { child.stdin?.write(`${JSON.stringify({ id, stop: true })}\n`); });
         waiting.syncMs = now() - began;
       }), request.file);
     },
@@ -307,10 +349,10 @@ export function runRouted(request: SpawnRequest): Promise<SpawnResult> {
   return installed ? installed.run(request) : runDirect(request, undefined, "helper_not_installed");
 }
 
-/** `input` is the child's whole stdin, carried as {@link SpawnRequest.input} (W1-T13434). */
-export type ExecFileRoutedOptions = ExecFileOptionsWithStringEncoding & { escalateAfterMs?: number; input?: string };
+/** `input` is the child's whole stdin, carried as {@link SpawnRequest.input} (W1-T13434); `stop` is {@link SpawnRequest.stop}. */
+export type ExecFileRoutedOptions = ExecFileOptionsWithStringEncoding & { escalateAfterMs?: number; input?: string; stop?: AbortSignal };
 
-const ROUTABLE_OPTIONS = new Set(["cwd", "env", "encoding", "maxBuffer", "timeout", "killSignal", "escalateAfterMs", "input"]);
+const ROUTABLE_OPTIONS = new Set(["cwd", "env", "encoding", "maxBuffer", "timeout", "killSignal", "escalateAfterMs", "input", "stop"]);
 
 /** Why an execFile call's options cannot be carried over the helper's pipe; undefined when they can. */
 function unroutable(options: ExecFileRoutedOptions): string | undefined {
@@ -329,14 +371,15 @@ export function spawnRoute(options: ExecFileRoutedOptions): { helper: SpawnHelpe
 }
 
 /** The direct fallback: `execFileLoopBounded`, with any `input` written to the child's stdin as runDirect does. */
-function loopBoundedDirect(file: string, args: readonly string[], { input, ...options }: ExecFileRoutedOptions):
+function loopBoundedDirect(file: string, args: readonly string[], { input, stop, ...options }: ExecFileRoutedOptions):
   Promise<{ stdout: string; stderr: string }> {
   const command = execFileLoopBounded(file, args, options);
   if (input !== undefined) {
     command.child.stdin?.on("error", () => { /* Reason: a child that exits before reading its input settles by its exit. */ });
     command.child.stdin?.end(input);
   }
-  return command;
+  if (stop === undefined) return command;
+  return command.finally(onStop(stop, () => { command.child.kill("SIGTERM"); }));
 }
 
 /** What a failed routed spawn rejects with: `execFile`'s own shape (`code`, `signal`, `stdout`, `stderr`), or the
@@ -380,7 +423,7 @@ export function execFileRouted(file: string, args: readonly string[], options: E
   }
   return helper.run({ file, args, cwd: options.cwd === undefined ? undefined : String(options.cwd), env: options.env,
     timeoutMs: options.timeout, killSignal: typeof options.killSignal === "string" ? options.killSignal : undefined,
-    maxBuffer: options.maxBuffer, input: options.input }).then((result) => {
+    maxBuffer: options.maxBuffer, input: options.input, stop: options.stop }).then((result) => {
     if (result.exitCode === 0 && result.error === undefined && !result.timedOut) return { stdout: result.stdout, stderr: result.stderr };
     throw failure(file, args, result, options);
   });

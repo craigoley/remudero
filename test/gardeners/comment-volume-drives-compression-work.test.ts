@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
@@ -164,4 +164,13 @@ test("comment compression names its own falsifier for actual shard admission", (
     assert.equal(parse(rendered.text)[0].priority, 1);
     assert.equal(parse(rendered.text)[0].verify, "human");
   }
+});
+
+test("a compression task names the checks that read comments and forbids a comment cut in mid-sentence", () => {
+  const rendered = renderCommentCompressionShard({ file: "src/cli/commands/subject.ts", comments: 900 }, "W1-T999901");
+  const { rationale } = parse(rendered.text)[0];
+  assert.match(rationale, /every suite from `git grep -l subject\.ts -- test`/);
+  assert.match(rationale, /Never cut a comment in mid-sentence/);
+  for (const [suite] of rationale.matchAll(/test\/[\w-]+\.test\.ts/g)) assert.ok(existsSync(join(REPO_ROOT, suite)), `${suite} exists`);
+  assert.match(rationale, /test\/bound-kind-declared\.test\.ts/);
 });

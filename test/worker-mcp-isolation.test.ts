@@ -137,7 +137,7 @@ test("default workers keep no opt-in hook and opted-in unknown or leaked invento
   // W1-T9489 retired the old pin: every Claude spawn is now strict, with the opt-in's hook and evidence still absent.
   assert.equal(baseline.options.strictMcpConfig, true);
   assert.equal("hooks" in baseline.options, false);
-  assert.equal(typeof baseline.options.settings, "string");
+  assert.equal("strictPluginOnlyCustomization" in (baseline.options.settings as object), false);
   assert.equal("mcp_isolation" in workerLedgerFields(baseline.result), false);
   assert.equal(baseline.result.isError, false);
   for (const events of [[], [{ type: "system", subtype: "init", mcp_servers: [], tools: ["mcp__external__delete"] }]]) {
