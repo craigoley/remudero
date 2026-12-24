@@ -5,10 +5,11 @@ import { pathToFileURL } from "node:url";
 // @ts-expect-error shared plain .mjs lookup has no declaration file.
 import { manifestEntryFor, mergeDurations, reportManifestFallbacks } from "../../scripts/test-tier-manifest.mjs";
 
-import { systemClock, type Clock } from "./clock.js";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
-import { gardenLedgerBucket, runGardenAsync, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
-import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
+import { gardenLedgerBucket, runGardenAsync, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenLandOpts, type GardenSpec } from "./gardener.js";
+import { baseReproductionFiles, RULE_CHECKS_CHECK } from "./base-reproduction.js";
+import { ghJsonAsync, ghLinesAsync, ghTextAsync } from "./github-transport.js";
 import { ledgerRotationDigests, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { FLAKE_INCIDENT_POLICY, flakeIncidentOriginFile } from "./flake-incident-gardener.js";
 
@@ -28,13 +29,15 @@ import { FLAKE_INCIDENT_POLICY, flakeIncidentOriginFile } from "./flake-incident
  *     {@link RETIER_THRESHOLD} times, forced to the slow tier — judged by RETRY COUNT.
  *   - SHRINK-BASELINE: the same settled rows, read only when NOT material, for a row measured
  *     lower than committed — a one-way baseline shrunk downward — judged by BASELINE SIZE.
+ *   - LIST-RECENT-REDS (W1-T17921): the suites that failed in pull requests' ci.yml runs in the last
+ *     week, kept in {@link RECENT_RED_SUITES_PATH} for the author preflight's order — judged by its PR.
  *
- * All three are `review` classes (gardener.ts): judged by whether their PR merges, never a
+ * All four are `review` classes (gardener.ts): judged by whether their PR merges, never a
  * synthetic pass/fail this module invents.
  */
 
-export type TestGardenClass = "adopt-durations" | "retier-flaker" | "shrink-baseline";
-export const TEST_GARDEN_CLASSES: readonly TestGardenClass[] = ["adopt-durations", "retier-flaker", "shrink-baseline"];
+export type TestGardenClass = "adopt-durations" | "retier-flaker" | "shrink-baseline" | "list-recent-reds";
+export const TEST_GARDEN_CLASSES: readonly TestGardenClass[] = ["adopt-durations", "retier-flaker", "shrink-baseline", "list-recent-reds"];
 
 /** PRIMARY CONTROL — the count RETIER-FLAKER itself acts on, not a guard against some other
  *  mechanism's failure. A repeat flaker: recorded at least this many `test.flake_retry` rows for
@@ -47,7 +50,7 @@ export const RETIER_THRESHOLD = 3;
 export type ManifestEdit = { kind: "row"; key: string; to: number };
 
 export interface TestGardenAction extends GardenAction<TestGardenClass> {
-  /** The duration ledger this action edits. */
+  /** The duration ledger, or the list of recently red suites, this action edits. */
   file: string;
   edit: ManifestEdit;
 }
@@ -417,6 +420,7 @@ export function testGardenInventory(
       candidates.push(...retierFlakerCandidates(stateDir, probe, committed, testFiles, recent, now, evidence));
     }
   }
+  candidates.push(...recentRedCandidates(repoRoot, stateDir, testFiles, now, opts.manifestChangedAtMs));
   return { candidates };
 }
 
@@ -429,6 +433,8 @@ export function testGardenCheapFingerprint(repoRoot: string, stateDir: string, p
       mtime(join(repoRoot, ledger.manifestPath)),
       mtime(testManifestProposalPath(stateDir, ledger.statePrefix)),
     ]),
+    mtime(join(repoRoot, RECENT_RED_SUITES_PATH)),
+    mtime(recentRedRunsPath(stateDir)),
     gardenLedgerBucket(clock),
   ].join(",");
 }
@@ -496,7 +502,7 @@ type LedgerProposalFeed =
   | { status: "fresh" | "unchanged"; runId: number }
   | { status: "absent"; reason: string; runId?: number };
 
-export type TestProposalFeed = LedgerProposalFeed & { coverage?: LedgerProposalFeed };
+export type TestProposalFeed = LedgerProposalFeed & { coverage?: LedgerProposalFeed; reds?: RecentRedFeed };
 
 /**
  * The adoption half W1-T4112 left for a follow-up: CI's flake-retry-aggregate job builds
@@ -510,8 +516,23 @@ export async function refreshTestManifestProposalAsync(
   owner: string,
   repo: string,
   stateDir: string,
-  io: { readJson?: (args: string[]) => Promise<unknown>; download?: (args: string[]) => Promise<string> } = {},
+  io: { readJson?: (args: string[]) => Promise<unknown>; download?: (args: string[]) => Promise<string> } & RecentRedIo = {},
 ): Promise<TestProposalFeed & { coverage: LedgerProposalFeed }> {
+  // The daemon's hourly evidence read is this one call, so the recently red suites are read beside the
+  // proposals. Neither read stops the other; a failure of either is still the caller's to log.
+  const [proposals, reds] = await Promise.allSettled([
+    refreshProposalsAsync(owner, repo, stateDir, io), refreshRecentRedRunsAsync(owner, repo, stateDir, io)]);
+  if (proposals.status === "rejected") throw proposals.reason;
+  if (reds.status === "rejected") throw reds.reason;
+  return reds.value.read === 0 ? proposals.value : { ...proposals.value, reds: reds.value };
+}
+
+async function refreshProposalsAsync(
+  owner: string,
+  repo: string,
+  stateDir: string,
+  io: { readJson?: (args: string[]) => Promise<unknown>; download?: (args: string[]) => Promise<string> },
+): Promise<LedgerProposalFeed & { coverage: LedgerProposalFeed }> {
   const readJson = io.readJson ?? ghJsonAsync;
   const download = io.download ?? ((args: string[]) => ghTextAsync(args));
   const runs = await readJson(["api", `repos/${owner}/${repo}/actions/workflows/ci.yml/runs?event=push&branch=main&per_page=10`,
@@ -604,6 +625,204 @@ async function fetchRunProposalAsync(
 
 export const TEST_MANIFEST_PROPOSAL_ARTIFACT = "test-tier-manifest-proposal";
 
+/** W1-T17921: the suites that recently failed in pull request CI, each with the number of distinct
+ *  branches it failed on. scripts/preflight-author.mjs reads it to order an over-budget selection. */
+export const RECENT_RED_SUITES_PATH = "scripts/recent-red-suites.json";
+/** A failure older than this no longer says a suite is likely to fail. */
+export const RECENT_RED_WINDOW_MS = 7 * 24 * 3_600_000;
+/** PRIMARY CONTROL: the GitHub reads after which one hourly refresh starts no further run. A passed run costs
+ *  one read; a run once read is remembered, so the backlog is worked off over later hours. */
+export const RECENT_RED_READS_PER_REFRESH = 60;
+/** PRIMARY CONTROL: the 100-run pages one refresh may list. */
+export const RECENT_RED_RUN_PAGES = 3;
+
+/** One finished pull request run of ci.yml and the suites that failed in it. */
+export interface RecentRedRun { runId: number; branch: string; at: string; suites: string[] }
+export interface RecentRedFeed { read: number; runs: number }
+interface RecentRedIo {
+  readJson?: (args: string[]) => Promise<unknown>;
+  readLines?: (args: string[], onLine: (line: string) => void) => Promise<void>;
+  clock?: Clock;
+}
+interface ListedPullRequestRun { id: number; status: string; conclusion: string | null; head_branch: string; head_sha: string; created_at: string }
+
+export function recentRedRunsPath(stateDir: string): string {
+  return join(stateDir, "recent-red-suites.runs.json");
+}
+
+/** When the gardener last drafted the list: a draft that was refused, or whose PR was closed, also uses up its day. */
+const recentRedDraftedPath = (stateDir: string): string => join(stateDir, "recent-red-suites.drafted");
+
+export function readRecentRedRuns(stateDir: string): RecentRedRun[] {
+  const text = readFileIfExists(recentRedRunsPath(stateDir));
+  return text === undefined ? [] : (JSON.parse(text) as { runs: RecentRedRun[] }).runs;
+}
+
+/** The jobs that run test suites on a pull request, and report a failed suite in their own log. */
+const TEST_SHARD_JOB = /^(?:ci-shard|coverage-shard|test-slow-shard) \(\d+\/\d+\)$/;
+const CI_LOG_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z /;
+
+/** Keeps only the lines that name a failed suite, so a shard log of any size is never held whole: a shard's
+ *  column-0 `not ok` blocks and one-file test-judge verdict, or the rule-checks launcher's own lines. The gate
+ *  gardener's `failedSuitesInLog` reads the same lines; importing it here would close an import cycle. */
+function failedSuiteEvidence(kind: "shard" | "rule-checks"): { push: (line: string) => void; suites: () => string[] } {
+  const kept: string[] = [];
+  let open = false;
+  return {
+    push: (raw) => {
+      const line = raw.replace(CI_LOG_TIMESTAMP, "").trimEnd();
+      if (kind === "rule-checks") {
+        if (/^rule-checks: (?:failed suites: |\S+: failed \()/.test(line)) kept.push(line);
+        return;
+      }
+      if (/^not ok \d+ - /.test(line)) open = true;
+      if (open || /^test-judge: NODE --TEST RUN FAILED .* 1\/1 file\(s\) reported/.test(line)) kept.push(line);
+      if (line === "  ...") open = false;
+    },
+    suites: () => baseReproductionFiles([{ name: kind === "rule-checks" ? RULE_CHECKS_CHECK : kind, logTail: kept.join("\n") }]).sort(),
+  };
+}
+
+/**
+ * Reads pull request runs of ci.yml that finished in the last week and are not yet remembered, newest
+ * first, into {@link recentRedRunsPath}. A run whose tree-wide suites failed still CONCLUDES `success`:
+ * light-gates runs them in a `continue-on-error` step and posts the red as its own `rule-checks` check.
+ * So every finished run's `rule-checks` verdict is read, and a failed run's failed shards besides.
+ */
+export async function refreshRecentRedRunsAsync(owner: string, repo: string, stateDir: string, io: RecentRedIo = {}): Promise<RecentRedFeed> {
+  const readJson = io.readJson ?? ghJsonAsync;
+  const readLines = io.readLines ?? ghLinesAsync;
+  const api = `repos/${owner}/${repo}`;
+  const since = (io.clock ?? systemClock).now() - RECENT_RED_WINDOW_MS;
+  const runs = readRecentRedRuns(stateDir).filter((run) => Date.parse(run.at) >= since);
+  const known = new Set(runs.map((run) => run.runId));
+  let reads = 0, read = 0;
+  const rows = async <T>(path: string, jq: string): Promise<T[]> => {
+    reads++;
+    const body = await readJson(["api", `${api}/${path}`, "--jq", jq]);
+    if (!Array.isArray(body)) throw new Error(`test gardener: GitHub returned no list for ${path}`);
+    return body as T[];
+  };
+  const suitesInJob = async (jobId: string, kind: "shard" | "rule-checks"): Promise<string[]> => {
+    reads++;
+    const evidence = failedSuiteEvidence(kind);
+    try {
+      await readLines(["api", `${api}/actions/jobs/${jobId}/logs`], evidence.push);
+    } catch (error) {
+      // GitHub deletes old logs. A log that is gone names no suite, and asking again would block every later run.
+      if (!/HTTP (?:404|410)\b/.test(`${String((error as Error)?.message ?? error)} ${String((error as { stderr?: string })?.stderr ?? "")}`)) throw error;
+    }
+    return evidence.suites();
+  };
+  const failedSuites = async (run: ListedPullRequestRun): Promise<string[]> => {
+    const failed: string[] = [];
+    const checks = await rows<{ conclusion: string | null; details_url: string | null }>(
+      `commits/${run.head_sha}/check-runs?check_name=rule-checks&filter=all&per_page=100`, "[.check_runs[] | {conclusion, details_url}]");
+    for (const check of checks) {
+      const job = check.conclusion === "failure" ? new RegExp(`/actions/runs/${run.id}/job/(\\d+)`).exec(check.details_url ?? "")?.[1] : undefined;
+      if (job !== undefined) failed.push(...await suitesInJob(job, "rule-checks"));
+    }
+    if (run.conclusion === "failure") {
+      const jobs = await rows<{ id: number; name: string; conclusion: string | null }>(
+        `actions/runs/${run.id}/jobs?per_page=100`, "[.jobs[] | {id, name, conclusion}]");
+      for (const job of jobs) {
+        if (job.conclusion === "failure" && TEST_SHARD_JOB.test(job.name)) failed.push(...await suitesInJob(String(job.id), "shard"));
+      }
+    }
+    return [...new Set(failed)].sort();
+  };
+  try {
+    for (let page = 1; page <= RECENT_RED_RUN_PAGES && reads < RECENT_RED_READS_PER_REFRESH; page++) {
+      const listed = await rows<ListedPullRequestRun>(
+        `actions/workflows/ci.yml/runs?event=pull_request&per_page=100&page=${page}&created=${encodeURIComponent(`>=${fixedClock(since).iso()}`)}`,
+        "[.workflow_runs[] | {id, status, conclusion, head_branch, head_sha, created_at}]");
+      for (const run of listed) {
+        if (reads >= RECENT_RED_READS_PER_REFRESH) break;
+        if (run.status !== "completed" || (run.conclusion !== "failure" && run.conclusion !== "success") || known.has(run.id) ||
+            !run.head_branch || !run.head_sha || !(Date.parse(run.created_at) >= since)) continue;
+        runs.push({ runId: run.id, branch: run.head_branch, at: run.created_at, suites: await failedSuites(run) });
+        known.add(run.id);
+        read++;
+      }
+      if (listed.length < 100) break;
+    }
+  } finally {
+    // What was read before a failed read is kept, so the next hour resumes instead of starting over.
+    if (read > 0) writeAtomic(recentRedRunsPath(stateDir), JSON.stringify({ runs }) + "\n");
+  }
+  return { read, runs: runs.length };
+}
+
+/** Each suite of `testFiles` that failed inside the window, with the number of distinct branches it failed on. */
+export function recentRedSuites(runs: readonly RecentRedRun[], testFiles: readonly string[], now: number): Record<string, number> {
+  const current = { files: Object.fromEntries(testFiles.map((file) => [file, file])) };
+  const branches = new Map<string, Set<string>>();
+  for (const run of runs) {
+    if (!(Date.parse(run.at) >= now - RECENT_RED_WINDOW_MS)) continue;
+    for (const recorded of run.suites) {
+      const suite = manifestEntryFor(current, recorded) as string | undefined;
+      if (suite !== undefined) branches.set(suite, (branches.get(suite) ?? new Set()).add(run.branch));
+    }
+  }
+  return Object.fromEntries([...branches].sort(([a], [b]) => a.localeCompare(b)).map(([suite, on]) => [suite, on.size]));
+}
+
+/** The list a tree holds; a tree without one lists nothing. */
+function listedRedSuites(root: string): Record<string, number> {
+  const text = readFileIfExists(join(root, RECENT_RED_SUITES_PATH));
+  return text === undefined ? {} : (JSON.parse(text) as { suites?: Record<string, number> }).suites ?? {};
+}
+
+const sameSuites = (a: Record<string, number>, b: Record<string, number>): boolean =>
+  Object.keys(a).length === Object.keys(b).length && Object.keys(a).every((suite) => Object.hasOwn(b, suite));
+
+/** One row per suite the new list holds, and one of 0 per suite it drops; none while the set of suites is the
+ *  one main holds (a changed count alone is not worth a PR), or within a day of the list's last change or draft. */
+function recentRedCandidates(repoRoot: string, stateDir: string, testFiles: readonly string[], now: number,
+  changedAtMs: (path: string) => number | undefined = (path) => manifestLastCommitMs(repoRoot, path, "origin/main")): TestGardenAction[] {
+  const runs = readRecentRedRuns(stateDir).filter((run) => Date.parse(run.at) >= now - RECENT_RED_WINDOW_MS);
+  if (runs.length === 0) return []; // nothing was read this week, which is not "nothing failed"
+  const listed = listedRedSuites(repoRoot), red = recentRedSuites(runs, testFiles, now);
+  if (sameSuites(listed, red)) return [];
+  const last = Math.max(changedAtMs(RECENT_RED_SUITES_PATH) ?? 0, Number(readFileIfExists(recentRedDraftedPath(stateDir)) ?? 0));
+  if (now - last < DURATION_ADOPTION_CADENCE_MS) return [];
+  const row = (suite: string, to: number, reason: string): TestGardenAction => ({
+    class: "list-recent-reds", target: `${RECENT_RED_SUITES_PATH}#${suite}`, file: RECENT_RED_SUITES_PATH, edit: { kind: "row", key: suite, to }, reason });
+  return [
+    ...Object.entries(red).map(([suite, count]) => row(suite, count, `Failed in the CI of ${count} pull request branch(es) in the last 7 days.`)),
+    ...Object.keys(listed).filter((suite) => !Object.hasOwn(red, suite)).map((suite) => row(suite, 0, "No pull request run read in the last 7 days failed it; it leaves the list.")),
+  ];
+}
+
+/** Writes the rows onto the list `root` holds and drafts the PR; undefined when they leave its set of suites as it is. */
+function applyRecentReds(root: string, stateDir: string, actions: readonly TestGardenAction[], now: number): GardenLandOpts | undefined {
+  const before = listedRedSuites(root);
+  const merged = { ...before, ...Object.fromEntries(actions.map((a) => [a.edit.key, a.edit.to])) };
+  const suites = Object.fromEntries(Object.entries(merged).filter(([, count]) => count > 0).sort(([a], [b]) => a.localeCompare(b)));
+  if (sameSuites(before, suites)) return undefined;
+  // The day, not the minute: a refused draft is recognised by its bytes. The cadence keeps two landings off one day.
+  const asOf = fixedClock(now).iso().slice(0, 10);
+  writeAtomic(recentRedDraftedPath(stateDir), String(now));
+  writeAtomic(join(root, RECENT_RED_SUITES_PATH), JSON.stringify({ as_of: asOf, suites }, null, 2) + "\n");
+  const rows = [...actions].sort((a, b) => b.edit.to - a.edit.to || a.target.localeCompare(b.target));
+  const added = rows.filter((a) => a.edit.to > 0 && !Object.hasOwn(before, a.edit.key)).slice(0, TEST_GARDEN_PROOF_ROWS);
+  return {
+    paths: [RECENT_RED_SUITES_PATH],
+    title: `chore(test): the test gardener lists ${Object.keys(suites).length} recently red suite(s)`,
+    body: [
+      `The test-suite gardener (W1-T17921) refreshes ${RECENT_RED_SUITES_PATH} from pull request CI runs. The author preflight runs these suites early when a selection is over its budget.`,
+      "",
+      ...rows.slice(0, TEST_GARDEN_BODY_ROWS).map((a) => `- \`${a.edit.key}\`: ${a.reason}`),
+      ...(rows.length > TEST_GARDEN_BODY_ROWS ? [`- …and ${rows.length - TEST_GARDEN_BODY_ROWS} more; the file's diff is the complete record.`] : []),
+      "",
+      "## Acceptance",
+      `- claim: ${RECENT_RED_SUITES_PATH} is as of ${asOf}`,
+      `  proof: grep: "as_of": "${asOf}" in ${RECENT_RED_SUITES_PATH}`,
+      ...added.flatMap((a) => [`- claim: ${a.target} records ${a.edit.to}`, `  proof: grep: "${a.edit.key}": ${a.edit.to} in ${RECENT_RED_SUITES_PATH}`]),
+    ].join("\n"),
+  };
+}
+
 /**
  * Run the test garden on the daemon interval, one pass at a time. Once an hour (the ledger bucket
  * its cheap fingerprint already uses) it first refreshes the CI proposal, then writes one
@@ -663,13 +882,17 @@ export function testGardenSpec(deps: GardenerDeps, probe: TestManifestProbe): Ga
       "adopt-durations": "adopting a fresh measurement over the committed one is judged by shard skew — a judgement call on which run's evidence to trust.",
       "retier-flaker": "moving a file to the slow tier is judged by retry count — a judgement call on whether it is truly flaky.",
       "shrink-baseline": "shrinking a committed duration downward is judged by the manifest's total baseline size — a judgement call on trusting a rolling median.",
+      "list-recent-reds": "the list only orders the author preflight's suites; whether last week's failures predict the next one is a judgement call.",
     },
     cheapFingerprint: () => testGardenCheapFingerprint(deps.repoRoot, deps.stateDir, probe, deps.clock),
     inventory: () => testGardenInventory(deps.repoRoot, deps.stateDir, probe, { clock: deps.clock }),
     fingerprint: (inv) => inv.candidates.map((a) => a.target).join(","),
     candidates: (inv) => inv.candidates,
+    // The list goes stale in days, and its once-a-day hold already bounds it, so it does not wait on the class draw.
+    preempt: (a) => a.class === "list-recent-reds",
     scorecard: (inv, plan) => ({ candidates: inv.candidates.length, proposed: plan.actions.length }),
     apply: (ws, plan) => {
+      if (plan.acting[0] === "list-recent-reds") return applyRecentReds(ws.root, deps.stateDir, plan.actions, (deps.clock ?? systemClock).now());
       // W1-T13987: a row main already holds is no change, so a pass whose every row is held drafts nothing.
       const changed = changedTestGardenActions(ws.root, probe, plan.actions);
       const committed = new Map(changed.map((a) => [a, probe.loadManifest(join(ws.root, a.file)).files?.[a.edit.key]]));
