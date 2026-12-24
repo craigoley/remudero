@@ -1,0 +1,156 @@
+/**
+ * W1-T18568 — what the scout reads to notice a fault that repeats without progress on any daemon.
+ *
+ * The scout reads only the core daemon's ledger, and only step names. OBSERVED 2026-12-23: "did not reproduce" threw
+ * away twelve fix rounds of one pull request on one product, and builds on two others gave way for a restart and began
+ * again up to 13 times a day. Both sat in the ending of an ordinary step, on a daemon that the scout cannot read.
+ *
+ * So the scout asks every daemon the `repeats` log request, four times a day, and keeps each answer as one row of its own
+ * ledger. A cause is one step and one ending; it is repeated once a task or a pull request reaches its limit
+ * ({@link REPEAT_LIMITS}) in one UTC day on one daemon.
+ *
+ * INVARIANT repeats-only-record: nothing here stops, holds or slows a build. A read that fails is one row, never a throw.
+ */
+import { clockFromMillisFn, type Clock } from "./clock.js";
+import { slug } from "./feedback-docket.js";
+import { logRequestBranch } from "./log-request-answers.js";
+import { REPEAT_COLUMNS, REPEAT_LIMITS } from "./log-request.js";
+import { privateRecordsDestination, registryInstanceNames, type EscalationRegistryRead } from "./plan-destination.js";
+import { ghMirrorApi, type GhJsonCall, type MirrorApi } from "./review-reasons-mirror.js";
+
+type Row = Record<string, unknown>;
+
+/** One row per answer read, whether or not anything repeated. */
+export const REPEATS_READ_STEP = "scout.repeats_read";
+/** One row per exchange with the branch that failed; the next pass tries again. */
+export const REPEATS_EXCHANGE_FAILED_STEP = "scout.repeats_exchange_failed";
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+/** How often the running day is asked about. A finished day is always asked about once more, whole. */
+const REPEATS_EVERY_HOURS = 6;
+const REQUEST_ID = /^repeats-(\d{4})(\d{2})(\d{2})-(\d{2})-([a-z0-9-]+)$/;
+
+export interface RepeatEnding { step: string; ending: string; rows: number; subjects: number; most: number; subject: string }
+
+export interface RepeatPorts {
+  destination: () => { owner: string; repo: string } | { off: string };
+  api: MirrorApi;
+  instances: () => readonly string[];
+  log: (step: string, extra: Row) => void;
+  clock: Clock;
+}
+
+const iso = (ms: number): string => clockFromMillisFn(() => ms).iso();
+
+/** The requests due now, by name: the finished day whole, and the running day up to the last six-hour mark. */
+export function dueRepeatRequests(nowMs: number, instances: readonly string[]): Map<string, string> {
+  const day = Math.floor(nowMs / DAY_MS) * DAY_MS;
+  const mark = Math.floor((nowMs - day) / (REPEATS_EVERY_HOURS * HOUR_MS)) * REPEATS_EVERY_HOURS;
+  const windows = [{ from: day - DAY_MS, hours: 24 }, ...(mark === 0 ? [] : [{ from: day, hours: mark }])];
+  return new Map(windows.flatMap(({ from, hours }) => instances.map((instance) => [
+    `repeats-${iso(from).slice(0, 10).replaceAll("-", "")}-${String(hours).padStart(2, "0")}-${instance}`,
+    `${JSON.stringify({ instance, form: "repeats", since: iso(from), until: iso(from + hours * HOUR_MS) })}\n`] as const)));
+}
+
+const cells = (line: string): string[] => line.slice(1, -1).split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\([\\|])/g, "$1"));
+
+/** The endings and the count of ends per step that an answer page holds; undefined when it answers no `repeats` request. */
+export function readRepeatAnswer(page: string): { endings: RepeatEnding[]; ends: Record<string, number>; incomplete: boolean } | undefined {
+  const lines = page.split("\n");
+  const at = lines.indexOf(`| ${REPEAT_COLUMNS.join(" | ")} |`);
+  if (at < 0) return undefined;
+  const rows = lines.slice(at + 2);
+  const end = rows.findIndex((line) => !line.startsWith("|"));
+  return {
+    endings: rows.slice(0, end < 0 ? rows.length : end).map(cells).map(([step, ending, n, subjects, most, subject]) =>
+      ({ step: step!, ending: ending!, rows: Number(n), subjects: Number(subjects), most: Number(most), subject: subject! })),
+    ends: Object.fromEntries([...page.matchAll(/^- Ends of (\S+): (\d+)$/gm)].map((m) => [m[1]!, Number(m[2])])),
+    incomplete: page.includes("**This count is incomplete.**"),
+  };
+}
+
+/** Asks what is due and records each answer that no row in `recorded` holds yet. Never throws. */
+export async function exchangeRepeats(ports: RepeatPorts, recorded: ReadonlySet<string>): Promise<void> {
+  try {
+    const destination = ports.destination();
+    if ("off" in destination) return;
+    const branch = logRequestBranch(ports, destination);
+    const head = await branch.head();
+    // The core daemon creates the branch; without it nobody would answer.
+    if (head === undefined) return;
+    const files = await branch.files(head);
+    const nowMs = ports.clock.now();
+    const missing = [...dueRepeatRequests(nowMs, ports.instances())].filter(([id]) => !files.has(`requests/${id}.json`));
+    if (missing.length > 0) {
+      await branch.write(`log-requests: the scout asks for repeated faults, ${missing.length} request(s) (W1-T18568)`,
+        Object.fromEntries(missing.map(([id, text]) => [`requests/${id}.json`, text])));
+    }
+    for (const [path, entry] of files) {
+      const id = /^answers\/(.+)\.md$/.exec(path)?.[1] ?? "";
+      const [, year, month, date, hours, instance] = REQUEST_ID.exec(id) ?? [];
+      const day = `${year}-${month}-${date}`;
+      if (instance === undefined || recorded.has(id) || nowMs - Date.parse(day) > 3 * DAY_MS) continue;
+      const answer = readRepeatAnswer(await branch.text(entry));
+      ports.log(REPEATS_READ_STEP, { request: id, day, through_hour: Number(hours), instance,
+        ...(answer === undefined ? { answered: false } : { answered: true, ends: answer.ends, endings: answer.endings, ...(answer.incomplete ? { incomplete: true } : {}) }) });
+    }
+  } catch (e) {
+    // deliberate: the scout's other work never waits for this read; the row says why it failed and the next pass repeats it.
+    ports.log(REPEATS_EXCHANGE_FAILED_STEP, { error: String((e as Error)?.message ?? e).slice(0, 500) });
+  }
+}
+
+/** The live ports of the core daemon: the private records repository, `gh`, and the instances the registry names. */
+export function liveRepeatPorts(o: { stateDir: string; owner: string; repo: string; gh: GhJsonCall; clock: Clock; log: (step: string, extra?: Row) => void;
+  registry?: EscalationRegistryRead }): RepeatPorts {
+  return { destination: privateRecordsDestination({ stateDir: o.stateDir, code: `${o.owner}/${o.repo}`, reader: "scout-repeats", log: o.log, registry: o.registry }),
+    api: ghMirrorApi(o.gh), instances: () => registryInstanceNames(o.registry), log: o.log, clock: o.clock };
+}
+
+/** The name a cause is filed under: a dotted word, so the scout's own rules for steps hold for it. */
+export const repeatCause = (step: string, ending: string): string => `repeat.${step.replaceAll(/[._]/g, "-")}.${slug(ending, 60).replace(/-+$/, "")}`;
+export const isRepeatCause = (step: string): boolean => step.startsWith("repeat.");
+
+/** One daemon's day of one cause that is repeated somewhere. */
+export interface RepeatDay extends Pick<RepeatEnding, "rows" | "most" | "subject"> { instance: string; day: string; ends: number }
+export interface RepeatFault { cause: string; step: string; ending: string; limit: number; days: RepeatDay[] }
+
+/** The last answer for each daemon's day: a later one holds all that an earlier one did. */
+function latestDays(rows: readonly Row[]): Row[] {
+  const latest = new Map<string, Row>();
+  for (const row of rows) {
+    if (row.step !== REPEATS_READ_STEP || row.answered !== true || !Array.isArray(row.endings)) continue;
+    const key = `${String(row.instance)} ${String(row.day)}`;
+    if (Number(row.through_hour) >= Number(latest.get(key)?.through_hour ?? 0)) latest.set(key, row);
+  }
+  return [...latest.values()];
+}
+const endingsOf = (row: Row): RepeatEnding[] => row.endings as RepeatEnding[];
+const isRepeated = (e: RepeatEnding): boolean => e.most >= (REPEAT_LIMITS[e.step] ?? Infinity);
+
+/** Every cause that reached its limit, with every daemon's count of it: one at none beside one at many is the best clue. */
+export function repeatFaults(rows: readonly Row[]): RepeatFault[] {
+  const days = latestDays(rows);
+  const faults = new Map<string, RepeatFault>();
+  for (const e of days.flatMap(endingsOf).filter(isRepeated)) {
+    const cause = repeatCause(e.step, e.ending);
+    faults.set(cause, { cause, step: e.step, ending: e.ending, limit: REPEAT_LIMITS[e.step]!, days: [] });
+  }
+  for (const fault of faults.values()) {
+    const seenOn = new Set(days.filter((d) => endingsOf(d).some((e) => isRepeated(e) && repeatCause(e.step, e.ending) === fault.cause)).map((d) => d.day));
+    for (const d of days.filter((row) => seenOn.has(row.day))) {
+      const e = endingsOf(d).find((x) => repeatCause(x.step, x.ending) === fault.cause);
+      fault.days.push({ instance: String(d.instance), day: String(d.day), ends: Number((d.ends as Row | undefined)?.[fault.step] ?? 0),
+        rows: e?.rows ?? 0, most: e?.most ?? 0, subject: e?.subject ?? "" });
+    }
+    fault.days.sort((a, b) => b.most - a.most || b.rows - a.rows || b.ends - a.ends || a.instance.localeCompare(b.instance));
+  }
+  return [...faults.values()];
+}
+
+/** The same answers as one row per daemon's day a cause was repeated, named by the cause, so survival counts them like any step. */
+export const repeatRows = (rows: readonly Row[]): Row[] => latestDays(rows).flatMap((row) =>
+  [...new Set(endingsOf(row).filter(isRepeated).map((e) => repeatCause(e.step, e.ending)))].map((step) => ({ ts: row.ts, step })));
+
+/** The longest run of plain words in an ending: what the code that writes it, and a task about it, would hold. */
+export const repeatPhrase = (ending: string): string => ending.split(/: |[<>]/).map((part) => part.trim()).sort((a, b) => b.length - a.length)[0]!;

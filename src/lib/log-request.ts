@@ -1,5 +1,5 @@
 /**
- * W1-T18063 — the log request form: a project thread asks one of six fixed questions about an instance's ledger, and
+ * W1-T18063 — the log request form: a project thread asks one of seven fixed questions about an instance's ledger, and
  * gets counts and numbers back, never rows.
  *
  * This module is the form itself: what a request may say, the streamed fold that answers it, and the page it renders.
@@ -17,7 +17,7 @@ import { reasonClass } from "./flow-remedy-gardener.js";
 
 type Row = Record<string, unknown>;
 
-export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next"] as const;
+export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next", "repeats"] as const;
 export type LogRequestForm = (typeof LOG_REQUEST_FORMS)[number];
 
 /** Each text field a request may name, and the row keys that carry it. `reason` and `error` answer as classes only. */
@@ -56,6 +56,18 @@ const knownErrors = (text: string): string[] => [...new Set([...text.matchAll(ne
 const foldsAway = (cls: string, n: number): boolean =>
   n < LOG_REQUEST_RARE_CLASS_ROWS && cls !== "(none)" && cls !== "(withheld)" && !KNOWN_ERROR.test(cls);
 const CLASS_CHARS = 120;
+
+/**
+ * PRIMARY CONTROL (W1-T18568): the steps that end a paid attempt, and how often one task or pull request may end the same way without
+ * success in one UTC day before it counts as a repeated fault. MEASURED over eight daemons, 2026-12-05 to 12-24: 8 causes
+ * reached these limits and all were real; at 4 a sandbox test joined them. A hold's row is written only when its answer
+ * changes, so two refusals already are a repeat.
+ */
+export const REPEAT_LIMITS: Readonly<Record<string, number>> = Object.freeze({ verdict: 5, "fix.done": 5, "dispatch_hold.release": 2 });
+/** The verdicts of an attempt that got its result: the ones `SUCCESS_VERDICTS` in repo-dashboard-route.ts names, which is too large to load here. */
+export const REPEAT_SUCCESS_VERDICTS: ReadonlySet<string> = new Set(["merged", "already_satisfied", "awaiting_merge"]);
+/** The columns of the `repeats` table; `scout-repeats.ts` reads them back. */
+export const REPEAT_COLUMNS = ["step", "ending", "rows", "subjects", "most", "subject"] as const;
 /** Rows of one table an answer prints; the answer always names how many it left out. */
 export const LOG_REQUEST_TABLE_ROWS = 200;
 /** PRIMARY CONTROL: a request file is a few hundred bytes; anything larger is not one. */
@@ -137,7 +149,7 @@ function selection(value: Row, name: string): LogRequestSelection {
 }
 
 const KEYS_BY_FORM: Record<LogRequestForm, readonly string[]> = {
-  count: ["per"], count_by: ["by"], numbers: ["field", "by"], first_last: [], timeline: ["runs", "tasks"], next: ["then"],
+  count: ["per"], count_by: ["by"], numbers: ["field", "by"], first_last: [], timeline: ["runs", "tasks"], next: ["then"], repeats: [],
 };
 
 /** Reads one request file. Anything the form does not name is refused with the reason, never ignored. */
@@ -154,9 +166,9 @@ export function parseLogRequest(text: string): ParsedLogRequest {
     if (typeof raw.instance !== "string" || !/^[a-z0-9-]{1,60}$/.test(raw.instance)) refuse("instance must name the daemon to ask, such as core");
     instance = raw.instance as string;
     const form = LOG_REQUEST_FORMS.find((f) => f === raw.form) ?? refuse(`form must be one of ${LOG_REQUEST_FORMS.join(", ")}`);
-    onlyKeys(raw, ["instance", "form", "since", "until", "steps", "where", ...KEYS_BY_FORM[form]], `the ${form} form`);
+    onlyKeys(raw, ["instance", "form", "since", "until", ...(form === "repeats" ? [] : ["steps", "where"]), ...KEYS_BY_FORM[form]], `the ${form} form`);
     const request: LogRequest = {
-      instance, form, ...selection(raw, ""), sinceMs: instant(raw.since, "since"),
+      instance, form, ...(form === "repeats" ? { steps: Object.keys(REPEAT_LIMITS), where: {} } : selection(raw, "")), sinceMs: instant(raw.since, "since"),
       ...(raw.until === undefined ? {} : { untilMs: instant(raw.until, "until") }),
       by: strings(raw.by, "by", form === "numbers" ? 1 : 3).map(groupField), runs: strings(raw.runs, "runs", 20), tasks: strings(raw.tasks, "tasks", 20),
     };
@@ -442,6 +454,56 @@ function nextFold(request: LogRequest): Fold {
   };
 }
 
+const word = (row: Row, field: string): string | undefined => typeof row[field] === "string" && row[field] !== "" ? printable(row[field]) : undefined;
+
+/** How the attempt that `row` ends came out, and for which task or pull request; undefined when it succeeded or names none. */
+function endingWithoutSuccess(row: Row): { ending: string; subject: string } | undefined {
+  const made = (ending: string | undefined, subject: string | undefined) => ending === undefined || subject === undefined ? undefined : { ending, subject: printable(subject) };
+  if (row.step === "fix.done") {
+    const subtype = word(row, "subtype");
+    if (subtype !== undefined && subtype !== "success") return made(subtype, textField(row, "pr_number"));
+    const outcome = word(row, "fix_outcome");
+    return outcome === "FIXED" || outcome === "FLAKE" ? undefined : made(outcome, textField(row, "pr_number"));
+  }
+  if (row.step === "dispatch_hold.release") return row.outcome === "refused" ? made("refused", word(row, "hold_task")) : undefined;
+  const verdict = word(row, "verdict");
+  if (verdict !== undefined && REPEAT_SUCCESS_VERDICTS.has(verdict)) return undefined;
+  const reason = textField(row, "reason") ?? textField(row, "error");
+  // What follows a bracket names one proof or one byte count, so it would split one cause into many.
+  const cls = reason === undefined ? undefined : logRequestClass(reason.replace(/\b[A-Z][A-Z0-9]*-T\d+\b/g, "<task>")).split(/ ?[([]/)[0]!;
+  return made(verdict === undefined ? undefined : cls === undefined || cls === "" ? verdict : `${verdict}: ${cls}`, textField(row, "task_id"));
+}
+
+/** W1-T18568: how often one task or pull request ended the same way without success. */
+function repeatsFold(): Fold {
+  const ends = new Map<string, number>();
+  const endings = new Map<string, Map<string, number>>();
+  return {
+    add(row) {
+      const step = row.step as string;
+      ends.set(step, (ends.get(step) ?? 0) + 1);
+      const end = endingWithoutSuccess(row);
+      if (end === undefined) return;
+      const key = JSON.stringify([step, end.ending]);
+      const subjects = endings.get(key) ?? new Map<string, number>();
+      subjects.set(end.subject, (subjects.get(end.subject) ?? 0) + 1);
+      endings.set(key, subjects);
+    },
+    result() {
+      let other = 0;
+      const rows = [...endings].flatMap(([key, subjects]) => {
+        const [step, ending] = JSON.parse(key) as [string, string];
+        const total = [...subjects.values()].reduce((a, b) => a + b, 0);
+        if (ending.includes(": ") && foldsAway(ending, total)) { other += total; return []; }
+        const [subject, most] = [...subjects].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]!;
+        return [[step, ending, String(total), String(subjects.size), String(most), subject]];
+      }).sort((a, b) => Number(b[4]) - Number(a[4]) || a[1]!.localeCompare(b[1]!));
+      return { facts: [...Object.keys(REPEAT_LIMITS).map((step) => `Ends of ${step}: ${ends.get(step) ?? 0}`), `Rows whose reason class was too rare to print: ${other}`],
+        tables: [table("Endings without success", [...REPEAT_COLUMNS], rows)] };
+    },
+  };
+}
+
 interface LogRequestWindow { sinceMs: number; untilMs: number }
 export interface LogRequestRead { files: number; unread: number; coldArchives: number }
 export interface LogRequestAnswer extends LogRequestResult { read: LogRequestRead & { rows: number; replayed: number; undated: number; newest?: string } }
@@ -481,7 +543,7 @@ function requestWindow(request: LogRequest): LogRequestWindow {
 }
 
 function requestFold(request: LogRequest): RequestFold {
-  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold }[request.form](request);
+  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold }[request.form](request);
   const { untilMs: endMs } = requestWindow(request);
   let rows = 0;
   let replayed = 0;
@@ -554,6 +616,7 @@ Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each 
 | first_last | first and last time each step was seen | none |
 | timeline | the steps of named runs or tasks in order | \`runs\` or \`tasks\`, up to 20 of each |
 | next | what followed each row, and how soon | \`then\`: \`steps\`, \`where\`, \`match\` (${MATCH_FIELDS.join(", ")}), \`within_minutes\`, optional \`by\` |
+| repeats | how often one task or pull request ended the same way without success (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 
 Example:
 
