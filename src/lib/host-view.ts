@@ -277,9 +277,16 @@ export function hostLegacyView(deps: HostRouteReads, viewBody: () => { data: unk
     // Each governor posture is its step's newest ledger row, appended every few minutes: a row landing between
     // the probe and the render is in legacy's read alone, so the shadow pairs those by the row's own `ts` too.
     shadowReadings: {
-      providerRouting: { at: "observedAt", verdicts: { freshness: "freshUntil" }, viewReadAt: HOST_PROBE_SOURCE },
+      providerRouting: [
+        { at: "observedAt", verdicts: { freshness: "freshUntil" }, viewReadAt: HOST_PROBE_SOURCE },
+        // W1-T18618: a newer policy refresh file replaces these and leaves the status file's `observedAt`.
+        { at: "policyObservedAt", fields: ["policyObservedAt", "modelHealth", "policy"], viewReadAt: HOST_PROBE_SOURCE },
+      ],
       accountUsage: GOVERNOR_READINGS.map(([state, at, ...rest]) => ({ at, fields: [state, at, ...rest], viewReadAt: HOST_PROBE_SOURCE })),
     },
+    // W1-T18618: the other parts come from files and ledger rows that name no time both sides carry: the pause and stop
+    // flags, the credits cutoff, a policy or ceiling override, the account file, the skills, a rotated ledger.
+    shadowPrevious: HOST_PROBE_SOURCE,
     shadowSources: { gauges: HOST_READINGS_SOURCE, selfMeasurement: HOST_READINGS_SOURCE },
     compute: () => {
       const held = viewBody();
