@@ -3896,6 +3896,11 @@ export async function refreshReviewSubjectInstallAsync(
   await Promise.all(escalations);
 }
 
+/** One commit by its sha. GitHub serves a commit that a pull request once held after its branch moves or is rewritten. */
+export async function fetchReviewCommit(repoDir: string, sha: string): Promise<void> {
+  await hostWorktreeGitAsync(repoDir, ["fetch", "--quiet", "--no-write-fetch-head", "origin", sha]);
+}
+
 /** Result of {@link materializeReviewWorktree}: either a usable path, or a
  * clean workspace (nothing left behind) plus the named reason it failed. */
 export type MaterializeReviewWorktreeResult =
@@ -4116,6 +4121,8 @@ export interface ReviewCommandDeps {
   /** W1-T2511: fetch before criteria resolution. {@link ReviewWorktreeDeps.fetch} uses the same
    * default, so materialization can repeat a successful fetch without another full fetch. */
   fetchHead?: (repoDir: string, prNumber: number, headSha?: string) => unknown;
+  /** W1-T18708: fetch one commit that the pull request may no longer hold. Default {@link fetchReviewCommit}. */
+  fetchCommit?: (repoDir: string, sha: string) => unknown;
   /** The CLI verb defaults to semantic through operatorReviewArgs; internal callers that pass no flag stay deterministic. */
   executionMode?: "deterministic" | "semantic";
   /** Providers to avoid on a re-admitted review after a reviewer-unavailable result. */
@@ -4617,17 +4624,23 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // carried from here to the record: a checkout moved during the review never stands in for the code that judged.
   const loadedAtStart = recordOnlyPath !== undefined ? (deps.loadedCodeSha ?? codeShaAtLoad)() : null;
   // W1-T15448: a shadow pinned to a head judges that head or nothing. GitHub can advance an open pull request after
-  // the live review it shadows posted, and this command reads the CURRENT head, so a moved head is declined unjudged.
+  // the live review it shadows posted, and this command reads the CURRENT head. W1-T18708: a comparison shadow then
+  // judges its own head, with that head's commit and diff, and records the comparison only. A record-only review, whose
+  // decision another host posts, still judges nothing.
   const pinnedHead = shadow ? flagValue(rest, CALIBRATION_HEAD_FLAG) : undefined;
+  const judgesMovedHead = pinnedHead !== undefined && /^[0-9a-f]{40}$/i.test(pinnedHead) && pinnedHead !== view.headRefOid && recordOnlyPath === undefined;
   if (pinnedHead !== undefined && pinnedHead !== view.headRefOid) {
     appendLedger(ledgerPathFor(loadConfigDep()), {
       run_id: runId, task_id: `PR-${view.number}`, lane: "review", step: reviewerShadowStep(REVIEW_SHADOW_HEAD_MOVED_STEP, true),
-      pr_number: view.number, pinned_head_sha: pinnedHead, current_head_sha: view.headRefOid,
+      pr_number: view.number, pinned_head_sha: pinnedHead, current_head_sha: view.headRefOid, judged: judgesMovedHead,
       ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId }),
     });
-    console.log(`rmd review: PR #${view.number} moved from ${pinnedHead} to ${view.headRefOid}; the pinned shadow judged nothing`);
-    exit.as("shadow-head-moved");
-    return 2;
+    if (!judgesMovedHead) {
+      console.log(`rmd review: PR #${view.number} moved from ${pinnedHead} to ${view.headRefOid}; the pinned shadow judged nothing`);
+      exit.as("shadow-head-moved");
+      return 2;
+    }
+    view.headRefOid = pinnedHead;
   }
   const startPhasesStep = reviewerShadowStep("review.start_phases", shadow);
   const inputDigest = reviewInputDigest(view.headRefOid, body);
@@ -4792,6 +4805,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const fetchHeadStartedAt = systemClock.now();
   try {
     await fetchHead(subjectRepoDir, view.number, view.headRefOid);
+    // A rewritten branch no longer holds the pinned commit, so it is fetched by its own sha.
+    if (judgesMovedHead) await (deps.fetchCommit ?? fetchReviewCommit)(subjectRepoDir, view.headRefOid);
     recordStartPhase("fetch_head", fetchHeadStartedAt);
   } catch (e) {
     recordStartPhase("fetch_head", fetchHeadStartedAt, e ?? "thrown");
@@ -5212,6 +5227,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     }
     const worktreePath = materialized.worktreePath;
     worktreeAwaitingReview = worktreePath;
+    if (judgesMovedHead && worktreePath === undefined) {
+      // The live review ran its proofs, so a keyword-only one is no comparison.
+      log("review.reviewer.skipped", { reason: "moved-head-unavailable", pr_url: view.url, pr_number: view.number, head_sha: view.headRefOid,
+        detail: materialized.failure.message });
+      exit.as("shadow-head-moved");
+      return 2;
+    }
     if (worktreePath !== undefined && recordedDecision === undefined) {
       const missing = await prepareReviewWorktreeDependencies(worktreePath, criteria, { owner, repo },
         (step, fields) => log(step, { pr_number: view.number, head_sha: view.headRefOid, ...fields }), signal);
@@ -5339,7 +5361,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             openTaskIds,
             ...(moverRemoval === undefined ? {} : { moverRemoval }),
             ...(shadow ? { shadow: true } : {}),
-            ...(recordOnlyPath === undefined ? {} : { diffSource: pinnedPrDiffSource({ owner, repo,
+            ...(recordOnlyPath === undefined && !judgesMovedHead ? {} : { diffSource: pinnedPrDiffSource({ owner, repo,
               baseSha: prBaseSha(raw), headSha: view.headRefOid,
               repoRoot, ...(deps.pinnedDiffExec === undefined ? {} : { exec: deps.pinnedDiffExec }) }) }),
             ...(calibrationCase ? { calibrationCase: true } : {}),

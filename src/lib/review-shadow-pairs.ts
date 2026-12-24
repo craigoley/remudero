@@ -46,7 +46,8 @@ const PAIRED_PROVIDER: Partial<Record<WorkerProviderId, WorkerProviderId>> = { c
 
 /** The shadow's own verdict row (W1-T10269), which this task's review.ts change gives per-criterion met values. */
 const SHADOW_VERDICT_STEP = `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEWER_SHADOW_VERDICT_STEP}`;
-/** `rmd review`'s row when a shadow pinned to a head finds its open pull request moved on: it judges nothing. */
+/** `rmd review`'s row when a shadow pinned to a head finds its open pull request moved on. `judged` says whether it
+ *  judged the pinned head all the same (W1-T18708); a record-only review judges nothing. */
 export const REVIEW_SHADOW_HEAD_MOVED_STEP = "review.shadow_head_moved";
 const SHADOW_HEAD_MOVED_STEP = `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEW_SHADOW_HEAD_MOVED_STEP}`;
 /** `rmd review`'s row when its reviewer threw: its `error` says why a shadow gave no verdict. */
@@ -172,18 +173,20 @@ export interface ShadowReviewOutcome {
   criteria: PairCriterion[] | null;
   costUsd: number | null;
   reason?: string;
+  /** The pull request held a newer head when this review started; it judged the paired head all the same. */
+  headMoved?: true;
 }
 
 /** The shadow's outcome from the rows it wrote under its attempt id: the W1-T12145 case result (the right head, the
  *  pinned model, a finished reviewer) plus the per-criterion met values its verdict row names. */
 export function shadowReviewOutcome(
-  live: Pick<PostedLiveReview, "headSha">,
+  live: Pick<PostedLiveReview, "headSha" | "criteria">,
   model: CalibrationModel,
   rows: readonly Row[],
   exit: { code: number | undefined; failure?: string },
 ): ShadowReviewOutcome {
   const moved = rows.findLast((r) => r.step === SHADOW_HEAD_MOVED_STEP);
-  if (moved !== undefined) {
+  if (moved !== undefined && moved.judged !== true) {
     return { verdict: null, criteria: null, costUsd: null,
       reason: `the pull request moved to ${String(moved.current_head_sha)} before the shadow started; no shadow judged the paired head` };
   }
@@ -191,7 +194,13 @@ export function shadowReviewOutcome(
   if (result.verdict === null) return { verdict: null, criteria: null, costUsd: result.costUsd, ...(result.reason === undefined ? {} : { reason: result.reason }) };
   const criteria = criteriaOf(rows.findLast((r) => r.step === SHADOW_VERDICT_STEP)?.criteria);
   if (criteria === undefined) return { verdict: null, criteria: null, costUsd: result.costUsd, reason: "the shadow verdict row names no per-criterion verdicts" };
-  return { verdict: result.verdict, criteria, costUsd: result.costUsd };
+  if (moved === undefined) return { verdict: result.verdict, criteria, costUsd: result.costUsd };
+  // The criteria of a pull request without a task are in its text, which can change with the head.
+  const claims = (side: readonly PairCriterion[]): string => JSON.stringify(side.map(({ claim }) => claim).sort());
+  if (claims(criteria) !== claims(live.criteria)) {
+    return { verdict: null, criteria: null, costUsd: result.costUsd, headMoved: true, reason: "the pull request's criteria changed after the live review" };
+  }
+  return { verdict: result.verdict, criteria, costUsd: result.costUsd, headMoved: true };
 }
 
 /** One criterion the two reviews read differently. */
@@ -242,6 +251,7 @@ export function shadowPairRow(
     shadow: {
       provider: admission.provider, model: admission.model, verdict: outcome.verdict, criteria: outcome.criteria,
       review_attempt_id: shadowAttemptId, cost_usd: outcome.costUsd, ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+      ...(outcome.headMoved ? { head_moved: true } : {}),
     },
     headroom_percent: admission.headroomPercent,
     disagreements: outcome.criteria === null ? null : criterionDisagreements(live.criteria, outcome.criteria),
