@@ -11375,6 +11375,11 @@ export function deterministicTimeoutSignature(logTail: string | undefined): stri
   const alsoFailsIsolated = bodies.some((b) => /^pure-test-pool: the pooled files also fail isolated/.test(b));
   const firstNotOk = bodies.map((b) => /^not ok \d+ - (.+?)(?:\s+# .*)?$/.exec(b)?.[1]).find((t) => t !== undefined && !/^failing tests:?$/.test(t));
   if (poolFailed && isolatedPassed && !alsoFailsIsolated) {
+    // W1-T17690: a file left unfinished after the recovery is the hang, so neither this shape nor the one below
+    // explains it. No line-order test: a shortened log lifts the pool's lines and that file's line to the top.
+    const unfinished = unfinishedTestFileReader();
+    for (const b of bodies) unfinished.push(b);
+    if (unfinished.only() !== undefined) return undefined;
     return `pool failure: ${firstNotOk ?? "pooled not ok"} fails pooled, passes isolated`;
   }
   if (firstNotOk !== undefined && bodies.some((b) => RUNNER_TIMEOUT_LINE.test(b))) {
@@ -24428,11 +24433,11 @@ export async function buildFixProgressInputWithHostedProofs(
   }
 }
 
-/** W1-T10818: a view that did not read the posted gates (`rmd fix`, an adopted head) gives the judge the plain list. */
-const pendingForJudge = (pr: OpenPrView): string[] | undefined => pr.judgePendingChecks ?? pr.pendingRequiredChecks;
+/** W1-T10818: a view that did not read the posted gates (an adopted head) gives the judge the plain list. */
+export const pendingForJudge = (pr: OpenPrView): string[] | undefined => pr.judgePendingChecks ?? pr.pendingRequiredChecks;
 
 /** W1-T10067: a `fix.progress_judged` row names the checks its input saw unreported. */
-const pendingChecksField = (input: { pendingChecks?: string[] }) => input.pendingChecks ? { pending_checks: input.pendingChecks } : {};
+export const pendingChecksField = (input: { pendingChecks?: string[] }) => input.pendingChecks ? { pending_checks: input.pendingChecks } : {};
 
 /** W1-T9297: a `fix.progress_judged` row records whether failure evidence was supplied, and how many checks it covered. */
 const failureEvidenceField = (input: { failureEvidence?: { supplied: boolean; checks?: readonly unknown[] };
@@ -41490,6 +41495,7 @@ import { utcDayWindowMs, utcWeekWindowMs } from "./time-window.js";
 import { spendRoleOf, spendAmountUsd } from "./spend-rows.js";
 import { clarificationAsk, renderClarificationAsk, type ClarificationAsk } from "./clarification-ask.js";
 import { isTaskShardName } from "./task-shard-name.js";
+import { unfinishedTestFileReader } from "./unfinished-test-file.js";
 import { sourceFilesATestReads } from "./affected-suites.js";
 import type { OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import {
@@ -42331,6 +42337,8 @@ export interface EscalationReconcileCandidate {
    *  today's close path byte-identical. */
   askType?: AskType;
   condition?: EscalationConditionEvidence;
+  /** W1-T18684: the task's own record says it was withdrawn or retired, and the issue asks only about that task. */
+  retirement?: TaskRetirementEvidence;
   /** The referent's state, derived by the caller via the #737/#741-corrected deriveStatus. */
   derived: {
     merged: boolean;
@@ -42431,6 +42439,40 @@ export interface EscalationConditionEvidence {
   personReplied?: boolean;
 }
 
+/** W1-T18684: why a question about a withdrawn or retired task has nothing left to decide. */
+export interface TaskRetirementEvidence {
+  reason: "withdrawn" | "retired";
+  supersededBy?: string;
+  /** True when any person commented on the issue, or the comments were not read. */
+  personReplied?: boolean;
+}
+
+/** Whether an escalation asks about `taskId` and nothing else, read off its title: `[CLASS] <id>: <id> ...` with no other
+ *  task id and no link. A title that leads with a pull request asks about that pull request, whoever built it. */
+export function escalationAsksOnlyAboutTask(title: string | undefined, taskId: string): boolean {
+  const [, referent, summary = ""] = /^\[[^\]]+\] ([A-Za-z0-9-]+): (.+)$/s.exec(title ?? "") ?? [];
+  if (referent !== taskId || /^[A-Za-z0-9-]+/.exec(summary)?.[0] !== taskId || summary.includes("://")) return false;
+  return [...summary.matchAll(/\b[A-Z][A-Z0-9]*-T\d+\b/g)].every((id) => id[0] === taskId);
+}
+
+/** The retirement that settles an escalation: the record says so, nobody replied, and the task's own state is no answer. */
+export function escalationTaskRetired(c: EscalationReconcileCandidate): TaskRetirementEvidence | undefined {
+  if (c.derived.merged || c.derived.closed || c.derived.indeterminate) return undefined;
+  return c.retirement?.personReplied === false ? c.retirement : undefined;
+}
+
+/** The close comment for {@link escalationTaskRetired}: names the task, what its record says and its successor. */
+export function renderTaskRetiredCloseComment(c: EscalationReconcileCandidate, retired: TaskRetirementEvidence): string {
+  const successor = retired.supersededBy === undefined ? "" : ` Its record names **${retired.supersededBy}** as the task that takes over.`;
+  return [
+    `Closed by the escalation-lifecycle reconciler (W1-T18684): the task was ${retired.reason}.`,
+    "",
+    `The plan record of **${c.taskId}** says \`retirement: ${retired.reason}\`, so it is not built and this question has nothing left to decide.${successor}`,
+    "",
+    "_Nobody answered this question here. If the task should come back, change its record; if the question still stands, reopen it._",
+  ].join("\n");
+}
+
 /** The checks a metadata-only clarification escalation names, or undefined when they cannot be read exactly. */
 export function escalationNamedChecks(body: string | undefined): string[] | undefined {
   const lists = [...(body ?? "").matchAll(/metadata-only required checks (.+?) need title\/body repair/g)].map((m) => m[1]!);
@@ -42497,7 +42539,8 @@ export async function runEscalationReconcile(
     }
     // STILL LIVE: the referent is neither merged nor closed-without-merging — leave the escalation untouched (an open PR, or a task with no PR yet, is a live decision).
     const cleared = escalationConditionCleared(c);
-    if (!c.derived.merged && !c.derived.closed && !cleared) {
+    const retired = cleared ? undefined : escalationTaskRetired(c);
+    if (!c.derived.merged && !c.derived.closed && !cleared && !retired) {
       results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
       continue;
     }
@@ -42516,6 +42559,7 @@ export async function runEscalationReconcile(
     // Action-typed and untyped (the legacy pre-W1-T346 corpus) issues keep today's comment.
     const comment = cleared
       ? renderConditionClearedCloseComment(c, cleared)
+      : retired ? renderTaskRetiredCloseComment(c, retired)
       : c.askType === "question" ? renderMootedCloseComment(c) : renderReconcileCloseComment(c);
     try {
       await deps.closeIssue(c.issueUrl, comment);
@@ -42530,7 +42574,7 @@ export async function runEscalationReconcile(
       continue;
     }
     // W1-T162: name the resolution kind in the ledger too, not just the GitHub comment — "merged" (or a task credited via correction) vs. "closed" (closed without merging).
-    const resolution = c.derived.merged ? "merged" : c.derived.closed ? "closed" : "condition-cleared";
+    const resolution = c.derived.merged ? "merged" : c.derived.closed ? "closed" : retired ? "task-retired" : "condition-cleared";
     const prUrl = cleared ? cleared.prUrl : c.derived.prUrl;
     const prNumber = cleared ? cleared.prNumber : c.derived.prNumber;
     appendLine(deps.ledgerPath, {
@@ -42543,6 +42587,7 @@ export async function runEscalationReconcile(
       pr_number: prNumber,
       source: c.derived.source,
       ...(cleared ? { head_sha: cleared.head, checks: cleared.checks } : {}),
+      ...(retired ? { retirement: retired.reason } : {}),
     });
     log("sweep.escalation_closed", {
       issue_url: c.issueUrl,

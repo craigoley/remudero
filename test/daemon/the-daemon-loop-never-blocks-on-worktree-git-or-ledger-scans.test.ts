@@ -7,7 +7,7 @@ import { join } from "node:path";
 import v8 from "node:v8";
 import test, { type TestContext } from "node:test";
 import type { Config } from "#src/lib/config-schema.js";
-import { startLoopStallProfiler } from "#src/lib/loop-stall-profiler.js";
+import { LOOP_STALL_PROFILE_ONSET_MS, startLoopStallProfiler } from "#src/lib/loop-stall-profiler.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { readLedgerLines, taskAttributableLifetimeDispatches } from "#src/lib/status.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -208,6 +208,17 @@ function holdTheLoop(ms: number): void {
 const stallOf = (rows: Row[], atLeastMs: number): Row | undefined =>
   rows.find((r) => r.step === "daemon.loop_stall_profile" && Number(r.lag_ms) >= atLeastMs);
 
+/** Whether a profile began while its stall still ran. The onset is fixed, but opening the inspector session is not:
+ *  a loaded CI runner took 2.2 s of a 5 s stall (#23733, #23744). A profile that waits for the learned bound covers none. */
+const beganDuringTheStall = (unprofiledMs: number, lagMs: number): boolean => unprofiledMs < lagMs * 0.75;
+
+test("a profile that began late on a slow runner counts as begun, and one that waited out its stall does not", () => {
+  assert.equal(LOOP_STALL_PROFILE_ONSET_MS, 1_000, "the onset itself stays short and fixed");
+  assert.equal(beganDuringTheStall(2_230, 5_400), true);
+  assert.equal(beganDuringTheStall(5_000, 5_400), false);
+  assert.equal(beganDuringTheStall(100_000, 5_400), false);
+});
+
 test("W1-T12753 criterion 6: a 5 s stall under a 100 s learned bound is profiled from a short fixed onset", async () => {
   const rows: Row[] = [];
   const profiler = startLoopStallProfiler();
@@ -219,8 +230,8 @@ test("W1-T12753 criterion 6: a 5 s stall under a 100 s learned bound is profiled
     holdTheLoop(5000);
     const row = await waitFor(() => stallOf(rows, 4000));
     assert.equal(row.bound_ms, 100_000);
-    assert.ok(Number(row.unprofiled_ms) < 2000, `unprofiled_ms ${row.unprofiled_ms}`);
     assert.ok(Number(row.lag_ms) >= 4000, `lag_ms ${row.lag_ms}`);
+    assert.ok(beganDuringTheStall(Number(row.unprofiled_ms), Number(row.lag_ms)), `unprofiled_ms ${row.unprofiled_ms} of lag ${row.lag_ms}`);
     const frames = row.top_frames as Array<{ function: string }>;
     assert.ok(frames.some((frame) => frame.function === "spinPastTheOnset"), JSON.stringify(frames));
   } finally {

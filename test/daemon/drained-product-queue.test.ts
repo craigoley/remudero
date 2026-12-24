@@ -76,7 +76,7 @@ function fixture(t: TestContext) {
     ledgerPath, freshTree: (action) => action({ path: engineRoot, sha: "e".repeat(40) }), spawn: spawnImpl,
   });
   const wire = (over: Partial<Parameters<typeof daemonDrainedQueueDeps>[0]> = {}) => daemonDrainedQueueDeps({
-    target, explicitPlan: false, engineRoot, root, checkout, ledgerPath, operatorUserIds: () => [OPERATOR],
+    target, explicitPlan: false, engineRoot, root, checkout, ledgerPath, operatorUserIds: () => [OPERATOR], plays: { readJson: async () => ({ artifacts: [] }) },
     gateway: gateway(spawnChild), expandGateway: () => gateway(planExpandSpawn(spawnChild) as never),
     operation: {
       provider: { async read() { return { state: "found" as const, repository: { id: ID, ...repository, defaultBranch: "main", visibility: "public" as const } }; } },
