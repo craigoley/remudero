@@ -889,7 +889,9 @@ const RESOLVABILITY_DIALECT_RE = /^(unit test|grep-absent|grep):\s*([\s\S]*)$/i;
 
 /** Shared narrative bounds for {@link looksLikeScenarioNarrative} and generated proof docs
  *  (scripts/generate-proof-dialect.mjs, test/proof-dialect-doc.test.ts; W1-T2762).
- */
+ *  KIND: BACKSTOP (W1-T1266): only consulted after {@link PROOF_PAYLOAD_SHAPES} fails, separating
+ *  single titles from narratives. Cannot refuse a shape the primary control admits. The second
+ *  caller uses the same bounds to suppress duplicate proof-dialect warnings. */
 export const SCENARIO_NARRATIVE_BOUNDS = {
   /** This many commas or more, alone, reads as a multi-clause narrative. */
   commasToRefuseAlone: 2,
