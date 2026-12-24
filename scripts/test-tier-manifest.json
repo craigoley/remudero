@@ -1,7 +1,8 @@
 {
   "thresholdMs": 5000,
   "isolatedSlowFiles": [
-    "test/infra/the-fifteen-clock-drift-suites-pass-a-seven-day-shift.test.ts"
+    "test/infra/the-fifteen-clock-drift-suites-pass-a-seven-day-shift.test.ts",
+    "test/infra/the-longest-clock-drift-suites-pass-whole-at-the-sweep-shift.test.ts"
   ],
   "files": {
     "test/a-backlog-edit-of-a-judged-machine-record-goes-back-to-the-judge.test.ts": 460,
@@ -922,7 +923,7 @@
     "test/a-refused-green-merge-records-why-and-reruns-a-stale-check.test.ts": 3400,
     "test/a-refused-host-resource-filing-is-not-offered-again-unchanged.test.ts": 600,
     "test/a-refused-merge-start-escalates-in-the-same-rung.test.ts": 70,
-    "test/a-refused-pr-open-names-its-branch.test.ts": 200000,
+    "test/a-refused-pr-open-names-its-branch.test.ts": 110000,
     "test/a-refused-proof-prime-fails-closed-with-a-generation-receipt.test.ts": 4300,
     "test/a-refused-push-is-not-an-unreachable-origin.test.ts": 190,
     "test/a-refused-recycle-retries-when-its-blockers-settle.test.ts": 2200,
@@ -2415,6 +2416,7 @@
     "test/daemon/a-retired-daemon-starts-no-new-sweep-after-its-drain-release.test.ts": 6800,
     "test/daemon/a-retired-daemon-starts-no-review-refill.test.ts": 29,
     "test/daemon/a-review-outlives-the-daemon-that-started-it.test.ts": 10000,
+    "test/daemon/a-revised-registry-selection-invalidates-shell-observations.test.ts": 260000,
     "test/daemon/a-run-past-every-recorded-length-never-holds-reviews-in-a-recycle-wait.test.ts": 1800,
     "test/daemon/a-run-that-recorded-its-own-failure-ends-its-lane-not-the-daemon.test.ts": 6200,
     "test/daemon/a-run-with-unreadable-check-identity-ends-its-lane-not-the-daemon.test.ts": 1800,
@@ -3381,6 +3383,7 @@
     "test/github/a-baseline-only-refresh-is-judged-on-the-merged-tree.test.ts": 53000,
     "test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts": 9800,
     "test/github/a-branch-newer-than-its-closed-pull-request-is-kept.test.ts": 10000,
+    "test/github/a-build-hands-its-self-check-and-papercuts-on-before-its-pr-opens.test.ts": 90000,
     "test/github/a-cli-gh-read-floor-follows-the-measured-secondary-limit.test.ts": 1700,
     "test/github/a-codeql-configuration-not-found-head-github-never-re-judges-is-escalated-once.test.ts": 3000,
     "test/github/a-codeql-configuration-not-found-warning-is-captured-and-re-observed-not-fixed.test.ts": 2500,
@@ -3813,10 +3816,11 @@
     "test/infra/the-deny-floor-routes-only-an-actual-gh-invocation.test.ts": 4200,
     "test/infra/the-entrypoint-reads-its-second-stage-from-the-checkout.test.ts": 4100,
     "test/infra/the-evidence-storage-fixture-passes-under-a-group-writable-umask.test.ts": 1800,
-    "test/infra/the-fifteen-clock-drift-suites-pass-a-seven-day-shift.test.ts": 360000,
+    "test/infra/the-fifteen-clock-drift-suites-pass-a-seven-day-shift.test.ts": 195000,
     "test/infra/the-host-cleanup-log-is-rotated.test.ts": 4800,
     "test/infra/the-lane-target-charges-a-new-lane-its-typical-peak.test.ts": 390,
     "test/infra/the-lane-target-row-says-what-its-projection-is-made-of.test.ts": 370,
+    "test/infra/the-longest-clock-drift-suites-pass-whole-at-the-sweep-shift.test.ts": 190000,
     "test/infra/the-plan-reconcile-reads-credited-merges-by-sha.test.ts": 2300,
     "test/infra/the-registry-shell-fixture-never-reads-the-host-tunnel-token.test.ts": 180,
     "test/infra/the-shared-storage-fixtures-pass-under-a-sticky-shared-tmpdir.test.ts": 3600,
@@ -5314,7 +5318,7 @@
     "test/security-scans-run-when-their-inputs-change.test.ts": 6,
     "test/selected-registry-mode-consumers.test.ts": 1400,
     "test/selected-registry-serve-consumers.test.ts": 12000,
-    "test/selected-registry-shell-consumers.test.ts": 470000,
+    "test/selected-registry-shell-consumers.test.ts": 215000,
     "test/selector-shadow-pass-runs-its-sync-work-off-the-loop.test.ts": 13000,
     "test/self-path-proof-discrimination.test.ts": 1,
     "test/self-sync-branch-guard.test.ts": 24000,
