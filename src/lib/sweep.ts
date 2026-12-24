@@ -12247,6 +12247,37 @@ function aggregatorRedBecauseOfShard(name: string, failures: readonly CiFailure[
   );
 }
 
+/** W1-T15123: the ledger step of a blocked_ci stand-down whose every ci-shard tsc diagnostic names a file the PR did not change. */
+export const CI_SHARD_UNOWNED_RED_STEP = "sweep.ci_shard_unowned_red.stood_down";
+
+const TSC_DIAGNOSTIC_PATH = /([^\s()]+\.[cm]?[jt]sx?)(?:\(\d+,\d+\)|:\d+:\d+)\s*:?\s*-?\s*error TS\d{4}\b/g;
+const NON_TSC_TEST_RED = /AssertionError|(?:^|\n)\s*not ok\s+\d+|# fail\s+[1-9]/i;
+
+/** W1-T15123: when EVERY failing ci-shard names tsc diagnostics and none names a file this PR changed, the first such
+ *  check and unowned path — a fix round cannot touch that file, so it would spend a strike on an unowned red. `undefined`
+ *  keeps the prior dispatch path: no changed-file list, a failing check that is not a ci-shard, a shard log with no parsable
+ *  tsc diagnostic or with a test failure beside it, or any diagnostic naming a changed file. */
+export function ciShardRedNamingNoOwnedFile(
+  failures: readonly CiFailure[],
+  changedFiles: readonly string[] | undefined,
+): { check: string; path: string } | undefined {
+  if (changedFiles === undefined || changedFiles.length === 0) return undefined;
+  const normalize = (path: string) => path.replace(/^(?:\.\/)+/, "");
+  const owned = new Set(changedFiles.map(normalize));
+  const aggregators = new Set([CI_GATE_CHECK_NAME, ...CI_MATRIX_AGGREGATORS.map((a) => a.aggregator)]);
+  const shards = failures.filter((f) => !aggregators.has(f.name));
+  let first: { check: string; path: string } | undefined;
+  for (const failure of shards) {
+    if (!CI_MATRIX_AGGREGATORS.find((a) => a.aggregator === "ci")!.constituent.test(failure.name)) return undefined;
+    const text = failure.logTail ?? "";
+    if (NON_TSC_TEST_RED.test(text)) return undefined;
+    const paths = [...text.matchAll(TSC_DIAGNOSTIC_PATH)].map((m) => normalize(m[1]!));
+    if (paths.length === 0 || paths.some((path) => owned.has(path))) return undefined;
+    first ??= { check: failure.name, path: paths[0]! };
+  }
+  return first;
+}
+
 /** The rollup a still-pending PR's evidence is read from: each red required check, plus the matrix
  *  checks of every red aggregator among them, so the failing shard's own log is the one read. */
 export function earlyRedEvidenceRollup<T extends RollupCheckEntry>(
@@ -17852,7 +17883,7 @@ export async function buildRefreshValueGate(
     const repairNeeded = facts.repairNeeded || path === "base-red" || path === "plan-repair";
     const ciInFlight = view.checksState === "pending" || liveCiInFlight;
     const value = decideRefresh({ path, overlap: facts.overlap, overlapFiles: facts.files, repairNeeded, strict, ciInFlight,
-      judge, queueDepth, benefitWeight, ciMinutes });
+      passed: view.reviewState === "success", judge, queueDepth, benefitWeight, ciMinutes });
     return { facts, ciInFlight, value };
   };
   const { holds: redHolds, unread: holdUnread } = inert ? { holds: new Map<number, RedRefreshHold>(), unread: new Map<number, string>() }
@@ -35128,6 +35159,19 @@ async function runSweepPinned(
               // W1-T8041: no requeue arm took this pass, so an unavailable rerun stands down exactly as it did before.
               if (unavailableRerunStandDown !== undefined) {
                 standDownReason = unavailableRerunStandDown;
+                break;
+              }
+              // W1-T15123: a ci-shard tsc red naming only files this PR did not change is not the PR's own red — a fix round cannot touch the
+              // named file, so it would spend a strike on nothing. One row per head names the check and the unowned path; no round opens.
+              const unownedShardRed = isBlockedCi(pr) ? ciShardRedNamingNoOwnedFile(ciFailuresForFix, pr.changedFiles) : undefined;
+              if (unownedShardRed !== undefined) {
+                if (!ledgerLines.some((line) => line.step === CI_SHARD_UNOWNED_RED_STEP && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
+                    line.check_name === unownedShardRed.check)) {
+                  appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: CI_SHARD_UNOWNED_RED_STEP, pr_number: pr.prNumber,
+                    head_sha: pr.headSha, check_name: unownedShardRed.check, unowned_path: unownedShardRed.path });
+                }
+                acted = false;
+                standDownReason = `${unownedShardRed.check} fails on ${unownedShardRed.path}, a file this PR did not change — no fix dispatched or strike spent`;
                 break;
               }
               const reproductionFiles = baseReproductionFiles(ciFailuresForFix);

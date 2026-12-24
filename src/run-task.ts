@@ -1502,10 +1502,12 @@ import { flushThenExit, outliveReader } from "./lib/flush-exit.js";
 import {
   DEFAULT_OVERLAP_WARNING_POLICY,
   declarationCountsByPath,
+  intersectingEntries,
   rareOverlapWarnings,
   type OpenPrFileScope,
   type RareOverlapWarning,
 } from "./lib/dispatch-overlap.js";
+import { planTasksNaming, planTextTaskIds } from "./lib/plan-text-scan.js";
 import type { DuplicateCorpusEntry } from "./lib/knowledge-dedup.js";
 import {
   addedExportsFromPatch,
@@ -12843,8 +12845,7 @@ export async function taskIdDestinationSnapshot(
       .split("\n").filter(path => path === "plan/tasks.yaml" || /^plan\/tasks\.d\/[^/]+\.ya?ml$/.test(path));
     if (!paths.includes("plan/tasks.yaml")) throw new Error("missing plan");
     const texts = await readBlobsAtRefAsync((args, input, opts) => run(destination.checkoutDir, args, input, opts), commit, paths);
-    const tasks = texts.flatMap(text => parseTasksFromYaml(text, "plan destination", undefined, {}, "preserve-external"));
-    const ids = tasks.map(task => task.id);
+    const ids = texts.flatMap(text => planTextTaskIds(text, "plan destination"));
     if (new Set(ids).size !== ids.length) throw new Error("duplicate task id");
     stage = "pulls";
     const pulls = await fetchBoardPrsRestAsync(destination.owner, destination.repo, async args => checks.destinationPrFetch ? await checks.destinationPrFetch(args) : await ghJsonAsync(args), undefined, "open");
@@ -16363,14 +16364,17 @@ export function overlapWarningLinesFor(
 ): string[] {
   if (candidateFiles.length === 0) return [];
   try {
-    const plan = (deps.plan ?? loadPlan)(planPath);
-    const counts = declarationCountsByPath(plan.tasks);
+    const given = deps.plan?.(planPath);
     const scopes = (deps.scopes ?? ((o, r) => openPrFileScopes(o, r)))(owner, repo);
+    // W1-T18554: only paths an open PR shares are scored, so only records naming one of those are parsed for the counts.
+    const plan = given ? { tasks: given.tasks, total: given.tasks.length }
+      : planTasksNaming(planPath, scopes.flatMap((scope) => intersectingEntries(candidateFiles, scope.files ?? [])));
+    const counts = declarationCountsByPath(plan.tasks);
     const warnings = rareOverlapWarnings(
       { files: [...candidateFiles] },
       scopes,
       counts,
-      plan.tasks.length,
+      plan.total,
       DEFAULT_OVERLAP_WARNING_POLICY,
     );
     return rareOverlapWarningLines(warnings);
@@ -16431,7 +16435,7 @@ export function declaredFilesForFiledIds(planPath: string, ids: readonly string[
   try {
     const wanted = new Set(ids);
     const files = new Set<string>();
-    for (const task of (deps.plan ?? loadPlan)(planPath).tasks) {
+    for (const task of deps.plan ? deps.plan(planPath).tasks : planTasksNaming(planPath, ids).tasks) {
       if (!wanted.has(task.id)) continue;
       for (const f of task.files ?? []) {
         const trimmed = String(f).trim();
@@ -24602,13 +24606,13 @@ export async function readUsageSnapshotPreferSdk(
  * The shared, synchronous half of a usage probe: materialise the stable probe home and build the
  * worker env. THROWS on failure — the caller owns the `"spawn"` try (see {@link readUsageSnapshot}).
  */
-function prepareUsageProbeEnv(config: Config, onUnreadable: UsageProbeFailureSink): Record<string, string> {
+function prepareUsageProbeEnv(config: Config, onUnreadable: UsageProbeFailureSink, platform?: string): Record<string, string> {
   const realHome = process.env.HOME ?? homedir();
   // A stable, non-per-call home (never a fresh `perRunWorkerHomeDir` per read) so
   // repeated probe reads reuse — and idempotently refresh — one materialized directory rather than littering `worker-home-*` siblings on every tick.
   const workerHome = perRunWorkerHomeDir(workerHomeDir(config), "usage-probe");
   const workerKeychainPath = workerKeychainPaths(join(config.root, "state")).keychainPath;
-  const home = materializeWorkerHome({ workerHome, realHome, workerKeychainPath });
+  const home = materializeWorkerHome({ workerHome, realHome, workerKeychainPath, platform });
   // A grant that FAILED is not a grant that was OPTIONAL. The absent-target skip stays silent
   // (several grants are legitimately unavailable), but a target that EXISTS and could not be
   // reached is a lost capability — and it is why this probe read `stage: "parse"` 33 times out
@@ -24636,11 +24640,12 @@ export function readUsageSnapshot(
   config: Config,
   runUsageProbe: UsageProbeRunner = defaultUsageProbeRunner,
   onUnreadable: UsageProbeFailureSink = (stage, reason, shape) => ledgerUsageProbeFailure(config, stage, reason, shape),
+  platform?: string,
 ): UsageSnapshot | undefined {
   let out: string;
   // ── SPAWN. Its own try, ending at the probe call — see the two-try note below. ───────────
   try {
-    const env = prepareUsageProbeEnv(config, onUnreadable);
+    const env = prepareUsageProbeEnv(config, onUnreadable, platform);
     out = runUsageProbe(config.claudeBin, ["-p", "/usage"], {
       encoding: "utf8",
       env,
@@ -40263,7 +40268,7 @@ async function approveBatchCommand(
                 });
                 if (block) idBlocks.push(block);
                 const reserveFrom = block?.ids[0] ?? startId;
-                const batchReserver = gatedRemoteRefReserver({ lane: "approve-batch", log, run: batchRun });
+                const batchReserver = gatedRemoteRefReserver({ lane: "approve-batch", log, filingBranch: branch, run: batchRun });
                 const remote = withIdReservationLogging(
                   log,
                   "approve.id_reservation_failed",

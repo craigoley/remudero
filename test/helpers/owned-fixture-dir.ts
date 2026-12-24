@@ -1,4 +1,5 @@
-import { lstatSync, rmSync } from "node:fs";
+import { lstatSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import type { TestContext } from "node:test";
 import { makeTempDir } from "../../src/lib/tmp.js";
 import { retainFixture } from "../setup/retained-fixtures.js";
@@ -24,7 +25,10 @@ export function ownedFixtureDir(scope: FixtureScope, kind: string) {
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
       if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== pin.dev ||
           current.ino !== pin.ino || current.uid !== pin.uid) throw new Error(`fixture identity changed; retained ${dir}`);
-      rmSync(dir, { recursive: true, force: true });
+      // A worker thread the scope cannot await may still save a file here, which reads as ENOTEMPTY
+      // (serve's analytics worker, #23725). Its last write ends in milliseconds, so removal retries.
+      // Not rmSync: Node 24.24 rounds its retryDelay down to whole seconds, so 100 ms never waits.
+      await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     } catch (error) {
       retainFixture(dir, "fixture disposal failed or writer closure is unproven");
       throw error;

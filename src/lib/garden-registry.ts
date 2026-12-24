@@ -328,7 +328,9 @@ const sameInterval = (intervalMs: number) => intervalMs;
 
 /** The flow garden reports once a UTC day; an hourly due probe finds the new day without a child per poll. */
 const FLOW_DUE_PROBE_INTERVAL_MS = 60 * 60 * 1000;
-const PAPERCUTS_DEFERRAL_RETRY_MS = 5 * 60_000;
+/** How soon a pass refused at admission asks again. A garden's first ask after a restart ranks as brand new; its real
+ *  wait counts from the second (W1-T18671), so that second ask must not wait for an hourly timer another restart resets. */
+export const DEFERRAL_RETRY_MS = 5 * 60_000;
 
 /** Recover the efficiency pass's measured history and filings if its local state is lost. */
 export function efficiencyReceipts(rows: readonly Record<string, unknown>[]) {
@@ -516,6 +518,8 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
   const signal = { stopped: false };
   let running = false;
   let lastStartMs = -Infinity;
+  /** The gap the last start imposes: the schedule's own after a pass that ran, the retry delay after a refused ask. */
+  let minGapMs = schedule.minIntervalMs;
   let reportedBucket: number | undefined;
   let idleBucket: number | undefined;
   let deferredRetry: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
@@ -532,7 +536,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     catch { wiring.log("garden.telemetry_failed", { name, reason: "observer-failed" }); }
   };
   const nextRegularCheck = (now: number): number => {
-    const earliest = Math.max(now, lastStartMs + schedule.minIntervalMs);
+    const earliest = Math.max(now, lastStartMs + minGapMs);
     const ticks = Math.max(1, Math.ceil((earliest - timerAnchorMs) / timerIntervalMs));
     const next = timerAnchorMs + ticks * timerIntervalMs;
     return next <= now ? next + timerIntervalMs : next;
@@ -563,6 +567,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     running = true;
     const startedMs = clock.now();
     lastStartMs = startedMs;
+    minGapMs = schedule.minIntervalMs;
     periodFirstAskMs ??= startedMs; // a deferred re-ask of the same due period does not open a new one
     const passId = randomUUID();
     let admittedMs: number | undefined;
@@ -595,7 +600,9 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       const finishedMs = clock.now();
       let dueIntervalMs: number | undefined;
       if (deferred) {
-        scheduleDeferredRetry(finishedMs);
+        // Refused before any child started: only the retry delay holds the next ask.
+        minGapMs = Math.min(schedule.minIntervalMs, DEFERRAL_RETRY_MS);
+        scheduleRetry(finishedMs, DEFERRAL_RETRY_MS);
       } else {
         if (lastCompletionMs !== undefined && periodFirstAskMs !== undefined) {
           dueIntervalMs = Math.max(0, periodFirstAskMs - lastCompletionMs);
@@ -658,7 +665,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     runPass(bucket, hourly);
   };
   const tick = (): void => {
-    if (running || signal.stopped || clock.now() - lastStartMs < schedule.minIntervalMs) return;
+    if (running || signal.stopped || clock.now() - lastStartMs < minGapMs) return;
     clearDeferredRetry();
     const bucket = gardenLedgerBucket(clock);
     const hourly = schedule.hourly && bucket !== reportedBucket;
@@ -697,10 +704,6 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
     }, delayMs);
     timer.unref?.();
     deferredRetry = { at, timer };
-  };
-  const scheduleDeferredRetry = (finishedMs: number): void => {
-    // Re-ask for the same due period after boot pressure eases, without moving the hourly timer.
-    if (name === "papercuts") scheduleRetry(finishedMs, PAPERCUTS_DEFERRAL_RETRY_MS);
   };
   tick();
   const timer = setInterval(tick, timerIntervalMs);

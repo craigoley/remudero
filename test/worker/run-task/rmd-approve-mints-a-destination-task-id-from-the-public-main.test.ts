@@ -165,6 +165,23 @@ test("W1-T13050 criterion 2: the batch form mints two different ids above origin
   }
 });
 
+test("W1-T18635 criterion 1: a grouped approval files with main checked out in the public clone, and its ids name its own branch", async (t) => {
+  const w = world(t, { kinds: ["task"], ids: ["P-A", "P-B"] });
+  // The fleet host's clone sits on main. A detached clone, as above, hides a reservation that names no branch.
+  w.publicClone.git("checkout", "--quiet", "--detach");
+  w.publicClone.git("-C", w.publicCheckout, "checkout", "--quiet", "main");
+  await w.approve(["P-A", "P-B"]);
+  assert.equal(errors(w).length, 0, JSON.stringify(errors(w)));
+  const ids = minted(w);
+  assert.equal(ids.length, 2);
+  const branches = w.runBranches(w.opsOrigin);
+  assert.equal(branches.length, 1, "both findings go to the destination on one branch");
+  for (const id of ids) {
+    const holder = w.publicOrigin.git("show", "--no-patch", "--format=%B", `refs/rmd-id/${id}`);
+    assert.ok(holder.includes(`branch=${branches[0]} `), `${id} is held by ${holder}`);
+  }
+});
+
 test("W1-T13050 criterion 3: the approve leaves the public clone's HEAD, branch and working tree as it found them", async (t) => {
   const w = world(t, { kinds: ["task"], ids: ["P-SAME"] });
   const before = cloneState(w);
