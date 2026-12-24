@@ -393,6 +393,12 @@ async function fixSuiteTap(root: string, suite: string, remaining: () => number,
   }
 }
 
+/** W1-T18453: what the writer of an unpushed commit is told when that commit fails the typecheck. */
+const typecheckRepairLines = (detail: string): string[] => ["",
+  "YOUR COMMIT IS NOT PUSHED YET: it fails the typecheck (typecheck-red).", detail,
+  "Fix these type errors now, inside the same files contract, without removing tests or weakening assertions.",
+  "End with the same FIX_OUTCOME and COMMIT_MESSAGE lines."];
+
 /** Typecheck the exact push candidate, then compare failures against a separate checkout of the start head. */
 async function checkFixRoundPreflight(worktree: string, start: string, head: string, onSuitesStart: (count: number) => void,
   headGuard: { branch: string; startHead: string; unread: (reason: string) => void },
@@ -7161,17 +7167,80 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       strikes = attempt;
       logFixDone(undefined, "commit_refused");
     };
-    const refuseRedCandidate = async (head: string | undefined, scopeTypecheck?: PartialRepairTypecheck): Promise<boolean> => {
+    // W1-T18453: before a typecheck-red refusal, the writer that made the commit gets its diagnostics once, in session.
+    // `undefined` leaves the refusal standing; "refused" means the repair commit was itself refused and recorded.
+    const healRedTypecheck = async (head: string, detail: string): Promise<{ head: string } | "refused" | undefined> => {
+      if (!fixResult.sessionId || fixResult.isError) return undefined;
+      try {
+        const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-typecheck`,
+          systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
+        const turn = await settledFollowUpSpawn(learnedArms, turnReceipt, host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
+          ...fixArgs, promptTemplate: undefined, prompt: [prompt, ...typecheckRepairLines(detail)].join("\n"),
+          resumeSessionId: fixResult.sessionId, continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
+        }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
+        if (turn.kind !== "spawned" || turn.result.notStarted !== undefined) return undefined;
+        const result = deps.account(turn.result);
+        additionalFixCostUsd += result.costUsd ?? 0;
+        const report = workerTranscript(result);
+        const answered = anchoredFixOutcome(report);
+        if (answered !== undefined && answered.kind !== "FIXED") return undefined;
+        if (fixHarnessOwnsGit && fixLeftEdits()) {
+          await (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
+            harnessOwnsGit: true, commitCount: 0, ...(opts.guardRoundHead ? { priorHeadSha: head, branch: opts.branch } : {}),
+            report, worktreePath: opts.worktreePath, declaredPaths: [...fixDeclaredPaths, ...ownRows],
+            acceptance: opts.task.acceptance, admitTests: admitFixTests, assignmentId: result.selectionAssignmentId,
+            prTaskId: readPrTaskId,
+            derivedCommit: derivedFixCommit(unmet[0]?.claim ?? opts.task.title, opts.prUrl), log: deps.log, say: deps.say,
+          });
+        }
+        const repaired = (await hostWorktreeGitAsync(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
+        if (repaired === head) return undefined;
+        const renamed = await checkRoundRename("HEAD");
+        if (renamed) {
+          refuseRename(renamed);
+          return "refused";
+        }
+        if (await refuseRemovedProofAssertionsForNextStrike(repaired)) return "refused";
+        return { head: repaired };
+      } catch (error) {
+        // A repair turn that threw repaired nothing: `undefined` keeps the typecheck-red refusal, which records the diagnostics.
+        deps.say(`fix rung: the typecheck repair turn failed; refusing ${head.slice(0, 12)}: ${String(error).slice(0, 500)}`);
+        return undefined;
+      }
+    };
+    const refuseRedCandidate = async (head: string | undefined, scopeTypecheck?: PartialRepairTypecheck,
+      heal?: typeof healRedTypecheck): Promise<boolean> => {
       // A refused, unpublished commit stays in the checkout for the next worker to repair. Keep comparing
       // against the start before that commit so its newly red tests cannot become the retry's baseline.
       const start = preflightRefusedBaseSha ?? roundStartHeadSha;
       if (!head || head === start) return false;
-      const result = await checkFixRoundPreflight(opts.worktreePath, start, head,
-        suiteCount => deps.log("fix.preflight_started", { round_id: roundId, suite_count: suiteCount, head_sha: head, start_head_sha: start }),
+      const preflight = (sha: string) => checkFixRoundPreflight(opts.worktreePath, start, sha,
+        suiteCount => deps.log("fix.preflight_started", { round_id: roundId, suite_count: suiteCount, head_sha: sha, start_head_sha: start }),
         { branch: opts.branch, startHead: preflightStartHead,
           unread: reason => deps.log("fix.gate_read_error", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, reason }) },
         opts.fixPreflightBudgetMs,
         scopeTypecheck, opts.partialRepairTypecheck);
+      let result = await preflight(head);
+      if (heal && result.outcome === "refused" && result.reason === "typecheck-red") {
+        const fields = { round_id: roundId, strike: attempt, head_sha: priorHeadSha, candidate_head_sha: head };
+        const healed = await heal(head, result.detail);
+        if (healed === "refused") {
+          preflightRefusedBaseSha = start;
+          return true;
+        }
+        if (healed) {
+          head = healed.head;
+          expectedHeadShaForPush = head;
+          result = await preflight(head);
+          // The acceptance run measured the commit the repair replaced.
+          if (result.outcome !== "refused" && outcome?.kind === "FIXED") {
+            workerProofResults = await runWorkerAcceptanceProofs({ worktreePath: opts.worktreePath, headSha: head,
+              criteria: unmet }, opts.workerProofIo);
+          }
+        }
+        deps.log("fix.typecheck_self_heal", { ...fields, repaired_head_sha: healed?.head,
+          outcome: !healed ? "no-commit" : result.outcome === "refused" ? "still-red" : "healed" });
+      }
       commitPreflight = { ...result, start_head_sha: start, head_sha: head };
       if (result.outcome === "head-moved") {
         const foreign = branchAuthorshipStandDownReason(preflightStartHead, { ok: true, headSha: result.moved_head_sha }, "this round started from")!;
@@ -8067,7 +8136,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       continue;
     }
     if (await refuseRemovedProofAssertionsForNextStrike(expectedHeadShaForPush)) continue;
-    if (await refuseRedCandidate(expectedHeadShaForPush)) {
+    if (await refuseRedCandidate(expectedHeadShaForPush, undefined, healRedTypecheck)) {
       if (preflightStandDown) return preflightStandDown;
       continue;
     }
