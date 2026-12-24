@@ -85,6 +85,7 @@ import {
   type StderrFailure,
   type StderrSink,
 } from "./worker-containment.js";
+import { recordAbandonedOutput } from "./abandoned-output-record.js";
 import { readBoundedFileTail, type FileTail } from "./bounded-file-tail.js";
 import {
   CASH_WEB_SEARCH_KEY_ENV,
@@ -7886,6 +7887,7 @@ async function spawnCodexWorkerInPrivateTemp(
     args.onSpawnError,
   );
   pidRef.pid = contained.pid;
+  void contained.outputAbandoned?.then((output) => recordAbandonedOutput(config, args, "codex", output));
   if (outputLimit) teardownOnce(contained.pid);
   const process = contained.process as unknown as ContainedProcess["process"] & NodeJS.EventEmitter & {
     stdin: NodeJS.WritableStream;

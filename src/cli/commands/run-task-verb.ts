@@ -7378,6 +7378,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       log("verdict", {
         verdict: "no_pr",
         reason: "scope_needed",
+        pre_dispatch_contract_revision: preDispatchContractRevision(task),
         paths: scopeNeeded.companions.map((c) => c.path),
         head_sha: harnessCommitted?.sha,
         amendment_outcome: amendment.kind,

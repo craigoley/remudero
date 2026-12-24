@@ -498,12 +498,17 @@ export const SERVE_SUPERVISOR_VERB = "serve-supervisor";
 const MAIN_ENTRY_OF = Object.freeze({ [SERVE_SUPERVISOR_VERB]: "serve-supervisor-main" });
 /** What settles each verb's boot attempt, for the demotion reason; the daemon's is its first tick. */
 const SETTLED_AT = Object.freeze({ [SERVE_GENERATION_VERB]: "ready", [SERVE_SUPERVISOR_VERB]: "its start" });
+/**
+ * The verbs that act on one pull request or proposal and exit. W1-T18553: `approve` and `reframe` joined `review`, because
+ * compiling every source file at the start took 0.5 GiB more than starting from the bundle.
+ */
+const ONE_SHOT_VERBS = Object.freeze(["review", "approve", "reframe"]);
 /** The `rmd` verbs bin/rmd starts from the run-task bundle when it is current, and the two serve mains. */
-export const BUNDLED_MAIN_VERBS = Object.freeze(["daemon", "review", ...HOST_WATCHDOG_VERBS, SERVE_GENERATION_VERB, SERVE_SUPERVISOR_VERB]);
+export const BUNDLED_MAIN_VERBS = Object.freeze(["daemon", ...ONE_SHOT_VERBS, ...HOST_WATCHDOG_VERBS, SERVE_GENERATION_VERB, SERVE_SUPERVISOR_VERB]);
 /** The verbs that use only an existing bundle and never build one. */
-const EXISTING_BUNDLE_VERBS = new Set(["review", ...HOST_WATCHDOG_VERBS, SERVE_GENERATION_VERB, SERVE_SUPERVISOR_VERB]);
+const EXISTING_BUNDLE_VERBS = new Set([...ONE_SHOT_VERBS, ...HOST_WATCHDOG_VERBS, SERVE_GENERATION_VERB, SERVE_SUPERVISOR_VERB]);
 /** The verbs that never read or write a boot attempt (the review rule). */
-const UNATTEMPTED_VERBS = new Set(["review", ...HOST_WATCHDOG_VERBS]);
+const UNATTEMPTED_VERBS = new Set([...ONE_SHOT_VERBS, ...HOST_WATCHDOG_VERBS]);
 /** Written beside the bundle before a bundled main starts; settled by that main's first tick (ADR 0006 extension). */
 export const MAIN_ATTEMPT_NAME = "main-attempt.json";
 /** Present beside the bundle: every bundled main starts on tsx instead (the per-tree off switch). */
