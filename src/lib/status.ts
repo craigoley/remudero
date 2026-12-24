@@ -3569,7 +3569,8 @@ export const INDEPENDENT_BLOCK_RELEASED_STEP = "dispatch.independent_block_relea
 export interface IndependentBlockRelease {
   blockingRunId: string;
   blockedAt: string;
-  evidence: "main_moved" | "contract_revised" | "provider_recovered";
+  /** W1-T18537, `scope_granted`: the record now declares every file that the stopped build asked for. */
+  evidence: "main_moved" | "contract_revised" | "provider_recovered" | "scope_granted";
   /** For `main_moved`: the first merge credit (any task) dated after the block. */
   mergedTaskId?: string;
   mergedAt?: string;
@@ -3584,6 +3585,13 @@ export interface IndependentBlockRelease {
   backoffMs: number;
   /** A {@link INDEPENDENT_BLOCK_RELEASED_STEP} row already names this blocking run, so it is not re-ledgered. */
   receiptRecorded: boolean;
+}
+
+/** W1-T18537: every path a `scope_needed` stop asked for is declared, by its own name or by a folder that holds it. A stop
+ *  that names no path asked for nothing that a record can grant. */
+function scopeGranted(asked: unknown, declared: readonly string[]): boolean {
+  return Array.isArray(asked) && asked.length > 0 && asked.every((path) => typeof path === "string" &&
+    declared.some((entry) => path === entry || path.startsWith(entry.endsWith("/") ? entry : `${entry}/`)));
 }
 
 /** W1-T7533: the first merge credit (any task) dated strictly after `blockMs`, if main has moved since. */
@@ -3686,6 +3694,8 @@ export function latestIndependentFailureBlock(
  * once main moved (a merge credit after the block) or the task's contract revision changed, AND the block
  * is older than a back-off doubling per consecutive latch. A stop for data the build could not fetch follows the
  * same rule. Other verdict classes keep their own rules.
+ * W1-T18537: a stop that asked for more files releases at once when the record declares them all (`declaredFiles`): the
+ * record holds the very answer the build waited for. A stop that already saw this record's revision stays.
  * W1-T8676: a `failed` latch from a worker error releases at once when the same provider later ends a worker
  * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back. */
 export function independentFailureLatch(
@@ -3695,6 +3705,7 @@ export function independentFailureLatch(
   nowMs?: number,
   categorizedRefusalRunId?: string,
   currentContractRevision?: string | (() => string),
+  declaredFiles?: readonly string[],
 ): { blocked: boolean; release?: IndependentBlockRelease; retryAtMs?: number } {
   let retryAtMs: number | undefined;
   let last: "run" | "blocked" | "admission_refused" | "inflight_deferral" | "credit_refused" | undefined;
@@ -3725,6 +3736,7 @@ export function independentFailureLatch(
   // W1-T7533: the latest `failed`/`no_pr` latch, how many consecutive runs latched that way, and the
   // contract revision each run's verdict saw. A run that ends without any block resets the streak.
   const revisionByRun = new Map<string, unknown>();
+  const scopeAskedByRun = new Map<string, unknown>();
   // W1-T8676: each run's worker-error verdict (when, and which provider), and the provider its worker rows name.
   const workerErrorByRun = new Map<string, { ms: number; provider: unknown }>();
   const providerByRun = new Map<string, string>();
@@ -3753,6 +3765,7 @@ export function independentFailureLatch(
       stageByRun.set(line.run_id, line.stage);
       causeByRun.set(line.run_id, line.cause);
       revisionByRun.set(line.run_id, line.pre_dispatch_contract_revision);
+      if (line.verdict === "no_pr" && line.reason === "scope_needed") scopeAskedByRun.set(line.run_id, line.paths);
       const verdictMs = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
       if (isWorkerErrorVerdict(line) && Number.isFinite(verdictMs)) workerErrorByRun.set(line.run_id, { ms: verdictMs, provider: line.provider });
       // W1-T4655/W1-T4701: a thrown run's verdict keeps the streak, as its verdict-less row did.
@@ -3860,12 +3873,19 @@ export function independentFailureLatch(
         receiptRecorded: releasedRuns.has(failureLatch.runId), evidence: "provider_recovered", provider,
         recoveredAt: recovered.ts, recoveredTaskId: recovered.taskId, recoveredStep: recovered.step } };
     }
+    const seenRevision = revisionByRun.get(failureLatch.runId);
+    const revision = (): string | undefined =>
+      typeof currentContractRevision === "function" ? currentContractRevision() : currentContractRevision;
+    if (scopeGranted(scopeAskedByRun.get(failureLatch.runId), declaredFiles ?? []) &&
+      (typeof seenRevision !== "string" || seenRevision !== revision())) {
+      return { blocked: false, release: { blockingRunId: failureLatch.runId, blockedAt: failureLatch.ts, latchCount, backoffMs: 0,
+        receiptRecorded: releasedRuns.has(failureLatch.runId), evidence: "scope_granted" } };
+    }
     const backoffMs = INDEPENDENT_BLOCK_BASE_BACKOFF_MS * 2 ** (latchCount - 1);
     if (now - failureLatch.ms >= backoffMs) {
-      const seenRevision = revisionByRun.get(failureLatch.runId);
       const served = { blockingRunId: failureLatch.runId, blockedAt: failureLatch.ts, latchCount, backoffMs,
         receiptRecorded: releasedRuns.has(failureLatch.runId) };
-      const current = typeof currentContractRevision === "function" ? currentContractRevision() : currentContractRevision;
+      const current = revision();
       if (typeof seenRevision === "string" && current !== undefined && seenRevision !== current) {
         return { blocked: false, release: { ...served, evidence: "contract_revised" } };
       }
@@ -3953,7 +3973,7 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
   const taskRows = indexedTaskRows(ledgerLines, task.id, deps.ledgerIndex);
   const refusalSource = activeCategorizedRefusal(task.id, taskRows);
   const latch = independentFailureLatch(
-    ledgerLines, task.id, deps.ledgerIndex, now(), refusalSource?.runId, () => preDispatchContractRevision(task),
+    ledgerLines, task.id, deps.ledgerIndex, now(), refusalSource?.runId, () => preDispatchContractRevision(task), task.files,
   );
   if (latch.release) projection.independentBlockRelease = latch.release;
   if (latch.blocked) {
