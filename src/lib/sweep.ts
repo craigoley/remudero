@@ -25,7 +25,7 @@ import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, resolv
   type FixProgressReaskResult, type FixProgressReaskedFrom, type PriorRoundHold } from "./fix-progress-judge.js";
 import { SCOPE_CONTRACT_MOVED_SUBTYPE } from "./fix-outcome.js";
 import type { DispatchBreakJudge } from "./stall-verifier.js";
-import { readCiGateRequiredNames, resolveCiGateRequiredSource, type CiGateRequiredSource, type PostedGates } from "./ci-gate-required.js";
+import { readCiGateRequiredNames, resolveCiGateRequiredSource, type CiGateRequiredSource } from "./ci-gate-required.js";
 import { createHeadRehomePorts, headIdentityRed, headRehomePlan, type HeadRehomePorts } from "./head-rehome.js";
 import { argmaxTypedJudgmentOption, runTypedJudgment } from "./typed-judgment.js";
 import { judgeShadowOnlyArm, judgeShadowOnlyPrimary, recordJudgePrimaryAnswer, shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
@@ -11214,17 +11214,14 @@ export const redQualityGateNames = (rollup: RollupCheckEntry[] | undefined, requ
 
 /** W1-T10067: the required checks {@link redQualityGateNames} reads that have not concluded on this head —
  *  registered and still running, or not yet registered at all. Sorted.
- *  W1-T10818: with `posted`, also a gate seen only as its skipped stub, but only while the job that posts it runs:
- *  once that job ends in any way no post can come, so the name always stops being pending. */
+ *  W1-T10818: also each of `postedGates` seen only as its skipped stub, until its own result is posted. */
 export function pendingQualityGateNames(rollup: RollupCheckEntry[] | undefined, requiredCheckNames: Iterable<string> | undefined,
-  posted?: PostedGates): string[] {
+  postedGates: readonly string[] = []): string[] {
   const gate = qualityGate(rollup, requiredCheckNames);
   const seen = new Set(gate.flatMap((c) => [c.name, c.context]));
   const running = gate.filter((c) => !REQUIRED_CHECK_FAIL.has(rollupState(c)) && !REQUIRED_CHECK_OK.has(rollupState(c)));
   const unregistered = [...new Set(requiredCheckNames ?? [])].filter((name) => name !== REVIEW_CONTEXT && !seen.has(name));
-  const posting = posted !== undefined && dedupeRollupByLatestAttempt((rollup ?? []).filter((c) => c.name === posted.postedBy))
-    .some((c) => !c.conclusion && (c.status ?? "").toUpperCase() !== "COMPLETED");
-  const unposted = !posting ? [] : posted.gates.filter((name) => {
+  const unposted = postedGates.filter((name) => {
     const entries = gate.filter((c) => c.name === name);
     return entries.length > 0 && entries.every((c) => rollupState(c) === "SKIPPED" && !isPostedCheck(c));
   });

@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { readCiGateRequiredNames, readPostedGates, readPostedGatesContract, type CiGateRequiredSource } from "#src/lib/ci-gate-required.js";
 import type { FixProgressInput } from "#src/lib/fix-progress-judge.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
-import { adoptMovedFixHead, DEFAULT_SWEEP_POLICY, pendingQualityGateNames, runSweep, type OpenPrView, type RollupCheckEntry,
+import { adoptMovedFixHead, DEFAULT_SWEEP_POLICY, pendingQualityGateNames, redQualityGateNames, runSweep, type OpenPrView, type RollupCheckEntry,
   type SweepDeps } from "#src/lib/sweep.js";
 import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -22,51 +22,51 @@ const done = (name: string, conclusion: string, over: Partial<RollupCheckEntry> 
   ({ name, status: "COMPLETED", conclusion, workflowName: "CI", ...over });
 const post = (name: string, conclusion: string) => done(name, conclusion, { externalId: "run:7:1:job:70" });
 
+const running: RollupCheckEntry = { name: "light-gates", status: "IN_PROGRESS", workflowName: "CI" };
+
 /** The rollup of a head whose light gates have not posted: real jobs green, every stub skipped. */
 function headBeforeThePosts() {
   const required = readCiGateRequiredNames(core, noLog);
   const posted = readPostedGates(core, noLog);
-  assert.ok(posted);
-  const stubs = required.filter((name) => posted.gates.includes(name));
+  const stubs = required.filter((name) => posted.includes(name));
   // `rule-checks` is posted but has no stub, so until the post it is absent and already pending.
   const jobs = required.filter((name) => !stubs.includes(name) && name !== "rule-checks");
   const rollup = [...jobs.map((name) => done(name, "SUCCESS")), ...stubs.map((name) => done(name, "SKIPPED"))];
-  return { required, posted, stubs, rollup, running: { name: posted.postedBy, status: "IN_PROGRESS", workflowName: "CI" } };
+  return { required, posted, stubs, rollup };
 }
 
 test("W1-T10818: a required gate seen only as its skipped stub is pending until its post lands", () => {
-  const { required, posted, stubs, rollup, running } = headBeforeThePosts();
+  const { required, posted, stubs, rollup } = headBeforeThePosts();
+  const unposted = ["rule-checks", ...stubs].sort();
   assert.ok(stubs.includes("lint-plan") && stubs.includes("claims"), "the set is read from the checked-in ci.yml");
-  assert.deepEqual(pendingQualityGateNames([...rollup, running], required, posted), ["rule-checks", ...stubs].sort());
-  assert.deepEqual(pendingQualityGateNames([...rollup, { ...running, status: "QUEUED" }], required, posted), ["rule-checks", ...stubs].sort());
-  for (const conclusion of ["SUCCESS", "FAILURE", "CANCELLED", "SKIPPED"]) {
-    assert.deepEqual(pendingQualityGateNames([...rollup, running, post("lint-plan", conclusion)], required, posted),
-      ["rule-checks", ...stubs].filter((name) => name !== "lint-plan").sort(), `a ${conclusion} post concludes its own gate only`);
+  // The stub is all there is to read, whatever became of the job that posts: not seen, queued, running, or ended with no post.
+  const postingJob = [undefined, { ...running, status: "QUEUED" }, running,
+    ...["CANCELLED", "FAILURE", "TIMED_OUT", "SUCCESS"].map((conclusion) => done("light-gates", conclusion))];
+  for (const job of postingJob) {
+    const head = job === undefined ? rollup : [...rollup, job];
+    assert.deepEqual(pendingQualityGateNames(head, required, posted), unposted, JSON.stringify(job));
+    assert.deepEqual(redQualityGateNames(head, required), [], "an unposted gate is not red either");
   }
-});
-
-test("W1-T10818: a posting job that ends or never ran leaves no gate pending", () => {
-  const { required, posted, rollup } = headBeforeThePosts();
-  for (const conclusion of ["CANCELLED", "FAILURE", "TIMED_OUT", "SKIPPED", "STALE", "SUCCESS"]) {
-    assert.deepEqual(pendingQualityGateNames([...rollup, done(posted.postedBy, conclusion)], required, posted), ["rule-checks"],
-      `light-gates ended ${conclusion} with no post, so no post can still come`);
+  // The post concludes its own gate only, and the gate then reads as what was posted, beside the stub that stays skipped.
+  for (const [conclusion, red] of [["SUCCESS", false], ["SKIPPED", false], ["FAILURE", true], ["CANCELLED", true]] as const) {
+    for (const head of [[...rollup, running, post("lint-plan", conclusion)], [post("lint-plan", conclusion), running, ...rollup]]) {
+      assert.deepEqual(pendingQualityGateNames(head, required, posted), unposted.filter((name) => name !== "lint-plan"), conclusion);
+      assert.deepEqual(redQualityGateNames(head, required), red ? ["lint-plan"] : [], `a ${conclusion} post`);
+    }
   }
-  assert.deepEqual(pendingQualityGateNames([...rollup, { name: posted.postedBy, status: "COMPLETED", workflowName: "CI" }], required, posted), ["rule-checks"]);
-  assert.deepEqual(pendingQualityGateNames(rollup, required, posted), ["rule-checks"], "no posting job on this head");
-  const rerun = [{ ...done(posted.postedBy, "CANCELLED"), startedAt: "2026-01-01T00:00:00Z" },
-    { name: posted.postedBy, status: "IN_PROGRESS", workflowName: "CI", startedAt: "2026-01-01T01:00:00Z" }];
-  assert.ok(pendingQualityGateNames([...rollup, ...rerun], required, posted).includes("lint-plan"), "a re-run can still post");
+  const every = [...rollup, done("light-gates", "SUCCESS"), ...unposted.map((name) => post(name, name === "claims" ? "FAILURE" : "SUCCESS"))];
+  assert.deepEqual([pendingQualityGateNames(every, required, posted), redQualityGateNames(every, required)], [[], ["claims"]]);
 });
 
 test("W1-T10818: a skipped real job and an unreadable contract read as before", () => {
-  const { required, posted, rollup, running, stubs } = headBeforeThePosts();
+  const { required, posted, rollup, stubs } = headBeforeThePosts();
   const realJob = required.find((name) => !stubs.includes(name) && name !== "rule-checks")!;
   const skippedJob = rollup.map((entry) => entry.name === realJob ? done(realJob, "SKIPPED") : entry);
   assert.equal(pendingQualityGateNames([...skippedJob, running], required, posted).includes(realJob), false);
 
   const rows: Record<string, unknown>[] = [];
   const missing = readPostedGates({ ...core, checkoutRoot: "/missing-checkout" }, (step, fields) => rows.push({ step, ...fields }));
-  assert.equal(missing, undefined);
+  assert.deepEqual(missing, []);
   assert.equal(rows.length, 1, "the unread contract is visible, not only an empty answer");
   assert.equal(rows[0]!.step, "ci_gate.required_unreadable");
   assert.equal(rows[0]!.path, join("/missing-checkout", ".github", "workflows", "ci.yml"));
@@ -85,9 +85,8 @@ test("W1-T10818: the posted gates are the if:false jobs the report step posts, u
   const managed = { ...core, repository: `${owner}/${repo}`, isSelf: false };
   const read = (text: string, source = core) => readPostedGatesContract(source, () => text);
   assert.deepEqual(read(workflow(["alpha", "retired"], ["alpha", "unnamed", "path-filtered", "no-job"])),
-    { kind: "gates", postedBy: "small-gates", gates: ["alpha", "unnamed"] });
-  assert.deepEqual(read(workflow(["beta"], ["beta"]).replace("    name: small-gates\n", "")),
-    { kind: "gates", postedBy: "poster", gates: ["beta"] }, "changed text is parsed again; an unnamed job goes by its key");
+    { kind: "gates", gates: ["alpha", "unnamed"] });
+  assert.deepEqual(read(workflow(["beta"], ["beta"])), { kind: "gates", gates: ["beta"] }, "changed text is parsed again");
   for (const text of ["", "jobs: {}", workflow(["alpha"], ["other"])]) {
     assert.deepEqual(read(text, managed), { kind: "none" });
     const own = read(text);
@@ -151,8 +150,8 @@ const pr = (over: Partial<OpenPrView> = {}): OpenPrView => ({
   redRequiredChecks: ["build"], ciFailures: [{ name: "build", logTail: "not ok 1 - red" }], ...over,
 });
 
-test("W1-T10818: the sweep's judge input names the unposted gates", async () => {
-  const judged: FixProgressInput[] = [];
+test("W1-T10818: the sweep's judge input names the unposted gates, and they hold no fix round", async () => {
+  const judged: FixProgressInput[] = [], fixed: string[] = [];
   const rows: Record<string, unknown>[] = [
     { task_id: "W1-T1", step: "fix.dispatch", round_id: "r1", pr_number: 8, head_sha: "b".repeat(40), ci_failures: [{ check: "lint-plan" }] },
     { task_id: "W1-T1", step: "fix.done", round_id: "r1", pr_number: 8, head_sha: "b".repeat(40), pushed_head_sha: HEAD, fix_outcome: "FIXED", subtype: "success" },
@@ -161,10 +160,11 @@ test("W1-T10818: the sweep's judge input names the unposted gates", async () => 
     ledgerPath: "/unused/posted-gates-ledger", runId: "posted-gates-test", readLedger: () => rows,
     appendLine: (_path, row) => { rows.push(row); },
     fixProgressJudge: async (input) => { judged.push(input); return { verdict: "continue", reason: "fixture" }; },
-    arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {},
+    arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: (view) => { fixed.push(view.headSha); },
   };
   await runSweep([pr({ pendingRequiredChecks: [], judgePendingChecks: ["lint-plan"] })], deps, DEFAULT_SWEEP_POLICY);
   assert.deepEqual(judged[0]?.pendingChecks, ["lint-plan"]);
+  assert.deepEqual(fixed, [HEAD], "a gate that is never posted is evidence for the judge, not a wait");
   assert.equal(judged[0]?.rounds.at(-1)?.redAfterPartial, true, "lint-plan's absence from the red is not read as a fix");
 });
 
