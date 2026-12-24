@@ -24222,7 +24222,11 @@ export function fixSeedRead(
       }
     }
     // W1-T10339: a stand-down whose recorded inputs all still stand is a hold, not an ended rung.
-    if (current !== undefined && end.standDown !== undefined && fixRungInputsUnchanged(end.standDown, current)) {
+    // W1-T18501: a stand-down that recorded "state is CLOSED/MERGED (only an OPEN PR carries a live block)" read a terminal PR.
+    // This PR is in the open list, so that reading is stale (reopened, or a bad read) and holds nothing; only that reason is released.
+    const staleTerminal = typeof end.standDown?.reason === "string" &&
+      /^state is (?!OPEN\b)\S+ \(only an OPEN PR carries a live block\)$/.test(end.standDown.reason);
+    if (current !== undefined && end.standDown !== undefined && !staleTerminal && fixRungInputsUnchanged(end.standDown, current)) {
       return { kind: "held", seed, hold: { site: String(end.standDown.site ?? "unknown"),
         reason: typeof end.standDown.reason === "string" ? end.standDown.reason : "no reason recorded",
         ...(typeof end.standDown.ts === "string" ? { at: end.standDown.ts } : {}) } };
@@ -38167,7 +38171,8 @@ function recordLightPassPick(key: string, prNumber: number, pickedAtMs: number):
   lightPassUnstartedPicks.set(key, { seq, prNumber, pickedAtMs, returned: lightPassReturnedHeads.has(key) });
   return (outcome) => {
     if (outcome === "started") lightPassReturnedHeads.delete(key);
-    if (outcome === "refused") lightPassReturnedHeads.add(key);
+    // A start refused behind a drain is the ending run's too: the drain cleared the rest. An intake hold ends no run.
+    if (outcome === "refused" && (!lightPassRefillsClosed || reviewIntakeHolds.size > 0)) lightPassReturnedHeads.add(key);
     if (lightPassUnstartedPicks.get(key)?.seq === seq) lightPassUnstartedPicks.delete(key);
   };
 }

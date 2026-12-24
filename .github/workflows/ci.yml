@@ -2467,6 +2467,14 @@ jobs:
               && node scripts/test-tier-manifest.mjs --select-candidates coverage-narrow-suites.txt --shard ${{ matrix.shard }}/24 --base HEAD^1 \
                 > coverage-test-files.txt 2> coverage-shard-selection.log && grep -q . coverage-test-files.txt; then
               SELECTION="narrow"
+              # W1-T18629: also run the suites last night's map saw execute the changed code. They are added after the split,
+              # so a shard that has no map, or another night's, can lose only its own additions.
+              if [ -s "${RUNNER_TEMP}/impact-map/test-impact-map.json" ]; then
+                node --import tsx scripts/select-executed-suites.mjs --changed-files changed-files.txt --selected coverage-narrow-suites.txt \
+                  --impact-map "${RUNNER_TEMP}/impact-map/test-impact-map.json" --shard-index ${{ matrix.shard }} \
+                  >> coverage-test-files.txt 2>> coverage-shard-selection.log \
+                  || echo "W1-T18629: the executed suites could not be read; this shard runs its short selection alone."
+              fi
             else
               cat coverage-shard-selection.log 2>/dev/null || true
               echo "W1-T5705: no usable narrow selection for this shard; running its full --select-all shard."

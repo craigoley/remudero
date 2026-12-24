@@ -100,6 +100,8 @@ export interface AffectedSuitesInput {
   recentFailures?: readonly string[];
   /** Suites naming a changed symbol or one of its src/ callers (ci-parity's callerReachableSuites). */
   symbolSuites?: readonly string[];
+  /** W1-T18629: suites the impact map saw execute the changed code (test-impact-map's executedSuites); CI adds them to a short run. */
+  executed?: readonly string[];
   /** W1-T6083: main's impact map and the change's place against it — enables `impact`. */
   impact?: ImpactArmInput;
   /** W1-T6084: main's read map — which suites READ or LISTED each non-code path — and its drift. */
@@ -2074,7 +2076,7 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.symbolSuites) {
     const changedTests = files.filter((f) => SUITE.test(f));
     const walkers = suitesWalkingSource(files, input.files, directImports);
-    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...pathReaders, ...pathNamers, ...observed, ...walkers]);
+    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...(input.executed ?? []), ...pathReaders, ...pathNamers, ...observed, ...walkers]);
     const narrow = new Set([...narrowStructural, ...recent]);
     selection.narrow = [...narrow].filter((s) => SUITE.test(s)).sort();
     selection.recentOnly.narrow = selection.narrow.filter((s) => !narrowStructural.has(s));
@@ -2202,7 +2204,7 @@ function listingLines(r: ListingChild, what: string): string[] {
 export function readAffectedSuitesInput(
   repoRoot: string,
   changed: readonly string[],
-  extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[]; readMap?: ReadMapInput } = {},
+  extra: Pick<AffectedSuitesInput, "recentFailures" | "symbolSuites" | "readMap" | "executed" | "impact"> = {},
 ): AffectedSuitesInput {
   const run = (cmd: string, args: string[]) =>
     listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);
