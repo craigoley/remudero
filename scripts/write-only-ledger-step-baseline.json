@@ -1380,6 +1380,7 @@
     "actions_minutes.unread": "W1-T18358: names a repository that could not be read; the pass itself tries it again within the hour.",
     "auto_triage.main_fetch_failed": "W1-T17580: names the feedback root whose main could not be fetched before a would-be fire, and why, for the operator; the pass keeps that root's previous view and nothing decides on this row.",
     "automerge.mode_undeclared": "W1-T18118: tells the operator that an arm ran as live because no instance registry declares its repository; the arm already took that answer in the same call, so nothing reads this row.",
+    "board_snapshot.stale_stages_removed": "W1-T18789: how many left-over stage files the first commit removed and their bytes; the after-check of the 2.3 GB on the host reads it by hand.",
     "cash.reservation.trued_up": "W1-T14519: an audit row preserving each held reservation's original and settled amount after its invoice is reconciled; no production decision reads this receipt.",
     "child_entry.store_build_awaited": "W1-T18553: how long one approve or review waited for its prebuilt entry, and whether that ended built, failed or late. Operators read it to judge the wait; the start itself goes by the store.",
     "ci-friction.gardener_failed": "The shadow garden records its unreadable-ledger failure for operator diagnosis and retries on a later pass; nothing reads this diagnostic row.",
