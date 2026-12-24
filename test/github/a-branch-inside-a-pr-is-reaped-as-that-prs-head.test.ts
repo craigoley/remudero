@@ -58,6 +58,10 @@ function run(
     reopened?: boolean;
     movedOpen?: boolean;
     movedMerged?: boolean;
+    /** Runs before each read of the open pull requests, with how many went before it. */
+    beforeOpenRead?: (earlier: number) => void;
+    /** The head that PR 103 has on GitHub when its open state is read. */
+    openHead?: () => string;
     beforePush?: () => void;
     fail?: "shallow" | "fetch" | "list" | "walk" | "metadata" | "open" | "leftovers" | "claims";
     leftoverPullSets?: Record<string, number>;
@@ -65,6 +69,7 @@ function run(
   } = {},
 ) {
   const calls: string[][] = [];
+  let openReads = 0;
   let failList = opts.fail === "list";
   const exec = (cmd: string, args: string[], input?: string): string => {
     calls.push([cmd, ...args]);
@@ -78,8 +83,9 @@ function run(
         } } });
       }
       if (args[1].includes("state=open")) {
+        opts.beforeOpenRead?.(openReads++);
         if (opts.fail === "open") throw new Error("open PRs unavailable");
-        return opts.open || opts.reopened ? `open-feature\t103\t${opts.movedOpen ? repo.branches.main : repo.open}` : "";
+        return opts.open || opts.reopened ? `open-feature\t103\t${opts.openHead?.() ?? (opts.movedOpen ? repo.branches.main : repo.open)}` : "";
       }
       return "";
     }
@@ -169,6 +175,42 @@ test("a moved open PR head blocks containment-based pruning", (t) => {
   assert.ok(result.prune.withheld_branches.includes("shared-alias"));
   assert.ok(result.prune.withheld_branches.includes("closed-alias"));
   assert.deepEqual(result.prune.deleted_branches, []);
+});
+
+const pullWalks = (calls: readonly string[][]) => calls.filter(([cmd, verb]) => cmd === "git" && verb === "rev-list").length;
+
+test("an open PR that moves during the pass is walked again, so branches outside it are still pruned", (t) => {
+  const repo = fixture(t);
+  let head = repo.open;
+  const result = run(repo, { open: true, openHead: () => head, beforeOpenRead: (earlier) => {
+    if (earlier > 0) return;
+    head = repo.commit("pushed during the pass", [repo.open]);
+    repo.git(repo.origin, ["update-ref", "refs/pull/103/head", head]);
+  } });
+  assert.equal(pullWalks(result.calls), 2);
+  assert.ok(result.prune.withheld_branches.every((name: string) => name === "recent-alias" || name === claimedBranch), result.prune.withheld_branches.join());
+  assert.equal(result.prune.open_pulls_moved, false);
+  assert.ok(result.dryRun.held_branches.includes("shared-alias"));
+});
+
+test("the second walk holds a branch that an open PR took in during the pass", (t) => {
+  const repo = fixture(t);
+  let head = repo.open;
+  const result = run(repo, { reopened: true, openHead: () => head, beforeOpenRead: (earlier) => {
+    if (earlier > 0) return;
+    head = repo.commit("takes in the unmerged branch", [repo.closedHead]);
+    repo.git(repo.origin, ["update-ref", "refs/pull/103/head", head]);
+  } });
+  assert.equal(result.dryRun.reasons["closed-alias"], "closed_via_pr");
+  assert.ok(result.prune.withheld_branches.includes("closed-alias"));
+  assert.ok(!result.prune.deleted_branches.includes("closed-alias"));
+});
+
+test("an open PR that never settles is walked twice at most, and the row says why nothing was deleted", (t) => {
+  const result = run(fixture(t), { reopened: true, movedOpen: true });
+  assert.equal(pullWalks(result.calls), 2);
+  assert.deepEqual(result.prune.deleted_branches, []);
+  assert.equal(result.prune.open_pulls_moved, true);
 });
 
 test("a terminal state cannot certify a different PR head SHA", (t) => {
