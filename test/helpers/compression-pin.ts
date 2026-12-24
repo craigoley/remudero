@@ -36,12 +36,38 @@ function addsCompressionProof(before: string, after: string): boolean {
   return [...titles].some(([, , title]) => !before.includes(title!));
 }
 
+const COMMENT_LINE = /^\s*(?:\/\*|\*|\/\/)/;
+const commentText = (line: string): string => line.replace(/^\s*(?:\/\*\*?|\*\/|\*|\/\/)\s?/, "").replace("*/", "").trim();
+
+/**
+ * The comment lines that a compression left hanging: the lines after them were deleted, nothing was
+ * rewritten, and what remains stops in mid-sentence. #23655, #23658 and #23709 did this, and so did
+ * #23734 although its task forbade it.
+ */
+export function cutSentences(before: string, after: string, unifiedDiff: string): string[] {
+  const was = before.split("\n"), is = after.split("\n"), cut: string[] = [];
+  for (const hunk of unifiedDiff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const [from, removed, to, added] = [Number(hunk[1]), Number(hunk[2] ?? 1), Number(hunk[3]), Number(hunk[4] ?? 1)];
+    const gone = was.slice(from - 1, from - 1 + removed);
+    if (removed === 0 || !gone.every((line) => COMMENT_LINE.test(line)) || commentText(gone[0]!) === "") continue;
+    // Adding nothing, or only a bare closer, is a deletion; any other added line is a rewrite.
+    const start = added === 0 ? to : to - 1;
+    if (is.slice(start, start + added).some((line) => commentText(line) !== "")) continue;
+    const left = is[start - 1] ?? "";
+    if (COMMENT_LINE.test(left) && commentText(left) !== "" && !/[.!?─][\])"'`*]*$/.test(commentText(left))) {
+      cut.push(`${start}: ${commentText(left)}`);
+    }
+  }
+  return cut;
+}
+
 /**
  * The merge-base version of `sourcePath` when the diff from `git merge-base origin/main HEAD`
  * ADDS the test at `testUrl` (pass `import.meta.url`), HEAD's committed version when that test is
  * untracked (W1-T11312: it is being added), else `undefined`. W1-T18623: a pin that gains a compression
  * proof counts as added, because a module compressed again reuses its pin file. A git failure throws
  * rather than reading as "not added", so a missing base never silently disables the comparison.
+ * A module whose comments the diff cut in mid-sentence is refused here, so every pin checks it.
  */
 export function compressionPinBase(sourcePath: string, testUrl: string, root = REPO_ROOT): string | undefined {
   const realRoot = realpathSync(root);
@@ -61,7 +87,11 @@ export function compressionPinBase(sourcePath: string, testUrl: string, root = R
     }
     if (!addsCompressionProof(gitOutput(realRoot, ["show", `${base}:${testPath}`]), committed)) return undefined;
   }
-  return gitOutput(realRoot, ["show", `${base}:${sourcePath}`]);
+  const before = gitOutput(realRoot, ["show", `${base}:${sourcePath}`]);
+  const cut = cutSentences(before, readFileSync(join(realRoot, sourcePath), "utf8"),
+    gitOutput(realRoot, ["diff", "-U0", "--no-color", "--no-ext-diff", base, "--", sourcePath]));
+  assert.deepEqual(cut, [], `${sourcePath}: these comments now stop in mid-sentence; rewrite each as a whole sentence or restore it`);
+  return before;
 }
 
 const CONTEXT = 10;
