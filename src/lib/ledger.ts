@@ -756,6 +756,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "repair.lease_posted",
   PARKED_PR_REMEDY_LEDGER_STEP, // W1-T13405: standDownHoldRemedied/openEscalationRelease/takeParkedPrRemedy; boundParkedPrRemedyRows carries the newest row per outcome and key.
   "pr.opened",
+  "pr.open_refused", // W1-T17685: the next identical refusal is compared with it; rotated away, the task is rebuilt unchanged.
   "pr.open_satisfied_by_main", // the backlog gardener retires the task from it; rotated away, a satisfied task is rebuilt.
   "pr.identity_trailer.started", // W1-T9055: a retried trailer commit on the same head reuses its started row; rotated away, it writes a second.
   "pr.identity_trailered", // W1-T9055: a completed trailer commit is never repeated for the same head.
