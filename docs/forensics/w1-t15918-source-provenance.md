@@ -150,3 +150,29 @@ binding, then compare those exact trees. To decide an existing-task amendment,
 the target task and its current authoritative scope must also be available.
 Production cache survival requires separate host evidence. None of those gaps
 is evidence of absence, and this report changes no producer or cache behavior.
+
+## W1-T15918 ops-catalog record-location
+
+Task W1-T18495 asked for the authoritative W1-T15918 record to be located in the
+ops catalog `craigoley/remudero-ops` at `refs/heads/main`, listing
+`plan/tasks.d/` and recording its completeness flag.
+
+### ops-catalog read outcome
+
+- **Outcome: read refused before reaching the catalog. No listing was obtained.**
+- Reason: every read-shaped `gh` call in this worker session was refused by the
+  harness cadence floor (`deny-floor.sh`, W1-T3275, 180 s between reads) with
+  no catalog response. Four attempts were made, including one after a 185 s
+  wait; each refused attempt restarted the cooldown. The refusal is a harness
+  cadence refusal, not a statement by the catalog.
+- Pinned commit: **none**. Shard path: **none**. Blob sha: **none**.
+- `plan/tasks.d/` listing completeness (`truncated`): **UNKNOWN**, never read.
+- No acceptance block is quoted. No record is reconstructed from public trees,
+  from the commit texts of `7b61695c37` / `b50929f9a1`, or from the sections
+  above. Absence from public trees is not read as absence from the catalog.
+
+The W1-T15918 record, its acceptance criteria and its intended comparison base
+remain **UNKNOWN**. The gap named in the conclusion above stands unchanged.
+A session able to make one ops-catalog read, with the cadence floor satisfied or
+a broker live, should repeat the listing, search shards for `id: W1-T15918`, and
+append the pinned commit, shard path, blob sha and verbatim acceptance block.

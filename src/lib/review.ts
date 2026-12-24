@@ -2417,12 +2417,14 @@ export type BrowserPreflightRunner = (cwd: string) => void;
 
 export interface ProofExecutionDeps {
   preflightBrowsers?: BrowserPreflightRunner;
-  /** Called once after a measured module-load failure, before the one retry. */
+  /** Called once after a run that could not load its test files, before the one retry. */
   refreshToolchain?: (cwd: string) => void;
   /** Internal retry guard; a second load failure must reach the judge. */
   loadRetried?: boolean;
   /** Internal: setup was awaited by the async executor; reuse the one verdict classifier. */
   preparedArgs?: readonly string[];
+  /** Internal: whether a file the run was given holds the proof's title, as the async executor resolved it. */
+  titleHeld?: boolean;
   /** Internal: the async executor already spawned the child and settled its owned cache. */
   cacheSettled?: boolean;
 }
@@ -4547,6 +4549,7 @@ export function execWhitelistedProof(
     if (scope.length === 0) return "no-match";
     args = [...args.slice(0, -1), ...scope];
   }
+  const titleHeld = deps.titleHeld ?? (vitestNameFiltered || (preflightFiles?.length ?? 0) > 0);
   // AFTER the fast path on purpose: priming a checkout's node_modules is only worth 120s of `npm ci` if we are
   // actually going to run node. `ensureDeps` is memoised per cwd, so a later proof in the same checkout still primes.
   if (deps.preparedArgs === undefined && whitelisted.kind === "test") {
@@ -4571,6 +4574,7 @@ export function execWhitelistedProof(
   args = withProofJudge(whitelisted, args, cwd, preflightFiles);
   delete whitelisted.failureOutput;
   delete whitelisted.failureTail;
+  delete whitelisted.loadError;
   delete whitelisted.cancellationOnly;
   // A replayed (async) run was already spawned with its own owned cache, released and recorded by that caller.
   if (!deps.cacheSettled) delete whitelisted.proofCacheRelease;
@@ -4612,6 +4616,7 @@ export function execWhitelistedProof(
         recordLoadError(whitelisted, stdout);
         throw new ProofCannotLoadError(whitelisted.loadError!, stdout);
       }
+      if (outcome === "no-match") recordZeroMatch(whitelisted, titleHeld, stdout);
       return cacheAwareProofResult(whitelisted, outcome);
     }
     if (unfinished !== undefined) return recordFailure(0, `${stdout}\n${unfinished}`, "", false);
@@ -4679,6 +4684,7 @@ export function execWhitelistedProof(
         recordLoadError(whitelisted, `${stdout}\n${stderr}`);
         throw new ProofCannotLoadError(whitelisted.loadError!, `${stdout}\n${stderr}`);
       }
+      if (outcome === "no-match") recordZeroMatch(whitelisted, titleHeld, stdout, stderr);
       return outcome === "fail" ? recordFailure(err.status, stdout, stderr) : cacheAwareProofResult(whitelisted, outcome);
     }
     // A PURE-PATH `unit test:` proof's clean nonzero exit is not automatically a genuine fail either (W1-T1077): a
@@ -4881,11 +4887,14 @@ export async function execWhitelistedProofAsync(
       if (failure !== undefined) throw failure;
       return output!;
     };
-    return execWhitelistedProof(whitelisted, cwd, timeoutMs, replay, {
+    const outcome = execWhitelistedProof(whitelisted, cwd, timeoutMs, replay, {
       preparedArgs: replayArgs,
+      titleHeld: vitestNameFiltered || (preflightFiles?.length ?? 0) > 0,
       cacheSettled: true,
       loadRetried: true,
     });
+    // W1-T18000: the run never looked for the test, so it gets the one refresh and second run a failed load gets.
+    if (outcome !== "no-match" || whitelisted.loadError === undefined || deps.loadRetried) return outcome;
   } catch (error) {
     if (!(error instanceof ProofCannotLoadError) || deps.loadRetried) throw error;
     if (installBefore !== undefined && MISSING_IMPORT_RE.test(error.loadOutput ?? "") && settledToolchain(cwd) === installBefore) {
@@ -4893,11 +4902,11 @@ export async function execWhitelistedProofAsync(
       whitelisted.loadRerun = "skipped";
       throw error;
     }
-    whitelisted.loadRerun = "ran";
-    if (deps.refreshToolchain) deps.refreshToolchain(cwd);
-    else await refreshProofToolchainAsync(cwd);
-    return execWhitelistedProofAsync(whitelisted, cwd, timeoutMs, spawn, { ...deps, loadRetried: true });
   }
+  whitelisted.loadRerun = "ran";
+  if (deps.refreshToolchain) deps.refreshToolchain(cwd);
+  else await refreshProofToolchainAsync(cwd);
+  return execWhitelistedProofAsync(whitelisted, cwd, timeoutMs, spawn, { ...deps, loadRetried: true });
 }
 
 /** (W1-T1077) Thrown for a pure-path `unit test:` proof whose only failing TAP line names its own file wrapper — the
@@ -5013,6 +5022,26 @@ function nodeTestTimedOutOnly(stdout: string): string | undefined {
 export const MODULE_LOAD_ERROR_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND/i;
 /** W1-T17820: a file, package or export the checkout does not have. It stays missing while the files and install do. */
 export const MISSING_IMPORT_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND|does not provide an export named/i;
+/** W1-T10919: true when a test runner's report shows it LOADED NO TEST FILE — the top-level TAP plan `1..0` or a
+ *  node `# tests 0` with no top-level `ok`/`not ok` line, or Vitest's own "No test files found". A runner that
+ *  loaded a file and matched no title still prints that file's top-level wrapper, so this never reads a worker's
+ *  miss as an empty scope; and no output at all is no evidence either way. */
+export function runnerLoadedNoTestFile(stdout: string, stderr = ""): boolean {
+  if (/No test files found/i.test(`${stdout}\n${stderr}`)) return true;
+  if (/^(?:not )?ok \d+/m.test(stdout)) return false;
+  return /^1\.\.0\s*$/m.test(stdout) || /^# tests 0\s*$/m.test(stdout);
+}
+
+/** W1-T18000: a zero match keeps the end of its own output, so its reason can be read later. A run that loaded no test
+ *  file, though a head file holds the title, never looked for the test: `loadError` marks it for {@link judgeCriterion}. */
+function recordZeroMatch(w: WhitelistedProof, titleHeld: boolean, stdout: string, stderr = ""): "no-match" {
+  const tail = proofFailureTail(stdout, stderr);
+  if (tail !== "") w.failureTail = tail;
+  if (titleHeld && runnerLoadedNoTestFile(stdout, stderr)) w.loadError = NO_TEST_FILE_LOADED;
+  return "no-match";
+}
+const NO_TEST_FILE_LOADED = "the runner loaded no test file, though a head file holds the proof's title";
+
 function recordLoadError(w: WhitelistedProof, output: string): void {
   w.loadError = output.split("\n").find((line) => MODULE_LOAD_ERROR_RE.test(line))?.trim().slice(0, 180) ?? "test files failed to load";
 }
@@ -5789,6 +5818,7 @@ export function judgeCriterion(
               }
             }
           } else if (outcome === "no-match") {
+            failureTail = whitelisted.failureTail;
             // ZERO tests matched the name pattern on a COMPLETED run. EITHER a proof-authoring mismatch — the house
             // convention writes a `unit test:` proof as PROSE describing behaviour, see {@link
             // readsAsScenarioNarrative} — OR genuine test theater, a proof naming a specific, fabricated test
@@ -5809,6 +5839,13 @@ export function judgeCriterion(
               proofExec = "not_yet_built";
               proofSkip = "forward-reference";
               reason = filingForwardReason(reason, whitelisted, filingTarget);
+            } else if (whitelisted.loadError !== undefined) {
+              // W1-T18000: a head file holds the title and the run never loaded it, so nothing here says the test is absent.
+              proofExec = "cannot_evaluate";
+              proofSkip = "cannot-load";
+              loadError = whitelisted.loadError;
+              met = false;
+              reason = `proof cannot-evaluate: ${loadError} (${whitelisted.label})`;
             } else if (readsAsScenarioNarrative(whitelisted.label)) {
               // A prose paraphrase, not a bare name: NOT a failing test. Degrade to `not_executable`, the keyword
               // floor standing as computed, and ANNOTATE why, so an author sees "names no matching test" rather than
@@ -6046,7 +6083,8 @@ export function judgeCriterion(
     ...((proofExec === "executed_fail" || (proofExec as ProofExecOutcome) === "inconclusive_load" || proofExec === "sandbox_start_failed") && proofFailureOutput
       ? { proofFailureOutput } : {}),
     ...(proofExec === "executed_fail" || proofExec === "cannot_evaluate"
-      ? { failureTail: failureTail || "(the proof printed nothing)" } : {}), floorMet, holdout: !!criterion.holdout,
+      ? { failureTail: failureTail || "(the proof printed nothing)" }
+      : proofSkip === "prose-no-match" && failureTail ? { failureTail } : {}), floorMet, holdout: !!criterion.holdout,
   };
 }
 
@@ -7393,7 +7431,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
   // Two maps rather than one sentinel-bearing map: a cached THROW and a cached "no-match" must not be distinguishable
   // only by a value that could itself be a legitimate result.
   const returned = new Map<string, {
-    outcome: ReturnType<ProofExecutor>; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean;
+    outcome: ReturnType<ProofExecutor>; loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean;
     load: ProofLoadRecord;
   }>();
   const thrown = new Map<string, { error: unknown; failureOutput?: string; failureTail?: string; load: ProofLoadRecord }>();
@@ -7418,6 +7456,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
         const prior = returned.get(key)!;
         whitelisted.failureOutput = prior.failureOutput;
         whitelisted.failureTail = prior.failureTail;
+        whitelisted.loadError = prior.loadError;
         whitelisted.cancellationOnly = prior.cancellationOnly;
         whitelisted.executionLoad = prior.load;
         return prior.outcome;
@@ -7429,7 +7468,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
         const outcome = exec(whitelisted, cwd);
         const load = whitelisted.executionLoad ?? { start, end: sample() };
         whitelisted.executionLoad = load;
-        returned.set(key, { outcome, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
+        returned.set(key, { outcome, loadError: whitelisted.loadError, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
           cancellationOnly: whitelisted.cancellationOnly, load });
         return outcome;
       } catch (e) {
