@@ -6,6 +6,7 @@ import type { ActionsMinutesNotice } from "./actions-minutes.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { parseInstanceRegistry } from "./instance-registry.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import { targetProfileFor } from "./target-profiles.js";
 
 /**
@@ -27,7 +28,10 @@ export const FLEET_STANDARD_UNREAD_STEP = "fleet_standard.unread";
 export const FLEET_STANDARD_NOTICE_STEP = "fleet_standard.notice";
 export const FLEET_STANDARD_FAILED_STEP = "fleet_standard.failed";
 export const FLEET_STANDARD_STATE_FILE = "fleet-standard.json";
-export const STANDARD_EXCEPTIONS_FILE = ".remudero/fleet-standard.yaml";
+/** Where every managed repository keeps its files, relative to its root. */
+const LAYOUT = resolveRepoLayout("", () => undefined);
+const TASK_SHARDS = join(LAYOUT.planDir, "tasks.d");
+export const STANDARD_EXCEPTIONS_FILE = join(LAYOUT.stateDir, "fleet-standard.yaml");
 
 const REVIEW_CHECK = "remudero-review";
 /** The fleet's GitHub App, the one source a pinned review status may come from. */
@@ -85,7 +89,7 @@ export const FLEET_STANDARD_POINTS: readonly StandardPoint[] = [
   { id: "time-limits", check: (f) => some(f.workflows.flatMap((w) => w.untimedJobs.map((j) => `${j} in ${w.name}`)), "jobs without a time limit") },
   { id: "live-check", check: (f) => f.workflows.some((w) => /^live-check\.ya?ml$/.test(w.name) && w.scheduled) || "no scheduled live-check workflow" },
   { id: "agent-rules", check: (f) => f.hasAgentRules || "no CLAUDE.md or AGENTS.md" },
-  { id: "plan", check: (f) => f.hasPlan || "no plan/tasks.yaml or plan/tasks.d" },
+  { id: "plan", check: (f) => f.hasPlan || `no ${LAYOUT.planMonolith} or ${TASK_SHARDS}` },
   { id: "test-folders", check: (f) => f.hasTestFolders || "no row in core's contracts/target-profiles.json" },
   { id: "exceptions-file", check: (f) => f.exceptionsFault ?? true },
 ];
@@ -156,8 +160,8 @@ export async function readRepositoryFacts(readJson: ReadJson, fullName: string, 
   const blob = (alias: string, path: string) => `${alias}:object(expression:${JSON.stringify(`HEAD:${path}`)}){__typename ... on Blob{text}}`;
   const answer = object(object(await readJson(["api", "graphql", "-f", `query=query{repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(repo)}){` +
     `workflows:object(expression:"HEAD:.github/workflows"){... on Tree{entries{name object{... on Blob{text}}}}} ` +
-    [blob("dependabot", ".github/dependabot.yml"), blob("claude", "CLAUDE.md"), blob("agents", "AGENTS.md"), blob("plan", "plan/tasks.yaml"),
-      blob("tasks", "plan/tasks.d"), blob("exceptions", STANDARD_EXCEPTIONS_FILE)].join(" ") + "}}"])).data).repository;
+    [blob("dependabot", ".github/dependabot.yml"), blob("claude", "CLAUDE.md"), blob("agents", "AGENTS.md"), blob("plan", LAYOUT.planMonolith),
+      blob("tasks", TASK_SHARDS), blob("exceptions", STANDARD_EXCEPTIONS_FILE)].join(" ") + "}}"])).data).repository;
   const files = object(answer);
   if (!Object.hasOwn(files, "workflows")) throw new Error("GitHub returned no files");
   const present = (key: string) => typeof object(files[key]).__typename === "string";

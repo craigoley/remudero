@@ -978,6 +978,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "inbox.draft_rung.error",
   "ratify.approved",
   "ratify.approve_refused", // `rmd approve --each` tells the ids already answered from those to try again (W1-T18376).
+  "approve.error", // The fleet lane tells a refused draft from another failure by it (W1-T18636).
   "approve.id_materialized", // The saved improvement filing receipt recovers the actual task identities from this row.
   "ratify.reframed",
   // W1-T2604: inbox.ts's `declinedReasonInLedger` reads this row — the decline's one receipt.
