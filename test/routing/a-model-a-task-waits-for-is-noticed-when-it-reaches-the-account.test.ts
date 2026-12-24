@@ -26,10 +26,10 @@ function host(t: TestContext): { root: string; stateDir: string; config: Config 
 }
 
 /** One daily pass over `models`, through the watch the measurement cadence runs. */
-async function pass(at: ReturnType<typeof host>, models: string[], alertWanted?: (task: string) => string | null): Promise<Row[]> {
+async function pass(at: ReturnType<typeof host>, models: string[] | Error, alertWanted?: (task: string) => string | null): Promise<Row[]> {
   const rows: Row[] = [];
   const watch = buildModelReleaseWatch({ checkoutRoot: at.root, stateDir: at.stateDir, readDoc: async () => "", readWanted: async () => [WANTED], alertWanted });
-  await watch({ config: at.config, routedModels: [], statePath: join(at.stateDir, "successors.json"), readCash: async () => models,
+  await watch({ config: at.config, routedModels: [], statePath: join(at.stateDir, "successors.json"), readCash: async () => { if (models instanceof Error) throw models; return models; },
     readCodex: async () => { throw new Error("codex is down"); }, ledger: (row) => void rows.push(row) });
   return rows.filter((row) => row.source === "wanted-models" || String(row.sources) === "wanted-models");
 }
@@ -69,8 +69,15 @@ test("an absent model is unknown while its control is missing or an account is u
   assert.equal(wantedModelState(WANTED, { models: ["Acme-Code-2-Flash-Lite"], complete: true }), "unknown", "another model whose name starts the same is not it");
   assert.equal(wantedModelState(WANTED, { models: ["ACME-CODE-2-FLASH"], complete: false }), "listed", "a listed model is listed whatever else failed");
 
+  // The daily pass writes that answer: with the control missing, and with no account readable at all.
+  const at = host(t);
+  for (const catalog of [["another-model-1"], new Error("cash model catalog failed with HTTP 503")]) {
+    const rows = await pass(at, catalog, () => assert.fail("an unknown state asks nobody"));
+    assert.deepEqual(rows.map(({ step, waiting_task, state }) => ({ step, waiting_task, state })), [{ step: "model.successor.read", waiting_task: "W9-T1", state: "unknown" }]);
+  }
+
   // The live catalog reader says which it was: one account answers and the other has no key here.
-  const { config, stateDir } = host(t);
+  const { config, stateDir } = at;
   const two = { ...config, workerProviders: { ...config.workerProviders, enabled: ["cash"], cashDeploymentEndpoints: { x: { endpoint: "https://second.example.test/", keyEnv: "RMD_TEST_ABSENT_KEY" } } } } as unknown as Config;
   t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ data: [{ id: CONTROL }] })));
   const before = process.env.RMD_OPENWEIGHT_API_KEY;
@@ -79,6 +86,11 @@ test("an absent model is unknown while its control is missing or an account is u
   const seen: unknown[] = [];
   await watchSuccessorModels({ config: two, routedModels: [], statePath: join(stateDir, "s.json"), onCashCatalog: async (catalog) => void seen.push(catalog) });
   assert.deepEqual(seen, [{ models: [CONTROL], complete: false }]);
+  delete process.env.RMD_OPENWEIGHT_API_KEY;
+  const heard: unknown[] = [];
+  const refused = await watchSuccessorModels({ config: two, routedModels: [], statePath: join(stateDir, "s.json"), onCashCatalog: async (catalog) => void heard.push(catalog) });
+  assert.equal(refused.status, "refused");
+  assert.deepEqual(heard, [{ models: [], complete: false }], "no account answered, and the wanted check still hears it");
 });
 
 test("a wanted list that cannot be read is one refused row that quotes nothing, and the catalog watch goes on", async (t) => {

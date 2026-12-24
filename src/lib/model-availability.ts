@@ -61,7 +61,7 @@ export interface SuccessorWatchOptions {
   ledger?: (row: { step: string; [key: string]: unknown }) => void;
   /** Return a durable issue URL when the alert was delivered; null means it was not delivered. */
   alert?: (alert: SuccessorAlert) => string | null | Promise<string | null>;
-  /** Given the cash catalog as soon as it is read; `complete` is false when an account could not be read. */
+  /** Given the cash catalog as soon as it is read, and an empty one when no account could be; `complete` is false when any could not. */
   onCashCatalog?: (catalog: { models: readonly string[]; complete: boolean }) => Promise<void>;
 }
 
@@ -291,7 +291,8 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
   let codex: readonly string[] = [];
   try {
     [cash, codex] = await Promise.all([
-      cashReader ? cashReader().then(async (models) => { await opts.onCashCatalog?.({ models, complete }); return models; }) : Promise.resolve([]),
+      cashReader ? cashReader().then(async (models) => { await opts.onCashCatalog?.({ models, complete }); return models; },
+        async (error: unknown) => { await opts.onCashCatalog?.({ models: [], complete: false }); throw error; }) : Promise.resolve([]),
       codexReader ? codexReader() : Promise.resolve([]),
     ]);
   } catch (error) {
