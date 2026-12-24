@@ -236,6 +236,7 @@ export async function runSessionDraftPass(p: SessionDraftPorts): Promise<void> {
       try {
         catalog = await p.catalog();
       } catch (error) {
+        // An unread catalog proves nothing about a draft, so each one waits with the reason for a later pass.
         for (const { entry } of open) wait(entry.id, `a task catalog could not be read: ${reasonOf(error)}`);
         return;
       }
@@ -263,6 +264,7 @@ export async function runSessionDraftPass(p: SessionDraftPorts): Promise<void> {
         try {
           refusal = refusalOf(folder, sessionDraftRecord(entry, UNRESERVED_ID), catalog, staged.flatMap((f) => tasksOf(f.text)), p.pathExists);
         } catch (error) {
+          // A check that threw refuses the draft in its own words; nothing has an id yet.
           refusal = reasonOf(error);
         }
         if (refusal !== undefined) { answer(draft, "rejected", refusal); continue; }
@@ -283,6 +285,7 @@ async function file(p: SessionDraftPorts, at: PlanDestinationRepository, folder:
   try {
     taskId = await p.reserve(at);
   } catch (error) {
+    // Nothing was written, so the draft waits and the next pass asks for an id again.
     return to.wait(entry.id, `no task id could be reserved: ${reasonOf(error)}`);
   }
   const content = sessionDraftRecord(entry, taskId);
