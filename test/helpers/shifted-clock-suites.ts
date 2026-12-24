@@ -11,14 +11,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type SweepRow = { suite: string };
-// `scripts/**` is outside tsconfig's `include`, so the sweep loads through a dynamic specifier, as
-// test/clock-sweep.test.ts loads it.
-const { classifySweep, deriveCandidates, runnableCandidates, SUITE_PRELOAD, suiteName, SWEEP_SHIFT_DAYS } = (await import(
-  pathToFileURL(join(REPO_ROOT, "scripts", "clock-sweep.mjs")).href)) as {
+// @ts-expect-error -- repository scripts are native JavaScript and intentionally outside the TypeScript project.
+const { classifySweep, deriveCandidates, runnableCandidates, SUITE_PRELOAD, suiteName, SWEEP_SHIFT_DAYS } = (await import("#scripts/clock-sweep.mjs")) as unknown as {
   classifySweep: (results: Map<string, { failed: boolean }>) => { newDrift: SweepRow[]; drifted: SweepRow[] };
   deriveCandidates: () => string[];
   runnableCandidates: (candidates: string[]) => string[];
