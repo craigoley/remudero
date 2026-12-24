@@ -13,6 +13,7 @@ import {
   type ContainedProcess,
   type ContainedSpawnOptions,
 } from "./worker-containment.js";
+import { lowerRunChildPriority, type RunChildPriorityPorts } from "./run-child.js";
 import type { RetroTriggerDecision } from "./retro.js";
 
 export const AUTOMATED_RETRO_DECISION_ENV = "RMD_AUTOMATED_RETRO_DECISION";
@@ -214,6 +215,8 @@ export async function runAutomatedRetroSubprocess(
     entrypoint?: string;
     /** W1-T17959: where the retro's two output files go. Absent: pipes to this process, which end with it. */
     outputDir?: string;
+    /** W1-T18015: the priority seams. A test that injects `spawn` hands back a made-up pid, so without these it lowers nothing. */
+    priority?: RunChildPriorityPorts;
   } = {},
 ): Promise<void> {
   const spawn = deps.spawn ?? spawnDetachedGroup;
@@ -257,6 +260,8 @@ export async function runAutomatedRetroSubprocess(
       },
     );
     const child = contained.process;
+    // W1-T18015: a retro runs for up to an hour beside the reviews, so it yields the CPU as every other child does.
+    if (deps.spawn === undefined || deps.priority !== undefined) void lowerRunChildPriority(contained.pid, log, deps.priority);
     // Null when the output goes to files.
     (child.stdout as typeof child.stdout | null)?.on("data", (chunk: Buffer | string) => {
       stdout = boundedTail(`${stdout}${String(chunk)}`, secrets);

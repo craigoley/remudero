@@ -19,6 +19,8 @@
  * W1-T9487: W1-T9094 stopped the build daemon recycling for serve-only image inputs, so the daemon's
  * image stopped being serve's measure: serve is judged against the newest PUBLISHED image for its own
  * inputs, read from its `/etc/rmd-build-sha`; only when that cannot be read does the daemon's decide.
+ * W1-T18693: a memory limit that only GREW is applied to the running container instead ({@link servePolicyGrowth}). On
+ * 2026-12-24 a policy 273 MiB larger replaced serve at 14:27Z, four minutes after an out-of-memory kill: a second cold start.
  * W1-T9509: the handoff hold read the live ledger.ndjson alone, so a rotation (17:00:22Z on 2026-10-14) left
  * it no handoff row and the next tick replaced serve; it now reads the live file and the newest rotations.
  */
@@ -251,6 +253,16 @@ export function describeMountDrift(drift: MountPlanDrift[]): string {
   return drift.map(({ target, expected, actual }) => `${target} expected=${expected} actual=${actual ?? "absent"}`).join(", ");
 }
 
+/** W1-T18693: whether every drift is a memory limit that grew from one already set, which a running container can take.
+ *  A limit that shrinks, appears or goes away, and any other field, still needs a new container. Docker refuses a memory
+ *  limit above the stored memory-swap, so those two grow together or not at all. */
+export function servePolicyGrowth(drift: ResourcePolicyDrift[] | undefined): boolean {
+  if (drift === undefined || drift.length === 0) return false;
+  const fields = new Set(drift.map(({ field }) => field));
+  return fields.has("Memory") === fields.has("MemorySwap") && drift.every(({ field, expected, actual }) =>
+    (field === "Memory" || field === "MemorySwap" || field === "MemoryHigh") && actual > 0 && expected > actual);
+}
+
 /** Each KNOWN drift, named; an unknown or empty reading contributes nothing. */
 function driftDetails(drift: ResourcePolicyDrift[] | undefined, mountDrift: MountPlanDrift[] | undefined, imageDrift?: ServeImageDrift,
   unmountedInstances?: string[]): string[] {
@@ -425,12 +437,28 @@ export function runServePolicyCycle(
   if (opts.imageDriftOnly !== true || !deps.servePolicyDrift || !deps.replaceServe) {
     return { replaced: false, reason: "serve policy is converged only by the primary instance's watchdog tick" };
   }
-  const drift = deps.servePolicyDrift();
+  let drift = deps.servePolicyDrift();
+  // W1-T18693: growing the limits restarts nothing, so it waits for no handoff or spacing, only for STOP, PAUSE and health.
+  let growFailure: string | undefined;
+  if (servePolicyGrowth(drift) && deps.growServe && opts.dryRun !== true && deps.stopPresent?.() === false
+    && deps.pausePresent?.() === false && deps.serveHealthy?.() === true) {
+    const grown = drift!;
+    try {
+      deps.growServe(grown);
+      const after = deps.servePolicyDrift();
+      if (after === undefined || after.length > 0) throw new Error(`limits read back off the policy (${after ? describeDrift(after) : "unreadable"})`);
+      drift = after;
+      deps.log("deploy.serve_policy_grown", { reason: `raised on the running container, no replace: ${describeDrift(grown)}`, drift: grown });
+    } catch (err) {
+      // deliberate: the replace below is the fallback, and its rows carry this reason
+      growFailure = err instanceof Error ? err.message : String(err);
+    }
+  }
   const mountDrift = deps.serveMountPlanDrift?.();
   const imageDrift = readServeImage(deps);
   const nowMs = deps.now();
   const unmountedInstances = deps.serveUnmountedInstances?.(nowMs);
-  const decision = decideServePolicyConvergence({
+  const decided = decideServePolicyConvergence({
     drift,
     mountDrift,
     imageDrift,
@@ -446,6 +474,8 @@ export function runServePolicyCycle(
     nowMs,
     dryRun: opts.dryRun,
   });
+  const decision = growFailure === undefined ? decided
+    : { ...decided, reason: `${decided.reason}; raising the limits on the running container failed: ${growFailure}` };
   const counted = unmountedInstances?.length ? unmountedInstances : undefined;
   const rows = { drift: drift ?? [], ...(mountDrift ? { mountDrift } : {}), ...(imageDrift ? { imageDrift } : {}),
     ...(counted ? { unmountedInstances: counted, action: SERVE_MOUNT_ACTION } : {}) };
@@ -653,6 +683,11 @@ export function realServePolicyDeps(
       } catch {
         return undefined; // no such container or no docker — not observed healthy
       }
+    },
+    growServe: (drift) => {
+      const want = (field: ResourcePolicyDrift["field"]): string => String(drift.find((d) => d.field === field)?.expected ?? 0);
+      exec("bash", ["-c", 'source "$1" && shift && mht_grow_running "$@"', "grow-serve", join(o.installPath, "deploy", "memory-high-tuner.sh"),
+        SERVE_POLICY_CONTAINER, want("Memory"), want("MemorySwap"), want("MemoryHigh")]);
     },
     replaceServe: () => observeSelectedRegistrySync(observer, "serve-policy-replace", {
       instanceName: selectedInstance ?? instanceName, stateRoot: o.stateRoot, containerName: SERVE_POLICY_CONTAINER, namespace: "host",

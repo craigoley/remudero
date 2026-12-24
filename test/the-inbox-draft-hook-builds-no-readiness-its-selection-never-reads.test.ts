@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Config } from "../src/lib/config.js";
-import { anchorFingerprint, type Proposal } from "../src/lib/inbox.js";
+import { anchorFingerprint, inboxDraftExampleFragmentYaml, type Proposal } from "../src/lib/inbox.js";
 import { loadPlan } from "../src/lib/plan.js";
 import { buildBatchedGithub } from "../src/lib/status.js";
 import { makeTempDir } from "../src/lib/tmp.js";
@@ -45,7 +45,7 @@ test(`${PROOF} — a pass without tick facts preserves selection and constructs 
     { id: "P-CACHED", summary: "fresh draft", evidenceAnchors: [anchor] },
   ];
   const draft = (id: string, fingerprint: string) => ({
-    proposalId: id, fragmentYaml: "[]", stampLine: `- ${id}`, anchorFingerprint: fingerprint,
+    proposalId: id, fragmentYaml: inboxDraftExampleFragmentYaml(), stampLine: `- ${id}`, anchorFingerprint: fingerprint,
   });
   writeFileSync(join(state, "inbox-proposals.json"), JSON.stringify({ proposals }));
   writeFileSync(join(state, "inbox-drafts.json"), JSON.stringify({
