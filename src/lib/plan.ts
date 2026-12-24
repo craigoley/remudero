@@ -1381,6 +1381,22 @@ type CachedPlanBlob = {
   malformedDependency?: string;
 };
 
+/**
+ * What one plan file's parse gave, in a form another thread reads without parsing its YAML again. The marks a clone
+ * drops travel beside the tasks, and a refused file keeps its text, which names the ids its quarantine reports.
+ */
+export type ParsedPlanBlob = CachedPlanBlob & { invalidExpedite?: Array<[at: number, value: string]>; text?: string };
+
+/** The parse `cache` holds for each of `blobs`, after {@link mergePlanBlobsQuarantiningDuplicates} filled it from them. */
+export function parsedPlanBlobs(blobs: ReadonlyArray<{ label: string; text: string }>, cache: PlanBlobCache): ParsedPlanBlob[] {
+  return blobs.map(({ label, text }) => {
+    const entry = cache.entries.get(planBlobPath(label));
+    if (!entry) throw new Error(`the plan parse holds no entry for ${label}`);
+    const invalidExpedite = entry.tasks.flatMap((task, at): Array<[number, string]> => (task.expedite_invalid === undefined ? [] : [[at, task.expedite_invalid]]));
+    return { ...entry, ...(invalidExpedite.length > 0 ? { invalidExpedite } : {}), ...(entry.error ? { text } : {}) };
+  });
+}
+
 /** One path's current pin only. A merge replaces the entries after validation succeeds. */
 export class PlanBlobCache {
   entries = new Map<string, CachedPlanBlob>();
@@ -1390,12 +1406,27 @@ export class PlanBlobCache {
   reusedBlobs = 0;
 }
 
+/** Ref labels are `<ref>:<repo-relative path>`; changing the ref must not invalidate unchanged content. */
+const planBlobPath = (label: string): string => label.slice(label.indexOf(":") + 1);
+
+const relabelled = (entry: CachedPlanBlob, label: string): CachedPlanBlob =>
+  entry.label === label ? entry : { ...entry, label, tasks: entry.tasks.map((task) => markInvalidExpedite({ ...task, sourcePath: label }, task.expedite_invalid)) };
+
+/** The tasks `entry` holds, its duplicates and its refusal told again as the parse itself tells them. */
+function answerBlob(entry: CachedPlanBlob, label: string, onDuplicate?: (id: string) => void): Task[] {
+  for (const id of entry.duplicates) (onDuplicate ?? rejectDuplicateTaskId)(id);
+  if (entry.error) {
+    const prefix = entry.error.prefix === "yaml" ? `plan is not valid YAML (${label}): ` : entry.error.prefix === "task" ? `${label}: task ` : "";
+    throw new PlanError(prefix + entry.error.message);
+  }
+  return entry.tasks;
+}
+
 function cachedBlobParser(
   cache: PlanBlobCache,
   next: Map<string, CachedPlanBlob>,
   counts: { parsedBlobs: number; reusedBlobs: number },
-  // Ref labels are `<ref>:<repo-relative path>`; changing the ref must not invalidate unchanged content.
-  pathForLabel = (label: string) => label.slice(label.indexOf(":") + 1),
+  pathForLabel = planBlobPath,
   /** W1-T13969: answer a blob this path no longer pins from any parse of the same content kept by `retained`. */
   acrossRefs = false,
   /** W1-T15662: the parse a miss runs; a strict merge binds its YAML options and dependency mode here. */
@@ -1408,7 +1439,7 @@ function cachedBlobParser(
     if (entry?.hash !== hash && acrossRefs) entry = cache.retained.get(hash);
     if (entry?.hash === hash) {
       counts.reusedBlobs++;
-      if (entry.label !== label) entry = { ...entry, label, tasks: entry.tasks.map((task) => markInvalidExpedite({ ...task, sourcePath: label }, task.expedite_invalid)) };
+      entry = relabelled(entry, label);
     } else {
       counts.parsedBlobs++;
       entry = { hash, label, tasks: [], duplicates: [] };
@@ -1428,12 +1459,7 @@ function cachedBlobParser(
       }
     }
     next.set(path, entry);
-    for (const id of entry.duplicates) (onDuplicate ?? rejectDuplicateTaskId)(id);
-    if (entry.error) {
-      const prefix = entry.error.prefix === "yaml" ? `plan is not valid YAML (${label}): ` : entry.error.prefix === "task" ? `${label}: task ` : "";
-      throw new PlanError(prefix + entry.error.message);
-    }
-    return entry.tasks;
+    return answerBlob(entry, label, onDuplicate);
   };
 }
 
@@ -1445,21 +1471,56 @@ export function mergePlanBlobsQuarantiningDuplicates(blobs: Array<{ label: strin
   plan: Plan;
   quarantined: QuarantinedTask[];
 } {
-  const duplicateFiles = new Map<string, string[]>();
-  const invalid: QuarantinedTask[] = [];
   const next = new Map<string, CachedPlanBlob>();
   const counts = { parsedBlobs: 0, reusedBlobs: 0 };
-  const tasks = mergeBlobTasks(
-    blobs,
-    (id, earlierLabel, laterLabel) => recordDuplicate(duplicateFiles, id, earlierLabel, laterLabel),
-    (label, err, text) => invalid.push(...invalidShard(label, err, text)),
-    cache ? cachedBlobParser(cache, next, counts) : parseRefusingBadVerify,
-  );
-  const read = quarantineDuplicates(tasks, duplicateFiles, blobs[0]?.label ?? "plan", invalid, keepsUnseenDependency);
+  const read = mergeQuarantining(blobs, cache ? cachedBlobParser(cache, next, counts) : parseRefusingBadVerify, keepsUnseenDependency);
   if (cache) {
     cache.entries = next;
     Object.assign(cache, counts);
   }
+  return read;
+}
+
+function mergeQuarantining(blobs: Array<{ label: string; text: string }>, parse: typeof parseTasksFromYaml, keepsUnseenDependency?: KeepsUnseenDependency) {
+  const duplicateFiles = new Map<string, string[]>();
+  const invalid: QuarantinedTask[] = [];
+  const tasks = mergeBlobTasks(
+    blobs,
+    (id, earlierLabel, laterLabel) => recordDuplicate(duplicateFiles, id, earlierLabel, laterLabel),
+    (label, err, text) => invalid.push(...invalidShard(label, err, text)),
+    parse,
+  );
+  return quarantineDuplicates(tasks, duplicateFiles, blobs[0]?.label ?? "plan", invalid, keepsUnseenDependency);
+}
+
+/**
+ * {@link mergePlanBlobsQuarantiningDuplicates} for files another thread already parsed ({@link parsedPlanBlobs}): the
+ * same merge, quarantine and dependency checks, with no YAML read. A file whose content `cache` holds is not read at all.
+ */
+export function mergeParsedPlanBlobs(blobs: ReadonlyArray<{ label: string; hash: string; read: () => ParsedPlanBlob }>, cache: PlanBlobCache): {
+  plan: Plan;
+  quarantined: QuarantinedTask[];
+} {
+  const next = new Map<string, CachedPlanBlob>();
+  const counts = { parsedBlobs: 0, reusedBlobs: 0 };
+  const texts = blobs.map(({ label, hash, read }) => {
+    const path = planBlobPath(label);
+    const kept = cache.entries.get(path);
+    // A refused file is read again: its text, which its quarantine needs, is not kept.
+    if (kept?.hash === hash && !kept.error) {
+      counts.reusedBlobs++;
+      next.set(path, relabelled(kept, label));
+      return { label, text: "" };
+    }
+    const { invalidExpedite = [], text = "", ...entry } = read();
+    if (entry.hash !== hash || entry.label !== label) throw new Error(`the handed-over parse of ${label} is not that file's`);
+    for (const [at, value] of invalidExpedite) markInvalidExpedite(entry.tasks[at]!, value);
+    next.set(path, entry);
+    return { label, text };
+  });
+  const read = mergeQuarantining(texts, (_text, label, onDuplicate) => answerBlob(next.get(planBlobPath(label))!, label, onDuplicate));
+  cache.entries = next;
+  Object.assign(cache, counts);
   return read;
 }
 
