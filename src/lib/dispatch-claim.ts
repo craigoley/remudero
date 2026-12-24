@@ -787,6 +787,88 @@ export async function releaseDispatchClaimAsync(
   return { ...decision, dropped: await reserver.drop(taskId, expect !== undefined ? { expect } : {}) };
 }
 
+/** W1-T18747: how long a run waits before each further try to free its claim. A checkout that another lane's git is
+ *  changing recovers within seconds, and a claim that outlives every try is left to {@link leftBehindClaims}. */
+export const HELD_CLAIM_RELEASE_WAITS_MS: readonly number[] = [1_000, 5_000, 15_000];
+
+/** W1-T18747: task id to the claim sha a finished run of THIS process could not free. Memory is enough: once the
+ *  process is gone too, {@link claimantGoneReason} reads the claim's own pid. */
+const leftBehindClaims = new Map<string, string>();
+
+type HeldClaimStanding =
+  | { readonly state: "mine"; readonly sha: string }
+  | { readonly state: "absent" | "another-claim" | "unreadable" | "unlisted" };
+
+/** What stands at the ref after a drop that did not report success. A renewal whose push landed but was reported as
+ *  failed leaves a newer sha of the same mint, which is still this run's claim. */
+async function heldClaimStanding(taskId: string, reserver: DispatchClaimReserverAsync, held: string): Promise<HeldClaimStanding> {
+  if (!reserver.listHeld) return { state: "unlisted" };
+  const listing = await reserver.listHeld();
+  if (!listing.ok) return { state: "unreadable" };
+  const sha = listing.claims.find((claim) => claim.taskId === taskId)?.holder;
+  if (sha === undefined) return { state: "absent" };
+  if (sha === held) return { state: "mine", sha };
+  const own = parseClaimAnchorMessage(await reserver.anchorMessage?.(taskId, held));
+  const now = parseClaimAnchorMessage(await reserver.anchorMessage?.(taskId, sha));
+  if (own === undefined || now === undefined) return { state: "unreadable" };
+  const sameMint = own.pid === now.pid && own.host === now.host && own.mintedAtMs === now.mintedAtMs;
+  return sameMint ? { state: "mine", sha } : { state: "another-claim" };
+}
+
+/**
+ * W1-T18747: a run frees the claim it holds, whatever way it ends. A drop that did not take is tried again while the
+ * claim still stands, always pinned to this run's own sha, and one row records the end. A claim that outlives every try
+ * is remembered, and {@link reclaimSilentDispatchClaim} frees it on the next sweep. Never throws: the run's own verdict
+ * or error is what its caller reports.
+ */
+export async function releaseHeldDispatchClaim(
+  taskId: string,
+  reserver: DispatchClaimReserverAsync,
+  anchor: string,
+  log: (step: string, fields: Record<string, unknown>) => void,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<void> {
+  let held = anchor;
+  leftBehindClaims.set(taskId, held);
+  try {
+    for (let tries = 1; ; tries++) {
+      const { arm, release, dropped, reason } = await releaseDispatchClaimAsync(taskId, reserver, { anchor: held });
+      const standing: HeldClaimStanding = dropped ? { state: "absent" } : await heldClaimStanding(taskId, reserver, held);
+      if (standing.state === "mine") leftBehindClaims.set(taskId, (held = standing.sha));
+      const over = standing.state === "absent" || standing.state === "another-claim";
+      const waitMs = over || standing.state === "unlisted" ? undefined : HELD_CLAIM_RELEASE_WAITS_MS[tries - 1];
+      if (waitMs === undefined) {
+        if (over) leftBehindClaims.delete(taskId);
+        log("dispatch.claim_released", { ref: dispatchClaimRef(taskId), arm, release, dropped, reason, tries, ...(dropped ? {} : { claim_after: standing.state }) });
+        return;
+      }
+      await sleep(waitMs);
+    }
+  } catch (error) {
+    // The claim stays in leftBehindClaims, so the next sweep frees it.
+    log("dispatch.claim_release_error", { error: String((error as Error)?.message ?? error) });
+  }
+}
+
+/**
+ * W1-T18747: why the claim at `sha` provably has no claimant left, or `undefined` on any doubt. Either a finished run
+ * of this process could not free it, or a fleet lane of this instance minted it on this host and neither that process
+ * nor the last one to renew it exists. A reused pid reads as present, which keeps the claim.
+ */
+function claimantGoneReason(i: {
+  taskId: string; sha: string; anchor: ClaimAnchorIdentity; message: string | undefined; mine: boolean;
+  host: Pick<NonNullable<BootSweepInputs["hostProbe"]>, "hostname" | "pidPresent"> | undefined;
+}): string | undefined {
+  const said = `${dispatchClaimRef(i.taskId)} is held by ${i.anchor.pid}@${i.anchor.host}, minted ${i.anchor.mintedAtIso}`;
+  if (leftBehindClaims.get(i.taskId) === i.sha) return `${said}; this process's own run took it, has ended and could not free it — releasing`;
+  if (!i.mine || i.host === undefined) return undefined;
+  const localHost = i.host.hostname();
+  const renewer = /^(\d+)@(\S+)$/.exec(parseClaimRenewal(i.message)?.by ?? `${i.anchor.pid}@${i.anchor.host}`);
+  if (!renewer || !sameHost(i.anchor.host, localHost) || !sameHost(renewer[2]!, localHost)) return undefined;
+  if (i.host.pidPresent(i.anchor.pid) || i.host.pidPresent(Number(renewer[1]))) return undefined;
+  return `${said} by a fleet lane of this instance, and pid ${i.anchor.pid} no longer exists on this host — releasing`;
+}
+
 const MINT_ROW_ARCHIVE_READS = 3;
 
 function claimLedgerFiles(stateDir: string, anchor: ClaimAnchorIdentity, fs: LedgerGrepFsDeps): Array<{ path: string; gzip: boolean; name: string }> {
@@ -1336,6 +1418,8 @@ export interface ClaimSilenceJudgeInputs {
   mintedByThisInstance?: (anchor: ClaimAnchorIdentity) => boolean;
   /** This instance's host, which a fleet lane's mint row names; absent ⇒ `os.hostname()`. */
   localHost?: string;
+  /** W1-T18747: reads whether a claim's own process still exists here. Absent ⇒ no claim is judged by its pid. */
+  hostProbe?: Pick<NonNullable<BootSweepInputs["hostProbe"]>, "hostname" | "pidPresent">;
   /** W1-T14874: the tick sweep drops a silent claim but never takes the task, so it retries no create. Absent ⇒ a lane. */
   surface?: "tick-sweep";
 }
@@ -1360,12 +1444,19 @@ export async function reclaimSilentDispatchClaim(
   const readRows = deps.readRows ?? ((since: string) => readLedgerUnionRecords(deps.stateDir, { since, step: CLAIM_SILENCE_LEDGER_STEPS }));
   const rows = await readRows(fixedClock(nowMs - DISPATCH_VALUE_WINDOW_MS).iso());
   const window = claimSilenceWindow(rows);
-  const judged = window.samples > 0 ? await reserver.holder(taskId) : undefined;
+  const readable = window.samples > 0 || deps.hostProbe !== undefined || leftBehindClaims.has(taskId);
+  const judged = readable ? await reserver.holder(taskId) : undefined;
   const message = judged ? await reserver.anchorMessage?.(taskId) : undefined;
   const anchor = parseClaimAnchorMessage(message);
   const fleetMinted = (a: ClaimAnchorIdentity) => mintedByThisInstancesFleet(findClaimMintRow(deps.stateDir, taskId, a), deps.localHost ?? hostname());
   const mine = anchor !== undefined && (deps.mintedByThisInstance ?? fleetMinted)(anchor);
-  const branches = anchor !== undefined && !mine ? await readRunBranchActivity(taskId, deps.run) : undefined;
+  const gone = judged !== undefined && anchor !== undefined
+    ? claimantGoneReason({ taskId, sha: judged, anchor, message, mine, host: deps.hostProbe }) : undefined;
+  if (gone !== undefined) {
+    const fields = { ref: dispatchClaimRef(taskId), sha: judged, holder: `${anchor!.pid}@${anchor!.host}`, minted: anchor!.mintedAtIso, cause: "claimant-gone", reason: gone };
+    return dropJudgedClaim(taskId, reserver, deps, judged!, { verdict: "reclaim", reason: gone }, fields);
+  }
+  const branches = anchor !== undefined && !mine && window.samples > 0 ? await readRunBranchActivity(taskId, deps.run) : undefined;
   const lastSignOfLife = anchor !== undefined && branches?.ok ? claimLastSignOfLife(anchor, message, branches.newest) : undefined;
   const decision = decideClaimSilence({ taskId, anchor, lastSignOfLife, mintedByThisInstance: mine, window, nowMs });
   if (decision.verdict === "no-verdict" || decision.verdict === "alive") return decision;
@@ -1379,10 +1470,23 @@ export async function reclaimSilentDispatchClaim(
     if (!rows.some((r) => r.step === "dispatch.claim_unrenewed" && r.sha === judged)) deps.log("dispatch.claim_unrenewed", fields);
     return decision;
   }
-  const dropped = await reserver.drop(taskId, { expect: judged! });
+  return dropJudgedClaim(taskId, reserver, deps, judged!, decision, fields);
+}
+
+/** Drops the claim pinned to the sha judged; a lane then takes the task itself, the tick sweep never does. */
+async function dropJudgedClaim(
+  taskId: string,
+  reserver: DispatchClaimReserverAsync,
+  deps: ClaimSilenceJudgeInputs,
+  judged: string,
+  decision: ClaimSilenceDecision,
+  fields: Record<string, unknown>,
+): Promise<ClaimSilenceJudgement> {
+  const dropped = await reserver.drop(taskId, { expect: judged });
+  if (dropped && leftBehindClaims.get(taskId) === judged) leftBehindClaims.delete(taskId);
   deps.log("dispatch.claim_reclaimed", { ...fields, ...(deps.surface ? { surface: deps.surface } : {}), dropped });
   if (!dropped || deps.surface === "tick-sweep") return { ...decision, dropped };
-  deps.say?.(`RECLAIMED a silent claim — ${decision.reason}`);
+  deps.say?.(`RECLAIMED a ${decision.silenceMs === undefined ? "leftover" : "silent"} claim — ${decision.reason}`);
   const fresh = await reserver.mintAnchor();
   const retried = await reserver.attempt(taskId, fresh);
   if (retried !== "created") return { ...decision, dropped };
@@ -1518,12 +1622,7 @@ export async function yieldToFreshHandBuild<T>(
   if (hold.kind === "clear") return { note: hold.reason };
   deps.log("dispatch.claim", { ref: dispatchClaimRef(taskId), outcome: "hand_build_branch", proceed: false, reason: hold.reason, ...hold.fields });
   const ended = deps.end(hold.reason);
-  try {
-    const { arm, release, dropped, reason } = await releaseDispatchClaimAsync(taskId, reserver, { anchor });
-    deps.log("dispatch.claim_released", { ref: dispatchClaimRef(taskId), arm, release, dropped, reason });
-  } catch (error) {
-    deps.log("dispatch.claim_release_error", { error: String((error as Error)?.message ?? error) });
-  }
+  await releaseHeldDispatchClaim(taskId, reserver, anchor, deps.log);
   return { ended };
 }
 
