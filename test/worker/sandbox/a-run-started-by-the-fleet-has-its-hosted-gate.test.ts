@@ -1,10 +1,13 @@
 /**
  * W1-T18531: the hosted pre-open gate starts from `runTask`, the function the daemon and the CLI call. Each case drives one
  * implement run over a real origin, clone and worktree, and no spawn is injected: a guard that treats an injected spawn
- * differently hid this fault. A program named `claude`, first on PATH, plays the worker. The host's own gate child, the pre-push
- * checks and GitHub are stood in for too; the secret scan, the scratch push and the ledger row are the production ones.
+ * differently hid this fault. A program named `claude`, first on PATH, plays the worker. The host's own gate child and GitHub are
+ * stood in for too; the secret scan, the scratch push and the ledger row are the production ones.
+ * The fleet's builds run in a run child, a process that drops the daemon's marker, and the pre-push checks used to be skipped
+ * there. So criterion 1 starts that process and stands in for none of its pre-push checks.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,15 +15,15 @@ import { after, test, type TestContext } from "node:test";
 
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { HOSTED_GATE_REF_PREFIX } from "#src/lib/preopen-gate-hosted.js";
-import { runPreopenGate } from "#src/lib/preopen-gate.js";
+import { writePlanSnapshot } from "#src/lib/run-child.js";
+import { RUN_CHILD_SCHEMA, readStatus, runDir, writeSpec } from "#src/lib/run-child-contract.js";
 import { withLiveSpawnAllowed } from "#src/lib/spawn-guard.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { runTask } from "#test/helpers/run-task-test.js";
+import { STOP_AT_PUSH, runUntilPush } from "#test/helpers/run-until-push.js";
 
-const STOP_AT_PUSH = "the fixture stops the run before its branch is pushed";
 /** Made up, and joined here so that this file holds no text a secret scan would match. */
 const KEY = ["AKIA", "Q7ZX2M4N8P1R5T9V"].join("");
 
@@ -49,8 +52,39 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 });
 `, { mode: 0o755 });
 
-/** One run of task D whose worker writes `text`. `scanFrom` is the commit the scan starts at, main when absent. */
-async function build(t: TestContext, { text, scanFrom, core = "remudero" }: { text: string; scanFrom?: string; core?: string }) {
+/** Starts one run in a real run child, as the daemon does, and returns the message the run ended with. */
+function runInChild(root: string, installRoot: string): string {
+  const state = join(root, "state");
+  const runId = "run-D-1";
+  const dir = runDir(state, runId);
+  mkdirSync(dir, { recursive: true });
+  const snapshot = writePlanSnapshot(state, []);
+  writeSpec(dir, {
+    schema: RUN_CHILD_SCHEMA, taskId: "D", runId, instance: "fixture", engine: { sourceHash: "a".repeat(64), sha: "b".repeat(40) },
+    planSnapshotPath: snapshot.path, reservationId: "reservation-1", options: { skipGitSync: true },
+  });
+  const driver = join(root, "driver.mjs");
+  writeFileSync(driver, `
+import { runChildMain } from "file://${REPO_ROOT}/src/run-child-main.ts";
+import { runUntilPush } from "file://${REPO_ROOT}/test/helpers/run-until-push.ts";
+const paths = ${JSON.stringify({ root, installRoot, claudeBin: join(bin, "claude") })};
+process.exit(await runChildMain(process.argv.slice(2), {
+  loadRunPath: async () => ({}), env: {}, runTask: (id, options) => runUntilPush(id, options, paths),
+}));
+`);
+  // The daemon's own marker is set, as in the environment it hands down. A test's or a worker's marker would outrank the child's.
+  const env: NodeJS.ProcessEnv = { ...process.env, REMUDERO_DAEMON_PROCESS: "1" };
+  for (const name of ["NODE_TEST_CONTEXT", "REMUDERO_WORKER_SCOPE"]) delete env[name];
+  env.NODE_V8_COVERAGE = undefined; // delete is a no-op under a coverage session
+  const child = spawnSync(process.execPath, ["--import", "tsx", driver, "--run-dir", dir], { cwd: REPO_ROOT, env, encoding: "utf8" });
+  const status = readStatus(dir);
+  assert.ok(status.ok && status.value.failure, `the child wrote no failure: ${child.stderr}`);
+  return status.value.failure.message;
+}
+
+/** One run of task D whose worker writes `text`: in a run child, or here with the pre-push checks stood in for. `scanFrom` is the
+ *  commit the scan starts at, main when absent. */
+async function build(t: TestContext, { text, scanFrom, core = "remudero", child = false }: { text: string; scanFrom?: string; core?: string; child?: boolean }) {
   // A worker's home may not sit inside a git work tree, so the run's root is a plain folder.
   const root = { dir: mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}hosted-gate-`)) };
   const origin = gitRepo({ bare: true, scope: t });
@@ -78,8 +112,11 @@ async function build(t: TestContext, { text, scanFrom, core = "remudero" }: { te
   const home = join(root.dir, "home");
   mkdirSync(join(home, ".claude"), { recursive: true });
   writeFileSync(join(home, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "stub", expiresAt: 4_102_444_800_000 } }));
-  mkdirSync(join(root.dir, "hooks"));
-  const env = { HOME: home, PATH: `${bin}:${gh.dir}:${process.env.PATH}`, RMD_HARNESS_HOOKS_DIR: join(root.dir, "hooks") };
+  mkdirSync(join(home, ".config", "remudero"), { recursive: true });
+  writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ claudeBin: join(bin, "claude"), root: root.dir }));
+  mkdirSync(join(install.dir, "hooks"));
+  writeFileSync(join(install.dir, "hooks", "pre-push"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const env = { HOME: home, PATH: `${bin}:${gh.dir}:${process.env.PATH}`, RMD_HARNESS_HOOKS_DIR: join(install.dir, "hooks") };
   const saved = Object.keys(env).map((name) => [name, process.env[name]] as const);
   Object.assign(process.env, env);
   t.after(() => {
@@ -90,39 +127,28 @@ async function build(t: TestContext, { text, scanFrom, core = "remudero" }: { te
     for (const dir of [gh.dir, root.dir]) rmSync(dir, { recursive: true, force: true });
   });
 
-  let head = "";
-  await assert.rejects(withLiveWritesAllowed(() => withLiveSpawnAllowed(() => runTask("D", {
-    owner: "acme",
-    config: { claudeBin: join(bin, "claude"), root: root.dir, installRoot: install.dir, workerProviders: { harnessCommitsImplement: true } },
-    skipGitSync: true, planPath, handOffAtPrOpen: true,
-    github: { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => undefined },
-    claimReserver: { mintAnchor: () => "hosted-gate-anchor", attempt: () => "created", holder: () => undefined, drop: () => true },
-    containmentExec: async (token) => ({ transcript: `touch ../${token}: Operation not permitted`, outsideWriteCreated: false, insideWriteCreated: true, costUsd: 0 }),
-    isolationExec: async () => ({ transcript: "REPORT\naliases: 0\nfunctions: 0\nalias_names: -\nfunction_names: -", aliasCount: 0, functionCount: 0, functionNames: "-", costUsd: 0 }),
-    readHeadShaForProvenance: () => "c".repeat(40),
-    coveragePrecheckPorts: { changedFiles: () => [] },
-    implementPush: async () => { throw new Error(STOP_AT_PUSH); },
-    preopenGateRunner: (path, deps) => runPreopenGate(path, {
-      ...deps,
-      runGate: async () => ({ exitCode: 0 }),
+  if (child) assert.match(runInChild(root.dir, install.dir), new RegExp(STOP_AT_PUSH));
+  else {
+    await assert.rejects(withLiveWritesAllowed(() => withLiveSpawnAllowed(() => runUntilPush("D", {}, {
+      root: root.dir, installRoot: install.dir, claudeBin: join(bin, "claude"),
       runPushGate: async (cwd) => {
         const at = (rev: string) => seed.git("-C", cwd, "rev-parse", rev);
-        head = at("HEAD");
-        return { kind: "pass", reused: false, key: { tree: at("HEAD^{tree}"), head, base: scanFrom ?? at("origin/main"), recipe: "fixture" } };
+        return { kind: "pass", reused: false, key: { tree: at("HEAD^{tree}"), head: at("HEAD"), base: scanFrom ?? at("origin/main"), recipe: "fixture" } };
       },
-    }),
-  }))), new RegExp(STOP_AT_PUSH));
+    }))), new RegExp(STOP_AT_PUSH));
+  }
+  const head = readFileSync(join(root.dir, "gated-head"), "utf8");
 
   const rows = readFileSync(join(root.dir, "state", "ledger.ndjson"), "utf8").trim().split("\n")
     .map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.step === "implement.preopen_gate");
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0]!.result, "pass", "the host's own answer decides the build");
   const refs = readFileSync(received, "utf8").trim().split("\n").filter(Boolean).map((line) => line.split(" ") as [string, string, string]);
-  return { row: rows[0]!, head, refs, events: gh.calls().filter((call) => call.includes("/dispatches")) };
+  return { rows, row: rows[0]!, head, refs, events: gh.calls().filter((call) => call.includes("/dispatches")) };
 }
 
 test("W1-T18531 criterion 1: a run started through runTask sends its committed head to the hosted gate, and its row says so", async (t) => {
-  const { row, head, refs, events } = await build(t, { text: "export const value = 1;\n" });
+  const { rows, row, head, refs, events } = await build(t, { text: "export const value = 1;\n", child: true });
+  assert.deepEqual(rows.map((one) => one.result), ["pass"], "the host's own answer decides the build");
+  assert.deepEqual([row.actor, row.push_gate], ["run_child", "pass"], "the run child asks its own pre-push checks");
   assert.equal(row.hosted_head, head);
   assert.equal(row.hosted_outcome, "never_started", "this GitHub took the event and lists no run for it");
   assert.equal(row.hosted_ref, "deleted");
@@ -140,6 +166,13 @@ test("W1-T18531 criterion 2: a run started through runTask sends nothing when a 
     assert.equal(row.hosted_reason, `a secret pattern matches the diff of ${head}`);
     assert.deepEqual([refs, events], [[], []]);
     assert.ok(!JSON.stringify(row).includes(KEY), "the row never holds the value");
+  });
+  await t.test("the run child's own pre-push checks see it first, in the build and in its repair round", async (t) => {
+    const { rows, refs, events } = await build(t, { text: `export const key = "${KEY}";\n`, child: true });
+    assert.deepEqual(rows.map((one) => [one.result, one.push_gate, one.hosted_outcome, one.hosted_reason]),
+      Array(2).fill(["fail", "refused", "not_pushed", "the pre-push checks did not pass: refused"]));
+    assert.deepEqual([refs, events], [[], []]);
+    assert.ok(!JSON.stringify(rows).includes(KEY), "no row holds the value");
   });
   await t.test("the scan fails", async (t) => {
     const { row, refs, events } = await build(t, { text: "export const value = 1;\n", scanFrom: "d".repeat(40) });
