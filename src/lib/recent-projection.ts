@@ -207,6 +207,10 @@ export function recentEntryFromLine(
   }
 }
 
+/** W1-T18574: the text {@link recentEntryFromLine} answers by, for a caller that keeps its entries past this process. */
+export const recentEntryCode = (): string => [recentEntryFromLine, recentRunId, prNumberFromUrl, boundedReason, boundedRecentTelemetryText, recentEventTime,
+  recentPrNumber, recentWorkerRole, MAX_REFUSAL_REASON_CHARS, RECENT_ACTIVITY_HISTORY_CAP].join("\n");
+
 const RECENT_DDL = `
   CREATE TABLE IF NOT EXISTS recent_instance(k INTEGER PRIMARY KEY, instance TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS recent_entry(instance TEXT NOT NULL, ts TEXT NOT NULL, ts_ms INTEGER NOT NULL,

@@ -16,6 +16,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { SHARE_ENV, Worker } from "node:worker_threads";
 import { bundledWorkerUrl } from "./child-entry-argv.js";
+import type { PreparedMainEntry } from "./child-entry-store.js";
 import { threadName } from "./thread-names.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -4077,7 +4078,11 @@ export type RatifyCliTree = {
   causalScope?: InboxCausalScope;
   freshTree: <T>(action: (tree: { path: string; sha: string }) => Promise<T>) => Promise<T>;
   spawn?: typeof spawn;
+  /** W1-T18553: readies the prebuilt entry the child at `treePath` starts from. Absent, or on any miss: it starts from source. */
+  mainEntry?: (treePath: string) => Promise<PreparedMainEntry>;
 };
+/** W1-T18553: the hand-offs whose verb bin/rmd starts from the prebuilt entry. */
+const PREBUILT_VERBS: ReadonlySet<string> = new Set(["approve", "reframe"]);
 
 export interface RatifyCliHandle extends RatifyCliGateway {
   approve(proposalId: string): Promise<void> | undefined;
@@ -4118,11 +4123,15 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
         }
       }
     };
-    const runChild = (tree: { path: string; sha: string }) => new Promise<RatifyCliHandoff>((resolve, reject) => {
+    const runChild = (tree: { path: string; sha: string }): Promise<RatifyCliHandoff> =>
+      s.mainEntry && PREBUILT_VERBS.has(args[0]!) ? s.mainEntry(tree.path).then((entry) => startChild(tree, entry)) : startChild(tree);
+    const startChild = (tree: { path: string; sha: string }, entry?: PreparedMainEntry) => new Promise<RatifyCliHandoff>((resolve, reject) => {
+      const sourceArgs = entry?.source && entry.lookup.outcome !== "miss" ? ["--main-entry-source", JSON.stringify(entry.source)] : [];
+      const entryFields = entry ? { entry: entry.lookup.outcome === "miss" ? entry.lookup.reason : `store-${entry.lookup.outcome}`, entry_waited_ms: entry.waitedMs ?? 0 } : {};
       const log = openLog(label);
       let child: ReturnType<typeof spawn>;
       try {
-        child = (s.spawn ?? spawn)(join(tree.path, "bin", "rmd"), args, {
+        child = (s.spawn ?? spawn)(join(tree.path, "bin", "rmd"), [...sourceArgs, ...args], {
           cwd: tree.path, detached: true, stdio: ["ignore", log.fd, log.fd], env: { ...process.env, RMD_SELF_SYNC_DONE: "1" },
         });
       } finally {
@@ -4133,7 +4142,7 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
         record("ratify.cli_exited", { code, signal, log: log.name, sha: tree.sha });
         resolve({ outcome: code === 0 && !signal ? "queued" : "refused" });
       });
-      if (child.pid !== undefined) record("ratify.cli_started", { pid: child.pid, log: log.name, sha: tree.sha });
+      if (child.pid !== undefined) record("ratify.cli_started", { pid: child.pid, log: log.name, sha: tree.sha, ...entryFields });
       child.unref();
     });
     return s.freshTree(runChild)
