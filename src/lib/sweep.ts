@@ -17301,7 +17301,9 @@ export function mergeStepReader(lines: ReadonlyArray<Record<string, unknown>>, p
     // W1-T18065: a pass posted since the open-PR list was read counts, as it does when the pass disposes the PR (W1-T17754).
     const pr = reviewAttemptsSettledFromDeliveredSuccess(listed, true, lines) ?? listed;
     if (pr.isDraft === true || isOwnerMergeOnlyHead(pr.headRefName)) return false;
-    if (deriveDisposition(pr, policy, now).disposition !== "mergeable" || undecodedArmAttempt(lines, pr).undecoded) return false;
+    // GitHub dates a status after the row it came from: a pass recorded for this exact input is a finished review here too.
+    const reviewVerdictDelivered = newestFullVerdictRow(postedRowsForInput(pr, lines), true)?.state === "success";
+    if (deriveDisposition(pr, policy, now, { reviewVerdictDelivered }).disposition !== "mergeable" || undecodedArmAttempt(lines, pr).undecoded) return false;
     if (!postedArmFactsFromLedger(lines, reviewLedgerKeyFor(pr.taskId, pr.prNumber), pr.headSha, pr.prUrl) || !decideSweepArm(pr, lines).arm) return false;
     if (automergeHoldFromLedger(lines, pr.prNumber) || latestEscalation(lines, pr) || rowsAtHead(lines, REARM_EXHAUSTED_STEP, pr).length > 0) return false;
     const last = rowsAtHead(lines, "sweep.disposed", pr).at(-1);
@@ -39428,7 +39430,7 @@ async function runSweepLightPassCore(
   const planMergeClaimHeldElsewhere = lightPassPlanMergeOwner !== undefined;
   const availablePlanMerges = planMergeClaimHeldElsewhere
     ? []
-    : selectLightPassPlanMerges(openPrs, policy, now, selectionLedgerLines, passIntervalBudgetMs !== undefined);
+    : selectLightPassPlanMerges(openPrs, policy, now, selectionLedgerLines, passIntervalBudgetMs !== undefined, selectionPrior.reviewDelivered);
   // Without enough measured cadence, selection already admits at most the first never-held PR
   // while preserving every previously held PR and their oldest-held-first order (W1-T9212).
   const planMerges = availablePlanMerges;
@@ -40242,19 +40244,23 @@ export function selectLightPassPlanMerge(
  *  the {@link selectLightPassPlanMerge} choice first (a held plan PR, longest-held first, outranks one
  *  never held), then every OTHER held plan PR this pass observes ready. A plan PR that was never held
  *  keeps W1-T5901's one-per-pass bound. A PR GitHub still reads unmergeable is re-read by its own arm,
- *  never merged on the hold's inherited reading. */
+ *  never merged on the hold's inherited reading. `delivered` is the review claim's answer the act step reads too: GitHub
+ *  dates a status after the row it came from, so without it the PR read as due a review here and mergeable there, and
+ *  never got a turn (2026-12-24, #23825, 26 min). */
 export function selectLightPassPlanMerges(
   openPrs: readonly OpenPrView[],
   policy: SweepPolicy,
   now: number,
   ledgerLines: ReadonlyArray<Record<string, unknown>>,
   includeAllNeverHeld = false,
+  delivered: ReadonlySet<string> = new Set(),
 ): OpenPrView[] {
   const attempts = (pr: OpenPrView): number =>
     ledgerLines.filter((l) => l.step === "sweep.disposed" && l.pr_number === pr.prNumber &&
       l.head_sha === pr.headSha && l.arm_attempted === true).length;
   const ready = openPrs
-    .filter((pr) => pr.isPlanFiling === true && deriveDisposition(pr, policy, now).disposition === "mergeable")
+    .filter((pr) => pr.isPlanFiling === true &&
+      deriveDisposition(pr, policy, now, { reviewVerdictDelivered: delivered.has(reviewOutcomeKeyForPr(pr)) }).disposition === "mergeable")
     .map((pr) => ({ pr, held: heldPlanPrFromLedger(ledgerLines, pr) }));
   ready.sort((a, b) =>
     (a.held?.heldAtMs ?? Infinity) - (b.held?.heldAtMs ?? Infinity) || attempts(a.pr) - attempts(b.pr) ||
