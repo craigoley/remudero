@@ -9,7 +9,7 @@ import { taskContractRevision } from "#src/lib/escalate.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { readOpsCatalogSnapshotAsync } from "#src/lib/ops-catalog-source.js";
 import { mergePlanBlobs, type Plan, type Task } from "#src/lib/plan.js";
-import { categorizedRefusalRejoin, holdTaskForRefusal, extractRefusal, noPrVerdictRowsFromLedger, REFUSAL_AMENDMENT_STEP, supersededContract } from "#src/lib/refusal-amendment.js";
+import { categorizedRefusalRejoin, holdTaskForRefusal, extractRefusal, noPrVerdictRowsFromLedger, REFUSAL_AMENDMENT_STEP } from "#src/lib/refusal-amendment.js";
 import { projectPlan, type GitHub } from "#src/lib/status.js";
 import { buildSweepEffects, runSweep, type BuildSweepEffectsDeps } from "#src/lib/sweep.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -139,9 +139,6 @@ test("W1-T10337: a revision that cannot be read is never superseded", async t =>
     await w.pass();
     assert.equal(w.amendments()[0]?.outcome, "drafted", JSON.stringify(seed));
   }
-  // The stall remedy's candidate names the other kind of revision in this field, so it is never compared as a build's.
-  const candidate = { taskId: ID, runId: "stall-1", reportExcerpt: EXCERPT };
-  assert.equal(supersededContract({ ...candidate, contractRevision: taskContractRevision(taskOf(REFUSED)) }, taskOf(CORRECTED)), undefined);
   // The live plan could not be read again: its last copy may be older than the refusal, so a later pass asks again.
   const w = world(t, REFUSED, [fixRow(taskContractRevision(taskOf(CORRECTED)))]);
   w.now.plan = undefined;

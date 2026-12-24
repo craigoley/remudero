@@ -4,6 +4,8 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R123: 38 sibling-run refusals across 14 ids (24 on one TRIAGE id); 27 of 29 ships are credited only through
 # ledger-credit rows.
+# R132: three runs each of W1-T18111 (#23625) and W1-T18127 (#23655) are refused for the PR a fourth sibling owns, and
+# W1-T17692's merged #23656 is credited nowhere: its one in-window run is refused and the owning run is outside the window.
 id: P74
 title: 'A routinely re-dispatched lane is uncreditable by re-dispatch, not by a constant key'
 status: open
