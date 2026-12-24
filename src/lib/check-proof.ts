@@ -1,4 +1,4 @@
-import { existsSync, globSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, globSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +19,7 @@ import {
   explainGrepProofRefusal, explainUnitTestProofRefusal, materialiseBaseProofBlobs,
   grepProofTargetKindAt,
   commentOnlyGrepProofRefusal, parseWhitelistedProof, resolveNameFilteredCandidates, narrowNameFilteredArgs, resolveProofTestPath, wrappedGrepPattern,
-  execWhitelistedProof, runnerLoadedNoTestFile, type GrepProofTargetReader,
+  execWhitelistedProof, argsScopedToFiles, filesUnderProofRoots, runnerLoadedNoTestFile, type GrepProofTargetReader,
   proofTrackedGrep, defaultProofSpawner, literalNodeTestTarget, proofFailureTail, registerReviewerCheckout, type ProofSpawner, type WhitelistedProof,
 } from "./review.js";
 export { runnerLoadedNoTestFile };
@@ -574,7 +574,7 @@ function assertProofOverlayPath(head: string, detached: string, path: string): v
 const TASK_DESCRIBE_PREFIX = /^(?:W\d+|[A-Z][A-Z0-9_]*)-T\d+:\s+/;
 
 /**
- * W1-T10742: the test files under a name-filtered Vitest proof's own suite root that contain its LEAF title, found by
+ * W1-T10742: the test files under a name-filtered Vitest proof's own suite roots that contain its LEAF title, found by
  * fixed string — the label with any leading `<task-id>: ` describe prefix removed (a file holding the whole label also
  * holds its leaf). Mirrors the executor's own scope (test/spec files, never e2e), so what is printed is what runs.
  * No file holding the leaf leaves the files whose titles could render to the whole label, as the executor picks them:
@@ -583,20 +583,17 @@ const TASK_DESCRIBE_PREFIX = /^(?:W\d+|[A-Z][A-Z0-9_]*)-T\d+:\s+/;
  */
 export function resolveVitestLeafCandidates(
   cwd: string,
-  w: { args: readonly string[]; label: string },
+  w: { args: readonly string[]; label: string; testRoots?: readonly string[] },
 ): { files: string[]; leaf: string } | undefined {
-  const root = w.args.at(-1);
   const leaf = w.label.replace(TASK_DESCRIBE_PREFIX, "").trim();
-  if (!root || leaf === "") return undefined;
-  let entries: string[];
+  if (leaf === "") return undefined;
+  let suite: string[];
   try {
-    entries = readdirSync(join(cwd, root), { recursive: true }) as string[];
+    suite = filesUnderProofRoots(w, cwd)
+      .filter((file) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && !/(?:^|\/)e2e\//.test(file));
   } catch {
     return undefined; // an unreadable root is the executor's to report, not a guess at absence here
   }
-  const suite = entries
-    .filter((entry) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(entry) && !/(?:^|\/)e2e\//.test(entry))
-    .map((entry) => `${root.replace(/\/$/, "")}/${entry}`);
   const holding = (holds: (source: string) => boolean): string[] => suite.filter((file) => {
     try { return holds(readFileSync(join(cwd, file), "utf8")); }
     catch { return true; /* an unreadable candidate stays in scope, as the executor keeps it */ }
@@ -755,7 +752,7 @@ export function checkProofCommand(
   // run which then loads no file was stopped by the runner's scope, not by a test the worker never wrote.
   let titledFiles: readonly string[] = [];
   if (w.nameFiltered && w.runner === "vitest") {
-    // The registered Vitest target already scopes the run to its own tests/ root. The
+    // The registered Vitest target already scopes the run to its own test folders. The
     // Node-only grep resolver searches this repo's test/ root and would refuse a valid
     // site/console proof before the shared reviewer executor could run it.
     const narrowed = resolveVitestLeafCandidates(process.cwd(), w);
@@ -764,7 +761,7 @@ export function checkProofCommand(
     } else {
       console.log(`candidates: ${narrowed.files.length} file(s) — ${narrowed.files.join(", ")}`);
       titledFiles = narrowed.files;
-      args = [...w.args.slice(0, -1), ...narrowed.files];
+      args = argsScopedToFiles(w, narrowed.files);
       // The executor scopes its run by the files that contain `label`; handing it the leaf makes that the very
       // set printed above, where the prefixed label (a describe name joined to it) is in no file.
       w.label = narrowed.leaf;
