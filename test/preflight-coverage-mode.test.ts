@@ -375,6 +375,7 @@ test("FAST_GATE_STEPS: unaffected by --coverage's existence — still exactly th
     "census:authority",
     "census:bound-kind",
     "census:catch-erasure",
+    "census:enforcement-data-carveout",
       "census:ledger-literal",
     "census:negative-reachability",
     "census:no-draft-pr",

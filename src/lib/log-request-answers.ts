@@ -115,7 +115,7 @@ interface Seen { state: string; attempts: number }
 interface OpenRequest { id: string; text: string; request: LogRequest; seen: Seen }
 
 /** The branch as one pass uses it. Every write re-reads the head, so it never undoes a commit made meanwhile. */
-function branchOf(ports: LogRequestPorts, destination: { owner: string; repo: string }) {
+export function logRequestBranch(ports: Pick<LogRequestPorts, "api">, destination: { owner: string; repo: string }) {
   const repo = `repos/${destination.owner}/${destination.repo}`;
   const head = async (): Promise<string | undefined> => {
     try {
@@ -199,7 +199,7 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
   const pass = async (): Promise<LogRequestPassResult> => {
     const destination = ports.destination();
     if ("off" in destination) return { state: "off", why: destination.off };
-    const branch = branchOf(ports, destination);
+    const branch = logRequestBranch(ports, destination);
     const head = await branch.head();
     if (head !== undefined && head === settledHead) return { state: "idle" };
     const guide = logRequestGuide();
