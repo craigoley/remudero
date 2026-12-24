@@ -118,7 +118,7 @@ import { computeMatchedLearningsForArm, REAL_LEARNINGS_INJECTION_DEPS, resolveWi
 import { loadPlanIndex, renderPlanIndex } from "../../lib/plan-index.js";
 import { cappedOverrideFromLedger, isTddStrict, judgeRubric, resolveAutoMergeArm, type PlanCriteriaAtHeadResult, execWhitelistedProofAsync, type ReviewVerdict, type ReviewEvaluatorProvenance } from "../../lib/review.js";
 import { recordHeadProviderAfterPush, type HeadReflogEntry } from "../../lib/review-provider-provenance.js";
-import { decideDispatchClaim, releaseDispatchClaimAsync, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, yieldToFreshHandBuild, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
+import { decideDispatchClaim, releaseDispatchClaimAsync, releaseHeldDispatchClaim, realBootSweepHostProbe, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, yieldToFreshHandBuild, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { classifyGhFailure, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
 import { DEFAULT_SWEEP_POLICY } from "../../lib/sweep.js";
@@ -5858,7 +5858,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // which signals decided it — the ledger row alone is a record nobody is watching live.
       if (released.arm === "dead-claimant") say(`RELEASED a dead claim — ${released.reason}`);
       if (!released.release)
-        reclaimedAnchor = (await reclaimSilentDispatchClaim(task.id, claimReserver, { run: gitClaimRunnerAsync(repoDir), stateDir: dirname(ledgerPath), log, say })).anchor;
+        reclaimedAnchor = (await reclaimSilentDispatchClaim(task.id, claimReserver, { run: gitClaimRunnerAsync(repoDir), stateDir: dirname(ledgerPath), log, say, hostProbe: realBootSweepHostProbe })).anchor;
     }
     if (reclaimedAnchor === undefined) {
       say(`REFUSED: ${claimDecision.reason}`);
@@ -5935,7 +5935,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     log("managed_checkout.refresh_refused", { reason: String((e as Error)?.message ?? e) });
     // W1-T4701: above the outer catch, so without this row the deferred run read as in flight forever.
     endThrownRun(log, verdictWritten, "managed_checkout.refresh", e, costUsd);
-    await releaseDispatchClaimAsync(task.id, claimReserver, { anchor: claimAnchor });
+    await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
     throw e;
   }
   // W1-T405: worktreeAdd itself asserts base currency and throws WorktreeBaseStaleError before
@@ -5976,7 +5976,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // W1-T1268: this run already holds the dispatch claim taken above — drop it (holder arm)
       // before returning, or a stale base on THIS host would strand the claim for an operator
       // to clear even though nothing is actually in flight.
-      await releaseDispatchClaimAsync(task.id, claimReserver, { anchor: claimAnchor });
+      await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
       return refused;
     }
     if (e instanceof WorktreeNodeModulesRefusedError) {
@@ -5996,12 +5996,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       } catch (removeErr) {
         log("worktree.remove.error", { on: "node_modules_refused", error: String((removeErr as Error)?.message ?? removeErr) });
       }
-      try {
-        await releaseDispatchClaimAsync(task.id, claimReserver, { anchor: claimAnchor });
-      } catch (releaseErr) {
-        // Never replace the typed refusal: a generic throw here would read as a fatal crash, not a deferral.
-        log("dispatch.claim_release_error", { error: String((releaseErr as Error)?.message ?? releaseErr) });
-      }
+      await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
       throw e;
     }
     // W1-T2528: any OTHER add failure — ledger it before rethrowing (same idiom as `addLaneWorktree`).
@@ -6014,11 +6009,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     }
     // W1-T5280: drop the claim AFTER the terminal row (W1-T4708), or the next dispatches read
     // `blocked_inflight` until the breaker trips; a throwing release never replaces the add's error.
-    try {
-      await releaseDispatchClaimAsync(task.id, claimReserver, { anchor: claimAnchor });
-    } catch (releaseErr) {
-      log("dispatch.claim_release_error", { error: String((releaseErr as Error)?.message ?? releaseErr) });
-    }
+    await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
     throw e;
   } finally {
     checkoutRefresh.release();
@@ -8513,18 +8504,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // this can only ever delete the claim it still holds, never one that has since become
     // another lane's. Best-effort, matching `removeRunLock` immediately above: a throw here
     // must never replace whatever verdict this run actually reached.
-    try {
-      const released = await releaseDispatchClaimAsync(task.id, claimReserver, { anchor: await claimLease.stop() });
-      log("dispatch.claim_released", {
-        ref: dispatchClaimRef(task.id),
-        arm: released.arm,
-        release: released.release,
-        dropped: released.dropped,
-        reason: released.reason,
-      });
-    } catch (e) {
-      log("dispatch.claim_release_error", { error: String((e as Error)?.message ?? e) });
-    }
+    await releaseHeldDispatchClaim(task.id, claimReserver, await claimLease.stop(), log);
   }
   } finally {
     writeRunStart();
