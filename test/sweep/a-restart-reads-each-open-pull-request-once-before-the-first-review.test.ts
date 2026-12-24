@@ -26,6 +26,7 @@ import type { OpenPrView, SweepDeps } from "#src/lib/sweep.js";
 import { createTickReadProducer, type TickReadFacts } from "#src/lib/tick-read-worker.js";
 import { loadPlan, type Plan } from "#src/lib/plan.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
+import { removeGithubReadGap } from "#test/helpers/no-github-read-gap.js";
 import { buildSweepLightHook } from "#test/helpers/run-task-test.js";
 
 const BOOT: LightPassScope = { reviewOnly: true, scope: "boot" };
@@ -91,13 +92,14 @@ function fixture() {
   const shims: GhShim[] = [];
   process.env.RMD_GH_TRANSPORT_FLOOR = "advisory";
   process.env.RMD_GH_SHARED_READ_GAP_MS = "0";
+  const restoreReadGap = removeGithubReadGap();
   let gens = 0;
   /** Each hook gets its own `gh` and its own `gh` cache, so only the kept store can save a read. */
   // A posted review frees a lane, and the refill reads the open pull requests after the hook returns.
-  // Wait until every shim call has ended and none starts for 2 s, so no read reaches the real `gh`.
-  // W1-T12530: 2 s is longer than the pacer's 1.5 s gap, which a paced read waits with no call open.
+  // Wait until every shim call has ended and none starts for 1 s, so no read reaches the real `gh`.
+  // W1-T12530: a paced read waits with no call open, so `fixture` takes the pacer's gap away.
   const settle = async () => {
-    for (let quiet = 0, rounds = 0; quiet < 40 && rounds < 600; rounds++) {
+    for (let quiet = 0, rounds = 0; quiet < 20 && rounds < 600; rounds++) {
       const before = shims.flatMap((gh) => gh.events());
       await sleep(50);
       const after = shims.flatMap((gh) => gh.events());
@@ -143,6 +145,7 @@ function fixture() {
       for (const [key, value] of oldEnv) {
         if (value === undefined) delete process.env[key]; else process.env[key] = value;
       }
+      restoreReadGap();
       for (const gh of shims) rmSync(gh.dir, { recursive: true, force: true });
       rmSync(root, { recursive: true, force: true });
     } };

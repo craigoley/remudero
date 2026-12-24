@@ -585,7 +585,7 @@ import { prePushGateRefusal } from "./lib/pre-push-refusal.js";
 export type { RunResult };
 import { InitError, readClaudeJsonKeys, runInit } from "./lib/init.js";
 import type { Tier, TierDetection } from "./lib/tier.js";
-import { buildProjectInit, parseProjectInitArgs, ProjectInitError } from "./lib/project-init.js";
+import { buildProjectInit, parseProjectInitArgs, ProjectInitError, projectInitSteps } from "./lib/project-init.js";
 import { writeProjectInit } from "./lib/project-init-write.js";
 import {
   OnboardError,
@@ -14280,16 +14280,19 @@ function* reapBranchesSteps(
   const unverifiedTips = new Set<string>();
   const eligible = facts.filter((f) => {
     if (f.prState !== "none" || f.namedInSource || isDeclaredBranchGuard(f.name)) return false;
-    if (liveHeads.get(f.name) === tipShaByName.get(f.name)) return true;
-    unverifiedTips.add(f.name);
-    return false;
+    if (liveHeads.get(f.name) !== tipShaByName.get(f.name)) {
+      unverifiedTips.add(f.name);
+      return false;
+    }
+    // Main alone proves that a tip in main holds no unmerged work, so no open PR's move or unread head keeps the branch.
+    return f.tipInMain !== true;
   });
   const candidateShas = new Set(eligible.map((f) => liveHeads.get(f.name)!));
   const containmentError = (why: string) => printError(`rmd reap-branches: PR-head containment: ${why}`);
   const containmentGit = opts.exec?.bind(undefined, "git") ??
     ((args: string[], input?: string) => gitLeaf(checkoutRoot, args, { input, maxBuffer: 1 << 26 }));
   const containment = candidateShas.size === 0 ? undefined : yield* readPullHeadContainmentSteps(
-    containmentGit, candidateShas, eligible.some((f) => f.tipInMain === true), containmentError,
+    containmentGit, candidateShas, containmentError,
   );
   const leftoverPullSets = opts.onLeftoverPullSetsUpdate && (yield* removeLeftoverPullSetsSteps(
     containmentGit, opts.leftoverPullSets ?? {}, (opts.clock ?? systemClock).now(), containmentError,
@@ -14604,7 +14607,7 @@ function* reapBranchesSteps(
   };
   const screen = openHeads ? withholdActiveBranches(manifest, openHeads, tipAgeMs, {
     blockedByOpenContainment,
-    viaPrClaimBlocked: (name) => claimedTaskIds === undefined ||
+    claimBlocked: (name) => claimedTaskIds === undefined ||
       claimedTaskIds.has(taskIdFromRunBranch(name) ?? namedTaskByBranch.get(name) ?? ""),
   }) : undefined;
   if (screen && screen.withheld.length > 0) {
@@ -41954,6 +41957,8 @@ async function projectCommand(rest: string[]): Promise<number> {
     repo: parsed.args.repo,
     profile: parsed.args.profile,
     baselines: parsed.args.baselines,
+    isPrivate: parsed.args.isPrivate,
+    liveUrl: parsed.args.liveUrl,
   });
 
   console.log(`### rmd project init — generated gate stack for ${owner}/${parsed.args.repo} (profile: ${parsed.args.profile})`);
@@ -41974,19 +41979,7 @@ async function projectCommand(rest: string[]): Promise<number> {
     return 2;
   }
   if (written) console.log(`wrote ${written.length} file(s) under ${parsed.args.writeDir}: ${written.join(", ")}`);
-  console.log(
-    "\nThis command GENERATES the stack; it does not push/open a PR or arm branch protection " +
-      "itself (manual next steps):",
-  );
-  console.log(
-    `  1. ${written ? "Commit the written files to" : "Write the files listed above into"} a branch of ${owner}/${parsed.args.repo} and open a PR gated by ci-gate + remudero-review.`,
-  );
-  console.log(`  2. Once that PR is merged, arm branch protection:`);
-  console.log(
-    `     gh api -X PUT repos/${owner}/${parsed.args.repo}/branches/main/protection --input - <<'JSON'\n` +
-      JSON.stringify(payload.branchProtection, null, 2) +
-      `\nJSON`,
-  );
+  console.log(projectInitSteps(`${owner}/${parsed.args.repo}`, payload, written !== undefined));
   return 0;
 }
 
@@ -44056,9 +44049,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "project",
-    syntax: "rmd project init <repo> [--profile ts-node|ts-web|python|dotnet] --coverage-pct <n> --branches-pct <n> --mutation-pct <n> --dup-pct <n> [--write <abs-dir>]",
+    syntax: "rmd project init <repo> [--profile ts-node|ts-web|python|dotnet] --coverage-pct <n> --branches-pct <n> --mutation-pct <n> --dup-pct <n> [--private] [--live-url <https-origin>] [--write <abs-dir>]",
     summary: "Fleet-inheritance onboarding: generate the whole gate stack for a target repo.",
-    detail: "fleet-inheritance onboarding primitive (W1-T27): generates the whole gate stack (workflows/configs/SECURITY.md/.remudero/principles.yaml) plus the branch-protection payload for a target repo; prints the file list + manual next steps; --write <abs-dir> also writes every file (and .remudero/branch-protection.json) into that checkout, refusing before any write if one already exists; does not push/PR/arm protection itself",
+    detail: "fleet-inheritance onboarding primitive (W1-T27): generates the whole gate stack (workflows/configs/SECURITY.md/.remudero/principles.yaml) plus the branch-protection and repository-settings payloads for a target repo, all to the fleet standard (docs/fleet-standard.md); prints the file list, the manual next steps and the points of the standard still open; --live-url adds an hourly live check of the deployed site; --private runs the scans and the live check less often, because a private repository pays for its Actions minutes; --write <abs-dir> also writes every file (and .remudero/branch-protection.json) into that checkout, refusing before any write if one already exists; does not push/PR/arm protection itself",
   },
   {
     name: "onboard",
