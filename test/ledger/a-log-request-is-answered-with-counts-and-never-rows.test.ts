@@ -193,6 +193,24 @@ test("W1-T18063: the guide's example is a request the form accepts", () => {
 const CHILD = fileURLToPath(import.meta.resolve("#src/log-request-child.js"));
 const COUNT = JSON.stringify({ instance: "core", form: "count", per: "day", since: SINCE, steps: ["build.done"] });
 
+/** The names in a child's environment that its runner should not have passed. Node itself adds NODE_V8_COVERAGE, a folder
+ *  name, to every child of a run with coverage. */
+const namesBeyondTheChildsOwn = (env: NodeJS.ProcessEnv): string[] =>
+  Object.keys(env).filter((k) => !["PATH", "HOME", "TMPDIR", "LANG", "TZ", "NODE_V8_COVERAGE"].includes(k));
+
+test("W1-T18522 criterion 1: in a run with coverage the child gets Node's coverage folder and no other name", async (t) => {
+  const before = process.env.NODE_V8_COVERAGE;
+  t.after(() => { process.env.NODE_V8_COVERAGE = before ?? ""; });
+  const dir = ledger(t);
+  process.env.NODE_V8_COVERAGE = before || join(dir, "coverage");
+  let env: NodeJS.ProcessEnv = {};
+  const run = logRequestChildRunner({ entry: CHILD, stateDir: dir, env: { ...process.env, GH_TOKEN: "x" }, setPriority: () => {},
+    spawnChild: ((file: string, args: string[], o: { env: NodeJS.ProcessEnv }) => { env = o.env; return spawn(file, args, o as object); }) as unknown as typeof spawn });
+  assert.equal((await run([COUNT])).outcome, "answered");
+  assert.equal(env.NODE_V8_COVERAGE, process.env.NODE_V8_COVERAGE, "Node adds the folder itself");
+  assert.deepEqual(namesBeyondTheChildsOwn(env), []);
+});
+
 test("W1-T18063 criterion 4: a real child answers at the lowest priority with no credential in its environment", async (t) => {
   const dir = ledger(t);
   const started: { env?: NodeJS.ProcessEnv; nice?: number } = {};
@@ -203,7 +221,7 @@ test("W1-T18063 criterion 4: a real child answers at the lowest priority with no
   assert.ok(result.outcome === "answered", JSON.stringify(result));
   assert.equal(result.answers[0]!.read.rows, 3);
   assert.equal(started.nice, 19);
-  assert.deepEqual(Object.keys(started.env!).filter((k) => !["PATH", "HOME", "TMPDIR", "LANG", "TZ"].includes(k)), []);
+  assert.deepEqual(namesBeyondTheChildsOwn(started.env!), []);
   const refused = await run(["{}"]);
   assert.ok(refused.outcome === "failed" && /instance must name/.test(refused.why), JSON.stringify(refused));
 });
