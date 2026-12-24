@@ -17655,11 +17655,109 @@ export function refreshOverlapOf(
  *  the same head writes no second row. */
 export interface RefreshValueGate {
   admit: (candidate: ArmedStalledPr, view: OpenPrView, path?: RefreshPath) => boolean;
-  settle: (candidate: ArmedStalledPr, view: OpenPrView, path: RefreshPath, requestId?: string, forcedBy?: string) => Promise<boolean>;
+  /** `fixedChecks` (W1-T10338): the red checks a base-fixed press proved main's fix clears. */
+  settle: (candidate: ArmedStalledPr, view: OpenPrView, path: RefreshPath, requestId?: string, forcedBy?: string,
+    fixedChecks?: readonly string[]) => Promise<boolean>;
+  /** W1-T10338: why this pass must not refresh the head again, or undefined when a refresh may be admitted. */
+  redRefreshHold: (view: OpenPrView, path: RefreshPath, fixedChecks?: readonly string[]) => string | undefined;
+}
+
+/** W1-T10338: the red checks a refresh was taken on, without the two results that only repeat other checks. */
+function refreshRedChecks(pr: OpenPrView): string[] {
+  return redCheckNames(pr).filter((name) => name !== CI_GATE_CHECK_NAME && name !== REVIEW_CONTEXT);
+}
+
+/** W1-T10338: the checks a base-fixed press proved clear; undefined for every other repair, which this bound leaves alone. */
+function baseFixedChecks(row: Record<string, unknown>): string[] | undefined {
+  if (row.step !== BASE_FIXED_REFRESH_STEP) return undefined;
+  return Array.isArray(row.check_names) ? row.check_names.map(String) : [];
+}
+
+/** W1-T10338: the reason of the newest refresh decision at this head, when that decision was a red-refresh hold. */
+function recordedRedRefreshHold(lines: readonly Record<string, unknown>[], pr: Pick<OpenPrView, "prNumber" | "headSha">): string | undefined {
+  const last = lines.findLast((l) => l.step === REFRESH_DECIDED_STEP && l.pr_number === pr.prNumber && l.head_sha === pr.headSha);
+  return typeof last?.refreshed_from === "string" ? String(last.reason) : undefined;
+}
+
+interface RedRefreshHold { reason: string; refreshedFrom: string; issueUrl: string }
+
+/** W1-T10338 — THE RED HEADS A REFRESH CANNOT HELP: the fix rung's newest row stands down on an escalation that is still
+ *  open, and this fleet's own refresh made the head and left the same checks red. The head is joined to its refresh by the
+ *  replaced head: a requested update there, and a two-parent merge onto it, read from a recorded row or else from GitHub.
+ *  A row that is missing or rotated away, or a read that fails, holds nothing: the refresh is admitted as before, and its
+ *  decision row carries a failed parent read as `hold_unread`. */
+async function redRefreshHolds(
+  deps: Pick<SweepDeps, "readOpenEscalations" | "readCommitParents" | "log">,
+  openPrs: readonly OpenPrView[],
+  lines: readonly Record<string, unknown>[],
+): Promise<{ holds: Map<number, RedRefreshHold>; unread: Map<number, string> }> {
+  const holds = new Map<number, RedRefreshHold>();
+  const unread = new Map<number, string>();
+  const taken = new Map<string, Record<string, unknown>>();
+  const outcomes = new Map<string, unknown>();
+  const updated = new Set<string>();
+  const madeFrom = new Map<string, string>();
+  for (const l of lines) {
+    if (l.step === REFRESH_OUTCOME_STEP) outcomes.set(String(l.decision_id), l.outcome);
+    if (typeof l.head_sha !== "string") continue;
+    const key = `${String(l.pr_number)}@${l.head_sha}`;
+    if (l.step === REFRESH_DECIDED_STEP && l.decision === "refresh") taken.set(key, l);
+    if (l.step === REFRESH_DECIDED_STEP && typeof l.refreshed_from === "string") madeFrom.set(key, l.refreshed_from);
+    if (l.step === "sweep.update_branch.updated" ||
+      ((l.step === BASE_FIXED_REFRESH_STEP || l.step === BASE_RED_REFRESH_STEP) && l.outcome === "updated")) updated.add(key);
+    if ((l.step === "sweep.update_branch.updated" || l.step === UPDATE_HEAD_CONFIRMED_STEP) && typeof l.new_head_sha === "string") {
+      madeFrom.set(`${String(l.pr_number)}@${l.new_head_sha}`, l.head_sha);
+    }
+  }
+  let open: Promise<ReadonlySet<string>> | undefined;
+  const readOpen = async (): Promise<ReadonlySet<string>> => {
+    try {
+      return new Set((await deps.readOpenEscalations?.() ?? []).map((issue) => issue.url));
+    } catch (error) {
+      deps.log?.("sweep.open_escalations.read_error", { reason: String(error) });
+      return new Set();
+    }
+  };
+  for (const pr of openPrs) {
+    const red = refreshRedChecks(pr);
+    if (pr.checksState !== "red" || red.length === 0) continue;
+    // No outcome row yet means the pass that owes it has not run; the head is red now, which is what that row will say.
+    const stayedRed = (from: string) => {
+      const row = updated.has(`${pr.prNumber}@${from}`) ? taken.get(`${pr.prNumber}@${from}`) : undefined;
+      return Array.isArray(row?.red_checks) && JSON.stringify(row.red_checks) === JSON.stringify(red) &&
+        (outcomes.get(String(row.decision_id)) ?? "red") === "red";
+    };
+    const recorded = madeFrom.get(`${pr.prNumber}@${pr.headSha}`);
+    const candidates = recorded !== undefined ? [recorded] : [...updated].flatMap((key) =>
+      key.startsWith(`${pr.prNumber}@`) ? [key.slice(key.indexOf("@") + 1)] : []);
+    if (!candidates.some((from) => from !== pr.headSha && stayedRed(from))) continue;
+    const { standDown } = readFixRungEnd(lines as Array<Record<string, unknown>>, fixLedgerTaskIdFor(pr));
+    if ((standDown?.read_head_sha ?? standDown?.head_sha) !== pr.headSha) continue;
+    // A stand-down that names no issue has nothing whose closing could release it, so it holds nothing.
+    const issueUrl = typeof standDown?.issue_url === "string" ? standDown.issue_url
+      : / is ALREADY OPEN and awaiting a human \((\S+)\)/.exec(String(standDown?.reason))?.[1];
+    if (issueUrl === undefined || !(await (open ??= readOpen())).has(issueUrl)) continue;
+    let from = recorded;
+    if (from === undefined) {
+      try {
+        const parents = await deps.readCommitParents?.(pr, pr.headSha);
+        from = parents?.length === 2 ? parents[0] : undefined;
+      } catch (error) {
+        const reason = `head parents: ${String((error as Error)?.message ?? error)}`;
+        unread.set(pr.prNumber, reason);
+      }
+    }
+    if (from === undefined || !stayedRed(from)) continue;
+    holds.set(pr.prNumber, { refreshedFrom: from, issueUrl,
+      reason: `not refreshed again: the fix rung stands down on the open escalation ${issueUrl}, and the refresh of ` +
+        `${from.slice(0, 9)} that made this head left ${red.join(", ")} red` });
+  }
+  return { holds, unread };
 }
 
 export async function buildRefreshValueGate(
-  deps: Pick<SweepDeps, "runId" | "ledgerPath" | "readBranchProtectionStrict" | "refreshJudge" | "baseChangedFilesByPr" | "refreshCiRunForHead" | "log">,
+  deps: Pick<SweepDeps, "runId" | "ledgerPath" | "readBranchProtectionStrict" | "refreshJudge" | "baseChangedFilesByPr" | "refreshCiRunForHead" | "log" |
+    "readOpenEscalations" | "readCommitParents">,
   openPrs: readonly OpenPrView[],
   ledgerLines: readonly Record<string, unknown>[],
   nowMs: number,
@@ -17678,8 +17776,9 @@ export async function buildRefreshValueGate(
     deps.log?.("sweep.refresh.strict_unread", { error: String((error as Error)?.message ?? error) });
   }
   const memo = judgedVerdicts(ledgerLines);
-  const rowKey = (l: Record<string, unknown>): string =>
-    JSON.stringify([l.pr_number, l.head_sha, l.path, l.decision, l.judge ?? null, l.ci_in_flight ?? null]);
+  // W1-T10338: a red-refresh hold is written once per head, whichever slot met it.
+  const rowKey = (l: Record<string, unknown>): string => typeof l.refreshed_from === "string" ? JSON.stringify([l.pr_number, l.head_sha, "red-refresh"])
+    : JSON.stringify([l.pr_number, l.head_sha, l.path, l.decision, l.judge ?? null, l.ci_in_flight ?? null]);
   const written = new Set(ledgerLines.filter((l) => l.step === REFRESH_DECIDED_STEP).map(rowKey));
   const queueDepth = openPrs.filter((pr) => pr.checksState === "pending").length;
   const benefitWeight = observedRefreshBenefitWeight(ledgerLines);
@@ -17692,9 +17791,31 @@ export async function buildRefreshValueGate(
       judge, queueDepth, benefitWeight, ciMinutes });
     return { facts, ciInFlight, value };
   };
+  const { holds: redHolds, unread: holdUnread } = inert ? { holds: new Map<number, RedRefreshHold>(), unread: new Map<number, string>() }
+    : await redRefreshHolds(deps, openPrs, ledgerLines);
+  // The update-branch slot is bounded always. A base-fixed press is bounded unless main's fix clears every red check: then the
+  // red set is about to change. Every other repair answers a fault that was main's own, so it keeps its trigger.
+  const redHoldFor = (view: OpenPrView, path: RefreshPath, fixedChecks?: readonly string[]): RedRefreshHold | undefined =>
+    path === "general" || path === "request" || (fixedChecks !== undefined && !refreshRedChecks(view).every((name) => fixedChecks.includes(name)))
+      ? redHolds.get(view.prNumber) : undefined;
+  const refuseRedRefresh = (hold: RedRefreshHold, c: ArmedStalledPr, view: OpenPrView, path: RefreshPath, requestId?: string, forcedBy?: string): false => {
+    const { facts, ciInFlight, value } = valueOf(c, view, path);
+    const row: Record<string, unknown> = { ...refreshDecidedRow({ runId: deps.runId, taskId: c.taskId, prNumber: view.prNumber, headSha: view.headSha, path,
+      value: { ...value, decision: "skip", reason: hold.reason, predictedBenefit: 0 }, overlapFiles: facts.files, strict, ciInFlight,
+      requestId, forcedBy, updateReason: c.updateReason, nowMs }), refreshed_from: hold.refreshedFrom, stand_down_issue: hold.issueUrl };
+    // A paced request always gets its row, because that row is what consumes the request.
+    if (requestId !== undefined || !written.has(rowKey(row))) {
+      written.add(rowKey(row));
+      appendLine(deps.ledgerPath, row as Record<string, unknown> & { run_id: string; task_id: string; step: string });
+    }
+    return false;
+  };
   return {
+    redRefreshHold: (view, path, fixedChecks) => redHoldFor(view, path, fixedChecks)?.reason,
     admit: (c, view, path = "general") => {
       if (inert) return true;
+      const hold = redHoldFor(view, path);
+      if (hold !== undefined) return refuseRedRefresh(hold, c, view, path);
       const { facts, ciInFlight, value } = valueOf(c, view, path, memo.get(`${view.prNumber}@${view.headSha}`));
       if (value.decision !== "skip") return true;
       const row = refreshDecidedRow({ runId: deps.runId, taskId: c.taskId, prNumber: view.prNumber, headSha: view.headSha, path,
@@ -17706,8 +17827,10 @@ export async function buildRefreshValueGate(
       }
       return false;
     },
-    settle: async (c, view, path, requestId, forcedBy) => {
+    settle: async (c, view, path, requestId, forcedBy, fixedChecks) => {
       if (inert && requestId === undefined) return true;
+      const hold = redHoldFor(view, path, fixedChecks);
+      if (hold !== undefined) return refuseRedRefresh(hold, c, view, path, requestId, forcedBy);
       const key = `${view.prNumber}@${view.headSha}`;
       let judge: RefreshJudgeVerdict | undefined = memo.get(key);
       let judgeError: string | undefined;
@@ -17743,9 +17866,10 @@ export async function buildRefreshValueGate(
         if (asked.verdict !== "judge-unavailable") memo.set(key, asked.verdict);
         decided = valueOf(c, view, path, judge, liveCiInFlight);
       }
-      const row = refreshDecidedRow({ runId: deps.runId, taskId: c.taskId, prNumber: view.prNumber, headSha: view.headSha, path,
+      const row = { ...refreshDecidedRow({ runId: deps.runId, taskId: c.taskId, prNumber: view.prNumber, headSha: view.headSha, path,
         value: decided.value, overlapFiles: decided.facts.files, strict, ciInFlight: decided.ciInFlight, judge, judgeError,
-        requestId, forcedBy, updateReason: c.updateReason, nowMs });
+        requestId, forcedBy, updateReason: c.updateReason, nowMs }), ...(decided.value.decision === "refresh" ? { red_checks: refreshRedChecks(view),
+          ...(holdUnread.has(view.prNumber) ? { hold_unread: holdUnread.get(view.prNumber) } : {}) } : {}) };
       if (requestId !== undefined || decided.value.decision === "refresh" || !written.has(rowKey(row))) {
         written.add(rowKey(row));
         appendLine(deps.ledgerPath, row as Record<string, unknown> & { run_id: string; task_id: string; step: string });
@@ -17761,10 +17885,12 @@ export function recordForcedRefresh(
   deps: Pick<SweepDeps, "runId" | "ledgerPath" | "appendLine" | "now">,
   pr: Pick<OpenPrView, "prNumber" | "headSha"> & { taskId?: string },
   forcedBy: string,
+  /** W1-T10338: the red a base-fixed press was taken on; a row without it bounds no later refresh. */
+  redChecks?: readonly string[],
 ): void {
   const nowMs = deps.now ? deps.now() : systemClock.now();
-  (deps.appendLine ?? appendLedger)(deps.ledgerPath, forcedRefreshRow({ runId: deps.runId, taskId: pr.taskId,
-    prNumber: pr.prNumber, headSha: pr.headSha, forcedBy, nowMs }));
+  (deps.appendLine ?? appendLedger)(deps.ledgerPath, { ...forcedRefreshRow({ runId: deps.runId, taskId: pr.taskId,
+    prNumber: pr.prNumber, headSha: pr.headSha, forcedBy, nowMs }), ...(redChecks === undefined ? {} : { red_checks: [...redChecks] }) });
 }
 
 /** W1-T7735 — joins each owed decision with what the open set now shows. A full pass only: a light
@@ -28793,11 +28919,11 @@ async function runSweepPinned(
   // W1-T7735 — ONE refresh value gate per pass, built on first use, so strictness is read at most once.
   let refreshGatePromise: Promise<RefreshValueGate> | undefined;
   const refreshGate = (): Promise<RefreshValueGate> =>
-    (refreshGatePromise ??= buildRefreshValueGate(deps, openPrs, ledgerLines, now, appendLine));
+    (refreshGatePromise ??= buildRefreshValueGate({ ...deps, readOpenEscalations }, openPrs, ledgerLines, now, appendLine));
   // A base-red or base-fixed slot is a repair, so its value test refreshes unless CI is in flight.
-  const repairRefreshAllowed = async (pr: OpenPrView, path: RefreshPath, forcedBy?: string): Promise<boolean> =>
+  const repairRefreshAllowed = async (pr: OpenPrView, path: RefreshPath, forcedBy?: string, fixedChecks?: readonly string[]): Promise<boolean> =>
     (await refreshGate()).settle({ prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha,
-      ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }) }, pr, path, undefined, forcedBy);
+      ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }) }, pr, path, undefined, forcedBy, fixedChecks);
   // Only a full pass holds the whole open set; on any other pass every absent PR would read as gone.
   if (!deps.dryRun && deps.repairAdmissionSurface === "full" && openPrs.length > 0) recordRefreshOutcomes(deps, openPrs, ledgerLines, appendLine);
   const priorBlockerByPr = priorBlockersFromLedger(ledgerLines);
@@ -29867,8 +29993,14 @@ async function runSweepPinned(
   const refreshUnwired = `the branch refresh is unwired on this surface (${deps.dryRun ? "dry run" : deps.repairAdmissionSurface === "light" ? "light pass" : "no updateBranch"})`;
   // W1-T12945: a light pass's fan-out presses no refresh; it names the head for the pass's whole-snapshot admission.
   const handsRefreshToLightAdmission = !deps.dryRun && !deps.updateBranch && deps.repairAdmissionSurface === "light";
-  const handOffHold = (pr: OpenPrView) => baseRedHistory.skipped.has(`${pr.prNumber}@${pr.headSha}`)
-    ? `${LIGHT_REFRESH_HANDOFF_HOLD}, whose last value test skipped it for this head's CI` : LIGHT_REFRESH_HANDOFF_HOLD;
+  const handOffHold = (pr: OpenPrView) => {
+    if (!baseRedHistory.skipped.has(`${pr.prNumber}@${pr.headSha}`)) return LIGHT_REFRESH_HANDOFF_HOLD;
+    const redHold = recordedRedRefreshHold(ledgerLines, pr);
+    return `${LIGHT_REFRESH_HANDOFF_HOLD}, whose last value test skipped it${redHold === undefined ? " for this head's CI" : ` (${redHold})`}`;
+  };
+  // W1-T10338: why this pass's value test skipped a press; without an entry it was the head's running CI.
+  const redRefreshHeld = new Map<number, string>();
+  const refreshSkipHold = (pr: OpenPrView) => redRefreshHeld.has(pr.prNumber) ? `the branch is ${redRefreshHeld.get(pr.prNumber)}` : REFRESH_SKIP_HOLD;
   const heldSinceMs = (pr: OpenPrView): number => {
     const since = baseRedHistory.heldSince.get(`${pr.prNumber}@${pr.headSha}`) ?? Date.parse(priorBlockerByPr.get(pr.prNumber)?.since ?? "");
     return Number.isFinite(since) ? since : Infinity;
@@ -29881,8 +30013,11 @@ async function runSweepPinned(
       ? { refresh: true as const } : assessRefresh(pr, arm, checks, files, mainSha);
   const pressRefresh = async (pr: OpenPrView, row: LedgerLine, after?: (outcome: string) => void): Promise<string> => {
     let outcome: string;
+    const fixedChecks = baseFixedChecks(row);
+    const redHold = (await refreshGate()).redRefreshHold(pr, "base-red", fixedChecks);
+    if (redHold !== undefined) redRefreshHeld.set(pr.prNumber, redHold);
     // W1-T7735: an admitted repair still consults the value test per head; CI in flight holds it.
-    try { outcome = await repairRefreshAllowed(pr, "base-red", REFRESH_ADMISSION_FORCED_BY) ? await deps.updateBranch!(pr) : REFRESH_VALUE_SKIP; }
+    try { outcome = await repairRefreshAllowed(pr, "base-red", REFRESH_ADMISSION_FORCED_BY, fixedChecks) ? await deps.updateBranch!(pr) : REFRESH_VALUE_SKIP; }
     catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
     if (refreshRowOwed(baseRedHistory.skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...row, outcome, forced_by: REFRESH_ADMISSION_FORCED_BY });
     after?.(outcome);
@@ -34919,7 +35054,7 @@ async function runSweepPinned(
                     await refreshAdmission.enter({ ...admit,
                       refresh: () => pressRefresh(pr, admit.row, (outcome) => { if (!refreshSpentNothing({ outcome })) baseRedHistory.refreshed.add(key); recordRefresh(pr, refreshChecks, reproductionFiles, outcome); }),
                       settle: (verdict) => admissionReasons.set(pr.prNumber, "outcome" in verdict
-                        ? `${clearText}; ${verdict.outcome === REFRESH_VALUE_SKIP ? REFRESH_SKIP_HOLD : `branch refresh requested (${verdict.outcome})`} — no fix dispatched${fixedOnMain ? " or strike spent" : ""}`
+                        ? `${clearText}; ${verdict.outcome === REFRESH_VALUE_SKIP ? refreshSkipHold(pr) : `branch refresh requested (${verdict.outcome})`} — no fix dispatched${fixedOnMain ? " or strike spent" : ""}`
                         : `${clearText}; ${verdict.hold} — no fix dispatched`) });
                   }
                   standDownReason = `${clearText}; ${held ?? "queued for refresh admission"} — no fix dispatched`;
@@ -37483,7 +37618,8 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     const dependabotDeferred = candidates.filter((c) => byNumber.get(c.prNumber)!.isDependabot === true);
     ledgerDependabotDeferrals(dependabotDeferred, ledgerLines, (row) => appendLine(deps.ledgerPath, row), deps.runId, "light_pass");
     // W1-T7735: the same value test as the full sweep's slot, built once for this light pass.
-    const readValueGate = () => buildRefreshValueGate(deps, openPrs, ledgerLines, now, appendLine);
+    // This slot takes green heads only, so it spends no read on W1-T10338's red heads.
+    const readValueGate = () => buildRefreshValueGate({ ...deps, readOpenEscalations: undefined }, openPrs, ledgerLines, now, appendLine);
     const valueGate = await (timing ? timing.measure("ready_value_gate", readValueGate) : readValueGate());
     const eligible = candidates.filter((c) => {
       const view = byNumber.get(c.prNumber)!;
@@ -37729,7 +37865,8 @@ function lightPassRefreshHandOffs(
 export async function runLightPassRefreshAdmission(
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "readLedger" | "appendLine" | "dryRun" | "now" | "readLiveHeadSha" | "readLiveState" |
-    "readBranchProtectionStrict" | "refreshJudge" | "baseChangedFilesByPr" | "refreshCiRunForHead" | "readActionsStatusSummary" | "log">,
+    "readBranchProtectionStrict" | "refreshJudge" | "baseChangedFilesByPr" | "refreshCiRunForHead" | "readActionsStatusSummary" | "log" |
+    "readOpenEscalations" | "readCommitParents">,
 ): Promise<number[]> {
   const updateBranch = deps.updateBranch;
   if (deps.dryRun || !updateBranch || lightPassRefreshAdmissionInFlight) return [];
@@ -37749,9 +37886,10 @@ export async function runLightPassRefreshAdmission(
     const admission = createRefreshAdmission(reading, "light", undefined,
       postRefreshHeadReader(deps));
     let valueGate: Promise<RefreshValueGate> | undefined;
-    const valueAllows = async (pr: OpenPrView, path: RefreshPath, forcedBy: string): Promise<boolean> =>
-      (await (valueGate ??= buildRefreshValueGate(deps, openPrs, ledgerLines, clockFromMillisFn(deps.now).now(), appendLine))).settle(
-        { prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha, ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }) }, pr, path, undefined, forcedBy);
+    const gate = () => valueGate ??= buildRefreshValueGate(deps, openPrs, ledgerLines, clockFromMillisFn(deps.now).now(), appendLine);
+    const valueAllows = async (pr: OpenPrView, path: RefreshPath, forcedBy: string, fixedChecks?: readonly string[]): Promise<boolean> =>
+      (await gate()).settle({ prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha, ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }) },
+        pr, path, undefined, forcedBy, fixedChecks);
     // W1-T5939: an Actions incident holds every refresh, so a handed head waits it out.
     const incident = handOffs.length === 0 || deps.readActionsStatusSummary === undefined ? undefined : await Promise.resolve()
       .then(() => deps.readActionsStatusSummary!()).then((summary) => classifyActionsIncident(summary), (error) => unreadableActionsIncident(error));
@@ -37768,7 +37906,7 @@ export async function runLightPassRefreshAdmission(
         let outcome: string;
         try {
           // W1-T7735: the value test every repair refresh takes; CI in flight at this head holds the press.
-          const allowed = await valueAllows(pr, ownRecord ? "plan-repair" : "base-red", forcedBy);
+          const allowed = await valueAllows(pr, ownRecord ? "plan-repair" : "base-red", forcedBy, baseFixedChecks(row));
           // Claim before the press, as the full surface does: a crash or a partial refresh never retries this head.
           if (allowed && noCommit) appendLine(deps.ledgerPath, row);
           outcome = allowed ? await updateBranch(pr) : REFRESH_VALUE_SKIP;
@@ -37791,10 +37929,13 @@ export async function runLightPassRefreshAdmission(
       await admission.enter({ ...admit, settle: () => {}, refresh: async () => {
         let outcome: string;
         // W1-T17068: a head whose press was skipped goes back through the value test, which still sees a run at that head.
-        const wasSkipped = skipped.has(`${pr.prNumber}@${pr.headSha}`);
-        if (!wasSkipped) recordForcedRefresh(deps, pr, REFRESH_ADMISSION_FORCED_BY); // W1-T7735: the repair still writes its decision row
+        // W1-T10338: so does a base-fixed head whose last refresh stayed red under a standing escalation.
+        const fixedChecks = baseFixedChecks(admit.row);
+        const tested = skipped.has(`${pr.prNumber}@${pr.headSha}`) ||
+          (fixedChecks !== undefined && (await gate()).redRefreshHold(pr, "base-red", fixedChecks) !== undefined);
+        if (!tested) recordForcedRefresh(deps, pr, REFRESH_ADMISSION_FORCED_BY, refreshRedChecks(pr)); // W1-T7735: the repair still writes its decision row
         try {
-          outcome = !wasSkipped || await valueAllows(pr, "base-red", REFRESH_ADMISSION_FORCED_BY) ? await updateBranch(pr) : REFRESH_VALUE_SKIP;
+          outcome = !tested || await valueAllows(pr, "base-red", REFRESH_ADMISSION_FORCED_BY, fixedChecks) ? await updateBranch(pr) : REFRESH_VALUE_SKIP;
         } catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
         if (refreshRowOwed(skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...admit.row, outcome, forced_by: REFRESH_ADMISSION_FORCED_BY });
         return outcome;
