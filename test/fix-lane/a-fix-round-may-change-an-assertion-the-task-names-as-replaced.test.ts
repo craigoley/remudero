@@ -23,7 +23,8 @@ import {
   replacedPinHeld,
 } from "#src/lib/fix-round-assertion-drop.js";
 import type { Mount } from "#src/lib/mounts.js";
-import { parseTasksFromYaml } from "#src/lib/plan.js";
+import type { OpsCatalogSnapshot } from "#src/lib/ops-catalog-source.js";
+import { mergePlanBlobs, parseTasksFromYaml } from "#src/lib/plan.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -162,8 +163,21 @@ function review(headSha: string, met: boolean, namesSuite = true): ReviewVerdict
       proof_exec: "not_executable" }] };
 }
 
+type Pin = { path: string; value: string };
+/** W1-T18220: a scope amendment merged while the round waited. `main` and `branch` are the pins each tree's record names;
+ *  `ops` keeps the record in the ops catalog. */
+interface Amended { main?: Pin[]; branch?: Pin[]; ops?: boolean }
+const EXTRA = "src/lib/session-weight.ts";
+const SHARD = `plan/tasks.d/${TASK}-fixture.yaml`;
+const amendedRecord = (files: string[], pins?: Pin[]) => [
+  `- id: ${TASK}`, `  title: derive the session weight`, `  repo: remudero`, `  depends_on: []`, `  type: implement`,
+  `  verify: auto`, `  status: queued`, `  files:`, ...files.map((file) => `    - ${file}`),
+  `  acceptance:`, `    - claim: the session weight is derived`, `      proof: "unit test: derived weight"`,
+  ...(pins ? [`  replaces_pinned:`, ...pins.map((pin) => `    - {path: ${pin.path}, value: ${pin.value}}`)] : []), ``,
+].join("\n");
+
 /** One fix rung through the real runFixRung: the worker writes DERIVED and the harness commits it. */
-async function fixRung(t: TestContext, replaces_pinned?: { path: string; value: string }[], namesSuite = true) {
+async function fixRung(t: TestContext, replaces_pinned?: Pin[], namesSuite = true, amended?: Amended) {
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch, kind: "replaced-pin-rung" });
   const put = (path: string, text: string) => {
@@ -171,11 +185,50 @@ async function fixRung(t: TestContext, replaces_pinned?: { path: string; value: 
     writeFileSync(join(repo.dir, path), text);
   };
   put(CPU, BEFORE);
-  repo.git("add", "--", CPU);
+  put("plan/tasks.yaml", "[]\n");
+  if (amended && !amended.ops) put(SHARD, amendedRecord([CPU]));
+  repo.git("add", "-A");
   repo.git("commit", "-m", "seed the pinned assertion");
-  const base = repo.git("rev-parse", "HEAD");
+  let base = repo.git("rev-parse", "HEAD");
   repo.git("update-ref", "refs/remotes/origin/main", base);
   const rows: Row[] = [];
+  let amendment: Partial<Parameters<typeof runFixRung>[0]["deps"]> = {};
+  if (amended) {
+    const origin = gitRepo({ scope: t, bare: true, kind: "replaced-pin-origin" });
+    repo.addRemote("origin", origin.dir);
+    // Main gains the amended record; the branch gains one of its own when it names pins.
+    repo.git("checkout", "-q", "--detach", base);
+    if (!amended.ops) put(SHARD, amendedRecord([CPU, EXTRA], amended.main));
+    put("README.md", "main moved on\n");
+    repo.git("add", "-A");
+    repo.git("commit", "-q", "-m", "the scope amendment");
+    repo.git("push", "-q", "origin", "HEAD:refs/heads/main");
+    repo.git("checkout", "-q", branch);
+    if (amended.branch) {
+      put(SHARD, amendedRecord([CPU], amended.branch));
+      repo.git("add", "-A");
+      repo.git("commit", "-q", "-m", "the branch names a pin of its own");
+      base = repo.git("rev-parse", "HEAD");
+    }
+    const asked = { step: "fix.scope_amendment", task_id: TASK, pr_number: 23016, head_sha: base, outcome: "created", paths: [EXTRA] };
+    const amendmentUrl = "https://github.com/craigoley/remudero/pull/99";
+    rows.push(amended.ops ? { ...asked, catalog: "ops" } : asked);
+    if (amended.ops) put("state/plan-destination.json", JSON.stringify({ repository: "acme/ops", kinds: [] }));
+    amendment = {
+      scopeAmendmentWritePorts: {
+        repoDir: repo.dir, findShard: () => ({ path: SHARD, text: amendedRecord([CPU]) }), worktreeAdd: () => {}, worktreeRemove: () => {},
+        writeFile: () => {}, gitAdd: () => {}, gitCommit: () => "amendment", gitPush: () => {}, probeExisting: () => undefined,
+        createPr: () => assert.fail("the amendment has already merged"), worktreePathFor: () => "/amendment",
+        lookupIdentity: () => ({ amendmentUrl, amendmentNumber: 99, merged: true }), recordIdentity: () => {},
+        updateBranch: () => assert.fail("a clean local merge asks for no branch update"),
+      },
+      ...(amended.ops ? { opsScopeAmendment: { catalogLookup: {
+        opsSnapshot: { outcome: "ok", counts: {} as OpsCatalogSnapshot["counts"],
+          plan: mergePlanBlobs([{ label: `tasks.d/${TASK}-fixture.yaml`, text: amendedRecord([CPU, EXTRA], amended.main) }]) } as OpsCatalogSnapshot,
+        readLastGood: async () => ({ outcome: "none", reason: "no_record" } as const),
+      } } } : {}),
+    };
+  }
   const prompts: string[] = [];
   const pushes: string[] = [];
   const harnessCommits: string[] = [];
@@ -224,6 +277,7 @@ async function fixRung(t: TestContext, replaces_pinned?: { path: string; value: 
         },
         ahead: () => 1,
       }),
+      ...amendment,
     },
   }, fixCommandHost());
   return { rows, pushes, harnessCommits };
@@ -281,4 +335,34 @@ test("W1-T17631 criterion 6: a replaces_pinned entry counts as naming its file f
   assert.deepEqual(admitted.pushes, admitted.harnessCommits);
   const plain = await fixRung(t, undefined, false);
   assert.deepEqual(plain.pushes, []);
+});
+
+const refusals = (rows: Row[]) => rows.filter((row) => row.step === "fix.commit_refused").map((row) => String(row.reason));
+const tookAmendment = (rows: Row[]) => rows.some((row) => row.step === "fix.scope_amendment" && row.outcome === "amendment_merged");
+const dump = (rows: Row[]) => JSON.stringify(rows.filter((row) => /commit_refused|scope_amendment|stood_down/.test(row.step)));
+
+for (const ops of [false, true]) {
+  const where = ops ? "ops catalog" : "public plan";
+  test(`W1-T18220 (${where}): a round resumed after an amendment honours the replaces_pinned entry the amendment added`, async (t) => {
+    const resumed = await fixRung(t, undefined, true, { main: [PIN], ops });
+    assert.ok(tookAmendment(resumed.rows), dump(resumed.rows));
+    assert.deepEqual(refusals(resumed.rows), []);
+    assert.equal(resumed.harnessCommits.length, 1, dump(resumed.rows));
+    assert.deepEqual(resumed.pushes, resumed.harnessCommits);
+  });
+
+  test(`W1-T18220 (${where}): an amendment whose record names no pinned value clears the entry the round started with`, async (t) => {
+    const cleared = await fixRung(t, [PIN], true, { ops });
+    assert.ok(tookAmendment(cleared.rows), dump(cleared.rows));
+    assert.deepEqual(cleared.pushes, []);
+    assert.match(refusals(cleared.rows)[0] ?? "", /^fix-round-assertion-drop: /);
+  });
+}
+
+test("W1-T18220: a replaces_pinned entry that exists only on the pull request branch exempts nothing", async (t) => {
+  // The branch's entry merges cleanly with main's record, so the merged tree does hold it; main's record does not.
+  const own = await fixRung(t, undefined, true, { branch: [PIN] });
+  assert.ok(tookAmendment(own.rows), dump(own.rows));
+  assert.deepEqual(own.pushes, []);
+  assert.match(refusals(own.rows)[0] ?? "", /^fix-round-assertion-drop: /);
 });

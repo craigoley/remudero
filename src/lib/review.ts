@@ -10975,6 +10975,8 @@ export interface PlanCriteriaAtHeadResult {
   taskRisk?: TaskRisk;
   taskBudgetUsd?: number;
   taskNarrative?: ReviewTaskNarrativeInput;
+  /** W1-T18220: the record's `replaces_pinned` entries; a repair round takes them only from main's record. */
+  taskReplacesPinned?: Task["replaces_pinned"];
   source?: string;
   divergence?: PlanCriteriaAtHeadDivergence;
 }
@@ -11059,6 +11061,7 @@ function planCriteriaAtHeadResult(
     ...(t?.repo === undefined ? {} : { taskRepo: t.repo }),
     taskRisk: t?.risk,
     taskBudgetUsd: t?.budget_usd,
+    ...(t?.replaces_pinned === undefined ? {} : { taskReplacesPinned: t.replaces_pinned }),
     ...(t && (t.design !== undefined || t.amendment !== undefined || t.narrativeUnavailable) ? {
       taskNarrative: {
         ...(t.design === undefined ? {} : { design: t.design }),
