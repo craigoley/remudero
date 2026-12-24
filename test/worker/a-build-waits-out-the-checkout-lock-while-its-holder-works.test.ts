@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { acquireDrainLock, type DrainLockHandle } from "#src/lib/drain-lock.js";
 import { CHECKOUT_LOCK_HOLDER_PATIENCE_MS, CHECKOUT_LOCK_POLL_MS, waitOutLockHolders } from "#src/lib/lock-busy-retry.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { isManagedCheckoutLockBusy, ManagedCheckoutRefreshRefusedError, refreshManagedCheckout } from "#src/run-task.js";
+import { isManagedCheckoutLockBusy, ManagedCheckoutRefreshRefusedError, refreshManagedCheckout, runTask } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T18779: on 2026-12-24 at 20:16Z one build held the checkout lock for 198 s while it cut its worktree. The builds behind it
 // waited 75 s each, and four of them were thrown away within 15 s of each other.
@@ -79,7 +79,46 @@ test("W1-T18779 criterion 3: any other refusal is not waited on", async () => {
   assert.equal(calls, 1);
 });
 
-test("W1-T18779 criterion 1: the build path waits for the checkout this way", () => {
-  const verb = readFileSync(join(REPO_ROOT, "src/cli/commands/run-task-verb.ts"), "utf8");
-  assert.match(verb, /checkoutRefresh = await waitOutLockHolders\(\s*\(\) => refreshManagedCheckout\(repoDir, /);
+test("W1-T18779 criterion 1: a real build that finds the checkout held waits for that holder and then refreshes the checkout", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}checkout-lock-build-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const planPath = join(root, "tasks.yaml");
+  writeFileSync(planPath, ["- id: T-LOCK-WAIT", "  title: a build waits for the checkout", "  repo: remudero", "  type: implement", "  verify: auto",
+    "  risk: high", "  files: [src/lib/daemon.ts]", "  origin: test", "  status: queued", ""].join("\n"));
+  const origin = gitRepo({ bare: true, kind: "checkout-lock-origin", scope: t });
+  const seed = gitRepo({ cloneFrom: origin.dir, kind: "checkout-lock-seed", scope: t });
+  const pkg = (version: string) => writeFileSync(join(seed.dir, "package.json"), JSON.stringify({ name: "checkout-lock", version }));
+  writeFileSync(join(seed.dir, ".gitignore"), "node_modules/\n");
+  pkg("0.0.0");
+  seed.git("add", "-A");
+  seed.git("commit", "-q", "-m", "seed");
+  seed.git("push", "-q", "origin", "main");
+  const repoDir = join(root, "repos", "remudero");
+  mkdirSync(join(root, "repos"));
+  seed.git("clone", "-q", origin.dir, repoDir);
+  mkdirSync(join(repoDir, "node_modules"));
+  // The checkout is behind main, so the refresh installs. The install stops the build there, once the lock was had.
+  pkg("0.0.1");
+  seed.git("commit", "-q", "-am", "next");
+  seed.git("push", "-q", "origin", "main");
+  const lockPath = join(root, "state", "managed-checkout-remudero.lock");
+  const peer = acquireDrainLock(lockPath, { info: { pid: process.ppid, startedAt: new Date().toISOString() } });
+  const ledgerPath = join(root, "state", "ledger.ndjson");
+  const rows = () => (existsSync(ledgerPath) ? readFileSync(ledgerPath, "utf8") : "").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+  const freed = setInterval(() => { if (rows().some((row) => row.step === "lock.busy_wait")) { clearInterval(freed); peer.release(); } }, 100);
+  t.after(() => clearInterval(freed));
+  let installs = 0;
+  await assert.rejects(withLiveWritesAllowed(() => runTask("T-LOCK-WAIT", {
+    skipGitSync: true, planPath, config: { claudeBin: "/bin/true", root, installRoot: process.cwd() },
+    github: { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => undefined },
+    spawn: async () => assert.fail("no worker starts in this test"),
+    containmentExec: async (token: string) => ({ transcript: `touch ../${token}: Operation not permitted`, outsideWriteCreated: false, insideWriteCreated: true, costUsd: 0 }),
+    isolationExec: async () => ({ transcript: "REPORT\naliases: 0\nfunctions: 0\nalias_names: -\nfunction_names: -", aliasCount: 0, functionCount: 0, functionNames: "-", costUsd: 0 }),
+    claimReserver: { mintAnchor: () => "anchor", attempt: () => "created" as const, holder: () => undefined, drop: () => true },
+    managedCheckoutInstall: () => { installs += 1; throw new Error("the install stops the build here"); },
+  })), /the install stops the build here/);
+  assert.equal(installs, 1, "the build got the checkout after its holder let go");
+  const waits = rows().filter((row) => row.step === "lock.busy_wait");
+  assert.equal(waits.length, 1);
+  assert.match(String(waits[0]!.holder), new RegExp(`${process.ppid}`), "the wait names the holder it waited for");
 });
