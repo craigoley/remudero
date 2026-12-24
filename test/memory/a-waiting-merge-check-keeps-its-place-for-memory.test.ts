@@ -39,10 +39,10 @@ function slotDir(t: TestContext): string {
 }
 
 /** A host with `availableMib` free, with `others` other daemons whose growth nobody measured (1 GiB of margin each), read through `dir`'s records. */
-function host(dir: string, availableMib: number, over: { psi?: number; others?: number } = {}): Partial<AdmissionPorts> {
+function host(dir: string, availableMib: number, over: { psi?: number; others?: number; vmstat?: string } = {}): Partial<AdmissionPorts> {
   const psi = (over.psi ?? 0).toFixed(2);
   const files: Record<string, string> = {
-    "/proc/meminfo": `MemAvailable: ${availableMib * 1024} kB\n`, "/proc/vmstat": "pswpin 100\n",
+    "/proc/meminfo": `MemAvailable: ${availableMib * 1024} kB\n`, "/proc/vmstat": over.vmstat ?? "pswpin 100\n",
     "/proc/pressure/memory": `some avg10=${psi} avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n`,
     "/sys/fs/cgroup/memory.current": `${2000 * MIB}\n`, "/sys/fs/cgroup/memory.max": `${64_000 * MIB}\n`,
     "/sys/fs/cgroup/memory.swap.current": "0\n", "/sys/fs/cgroup/memory.stat": "anon 1\nfile 1\n",
@@ -69,8 +69,14 @@ function host(dir: string, availableMib: number, over: { psi?: number; others?: 
   };
 }
 
-const numbers = (dir: string, availableMib: number, over?: Parameters<typeof host>[2]): LaneMemoryReading =>
-  readLaneMemory("/home/node/Remudero", host(dir, availableMib, over));
+/** The daemon reads the host every 30 seconds; `swapInPagesPerSec` is what the host swapped in since the reading before. */
+let readAt = NOW, swappedIn = 100;
+function numbers(dir: string, availableMib: number, over: Parameters<typeof host>[2] & { swapInPagesPerSec?: number; afterMs?: number } = {}): LaneMemoryReading {
+  const afterMs = over.afterMs ?? 30_000, now = (readAt += afterMs);
+  swappedIn += (over.swapInPagesPerSec ?? 0) * afterMs / 1000;
+  return readLaneMemory("/home/node/Remudero", { ...host(dir, availableMib, { vmstat: `pswpin ${swappedIn}\n`, ...over }),
+    clock: { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() } });
+}
 
 /** A type check that asks for memory in `dir` while the host's raw headroom is `room.mib`. */
 function ask(t: TestContext, dir: string, room: { mib: number }, opts: Partial<TestSlotOptions> = {}): { settled: () => boolean; done: Promise<StaticAdmission> } {
@@ -219,6 +225,7 @@ test("W1-T18591 criterion 3: a line of merge checks waits for memory once, and g
 test("W1-T18591 criterion 4: the margin for unmeasured things holds a merge check only until a newer memory reading, as it holds a start", async (t) => {
   // Six daemons whose growth nobody measured: over 6 GiB of margin on a host with 9,000 MiB free.
   const wide = { others: 6 };
+  numbers(slotDir(t), 9000, wide); // the reading before, so the next one can measure the host's swap-in
   await t.test("it starts at the first reading newer than its wait, with the reserve left free", async (sub) => {
     const dir = slotDir(sub), reading = numbers(dir, 9000, wide);
     assert.ok(reading.hostBaseAvailableMib! < PEAK_MIB && 9000 - 2048 >= PEAK_MIB, `${reading.hostBaseAvailableMib}`);
@@ -251,10 +258,34 @@ test("W1-T18591 criterion 4: the margin for unmeasured things holds a merge chec
     while (Date.now() < until) { publish(dir, numbers(dir, 9000, { ...wide, psi: 40 })); await polls(5); }
     assert.equal((await waiting.done).outcome, "wait_bound_exceeded");
   });
+  await t.test("it waits for the whole margin while the host swaps in, though no task stalls on memory", async (sub) => {
+    const dir = slotDir(sub);
+    full(dir);
+    const waiting = ask(sub, dir, { mib: 9000 }, { waitBoundMs: 200 });
+    const until = Date.now() + 150;
+    while (Date.now() < until) { publish(dir, numbers(dir, 9000, { ...wide, swapInPagesPerSec: 1000 })); await polls(5); }
+    assert.equal((await waiting.done).outcome, "wait_bound_exceeded");
+  });
+  await t.test("a reading that can't tell the host's swap-in gives no room without the margin", (sub) => {
+    const dir = slotDir(sub), margin = (over: Parameters<typeof numbers>[2]) => numbers(dir, 9000, { ...wide, ...over }).hostMarginMib;
+    assert.ok(margin({})! > 6 * 1024, "measured and calm");
+    assert.equal(margin({ swapInPagesPerSec: 1000 }), undefined, "swapping in");
+    assert.equal(margin({ afterMs: 1_000 }), undefined, "a second later, the rate read just before still stands");
+    assert.ok(margin({})! > 6 * 1024, "calm again");
+    assert.equal(margin({ afterMs: POLICY.staleReadingMs + 1 }), undefined, "the reading before is too old to compare with");
+    assert.ok(margin({})! > 6 * 1024);
+    assert.equal(margin({ vmstat: "nr_free_pages 1\n" }), undefined, "no swap-in counter");
+    assert.equal(margin({}), undefined, "the first reading after that has nothing to compare with");
+    const unread = host(dir, 9000, wide);
+    assert.equal(readLaneMemory("/home/node/Remudero", { ...unread, clock: { now: () => (readAt += 30_000), date: () => new Date(readAt), iso: () => new Date(readAt).toISOString() },
+      readFile: (path) => { if (path === "/proc/vmstat") throw new Error("EACCES"); return unread.readFile!(path); } }).hostMarginMib, undefined, "unreadable");
+  });
 });
 
 test("W1-T18591 criterion 5: invariant:nothing-else-changes — a waiting type check that no merge waits for is not charged", async (t) => {
-  const dir = slotDir(t), free = numbers(dir, 7000);
+  const dir = slotDir(t);
+  numbers(dir, 7000); // the reading before, so both below measure the host's swap-in
+  const free = numbers(dir, 7000);
   full(dir);
   const waiting = ask(t, dir, { mib: 7000 }, { holdsMerge: undefined });
   await polls();
