@@ -3284,9 +3284,17 @@ export function receivePackCredentialProbe(opts: {
   };
 }
 
+/** Why a freed lane waits after {@link startRefusedForNow}. */
+const START_REFUSED_HOLD = "a start was refused for now";
+
+/** W1-T18571: a rejection the settle loop backs off from and never ends the daemon for: the toolchain refused the start,
+ *  or GitHub failed in passing. Every other unknown rejection still closes refill. */
+function startRefusedForNow(err: unknown): boolean {
+  return transientGhDispatchFailure(err) !== undefined || isSpawnInfraBlocked(err);
+}
+
 /** W1-T5083: a rejection the settle loop treats as lane-local (it logs and the pass continues). */
 function refillLaneLocalRejection(err: unknown): boolean {
-  if (transientGhDispatchFailure(err) !== undefined || isSpawnInfraBlocked(err)) return false;
   // W1-T5344: one task's delivery failure is lane-local too — it parks that task, never its siblings.
   return ghLaneReadFailure(err) !== undefined || laneDeliveryFailure(err) !== undefined;
 }
@@ -11988,6 +11996,10 @@ export async function runDaemon(
     let refillClosed: string | undefined;
     let phaseApiWindow = apiWindowHoldState;
     let apiWindowHeldUntilMs = 0;
+    // W1-T18571: 2026-12-24 02:11Z, one start that gave up on a busy checkout lock closed four lanes for 55 min. A start the
+    // toolchain or GitHub refused for now holds the lanes for the same doubling wait the cycle's end uses, then they refill.
+    let startsRefused = 0;
+    let startHeldUntilMs = 0;
     // W1-T9089 (ADR 0007 A.10): a restart decided mid-phase is no latch. A child run keeps running for the next boot to
     // adopt, a refill is taken only when it runs as a child, and an in-process lane is awaited, never asked to yield.
     let restartDecided: Extract<DaemonFreshness, { stale: true }> | undefined;
@@ -12032,6 +12044,7 @@ export async function runDaemon(
     const parkLane = (lane: number, finished: Task, reason: string, phaseAgeMs: number): Promise<Task | undefined> => {
       if (laneParkedFor.get(lane) !== reason) log("dispatch.lane_parked", { lane, finished_task: finished.id, reason, phase_age_ms: phaseAgeMs,
         ...(reason === "blocked_transient" ? { resumes_at_ms: apiWindowHeldUntilMs, consecutive_different_tasks: phaseApiWindow.streak } : {}),
+        ...(reason === START_REFUSED_HOLD ? { resumes_at_ms: startHeldUntilMs } : {}),
         waiting_on: [...inFlightTasks].map((t) => t.id) });
       sampleLaneChange();
       laneParkedFor.set(lane, reason);
@@ -12077,9 +12090,17 @@ export async function runDaemon(
       if (outcome.status === "rejected") {
         // W1-T5083: a lane-local rejection (the settle loop logs it and the pass continues) never closes refill.
         const outsideKill = runChildOutsideKill(outcome.reason);
+        const refusedForNow = outsideKill === undefined && startRefusedForNow(outcome.reason);
+        if (refusedForNow) {
+          startHeldUntilMs = daemonClock.now() + Math.min(pollIntervalMs * 2 ** startsRefused, maxSpawnInfraBackoffMs);
+          startsRefused++;
+        }
+        // The cycle classifies a rejection only once every lane has ended, up to 90 min later, so the error is named here.
+        log("dispatch.lane_rejected", { lane, task: finished.id, error: String((outcome.reason as Error)?.message ?? outcome.reason).slice(0, 240),
+          ...(refusedForNow ? { resumes_at_ms: startHeldUntilMs } : {}) });
         // W1-T10001: a child lost to a container stop or OOM kill ends only its lane, and its task is offered again.
         if (outsideKill !== undefined) passIds.delete(finished.id);
-        if (outsideKill === undefined && !(outcome.reason instanceof TaskAdmissionError) && !refillLaneLocalRejection(outcome.reason)) {
+        if (outsideKill === undefined && !refusedForNow && !(outcome.reason instanceof TaskAdmissionError) && !refillLaneLocalRejection(outcome.reason)) {
           // W1-T9680: a credential refusal closes refill only once the fleet credential probe does not read alive.
           if (laneCredentialRefusal(outcome.reason) !== undefined) {
             return fleetCredentialFor(outcome.reason as object).then((probe) => {
@@ -12093,6 +12114,7 @@ export async function runDaemon(
         }
       }
       else {
+        startsRefused = 0;
         // W1-T13283: one blocked task never closes refill. Only the cross-task streak does, for the guard's own hold.
         const disposition = reasonAboutApiWindow(phaseApiWindow, finished.id, outcome.value.verdict, pollIntervalMs, maxApiWindowHoldMs);
         phaseApiWindow = disposition.state;
@@ -12162,7 +12184,8 @@ export async function runDaemon(
         laneParkedFor.delete(lane);
         return new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished: finished!, wake }));
       }
-      const apiWindow = daemonClock.now() < apiWindowHeldUntilMs ? "blocked_transient" : undefined;
+      const apiWindow = daemonClock.now() < apiWindowHeldUntilMs ? "blocked_transient" :
+        daemonClock.now() < startHeldUntilMs ? START_REFUSED_HOLD : undefined;
       if (!refillClosed && !phaseBound && !apiWindow) refreshDailyCostCeiling();
       let governed = refillClosed || phaseBound || apiWindow ? undefined :
         timing.probe("checkDispatchGovernors", () => checkDispatchGovernors(deps, dailyCostCeilingUsd));
@@ -12218,7 +12241,7 @@ export async function runDaemon(
         }
       }
       // 2026-10-12 09:00: one container-short WIP reading held lane 2 for good while two siblings ran on past the hour.
-      // A governor reading is re-taken each tick and an API-window hold lapses, so a lane held by either one parks.
+      // A governor reading is re-taken each tick, and an API-window or refused-start hold lapses, so a lane held by any of them parks.
       if (reason !== undefined && (reason === apiWindow || reason === governorReason || reason === "lane target") && inFlightTasks.size > 0) {
         timing.write();
         return grow ? holdGrow(lane, reason) : parkLane(lane, finished!, reason, phaseAgeMs);

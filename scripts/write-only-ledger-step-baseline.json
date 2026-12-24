@@ -1408,6 +1408,7 @@
     "dispatch.expedited": "W1-T14654: the expedited start and its lane share; the start marker also supports reading legacy turn history.",
     "dispatch.expiring_budget": "W1-T13848: one evidence row per queue governor consultation naming each provider's reset budget and the extra draining lanes admitted and why; the admission is recomputed from the worker.assignment rows each pass, so nothing re-reads the row.",
     "dispatch.host_headroom.recovered": "W1-T13354: a recovered host-headroom hold's duration. Its only reader is its writer, escalation-catalogue.ts, which folds these rows into the fleet's own hold history to set the paging threshold; no other module decides on it.",
+    "dispatch.lane_rejected": "W1-T18571: names a build's error when the build fails, because the settle rows come only once every lane of the cycle has ended. The settle rows decide; an operator reads this one to see why lanes stand empty.",
     "dispatch.lane_wake_failed": "W1-T15197: records a failed background wake for a parked refill lane so operators can diagnose a missed re-offer. The daemon uses its in-memory state to schedule subsequent wakes.",
     "dispatch.no_start.detected": "W1-T14608: the daemon's own row for a no-start page; the operator reads it, and the catalogue's escalated row carries the dedup",
     "dispatch.no_start.unassessed": "W1-T14608: a diagnostic for a no-start judgement that could not be made; it records the error and pages nothing",
