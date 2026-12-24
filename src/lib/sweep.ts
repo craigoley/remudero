@@ -249,6 +249,7 @@ import {
   prOwningTaskIds,
   TASK_ID_TRAILER_RE,
 } from "./status.js";
+import { resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
 import type { CreditBackfillReceipt, CreditStore } from "./status.js";
 import { createLiveLedgerTail, type LiveLedgerTail } from "./live-ledger-tail.js";
 import { installPolicyPath, loadDefaultPolicy, PolicyError, DEFAULT_FIX_STALL_ROUNDS, DEFAULT_FIX_MODEL_ORDER } from "./policy.js";
@@ -4647,11 +4648,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const flowLaunch = reviewFlowLaunchCheck.getStore();
         const admittedAtMs = reviewLanePr.admittedAtMs() ?? systemClock.now();
         let launchHold: string | undefined;
-        const hosted = mode.kind === "full-review"
-          ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane, admittedAtMs,
-            noPassWhenChosen: pr.reviewState !== "success",
-            beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
-          }) : undefined;
+        const ask: Parameters<DetachedWorkHost["spawnReview"]>[0] = { pr: reviewPr, reviewKey, reviewAttemptId, planLane, admittedAtMs,
+          noPassWhenChosen: pr.reviewState !== "success",
+          beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
+        };
+        // W1-T18279: a proof re-check is offered too, with its mode and the view its runner reads.
+        const hosted = mode.kind === "full-review" ? await installedWorkHost?.spawnReview(ask)
+          : mode.kind === "discriminate-only" && deps.reviewReuseRunner
+            ? await installedWorkHost?.spawnRecheck?.({ ...ask, recheck: { mode, pr } }) : undefined;
         if (hosted !== undefined) {
           // Carry the daemon's hold through child startup and settlement, including a failed child.
           const releaseHostedHead = releaseHead;
@@ -4665,12 +4669,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
             runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, reservationId: hosted.reservationId,
-            work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane },
+            work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane, recheck: mode.kind === "discriminate-only" },
             admittedAtMs, settled, readPhase: hosted.readPhase, abort: hosted.abort,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
           log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId,
-            ...stickyUnwrittenField() });
+            review_mode: mode.kind, ...stickyUnwrittenField() });
           return;
         }
         // A child withheld because the release landed during its admission wait never falls back to an in-process review.
@@ -19141,17 +19145,21 @@ export function proofDiscriminationEvidenceFromCheckLog(
     : undefined;
 }
 
-/** W1-T4943: trailered exactly as the proof-discrimination gate reads it (the BODY trailer, not `pr.taskId`, which also counts a run branch). */
-export function carriesTaskTrailer(pr: Pick<OpenPrView, "taskId" | "body">): boolean {
+/** W1-T9278: does this PR name a plan task the way the proof-discrimination gate reads one? The body trailer first, then a
+ *  run-<taskId>-<epochMs> head ref. A plan-only head, and a lane id with no plan record, recover nothing. */
+export function carriesTaskTrailer(pr: Pick<OpenPrView, "taskId" | "body" | "headRefName" | "isPlanFiling">): boolean {
   if (pr.taskId === undefined) return false;
-  return pr.body === undefined || extractTaskTrailerId(pr.body) !== undefined;
+  if (pr.body === undefined || extractTaskTrailerId(pr.body) !== undefined) return true;
+  const head = pr.headRefName ?? "";
+  const recovered = resolveReviewTaskId(pr.body, head, pr.isPlanFiling === true);
+  return recovered === pr.taskId && !usesUntaskedReviewMetadata(recovered, head);
 }
 
 /** PRIMARY CONTROL on how many refused proof-repair rounds one head may spend (W1-T5544); at this many the PR is handed to
  *  W1-T4943's plan-shard flag (`dispatchPlanOnlyRepair`) instead — the ladder's second rung. */
 export const MAX_PROOF_REPAIR_REFUSALS_PER_HEAD = 2;
 
-/** W1-T5544: the stale-proof evidence a metadata-only red carries, marked `gate-log` — undefined unless the PR is trailered
+/** W1-T5544: the stale-proof evidence a metadata-only red carries, marked `gate-log` — undefined unless the PR names a plan task
  *  and `proof-discrimination` is the sole red with a log naming proofs (the same reader W1-T4943's arm uses). */
 export function proofRepairRouteEvidence(pr: OpenPrView): ProofDiscriminationEvidence | undefined {
   if (!carriesTaskTrailer(pr)) return undefined;
@@ -25278,7 +25286,7 @@ function inFlightFullReviewPids(): number[][] {
     if ((review.memoryHighKind ?? review.kind) === "full-review") add(review.prNumber, review.headSha, review.childPids);
   }
   for (const work of childWork.values()) {
-    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha, work.pid === undefined ? [] : [work.pid]);
+    if (work.kind === "review" && work.planLane !== true && work.recheck !== true) add(work.prNumber, work.headSha, work.pid === undefined ? [] : [work.pid]);
   }
   return [...running.values()];
 }
@@ -25366,6 +25374,8 @@ export interface ChildWorkRegistration {
   /** W1-T18330: stops the child; a review whose pull request moved to another head is stopped through it, once. */
   abort?: () => Promise<unknown>;
   planLane?: boolean;
+  /** W1-T18279: a proof re-check, which no full review's memory is charged for. Cleared once it falls back to a full review. */
+  recheck?: boolean;
   resumesFixCi?: boolean;
 }
 interface RegisteredChildWork extends ChildWorkRegistration {
@@ -25420,6 +25430,9 @@ function refreshChildReviewPhase(work: RegisteredChildWork): void {
   }
   if (read?.startsWith("review:")) {
     let next = read.slice("review:".length);
+    // W1-T18279: a re-check reports nothing before its post, so any other phase is the full review it fell back to. The
+    // fallback phase itself can be overwritten between two reads.
+    if (next !== "posted") work.recheck = false;
     if (next.startsWith("plan-only:")) {
       const prefix = "plan-only:" + work.headSha + ":";
       if (work.headSha === undefined || !next.startsWith(prefix)) return;
@@ -25554,8 +25567,11 @@ export interface DetachedWorkHost {
     admittedAtMs?: number;
     /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
     noPassWhenChosen?: boolean;
+    recheck?: { mode: Extract<ReviewDispatchMode, { kind: "discriminate-only" }>; pr: ReviewDispatchPr };
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
+  /** W1-T18279: `spawnReview` for a proof re-check, which `recheck` names. Absent: stay in process. */
+  spawnRecheck?: DetachedWorkHost["spawnReview"];
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
   spawnFix?: (input: {
     pr: { prNumber: number; headSha: string; taskId?: string };
@@ -25945,7 +25961,7 @@ export interface AdoptedWorkChild {
   reservationId?: string;
   admittedAtMs?: number;
   memoryShed?: boolean;
-  work: { kind: string; prNumber?: number; headSha?: string; pid?: number; reviewKey?: string; fixKey?: string; planLane?: boolean; inputs?: Record<string, unknown> };
+  work: { kind: string; prNumber?: number; headSha?: string; pid?: number; reviewKey?: string; fixKey?: string; planLane?: boolean; recheck?: unknown; inputs?: Record<string, unknown> };
   settled: Promise<unknown>;
   readPhase?: () => string | undefined;
   abort?: () => Promise<unknown>;
@@ -25960,14 +25976,14 @@ export interface AdoptedWorkChild {
 export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
   // Already settled in this process for this head: nothing to claim, post or acknowledge a second time.
   if (settledChildWork.has(childWorkSettleKey(child.runId, child.work.headSha))) return Promise.resolve();
-  const { inputs, ...registered } = child.work;
+  const { inputs, recheck, ...registered } = child.work;
   const persistedPlanLane = typeof inputs?.planLane === "boolean" ? inputs.planLane : inputs?.planOnlyFiling === true;
   const planLane = child.work.kind === "review" && (registered.planLane ?? persistedPlanLane);
   const resumesFixCi = child.work.kind === "fix-dispatch" && (inputs?.resumesFixCi === true ||
     readFixDispatchEnvelope(inputs?.envelope)?.evidence.resumeCi !== undefined);
   registerChildWork({
     runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid, reservationId: child.reservationId,
-    ...(planLane ? { planLane } : {}), readPhase: child.readPhase, abort: child.abort,
+    ...(planLane ? { planLane } : {}), ...(recheck ? { recheck: true } : {}), readPhase: child.readPhase, abort: child.abort,
     ...(resumesFixCi ? { resumesFixCi } : {}),
     admittedAtMs: child.admittedAtMs,
     ...(child.memoryShed ? { memoryShed: true } : {}),
@@ -34195,16 +34211,27 @@ async function runSweepPinned(
               // the escalation below is then skipped and the PR falls through to the proof-repair route.
               let proofRepairRoute: ProofDiscriminationEvidence | undefined;
               if (metadataChecks) {
-                const priorRepair = ledgerLines.find((line) =>
+                const atThisRed = ledgerLines.filter((line) =>
                   line.step === "sweep.disposed" && line.pr_number === pr.prNumber &&
-                  line.head_sha === pr.headSha && JSON.stringify(line.metadata_red_checks) === JSON.stringify(metadataChecks) &&
-                  (line.metadata_repair_outcome === "repaired" || line.metadata_repair_outcome === "escalated"));
+                  line.head_sha === pr.headSha && JSON.stringify(line.metadata_red_checks) === JSON.stringify(metadataChecks));
+                const priorRepair = atThisRed.find((line) =>
+                  line.metadata_repair_outcome === "repaired" || line.metadata_repair_outcome === "escalated");
+                // W1-T9278: no code round cures a red that is proof-discrimination alone. Once the judge releases its wait, it
+                // takes the proof-repair route, or with no evidence stays on its escalation. That release is asked for once.
+                let proofWait: "route" | "parked" | undefined;
                 if (priorRepair) {
-                  progressParkedReason = `metadata red already ${priorRepair.metadata_repair_outcome} at this head and red set; awaiting a fresh edited-event verdict`;
-                  if (!await askProgress()) break;
                   proofRepairRoute = proofRepairRouteEvidence(pr);
+                  const operatorAnswered = pr.pendingAnswer !== undefined && !pr.pendingAnswer.spent && !pr.pendingAnswer.fleetAnswered;
+                  if (proofRepairRoute) proofWait = "route";
+                  else if (metadataChecks.every((name) => name === "proof-discrimination") && !operatorAnswered) proofWait = "parked";
+                  if (proofWait === undefined || !atThisRed.some((line) => line.metadata_wait_released === true)) {
+                    progressParkedReason = `metadata red already ${priorRepair.metadata_repair_outcome} at this head and red set; awaiting a fresh edited-event verdict`;
+                    if (!await askProgress()) break;
+                  }
                 }
-                const result: MetadataRepairResult = priorRepair
+                const result: MetadataRepairResult = proofWait === "parked"
+                  ? { repaired: false, reason: "no stale-proof evidence can be read, so it waits on its escalation until the head or the red set changes" }
+                  : priorRepair
                   ? { repaired: false, notMetadata: true, reason: "progress judge released the metadata wait" }
                   : deps.repairMetadata
                   ? await deps.repairMetadata(pr, metadataChecks)
@@ -34223,18 +34250,22 @@ async function runSweepPinned(
                 }
                 const outcome = result.repaired
                   ? "repaired"
-                  : result.notMetadata
-                  ? "not-metadata"
                   : proofRepairRoute
                   ? "proof-repair"
+                  : result.notMetadata
+                  ? "not-metadata"
                   : "escalated";
-                extraDisposedFields = { metadata_red_checks: metadataChecks, metadata_repair_outcome: outcome };
+                extraDisposedFields = { metadata_red_checks: metadataChecks, metadata_repair_outcome: outcome,
+                  ...(proofWait ? { metadata_wait_released: true } : {}) };
+                if (proofRepairRoute && !reason.startsWith("proof-repair")) {
+                  reason = `proof-repair: plan criteria pass at base — ${proofRepairRoute.proofs.map((p) => p.proof).join("; ")}`;
+                } else if (proofWait === "parked") reason = "proof-discrimination is the only red and names no readable stale plan proof";
                 if (!result.notMetadata && !proofRepairRoute) {
                   if (result.repaired && metadataChecks.length === 1 && metadataChecks[0] === "acceptance-author-gate") {
                     disposition = "wait";
                     reason = `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the repaired body`;
                   }
-                  if (!result.repaired) {
+                  if (!result.repaired && !atThisRed.some((line) => line.metadata_repair_outcome === "escalated")) {
                     await deps.escalate(
                       pr,
                       `metadata-only required checks ${metadataChecks.join(", ")} need title/body repair: ${result.reason}`,
