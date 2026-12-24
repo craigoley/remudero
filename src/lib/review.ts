@@ -2099,8 +2099,9 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile
   // zero exits.
   const args = [pinnedVitestCli(process.cwd()), "run", "--reporter=tap"];
   if (first.configPath) args.push("--config", first.configPath);
-  // `-t` is Vitest's name filter; each root is a positional scope; no forced config.
-  args.push("-t", trimmed, ...testRoots);
+  // `-t` is Vitest's name filter, which it reads as a regex too, hence {@link escapeRegExp}; each root is a positional
+  // scope; no forced config.
+  args.push("-t", escapeRegExp(trimmed), ...testRoots);
   return {
     kind: "test", command: "node", args, label: trimmed, runner: "vitest", nameFiltered: true,
     ...(testRoots.length > 1 ? { testRoots } : {}),
