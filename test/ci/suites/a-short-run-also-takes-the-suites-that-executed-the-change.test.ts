@@ -19,6 +19,8 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 // @ts-expect-error -- plain .mjs script, no type declarations
 import * as script from "#scripts/select-executed-suites.mjs";
+// @ts-expect-error -- plain .mjs script, no type declarations
+import * as tiers from "#scripts/test-tier-manifest.mjs";
 
 const owned: string[] = [];
 after(() => { for (const path of owned) rmSync(path, { recursive: true, force: true }); });
@@ -103,29 +105,32 @@ test("a comment edited in a source over 1 MiB, as src/run-task.ts is, picks noth
 
 test("W1-T18629 criterion 4: each added suite runs in exactly one shard, and a selected or deleted one is not added", () => {
   const { dir, out, map } = movedSource();
-  const run = (index: number, over: Record<string, string> = {}) => {
+  const run = (over: Record<string, string> = {}) => {
     const printed: string[] = [];
     const said: string[] = [];
-    const flags = { "changed-files": join(out, "changed.txt"), selected: join(out, "selected.txt"), "impact-map": map, "shard-index": String(index), ...over };
-    const status = script.main(Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v]), { root: dir, shards: 3, out: (s: string) => printed.push(s), err: (s: string) => said.push(s) });
+    const flags = { "changed-files": join(out, "changed.txt"), selected: join(out, "selected.txt"), "impact-map": map, ...over };
+    const status = script.main(Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v]), { root: dir, out: (s: string) => printed.push(s), err: (s: string) => said.push(s) });
     return { status, printed, said: said.join("\n") };
   };
-  const shards = [1, 2, 3].map((i) => run(i));
-  assert.deepEqual(shards.flatMap((r) => r.printed), [DEEP], "one shard runs it; the deleted suite runs nowhere");
-  assert.match(shards[0]!.said, /EXECUTED-SUITES: \{"added":1/);
+  const first = run();
+  assert.deepEqual(first.printed, [DEEP], "the deleted suite runs nowhere");
+  const placed = [1, 2, 3].flatMap((index) => tiers.selectPlanReadingShard(`${LOADS}\n`, [DEEP, LOADS], { thresholdMs: 1, files: {} },
+    { index, count: 3 }, { workers: 3, alsoText: `${first.printed.join("\n")}\n` }).files as string[]);
+  assert.deepEqual(placed.sort(), [DEEP, LOADS], "one shard runs it");
+  assert.match(first.said, /EXECUTED-SUITES: \{"added":1/);
   writeFileSync(join(out, "selected.txt"), `${DEEP}\n`);
-  assert.deepEqual([1, 2, 3].flatMap((i) => run(i).printed), [], "a suite the short run already takes");
-  const none = run(1, { "impact-map": join(out, "absent.json") });
+  assert.deepEqual(run().printed, [], "a suite the short run already takes");
+  const none = run({ "impact-map": join(out, "absent.json") });
   assert.equal(none.status, 0);
   assert.deepEqual(none.printed, []);
   assert.match(none.said, /"problem":"no impact map at/);
-  assert.equal(run(4).status, 2);
+  assert.equal(run({ selected: "" }).status, 2);
 });
 
 test("W1-T18629 criterion 3: the coverage shard adds the executed suites to its short selection, and keeps that selection when they cannot be read", () => {
   const doc = parseYaml(readFileSync(join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf8")) as { jobs: Record<string, { steps: Array<{ name?: string; run?: string }> }> };
   const step = doc.jobs["coverage-ratchet"]!.steps.find((s) => s.name?.startsWith("Test with coverage"))!.run!;
-  const from = step.indexOf('if [ "$(head -n 1 coverage-narrow-suites.txt');
+  const from = step.indexOf(": > coverage-executed-suites.txt");
   const block = step.slice(from, step.indexOf('echo "$SELECTION" > coverage-selection.txt')).replace(/\nfi\s*$/, "\n").replaceAll("${{ matrix.shard }}", "7");
   const drive = (map: boolean, answer: string) => {
     const dir = scratch();
@@ -133,7 +138,7 @@ test("W1-T18629 criterion 3: the coverage shard adds the executed suites to its 
     mkdirSync(join(dir, "impact-map"));
     if (map) writeFileSync(join(dir, "impact-map/test-impact-map.json"), "{}");
     writeFileSync(join(dir, "coverage-narrow-suites.txt"), "test/short.test.ts\n");
-    writeFileSync(join(dir, "bin/node"), `#!/usr/bin/env bash\ncase "$*" in\n  *--select-candidates*) echo test/short.test.ts ;;\n  *select-executed-suites.mjs*--shard-index\\ 7) ${answer} ;;\nesac\n`);
+    writeFileSync(join(dir, "bin/node"), `#!/usr/bin/env bash\ncase "$*" in\n  *--select-candidates*--shard\\ 7/24*--also\\ coverage-executed-suites.txt*) echo test/short.test.ts; cat coverage-executed-suites.txt ;;\n  *select-executed-suites.mjs*) ${answer} ;;\nesac\n`);
     chmodSync(join(dir, "bin/node"), 0o755);
     const r = spawnSync("bash", ["--noprofile", "--norc", "-e", "-c", `SELECTION=all\n${block}\necho "SELECTION=$SELECTION"`], {
       cwd: dir, encoding: "utf8", env: { PATH: `${join(dir, "bin")}:${process.env.PATH}`, RUNNER_TEMP: dir },
