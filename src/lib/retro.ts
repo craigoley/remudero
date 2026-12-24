@@ -2792,6 +2792,24 @@ export interface StandingRetroDebt {
   dwellCycles: number;
 }
 
+const COUNT_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen",
+  "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
+const TENS_WORDS = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
+
+/**
+ * A count below a hundred as a retro writes it: digits, or words such as "Twenty-one". -1 for anything else, which matches no
+ * corpus. W1-T18132: the list stopped at twenty, so from the twenty-first open entry on no retro could pass its own check.
+ */
+function countFromWords(written: string): number {
+  if (/^\d+$/.test(written)) return Number(written);
+  const [first, second, ...more] = written.toLowerCase().split(/[- ]/);
+  const tens = TENS_WORDS.indexOf(first!);
+  if (more.length > 0) return -1;
+  if (tens < 0) return second === undefined ? COUNT_WORDS.indexOf(first!) : -1;
+  const ones = second === undefined ? 0 : COUNT_WORDS.indexOf(second);
+  return ones > 9 || ones < 0 || (second !== undefined && ones === 0) ? -1 : (tens + 2) * 10 + ones;
+}
+
 /** Read the numbered standing corpus, including tombstones, and verify its declared totals. */
 export function readStandingRetroDebt(masterPlan: string): StandingRetroDebt {
   const header = "**(j) THE STANDING DEBT LINE — EACH ENTRY WITH ITS AGE IN CYCLES";
@@ -2800,10 +2818,9 @@ export function readStandingRetroDebt(masterPlan: string): StandingRetroDebt {
     throw new Error("standing-debt section missing or ambiguous");
   }
   const section = masterPlan.slice(start);
-  const summary = /\*\*([A-Za-z]+|\d+) entr(?:y is|ies are) open, with a combined dwell of (\d+) cycles\*\*/.exec(section);
+  const summary = /\*\*([A-Za-z]+(?:[- ][A-Za-z]+)?|\d+) entr(?:y is|ies are) open, with a combined dwell of (\d{1,3}(?:,\d{3})+|\d+) cycles?\*\*/.exec(section);
   if (!summary) throw new Error("standing-debt count or format changed");
-  const words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
-  const declaredCount = /^\d+$/.test(summary[1]!) ? Number(summary[1]) : words.indexOf(summary[1]!.toLowerCase());
+  const declaredCount = countFromWords(summary[1]!);
   const body = section.slice(0, summary.index);
   const markers = [...body.matchAll(/\*\*\((\d+)\)\*\*/g)];
   if (markers.length === 0) throw new Error("standing-debt numbered corpus missing");
@@ -2818,7 +2835,7 @@ export function readStandingRetroDebt(masterPlan: string): StandingRetroDebt {
     entries.push({ number: i + 1, text, ageCycles: Number(ages[0]![1]) });
   }
   const dwellCycles = entries.reduce((total, entry) => total + entry.ageCycles, 0);
-  if (entries.length !== declaredCount || dwellCycles !== Number(summary[2])) {
+  if (entries.length !== declaredCount || dwellCycles !== Number(summary[2]!.replaceAll(",", ""))) {
     throw new Error("standing-debt entries do not match declared count and dwell");
   }
   return { entries, openCount: entries.length, dwellCycles };
@@ -3220,7 +3237,7 @@ const REASON_WORDS = new Set(("the a an it its their this that these no not neit
   "is are was were be been has have had could cannot may might does doesn't did didn't isn't aren't wasn't weren't " +
   "absent unavailable missing unverified unconfirmed available exist exists contain contains remain remains " +
   "supplied conventional alternate matching tracked searched advertised stated given named local authoritative " +
-  "path paths filename filenames checkout worktree brief catalog history requirements acceptance criteria").split(" "));
+  "path paths filename filenames checkout worktree brief prompt prompt's catalog history requirements acceptance criteria").split(" "));
 /** Reason words that are also action verbs, so like {@link VERB_SHAPED_NOUNS} they may not open a clause. */
 const VERB_SHAPED_REASON_WORDS = new Set("record records task file files plan design index contract name read resolve".split(" "));
 
@@ -3235,15 +3252,52 @@ function statesOnlyAnAbsence(reason: string): boolean {
   return true;
 }
 
+// W1-T17621: real asks also say where to look ("in public Git history", "using `git show ...`") or why, in a second
+// sentence. Those words are set aside before the allowlists run. Each form is narrow: a code span counts only when it
+// is a path or a read-only command, so "and `npm run fix`" still names work.
+const PLACE = String.raw`(?:(?:the|this|public|local|ops) )*(?:git history|dispatch source|catalog|checkout)\b`;
+const CODE_SPAN = /`([^`]*)`/g;
+const READ_ONLY_COMMAND = /^(?:ls|cat|grep|rg|git (?:show|log|grep|ls-files|ls-tree))\s/;
+const ASIDE_WORDS = new Set("ops catalog git history or and for in from the this old public local file checkout".split(" "));
+const NEEDED_CONTENT = /\b(the|its) (?:acceptance criteria|criteria|requirements|record) (?:is|are) needed\b/gi;
+const SECOND_CLAUSE = /[.!?]\s+|\s+[—–-]\s+/;
+
+function onlyLooks(span: string): boolean {
+  if (/^[\w./*-]*\/[\w./*-]*$/.test(span)) return true;
+  return !/[;&<>$]/.test(span) && span.split("|").every((part) => READ_ONLY_COMMAND.test(`${part.trim()} `));
+}
+
+/** True when a parenthetical names only places to look: "(ops catalog, or `git show <sha>^` for the old file)". */
+function namesOnlyPlaces(aside: string): boolean {
+  if ([...aside.matchAll(CODE_SPAN)].some((m) => !onlyLooks(m[1]!))) return false;
+  const words = aside.replace(CODE_SPAN, " ").toLowerCase().match(/[a-z0-9]+(?:['-][a-z0-9]+)*|[^\sa-z0-9]+/g) ?? [];
+  return words.every((word, i) => (/^[a-z0-9]/.test(word) ? ASIDE_WORDS.has(word) : word === ",") &&
+    !(word === "file" && CLAUSE_BOUNDARY.has(words[i - 1] ?? "")));
+}
+
+/** `text` without the phrases that only say where to look. */
+function withoutPlaces(text: string): string {
+  return text
+    .replace(/,?\s+using (`[^`]*`(?:(?:,| and| or) `[^`]*`)*)/gi, (whole, spans: string) =>
+      [...spans.matchAll(CODE_SPAN)].every((m) => onlyLooks(m[1]!)) ? "" : whole)
+    .replace(/\s*\(([^()]*)\)/g, (whole, aside: string) => (namesOnlyPlaces(aside) ? "" : whole))
+    .replace(new RegExp(String.raw`\s+(?:in|from|within) ${PLACE}`, "gi"), "");
+}
+
 /** The one task id `text` only asks to locate the record of, or `undefined` for any other text. */
 function recordLookupReferent(written: string): string | undefined {
   const text = written.replace(/[\u2018\u2019]/g, "'").replace(/\u2011/g, "-");
   const ids = new Set(text.match(TASK_ID_MENTION) ?? []);
   if (ids.size !== 1) return undefined;
+  const absence = (clause: string) => statesOnlyAnAbsence(
+    clause.replace(NEEDED_CONTENT, "$1 criteria are absent").replace(/\bimplementation requirements\b/gi, "requirements"));
   const reasonAt = text.search(REASON_OPENS);
-  const ask = reasonAt === -1 ? text : text.slice(0, reasonAt);
-  if (reasonAt !== -1 && !statesOnlyAnAbsence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
-  if (!LOCATE_VERB.test(ask) || !RECORD_NOUN.test(ask)) return undefined;
+  const asked = reasonAt === -1 ? text : text.slice(0, reasonAt);
+  if (reasonAt !== -1 && !absence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
+  if (!LOCATE_VERB.test(asked) || !RECORD_NOUN.test(asked)) return undefined;
+  let ask = withoutPlaces(asked);
+  const second = SECOND_CLAUSE.exec(ask);
+  if (second && absence(ask.slice(second.index + second[0].length))) ask = ask.slice(0, second.index);
   const tokens = ask.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]|[.!?](?=\s)|[—–(]|-(?=\s)/g) ?? [];
   let previous = "";
   for (const token of tokens) {

@@ -24,6 +24,8 @@ export interface ProcessCwdCensusDeps {
   readOwnerPidNs?: (ownerPath: string) => OwnerPidNsRead;
   /** Defaults to the kernel's `/proc/self/ns/pid` link. */
   readOwnPidNs?: () => string | undefined;
+  /** This process's container, when it sees the whole of it. Defaults to {@link readWholeContainerId}. */
+  readOwnContainerId?: () => string | undefined;
   /** W1-T10389: the daemon's own real uid; defaults to `process.getuid()`. */
   ownUid?: number;
   /** W1-T10389: told why an unreadable cwd still answered `unknown`, so the decline row can name it. */
@@ -33,7 +35,7 @@ export interface ProcessCwdCensusDeps {
   wallMs?: number;
 }
 
-type OwnerPidNsRead = { kind: "absent" } | { kind: "namespaceless" } | { kind: "namespace"; pidNs: string };
+type OwnerPidNsRead = { kind: "absent" } | { kind: "namespaceless" } | { kind: "namespace"; pidNs: string; containerId?: string };
 
 /** W1-T10389: how a pid's real uid relates to the daemon's. */
 export type CwdOwnerUid = "same" | "foreign" | "unreadable";
@@ -100,13 +102,40 @@ function errnoOf(e: unknown): string {
 function readOwnerLockPidNs(ownerPath: string): OwnerPidNsRead {
   try {
     // RunLockInfo is written atomically to this sibling path by the worktree owner.
-    const record = JSON.parse(readFileSync(`${ownerPath}.lock`, "utf8")) as { pidNs?: unknown } | null;
+    const record = JSON.parse(readFileSync(`${ownerPath}.lock`, "utf8")) as { pidNs?: unknown; containerId?: unknown } | null;
     const pidNs = record?.pidNs;
-    return typeof pidNs === "string" && pidNs.length > 0 ? { kind: "namespace", pidNs } : { kind: "namespaceless" };
+    if (typeof pidNs !== "string" || pidNs.length === 0) return { kind: "namespaceless" };
+    const containerId = record?.containerId;
+    return { kind: "namespace", pidNs, ...(typeof containerId === "string" && containerId ? { containerId } : {}) };
   } catch (error) {
     // An unreadable or malformed lock cannot establish the owner's namespace.
     return errnoOf(error) === "ENOENT" ? { kind: "absent" } : { kind: "namespaceless" };
   }
+}
+
+/** The id of the Docker container this process runs in, from the hostname file Docker mounts into it. A restart keeps the
+ *  id and a new container gets another. Undefined outside Docker, where no id is invented. */
+export function readContainerId(read: (path: string) => string = (path) => readFileSync(path, "utf8")): string | undefined {
+  try {
+    return /\/containers\/([0-9a-f]{64})\/hostname /.exec(read("/proc/self/mountinfo"))?.[1];
+  } catch (error) {
+    // No mount table, no container to name.
+    void error;
+    return undefined;
+  }
+}
+
+/** {@link readContainerId}, only for a process whose `/proc` shows the whole container. An unprivileged sandbox needs its own
+ *  user namespace to get its own pid namespace, so the identity uid map proves this process is in neither. */
+export function readWholeContainerId(read: (path: string) => string = (path) => readFileSync(path, "utf8")): string | undefined {
+  try {
+    if (!/^\s*0\s+0\s+4294967295\s*$/.test(read("/proc/self/uid_map"))) return undefined;
+  } catch (error) {
+    // An unproven view is not the whole container.
+    void error;
+    return undefined;
+  }
+  return readContainerId(read);
 }
 
 function readOwnPidNamespace(read = (): string | undefined => readlinkSync("/proc/self/ns/pid")): string | undefined {
@@ -129,8 +158,11 @@ export function readBoundedProcessCwdCensus(
   // so the reaper still reaps aged dead-owner debris (W1-T156, W1-T175, W1-T381).
   if (owner?.kind === "namespace") {
     const ownPidNs = readOwnPidNamespace(deps.readOwnPidNs);
-    // A process in a sibling PID namespace can be invisible to this /proc.
-    if (ownPidNs !== undefined && owner.pidNs !== ownPidNs) {
+    // A process in a sibling PID namespace can be invisible to this /proc. One container is no sibling of itself: a restart
+    // ends every process of its old namespace, and a sandbox still in it is visible here, so the scan below decides.
+    const sameContainer = () => owner.containerId !== undefined &&
+      owner.containerId === (deps.readOwnContainerId ?? (deps.readNextPid ? () => undefined : readWholeContainerId))();
+    if (ownPidNs !== undefined && owner.pidNs !== ownPidNs && !sameContainer()) {
       return { state: "unknown", scanned: 0, reason: "foreign_pid_namespace", ownerPidNs: owner.pidNs };
     }
   }

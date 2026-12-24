@@ -184,7 +184,7 @@ for (const restart of [false, true]) {
       await writeFile(ctx.ledgerPath, history.map(row => JSON.stringify(row) + "\n").join(""));
       const page = createHostHeadroomPage(ctx, ports);
       await page.observe(holdStart, hold);
-      await page.observe(holdStart + 6 * MIN, hold);
+      await (await page.observe(holdStart + 6 * MIN, hold)).delivering;
       assert.equal(opened.length, 1);
       assert.match(opened[0]!, /Bound 5 min \(p90 of 5 /);
 
@@ -200,7 +200,7 @@ for (const restart of [false, true]) {
       await next.observe(nextStart + 30 * MIN, hold);
       assert.equal(opened.length, 1, "holds within the recovered duration stay quiet");
 
-      await next.observe(nextStart + 31 * MIN, hold);
+      await (await next.observe(nextStart + 31 * MIN, hold)).delivering;
       assert.equal(opened.length, 2);
       assert.match(opened[1]!, /Bound 30 min \(p90 of 6 /);
     } finally {

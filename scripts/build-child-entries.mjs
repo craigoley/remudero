@@ -9,7 +9,8 @@
 //   node scripts/build-child-entries.mjs [--root <dir>]          build; exit 1 loudly on any failure
 //   node scripts/build-child-entries.mjs [--root <dir>] --check  exit 0 iff every bundle is current
 //   node scripts/build-child-entries.mjs [--root <dir>] --hash   print the tree's source hash; build nothing
-//   node scripts/build-child-entries.mjs [--root <dir>] --host-entries  build the host watchdog's own copy unless one is current
+//   node scripts/build-child-entries.mjs [--root <dir>] --host-entries [--shared <dir>]  build the host watchdog's own copy
+//     unless one is current, or take the copy another checkout with the same source left in the shared folder
 //   node scripts/build-child-entries.mjs [--root <dir>] --out <d>  build into <d>, laid out as dist/child-entries
 //
 // W1-T8775: the check-proof spawn site in src/lib/plan-pr-emitter.ts runs a bundle through
@@ -31,7 +32,13 @@ export const CHILD_ENTRIES = Object.freeze([
   { name: "run-task", source: "src/run-task.ts" },
   { name: "check-proof-main", source: "src/check-proof-main.ts" },
   { name: "run-child", source: "src/run-child-main.ts" },
+  // W1-T9117 (ADR 0008, "Serve"): the serve supervisor's own main, which deploy/serve-container.sh starts from this bundle
+  // when it is current. Like a worker module, it is built where its source exists: a fixture tree holding only the
+  // other entries builds them, and `--check` judges it only there.
+  { name: "serve-supervisor-main", source: "src/lib/serve-supervisor-main.ts", whereSourceExists: true },
 ]);
+/** The declared child entries a tree builds and checks: every one, less a `whereSourceExists` entry whose source it lacks. */
+export const childEntriesOf = (root) => CHILD_ENTRIES.filter((entry) => !entry.whereSourceExists || existsSync(resolve(root, entry.source)));
 /**
  * W1-T8777: the modules that start a worker thread from their own URL, each built as its own bundle so a bundled
  * parent can start it with no tsx loader. ADR 0006 decision 4 names the first four; `grep -rln "new Worker(" src`
@@ -246,7 +253,10 @@ function moduleUrlPlugin(bundleDir) {
         const prelude = `const __rmd_module_url = new URL(${JSON.stringify(rel)}, __rmd_bundle_url).href; `;
         const ts = /\.[cm]?tsx?$/.test(args.path);
         const loader = args.path.endsWith("x") ? (ts ? "tsx" : "jsx") : ts ? "ts" : "js";
-        const text = readFileSync(args.path, "utf8");
+        let text = readFileSync(args.path, "utf8");
+        // An installed package's own map names sources that it does not ship. The bundle's map names the package's file
+        // instead, or a reader that opens every source, such as Node's coverage report, fails (W1-T18506).
+        if (args.path.includes(`${sep}node_modules${sep}`)) text = text.replace(/\n\/\/# sourceMappingURL=\S*\s*$/, "\n");
         // A hashbang must stay the first line, so the prelude goes after it.
         const cut = text.startsWith("#!") ? text.indexOf("\n") + 1 || text.length : 0;
         return { contents: text.slice(0, cut) + prelude + text.slice(cut), loader };
@@ -285,7 +295,7 @@ function writeAtomic(path, text) {
  * is computed against it; `outDir` is only where the bytes land. The shared store builds into a private
  * directory laid out as `<root>/dist/child-entries`, so a copy materialized there resolves inside its tree.
  */
-export async function buildChildEntries({ root = SELF_ROOT, entries = CHILD_ENTRIES, workers = WORKER_ENTRIES, outDir = OUT_DIR, layoutDir = outDir } = {}) {
+export async function buildChildEntries({ root = SELF_ROOT, entries = childEntriesOf(root), workers = WORKER_ENTRIES, outDir = OUT_DIR, layoutDir = outDir } = {}) {
   root = resolve(root);
   const esbuild = loadEsbuild(root);
   const bundleDir = resolve(root, outDir);
@@ -474,10 +484,31 @@ export function workerBundle(root, module, { outDir = OUT_DIR, treeHash, verifyS
  * from an existing current bundle: they never build one and never read or write a daemon boot attempt.
  */
 const HOST_WATCHDOG_VERBS = Object.freeze(["host-alert", "live-edits", "progress-watchdog", "deploy-run"]);
-/** The `rmd` verbs bin/rmd starts from the run-task bundle when it is current. */
-export const BUNDLED_MAIN_VERBS = Object.freeze(["daemon", "review", ...HOST_WATCHDOG_VERBS]);
-/** The verbs that use only an existing bundle (the review rule). */
-const EXISTING_BUNDLE_VERBS = new Set(["review", ...HOST_WATCHDOG_VERBS]);
+/**
+ * W1-T9117 (ADR 0008, "Serve"): the two serve mains. They are not `rmd` verbs: `serve-generation` is what the serve
+ * supervisor asks of a slot before it forks a generation there (src/lib/serve-supervisor.ts `generationCommand`), and
+ * `serve-supervisor` is what deploy/serve-container.sh asks of the image before it starts the supervisor. `rmd serve`
+ * itself stays on tsx. Both use only an existing bundle, since a slot's build is made and verified when the slot is
+ * prepared (src/lib/serve-slots.ts) and the image's at image build, but both keep a boot attempt: a bundled start that
+ * never reaches ready (a generation) or its start (the supervisor) sends the next start of that source to tsx.
+ */
+export const SERVE_GENERATION_VERB = "serve-generation";
+export const SERVE_SUPERVISOR_VERB = "serve-supervisor";
+/** The child entry each bundled main starts from; a verb not named here starts from the run-task bundle. */
+const MAIN_ENTRY_OF = Object.freeze({ [SERVE_SUPERVISOR_VERB]: "serve-supervisor-main" });
+/** What settles each verb's boot attempt, for the demotion reason; the daemon's is its first tick. */
+const SETTLED_AT = Object.freeze({ [SERVE_GENERATION_VERB]: "ready", [SERVE_SUPERVISOR_VERB]: "its start" });
+/**
+ * The verbs that act on one pull request or proposal and exit. W1-T18553: `approve` and `reframe` joined `review`, because
+ * compiling every source file at the start took 0.5 GiB more than starting from the bundle.
+ */
+const ONE_SHOT_VERBS = Object.freeze(["review", "approve", "reframe"]);
+/** The `rmd` verbs bin/rmd starts from the run-task bundle when it is current, and the two serve mains. */
+export const BUNDLED_MAIN_VERBS = Object.freeze(["daemon", ...ONE_SHOT_VERBS, ...HOST_WATCHDOG_VERBS, SERVE_GENERATION_VERB, SERVE_SUPERVISOR_VERB]);
+/** The verbs that use only an existing bundle and never build one. */
+const EXISTING_BUNDLE_VERBS = new Set([...ONE_SHOT_VERBS, ...HOST_WATCHDOG_VERBS, SERVE_GENERATION_VERB, SERVE_SUPERVISOR_VERB]);
+/** The verbs that never read or write a boot attempt (the review rule). */
+const UNATTEMPTED_VERBS = new Set([...ONE_SHOT_VERBS, ...HOST_WATCHDOG_VERBS]);
 /** Written beside the bundle before a bundled main starts; settled by that main's first tick (ADR 0006 extension). */
 export const MAIN_ATTEMPT_NAME = "main-attempt.json";
 /** Present beside the bundle: every bundled main starts on tsx instead (the per-tree off switch). */
@@ -493,8 +524,11 @@ const tsx = (reason) => ({ kind: "tsx", reason });
  * between boots (core's daemon boots from a deploy slot and never builds here), so the verbs found no current bundle.
  * The build lands in a private stage and is renamed in whole; a killed build leaves only a stage nothing reads, and the
  * next build removes it. The caller holds the lock (deploy/install-host-units.sh's build_host_entries).
+ *
+ * W1-T17925: with `shared`, a folder of the host user's own, the seven checkouts of one host build one source once: the first
+ * leaves its build there under its source hash, and the others copy it ({@link takeSharedEntries}).
  */
-export async function buildHostEntries(root, { build = buildChildEntries } = {}) {
+export async function buildHostEntries(root, { build = buildChildEntries, shared } = {}) {
   root = resolve(root);
   if (existsSync(join(root, OUT_DIR, MAIN_OFF_NAME))) return { built: false, reason: "switched-off" };
   if ((await mainEntry(root, HOST_WATCHDOG_VERBS[0])).kind === "bundle") return { built: false, reason: "current" };
@@ -508,14 +542,91 @@ export async function buildHostEntries(root, { build = buildChildEntries } = {})
   };
   clearStages();
   const stage = join(parent, `${HOST_STAGE_PREFIX}${process.pid}`);
+  const store = shared === undefined ? undefined : sharedStore(shared);
+  let copied = false;
   try {
-    await build({ root, entries: CHILD_ENTRIES.filter((entry) => entry.name === "run-task"), outDir: stage, layoutDir: HOST_OUT_DIR });
+    copied = store !== undefined && takeSharedEntries(store, sourceHash(root), stage);
+    if (!copied) {
+      rmSync(stage, { recursive: true, force: true });
+      await build({ root, entries: CHILD_ENTRIES.filter((entry) => entry.name === "run-task"), outDir: stage, layoutDir: HOST_OUT_DIR });
+      if (store !== undefined) shareEntries(store, stage);
+    }
     if (existsSync(target)) renameSync(target, `${stage}-old`);
     renameSync(stage, target);
   } finally {
     clearStages();
   }
-  return { built: true, reason: "source-changed" };
+  return copied ? { built: false, copied: true, reason: "same-source-shared" } : { built: true, reason: "source-changed" };
+}
+
+/** Beside a shared build's files: each file's sha256, the maps included, which the build's own manifest does not list. */
+const SHARED_DIGESTS = "sha256.json";
+/** Builds kept in the shared folder: a checkout with work in flight can sit a commit or two behind the others. */
+const SHARED_KEPT = 3;
+
+/**
+ * The shared folder, made if absent, or undefined when it cannot be trusted: the host runs what is copied from it, so
+ * it must be a real directory that belongs to this user and that nobody else can write to.
+ */
+function sharedStore(dir) {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = lstatSync(dir);
+    if (st.isDirectory() && st.uid === process.getuid?.() && (st.mode & 0o022) === 0) return resolve(dir);
+    process.stderr.write(`build-child-entries: shared folder ${dir} is not this user's own; building here\n`);
+  } catch (err) {
+    process.stderr.write(`build-child-entries: shared folder ${dir} is unusable (${err?.code ?? err?.message}); building here\n`);
+  }
+  return undefined;
+}
+
+/**
+ * Copy the shared build of `hash` into `stage`; false when there is none or any byte differs from what was shared. The
+ * files are copied, never hard-linked: a container can write its own checkout, and must not reach another's through it.
+ */
+function takeSharedEntries(store, hash, stage) {
+  const from = join(store, hash);
+  try {
+    const digests = JSON.parse(readFileSync(join(from, SHARED_DIGESTS), "utf8"));
+    mkdirSync(stage, { recursive: true });
+    for (const [name, digest] of Object.entries(digests)) {
+      const bytes = readFileSync(join(from, basename(name)));
+      if (payloadDigest(bytes) !== digest) throw new Error(`${name} is not the file that was shared`);
+      writeFileSync(join(stage, basename(name)), bytes);
+    }
+    if (JSON.parse(readFileSync(join(stage, MANIFEST_NAME), "utf8")).sourceHash !== hash) throw new Error("built from another source");
+    return true;
+  } catch (err) {
+    if (err?.code !== "ENOENT") process.stderr.write(`build-child-entries: shared build ${from} refused (${err?.message ?? err}); building here\n`);
+    return false;
+  }
+}
+
+/** Leave the build at `stage` for the other checkouts, swapped in whole, and drop the oldest. A failure costs only the sharing. */
+function shareEntries(store, stage) {
+  const next = join(store, `next-${process.pid}`);
+  try {
+    const { sourceHash: hash } = JSON.parse(readFileSync(join(stage, MANIFEST_NAME), "utf8"));
+    if (!SHA256_HEX.test(String(hash))) throw new Error("the build names no source hash");
+    mkdirSync(next, { mode: 0o700 });
+    const digests = {};
+    for (const name of readdirSync(stage)) {
+      const bytes = readFileSync(join(stage, name));
+      digests[name] = payloadDigest(bytes);
+      writeFileSync(join(next, name), bytes);
+    }
+    writeFileSync(join(next, SHARED_DIGESTS), JSON.stringify(digests));
+    rmSync(join(store, hash), { recursive: true, force: true });
+    renameSync(next, join(store, hash));
+    const age = (name) => statSync(join(store, name)).mtimeMs;
+    const others = readdirSync(store).filter((name) => name !== hash && (SHA256_HEX.test(name) || name.startsWith("next-")));
+    // The caller holds the shared lock, so any other `next-` folder is a killed build's.
+    const old = others.filter((name) => SHA256_HEX.test(name)).sort((a, b) => age(b) - age(a)).slice(SHARED_KEPT - 1);
+    for (const name of [...old, ...others.filter((name) => name.startsWith("next-"))]) rmSync(join(store, name), { recursive: true, force: true });
+  } catch (err) {
+    process.stderr.write(`build-child-entries: this build was not shared (${err?.message ?? err})\n`);
+    rmSync(next, { recursive: true, force: true });
+  }
 }
 
 /** The attempt marker beside the bundle, or null when there is none or it cannot be read as one. */
@@ -544,7 +655,8 @@ export function settleMainAttempt(root, outDir = OUT_DIR, now = () => new Date()
  * then writes an attempt marker settled at its first tick ({@link settleMainAttempt}); an unsettled attempt demotes
  * its next boot. Reviews and the host watchdog verbs use only existing bundles and never read or write daemon boot
  * attempts. A watchdog verb that finds none there takes the host's own build ({@link buildHostEntries}), by the
- * same checks. Never throws.
+ * same checks. The two serve mains ({@link SERVE_GENERATION_VERB}, {@link SERVE_SUPERVISOR_VERB}) use only existing
+ * bundles and keep an attempt too, armed again at every bundled start. Never throws.
  */
 export async function mainEntry(root, verb, opts = {}) {
   const choice = await entryIn(root, verb, opts);
@@ -561,8 +673,9 @@ async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries
     if (existsSync(join(dir, MAIN_OFF_NAME))) return tsx("switched-off");
     if (source !== undefined && (!SHA256_HEX.test(source?.hash) ||
       source.signature !== payloadDigest(sourceSignature(root, loadEsbuild(root).version)))) return tsx("source-signature-changed");
+    const entryName = MAIN_ENTRY_OF[verb] ?? "run-task";
     let treeHash = source?.hash ?? sourceHash(root);
-    let verdict = childEntryIsCurrent(root, "run-task", { outDir, treeHash });
+    let verdict = childEntryIsCurrent(root, entryName, { outDir, treeHash });
     let built = false;
     // A current bundle without its map (a build from before recipe 5's maps) is rebuilt too: source maps stay on.
     if (!verdict.current || !existsSync(`${verdict.bundle}.map`)) {
@@ -574,7 +687,7 @@ async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries
       }
       built = true;
       treeHash = sourceHash(root);
-      verdict = childEntryIsCurrent(root, "run-task", { outDir, treeHash });
+      verdict = childEntryIsCurrent(root, entryName, { outDir, treeHash });
       if (!verdict.current) return tsx(`stale-after-build: ${verdict.reason}`);
     }
     for (const module of WORKER_ENTRIES) {
@@ -582,12 +695,15 @@ async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries
       if (!worker.current) return tsx(`worker-not-bundled: ${module}: ${worker.reason}`);
     }
     if (!existsSync(`${verdict.bundle}.map`)) return tsx("map-missing");
-    if (EXISTING_BUNDLE_VERBS.has(verb)) return { kind: "bundle", reason: verdict.reason, bundle: verdict.bundle };
+    if (UNATTEMPTED_VERBS.has(verb)) return { kind: "bundle", reason: verdict.reason, bundle: verdict.bundle };
     const attempt = readMainAttempt(root, outDir);
     if (attempt && attempt.sourceHash === treeHash && attempt.settled !== true) {
-      return tsx(`demoted: a bundled ${attempt.verb ?? verb} boot of this source never reached its first tick`);
+      const attempted = attempt.verb ?? verb;
+      return tsx(`demoted: a bundled ${attempted} boot of this source never reached ${SETTLED_AT[attempted] ?? "its first tick"}`);
     }
-    if (!attempt || attempt.sourceHash !== treeHash) {
+    // A serve start is judged each time: a source that reached ready once can still fail its next start in the same slot,
+    // so its settled attempt is armed again. The daemon's stays settled for its source.
+    if (!attempt || attempt.sourceHash !== treeHash || SETTLED_AT[verb] !== undefined) {
       writeAtomic(join(dir, MAIN_ATTEMPT_NAME), `${JSON.stringify({ sourceHash: treeHash, verb, settled: false, at: now() })}\n`);
     }
     return { kind: "bundle", reason: built ? "built-at-boot" : verdict.reason, bundle: verdict.bundle };
@@ -610,8 +726,9 @@ async function main(argv) {
   }
   if (argv.includes("--host-entries")) {
     try {
-      const { built, reason } = await buildHostEntries(root);
-      process.stdout.write(`host entries ${built ? "built" : "not built"}: ${reason}\n`);
+      const sharedAt = argv.indexOf("--shared");
+      const { built, copied, reason } = await buildHostEntries(root, { shared: sharedAt >= 0 ? argv[sharedAt + 1] : undefined });
+      process.stdout.write(`host entries ${built ? "built" : copied ? "copied" : "not built"}: ${reason}\n`);
       return 0;
     } catch (err) {
       process.stderr.write(`HOST-ENTRY BUILD FAILED: ${err?.message ?? err}\n`);
@@ -635,7 +752,7 @@ async function main(argv) {
     return 0;
   }
   if (argv.includes("--check")) {
-    const results = CHILD_ENTRIES.map((e) => ({ name: e.name, ...childEntryIsCurrent(root, e.name) }));
+    const results = childEntriesOf(root).map((e) => ({ name: e.name, ...childEntryIsCurrent(root, e.name) }));
     for (const r of results) process.stdout.write(`${r.name}: ${r.current ? "current" : `STALE (${r.reason})`}\n`);
     return results.every((r) => r.current) ? 0 : 1;
   }

@@ -24,7 +24,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { systemClock } from "./clock.js";
 import { readFileIfExists } from "./fs-race-safe.js";
-import { InstanceRegistryError, registryEscalationRepository } from "./instance-registry.js";
+import { InstanceRegistryError, parseInstanceNames, registryEscalationRepository, registryInstanceForRepo, registrySharesRepository } from "./instance-registry.js";
 
 export const PLAN_DESTINATION_KINDS = ["decision", "feedback", "task"] as const;
 export type PlanDestinationKind = typeof PLAN_DESTINATION_KINDS[number];
@@ -179,6 +179,54 @@ export function registryEscalationRoute(code: string, read: EscalationRegistryRe
   } catch (error) {
     return { outcome: "unfiled", reason: `escalation-registry-unreadable: ${error instanceof InstanceRegistryError ? error.code : "error"}` };
   }
+}
+
+/** One row each time a reader of {@link privateRecordsDestination} finds no private repository for a new reason. */
+export const PRIVATE_RECORDS_OFF_STEP = "private_records.off";
+
+/** The name the registry gives the live instance of `code`; undefined when it names none, or cannot be read. */
+export function registryInstanceName(code: string, read: EscalationRegistryRead = engineRegistryText): string | undefined {
+  try {
+    const found = registryInstanceForRepo(read() ?? "", code);
+    return "name" in found ? found.name : undefined;
+  } catch {
+    // deliberate: the name is one more alias, so a registry nobody can read leaves the names the repository gives.
+    return undefined;
+  }
+}
+
+/** Every instance the registry names (W1-T18568); a registry nobody can read throws. */
+export const registryInstanceNames = (read: EscalationRegistryRead = engineRegistryText): string[] => parseInstanceNames(read() ?? "");
+
+function privateRecordsRepository(stateDir: string, code: string | undefined, read: EscalationRegistryRead): { owner: string; repo: string } | { off: string } {
+  const named = planDestinationRepository(stateDir);
+  if (named.outcome === "named") return { owner: named.owner, repo: named.repo };
+  if (named.outcome === "unreadable") return { off: named.reason };
+  const route = code === undefined ? undefined : registryEscalationRoute(code, read);
+  if (route?.outcome === "unfiled") return { off: route.reason };
+  const repository = route?.repository ?? (code !== undefined && registrySharesRepository(read() ?? "instances:", code) ? code : undefined);
+  if (repository === undefined) return { off: "no private plan destination is named" };
+  const [owner, repo] = repository.split("/");
+  return { owner: owner!, repo: repo! };
+}
+
+/**
+ * W1-T18390 — WHERE AN INSTANCE KEEPS THE RECORDS THAT ONLY THE FLEET'S PRIVATE REPOSITORY MAY HOLD: log request answers and
+ * review reasons. The host file wins. Only core's state directory has one, so a product's daemon did neither and said
+ * nothing. Without it the answer is the shared private repository the instance's registry row names, or the instance's
+ * own repository when that is the shared one. A NEW PLAN FILE never follows this: {@link resolvePlanDestination} keeps it in the product.
+ * The caller still checks before each write that GitHub reports the repository private.
+ */
+export function privateRecordsDestination(o: { stateDir: string; code?: string; reader: string; log: (step: string, extra: Record<string, unknown>) => void;
+  registry?: EscalationRegistryRead }): () => { owner: string; repo: string } | { off: string } {
+  let said: string | undefined;
+  return () => {
+    const found = privateRecordsRepository(o.stateDir, o.code, o.registry ?? engineRegistryText);
+    const why = "off" in found ? found.off : undefined;
+    if (why !== undefined && why !== said) o.log(PRIVATE_RECORDS_OFF_STEP, { reader: o.reader, reason: why });
+    said = why;
+    return found;
+  };
 }
 
 /** A repository confirmed private is not asked again for this long; a failed or public answer is never remembered. */

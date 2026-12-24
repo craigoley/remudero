@@ -35,7 +35,7 @@ import {
   escalationBodyInLegacyOrder, escalationHeadSha, escalationIssueRepository, ghIssueGatewayAsync, hostEscalationDestination, issueUrlRepository, pooledIssueIsCodeRepositorys, prReferentFromIssueText, recordsAnotherCodeRepository, splitConcatenatedJsonPages,
   type AsyncIssueGateway,
 } from "./escalate.js";
-import { feedbackCaptured, stageFeedbackCapture } from "./feedback.js";
+import { feedbackCaptured, listFeedback, readFeedbackSettlement, stageFeedbackCapture, type FeedbackEntry, type FeedbackSettlement } from "./feedback.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { overseerStatePath } from "./gardener-overseer.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -275,6 +275,9 @@ export interface RevalidationVerdict {
   /** A referent verdict's PR when the same batched view reads it MERGED or CLOSED: no stage of it can
    *  still be stalled. Absent when the PR is open, unread, or not named. */
   terminalPr?: { prNumber: number; state: "merged" | "closed" };
+  /** W1-T17970: triage's own words on why it settled the answer. Printed beside the citation and never part of it: a
+   *  reason that says "no matching record" is not a measured absence. */
+  settledBecause?: string;
 }
 
 export type RevalidationAction = "close" | "refresh" | "convert" | "keep";
@@ -451,6 +454,8 @@ export function decideAction(input: {
   stageStallResolved?: boolean;
   /** The resolution is a W1-T13220 terminal-referent rule ({@link terminalPrResolution}, {@link terminalTaskResolution}). */
   terminalReferentResolved?: boolean;
+  /** W1-T17725: the resolution is {@link readModelVerdictFromRows}: the newest consistency runs all agreed. */
+  readModelResolved?: boolean;
   /** W1-T14014: the resolution is {@link answeredEscalationResolution}: the newest operator comment is an answer the
    *  fleet recorded as read, so it neither keeps the issue as mid-conversation nor holds an operator-owned class. */
   answerResolved?: boolean;
@@ -466,9 +471,10 @@ export function decideAction(input: {
   if (verdict.verdict === "resolved") {
     if (!verdict.citation) return { action: "keep", guard: "no-citation" };
     if (isAbsenceOnlyCitation(verdict.citation)) return { action: "keep", guard: "absence-only-citation" };
-    // A stall report is the fleet's own observation, not an operator capacity decision: its deterministic
+    // A stall report, like a read model that stood still (W1-T17725), is the fleet's own observation, not an operator capacity decision: its deterministic
     // resolutions may close a MANUAL issue. A GRILL, and any other MANUAL resolution, still only refreshes.
-    const fleetObservation = (input.stageStallResolved === true || input.terminalReferentResolved === true) && input.escalationClass === "MANUAL";
+    const fleetObservation = (input.stageStallResolved === true || input.terminalReferentResolved === true ||
+      input.readModelResolved === true) && input.escalationClass === "MANUAL";
     if (operatorOwned && !fleetObservation && !answered) return refreshUnlessRecent(input.prior, input.nowMs, "operator-owned-class");
     if (input.reobserved) return { action: "keep", guard: "condition-reobserved" };
     return { action: "close" };
@@ -726,6 +732,42 @@ export function answeredEscalationResolution(issue: Pick<RevalidationIssue, "num
   };
 }
 
+/** W1-T17970: how triage ended the answer to a grilled entry, and whether the issue may quote triage's reason. */
+export interface TriageSettlement extends FeedbackSettlement {
+  quoteReason: boolean;
+}
+
+/**
+ * W1-T17970: a triage question whose answer triage has settled, read from the tracked feedback record rather than the
+ * question store, which is an untracked file of one code tree. Cites how the answer ended and triage's own reason.
+ * INVARIANT unread-answer-keeps holds here too: a comment the exchange does not carry keeps the question open unless it is
+ * older than the newest carried comment on this same issue. A reply given on another question says nothing about this one.
+ * Only a first answer that is no GitHub comment or reaction (the Console) vouches with its own capture time.
+ */
+export function settledTriageResolution(issue: Pick<RevalidationIssue, "number">, comments: readonly RevalidationComment[],
+  settlement: TriageSettlement): RevalidationVerdict | undefined {
+  const { id, status, settled_reason: reason, proposal_pr: pr } = settlement.settled;
+  const spoken = comments.filter((c) => ANSWER_AUTHOR_ASSOCIATIONS.has(c.authorAssociation) && isHumanSpeech(c));
+  const keys = new Set(settlement.replies.map((r) => r.submission_key));
+  const carried = (c: RevalidationComment) => c.id !== undefined && keys.has(`issue#${issue.number}:comment:${c.id}`);
+  // The comment's own time: an answer is captured some time after it is written, and a correction can fall between.
+  const readUpTo = spoken.filter(carried).map((c) => Date.parse(c.createdAt));
+  const first = settlement.replies[0];
+  const direct = first?.submission_key ?? "";
+  if (first !== undefined && !direct.startsWith("issue#")) readUpTo.push(Date.parse(first.ts));
+  const readAt = Math.max(...readUpTo);
+  if (spoken.some((c) => !carried(c) && !(Date.parse(c.createdAt) <= readAt))) return undefined;
+  const outcome = status === "rejected" ? "triage found that it needs no new task"
+    : settlement.quoteReason && pr ? `it became a proposal: ${pr}` : "it became a proposal";
+  return {
+    verdict: "resolved",
+    reason: "triage settled the answer to this question",
+    citation: `feedback#${id} is ${status}: ${outcome}`,
+    ...(status === "rejected" ? { settledBecause: !settlement.quoteReason ? "the feedback record holds the details"
+      : reason ? reason : "the record gives no reason" } : {}),
+  };
+}
+
 /** Every `issue#<n>:comment:<id>` origin in `<repoRoot>/plan/questions.ndjson`, the store the answer reader writes
  *  (worker.ts appendQuestionAnswer). An absent file holds none; a torn line is skipped. THROWS on any other read
  *  failure, so the pass ledgers it and no answer rule fires. */
@@ -839,6 +881,9 @@ export interface IssueRevalidationPorts {
   /** W1-T14014: the `issue#<n>:comment:<id>` origins of answers the fleet recorded as read. THROWS on a failed
    *  read. Absent, no answered-escalation rule runs. */
   answeredOrigins?: () => ReadonlySet<string>;
+  /** W1-T17970: how the answer to a grilled feedback entry ended; `undefined` while it has not. THROWS on an unreadable
+   *  record. Absent, no settled-answer rule runs. */
+  triageSettlement?: (feedbackId: string, issueUrl: string) => TriageSettlement | undefined;
   /** W1-T16311: the newest queue-dispatch start after `afterIso`, or `undefined` when none. THROWS on an unreadable
    *  ledger. Absent, no no-start-page rule runs. */
   queueDispatchStartAfter?: (afterIso: string) => QueueDispatchStart | undefined;
@@ -919,6 +964,7 @@ function answeredCloseComment(row: { verdict: RevalidationVerdict; issueClass: I
     "Closed by the issue-revalidation garden (W1-T14014): the operator answered this escalation, and the fleet has read the answer.",
     "",
     `**Evidence:** ${row.verdict.citation}`,
+    ...(row.verdict.settledBecause === undefined ? [] : [`**Triage's reason:** ${row.verdict.settledBecause}`]),
     `**Class:** ${row.issueClass}`,
     "",
     "_Reopen this issue if the answer did not settle it; a newer operator comment the fleet has not read keeps an issue open._",
@@ -1057,12 +1103,28 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
     let judged = false;
     let receiptSource: JudgeReceipt["source"] = "deterministic";
     let stageStallResolved = false;
+    let readModelResolved = false;
     let headMovedTo: string | undefined;
     const stall = noStartPage(issue);
     const noStart = stall && "started" in stall ? stall : undefined;
     const keptBy = stall === undefined ? superseded.get(issue.number) : undefined;
     let answer: RevalidationVerdict | undefined;
-    if (keptBy === undefined && escalationClass !== undefined && OPERATOR_OWNED_CLASSES.has(escalationClass) && answeredIssues.has(issue.number)) {
+    // W1-T17970: how triage ended the answer says more than that the answer was read, so it is asked first.
+    const grilledId = keptBy === undefined && escalationClass === "GRILL"
+      ? /^TRIAGE-(.+)$/.exec(issueTaskId(issue) ?? "")?.[1] : undefined;
+    if (grilledId !== undefined && ports.triageSettlement) {
+      try {
+        const settlement = ports.triageSettlement(grilledId, issue.url);
+        if (settlement !== undefined) {
+          const comments = commentsByIssue.get(issue) ?? await ports.listComments(issue.number, issue.url);
+          commentsByIssue.set(issue, comments);
+          answer = settledTriageResolution(issue, comments, settlement);
+        }
+      } catch (e) {
+        ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "triage-settlement", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
+      }
+    }
+    if (answer === undefined && keptBy === undefined && escalationClass !== undefined && OPERATOR_OWNED_CLASSES.has(escalationClass) && answeredIssues.has(issue.number)) {
       try {
         const comments = commentsByIssue.get(issue) ?? await ports.listComments(issue.number, issue.url);
         commentsByIssue.set(issue, comments);
@@ -1103,6 +1165,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
       verdict = ports.livenessVerdict((issueTaskId(issue) ?? "").replace(/-gardener-liveness$/, ""));
     } else if (issueClass === "read-model") {
       verdict = ports.readModelVerdict(issueTaskId(issue) ?? "");
+      readModelResolved = verdict.verdict === "resolved";
     } else if (before !== undefined && before.issueUpdatedAt === issue.updatedAt && before.verdict !== "unknown" &&
       nowMs - Date.parse(before.at) < STILL_TRUE_REFRESH_MS) {
       // An unchanged issue judged within the week keeps its verdict: no spawn for unchanged state.
@@ -1159,7 +1222,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
       ? spokeLast === undefined ? { action: "keep" as const, guard: "comments-unread" as const }
         : spokeLast ? { action: "keep" as const, guard: "newer-operator-comment" as const } : { action: "close" as const }
       : decideAction({ verdict, escalationClass, operatorSpokeLast: spokeLast, reobserved, stageStallResolved,
-        terminalReferentResolved: terminal !== undefined, answerResolved: answer !== undefined, prior: before, nowMs });
+        terminalReferentResolved: terminal !== undefined, readModelResolved, answerResolved: answer !== undefined, prior: before, nowMs });
     // Shadow previews must not spend the managed daemon's live recovery budget.
     const actOnRecovery = policy.mode === "shadow" && noStart !== undefined && policy.closeRecoveredNoStartPages === true;
     if (action === "close") {
@@ -1488,8 +1551,9 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
     }
   };
   const adminReads = new Map<string, Promise<boolean>>();
-  // A configured escalation repository is a pool other code repositories file in, even when it is this one.
-  const pooled = destination.outcome === "named";
+  // A configured escalation repository is a pool other code repositories file in, even when it is this one. The registry's
+  // route names no destination here, so a listing from another repository is a pool as well (W1-T18240).
+  const pooled = destination.outcome === "named" || routedElsewhere;
   const sinceIso = () => fixedClock(clock.now() - ISSUE_REVALIDATION_LEDGER_WINDOW_MS).iso();
   let ownRows: Array<Record<string, unknown>> | undefined;
   const rows = () => (ownRows ??= readLedgerRows([ISSUE_REVALIDATION_VERDICT_STEP, "read_model.consistency"], sinceIso()));
@@ -1505,6 +1569,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
   let listed: RevalidationIssue[] = [];
   let stepRows: Array<Record<string, unknown>> | undefined;
   let commits: MainCommit[] | undefined;
+  let feedbackEntries: readonly FeedbackEntry[] | undefined;
   let shardList: string | undefined;
   return {
     policy: () => {
@@ -1522,7 +1587,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       // W1-T14998: from a pool this garden judges (and closes) only the issues that record this code repository, or
       // record none and live in it; unrouted, its own repository's issues as before, less another's recorded ones.
       listed = parseOpenIssuesRest(await readText(openIssuesRestArgs(issueOwner, issueRepo)))
-        .filter((issue) => pooled || routedElsewhere && isNoStartPage(issue) ? pooledIssueIsCodeRepositorys(issue, repoArg, issueRepository)
+        .filter((issue) => pooled ? pooledIssueIsCodeRepositorys(issue, repoArg, issueRepository)
           : !recordsAnotherCodeRepository(issue.body, repoArg));
       if (routedElsewhere && ownsTarget()) {
         try {
@@ -1536,6 +1601,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       stepRows = undefined;
       commits = undefined;
       shardList = undefined;
+      feedbackEntries = undefined;
       return listed;
     },
     listComments: async (n, url) => parseIssueCommentsRest(await readText(["api", `repos/${issueRepoFor(url)}/issues/${n}/comments?per_page=100`, "--paginate"])),
@@ -1555,6 +1621,11 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       return read;
     },
     answeredOrigins: () => readAnsweredCommentOrigins(opts.repoRoot),
+    triageSettlement: (feedbackId, issueUrl) => {
+      const settlement = readFeedbackSettlement(opts.repoRoot, feedbackId, () => (feedbackEntries ??= listFeedback(opts.repoRoot)));
+      // An issue in the code repository can be public, and the reason can name private plan records.
+      return settlement && { ...settlement, quoteReason: !issueUrl.toLowerCase().startsWith(`https://github.com/${opts.owner}/${opts.repo}/`.toLowerCase()) };
+    },
     // W1-T16311: run.start and dispatch.claim rows since the page's newest start, through the garden's own ledger read.
     queueDispatchStartAfter: (afterIso) => newestQueueDispatchStartAfter(
       readLedgerRows(["run.start", "dispatch.claim"], afterIso, true).filter(row => {

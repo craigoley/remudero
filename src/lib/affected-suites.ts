@@ -17,6 +17,7 @@
  * A change the graph cannot model — config, the lockfile, a workflow, a test fixture —
  * selects the FULL suite and says which file forced it.
  */
+import { createHash } from "node:crypto";
 import { execFile, spawnSync, type ExecFileOptionsWithStringEncoding } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -80,6 +81,8 @@ export interface AffectedSelection {
    *  not an ancestor of the base): census membership and the non-code full-run triggers then follow
    *  today's rules, and this says why. */
   readMapFallback?: string;
+  /** W1-T12505 — the sha of the read map that chose the readers of a path which forces a full run without one. */
+  readMapSha?: string;
 }
 
 /** Everything the selector decides from, as plain DATA — the selector itself reads nothing. */
@@ -97,6 +100,8 @@ export interface AffectedSuitesInput {
   recentFailures?: readonly string[];
   /** Suites naming a changed symbol or one of its src/ callers (ci-parity's callerReachableSuites). */
   symbolSuites?: readonly string[];
+  /** W1-T18629: suites the impact map saw execute the changed code (test-impact-map's executedSuites); CI adds them to a short run. */
+  executed?: readonly string[];
   /** W1-T6083: main's impact map and the change's place against it — enables `impact`. */
   impact?: ImpactArmInput;
   /** W1-T6084: main's read map — which suites READ or LISTED each non-code path — and its drift. */
@@ -124,14 +129,33 @@ const CONTRACT_FILE = /^(?:openapi\/daemon\.yaml|packages\/api-client\/src\/sche
 const READ_MAPPED = /^(?:(?:openapi|deploy|\.github)\/[\s\S]*|[\s\S]*\.json)$/;
 
 /** The two modelled contracts use content readers; other contract-tree paths force a full run.
- *  Other {@link READ_MAPPED} paths force one only when `readMapUsable` is false. */
-export function fullRunTrigger(changed: readonly string[], readMapUsable = false): string | undefined {
+ *  Other {@link READ_MAPPED} paths force one only where `readMapUsable` (for every path, or asked per path) is false. */
+export function fullRunTrigger(changed: readonly string[], readMapUsable: boolean | ((path: string) => boolean) = false): string | undefined {
+  const usable = typeof readMapUsable === "function" ? readMapUsable : () => readMapUsable;
   return changed.find((f) => {
     if (CONTRACT_FILE.test(f)) return false;
     if (/^(?:openapi|packages)\//.test(f)) return true;
-    return !(readMapUsable && READ_MAPPED.test(f)) &&
+    return !(READ_MAPPED.test(f) && usable(f)) &&
       (!MODELLED.test(f) || (f.startsWith("test/") && !SUITE.test(f) && !TEST_HELPER.test(f)));
   });
+}
+
+/** Whether the read map observes the readers of `path`. */
+export function isReadMappedPath(path: string): boolean {
+  return READ_MAPPED.test(path);
+}
+
+/** A root-level path, or one under a dot-directory: a child tool reads such files (package.json, .claude/settings.json)
+ *  without its suite naming them. */
+function readByUnnamingTools(path: string): boolean {
+  const dirs = path.split("/").slice(0, -1);
+  return dirs.length === 0 || dirs.some((dir) => dir.startsWith("."));
+}
+
+/** W1-T12505 — whether main's nightly read map can narrow a change to `path`: a read-mapped path that forces a full
+ *  run only for want of a map, and not one {@link readMapPathProblem} refuses (that map always holds unknown suites). */
+export function readMapCanNarrow(path: string): boolean {
+  return fullRunTrigger([path]) !== undefined && fullRunTrigger([path], true) === undefined && !readByUnnamingTools(path);
 }
 
 export const READ_MAP_FORMAT = "rmd-read-map-v2";
@@ -227,14 +251,15 @@ export function readReadMapInput(
   return map ? { map, drift: impactDrift(root, map.sha, base, run) } : { mapProblem: problem, drift: { changedSinceMap: [] } };
 }
 
-/** Why the read map cannot speak for a change, or undefined when it can. */
+/** The fallback reason of a map that some suite's unobserved reads keep from speaking. */
+const COVERAGE_INCOMPLETE = "read map descriptor coverage is incomplete";
+
+/** Why the read map cannot speak at all, or undefined when it can. {@link readMapPathProblem} refuses single paths. */
 export function readMapProblem(input: ReadMapInput | undefined): string | undefined {
   if (!input) return "no read map supplied";
   const map = input.map;
   if (!map) return `no read map (${input.mapProblem ?? "none supplied"})`;
-  if (!Array.isArray(map.unknownDescriptorSuites) || map.unknownDescriptorSuites.length > 0) {
-    return "read map descriptor coverage is incomplete";
-  }
+  if (!Array.isArray(map.unknownDescriptorSuites)) return "read map records no descriptor coverage";
   if (input.drift.distance === undefined) {
     return `read map ${map.sha.slice(0, 12)} is not an ancestor of the base (${input.drift.problem ?? "unknown"})`;
   }
@@ -243,6 +268,14 @@ export function readMapProblem(input: ReadMapInput | undefined): string | undefi
     return `read map ${map.sha.slice(0, 12)} is stale: ${input.drift.distance} commits behind the base, past its bound of ${bound}`;
   }
   return undefined;
+}
+
+/** W1-T12505 — why the read map cannot speak for one changed `path`, or undefined when it can. While any suite's reads
+ *  are unknown, a file a child tool reads without naming it could have a reader no rule finds. */
+export function readMapPathProblem(map: ReadMap, path: string): string | undefined {
+  const unknown = map.unknownDescriptorSuites.length;
+  if (unknown === 0 || !readByUnnamingTools(path)) return undefined;
+  return `${COVERAGE_INCOMPLETE} for ${unknown} suite(s), and a child tool may read ${path} without its suite naming it`;
 }
 
 /** `dir`'s ancestors, nearest first, ending at the repo root (""): `a/b` → `a/b`, `a`, `""`. */
@@ -297,6 +330,17 @@ function suitesNaming(path: string, files: ReadonlyMap<string, string>, importer
   return suitesReaching(namers, importers, (f) => f.startsWith("test/"));
 }
 
+/** W1-T12505 — the suites whose text, or that of a test/ file they import, names `path`, its file name or a directory
+ *  above it (`deploy/`, `"deploy"`, `/deploy"`). Comments count: this decides which UNKNOWN reader is kept, so it errs wide. */
+function suitesNamingAbove(path: string, files: ReadonlyMap<string, string>, importers: ReadonlyMap<string, ReadonlySet<string>>): Set<string> {
+  const literal = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const parts = path.split("/");
+  const forms = new RegExp([literal(parts.at(-1)!),
+    ...parts.slice(0, -1).map((dir) => `${literal(dir)}/|(?<![\\w-])${literal(dir)}["'\`]`)].join("|"));
+  const namers = [...files].filter(([f, text]) => f.startsWith("test/") && forms.test(text)).map(([f]) => f);
+  return new Set(suitesReaching(namers, importers, (f) => f.startsWith("test/")));
+}
+
 /** Every module specifier a file names: static and dynamic imports, re-exports and requires. */
 function specifiers(content: string): string[] {
   const out: string[] = [];
@@ -339,38 +383,79 @@ function runtimeNamedPaths(fromSrc: boolean, content: string): string[] {
   }).map(({ path }) => path);
 }
 
+/** W1-T18572 — the starting files a suite names in a comment line, `@census-closure: src/lib/x.ts — why`. The marker is
+ *  source-text-readers.ts's, which the census precheck reads too. `none` says that no import can change its answer. */
+const CLOSURE_SEEDS = /^\s*(?:\/\/|\/?\*+)\s*@census-closure:((?:\s+[\w./-]+\.(?:ts|mts|mjs|js)\b[,;]?|\s+none\b)+)/gm;
+
+/** The seeds a suite's text declares, or undefined when it declares none of either kind. */
+function closureSeeds(text: string): string[] | undefined {
+  const lines = [...text.matchAll(CLOSURE_SEEDS)];
+  return lines.length === 0 ? undefined : lines.flatMap((m) => m[1]!.split(/[\s,;]+/).filter((token) => token !== "" && token !== "none"));
+}
+
+/** W1-T18572 — whether a suite follows imports by READING the files, from its text: it asks for a file's import
+ *  specifiers, or joins a specifier onto the folder of the file that holds it and turns `.js` into `.ts`. No import and
+ *  no path in such a suite names the files it reads, so it has to declare where it starts ({@link closureSeeds}). */
+export function followsImportsUndeclared(text: string): boolean {
+  if (!/\breadFile/.test(text) || closureSeeds(text) !== undefined) return false;
+  const code = stripComments(text);
+  return /\bruntimeSpecifiers\s*\(/.test(code) ||
+    (/\b(?:join|resolve)\(\s*(?:[\w$]+\.)?dirname\([\w$.!]+\)\s*,\s*[\w$.!]+\s*\)/.test(code) && /\\\.[mc]?js\$\/\w*\s*,\s*["'`]\.m?ts["'`]/.test(code));
+}
+
+/** W1-T18546 — the code files a test names by a path relative to itself, outside an import: `"../src/lib/x.ts"` in a list
+ *  that it reads through `new URL(rel, import.meta.url)`. {@link namedPaths} matches only a path from the repo root, so
+ *  a short run left such a reader out (#23573 left out test/ledger-rotation.test.ts). */
+function relativelyNamedPaths(content: string): string[] {
+  return [...content.matchAll(/["'`](?:\.\.\/)+((?:src|scripts|bin)\/[\w./-]+\.(?:ts|mts|mjs|js|cjs))["'`]/g)]
+    .filter((m) => !/\b(?:from|import|import\s*\(|require\s*\()\s*$/.test(content.slice(Math.max(0, m.index - 40), m.index)))
+    .map((m) => m[1]!);
+}
+
 /** What one file's raw text contributes to the graph before it is resolved against a tree. Every field is a pure
  *  function of the text and of which root (src/, test/, other) the file sits under. */
 interface FileGraphFacts { specs: readonly string[]; named: readonly string[]; runsOrReads: readonly string[] }
 
-/** The parse of each file text, by root then by text. A build reads what the build before it parsed or reused and
+/** The parse of each file text, by root then by {@link textKey}. A build reads what the build before it parsed or reused and
  *  writes what it uses now; when it ends, anything it did not use is dropped. Concurrent selections' trees share
  *  almost every text, so an unchanged file is scanned once across selections while the cache stays bounded by two
- *  trees' files. Keyed by the text itself, so a changed file can never be answered from a stale parse. */
+ *  trees' files. Keyed by the text's own hash, so a changed file can never be answered from a stale parse, and the texts
+ *  are not kept: core's daemon held 210 MiB of them for each code version it had last read (W1-T18478). */
 let graphFactsNow = new Map<string, Map<string, FileGraphFacts>>();
 let graphFactsBefore = new Map<string, Map<string, FileGraphFacts>>();
 let graphFileParses = 0;
+
+/** W1-T18478: the git blob sha of each unmodified file in a listing's `files`, so a graph build need not hash its text. */
+const listedBlobs = new WeakMap<ReadonlyMap<string, string>, ReadonlyMap<string, string>>();
+
+/** A short name for one text: its git blob when the listing read it from one, else a hash of the text. */
+function textKey(blob: string | undefined, raw: string): string {
+  return blob === undefined ? `text:${createHash("sha256").update(raw).digest("base64")}` : `blob:${blob}`;
+}
 
 /** How many file texts graph builds have parsed in this process: a cached text adds nothing. */
 export function affectedGraphFileParses(): number {
   return graphFileParses;
 }
 
-function fileGraphFacts(file: string, raw: string): FileGraphFacts {
+function fileGraphFacts(file: string, raw: string, blob?: string): FileGraphFacts {
   const root = file.startsWith("src/") ? "src" : file.startsWith("test/") ? "test" : "other";
-  const cached = graphFactsNow.get(root)?.get(raw) ?? graphFactsBefore.get(root)?.get(raw);
+  const key = textKey(blob, raw);
+  const cached = graphFactsNow.get(root)?.get(key) ?? graphFactsBefore.get(root)?.get(key);
   const facts = cached ?? (() => {
     graphFileParses += 1;
     const content = stripComments(raw);
-    return {
+    // W1-T17904: copied, because V8 keeps a matched string of 13 characters or more as a view of the whole text it came
+    // from. The copies end with this call, so `content` does too (MEASURED on core 2026-12-22: 167 -> 5 MiB kept).
+    return JSON.parse(JSON.stringify({
       specs: specifiers(content),
       named: runtimeNamedPaths(root === "src", content),
-      runsOrReads: root === "test" ? testFilesASuiteRunsOrReads(content) : [],
-    };
+      runsOrReads: root === "test" ? [...testFilesASuiteRunsOrReads(content), ...relativelyNamedPaths(content)] : [],
+    })) as FileGraphFacts;
   })();
   let bucket = graphFactsNow.get(root);
   if (bucket === undefined) graphFactsNow.set(root, bucket = new Map());
-  bucket.set(raw, facts);
+  bucket.set(key, facts);
   return facts;
 }
 
@@ -477,13 +562,15 @@ export function buildAffectedSuitesGraph(
   const importers = new Map<string, Set<string>>();
   const directImports = new Map<string, Set<string>>();
   const namedDependencies = new Map<string, Set<string>>();
+  const blobs = listedBlobs.get(files);
   try {
     for (const file of all) {
-      const facts = fileGraphFacts(file, files.get(file)!);
+      const facts = fileGraphFacts(file, files.get(file)!, blobs?.get(file));
       const imported = new Set(facts.specs.map((s) => resolve(file, s, known, aliases))
         .filter((dep): dep is string => dep !== undefined && dep !== file));
       const named = new Set(facts.named.filter((dep) => known.has(dep) && dep !== file));
-      // W1-T13788: a test file's run-or-read edges to other suites, kept out of the import graph (and its reach).
+      // W1-T13788, W1-T18546: a test file's run-or-read edges to other suites, and to code it names by a relative
+      // path, kept out of the import graph (and its reach).
       const runsOrReads = facts.runsOrReads.filter((p) => known.has(p) && p !== file);
       directImports.set(file, imported);
       namedDependencies.set(file, runsOrReads.length === 0 ? named : new Set([...named, ...runsOrReads]));
@@ -505,6 +592,9 @@ export function buildAffectedSuitesGraph(
 export const SELECTOR_EDGES_DIR = "scripts/selector-edges";
 /** The suite that validates the directory; a change to any file in it selects this suite. */
 const SELECTOR_EDGES_SUITE = "test/gardeners/a-recorded-selector-edge-is-one-data-file.test.ts";
+
+/** W1-T18572 — the suite that refuses one which follows imports without declaring where it starts. */
+const CLOSURE_CENSUS_SUITE = "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts";
 
 /** One changed path that must select the file's suite, and the task or coverage run that recorded it. */
 export interface SelectorEdge {
@@ -950,14 +1040,27 @@ export function sourceFilesATestReads(
 export function selectAffectedSuites(changed: readonly string[], input: AffectedSuitesInput): AffectedSelection {
   const files = changed.filter((f) => f.length > 0);
   const mapProblem = readMapProblem(input.readMap);
-  const trigger = fullRunTrigger(files, mapProblem === undefined);
+  const map = mapProblem === undefined ? input.readMap!.map! : undefined;
+  const pathProblem = (f: string) => map === undefined ? mapProblem : readMapPathProblem(map, f);
+  const trigger = fullRunTrigger(files, (f) => pathProblem(f) === undefined);
   if (trigger !== undefined) {
-    const why = READ_MAPPED.test(trigger) && mapProblem !== undefined ? ` (the read map cannot speak for it: ${mapProblem})` : "";
+    const problem = isReadMappedPath(trigger) ? pathProblem(trigger) : undefined;
+    const why = problem === undefined ? "" : ` (the read map cannot speak for it: ${problem})`;
     return {
       suites: [], fullRun: true, reasons: [`full run: ${trigger} is outside what the selector models${why}`], recentOnly: { floor: [] },
-      ...(why === "" ? {} : { readMapFallback: mapProblem! }),
+      ...(problem === undefined ? {} : { readMapFallback: problem }),
     };
   }
+  // W1-T12505: INVARIANT read-map-never-widens-past-the-floor. A map with unknown suites speaks only for a path that
+  // forces a full run without it; for every other path it is refused whole, as it was, and the selection is the floor's.
+  const forcesFullRun = (f: string) => fullRunTrigger([f]) !== undefined;
+  const mapFor = (f: string) => map !== undefined && (map.unknownDescriptorSuites.length === 0 || forcesFullRun(f)) ? map : undefined;
+  const mapChose = map !== undefined && files.some(forcesFullRun);
+  const silentMap = mapProblem ?? (files.some((f) => mapFor(f) !== undefined) ? undefined : COVERAGE_INCOMPLETE);
+  const mapNote = {
+    ...(mapChose ? { readMapSha: map.sha } : {}),
+    ...(input.readMap !== undefined && silentMap !== undefined ? { readMapFallback: silentMap } : {}),
+  };
 
   const absentSuite = files.find((file) => SUITE.test(file) && !input.files.has(file));
   if (absentSuite !== undefined) {
@@ -1077,6 +1180,21 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
         pick(suite, "runs a standalone TypeScript compiler probe");
       }
     }
+  }
+  // W1-T18572: a suite that follows a file's imports reads every file it reaches, and no arm above sees that (#23595).
+  for (const [suite, text] of input.files) {
+    const seeds = SUITE.test(suite) && text.includes("@census-closure:") ? closureSeeds(text) : undefined;
+    if (seeds === undefined) continue;
+    const closure = new Set(seeds);
+    for (const file of closure) for (const next of directImports.get(file) ?? []) closure.add(next);
+    const hit = files.find((f) => closure.has(f));
+    if (hit === undefined) continue;
+    pathReaders.push(suite);
+    pick(suite, `follows imports to ${hit}`);
+  }
+  const closureCensus = trackedSuite(CLOSURE_CENSUS_SUITE);
+  if (closureCensus !== undefined && files.some((f) => SUITE.test(f) && followsImportsUndeclared(input.files.get(f)!))) {
+    pathReaders.push(closureCensus);
   }
   // The mkdtemp census scans tracked src/, scripts/ and test/ .ts/.mjs files outside the maps.
   const mkdtempCensus = suitePath("test/mkdtemp-allowlist-rekey.test.ts");
@@ -1871,17 +1989,19 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
+  // W1-T18546: a path a suite names relative to itself is no edge of the import graph, so the walk above missed it.
+  for (const s of pathNamers) pick(s, "names a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
   // run: a suite whose reads happen in a spawned child, or through `git ls-files`, leaves no record).
   const observed = new Set<string>();
   const notes: string[] = [];
-  if (mapProblem === undefined) {
-    const map = input.readMap!.map!;
-    const spawners = files.some((f) => READ_MAPPED.test(f)) ? spawningSuites(input.files) : new Set<string>();
+  if (map !== undefined) {
+    const spawners = files.some((f) => READ_MAPPED.test(f) && mapFor(f)) ? spawningSuites(input.files) : new Set<string>();
     const since = new Set(input.readMap!.drift.changedSinceMap);
     const known = new Set(map.suites);
+    const unknown = new Set([...map.unknownDescriptorSuites, ...spawners]);
     for (const f of files) {
-      if (SUITE.test(f)) continue;
+      if (SUITE.test(f) || mapFor(f) === undefined) continue;
       const { readers, listers } = readMapReaders(map, f);
       for (const s of readers) {
         observed.add(s);
@@ -1896,7 +2016,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
       // the map or edited since it was taken. Each is selected when it names the file, or is unseen.
       const slash = f.lastIndexOf("/");
       const names = slash < 0 ? [f] : [f, `${f.slice(0, slash)}/`];
-      for (const s of spawners) {
+      // INVARIANT no-narrowing-past-unknown-reader, for a path that forced every suite before a map spoke for it.
+      if (forcesFullRun(f)) {
+        for (const s of suitesNamingAbove(f, input.files, importers)) {
+          if (!unknown.has(s)) continue;
+          observed.add(s);
+          pick(s, `its reads are not all recorded, and it names ${f}, its file name or a directory above it`);
+        }
+      } else for (const s of spawners) {
         const text = input.files.get(s) ?? "";
         if (names.some((n) => text.includes(n))) {
           observed.add(s);
@@ -1923,12 +2050,13 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
       pathNamers.add(s);
       pick(s, helper ? `reaches ${f}` : `names ${f}`);
     }
-    const mapped = !helper && mapProblem === undefined && Object.values(readMapReaders(input.readMap!.map!, f)).some((r) => r.length > 0);
+    const speaking = helper ? undefined : mapFor(f);
+    const mapped = speaking !== undefined && Object.values(readMapReaders(speaking, f)).some((r) => r.length > 0);
     if (readers.length === 0 && !mapped) {
       return {
         suites: [], fullRun: true, recentOnly: { floor: [] },
         reasons: [`full run: ${f} is modelled, but no reader was found: no suite imports, names or reads it`],
-        ...(input.readMap !== undefined && mapProblem !== undefined ? { readMapFallback: mapProblem } : {}),
+        ...(mapNote.readMapFallback === undefined ? {} : { readMapFallback: mapNote.readMapFallback }),
       };
     }
   }
@@ -1943,12 +2071,12 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     fullRun: false,
     reasons: [...suites.map((s) => `${s}: ${reasons.get(s)}`), ...notes],
     recentOnly: { floor: recentOnlyFloor },
-    ...(input.readMap !== undefined && mapProblem !== undefined ? { readMapFallback: mapProblem } : {}),
+    ...mapNote,
   };
   if (input.symbolSuites) {
     const changedTests = files.filter((f) => SUITE.test(f));
     const walkers = suitesWalkingSource(files, input.files, directImports);
-    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...pathReaders, ...pathNamers, ...observed, ...walkers]);
+    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...(input.executed ?? []), ...pathReaders, ...pathNamers, ...observed, ...walkers]);
     const narrow = new Set([...narrowStructural, ...recent]);
     selection.narrow = [...narrow].filter((s) => SUITE.test(s)).sort();
     selection.recentOnly.narrow = selection.narrow.filter((s) => !narrowStructural.has(s));
@@ -2076,14 +2204,16 @@ function listingLines(r: ListingChild, what: string): string[] {
 export function readAffectedSuitesInput(
   repoRoot: string,
   changed: readonly string[],
-  extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[] } = {},
+  extra: Pick<AffectedSuitesInput, "recentFailures" | "symbolSuites" | "readMap" | "executed" | "impact"> = {},
 ): AffectedSuitesInput {
   const run = (cmd: string, args: string[]) =>
     listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);
   // W1-T6136: coveragePrecheck (run-task.ts) passes a WORKER worktree, so the listing goes through the leaf.
   const tracked = hostWorktreeGit(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const listed = trackedCodeFiles(repoRoot, tracked);
-  return { ...listed, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  const reading = trackedCodeFiles(repoRoot, tracked);
+  let step = reading.next();
+  while (!step.done) step = reading.next();
+  return { ...step.value, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 /** W1-T7744 — {@link readAffectedSuitesInput} with its git and listing children awaited, for the build lane the
@@ -2094,8 +2224,10 @@ export async function readAffectedSuitesInputAsync(
   extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[] } = {},
 ): Promise<AffectedSuitesInput> {
   const tracked = await hostWorktreeGitAsync(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const listed = trackedCodeFiles(repoRoot, tracked);
-  return { ...listed, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  const reading = trackedCodeFiles(repoRoot, tracked);
+  let step = reading.next();
+  for (; !step.done; step = reading.next()) await new Promise<void>((resume) => setImmediate(resume));
+  return { ...step.value, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 const CODE_ROOTS = ["src", "scripts", "bin", "test"];
@@ -2103,14 +2235,19 @@ const CODE_ROOTS = ["src", "scripts", "bin", "test"];
  *  its working-tree file differs from the index (edited or deleted), so such a path is read from disk. */
 const TRACKED_CODE_ARGS = ["ls-files", "-t", "-c", "-m", "-s", "--", ...CODE_ROOTS];
 
-/** W1-T16891: the text of each blob the LATEST listing read, by sha. Concurrent and repeated selections on trees that
- *  share blobs share one string per blob, and an unchanged blob is never read again. Replaced by each listing. */
-let blobTexts = new Map<string, string>();
+/** W1-T16891: the text of each blob the LATEST listing read, by sha, so concurrent selections on trees that share blobs
+ *  share one string per blob. W1-T18478: held only while an input made from it is in use ({@link textsInUse}); between
+ *  selections the texts are free to go, because a daemon selects a few times an hour and kept 210 MiB for that. */
+let blobTexts = new WeakRef(new Map<string, string>());
+/** Ties a listing's shared texts to the life of its `files`. */
+const textsInUse = new WeakMap<ReadonlyMap<string, string>, ReadonlyMap<string, string>>();
+/** Disk reads between two turns of the caller's loop: about 5 ms of reading. A pacing step, not a limit. */
+const READS_PER_TURN = 100;
 
 /** The tracked code files in an `ls-files -t -c -m -s` listing, and the selector edge files, with their contents. A path
  *  tagged `C` (changed on disk), or one not at stage 0, is read from disk and never cached: its blob sha does not name
- *  what is on disk. */
-function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<string, string>; selectorEdges: Map<string, string>; diskReads: number } {
+ *  what is on disk. It yields between groups of disk reads, so the daemon's loop turns while the texts are read again. */
+function* trackedCodeFiles(repoRoot: string, tracked: string): Generator<void, { files: Map<string, string>; selectorEdges: Map<string, string>; diskReads: number }> {
   const files = new Map<string, string>();
   const selectorEdges = new Map<string, string>();
   const entries = tracked.split("\n").flatMap((line) => {
@@ -2121,13 +2258,19 @@ function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<strin
   });
   const onDisk = new Set(entries.filter((e) => e.tag === "C").map((e) => e.path));
   const held = new Map<string, string>();
+  // Published before the first read: two listings read at once then share what either has read so far.
+  const before = blobTexts.deref();
+  const latest = (blobTexts = new WeakRef(held));
+  const blobs = new Map<string, string>();
   let reads = 0;
   for (const { tag, sha, stage, path } of entries) {
     if (tag === "C") continue;
     const into = isSelectorEdgeFile(path) ? selectorEdges : CODE_FILE.test(path) ? files : undefined;
     if (into === undefined || into.has(path)) continue;
     const cacheable = stage === "0" && sha !== undefined && !onDisk.has(path);
-    const cached = cacheable ? held.get(sha) ?? blobTexts.get(sha) : undefined;
+    // Written anew: a piece of the listing would keep the whole listing alive.
+    if (cacheable && into === files) blobs.set(path, Buffer.from(sha, "hex").toString("base64"));
+    const cached = cacheable ? held.get(sha) ?? before?.get(sha) ?? (blobTexts === latest ? undefined : blobTexts.deref()?.get(sha)) : undefined;
     if (cached !== undefined) {
       into.set(path, cached);
       held.set(sha, cached);
@@ -2142,8 +2285,10 @@ function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<strin
       // Tracked but gone from disk imports nothing now; any other read failure is real.
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
+    if (reads % READS_PER_TURN === 0) yield;
   }
-  blobTexts = held;
+  textsInUse.set(files, held);
+  listedBlobs.set(files, blobs);
   return { files, selectorEdges, diskReads: reads };
 }
 

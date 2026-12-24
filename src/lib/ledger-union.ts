@@ -578,6 +578,12 @@ function recordMatchesFilters(row: Record<string, unknown>, opts: LedgerUnionOpt
 /** W1-T4710 — the raw-line form of {@link stepMatches}: a substring pre-check on the JSON-encoded
  *  step name rejects most lines unparsed, then the exact match decides. A torn line has no
  *  verifiable step, so it never survives a step filter. */
+/** True when every step a read asks for is one `store` keeps; a read of every step never is. */
+function storeCoversSteps(store: LedgerRotationLineStore, want: LedgerUnionOptions["step"]): boolean {
+  const wanted = want === undefined ? [] : typeof want === "string" ? [want] : want;
+  return wanted.length > 0 && wanted.every((step) => store.steps.includes(step));
+}
+
 function rawLineStepFilter(want: LedgerUnionOptions["step"]): ((line: string) => boolean) | undefined {
   if (want === undefined) return undefined;
   const needles = (typeof want === "string" ? [want] : want).map((step) => JSON.stringify(step));
@@ -658,6 +664,9 @@ export interface OpenLedgerUnionOptions extends LedgerUnionOptions {
   /** W1-T11423: false skips a ROTATION unopened (the live file is never skipped). {@link ledgerRowsFor} passes
    *  the archives its key manifests say hold a requested key. */
   selectRotation?: (entry: LedgerCorpusEntry) => boolean;
+  /** W1-T18449: the only times the caller asks about. A rotation whose stored coverage meets none of them is skipped
+   *  unopened; one with no stored coverage is read. Rows are not cut here: the caller still filters them. */
+  windows?: ReadonlyArray<{ sinceMs: number; untilMs: number }>;
   /** W1-T11423: a parsed-row predicate applied with the union's own filters, BEFORE dedupe, so the replay
    *  Set holds only the rows this read keeps. */
   where?: (row: Record<string, unknown>) => boolean;
@@ -805,9 +814,7 @@ export async function* openLedgerUnion(
   }
   const lineStore = opts.rotationLines;
   if (lineStore !== undefined) {
-    const held = new Set(lineStore.steps);
-    const wanted = opts.step === undefined ? undefined : typeof opts.step === "string" ? [opts.step] : opts.step;
-    if (wanted === undefined || wanted.length === 0 || !wanted.every((step) => held.has(step))) {
+    if (!storeCoversSteps(lineStore, opts.step)) {
       throw new TypeError("openLedgerUnion: rotationLines must hold every step the read asks for");
     }
     if (opts.onMalformedRow || opts.onOversizedRow || opts.exactDedupe || opts.rotationStartOffset) {
@@ -871,6 +878,7 @@ export async function* openLedgerUnion(
     opts.signal?.throwIfAborted();
     if (entry.path === livePath && !liveInitiallyExists) continue;
     if (rotationBeforeWindow(entry, minimumTs)) continue;
+    if (opts.windows !== undefined && entry.path !== livePath && await coveredOutside(stateDir, entry, opts.windows)) continue;
     let source: Readable | undefined;
     let gunzip: ReturnType<typeof createGunzip> | undefined;
     let input: Readable | undefined;
@@ -1335,6 +1343,14 @@ async function cachedArchiveCoverage(stateDir: string, entry: LedgerCorpusEntry)
   }
 }
 
+/** Whether stored coverage proves that an archive holds no row of any window; false when it has none. */
+async function coveredOutside(stateDir: string, entry: LedgerCorpusEntry, windows: ReadonlyArray<{ sinceMs: number; untilMs: number }>): Promise<boolean> {
+  const coverage = await cachedArchiveCoverage(stateDir, entry);
+  if (coverage === undefined) return false;
+  const [from, to] = [Date.parse(coverage.minTs ?? ""), Date.parse(coverage.maxTs ?? "")];
+  return windows.every((window) => from > window.untilMs || to < window.sinceMs);
+}
+
 /** Whether the live ledger's first row is stamped after `maximumTs`; false whenever that cannot be told. */
 function liveOpensAfter(livePath: string, maximumTs: number): boolean {
   let fd: number | undefined;
@@ -1368,8 +1384,20 @@ const yieldTurn = (): Promise<void> => new Promise<void>((resolve) => setImmedia
  * `untilTs` selects archives by verified row coverage for a closed window. Callers still filter individual rows.
  */
 export async function readLedgerUnionRawLinesAsync(
-  stateDir: string, opts: LedgerUnionRawReadOptions & { untilTs?: string } = {},
+  stateDir: string,
+  /** W1-T18008: `rotationLines` is {@link openLedgerUnion}'s, for a read by `step`; its steps must cover the read's.
+   *  `heldLines` is asked once for each archive, in reading order, before it is opened: the lines it returns are read
+   *  in the archive's place, through the same filters and dedupe, and `undefined` has the archive read as usual. */
+  opts: LedgerUnionRawReadOptions & { untilTs?: string; rotationLines?: LedgerRotationLineStore;
+    heldLines?: (entry: LedgerCorpusEntry) => Promise<string[] | undefined> } = {},
 ): Promise<LedgerUnionRawRead> {
+  const lineStore = opts.rotationLines;
+  if (lineStore !== undefined && !storeCoversSteps(lineStore, opts.step)) {
+    throw new TypeError("readLedgerUnionRawLinesAsync: rotationLines must hold every step the read asks for");
+  }
+  if (lineStore !== undefined && opts.pattern !== undefined) {
+    throw new TypeError("readLedgerUnionRawLinesAsync: rotationLines cannot serve a pattern");
+  }
   const unread: string[] = [];
   const { rotations, unclassified, auxiliary, cold } = listedLedgerFiles(stateDir, realLedgerFs, (path) => {
     if (opts.refuseIncomplete) unread.push(path);
@@ -1383,11 +1411,18 @@ export async function readLedgerUnionRawLinesAsync(
   // A closed window answers rows inside it and nothing else, whichever file they came from: a row stamped outside
   // the window (or with no readable stamp) is dropped here, so a post-window row in the live file or in an archive
   // read for want of a manifest never reaches the caller.
-  const keepInWindow = opts.keep;
+  // With a store, a rotation read here is captured whole for the store's steps, and only then cut to what this read asks.
+  let captured: string[] | undefined;
+  const asksStep = lineStore === undefined ? undefined : rawLineStepFilter(opts.step);
+  const keepInWindow = asksStep === undefined ? opts.keep : (line: string): boolean => {
+    captured?.push(line);
+    return asksStep(line) && (opts.keep?.(line) ?? true);
+  };
+  const lineOpts = lineStore === undefined ? opts : { ...opts, step: lineStore.steps, keep: keepInWindow };
   const site = memoCreationSite();
   const readSite = rotationReadSite();
-  const { rawLines, scan, checkpoint } = rawLineCollector(maximumTs === undefined ? opts : {
-    ...opts,
+  const { rawLines, scan, checkpoint } = rawLineCollector(maximumTs === undefined ? lineOpts : {
+    ...lineOpts,
     keep: (line: string) => (keepInWindow?.(line) ?? true) && lineStampedWithin(line, minimumTs, maximumTs),
   }, site);
   let filesRead = 0;
@@ -1399,16 +1434,24 @@ export async function readLedgerUnionRawLinesAsync(
     }
   };
 
+  /** Joins only the row a chunk cuts, never the whole chunk: a copy of each one made V8 collect the whole heap again
+   *  and again, 80 CPU s per GiB of archives beside a 2 GB heap against 8 (W1-T18458). */
   const scanStream = async (input: AsyncIterable<Buffer>): Promise<void> => {
-    let carry: Buffer | undefined;
+    let carry: Buffer[] = [];
     for await (const chunk of input) {
-      const buf = carry === undefined ? chunk : Buffer.concat([carry, chunk]);
-      const last = buf.lastIndexOf(10);
-      if (last < 0) { carry = Buffer.from(buf); continue; }
-      await scanInSlices(buf.subarray(0, last + 1));
-      carry = last + 1 < buf.length ? Buffer.from(buf.subarray(last + 1)) : undefined;
+      const first = chunk.indexOf(10);
+      if (first < 0) { carry.push(chunk); continue; }
+      let from = 0;
+      if (carry.length > 0) {
+        await scanInSlices(Buffer.concat([...carry, chunk.subarray(0, first + 1)]));
+        carry = [];
+        from = first + 1;
+      }
+      const end = chunk.lastIndexOf(10) + 1;
+      if (end > from) await scanInSlices(chunk.subarray(from, end));
+      if (end < chunk.length) carry.push(Buffer.from(chunk.subarray(end)));
     }
-    if (carry !== undefined) await scanInSlices(carry);
+    if (carry.length > 0) await scanInSlices(Buffer.concat(carry));
   };
 
   const readEntry = async (entry: LedgerCorpusEntry): Promise<void> => {
@@ -1420,20 +1463,22 @@ export async function readLedgerUnionRawLinesAsync(
       // Compaction combines nonadjacent rotations, so a later-stamped archive can hold earlier rows: only verified row
       // coverage can exclude one from the window's far side. Coverage already built is used; none is built here.
       // An archive with no current manifest is read once (rows filtered above), never streamed whole to build one first.
-      const coverage = await cachedArchiveCoverage(stateDir, entry);
-      if (coverage !== undefined) {
-        const { minTs, maxTs } = coverage;
-        if (Date.parse(minTs ?? "") > maximumTs || (minimumTs !== undefined && Date.parse(maxTs ?? "") < minimumTs)) return;
-      }
+      if (await coveredOutside(stateDir, entry, [{ sinceMs: minimumTs ?? -Infinity, untilMs: maximumTs }])) return;
+    }
+    const stored = (await opts.heldLines?.(entry)) ?? await lineStore?.get(entry);
+    if (stored !== undefined) {
+      await scanInSlices(Buffer.from(stored.join("\n")));
+      return;
     }
     let buf: Buffer | undefined;
     const restore = checkpoint();
+    if (lineStore !== undefined) captured = [];
     try {
       if (entry.form === "gzip") filesRead += 1;
       if (entry.form === "gzip") {
-        const source = nodeCreateReadStream(entry.path, { highWaterMark: 1 << 20 });
+        const source = nodeCreateReadStream(entry.path);
         let inflated = 0;
-        await pipeline(source, createGunzip({ chunkSize: 1 << 20 }),
+        await pipeline(source, createGunzip({ chunkSize: 1 << 16 }),
           (input: AsyncIterable<Buffer>) => scanStream(countedBytes(input, (bytes) => { inflated += bytes; })));
         bookRotationRead(readSite, source.bytesRead, inflated);
       }
@@ -1442,10 +1487,15 @@ export async function readLedgerUnionRawLinesAsync(
     } catch {
       // deliberate: archive read failures are reported through unread rather than thrown, as the sync read does.
       restore();
+      captured = undefined;
       unread.push(entry.path);
       return;
     }
     if (buf !== undefined) await scanInSlices(buf);
+    // Only a rotation read to its end is stored, so a torn read never answers a later one short.
+    const whole = captured;
+    captured = undefined;
+    if (whole !== undefined) await lineStore!.put(entry, whole);
   };
 
   const readLive = async (): Promise<void> => {

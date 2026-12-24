@@ -187,10 +187,10 @@ test("TRIAGE ID MINT (the #770/#775 collision class): `rmd triage` derives the i
               "  verify: auto",
               "  status: queued",
               "  attempts: 0",
-              "  files: [test/triage-id-mint.test.ts]",
+              "  files: [test/filed-fixture.test.ts]",
               "  acceptance:",
               '    - claim: "the thing holds"',
-              '      proof: "unit test: test/triage-id-mint.test.ts"',
+              '      proof: "grep: the filed line in test/filed-fixture.test.ts"',
               "",
             ].join("\n"),
           );

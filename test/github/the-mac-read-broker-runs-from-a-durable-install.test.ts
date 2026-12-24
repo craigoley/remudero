@@ -64,7 +64,7 @@ test("W1-T12938 criterion 2: a second install swaps the copy and the agent in on
   const v2 = nextVersion(source, "v2");
   const second = install(w, source);
   assert.equal(second.status, 0, second.stderr);
-  const atSecondStart = lines(join(w.state, "copies-at-bootstrap.2"));
+  const atSecondStart = lines(join(w.state, "copies-at-restart"));
   assert.ok(atSecondStart.includes(v1) && atSecondStart.includes(v2), `the previous copy was still there when the new agent started: ${atSecondStart.join(",")}`);
   assert.deepEqual(readdirSync(w.copies).sort(), ["current", v2].sort(), "one run later the previous copy is gone and only the new one is left");
   assert.equal(agentProgram(w), join(w.copies, v2, "bin/rmd"), "the same run moved the agent to the new copy");
@@ -76,7 +76,7 @@ test("W1-T12938 criterion 2: a second install swaps the copy and the agent in on
   const before = { home: snapshot(w.home), calls: launchctlCalls(w) };
   const dry = install(w, source, "--dry-run");
   assert.equal(dry.status, 0, dry.stderr);
-  assert.ok(dry.stdout.includes(`<string>${join(w.copies, v3, "bin/rmd")}</string>`), "it prints the agent it would write, on the new copy");
+  assert.ok(dry.stdout.includes(`<string>${w.launcher}</string>`) && dry.stdout.includes(`run ${join(w.copies, v3, "bin/rmd")}`), "it prints the agent, and the copy its launcher would run");
   assert.ok(dry.stdout.includes(`to ${join(w.copies, v3)}`), "it prints the copy it would make");
   assert.ok(dry.stdout.includes(`would keep the previous copy ${join(w.copies, v2)} until the new agent has written a heartbeat`));
   assert.deepEqual({ home: snapshot(w.home), calls: launchctlCalls(w) }, before, "a dry run leaves every file and the agent as they were");

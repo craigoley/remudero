@@ -246,14 +246,16 @@ test("W1-T12227 criterion 7: a store miss starts one unawaited build for the com
     const env = { ...process.env, NODE_V8_COVERAGE: "" };
     const runner = buildFreshTreeReviewRunner("/repo", {
       git: () => "", addWorktree: () => {}, inspectExistingWorktree: () => "reusable", prepareWorktree: () => true,
-      withWorktreeLease: async (_tree, action) => action(), worktreeRoot: f.root, storeFill: { log, build: slowBuild },
+      withWorktreeLease: async (_tree, action) => action(), worktreeRoot: f.root,
+      // W1-T18553: a review waits for the build, but only for a while; this build outlasts that wait.
+      storeFill: { log, build: slowBuild, waitMs: 20 },
       spawnReview: (tree, args, failure, _env, entry, store, exit) =>
         spawnRmdReviewForFreshTree(tree, args, failure, env, entry, { ...store, storeRoot: f.store }, exit),
     });
     const { gate, rows: gateRows } = gateWith([staleAt(MAIN)], runner);
     const entryOf = () => gateRows.filter((row) => row.step === "review.ran_from_fresh_tree").at(-1);
 
-    assert.equal(await gate.call("7", [], {}), 0, "the review ends while its build is still held: nothing waits for it");
+    assert.equal(await gate.call("7", [], {}), 0, "the review ends while its build is still held");
     assert.deepEqual([entryOf()?.entry_kind, builds], ["tsx", 1]);
     assert.equal(await gate.call("7", [], {}), 0);
     assert.equal(builds, 1, "one build per commit");

@@ -3782,3 +3782,18 @@ main `DECISIONS.md` before this entry was written.
 **Revisit / rollback:** reconsider reuse only if a shared helper explicitly supports lookup's
 fact-and-evidence equality contract and passes the existing lookup tests. Reversing this decision
 requires that evidence and a reviewed runtime change; the outcome digest's field set stays intact.
+
+## 2026-12-02 — OPERATOR RULING: Kimi-K3.1-Pro gets a controlled build canary on low-risk code tasks
+
+Status: accepted
+
+*Operator-authored direction, given on 2026-12-02 at 17:19Z. The operator chose "Widen to low-risk code tasks" on the
+decision card "Widen Kimi's cash trial from docs edits to low-risk code tasks?". The operator session recorded it
+(W1-T15861); it did not originate it. This entry was written on 2026-12-23.*
+
+**Ruled:** the 2026-10-27 entry 7 ("Open-weight cash arms are bake-off arms only") is widened for Kimi-K3.1-Pro's
+controlled build canary (W1-T15859) only. No row is re-led and no gate is loosened. The canary stops itself below 0.8
+of its control's first-attempt PR rate.
+
+**Rollback:** set `workerProviders.kimiBuildCanary.enabled: false`, the switch W1-T15859 adds. Prior ledger rows are
+never rewritten.

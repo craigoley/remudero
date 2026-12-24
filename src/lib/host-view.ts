@@ -36,6 +36,11 @@ export const HOST_VIEW_VERSION = 1;
 export const HOST_PROBE_INTERVAL_MS = 60_000;
 /** The home instance's probe source: its as-of is the instant the view read the host's files. */
 const HOST_PROBE_SOURCE = "host-probe:core";
+/**
+ * W1-T18535: the source `gauges` and `selfMeasurement` are read from, as of the newest reading in the body. Every
+ * reading that lands moves it, so two bodies with one as-of carry the same readings.
+ */
+const HOST_READINGS_SOURCE = "host-readings:core";
 /** Each governor posture in `accountUsage`: its state, the `ts` of the ledger row it came from, and that row's figures. */
 const GOVERNOR_READINGS: ReadonlyArray<readonly [string, string, ...string[]]> = [
   ["governor", "governorAsOf"],
@@ -167,6 +172,12 @@ export function createHostView(opts: HostViewOptions): {
   const diskFree = opts.diskFree ?? readDiskFreeBytes;
   // The async readings, each held until its next answer lands; a landing makes the next pass re-compose.
   const held: { rateLimit?: number; rateLimitReason: string; measurement?: LatestMeasurementRowsResult } = { rateLimitReason: "gh api rate_limit has not answered yet" };
+  // When the newest of the held readings and the last statfs was taken.
+  let readingsAsOf = "";
+  const land = (): void => {
+    landed = true;
+    readingsAsOf = clock.iso();
+  };
   const inFlight = { rateLimit: false, measurement: false };
   // The last probe: its file parts and statfs, re-composed without a re-read when an async reading lands.
   let sample: { parts: ReturnType<typeof hostFileParts>; diskFreeBytes?: number; sources: ViewSource[] } | undefined;
@@ -184,7 +195,7 @@ export function createHostView(opts: HostViewOptions): {
         held.rateLimitReason = `gh api rate_limit failed: ${String((error as Error)?.message ?? error)}`;
       }).finally(() => {
         inFlight.rateLimit = false;
-        landed = true;
+        land();
       });
     }
     if (!inFlight.measurement) {
@@ -195,7 +206,7 @@ export function createHostView(opts: HostViewOptions): {
         held.measurement = { status: "unreadable", reason: `the measurement read failed: ${String((error as Error)?.message ?? error)}` };
       }).finally(() => {
         inFlight.measurement = false;
-        landed = true;
+        land();
       });
     }
   };
@@ -218,6 +229,7 @@ export function createHostView(opts: HostViewOptions): {
         attemptedAt = now;
         refresh();
         const diskFreeBytes = diskFree(stateDir);
+        readingsAsOf = clock.iso();
         const instance = home.state.instance;
         const parts = hostFileParts(read);
         const usage = parts.accountUsage;
@@ -241,7 +253,7 @@ export function createHostView(opts: HostViewOptions): {
         ...(Object.keys(reasons).length > 0 ? { reasons } : {}),
       };
       const selfMeasurement = held.measurement ?? { status: "unreadable", reason: "the measurement union has not been read yet" };
-      last = { key: "", data: { ...current.parts, selfMeasurement, gauges }, sources: current.sources };
+      last = { key: "", data: { ...current.parts, selfMeasurement, gauges }, sources: [...current.sources, { name: HOST_READINGS_SOURCE, asOf: readingsAsOf, state: "fresh" }] };
       holds.account("host:retained-body", last, 1, "body");
       return [last];
     },
@@ -252,8 +264,11 @@ export function createHostView(opts: HostViewOptions): {
  * The legacy side serve pairs with the view: the same parts computed from the same route deps on the request.
  * The gauges and the self-measurement are the view's own readings while it has a body, as `now`'s legacy side
  * takes its probe gauges: two samples moments apart are not a diff, and serve must not re-read the archive union.
+ *
+ * W1-T18535: the body serve holds can be one sample behind the worker's, which made the view differ from its own older
+ * readings. Legacy carries those readings' as-of from the body it copied them from, and the shadow pairs the two by it.
  */
-export function hostLegacyView(deps: HostRouteReads, viewData: () => HostViewData | undefined): ViewDefinition<HostViewData> {
+export function hostLegacyView(deps: HostRouteReads, viewBody: () => { data: unknown; sources: readonly ViewSource[] } | undefined): ViewDefinition<HostViewData> {
   return {
     name: HOST_VIEW_NAME,
     version: HOST_VIEW_VERSION,
@@ -262,17 +277,27 @@ export function hostLegacyView(deps: HostRouteReads, viewData: () => HostViewDat
     // Each governor posture is its step's newest ledger row, appended every few minutes: a row landing between
     // the probe and the render is in legacy's read alone, so the shadow pairs those by the row's own `ts` too.
     shadowReadings: {
-      providerRouting: { at: "observedAt", verdicts: { freshness: "freshUntil" }, viewReadAt: HOST_PROBE_SOURCE },
+      providerRouting: [
+        { at: "observedAt", verdicts: { freshness: "freshUntil" }, viewReadAt: HOST_PROBE_SOURCE },
+        // W1-T18618: a newer policy refresh file replaces these and leaves the status file's `observedAt`.
+        { at: "policyObservedAt", fields: ["policyObservedAt", "modelHealth", "policy"], viewReadAt: HOST_PROBE_SOURCE },
+      ],
       accountUsage: GOVERNOR_READINGS.map(([state, at, ...rest]) => ({ at, fields: [state, at, ...rest], viewReadAt: HOST_PROBE_SOURCE })),
     },
+    // W1-T18618: the other parts come from files and ledger rows that name no time both sides carry: the pause and stop
+    // flags, the credits cutoff, a policy or ceiling override, the account file, the skills, a rotated ledger.
+    shadowPrevious: HOST_PROBE_SOURCE,
+    shadowSources: { gauges: HOST_READINGS_SOURCE, selfMeasurement: HOST_READINGS_SOURCE },
     compute: () => {
-      const sampled = viewData();
+      const held = viewBody();
+      const sampled = held?.data as HostViewData | undefined;
+      const readings = held?.sources.filter((source) => source.name === HOST_READINGS_SOURCE) ?? [];
       const data: HostViewData = {
         ...hostFileParts(deps),
         selfMeasurement: sampled?.selfMeasurement ?? { status: "unreadable", reason: "the host view has not sampled the measurement union yet" },
         gauges: sampled?.gauges ?? { reasons: { diskFreeBytes: "the host view has not sampled yet", rateLimitRemaining: "the host view has not sampled yet" } },
       };
-      return { data, sources: [{ name: "account:core", asOf: data.accountUsage.usageAsOf ?? null, state: data.accountUsage.usageUnknownReason ? "stale" : "fresh" }] };
+      return { data, sources: [{ name: "account:core", asOf: data.accountUsage.usageAsOf ?? null, state: data.accountUsage.usageUnknownReason ? "stale" : "fresh" }, ...readings] };
     },
   };
 }

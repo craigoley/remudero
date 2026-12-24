@@ -120,7 +120,9 @@ function makeWorld(): World {
     probeProcess: (holder) => proc.get(holder.pid) ?? "dead",
     descendants: () => state.descendants,
     cwdCensus: () => state.cwd,
-    git: async (args) => {
+    git: async (argv) => {
+      // W1-T18479: a push names its hooks directory first; the calls are kept from the subcommand on.
+      const args = argv[0] === "-c" ? argv.slice(2) : argv;
       gitCalls.push(args);
       const [cmd] = args;
       if (cmd === "worktree") {

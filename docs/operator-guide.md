@@ -2670,7 +2670,20 @@ The production composition suite completed with `# tests 5`, `# pass 5`, `# fail
   composition; the production default producer is traced above, not measured against a
   live private catalog. Commit `33074d9bc4c5f7614f1c93e5973a327d62f2f7d4` introduced this
   composed-plan/ops-held behavior; this is local history evidence, not a GitHub merge query.
-- **H2 — UNVERIFIED for an actual production ops rewrite.** Conditional source behavior:
+- **H2 — OBSERVED under fixture ports (W1-T18612).** Observed landing repository, kinds off
+  (`kinds: []`): the public repository `acme/remudero`. The edit to existing ops record
+  `W1-T90002` (present only in the ops origin, absent from public HEAD) opened pull request
+  `https://github.com/acme/remudero/pull/701` on a public branch `plan-garden-<epochMs>`; the
+  ops origin gained no branch. Same result with sealed landing on and off. Kinds on
+  (`kinds: ["task"]`): no repository took it. The garden refused with
+  `the cause fixture:W1-T90002 is already filed as W1-T90002, which is open`, opened no pull
+  request and pushed no branch to either origin (both stayed `main` only), sealed on and off.
+  Probe: a scratch test, not committed and deleted afterwards, copying the `world` fixture of
+  `test/gardeners/a-gardener-files-a-new-task-in-the-plan-destination.test.ts`; it wrote an
+  edited `plan/tasks.d/W1-T90002-fixture.yaml` into a `gardenCheckoutAsync` workspace of the
+  public clone and called `ws.land` for each of the four kinds/sealed combinations (4 tests,
+  `# pass 4`). GitHub and preflight were that fixture's fakes. Earlier conditional reading, kept
+  for the record: Conditional source behavior:
   an ops path materialized in a public garden but absent from public HEAD is “new” to
   `gardenLandTarget`. With task enabled it selects destination; with task unlisted,
   including `kinds: []` (kinds-off), absent `taskDestination` selects own/public. That does
@@ -2693,7 +2706,12 @@ The production composition suite completed with `# tests 5`, `# pass 5`, `# fail
   production-port fixture separately proves ops records never enter that mixed landing.
   The garden fixture's mixed new/existing-path refusal is real, but is a different claim
   from a production mixed-catalog judge batch being refused and reported unlanded.
-- **H4 — UNVERIFIED as a production contradiction.** The holding-repository promise is
+- **H4 — OBSERVED as a contradiction with kinds off under the same probe (W1-T18612).** The
+  observed landing repository with kinds off was the public one, which breaks the promise that
+  an edit lands in the repository that holds the file; with kinds on the edit was refused, not
+  landed in its holding repository either. Both observations come from the H2 probe above, via a
+  fixture-supplied ops edit; no production producer of that input is established, so this is
+  not a reported production wrong-repository landing. Earlier reading, kept for the record: The holding-repository promise is
   present verbatim at lines 879–883. H2's conditional kinds-off routing would conflict
   with it if a producer sent an ops edit through the public garden and it passed admission.
   The fixtures above establish the component decisions, not that full path. The current

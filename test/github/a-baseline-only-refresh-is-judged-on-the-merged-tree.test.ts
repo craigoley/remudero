@@ -440,14 +440,15 @@ test("W1-T15505 criterion 3: a conflicting merge, an unread list, and a head tha
 
 test("W1-T15505 criterion 3: a PR or a main change that edits the gate's own script updates the branch, and no gate runs", async (t) => {
   const edited = { [GATE_SCRIPT]: "// edited\n" };
-  for (const [label, options] of [["the PR edits it", { pr: { ...PR_RECORDS, ...edited } }], ["main edits it", { main: { ...MAIN_ADDS, ...edited } }]] as const) {
+  for (const [label, options, refreshes] of [["the PR edits it", { pr: { ...PR_RECORDS, ...edited } }, 1], ["main edits it", { main: { ...MAIN_ADDS, ...edited } }, 0]] as const) {
     let asked = 0;
     const run = await armOnce(t, { ...options, judge: () => async (_url, headSha) => { asked++; return { verdict: "pass", headSha }; } });
     assertUpdated(run, label);
     assert.equal(asked, 0, label);
     const { pr, ...maps } = await insideWorld(run.world, () => sweepView(run.world));
+    // W1-T18529: main's edit is left to the merge step, which runs main's script on the merged tree when that check is wired.
     assert.equal(openPrsBehindMain([pr], maps.behindMainByPr, POLICY, new Set(), maps.baseChangedFilesByPr,
-      { reachesMergeStep: () => true } as Parameters<typeof openPrsBehindMain>[5]).length, 1, `${label}: the sweep refreshes it too`);
+      { reachesMergeStep: () => true } as Parameters<typeof openPrsBehindMain>[5]).length, refreshes, `${label}: refreshed by the sweep`);
   }
 });
 
@@ -473,13 +474,14 @@ test("W1-T15505 criterion 4: every other cause updates the branch, alone and bes
       const { pr, ...maps } = await insideWorld(run.world, () => sweepView(run.world));
       const picked = openPrsBehindMain([pr], maps.behindMainByPr, POLICY, new Set(), maps.baseChangedFilesByPr,
         { reachesMergeStep: () => true } as Parameters<typeof openPrsBehindMain>[5]);
-      assert.deepEqual(picked.map((c) => c.updateReason), ["ready-overlap"], `${name}: the sweep refreshes it`);
+      // W1-T18065, W1-T18270, W1-T18476: an own-file or CI workflow change, alone or beside the baseline, is left to the merge step, which updated the branch above.
+      assert.deepEqual(picked.map((c) => c.updateReason), files === own || label.startsWith("ci") ? [] : ["ready-overlap"], `${name}: what the sweep refreshes`);
     }
   }
   // The list of relevant paths is production's own, so a path added there later is another cause here at once.
   const view = { prNumber: PR, prUrl: PR_URL, headSha: "a".repeat(40), reviewState: "success", checksState: "green", changedFiles: ["src/lib/mine.ts", BASELINE],
     unmetCriteria: [], priorStrikes: 0, lastActivityAt: new Date().toISOString(), autoMergeArmed: false } satisfies OpenPrView;
-  for (const path of REFRESH_RELEVANT_BASE_PATHS.map((glob) => glob.replace("*", "-other"))) {
+  for (const path of REFRESH_RELEVANT_BASE_PATHS.filter((glob) => !glob.startsWith(".github/workflows/ci")).map((glob) => glob.replace("*", "-other"))) {
     const picked = openPrsBehindMain([view], new Map([[PR, 1]]), POLICY, new Set(), new Map([[PR, { files: [BASELINE, path], truncated: false }]]),
       { reachesMergeStep: () => true } as Parameters<typeof openPrsBehindMain>[5]);
     assert.equal(picked.length, 1, path);

@@ -40,7 +40,7 @@ export const SELECTED_INSTANCE_REGISTRY_FIELDS: readonly string[] = Object.freez
   "container_name", "service_user", "image", "max_old_space_mb", "service_name",
   "watchdog_service_name", "watchdog_timer_name", "launcher_path", "revival_log",
   "gh_app_id", "gh_app_installation_id", "gh_app_private_key_path", "gh_app_private_key_host_path",
-  "claude_dir", "codex_dir", "container_config_dir",
+  "claude_dir", "codex_dir", "container_config_dir", "escalation_repository",
 ]);
 
 export type InstanceRegistryErrorCode =
@@ -374,4 +374,10 @@ export function registryEscalationRepository(registryText: string, ownerRepo: st
   if (declared === undefined) return { outcome: "none" };
   return isOwnerName(declared) ? { outcome: "named", repository: declared }
     : { outcome: "unresolved", reason: "invalid_escalation_repository" };
+}
+
+/** W1-T18390 — true when a live instance files its alerts in `ownerRepo`: the fleet's shared private repository, whose own row names none. */
+export function registrySharesRepository(registryText: string, ownerRepo: string): boolean {
+  return scanInstances(registryText).some((row) => row.fields.get("retired") !== "true"
+    && row.fields.get("escalation_repository")?.toLowerCase() === ownerRepo.toLowerCase());
 }

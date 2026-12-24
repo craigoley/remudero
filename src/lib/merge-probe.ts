@@ -7,11 +7,12 @@ import { dirname, join, resolve, sep } from "node:path";
 import { proofChildEnv } from "./review.js";
 import { readLedgerLines } from "./status.js";
 import {
-  canonicalBuildInfo, hasUsableTypecheckBuildInfo, lowMemoryTypecheckArgs, publishBuildInfo, recordTypecheckPeak, seedBuildInfo,
+  canonicalBuildInfo, hasUsableTypecheckBuildInfo, lowMemoryTypecheckArgs, partBuildInfo, publishBuildInfo, recordTypecheckPeak, seedBuildInfo,
   typecheckEnv, watchTypecheckRss, type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
+import { combinedObservation, newDiagnostics, planTypecheckPartsAsync } from "./typecheck-parts.js";
 import { typecheckAdmissionPeak, typecheckPeakWriter } from "./typecheck-run.js";
-import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, writeTestSlotLedgerRow, type TestSlotOptions } from "./test-slot.js";
+import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, writeTestSlotLedgerRow, type StaticAdmission, type StaticPlace, type TestSlotOptions } from "./test-slot.js";
 import { rankChildForOutOfMemory } from "./run-child.js";
 import { pinWorktreeGit } from "./worktree-git.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
@@ -267,6 +268,8 @@ export type MergedTypecheckPorts = {
   /** The ref the head is merged with. */
   mainRef?: string;
   testSlot?: Omit<TestSlotOptions, "sleep">;
+  /** The memory place this check shares with the merge checks in line behind it. */
+  place?: StaticPlace;
 };
 
 /** W1-T6155: the harness's OWN typescript, found from this module's location — never from a worktree, whose
@@ -304,6 +307,7 @@ export function mergedTypecheckArgv(tsc: string, buildInfo: string, config: stri
 export function harnessTypecheck(
   tsc: string, scratch: string, spawnChild: TypecheckSpawn, state: ProbeBuildInfo,
   writePeak: (row: TypecheckPeakRow) => void, peakOf: (warm: boolean) => number, testSlot?: Omit<TestSlotOptions, "sleep">,
+  partBytes?: number, place?: StaticPlace,
 ): (dir: string, nodeModules: string) => Promise<TypecheckRun> {
   let n = 0;
   let previous = state.canonical;
@@ -316,15 +320,26 @@ export function harnessTypecheck(
     writeFileSync(config, JSON.stringify({ extends: "./tsconfig.json", compilerOptions: WRAPPER_COMPILER_OPTIONS }));
     // W1-T5658's check runs warm: tsc reuses only the results whose file hashes still match.
     const self = { root: dir, buildInfo: join(scratch, `typecheck-${n}.tsbuildinfo`) };
-    if (previous !== undefined) seedBuildInfo(previous, self, state.tsVersion);
-    const warm = hasUsableTypecheckBuildInfo(self.buildInfo, state.tsVersion);
+    // The proof env is an allowlist that drops an inherited GOMEMLIMIT, so the daemon's own limit is passed on.
+    const env = typecheckEnv(proofChildEnv(home), process.env.GOMEMLIMIT);
+    // W1-T17963: a large tree is checked in parts, one after another, inside this one admission and time limit.
+    const parts = await planTypecheckPartsAsync(dir, { file: process.execPath, args: [tsc] }, config, home, env, partBytes) ?? [undefined];
+    const at = (tree: { root: string; buildInfo: string }, part: (typeof parts)[number]) =>
+      ({ root: tree.root, buildInfo: partBuildInfo(tree.buildInfo, part) });
+    const donor = previous;
+    if (donor !== undefined) for (const part of parts) seedBuildInfo(at(donor, part), at(self, part), state.tsVersion);
+    const warm = parts.every((part) => hasUsableTypecheckBuildInfo(at(self, part).buildInfo, state.tsVersion));
     const peak = peakOf(warm);
     // W1-T14145: a cold check takes a slot; a warm one waits on memory headroom alone, at the learned warm peak.
-    const slot = warm ? await admitStaticWorkAsync("typecheck:merge-probe", { memoryBytes: peak, ...testSlot })
-      : await acquireTestSlotAsync("typecheck:merge-probe", { memoryBytes: peak, ...testSlot });
+    // W1-T18591: a merge check takes the memory place the one before it in line left; a cold one gives it back first.
+    if (!warm) place?.release();
+    const room: StaticAdmission | undefined = warm
+      ? place?.take(peak) ?? await admitStaticWorkAsync("typecheck:merge-probe", { memoryBytes: peak, ...(place ? { holdsMerge: true } : {}), ...testSlot }) : undefined;
+    const slot = room ?? await acquireTestSlotAsync("typecheck:merge-probe", { memoryBytes: peak, ...(place ? { holdsMerge: true } : {}), ...testSlot });
     try {
       if (slot.executionAllowed === false) return { status: null, output: `typecheck NOT_RUN (${slot.note})`, timedOut: false };
-      return await new Promise<TypecheckRun>((resolveRun) => {
+      const tight = lowMemoryTypecheckArgs((testSlot?.memoryHeadroom ?? readMemoryHeadroom)(), peak);
+      const runPart = (part: (typeof parts)[number], timeLimitMs: number): Promise<TypecheckRun & { peak?: number }> => new Promise((resolveRun) => {
         let output = "";
         let timedOut = false;
         let settled = false;
@@ -334,26 +349,15 @@ export function harnessTypecheck(
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          recordTypecheckPeak(writePeak, "merge-probe", warm, { peak: stopWatching?.() }, output, slot.waitedMs);
-          if (status !== null && !timedOut) {
-            previous = self;
-            if (!published && state.canonical !== undefined) {
-              published = true;
-              publishBuildInfo(self, state.canonical, state.tsVersion);
-            }
-          }
-          resolveRun({ status, output: output + extra, timedOut });
+          resolveRun({ status, output: output + extra, timedOut, peak: stopWatching?.() });
         };
         try {
-          const tight = lowMemoryTypecheckArgs((testSlot?.memoryHeadroom ?? readMemoryHeadroom)(), peak);
-          // The proof env is an allowlist that drops an inherited GOMEMLIMIT, so the daemon's own limit is passed on.
-          const child = spawnChild(process.execPath, [...mergedTypecheckArgv(tsc, self.buildInfo, config), ...tight], {
-            cwd: dir, stdio: ["ignore", "pipe", "pipe"], env: typecheckEnv(proofChildEnv(home), process.env.GOMEMLIMIT),
-          });
+          const argv = mergedTypecheckArgv(tsc, at(self, part).buildInfo, part?.config ?? config);
+          const child = spawnChild(process.execPath, [...argv, ...tight], { cwd: dir, stdio: ["ignore", "pipe", "pipe"], env });
           rankChildForOutOfMemory(child.pid, "typecheck", (step, fields) =>
             (testSlot?.ledger ?? writeTestSlotLedgerRow)({ step, ...fields }));
           stopWatching = watchTypecheckRss(child.pid);
-          timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, MERGED_TYPECHECK_TIMEOUT_MS);
+          timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeLimitMs);
           const take = (chunk: Buffer) => { if (output.length < 1_000_000) output += chunk.toString("utf8"); };
           child.stdout?.on("data", take);
           child.stderr?.on("data", take);
@@ -363,8 +367,31 @@ export function harnessTypecheck(
           finish(null, `\nspawn failed: ${String(error)}`);
         }
       });
+      const deadline = performance.now() + MERGED_TYPECHECK_TIMEOUT_MS, seen = new Set<string>();
+      const run: TypecheckRun = { status: 0, output: "", timedOut: false };
+      const observations = parts.map((): { peak?: number } | undefined => undefined);
+      for (const [i, part] of parts.entries()) {
+        const res = await runPart(part, Math.max(1, deadline - performance.now()));
+        observations[i] = { peak: res.peak };
+        run.output += parts.length > 1 ? newDiagnostics(seen, res.output) : res.output;
+        run.timedOut = res.timedOut;
+        // A part with no verdict leaves the check with none, whatever the parts before it said.
+        run.status = res.status === null ? null : Math.max(run.status ?? 0, res.status);
+        if (res.status === null || res.timedOut) break;
+      }
+      recordTypecheckPeak(writePeak, "merge-probe", warm, combinedObservation(observations),
+        parts.length > 1 ? "" : run.output, slot.waitedMs, parts.length);
+      if (run.status !== null && !run.timedOut) {
+        previous = self;
+        if (!published && state.canonical !== undefined) {
+          published = true;
+          for (const part of parts) publishBuildInfo(at(self, part), at(state.canonical, part), state.tsVersion);
+        }
+      }
+      return run;
     } finally {
-      slot.release();
+      if (room !== undefined && place !== undefined) place.keep(room, peak);
+      else slot.release();
     }
   };
 }
@@ -404,7 +431,7 @@ function materializedTypecheck(
   const { realModules, harness } = inputs;
   const typecheck = ports.typecheck ?? harnessTypecheck(harness.tsc, root, ports.spawn ?? spawn, {
     canonical: useCanonicalBuildInfo ? canonicalBuildInfo(wt) : undefined, tsVersion: harness.version,
-  }, typecheckPeakWriter(wt), (warm) => typecheckAdmissionPeak(wt, warm), ports.testSlot);
+  }, typecheckPeakWriter(wt), (warm) => typecheckAdmissionPeak(wt, warm), ports.testSlot, undefined, ports.place);
   const materialise = async (treeish: string, name: string): Promise<string | undefined> => {
     const tar = join(root, `${name}.tar`);
     const dir = join(root, name);

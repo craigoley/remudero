@@ -8,11 +8,12 @@
 // scripts/build-child-entries.mjs's own childEntryIsCurrent, never by a second guard here.
 import { execFileRouted } from "./spawn-helper.js";
 import {
-  constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync,
+  constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, utimesSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { systemClock, type Clock } from "./clock.js";
 
 interface Currency { current: boolean; reason: string; bundle?: string }
@@ -35,8 +36,35 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const BUILD_SCRIPT = join("scripts", "build-child-entries.mjs");
 /** Reflink when the filesystem can, an ordinary copy when it cannot; never onto an existing file. Never a hardlink. */
 export const MATERIALIZE_COPY_MODE = constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL;
-/** Retention window: a stored hash no main revision of the last day and no live worktree uses is dropped. */
-export const STORE_IDLE_MS = 24 * 60 * 60 * 1000;
+/**
+ * Retention window: a stored hash nothing used for this long, and no live worktree runs, is dropped. A build is about
+ * 105 MB and each instance stores its own, so a day of merges held 20.7 GiB on the host on 2026-12-22, when the window
+ * was 24 hours. A dropped build costs one rebuild if its revision is asked for again.
+ */
+export const STORE_IDLE_MS = 3 * 60 * 60 * 1000;
+/**
+ * The shorter windows while the store's disk is short: below each free share, the window beside it. The first one covers
+ * every disk above the goal of scripts/disk-relief.mjs, or its cleanup would pass over the builds that filled the disk:
+ * 90 merges in six hours took 4.5 GiB on 2026-12-23, while the hour's window waited for 20% free. A burst of merges
+ * fills the store with builds minutes old, so the last step is minutes too. The engine a build is made for copies it
+ * within a minute or so.
+ */
+export const STORE_SHORT_DISK_IDLE: readonly { freeBelow: number; idleMs: number }[] = [
+  { freeBelow: 0.05, idleMs: 15 * 60 * 1000 },
+  { freeBelow: 0.25, idleMs: 60 * 60 * 1000 },
+];
+
+/** The free share, 0 to 1, of the disk that holds `path`. */
+export type FreeShare = (path: string) => number;
+const freeShare: FreeShare = (path) => {
+  const { bavail, blocks } = statfsSync(path);
+  return bavail / blocks;
+};
+/** The retention window for the store at `storeRoot` now. A share that is not a number (a disk of no blocks) is not short. */
+export function storeIdleMs(storeRoot: string, free: FreeShare = freeShare): number {
+  const share = free(storeRoot);
+  return STORE_SHORT_DISK_IDLE.find(({ freeBelow }) => share < freeBelow)?.idleMs ?? STORE_IDLE_MS;
+}
 
 const errorText = (err: unknown): string => String((err as NodeJS.ErrnoException)?.code ?? (err as Error)?.message ?? err).slice(0, 120);
 
@@ -215,6 +243,8 @@ export interface BuildIntoStoreOptions {
   /** Seam for the child process; the default spawns plain node on the tree's own build script. */
   runScript?: RunBuildScript;
   clock?: Clock;
+  /** Seam for the free share of the store's disk, which sets the retention window. */
+  freeShare?: FreeShare;
 }
 
 /**
@@ -291,16 +321,38 @@ async function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOpti
     touch(stored);
     return { kind: "present", hash };
   }
-  mkdirSync(opts.storeRoot, { recursive: true });
+  // W1-T18553: another tree of the same source is being built into this store: its build serves this tree too.
+  const key = `${resolve(opts.storeRoot)}\0${hash}`;
+  const running = hashBuilds.get(key);
+  if (running) {
+    const result = await running;
+    return result.kind === "built" ? { kind: "present", hash } : result;
+  }
+  const pass = buildAndPublish(script, run, validator, treeRoot, hash, stored, opts.storeRoot, () => clock.now() - started);
+  hashBuilds.set(key, pass);
+  try {
+    return await pass;
+  } finally {
+    hashBuilds.delete(key);
+  }
+}
+
+/** Per (store, source hash): the build of any tree now running in this process. */
+const hashBuilds = new Map<string, Promise<StoreBuildResult>>();
+
+async function buildAndPublish(
+  script: string, run: RunBuildScript, validator: BuildScript, treeRoot: string, hash: string, stored: string, storeRoot: string, elapsedMs: () => number,
+): Promise<StoreBuildResult> {
+  mkdirSync(storeRoot, { recursive: true });
   const tag = builderTag();
-  const temp = mkdtempSync(join(opts.storeRoot, `.build-${hash.slice(0, 12)}-${tag ? `${tag}-` : ""}`));
+  const temp = mkdtempSync(join(storeRoot, `.build-${hash.slice(0, 12)}-${tag ? `${tag}-` : ""}`));
   try {
     const built = sourceHashFrom(await run(script, ["--root", treeRoot, "--out", temp], treeRoot));
     if (built !== hash) return { kind: "failed", reason: `source-moved-during-build (${built ?? "no hash"})`, hash };
     const refusal = storedBuildRefusal(validator, temp, treeRoot, hash);
     if (refusal) return { kind: "failed", reason: `built-${refusal}`, hash };
     publishStored(validator, temp, stored, treeRoot, hash);
-    return { kind: "built", hash, ms: clock.now() - started, bytes: dirBytes(stored) };
+    return { kind: "built", hash, ms: elapsedMs(), bytes: dirBytes(stored) };
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -316,9 +368,10 @@ function publishStored(script: BuildScript, temp: string, stored: string, treeRo
 function prune(opts: BuildIntoStoreOptions, log: StoreLog): void {
   try {
     const bytes = { removed: 0 };
-    const removed = pruneChildEntryStore(opts.storeRoot, { liveTrees: opts.liveTrees?.() ?? [], now: (opts.clock ?? systemClock).now(), bytes });
+    const idleMs = storeIdleMs(opts.storeRoot, opts.freeShare);
+    const removed = pruneChildEntryStore(opts.storeRoot, { liveTrees: opts.liveTrees?.() ?? [], now: (opts.clock ?? systemClock).now(), idleMs, bytes });
     // The bytes are named when any were counted; a pass that removed only empty leftovers keeps its old shape.
-    if (removed.length) log("child_entry.store_pruned", { removed, ...(bytes.removed > 0 ? { bytes: bytes.removed } : {}) });
+    if (removed.length) log("child_entry.store_pruned", { removed, idle_ms: idleMs, ...(bytes.removed > 0 ? { bytes: bytes.removed } : {}) });
   } catch (err) {
     log("child_entry.store_prune_failed", { reason: errorText(err) });
   }
@@ -376,11 +429,16 @@ const ownTreeFills = new Map<string, Promise<StoreBuildResult> | "settled">();
  * a failed one: only a miss at a different hash asks again. Retention after it keeps the hash the tree runs (`liveTrees`).
  */
 export function fillStoreForOwnTree(treeRoot: string, hash: string | undefined, opts: OwnTreeFillOptions): OwnTreeFill {
+  return requestOwnTreeFill(treeRoot, hash, opts).answer;
+}
+
+/** {@link fillStoreForOwnTree}, with the build a caller may wait for; none once it finished. */
+function requestOwnTreeFill(treeRoot: string, hash: string | undefined, opts: OwnTreeFillOptions): { answer: OwnTreeFill; build?: Promise<StoreBuildResult> } {
   const tree = resolve(treeRoot);
   const base = `${resolve(opts.storeRoot)}\0${tree}\0`;
   const key = base + (hash ?? "");
   const seen = ownTreeFills.get(key);
-  if (seen !== undefined) return seen === "settled" ? "already-tried" : "joined";
+  if (seen !== undefined) return seen === "settled" ? { answer: "already-tried" } : { answer: "joined", build: seen };
   opts.log?.("child_entry.store_build_requested", { source: opts.source, tree, hash: hash ?? null });
   const build = opts.build ?? buildIntoStore;
   const buildOpts: BuildIntoStoreOptions = { storeRoot: opts.storeRoot, log: opts.log, runScript: opts.runScript, clock: opts.clock, liveTrees: () => [tree] };
@@ -390,7 +448,51 @@ export function fillStoreForOwnTree(treeRoot: string, hash: string | undefined, 
     return result;
   });
   ownTreeFills.set(key, pass);
-  return "requested";
+  return { answer: "requested", build: pass };
+}
+
+/** The build of the tree at `treeRoot` that runs now, asked for through this module. It reads the tree until it ends. */
+export function runningTreeBuild(treeRoot: string): Promise<unknown> | undefined {
+  const tree = `\0${resolve(treeRoot)}\0`;
+  for (const [key, build] of ownTreeFills) if (build !== "settled" && key.includes(tree)) return build;
+  return undefined;
+}
+
+/** The misses a build answers, meaning the store holds none of this tree's source yet. A refused stored build is not one. */
+export const FILLABLE_MISSES: ReadonlySet<string> = new Set(["no-stored-build", "store-empty"]);
+/**
+ * bound kind: calibrated — how long a start waits for a missing build. Core's 89 builds of 2026-12-23 took 49 s in the
+ * median and 121 s at the 90th percentile, so nine in ten end within it.
+ */
+export const STORE_BUILD_WAIT_MS = 120_000;
+/** What {@link materializeMainEntryFromStore} answered, and how long the caller waited for a missing build. */
+export type PreparedMainEntry = ReturnType<typeof materializeMainEntryFromStore> & { waitedMs?: number };
+
+/**
+ * W1-T18553: {@link materializeMainEntryFromStore} for a caller that can wait. When the store has no build of this
+ * source, one is built and the caller waits for it, because starting beside that build from source compiles every file
+ * again and holds 0.5 GiB more for the whole run. Callers for one source share one build. The wait always ends: a
+ * build that fails, or that is not there after `waitMs`, answers with the miss, and the caller starts from source as
+ * before. A build that outlasts the wait goes on, for the next start.
+ */
+export async function awaitMainEntryFromStore(
+  treeRoot: string, opts: Omit<OwnTreeFillOptions, "storeRoot"> & { storeRoot?: string; waitMs?: number },
+): Promise<PreparedMainEntry> {
+  const { waitMs = STORE_BUILD_WAIT_MS, ...fill } = opts;
+  const prepared = materializeMainEntryFromStore(treeRoot, opts.storeRoot);
+  if (prepared.lookup.outcome !== "miss" || !FILLABLE_MISSES.has(prepared.lookup.reason)) return prepared;
+  const storeRoot = opts.storeRoot ?? defaultChildEntryStoreRoot();
+  const { build } = requestOwnTreeFill(treeRoot, prepared.lookup.hash ?? prepared.source?.hash, { ...fill, storeRoot });
+  if (build === undefined) return prepared;
+  const started = performance.now();
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<"late">((done) => { timer = setTimeout(() => done("late"), waitMs); });
+  const result = await Promise.race([build, late]);
+  clearTimeout(timer);
+  const waitedMs = Math.round(performance.now() - started);
+  const ready = result === "late" ? undefined : result.kind;
+  opts.log?.("child_entry.store_build_awaited", { source: opts.source, outcome: ready ?? "late", waited_ms: waitedMs, hash: prepared.source?.hash ?? null });
+  return ready === "built" || ready === "present" ? { ...materializeMainEntryFromStore(treeRoot, storeRoot), waitedMs } : { ...prepared, waitedMs };
 }
 
 /** The source hash a tree's own published manifest names, if any: what that live tree runs, read without hashing. */
@@ -406,7 +508,7 @@ function liveTreeHash(tree: string): string | undefined {
 }
 
 /**
- * Drop each stored hash that no main revision of the last day and no live worktree uses: its directory's mtime
+ * Drop each stored hash that nothing used within the window and no live worktree runs: its directory's mtime
  * is refreshed whenever the daemon confirms it for main (`built`/`present`) or a tree materializes it, so a stale
  * mtime means no main revision of the window holds it. Never a fixed count. Abandoned build and staging leftovers
  * older than the window go too. Returns the names removed.

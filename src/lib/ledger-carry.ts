@@ -19,12 +19,35 @@ export interface CarriedRow {
  * Steps whose every reader takes only the NEWEST row for a key, so older rows for that key are
  * never read from the live file. `main.health.observed`: sweep.ts `mainLatestRunFromLedger` keeps
  * the last row over the whole file. `dep-review.decided`: the sweep's `depReview` seam reads
- * `.at(-1)` for its `dep-review-PR<n>` task.
+ * `.at(-1)` for its `dep-review-PR<n>` task. W1-T17990: `dispatch.cost_of_delay.*` rows name every unscored task;
+ * run-task.ts `dispatchValueContextForSelection` and queue-judge-gardener.ts read only the newest. No code reads a
+ * `plan.move.stand_down` row (W1-T14448 keeps the live file showing why the mover last stood down): newest per reason.
  */
 export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, unknown>) => string> = new Map([
   ["main.health.observed", () => ""],
   ["dep-review.decided", (row: Record<string, unknown>) => String(row.task_id)],
+  ["dispatch.cost_of_delay.ready", () => ""],
+  ["dispatch.cost_of_delay.fallback", () => ""],
+  ["plan.move.stand_down", (row: Record<string, unknown>) => String(row.reason)],
 ]);
+
+/**
+ * W1-T18004: steps whose rows no live-file reader asks for once their pull request has MERGED. Each reader of a step
+ * here either looks a row up by an OPEN pull request (sweep.ts, fix.ts, review.ts, merge-probe.ts, pr-blocker.ts), or
+ * reads the archive union, which keeps every row (the gardens, retro, analytics, the fix-learnings trial, the day's
+ * spend). A step some live reader still counts over ended work is left out, and says so by its absence:
+ * `sweep.base_reproduction` (main's known reds), `sweep.review_admitted` and `review.pending_posted` (measured waits),
+ * `sweep.blocker_cleared` (each blocker's dwell), `fix.dispatch`, `fix.done`, `verdict` (a task's own history).
+ * A CLOSED pull request keeps its rows: it can be reopened on the same head.
+ */
+export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
+  "refresh.clearance", "fix.progress_judged", "fix.progress_reused", "fix.learnings_shadow", "review.finding",
+  "risk_judge.decision", "sweep.ratchet_judge.decided", "sweep.update_branch.skipped_not_open", "automerge.arm_skipped",
+  "sweep.merge_probe", "review.provider_provenance", "pr.stuck", "pr.stuck.resolved", "sweep.fix.prepare_timing",
+]);
+
+/** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
+const REVIEW_REQUEUED_STEP = "sweep.review_requeued";
 
 /** W1-T5318: one row per closed PR, merged or not, written by the sweep from GitHub's own closed state. */
 export const PR_TERMINAL_STEP = "pr.terminal";
@@ -108,6 +131,49 @@ export function prUrlKey(prUrl: unknown): string | undefined {
  */
 export const PLAN_ONLY_REVIEW_MARKER_STEP = "review.plan_only_reviewed";
 
+/** W1-T17990: the head a CI-wait row is about, by the four fields sweep.ts `pendingFixCiHandoff` matches a row on. */
+function ciWaitHeadKey(row: Record<string, unknown>): string {
+  return JSON.stringify([row.task_id, row.pr_number, row.pr_url, row.head_sha]);
+}
+
+/**
+ * W1-T17990: the `fix.ci_wait_handoff` rows `pendingFixCiHandoff` can still return. It takes a head's newest handoff,
+ * takes none once a `fix.live_round_resumed` row for that head names the CI wait, and is asked only about an open PR. A
+ * CLOSED PR keeps its row, because it can be reopened on the same head.
+ */
+function liveCiWaitHandoffs<T extends CarriedRow>(rows: readonly T[], merged: ReadonlySet<string>): ReadonlySet<T> {
+  const newest = new Map<string, T>();
+  const resumed = new Set<string>();
+  for (const row of rows) {
+    if (!row.json) continue;
+    if (row.step === "fix.ci_wait_handoff") newest.set(ciWaitHeadKey(row.json), row);
+    else if (row.step === "fix.live_round_resumed" && row.json.ci_wait_handoff === true) resumed.add(ciWaitHeadKey(row.json));
+  }
+  return new Set([...newest].filter(([key, row]) => {
+    const pr = prUrlKey(row.json?.pr_url);
+    return !resumed.has(key) && !(pr !== undefined && merged.has(pr));
+  }).map(([, row]) => row));
+}
+
+/**
+ * W1-T18004: is this row about a merged pull request? By its url; a row that carries only a number is matched when the
+ * rows name exactly one pull request with that number, so a number two repositories share decides nothing.
+ */
+function mergedPrTest(rows: readonly CarriedRow[], merged: ReadonlySet<string>): (row: Record<string, unknown>) => boolean {
+  const byNumber = new Map<number, Set<string>>();
+  for (const { json } of rows) {
+    const key = json === undefined ? undefined : prUrlKey(json.pr_url);
+    if (key === undefined) continue;
+    const number = Number(key.slice(key.lastIndexOf("#") + 1));
+    byNumber.set(number, (byNumber.get(number) ?? new Set()).add(key));
+  }
+  return (row) => {
+    if (row.pr_url !== undefined) return merged.has(prUrlKey(row.pr_url) ?? "");
+    const named = typeof row.pr_number === "number" ? byNumber.get(row.pr_number) : undefined;
+    return named?.size === 1 && [...named].every((key) => merged.has(key));
+  };
+}
+
 /** Rows the next live file need not carry: merged PRs' sweep and review rows, and superseded latest-only rows. */
 export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] {
   const merged = new Set<string>();
@@ -124,12 +190,17 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
     // File order, not ts order: the readers take the LAST row in the file.
     if (keyOf) latestByKey.set(`${row.step}\u0000${keyOf(row.json)}`, row);
   }
+  const ciWaits = liveCiWaitHandoffs(rows, merged);
+  const aboutMerged = mergedPrTest(rows, merged);
   return rows.filter((row, index) => {
     if (!row.json || row.step === undefined) return true;
+    if (row.step === "fix.ci_wait_handoff") return ciWaits.has(row);
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
     if (keyOf) return latestByKey.get(`${row.step}\u0000${keyOf(row.json)}`) === row;
+    if (MERGED_PR_SPENT_STEPS.has(row.step)) return !aboutMerged(row.json);
     const receipt = isOpenPrReceiptRow(row.json);
-    if (row.step !== "sweep.disposed" && row.step !== "review.posted" && !receipt) return true;
+    // W1-T17990: a `sweep.review_requeued` row releases one head's verdict, so it leaves with its PR's `review.posted` rows.
+    if (row.step !== "sweep.disposed" && row.step !== "review.posted" && row.step !== REVIEW_REQUEUED_STEP && !receipt) return true;
     const key = sweepPrKey(row.json);
     if (receipt) return key === undefined || !(merged.has(key) || index < (closedAt.get(key) ?? -1));
     if (key === undefined || !(merged.has(key) || index < (closedAt.get(key) ?? -1))) return true;
