@@ -16,7 +16,8 @@ import { readOriginMainSha } from "./inbox.js";
 import { recordedLedgerSteps } from "./ledger-evidence.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
-import { renderFilingRulingBlock, type MachineJudgement } from "./machine-filing-judge.js";
+import { readOperatorReleaseRecords, renderFilingRulingBlock, type MachineJudgement } from "./machine-filing-judge.js";
+import { releasePinMatches } from "./operator-release.js";
 import { parseTasksFromYaml, type LedgerEvidenceSpec, type Plan, type Task } from "./plan.js";
 import { grepProofHeldAt, grepProofHolds, planCheapFingerprint, planInventory, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead } from "./plan-gardener.js";
 import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitter.js";
@@ -169,6 +170,8 @@ export interface RedesignSources {
   /** A repo file's text at the Architect's head, or undefined when it is absent; lets the edit guard read a grep proof's
    *  target. Without it only a pattern that opens with a comment opener is judged. */
   readTarget?: (rel: string) => string | undefined;
+  /** W1-T18767: when the operator released this task's present contract, or undefined. Throws when the releases cannot be read. */
+  operatorReleasedAt?: (task: Task) => number | undefined;
   /** Undefined means the head could not be read; it is not evidence that a proof is absent. */
   proofResolvesAt?: (proof: string, head: string) => boolean | undefined | Promise<boolean | undefined>;
   /** W1-T17184: every step the ledger's archives hold. Throws when none can be read. */
@@ -346,6 +349,15 @@ const trailerlessText = (id: string, prUrl: string | undefined) =>
   `${id} (${prUrl ?? "url unrecorded"}) carries no Remudero-Task trailer: its body's Acceptance block is its contract, ` +
   "and no plan record exists to amend.";
 
+/** W1-T18767: the pointer stays in the record as history after the refusal is settled. An operator's release of the present
+ *  contract that is newer than it answers it, and an amendment now would void that release. A hold line that still stands
+ *  ends only when the record changes, so its task stays the Architect's. */
+function releasedSinceRefusal(sources: RedesignSources, task: Task, shardText: string, refusedAt: number): boolean {
+  if (liveRefusalClasses(shardText).size > 0) return false;
+  const releasedAt = sources.operatorReleasedAt?.(task);
+  return releasedAt !== undefined && releasedAt > refusedAt;
+}
+
 /** The tasks a person was asked to redesign and has not: a refusal-amendment pointer, or a PR the sweep holds. A
  *  trailerless PR held on new findings each round (W1-T15384) is a candidate too, keyed `PR-<n>` with no shard. */
 export function redesignCandidates(sources: RedesignSources): RedesignCandidate[] {
@@ -404,15 +416,17 @@ export function redesignCandidates(sources: RedesignSources): RedesignCandidate[
     }
     add(holdId, `PR #${row.pr_number} at head ${String(row.head_sha).slice(0, 7)} is held: ${holdEvidence(row.reason).slice(0, 1500)}`);
   }
-  for (const [id] of open) {
+  for (const [id, task] of open) {
     const rel = plan.shards.get(id);
     if (rel === undefined || [...waiting].some((key) => key.startsWith(`${id}#`))) continue;
     // refusal-amendment.ts appends each run's pointer above `status:`, so a shard can hold several: every one is
     // evidence, and the NEWEST stamp is when the lane last stood down. A pointer set younger than the fix lane's hour,
     // or one with no stamp to age, is not yet the Architect's.
-    const pointers = [...sources.readShard(rel, id).matchAll(POINTER)].map((m) => refusalPointerAsRefused(m[0]));
+    const shardText = sources.readShard(rel, id);
+    const pointers = [...shardText.matchAll(POINTER)].map((m) => refusalPointerAsRefused(m[0]));
     const stamps = pointers.map((p) => Date.parse(POINTER_STAMP_RE.exec(p)?.[1] ?? ""));
-    if (pointers.length > 0 && stamps.every(Number.isFinite) && now - Math.max(...stamps) >= REDESIGN_AFTER_MS) {
+    if (pointers.length > 0 && stamps.every(Number.isFinite) && now - Math.max(...stamps) >= REDESIGN_AFTER_MS &&
+      !releasedSinceRefusal(sources, task, shardText, Math.max(...stamps))) {
       add(id, `${POINTER_EVIDENCE}\n${pointers.map((p) => p.trim()).join("\n")}`);
     }
   }
@@ -1136,6 +1150,7 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
   const ops = opsRead?.outcome === "ok" ? opsRead : undefined;
   const readPublicShard = overrides.readShard ?? ((rel) => readFileSync(join(deps.repoRoot, rel), "utf8"));
   let recordedSteps: Promise<ReadonlySet<string>> | undefined;
+  let releases: ReadonlyMap<string, unknown> | undefined;
   const sources: Omit<RedesignSources, "settled"> = {
     clock: deps.clock ?? systemClock,
     plan: () => {
@@ -1173,6 +1188,12 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
     },
     proofResolvesAt: (proof, head) => proofResolvesAt(deps.repoRoot, proof, head),
     ledgerSteps: () => recordedSteps ??= recordedLedgerSteps(deps.stateDir),
+    operatorReleasedAt: (task) => {
+      releases ??= readOperatorReleaseRecords(deps.stateDir);
+      const { at, pin } = (releases.get(task.id) ?? {}) as { at?: unknown; pin?: unknown };
+      const ms = Date.parse(String(at));
+      return Number.isFinite(ms) && releasePinMatches(task, pin) ? ms : undefined;
+    },
     judgeText: () => Promise.reject(new Error("the redesign Architect's spawn is not wired")),
     // backlogLandingGuard's two arms over the drafted text: a machine record is linted whole with admission, any
     // other record only for block violations its base did not already have.
