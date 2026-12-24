@@ -2211,6 +2211,7 @@ export const PRECHECK_PARITY = {
   "test/authority-ratchet.test.ts": { run: "census:authority" },
   "test/no-shallowing-of-the-canonical-checkout.test.ts": { run: "census:no-shallowing" },
   "test/no-draft-pull-request-ever-sits-on-the-board.test.ts": { run: "census:no-draft-pr" },
+  "test/enforcement-data-carveout.test.ts": { run: "census:enforcement-data-carveout" },
   ...Object.fromEntries(PRECHECK_ADDITIONAL_RUNS.map((m) => [m.testFile, { run: m.script }])),
   ...Object.fromEntries(PRECHECK_TRIGGERED_SUITES.map((m) => [m.testFile, { run: m.script }])),
   ...Object.fromEntries(PRECHECK_PATH_TRIGGERED_SUITES.map((m) => [m.testFile, { modeled: evaluateAdmittedCensusSuites }])),
