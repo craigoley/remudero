@@ -785,6 +785,25 @@ export interface GardenBuildContext {
   targetRoot?: string;
   /** That target's plan file, the one its daemon reads (an explicit `--plan` included); absent, `targetRoot`'s layout. */
   planPath?: string;
+  /** W1-T15247: the self target's cached ops catalog view, for the machine judge. Never a refresh or a catalog read. */
+  opsCatalog?: () => OpsCatalogShadowInput | undefined;
+}
+
+/** W1-T15247: the daemon sets this on a judge child's argv when its ops view answers ok; a getter cannot cross into a
+ *  child, so the child rebuilds that view from the kept last good snapshot. */
+export const GARDEN_OPS_CACHE_FLAG = "--ops-cache";
+
+/** W1-T15247: the feed's cached view, only while the named plan destination is the repository the feed reads.
+ *  Undefined before the feed exists. */
+export function destinationOpsCatalog(
+  stateDir: string, feed: () => { repository: string | undefined; current: () => OpsCatalogShadowInput | undefined } | undefined,
+): () => OpsCatalogShadowInput | undefined {
+  return () => {
+    const served = feed();
+    if (served === undefined) return undefined;
+    const named = planDestinationRepository(stateDir);
+    return named.outcome === "named" && `${named.owner}/${named.repo}` === served.repository ? served.current() : undefined;
+  };
 }
 
 /**
@@ -2088,14 +2107,20 @@ export async function daemonCommand(
   // W1-T14712: a foreign target's lane runs sync through a store that keeps another repository's unseen dependency.
   const planReaders = daemonPlanReaders(target.planPath, reportPlanQuarantine, undefined,
     targetPlanRevisionStore(target.isSelf ? undefined : `${target.owner}/${target.repo}`));
-  const gardenContext: GardenBuildContext = { config, repoRoot: effectiveRepoRoot, owner: self.owner, repo: self.repo, log, raiseDuplicate, pollIntervalMs: opts.pollIntervalMs, codeSha: daemonLoadedCodeSha };
+  // W1-T15247: the ops feed is created far below; the getter reads through this holder once it is set.
+  const judgeOpsFeed: { view?: NonNullable<Parameters<typeof withSweepTaskReaders>[0]["opsCatalogForContract"]> } = {};
+  const gardenContext: GardenBuildContext = { config, repoRoot: effectiveRepoRoot, owner: self.owner, repo: self.repo, log, raiseDuplicate, pollIntervalMs: opts.pollIntervalMs, codeSha: daemonLoadedCodeSha,
+    ...(target.isSelf ? { opsCatalog: destinationOpsCatalog(join(config.root, "state"), () => judgeOpsFeed.view) } : {}) };
   // A per-target garden on a non-self target reads THAT repository and its checkout; every other garden reads self.
   const gardenContextFor = (name: RegisteredGardenName): GardenBuildContext => registeredGardenTargetArgs(name, target).length === 0 ? gardenContext
     : { ...gardenContext, owner: target.owner, repo: target.repo, isSelf: false, targetRoot: daemonTargetCheckoutRoot(target, config.root), planPath: resolve(target.planPath) };
   const injectedPassSpawn: GardenPassSpawn | undefined = deps.gardenPassSpawn
     ?? (deps.gardenPassesInProcess ? (name, args, signal) => runRegisteredGardenPass(name, args, gardenContextFor(name), signal) : undefined);
   const boundedPassSpawn = daemonGardenPassSpawn(log, injectedPassSpawn);
-  const gardenPassSpawn: GardenPassSpawn = (name, args, signal) => boundedPassSpawn(name, [...args, ...registeredGardenTargetArgs(name, target)], signal);
+  const opsCacheArgs = (name: RegisteredGardenName): string[] =>
+    name === "machine-judge" && gardenContextFor(name).opsCatalog?.()?.outcome === "ok" ? [GARDEN_OPS_CACHE_FLAG] : [];
+  const gardenPassSpawn: GardenPassSpawn = (name, args, signal) =>
+    boundedPassSpawn(name, [...args, ...registeredGardenTargetArgs(name, target), ...opsCacheArgs(name)], signal);
   const gardenerRuntime = createGardenerRuntimeWriter({ stateDir: join(config.root, "state"), repository: `${target.owner}/${target.repo}`,
     daemonRunId: runId, codeSha: daemonLoadedCodeSha, log,
     gardens: REGISTERED_GARDEN_NAMES.map((name) => ({ name, enabled: registeredGardenEnabled(name, target.isSelf),
@@ -3034,6 +3059,7 @@ export async function daemonCommand(
       reloadPlanForFixImpl: () => activePlanRef.current,
       opsCatalogForContract: { get repository() { return opsSourceRepository; }, current: currentOpsCatalog },
     };
+    judgeOpsFeed.view = sweepTaskReaders.opsCatalogForContract;
     const buildSweepHook: DaemonSweepHookBuilder = (...args) => {
       const sweep: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> =
         (deps.buildSweepHook ?? daemonDefaultBuildSweepHook)(...args);
