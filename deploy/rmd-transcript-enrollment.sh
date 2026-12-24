@@ -43,7 +43,7 @@ mode="${1:-}"
 case "$mode" in report|enroll|verify) shift ;; *) usage ;; esac
 store="" label="" archive_root="" group=rmd-transcripts writer_uid=1000 container_store="" proc=/proc
 host_launch="" container_launch="" rollback="" runtime_expect="" ttl=900 boot_file=/proc/sys/kernel/random/boot_id
-want_mode=2770
+want_mode=2770 claim_held=0 PROBE_TIMEOUT="${RMD_ENROLLMENT_PROBE_TIMEOUT:-30}"
 aliases=() containers=() cgroups=()
 while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || usage
@@ -72,6 +72,7 @@ done
 [[ "$store" == /?* ]] || usage
 [[ "$ttl" =~ ^[0-9]+$ ]] && [ "$ttl" -ge 1 ] && [ "$ttl" -le "$MAX_TTL" ] || usage
 [[ "$writer_uid" =~ ^[0-9]+$ ]] || usage
+[[ "$PROBE_TIMEOUT" =~ ^[0-9]+$ ]] && [ "$PROBE_TIMEOUT" -ge 1 ] || usage
 [[ "$want_mode" =~ ^[0-7]{4}$ ]] || usage
 if [ "$mode" != report ]; then
   [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "$archive_root" == /?* ]] || usage
@@ -245,13 +246,24 @@ check_access() {
   done
   [ "$ok" = 1 ] && check raw ok "host and ${#containers[@]} container(s) refuse a raw open"
   # Guarded access is the other half: a fence that blocks the writers too is not the rollout.
+  # The real launcher takes the store's SHARED lock on its own descriptor, which an exclusive claim
+  # held here would block forever. So an enrollment eases its claim to shared for the probes only
+  # (a shared claim still excludes the archiver, which needs the exclusive lock) and must win the
+  # exclusive claim back, without waiting, before any later fact or the receipt: a writer that
+  # slipped in meanwhile still holds a shared lock, the regain fails and the store stays ineligible.
   ok=1
-  out="$(setpriv --reuid="$writer_uid" --regid="$gid" --groups="$gid" -- "$host_launch" "$store" bash -c "$OPEN_PROBE" _ "$sentinel" 2>&1)"
+  if [ "$claim_held" = 1 ] && ! flock -n -s 6; then
+    check guarded fail "the exclusive claim could not be eased to the shared one the launcher takes"; return
+  fi
+  out="$(CLAUDE_CONFIG_DIR="$store" timeout -k 5 "$PROBE_TIMEOUT" setpriv --reuid="$writer_uid" --regid="$gid" --groups="$gid" -- "$host_launch" "$store" bash -c "$OPEN_PROBE" _ "$sentinel" 6<&- 2>&1)"
   case "$out" in *RMD-SENTINEL-OPENED*) ;; *) check guarded fail "host: the guarded writer could not open the sentinel: ${out:-no output}"; ok=0 ;; esac
   for c in ${containers[@]+"${containers[@]}"}; do
-    out="$(docker exec -u "$writer_uid:$gid" "$c" "$container_launch" "$container_store" bash -c "$OPEN_PROBE" _ "$container_store/$SENTINEL_NAME" 2>&1)"
+    out="$(timeout -k 5 "$PROBE_TIMEOUT" docker exec -u "$writer_uid:$gid" "$c" "$container_launch" "$container_store" bash -c "$OPEN_PROBE" _ "$container_store/$SENTINEL_NAME" 6<&- 2>&1)"
     case "$out" in *RMD-SENTINEL-OPENED*) ;; *) check guarded fail "container $c: the guarded writer could not open the sentinel: ${out:-no output}"; ok=0 ;; esac
   done
+  if [ "$claim_held" = 1 ] && ! flock -n -E 73 -x 6; then
+    check guarded fail "the exclusive claim could not be regained after the probes: a writer holds the store"; ok=0
+  fi
   [ "$ok" = 1 ] && check guarded ok "host and ${#containers[@]} container(s) open the sentinel through the launcher"
 }
 # --- the rollback must verify before any live receipt ------------------------------------------
@@ -267,10 +279,11 @@ verify_all() {
   check_group
   check_mode_and_acl
   check_launch
-  check_cgroups
-  check_descriptors
   check_runtime
   check_access
+  # After the probes, so a process they or a racing writer left behind is seen under the regained claim.
+  check_cgroups
+  check_descriptors
   check_rollback
 }
 
@@ -345,6 +358,7 @@ flock -n -E 73 6 || rc=$?
 if [ "$rc" != 0 ]; then echo "enroll refused: the exclusive claim on the store is not available ($rc)" >&2; exit 75; fi
 if [ "$store/$LOCK_NAME" -ef /dev/fd/6 ] && ids2="$(enrollment_ids)" && [ "$ids2" = "$ids" ]; then :
 else echo 'enroll refused: the claimed lock is not the provisioned one' >&2; exit 75; fi
+claim_held=1
 
 verify_all
 report_scope

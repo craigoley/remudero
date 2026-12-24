@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -33,6 +33,10 @@ const SHIMS: Record<string, string> = {
   setpriv: [
     'echo "setpriv $*" >> "$TEST_FAKE/calls.log"',
     'for a in "$@"; do [ "$a" = --reuid=65534 ] && { cat "$TEST_FAKE/raw-host"; exit 0; }; done',
+    // What an archiver would see while the guarded writer runs: its exclusive claim must be refused.
+    'flock -n -E 73 "$TEST_LOCK" true; echo "guarded-claim $?" >> "$TEST_FAKE/calls.log"',
+    // With TEST_REAL_WRITER the approved launcher itself runs, as the real setpriv would run it.
+    'if [ -n "${TEST_REAL_WRITER:-}" ]; then while [ "$1" != -- ]; do shift; done; shift; exec "$@"; fi',
     'cat "$TEST_FAKE/guarded-host"',
   ].join("\n"),
   docker: [
@@ -46,7 +50,15 @@ const SHIMS: Record<string, string> = {
     'user=""; if [ "$1" = -u ]; then user="$2"; shift 2; fi',
     "shift",
     'if [ "$1" = sha256sum ]; then echo "$(cat "$TEST_FAKE/container-sha")  $3"; exit 0; fi',
-    'if [ "$user" = 65534:65534 ]; then cat "$TEST_FAKE/raw-container"; else cat "$TEST_FAKE/guarded-container"; fi',
+    'if [ "$user" = 65534:65534 ]; then cat "$TEST_FAKE/raw-container"; exit 0; fi',
+    'flock -n -E 73 "$TEST_LOCK" true; echo "guarded-claim $?" >> "$TEST_FAKE/calls.log"',
+    // A writer that starts while the guarded probe runs takes the shared lock on its own descriptor.
+    'if [ -f "$TEST_FAKE/sneak" ]; then',
+    '  (flock -s "$TEST_LOCK" sh -c \': > "$TEST_FAKE/sneaked"; sleep 4\' >/dev/null 2>&1 </dev/null &)',
+    '  for _ in $(seq 100); do [ -f "$TEST_FAKE/sneaked" ] && break; sleep 0.05; done',
+    "fi",
+    'if [ -n "${TEST_REAL_WRITER:-}" ]; then exec "$@"; fi',
+    'cat "$TEST_FAKE/guarded-container"',
   ].join("\n"),
 };
 
@@ -110,6 +122,17 @@ function setup(t: TestContext) {
   const receipt = join(archive, "active", "enrollment-receipt");
   const calls = () => readFileSync(join(fake, "calls.log"), "utf8");
   return { root, store, lock, probes, fake, put, fakeStat, run, runtime, receipt, archive, proc, cgroup, bootFile, rollback, args, env, calls };
+}
+
+// Hold the store's exclusive lock in another process and return only once that process says it has it.
+// Probing the lock to find out would itself take it for a moment and make the holder's own -n fail.
+async function holdLock(t: TestContext, lock: string): Promise<void> {
+  const holder = spawn("flock", ["-n", lock, "sh", "-c", "echo held; exec sleep 30"], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => { try { process.kill(-holder.pid!, "SIGKILL"); } catch { /* already gone */ } });
+  await new Promise<void>((resolve, reject) => {
+    holder.stdout!.once("data", () => resolve());
+    holder.once("exit", () => reject(new Error("the lock holder exited without taking the lock")));
+  });
 }
 
 function listing(dir: string): string[] {
@@ -289,16 +312,51 @@ test("W1-T15451 criterion 3: a caller that is not root publishes nothing", linux
 test("W1-T15451 criterion 3: a store whose exclusive claim is held by a writer gets no receipt", linux, async (t) => {
   const s = setup(t);
   const runtime = s.runtime();
-  const holder = spawn("flock", ["-n", s.lock, "sleep", "30"], { detached: true, stdio: "ignore" });
-  t.after(() => { try { process.kill(-holder.pid!, "SIGKILL"); } catch { /* already gone */ } });
-  for (let i = 0; i < 100; i++) {
-    const probe = spawnSync("flock", ["-n", "-E", "73", s.lock, "true"]);
-    if (probe.status === 73) break;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
+  await holdLock(t, s.lock);
   const r = s.run("enroll", ["--runtime", runtime]);
   assert.equal(r.status, 75, r.out + r.err);
   assert.match(r.err, /the exclusive claim on the store is not available/);
+  assert.equal(existsSync(s.receipt), false);
+});
+
+// The approved launcher itself, not a stand-in, opens the sentinel on the host and in each container.
+const realWriter = (s: ReturnType<typeof setup>): NodeJS.ProcessEnv => ({ TEST_REAL_WRITER: "1", CLAUDE_CONFIG_DIR: s.store });
+const realWriterArgs = (s: ReturnType<typeof setup>): string[] => ["--container-store", s.store, "--container-launch", writer];
+
+test("W1-T15451 criterion 3: enrollment through the real shared-lock writer publishes a receipt and keeps the archiver out", linux, (t) => {
+  const s = setup(t);
+  const runtime = s.runtime();
+  s.put("calls.log", "");
+  // The launcher blocks on the store's shared lock, so a claim held exclusively by enrollment would hang here.
+  const r = s.run("enroll", ["--runtime", runtime, ...realWriterArgs(s)], realWriter(s));
+  assert.equal(r.status, 0, r.out + r.err);
+  assert.match(r.out, /^CHECK guarded ok host and 2 container\(s\) open the sentinel through the launcher$/m);
+  assert.match(r.out, /^RESULT enrolled: receipt /m);
+  assert.equal(existsSync(s.receipt), true);
+  // While each guarded writer ran, an exclusive claim (the archiver's) was still refused.
+  const claims = s.calls().split("\n").filter((l) => l.startsWith("guarded-claim"));
+  assert.deepEqual(claims, ["guarded-claim 73", "guarded-claim 73", "guarded-claim 73"]);
+  // The claim was won back before the receipt: a probe taken after enrollment finds it free again.
+  assert.equal(spawnSync("flock", ["-n", "-E", "73", s.lock, "true"]).status, 0);
+});
+
+test("W1-T15451 criterion 3: a writer that starts during the guarded probe costs the store its receipt", linux, (t) => {
+  const s = setup(t);
+  const runtime = s.runtime();
+  s.put("sneak", "");
+  const r = s.run("enroll", ["--runtime", runtime, ...realWriterArgs(s)], realWriter(s));
+  assert.equal(r.status, 1, r.out + r.err);
+  assert.match(r.out, /^CHECK guarded fail the exclusive claim could not be regained after the probes/m);
+  assert.match(r.out, /^RESULT ineligible \(\d+ failed\): no receipt written$/m);
+  assert.equal(existsSync(s.receipt), false);
+});
+
+test("W1-T15451 criterion 3: a report does not hang on a store whose exclusive claim is held", linux, async (t) => {
+  const s = setup(t);
+  await holdLock(t, s.lock);
+  const r = s.run("report", realWriterArgs(s), { ...realWriter(s), RMD_ENROLLMENT_PROBE_TIMEOUT: "1" });
+  assert.equal(r.status, 1, r.out + r.err);
+  assert.match(r.out, /^CHECK guarded fail host: the guarded writer could not open the sentinel/m);
   assert.equal(existsSync(s.receipt), false);
 });
 
@@ -394,7 +452,6 @@ test("W1-T15451 criterion 3: a receipt is rejected once expired, moved to anothe
   assert.match(s.run("verify").out, /receipt missing or malformed/);
   rmSync(s.receipt);
   assert.match(s.run("verify").out, /receipt missing or malformed/);
-  chmodSync(join(s.root, "elsewhere"), 0o600);
 });
 
 test("W1-T15451 criterion 3: a receipt is not published when its atomic write fails", linux, (t) => {
