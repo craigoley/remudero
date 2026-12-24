@@ -312,7 +312,7 @@ import {
 import { withTempDir } from "./tmp.js";
 import { parseReviewDecisionRecord, recordedDecisionRefusal, REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG } from "./review-record.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
-import { ORPHANED_REVIEW_OWNER_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
+import { ORPHANED_REVIEW_OWNER_SILENCE_MS, UNSEEN_REVIEW_CLAIM_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
 import type { PlanLintOutcome, SuiteRegistryTarget } from "./review.js";
 import type {
@@ -9000,7 +9000,8 @@ function deliveredFailureView(
   return {
     view: { ...pr, reviewState: "failure", unmetCriteria, reviewSummary: typeof summary === "string" && summary !== "" ? summary : undefined,
       reviewPendingSince: undefined, reviewPendingOwnerDead: undefined, reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined,
-      reviewPendingOwnerPidProven: undefined, reviewPendingOwnerRunId: undefined, reviewPendingStatusRunId: undefined },
+      reviewPendingOwnerPidProven: undefined, reviewPendingOwnerRunId: undefined, reviewPendingStatusRunId: undefined,
+      reviewPendingUnseenHere: undefined },
     row,
   };
 }
@@ -10528,6 +10529,9 @@ export interface OpenPrView {
   /** W1-T14035 — the run that published the live `remudero-review` status (tick-read-worker's reviewPendingStatusRunId);
    *  absent when unknown. Evidence only: the producer sets `reviewPendingOwnerDead` only when it equals the judged run. */
   reviewPendingStatusRunId?: string;
+  /** W1-T18701 — the live claim names a run this machine's ledger has no row of: a review on another machine, which renews
+   *  its claim while it runs. */
+  reviewPendingUnseenHere?: true;
   /** The pending post's GitHub id, corroborated by status history. */
   reviewPendingStatusId?: number;
   /** The combined status and another GitHub read disagree about the pending post. */
@@ -15653,6 +15657,13 @@ function reviewPendingAgeMinutes(pr: OpenPrView, now: number): number | undefine
   return (now - parsed) / 60_000;
 }
 
+/** How long a pending review is trusted. W1-T18701: a claim from another machine is renewed there while its review runs, so
+ *  one that falls silent is given up sooner than the ceiling. */
+function reviewPendingLimitMinutes(pr: OpenPrView, policy: SweepPolicy): number {
+  return pr.reviewPendingUnseenHere === true ? Math.min(policy.pendingCeilingMinutes, UNSEEN_REVIEW_CLAIM_SILENCE_MS / 60_000)
+    : policy.pendingCeilingMinutes;
+}
+
 /** W1-T913 — is a currently-PENDING review old enough that the sweep should stop trusting it and
  *  offer this head to the post-review lane again? Reuses `policy.pendingCeilingMinutes` rather than
  *  a second threshold that could drift. UNDATED READS STALE — the OPPOSITE direction from the
@@ -15662,7 +15673,7 @@ function reviewPendingIsStale(pr: OpenPrView, policy: SweepPolicy, now: number):
   // W1-T14872 (invariant live-claim-waits): a claim whose reviewer still beats is never stale, however old.
   if ((pr as SweepPrView).reviewPendingHeartbeatFresh !== undefined) return false;
   const age = reviewPendingAgeMinutes(pr, now);
-  return age === undefined || age >= policy.pendingCeilingMinutes;
+  return age === undefined || age >= reviewPendingLimitMinutes(pr, policy);
 }
 
 /** W1-T1018 — the ELAPSED-TIME BACKOFF replacing permanent cessation: has enough wall-clock time
@@ -16925,7 +16936,7 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
         const age = reviewPendingAgeMinutes(pr, now);
         return (
           `checks green, remudero-review pending ${age !== undefined ? `${Math.floor(age)}m` : "for an undated interval"} ` +
-          `(>= ${policy.pendingCeilingMinutes}m ceiling, or unreadable) — treating the stuck pending as ` +
+          `(>= ${reviewPendingLimitMinutes(pr, policy)}m ceiling, or unreadable) — treating the stuck pending as ` +
           `unattended and re-running the review lane on #${pr.prNumber}`
         );
       }
@@ -16948,7 +16959,7 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
       const fresh = (pr as SweepPrView).reviewPendingHeartbeatFresh;
       return (
         `checks green, remudero-review pending ${age !== undefined ? `${Math.floor(age)}m` : "0m"} ` +
-        (fresh !== undefined ? `and its reviewer's ${fresh}` : `(< ${policy.pendingCeilingMinutes}m ceiling)`) +
+        (fresh !== undefined ? `and its reviewer's ${fresh}` : `(< ${reviewPendingLimitMinutes(pr, policy)}m ceiling)`) +
         " — a review is already in flight, waiting"
       );
     },
@@ -24458,11 +24469,11 @@ export async function buildFixProgressInputWithHostedProofs(
   }
 }
 
-/** W1-T10818: a view that did not read the posted gates (`rmd fix`, an adopted head) gives the judge the plain list. */
-const pendingForJudge = (pr: OpenPrView): string[] | undefined => pr.judgePendingChecks ?? pr.pendingRequiredChecks;
+/** W1-T10818: a view that did not read the posted gates (an adopted head) gives the judge the plain list. */
+export const pendingForJudge = (pr: OpenPrView): string[] | undefined => pr.judgePendingChecks ?? pr.pendingRequiredChecks;
 
 /** W1-T10067: a `fix.progress_judged` row names the checks its input saw unreported. */
-const pendingChecksField = (input: { pendingChecks?: string[] }) => input.pendingChecks ? { pending_checks: input.pendingChecks } : {};
+export const pendingChecksField = (input: { pendingChecks?: string[] }) => input.pendingChecks ? { pending_checks: input.pendingChecks } : {};
 
 /** W1-T9297: a `fix.progress_judged` row records whether failure evidence was supplied, and how many checks it covered. */
 const failureEvidenceField = (input: { failureEvidence?: { supplied: boolean; checks?: readonly unknown[] };
@@ -42392,6 +42403,8 @@ export interface EscalationReconcileCandidate {
    *  today's close path byte-identical. */
   askType?: AskType;
   condition?: EscalationConditionEvidence;
+  /** W1-T18684: the task's own record says it was withdrawn or retired, and the issue asks only about that task. */
+  retirement?: TaskRetirementEvidence;
   /** The referent's state, derived by the caller via the #737/#741-corrected deriveStatus. */
   derived: {
     merged: boolean;
@@ -42492,6 +42505,40 @@ export interface EscalationConditionEvidence {
   personReplied?: boolean;
 }
 
+/** W1-T18684: why a question about a withdrawn or retired task has nothing left to decide. */
+export interface TaskRetirementEvidence {
+  reason: "withdrawn" | "retired";
+  supersededBy?: string;
+  /** True when any person commented on the issue, or the comments were not read. */
+  personReplied?: boolean;
+}
+
+/** Whether an escalation asks about `taskId` and nothing else, read off its title: `[CLASS] <id>: <id> ...` with no other
+ *  task id and no link. A title that leads with a pull request asks about that pull request, whoever built it. */
+export function escalationAsksOnlyAboutTask(title: string | undefined, taskId: string): boolean {
+  const [, referent, summary = ""] = /^\[[^\]]+\] ([A-Za-z0-9-]+): (.+)$/s.exec(title ?? "") ?? [];
+  if (referent !== taskId || /^[A-Za-z0-9-]+/.exec(summary)?.[0] !== taskId || summary.includes("://")) return false;
+  return [...summary.matchAll(/\b[A-Z][A-Z0-9]*-T\d+\b/g)].every((id) => id[0] === taskId);
+}
+
+/** The retirement that settles an escalation: the record says so, nobody replied, and the task's own state is no answer. */
+export function escalationTaskRetired(c: EscalationReconcileCandidate): TaskRetirementEvidence | undefined {
+  if (c.derived.merged || c.derived.closed || c.derived.indeterminate) return undefined;
+  return c.retirement?.personReplied === false ? c.retirement : undefined;
+}
+
+/** The close comment for {@link escalationTaskRetired}: names the task, what its record says and its successor. */
+export function renderTaskRetiredCloseComment(c: EscalationReconcileCandidate, retired: TaskRetirementEvidence): string {
+  const successor = retired.supersededBy === undefined ? "" : ` Its record names **${retired.supersededBy}** as the task that takes over.`;
+  return [
+    `Closed by the escalation-lifecycle reconciler (W1-T18684): the task was ${retired.reason}.`,
+    "",
+    `The plan record of **${c.taskId}** says \`retirement: ${retired.reason}\`, so it is not built and this question has nothing left to decide.${successor}`,
+    "",
+    "_Nobody answered this question here. If the task should come back, change its record; if the question still stands, reopen it._",
+  ].join("\n");
+}
+
 /** The checks a metadata-only clarification escalation names, or undefined when they cannot be read exactly. */
 export function escalationNamedChecks(body: string | undefined): string[] | undefined {
   const lists = [...(body ?? "").matchAll(/metadata-only required checks (.+?) need title\/body repair/g)].map((m) => m[1]!);
@@ -42558,7 +42605,8 @@ export async function runEscalationReconcile(
     }
     // STILL LIVE: the referent is neither merged nor closed-without-merging — leave the escalation untouched (an open PR, or a task with no PR yet, is a live decision).
     const cleared = escalationConditionCleared(c);
-    if (!c.derived.merged && !c.derived.closed && !cleared) {
+    const retired = cleared ? undefined : escalationTaskRetired(c);
+    if (!c.derived.merged && !c.derived.closed && !cleared && !retired) {
       results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
       continue;
     }
@@ -42577,6 +42625,7 @@ export async function runEscalationReconcile(
     // Action-typed and untyped (the legacy pre-W1-T346 corpus) issues keep today's comment.
     const comment = cleared
       ? renderConditionClearedCloseComment(c, cleared)
+      : retired ? renderTaskRetiredCloseComment(c, retired)
       : c.askType === "question" ? renderMootedCloseComment(c) : renderReconcileCloseComment(c);
     try {
       await deps.closeIssue(c.issueUrl, comment);
@@ -42591,7 +42640,7 @@ export async function runEscalationReconcile(
       continue;
     }
     // W1-T162: name the resolution kind in the ledger too, not just the GitHub comment — "merged" (or a task credited via correction) vs. "closed" (closed without merging).
-    const resolution = c.derived.merged ? "merged" : c.derived.closed ? "closed" : "condition-cleared";
+    const resolution = c.derived.merged ? "merged" : c.derived.closed ? "closed" : retired ? "task-retired" : "condition-cleared";
     const prUrl = cleared ? cleared.prUrl : c.derived.prUrl;
     const prNumber = cleared ? cleared.prNumber : c.derived.prNumber;
     appendLine(deps.ledgerPath, {
@@ -42604,6 +42653,7 @@ export async function runEscalationReconcile(
       pr_number: prNumber,
       source: c.derived.source,
       ...(cleared ? { head_sha: cleared.head, checks: cleared.checks } : {}),
+      ...(retired ? { retirement: retired.reason } : {}),
     });
     log("sweep.escalation_closed", {
       issue_url: c.issueUrl,

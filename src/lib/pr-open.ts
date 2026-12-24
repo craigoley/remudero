@@ -17,7 +17,7 @@ import { loadPlan, type AcceptanceCriterion } from "./plan.js";
 import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { isIdenticalPrOpenRefusal, taskIdFromRunBranch } from "./status.js";
-import { STALE_PROOF_AMENDMENT_STEP } from "./refusal-amendment.js";
+import { FINISHED_BUILD_KEPT_NOTE, STALE_PROOF_AMENDMENT_STEP } from "./refusal-amendment.js";
 import {
   acceptanceAuthorTimeCheck,
   acceptanceBlockDiagnostics,
@@ -404,7 +404,8 @@ export function recordRefusedPrOpen(
     summary: `${at.taskId}: a filed proof already passes at the merge base, so branch ${at.branch} cannot open a PR`,
     detail:
       `The run pushed branch \`${at.branch}\` (head ${at.headSha}), then the PR opener refused it:\n\n${err.message}\n\n` +
-      "The branch is kept on origin. The worker cannot edit its own task's proof (Rule 15), so a rebuild would be refused the same way." +
+      "The branch is kept on origin. The worker cannot edit its own task's proof (Rule 15), so a rebuild would be refused the same way. " +
+      `Change only the proof: ${FINISHED_BUILD_KEPT_NOTE}.` +
       commentOnlyNote + editedTestNote + proposalNote,
     options: [
       { label: "amend-proof", detail: amendDetail },
@@ -466,7 +467,7 @@ function escalateRepeatedRefusal(
       `The run pushed branch \`${at.branch}\` (head ${at.headSha}), then the PR opener refused it for the same reason as ` +
       `the task's previous build (branch \`${String(at.previousRefusal?.branch ?? "unknown")}\`):\n\n${err.message}\n\n` +
       `The branch is kept on origin. ${at.taskId} is not built again until its record changes, because two builds of the same ` +
-      "record met the same refusal.",
+      `record met the same refusal. Change only the proof if you can: ${FINISHED_BUILD_KEPT_NOTE}.`,
     options: [
       { label: "amend-proof", detail: `amend ${at.taskId}'s proof \`${err.refusedProof?.proof ?? ""}\` in a plan-only PR to one its build can satisfy.` },
       { label: "retire-task", detail: `retire ${at.taskId} if no build can satisfy that criterion.` },

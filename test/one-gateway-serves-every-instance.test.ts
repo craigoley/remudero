@@ -308,7 +308,7 @@ test("an instance whose state is unreadable answers unavailable with the reason"
     assert.equal((await post(url, "/v1/i/console/control/pause")).status, 503, "a control on an unavailable instance writes nothing");
 
     // A state directory that disappears after startup is noticed per request.
-    rmSync(join(stateBase, "site", "state"), { recursive: true, force: true });
+    await removeWhileWritten(join(stateBase, "site", "state"));
     const gone = await get(url, "/v1/i/site/status");
     assert.equal(gone.status, 503);
     assert.match(String(gone.body.reason), /state directory .*site.*unreadable: ENOENT/);
@@ -689,7 +689,7 @@ test("W1-T6012: a rewritten ledger cannot resurrect events from its previous rec
 // W1-T12126: private host fixtures exercise the shipped launcher, never a live Docker daemon.
 import { repoRoot as foreignReposRepoRoot } from "#test/helpers/repo-root.js";
 import { realpathSync as foreignReposRealpath } from "node:fs";
-import { ownedFixtureDir, type FixtureScope } from "#test/helpers/owned-fixture-dir.js";
+import { ownedFixtureDir, removeWhileWritten, type FixtureScope } from "#test/helpers/owned-fixture-dir.js";
 
 function foreignGatewayLauncher(t: { after: (fn: () => void) => void }, options: {
   legacy?: boolean; scratch?: boolean; replace?: boolean;

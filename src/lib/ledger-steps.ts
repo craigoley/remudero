@@ -710,6 +710,33 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["state", "pass"],
   },
   {
+    step: "fleet_standard.report",
+    meaning: "The self flow pass compared every live registered repository with docs/fleet-standard.md. It names each repository's " +
+      "gaps, what GitHub did not show (`unknown`, never a gap) and the points it excepts on purpose.",
+    writer: ["runFleetStandardPass"],
+    outcomes: ["met", "gaps"],
+  },
+  {
+    step: "fleet_standard.unread",
+    meaning: "A registered repository could not be read. Its earlier gaps stand, and it is tried again within the hour.",
+    writer: ["runFleetStandardPass"],
+    outcomes: ["unread"],
+  },
+  {
+    step: "fleet_standard.notice",
+    meaning: "The one notice that lists every gap was raised, or closed because no gap is left or a newer list replaces it. " +
+      "`undelivered`: the open notices could not be read, so it is raised again within the hour.",
+    writer: ["runFleetStandardPass"],
+    outcomes: ["raised", "closed", "undelivered"],
+  },
+  {
+    step: "fleet_standard.failed",
+    meaning: "The check itself failed: `state` is a damaged state file, which is started anew, and `pass` is a pass that threw, " +
+      "for example on a registry it could not parse.",
+    writer: ["runFleetStandardPass", "flowGardenPass"],
+    outcomes: ["state", "pass"],
+  },
+  {
     step: "flow.open_repair_ages",
     meaning:
       "The daily flow pass read the open pull requests whose checks are red or whose branch conflicts. " +

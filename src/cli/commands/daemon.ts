@@ -58,6 +58,7 @@ import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/i
 import { censusRunDirs } from "../../lib/run-child-contract.js";
 import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent, plannedSequence, resolveReleasedIds, runDrain, targetPlanRevisionStore, type DrainDeps, type MergedSet, type OpenPrCheck } from "../../lib/drain.js";
 import { bootstrapConfirmed, fileTargetJobStore, ghProductBuildTarget, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
+import { playReportIntake, type PlayReportsOptions } from "../../lib/play-reports.js";
 import { productNotesPlanner, productNotesRunRecorded, type ProductNotesPlannerOptions } from "../../lib/product-notes.js";
 import { gardenPrState } from "../../lib/gardener.js";
 import { drainedQueuePlanner, findRegisteredProduct, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
@@ -190,6 +191,7 @@ export function daemonDrainedQueueDeps(ctx: {
   /** Test seams for the product operation's GitHub reads; production omits them. */
   operation?: Partial<ProductPlanOperationOptions>;
   prState?: ProductNotesPlannerOptions["prState"];
+  plays?: Partial<PlayReportsOptions>;
 }): Pick<DaemonDeps, "drainedQueuePlan" | "planProductNotes"> {
   const { target } = ctx;
   if (target.isSelf || target.dryRun || ctx.explicitPlan) return {};
@@ -213,12 +215,24 @@ export function daemonDrainedQueueDeps(ctx: {
   });
   const stateDir = join(ctx.root, "state");
   const expand = ctx.expandGateway(planExpandSpawn());
+  const planNotes = productNotesPlanner({
+    repository, stateDir, checkout: ctx.checkout, ledgerPath: ctx.ledgerPath, gateway: ctx.gateway, otherGateways: [expand],
+    prState: ctx.prState ?? ((prUrl) => gardenPrState(target.owner, target.repo, prUrl, ghJsonAsync)),
+  });
+  // W1-T18667: what the fleet saw when it played this game becomes a note too, looked at after everything a person asked.
+  const readPlays = playReportIntake({
+    repository, stateDir, readJson: (args) => ghJsonAsync(args), startPlay: (args) => ghTextAsync(args),
+    readZip: async (args) => Buffer.from(await ghTextAsync(args, { encoding: "latin1" }), "latin1"),
+    log: (step, extra) => appendLedger(ctx.ledgerPath, { run_id: `plays-${target.repo}`, task_id: "DAEMON", step, lane: "daemon", ...extra }),
+    ...ctx.plays,
+  });
   return {
     // W1-T18324: the operator's notes on this product, planned even while other tasks are queued.
-    planProductNotes: productNotesPlanner({
-      repository, stateDir, checkout: ctx.checkout, ledgerPath: ctx.ledgerPath, gateway: ctx.gateway, otherGateways: [expand],
-      prState: ctx.prState ?? ((prUrl) => gardenPrState(target.owner, target.repo, prUrl, ghJsonAsync)),
-    }),
+    planProductNotes: async (tick) => {
+      const nextLookMs = await readPlays();
+      const report = await planNotes(tick);
+      return report.outcome === "none" && nextLookMs !== undefined ? { ...report, dueAtMs: nextLookMs } : report;
+    },
     drainedQueuePlan: drainedQueuePlanner({
       repository, stateDir, notesRunRecorded: () => productNotesRunRecorded(stateDir), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
       findProduct: () => findRegisteredProduct(ctx.root, ctx.operatorUserIds().map((id) => `operator:${id}`), repository),
