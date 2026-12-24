@@ -314,6 +314,12 @@
       "grepHint": "W1-T17015 authoritative record search"
     },
     {
+      "path": "docs/audits/w1-t17136-operator-transcript-recovery.md",
+      "title": "W1-T17136 operator transcript recovery",
+      "summary": "Run W1-T17136-1797865965368, run head 7633f0d58ee71f3d1b42bf2ff720e5d4fcb95691.",
+      "grepHint": "W1-T17136 operator transcript recovery"
+    },
+    {
       "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
       "title": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run",
       "summary": "GitHub records both cited Actions runs for PR #21229 as failures.",
@@ -1674,6 +1680,12 @@
       "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
       "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
+    },
+    {
+      "path": "docs/recon/codeql-useless-assignment-to-local.md",
+      "title": "Alert inventory for js/useless-assignment-to-local",
+      "summary": "W1-T18219, written 2026-12-23 against source commit `8c69387422`.",
+      "grepHint": "Alert inventory for js/useless-assignment-to-local"
     },
     {
       "path": "docs/recon/direct-merge-update-failed-causes.md",
