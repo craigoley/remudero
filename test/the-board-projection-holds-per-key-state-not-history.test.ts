@@ -28,7 +28,7 @@ import { createLedgerProjector, openProjectorReadModel, type LedgerProjector } f
 import { createNowView, type NowViewContext, type NowViewData, type NowViewOptions } from "#src/lib/now-view.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { acquireLease, type ReadModelDb, type ReadModelLease } from "#src/lib/read-model-db.js";
-import { computeBoardSnapshot } from "#src/lib/board.js";
+import { computeBoardSnapshot, feedRecentActivity, recentActivityEntries, savedRecentActivity, type BoardDeps } from "#src/lib/board.js";
 import { projectPlan, type GitHub, type PrRef } from "#src/lib/status.js";
 import { onReadModelClose, readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
 
@@ -584,6 +584,11 @@ function savedState(w: World, board: BoardProjection): unknown {
     : Array.isArray(v) ? v.map(plain) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === "ord" ? (x as number[])[0] : plain(x)])) : v;
   return plain(state);
 }
+/** The plan and GitHub after a sleep in which no row arrived: a task was filed that rows already name, one was withdrawn,
+ *  one was renamed, and a pull request has a new title. */
+const MOVED_TASKS = [...IDS.filter((id) => id !== "W1-T5"), "W1-T8"].map((id) => ({ ...task(id), title: id === "W1-T4" ? "renamed" : `task ${id}` }));
+const MOVED_PLAN: Plan = { tasks: MOVED_TASKS, byId: new Map(MOVED_TASKS.map((one) => [one.id, one])) };
+const MOVED_GATEWAY = { ...GATEWAY, prByRef: (ref: number | string) => { const pr = GATEWAY.prByRef(ref); return pr && { ...pr, title: `${pr.title} again` }; } } as GitHub;
 /** Rows that arrive after a save: live rows, the next day's, a row older than every saved one, and a worker's stand-in. */
 function whileAsleep(): Row[] {
   return [
@@ -621,12 +626,12 @@ test("W1-T18574 criterion 1: a resumed board reads only the rows added since it 
 test("W1-T18574 criterion 2: a resumed board holds exactly what a full read of the same store holds", (t) => {
   const w = world(t, longLoad());
   drain(resuming(w).board);
-  const compare = (phase: string): void => {
-    const next = resuming(w);
+  const compare = (phase: string, over: Partial<BoardProjectionOptions> = {}): void => {
+    const next = resuming(w, over);
     drain(next.board);
     assert.ok(next.steps().includes("read_model.board_resumed"), `control: ${phase}: the board resumed`);
     w.db.exec("DROP TABLE board_resume");
-    const cold = resuming(w);
+    const cold = resuming(w, over);
     drain(cold.board);
     assert.ok(cold.steps().includes("read_model.board_not_resumed"), `control: ${phase}: the other board read in full`);
     assert.deepEqual(readable(next.board), readable(cold.board), phase);
@@ -644,6 +649,8 @@ test("W1-T18574 criterion 2: a resumed board holds exactly what a full read of t
   compare("a late row and a new day and week");
   w.set(NOW0 + 9 * DAY);
   compare("a week later with nothing new");
+  w.set(NOW0 + 9 * DAY + 60_000);
+  compare("another plan and other pull request titles, with nothing new", { readPlan: () => MOVED_PLAN, github: MOVED_GATEWAY, githubGeneration: () => "g2" });
 });
 
 test("W1-T18574 criterion 2: a now view resumed after a sleep shows what a view of every row shows", (t) => {
@@ -668,6 +675,39 @@ test("W1-T18574 criterion 2: a now view resumed after a sleep shows what a view 
     woken.save();
     assert.ok(said.includes("read_model.board_saved"), `${phase}: the view saved its fold when asked`);
   }
+});
+
+test("W1-T18574 criterion 2: a now view resumed under a changed plan, with no new row, shows what a full read shows", (t) => {
+  const w = world(t);
+  w.set(NOW0 + 15 * 60_000);
+  w.append(nextDay(NOW0 + 15 * 60_000));
+  const before = built(w, w.view());
+  const moved = { readPlan: () => MOVED_PLAN, github: () => ({ github: MOVED_GATEWAY, generation: "g2", source: { asOf: null, state: "fresh" as const } }) };
+  const said: string[] = [];
+  const resumed = built(w, w.view({ ...moved, log: (step) => void said.push(step) }));
+  assert.ok(said.includes("read_model.board_resumed"), "control: the view resumed");
+  w.db.exec("DROP TABLE board_resume");
+  const full = built(w, w.view(moved));
+  const names = (body: NowViewData, id: string): boolean => body.recent.entries.some((entry) => entry.taskId === id);
+  assert.deepEqual([names(before, "W1-T8"), names(before, "W1-T5")], [false, true], "control: the feed before the plan moved");
+  assert.deepEqual([names(full, "W1-T8"), names(full, "W1-T5")], [true, false], "control: a full read shows the filed task and not the withdrawn one");
+  assert.deepEqual(resumed, full);
+});
+
+test("W1-T18574 criterion 2: a saved feed keeps a filed task's entries behind many rows of unfiled ones", () => {
+  const event = (id: string, n: number): Row => ({ ts: at(NOW0 + n * 1_000), task_id: id, step: "verdict", verdict: "FAIL" });
+  const deps = (plan: Plan): BoardDeps => ({ plan, github: GATEWAY, ledgerPath: "" }) as unknown as BoardDeps;
+  const rows = [event("W1-T1", 0), ...Array.from({ length: 4_500 }, (_, n) => event(n % 10 === 0 ? "W1-T8" : `W1-T${900 + n}`, n + 1))];
+  const first = savedRecentActivity.create();
+  feedRecentActivity(deps(PLAN), first, rows);
+  const next = savedRecentActivity.create();
+  savedRecentActivity.load(next, structuredClone(savedRecentActivity.save(first)));
+  feedRecentActivity(deps(MOVED_PLAN), next, []);
+  const full = savedRecentActivity.create();
+  feedRecentActivity(deps(MOVED_PLAN), full, rows);
+  assert.equal(recentActivityEntries(full).length, 20, "control: a page of the filed task's entries");
+  assert.deepEqual(recentActivityEntries(next), recentActivityEntries(full));
+  assert.ok((savedRecentActivity.save(next) as { log: unknown[] }).log.length <= 2_000, "the saved feed stays bounded");
 });
 
 test("W1-T18574 criterion 3: a saved board that may not fit is not used, and the reason is logged", (t) => {

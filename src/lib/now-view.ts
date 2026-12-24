@@ -22,7 +22,6 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve as resolvePath } from "node:path";
 import {
   computeBoardSnapshot,
-  createRecentActivityCache,
   feedRecentActivity,
   savedRecentActivity,
   recentActivityEntries,
@@ -1532,7 +1531,7 @@ export function createNowView(opts: NowViewOptions): {
           // W1-T18574: the feed is folded from the same rows, so it is saved and resumed with them.
           resume: { code: savedRecentActivity.code(), save: () => savedRecentActivity.save(held.get(name)!.recent), load: (saved) => savedRecentActivity.load(held.get(name)!.recent, saved) },
         });
-        h = { db: b.db, board, opsMemo: createOpsProjectionMemo(), recent: createRecentActivityCache(), generation: -1, planKey: b.keys.plan, githubKey: b.keys.github, gateway: b.gateway!, at: b.now, healthAt: Number.NEGATIVE_INFINITY, decisionsKey: b.keys.decisions };
+        h = { db: b.db, board, opsMemo: createOpsProjectionMemo(), recent: savedRecentActivity.create(), generation: -1, planKey: b.keys.plan, githubKey: b.keys.github, gateway: b.gateway!, at: b.now, healthAt: Number.NEGATIVE_INFINITY, decisionsKey: b.keys.decisions };
         held.set(name, h);
       }
       Object.assign(h, { githubKey: b.keys.github, gateway: b.gateway, feed: depsOf(instance, b) });
@@ -1541,6 +1540,8 @@ export function createNowView(opts: NowViewOptions): {
       const timed = ran.get(name) ?? ran.set(name, {}).get(name)!;
       for (const [part, ms] of Object.entries(update.phases ?? {})) timed[`board.${part}`] = (timed[`board.${part}`] ?? 0) + ms;
       if (!update.caughtUp) return false;
+      // A plan that changed without a new row still names its tasks' retained entries: onIngest is not called for no rows.
+      feedRecentActivity(h.feed!, h.recent, []);
       b.boardNewestTs = b.state.newestTs;
       b.h = h;
       const rows = h.board.rows();
