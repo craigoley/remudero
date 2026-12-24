@@ -1,18 +1,13 @@
 /**
- * W1-T17930 — a passed, green pull request whose own files main changed is checked as the merge would land it: the merge
- * of its exact head with main's tip, type-checked, then every test either side changed and the suites nearest their sources.
- * Only a pass spares the branch update and the CI round behind it. This is not every suite in reach: for src/lib/sweep.ts
- * that is 4,194 suites and 417 minutes, longer than the round it would replace.
- * W1-T18270: when main changed the write-only ledger step baseline as well, its gate runs on the merged tree first.
+ * W1-T17930 — a passed, green pull request whose own files main changed is checked as the merge would land it: its exact
+ * head must merge with main's tip without a conflict, and the merged tree must type-check. No suite runs here (W1-T18362, the
+ * operator's decision): the 40-suite run never passed one, and main's own CI runs them all right after the merge.
+ * Only a pass spares the branch update and the CI round behind it.
+ * W1-T18270: when main changed the write-only ledger step baseline as well, its gate runs on the merged tree too.
  */
-import { rmSync, writeFileSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
-// @ts-expect-error a plain .mjs script with no declaration file.
-import { DEFAULT_MANIFEST_RELATIVE_PATH, DURATION_STALENESS_FACTOR, loadManifest, weightedDurationMs } from "../../scripts/test-tier-manifest.mjs";
-import { loopAvailableDeadline, systemClock } from "./clock.js";
+import { rmSync } from "node:fs";
+import { systemClock } from "./clock.js";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
-import { coverageNarrowSuites, nearestSuites, SCOPED_COVERAGE_SUITE_CEILING } from "./coverage-narrow.js";
 import { acquireDrainLock, DrainLockError, type DrainLockHandle } from "./drain-lock.js";
 import { RmdError } from "./errors.js";
 import { runStepsAsync, type Steps } from "./git-push.js";
@@ -20,7 +15,6 @@ import { originTipsSteps, type OriginTips } from "./merged-ratchet-verdict.js";
 import { distanceRefreshCause, onlyOwnFilesRefresh, planSafetyGitAsync, WRITE_ONLY_LEDGER_GATE_SCRIPT, type PlanSafetyGit } from "./plan-pr-merge-safety.js";
 import { proofChildEnv, proofSandboxArgv, proofSandboxStatus, type ProofSandboxStatus } from "./review.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { acquireTestSlotAsync, type TestSlotLease } from "./test-slot.js";
 import { makeTempDir } from "./tmp.js";
 import { linkWorktreeNodeModules } from "./worker.js";
 
@@ -29,14 +23,11 @@ export interface MergedHeadJudgement {
   verdict: "pass" | "refused" | "cannot-run" | "running";
   headSha: string;
   mainSha?: string;
-  suites?: number;
   /** The write-only ledger step gate's answer, when main changed its baseline too. */
   ledgerGate?: "pass" | "refused";
-  /** The source files either side changed whose importing suites did not all fit in the run. */
-  partlyTested?: string[];
   reason?: string;
   elapsedMs?: number;
-  /** W1-T18348: the pull request merged or closed while its suites ran, so there is no branch left to update. */
+  /** W1-T18348: the pull request merged or closed before its check answered, so there is no branch left to update. */
   ended?: true;
 }
 
@@ -56,11 +47,8 @@ export function registerMergedTreeTypecheck(typecheck: MergedTreeTypecheck): voi
 
 export interface MergedHeadPorts {
   sandbox?: () => ProofSandboxStatus;
-  slot?: (label: string, opts: { costMs: number }) => Promise<TestSlotLease>;
-  /** W1-T18348: whether the pull request has merged or closed, read from GitHub. Asked once for each new main head. */
+  /** W1-T18348: whether the pull request has merged or closed, read from GitHub. Asked when a check's turn comes after a wait, and before any answer but a pass. */
   pullRequestEnded?: () => Promise<boolean>;
-  /** How often main's head is read while the suites run. */
-  mainReadMs?: number;
 }
 
 const REASON_CAP = 600;
@@ -68,11 +56,8 @@ const OUTPUT_CAP_BYTES = 64 * 1024 * 1024;
 const WORKTREE_KIND = "merged-head";
 /** BACKSTOP: the gate took 37 s on a busy host (#23093); one that never ends must not hold the check's lock. */
 const LEDGER_GATE_TIMEOUT_MS = 10 * 60_000;
-/** One `git ls-remote` a minute, against a check that others wait on for up to 50 minutes (#23396). */
-const MAIN_READ_MS = 60_000;
-
 class NoAnswer extends RmdError {
-  constructor(message: string, readonly ended = false) {
+  constructor(message: string) {
     super("github", 1, message);
   }
 }
@@ -129,70 +114,6 @@ export async function mergedHeadMoved(clone: string, target: MergedHeadTarget, m
   }
 }
 
-/** A node test reporter that writes one line as each suite ends. The TAP report holds a finished suite back until every
- *  suite named before it has ended, so it cannot show progress. */
-const SUITE_ENDED_REPORTER = `data:text/javascript,${encodeURIComponent(
-  "export default async function* (events) { for await (const { type, data } of events) " +
-  "if (type === 'test:complete' && data.nesting === 0 && data.file?.endsWith(data.name)) yield data.name + '\\n'; }")}`;
-
-/**
- * W1-T18112 — stops a run in which no suite ends for `limitMs`. The suites' recorded costs come from CI runners, and a
- * full host runs a healthy suite several times slower, so the run as a whole has no limit. `ended` is the file the
- * reporter writes: its last write is the last suite's end.
- */
-function stopWithoutProgress(ended: string, limitMs: number, total: number): { signal: AbortSignal; stopped: () => string | undefined; stop: (why: string) => void; cancel: () => void } {
-  const controller = new AbortController();
-  let cancelled = false;
-  let reason: string | undefined;
-  let disarm = (): void => {};
-  const expire = async (): Promise<void> => {
-    let count = 0;
-    let quietMs = limitMs;
-    try {
-      count = (await readFile(ended, "utf8")).split("\n").length - 1;
-      if (count > 0) quietMs = systemClock.now() - (await stat(ended)).mtimeMs;
-    } catch (error) {
-      void error; // Reason: progress that cannot be read is no progress, so the run is stopped at this limit.
-    }
-    if (cancelled) return;
-    if (quietMs < limitMs) return arm(limitMs - quietMs);
-    reason = `the suites did not finish: none ended for ${limitMs} ms, and ${count} of ${total} had ended`;
-    controller.abort();
-  };
-  const arm = (ms: number): void => { disarm = loopAvailableDeadline(systemClock, ms, () => { void expire(); }); };
-  arm(limitMs);
-  const cancel = (): void => { cancelled = true; disarm(); };
-  return { signal: controller.signal, stopped: () => reason, cancel, stop: (why) => { cancel(); reason ??= why; controller.abort(); } };
-}
-
-/** W1-T18348 — calls `ended` once the pull request has merged or closed. A merge moves main, so main's head is read by git and
- *  GitHub is asked only when it is new. Whatever cannot be read leaves the check running. */
-function watchForEnd(git: PlanSafetyGit, target: MergedHeadTarget, mainSha: string, ports: MergedHeadPorts, ended: () => void): () => void {
-  const { pullRequestEnded } = ports;
-  if (pullRequestEnded === undefined) return () => {};
-  let seen = mainSha;
-  let cancelled = false;
-  let disarm = (): void => {};
-  const look = async (): Promise<void> => {
-    try {
-      const now = await tips(git, target);
-      if (cancelled) return;
-      if (!("error" in now) && now.mainSha !== seen) {
-        seen = now.mainSha;
-        if (await pullRequestEnded()) {
-          if (!cancelled) ended();
-          return;
-        }
-      }
-    } catch (error) {
-      void error; // Reason: an unread pull request may still be open, so its check goes on to its end.
-    }
-    if (!cancelled) disarm = loopAvailableDeadline(systemClock, ports.mainReadMs ?? MAIN_READ_MS, () => { void look(); });
-  };
-  void look();
-  return () => { cancelled = true; disarm(); };
-}
-
 /** The write-only ledger step gate as CI runs it, in the proof sandbox on the merged tree, against main's own baseline. What it
  *  printed when it refuses, undefined when it passes. */
 async function runLedgerGate(wt: string, mainSha: string, ports: MergedHeadPorts): Promise<string | undefined> {
@@ -212,50 +133,17 @@ async function runLedgerGate(wt: string, mainSha: string, ports: MergedHeadPorts
   }
 }
 
-/** One `node --test` in the proof sandbox, stopped when its suites stop ending. Without a sandbox nothing runs: the suites are the pull request's code. */
-async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts, watch: (ended: () => void) => () => void): Promise<string | undefined> {
-  const sandbox = (ports.sandbox ?? proofSandboxStatus)();
-  if (sandbox.mode !== "bwrap") throw new NoAnswer(`no sandbox to run the suites in: ${sandbox.reason}`);
-  const manifest = loadManifest(join(wt, DEFAULT_MANIFEST_RELATIVE_PATH)) as { thresholdMs: number; files: Record<string, number> };
-  const costs = suites.map((f) => weightedDurationMs(f, manifest) as number);
-  const costMs = costs.reduce((sum, ms) => sum + ms, 0);
-  const slot = await (ports.slot ?? acquireTestSlotAsync)("merged-head-check", { costMs });
-  const home = makeTempDir("proof-home");
-  const ended = join(home, "suites-ended");
-  let progress: ReturnType<typeof stopWithoutProgress> | undefined;
-  let unwatch = (): void => {};
-  let prEnded = false;
+/** W1-T18348: true only when the pull request was read and has merged or closed. */
+async function hasEnded(ports: MergedHeadPorts): Promise<boolean> {
   try {
-    if (slot.outcome !== "acquired" || slot.executionAllowed === false) throw new NoAnswer(`no test slot: ${slot.note}`);
-    const argv = [...proofSandboxArgv({ cwd: wt, home }), process.execPath, "--test", "--test-reporter=tap", "--test-reporter-destination=stdout",
-      `--test-reporter=${SUITE_ENDED_REPORTER}`, `--test-reporter-destination=${ended}`, `--test-concurrency=${slot.concurrency}`,
-      "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...suites];
-    writeFileSync(ended, "");
-    progress = stopWithoutProgress(ended, Math.max(manifest.thresholdMs, Math.ceil(Math.max(...costs) * (DURATION_STALENESS_FACTOR as number))), suites.length);
-    const running = progress;
-    unwatch = watch(() => { prEnded = true; running.stop("the pull request has ended, so its merge needs no check"); });
-    const { stdout } = await execFileRouted(sandbox.binary, argv, { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, stop: progress.signal,
-      env: { ...proofChildEnv(home), ...slot.childEnvironment, TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } });
-    const stopped = progress.stopped();
-    if (stopped !== undefined) throw new NoAnswer(stopped, prEnded);
-    const ran = Number(/^# tests (\d+)$/m.exec(stdout)?.[1] ?? 0);
-    if (ran === 0 || !/^# fail 0$/m.test(stdout)) throw new NoAnswer("the run ended with no test summary");
-    return undefined;
+    return (await ports.pullRequestEnded?.()) === true;
   } catch (error) {
-    if (error instanceof NoAnswer) throw error;
-    const failed = error as { code?: unknown; stdout?: unknown };
-    const stopped = progress?.stopped();
-    if (stopped !== undefined) throw new NoAnswer(stopped, prEnded);
-    if (typeof failed.code !== "number") throw new NoAnswer(`the suites did not finish: ${String((error as Error).message)}`);
-    const names = [...String(failed.stdout ?? "").matchAll(/^not ok \d+ - (.*)$/gm)].map((m) => m[1]);
-    return `the suites failed (exit ${failed.code}): ${names.join("; ") || "no failing test named"}`;
-  } finally {
-    unwatch();
-    progress?.cancel();
-    slot.release();
-    rmSync(home, { recursive: true, force: true });
+    void error; // Reason: an unread pull request may still be open, so its check goes on and its answer stands.
+    return false;
   }
 }
+const endedJudgement = (headSha: string): MergedHeadJudgement =>
+  ({ verdict: "cannot-run", headSha, ended: true, reason: "the pull request has ended, so its merge needs no check" });
 
 /** The merge of `target.headSha` with main's tip, checked in a throwaway worktree of the managed clone. Never throws. */
 export async function checkMergedHead(clone: string, target: MergedHeadTarget, ports: MergedHeadPorts = {}): Promise<MergedHeadJudgement> {
@@ -287,26 +175,16 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     const types = await typecheckMergedTree(wt, { mainRef: mainSha });
     if (types.outcome === "merged_fails") return answer("refused", { reason: `the merge with main does not type-check: ${types.text}`.slice(0, REASON_CAP) });
     if (types.outcome !== "passes") throw new NoAnswer(`no type check: ${types.outcome === "skipped" ? types.reason : types.outcome}`);
+    if (!mainFiles.includes(WRITE_ONLY_LEDGER_BASELINE)) return answer("pass");
     // An unreferenced commit of the merged tree, so the worktree's git answers for the tree under test.
     const commit = (await read(git, ["-c", "user.name=rmd", "-c", "user.email=rmd@localhost", "commit-tree", tree, "-p", mainSha, "-p", headSha, "-m", "merged head check"])).trim();
     await read(planSafetyGitAsync(wt), ["checkout", "--quiet", "--detach", commit]);
-    let ledgerGate: Pick<MergedHeadJudgement, "ledgerGate"> = {};
-    if (mainFiles.includes(WRITE_ONLY_LEDGER_BASELINE)) {
-      const refused = await runLedgerGate(wt, mainSha, ports);
-      if (refused !== undefined) return answer("refused", { ledgerGate: "refused", reason: `the merge with main fails ${WRITE_ONLY_LEDGER_GATE_SCRIPT}: ${refused}`.slice(0, REASON_CAP) });
-      ledgerGate = { ledgerGate: "pass" };
-    }
-    const near = nearestSuites(await coverageNarrowSuites(wt, [...new Set([...prFiles, ...mainFiles])]), SCOPED_COVERAGE_SUITE_CEILING);
-    if (near === undefined) throw new NoAnswer(`the changed suites do not fit in a run of ${SCOPED_COVERAGE_SUITE_CEILING}, or there are none`);
-    const from = mainSha;
-    const red = await runSuites(wt, near.suites, ports, (ended) => watchForEnd(git, target, from, ports, ended));
-    const ran = { ...ledgerGate, suites: near.suites.length, ...(near.cut.length > 0 ? { partlyTested: near.cut } : {}) };
-    if (red !== undefined) return answer("refused", { ...ran, reason: red.slice(0, REASON_CAP) });
-    return answer("pass", ran);
+    const refused = await runLedgerGate(wt, mainSha, ports);
+    return refused === undefined ? answer("pass", { ledgerGate: "pass" })
+      : answer("refused", { ledgerGate: "refused", reason: `the merge with main fails ${WRITE_ONLY_LEDGER_GATE_SCRIPT}: ${refused}`.slice(0, REASON_CAP) });
   } catch (error) {
     // Reason: whatever stopped the check, it gave no answer, and the caller updates the branch as before.
-    return answer("cannot-run", { reason: String((error as Error)?.message ?? error).slice(0, REASON_CAP),
-      ...(error instanceof NoAnswer && error.ended ? { ended: true as const } : {}) });
+    return answer("cannot-run", { reason: String((error as Error)?.message ?? error).slice(0, REASON_CAP) });
   } finally {
     if (wt !== undefined) {
       const removed = await git(["worktree", "remove", "--force", wt]);
@@ -318,25 +196,58 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
 
 const checks = new Map<string, { done: Promise<MergedHeadJudgement>; settled?: MergedHeadJudgement }>();
 
+/** The newest check in line for each lock file. A check asked for while another runs here starts when that one ends (W1-T18362):
+ *  the sweep asks for every passed pull request in one pass, and one start a pass made each wait for a pass of its own. */
+const lines = new Map<string, Promise<unknown>>();
+
+function takeLock(lockPath: string, headSha: string): DrainLockHandle | MergedHeadJudgement {
+  try {
+    return acquireDrainLock(lockPath);
+  } catch (error) {
+    if (!(error instanceof DrainLockError)) return { verdict: "cannot-run", headSha, reason: `the check's lock could not be taken: ${String((error as Error)?.message ?? error)}` };
+    return { verdict: "running", headSha, reason: "another pull request's merge is being checked" };
+  }
+}
+
+async function checkUnderLock(lock: DrainLockHandle, clone: string, target: MergedHeadTarget, ports: MergedHeadPorts): Promise<MergedHeadJudgement> {
+  try {
+    const judged = await checkMergedHead(clone, target, ports);
+    return judged.verdict !== "pass" && await hasEnded(ports) ? { ...judged, ...endedJudgement(target.headSha) } : judged;
+  } finally {
+    lock.release();
+  }
+}
+
+async function checkInTurn(before: Promise<unknown>, clone: string, target: MergedHeadTarget, lockPath: string, ports: MergedHeadPorts): Promise<MergedHeadJudgement> {
+  await before;
+  if (await hasEnded(ports)) return endedJudgement(target.headSha);
+  const lock = takeLock(lockPath, target.headSha);
+  return "verdict" in lock ? lock : checkUnderLock(lock, clone, target, ports);
+}
+
 /**
- * The check for one head, one at a time across every process that shares `lockPath`. With `wait` false the caller gets
- * `running` and asks again on a later pass, so a sweep pass is never held; the answer is handed over once. A pass is
- * given only while {@link mergedHeadMoved} lets it count; the first time main outruns one, the caller asks again.
+ * The check for one head, one at a time across every process that shares `lockPath`, and in the order asked within this
+ * one. With `wait` false the caller gets `running` and asks again on a later pass, so a sweep pass is never held; the
+ * answer is handed over once. A pass is given only while {@link mergedHeadMoved} lets it count; the first time main
+ * outruns one, the caller asks again.
  */
 export async function judgeMergedHead(clone: string, target: MergedHeadTarget, lockPath: string, wait: boolean, ports: MergedHeadPorts = {}): Promise<MergedHeadJudgement> {
   const key = headKey(clone, target);
   let check = checks.get(key);
   if (check === undefined) {
-    let lock: DrainLockHandle;
-    try {
-      lock = acquireDrainLock(lockPath);
-    } catch (error) {
-      if (!(error instanceof DrainLockError)) return { verdict: "cannot-run", headSha: target.headSha, reason: `the check's lock could not be taken: ${String((error as Error)?.message ?? error)}` };
-      return { verdict: "running", headSha: target.headSha, reason: "another pull request's merge is being checked" };
-    }
-    const started: { done: Promise<MergedHeadJudgement>; settled?: MergedHeadJudgement } = {
-      done: checkMergedHead(clone, target, ports).finally(() => lock.release()) };
-    void started.done.then((judgement) => { started.settled = judgement; });
+    const before = lines.get(lockPath);
+    let done: Promise<MergedHeadJudgement>;
+    if (before === undefined) {
+      const lock = takeLock(lockPath, target.headSha);
+      if ("verdict" in lock) return lock;
+      done = checkUnderLock(lock, clone, target, ports);
+    } else done = checkInTurn(before, clone, target, lockPath, ports);
+    const started: { done: Promise<MergedHeadJudgement>; settled?: MergedHeadJudgement } = { done };
+    lines.set(lockPath, done);
+    void done.then((judgement) => {
+      started.settled = judgement;
+      if (lines.get(lockPath) === done) lines.delete(lockPath);
+    });
     checks.set(key, started);
     check = started;
   }
@@ -355,8 +266,7 @@ export function outranJudgement(judged: MergedHeadJudgement, moved: MergedHeadMo
 
 /** What one judgement adds to the arm's own ledger row. */
 export function mergedHeadLedgerFields(j: MergedHeadJudgement): Record<string, unknown> {
-  return { verdict: j.verdict, head_sha: j.headSha, ...(j.mainSha ? { main_sha: j.mainSha } : {}), ...(j.suites !== undefined ? { suites: j.suites } : {}),
-    ...(j.ledgerGate ? { ledger_gate: j.ledgerGate } : {}),
-    ...(j.partlyTested ? { partly_tested: j.partlyTested } : {}), ...(j.reason ? { reason: j.reason } : {}),
+  return { verdict: j.verdict, head_sha: j.headSha, ...(j.mainSha ? { main_sha: j.mainSha } : {}),
+    ...(j.ledgerGate ? { ledger_gate: j.ledgerGate } : {}), ...(j.reason ? { reason: j.reason } : {}),
     ...(j.elapsedMs !== undefined ? { elapsed_ms: j.elapsedMs } : {}) };
 }

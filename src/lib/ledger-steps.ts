@@ -675,6 +675,41 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["configured", "unconfigured"],
   },
   {
+    step: "actions_minutes.report",
+    meaning: "The self flow pass counted what the private repositories spend on GitHub Actions, in standard Linux minutes: the month " +
+      "so far, the last 24 hours, the projected month and the largest jobs. It is a count from workflow runs, not the bill. " +
+      "`unread_slots` above zero means the month so far is a floor. `over` also makes machine notes gather longer.",
+    writer: ["runActionsMinutesPass"],
+    outcomes: ["over", "within"],
+  },
+  {
+    step: "actions_minutes.job_grew",
+    meaning: "One or more jobs of a private repository cost at least twice their usual share, and at least 100 standard minutes a day " +
+      "more. The jobs go to triage as one incident, unless one is open or was handed over within seven days.",
+    writer: ["handOffGrowth"],
+    outcomes: ["handed-off", "already-open"],
+  },
+  {
+    step: "actions_minutes.notice",
+    meaning: "The one notice that the included GitHub Actions minutes run out was raised, with the run-out day, or closed because the " +
+      "month recovered or a new one began.",
+    writer: ["settleNotice"],
+    outcomes: ["raised", "closed"],
+  },
+  {
+    step: "actions_minutes.unread",
+    meaning: "A private repository's workflow runs could not be read in full. It files nothing this pass and is tried again within the hour.",
+    writer: ["runActionsMinutesPass"],
+    outcomes: ["unread"],
+  },
+  {
+    step: "actions_minutes.failed",
+    meaning: "The count itself failed: `state` is a damaged count file, which is counted anew, and `pass` is a pass that threw. " +
+      "The flow report was written before it.",
+    writer: ["runActionsMinutesPass", "flowGardenPass"],
+    outcomes: ["state", "pass"],
+  },
+  {
     step: "flow.open_repair_ages",
     meaning:
       "The daily flow pass read the open pull requests whose checks are red or whose branch conflicts. " +
@@ -943,6 +978,16 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["converged", "not_converged"],
   },
   {
+    // W1-T18472: the base run of a new test that never reached the merge-base checkout says nothing about the change.
+    step: "review.base_tests_not_copied",
+    meaning:
+      "A review's merge-base checkout lacks a new test that a proof names, so that proof's base run cannot find it. " +
+      "Fields: `head_sha`, `pr_number` and `tests`, one `file`, `title` and `why` each (the file is under no test folder " +
+      "registered in contracts/target-profiles.json, or its copy failed). Nothing decides on it.",
+    writer: ["reviewCommand"],
+    outcomes: ["not_copied"],
+  },
+  {
     // W1-T14987: a serve handoff the spacing would have held ran at once, because a merge changed only serve's own code.
     step: "serve.handoff_spacing_waived",
     meaning:
@@ -980,6 +1025,36 @@ const SEED_ROWS: readonly SeedRow[] = [
       "A row with `flip: true` is one same-input flip that never reached the fix lane. Nothing decides on the row.",
     writer: ["runReview"],
     outcomes: ["agreed", "flip"],
+  },
+  {
+    // W1-T18047: whether the failure a merged record names became rarer.
+    step: "after_check.verdict",
+    meaning:
+      "The one verdict on a merged record's `after_check`, written when the second window is complete, about 7.5 days after the " +
+      "merge. `checked_task` and `checked_step` say what was measured; `before` and `after` are that step's rows in the 7 days " +
+      "before the merge and in 7 days from 12 hours after it. `compared` steps had a similar size, and `fell_as_far` of them " +
+      "fell at least as much. `shared_with` names other merged records aimed at the same step, and then none is credited alone. " +
+      "`why` says what evidence was missing. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["fell", "did_not_fall", "not_measured"],
+  },
+  {
+    step: "after_check.shared",
+    meaning:
+      "A merged record that already had its `after_check.verdict` now shares it: `shared_with` names every record aimed at the " +
+      "same step whose windows overlap, with those merged after the verdict. None of them is credited alone. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["fell", "did_not_fall", "not_measured"],
+  },
+  {
+    step: "after_check.scorecard",
+    meaning:
+      "The plan garden's daily count of records merged in the last `window_days` days: how many `named` a step to reduce, how " +
+      "many did not, how many verdicts are `waiting` for their window, and each verdict. `not_measured_why` counts each reason; " +
+      "a record that named no step counts there as `no-step-named`. `error` stands in for the counts " +
+      "when the day's pass failed. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["counted", "error"],
   },
 ];
 
