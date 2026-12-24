@@ -1416,7 +1416,7 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
@@ -22479,12 +22479,12 @@ export function buildDigestCadenceDaemonHooks(deps: {
       // W1-T2485: the verb census's own digest line. Read FRESH here rather than threaded from
       // measurement-cadence's own fire — this cadence runs on its OWN, independently-throttled
       // interval (its own marker/policy row above), so a snapshot from measurement-cadence's last
-      // fire could be hours stale by the time this one sends. `runVerbCensus` is cheap (a source
-      // walk plus one ledger-union query), the same cost `runMeasurementCadenceReport` already
-      // pays for it on its own cadence — see that function's own doc for why it is exported for
-      // exactly this second caller. SELF-TARGET ONLY, same as every rung beside it: `repoRoot`/
+      // fire could be hours stale by the time this one sends. W1-T18682: it takes the steps
+      // from `ledgerStepsSeen`; scanning every archive here held the daemon's loop for five minutes a day.
+      // SELF-TARGET ONLY, same as every rung beside it: `repoRoot`/
       // `config.root` are always THIS process's own checkout, never a drained target's.
-      const verbCensus = runVerbCensus({ checkoutDir: repoRoot, stateDir: join(config.root, "state"), ledgerUnion: resolveLedgerUnion });
+      const stateDir = join(config.root, "state");
+      const verbCensus = runVerbCensus({ checkoutDir: repoRoot, stateDir, ledgerUnion: resolveLedgerUnion, stepsSeen: await ledgerStepsSeen(stateDir) });
       const verbCensusSuggestion: GenerativeDigestItem = { kind: "generative", text: renderVerbCensusDigestLine(verbCensus) };
       const runId = `DIGEST-${now.getTime()}`;
       const report = runDigestCadenceReport({

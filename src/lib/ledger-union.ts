@@ -27,6 +27,7 @@ import {
   pruneLedgerKeyManifests,
   readLedgerKeyManifest,
   readLedgerKeyManifestSync,
+  streamLedgerKeyManifest,
   type LedgerKeyQuery,
 } from "./ledger-key-manifest.js";
 
@@ -2961,6 +2962,47 @@ export async function ledgerRowsFor(
   })) rows.push(row);
   const ok = !(opts.refuseIncomplete && unread.length > 0);
   return { rows: ok ? rows : [], archivesOpened, archivesSkipped: skipped, unindexed, manifestsBuilt: built, unread, ok };
+}
+
+/** Every step the ledger holds, or `ok: false` when a part of it could not be read. */
+export interface LedgerStepsSeen {
+  stateDir: string;
+  steps: ReadonlySet<string>;
+  archiveCount: number;
+  unread: string[];
+  ok: boolean;
+}
+
+/**
+ * W1-T18682: which steps were ever written, from the key manifests and the live file, so no archive is opened that has a
+ * manifest. The live file is read before the archives are listed: a rotation in between then shows its rows twice, never
+ * not at all. A torn row names no step. An archive no manifest can be built from is read as {@link ledgerRowsFor} reads it.
+ * Like a complete union read, it refuses an unread file and a corpus with no archive.
+ */
+export async function ledgerStepsSeen(stateDir: string): Promise<LedgerStepsSeen> {
+  const steps = new Set<string>();
+  const unread: string[] = [];
+  const unindexed = new Set<string>();
+  const live = ledgerLivePath(stateDir);
+  try {
+    for (const step of (await streamLedgerKeyManifest({ path: live, form: "plain" })).steps) steps.add(step);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") unread.push(live);
+  }
+  const { rotations } = listedLedgerFiles(stateDir, realLedgerUnionStreamIO, (path) => { unread.push(path); });
+  for (const entry of rotations) {
+    const read = await readLedgerKeyManifest(stateDir, entry);
+    if (read.kind === "unbuildable") unindexed.add(entry.path);
+    else for (const step of read.manifest.steps) steps.add(step);
+    await new Promise<void>((resolve) => setImmediate(resolve)); // a stored manifest is read synchronously
+  }
+  if (unindexed.size > 0) {
+    for await (const row of openLedgerUnion(stateDir, {
+      selectRotation: (entry) => unindexed.has(entry.path),
+      onUnreadArchive: (path) => { unread.push(path); },
+    })) if (typeof row.step === "string") steps.add(row.step);
+  }
+  return { stateDir, steps, archiveCount: rotations.length, unread, ok: unread.length === 0 && rotations.length > 0 };
 }
 
 /** Synchronous {@link ledgerRowsFor} with a corpus-wide torn count and optional rotation requirement. */
