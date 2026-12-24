@@ -1682,6 +1682,12 @@
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
     },
     {
+      "path": "docs/recon/codeql-useless-assignment-to-local.md",
+      "title": "Alert inventory for js/useless-assignment-to-local",
+      "summary": "W1-T18219, written 2026-12-23 against source commit `8c69387422`.",
+      "grepHint": "Alert inventory for js/useless-assignment-to-local"
+    },
+    {
       "path": "docs/recon/direct-merge-update-failed-causes.md",
       "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
       "summary": "Read-only investigation. No code and no plan record changed.",
