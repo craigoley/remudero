@@ -275,7 +275,10 @@ test("W1-T18476 criterion 4: a head is reviewed as it stands when main changed o
   await withGhShim(routes({ mainFiles: [CI, "docs/sweep.md"] }), async (shim) => {
     const rulings: Array<[number, BeforeReviewRefresh]> = [];
     const reviewed: string[] = [];
-    await lightPass(ledgerPath, [view()], productionAsk(root, ledgerPath, rulings, withMergedHeadCheck), reviewed);
+    const ask = productionAsk(root, ledgerPath, rulings, withMergedHeadCheck);
+    // The first pass asks and the second reads the ruling, unless the ask ends within the first.
+    await lightPass(ledgerPath, [view()], ask, reviewed);
+    await lightPass(ledgerPath, [view()], ask, reviewed);
     assert.deepEqual(rulings.map(([, ruling]) => ruling), [{ outcome: "not-due", why: `the merge step checks main's change to ${CI} on the merged tree after a pass` }]);
     assert.deepEqual([updateCalls(shim).length, updated(rows()).length, reviewed], [0, 0, [`${PR}@${HEAD}`]]);
   });
