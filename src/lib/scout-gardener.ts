@@ -22,6 +22,7 @@ import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { exchangeRepeats, isRepeatCause, REPEATS_READ_STEP, repeatFaults, repeatPhrase, repeatRows, type RepeatFault, type RepeatPorts } from "./scout-repeats.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -117,6 +118,8 @@ export interface ScoutSymptom {
   overTarget?: boolean;
   /** W1-T13208: `files` came from a merged investigation of this step, not from the rows. */
   investigated?: boolean;
+  /** W1-T18568: `step` names a cause, not a ledger step: one task or pull request kept ending this way on some daemon. */
+  repeat?: RepeatFault;
 }
 
 type ScoutFilingSymptom = Omit<ScoutSymptom, "reasons"> & { reasons?: string[] };
@@ -135,6 +138,8 @@ export interface ScoutInventory {
   symptoms: ScoutSymptom[];
   covered: string[];
   uncovered: ScoutSymptom[];
+  /** W1-T18568: each repeated cause, and the tasks that already track it. */
+  repeats: Array<{ cause: string; covered_by: string[] }>;
   /** The uncovered symptoms this pass may file, costliest first, at most `budget`. */
   selected: ScoutSymptom[];
   /** Tasks the fleet merged in the trailing day: the most one pass may file. */
@@ -168,6 +173,8 @@ export interface ScoutSources {
   /** W1-T16172: of these record paths, those main holds unchanged since the given instant. Read off the loop by
    *  `inventoryAsync`; absent, no record is shown to be a window old and none is retired as quiet. */
   settledRecords?: (paths: readonly string[], sinceIso: string) => ReadonlySet<string>;
+  /** W1-T18568: the way to every daemon's repeated endings. Absent, the scout asks nobody. */
+  repeats?: RepeatPorts;
 }
 
 /** Rank only tracked source string literals, never paths guessed from the step name. */
@@ -247,6 +254,16 @@ function scoutWriters(repoRoot: string, step: string, corpus = scoutSourceTexts(
     : corpus.map((f) => ({ ...f, count: count(f, rest, { ending: true }) })).filter((f) => f.count > 0)
       .map((f) => ({ ...f, named: count(f, step.slice(0, dot)) > 0 }));
   return found.sort((a, b) => Number(b.named) - Number(a.named) || b.count - a.count || a.path.localeCompare(b.path)).map((f) => f.path);
+}
+
+/** The files that hold a repeated ending's own words, one that writes them first; without any, those that write its step. */
+function repeatWriters(repoRoot: string, fault: RepeatFault): string[] {
+  const corpus = scoutSourceTexts(repoRoot);
+  const phrase = repeatPhrase(fault.ending);
+  const holding = corpus.filter((f) => f.path.startsWith("src/") && f.text.includes(phrase))
+    .map((f) => ({ path: f.path, writes: countScoutStepLiterals(f.path, f.text, phrase, undefined, { logged: true }) }));
+  return holding.length === 0 ? scoutWriters(repoRoot, fault.step, corpus)
+    : holding.sort((a, b) => b.writes - a.writes || a.path.localeCompare(b.path)).map((f) => f.path);
 }
 
 async function openScoutRuns(repoRoot: string): Promise<ReadonlySet<string>> {
@@ -562,6 +579,25 @@ export function scoutSurvival(
   return { outcome: { trials, successes }, tracked };
 }
 
+/** W1-T18568: a ledger read that answers for a repeated cause as it does for a step. */
+function withRepeatRows(ledger: ScoutSources["ledger"]): ScoutSources["ledger"] {
+  return (sinceIso, steps) => {
+    const causes = steps?.filter(isRepeatCause) ?? [];
+    if (causes.length === 0) return ledger(sinceIso, steps);
+    const others = steps!.filter((step) => !isRepeatCause(step));
+    return [...(others.length === 0 ? [] : ledger(sinceIso, others)),
+      ...repeatRows(ledger(sinceIso, [REPEATS_READ_STEP])).filter((r) => causes.includes(r.step as string))];
+  };
+}
+
+/** The open and recently merged tasks that name a repeated ending in their title or rationale, or were filed for it. */
+function repeatTrackers(fault: RepeatFault, plan: PlanInventory, merged: ReadonlyMap<string, number>, nowMs: number): string[] {
+  const open = new Set(plan.open.map((t) => t.id));
+  const phrase = repeatPhrase(fault.ending).toLowerCase();
+  return plan.all.filter((t) => (open.has(t.id) || (merged.get(t.id) ?? -Infinity) >= nowMs - SCOUT_MERGED_COVERAGE_MS) &&
+    (t.origin === scoutOrigin(fault.cause) || `${t.title}\n${t.rationale ?? ""}`.replace(/\s+/g, " ").toLowerCase().includes(phrase))).map((t) => t.id);
+}
+
 const unbuiltScout = (task: Task): boolean => task.status === "queued" &&
   !task.retirement && task.origin?.startsWith("scout:") === true && !operatorRuled(task);
 const recentScoutSteps = (rows: readonly Record<string, unknown>[], nowMs: number): Set<unknown> =>
@@ -577,7 +613,14 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
     return files.length > 0 ? { ...s, files, investigated: true } : s;
   });
   const covered = scoutCoveredSteps(plan, merged, nowMs, sources.pricedSteps());
-  const uncovered = symptoms.filter((s) => !covered.has(s.step));
+  const faults = repeatFaults(sources.ledger(iso(nowMs - SCOUT_WINDOW_MS), [REPEATS_READ_STEP]));
+  const repeats = faults.map((fault) => ({ cause: fault.cause, covered_by: repeatTrackers(fault, plan, merged, nowMs) }));
+  repeats.forEach(({ cause, covered_by }) => { if (covered_by.length > 0) covered.add(cause); });
+  symptoms.push(...faults.map((repeat) => {
+    const total = repeat.days.reduce((sum, day) => sum + day.rows, 0);
+    return { step: repeat.cause, older: 0, newer: total, total, files: [], reasons: [], repeat };
+  }));
+  const uncovered = symptoms.filter((s) => !covered.has(s.step)).sort((a, b) => b.total - a.total || a.step.localeCompare(b.step));
   const budget = Math.max(0, Math.floor(sources.mergedLastDay()));
   const unprioritized = plan.open.filter((t) => t.priority === undefined).length;
   const unprioritizedShare = plan.open.length === 0 ? 0 : unprioritized / plan.open.length;
@@ -607,7 +650,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
       draft: { id: task.id, path: plan.shards.get(task.id)!, files: task.files ?? [] },
       symptom: { step, older: 0, newer: 0, total: 0, files: task.files ?? [], reasons: [] } });
   }
-  return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => covered.has(s.step)).map((s) => s.step), uncovered, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, survival: outcome, tracked };
+  return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => covered.has(s.step)).map((s) => s.step), uncovered, repeats, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, survival: outcome, tracked };
 }
 
 /** The test a filed record's acceptance proof names, one per symptom. */
@@ -620,16 +663,28 @@ const scoutTestPath = (step: string, files: readonly string[]): string => newTes
  * likeliest writer, and names every other one in its text. A builder that needs one asks for it, as for any file.
  */
 export function scoutShard(symptom: ScoutFilingSymptom, taskId: string, population: readonly number[], repoRoot?: string): { text: string; refused?: string } {
-  const files = symptom.files.length > 0 || repoRoot === undefined ? symptom.files : scoutWriters(repoRoot, symptom.step);
+  const files = symptom.files.length > 0 || repoRoot === undefined ? symptom.files
+    : symptom.repeat ? repeatWriters(repoRoot, symptom.repeat) : scoutWriters(repoRoot, symptom.step);
   const all = scoutShardOver(symptom, taskId, population, files.slice(0, 3), files);
   return all.refused === "sizing" && files.length > 1 ? scoutShardOver(symptom, taskId, population, files.slice(0, 1), files) : all;
 }
+
+/** What a repeated fault's record says: the limit it reached, and each daemon's count, those with none too. */
+const repeatLines = (fault: RepeatFault): string[] => [
+  `The same task or pull request ended the ledger step ${fault.step} with ${JSON.stringify(fault.ending)} at least ${fault.limit} times in one UTC day. Each end is a paid attempt that made no progress.`,
+  ...fault.days.slice(0, 24).map((d) => `${d.day} ${d.instance}: ${d.rows} of ${d.ends} ends${d.rows === 0 ? "" : `, at most ${d.most} for one (${d.subject})`}.`),
+  "When one daemon has many and another has none, look first at what differs between the two: their repository, settings or age of code.",
+  "Fix what makes the attempt end this way. A limit on attempts, or a row that is no longer written, is not a fix.",
+  "No open task and no task merged in the last 7 days names this ending.",
+];
 
 /** The record that declares `files`, a leading part of the `located` files its text names. */
 function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population: readonly number[], files: readonly string[], located: readonly string[]): { text: string; refused?: string } {
   const testPath = scoutTestPath(symptom.step, files);
   const recon = symptom.files.length === 0 && !symptom.investigated;
   const investigation = files.length === 0;
+  const repeat = symptom.repeat;
+  const most = repeat?.days[0];
   const acceptance = investigation
     ? [{ claim: investigationClaim(symptom.step), proof: `grep: test("${taskId}: the writer of ${symptom.step} is located and named" in ${testPath}` }]
     : [{
@@ -640,22 +695,24 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
     taskId,
     title: investigation
       ? investigationTitle(symptom.step)
+      : repeat ? `THE SCOUT'S REPEATED FAULT — ${repeat.step} ended "${repeat.ending}" ${most?.most} times in one day for one task or pull request, and no task tracks it`
       : `THE SCOUT'S UNCOVERED RECURRING SYMPTOM — ${symptom.step} landed ${symptom.total} ledger rows across the trailing window and no task cites it`,
     origin: scoutOrigin(symptom.step),
     files: [...files, testPath],
     cost: symptom.total,
     costPopulation: population,
     acceptance,
-    invariants: { declared: [symptomInvariant(symptom.step, taskId, testPath)] },
+    invariants: { declared: [symptomInvariant(repeat?.step ?? symptom.step, taskId, testPath)] },
     note: investigation ? INVESTIGATION_NOTE
       : `Filed by the scout gardener (W1-T5454). The scout measures this step again once the build merges and credits or debits its class by whether the rows stopped. MACHINE-AUTHORED — the machine-filing judge releases it or escalates it to a person.`,
     rationale: [
-      symptom.overTarget ? `Every row of the ledger step ${symptom.step} says a measured value is above its own target, and it landed ${symptom.total} rows, some on each of the trailing ${WINDOW_DAYS} days. Bring the value back under the target; a higher target or a dropped row is not a fix.`
-        : `The ledger step ${symptom.step} carries a failure shape and landed rows in both halves of the trailing ${SCOUT_WINDOW_MS / 86_400_000} days: ${symptom.older} in the older half, ${symptom.newer} in the newer.`,
+      ...(repeat ? repeatLines(repeat) : [symptom.overTarget ? `Every row of the ledger step ${symptom.step} says a measured value is above its own target, and it landed ${symptom.total} rows, some on each of the trailing ${WINDOW_DAYS} days. Bring the value back under the target; a higher target or a dropped row is not a fix.`
+        : `The ledger step ${symptom.step} carries a failure shape and landed rows in both halves of the trailing ${SCOUT_WINDOW_MS / 86_400_000} days: ${symptom.older} in the older half, ${symptom.newer} in the newer.`]),
       ...(symptom.reasons?.length ? [`${symptom.overTarget ? "The newest row measured" : "The rows say"}: ${symptom.reasons.map((reason) => JSON.stringify(reason)).join("; ")}`] : []),
-      "No queued task and no task merged in that window cites this step, and no gardener scorecard prices it.",
+      ...(repeat ? [] : ["No queued task and no task merged in that window cites this step, and no gardener scorecard prices it."]),
       ...(investigation ? [investigationLine(symptom.step)] : [
         symptom.investigated ? `A merged investigation of this step named its writer: ${located.join(", ")}. Start there.`
+          : repeat ? `These files hold the words of this ending or write its step: ${located.join(", ")}. Start there.`
           : recon ? `The rows name no file; tracked source literals locate this step in: ${located.join(", ")}. Start there.`
             : `The rows themselves name these files: ${located.join(", ")}. Start there.`,
         ...(files.length < located.length ? [`This record declares only ${files.join(", ")}, the likeliest writer; the others may only read the step.`] : []),
@@ -748,6 +805,7 @@ export function scoutGardenSpec(
     fileExists: (path) => existsSync(join(deps.repoRoot, path)),
     ...sources,
   };
+  full.ledger = withRepeatRows(full.ledger);
   // OBSERVED 2026-12-22: all 20 scout records were in ops, 6 of them merged, and the public plan alone showed none of
   // them, so no merged fix was ever measured. An ops record carries no shard path here: this pass edits public records only.
   const readPlan = async (): Promise<PlanInventory> => {
@@ -806,6 +864,10 @@ export function scoutGardenSpec(
     cheapFingerprint: () => `${planCheapFingerprint(deps.repoRoot, deps.stateDir)}:${gardenLedgerBucket(clock)}`,
     inventory: () => scoutInventory(full),
     inventoryAsync: async () => {
+      if (full.repeats) {
+        const read = full.ledger(iso(clock.now() - SCOUT_WINDOW_MS), [REPEATS_READ_STEP]);
+        await exchangeRepeats(full.repeats, new Set(read.map((r) => String(r.request))));
+      }
       const plan = await readPlan();
       const active = plan.open.some((task) => plan.shards.has(task.id) && (isTestOnlyScout(task) || unbuiltScout(task)))
         ? full.openRunTasks ? full.openRunTasks() : await openScoutRuns(full.repoRoot) : new Set<string>();
@@ -820,12 +882,13 @@ export function scoutGardenSpec(
     metric: (i) => i.survival,
     candidates: (i) => [...i.rederive, ...i.selected.map((symptom) => ({
       class: "file-uncovered-symptom" as const, target: symptom.step, origin: scoutOrigin(symptom.step), symptom,
-      reason: `${symptom.step} landed ${symptom.total} ledger rows (${symptom.older} then ${symptom.newer}) and no task or scorecard covers it.`,
+      reason: symptom.repeat ? `${symptom.step} was reached on a daemon and no task tracks it.` : `${symptom.step} landed ${symptom.total} ledger rows (${symptom.older} then ${symptom.newer}) and no task or scorecard covers it.`,
     }))],
     scorecard: (i) => ({
       symptoms: i.symptoms.length, covered: i.covered.length, uncovered: i.uncovered.length, proposed: i.selected.length,
       merge_budget: i.budget, open: i.openQueue, unprioritized_share: Math.round(i.unprioritizedShare * 1000) / 1000, blocked: i.blocked,
       survival: i.tracked,
+      ...(i.repeats.length > 0 ? { repeats: i.repeats } : {}),
       // Absent while the plan holds no such draft, so a scorecard with none is the one it always was.
       ...(i.testOnlyDrafts.total > 0 ? { test_only_fix_drafts: i.testOnlyDrafts } : {}),
     }),

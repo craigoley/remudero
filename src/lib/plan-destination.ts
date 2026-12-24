@@ -24,7 +24,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { systemClock } from "./clock.js";
 import { readFileIfExists } from "./fs-race-safe.js";
-import { InstanceRegistryError, registryEscalationRepository, registryInstanceForRepo, registrySharesRepository } from "./instance-registry.js";
+import { InstanceRegistryError, parseInstanceNames, registryEscalationRepository, registryInstanceForRepo, registrySharesRepository } from "./instance-registry.js";
 
 export const PLAN_DESTINATION_KINDS = ["decision", "feedback", "task"] as const;
 export type PlanDestinationKind = typeof PLAN_DESTINATION_KINDS[number];
@@ -194,6 +194,9 @@ export function registryInstanceName(code: string, read: EscalationRegistryRead 
     return undefined;
   }
 }
+
+/** Every instance the registry names (W1-T18568); a registry nobody can read throws. */
+export const registryInstanceNames = (read: EscalationRegistryRead = engineRegistryText): string[] => parseInstanceNames(read() ?? "");
 
 function privateRecordsRepository(stateDir: string, code: string | undefined, read: EscalationRegistryRead): { owner: string; repo: string } | { off: string } {
   const named = planDestinationRepository(stateDir);
