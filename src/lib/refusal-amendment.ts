@@ -33,7 +33,9 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import {
   preDispatchContractRevision,
   readPriorRefusal,
+  recordedPreDispatchRevision,
   writePriorRefusal,
+  type PreDispatchContractRevision,
 } from "./dispatch-repair.js";
 import type { Task } from "./plan.js";
 import { taskContractRevision, type Escalation } from "./escalate.js";
@@ -141,7 +143,7 @@ export interface NoPrVerdictRow {
   readonly runId: string;
   readonly reportExcerpt: string;
   /** A build verdict's `preDispatchContractRevision`, which a hold file may carry. */
-  readonly contractRevision?: string;
+  readonly contractRevision?: PreDispatchContractRevision;
   /** W1-T10337: a fix round's `taskContractRevision`. Another function wrote it, so it never enters a hold file. */
   readonly fixContractRevision?: string;
 }
@@ -154,7 +156,6 @@ export interface RefusalCandidate extends NoPrVerdictRow {
   readonly proofReplacement?: StaleProofReplacement;
 }
 
-const PRE_DISPATCH_REVISION = /^pre-dispatch-v1:[a-f0-9]{64}$/;
 const FIX_ROUND_REVISION = /^[a-f0-9]{64}$/;
 
 /** W1-T10337: the refused and the live revision when `candidate` refused another contract than `task`'s, each read with
@@ -162,7 +163,7 @@ const FIX_ROUND_REVISION = /^[a-f0-9]{64}$/;
 export function supersededContract(candidate: NoPrVerdictRow, task: Task): { refused: string; live: string } | undefined {
   const { fixContractRevision: fix, contractRevision: build } = candidate;
   const [refused, live] = fix !== undefined ? [fix, taskContractRevision(task)]
-    : build !== undefined && PRE_DISPATCH_REVISION.test(build) ? [build, preDispatchContractRevision(task)] : [];
+    : build !== undefined ? [build, preDispatchContractRevision(task)] : [];
   return refused === undefined || live === undefined || refused === live ? undefined : { refused, live };
 }
 
@@ -416,8 +417,8 @@ export function noPrVerdictRowsFromLedger(
     out.push({ taskId, runId, reportExcerpt: excerpt, ...revision });
   };
   for (const [taskId, row] of latest) if (row.verdict === "no_pr") {
-    nominate(taskId, row, row.run_id, typeof row.pre_dispatch_contract_revision === "string"
-      ? { contractRevision: row.pre_dispatch_contract_revision } : {});
+    const contractRevision = recordedPreDispatchRevision(row.pre_dispatch_contract_revision);
+    nominate(taskId, row, row.run_id, contractRevision !== undefined ? { contractRevision } : {});
   }
   // One source per round: the daemon run id is shared by every PR the pass touched, so the head names the round.
   for (const [taskId, row] of latestFix) {
@@ -445,7 +446,7 @@ export function refusalHoldVerdict(refusals: readonly WorkerRefusal[]): string {
  * the whole enforcement — no second hold mechanism. Idempotent.
  */
 export function holdTaskForRefusal(
-  stateRoot: string, task: Task, refusals: readonly WorkerRefusal[], sourceRunId?: string, sourceContractRevision?: string,
+  stateRoot: string, task: Task, refusals: readonly WorkerRefusal[], sourceRunId?: string, sourceContractRevision?: PreDispatchContractRevision,
   scopeRefusal?: NewPathScopeRefusal,
 ): void {
   const prior = readPriorRefusal(stateRoot, task.id);
@@ -475,7 +476,7 @@ function readWorkerRefusalHold(stateRoot: string, taskId: string): {
   try {
     const raw = JSON.parse(readFileSync(join(stateRoot, "dispatch-repair", `${taskId}.json`), "utf8"));
     if (typeof raw.verdict !== "string" || raw.escalated !== true || typeof raw.attempts !== "number" ||
-      typeof raw.preDispatchContractRevision !== "string" || !PRE_DISPATCH_REVISION.test(raw.preDispatchContractRevision) ||
+      recordedPreDispatchRevision(raw.preDispatchContractRevision) === undefined ||
       (raw.sourceRunId !== undefined && typeof raw.sourceRunId !== "string")) return undefined;
     return raw;
   } catch (error) {
@@ -500,8 +501,8 @@ export function activeCategorizedRefusal(
   const reportExcerpt = typeof verdict.report_excerpt === "string" ? verdict.report_excerpt : "";
   const refusals = extractRefusal(reportExcerpt);
   if (refusals.length === 0) return undefined;
-  return { taskId, runId: verdict.run_id, reportExcerpt, refusals,
-    ...(typeof verdict.pre_dispatch_contract_revision === "string" ? { contractRevision: verdict.pre_dispatch_contract_revision } : {}) };
+  const contractRevision = recordedPreDispatchRevision(verdict.pre_dispatch_contract_revision);
+  return { taskId, runId: verdict.run_id, reportExcerpt, refusals, ...(contractRevision !== undefined ? { contractRevision } : {}) };
 }
 
 /** The contract revision of the hold `source` wrote, or undefined when the task has no such hold. */

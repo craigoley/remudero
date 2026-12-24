@@ -5,7 +5,7 @@ import { Document, isMap, isSeq, parseDocument, type Node, type YAMLMap } from "
 import { runStepsSync, runStepsAsync, step, type Steps } from "./git-push.js";
 import { checkCommitMessage, shapeCommitMessage } from "./commit-message.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
+import { ACCEPTANCE_PROOF_GRAMMAR, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { TASK_TYPES } from "./plan.js";
 import type { Escalation, EscalationOption } from "./escalate.js";
 import { grillChoiceError, parseGrillFalsifier, parseGrillOptions, parseGrillRecommendation } from "./grill-choices.js";
@@ -266,6 +266,7 @@ export const PLAN_FILING_RULES: readonly string[] = [
   "executable proof: map each slug with exactly ONE acceptance claim containing `invariant:<slug>`, and never share one proof",
   "between two invariants. A `unit test:` criterion for behaviour main ALREADY has carries `kind: guard`; behaviour the task",
   "creates is never a guard, and a task that changes source needs at least one criterion that is not one.",
+  ...GUARD_CRITERION_RULES,
   "PROOF DIALECT BY REPOSITORY: in remudero (core), whose suite root is `test/` (node), the whole-file form",
   "`unit test: test/<folder>/<name>.test.ts` works. In ANY OTHER repository (the product repos, whose suites live under",
   "`tests/` and run on Vitest) a `unit test:` proof is a test TITLE, never a file path: write `unit test: <the exact title",

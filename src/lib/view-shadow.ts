@@ -27,7 +27,7 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { READ_MODEL_DIRNAME, openShadowCounterDb, withWriteTransaction, type ReadModelDb, type ReadModelLease } from "./read-model-db.js";
 import { computeViewBody, type ReadModelViewRoutesOptions, type ShadowReadingSpec, type SourcePhase, type ViewBody, type ViewDefinition, type ViewSource } from "./views.js";
-import { readShadowCounters, saveShadowCounter, shadowCounterPath, SHADOW_KEY_RETIRE_MS, type ShadowClassification, type ShadowKeyChange, type ShadowPopulation, type ShadowPopulationEvidence, type ViewShadowState } from "./view-shadow-store.js";
+import { readShadowCounters, saveShadowCounter, shadowCounterPath, SHADOW_KEY_RETIRE_MS, type ShadowClassification, type ShadowHours, type ShadowKeyChange, type ShadowPopulation, type ShadowPopulationEvidence, type ViewShadowState } from "./view-shadow-store.js";
 
 export type { ShadowClassification, ShadowPopulation, ShadowPopulationEvidence, ViewShadowState } from "./view-shadow-store.js";
 
@@ -47,6 +47,14 @@ const SHADOW_EXCERPT_CHARS = 400;
 const RULE_OF_THREE = 3;
 /** One full day of samples per key at the sampling cadence: the shadow driver samples every key at it. */
 const CADENCE_SAMPLES_PER_DAY = DAY_MS / VIEW_SHADOW_SAMPLE_MS;
+/**
+ * PRIMARY CONTROL (W1-T18498): the second way to be ready, for a view whose lane sleeps unread and is compared for a few
+ * minutes an hour: matching samples in this many different hours. A day of minutes would take it about two months.
+ */
+export const SHADOW_READY_HOURS = 72;
+/** PRIMARY CONTROL: an unfinished count of hours starts again after this long with no matching sample. */
+export const SHADOW_HOURS_GAP_MS = 6 * 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
 const ID_KEYS = ["taskId", "task_id", "instanceId", "id", "repo", "prNumber", "number", "name", "key"] as const;
 /** Build and freshness stamps: they differ on every recompute, so they are never a diff. */
 const TIME_KEYS: ReadonlySet<string> = new Set(["generatedAt", "generated_at", "asOf", "as_of"]);
@@ -725,7 +733,7 @@ function classifyDerived(inputs: readonly string[], judged: ReadonlyArray<{ path
   return { classification: top, reason: `computed from ${inputs.join(" ")}, each explained (${classes.join(", ")})` };
 }
 
-export interface ShadowReadiness extends Omit<ViewShadowState, "streakKeys" | "summary" | "view" | "qualificationRefusal" | "population"> {
+export interface ShadowReadiness extends Omit<ViewShadowState, "streakKeys" | "hourly" | "summary" | "view" | "qualificationRefusal" | "population"> {
   view: string;
   /** How many keys the streak sampled: each owes the cadence's full day of samples. */
   keys: number;
@@ -838,15 +846,33 @@ function emptyState(): ViewShadowState {
   return { requests: 0, firstRequestMs: null, samples: 0, diffs: noDiffs(), streakSamples: 0, streakSinceMs: null, lastRealMs: null, streakKeys: [] };
 }
 
+/** Whether a count of hours is full for a view of `keys` keys: one sample per key per hour, as the daily rule asks one per key per minute. */
+function hoursFull(hourly: ShadowHours | undefined, keys: number): boolean {
+  return hourly !== undefined && hourly.hours >= SHADOW_READY_HOURS && hourly.samples >= keys * SHADOW_READY_HOURS;
+}
+
+/**
+ * One matching sample at `now` added to its hour. A gap restarts only an unfinished count: a view that earned readiness
+ * is no longer woken for comparison, so a gap would otherwise take it back and the view would swing between the two.
+ */
+function countHour(hourly: ShadowHours | undefined, now: number, keys: number): ShadowHours {
+  const hour = Math.floor(now / HOUR_MS);
+  if (hourly === undefined || (now - hourly.newestMs > SHADOW_HOURS_GAP_MS && !hoursFull(hourly, keys))) return { hours: 1, samples: 1, newestHour: hour, newestMs: now };
+  return { hours: hourly.hours + (hour > hourly.newestHour ? 1 : 0), samples: hourly.samples + 1, newestHour: Math.max(hour, hourly.newestHour), newestMs: Math.max(now, hourly.newestMs) };
+}
+
 /**
  * Ready only on SUSTAINED zero `real` diffs: the run of samples since the last one must span a full day
  * and hold a full day of continuous sampling, one sample per key per {@link VIEW_SHADOW_SAMPLE_MS}. The
  * sampler never exceeds that cadence, so the count alone proves the sampling ran for a day: a restart
  * or a stalled worker only delays it. Measured request traffic raises the floor to 3 x requests-per-day
  * (the rule of three), so a busy view needs more evidence than the cadence gives it.
+ *
+ * W1-T18498: matching samples in {@link SHADOW_READY_HOURS} different hours are a second way to be ready, under the same
+ * bound from traffic. It counts only samples taken since the count began, and a paged view, judged per page, has no such count.
  */
 export function shadowReadiness(view: string, state: ViewShadowState, nowMs: number, storedKeyCount?: number, requirement?: PopulationRequirement): ShadowReadiness {
-  const { streakKeys, summary: _summary, view: _storedView, qualificationRefusal, population: _population, ...s } = state;
+  const { streakKeys, summary: _summary, view: _storedView, qualificationRefusal, population: _population, hourly, ...s } = state;
   const keys = requirement?.population?.pages.length ?? Math.max(1, storedKeyCount ?? streakKeys?.length ?? 0);
   const spanMs = s.firstRequestMs === null ? 0 : nowMs - s.firstRequestMs;
   const requestsPerDay = spanMs >= DAY_MS ? (s.requests * DAY_MS) / spanMs : null;
@@ -857,7 +883,11 @@ export function shadowReadiness(view: string, state: ViewShadowState, nowMs: num
   else if (s.streakSamples < requiredSamples) reason = `${s.streakSamples} of ${requiredSamples} samples since the last real diff (a day at one per minute for ${keys} key(s))`;
   else reason = `zero real diffs in ${s.streakSamples} samples over ${Math.floor(streakMs / DAY_MS)} day(s)`;
   const populationRefusal = requirement === undefined ? undefined : currentPopulationRefusal(state, requirement, nowMs);
-  const ready = qualificationRefusal === undefined && populationRefusal === undefined && streakMs >= DAY_MS && s.streakSamples >= requiredSamples;
+  const byDay = streakMs >= DAY_MS && s.streakSamples >= requiredSamples;
+  const byHours = requirement === undefined && hoursFull(hourly, keys) && hourly!.samples >= RULE_OF_THREE * (requestsPerDay ?? 0);
+  const ready = qualificationRefusal === undefined && populationRefusal === undefined && (byDay || byHours);
+  if (!byDay && hourly !== undefined) reason = byHours ? `zero real diffs in ${hourly.samples} samples in ${hourly.hours} different hours`
+    : `${reason}; matching samples in ${hourly.hours} of ${SHADOW_READY_HOURS} different hours`;
   if (populationRefusal !== undefined) reason = populationRefusal;
   if (qualificationRefusal !== undefined) reason = qualificationRefusal;
   if (!ready && s.skipped) reason += `; ${s.skipped} sample(s) skipped while a side was not ready (last: ${s.lastSkipReason})`;
@@ -1123,7 +1153,7 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
       const stateKey = qualifiedStateKey(view, required);
       const reset = diffs.some((d) => d.classification === "real");
       if (reset) {
-        Object.assign(state, { streakSamples: 0, streakSinceMs: now, lastRealMs: now, streakKeys: population?.pages.map(page => page.logicalKey) ?? [] });
+        Object.assign(state, { streakSamples: 0, streakSinceMs: now, lastRealMs: now, hourly: undefined, streakKeys: population?.pages.map(page => page.logicalKey) ?? [] });
         streakKeys.delete(stateKey);
         if (state.population) for (const page of state.population.pages) Object.assign(page, { samples: 0, sinceMs: null, lastSampleMs: null });
       } else if (population && page && state.population) {
@@ -1137,6 +1167,7 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
         keys.delete(key); keys.set(key, now);
         retireKeys(stateKey, state, now);
         state.streakSamples++;
+        state.hourly = countHour(state.hourly, now, keys.size);
       }
       if (diffs.some((d) => d.classification === "real")) {
         const classes = Object.fromEntries(SHADOW_CLASSIFICATIONS.map((c) => [c, diffs.filter((d) => d.classification === c).length]));

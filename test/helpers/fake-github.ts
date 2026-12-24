@@ -181,6 +181,8 @@ export interface FakeGitDataOptions {
   private?: boolean;
   visibility?: string;
   failOn?: RegExp;
+  /** The time a new commit gets; without it the history is listed as empty (W1-T18596). */
+  nowMs?: () => number;
 }
 
 /** A `gh api` call as an argv plus an optional JSON body, the way a transport seam passes it. */
@@ -195,7 +197,7 @@ export function fakeGitDataGitHub(o: FakeGitDataOptions) {
   const calls: Array<{ args: string[]; body?: unknown }> = [];
   const blobs = new Map<string, string>();
   const refs = new Map<string, string>();
-  const commits = new Map<string, { tree: string; parents: string[] }>();
+  const commits = new Map<string, { tree: string; parents: string[]; ms?: number }>();
   const trees = new Map<string, Map<string, string>>();
   let n = 0;
   const failOn = { pattern: o.failOn };
@@ -208,6 +210,12 @@ export function fakeGitDataGitHub(o: FakeGitDataOptions) {
     if (method === "GET" && rest === "") return { private: o.private ?? true, ...(o.visibility === undefined ? { visibility: "private" } : { visibility: o.visibility }) };
     const ref = /^\/git\/ref\/heads\/(.+)$/.exec(rest);
     if (method === "GET" && ref) { const sha = refs.get(ref[1]!); if (!sha) throw new Error("HTTP 404: Not Found"); return { object: { sha } }; }
+    const history = /^\/commits\?sha=([^&]+)&until=([^&]+)&per_page=1$/.exec(rest);
+    if (method === "GET" && history) {
+      let sha = refs.get(history[1]!);
+      while (sha !== undefined && !((commits.get(sha)!.ms ?? Infinity) <= Date.parse(history[2]!))) sha = commits.get(sha)!.parents[0];
+      return sha === undefined ? [] : [{ sha }];
+    }
     const commit = /^\/git\/commits\/(.+)$/.exec(rest);
     if (method === "GET" && commit) return { sha: commit[1], tree: { sha: commits.get(commit[1]!)!.tree } };
     // W1-T18063: a whole tree with each file's blob sha and size, and one blob's content, as GitHub returns them.
@@ -223,14 +231,17 @@ export function fakeGitDataGitHub(o: FakeGitDataOptions) {
     const blob = /^\/git\/blobs\/(.+)$/.exec(rest);
     if (method === "GET" && blob) return { encoding: "base64", content: Buffer.from(blobs.get(blob[1]!)!).toString("base64") };
     if (method === "POST" && rest === "/git/trees") {
-      const b = body as { base_tree?: string; tree: Array<{ path: string; content: string }> };
+      const b = body as { base_tree?: string; tree: Array<{ path: string; content?: string; sha?: null }> };
       const files = new Map(b.base_tree ? trees.get(b.base_tree) : []);
-      for (const e of b.tree) files.set(e.path, e.content);
+      for (const e of b.tree) {
+        if (e.sha !== null) files.set(e.path, e.content!);
+        else if (!files.delete(e.path)) throw new Error("HTTP 422: GitRPC::BadObjectState");
+      }
       const sha = `tree${++n}`; trees.set(sha, files); return { sha };
     }
     if (method === "POST" && rest === "/git/commits") {
       const b = body as { tree: string; parents: string[] };
-      const sha = `commit${++n}`; commits.set(sha, { tree: b.tree, parents: b.parents }); return { sha };
+      const sha = `commit${++n}`; commits.set(sha, { tree: b.tree, parents: b.parents, ...(o.nowMs === undefined ? {} : { ms: o.nowMs() }) }); return { sha };
     }
     const field = (name: string) => args[args.indexOf(args.find((a) => a.startsWith(`${name}=`))!)]!.slice(name.length + 1);
     if (method === "POST" && rest === "/git/refs") {
