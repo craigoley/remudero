@@ -706,7 +706,7 @@ export interface FixRebaseDecision {
 }
 
 /**
- * Backstop for repeated retriggers on one head in one `runFixRung` call (W1-T1266, W1-T2403). Persistent red checks
+ * BACKSTOP for repeated retriggers on one head in one `runFixRung` call (W1-T1266, W1-T2403). Persistent red checks
  * exhaust this counter, separately from `fixStrikeCap`, and the escalation names the checks that stayed red.
  */
 export const DEFAULT_FIX_RETRIGGER_CAP = 2;
