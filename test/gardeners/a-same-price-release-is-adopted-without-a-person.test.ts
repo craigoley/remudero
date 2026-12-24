@@ -213,6 +213,58 @@ test("the capability that carries the reviews adopts only on a trial that compar
   assert.equal(aliasLeadInTable(f.table(), "balanced"), sonnet);
 });
 
+/** A fleet whose frontier candidate has a trial at the mount's effort and a second one, behind it, at low effort. */
+async function fleetWithTwoTrials(t: TestContext) {
+  const f = fleet(t);
+  f.vendor[OPUS_98] = { usd: 4 };
+  assert.ok(await f.day());
+  const path = join(f.root, MODEL_TRIALS_FILE);
+  const [first, ...rest] = parseModelTrials(readFileSync(path, "utf8")) as ModelTrialRecord[];
+  const low: ModelTrialRecord = { ...first!, id: `${first!.id}-low`, after: first!.id, pairedBuilds: true,
+    arms: { ...first!.arms, candidate: { ...first!.arms.candidate, effort: "low" } } };
+  writeFileSync(path, JSON.stringify({ trials: [first, low, ...rest] }));
+  return Object.assign(f, { first: first!, low, started: f.table() });
+}
+
+test("a model that lost one trial stays in the table while a second trial of it runs or has won", async (t) => {
+  const f = await fleetWithTwoTrials(t);
+  f.verdict(f.first.id, "stopped-harm", "baseline");
+  assert.equal(await f.day(), undefined, "the second trial has no result yet");
+  f.verdict(f.low.id, "running", null);
+  assert.equal(await f.day(), undefined, "the second trial still needs the model");
+  f.vendor[OPUS_99] = { usd: 4 };
+  assert.equal(await f.day(), undefined, "and the next release waits for it");
+  delete f.vendor[OPUS_99];
+  f.verdict(f.low.id, "concluded", "candidate");
+  assert.equal(await f.day(), undefined, "the router still serves the second trial's winner");
+  assert.equal(f.table(), f.started);
+
+  const lost = await fleetWithTwoTrials(t);
+  lost.verdict(lost.first.id, "stopped-harm", "baseline");
+  lost.verdict(lost.low.id, "concluded", "baseline");
+  assert.ok(await lost.day(), "with both trials lost the model leaves the table");
+  assert.doesNotMatch(lost.table(), new RegExp(OPUS_98));
+});
+
+test("a trial at an effort of its own moves no alias, whichever way it goes", async (t) => {
+  const f = await fleetWithTwoTrials(t);
+  f.verdict(f.first.id, "concluded", "candidate");
+  assert.ok(await f.day());
+  const adopted = f.table();
+  assert.equal(aliasLeadInTable(adopted, "frontier"), OPUS_98);
+  for (const [status, winner, defaultArm] of [["running", null, "baseline"], ["stopped-harm", "baseline", "baseline"]] as const) {
+    f.verdict(f.low.id, status, winner, defaultArm);
+    assert.equal(await f.day(), undefined, `${status}: the winner at the mount's effort keeps the alias`);
+  }
+  assert.equal(f.table(), adopted);
+
+  const won = await fleetWithTwoTrials(t);
+  won.verdict(won.first.id, "underpowered", null, "baseline");
+  won.verdict(won.low.id, "concluded", "candidate");
+  assert.equal(await won.day(), undefined, "an alias would run the model at an effort that did not win");
+  assert.match(JSON.stringify(won.ledger.findLast((row) => row.step === "model-adoption.scorecard")), /tries low effort, so it moves no alias/);
+});
+
 test("a retired model leaves the table unless something still runs on it", async (t) => {
   // A pin needs its model's tier, so the fixed table's older model gets one even after the committed table drops it.
   const fixed = fixedClaudeTable().replace(/^ {2}claude-opus-5: .*\n/m, "").replace("\ntiers:\n", "\ntiers:\n  claude-opus-5: 4\n");
