@@ -41,11 +41,7 @@ import { isRuleSuitePath } from "./rule-suites.js";
 import { unresolvedDoctrineCitations, type DoctrineCitationFacts } from "./doctrine-citations.js";
 
 /** Pure deterministic task linter (MASTER-PLAN §5C Layer A): no LLM, I/O or side effects.
- *  Disk/git/GitHub facts arrive through {@link LintOpts}; absent predicates stay silent.
- *  CI's `rmd lint-plan --base` supplies diff contexts; pre-dispatch `assertLintClean` refuses
- *  BLOCKs. WARNs are visibility-only; each check documents its severity and demotion knobs.
- *  Incidents: docs/forensics/task-linter.md#module-header
- *  (W1-T6/T9/T12, W1-T100/T101, W1-T180, W1-T246, W1-T310, W1-T326, W1-T519). */
+ */
 
 export type LintCheck =
   | "operator-release-contract"
@@ -487,10 +483,7 @@ export function ownFalsifierRenameExit(candidates: readonly string[], ownFalsifi
 }
 
 /** ≥2 concerns at risk<high blocks. At high, `band_meaning: blast-radius` preserves exemption;
- *  `span` reports the count as a WARN. Missing meaning stays silent without `riskTransition`;
- *  with it, newly-high tasks block and already-high tasks warn, preserving the standing backlog.
- *  A record at a {@link LANDED_SIZING_STATUSES} status reads its block as a warn (W1-T15273).
- *  Why: docs/forensics/task-linter.md#sizingviolation. */
+ */
 export function sizingViolation(task: Task, opts: LintOpts = {}): LintViolation | undefined {
   // Special-case: retired withdrawals never dispatch, downgrade sizing to a warning.
   if (task.retirement === "withdrawn") {
@@ -576,8 +569,6 @@ function sizingVerdict(task: Task, opts: LintOpts): LintViolation | undefined {
 // ── HEADLESS-FITNESS (Rule 18) ───────────────────────────────────────────────
 // Auto-verify cannot require a TTY/operator. Precision comes from NEGATION, SELF-REFERENCE by
 // content shape (never task-id allowlists), SPAWN-OWNERSHIP and PHRASE rows. Ambiguity still flags:
-// a false positive costs a reword; a false negative dispatches work that cannot pass.
-// Why: docs/forensics/task-linter.md#headless_forbidden_lexicon.
 
 export interface LexiconEntry {
   tag: string;
@@ -776,9 +767,6 @@ export function proofShapeViolations(task: Task): LintViolation[] {
 
 // ── PROOF-DIALECT (moratorium finding 9 — the dead proof floor) ─────────────
 // Reuse review.ts's dialect predicate: prose never executes and falls to the keyword floor;
-// zero executable proofs caps review. Check `demonstration:` BEFORE that floor: it honestly
-// declares unexecuted evidence on `verify: human`, but would be an escape on `verify: auto`.
-// Why: docs/forensics/task-linter.md#proofdialectviolations.
 
 /** A near-miss dialect prefix — close enough to the real `unit test:`/`grep:` labels to read as an
  *  authoring typo rather than deliberate prose. None of these match {@link parseWhitelistedProof},
@@ -873,8 +861,6 @@ export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintVio
 // ── PROOF-RESOLVABILITY (W1-T101 — a dialect prefix is a promise) ───────────
 // A dialect prefix promises a resolvable artifact ({@link PROOF_PAYLOAD_SHAPES}); no prefix is
 // untouched. TRAP: parseTestTarget accepts any non-path `unit test:` body, including zero matches.
-// Refuse those only when they read as multi-clause narratives; a lone `X -> Y` is a valid title.
-// Why: docs/forensics/task-linter.md#proofresolvabilityviolations (W1-T100, W1-T101, W1-T246).
 
 export interface ProofPayloadShape {
   tag: string;
@@ -928,8 +914,7 @@ function looksLikeScenarioNarrative(body: string): boolean {
 /** Every criterion whose proof STARTS with the executable dialect but whose payload matches NONE of
  *  {@link PROOF_PAYLOAD_SHAPES} for it — a prefix promising executability without naming a
  *  resolvable artifact. A proof with no dialect prefix is never touched. BLOCK by default;
- *  `opts.proofResolvability: "warn"` demotes them at the pre-dispatch site, so the legacy backlog
- *  does not brick overnight. */
+ */
 export function proofResolvabilityViolations(
   task: Task,
   opts: LintOpts = {},
@@ -969,9 +954,6 @@ export function proofResolvabilityViolations(
 
 // ── PROOF-GREP-SAFETY (W1-T287) ──────────────────────────────────────────────
 // `execWhitelistedProof` runs `grep -arn -- <pattern> <path>`: BASIC regex, not `grep -F`.
-// Use the measured metacharacter union across both grep implementations. Never-match hazards
-// block; match-widening hazards warn, preserving working proofs across hosts.
-// Why: docs/forensics/task-linter.md#proofgrepsafetyviolations (W1-T287, PR #1071, W1-T253).
 
 /** The remedy sentence for each warning-tier metacharacter — the character's OWN fix, never a
  *  generic one: `.` and `?` fail in opposite directions, so a shared sentence would help neither. */
@@ -983,8 +965,6 @@ const BRE_WARNING_REMEDY: Readonly<Record<string, string>> = {
 
 // ── GREP-TARGET EXTENSIONLESS-FILE (W1-T3653) ───────────────────────────────
 // An injected blob/tree reader accepts extensionless files (hooks/pre-push, deploy/ scripts).
-// Without checkout facts, retain review.ts's pure has-an-extension heuristic. Directories and
-// absent extensionless paths refuse with distinct remedies; a dotted path parses as before.
 
 /** Searchable fallback label for callers without checkout facts, including repo-free tests. */
 export const GREP_TARGET_EXTENSIONLESS = "grep-target-extensionless-heuristic";
@@ -1054,9 +1034,6 @@ export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): Lint
 
 // ── PROOF-GREP-UNMATCHABLE (W1-T1225 — a grep: pattern that can NEVER match) ─
 // Positive line-seam/case-only detections distinguish broken patterns from forward references.
-// Pure via LintOpts.readGrepProofFile; delegate detection to classifyGrepZeroHit. WARN only, no
-// override; excluded from lintTask's aggregate and called only where reads are diff-bounded.
-// Why: docs/forensics/task-linter.md#proofgrepunmatchableviolations.
 
 /** Dialect grep's (pattern, path), identified by `--` as in {@link proofScopePath}.
  *  Legacy fenced args lack that separator: their split is unrecoverable, never guessed. */
@@ -1864,13 +1841,6 @@ export function proofBaseDiscriminationViolations(task: Task, opts: LintOpts = {
 
 // ── PROOF-NAME-RESOLUTION (W1-T488 — the literal-substring trap) ────────────
 // A name-filtered `unit test: <title>` proof is NOT a regex against real test titles.
-// parseTestTarget runs `escapeRegExp` on the body FIRST, so every metacharacter matches only ITSELF.
-// A title written with `.` standing in for a symbol resolves to ZERO real tests and reads
-// `not_executable` — silently, while the criterion falls back to the keyword floor looking healthy.
-// It REUSES resolveNameFilteredCandidates, the resolver `execWhitelistedProof` itself calls, so lint
-// and review cannot disagree; that resolver greps a real checkout, so it is INJECTED. THE ZERO-MATCH
-// WARN IS NARROWED, measured, to "carries a metacharacter AND does not read as a narrative".
-// Why: docs/forensics/task-linter.md#proofnameresolutionviolations (W1-T488, W1-T245/#651).
 
 /** Mirrors the character class `escapeRegExp` (review.ts, not exported) makes inert on a
  *  name-filtered proof's raw title. Detection only, used to NAME which characters a title carries
@@ -1981,8 +1951,7 @@ function declaresTestFile(task: Task): boolean {
 /** Every name-filtered `unit test:` proof whose raw title resolves to ZERO tests, on a task whose
  *  `files:` names a test/ path (this diff ships the suite). BLOCK, unconditionally — see the
  *  section comment above for why this differs from {@link proofNameResolutionViolations}'s WARN.
- *  Silent absent the injected resolver, which `run-task.ts` wires ONLY in `--base` mode, so the
- *  whole-plan pass and pre-dispatch never see this check fire. */
+ */
 export function proofUnitTestUnresolvableViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   const resolveNameFilteredCandidates = opts.resolveNameFilteredCandidates;
   if (!resolveNameFilteredCandidates) return [];
@@ -2093,8 +2062,6 @@ export function proofUnitTestBaseWrapperViolations(task: Task, opts: LintOpts = 
 // ── PROOF-TEST-ONLY-DISCRIMINATION (W1-T5662 — a task that changes only test/ cannot fail at base) ──
 // buildBaseProofDir copies added tests to base (W1-T3098); test-only unit proofs therefore pass
 // both trees as executed_stale. W1-T5527 (#9103), W1-T5622 (#9120) needed grep proofs on new files.
-// WARN; PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS promotes new/changed shards to BLOCK. Use grep that
-// misses at base, or kind:guard for deliberate preservation criteria.
 
 /** W1-T5662 — a `verify: auto` task whose every non-`plan/` `files:` entry is under `test/` and
  *  whose every judged criterion (not `kind: guard`, no `satisfied_by`) is a `unit test:` proof,
@@ -2346,11 +2313,7 @@ export function unboundCriterionViolations(task: Task, opts: LintOpts = {}): Lin
 
 /** Trim-and-collapse-whitespace key for a criterion, keyed on the CLAIM ALONE. Set membership, not
  *  positional equality, so reordering the `acceptance:` list or a reflow never trips this check.
- *  WHY CLAIM-ONLY: rule 21 exists to stop a criterion orphaning silently, and rewording a proof
- *  orphans nothing — the contract is unchanged, only how it is checked. Keying on claim+proof made
- *  a proof reword indistinguishable from a new criterion.
- *  WHAT THIS ALONE STOPS CATCHING, named rather than hidden: a claim kept with its proof swapped
- *  for a WEAKER one. {@link criteriaProofChanged} is that comparison. Why: W1-T1098, W1-T2254. */
+ */
 function criterionKey(c: AcceptanceCriterion): string {
   const norm = (s: string) => s.trim().replace(/\s+/g, " ");
   return norm(c.claim ?? "");
@@ -2372,9 +2335,7 @@ export function criteriaAdded(
 /** Which of the follow-ups filed in this PR actually carry an added criterion — keyed on {@link
  *  criterionKey}, the same normalisation {@link followUpCarriesCriteria} decides `followUpFiled`
  *  with, so a message can never name a task the decision did not consider.
- *  MESSAGE PRECISION ONLY, no verdict moves: the refusal fires on `added.length > 0 &&
- *  !escapeAvailable` and neither term reads this. It exists because `ctx.followUpTaskIds` is EVERY
- *  new task in the PR, while `followUpFiled` turns on which of them carry the criteria (W1-T2375). */
+ */
 function followUpTaskIdsCarrying(added: AcceptanceCriterion[], candidateTasks: Task[]): string[] {
   const addedKeys = new Set(added.map(criterionKey));
   return candidateTasks.filter((t) => (t.acceptance ?? []).some((c) => addedKeys.has(criterionKey(c)))).map((t) => t.id);
@@ -2403,11 +2364,7 @@ export const PARENT_SURVIVES_MARKER = "PARENT SURVIVES:";
 /** Whether this PR has STATED the amended parent's disposition. Two ways, accepted equally: FULLY
  *  SUPERSEDED, the parent out of dispatch at `status: "blocked"`; or PARTLY SUPERSEDED, the parent
  *  still dispatchable with {@link PARENT_SURVIVES_MARKER} in its prose naming what remains.
- *  KEYED ON DISPATCHABILITY, NOT ON THE FIELD: `isDispatchEligible` reads `t.status === "blocked"`
- *  and drain.ts references `retirement` zero times, so a `retirement:` field alone leaves the parent
- *  selectable — and one instance did exactly that and was dispatched anyway. READS THE HEAD STATE,
- *  NOT THE DELTA, so `baseTask` is unused, kept only so a future arm need not re-thread it.
- *  NEVER WRITES OR INFERS A DISPOSITION — a retirement is an operator act. Why: W1-T2375. */
+ */
 export function parentDispositionStated(task: Task, _baseTask?: Task): boolean {
   if (task.status === "blocked") return true;
   const prose = `${task.note ?? ""}\n${task.rationale ?? ""}`;
@@ -2428,12 +2385,7 @@ export interface BlockedDispositionContext {
 /** A `status: "blocked"` task must NAME its disposition — one of {@link RETIREMENT_REASONS} — the
  *  moment THIS DIFF is what puts it there. W1-T2474 made the field load-bearing, so an absent field
  *  is no longer untidiness: a consumer reading a field missing on half its population is defaulting.
- *  TRANSITION-SCOPED, NOT A THIRD SWEEP. `opts.blockedDisposition` is populated only in the
- *  changed-tasks (`--base`) pass, so the whole-plan pass returns `[]` for every task; refusing the
- *  standing population at once would redden every PR that touches the plan. Within that pass a
- *  `ctx.baseTask` that was also blocked warns, and anything else blocks. A VALUE OUTSIDE {@link
- *  RETIREMENT_REASONS} IS TREATED AS ABSENT — "present" means present AND legal, so a bogus string
- *  cannot slip past, and nothing here writes or infers one. Why: W1-T2487, W1-T2474. */
+ */
 /** Endings that make a dotted word a file or a site. */
 const FILE_OR_SITE_WORD = /\.(?:[cm]?[jt]sx?|json|ndjson|ya?ml|md|sh|py|css|html|txt|com|org|io)$/;
 
@@ -2561,11 +2513,7 @@ function proseReadsLikeRetirement(task: Task): boolean {
 /** A `status: "blocked"` task carrying no LEGAL `retirement:` value AND no unmet `depends_on`
  *  entry is NAMED — a park with no exit: dispatch skips it (its `status` is not `queued`) and
  *  W1-T1287's retirement machinery never touches it (nothing depends on it needing to unpark).
- *  A task blocked by a GENUINELY unmet dependency stays silent, deliberately — that is what
- *  `status: blocked` means when a real dependency explains it, and reporting it would be the false
- *  positive design point (ii) of the task record forbids. Length is always 0 or 1. WARN-ONLY BY
- *  CONSTRUCTION: this function never returns `severity: "block"`, so it can never fail `lint-plan`
- *  over a task the running diff did not touch. */
+ */
 export function blockedWithoutDispositionViolations(task: Task, plan: Plan): LintViolation[] {
   if (task.status !== "blocked") return [];
   const hasLegalDisposition = task.retirement !== undefined && (RETIREMENT_REASONS as readonly string[]).includes(task.retirement);
@@ -2646,10 +2594,7 @@ export interface PostMergeAmendmentContext {
 }
 
 /** Diff-scoped base-ref state for {@link sizingViolation}'s risk:high `band_meaning` obligation.
- *  INVARIANT: presence of THIS OBJECT, not a non-undefined `baseTask` inside it, is the "this is a
- *  diff" signal — so a genuinely NEW task is distinguishable from a caller with no diff context,
- *  even though both read `baseTask === undefined`. A caller already resolving {@link
- *  PostMergeAmendmentContext.baseTask} reuses that same lookup here. Why: W1-T2503, W1-T2254. */
+ */
 export interface RiskTransitionContext {
   /** This task's record in the base-ref plan snapshot. `undefined` ⇒ the task is NEW in this diff,
    *  and always means "looked it up, found nothing", never "didn't look". */
@@ -2744,9 +2689,7 @@ export function criteriaProofChanged(
 /** The phrase a rationale uses to record that a title-level claim was later falsified and
  *  corrected. `renderImplementPrompt` renders `task.prompt ?? task.title` — the frozen title, for
  *  every dispatched build — so a correction recorded only in `rationale:` never reaches a worker.
- *  Rule 21 permits the correction to land in `rationale:` post-merge but does not permit the title
- *  to change, so the remedy is a field the worker actually reads, never a relaxed freeze. A MARKER,
- *  not a heuristic, for the same reason {@link PARENT_SURVIVES_MARKER} is one. Why: W1-T2438. */
+ */
 export const RATIONALE_CORRECTION_MARKER = "CORRECTS TITLE:";
 
 /** Whether `task.rationale` states, via {@link RATIONALE_CORRECTION_MARKER}, that a title-level
@@ -2875,9 +2818,6 @@ export function provenanceViolation(task: Task): LintViolation | undefined {
 
 // ── RULING-VERIFY (W1-T326 — a ruling needs an operator, not a grep) ────────
 // Writing a ruling is not ratification: require verify:human so isDispatchEligible parks it.
-// Trigger only on exact files: DECISIONS.md, including mixed diffs. Title-word triggers misfire
-// on the task introducing this check and are deliberately excluded.
-// Why: docs/forensics/task-linter.md#rulingverifyviolation (W1-T326, #1302/#1303, W1-T353).
 
 /** The exact repo-relative path this repo's decision log lives at — the literal `files:` entry
  *  {@link rulingVerifyViolation} looks for. */
@@ -2946,9 +2886,6 @@ export function machineAuthorVerifyViolation(task: Task): LintViolation | undefi
 /**
  * W1-T2977 / W1-T3344 — the digest a `risk_ruling` pins itself to: what the task may DO, what
  * authority and evidence context it carries, what it must PROVE, and what it TELLS a worker.
- * Narrative and bookkeeping fields are OUT, so editing prose forces no re-judgment;
- * `risk_ruling` is out too, or the pin could never be recomputed for comparison. Values remain
- * NUL-separated, and every set-like list has its own section marker so adjacent lists cannot alias.
  */
 export function taskRulingPin(task: Task): string {
   const h = createHash("sha256");
@@ -3103,7 +3040,6 @@ export function rule15FilingViolation(task: Task): LintViolation | undefined {
 // ── CREATED-PATH-UNDECLARED (W1-T16628) ──────────────────────────────────────
 // A path the design says the task CREATES is a path the task touches, so `files:` must cover it: the
 // scope guard and the dispatcher's overlap check read `files:` alone. INVARIANT only-a-created-path-is-added:
-// only the FIRST path token after `CREATES:` at the start of a design line is read, never a path mentioned later.
 
 const DESIGN_CREATES_LINE = /^[ \t]*CREATES:[ \t]*(\S+)/gm;
 
@@ -3300,9 +3236,6 @@ function priorityBelowQueueHeadViolations(task: Task, plan: Plan): LintViolation
 
 // ── ADVISORY-ROUTING (W1-T519 — a security-shaped filing is PUBLISHED before it's fixed) ────
 // Filing publishes a potentially unfixed weakness; SECURITY.md's private-advisory route applies.
-// Match phrases, not nouns: single-word scans hit 63% of the corpus. Read title/rationale/note;
-// the parser drops `design:`. Permanently WARN-only, routing stays the operator's decision.
-// Why: docs/forensics/task-linter.md#advisoryroutingviolations (W1-T519).
 
 export interface AdvisoryRoutingMatcher {
   /** Surfaced in the warn message — the category text acceptance criterion 1 checks for. */
@@ -3386,8 +3319,6 @@ export function advisoryRoutingViolations(task: Task): LintViolation[] {
 // ── DEFERRED FOLLOW-UP NAMES NO FILED ID (W1-T2687) ─────────────────────────
 // Prose-only promises leave work unowned: W1-T470's unfiled CI follow-up, three unfiled PR-body
 // follow-ups and coverage left unwired for weeks. Permanently REPORT-ONLY like advisory routing:
-// prose cannot reliably distinguish a promise from discussion or a legitimate scope exclusion.
-// Blocking would punish honest wording and encourage laundering; there is no severity override.
 
 export interface DeferredFollowUpMatcher {
   /** Surfaced in the warn message — the phrase shape acceptance criterion 1 checks for
@@ -3461,8 +3392,6 @@ export function deferredFollowUpViolations(task: Task): LintViolation[] {
 // ── DUPLICATE-CLOSURE AT KNOWLEDGE INTAKE (W1-T420, narrowed W1-T2486) ───────
 // Shared pure `bestNearDuplicate`, injected corpora and measured cutoffs. Title similarity is
 // permanently advisory (siblings score high); only unanswered near-certain matches block.
-// Learning duplicates block but are unwired: Task carries no learning fact/id. Answerable (W1-T365).
-// Why: docs/forensics/task-linter.md#duplicate-closure (W1-T420, W1-T2486, W1-T403/W1-T1062).
 
 /** Open-PR slug shingle width: k=3 missed a measured duplicate pair; k=1 had 10x false positives.
  *  At k=2 the missed pair sits exactly on the cutoff. Keep learnings' {@link DEFAULT_SHINGLE_K}.
@@ -3564,11 +3493,6 @@ function surfaceOf(files: readonly string[] | undefined): string[] {
 /**
  * ADVISORY, never blocking: this task's `files:` is a subset of (or identical to) another live
  * shard's, so both declare one surface and both sit dispatch-eligible.
- *
- * WARN AND NOT BLOCK, DELIBERATELY: legitimate overlaps exist (a wiring task and the module it
- * wires, a filing and its amendment), so this names the pair and leaves the ruling to a human --
- * the disposition `scope_violation` already takes for review-ratified widenings. Silent absent
- * `opts.openTaskSurfaces`, and for a task that is not itself live.
  */
 export function duplicateSurfaceViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   const corpus = opts.openTaskSurfaces;
@@ -3720,15 +3644,7 @@ export function learningDuplicateViolation(
 const JSX_OPENING = /(?:^|[^\w$])<([A-Z][\w$]*)/;
 
 /** CALL-SITE — the code is REACHED, not merely that it exists. NO EXISTING GATE CATCHES IT:
- *  `lint-plan` never opens src/, `tsc` is satisfied because a TEST is an importer,
- *  `coverage-ratchet` because a unit test covers 100% of it, and the reviewer runs those same tests.
- *  Every gate asks whether the code WORKS; none asks whether anything CALLS it. THE RULE: a task
- *  that will CREATE a src/ module or ADD an export to an existing one must carry a criterion
- *  proving a CALL SITE in a DIFFERENT src/ file.
- *  CALL vs MENTION, AND THE EXACT LIMIT: a pattern without the open paren passes on a COMMENT,
- *  which is how one proof exited 0 against entirely unbuilt work. This enforces THE SHAPE OF THE
- *  PROOF, which is mechanically decidable, and cannot verify the eventual hit is code.
- *  Why: docs/forensics/task-linter.md#callsiteviolations (impl-DO, recon-DL, W1-T267, PR #1066). */
+ */
 export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   // NO PREDICATE ⇒ NO OPINION. Whether a module already exists, or whether an export line is new,
   // is the caller's to answer; a wrong guess here would flag every task that merely EDITS a module.
@@ -3798,8 +3714,6 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
  * W1-T3814 — plan-only filings may not introduce substantive authoring diagnostics and still
  * auto-merge. These three checks are intentionally WARN in the whole-plan and implementation
  * paths: existing backlog carries measured findings, and a global severity flip would strand it.
- * The caller supplies base diagnostics so this pure adapter promotes only NEW findings (or any
- * finding on a newly added shard). Inherited findings stay visible; an absent base fails closed.
  */
 export const PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS: ReadonlySet<LintCheck> = new Set([
   "shared-proof",
@@ -3846,12 +3760,7 @@ export function promoteIntroducedPlanOnlyDiagnostics(
 
 /** MONOLITH-FILING — one storage convention for new tasks. PR #1060 redirected `rmd triage` to
  *  propose a new task as its own shard, but that is ONLY A PROMPT INSTRUCTION TO AN LLM:
- *  `decideTriage` filters `!f.startsWith("plan/")`, so a shard passes and so does a monolith append.
- *  THIS IS NOT A SIZE EMERGENCY, and the old framing should not be repeated: the reason to enforce
- *  it is CONSISTENCY. ID SETS, NEVER DIFF LINES: a reformat, rename or whitespace change leaves the
- *  id set untouched, and keying on the base's MONOLITH blob catches the REVERSE migration too.
- *  REQUIRES `--base`: "new" has no meaning without one, so this check is silent in whole-plan mode
- *  — said out loud, rather than letting a check that cannot run look like one that passed. */
+ */
 export function monolithFilingViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   if (!opts.newMonolithIds?.has(task.id)) return [];
   const severity: LintSeverity = opts.monolithFiling ?? "block";
@@ -3878,8 +3787,6 @@ export const MINTED_TASK_ID_RE = /^[A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?$/;
  * W1-T9292 — AN UNMINTED ID NEVER LANDS IN THE PLAN. `rmd approve` landed NEW-1A and NEW-1B (#11378) and NEW-1a and
  * NEW-1b (#11402) on main, and no lint checked an id's shape: every reservation, ownership check and id-shaped reader
  * skips such a task rather than reporting it. BLOCK when the diff adds the task ({@link LintOpts.addedTaskIds});
- * WARN otherwise, so the shards already on main stay visible without reddening main or an unrelated PR.
- * `lint-plan` without `--base` passes an empty set, so it WARNS for every unminted id.
  */
 export function unmintedTaskIdViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   // NO SET ⇒ NO OPINION: only `lint-plan` knows which ids a diff adds, and a fragment still being drafted carries
@@ -3993,8 +3900,7 @@ export interface LintOpts {
    *  {@link LintOpts.moduleExists}, and the only way the base fact reaches this pure module: the
    *  linter never reads disk and never shells git. ABSENT ⇒ {@link proofBaseDiscriminationViolations}
    *  AND {@link proofUnitTestBaseWrapperViolations} (W1-T3651, its BLOCK-severity title-form sibling)
-   *  are both SILENT, the same contract `blockedDisposition` and `newMonolithIds` already follow, and
-   *  for the same reason — a whole-plan run has no base and must not report the standing population. */
+   */
   pathExistsAtBase?: (repoRelPath: string) => boolean;
   /** W1-T3748 — the diff's changed-file list, for {@link creditedFileCoverageViolations}. Supplied
    *  only by the one caller holding a real diff; absent ⇒ that check is silent. */
@@ -4080,11 +3986,7 @@ export interface LintOpts {
 /** The checks whose SUBJECT is how a task will be verified WHEN IT IS BUILT — the proof families
  *  and the criterion/proof bindings that grade them. They are the only ones {@link
  *  downgradeBuildVerificationForRetired} touches.
- *
- *  Everything NOT in this set stays blocking on a retired record, deliberately: the retirement
- *  DISCIPLINE checks (`blocked-task-disposition`, `blocked-record-unruled`) exist precisely to
- *  police this transition and must keep refusing it, and provenance/rule15/duplicate-title govern
- *  the record as a filed artifact rather than as future work. */
+ */
 const BUILD_VERIFICATION_CHECKS = new Set<LintCheck>([
   "proof-shape",
   "proof-dialect",
@@ -4403,10 +4305,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
 
 /** Lint in plan declaration order. Derive the whole-plan surface corpus unless `optsFor`
  *  supplies one (including `[]` to opt out; W1-T2676). Inbox/onboard callers need no extra reads.
- *  Plan-dependent checks belong here, keeping {@link lintTask} isolated to one Task; warn-only
- *  blocked-disposition findings cannot fail a passing task (W1-T3686).
- *  `only` narrows computed results, NEVER their comparison corpus: duplicates outside the subset
- *  remain visible. Omitted means all tasks; unknown ids are skipped (W1-T3710). */
+ */
 export function lintPlan(
   plan: Plan,
   optsFor: (task: Task) => LintOpts = () => ({}),
@@ -4472,17 +4371,11 @@ function mergeTaskBlockTexts(texts: readonly string[]): Map<string, string> {
 export const STATUS_LINE_RE = /^( {2}status:)[ \t]*(\S+)[ \t]*$/m;
 
 /** Carvable landed statuses; deliberately narrower than {@link NON_OPEN_FILING_STATUSES}.
- *  NEVER carve `blocked`: blockedDispositionViolations must see that transition in changed scope.
- *  Falsifier: test/a-blocked-task-must-name-its-disposition.test.ts criterion 1 went red when
- *  `blocked` was included (2026-09-10, coverage shards 3/4). `merged`/`done` have no transition
- *  check; reconcileShardStatus writes only `merged`. */
+ */
 const STATUS_FLIP_CARVE_TARGETS = new Set<TaskStatus>(["merged", "done"]);
 
 /** W1-T3274: ids whose ONLY raw-text edit is a status value flipping to `merged`/`done`.
- *  `lint-plan --base` subtracts these from changed scope so reconciliation does not inherit old
- *  lint debt (#4846); this helper decides no exit code. Compare RAW bytes outside the status line:
- *  a parsed-only comparison would miss accompanying design/plan_refs edits (see rawChangedTaskIds).
- *  Never carve new/removed ids, open-status flips or `blocked` (see STATUS_FLIP_CARVE_TARGETS). */
+ */
 export function statusFlipOnlyTaskIds(oldTexts: readonly string[], newTexts: readonly string[]): Set<string> {
   const oldBlocks = mergeTaskBlockTexts(oldTexts);
   const newBlocks = mergeTaskBlockTexts(newTexts);

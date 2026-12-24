@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadPlan } from "#src/lib/plan.js";
-import { classifyProposal } from "#src/lib/inbox.js";
+import { classifyProposal, inboxDraftExampleFragmentYaml } from "#src/lib/inbox.js";
 import { buildBatchedGithub, ghGateway } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { buildDepsReadinessAccessors, buildIntakeRungsDaemonHooks, inboxCommand, ledgerPathFor } from "#src/run-task.js";
@@ -39,7 +39,7 @@ test(`${PROOF} — 50 tasks use one fetch and the same gateway on the next intak
     const proposals = tasks.map((t) => ({ id: `proof-debt:${t.id}`, summary: "readiness probe", evidenceAnchors: [] }));
     writeFileSync(join(root, "state", "inbox-proposals.json"), JSON.stringify({ proposals }));
     writeFileSync(join(root, "state", "inbox-drafts.json"), JSON.stringify(Object.fromEntries(proposals.map((p) => [p.id, {
-      proposalId: p.id, fragmentYaml: "[]", stampLine: `- ${p.id} (readiness probe)`, anchorFingerprint: "",
+      proposalId: p.id, fragmentYaml: inboxDraftExampleFragmentYaml(), stampLine: `- ${p.id} (readiness probe)`, anchorFingerprint: "",
     }]))));
     let builds = 0;
     let fetches = 0;
