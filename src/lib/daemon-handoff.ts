@@ -11,6 +11,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Clock, systemClock } from "./clock.js";
+import { atLoopPriority } from "./daemon-child-priority.js";
 import { handoffDir, STANDBY_READY_BOUND_MS, standbyDir, standbyPromotePath, standbyReadyPath } from "./daemon-standby.js";
 
 /** The switch: a handoff is attempted only while this file exists. Default off. */
@@ -216,9 +217,9 @@ export function spawnStandbyDaemon(stateDir: string, daemonArgs: readonly string
     const out = openSync(join(standbyDir(stateDir), `${runId}.log`), "a");
     let child: ChildProcess;
     try {
-      child = spawn(join(slot.dir, "bin", "rmd"), ["daemon", "--standby", ...daemonArgs.filter((arg) => arg !== "--standby")], {
+      child = atLoopPriority(() => spawn(join(slot.dir, "bin", "rmd"), ["daemon", "--standby", ...daemonArgs.filter((arg) => arg !== "--standby")], {
         cwd: slot.dir, detached: true, stdio: ["ignore", out, out], env: { ...env, REMUDERO_RUN_ID: runId },
-      });
+      }));
     } finally {
       closeSync(out);
     }

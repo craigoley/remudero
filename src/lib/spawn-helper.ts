@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess, type ExecFileOptionsWithStringEncod
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { clockFromMillisFn, type Clock } from "./clock.js";
+import { atLoopPriority } from "./daemon-child-priority.js";
 import { boundChildByLoopTime, execFileLoopBounded, LoopBoundedChildTimeout, type LoopBound } from "./loop-bounded-child.js";
 
 /** The sub-millisecond reading a spawn's loop time is measured with, through the Clock port. */
@@ -78,11 +79,14 @@ export interface SpawnHelperOptions {
   clock?: Clock;
   /** The helper's program; absent, {@link HELPER_SOURCE}. A test seam for a helper that dies or garbles. */
   source?: string;
+  /** W1-T18527: the niceness a routed child running `file` starts at; absent or undefined, it keeps the helper's. */
+  niceness?: (file: string) => number | undefined;
 }
 
 /** The helper's whole program: CommonJS on `node -e`, so it loads nothing from this repository. */
 export const HELPER_SOURCE = String.raw`
 const cp = require("node:child_process");
+const os = require("node:os");
 const rl = require("node:readline").createInterface({ input: process.stdin });
 const running = new Map();
 const b64 = (v) => Buffer.isBuffer(v) ? v.toString("base64") : Buffer.from(String(v ?? "")).toString("base64");
@@ -108,6 +112,9 @@ rl.on("line", (line) => {
   }
   if (!child) return;
   running.set(req.id, child);
+  if (req.niceness !== undefined && child.pid !== undefined) {
+    try { if (os.getPriority(child.pid) < req.niceness) os.setPriority(child.pid, req.niceness); } catch { /* Reason: the child has ended, or the host refuses; it runs on as it is. */ }
+  }
   if (req.timeoutMs > 0) {
     // This loop is never held, so a plain timer is the budget; the kill is child.kill, which keeps the unread stdout.
     timer = setTimeout(() => {
@@ -181,8 +188,8 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
   let nextId = 1;
   let dead: string | undefined;
   // The one fork this process pays for the helper, at boot while the daemon is still small.
-  const child = spawn(process.execPath, [`--max-old-space-size=${options.heapMb ?? 256}`, "-e",
-    options.source ?? HELPER_SOURCE], { stdio: ["pipe", "pipe", "ignore"] });
+  const child = atLoopPriority(() => spawn(process.execPath, [`--max-old-space-size=${options.heapMb ?? 256}`, "-e",
+    options.source ?? HELPER_SOURCE], { stdio: ["pipe", "pipe", "ignore"] }));
   const refs = (): void => {
     const ref = pending.size > 0 ? "ref" : "unref";
     child[ref]();
@@ -245,6 +252,7 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
       const id = nextId++;
       const line = JSON.stringify({ id, file: request.file, args: request.args ?? [], cwd: request.cwd,
         env: request.env ?? process.env, timeoutMs: request.timeoutMs, killSignal: request.killSignal,
+        niceness: options.niceness?.(request.file),
         // JSON has no Infinity: it would arrive as null, which execFile reads as a bound of nothing at all.
         maxBuffer: request.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : request.maxBuffer,
         input: request.input === undefined ? undefined : Buffer.from(request.input).toString("base64") });

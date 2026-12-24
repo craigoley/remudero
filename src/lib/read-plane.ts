@@ -149,7 +149,9 @@ function namedShare(totals: CallerTotals, windowMs: number): { by_caller: SyncSp
   return { by_caller, unnamed_ms: whole - named };
 }
 
-export function startReadPlaneTelemetry(options: { clock?: Clock; stallProfiler?: LoopStallProfilerOptions } = {}): {
+export function startReadPlaneTelemetry(options: { clock?: Clock; stallProfiler?: LoopStallProfilerOptions;
+  /** W1-T18527: called with each async child right after its start; the daemon lowers its priority here. */
+  onChildStarted?: (pid: number | undefined, file: string) => void } = {}): {
   sample: ReadPlaneSampler;
   stallProfiler: LoopStallProfiler;
   stop(): void;
@@ -238,6 +240,7 @@ export function startReadPlaneTelemetry(options: { clock?: Clock; stallProfiler?
     try { return originalAsyncSpawn.apply(this, args); }
     finally {
       const took = now() - began;
+      options.onChildStarted?.((this as { pid?: number }).pid, String((args[0] as { file?: unknown } | undefined)?.file ?? ""));
       asyncMs += took;
       for (const window of [sinceStart, ...lagWindows.values()]) window.asyncMs += took;
       try {
