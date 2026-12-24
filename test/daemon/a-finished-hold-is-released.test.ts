@@ -324,3 +324,34 @@ test("W1-T18530 criterion 3: every pass writes one row, also when no answer chan
     assert.deepEqual(w.rows.slice(1), [pass, pass]);
   } finally { w.close(); }
 });
+
+test("W1-T18564 criterion 3: a release refused for the record itself is reported to its owner once, and one that can clear by itself is not", async () => {
+  const path = "plan/tasks.d/W1-T10-ready.yaml";
+  const text = record("W1-T10", until("remudero#100"));
+  for (const [result, reports] of [
+    [landing({ refused: [{ path, reason: "red lint" }] }), 1],
+    [landing({ refused: [{ path, reason: "main is red too", mainRed: true }] }), 0],
+    [landing({ error: "lock held" }), 0],
+  ] as const) {
+    const w = world({ "W1-T10-ready.yaml": text });
+    try {
+      const reasons = ["on main 1", "on main 2"];
+      w.deps.land = async () => ({ ...result, refused: result.refused.map((entry) => ({ ...entry, reason: `${entry.reason} ${reasons.shift()}` })) });
+      const settled = new Map<string, string>();
+      await releaseFinishedHolds(w.deps, settled);
+      await releaseFinishedHolds(w.deps, settled);
+      assert.equal(w.reports.length, reports, "the same record refused again on a newer main is not reported again");
+      for (const report of w.reports) {
+        assert.deepEqual([report.class, report.taskId], ["MANUAL", "HOLD:W1-T10:refused"]);
+        assert.match(report.detail, /plan\/tasks\.d\/W1-T10-ready\.yaml.*red lint on main 1/);
+        assert.ok(report.options.some((option) => option.label === report.recommendation));
+      }
+    } finally { w.close(); }
+  }
+  // An edit that cannot be made is the record's own fault too.
+  const unedited = world({ "W1-T10-ready.yaml": record("W1-T10", '  dispatch_hold_until:\n\n    - "remudero#100"\n') });
+  try {
+    await releaseFinishedHolds(unedited.deps, new Map());
+    assert.deepEqual([unedited.landed, unedited.reports.map((report) => report.taskId)], [[], ["HOLD:W1-T10:refused"]]);
+  } finally { unedited.close(); }
+});

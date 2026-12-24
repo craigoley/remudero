@@ -160,6 +160,21 @@ function closedPrerequisiteReport(task: string, names: readonly string[]): Escal
   };
 }
 
+function refusedReleaseReport(task: string, path: string, reason: string): Escalation {
+  const repair = "Correct the record";
+  return {
+    class: "MANUAL", taskId: `HOLD:${task}:refused`,
+    summary: `${task} stays on hold although every condition is met: its release was refused`,
+    detail: `The fleet tried to end the hold in ${path}. The edit was refused: ${reason}`,
+    options: [
+      { label: repair, detail: "Fix what the refusal names. The next pass then ends the hold by itself.", kind: { type: "operator-only" } },
+      { label: "End the hold by hand", detail: "Remove dispatch_hold and dispatch_hold_until from the record.", kind: { type: "operator-only" } },
+    ],
+    recommendation: repair,
+    consequence: `${task} stays on hold, and so does the review of its pull request.`,
+  };
+}
+
 function closedBuildReport(task: string, number: number): Escalation {
   const rebuild = "Let the fleet build it";
   return {
@@ -210,6 +225,7 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
   if (paths.length === 0) return pass;
   const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths }, (args) => git(at.checkoutDir, args, { maxBuffer: 1 << 26 }));
   const staged = deps.staged();
+  const refusals: Escalation[] = [];
   const ready: Array<{ input: TaskFileInput; settle: (landed: TaskFilesLandingResult) => void }> = [];
   let from: HoldConditionSources = deps;
   for (const { path, shard } of heldQueuedShards([...files].map(([path, file]) => ({ path, text: file.text })))) {
@@ -250,8 +266,15 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
     if ([...readings.values()].some((reading) => reading !== "met")) { answer("waiting", { conditions: read }); continue; }
     const day = (deps.clock ?? systemClock).iso().slice(0, 10);
     const reason = `${day}: every condition is met (${met.join(", ")})`;
+    // The same bytes refuse again on each main, so the owner hears of them once.
+    const reportRefusal = (why: string): void => {
+      const key = `${task}:refused`;
+      if (settled.get(key) === text) return;
+      settled.set(key, text);
+      refusals.push(refusedReleaseReport(task, path, why));
+    };
     const edited = releasedRecordText(text, reason);
-    if ("refused" in edited) { answer("refused", { reason: edited.refused, conditions: read }); continue; }
+    if ("refused" in edited) { answer("refused", { reason: edited.refused, conditions: read }); reportRefusal(edited.refused); continue; }
     ready.push({
       input: { relPath: path, content: edited.text, claim: `The hold on ${task} ends because every condition it names is met`,
         proof: `grep: hold_released: "${day} in ${path}` },
@@ -259,14 +282,18 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
         const refusal = [...landed.refused, ...landed.setAside].find((entry) => entry.path === path);
         const accepted = landed.landed.includes(path) || landed.waiting.includes(path);
         if (refusal !== undefined || !accepted) answer("refused", { reason: refusal?.reason ?? landed.error ?? "the landing staged nothing", conditions: read });
-        else answer("released", { reason, conditions: read, pr_url: landed.prUrl ?? null });
+        // A red that main causes, or a failed push, can clear by itself; only the record's own refusal needs its owner.
+        if (refusal !== undefined && refusal.mainRed !== true) reportRefusal(refusal.reason);
+        if (refusal === undefined && accepted) answer("released", { reason, conditions: read, pr_url: landed.prUrl ?? null });
       },
     });
   }
   pass.ready = ready.length;
-  if (ready.length === 0) return pass;
-  const landed = await deps.land(at, ready.map(({ input }) => input), sha);
-  for (const { settle } of ready) settle(landed);
+  if (ready.length > 0) {
+    const landed = await deps.land(at, ready.map(({ input }) => input), sha);
+    for (const { settle } of ready) settle(landed);
+  }
+  for (const refusal of refusals) await deps.report(refusal);
   return pass;
 }
 
