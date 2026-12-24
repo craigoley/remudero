@@ -19,17 +19,24 @@ import { deriveTaskReferent, parseProposalRegistryResult, ProposalRegistryBusyEr
 import { buildInboxDismissalAudit, inboxDismissalReceipts } from "./inbox-dismissal-audit.js";
 import { INBOX_STALE_AFTER_MS } from "./nav-badge-view.js";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
-import { buildSlowLaneInbox, classifyAllProposalsSliced, inboxClassificationEvidence, inboxLanes, lapseInboxKeeps, materializeInboxAttentionCensus, nextInboxSnoozeWake, peekClassifiedInbox, pruneInboxTriage, readInboxStores, recordInboxFirstSeen, readSlowLaneInbox, type ClassifiedInbox, type InboxBuildInput, type InboxBuildMessage, type InboxStores, type PanelGraphDeps } from "./panel-graph.js";
+import { buildSlowLaneInbox, classifyAllProposalsSliced, inboxClassificationEvidence, inboxLanes, lapseInboxKeeps, materializeInboxAttentionCensus, nextInboxSnoozeWake, peekClassifiedInbox, pruneInboxTriage, readInboxStores, recordInboxFirstSeen, readSlowLaneInbox, INBOX_RENEWING, inboxRenewing, renewLateInbox, type ClassifiedInbox, type InboxBuildInput, type InboxBuildMessage, type InboxStores, type PanelGraphDeps } from "./panel-graph.js";
 import { projectWhyMeFeedback, type WhyMeFeedback } from "./inbox-why-me.js";
 import { writeVerdictReceipts } from "./inbox-verdict-receipts.js";
 import { readSnapshotCursor, snapshotCursor } from "./read-page.js";
+import { SLOW_LANE_STORE_BUDGET_MS } from "./view-freshness.js";
 import { pagesWithin, viewKey, type ViewDefinition, type ViewSource } from "./views.js";
 import type { ShadowPopulation } from "./view-shadow-store.js";
 
 /** How often the slow lane reclassifies. An unchanged input set is answered from the classifier's memo. */
 export const INBOX_CLASSIFY_INTERVAL_MS = 60_000;
-/** An unchanged classification is re-stamped this often, so its age keeps saying how recently it was checked. */
-export const INBOX_CLASSIFICATION_RESTAMP_MS = INBOX_STALE_AFTER_MS / 2;
+/**
+ * W1-T18575: whether an unchanged classification is re-stamped by this pass. It is when the next pass, coming after
+ * the same gap and up to a quarter of it late, would land past the age at which readers call the store stale. A fixed
+ * 300 s against that 180 s limit had a quiet inbox judged stale for two minutes of every five.
+ */
+function restampDue(ageMs: number, gapMs: number): boolean {
+  return ageMs + gapMs * 1.25 >= SLOW_LANE_STORE_BUDGET_MS;
+}
 const validatedInstanceSources = new WeakMap<PanelGraphDeps, string>();
 const dismissalWindows = new WeakMap<PanelGraphDeps, { key: string; window: { from: string; to: string } }>();
 
@@ -67,6 +74,8 @@ export interface InboxRefreshMemo {
   whyMeFeedback?: WhyMeFeedback;
   identity?: string;
   writtenAtMs?: number;
+  /** When the last pass finished, written or not: the gap to this one says when the next will come. */
+  passedAtMs?: number;
 }
 
 export interface InboxRefresh {
@@ -195,7 +204,9 @@ export async function refreshInboxClassification(deps: PanelGraphDeps, memo: Inb
   const content = { ...inputs, snapshotKey: attentionCensus.snapshotKey, attentionCensus, ...(whyMeFeedback ? { whyMeFeedback } : {}) };
   const identity = persistedInboxIdentity(content);
   const changed = identity !== memo.identity;
-  const written = changed || memo.writtenAtMs === undefined || now - memo.writtenAtMs >= INBOX_CLASSIFICATION_RESTAMP_MS;
+  const written = changed || memo.writtenAtMs === undefined
+    || restampDue(now - memo.writtenAtMs, now - (memo.passedAtMs ?? now - INBOX_CLASSIFY_INTERVAL_MS));
+  memo.passedAtMs = now;
   const generatedAt = fixedClock(written ? now : memo.writtenAtMs!).iso();
   const bodies = inboxViewBodies(inboxLanes({ ...captured, stores }, deps.inboxRoot, { content, scope }), inboxStoreSource(generatedAt), content.snapshotKey);
   if (written) {
@@ -456,6 +467,7 @@ export function inboxLegacyView(deps: PanelGraphDeps, clock = systemClock): View
       }
       return undefined;
     },
+    settle: () => renewLateInbox(deps),
     compute: (params) => {
       const section = params.get("section");
       if (!INBOX_VIEW_SECTIONS.includes(section as InboxViewSection)) return { error: `section must be one of ${INBOX_VIEW_SECTIONS.join(", ")}` };
@@ -465,6 +477,7 @@ export function inboxLegacyView(deps: PanelGraphDeps, clock = systemClock): View
         const planSource = deps.readPlanSource?.();
         if (planSource?.state === "unavailable") return { status: 503, error: "plan_source_unavailable", detail: "Current plan evidence is unavailable." };
         const age = clock.now() - Date.parse(read.generatedAt);
+        if (planSource?.state !== "stale" && age > INBOX_STALE_AFTER_MS && inboxRenewing(deps)) return { status: 503, ...INBOX_RENEWING };
         if (planSource?.state === "stale" || !Number.isFinite(age) || age < 0 || age > INBOX_STALE_AFTER_MS) {
           return { status: 503, error: "inbox_snapshot_stale", detail: "The maintained classification or its current plan source is missing, invalid or stale." };
         }

@@ -15,6 +15,9 @@
 # (`outside-cwd-denial`, observed `probe-never-ran`), so the first non-zero is itself a non-execution. Out of band the
 # ledger carries two more `blocked_containment` rows of that text (W1-T18109-1797996595970, W1-T18249-1798028637188)
 # whose tasks merged on sibling runs; the census counts one.
+# R130: the census now counts both rows R129 read out of band: W1-T18109 (outside-cwd-denial, observed
+# probe-never-ran) and W1-T18249 (observed write-never-attempted). Neither observation is a denial the guard saw,
+# and both tasks merged on sibling runs (#23391, #23497), so both fires are retries, not verdicts.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
 status: open

@@ -230,10 +230,15 @@ test("W1-T17930 criterion 3: a main or a head that moved during the check or bef
   });
 });
 
-test("W1-T17930 criterion 4: invariant:every-other-cause-still-refreshes — a head without green checks, a refresh-relevant path beside the overlap and a check that throws or judged another head update the branch as before", async (t) => {
+test("W1-T17930 criterion 4: invariant:every-other-cause-still-refreshes — a refresh-relevant path beside the overlap and a check that throws or judged another head update the branch as before; a head without green checks waits", async (t) => {
   await t.test("checks not green", async (sub) => {
     const w = world(sub);
-    assertUpdated(w, await inside(w, (shim) => pass(w, shim, { readChecksGreenReviewed: () => false })), undefined);
+    const waiting = await inside(w, (shim) => pass(w, shim, { readChecksGreenReviewed: () => false }));
+    assert.equal(waiting.outcome, "direct-merge-preflight-refused", waiting.said);
+    assert.deepEqual([waiting.updates, waiting.armed, waiting.merges.length], [0, 0, 0]);
+    assert.equal(waiting.row.reason, "own_checks_not_green");
+    assert.equal(waiting.row.merged_head_check, undefined, "the check was not asked");
+    assertClean(w);
   });
   await t.test("a package.json change beside the overlap", async (sub) => {
     const w = world(sub, { main: { ...MAIN_SIDE, "package.json": `${JSON.stringify({ name: "fixture", type: "module", version: "2.0.0" })}\n` } });
@@ -353,7 +358,7 @@ test("W1-T18065 criterion 3: invariant:every-other-cause-is-still-refreshed — 
   assert.deepEqual(picks(), [], "left to the merge step");
   assert.deepEqual(picks({ behind: 11 }), [], "the distance refresh leaves it too");
   assert.deepEqual(picks({ behind: 61 }), ["distance-overlap"], "past the ceiling it is refreshed");
-  assert.deepEqual(picks({ base: { files: ["src/mine.ts", ".github/workflows/ci.yml"], truncated: false } }), ["ready-overlap"], "a workflow change beside the overlap");
+  assert.deepEqual(picks({ base: { files: ["src/mine.ts", "package.json"], truncated: false } }), ["ready-overlap"], "a package change beside the overlap");
   assert.deepEqual(picks({ base: { files: ["src/mine.ts", "scripts/x-baseline.json"], truncated: false } }), ["ready-overlap"], "a baseline change beside the overlap");
   assert.deepEqual(picks({ source: readOf("src/theirs.ts") }), ["ready-overlap"], "its test reads another file main changed");
   assert.deepEqual(picks({ source: null }), ["ready-overlap"], "its test is unread");
@@ -452,13 +457,69 @@ test("W1-T18270 criterion 3: the sweep leaves such a PR to the merge step instea
   assert.deepEqual(p.rows.filter((row) => String(row.step).startsWith("sweep.update_branch")), []);
 });
 
-test("W1-T18270 criterion 4: invariant:any-other-cause-still-refreshes — another baseline, a workflow or package file, and an edit to the gate's own script on either side keep the branch update", () => {
+test("W1-T18270 criterion 4: invariant:any-other-cause-still-refreshes — another baseline, a package or compiler file, and an edit to the gate's own script on either side keep the branch update", () => {
   const own = ["src/mine.ts"];
   const only = (files: string[], pr = own, truncated = false) => onlyOwnFilesRefresh(pr, { files, truncated });
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE, "src/theirs.ts"]), true);
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE], [...own, LEDGER_BASELINE]), true, "a PR that edits the baseline itself");
   assert.equal(only([LEDGER_BASELINE]), false, "the baseline alone has its own check");
-  for (const other of ["scripts/x-baseline.json", ".github/workflows/ci.yml", "package.json", GATE]) assert.equal(only(["src/mine.ts", LEDGER_BASELINE, other]), false, other);
+  for (const other of ["scripts/x-baseline.json", "tsconfig.json", "package.json", GATE]) assert.equal(only(["src/mine.ts", LEDGER_BASELINE, other]), false, other);
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE], [...own, GATE]), false, "the PR edits the gate");
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE], own, true), false, "a cut list");
+});
+
+const CI = ".github/workflows/ci.yml";
+const CI_GATE = ".github/workflows/ci-gate.yml";
+/** What main changed: a CI workflow and a file the PR does not touch. */
+const MAIN_WORKFLOW: Files = { [CI]: "name: ci\non: [push]\n", "src/theirs.ts": "export const theirs = 2;\n" };
+
+test("W1-T18476 criterion 1: a passed PR is merged at its exact head when main changed only its CI workflows, once the merged tree type-checks", async (t) => {
+  const mains: Array<[string, Files]> = [["ci.yml", MAIN_WORKFLOW], ["both workflows and the PR's own file", { ...MAIN_WORKFLOW, ...MAIN_SIDE, [CI_GATE]: "name: ci-gate\n" }]];
+  for (const [name, main] of mains) await t.test(name, async (sub) => {
+    const w = world(sub, { main });
+    const p = await inside(w, (shim) => pass(w, shim));
+    assert.equal(p.outcome, "direct-merged", `${p.said}\n${JSON.stringify(p.check)}`);
+    assert.deepEqual([p.updates, p.armed, p.merges.length], [0, 0, 1]);
+    assert.match(p.merges[0]!, new RegExp(`sha=${w.headSha}`), "the merge names the head that was checked");
+    assert.deepEqual([p.check.verdict, p.check.head_sha, p.check.main_sha], ["pass", w.headSha, w.mainSha]);
+    assertClean(w);
+  });
+});
+
+test("W1-T18476 criterion 2: when main changed the write-only ledger baseline beside its CI workflow, that gate runs on the merged tree and its answer decides", async (t) => {
+  const { "src/shared.ts": _own, ...gated } = MAIN_BOTH;
+  const main = { ...gated, ...MAIN_WORKFLOW };
+  const w = gatedWorld(t, { main });
+  const p = await inside(w, (shim) => pass(w, shim));
+  assert.equal(p.outcome, "direct-merged", `${p.said}\n${JSON.stringify(p.check)}`);
+  assert.deepEqual([p.updates, p.merges.length, p.check.ledger_gate], [0, 1, "pass"]);
+  const red = gatedWorld(t, { main, pr: { ...PR_SIDE, "src/extra.ts": emits("extra") } });
+  const refused = await inside(red, (shim) => pass(red, shim));
+  assert.deepEqual([refused.outcome, refused.updates, refused.merges.length, refused.check.ledger_gate], ["direct-merge-updated", 1, 0, "refused"]);
+});
+
+test("W1-T18476 criterion 3: the light pass leaves such a PR to the merge step, which merges it with no branch update", async (t) => {
+  const w = lightWorld(t, { main: MAIN_WORKFLOW });
+  const p = await inside(w, (shim) => lightPass(w, shim));
+  assert.deepEqual([p.updates, p.merges.length], [0, 1], JSON.stringify(p.rows, null, 1));
+  assert.deepEqual(p.rows.filter((row) => String(row.step).startsWith("sweep.update_branch")), []);
+});
+
+test("W1-T18476 criterion 5: invariant:a-merge-that-does-not-hold-is-still-refused — a merged tree with a type error updates the branch", async (t) => {
+  const w = world(t, { start: { "src/theirs.ts": "export const theirs = 1;\n" }, main: { ...MAIN_WORKFLOW, "src/theirs.ts": "export const renamed = 1;\n" },
+    pr: { ...PR_SIDE, "src/user.ts": "import { theirs } from \"./theirs.js\";\nexport const user = theirs;\n" } });
+  const p = await inside(w, (shim) => pass(w, shim));
+  assert.deepEqual([p.outcome, p.updates, p.armed, p.merges.length], ["direct-merge-updated", 1, 0, 0], p.said);
+  assertClean(w);
+});
+
+test("W1-T18476 criterion 6: invariant:any-other-cause-still-refreshes — a PR that edits a CI workflow itself, and a package file, compiler file or other baseline beside the workflow, keep the branch update", () => {
+  const only = (files: string[], pr = ["src/mine.ts"], truncated = false) => onlyOwnFilesRefresh(pr, { files, truncated });
+  for (const workflow of [CI, CI_GATE]) {
+    for (const own of [CI, CI_GATE]) assert.equal(only([workflow, "src/theirs.ts"], ["src/mine.ts", own]), false, `the PR edits ${own}, main ${workflow}`);
+    for (const other of ["package.json", "package-lock.json", "tsconfig.json", "scripts/x-baseline.json"]) assert.equal(only([workflow, other]), false, other);
+    assert.equal(only([workflow, LEDGER_BASELINE, GATE]), false, "main edits the gate");
+    assert.equal(only([workflow], undefined, true), false, "a cut list");
+  }
+  assert.equal(only(["src/theirs.ts"]), false, "nothing refreshes it");
 });

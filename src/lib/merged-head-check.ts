@@ -162,7 +162,7 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     await read(git, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", `refs/heads/${target.baseRef}`, `refs/pull/${target.prNumber}/head`]);
     const base = (await read(git, ["merge-base", mainSha, headSha])).trim();
     const [prFiles, mainFiles] = [await changedFiles(git, base, headSha), await changedFiles(git, base, mainSha)];
-    if (!onlyOwnFilesRefresh(prFiles, { files: mainFiles, truncated: false })) throw new NoAnswer(`the PR's own files are not the only refresh cause at main ${mainSha}`);
+    if (!onlyOwnFilesRefresh(prFiles, { files: mainFiles, truncated: false })) throw new NoAnswer(`main ${mainSha} changed more than the PR's own files and the CI workflows`);
     const merged = await git(["merge-tree", "--write-tree", "--no-messages", mainSha, headSha]);
     if (merged.status === 1) return answer("refused", { reason: "the merge with main conflicts" });
     const tree = merged.stdout.split("\n")[0]!.trim();
