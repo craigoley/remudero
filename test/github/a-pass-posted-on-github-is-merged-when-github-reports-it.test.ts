@@ -181,6 +181,20 @@ test("W1-T18328 criterion 3: a pass whose record follows its status by a few sec
   assert.deepEqual(pass.seen.armed, [1]);
 });
 
+test("W1-T18718 criterion 3: a posted pass is merged while a container recycle waits", async () => {
+  const ran: Array<string | undefined> = [];
+  let onPass: (head: string) => void = () => {};
+  const lane = daemon.startPostedPassLane({
+    watchPostedPasses: (listener) => { onPass = listener; return () => {}; },
+    sweepLight: async (scope) => { ran.push(scope?.postedHead); },
+    checkStop: () => undefined,
+    checkPause: () => "PAUSE requested: container recycle (deploy/recycle-container.sh); actor: operator@fleet",
+  }, () => undefined, () => {});
+  onPass(HEAD); await lane.settled(); await turns();
+  assert.deepEqual(ran, [HEAD]);
+  lane.stop();
+});
+
 test("W1-T18328 criterion 4: invariant:a-missed-event-leaves-the-pass-to-the-sweep", async (t) => {
   const heads = ["1", "2", "3", "4"].map((digit) => digit.repeat(40));
   const state: { stop?: string; pause?: string; latched?: boolean } = {};

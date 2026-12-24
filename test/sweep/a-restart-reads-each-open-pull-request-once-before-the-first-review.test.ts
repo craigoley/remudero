@@ -217,7 +217,7 @@ test("W1-T13709 criteria 1 and 3: idle serves the tick read, records its age, an
   }
 });
 
-test("W1-T13709 criterion 3: a served list in a scoped pass is acted on as a last good list, and boot's is not", async () => {
+test("W1-T13709 criterion 3: a served list in a scoped pass is acted on as a last good list, and boot's only for a merge", async () => {
   for (const [scope, guarded] of [[IDLE, true], [{ reviewOnly: true, scope: "drain" } as LightPassScope, true], [BOOT, false]] as const) {
     const f = fixture();
     try {
@@ -226,8 +226,7 @@ test("W1-T13709 criterion 3: a served list in a scoped pass is acted on as a las
       const served = servedOpenPrViews(() => generation(TICK_STARTED_AT_MS + 5, [view("head-tick")]), () => TICK_STARTED_AT_MS);
       await f.hook(served)(scope);
       assert.equal(f.timing()[0]?.views_source, "tick_read");
-      assert.equal(typeof f.builds[0]?.armImpl === "function", guarded,
-        `${scope.scope}: a direct merge ${guarded ? "names the list's head" : "is not tied to the list's head"}`);
+      assert.equal(typeof f.builds[0]?.armImpl, "function", `${scope.scope}: a direct merge names the list's head`);
       const moved = f.rows.filter((row) => row.step === "sweep.head_moved");
       if (guarded) {
         assert.ok(moved.length >= 1, JSON.stringify(f.rows));

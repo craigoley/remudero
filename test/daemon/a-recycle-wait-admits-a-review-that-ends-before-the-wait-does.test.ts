@@ -317,8 +317,10 @@ describe("test/daemon/a-recycle-wait-admits-a-review-that-ends-before-the-wait-d
     assert.ok(admitted.rows.some((r) => r.step === "daemon.recycle_wait.review_admitted" && r.extra.surface === "light"));
 
     const held = await dispatchPhase(t, RECYCLE, 2500);
-    assert.deepEqual(held.calls, [], "no pass runs when the review would outlive the wait");
-    assert.ok(held.rows.some((r) => r.step === "daemon.sweep_light.held" && r.extra.phase === "dispatch"
-      && r.extra.reason === "recycle_pause" && r.extra.detail === RECYCLE));
+    // W1-T18718: the pass still runs, to merge what already passed.
+    assert.ok(held.calls.length > 0 && held.calls.every((c) => c.scope?.admit?.("review") === false && c.scope.admit("plan-review") === false),
+      "no review is admitted when it would outlive the wait");
+    assert.ok(held.rows.some((r) => r.step === "daemon.sweep_light.review_only" && r.extra.phase === "dispatch"
+      && r.extra.merge_only === true && r.extra.detail === RECYCLE));
   });
 });
