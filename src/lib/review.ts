@@ -10420,10 +10420,10 @@ function stripQuotes(s: string, isProof = false): string {
  */
 const quotedProofAsWritten = new WeakMap<AcceptanceCriterion, string>();
 
-/**
- * W1-T14913: body proofs compared with the record under one reading for the whole body: as-written only if that
- * set equals the record's, else YAML. Never row by row (#20963).
- */
+/** W1-T14913: every body criterion's proof as compared with its record's, index-aligned, under ONE reading for the whole
+ *  body. A legacy body (rendered before W1-T14913, backslashes unescaped inside quotes) is read as written when its
+ *  as-written proof set IS the record's; every other body is read as YAML decodes it. Never row by row: mixing the two
+ *  readings would accept a body that neither complete reading matches (#20963's fourteenth review). */
 export function bodyProofsAgainstRecord(criteria: readonly AcceptanceCriterion[], recordProofs: ReadonlySet<string>): string[] {
   const asWritten = criteria.map((c) => quotedProofAsWritten.get(c)?.trim() ?? c.proof.trim());
   const written = new Set(asWritten.filter((p) => p.length > 0));
