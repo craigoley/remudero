@@ -8434,7 +8434,8 @@ type SweepPrView = OpenPrView & {
   reviewWithheld?: ReviewWithheldLadder;
   pendingProofWaitReason?: string;
   /** W1-T14872 — sweep-local, set only by {@link heartbeatRetryView}: the pending claim's reviewer beat inside the silence
-   *  bound, so the claim is not stale however old (invariant live-claim-waits). The value is the reading's text. */
+   *  bound, or (W1-T18199) past it while this process still runs that review, so the claim is not stale however old
+   *  (invariant live-claim-waits). The value is the reading's text. */
   reviewPendingHeartbeatFresh?: string;
   /** W1-T16985 — sweep-local, set only by {@link requeueAdmissionView}: the pending showing is a reviewer-code requeue's own
    *  announcement and no review holds the head, so a light pass may admit the review it announces. */
@@ -22009,6 +22010,11 @@ export function heartbeatRetryView<T extends SweepPrView>(pr: T, heartbeats: Rev
       : { ...held, reviewPendingOwnerDead: undefined, reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined };
   }
   if (pr.reviewPendingOwnerDead === true) return pr;
+  // W1-T18199: a judge can be quiet past its bound while its review runs here. This process's review mutex would refuse a
+  // second review of this input anyway, so the claim is held, not called orphaned; the settled review releases the key.
+  if (beat.state === "silent" && inFlightReviewKeys.has(reviewOutcomeKeyForPr(pr))) {
+    return { ...pr, reviewPendingHeartbeatFresh: `${reviewClaimBeatText(beat)}, its review still running here` };
+  }
   return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGoneReason: reviewClaimBeatText(beat),
     reviewPendingOwnerGone: beat.state === "silent" ? "heartbeat-silent" : "reviewer-checkout-vanished" };
 }
