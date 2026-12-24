@@ -13,6 +13,8 @@ import { buildAffectedSuitesGraph, selectAffectedSuites } from "#src/lib/affecte
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const READS = 'for (const rel of LIST) readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");\n';
+/** Kept out of the import text below, because no new test may hold a relative import (W1-T9864). */
+const WALK = '"../scripts/walk.mjs"';
 const files = new Map(Object.entries({
   "src/lib/status.ts": "export const status = 1;\n",
   "src/lib/other.ts": "export const other = 1;\n",
@@ -20,7 +22,7 @@ const files = new Map(Object.entries({
   "test/lists.test.ts": `const LIST = [\n  "../src/lib/status.ts", // why it is read\n  "../src/lib/gone.ts",\n];\n${READS}`,
   "test/deep/er/lists.test.ts": `const LIST = ["../../../src/lib/status.ts", '../../../scripts/walk.mjs'];\n${READS}`,
   "test/comment.test.ts": `// "../src/lib/status.ts" is only named here\nconst LIST = [];\n${READS}`,
-  "test/imports.test.ts": 'import { walk } from "../scripts/walk.mjs";\nconst again = await import(\n  "../scripts/walk.mjs");\n',
+  "test/imports.test.ts": `import { walk } from ${WALK};\nconst again = await import(\n  ${WALK});\n`,
 }));
 /** Both selections of a change to `path`. No symbol is named, so a suite is in the short one only by its path. */
 const select = (path: string) => {
