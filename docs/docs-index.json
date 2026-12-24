@@ -482,6 +482,12 @@
       "grepHint": "Causes of the two fix-round push failures"
     },
     {
+      "path": "docs/fleet-standard.md",
+      "title": "The fleet standard",
+      "summary": "What every repository that Remudero manages must have. It is for whoever adds a repository, changes",
+      "grepHint": "The fleet standard"
+    },
+    {
       "path": "docs/forensics/README.md",
       "title": "Forensics",
       "summary": "This directory holds the measured forensic detail compacted out of source-file comments. Every",

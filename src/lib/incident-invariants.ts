@@ -480,7 +480,8 @@ export const INVARIANT_INCIDENT_KIND = "invariant";
 export const INVARIANT_INCIDENT_SOURCE = "gateway";
 
 /** W1-T14647: each rule id's catalog template (incident-templates.ts), a literal per rule. serve-memory.ts's relief
- *  escalation writes through {@link invariantFindingLedgerLine} too, so its rule is here beside the evaluator's own. */
+ *  escalation and the daily model trial check (model-trial-health.ts) write through {@link invariantFindingLedgerLine}
+ *  too, so their rules are here beside the evaluator's own. */
 export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "dispatch-stall": "invariant.dispatch-stall",
   "repeated-refusal": "invariant.repeated-refusal",
@@ -490,6 +491,7 @@ export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "daemon-loop-silent": "invariant.daemon-loop-silent",
   "serve-cpu-budget": "invariant.serve-cpu-budget",
   "serve-memory-relief": "invariant.serve-memory-relief",
+  "model-trial-fault": "invariant.model-trial-fault",
 };
 
 /** One {@link InvariantFinding} as the `incident.event` ledger row `serve.ts`'s timer appends. W1-T14647: it names its

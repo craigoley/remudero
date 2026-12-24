@@ -309,6 +309,11 @@ function staleProofReplacementEvidence(taskId: string, r: StaleProofReplacement)
     `could not open a PR. The harness verified \`${r.newProof}\` fails at the merge base and passes at that head.`;
 }
 
+/** W1-T18677: what `refusedBuildToReopen` (refused-build-head.ts) asks of whoever corrects a refused proof. OBSERVED 2026-12-24:
+ *  a second edit reworded WRECK-T40's claim to fit its new proof, and the finished build was thrown away and built again. */
+export const FINISHED_BUILD_KEPT_NOTE =
+  "the finished build is kept and opened once the proof is corrected; a changed title or claim voids it, and the task is built anew";
+
 function staleProofReplacementComment(taskId: string, runId: string, r: StaleProofReplacement, at: string): string[] {
   return [
     `${REFUSAL_AMENDMENT_MARKER}${taskId}, run ${runId}, ${at}): the harness replaced a ${r.commentOnly ? "comment-only " : ""}stale proof ` +
@@ -316,6 +321,7 @@ function staleProofReplacementComment(taskId: string, runId: string, r: StalePro
     `  was: ${r.oldProof}`,
     `  now: ${r.newProof} (fails at the merge base, passes at ${r.headSha} on ${r.branch})`,
     "  this task is held from dispatch until its record changes",
+    `  ${FINISHED_BUILD_KEPT_NOTE}`,
   ];
 }
 

@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  APPROVAL_DUPLICATE_CUTOFF,
   approveProposal,
   draftedDuplicate,
   draftedShardSlugs,
@@ -91,7 +92,7 @@ test("approveProposal REFUSES a READY proposal whose draft duplicates a task rec
   if (!result.ok) {
     assert.equal(result.duplicateOf, "W1-T2453", "the refusal must NAME the already-filed task");
     assert.match(result.refusal, /already on origin\/main/);
-    assert.match(result.refusal, /REFRAME|RETIRE/, "and must offer the two additive answers");
+    assert.match(result.refusal, /RETIRE the proposal\. .*REDRAFT it with a title/, "and must offer the two answers");
   }
   assert.equal(gw.branchCalls, 0, "no branch may be cut for a refused ratification");
   assert.equal(gw.prCalls, 0, "and no PR opened");
@@ -128,7 +129,7 @@ test("an ABSENT or EMPTY corpus fails OPEN — the checker's own blindness never
 
 // ── Claim 3: THE ELEVEN NEAR-IDENTICAL PROPOSAL SUMMARIES ARE NOT COLLAPSED ─────────────────
 
-test("the eleven near-identical escalation SUMMARIES all collapse at the PROPOSAL level; scored on the drafted SLUG the check flags only the two that genuinely restate each other", () => {
+test("the eleven near-identical escalation SUMMARIES all collapse at the PROPOSAL level; scored on the drafted SLUG only the two that genuinely restate each other stand out, and an approval files all eleven", () => {
   // Verbatim from the live registry on 2026-08-29 — legitimately DISTINCT proposals, one per PR.
   const prs = ["#2971", "#3030", "#3059", "#3054", "#3063", "#3194", "#3189", "#3199", "#3205", "#3227", "#3256"];
   const summaries: DuplicateCorpusEntry[] = prs.map((n) => ({
@@ -170,10 +171,11 @@ test("the eleven near-identical escalation SUMMARIES all collapse at the PROPOSA
   );
   const flagged: Array<{ i: number; of: string; score: number }> = [];
   for (let i = 0; i < draftTitles.length; i++) {
-    const dup = draftedDuplicate(fragment(draftTitles[i]), draftCorpus.filter((e) => e.id !== `W1-T90${i}`));
+    const dup = draftedDuplicate(fragment(draftTitles[i]), draftCorpus.filter((e) => e.id !== `W1-T90${i}`),
+      { cutoff: DEFAULT_DUPLICATE_CUTOFF });
     if (dup) flagged.push({ i, of: dup.duplicateOf, score: dup.score });
   }
-  // MEASURED, not asserted at zero: the slug check DISCRIMINATES rather than collapses. It flags
+  // MEASURED, not asserted at zero: at the warn-only cutoff the slug check DISCRIMINATES rather than collapses. It flags
   // exactly the two drafts that genuinely restate each other — both say "the escalation finding
   // is a bare count", which is the already-shipped W1-T2453 cluster — and passes the other nine,
   // which are distinct work. 11 collapse at the proposal level; 2 at the slug level.
@@ -183,7 +185,9 @@ test("the eleven near-identical escalation SUMMARIES all collapse at the PROPOSA
     `expected exactly the two mutual restatements to flag; got ${JSON.stringify(flagged)}`,
   );
   assert.ok(flagged.every((f) => f.score >= DEFAULT_DUPLICATE_CUTOFF));
-  assert.equal(draftTitles.length - flagged.length, 9, "nine of the eleven siblings ratify unimpeded");
+  assert.equal(draftTitles.length - flagged.length, 9, "nine of the eleven siblings stay under it");
+  // W1-T18637: an approval refuses only at its own higher cutoff, which these two (one word pair in common) don't reach.
+  assert.ok(flagged.every((f) => f.score < APPROVAL_DUPLICATE_CUTOFF));
 });
 
 // ── Claim 4: the slug extractor tolerates the NEW-<n> placeholder ids ───────────────────────
@@ -209,7 +213,7 @@ test("KNOWN LIMIT: drafts whose slugs differ ONLY by a number DO collapse — th
   const dup = draftedDuplicate(fragment("the rung mishandles 3030 in its own arm"), corpus);
   assert.notEqual(dup, undefined, "two slugs differing only by a number score above the cutoff");
   assert.equal(dup?.duplicateOf, "W1-T901");
-  // The remedy is the refusal's own two answers (cite or reframe), never a lowered cutoff.
+  // The remedy is the refusal's own two answers (retire, or a title that says what is new).
 });
 
 // ── Claim 6: the corpus builder — both arms, no repository ─────────────────────────────────
