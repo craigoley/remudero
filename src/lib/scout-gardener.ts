@@ -447,31 +447,36 @@ const scoutWrote = (r: Record<string, unknown>): boolean => (r.gardener_origin a
  *  (`plan_merge_unread`, `fleet_ledger_missing`) and a bound left to a person say it too, often without an error. */
 const SCOUT_WAIT_REASONS: ReadonlySet<unknown> = new Set(["own_files_held", "merged_head_check_running", "freshness_latch", "direct_merge_in_flight"]);
 
-/** What a wait row waits on: its pull request at one head, with the reason it gives. Undefined: the row names no pull request. */
-function waitSubject(r: Record<string, unknown>): string | undefined {
-  if (r.remedy !== "retry-later" || !SCOUT_WAIT_REASONS.has(r.reason) || r.remedy_error !== undefined || r.pr_number === undefined) return undefined;
-  return JSON.stringify([r.step, r.pr_number, r.prior_head_sha, r.reason]);
+/** A wait row says at which head it waits and why. Undefined: the row is no wait. */
+function waitOf(r: Record<string, unknown>): string | undefined {
+  if (r.remedy !== "retry-later" || !SCOUT_WAIT_REASONS.has(r.reason) || r.remedy_error !== undefined) return undefined;
+  return JSON.stringify([r.prior_head_sha, r.reason]);
 }
 
 /**
  * `rows` without the ones that record a normal wait. OBSERVED 2026-12-23: 325 `automerge.direct_merge_preflight_refused`
  * rows were filed as a failure (W1-T18288) though each said `remedy: "retry-later"`: another pull request held the same
  * files, or a check was still running. Such a row is a failure only when it carries the error of a read that failed, or
- * when the same head gives the same wait for a day or longer, because a wait that never ends is one.
+ * when the same head gives the same wait for a day or longer, because a wait that never ends is one. A row of the same
+ * pull request with another head or reason ends the wait, so one that comes back later is measured from its return.
+ * A row that names no pull request stays: nothing can show that its wait ended.
  */
 export function withoutScoutWaits<R extends Record<string, unknown>>(rows: readonly R[]): R[] {
-  const spans = new Map<string, { first: number; last: number }>();
-  for (const r of rows) {
-    const subject = waitSubject(r);
-    const t = rowMs(r);
-    if (subject === undefined || !Number.isFinite(t)) continue;
-    const span = spans.get(subject);
-    spans.set(subject, { first: Math.min(t, span?.first ?? t), last: Math.max(t, span?.last ?? t) });
+  const dropped = new Set<R>();
+  const current = new Map<string, { wait: string | undefined; first: number; rows: R[] }>();
+  const inOrder = rows.filter((r) => r.pr_number !== undefined && Number.isFinite(rowMs(r))).sort((a, b) => rowMs(a) - rowMs(b));
+  for (const r of inOrder) {
+    const pr = JSON.stringify([r.step, r.pr_url ?? r.pr_number]);
+    const wait = waitOf(r);
+    const before = current.get(pr);
+    const run = before !== undefined && before.wait === wait ? before : { wait, first: rowMs(r), rows: [] };
+    current.set(pr, run);
+    if (wait === undefined) continue;
+    run.rows.push(r);
+    if (rowMs(r) - run.first < DAY_MS) dropped.add(r);
+    else for (const waited of run.rows.splice(0)) dropped.delete(waited);
   }
-  return rows.filter((r) => {
-    const span = spans.get(waitSubject(r) ?? "");
-    return span === undefined || span.last - span.first >= DAY_MS;
-  });
+  return rows.filter((r) => !dropped.has(r));
 }
 
 /**

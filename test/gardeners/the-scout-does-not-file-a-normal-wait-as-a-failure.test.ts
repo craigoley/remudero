@@ -61,4 +61,12 @@ test("a head that gives the same wait for a day is a failure, and a new head or 
   assert.deepEqual(symptoms(t, from([96, 84, 73], ["a"])), [], "a wait under a day");
   assert.deepEqual(symptoms(t, from([96, 84, 72], ["a", "a", "b"])), [], "a push moved the head");
   assert.deepEqual(symptoms(t, from([96, 84, 72], ["a"], ["own_files_held", "own_files_held", "freshness_latch"])), [], "the wait changed");
+  const steady = Array.from({ length: 7 }, (_, i) => 96 - i * 4);
+  assert.deepEqual(symptoms(t, from(steady, ["a"])), [[STEP, 7]], "a day of the same wait");
+  assert.deepEqual(symptoms(t, from([...steady].reverse(), ["a"])), [[STEP, 7]], "the ledger's row order doesn't matter");
+  const cut = (change: Record<string, unknown>) => from(steady, ["a"]).map((row, i) => i === 3 ? { ...row, ...change } : row);
+  assert.deepEqual(symptoms(t, cut({ reason: "freshness_latch" })), [], "another wait came between, so the first one started again");
+  assert.deepEqual(symptoms(t, cut({ prior_head_sha: "b" })), [], "another head came between");
+  const back = from([130, 120, 110, 80, 60, 40], ["a"]).map((row, i) => i === 1 ? { ...row, reason: "freshness_latch" } : row);
+  assert.deepEqual(symptoms(t, back), [[STEP, 4]], "a wait that came back and then lasted a day counts from its return");
 });
