@@ -115,7 +115,8 @@ test("a made-up release at the same price is found, tried, adopted, rolled back 
   assert.equal(ladder.claudeCandidates!.frontier![at + 1], f.incumbent, "the incumbent is its fallback");
   const record = parseModelTrials(readFileSync(join(f.root, MODEL_TRIALS_FILE), "utf8"))[0]!;
   assert.deepEqual(record.arms, { baseline: { modelId: f.incumbent }, candidate: { modelId: OPUS_98 } });
-  assert.deepEqual(record.decision, { nonInferiorityMargin: 0.1, confidence: 0.95, minPerArm: 20, horizonHours: 72, stopOn: "2027-04-14" }, "as many days as the trial before it");
+  assert.deepEqual(record.decision, { nonInferiorityMargin: 0.1, confidence: 0.95, minPerArm: 20, horizonHours: 72, stopOn: "2027-04-14", clearlyBetterMaxCostRatio: 3 },
+    "as many days as the trial before it, under the cost rule for new trials");
 
   // While the trial's default is the incumbent, nothing moves.
   f.verdict(record.id, "running", null);
