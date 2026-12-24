@@ -272,13 +272,20 @@ export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort
   if (!task || !capability || (spawn.workerClass !== "implement" && spawn.workerClass !== "fix")) return undefined;
   const today = spawn.today ?? systemClock.iso().slice(0, 10);
   try {
-    for (const trial of (spawn.trials ?? readModelTrials)()) {
+    const trials = (spawn.trials ?? readModelTrials)();
+    // A decided trial gives way to one that waited for it, while that one compares its models and after its candidate wins.
+    const followed = (id: string): boolean => trials.some((next) => {
+      const latest = next.after === id ? readModelTrialResult(spawn.stateDir, next.id) : undefined;
+      return next.after === id && (modelTrialActive(next, latest, today) || latest?.winner === "candidate") && next.closed !== true;
+    });
+    for (const trial of trials) {
       if (trial.closed === true || trial.capability !== capability || today < trial.startedOn) continue;
       // A checkout whose own table does not name both models would route the arms differently, so its tasks stay out.
       if (ARMS.some((arm) => spawn.capabilities!.claude[trial.arms[arm].modelId] !== capability)) continue;
       const latest = readModelTrialResult(spawn.stateDir, trial.id);
       const stage = latest?.stage ?? "safety";
       if (latest === undefined || latest.status === "running" ? today > trial.decision.stopOn : latest.winner === null) continue;
+      if (latest?.winner && followed(trial.id)) continue;
       const drawn = latest === undefined || latest.winner === null;
       const entered: EnteredTask = latest?.winner ? { arm: latest.winner, stage, probability: 1 } : enteredArm(spawn.stateDir, trial.id, task, stage);
       const { modelId, effort } = trial.arms[entered.arm];
