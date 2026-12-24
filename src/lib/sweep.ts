@@ -19703,9 +19703,17 @@ function reviewerCodeRequeueReleases(row: Record<string, unknown>, delivered: Re
 }
 
 /** W1-T17884: a pass of this exact head and input stands when reviewer code advances. Only one that names no full
- *  reviewer-code sha is judged again, except the owner's (W1-T16845). A failure is always judged again. */
+ *  reviewer-code sha is judged again, except the owner's (W1-T16845). A failure is judged again once (W1-T18786). */
 function reviewerCodeKeepsPass(pr: Pick<OpenPrView, "headRefName">, delivered: Record<string, unknown>): boolean {
   return delivered.state === "success" && (isFullReviewerCodeSha(delivered.reviewer_code_sha) || isOwnerMergeOnlyHead(pr.headRefName));
+}
+
+/** W1-T18786: a failure a review reached itself: a reused one, one whose reviewer never started or was killed and one that names no
+ *  full reviewer-code sha say nothing about the commit. Two of these on one input, the later one from the requeue, stand: a
+ *  long review nearly always ends after the reviewer moved on, so judging each one again kept the repair from starting. */
+function judgedFailure(row: Record<string, unknown>): boolean {
+  return row.state === "failure" && row.review_reused !== true && row.reviewer_outcome !== REVIEWER_START_FAILED_OUTCOME &&
+    row.reviewer_outcome !== "signal_terminated" && isFullReviewerCodeSha(row.reviewer_code_sha);
 }
 
 type ReviewerCodeRequeueDecision = { admit: boolean; reason: string };
@@ -19730,17 +19738,20 @@ async function reviewerCodeRequeue(
   const taskId = reviewOutcomeTaskIdFor(pr);
   let delivered: Record<string, unknown> | undefined;
   let requeued = false;
+  let failureJudgedAgain = false;
   for (const line of lines) {
     if (delivered !== undefined && reviewerCodeRequeueReleases(line, delivered)) requeued = true;
     else if (line.step === "review.posted" && line.task_id === taskId && line.pr_url === pr.prUrl && line.head_sha === pr.headSha &&
       line.review_input_digest === pr.reviewInputDigest && reviewPostOutcome(line) === "delivered") {
+      failureJudgedAgain ||= requeued && delivered !== undefined && judgedFailure(delivered) && judgedFailure(line);
       delivered = line;
       requeued = false;
     }
   }
   if (delivered === undefined) return undefined;
-  // Preserve a passing review. A requeue that already posted pending still needs a review.
-  if (reviewerCodeKeepsPass(pr, delivered) && (!requeued || pr.reviewState !== "pending")) {
+  // Preserve a passing review and a repeated failure. A requeue that already posted pending still needs a review.
+  const stands = reviewerCodeKeepsPass(pr, delivered) || (failureJudgedAgain && judgedFailure(delivered));
+  if (stands && (!requeued || pr.reviewState !== "pending")) {
     return undefined;
   }
   const codeSha = delivered.reviewer_code_sha;
@@ -30326,11 +30337,12 @@ async function runSweepPinned(
     }
     return { repaired: false, reason: `; plan repair (${decision.signature}) did not take: ${result.outcome}${result.reason ? ` — ${result.reason}` : ""}` };
   };
-  // W1-T13347: a plan filing red only on title/body checks, acceptance-author-gate among them, gets the title/body repair
-  // the metadata arm gives every other PR, once per head. It edits no plan file; the gate re-judges the edited body.
+  // W1-T13347, W1-T13559: a plan filing red only on title/body checks, commitlint or acceptance-author-gate among them, gets the
+  // title/body repair the metadata arm gives every other PR, once per head. It edits no plan file; the check re-judges the edit.
   const tryPlanMetadataRepair = async (pr: OpenPrView, prior: { repaired: boolean; reason: string }) => {
     const checks = metadataOnlyRed(pr), key = `${pr.prNumber}@${pr.headSha}@metadata`;
-    if (prior.repaired || checks === undefined || !checks.includes("acceptance-author-gate") || !deps.repairMetadata || deps.dryRun ||
+    const gateRed = checks?.includes("acceptance-author-gate") === true;
+    if (prior.repaired || checks === undefined || !(gateRed || checks.includes("commitlint")) || !deps.repairMetadata || deps.dryRun ||
         !(deps.actionable?.("blocked-fixable", pr) ?? true) || planRepairHistory.has(key)) return prior;
     let result: MetadataRepairResult;
     try {
@@ -30343,7 +30355,7 @@ async function runSweepPinned(
       outcome: result.repaired ? "repaired" : "refused", reason: result.reason });
     planRepairHistory.add(key);
     return result.repaired
-      ? { repaired: true, reason: `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the edited body` }
+      ? { repaired: true, reason: `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the edited ${gateRed ? "body" : "title"}` }
       : { repaired: false, reason: `${prior.reason}; plan repair (metadata) did not take: ${result.reason}` };
   };
   // W1-T2789 — unlike W1-T2620's cohort-wide release above, this is exact-path evidence for the

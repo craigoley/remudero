@@ -4892,9 +4892,10 @@ function pureTestNeverExecutedWrapperName(stdout: string): string | undefined {
 }
 
 /** A file's own trivial TAP wrapper line (`ok N - test/foo.test.ts`) reporting itself when NONE of its internal tests
- * matched `--test-name-pattern` — not a real match, whichever way it reports. */
+ * matched `--test-name-pattern` — not a real match, whichever way it reports. The WHOLE name is the path: a test title
+ * that ends in one (`reads the ref in test/foo.test.ts`, W1-T18773) is a test. */
 function isFileWrapperResultName(name: string): boolean {
-  return /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(name.trim());
+  return /^\S+\.(?:test|spec)\.[cm]?[jt]sx?$/.test(name.trim());
 }
 
 /** `(not )?ok <n> - <name>` — a node TAP result line, possibly indented for a nested subtest. */
