@@ -11,8 +11,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Clock, systemClock } from "./clock.js";
-import { atLoopPriority } from "./daemon-child-priority.js";
 import { handoffDir, STANDBY_READY_BOUND_MS, standbyDir, standbyPromotePath, standbyReadyPath } from "./daemon-standby.js";
+import { atLoopPriority } from "./spawn-helper.js";
 
 /** The switch: a handoff is attempted only while this file exists. Default off. */
 export const handoffSwitchPath = (stateDir: string): string => join(stateDir, "daemon-handoff.on");

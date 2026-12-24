@@ -2,7 +2,6 @@ import { execFile, spawn, type ChildProcess, type ExecFileOptionsWithStringEncod
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { clockFromMillisFn, type Clock } from "./clock.js";
-import { atLoopPriority } from "./daemon-child-priority.js";
 import { boundChildByLoopTime, execFileLoopBounded, LoopBoundedChildTimeout, type LoopBound } from "./loop-bounded-child.js";
 
 /** The sub-millisecond reading a spawn's loop time is measured with, through the Clock port. */
@@ -22,6 +21,22 @@ const monotonicClock = (): Clock => clockFromMillisFn(() => performance.now());
  */
 
 export type SpawnVia = "helper" | "direct";
+
+let keepsLoopPriority = false;
+
+/**
+ * W1-T18527: run `start`, a synchronous spawn call, so that the child it starts keeps the daemon loop's own priority
+ * (daemon-child-priority.ts, the rule and its exceptions). It lives here because the serve supervisor's image carries
+ * this file and has no use for that one.
+ */
+export function atLoopPriority<T>(start: () => T): T {
+  const outer = keepsLoopPriority;
+  keepsLoopPriority = true;
+  try { return start(); }
+  finally { keepsLoopPriority = outer; }
+}
+/** Whether a child started now was asked to keep the loop's priority. */
+export const startsAtLoopPriority = (): boolean => keepsLoopPriority;
 
 export interface SpawnRequest {
   file: string;

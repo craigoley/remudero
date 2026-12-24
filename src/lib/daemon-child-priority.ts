@@ -12,13 +12,14 @@
  *
  * THE EXCEPTIONS
  * - `git` and `gh`: a pass awaits hundreds of these short reads, one after another.
- * - A start inside {@link atLoopPriority}: the spawn helper, whose answers every routed call awaits, and a standby
+ * - A start inside `atLoopPriority` (spawn-helper.ts): the spawn helper, whose answers every routed call awaits, and a standby
  *   daemon, which becomes the daemon and can never raise its own priority again.
  * - A synchronous child, which stops the loop until it ends, never reaches either place.
  */
 import { readdirSync } from "node:fs";
 import { getPriority, setPriority } from "node:os";
 import { basename } from "node:path";
+import { startsAtLoopPriority } from "./spawn-helper.js";
 
 /** Below the daemon's loop, and level with the builds and reviews it starts (run-child.ts RUN_CHILD_NICENESS). */
 export const DAEMON_CHILD_NICENESS = 10;
@@ -26,19 +27,9 @@ export const DAEMON_CHILD_NICENESS = 10;
 /** The short reads a pass awaits one after another. */
 const AWAITED_PROGRAMS: ReadonlySet<string> = new Set(["git", "gh"]);
 
-let keepsLoopPriority = false;
-
-/** Run `start`, a synchronous spawn call, so that the child it starts keeps the loop's own priority. */
-export function atLoopPriority<T>(start: () => T): T {
-  const outer = keepsLoopPriority;
-  keepsLoopPriority = true;
-  try { return start(); }
-  finally { keepsLoopPriority = outer; }
-}
-
 /** The niceness a child running `file` starts at, or undefined when it keeps the loop's. */
 export function daemonChildNiceness(file: string): number | undefined {
-  return keepsLoopPriority || AWAITED_PROGRAMS.has(basename(file)) ? undefined : DAEMON_CHILD_NICENESS;
+  return startsAtLoopPriority() || AWAITED_PROGRAMS.has(basename(file)) ? undefined : DAEMON_CHILD_NICENESS;
 }
 
 /**
