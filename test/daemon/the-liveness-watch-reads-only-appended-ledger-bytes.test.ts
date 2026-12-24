@@ -224,7 +224,7 @@ test("W1-T16866 criterion 1: the watch's second tick reads no ledger byte it alr
       assert.deepEqual(rowFileBytes(next.bytes), { [f.live("ops")]: opsRead }, "and no byte of the other live ledger or of the rotation");
       assert.deepEqual(next.seamPaths.filter((path) => !isSidecar(path)), []);
       assert.equal(next.gunzips, 0);
-      assert.deepEqual(calls, [], "both instances judged healthy: nothing escalated");
+      assert.deepEqual(calls.map((args) => args[0]), ["api", "api"], "both instances judged healthy: one read of each one's open pages at the start (W1-T17725), nothing escalated");
       assert.deepEqual(logged, [], "and none unreadable");
     } finally {
       w.stop();

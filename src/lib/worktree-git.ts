@@ -48,8 +48,19 @@ export { execFileLoopBounded } from "./loop-bounded-child.js";
 const HARNESS_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 /** The hooks a host git call may run: the harness's copy, holding only the W1-T4614 assignment
- *  trailer step. Never the worktree's tracked hooks/. */
+ *  trailer step and the W1-T18479 secret scan of a push. Never the worktree's tracked hooks/. */
 export const HOST_HOOKS_DIR = join(HARNESS_ROOT, "hooks", "host");
+
+/** W1-T18479: a push that does not go through this leaf, with the host hooks in place of its checkout's own. */
+export function scannedPushArgs(args: readonly string[]): string[] {
+  return ["-c", `core.hooksPath=${HOST_HOOKS_DIR}`, ...args];
+}
+
+/** W1-T18479: what to run before `args`, so that a push whose checkout keeps its own hooks is scanned too: the same push
+ *  as a dry run, which sends nothing and does run the host's pre-push hook. Undefined for any other command. */
+export function secretScanArgs(args: readonly string[]): string[] | undefined {
+  return args[0] === "push" ? scannedPushArgs([args[0], "--dry-run", ...args.slice(1)]) : undefined;
+}
 
 /** The harness's own copy of the repo gates (`hooks/pre-push`), which the push leaf runs itself.
  *  `RMD_HARNESS_HOOKS_DIR` replaces it for a fixture; it is daemon environment, never worker input. */

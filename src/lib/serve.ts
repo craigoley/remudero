@@ -88,7 +88,7 @@ import { createViewEvents, VIEW_EVENTS_PATH, type ViewEvents } from "./view-even
 import { analyticsLegacyView, captureHostModelApprovals, type HostModelApprovalConfig } from "./analytics-view.js";
 import { NAV_BADGE_NO_COMPOSITE, navBadgeView, navBadgeWithDecisions, startNavBadgeSourcePublisher, type NavBadgeScope } from "./nav-badge-view.js";
 import { NOW_VIEW_NAME } from "./now-view.js";
-import { HOST_VIEW_NAME, hostLegacyView, providerPolicyConfigFromStatus, providerRoutingBody, type HostViewData } from "./host-view.js";
+import { HOST_VIEW_NAME, hostLegacyView, providerPolicyConfigFromStatus, providerRoutingBody } from "./host-view.js";
 import { FEEDBACK_VIEW_NAME, feedbackLegacyView } from "./feedback-view.js";
 import { INBOX_VIEW_NAME, inboxLegacyView } from "./inbox-view.js";
 import { INBOX_THREADS_VIEW_NAME, validateInboxThreadsRequest } from "./inbox-threads-view.js";
@@ -3451,7 +3451,7 @@ function assembleServeRoutes(
   const navBadge = navBadgeView({ inboxRoot: deps.fleetControlRoot, scopes: navBadgeScopes });
   // W1-T5053: the host view's legacy side reads through the same deps its four routes answer with.
   const hostLegacy = hostLegacyView({ control: controlStatusDeps, account: accountUsageDeps, providerRouting: { root: deps.fleetControlRoot, ...deps.providerRouting }, skillsRoot: deps.questionsRoot },
-    () => readModel?.body(HOST_VIEW_NAME)?.body.data as HostViewData | undefined);
+    () => readModel?.body(HOST_VIEW_NAME)?.body);
   // W1-T5055: the analytics view's legacy side merges serve's own per-instance caches, as the worker merges their snapshots.
   const analyticsLegacy = analyticsLegacyView({ scopes: () => navBadgeScopes().map((scope) => ({ instanceId: scope.instanceId, repository: scope.repository, analytics: scope.analytics })), modelApprovalConfig: deps.modelApprovalConfig });
   // The shadow compares the worker's badge with the undecorated legacy one; only the served badge carries decisions.
@@ -3705,6 +3705,7 @@ function assembleServeRoutes(
   routes.push(...buildOnboardingGoLiveRoutes(deps, selectedRegistryObserver));
   routes.push(
     ...buildInstanceGatewayRoutes(routes, {
+      engineRoot: deps.questionsRoot,
       registryPath: daemonInstanceRegistryPath(deps.questionsRoot),
       github: (repo) => buildBatchedGithub(repo.split("/")[0], repo.split("/")[1], { ttlMs: DEFAULT_BOARD_POLL_TTL_MS, log: deps.log, offLoop: true }),
       issues: deps.issues,

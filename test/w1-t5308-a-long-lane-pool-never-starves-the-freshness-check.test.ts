@@ -8,7 +8,7 @@ import { runDaemon, type DaemonFreshness } from "../src/lib/daemon.js";
 import { FRESHNESS_COALESCE_WINDOW_MS } from "../src/lib/deploy-judge.js";
 import { loadPlan } from "../src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
-import { ciWaitFreshness, waitForCiGreen, type RunResult } from "../src/run-task.js";
+import { waitForCiGreen, type RunResult } from "../src/run-task.js";
 
 const ADVANCE: Extract<DaemonFreshness, { stale: true }> = {
   stale: true,
@@ -43,7 +43,6 @@ function harness(externalWait = false, lightPass = false, max?: number, backgrou
   const sleeps: Array<ReturnType<typeof deferred<void>>> = [];
   const sweep = deferred<void>();
   let advance: DaemonFreshness = { stale: false };
-  let visible: DaemonFreshness = { stale: false };
   let stop = false;
   let pause = false;
   let complete = false;
@@ -52,7 +51,7 @@ function harness(externalWait = false, lightPass = false, max?: number, backgrou
     refreshMerged: () => () => false,
     checkStop: () => stop ? "fixture cleanup" : undefined,
     checkPause: () => pause ? "operator pause" : undefined,
-    checkFreshness: () => { visible = advance; return visible; },
+    checkFreshness: () => advance,
     now: () => new Date(nowMs),
     sleep: () => {
       if (stop) return Promise.resolve();
@@ -64,7 +63,7 @@ function harness(externalWait = false, lightPass = false, max?: number, backgrou
     ...(backgroundSweep ? { sweep: () => sweep.promise } : {}),
     runInstall: () => logs.push({ step: "install" }),
     log: (step, extra) => logs.push({ step, extra }),
-    runOne: async (id) => {
+    runOne: async (id, options) => {
       started.push(id);
       if (started.length === 2) ready.resolve();
       await gates.get(id)?.promise;
@@ -78,8 +77,7 @@ function harness(externalWait = false, lightPass = false, max?: number, backgrou
             if (request.includes("/status")) return { statuses: [] };
             throw new Error(`unexpected request: ${request}`);
           },
-          // Models the refreshed origin refs; the production hook samples freshness only on entry.
-          externalWaitFreshness: ciWaitFreshness(() => visible),
+          externalWaitFreshness: options?.restartAwaitsRun,
           sleep: async () => { throw new Error("the next external-wait boundary must yield before polling again"); },
         });
         assert.equal(outcome.state, "freshness_handoff");
@@ -102,7 +100,6 @@ function harness(externalWait = false, lightPass = false, max?: number, backgrou
     cleanup: async () => {
       stop = true;
       advance = ADVANCE;
-      visible = ADVANCE;
       sweep.resolve();
       for (const gate of gates.values()) gate.resolve();
       for (let i = 0; i < 20 && !complete; i++) {

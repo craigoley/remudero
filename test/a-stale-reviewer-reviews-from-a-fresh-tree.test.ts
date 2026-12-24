@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { hostname } from "node:os";
 import { basename, delimiter, join } from "node:path";
@@ -11,6 +11,7 @@ import {
   reviewVerb,
   spawnRmdReviewForFreshTree,
 } from "#src/run-task.js";
+import { hashInstallInputs } from "#src/lib/install-hash.js";
 import { reviewLanePr } from "#src/lib/review.js";
 import { ReviewerWorktreeLeasedError } from "#src/lib/reviewer-worktree-lease.js";
 import { makeTempDir } from "#src/lib/tmp.js";
@@ -564,4 +565,35 @@ test("W1-T14066 criterion 5: a corrupt lease, a failed fetch, a failed own cut, 
   assert.equal(notRunnable.added.length, 1);
   assert.deepEqual(notRunnable.removed, notRunnable.added, "an own tree whose add succeeded is removed");
   assert.match(notRunnable.failures.join("\n"), /no runnable canonical node_modules link/);
+});
+
+test("W1-T18437: a review from a fresh tree starts on the tree's own packages", async (t) => {
+  const root = realpathSync(makeTempDir("own-packages-"));
+  const home = process.env.HOME;
+  t.after(() => { process.env.HOME = home; });
+  process.env.HOME = join(root, "home");
+  mkdirSync(join(root, "home", ".config", "remudero"), { recursive: true });
+  writeFileSync(join(root, "home", ".config", "remudero", "config.json"), JSON.stringify({ claudeBin: "/bin/true", root }));
+  /** A tree whose lock file asks for `version`, with that version installed when `installed` is set. */
+  const tree = (dir: string, version: string, installed: boolean): string => {
+    const lock = JSON.stringify({ name: "remudero", lockfileVersion: 3, packages: { "node_modules/typescript": { version } } });
+    mkdirSync(installed ? join(dir, "node_modules") : dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), '{"name":"remudero"}');
+    writeFileSync(join(dir, "package-lock.json"), lock);
+    if (installed) writeFileSync(join(dir, "node_modules", ".package-lock.json"), lock);
+    return dir;
+  };
+  const daemon = tree(join(root, "daemon"), "7.0.2", true);
+  // The set is already in the store, so the default installer (npm) is never reached.
+  const stored = tree(join(root, "deps", "remudero", hashInstallInputs(tree(join(root, "asks"), "7.1.2", false))), "7.1.2", true);
+  let ranOn: string | undefined;
+  const failures: string[] = [];
+  const review = buildFreshTreeReviewRunner(daemon, {
+    git: () => "", worktreeRoot: root, inspectExistingWorktree: (_repo, path) => (existsSync(path) ? "reusable" : "absent"),
+    addWorktree: (_repo, path) => { tree(path, "7.1.2", false); },
+    withWorktreeLease: (_path, run) => run(),
+    spawnReview: async (path) => { ranOn = realpathSync(join(path, "node_modules")); return 0; },
+  });
+  assert.equal(await review("1", [], { originMainSha: "c".repeat(40) }, (failure) => { failures.push(failure); }), 0, failures.join());
+  assert.equal(ranOn, join(stored, "node_modules"));
 });

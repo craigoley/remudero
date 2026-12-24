@@ -42,13 +42,15 @@ export const MATERIALIZE_COPY_MODE = constants.COPYFILE_FICLONE | constants.COPY
  */
 export const STORE_IDLE_MS = 3 * 60 * 60 * 1000;
 /**
- * The shorter windows while the store's disk is short: below each free share, the window beside it. A burst of merges
+ * The shorter windows while the store's disk is short: below each free share, the window beside it. The first one covers
+ * every disk above the goal of scripts/disk-relief.mjs, or its cleanup would pass over the builds that filled the disk:
+ * 90 merges in six hours took 4.5 GiB on 2026-12-23, while the hour's window waited for 20% free. A burst of merges
  * fills the store with builds minutes old, so the last step is minutes too. The engine a build is made for copies it
  * within a minute or so.
  */
 export const STORE_SHORT_DISK_IDLE: readonly { freeBelow: number; idleMs: number }[] = [
   { freeBelow: 0.05, idleMs: 15 * 60 * 1000 },
-  { freeBelow: 0.2, idleMs: 60 * 60 * 1000 },
+  { freeBelow: 0.25, idleMs: 60 * 60 * 1000 },
 ];
 
 /** The free share, 0 to 1, of the disk that holds `path`. */

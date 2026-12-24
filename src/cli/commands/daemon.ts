@@ -55,6 +55,8 @@ import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/i
 import { censusRunDirs } from "../../lib/run-child-contract.js";
 import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent, plannedSequence, resolveReleasedIds, runDrain, targetPlanRevisionStore, type DrainDeps, type MergedSet, type OpenPrCheck } from "../../lib/drain.js";
 import { bootstrapConfirmed, fileTargetJobStore, ghProductBuildTarget, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
+import { productNotesPlanner, productNotesRunRecorded, type ProductNotesPlannerOptions } from "../../lib/product-notes.js";
+import { gardenPrState } from "../../lib/gardener.js";
 import { drainedQueuePlanner, findRegisteredProduct, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
 import { ghProductRepositoryProvider } from "../../lib/product-repository.js";
 import { operatorIdentityFromFile } from "../../lib/operator-identity-file.js";
@@ -73,11 +75,11 @@ import { DEPENDABOT_REPAIR_SNAPSHOT_MAX_AGE_MS } from "../../lib/dep-review.js";
 import { singleFlightSpoolDrain, startSpoolDrainTimer, withEscalationSpoolDrain } from "../../lib/host-escalation-spool.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { instanceRegistryRuntimePresent, ledgerSelectedRegistryReadTimeouts, selectedInstanceRegistryEnvPath, withInstanceRegistryRuntime } from "../../lib/instance-registry-selection.js";
-import { escalate, escalateWithJudge, escalationIssueRepositories, realEscalationJudge, ghIssueGateway, ghIssueGatewayAsync, type Escalation, type EscalationJudgeVerdict } from "../../lib/escalate.js";
-import { boardPrsRestArgs, createGhCallPacer, prStateFromRest, singlePrRestArgs } from "../../lib/open-prs-rest.js";
+import { escalate, escalateWithJudge, escalationIssueRepositories, realEscalationJudge, ghIssueGateway, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type EscalationJudgeVerdict } from "../../lib/escalate.js";
+import { boardPrsRestArgs, createGhCallPacer, openPrsRestArgs, prStateFromRest, singlePrRestArgs, type RestPullRow } from "../../lib/open-prs-rest.js";
 import { buildMainHealthRung } from "../../lib/main-health-rung.js";
 import { ghEscalationAnswerGateway } from "../../lib/escalation-answers.js";
-import { feedbackLandingSweepRungs, type LandingReviewRequest } from "../../lib/feedback-landing.js";
+import { feedbackLandingSweepRungs, stagedTaskFiles, type LandingReviewRequest } from "../../lib/feedback-landing.js";
 import { readAffectedSuitesInputAsync } from "../../lib/affected-suites.js";
 import { parseProposalRegistry } from "../../lib/inbox.js";
 import { appendLedger, markDaemonProcessActor } from "../../lib/ledger.js";
@@ -126,6 +128,8 @@ import { focusGateFor } from "../../lib/focus-gardener.js";
 import { captureHeavyNewBuildStartupGate } from "../../lib/heavy-ready-startup.js";
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { startHoldReadinessObserver } from "../../lib/hold-readiness.js";
+import { startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
+import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { mainEvidenceReader } from "../../lib/stall-verifier.js";
 import { step } from "../../lib/git-push.js";
 import { ensureWorkerKeychain, sweepStaleWorkerHomes, workerKeychainPaths } from "../../lib/worker-home.js";
@@ -180,7 +184,8 @@ export function daemonDrainedQueueDeps(ctx: {
   expandGateway: (spawnExpand: ReturnType<typeof planExpandSpawn>) => RatifyCliHandle;
   /** Test seams for the product operation's GitHub reads; production omits them. */
   operation?: Partial<ProductPlanOperationOptions>;
-}): Pick<DaemonDeps, "drainedQueuePlan"> {
+  prState?: ProductNotesPlannerOptions["prState"];
+}): Pick<DaemonDeps, "drainedQueuePlan" | "planProductNotes"> {
   const { target } = ctx;
   if (target.isSelf || target.dryRun || ctx.explicitPlan) return {};
   const wanted = `${target.owner}/${target.repo}`.toLowerCase();
@@ -201,12 +206,19 @@ export function daemonDrainedQueueDeps(ctx: {
     },
     ...ctx.operation,
   });
+  const stateDir = join(ctx.root, "state");
+  const expand = ctx.expandGateway(planExpandSpawn());
   return {
+    // W1-T18324: the operator's notes on this product, planned even while other tasks are queued.
+    planProductNotes: productNotesPlanner({
+      repository, stateDir, checkout: ctx.checkout, ledgerPath: ctx.ledgerPath, gateway: ctx.gateway, otherGateways: [expand],
+      prState: ctx.prState ?? ((prUrl) => gardenPrState(target.owner, target.repo, prUrl, ghJsonAsync)),
+    }),
     drainedQueuePlan: drainedQueuePlanner({
-      repository, stateDir: join(ctx.root, "state"), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
+      repository, stateDir, notesRunRecorded: () => productNotesRunRecorded(stateDir), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
       findProduct: () => findRegisteredProduct(ctx.root, ctx.operatorUserIds().map((id) => `operator:${id}`), repository),
       proposeProduct: (actor, command, nextTasks) => operations.execute(actor, command, nextTasks),
-      gateway: ctx.gateway, expand: ctx.expandGateway(planExpandSpawn()),
+      gateway: ctx.gateway, expand,
     }),
   };
 }
@@ -773,6 +785,25 @@ export interface GardenBuildContext {
   targetRoot?: string;
   /** That target's plan file, the one its daemon reads (an explicit `--plan` included); absent, `targetRoot`'s layout. */
   planPath?: string;
+  /** W1-T15247: the self target's cached ops catalog view, for the machine judge. Never a refresh or a catalog read. */
+  opsCatalog?: () => OpsCatalogShadowInput | undefined;
+}
+
+/** W1-T15247: the daemon sets this on a judge child's argv when its ops view answers ok; a getter cannot cross into a
+ *  child, so the child rebuilds that view from the kept last good snapshot. */
+export const GARDEN_OPS_CACHE_FLAG = "--ops-cache";
+
+/** W1-T15247: the feed's cached view, only while the named plan destination is the repository the feed reads.
+ *  Undefined before the feed exists. */
+export function destinationOpsCatalog(
+  stateDir: string, feed: () => { repository: string | undefined; current: () => OpsCatalogShadowInput | undefined } | undefined,
+): () => OpsCatalogShadowInput | undefined {
+  return () => {
+    const served = feed();
+    if (served === undefined) return undefined;
+    const named = planDestinationRepository(stateDir);
+    return named.outcome === "named" && `${named.owner}/${named.repo}` === served.repository ? served.current() : undefined;
+  };
 }
 
 /**
@@ -1054,6 +1085,37 @@ export function daemonTargetCheckoutRoot(target: { repo: string; isSelf: boolean
  */
 type RunBranchSyncExec = (cmd: string, args: string[], opts: { encoding: "utf8"; cwd: string }) => string;
 type RunBranchAsyncExec = (cmd: string, args: string[], opts: { encoding: "utf8"; cwd: string; timeout: number; killSignal: "SIGKILL" }) => Promise<{ stdout: string }>;
+
+/** The production ports of {@link releaseFinishedHolds}: the sealed ops landing, core's pull requests and the operator's alerts. */
+export function daemonHoldRelease(o: {
+  destination: HoldReleasePorts["destination"]; openPullRequests: HoldReleasePorts["openPullRequests"]; openPullRequestsReadAtMs: HoldReleasePorts["openPullRequestsReadAtMs"]; coreCheckout: string; stateRoot: string; owner: string; repo: string;
+  ledgerPath: string; runId: string; log: HoldReleasePorts["log"];
+}, io: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & { issues?: AsyncIssueGateway; fetch?: (args: string[]) => Promise<unknown> } = {}): HoldReleasePorts {
+  const { issues, fetch = ghJsonAsync, ...landing } = io;
+  return {
+    destination: o.destination, openPullRequests: o.openPullRequests, openPullRequestsReadAtMs: o.openPullRequestsReadAtMs, coreCheckout: o.coreCheckout, log: o.log,
+    readOpenPullRequests: async () => {
+      try {
+        const rows = await fetch(openPrsRestArgs(o.owner, o.repo)) as RestPullRow[];
+        return rows.map((row) => ({ number: row.number, headRefName: row.head?.ref }));
+      } catch {
+        return undefined; // unreadable: this pass goes by the daemon's older list
+      }
+    },
+    pullRequest: async (number) => {
+      try {
+        const row = await fetch(singlePrRestArgs(o.owner, o.repo, number)) as RestPullRow;
+        return { state: prStateFromRest(row), branch: row.head?.ref ?? "", draft: row.draft !== false,
+          ownRepository: row.head?.repo?.full_name?.toLowerCase() === `${o.owner}/${o.repo}`.toLowerCase() };
+      } catch {
+        return undefined; // unreadable: the hold stays and the next pass asks again
+      }
+    },
+    staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
+    land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),
+    report: (escalation) => tryEscalateAsync(escalation, { issues: issues ?? ghIssueGatewayAsync(o.owner, o.repo), ledgerPath: o.ledgerPath, runId: o.runId }),
+  };
+}
 
 /** W1-T13671: the tick's live PR state over the async transport, the same REST row and fold as
  *  run-task.ts's ghLiveStateByNumberAsync; a failed read is unknown (`undefined`). */
@@ -2053,14 +2115,20 @@ export async function daemonCommand(
   // W1-T14712: a foreign target's lane runs sync through a store that keeps another repository's unseen dependency.
   const planReaders = daemonPlanReaders(target.planPath, reportPlanQuarantine, undefined,
     targetPlanRevisionStore(target.isSelf ? undefined : `${target.owner}/${target.repo}`));
-  const gardenContext: GardenBuildContext = { config, repoRoot: effectiveRepoRoot, owner: self.owner, repo: self.repo, log, raiseDuplicate, pollIntervalMs: opts.pollIntervalMs, codeSha: daemonLoadedCodeSha };
+  // W1-T15247: the ops feed is created far below; the getter reads through this holder once it is set.
+  const judgeOpsFeed: { view?: NonNullable<Parameters<typeof withSweepTaskReaders>[0]["opsCatalogForContract"]> } = {};
+  const gardenContext: GardenBuildContext = { config, repoRoot: effectiveRepoRoot, owner: self.owner, repo: self.repo, log, raiseDuplicate, pollIntervalMs: opts.pollIntervalMs, codeSha: daemonLoadedCodeSha,
+    ...(target.isSelf ? { opsCatalog: destinationOpsCatalog(join(config.root, "state"), () => judgeOpsFeed.view) } : {}) };
   // A per-target garden on a non-self target reads THAT repository and its checkout; every other garden reads self.
   const gardenContextFor = (name: RegisteredGardenName): GardenBuildContext => registeredGardenTargetArgs(name, target).length === 0 ? gardenContext
     : { ...gardenContext, owner: target.owner, repo: target.repo, isSelf: false, targetRoot: daemonTargetCheckoutRoot(target, config.root), planPath: resolve(target.planPath) };
   const injectedPassSpawn: GardenPassSpawn | undefined = deps.gardenPassSpawn
     ?? (deps.gardenPassesInProcess ? (name, args, signal) => runRegisteredGardenPass(name, args, gardenContextFor(name), signal) : undefined);
   const boundedPassSpawn = daemonGardenPassSpawn(log, injectedPassSpawn);
-  const gardenPassSpawn: GardenPassSpawn = (name, args, signal) => boundedPassSpawn(name, [...args, ...registeredGardenTargetArgs(name, target)], signal);
+  const opsCacheArgs = (name: RegisteredGardenName): string[] =>
+    name === "machine-judge" && gardenContextFor(name).opsCatalog?.()?.outcome === "ok" ? [GARDEN_OPS_CACHE_FLAG] : [];
+  const gardenPassSpawn: GardenPassSpawn = (name, args, signal) =>
+    boundedPassSpawn(name, [...args, ...registeredGardenTargetArgs(name, target), ...opsCacheArgs(name)], signal);
   const gardenerRuntime = createGardenerRuntimeWriter({ stateDir: join(config.root, "state"), repository: `${target.owner}/${target.repo}`,
     daemonRunId: runId, codeSha: daemonLoadedCodeSha, log,
     gardens: REGISTERED_GARDEN_NAMES.map((name) => ({ name, enabled: registeredGardenEnabled(name, target.isSelf),
@@ -2171,6 +2239,7 @@ export async function daemonCommand(
   // The open rows `projectPlan` observed this pass, kept for the observed-scope producer below:
   // the SAME batch the WIP governor counts, never a second read.
   let lastOpenRows: readonly PrRef[] | undefined;
+  let lastOpenRowsAtMs: number | undefined;
   const refreshMerged: (planOverride?: Plan) => MergedSet = (planOverride = activePlanRef.current) => {
     if (freshReadGeneration(tickReadGeneration, { consumer: "refresh_merged", log })) {
       const projection = lastProj;
@@ -2185,7 +2254,7 @@ export async function daemonCommand(
       planOverride,
       { ledgerPath, github: projectionGithub, skipUncreditedBuildWarning: true,
         creditOverridePath: planCreditOverridePath(targetCheckoutRoot),
-        observeOpenPrCount: (rows) => { lastOpenRows = rows; boardOpenPrCount.observe(rows); } },
+        observeOpenPrCount: (rows) => { lastOpenRows = rows; lastOpenRowsAtMs = systemClock.now(); boardOpenPrCount.observe(rows); } },
       statusPath,
     );
     lastProj = proj;
@@ -2544,8 +2613,17 @@ export async function daemonCommand(
   cleanup.push({ resource: "sigint_listener", close: () => { process.removeListener("SIGINT", onSignal); } });
   process.on("SIGTERM", onSignal);
   cleanup.push({ resource: "sigterm_listener", close: () => { process.removeListener("SIGTERM", onSignal); } });
-  const holdReadiness = startHoldReadinessObserver({ planCheckout: daemonTargetCheckoutRoot(target, config.root), creditCheckouts: [repoRoot], log });
-  cleanup.push({ resource: "hold_readiness_observer", close: () => holdReadiness.close() });
+  // Core's queued tasks live in its private catalog, so its holds are read there; one daemon ends them, so no two race.
+  const holdCatalog = (): PlanDestinationRepository | undefined => {
+    const named = target.isSelf ? planDestinationRepository(join(config.root, "state")) : undefined;
+    return named?.outcome === "named" ? named : undefined;
+  };
+  const holdReadiness = startHoldReadinessObserver({
+    planCheckout: holdCatalog()?.checkoutDir ?? daemonTargetCheckoutRoot(target, config.root), creditCheckouts: [repoRoot], log,
+  });
+  const holdRelease = startHoldRelease(daemonHoldRelease({ destination: holdCatalog, openPullRequests: () => lastOpenRows, openPullRequestsReadAtMs: () => lastOpenRowsAtMs,
+    coreCheckout: repoRoot, stateRoot: config.root, owner: self.owner, repo: self.repo, ledgerPath, runId, log }));
+  cleanup.push({ resource: "hold_readiness_observer", close: () => holdReadiness.close() }, { resource: "hold_release", close: () => holdRelease.close() });
 
   log("daemon.start", {
     max: opts.max ?? null,
@@ -2835,7 +2913,7 @@ export async function daemonCommand(
   }) : undefined;
   // W1-T18063: every instance's daemon answers the log requests that name it, each from its own ledger.
   const answerLogRequests = createLogRequestPass(liveLogRequestPorts({
-    stateDir: join(config.root, "state"), repo: target.repo, primary: target.isSelf,
+    stateDir: join(config.root, "state"), owner: target.owner, repo: target.repo, primary: target.isSelf,
     entry: fileURLToPath(new URL(`../../log-request-child${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)),
     execArgv: runsBundled() ? [...process.execArgv, "--import", import.meta.resolve("tsx")] : undefined,
     gh: (args) => ghJsonAsync(args), clock: systemClock, log,
@@ -2990,6 +3068,7 @@ export async function daemonCommand(
       reloadPlanForFixImpl: () => activePlanRef.current,
       opsCatalogForContract: { get repository() { return opsSourceRepository; }, current: currentOpsCatalog },
     };
+    judgeOpsFeed.view = sweepTaskReaders.opsCatalogForContract;
     const buildSweepHook: DaemonSweepHookBuilder = (...args) => {
       const sweep: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> =
         (deps.buildSweepHook ?? daemonDefaultBuildSweepHook)(...args);
@@ -3015,6 +3094,7 @@ export async function daemonCommand(
       lastProj = projection;
       boardOpenPrCount.reset();
       lastOpenRows = snapshot.facts.openBranches;
+      lastOpenRowsAtMs = snapshot.publishedAtMs;
       boardOpenPrCount.observe(lastOpenRows);
       lastPublishedRead = { atMs: snapshot.publishedAtMs,
         merged: new Set(snapshot.facts.projection.filter(([, value]) => value.merged).map(([id]) => id)) };
@@ -3076,6 +3156,7 @@ export async function daemonCommand(
         // W1-T988: the target this daemon already resolved and already ledgers as `daemon.target`'s
         // `repo:` field — the SAME value, never a second resolution that could drift from it.
         targetRepo: target.repo,
+        targetRepository: `${target.owner}/${target.repo}`,
         claimSweepSettled,
         bootPhases,
         registerSignalDrain: (drain) => {
@@ -3317,10 +3398,9 @@ export async function daemonCommand(
             githubFor: laneGithubFor,
             // W1-T2513/W1-T9763: the coalescer above, over the daemon's plan store; inert under `skipGitSync`.
             planSnapshot: tapPlanSnapshot(admittedPlan, planSyncCoalescer.sync),
-            // W1-T3793: only the daemon offers the cooperative external-CI-wait handoff. The
-            // existing adapter is material-and-clean only; unassessed, dirty, and degraded
-            // readings remain undefined and therefore cannot manufacture a restart.
-            externalWaitFreshness: daemonFreshnessReads(effectiveRepoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).externalWaitFreshness,
+            // W1-T3793/W1-T18536: only the daemon offers the cooperative handoff, and the daemon's own restart decision
+            // answers it, so a run never gives way to a restart this daemon would defer.
+            externalWaitFreshness: runOptions?.restartAwaitsRun,
             externalWaitRecycle: () => recyclePauseDetail(config.root),
             // W1-T5345: a daemon lane is free once its PR is open — the sweep owns CI wait and review.
             handOffAtPrOpen: true,
@@ -3587,6 +3667,7 @@ export async function daemonCommand(
           ledgerPath,
           mergedLastDay: () => mergedInLastDayAsync(repoRoot),
           approve: (proposalId) => void fleetRatify.approve(proposalId),
+          approveEach: (proposalIds) => void fleetRatify.approveEach?.(proposalIds),
           escalateReplayStranded: (stranded) => escalateReplayStranded(stranded, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
           handoffInFlight: (proposalId) => fleetRatify.inFlight(proposalId),
           sameFinding: fleetLaneSamenessJudge(config, log),
@@ -4101,6 +4182,7 @@ export function retiringFleetLane(retirement: Pick<DaemonRetirement, "allows">,
       return retirement.allows("fleet_lane_file") ? merged : 0;
     },
     approve: (proposalId: string) => { if (retirement.allows("fleet_lane_file")) deps.approve(proposalId); },
+    ...(deps.approveEach ? { approveEach: (proposalIds: readonly string[]) => { if (retirement.allows("fleet_lane_file")) deps.approveEach!(proposalIds); } } : {}),
   };
 }
 

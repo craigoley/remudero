@@ -42,7 +42,8 @@ import { basename, delimiter, dirname, join, posix, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { parseArgs } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+// By its file, as src/lib/typescript-scanner.ts explains: the daemon's bundle hoists this import to its own start.
+import { createScanner, SyntaxKind } from "../node_modules/typescript/dist/ast/index.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { git } from "./lib/git.mjs";
 // A static import keeps the codemod an ES module: require()-ing it under tsx compiles it as

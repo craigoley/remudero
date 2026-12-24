@@ -37,6 +37,7 @@ import { findTaskInCatalogs } from "../src/lib/task-lookup.js";
 import { linkWorktreeNodeModules, worktreeRemove } from "../src/lib/worker.js";
 import { hostWorktreeGit } from "../src/lib/worktree-git.js";
 import { isMainModule } from "./lib/argv.mjs";
+import { withClosestTitle } from "./lib/closest-test-title.mjs";
 import { gitOrThrow } from "./lib/git.mjs";
 
 const PLAN = "plan/tasks.yaml";
@@ -210,7 +211,7 @@ async function main() {
     }, async (taskId) => {
       const criteria = await criteriaAtHead(taskId, repoRoot, headSha);
       const judge = (tree) => proofVerdict(taskId, criteria, {
-        refusalsFor: (c) => certainHeadRefusals(c, tree),
+        refusalsFor: (c) => withClosestTitle(certainHeadRefusals(c, tree), tree),
         staleFor: (c) => staleProofsAt(c, tree, gitOrThrow(["merge-base", base, headRev])),
       });
       return pushedHead ? withHeadTree(repoRoot, headSha, judge) : judge(repoRoot);
