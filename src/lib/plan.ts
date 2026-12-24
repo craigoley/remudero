@@ -303,6 +303,8 @@ export interface Task {
   /** Operator-only retirement category (W1-T1287): why a `blocked` task will never be built. Never
    *  auto-written; see CLAUDE.md's plan-hygiene section, {@link RETIREMENT_REASONS} and Why: docs/forensics/plan.md#taskretirement. */
   retirement?: RetirementReason;
+  /** W1-T18606: the open status a retired record still carries on disk; `status` then reads `blocked`. Absent when they agree. */
+  retired_status?: TaskStatus;
   /** W1-T9729: the task a retirement hands its origin to; the origin stays held until that task lands. */
   superseded_by?: string;
   /** The task this one replaces; its record may live in another catalog. */
@@ -1026,9 +1028,9 @@ function parsedTasks(
       const kind = Array.isArray(verify) ? "list" : typeof verify === "object" ? "mapping" : typeof verify;
       throw new PlanError(`task ${id}: invalid verify ${kind} (must be ${TASK_VERIFY_MODES.join("|")})`);
     }
-    const status = (e.status ?? "queued") as TaskStatus;
-    if (!TASK_STATUSES.includes(status)) {
-      throw new PlanError(`task ${id}: invalid status '${status}' (must be ${TASK_STATUSES.join("|")}; status is decorative/initial-state only — real merge-state is derived from GitHub, never written back here)`);
+    const writtenStatus = (e.status ?? "queued") as TaskStatus;
+    if (!TASK_STATUSES.includes(writtenStatus)) {
+      throw new PlanError(`task ${id}: invalid status '${writtenStatus}' (must be ${TASK_STATUSES.join("|")}; status is decorative/initial-state only — real merge-state is derived from GitHub, never written back here)`);
     }
     if (e.dispatch_hold !== undefined && typeof e.dispatch_hold !== "boolean") {
       throw new PlanError(`task ${id}: dispatch_hold must be a boolean`);
@@ -1040,6 +1042,10 @@ function parsedTasks(
     if (retirement !== undefined && !RETIREMENT_REASONS.includes(retirement)) {
       throw new PlanError(`task ${id}: invalid retirement '${String(retirement)}' (must be ${RETIREMENT_REASONS.join("|")})`);
     }
+    // W1-T18606: a retired task is never built, whatever its status says. Every reader of a plan takes its tasks from here, and
+    // the selector, the no-start count and the board refuse `blocked`, so an open status under a retirement reads as `blocked`.
+    const retiredStillOpen = retirement !== undefined && writtenStatus !== "blocked" && !MERGED_STATUSES.has(writtenStatus);
+    const status: TaskStatus = retiredStillOpen ? "blocked" : writtenStatus;
     const supersededBy = e.superseded_by;
     if (supersededBy !== undefined && (typeof supersededBy !== "string" || !TASK_ID_SHAPE.test(supersededBy))) {
       throw new PlanError(`task ${id}: superseded_by must be a task id, got '${String(supersededBy)}'`);
@@ -1121,6 +1127,7 @@ function parsedTasks(
       context: e.context as ContextClaim[] | undefined,
       files: Array.isArray(e.files) ? (e.files as string[]) : undefined,
       retirement,
+      ...(retiredStillOpen ? { retired_status: writtenStatus } : {}),
       superseded_by: supersededBy,
       ...(rebuilds !== undefined ? { rebuilds } : {}),
       ...(typeof e.moved_from === "string" ? { moved_from: e.moved_from } : {}),

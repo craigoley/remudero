@@ -95,12 +95,15 @@ for (const id of ids) test(`${proof}: ${id} needs a qualified receipt and approv
 
 test(`${proof}: retirement requires a present blocked task with an explicit retirement`, () => {
   for (const id of ids) {
-    for (const fields of ["status: queued", "status: blocked", "status: queued\n  retirement: closed"]) {
+    for (const fields of ["status: queued", "status: blocked"]) {
       const { proposal, draft, ctx } = fixture(id, fields);
       assert.equal(classifyProposal(proposal, draft, ctx).state, "ready", `${id}: ${fields}`);
       ctx.plan = loadPlanFromYaml("[]", "missing-subject");
       assert.equal(classifyProposal(proposal, draft, ctx).state, "ready");
     }
+    // W1-T18606: the plan reader reads a retired task with an open status as blocked, so its proposal is closed too.
+    const mismatched = fixture(id, "status: queued\n  retirement: closed");
+    assert.equal(classifyProposal(mismatched.proposal, mismatched.draft, mismatched.ctx).state, "not_ready");
     const { proposal, draft, ctx } = fixture(id, "status: blocked\n  retirement: closed");
     ctx.isRatified = () => true;
     assert.equal(classifyProposal(proposal, draft, ctx).state, "ratified");

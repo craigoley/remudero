@@ -9,8 +9,8 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { relative } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect, isDeepStrictEqual } from "node:util";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -30,10 +30,17 @@ function pinIsTracked(root: string, testPath: string): boolean {
   return false;
 }
 
+/** Whether `after` holds a compression proof whose title `before` lacks: the diff compresses the module once more. */
+function addsCompressionProof(before: string, after: string): boolean {
+  const titles = after.matchAll(/^test\((["'])(W1-T\d+: (?:comment compression|the compressed file) .*?)\1/gm);
+  return [...titles].some(([, , title]) => !before.includes(title!));
+}
+
 /**
  * The merge-base version of `sourcePath` when the diff from `git merge-base origin/main HEAD`
  * ADDS the test at `testUrl` (pass `import.meta.url`), HEAD's committed version when that test is
- * untracked (W1-T11312: it is being added), else `undefined`. A git failure throws
+ * untracked (W1-T11312: it is being added), else `undefined`. W1-T18623: a pin that gains a compression
+ * proof counts as added, because a module compressed again reuses its pin file. A git failure throws
  * rather than reading as "not added", so a missing base never silently disables the comparison.
  *
  * A regression APPENDED to a pin file that already exists passes `regression`, a string only that
@@ -53,12 +60,19 @@ export function compressionPinBase(
   const base = gitOutput(realRoot, ["merge-base", "origin/main", "HEAD"]).trim();
   const added = gitOutput(realRoot, ["diff", "--name-only", "--diff-filter=A", `${base}...HEAD`, "--", testPath]);
   if (added.trim() !== testPath) {
-    if (regression === undefined) return undefined;
-    const holdsRegression = (revision: string) =>
-      gitOutput(realRoot, ["show", `${revision}:${testPath}`]).includes(regression);
-    if (holdsRegression(base)) return undefined;
-    assert.ok(holdsRegression("HEAD"),
-      `the committed pin ${testPath} does not hold the regression "${regression}", so it compares nothing; commit it first`);
+    const committed = gitOutput(realRoot, ["show", `HEAD:${testPath}`]);
+    // The reviewer's base run copies the PR's pin over the merge base's, so there only the file on disk has the proof.
+    if (addsCompressionProof(committed, readFileSync(join(realRoot, testPath), "utf8"))) {
+      return gitOutput(realRoot, ["show", `HEAD:${sourcePath}`]);
+    }
+    if (!addsCompressionProof(gitOutput(realRoot, ["show", `${base}:${testPath}`]), committed)) {
+      if (regression === undefined) return undefined;
+      const holdsRegression = (revision: string) =>
+        gitOutput(realRoot, ["show", `${revision}:${testPath}`]).includes(regression);
+      if (holdsRegression(base)) return undefined;
+      assert.ok(holdsRegression("HEAD"),
+        `the committed pin ${testPath} does not hold the regression "${regression}", so it compares nothing; commit it first`);
+    }
   }
   return gitOutput(realRoot, ["show", `${base}:${sourcePath}`]);
 }
