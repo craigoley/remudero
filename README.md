@@ -101,10 +101,9 @@ is real code: run-task/drain/daemon/review/sweep/fix/serve and the rest of the
 
 ## Requirements
 
-- **Node 24.21.0, exactly** — `.nvmrc` and `package.json#engines` pin it, `deploy/Dockerfile`
-  builds from it, and the coverage tooling (`assertPinnedNodeVersion`,
-  `scripts/coverage-merge-ratchet.mjs`) refuses any other version. `npm ci` only *warns* on a
-  mismatch, so check `node --version` first.
+- **Node, the exact version in [`.nvmrc`](./.nvmrc)** — `deploy/Dockerfile` builds from the same
+  version, and the coverage tooling (`assertPinnedNodeVersion`, `scripts/coverage-merge-ratchet.mjs`)
+  refuses any other. `npm ci` does not enforce it, so compare `node --version` with that file first.
 - **`git`** and the **`gh`** CLI, already authenticated with a token scoped to the target
   repository (Standing rule 6: workers carry scoped tokens only).
 - **The `claude` CLI**, signed in via subscription OAuth, never via `ANTHROPIC_API_KEY` — see the

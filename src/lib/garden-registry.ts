@@ -31,6 +31,7 @@ import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { runFlakeIncidentGardener } from "./flake-incident-gardener.js";
 import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiGateReader, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
 import { ACTIONS_MINUTES_FAILED_STEP, actionsMinutesDue, runActionsMinutesPass, type ActionsMinutesPorts } from "./actions-minutes.js";
+import { FLEET_STANDARD_FAILED_STEP, fleetStandardDue, runFleetStandardPass, type FleetStandardPorts } from "./fleet-standard.js";
 import { HOST_RESOURCE_MIN_INTERVAL_MS } from "./host-resource-gardener.js";
 import { OVERSEER_MIN_INTERVAL_MS } from "./gardener-overseer.js";
 import { readOriginMainSha } from "./inbox.js";
@@ -1179,12 +1180,16 @@ export interface FlowGardenIo extends Pick<SelectorShadowGhReads, "readJson"> {
   admission?: AdmissionFlowInput; shadow?: boolean;
   /** W1-T18358: the self pass's watch on billed Actions minutes; a managed target's shadow pass never runs it. */
   minutes?: Pick<ActionsMinutesPorts, "handoff" | "openIncidentOrigins" | "escalate" | "closeIssue">;
+  /** W1-T18666: the self pass's daily check of every registered repository; a managed target's shadow pass never runs it. */
+  standard?: Pick<FleetStandardPorts, "registryText" | "escalate" | "closeIssue">;
 }
 export function flowGardenPass(
   d: GardenerDeps, owner: string, repo: string, mintTaskId: (filingBranch: string) => string, io: FlowGardenIo = {},
 ): (() => Promise<void>) & { due: () => boolean | Promise<boolean> } {
   const shadowRepository = io.shadow ? `${owner}/${repo}` : undefined;
   const minutes = io.shadow ? undefined : io.minutes;
+  const standard = io.shadow || io.standard === undefined ? undefined
+    : { ...io.standard, stateDir: d.stateDir, clock: d.clock, log: d.log, readJson: io.readJson ?? ((args: string[]) => ghJsonAsync(args)) };
   const pass = async (): Promise<void> => {
     const deps: GardenerDeps = shadowRepository === undefined ? d
       : { ...d, log: (step, extra = {}) => d.log(step, { ...extra, repository: shadowRepository }) };
@@ -1200,6 +1205,13 @@ export function flowGardenPass(
     } catch (e) {
       deps.log(FLOW_GARDENER_FAILED_STEP, { error: String((e as Error)?.message ?? e) });
     }
+    if (standard !== undefined && fleetStandardDue(standard, d.clock)) {
+      try {
+        await runFleetStandardPass(standard);
+      } catch (e) {
+        d.log(FLEET_STANDARD_FAILED_STEP, { stage: "pass", error: String((e as Error)?.message ?? e) });
+      }
+    }
     if (minutes === undefined || !actionsMinutesDue(d.stateDir, d.clock)) return;
     try {
       await runActionsMinutesPass({ ...minutes, stateDir: d.stateDir, clock: d.clock, log: d.log, readJson: io.readJson ?? ((args) => ghJsonAsync(args)) });
@@ -1208,7 +1220,7 @@ export function flowGardenPass(
     }
   };
   return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) ||
-    (minutes !== undefined && actionsMinutesDue(d.stateDir, d.clock)) });
+    (minutes !== undefined && actionsMinutesDue(d.stateDir, d.clock)) || (standard !== undefined && fleetStandardDue(standard, d.clock)) });
 }
 
 /** The conflict pass stays beside the full sweep's snapshot, claims and broker. */

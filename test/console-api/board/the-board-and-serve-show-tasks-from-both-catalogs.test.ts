@@ -23,11 +23,18 @@ import { createReadModelWorker, readModelSwitchesPath } from "#src/lib/read-mode
 import { mergePlanBlobs, type Plan } from "#src/lib/plan.js";
 import { type OpsCatalogApi } from "#src/lib/ops-catalog-source.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
-import { withGhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
+import { withGhShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
+import { removeGithubReadGap } from "#test/helpers/no-github-read-gap.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { createBoardProjectionWorker } from "#src/lib/board-worker.js";
 import { threadStrictPlan } from "#src/lib/thread-plan.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
+
+/** For the tests whose reads do not have to overlap: the pretend reads follow each other without the 1.5 s gap. */
+const withUnpacedGhShim = async (routes: GhShimRoute[], body: (shim: GhShim) => void | Promise<void>): Promise<void> => {
+  const restoreReadGap = removeGithubReadGap();
+  try { await withGhShim(routes, body); } finally { restoreReadGap(); }
+};
 
 const repository = "fixture-private/ops";
 const secret = "OPS_PRIVATE_METADATA_SENTINEL";
@@ -205,7 +212,7 @@ test("default ops reader really shells out through the existing GET-only transpo
   assert.equal((await readBoardCatalogs(publicPlan, h.state, fx.api))?.outcome, "ok");
   const routes = [...fx.responses].sort((a, b) => b[0].length - a[0].length)
     .map(([path, response]) => ({ when: `api ${path}`, stdout: JSON.stringify(response) }));
-  await withGhShim(routes, async shim => {
+  await withUnpacedGhShim(routes, async shim => {
     const actual = await readBoardCatalogs(publicPlan, h.state);
     assert.equal(actual?.outcome, "ok");
     assert.deepEqual(actual?.plan?.tasks.map(t => t.id), ["PUBLIC-T1", "OPS-T1"]);
@@ -306,7 +313,7 @@ test("W1-T12211 production board worker and supplied status route use the select
   assert.equal((await readBoardCatalogs(publicPlan, h.state, fx.api))?.outcome, "ok");
   const routes = [...fx.responses].sort((a, b) => b[0].length - a[0].length)
     .map(([path, response]) => ({ when: `api ${path}`, stdout: JSON.stringify(response) }));
-  await withGhShim(routes, async shim => {
+  await withUnpacedGhShim(routes, async shim => {
     const seen: BoardSnapshot[] = [];
     const waiters = new Set<() => void>();
     const github = fakeGitHub({ listMergedHeadBranches: () => [], listOpenHeadBranches: () => [], findMergedByHeadBranch: () => [] });
@@ -410,7 +417,7 @@ test("parent catalog reads coalesce across producers and reject roots outside th
   await readBoardCatalogs(publicPlan, h.state, fx.api);
   const routes = [...fx.responses].sort((a, b) => b[0].length - a[0].length)
     .map(([path, response]) => ({ when: `api ${path}`, stdout: JSON.stringify(response) }));
-  await withGhShim(routes, async shim => {
+  await withUnpacedGhShim(routes, async shim => {
     const replies: BoardCatalogReply[] = [];
     let finish!: () => void;
     const completed = new Promise<void>(resolve => { finish = resolve; });
@@ -523,7 +530,7 @@ parentPort.on('message', () => {});`)}`);
   let ready!: () => void;
   const completed = new Promise<void>(resolve => { ready = resolve; });
   const worker = createBoardProjectionWorker(fakeGitHub({}), input, { workerUrl: url, clock: fixedClock(0), onSnapshot: ready });
-  await withGhShim([], async shim => {
+  await withUnpacedGhShim([], async shim => {
     try {
       worker.start();
       await within(completed, "older board child did not answer");
@@ -585,7 +592,7 @@ test("closing the last catalog producer lets its current owned GET finish and st
   const h = host(), fx = source(privateRecord());
   await readBoardCatalogs(publicPlan, h.state, fx.api);
   const first = fx.responses.get(`repos/${repository}`);
-  await withGhShim([{ when: `api repos/${repository}`, stdout: JSON.stringify(first), delaySeconds: 1 }], async shim => {
+  await withUnpacedGhShim([{ when: `api repos/${repository}`, stdout: JSON.stringify(first), delaySeconds: 1 }], async shim => {
     const posted: unknown[] = [], bridge = createBoardCatalogParentBridge([h.state], reply => posted.push(reply));
     try {
       bridge.request({ type: "ops_catalog_read", version: 1, root: h.state });
@@ -610,7 +617,7 @@ test("actual private GET failure leaves public tasks available and recovers only
     ? { when: `api ${path}`, stdoutFile: metadata } : { when: `api ${path}`, stdout: JSON.stringify(response) });
   let ms = 1_000;
   const clock: Clock = { now: () => ms, date: () => new Date(ms), iso: () => new Date(ms).toISOString() };
-  await withGhShim(routes, async shim => {
+  await withUnpacedGhShim(routes, async shim => {
     let received = 0;
     const client = createWorkerBoardCatalogClient(true, request => bridge.request(request), clock);
     const bridge = createBoardCatalogParentBridge([h.state], reply => { client.accept(reply); received++; }, clock);

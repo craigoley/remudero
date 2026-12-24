@@ -339,7 +339,6 @@ const PULL_HEADS = `${REAP_REFS}/pulls`;
 export function* readPullHeadContainmentSteps(
   runGit: (args: string[], input?: string) => string | Promise<string>,
   candidates: ReadonlySet<string>,
-  includeMain: boolean,
   reportError: (why: string) => void,
 ): Steps<{ headShas: Map<string, string>; pullsByTip: Map<string, string[]> } | undefined> {
   try {
@@ -359,9 +358,9 @@ export function* readPullHeadContainmentSteps(
     const pullsByTip = new Map<string, string[]>();
     if (headShas.size > 0) {
       // The walk starts from the heads listed above, not from the refs: another run can move a ref between the two reads.
-      // Main ancestry is needed only if a candidate tip is already in main and could also be in an open PR.
+      // It stops at main: every PR cut from later main contains every earlier main commit, and none of that is the PR's work.
       const raw = yield* step(() => runGit([
-        "rev-list", "--topo-order", "--parents", "--stdin", ...(includeMain ? [] : ["--not", "origin/main"]),
+        "rev-list", "--topo-order", "--parents", "--stdin", "--not", "origin/main",
       ], [...new Set(headShas.values())].map((sha) => `${sha}\n`).join("")));
       const tipsByCommit = containedTipsByCommit(raw, candidates);
       for (const [number, sha] of headShas) {
@@ -592,6 +591,12 @@ export function isViaPrReapReason(reason: string): boolean {
   return reason === "merged_via_pr" || reason === "closed_via_pr";
 }
 
+/** No PR was ever opened from the branch itself, so nothing proves that its worker has finished: the delete waits for
+ * the age bound and a clear claim screen, and is leased on the judged tip so that a commit pushed meanwhile survives. */
+function judgedWithoutOwnPr(reason: string): boolean {
+  return isViaPrReapReason(reason) || NO_PR_EVIDENCE_REASONS.includes(reason);
+}
+
 /** Cheap `git ls-remote` fingerprints trigger the expensive classifier on first use, branch-set
  * change, or this bound; keeping the policy here gives every repo target one tested cadence. */
 export const AUTOMATIC_BRANCH_REAP_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -748,7 +753,7 @@ export function* pruneDeletableBranchesSteps(
   for (let i = 0; i < deletable.length; i += chunkSize) {
     const chunk = deletable.slice(i, i + chunkSize);
     try {
-      const leases = chunk.filter((e) => isViaPrReapReason(e.reason))
+      const leases = chunk.filter((e) => judgedWithoutOwnPr(e.reason))
         .map((e) => `--force-with-lease=refs/heads/${e.name}:${e.sha}`);
       yield* pushOriginSteps(exec, leases.length ? ["--atomic", ...leases] : [], ["--delete", ...chunk.map((e) => e.name)]);
       for (const e of chunk) deleted.push(e.name);
@@ -777,7 +782,7 @@ export interface ActiveBranchScreen {
  * Re-read open PR heads independently of the fold: a PR may open after classification, and
  * W1-T3020 fixed reused names where merged once outranked open. Withhold any open head.
  * Withhold recent or unreadable ages when the branch has no PR by name.
- * Containment also requires a fresh open-head check and a readable, clear claim screen. */
+ * Such a branch also needs a readable, clear claim screen, and containment needs a fresh open-head check. */
 export function withholdActiveBranches(
   manifest: readonly BranchManifestEntry[],
   openPrHeads: ReadonlySet<string>,
@@ -785,7 +790,7 @@ export function withholdActiveBranches(
   opts: {
     readonly minNoPrEvidenceAgeMs?: number;
     readonly blockedByOpenContainment?: (name: string) => string | undefined;
-    readonly viaPrClaimBlocked?: (name: string) => boolean;
+    readonly claimBlocked?: (name: string) => boolean;
   } = {},
 ): ActiveBranchScreen {
   // A day. A dispatched build is bounded well under it, so this withholds an in-flight branch for
@@ -804,12 +809,11 @@ export function withholdActiveBranches(
       withheld.push({ name: entry.name, reason: containmentBlock });
       continue;
     }
-    const viaPr = isViaPrReapReason(entry.reason);
-    if (viaPr && opts.viaPrClaimBlocked?.(entry.name)) {
-      withheld.push({ name: entry.name, reason: "a live dispatch claim cannot be ruled out" });
-      continue;
-    }
-    if (viaPr || NO_PR_EVIDENCE_REASONS.includes(entry.reason)) {
+    if (judgedWithoutOwnPr(entry.reason)) {
+      if (opts.claimBlocked?.(entry.name)) {
+        withheld.push({ name: entry.name, reason: "a live dispatch claim cannot be ruled out" });
+        continue;
+      }
       const age = tipAgeMs(entry.name);
       if (age === undefined) {
         withheld.push({

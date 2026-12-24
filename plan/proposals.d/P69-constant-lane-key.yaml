@@ -16,6 +16,8 @@
 # in neither ship list; R130's and R131's RETRO runs are both refused against #18670.
 # R133: R132's plan-sync #23668 merged 2026-12-24T08:48Z under the orientation subject, the fifteenth in a row, and is
 # in neither ship list; R132's RETRO run is refused against #18670.
+# R134: R133's plan-sync #23722 merged 12-24T13:05Z under `chore(plan): regenerate docs/ORIENTATION.md`, the sixteenth
+# in a row, in neither ship list; R133's RETRO run is refused against #18670.
 id: P69
 title: 'A lane whose runs share one task key cannot be credited, and the retro lane is that lane'
 status: open

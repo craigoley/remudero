@@ -130,10 +130,14 @@ function isGhPathShimFile(text) {
  *  fixture checkout's own tests (`test/fixtures/**`) are inputs to other tests, not tests. */
 export const FIXTURE_COPY_EXCLUDED_DIR = "fixtures";
 
+/** W1-T18415: the directories directly under `test/` that .gitignore names (`test/mutants-*`, `test/.tmp-*`): what a
+ *  stopped test run leaves behind. Git never commits them, so a census that counts a branch's files skips them. */
+export const isIgnoredTestDir = (name) => /^(?:mutants-|\.tmp-)/.test(name);
+
 /**
  * The `test/`-relative POSIX path of every `*.test.ts` file under `<root>/test`, at any depth
- * (`top.test.ts`, `helpers/git-repo.test.ts`), minus `test/fixtures/**` and the census suite's own
- * file. A moved test (test restructure, letter D) stays counted: the walk never assumes the flat
+ * (`top.test.ts`, `helpers/git-repo.test.ts`), minus `test/fixtures/**`, the ignored
+ * leftovers {@link isIgnoredTestDir} names and the census suite's own file. A moved test (test restructure, letter D) stays counted: the walk never assumes the flat
  * `test/*.test.ts` layout. Sorted, so two calls over one tree agree.
  *
  * THAT FILE'S OWN NAME is always excluded. Its falsifier tests necessarily embed literal example
@@ -149,7 +153,7 @@ export function listFixtureCopyFiles(root) {
     for (const e of readdirSync(join(root, "test", rel), { withFileTypes: true })) {
       const path = rel === "" ? e.name : `${rel}/${e.name}`;
       if (e.isDirectory()) {
-        if (rel === "" && e.name === FIXTURE_COPY_EXCLUDED_DIR) continue;
+        if (rel === "" && (e.name === FIXTURE_COPY_EXCLUDED_DIR || isIgnoredTestDir(e.name))) continue;
         walk(path);
       } else if (e.isFile() && e.name.endsWith(".test.ts") && e.name !== FIXTURE_COPY_CENSUS_FILENAME) out.push(path);
     }

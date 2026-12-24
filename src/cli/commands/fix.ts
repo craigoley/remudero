@@ -96,7 +96,7 @@ import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-
 import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
 import { FIX_CI_WAIT_HANDOFF_STEP, mergeBaseScopeQuotedPaths, SCOPE_EXCEEDED_GATE_REFUSAL, pendingChecksField, pendingForJudge, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
-import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
+import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, resolveWorkerCapabilities, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
 import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
@@ -2865,6 +2865,8 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
 export function fixPromptLessonWorkerArgs(args: SpawnWorkerArgs, context: {
   stateDir: string; repo: string; roundId: string; clock?: Clock;
   log: (step: string, fields: Record<string, unknown>) => void;
+  /** The install root whose routing table backs the checkout's; for a test. */
+  installRoot?: string;
 }): SpawnWorkerArgs {
   const taskId = args.taskId;
   if (!taskId) return args;
@@ -2897,16 +2899,11 @@ export function fixPromptLessonWorkerArgs(args: SpawnWorkerArgs, context: {
 
   let claudeModel: string | undefined;
   const readClaudeHealth = async () => {
-    let mounts;
-    try { mounts = loadMounts(mountsPath(args.cwd)); }
-    catch (error) {
-      // The worker uses the installed table if its worktree has no readable table.
-      try { mounts = loadMounts(mountsPath(fileURLToPath(new URL("../../../", import.meta.url)))); }
-      catch (installedError) { throw new Error("fix prompt lesson could not read the routing table", { cause: [error, installedError] }); }
-    }
-    const { capabilities } = mounts;
+    // W1-T18467: the worker's own lookup, so the lesson is the one for the model the worker is routed to.
+    const capabilities = resolveWorkerCapabilities(args.cwd, context.installRoot);
+    if (!capabilities) throw new Error("fix prompt lesson could not read the routing table");
     const reading = routing?.readClaudeHealth ? await routing.readClaudeHealth()
-      : args.queryFn || !capabilities ? { degradedModels: [], source: "unknown" as const }
+      : args.queryFn ? { degradedModels: [], source: "unknown" as const }
         : await readClaudeModelHealth(capabilities, { now: routing?.now });
     const route = resolveClaudeModelHealth(args.model, capabilities, reading);
     claudeModel = route.routedModel && resolveClaudeModelAlias(route.routedModel, capabilities);
