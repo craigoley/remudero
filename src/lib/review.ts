@@ -9000,6 +9000,20 @@ export function laterRoundRule(newestEarlierHead: string): string {
 export interface PriorHeadFinding { headSha: string; criterion: number; claim: string; clause: string }
 
 const SEMANTIC_DOWNGRADE_MARK = " — NOTE: reviewer judged the proof non-responsive (semantic downgrade): ";
+export const UNHONOURED_B_RE = / — NOTE: reviewer judged the proof non-responsive \(semantic downgrade\); \(b\) not honoured: .*? binds as an \(a\): ([\s\S]*)$/;
+
+/** The FAIL clause of each criterion a `review.posted` row left unmet on the reviewer's word. */
+export function failClausesOfRow(row: Record<string, unknown>): { criterion: number; claim: string; clause: string }[] {
+  const criteria = (row.decision_verdict as { criteria?: unknown } | undefined)?.criteria;
+  if (!Array.isArray(criteria)) return [];
+  return criteria.flatMap((c: Partial<CriterionVerdict> | null, i) => {
+    if (c?.met !== false || typeof c.claim !== "string" || typeof c.reason !== "string") return [];
+    const at = c.reason.indexOf(SEMANTIC_DOWNGRADE_MARK);
+    // A (b) that bound as an (a) carries its rule between the mark and the clause (W1-T14242).
+    const clause = (at < 0 ? UNHONOURED_B_RE.exec(c.reason)?.[1] ?? "" : c.reason.slice(at + SEMANTIC_DOWNGRADE_MARK.length)).trim();
+    return clause ? [{ criterion: i + 1, claim: c.claim, clause: clause.length > REVIEWER_CLAUSE_MAX_CHARS ? cutClause(clause) : clause }] : [];
+  });
+}
 
 /** W1-T14166: per criterion, the FAIL clauses of this PR's newest failure row at each of its newest three other heads. */
 export function priorHeadFindingsFromLedger(
@@ -9018,17 +9032,8 @@ export function priorHeadFindingsFromLedger(
     byHead.delete(head);
     byHead.set(head, { row: line, time });
   }
-  return [...byHead].sort(([, a], [, b]) => a.time - b.time).slice(-3).flatMap(([head, { row }]) => {
-    const criteria = (row.decision_verdict as { criteria?: unknown } | undefined)?.criteria;
-    if (!Array.isArray(criteria)) return [];
-    return criteria.flatMap((c: Partial<CriterionVerdict> | null, i) => {
-      if (c?.met !== false || typeof c.claim !== "string" || typeof c.reason !== "string") return [];
-      const at = c.reason.indexOf(SEMANTIC_DOWNGRADE_MARK);
-      const clause = at < 0 ? "" : c.reason.slice(at + SEMANTIC_DOWNGRADE_MARK.length).trim();
-      return clause ? [{ headSha: head, criterion: i + 1, claim: c.claim,
-        clause: clause.length > REVIEWER_CLAUSE_MAX_CHARS ? cutClause(clause) : clause }] : [];
-    });
-  });
+  return [...byHead].sort(([, a], [, b]) => a.time - b.time).slice(-3).flatMap(([head, { row }]) =>
+    failClausesOfRow(row).map((found) => ({ headSha: head, ...found })));
 }
 
 /** Rotation drops superseded review inputs from live. Read archives within the PR's lifetime and reuse the live verdict snapshot. */
@@ -10372,6 +10377,8 @@ export interface ReviewPromptInput {
   task: { id: string; acceptance?: AcceptanceCriterion[] } & ReviewTaskNarrativeInput;
   priorReproducedFailures?: readonly PriorReproducedReviewFailure[];
   priorHeadFindings?: readonly PriorHeadFinding[];
+  /** W1-T18547: the rendered findings of earlier reviews of this same code, each asking for an answer. */
+  earlierFindingLines?: readonly string[];
   prUrl: string;
   owner: string;
   repo: string;
@@ -10536,6 +10543,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       "If this head changed code to satisfy an earlier finding for the same criterion and you would now FAIL that change or require its reverse, emit PASS for that criterion and one `REVIEW_FOLLOW_UP <criterion>: <the earlier finding> versus <your finding>` line naming both; the operator decides.",
       laterRoundRule(input.priorHeadFindings!.at(-1)!.headSha),
     ] : []),
+    ...(input.earlierFindingLines ?? []),
     ...(narrative.design || narrative.amendment ? [
       "Honor these constraints when judging the stated criteria. A passing proof does not",
       "substantiate a claim if its implementation violates an explicit preservation constraint.",
