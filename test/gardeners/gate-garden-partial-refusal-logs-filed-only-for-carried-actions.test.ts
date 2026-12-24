@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
 import { gateGardenSpec, loadGateProbes } from "#src/lib/gate-gardener.js";
-import { runGarden, type GardenLandResult } from "#src/lib/gardener.js";
+import { runGarden, type GardenCheckout, type GardenLandResult } from "#src/lib/gardener.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
@@ -42,7 +42,8 @@ function garden(result: (paths: string[]) => GardenLandResult) {
     log: (step: string, extra?: Record<string, unknown>) => rows.push({ step, extra }),
     openWorkspace: () => ({
       root: repo.dir, branch: "run-unfiled-1791072000000",
-      land: (opts: { paths: string[] }) => { landed.push(opts.paths); return result(opts.paths); },
+      // The refused result is the awaited port's shape; the wrapper reads it from a sync checkout the same way.
+      land: ((opts: { paths: string[] }) => { landed.push(opts.paths); return result(opts.paths); }) as unknown as GardenCheckout["land"],
       dispose: () => {},
     }),
   };
