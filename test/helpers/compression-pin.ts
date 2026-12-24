@@ -36,12 +36,46 @@ function addsCompressionProof(before: string, after: string): boolean {
   return [...titles].some(([, , title]) => !before.includes(title!));
 }
 
+const COMMENT_LINE = /^\s*(?:\/\*|\*|\/\/)/;
+const commentText = (line: string): string => line.replace(/^\s*(?:\/\*\*?|\*\/|\*|\/\/)\s?/, "").replace("*/", "").trim();
+
+const ENDS_SENTENCE = /[.!?─][\])"'`*]*$/;
+
+/**
+ * The comment lines that a compression left hanging in mid-sentence. Either the lines after one were
+ * deleted and nothing was rewritten, or a rewrite ends its comment without ending the sentence that the
+ * old text ended. #23655, #23658 and #23709 did this, and so did #23734 although its task forbade it.
+ */
+export function cutSentences(before: string, after: string, unifiedDiff: string): string[] {
+  const was = before.split("\n"), is = after.split("\n"), cut: string[] = [];
+  const text = (line: string | undefined): string => (line !== undefined && COMMENT_LINE.test(line) ? commentText(line) : "");
+  for (const hunk of unifiedDiff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const [from, removed, to, added] = [Number(hunk[1]), Number(hunk[2] ?? 1), Number(hunk[3]), Number(hunk[4] ?? 1)];
+    const gone = was.slice(from - 1, from - 1 + removed);
+    if (removed === 0 || !gone.every((line) => COMMENT_LINE.test(line))) continue;
+    const start = added === 0 ? to : to - 1;
+    const came = is.slice(start, start + added);
+    const lastCame = came.findLastIndex((line) => text(line) !== "");
+    if (lastCame === -1) {
+      const left = text(is[start - 1]);
+      if (commentText(gone[0]!) !== "" && left !== "" && !ENDS_SENTENCE.test(left)) cut.push(`${start}: ${left}`);
+      continue;
+    }
+    const oldEnd = gone.map(commentText).findLast((line) => line !== "") ?? "";
+    const end = text(came[lastCame]);
+    const commentGoesOn = !came[lastCame]!.includes("*/") && text(is[start + lastCame + 1]) !== "";
+    if (!commentGoesOn && ENDS_SENTENCE.test(oldEnd) && !ENDS_SENTENCE.test(end)) cut.push(`${start + lastCame + 1}: ${end}`);
+  }
+  return cut;
+}
+
 /**
  * The merge-base version of `sourcePath` when the diff from `git merge-base origin/main HEAD`
  * ADDS the test at `testUrl` (pass `import.meta.url`), HEAD's committed version when that test is
  * untracked (W1-T11312: it is being added), else `undefined`. W1-T18623: a pin that gains a compression
  * proof counts as added, because a module compressed again reuses its pin file. A git failure throws
  * rather than reading as "not added", so a missing base never silently disables the comparison.
+ * A module whose comments the diff cut in mid-sentence is refused here, so every pin checks it.
  */
 export function compressionPinBase(sourcePath: string, testUrl: string, root = REPO_ROOT): string | undefined {
   const realRoot = realpathSync(root);
@@ -61,7 +95,11 @@ export function compressionPinBase(sourcePath: string, testUrl: string, root = R
     }
     if (!addsCompressionProof(gitOutput(realRoot, ["show", `${base}:${testPath}`]), committed)) return undefined;
   }
-  return gitOutput(realRoot, ["show", `${base}:${sourcePath}`]);
+  const before = gitOutput(realRoot, ["show", `${base}:${sourcePath}`]);
+  const cut = cutSentences(before, readFileSync(join(realRoot, sourcePath), "utf8"),
+    gitOutput(realRoot, ["diff", "-U0", "--no-color", "--no-ext-diff", base, "--", sourcePath]));
+  assert.deepEqual(cut, [], `${sourcePath}: these comments now stop in mid-sentence; rewrite each as a whole sentence or restore it`);
+  return before;
 }
 
 const CONTEXT = 10;
