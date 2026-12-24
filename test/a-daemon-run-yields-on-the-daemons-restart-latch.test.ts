@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import type { DaemonFreshness } from "../src/lib/daemon.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import type { WorkerResult } from "../src/lib/worker.js";
-import { ciWaitFreshness, runTask } from "../src/run-task.js";
+import { runTask } from "../src/run-task.js";
 import { gitRepo } from "./helpers/git-repo.js";
 import { ghShim } from "./helpers/gh-shim.js";
 
@@ -69,9 +69,7 @@ async function fixture(t: TestContext, options: {
   let gates = 0;
   let ownReads = 0;
   let repairPhase: unknown;
-  const ownRead = ciWaitFreshness(() => { ownReads++; return OWN; });
-  assert.equal(ownRead(), OWN, "the positive control is an advance that independently triggers a restart");
-  ownReads = 0;
+  const ownRead = () => { ownReads++; return OWN; };
   const outcome = await withLiveWritesAllowed(() => runTask("D", {
     config: { claudeBin: "/bin/true", root, installRoot: process.cwd(), workerProviders: { harnessCommitsImplement: true } },
     skipGitSync: true, planPath,
@@ -113,19 +111,40 @@ async function fixture(t: TestContext, options: {
 }
 
 // W1-T9089: the daemon's restart latch is retired (no run reads it at a worker boundary any more); what stays is the
-// run's own freshness judgement and the recycle PAUSE checkpoint, which a run child takes inside its own process.
-test("W1-T8198: a run with no daemon keeps its own judgement", async (t) => {
-  for (const ci of [false, true]) {
-    await t.test(ci ? "CI wait" : "worker boundary", async (t) => {
-      const h = await fixture(t, { ci });
+// restart hook the daemon hands an in-process run (W1-T18536) and the recycle PAUSE checkpoint, which a run child takes inside its own process.
+test("W1-T8198: a run whose restart hook answers gives way where work is left", async (t) => {
+  for (const { name, options, waitingOn } of [
+    { name: "CI wait", options: { ci: true }, waitingOn: "ci" },
+    { name: "checkpoint", options: { checkpoint: true }, waitingOn: "checkpoint" },
+  ]) {
+    await t.test(name, async (t) => {
+      const h = await fixture(t, options);
       assert.equal(h.outcome.verdict, "handed_off");
       assert.equal(h.ownReads, 1);
       assert.equal(h.gates, 0);
       const handoff = h.rows.find(({ step }) => step === "run.freshness_handoff");
+      assert.equal(handoff?.waiting_on, waitingOn);
       assert.equal(handoff?.old_sha, OWN.oldSha);
       assert.equal(handoff?.new_sha, OWN.newSha);
     });
   }
+});
+
+test("W1-T18536: a finished build is not sent back for a restart: it goes on to its gate and its push", async (t) => {
+  const h = await fixture(t, { gateSuccess: true });
+  assert.equal(h.gates, 1, "the gate ran on the finished tree");
+  assert.equal(h.calls, 2, "no worker was started again");
+  assert.equal(h.outcome.prUrl, PR, "the finished work reached its pull request");
+  const handoffs = h.rows.filter(({ step }) => step === "run.freshness_handoff");
+  assert.deepEqual(handoffs.map((row) => row.waiting_on), ["ci"], "the run gives way only after its pull request is open");
+});
+
+test("W1-T18536: a gate that asks for repairs still gives way before the next worker", async (t) => {
+  const h = await fixture(t, {});
+  assert.equal(h.gates, 1);
+  assert.equal(h.calls, 2, "the repair worker belongs to the next daemon");
+  assert.equal(h.outcome.verdict, "handed_off");
+  assert.equal(h.rows.find(({ step }) => step === "run.freshness_handoff")?.waiting_on, "preopen_gate");
 });
 
 test("W1-T8198: a worker boundary yields to recycle PAUSE", async (t) => {

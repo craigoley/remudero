@@ -82,6 +82,7 @@ import {
   topLevelTapFailures, type ImportClosureRead, type RefreshArm, type RefreshClearance, type RefreshHistorySource,
 } from "./base-reproduction.js";
 import { isRuleSuitePath } from "./rule-suites.js";
+import { failedRuleSuiteFields } from "./operator-interventions.js";
 export { failingTestFilesFromCiFailures } from "./base-reproduction.js";
 import { proofTargetPaths } from "./task-linter.js";
 import { SHARED_COMMITS_DETAIL_PREFIX, SHARED_COMMITS_REFUSED_STEP, type OpenHead } from "./shared-commits-guard.js";
@@ -31461,6 +31462,7 @@ async function runSweepPinned(
         // {@link lastBaseCausedTipFromLedger} for the fold that reads it back next pass.
         ...(baseCausedMainTipSha !== undefined ? { main_tip_sha: baseCausedMainTipSha } : {}),
         ...rerunMemory,
+        ...failedRuleSuiteFields(pr.ciFailures), // W1-T18469: which rule a red `rule-checks` broke.
         ...(extraDisposedFields ?? {}),
         ...(deps.lightPassScope ? { light_pass_scope: deps.lightPassScope } : {}),
         ...(sloClockByPr.get(pr.prNumber) ?? {}),
