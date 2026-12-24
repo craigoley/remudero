@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 type Fields = Record<string, unknown>;
 
@@ -38,6 +39,7 @@ function harness(t: TestContext, ids: string[], opts: { laneCount: number; max: 
   let stop: string | undefined;
   let ended = false;
   const run = runDaemon(planOf(ids), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id: string) => merged.has(id),
     log: (step: string, extra: Fields = {}) => { rows.push({ step, extra }); },
     runOne: (id: string) => { started.push(id); return stop ? Promise.resolve(ok(id)) : gate(id).promise; },
