@@ -27,7 +27,16 @@ type PinLog = (step: string, extra?: Record<string, unknown>) => void;
 export const PLAN_PIN_ADOPTED_STEP = "serve.plan_pin_adopted";
 export const PLAN_PIN_ADOPT_FAILED_STEP = "serve.plan_pin_adopt_failed";
 
-const held = new Map<string, { identity: string; load: PlanLoad; pinned?: true; ref?: string }>();
+/** `load` is the held parse. {@link releaseThreadPlans} trades it for `idle`, which keeps the parse only while a reader does. */
+interface HeldPlan {
+  identity: string;
+  load?: PlanLoad;
+  idle?: { plan: WeakRef<Plan>; quarantined: QuarantinedTask[] };
+  /** The pin this plan was adopted from: its text is shared by every thread, so a released plan is parsed again from it. */
+  pinned?: PinPost;
+  ref?: string;
+}
+const held = new Map<string, HeldPlan>();
 const pending = new Map<string, PinPost>();
 const published = new Map<string, PinPost>();
 const blobCaches = new Map<string, PlanBlobCache>();
@@ -57,7 +66,8 @@ function receiveThreadPlan(message: PinPost): void {
 
 /** What a thread does with a pin: parse the blobs it carries and hold that plan. A pin without blobs, or blobs that do
  *  not parse, post `adopt_failed` and leave the thread on its previous plan. Exported so the main thread can cover it. */
-export function adoptThreadPlan({ pin, text, gitMs }: PinPost): void {
+export function adoptThreadPlan(pinned: PinPost): void {
+  const { pin, text, gitMs } = pinned;
   const identity = pinIdentity(pin);
   if (held.get(pin.path)?.identity === identity) return;
   try {
@@ -67,7 +77,7 @@ export function adoptThreadPlan({ pin, text, gitMs }: PinPost): void {
     const read = mergePlanBlobsQuarantiningDuplicates(unpackPlanBlobs(text), cache);
     blobCaches.set(pin.path, cache);
     pending.delete(pin.path);
-    held.set(pin.path, { identity, load: { plan: read.plan, quarantined: read.quarantined }, pinned: true, ref: pin.ref });
+    held.set(pin.path, { identity, load: { plan: read.plan, quarantined: read.quarantined }, pinned, ref: pin.ref });
     post({ type: "adopted", pin, threadId, threadRole, tasks: read.plan.tasks.length, gitMs, parseMs: systemClock.now() - startedAt, parsedBlobs: cache.parsedBlobs, reusedBlobs: cache.reusedBlobs });
   } catch (err) {
     post({ type: "adopt_failed", pin, threadId, reason: err instanceof Error ? err.message : String(err) });
@@ -88,8 +98,8 @@ if (!isMainThread) post({ type: "ask" });
  *  it, or fails to. */
 export function publishThreadPlan(pin: PlanPin, load: PlanLoad & { text?: PlanText; gitMs?: number }, log?: PinLog): void {
   pending.delete(pin.path);
-  held.set(pin.path, { identity: pinIdentity(pin), load: { plan: load.plan, quarantined: load.quarantined }, pinned: true, ref: pin.ref });
   const pinned: PinPost = { pin, text: load.text, gitMs: load.gitMs };
+  held.set(pin.path, { identity: pinIdentity(pin), load: { plan: load.plan, quarantined: load.quarantined }, pinned, ref: pin.ref });
   published.set(pin.path, pinned);
   if (log) pinLog = log;
   post({ type: "pin", ...pinned });
@@ -156,6 +166,29 @@ export function planFilesIdentity(path: string): string {
   return [statIdentity(path), ...shards.map((name) => `${name}=${statIdentity(join(shardDir, name))}`)].join("\n");
 }
 
+/**
+ * W1-T18665: gives back the parses no reader in this thread keeps. A view that moves to another thread leaves its plans
+ * here, held for nobody: all instances' plans, for the workstreams view. A plan a reader still keeps is answered
+ * again, as the same object, so nothing is parsed twice; one nobody keeps is parsed again only if it is asked for.
+ */
+export function releaseThreadPlans(): void {
+  for (const [path, entry] of held) {
+    // A pin without its text cannot be parsed again here.
+    if (!entry.load || (entry.pinned && !entry.pinned.text)) continue;
+    entry.idle = { plan: new WeakRef(entry.load.plan), quarantined: entry.load.quarantined };
+    entry.load = undefined;
+    blobCaches.delete(path);
+  }
+}
+
+/** The entry's parse, if it is held or a reader still keeps it; one found through its reader is held again. */
+function loadOf(entry: HeldPlan | undefined): PlanLoad | undefined {
+  const plan = entry?.idle?.plan.deref();
+  if (entry && plan) entry.load = { plan, quarantined: entry.idle!.quarantined };
+  if (entry) entry.idle = undefined;
+  return entry?.load;
+}
+
 /** What `loadPlanQuarantiningDuplicates(path)` answers, parsed once per identity. Read-only to every caller. */
 export function threadPlanLoad(path: string): PlanLoad {
   const next = pending.get(path);
@@ -164,9 +197,16 @@ export function threadPlanLoad(path: string): PlanLoad {
     adoptThreadPlan(next);
   }
   const hit = held.get(path);
-  if (hit?.pinned) return hit.load;
+  const kept = loadOf(hit);
+  if (hit?.pinned) {
+    if (kept) return kept;
+    held.delete(path);
+    adoptThreadPlan(hit.pinned);
+    const again = held.get(path)?.load;
+    if (again) return again;
+  }
   const identity = planFilesIdentity(path);
-  if (hit?.identity === identity) return hit.load;
+  if (kept && hit?.identity === identity) return kept;
   const load = parse(path);
   held.set(path, { identity, load });
   return load;
