@@ -161,9 +161,9 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "model_trial.build_pair",
-    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them.",
+    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them. skipped: no copy was scored; kind says why (repeat: the task already has its pair; seal: the copies could not see what it needs; quota or memory: no room, with the measured figures; fault: an error) and reason says it in words.",
     writer: ["runTrialBuildPair"],
-    outcomes: ["paired"],
+    outcomes: ["paired", "skipped"],
   },
   {
     step: "routing.policy.estimate",
