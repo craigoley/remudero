@@ -266,6 +266,7 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
   invariant("serve-memory-relief",
     "serve relieved memory on {streak} consecutive samples; headroom={headroom}% of {limit_bytes} bytes, rss={rss_bytes}; last relief: {reliefs}",
     ["streak", "headroom", "limit_bytes", "rss_bytes", "reliefs"], "src/lib/serve-memory.ts"),
+  invariant("model-trial-fault", "model trial {trial} cannot decide: {fault}", ["trial", "fault"], "src/lib/model-trial-health.ts"),
   {
     id: "ci.test-failure", literal: "{title}", placeholders: ["title"], kinds: ["test_failure"], sources: ["ci"],
     classification: "ci.test-failure", quotedFrom: "src/lib/ci-incidents.ts", groupedByTemplate: true,

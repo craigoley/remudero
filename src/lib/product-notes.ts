@@ -38,8 +38,12 @@ export const PRODUCT_NOTE_PR_CHECK_MS = 60 * 60 * 1000;
 const noteId = /^note-[a-f0-9]{16}$/;
 const noteIdsIn = (text: string): string[] => [...new Set(text.match(/\bnote-[a-f0-9]{16}\b/g) ?? [])];
 
+/** W1-T18667: the folder that holds what one play of a game saw. A note that carries it comes from the fleet, not from a person. */
+export const PLAY_REPORT_ID = /\bplay-\d+\b/;
+
 const productNoteSchema = z.object({
   version: z.literal(1), id: z.string().regex(noteId), text: z.string().min(1), submittedAt: z.string().datetime(),
+  playReport: z.string().regex(/^play-\d+$/).optional(),
 }).strict();
 export type ProductNote = z.infer<typeof productNoteSchema>;
 
@@ -86,7 +90,7 @@ function readProgress(stateDir: string): Progress {
 }
 
 /** Saves one note under an id its submission key decides, so the same send twice is one note. */
-export function saveProductNote(stateDir: string, input: { text: string; submissionKey: string }, clock: Clock = systemClock):
+export function saveProductNote(stateDir: string, input: { text: string; submissionKey: string; playReport?: string }, clock: Clock = systemClock):
   { state: "saved" | "replayed"; note: ProductNote } | { state: "conflict" } {
   const id = `note-${digest(input.submissionKey).slice(0, 16)}`;
   const path = notePath(stateDir, id);
@@ -95,7 +99,8 @@ export function saveProductNote(stateDir: string, input: { text: string; submiss
     catch (error) { if (isMissing(error)) return undefined; throw error; }
   })();
   if (existing) return existing.text === input.text ? { state: "replayed", note: existing } : { state: "conflict" };
-  const note: ProductNote = { version: 1, id, text: input.text, submittedAt: clock.iso() };
+  const note: ProductNote = { version: 1, id, text: input.text, submittedAt: clock.iso(),
+    ...(input.playReport === undefined ? {} : { playReport: input.playReport }) };
   writeAtomic(path, `${JSON.stringify(note)}\n`);
   return { state: "saved", note };
 }
@@ -182,6 +187,32 @@ export function productNotesBrief(repository: { owner: string; name: string }, n
       "- Do not GRILL over a detail. Take the reading the operator most likely means and write that assumption in the rationale."].join("\n"),
     ...(openPrTitles.length > 0 ? ["Open pull requests, already in progress:\n" + openPrTitles.map((title) => `- ${title.replaceAll("\n", " ")}`).join("\n")] : []),
     ...notes.map((note) => `Operator note ${note.id}, sent ${note.submittedAt}:\n  ${note.text.replaceAll("\n", "\n  ")}`),
+  ].join("\n\n");
+}
+
+/** The most tasks one look at a game may add, so the plan gets the best of it and not a list. */
+export const PLAY_NOTE_TASKS = 3;
+
+/** The brief for a look at what the fleet saw when it played the game. Rules, scoring and look stay the owner's. */
+export function playNoteBrief(repository: { owner: string; name: string }, note: ProductNote, openPrTitles: readonly string[] = []): string {
+  return [
+    `The fleet played ${repository.owner}/${repository.name}. Find what would make the game better for a player, and add it to its plan.`,
+    ["How to answer:",
+      `- The folder ${note.playReport}/ in this worktree holds report.json and the pictures it names. Open every picture and look at it`,
+      "  as a new player would. If the folder is missing, answer CLEAR and say so.",
+      "- Look for what is broken, hidden, cut off, covered or unclear, and for a moment where a player would not know what to do.",
+      `- Add at most ${PLAY_NOTE_TASKS} tasks, the ones a player gains most from. No task is a good answer when the game played well.`,
+      "- Every task rests on something you saw. Name the picture or the line of the report in its `rationale:`, and say what you saw",
+      "  apart from what you conclude. Then read the code and name the real files and the cause.",
+      "- The player is a program. Something that only a program would trip over is not a fault in the game.",
+      "- Do not judge smoothness, unless the report says that its frame times are real.",
+      "- Never add a task that changes the rules, the scoring, the look or the character of the game: the owner decides those. Name such",
+      "  an idea in your last line instead. The same goes for anything the roadmap puts under Not now.",
+      "- Add nothing that an existing task covers, merged ones included, unless a picture shows that its fault is still there.",
+      `- Write ${note.id} in the \`rationale:\` of every task you add.`,
+      "- Do not GRILL. Answer CLEAR when you add no task."].join("\n"),
+    ...(openPrTitles.length > 0 ? ["Open pull requests, already in progress:\n" + openPrTitles.map((title) => `- ${title.replaceAll("\n", " ")}`).join("\n")] : []),
+    `Play note ${note.id}, ${note.submittedAt}:\n  ${note.text.replaceAll("\n", "\n  ")}`,
   ].join("\n\n");
 }
 
@@ -329,7 +360,9 @@ export function productNotesPlanner(options: ProductNotesPlannerOptions): (tick:
     const dueAt = ({ id }: ProductNote) => Date.parse(progress.notes[id]?.retryAt ?? "") || 0;
     const due = waiting.filter((note) => dueAt(note) <= clock.now());
     if (due.length === 0) return { outcome: "waiting", notes: waiting.map(({ id }) => id), reason: "retry_later", hold: true, dueAtMs: Math.min(...waiting.map(dueAt)) };
-    const isAlone = ({ id }: ProductNote) => progress.notes[id]?.alone === true;
+    // A play is looked at in a run of its own, after everything a person asked for.
+    due.sort((a, b) => Number(a.playReport !== undefined) - Number(b.playReport !== undefined));
+    const isAlone = ({ id, playReport }: ProductNote) => playReport !== undefined || progress.notes[id]?.alone === true;
     const batch = isAlone(due[0]!) ? [due[0]!] : due.filter((note) => !isAlone(note)).slice(0, PRODUCT_NOTES_PER_RUN);
     const ids = batch.map(({ id }) => id);
 
@@ -340,7 +373,9 @@ export function productNotesPlanner(options: ProductNotesPlannerOptions): (tick:
     const startedAt = clock.iso();
     const operationId = digest(`product-notes\n${ids.join("\n")}\n${startedAt}`);
     // The operation id makes each try's brief its own, so a retry never reads an earlier run's rows as its answer.
-    const brief = `${productNotesBrief(options.repository, batch, tick.openPrTitles)}\n\nOperation: ${operationId}`;
+    const asked = batch[0]!.playReport === undefined ? productNotesBrief(options.repository, batch, tick.openPrTitles)
+      : playNoteBrief(options.repository, batch[0]!, tick.openPrTitles);
+    const brief = `${asked}\n\nOperation: ${operationId}`;
     // Written before the hand-off: a crash after this line never starts a second run beside the first.
     write({ ...progress, run: { operationId, startedAt, briefDigest: digest(brief), notes: ids } });
     // The gateway ledgers the child's fate and is not expected to reject.

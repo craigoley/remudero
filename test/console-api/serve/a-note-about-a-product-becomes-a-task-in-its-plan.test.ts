@@ -361,7 +361,7 @@ test("W1-T18324: a dedicated managed product's daemon is wired with the notes pl
   const started: Call[] = [];
   const handle = { async productPlan(call: Call) { started.push(call); return { outcome: "queued" }; }, inFlight: () => false } as never;
   const wire = (isSelf: boolean) => daemonDrainedQueueDeps({ target: { owner: "craigoley", repo: "arcade", isSelf }, explicitPlan: false, engineRoot: engine(f.root),
-    root: f.root, checkout: join(f.root, "checkout"), ledgerPath: f.ledgerPath, operatorUserIds: () => [], gateway: handle, expandGateway: () => handle, prState: () => "open" });
+    root: f.root, checkout: join(f.root, "checkout"), ledgerPath: f.ledgerPath, operatorUserIds: () => [], gateway: handle, expandGateway: () => handle, prState: () => "open", plays: { readJson: async () => ({ artifacts: [] }) } });
   assert.equal(wire(true).planProductNotes, undefined, "core keeps its own intake");
   assert.deepEqual((await wire(false).planProductNotes!(f.tick())).notes, [id]);
   assert.equal(started.length, 1);
