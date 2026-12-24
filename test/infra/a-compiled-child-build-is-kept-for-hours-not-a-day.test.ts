@@ -59,7 +59,7 @@ test("W1-T17929: the build a live worktree runs is kept however long ago it was 
 test("W1-T17929: the window shortens as the store's disk fills", (t) => {
   const { store } = fixture(t, { a: 5 });
   const minutesAt = (share: number) => storeIdleMs(store, () => share) / MINUTE;
-  assert.deepEqual([0.5, 0.2, 0.19, 0.05, 0.049, 0].map(minutesAt), [180, 180, 60, 60, 15, 15]);
+  assert.deepEqual([0.5, 0.25, 0.249, 0.05, 0.049, 0].map(minutesAt), [180, 180, 60, 60, 15, 15]);
   // The real reading is the free share of the disk that holds the store.
   const { bavail, blocks } = statfsSync(store);
   assert.equal(storeIdleMs(store), storeIdleMs(store, () => bavail / blocks));

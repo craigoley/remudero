@@ -59,7 +59,7 @@ export { routingDrawSeed, routingDrawValue, type RoutingDrawKey, type RoutingDra
 import { withFleetCashAllowanceLock } from "./cash-allowance-lock.js";
 import { resolveHeadroomLimitPct, type HeadroomPolicy, type SdkUsageCase, type UsageSnapshot, type WeeklyWindow } from "./headroom.js";
 import type { Config, WorkerProviderId } from "./config.js";
-import { claudeAliasLeadOf, claudeCandidatesFrom, loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
+import { claudeAliasLeadOf, claudeCandidatesFrom, loadMountsForConfigRoot, mountsPath, type CapabilityLadder } from "./mounts.js";
 import { ALLOWED_NETWORK_DOMAINS, validateWorkerSettingsFile } from "./settings.js";
 import { makeTempDir, withTempDir } from "./tmp.js";
 import { assertInstanceRegistryRuntimeCurrent, assertInstanceRegistryWorkerEnvironment, runtimeInstanceRegistryPrivateFile, InstanceRegistryRuntimeError } from "./instance-registry-selection.js";
@@ -1955,17 +1955,16 @@ export interface CodexCapacityDeps {
 }
 
 /**
- * The capability ladder (W1-T2573): injected `deps.capabilities`, else mounts.yaml's. A missing or malformed table
- * degrades to `undefined`, the documented fallback, rather than blocking a capacity read.
+ * The capability ladder (W1-T2573): injected `deps.capabilities`, else mounts.yaml's, `config.root` before the core
+ * install (W1-T17864). A malformed table degrades to `undefined`, the documented fallback.
  */
 function resolveCapabilityLadder(config: Config, deps: CodexCapacityDeps): CapabilityLadder | undefined {
   if (deps.capabilities) return deps.capabilities;
-  const path = mountsPath(config.root);
   try {
-    return loadMounts(path).capabilities;
+    return loadMountsForConfigRoot(config.root).capabilities;
   } catch (error) {
     // Compatibility fallback to the pre-capability path; W1-T14880 logs the path and error.
-    console.error(JSON.stringify({ event: "worker.provider.capability_table_unloadable", path,
+    console.error(JSON.stringify({ event: "worker.provider.capability_table_unloadable", path: mountsPath(config.root),
       reason: String((error as Error)?.message ?? error) }));
     return undefined;
   }
@@ -2867,6 +2866,7 @@ interface CodexJsonEvent {
   error?: { message?: string };
   item?: {
     type?: string; text?: string; command?: string; aggregated_output?: string;
+    exit_code?: unknown;
     /** An `error` item's text; a model reroute is reported this way (see {@link CODEX_REROUTE_RE}). */
     message?: string;
     /** A `file_change` item's changed paths; `kind` is "add", "update" or "delete". */
@@ -3343,7 +3343,8 @@ export class CodexJsonlAccumulator {
 
   constructor(private nowMs: number, private readonly pendingFile?: string, private readonly observeToolLineage?: (raw: unknown) => void,
     private readonly observeMessage?: (text: string, tsMs: number) => void,
-    private readonly observeToolCall?: (toolName: "Bash" | "Edit" | "Write", toolInput: Record<string, string>, tsMs: number) => void) {}
+    private readonly observeToolCall?: (toolName: "Bash" | "Edit" | "Write", toolInput: Record<string, string>, tsMs: number,
+      toolOutcome?: "success" | "error") => void) {}
 
   push(chunk: string, nowMs = this.nowMs): void {
     this.nowMs = nowMs;
@@ -3712,7 +3713,9 @@ export class CodexJsonlAccumulator {
   private observeToolCalls(item: CodexJsonEvent["item"]): void {
     if (!this.observeToolCall) return;
     if (item?.type === "command_execution" && typeof item.command === "string") {
-      this.observeToolCall("Bash", { command: codexCommandScript(item.command) }, this.nowMs);
+      // Reported when it ends.
+      const outcome = typeof item.exit_code !== "number" ? undefined : item.exit_code === 0 ? "success" : "error";
+      this.observeToolCall("Bash", { command: codexCommandScript(item.command) }, this.nowMs, outcome);
     }
     if (item?.type === "file_change" && Array.isArray(item.changes)) {
       for (const change of item.changes) {
@@ -4093,7 +4096,7 @@ export function codexNetworkDomains(domains: readonly string[] = ALLOWED_NETWORK
  * while its egress goes through Codex's allowlist proxy instead of `network_access=true`. The host test
  * slot and the native cache keep their `--add-dir` and are also granted here, so a profile never narrows them.
  */
-function codexWriterProfileArgs(nativeCacheRoot: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
+export function codexWriterProfileArgs(nativeCacheRoot: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
   const slot = env[TEST_SLOT_DIR_ENV] && !env.NODE_TEST_CONTEXT ? env[TEST_SLOT_DIR_ENV] : undefined;
   const writable = [slot, nativeCacheRoot].filter((dir): dir is string => typeof dir === "string" && dir !== "");
   return [
@@ -7839,8 +7842,9 @@ async function spawnCodexWorkerInPrivateTemp(
     }
   },
     (text, tsMs) => args.streamObserver?.({ kind: "message", tsMs, text }),
-    (toolName, toolInput, tsMs) =>
-      args.streamObserver?.({ kind: "tool-executing", tsMs, text: `[tool_use: ${toolName}]`, toolName, toolInput, cwd: args.cwd }));
+    (toolName, toolInput, tsMs, toolOutcome) =>
+      args.streamObserver?.({ kind: "tool-executing", tsMs, text: `[tool_use: ${toolName}]`, toolName, toolInput, cwd: args.cwd,
+        ...(toolOutcome ? { toolOutcome } : {}) }));
   const stdoutDecoder = new StringDecoder("utf8");
   const stdoutValidator = new TextDecoder("utf-8", { fatal: true });
   let stdoutFailure: Omit<FileTail, "text"> | undefined;

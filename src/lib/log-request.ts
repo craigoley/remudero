@@ -442,31 +442,61 @@ function nextFold(request: LogRequest): Fold {
   };
 }
 
+interface LogRequestWindow { sinceMs: number; untilMs: number }
 export interface LogRequestRead { files: number; unread: number; coldArchives: number }
 export interface LogRequestAnswer extends LogRequestResult { read: LogRequestRead & { rows: number; replayed: number; undated: number; newest?: string } }
 
+interface RequestFold { wants(row: Row): number | undefined; add(row: Row, ms: number, replay: boolean): void; answer(read: LogRequestRead): LogRequestAnswer }
+
 /**
- * One request's fold. `add` takes each parsed row with its raw line: a line already seen is a replay that rotation
- * carried forward, and counts once. Only aggregates, listed values and 12 bytes per line are ever kept.
+ * The folds of every request in one read (W1-T18374). `add` takes each parsed row with its raw line: a line already seen is a
+ * replay that rotation carried forward, and counts once in each fold. The seen lines are shared, so a second request for the
+ * same rows adds no copy of them. Only aggregates, listed values and 12 bytes per line are ever kept.
  */
-export function logRequestFold(request: LogRequest): { add(row: Row, line: string): void; answer(read: LogRequestRead): LogRequestAnswer } {
-  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold }[request.form](request);
+export function logRequestFolds(requests: readonly LogRequest[]): { windows: LogRequestWindow[]; add(row: Row, line: string): void; answers(readOf: (request: LogRequest) => LogRequestRead): LogRequestAnswer[] } {
+  const folds = requests.map(requestFold);
   const lines = new Set<string>();
-  // A later row may fall after `until`: the question is what followed a row inside the window.
-  const endMs = request.untilMs === undefined ? Infinity : request.untilMs + (request.then?.withinMs ?? 0);
+  return {
+    windows: requests.map(requestWindow),
+    add(row, line) {
+      let replay: boolean | undefined;
+      for (const fold of folds) {
+        const ms = fold.wants(row);
+        if (ms === undefined) continue;
+        if (replay === undefined) {
+          const print = createHash("sha256").update(line).digest().toString("latin1", 0, 12);
+          replay = lines.has(print);
+          if (!replay) lines.add(print);
+        }
+        fold.add(row, ms, replay);
+      }
+    },
+    answers: (readOf) => folds.map((fold, i) => fold.answer(readOf(requests[i]!))),
+  };
+}
+
+/** The times a request takes rows from. A later row may fall after `until`: `next` asks what followed a row inside the window. */
+function requestWindow(request: LogRequest): LogRequestWindow {
+  return { sinceMs: request.sinceMs, untilMs: request.untilMs === undefined ? Infinity : request.untilMs + (request.then?.withinMs ?? 0) };
+}
+
+function requestFold(request: LogRequest): RequestFold {
+  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold }[request.form](request);
+  const { untilMs: endMs } = requestWindow(request);
   let rows = 0;
   let replayed = 0;
   let undated = 0;
   let newestMs = -Infinity;
   return {
-    add(row, line) {
-      if (!matches(row, request) && !(request.then !== undefined && matches(row, request.then))) return;
+    /** The row's time when this request counts it. */
+    wants(row) {
+      if (!matches(row, request) && !(request.then !== undefined && matches(row, request.then))) return undefined;
       const ms = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
-      if (!Number.isFinite(ms)) { undated++; return; }
-      if (ms < request.sinceMs || ms >= endMs) return;
-      const print = createHash("sha256").update(line).digest().toString("latin1", 0, 12);
-      if (lines.has(print)) { replayed++; return; }
-      lines.add(print);
+      if (!Number.isFinite(ms)) { undated++; return undefined; }
+      return ms < request.sinceMs || ms >= endMs ? undefined : ms;
+    },
+    add(row, ms, replay) {
+      if (replay) { replayed++; return; }
       rows++;
       newestMs = Math.max(newestMs, ms);
       fold.add(row, ms);
@@ -509,10 +539,11 @@ Written by the daemon from \`src/lib/log-request.ts\`. Edits here are overwritte
 2. The daemon you named writes \`seen/<name>.json\` when it picks the request up.
 3. The answer lands in \`answers/<name>.md\`. A refused request gets a page there that says why.
 
-Requests are answered in the order the daemon first saw them, one at a time, at the lowest priority. One that needs more memory than
-the host can spare waits, and smaller ones behind it go first. To ask again, use a new name.
+Waiting requests are answered in up to three shared reads of the logs, by how far back they go: the last two days first, then about
+the last week, then older ones. **Ask for a day or less when you can.** A longer window needs more free memory, and it waits or starts
+again when the host runs short. To ask again, use a new name.
 
-Every request has \`instance\` (such as \`core\`), \`form\`, \`since\`, \`steps\` (up to 20 ledger steps) and, if you like, \`until\` and \`where\`
+Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each is answered from its own logs), \`form\`, \`since\`, \`steps\` (up to 20 ledger steps) and, if you like, \`until\` and \`where\`
 (exact values of the text fields below; group \`by\` any other field instead).
 
 | form | answers | extra fields |

@@ -16,8 +16,8 @@ function deferred<T>() {
   return { promise, resolve: (value: T) => { settled = true; resolve(value); }, get settled() { return settled; } };
 }
 
-/** Main changed the PR's file and the CI workflow, so the sweep refreshes it; the file alone goes to the merge step (W1-T18065). */
-const OTHER_CAUSE = [{ filename: "src/subject.ts" }, { filename: ".github/workflows/ci.yml" }];
+/** Main changed the PR's file and package.json, so the sweep refreshes it; the file alone goes to the merge step (W1-T18065). */
+const OTHER_CAUSE = [{ filename: "src/subject.ts" }, { filename: "package.json" }];
 
 function pr(prNumber: number, ready = false): OpenPrView {
   return { prNumber, prUrl: `https://github.com/o/r/pull/${prNumber}`, taskId: `W1-T${prNumber}`,

@@ -454,6 +454,8 @@ export function decideAction(input: {
   stageStallResolved?: boolean;
   /** The resolution is a W1-T13220 terminal-referent rule ({@link terminalPrResolution}, {@link terminalTaskResolution}). */
   terminalReferentResolved?: boolean;
+  /** W1-T17725: the resolution is {@link readModelVerdictFromRows}: the newest consistency runs all agreed. */
+  readModelResolved?: boolean;
   /** W1-T14014: the resolution is {@link answeredEscalationResolution}: the newest operator comment is an answer the
    *  fleet recorded as read, so it neither keeps the issue as mid-conversation nor holds an operator-owned class. */
   answerResolved?: boolean;
@@ -469,9 +471,10 @@ export function decideAction(input: {
   if (verdict.verdict === "resolved") {
     if (!verdict.citation) return { action: "keep", guard: "no-citation" };
     if (isAbsenceOnlyCitation(verdict.citation)) return { action: "keep", guard: "absence-only-citation" };
-    // A stall report is the fleet's own observation, not an operator capacity decision: its deterministic
+    // A stall report, like a read model that stood still (W1-T17725), is the fleet's own observation, not an operator capacity decision: its deterministic
     // resolutions may close a MANUAL issue. A GRILL, and any other MANUAL resolution, still only refreshes.
-    const fleetObservation = (input.stageStallResolved === true || input.terminalReferentResolved === true) && input.escalationClass === "MANUAL";
+    const fleetObservation = (input.stageStallResolved === true || input.terminalReferentResolved === true ||
+      input.readModelResolved === true) && input.escalationClass === "MANUAL";
     if (operatorOwned && !fleetObservation && !answered) return refreshUnlessRecent(input.prior, input.nowMs, "operator-owned-class");
     if (input.reobserved) return { action: "keep", guard: "condition-reobserved" };
     return { action: "close" };
@@ -1100,6 +1103,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
     let judged = false;
     let receiptSource: JudgeReceipt["source"] = "deterministic";
     let stageStallResolved = false;
+    let readModelResolved = false;
     let headMovedTo: string | undefined;
     const stall = noStartPage(issue);
     const noStart = stall && "started" in stall ? stall : undefined;
@@ -1161,6 +1165,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
       verdict = ports.livenessVerdict((issueTaskId(issue) ?? "").replace(/-gardener-liveness$/, ""));
     } else if (issueClass === "read-model") {
       verdict = ports.readModelVerdict(issueTaskId(issue) ?? "");
+      readModelResolved = verdict.verdict === "resolved";
     } else if (before !== undefined && before.issueUpdatedAt === issue.updatedAt && before.verdict !== "unknown" &&
       nowMs - Date.parse(before.at) < STILL_TRUE_REFRESH_MS) {
       // An unchanged issue judged within the week keeps its verdict: no spawn for unchanged state.
@@ -1217,7 +1222,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
       ? spokeLast === undefined ? { action: "keep" as const, guard: "comments-unread" as const }
         : spokeLast ? { action: "keep" as const, guard: "newer-operator-comment" as const } : { action: "close" as const }
       : decideAction({ verdict, escalationClass, operatorSpokeLast: spokeLast, reobserved, stageStallResolved,
-        terminalReferentResolved: terminal !== undefined, answerResolved: answer !== undefined, prior: before, nowMs });
+        terminalReferentResolved: terminal !== undefined, readModelResolved, answerResolved: answer !== undefined, prior: before, nowMs });
     // Shadow previews must not spend the managed daemon's live recovery budget.
     const actOnRecovery = policy.mode === "shadow" && noStart !== undefined && policy.closeRecoveredNoStartPages === true;
     if (action === "close") {
@@ -1546,8 +1551,9 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
     }
   };
   const adminReads = new Map<string, Promise<boolean>>();
-  // A configured escalation repository is a pool other code repositories file in, even when it is this one.
-  const pooled = destination.outcome === "named";
+  // A configured escalation repository is a pool other code repositories file in, even when it is this one. The registry's
+  // route names no destination here, so a listing from another repository is a pool as well (W1-T18240).
+  const pooled = destination.outcome === "named" || routedElsewhere;
   const sinceIso = () => fixedClock(clock.now() - ISSUE_REVALIDATION_LEDGER_WINDOW_MS).iso();
   let ownRows: Array<Record<string, unknown>> | undefined;
   const rows = () => (ownRows ??= readLedgerRows([ISSUE_REVALIDATION_VERDICT_STEP, "read_model.consistency"], sinceIso()));
@@ -1581,7 +1587,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       // W1-T14998: from a pool this garden judges (and closes) only the issues that record this code repository, or
       // record none and live in it; unrouted, its own repository's issues as before, less another's recorded ones.
       listed = parseOpenIssuesRest(await readText(openIssuesRestArgs(issueOwner, issueRepo)))
-        .filter((issue) => pooled || routedElsewhere && isNoStartPage(issue) ? pooledIssueIsCodeRepositorys(issue, repoArg, issueRepository)
+        .filter((issue) => pooled ? pooledIssueIsCodeRepositorys(issue, repoArg, issueRepository)
           : !recordsAnotherCodeRepository(issue.body, repoArg));
       if (routedElsewhere && ownsTarget()) {
         try {

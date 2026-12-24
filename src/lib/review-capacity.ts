@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { cpus, loadavg } from "node:os";
 import { join } from "node:path";
 import {
-  buildHeldForHostMemorySince, cpuWeightShare, HOST_MEMORY_SHARED_STEP, hostMemorySharedPayload, pinnedSharedHostMemory, publishedLaneCpuBound, readCpuWeightShare,
+  buildHeldForHostMemorySince, cpuWeightShare, HOST_MEMORY_SHARED_STEP, hostMemorySharedPayload, pinnedSharedHostMemory, publishedLaneCpuBound, readCpuWeightShare, rereadSharedHostMemory,
   reReviewYieldsToBuild, sharedHostMemory, type SharedHostMemory, type SharedHostMemoryPass,
 } from "./lane-governor.js";
 import {
@@ -876,7 +876,11 @@ function medianPerUnit(reviews: readonly CompletedReview[]): number | undefined 
 /** Fold the reviewer outcome window already present in the sweep's ledger read. Successes, failures
  *  and timeouts count the settlement window; latency compares the median of the last
  *  {@link REVIEW_LATENCY_RECENT_SAMPLES} completions with the median of the OTHER completions in a
- *  window {@link REVIEW_LATENCY_BASELINE_WINDOWS} times longer. */
+ *  window {@link REVIEW_LATENCY_BASELINE_WINDOWS} times longer.
+ *
+ *  The time a review only waited for a CPU place or a test slot (`proof_wait_ms`) is no part of its latency. That line has
+ *  its own admission, and starting fewer reviews makes no proof in it faster. MEASURED 2026-12-23: Console's width went
+ *  4 -> 2 -> 1 for ten minutes over such waits while five green pull requests stood in line. */
 export function summarizeReviewSettlements(
   lines: ReadonlyArray<Record<string, unknown>>,
   nowMs: number,
@@ -886,6 +890,7 @@ export function summarizeReviewSettlements(
   const baselineCutoff = nowMs - windowMs * REVIEW_LATENCY_BASELINE_WINDOWS;
   const attempts = new Map<string, number>();
   const unitsBySha = new Map<string, number>();
+  const proofWaitBySha = new Map<string, number>();
   const cpuPhases: number[] = [];
   /** W1-T11150 — attempts not yet settled, by head: `sweep.post_review.attempt` is the one start mark
    *  production writes for hosted and in-process reviews alike. A `reuse` review runs no setup or
@@ -909,6 +914,7 @@ export function summarizeReviewSettlements(
     } else if (line.step === "review.posted") {
       const units = reviewSizeUnits(line);
       if (units !== undefined && typeof line.head_sha === "string") unitsBySha.set(line.head_sha, units);
+      if (typeof line.head_sha === "string") proofWaitBySha.set(line.head_sha, typeof line.proof_wait_ms === "number" ? Math.max(0, line.proof_wait_ms) : 0);
       // W1-T11150: setup-plus-proofs, when the row carries both phases; otherwise the wall time from
       // this head's attempt row to this row, which production always writes.
       const started = typeof line.head_sha === "string" ? startedByHead.get(line.head_sha) : undefined;
@@ -924,7 +930,8 @@ export function summarizeReviewSettlements(
       const startedAt = attempts.get(key);
       if (startedAt !== undefined && tsMs >= startedAt) {
         const units = typeof line.head_sha === "string" ? unitsBySha.get(line.head_sha) : undefined;
-        completed.push({ latencyMs: tsMs - startedAt, tsMs, ...(units !== undefined ? { units } : {}) });
+        const proofWaitMs = typeof line.head_sha === "string" ? proofWaitBySha.get(line.head_sha) ?? 0 : 0;
+        completed.push({ latencyMs: Math.max(0, tsMs - startedAt - proofWaitMs), tsMs, ...(units !== undefined ? { units } : {}) });
       }
       attempts.delete(key);
     } else if (line.step === "sweep.post_review.failed") {
@@ -1055,9 +1062,8 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
   // W1-T14903: ONE snapshot per pass (pinned, else live) is the shared reading. The lane's OWN reading is a current
   // /proc/meminfo read (origin/main's input), never the snapshot's cached measuredMib, which can be minutes old: the
   // legacy ceiling fed it read room the kernel no longer had. The fresh read only lowers widths (width-never-grows).
-  const shared = input.memoryPass === undefined ? sharedHostMemory(input.nowMs) : pinnedSharedHostMemory(input.memoryPass, input.nowMs);
+  let shared = input.memoryPass === undefined ? sharedHostMemory(input.nowMs) : pinnedSharedHostMemory(input.memoryPass, input.nowMs);
   const host = (input.readHostObservation ?? (() => readReviewHostObservation()))();
-  const memAvailableMib = sharedMemoryAvailableMib(host.memAvailableMib, shared);
   const observation: ReviewCapacityObservation = {
     nowMs: input.nowMs,
     queueDepth: input.queueDepth,
@@ -1073,29 +1079,45 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
     provider: reviewProviderObservation(providerStatus, input.nowMs),
     settlements,
   };
+  const share = input.flowReviewShare;
+  const flowPrior = flowStates.get(input.root);
+  const flowState = share === undefined ? undefined : flowPrior?.share === share ? flowPrior.state : initialReviewCapacityState(share);
   // W1-T14903: compare the shared controller with an independently advanced legacy ceiling. The latter tracks the
   // old controller's hysteresis across passes, so a shared shed cannot let a later recovery exceed that ceiling. The
   // ceiling reads the lane's OWN MemAvailable (origin/main's input): fed the projection, its one-lane reserve cut fired
   // before, and so masked, the proportional latency cut origin/main makes. Only the shared controller reads the snapshot.
-  const sharedObservation: ReviewCapacityObservation = {
-    ...observation, ...(memAvailableMib === undefined ? {} : { memAvailableMib }),
-  };
   const legacyOwn = selectAdaptiveReviewWidth(legacyPrior, input.policy, observation, input);
-  const legacyShared = selectAdaptiveReviewWidth(prior, input.policy, sharedObservation, input);
+  const own = flowState === undefined ? legacyOwn : selectAdaptiveReviewWidth(flowState, input.policy, observation, input, share);
+  const decideOn = (snapshot: SharedHostMemory | undefined) => {
+    const memAvailableMib = sharedMemoryAvailableMib(host.memAvailableMib, snapshot);
+    const sharedObservation: ReviewCapacityObservation = {
+      ...observation, ...(memAvailableMib === undefined ? {} : { memAvailableMib }),
+    };
+    const legacyShared = selectAdaptiveReviewWidth(prior, input.policy, sharedObservation, input);
+    const sharedCut = flowState === undefined ? legacyShared
+      : memAvailableMib === host.memAvailableMib ? own
+        : selectAdaptiveReviewWidth(flowState, input.policy, sharedObservation, input, share);
+    return { memAvailableMib, legacyShared, sharedCut, lowers: sharedCut.decision.effectiveWidth < own.decision.effectiveWidth };
+  };
+  let decided = decideOn(shared);
+  // W1-T17817: a snapshot can be minutes old, and one that was not read for this decision is read again before it costs a review.
+  if (decided.lowers && shared !== undefined && shared.atMs < input.nowMs) {
+    const replaced = shared;
+    const reread = rereadSharedHostMemory(input.nowMs, input.memoryPass);
+    if (reread !== undefined) {
+      if (input.memoryPass === undefined) {
+        input.log(HOST_MEMORY_SHARED_STEP, hostMemorySharedPayload(replaced, {
+          ownMib: host.memAvailableMib ?? null, readMib: decided.memAvailableMib ?? null, width: null, yielded: "none" }));
+      }
+      shared = reread;
+      decided = decideOn(shared);
+    }
+  }
+  const { memAvailableMib, legacyShared, sharedCut } = decided;
   const legacy = legacyShared.decision.effectiveWidth < legacyOwn.decision.effectiveWidth ? legacyShared : legacyOwn;
   runtimeStates.set(input.root, legacy.state);
   legacyCeilingStates.set(input.root, legacyOwn.state);
-  let own = legacyOwn;
-  let sharedCut = legacyShared;
-  const share = input.flowReviewShare;
-  if (share !== undefined) {
-    const flowPrior = flowStates.get(input.root);
-    const state = flowPrior?.share === share ? flowPrior.state : initialReviewCapacityState(share);
-    own = selectAdaptiveReviewWidth(state, input.policy, observation, input, share);
-    sharedCut = memAvailableMib === host.memAvailableMib ? own
-      : selectAdaptiveReviewWidth(state, input.policy, sharedObservation, input, share);
-  }
-  const result = sharedCut.decision.effectiveWidth < own.decision.effectiveWidth ? sharedCut : own;
+  const result = decided.lowers ? sharedCut : own;
   if (share === undefined) flowStates.delete(input.root);
   else flowStates.set(input.root, { share, state: result.state });
   input.onDecision?.(result.decision.reason);

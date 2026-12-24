@@ -61,6 +61,7 @@ import type { OpenPrView } from "../src/lib/sweep.js";
 import type { Plan, Task } from "../src/lib/plan.js";
 import type { WorkerResult } from "../src/lib/worker.js";
 import { describeProcessCwdProbe, readBoundedProcessCwdCensus as readCwdCensus, type UnreadableCwdDetail } from "#src/lib/process-cwd-census.js";
+import { scannedPushArgs } from "#src/lib/worktree-git.js";
 
 function tmp(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1078,17 +1079,17 @@ test("W1-T3170 ahead publish fails closed", () => {
   assert.throws(() => publishAbandonedFixOwnerAhead("/repo", "run-W1-T3170-fixture", localSha, remoteSha, {
     runGit: (args) => {
       pushCalls.push(args);
-      if (args[0] === "push") throw new Error("push refused");
+      if (args.includes("push")) throw new Error("push refused");
       return `${remoteSha}\t${ref}\n`;
     },
   }), /push refused/);
-  assert.deepEqual(pushCalls[1], ["push", "origin", `${localSha}:${ref}`]);
+  assert.deepEqual(pushCalls[1], scannedPushArgs(["push", "origin", `${localSha}:${ref}`]));
   assert.ok(pushCalls.flat().every((arg) => !arg.includes("force")), "the publish is never force-capable");
 
   let reads = 0;
   assert.throws(() => publishAbandonedFixOwnerAhead("/repo", "run-W1-T3170-fixture", localSha, remoteSha, {
     runGit: (args) => {
-      if (args[0] === "push") return "";
+      if (args.includes("push")) return "";
       reads += 1;
       return `${reads === 1 ? remoteSha : "e".repeat(40)}\t${ref}\n`;
     },

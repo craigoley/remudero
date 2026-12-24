@@ -357,11 +357,12 @@ const median = (values: number[]): number | null => {
   return sorted.length === 0 ? null : sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 };
 
-/** The paired counts of a trial's sealed builds. A task is counted once, from its first pair. */
+/** The paired counts of a trial's sealed builds. A task is counted once, from its first pair. Only a pair whose copies were
+ *  sent the live build's own prompt counts: rows from before that (2026-12-23) had only the title, and a skip has no copies. */
 function scoreTrialBuilds(rows: readonly Row[], trial: ModelTrial): ModelTrialBuildResult {
   const pairs = new Map<string, Record<ModelTrialArm, Row>>();
   for (const row of rows) {
-    if (row.step !== MODEL_TRIAL_BUILD_STEP || row.trial_id !== trial.id || pairs.has(String(row.task_id))) continue;
+    if (row.step !== MODEL_TRIAL_BUILD_STEP || row.prompt !== "live" || row.trial_id !== trial.id || pairs.has(String(row.task_id))) continue;
     const arms = record(row.arms);
     pairs.set(String(row.task_id), { baseline: record(arms.baseline), candidate: record(arms.candidate) });
   }

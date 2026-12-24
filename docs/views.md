@@ -348,11 +348,14 @@ diskFreeBytes?, rateLimitRemaining?, daemon{ state, at?, reason? }, reasons? }, 
 Built in the read-model worker's view thread, re-sampled at most once a minute (`HOST_PROBE_INTERVAL_MS`).
 `gh api rate_limit` and the self-measurement ledger union are read asynchronously there; each answer lands
 in the next build without a file re-read. Sources: `host-probe:<i>` (the sample time), `account:<i>` (the
-account cache's `usageAsOf`, stale while the usage is unknown) and `ledger:<i>`.
+account cache's `usageAsOf`, stale while the usage is unknown), `ledger:<i>` and `host-readings:core` (the
+newest reading in `gauges` and `selfMeasurement`, so it also moves when an asynchronous answer lands).
 - The GET writes nothing. The credit-state edge is ledgered by the slow lane's credit-edge unit, once
   per change, whether or not anyone reads (§5 GET write 1).
 - Shadow side: serve's computation over the same deps its routes answer with, the gauges and the
-  measurement taken from the view's latest body (as `now` takes its probe gauges).
+  measurement taken from the view's latest body (as `now` takes its probe gauges). Serve can hold a body one
+  sample behind the worker's, so those two parts are paired by `host-readings:core`: a difference between two
+  times is `timing`, and one at the same time is `real`.
 
 ## `workstreams` (version 1)
 

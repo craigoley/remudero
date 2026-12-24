@@ -27,6 +27,7 @@ import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { copyFile, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
@@ -57,7 +58,7 @@ import { createPlanPrRest, probeExistingPlanPr, renderAcceptanceBlock } from "..
 import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestOpsScopeAmendment, requestScopeAmendment, isUngrantableInstrumentPath, instrumentScopeForRound, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from "../../lib/ledger.js";
-import { prUrlKey } from "../../lib/ledger-carry.js";
+import { PR_TERMINAL_STEP, prUrlKey } from "../../lib/ledger-carry.js";
 import { ledgerRowsFor } from "../../lib/ledger-union.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
@@ -112,6 +113,10 @@ import type { OpsMergeBaseScope } from "./review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
 import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, defaultCiJobLogFetchAsync, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
+
+/** W1-T14234: the rung's question at the last step before `git push`: why must this commit not go out? It is ambient
+ *  because the push adapters between the rung and the push carry no pull request. Unset, a push asks nothing. */
+export const prePushStandDown = new AsyncLocalStorage<(headSha: string | undefined) => Promise<string | undefined>>();
 
 // Functions kept in the entrypoint arrive through this seam, as in DaemonCommandHost.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -3427,6 +3432,37 @@ const FIX_RUNG_PUBLIC_OPTION_DETAILS: ReadonlyMap<string, string> = new Map([
   ["hold", "Keep the PR blocked until an input to the review decision changes."],
 ]);
 
+/**
+ * W1-T14135: the scope amendment a round at `headSha` must settle before it spends a worker. A row at that head wins;
+ * otherwise the newest row whose head is an ancestor counts, because any commit after the request moves the head.
+ * Not pending: an amendment closed unmerged, and at a later head one already taken: its paths are in the head's own
+ * contract, or (an ops record, which every head reads as current) an `amendment_merged` row follows the request.
+ */
+export async function pendingScopeAmendmentFor(
+  roundLedger: ReadonlyArray<Record<string, unknown>>, taskId: string, prNumber: number | undefined, headSha: string,
+  declaredFiles: readonly string[] | undefined, isAncestorOfHead: (rowHead: string) => Promise<boolean>,
+): Promise<Record<string, unknown> | undefined> {
+  const own = roundLedger.filter((row) => row.step === "fix.scope_amendment" && row.task_id === taskId && row.pr_number === prNumber);
+  const asked = own.filter((row) => ["created", "resumed", "branch_update_requested"].includes(String(row.outcome)));
+  const unlessClosed = (row: Record<string, unknown>): Record<string, unknown> | undefined => {
+    const url = prUrlKey(row.amendmentUrl ?? row.amendment_url)?.toLowerCase();
+    const number = Number(row.amendmentNumber ?? row.amendment_number);
+    const terminal = roundLedger.findLast((end) => end.step === PR_TERMINAL_STEP && (url !== undefined && typeof end.pr_url === "string"
+      ? prUrlKey(end.pr_url)?.toLowerCase() === url : Number(end.pr_number) === number));
+    return terminal?.state === "closed" ? undefined : row;
+  };
+  const atHead = asked.findLast((row) => row.head_sha === headSha);
+  if (atHead) return unlessClosed(atHead);
+  for (const row of asked.toReversed()) {
+    if (typeof row.head_sha !== "string" || !Array.isArray(row.paths) || !(await isAncestorOfHead(row.head_sha))) continue;
+    const taken = row.catalog === "ops"
+      ? own.slice(own.indexOf(row)).some((later) => later.outcome === "amendment_merged" && later.catalog === "ops")
+      : changedPathsOutsideDeclaredFiles(row.paths, declaredFiles).length === 0;
+    return taken ? undefined : unlessClosed(row);
+  }
+  return undefined;
+}
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const opsTask = isOpsCatalogTask(opts.task);
@@ -4057,6 +4093,22 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     deps.say(`fix rung: push refused (${reason}) — escalated: ${issueUrl}`);
     return { outcome: "escalated", review, strikes, retriggers, reason, issueUrl };
   };
+  // Asked before the push's checks (W1-T14750) and again right before `git push` (W1-T14234). A merged or closed PR gets no
+  // push, comment or CI spend, and the round spends no strike. A failed or thrown read is an unknown state: push (W1-T177).
+  let closedBeforePush: FixRungOutcome | undefined;
+  const readStateForPush = deps.readLiveState && (async (prUrl: string): Promise<LiveStateResult> => {
+    try { return await deps.readLiveState!(prUrl); } catch { return { ok: false }; }
+  });
+  const standDownIfClosed = async (site: string, headSha: string | undefined): Promise<FixRungOutcome | undefined> => {
+    const closed = await fixRungStandDownReason(readStateForPush, opts.prUrl, site, deps.log);
+    if (!closed) return undefined;
+    const { reason } = closed;
+    roundCommentContext = undefined;
+    roundPushFailure = { landed: false, outcome: "refused", reason: `pr terminal before push: ${reason}` };
+    deps.log("fix.stood_down", { site, head_sha: headSha, pr_head_sha: review.headSha, strikes, reason });
+    deps.say(`fix rung: standing down before push — ${reason}`);
+    return (closedBeforePush = { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
+  };
   const landRoundPush = async (push: () => unknown, headSha: string | undefined, site: string): Promise<FixRungOutcome | "refused" | undefined> => {
     roundPushFailure = undefined;
     roundPushReceipt = undefined;
@@ -4068,17 +4120,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (site !== "rung.needs_design") deps.log("fix.done", { site, head_sha: review.headSha, subtype: "commit_refused" });
       return { outcome: "stood_down", review, strikes, retriggers, reason: filingRefusal, standDownReason: filingRefusal };
     }
-    // W1-T14750: the PR may have merged or closed while the worker ran; such a round gets no push, no round comment and
-    // no CI spend. The round never landed, so it spends no strike. An unreadable state fails open (W1-T177).
-    const prePushSite = `${site}.pre_push`;
-    const prePushStandDown = await fixRungStandDownReason(deps.readLiveState, opts.prUrl, prePushSite, deps.log);
-    if (prePushStandDown) {
-      roundCommentContext = undefined;
-      roundPushFailure = { landed: false, outcome: "refused", reason: `pr terminal before push: ${prePushStandDown.reason}` };
-      deps.log("fix.stood_down", { site: prePushSite, head_sha: headSha, pr_head_sha: review.headSha, strikes, reason: prePushStandDown.reason });
-      deps.say(`fix rung: standing down before push — ${prePushStandDown.reason}`);
-      return { outcome: "stood_down", review, strikes, retriggers, reason: prePushStandDown.reason, standDownReason: prePushStandDown.reason };
-    }
+    const closedWhileWorking = await standDownIfClosed(`${site}.pre_push`, headSha);
+    if (closedWhileWorking) return closedWhileWorking;
     // A path with no git checkout and no readable round heads holds nothing git can push, so there is no round diff to
     // judge; a real checkout whose heads or diff are unreadable still refuses below (W1-T14449 design B).
     const gateNoCheckout = (!gateRoundStartSha || !headSha) && !existsSync(join(opts.worktreePath, ".git"));
@@ -4118,11 +4161,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       } else if (selfServe.kind === "refused") {
         throw new host.FixRoundPushError("run-error", selfServe.refusal, selfServe.refusal.text);
       }
-      const pushed = await push();
+      const pushed = await prePushStandDown.run(
+        async (sha) => (await standDownIfClosed(`${site}.at_push`, sha ?? headSha))?.reason, push);
       if (isFixRoundPushReceipt(pushed)) roundPushReceipt = pushed;
       if (selfServe.kind === "admitted") selfServed.add(selfServe.path);
       return undefined;
     } catch (e) {
+      if (closedBeforePush) return closedBeforePush;
       if (!(e instanceof host.FixRoundPushError)) throw e;
       const text = (e.refusal?.text ?? e.detail).slice(0, 2000);
       roundPushFailure = { landed: false, outcome: e.refusal ? "refused" : "failed", cause: e.pushCause, reason: text.slice(0, 500) };
@@ -5896,9 +5941,22 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const priorHeadSha = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
     const roundLedger = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     const refutedFlake = flakeClaimsForHead(roundLedger, opts.taskId, priorHeadSha, prNumber).length > 0;
-    const pendingScope = roundLedger.findLast((row) => row.step === "fix.scope_amendment" &&
-      row.task_id === opts.taskId && row.pr_number === prNumber && row.head_sha === priorHeadSha &&
-      ["created", "resumed", "branch_update_requested"].includes(String(row.outcome)));
+    const askedScope = await pendingScopeAmendmentFor(roundLedger, opts.taskId, prNumber, priorHeadSha, opts.task.files,
+      async (rowHead) => {
+        try {
+          await (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, ["merge-base", "--is-ancestor", rowHead, priorHeadSha], {});
+          return true;
+        } catch (error) {
+          if ((error as { code?: unknown }).code !== 1) {
+            deps.say(`fix rung: the scope amendment asked for at ${rowHead.slice(0, 12)} is not taken; its ancestry is unreadable: ${String(error)}`);
+          }
+          return false;
+        }
+      });
+    // W1-T14135: a refusal parks only the head that asked; a later head keeps the ordinary round it always had.
+    const scopeAnswer = askedScope && Array.isArray(askedScope.paths) ? await amendScope(askedScope.paths as string[],
+      askedScope.paths as string[], priorHeadSha, false, {}, askedScope.catalog === "ops" ? "ops" : undefined) : undefined;
+    const pendingScope = scopeAnswer?.kind === "refused" && askedScope?.head_sha !== priorHeadSha ? undefined : askedScope;
     let scopeMergeStartSha: string | undefined;
     let verifiedScopePaths: readonly string[] = [];
     let scopeMergeRecovery: ScopeMergeRecovery | undefined;
@@ -5907,7 +5965,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (pendingScope && Array.isArray(pendingScope.paths)) {
       const paths = pendingScope.paths as string[];
       const opsScope = pendingScope.catalog === "ops";
-      const resumed = await amendScope(paths, paths, priorHeadSha, false, {}, opsScope ? "ops" : undefined);
+      const resumed = scopeAnswer!;
       if (resumed.kind === "refused") deps.log("fix.commit_refused", { head_sha: priorHeadSha,
         reason: opsScope ? `${resumed.reason}: ${resumed.detail}` : resumed.detail, scope_amendment_detail: `NEEDS_SCOPE ${paths.join(",")}` });
       if (resumed.kind !== "amendment_merged") {
@@ -7403,6 +7461,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     const pushThrew = (error: unknown): Extract<FixRoundLanding, { landed: false }> => ({ landed: false, outcome: "failed", reason: String((error as Error)?.message ?? error).slice(0, 500) });
     const unlandedStrikes = () => (strikes === attempt ? attempt - 1 : strikes);
+    const endClosedRound = (closed: FixRungOutcome, landing: FixRoundLanding): FixRungOutcome => {
+      logPushedRoundDone(landing, false);
+      return finish({ ...closed, strikes: unlandedStrikes() });
+    };
     // W1-T16626: a refused removal is compared with the start from before the refused commit, so the weakened test
     // never becomes the next round's baseline.
     const readRemovedProofAssertions = async (head: string | undefined): Promise<ProofAssertionRemoval[]> => {
@@ -7701,7 +7763,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const keepDesignDiff = async (): Promise<{
         fields?: Record<string, unknown>;
         landing?: Extract<FixRoundLanding, { landed: true }>;
-        assertionRefusal?: FixRungOutcome;
+        ended?: FixRungOutcome;
       }> => {
         if (roundStartSha === undefined || currentMergeConflict !== undefined) return {};
         const base = roundStartSha;
@@ -7738,13 +7800,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           const rename = await checkRoundRename("HEAD");
           if (rename !== undefined) return refused(rename);
           const assertionRefusal = await refuseRemovedProofAssertions(candidate);
-          if (assertionRefusal) return { assertionRefusal };
+          if (assertionRefusal) return { ended: assertionRefusal };
           if (await refuseRedCandidate(candidate)) return {};
           // The worker's own commit is pushed as the strike push pushes it: unleased, from the worktree's HEAD.
           const lease = workerCommit === undefined && opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, candidate, lease, ownedSessionPushGuard),
             candidate, "rung.needs_design");
           const landing = await roundLanding(candidate);
+          if (closedBeforePush) return { ended: endClosedRound(closedBeforePush, landing) };
           if (pushed !== undefined && pushed !== "refused") return notLanded(pushed.standDownReason ?? pushed.reason);
           if (!landing.landed) return notLanded(landing.reason);
           if (landing.remoteHead === undefined) return notLanded("the kept commit has no verified remote head");
@@ -7755,7 +7818,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
       };
       const kept = await keepDesignDiff();
-      if (kept.assertionRefusal) return kept.assertionRefusal;
+      if (kept.ended) return kept.ended;
       if (preflightStandDown) return preflightStandDown;
       if (preflightRefusal) continue;
       // W1-T13046: the hold names what it covers, so the sweep splits those criteria out or rebuilds, never all of them.
@@ -7915,6 +7978,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, partialHead, lease, ownedSessionPushGuard),
             partialHead, "rung.strike");
           landing = await roundLanding(partialHead);
+          if (closedBeforePush) return endClosedRound(closedBeforePush, landing);
           return pushed === undefined && landing.landed ? landing.remoteHead : undefined;
         } catch (error) {
           if (partialHead !== undefined) landing = pushThrew(error);
