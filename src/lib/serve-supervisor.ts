@@ -24,11 +24,13 @@
  * Kill switch: `RMD_SERVE_HANDOFF=off`, or a `handoff.off` file in the generations directory, turns a
  * handoff request back into today's behaviour: drain, exit 0, and docker restarts the container.
  */
+import { execFileSync } from "node:child_process";
 import cluster from "node:cluster";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createServer, request } from "node:http";
+import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { systemClock, type Clock } from "./clock.js";
 import type { GithubHookListenerHandle } from "./github-hook-listener.js";
@@ -413,8 +415,16 @@ export interface ServeSupervisorOptions {
   coldSlot: PreparedSlot;
   /** Prepares the slot that is NOT `activeDir` at origin's newest main; rejects on failure. */
   prepare: (activeDir: string) => Promise<PreparedSlot>;
-  /** How a slot runs serve; defaults to `src/run-task.ts serve …` under the slot's own tsx. */
+  /**
+   * How a slot runs serve; defaults to {@link generationCommand}: the slot's run-task bundle under plain node when the
+   * slot's resolver says it is current (W1-T9117), else `src/run-task.ts serve …` under the slot's own tsx.
+   */
   command?: (slot: PreparedSlot) => GenerationCommand;
+  /**
+   * W1-T9117: a bundled generation reached ready, so its slot's boot attempt is settled and later generations of that
+   * source stay bundled. Defaults to scripts/build-child-entries.mjs `settleMainAttempt` on the slot.
+   */
+  settleEntry?: (dir: string) => boolean;
   serveArgs?: string[];
   spawn?: (command: GenerationCommand, env: Record<string, string>) => GenerationProcess;
   /** One HTTP GET over a generation's private socket. */
@@ -514,6 +524,10 @@ interface Generation {
   workersShedAt?: number;
   /** W1-T14986: the hook config it last pushed, forwarded to the listener while it is active. */
   hookConfig?: GithubHookConfig;
+  /** W1-T9117: the entry it started from, when {@link generationCommand} chose it. */
+  entry?: GenerationEntry;
+  /** W1-T9117: its ready has been seen, so its boot attempt was settled once. */
+  readySeen?: boolean;
 }
 
 /** What a handoff ask says about itself. */
@@ -554,14 +568,93 @@ export interface ServeSupervisor {
   activeSha(): string | undefined;
 }
 
-export function generationCommand(serveArgs: string[]): (slot: PreparedSlot) => GenerationCommand {
-  return (slot) => ({
-    exec: join(slot.dir, "src", "run-task.ts"),
+/** W1-T9117: which entry a generation starts from, and why: scripts/build-child-entries.mjs `mainEntry`'s answer. */
+export interface GenerationEntry {
+  kind: "bundle" | "tsx";
+  reason: string;
+  bundle?: string;
+}
+
+/** W1-T9117: what the supervisor asks a slot's resolver (scripts/build-child-entries.mjs SERVE_GENERATION_VERB). */
+export const SERVE_GENERATION_ENTRY_VERB = "serve-generation";
+/** The slot's own resolver, relative to the slot. */
+const SLOT_ENTRY_RESOLVER = join("scripts", "build-child-entries.mjs");
+/**
+ * BACKSTOP on the slot's resolver. It builds nothing for this verb; it hashes the slot's tree, which ADR 0008 measured
+ * at 0.1-0.8 s for the daemon's. Past this the generation starts on tsx, named `resolver-failed`.
+ */
+export const SLOT_ENTRY_RESOLVE_BOUND_MS = 30_000;
+
+/**
+ * W1-T9117: the entry a generation in `dir` starts from, as the slot's OWN resolver judges it (its own recipe, its own
+ * source hash, its own attempt marker), run as bin/rmd runs it: `node scripts/build-child-entries.mjs --root <dir>
+ * --main-entry serve-generation`, one line `<kind>\t<reason>\t<bundle>`. Synchronous, because a generation is forked
+ * synchronously; the supervisor never serves a request itself. Any doubt is tsx, with the reason. Never throws.
+ */
+export function slotGenerationEntry(dir: string, opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): GenerationEntry {
+  const script = join(dir, SLOT_ENTRY_RESOLVER);
+  // A slot checked out at a sha from before the resolver has no bundles to start from.
+  if (!existsSync(script)) return { kind: "tsx", reason: "resolver-absent" };
+  let line: string;
+  try {
+    line = execFileSync(process.execPath, [script, "--root", dir, "--main-entry", SERVE_GENERATION_ENTRY_VERB], {
+      cwd: dir, encoding: "utf8", env: opts.env ?? process.env, timeout: opts.timeoutMs ?? SLOT_ENTRY_RESOLVE_BOUND_MS, stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch (err) {
+    return { kind: "tsx", reason: `resolver-failed: ${errorText(err).split("\n")[0]!.slice(0, 120)}` };
+  }
+  const [kind = "", reason = "", bundle = ""] = line.trim().split("\t");
+  if (kind === "tsx") return { kind: "tsx", reason: reason || "resolver-unnamed" };
+  if (kind !== "bundle") return { kind: "tsx", reason: "resolver-gave-no-answer" };
+  // Only the slot's own run-task bundle: a slot's generation never starts from another tree's code.
+  if (resolve(bundle) !== resolve(dir, "dist", "child-entries", "run-task.mjs")) return { kind: "tsx", reason: "bundle-outside-slot" };
+  if (!existsSync(bundle)) return { kind: "tsx", reason: "bundle-missing" };
+  return { kind: "bundle", reason: reason || "resolver-unnamed", bundle };
+}
+
+/**
+ * W1-T9117, CHILDREN KEEP TSX: a bundled generation runs without tsx's loader, but serve starts children from .ts
+ * sources with its own `process.execArgv`, as the daemon does. This preload, which loads no tsx, appends the loader to
+ * `process.execArgv` (unless it is there already) before serve starts, so every such child inherits it exactly as it did
+ * from a tsx generation. src/lib/main-entry.ts does the same for the bundled daemon; a child started from a bundle drops
+ * it (child-entry-argv.ts `execArgvWithoutTsx`).
+ */
+export function childrenKeepTsxImport(loaderHref: string): string {
+  const code = `const l=${JSON.stringify(loaderHref)};if(!process.execArgv.includes(l))process.execArgv.push("--import",l);`;
+  return `data:text/javascript,${encodeURIComponent(code)}`;
+}
+
+/** The entry each command {@link generationCommand} made was chosen for; a hand-made command has none. */
+const commandEntries = new WeakMap<GenerationCommand, GenerationEntry>();
+/** W1-T9117: the entry `command` starts from and why, when {@link generationCommand} made it. */
+export const generationEntryOf = (command: GenerationCommand): GenerationEntry | undefined => commandEntries.get(command);
+
+/**
+ * How a slot runs serve. W1-T9117 (ADR 0008, "Serve"): it asks the slot's resolver ({@link slotGenerationEntry}) and,
+ * when it answers bundle, starts `<slot>/dist/child-entries/run-task.mjs serve …` under plain node with source maps on
+ * and no tsx loader. On any doubt it returns the tsx command exactly as before. Either way the entry and the reason
+ * ride with the command ({@link generationEntryOf}) onto the `serve.generation_forked` row.
+ */
+export function generationCommand(serveArgs: string[], resolveEntry: (dir: string) => GenerationEntry = (dir) => slotGenerationEntry(dir)): (slot: PreparedSlot) => GenerationCommand {
+  return (slot) => {
+    const entry = resolveEntry(slot.dir);
+    const loader = pathToFileURL(join(slot.dir, "node_modules", "tsx", "dist", "loader.mjs")).href;
     // --expose-gc: a shed request must be able to collect what it dropped (serve-generation.ts onShedRequest).
-    execArgv: ["--expose-gc", "--import", pathToFileURL(join(slot.dir, "node_modules", "tsx", "dist", "loader.mjs")).href],
-    args: serveArgs,
-    cwd: slot.dir,
-  });
+    const command: GenerationCommand = entry.kind === "bundle" && entry.bundle !== undefined
+      ? { exec: entry.bundle, execArgv: ["--expose-gc", "--enable-source-maps", "--import", childrenKeepTsxImport(loader)], args: serveArgs, cwd: slot.dir }
+      : { exec: join(slot.dir, "src", "run-task.ts"), execArgv: ["--expose-gc", "--import", loader], args: serveArgs, cwd: slot.dir };
+    commandEntries.set(command, entry);
+    return command;
+  };
+}
+
+/**
+ * W1-T9117: settle the boot attempt beside `dir`'s bundle, by the supervisor's own copy of the build script: the default
+ * {@link ServeSupervisorOptions.settleEntry}, and how the bundled supervisor settles its own.
+ */
+export function settleMainAttemptIn(dir: string): boolean {
+  const script = createRequire(import.meta.url)("../../scripts/build-child-entries.mjs") as { settleMainAttempt: (root: string) => boolean };
+  return script.settleMainAttempt(dir);
 }
 
 /** Fork through `cluster`, so every generation listens on the primary's one shared handle. */
@@ -894,6 +987,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
   });
   const opts: ServeSupervisorOptions = { ...input, log: (step, extra) => { budget.note(step); input.log(step, extra); } };
   const command = opts.command ?? generationCommand(opts.serveArgs ?? ["serve"]);
+  const settleEntry = opts.settleEntry ?? settleMainAttemptIn;
   const spawn = opts.spawn ?? clusterSpawn;
   const get = opts.get ?? socketGet;
   const freeMemory = opts.freeMemory ?? (() => cgroupSoftFreeMemory());
@@ -979,10 +1073,12 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
   const fork = (slot: PreparedSlot): Generation => {
     const id = ++next;
     const socketPath = socketPathFor(id);
-    const proc = spawn(command(slot), { [SERVE_ROLE_ENV]: "standby", [SERVE_READY_SOCKET_ENV]: socketPath, [SELF_SYNC_GUARD_ENV]: "1" });
+    const commandToRun = command(slot);
+    const entry = generationEntryOf(commandToRun);
+    const proc = spawn(commandToRun, { [SERVE_ROLE_ENV]: "standby", [SERVE_READY_SOCKET_ENV]: socketPath, [SELF_SYNC_GUARD_ENV]: "1" });
     let alive = true;
     const exited = new Promise<void>((resolve) => proc.onExit(() => ((alive = false), resolve())));
-    const generation: Generation = { id, slot, socketPath, process: proc, exited, isAlive: () => alive, startedAt: clock.now(), asked: false };
+    const generation: Generation = { id, slot, socketPath, process: proc, exited, isAlive: () => alive, startedAt: clock.now(), asked: false, ...(entry ? { entry } : {}) };
     proc.onMessage((message) => {
       if (message.type === GENERATION_MESSAGES.githubHookConfig && isGithubHookConfig(message.config)) {
         generation.hookConfig = message.config;
@@ -1000,8 +1096,26 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
     proc.onExit((code, signal) => {
       if (generation === active && !stopping) void replaceCrashed(generation, code, signal);
     });
-    opts.log("serve.generation_forked", { generation: id, sha: slot.sha, dir: slot.dir, pid: proc.pid });
+    // W1-T9117: the generation's boot row names which entry it starts from and why.
+    opts.log("serve.generation_forked", { generation: id, sha: slot.sha, dir: slot.dir, pid: proc.pid, ...(entry ? { entry_kind: entry.kind, entry_reason: entry.reason } : {}) });
     return generation;
+  };
+
+  /**
+   * W1-T9117: a generation reached ready. A bundled one settles its slot's boot attempt, so the next generation of that
+   * source starts bundled too; one that exits before this leaves the attempt unsettled, and the slot's resolver starts
+   * the next generation of that source on tsx (`demoted: …`).
+   */
+  const sawReady = (generation: Generation): void => {
+    if (generation.entry?.kind !== "bundle" || generation.readySeen === true) return;
+    generation.readySeen = true;
+    const row = { generation: generation.id, sha: generation.slot.sha, dir: generation.slot.dir };
+    try {
+      opts.log("serve.generation_entry_settled", { ...row, settled: settleEntry(generation.slot.dir) });
+    } catch (err) {
+      // Unsettled costs only the next generation of this source its bundle (it starts on tsx): name why, and carry on.
+      opts.log("serve.generation_entry_settled", { ...row, settled: false, error: errorText(err).slice(0, 200) });
+    }
   };
 
   /** Ready means `/v1/ready` answered 200 and every smoke route answered 200 at the target sha. */
@@ -1070,7 +1184,10 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
       await sleep(pollMs);
       const unmet = await coldUnmet(generation);
       const now = clock.now();
-      if (unmet.length === 0) return opts.log("serve.cold_start_ready", { sha: generation.slot.sha, readyMs: now - startedAt });
+      if (unmet.length === 0) {
+        sawReady(generation);
+        return opts.log("serve.cold_start_ready", { sha: generation.slot.sha, readyMs: now - startedAt });
+      }
       if (now < dueAt || rows >= stillDegradedRows) continue;
       rows += 1;
       dueAt = now + COLD_START_STILL_DEGRADED_EVERY_MS;
@@ -1241,6 +1358,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
       generation.process.kill("SIGKILL");
       return { criterion: ready.criterion, detail: ready.detail, readyMs: clock.now() - startedAt };
     }
+    sawReady(generation);
     if (!(await promote(generation))) return { criterion: "promote", readyMs: clock.now() - startedAt };
     sample();
     return { generation, readyMs: clock.now() - startedAt };
@@ -1285,7 +1403,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
 
   const reportAlone = async (generation: Generation, startedAt: number, readyMs: number): Promise<void> => {
     const unmet = (await coldUnmet(generation)).map((c) => c.name);
-    if (unmet.length === 0) return;
+    if (unmet.length === 0) return sawReady(generation);
     opts.log("serve.cold_start_degraded", { sha: generation.slot.sha, unmet, readyMs });
     void watchColdStart(generation, startedAt);
   };

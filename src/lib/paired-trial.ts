@@ -37,7 +37,7 @@ import { renderImplementPrompt } from "./prompt-render.js";
 import { ensureDeps, ensureDepsAsync, execWhitelistedProof, execWhitelistedProofAsync, parseWhitelistedProof, registerReviewerCheckout,
   type AsyncProofExecutor, type ProofExecutor } from "./review.js";
 import { validateWorkerSettingsFile } from "./settings.js";
-import { renderWorkerSettings, spawnWorker, worktreeRemove } from "./worker.js";
+import { renderWorkerSettings, spawnWorker, worktreeRemove, type SpawnWorkerArgs } from "./worker.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const PAIRED_PILOT_REPORT_VERSION = "benchmark-paired-pilot-v1" as const;
@@ -583,9 +583,12 @@ function commitSealedEdits(dir: string): void {
     "commit", "--quiet", "--no-verify", "-m", "paired side attempt (sealed, never pushed)"]);
 }
 
+/** What a run's own build sends a Claude worker: a copy of that build starts from the same words, base and tools. */
+export type SealedLiveWork = Pick<SpawnWorkerArgs, "prompt" | "tools" | "maxTurns" | "ruleLookup"> & { base: string };
+
 /** The production dispatcher's inputs. Every optional field defaults to the real thing. */
 export interface SealedPairedAttemptOptions {
-  task: Task;
+  task: Task & { catalog?: "public" | "ops" };
   config: Config;
   /** The fleet's clone of the task's repo: the attempt borrows its objects, never its branches. */
   repoDir: string;
@@ -599,10 +602,20 @@ export interface SealedPairedAttemptOptions {
   removeTree?: (repoDir: string, dir: string) => void | Promise<void>;
   /** How the attempt's checkout is made; absent, a detached worktree of the fleet's clone. */
   cutTree?: (repoDir: string, dir: string, base: string) => void | Promise<void>;
+  /** The build this attempt copies. Absent, the prompt is rendered here from the task alone, and a private task is refused:
+   *  its record is in no checkout, so a worker sent that prompt would build from the title. */
+  live?: SealedLiveWork;
   /** The `skills` prompt part for one attempt, so a held-out skill eval can give one arm a draft
    *  skill the other lacks. Absent (every caller today), the prompt is byte-identical. */
   skillsPartFor?: (request: PairedAttemptRequest<string>) => string;
 }
+
+/** What a sealed attempt's worker used, for an attempt that failed after its worker had ended: its error carries no result. */
+const spentByLostAttempt = new WeakMap<object, { costUsd: number; servedModel: string | null }>();
+
+/** The cost and served model behind a dispatcher's error, or undefined when its worker never reported any. */
+export const lostAttemptSpend = (error: unknown): { costUsd: number; servedModel: string | null } | undefined =>
+  (typeof error === "object" && error !== null ? spentByLostAttempt.get(error) : undefined);
 
 /**
  * W1-T4638: the production {@link PairedAttemptDispatch}. Each attempt gets a fresh DETACHED worktree at one base shared
@@ -615,7 +628,8 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
   let base: string | null = null;
   return async (request) => {
     request.signal?.throwIfAborted();
-    base ??= gitOut(options.repoDir, ["rev-parse", "--verify", `${options.baseRef ?? "origin/main"}^{commit}`]);
+    if (options.live === undefined && options.task.catalog === "ops") throw new Error("sealed paired attempt: a private task needs its live build's prompt");
+    base ??= gitOut(options.repoDir, ["rev-parse", "--verify", `${options.live?.base ?? options.baseRef ?? "origin/main"}^{commit}`]);
     const attemptId = `${request.pairId}-${request.arm}-${clock.now()}`;
     const dir = join(pairedAttemptRoot(options.config.root), attemptId);
     const settingsOut = join(options.config.root, "tmp", `worker-settings-${attemptId}.json`);
@@ -624,6 +638,7 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
       rmSync(settingsOut, { force: true });
       return (options.removeTree ?? worktreeRemove)(options.repoDir, dir);
     };
+    let spent: { costUsd: number; servedModel: string | null } | undefined;
     try {
       registerReviewerCheckout(dir);
       if (options.installDependencies === undefined) await ensureDepsAsync(dir);
@@ -636,7 +651,10 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
       const runId = request.runtimeRun?.id ?? `paired-${attemptId}`;
       const result = await whilePairedCopyLive(join(options.config.root, "state", "inflight"), runId, () => (options.spawn ?? benchmarkNonDispatchSpawn("paired-trial", spawnWorker))({
         cwd: dir, permissionMode: "bypassPermissions", settingsFile, config: options.config,
-        prompt: `${renderImplementPrompt(options.task, "", attemptId, "", "", "", options.skillsPartFor?.(request) ?? "")}\n${SEALED_ATTEMPT_CONTRACT_LINES.join("\n")}`,
+        prompt: `${options.live?.prompt ?? renderImplementPrompt(options.task, "", attemptId, "", "", "", options.skillsPartFor?.(request) ?? "")}\n${SEALED_ATTEMPT_CONTRACT_LINES.join("\n")}`,
+        ...(options.live === undefined ? {} : { tools: options.live.tools, maxTurns: options.live.maxTurns }),
+        // The run's ledger counts what its own worker looks up, so a copy's lookups are answered and not recorded there.
+        ...(options.live?.ruleLookup === undefined ? {} : { ruleLookup: { ...options.live.ruleLookup, onPulled: () => {} } }),
         model: request.pin.model, effort: request.pin.effort, mountProvider: request.pin.provider as WorkerProviderId,
         maxBudgetUsd: Math.min(options.maxBudgetUsd ?? PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_ATTEMPT_MAX_BUDGET_USD),
         runId, taskId: `${request.pairId}:${request.arm}`,
@@ -644,6 +662,7 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
         ...(options.clockBoundMs === undefined ? {} : { clockBound: { boundMs: options.clockBoundMs } }),
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       }));
+      spent = { costUsd: result.costUsd, servedModel: result.servedModel ?? null };
       request.signal?.throwIfAborted();
       const probe: SealedProbeInput = { repoDir: options.repoDir, dir, base, text: [result.text, ...result.blocks].join("\n") };
       const reading = options.probeIsolation?.(probe)
@@ -656,6 +675,7 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
         ...("harnessContract" in result ? { harnessContract: result.harnessContract } : {}),
         billingMode: result.provider === "cash" ? "api" : billingMode(result.childEnvKeys), costUsd: result.costUsd, ...reading, cleanup };
     } catch (error) {
+      if (spent !== undefined && typeof error === "object" && error !== null) spentByLostAttempt.set(error, spent);
       await cleanup();
       throw error;
     }

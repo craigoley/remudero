@@ -40,6 +40,8 @@ import { alreadyFiledForSignature } from "#src/lib/coverage-improvement.js";
 import { parseWhitelistedProof, narrowNameFilteredArgs, REVIEW_CLAIM_SETTLING_STEPS } from "#src/lib/review.js";
 import { pendingClaimHeldByAnotherRun } from "#src/cli/commands/review.js";
 import { verifyStalledTask, type StallEvidence } from "#src/lib/stall-verifier.js";
+import { affectedSelectionOrFull, readAffectedSuitesInput } from "#src/lib/affected-suites.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 // ── W1-T209: "the ledger grows unbounded with no archival, and any rotation that hides a
@@ -83,25 +85,25 @@ function noiseLine(n: number): string {
 // `.step === "..."` (or a new `case "...":` in a `switch (line.step)`) without updating
 // DECISION_RELEVANT_LEDGER_STEPS fails HERE, rather than shipping a breaker/dedup that
 // silently resets on the next rotation. ───────────────────────────────────────────────────
-test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_RELEVANT_LEDGER_STEPS is derived from consumers", () => {
-  // Every file this module's own doc names as reading a ledger `step` to decide something
-  // (the dispatch breaker, escalation/credit/ratify/sweep dedup, the fix-strike amnesty
-  // regime, and the review verdict-stability / capped-override reads).
-  const consumerFiles = [
-    "../src/lib/status.ts",
-    "../src/run-task.ts",
-    "../src/lib/sweep.ts",
-    "../src/lib/inbox.ts",
-    "../src/lib/ops.ts",
-    "../src/lib/drain.ts",
-    "../src/lib/review.ts",
-    "../src/lib/stall-verifier.ts",
-    "../src/lib/restart-cycle.ts",
-    "../src/lib/headroom-recovery.ts", // W1-T14450: buildHeadroomRecoveryCandidates skips escalations a daemon.headroom_reserve.retired row closed.
-    "../src/lib/plan.ts", // W1-T13940: newestLedgerTaskAnswer releases a needs_input task from a panel.question_answered row.
-    "../src/lib/main-health-rung.ts",
-  ];
+// Every file this module's own doc names as reading a ledger `step` to decide something
+// (the dispatch breaker, escalation/credit/ratify/sweep dedup, the fix-strike amnesty
+// regime, and the review verdict-stability / capped-override reads).
+const consumerFiles = [
+  "src/lib/status.ts",
+  "src/run-task.ts",
+  "src/lib/sweep.ts",
+  "src/lib/inbox.ts",
+  "src/lib/ops.ts",
+  "src/lib/drain.ts",
+  "src/lib/review.ts",
+  "src/lib/stall-verifier.ts",
+  "src/lib/restart-cycle.ts",
+  "src/lib/headroom-recovery.ts", // W1-T14450: buildHeadroomRecoveryCandidates skips escalations a daemon.headroom_reserve.retired row closed.
+  "src/lib/plan.ts", // W1-T13940: newestLedgerTaskAnswer releases a needs_input task from a panel.question_answered row.
+  "src/lib/main-health-rung.ts",
+];
 
+test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_RELEVANT_LEDGER_STEPS is derived from consumers", () => {
   // VERIFIED non-deciding despite living in a deciding-reader file: status.ts's
   // deriveRunState reads these only to label a cosmetic phase/elapsedMs for the
   // board/status display. daemon.ts's reconstructOrphan proves they never gate a real
@@ -121,7 +123,7 @@ test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_R
   // mainRepairRecordsFromLedger also compares against this named step.
   const discovered = new Set<string>([sweepModule.MAIN_INHERITED_RED_STEP]);
   for (const rel of consumerFiles) {
-    const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
+    const src = readFileSync(join(REPO_ROOT, rel), "utf8");
     for (const m of src.matchAll(equalityRead)) {
       // `typeof row.step === "string"` validates a row shape; it does not consult a ledger
       // step to make a decision. The source census must not turn that type guard into a literal
@@ -146,6 +148,21 @@ test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_R
     `DECISION_RELEVANT_LEDGER_STEPS is missing step(s) a real consumer reads to decide ` +
       `something (derived from source, not from the hardcoded list itself): ${missing.join(", ")}`,
   );
+});
+
+// The census above reads its consumers as text. The affected-suite selector finds such a read by a repository path in
+// quotes, so the list holds plain paths: as "../src/..." it was not found, and a new step read skipped this suite.
+test("W1-T18544 criterion 1: a change to any one file the retained-step check reads selects this suite in the short run", () => {
+  // The real tree's input, cut to this suite and its consumers: the whole graph costs 2 s for each file.
+  const suite = "test/ledger-rotation.test.ts";
+  const tree = readAffectedSuitesInput(REPO_ROOT, consumerFiles, { symbolSuites: [] });
+  const files = new Map([...tree.files].filter(([path]) => path === suite || consumerFiles.includes(path)));
+  const input = { ...tree, files, selectorEdges: new Map<string, string>() };
+  for (const file of consumerFiles) {
+    const selection = affectedSelectionOrFull([file], () => input);
+    assert.equal(selection.fullRun, false, `${file}: ${selection.reasons[0]}`);
+    assert.ok(selection.narrow?.includes(suite), `a change to ${file} must select this suite`);
+  }
 });
 
 // The literal census above cannot see named step constants. Inspect the consumer's

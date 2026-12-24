@@ -154,3 +154,56 @@ test("W1-T8008: a conflicted file still refuses the checkpoint", async () => {
     /restart checkpoint refused: unresolved merge conflict outside the declared paths in src\/shared\.ts/);
   assert.equal(merged.origin.git("rev-parse", merged.branch), mergedBefore, "nothing was pushed");
 });
+
+const BODY = Array.from({ length: 20 }, (_, i) => `export const line${i} = ${i};\n`).join("");
+
+test("W1-T18516: a checkpoint keeps a staged rename, and its commit deletes the old path", async () => {
+  const { origin, work, branch } = rig();
+  write(work.dir, "test/review/old-name.test.ts", BODY);
+  work.git("add", "-A");
+  work.git("commit", "--quiet", "-m", "seed the test");
+  work.git("mv", "test/review/old-name.test.ts", "test/review/new-name.test.ts");
+  write(work.dir, "src/declared.ts", "export const a = 1;\n");
+  assert.match(work.git("status", "--porcelain", "-z"), /R {2}test\/review\/new-name\.test\.ts\0test\/review\/old-name\.test\.ts\0/);
+  const rigged = quietEndRound(work.dir);
+  const ended = await withLiveWritesAllowed(() => rigged.endRound());
+  assert.equal(ended.ended, true, String(ended.reason));
+  assert.deepEqual(files(origin, branch), ["src/declared.ts", "test/review/new-name.test.ts"]);
+  assert.equal(work.git("status", "--porcelain"), "");
+  await assert.rejects(rigged.spawn({} as never), (error) => {
+    assert.ok(error instanceof QuietRoundEndedError);
+    assert.deepEqual(error.detail.undeclaredPaths, ["test/review/new-name.test.ts", "test/review/old-name.test.ts"]);
+    return true;
+  });
+});
+
+test("W1-T18516: a checkpoint keeps a rename whose old path holds a new file", async () => {
+  const { origin, work, branch } = rig();
+  write(work.dir, "test/moved.test.ts", BODY);
+  work.git("add", "-A");
+  work.git("commit", "--quiet", "-m", "seed the test");
+  work.git("mv", "test/moved.test.ts", "test/moved-to.test.ts");
+  write(work.dir, "test/moved.test.ts", "export const fresh = true;\n");
+  const rigged = quietEndRound(work.dir);
+  const ended = await withLiveWritesAllowed(() => rigged.endRound());
+  assert.equal(ended.ended, true, String(ended.reason));
+  assert.equal(origin.git("show", `${branch}:test/moved.test.ts`), "export const fresh = true;");
+  assert.deepEqual(files(origin, branch), ["test/moved-to.test.ts", "test/moved.test.ts"]);
+});
+
+test("W1-T18516: a checkpoint keeps a staged copy and leaves its source alone", async () => {
+  const { origin, work, branch } = rig();
+  write(work.dir, "src/source.ts", BODY);
+  work.git("add", "-A");
+  work.git("commit", "--quiet", "-m", "seed the source");
+  work.git("config", "status.renames", "copies");
+  write(work.dir, "src/copy.ts", BODY);
+  write(work.dir, "src/source.ts", `${BODY}export const more = 1;\n`); // git names a copy only of a source changed beside it
+  work.git("add", "-A");
+  assert.match(work.git("status", "--porcelain", "-z"), /C {2}src\/copy\.ts\0src\/source\.ts\0/);
+  const rigged = quietEndRound(work.dir);
+  const ended = await withLiveWritesAllowed(() => rigged.endRound());
+  assert.equal(ended.ended, true, String(ended.reason));
+  assert.deepEqual(files(origin, branch), ["src/copy.ts", "src/source.ts"]);
+  assert.equal(work.git("status", "--porcelain"), "");
+});
