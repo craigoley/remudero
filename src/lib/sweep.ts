@@ -501,6 +501,7 @@ import {
   noPrVerdictRowsFromLedger,
   readTaskShard,
   readTaskShardAtMain,
+  supersededContract,
   taskAwaitsAmendment,
   unwrittenStaleProofEscalation,
   type RefusalAmendmentResult,
@@ -3595,11 +3596,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     });
     if (found.outcome === "unreadable") return found;
     if (found.catalog !== "ops") {
-      return { outcome: "resolved" as const, task: found.task, target: publicTaskRepository, bound: undefined };
+      return { outcome: "resolved" as const, task: found.task, target: publicTaskRepository, bound: undefined, lastGood: undefined };
     }
     const target = planDestinationRepository(join(config.root, "state"));
     if (target.outcome !== "named") return { outcome: "unreadable" as const, reason: "destination-unreadable" };
-    return { outcome: "resolved" as const, task: found.task, target, bound: boundOpsShard(found) };
+    return { outcome: "resolved" as const, task: found.task, target, bound: boundOpsShard(found), lastGood: found.lastGood };
   };
   const pauseGit = fixDispatchPauseGitImpl ?? realSharedPauseGitDeps(repoDir);
   const daemonTaskReaders = sweepTaskReaders.getStore();
@@ -7055,7 +7056,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       if (destination.outcome === "named") targets.set(`${destination.owner}/${destination.repo}`, destination);
       const preflightRefused = new Map<string, string>();
       const stagedFor = new Map<string, { relPath: string; repository: string }>();
-      const currentPlan = candidates.length > 0 ? reloadPlanForFix() ?? plan : plan;
+      const reloadedPlan = candidates.length > 0 ? reloadPlanForFix() : undefined;
+      const currentPlan = reloadedPlan ?? plan;
       for (const c of candidates) {
         const base = { taskId: c.taskId, sourceRunId: c.runId, classes: c.refusals.map((r) => r.refusalClass) };
         const resolved = await taskFileRepository(c.taskId, currentPlan.byId);
@@ -7066,6 +7068,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const { task, target, bound } = resolved;
         if (!task || !taskAwaitsAmendment(task)) {
           results.push({ ...base, outcome: "task_closed" });
+          continue;
+        }
+        // W1-T10337: a refusal of a contract the task no longer has is neither held nor drafted. A record that is only a
+        // last copy may be older than the refusal, so a difference from it proves nothing and a later pass asks again.
+        const superseded = supersededContract(c, task);
+        if (superseded) {
+          results.push(reloadedPlan === undefined || resolved.lastGood !== undefined
+            ? { ...base, outcome: "lookup_unreadable", code: "live-contract-unread" }
+            : { ...base, outcome: "superseded_contract", superseded });
           continue;
         }
         const isPublic = target === publicTaskRepository;
@@ -30329,6 +30340,7 @@ async function runSweepPinned(
             outcome: r.outcome,
             classes: r.classes,
             ...(r.prUrl !== undefined ? { pr_url: r.prUrl } : {}),
+            ...(r.superseded ? { refused_contract_revision: r.superseded.refused, live_contract_revision: r.superseded.live } : {}),
           });
           log(REFUSAL_AMENDMENT_STEP, { task_id: r.taskId, outcome: r.outcome, pr_url: r.prUrl });
           const scope = newPathCandidates.find((c) => c.runId === r.sourceRunId)?.scopeRefusal;
