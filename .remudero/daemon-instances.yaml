@@ -59,6 +59,9 @@
 # (/etc/remudero/daemon-instances.yaml) to `mode: live`, then relaunch the ops daemon.
 # remudero-ops' plan holds core's tasks (`repo: remudero`); taskTargetsRepo (src/lib/drain.ts) keeps this
 # instance from dispatching them.
+# W1-T18240 — a product's alerts are filed in the private repository its row names (`escalation_repository`), never in its own,
+# which can be public. Both shell readers list the field as known-and-ignored (W1-T18239): a host copy of those scripts from
+# before that change refuses it, so a row carries it only once the host has them. core and ops file there already.
 instances:
   core:
     repo: remudero
@@ -75,6 +78,7 @@ instances:
     repo: remudero-site
     project: remudero
     github_repo: craigoley/remudero-site
+    escalation_repository: craigoley/remudero-ops
     container_name: remudero-site-daemon
     state_dir: /home/craigoleyagent/rmd-site-state
     claude_dir: /home/craigoleyagent/.claude
@@ -85,6 +89,7 @@ instances:
     repo: remudero-console
     project: remudero
     github_repo: craigoley/remudero-console
+    escalation_repository: craigoley/remudero-ops
     container_name: remudero-console-daemon
     state_dir: /mnt/rmd/remudero-console-state
     claude_dir: /home/craigoleyagent/.claude
@@ -106,6 +111,7 @@ instances:
     repo: oley-arcade
     project: remudero
     github_repo: craigoley/oley-arcade
+    escalation_repository: craigoley/remudero-ops
     # W1-T15682 — PROMOTED TO LIVE (operator ruling 2026-12-02: "yes, switch oleyarcade to live"). Host step, an operator
     # act after this merges: set this row of /etc/remudero/daemon-instances.yaml to `mode: live`, then restart the daemon.
     mode: live
@@ -119,6 +125,7 @@ instances:
     repo: wreckterra
     project: remudero
     github_repo: craigoley/wreckterra
+    escalation_repository: craigoley/remudero-ops
     # W1-T14794 — PROMOTED TO LIVE (operator ruling 2026-11-25: "yes, switch wreckterra to live"). Host step, an operator
     # act after this merges: set this row of /etc/remudero/daemon-instances.yaml to `mode: live`, then restart the daemon.
     mode: live
@@ -132,10 +139,55 @@ instances:
     repo: askthebot
     project: remudero
     github_repo: craigoley/askthebot
-    # W1-T17648 — joins as a shadow instance (operator ask 2026-12-21: "onboard askthebot repo").
-    mode: shadow
+    escalation_repository: craigoley/remudero-ops
+    # W1-T17920 — PROMOTED TO LIVE (operator ruling 2026-12-22: the fleet merges askthebot's reviewed PRs "from now on"). Host
+    # step, an operator act after this merges: set this row of /etc/remudero/daemon-instances.yaml to `mode: live`, then
+    # restart the daemon.
+    mode: live
     container_name: remudero-askthebot-daemon
     state_dir: /mnt/rmd/remudero-askthebot-state
+    claude_dir: /home/craigoleyagent/.claude
+    codex_dir: /home/craigoleyagent/.codex
+    container_config_dir: /home/craigoleyagent/.config/remudero-container
+    image: synthwatcholey0620.azurecr.io/remudero:latest
+  wordisles:
+    repo: v0-word-archipelago
+    project: remudero
+    github_repo: craigoley/v0-word-archipelago
+    escalation_repository: craigoley/remudero-ops
+    # W1-T18035 — PROMOTED TO LIVE (operator ruling 2026-12-23: Word Isles goes live). Host step, an operator act after this
+    # merges: set this row of /etc/remudero/daemon-instances.yaml to `mode: live`, then restart the daemon.
+    mode: live
+    container_name: remudero-wordisles-daemon
+    state_dir: /mnt/rmd/remudero-wordisles-state
+    claude_dir: /home/craigoleyagent/.claude
+    codex_dir: /home/craigoleyagent/.codex
+    container_config_dir: /home/craigoleyagent/.config/remudero-container
+    image: synthwatcholey0620.azurecr.io/remudero:latest
+  wildtrails:
+    repo: wild-trails
+    project: remudero
+    github_repo: craigoley/wild-trails
+    escalation_repository: craigoley/remudero-ops
+    # W1-T18662 — joins as a shadow instance (operator ask 2026-12-24: onboard both games). It opens pull requests and
+    # never merges one.
+    mode: shadow
+    container_name: remudero-wildtrails-daemon
+    state_dir: /mnt/rmd/remudero-wildtrails-state
+    claude_dir: /home/craigoleyagent/.claude
+    codex_dir: /home/craigoleyagent/.codex
+    container_config_dir: /home/craigoleyagent/.config/remudero-container
+    image: synthwatcholey0620.azurecr.io/remudero:latest
+  neondrift:
+    repo: neon-drift
+    project: remudero
+    github_repo: craigoley/neon-drift
+    escalation_repository: craigoley/remudero-ops
+    # W1-T18662 — joins as a shadow instance (operator ask 2026-12-24: onboard both games). It opens pull requests and
+    # never merges one.
+    mode: shadow
+    container_name: remudero-neondrift-daemon
+    state_dir: /mnt/rmd/remudero-neondrift-state
     claude_dir: /home/craigoleyagent/.claude
     codex_dir: /home/craigoleyagent/.codex
     container_config_dir: /home/craigoleyagent/.config/remudero-container

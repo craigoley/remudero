@@ -31,12 +31,12 @@ import { createInstancesView, INSTANCES_VIEW_NAME, INSTANCES_QUALIFICATION_GENER
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerProjector, openProjectorReadModel, watchLedgerDir, type LedgerProjector, type ProjectorTickResult } from "./ledger-projector.js";
 import { createNavBadgeReadModelView, NAV_BADGE_VIEW_NAME } from "./nav-badge-view.js";
-import { createNowView, NOW_VIEW_NAME } from "./now-view.js";
+import { createNowView, NOW_VIEW_NAME, releaseBoardSnapshots } from "./now-view.js";
 import { BOARD_CATALOG_WIRE_VERSION, createBoardCatalogParentBridge, createWorkerBoardCatalogClient,
-  isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest } from "./serve-plan-reload.js";
+  isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest, type PlanText } from "./serve-plan-reload.js";
 import { createOperatorAgentRowsView, OPERATOR_AGENT_ROWS_VIEW } from "./operator-agent-read-model.js";
 import { createTaskView, type ReadModelInstanceState as TaskViewInstanceState } from "./task-view.js";
-import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, threadPlanPin, type PinPost } from "./thread-plan.js";
+import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, releaseThreadPlans, threadPlanPin, type PinPost } from "./thread-plan.js";
 import { createWorkstreamsView, WORKSTREAMS_VIEW_NAME } from "./workstreams-view.js";
 import { ACTIONS_VIEW_NAME, createActionsView } from "./actions-view.js";
 import { createDemandBook, TASK_VIEW_NAME, VIEW_DEMAND_EVICT_MS, type DemandBook } from "./view-demand.js";
@@ -81,8 +81,8 @@ import { commitDailyProgressPublication, type DailyProgressPublication } from ".
 import { createDailyProgressView, DAILY_PROGRESS_VIEW_NAME } from "./daily-progress-view.js";
 import { readModelCommand } from "./read-model-cli.js";
 import { createRepositoriesReadModelView } from "./repositories-view.js";
-import { answerThreadHeaps, askNestedThreadHeaps, workerThreads, type ThreadHeapsAnswer, type ThreadHolds, type ThreadHoldsSnapshot } from "./worker-heaps.js";
-import { createViewShadow, fileShadowStore, readShadowEvidence, storedShadowReadinessReader, viewShadowPath, type ShadowLegacy, type ShadowPopulation, type ShadowReadiness, type ShadowRequest, type ShadowSample, type ShadowSampleIdentity, type ViewShadow } from "./view-shadow.js";
+import { answerThreadHeaps, askNestedThreadHeaps, ownHeapReading, readChildProcessMemory, threadHeapsAsker, workerThreads, type ChildProcessMemory, type ThreadHeapsAnswer, type ThreadHolds, type ThreadHoldsSnapshot } from "./worker-heaps.js";
+import { createViewShadow, fileShadowStore, readShadowEvidence, storedShadowReadinessReader, unreadySources, viewShadowPath, type ShadowLegacy, type ShadowPopulation, type ShadowReadiness, type ShadowRequest, type ShadowSample, type ShadowSampleIdentity, type ViewShadow } from "./view-shadow.js";
 import { INBOX_VIEW_NAME, INBOX_QUALIFICATION_ERROR_META, INBOX_QUALIFICATION_PENDING, INBOX_QUALIFICATION_POPULATION_META, inboxQualificationPolicy, inboxShadowPopulation, inboxShadowSampleKey, parseInboxShadowPopulation, restoreInboxShadowPopulation, type InboxQualificationScope } from "./inbox-view.js";
 import { effectiveViewMode, oldestAsOf, READ_MODEL_STATUS_VIEW, shadowSampled, shownReadiness, viewEtag, viewKey, type EffectiveViewMode, type ViewBody, type ViewBodyEntry, type ViewSource, type ViewSwitchMode } from "./views.js";
 import { describeSource, judgeLedgerReads, judgeSource, type SourcePhase } from "./view-freshness.js";
@@ -140,11 +140,11 @@ function catalogReplyFromParent(msg: unknown): unknown {
 }
 
 /** W1-T14052: a plan pin as it crosses to the read-model child: its SharedArrayBuffer of blobs travels as bytes. */
-type PlanPinWire = { type: "plan_pin"; pin: PinPost["pin"]; gitMs?: number; text?: { bytes: Uint8Array; labels: string[]; ends: number[] } };
+type PlanPinWire = { type: "plan_pin"; pin: PinPost["pin"]; gitMs?: number; text?: Omit<PlanText, "buffer"> & { bytes: Uint8Array } };
 
 function planPinForChild({ pin, text, gitMs }: PinPost): PlanPinWire {
   return { type: "plan_pin", pin, ...(gitMs === undefined ? {} : { gitMs }),
-    ...(text ? { text: { bytes: Buffer.from(new Uint8Array(text.buffer)), labels: text.labels, ends: text.ends } } : {}) };
+    ...(text ? { text: { bytes: Buffer.from(new Uint8Array(text.buffer)), labels: text.labels, ends: text.ends, ...(text.hashes ? { hashes: text.hashes } : {}) } } : {}) };
 }
 
 /** The child's side of {@link planPinForChild}, or undefined for any other message. */
@@ -154,7 +154,7 @@ function planPinFromParent(msg: unknown): PinPost | undefined {
   if (!wire.text || !(wire.text.bytes instanceof Uint8Array)) return { pin: wire.pin, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
   const buffer = new SharedArrayBuffer(wire.text.bytes.byteLength);
   new Uint8Array(buffer).set(wire.text.bytes);
-  return { pin: wire.pin, text: { buffer, labels: wire.text.labels, ends: wire.text.ends }, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
+  return { pin: wire.pin, text: { buffer, labels: wire.text.labels, ends: wire.text.ends, ...(wire.text.hashes ? { hashes: wire.text.hashes } : {}) }, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
 }
 
 /** W1-T13205: wrap a forked read-model child as a {@link ReadModelWorkerPort}. */
@@ -244,6 +244,16 @@ export const READ_MODEL_READ_NOTE_MS = 5_000;
  * CPU-bound host. The first read after an idle stretch answers from the last body while the lane rebuilds.
  */
 export const READ_MODEL_HEAVY_IDLE_MS = 10 * 60_000;
+/**
+ * PRIMARY CONTROL (W1-T18498, operator ruling 2026-12-24 08:25Z): an ended heavy lane that holds a view switched `auto` or
+ * `shadow` whose readiness is not proven starts again this often, for that comparison only. OBSERVED 2026-12-23: with no
+ * Console open, `workstreams` took no sample in 21 minutes, so it could not earn readiness.
+ */
+export const READ_MODEL_COMPARE_EVERY_MS = 60 * 60_000;
+/** BACKSTOP (W1-T18498): the longest such a wake lasts with no read. It ends sooner, once each key it built is compared. */
+export const READ_MODEL_COMPARE_AWAKE_MS = 3 * 60_000;
+/** BACKSTOP: how long an ending comparison wake waits for its thread's last CPU and heap reading before it stops the thread. */
+const READ_MODEL_COMPARE_READING_MS = 1_000;
 /** `GET /v1/views/versions` (view-events.ts's VIEW_VERSIONS_PATH): a console polling every view's version reads them all. */
 const READ_MODEL_SUBSCRIBED_PATH = "/v1/views/versions";
 const READ_MODEL_EVERY_VIEW_PATHS: ReadonlySet<string> = new Set([READ_MODEL_SUBSCRIBED_PATH]);
@@ -254,6 +264,11 @@ export const READ_MODEL_VERSIONS_VIEWS_PARAM = "views";
  * `/v1/recent` the now view's recent feed (serve-memory.ts LEGACY_CACHE_VIEWS).
  */
 const READ_MODEL_LEGACY_VIEW_READS: Readonly<Record<string, string>> = { "/v1/status": "needs-you", "/v1/recent": NOW_VIEW_NAME };
+/**
+ * W1-T18570: reads that serve a per-instance view's body only in their `/v1/i/<x>/` copy. A product's conversation list
+ * takes its board flags from its own `now` body; core's list has its own board and must not keep every `now` building.
+ */
+const READ_MODEL_INSTANCE_VIEW_READS: Readonly<Record<string, string>> = { "/v1/escalation/threads": NOW_VIEW_NAME };
 /** Work outstanding without a commit for this long is stalled; serve watches silent workers too. */
 export const READ_MODEL_STALL_MS = 60_000;
 /**
@@ -451,6 +466,8 @@ export interface ReadModelView {
   /** The shadow comparator's legacy side for one key, computed in the worker beside the view's body. */
   legacy?(key: string, now: number, data: unknown): ShadowLegacy | undefined;
   heldSizes?(): ReadModelViewHolds;
+  /** W1-T18574: keeps what a fresh thread would otherwise read again; asked of a lane that ends because nobody reads. */
+  save?(): void;
   /** Its bodies are per instance: each instance's is built, timed and paced as a unit of its own. */
   perInstance?: boolean;
   /** Its keys are built on demand (view-demand.ts): `materialize` returns only the keys the ticker's demand book holds live. */
@@ -618,13 +635,19 @@ export function readModelViewBuilt(view: string, switches: ReadModelSwitches, re
   return readModelViewRead(view, switches, readers, new Set());
 }
 
+/** The view a product's copy of a route reads ({@link READ_MODEL_INSTANCE_VIEW_READS}); `core`'s own copy is core's route, so it reads none. */
+function productViewRead(route: string, core: string | undefined): string | undefined {
+  const [, instance, rest] = /^\/v1\/i\/([^/]+)\/(.*)$/.exec(route) ?? [];
+  return instance === undefined || instance === core ? undefined : READ_MODEL_INSTANCE_VIEW_READS[`/v1/${rest}`];
+}
+
 /**
  * The views a read of `path` reads, directly or through a view built from them ({@link READ_MODEL_VIEW_READERS}):
  * `/v1/views/nav-badge` reads `nav-badge`, `needs-you` and `now`. A per-instance copy (`/v1/i/<x>/...`) reads what
  * its core path does; `/v1/views/versions` reads every view in `names`, or with a `views` parameter only the known
  * views it names; any other path reads none.
  */
-export function viewsReadBy(path: string, names: readonly string[], readers: ReadModelViewReaders = READ_MODEL_VIEW_READERS): string[] {
+export function viewsReadBy(path: string, names: readonly string[], readers: ReadModelViewReaders = READ_MODEL_VIEW_READERS, core?: string): string[] {
   const [route = "", query = ""] = path.split("?");
   const base = route.replace(/^\/v1\/i\/[^/]+\//, "/v1/");
   if (READ_MODEL_EVERY_VIEW_PATHS.has(base)) {
@@ -636,7 +659,8 @@ export function viewsReadBy(path: string, names: readonly string[], readers: Rea
     const known = new Set(names);
     return withSourceViews(named.split(",").map((name) => name.trim()).filter(Boolean), readers).filter((name) => known.has(name));
   }
-  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length) : READ_MODEL_LEGACY_VIEW_READS[base];
+  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length)
+    : READ_MODEL_LEGACY_VIEW_READS[base] ?? productViewRead(route, core);
   if (!direct) return [];
   return withSourceViews([direct], readers);
 }
@@ -688,11 +712,11 @@ function withSourceViews(direct: readonly string[], readers: ReadModelViewReader
 }
 
 /** The instance a read names (`?instance=` or a `/v1/i/<x>/` copy) and the view it reads directly: only that view's unit for that instance is warmed. */
-export function readScopeOf(path: string): { direct?: string; instance?: string } {
+export function readScopeOf(path: string, core?: string): { direct?: string; instance?: string } {
   const [route = "", query = ""] = path.split("?");
   const instance = new URLSearchParams(query).get("instance") ?? /^\/v1\/i\/([^/]+)\//.exec(route)?.[1];
   const base = route.replace(/^\/v1\/i\/[^/]+\//, "/v1/");
-  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length) : undefined;
+  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length) : productViewRead(route, core);
   return { ...(direct ? { direct } : {}), ...(instance ? { instance } : {}) };
 }
 
@@ -1068,6 +1092,8 @@ export interface ReadModelTicker {
   /** Compares one sampled shadow request against the latest body; false when there was nothing to compare. */
   shadow(request: ShadowRequest): boolean;
   prepareShadow(request: ShadowRequest): ShadowRequest | undefined;
+  /** W1-T18574: asks each view that can to keep its fold. Announced as a unit, so the lane is not ended in the middle. */
+  saveViews(): void;
   /** Releases every held lease and closes every DB; returns how many leases were released. */
   release(): number;
   /** Takes every key of a view the slow lane built: each is served like a materialized body, and a key not among them is dropped. */
@@ -1615,9 +1641,31 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
   }
 
   const costKey = (unit: ViewUnit): string => `view_cost:${JSON.stringify([unit.view.name, unit.slot?.instance.name ?? null])}`;
+  /**
+   * W1-T18665: during a container swap the old container keeps the leases for up to a minute, and a view thread opens no
+   * store until they are released. Costs read only then came too late: workstreams was built on the fast lane first and
+   * on the heavy lane after it. They are read without the lease, before the first build; nothing else is.
+   */
   function seedUnitCosts(): void {
-    const home = slots[0]?.db;
-    if (!home || opts.restoreCosts === false) return;
+    if (opts.restoreCosts === false || !units.some((unit) => !unit.costSeeded && unit.costMs === undefined)) return;
+    const attached = slots[0]?.db;
+    if (attached) return seedUnitCostsFrom(attached);
+    const home = slots[0]?.instance.name;
+    if (!viewsOnly || home === undefined || !existsSync(currentReadModelPath(opts.stateDir, home, LEDGER_PROJECTOR_SCHEMA_VERSION))) return;
+    let reader: ReadModelDb | undefined;
+    try {
+      reader = openReadModel({ stateDir: opts.stateDir, instance: home, schemaVersion: LEDGER_PROJECTOR_SCHEMA_VERSION, readOnly: true });
+      seedUnitCostsFrom(reader);
+    } catch (error) {
+      const message = (error as Error).message;
+      if (costReadError !== message) log("read_model.view_cost_read_failed", { error: message });
+      costReadError = message;
+    } finally {
+      reader?.close();
+    }
+  }
+  let costReadError: string | undefined;
+  function seedUnitCostsFrom(home: ReadModelDb): void {
     for (const unit of units) {
       if (unit.costSeeded || unit.costMs !== undefined) continue;
       unit.costSeeded = true;
@@ -2190,6 +2238,11 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     unit.cold = undefined;
     unit.startedAt = undefined;
     unit.peakMs = undefined;
+    // W1-T18665: the view's plans and pull requests are this thread's, not the view's, so they would outlive the move.
+    if (viewsOnly) {
+      releaseThreadPlans();
+      releaseBoardSnapshots();
+    }
   }
   function legacyOf(name: string, key: string, now: number, data: unknown): ShadowLegacy | undefined {
     const spec = views.find((view) => view.name === name);
@@ -2404,9 +2457,10 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     },
     read(path: string, subscribed = false): void {
       const now = clock.now();
+      const core = opts.instances[0]?.name; // serve.ts readModelInstances puts core first
       // W1-T12270 invariant unpaced-views-unchanged: a subscriber's read reaches only read-paced views.
-      const read = new Set(viewsReadBy(path, views.map((view) => view.name), readers).filter((name) => !subscribed || views.some((view) => view.name === name && view.readPaced === true)));
-      const { direct, instance } = readScopeOf(path);
+      const read = new Set(viewsReadBy(path, views.map((view) => view.name), readers, core).filter((name) => !subscribed || views.some((view) => view.name === name && view.readPaced === true)));
+      const { direct, instance } = readScopeOf(path, core);
       const only = (name: string): string | undefined =>
         instance !== undefined && name === direct && views.some((view) => view.name === name && view.perInstance) ? instance : undefined;
       for (const view of read) readAt.set(only(view) === undefined ? view : `${view}@${only(view)}`, now);
@@ -2492,6 +2546,20 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
         if (state) slot.state = { ...state };
       }
     },
+    saveViews(): void {
+      for (const unit of units) {
+        const made = isViewFactory(unit.view) ? unit.made : unit.view;
+        if (made === undefined || made.save === undefined) continue; // not built in this lane, or holds nothing worth keeping
+        const named = { view: made.name, ...(unit.slot ? { instance: unit.slot.instance.name } : {}) };
+        opts.post({ type: "view_unit", ...named, phase: "start" });
+        try {
+          made.save();
+        } catch (error) {
+          log("read_model.view_save_failed", { ...named, error: (error as Error).message });
+        }
+        opts.post({ type: "view_unit", ...named, phase: "end" });
+      }
+    },
     release(): number {
       oracle.close();
       checking = undefined;
@@ -2549,7 +2617,8 @@ export type ReadModelViewsInput =
   | { type: "warming"; view: string; instance?: string }
   /** W1-T15008: to the fast lane, as the heavy lane drops a key: forget its peer copy. */
   | { type: "peer_drop"; view: string; key: string }
-  | { type: "stop" };
+  /** `save`: the lane ends because nobody reads, so its views first keep what the next one resumes from (W1-T18574). */
+  | { type: "stop"; save?: true };
 
 /**
  * Build views off the projector thread to preserve projection/heartbeats: a fleet `now` build
@@ -2573,6 +2642,7 @@ export function runReadModelViewWorker(
     if (msg.type === "stop") {
       stopped = true;
       clearTimeout(timer);
+      if (msg.save) ticker?.saveViews();
       ticker?.release();
       return port.close();
     }
@@ -2668,7 +2738,8 @@ export function readModelWorkerLog(post: (message: ReadModelWorkerMessage) => vo
 /** The projector thread's handle on its view thread. */
 export interface ReadModelViewLane {
   catalog(reply: BoardCatalogReply): void;
-  state(instances: ReadModelInstanceState[]): void;
+  /** `views`: the view switches the projector last read, which say what a comparison wake is for (W1-T18498). */
+  state(instances: ReadModelInstanceState[], views?: Record<string, ViewSwitchMode>): void;
   shadow(request: ShadowRequest): void;
   accept(built: SlowLaneBodies): void;
   snapshot(write: SourceSnapshotWrite): void;
@@ -2682,6 +2753,23 @@ export interface ReadModelViewLane {
 
 /** What a read or want did to an idle-ended heavy lane: nothing to restart, a restart, or a failed one the next read retries. */
 export type ReadModelLaneWake = { woke: "none" } | { woke: "restarted" } | { woke: "failed"; error: string };
+
+/** One wake of an ended heavy lane to compare views that nobody reads (W1-T18498). It builds only the units of `views`. */
+interface ComparisonWake {
+  startedAt: number;
+  views: ReadonlySet<string>;
+  /** The handed units no body has come from yet. */
+  unbuilt: Set<string>;
+  /** Each key built in this wake, and whether a comparison of it was made ready since. */
+  keys: Map<string, boolean>;
+  /** Samples offered before their key was built, sent on once it is: the sampler offers a key once a minute. */
+  held: Map<string, ShadowRequest>;
+  cpuMs?: number;
+  /** The largest committed heap any reading saw; readings are taken at each watch and at the end. */
+  peakHeapBytes?: number;
+  unmeasured?: string;
+  reading?: Promise<void>;
+}
 
 /**
  * Relay fast/heavy view threads (solo budget: W1-T5885). Watch each lane's heartbeat; report builds
@@ -2702,8 +2790,8 @@ export function threadViews(opts: {
   interface Lane { name: "fast" | "heavy"; worker?: Worker; deaths: number; respawn?: NodeJS.Timeout; building?: { view: string; instance?: string; since: number; reported: boolean }; holds?: ThreadHoldsSnapshot;
     /** Ended for want of a read (W1-T11937): its units stay its own, unbuilt, until a read restarts it. */
     idle?: boolean;
-    /** When a read restarted it, until its first paint. */
-    wokeAt?: number }
+    /** When a read or a comparison restarted it, until its first paint; `wokeFor` is logged with that paint when it was no plain read. */
+    wokeAt?: number; wokeFor?: string }
   const fast: Lane = { name: "fast", deaths: 0 };
   const heavy: Lane = { name: "heavy", deaths: 0 };
   const other = (lane: Lane): Lane => (lane === fast ? heavy : fast);
@@ -2712,6 +2800,19 @@ export function threadViews(opts: {
   // Each thread between a unit's start and its end: one is never ended for idleness mid-build.
   const busy = new WeakSet<Worker>();
   let lastReadAt = clock.now();
+  let comparison: ComparisonWake | undefined;
+  // W1-T18641: the keys the running heavy thread has built since it started. The fast lane's copy of any other heavy key is an old body.
+  const freshHeavy = new Set<string>();
+  // The requests of samples that were not compared, by key: the next sample brings them, so the traffic bound still counts them.
+  const uncompared = new Map<string, number>();
+  let compareDueAt = lastReadAt + READ_MODEL_COMPARE_EVERY_MS;
+  let viewModes: Record<string, ViewSwitchMode> = {};
+  let status: ReadModelBodyEntry | undefined;
+  const unitOf = (id: string): { view: string; instance?: string } => {
+    const [view, instance] = JSON.parse(id) as [string, string | null];
+    return { view, ...(instance === null ? {} : { instance }) };
+  };
+  const sampleId = (view: string, key: string): string => `${view}\u0000${key}`;
   const reclaim = (lane: Lane, reason: "exit" | "respawn"): void => {
     const survivor = other(lane);
     const count = survivor.name === "fast" ? heavyUnits.size : 0;
@@ -2725,6 +2826,7 @@ export function threadViews(opts: {
     if (selectedRegistryIntent === undefined) delete data.selectedRegistryIntent;
     const spawned = lane === fast ? spawnViews(opts.workerUrl, data) : spawnHeavyViews(opts.workerUrl, data);
     lane.worker = spawned;
+    if (lane === heavy) freshHeavy.clear();
     lane.building = undefined;
     lane.holds = undefined;
     spawned.unref();
@@ -2742,6 +2844,8 @@ export function threadViews(opts: {
         return;
       }
       if (msg.type === "shadow_prepared") {
+        const { view, key, paired } = msg.request;
+        if (lane === heavy && lane.worker === spawned && paired && !paired.legacy.unready && !unreadySources(paired.body.sources)) noteCompared(view, key);
         return fast.worker?.postMessage({ type: "shadow", request: msg.request } satisfies ReadModelViewsInput);
       }
       if (msg.type === "view_lane") {
@@ -2756,27 +2860,41 @@ export function threadViews(opts: {
         if (!heavy.worker && !heavy.respawn && !heavy.idle && !closed) spawnLane(heavy);
         return other(lane).worker?.postMessage({ ...msg, type: "lane" } satisfies ReadModelViewsInput);
       }
-      if (msg.type === "body" && lane === heavy) fast.worker?.postMessage({ type: "peer", entry: msg.entry } satisfies ReadModelViewsInput);
+      if (msg.type === "body" && msg.entry.view === READ_MODEL_STATUS_VIEW) status = msg.entry;
+      if (msg.type === "body" && lane === heavy) {
+        fast.worker?.postMessage({ type: "peer", entry: msg.entry } satisfies ReadModelViewsInput);
+        if (lane.worker === spawned) {
+          freshHeavy.add(sampleId(msg.entry.view, msg.entry.key));
+          noteBuilt(msg.entry);
+        }
+      }
       // A key the heavy lane dropped leaves the fast lane's peer copies too, so a later warming never posts it again.
-      if (msg.type === "drop" && lane === heavy) fast.worker?.postMessage({ type: "peer_drop", view: msg.view, key: msg.key } satisfies ReadModelViewsInput);
+      if (msg.type === "drop" && lane === heavy) {
+        if (lane.worker === spawned) freshHeavy.delete(sampleId(msg.view, msg.key));
+        fast.worker?.postMessage({ type: "peer_drop", view: msg.view, key: msg.key } satisfies ReadModelViewsInput);
+      }
       if (lane.wokeAt !== undefined && lane.worker === spawned && (msg.type === "body" || (msg.type === "view_unit" && msg.phase === "end"))) {
-        opts.log("read_model.view_lane_restarted", { lane: lane.name, firstPaintMs: clock.now() - lane.wokeAt, units: heavyUnits.size });
-        lane.wokeAt = undefined;
+        opts.log("read_model.view_lane_restarted", { lane: lane.name, firstPaintMs: clock.now() - lane.wokeAt, units: heavyUnits.size, ...(lane.wokeFor ? { reason: lane.wokeFor } : {}) });
+        lane.wokeAt = lane.wokeFor = undefined;
       }
       if (msg.type !== "view_unit") return opts.relay(msg);
       if (msg.phase === "start") busy.add(spawned);
       else busy.delete(spawned);
       if (lane.worker !== spawned) return;
       lane.deaths = 0;
+      // A comparison wake past its time ends as its build does, not at the next watch.
+      if (comparison && msg.phase === "end") endIdle();
       lane.building = msg.phase === "start" ? { view: msg.view, ...(msg.instance ? { instance: msg.instance } : {}), since: clock.now(), reported: false } : undefined;
     });
     spawned.on("error", (error) => opts.log("read_model.views_failed", { lane: lane.name, error: String(error?.message ?? error) }));
     spawned.on("exit", (code) => {
       if (lane.worker !== spawned || closed) return;
       lane.worker = undefined;
-      if (lane.wokeAt !== undefined) {
-        // A restart that died before its first paint is left idle: the next read retries it.
-        lane.wokeAt = undefined;
+      if (lane.wokeAt !== undefined || (lane === heavy && comparison)) {
+        // A restart that died before its first paint is left idle: the next read retries it. So is any comparison wake
+        // that died: its units go back to the fast lane only when somebody reads them.
+        lane.wokeAt = lane.wokeFor = undefined;
+        if (lane === heavy) comparison = undefined;
         lane.idle = true;
         return opts.log("read_model.view_lane_restart_failed", { lane: lane.name, code });
       }
@@ -2793,15 +2911,11 @@ export function threadViews(opts: {
       lane.respawn.unref();
     });
   };
-  const endIdle = (): void => {
-    const running = heavy.worker, idleMs = clock.now() - lastReadAt;
-    if (closed || !running || busy.has(running) || idleMs < READ_MODEL_HEAVY_IDLE_MS) return;
-    Object.assign(heavy, { worker: undefined, idle: true, building: undefined, holds: undefined, wokeAt: undefined });
+  /** Asks an ended lane's thread to save and stop. The stop ends it between builds; one that outlives it is terminated, but never mid-build. */
+  const stopThread = (running: Worker): void => {
     let exited = false;
     running.once("exit", () => void (exited = true));
-    running.postMessage({ type: "stop" } satisfies ReadModelViewsInput);
-    opts.log("read_model.view_lane_idle_ended", { lane: heavy.name, idleMs, units: heavyUnits.size });
-    // The stop ends it between builds; a thread that outlives it is terminated, but never mid-build.
+    running.postMessage({ type: "stop", save: true } satisfies ReadModelViewsInput);
     const reap = (): void => {
       if (exited) return;
       if (busy.has(running)) return void setTimeout(reap, READ_MODEL_STOP_WAIT_MS).unref();
@@ -2809,29 +2923,119 @@ export function threadViews(opts: {
     };
     setTimeout(reap, READ_MODEL_STOP_WAIT_MS).unref();
   };
-  const wake = (): ReadModelLaneWake => {
-    lastReadAt = clock.now();
-    if (!heavy.idle || closed) return { woke: "none" };
+  /** Takes the comparison thread's CPU so far and its heap now; one reading is out at a time. A failed one is named on the row, never a zero. */
+  const measure = (running: Worker, wake: ComparisonWake): Promise<void> => wake.reading ??= (async () => {
+    try {
+      const [cpu, heap] = await Promise.all([running.cpuUsage(), running.getHeapStatistics()]);
+      wake.cpuMs = Math.round((cpu.user + cpu.system) / 1_000);
+      wake.peakHeapBytes = Math.max(wake.peakHeapBytes ?? 0, heap.total_heap_size + heap.external_memory);
+      wake.unmeasured = undefined;
+    } catch (error) {
+      // The thread is exiting or gone: the end row carries this reason beside the last good reading, if there was one.
+      wake.unmeasured = String((error as Error)?.message ?? error);
+    } finally {
+      wake.reading = undefined;
+    }
+  })();
+  const endComparison = async (running: Worker, wake: ComparisonWake, row: Record<string, unknown>): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, READ_MODEL_COMPARE_READING_MS); });
+    await Promise.race([measure(running, wake), late]);
+    clearTimeout(timer);
+    if (wake.reading) wake.unmeasured = `no reading within ${READ_MODEL_COMPARE_READING_MS} ms`;
+    stopThread(running);
+    opts.log("read_model.view_lane_idle_ended", { ...row, views: [...wake.views].sort(), keys: wake.keys.size, compared: [...wake.keys.values()].filter(Boolean).length,
+      ...(wake.cpuMs === undefined ? {} : { cpuMs: wake.cpuMs }), ...(wake.peakHeapBytes === undefined ? {} : { peakHeapBytes: wake.peakHeapBytes }),
+      ...(wake.unmeasured === undefined ? {} : { unmeasured: wake.unmeasured }) });
+  };
+  const endIdle = (): void => {
+    const running = heavy.worker, now = clock.now(), idleMs = now - lastReadAt, wake = comparison;
+    if (closed || !running || busy.has(running)) return;
+    const awakeMs = wake ? now - wake.startedAt : 0;
+    const compared = wake !== undefined && wake.unbuilt.size === 0 && [...wake.keys.values()].every(Boolean);
+    // The watch runs every READ_MODEL_SWITCH_RECHECK_MS, so the last check inside the limit ends the wake.
+    if (wake && !compared && awakeMs + READ_MODEL_SWITCH_RECHECK_MS <= READ_MODEL_COMPARE_AWAKE_MS) return void measure(running, wake);
+    if (!wake && idleMs < READ_MODEL_HEAVY_IDLE_MS) return;
+    Object.assign(heavy, { worker: undefined, idle: true, building: undefined, holds: undefined, wokeAt: undefined, wokeFor: undefined });
+    const row = { lane: heavy.name, idleMs, units: heavyUnits.size };
+    if (wake) {
+      comparison = undefined;
+      return void endComparison(running, wake, { ...row, reason: compared ? "compared" : "comparison time limit", awakeMs });
+    }
+    compareDueAt = now + READ_MODEL_COMPARE_EVERY_MS;
+    stopThread(running);
+    opts.log("read_model.view_lane_idle_ended", row);
+  };
+  // Units are handed straight back, due now, so the fast lane keeps its own pace. The fast lane, which holds a
+  // copy of each unit's last body, republishes it as warming until the restarted lane's first paint (W1-T15008).
+  const handHeavy = (ids: Iterable<string>): void => {
+    for (const id of ids) {
+      const unit = unitOf(id);
+      heavy.worker?.postMessage({ type: "lane", ...unit, heavy: true, dueAt: 0 } satisfies ReadModelViewsInput);
+      fast.worker?.postMessage({ type: "warming", ...unit } satisfies ReadModelViewsInput);
+    }
+  };
+  /** Starts the ended heavy lane on `ids`; returns why it could not. */
+  const restartHeavy = (ids: Iterable<string>, wokeFor?: string): string | undefined => {
     try {
       spawnLane(heavy, false);
     } catch (error) {
       const message = String((error as Error)?.message ?? error);
       opts.log("read_model.view_lane_restart_failed", { lane: heavy.name, error: message });
-      return { woke: "failed", error: message };
+      return message;
     }
-    heavy.idle = false;
-    heavy.wokeAt = lastReadAt;
-    // Its units are handed straight back, due now, so the fast lane keeps its own pace. The fast lane, which holds a
-    // copy of each unit's last body, republishes it as warming until the restarted lane's first paint (W1-T15008).
-    for (const id of heavyUnits) {
-      const [view, instance] = JSON.parse(id) as [string, string | null];
-      heavy.worker?.postMessage({ type: "lane", view, ...(instance === null ? {} : { instance }), heavy: true, dueAt: 0 } satisfies ReadModelViewsInput);
-      fast.worker?.postMessage({ type: "warming", view, ...(instance === null ? {} : { instance }) } satisfies ReadModelViewsInput);
+    Object.assign(heavy, { idle: false, wokeAt: clock.now(), wokeFor });
+    handHeavy(ids);
+    return undefined;
+  };
+  const wake = (): ReadModelLaneWake => {
+    lastReadAt = clock.now();
+    if (closed) return { woke: "none" };
+    if (comparison) {
+      // A read takes the lane over: it now holds every unit again, and only the idle window ends it.
+      const { views } = comparison;
+      comparison = undefined;
+      const rest = [...heavyUnits].filter((id) => !views.has(unitOf(id).view));
+      if (rest.length > 0) Object.assign(heavy, { wokeAt: lastReadAt, wokeFor: "read during a comparison" });
+      handHeavy(rest);
+      return { woke: "none" };
     }
-    return { woke: "restarted" };
+    if (!heavy.idle) return { woke: "none" };
+    const error = restartHeavy(heavyUnits);
+    return error === undefined ? { woke: "restarted" } : { woke: "failed", error };
+  };
+  /** W1-T18498: once an hour, starts an ended lane on the units of its sampled views that are not proven ready. It is no read: `lastReadAt` stays. */
+  const compareAsleep = (): void => {
+    const now = clock.now();
+    if (closed || !heavy.idle || now < compareDueAt) return;
+    const ids = [...heavyUnits].filter((id) => {
+      const { view } = unitOf(id);
+      return shadowSampled(viewModes[view]) && shownReadiness({ body: () => status }, view)?.ready !== true;
+    });
+    if (ids.length === 0) return;
+    compareDueAt = now + READ_MODEL_COMPARE_EVERY_MS;
+    if (restartHeavy(ids, "comparison") !== undefined) return;
+    comparison = { startedAt: now, views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map() };
+  };
+  const noteCompared = (view: string, key: string): void => {
+    if (comparison?.keys.has(sampleId(view, key))) comparison.keys.set(sampleId(view, key), true);
+  };
+  /** A comparison wake built `entry`: its unit is no longer awaited, and a sample held for its key is sent on. */
+  const noteBuilt = (entry: ReadModelBodyEntry): void => {
+    if (comparison === undefined || !comparison.views.has(entry.view)) return;
+    const id = sampleId(entry.view, entry.key), instance = new URLSearchParams(entry.key).get("instance");
+    for (const unit of comparison.unbuilt) {
+      const handed = unitOf(unit);
+      if (handed.view === entry.view && (handed.instance === undefined || handed.instance === instance)) comparison.unbuilt.delete(unit);
+    }
+    if (!comparison.keys.has(id)) comparison.keys.set(id, false);
+    const held = comparison.held.get(id);
+    comparison.held.delete(id);
+    if (held) send({ type: "shadow-prepare", request: held }, [heavy]);
   };
   const stopWatch = (opts.every ?? everyUnref)(() => {
     endIdle();
+    compareAsleep();
     for (const lane of [fast, heavy]) {
       const building = lane.building;
       if (!building || building.reported || clock.now() - building.since < READ_MODEL_STALL_MS) continue;
@@ -2845,13 +3049,29 @@ export function threadViews(opts: {
   spawnLane(fast);
   return {
     catalog: (reply) => send(reply),
-    state: (instances) => send({ type: "state", instances }),
+    state: (instances, modes) => {
+      if (modes) viewModes = modes;
+      send({ type: "state", instances });
+    },
     shadow: (request) => {
       const instance = new URLSearchParams(request.key).get("instance") ?? undefined;
       const owner = heavyUnits.has(JSON.stringify([request.view, undefined]))
         || heavyUnits.has(JSON.stringify([request.view, instance])) ? heavy : fast;
       const prepare = owner === heavy && request.legacy === undefined && request.paired === undefined;
-      send({ type: prepare ? "shadow-prepare" : "shadow", request }, [prepare ? heavy : fast]);
+      const id = sampleId(request.view, request.key);
+      if (prepare && comparison?.views.has(request.view) && !comparison.keys.has(id)) {
+        const before = comparison.held.get(id);
+        return void comparison.held.set(id, { ...request, requests: request.requests + (before?.requests ?? 0) });
+      }
+      // W1-T18641: with no thread there is no fresh body, and serve's own legacy side would be compared with the fast lane's old copy.
+      if (owner === heavy && request.paired === undefined && (!heavy.worker || (!prepare && !freshHeavy.has(id)))) {
+        if (request.requests > 0) uncompared.set(id, (uncompared.get(id) ?? 0) + request.requests);
+        return;
+      }
+      if (request.legacy && !request.legacy.unready) noteCompared(request.view, request.key);
+      const requests = request.requests + (uncompared.get(id) ?? 0);
+      uncompared.delete(id);
+      send({ type: prepare ? "shadow-prepare" : "shadow", request: { ...request, requests } }, [prepare ? heavy : fast]);
     },
     accept: (built) => send({ type: "bodies", built }, [fast]),
     snapshot: (write) => send({ type: "snapshot", snapshot: write }),
@@ -2987,7 +3207,7 @@ export function runReadModelWorker(
       if (dailyOwnershipKey !== ownershipKey) { dailyOwnershipEpoch++; dailyOwnershipKey = ownershipKey; }
       slowLane?.views(m.switches.views);
       slowLane?.lease(m.instances[0]?.lease === "held", owned, dailyOwnershipEpoch);
-      views.state(m.instances);
+      views.state(m.instances, m.switches.views);
     }
     port.postMessage(m);
   };
@@ -3061,7 +3281,7 @@ export function runReadModelWorker(
       slowLane?.catalog(msg);
       return void views.catalog(msg);
     }
-    if (answerThreadHeaps(port, msg, threads, views.holdsOf)) return;
+    if (answerThreadHeaps(port, msg, threads, views.holdsOf, systemClock, isMainThread ? ownHeapReading : undefined)) return;
     if (msg.type === "shadow") return void views.shadow(msg as unknown as ShadowRequest);
     if (msg.type === "want") return void views.want((msg as unknown as { view: string }).view, (msg as unknown as { key: string }).key);
     if (msg.type === "read") {
@@ -3213,6 +3433,8 @@ export interface ReadModelWorkerHandle {
   shadow(request: ShadowRequest): void;
   /** W1-T17589: asks the read-model child process to profile its threads and log one serve.thread_profile row. */
   threadProfile?(reason: string): void;
+  /** W1-T18664: the read-model child process's memory; undefined while the worker is a thread, whose heaps serve reads as its own. */
+  processMemory?(): Promise<ChildProcessMemory | undefined>;
   /** Asks the worker to materialize a key of an on-demand view (view-demand.ts); false when no worker is running to ask. */
   want?(view: string, key: string): boolean;
   /** While started, offers `sample` every key of each view switched `shadow` or `auto` on each switch recheck; its throttle keeps one per sample period. */
@@ -3382,6 +3604,8 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
   // last handed to it.
   let stopReceipt: string | undefined;
   let sentToken: string | undefined;
+  /** W1-T18664: how the running child is asked for its memory. */
+  let readProcessMemory: (() => Promise<ChildProcessMemory>) | undefined;
   // W1-T13683: the environment switch, or else switches.json's `process`; one row names which.
   const processMode = readModelProcessMode(process.env, readModelSwitchesPath(opts.stateDir));
   opts.log?.(READ_MODEL_PROCESS_MODE_STEP, processMode);
@@ -3573,7 +3797,12 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       const { signal: _signal, ...plain } = data;
       const launched = (opts.fork ?? forkWorkerEntry)(import.meta.url, [READ_MODEL_PROCESS_CHILD_ARG],
         { execArgv: [...process.execArgv], serialization: "advanced", stdio: ["ignore", "inherit", "inherit", "ipc"] }, { override: opts.workerUrl });
-      spawned = childPort(launched.child);
+      const port = childPort(launched.child);
+      spawned = port;
+      const asker = threadHeapsAsker((request) => port.postMessage(request));
+      heapAnswer = asker.settle;
+      const pid = launched.child.pid;
+      readProcessMemory = pid === undefined ? undefined : () => readChildProcessMemory({ name: "read-model", pid, ask: asker.ask });
       sentToken = undefined;
       launched.child.send({ type: "init", data: plain, stopReceipt } as never);
       signal = undefined;
@@ -3614,6 +3843,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       if (worker === spawned) stopPlanForward();
       if (worker !== spawned || stopping) return;
       worker = undefined;
+      readProcessMemory = undefined;
       deaths++;
       const delayMs = Math.min((opts.tickMs ?? READ_MODEL_TICK_MS) * 2 ** deaths, READ_MODEL_MAX_BACKOFF_MS);
       opts.log?.("read_model.worker_exited", { code, deaths, respawnInMs: delayMs });
@@ -3714,6 +3944,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
     },
     shadow: (request) => worker?.postMessage({ type: "shadow", ...request }),
     // W1-T17589: only the child process answers; a worker thread is profiled with the generation that holds it.
+    processMemory: async () => worker ? readProcessMemory?.() : undefined,
     threadProfile: (reason) => worker?.postMessage({ type: READ_MODEL_THREAD_PROFILE_MESSAGE, reason }),
     want: (view, key) => {
       if (!worker) return false;

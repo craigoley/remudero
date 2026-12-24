@@ -14,6 +14,9 @@
  *     that escape: defer callers stay due; wait callers remain cancellable by their caller's existing deadline.
  * PRIORITY: waiting starts in one process are evaluated one at a time, highest class weight times aged wait first
  *   (host-memory-priority.ts `rankDemand`), so an older build eventually outranks a newer review and nothing starves.
+ *   A start that leaves the line wakes those behind it (W1-T18116), so the next is evaluated at once and not when its own
+ *   back-off ends. The one that left is already counted: its reservation was read back from the ledger before it left.
+ *   A busy admission lock is another process's one evaluation, so it is tried again within {@link LOCK_RETRY}.
  * FAIL-OPEN AND NAMED: an error admits the start and writes memory_budget.enforce_error; it never holds work hostage.
  *
  * PER CLASS (operator 2026-10-14): `sweep.hostMemoryBudget.classModes` overrides `mode` for one worker class, so garden
@@ -83,6 +86,9 @@ export const MEMORY_ADMISSION_STARVATION_MS = 60 * 60_000;
 /** PROPOSAL (an operator decision): the longest silence a held streak survives, so a daemon restart (10-19: daemon.start
  *  to boot_gate.opened in 7-11 min) keeps its clock while a class that stopped asking starts a new one. */
 export const MEMORY_ADMISSION_HELD_GAP_MS = 20 * 60_000;
+/** W1-T18464: how long a class must have had no start but the starvation rung's before its streak is alerted. The streak's
+ *  clock is its OLDEST waiter's, so it runs on while younger starts of the class get through. */
+export const MEMORY_ADMISSION_ALERT_QUIET_MS = MEMORY_ADMISSION_STARVATION_MS;
 /** Per class, since when its starts have been held, beside the ledger: the starvation clock's restart seed. */
 export const MEMORY_ADMISSION_HELD_FILE = "memory-admission-held.json";
 
@@ -104,17 +110,19 @@ function chargeLiveFixSwap(inputs: ShadowInputs): ShadowInputs {
 
 /** W1-T15116: charge each live review only for the part of its learned peak not already present in memory.current.
  * Residents are keyed by the review process pid, so unrelated review-class trees cannot reduce this charge. A review
- * without its own readable tree keeps its full learned peak charged. `measured` counts the reviews whose own RSS was
+ * without its own readable tree keeps its full learned peak charged. A review inside the daemon is given as the list of
+ * processes it started (W1-T18465): what they hold together is what it has already used. `measured` counts the reviews whose own RSS was
  * read, and `measuredMib` is that RSS: already inside memory.current, so it is never charged a second time. */
 export function reviewAdmissionCharge(
-  reviewPids: readonly (number | undefined)[],
+  reviewPids: readonly (number | readonly number[] | undefined)[],
   estimateMib: number,
   residents: readonly { pid: number; mib: number }[] | undefined,
 ): { chargeMib: number; measured: number; measuredMib: number } {
   const byPid = new Map((residents ?? []).map((resident) => [resident.pid, resident.mib]));
   const out = { chargeMib: 0, measured: 0, measuredMib: 0 };
-  for (const pid of reviewPids) {
-    const resident = pid === undefined ? undefined : byPid.get(pid);
+  for (const pids of reviewPids) {
+    const read = [pids ?? []].flat().flatMap((pid) => byPid.get(pid) ?? []);
+    const resident = read.length === 0 ? undefined : read.reduce((sum, mib) => sum + mib, 0);
     if (resident !== undefined) {
       out.measured += 1;
       out.measuredMib += resident;
@@ -236,7 +244,7 @@ function remeasurable(failure: ValidationFailure): boolean {
 }
 
 /** The k-th wait: base * 2^k, at most max, spread by +/- jitter so waiting instances do not re-read in lockstep. Pure. */
-export function backoffMs(attempt: number, random: number, schedule: typeof ADMISSION_BACKOFF = ADMISSION_BACKOFF): number {
+export function backoffMs(attempt: number, random: number, schedule: { baseMs: number; maxMs: number; jitter: number } = ADMISSION_BACKOFF): number {
   const raw = Math.min(schedule.maxMs, schedule.baseMs * 2 ** Math.max(0, attempt));
   return Math.round(raw * (1 + schedule.jitter * (2 * random - 1)));
 }
@@ -274,8 +282,8 @@ export interface AdmissionRequest {
   /** A "defer" caller's own pass cadence, and when it was last due if this process has not asked before (a restart).
    *  The due time seeds the streak at this process's first observed deferral, never a first ask's admission. */
   deferral?: { cadenceMs: number; cadenceBasis: "measured" | "carried" | "scheduled"; samples?: number; dueSinceMs?: number };
-  /** W1-T15397: the run child's lane (run-child-reservation.ts passes it), so the distance-to-merge shadow row names
-   *  which advisory lane held a place. Decides nothing. */
+  /** W1-T15397: the lane that asks (run-child-reservation.ts and spawnWorker pass it), so the distance-to-merge shadow row
+   *  and every queue, wait and admit row name which advisory lane held a place. Decides nothing. */
   lane?: string;
   /** W1-T17259: wait in the queue under this class's weight. The reservation, estimate and mode stay `workerClass`'s. */
   rankAs?: WorkerClass;
@@ -300,6 +308,7 @@ export interface AdmissionPorts extends ShadowMemoryPorts {
   /** Raises the starvation streak's one host alert: the sink run-task installs (the escalation spool the daemon
    *  drains, host-escalation-spool.ts `spoolingStarvationAlert`). */
   alert: (root: string, alert: StarvationAlert) => void;
+  clearAlert: (root: string, identity: Pick<StarvationAlert, "taskId" | "summary">, comment: string) => void;
 }
 
 /** The starvation streak's host alert, shaped as an escalation (escalate.ts `Escalation`) without importing it, so the
@@ -316,10 +325,12 @@ export interface StarvationAlert {
 }
 
 let installedAlert: AdmissionPorts["alert"] | undefined;
+let installedClearAlert: AdmissionPorts["clearAlert"] | undefined;
 
-/** run-task.ts installs the host-alert sink once per process; a process without one names the alert unraised. */
-export function installStarvationAlertSink(sink: AdmissionPorts["alert"] | undefined): void {
+/** run-task.ts installs the host-alert sinks once per process. */
+export function installStarvationAlertSink(sink: AdmissionPorts["alert"] | undefined, clear?: AdmissionPorts["clearAlert"]): void {
   installedAlert = sink;
+  installedClearAlert = clear;
 }
 
 export type ValidationWorkerClass = Extract<WorkerClass, "test" | "check-proof" | "push-gate">;
@@ -344,6 +355,9 @@ interface AdmissionEvaluation {
   agedBlock?: AgedBlock; ownTail?: OwnTailRung;
   validationFailure?: ValidationFailure; validationBasis?: ValidationClassEstimate;
   starvation?: StarvationState;
+  clearAlertStatus?: string;
+  /** The class's longest-held start, past the starvation bound, when another was admitted on any tier but starvation. */
+  starved?: Waiter;
 }
 /** The starvation rung's reading in one evaluation: why it did not admit, the class's clock, and the alert's fate. */
 interface StarvationState { block?: StarvationBlock; sinceMs: number; seeded: boolean; alert?: string }
@@ -388,10 +402,21 @@ function validationSnapshot(request: AdmissionRequest, root: string, ports: Admi
   return { inputs, issues, basis };
 }
 
+/** W1-T18116: the wait before a busy admission lock is tried again. The holder keeps it for one evaluation, not for a
+ *  memory shortfall, so this neither doubles nor advances the back-off. The spread keeps the daemons out of lockstep. */
+export const LOCK_RETRY = { baseMs: 600, maxMs: 600, jitter: 0.5 } as const;
+/** The least time the starts behind an errored one stay back. Its caller claims memory after it gets the outcome, in the
+ *  same run of this process's event loop, so no timer here can fire before that claim, however late it lands. */
+export const UNCLAIMED_LEAVE_MS = 1_000;
+
 interface Waiter {
   instance: string;
   workerClass: WorkerClass;
+  /** Set while this start sleeps behind another one: ends that sleep, and says how long to stay back. */
+  wake?: (stayBackMs: number) => void;
   waitingSinceMs: number;
+  /** W1-T18464: the run this start is for, so a row can name the one that is starving. */
+  runId?: string;
   /** W1-T15397: reported on the distance-to-merge shadow row only. */
   lane?: string;
   rankAs?: WorkerClass;
@@ -416,6 +441,12 @@ const ownTailRunning = new Map<string, string>();
 const starvationRunning = new Map<string, string>();
 /** Per (state root, class), the held-since of the streak this process raised its alert for. */
 const starvationAlerted = new Map<string, number>();
+/** W1-T18464: per (state root, class), when this process last admitted a start of it, on any tier but starvation,
+ *  while a hold of the class was known. */
+const classLastStarted = new Map<string, number>();
+/** W1-T18464: per (state root, class), whether the record already held a hold when this process first looked, and no start
+ *  has got through since. */
+const holdCarried = new Map<string, boolean>();
 
 export function resetMemoryAdmissionStateForTests(): void {
   waiting.length = 0;
@@ -424,6 +455,8 @@ export function resetMemoryAdmissionStateForTests(): void {
   ownTailRunning.clear();
   starvationRunning.clear();
   starvationAlerted.clear();
+  classLastStarted.clear();
+  holdCarried.clear();
 }
 
 /** Deferral streaks open in this process, for diagnostics and tests. */
@@ -455,7 +488,7 @@ interface OwnTailRung {
   startTailMib: number;
   otherClaimsChargedMib: number;
   /** MemAvailable less the daemons' typical growth, the cold-start reserve, every typical claim, every validating tree's
-   *  tail (W1-T14155) and the margin. */
+   *  tail (W1-T14155), the room kept for a waiting merge check and the margin. */
   typicalHeadroomMib: number | null;
 }
 
@@ -464,7 +497,8 @@ function ownTailRung(root: string, inputs: ShadowInputs, verdict: ShadowVerdict,
   const n = verdict.numbers;
   const startTypicalMib = Math.min(inputs.start.typicalMib ?? inputs.start.estimateMib, inputs.start.estimateMib);
   const typicalHeadroomMib = n.memAvailableMib === null ? null
-    : n.memAvailableMib - n.daemonGrowthTypicalMib - n.coldStartReserveMib - n.hostTypicalMib - n.validatingTailsMib - n.marginMib;
+    : n.memAvailableMib - n.daemonGrowthTypicalMib - n.coldStartReserveMib - n.hostTypicalMib - n.validatingTailsMib
+      - (n.staticWorkWaitingMib ?? 0) - n.marginMib;
   const rung: OwnTailRung = { startTypicalMib, startTailMib: n.hostTailMib,
     otherClaimsChargedMib: Math.max(0, n.hostTypicalMib - startTypicalMib), typicalHeadroomMib };
   const blocked = (block: OwnTailBlock): OwnTailRung => ({ ...rung, block });
@@ -493,13 +527,17 @@ function ownTailRung(root: string, inputs: ShadowInputs, verdict: ShadowVerdict,
 
 /** One class's held streak as the record beside the ledger keeps it. */
 export interface HeldRecord {
-  since: number;
+  since?: number;
   /** The last time a process of this instance saw the class held: a restart continues the streak only near it. */
-  last: number;
+  last?: number;
   /** The streak's one host alert was raised. */
   alerted?: true;
+  /** The recovery comment awaiting withdrawal, kept even when the hold clock ends. */
+  pendingClear?: string;
   /** The reservation of the streak's latest starvation start, so a restarted process still admits one at a time. */
   starvation?: string;
+  /** W1-T18464: when a start of the class last got through during a hold, so a restart alerts no sooner. */
+  started?: number;
 }
 type HeldStore = Partial<Record<WorkerClass, HeldRecord>>;
 
@@ -516,9 +554,14 @@ function readHeld(ports: Pick<AdmissionPorts, "readFile">, root: string): { stor
   if (typeof parsed !== "object" || parsed === null) return { store };
   for (const [workerClass, raw] of Object.entries(parsed as Record<string, unknown>)) {
     const r = raw as Partial<HeldRecord> | null;
-    if (!r || !Number.isFinite(r.since) || !Number.isFinite(r.last)) continue;
-    store[workerClass as WorkerClass] = { since: r.since!, last: r.last!, ...(r.alerted === true ? { alerted: true } : {}),
-      ...(typeof r.starvation === "string" ? { starvation: r.starvation } : {}) };
+    if (!r) continue;
+    const hasClock = Number.isFinite(r.since) && Number.isFinite(r.last);
+    const pendingClear = r.alerted === true && typeof r.pendingClear === "string" ? r.pendingClear : undefined;
+    const started = Number.isFinite(r.started) ? { started: r.started } : undefined;
+    if (!hasClock && pendingClear === undefined && started === undefined) continue;
+    store[workerClass as WorkerClass] = { ...(hasClock ? { since: r.since, last: r.last } : {}),
+      ...(r.alerted === true ? { alerted: true } : {}), ...(pendingClear === undefined ? {} : { pendingClear }),
+      ...(typeof r.starvation === "string" ? { starvation: r.starvation } : {}), ...started };
   }
   return { store };
 }
@@ -539,14 +582,29 @@ function writeHeld(ports: Pick<AdmissionPorts, "writeFile">, root: string, store
 function classHeldSince(root: string, workerClass: WorkerClass, record: HeldRecord | undefined, now: number): { sinceMs: number; seeded: boolean } {
   const own = [...waiting, ...streaks.values()].filter(w => w.instance === root && w.workerClass === workerClass)
     .reduce((min, w) => Math.min(min, w.waitingSinceMs), now);
-  const fresh = record !== undefined && now - record.last <= MEMORY_ADMISSION_HELD_GAP_MS && record.since < own;
-  return fresh ? { sinceMs: record.since, seeded: true } : { sinceMs: own, seeded: false };
+  if (record?.since !== undefined && record.last !== undefined &&
+      now - record.last <= MEMORY_ADMISSION_HELD_GAP_MS && record.since < own) {
+    return { sinceMs: record.since, seeded: true };
+  }
+  return { sinceMs: own, seeded: false };
 }
 
 /** The class's queued work in this process: starts waiting now and deferral streaks still open, the asker's excluded. */
 function classQueue(root: string, workerClass: WorkerClass, key: string): { waiting: number; deferred: number } {
   const ofClass = (w: Waiter): boolean => w.instance === root && w.workerClass === workerClass;
   return { waiting: waiting.filter(ofClass).length, deferred: [...streaks].filter(([k, w]) => k !== key && ofClass(w)).length };
+}
+
+/** W1-T18464: the class's longest-held other start here, waiting or deferred, or undefined when none is. */
+function oldestHeld(root: string, workerClass: WorkerClass, key: string, self: Waiter): Waiter | undefined {
+  return [...waiting.filter(w => w !== self), ...[...streaks].filter(([k]) => k !== key).map(([, streak]) => streak)]
+    .filter(w => w.instance === root && w.workerClass === workerClass)
+    .reduce<Waiter | undefined>((oldest, w) => oldest === undefined || w.waitingSinceMs < oldest.waitingSinceMs ? w : oldest, undefined);
+}
+
+/** A held start as a row names it. */
+function heldRow(held: Waiter, now: number): Record<string, unknown> {
+  return { run_id: held.runId ?? null, held_since: fixedClock(held.waitingSinceMs).iso(), held_ms: now - held.waitingSinceMs };
 }
 
 /** Whether the starvation rung admits this shortfall, or why not. Pure but for this process's starvation start. */
@@ -570,15 +628,22 @@ function holdersOf(verdict: ShadowVerdict): string[] {
   return unreserved === null ? trees : [...trees, `container memory no reservation accounts for (daemon, gardens) ${Math.round(unreserved)} MiB`];
 }
 
+/** The raise and withdrawal use the same spool key for this worker class. */
+function starvationAlertIdentity(workerClass: WorkerClass): Pick<StarvationAlert, "taskId" | "summary"> {
+  return {
+    taskId: "MEMORY-BUDGET",
+    summary: `memory budget: ${workerClass} starts held past ${MEMORY_ADMISSION_STARVATION_MS / 60_000} min on soft reasons`,
+  };
+}
+
 /** The streak's one host alert. */
 export function starvationEscalation(input: { workerClass: WorkerClass; root: string; sinceMs: number; heldMs: number;
   queue: { waiting: number; deferred: number }; reasons: readonly string[]; holders: readonly string[]; swapInBasis: string | null }): StarvationAlert {
   const minutes = Math.round(input.heldMs / 60_000);
   return {
     class: "BLOCKED",
-    taskId: "MEMORY-BUDGET",
+    ...starvationAlertIdentity(input.workerClass),
     runId: `memory-budget-starvation-${input.workerClass}`,
-    summary: `memory budget: ${input.workerClass} starts held past ${MEMORY_ADMISSION_STARVATION_MS / 60_000} min on soft reasons`,
     detail: `Every ${input.workerClass} start on ${input.root} has been held since ${fixedClock(input.sinceMs).iso()} ` +
       `(${minutes} min) with work queued (${input.queue.waiting} waiting, ${input.queue.deferred} deferred). Reasons: ` +
       `${input.reasons.join(", ")}. The starvation rung now admits one ${input.workerClass} start at a time past them; ` +
@@ -591,6 +656,30 @@ export function starvationEscalation(input: { workerClass: WorkerClass; root: st
     recommendation: "let the starvation rung run",
     consequence: `${input.workerClass} work is admitted one start at a time while the soft reasons persist`,
   };
+}
+
+/** Sleep `ms`, or until a start ahead leaves the line. Returns how long to stay back then, undefined if it slept it out.
+ *  The unfinished timer is cancelled, so an ended wait never keeps the process alive. */
+async function sleepBehind(waiter: Waiter, ms: number, sleep: AdmissionPorts["sleep"], signal?: AbortSignal): Promise<number | undefined> {
+  const timer = new AbortController();
+  const cancel = (): void => timer.abort();
+  let stayBackMs: number | undefined;
+  const woken = new Promise<void>(resolve => {
+    waiter.wake = stayBack => { stayBackMs = stayBack; resolve(); };
+    timer.signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    if (signal?.aborted !== true) await Promise.race([sleep(ms, timer.signal), woken]);
+    return stayBackMs;
+  } catch (error) {
+    if (timer.signal.aborted) return stayBackMs; // Our own cancellation: the loop reads the caller's signal next.
+    throw error;
+  } finally {
+    waiter.wake = undefined;
+    signal?.removeEventListener("abort", cancel);
+    timer.abort();
+  }
 }
 
 /** Starts waiting in this process right now, for diagnostics and tests. */
@@ -609,6 +698,10 @@ function defaultAdmissionPorts(): AdmissionPorts {
     alert: (root, alert) => {
       if (installedAlert === undefined) throw new Error("no host-alert sink installed in this process");
       installedAlert(root, alert);
+    },
+    clearAlert: (root, identity, comment) => {
+      if (installedClearAlert === undefined) throw new Error("no host-alert clear sink installed in this process");
+      installedClearAlert(root, identity, comment);
     },
   };
 }
@@ -654,7 +747,7 @@ function admissionLoop(request: ValidationAdmissionRequest, ports: AdmissionPort
 async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, validation?: ValidationPorts): Promise<AdmissionOutcome | ValidationAdmissionOutcome> {
   let ledgerPath: string | undefined;
   const base = { run_id: request.runId ?? "memory-budget-enforce", task_id: request.taskId ?? "MEMORY-BUDGET",
-    ...(request.rankAs === undefined ? {} : { rank_as: request.rankAs }) };
+    lane: request.lane ?? "unnamed", rank_as: request.rankAs ?? request.workerClass };
   const write = (row: { step: string } & Record<string, unknown>): void => {
     try {
       if (ledgerPath !== undefined) ports.write?.(ledgerPath, { ...base, ...row });
@@ -671,8 +764,11 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
   let startedAt: number | undefined;
   let finishQueueObservation: (() => void) | undefined;
   let attempt = 0;
+  /** The back-offs slept out in full: what lengthens the next one and lets an uncertain verdict through. */
+  let backoffs = 0;
   let lastAt: number | undefined;
   let validationRoot: string | undefined;
+  let unclaimed = false;
   const effects: { psiMark: ValidationPsiMark } = { psiMark: { kind: "not-attempted" } };
   const refuse = (failure: ValidationFailure): Extract<ValidationAdmissionOutcome, { kind: "not-started" }> => {
     let cleanup: Extract<ValidationAdmissionOutcome, { kind: "not-started" }>['cleanup'] = "none";
@@ -719,7 +815,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
     const since = open?.waitingSinceMs ?? Math.min(startedAt, request.sinceMs ?? startedAt);
     const askedSince = open?.askedSinceMs ?? startedAt;
     const seededSince = open === undefined && due !== undefined ? Math.min(startedAt, due) : undefined;
-    waiter = { instance: root, workerClass: request.workerClass, waitingSinceMs: since,
+    waiter = { instance: root, workerClass: request.workerClass, waitingSinceMs: since, runId,
       ...(typeof request.lane === "string" && request.lane ? { lane: request.lane } : {}),
       ...(request.rankAs === undefined ? {} : { rankAs: request.rankAs }) };
     waiting.push(waiter);
@@ -779,6 +875,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
     const waitedByReason: Record<string, number> = {};
     for (;;) {
       if (request.signal?.aborted) return abandoned();
+      let lockBusy = false;
       const now = clock.now();
       lastAt = now;
       const ranked = rankDemand(waiting, ports.priorityPolicy(), now);
@@ -805,7 +902,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
       if (validation && request.signal?.aborted) return abandoned();
       if (head === waiter) {
         try {
-          const { inputs, verdict, tier, admitAs, agedBlock, ownTail, validationFailure, validationBasis, starvation } = ports.withLock<AdmissionEvaluation>(() => {
+          const { verdict, tier, admitAs, agedBlock, ownTail, validationFailure, validationBasis, starvation, clearAlertStatus, starved } = ports.withLock<AdmissionEvaluation>(() => {
             const strict = validation ? validationSnapshot(request, root, ports, validation, policy) : undefined;
             const validationBasis = strict?.basis;
             let validationFailure: ValidationFailure | undefined;
@@ -830,7 +927,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             const admitAs: AdmissionTier | "nothing-to-wait-for" | "aged" | "own-tail" | "starvation" | undefined = validation
               ? validationFailure === undefined && tier === "fits" ? "fits" : undefined
               : tier === "fits" ? "fits"
-              : tier === "uncertain" && attempt > 0 ? "uncertain"
+              : tier === "uncertain" && backoffs > 0 ? "uncertain"
                 : tier === "shortfall" && !reservedWorkRunning(inputs) && observedMemoryShortfall(verdict) === undefined
                   ? "nothing-to-wait-for"
                   : defers && tier === "shortfall" && agedBlock === undefined ? "aged"
@@ -867,11 +964,12 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             }
             if (admitAs === "starvation") {
               const alreadyAlerted = record?.alerted === true || starvationAlerted.has(classKey);
-              let alert = "already-raised";
-              if (!alreadyAlerted) {
+              const lastStarted = Math.max(classLastStarted.get(classKey) ?? -Infinity, record?.started ?? -Infinity);
+              let alert = alreadyAlerted ? "already-raised" : "class-started-lately";
+              if (!alreadyAlerted && now - lastStarted >= MEMORY_ADMISSION_ALERT_QUIET_MS) {
                 try {
-                  ports.alert(root, starvationEscalation({ workerClass: request.workerClass, root, sinceMs: clock.sinceMs,
-                    heldMs: now - clock.sinceMs, queue: classQueue(root, request.workerClass, key), reasons: verdict.reasons,
+                  ports.alert(root, starvationEscalation({ workerClass: request.workerClass, root, sinceMs: Math.max(clock.sinceMs, lastStarted),
+                    heldMs: now - Math.max(clock.sinceMs, lastStarted), queue: classQueue(root, request.workerClass, key), reasons: verdict.reasons,
                     holders: holdersOf(verdict), swapInBasis: verdict.numbers.swapInBasis }));
                   alert = "raised";
                   starvationAlerted.set(classKey, clock.sinceMs);
@@ -885,30 +983,65 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             // The held record: a class held is stamped (its clock and the time it was last seen held), every class still
             // queued here is refreshed with it, and a start admitted on any other tier ends its class's streak.
             const ended = admitAs !== undefined && admitAs !== "starvation";
-            if (!validation && (tier === "shortfall" || (ended && record !== undefined))) {
+            const oldest = ended && !validation ? oldestHeld(root, request.workerClass, key, waiter!) : undefined;
+            const passedOver = oldest !== undefined && oldest.waitingSinceMs < now ? oldest : undefined;
+            // With nothing of the class left waiting its hold is over, so the next one alerts as before. A hold an earlier
+            // process recorded an hour ago or more may still have a start this one has not heard from, which asks again with
+            // its own old clock.
+            if (!holdCarried.has(classKey)) holdCarried.set(classKey, record?.since !== undefined);
+            const keepStarted = ended && !validation && (passedOver !== undefined ||
+              (holdCarried.get(classKey) === true && record?.since !== undefined && now - record.since >= MEMORY_ADMISSION_STARVATION_MS) ||
+              (record?.started !== undefined && now - record.started < MEMORY_ADMISSION_ALERT_QUIET_MS));
+            const started = keepStarted ? { started: now } : undefined;
+            if (keepStarted) classLastStarted.set(classKey, now);
+            if (ended && !validation) holdCarried.set(classKey, false);
+            const starved = passedOver !== undefined && now - passedOver.waitingSinceMs >= MEMORY_ADMISSION_STARVATION_MS ? passedOver : undefined;
+            const raisedSince = starvationAlerted.get(classKey) ?? (record?.alerted ? record.since : undefined);
+            const updateHeldClocks = tier === "shortfall" || (ended && record?.since !== undefined);
+            let clearAlertStatus: string | undefined;
+            if (!validation && (updateHeldClocks || (ended && (keepStarted || record?.pendingClear !== undefined || raisedSince !== undefined)))) {
               const store = { ...held.store };
               if (ended) {
-                delete store[request.workerClass];
-                starvationAlerted.delete(classKey);
+                if (started !== undefined) store[request.workerClass] = started;
+                else delete store[request.workerClass];
+                let comment = record?.pendingClear;
+                if (comment === undefined && raisedSince !== undefined) {
+                  comment = `The memory admission starvation hold for ${request.workerClass} ended when a start was admitted on the ${admitAs} tier ` +
+                    `(held_since=${fixedClock(raisedSince).iso()}, held_ms=${now - raisedSince}). Closing automatically.`;
+                }
+                if (comment !== undefined) {
+                  try {
+                    ports.clearAlert(root, starvationAlertIdentity(request.workerClass), comment);
+                    starvationAlerted.delete(classKey);
+                    clearAlertStatus = "cleared";
+                  } catch (error) {
+                    clearAlertStatus = `clear-failed: ${reasonOf(error)}`;
+                    store[request.workerClass] = { alerted: true, pendingClear: comment, ...started };
+                  }
+                }
               } else {
                 store[request.workerClass] = { since: clock.sinceMs, last: now,
                   ...(record?.alerted === true || starvationAlerted.has(classKey) ? { alerted: true as const } : {}),
-                  ...(starvationRunning.has(classKey) ? { starvation: starvationRunning.get(classKey)! } : {}) };
+                  ...(record?.pendingClear === undefined ? {} : { pendingClear: record.pendingClear }),
+                  ...(starvationRunning.has(classKey) ? { starvation: starvationRunning.get(classKey)! } : {}),
+                  ...(record?.started === undefined ? {} : { started: record.started }) };
               }
-              for (const other of new Set([...waiting, ...streaks.values()].filter(w => w.instance === root).map(w => w.workerClass))) {
-                if (other === request.workerClass) continue;
-                const otherClock = classHeldSince(root, other, store[other], now);
-                store[other] = { ...store[other], since: otherClock.sinceMs, last: now };
+              if (updateHeldClocks) {
+                for (const other of new Set([...waiting, ...streaks.values()].filter(w => w.instance === root).map(w => w.workerClass))) {
+                  if (other === request.workerClass) continue;
+                  const otherClock = classHeldSince(root, other, store[other], now);
+                  store[other] = { ...store[other], since: otherClock.sinceMs, last: now };
+                }
               }
               writeHeld(ports, root, store, held.unread);
             }
-            return { inputs, verdict, tier, admitAs, agedBlock, ownTail, validationFailure, validationBasis, starvation };
+            return { inputs, verdict, tier, admitAs, agedBlock, ownTail, validationFailure, validationBasis, starvation, clearAlertStatus, starved };
           });
           // W1-T15397: the shadow row is written only once this step's decision is made, so its append (which can rotate the
           // ledger) never changes the evidence the decision it shadows reads.
           observeDistanceRank(ranked, now);
           if (validation && request.signal?.aborted) return abandoned();
-          if (validationFailure && !(attempt === 0 && remeasurable(validationFailure))) return refuse(validationFailure);
+          if (validationFailure && !(backoffs === 0 && remeasurable(validationFailure))) return refuse(validationFailure);
           // Otherwise only the pressure window was missing: this evaluation just recorded the sample it lacked, so it waits
           // one back-off and the same strict check reads a measured window. It waits for evidence; it never admits without it.
           lastKey = verdict.reasons.join("+") || tier;
@@ -926,6 +1059,8 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
           if (admitAs !== undefined) {
             const streak = streaks.get(key);
             if (defers) streaks.delete(key);
+            // W1-T18464: a start that got through while another of its class starves pages nobody, so its row names that one.
+            const alert = { ...(clearAlertStatus === undefined ? {} : { alert: clearAlertStatus }), ...(starved === undefined ? {} : { starved: heldRow(starved, now) }) };
             if (admitAs === "aged") {
               // The queueing wait this process observed, apart from the age a restart seed carried into the streak.
               const waitedMs = now - askedSince;
@@ -933,25 +1068,26 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
               write({ step: ENFORCE_ADMIT_STEP, worker_class: request.workerClass, tier: "aged", waited_ms: waitedMs,
                 seeded_ms: askedSince - since, deferred_since: fixedClock(since).iso(),
                 deferrals: streak?.deferrals ?? 0, cadence_ms: request.deferral!.cadenceMs, cadence_basis: request.deferral!.cadenceBasis, cadence_samples: request.deferral!.samples ?? 0,
-                reasons: verdict.reasons, overrode: verdict.reasons, attempts: attempt, waited_ms_by_reason: waitedByReason,
+                reasons: verdict.reasons, overrode: verdict.reasons, attempts: attempt, waited_ms_by_reason: waitedByReason, ...alert,
                 ...swapInRowFields(verdict.numbers), numbers: verdict.numbers });
               const endAged = (): void => { if (agedRunning === key) agedRunning = undefined; };
               return { kind: "admitted", tier: admitAs, waitedMs, attempts: attempt, ...(reservation ? { reservation } : {}), endAged };
             }
             const waitedMs = now - startedAt;
             if (admitAs === "starvation") {
+              const oldest = oldestHeld(root, request.workerClass, key, waiter!);
               write({ step: STARVATION_ADMIT_STEP, worker_class: request.workerClass, tier: "starvation", waited_ms: waitedMs,
                 held_since: fixedClock(starvation!.sinceMs).iso(), held_ms: now - starvation!.sinceMs,
                 seeded_from_record: starvation!.seeded, starvation_ms: MEMORY_ADMISSION_STARVATION_MS,
                 queue: classQueue(root, request.workerClass, key), reasons: verdict.reasons, overrode: verdict.reasons,
-                alert: starvation!.alert, holders: holdersOf(verdict), attempts: attempt, waited_ms_by_reason: waitedByReason,
+                alert: starvation!.alert, oldest_held: oldest === undefined ? null : heldRow(oldest, now), holders: holdersOf(verdict), attempts: attempt, waited_ms_by_reason: waitedByReason,
                 reservation_id: reservation!.id, ...swapInRowFields(verdict.numbers), numbers: verdict.numbers });
               return { kind: "admitted", tier: admitAs, waitedMs, attempts: attempt, ...(reservation ? { reservation } : {}) };
             }
             if (admitAs === "own-tail") ownTailRunning.set(root, reservation!.id!);
-            if (noted || admitAs !== "fits") {
+            if (noted || admitAs !== "fits" || clearAlertStatus !== undefined || starved !== undefined) {
               write({ step: ENFORCE_ADMIT_STEP, worker_class: request.workerClass, tier: admitAs, waited_ms: waitedMs,
-                attempts: attempt, reasons: verdict.reasons, waited_ms_by_reason: waitedByReason,
+                attempts: attempt, reasons: verdict.reasons, waited_ms_by_reason: waitedByReason, ...alert,
                 ...(admitAs === "own-tail" ? { own_tail: ownTailRow(ownTail!) } : {}), ...swapInRowFields(verdict.numbers), numbers: verdict.numbers });
             }
             return { kind: "admitted", tier: admitAs, waitedMs, attempts: attempt, ...(reservation ? { reservation } : {}) };
@@ -985,15 +1121,27 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
           if ((error as NodeJS.ErrnoException)?.code !== MEMORY_ADMISSION_LOCK_BUSY) throw error;
           if (validation) return refuse({ reason: "budget-unavailable", details: ["admission-lock-held"] });
           lastKey = "admission-lock-held";
+          lockBusy = true;
           if (!noted) {
             noted = true;
             write({ step: ENFORCE_WAIT_STEP, worker_class: request.workerClass, tier: "uncertain", reasons: ["admission-lock-held"], waiting: waiting.length });
           }
         }
       }
-      const ms = backoffMs(attempt, ports.random());
+      const ms = lockBusy ? backoffMs(0, ports.random(), LOCK_RETRY) : backoffMs(backoffs, ports.random());
+      if (head !== waiter) {
+        attempt += 1;
+        const stayBackMs = await sleepBehind(waiter, ms, ports.sleep, request.signal);
+        // A wait cut short is no back-off: the look it leads to is as strict as a new start's.
+        if (stayBackMs === undefined) backoffs += 1;
+        // Staying back is not cut short by another start's leaving, so it waits on a copy no one can wake.
+        else if (stayBackMs > 0) await sleepBehind({ ...waiter }, stayBackMs, ports.sleep, request.signal);
+        waitedByReason[lastKey] = (waitedByReason[lastKey] ?? 0) + Math.max(0, clock.now() - now);
+        continue;
+      }
       waitedByReason[lastKey] = (waitedByReason[lastKey] ?? 0) + ms;
       attempt += 1;
+      if (!lockBusy) backoffs += 1;
       const signal = request.signal;
       if (!signal) await ports.sleep(ms);
       else {
@@ -1012,10 +1160,13 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
     const reason = reasonOf(error);
     if (validation) return refuse({ reason: "admission-error", details: [reason] });
     if (streakKey !== undefined && request.onShortfall === "defer") streaks.delete(streakKey); // fail-open is an admission
+    unclaimed = reservation?.published !== true;
     write({ step: ENFORCE_ERROR_STEP, worker_class: request.workerClass, reason, admitted: true });
     return { kind: "error", reason, ...(reservation ? { reservation } : reservationAttempted ? { reservationAttempted: true as const } : {}) };
   } finally {
     if (waiter) waiting.splice(waiting.indexOf(waiter), 1);
     finishQueueObservation?.();
+    // Every way out passes here: admitted, deferred, abandoned or errored. Each start woken ranks itself again.
+    for (const behind of [...waiting]) behind.wake?.(unclaimed ? UNCLAIMED_LEAVE_MS : 0);
   }
 }

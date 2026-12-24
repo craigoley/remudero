@@ -116,6 +116,12 @@
       "grepHint": "Audit fixtures"
     },
     {
+      "path": "docs/audits/campaign-shard-writers.md",
+      "title": "Campaign shard writers and projection vocabulary",
+      "summary": "The checkout defines one campaign shard writer and one progress projection, with no production callers of either.",
+      "grepHint": "Campaign shard writers and projection vocabulary"
+    },
+    {
       "path": "docs/audits/flow-gardener-whole-file-hang-2026-11.md",
       "title": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)",
       "summary": "The cold whole-file run passed all 11 tests inside the worker sandbox. The historical hang was not reproduced at the audited HEAD.",
@@ -132,6 +138,12 @@
       "title": "Live fix preflight head move frequency",
       "summary": "The supplied ledger records **0 `head-moved` outcomes among 48 `fix.done` rows",
       "grepHint": "Live fix preflight head move frequency"
+    },
+    {
+      "path": "docs/audits/followup-w1-t17463-head-moved-rate-48h.md",
+      "title": "Fix preflight head-moved rate, trailing 48 hours",
+      "summary": "",
+      "grepHint": "Fix preflight head-moved rate, trailing 48 hours"
     },
     {
       "path": "docs/audits/gardener-sealed-landing-last-test-hang-2026-12.md",
@@ -186,6 +198,12 @@
       "title": "PR #5389 coverage-shard (1/4) failure — flake or regression? (W1-T4347)",
       "summary": "Scope: W1-T4347. Read-only forensic pass: one artifact, no source, script or test edited, no fix",
       "grepHint": "PR #5389 coverage-shard (1/4) failure — flake or regression? (W1-T4347)"
+    },
+    {
+      "path": "docs/audits/pr-status-stale-run-branch.md",
+      "title": "PR status of the stale run branch",
+      "summary": "Recon note for W1-T18234, 2026-12-23. The stale branch is `run-W1-T13375-1795413854633`, an earlier build of W1-T13375.",
+      "grepHint": "PR status of the stale run branch"
     },
     {
       "path": "docs/audits/recon-2026-07-21.md",
@@ -302,6 +320,12 @@
       "grepHint": "W1-T17015 authoritative record search"
     },
     {
+      "path": "docs/audits/w1-t17136-operator-transcript-recovery.md",
+      "title": "W1-T17136 operator transcript recovery",
+      "summary": "Run W1-T17136-1797865965368, run head 7633f0d58ee71f3d1b42bf2ff720e5d4fcb95691.",
+      "grepHint": "W1-T17136 operator transcript recovery"
+    },
+    {
       "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
       "title": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run",
       "summary": "GitHub records both cited Actions runs for PR #21229 as failures.",
@@ -410,6 +434,12 @@
       "grepHint": "Fix-round prompt assembly and learnings-selection hooks"
     },
     {
+      "path": "docs/diagnose-installer-stale-assertions.md",
+      "title": "Diagnose which assertions in the installer test files are stale and which are real installer regressions, before any expectation is edited",
+      "summary": "PR #23016's CI reported ten stale installer assertions across three files. The merge commit aligned those expectations with the intended CPU policy.",
+      "grepHint": "Diagnose which assertions in the installer test files are stale and which are real installer regressions, before any expectation is edited"
+    },
+    {
       "path": "docs/evidence-storage-policy.md",
       "title": "Bounded storage proposals, not deletion authority",
       "summary": "`node scripts/evidence-storage-policy.mjs --manifest /private/owned/storage-observation.json`",
@@ -450,6 +480,12 @@
       "title": "Causes of the two fix-round push failures",
       "summary": "Both rounds failed to land because Git rejected their force-with-lease pushes with",
       "grepHint": "Causes of the two fix-round push failures"
+    },
+    {
+      "path": "docs/fleet-standard.md",
+      "title": "The fleet standard",
+      "summary": "What every repository that Remudero manages must have. It is for whoever adds a repository, changes",
+      "grepHint": "The fleet standard"
     },
     {
       "path": "docs/forensics/README.md",
@@ -554,6 +590,12 @@
       "grepHint": "Forensics: scripts/clock-shift.mjs"
     },
     {
+      "path": "docs/forensics/codeql-file-access-to-http.md",
+      "title": "CodeQL `js/file-access-to-http`: the ten open alerts",
+      "summary": "This page classifies ten alerts of the CodeQL rule `js/file-access-to-http`. For each one it names",
+      "grepHint": "CodeQL `js/file-access-to-http`: the ten open alerts"
+    },
+    {
       "path": "docs/forensics/codex-subscription-notional-cost.md",
       "title": "Codex subscription calls and their notional cost (W1-T14476)",
       "summary": "Read-only recon, 2026-11-23. Code read at core `origin/main` 0a05a6a. Ledger read on the core fleet's host",
@@ -612,6 +654,12 @@
       "title": "daemon.ts forensics",
       "summary": "Measured forensics, incidents and design arguments removed from `src/lib/daemon.ts` when its comments were compacted to the plain-language standard. The code k…",
       "grepHint": "daemon.ts forensics"
+    },
+    {
+      "path": "docs/forensics/daily-stall-ranking.md",
+      "title": "Daily stall ranking",
+      "summary": "Plan PRs waiting from ready to merged on the light surface are the most frequent recorded stall signal: five of seven daily reports.",
+      "grepHint": "Daily stall ranking"
     },
     {
       "path": "docs/forensics/darwin-guard-observer-failure.md",
@@ -750,6 +798,12 @@
       "title": "W1-T16705 authoritative record",
       "summary": "AUTHORITATIVE RECORD FINDING: unresolved. The ops-catalog lookup could not be run from this worker, so",
       "grepHint": "W1-T16705 authoritative record"
+    },
+    {
+      "path": "docs/forensics/followup-w1-t16863-pr-round-evidence.md",
+      "title": "W1-T16863 follow-up on PR and round evidence",
+      "summary": "The selected ledger rows report 89.3 PR-minutes for `check:flake-screen`",
+      "grepHint": "W1-T16863 follow-up on PR and round evidence"
     },
     {
       "path": "docs/forensics/followup-w1-t7898-pr-repairs.md",
@@ -1058,6 +1112,18 @@
       "grepHint": "recovery-drill.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/refs-rmd-id-remote-acceptance-probe.md",
+      "title": "refs/rmd-id remote acceptance: sentinel push probe",
+      "summary": "Origin accepts a create-if-absent push to a throwaway `refs/rmd-id/` sentinel, and its delete, from the fleet App credential.",
+      "grepHint": "refs/rmd-id remote acceptance: sentinel push probe"
+    },
+    {
+      "path": "docs/forensics/refs-rmd-id-write-permissions.md",
+      "title": "refs/rmd-id write permissions by credential and lane",
+      "summary": "Source inventory of reservation ref writers, their credential routes, and the limits of the recorded authorization evidence.",
+      "grepHint": "refs/rmd-id write permissions by credential and lane"
+    },
+    {
       "path": "docs/forensics/retro.md",
       "title": "retro.ts forensics",
       "summary": "The measured facts, incidents and design arguments that used to live as comment prose inside",
@@ -1196,6 +1262,12 @@
       "grepHint": "task-id-reservation.ts forensics"
     },
     {
+      "path": "docs/forensics/task-linter-hook-contract.md",
+      "title": "Compatibility-invariant hook contract",
+      "summary": "This report compares W1-T11746's design with the task-linter insertion points at",
+      "grepHint": "Compatibility-invariant hook contract"
+    },
+    {
       "path": "docs/forensics/task-linter.md",
       "title": "Forensics: src/lib/task-linter.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/task-linter.ts` used to",
@@ -1260,6 +1332,18 @@
       "title": "W1-T14038 runReview hang in the worker sandbox",
       "summary": "All four unmodified criteria passed. An injected HTTP 502 froze the terminal status retry after the fixture's last mock-clock tick.",
       "grepHint": "W1-T14038 runReview hang in the worker sandbox"
+    },
+    {
+      "path": "docs/forensics/w1-t14952-proof-failure-record-trail.md",
+      "title": "Where non-passing proof records lose argv and stderr",
+      "summary": "The failure formatter preserves the proof command and arguments, but only a bounded output tail; successful child execution drops stderr before classification,…",
+      "grepHint": "Where non-passing proof records lose argv and stderr"
+    },
+    {
+      "path": "docs/forensics/w1-t15065-main-vs-base.md",
+      "title": "Check whether main advanced past the W1-T15065 base before restore",
+      "summary": "main_ahead_of_base: no",
+      "grepHint": "Check whether main advanced past the W1-T15065 base before restore"
     },
     {
       "path": "docs/forensics/w1-t15181-core-shed-table.md",
@@ -1328,10 +1412,34 @@
       "grepHint": "Recover W1-T15798's CI shadow evidence and selector reproduction"
     },
     {
+      "path": "docs/forensics/w1-t15817-cause-ruling.md",
+      "title": "Why W1-T15817 has no public plan shard",
+      "summary": "Cause class: `ops-filed-and-merged`. The W1-T15817 shard is on the private ops catalog's",
+      "grepHint": "Why W1-T15817 has no public plan shard"
+    },
+    {
+      "path": "docs/forensics/w1-t15817-ops-catalog-trace.md",
+      "title": "Ops catalog trace for W1-T15817",
+      "summary": "The W1-T15817 task record was found in the private `craigoley/remudero-ops` catalog.",
+      "grepHint": "Ops catalog trace for W1-T15817"
+    },
+    {
+      "path": "docs/forensics/w1-t15817-pr-api-trace.md",
+      "title": "PR #21921 and the W1-T15817 filing record",
+      "summary": "The pull request body and both PR commits carry the exact task ID in the W1-T15817 ops filing. Neither PR commit names a plan shard path.",
+      "grepHint": "PR #21921 and the W1-T15817 filing record"
+    },
+    {
       "path": "docs/forensics/w1-t15918-source-provenance.md",
       "title": "W1-T15918 source task and producer/cache provenance",
       "summary": "Inspected on 2026-12-18 at worker HEAD and local `origin/main`",
       "grepHint": "W1-T15918 source task and producer/cache provenance"
+    },
+    {
+      "path": "docs/forensics/w1-t16099-original-failure.md",
+      "title": "W1-T16099 original executor timeout: command and output recovery",
+      "summary": "The original command and raw output of the 60-second executor timeout in run",
+      "grepHint": "W1-T16099 original executor timeout: command and output recovery"
     },
     {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",
@@ -1356,6 +1464,12 @@
       "title": "W1-T16194 task criteria and original failure evidence",
       "summary": "The filed criteria and the source worker's timeout report were recovered. The",
       "grepHint": "W1-T16194 task criteria and original failure evidence"
+    },
+    {
+      "path": "docs/forensics/w1-t16447-record-location.md",
+      "title": "W1-T16447 task record location",
+      "summary": "W1-T16447's task record remains in the separate private ops catalog under its original ID.",
+      "grepHint": "W1-T16447 task record location"
     },
     {
       "path": "docs/forensics/w1-t16534-task-record-lookup.md",
@@ -1398,6 +1512,12 @@
       "title": "W1-T17164 task record on origin/main",
       "summary": "origin/main commit: `8b53587c658f66d0afc0b439e0a00497760c1449`",
       "grepHint": "W1-T17164 task record on origin/main"
+    },
+    {
+      "path": "docs/forensics/w1-t17175-recovery-reference.md",
+      "title": "W1-T17175 recovery reference",
+      "summary": "Read-only research. Follow-up run: W1-T17175-1797752913856 (checked head 3d03cdcb339c68b1c48d15e91cb8f43276928866).",
+      "grepHint": "W1-T17175 recovery reference"
     },
     {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
@@ -1592,6 +1712,24 @@
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
     },
     {
+      "path": "docs/recon/codeql-useless-assignment-to-local.md",
+      "title": "Alert inventory for js/useless-assignment-to-local",
+      "summary": "W1-T18219, written 2026-12-23 against source commit `8c69387422`.",
+      "grepHint": "Alert inventory for js/useless-assignment-to-local"
+    },
+    {
+      "path": "docs/recon/daemon-memory-census-loop-stall.md",
+      "title": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)",
+      "summary": "STATUS: recon only. This change adds this file and nothing else; no code, cadence or policy changes.",
+      "grepHint": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)"
+    },
+    {
+      "path": "docs/recon/direct-merge-update-failed-causes.md",
+      "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
+      "summary": "Read-only investigation. No code and no plan record changed.",
+      "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
+    },
+    {
       "path": "docs/recon/fact-history-memory.md",
       "title": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)",
       "summary": "STATUS: recon only. No `src/` file changes in this task, no production storage change and no cache release.",
@@ -1614,6 +1752,12 @@
       "title": "Historical fix.push_failed correlation with the retained-commit lease defect",
       "summary": "The original five failures remain unresolved; the retained-commit lease mechanism is established.",
       "grepHint": "Historical fix.push_failed correlation with the retained-commit lease defect"
+    },
+    {
+      "path": "docs/recon/fix-round-security-verdict-sites.md",
+      "title": "Fix round: security-policy verdict and no-log cause — sites on main",
+      "summary": "Read-only recon (W1-T18690). Lines are as of this worktree's HEAD (94c935cc51) and drift; every site below still holds.",
+      "grepHint": "Fix round: security-policy verdict and no-log cause — sites on main"
     },
     {
       "path": "docs/recon/followup-w1-t16119-ops-blob-move-receipt.md",
@@ -1646,6 +1790,12 @@
       "grepHint": "Merge-queue canary rehearsal (W1-T7736)"
     },
     {
+      "path": "docs/recon/merge-queue-ruleset-state.md",
+      "title": "Live GitHub merge-queue ruleset state",
+      "summary": "Rulesets API observation for `craigoley/remudero` on 2026-12-22 UTC.",
+      "grepHint": "Live GitHub merge-queue ruleset state"
+    },
+    {
       "path": "docs/recon/merged-pr-wait-attribution.md",
       "title": "Merged-PR wait attribution (W1-T15532)",
       "summary": "Cohort: trailing 24-hour window; UTC capture boundary: 2026-12-19T06:30:00Z (window start 2026-12-18T06:30:00Z).",
@@ -1656,6 +1806,12 @@
       "title": "Merged projection phase seams",
       "summary": "The merged projection turns plan tasks, ledger rows, and PR evidence into a task-keyed status map used for dispatch eligibility.",
       "grepHint": "Merged projection phase seams"
+    },
+    {
+      "path": "docs/recon/merged-task-proof-correction-precedent.md",
+      "title": "Merged-task proof corrections: history and current rule",
+      "summary": "W1-T11669 and W1-T11687 do not establish a historical precedent for correcting an already-merged target task. The actual corrections landed before both target…",
+      "grepHint": "Merged-task proof corrections: history and current rule"
     },
     {
       "path": "docs/recon/open-prs-rest-saved-producer-delta.md",
@@ -1700,10 +1856,22 @@
       "grepHint": "Review finding identity and anchor/category dedup across modules"
     },
     {
+      "path": "docs/recon/review-scope-open-pr-overlap.md",
+      "title": "Review-scope file overlap for PRs #22792 and #22874 (W1-T18657)",
+      "summary": "Read on 2026-12-24 (git reads at 13:07:11Z) from host `5a905ed758c9`.",
+      "grepHint": "Review-scope file overlap for PRs #22792 and #22874 (W1-T18657)"
+    },
+    {
       "path": "docs/recon/rmd-instance-registry-has-two-meanings.md",
       "title": "`RMD_INSTANCE_REGISTRY` has two meanings",
       "summary": "Snapshot: `origin/main` at `1438f25d780f8119342dbc36dc8715f9c6670e26` (2026-11-05). The only changes between this head and the earlier `9ddfd8b4ce0734de4a67499…",
       "grepHint": "`RMD_INSTANCE_REGISTRY` has two meanings"
+    },
+    {
+      "path": "docs/recon/run-child-last-await-and-result.md",
+      "title": "Capture the last entered await and child result in the original failing environment",
+      "summary": "The W1-T14038 criterion 3 fixture stalled in the managed worker sandbox before the proof child started. The trace reached proof CPU admission without reaching…",
+      "grepHint": "Capture the last entered await and child result in the original failing environment"
     },
     {
       "path": "docs/recon/run-child-offer-ceilings.md",
@@ -1778,10 +1946,22 @@
       "grepHint": "W1-T14645 task record location"
     },
     {
+      "path": "docs/recon/w1-t15251-w1-t14812-reconciliation.md",
+      "title": "Ops-catalog task record delivery",
+      "summary": "Recon and implement should receive the bound ops contract inline. Recon should use a held-record notice when it has only the task identity.",
+      "grepHint": "Ops-catalog task record delivery"
+    },
+    {
       "path": "docs/recon/w1-t16298-task-record-missing.md",
       "title": "W1-T16298 task record location",
       "summary": "W1-T16298 was filed in the ops catalog and never merged into the public `plan/tasks.d` history checked here.",
       "grepHint": "W1-T16298 task record location"
+    },
+    {
+      "path": "docs/recon/w1-t16399-record-location.md",
+      "title": "W1-T16399 task record location",
+      "summary": "W1-T16399’s authoritative record is in the ops catalog. Its acceptance criteria",
+      "grepHint": "W1-T16399 task record location"
     },
     {
       "path": "docs/recon/w1-t16451-record-location.md",
@@ -1862,16 +2042,34 @@
       "grepHint": "What recycled the core container in October 2026"
     },
     {
+      "path": "docs/research/deploy-seam-env-census.md",
+      "title": "Deploy-script seam census (W1-T17860)",
+      "summary": "Read-only census of every test under `test/` that spawns a `deploy/.sh` script, and which `RMD_` seams each one sets. Names below drop the common `RMD_` prefix…",
+      "grepHint": "Deploy-script seam census (W1-T17860)"
+    },
+    {
       "path": "docs/research/escalation-close-path.md",
       "title": "Trace and document the existing escalation close path for sweep reuse",
       "summary": "The sweep closes resolved escalation issues through the async issue gateway.",
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
+      "path": "docs/research/followup-w1-t10990-strike-ladder-entry.md",
+      "title": "Strike ladder entry predicates and widening effects",
+      "summary": "Sweep reaches the strike ladder through a judged strike stop, a blocker past its",
+      "grepHint": "Strike ladder entry predicates and widening effects"
+    },
+    {
       "path": "docs/research/host-janitor-archive-locus.md",
       "title": "Host janitor and transcript archive placement",
       "summary": "The 2026-12-18 Azure verification found the worker mount and the checkout defaults.",
       "grepHint": "Host janitor and transcript archive placement"
+    },
+    {
+      "path": "docs/research/ledger-reader-board-glance-intervening-commits.md",
+      "title": "Compare intervening commits for ledger reader and board glance conflicts",
+      "summary": "The endpoint trees leave the ledger reader and board glance unchanged, but the requested range points backwards in history.",
+      "grepHint": "Compare intervening commits for ledger reader and board glance conflicts"
     },
     {
       "path": "docs/research/model-evidence-program.md",
@@ -2024,6 +2222,12 @@
       "grepHint": "W1-T16237 acceptance provenance"
     },
     {
+      "path": "docs/research/w1-t16336-original-failure.md",
+      "title": "W1-T16336 original failure: revision, environment and TAP record",
+      "summary": "The original shifted-heartbeat failure was observed by the W1-T14237 worker at revision `ad9f5904d575bb6f0240114dd3beffa5685a7c7f`. The worker kept only a one-…",
+      "grepHint": "W1-T16336 original failure: revision, environment and TAP record"
+    },
+    {
       "path": "docs/research/w1-t16365-task-record.md",
       "title": "W1-T16365 task-record retrieval",
       "summary": "W1-T16365 authoritative task record: `craigoley/remudero-ops`,",
@@ -2034,6 +2238,12 @@
       "title": "Compare the three CI failures for W1-T16473 against its task specification",
       "summary": "The migration-preview test timed out on three first coverage passes and recovered on all three retries.",
       "grepHint": "Compare the three CI failures for W1-T16473 against its task specification"
+    },
+    {
+      "path": "docs/research/w1-t16641-authoritative-task-record.md",
+      "title": "W1-T16641 authoritative task record",
+      "summary": "Authoritative record: `craigoley/remudero-ops`, in the pinned task shard below.",
+      "grepHint": "W1-T16641 authoritative task record"
     },
     {
       "path": "docs/research/w1-t17182-authoritative-task-record.md",
@@ -2172,6 +2382,12 @@
       "title": "Staged worker MCP isolation",
       "summary": "This policy is default off: no production caller supplies `mcpIsolation` today. It changes neither",
       "grepHint": "Staged worker MCP isolation"
+    },
+    {
+      "path": "docs/worker-report.md",
+      "title": "Original Worker Report",
+      "summary": "Source run: W1-T16171-1797814396740",
+      "grepHint": "Original Worker Report"
     }
   ]
 }

@@ -16,7 +16,7 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { diffCoverageTargets } from "./diff-coverage-targets.js";
 import { checkRunsRestArgs, contentRestArgs } from "./open-prs-rest.js";
@@ -41,7 +41,8 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { fixPromptCandidateLesson, fixRefusalLesson, fixTranscriptsFromLedger, reflectOnTranscripts, scoreFixRefusalLesson,
   splitHeldOut, type FixTranscript } from "./prompt-evolution.js";
 import {
-  fileEvidence, HAND_BUILD_ACTION, interventionFromLedgerRow, interventionKey, interventionLedgerFields, OPERATOR_INTERVENTION_STEP, prCauseClass,
+  FAILED_RULE_SUITES_FIELD, fileEvidence, HAND_BUILD_ACTION, interventionFromLedgerRow, interventionKey, interventionLedgerFields,
+  OPERATOR_INTERVENTION_STEP, prCauseClass,
   type InterventionEvidence, type OperatorInterventionRow,
 } from "./operator-interventions.js";
 
@@ -60,6 +61,19 @@ export const FIX_LANE_CODE: readonly string[] = [
  */
 export const OPERATOR_INTERVENTION_HOURS = 4;
 
+/**
+ * W1-T17728: the class of a refusal or stand-down is the rule that made it, never the line it refused or the worker's own
+ * prose. OBSERVED 2026-12-21: two pull requests refused by one guard were two classes (W1-T17488, W1-T17517), each filed
+ * and priced alone, because the key carried the refused test path and assertion. A key already in this form is unchanged.
+ */
+export function fixLaneClassKey(key: string): string {
+  return key
+    .replace(/^(commit-refused:fix-round-[a-z-]+):.*$/s, "$1")
+    // The refusal can carry more text after its bracket, such as the repairs a partial round pushed.
+    .replace(/^(commit-refused:non-test paths need scope \([a-z-]+):.*$/s, "$1)")
+    .replace(/^(stood-down:rung\.needs_design):.*$/s, "$1");
+}
+
 export const FIX_LANE_LADDER: LadderKind = {
   name: "fix-lane", prefix: "fix-lane", receiptStep: "fix-lane.scorecard", escalatedStep: "fixlane.remedy_escalated", stem: "fix-lane",
   title: a => `THE FIX-LANE GARDENER'S COSTLIEST DEFECT CLASS — ${a.price.key} cost ${a.price.hours.toFixed(2)} PR-hours`,
@@ -72,7 +86,8 @@ export const FIX_LANE_LADDER: LadderKind = {
   ownModules: ["src/lib/fix-lane-gardener.ts"],
   // W1-T17862: about nine in ten rows a pass holds are sweep rows, and it reads only these of their fields.
   sweepFields: ["ts", "run_id", "round_id", "pr_number", "pr_url", "head_sha", "blocker", "blocker_owner", "disposition", "acted", "arm_armed",
-    "arm_outcome", "reason", "red_checks", "elapsed_ms"],
+    "arm_outcome", "reason", "red_checks", "elapsed_ms", FAILED_RULE_SUITES_FIELD],
+  classKey: fixLaneClassKey,
 };
 
 export type InterventionKind = "push" | "close" | "unfiled-pr" | "update-branch" | "merge" | typeof HAND_BUILD_ACTION;
@@ -394,7 +409,7 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
   for (const r of rows) if (r.step === "fix.dispatch" && !dispatchByRound.has(r.round_id)) dispatchByRound.set(r.round_id, r);
   const events: DefectEvent[] = [];
   const add = (r: LedgerRecord, key: string, evidence: string, pr = prOfRow(r, byHead, byRound), elapsedMs?: number) =>
-    events.push({ pr, at: tsOf(r), key, evidence, elapsedMs: elapsedMs ?? (typeof r.elapsed_ms === "number" ? r.elapsed_ms : undefined) });
+    events.push({ pr, at: tsOf(r), key: fixLaneClassKey(key), evidence, elapsedMs: elapsedMs ?? (typeof r.elapsed_ms === "number" ? r.elapsed_ms : undefined) });
   const pushed = new Map<string, { pr: number; done: LedgerRecord }>();
   const adoptions = new Map<string, { ownHead: string; adoptedHead: string }>();
   const previousRound = new Map<number, LedgerRecord>();

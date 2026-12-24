@@ -253,7 +253,7 @@ test("papercuts retries a deferred pass before its next hourly check", async t =
   assert.equal(dueChecks, asks.length, "every retry used the regular due probe");
 });
 
-test("the papercuts admission retry stops with its loop and leaves other gardens hourly", async t => {
+test("an admission retry stops with its own loop, and another garden still asks again", async t => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   let now = NOW;
   const starts: string[] = [];
@@ -273,18 +273,14 @@ test("the papercuts admission retry stops with its loop and leaves other gardens
   const dueChecks = Object.fromEntries(events.filter(event => event.phase === "idle").map(event => [event.name, event.nextDueAt]));
   assert.deepEqual(dueChecks, {
     papercuts: new Date(NOW + 5 * TICK_MS).toISOString(),
-    flow: new Date(NOW + 60 * TICK_MS).toISOString(),
-  }, "papercuts must have a pending short retry to cancel");
+    flow: new Date(NOW + 5 * TICK_MS).toISOString(),
+  }, "both gardens must have a pending short retry, and papercuts one to cancel");
   papers.stop();
 
   now += 5 * TICK_MS;
   t.mock.timers.tick(5 * TICK_MS);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(starts, ["papercuts", "flow"]);
-  now += 55 * TICK_MS;
-  t.mock.timers.tick(55 * TICK_MS);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(starts, ["papercuts", "flow", "flow"]);
+  assert.deepEqual(starts, ["papercuts", "flow", "flow"], "the stopped loop asks no more, and flow asks again");
 });
 
 test("papercuts uses the hourly check when it comes first", async t => {

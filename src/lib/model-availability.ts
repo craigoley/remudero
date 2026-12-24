@@ -27,7 +27,7 @@ export interface SuccessorModel {
   family: string;
   generation: number;
   state: SuccessorState;
-  sources: readonly ("cash" | "codex")[];
+  sources: readonly (ModelCatalog["source"] | "claude-docs")[];
   gated: boolean;
   nextStep: string;
   actionable: boolean;
@@ -61,6 +61,8 @@ export interface SuccessorWatchOptions {
   ledger?: (row: { step: string; [key: string]: unknown }) => void;
   /** Return a durable issue URL when the alert was delivered; null means it was not delivered. */
   alert?: (alert: SuccessorAlert) => string | null | Promise<string | null>;
+  /** Given the cash catalog as soon as it is read, and an empty one when no account could be; `complete` is false when any could not. */
+  onCashCatalog?: (catalog: { models: readonly string[]; complete: boolean }) => Promise<void>;
 }
 
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,95}$/;
@@ -274,8 +276,12 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
   // W1-T10837: a per-account read failure is named on the ledger instead of disappearing into the
   // union it did not affect -- "one unreadable account is reported by name and does not hide the
   // other account's listing" (design ii).
+  let complete = true;
   const cashReader = opts.readCash ?? (providers.includes("cash") ? () => readCashModelCatalog(opts.config, undefined, undefined,
-    (failure) => opts.ledger?.({ step: "model.successor.catalog_account_unreadable", source: "cash", endpoint: failure.endpoint, keyEnv: failure.keyEnv, reason: failure.reason })) : undefined);
+    (failure) => {
+      complete = false;
+      opts.ledger?.({ step: "model.successor.catalog_account_unreadable", source: "cash", endpoint: failure.endpoint, keyEnv: failure.keyEnv, reason: failure.reason });
+    }) : undefined);
   const codexReader = opts.readCodex ?? (providers.includes("codex") ? () => readCodexModelCatalog(opts.config) : undefined);
   if (!cashReader && !codexReader) {
     opts.ledger?.({ step: "model.successor.read", successor_count: 0, reason: "no catalog providers enabled" });
@@ -285,7 +291,8 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
   let codex: readonly string[] = [];
   try {
     [cash, codex] = await Promise.all([
-      cashReader ? cashReader() : Promise.resolve([]),
+      cashReader ? cashReader().then(async (models) => { await opts.onCashCatalog?.({ models, complete }); return models; },
+        async (error: unknown) => { await opts.onCashCatalog?.({ models: [], complete: false }); throw error; }) : Promise.resolve([]),
       codexReader ? codexReader() : Promise.resolve([]),
     ]);
   } catch (error) {

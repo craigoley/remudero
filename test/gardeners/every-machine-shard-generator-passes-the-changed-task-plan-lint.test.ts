@@ -41,6 +41,7 @@ import { papercutGardenSpec } from "#src/lib/papercuts.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { scoutShard } from "#src/lib/scout-gardener.js";
+import { sessionDraftRecord } from "#src/lib/triage-session-drafts.js";
 import { runSelectorShadowGardener, selectorShadowMissTask, selectorShadowStructuralTask } from "#src/lib/selector-shadow-gardener.js";
 import { lintTask } from "#src/lib/task-linter.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -329,6 +330,13 @@ export const CENSUS: readonly CensusMember[] = [
     });
     return [ciLearningShardYaml(ciLearningDraft(), "W1-T998346", [1]), ciLearningShardYaml(handFix, "W1-T998347", [2])];
   } },
+  // The session writes this record's design and claims; the host adds the header, and refuses a draft that declares neither form.
+  { name: "session draft", module: "src/lib/triage-session-drafts.ts", writer: "machineShardHeaderLines", render: () => [
+    sessionDraftRecord({ id: "fb-1798000000000-aaaaaa", task_draft: JSON.stringify([{
+      title: SPEC.title, repo: "remudero", depends_on: [], priority: 1, type: "implement", files: SPEC.files,
+      design: "NO-INVARIANTS: the reader is new.", acceptance: SPEC.acceptance, rationale: "OBSERVED 2026-12-24: the reader refused the row.",
+    }]) }, "W1-T998348"),
+  ] },
 ];
 
 function sourceFiles(dir: string): string[] {
@@ -357,7 +365,7 @@ test("W1-T12833 criterion 3: one record from every machine generator passes the 
   assert.deepEqual(CENSUS.map((m) => m.name), [
     "ci-friction", "flake-incident", "flow stage", "flow follow-up", "flow-remedy", "gate false-positive", "gate headroom",
     "gate comment-compression", "gate defuse", "host-resource", "hot-file", "papercuts", "scout", "selector-shadow miss",
-    "selector-shadow structural", "CI-learning draft",
+    "selector-shadow structural", "CI-learning draft", "session draft",
   ]);
   const refused: string[] = [];
   for (const member of CENSUS) {
@@ -389,7 +397,7 @@ test("W1-T12833 criterion 3: one record from every machine generator passes the 
   const expected: Record<string, number> = {};
   for (const member of CENSUS) expected[`${member.module}:${member.writer}`] = (expected[`${member.module}:${member.writer}`] ?? 0) + 1;
   const found = writerCallSites();
-  assert.equal(Object.values(found).reduce((a, b) => a + b, 0), 16, "positive control: the scan saw the sixteen call sites this census names");
+  assert.equal(Object.values(found).reduce((a, b) => a + b, 0), 17, "positive control: the scan saw the seventeen call sites this census names");
   assert.deepEqual(found, expected, "a module that calls the shared writer has one census member per call site: add the member and its declaration together");
 });
 

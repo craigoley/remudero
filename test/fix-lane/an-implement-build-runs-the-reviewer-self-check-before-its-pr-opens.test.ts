@@ -3,8 +3,9 @@
  * hands the criteria it did not clear back to the builder while the uncleared count keeps falling.
  *
  * Criteria 1 and 2 drive runImplementSelfCheck with fake checks and continuations; criterion 3 drives the gating
- * helper. The end-to-end criterion 3 tests drive the REAL runTask and live in test/a-refused-pr-open-names-its-branch.test.ts,
- * which already imports it, so this file adds no importer of src/run-task.ts. No reviewer, model or network is reached.
+ * helper. The end-to-end criterion 3 tests drive the REAL runTask and live in
+ * test/github/a-build-hands-its-self-check-and-papercuts-on-before-its-pr-opens.test.ts,
+ * which already reaches it, so this file adds no importer of src/run-task.ts. No reviewer, model or network is reached.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";

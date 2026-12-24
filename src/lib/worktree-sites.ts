@@ -160,6 +160,28 @@ export const WORKTREE_SITE_REGISTRY: WorktreeSiteRow[] = [
     },
   },
   {
+    file: "src/lib/plan-pr-emitter.ts",
+    site: "firstParentTaskIds",
+    creates: "a throwaway DETACHED worktree at the first parent of the commit a plan PR would push, removed once its task ids are read",
+    disposition: {
+      kind: "exempt",
+      because:
+        "origin/main currency is not this site's question: it reads which unresolved ids the commit's own parent already " +
+        "cites (W1-T14187), so it needs exactly that parent, never a fresh branch off origin/main.",
+    },
+  },
+  {
+    file: "src/lib/plan-pr-emitter.ts",
+    site: "firstParentTaskIdsSync",
+    creates: "the same throwaway DETACHED first-parent worktree, cut by the approve command's sync preflight (W1-T18001)",
+    disposition: {
+      kind: "exempt",
+      because:
+        "the sync form of firstParentTaskIds above, for the same reason: it needs exactly the commit's own parent, never " +
+        "a fresh branch off origin/main.",
+    },
+  },
+  {
     file: "src/lib/sweep.ts",
     site: "rebaseDirtyFleetBranchViaGit",
     creates: "a DETACHED worktree at the PR's own head sha, so that head can be rebased onto origin/main",
@@ -184,6 +206,17 @@ export const WORKTREE_SITE_REGISTRY: WorktreeSiteRow[] = [
         "would discard the changes being repaired. The resolver verifies both head and main leases before " +
         "creation and again before pushing, and refuses either moved ref. Its temporary tree is removed " +
         "after success or failure, as in rebaseDirtyFleetBranchViaGit above.",
+    },
+  },
+  {
+    file: "src/lib/merged-head-check.ts",
+    site: "checkMergedHead",
+    creates: "a throwaway DETACHED worktree at a passed PR's exact head, moved to its merge with main and removed after the check",
+    disposition: {
+      kind: "exempt",
+      because:
+        "it tests one exact merge (W1-T17930), so worktreeAdd's fresh branch off origin/main would be another tree. Main's tip " +
+        "is read from origin before the check and again before the merge, and a moved head or main voids the answer.",
     },
   },
   {

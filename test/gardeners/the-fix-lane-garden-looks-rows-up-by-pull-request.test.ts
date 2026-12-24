@@ -85,6 +85,8 @@ test("W1-T17862 criterion 3: a pass holds only the fields it reads of a sweep ro
     // A FIXED push still red on the next sweep, and a wait the fix lane owns past the 90th percentile of cleared ones.
     row("fix.done", -37, 15, { round_id: "r9", fix_outcome: "FIXED", pushed_head_sha: FIXED }),
     sweep(-36, 15, { head_sha: FIXED, blocker: "own-red", blocker_owner: "fix-lane", disposition: "own-red", reason: "", red_checks: ["unit"] }),
+    // A pull request that a failed rule suite holds, then pushed by hand.
+    sweep(-9, 40, { head_sha: "c".repeat(40), blocker: "own-red", blocker_owner: "fix-lane", reason: "", failed_rule_suites: ["test/rules/a-rule.test.ts"] }),
     ...[1, 2, 3].flatMap((i) => [
       sweep(-600 + i, 20 + i, { blocker: "own-red", blocker_owner: "fix-lane", reason: "required checks red" }), sweep(-590 + i, 20 + i)]),
     sweep(-580, 30, { blocker: "own-red", blocker_owner: "fix-lane", reason: "required checks red" }),
@@ -100,8 +102,9 @@ test("W1-T17862 criterion 3: a pass holds only the fields it reads of a sweep ro
   assert.ok(whole.some((r) => "stand_down_reason" in r), "control: whole rows carry fields the pass never reads");
 
   const findings = (records: readonly LedgerRecord[]) => ({ events: defectEventsOf(records, NOW),
-    inventory: fixLaneInventoryOf(records, [], new Map(), { ok: true, interventions: [edit(-17, 12), edit(-1, 14), edit(-2, 30)] }, NOW) });
+    inventory: fixLaneInventoryOf(records, [], new Map(), { ok: true, interventions: [edit(-17, 12), edit(-1, 14), edit(-2, 30), edit(-8, 40)] }, NOW) });
   const expected = findings(whole);
+  assert.ok([...expected.inventory.interventions.byClass.keys()].some((key) => key.includes("rule suite a-rule")), "control: a failed rule suite is found");
   for (const key of ["fixed-still-red", "blocked-past-slo:"]) assert.ok(expected.inventory.priced.some((p) => p.key.startsWith(key)), `control: ${key} is found`);
 
   const read = new Set<string>();

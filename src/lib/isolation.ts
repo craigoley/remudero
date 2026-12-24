@@ -2,6 +2,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { loadConfig, type Config } from "./config.js";
 import { capStderrExcerpt, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
+import type { WorkerProviderId } from "./config-schema.js";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import { reapWorkerScratch } from "./worker-scratch.js";
 import { updateIsolationProbeAlert } from "./isolation-health.js";
@@ -253,6 +254,8 @@ function prioritizeProbeError(transcript: string): { transcript: string; hasWork
 /** What one probe execution returns to the verdict layer. */
 export interface ProbeExecResult {
   transcript: string;
+  /** The provider that ran the probe, from its routing assignment. Absent ⇒ unknown, which proves no provider. */
+  provider?: WorkerProviderId;
   aliasCount: number;
   functionCount: number;
   /** Inherited alias names (space-joined) when the probe reported them; omitted otherwise. */
@@ -286,30 +289,57 @@ export interface ProbeExecResult {
 /** Injectable probe runner (default spawns a real worker); tests provide a fake. */
 export type ProbeExecutor = () => Promise<ProbeExecResult>;
 
-/** The probe worker prompt: report inherited alias/function counts, read-only.
- * The function count EXCLUDES Claude Code's own {@link CLAUDE_CODE_TOOL_WRAPPERS}
- * (find/grep/rg/pkill) — those are tool plumbing, not operator state (see file
- * header). The awk filter is generated from the const, so it tracks additions.
- * `awk` is used for the filter because it is NOT one of the wrapped commands. */
+/** Prints `unreadable`, never 0, where the shell has no working `compgen`: a listing nobody made is not an empty one. */
+const COMPGEN_WORKS = "compgen -b | grep -qx compgen";
+
+/**
+ * The one command the probe runs: the counts of inherited aliases and functions, then their names.
+ *
+ * TRAP: a private-registry worker runs in `dontAsk` mode, where Claude Code 2.1.354 refuses `alias` and `declare` before
+ * they run (and `awk '$0 == "x"'`), so no count could ever be read there. It accepts `compgen`, which lists the same
+ * shell state. After any edit here, record the new command against the real CLI again (the fixture in
+ * test/worker/sandbox/the-isolation-probe-reads-its-counts-in-a-no-prompt-worker.test.ts holds the exact text).
+ * The function count EXCLUDES Claude Code's own {@link CLAUDE_CODE_TOOL_WRAPPERS}: tool plumbing, not operator state.
+ */
+export function isolationProbeCommands(): string[] {
+  const notWrapper = `$0 !~ /^(${CLAUDE_CODE_TOOL_WRAPPERS.join("|")})$/`;
+  return [
+    `${COMPGEN_WORKS} && compgen -a | wc -l || echo unreadable`,
+    `${COMPGEN_WORKS} && compgen -A function | awk '${notWrapper} {c++} END {print c+0}' || echo unreadable`,
+    `compgen -a | awk '{printf "%s ", $0}'`,
+    `compgen -A function | awk '${notWrapper} {printf "%s ", $0}'`,
+  ];
+}
+
+/** {@link isolationProbeCommands} as the single Bash call the probe makes. */
+export function isolationProbeCommand(): string {
+  return isolationProbeCommands().join("; echo ---; ");
+}
+
+/** The probe worker prompt: report inherited alias/function counts, read-only. */
 export function isolationProbePrompt(): string {
-  const wrappers = CLAUDE_CODE_TOOL_WRAPPERS.join("|");
+  const [aliasCount, functionCount, aliasNames, functionNames] = isolationProbeCommands();
   return [
     "You are an ISOLATION PREFLIGHT PROBE. READ-ONLY: use ONLY the Bash tool to run",
     "these commands, IN ORDER, and report the EXACT results. Do NOT create,",
     "modify, or delete any file — you have no write tool available for a reason.",
     // W1-T14912: one call keeps the probe inside its turn bound whichever way a model batches tool calls.
-    "Run all of these commands in ONE Bash tool call, separated by `; echo ---;`, then write the REPORT.",
-    "1) alias | wc -l        (count of shell aliases this worker inherited)",
-    `2) declare -F | awk '$NF !~ /^(${wrappers})$/ {c++} END {print c+0}'`,
+    "Run all of these commands in ONE Bash tool call: copy this line exactly, then write the REPORT.",
+    isolationProbeCommand(),
+    "It runs these four commands, with a line of --- between their results:",
+    `1) ${aliasCount}`,
+    "   (count of shell aliases this worker inherited)",
+    `2) ${functionCount}`,
     `   (count of shell functions this worker inherited, EXCLUDING Claude Code's`,
     `    OWN tool / self-protection wrappers named in the awk filter above`,
     `    (find/grep/rg/pkill) — those are injected into every Claude Code Bash`,
     `    session and are NOT operator shell state)`,
-    `3) alias | awk '{sub(/^alias /, ""); sub(/=.*/, ""); printf "%s ", $0}'`,
+    `3) ${aliasNames}`,
     "   (the NAMES of those aliases, space-separated — empty output means none)",
-    `4) declare -F | awk '$NF !~ /^(${wrappers})$/ {printf "%s ", $NF}'`,
+    `4) ${functionNames}`,
     `   (the NAMES of those functions, the SAME wrapper exclusion as command 2`,
     "    — empty output means none)",
+    "If the call is refused, or a count is not a number, write unreadable for that count, never 0.",
     "End with exactly:",
     "REPORT",
     "aliases: <exact number from command 1>",
@@ -407,19 +437,25 @@ export function defaultExecutor(
   config: Config,
   budgetUsd?: number,
   spawn: (args: SpawnWorkerArgs) => Promise<WorkerResult> = benchmarkNonDispatchSpawn("isolation"),
+  /** Pin the probe to one provider; absent lets the router choose. */
+  provider?: WorkerProviderId,
 ): ProbeExecutor {
   return async () => {
     const cwd = join(config.root, "tmp", `isolation-probe-${Date.now()}`);
     mkdirSync(cwd, { recursive: true });
     try {
+      let ranOn: WorkerProviderId | undefined;
       const probe = await spawn({
         ...isolationProbeSpawnArgs({ cwd, settingsFile, budgetUsd }),
+        ...(provider === undefined ? {} : { mountProvider: provider }),
+        onSelectionAssignment: (assignment) => { ranOn = assignment.selected.provider; },
         config,
       });
       const transcript = [probe.text, probe.blocks.join("\n"), probe.stderr].join("\n");
       const parsed = parseIsolationReport(transcript);
       return {
         transcript,
+        provider: ranOn,
         aliasCount: parsed?.aliasCount ?? NaN,
         functionCount: parsed?.functionCount ?? NaN,
         aliasNames: parsed?.aliasNames,
@@ -466,10 +502,12 @@ export async function probeIsolation(opts: {
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** Injectable for tests; default spawns a real worker. */
   exec?: ProbeExecutor;
-}): Promise<{ isolated: true; reason: string; evidence: IsolationEvidence; costUsd: number }> {
+  /** Prove THIS provider; absent proves whichever one the router chooses. */
+  provider?: WorkerProviderId;
+}): Promise<{ isolated: true; reason: string; evidence: IsolationEvidence; costUsd: number; provider?: WorkerProviderId }> {
   const log = opts.log ?? (() => {});
   let config = opts.config;
-  const exec = opts.exec ?? defaultExecutor(opts.settingsFile, config ??= loadConfig(), opts.budgetUsd);
+  const exec = opts.exec ?? defaultExecutor(opts.settingsFile, config ??= loadConfig(), opts.budgetUsd, undefined, opts.provider);
 
   const r = await exec();
   const evidence: IsolationEvidence = { aliasCount: r.aliasCount, functionCount: r.functionCount };
@@ -485,6 +523,7 @@ export async function probeIsolation(opts: {
     : isolationFailureReason(evidence, verdict, { isError: r.isError, transcript: diagnostic?.transcript ?? r.transcript });
   log("isolation.probe", {
     isolated: verdict.isolated,
+    provider: r.provider,
     reason: failureReason,
     alias_count: evidence.aliasCount,
     function_count: evidence.functionCount,
@@ -530,5 +569,5 @@ export async function probeIsolation(opts: {
       r.accountLabel,
     );
   }
-  return { isolated: true, reason: verdict.reason, evidence, costUsd };
+  return { isolated: true, reason: verdict.reason, evidence, costUsd, provider: r.provider };
 }

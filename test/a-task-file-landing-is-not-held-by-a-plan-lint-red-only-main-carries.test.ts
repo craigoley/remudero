@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { landTaskFilesAsync, ownRecordLintOf, type LandTaskFilesOpts, type TaskFileInput } from "#src/lib/feedback-landing.js";
+import { landTaskFilesAsync, onlyEndsAHold, ownRecordLintOf, type LandTaskFilesOpts, type TaskFileInput } from "#src/lib/feedback-landing.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { planPrPreflightAtCommitAsync, type PlanPrPreflightResult } from "#src/lib/plan-pr-emitter.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -264,4 +264,81 @@ test("the own-record lint report is read by record, and a report with no result 
   assert.deepEqual(ownRecordLintOf(1, summary, ids), { ran: false, reason: "lint-plan exited 1 with no result it could name" });
   assert.deepEqual(ownRecordLintOf(null, summary, ids), { ran: false, reason: "lint-plan exited null with no result it could name" });
   assert.deepEqual(ownRecordLintOf(2, "### rmd lint-plan: no plan", ids), { ran: false, reason: "### rmd lint-plan: no plan" });
+});
+
+// W1-T18564: the ops gate files a title with two commas as a warning, and the review's lint blocks it. On 2026-12-24 that
+// refused the end of W1-T18542's hold twice, for wording main already held.
+const WORDY = "unit test: a pair stopped by an error, or already built, leaves a row";
+const HOLD = '  dispatch_hold: true  # built by hand\n  dispatch_hold_until: ["remudero#100"]\n';
+const held = (id: string, proof = WORDY): string => record(id, "as filed", { proof }).replace("  status: queued\n", `  status: queued\n${HOLD}`);
+const ended = (text: string): string => text.replace(HOLD, '  hold_released: "every condition is met"\n');
+/** The landing's own tree is red in the lint, and main alone is green: the lint without a base judges changed records only. */
+const redOffMain = (f: ReturnType<typeof fixture>): Preflight => async (sha) => sha === f.mainSha() ? GREEN : redOn("lint-plan");
+
+test("W1-T18564 criterion 1: an edit that only ends a hold lands although main's copy of the record already fails the lint", async (t) => {
+  for (const [name, preflight] of [["main alone is green", redOffMain], ["main alone is red too", () => async () => redOn("lint-plan")]] as const) {
+    await t.test(name, async (t) => {
+      const f = fixture(t, { mainRecords: { [A]: held(A) } });
+      const result = await f.land([inputOf(A, ended(held(A)))], preflight(f));
+      assert.deepEqual([result.refused, result.setAside, result.error], [[], [], undefined]);
+      assert.deepEqual([result.landed, f.landedFiles()], [[pathOf(A)], [pathOf(A)]]);
+      assert.deepEqual(f.rowsOf("task_files_landing.opened")[0]!.hold_end_passed, { main_sha: f.mainSha(), task_ids: [A] });
+    });
+  }
+  await t.test("beside a clean edit of another record, both land in one pull request", async (t) => {
+    const f = fixture(t, { mainRecords: { [A]: held(A) } });
+    // As the real lint does, this one judges the records a commit changes: B alone is clean.
+    const result = await f.land([inputOf(A, ended(held(A))), clean(B)], async (sha) =>
+      execFileSync("git", ["-C", f.checkout, "show", `${sha}:${pathOf(A)}`], { encoding: "utf8" }).includes("hold_released") ? redOn("lint-plan") : GREEN);
+    assert.deepEqual([result.refused, result.landed, f.opened.length], [[], [pathOf(A), pathOf(B)], 1]);
+  });
+});
+
+test("W1-T18564 criterion 2: any other change beside the hold and any finding main does not carry are refused as before", async (t) => {
+  const changes: Array<[string, string, (text: string) => string]> = [
+    ["a changed file list", WORDY, (text) => text.replace("[src/lib/held.ts, test/held.test.ts]", "[src/lib/held.ts, src/lib/other.ts, test/held.test.ts]")],
+    ["a changed criterion", WORDY, (text) => text.replace("the fixture proof is resolvable", "the fixture proof is resolvable twice")],
+    ["a changed proof", WORDY, (text) => text.replace("leaves a row", "leaves two rows")],
+    ["a new finding", "unit test: test/held.test.ts", (text) => text.replace("unit test: test/held.test.ts", WORDY)],
+  ];
+  for (const [name, proof, change] of changes) {
+    await t.test(name, async (t) => {
+      const main = held(A, proof);
+      const f = fixture(t, { mainRecords: { [A]: main } });
+      const edit = change(ended(main));
+      assert.notEqual(edit, ended(main), "the edit changes more than the hold");
+      const result = await f.land([inputOf(A, edit)], redOffMain(f));
+      assert.deepEqual([result.refused.map((r) => r.path), result.landed, f.opened], [[pathOf(A)], [], []]);
+    });
+  }
+  await t.test("another check's red", async (t) => {
+    for (const check of ["shard-census", "proof-discrimination"] as const) {
+      const f = fixture(t, { mainRecords: { [A]: held(A) } });
+      const result = await f.land([inputOf(A, ended(held(A)))], async (sha) => sha === f.mainSha() ? GREEN : redOn(check));
+      assert.deepEqual(result.refused.map((r) => [r.path, r.failures]), [[pathOf(A), redOn(check).failures]]);
+    }
+  });
+  await t.test("the end of a hold on a record the lint finds clean: the red has another cause", async (t) => {
+    const main = held(A, "unit test: test/held.test.ts");
+    const f = fixture(t, { mainRecords: { [A]: main } });
+    const result = await f.land([inputOf(A, ended(main))], redOffMain(f));
+    assert.deepEqual(result.refused.map((r) => [r.path, r.failures]), [[pathOf(A), redOn("lint-plan").failures]]);
+  });
+  await t.test("a record that differs from the code root's copy of the id: the edit can be what made them differ", async (t) => {
+    const [id] = publicIds();
+    const f = fixture(t, { mainRecords: { [id]: held(id) } });
+    asOpsInstance(t, f.stateRoot);
+    const result = await f.land([inputOf(id, ended(held(id)))], redOffMain(f));
+    assert.deepEqual([result.refused.map((r) => r.path), result.landed], [[pathOf(id)], []]);
+    assert.match(result.refused[0]!.reason, /hold different bytes for this id/);
+  });
+});
+
+test("W1-T18564: only a hold that goes counts as the end of a hold", () => {
+  const main = held(A);
+  assert.equal(onlyEndsAHold(main, ended(main)), true);
+  assert.equal(onlyEndsAHold(main, main), false, "the hold is still there");
+  assert.equal(onlyEndsAHold(ended(main), ended(main)), false, "there was no hold to end");
+  assert.equal(onlyEndsAHold(main, ended(main) + ended(held(B))), false, "a second record came with it");
+  assert.equal(onlyEndsAHold("not a list", ended(main)), false);
 });

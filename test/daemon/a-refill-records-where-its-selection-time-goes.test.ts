@@ -163,7 +163,7 @@ test("a task precondition is timed through its normal command reader", async () 
 
 const guardNames = [
   "guard_exclude_ids", "guard_dispatch_hold", "guard_operator_release_contract_changed", "guard_verify",
-  "guard_record_task", "guard_workflow_paths", "guard_status_blocked", "guard_foreign_repo", "guard_unmet_dependencies",
+  "guard_record_task", "guard_status_blocked", "guard_workflow_paths", "guard_foreign_repo", "guard_unmet_dependencies",
 ] as const;
 
 /** One tick over six queued tasks whose `dispatch_hold` reads advance the timing clock by 5 ms apiece. */

@@ -3,7 +3,7 @@
 // pairing module through its injected ports, the live ports over a temp ledger with a fake review command, and the
 // review lane's own postReview effect.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -25,6 +25,7 @@ import {
   REVIEW_SHADOW_PAIR_SCORED_STEP, REVIEW_SHADOW_PAIR_STEP, scorePair, shadowPairAdmission, shadowPairFromRow, shadowPairHook,
   type PostedLiveReview, type ShadowPairPorts, type ShadowReviewOutcome,
 } from "#src/lib/review-shadow-pairs.js";
+import { REVIEW_RECORD_ONLY_FLAG } from "#src/lib/review-record.js";
 import { CALIBRATION_HEAD_FLAG, REVIEWER_MODEL_PIN_FLAG } from "#src/lib/reviewer-calibration.js";
 import { REVIEWER_SHADOW_FLAG, reviewerShadowStep } from "#src/lib/reviewer-health.js";
 import { installDetachedWorkHost, resetChildWork, type OpenPrView } from "#src/lib/sweep.js";
@@ -260,7 +261,7 @@ test("W1-T15448 a live PASS and fresh shadow FAIL yield a disagreement and a sco
     });
   });
 
-  await t.test("the real review command declines a shadow pinned to a head its open pull request has moved off", async () => {
+  await t.test("a record-only review declines a head its open pull request has moved off", async () => {
     const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15448-cmd-`));
     try {
       let judged = 0;
@@ -272,7 +273,8 @@ test("W1-T15448 a live PASS and fresh shadow FAIL yield a disagreement and a sco
         liveWorkerRunIds: new Set(),
       } as never;
       const code = await withLiveWritesAllowed(() => reviewCommand(host, "41",
-        ["--repo", "acme/remudero", REVIEWER_SHADOW_FLAG, CALIBRATION_HEAD_FLAG, HEAD, REVIEWER_MODEL_PIN_FLAG, "claude:claude-sonnet-5-5"], {
+        ["--repo", "acme/remudero", REVIEWER_SHADOW_FLAG, CALIBRATION_HEAD_FLAG, HEAD, REVIEWER_MODEL_PIN_FLAG, "claude:claude-sonnet-5-5",
+          REVIEW_RECORD_ONLY_FLAG, join(root, "decision.json")], {
           reviewAttemptId: attemptId,
           resolveOwnerRepo: () => ({ owner: "acme", repo: "remudero" }),
           fetchView: () => ({ number: 41, state: "open", html_url: PR_URL, head: { sha: LATER_HEAD, ref: "feature" }, body: "" }),
@@ -283,7 +285,8 @@ test("W1-T15448 a live PASS and fresh shadow FAIL yield a disagreement and a sco
       assert.equal(judged, 0);
       const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Row);
       const row = rows.find((r) => r.step === `shadow.${REVIEW_SHADOW_HEAD_MOVED_STEP}`)!;
-      assert.deepEqual([row.pinned_head_sha, row.current_head_sha, row.review_attempt_id], [HEAD, LATER_HEAD, attemptId]);
+      assert.deepEqual([row.pinned_head_sha, row.current_head_sha, row.review_attempt_id, row.judged], [HEAD, LATER_HEAD, attemptId, false]);
+      assert.equal(existsSync(join(root, "decision.json")), false, "no other host gets a decision to post");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -393,7 +396,7 @@ test("W1-T15448 a shadow review starts on measured headroom and a skip names the
     assert.equal(logged.length, 1);
     assert.equal(logged[0]!.outcome, "skipped");
     assert.equal(logged[0]!.short_resource, "headroom");
-    assert.match(String(logged[0]!.reason), /below-reserve \(1% remaining, reserve 5%\)/);
+    assert.match(String(logged[0]!.reason), /below-reserve \(1% remaining, reserve 10%\)/);
   });
   await t.test("a throwing capacity read is skipped as capacity-unread", async () => {
     const rows = [postedRow({ provider: "claude", model: "claude-sonnet-5-5", state: "success", met: [true, true], head: "c".repeat(40), ts: "2026-11-30T10:00:00.000Z" }),

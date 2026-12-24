@@ -61,8 +61,9 @@ function slowTaskIdCheck(dir: string, marker: string): void {
   mkdirSync(join(dir, "scripts"), { recursive: true });
   writeFileSync(join(dir, "scripts", "task-id-existence-check.mjs"), [
     'import { appendFileSync } from "node:fs";',
-    "const start = Date.now();",
-    `setTimeout(() => { appendFileSync(${JSON.stringify(marker)}, \`\${start} \${Date.now()}\\n\`); process.exit(0); }, 2000);`, "",
+    "const now = () => Math.floor(performance.timeOrigin + performance.now());",
+    "const start = now();",
+    `setTimeout(() => { appendFileSync(${JSON.stringify(marker)}, \`\${start} \${now()}\\n\`); process.exit(0); }, 2000);`, "",
   ].join("\n"));
 }
 
@@ -251,9 +252,9 @@ test("W1-T12198 criterion 2: a propose outcome still opens its own pull request 
       writeFileSync(join(cwd, "plan", "tasks.d", `${id}-fixture.yaml`), [
         `- id: ${id}`, `  title: "a task filed for feedback#${f.feedbackId}"`, "  repo: remudero", "  origin: architect",
         "  depends_on: []", "  type: implement", "  design: |", "    NO-INVARIANTS: synthetic lint fixture with no inherited behavior to preserve", "  verify: auto", "  status: queued", "  attempts: 0",
-        "  files: [test/inbox/a-triage-outcome-that-files-no-task-lands-through-the-feedback-landing.test.ts]",
+        "  files: [test/filed-fixture.test.ts]",
         "  acceptance:", '    - claim: "the thing holds"',
-        '      proof: "unit test: test/inbox/a-triage-outcome-that-files-no-task-lands-through-the-feedback-landing.test.ts"', "",
+        '      proof: "grep: the filed line in test/filed-fixture.test.ts"', "",
       ].join("\n"));
       return `PROPOSED: file ${id} for feedback#${f.feedbackId}`;
     });
@@ -383,8 +384,8 @@ test("W1-T12198 criterion 6: the test goes through the rmd triage command, and t
 });
 
 /** W1-T12790: when a 50 ms timer started before `call` fired, in epoch ms. A synchronous spawn holds it back.
- *  The firings are read on the host clock, as the slow check's child stamps its window: a child's clock does not
- *  follow a shifted test clock, and the two windows then never overlap (W1-T14786). */
+ *  The firings and the slow check's window are both read on the host clock, which no shifted test clock moves:
+ *  on two different clocks the windows never overlap (W1-T14786, W1-T17723). */
 async function timerFirings<T>(call: () => Promise<T>): Promise<{ result: T; firings: number[] }> {
   const firings: number[] = [];
   const timer = setInterval(() => firings.push(Math.floor(performance.timeOrigin + performance.now())), 50);

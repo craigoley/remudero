@@ -73,6 +73,11 @@ export function targetProfiles(): readonly TargetProfile[] {
   return loaded;
 }
 
+/** The test folders of every registered target, each once. A folder no row names is never one, whoever asks for it. */
+export function registeredTestRoots(): string[] {
+  return [...new Set(targetProfiles().flatMap((t) => t.suiteRoots.map((r) => r.root)))];
+}
+
 /** The row for this exact owner AND repository name; the same name under another owner is another target. */
 export function targetProfileFor(owner: string, repo: string): TargetProfile | undefined {
   return targetProfiles().find((t) => t.owner === owner && t.repo === repo);

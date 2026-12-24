@@ -29,6 +29,7 @@ import { execFileLoopBounded } from "./loop-bounded-child.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
+import { runStepsAsync, runStepsSync, step, type Steps } from "./git-push.js";
 import { execWhitelistedProof, INSTRUMENT_SURFACE, matchedLinesAreAllComments, parseWhitelistedProof, type WhitelistedProof } from "./review.js";
 import { quotedProofValue, shardProofLineCarries, type ProofDiscriminationEvidence } from "./sweep.js";
 import { escapeGrepLiteral, parseDiffLines, renderAcceptanceBlock } from "./plan-pr-emitter.js";
@@ -644,7 +645,7 @@ export type ScopeAmendmentOutcome = Exclude<ProofAmendmentOutcome, { kind: "inel
 
 /** W1-T12543: scope-amendment refusals a fresh read can clear. The fix lane asks once more before it refuses the commit. */
 export const SCOPE_AMENDMENT_RETRYABLE_REFUSALS: ReadonlySet<string> =
-  new Set(["scope-amendment-error", "worker-diff-unreadable", "shard-drifted", "target-pr-unreadable"]);
+  new Set(["scope-amendment-error", "worker-diff-unreadable", "shard-drifted", "target-pr-unreadable", "scope-pr-create-failed"]);
 
 /** W1-T2891's two Stryker registration files. Review admits them beside the product change they register, because a
  *  new suite cannot be registered before it exists; refusing them as scope left a task that adds a classify.ts suite
@@ -967,6 +968,54 @@ function onlyTaskFilesGrew(observed: string, base: string, taskId: string): bool
     before.paths.every((path) => after.paths.includes(path));
 }
 
+type UnreadBranch = { unread: string };
+
+/** W1-T14012: whether origin's amendment branch only lacks its pull request. True when merging it into main now leaves the
+ *  very tree this pass committed as `sha`. False when the push must decide: no such branch, or one it fast-forwards. An
+ *  unread branch is left to the push too, with the reason. A branch that had a pull request is refused, since a person
+ *  may have closed that one, and a branch with any other edit throws; a person ends either by reopening or opening a
+ *  pull request, or by deleting the branch. */
+function* pushedScopeBranch(run: (args: string[]) => string | Promise<string>, branch: string, sha: string): Steps<boolean | UnreadBranch | ScopeRefusal> {
+  const git = function* (...args: string[]) { return (yield* step(() => run(args))).trim(); };
+  let ours: string, base: string, tip: string;
+  try {
+    [ours, base] = (yield* git("rev-parse", `${sha}^{tree}`, `${sha}^`)).split("\n") as [string, string];
+    tip = (yield* git("ls-remote", "origin", `refs/heads/${branch}`)).split(/\s/)[0]!;
+    if (tip === "") return false;
+    yield* git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", tip);
+    if (tip !== sha && (yield* git("merge-base", sha, tip)) === tip) return false;
+  } catch (error) {
+    return { unread: String(error) }; // the push reads the same origin, and it never overwrites a branch
+  }
+  const at = `${branch} at ${tip.slice(0, 12)}`;
+  const commits = new Set((yield* git("rev-list", "--first-parent", `${base}..${tip}`)).split("\n"));
+  const had = (yield* git("ls-remote", "origin", "refs/pull/*/head")).split("\n").find((line) => commits.has(line.split("\t")[0]!));
+  if (had) {
+    return refuseScope("scope-branch-had-pr", `${at} was the head of pull request #${had.split("/")[2]}, which is not listed as open: ` +
+      "reopen it, or delete the branch to file the amendment again");
+  }
+  let merged: string | undefined;
+  try {
+    merged = yield* git("merge-tree", "--write-tree", "--no-messages", base, tip);
+  } catch (error) {
+    const { status, code } = error as { status?: unknown; code?: unknown };
+    if (status !== 1 && code !== 1) throw error; // exit 1 is a conflict
+  }
+  if (merged === ours) return true;
+  throw new Error(`${at} does not carry this amendment as main stands: open its pull request by hand or delete the branch`);
+}
+
+/** Push unless the branch is already there. A push that fails after an unread branch names both causes. */
+function pushScopeBranch(push: () => void, there: boolean | UnreadBranch): void {
+  if (there === true) return;
+  try {
+    push();
+  } catch (error) {
+    if (there === false) throw error;
+    throw new Error(`${String(error)} (its branch on origin could not be read before the push: ${there.unread})`, { cause: error });
+  }
+}
+
 export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts): ScopeAmendmentOutcome {
   const prepared = preparePublicScopeRequest(request, deps);
   if ("kind" in prepared) return prepared;
@@ -975,7 +1024,9 @@ export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: Proo
   try {
     const staged = worktree.stage();
     if ("kind" in staged) return staged;
-    staged.push();
+    const pushed = runStepsSync(pushedScopeBranch((args) => scopeWorkGit(worktree.wp, args, "utf8"), prepared.branch, staged.sha));
+    if (typeof pushed === "object" && "kind" in pushed) return pushed;
+    pushScopeBranch(staged.push, pushed);
     return staged.open();
   } finally {
     deps.worktreeRemove(deps.repoDir, worktree.wp);
@@ -998,9 +1049,12 @@ export async function requestScopeAmendmentAtMain(request: ScopeAmendmentRequest
       const refusal = await readScopeTarget(request, deps.readTargetPr);
       if (refusal) return refusal;
     }
-    staged.push();
+    const pushed = await runStepsAsync(pushedScopeBranch((args) => hostWorktreeGitAsync(worktree.wp, args, { maxBuffer: 1 << 26 }),
+      prepared.branch, staged.sha));
+    if (typeof pushed === "object" && "kind" in pushed) return pushed;
+    pushScopeBranch(staged.push, pushed);
     // The push can run pre-push gates while the target is still free to close or merge.
-    if (hosted) {
+    if (hosted && pushed !== true) {
       const refusal = await readScopeTarget(request, deps.readTargetPr);
       if (refusal) return refusal;
     }
@@ -1020,7 +1074,7 @@ function startPublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAm
   const build = request.kind === "build";
   const wp = deps.worktreePathFor(build ? `${request.taskId}-build-${digest}` : request.taskId, request.prNumber);
   deps.worktreeAdd(deps.repoDir, wp, branch);
-  const stage = (source?: ScopeSource): ScopeAmendmentOutcome | { push: () => void; open: () => ScopeAmendmentOutcome } => {
+  const stage = (source?: ScopeSource): ScopeAmendmentOutcome | { sha: string; push: () => void; open: () => ScopeAmendmentOutcome } => {
     const currentShard = deps.findShard(wp, request.taskId);
     if (!currentShard || currentShard.path !== shard.path ||
         (currentShard.text !== shard.text && !onlyTaskFilesGrew(shard.text, currentShard.text, request.taskId))) {
@@ -1057,9 +1111,16 @@ function startPublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAm
           ...(riskRaise ? [{ claim: `risk is raised to high for ${riskRaise.subsystems}`, proof: `grep: ^ *risk: high in ${shard.path}` }] : []),
           ...(newlyReparked ? [{ claim: "the amended machine task returns to the judge", proof: `grep: ^ *verify: human in ${shard.path}` }] : [])]);
     return {
+      sha,
       push: () => deps.gitPush(wp, branch, sha),
       open: () => {
-        const created = deps.createPr({ title, head: branch, base: "main", body });
+        let created: ReturnType<ProofAmendmentWritePorts["createPr"]>;
+        try {
+          created = deps.createPr({ title, head: branch, base: "main", body });
+        } catch (error) {
+          const reason = `${branch} is pushed with no confirmed pull request; the next pass finds or opens it: ${String(error)}`;
+          return refuse("scope-pr-create-failed", reason);
+        }
         deps.recordIdentity(key, { amendmentUrl: created.prUrl, amendmentNumber: created.prNumber, merged: false });
         return { kind: "created", amendmentUrl: created.prUrl, amendmentNumber: created.prNumber };
       },
@@ -1073,6 +1134,8 @@ export interface OpsScopeAmendmentIo {
   readRecord: (at: PlanDestinationRepository, sourcePath: string | undefined) => Promise<(ScopeShard & { pin: string }) | undefined>;
   land: (at: PlanDestinationRepository, input: TaskFileInput, pin: string) => Promise<TaskFilesLandingResult>;
   readTargetPr?: GhApiFetcher;
+  /** W1-T17918: told of the record before and after an amendment that returned it to the judge. */
+  amended?: (before: Task, after: Task, amendmentUrl: string) => void;
 }
 
 export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, sourcePath: string | undefined,
@@ -1126,6 +1189,10 @@ export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, s
     return refuse("ops-landing-failed", "landing did not name a pull request in the plan destination");
   }
   ports.recordIdentity(prepared.key, { amendmentUrl: result.prUrl, amendmentNumber: target.prNumber, merged: false });
+  if (amended.reparked && ports.amended) {
+    const loaded = (text: string) => parseTasksFromYaml(text, shard.path).find((task) => task.id === request.taskId)!;
+    ports.amended(loaded(shard.text), loaded(amended.text), result.prUrl);
+  }
   return { kind: "created", amendmentUrl: result.prUrl, amendmentNumber: target.prNumber };
 }
 

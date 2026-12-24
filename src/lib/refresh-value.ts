@@ -59,6 +59,8 @@ export interface RefreshValueInput {
   strict: boolean | undefined;
   /** The PR's required CI is mid-run. */
   ciInFlight: boolean;
+  /** This head's review has passed. */
+  passed?: boolean;
   judge?: RefreshJudgeVerdict;
   ciMinutes?: number;
   queueDepth?: number;
@@ -76,6 +78,8 @@ export interface RefreshValue {
 /** W1-T7735 — THE VALUE TEST. Pure; the order of the arms is the policy:
  *  1. CI in flight: only a judge ruling `overlap` refreshes, since a refresh would cancel or
  *     duplicate a run that may land green.
+ *     A passed head is not refreshed then, whatever the judge says: the merge step judges main's change
+ *     once the run is green, and a refresh costs a second review (#23709, #23711).
  *  2. A repair a refresh performs is worth its run.
  *  3. Strict or unread protection keeps the legacy refresh, because staleness can block a merge.
  *  4. Direct overlap refreshes.
@@ -93,6 +97,9 @@ export function decideRefresh(input: RefreshValueInput): RefreshValue {
     if (input.judge === "independent") return out("skip", `${subject}: the judge ruled independent`, 0);
     return out("skip", `${subject}: judge-unavailable — no ruling, so no refresh this pass`, 0);
   };
+  if (input.ciInFlight && input.passed === true) {
+    return out("skip", "CI in flight on a passed head: the merge step judges main's change once it is green", 0);
+  }
   if (input.ciInFlight) return fromJudge("CI in flight; a refresh would cancel or duplicate the run");
   if (input.repairNeeded) return out("refresh", "repair: the refresh clears a fault the head cannot clear itself", reach + 1);
   if (input.strict !== false) {

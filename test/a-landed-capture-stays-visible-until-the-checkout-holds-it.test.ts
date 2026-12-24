@@ -140,3 +140,34 @@ test(`${PROOF}: a separate served checkout must hold the bytes even when the dae
   assert.equal(fx.listed()[0]?.id, "fb-checkout");
   assert.equal(fx.listed()[0]?.landing, undefined);
 });
+
+test("W1-T17978 criterion 1: a queued copy that main held and has moved past leaves the queue once the checkout holds main's record", () => {
+  const fx = fixture();
+  fx.queue(NEW);
+  fx.landUpstream(NEW);
+  fx.landUpstream(ACCEPTED);
+
+  const held = sweepFeedbackLanding(fx.checkout.dir, fx.opts);
+  assert.equal(held.error, undefined);
+  assert.deepEqual(queuedFeedbackLandings(fx.stateRoot), [REL], "the checkout has no copy yet, so the queued one stays visible");
+
+  fx.checkout.git("merge", "--ff-only", "origin/main");
+  assert.equal(fx.listed()[0]?.status, "new", "the queued copy hides main's newer status until the sweep");
+  assert.equal(sweepFeedbackLanding(fx.checkout.dir, fx.opts).error, undefined);
+  assert.deepEqual(queuedFeedbackLandings(fx.stateRoot), []);
+  assert.equal(fx.listed()[0]?.status, "accepted");
+  assert.equal(fx.listed()[0]?.landing, undefined);
+});
+
+test("W1-T17978 invariant: a queued copy that main never held stays queued and is still refused by name", () => {
+  const fx = fixture();
+  fx.queue(NEW.replace("raw: capture", "raw: unlanded words of a capture"));
+  fx.landUpstream(NEW);
+  fx.landUpstream(ACCEPTED);
+  fx.checkout.git("pull", "-q", "--ff-only", "origin", "main");
+  // A landing that never merged leaves its blob in the object store, so the blob's existence proves nothing.
+  fx.checkout.git("hash-object", "-w", join(fx.stateRoot, "state", "feedback-landing-pending", REL));
+  const result = sweepFeedbackLanding(fx.checkout.dir, fx.opts);
+  assert.deepEqual(result.refused?.map(({ path }) => path), [REL]);
+  assert.deepEqual(queuedFeedbackLandings(fx.stateRoot), [REL], "bytes that are nowhere else are never dropped");
+});

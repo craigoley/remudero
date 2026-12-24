@@ -142,7 +142,8 @@ function fixture(t: TestContext, rows: Row[], view: Partial<OpenPrView> = {}) {
   return { run, lightPass, reviewed, append: ledger.append, readRows };
 }
 
-async function requeueAndReview(f: ReturnType<typeof fixture>, state: "success" | "failure") {
+async function requeueAndReview(f: ReturnType<typeof fixture>) {
+  const state = "failure";
   const deliveredRun = "review-old-code";
   f.append([terminal(state, OLD_CODE, deliveredRun, "2026-11-29T07:50:00Z")]);
   const pendingPosts: number[] = [];
@@ -157,7 +158,7 @@ async function requeueAndReview(f: ReturnType<typeof fixture>, state: "success" 
   assert.equal(requeues.length, 1);
   assert.equal(requeues[0]?.delivered_run_id, deliveredRun);
   assert.equal(requeues[0]?.delivered_state, state);
-  assert.deepEqual(pendingPosts, state === "failure" ? [PR_NUMBER] : []);
+  assert.deepEqual(pendingPosts, [PR_NUMBER]);
   assert.equal(result.decision.acted, true, JSON.stringify(result.decision));
   assert.deepEqual(result.restored, []);
   return requeues[0]!;
@@ -184,7 +185,7 @@ test("W1-T15330 criterion 2: only a success or failure post marks a review key d
     assert.deepEqual(f.reviewed, Array<string>(pass).fill(peerHead), `the green peer gets the only slot on pass ${pass}`);
   }
 
-  await requeueAndReview(f, "success");
+  await requeueAndReview(f);
   assert.deepEqual(f.reviewed, [peerHead, peerHead, peerHead, HEAD]);
 
   // The replacement posts pending, then fails at startup. Its claim cannot resurrect the old verdict.
@@ -202,7 +203,7 @@ test("W1-T15330 criterion 2: only a success or failure post marks a review key d
 test("a completed verdict still dedups and a second start failure stays held", async (t) => {
   for (const state of ["success", "failure"] as const) {
     const f = fixture(t, hold(), HELD_VIEW);
-    const requeue = await requeueAndReview(f, state);
+    const requeue = await requeueAndReview(f);
     assert.deepEqual(f.reviewed, [HEAD], "a superseded load hold cannot block the re-review");
 
     const freshRun = "review-new-code";

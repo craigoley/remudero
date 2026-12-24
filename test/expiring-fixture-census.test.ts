@@ -346,7 +346,8 @@ test("W1-T3272: main reads the real test-file population and sweep staleDays pol
   });
 
   assert.equal(code, 0, "fresh fixtures should let the CLI pass");
-  // W1-T3388 added a THIRD seam call: the base-ref probe behind attribution. It is pinned here
+  // W1-T3388 added a THIRD seam call: the base-ref probe behind attribution. W1-T18320 added the
+  // fourth: the commit where this branch left that base. Both are pinned here
   // rather than exempted, because this test's subject is that `main` reaches the world ONLY through
   // the injected seam — and the probe honours that, which is the property worth keeping. The
   // follow-on `git show <base>:<file>` is absent because it runs per REPORTED file and this fixture
@@ -355,6 +356,7 @@ test("W1-T3272: main reads the real test-file population and sweep staleDays pol
     "git ls-files test/*.test.ts",
     "node --import tsx -e import {loadDefaultPolicy} from './src/lib/policy.ts'; console.log(JSON.stringify(loadDefaultPolicy().values.sweep));",
     "git rev-parse --verify origin/main^{commit}",
+    "git merge-base origin/main HEAD",
   ]);
   assert.match(output.join("\n"), /OK -- 1 fixture stamp/);
 });

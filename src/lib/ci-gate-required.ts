@@ -68,6 +68,61 @@ export function readCiGateRequiredNames(
   return [];
 }
 
+/** W1-T10818: `gates` are the jobs ci.yml keeps as `if: false` while another job's last step posts their results. */
+export type PostedGatesRead =
+  | { kind: "gates"; gates: string[] }
+  | { kind: "none" }
+  | { kind: "unreadable"; repository: string; path: string; reason: string };
+
+interface CiWorkflowJob { name?: string; if?: unknown; steps?: { id?: string; run?: string }[] }
+
+/** Parsing ci.yml costs tens of milliseconds, so one file's result is kept until its text changes. */
+const parsedPostedGates = new Map<string, { text: string; gates: string[] }>();
+
+function postedGatesIn(text: string): string[] {
+  const workflow = parse(text) as { jobs?: Record<string, CiWorkflowJob> } | null;
+  const jobs = Object.entries(workflow?.jobs ?? {}).map(([key, job]) => ({ ...job, name: job.name ?? key }));
+  for (const job of jobs) {
+    const report = job.steps?.find((step) => step.id === "report-gates")?.run;
+    if (report === undefined) continue;
+    const posted = new Set([...report.matchAll(/^\s*report\s+"([^"]+)"/gm)].map((call) => call[1]));
+    return jobs.filter((stub) => stub.if === false && posted.has(stub.name)).map((stub) => stub.name);
+  }
+  return [];
+}
+
+/** `none`: a managed repository that posts no gates. Core does post them, so finding none there is `unreadable`. */
+export function readPostedGatesContract(
+  source: CiGateRequiredSource,
+  read: CiGateWorkflowReader = readWorkflowFile,
+): PostedGatesRead {
+  const path = join(source.checkoutRoot, ".github", "workflows", "ci.yml");
+  const unreadable = (reason: string): PostedGatesRead => ({ kind: "unreadable", repository: source.repository, path, reason });
+  try {
+    const text = read(path);
+    const held = parsedPostedGates.get(path);
+    const gates = held?.text === text ? held.gates : postedGatesIn(text);
+    parsedPostedGates.set(path, { text, gates });
+    if (gates.length > 0) return { kind: "gates", gates };
+    return source.isSelf ? unreadable("no `if: false` job is posted by a report-gates step") : { kind: "none" };
+  } catch (error) {
+    if (!source.isSelf && (error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "none" };
+    return unreadable(String(error));
+  }
+}
+
+/** No gates leaves every name read as it was before W1-T10818; an unread contract also writes one row. */
+export function readPostedGates(
+  source: CiGateRequiredSource,
+  log: (step: string, fields: Record<string, unknown>) => void,
+): string[] {
+  const result = readPostedGatesContract(source);
+  if (result.kind === "unreadable") {
+    log("ci_gate.required_unreadable", { repository: result.repository, path: result.path, reason: result.reason });
+  }
+  return result.kind === "gates" ? result.gates : [];
+}
+
 /** Compatibility for the already repository-aware dependency and daemon main-health readers. */
 export function readCiGateRequiredChecks(root: string, read: CiGateWorkflowReader = readWorkflowFile): string[] {
   const result = readRequiredWorkflow(root, read);
