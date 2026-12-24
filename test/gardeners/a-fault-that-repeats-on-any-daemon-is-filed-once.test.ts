@@ -10,6 +10,7 @@ import type { GardenCheckout, GardenerDeps } from "#src/lib/gardener.js";
 import { createLogRequestPass, LOG_REQUEST_BRANCH, LOG_REQUEST_POLL_MS, LOG_REQUEST_START_BYTES } from "#src/lib/log-request-answers.js";
 import { logRequestGuide, parseLogRequest, renderLogAnswer } from "#src/lib/log-request.js";
 import { loadPlanFromYaml, type Task } from "#src/lib/plan.js";
+import { SUCCESS_VERDICTS } from "#src/lib/repo-dashboard-route.js";
 import { scoutGardenSpec } from "#src/lib/scout-gardener.js";
 import { dueRepeatRequests, exchangeRepeats, liveRepeatPorts, readRepeatAnswer, repeatFaults, REPEATS_EXCHANGE_FAILED_STEP, REPEATS_READ_STEP, type RepeatPorts } from "#src/lib/scout-repeats.js";
 import { answerLogRequests } from "#src/log-request-child.js";
@@ -35,6 +36,7 @@ const PRODUCT: Row[] = [
   { ts: at(2), ...GAVE_WAY, task_id: "SITE-T2" },
   ...["SITE-T3", "SITE-T4", "SITE-T5"].map((task_id, i) => ({ ts: at(3, i), step: "verdict", verdict: "failed", task_id, reason: `openPullRequestChecked: ${task_id} proof did not pass (unit test: title ${i})` })),
   ...times(2, { step: "dispatch_hold.release", outcome: "refused", hold_task: "W1-T5", reason: "the plan preflight refused it" }),
+  ...[...SUCCESS_VERDICTS].flatMap((verdict, i) => times(6, { step: "verdict", verdict, task_id: `SITE-T${10 + i}` })),
   ...times(8, { step: "dispatch_hold.release", outcome: "waiting", hold_task: "W1-T6" }),
 ];
 
@@ -55,7 +57,7 @@ test("W1-T18568: a repeats request counts how often one task or pull request end
     ["dispatch_hold.release", "refused", 2, 1, 2, "W1-T5"],
     ["verdict", "failed: openPullRequestChecked: <task> proof did not pass", 3, 3, 1, "SITE-T3"],
   ], "a success is no ending, and one cause is not split by the task or the proof its reason names");
-  assert.deepEqual(read.ends, { verdict: 8, "fix.done": 24, "dispatch_hold.release": 10 });
+  assert.deepEqual(read.ends, { verdict: 26, "fix.done": 24, "dispatch_hold.release": 10 });
   assert.equal(read.incomplete, false);
   assert.equal(readRepeatAnswer("# No answer to x\n"), undefined);
   const refused = parseLogRequest(JSON.stringify({ instance: "site", form: "repeats", since: at(0), steps: ["verdict"] }));
@@ -182,9 +184,18 @@ test("W1-T18568: a repeated ending is filed once with every daemon's count, and 
   assert.equal(filed.origin, `scout:${CAUSE}`);
   assert.equal(filed.verify, "human");
   assert.equal(filed.files![0], "src/lib/writer.ts", "the file that writes the ending comes first");
-  assert.match(filed.rationale!, /2026-12-23 wreck: 13 of 20 ends, at most 12 for one \(112\)\./);
-  assert.match(filed.rationale!, /2026-12-23 core: 0 of 20 ends\./);
+  assert.match(filed.rationale!.replace(/\s+/g, " "), /2026-12-23: wreck 13 of 20 ends, at most 12 for one \(112\); site 8 of 20 ends, at most 7 for one \(112\); core 0 of 20 ends\./);
   assert.doesNotMatch(`${filed.title}${JSON.stringify(filed.acceptance)}`, /wreck|site|112/, "what a public pull request quotes names no product");
+
+  const names = ["core", "site", "console", "ops", "arcade", "wreck", "ask", "words"];
+  const week = ["17", "18", "19", "20", "21", "22", "23"].map((d) => `2026-12-${d}`);
+  const long = scout({ rows: week.flatMap((day) => names.map((name) => answerRow(name, name === "site" ? 7 : 0, `${day}T12:05:00.000Z`, day))) });
+  const wide = long.apply({ root, branch: "scout-2" } as unknown as GardenCheckout, { actions: long.candidates(long.inventory(), () => 0), acting: ["file-uncovered-symptom"] }, {});
+  const said = loadPlanFromYaml(readFileSync(join(root, wide!.paths[0]!), "utf8"), "wide.yaml").tasks[0]!.rationale!.replace(/\s+/g, " ");
+  for (const day of week) {
+    const line = said.slice(said.indexOf(`${day}: `)).split(".")[0]!;
+    assert.deepEqual(names.filter((name) => !line.includes(`${name} ${name === "site" ? 8 : 0} of 20 ends`)), [], `${day} names every daemon`);
+  }
 
   const again = scout({ rows: [answerRow("site", 7)], open: [filed] }).inventory();
   assert.deepEqual([again.selected, again.repeats], [[], [{ cause: CAUSE, covered_by: [filed.id] }]]);

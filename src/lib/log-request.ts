@@ -64,6 +64,8 @@ const CLASS_CHARS = 120;
  * changes, so two refusals already are a repeat.
  */
 export const REPEAT_LIMITS: Readonly<Record<string, number>> = Object.freeze({ verdict: 5, "fix.done": 5, "dispatch_hold.release": 2 });
+/** The verdicts of an attempt that got its result: the ones `SUCCESS_VERDICTS` in repo-dashboard-route.ts names, which is too large to load here. */
+export const REPEAT_SUCCESS_VERDICTS: ReadonlySet<string> = new Set(["merged", "already_satisfied", "awaiting_merge"]);
 /** The columns of the `repeats` table; `scout-repeats.ts` reads them back. */
 export const REPEAT_COLUMNS = ["step", "ending", "rows", "subjects", "most", "subject"] as const;
 /** Rows of one table an answer prints; the answer always names how many it left out. */
@@ -465,6 +467,7 @@ function endingWithoutSuccess(row: Row): { ending: string; subject: string } | u
   }
   if (row.step === "dispatch_hold.release") return row.outcome === "refused" ? made("refused", word(row, "hold_task")) : undefined;
   const verdict = word(row, "verdict");
+  if (verdict !== undefined && REPEAT_SUCCESS_VERDICTS.has(verdict)) return undefined;
   const reason = textField(row, "reason") ?? textField(row, "error");
   // What follows a bracket names one proof or one byte count, so it would split one cause into many.
   const cls = reason === undefined ? undefined : logRequestClass(reason.replace(/\b[A-Z][A-Z0-9]*-T\d+\b/g, "<task>")).split(/ ?[([]/)[0]!;

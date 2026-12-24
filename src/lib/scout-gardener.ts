@@ -669,10 +669,11 @@ export function scoutShard(symptom: ScoutFilingSymptom, taskId: string, populati
   return all.refused === "sizing" && files.length > 1 ? scoutShardOver(symptom, taskId, population, files.slice(0, 1), files) : all;
 }
 
-/** What a repeated fault's record says: the limit it reached, and each daemon's count, those with none too. */
+/** What a repeated fault's record says: the limit it reached, and each daemon's count for each such day, those with none too. */
 const repeatLines = (fault: RepeatFault): string[] => [
   `The same task or pull request ended the ledger step ${fault.step} with ${JSON.stringify(fault.ending)} at least ${fault.limit} times in one UTC day. Each end is a paid attempt that made no progress.`,
-  ...fault.days.slice(0, 24).map((d) => `${d.day} ${d.instance}: ${d.rows} of ${d.ends} ends${d.rows === 0 ? "" : `, at most ${d.most} for one (${d.subject})`}.`),
+  ...[...new Set(fault.days.map((d) => d.day))].sort().reverse().map((day) => `${day}: ${fault.days.filter((d) => d.day === day)
+    .map((d) => `${d.instance} ${d.rows} of ${d.ends} ends${d.rows === 0 ? "" : `, at most ${d.most} for one (${d.subject})`}`).join("; ")}.`),
   "When one daemon has many and another has none, look first at what differs between the two: their repository, settings or age of code.",
   "Fix what makes the attempt end this way. A limit on attempts, or a row that is no longer written, is not a fix.",
   "No open task and no task merged in the last 7 days names this ending.",
