@@ -6,6 +6,8 @@
 # R128: three implement runs were refused at PR open (`base-proof-refused`) only after spending a full run.
 # W1-T14439 and W1-T16675 are `executed_stale`: each proof claims non-regression, so it passes on head and base.
 # W1-T17161's `unit test:` title resolves to no candidate file, and its second run ended no_pr.
+# R129: W1-T10667 and W1-T18202 ended `failed` at `openPullRequestChecked` because their proofs did not pass against
+# the merge base, each after a full implement run.
 id: P78
 title: 'The acceptance dialect lacks a non-regression form, an in-scope grep target and a resolvable unit-test title'
 status: open

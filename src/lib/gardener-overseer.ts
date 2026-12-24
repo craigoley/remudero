@@ -89,6 +89,8 @@ const KIND_BY_SUFFIX: Record<string, EventKind> = {
  *  one exited 0, so the registry counted it as a success and the overseer never noticed. */
 const FAILURE_STEPS: ReadonlyMap<string, { name: string; kind: EventKind }> = new Map([
   ["flow.filing_failed", { name: "flow", kind: "filing_failed" }],
+  ["actions_minutes.failed", { name: "flow", kind: "failed" }],
+  ["fleet_standard.failed", { name: "flow", kind: "failed" }],
   ["flake_incident.filing_failed", { name: "flake_incident", kind: "filing_failed" }],
   ["evidence_coverage.filing_failed", { name: "evidence_coverage", kind: "filing_failed" }],
   ["host_resource.file_failed", { name: "host_resource", kind: "filing_failed" }],

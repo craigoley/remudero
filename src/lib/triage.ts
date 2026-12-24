@@ -5,7 +5,7 @@ import { closeSync, existsSync, ftruncateSync, openSync, readFileSync, writeSync
 import { join, resolve, sep } from "node:path";
 import { shapeCommitMessage } from "./commit-message.js";
 import { loadPlan } from "./plan.js";
-import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
+import { ACCEPTANCE_PROOF_GRAMMAR, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { diffEmptyAgainstScope } from "./review.js";
 import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, feedbackHeld, instanceStateDir, readFeedbackEntry } from "./feedback.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
@@ -167,7 +167,7 @@ export function triagePrompt(
     "  PROPOSED — the ask is CLEAR and NOVEL. Edit ONLY plan files in this working directory",
     "  (NEVER src/ or test/) to add or rewire whatever the feedback calls for.",
     "  A NEW task MUST be created as its OWN SHARD at plan/tasks.d/<id>-<kebab-slug>.yaml — one task",
-    "  per file, a single-element YAML list. plan/tasks.d/W1-T278-task-id-from-plan-history.yaml is the",
+    "  per file, a single-element YAML list. Any shard already in plan/tasks.d/ is the",
     "  model for that STRUCTURE (file shape and fields) only; for `proof:` values follow the ACCEPTANCE",
     "  PROOFS rules below, which are what CI actually enforces.",
     "  NEVER append a new task to plan/tasks.yaml: 69 filings appending to one 12.5k-line file all",
@@ -206,6 +206,7 @@ export function triagePrompt(
           "  monolith AND every shard — read both, never the monolith alone.",
         ]),
     ...ACCEPTANCE_PROOF_GRAMMAR,
+    ...GUARD_CRITERION_RULES.map((line) => `  ${line}`),
     "  End your output with a line",
     "  starting exactly `PROPOSED:` with a one-line summary of what changed and why, e.g.",
     "  `PROPOSED: add W1-T200 (origin: feedback#" + entry.id + ") to cover the requested CLI flag`.",
@@ -216,6 +217,70 @@ export function triagePrompt(
     "",
     `(run: ${runId})`,
   ].join("\n");
+}
+
+// ── The weekly batch of reviewer follow-ups (W1-T18218) ──────────────────────
+
+/** What the batch worker said about one note. A note it said nothing usable about has no ruling and stays `new`. */
+export interface FollowUpRuling { kind: "close" | "file" | "keep"; reason: string }
+
+/** The batch worker reads the code and the notes. It writes nothing, so it gets no tool that can. */
+export const FOLLOW_UP_BATCH_TOOLS: readonly string[] = ["Read", "Grep", "Glob"];
+
+export function followUpBatchPrompt(entries: readonly FeedbackEntry[], maxFiled: number, runId: string): string {
+  return [
+    `You are sorting ${entries.length} reviewer follow-up notes for the REMUDERO plan. A code reviewer wrote each one about something`,
+    "outside the claim it was judging, so none of them blocked a merge. Most need no work. Your job is to find the few that do.",
+    "This working directory is the repository at origin/main. You can read and search it. You cannot change it.",
+    "",
+    "For each note, check the code as it is now, then give exactly one ruling:",
+    "  CLOSE — nothing to do: it is already fixed, it reports a passing or unrelated run, it repeats another note, or it asks",
+    "  for a nicety. Say which, and name the file or note that shows it.",
+    `  FILE — a real defect that is still in the code. Rule FILE for at most ${maxFiled} notes, the most harmful ones; each gets its own`,
+    "  triage run, which files the task. Name the file and what goes wrong.",
+    `  KEEP — it may be real and you could not tell, or it is real and ${maxFiled} others matter more. It comes back in the next batch.`,
+    "Never close a note only because you ran out of room to check it.",
+    "",
+    "=== THE NOTES ===",
+    ...entries.flatMap((entry) => ["", `note: ${entry.id}`, `ts: ${entry.ts}`, feedbackEntryBlock(entry)]),
+    "",
+    "=== YOUR OUTPUT ===",
+    "End with one line for each note, in exactly this shape, and nothing after them:",
+    "  CLOSE <note id>: <reason>",
+    "  FILE <note id>: <reason>",
+    "  KEEP <note id>: <reason>",
+    "",
+    `(run: ${runId})`,
+  ].join("\n");
+}
+
+/** The rulings for `ids`. An unknown id and an empty reason are ignored; a note ruled two different ways has no ruling. */
+export function parseFollowUpRulings(text: string, ids: readonly string[]): Map<string, FollowUpRuling> {
+  const known = new Set(ids);
+  const rulings = new Map<string, FollowUpRuling>();
+  const contradicted = new Set<string>();
+  for (const [, word, id, reason] of text.matchAll(/^[ \t]*(CLOSE|FILE|KEEP)[ \t]+`?([\w-]+)`?[ \t]*:[ \t]*(\S.*)$/gm)) {
+    if (!known.has(id)) continue;
+    const kind = word.toLowerCase() as FollowUpRuling["kind"];
+    if (rulings.has(id) && rulings.get(id)!.kind !== kind) contradicted.add(id);
+    rulings.set(id, { kind, reason: reason.trim() });
+  }
+  for (const id of contradicted) rulings.delete(id);
+  return rulings;
+}
+
+/**
+ * What a batch does with `entries` on what its worker said: close, file at most `maxFiled`, and leave the rest `new`. Output
+ * with no usable ruling throws, so nothing is closed on it.
+ */
+export function sortFollowUps(entries: readonly FeedbackEntry[], said: string, maxFiled: number): {
+  close: Array<{ entry: FeedbackEntry; reason: string }>; file: FeedbackEntry[]; unruled: number;
+} {
+  const rulings = parseFollowUpRulings(said, entries.map((e) => e.id));
+  if (rulings.size === 0) throw new Error(`the follow-up batch gave no ruling on any of its ${entries.length} note(s)`);
+  const ruled = (kind: FollowUpRuling["kind"]): FeedbackEntry[] => entries.filter((e) => rulings.get(e.id)?.kind === kind);
+  return { close: ruled("close").map((entry) => ({ entry, reason: rulings.get(entry.id)!.reason })),
+    file: ruled("file").slice(0, maxFiled), unruled: entries.length - rulings.size };
 }
 
 // ── Verdict parsing (pure) ───────────────────────────────────────────────────

@@ -122,3 +122,20 @@ test("W1-T18036: a failure that only this process still remembers ends in a park
   assert.equal(run.reason, "idle_starved");
   assert.deepEqual(run.wakes, [NOW + 2 * PARK_MIN_WAIT_MS]);
 });
+
+test("W1-T18628 criterion 4: a daemon held only by a leftover run branch looks once more before it parks", async (t) => {
+  // The clean-up that proves "no pull request" for the branch may finish in the very pass the daemon waits for before it parks.
+  const [ref, sha] = ["run-SITE-T1-1791800000000", "a".repeat(40)];
+  const held = (proven: () => boolean, ran: string[]) => idle(onePlan(t), {
+    readPushedRunBranches: () => `${sha}\trefs/heads/${ref}\n`,
+    readOrphanRunBranchEvidence: () => ({ noPrHeadShas: { [ref]: proven() ? sha : "an-earlier-tip" }, nowMs: Date.UTC(2030, 0), liveTaskIds: new Set(), graceMs: 0 }),
+    runOne: async (taskId) => { ran.push(taskId); return { taskId, runId: `run-${taskId}-1`, merged: false, costUsd: 0, verdict: "failed" }; },
+  });
+  let reads = 0;
+  const freed: string[] = [];
+  await held(() => ++reads > 1, freed);
+  assert.deepEqual(freed, ["SITE-T1"], "the proof this tick's own pass recorded is read by the next one");
+  const never: string[] = [];
+  const parked = await held(() => false, never);
+  assert.deepEqual([never, parked.reason, parked.slept], [[], "idle_starved", 1], "with no proof it parks on the second look");
+});

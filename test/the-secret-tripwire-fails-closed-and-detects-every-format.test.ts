@@ -80,7 +80,8 @@ for (const format of formats) {
       const result = scan(fx);
       assert.equal(result.status, 1, "a detected format is a match, not a failed or clean scan");
       assert.match(result.stdout, /tracked\.txt:1:/);
-      assert.ok(result.stdout.includes(format.value), "the declared format must actually match");
+      assert.ok(result.stdout.includes(`starts "${format.value.slice(0, 4)}"`), "the declared format must actually match");
+      assert.ok(!result.stdout.includes(format.value), "the whole match is never printed");
       assert.match(result.stderr, /FAILED — plaintext secret pattern/);
       assert.doesNotMatch(result.stdout, /leak-grep: clean/);
     } finally { fx.cleanup(); }

@@ -1504,7 +1504,7 @@ fi
 if [ "${DRY_RUN}" -eq 1 ]; then
   echo
   echo "host-update: DRY RUN — would run, in this order:"
-  if [ "${RECLAIM_ONLY}" -eq 0 ]; then echo "    docker container prune -f"; else echo "    (docker container prune -f SKIPPED under --reclaim-only)"; fi
+  if [ "${RECLAIM_ONLY}" -eq 0 ]; then echo "    docker container prune -f --filter 'label!=rmd.keep'"; else echo "    (docker container prune -f SKIPPED under --reclaim-only)"; fi
   echo "    docker image prune -af"
   echo "    docker builder prune -af"
   if [ "${RECLAIM_ONLY}" -eq 0 ]; then echo "    docker pull ${REF}"; else echo "    (no pull, no restart under --reclaim-only)"; fi
@@ -1523,8 +1523,9 @@ else
   # STOPPED containers, and an ad-hoc worker that has exited looks identical to junk from here.
   # That is what section 1's refusal protects, so `--reclaim-only` (which runs with the fleet UP)
   # must not run it. The other two cannot reach a running container's image or cache.
+  # A container labelled rmd.keep holds the last image a daemon booted, for a rollback (src/lib/deployer.ts).
   if [ "${RECLAIM_ONLY}" -eq 0 ]; then
-    docker container prune -f 2>&1 | sed 's/^/  /' || true
+    docker container prune -f --filter 'label!=rmd.keep' 2>&1 | sed 's/^/  /' || true
   else
     echo "  (skipping 'docker container prune' — --reclaim-only never removes a container)"
   fi

@@ -11,6 +11,9 @@ import { buildSweepEffects, type BuildSweepEffectsDeps } from "#src/lib/sweep.js
 import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
+// The registry names a shared repository for a product's alerts, and its visibility is asked first; this file files none.
+process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero-console";
+
 const OWNER = "craigoley";
 const PUBLIC = "remudero";
 const CONSOLE = "remudero-console";

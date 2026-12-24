@@ -101,6 +101,16 @@ function stableJson(value: unknown): string {
     .join(",")}}`;
 }
 
+/** What {@link preDispatchContractRevision} answers. The daemon holds a task only while its hold carries exactly this, so
+ *  a value of another shape, such as `taskContractRevision`'s bare hash, holds nothing. The type refuses to pass one on. */
+export type PreDispatchContractRevision = `pre-dispatch-v1:${string}`;
+
+const PRE_DISPATCH_REVISION = /^pre-dispatch-v1:[a-f0-9]{64}$/;
+
+/** The recorded value as that revision, or undefined when a ledger row or state file holds anything else. */
+export const recordedPreDispatchRevision = (value: unknown): PreDispatchContractRevision | undefined =>
+  typeof value === "string" && PRE_DISPATCH_REVISION.test(value) ? value as PreDispatchContractRevision : undefined;
+
 /**
  * The one durable identity for "has this task's deterministic admission contract changed?".
  * `sourcePath` varies between the daemon's parsed plan and a temporary `runTask` copy, and `catalog` is the run's
@@ -110,7 +120,7 @@ function stableJson(value: unknown): string {
  * selector admission today or become a deterministic-linter input later. That conservative shape
  * makes a corrected contract earn exactly one re-offer instead of silently inheriting an old hold.
  */
-export function preDispatchContractRevision(task: Task): string {
+export function preDispatchContractRevision(task: Task): PreDispatchContractRevision {
   const { sourcePath: _sourcePath, catalog: _catalog, ...contract } = task as Task & { catalog?: unknown };
   return `pre-dispatch-v1:${createHash("sha256").update(stableJson(contract)).digest("hex")}`;
 }

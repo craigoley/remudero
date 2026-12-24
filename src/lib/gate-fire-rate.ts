@@ -50,6 +50,8 @@ export interface GateFireRateReport {
    *  read. `empty` — the window held no commits at all. Only `measured` names quiet gates. */
   status: "measured" | "partial" | "unreadable" | "empty";
   prsScanned: number;
+  /** W1-T18543: how many days back the window reached. Its reader sets it; the pull requests alone can't say it. */
+  windowDays?: number;
   gates: GateFireRate[];
   /** Gates that never refused, over at least two pull requests. */
   neverFired: string[];
@@ -146,6 +148,8 @@ export function recordGateFireRates(
         repaired: g.repaired,
         overridden: g.overridden,
         minutes: g.minutes,
+        ...(g.redMinutes === undefined ? {} : { red_minutes: g.redMinutes }),
+        ...(report.windowDays === undefined ? {} : { window_days: report.windowDays }),
       });
     }
   }

@@ -131,23 +131,14 @@ export const CENSUS_POPULATION: readonly CensusPopulationMember[] = [
   {
     testFile: "test/enforcement-data-carveout.test.ts",
     job: "enforcement-data-carveout-census",
+    script: "census:enforcement-data-carveout",
     walks: ["src/", "scripts/"],
     reason:
-      "satisfies (a)-(c): deriveEnforcementDataCandidates() walks the whole tracked tree via git ls-files, filters to src/ and " +
-      "scripts/ readers to build a text corpus, and the suite's own completeness test asserts findUnexplainedGaps() is empty against " +
-      "ENFORCEMENT_DATA/ENFORCEMENT_DATA_EXCLUSIONS, a real baseline/exemption table — the same suite W1-T2478's own shipped test " +
-      "named as its fifth ('measured ~2.1s alone... deliberately NOT added'); refused by cost, never by mechanism",
-    verdict: {
-      status: "REFUSED",
-      reason: {
-        kind: "cost",
-        measuredMs: 3755,
-        detail:
-          "node --test --import tsx --import ./test/setup/tmp-hygiene.ts test/enforcement-data-carveout.test.ts, alone, " +
-          "measured 2026-09-04: 3686/3755/3769ms across three runs (median kept) — over FAST_GATE_CENSUS_BOUND_MS; re-run the " +
-          "same command to re-derive or refute this number",
-      },
-    },
+      "same-class (W1-T2478) — a census suite: walks tracked src/ and scripts/ readers via git ls-files, asserts every data file a " +
+      "gate reads is in ENFORCEMENT_DATA or in its EXEMPTIONS table, ENFORCEMENT_DATA_EXCLUSIONS. Refused for cost until W1-T18593 " +
+      "(3686/3755/3769ms on 2026-09-04); W1-T18335 made it cheaper. MEASURED 2026-12-24, three runs alone: " +
+      "1152/1152/1186ms, median 1152ms — under FAST_GATE_CENSUS_BOUND_MS",
+    verdict: { status: "ADMITTED", measuredMs: 1152 },
   },
   refusedForPredicate(
     "test/rules/every-applies-to-skill-is-selectable-and-bounded.test.ts",
@@ -155,6 +146,13 @@ export const CENSUS_POPULATION: readonly CensusPopulationMember[] = [
     "W1-T10135's approved-skill conformance census. git ls-files supplies the MATCH DOMAIN for when-paths globs; " +
       "each assertion is about an opted-in approved skill, never a property every enumerated src/ file must hold. " +
       "The test remains an ordinary test/rules suite and runs in normal full CI.",
+  ),
+  refusedForPredicate(
+    "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts",
+    "a",
+    "W1-T18572's import-walk suite. git ls-files over src/ supplies the import graph that one selection is computed on; the " +
+      "property every enumerated file must hold is about test/ suites, never about a src/ file. The census precheck asks this " +
+      "suite before the push, and CI runs it as an ordinary test/rules suite.",
   ),
   refusedForPredicate(
     "test/node-24-runtime-compatibility.test.ts",

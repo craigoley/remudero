@@ -13,7 +13,8 @@ import { readPlanShards } from "./plan-reconcile.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { POINTER_STAMP_RE } from "./redesign-gardener.js";
 import { resolveRiskJudgeMount } from "./risk-judge.js";
-import { isDispatchStreakReset } from "./status.js";
+import { buildBatchedGithub, isDispatchStreakReset } from "./status.js";
+import { taskIdFromRunBranch } from "./untasked-review.js";
 
 type Row = Record<string, unknown>;
 export type HoldKind = "refusal-amendment" | "independent-block" | "circuit-breaker";
@@ -40,9 +41,13 @@ export interface RefusalClusterResult {
   holdEscalatedIds: string[];
 }
 export interface RefusalShard { repository: string; taskId: string; text: string }
+/** W1-T17658: which tasks have merged and which are still queued; a hold on any other task has ended. */
+export interface HoldTaskStates { merged: ReadonlySet<string>; queued: ReadonlySet<string> }
 export interface RefusalClusterPorts {
   rows: () => Promise<readonly Row[]>;
   shards: () => Promise<readonly RefusalShard[]>;
+  /** Absent: no hold is ended by its task's state (the pre-W1-T17658 reading). */
+  taskStates?: () => Promise<HoldTaskStates>;
   judge: (prompt: string) => Promise<string>;
   openIssues: () => Promise<readonly OpenIssue[]>;
   escalate: (e: Escalation) => Promise<string>;
@@ -52,12 +57,63 @@ const keyOf = (text: string): string => createHash("sha256").update(text).digest
 const msOf = (row: Row): number => Date.parse(String(row.ts));
 const taskOf = (row: Row): string => String(row.task_id ?? row.task ?? "");
 const scopeOf = (row: Row): string => String(row.repo ?? row.repository ?? "");
+const isMergeRow = (row: Row): boolean => row.step === "verdict.merged" || (row.step === "verdict" && row.verdict === "merged");
 
-export function refusalClusterPorts(cwd: string, stateDir: string, sinceMs: number): RefusalClusterPorts {
+/** The merged and queued task ids the plan records name; a record without a status is queued. */
+export function holdTaskStatesOf(shards: readonly RefusalShard[]): HoldTaskStates {
+  const merged = new Set<string>(), queued = new Set<string>();
+  for (const shard of shards) {
+    const parsed: unknown = parseYaml(shard.text);
+    for (const record of Array.isArray(parsed) ? parsed : [parsed]) {
+      const id = record?.id;
+      if (typeof id !== "string") continue;
+      const status = record.status ?? "queued";
+      if (status === "merged" || status === "done") merged.add(id);
+      else if (status === "queued" && !record.retirement) queued.add(id);
+    }
+  }
+  return { merged, queued };
+}
+
+/** The task ids merged PRs credit: a `Remudero-Task:` body trailer, unioned with the `run-<id>-<epochMs>` head branch. */
+export function mergedTaskIdsOfPrs(prs: readonly { state: string; headRefName?: string; body?: string }[]): Set<string> {
+  const ids = new Set<string>();
+  for (const pr of prs) {
+    if (pr.state.toUpperCase() !== "MERGED") continue;
+    for (const match of (pr.body ?? "").matchAll(/^Remudero-Task:\s*(\S+)\s*$/gm)) ids.add(match[1]!);
+    const branchTask = taskIdFromRunBranch(pr.headRefName);
+    if (branchTask) ids.add(branchTask);
+  }
+  return ids;
+}
+
+/** The merged PR rows, or null when the read failed (the hold reader then falls back to the plan's own statuses). */
+export type MergedPrReader = () => Promise<readonly { state: string; headRefName?: string; body?: string }[] | null>;
+
+/** The optional second argument replaces the readings production takes from the plan catalog and merged PRs. */
+export function refusalClusterPorts(cwd: string, stateDir: string, sinceMs: number,
+  seams: Partial<Pick<RefusalClusterPorts, "shards">> & { mergedPrs?: MergedPrReader } = {}): RefusalClusterPorts {
   const issues = async () => {
     const { owner, repo } = await resolveOwnerRepoAtAsync(cwd);
     return ghIssueGatewayAsync(owner, repo, { destination: escalationDestinationAt(stateDir) });
   };
+  const mergedPrs = seams.mergedPrs ?? (async () => {
+    const { owner, repo } = await resolveOwnerRepoAtAsync(cwd);
+    return buildBatchedGithub(owner, repo).listMergedHeadBranches?.() ?? null;
+  });
+  // One read serves both the hold ages and the task states, so the catalog is read once per pass.
+  let shardRead: Promise<readonly RefusalShard[]> | undefined;
+  const readShards = (): Promise<readonly RefusalShard[]> => shardRead ??= seams.shards?.() ?? (async () => {
+    const publicShards = readPlanShards(join(resolveRepoLayout(cwd).planDir, "tasks.d"))
+      .map(s => ({ repository: "public", taskId: s.taskId, text: s.text }));
+    const ops = await productionPlanGardenOps({ repoRoot: cwd, stateDir, stateRoot: stateDir,
+      log: () => {} }).read();
+    if (ops.outcome === "unavailable") throw new Error(`hold catalog unavailable: ${ops.reason}`);
+    if (ops.outcome === "ok") for (const [taskId, path] of ops.shards) {
+      publicShards.push({ repository: ops.repo ?? "ops", taskId, text: ops.sources.get(path)! });
+    }
+    return publicShards;
+  })();
   return {
     rows: async () => {
       const rows: Row[] = [];
@@ -68,7 +124,8 @@ export function refusalClusterPorts(cwd: string, stateDir: string, sinceMs: numb
         step: ["verdict", "measurement_cadence.ran", "dispatch.blocked_independent", "dispatch.independent_block_released",
           "dispatch.circuit_broken", "run.start", "pr.opened", "verdict.merged", "dispatch.breaker_released", "dispatch.breaker_judged"],
         where: row =>
-          (row.step === "verdict" && msOf(row) > sinceMs) || row.step === "measurement_cadence.ran" ||
+          (row.step === "verdict" && (msOf(row) > sinceMs || row.verdict === "merged")) || row.step === "verdict.merged" ||
+          row.step === "measurement_cadence.ran" ||
           row.step === "dispatch.blocked_independent" || row.step === "dispatch.independent_block_released" ||
           row.step === "dispatch.circuit_broken" || row.step === "run.start" || isDispatchStreakReset(row),
         onUnreadArchive: path => { throw new Error(`unreadable hold history: ${path}`); },
@@ -85,16 +142,12 @@ export function refusalClusterPorts(cwd: string, stateDir: string, sinceMs: numb
       if (latestPass) rows.push({ ...latestPass, refusal_clusters: { holdEscalatedIds: [...holdIds] } });
       return rows;
     },
-    shards: async () => {
-      const publicShards = readPlanShards(join(resolveRepoLayout(cwd).planDir, "tasks.d"))
-        .map(s => ({ repository: "public", taskId: s.taskId, text: s.text }));
-      const ops = await productionPlanGardenOps({ repoRoot: cwd, stateDir, stateRoot: stateDir,
-        log: () => {} }).read();
-      if (ops.outcome === "unavailable") throw new Error(`hold catalog unavailable: ${ops.reason}`);
-      if (ops.outcome === "ok") for (const [taskId, path] of ops.shards) {
-        publicShards.push({ repository: ops.repo ?? "ops", taskId, text: ops.sources.get(path)! });
-      }
-      return publicShards;
+    shards: readShards,
+    taskStates: async () => {
+      const states = holdTaskStatesOf(await readShards());
+      // A gate-side merge leaves the shard queued until a ledger verdict backfills, so the merged PRs speak first.
+      const prs = await mergedPrs();
+      return prs ? { merged: new Set([...states.merged, ...mergedTaskIdsOfPrs(prs)]), queued: states.queued } : states;
     },
     judge: async prompt => {
       const mounts = loadMounts(mountsPath(cwd));
@@ -111,7 +164,8 @@ export function refusalClusterPorts(cwd: string, stateDir: string, sinceMs: numb
   };
 }
 
-export function measureHoldAges(rows: readonly Row[], shards: readonly RefusalShard[], nowMs: number): HoldAgeResult[] {
+export function measureHoldAges(rows: readonly Row[], shards: readonly RefusalShard[], nowMs: number,
+  states?: HoldTaskStates): HoldAgeResult[] {
   const open = new Map<string, Hold>();
   const inactive = new Set<string>();
   const resolved = new Map<HoldKind, number[]>(kinds.map(k => [k, []]));
@@ -180,6 +234,13 @@ export function measureHoldAges(rows: readonly Row[], shards: readonly RefusalSh
       }
     }
   }
+  if (states) {
+    // W1-T17658: a hold whose task merged, or is no longer queued, has ended; it is neither overdue nor a resolved wait.
+    const merged = new Set(rows.filter(isMergeRow).map(taskOf));
+    for (const hold of [...open.values()]) {
+      if (states.merged.has(hold.taskId) || merged.has(hold.taskId) || !states.queued.has(hold.taskId)) open.delete(hold.id);
+    }
+  }
   const pooled = [...resolved.values()].flat();
   return kinds.map(kind => {
     const own = resolved.get(kind)!;
@@ -220,7 +281,10 @@ function escalation(key: string, summary: string, detail: string): Escalation {
 export async function clusterRefusalReasons(opts: {
   cwd: string; stateDir: string; now: Date; windowMs: number; ports?: Partial<RefusalClusterPorts>;
 }): Promise<RefusalClusterResult> {
-  const ports = { ...refusalClusterPorts(opts.cwd, opts.stateDir, opts.now.getTime() - opts.windowMs), ...opts.ports };
+  const { taskStates: defaultStates, ...defaults } = refusalClusterPorts(opts.cwd, opts.stateDir, opts.now.getTime() - opts.windowMs);
+  // The default task states read the production catalog; a caller that supplies its own shards owns that picture.
+  const ports: RefusalClusterPorts = { ...defaults, ...(opts.ports?.shards && !opts.ports.taskStates ? {} : { taskStates: defaultStates }),
+    ...opts.ports };
   const result: RefusalClusterResult = { status: "measured", taskCount: 0, clusterCount: 0, harnessCount: 0,
     bound: 3, clusters: [], holdAges: [], escalatedKeys: [], holdEscalatedIds: [] };
   try {
@@ -238,7 +302,10 @@ export async function clusterRefusalReasons(opts: {
     const excerpts = [...latest].map(([taskId, row]) => ({ taskId,
       excerpt: String(row.report_excerpt ?? row.reason ?? "report unavailable") }));
     result.taskCount = excerpts.length;
-    result.holdAges = measureHoldAges(rows, await ports.shards(), nowMs);
+    const shards = await ports.shards();
+    result.holdAges = measureHoldAges(rows, shards, nowMs);
+    // Task states cost a GitHub read of merged PRs, so they are read only when a hold looks overdue.
+    if (result.holdAges.some(age => age.overdue.length > 0)) result.holdAges = measureHoldAges(rows, shards, nowMs, await ports.taskStates?.());
     const priorIds = new Set<string>();
     for (const row of prior) {
       const saved = row.refusal_clusters as RefusalClusterResult;

@@ -1,13 +1,11 @@
-/** `rmd retro`: deterministic ledger/LEARNINGS gather for an Architect plan-only PR.
- * Generation stays here; publication remains gated and human-owned. */
+/** `rmd retro`: deterministic ledger/LEARNINGS gather for an Architect plan-only PR; publication stays human-owned. */
 
 import { fixDispatchCountsAttributed } from "./workflow-mining.js";
 import { acquireDrainLock, DrainLockError, type DrainLockInfo } from "./drain-lock.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 import { ghExec, ghTextAsync, type GhAsyncExecutor } from "./github-transport.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
-// Import the DEFAULT export so a test's `t.mock.method` can intercept the marker's reads and
-// writes: named `node:fs` bindings are non-configurable and mocking one throws (W1-T207).
+// DEFAULT import: tests' `t.mock.method` cannot mock non-configurable named `node:fs` bindings (W1-T207).
 import fsMarker from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -36,9 +34,8 @@ import { notionalSpendUsd } from "./spend-rows.js";
 import { openLedgerUnion, readLedgerUnionRawLinesSync, realLedgerFs, type LedgerGrepFsDeps } from "./ledger-union.js";
 import { closureByClass, guardFireCounts, renderClosureByClass, renderGuardFireCounts, type ClassClosure, type GuardFireCount } from "./retro-closure.js";
 
-/** Hold the retro lane through async synthesis and publication; contenders defer a cadence tick.
- * After acquisition, re-query pending sync PRs before gathering.
- * Reuse dead-owner lock recovery, never an expiring lease. */
+/** Hold the retro lane through async synthesis and publication; re-query pending sync PRs after acquisition.
+ * Contenders defer a tick. Reuse dead-owner lock recovery, never an expiring lease. */
 export function serializeRetroDispatch<T>(
   lockPath: string,
   run: () => Promise<T>,
@@ -83,31 +80,24 @@ export function parseLedger(ndjson: string): LedgerRecord[] {
   return out;
 }
 
-// W1-T3229: bound retained bytes first; marker windows only reduce I/O.
-// Fleet measurement, 2026-09-09: 646 rotations, 2.7GB uncompressed; 900,813 distinct rows
-// occupied 270.4MB ndjson / 641MB streaming heap. Four corpus copies SIGABRT'd the 1792MB
-// subprocess, freezing state/last-retro.json at 2026-09-03 for six days. W1-T2833's 30-day
-// window excluded only 153 rows: the oldest rotation was 2026-08-13. Volume caused the OOM.
+// W1-T3229: bound retained bytes first; marker windows only reduce I/O. On 2026-09-09, 646 rotations (2.7GB raw,
+// 900,813 distinct rows, 641MB streaming heap) SIGABRT'd the 1792MB subprocess and froze state/last-retro.json for
+// six days. A 30-day window excluded only 153 rows: volume caused the OOM (W1-T2833).
 
-/** PRIMARY CONTROL: retained ndjson bytes, independent of the marker window.
- * The 1792MB subprocess holds a retained-row identity map, joined text and parsed objects (~3x text). */
+/** PRIMARY CONTROL: retained ndjson bytes, whatever the window; the subprocess also holds ~3x as text/objects. */
 export const RETRO_LEDGER_MAX_BYTES = 96 * 1024 * 1024;
 
-/** PRIMARY CONTROL: bound identities too; tiny rows defeat a byte-only budget.
- * 350k covers the 318,931-row read without the 900,813-entry/641MB Set (W1-T3229).
- * Evict oldest rows and report losses, as with the byte ceiling. */
+/** PRIMARY CONTROL: bounds identities, since tiny rows defeat a byte budget (W1-T3229). 350k covers the
+ * 318,931-row read without the 900,813-entry Set; oldest rows are evicted and reported. */
 export const RETRO_LEDGER_MAX_ROWS = 350_000;
 
-/** No-marker lookback for {@link retroLedgerWindowSince}; prevents full decompression on first use
- * or marker deletion. The byte budget, rather than this I/O window, bounds retained memory. */
+/** No-marker lookback for {@link retroLedgerWindowSince}: avoids full decompression. Bytes bound memory. */
 export const RETRO_LEDGER_NO_MARKER_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1_000;
 
-/** Marker lead preserves runs starting before it with later rows; `buildGather` still discards
- * `startTs <= sinceTs`. The extra I/O prevents half-read runs. */
+/** Marker lead keeps runs that start before it; `buildGather` still discards `startTs <= sinceTs`. */
 export const RETRO_LEDGER_WINDOW_LEAD_MS = 48 * 60 * 60 * 1_000;
 
-/** What {@link readRetroLedgerNdjson} retained and dropped.
- * Always report `droppedRows`: truncation must never masquerade as a complete window. */
+/** What {@link readRetroLedgerNdjson} kept and dropped. Always report `droppedRows`: never hide truncation. */
 export interface RetroLedgerRead {
   /** The retained rows as ndjson, oldest-first — the corpus every miner reads. */
   ndjson: string;
@@ -123,18 +113,14 @@ export interface RetroLedgerRead {
   dedupeEntriesPeak: number;
 }
 
-/** Render an epoch-ms instant as ISO-8601 — the ONE `new Date(` construction site this file uses
- *  for that deterministic conversion (never a clock read: the ms always arrives as an argument),
- *  so a second call site formatting a different already-computed instant reuses this one rather
- *  than adding a second literal `new Date(` (test/clock-signature-census.test.ts's per-file
- *  count, W1-T2897). */
+/** Format an injected epoch-ms as ISO-8601: this file's ONE `new Date(` site for that conversion, never a clock
+ *  read (test/clock-signature-census.test.ts counts them per file, W1-T2897). */
 function msToIso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-/** Marker window; never clamp an existing marker to the no-marker lookback.
- * A weeks-old frozen marker needs recovery history. The byte budget bounds that read and reports
- * losses; clamping would silently skip it. */
+/** Marker window, never clamped to the no-marker lookback: a frozen marker needs its history, and the byte
+ * budget bounds the read and reports losses. */
 export function retroLedgerWindowSince(markerTs: string | undefined, nowMs: number): string {
   const parsed = markerTs === undefined ? Number.NaN : Date.parse(markerTs);
   const fromMs = Number.isNaN(parsed) ? nowMs - RETRO_LEDGER_NO_MARKER_LOOKBACK_MS : parsed - RETRO_LEDGER_WINDOW_LEAD_MS;
@@ -149,14 +135,11 @@ export async function readRetroLedgerNdjson(
   const maxRows = opts.maxRows ?? RETRO_LEDGER_MAX_ROWS;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error(`retro ledger maxBytes must be a positive safe integer, got ${maxBytes}`);
   if (!Number.isSafeInteger(maxRows) || maxRows < 1) throw new Error(`retro ledger maxRows must be a positive safe integer, got ${maxRows}`);
-  // Map insertion order IS retention order. The value is the line's encoded cost, so evicting the
-  // oldest identity does not allocate or re-encode it. A duplicate is delete+set: the newest
-  // occurrence takes ownership instead of an old copy being evicted later while the newer one was
-  // already forgotten.
+  // Map insertion order IS retention order; the value is the line's byte cost. A duplicate is delete+set, so the
+  // newest occurrence owns the slot.
   const retained = new Map<string, number>();
-  // Keep one live insertion-order cursor. Restarting entries() for every eviction repeatedly
-  // walks deleted slots on a long stream. Never advance an empty map: a completed iterator would
-  // not observe later insertions. Duplicate delete+set remains a move to the newest position.
+  // ONE live cursor: restarting entries() per eviction rewalks deleted slots. Never advance an empty map, since a
+  // completed iterator would not see later insertions.
   const oldestRows = retained.entries();
   let bytes = 0;
   let droppedRows = 0;
@@ -164,8 +147,7 @@ export async function readRetroLedgerNdjson(
   let duplicatesCollapsed = 0;
   let dedupeEntriesPeak = 0;
 
-  // The generic union dedupes the WHOLE stream. Retro instead dedupes the RETAINED window below,
-  // so its identity map is bounded and a newer duplicate can survive after its older copy is evicted.
+  // Dedupe the RETAINED window, not the whole union: the identity map stays bounded and newer duplicates survive.
   const unionOpts = opts.sinceTs === undefined ? { dedupe: false } : { sinceTs: opts.sinceTs, dedupe: false };
   for await (const row of openLedgerUnion(stateDir, unionOpts)) {
     const line = JSON.stringify(row);
@@ -175,12 +157,9 @@ export async function readRetroLedgerNdjson(
       retained.delete(line);
       bytes -= priorCost;
     }
-    // +1 for the separator `join` will add. An over-count by one separator across the whole read;
-    // deliberately conservative, since the budget exists to stay UNDER a hard ceiling.
+    // +1 for `join`'s separator: a deliberately conservative over-count under a hard ceiling.
     const cost = Buffer.byteLength(line, "utf8") + 1;
-    // Evict BEFORE retaining the new row. The union yields oldest-first and Map preserves that
-    // order, so survivors are newest. One oversized row still survives by itself: an empty map
-    // ends the loop, then takes the row, with no spin.
+    // Evict oldest BEFORE retaining. One oversized row still survives alone: an empty map ends the loop.
     while (retained.size > 0 && (bytes + cost > maxBytes || retained.size >= maxRows)) {
       const oldest = oldestRows.next().value as [string, number];
       retained.delete(oldest[0]);
@@ -205,9 +184,7 @@ export async function readRetroLedgerNdjson(
   };
 }
 
-/** Report truncation in ledger and stderr; never present a partial window as whole.
- * Keep the no-op arm so callers run unconditionally and tests reach both arms
- * (resolveEventPath's extraction/injection remedy after diff-coverage rejection). */
+/** Report truncation to ledger and stderr. The no-op arm lets callers run unconditionally and tests reach both. */
 export function reportRetroLedgerTruncation(
   read: RetroLedgerRead,
   ctx: {
@@ -240,8 +217,7 @@ export function reportRetroLedgerTruncation(
   return true;
 }
 
-/** Label {@link RetroLedgerRead.ndjson}'s scope: ratifyTelemetry's approval denominator covers
- * this window, not lifetime history, and must be reported accordingly. */
+/** Label {@link RetroLedgerRead.ndjson}'s scope: ratifyTelemetry's denominator covers this window only. */
 export function retroLedgerScopeNote(read: RetroLedgerRead): string {
   const window = read.sinceTs === undefined ? "the whole ledger corpus" : `the ledger since ${read.sinceTs}`;
   const truncation =
@@ -261,34 +237,27 @@ export interface RunSummary {
   startTs: string;
   verdict: string;
   costUsd: number;
-  /** W1-T5526: `none` when no verdict line and no worker row priced the run — its 0 is unknown, not free.
-   *  W1-T5664: also `none` when a codex verdict or worker row carries no notional price. */
+  /** `none`: nothing priced the run (W1-T5526, or an unpriced codex row, W1-T5664): its 0 is unknown, not free. */
   costSource?: "none";
   numTurns: number;
   prUrl?: string;
-  /** The ledger-claimed PR url a `correction.provenance` line overrode; `prUrl` above is always
-   *  the truth. Why: the false-attribution class (W1-T51/P9-b), docs/forensics/retro.md. */
+  /** The claimed PR url a `correction.provenance` line overrode (W1-T51/P9-b; docs/forensics/retro.md). */
   correctedFromPrUrl?: string;
-  /** The task's risk band at `run.start`, if logged (§9 mount axis). {@link mineOverrunClasses}
-   *  groups overruns by (type, risk) — the axis mounts.yaml routes on — rather than by type. */
+  /** `run.start` risk band (§9); {@link mineOverrunClasses} groups by (type, risk), mounts.yaml's axis. */
   risk?: string;
-  /** The task's routing CLASS at `run.start`, if logged (W1-T167) — the third mount-routing axis.
-   *  {@link aggregateByClass} groups on it to judge whether the cheaper mounts still merge. */
+  /** `run.start` routing CLASS (W1-T167), which {@link aggregateByClass} groups on. */
   taskClass?: string;
   /** The worker-error `subtype` off the terminal `verdict` line; a clean or non-error one has none. */
   subtype?: string;
-  /** The terminal `verdict` line's prose `reason`, when logged — the fallback input for
-   *  {@link resolveGuardCheck} on a line predating the structured fields below (W1-T91/P23). */
+  /** Terminal `verdict` prose, the {@link resolveGuardCheck} fallback for pre-structured lines (W1-T91/P23). */
   reason?: string;
-  /** The guard class (`isolation`, `containment`, ...) off the terminal `verdict` line, when a
-   *  guard block wrote it structurally. {@link resolveGuardCheck} tolerates its absence. */
+  /** Guard class from a guard block's `verdict` line; {@link resolveGuardCheck} tolerates its absence. */
   guard?: string;
   /** The specific probe the guard ran (`inherited-functions`, ...), alongside `guard` above. */
   check?: string;
   /** What the probe OBSERVED: proven-holding, proven-broken or UNPROVEN, never a boolean. */
   observed?: string;
-  /** Summed `TokenUsage.output` over every DONE_STEPS line. Optional only so a pre-W1-T930 fixture
-   *  compiles; every reader treats an absent value as 0, never as unknown. */
+  /** `TokenUsage.output` summed over DONE_STEPS; optional for old fixtures, absent reads as 0 (W1-T930). */
   outputTokens?: number;
   verdictSource?: "ledger-credit";
   observedVerdict?: string;
@@ -301,8 +270,7 @@ export interface RunSummary {
 
 const DONE_STEPS = new Set(["recon.done", "implement.done", "implement.resumed"]);
 
-/** The `correction.provenance` line for this run, if any — a first-class ledger EVENT (P9-iv):
- *  the operator wrote the truth over a false claim, so every reducer honours it. Last one wins. */
+/** The run's `correction.provenance` url (P9-iv), honoured by every reducer. Last one wins. */
 function correctionFor(lines: LedgerRecord[]): string | undefined {
   let url: string | undefined;
   for (const l of lines) {
@@ -311,8 +279,7 @@ function correctionFor(lines: LedgerRecord[]): string | undefined {
   return url;
 }
 
-/** `l.tokens.output` off one ledger line. Returns 0, never a thrown TypeError, for any shape that
- *  is not the real `TokenUsage` — hand-built fixtures and pre-token-ledgering lines included. */
+/** `l.tokens.output`, or 0 (never a TypeError) for any shape that is not real `TokenUsage`. */
 function outputTokensOf(l: LedgerRecord): number {
   const t = l.tokens;
   if (t && typeof t === "object" && "output" in t) {
@@ -353,9 +320,8 @@ function ledgerCreditFor(
   return undefined;
 }
 
-/** The ledger steps {@link gatherRuns} reads: the steps it names, then every step that can carry a run's
- *  first `pr_url` row, which it falls back to with no `pr.opened` or verdict line. A step-filtered union
- *  read that feeds `gatherRuns` spreads this list rather than copying it. */
+/** Ledger steps {@link gatherRuns} reads: named ones, then every step that can carry a run's first `pr_url`
+ *  (its fallback). Step-filtered union reads feeding it spread this list. */
 export const GATHER_RUNS_LEDGER_STEPS: readonly string[] = [
   // gatherRuns, by name.
   "run.start", "verdict", "verdict.merged", "recon.done", "implement.done", "implement.resumed", "implement.continued", "implement.preopen_continued", "pr.opened", "correction.provenance",
@@ -385,15 +351,12 @@ export function gatherRuns(records: LedgerRecord[]): RunSummary[] {
     const numTurns = lines
       .filter((l) => l.step && DONE_STEPS.has(l.step))
       .reduce((s, l) => s + (typeof l.num_turns === "number" ? l.num_turns : 0), 0);
-    // Same DONE_STEPS scope as numTurns above: recon and implement (plus its resume) are the
-    // worker calls that spend this run's own output tokens. A reviewer call ledgers its own run_id.
+    // DONE_STEPS scope, as numTurns: this run's own worker spend (a reviewer call has its own run_id).
     const outputTokens = lines
       .filter((l) => l.step && DONE_STEPS.has(l.step))
       .reduce((s, l) => s + outputTokensOf(l), 0);
-    // W1-T5526: with no verdict line, the worker's own DONE_STEPS rows price the run — never a probe,
-    // cost.anomaly, risk_judge or budget.warning row, which came first on every live settled run.
-    // W1-T5664: a codex row's cash is 0 by construction, so it is priced at its notional; an
-    // unpriced codex row leaves the run unknown (`costSource: "none"`), never a free run.
+    // W1-T5526: with no verdict, DONE_STEPS rows price the run, never probe/anomaly/judge/warning rows. Codex cash
+    // is 0 by construction, so use notional; unpriced leaves it unknown, never free (W1-T5664).
     const workerCostRows = lines.filter(
       (l) => l.step && DONE_STEPS.has(l.step) &&
         (l.provider === "codex" || typeof l.cost_usd === "number" || typeof l.total_cost_usd === "number"),
@@ -487,13 +450,11 @@ export function aggregateByType(runs: RunSummary[]): TypeCalibration[] {
   return out;
 }
 
-/** Below this fraction of a class's runs reporting a nonzero `numTurns`, the per-merge denominator
- *  is too thin to trust. Exported so a test pins the boundary. Why: docs/forensics/retro.md. */
+/** Below this share of runs with nonzero `numTurns`, per-merge figures are caveated (docs/forensics/retro.md). */
 export const MIN_TURN_COVERAGE_FOR_PER_MERGE = 0.5;
 
-/** Calibration for one task CLASS (W1-T167) on the routing table's third axis, plus `mergeRate`.
- *  The per-MERGE fields (W1-T930) sit beside the per-run ones: turns per RUN are gameable, because
- *  a refused run is short, and turns per MERGE are not. Why: docs/forensics/retro.md. */
+/** Per task CLASS (W1-T167), plus `mergeRate`. Per-MERGE fields (W1-T930) join per-run ones: turns per run are
+ *  gameable by short refusals (docs/forensics/retro.md). */
 export interface ClassCalibration {
   taskClass: string;
   runs: number;
@@ -504,16 +465,13 @@ export interface ClassCalibration {
   mergeRate: number;
   /** Total `TokenUsage.output` for this class — the dominant spend term, uncolumned before W1-T930. */
   totalOutputTokens: number;
-  /** Fraction of this class's runs with a nonzero logged `numTurns`, so a thin numerator never
-   *  reads as a solid one; below {@link MIN_TURN_COVERAGE_FOR_PER_MERGE} the cells are caveated. */
+  /** Fraction of runs with nonzero `numTurns`; see {@link MIN_TURN_COVERAGE_FOR_PER_MERGE}. */
   turnCoverage: number;
-  /** Which merge-crediting mechanism `mergedForDenominator` divides by: `"shipped"` for the
-   *  trailer-matched union, `"ledger"` for the verdict count. Always set. */
+  /** What `mergedForDenominator` counts: `"shipped"` (trailer union) or `"ledger"` (verdicts). */
   mergeSource: "ledger" | "shipped";
   /** The merge count the per-merge fields divide by — NOT always `merged` (see `mergeSource`). */
   mergedForDenominator: number;
-  /** Turns per MERGED PR. The numerator is all turns, refused runs included, so refusing more
-   *  cannot lower it. `null` only at a zero denominator: division by zero never reads as 0. */
+  /** All turns (refused runs included) per MERGED PR; `null`, never 0, at a zero denominator. */
   turnsPerMerge: number | null;
   /** Output tokens per MERGED PR, same discipline as `turnsPerMerge`; `null` at a zero denominator. */
   outputTokensPerMerge: number | null;
@@ -521,8 +479,7 @@ export interface ClassCalibration {
   excludedCount?: number;
 }
 
-/** Aggregate runs BY TASK CLASS (W1-T167) — {@link aggregateByType} grouped on `taskClass`. A run
- *  with no class groups under `"unknown"`; `shipped` is joined back by `runId`, never re-read. */
+/** {@link aggregateByType} grouped on `taskClass` (else `"unknown"`); `shipped` joins back by `runId` (W1-T167). */
 export function aggregateByClass(runs: RunSummary[], shipped?: ShippedRecord[]): ClassCalibration[] {
   const byClass = new Map<string, RunSummary[]>();
   const excluded = new Map<string, number>();
@@ -578,25 +535,20 @@ export function aggregateByClass(runs: RunSummary[], shipped?: ShippedRecord[]):
   return out;
 }
 
-/** One resolved MODEL TIER's share of THIS WEEK's burn (P34 (d), W1-T250). Turns are the burn
- *  unit, because weekly caps meter model time; `costUsdThisWeek` is context and drives nothing. */
+/** A MODEL TIER's share of this week's burn (P34 (d), W1-T250), in turns since weekly caps meter model time. */
 export interface ModelClassWeeklyBurn {
-  /** The model tier this share burned on, or `"unresolved"` when a run's (task_type, risk) has no
-   *  route: read-only reporting over a legacy ledger surfaces a config gap rather than crashing. */
+  /** Model tier, or `"unresolved"` when (task_type, risk) has no route: surfaced, never a crash. */
   model: string;
   runs: number;
   turnsThisWeek: number;
   /** Imputed-dollar context only (clause c) — never the share driver. */
   costUsdThisWeek: number;
-  /** `turnsThisWeek` over every resolved model's turns this week; `0` for an empty week rather
-   *  than a divide-by-zero. The cross-file invariant this task ratifies. */
+  /** `turnsThisWeek` over all turns this week; `0` for an empty week. */
   shareOfWeeklyBurn: number;
 }
 
-/** Aggregate THIS WEEK's runs by the model each resolves to under `.remudero/mounts.yaml`. This IS
- *  the join P34 (d) asserts: mounts.yaml alone accounts nothing, the ledger alone has no model to
- *  bucket against. `now` fixes the week via {@link utcWeekWindowMs}; no route reads
- *  `"unresolved"`, because a stale ledger line must not crash reporting over it. */
+/** THIS WEEK's runs by the model each resolves to in `.remudero/mounts.yaml` (the P34 (d) join). `now` fixes
+ *  the week ({@link utcWeekWindowMs}); no route reads `"unresolved"`. */
 export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Mounts, now: number): ModelClassWeeklyBurn[] {
   const [weekStart, weekEnd] = utcWeekWindowMs(now);
   const inWeek = runs.filter((r) => {
@@ -644,23 +596,17 @@ export function mergedSince(runs: RunSummary[], sinceTs: string | undefined): Ru
   return runs.filter((r) => r.verdict === "merged" && (!sinceTs || r.startTs > sinceTs));
 }
 
-// ── W1-T51: the SHIPPED union (ledger ∪ GitHub-derived trailered merges) ──────
-//
-// `mergedSince` keys only on ledger verdict==='merged', so a PR that merges GATE-SIDE after its
-// run ended another terminal verdict is invisible to it. `shippedSince` unions both sources;
-// `mergedSince` itself is untouched (MASTER-PLAN P11).
+// ── W1-T51: the SHIPPED union (ledger ∪ GitHub-derived trailered merges) ──
+// `mergedSince` misses a PR merged GATE-SIDE after its run's verdict; `shippedSince` unions both (P11).
 
 /** A run's own worktree branch — deterministic, matches run-task.ts's `run-<runId>` naming. */
 export function ownBranchOf(runId: string): string {
   return `run-${runId}`;
 }
 
-/** ONE cheap `gh api rate_limit` probe, checked once per retro BEFORE any merge is credited, so a
- *  throttle is NAMED rather than read as "GitHub has no evidence" (W1-T132). Never throws. TRAP:
- *  the `<= 0` threshold is COPIED from `isBucketExhausted`, because importing it would close a
- *  dependency cycle. Why: docs/forensics/retro.md (W1-T2305). */
-/** A GitHub call, for {@link probeGithubThrottle}. Injected only so a test can drive the arms;
- *  the real one shells `gh` through {@link ghExec} exactly as the probe always did. */
+/** ONE `gh api rate_limit` probe per retro before crediting, so a throttle is NAMED, not read as "no evidence"
+ *  (W1-T132). Never throws. TRAP: the `<= 0` threshold COPIES `isBucketExhausted` to avoid a cycle (W1-T2305). */
+/** A GitHub call for {@link probeGithubThrottle}, injectable for tests; really `gh` via {@link ghExec}. */
 export type ThrottleProbeRun = (args: readonly string[]) => { ok: boolean; stdout: string; stderr: string };
 
 const defaultThrottleProbeRun: ThrottleProbeRun = (args) => {
@@ -672,15 +618,12 @@ const defaultThrottleProbeRun: ThrottleProbeRun = (args) => {
   }
 };
 
-/** A refusal whose body says the request was rate limited. GitHub uses the SAME wording for the
- *  primary and the secondary limit, which is why matching the TEXT is the discriminator and the
- *  status is not: a 403 is also how an ordinary permissions failure reads. */
+/** A rate-limit refusal body. Match TEXT, not status: primary and secondary share wording, and 403 is also an
+ *  ordinary permissions failure. */
 export const GITHUB_THROTTLE_REFUSAL_RE = /rate limit|secondary rate|abuse detection/i;
 
-/** Probe once before crediting merges (W1-T132): primary quota AND a real call.
- * Secondary limits do not appear in /rate_limit. On 2026-09-08T07:26Z core was 5000/5000,
- * but api user and open-PR reads returned 403 "API rate limit exceeded". Quota alone falsely
- * labelled a census from three refused fetches `source: github` (W1-T3132). */
+/** Probe quota AND a real call (W1-T132): secondary limits are absent from /rate_limit. On 2026-09-08 core read
+ * 5000/5000 while reads returned 403, and quota alone labelled refused fetches `source: github` (W1-T3132). */
 export function probeGithubThrottle(run: ThrottleProbeRun = defaultThrottleProbeRun): string | undefined {
   return throttleFromBuckets(run(THROTTLE_BUCKETS_ARGS)) ?? throttleFromLiveCall(run(THROTTLE_LIVE_ARGS));
 }
@@ -705,9 +648,8 @@ function throttleFromBuckets(buckets: ReturnType<ThrottleProbeRun>): string | un
   return undefined;
 }
 
-/** (2) the call the buckets cannot speak for. ONLY a refusal that NAMES rate limiting counts: a 404, a network drop
- *  or a permissions error is a different condition and keeps whatever handling it has, rather than being relabelled
- *  a throttle. */
+/** (2) The call the buckets cannot speak for. Only a refusal NAMING rate limiting counts; 404s, network drops
+ *  and permission errors are not throttles. */
 function throttleFromLiveCall(live: ReturnType<ThrottleProbeRun>): string | undefined {
   if (!live.ok && GITHUB_THROTTLE_REFUSAL_RE.test(live.stderr)) {
     return `GitHub is refusing calls as rate-limited while /rate_limit still reports quota (secondary limit): ${live.stderr.slice(0, 200)}`;
@@ -721,8 +663,7 @@ export type ThrottleProbeRunAsync = (args: readonly string[]) => Promise<ReturnT
 /** BACKSTOP per probe call: the sync probe's own default `gh` bound, so it fires only on a hung `gh`. */
 export const GITHUB_THROTTLE_PROBE_TIMEOUT_MS = 60_000;
 
-/** The real {@link ThrottleProbeRunAsync}: `gh` off the event loop through {@link ghTextAsync} (paced, SIGTERM then
- *  SIGKILL past its bound). A call killed at its bound fails NAMING the timeout, so the probe reads it as unavailable. */
+/** Real {@link ThrottleProbeRunAsync} over {@link ghTextAsync} (paced, bounded); a kill NAMES the timeout. */
 export function throttleProbeRunAsync(opts: { timeoutMs?: number; execAsync?: GhAsyncExecutor } = {}): ThrottleProbeRunAsync {
   const timeoutMs = opts.timeoutMs ?? GITHUB_THROTTLE_PROBE_TIMEOUT_MS;
   return async (args) => {
@@ -749,20 +690,17 @@ export interface ShippedRecord {
   annotation?: string;
 }
 
-/** The GitHub queries `shippedSince` needs: a trailer lookup for the union half, and a PR's head
- *  branch for the P9 ownership assert — run-task.ts's `PrHeadGateway` shape at the READ side. */
+/** `shippedSince`'s queries: trailer lookup, and PR head branch for the P9 ownership assert. */
 export interface ShippedGithub {
   /** Find a MERGED PR whose body contains `Remudero-Task: <taskId>`. null if none. */
   findMergedByTrailer(taskId: string): { number: number; url: string; mergedAt?: string } | null;
   /** The PR's head branch name, or undefined if it cannot be resolved. */
   headRefName(prUrl: string): string | undefined;
-  /** DEGRADE LOUDLY (W1-T132): a known-throttled or erroring gateway returns a reason NAMING it,
-   *  `undefined` when healthy. Checked once per {@link buildGather} call, before any credit is
-   *  rendered, so a zero-merge read never passes as a confirmed "nothing shipped". */
+  /** DEGRADE LOUDLY (W1-T132): a reason naming a throttle or error, `undefined` when healthy. {@link buildGather}
+   *  checks it before rendering credit, so zero never passes as "nothing shipped". */
   unavailable?(): string | undefined;
-  /** Every commit merged into this repo's default branch, full history. Backs
-   *  {@link runlessMergesSince}, the trigger's only route to a merge {@link shippedSince} cannot
-   *  reach. OPTIONAL, degrading to zero added merges and never a throw (W1-T2288). */
+  /** Every commit merged into the default branch, backing {@link runlessMergesSince}. Optional; absent adds no
+   *  merges and never throws (W1-T2288). */
   mergedCommits?(): GitLogCommit[];
   cachedMerged?(): ShippedGithub | undefined;
 }
@@ -773,9 +711,8 @@ export interface ShippedResult {
   discrepancies: string[];
 }
 
-/** UNION ledger and GitHub merges by merge time, regardless of run start (W1-T5113).
- *  P9 ownership still requires the credited PR's head to match the run's own branch.
- *  Missing merge times are named, never replaced with a run start to scope a credit. */
+/** UNION ledger and GitHub merges by merge time, whenever the run began (W1-T5113). P9 requires the PR head to
+ *  match the run's branch. Missing merge times are named, never replaced by run start. */
 export function shippedSince(
   runs: RunSummary[],
   sinceTs: string | undefined,
@@ -784,9 +721,8 @@ export function shippedSince(
   const shipped: ShippedRecord[] = [];
   const discrepancies: string[] = [];
   const sinceMs = sinceTs ? Date.parse(sinceTs) : undefined;
-  // W1-T5649: CANDIDATES ARE SELECTED LOCALLY, BEFORE ANY GATEWAY CALL. Every gateway call below can
-  // spawn `gh` on the daemon's event loop, so the work is bounded by candidates, never by history.
-  // The trailer dates are read lazily, once, off the local `git log`.
+  // W1-T5649: select candidates LOCALLY before any gateway call (each can spawn `gh` on the daemon's event loop),
+  // so work is bounded by candidates, not history. Trailer dates are read lazily, once, off `git log`.
   let trailerMergeAt: Map<string, { ms: number; iso: string }> | undefined;
   const trailerMergeOf = (taskId: string): { ms: number; iso: string } | undefined => {
     if (trailerMergeAt === undefined) {
@@ -861,8 +797,7 @@ export function shippedSince(
         );
         continue;
       }
-      // The merge time is the gateway's own `mergedAt` or the local trailer commit's date, never a
-      // per-PR `gh pr view` spawn (W1-T5649).
+      // Merge time is `mergedAt` or the trailer commit's date, never a per-PR `gh pr view` spawn (W1-T5649).
       const mergeTs = pr.mergedAt ?? (sinceTs ? trailerMergeOf(r.taskId)?.iso : undefined);
       if (sinceTs && (mergeTs === undefined || !Number.isFinite(Date.parse(mergeTs)))) {
         discrepancies.push(`${r.taskId} (${r.runId}): merge time is unknown for ${pr.url} — cannot credit this window`);
@@ -889,8 +824,7 @@ export function shippedSince(
   return { shipped, discrepancies };
 }
 
-/** A gateway read {@link shippedSinceAsync} must await before {@link shippedSince} can answer: thrown by an awaitable
- *  gateway in place of a blocking read. `load` performs it; the walk then re-runs over the loaded answers. */
+/** Thrown by an awaitable gateway instead of a blocking read: {@link shippedSinceAsync} awaits `load`, re-walks. */
 export class ShippedReadPending extends RmdError {
   constructor(readonly load: () => Promise<void>) {
     super("github", GENERIC_EXIT_CODE, "a shipped-since gateway read is pending");
@@ -904,8 +838,7 @@ export class ShippedReadTimeoutError extends RmdError {
   }
 }
 
-/** {@link shippedSince}, awaited: the ONE body, re-run after each {@link ShippedReadPending} load until the gateway
- *  answers from memory. A gateway that never throws one (every sync fixture) is walked exactly once. */
+/** {@link shippedSince}, awaited: same body, re-run after each {@link ShippedReadPending} load. */
 export async function shippedSinceAsync(runs: RunSummary[], sinceTs: string | undefined, github: ShippedGithub): Promise<ShippedResult> {
   for (;;) {
     try {
@@ -941,18 +874,15 @@ function ledgerOnlyShipped(runs: RunSummary[], sinceTs?: string): ShippedRecord[
       ...(r.mergeTs !== undefined ? { mergeTs: r.mergeTs } : {}) }));
 }
 
-// ── W1-T2288: the retro TRIGGER's merges beyond shippedSince's reach ─────────
-//
-// `shippedSince` iterates `runs`, reduced from the LEDGER, so a merge with NO run is structurally
-// unreachable rather than undercounted — a plan, triage or feedback filing is exactly that.
+// ── W1-T2288: the retro TRIGGER's merges beyond shippedSince's reach ──
+// `shippedSince` iterates ledger runs, so a run-less merge (plan, triage, feedback) is unreachable.
 // `runlessMergesSince` is the DISJOINT complement, read off `git log`, which cannot rotate out.
 
 /** The anchored trailer form status.ts and autonomy.ts use — reused so no credit path disagrees. */
 const RETRO_TRAILER_RE = /^Remudero-Task:\s*(\S+)\s*$/m;
 
-/** Commits strictly after `sinceTs` with no run: include all untrailered commits and trailered
- * ones absent from `taskIdsWithRuns`. Others belong to {@link shippedSince}; avoid double credit.
- * Never inspect head branches or re-derive the P9 assert. */
+/** Commits after `sinceTs` with no run: untrailered, or trailered outside `taskIdsWithRuns` (the rest are
+ * {@link shippedSince}'s, avoiding double credit). No head branches or P9 assert. */
 export function runlessMergesSince(
   commits: GitLogCommit[],
   sinceTs: string | undefined,
@@ -1005,11 +935,8 @@ export function assertArchitectAboveWorker(architectModel: string, workerModel: 
 }
 
 // ── G-17 evidence (W1-T2239): the Architect-lane share of spend, measured ──
-//
-// MASTER-PLAN §9 gives G-17 two reasons: ratification authority, untouched here, and CAPABILITY,
-// never measured against this repo's own ledger. This is that measurement, an INPUT to the retro
-// and never a change to the invariant: {@link assertArchitectAboveWorker} still throws
-// unconditionally and no mounts.yaml row is read or written. Why: docs/forensics/retro.md.
+// MASTER-PLAN §9's CAPABILITY reason for G-17 was never measured on this ledger. This feeds the retro only:
+// {@link assertArchitectAboveWorker} still throws and no mounts.yaml row is touched (docs/forensics/retro.md).
 
 /** EXPORTED for mount-headroom-sweep.mjs (W1-T2668): two copies of this mapping would drift. */
 export const ARCHITECT_LANE_STEPS: Readonly<Record<string, string>> = {
@@ -1028,8 +955,7 @@ const COMPARISON_LANE_STEPS: Readonly<Record<string, string>> = {
 /** The bucket for a row with no `model` key — NEVER folded into a real model's count. */
 export const UNATTRIBUTED_MODEL = "unattributed";
 
-/** One model's row-count within a single lane (see {@link UNATTRIBUTED_MODEL}). `viaRun` counts
- *  rows attributed through the run's `implement.done`/`run.start` rows, not the row's own key. */
+/** One model's rows in a lane; `viaRun` counts those attributed through the run's other rows. */
 export interface LaneModelShare {
   model: string;
   rows: number;
@@ -1041,11 +967,9 @@ export interface LaneSpend {
   lane: string;
   step: string;
   rows: number;
-  /** Sum of each row's `cost_usd`, falling back to `total_cost_usd` — {@link gatherRuns}'s own
-   *  precedence. NOTIONAL, API-equivalent price on a subscription install, never billed spend. */
+  /** Sum of `cost_usd`, else `total_cost_usd`. NOTIONAL, API-equivalent price, never billed spend. */
   costUsd: number;
-  /** W1-T5629: codex rows with no notional price (no `notional_cost_usd`), so `costUsd` omits them rather than
-   *  reading them as $0. Absent when every row was priced. */
+  /** Codex rows without `notional_cost_usd`, omitted from `costUsd`; absent when all priced (W1-T5629). */
   unpricedRows?: number;
   /** The most recent `ts` this lane's rows carried; absent only when the lane logged none. */
   newestTs?: string;
@@ -1067,9 +991,8 @@ function servedModelOf(r: LedgerRecord): string | undefined {
   return typeof r.served_model === "string" && r.served_model.length > 0 ? r.served_model : undefined;
 }
 
-/** Model-source precedence: served beats resolved; terminal `verdict` beats rotation-bounded
- * `implement.done`, then `run.start.mount.model`. Routing/health fallbacks may replace the
- * resolved model (W1-T2704, W1-T2572). */
+/** Precedence: served beats resolved; `verdict` beats rotation-bounded `implement.done`, then
+ * `run.start.mount.model`. Fallbacks may replace the resolved model (W1-T2704, W1-T2572). */
 export const MODEL_ATTRIBUTION_SOURCES = [
   "verdict.served_model",
   "verdict.model",
@@ -1079,22 +1002,16 @@ export const MODEL_ATTRIBUTION_SOURCES = [
 ] as const;
 export type ModelAttributionSource = (typeof MODEL_ATTRIBUTION_SOURCES)[number];
 
-/** One run's attributed model, plus WHICH of {@link MODEL_ATTRIBUTION_SOURCES} supplied it — so a
- *  reader can tell "the model that actually served this call" from "the mount that was merely
- *  resolved for it" instead of only ever seeing the resolved-looking string either way. */
+/** A run's model and which {@link MODEL_ATTRIBUTION_SOURCES} supplied it, so served and resolved stay distinct. */
 export interface RunModelAttribution {
   model: string;
   source: ModelAttributionSource;
 }
 
-/** run_id -> earned model, highest priority first (W1-T3080): verdict.served_model >
- * verdict.model > implement.done.served_model > implement.done.model > run.start.mount.model.
- * Previously verdict lacked both keys and rotation shed implement.done before the join.
- * Companion run-task.ts/ledger.ts writer fixes supply real evidence (docs/forensics/retro.md, P53). */
+/** run_id -> model by priority (W1-T3080): verdict.served_model > verdict.model > implement.done.served_model >
+ * implement.done.model > run.start.mount.model (docs/forensics/retro.md, P53). */
 export function runModelAttribution(records: LedgerRecord[]): Map<string, RunModelAttribution> {
-  // Lowest priority first, so a later `.set` for the SAME run_id overwrites an earlier, weaker one
-  // — mirrors the `new Map([...low, ...high])` idiom this function replaces, without allocating
-  // one throwaway Map per source.
+  // Lowest priority first, so a later `.set` for a run_id overwrites a weaker one.
   const bySourceLowToHigh: ModelAttributionSource[] = [...MODEL_ATTRIBUTION_SOURCES].reverse();
   const result = new Map<string, RunModelAttribution>();
   const modelForSource = (r: LedgerRecord, source: ModelAttributionSource): string | undefined => {
@@ -1125,8 +1042,7 @@ export function runModelAttribution(records: LedgerRecord[]): Map<string, RunMod
   return result;
 }
 
-/** run_id -> the model that implemented it, projected from {@link runModelAttribution} to the
- *  plain string shape `architectLaneShare`'s join has always used. */
+/** {@link runModelAttribution} as run_id -> model string, for `architectLaneShare`'s join. */
 export function runModelIndex(records: LedgerRecord[]): Map<string, string> {
   return new Map([...runModelAttribution(records)].map(([runId, a]) => [runId, a.model]));
 }
@@ -1137,8 +1053,7 @@ function laneSpendOf(lane: string, step: string, rows: LedgerRecord[], byRun: Re
   let costUsd = 0;
   let unpricedRows = 0;
   for (const r of rows) {
-    // W1-T5629: a codex row's `cost_usd` is a hard 0 and its `model` the requested alias; its price is its notional,
-    // and the model that ran is its `routed_model`.
+    // W1-T5629: codex `cost_usd` is 0 and `model` the alias; price is notional, the model is `routed_model`.
     const codex = r.provider === "codex";
     const cost = codex ? notionalSpendUsd(r) : costOf(r);
     if (cost === undefined) unpricedRows += 1;
@@ -1166,8 +1081,7 @@ function laneSpendOf(lane: string, step: string, rows: LedgerRecord[], byRun: Re
   };
 }
 
-/** The G-17-evidence gather: six lanes, the Architect share, and the WINDOW seen, so a stale
- *  corpus cannot read as a current share. */
+/** G-17 evidence: six lanes, the Architect share, and the window seen, so a stale corpus is visible. */
 export interface ArchitectLaneShareReport {
   architectLanes: LaneSpend[];
   comparisonLanes: LaneSpend[];
@@ -1183,8 +1097,7 @@ export interface ArchitectLaneShareReport {
   windowEndTs?: string;
 }
 
-/** Measure the Architect-lane share of spend over `records` — a PURE reduction over the records
- *  `buildGather` hands it, never a file. Each row is bucketed by `step` into at most one lane. */
+/** PURE reduction of `records` into the Architect-lane spend share; each row lands in at most one lane. */
 export function architectLaneShare(records: LedgerRecord[]): ArchitectLaneShareReport {
   const laneOfStep = new Map<string, string>();
   for (const [lane, step] of Object.entries(ARCHITECT_LANE_STEPS)) laneOfStep.set(step, lane);
@@ -1274,15 +1187,11 @@ export function renderArchitectLaneShare(g: ArchitectLaneShareReport): string {
 
 // ── The full gather + its rendering ───────────────────────────────────────
 
-// ── MAST-coded verdicts (W1-T89, ratifies P18's mineable core) ─────────────
-//
-// MAST (Cemri et al., NeurIPS 2025 [research: mast-neurips2025]) names 14 failure modes across
-// three categories. plan/mast-mapping.yaml holds the verdict -> MAST mapping as DATA (Rule 2,
-// never LLM-classified), applied READ-SIDE so the ledger codes with zero rewrites.
-// Why: docs/forensics/retro.md.
+// ── MAST-coded verdicts (W1-T89, ratifies P18's mineable core) ──
+// MAST (Cemri et al., NeurIPS 2025 [research: mast-neurips2025]): 14 failure modes, three categories.
+// plan/mast-mapping.yaml maps verdicts as DATA (Rule 2, never LLM), READ-SIDE (docs/forensics/retro.md).
 
-/** One row of plan/mast-mapping.yaml: a verdict class, optionally qualified by `subtype`, coded to
- *  one MAST mode and category. `provisional` marks a row still being refined, not a code path. */
+/** One plan/mast-mapping.yaml row: verdict (optionally `subtype`) to MAST mode and category. */
 export interface MastMappingRow {
   verdict: string;
   subtype?: string;
@@ -1309,8 +1218,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** Parse and validate raw YAML into a {@link MastMapping}. Pure. Fails LOUDLY on a malformed row:
- *  a mapping this central is never leniently guessed at. */
+/** Pure parse of {@link MastMapping} YAML; a malformed row fails LOUDLY, never guessed. */
 export function parseMastMapping(yamlText: string): MastMapping {
   const raw = parseYaml(yamlText);
   if (!isPlainObject(raw) || !Array.isArray(raw.rows)) {
@@ -1351,8 +1259,7 @@ export function loadMastMapping(path: string): MastMapping {
   return parseMastMapping(fsMarker.readFileSync(path, "utf8"));
 }
 
-/** Find the row coding one run, exact (verdict, subtype) before bare verdict; undefined means the
- *  caller codes it unmapped rather than guessing. */
+/** The run's row, (verdict, subtype) before bare verdict; undefined means unmapped, never guessed. */
 export function mastRowFor(mapping: MastMapping, run: Pick<RunSummary, "verdict" | "subtype">): MastMappingRow | undefined {
   if (run.subtype) {
     const exact = mapping.rows.find((r) => r.verdict === run.verdict && r.subtype === run.subtype);
@@ -1364,8 +1271,7 @@ export function mastRowFor(mapping: MastMapping, run: Pick<RunSummary, "verdict"
 /** How a census learned each member's live merge state (Standing rule 28). */
 export type MergeStateSource = "github" | "ledger-only" | "unavailable";
 
-/** The merge-state join every failure census takes: run ids the SHIPPED union credited, and where
- *  that knowledge came from. Why: docs/forensics/retro.md ("Standing rule 28 as code"). */
+/** Run ids the SHIPPED union credited, and its source: the join every failure census takes (Standing rule 28). */
 export interface CensusMergeState {
   creditedRunIds: ReadonlySet<string>;
   source: MergeStateSource;
@@ -1398,14 +1304,12 @@ function sortedCountRecord(m: Record<string, number>): Record<string, number> {
   return Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1)));
 }
 
-/** Credited outcomes, excluded from MAST failures, infrastructure events and task defects:
- * `merged`, `already_satisfied` (W1-T272), `task_already_merged` (pre-spawn; W1-T319).
- * Shared reducer data prevents unmapped failures; docs/forensics/retro.md. */
+/** Credited outcomes are not MAST failures, infrastructure events or defects: `merged`, `already_satisfied`
+ * (W1-T272), `task_already_merged` (W1-T319). */
 const CREDITED_VERDICTS: ReadonlySet<string> = new Set(["merged", "already_satisfied", "task_already_merged"]);
 
-/** Reduce a cycle's runs into a {@link MastCategoryDistribution}. The mapping is DATA, so a row
- *  edit alone flips a fixture's outcome (mast-mapping.test.ts). A member the SHIPPED union credited
- *  is reconciled, never a failure; a guard-fired block is a host signal whatever the gateway said. */
+/** Reduce a cycle's runs to a {@link MastCategoryDistribution} (mapping is DATA). SHIPPED-credited members are
+ *  reconciled, not failures; guard-fired blocks stay host signals. */
 export function mastCategoryDistribution(
   runs: RunSummary[],
   mapping: MastMapping,
@@ -1501,15 +1405,11 @@ export function mastDistributionTable(
 }
 
 // ── W1-T91/P23: guard-fired blocks classify as INFRASTRUCTURE, never a task defect ──
-//
-// A guard firing is the harness's OWN preflight catching a HOST condition before any task work
-// ran: proof the guard worked. Coded off plan/mast-mapping.yaml's `category: infrastructure` rows
-// (Rule 2), so the row IS the classifier — remove it and these runs report unmapped, never
-// silently mis-coded. Why: docs/forensics/retro.md.
+// A guard firing is the preflight catching a HOST condition before task work. plan/mast-mapping.yaml's
+// `category: infrastructure` rows ARE the classifier (Rule 2): remove one and runs report unmapped.
 
-/** DATA fallback table (Rule 2): a `verdict` line predating the structured `guard`/`check` fields
- *  carries only prose in `reason`. Each row names the verdict class, a pattern the prose must
- *  match — never inferring off the bare verdict — and the guard/check it codes to. */
+/** DATA fallback (Rule 2) for `verdict` lines without `guard`/`check`: a prose pattern per verdict class,
+ *  never inferred from the bare verdict. */
 export interface GuardReasonFallbackRow {
   verdict: string;
   pattern: RegExp;
@@ -1532,8 +1432,7 @@ export const GUARD_REASON_FALLBACK_ROWS: readonly GuardReasonFallbackRow[] = [
   },
 ];
 
-/** Resolve a run's guard and check from the structured fields, else a prose-pattern fallback;
- *  undefined when NEITHER resolves it. */
+/** Guard and check from structured fields, else prose fallback; undefined when neither resolves. */
 export function resolveGuardCheck(r: Pick<RunSummary, "verdict" | "guard" | "check" | "reason">): { guard: string; check: string } | undefined {
   if (r.guard && r.check) return { guard: r.guard, check: r.check };
   const row = GUARD_REASON_FALLBACK_ROWS.find((f) => f.verdict === r.verdict && r.reason && f.pattern.test(r.reason));
@@ -1551,8 +1450,7 @@ export interface InfrastructureEvent {
   observed?: string;
 }
 
-/** Mine `runs` for every run the mapping codes `category: infrastructure` (Rule 2). An unresolved
- *  guard/check still counts, named "unknown". */
+/** Runs the mapping codes `category: infrastructure`; an unresolved guard/check counts as "unknown". */
 export function infrastructureEvents(
   runs: RunSummary[],
   mapping: MastMapping,
@@ -1577,8 +1475,7 @@ export function infrastructureEvents(
   return out;
 }
 
-/** Recurrence of ONE (guard, check) pair across runs. The same check firing across N runs on one
- *  host IS a host signal, worth trending even though none of its runs counts as a task defect. */
+/** Recurrence of one (guard, check) pair across runs: a host signal worth trending, not a task defect. */
 export interface InfrastructureRecurrence {
   guard: string;
   check: string;
@@ -1610,9 +1507,7 @@ export function infrastructureRecurrence(events: InfrastructureEvent[]): Infrast
   return out;
 }
 
-/** Per-task DEFECT count (W1-T91/P23 part ii): every non-merged run for that task EXCLUDING
- *  guard-fired infrastructure events, because a guard firing correctly is a host signal. Driven by
- *  the SAME mapping `category` {@link infrastructureEvents} reads — one classifier, not two. */
+/** Per-task non-merged runs EXCLUDING guard-fired events (W1-T91/P23 ii), by the same mapping `category`. */
 export function taskDefectCounts(
   runs: RunSummary[],
   mapping: MastMapping,
@@ -1649,23 +1544,18 @@ export function renderInfrastructure(events: InfrastructureEvent[], recurrence: 
 }
 
 // Mutation gate lifetime (W1-T393, MASTER-PLAN §11 D-10): read history, never rerun Stryker.
-// After seven retro cycles without durable history, emission plus this reader report "starts
-// now, N=0". Retain MUTATION_GATE_VERDICT_STEP in DECISION_RELEVANT_LEDGER_STEPS so rotation
-// cannot reset a lifetime count. Why: docs/forensics/retro.md.
+// Keep MUTATION_GATE_VERDICT_STEP in DECISION_RELEVANT_LEDGER_STEPS so rotation cannot reset the count.
 
 /** The ledger step for `mutation-ratchet`'s PR-gate verdict: one line per REAL Stryker run. */
 export const MUTATION_GATE_VERDICT_STEP = "mutation.ratchet_verdict";
 
-/** The per-run fields {@link mutationGateVerdictLine} carries — the Stryker totals the ratchet
- *  already computes, plus the binary conclusion those totals must never stand in for. */
+/** Fields {@link mutationGateVerdictLine} carries: Stryker totals plus the binary conclusion. */
 export interface MutationGateVerdictInput {
-  /** Identifies this CI run (a head sha or Actions run id): the gate has no Remudero `run_id`, it
-   *  is a required check on every PR rather than an `rmd`-dispatched run. */
+  /** CI run identity (head sha or Actions run id): the gate has no Remudero `run_id`. */
   runId: string;
   taskId?: string;
   prUrl?: string;
-  /** Whether `scripts/mutation-ratchet.mjs`'s ratchet comparison passed or failed THIS run —
-   *  clause (ii)'s decision variable; never let `killed`/`survived` stand in for this. */
+  /** Ratchet pass/fail for this run, the decision variable; `killed`/`survived` never stand in. */
   conclusion: "success" | "failure";
   killed: number;
   survived: number;
@@ -1688,8 +1578,7 @@ export function mutationGateVerdictLine(input: MutationGateVerdictInput): Ledger
   };
 }
 
-/** Append one {@link mutationGateVerdictLine}. UNWIRED here, because the call site lives in
- *  `mutation-ratchet.mjs`/`ci.yml`; shipped now so the step and its rotation survival land once. */
+/** Append a {@link mutationGateVerdictLine}. UNWIRED: the call site belongs in `mutation-ratchet.mjs`/`ci.yml`. */
 export function recordMutationGateVerdict(input: MutationGateVerdictInput, deps: LedgerWriterDeps): void {
   const writeLedger = deps.writeLedger ?? appendLedger;
   writeLedger(deps.ledgerPath, mutationGateVerdictLine(input));
@@ -1701,8 +1590,7 @@ export interface MutationGateEscape {
   prUrl?: string;
 }
 
-/** The rung D-10 asks for, folded over `MUTATION_GATE_VERDICT_STEP` lines. `positiveControl:
- *  false` is an UNMEASURED history, never "zero escapes"; `true` with `escapeCount: 0` is (P48). */
+/** D-10's fold. `positiveControl: false` is UNMEASURED, never "zero escapes" (P48). */
 export interface MutationGateLifetimeReport {
   positiveControl: boolean;
   runCount: number;
@@ -1712,8 +1600,7 @@ export interface MutationGateLifetimeReport {
   escapes: MutationGateEscape[];
 }
 
-/** READ ONLY: never runs Stryker, never touches disk, and folds over the FULL `records` — a
- *  marker-scoped read would truncate "lifetime" into "since last retro". */
+/** READ ONLY; folds the FULL `records`, since marker scoping would truncate "lifetime". */
 export function mutationGateLifetime(records: LedgerRecord[]): MutationGateLifetimeReport {
   const verdicts = records.filter((r) => r.step === MUTATION_GATE_VERDICT_STEP);
   if (verdicts.length === 0) {
@@ -1762,14 +1649,10 @@ export function renderMutationGateLifetime(r: MutationGateLifetimeReport): strin
   ].join("\n");
 }
 
-// ── §5A/§9 replay pass-rate (W1-T165) — the missing Self-Harness leg ────────
-//
-// READ ONLY like the rung above: never runs a golden, never touches sandbox. Folds whatever
-// {@link REPLAY_RESULT_STEP} lines `recordReplayResults` wrote, scoped to THIS CYCLE —
-// deliberately unlike `mutationGateLifetime`'s all-time figure.
+// ── §5A/§9 replay pass-rate (W1-T165) ──
+// READ ONLY: folds `recordReplayResults`' {@link REPLAY_RESULT_STEP} lines for THIS CYCLE only.
 
-/** `n passed / n goldens` for the cycle. `ranThisCycle: false` (P48) means NO replay line was
- *  recorded in this window at all — an unmeasured cycle, never a "0% pass rate". */
+/** Cycle pass-rate; `ranThisCycle: false` (P48) means unmeasured, never 0%. */
 export interface ReplayCalibration {
   ranThisCycle: boolean;
   total: number;
@@ -1777,8 +1660,7 @@ export interface ReplayCalibration {
   rate: number;
 }
 
-/** Fold `REPLAY_RESULT_STEP` lines within `sinceTs` (undefined means all-time) into the cycle's
- *  pass-rate. A non-boolean `passed` is simply not counted, never thrown on. */
+/** Fold replay lines since `sinceTs` (undefined: all-time); non-boolean `passed` is not counted. */
 export function replayPassRateForCycle(records: LedgerRecord[], sinceTs?: string): ReplayCalibration {
   const lines = records.filter((r) => {
     if (r.step !== REPLAY_RESULT_STEP || typeof r.passed !== "boolean") return false;
@@ -1818,8 +1700,7 @@ export interface RetroGather {
   runsDeferred: number;
   byType: TypeCalibration[];
   byClass: ClassCalibration[];
-  /** P34 (d), W1-T250: THIS WEEK's burn by model tier. Present ONLY when `buildGather` got a
-   *  `mounts` table — omission degrades the section out, never a silent empty-array zero. */
+  /** This week's burn by model tier (W1-T250), present only with `mounts`: never an empty-array zero. */
   weeklyBurnByModelClass?: ModelClassWeeklyBurn[];
   verdicts: Record<string, number>;
   mergedSince: RunSummary[];
@@ -1829,32 +1710,23 @@ export interface RetroGather {
   discrepancies: string[];
   /** W1-T73: every MERGED run whose `review.posted` matched a degraded-success signal. */
   degradedSuccess: DegradedSuccessFinding[];
-  /** W1-T87/P13: the other half of the flywheel — merged-run shapes shared by two or more runs,
-   *  mined as procedural-learning candidates for the Architect to phrase and ratify. */
+  /** Merged-run shapes shared by 2+ runs: procedural-learning candidates (W1-T87/P13). */
   proceduralCandidates: ProceduralCandidate[];
-  /** W1-T2928: failed review rows carry `unmet_criteria`/`reasons`; this is the bounded,
-   *  marker-scoped evidence before recurrence decides whether it becomes a candidate. */
+  /** Bounded, marker-scoped `unmet_criteria`/`reasons` from failed reviews (W1-T2928). */
   failedReviewFeedback: FailedReviewFeedback[];
-  /** W1-T2928: review reasons recurring across independent tasks, proposed for Architect
-   *  ratification into the learning corpus. No corpus write happens in the gather. */
+  /** Review reasons recurring across tasks, proposed for ratification; no corpus write (W1-T2928). */
   failedReviewCandidates: FailedReviewReasonCandidate[];
-  /** W1-T2766: a drafted SKILL.md beside each `proceduralCandidates` entry that cleared the
-   *  two-run floor — the flywheel's other half, a procedure the runtime EXECUTES rather than a
-   *  fact line it only recalls. Rendering never writes; `rmd approve` is the only ratifying path. */
+  /** Drafted SKILL.md per procedural candidate (W1-T2766). Never written; only `rmd approve` ratifies. */
   skillDrafts: SkillDraft[];
   learningsNow: number;
   learningsAtMarker: number;
-  /** W1-T132: present ONLY when `opts.github.unavailable()` named a reason. `renderGather` refuses
-   *  to present `shipped` as a complete count while this is set. */
+  /** Set when `github.unavailable()` named a reason; `shipped` is then not a complete count (W1-T132). */
   githubUnavailable?: string;
-  /** W1-T89/P18: this cycle's failure distribution BY MAST CATEGORY. Defaults to an empty table,
-   *  reporting every failure verdict unmapped — a visible degrade, never a build failure. */
+  /** Failure distribution by MAST category (W1-T89/P18); with no mapping, all report unmapped. */
   mast: MastCategoryDistribution;
-  /** The PRIOR cycle's `mast.byCategory`, when the marker carried one, so `renderGather` can
-   *  show a trend without re-reading the marker. Absent on the first MAST-coded retro. */
+  /** Prior cycle's `mast.byCategory` for the trend; absent on the first MAST-coded retro. */
   priorMastCategoryCounts?: Record<string, number>;
-  /** W1-T91/P23: every guard-fired block this cycle, classified INFRASTRUCTURE and never a task
-   *  defect — mined off the SAME mapping as `mast`, over the same `scoped` window. */
+  /** Guard-fired blocks this cycle, off the same mapping and window as `mast` (W1-T91/P23). */
   infrastructureEvents: InfrastructureEvent[];
   /** W1-T91/P23: `infrastructureEvents` by (guard, check) — the trend naming a host signal. */
   infrastructureRecurrence: InfrastructureRecurrence[];
@@ -1862,25 +1734,20 @@ export interface RetroGather {
   taskDefectCounts: Record<string, number>;
   /** W1-T105: unharvested follow-ups over the FULL ledger, deduped against `opts.openTitles`. */
   followups: FollowupHarvest;
-  /** W1-T393/D-10: `mutation-ratchet`'s LIFETIME kill/survive/escape record, folded over the
-   *  FULL ledger (never `scoped` — see {@link mutationGateLifetime}'s doc for why). */
+  /** Lifetime mutation kill/survive/escape record over the FULL ledger (W1-T393/D-10). */
   mutationGateLifetime: MutationGateLifetimeReport;
-  /** W1-T165: the golden-task replay pass-rate FOR THIS CYCLE (`sinceTs`-scoped, unlike
-   *  `mutationGateLifetime` above — see {@link replayPassRateForCycle}'s doc for why). */
+  /** Golden replay pass-rate for THIS cycle ({@link replayPassRateForCycle}, W1-T165). */
   replay: ReplayCalibration;
-  /** W1-T2239: the G-17 Architect-lane share of spend, over the FULL `records` and never `scoped`
-   *  — a stale-corpus HISTORICAL share is still the figure asked for (see the window fields). */
+  /** G-17 Architect-lane spend share over the FULL `records`; see its window fields (W1-T2239). */
   architectLaneShare: ArchitectLaneShareReport;
-  /** W1-T2642: the plan-coherence census — ALWAYS present. buildGather still never touches disk: a
-   *  caller omitting `opts.planCoherence` gets `{ kind: "unexamined", reason }`, because omission
-   *  reads as "nothing calls this" while a stated `unexamined` is a real, rendered answer. */
+  /** Plan-coherence census, ALWAYS present (W1-T2642): without `opts.planCoherence` it is a stated `unexamined`,
+   *  since omission would read as "nothing calls this". */
   planCoherence: PlanCoherenceReport;
   closureByClass: ClassClosure[];
   guardFireCounts: GuardFireCount[];
 }
 
-/** Build the whole deterministic gather from raw inputs. Pure over its injected `github` gateway:
- *  omit it and `shipped` degrades to the ledger-only list, with no ownership assert. */
+/** The deterministic gather. Pure over injected `github`; without it `shipped` is ledger-only, unasserted. */
 export function buildGather(opts: {
   ledgerNdjson: string;
   learningsMd: string;
@@ -1889,26 +1756,20 @@ export function buildGather(opts: {
   learningsAtMarker?: number;
   /** GitHub gateway for the SHIPPED union (W1-T51/P9). Omit to fall back ledger-only. */
   github?: ShippedGithub;
-  /** W1-T89/P18: the already-loaded verdict -> MAST mapping; buildGather never touches disk.
-   *  Omit and every failure verdict reports unmapped rather than the gather refusing. */
+  /** Loaded verdict -> MAST mapping (W1-T89/P18); omit and failures report unmapped. */
   mastMapping?: MastMapping;
   /** The prior cycle's `mast.byCategory` for the trend column; the marker is never read here. */
   priorMastCategoryCounts?: Record<string, number>;
-  /** W1-T105 design (iv): open task titles and proposal text for the follow-up harvest's dedup;
-   *  buildGather never reads the plan itself. Omit and every follow-up mints. */
+  /** Open titles and proposal text for follow-up dedup (W1-T105 iv); omit and every follow-up mints. */
   openTitles?: string[];
-  /** P34 (d), W1-T250: the already-loaded mounts table, same discipline as `mastMapping`. Omit and
-   *  `weeklyBurnByModelClass` is omitted entirely, never a silently empty array. */
+  /** Loaded mounts table (W1-T250); omit and `weeklyBurnByModelClass` is omitted. */
   mounts?: Mounts;
   /** Epoch ms defining "this week", injected so buildGather stays pure. Ignored without `mounts`. */
   now?: number;
-  /** W1-T1013: the follow-up harvest's OWN ndjson corpus — the archive ∪ live union, scoped by the
-   *  caller to the three steps {@link mineFollowups} reads. A SEPARATE input rather than swapping
-   *  `ledgerNdjson`, because every other miner is scoped against its own single-file read. */
+  /** Follow-up harvest's own archive ∪ live ndjson, scoped to {@link mineFollowups}' steps (W1-T1013); other
+   *  miners keep `ledgerNdjson`. */
   followupLedgerNdjson?: string;
-  /** W1-T2642: the census's raw inputs — the monolith blob plus a shard listing, or the stated
-   *  reason it could not be listed. buildGather stays FS-free. Omit and the rung still runs
-   *  against an `{ ok: false, reason }` default, so the report says `unexamined`. */
+  /** Census inputs: monolith plus shard listing, or why unlistable (W1-T2642). Omitted reads `unexamined`. */
   planCoherence?: { monolith: { path: string; text: string }; shards: PlanCoherenceShardListing };
   openTaskClasses?: string[];
   priorGuardZeroStreak?: Record<string, number>;
@@ -1927,15 +1788,13 @@ export function buildGather(opts: {
     : { shipped: ledgerOnlyShipped(runs, opts.sinceTs), discrepancies: [] as string[] };
   const shipped = union.shipped;
   const discrepancies = [...union.discrepancies, ...ledgerCreditDiscrepancies(runs, opts.sinceTs)];
-  // Checked ONCE, after the union runs so a healthy union still gets full credit: a reason here
-  // means the read layer is untrustworthy, whatever shippedSince managed to resolve (W1-T132).
+  // Checked ONCE, after the union so a healthy one gets full credit; a reason means reads are untrusted (W1-T132).
   const githubUnavailable = opts.github?.unavailable?.();
   // Computed once, shared by the events list and its recurrence trend — never two reads.
   const mapping = opts.mastMapping ?? { rows: [] };
   const mergeState = censusMergeStateFrom(shipped, opts.github, githubUnavailable);
   const infraEvents = infrastructureEvents(scoped, mapping, mergeState);
-  // Mined ONCE, read by both `proceduralCandidates` and `skillDrafts` below — a draft with no
-  // matching candidate in the gather would be a procedure the gather never actually observed.
+  // Mined ONCE for both candidates and drafts, so no draft lacks an observed candidate.
   const proceduralCandidates = mineProceduralCandidates(merged, records);
   const failedReviewFeedback = failedReviewFeedbackForRuns(scoped, records);
   const followups = mineFollowups(followupRecords, opts.openTitles ?? []);
@@ -2019,8 +1878,7 @@ export function calibrationTable(byType: TypeCalibration[]): string {
   ].join("\n");
 }
 
-/** Render one per-merge cell: a thin-coverage figure is STILL PRINTED and flagged, never laundered
- *  or blanked, and only the zero-merge case renders as a non-numeric marker, never `0` or `NaN`. */
+/** A thin-coverage figure is printed and flagged; only zero merges renders non-numeric, never `0` or `NaN`. */
 function perMergeCell(value: number | null, turnCoverage: number): string {
   if (value === null) return `n/a (0 merges)`;
   if (turnCoverage < MIN_TURN_COVERAGE_FOR_PER_MERGE) {
@@ -2029,8 +1887,7 @@ function perMergeCell(value: number | null, turnCoverage: number): string {
   return `${value}`;
 }
 
-/** Render the per-class calibration table (W1-T167). W1-T930 appends the per-merge columns AFTER
- *  the existing per-run ones; every column already here keeps its order and format. */
+/** Per-class table (W1-T167); per-merge columns are appended after per-run ones (W1-T930). */
 export function classCalibrationTable(byClass: ClassCalibration[]): string {
   const rows = byClass.map(
     (c) =>
@@ -2046,8 +1903,7 @@ export function classCalibrationTable(byClass: ClassCalibration[]): string {
   ].join("\n");
 }
 
-/** Render the per-model-tier weekly-burn table (P34 (d), W1-T250) — is cheap work staying off
- *  the capable model's weekly cap? */
+/** Per-model-tier weekly burn (W1-T250): is cheap work staying off the capable model's cap? */
 export function modelClassWeeklyBurnTable(byModel: ModelClassWeeklyBurn[]): string {
   const rows = byModel.map(
     (m) => `| ${m.model} | ${m.runs} | ${m.turnsThisWeek} | ${(m.shareOfWeeklyBurn * 100).toFixed(1)}% | $${m.costUsdThisWeek.toFixed(3)} |`,
@@ -2061,8 +1917,7 @@ export function modelClassWeeklyBurnTable(byModel: ModelClassWeeklyBurn[]): stri
 
 /** Render the full gather as a human/Architect-readable report. */
 export function renderGather(g: RetroGather): string {
-  // A throttled, errored or absent gateway must SAY SO BY NAME and never let the SHIPPED section
-  // read as a confirmed zero: an empty list gets an INDETERMINATE line, not "(none)" (W1-T132).
+  // A throttled, errored or absent gateway says so by name: an empty list reads INDETERMINATE, not "(none)".
   const shippedLines = g.shipped.length
     ? g.shipped.map(
         (s) =>
@@ -2147,16 +2002,11 @@ export function renderGather(g: RetroGather): string {
   ].join("\n");
 }
 
-// ── §5C plan-health sweep (W1-T20d, Standing rule 20) ─────────────────────
-//
-// Rules are enforced FORWARD-ONLY at authoring time, so nothing re-checked an already-authored
-// task against a rule added after it was written. The retro closes that gap: it re-lints the WHOLE
-// open queue every run. Why, measured (W1-T12): docs/forensics/retro.md.
+// ── §5C plan-health sweep (W1-T20d, Standing rule 20) ──
+// Authoring-time rules are forward-only, so every retro re-lints the WHOLE open queue (docs/forensics/retro.md).
 
-/** Statuses meaning a task already shipped, read from the DECORATIVE yaml `status:` field, which
- *  plan/tasks.yaml's header says is initial-state only: real merge state is DERIVED FROM GITHUB.
- *  Scoped to {@link yamlMergedFallback}, itself pure-unit-test-only. Why production must never
- *  trust it, measured: docs/forensics/retro.md (W1-T367). */
+/** Shipped statuses of the DECORATIVE yaml `status:` field, used only by {@link yamlMergedFallback}: real merge
+ *  state is DERIVED FROM GITHUB (W1-T367). */
 const CLOSED_TASK_STATUSES = new Set(["merged", "done"]);
 
 /** The pure-unit-test-only default {@link planHealthSweep} uses with no derived `isMerged`. */
@@ -2170,8 +2020,7 @@ export interface PlanHealthFlag {
   violations: LintViolation[];
 }
 
-/** A proposed corrective task, one per violating OPEN task — DATA for the Architect's plan-only PR
- *  to ratify. That is scope, not a prohibition: §12 rule 27 permits automatic filing (W1-T2456). */
+/** A corrective task per violating open task, DATA for the Architect's PR (§12 rule 27 permits auto-filing). */
 export interface CorrectiveTaskProposal {
   /** The OPEN task this proposal corrects. */
   forTaskId: string;
@@ -2186,9 +2035,8 @@ export interface PlanHealthReport {
   correctiveTasks: CorrectiveTaskProposal[];
 }
 
-/** Re-lint open tasks for Architect proposals; no I/O or plan writes (Standing rule 20).
- * isMerged decides shipped state; yamlMergedFallback is for pure tests. Unresolved reads stay
- * advisory; any retirement excludes re-lint to preserve closed rulings (W1-T3076(a), W1-T3399). */
+/** Re-lint open tasks into Architect proposals; no I/O (Standing rule 20). `isMerged` decides shipped state,
+ * yamlMergedFallback is test-only; unresolved reads stay advisory, retired tasks are excluded (W1-T3076(a)). */
 export function planHealthSweep(
   tasks: Task[],
   optsFor: (task: Task) => LintOpts = () => ({}),
@@ -2229,14 +2077,10 @@ export function renderPlanHealth(report: PlanHealthReport): string {
 }
 
 // ── Mining overruns for a CLASS-level fix (W1-T20d, Standing rule 20/§5C) ──
-//
-// MASTER-PLAN §5C: if a CLASS of task overruns, propose a CLASS-level fix, not another per-task
-// patch. Why: W1-T6, W1-T9 and W1-T12 were three separate rescues for one class before the
-// pattern was named — the reactive-diagnosis anti-pattern this kills.
+// A CLASS that overruns gets a class fix, not per-task patches (W1-T6, W1-T9, W1-T12 were one class).
 
-/** Mine non-merge overrun/blocked verdicts, excluding host guard failures: a populated ~/.bashrc
- * must not suggest task decomposition. {@link CREDITED_VERDICTS} excludes already-satisfied and
- * already-merged runs; `awaiting_merge` is neither credited nor mineable. docs/forensics/retro.md. */
+/** Non-merge overrun/blocked verdicts, excluding host guard failures (not a reason to decompose tasks).
+ * {@link CREDITED_VERDICTS} and `awaiting_merge` are not mineable. docs/forensics/retro.md. */
 export const OVERRUN_VERDICTS: ReadonlySet<string> = new Set([
   "blocked",
   "blocked_ci",
@@ -2271,8 +2115,7 @@ export interface ClassOverrunProposal {
   proposal: string;
 }
 
-/** MINE the ledger's overrun and blocked verdicts for a task-CLASS pattern: ONE proposal per
- *  (type, risk) class meeting `opts.threshold` (default 2), never one per offending task. */
+/** ONE proposal per (type, risk) class with at least `opts.threshold` (default 2) overruns. */
 export function mineOverrunClasses(
   runs: RunSummary[],
   opts: { threshold?: number } = {},
@@ -2280,8 +2123,7 @@ export function mineOverrunClasses(
   return mineOverrunClassesCounted(runs, opts).proposals;
 }
 
-/** {@link mineOverrunClasses} plus how many overrun-verdict runs it skipped as `neverWorked`
- *  (W1-T4711): a refused dispatch is a host condition, never a class pattern. */
+/** {@link mineOverrunClasses} plus the count skipped as `neverWorked`, a host condition (W1-T4711). */
 export function mineOverrunClassesCounted(
   runs: RunSummary[],
   opts: { threshold?: number } = {},
@@ -2326,12 +2168,10 @@ export function renderOverrunProposals(proposals: ClassOverrunProposal[]): strin
   return ["## Overrun mining — CLASS-level fixes proposed", "", ...proposals.map((p) => `- ${p.proposal}`)].join("\n");
 }
 
-// Degraded-success mining (W1-T73): failure mining misses MERGED runs that used weaker proof
-// than acceptance required. Read review.posted.proof_exec per criterion; signals are DATA.
-// Why, with the measured retro: docs/forensics/retro.md.
+// Degraded-success mining (W1-T73): MERGED runs with weaker proof than required, read from
+// review.posted.proof_exec; signals are DATA (docs/forensics/retro.md).
 
-/** The reduced `review.posted` facts one signal predicate judges against — the run's MOST RECENT
- *  posting, because a run may re-post across fix strikes and only the latest reflects the merge. */
+/** A run's LATEST `review.posted` facts; a run may re-post across fix strikes. */
 export interface ReviewPostedSummary {
   runId: string;
   taskId: string;
@@ -2359,14 +2199,12 @@ function ledgerStringArray(value: unknown): string[] {
   return value.map((v) => (typeof v === "string" ? v.trim() : "")).filter((v) => v.length > 0);
 }
 
-/** Reduce every `review.posted` line to the LATEST posting per run_id. A run that never posted has
- *  no entry: there is nothing to mine. */
+/** Latest `review.posted` per run_id; never-posted runs have no entry. */
 export function latestReviewPostedByRun(records: LedgerRecord[]): Map<string, ReviewPostedSummary> {
   return latestReviewPostedBy(records, (r) => (r.run_id ? String(r.run_id) : undefined));
 }
 
-/** Each run's latest review: by its PR, else by its own run_id. Since 2026-09-13 the review lane keys
- *  `review.posted` by its own run id (`review-PR<n>-…`), so a run_id join alone matched nothing. */
+/** Latest review by PR, else run_id: since 2026-09-13 review rows carry their own `review-PR<n>-…` run id. */
 export function latestReviewPostedForRuns(runs: RunSummary[], records: LedgerRecord[]): Map<string, ReviewPostedSummary> {
   const byPr = latestReviewPostedBy(records, (r) => (typeof r.pr_url === "string" && r.pr_url ? r.pr_url : undefined));
   const byRun = latestReviewPostedByRun(records);
@@ -2432,8 +2270,7 @@ function reviewFindingsByHead(records: LedgerRecord[]): Map<string, ReviewFindin
   return out;
 }
 
-/** The stable recurrence key for a reason with a reviewer classifier prefix. Free prose is
- *  preserved as evidence on {@link FailedReviewFeedback}, but never grouped into a candidate. */
+/** Recurrence key for a classifier-prefixed reason; free prose stays evidence, never grouped. */
 export function reviewReasonClassifierKey(reason: string): string | undefined {
   const normalized = reason.trim().replace(/\s+/g, " ");
   const classifier = normalized.match(/^([a-z][a-z0-9 -]{1,60}):\s+(.+)$/i);
@@ -2443,8 +2280,7 @@ export function reviewReasonClassifierKey(reason: string): string | undefined {
   return `${prefix}: ${classifier[2]!.toLowerCase()}`;
 }
 
-/** Failed review feedback for the runs this retro is allowed to reason about. Pure projection:
- *  no LLM, no filesystem, no corpus write. */
+/** Pure projection of failed-review feedback for these runs. */
 export function failedReviewFeedbackForRuns(runs: RunSummary[], records: LedgerRecord[]): FailedReviewFeedback[] {
   const posted = latestReviewPostedForRuns(runs, records);
   const findingsByHead = reviewFindingsByHead(records);
@@ -2470,8 +2306,7 @@ export function failedReviewFeedbackForRuns(runs: RunSummary[], records: LedgerR
   return feedback;
 }
 
-/** ONE mined failed-review candidate: a classifier-shaped reason repeated across independent
- *  tasks, ready for Architect ratification into the learning corpus. */
+/** A classifier reason repeated across independent tasks, awaiting ratification. */
 export interface FailedReviewReasonCandidate {
   kind: "failed_review_reason";
   reasonKey: string;
@@ -2485,14 +2320,12 @@ export interface FailedReviewReasonCandidate {
   mechanisms?: string[];
 }
 
-/** W1-T15531: the bucket key of a review.finding category. No whitespace follows its colon, so it can never equal a
- *  {@link reviewReasonClassifierKey}, which always has one. */
+/** Bucket key for a finding category; no space after the colon, so never a {@link reviewReasonClassifierKey}. */
 export function reviewFindingCategoryKey(category: string): string {
   return `finding-category:${category.trim().toLowerCase()}`;
 }
 
-/** Mine recurring failed-review reasons. Threshold counts DISTINCT task ids, not occurrences, so
- *  one task that re-posts the same reason cannot manufacture a learning candidate by itself. */
+/** Threshold counts DISTINCT task ids, so one task re-posting cannot manufacture a candidate. */
 export function mineFailedReviewReasonCandidatesFromFeedback(
   feedback: FailedReviewFeedback[],
   opts: { threshold?: number } = {},
@@ -2510,8 +2343,7 @@ export function mineFailedReviewReasonCandidatesFromFeedback(
       seenInRow.add(key);
       byKey.set(key, bucket);
     }
-    // W1-T15531: posted reasons are free prose, so they rarely share a classifier key. The reviewer's own finding
-    // categories do recur, so each category is a bucket of its own.
+    // W1-T15531: posted reasons rarely share a classifier key; finding categories recur, so bucket each.
     for (const finding of f.findings ?? []) {
       const key = reviewFindingCategoryKey(finding.category);
       const bucket = byKey.get(key) ?? { reason: `review finding category: ${finding.category.trim().toLowerCase()}`, evidence: [], occurrences: 0, mechanisms: new Set<string>() };
@@ -2561,8 +2393,7 @@ function renderFailedReviewEvidence(e: FailedReviewFeedback): string {
   return `${e.taskId} (${e.runId}) reasons: ${reasons}; unmet: ${unmet}`;
 }
 
-/** Render recurring failed-review feedback candidates. The wording is deliberately candidate-shaped:
- *  the Architect ratifies any learning later; this module never writes `learnings/`. */
+/** Render candidates for Architect ratification; this module never writes `learnings/`. */
 export function renderFailedReviewFeedback(candidates: FailedReviewReasonCandidate[]): string {
   if (candidates.length === 0) {
     return "## Failed-review feedback mining (W1-T2928)\n\nNo failed-review reason recurred across >=2 independent tasks.";
@@ -2589,8 +2420,7 @@ export interface DegradedSuccessSignal {
   describe: (r: ReviewPostedSummary) => string;
 }
 
-/** The shipped signal table. Row 1 is the canonical fixture (RETRO-1784213948025 / W1-T65); row 2
- *  is W1-T73's named second class — proof the set generalises as data. */
+/** Signal table: row 1 is the canonical fixture (RETRO-1784213948025 / W1-T65), row 2 W1-T73's second class. */
 export const DEGRADED_SUCCESS_SIGNALS: ReadonlyArray<DegradedSuccessSignal> = [
   {
     key: "zero_executed_dialect",
@@ -2614,8 +2444,7 @@ export interface DegradedSuccessFinding {
   description: string;
 }
 
-/** Mine MERGED runs for degraded-success telemetry (W1-T73): a claimed PASS matching a
- *  {@link DegradedSuccessSignal}. A run matching several emits one finding PER signal. */
+/** Claimed PASSes on MERGED runs matching a {@link DegradedSuccessSignal}, one finding per signal (W1-T73). */
 export function mineDegradedSuccess(
   runs: RunSummary[],
   records: LedgerRecord[],
@@ -2653,10 +2482,8 @@ export function renderDegradedSuccess(findings: DegradedSuccessFinding[]): strin
   ].join("\n");
 }
 
-// Procedural-success mining (W1-T87, ratifies P13): clean first-attempt merges with every
-// criterion OBSERVED provide positive evidence. Compute shapes deterministically from DATA
-// before any LLM; phraseProceduralCandidate is the only LLM seam. Require threshold supporting
-// runs (default 2). Why: docs/forensics/retro.md.
+// Procedural-success mining (W1-T87/P13): clean first-attempt merges with every criterion OBSERVED, shapes
+// computed from DATA; phraseProceduralCandidate is the only LLM seam (docs/forensics/retro.md).
 
 /** The reduced facts one {@link ProceduralSuccessSignal} judges a MERGED run against. */
 export interface ProceduralRunContext {
@@ -2712,8 +2539,7 @@ export interface ProceduralCandidate {
   supportingRuns: number;
 }
 
-/** MINE merged runs for a procedure shape shared by at least `opts.threshold` runs (default 2 — a
- *  single success is an anecdote). Pure over the summaries plus raw records: no LLM, no I/O. */
+/** Shapes shared by `opts.threshold`+ merged runs (default 2; one is anecdote). Pure, no LLM or I/O. */
 export function mineProceduralCandidates(
   runs: RunSummary[],
   records: LedgerRecord[],
@@ -2778,13 +2604,9 @@ export function renderProceduralCandidates(candidates: ProceduralCandidate[]): s
   ].join("\n");
 }
 
-// ── Follow-up harvest (W1-T105) ────────────────────────────────────────────
-//
-// The operator's requirement, verbatim: "ensure that if any implementations come back with
-// follow-up research, actions, tasks, etc — they get added to the plan." A worker's REPORT may
-// carry an optional `## Follow-ups` section (§2 OUTPUT CONTRACT), and run-task.ts ledgers each
-// entry as a `report.followups` event with provenance. This module mines that stream into
-// proposal candidates (W1-T2456: §12 rule 27 governs).
+// ── Follow-up harvest (W1-T105) ──
+// Operator requirement: follow-up research, actions and tasks "get added to the plan". run-task.ts ledgers each
+// `## Follow-ups` entry as `report.followups`; this mines them into proposals (§12 rule 27, W1-T2456).
 
 export interface StandingRetroDebt {
   entries: { number: number; text: string; ageCycles: number }[];
@@ -2797,8 +2619,8 @@ const COUNT_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seve
 const TENS_WORDS = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
 
 /**
- * A count below a hundred as a retro writes it: digits, or words such as "Twenty-one". -1 for anything else, which matches no
- * corpus. W1-T18132: the list stopped at twenty, so from the twenty-first open entry on no retro could pass its own check.
+ * A count below a hundred, in digits or words; -1 otherwise, matching no corpus.
+ * W1-T18132: the word list stopped at twenty, failing every retro past it.
  */
 function countFromWords(written: string): number {
   if (/^\d+$/.test(written)) return Number(written);
@@ -2848,15 +2670,13 @@ export interface FollowupCandidate {
   text: string;
   runId: string;
   taskId: string;
-  /** Set ONLY when this entry lands in `deduped` through a NAMED refusal arm owing the reader more
-   *  than "matched an open title" — currently just {@link decorativeStatusFlipReason}. */
+  /** Set only for a NAMED refusal arm owing more than a title match ({@link decorativeStatusFlipReason}). */
   reason?: string;
   prUrl?: string;
   headSha?: string;
 }
 
-/** Pure mining result: what to show the Architect, what was already covered, and the ledger lines
- *  the CALLER appends on a real pass — never `mineFollowups`, so `--dry-run` stays a pure read. */
+/** What to show, what was covered, and lines the CALLER appends; `--dry-run` stays a pure read. */
 export interface FollowupHarvest {
   candidates: FollowupCandidate[];
   deduped: FollowupCandidate[];
@@ -2963,9 +2783,7 @@ function significantWords(s: string): Set<string> {
   return new Set((s.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []));
 }
 
-/** True when `text` is ALREADY substantially covered by a title — at least 60% of its own
- *  significant words appear in `titleWords`. Deliberately asymmetric, because a followup note is
- *  terser than the title it duplicates. The title's word set is PRE-COMPUTED once per title. */
+/** 60% of `text`'s significant words appear in `titleWords`; asymmetric since notes are terser than titles. */
 function followupMatchesTitle(text: string, titleWords: Set<string>): boolean {
   const textWords = significantWords(text);
   if (textWords.size === 0) return false;
@@ -2974,14 +2792,10 @@ function followupMatchesTitle(text: string, titleWords: Set<string>): boolean {
   return overlap / textWords.size >= 0.6;
 }
 
-// W1-T2638: refuse decorative yaml status flips BEFORE minting a proposal id. W1-T367's
-// GitHub projection governs eligibility/dependencies; mineFollowups could not read that shard,
-// allowing a fourth recurrence. Refuse only edits toward merged-meaning or invalid TASK_STATUSES.
-// Preserve blocked, retirement and projection work; ambiguity HARVESTS, never silently drops.
-// Why: docs/forensics/retro.md.
+// W1-T2638: refuse decorative yaml status flips BEFORE minting an id. W1-T367's GitHub projection governs
+// eligibility. Refuse only edits toward merged-meaning or invalid TASK_STATUSES; ambiguity HARVESTS.
 
-/** TASK_STATUSES (plan.ts:15-26), mirrored rather than imported — this module stays a leaf over
- *  the ledger and gains no dependency on the plan loader for one closed-vocabulary check. */
+/** TASK_STATUSES (plan.ts:15-26), mirrored so this leaf needs no plan-loader dependency. */
 const KNOWN_TASK_STATUSES = new Set([
   "queued",
   "recon",
@@ -2995,17 +2809,14 @@ const KNOWN_TASK_STATUSES = new Set([
   "done",
 ]);
 
-/** plan.ts's `MERGED_STATUSES`. A follow-up asking to hand-set `status:` to either is the shape
- *  W1-T367 refutes. */
+/** plan.ts's `MERGED_STATUSES`: hand-setting `status:` to either is what W1-T367 refutes. */
 const MERGED_MEANING_STATUSES = new Set(["merged", "done"]);
 
-/** Matches an entry naming the yaml `status:` field itself, anchored on the colon spelling all
- *  four recurrences used — and NOT `retirement:`, a bare mention of "status", or the derived
- *  projection. EXPORTED so a test drives both arms by identifier, per the `_RE` census. */
+/** An entry naming the yaml `status:` field (colon spelling), not `retirement:` or bare "status". Exported
+ *  for both-arm tests (`_RE` census). */
 export const STATUS_FIELD_RE = /`?status:`?\s*field/i;
 
-/** The value a `STATUS_FIELD_RE`-matching entry asks to set the field TO, or `undefined` with no
- *  unambiguous target. Callers treat `undefined` as "leave it alone": ambiguity always harvests. */
+/** The value asked for, or `undefined` when unclear; ambiguity always harvests. */
 function statusFlipTarget(text: string): string | undefined {
   const fromTo = text.match(/field\s+from\s+[`'"]?[a-z0-9]+[`'"]?\s+to\s+[`'"]?([a-z0-9]+)[`'"]?/i);
   if (fromTo) return fromTo[1]!.toLowerCase();
@@ -3014,9 +2825,7 @@ function statusFlipTarget(text: string): string | undefined {
   return undefined;
 }
 
-/** `undefined` unless `text` is, in scope, a decorative yaml `status:` flip — see the section doc
- *  for the fence. In scope it returns the REASON to record: the refutation, the fail-close an
- *  out-of-schema value causes, and the sanctioned remedy. The reason must teach, not just decline. */
+/** The REASON to record (refutation, fail-close, remedy) for an in-scope decorative flip, else `undefined`. */
 function decorativeStatusFlipReason(text: string): string | undefined {
   if (!STATUS_FIELD_RE.test(text)) return undefined;
   const target = statusFlipTarget(text);
@@ -3039,10 +2848,8 @@ function decorativeStatusFlipReason(text: string): string | undefined {
   );
 }
 
-/** Pure, idempotent harvest of report.followups not already harvested/deduped; writes no ledger.
- * Explicit tracking survives the marker window. Entry id run_id:ts:index (W1-T2252) prevents
- * collisions when up to five call sites restart index per row. openTitles dedupes covered work.
- * Measured collision evidence: docs/forensics/retro.md. */
+/** Pure, idempotent harvest of unharvested report.followups; writes nothing. Tracking survives the marker.
+ * Entry id run_id:ts:index (W1-T2252) prevents collisions across call sites. openTitles dedupes covered work. */
 export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []): FollowupHarvest {
   const processed = new Set<string>();
   for (const r of records) {
@@ -3051,7 +2858,7 @@ export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []
       if (id) processed.add(id);
     }
   }
-  // Tokenized ONCE per title, not per (entry × title): `openTitles` is the same set throughout.
+  // Tokenized once per title, not per (entry × title).
   const openTitleWordSets = openTitles.map(significantWords);
   const candidates: FollowupCandidate[] = [];
   const deduped: FollowupCandidate[] = [];
@@ -3097,8 +2904,7 @@ export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []
   return { candidates, deduped, harvestLines };
 }
 
-/** Append every {@link FollowupHarvest.harvestLines} entry so a later {@link mineFollowups} pass
- *  mints neither the candidate nor the dedup match again. Invoked ONLY on a real retro. */
+/** Append harvest lines so neither candidate nor dedup match re-mints. Real retros only. */
 export function recordFollowupHarvest(harvest: FollowupHarvest, deps: LedgerWriterDeps & {
   readMergedPr?: (url: string) => unknown;
   reportFix?: (message: string) => void;
@@ -3111,8 +2917,7 @@ export function recordFollowupHarvest(harvest: FollowupHarvest, deps: LedgerWrit
   remeasureFixes(harvest, deps);
 }
 
-/** Render the follow-up harvest — every line a CANDIDATE citing its origin verbatim, never an
- *  instruction to file. W1-T2456: the old "Rule 15" citation was false; §12 rule 27 governs. */
+/** Each line a CANDIDATE citing its origin, never a filing instruction (§12 rule 27, W1-T2456). */
 export function renderFollowupCandidates(harvest: FollowupHarvest): string {
   const lines = [
     // W1-T2456: the "(rule 15)" this heading cited carries no such doctrine. The harvest still
@@ -3141,21 +2946,17 @@ export function renderFollowupCandidates(harvest: FollowupHarvest): string {
   return lines.join("\n");
 }
 
-// Follow-up routing (W1-T2458): consume mineFollowups through the registry's single writer.
-// Route candidates to inbox tiering and operator rmd approve, not directly committed tasks.
-// This lane deliberately chooses less authority than §12 rule 27 permits.
-// Why, measured: docs/forensics/retro.md.
+// Follow-up routing (W1-T2458): mineFollowups -> the registry's single writer, then inbox tiering and
+// `rmd approve`, deliberately less authority than §12 rule 27 permits (docs/forensics/retro.md).
 
-/** Follow-up type authority for callers: research (open question) and task (out-of-scope work)
- * can become plan proposals; action asks a human and cannot. Declines stay harvested. */
+/** Authority by type: research and task may become proposals; action asks a human. Declines stay harvested. */
 export const FOLLOWUP_TYPE_ROUTES: Readonly<Record<FollowupCandidate["type"], "propose" | "not-plan-shaped">> = {
   research: "propose",
   task: "propose",
   action: "not-plan-shaped",
 };
 
-/** One candidate's routing outcome. A decline always NAMES the arm that declined it, never a bare
- *  boolean, so a reader can tell the five apart without re-deriving them from `harvest`. */
+/** One routing outcome; a decline always NAMES its arm. */
 export type FollowupRouteOutcome =
   | { candidate: FollowupCandidate; routed: true; proposalId: string }
   | {
@@ -3165,9 +2966,8 @@ export type FollowupRouteOutcome =
       reason: string;
     };
 
-/** Match only leading, word-bounded "implement <taskId>" self-asks to avoid duplicating tasks.
- * Stay narrow: losing discoveries is worse than registry duplicates. Shared by
- * {@link isSelfReferentialFollowup} and {@link pruneSelfReferentialFollowups}; docs/forensics/retro.md. */
+/** Leading, word-bounded "implement <taskId>" self-asks only; losing discoveries is worse than duplicates.
+ * Shared by {@link isSelfReferentialFollowup} and {@link pruneSelfReferentialFollowups}. */
 function textAsksToImplementItsOwnTask(text: string, taskId: string): boolean {
   const trimmed = taskId.trim();
   if (!trimmed || trimmed === "?") return false;
@@ -3175,29 +2975,21 @@ function textAsksToImplementItsOwnTask(text: string, taskId: string): boolean {
   return new RegExp(`^\\s*implement\\s+${escaped}\\b`, "i").test(text);
 }
 
-/** Admission-time self-reference check: does `candidate.text` simply ask to implement the task
- *  that declared it? Both fields already ride on every candidate, so this needs no new read and no
- *  merged/queued distinction — which is why it reaches the still-queued majority (W1-T2563). */
+/** Does the text just ask to implement its own task? Needs no new read or merge state (W1-T2563). */
 export function isSelfReferentialFollowup(candidate: FollowupCandidate): boolean {
   return textAsksToImplementItsOwnTask(candidate.text, candidate.taskId);
 }
 
-// W1-T2613, dispatch-only refusal: two proposals merely asked to dispatch existing work.
-// Match the entry's OWN originating task + bare-dispatch phrase + no other action verb.
-// Cross-task asks remain routed. This prose heuristic can wrongly decline real work phrased
-// outside its action-verb list; every declined reason names that risk, never claims zero errors.
-// Why, measured: docs/forensics/retro.md.
+// W1-T2613, dispatch-only refusal: originating task + bare-dispatch phrase + no other action verb. Cross-task
+// asks still route. The heuristic can wrongly decline real work, and every decline reason says so.
 
-/** Marker phrases signalling a followup's text is a BARE DISPATCH ask. Free prose, so a heuristic
- *  — see the arm's doc for the false-decline risk it knowingly accepts. */
+/** Bare-dispatch-ask phrases; a heuristic with a known false-decline risk. */
 const DISPATCH_ONLY_MARKERS: RegExp[] = [/\bready to implement\b/i, /\bready to build\b/i, /\bhand(?: it)? off\b/i];
 
-/** Verbs meaning the entry names REAL follow-up work, not only a dispatch ask. ANY match overrides
- *  {@link DISPATCH_ONLY_MARKERS}, which keeps the W1-T2470 control routed rather than declined. */
+/** Real-work verbs; any match overrides {@link DISPATCH_ONLY_MARKERS} (keeps the W1-T2470 control routed). */
 const NAMES_REAL_WORK_MARKERS: RegExp[] = [/\bre-?run\b/i, /\bverify\b/i, /\bclose[ds]?\b/i, /\bcheck\b/i, /\baudit\b/i];
 
-/** `undefined` unless `candidate` is a BARE dispatch ask for its own already-filed originating
- *  task. Any id it returns is `candidate.taskId` itself, never a merely-mentioned one. */
+/** `undefined` unless a BARE dispatch ask for its own task; any id returned is `candidate.taskId`. */
 function dispatchOnlyReferent(candidate: FollowupCandidate): string | undefined {
   if (candidate.taskId === "?" || candidate.taskId === "") return undefined;
   const escapedId = candidate.taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -3207,11 +2999,10 @@ function dispatchOnlyReferent(candidate: FollowupCandidate): string | undefined 
   return candidate.taskId;
 }
 
-// W1-T15703, record-lookup refusal: about thirty filed tasks asked only "Locate the W1-T<n> record", a lookup
-// findTaskInCatalogs (src/lib/task-lookup.ts) already answers across both catalogs. Decline only one task id, a locate
-// or recover verb, a record noun, and no other action verb; anything else routes, so real work is never declined.
-// An action-verb DENYLIST is never complete ("diagnose", "trace"...), so this is an ALLOWLIST: every word must
-// be lookup vocabulary, and a word that doubles as an action verb ("file", "test") may not open a clause.
+// W1-T15703, record-lookup refusal: ~30 filed tasks only asked "Locate the W1-T<n> record", which
+// findTaskInCatalogs (src/lib/task-lookup.ts) answers. Decline only one id, a locate/recover verb and record
+// noun; a verb denylist is never complete, so every word must be lookup vocabulary (ALLOWLIST), and words
+// doubling as action verbs may not open a clause. Anything else routes.
 
 const TASK_ID_MENTION = /\bW1-T\d+\b/g;
 const LOCATE_VERB = /\b(?:locat(?:e|es|ed|ing)|recover(?:s|ed|ing)?)\b/i;
@@ -3222,22 +3013,19 @@ const LOOKUP_VERBS = new Set(("locate locates located locating recover recovers 
 const LOOKUP_GLUE = new Set(("the a an its their it this that where what whether which is are was were has have " +
   "had been be not never of in on at from within for by and or then to missing lives exists landed merged " +
   "acceptance criteria criterion git ops yaml history status authoritative real before implementation").split(" "));
-/** Record nouns that are also action verbs: allowed mid-clause ("task YAML file"), never right after a clause
- *  boundary ("and file a follow-up", "then test it"), where they name a second action. */
+/** Record nouns that are also verbs: fine mid-clause, but after a clause boundary they name a second action. */
 const VERB_SHAPED_NOUNS = new Set(
   "records task tasks file files shard catalog design test tests proof plan entry".split(" "));
 const CLAUSE_BOUNDARY = new Set(["", "and", "then", "to", "or", ",", ";", ":", ".", "!", "?", "—", "–", "-", "("]);
 
-// W1-T17151: real asks end in a reason ("because the supplied path is absent from this checkout") and spell the
-// possessive with a typographic apostrophe, so the allowlist above caught none of the 71 filed between 2026-12-05
-// and 2026-12-15. A reason gets its own allowlist: words that say where a record was looked for and that it was not
-// there. Any other word may name work ("the dispatcher needs a fix"), so the ask routes.
+// W1-T17151: real asks end in a reason and use a typographic apostrophe (71 missed, 2026-12-05 to 15). A reason
+// gets its own allowlist of where-looked/not-found words; any other word may name work, so it routes.
 const REASON_OPENS = /,?\s+(?:because|since)\s/i;
 const REASON_WORDS = new Set(("the a an it its their this that these no not neither nor of in on at from under by and or " +
   "is are was were be been has have had could cannot may might does doesn't did didn't isn't aren't wasn't weren't " +
   "absent unavailable missing unverified unconfirmed available exist exists contain contains remain remains " +
   "supplied conventional alternate matching tracked searched advertised stated given named local authoritative " +
-  "path paths filename filenames checkout worktree brief catalog history requirements acceptance criteria").split(" "));
+  "path paths filename filenames checkout worktree brief prompt prompt's catalog history requirements acceptance criteria").split(" "));
 /** Reason words that are also action verbs, so like {@link VERB_SHAPED_NOUNS} they may not open a clause. */
 const VERB_SHAPED_REASON_WORDS = new Set("record records task file files plan design index contract name read resolve".split(" "));
 
@@ -3252,15 +3040,51 @@ function statesOnlyAnAbsence(reason: string): boolean {
   return true;
 }
 
+// W1-T17621: asks also say where to look or why; those are set aside first. Each form is narrow: a code span
+// counts only as a path or read-only command, so "and `npm run fix`" still names work.
+const PLACE = String.raw`(?:(?:the|this|public|local|ops) )*(?:git history|dispatch source|catalog|checkout)\b`;
+const CODE_SPAN = /`([^`]*)`/g;
+const READ_ONLY_COMMAND = /^(?:ls|cat|grep|rg|git (?:show|log|grep|ls-files|ls-tree))\s/;
+const ASIDE_WORDS = new Set("ops catalog git history or and for in from the this old public local file checkout".split(" "));
+const NEEDED_CONTENT = /\b(the|its) (?:acceptance criteria|criteria|requirements|record) (?:is|are) needed\b/gi;
+const SECOND_CLAUSE = /[.!?]\s+|\s+[—–-]\s+/;
+
+function onlyLooks(span: string): boolean {
+  if (/^[\w./*-]*\/[\w./*-]*$/.test(span)) return true;
+  return !/[;&<>$]/.test(span) && span.split("|").every((part) => READ_ONLY_COMMAND.test(`${part.trim()} `));
+}
+
+/** True when a parenthetical names only places to look: "(ops catalog, or `git show <sha>^` for the old file)". */
+function namesOnlyPlaces(aside: string): boolean {
+  if ([...aside.matchAll(CODE_SPAN)].some((m) => !onlyLooks(m[1]!))) return false;
+  const words = aside.replace(CODE_SPAN, " ").toLowerCase().match(/[a-z0-9]+(?:['-][a-z0-9]+)*|[^\sa-z0-9]+/g) ?? [];
+  return words.every((word, i) => (/^[a-z0-9]/.test(word) ? ASIDE_WORDS.has(word) : word === ",") &&
+    !(word === "file" && CLAUSE_BOUNDARY.has(words[i - 1] ?? "")));
+}
+
+/** `text` without the phrases that only say where to look. */
+function withoutPlaces(text: string): string {
+  return text
+    .replace(/,?\s+using (`[^`]*`(?:(?:,| and| or) `[^`]*`)*)/gi, (whole, spans: string) =>
+      [...spans.matchAll(CODE_SPAN)].every((m) => onlyLooks(m[1]!)) ? "" : whole)
+    .replace(/\s*\(([^()]*)\)/g, (whole, aside: string) => (namesOnlyPlaces(aside) ? "" : whole))
+    .replace(new RegExp(String.raw`\s+(?:in|from|within) ${PLACE}`, "gi"), "");
+}
+
 /** The one task id `text` only asks to locate the record of, or `undefined` for any other text. */
 function recordLookupReferent(written: string): string | undefined {
   const text = written.replace(/[\u2018\u2019]/g, "'").replace(/\u2011/g, "-");
   const ids = new Set(text.match(TASK_ID_MENTION) ?? []);
   if (ids.size !== 1) return undefined;
+  const absence = (clause: string) => statesOnlyAnAbsence(
+    clause.replace(NEEDED_CONTENT, "$1 criteria are absent").replace(/\bimplementation requirements\b/gi, "requirements"));
   const reasonAt = text.search(REASON_OPENS);
-  const ask = reasonAt === -1 ? text : text.slice(0, reasonAt);
-  if (reasonAt !== -1 && !statesOnlyAnAbsence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
-  if (!LOCATE_VERB.test(ask) || !RECORD_NOUN.test(ask)) return undefined;
+  const asked = reasonAt === -1 ? text : text.slice(0, reasonAt);
+  if (reasonAt !== -1 && !absence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
+  if (!LOCATE_VERB.test(asked) || !RECORD_NOUN.test(asked)) return undefined;
+  let ask = withoutPlaces(asked);
+  const second = SECOND_CLAUSE.exec(ask);
+  if (second && absence(ask.slice(second.index + second[0].length))) ask = ask.slice(0, second.index);
   const tokens = ask.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]|[.!?](?=\s)|[—–(]|-(?=\s)/g) ?? [];
   let previous = "";
   for (const token of tokens) {
@@ -3272,35 +3096,27 @@ function recordLookupReferent(written: string): string | undefined {
   return [...ids][0];
 }
 
-// W1-T2645, settled-question refusal: fourth recurrence of the yaml-status dispatch misdiagnosis.
-// Title dedup had no open match; decorativeStatusFlipReason required the absent word "field".
-// SETTLED_QUESTIONS is DATA: extend rows, not routing branches. Match proposed WRITES, not bare
-// "status"; fail open to avoid losing genuine work. Decline promotion ONLY, never harvest.
-// Why, with the corpus entry verbatim: docs/forensics/retro.md.
+// W1-T2645, settled-question refusal (yaml-status dispatch misdiagnosis, fourth recurrence).
+// SETTLED_QUESTIONS is DATA: add rows, not branches. Match proposed WRITES, not bare "status"; fail open.
+// Decline promotion ONLY, never harvest (docs/forensics/retro.md).
 
-/** One row of the settled-question table: a candidate whose remedy re-decides a question the plan
- *  has already, on record, answered. DATA, never a code branch — see the section doc above. */
+/** A question the plan already answered: DATA, never a code branch. */
 export interface SettledQuestionRow {
   id: string;
-  /** True when `text` proposes the exact write this row's question was decided against. Narrow by
-   *  design — a proposed WRITE, never a word's appearance — so ambiguity routes. */
+  /** True only for a proposed WRITE of the decided kind, so ambiguity routes. */
   matches: (text: string) => boolean;
-  /** The record that already decided this question, cited so a reader can verify the decline
-   *  instead of re-deriving it. */
+  /** The deciding record, cited for verification. */
   decidedIn: string;
-  /** Reason text for the routing outcome — names `decidedIn` verbatim so a reader can tell this
-   *  decline from every other arm's without re-deriving it. */
+  /** Routing reason; names `decidedIn` verbatim. */
   reason: string;
 }
 
-/** Matches a candidate proposing to hand-write a task's yaml `status:` field to a new value.
- *  Deliberately narrower than `STATUS_FIELD_RE`, which needs the literal word "field": this is the
- *  routing gate and must catch the phrasing that guard does not. Never a bare "status" mention. */
+/** A proposed hand-write of yaml `status:`; narrower than a bare mention, and needs no word "field" unlike
+ *  `STATUS_FIELD_RE`. */
 export const TASK_STATUS_FIELD_WRITE_RE =
   /\bstatus:\s*(?:`?\s*field`?\s+)?from\s+[`'"]?[a-z][\w-]*[`'"]?\s+to\s+[`'"]?[a-z][\w-]*[`'"]?/i;
 
-/** Seeded with EXACTLY the one row four independent recurrences of a single misdiagnosis justify.
- *  A second settled question later is another row, never a code change to the router. */
+/** One row, justified by four recurrences; a later question is another row. */
 export const SETTLED_QUESTIONS: readonly SettledQuestionRow[] = [
   {
     id: "task-status-field-is-decorative",
@@ -3320,25 +3136,20 @@ export const SETTLED_QUESTIONS: readonly SettledQuestionRow[] = [
   },
 ];
 
-/** The first row of `rows` whose predicate fires on `text`, or `undefined`. `rows` is a plain
- *  parameter, not a closure, so a test proves the table is DATA by passing `[]` or an added row. */
+/** First matching row, or `undefined`; `rows` is a parameter so tests can prove it is DATA. */
 export function findSettledQuestion(text: string, rows: readonly SettledQuestionRow[] = SETTLED_QUESTIONS): SettledQuestionRow | undefined {
   return rows.find((row) => row.matches(text));
 }
 
-/** Stable, deterministic registry id for one followup candidate: `entryId` already carries
- *  `mineFollowups`'s uniqueness key, so the SAME entry always resolves to the SAME id, which is
- *  what lets the existing-id check refuse to re-add it. Never derived from `text`. */
+/** Stable registry id from `entryId` (never `text`), so re-adds are refused. */
 export function followupProposalId(candidate: FollowupCandidate): string {
   return `followup:${candidate.entryId}`;
 }
 
-/** Route harvested follow-ups through inbox.ts's single writer, `updateProposalRegistry`.
- * Named refusal arms: title-dedup (harvest), type-not-plan-shaped ({@link FOLLOWUP_TYPE_ROUTES}),
- * settled-question (before drafting; W1-T2645), dispatch-only (W1-T2613), record-lookup (W1-T15703),
- * self-referential (W1-T2617).
- * Always use `evidenceAnchors: []`: free prose supplies attribution ids in the summary, never
- * fabricated grep evidence. {@link followupProposalId} makes repeated publication idempotent. */
+/** Route follow-ups through inbox.ts's single writer, `updateProposalRegistry`. Named refusals: title-dedup
+ * (harvest), type ({@link FOLLOWUP_TYPE_ROUTES}), settled-question (before drafting; W1-T2645), dispatch-only
+ * (W1-T2613), record-lookup (W1-T15703), self-referential (W1-T2617). Always `evidenceAnchors: []`: prose is not
+ * grep evidence. {@link followupProposalId} makes publication idempotent. */
 export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: FollowupRegistryDeps & {
   /** Defaults to {@link SETTLED_QUESTIONS}; `[]` disables the settled-question predicates. */
   settledQuestions?: readonly SettledQuestionRow[];
@@ -3447,8 +3258,8 @@ export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: Followu
   return outcomes;
 }
 
-/** The real retro caller owns this signal for publication's lifetime, disposing both handlers on every terminal arm.
- * There is no guessed lock timeout: terminating the attempt cancels its waiter instead of leaving an orphan write. */
+/** The retro caller owns this signal across publication and disposes handlers on every arm. No lock timeout:
+ * termination cancels the waiter instead of leaving an orphan write. */
 export async function withRetroPublicationCancellation<T>(run: (signal: AbortSignal) => Promise<T>,
   signals: Pick<NodeJS.Process, "once" | "removeListener"> = process): Promise<T> {
   const controller = new AbortController();
@@ -3462,8 +3273,7 @@ export async function withRetroPublicationCancellation<T>(run: (signal: AbortSig
   }
 }
 
-/** Same routing predicates and locked writer as synchronous publication; only acquisition yields.
- * Deferred routing outcomes and harvest marks remain private until the real writer has committed. */
+/** As synchronous publication, but lock acquisition yields; outcomes and marks stay private until committed. */
 export async function publishFollowupHarvestAsync(harvest: FollowupHarvest,
   deps: Omit<Parameters<typeof routeFollowupsToRegistry>[1], "updateRegistry"> & Parameters<typeof recordFollowupHarvest>[1],
   wait: UpdateProposalRegistryOpts): Promise<FollowupRouteOutcome[]> {
@@ -3479,8 +3289,7 @@ export async function publishFollowupHarvestAsync(harvest: FollowupHarvest,
   return outcomes;
 }
 
-/** Publish before acknowledging the harvest. A failed registry write leaves its source retryable;
- * a crash before the marks replays through the router's existing stable-id dedup. */
+/** Publish BEFORE marking harvested: a failed write stays retryable, and replay dedups by stable id. */
 export function publishFollowupHarvest(
   harvest: FollowupHarvest,
   deps: Parameters<typeof routeFollowupsToRegistry>[1] & Parameters<typeof recordFollowupHarvest>[1],
@@ -3493,45 +3302,35 @@ export function publishFollowupHarvest(
   return outcomes;
 }
 
-// Follow-up retirement (W1-T2563): routing only appended; nothing removed proposals.
-// Unlike board findings (W1-T2451), permanent evidenceAnchors: [] cannot prove anchor drift.
-// Parse originating TASK from the summary at read time, without migration. Retire on its merge,
-// but EVERY outcome must name the risk of retiring LIVE work the merged task left undone.
-// Why, measured: docs/forensics/retro.md.
+// Follow-up retirement (W1-T2563): routing only appended. With `evidenceAnchors: []` nothing can prove drift, so
+// parse the originating task from the summary and retire on its merge; every outcome names the risk of
+// retiring LIVE work left undone (docs/forensics/retro.md).
 
-/** The ONE batched read this pass needs: which task referents have merged, read ONCE per pass.
- *  `"unreadable"` leaves every proposal alone — cannot-observe means WAIT (W1-T130). */
+/** One batched merged-referent read per pass. `"unreadable"` retires nothing: WAIT (W1-T130). */
 export type FollowupReferentRead =
   | {
       kind: "ok";
       merged: ReadonlySet<string>;
-      /** W1-T3524 — merged PULL REQUEST numbers, for the 54% of follow-ups whose referent is a PR
-       *  rather than a task (measured 2026-09-13: 62 of 114). Absent ⇒ the PR arm is silent, the
-       *  same "no predicate, no opinion" direction `unreadable` takes for the task arm. */
+      /** Merged PR numbers, for PR referents (W1-T3524: 62 of 114 follow-ups). Absent leaves the PR arm silent. */
       mergedPrs?: ReadonlySet<number>;
     }
   | { kind: "unreadable" };
 
-/** Recover a routed follow-up's originating task id from its own minted summary, parsed at read
- *  time rather than stored as a structured field. Returns `undefined` for anything that is not a
- *  `followup:` proposal, or a foreign summary — left alone rather than given a guessed referent. */
+/** Originating task id parsed from a minted summary; `undefined` for foreign or non-`followup:` proposals. */
 export function followupOriginatingTaskId(proposal: Proposal): string | undefined {
   if (!proposal.id.startsWith("followup:")) return undefined;
   return /— from (\S+) \(run /.exec(proposal.summary)?.[1];
 }
 
-/** Parse PR-<n> at the same summary position as followupOriginatingTaskId.
- * retireSettledFollowups' task-id set could never match PR-3606. On 2026-09-13, 62/114 open
- * follow-ups had PR referents (largest growth cause); sampled 12: 11 merged, 1 closed-unmerged.
- * Shared parse position ensures both readers identify the same referent. */
+/** PR-<n> at the same summary position as {@link followupOriginatingTaskId}, so both readers agree. Task-id
+ * retirement never matched PR referents: 62/114 open follow-ups on 2026-09-13 (11 of 12 sampled had merged). */
 export function followupOriginatingPr(proposal: Proposal): number | undefined {
   const referent = followupOriginatingTaskId(proposal);
   const digits = /^PR-(\d+)$/.exec(referent ?? "")?.[1];
   return digits === undefined ? undefined : Number(digits);
 }
 
-/** One proposal this pass actually retired, naming BOTH what settled it and the false-positive
- *  risk that decision carries, rather than claiming none. */
+/** A retired proposal, what settled it, and the false-positive risk. */
 export interface FollowupRetireOutcome {
   proposalId: string;
   taskId: string;
@@ -3541,8 +3340,7 @@ export interface FollowupRetireOutcome {
 /** Shared registry writer for follow-up routing, retirement and pruning. */
 export interface FollowupRegistryDeps {
   registryPath: string;
-  /** Injectable — production takes {@link updateProposalRegistry}, mirroring
-   *  the routing, retirement and pruning paths' test seam. */
+  /** Injectable; production uses {@link updateProposalRegistry}. */
   updateRegistry?: (
     registryPath: string,
     update: (current: Proposal[]) => Proposal[] | null,
@@ -3550,9 +3348,8 @@ export interface FollowupRegistryDeps {
   ) => Proposal[] | null;
 }
 
-/** Retire every routed follow-up whose originating task has merged — the missing counterpart to
- *  the append-only write. Unlike board-review's retirement this ACTUALLY REMOVES the entry,
- *  because the measured growth is a registry-SIZE problem. `"unreadable"` retires nothing. */
+/** Retire follow-ups whose originating task merged; unlike board-review this removes the entry, since registry
+ *  SIZE is the problem. `"unreadable"` retires nothing. */
 export function retireSettledFollowups(read: FollowupReferentRead, deps: FollowupRegistryDeps): FollowupRetireOutcome[] {
   if (read.kind === "unreadable") return [];
 
@@ -3564,8 +3361,7 @@ export function retireSettledFollowups(read: FollowupReferentRead, deps: Followu
     for (const p of current) {
       const taskId = followupOriginatingTaskId(p);
       if (taskId === undefined) continue;
-      // W1-T3524: a PR referent settles on the PR having MERGED — the same signal, and the same
-      // stated false-positive risk, keyed on the artifact the summary actually names.
+      // W1-T3524: a PR referent settles when that PR MERGED, with the same false-positive risk.
       const pr = followupOriginatingPr(p);
       const settledByPr = pr !== undefined && read.mergedPrs?.has(pr) === true;
       if (!settledByPr && !read.merged.has(taskId)) continue;
@@ -3589,29 +3385,23 @@ export function retireSettledFollowups(read: FollowupReferentRead, deps: Followu
   return outcomes;
 }
 
-// ── Self-referential follow-up prune (W1-T2617) ─────────────────────────────
-//
-// `isSelfReferentialFollowup` stops FUTURE self-referential mints and does nothing for the rows
-// already in the registry. THE W1-T190 DOCTRINE, verbatim: heal existing drift, not only future
-// mints. This is that heal — a one-time pass, through the same single writer, in ONE write.
+// ── Self-referential follow-up prune (W1-T2617) ──
+// {@link isSelfReferentialFollowup} only stops FUTURE mints. Per the W1-T190 doctrine (heal existing drift too),
+// this prunes existing rows in ONE write through the same writer.
 
-/** Parse a routed follow-up's own free text back out of its minted `summary` — the same string
- *  this family parses for its `taskId`. `undefined` for anything not matching the minted shape. */
+/** A routed follow-up's text parsed from `summary`; `undefined` if not the minted shape. */
 function followupSummaryText(summary: string): string | undefined {
   return /^follow-up harvest \[[a-z]+\]: ([\s\S]*) — from \S+ \(run /.exec(summary)?.[1];
 }
 
-/** One proposal this pass actually removed, naming what it matched — mirrors
- *  {@link FollowupRetireOutcome}'s shape, so a reader of retirement outcomes reads this free. */
+/** A pruned proposal and what matched; mirrors {@link FollowupRetireOutcome}. */
 export interface FollowupPruneOutcome {
   proposalId: string;
   taskId: string;
   reason: string;
 }
 
-/** Prune pre-admission self-asks from minted summaries using {@link isSelfReferentialFollowup}.
- * One write, like {@link retireSettledFollowups}; no batched read needed for this local predicate.
- * Leave foreign summaries alone; a second pass removes nothing. */
+/** Prune self-asks by {@link isSelfReferentialFollowup} in one write. Foreign summaries stay; idempotent. */
 export function pruneSelfReferentialFollowups(deps: FollowupRegistryDeps): FollowupPruneOutcome[] {
   const updateRegistry = deps.updateRegistry ?? updateProposalRegistry;
   let outcomes: FollowupPruneOutcome[] = [];
@@ -3645,14 +3435,12 @@ export function pruneSelfReferentialFollowups(deps: FollowupRegistryDeps): Follo
 
 // ── Phrasing — the ONLY step where an LLM enters (W1-T87/P13) ────────────
 
-/** Injected phrasing dependency — receives ONLY the already-mined {@link ProceduralCandidate},
- *  never raw records or other candidates: evidence is deterministic, the model only phrases. */
+/** Injected phrasing: receives ONLY the mined candidate; the model only phrases. */
 export interface ProceduralPhraseDeps {
   phrase: (candidate: ProceduralCandidate) => string | Promise<string>;
 }
 
-/** ONE draft, shaped to become a `LearningEntry` once the Architect ratifies it — same fields, NO
- *  parallel store. `subsystem: "procedural"` is the only tag distinguishing it. */
+/** A draft shaped like a `LearningEntry`, no parallel store; tagged `subsystem: "procedural"`. */
 export interface ProceduralLearningDraft {
   id: string;
   subsystem: "procedural";
@@ -3666,8 +3454,7 @@ function proceduralDraftId(candidate: ProceduralCandidate): string {
   return `procedural-${candidate.shapeKey.replace(/[^a-z0-9]+/gi, "-").replace(/^-+|-+$/g, "")}`;
 }
 
-/** PHRASE one mined candidate into a {@link ProceduralLearningDraft} — the ONLY step here that
- *  touches an LLM. `deps.phrase` receives NOTHING but the already-mined candidate. */
+/** The ONLY step touching an LLM; `deps.phrase` sees just the mined candidate. */
 export async function phraseProceduralCandidate(
   candidate: ProceduralCandidate,
   deps: ProceduralPhraseDeps,
@@ -3682,11 +3469,9 @@ export async function phraseProceduralCandidate(
   };
 }
 
-// ── PROMOTION CANDIDATE GATE (W1-T1059) ──────────────────────────────────
-//
-// The retro's promotion pass and its report section are RETIRED (2026-09-29, DECISIONS.md): it
-// re-judged the same four entries every retro and nothing read its output. This gate stays with
-// the learnings.ts pipeline for the rebuild the decision names.
+// ── PROMOTION CANDIDATE GATE (W1-T1059) ──
+// The promotion pass and report section are RETIRED (2026-09-29, DECISIONS.md: nothing read the output). This
+// gate stays with learnings.ts for the rebuild that decision names.
 
 export interface TaintedPromotionCandidate {
   entry: LearningEntry;
@@ -3729,18 +3514,11 @@ export function gatePromotionCandidatesBeforeRanking(
 }
 
 // ── Consolidation contradiction detection (W1-T88, ratifies P14, extends W1-T33) ──
-//
-// W1-T33 gave supersession a lifecycle, but marking an entry superseded is MANUAL and nothing
-// DETECTED when a newly-distilled learning CONTRADICTS an existing one. Recency silently won,
-// which is right for a REFINEMENT and wrong for a CONTRADICTION. The missing detection runs in
-// three stages: {@link keyContradictionCandidates} finds pairs deterministically and never touches
-// an LLM; {@link flagContradictions} asks an advisory judge, per pair, whether the two facts
-// OPPOSE; and {@link applyContestedLifecycle} flips BOTH to `contested`, which `selectLearnings`
-// already excludes. Resolution is a separate, Architect-authored step that ledgers the decision;
-// no code path here picks a winner, and a non-opposing pair is never flagged.
+// Recency silently won over a CONTRADICTING learning. {@link keyContradictionCandidates} pairs entries without an
+// LLM; {@link flagContradictions} asks an advisory judge whether they OPPOSE; {@link applyContestedLifecycle}
+// marks both `contested`, which `selectLearnings` excludes. Only an Architect-authored resolution picks a winner.
 
-/** ONE deterministically-keyed candidate pair: two `active` entries sharing a `subsystem` and at
- *  least one `files` glob (exact overlap, auditable). `key` is stable whatever the scan order. */
+/** Two `active` entries sharing a `subsystem` and a `files` glob; `key` is scan-order stable. */
 export interface ContradictionCandidatePair {
   key: string;
   a: LearningEntry;
@@ -3752,8 +3530,7 @@ function sharedFileGlobs(a: string[], b: string[]): string[] {
   return a.filter((g) => b.includes(g)).sort();
 }
 
-/** MINE every candidate contradiction pair — pure, deterministic, no LLM and no I/O. Only `active`
- *  entries count, and iteration is SORTED BY ID so `key` never depends on array order. */
+/** Pure mining over `active` entries, SORTED BY ID so `key` ignores array order. */
 export function keyContradictionCandidates(entries: LearningEntry[]): ContradictionCandidatePair[] {
   const active = entries
     .filter((e) => e.lifecycle === "active")
@@ -3781,8 +3558,7 @@ export interface ContradictionVerdict {
   reasoning?: string;
 }
 
-/** Dependencies {@link flagContradictions} needs injected: the candidate pair is deterministic
- *  evidence, and the model only JUDGES over it. */
+/** The judge dependency: it only judges the deterministic pair. */
 export interface ContradictionJudgeDeps {
   /** The advisory opposition eval. Receives ONLY the candidate pair — never the whole corpus, never other pairs. */
   judge: (pair: ContradictionCandidatePair) => ContradictionVerdict | Promise<ContradictionVerdict>;
@@ -3800,8 +3576,7 @@ export interface ContradictionFinding {
   reasoning?: string;
 }
 
-/** Judge every candidate pair and return ONLY the ones flagged opposing. A refining pair produces
- *  NO finding, so recency-overwrite for it is untouched; nothing here mutates a pair. */
+/** Return only pairs judged opposing; refinements keep recency-overwrite. Nothing is mutated. */
 export async function flagContradictions(
   pairs: ContradictionCandidatePair[],
   deps: ContradictionJudgeDeps,
@@ -3824,9 +3599,8 @@ export async function flagContradictions(
   return findings;
 }
 
-/** NEVER AUTO-RESOLVED: flip BOTH entries of every confirmed finding to `lifecycle: contested`,
- *  recording each partner. Pure, a NEW array; a finding can only come from an `active` pair, so
- *  this never overwrites a prior decision. `selectLearnings` then excludes both automatically. */
+/** NEVER AUTO-RESOLVED: returns a new array with both entries of each finding `contested`, naming partners.
+ *  Findings come only from `active` pairs, so no prior decision is overwritten. */
 export function applyContestedLifecycle(entries: LearningEntry[], findings: ContradictionFinding[]): LearningEntry[] {
   const partnerOf = new Map<string, string>();
   for (const f of findings) {
@@ -3860,8 +3634,7 @@ export function renderContradictions(findings: ContradictionFinding[]): string {
   ].join("\n");
 }
 
-/** Render ONE finding into the §2 QUESTION contract's shape for the durable backlog.
- *  `current_assumption`: BOTH entries stay excluded, never one silently winning by recency. */
+/** A finding as a §2 QUESTION for the backlog; both entries stay excluded, never won by recency. */
 export function contradictionQuestion(finding: ContradictionFinding, ts: string): QuestionEntry {
   return {
     ts,
@@ -3875,8 +3648,7 @@ export function contradictionQuestion(finding: ContradictionFinding, ts: string)
   };
 }
 
-/** An Architect-authored decision for ONE contested pair. There is deliberately NO code path
- *  deriving it from the judge's verdict or from recency — a human must name the winner. */
+/** An Architect decision for one pair; never derived from the judge or recency. */
 export interface ContradictionResolution {
   activeId: string;
   supersededId: string;
@@ -3884,9 +3656,8 @@ export interface ContradictionResolution {
   reason?: string;
 }
 
-/** APPLY a resolution: `activeId` is re-admitted, `supersededId` marked `superseded`. Appends ONE
- *  `contradiction.resolved` ledger line naming both ids, `by` and `reason` — the durable record a
- *  learnings write requires. The ONLY function here that resolves a `contested` entry. */
+/** Re-admit `activeId`, supersede `supersededId`, ledger `contradiction.resolved` with `by` and `reason`: the
+ *  ONLY resolver of `contested` entries. */
 export function applyContradictionResolution(
   entries: LearningEntry[],
   resolution: ContradictionResolution,
@@ -3916,30 +3687,22 @@ export function applyContradictionResolution(
   return updated;
 }
 
-// Citation mining (W1-T419, W1-T2760): selectLearnings ranks by cited; hand-stamped dates and
-// near-zero git-log citations left its signal dead. Mine learnings.injected.matched_ids plus
-// git-log learnings#<id>; stamp only ACTIVE entries with evidence (docs/forensics/retro.md).
-// INJECTION is not USE. compaction.ts's LEARNINGS_USED and worker.ts's parseLearningsUsed
-// produce learnings.used rows. mineLedgerCitations tags both kinds; aggregate/stamp them
-// SEPARATELY, NEVER SUM. mineGitLogCitations is unchanged (design v); absent kind defaults to
-// "injected", preserving existing git-log callers.
+// Citation mining (W1-T419, W1-T2760): selectLearnings ranks by cited, but hand-stamped dates left it dead. Mine
+// learnings.injected.matched_ids and git-log learnings#<id>; stamp only ACTIVE entries (docs/forensics/retro.md).
+// INJECTION is not USE: learnings.used rows (worker.ts's parseLearningsUsed) are tagged, aggregated and stamped
+// SEPARATELY, NEVER SUMMED. mineGitLogCitations is unchanged; an absent kind is "injected".
 
-/** One evidence occurrence for a learning id — WHEN it was cited, regardless of source, and which
- *  of the two things it is evidence OF. `kind` absent means `"injected"` — the default every
- *  pre-W1-T2760 producer ({@link mineGitLogCitations}, and hand-built evidence in older tests)
- *  keeps meaning without having to name it. */
+/** One citation of a learning id; `kind` absent means `"injected"` (pre-W1-T2760 producers). */
 export interface CitationEvidence {
   id: string;
   /** ISO date (or full timestamp); only lexicographic ("latest wins") order matters. */
   date: string;
-  /** `"injected"` (the fact was PUT IN a prompt — a `learnings.injected` ledger row, or a
-   *  `learnings#<id>` git-log mention) or `"used"` (a worker's own `LEARNINGS_USED` claim, already
-   *  checked against injection by {@link parseLearningsUsed}). Absent means `"injected"`. */
+  /** `"injected"` (put in a prompt, or git-log mention) or `"used"` (a `LEARNINGS_USED` claim checked by
+   *  {@link parseLearningsUsed}). */
   kind?: "injected" | "used";
 }
 
-/** Mine injected and used ids separately (W1-T419, W1-T2760). Old `matched` counts, malformed
- * matched_ids/used_ids and unknown steps contribute nothing without throwing. */
+/** Injected and used ids mined separately; malformed or unknown rows are ignored without throwing. */
 export function mineLedgerCitations(records: LedgerRecord[]): CitationEvidence[] {
   const out: CitationEvidence[] = [];
   for (const r of records) {
@@ -3961,19 +3724,16 @@ export function mineLedgerCitations(records: LedgerRecord[]): CitationEvidence[]
   return out;
 }
 
-/** One git-log commit reduced to what {@link mineGitLogCitations} needs. This module stays a PURE
- *  reducer over already-read text, the discipline {@link parseLedger} keeps. */
+/** A git-log commit as {@link mineGitLogCitations} needs it; this module reduces already-read text. */
 export interface GitLogCommit {
   date: string;
   message: string;
 }
 
-/** Mine git-log messages for `learnings#<id>` citations — ONE evidence per (commit, id), deduped
- *  WITHIN a commit, so a subject-and-body mention counts once rather than inflating the count. */
+/** One evidence per (commit, id), so subject-and-body mentions count once. */
 export function mineGitLogCitations(commits: GitLogCommit[]): CitationEvidence[] {
   const out: CitationEvidence[] = [];
-  // Ids here are alphanumeric plus hyphen only, verified at filing time, so the class stops short
-  // of `.`: a sentence-ending period after an id must never be captured into the id.
+  // Ids are alphanumeric plus hyphen, so the class excludes `.` (a sentence-ending period).
   const pattern = /learnings#([A-Za-z0-9][A-Za-z0-9-]*)/g;
   for (const commit of commits) {
     const ids = new Set<string>();
@@ -3985,9 +3745,7 @@ export function mineGitLogCitations(commits: GitLogCommit[]): CitationEvidence[]
   return out;
 }
 
-/** Per-kind occurrence totals and latest lexicographic dates (W1-T2760).
- * Optional `citedCount`/`cited` retain W1-T419's injected meaning; `usedCount`/`used` track use.
- * An id may have either or both kinds; never sum them. */
+/** Per-kind totals and latest dates (W1-T2760): `citedCount`/`cited` injected, `usedCount`/`used` used. */
 export interface CitationStamp {
   citedCount?: number;
   cited?: string;
@@ -3995,10 +3753,7 @@ export interface CitationStamp {
   used?: string;
 }
 
-/** Reduce raw {@link CitationEvidence} into ONE {@link CitationStamp} per id: within EACH kind,
- *  the count sums occurrences and the date is the latest — but the two kinds are accumulated on
- *  INDEPENDENT fields and NEVER SUMMED into one another (W1-T2760 design iii). An id with zero
- *  evidence of a kind carries no field for that kind at all — never a stamped zero. */
+/** One {@link CitationStamp} per id; the kinds are never summed, and a kind with no evidence has no field. */
 export function aggregateCitationEvidence(evidence: CitationEvidence[]): Map<string, CitationStamp> {
   const out = new Map<string, CitationStamp>();
   for (const e of evidence) {
@@ -4015,14 +3770,10 @@ export function aggregateCitationEvidence(evidence: CitationEvidence[]): Map<str
   return out;
 }
 
-/** {@link stampCitations}' return element: a {@link LearningEntry} plus the two USED fields, which
- *  are not (yet) part of that type's own schema — declared locally rather than widening
- *  `LearningEntry` itself, so this stays a `retro.ts`-only extension until a shard-persistence
- *  caller needs the full round trip (W1-T2760). */
+/** {@link LearningEntry} plus the USED fields, a `retro.ts`-local extension until persistence needs more. */
 export type StampedLearningEntry = LearningEntry & { used?: string; usedCount?: number };
 
-/** Stamp ACTIVE entries into a new array (W1-T2760(iii)); leave non-active entries untouched.
- * Write each evidenced kind and preserve unevidenced halves, including ids absent from `evidence`. */
+/** Stamp ACTIVE entries into a new array; others and unevidenced halves are untouched (W1-T2760). */
 export function stampCitations(entries: LearningEntry[], evidence: Map<string, CitationStamp>): StampedLearningEntry[] {
   return entries.map((e) => {
     if (e.lifecycle !== "active") return e;
@@ -4036,8 +3787,7 @@ export function stampCitations(entries: LearningEntry[], evidence: Map<string, C
   });
 }
 
-/** W1-T1248: report ids whose citation stamps moved; absent/non-active evidence stays byte-identical.
- * W1-T2760: either kind can move; return only changed halves, avoiding phantom keys and no-op diffs. */
+/** Ids whose stamps moved (either kind), returning only changed halves to avoid no-op diffs (W1-T1248). */
 export function changedCitationStamps(
   entries: LearningEntry[],
   evidence: Map<string, CitationStamp>,
@@ -4064,16 +3814,15 @@ export function changedCitationStamps(
   return out;
 }
 
-/** Edit only changed `cited`/`cited_count` lines in raw YAML; stringifying reflows unrelated entries.
- * Missing ids are no-ops, permitting shard scans without an index. Add absent `cited_count` after `cited`. */
+/** Edit only `cited`/`cited_count` lines (stringifying would reflow). Missing ids are no-ops; an absent
+ * `cited_count` is added after `cited`. */
 interface EntryBlockLocation {
   start: number;
   end: number;
   block: string;
 }
 
-/** Locate ONE entry's block, from its `- id: <id>` header to the next. Shared by the write and the
- *  baseline compare, so both agree byte for byte on where one entry ends. */
+/** One entry's `- id:` block; shared by write and baseline compare so both agree on its extent. */
 function locateEntryBlock(text: string, id: string): EntryBlockLocation | undefined {
   const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const startRe = new RegExp(`^- id: ${escapedId}\\s*$`, "m");
@@ -4087,15 +3836,12 @@ function locateEntryBlock(text: string, id: string): EntryBlockLocation | undefi
   return { start, end, block: text.slice(start, end) };
 }
 
-/** W1-T1267: read-only counterpart to {@link locateEntryBlock}. Used to CAPTURE a baseline and to
- *  read the FRESH block it is compared to; never to write. */
+/** Read-only {@link locateEntryBlock}, for baselines and fresh reads (W1-T1267). */
 export function extractEntryBlock(text: string, id: string): string | undefined {
   return locateEntryBlock(text, id)?.block;
 }
 
-/** Write ONE date/count pair (`cited`/`cited_count` or, W1-T2760, `used`/`used_count`) into `block`
- *  — the single text-surgery move {@link stampCitationInShardText} now applies to either half,
- *  parameterised by key name so the two stay byte-for-byte identical in shape. */
+/** Write one date/count pair (cited or used) into `block`, identically for either half. */
 function stampDateCountPair(block: string, dateKey: string, date: string, countKey: string, count: number): string {
   const dateLine = `  ${dateKey}: "${date}"`;
   const countLine = `  ${countKey}: ${count}`;
@@ -4104,8 +3850,7 @@ function stampDateCountPair(block: string, dateKey: string, date: string, countK
   if (dateLineRe.test(block)) {
     block = block.replace(dateLineRe, dateLine);
   } else {
-    // No prior date line — append before the block's trailing whitespace, the same "no anchor to
-    // replace" fallback learnings-assert-check.mjs's quarantineEntryInText uses.
+    // No prior date line: append before trailing whitespace, as quarantineEntryInText does.
     const trailingWs = /\s*$/.exec(block)?.[0] ?? "";
     block = `${block.slice(0, block.length - trailingWs.length)}\n${dateLine}${trailingWs}`;
   }
@@ -4117,8 +3862,7 @@ function stampDateCountPair(block: string, dateKey: string, date: string, countK
   return block;
 }
 
-/** Stamp raw YAML evidence halves independently: cited/cited_count (injected), used/used_count
- * (used; W1-T2760). Preserve unstamped halves, as {@link stampCitations} does in memory. */
+/** Stamp cited and used halves independently in raw YAML, preserving unstamped ones (W1-T2760). */
 export function stampCitationInShardText(text: string, id: string, stamp: CitationStamp): string {
   const loc = locateEntryBlock(text, id);
   if (!loc) return text; // id not in this shard — no-op
@@ -4135,9 +3879,7 @@ export function stampCitationInShardText(text: string, id: string, stamp: Citati
 
 const CITATION_STAMP_COMMIT_MESSAGE = "chore(learnings): stamp measured citation evidence (W1-T1248)";
 
-/** W1-T1267: read, for each id, the RAW block as it stands RIGHT NOW — the block the decision was
- *  made against. Callers invoke this immediately after computing `changed`, so it is the plan-time
- *  baseline the write phase compares a FRESH read against. */
+/** Each id's raw block as the decision saw it, captured right after computing `changed` (W1-T1267). */
 export function captureCitationBaselines(learningsDir: string, ids: Iterable<string>): Map<string, string> {
   const remaining = new Set(ids);
   const out = new Map<string, string>();
@@ -4170,30 +3912,24 @@ export function captureCitationBaselines(learningsDir: string, ids: Iterable<str
   return out;
 }
 
-/** One entry's baseline-vs-fresh mismatch (design iii): named so an operator reading the ledger
- *  row can tell a lifecycle flip from a hand-edited fact without opening the shard. */
+/** A baseline-vs-fresh mismatch, named so the ledger row explains it without opening the shard. */
 export interface CitationBaselineRefusal {
   id: string;
-  /** The YAML key of the first line that differs (e.g. `"lifecycle"`), or `"block"` when the
-   *  block's line count itself changed rather than any one line's content. */
+  /** First differing YAML key (e.g. `"lifecycle"`), or `"block"` if the line count changed. */
   field: string;
   before: string;
   after: string;
 }
 
-// W1-T2760: `used`/`used_count` joins the two lines this stamping pass owns, so a baseline compare
-// ignores them exactly as it already ignores `cited`/`cited_count`.
+// The pass owns `used`/`used_count` too, so the compare ignores them like `cited` (W1-T2760).
 const CITATION_STAMP_LINE_RE = /^ {2}(cited|cited_count|used|used_count):.*$/;
 
-/** Strip the two lines {@link stampCitationInShardText} owns: a baseline-vs-fresh compare must
- *  judge everything ELSE about the entry, never the fields this pass is about to write. */
+/** Drop the lines {@link stampCitationInShardText} owns; compare everything ELSE. */
 function withoutCitationStampLines(block: string): string[] {
   return block.split("\n").filter((line) => !CITATION_STAMP_LINE_RE.test(line));
 }
 
-/** W1-T1267: compare the block the decision was made against with a FRESH read of the same id.
- *  `undefined` when nothing outside `cited`/`cited_count` moved; otherwise it names the id, the
- *  first differing field and both values, never merely "entry changed". */
+/** `undefined` when nothing outside the stamp lines moved, else id, first differing field and values. */
 export function compareCitationBaseline(id: string, baseline: string, fresh: string | undefined): CitationBaselineRefusal | undefined {
   const beforeLines = withoutCitationStampLines(baseline);
   const afterLines = fresh === undefined ? [] : withoutCitationStampLines(fresh);
@@ -4207,13 +3943,12 @@ export function compareCitationBaseline(id: string, baseline: string, fresh: str
       return { id, field, before: b.trim() || "(absent)", after: a.trim() || "(absent)" };
     }
   }
-  // Every compared line matched, though the loop above would already have returned on the first
-  // length divergence — a defined fallback, never treating a real mismatch as "no change".
+  // Unreachable in practice after the loop; a defined fallback so a mismatch never reads as unchanged.
   return { id, field: "block", before: "(present)", after: "(missing)" };
 }
 
-/** W1-T1267: memoize one fetch, then read `origin/main:<relPath>` blobs, never stale cut-time files.
- * No remote/network/path resolves to undefined (best-effort, no signal), avoiding false refusals. */
+/** Fetch once, then read `origin/main:<relPath>`, not stale files. No remote or path gives undefined
+ * (best-effort), avoiding false refusals. */
 function defaultFreshShardTextReader(worktreePath: string): (relPath: string) => string | undefined {
   let fetchAttempted = false;
   let fetchOk = false;
@@ -4238,20 +3973,16 @@ function defaultFreshShardTextReader(worktreePath: string): (relPath: string) =>
 
 export interface StampCitationsAndCommitResult {
   committed: boolean;
-  /** Ids actually written to a shard this pass. An id absent from every shard — a stale or
-   *  renamed one — is silently skipped: the corpus on disk is the truth, not the evidence map. */
+  /** Ids actually written; an id in no shard is skipped, since the corpus on disk is the truth. */
   stampedIds: string[];
-  /** W1-T1267: ids whose baseline (design ii) no longer matches a fresh read of `origin/main` —
-   *  refused this pass, never retried (design iv). Always present, empty when nothing refused. */
+  /** Ids refused because `origin/main` moved from the baseline; not retried, always present (W1-T1267). */
   refused: CitationBaselineRefusal[];
   /** `git show` of the new commit (patch + stat) — omitted when `committed` is false. */
   diff?: string;
 }
 
-/** Stamp changed shards, stage them, and commit only a nonempty stage; no derived plan index.
- * Never add/drop entries or touch lifecycle; an empty map short-circuits before disk/git.
- * W1-T1267: re-read baselined ids and refuse only that id for this cycle if non-evidence text moved;
- * never retry it or block other ids. */
+/** Stamp and stage changed shards, commit only a nonempty stage; never add, drop or re-lifecycle entries.
+ * An empty map short-circuits. A baselined id whose non-evidence text moved is refused alone (W1-T1267). */
 export function stampCitationsAndCommit(opts: {
   worktreePath: string;
   /** Absolute path, typically `join(worktreePath, "learnings")`. */
@@ -4260,8 +3991,7 @@ export function stampCitationsAndCommit(opts: {
   commitMessage?: string;
   /** Per-id baseline block (design ii), from {@link captureCitationBaselines}. */
   baselines?: Map<string, string>;
-  /** Injectable so a test can simulate a mid-pass mutation with no real `origin` remote.
-   *  Default: {@link defaultFreshShardTextReader}. */
+  /** Injectable for tests; default {@link defaultFreshShardTextReader}. */
   readFreshShardText?: (relPath: string) => string | undefined;
 }): StampCitationsAndCommitResult {
   if (opts.changed.size === 0) return { committed: false, stampedIds: [], refused: [] };
@@ -4294,8 +4024,7 @@ export function stampCitationsAndCommit(opts: {
           freshLoaded = true;
         }
         if (fresh !== undefined) {
-          // A real fresh read is a genuine signal either way. `fresh === undefined` — no remote,
-          // offline, shard not yet on origin/main — is no signal, so stamp as if no baseline.
+          // `fresh === undefined` (offline, or not yet on origin/main) is no signal: stamp as if unbaselined.
           const mismatch = compareCitationBaseline(id, baseline, extractEntryBlock(fresh, id));
           if (mismatch) {
             refused.push(mismatch);
@@ -4335,15 +4064,13 @@ export interface RetroMarker {
   ts: string;
   learnings_count: number;
   runs_seen: number;
-  /** W1-T89/P18: this cycle's `mast.byCategory`, carried forward so the NEXT retro shows a trend.
-   *  Backward-compatible: a marker written before this field yields no trend, never a failure. */
+  /** This cycle's `mast.byCategory` for the next trend; old markers yield no trend (W1-T89/P18). */
   mast_category_counts?: Record<string, number>;
   guard_zero_streak?: Record<string, number>;
 }
 
-/** Thrown by {@link loadMarker} when state/last-retro.json EXISTS but fails to parse. DISTINCT
- *  from genuinely absent, the only legitimate first-ever-retro signal: a corrupt marker collapsed
- *  into "no marker" replays the consumed run window and double-counts SHIPPED and learnings. */
+/** state/last-retro.json exists but will not parse. Not "absent": that would replay the consumed window and
+ *  double-count. */
 export class MarkerCorruptError extends Error {
   readonly markerPath: string;
   constructor(path: string, cause: unknown) {
@@ -4357,10 +4084,8 @@ export class MarkerCorruptError extends Error {
   }
 }
 
-/** Load the last-retro marker.
- *   - Absent (ENOENT)      -> undefined, the ONLY legitimate first-ever-retro signal.
- *   - Present, unparseable -> throws {@link MarkerCorruptError}. NEVER undefined.
- *   - Present, parseable   -> the RetroMarker. */
+/** Load the last-retro marker: ENOENT -> undefined (the only first-ever signal); unparseable -> throws
+ *   {@link MarkerCorruptError}; else the RetroMarker. */
 export function loadMarker(path: string): RetroMarker | undefined {
   let raw: string;
   try {
@@ -4382,8 +4107,8 @@ export type MarkerResolution =
   | { kind: "corrupt"; error: MarkerCorruptError }
   | { kind: "ok"; marker: RetroMarker };
 
-/** Branch on `.kind`: absent alone widens to full history; corrupt aborts to prevent consumed-window
- * reprocessing/double counts; ok scopes `sinceTs` to marker.ts. Never collapse to marker | undefined. */
+/** Branch on `.kind`: absent widens to full history, corrupt aborts, ok scopes `sinceTs`. Never collapse
+ * to marker | undefined. */
 export function resolveMarkerForGather(path: string): MarkerResolution {
   try {
     const marker = loadMarker(path);
@@ -4394,9 +4119,7 @@ export function resolveMarkerForGather(path: string): MarkerResolution {
   }
 }
 
-/** Save the marker as ONE atomic unit: staged into a same-directory temp file, then swapped in
- *  with a single `renameSync`. A plain `writeFileSync` would let {@link loadMarker} observe a torn
- *  file mid-write, and that torn read was once misread as first-ever-retro. */
+/** Atomic save (temp file, then `renameSync`): a torn read was once taken for first-ever-retro. */
 export function saveMarker(path: string, marker: RetroMarker): void {
   fsMarker.mkdirSync(dirname(path), { recursive: true });
   const tmpPath = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
@@ -4413,29 +4136,22 @@ export function saveMarker(path: string, marker: RetroMarker): void {
   fsMarker.renameSync(tmpPath, path);
 }
 
-// ── W1-T160: retro cadence trigger + integrity gate ────────────────────────
-//
-// The retro runs on an OPERATOR today. This makes it a LOOP: a pure TRIGGER predicate the daemon's
-// poll evaluates against the marker, plus an INTEGRITY GATE the unattended path enforces before it
-// writes — the gather must credit the window's merges, or the retro refuses to write. The
-// thresholds are POLICY DATA (Rule 2): a caller passes a different policy, never a source edit.
+// ── W1-T160: retro cadence trigger + integrity gate ──
+// A pure TRIGGER the daemon polls against the marker, and an INTEGRITY GATE the unattended path runs before
+// writing: the gather must credit the window's merges. Thresholds are POLICY DATA (Rule 2).
 
-/** Policy-data default: fire once this many merges have landed since the marker. Overridable
- *  via {@link RetroTriggerPolicy} — never hardcode a literal at a call site. */
+/** Merges since the marker that fire; override via {@link RetroTriggerPolicy}, never a call-site literal. */
 export const DEFAULT_RETRO_MERGES_THRESHOLD = 25;
 
-/** Policy-data default: fire once this many days have elapsed since the marker, even with few
- *  merges — a staleness floor so the retro still runs on a quiet week. */
+/** Days since the marker that fire regardless: a quiet-week staleness floor. */
 export const DEFAULT_RETRO_DAYS_THRESHOLD = 7;
 
-/** Policy-as-data (Rule 2) for the retro cadence trigger — the same `?? DEFAULT` override shape
- *  daemon.ts's own headroom and backoff policy uses, not a bespoke pattern. */
+/** Trigger policy-as-data (Rule 2), `?? DEFAULT` overrides as in daemon.ts. */
 export interface RetroTriggerPolicy {
   mergesThreshold: number;
   daysThreshold: number;
-  /** W1-T2289 — OPTIONAL. Fire once this many unharvested candidates are pending: the retro's OWN
-   *  input depth, unlike the two thresholds above, which describe the FLEET's shipped activity.
-   *  Undefined reuses `mergesThreshold`; a distinct measured number belongs in policy.yaml. */
+  /** Optional (W1-T2289): fire on this many unharvested candidates, the retro's own input depth. Undefined
+   *  reuses `mergesThreshold`; a distinct number belongs in policy.yaml. */
   followupsThreshold?: number;
 }
 
@@ -4455,9 +4171,8 @@ export type RetroTriggerDecision =
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-/** Pure cadence trigger (W1-T160): merges OR elapsed days; absent marker gives infinite days.
- * Pending follow-ups add an independent signal (W1-T2289), defaulting to zero for old callers.
- * Reason precedence is merges, days, followups, so backlog never masks fleet activity. */
+/** Pure trigger (W1-T160): merges OR days (no marker is infinite), plus pending follow-ups (W1-T2289,
+ * default 0). Reason precedence: merges, days, followups. */
 export function evaluateRetroTrigger(
   mergesSinceMarker: number,
   markerTs: string | undefined,
@@ -4485,9 +4200,8 @@ export interface RetroIntegrityResult {
   reason?: string;
 }
 
-/** Automated-only integrity gate (W1-T160): abort if the trigger saw merges but gather credits none.
- * Throttle, ownership rejection or outage may degrade the credit union; unattended runs fail closed.
- * Operator-run `rmd retro` remains human-watched. */
+/** Unattended integrity gate (W1-T160): abort if the trigger saw merges but the gather credits none (throttle,
+ * ownership rejection, outage). Operator-run `rmd retro` is human-watched. */
 export function checkRetroIntegrity(priorMergesSinceMarker: number, gatherShippedCount: number): RetroIntegrityResult {
   if (priorMergesSinceMarker > 0 && gatherShippedCount === 0) {
     return {
@@ -4500,28 +4214,21 @@ export function checkRetroIntegrity(priorMergesSinceMarker: number, gatherShippe
   return { ok: true };
 }
 
-// W1-T4664: unpublished retros retain the marker, so unchanged over-threshold counts refire.
-// On 2026-09-25..28, 24/37 re-fired within an hour, each a 379-suite Opus attempt. PR #7579's
-// flat state/last-retro-attempt.json fence gave failures 1 and 50 the same wait. Now double
-// the wait per failed attempt in one marker cycle, with NO FIXED CEILING (design ii).
-// Another threshold of merges opens an independent early exit; publication resets the cycle.
+// W1-T4664: unpublished retros keep the marker, so unchanged counts refired: 24 of 37 within an hour, each a
+// 379-suite Opus attempt (2026-09-25..28). The wait now doubles per failure in a marker cycle with NO CEILING;
+// another threshold of merges exits early, and publication resets.
 
-/** One recorded automated-retro attempt — what {@link evaluateRetroBackoff} reads back to decide
- *  whether a new attempt is due. `markerTs` is `null` (never `undefined`) for "no marker yet" so
- *  it round-trips through JSON and a same-cycle comparison is exact. */
+/** A recorded attempt; `markerTs` is `null` (not `undefined`) for no marker so it round-trips JSON. */
 export interface RetroAttemptRecord {
   retroAttemptAt: string;
   markerTs: string | null;
-  /** `mergesSinceMarker` the trigger observed AT this attempt — the floor a LATER attempt's own
-   *  count must clear, by a further `mergesThreshold`, for design (ii)'s merges-based exit. */
+  /** Merges seen at this attempt: the floor for the next merges-based exit. */
   mergesSinceMarker: number;
-  /** Consecutive failed attempts in this SAME marker cycle, this one included. 1 for a first-ever
-   *  attempt or the first attempt of a fresh cycle (the marker just moved). */
+  /** Consecutive failures in this marker cycle, this one included. */
   streak: number;
 }
 
-/** Policy-data (Rule 2) for {@link evaluateRetroBackoff} — the SAME `?? DEFAULT` override shape
- *  every other retro-cadence policy in this file uses. */
+/** Backoff policy-data (Rule 2), `?? DEFAULT` override shape. */
 export interface RetroBackoffPolicy {
   /** The 1st failure's wait, in ms — doubles per ADDITIONAL consecutive failure, no ceiling. */
   baseDelayMs: number;
@@ -4529,8 +4236,7 @@ export interface RetroBackoffPolicy {
   mergesThreshold: number;
 }
 
-/** Policy-data default: matches the pre-existing flat fence's 6h wait exactly, so a single
- *  failure behaves exactly as it always did — only a SECOND consecutive failure sees it grow. */
+/** Default matches the old flat 6h fence, so only a second failure waits longer. */
 export function defaultRetroBackoffPolicy(): RetroBackoffPolicy {
   return { baseDelayMs: 6 * 60 * 60 * 1000, mergesThreshold: DEFAULT_RETRO_MERGES_THRESHOLD };
 }
@@ -4544,9 +4250,8 @@ export type RetroBackoffDecision =
 // https://tc39.es/ecma262/2025/multipage/numbers-and-dates.html#sec-timeclip
 const MAX_FORMATTABLE_DATE_MS = 8_640_000_000_000_000;
 
-/** Pure retry decision (W1-T4664): no prior attempt or a changed marker starts a fresh cycle.
- * Otherwise, the streak's doubling delay OR additional-merges floor opens first; neither is capped.
- * Use current mergesSinceMarker, markerTs and now. */
+/** Pure (W1-T4664): no attempt or a moved marker is a fresh cycle; else the doubling delay or merges floor
+ * opens first, both uncapped. */
 export function evaluateRetroBackoff(
   lastAttempt: RetroAttemptRecord | undefined,
   mergesSinceMarker: number,
@@ -4563,9 +4268,8 @@ export function evaluateRetroBackoff(
   if (now.getTime() >= nextEligibleAtMs || mergesSinceMarker >= mergesFloor) {
     return { eligible: true };
   }
-  // The default six-hour delay reaches beyond Date at streak30 (and can overflow Number later).
-  // Eligibility above still compares the ORIGINAL deadline and merge floor; never clamp it
-  // to a fabricated date or let formatting turn a valid refusal into a trigger exception.
+  // Six hours doubled passes Date's range at streak 30. Eligibility compares the original deadline and merge
+  // floor: never clamp to a fake date or let formatting throw.
   if (Math.abs(nextEligibleAtMs) > MAX_FORMATTABLE_DATE_MS) {
     return { eligible: false, streak: lastAttempt.streak, nextEligibleAt: null, mergesFloor,
       nextEligibleAtState: "outside-date-range" };
@@ -4578,10 +4282,8 @@ export function evaluateRetroBackoff(
   };
 }
 
-/** PURE (W1-T4664). The record {@link evaluateRetroBackoff} should be given NEXT, for an attempt
- *  starting at `at`. The streak continues (+1) inside the SAME marker cycle as `prior`; it resets
- *  to 1 whenever the marker moved (a publish) or there is no prior record — design (ii)'s
- *  "a published retro resets both," applied to the record a caller persists after this attempt. */
+/** PURE (W1-T4664): the next record for an attempt at `at`; the streak grows in the same marker cycle, else
+ *  resets to 1. */
 export function nextRetroAttemptRecord(
   prior: RetroAttemptRecord | undefined,
   at: Date,
@@ -4597,18 +4299,13 @@ export function nextRetroAttemptRecord(
   };
 }
 
-/** Load the last recorded automated-retro attempt. Absent, or damaged, both read as `undefined`
- *  (permits a retry — the marker still guards a real double-publish; this is a soft backoff
- *  fence, never a hard lock), mirroring {@link loadMarker}'s absent case but NOT its throw-on-
- *  corrupt one, since a torn attempt record must never stall a retro that would otherwise fire. */
+/** Absent or damaged reads `undefined` (permits retry; a soft fence, not a lock), unlike {@link loadMarker}. */
 export function loadRetroAttemptRecord(path: string): RetroAttemptRecord | undefined {
   let raw: string;
   try {
     raw = fsMarker.readFileSync(path, "utf8");
   } catch {
-    // Deliberately erased, not rethrown: ENOENT ("no attempt yet") and any other read failure
-    // both mean "nothing safely fences this tick" — a soft backoff fence must never itself
-    // become the reason a retro that would otherwise fire gets stuck.
+    // Deliberately erased: ENOENT or any read failure leaves nothing to fence, and must not stall the retro.
     return undefined;
   }
   try {
@@ -4621,14 +4318,12 @@ export function loadRetroAttemptRecord(path: string): RetroAttemptRecord | undef
       streak: typeof parsed.streak === "number" && parsed.streak >= 1 ? parsed.streak : 1,
     };
   } catch {
-    // Same reasoning as the read above: a torn/damaged attempt record permits a retry rather
-    // than wedging the trigger forever on a file only this soft fence ever writes.
+    // As above: a damaged record permits a retry rather than wedging the trigger.
     return undefined;
   }
 }
 
-/** Save an attempt record as ONE atomic unit — same staged-temp-file-then-`renameSync` shape as
- *  {@link saveMarker}, for the same reason: a plain write could be observed torn mid-write. */
+/** Atomic save, staged then renamed, as {@link saveMarker}. */
 export function saveRetroAttemptRecord(path: string, record: RetroAttemptRecord): void {
   fsMarker.mkdirSync(dirname(path), { recursive: true });
   const tmpPath = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
@@ -4649,30 +4344,24 @@ function round(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
 
-// ── docs/ORIENTATION.md — the Architect handoff doc (W1-T39) ──────────────
-//
-// A fresh Architect session should orient from ONE small doc, not re-derive state from a 900-line
-// plan and a ledger. ORIENTATION.md states current state, the next runnable task and the never-do
-// invariants. It is MAINTAINED BY `rmd retro`, never hand-edited, so it cannot go stale.
+// ── docs/ORIENTATION.md: the Architect handoff doc (W1-T39) ──
+// Current state, next runnable task and never-do invariants; MAINTAINED BY `rmd retro`, never hand-edited.
 
-/** Normalise ONE physical line of a rule: drop the `**TITLE**` emphasis and squeeze whitespace.
- *  DELIBERATELY per-line — it never joins a line to its neighbour. */
+/** Normalise ONE line: drop `**TITLE**` emphasis, squeeze whitespace; never join lines. */
 function cleanRuleLine(s: string): string {
   return s.replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
 }
 
-/** Keep rule line breaks and interior blanks; trim trailing blanks (W1-T2483).
- * Folding broke test/rule-15-16-filing-misattribution.test.ts's three-line citation window:
- * proximity belongs to the renderer. Evidence: docs/forensics/retro.md. */
+/** Keep line breaks and interior blanks (W1-T2483): folding broke the three-line citation window in
+ * test/rule-15-16-filing-misattribution.test.ts. */
 function joinRuleLines(lines: string[]): string {
   const cleaned = lines.map(cleanRuleLine);
   while (cleaned.length > 0 && cleaned[cleaned.length - 1] === "") cleaned.pop();
   return cleaned.join("\n");
 }
 
-/** Extract the numbered "never-do" invariants from MASTER-PLAN.md's `## 12. Standing rules` — a
- *  pure text extraction, so ORIENTATION.md's list cannot drift from the source by hand-copy.
- *  Returns `[]` when the heading is not found: generation must not abort a retro over a rename. */
+/** The numbered invariants of MASTER-PLAN.md `## 12. Standing rules`, so ORIENTATION.md cannot drift; `[]` if
+ *  the heading is gone, so a rename never aborts a retro. */
 export function extractStandingRules(masterPlanMd: string): string[] {
   const lines = masterPlanMd.split("\n");
   const startIdx = lines.findIndex((l) => /^## 12\. Standing rules\s*$/.test(l));
@@ -4695,13 +4384,11 @@ export function extractStandingRules(masterPlanMd: string): string[] {
       flush();
       current = [line];
     } else if (isBullet(line)) {
-      // A markdown bullet is NOT a rule's wrapped continuation — it marks trailing prose after
-      // the numbered list, and nothing past that list is a Standing rule.
+      // A bullet is trailing prose after the numbered list, not a wrapped rule line.
       flush();
       break;
     } else if (current.length > 0) {
-      // A continuation line — INCLUDING a blank one. Blanks before the first rule are still
-      // ignored (nothing is open yet); inside a rule they are the paragraph breaks §12 writes.
+      // Continuation lines, blanks included (ignored before the first rule; paragraph breaks inside one).
       current.push(line);
     }
   }
@@ -4715,22 +4402,19 @@ export interface OrientationInput {
   generatedAt: string;
   /** The same deterministic gather the retro's plan-sync PR is built from. */
   gather: RetroGather;
-  /** The next runnable task per the SAME DAG and GitHub-derived status `rmd drain` dispatches
-   *  from; `undefined` when nothing is currently runnable. */
+  /** Next runnable task, by the same DAG and GitHub status as `rmd drain`; `undefined` if none. */
   nextTask?: Task;
   /** MASTER-PLAN §12 Standing rules, extracted via {@link extractStandingRules}. */
   standingRules: string[];
 }
 
-/** Render ONE standing rule as a markdown item that KEEPS its line breaks (W1-T2483): the first
- *  line carries the bullet, continuations are indented two spaces, and a blank line stays blank. */
+/** One rule as a markdown item keeping line breaks (W1-T2483): bulleted first line, indented continuations. */
 function orientationBullet(rule: string): string[] {
   const [first, ...rest] = rule.split("\n");
   return [`- ${first}`, ...rest.map((l) => (l === "" ? "" : `  ${l}`))];
 }
 
-/** Render docs/ORIENTATION.md: current state, the next runnable task (matching `rmd drain`'s own
- *  pick) and the never-do invariants. Pure — the caller writes it to disk. */
+/** Pure render of docs/ORIENTATION.md; the caller writes it. */
 export function renderOrientation(input: OrientationInput): string {
   const { gather, nextTask, standingRules } = input;
   const shippedLines = gather.shipped.length
@@ -4777,34 +4461,30 @@ export function renderOrientation(input: OrientationInput): string {
 
 // ── SHIPS-UNWIRED advisory floor — RETRO-TIME CONSUMER (W1-T322, design (iii)) ────────────
 
-/** A backtick-quoted, function-shaped identifier a NET STATE sentence names — the retro-time
- *  mirror of review-time's `unwired_export`. DELIBERATELY NARROW, requiring an internal case
- *  transition or underscore, and silent about anything it cannot tell apart from prose. */
+/** A backtick-quoted function-shaped identifier in NET STATE prose (retro-time `unwired_export`). Narrow: needs
+ *  a case transition or underscore. */
 const BACKTICK_SYMBOL_RE = /`([a-zA-Z_][a-zA-Z0-9_]*)`/g;
 
 function looksLikeSymbolName(name: string): boolean {
   return /[a-z][A-Z]|_/.test(name);
 }
 
-/** A short, human-legible window of `text` around `index` — whitespace collapsed and trimmed to
- *  roughly a sentence either side, never the whole paragraph-length NET STATE bullet. */
+/** Roughly a sentence around `index`, whitespace collapsed. */
 function snippetAround(text: string, index: number, radius = 140): string {
   const start = Math.max(0, index - radius);
   const end = Math.min(text.length, index + radius);
   return text.slice(start, end).replace(/\s+/g, " ").trim();
 }
 
-/** One NET STATE capability sentence naming a symbol {@link "./reachability.js".isExportReachable}
- *  reports as unreached — the retro-time `net_state_claim` reason code. */
+/** A NET STATE symbol {@link "./reachability.js".isExportReachable} reports unreached (`net_state_claim`). */
 export interface NetStateCapabilityAdvisory {
   symbol: string;
   file: string;
   snippet: string;
 }
 
-/** THE RETRO-TIME CONSUMER (W1-T322 design (iii)): the SAME reachability scan review-time uses,
- *  run over MASTER-PLAN's NET STATE prose instead of a diff. REPORTS, never REWRITES — editing
- *  MASTER-PLAN.md is out of scope. `checkoutDir` is the live tree, never a PR diff. */
+/** Review-time's reachability scan over MASTER-PLAN NET STATE prose (W1-T322 iii). Reports, never rewrites;
+ *  `checkoutDir` is the live tree. */
 export function netStateCapabilityAdvisories(netStateText: string, checkoutDir: string): NetStateCapabilityAdvisory[] {
   const out: NetStateCapabilityAdvisory[] = [];
   const seen = new Set<string>();
@@ -4820,8 +4500,7 @@ export function netStateCapabilityAdvisories(netStateText: string, checkoutDir: 
   return out;
 }
 
-/** Render {@link netStateCapabilityAdvisories}'s findings — printed alongside the plan-health
- *  sweep and never blocking anything: this whole floor is advisory-only by design. */
+/** Advisory only; never blocks. */
 export function renderNetStateUnwiredAdvisories(advisories: NetStateCapabilityAdvisory[]): string {
   if (advisories.length === 0) {
     return "## SHIPS-UNWIRED — NET STATE capability claims\n\nNo NET STATE claim names a symbol this scan finds unreached.";
@@ -4836,50 +4515,36 @@ export function renderNetStateUnwiredAdvisories(advisories: NetStateCapabilityAd
   ].join("\n");
 }
 
-// ── PLAN-STATE TRUTH RUNG (W1-T410, split from W1-T392) ────────────────────
-//
-// Re-derives every task id MASTER-PLAN.md asserts UNBUILT against the merge resolver the retro
-// gather already holds. No new network call, no new gateway.
-//
-// THE EXTRACTOR MUST BIND THE ASSERTION TO ITS SUBJECT (design (i)). A LINE-scoped extractor is
-// refuted by measurement: one measured line carries five task ids that are sibling REJECTION
-// COUNTS, not the unbuilt subject, which sits past an em-dash. A CLAUSE-scoped extractor reads it
-// correctly and yields zero. Why, with the line verbatim: docs/forensics/retro.md.
+// ── PLAN-STATE TRUTH RUNG (W1-T410, split from W1-T392) ──
+// Re-derives ids MASTER-PLAN.md asserts UNBUILT against the gather's merge resolver; no new gateway. The
+// extractor BINDS the assertion to its subject by CLAUSE: a line scope picks up sibling counts
+// (docs/forensics/retro.md).
 
-/** One `not-shipped` phrase this rung recognises. No `g` flag: every use is a single-shot
- *  `.test()`, so global-flag `lastIndex` state can never leak between calls. */
+/** A `not-shipped` phrase. No `g` flag, so `.test()` carries no `lastIndex`. */
 const NOT_SHIPPED_PHRASE_RE = /not shipped|unbuilt|did not ship/i;
 
-/** A task id in full (`W1-T149`) or bare (`T342`) form. `g`-flagged but consumed only via
- *  `String.prototype.match`, which resets `lastIndex` on every call, so reuse is safe. */
+/** Full or bare task id; `g`-flagged but used only via `match`, which resets `lastIndex`. */
 const TASK_ID_RE = /\b(?:W\d+-T\d+|T\d+)\b/g;
 
-/** A proposal id (`P29`, `P29(i)`) — deliberately NOT `g`-flagged, because a `g`-flagged regex
- *  under repeated `.test()` carries `lastIndex` and silently alternates match and no-match.
- *  Presence only: this rung reports the SKIPPED COUNT rather than resolving the proposal. */
+/** A proposal id, deliberately not `g` (`.test()` would alternate). Only the SKIPPED COUNT is reported. */
 const PROPOSAL_ID_RE = /\bP\d+[A-Za-z]?(?:\([ivxlc]+\))?/i;
 
-/** Strong clause delimiters this prose actually uses to separate an unbuilt phrase's subject from
- *  unrelated data. Narrow by design: splitting on an en-dash or comma would sever an assertion. */
+/** Strong clause delimiters only; en-dash or comma splits would sever assertions. */
 const CLAUSE_SPLIT_RE = /[—;]/;
 
-/** A bare `T\d+` is shorthand for `W1-T\d+` throughout this corpus (every measured occurrence
- *  — see the module doc above); a full `W\d+-T…` id is returned unchanged. */
+/** Bare `T\d+` is `W1-T\d+` in this corpus; full ids pass through. */
 function normalizeAssertedTaskId(raw: string): string {
   return /^W\d+-/.test(raw) ? raw : `W1-${raw}`;
 }
 
-/** {@link extractAssertedUnbuiltTaskIds}'s result: the bound task ids; how many phrase-bearing
- *  lines were examined (the size of the set examined); and how many bound a proposal id. */
+/** Bound ids, phrase-bearing lines examined, and how many bound a proposal id. */
 export interface AssertedUnbuiltExtraction {
   ids: string[];
   examinedLines: number;
   proposalOnlyLines: number;
 }
 
-/** Extract every task id MASTER-PLAN.md prose ASSERTS unbuilt, bound to its subject by clause
- *  scoping — see the section doc for why a line-scoped extractor is measurably wrong. A clause
- *  carrying a PROPOSAL id but no task id is counted, never dropped and never resolved. */
+/** Ids MASTER-PLAN.md asserts unbuilt, clause-bound; proposal-only clauses are counted, never resolved. */
 export function extractAssertedUnbuiltTaskIds(masterPlanMd: string): AssertedUnbuiltExtraction {
   const ids = new Set<string>();
   let examinedLines = 0;
@@ -4904,21 +4569,17 @@ export function extractAssertedUnbuiltTaskIds(masterPlanMd: string): AssertedUnb
   return { ids: [...ids], examinedLines, proposalOnlyLines };
 }
 
-/** What the merge resolver the gather already holds reports for one task id, as a plain function
- *  so this rung stays keyed by raw STRING id: a prose-extracted id may resolve to no plan task.
- *  `undefined` means "the resolver has no opinion", never "unmerged". */
+/** The gather's merge resolver by raw string id; `undefined` is "no opinion", never "unmerged". */
 export type PlanStateTruthResolver = (taskId: string) => { merged: boolean; prUrl?: string } | undefined;
 
-/** One task id the plan asserts unbuilt while the resolver reports it merged — design (v):
- *  "name the false claim, not the count". */
+/** An id asserted unbuilt but reported merged: name the false claim, not the count. */
 export interface PlanStateTruthFinding {
   taskId: string;
   prUrl?: string;
 }
 
-/** Plan-truth states (design (iii), (vi), (vii)): unavailable has no resolver; unexamined failed
- * its positive control; clean resolved extracted ids as unmerged; findings reports merged ids
- * asserted unbuilt. Findings block and outrank plan-health because they decide kick order. */
+/** States: unavailable (no resolver), unexamined (positive control failed), clean, findings (merged ids
+ * asserted unbuilt). Findings block and outrank plan-health. */
 export type PlanStateTruthReport =
   | { kind: "unavailable" }
   | { kind: "unexamined"; reason: string; examinedLines: number; proposalOnlyLines: number }
@@ -4931,9 +4592,8 @@ export type PlanStateTruthReport =
       idsChecked: number;
     };
 
-/** W1-T410: resolve asserted-unbuilt task ids with gather's existing merge resolver.
- * No resolver means unavailable. Empty extraction or wholly unresolved ids blocks as unexamined
- * (design (iii)); proposal-only subjects instead count as proposalOnlyLines on a clean report. */
+/** Resolve asserted-unbuilt ids (W1-T410). Empty extraction or all unresolved blocks as unexamined;
+ * proposal-only subjects count as proposalOnlyLines on a clean report. */
 export function planStateTruthRung(masterPlanMd: string, resolve?: PlanStateTruthResolver): PlanStateTruthReport {
   if (!resolve) return { kind: "unavailable" };
   const { ids, examinedLines, proposalOnlyLines } = extractAssertedUnbuiltTaskIds(masterPlanMd);
@@ -4965,8 +4625,7 @@ export function planStateTruthRung(masterPlanMd: string, resolve?: PlanStateTrut
   return { kind: "clean", examinedLines, proposalOnlyLines, idsChecked };
 }
 
-/** Render {@link planStateTruthRung}'s report — four states, rendered distinctly. Printed ahead of
- *  the plan-health sweep: a contradiction here outranks that advisory floor. */
+/** Four states, rendered distinctly, ahead of plan-health since a contradiction outranks it. */
 export function renderPlanStateTruth(report: PlanStateTruthReport): string {
   const header = "## Plan-state truth rung — MASTER-PLAN unbuilt assertions vs. merge state (W1-T410)";
   if (report.kind === "unavailable") {
@@ -4993,11 +4652,9 @@ export function renderPlanStateTruth(report: PlanStateTruthReport): string {
   ].join("\n");
 }
 
-/** {@link planCoherenceRung}'s result — MIRRORS {@link PlanStateTruthReport}'s shape rather than
- *  inventing a second vocabulary. DELIBERATELY NO `unavailable` state: this rung reads no gateway.
- *  The one way it can fail to scan is an unlistable `plan/tasks.d/`, which is `unexamined`. */
-/** What the caller found trying to ASSEMBLE the corpus. A discriminated union rather than
- *  `T[] | { reason }`, because `Array.isArray` does not narrow a `readonly T[] | object`. */
+/** Mirrors {@link PlanStateTruthReport}; no `unavailable` since no gateway is read, and an unlistable
+ *  `plan/tasks.d/` is `unexamined`. */
+/** A discriminated union: `Array.isArray` cannot narrow `readonly T[] | object`. */
 export type PlanCoherenceShardListing =
   | { ok: true; entries: readonly PlanCoherenceShardEntry[] }
   | { ok: false; reason: string };
@@ -5012,9 +4669,8 @@ export type PlanCoherenceReport =
       monolithRecordsExamined: number;
     };
 
-/** W1-T2642: compare task existence in plan/tasks.yaml and plan/tasks.d/*.yaml each cycle.
- * A failed corpus assembly (`shards.ok: false`) renders unexamined, never clean (P48).
- * A not-yet-existing shard directory remains a compatible zero-shard corpus (W1-T410 shape). */
+/** Compare task existence across plan/tasks.yaml and plan/tasks.d/*.yaml (W1-T2642). `shards.ok: false` is
+ * unexamined, never clean (P48); a missing shard directory is zero shards. */
 export function planCoherenceRung(
   monolith: { path: string; text: string },
   shards: PlanCoherenceShardListing,
@@ -5026,8 +4682,7 @@ export function planCoherenceRung(
   try {
     scan = scanPlanCoherence(monolith, shards.entries);
   } catch (e) {
-    // A blob that is not a parseable task list throws `PlanError`. THE MODULE STAYS STRICT AND THE
-    // RUNG DEGRADES: report `unexamined` with the parser's message, never a `clean` (P48).
+    // An unparseable blob throws `PlanError`: the module stays strict and the rung reports `unexamined` (P48).
     return { kind: "unexamined", reason: `the plan corpus could not be parsed: ${String((e as Error)?.message ?? e)}` };
   }
   const counts = { shardsExamined: scan.shardsExamined, monolithRecordsExamined: scan.monolithRecordsExamined };
@@ -5050,8 +4705,7 @@ function renderPlanCoherenceFinding(f: PlanCoherenceFinding): string {
   }
 }
 
-/** Render {@link planCoherenceRung}'s report — three states, rendered distinctly. NEVER A BARE
- *  ZERO (P48): a clean corpus states the counts it examined. */
+/** Three states, rendered distinctly; never a bare zero (P48), so clean states its counts. */
 export function renderPlanCoherence(report: PlanCoherenceReport): string {
   const header = "## Plan-coherence rung — filename id vs. record id, one-task-per-file (W1-T2642)";
   if (report.kind === "unexamined") {
@@ -5071,42 +4725,32 @@ export function renderPlanCoherence(report: PlanCoherenceReport): string {
 }
 
 
-// Retro publication escalation (W1-T2988): failed publication must retain the marker so runs
-// remain unconsumed. On 2026-09-06 the marker was frozen at 2026-09-03T02:24:39: 172
-// retro.triggered, ZERO retro.done, ~49 minutes burned per subprocess. Report repeated failure
-// once per episode with its exit class. This is NOT a retry cap: return failures and keep firing.
+// Retro publication escalation (W1-T2988): failure retains the marker. On 2026-09-06 it was frozen three days
+// (172 triggers, no done, ~49 min per subprocess). Report once per episode; NOT a retry cap.
 
-/** How long one publication-failure EPISODE lasts. A second escalation inside this window is
- *  suppressed, so a daemon restart mid-episode cannot re-open the same needs-human issue — the
- *  identical guard {@link DISK_HEADROOM_EPISODE_MS} exists for in run-task.ts. */
+/** One failure episode; a second escalation inside it is suppressed, so a restart cannot re-open the issue (as
+ *  run-task.ts's {@link DISK_HEADROOM_EPISODE_MS}). */
 export const RETRO_PUBLICATION_EPISODE_MS = 6 * 60 * 60 * 1000;
 
-/** PRIMARY CONTROL: escalate after TWO failures in an episode (W1-T2988).
- * One may be transient; two indicate a pattern the retro cannot repair. No other mechanism
- * notices a stuck retro, so raising this threshold silences its only signal. */
+/** PRIMARY CONTROL: escalate after TWO failures (W1-T2988). One may be transient; nothing else notices a
+ * stuck retro, so raising this silences its only signal. */
 export const RETRO_PUBLICATION_STRIKE_CAP = 2;
 
-/** The only two fields this decision reads. Deliberately STRUCTURAL rather than `LedgerLine`: the
- *  shipped reader (status.ts's `readLedgerLines`) returns `Record<string, unknown>[]`, and widening
- *  to that shape here is what lets the real reader be injected without a cast at the call site. */
+/** The fields read; structural (not `LedgerLine`) so status.ts's `readLedgerLines` injects without a cast. */
 export interface RetroLedgerRowView {
   readonly step?: unknown;
   readonly ts?: unknown;
 }
 
-/** What {@link decideRetroPublicationEscalation} concluded, and why — the reason travels with the
- *  decision so the caller never re-derives it and the two cannot disagree. */
+/** The decision with its reason, so the two cannot disagree. */
 export interface RetroPublicationEscalationDecision {
   escalate: boolean;
   strikes: number;
   reason: string;
 }
 
-/**
- * PURE. Given the ledger rows and the current instant, decide whether a repeated publication
- * failure has earned an escalation. Reads two steps and nothing else: `retro.preflight_failed`
- * (the strikes) and `retro.publication.escalated` (the episode dedup).
- */
+/** PURE. Whether repeated publication failure earns escalation, from `retro.preflight_failed` (strikes) and
+ * `retro.publication.escalated` (episode dedup) rows. */
 export function decideRetroPublicationEscalation(
   lines: readonly RetroLedgerRowView[],
   nowMs: number,
@@ -5137,36 +4781,27 @@ export function decideRetroPublicationEscalation(
   };
 }
 
-/** Context {@link escalateRetroPublicationFailure} needs. `issues` is injected so the decision and
- *  the ledger write are testable with no network. */
+/** Context for {@link escalateRetroPublicationFailure}; injected `issues` keeps tests off the network. */
 export interface RetroPublicationEscalationCtx {
   owner: string;
   repo: string;
   ledgerPath: string;
   runId: string;
-  /** Absent: the real `gh` gateway for `owner/repo`, as every other run-task.ts escalation builds it. Before this
-   *  default the only production caller passed none, so `tryEscalate` read `listOpen` off `undefined` and every
-   *  retro publication escalation landed as `escalation.failed` with `delivered: false`. */
+  /** Absent: the real `gh` gateway for `owner/repo`. Without this default the only production caller passed none
+   *  and every escalation landed `escalation.failed` with `delivered: false`. */
   issues?: Parameters<typeof tryEscalate>[1]["issues"];
   /** The raw `gh` stand-in for that default gateway (`ghIssueGateway`'s own `opts.exec`); tests only. */
   ghExec?: (args: string[]) => string;
   episodeMs?: number;
   strikeCap?: number;
   nowMs?: number;
-  /** REQUIRED, and injected rather than imported: the reader lives in status.ts, and importing that
-   *  here would pull the console's whole read model into the retro module for one function. The
-   *  caller already holds it (run-task.ts), so it passes it in and this module stays cycle-free. */
+  /** REQUIRED and injected: importing status.ts's reader would pull in the console's read model. */
   readLedger: (path: string) => readonly RetroLedgerRowView[];
 }
 
-/**
- * Escalate a REPEATED retro publication failure once per episode. Returns the decision so a caller
- * (and a test) can see why nothing was raised. NEVER touches the marker — the marker stays frozen
- * on failure by design, and advancing it here would discard the runs the retro exists to read.
- */
-/** One `failing_tests`/`cancelled_tests` ledger field, read back as a bounded list of names.
- *  Tolerates the array form, the comma-joined string form and absence, because a row written by an
- *  older harness carries whichever of those it carried. */
+/** Escalate a repeated publication failure once per episode, returning why. NEVER touches the marker:
+ * advancing it would discard the unread runs. */
+/** A `failing_tests`/`cancelled_tests` field as names; tolerates array, comma string or absence (old rows). */
 function namedTestList(raw: unknown): string[] {
   return (Array.isArray(raw) ? raw.map(String) : typeof raw === "string" ? raw.split(",") : [])
     .map((x) => x.trim())
@@ -5185,9 +4820,8 @@ export function escalateRetroPublicationFailure(
     strikeCap: ctx.strikeCap,
   });
   if (!decision.escalate) return decision;
-  // The exit class and failing tests come from the NEWEST retro.preflight_failed row rather than
-  // from the caller: RetroPrepublishResult carries neither (retro-preflight.ts), and the row is the
-  // same source of truth the notice sends the reader to. No new plumbing, and they cannot disagree.
+  // Exit class and tests come from the NEWEST retro.preflight_failed row (RetroPrepublishResult carries neither),
+  // the same source the notice points to.
   const newestFailure = lines.filter((l) => l.step === "retro.preflight_failed").pop() as
     | (RetroLedgerRowView & {
         exit_class?: unknown;
@@ -5198,11 +4832,8 @@ export function escalateRetroPublicationFailure(
     | undefined;
   const exitClass = typeof newestFailure?.exit_class === "string" ? newestFailure.exit_class : undefined;
   const failing = namedTestList(newestFailure?.failing_tests);
-  // W1-T2993: a CANCELLED suite is not a failing one, and the notice must not present it as such.
-  // The incident this exists for: a file that blocked at scope was cancelled along with every
-  // other in-flight subtest, this notice listed those subtests as "Failing tests", and three days
-  // of diagnosis went to four files that pass on origin/main while the file that actually hung was
-  // never named. Rendered as its own section, first, because it is where the reader should start.
+  // W1-T2993: CANCELLED is not failing. Listing cancelled subtests as "Failing tests" once cost three days of
+  // diagnosis on the wrong files, so they get their own section, first.
   const cancelled = namedTestList(newestFailure?.cancelled_tests);
   const hasSummary = newestFailure?.has_summary !== false;
   const issueUrl = tryEscalate(

@@ -13,6 +13,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { buildIntoStore, materializeFromStore, type BuildIntoStoreOptions, type StoreBuildResult, type StoreLog, type StoreLookup } from "./child-entry-store.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle } from "./inflight-lock.js";
+import { foreignPackage } from "./install-hash.js";
 import { classifyRunDir, readSpec, realRunChildProbe, type RunChildProbe, type RunDirKind } from "./run-child-contract.js";
 import { ENGINE_BUILD_PREFIX, ENGINE_SOURCE_HASH, engineTreesRoot } from "./engine-paths.js";
 import { linkWorktreeNodeModules, resolveNodeModulesSource, type NodeModulesLinkOutcome } from "./worker.js";
@@ -542,6 +543,13 @@ export async function newestCurrentEngine(stateRoot: string, mainSha: string, de
       const modules = engineModules(engine.root, engine.nodeModulesTarget, roots);
       if (modulesUnsafe(modules)) {
         log("engine.candidate_skipped", { source_hash: engine.sourceHash, sha: engine.sha, reason: `node-modules-${modules.kind}: ${modules.detail}` });
+        continue;
+      }
+      // W1-T18437: every engine links the one live install, which moves on when main's lock file does. An engine cut before
+      // an upgrade must not start on the packages installed after it.
+      const foreign = foreignPackage(engine.root);
+      if (foreign !== undefined) {
+        log("engine.candidate_skipped", { source_hash: engine.sourceHash, sha: engine.sha, reason: `node-modules-of-another-lock: ${foreign}` });
         continue;
       }
       if (!current(engine.root)) continue;

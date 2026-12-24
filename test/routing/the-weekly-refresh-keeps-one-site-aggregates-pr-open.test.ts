@@ -23,6 +23,12 @@ const prUrl = "https://github.com/craigoley/remudero-site/pull/17";
 const fleetPath = "data/fleet-activity.json";
 const callsPath = "data/model-call-reliability.json";
 const mergePath = "data/model-task-merge-rate.json";
+const rolesPath = "data/model-role-reliability.json";
+const rolesConsent = { by: "owner", at: "2026-11-23T20:14:14.000Z" };
+const rolesDerivation = "scripts/recon-model-roles.mjs 30 over the core, Console and site host ledgers: each worker.assignment's selected model, "
+  + "its role from its run's run.start type or else its lane, and its outcome from the last worker.attempt or verdict row naming it; "
+  + "then scripts/derive-model-role-reliability.mjs: lanes mapped to public categories as core LANE_CATEGORIES does, unmapped lanes "
+  + "dropped, rows with fewer than 100 calls withheld, a failed count of 1 to 9 published as null.";
 const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 
 const scriptDerivation = "scripts/derive-model-call-reliability.mjs over state/benchmark-cohort-index.json: the last good snapshot's cohorts "
@@ -55,6 +61,13 @@ for (const row of [...sums.values()].map(row => fits(row) && row.callsFailed > 0
 if (rows.length === 0) throw new Error("the reader refuses the file");
 writeFileSync(out, JSON.stringify({ ...file, rows }));
 console.log(JSON.stringify({ leftOut }));`;
+
+// A short copy of the site's scripts/derive-model-role-reliability.mjs, which owns the publication rules.
+const siteRolesScript = (derivation: string, stamp: unknown, withheldRoles = [{ role: "long-context-drafting", reason: "Most drafting calls failed." }]) => `import { readFileSync, writeFileSync } from "node:fs";
+const recon = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const rows = Object.entries(recon.cells).map(([key, cell]) => ({ role: key.split("|")[1], modelId: key.split("|")[0], callsOk: cell.ok, callsFailed: cell.failed }));
+writeFileSync(process.argv[process.argv.indexOf("--out") + 1], JSON.stringify({ asOf: recon.asOf, windowDays: recon.days,
+  derivation: ${JSON.stringify(derivation)}, consent: ${JSON.stringify(stamp)}, withheldRoles: ${JSON.stringify(withheldRoles)}, rows }));`;
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "rmd-weekly-site-test-"));
@@ -92,6 +105,13 @@ function fixture(t: TestContext) {
     sources: process.argv.slice(3).map(arg => ({ label: arg.split("=")[0], files: 1, newestTs: "${now}" }))
   }));`);
   script("scripts/list-merged-task-prs.mjs", "console.log('[]');");
+  // The file by kind of work is current unless a test makes it old, so the other files alone decide the earlier tests.
+  write(rolesPath, { asOf: now, derivation: rolesDerivation, consent: rolesConsent, rows: [] });
+  script("scripts/recon-model-roles.mjs", `console.log(JSON.stringify({ asOf: "${now}", days: Number(process.argv[2]),
+    sources: process.argv.slice(3).map(arg => ({ label: arg.split("=")[0], files: 1, newestTs: "${now}" })),
+    cells: { "first|implement": { ok: 200, failed: 20 }, "second-large|review": { ok: 300, failed: 0 } } }));`);
+  script("scripts/derive-model-role-reliability.mjs", siteRolesScript(rolesDerivation, rolesConsent));
+  script("lib/model-role-reliability.ts", "export const parseModelRoleReliability = (v) => v;");
   const siblingParser = "./model-call-reliability";
   script("lib/model-task-merge-rate.ts", `
     import { parseModelCallReliability } from ${JSON.stringify(siblingParser)};
@@ -422,6 +442,111 @@ test("the site script never sees a withheld model, and a script that changes the
   f.script("scripts/derive-model-call-reliability.mjs", siteCallsScript.replace('by: "owner", at', 'by: "owner", at: "2026-12-21T00:00:00.000Z"'));
   const changed = await runSiteAggregateRefresh(f.input, f.deps);
   assert.match(JSON.stringify(changed), /derivation changed the published consent/);
+});
+
+/** An old file by kind of work, with drafting calls that ended `endedAfterMs` later: one entry a call, null for a call that worked. */
+const oldRoles = (f: ReturnType<typeof fixture>, ledgers: Partial<Record<keyof typeof f.input.ledgers, (number | null)[]>>) => {
+  f.write(rolesPath, { asOf: "2026-11-23T20:17:22.898Z", derivation: rolesDerivation, consent: rolesConsent, rows: [] });
+  for (const [label, dir] of Object.entries(f.input.ledgers)) {
+    const at = Date.parse("2026-12-20T10:00:00.000Z");
+    const stamp = (ms: number) => new Date(ms).toISOString();
+    const call = (id: string, start: number, endedAfterMs: number | null, lane = "inbox-draft") => [
+      { ts: stamp(start), step: "worker.assignment", lane, worker_assignment: { id } },
+      { ts: stamp(start + (endedAfterMs ?? 200)), step: "worker.attempt", lane, selection_assignment_id: id, success: endedAfterMs === null }];
+    const rows = [
+      ...(ledgers[label as keyof typeof f.input.ledgers] ?? []).flatMap((ended, index) => call(`${label}-${index}`, at + index * 60_000, ended)),
+      // Neither a drafting call before the window nor another lane's quick failure may count.
+      ...[0, 1, 2].flatMap(index => call(`${label}-old-${index}`, Date.parse("2026-11-01T00:00:00.000Z") + index, 100)),
+      ...[0, 1, 2].flatMap(index => call(`${label}-review-${index}`, at + index, 100, "review"))];
+    writeFileSync(join(dir, "ledger.ndjson"), rows.map(row => JSON.stringify(row) + "\n").join(""));
+  }
+};
+const publishedFile = (f: ReturnType<typeof fixture>, path: string) => f.state.files.find(file => file.path === path);
+
+test("W1-T17762 criterion 1: the weekly refresh publishes a newer file by kind of work, built by the site's own scripts", async (t) => {
+  const f = fixture(t);
+  oldRoles(f, { core: [300, 1000, null], site: [500], console: [4000] });
+  const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+  assert.equal(outcome.state, "staged", JSON.stringify(outcome));
+  assert.equal(outcome.state === "staged" && outcome.notRefreshed, undefined);
+  const roles = JSON.parse(publishedFile(f, rolesPath)!.content);
+  assert.deepEqual(roles, { asOf: now, windowDays: 30, derivation: rolesDerivation, consent: rolesConsent,
+    withheldRoles: [{ role: "long-context-drafting", reason: "Most drafting calls failed." }], rows: [
+    { role: "implement", modelId: "first", callsOk: 200, callsFailed: 20 }, { role: "review", modelId: "second-large", callsOk: 300, callsFailed: 0 }] });
+  assert.ok(parseAcceptanceBlock(f.state.body).some(({ proof }) => proof?.endsWith(`in ${rolesPath}`)));
+  // Next week's pass accepts the file it wrote itself.
+  for (const item of f.state.files) writeFileSync(join(f.main, item.path), item.content);
+  f.state.open = false;
+  assert.deepEqual(await runSiteAggregateRefresh(f.input, f.deps), { state: "unchanged", week, reason: "no-changes" });
+});
+
+test("W1-T17762 criterion 2: the file is refused when the window's drafting calls contradict the reason it gives", async (t) => {
+  const windows = [
+    { ledgers: { core: [300, 1001, null], site: [500] }, count: "2 of 4" }, // exactly half is not most
+    { ledgers: { core: [null, null, null] }, count: "0 of 3" },
+    { ledgers: {}, count: "0 of 0" },
+  ];
+  for (const { ledgers, count } of windows) {
+    const f = fixture(t);
+    oldRoles(f, ledgers);
+    const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+    assert.deepEqual(outcome.state === "staged" && outcome.notRefreshed, ["model-role-reliability: the file withholds drafting, "
+      + `but ${count} drafting calls in this window failed within a second`], JSON.stringify(outcome));
+    assert.equal(publishedFile(f, rolesPath), undefined);
+  }
+});
+
+test("a file that publishes drafting is kept when those calls work, and refused when most of them failed at once", async (t) => {
+  for (const { calls, refused } of [{ calls: [null, null, 300], refused: undefined }, { calls: [300, 400, null], refused: ["model-role-reliability: the file "
+    + "publishes drafting, but 2 of 3 drafting calls in this window failed within a second"] }]) {
+    const f = fixture(t);
+    oldRoles(f, { core: calls });
+    f.script("scripts/derive-model-role-reliability.mjs", siteRolesScript(rolesDerivation, rolesConsent, []));
+    const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+    assert.deepEqual(outcome.state === "staged" && outcome.notRefreshed, refused, JSON.stringify(outcome));
+    assert.equal(publishedFile(f, rolesPath) !== undefined, refused === undefined);
+  }
+});
+
+test("W1-T17762 criterion 3: a refused file by kind of work leaves the other files published", async (t) => {
+  const f = fixture(t);
+  oldRoles(f, { core: [300, 400] });
+  f.script("scripts/recon-model-roles.mjs", `console.log(JSON.stringify({ asOf: "${now}", days: 30, cells: {},
+    sources: [{ label: "core", files: 1, newestTs: "${now}" }, { label: "site", files: 0, newestTs: "" }] }));`);
+  const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+  assert.deepEqual(f.state.files.map(file => file.path), [fleetPath, callsPath, mergePath]);
+  assert.deepEqual(outcome.state === "staged" && outcome.notRefreshed, ["model-role-reliability: recon did not observe these ledgers: console, site"]);
+});
+
+test("a drafting count from a ledger that cannot be read in full refuses the file by kind of work", async (t) => {
+  const f = fixture(t);
+  oldRoles(f, { core: [300, 400] });
+  writeFileSync(join(f.input.ledgers.site, "ledger.20261220T000000Z.ndjson.gz"), "not a gzip file");
+  const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+  assert.match(JSON.stringify(outcome.state === "staged" && outcome.notRefreshed), /model-role-reliability: drafting calls: ledger read incomplete: ledger\.20261220/);
+  assert.equal(publishedFile(f, rolesPath), undefined);
+});
+
+test("W1-T17762 criterion 4: a changed consent stamp or derivation text refuses the file by kind of work", async (t) => {
+  for (const changed of [siteRolesScript(rolesDerivation, { by: "owner", at: now }), siteRolesScript(`${rolesDerivation} More.`, rolesConsent)]) {
+    const f = fixture(t);
+    oldRoles(f, { core: [300, 400] });
+    f.script("scripts/derive-model-role-reliability.mjs", changed);
+    const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+    assert.deepEqual(outcome.state === "staged" && outcome.notRefreshed,
+      ["model-role-reliability: derivation changed the published consent, source time or provenance"]);
+    assert.equal(publishedFile(f, rolesPath), undefined);
+  }
+});
+
+test("W1-T17762 criterion 5: a withheld model never appears in the file by kind of work", async (t) => {
+  const f = fixture(t);
+  oldRoles(f, { core: [300, 400] });
+  const withheld = (text: string) => namesWithheldModel(text, [withheldModelDigest("second")]);
+  cohorts(f, [cohortOf("good", 400, 300, 20)]);
+  const outcome = await runSiteAggregateRefresh(f.input, { ...f.deps, withheld });
+  assert.equal(outcome.state, "staged", JSON.stringify(outcome));
+  assert.deepEqual(JSON.parse(publishedFile(f, rolesPath)!.content).rows.map((row: { modelId: string }) => row.modelId), ["first"]);
 });
 
 test("the production site runner and site-token read report a missing write grant and a refusing parser", async (t) => {

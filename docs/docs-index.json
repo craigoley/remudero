@@ -140,6 +140,12 @@
       "grepHint": "Live fix preflight head move frequency"
     },
     {
+      "path": "docs/audits/followup-w1-t17463-head-moved-rate-48h.md",
+      "title": "Fix preflight head-moved rate, trailing 48 hours",
+      "summary": "",
+      "grepHint": "Fix preflight head-moved rate, trailing 48 hours"
+    },
+    {
       "path": "docs/audits/gardener-sealed-landing-last-test-hang-2026-12.md",
       "title": "Sealed-landing gardener final-test stall audit",
       "summary": "The final-test stall did not recur in eight matched runs, and its historical cause remains undetermined.",
@@ -192,6 +198,12 @@
       "title": "PR #5389 coverage-shard (1/4) failure — flake or regression? (W1-T4347)",
       "summary": "Scope: W1-T4347. Read-only forensic pass: one artifact, no source, script or test edited, no fix",
       "grepHint": "PR #5389 coverage-shard (1/4) failure — flake or regression? (W1-T4347)"
+    },
+    {
+      "path": "docs/audits/pr-status-stale-run-branch.md",
+      "title": "PR status of the stale run branch",
+      "summary": "Recon note for W1-T18234, 2026-12-23. The stale branch is `run-W1-T13375-1795413854633`, an earlier build of W1-T13375.",
+      "grepHint": "PR status of the stale run branch"
     },
     {
       "path": "docs/audits/recon-2026-07-21.md",
@@ -308,6 +320,12 @@
       "grepHint": "W1-T17015 authoritative record search"
     },
     {
+      "path": "docs/audits/w1-t17136-operator-transcript-recovery.md",
+      "title": "W1-T17136 operator transcript recovery",
+      "summary": "Run W1-T17136-1797865965368, run head 7633f0d58ee71f3d1b42bf2ff720e5d4fcb95691.",
+      "grepHint": "W1-T17136 operator transcript recovery"
+    },
+    {
       "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
       "title": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run",
       "summary": "GitHub records both cited Actions runs for PR #21229 as failures.",
@@ -416,6 +434,12 @@
       "grepHint": "Fix-round prompt assembly and learnings-selection hooks"
     },
     {
+      "path": "docs/diagnose-installer-stale-assertions.md",
+      "title": "Diagnose which assertions in the installer test files are stale and which are real installer regressions, before any expectation is edited",
+      "summary": "PR #23016's CI reported ten stale installer assertions across three files. The merge commit aligned those expectations with the intended CPU policy.",
+      "grepHint": "Diagnose which assertions in the installer test files are stale and which are real installer regressions, before any expectation is edited"
+    },
+    {
       "path": "docs/evidence-storage-policy.md",
       "title": "Bounded storage proposals, not deletion authority",
       "summary": "`node scripts/evidence-storage-policy.mjs --manifest /private/owned/storage-observation.json`",
@@ -456,6 +480,12 @@
       "title": "Causes of the two fix-round push failures",
       "summary": "Both rounds failed to land because Git rejected their force-with-lease pushes with",
       "grepHint": "Causes of the two fix-round push failures"
+    },
+    {
+      "path": "docs/fleet-standard.md",
+      "title": "The fleet standard",
+      "summary": "What every repository that Remudero manages must have. It is for whoever adds a repository, changes",
+      "grepHint": "The fleet standard"
     },
     {
       "path": "docs/forensics/README.md",
@@ -558,6 +588,12 @@
       "title": "Forensics: scripts/clock-shift.mjs",
       "summary": "Every measured fact, incident and design argument the comments in `scripts/clock-shift.mjs` used",
       "grepHint": "Forensics: scripts/clock-shift.mjs"
+    },
+    {
+      "path": "docs/forensics/codeql-file-access-to-http.md",
+      "title": "CodeQL `js/file-access-to-http`: the ten open alerts",
+      "summary": "This page classifies ten alerts of the CodeQL rule `js/file-access-to-http`. For each one it names",
+      "grepHint": "CodeQL `js/file-access-to-http`: the ten open alerts"
     },
     {
       "path": "docs/forensics/codex-subscription-notional-cost.md",
@@ -1076,6 +1112,12 @@
       "grepHint": "recovery-drill.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/refs-rmd-id-remote-acceptance-probe.md",
+      "title": "refs/rmd-id remote acceptance: sentinel push probe",
+      "summary": "Origin accepts a create-if-absent push to a throwaway `refs/rmd-id/` sentinel, and its delete, from the fleet App credential.",
+      "grepHint": "refs/rmd-id remote acceptance: sentinel push probe"
+    },
+    {
       "path": "docs/forensics/refs-rmd-id-write-permissions.md",
       "title": "refs/rmd-id write permissions by credential and lane",
       "summary": "Source inventory of reservation ref writers, their credential routes, and the limits of the recorded authorization evidence.",
@@ -1370,6 +1412,12 @@
       "grepHint": "Recover W1-T15798's CI shadow evidence and selector reproduction"
     },
     {
+      "path": "docs/forensics/w1-t15817-cause-ruling.md",
+      "title": "Why W1-T15817 has no public plan shard",
+      "summary": "Cause class: `ops-filed-and-merged`. The W1-T15817 shard is on the private ops catalog's",
+      "grepHint": "Why W1-T15817 has no public plan shard"
+    },
+    {
       "path": "docs/forensics/w1-t15817-ops-catalog-trace.md",
       "title": "Ops catalog trace for W1-T15817",
       "summary": "The W1-T15817 task record was found in the private `craigoley/remudero-ops` catalog.",
@@ -1386,6 +1434,12 @@
       "title": "W1-T15918 source task and producer/cache provenance",
       "summary": "Inspected on 2026-12-18 at worker HEAD and local `origin/main`",
       "grepHint": "W1-T15918 source task and producer/cache provenance"
+    },
+    {
+      "path": "docs/forensics/w1-t16099-original-failure.md",
+      "title": "W1-T16099 original executor timeout: command and output recovery",
+      "summary": "The original command and raw output of the 60-second executor timeout in run",
+      "grepHint": "W1-T16099 original executor timeout: command and output recovery"
     },
     {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",
@@ -1458,6 +1512,12 @@
       "title": "W1-T17164 task record on origin/main",
       "summary": "origin/main commit: `8b53587c658f66d0afc0b439e0a00497760c1449`",
       "grepHint": "W1-T17164 task record on origin/main"
+    },
+    {
+      "path": "docs/forensics/w1-t17175-recovery-reference.md",
+      "title": "W1-T17175 recovery reference",
+      "summary": "Read-only research. Follow-up run: W1-T17175-1797752913856 (checked head 3d03cdcb339c68b1c48d15e91cb8f43276928866).",
+      "grepHint": "W1-T17175 recovery reference"
     },
     {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
@@ -1652,6 +1712,24 @@
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
     },
     {
+      "path": "docs/recon/codeql-useless-assignment-to-local.md",
+      "title": "Alert inventory for js/useless-assignment-to-local",
+      "summary": "W1-T18219, written 2026-12-23 against source commit `8c69387422`.",
+      "grepHint": "Alert inventory for js/useless-assignment-to-local"
+    },
+    {
+      "path": "docs/recon/daemon-memory-census-loop-stall.md",
+      "title": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)",
+      "summary": "STATUS: recon only. This change adds this file and nothing else; no code, cadence or policy changes.",
+      "grepHint": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)"
+    },
+    {
+      "path": "docs/recon/direct-merge-update-failed-causes.md",
+      "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
+      "summary": "Read-only investigation. No code and no plan record changed.",
+      "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
+    },
+    {
       "path": "docs/recon/fact-history-memory.md",
       "title": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)",
       "summary": "STATUS: recon only. No `src/` file changes in this task, no production storage change and no cache release.",
@@ -1770,6 +1848,12 @@
       "title": "Review finding identity and anchor/category dedup across modules",
       "summary": "Finding receipts, cross-round lineage, fix-progress anchors and cross-task classes answer different identity questions.",
       "grepHint": "Review finding identity and anchor/category dedup across modules"
+    },
+    {
+      "path": "docs/recon/review-scope-open-pr-overlap.md",
+      "title": "Review-scope file overlap for PRs #22792 and #22874 (W1-T18657)",
+      "summary": "Read on 2026-12-24 (git reads at 13:07:11Z) from host `5a905ed758c9`.",
+      "grepHint": "Review-scope file overlap for PRs #22792 and #22874 (W1-T18657)"
     },
     {
       "path": "docs/recon/rmd-instance-registry-has-two-meanings.md",
@@ -2132,6 +2216,12 @@
       "grepHint": "W1-T16237 acceptance provenance"
     },
     {
+      "path": "docs/research/w1-t16336-original-failure.md",
+      "title": "W1-T16336 original failure: revision, environment and TAP record",
+      "summary": "The original shifted-heartbeat failure was observed by the W1-T14237 worker at revision `ad9f5904d575bb6f0240114dd3beffa5685a7c7f`. The worker kept only a one-…",
+      "grepHint": "W1-T16336 original failure: revision, environment and TAP record"
+    },
+    {
       "path": "docs/research/w1-t16365-task-record.md",
       "title": "W1-T16365 task-record retrieval",
       "summary": "W1-T16365 authoritative task record: `craigoley/remudero-ops`,",
@@ -2286,6 +2376,12 @@
       "title": "Staged worker MCP isolation",
       "summary": "This policy is default off: no production caller supplies `mcpIsolation` today. It changes neither",
       "grepHint": "Staged worker MCP isolation"
+    },
+    {
+      "path": "docs/worker-report.md",
+      "title": "Original Worker Report",
+      "summary": "Source run: W1-T16171-1797814396740",
+      "grepHint": "Original Worker Report"
     }
   ]
 }

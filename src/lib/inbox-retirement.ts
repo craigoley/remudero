@@ -82,7 +82,9 @@ export type InboxTerminalProof =
   | { kind: "merged-task"; taskId: string; repository: string; instance: string; number: number; url: string;
       state: "MERGED"; headRefName: string; headSha: string; mergeSha: string; body: string; credit: "trailer" | "run-branch";
       implementationCredit: true; paths: string[] }
-  | { kind: "plan-retirement"; taskId: string; repository: string; instance: string; commit: string; blob: string; retirement: string }
+  | { kind: "plan-retirement"; taskId: string; repository: string; instance: string; commit: string; blob: string; retirement: string;
+      /** W1-T13480: the task's own record proved it. Then `retirement` may also be a {@link TaskRecordClosure} no plan retirement has. */
+      byRecord?: true }
   | { kind: "handoff"; taskId: string; repository: string; instance: string; receiptId: string; runId: string;
       authority: "operator"; released: "verify-human"; proposalId: string }
   | { kind: "successor"; taskId: string; repository: string; instance: string; successorId: string; revision: string;
@@ -91,6 +93,8 @@ export interface InboxRetirementView {
   retirementId: string; snapshotKey: string; scope: { repository: string; instance: string; proposalId: string; taskId: string | null };
   proofId: string; reason: string; state: "retired" | "restored_for_review";
   proofKind: InboxTerminalProof["kind"];
+  /** W1-T13480: the task's own record says its work is over, so a hold left on that record keeps nothing open. */
+  finishedByRecord?: true;
 }
 export interface InboxLifecycleEvent {
   receipt: InboxDismissalReceipt;
@@ -104,6 +108,8 @@ export interface InboxLifecycleEvent {
   operator?: string;
   intentId?: string;
   mirrored?: boolean;
+  /** W1-T13480: the record that proved this no longer says so, so the ask is open again until the record does. */
+  recordReverted?: true;
 }
 export interface InboxGardenerEntry {
   digest: string; decision: string; reason: string;
@@ -112,6 +118,10 @@ export interface InboxGardenerEntry {
 export interface InboxGardenerStore {
   version: 1; scope: InboxGardenerScope; entries: Record<string, InboxGardenerEntry>; events: InboxLifecycleEvent[];
   cursor?: { generation: string; after: string };
+  /** W1-T13480: when the first pass listed the asks it would close by their tasks' records. */
+  recordsListedAt?: string;
+  /** W1-T18548: the same for the leftover release asks, whose own list came later. */
+  releasesListedAt?: string;
 }
 export type InboxGardenerStoreRead = { state: "observed"; store: InboxGardenerStore } | { state: "absent" } | { state: "unavailable"; reason: string };
 export const inboxGardenerPath = (stateDir: string): string => join(stateDir, "inbox-gardener.json");
@@ -136,20 +146,35 @@ export function mechanicalAskPurpose(p: RetirementProposal): MechanicalAskPurpos
  * reversibly") supersedes W1-T9284's no-backfill rule for finished tasks only: such an ask retires solely on a merged-task
  * or plan-retirement proof of ITS task, never on a handoff, a successor, a judge, or a related task's merge.
  */
-export type RetirementAsk = { kind: "mechanical"; taskId: string; purpose: MechanicalAskPurpose } | { kind: "finished-task"; taskId: string };
-const FINISHED_TASK_ASK = /^(?:verify-human|verify-human-automate|machine-judge):([A-Za-z0-9][A-Za-z0-9-]*)$/;
+export type RetirementAsk = { kind: "mechanical"; taskId: string; purpose: MechanicalAskPurpose } | { kind: "finished-task"; taskId: string; release?: true };
+const FINISHED_TASK_ASK = /^(verify-human|verify-human-automate|machine-judge|machine-judge-release):([A-Za-z0-9][A-Za-z0-9-]*)$/;
+/** W1-T18548: the ask that a refused release leaves behind (`refusedReleaseProposal`). It closes on its task's own record alone. */
+const RELEASE_ASK = "machine-judge-release";
 export function retirementAsk(p: RetirementProposal): RetirementAsk | undefined {
   const purpose = mechanicalAskPurpose(p);
   if (purpose) return { kind: "mechanical", taskId: purpose.taskId, purpose };
   // A producer-stamped mechanical purpose that no longer verifies is never re-read as a finished-task ask.
   if (p.automaticRetirement || typeof p.id !== "string") return undefined;
-  const taskId = FINISHED_TASK_ASK.exec(p.id)?.[1];
-  return taskId && taskId.length <= 160 ? { kind: "finished-task", taskId } : undefined;
+  const [, prefix, taskId] = FINISHED_TASK_ASK.exec(p.id) ?? [];
+  return taskId && taskId.length <= 160 ? { kind: "finished-task", taskId, ...(prefix === RELEASE_ASK ? { release: true as const } : {}) } : undefined;
+}
+/** W1-T13480: what a task's own record may say that leaves its human ask with nothing to decide. */
+export type TaskRecordClosure = "merged" | "done" | "retired" | "closed" | "withdrawn" | "released";
+const PLAN_RETIREMENTS: readonly string[] = ["retired", "closed", "withdrawn"];
+const RECORD_CLOSURES: readonly string[] = ["merged", "done", ...PLAN_RETIREMENTS, "released"];
+/** W1-T13480: read from the record alone. A hold keeps an unstarted task with a person, so a held task is not released; on
+ *  finished work it is a leftover. W1-T216 is a standing human check and never closes this way. */
+export function taskRecordClosure(task: Pick<InboxGardenerTaskFact, "id" | "status" | "verify" | "retirement" | "dispatch_hold">): TaskRecordClosure | undefined {
+  if (task.id === "W1-T216") return undefined;
+  if (task.status === "merged" || task.status === "done") return task.status;
+  if (task.status === "blocked" && task.retirement !== undefined && PLAN_RETIREMENTS.includes(task.retirement)) return task.retirement as TaskRecordClosure;
+  return task.status === "queued" && task.verify === "auto" && task.dispatch_hold !== true ? "released" : undefined;
 }
 export function validInboxTerminalProof(proof: InboxTerminalProof | undefined, scope: InboxGardenerScope, p: RetirementProposal): proof is InboxTerminalProof {
   const ask = retirementAsk(p);
   if (!ask || !proof || proof.taskId !== ask.taskId || proof.repository !== scope.repository || proof.instance !== scope.instance) return false;
   if (ask.kind === "finished-task" && proof.kind !== "merged-task" && proof.kind !== "plan-retirement") return false;
+  if (ask.kind === "finished-task" && ask.release && !(proof.kind === "plan-retirement" && proof.byRecord === true)) return false;
   if (proof.kind === "merged-task") {
     if (typeof proof.body !== "string" || typeof proof.headRefName !== "string") return false;
     const ownedBranch = new RegExp(`^run-${ask.taskId}-[0-9]+$`).test(proof.headRefName);
@@ -161,7 +186,7 @@ export function validInboxTerminalProof(proof: InboxTerminalProof | undefined, s
       /^[a-f0-9]{40}$/.test(proof.mergeSha) && (proof.credit === "trailer" ? trailer : proof.credit === "run-branch" && ownedBranch);
   }
   if (proof.kind === "plan-retirement") return /^[a-f0-9]{40}$/.test(proof.commit) && /^[a-f0-9]{40}$/.test(proof.blob) &&
-    ["retired", "closed", "withdrawn"].includes(proof.retirement);
+    (proof.byRecord ? ask.kind === "finished-task" && RECORD_CLOSURES.includes(proof.retirement) : PLAN_RETIREMENTS.includes(proof.retirement));
   if (ask.kind !== "mechanical") return false;
   const purpose = ask.purpose;
   if (proof.kind === "handoff") return proof.authority === "operator" && proof.released === "verify-human" && proof.proposalId === p.id && hash(proof.receiptId) && !!proof.runId;
@@ -282,9 +307,12 @@ export function inboxRetirementFor(read: InboxGardenerStoreRead, p: RetirementPr
     retirement.receipt.scope.taskId !== retirementAsk(p)?.taskId) return { unknown: "retirement proof or current mechanical purpose is unverified" };
   const restored = read.store.events.some(e => e.receipt.kind === "restore" && e.receipt.retirementId === retirement.receipt.id);
   const changed = inboxProposalRevision(p) !== retirement.proposalRevision || operatorIntent !== undefined && operatorIntent !== retirement.operatorIntent;
+  const reverted = retirement.recordReverted === true, byRecord = retirement.proof.kind === "plan-retirement" && retirement.proof.byRecord === true;
   return { retirementId: retirement.receipt.id, snapshotKey: retirement.receipt.snapshotKey, scope: retirement.receipt.scope,
-    proofId: retirement.proofId, proofKind: retirement.proof.kind, reason: restored ? "Operator restored this ask for review; the original terminal proof remains history" : changed ? "New operator or proposal input requires review after retirement" : retirement.reason,
-    state: restored || changed ? "restored_for_review" : "retired" };
+    proofId: retirement.proofId, proofKind: retirement.proof.kind, reason: restored ? "Operator restored this ask for review; the original terminal proof remains history" : changed ? "New operator or proposal input requires review after retirement"
+      : reverted ? "The task's own record no longer says its work is over, so this ask is open again" : retirement.reason,
+    state: restored || changed || reverted ? "restored_for_review" : "retired",
+    ...(byRecord && (retirement.proof as { retirement: string }).retirement !== "released" ? { finishedByRecord: true as const } : {}) };
 }
 
 /** CLI/write eligibility reads one owned lifecycle and one current thread population per operation. */

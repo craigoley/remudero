@@ -18,6 +18,11 @@ import type { Task } from "./plan.js";
 export const DISPATCH_FRONTIER_SUMMARY_STEP = "dispatch.frontier_summary";
 /** The `reason` of the row that names eligible tasks the pick left unpicked. Filter rows carry the filter's reason. */
 export const UNPICKED_REASON = "eligible-unpicked";
+/** W1-T18606: the `reason` of the row that names retired records whose status on disk is still open. The plan reader reads them as
+ *  `blocked`, so none starts or counts as waiting; the row only shows which records say two things. */
+export const RETIRED_STILL_OPEN_REASON = "retired-still-open";
+export const retiredStillOpenIds = (tasks: readonly Task[]): string[] =>
+  tasks.filter(task => task.retired_status !== undefined).map(task => task.id);
 
 export interface UnpickedEntry {
   readonly id: string;

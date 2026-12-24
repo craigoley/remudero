@@ -179,6 +179,8 @@ export function distanceRefreshCause(
 
 /** The gate that reads {@link WRITE_ONLY_LEDGER_BASELINE}. */
 export const WRITE_ONLY_LEDGER_GATE_SCRIPT = "scripts/write-only-ledger-step-ratchet.mjs";
+/** W1-T18529 — that gate's script and every file it imports. On the merged tree they are main's own as long as the PR edits none. */
+export const WRITE_ONLY_LEDGER_GATE_FILES: readonly string[] = [WRITE_ONLY_LEDGER_GATE_SCRIPT, "scripts/lib/argv.mjs", "scripts/lib/git.mjs"];
 
 /** W1-T15505 — is the write-only ledger step baseline the ONLY main change that refreshes this PR? Judged over every
  *  cause at once, because {@link distanceRefreshCause} names overlaps alone when there are some. An unread or cut list,
@@ -192,16 +194,25 @@ export function onlyWriteOnlyBaselineRefreshes(prFiles: readonly string[] | unde
   return causes.length > 0 && causes.every((f) => f === WRITE_ONLY_LEDGER_BASELINE);
 }
 
-/** W1-T17930 — is a main change to the PR's own files the only thing that refreshes it, leaving out the write-only ledger step
- *  baseline, whose gate the merged-tree check runs too (W1-T18270)? Any other refresh-relevant path beside the overlap, an
- *  edit to that gate's script when the baseline is one, an unread or cut list, or no other overlap at all answers no. */
+/** W1-T18476 — main's own CI runs these for every commit, so a passed PR that main changed them under is checked on the
+ *  merged tree and not sent through CI again (the operator's decision, 2026-12-23). A PR that edits one itself is not. */
+const CI_WORKFLOWS: ReadonlySet<string> = new Set([".github/workflows/ci.yml", ".github/workflows/ci-gate.yml"]);
+
+/** W1-T17930 — is everything that refreshes this PR a main change the merged-tree check judges: to the PR's own files, or to
+ *  the CI workflows (W1-T18476)? The write-only ledger step baseline may stand beside either, because that check runs its
+ *  gate too (W1-T18270), and with main's own edit to the gate's script it is a change of its own: the check runs that script
+ *  (W1-T18529). Any other refresh-relevant path, a PR that edits that script or a file it imports, a PR that edits a CI
+ *  workflow main changed, an unread or cut list, or no such change at all answers no. */
 export function onlyOwnFilesRefresh(prFiles: readonly string[] | undefined, base: BaseChangedFiles | undefined): boolean {
   if (prFiles === undefined || base === undefined) return false;
   const gated = base.files.includes(WRITE_ONLY_LEDGER_BASELINE);
-  if (gated && [...prFiles, ...base.files].includes(WRITE_ONLY_LEDGER_GATE_SCRIPT)) return false;
-  const rest = gated ? { ...base, files: base.files.filter((f) => f !== WRITE_ONLY_LEDGER_BASELINE) } : base;
-  if (distanceRefreshCause(0, prFiles, rest, Infinity).reason !== "distance-overlap") return false;
-  return distanceRefreshCause(0, prFiles, rest, Infinity, { pastOwnFilesBound: true }).reason === undefined;
+  if (prFiles.some((f) => WRITE_ONLY_LEDGER_GATE_FILES.includes(f))) return false;
+  const workflow = base.files.some((f) => CI_WORKFLOWS.has(f));
+  if (workflow && prFiles.some((f) => CI_WORKFLOWS.has(f))) return false;
+  const rest = { ...base, files: base.files.filter((f) => f !== WRITE_ONLY_LEDGER_BASELINE && !CI_WORKFLOWS.has(f)) };
+  const { reason } = distanceRefreshCause(0, prFiles, rest, Infinity);
+  if (reason === undefined) return workflow || (gated && base.files.includes(WRITE_ONLY_LEDGER_GATE_SCRIPT));
+  return reason === "distance-overlap" && distanceRefreshCause(0, prFiles, rest, Infinity, { pastOwnFilesBound: true }).reason === undefined;
 }
 
 /** W1-T9536 — the PR's own non-plan files (`undefined` when unread or cut short) and main's files

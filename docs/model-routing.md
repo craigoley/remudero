@@ -50,7 +50,8 @@ a trial; a dearer one raises one operator ask with both prices; one with no pric
 names each routed candidate Anthropic has retired. The rows are `model.successor.read`, `.refused` and
 `.alerted` with source `claude-docs`, and the last reading is `state/claude-release-watch.json`. When
 either page has no row for a routed lead, the whole reading is refused: a moved table never reads as
-"nothing new". Astra and Fable stay human-gated and are never reported as a release to trial.
+"nothing new". A model marked Legacy is read like any other. A row with a state word the watch does not know is recorded
+with `state: "unknown"` and starts nothing, and a page where no row has a known word is refused. Astra and Fable stay human-gated and are never reported as a release to trial.
 
 **A model a task waits for is noticed when it arrives.** Some Azure models are open to approved accounts only. The same
 daily read of the account's catalog compares it with `plan/wanted-models.yaml` in the private plan repository, where each
@@ -632,3 +633,8 @@ rule, and provider. Revert through the normal reviewed PR path if the routing ag
 material quality, terminal-success, capacity, or latency regression. Do not restart or recycle a
 daemon merely to change a mount policy; deployment remains governed by the established graceful
 lifecycle scripts.
+
+A new kind of rule is different: it takes effect at the daemon restart that brings its code. When the
+table holds a key the running code does not know, the daemon keeps the last table it understood and
+prints one `mounts.newer_than_code` row that names the key. The first table a process reads has
+nothing to fall back to: it loads without the unknown rule, and the row says `kept: false`.
