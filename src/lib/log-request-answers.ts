@@ -16,7 +16,7 @@ import { setPriority } from "node:os";
 import { automationRedactionViolation } from "./automation-action.js";
 import { clockFromMillisFn, type Clock } from "./clock.js";
 import {
-  LOG_REQUEST_MAX_BYTES, logRequestClass, logRequestGuide, parseLogRequest, renderLogAnswer, renderLogRefusal, type LogRequest, type LogRequestAnswer,
+  LOG_REQUEST_MAX_BYTES, LOG_REQUEST_NAME_RULE, logRequestClass, logRequestGuide, parseLogRequest, renderLogAnswer, renderLogRefusal, type LogRequest, type LogRequestAnswer,
 } from "./log-request.js";
 import { privateRecordsDestination, registryInstanceName, type EscalationRegistryRead } from "./plan-destination.js";
 import { ghMirrorApi, type GhJsonCall, type MirrorApi } from "./review-reasons-mirror.js";
@@ -113,9 +113,11 @@ export function logRequestInstanceNames(repo: string, registered?: string): stri
 
 const blobSha = (text: string): string => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e).slice(0, 2_000);
-const REQUEST_PATH = /^requests\/([a-z0-9][a-z0-9-]{2,60})\.json$/;
-const ANSWER_PATH = /^answers\/([a-z0-9][a-z0-9-]{2,60})\.md$/;
-const requestPath = (id: string): string => `requests/${id}.json`;
+/** Any file under requests/, so a name nobody can read is told so instead of being passed over. */
+const REQUEST_PATH = /^requests\/(.+?)(\.json)?$/s;
+const ANSWER_PATH = /^answers\/(.+)\.md$/s;
+const REQUEST_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{2,99}$/;
+const requestPaths = (id: string): string[] => [`requests/${id}.json`, `requests/${id}`];
 const seenPath = (id: string): string => `seen/${id}.json`;
 const answerPath = (id: string): string => `answers/${id}.md`;
 
@@ -241,15 +243,20 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     };
     const refusal = (id: string, why: string) => ({ id, why, page: renderLogRefusal(id, why, ports.clock.iso()) });
 
+    /** Files under requests/ that no daemon can take. Only core answers them, since the name says nothing about whose they are. */
+    const unreadable: string[] = [];
     const open = new Map([...files].sort((a, b) => a[0].localeCompare(b[0])).flatMap(([path, entry]) => {
-      const id = REQUEST_PATH.exec(path)?.[1];
-      return id === undefined || files.has(answerPath(id)) ? [] : [[id, entry] as const];
+      const [, id, json] = REQUEST_PATH.exec(path) ?? [];
+      if (id === undefined || files.has(answerPath(id))) return [];
+      const readable = json !== undefined && REQUEST_NAME.test(id);
+      if (!readable && ports.primary) unreadable.push(id);
+      return readable ? [[id, entry] as const] : [];
     }));
     for (const id of firstSeenMs.keys()) if (!open.has(id)) firstSeenMs.delete(id);
     for (const id of open.keys()) if (!firstSeenMs.has(id)) firstSeenMs.set(id, ports.clock.now());
 
     let waiting = false;
-    const refusals: Array<ReturnType<typeof refusal>> = [];
+    const refusals = unreadable.map((id) => refusal(id, `this file name cannot be used: ${LOG_REQUEST_NAME_RULE}`));
     const mine: OpenRequest[] = [];
     for (const [id, since] of firstSeenMs) {
       const entry = open.get(id)!;
@@ -340,7 +347,7 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
       return id === undefined || files.get(path)?.sha !== sha ? [] : [id];
     });
     if (done.length === 0) return;
-    const paths = done.flatMap((id) => [requestPath(id), seenPath(id), answerPath(id)]).filter((path) => files.has(path));
+    const paths = done.flatMap((id) => [...requestPaths(id), seenPath(id), answerPath(id)]).filter((path) => files.has(path));
     const commit = await branch.write(`log-requests: remove ${done.length} answered over a week ago`, Object.fromEntries(paths.map((path) => [path, null])));
     ports.log(LOG_REQUEST_CLEANED_STEP, { requests: done.length, files: paths.length, files_left: files.size - paths.length, commit });
   };
