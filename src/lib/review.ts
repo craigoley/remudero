@@ -20,7 +20,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { addAbortListener } from "node:events";
 import { createRequire } from "node:module";
 import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statfsSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { homedir, hostname, loadavg } from "node:os";
+import { setTimeout as timerSleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, isAbsolute, join, resolve, sep as pathSep } from "node:path";
 import { isTestRunner } from "./live-write-guard.js";
@@ -11771,9 +11772,100 @@ export interface ReviewTaskIdEvidence {
   baseDeclarations: TaskIdDeclaration[] | undefined;
 }
 
+/** W1-T11154: what the retries of a timed-out base read use; tests replace them. */
+export interface BaseReadRetryPorts {
+  clock: Clock;
+  /** Ends early, without throwing, when `signal` aborts. */
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  load1: () => number;
+  /** The median review length, or undefined with none measured. */
+  medianReviewMs: () => Promise<number | undefined>;
+  record: (row: Record<string, unknown>) => void;
+}
+
+const BASE_READ_RETRY_DEFAULTS: BaseReadRetryPorts = {
+  clock: systemClock,
+  sleep: (ms, signal) => timerSleep(ms, undefined, { signal }).catch(() => undefined), // it rejects only on an abort
+  load1: () => loadavg()[0]!,
+  medianReviewMs: measuredReviewMedianMs,
+  record: (row) => {
+    try {
+      appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), { run_id: "review-base-read", task_id: "SWEEP", step: "review.base_read_retry", ...row });
+    } catch (error) {
+      console.error(`review: a base read retry was not recorded: ${installFailure(error)}`);
+    }
+  },
+};
+
+/** The median review length in the live ledger, by the rule of daemon.ts's `medianReviewRunMs`. That module imports this
+ *  one, so a test holds the two equal. An unreadable ledger is no history, and is named on stderr. */
+async function measuredReviewMedianMs(): Promise<number | undefined> {
+  const started = new Map<string, number>(), lengths: number[] = [];
+  let unread: string | undefined;
+  for (const row of await readLedgerUnionRecords(proofStateDir().dir, { selectRotation: () => false, dedupe: false,
+    step: ["sweep.review_started", "review.posted"], onUnreadLive: (path) => { unread = path; } })) {
+    const at = Date.parse(String(row.ts));
+    if (row.step === "sweep.review_started") { started.set(String(row.pr_number), at); continue; }
+    const pr = /\/pull\/(\d+)$/.exec(String(row.pr_url))?.[1];
+    if (pr === undefined) continue;
+    const own = /^review-PR(\d+)-(\d{13})$/.exec(String(row.run_id));
+    const ms = at - (own?.[1] === pr ? Number(own[2]) : started.get(pr) ?? NaN);
+    started.delete(pr);
+    if (ms > 0 && row.review_reused !== true) lengths.push(ms);
+  }
+  if (unread !== undefined) console.error(`review: the median review length was not read: ${unread} is unreadable`);
+  if (unread !== undefined || lengths.length === 0) return undefined;
+  lengths.sort((a, b) => a - b);
+  const mid = lengths.length >> 1;
+  return lengths.length % 2 === 1 ? lengths[mid] : (lengths[mid - 1]! + lengths[mid]!) / 2;
+}
+
+const BASE_READ_RETRY_PHASE = "base-read-retry";
+/** How often a wait looks at the load: a 1-minute average says little new any sooner. */
+const BASE_READ_LOAD_CHECK_MS = 60_000;
+/** The longest a base read can take: three git calls (two listings and a batch), each killed at its own bound. */
+const BASE_READ_WORST_MS = 3 * (REVIEW_BASE_READ_GIT_TIMEOUT_MS + GIT_FETCH_KILL_GRACE_MS);
+
 /**
- * The daemon's async, bounded task-id evidence reads (#9644). A killed base read reads ids `unknown`, naming the
- * timeout, never a fabricated collision.
+ * W1-T11154: `read`, run again after each {@link ReviewGitTimeout}. The wait is the timed-out attempt's own time, doubled per
+ * attempt, and ends early once the load falls. A retry starts only within the median review length ({@link
+ * BaseReadRetryPorts.medianReviewMs}; with none measured, one retry) and while a worst-case read and a median review still
+ * fit in {@link REVIEW_LOCK_TTL_MS}. Out of budget or cancelled, the last timeout is thrown. The wait beats the review's
+ * heartbeat: a claim silent for {@link REVIEW_HEARTBEAT_SILENCE_FLOOR_MS} can be given to another run.
+ */
+async function retryTimedOutBaseRead<T>(read: () => Promise<T>, headRef: string | undefined, ports: Partial<BaseReadRetryPorts>): Promise<T> {
+  const { clock, sleep, load1, medianReviewMs, record } = { ...BASE_READ_RETRY_DEFAULTS, ...ports };
+  const signal = reviewLaneCancellation.getStore(), beat = runningReviewBeat.getStore(), firstAt = clock.now();
+  const claimEndsAt = Math.min(reviewLanePr.startedAtMs() ?? reviewLanePr.turnAtMs() ?? firstAt, firstAt) + REVIEW_LOCK_TTL_MS;
+  let medianMs: number | undefined;
+  for (let attempt = 1; ; attempt++) {
+    const attemptAt = clock.now();
+    try {
+      return await read();
+    } catch (error) {
+      if (!(error instanceof ReviewGitTimeout)) throw error;
+      const timedOutAt = clock.now(), elapsedMs = Math.max(1, timedOutAt - attemptAt), loadAtTimeout = load1();
+      if (attempt === 1) medianMs = await medianReviewMs();
+      const retryAt = timedOutAt + elapsedMs * 2 ** (attempt - 1);
+      const withinBudget = medianMs === undefined ? attempt === 1 : retryAt - firstAt < medianMs;
+      if (!withinBudget || retryAt + BASE_READ_WORST_MS + (medianMs ?? 0) > claimEndsAt) throw error;
+      let load = loadAtTimeout;
+      beat?.(BASE_READ_RETRY_PHASE);
+      for (let left = retryAt - clock.now(); left > 0 && load >= loadAtTimeout; left = retryAt - clock.now()) {
+        await sleep(Math.min(left, BASE_READ_LOAD_CHECK_MS), signal);
+        if (signal?.aborted) throw error;
+        load = load1();
+        beat?.(BASE_READ_RETRY_PHASE);
+      }
+      record({ attempt, timed_out_after_ms: elapsedMs, wait_ms: clock.now() - timedOutAt, load1: loadAtTimeout, retry_load1: load,
+        median_review_ms: medianMs ?? null, head_ref: headRef ?? null });
+    }
+  }
+}
+
+/**
+ * The daemon's async, bounded task-id evidence reads (#9644). A killed base read is retried ({@link
+ * retryTimedOutBaseRead}), then reads ids `unknown`, naming the timeout, never a fabricated collision.
  */
 export async function reviewTaskIdEvidenceAsync(
   diff: string,
@@ -11781,6 +11873,7 @@ export async function reviewTaskIdEvidenceAsync(
   headCheckoutDir: string | undefined,
   read?: Parameters<typeof taskIdOwnershipFindingsAsync>[5],
   runGit: AsyncGitBlobRunner = gitBlobRunnerAsync(headCheckoutDir ?? "."),
+  retry: Partial<BaseReadRetryPorts> = {},
 ): Promise<ReviewTaskIdEvidence> {
   const added = taskIdDeclarationsInDiff(diff).added;
   const i = ownershipEvidenceInputs(added, headRefName, headCheckoutDir);
@@ -11788,7 +11881,7 @@ export async function reviewTaskIdEvidenceAsync(
   if (added.length === 0 || !headCheckoutDir) return { ownership: i.done ? i.findings : undefined, baseDeclarations: undefined };
   let base: TaskIdDeclaration[];
   try {
-    base = await taskIdDeclarationsAtRefAsync(headCheckoutDir, "origin/main", runGit);
+    base = await retryTimedOutBaseRead(() => taskIdDeclarationsAtRefAsync(headCheckoutDir, "origin/main", runGit), headRefName, retry);
   } catch (error) {
     if (!(error instanceof ReviewGitTimeout)) throw error;
     return { ownership: unknownOwnership(added, `base-unreadable: ${error.message}`), baseDeclarations: [] };
@@ -16021,6 +16114,9 @@ export const REVIEW_HEARTBEAT_MIN_GAP_SAMPLE = 20;
 /** The `review.stood_down` reason a review writes when its reviewer checkout disappears under the judge. */
 export const REVIEWER_CHECKOUT_VANISHED_REASON = "reviewer-checkout-vanished";
 
+/** W1-T11154: the heartbeat {@link reviewHeartbeat} made last in this async context: the running review's own. */
+const runningReviewBeat = new AsyncLocalStorage<(phase: string) => boolean>();
+
 /** The heartbeat of one review run: writes a beat at every phase change, and for an unchanged phase (streamed judge output)
  *  at most once per {@link REVIEW_HEARTBEAT_MIN_INTERVAL_MS}. `write` appends one ledger row; `nowMs` reads the clock. */
 export function reviewHeartbeat(
@@ -16029,7 +16125,7 @@ export function reviewHeartbeat(
 ): (phase: string) => boolean {
   let lastPhase: string | undefined;
   let lastAt = Number.NEGATIVE_INFINITY;
-  return (phase: string): boolean => {
+  const beat = (phase: string): boolean => {
     const at = nowMs();
     if (phase === lastPhase && at - lastAt < REVIEW_HEARTBEAT_MIN_INTERVAL_MS) return false;
     lastPhase = phase;
@@ -16037,6 +16133,8 @@ export function reviewHeartbeat(
     write({ step: REVIEW_HEARTBEAT_STEP, run_id: identity.runId, pr_number: identity.prNumber, head_sha: identity.headSha, phase });
     return true;
   };
+  runningReviewBeat.enterWith(beat);
+  return beat;
 }
 
 /** One pass over the claim history: each run's newest beat per head, the runs that settled their claim (and those that
