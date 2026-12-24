@@ -13,7 +13,7 @@ import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { createHash } from "node:crypto";
-import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationRecords } from "./ledger-union.js";
+import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { machineShardFilingRefusal, machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
 import { retirementReopensAt, type RetirementDated } from "./mechanical-rulings.js";
 import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
@@ -254,25 +254,35 @@ function sweepRowsCutTo(fields: readonly string[] | undefined, rows: Array<Recor
     : Object.fromEntries(["step", ...fields].flatMap((field) => row[field] === undefined ? [] : [[field, row[field]]])));
 }
 
+/** W1-T17862: takes the union's rows one by one, cuts each and keeps it once. The archives' rows come cut and the live file's
+ *  whole, so a replay is only seen once both are cut; the union then keeps no row of its own. */
+function cutRowCollector(fields: readonly string[]): { rows: LedgerRecord[]; take: (row: Record<string, unknown>) => false } {
+  const rows: LedgerRecord[] = [];
+  const sameTime = new Map<unknown, LedgerRecord[]>();
+  return { rows, take: (whole) => {
+    const row = sweepRowsCutTo(fields, [whole])[0] as LedgerRecord;
+    const kept = sameTime.get(row.ts);
+    if (kept?.some((other) => JSON.stringify(other) === JSON.stringify(row))) return false;
+    if (kept === undefined) sameTime.set(row.ts, [row]);
+    else kept.push(row);
+    rows.push(row);
+    return false;
+  } };
+}
+
 /** The ledger union the ladder reads: `steps` plus the kind's own receipt and escalation rows. Archived rotations come
  *  from {@link ladderRotationDigests}; an injected hook replaces them, and `null` parses every archive and keeps whole rows. */
 export function readLadderRecords(stateDir: string, kind: LadderKind, steps: readonly string[] = ["sweep.disposed"],
   rotationRecords?: LedgerRotationHook | null): LedgerRecord[] {
   const step = [...new Set([...steps, kind.receiptStep, kind.escalatedStep, PR_TERMINAL_STEP])];
   const hook = rotationRecords === undefined ? ladderRotationDigests(stateDir, step, undefined, kind.sweepFields) : rotationRecords;
-  // The live file is cut the same way before the union drops replays, so a row found there and in an archive is still one row.
-  const liveRecords = (path: string): LedgerRotationRecords => {
-    const tornLines: string[] = [];
-    const live = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete: true, selectRotation: () => false, onTorn: (line) => void tornLines.push(line) });
-    if (live.unread.includes(path)) throw new Error(`${path} is unreadable`);
-    return { rows: sweepRowsCutTo(kind.sweepFields, live.rows), torn: live.torn, tornLines };
-  };
+  const cut = hook === null || kind.sweepFields === undefined ? undefined : cutRowCollector(kind.sweepFields);
   const read = readLedgerUnionRecordsSync(stateDir, {
     step, requireArchives: true, refuseIncomplete: true, ...(hook === null ? {} : { rotationRecords: hook }),
-    ...(hook === null || kind.sweepFields === undefined ? {} : { liveRecords }),
+    ...(cut === undefined ? {} : { dedupe: false, where: cut.take }),
   });
   if (!read.ok) throw new Error(`${kind.stem} ledger union unreadable: ${read.unread.join(", ") || "missing or incomplete rotations"}`);
-  return read.rows as LedgerRecord[];
+  return cut?.rows ?? read.rows as LedgerRecord[];
 }
 
 export function readLadderPlan(repoRoot: string, kind: LadderKind, opsPlan?: Plan): CiFrictionPlanState {
