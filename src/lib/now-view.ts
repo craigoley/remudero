@@ -24,6 +24,7 @@ import {
   computeBoardSnapshot,
   createRecentActivityCache,
   feedRecentActivity,
+  savedRecentActivity,
   recentActivityEntries,
   type BoardRow,
   isBlockedRow,
@@ -1154,6 +1155,8 @@ export function createNowView(opts: NowViewOptions): {
   prepare(ctx: NowViewContext, more: () => boolean): boolean;
   stages(ctx: NowViewContext): Record<string, number> | undefined;
   legacy(key: string, now: number, view: unknown): NowShadowLegacy | undefined;
+  /** W1-T18574: saves each held board's fold, for the lane that is about to sleep. */
+  save(): void;
   /** W1-T9403: each held board projection, by instance: the rows it keeps and their source bytes. */
   heldSizes(): Record<string, { rows: number; keptBytes?: number; entries?: number; bytes?: number; unsized?: string; unit?: string; bytes_basis?: string }>;
   perInstance: true;
@@ -1526,6 +1529,8 @@ export function createNowView(opts: NowViewOptions): {
             const g = held.get(name);
             if (g?.feed) feedRecentActivity(g.feed, g.recent, fresh);
           },
+          // W1-T18574: the feed is folded from the same rows, so it is saved and resumed with them.
+          resume: { code: savedRecentActivity.code(), save: () => savedRecentActivity.save(held.get(name)!.recent), load: (saved) => savedRecentActivity.load(held.get(name)!.recent, saved) },
         });
         h = { db: b.db, board, opsMemo: createOpsProjectionMemo(), recent: createRecentActivityCache(), generation: -1, planKey: b.keys.plan, githubKey: b.keys.github, gateway: b.gateway!, at: b.now, healthAt: Number.NEGATIVE_INFINITY, decisionsKey: b.keys.decisions };
         held.set(name, h);
@@ -1762,6 +1767,9 @@ export function createNowView(opts: NowViewOptions): {
     stages(ctx) {
       const out = Object.assign({}, ...ctx.instances.map(({ state }) => ran.get(state.instance) ?? {})) as Record<string, number>;
       return Object.keys(out).length > 0 ? out : undefined;
+    },
+    save() {
+      for (const h of held.values()) h.board.save();
     },
     heldSizes() {
       const maps = { instances: byName, "held-state": held, "legacy-memo-index": legacyMemos, "retention-signatures": retentionReported,

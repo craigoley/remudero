@@ -6,7 +6,7 @@
  */
 // Why: the "Option A" narrow-scope decision — docs/forensics/board.md#file-header
 
-import { recentEntryFromLine, recentRunId, RECENT_ACTIVITY_HISTORY_CAP, RECENT_ACTIVITY_VERBS, type RecentActivityEntry } from "./recent-projection.js";
+import { recentEntryCode, recentEntryFromLine, recentRunId, RECENT_ACTIVITY_HISTORY_CAP, RECENT_ACTIVITY_VERBS, type RecentActivityEntry } from "./recent-projection.js";
 export { RECENT_ACTIVITY_VERBS } from "./recent-projection.js";
 export type { RecentActivityEntry, RecentActivityVerb } from "./recent-projection.js";
 import type { ServerResponse } from "node:http";
@@ -931,6 +931,16 @@ export interface RecentActivityCache {
 export function createRecentActivityCache(): RecentActivityCache {
   return { state: { scannedLines: 0, entries: [], prByRun: new Map(), ledgerTail: createLedgerTailCache() } };
 }
+
+/** W1-T18574: what the feed carries between rows, and the text of the code that folds it, for a caller that saves its fold. */
+export const savedRecentActivity = {
+  code: (): string => [feedRecentActivity, appendRecentCandidate, recentCandidateIdentity, decoratePrTitle, recentEntryCode(), ...OPERATOR_ACTION_STEPS].join("\n"),
+  save: ({ state }: RecentActivityCache): unknown => ({ entries: state.entries, prByRun: state.prByRun, retainedCandidates: state.retainedCandidates }),
+  /** The plan it was fed under is unknown here, so the first feed replays its candidates against the plan of that read. */
+  load({ state }: RecentActivityCache, saved: unknown): void {
+    Object.assign(state, saved as Pick<RecentActivityState, "entries" | "prByRun" | "retainedCandidates">, { plan: new WeakRef({}) });
+  },
+};
 
 /** Decorate via prByRef, never gate entries (W1-T184). Missing titles stay silent;
  *  readFailed marks githubUnavailable so outages remain visible (W1-T181). */
