@@ -16,6 +16,7 @@ import {
   runFixRung as runFixRungFromModule,
   fixCommand as fixCommandFromModule,
   fixCommandHelpers,
+  prePushStandDown,
   type FixCommandHost,
   type FixRungOptions,
   type ReachableRemedyFileInput,
@@ -3109,6 +3110,7 @@ import {
   runStepsAsync,
   runStepsSync,
   step,
+  type PushExecAsync,
   type PushRunBranchAsyncOpts,
   type Steps,
 } from "./lib/git-push.js";
@@ -10735,7 +10737,18 @@ export async function pushFixRound(
     throw new FixRoundPushError("run-error", { text, censuses: ["merged-tree-typecheck"], offeredBaselines: [] }, text);
   }
   const capture = deps.capture ?? worktreeGitCaptureAsync(wt);
-  const push = deps.exec ?? worktreePushExecAsync(wt);
+  // W1-T14234: asked last, after the typecheck above and the pre-push gate inside the push, which can outlast the PR.
+  let standDownRefusal: string | undefined;
+  const refuseClosedPr = async (): Promise<void> => {
+    const reason = await prePushStandDown.getStore()?.(expectedHeadSha);
+    if (reason === undefined) return;
+    standDownRefusal = `nothing was pushed: ${reason}`;
+    throw new Error(standDownRefusal);
+  };
+  const { exec } = deps;
+  const push: PushExecAsync = exec === undefined
+    ? worktreePushExecAsync(wt, { push: async (...args) => { await refuseClosedPr(); return hostWorktreeGitAsync(...args); } })
+    : async (...args) => { await refuseClosedPr(); return exec(...args); };
   const ownedSessionGuard = deps.ownedSessionGuard;
   let sessionGuardRefusal: string | undefined;
   try {
@@ -10793,6 +10806,9 @@ export async function pushFixRound(
   } catch (err) {
     if (sessionGuardRefusal !== undefined) {
       throw new FixRoundPushError("run-error", { text: sessionGuardRefusal, censuses: ["operator-session-push-guard"], offeredBaselines: [] }, sessionGuardRefusal);
+    }
+    if (standDownRefusal !== undefined) { // a refusal, so the prechecked push never re-applies it as a lost lease
+      throw new FixRoundPushError("run-error", { text: standDownRefusal, censuses: ["pull-request-open"], offeredBaselines: [] }, standDownRefusal);
     }
     if (err instanceof LanePushForeignHeadError && priorHeadSha === undefined) throw err;
     // An unreadable remote simply is not the expected head, so its failure reads as no head at all.
