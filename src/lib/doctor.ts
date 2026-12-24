@@ -919,6 +919,8 @@ export interface DoctorInputs {
   /** W1-T12074: the host pieces read by {@link readHostPieces}. Absent ⇒ the host-pieces check is not
    *  added, so a caller that has not measured the host adds no check. */
   hostPieces?: HostPieceReading;
+  /** True only when the caller looked and found no rotated ledger. See {@link isNewMachine}. */
+  noRotatedLedger?: boolean;
   launchdServices?: readonly LaunchdServiceReading[];
 }
 
@@ -1237,14 +1239,47 @@ export function judgeHostPieces(reading: HostPieceReading): Check {
   };
 }
 
+/**
+ * A machine no daemon has ever run on: no `daemon.` row, no rotated ledger, and not one host piece installed. Other rows
+ * do not count, because every `rmd` command, this one included, writes its own before the ledger is read.
+ * INVARIANT: all three, never fewer. A host that lost its pieces keeps its daemon rows (the 2026-11-10 deletion), and a
+ * host that lost its ledger keeps its pieces, so each still FAILs.
+ * FALSIFIER: test/deploy/doctor-tells-a-new-machine-from-a-broken-host.test.ts.
+ */
+export function isNewMachine(inputs: Pick<DoctorInputs, "ledgerLines" | "noRotatedLedger" | "hostPieces">): boolean {
+  const pieces = inputs.hostPieces;
+  return inputs.noRotatedLedger === true && pieces !== undefined && pieces.checked > 0 && pieces.missing.length === pieces.checked &&
+    !inputs.ledgerLines.some((line) => typeof line.step === "string" && line.step.startsWith("daemon."));
+}
+
+/** The two checks a new machine cannot pass yet, as WARNs that say what to do. Still a finding, never an OK. */
+function judgeNewMachine(ledger: Check, reading: HostPieceReading): { ledger: Check; hostPieces: Check } {
+  return {
+    ledger: {
+      ...ledger,
+      verdict: "WARN",
+      measured: "no daemon has ever run here",
+      detail: "expected on a new machine: `rmd init`, then `rmd run-task <task-id>`, need no daemon. If one has run here, the state root is wrong or gone",
+    },
+    hostPieces: {
+      ...judgeHostPieces(reading),
+      verdict: "WARN",
+      measured: `0 of ${reading.checked} installed`,
+      detail: "needed only on a machine that runs the fleet as a service: docs/operator-guide.md#first-run-host-commissioning",
+    },
+  };
+}
+
 /** Assemble every check from already-measured inputs. Pure — no I/O — so the whole check list,
  *  every verdict combination and the exit-code mapping are testable with no filesystem or daemon. */
 export function buildDoctorReport(inputs: DoctorInputs): DoctorReport {
   const ledger = readLedgerAgeMs(inputs.ledgerLines, inputs.nowMs);
   const lastDispatchAgeMs = inputs.dispatchSinceMs;
   const sweepRows = readSweepPassSummaryTimestamps(inputs.ledgerLines);
+  const ledgerFreshness = judgeLedgerFreshness(ledger.ageMs, ledger.boundMs);
+  const fresh = inputs.hostPieces !== undefined && isNewMachine(inputs) ? judgeNewMachine(ledgerFreshness, inputs.hostPieces) : undefined;
   const checks: Check[] = [
-    judgeLedgerFreshness(ledger.ageMs, ledger.boundMs),
+    fresh?.ledger ?? ledgerFreshness,
     judgeDispatchStall(inputs.candidateCount, inputs.dispatchSinceMs, inputs.dispatchBoundMs, inputs.dispatchBoundDerivation),
     judgeRepairStall(inputs.repairDisposedCount ?? 0, inputs.repairDispatchSinceMs, inputs.repairDispatchBoundMs, inputs.repairDispatchBoundDerivation),
     judgeDispatchStarvation(readCurrentRunAlivePhases(inputs.ledgerLines)),
@@ -1263,7 +1298,7 @@ export function buildDoctorReport(inputs: DoctorInputs): DoctorReport {
     judgeProviderCapacityReadable(inputs.providerCapacity ?? []),
     judgeCashSpendability(inputs.cashSpendability),
     ...judgeLaunchdServices(inputs.launchdServices ?? []),
-    ...(inputs.hostPieces === undefined ? [] : [judgeHostPieces(inputs.hostPieces)]),
+    ...(inputs.hostPieces === undefined ? [] : [fresh?.hostPieces ?? judgeHostPieces(inputs.hostPieces)]),
   ];
   const worst = worstVerdict(checks);
   return { checks, worst, exitCode: exitCodeFor(worst), text: renderDoctor(checks) };
