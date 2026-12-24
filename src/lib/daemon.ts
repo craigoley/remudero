@@ -11438,8 +11438,9 @@ export async function runDaemon(
         // W1-T18393: so does a stop for missing data, once the ledger has released that very run. A daemon that stays up for days
         // would otherwise hold the task until its next restart.
         // W1-T18537: and so does a stop for more files, once the record declares them.
+        // W1-T18774: and so does a finished build that could not open, once the record replaced the proof that stopped it.
         const hold = independentFailureBlocksThisRun.get(taskId);
-        if ((hold?.verdict === EXTERNAL_DATA_VERDICT || release?.evidence === "scope_granted") &&
+        if ((hold?.verdict === EXTERNAL_DATA_VERDICT || release?.evidence === "scope_granted" || release?.evidence === "proof_corrected") &&
           hold?.runId !== undefined && release?.blockingRunId === hold.runId) {
           independentFailureBlocksThisRun.delete(taskId);
         }
