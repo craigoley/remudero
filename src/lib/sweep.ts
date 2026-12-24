@@ -18080,7 +18080,7 @@ function stallRemedyMount(remedy: NonNullable<FixDispatchEvidence["stallRemedy"]
 
 /** W1-T12710: open an acceptance amendment proposal for a stalled criterion through the refusal-amendment writer. */
 async function proposeStallAmendment(pr: OpenPrView, criterion: string, rounds: number, approaches: readonly string[],
-  ledgerLines: readonly Record<string, unknown>[], deps: Pick<SweepDeps, "draftRefusalAmendments" | "readTaskContractRevision">,
+  ledgerLines: readonly Record<string, unknown>[], deps: Pick<SweepDeps, "draftRefusalAmendments">,
 ): Promise<{ ok: true; prUrl?: string } | { ok: false; reason: string }> {
   if (!criterion.startsWith("review:")) return { ok: false, reason: "a CI check is not an acceptance criterion" };
   if (!deps.draftRefusalAmendments) return { ok: false, reason: "no amendment writer is wired" };
@@ -18095,7 +18095,6 @@ async function proposeStallAmendment(pr: OpenPrView, criterion: string, rounds: 
     `as written at this head. Approaches that did not work: ${approaches.join(" | ")}`).slice(0, 2000);
   try {
     const [result] = await deps.draftRefusalAmendments([{ taskId, runId: `stall-${pr.prNumber}@${pr.headSha}`, reportExcerpt: detail,
-      contractRevision: deps.readTaskContractRevision?.(taskId),
       refusals: [{ criterion: index + 1, refusalClass: "proof-unexecutable-at-head", detail }] }]);
     if (result && ["drafted", "deduped", "waiting", "already_flagged"].includes(result.outcome)) return { ok: true, prUrl: result.prUrl };
     return { ok: false, reason: `the amendment writer answered ${result?.outcome ?? "nothing"}${result?.error ? `: ${result.error}` : ""}` };
@@ -18121,7 +18120,7 @@ function observeParkedPr(pr: OpenPrView, redChecks: readonly string[], dispositi
  * `fix.stall_remedy` row. After every remedy, no round runs for it until the operator answers.
  */
 async function takeStallRemedy(pr: OpenPrView, ledgerLines: readonly Record<string, unknown>[], policy: SweepPolicy,
-  deps: Pick<SweepDeps, "ledgerPath" | "runId" | "appendLine" | "escalate" | "draftRefusalAmendments" | "readTaskContractRevision" | "dryRun" | "parkedPr" | "now" | "actionable">,
+  deps: Pick<SweepDeps, "ledgerPath" | "runId" | "appendLine" | "escalate" | "draftRefusalAmendments" | "dryRun" | "parkedPr" | "now" | "actionable">,
   readOpenEscalations: () => Promise<OpenIssue[]>,
 ): Promise<{ kind: "dispatch"; stallRemedy?: NonNullable<FixDispatchEvidence["stallRemedy"]> } | { kind: "hold"; reason: string }> {
   if (deps.dryRun) return { kind: "dispatch" };
