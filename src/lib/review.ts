@@ -10149,7 +10149,7 @@ export function parseReviewerVerdicts(text: string, count: number): (boolean | u
   return semantic;
 }
 
-/** Backstop clause length (the review-findings.ts budget; W1-T2263, W1-T11209). */
+/** BACKSTOP: clause length cap (the review-findings.ts budget; W1-T2263, W1-T11209). */
 export const REVIEWER_CLAUSE_MAX_CHARS = 500;
 export const CLAUSE_CUT_RE = / \[…clause cut at (\d+) of (\d+) chars\]$/;
 
