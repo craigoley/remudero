@@ -11426,12 +11426,15 @@ export async function runDaemon(
       // Queue starvation. A queue that has run OUT of dispatchable work was indistinguishable in the ledger
       // from one quietly healthy between tasks: both emitted only an idle row. Starved means zero dispatchable
       // and at least one task filtered by a recoverable class. Already-merged, verify-not-auto and retired are
-      const idleTally = idleReasons.snapshot();
+      // W1-T18488: a task whose own pull request is open is in review, whatever an earlier run of it left behind, so it holds
+      // nothing back. Only this count leaves it out: the idle rows and every pick still see it.
+      const declined = idleReasons.all();
+      const holdsQueue = (ids: readonly string[]) => bucketFromIds(ids.filter((id) => deps.isOpenPr?.(id) === undefined));
       const starvationCensus: StarvationCensus = {
-        circuitBroken: bucketFromIds(circuitBrokenThisTick),
-        blocked: idleTally.blocked,
-        unmetDeps: idleTally["unmet-deps"],
-        retired: idleTally.retired,
+        circuitBroken: holdsQueue(circuitBrokenThisTick),
+        blocked: holdsQueue(declined.blocked),
+        unmetDeps: holdsQueue(declined["unmet-deps"]),
+        retired: bucketFromIds(declined.retired),
       };
       const starved =
         starvationCensus.circuitBroken.count > 0 ||
