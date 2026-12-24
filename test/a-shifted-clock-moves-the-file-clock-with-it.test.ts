@@ -37,6 +37,12 @@ function underShift(days: number, dir: string, body: string): Record<string, unk
   return JSON.parse(stdout) as Record<string, unknown>;
 }
 
+/** The host's real clock, read by a child no preload reaches, so a suite run under a shift still measures against it. */
+function realNow(): number {
+  const { NODE_OPTIONS: _options, FK_SHIFT_DAYS: _days, ...env } = process.env;
+  return Number(execFileSync(process.execPath, ["-p", "Date.now()"], { encoding: "utf8", env }));
+}
+
 function freshDir(): string {
   return mkdtempSync(join(tmpdir(), "rmd-shifted-file-clock-"));
 }
@@ -138,21 +144,34 @@ test("a time WRITTEN with the shifted clock reads back as that same instant, not
   }
 });
 
-test("bigint stats are left alone on the real clock, and a missing path still reads undefined", () => {
+test("W1-T17723 a bigint stat is shifted like a number stat, and a missing path still reads undefined", () => {
   const dir = freshDir();
-  const before = Date.now();
+  const before = realNow();
   const out = underShift(
     1,
     dir,
     [
       `const f = DIR + "/probe.txt";`,
       `writeFileSync(f, "x");`,
-      `out.bigint = Number(statSync(f, { bigint: true }).mtimeMs);`,
-      `out.missing = statSync(DIR + "/absent", { throwIfNoEntry: false }) === undefined;`,
+      `const n = statSync(f), b = statSync(f, { bigint: true });`,
+      `out.numberMtime = n.mtimeMs;`,
+      `out.bigMtime = Number(b.mtimeMs);`,
+      `out.bigMtimeDate = b.mtime.getTime();`,
+      `out.bigAtime = Number(b.atimeMs); out.bigCtime = Number(b.ctimeMs); out.bigBirth = Number(b.birthtimeMs);`,
+      `out.nsOverMs = Number(b.mtimeNs / 1_000_000n) - Number(b.mtimeMs);`,
+      `out.nsAhead = Number(b.mtimeNs / 1_000_000n);`,
+      `out.promisesBig = Number((await fsp.stat(f, { bigint: true })).mtimeMs);`,
+      `out.lstatBig = Number(lstatSync(f, { bigint: true }).ctimeMs);`,
+      `const h = await fsp.open(f, "r"); out.fileHandleBig = Number((await h.stat({ bigint: true })).mtimeMs); await h.close();`,
+      `out.missing = statSync(DIR + "/absent", { throwIfNoEntry: false, bigint: true }) === undefined;`,
     ].join("\n"),
   );
-  const after = Date.now();
-  assertAhead("a bigint stat", out.bigint, before, after, 0);
+  const after = realNow();
+  for (const key of ["bigMtime", "bigMtimeDate", "bigAtime", "bigCtime", "bigBirth", "nsAhead", "promisesBig", "lstatBig", "fileHandleBig"]) {
+    assertAhead(`a bigint stat (${key})`, out[key], before, after, 1);
+  }
+  assert.ok(Math.abs((out.bigMtime as number) - (out.numberMtime as number)) < 5_000, "the bigint and number forms agree on the shifted time");
+  assert.equal(out.nsOverMs, 0, "the nanosecond field moves by the same amount as the millisecond field");
   assert.equal(out.missing, true, "throwIfNoEntry: false must still return undefined through the wrapper");
 });
 
