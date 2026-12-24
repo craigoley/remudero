@@ -100,8 +100,10 @@ test("a conflicted PR held by an owner never records dispatching and names the c
       assert.doesNotMatch(String(held.row.reason), /\bdispatching\b/, String(held.row.reason));
       assert.match(String(held.row.reason), /NOT DISPATCHED this pass: fix checkout claim declined/);
       assert.match(String(held.row.reason), /cause owner-held:/);
-      assert.equal(held.row.blocker, "escalated");
-      assert.equal(held.row.blocker_owner, "NONE");
+      // W1-T17721: nobody was told, so the lane that will retry still owns the wait.
+      assert.equal(held.row.blocker, "conflict");
+      assert.equal(held.row.blocker_owner, "conflict-rebase");
+      assert.equal(typeof held.row.next_retry_at, "string");
       assert.equal(held.row.dispatch_held, "fix_claim_decline");
     }
   } finally {
@@ -127,7 +129,9 @@ test("the claim-decline hold lifts once the declined owner worktree is gone, and
 });
 
 test("finalBlocker routes a held dispatch to escalated, below a strikes-exhausted ruling", () => {
-  assert.equal(finalBlocker("conflict", { dispatchHeld: true }), "escalated");
+  assert.equal(finalBlocker("conflict", { dispatchHeld: "escalated" }), "escalated");
+  assert.equal(finalBlocker("conflict", { dispatchHeld: "retry" }), "conflict");
+  assert.equal(finalBlocker("conflict", { dispatchHeld: "live-ci" }), "awaiting-ci");
   assert.equal(finalBlocker("conflict", {}), "conflict");
-  assert.equal(finalBlocker("conflict", { dispatchHeld: true, strikesExhausted: true }), "strikes-exhausted");
+  assert.equal(finalBlocker("conflict", { dispatchHeld: "escalated", strikesExhausted: true }), "strikes-exhausted");
 });

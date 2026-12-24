@@ -262,10 +262,8 @@ async function resumeOrphan(t: TestContext, origin: ReturnType<typeof gitRemote>
           if (base !== undefined) proofCalls++;
           return { status: 5, stdout: "verdict:    executed_stale\ncause:      the proof passes at the merge base" };
         },
-        externalWaitFreshness: () => options.yieldAfterGate && gateCompleted ? {
-          stale: true, oldSha: "a".repeat(40), newSha: "b".repeat(40),
-          changes: [{ sha: "b".repeat(40), subject: "fix: refresh daemon", files: ["src/lib/daemon.ts"] }],
-        } : undefined,
+        // W1-T18536: a finished build is stopped only by a container recycle.
+        externalWaitRecycle: () => options.yieldAfterGate && gateCompleted ? "container recycle" : undefined,
         preopenGate: async (cwd) => {
           gateCompleted = true;
           gateSpawns.push(prompts.length);
@@ -296,11 +294,11 @@ async function resumeOrphan(t: TestContext, origin: ReturnType<typeof gitRemote>
   assert.equal(rows().find((row) => row.step === "run.freshness_handoff")?.resume_phase, "preopen", "the daemon carries the phase at boot");
   if (options.yieldAfterGate) {
     const receipt = pendingWorkerBoundaryHandoffs(history()).get(TASK);
-    assert.ok(receipt, "a freshness yield replaces the orphan receipt with its pushed checkpoint");
+    assert.ok(receipt, "a recycle yield replaces the orphan receipt with its pushed checkpoint");
     assert.equal(receipt.resumePhase, "preopen", "yielding before PR-open must not restart implementation next time");
     assert.equal(origin.remote.git("rev-parse", receipt.branch), receipt.headSha, "the replacement receipt names its exact remote head");
     assert.ok(rows().some((row) => row.step === "verdict" && row.reason === "freshness_yield" && row.resume_phase === "preopen"));
-    assert.equal(proofCalls, 0, "the freshness boundary yields before the opener");
+    assert.equal(proofCalls, 0, "the boundary yields before the opener");
     assert.equal(prCreates, 0);
     return;
   }
@@ -317,7 +315,7 @@ test("W1-T10896: pre-open resume still repairs a failed gate before checking pro
   await resumeOrphan(t, origin, node.rawLines(), { repair: true });
 });
 
-test("W1-T10896: a freshness yield after pre-open keeps the orphan's resume phase", async (t) => {
+test("W1-T10896: a recycle yield after pre-open keeps the orphan's resume phase", async (t) => {
   const origin = gitRemote(t);
   const node = instance(t, orphanRunRows());
   node.boot(origin.reserver);

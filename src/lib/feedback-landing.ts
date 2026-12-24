@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { secretScanArgs } from "./worktree-git.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
   closeSync,
@@ -259,7 +260,7 @@ type PlanPrPreflightAsk = { commitSha: string; pr: { title: string; body: string
 type PlanPrPreflightFn = (commitSha: string, pr: PlanPrPreflightAsk["pr"]) => PlanPrPreflightResult;
 type PlanPrPreflightAsyncFn = (commitSha: string, pr: PlanPrPreflightAsk["pr"]) => PlanPrPreflightResult | Promise<PlanPrPreflightResult>;
 /** W1-T5672: a child-process ask; the sync driver runs `run`, the async one awaits `runAsync` so the loop turns meanwhile. */
-type NetAsk = { run: () => string; runAsync: () => Promise<string>; verb?: "git" | "gh" };
+type NetAsk = { run: () => string; runAsync: () => Promise<string>; verb?: "git" | "gh"; scanned?: boolean };
 type LandingAsk = PlanPrPreflightAsk | NetAsk;
 type AskReply = PlanPrPreflightResult | string;
 type PreflightSteps<R> = Generator<LandingAsk, R, AskReply>;
@@ -279,6 +280,7 @@ function landingNet(git: GitExec, gh: GhExec, seam: { gitAsync?: GitExecAsync; g
     *git(args, opts) {
       return (yield {
         verb: "git",
+        scanned: secretScanArgs(args) !== undefined,
         run: () => git(args, opts),
         runAsync: () => (seam.gitAsync ? seam.gitAsync(args, opts) : Promise.resolve().then(() => git(args, opts))),
       }) as string;
@@ -317,7 +319,8 @@ const newGitMeter = (driver: LandingGitMeter["driver"]): LandingGitMeter => ({ d
 
 function meterGit(meter: LandingGitMeter | undefined, ask: NetAsk, loopMs: number, wallMs: number): void {
   if (meter === undefined || ask.verb !== "git") return;
-  meter.calls++;
+  // W1-T18479: a push is two children, its secret scan and itself.
+  meter.calls += ask.scanned ? 2 : 1;
   meter.loopMs += loopMs;
   meter.wallMs += wallMs;
 }
@@ -384,13 +387,17 @@ const syncPreflightOf = (root: string, opts: LandFeedbackOpts): PlanPrPreflightF
 const GIT_OUTPUT_BYTES = 1 << 26;
 
 function defaultGit(root: string): GitExec {
-  return (args, opts) =>
-    execFileSync("git", ["-C", root, ...args], {
+  return (args, opts) => {
+    const run = (argv: string[]) => execFileSync("git", ["-C", root, ...argv], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: GIT_OUTPUT_BYTES,
       env: opts?.env ?? process.env,
     });
+    const scan = secretScanArgs(args);
+    if (scan) run(scan);
+    return run(args);
+  };
 }
 
 function defaultGh(): GhExec {
@@ -401,8 +408,13 @@ const execFileAsync = promisify(execFile);
 
 /** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here. */
 function defaultGitAsync(root: string): GitExecAsync {
-  return async (args, opts) =>
-    (await execFileAsync("git", ["-C", root, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+  return async (args, opts) => {
+    const run = async (argv: string[]) =>
+      (await execFileAsync("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+    const scan = secretScanArgs(args);
+    if (scan) await run(scan);
+    return run(args);
+  };
 }
 
 /** {@link defaultGh} through the paced, timeout-bound async transport (W1-T5672). */
@@ -3366,8 +3378,24 @@ interface TaskFilesVerdict extends PlanPrPreflightResult {
   mainRedPassed?: { main_sha: string; checks: string[] };
   /** `failures` are the landing's own records'; `onMain` when main's copies of them already fail as much. */
   ownRecordsRed?: { onMain: boolean };
+  /** W1-T18564: records whose edit only ended a hold; the plan lint refuses them on main as they stand, with no new finding. */
+  holdEndPassed?: { main_sha: string; task_ids: string[] };
   /** Why the own records could not be linted; the red is then decided as before. */
   ownLintUnread?: string;
+}
+/**
+ * W1-T18564: whether `after` is `before` with its dispatch hold removed and nothing else changed. Such an edit cannot
+ * add or repair a lint finding, so a finding main's copy already carries is no reason to keep the hold.
+ */
+export function onlyEndsAHold(before: string, after: string): boolean {
+  const recordsOf = (text: string): Array<Record<string, unknown>> => {
+    const parsed: unknown = parseYaml(text);
+    return Array.isArray(parsed) ? parsed.filter((r) => typeof r === "object" && r !== null) as Array<Record<string, unknown>> : [];
+  };
+  const [was, now] = [recordsOf(before), recordsOf(after)];
+  if (was.length !== 1 || now.length !== 1 || was[0]!.dispatch_hold !== true || now[0]!.dispatch_hold !== undefined) return false;
+  const rest = ({ dispatch_hold: _hold, dispatch_hold_until: _until, hold_released: _released, ...fields }: Record<string, unknown>) => fields;
+  return isDeepStrictEqual(rest(was[0]!), rest(now[0]!));
 }
 type OwnRecordLint = { ran: true; failures: PlanPrPreflightResult["failures"]; onMain?: boolean } | { ran: false; reason: string };
 
@@ -3799,14 +3827,29 @@ function* taskFilesLandingSteps(
       }
       return verdict;
     };
-    /** W1-T16838: a red main shares holds a landing only while one of the landing's own records fails the review's lint. */
+    /**
+     * W1-T16838: a red main shares holds a landing only while one of the landing's own records fails the review's lint.
+     * W1-T18564: nor does a record's own lint red that main's copy carries, when the edit only ends the record's hold.
+     */
     const settleMainRed = function* (verdict: PlanPrPreflightResult, commitSha: string, files: readonly Tested[]): Generator<LandingAsk, TaskFilesVerdict, AskReply> {
-      if (!readsOnlyPlanTree(verdict.failures) || !(yield* mainProbeOf(verdict)).mainRed) return verdict;
+      if (!readsOnlyPlanTree(verdict.failures)) return verdict;
+      const { mainRed } = yield* mainProbeOf(verdict);
+      if (!mainRed && !verdict.failures.every((f) => f.check === "lint-plan")) return verdict;
       const main_sha = yield* freshMain();
+      const ids = new Set<string>();
+      const holdEnds = new Set<string>();
       let lint: OwnRecordLint;
       try {
-        const ids = new Set<string>();
-        for (const f of files) for (const m of (yield* net.git(["cat-file", "blob", f.blob])).matchAll(/^\s*(?:-\s+)?id:\s*["']?([A-Z][A-Z0-9]*-T\d+[A-Za-z]?)["']?\s*$/gm)) ids.add(m[1]!);
+        for (const f of files) {
+          const text = yield* net.git(["cat-file", "blob", f.blob]);
+          const onMain = yield* mainBlobOf(f.relPath);
+          const endsHold = onMain !== null && onlyEndsAHold(yield* net.git(["cat-file", "blob", onMain]), text);
+          for (const m of text.matchAll(/^\s*(?:-\s+)?id:\s*["']?([A-Z][A-Z0-9]*-T\d+[A-Za-z]?)["']?\s*$/gm)) {
+            ids.add(m[1]!);
+            if (endsHold) holdEnds.add(m[1]!);
+          }
+        }
+        if (!mainRed && holdEnds.size === 0) return verdict;
         lint = JSON.parse((yield {
           run: () => { throw new Error("the task-file landing lints its own records only under the async driver"); },
           runAsync: async () => JSON.stringify(await lintOwnRecordsAsync(root, commitSha, main_sha, ids)),
@@ -3816,7 +3859,16 @@ function* taskFilesLandingSteps(
         lint = { ran: false, reason };
       }
       if (!lint.ran) return { ...verdict, ownLintUnread: lint.reason };
-      if (lint.failures.length > 0) return { ...verdict, failures: lint.failures, ownRecordsRed: { onMain: lint.onMain === true } };
+      if (lint.failures.length > 0) {
+        const named = lint.failures.flatMap((f) => f.task_ids ?? []);
+        // Only a counted row says what main's copy already carries: a row that two catalogs differ can be new with this edit.
+        const counted = lint.failures.every((f) => (f.lines ?? []).every((line) => !line.startsWith("✗ ") || /violation\(s\) \(\d+ pre-existing/.test(line)));
+        if (lint.onMain === true && counted && named.length > 0 && named.every((id) => holdEnds.has(id))) {
+          return { ...verdict, ok: true, failures: [], holdEndPassed: { main_sha, task_ids: named } };
+        }
+        return { ...verdict, failures: lint.failures, ownRecordsRed: { onMain: lint.onMain === true } };
+      }
+      if (!mainRed) return verdict; // the red is neither main's nor one the changed records explain
       return { ...verdict, ok: true, failures: [], mainRedPassed: { main_sha, checks: verdict.failures.map((f) => f.check) } };
     };
     /** Main's own preflight, kept for this call: one red landing asks about the same main once for each file. */
@@ -4378,6 +4430,7 @@ function* taskFilesLandingSteps(
     opts.log?.("task_files_landing.opened", {
       branch: kind.branch, pr_url: prUrl, files: paths, pushed: result.pushed,
       ...(verdict.mainRedPassed === undefined ? {} : { main_red_passed: verdict.mainRedPassed }),
+      ...(verdict.holdEndPassed === undefined ? {} : { hold_end_passed: verdict.holdEndPassed }),
       ...(rebuilding === undefined ? {} : { rebuilt: {
         head_sha: rebuilding.headRefOid, checks: rebuilding.checks, failing_checks: rebuilding.failing,
         ...(retryMissingChecks ? { reason: rebuilding.missingChecksReason } : {}),
