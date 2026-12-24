@@ -124,7 +124,8 @@ import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackR
 import { workerThreads } from "../../lib/worker-heaps.js";
 import { readCiGateRequiredChecks } from "../../lib/ci-gate-required.js";
 import { activeWorkerCount, inProcessWorkerOwners, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
-import { defaultInstance, memoryStoreReadFailure, readMemoryLedger, sweepMemoryReservations } from "../../lib/host-memory-ledger.js";
+import { publishingFootprintIo, sharedDaemonFootprintPath } from "../../lib/shared-daemon-footprint.js";
+import { defaultInstance, defaultMemoryLedgerLocation, memoryStoreReadFailure, readMemoryLedger, sweepMemoryReservations } from "../../lib/host-memory-ledger.js";
 import { type DispatchGovernorDeps } from "../../lib/dispatch-governor.js";
 import { focusGateFor } from "../../lib/focus-gardener.js";
 import { captureHeavyNewBuildStartupGate } from "../../lib/heavy-ready-startup.js";
@@ -2980,8 +2981,10 @@ export async function daemonCommand(
   if (gitCredentialSocket) cleanup.push({ resource: "git_credential_socket", close: () => gitCredentialSocket.close() });
   const loopTelemetry = (deps.startLoopTelemetry ?? startReadPlaneTelemetry)({ onChildStarted: lowerDaemonChild });
   cleanup.push({ resource: "loop_telemetry", close: () => loopTelemetry.stop() });
-  // The daemon's rolling rss+swap samples, kept across rotations and restarts for the memory budget's daemon split.
-  const daemonFootprint = createDaemonFootprint(daemonFootprintPath(join(config.root, "state")));
+  // The daemon's rolling rss+swap samples, kept across rotations and restarts for the memory budget's daemon split, and
+  // published for the other instances' budgets (W1-T18601).
+  const daemonFootprint = createDaemonFootprint(daemonFootprintPath(join(config.root, "state")), publishingFootprintIo(
+    () => sharedDaemonFootprintPath(defaultMemoryLedgerLocation().dir, defaultInstance(config.root).name)));
   installDaemonFootprint(daemonFootprint);
   // W1-T8401: before a container-short hold the daemon reclaims its own slack (one tightest-factor collection, paced
   // by its footprint's own variance) and ledgers what it freed and the heap ceiling it would derive, in shadow.

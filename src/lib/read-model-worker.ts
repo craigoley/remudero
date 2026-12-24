@@ -456,6 +456,8 @@ export interface ReadModelView {
   /** The shadow comparator's legacy side for one key, computed in the worker beside the view's body. */
   legacy?(key: string, now: number, data: unknown): ShadowLegacy | undefined;
   heldSizes?(): ReadModelViewHolds;
+  /** W1-T18574: keeps what a fresh thread would otherwise read again; asked of a lane that ends because nobody reads. */
+  save?(): void;
   /** Its bodies are per instance: each instance's is built, timed and paced as a unit of its own. */
   perInstance?: boolean;
   /** Its keys are built on demand (view-demand.ts): `materialize` returns only the keys the ticker's demand book holds live. */
@@ -1080,6 +1082,8 @@ export interface ReadModelTicker {
   /** Compares one sampled shadow request against the latest body; false when there was nothing to compare. */
   shadow(request: ShadowRequest): boolean;
   prepareShadow(request: ShadowRequest): ShadowRequest | undefined;
+  /** W1-T18574: asks each view that can to keep its fold. Announced as a unit, so the lane is not ended in the middle. */
+  saveViews(): void;
   /** Releases every held lease and closes every DB; returns how many leases were released. */
   release(): number;
   /** Takes every key of a view the slow lane built: each is served like a materialized body, and a key not among them is dropped. */
@@ -2505,6 +2509,20 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
         if (state) slot.state = { ...state };
       }
     },
+    saveViews(): void {
+      for (const unit of units) {
+        const made = isViewFactory(unit.view) ? unit.made : unit.view;
+        if (made === undefined || made.save === undefined) continue; // not built in this lane, or holds nothing worth keeping
+        const named = { view: made.name, ...(unit.slot ? { instance: unit.slot.instance.name } : {}) };
+        opts.post({ type: "view_unit", ...named, phase: "start" });
+        try {
+          made.save();
+        } catch (error) {
+          log("read_model.view_save_failed", { ...named, error: (error as Error).message });
+        }
+        opts.post({ type: "view_unit", ...named, phase: "end" });
+      }
+    },
     release(): number {
       oracle.close();
       checking = undefined;
@@ -2562,7 +2580,8 @@ export type ReadModelViewsInput =
   | { type: "warming"; view: string; instance?: string }
   /** W1-T15008: to the fast lane, as the heavy lane drops a key: forget its peer copy. */
   | { type: "peer_drop"; view: string; key: string }
-  | { type: "stop" };
+  /** `save`: the lane ends because nobody reads, so its views first keep what the next one resumes from (W1-T18574). */
+  | { type: "stop"; save?: true };
 
 /**
  * Build views off the projector thread to preserve projection/heartbeats: a fleet `now` build
@@ -2586,6 +2605,7 @@ export function runReadModelViewWorker(
     if (msg.type === "stop") {
       stopped = true;
       clearTimeout(timer);
+      if (msg.save) ticker?.saveViews();
       ticker?.release();
       return port.close();
     }
@@ -2812,7 +2832,7 @@ export function threadViews(opts: {
     Object.assign(heavy, { worker: undefined, idle: true, building: undefined, holds: undefined, wokeAt: undefined });
     let exited = false;
     running.once("exit", () => void (exited = true));
-    running.postMessage({ type: "stop" } satisfies ReadModelViewsInput);
+    running.postMessage({ type: "stop", save: true } satisfies ReadModelViewsInput);
     opts.log("read_model.view_lane_idle_ended", { lane: heavy.name, idleMs, units: heavyUnits.size });
     // The stop ends it between builds; a thread that outlives it is terminated, but never mid-build.
     const reap = (): void => {
