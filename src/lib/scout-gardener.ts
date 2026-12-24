@@ -22,7 +22,7 @@ import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { exchangeRepeats, isRepeatCause, REPEATS_READ_STEP, repeatFaults, repeatPhrase, repeatRows, type RepeatFault, type RepeatPorts } from "./scout-repeats.js";
+import { exchangeRepeats, isRepeatCause, REPEATS_READ_STEP, repeatFaults, repeatPhrase, repeatRows, type RepeatFault, type RepeatHeld, type RepeatPorts } from "./scout-repeats.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -139,7 +139,7 @@ export interface ScoutInventory {
   covered: string[];
   uncovered: ScoutSymptom[];
   /** W1-T18568: each repeated cause, and the tasks that already track it. */
-  repeats: Array<{ cause: string; covered_by: string[] }>;
+  repeats: Array<{ cause: string; covered_by: string[]; held?: RepeatHeld }>;
   /** The uncovered symptoms this pass may file, costliest first, at most `budget`. */
   selected: ScoutSymptom[];
   /** Tasks the fleet merged in the trailing day: the most one pass may file. */
@@ -594,8 +594,14 @@ function withRepeatRows(ledger: ScoutSources["ledger"]): ScoutSources["ledger"] 
 function repeatTrackers(fault: RepeatFault, plan: PlanInventory, merged: ReadonlyMap<string, number>, nowMs: number): string[] {
   const open = new Set(plan.open.map((t) => t.id));
   const phrase = repeatPhrase(fault.ending).toLowerCase();
+  // One plain word, such as "refused", stands in many unrelated tasks, so such a task must name the step too.
+  const words = /^[a-z]+$/.test(phrase) ? [phrase, fault.step.toLowerCase()] : [phrase];
+  const names = (t: Task): boolean => {
+    const text = `${t.title}\n${t.rationale ?? ""}`.replace(/\s+/g, " ").toLowerCase();
+    return words.every((word) => text.includes(word));
+  };
   return plan.all.filter((t) => (open.has(t.id) || (merged.get(t.id) ?? -Infinity) >= nowMs - SCOUT_MERGED_COVERAGE_MS) &&
-    (t.origin === scoutOrigin(fault.cause) || `${t.title}\n${t.rationale ?? ""}`.replace(/\s+/g, " ").toLowerCase().includes(phrase))).map((t) => t.id);
+    (t.origin === scoutOrigin(fault.cause) || names(t))).map((t) => t.id);
 }
 
 const unbuiltScout = (task: Task): boolean => task.status === "queued" &&
@@ -614,9 +620,9 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   });
   const covered = scoutCoveredSteps(plan, merged, nowMs, sources.pricedSteps());
   const faults = repeatFaults(sources.ledger(iso(nowMs - SCOUT_WINDOW_MS), [REPEATS_READ_STEP]));
-  const repeats = faults.map((fault) => ({ cause: fault.cause, covered_by: repeatTrackers(fault, plan, merged, nowMs) }));
+  const repeats = faults.map((fault) => ({ cause: fault.cause, covered_by: repeatTrackers(fault, plan, merged, nowMs), ...(fault.held ? { held: fault.held } : {}) }));
   repeats.forEach(({ cause, covered_by }) => { if (covered_by.length > 0) covered.add(cause); });
-  symptoms.push(...faults.map((repeat) => {
+  symptoms.push(...faults.filter((fault) => fault.held === undefined).map((repeat) => {
     const total = repeat.days.reduce((sum, day) => sum + day.rows, 0);
     return { step: repeat.cause, older: 0, newer: total, total, files: [], reasons: [], repeat };
   }));
