@@ -40264,7 +40264,7 @@ async function approveBatchCommand(
                 });
                 if (block) idBlocks.push(block);
                 const reserveFrom = block?.ids[0] ?? startId;
-                const batchReserver = gatedRemoteRefReserver({ lane: "approve-batch", log, run: batchRun });
+                const batchReserver = gatedRemoteRefReserver({ lane: "approve-batch", log, filingBranch: branch, run: batchRun });
                 const remote = withIdReservationLogging(
                   log,
                   "approve.id_reservation_failed",
