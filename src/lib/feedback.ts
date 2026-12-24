@@ -102,6 +102,12 @@ export interface FeedbackEntry {
    *  Set exactly once, by {@link setFeedbackStatus} in the same call that advances this entry
    *  to `status: "answered"`; `null`/absent otherwise. */
   answered_by?: string | null;
+  /** W1-T17969: the earlier answer to the same question that this answer replaces. This entry then replies to that answer,
+   *  which keeps its own status: work already done from it is not undone, and triage reads both. */
+  corrects?: string;
+  /** W1-T17970: why triage closed this entry with no new task, in its own words (what it cited). One line, set in the
+   *  same write as `status: rejected`; absent on an entry that was closed another way or before this field. */
+  settled_reason?: string | null;
   /** Set once `rmd triage` (W1-T41) opens a proposal PR for this entry; null until then. */
   proposal_pr: string | null;
   /** A machine-written plain-language decision card, generated ONCE when this entry moves to
@@ -581,111 +587,8 @@ function opsFeedbackEntry(opsRoot: string, id: string): { path: string; text: st
   return { path: file.source === "main" ? `${opsRoot} origin/main:${rel}` : feedbackEntryPath(opsRoot, id), text: file.text };
 }
 
-/** W1-T17653: what one feedback catalog says about an entry: held with its status, not held, or not readable. */
-export type FeedbackCatalogRead =
-  | { outcome: "found"; catalog: string; status: FeedbackStatus }
-  | { outcome: "absent"; catalog: string }
-  | { outcome: "unreadable"; catalog: string; reason: string };
-
-const PUBLIC_FEEDBACK_CATALOG = "the public catalog";
-const DESTINATION_FEEDBACK_CATALOG = "the plan destination catalog";
-const CORE_FEEDBACK_CATALOG = "the core public catalog";
-
-function catalogReadOf(catalog: string, text: string | undefined, id: string): FeedbackCatalogRead {
-  if (text === undefined) return { outcome: "absent", catalog };
-  let parsed: unknown;
-  try {
-    parsed = parseYaml(text);
-  } catch (error) {
-    return { outcome: "unreadable", catalog, reason: `feedback#${id} does not parse: ${String((error as Error)?.message ?? error)}` };
-  }
-  const status = (parsed as { status?: unknown } | null)?.status;
-  return typeof status === "string" && (FEEDBACK_STATUSES as readonly string[]).includes(status)
-    ? { outcome: "found", catalog, status: status as FeedbackStatus }
-    : { outcome: "unreadable", catalog, reason: `feedback#${id} has no known status` };
-}
-
-function readPublicCatalog(publicRoot: string, id: string): FeedbackCatalogRead {
-  const path = feedbackEntryPath(publicRoot, id);
-  if (!existsSync(path)) return { outcome: "absent", catalog: PUBLIC_FEEDBACK_CATALOG };
-  try {
-    return catalogReadOf(PUBLIC_FEEDBACK_CATALOG, readFileSync(path, "utf8"), id);
-  } catch (error) {
-    return { outcome: "unreadable", catalog: PUBLIC_FEEDBACK_CATALOG, reason: String((error as Error)?.message ?? error) };
-  }
-}
-
-function readDestinationCatalog(opsRoot: string, id: string): FeedbackCatalogRead {
-  try {
-    return catalogReadOf(DESTINATION_FEEDBACK_CATALOG, opsFeedbackEntry(opsRoot, id)?.text, id);
-  } catch (error) {
-    // deliberate: an unreadable ops main is its own outcome, never "absent", so no caller rejects on a read failure.
-    return { outcome: "unreadable", catalog: DESTINATION_FEEDBACK_CATALOG, reason: String((error as Error)?.message ?? error) };
-  }
-}
-
-/**
- * W1-T17653: entry `id` as each feedback catalog this host reads holds it, split into the catalog that holds entry
- * `homeId` (the public root unless only the destination holds it, as {@link feedbackRecordHome} decides) and the
- * others. The public catalog is the root's own tree; the destination is read by the ops-main rule, never a new
- * checkout. A destination that cannot be named or read is an unreadable sibling, never an absent one.
- */
-export function readFeedbackByCatalog(root: string, homeId: string, id: string): { home: FeedbackCatalogRead; siblings: FeedbackCatalogRead[] } {
-  const named = planDestinationRepository(instanceStateDir());
-  let opsRoot: string | undefined;
-  try {
-    opsRoot = feedbackReadRoots(root, named)[1];
-  } catch (error) {
-    // deliberate: the destination's own read failed; the public catalog still answers and the sibling is unreadable.
-    const unreadable: FeedbackCatalogRead = { outcome: "unreadable", catalog: DESTINATION_FEEDBACK_CATALOG, reason: String((error as Error)?.message ?? error) };
-    return { home: readPublicCatalog(root, id), siblings: [unreadable] };
-  }
-  const publicRead = readPublicCatalog(root, id);
-  if (opsRoot === undefined) return { home: publicRead, siblings: [] };
-  const opsRead = readDestinationCatalog(opsRoot, id);
-  let homeIsPublic = existsSync(feedbackEntryPath(root, homeId));
-  if (!homeIsPublic) {
-    try {
-      homeIsPublic = opsFeedbackEntry(opsRoot, homeId) === undefined;
-    } catch {
-      // deliberate: the destination is unreadable, so its own read above already says so; the entry stays there.
-      homeIsPublic = false;
-    }
-  }
-  return homeIsPublic ? { home: publicRead, siblings: [opsRead] } : { home: opsRead, siblings: [publicRead] };
-}
-
-const isHttpNotFound = (error: unknown): boolean =>
-  /\bHTTP 404\b/.test(`${String((error as { stderr?: unknown } | null)?.stderr ?? "")}\n${String((error as Error)?.message ?? error)}`);
-
-/**
- * W1-T17653: entry `id` on the core repository's main, for a lane whose own root is another repository. Read through
- * the paced GitHub transport, so no checkout is made or moved. GitHub also answers 404 for a repository this token
- * cannot see, so a missing entry is "absent" only once the same repository's plan directory has been read.
- */
-export async function readCoreFeedbackCatalog(coreRepository: () => string, id: string,
-  gh: (args: string[]) => Promise<string> = (args) => ghTextAsync(args, { timeout: 10_000, maxBuffer: 1024 * 1024 })): Promise<FeedbackCatalogRead> {
-  const catalog = CORE_FEEDBACK_CATALOG;
-  try {
-    const contents = `repos/${coreRepository()}/contents`;
-    let text: string | undefined;
-    try {
-      const file = JSON.parse(await gh(["api", `${contents}/plan/feedback/${encodeURIComponent(id)}.yaml?ref=main`])) as { encoding?: unknown; content?: unknown } | null;
-      if (file?.encoding !== "base64" || typeof file.content !== "string") throw new Error(`feedback#${id} has no readable content`);
-      text = Buffer.from(file.content, "base64").toString("utf8");
-    } catch (error) {
-      if (!isHttpNotFound(error)) throw error;
-      await gh(["api", `${contents}/plan?ref=main`]);
-    }
-    return catalogReadOf(catalog, text, id);
-  } catch (error) {
-    // deliberate: a failed read is its own outcome, never "absent", so no caller rejects on it.
-    return { outcome: "unreadable", catalog, reason: String((error as Error)?.message ?? error) };
-  }
-}
-
 /** W1-T14617: whether any feedback root holds entry `id`: the public file, or the destination by the ops-main rule. */
-function feedbackHeld(root: string, id: string): boolean {
+export function feedbackHeld(root: string, id: string): boolean {
   const [publicRoot, opsRoot] = hostFeedbackRoots(root);
   return existsSync(feedbackEntryPath(publicRoot!, id)) || (opsRoot !== undefined && opsFeedbackEntry(opsRoot, id) !== undefined);
 }
@@ -1084,6 +987,8 @@ export interface CaptureFeedbackOptions {
    * caller (`buildSubmitFeedbackRoute`, panel-graph.ts) before this function ever runs — this
    * function does no such lookup itself. `undefined`/omitted leaves `reply_to: null`. */
   replyTo?: string;
+  /** W1-T17969: recorded as {@link FeedbackEntry.corrects}; the caller has checked who wrote it and what it replaces. */
+  corrects?: string;
   /** W1-T2496: the escalation thread id this capture answers, ALREADY VALIDATED by the caller
    * (`buildEscalationReplyRoute`, panel-actions.ts) before this function ever runs — mirroring
    * `replyTo` above. `undefined`/omitted leaves `thread_id: null`. */
@@ -1213,6 +1118,7 @@ function writeCapture(root: string, opts: CaptureFeedbackOptions): FeedbackEntry
     summary: null,
     expansion: opts.expansion ?? null,
     submission_key: opts.submissionKey ?? null,
+    ...(opts.corrects === undefined ? {} : { corrects: opts.corrects }),
     thread_id: opts.threadId ?? null,
     ...(contribution === null ? {} : { contribution }),
     ...(opts.consoleCorrection === undefined ? {} : { console_correction: opts.consoleCorrection }),
@@ -1270,6 +1176,11 @@ function feedbackEntryFrom(parsed: unknown, id: string): FeedbackEntry {
 }
 
 export function readFeedbackEntry(root: string, id: string): FeedbackEntry {
+  return feedbackEntryFrom(parseYaml(readFeedbackRecordText(root, id)), id);
+}
+
+/** W1-T17973: the stored bytes {@link readFeedbackEntry} parses. */
+export function readFeedbackRecordText(root: string, id: string): string {
   const roots = hostFeedbackRoots(root);
   const looked = roots.map((r) => feedbackEntryPath(r, id));
   const held: Array<{ path: string; text: string }> = [];
@@ -1278,7 +1189,30 @@ export function readFeedbackEntry(root: string, id: string): FeedbackEntry {
   if (ops !== undefined) held.push(ops);
   if (held.length === 0) throw new FeedbackError(`no feedback entry "${id}" (looked in ${looked.join(" and ")})`);
   if (held.length === 2) assertOneFeedbackCopy(id, held[0]!, held[1]!);
-  return feedbackEntryFrom(parseYaml(held[0]!.text), id);
+  return held[0]!.text;
+}
+
+/** W1-T17896: the entries a reply answers, nearest first, and the first id no root holds. */
+export interface FeedbackReplyChain {
+  ancestors: FeedbackEntry[];
+  /** The `reply_to` id that neither root holds; the chain ends there. */
+  missing?: string;
+}
+
+/** W1-T17896: follow `reply_to` from `entry` to the item that opened the exchange, reading each id from the root that
+ *  holds it. An id met twice ends the walk. A held entry that cannot be read throws, as {@link readFeedbackEntry} does. */
+export function readFeedbackReplyChain(root: string, entry: Pick<FeedbackEntry, "id" | "reply_to">): FeedbackReplyChain {
+  const ancestors: FeedbackEntry[] = [];
+  const seen = new Set([entry.id]);
+  let next = entry.reply_to;
+  while (typeof next === "string" && next !== "" && !seen.has(next)) {
+    if (!feedbackHeld(root, next)) return { ancestors, missing: next };
+    seen.add(next);
+    const ancestor = readFeedbackEntry(root, next);
+    ancestors.push(ancestor);
+    next = ancestor.reply_to;
+  }
+  return { ancestors };
 }
 
 /** W1-T13334: the text and the parse of each feedback file, by directory and file name, kept while the file's stat
@@ -1401,6 +1335,48 @@ export function qualifyCanonicalGrillContinuation(
     canonicalFingerprint: createHash("sha256").update(canonicalJson).digest("hex"), canonical: copied as FeedbackEntry };
 }
 
+const SETTLED_REASON_CHARS = 400;
+
+function settledReasonLine(reason: string): string {
+  const line = reason.replace(/\s+/g, " ").trim();
+  return line.length <= SETTLED_REASON_CHARS ? line : `${line.slice(0, SETTLED_REASON_CHARS - 1)}…`;
+}
+
+/** W1-T17970: how the answer to a grilled entry ended. */
+export interface FeedbackSettlement {
+  /** Every reply from the first answer to the settled one, oldest first. */
+  replies: FeedbackEntry[];
+  settled: FeedbackEntry;
+}
+
+/** W1-T17969: the newest entry that replaces the answer `id`, or undefined when none does. */
+export function readFeedbackCorrection(entries: readonly FeedbackEntry[], id: string): FeedbackEntry | undefined {
+  return entries.findLast((e) => e.corrects === id && e.id !== id);
+}
+
+/** W1-T17970: follow `answered_by` from the grilled entry `id` to the reply that triage settled. `undefined` while no
+ *  answer is recorded, while the newest reply still waits (`new`, `grilling`), and when a reply is in no catalog this
+ *  host reads. `answered` alone settles nothing: it says only that a reply arrived (W1-T17896). A reply that corrects an
+ *  answer (W1-T17969) takes that answer's place, whatever became of the answer. */
+export function readFeedbackSettlement(root: string, id: string, listed?: () => readonly FeedbackEntry[]): FeedbackSettlement | undefined {
+  if (!feedbackHeld(root, id)) return undefined;
+  const replies: FeedbackEntry[] = [];
+  const seen = new Set([id]);
+  let at = readFeedbackEntry(root, id);
+  if (at.status !== "answered" && at.status !== "grilling") return undefined;
+  const entries = (listed ?? (() => listFeedback(root)))();
+  for (;;) {
+    const next = readFeedbackCorrection(entries, at.id)?.id ?? (at.status === "answered" ? at.answered_by : undefined);
+    if (next === undefined) break;
+    if (typeof next !== "string" || next === "" || seen.has(next) || !feedbackHeld(root, next)) return undefined;
+    seen.add(next);
+    at = readFeedbackEntry(root, next);
+    replies.push(at);
+  }
+  const ended = at.status === "rejected" || at.status === "accepted" || at.status === "proposed";
+  return replies.length > 0 && ended ? { replies, settled: at } : undefined;
+}
+
 /** Move a feedback entry to a new lifecycle status (the write primitive `rmd triage`, W1-T41,
  * and the gate use). Rejects an unknown status; leaves which transition is legal to the caller.
  *
@@ -1421,6 +1397,8 @@ export function setFeedbackStatus(
      * `buildSubmitFeedbackRoute` in the same call that moves a `grilling` target to
      * `status: "answered"`. `undefined` leaves whatever this entry already had. */
     answeredBy?: string | null;
+    /** W1-T17970: recorded as {@link FeedbackEntry.settled_reason}. `undefined` leaves the entry's bytes as they were. */
+    settledReason?: string;
     /** Internal W1-T10789 continuation only. Its caller rechecks the pending capture immediately
      * before creating the reply; this carries the complete canonical metadata into that same writer. */
     canonicalBase?: FeedbackEntry;
@@ -1446,6 +1424,7 @@ export function setFeedbackStatus(
     // below) overwrites unconditionally, including with `null` (a fail-open summarizer result).
     summary: opts.summary !== undefined ? opts.summary : (entry.summary ?? null),
     answered_by: opts.answeredBy !== undefined ? opts.answeredBy : (entry.answered_by ?? null),
+    ...(opts.settledReason === undefined ? {} : { settled_reason: settledReasonLine(opts.settledReason) }),
   };
   const content = stringifyYaml(updated);
   // W1-T12203: a queued write waits for the daemon sweep, which lands it where the record is held.

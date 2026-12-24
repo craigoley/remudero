@@ -294,7 +294,7 @@ test("W1-T8396: a red main fixed still refreshes and a base red still stands dow
   assert.deepEqual(refreshed?.test_files, [FILE]);
 });
 
-test("W1-T8396: an unrunnable or partial trial merge keeps today's refresh and names why", async () => {
+test("W1-T8396: an unrunnable trial merge keeps today's refresh, a partial one refuses it, and each names why", async () => {
   const reach = { counted: ["src/lib/sweep.ts"], complete: true };
   const input = { failingTestFiles: [FILE, "test/other.test.ts"], reach, priorRefresh: false };
   const unwired = await assessRefreshClearance(input, undefined);
@@ -310,7 +310,9 @@ test("W1-T8396: an unrunnable or partial trial merge keeps today's refresh and n
   assert.equal(silent.reason, "the trial merge is unrunnable; keeping today's refresh");
   const partial = await assessRefreshClearance(input, async () => [
     { file: FILE, outcome: "fails", duration_ms: 1, cached: false }, { file: "test/other.test.ts", outcome: "passes", duration_ms: 1, cached: false }]);
-  assert.deepEqual([partial.refresh, partial.evidence], [true, "partial"]);
+  // W1-T10388: a file still red on the trial merge is one merging main cannot clear.
+  assert.deepEqual([partial.refresh, partial.evidence], [false, "partial"]);
+  assert.ok(partial.reason.includes(FILE), partial.reason);
 
   // A fileless red has nothing to probe: its arm's own path evidence decides, as today.
   const fileless = await assessRefreshClearance({ failingTestFiles: [], reach: undefined, priorRefresh: false }, undefined);
@@ -607,7 +609,8 @@ test("PR 14196: a red the PR's own diff reaches takes the fix lane when the tria
   const row = prClearances(h.rows)[0];
   assert.deepEqual([row?.arm, row?.refresh, row?.evidence, row?.merged_verdict], ["base-fixed", false, "partial", "partial"]);
   assert.deepEqual(row?.own_paths, ["src/lib/sweep.ts"], "the row names the PR's own path the red reaches");
-  assert.equal(row?.reason, "the PR's own diff changes src/lib/sweep.ts (a path that reaches the red) and the trial merge is partial");
+  assert.equal(row?.reason, "the PR's own diff changes src/lib/sweep.ts (a path that reaches the red) and " +
+    `the trial merge is partial: ${FILE} still fails on it, so merging main cannot clear the red`);
 
   // The stalled-stage arm reads the same evidence: the stage escalates instead of taking main.
   const stalled = harness(stalledRows(liveHistory()), { baseChanged: ["src/lib/sweep.ts"], prChanged: OWN_DIFF, merged: "unrunnable" });
@@ -631,12 +634,12 @@ test("PR 14196: a red the PR's own diff reaches is refreshed only on a trial mer
   await runSweep([renameRedPr(), peer()], clear.deps, DEFAULT_SWEEP_POLICY);
   assert.deepEqual([clear.refreshed, clear.fixed], [[PR], []]);
   assert.deepEqual([prClearances(clear.rows)[0]?.evidence, prClearances(clear.rows)[0]?.own_paths], ["merged-probe", ["src/lib/sweep.ts"]]);
-  // Controls: a PR diff the red cannot reach, and an unread PR diff, keep today's refresh on the same partial merge.
+  // W1-T10388: a PR diff the red cannot reach, and an unread PR diff, are refused on the same partial merge too.
   for (const prChanged of [["plan/tasks.d/W1-T1-a-shard.yaml"], undefined]) {
     const h = harness([mainHealth(), ...liveHistory()], { baseChanged: ["src/lib/sweep.ts"], ...(prChanged === undefined ? {} : { prChanged }),
       merged: "passes", mergedByFile: { [FILE]: "fails" } });
     await runSweep([renameRedPr(), peer()], h.deps, DEFAULT_SWEEP_POLICY);
-    assert.deepEqual([h.refreshed, h.fixed], [[PR], []], String(prChanged));
+    assert.deepEqual([h.refreshed, h.fixed], [[], [PR]], String(prChanged));
     const row = prClearances(h.rows)[0];
     assert.deepEqual([row?.evidence, row?.own_paths], ["partial", prChanged === undefined ? undefined : []], String(prChanged));
   }

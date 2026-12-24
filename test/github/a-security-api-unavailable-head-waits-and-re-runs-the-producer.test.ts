@@ -151,9 +151,12 @@ test("W1-T14772 criterion 4: a policy status at any other reason routes as befor
   }
   assert.equal(sweep.securityApiUnavailableWait(view({ securityMergePolicy: { state: "blocked", reason: OUTAGE } })), false,
     "a blocked state is never an outage wait");
-  const h = harness([], async () => CLEARED);
+  const incomplete = harness([], async () => CLEARED);
+  await sweep.runSweep([view({ securityMergePolicy: { state: "unknown", reason: "check-corpus-incomplete" } })], incomplete.deps);
+  assert.deepEqual([incomplete.reads.length, incomplete.dispatched.length], [0, 0], "another reason is not read again");
+  // W1-T11776: a missing CodeQL result is read again under its own, stricter rule.
   const missing = view({ securityMergePolicy: { state: "unknown", reason: "trusted-exact-head-codeql-result-missing" } });
+  const h = harness([], async () => OTHER_UNKNOWN);
   await sweep.runSweep([missing], h.deps);
-  assert.equal(h.reads.length, 0, "the CodeQL-missing wait is not re-read through the outage observer");
-  assert.equal(h.dispatched.length, 0);
+  assert.deepEqual([h.reads.length, h.dispatched.length], [1, 0], "an answer that settles an outage does not settle a missing result");
 });

@@ -2,14 +2,14 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
-import { join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { identifierRename, repairHunks, type IdentifierRenameOptions } from "./fix-round-rename-dodge.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { catalogOrigins } from "./catalog-origins.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogOutcome, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
-import { landedPrUrl, prepareGardenTaskIds, type GardenLandResult, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type Outcome } from "./gardener.js";
+import { isGardenLandRefused, isGardenLandWaiting, landedPrUrl, prepareGardenTaskIds, type GardenLandResult, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type Outcome } from "./gardener.js";
 import { gateFireRatesPath, type GateFireRate, type GateFireRateReport } from "./gate-fire-rate.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -768,7 +768,10 @@ function defuseCandidates(
 }
 
 /** Reuse the gate gardener's normal reservation, admission, plan-PR and decision path. */
-export function commentCompressionCandidates(deps: GardenerDeps, probes: GateProbes, sources: GateDefuseSources = {}): GateGardenAction[] {
+export function commentCompressionCandidates(deps: GardenerDeps, probes: GateProbes, sources: GateDefuseSources = {},
+  opsOutcome: DefuseCatalogOutcome | undefined = sources.opsSnapshot?.outcome): GateGardenAction[] {
+  // Its filings land in the ops catalog, so a pass that cannot read that catalog cannot tell what is already filed.
+  if (opsOutcome !== undefined && opsOutcome !== "ok") return [];
   const findings = probes.cl.listMeasuredFiles(deps.repoRoot).map(file => ({ file,
     comments: probes.cl.countCommentLines(readFileSync(join(deps.repoRoot, file), "utf8"), file).comments }));
   if (!nextCommentCompression(findings, new Set())) return [];
@@ -776,7 +779,8 @@ export function commentCompressionCandidates(deps: GardenerDeps, probes: GatePro
   if (!existsSync(layout.planMonolith)) throw new Error("comment compression plan context is unreadable");
   const shardDir = join(layout.planDir, "tasks.d");
   if (lstatSync(shardDir, { throwIfNoEntry: false })) readdirSync(shardDir);
-  const tasks = loadPlanForLayout(layout).tasks;
+  // Both catalogs under one status rule: a merged compression holds nothing, so a file that grew again is filed again.
+  const tasks = [...loadPlanForLayout(layout).tasks, ...(sources.opsSnapshot?.plan?.tasks ?? [])];
   const held = new Set<string>();
   // An unresolved retirement stays held; this nomination makes no claim that a task shipped.
   for (const task of tasks) {
@@ -1037,6 +1041,8 @@ export function renderCommentCompressionShard(finding: CommentCompressionFinding
       `Observed ${finding.comments} comment lines in ${finding.file}. This is maintenance debt, never a merge ceiling.`,
       "Operator 2026-10-24: excess comments create high-priority follow-up work; they must not block the originating change.",
       "Compress repeated explanations. Preserve displaced historical detail in the PR review record and retain its citation; keep invariants, traps, falsifiers and text pinned by existing tests.",
+      `Some comments are read by checks: keep each marker (such as a bound's kind) and each phrase a test matches. Before the push run test/bound-kind-declared.test.ts, test/spend-is-counted-once-at-its-producer.test.ts and every suite from \`git grep -l ${basename(finding.file)} -- test\`.`,
+      "Never cut a comment in mid-sentence or end it with an ellipsis: rewrite it as a whole sentence, or leave it.",
       `Add the named regression in ${testFile}; compare executable tokens against the pre-compression source and verify a real comment-count reduction.`,
       "Read the pre-compression source with compressionPinBase from #test/helpers/compression-pin.js, never a frozen digest or token count: a frozen pin fails every later feature edit to the module (#16082).",
       "Compare the token streams with assertSameTokens from #test/helpers/compression-pin.js, never assert.deepEqual: its failure diff over two whole token arrays grows quadratically (W1-T11342).",
@@ -1120,7 +1126,10 @@ function applyDefuseActions(ws: GardenCheckout, actions: GateGardenAction[], dep
   // W1-T12221: the daemon's checkout lands awaited, so the rows follow the PR url, never a promise or a wait.
   const filed = (result: GardenLandResult): string | undefined => {
     const url = landedPrUrl(result, "gate gardener");
-    if (url) for (const a of actions) {
+    // W1-T15256: a landing that opened for some paths and refused others filed only the actions whose own shard it carried.
+    const refusedPaths = new Set((isGardenLandRefused(result) ? result.refused : isGardenLandWaiting(result) ? result.refused ?? [] : []).map((r) => r.path));
+    if (url) for (const [i, a] of actions.entries()) {
+      if (refusedPaths.has(paths[i]!)) continue;
       if (a.edit.kind === "defuse") deps.log("gate_garden.defuse_filed", defuseEvidence(a.edit.finding, a.edit.leadDays));
       if (a.edit.kind === "false-positive") deps.log("gate.false_positive_filed", { gate: a.edit.rule.gate, recognizer: a.file, classification: a.edit.classification });
       if (a.edit.kind === "compress") deps.log("gate_garden.comment_compression_filed", { file: a.edit.finding.file, observed_comments: a.edit.finding.comments, priority: 1, origin: a.target });
@@ -1292,7 +1301,7 @@ export function gateGardenSpec(deps: GardenerDeps, probes: GateProbes, sources: 
   const localInventory = (input: GateDefuseSources, opsOutcome?: DefuseCatalogOutcome): GateInventory => {
     const inv = gateInventory(deps.repoRoot, deps.stateDir, probes);
     if (!existsSync(join(deps.stateDir, "GATE_OFF-defuse"))) inv.candidates.push(...defuseCandidates(deps, probes, input, opsOutcome));
-    if (!existsSync(join(deps.stateDir, "GATE_OFF-compress"))) inv.candidates.push(...commentCompressionCandidates(deps, probes, input));
+    if (!existsSync(join(deps.stateDir, "GATE_OFF-compress"))) inv.candidates.push(...commentCompressionCandidates(deps, probes, input, opsOutcome));
     return inv;
   };
   const falsePositiveOff = (): boolean => existsSync(join(deps.stateDir, "GATE_OFF-false-positive"));
@@ -1326,7 +1335,7 @@ export function gateGardenSpec(deps: GardenerDeps, probes: GateProbes, sources: 
       const read = { ...sources, opsSnapshot };
       let input = read;
       if (!sources.openOrigins && !existsSync(join(deps.stateDir, "GATE_OFF-compress")) &&
-          commentCompressionCandidates(deps, probes, { ...sources, openOrigins: () => [] }).length > 0) {
+          commentCompressionCandidates(deps, probes, { ...read, openOrigins: () => [] }, opsOutcome).length > 0) {
         const origins = await readGateFollowupOrigins(deps.repoRoot);
         input = { ...read, openOrigins: () => origins };
       }

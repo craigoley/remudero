@@ -25,7 +25,7 @@ import {
 } from "./helpers/sweep-test.js";
 // run-task.ts re-exports the classifier from src/lib/fix-rung-classify.ts (W1-T2891).
 import { classifyUpdateBranchFailure, ghUpdateBranch as fixRungUpdateBranch, updateBranchViaGh } from "../src/run-task.js";
-import { ghUpdateBranch as armUpdateBranch } from "../src/lib/arm-auto-merge.js";
+import { ghUpdateBranch as armUpdateBranch, withdrawUnreviewedArm } from "../src/lib/arm-auto-merge.js";
 import { ghShim } from "./helpers/gh-shim.js";
 import { HEAD_WRITE_DEFERRED_STEP, headWriteHeldByReview } from "#src/lib/branch-update.js";
 import { BASE_RED_REFRESH_STEP, baseRedHistoryFromLedger, refreshSpentHeads, UPDATE_BRANCH_HELD_BY_REVIEW } from "#src/lib/sweep.js";
@@ -62,6 +62,34 @@ test("W1-T5933: the real update-branch leaf reports head-moved and up-to-date fr
       process.env.PATH = `${shim.dir}:${oldPath}`;
       assert.equal(await withLiveWritesAllowed(() => updateBranchViaGh(target)), verdict);
       assert.equal(shim.calls().length, 1, "one call — the leaf never retries");
+    }
+  } finally {
+    process.env.PATH = oldPath;
+  }
+});
+
+// W1-T17999 — askthebot #172: a refresh carried a standing auto-merge arm to a head no review had passed.
+test("W1-T17999: the refresh lane takes auto-merge off first and stops when it cannot", async () => {
+  const target = (repo: string) => ({ prNumber: 172, prUrl: `https://github.com/acme/${repo}/pull/172`, headSha: "d00d", updateReason: "distance" as const });
+  const unprotected = [{ when: "/protection/", stderr: "gh: Branch not protected (HTTP 404)", exit: 1 },
+    { when: "/rules/branches/", stdout: JSON.stringify([{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "ci" }] } }]) }];
+  const oldPath = process.env.PATH;
+  try {
+    for (const [repo, disarm, outcome, arm] of [
+      ["t17999-sweep", { when: "--disable-auto", stdout: "" }, "updated", "disarmed"],
+      ["t17999-sweep-stuck", { when: "--disable-auto", stderr: "gh: HTTP 502", exit: 1 }, "error", "failed"],
+    ] as const) {
+      const rows: Record<string, unknown>[] = [];
+      const errors: string[] = [];
+      const shim = ghShim([...unprotected, disarm, { when: "update-branch", stdout: "{}" }], { kind: "t17999-sweep" });
+      process.env.PATH = `${shim.dir}:${oldPath}`;
+      assert.equal(await withLiveWritesAllowed(() => updateBranchViaGh(target(repo), (row) => { rows.push(row); }, (error) => { errors.push(error); },
+        () => withdrawUnreviewedArm(target(repo).prUrl))), outcome);
+      assert.deepEqual(rows.map((row) => [row.outcome, row.arm]), [[outcome, arm]]);
+      const calls = shim.calls();
+      const update = calls.findIndex((call) => call.includes("update-branch"));
+      if (outcome === "updated") assert.ok(calls.findIndex((call) => call.includes("--disable-auto")) < update);
+      else assert.deepEqual([update, errors.length], [-1, 1]);
     }
   } finally {
     process.env.PATH = oldPath;

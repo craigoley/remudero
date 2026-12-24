@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "nod
 import { basename, join, relative } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
-import { bodyCreditedMergeTimes, ciFrictionRecordVerdict, ciFrictionRecencyWeight, gitCiFrictionOwnerSearch, isCiFrictionTestFile, type CiFrictionPlanState } from "./ci-friction-gardener.js";
+import { bodyCreditedMerges, CI_FRICTION_PAYBACK_MS, ciFrictionRecordVerdict, ciFrictionRemedyCostFloor, type CiFrictionMergedPr, ciFrictionRecencyWeight, gitCiFrictionOwnerSearch, isCiFrictionTestFile, type CiFrictionPlanState } from "./ci-friction-gardener.js";
 import { CI_FRICTION_EFFECT_MAX_WINDOW_MS, CI_FRICTION_ESCALATE_RUNG, type CiFrictionRemedyTask, type OwnerSearch, type RemedyEffect } from "./ci-friction-remedy.js";
 import type { Escalation } from "./escalate.js";
 import { rowPrNumber } from "./fix-progress-judge.js";
@@ -21,6 +21,7 @@ import { newTestPath, parseTasksFromYaml, type Plan } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { blockerOwnerModule, PR_BLOCKERS, type PrBlocker } from "./pr-blocker.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { modulesOfSuite, ruleSuiteCause, ruleSuiteOfCause, ruleSuitesByHead } from "./operator-interventions.js";
 import type { LedgerRecord } from "./retro.js";
 import { ADMISSION_FLOW_STEP, observeAdmissionFlow, type AdmissionFlowInput, type AdmissionFlowReport } from "./flow-gardener.js";
 import { feedbackContentDigest } from "./contributor-admission.js";
@@ -47,6 +48,9 @@ export interface FlowAction extends GardenAction<"draft"> {
 }
 export interface Inventory {
   charges: Charge[]; episodes: Episode[]; priced: Price[]; candidates: Price[];
+  /** W1-T18370: what one of this ladder's fixes costs, the fixes behind that number and the days of rows it was read over. */
+  costFloor?: { minutes: number; remedies: number; days: number };
+  /** `below_cost`: the blocker costs less than a fix, so it is neither drafted nor escalated. */
   next?: FlowAction; ladder: Array<{ cause: string; state: string; rung: number; effect?: RemedyEffect; reason?: string }>;
 }
 /** W1-T12548: why the ladder cannot file this draft in this pass, or undefined when it can. */
@@ -266,7 +270,7 @@ export function readLadderPlan(repoRoot: string, kind: LadderKind, opsPlan?: Pla
   let listed = "";
   try { listed = git(["grep", "-l", "-E", `^[[:space:]]*origin:[[:space:]]*[\"']?${kind.prefix}:`, "origin/main", "--", shards]); }
   catch (error) { if ((error as { status?: number }).status !== 1) throw error; }
-  const tasks: Array<CiFrictionRemedyTask & RetirementDated> = [];
+  const tasks: Array<CiFrictionRemedyTask & CiFrictionMergedPr & RetirementDated> = [];
   const unreadable: string[] = [];
   for (const path of listed.trim().split("\n").filter(Boolean).map(p => p.replace("origin/main:", ""))) {
     try {
@@ -293,10 +297,10 @@ export function readLadderPlan(repoRoot: string, kind: LadderKind, opsPlan?: Pla
         files: [...(task.files ?? [])] });
     }
   }
-  const merges = bodyCreditedMergeTimes(git, "origin/main", tasks.map(task => task.id));
+  const merges = bodyCreditedMerges(git, "origin/main", tasks.map(task => task.id));
   for (const task of tasks) {
-    const mergedAt = merges.get(task.id);
-    if (mergedAt) task.mergedAt = mergedAt;
+    const merge = merges.get(task.id);
+    if (merge) { task.mergedAt = merge.at; task.mergedPr = merge.pr; }
   }
   return { tasks, degraded, unreadable };
 }
@@ -405,12 +409,14 @@ export function episodesOf(records: readonly LedgerRecord[], outcomes: ReadonlyM
       ...observations.filter(row => row.acted === true).map(row => Date.parse(row.ts!)),
     ] : [];
     const actedDuring = (from: number, to: number) => actions.some(at => at >= from && at < to);
+    const suites = ruleSuitesByHead(rows);
     let episode: Episode | undefined;
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i]!;
       const start = Date.parse(r.ts!);
       if (start >= cutoff) break;
-      const key = `${r.blocker}:${reasonClass(String(r.reason))}`;
+      // W1-T18469: a red rule-checks is the rule it broke; "rule-checks failed" alone joins causes with nothing in common.
+      const key = `${r.blocker}:${ruleSuiteCause(r, suites) ?? reasonClass(String(r.reason))}`;
       if (!episode || episode.key !== key || episode.owner !== r.blocker_owner) {
         if (episode) {
           episode.outcome = "cleared";
@@ -496,7 +502,7 @@ export function markEligibility(episodes: Episode[], now: number): Map<string, n
   return thresholds;
 }
 
-function inventoryOf(records: readonly LedgerRecord[], tasks: readonly CiFrictionRemedyTask[], outcomes: ReadonlyMap<number, PrOutcome>,
+function inventoryOf(records: readonly LedgerRecord[], tasks: readonly (CiFrictionRemedyTask & CiFrictionMergedPr)[], outcomes: ReadonlyMap<number, PrOutcome>,
   now: number, fileable?: LadderFileable): Inventory {
   const episodes = episodesOf(records, outcomes, now, true);
   const thresholds = markEligibility(episodes, now);
@@ -515,6 +521,28 @@ function eligibleSlice(e: Episode): Episode[] {
   return handed.length ? [{ ...e, charges: handed }] : [];
 }
 
+/**
+ * W1-T18370: the rule {@link ciFrictionRemedyCostFloor} gives the CI-friction gardener, for the ordinary flow ladder. A fix
+ * costs the median time its merged pull requests were open; a blocker costs its eligible PR-hours in the rows read, projected
+ * to {@link CI_FRICTION_PAYBACK_MS} from the days those rows span, because the kept ledger can be shorter. No recency weight:
+ * the span already gives the rate. Too few measured fixes, or rows over less than a day, set no floor.
+ */
+function flowCostFloor(eligible: readonly Episode[], records: readonly LedgerRecord[], tasks: readonly (CiFrictionRemedyTask & CiFrictionMergedPr)[],
+  now: number): { floor: NonNullable<Inventory["costFloor"]>; below: (key: string) => boolean } | undefined {
+  const cost = ciFrictionRemedyCostFloor(records, tasks, origin => parseOrigin(FLOW_LADDER, origin) !== null);
+  let first = Infinity, last = -Infinity;
+  for (const r of records) {
+    const at = r.step === "sweep.disposed" ? Date.parse(String(r.ts)) : NaN;
+    if (at <= now) { first = Math.min(first, at); last = Math.max(last, at); }
+  }
+  const spanMs = last - first;
+  if (cost === undefined || !(spanMs >= 24 * 3_600_000)) return undefined;
+  const minutes = new Map<string, number>();
+  for (const e of eligible) minutes.set(e.key, (minutes.get(e.key) ?? 0) + e.charges.reduce((sum, c) => sum + c.hours * 60, 0));
+  return { floor: { ...cost, days: Math.round(spanMs / (24 * 3_600_000) * 10) / 10 },
+    below: key => (minutes.get(key) ?? Infinity) * CI_FRICTION_PAYBACK_MS / spanMs < cost.minutes };
+}
+
 function flowEligibilityCounts(episodes: readonly Episode[]): Record<EligibilityArm, number> {
   const counts = { unowned: 0, failed: 0, "past p90": 0, "open own-red": 0, "CI hand-off": 0 };
   for (const episode of episodes) counts[episode.flow?.eligibilityArm ?? "CI hand-off"]++;
@@ -528,7 +556,7 @@ function flowEligibilityCounts(episodes: readonly Episode[]): Record<Eligibility
  * W1-T12838: a top record retired by rule 2 (cause stopped) or withdrawn reads as retired only until a charge on its cause
  * ends after that retirement; from then the cause drafts at the next rung, as a debit does.
  */
-export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonly LedgerRecord[], tasks: readonly (CiFrictionRemedyTask & RetirementDated)[],
+export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonly LedgerRecord[], tasks: readonly (CiFrictionRemedyTask & CiFrictionMergedPr & RetirementDated)[],
   now: number, thresholds: ReadonlyMap<string, number> = new Map(), fileable?: LadderFileable): Inventory {
   const charges = episodes.flatMap(e => e.charges);
   const priced = priceEpisodes(episodes, now);
@@ -538,6 +566,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
     .filter(c => Math.min(c.end, now) > Math.max(c.start, now - REMEDY_WIDENED_BEFORE_WINDOW_MS)).map(c => c.key)) : undefined;
   const candidates = priceEpisodes(eligible, now).filter(p => recentCauses === undefined || recentCauses.has(p.key))
     .map(p => ({ ...p, thresholdHours: thresholds.get(p.key) }));
+  const costs = ordinaryFlow ? flowCostFloor(eligible, records, tasks, now) : undefined;
   const ladder: Inventory["ladder"] = [];
   let next: FlowAction | undefined;
   const classifyOrigin = (origin: unknown) => {
@@ -608,6 +637,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
     if (receipts.has(origin) && !mine.some(t => t.origin === origin)) state = "in_progress";
     if (!openSibling && escalated.has(origin)) state = "escalated";
     if (state === "draft" && rung >= (kind.shadowAdmission ? 2 : CI_FRICTION_ESCALATE_RUNG)) state = "escalate";
+    if ((state === "draft" || state === "escalate") && costs?.below(price.key)) state = "below_cost";
     const causeEpisodes = !next && (state === "draft" || state === "escalate") ? eligible.filter(e => e.key === price.key) : undefined;
     const action: FlowAction | undefined = causeEpisodes ? {
       class: "draft", target: origin, origin, rung, price, prior,
@@ -619,7 +649,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
     ladder.push({ cause: price.key, state: skipped === undefined ? state : "skipped", rung, effect, ...(skipped === undefined ? {} : { reason: skipped }) });
     if (action && skipped === undefined) next = action;
   }
-  return { episodes, charges, priced, candidates, ladder, next };
+  return { episodes, charges, priced, candidates, ladder, next, ...(costs ? { costFloor: costs.floor } : {}) };
 }
 
 /** W1-T9597 — a PR blocker's remedy is owned by the module its declared owner names (`PR_BLOCKER_OWNER_MODULES`), read
@@ -662,6 +692,10 @@ function hitsOutsideTestPaths(text: string, term: string): number {
 /** The owner choice, factored out of {@link draftShard} so a ladder can read the owner file before it drafts. */
 function chooseOwner(action: FlowAction, search: OwnerSearch, kind: LadderKind): { owner?: { file: string; line: string }; files: { file: string; hits: number }[] } {
   const [blocker, ...reason] = action.price.key.split(":");
+  // W1-T18469: a rule suite's owner is the code it checks. Its name in a text search finds lists of suites instead.
+  const suite = ruleSuiteOfCause(action.price.key);
+  const checked = suite === undefined ? [] : modulesOfSuite(suite, search.readSource?.(suite) ?? "", search.fileExists);
+  if (checked.length) return { files: checked.map(file => ({ file, hits: 0 })) };
   const owner = kind.declaredOwners && PR_BLOCKERS.includes(blocker as PrBlocker) ? declaredOwnerFile(action, kind) : undefined;
   // A file counts only its hits outside test paths, and one with none drops out at every step (W1-T16789).
   const owned = (term: string) => search.filesContaining(term).flatMap(({ file, hits }) => {
@@ -671,7 +705,7 @@ function chooseOwner(action: FlowAction, search: OwnerSearch, kind: LadderKind):
   });
   const whole = reason.join(":");
   let found = owner ? [{ file: owner.file, hits: 0 }] : [];
-  for (const term of owner ? [] : [whole, ...reasonSegments(whole), blocker!]) {
+  for (const term of owner || suite !== undefined ? [] : [whole, ...reasonSegments(whole), blocker!]) {
     found = owned(term);
     if (found.length) break;
   }
@@ -791,7 +825,8 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
     scorecard: inv => {
       const scorecard = { causes: inv.priced.length, total_pr_hours: inv.priced.reduce((sum, p) => sum + p.hours, 0),
         priced: inv.priced.map(({ key, hours }) => ({ key, hours })),
-        next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung } : null, ladder: inv.ladder };
+        next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung } : null, ladder: inv.ladder,
+        ...(inv.costFloor ? { cost_floor: inv.costFloor } : {}) };
       input.onScorecard?.(inv, scorecard);
       return scorecard;
     },
@@ -935,7 +970,7 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
   const clock = deps.clock ?? systemClock;
   const inventory = (fileable?: LadderFileable, opsPlan?: Plan, opsRead?: CiFrictionPlanState): Inventory => {
     const records = sources.ledgerRecords ? sources.ledgerRecords()
-      : readLadderRecords(deps.stateDir, FLOW_LADDER, ["sweep.disposed", CI_LESSON_HANDOFF_STEP, ...FLOW_ROUND_STEPS]);
+      : readLadderRecords(deps.stateDir, FLOW_LADDER, ["sweep.disposed", CI_LESSON_HANDOFF_STEP, "pr.opened", ...FLOW_ROUND_STEPS]);
     const plan = opsRead ?? (sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FLOW_LADDER, opsPlan));
     if (plan.degraded) deps.log("flow.origins_degraded", { reason: plan.degraded });
     if (plan.unreadable?.length) throw new Error(`flow plan shards unreadable: ${plan.unreadable.join(", ")}`);

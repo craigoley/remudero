@@ -91,7 +91,7 @@ const BASE_A = "- id: W1-T1\n  title: a\n  status: queued\n  attempts: 0\n";
 const BASE_B = "- id: W1-T2\n  title: b\n  status: queued\n  attempts: 0\n";
 
 /** main retired W1-T1 (rewriting its `status:` line); the branch inserts `priority:` under that same line. */
-function conflictFixture() {
+function conflictFixture(mainRenames?: { from: string; to: string }) {
   const fixtureRepo = gitRepo({ seedCommit: false, kind: "plan-conflict-repo" });
   const repo = fixtureRepo.dir;
   const git = fixtureRepo.git;
@@ -104,6 +104,7 @@ function conflictFixture() {
   write(".gitignore", "node_modules\n");
   write(A, BASE_A);
   write(B, BASE_B);
+  if (mainRenames) write(mainRenames.from, "export const kept = true;\n".repeat(20));
   git("add", "-A");
   git("commit", "--quiet", "-m", "chore(plan): fixture base");
   const base = git("rev-parse", "HEAD");
@@ -114,6 +115,7 @@ function conflictFixture() {
   const headSha = git("rev-parse", "HEAD");
   git("checkout", "--quiet", "main");
   write(A, BASE_A.replace("  status: queued\n", "  status: retired\n"));
+  if (mainRenames) git("mv", mainRenames.from, mainRenames.to);
   git("commit", "--quiet", "-am", "chore(plan): retire W1-T1");
   git("update-ref", "refs/remotes/origin/main", git("rev-parse", "HEAD"));
   git("update-ref", "refs/pull/11381/head", headSha);
@@ -191,6 +193,39 @@ test("W1-T9289: the conflict round keeps the retirement from main and drops a pl
     assert.deepEqual(red.pushed, []);
   } finally {
     for (const tree of trees) git("worktree", "remove", "--force", tree);
+    rmSync(join(repo, "node_modules"), { force: true });
+    fixtureRepo.cleanup();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T18516: a plan conflict round lands although main renamed a file since the branch was cut", async () => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-plan-conflict-rename-"));
+  const { fixtureRepo, repo, git, headSha } = conflictFixture({ from: "old-name.ts", to: "new-name.ts" });
+  let tree: string | undefined;
+  try {
+    const materialized = runner.materializePlanRoundWorktree({ root } as Config, repo, 11381, headSha);
+    assert.ok(materialized.worktreePath, materialized.failure?.message);
+    tree = materialized.worktreePath!;
+    const pushed: string[] = [];
+    const result = await runner.runPlanScopedFixRound({
+      pr: { ...dirty, headSha }, worktreePath: tree, conflict: true, title: "chore(plan): add priority lines",
+      body: dirty.body!, task: { id: "PR-11381", title: "fixture", files: [A, B] },
+      deps: {
+        preflight: async () => clean,
+        spawn: async () => {
+          writeFileSync(join(tree!, A), BASE_A.replace("  status: queued\n", "  status: retired\n"));
+          return "PR_ACCEPTANCE:\n## Acceptance\n- priority added to b | grep: priority in plan/tasks.d/W1-T2-b.yaml\nEND_PR_ACCEPTANCE";
+        },
+        push: async (sha: string) => { pushed.push(sha); }, updateMetadata: async () => {}, log() {},
+      },
+    } as never);
+    assert.equal(result.outcome, "pushed", result.reason);
+    assert.deepEqual(pushed, [result.headSha]);
+    const landed = git("ls-tree", "-r", "--name-only", result.headSha!).split("\n");
+    assert.ok(landed.includes("new-name.ts") && !landed.includes("old-name.ts"), "main's rename is in the merge commit");
+  } finally {
+    if (tree) git("worktree", "remove", "--force", tree);
     rmSync(join(repo, "node_modules"), { force: true });
     fixtureRepo.cleanup();
     rmSync(root, { recursive: true, force: true });

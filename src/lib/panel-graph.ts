@@ -11,11 +11,12 @@ import { adoptionFindingGone, adoptionLatestPath, readAdoptionLatest, planTaskLa
 import { createHash, randomUUID } from "node:crypto";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { inboxBoardReferents } from "./inbox-board-referents.js";
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { SHARE_ENV, Worker } from "node:worker_threads";
 import { bundledWorkerUrl } from "./child-entry-argv.js";
+import type { PreparedMainEntry } from "./child-entry-store.js";
 import { threadName } from "./thread-names.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -104,7 +105,7 @@ import {
   type Policy,
 } from "./policy.js";
 import { buildActionResultsRoute } from "./action-results.js";
-import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, rotationStampIso } from "./ledger-union.js";
+import { createLedgerRotationMemo, incrementalLedgerDigestVersion, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, rotationStampIso } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { inboxFirstSeenPath, readInboxFirstSeen, withSkillDraftVerdictLock } from "./skill-workshop.js";
 import { InflightLockError, withInflightLock } from "./inflight-lock.js";
@@ -115,8 +116,9 @@ import { inboxVerdictReceiptsPath, mergeVerdictReceipts, proposalVerdictsWithRec
 import { judgementFamily } from "./machine-filing-judge.js";
 import { currentVerifyHumanRulings, currentDeclineState, declineLapse, observedStateOfProposalSummary } from "./verify-human-judge.js";
 import { foldedTwinAsks, projectProposalHumanGates } from "./ask-classification.js";
-import { plainInboxMessage, plainStorePath, readPlainStore, servePlainOptions, type InboxOptionLane, type PlainInboxMessage, type PlainStore, type ServedPlainInboxMessage } from "./inbox-plain.js";
+import { plainInboxMessage, plainStorePath, plainWithApproval, readPlainStore, servePlainOptions, type ApprovalProgress, type InboxOptionLane, type PlainInboxMessage, type PlainStore, type ServedPlainInboxMessage } from "./inbox-plain.js";
 import { operatorThreadItemsOf, type ThreadListInbox } from "./inbox-thread-items.js";
+import { approvalJobInFlight, queueApprovalJob, readApprovalProgress, type ApprovalJobQueued } from "./approval-jobs.js";
 import { narrowQualification, readRecommendationSource, readRecommendationStore, recommendationFor, recommendationStorePath, type RecommendationQualification, type RecommendationStore, type ServedRecommendation } from "./inbox-recommendation.js";
 import { INBOX_STALE_AFTER_MS } from "./nav-badge-view.js";
 import {
@@ -2635,6 +2637,8 @@ export interface InboxStores {
   triage?: Record<string, InboxTriage>;
   /** W1-T8950: the stored recommendations; absent from a file written before they were served. */
   recommendations?: RecommendationStore;
+  /** W1-T18005: where each approval still being filed, or handed back unfiled, stands; absent from a file written before it was served. */
+  approvals?: Record<string, ApprovalProgress>;
   /** The current repository evidence captured by the writer's pinned pass; stored advice is served only against it. */
   recommendationSource?: RecommendationQualification;
 }
@@ -2856,7 +2860,8 @@ export function readInboxStores(inboxRoot: string, proposals: ReadonlyArray<{ id
   const narrow = <T>(store: Record<string, T>): Record<string, T> => Object.fromEntries(Object.entries(store).filter(([id]) => ids.has(id)));
   const captured = readRecommendationSource(stateDir);
   const recommendationSource = captured && (evidence.recommendationRepository === undefined || captured.repository === evidence.recommendationRepository) ? narrowQualification(captured, ids) : undefined;
-  return { fleetDecisions: narrow(fleetLaneStoreForDisplay(stateDir)), plainMessages: narrow(readPlainStore(plainStorePath(stateDir))), recommendations: narrow(readRecommendationStore(recommendationStorePath(stateDir))), ...(recommendationSource ? { recommendationSource } : {}), provenance: inboxProvenance(inboxRoot, proposals, evidence), triage: activeTriage(stateDir, ids, evidence.nowMs ?? systemClock.now()) };
+  return { fleetDecisions: narrow(fleetLaneStoreForDisplay(stateDir)), plainMessages: narrow(readPlainStore(plainStorePath(stateDir))), recommendations: narrow(readRecommendationStore(recommendationStorePath(stateDir))), ...(recommendationSource ? { recommendationSource } : {}), provenance: inboxProvenance(inboxRoot, proposals, evidence), triage: activeTriage(stateDir, ids, evidence.nowMs ?? systemClock.now()),
+    approvals: readApprovalProgress(stateDir, proposals) };
 }
 
 export type InboxSnapshotAttention =
@@ -2901,6 +2906,7 @@ export function inboxLanes(classified: Pick<ClassifiedInbox, "proposals" | "clas
   const stores = classified.stores ?? readInboxStores(inboxRoot, proposals, { plan: classified.plan, ledgerLines });
   // W1-T4087: every item carries its plain message — the stored one, or its kind's template.
   const plainStore = stores.plainMessages;
+  const approvals = stores.approvals ?? {};
   const restoredForReview = new Set(classifications.filter(c => c.retirement?.state === "restored_for_review").map(c => c.proposalId));
   const capturedById = new Map(classifications.map(c => [c.proposalId, c]));
   // W1-T8825: who sent each item and when, from stored instants only.
@@ -2910,7 +2916,7 @@ export function inboxLanes(classified: Pick<ClassifiedInbox, "proposals" | "clas
   };
 
   // W1-T8826: the plain message with each option's intent and, per lane, the route that performs it — attached here, never stored.
-  const servedPlain = (proposal: Proposal, lane: InboxOptionLane) => servePlainOptions(plainInboxMessage(proposal, plainStore), lane, proposal.id,
+  const servedPlain = (proposal: Proposal, lane: InboxOptionLane) => servePlainOptions(plainWithApproval(plainInboxMessage(proposal, plainStore), lane === "declined" ? undefined : approvals[proposal.id]), lane, proposal.id,
     isAgeOnlyInboxInformation(proposal) && classifiedInboxOwner(proposal, capturedById.get(proposal.id) ?? {}) === "fleet");
   // W1-T8950: an operator item's recommended decision, current for its summary and lane, with its route attached here.
   const recommended = (proposal: { id: string; summary: string }, lane: InboxOptionLane): { recommendation?: ServedRecommendation } => {
@@ -2974,7 +2980,9 @@ export function inboxLanes(classified: Pick<ClassifiedInbox, "proposals" | "clas
   const snoozed: InboxSetAsideItem[] = [];
   const kept: InboxSetAsideItem[] = [];
   const classificationById = new Map(classifications.map(c => [c.proposalId, c]));
-  const unsetAside = <T extends { proposalId: string }>(items: T[], lane: InboxSetAsideItem["lane"]): (T & { keptChanged?: string })[] => items.flatMap((item) => {
+  const unsetAside = <T extends { proposalId: string }>(items: T[], lane: InboxSetAsideItem["lane"]): (T & { keptChanged?: string; approval?: ApprovalProgress })[] => items.flatMap((listed) => {
+    const approval = lane === "declined" ? undefined : approvals[listed.proposalId];
+    const item = approval ? { ...listed, approval } : listed;
     const mark = triage[item.proposalId];
     if (mark === undefined) return [item];
     if (mark.archivedAt !== undefined || mark.snoozedUntil !== undefined) {
@@ -3002,7 +3010,9 @@ export function inboxLanes(classified: Pick<ClassifiedInbox, "proposals" | "clas
   // lanes retain records; only the shared projection selects the operator's asks (W1-T5340).
   const ownerOf = (id: string) => restoredForReview.has(id) ? "operator" as const : classifiedInboxOwner(byId.get(id) ?? { id }, capturedById.get(id) ?? {});
   const isOperator = (item: { proposalId: string }) => ownerOf(item.proposalId) === "operator";
-  const humanGates = projectProposalHumanGates(classifications.filter((c) => byId.has(c.proposalId)), "core", ownerOf);
+  // W1-T18005: an approval still being filed asks the operator for nothing; one handed back asks again.
+  const filing = (id: string) => approvals[id] !== undefined && approvals[id].state !== "returned" && classificationById.get(id)?.state !== "declined";
+  const humanGates = projectProposalHumanGates(classifications.filter((c) => byId.has(c.proposalId) && !filing(c.proposalId)), "core", ownerOf);
   const asks = new Set(humanGates.gates.map((gate) => decodeURIComponent(gate.key.split(":")[2]!)));
   const isAsk = (item: { proposalId: string }) => asks.has(item.proposalId);
   // W1-T13479: a verify-human ask and its machine-judge twin are the same question; the lanes above already list one.
@@ -3062,6 +3072,7 @@ function qualifyMaintainedInbox(deps: PanelGraphDeps): ReturnType<NonNullable<Ro
   if (!read) return { status: 503, body: { error: "inbox_not_ready", detail: "The slow lane has not persisted a classification yet." } };
   if (!read.snapshotKey) return { status: 503, body: { error: "inbox_snapshot_pending", detail: "A keyed maintained classification is not available yet." } };
   const age = systemClock.now() - Date.parse(read.classifiedAt ?? "");
+  if (age > INBOX_STALE_AFTER_MS && inboxRenewing(deps)) return { status: 503, body: INBOX_RENEWING };
   if (!Number.isFinite(age) || age < 0 || age > INBOX_STALE_AFTER_MS) return {
     status: 503, body: { error: "inbox_snapshot_stale", detail: "The maintained Inbox classification is not source-verified fresh." },
   };
@@ -3073,7 +3084,7 @@ export const INBOX_LIST_SHAPE = "list";
 
 /** W1-T13292: the fields the Console's mailbox row renders, copied from a full Inbox row when present. */
 const INBOX_LIST_ROW_FIELDS = ["proposalId", "from", "summary", "receivedAt", "lastActivityAt", "groupKey", "lane", "state", "classification",
-  "snapshotAttention", "archivedAt", "snoozedUntil", "awaitingCoreRefresh"] as const;
+  "snapshotAttention", "archivedAt", "snoozedUntil", "awaitingCoreRefresh", "approval"] as const;
 
 /** W1-T13292: one Inbox row with its list fields only: no reasons, plain, draftedTasks or resolution text. The plain
  *  text's options become `optionCount`, and the recommendation keeps its `action` and `group`. */
@@ -3107,8 +3118,10 @@ export function buildInboxRoute(deps: PanelGraphDeps, readPlanSnapshot?: () => P
     path: "/v1/inbox",
     scope: "read",
     cacheQualification: qualify,
+    settle: () => renewLateInbox(deps),
     // A read writes nothing: the ratified-row prune and the fleet lane's snapshot (W1-T4089) are the slow lane's (inbox-view.ts).
     handler: async (req, res) => {
+      await renewLateInbox(deps);
       const qualified = qualify(req);
       if (qualified && "status" in qualified) { sendJson(res, qualified.status, qualified.body); return; }
       const shape = inboxShapeOf(req.url);
@@ -3203,7 +3216,12 @@ export function attentionLedgerMemo(deps: PanelGraphDeps) {
       if (row.step === "ratify.approved" || row.step === "verify_human.judged") return [row];
       const receipt = verdictReceiptOf(row);
       return receipt ? [{ ...receipt }] : [];
-    }), { pattern: ATTENTION_LEDGER_LINE });
+    }), {
+      // W1-T18008: each archive's rows are kept beside the ledger, so a restart unpacks only an archive it has not seen.
+      // Bump the version when the reducer keeps other fields; a changed step list changes it by itself.
+      pattern: ATTENTION_LEDGER_LINE, holder: "inbox-attention",
+      durableDigest: { reducerVersion: incrementalLedgerDigestVersion("1", ATTENTION_LEDGER_STEPS, ATTENTION_LEDGER_LINE) },
+    });
     attentionLedgerMemos.set(deps, memo);
   }
   return memo;
@@ -3293,8 +3311,10 @@ export function buildInboxAttentionCensusRoute(deps: PanelGraphDeps, readPlanSna
   return {
     method: "GET", path: "/v1/inbox/attention-census", scope: "read",
     cacheQualification: () => qualifyMaintainedInbox(deps),
+    settle: () => renewLateInbox(deps),
     handler: async (_req, res) => {
       res.setHeader("cache-control", "private, no-store");
+      await renewLateInbox(deps);
       if (refusePlanSourceUnavailable(deps, res)) return;
       const classified = await inboxRead(deps, readPlanSnapshot);
       if (!classified) return void inboxNotReady(res);
@@ -3305,6 +3325,7 @@ export function buildInboxAttentionCensusRoute(deps: PanelGraphDeps, readPlanSna
         return;
       }
       if (builtAtMs - classifiedAtMs > INBOX_STALE_AFTER_MS) {
+        if (inboxRenewing(deps)) return void sendJson(res, 503, INBOX_RENEWING);
         sendJson(res, 503, { error: "attention_snapshot_stale", detail: "The slow lane's Inbox classification is stale; a fresh classification is required before reporting current attention counts." });
         return;
       }
@@ -3616,6 +3637,34 @@ export function readSlowLaneInbox(deps: PanelGraphDeps, opts: { inPlace?: boolea
   const persisted = stamp === undefined ? undefined : readPersistedInbox(stateDir);
   installInbox(slot, stamp, persisted && inboxSourceMatches(deps.inboxSourceIdentity, persisted) ? persisted : undefined);
   return slowLaneInboxView(slot, deps);
+}
+
+/** PRIMARY CONTROL: the longest a read waits for a running renewal, inside the Console's 5 s read timeout. */
+export const INBOX_RENEWAL_WAIT_MS = 4_000;
+
+/** What a read is told when its wait ended before the renewal did: late, not failed, so a reader says so and reads again. */
+export const INBOX_RENEWING = { error: "inbox_snapshot_pending", detail: "The Inbox is being renewed after a quiet stretch; read again in a few seconds." } as const;
+
+/** Whether a newer Inbox file is being built right now. */
+export function inboxRenewing(deps: PanelGraphDeps): boolean {
+  return inboxSlotOf(inboxBuildInputOf(deps)).building !== undefined;
+}
+
+/**
+ * W1-T18573: only a read renews serve's held copy, so after a quiet stretch the first read found one past
+ * {@link INBOX_STALE_AFTER_MS} and was refused, although the slow lane had kept the file current. When the held copy is
+ * too old and a newer file is already being built, this settles once that build has; undefined when there is nothing to
+ * wait for. The caller judges the age afterwards as before, so a file that is itself too old is still refused.
+ */
+export function renewLateInbox(deps: PanelGraphDeps, waitMs = INBOX_RENEWAL_WAIT_MS): Promise<void> | undefined {
+  if (!deps.inboxFromSlowLane) return undefined;
+  const held = readSlowLaneInbox(deps);
+  const building = inboxSlotOf(inboxBuildInputOf(deps)).building;
+  if (!held || !building || (deps.inboxClock ?? systemClock).now() - Date.parse(held.generatedAt) <= INBOX_STALE_AFTER_MS) return undefined;
+  return new Promise((resolve) => {
+    const bound = setTimeout(resolve, waitMs);
+    void building.then(() => { clearTimeout(bound); resolve(); });
+  });
 }
 
 /** One deps' view of a slot's shared read: the shared parse, lanes and pages, with this deps' own plan reader. */
@@ -3950,6 +3999,7 @@ export function buildInboxThreadReadRoute(deps: PanelGraphDeps): Route {
     tier: "low",
     handler: jsonAction(validateThreadRead, async (input, _req, res) => {
       const proposalId = proposalIdOfThread(input.threadId)!;
+      await renewLateInbox(deps);
       const classified = deps.inboxFromSlowLane ? await inboxRead(deps) : undefined;
       const qualified = qualifyMaintainedInbox(deps);
       if (qualified && "status" in qualified) { sendJson(res, qualified.status, qualified.body); return; }
@@ -3995,6 +4045,8 @@ export interface RatifyCliGateway {
   /** W1-T10823: ONE typed `rmd plan` run against a verified managed target checkout (`--repo-root`). Same owned runner. */
   productPlan?(target: RatifyProductPlanTarget): Promise<RatifyCliHandoff>;
   approve(proposalId: string): void;
+  /** W1-T18376: ONE `rmd approve --each` over several ids, with the owned runner; each id gets its own `ratify.cli_*` rows. */
+  approveEach?(proposalIds: readonly string[]): Promise<void>;
   /** W1-T17679: the approve route queues a daemon job; serve spawns nothing. */
   queueApproval?(proposalId: string): ApprovalJobQueued;
   reframe(proposalId: string, feedback: string, input?: InboxInputReference): void;
@@ -4019,12 +4071,18 @@ export function fleetLaneStoreForDisplay(stateDir: string): ReturnType<typeof re
   }
 }
 
+export { APPROVAL_JOBS_DIR, approvalJobInFlight, approvalJobsWaiting, publishApprovalJob, queueApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type ApprovalJobQueued } from "./approval-jobs.js";
+
 export type RatifyCliTree = {
   ledgerPath: string;
   causalScope?: InboxCausalScope;
   freshTree: <T>(action: (tree: { path: string; sha: string }) => Promise<T>) => Promise<T>;
   spawn?: typeof spawn;
+  /** W1-T18553: readies the prebuilt entry the child at `treePath` starts from. Absent, or on any miss: it starts from source. */
+  mainEntry?: (treePath: string) => Promise<PreparedMainEntry>;
 };
+/** W1-T18553: the hand-offs whose verb bin/rmd starts from the prebuilt entry. */
+const PREBUILT_VERBS: ReadonlySet<string> = new Set(["approve", "reframe"]);
 
 export interface RatifyCliHandle extends RatifyCliGateway {
   approve(proposalId: string): Promise<void> | undefined;
@@ -4053,20 +4111,27 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
     }
   };
   const running = new Map<string, number>();
-  const handOff = (s: RatifyCliTree, proposalId: string, args: string[], label: string): Promise<RatifyCliHandoff> => {
-    running.set(proposalId, (running.get(proposalId) ?? 0) + 1);
+  const handOff = (s: RatifyCliTree, named: string | readonly string[], args: string[], label: string): Promise<RatifyCliHandoff> => {
+    const proposalIds = typeof named === "string" ? [named] : named;
+    for (const id of proposalIds) running.set(id, (running.get(id) ?? 0) + 1);
     const record = (step: string, extra: Record<string, unknown>) => {
-      try {
-        appendPanelLedger(s.ledgerPath, step, proposalId, "ratify-gateway", { verb: args[0], ...extra });
-      } catch (err) {
-        process.stderr.write(`${JSON.stringify({ step, task_id: proposalId, verb: args[0], ...extra, ledger_error: String(err) })}\n`);
+      for (const id of proposalIds) {
+        try {
+          appendPanelLedger(s.ledgerPath, step, id, "ratify-gateway", { verb: args[0], ...extra });
+        } catch (err) {
+          process.stderr.write(`${JSON.stringify({ step, task_id: id, verb: args[0], ...extra, ledger_error: String(err) })}\n`);
+        }
       }
     };
-    const runChild = (tree: { path: string; sha: string }) => new Promise<RatifyCliHandoff>((resolve, reject) => {
+    const runChild = (tree: { path: string; sha: string }): Promise<RatifyCliHandoff> =>
+      s.mainEntry && PREBUILT_VERBS.has(args[0]!) ? s.mainEntry(tree.path).then((entry) => startChild(tree, entry)) : startChild(tree);
+    const startChild = (tree: { path: string; sha: string }, entry?: PreparedMainEntry) => new Promise<RatifyCliHandoff>((resolve, reject) => {
+      const sourceArgs = entry?.source && entry.lookup.outcome !== "miss" ? ["--main-entry-source", JSON.stringify(entry.source)] : [];
+      const entryFields = entry ? { entry: entry.lookup.outcome === "miss" ? entry.lookup.reason : `store-${entry.lookup.outcome}`, entry_waited_ms: entry.waitedMs ?? 0 } : {};
       const log = openLog(label);
       let child: ReturnType<typeof spawn>;
       try {
-        child = (s.spawn ?? spawn)(join(tree.path, "bin", "rmd"), args, {
+        child = (s.spawn ?? spawn)(join(tree.path, "bin", "rmd"), [...sourceArgs, ...args], {
           cwd: tree.path, detached: true, stdio: ["ignore", log.fd, log.fd], env: { ...process.env, RMD_SELF_SYNC_DONE: "1" },
         });
       } finally {
@@ -4077,7 +4142,7 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
         record("ratify.cli_exited", { code, signal, log: log.name, sha: tree.sha });
         resolve({ outcome: code === 0 && !signal ? "queued" : "refused" });
       });
-      if (child.pid !== undefined) record("ratify.cli_started", { pid: child.pid, log: log.name, sha: tree.sha });
+      if (child.pid !== undefined) record("ratify.cli_started", { pid: child.pid, log: log.name, sha: tree.sha, ...entryFields });
       child.unref();
     });
     return s.freshTree(runChild)
@@ -4086,9 +4151,11 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
         return { outcome: "unknown" };
       })
       .finally(() => {
-        const left = (running.get(proposalId) ?? 1) - 1;
-        if (left > 0) running.set(proposalId, left);
-        else running.delete(proposalId);
+        for (const id of proposalIds) {
+          const left = (running.get(id) ?? 1) - 1;
+          if (left > 0) running.set(id, left);
+          else running.delete(id);
+        }
       });
   };
   return {
@@ -4107,6 +4174,10 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
       spawnDetached(["approve", proposalId], `approve-${proposalId}`);
       return undefined;
     },
+    ...(seams ? { approveEach(proposalIds: readonly string[]) {
+      if (proposalIds.length === 1) return handOff(seams, proposalIds, ["approve", proposalIds[0]!], `approve-${proposalIds[0]}`).then(() => undefined);
+      return handOff(seams, proposalIds, ["approve", "--each", ...proposalIds], `approve-each-${proposalIds.length}`).then(() => undefined);
+    } } : {}),
     reframe(proposalId, feedback, input) {
       const causalScope = seams?.causalScope;
       if (input && (causalScope === undefined || typeof causalScope.instance !== "string" || causalScope.instance.length === 0 || !verifiedInboxInput(input, causalScope, proposalId, feedback))) return Promise.resolve<RatifyCliHandoff>({ outcome: "unknown" });
@@ -4121,57 +4192,6 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
     ...(seams ? { queueApproval: (proposalId: string) => queueApprovalJob(dirname(seams.ledgerPath), seams.ledgerPath, proposalId) } : {}),
     inFlight: (proposalId) => running.has(proposalId) || (seams !== undefined && approvalJobInFlight(dirname(seams.ledgerPath), proposalId)),
   };
-}
-
-// W1-T17679: the approval job store; `<sha256>.json` is queued, `.running.json` claimed.
-export const APPROVAL_JOBS_DIR = "approval-jobs";
-
-export interface ApprovalJob { version: "approval-job-v1"; proposalId: string; queuedAt: string; runner?: string; startedAt?: string }
-export type ApprovalJobQueued = { outcome: "queued" | "already_queued" };
-
-const approvalJobKey = (proposalId: string) => createHash("sha256").update(proposalId).digest("hex");
-export const queuedJobPath = (stateDir: string, proposalId: string) => join(stateDir, APPROVAL_JOBS_DIR, `${approvalJobKey(proposalId)}.json`);
-export const runningJobPath = (stateDir: string, proposalId: string) => join(stateDir, APPROVAL_JOBS_DIR, `${approvalJobKey(proposalId)}.running.json`);
-
-export function readApprovalJob(path: string): ApprovalJob | undefined {
-  let text: string;
-  try { text = readFileSync(path, "utf8"); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  const job = JSON.parse(text) as ApprovalJob;
-  if (job?.version !== "approval-job-v1" || typeof job.proposalId !== "string") throw new Error(`${basename(path)} is not an approval job`);
-  return job;
-}
-
-export function publishApprovalJob(path: string, job: ApprovalJob, exclusive: boolean): boolean {
-  mkdirSync(dirname(path), { recursive: true });
-  const aside = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(aside, `${JSON.stringify(job)}\n`);
-  let placed = false;
-  try {
-    if (exclusive) linkSync(aside, path); else renameSync(aside, path);
-    placed = true;
-    return true;
-  } catch (error) {
-    if (exclusive && (error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw error;
-  } finally {
-    if (exclusive || !placed) unlinkSync(aside);
-  }
-}
-
-// A claim counts while its file stands: serve cannot probe a pid in the daemon's container. The daemon clears a dead one.
-export function approvalJobInFlight(stateDir: string, proposalId: string): boolean {
-  return existsSync(queuedJobPath(stateDir, proposalId)) || existsSync(runningJobPath(stateDir, proposalId));
-}
-
-export function queueApprovalJob(stateDir: string, ledgerPath: string, proposalId: string, clock: Clock = systemClock): ApprovalJobQueued {
-  if (approvalJobInFlight(stateDir, proposalId)) return { outcome: "already_queued" };
-  const queued = publishApprovalJob(queuedJobPath(stateDir, proposalId), { version: "approval-job-v1", proposalId, queuedAt: clock.iso() }, true);
-  if (!queued) return { outcome: "already_queued" };
-  appendPanelLedger(ledgerPath, "ratify.approval_queued", proposalId, "ratify-gateway", { verb: "approve" }, clock);
-  return { outcome: "queued" };
 }
 
 interface ApproveProposalInput {

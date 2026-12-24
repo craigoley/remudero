@@ -1,5 +1,5 @@
 import { operatorReleaseContractChanged, qualifyReleaseEvidence, releaseContractPins } from "./operator-release.js";
-import { appendFileSync, closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFile, execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
 import { basename, dirname, join, posix } from "node:path";
@@ -184,6 +184,25 @@ function validateLedgerEvidence(value: unknown, id: string): LedgerEvidenceSpec 
   };
 }
 
+/** W1-T18047: the ledger step a fix expects to see less of, and the field values that narrow it when it also carries healthy rows. */
+export interface AfterCheckSpec {
+  step: string;
+  match?: Readonly<Record<string, string | number | boolean>>;
+}
+
+function validateAfterCheck(value: unknown, id: string): AfterCheckSpec {
+  const refuse = (): never => {
+    throw new PlanError(`task ${id}: after_check takes step (one exact ledger step name) and an optional match (field: text, number or true/false)`);
+  };
+  if (value === null || typeof value !== "object" || Array.isArray(value)) refuse();
+  const { step, match, ...unknown } = value as Record<string, unknown>;
+  if (Object.keys(unknown).length > 0 || typeof step !== "string" || !LEDGER_STEP_NAME.test(step)) refuse();
+  if (match === undefined) return { step: step as string };
+  if (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0 ||
+    !Object.values(match).every((v) => ["string", "number", "boolean"].includes(typeof v))) refuse();
+  return { step: step as string, match: match as AfterCheckSpec["match"] };
+}
+
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
  *  `moved_from: remudero@<40-hex public commit>`. */
 export const MOVED_FROM_VALUE = /^remudero@([0-9a-f]{40})$/;
@@ -208,6 +227,8 @@ export interface Task {
   symptom_query?: SymptomQuery;
   /** Ledger rows the daemon extracts for the worker before it starts; absent for a task that reads none. */
   ledger_evidence?: LedgerEvidenceSpec;
+  /** W1-T18047: what should happen less often after this merges; lib/after-check.ts measures it, and nothing acts on it. */
+  after_check?: AfterCheckSpec;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
   type: TaskType;
@@ -237,6 +258,8 @@ export interface Task {
    *  lib/status.ts) and never written back here; see CLAUDE.md on why this is not a completion signal. */
   status: TaskStatus;
   dispatch_hold?: boolean;
+  /** W1-T13159: the filer knows a workflow path makes this an operator build. Lifts the lint finding, never the hold. */
+  operator_build?: true;
   /** W1-T10331: opaque non-secret reference to an operator's new-path-approval-v1 confirmation. It
    *  names a receipt; it never carries one, and on its own it admits nothing. */
   new_path_approval_ref?: string;
@@ -280,6 +303,8 @@ export interface Task {
   /** Operator-only retirement category (W1-T1287): why a `blocked` task will never be built. Never
    *  auto-written; see CLAUDE.md's plan-hygiene section, {@link RETIREMENT_REASONS} and Why: docs/forensics/plan.md#taskretirement. */
   retirement?: RetirementReason;
+  /** W1-T18606: the open status a retired record still carries on disk; `status` then reads `blocked`. Absent when they agree. */
+  retired_status?: TaskStatus;
   /** W1-T9729: the task a retirement hands its origin to; the origin stays held until that task lands. */
   superseded_by?: string;
   /** The task this one replaces; its record may live in another catalog. */
@@ -1012,9 +1037,9 @@ function parsedTasks(
       const kind = Array.isArray(verify) ? "list" : typeof verify === "object" ? "mapping" : typeof verify;
       throw new PlanError(`task ${id}: invalid verify ${kind} (must be ${TASK_VERIFY_MODES.join("|")})`);
     }
-    const status = (e.status ?? "queued") as TaskStatus;
-    if (!TASK_STATUSES.includes(status)) {
-      throw new PlanError(`task ${id}: invalid status '${status}' (must be ${TASK_STATUSES.join("|")}; status is decorative/initial-state only — real merge-state is derived from GitHub, never written back here)`);
+    const writtenStatus = (e.status ?? "queued") as TaskStatus;
+    if (!TASK_STATUSES.includes(writtenStatus)) {
+      throw new PlanError(`task ${id}: invalid status '${writtenStatus}' (must be ${TASK_STATUSES.join("|")}; status is decorative/initial-state only — real merge-state is derived from GitHub, never written back here)`);
     }
     if (e.dispatch_hold !== undefined && typeof e.dispatch_hold !== "boolean") {
       throw new PlanError(`task ${id}: dispatch_hold must be a boolean`);
@@ -1026,6 +1051,10 @@ function parsedTasks(
     if (retirement !== undefined && !RETIREMENT_REASONS.includes(retirement)) {
       throw new PlanError(`task ${id}: invalid retirement '${String(retirement)}' (must be ${RETIREMENT_REASONS.join("|")})`);
     }
+    // W1-T18606: a retired task is never built, whatever its status says. Every reader of a plan takes its tasks from here, and
+    // the selector, the no-start count and the board refuse `blocked`, so an open status under a retirement reads as `blocked`.
+    const retiredStillOpen = retirement !== undefined && writtenStatus !== "blocked" && !MERGED_STATUSES.has(writtenStatus);
+    const status: TaskStatus = retiredStillOpen ? "blocked" : writtenStatus;
     const supersededBy = e.superseded_by;
     if (supersededBy !== undefined && (typeof supersededBy !== "string" || !TASK_ID_SHAPE.test(supersededBy))) {
       throw new PlanError(`task ${id}: superseded_by must be a task id, got '${String(supersededBy)}'`);
@@ -1060,6 +1089,8 @@ function parsedTasks(
       goal: typeof e.goal === "string" ? e.goal : undefined,
       symptom_query: validateSymptomQuery(e.symptom_query, id),
       ledger_evidence: validateLedgerEvidence(e.ledger_evidence, id),
+      // Absent stays absent, so a record that declares none hashes as before.
+      ...(e.after_check !== undefined ? { after_check: validateAfterCheck(e.after_check, id) } : {}),
       plan_refs: Array.isArray(e.plan_refs) ? (e.plan_refs as string[]) : undefined,
       ci_learning_prs: Array.isArray(e.ci_learning_prs)
         ? (e.ci_learning_prs as unknown[]).filter((n): n is number => typeof n === "number")
@@ -1077,6 +1108,8 @@ function parsedTasks(
       ...(replacedPins !== undefined ? { replaces_pinned: replacedPins } : {}),
       status,
       dispatch_hold: e.dispatch_hold as boolean | undefined,
+      // Absent stays absent, so a record that declares none hashes as before.
+      ...(e.operator_build === true ? { operator_build: true as const } : {}),
       new_path_approval_ref: e.new_path_approval_ref as string | undefined,
       not_before: validateNotBefore(e.not_before, id),
       precondition: validatePrecondition(e.precondition, id),
@@ -1102,6 +1135,7 @@ function parsedTasks(
       context: e.context as ContextClaim[] | undefined,
       files: Array.isArray(e.files) ? (e.files as string[]) : undefined,
       retirement,
+      ...(retiredStillOpen ? { retired_status: writtenStatus } : {}),
       superseded_by: supersededBy,
       ...(rebuilds !== undefined ? { rebuilds } : {}),
       ...(typeof e.moved_from === "string" ? { moved_from: e.moved_from } : {}),
@@ -1136,7 +1170,7 @@ export function loadPlanFromYaml(text: string, sourceLabel: string): Plan {
 
 /** The shard files under `plan/tasks.d/`, sorted. Returns `[]` when the directory does not exist —
  *  the back-compat case for a plan that has not migrated to sharding yet (W1-T122). */
-function listShardFiles(shardDir: string): string[] {
+export function listShardFiles(shardDir: string): string[] {
   let entries: string[];
   try {
     entries = readdirSync(shardDir);
@@ -1587,6 +1621,15 @@ function codeCatalogIds(root: string): ReadonlySet<string> {
   return ids;
 }
 
+/** The code checkout's repository. W1-T17898: the image's /app is a copy with no `.git`, so there the package names it, under
+ *  the satellite's owner. A checkout whose `.git` exists but names no origin still throws. */
+function codeRepository(owner: string): { owner: string; repo: string } {
+  if (existsSync(join(codeRoot, ".git"))) return resolveOwnerRepoAt(codeRoot);
+  const { name } = JSON.parse(readFileSync(join(codeRoot, "package.json"), "utf8")) as { name?: unknown };
+  if (typeof name !== "string" || name === "") throw new Error(`${codeRoot} has no .git and its package.json has no name`);
+  return { owner, repo: name };
+}
+
 /**
  * W1-T16243 — true only for a core record (its repo names the code checkout's repository) read from a checkout of a
  * DIFFERENT repository (a satellite such as the ops catalog) whose depends_on id only the code checkout's plan holds.
@@ -1597,8 +1640,8 @@ function codeCatalogHolds(planRoot: string, task: Task, dep: string): boolean {
   let own: { owner: string; repo: string };
   let code: { owner: string; repo: string };
   try {
-    code = resolveOwnerRepoAt(codeRoot);
     own = resolveOwnerRepoAt(planRoot);
+    code = codeRepository(own.owner);
   } catch (error) {
     // deliberate: no resolvable origin (a temp fixture) is no satellite; the unknown-dependency PlanError stands.
     void error;

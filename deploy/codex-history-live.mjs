@@ -17,8 +17,10 @@
 // thread's row and rollout file under that lock, and deletes only what still qualifies. A Codex process
 // that touched the thread first is seen (its row is young: kept). One that comes later waits for the lock.
 //
-// NEVER WAITS LONG, NEVER MAKES CODEX WAIT LONG. Batches adapt to about BATCH_TARGET_MS, and the lock is
-// free for at least as long as it was held. A delete that would scan a table of more than SCAN_MAX_ROWS rows
+// NEVER WAITS LONG, NEVER MAKES CODEX WAIT LONG. Codex gives up on a locked database after 5 seconds. A batch adapts to
+// about BATCH_TARGET_MS and also ends there: its size comes from the one before, and the next threads can be far larger
+// (on 2026-12-23 one batch held the lock for 8.9 s). The threads ahead are read first, with no lock, so the disk's slow
+// part is over when the lock is taken. The lock is then free for at least as long as it was held. A delete that would scan a table of more than SCAN_MAX_ROWS rows
 // is refused, before it starts and again under each lock (Codex has tables that cascade from `threads` with
 // no index on the reference).
 // The write-ahead log is checkpointed as it goes, and a log that readers keep from being checkpointed
@@ -26,8 +28,13 @@
 //
 // THE SPACE. No VACUUM: it copies the whole file and holds the write lock throughout. Deleted rows leave
 // free pages that Codex fills before the file grows again. Where the database is in incremental
-// auto-vacuum mode, free pages at the end of the file are given back in small steps; otherwise the
-// report says how much is free for reuse.
+// auto-vacuum mode, they are given back to the disk in small steps, after each batch and not at the end:
+// SQLite searches the whole list of free pages for each page it gives back, so on a copy of the fleet's
+// 16 GiB, with 13 GiB free, that ran at 1 MiB/s and one step held the lock for 2 s. Otherwise the report
+// says how much is free for reuse.
+//
+// ONE AT A TIME. The nightly rung and scripts/disk-relief.mjs both run it, so a run that finds another one's lock deletes
+// nothing and says so. A lock whose owner is gone is taken over.
 //
 // It opens only state_<n>.sqlite and thread_history_<n>.sqlite, never a login or config file.
 //
@@ -37,6 +44,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { takeLock } from "../scripts/disk-relief.mjs";
 
 const MOUNT = "/home/node/.codex";
 const HISTORY_TABLES = ["thread_items", "thread_turns", "thread_realtime_items", "thread_history_projection_state"];
@@ -45,7 +53,7 @@ const BATCH_MAX = 100;
 const LOCK_WAIT_MS = 1000;
 const LOCK_TRIES = 30;
 const WAL_LIMIT_BYTES = 256 * 1024 * 1024;
-const VACUUM_PAGES = 500;
+const VACUUM_MAX_PAGES = 4000;
 const SCAN_MAX_ROWS = 1000;
 
 const args = process.argv.slice(2);
@@ -127,7 +135,8 @@ const pragma = (db, schema, name) => Number(Object.values(db.prepare(`PRAGMA ${s
 
 class Stop extends Error {}
 
-/** Run `fn` with the write lock of every attached database. A busy database is waited for in short tries. */
+/** Run `fn` with the write lock of every attached database. A busy database is waited for in short tries. `fn` gets a
+ *  function that says when the lock has been held for BATCH_TARGET_MS, and it ends its work then. */
 function locked(db, fn) {
   for (let tries = 1; ; tries++) {
     try { db.exec("BEGIN IMMEDIATE"); break; } catch (e) {
@@ -138,7 +147,7 @@ function locked(db, fn) {
   }
   const from = Date.now();
   try {
-    const value = fn();
+    const value = fn(() => Date.now() - from >= BATCH_TARGET_MS);
     db.exec("COMMIT");
     return { value, heldMs: Date.now() - from };
   } catch (e) {
@@ -182,18 +191,48 @@ function boundOne(stateDb, historyDbs) {
     if (dryRun) return;
 
     const read = db.prepare("SELECT rollout_path FROM main.threads WHERE id = ? AND updated_at < ?");
+    const rowsOf = history.map((t) => db.prepare(`SELECT * FROM ${t} WHERE thread_id = ?`));
+    /** The next threads, as many as can be read in BATCH_TARGET_MS, and one at least. Reading brings their pages into memory. */
+    const readAhead = () => {
+      const from = Date.now(), ids = [];
+      while (ids.length < batch && next + ids.length < gone.length && (ids.length === 0 || Date.now() - from < BATCH_TARGET_MS)) {
+        const id = gone[next + ids.length];
+        for (const rows of rowsOf) for (const _row of rows.iterate(id));
+        ids.push(id);
+      }
+      return ids;
+    };
     const drop = [...history.map((t) => db.prepare(`DELETE FROM ${t} WHERE thread_id = ?`))];
     const dropThread = db.prepare("DELETE FROM main.threads WHERE id = ? AND updated_at < ?");
-    let batch = 5, next = 0, threads = 0, rows = 0, kept = 0, longest = 0, why = "";
+    const shrinks = schemas.map(([schema]) => schema).filter((schema) => pragma(db, schema, "auto_vacuum") === 2);
+    let batch = 5, pages = 50, next = 0, threads = 0, rows = 0, kept = 0, longest = 0, why = "";
+    const giveBack = () => {
+      for (const schema of shrinks) {
+        for (let free = pragma(db, schema, "freelist_count"), before = Infinity; free > 0 && free < before; before = free, free = pragma(db, schema, "freelist_count")) {
+          if (Date.now() >= deadline) throw new Stop("the time budget is spent");
+          const { heldMs } = locked(db, (late) => {
+            // SQLite gives back one page for each row that is read, so the step can end after any of them.
+            for (const _page of db.prepare(`PRAGMA ${schema}.incremental_vacuum(${pages})`).iterate()) if (late()) break;
+          });
+          longest = Math.max(longest, heldMs);
+          pages = Math.max(10, Math.min(VACUUM_MAX_PAGES, heldMs > BATCH_TARGET_MS ? Math.floor(pages / 2) : pages * 2));
+          checkpoint(db, schemas);
+          sleep(Math.max(20, heldMs));
+        }
+      }
+    };
     try {
+      giveBack();
       while (next < gone.length) {
         if (Date.now() >= deadline) throw new Stop("the time budget is spent");
-        const ids = gone.slice(next, next + batch);
-        const { value, heldMs } = locked(db, () => {
+        const ids = readAhead();
+        const { value, heldMs } = locked(db, (late) => {
           const grown = large();
           if (grown !== undefined) throw new Stop(`${grown}, which a delete scans, grew past ${SCAN_MAX_ROWS} rows`);
-          const n = { threads: 0, rows: 0, kept: 0 };
+          const n = { seen: 0, threads: 0, rows: 0, kept: 0 };
           for (const id of ids) {
+            if (n.seen > 0 && late()) break;
+            n.seen++;
             const row = read.get(id, cutoff);
             if (row === undefined || rolloutExists(String(row.rollout_path))) { n.kept++; continue; }
             for (const d of drop) n.rows += Number(d.run(id).changes);
@@ -201,21 +240,13 @@ function boundOne(stateDb, historyDbs) {
           }
           return n;
         });
-        next += ids.length;
+        next += value.seen;
         threads += value.threads; rows += value.rows; kept += value.kept;
         longest = Math.max(longest, heldMs);
-        batch = Math.max(1, Math.min(BATCH_MAX, heldMs > BATCH_TARGET_MS ? Math.floor(batch / 2) : batch * 2));
+        batch = Math.max(1, Math.min(BATCH_MAX, heldMs > BATCH_TARGET_MS ? Math.floor(value.seen / 2) : batch * 2));
         checkpoint(db, schemas);
         sleep(Math.max(20, heldMs));
-      }
-      for (const [schema] of schemas) {
-        while (pragma(db, schema, "auto_vacuum") === 2 && pragma(db, schema, "freelist_count") > 0) {
-          if (Date.now() >= deadline) throw new Stop("the time budget is spent");
-          const { heldMs } = locked(db, () => db.prepare(`PRAGMA ${schema}.incremental_vacuum(${VACUUM_PAGES})`).all());
-          longest = Math.max(longest, heldMs);
-          checkpoint(db, schemas);
-          sleep(Math.max(20, heldMs));
-        }
+        giveBack();
       }
     } catch (e) {
       if (!(e instanceof Stop)) throw e;
@@ -241,11 +272,14 @@ function checkpoint(db, schemas) {
   }
 }
 
+const lock = path.join(tree, ".codex-history-live.lock");
+let holds = false;
 try {
   const states = files(/^state_\d+\.sqlite$/);
   const unknown = findSessions();
   if (states.length === 0) say("deleted nothing — no Codex state database (state_*.sqlite) in this tree");
   else if (unknown && !dryRun) say(`deleted nothing — ${unknown}, so no rollout was proved gone`);
+  else if (!dryRun && !(holds = takeLock(lock))) say("deleted nothing — another run is pruning this tree now");
   else {
     say(unknown ? `an upper limit only — ${unknown}, and a real run would delete nothing` : `rollouts looked for in ${sessionsDirs.join(", ")}`);
     for (const f of states) boundOne(f, files(/^thread_history_\d+\.sqlite$/));
@@ -253,4 +287,6 @@ try {
 } catch (e) {
   say(`failed — ${String(e?.message ?? e).split("\n")[0]}; each committed batch stays`);
   process.exitCode = 1;
+} finally {
+  if (holds) fs.rmSync(lock, { force: true });
 }

@@ -105,9 +105,10 @@ function instance(t: TestContext) {
   return made;
 }
 
-/** W1-T17798: main also holds a correction of the head's task record, the one cause left that refreshes a head before its review. */
-const CORRECTED: Partial<Parameters<typeof refreshHeadAtEligibility>[2]> = { refreshBeforeReview: (ctx) =>
-  arm.refreshHeadBeforeReview({ ...ctx, recordCorrection: async () => ({ state: "due", files: [OWN] }) }) };
+/** W1-T18401: the head is next in line and its merge step cannot judge main's change, the one cause left that refreshes a head
+ *  before its review. */
+const REFRESH_DUE: Partial<Parameters<typeof refreshHeadAtEligibility>[2]> = { refreshBeforeReview: (ctx, base = arm.realArmDepsAsync, exec) =>
+  arm.refreshHeadBeforeReview({ ...ctx, nextInLine: true }, () => ({ ...base(), judgeMergedHead: undefined }), exec) };
 
 /** The ask the production sweep effects hand the light pass (src/cli/commands/sweep.ts), over this instance. */
 function productionAsk(root: string, ledgerPath: string, asked: string[], over: Partial<Parameters<typeof refreshHeadAtEligibility>[2]> = {}) {
@@ -116,7 +117,7 @@ function productionAsk(root: string, ledgerPath: string, asked: string[], over: 
     // The ask runs detached from the pass, so its own containment is scoped here, around the stubbed gh it writes through.
     return withLiveWritesAllowed(() => refreshHeadAtEligibility(host, { prUrl: pr.prUrl, prNumber: pr.prNumber, headSha: pr.headSha, headRefName: pr.headRefName!,
       isDraft: pr.isDraft, taskId: pr.taskId! }, { owner: OWNER, repo: REPO, ledgerPath, runId: "SWEEP-T17608", configRoot: root,
-      subjectRepoDir: REPO_ROOT, findTask: async () => ({ outcome: "absent" }), ...over,
+      findTask: async () => ({ outcome: "absent" }), ...over,
       reviewLedger: over.reviewLedger ?? ledger }));
   };
 }
@@ -139,7 +140,7 @@ test("W1-T17608 criterion 1: the sweep updates a review-eligible head main chang
   const { root, ledgerPath, rows } = instance(t);
   await withGhShim(routes({}), async (shim: GhShim) => {
     const asked: string[] = [], reviewed: string[] = [];
-    const ask = productionAsk(root, ledgerPath, asked, CORRECTED);
+    const ask = productionAsk(root, ledgerPath, asked, REFRESH_DUE);
     await lightPass(t, ledgerPath, [view()], ask, reviewed);
     assert.deepEqual(reviewed, [], "THE CLAIM: no review is admitted for the head while its refresh runs");
     await settle();
@@ -172,7 +173,7 @@ test("W1-T17608 criterion 1: a full pass that first sees the head eligible updat
     const deps: SweepDeps = {
       log: () => {}, arm: () => "armed", close: () => {}, dispatchFix: () => {}, escalate: () => {},
       postReview: async (pr) => { reviewed.push(`${pr.prNumber}@${pr.headSha}`); },
-      ledgerPath, runId: "SWEEP-T17608-FULL", now: () => NOW, refreshHeadAtEligibility: productionAsk(root, ledgerPath, asked, CORRECTED),
+      ledgerPath, runId: "SWEEP-T17608-FULL", now: () => NOW, refreshHeadAtEligibility: productionAsk(root, ledgerPath, asked, REFRESH_DUE),
     };
     // A one-shot `rmd sweep` full pass, not the daemon's light pass, is the first to see the head eligible.
     await sweep.runSweep([view()], deps, DEFAULT_SWEEP_POLICY);
@@ -185,18 +186,6 @@ test("W1-T17608 criterion 1: a full pass that first sees the head eligible updat
     await settle();
     assert.deepEqual(reviewed, [], "a later full pass reads the ruling and still admits no review for the refreshed head");
   });
-});
-
-test("W1-T17608 criterion 1: a head main holds a correction of its task record for is held the same way", async (t) => {
-  const { root, ledgerPath } = instance(t);
-  const reviewed: string[] = [];
-  const ruling: arm.BeforeReviewRefresh = { outcome: "refreshed", updated: true, cause: "task_record_corrected", files: [], correctedFiles: [OWN] };
-  const ask = productionAsk(root, ledgerPath, [], { refreshBeforeReview: async () => ruling });
-  await lightPass(t, ledgerPath, [view()], ask, reviewed);
-  await settle();
-  await lightPass(t, ledgerPath, [view()], ask, reviewed);
-  await settle();
-  assert.deepEqual(reviewed, [], "THE CLAIM: a corrected-record refresh admits no review for the old head");
 });
 
 test("W1-T17798 criterion 6: heads already green when the daemon boots are all reviewed as they stand, with no burst of updates", async (t) => {
@@ -266,7 +255,7 @@ test("W1-T17608 criterion 2: the sweep-time ask and rmd review's ask put the sam
       `${label}: the same refresh rows`);
     // The same context: every fact the rule reads, and the same last word before an update.
     const facts = (c: BeforeReviewRefreshContext) => ({ prUrl: c.prUrl, headSha: c.headSha, headRefName: c.headRefName,
-      isDraft: c.isDraft, repoMode: c.repoMode, recordCorrection: typeof c.recordCorrection, heldBecause: typeof c.heldBecause });
+      isDraft: c.isDraft, repoMode: c.repoMode, heldBecause: typeof c.heldBecause });
     assert.deepEqual(facts(atSweep.ctx), facts(atReview.ctx), `${label}: the same context`);
   }
 });
@@ -277,7 +266,7 @@ test("W1-T17608 criterion 3: no update for a head a fix round is writing, one wi
     seed(ledgerPath, root);
     const asked: string[] = [];
     return withGhShim(routes(world), async (shim) => {
-      await lightPass(t, ledgerPath, prs, productionAsk(root, ledgerPath, asked, CORRECTED), []);
+      await lightPass(t, ledgerPath, prs, productionAsk(root, ledgerPath, asked, REFRESH_DUE), []);
       await settle();
       assert.deepEqual(shim.calls().filter((call) => call.includes("/update-branch")), [], `${label}: THE CLAIM: no update`);
       return { asked, rows: updated(rows()) };
@@ -287,7 +276,7 @@ test("W1-T17608 criterion 3: no update for a head a fix round is writing, one wi
   const control = await (async () => {
     const { root, ledgerPath } = instance(t);
     return withGhShim(routes({}), async (shim) => {
-      await lightPass(t, ledgerPath, [view()], productionAsk(root, ledgerPath, [], CORRECTED), []);
+      await lightPass(t, ledgerPath, [view()], productionAsk(root, ledgerPath, [], REFRESH_DUE), []);
       await settle();
       return shim.calls().filter((call) => call.includes("/update-branch")).length;
     });

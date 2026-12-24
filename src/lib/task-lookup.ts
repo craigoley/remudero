@@ -448,6 +448,7 @@ export function catalogTaskContract(result: Extract<TaskLookupResult, { outcome:
   return {
     taskCatalog: result.catalog, taskId: task.id, criteria: task.acceptance ?? [], taskDeclaredFiles: task.files,
     taskRisk: task.risk, taskBudgetUsd: task.budget_usd,
+    ...(task.replaces_pinned === undefined ? {} : { taskReplacesPinned: task.replaces_pinned }),
     taskNarrative: {
       ...(task.design === undefined ? {} : { design: task.design }),
       ...(task.amendment === undefined ? {} : { amendment: task.amendment }),

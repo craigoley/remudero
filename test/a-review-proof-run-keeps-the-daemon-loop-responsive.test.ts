@@ -199,7 +199,7 @@ test("async title lookup distinguishes absence from an interpolated declaration"
       'test(`profile coverage: \'${profile}\' is accepted and produces stable output`, () => {});\n');
     assert.deepEqual(
       await resolveNameFilteredCandidatesAsync(dir, "profile coverage: 'alpha' is accepted and produces stable output"),
-      { status: "unresolvable", reason: "an interpolated test title could render to this name" },
+      { status: "unresolvable", reason: "an interpolated test title could render to this name", files: ["test/profiles.test.ts"] },
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -493,7 +493,7 @@ test("sweep reuse awaits head and base proof observations", async () => {
     const report = "reuse proof marker exists";
     const prior = judgeReview(criteria, { diff, report, headCheckoutDir: head });
     const input = {
-      prior, diff, report, headCheckoutDir: head, baseCheckoutDir: base, baseIsCheckout: true,
+      prior, target: { owner: "craigoley", repo: "remudero" }, diff, report, headCheckoutDir: head, baseCheckoutDir: base, baseIsCheckout: true,
     };
     const result = await discriminateReviewReuseAsync(input);
     assert.deepEqual(result, discriminateReviewReuse(input));

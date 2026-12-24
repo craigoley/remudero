@@ -33,10 +33,12 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import {
   preDispatchContractRevision,
   readPriorRefusal,
+  recordedPreDispatchRevision,
   writePriorRefusal,
+  type PreDispatchContractRevision,
 } from "./dispatch-repair.js";
 import type { Task } from "./plan.js";
-import type { Escalation } from "./escalate.js";
+import { taskContractRevision, type Escalation } from "./escalate.js";
 import { escapeGrepLiteral, type PlanPrPreflightCheck, type PlanPrPreflightFinding } from "./plan-pr-emitter.js";
 import { parseCriterionRefusals, REFUSAL_AMENDMENT_MARKER, type CriterionRefusalClass } from "./review.js";
 import { isTaskShardName } from "./task-shard-name.js";
@@ -140,7 +142,10 @@ export interface NoPrVerdictRow {
   readonly taskId: string;
   readonly runId: string;
   readonly reportExcerpt: string;
-  readonly contractRevision?: string;
+  /** A build verdict's `preDispatchContractRevision`, which a hold file may carry. */
+  readonly contractRevision?: PreDispatchContractRevision;
+  /** W1-T10337: a fix round's `taskContractRevision`. Another function wrote it, so it never enters a hold file. */
+  readonly fixContractRevision?: string;
 }
 
 /** A nominated row whose excerpt carried at least one categorized refusal. */
@@ -149,6 +154,17 @@ export interface RefusalCandidate extends NoPrVerdictRow {
   readonly scopeRefusal?: NewPathScopeRefusal;
   /** W1-T17680: a harness-verified replacement for a comment-only stale proof, written into the record's `proof:`. */
   readonly proofReplacement?: StaleProofReplacement;
+}
+
+const FIX_ROUND_REVISION = /^[a-f0-9]{64}$/;
+
+/** W1-T10337: the refused and the live revision when `candidate` refused another contract than `task`'s, each read with
+ *  the function that wrote the recorded one. No recorded revision, or one of another shape, is never superseded. PURE. */
+export function supersededContract(candidate: NoPrVerdictRow, task: Task): { refused: string; live: string } | undefined {
+  const { fixContractRevision: fix, contractRevision: build } = candidate;
+  const [refused, live] = fix !== undefined ? [fix, taskContractRevision(task)]
+    : build !== undefined ? [build, preDispatchContractRevision(task)] : [];
+  return refused === undefined || live === undefined || refused === live ? undefined : { refused, live };
 }
 
 /** W1-T17680: the step the PR opener ledgers beside a stale proof's harness-derived replacement (W1-T10355). A row with
@@ -162,10 +178,20 @@ export interface StaleProofReplacement {
   readonly newProof: string;
   readonly branch: string;
   readonly headSha: string;
+  /** W1-T17657: true when the old proof matched only comment lines (W1-T17680); absent for W1-T10355's unit-test proposal. */
+  readonly commentOnly?: boolean;
+  /** W1-T18389: true when the old proof named a test main already held and the build edited. */
+  readonly editedTest?: boolean;
 }
 
+/** The task that owns each kind of verified replacement, named in the record comment and the plan PR. */
+const replacementTask = (r: StaleProofReplacement): string => r.commentOnly ? "W1-T17680" : r.editedTest ? "W1-T18389" : "W1-T10355";
+
+/** W1-T17657: the expedite reason a proof-replacing amendment writes, so the rebuilt task goes through the expedite lane. */
+export const STALE_PROOF_EXPEDITE_REASON = "proof amended after a stale-proof refusal";
+
 /**
- * W1-T17680: one candidate per task for the newest `comment_only` stale-proof replacement the opener ledgered, unless a
+ * W1-T17680: one candidate per task for the newest `comment_only` (W1-T18389: or `edited_test`) stale-proof replacement the opener ledgered, unless a
  * refusal-amendment row already settled that source run. Keyed on the build's run id, so a later refusal of the same task
  * is a new candidate. PURE.
  */
@@ -182,13 +208,14 @@ export function commentOnlyStaleProofCandidates(
       settled.add(`${row.task_id}\u0000${row.source_run_id}`);
       continue;
     }
-    if (row.step !== STALE_PROOF_AMENDMENT_STEP || row.comment_only !== true) continue;
+    if (row.step !== STALE_PROOF_AMENDMENT_STEP || (row.comment_only !== true && row.edited_test !== true)) continue;
     const { run_id: runId, proof, proposed_proof: proposed, branch, head_sha: headSha, ts } = row;
     if (typeof runId !== "string" || typeof proof !== "string" || typeof proposed !== "string" ||
       typeof branch !== "string" || typeof headSha !== "string") continue;
     const at = typeof ts === "string" ? Date.parse(ts) : Number.NaN;
     if (!Number.isFinite(at) || nowMs - at > maxAgeMs) continue;
-    latest.set(row.task_id, { runId, replacement: { oldProof: proof, newProof: proposed, branch, headSha } });
+    latest.set(row.task_id, { runId, replacement: { oldProof: proof, newProof: proposed, branch, headSha,
+      ...(row.edited_test === true ? { editedTest: true } : { commentOnly: true }) } });
   }
   const candidates: RefusalCandidate[] = [];
   for (const [taskId, { runId, replacement }] of latest) {
@@ -223,14 +250,69 @@ export function unwrittenStaleProofEscalation(taskId: string, runId: string, r: 
   };
 }
 
+/**
+ * W1-T17657: the newest W1-T10355 unit-test proposal the opener verified for `taskId` (at `headSha` when given): a
+ * pr.open_stale_proof_amendment row without `comment_only` (W1-T17680's rows are written by the refusal-amendment pass
+ * itself). Undefined when none was ledgered. PURE.
+ */
+export function verifiedProofProposal(
+  rows: ReadonlyArray<Record<string, unknown>>, taskId: string, headSha?: string,
+): StaleProofReplacement | undefined {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    if (row.step !== STALE_PROOF_AMENDMENT_STEP || row.task_id !== taskId || row.comment_only === true || row.edited_test === true) continue;
+    const { proof, proposed_proof: proposed, branch, head_sha: head } = row;
+    if (typeof proof !== "string" || typeof proposed !== "string" || typeof branch !== "string" || typeof head !== "string") continue;
+    if (headSha !== undefined && head !== headSha) continue;
+    return { oldProof: proof, newProof: proposed, branch, headSha: head };
+  }
+  return undefined;
+}
+
+/**
+ * W1-T17657: the candidate the escalation triage's plan_amendment_pr action drafts. With a verified proposal for the
+ * escalated head it REPLACES the proof (and so is expedited); without one it is the pointer comment it always was. PURE.
+ */
+export function triageAmendmentCandidate(
+  e: { taskId: string; runId: string; summary: string; detail: string },
+  proofReplacement?: StaleProofReplacement,
+): RefusalCandidate {
+  return { taskId: e.taskId, runId: e.runId, reportExcerpt: e.detail,
+    refusals: [{ criterion: 1, refusalClass: "proof-unexecutable-at-head", detail: e.summary }],
+    ...(proofReplacement ? { proofReplacement } : {}) };
+}
+
+/**
+ * W1-T17657: `taskId`'s record with `expedite: <reason>` above its `status:` line, unless the record already declares an
+ * expedite (a reason someone wrote is never overwritten). Undefined when the record or its status line is missing. PURE.
+ */
+export function withExpediteReason(shardText: string, taskId: string, reason: string): string | undefined {
+  const lines = shardText.split("\n");
+  const idRe = new RegExp(`^\\s*(?:-\\s+)?id:\\s*["']?${taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']?\\s*$`);
+  const start = lines.findIndex((line) => idRe.test(line));
+  if (start < 0) return undefined;
+  let status = -1;
+  for (let i = start + 1; i < lines.length && !/^\s*-\s+id:/.test(lines[i]!); i++) {
+    if (/^\s*expedite\s*:/.test(lines[i]!)) return shardText;
+    if (status < 0 && /^\s*status:/.test(lines[i]!)) status = i;
+  }
+  if (status < 0) return undefined;
+  const indent = /^(\s*)/.exec(lines[status]!)?.[1] ?? "";
+  lines.splice(status, 0, `${indent}expedite: ${JSON.stringify(reason)}`);
+  return lines.join("\n");
+}
+
 function staleProofReplacementEvidence(taskId: string, r: StaleProofReplacement): string {
-  return `${taskId}: the filed proof \`${r.oldProof}\` matched only comment lines, so branch ${r.branch} (head ${r.headSha}) ` +
+  const why = r.commentOnly ? "matched only comment lines"
+    : r.editedTest ? "named a test main already held, which the build edited" : "already passed at the merge base";
+  return `${taskId}: the filed proof \`${r.oldProof}\` ${why}, so branch ${r.branch} (head ${r.headSha}) ` +
     `could not open a PR. The harness verified \`${r.newProof}\` fails at the merge base and passes at that head.`;
 }
 
 function staleProofReplacementComment(taskId: string, runId: string, r: StaleProofReplacement, at: string): string[] {
   return [
-    `${REFUSAL_AMENDMENT_MARKER}${taskId}, run ${runId}, ${at}): the harness replaced a comment-only stale proof (W1-T17680)`,
+    `${REFUSAL_AMENDMENT_MARKER}${taskId}, run ${runId}, ${at}): the harness replaced a ${r.commentOnly ? "comment-only " : ""}stale proof ` +
+      `(${replacementTask(r)})`,
     `  was: ${r.oldProof}`,
     `  now: ${r.newProof} (fails at the merge base, passes at ${r.headSha} on ${r.branch})`,
     "  this task is held from dispatch until its record changes",
@@ -324,7 +406,7 @@ export function noPrVerdictRowsFromLedger(
     }
   }
   const out: NoPrVerdictRow[] = [];
-  const nominate = (taskId: string, row: Record<string, unknown>, runId: unknown): void => {
+  const nominate = (taskId: string, row: Record<string, unknown>, runId: unknown, revision: Partial<NoPrVerdictRow>): void => {
     const excerpt = row.report_excerpt;
     if (typeof excerpt !== "string" || typeof runId !== "string") return;
     const at = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
@@ -332,13 +414,18 @@ export function noPrVerdictRowsFromLedger(
     if (!Number.isFinite(at) || nowMs - at > maxAgeMs) return;
     const recorded = handled.get(`${taskId}\u0000${runId}`);
     if (recorded && amendmentSettled(recorded, mainSha)) return;
-    out.push({ taskId, runId, reportExcerpt: excerpt,
-      ...(typeof row.pre_dispatch_contract_revision === "string" ? { contractRevision: row.pre_dispatch_contract_revision } : {}) });
+    out.push({ taskId, runId, reportExcerpt: excerpt, ...revision });
   };
-  for (const [taskId, row] of latest) if (row.verdict === "no_pr") nominate(taskId, row, row.run_id);
+  for (const [taskId, row] of latest) if (row.verdict === "no_pr") {
+    const contractRevision = recordedPreDispatchRevision(row.pre_dispatch_contract_revision);
+    nominate(taskId, row, row.run_id, contractRevision !== undefined ? { contractRevision } : {});
+  }
   // One source per round: the daemon run id is shared by every PR the pass touched, so the head names the round.
   for (const [taskId, row] of latestFix) {
-    if (typeof row.run_id === "string" && typeof row.head_sha === "string") nominate(taskId, row, `${row.run_id}@${row.head_sha}`);
+    if (typeof row.run_id === "string" && typeof row.head_sha === "string") {
+      nominate(taskId, row, `${row.run_id}@${row.head_sha}`, typeof row.contract_revision === "string" &&
+        FIX_ROUND_REVISION.test(row.contract_revision) ? { fixContractRevision: row.contract_revision } : {});
+    }
   }
   return out;
 }
@@ -359,7 +446,7 @@ export function refusalHoldVerdict(refusals: readonly WorkerRefusal[]): string {
  * the whole enforcement — no second hold mechanism. Idempotent.
  */
 export function holdTaskForRefusal(
-  stateRoot: string, task: Task, refusals: readonly WorkerRefusal[], sourceRunId?: string, sourceContractRevision?: string,
+  stateRoot: string, task: Task, refusals: readonly WorkerRefusal[], sourceRunId?: string, sourceContractRevision?: PreDispatchContractRevision,
   scopeRefusal?: NewPathScopeRefusal,
 ): void {
   const prior = readPriorRefusal(stateRoot, task.id);
@@ -389,7 +476,7 @@ function readWorkerRefusalHold(stateRoot: string, taskId: string): {
   try {
     const raw = JSON.parse(readFileSync(join(stateRoot, "dispatch-repair", `${taskId}.json`), "utf8"));
     if (typeof raw.verdict !== "string" || raw.escalated !== true || typeof raw.attempts !== "number" ||
-      typeof raw.preDispatchContractRevision !== "string" || !/^pre-dispatch-v1:[a-f0-9]{64}$/.test(raw.preDispatchContractRevision) ||
+      recordedPreDispatchRevision(raw.preDispatchContractRevision) === undefined ||
       (raw.sourceRunId !== undefined && typeof raw.sourceRunId !== "string")) return undefined;
     return raw;
   } catch (error) {
@@ -414,8 +501,17 @@ export function activeCategorizedRefusal(
   const reportExcerpt = typeof verdict.report_excerpt === "string" ? verdict.report_excerpt : "";
   const refusals = extractRefusal(reportExcerpt);
   if (refusals.length === 0) return undefined;
-  return { taskId, runId: verdict.run_id, reportExcerpt, refusals,
-    ...(typeof verdict.pre_dispatch_contract_revision === "string" ? { contractRevision: verdict.pre_dispatch_contract_revision } : {}) };
+  const contractRevision = recordedPreDispatchRevision(verdict.pre_dispatch_contract_revision);
+  return { taskId, runId: verdict.run_id, reportExcerpt, refusals, ...(contractRevision !== undefined ? { contractRevision } : {}) };
+}
+
+/** The contract revision of the hold `source` wrote, or undefined when the task has no such hold. */
+function heldRefusalRevision(stateRoot: string, taskId: string, source: RefusalCandidate, amendmentRecorded: boolean): string | undefined {
+  const hold = readWorkerRefusalHold(stateRoot, taskId);
+  if (!hold || hold.verdict !== refusalHoldVerdict(source.refusals)) return undefined;
+  if (source.contractRevision !== undefined && source.contractRevision !== hold.preDispatchContractRevision) return undefined;
+  const ownsHold = hold.sourceRunId === source.runId || (hold.sourceRunId === undefined && amendmentRecorded);
+  return ownsHold ? hold.preDispatchContractRevision : undefined;
 }
 
 /** Join the latest failure to its persisted refusal; a later start spends this source's opportunity. */
@@ -428,22 +524,20 @@ export function categorizedRefusalRejoin(
   if (!source) return undefined;
   const block = rows.findLast((row) => (row.task_id === task.id || row.task === task.id) && row.step === "dispatch.blocked_independent");
   if (block && (block.run_id !== source.runId || block.verdict !== "no_pr")) return undefined;
-  const hold = readWorkerRefusalHold(stateRoot, task.id);
-  if (!hold || hold.verdict !== refusalHoldVerdict(source.refusals)) return undefined;
-  if (source.contractRevision !== undefined && source.contractRevision !== hold.preDispatchContractRevision) return undefined;
   const sourceRunId = source.runId;
-  const ownsHold = hold.sourceRunId === sourceRunId || (hold.sourceRunId === undefined && rows.some((row) =>
-    row.task_id === task.id && row.step === REFUSAL_AMENDMENT_STEP && row.source_run_id === sourceRunId));
-  if (!ownsHold) return undefined;
+  const recorded = rows.filter((row) => row.task_id === task.id && row.step === REFUSAL_AMENDMENT_STEP && row.source_run_id === sourceRunId);
+  const refusedContractRevision = heldRefusalRevision(stateRoot, task.id, source, recorded.length > 0) ??
+    // W1-T10337: a superseded refusal wrote no hold, so the verdict's own revision is the evidence that releases its block.
+    (recorded.some((row) => row.outcome === "superseded_contract") ? source.contractRevision : undefined);
   const contractRevision = preDispatchContractRevision(task);
-  if (hold.preDispatchContractRevision === contractRevision) return undefined;
+  if (refusedContractRevision === undefined || refusedContractRevision === contractRevision) return undefined;
   return {
     sourceRunId,
-    refusedContractRevision: hold.preDispatchContractRevision,
+    refusedContractRevision,
     contractRevision,
     receiptRecorded: rows.some((row) => row.task_id === task.id && row.step === "dispatch.harness_commit_retry" &&
       row.original_refusal === "categorized_worker_refusal" && row.original_run_id === sourceRunId &&
-      row.refused_contract_revision === hold.preDispatchContractRevision && row.contract_revision === contractRevision),
+      row.refused_contract_revision === refusedContractRevision && row.contract_revision === contractRevision),
   };
 }
 
@@ -562,6 +656,7 @@ export type RefusalAmendmentOutcome =
   | "text_drift"
   | "already_flagged"
   | "task_closed"
+  | "superseded_contract"
   | "lookup_unreadable"
   | "error";
 
@@ -573,6 +668,8 @@ export interface RefusalAmendmentResult {
   readonly classes: readonly CriterionRefusalClass[];
   readonly error?: string;
   readonly code?: string;
+  /** W1-T10337: the two revisions a `superseded_contract` outcome was decided on. */
+  readonly superseded?: { readonly refused: string; readonly live: string };
 }
 
 /** The stable per-task branch: a second draft before the first PR lands DEDUPES on it. */
@@ -642,21 +739,23 @@ async function draftStaleProofReplacement(
 ): Promise<RefusalAmendmentResult> {
   const { taskId, runId } = candidate;
   const commented = insertRefusalAmendment(shard.text, taskId, staleProofReplacementComment(taskId, runId, r, io.nowIso()));
-  const amendedText = commented === undefined ? undefined : replaceRecordProof(commented, taskId, r.oldProof, r.newProof);
+  const replaced = commented === undefined ? undefined : replaceRecordProof(commented, taskId, r.oldProof, r.newProof);
+  // W1-T17657: the rebuilt task has paid for one build already, so it goes ahead of fresh work through the expedite lane.
+  const amendedText = replaced === undefined ? undefined : withExpediteReason(replaced, taskId, STALE_PROOF_EXPEDITE_REASON);
   if (amendedText === undefined) return { ...base, outcome: "text_drift" };
   const created = await io.openAmendmentPr({
     branch,
     shardRelPath: shard.relPath,
     amendedText,
-    title: `chore(plan): replace ${taskId}'s comment-only stale proof`,
+    title: `chore(plan): replace ${taskId}'s ${r.commentOnly ? "comment-only " : ""}stale proof`,
     commitBody:
-      `${taskId}'s filed proof matched only comment lines at the build's head, so the opener refused the PR. ` +
-      "The harness derived the same pattern scoped to a declared file and verified that it fails at the merge base " +
-      "and passes at the head. This filing replaces that proof and holds the task until the record changes.",
+      `${staleProofReplacementEvidence(taskId, r)} This filing replaces that proof, expedites the task, and holds it ` +
+      "until the record changes.",
     prIntro:
-      `AUTOMATED PROOF AMENDMENT (W1-T17680): ${staleProofReplacementEvidence(taskId, r)}\n\n` +
-      "This plan-only PR replaces that one `proof:` scalar and adds a comment beside the task. It edits no claim or files field.",
-    claim: `the shard records the harness's replacement of ${taskId}'s comment-only stale proof`,
+      `AUTOMATED PROOF AMENDMENT (${replacementTask(r)}): ${staleProofReplacementEvidence(taskId, r)}\n\n` +
+      "This plan-only PR replaces that one `proof:` scalar, sets the task's expedite reason when it has none (W1-T17657), " +
+      "and adds a comment beside the task. It edits no claim or files field.",
+    claim: `the shard records the harness's replacement of ${taskId}'s stale proof`,
     proof: refusalAmendmentProof(taskId, runId, shard.relPath),
   });
   return created.prUrl ? { ...base, outcome: "drafted", prUrl: created.prUrl } : { ...base, outcome: "waiting" };
