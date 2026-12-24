@@ -312,7 +312,7 @@ import {
 import { withTempDir } from "./tmp.js";
 import { parseReviewDecisionRecord, recordedDecisionRefusal, REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG } from "./review-record.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
-import { ORPHANED_REVIEW_OWNER_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
+import { ORPHANED_REVIEW_OWNER_SILENCE_MS, UNSEEN_REVIEW_CLAIM_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
 import type { PlanLintOutcome, SuiteRegistryTarget } from "./review.js";
 import type {
@@ -532,6 +532,8 @@ export type { WorkflowRunObservation } from "./workflow-run.js";
 
 export interface ReviewReuseDiscriminationInput {
   prior: ReviewVerdict;
+  /** W1-T18699: `prior` is this very head's own verdict, so a proof that passes now earns it no second full review. */
+  priorJudgedThisHead?: boolean;
   /** W1-T18322: the repository under review, which names the suite roots and runner a `unit test:` proof runs with. Required,
    *  since the parser reads a missing one as this repository and finds none of a Vitest repository's tests. */
   target: SuiteRegistryTarget;
@@ -550,7 +552,7 @@ export interface ReviewReuseDiscriminationInput {
 
 export type ReviewReuseDiscriminationResult =
   | { ok: true; verdict: ReviewVerdict }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; /** W1-T18699: why a full review is owed. */ failedProofNowPasses?: true };
 
 export function discriminateReviewReuse(
   input: ReviewReuseDiscriminationInput,
@@ -751,6 +753,14 @@ function assessReviewReuse(
   if (notObserved) {
     return { ok: false, reason: `proof discrimination did not produce an observed result for ${notObserved.claim}` };
   }
+
+  // W1-T18699: a re-check runs because main moved, and main may be what cured a proof. wreckterra #179 took the fix of its
+  // one failed test from main, the test passed, and the old failure was posted again. A pass here is no verdict, so a full
+  // review judges the head, once: a head that already has its own verdict keeps it, or a flaky proof would ask again and
+  // again. A failure that came from elsewhere, such as the reviewer's judgement, still stands below.
+  const cured = input.priorJudgedThisHead === true ? undefined : computed.criteria.find((criterion, index) =>
+    input.prior.criteria[index]?.proof_exec === "executed_fail" && criterion.proof_exec !== "executed_fail");
+  if (cured) return { ok: false, reason: `the proof that failed before now passes for ${cured.claim}`, failedProofNowPasses: true };
 
   const criteriaWithPriorFailures = computed.criteria.map((criterion, index) => {
     const prior = input.prior.criteria[index];
@@ -8978,7 +8988,8 @@ function deliveredFailureView(
   return {
     view: { ...pr, reviewState: "failure", unmetCriteria, reviewSummary: typeof summary === "string" && summary !== "" ? summary : undefined,
       reviewPendingSince: undefined, reviewPendingOwnerDead: undefined, reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined,
-      reviewPendingOwnerPidProven: undefined, reviewPendingOwnerRunId: undefined, reviewPendingStatusRunId: undefined },
+      reviewPendingOwnerPidProven: undefined, reviewPendingOwnerRunId: undefined, reviewPendingStatusRunId: undefined,
+      reviewPendingUnseenHere: undefined },
     row,
   };
 }
@@ -10506,6 +10517,9 @@ export interface OpenPrView {
   /** W1-T14035 — the run that published the live `remudero-review` status (tick-read-worker's reviewPendingStatusRunId);
    *  absent when unknown. Evidence only: the producer sets `reviewPendingOwnerDead` only when it equals the judged run. */
   reviewPendingStatusRunId?: string;
+  /** W1-T18701 — the live claim names a run this machine's ledger has no row of: a review on another machine, which renews
+   *  its claim while it runs. */
+  reviewPendingUnseenHere?: true;
   /** The pending post's GitHub id, corroborated by status history. */
   reviewPendingStatusId?: number;
   /** The combined status and another GitHub read disagree about the pending post. */
@@ -15631,6 +15645,13 @@ function reviewPendingAgeMinutes(pr: OpenPrView, now: number): number | undefine
   return (now - parsed) / 60_000;
 }
 
+/** How long a pending review is trusted. W1-T18701: a claim from another machine is renewed there while its review runs, so
+ *  one that falls silent is given up sooner than the ceiling. */
+function reviewPendingLimitMinutes(pr: OpenPrView, policy: SweepPolicy): number {
+  return pr.reviewPendingUnseenHere === true ? Math.min(policy.pendingCeilingMinutes, UNSEEN_REVIEW_CLAIM_SILENCE_MS / 60_000)
+    : policy.pendingCeilingMinutes;
+}
+
 /** W1-T913 — is a currently-PENDING review old enough that the sweep should stop trusting it and
  *  offer this head to the post-review lane again? Reuses `policy.pendingCeilingMinutes` rather than
  *  a second threshold that could drift. UNDATED READS STALE — the OPPOSITE direction from the
@@ -15640,7 +15661,7 @@ function reviewPendingIsStale(pr: OpenPrView, policy: SweepPolicy, now: number):
   // W1-T14872 (invariant live-claim-waits): a claim whose reviewer still beats is never stale, however old.
   if ((pr as SweepPrView).reviewPendingHeartbeatFresh !== undefined) return false;
   const age = reviewPendingAgeMinutes(pr, now);
-  return age === undefined || age >= policy.pendingCeilingMinutes;
+  return age === undefined || age >= reviewPendingLimitMinutes(pr, policy);
 }
 
 /** W1-T1018 — the ELAPSED-TIME BACKOFF replacing permanent cessation: has enough wall-clock time
@@ -16903,7 +16924,7 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
         const age = reviewPendingAgeMinutes(pr, now);
         return (
           `checks green, remudero-review pending ${age !== undefined ? `${Math.floor(age)}m` : "for an undated interval"} ` +
-          `(>= ${policy.pendingCeilingMinutes}m ceiling, or unreadable) — treating the stuck pending as ` +
+          `(>= ${reviewPendingLimitMinutes(pr, policy)}m ceiling, or unreadable) — treating the stuck pending as ` +
           `unattended and re-running the review lane on #${pr.prNumber}`
         );
       }
@@ -16926,7 +16947,7 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
       const fresh = (pr as SweepPrView).reviewPendingHeartbeatFresh;
       return (
         `checks green, remudero-review pending ${age !== undefined ? `${Math.floor(age)}m` : "0m"} ` +
-        (fresh !== undefined ? `and its reviewer's ${fresh}` : `(< ${policy.pendingCeilingMinutes}m ceiling)`) +
+        (fresh !== undefined ? `and its reviewer's ${fresh}` : `(< ${reviewPendingLimitMinutes(pr, policy)}m ceiling)`) +
         " — a review is already in flight, waiting"
       );
     },

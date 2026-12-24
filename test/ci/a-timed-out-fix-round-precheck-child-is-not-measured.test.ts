@@ -47,6 +47,25 @@ function runSync(results: unknown[]) {
   return { outcome: outcome!, children, last: events.at(-1)! };
 }
 
+test("W1-T18415: a fix round's census check asks the precheck for its counts alone, and still runs the reach suite", async () => {
+  const observed = runSync([passed, passed]);
+  assert.equal(observed.last.data?.outcome, "passed");
+  assert.equal(observed.children.length, 2);
+  assert.ok(observed.children[0]![0]!.endsWith("scripts/census-precheck.mjs"));
+  assert.deepEqual(observed.children[0]!.slice(1), ["--counts-only", "--root", "/unused-injected-root"]);
+  assert.ok(observed.children[1]!.includes(reach));
+
+  // The daemon's own form starts the same children.
+  const awaited: string[][] = [];
+  await checkFixCensusSnapshotAsync("/unused-injected-root", "/unused-snapshot", () => {}, async (file, args, options) => {
+    if (args.includes("--snapshot-budget")) return spawnCensusChild(file, args, options);
+    awaited.push(args);
+    finishJudgedRun(args, options);
+    return passed as Awaited<ReturnType<typeof spawnCensusChild>>;
+  });
+  assert.deepEqual(awaited[0], observed.children[0]);
+});
+
 test("W1-T10332: a precheck that times out is not measured and names the precheck", async () => {
   const observed = runSync([killedByBound, passed]);
   assert.equal(observed.outcome.refusal, undefined, "the round's commit is not refused on a timeout");

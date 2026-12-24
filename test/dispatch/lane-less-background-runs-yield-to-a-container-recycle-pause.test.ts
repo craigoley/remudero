@@ -478,9 +478,10 @@ function enclosingFunctions(text: string): string[] {
   });
 }
 
-test("W1-T13946 criterion 3: invariant lane-holding-work-waited — only the retro and a build's pre-open gate read recycleYieldSignal, and the drain still waits on every lane-less worker", () => {
+test("W1-T13946 criterion 3: invariant lane-holding-work-waited — only the retro, a build's pre-open gate and a trial's pair read recycleYieldSignal, and the drain still waits on every lane-less worker", () => {
   // The whole src/ population, one predicate: every call of the lane-less yield sits in retroCommand, or in the build body,
-  // which reads it only while its pre-open gate runs (W1-T17788). A second read there, or one in a fix round, a review,
+  // which reads it only while its pre-open gate runs (W1-T17788), or in a trial's pair, whose sealed copies are lane-less
+  // workers too (W1-T18712). A second read there, or one in a fix round, a review,
   // the sweep or the daemon, is a red here.
   const tree = sourceTree(join(REPO_ROOT, "src"));
   assert.ok(tree.length > 100, `the walk saw the source tree (${tree.length} files)`);
@@ -492,8 +493,8 @@ test("W1-T13946 criterion 3: invariant lane-holding-work-waited — only the ret
       calls.push(`${path}:${owners[i]}`);
     });
   }
-  assert.deepEqual(calls.sort(), ["src/cli/commands/run-task-verb.ts:runTaskBody", "src/run-task.ts:retroCommand"],
-    "the automated retro and a build's pre-open gate are the only readers");
+  assert.deepEqual(calls.sort(), ["src/cli/commands/run-task-verb.ts:runTaskBody", "src/lib/model-trial-builds.ts:runTrialBuildPair", "src/run-task.ts:retroCommand"],
+    "the automated retro, a build's pre-open gate and a trial's pair are the only readers");
 
   // The recycle script is not taught about it: the drain still lists and names the retro as a lane-less worker it
   // waits on, so the drain ends because the retro EXITS, never because the drain skips it.

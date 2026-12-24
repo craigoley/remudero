@@ -6,6 +6,7 @@
  * recent manifest commit holds the next adoption for about a day.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -25,12 +26,31 @@ import {
   testManifestProposalHistoryPath,
   testManifestProposalPath,
 } from "#src/lib/test-gardener.js";
-import { gitRepo } from "#test/helpers/git-repo.js";
+import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const probePromise = loadTestManifestProbe(REPO_ROOT);
 const MANIFEST = "scripts/test-tier-manifest.json";
 const DAY = DURATION_ADOPTION_CADENCE_MS;
+
+/**
+ * Commit at this test's own clock. git reads the host clock, which a shifted run (FK_SHIFT_DAYS) does not move, so
+ * the commit time is set from the clock the code under test reads.
+ */
+function commitNow(dir: string, message: string): void {
+  const when = new Date().toISOString();
+  execFileSync("git", ["-C", dir, "-c", "maintenance.auto=false", "commit", "-q", "-m", message], {
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: GIT_REPO_FIXTURE_IDENTITY.name,
+      GIT_AUTHOR_EMAIL: GIT_REPO_FIXTURE_IDENTITY.email,
+      GIT_COMMITTER_NAME: GIT_REPO_FIXTURE_IDENTITY.name,
+      GIT_COMMITTER_EMAIL: GIT_REPO_FIXTURE_IDENTITY.email,
+      GIT_AUTHOR_DATE: when,
+      GIT_COMMITTER_DATE: when,
+    },
+  });
+}
 
 /** A suite of `count` measured files with a committed manifest; returns its root. */
 function suiteWith(files: Record<string, number>): string {
@@ -42,7 +62,7 @@ function suiteWith(files: Record<string, number>): string {
   for (const f of Object.keys(files)) writeFileSync(join(root, f), "export {};\n");
   writeFileSync(join(root, MANIFEST), JSON.stringify({ thresholdMs: 5000, files }, null, 2) + "\n");
   repo.git("add", "-A");
-  repo.git("commit", "-q", "-m", "seed");
+  commitNow(repo.dir, "seed");
   return root;
 }
 
@@ -168,7 +188,7 @@ test("the cadence reads when the manifest last changed from git", () => {
   mkdirSync(join(repo.dir, "scripts"), { recursive: true });
   writeFileSync(join(repo.dir, MANIFEST), "{}\n");
   repo.git("add", "-A");
-  repo.git("commit", "-q", "-m", "seed");
+  commitNow(repo.dir, "seed");
   const at = manifestLastCommitMs(repo.dir, MANIFEST)!;
   assert.ok(Math.abs(at - Date.now()) < 120_000, `the commit time is now, got ${at}`);
 });

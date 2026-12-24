@@ -120,7 +120,7 @@ test("a page whose table moved refuses the reading instead of saying nothing is 
   assert.throws(() => classifyClaudeReleases(newerFirst, { ...both, lifecycle: without(both.lifecycle, "| claude-opus-5-5 |") }, "2026-12-21"), /lifecycle page has no row for claude-opus-5-5/);
   assert.equal(parseClaudePricing(pages.pricing.replace("Output tokens", "Generated")).size, 0, "a renamed column is not read as a price");
   assert.equal(parseClaudePricing(pages.pricing).has("Opus 9.9"), false, "a later table is not the model table");
-  assert.deepEqual(parseClaudeLifecycle("## Model status\n| a | b |\n| - | - |\n| claude-opus-6 | Paused | N/A | N/A |"), []);
+  assert.deepEqual(parseClaudeLifecycle("## Model status\n| a | b |\n| - | - |\n| claude-opus-6 | Paused | N/A | N/A |"), [{ model: "claude-opus-6", state: "unknown", stateText: "Paused" }]);
 });
 
 function checkout(t: TestContext): { root: string; stateDir: string } {
