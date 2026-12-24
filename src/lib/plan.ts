@@ -258,6 +258,8 @@ export interface Task {
    *  lib/status.ts) and never written back here; see CLAUDE.md on why this is not a completion signal. */
   status: TaskStatus;
   dispatch_hold?: boolean;
+  /** W1-T13159: the filer knows a workflow path makes this an operator build. Lifts the lint finding, never the hold. */
+  operator_build?: true;
   /** W1-T10331: opaque non-secret reference to an operator's new-path-approval-v1 confirmation. It
    *  names a receipt; it never carries one, and on its own it admits nothing. */
   new_path_approval_ref?: string;
@@ -1092,6 +1094,8 @@ function parsedTasks(
       ...(replacedPins !== undefined ? { replaces_pinned: replacedPins } : {}),
       status,
       dispatch_hold: e.dispatch_hold as boolean | undefined,
+      // Absent stays absent, so a record that declares none hashes as before.
+      ...(e.operator_build === true ? { operator_build: true as const } : {}),
       new_path_approval_ref: e.new_path_approval_ref as string | undefined,
       not_before: validateNotBefore(e.not_before, id),
       precondition: validatePrecondition(e.precondition, id),
