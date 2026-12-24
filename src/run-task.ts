@@ -22126,6 +22126,26 @@ export function buildSuccessorAlertHandler(opts: {
   };
 }
 
+/** Tell a person that the model `task` waits for can be used now. The text names the task only: the model can be private. */
+export function buildWantedModelAlertHandler(opts: Parameters<typeof buildSuccessorAlertHandler>[0]): (task: string) => string | null {
+  return (task) => {
+    const { owner, repo } = (opts.resolveOwnerRepo ?? resolveOwnerRepo)();
+    return (opts.successorEscalate ?? tryEscalate)(
+      {
+        class: "MANUAL",
+        taskId: task,
+        summary: `The model ${task} waits for is now in our Azure account's list`,
+        detail: `The daily model watch found the model that ${task} waits for. The task's own record names it. ` +
+          "It can be deployed now, and then the task can be released.",
+        options: [{ label: "Deploy it and release the task", detail: `Follow the steps in the record of ${task}.` }],
+        recommendation: "Deploy it and release the task",
+        consequence: "Without a deployment, the task stays on hold.",
+      },
+      { issues: (opts.issueGateway ?? ghIssueGateway)(owner, repo), ledgerPath: opts.ledgerPath, runId: opts.runId },
+    );
+  };
+}
+
 export function buildCoverageNightlyDaemonHook(opts: Omit<Parameters<typeof readCoverageNightlySummary>[0], "cadence"> & {
   next(): GithubPostureFinding[] | Promise<GithubPostureFinding[]>;
 }): () => Promise<GithubPostureFinding[]> {
@@ -22269,7 +22289,10 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       );
       const successorRunId = `MODEL-SUCCESSOR-CADENCE-${cadenceClock.now()}`;
       const successorLedgerPath = ledgerPathFor(configFor());
-      const successorWatch = deps.successorWatch ?? buildModelReleaseWatch({ checkoutRoot: repoRoot, stateDir: join(root, "state"), clock: cadenceClock });
+      const successorAlerts = policyFor().values.measurementCadence.escalate
+        ? { ledgerPath: successorLedgerPath, runId: successorRunId, successorEscalate: deps.successorEscalate } : undefined;
+      const successorWatch = deps.successorWatch ?? buildModelReleaseWatch({ checkoutRoot: repoRoot, stateDir: join(root, "state"), clock: cadenceClock,
+        alertWanted: successorAlerts && buildWantedModelAlertHandler(successorAlerts) });
       const successorWatchReading = await successorWatch({
         config: configFor(),
         routedModels: routedModelIdsFromCheckout(repoRoot),
@@ -22281,13 +22304,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
           lane: "measurement-cadence",
           ...row,
         } as LedgerLine),
-        alert: policyFor().values.measurementCadence.escalate
-          ? buildSuccessorAlertHandler({
-              ledgerPath: successorLedgerPath,
-              runId: successorRunId,
-              successorEscalate: deps.successorEscalate,
-            })
-          : undefined,
+        alert: successorAlerts && buildSuccessorAlertHandler(successorAlerts),
       });
       const bakeoffConfig = configFor();
       const bakeoffMounts = loadMounts(mountsPath(repoRoot));
