@@ -8,13 +8,12 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 type Base = { readable: boolean; byId: Map<string, Set<string>> };
-const gate = await import(pathToFileURL(join(REPO_ROOT, "scripts", "task-id-existence-check.mjs")).href) as {
+// @ts-expect-error -- the gate is an executable module with no declaration file.
+const gate = await import("#scripts/task-id-existence-check.mjs") as {
   resolveBaseDeclaredIds: (ref: string, cwd: string) => Base;
 };
 const DECLARED = /^\s*-\s*id:\s*(W[0-9]+-T[0-9]+[A-Za-z]?)\s*$/;
