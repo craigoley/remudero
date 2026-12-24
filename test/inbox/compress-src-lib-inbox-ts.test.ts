@@ -54,3 +54,25 @@ test("W1-T10939: comment compression preserves executable code", () => {
     "all PR-base executable token kinds, spellings and line-break boundaries must survive");
   assert.ok(comments < commentLines(before), "comment lines decrease from the PR base");
 });
+
+// W1-T18518: this pin predates the task; compressionPinBase arms on the added proof title.
+function w1T18518Pair() {
+  const path = "src/lib/inbox.ts";
+  const before = compressionPinBase(path, import.meta.url);
+  if (before === undefined) return undefined;
+  return { before, source: readFileSync(join(REPO_ROOT, path), "utf8") };
+}
+
+test("W1-T18518: comment compression preserves executable code", () => {
+  const pair = w1T18518Pair();
+  if (pair === undefined) return;
+  assert.ok(commentLines(pair.source) < commentLines(pair.before), "comment lines decrease from the PR base");
+  assert.ok(pair.source.length < pair.before.length, "the file shrinks from the PR base");
+});
+
+test("W1-T18518: the compressed file keeps its executable tokens", () => {
+  const pair = w1T18518Pair();
+  if (pair === undefined) return;
+  assert.equal(executableDigest(pair.source), executableDigest(pair.before),
+    "all PR-base executable tokens and line-break boundaries survive");
+});
