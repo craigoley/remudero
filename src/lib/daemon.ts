@@ -3403,11 +3403,13 @@ export function lightPassFixAdmitted(scope?: LightPassScope): boolean {
     scope?.admit?.("fix-dispatch", "light") !== false;
 }
 
-/** W1-T11510: may this light pass arm a ready PR? The ordinary pass, and of the review-only scopes only an
- * interphase-review pass (operator ruling 2026-11-06) and the merge of one posted pass (W1-T18328): an allowlist, so
- * pause, drain, boot, idle and any later scope stay held. Arming only — its repair lanes stay closed ({@link lightPassFixAdmitted}). */
+/** W1-T11510: may this light pass arm a ready PR? The ordinary pass, and of the review-only scopes an interphase-review
+ * pass (operator ruling 2026-11-06), the merge of one posted pass (W1-T18328), and since the operator ruling of 2026-12-24
+ * (W1-T18718) the boot pass and a pass inside a container recycle's own pause. An allowlist: an operator's pause, drain,
+ * idle and any later scope stay held. Arming only — its repair lanes stay closed ({@link lightPassFixAdmitted}). */
 export function lightPassArmAdmitted(scope?: LightPassScope): boolean {
-  return scope?.reviewOnly !== true || scope.scope === "interphase-review" || scope.scope === "posted-pass";
+  return scope?.reviewOnly !== true || scope.scope === "interphase-review" || scope.scope === "posted-pass" ||
+    scope.scope === "boot" || (scope.scope === "pause" && scope.admit?.recycleWait === true);
 }
 
 interface InterphaseReviewClock {
@@ -4214,6 +4216,10 @@ export function recycleWaitAdmission(
     heldBy: "recycle pause, and the review would not end before the first run the wait waits for" });
 }
 
+/** W1-T18718: the admission of a recycle-pause pass no review fits in: it starts no worker and only merges what passed. */
+const mergeOnlyAdmission: RestartAdmission = Object.assign(() => false,
+  { recycleWait: true as const, heldBy: "recycle pause, and no review would end before the first run the wait waits for" });
+
 function recycleWaitPassAdmission(
   recycleWait: (() => RestartAdmission) | undefined, admit: RestartAdmission | undefined,
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -4544,17 +4550,16 @@ function startInFlightTicker(
             // lane is in flight; in a recycle, only a review that ends before the wait (W1-T12241). STOP wins.
             // `daemon.sweep_light.held` keeps meaning "nothing ran" and names which guard held it.
             const stopped = deps.checkStop?.();
+            // W1-T18718: with no review that fits, a recycle's pass still merges what already passed.
             const recycleAdmit = !stopped && isRecyclePauseDetail(lightHalt)
-              ? recycleWaitPassAdmission(owner.sweepRetrigger?.recycleWaitAdmission, admit, log) : undefined;
+              ? recycleWaitPassAdmission(owner.sweepRetrigger?.recycleWaitAdmission, admit, log) ?? mergeOnlyAdmission : undefined;
             const heldBy = stopped
               ? "stop"
-              : isRecyclePauseDetail(lightHalt) && recycleAdmit === undefined
-                ? "recycle_pause"
-                : !deps.sweepLight
-                  ? "no_light_pass"
-                  : pausedReviewPass
-                    ? "review_in_flight"
-                    : lightPassSlotsFull(deps)
+              : !deps.sweepLight
+                ? "no_light_pass"
+                : pausedReviewPass
+                  ? "review_in_flight"
+                  : lightPassSlotsFull(deps)
                     ? "passes_in_flight"
                     : (owner.lanesInFlight?.() ?? 0) === 0
                       ? "no_lane"
@@ -4565,7 +4570,8 @@ function startInFlightTicker(
                 ...(full ? heldLightPassFields(full, daemonClock.now()) : {}) });
               continue;
             }
-            log("daemon.sweep_light.review_only", { phase: owner.phase, detail: lightHalt });
+            log("daemon.sweep_light.review_only", { phase: owner.phase, detail: lightHalt,
+              ...(recycleAdmit === mergeOnlyAdmission ? { merge_only: true } : {}) });
             const waits = new LightPassWaits();
             const pass = (async () => {
               try {
@@ -5292,8 +5298,8 @@ export function startPrActionPump(
 /** W1-T18328 — A PASS POSTED ON GITHUB IS MERGED WHEN GITHUB REPORTS IT. Core's passes run back to back, so a wake that only
  *  ends a sleep changed nothing: on 2026-12-23 a hand-posted pass waited a median 10 minutes to be noticed and 8 more to
  *  merge. Each reported head gets its own small light pass, one at a time and beside the ordinary ones, whose two slots
- *  ({@link LIGHT_PASSES_ALIVE}) are the wait this lane exists to skip. A stop, a pause, a latched restart or a failure
- *  drops the head: the next sweep reads the pass itself, as it always did. W1-T18477: `decidedRestart` answers only for a
+ *  ({@link LIGHT_PASSES_ALIVE}) are the wait this lane exists to skip. A stop, an operator's pause (not a container
+ *  recycle's, W1-T18718), a latched restart or a failure drops the head: the next sweep reads the pass itself, as it always did. W1-T18477: `decidedRestart` answers only for a
  *  restart that is decided. While one was merely likely, 10 of the lane's first 11 passes were dropped and none merged. */
 export function startPostedPassLane(
   deps: Pick<DaemonDeps, "watchPostedPasses" | "sweepLight" | "checkStop" | "checkPause">,
@@ -5309,7 +5315,9 @@ export function startPostedPassLane(
   const drain = async (): Promise<void> => {
     for (const postedHead of waiting) {
       waiting.delete(postedHead);
-      const heldBy = stopped ? "lane_stopped" : deps.checkStop?.() ? "stop" : deps.checkPause?.() ? "pause" : decidedRestart() ? "restart_latch" : undefined;
+      const pause = deps.checkPause?.();
+      const heldBy = stopped ? "lane_stopped" : deps.checkStop?.() ? "stop"
+        : pause && !isRecyclePauseDetail(pause) ? "pause" : decidedRestart() ? "restart_latch" : undefined;
       if (heldBy) {
         log("daemon.sweep_light.held", { phase: "posted-pass", head_sha: postedHead, reason: heldBy });
         continue;
