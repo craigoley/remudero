@@ -333,6 +333,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
           ...(options.skipGitSync !== undefined ? { skipGitSync: options.skipGitSync } : {}),
           ...(options.handOffAtPrOpen !== undefined ? { handOffAtPrOpen: options.handOffAtPrOpen } : {}),
           ...(options.pairedTrialHost !== undefined ? { pairedTrialHost: options.pairedTrialHost } : {}),
+          ...(options.comparisonHold !== undefined ? { comparisonHold: options.comparisonHold } : {}),
           ...(planSnapshot ? { planSnapshot } : {}),
           atAgentWait: deps.atAgentWait ?? (() => collectAtAgentWait()),
           abortSignal: abort.signal,
