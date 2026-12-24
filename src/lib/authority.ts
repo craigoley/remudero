@@ -119,6 +119,7 @@ export type AuthorityBoundary =
   | "gh-issue-comment"
   | "gh-status-post"
   | "gh-job-rerun"
+  | "gh-workflow-dispatch"
   | "git-push";
 
 /** One row: one named external write, the module+symbol that performs it, and its gate. */
@@ -771,6 +772,20 @@ export const AUTHORITY_TABLE: readonly AuthorityRow[] = [
     note:
       "W1-T4386: fires only after its precheck holds, at most once per PR head sha, and only on a live governor " +
       "verdict — the daemon holds every runbook in shadow until W1-T4390's governor lands.",
+  },
+  // ── src/lib/play-reports.ts ──────────────────────────────────────────────────────────────
+  {
+    id: "play-report-start-play",
+    action: "start the product repository's own play workflow on its default branch",
+    module: "src/lib/play-reports.ts",
+    symbol: "playReportIntake (PlayReportsOptions.startPlay)",
+    boundary: "gh-workflow-dispatch",
+    gate: "always",
+    ledgerSteps: ["play_report.play_started"],
+    verb: "rmd daemon (the play report tick)",
+    note:
+      "W1-T18667: fires only when a look is due and the newest play was already looked at. The workflow file is a constant " +
+      "and the ref is always main; it changes no code, pull request or status.",
   },
   // ── src/lib/head-rehome.ts ───────────────────────────────────────────────────────────────
   {
