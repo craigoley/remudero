@@ -21,7 +21,8 @@ const FOLDERS: readonly EscalationAttention[] = ["needs_input", "waiting_for_age
 export interface EscalationIndexBoardFlag { taskId: string; issueUrl: string; title?: string; openedAt?: string; unverified?: boolean }
 export type EscalationIndexBoard =
   | { state: "ready"; flags: readonly EscalationIndexBoardFlag[] }
-  | { state: "unavailable"; reason: string };
+  /** `lastFlags`: what the board last held. They are still listed, unverified, so an outage hides no question. */
+  | { state: "unavailable"; reason: string; lastFlags?: readonly EscalationIndexBoardFlag[] };
 
 export type EscalationIndexSourceState = "complete" | "unavailable";
 export type EscalationIndexSourceKind = "saved_thread" | "board_flag" | "saved_thread_and_board_flag";
@@ -105,6 +106,43 @@ export function boardFlagsOf(state: EscalationIndexBoardState | undefined): Esca
   }] : []) };
 }
 
+/** The parts of an instance's `now` body this list reads: its judged sources and its decisions before the display cap. */
+export interface EscalationIndexNowBody {
+  sources: readonly { name: string; state: string; reason?: string }[];
+  data: { humanGates?: {
+    gates: readonly { kind: string; key: string; url: string | null; openedAt: string | null; reason: string }[];
+    sources: readonly { name: string; state: string; reason?: string }[];
+  } };
+}
+
+/**
+ * W1-T18570: a product's board flags, from the `now` body the read model already keeps for it, so the list asks GitHub
+ * nothing. The gates are read, not `decisions`, which stops at a display cap. Ready only when the body says that it saw
+ * every escalation from current sources; otherwise the last flags come back with the reason, never as an empty board.
+ */
+export function boardFlagsOfNow(body: EscalationIndexNowBody | undefined): EscalationIndexBoard {
+  const gates = body?.data.humanGates;
+  if (!body || !gates) return { state: "unavailable", reason: "this instance has no now body with its decisions yet" };
+  const flags = gates.gates.flatMap((gate): EscalationIndexBoardFlag[] => {
+    if ((gate.kind !== "escalation" && gate.kind !== "manual_approval") || !gate.url) return [];
+    return [{ taskId: decodeURIComponent(gate.key.split(":")[2] ?? ""), issueUrl: gate.url, title: gate.reason,
+      ...(gate.openedAt ? { openedAt: gate.openedAt } : {}) }];
+  });
+  // The host probe says whether a daemon runs, not which questions are open.
+  const late = body.sources.find(source => source.state !== "fresh" && !source.name.startsWith("host-probe:"));
+  const seen = gates.sources.find(source => source.name === "escalations");
+  if (late) return { state: "unavailable", reason: late.reason ?? `${late.name} is ${late.state}`, lastFlags: flags };
+  if (seen?.state !== "complete") return { state: "unavailable", reason: seen?.reason ?? "the now body does not say which escalations it read", lastFlags: flags };
+  return { state: "ready", flags };
+}
+
+/** W1-T18570: an unavailable board stays unavailable, and lists the questions that `last` still knows. */
+export function keepLastFlags(board: EscalationIndexBoard, last: () => EscalationIndexBoard): EscalationIndexBoard {
+  if (board.state === "ready") return board;
+  const known = last();
+  return { ...board, lastFlags: known.state === "ready" ? known.flags : known.lastFlags ?? [] };
+}
+
 function digest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
@@ -181,8 +219,9 @@ export function buildEscalationIndexSnapshot(deps: EscalationIndexOptions): Snap
   for (const s of saved) for (const url of s.urls) claims.set(url, new Set([...(claims.get(url) ?? []), s.threadId]));
   const flagsByUrl = new Map<string, EscalationIndexBoardFlag>();
   const rejectedUrls = new Set<string>();
-  if (board.state === "ready" && repository) {
-    for (const flag of board.flags) {
+  const flags = board.state === "ready" ? board.flags : (board.lastFlags ?? []).map(flag => ({ ...flag, unverified: true }));
+  if (repository) {
+    for (const flag of flags) {
       const location = typeof flag?.issueUrl === "string" ? escalationIssueLocation(flag.issueUrl) : undefined;
       if (!location || !issueRepositories.has(location.repository.toLowerCase()) || typeof flag.taskId !== "string" || !flag.taskId) { conflicts++; continue; }
       const prior = flagsByUrl.get(flag.issueUrl);

@@ -254,6 +254,11 @@ export const READ_MODEL_VERSIONS_VIEWS_PARAM = "views";
  * `/v1/recent` the now view's recent feed (serve-memory.ts LEGACY_CACHE_VIEWS).
  */
 const READ_MODEL_LEGACY_VIEW_READS: Readonly<Record<string, string>> = { "/v1/status": "needs-you", "/v1/recent": NOW_VIEW_NAME };
+/**
+ * W1-T18570: reads that serve a per-instance view's body only in their `/v1/i/<x>/` copy. A product's conversation list
+ * takes its board flags from its own `now` body; core's list has its own board and must not keep every `now` building.
+ */
+const READ_MODEL_INSTANCE_VIEW_READS: Readonly<Record<string, string>> = { "/v1/escalation/threads": NOW_VIEW_NAME };
 /** Work outstanding without a commit for this long is stalled; serve watches silent workers too. */
 export const READ_MODEL_STALL_MS = 60_000;
 /**
@@ -636,7 +641,8 @@ export function viewsReadBy(path: string, names: readonly string[], readers: Rea
     const known = new Set(names);
     return withSourceViews(named.split(",").map((name) => name.trim()).filter(Boolean), readers).filter((name) => known.has(name));
   }
-  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length) : READ_MODEL_LEGACY_VIEW_READS[base];
+  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length)
+    : READ_MODEL_LEGACY_VIEW_READS[base] ?? (route === base ? undefined : READ_MODEL_INSTANCE_VIEW_READS[base]);
   if (!direct) return [];
   return withSourceViews([direct], readers);
 }
@@ -692,7 +698,7 @@ export function readScopeOf(path: string): { direct?: string; instance?: string 
   const [route = "", query = ""] = path.split("?");
   const instance = new URLSearchParams(query).get("instance") ?? /^\/v1\/i\/([^/]+)\//.exec(route)?.[1];
   const base = route.replace(/^\/v1\/i\/[^/]+\//, "/v1/");
-  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length) : undefined;
+  const direct = base.startsWith("/v1/views/") ? base.slice("/v1/views/".length) : route === base ? undefined : READ_MODEL_INSTANCE_VIEW_READS[base];
   return { ...(direct ? { direct } : {}), ...(instance ? { instance } : {}) };
 }
 
