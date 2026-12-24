@@ -286,7 +286,7 @@ test("the run verb hands runTask the spec's options and the plan snapshot as its
   process.env.REMUDERO_PROCESS_ACTOR = "daemon";
   process.env.REMUDERO_DAEMON_PROCESS = "1";
   const before = { kind: process.env.REMUDERO_PROCESS_ACTOR, daemon: process.env.REMUDERO_DAEMON_PROCESS };
-  const { dir } = runDirFor("options", { owner: "o", allowStale: true, skipGitSync: true, planPath: "/p/tasks.yaml", handOffAtPrOpen: true, pairedTrialHost: "daemon" });
+  const { dir } = runDirFor("options", { owner: "o", allowStale: true, skipGitSync: true, planPath: "/p/tasks.yaml", handOffAtPrOpen: true, pairedTrialHost: "daemon", comparisonHold: "no worker is free" });
   let seen: Record<string, unknown> = {};
   let actor = "";
   const code = await runChildMain(["--run-dir", dir], {
@@ -305,6 +305,7 @@ test("the run verb hands runTask the spec's options and the plan snapshot as its
   assert.equal(seen.planSnapshot, undefined, "an explicit --plan (skipGitSync) is read literally, so no snapshot stands in for it");
   assert.ok(seen.abortSignal instanceof AbortSignal);
   assert.equal(seen.pairedTrialHost, "daemon");
+  assert.equal(seen.comparisonHold, "no worker is free");
 
   const synced = runDirFor("snapshot", { allowStale: false });
   let plan: { plan: { tasks: unknown[]; byId: Map<string, unknown> }; staleDispatch: boolean } | undefined;

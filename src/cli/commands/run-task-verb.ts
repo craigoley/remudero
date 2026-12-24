@@ -4489,6 +4489,8 @@ export async function runTask(
     selectedRegistryIntent?: SelectedRegistryIntent;
     pairedTrial?: Partial<PairedTrialInput>;
     pairedTrialHost?: "daemon";
+    /** W1-T18702: why the daemon has no worker free for this build's comparison copies. */
+    comparisonHold?: string;
     /** Test ports for the model trials' paired builds; production uses the committed trials and live readings. */
     trialBuilds?: Partial<TrialBuildInput>;
     /** W1-T5115: the daemon's git credential socket, handed to every spawn below. Only the daemon passes it — a direct
@@ -4848,7 +4850,7 @@ export async function runTask(
     harnessRevision: (opts.benchmarkStackEvidence ?? workerBoundaryStack).harnessRevision }));
   // Both models of a registered trial build this task beside its live build, from the prompt that build sends a Claude worker.
   const buildTrialPair: RunTaskContext["buildTrialPair"] = (live, resumed) => detach(runTrialBuildPair({ task,
-    stateDir: join(config.root, "state"), log, misses: sealedCopyMisses(task, { prompt: live.prompt, resumed }),
+    stateDir: join(config.root, "state"), log, misses: sealedCopyMisses(task, { prompt: live.prompt, resumed }), noPlace: opts.comparisonHold,
     capacity: () => readClaudeProviderCapacity(config), settings: () => trialBuildSettings(task, config, repoRoot, DEFAULT_SWEEP_POLICY.memoryFloorMib),
     ...(opts.pairedTrialHost === "daemon"
       ? { dispatchAttempt: trialBuildDispatcher({ task, config, live, repoDir: join(config.root, "repos", task.repo),

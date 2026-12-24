@@ -7,12 +7,13 @@
  * it knows what the live worker knows; the task's record is not in a checkout. The order is drawn per task, and a copy
  * holds no GitHub token, and is never pushed, reviewed or merged (paired-trial.ts's seal). The task's own proofs grade it.
  *
- * Normal dispatch never waits for it and reads nothing back. There is no count limit: a pair starts when Claude's
+ * Normal dispatch never waits for it and reads nothing back. There is no count limit: a pair starts when a worker is free
+ * beside the running work and the reviews that want one (review-precedence.ts `comparisonBuildHold`), when Claude's
  * subscription headroom is above the whole reserve, also in the last day before a reset when live work may spend it, and
  * the host and this container each have memory for it AND for the next live start, which comes first.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
@@ -42,10 +43,28 @@ const draw = (...parts: string[]): number => createHash("sha256").update(parts.j
 export const trialBuildOrder = (trialId: string, taskId: string): readonly [ModelTrialArm, ModelTrialArm] =>
   (draw("build-order/v1", trialId, taskId) < 0.5 ? ["baseline", "candidate"] : ["candidate", "baseline"]);
 
-/** The trial that takes a task: one of those building pairs today, drawn from the task so that each gets an equal share. */
+const buildsDir = (stateDir: string, trialId: string): string => join(stateDir, "model-trials", trialId, "builds");
+
+/** How many tasks a trial has already taken for a pair. It counts files and never reads how a pair ended, so the choice of a
+ *  trial cannot favour a model. Any failure but a missing folder reaches the caller, which records it as a fault. */
+function pairsTaken(stateDir: string, trialId: string): number {
+  try {
+    return readdirSync(buildsDir(stateDir, trialId)).filter((name) => name.endsWith(".json")).length;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0; // no folder: the trial has taken no task yet
+    throw error;
+  }
+}
+
+/** The trial that takes a task: of those building pairs today, the one that already has this task, else the one with the fewest
+ *  pairs (W1-T18702: when few pairs find room, the trial that lacks them goes first). A tie is drawn from the task. */
 export function buildingTrial(taskId: string, stateDir: string, today: string, trials: readonly ModelTrial[] = readModelTrials()): ModelTrial | undefined {
   const open = trials.filter((trial) => trial.pairedBuilds === true && modelTrialActive(trial, readModelTrialResult(stateDir, trial.id), today));
-  return open[Math.floor(draw("build-trial/v1", taskId) * open.length)];
+  const holder = open.find((trial) => existsSync(join(buildsDir(stateDir, trial.id), `${taskId}.json`)));
+  if (holder !== undefined || open.length < 2) return holder ?? open[0];
+  const taken = open.map((trial) => pairsTaken(stateDir, trial.id));
+  const fewest = open.filter((_, index) => taken[index] === Math.min(...taken));
+  return fewest[Math.floor(draw("build-trial/v1", taskId) * fewest.length)];
 }
 
 /** The operator's `.gitconfig` is hidden from a copy with the rest of their home, so its commits are named here. */
@@ -133,6 +152,8 @@ export interface TrialBuildInput {
   dispatchAttempt?: PairedAttemptDispatch<string>;
   /** Why this task's copies could not do the live worker's job ({@link sealedCopyMisses}): recorded, and no copy starts. */
   misses?: string;
+  /** W1-T18702: why the daemon has no worker free for the copies: recorded, and no copy starts. */
+  noPlace?: string;
   capacity: () => Promise<ProviderCapacity | undefined>;
   /** Read only once a trial takes the task, so a table that cannot be read never reaches dispatch. */
   settings: () => TrialBuildSettings;
@@ -145,8 +166,9 @@ export interface TrialBuildInput {
 
 export type TrialBuildState = "inert" | "refused" | "paired";
 
-/** What kept a task's pair from being built: it had one, the seal hides what it needs, or no quota, no memory or a fault. */
-type TrialBuildSkip = "repeat" | "seal" | "quota" | "memory" | "fault";
+/** What kept a task's pair from being built: it had one, the seal hides what it needs, reviews need the worker, or no quota, no
+ *  memory or a fault. */
+type TrialBuildSkip = "repeat" | "seal" | "review" | "quota" | "memory" | "fault";
 
 type Attempt = Awaited<ReturnType<PairedAttemptDispatch<string>>>;
 
@@ -204,10 +226,11 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     if (!taskId || input.dispatchAttempt === undefined || input.task.type !== "implement" || (input.task.acceptance ?? []).length === 0) return "inert";
     trial = buildingTrial(taskId, input.stateDir, clock.iso().slice(0, 10), (input.trials ?? readModelTrials)());
     if (trial === undefined) return "inert";
-    const taken = join(input.stateDir, "model-trials", trial.id, "builds", `${taskId}.json`);
+    const taken = join(buildsDir(input.stateDir, trial.id), `${taskId}.json`);
     // A task dispatched again may by now have an answer to read.
     if (existsSync(taken)) return skip("repeat", "the task already has its pair");
     if (input.misses !== undefined) return skip("seal", input.misses);
+    if (input.noPlace !== undefined) return skip("review", input.noPlace);
     const settings = input.settings();
     const capacity = await input.capacity();
     // One rung whatever the reset: the reserve that live work may spend in a window's last day is never a pair's.
