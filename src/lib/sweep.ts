@@ -17852,7 +17852,7 @@ export async function buildRefreshValueGate(
     const repairNeeded = facts.repairNeeded || path === "base-red" || path === "plan-repair";
     const ciInFlight = view.checksState === "pending" || liveCiInFlight;
     const value = decideRefresh({ path, overlap: facts.overlap, overlapFiles: facts.files, repairNeeded, strict, ciInFlight,
-      judge, queueDepth, benefitWeight, ciMinutes });
+      passed: view.reviewState === "success", judge, queueDepth, benefitWeight, ciMinutes });
     return { facts, ciInFlight, value };
   };
   const { holds: redHolds, unread: holdUnread } = inert ? { holds: new Map<number, RedRefreshHold>(), unread: new Map<number, string>() }
