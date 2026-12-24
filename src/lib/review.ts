@@ -11787,7 +11787,7 @@ export interface BaseReadRetryPorts {
 
 const BASE_READ_RETRY_DEFAULTS: BaseReadRetryPorts = {
   clock: systemClock,
-  sleep: (ms, signal) => timerSleep(ms, undefined, { signal }).catch(() => undefined), // it rejects only on an abort
+  sleep: (ms, signal) => timerSleep(ms, undefined, { signal }).catch((error: unknown) => { if (signal?.aborted !== true) throw error; }),
   load1: () => loadavg()[0]!,
   medianReviewMs: measuredReviewMedianMs,
   record: (row) => {
