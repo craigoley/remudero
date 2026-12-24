@@ -7,9 +7,9 @@ import {
   ciFrictionGardenSpec,
   ciFrictionGatePaybackMinutes,
   ciFrictionPaybackMinutes,
+  ciFrictionRoundsFromLedger,
   type CiFrictionEscalationIssues,
   type CiFrictionGardenSources,
-  type CiFrictionRound,
 } from "#src/lib/ci-friction-gardener.js";
 import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import type { GardenerDeps } from "#src/lib/gardener.js";
@@ -92,8 +92,27 @@ test("days nobody measured count on neither side of a gate's cost", () => {
   assert.ok(CI_FRICTION_LEDGER_STEPS.includes("gate.fire_rate"), "and the gardener's ledger read keeps the rows");
 });
 
-test("a gate's repair rounds add to its measured cost", () => {
-  const repair: CiFrictionRound = { pr: 1, cause: { kind: "check", name: "lint" }, minutes: 50, at: at(NOW) };
-  assert.equal(ciFrictionPaybackMinutes([repair], report(0.2), NOW, daily(10, 0.2))[KEY], 67.6);
-  assert.equal(ciFrictionPaybackMinutes([repair], report(0.2), NOW)[KEY], undefined, "and never stand in for a gate nobody measured");
+/** One 10-minute repair dispatch the way the fleet writes it: the red checks it met, on a run of its own. */
+const repairRows = (failures: Array<{ check: string; signature?: string }>, refused = false): LedgerRecord[] => [
+  { step: "pr.opened", ts: at(NOW - 2 * 60 * MINUTE), run_id: "W1-T90-1", pr_url: "https://github.com/acme/remudero/pull/90" },
+  { step: "fix.dispatch", ts: at(NOW), run_id: "W1-T90-1", round: 1, mode: "ci-log", head_sha: "a".repeat(40), elapsed_ms: 10 * MINUTE, ci_failures: failures },
+  ...(refused ? [{ step: "fix.commit_refused", ts: at(NOW), run_id: "W1-T90-1", round: 1, reason: "no change" }] : []),
+];
+
+test("a gate's repair rounds add to its measured cost", async () => {
+  const total = (failures: Array<{ check: string; signature?: string }>, refused?: boolean, rows = daily(10, 0.2)) =>
+    ciFrictionPaybackMinutes(ciFrictionRoundsFromLedger(repairRows(failures, refused)), report(0.2), NOW, rows)[KEY];
+  assert.equal(total([{ check: "unit" }]), 17.6, "another check's repair is not this gate's");
+  assert.equal(total([{ check: "lint" }]), 27.6, "a failure without a signature");
+  assert.equal(total([{ check: "lint", signature: "no-unused-vars" }]), 27.6, "a failure with one");
+  assert.equal(total([{ check: "lint", signature: "test/a.test.ts" }]), 27.6, "a failing test file the gate ran");
+  assert.equal(total([{ check: "lint (1/2)" }]), 27.6, "one leg of the gate");
+  assert.equal(total([{ check: "lint" }, { check: "unit" }]), 22.6, "its share of a round that repaired two checks");
+  assert.equal(total([{ check: "lint" }], true), 27.6, "a round whose commit was refused");
+  assert.equal(total([{ check: "lint" }], false, []), undefined, "and never stand in for a gate nobody measured");
+
+  // 52.7 measured minutes are below the 60 one fix costs; the 10-minute repair takes the gate above it.
+  assert.equal((await pass(daily(10, 0.6), 0.6)).closed.length, 1);
+  const repaired = await pass([...daily(10, 0.6), ...repairRows([{ check: "lint", signature: "no-unused-vars" }])], 0.6);
+  assert.deepEqual([repaired.closed, repaired.causes?.[KEY]], [[], 62.7], "so its notice stays open");
 });

@@ -505,6 +505,8 @@ export interface CiFrictionRound {
   headSha?: string;
   /** The checks contributing to this round's cause, before matrix legs collapse. */
   coverageShards?: readonly CiCoverageShardObservation[];
+  /** W1-T18543: the red check families this round was dispatched to repair, whatever cause it is priced under. Not enumerable, like `headSha`. */
+  repairedChecks?: readonly string[];
 }
 
 /** A round this old counts half; one twice as old a quarter. A smooth fade, never a cutoff date,
@@ -536,8 +538,8 @@ export const CI_FRICTION_PAYBACK_MS = 90 * 24 * 3_600_000;
  * last such period and what it would lose over the next one at its current rate. A price's `minutes` can't answer that,
  * because its half-life holds a steady cost at about ten days' worth for ever; scaled up to the period, it is the current
  * rate. A steady cause reads the same both ways, a burst that stopped months ago is cheap, and a new one is not blown up.
- * A cause the gate report prices costs what {@link ciFrictionGatePaybackMinutes} measured in the ledger plus its repair
- * rounds, and is left out when that is unmeasured, since the report itself dates no run. A hand fix, which a median
+ * A cause the gate report prices costs what {@link ciFrictionGatePaybackMinutes} measured in the ledger plus the rounds
+ * that repaired its red check, and is left out when that is unmeasured, since the report itself dates no run. A hand fix, which a median
  * proxy prices, is left out too. A round with no date counts, so a gap in the ledger never makes a cause look cheap.
  */
 export function ciFrictionPaybackMinutes(rounds: readonly CiFrictionRound[], gateFireRates: GateFireRateReport | undefined, nowMs: number,
@@ -549,8 +551,12 @@ export function ciFrictionPaybackMinutes(rounds: readonly CiFrictionRound[], gat
     const key = ciFrictionCauseKey(r.cause);
     if (r.cause.kind === "hand_fix") continue;
     const inPeriod = !(nowMs - Date.parse(r.at ?? "") > CI_FRICTION_PAYBACK_MS);
-    const so = cost.get(key) ?? { lost: 0, recent: 0 };
-    cost.set(key, { lost: so.lost + (inPeriod ? r.minutes : 0), recent: so.recent + r.minutes * ciFrictionRecencyWeight(r.at, nowMs) });
+    // A repair of a gate's red check is priced under the failure it met, so the gate finds it by the check it repaired.
+    const gateKeys = (r.repairedChecks ?? []).map((name) => ciFrictionCauseKey({ kind: "check", name })).filter((gate) => undated.has(gate));
+    for (const to of new Set([key, ...gateKeys])) {
+      const so = cost.get(to) ?? { lost: 0, recent: 0 };
+      cost.set(to, { lost: so.lost + (inPeriod ? r.minutes : 0), recent: so.recent + r.minutes * ciFrictionRecencyWeight(r.at, nowMs) });
+    }
   }
   // A steady cost weighs in at the half-life over ln 2 (about ten days' worth), so this factor turns that into the period's.
   const periods = (CI_FRICTION_PAYBACK_MS * Math.LN2) / CI_FRICTION_HALF_LIFE_MS;
@@ -1260,6 +1266,8 @@ interface RoundBoundary {
   cause: CiFrictionCause;
   /** A round that repaired several red checks at once: its minutes split evenly across them. */
   split?: CiLogCauseChecks[];
+  /** Every red check the round was dispatched for, kept when a refused commit replaces the split. */
+  dispatchedChecks?: string[];
   /** The round's own worker minutes (`elapsed_ms`, W1-T1219), when the row carries them. */
   elapsed?: number;
   /** The pull request the round's head belongs to, for a run that logged no `pr.opened`. */
@@ -1323,7 +1331,7 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
         : "";
       const conflicted = Array.isArray(r.conflicted_files) ? (r.conflicted_files as unknown[]).filter((f) => typeof f === "string").slice(0, 3).join(", ") : "";
       const detail = [`${String(r.mode)} round`, named, conflicted ? `conflicted: ${conflicted}` : ""].filter(Boolean).join(" — ");
-      const boundary: RoundBoundary = { ts: r.ts, detail, round, cause: causeFromDispatchMode(r.mode), split, elapsed, pr: typeof r.head_sha === "string" ? prByHead.get(r.head_sha) : undefined, prUrl: typeof r.head_sha === "string" ? urlByHead.get(r.head_sha) : undefined, headSha: typeof r.head_sha === "string" ? r.head_sha : undefined, evidence: failureEvidenceOf(r) };
+      const boundary: RoundBoundary = { ts: r.ts, detail, round, cause: causeFromDispatchMode(r.mode), split, dispatchedChecks: split?.flatMap((s) => s.checks), elapsed, pr: typeof r.head_sha === "string" ? prByHead.get(r.head_sha) : undefined, prUrl: typeof r.head_sha === "string" ? urlByHead.get(r.head_sha) : undefined, headSha: typeof r.head_sha === "string" ? r.head_sha : undefined, evidence: failureEvidenceOf(r) };
       list.push(boundary);
       byRun.set(r.run_id, list);
       const key = roundKey(r);
@@ -1353,7 +1361,7 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
       // A gap between two rows of a shared sweep run spans OTHER PRs' work, so it prices nothing.
       const minutes = boundary.elapsed ?? (runPr !== undefined ? minutesBetween(prevTs, boundary.ts) : undefined);
       if (pr !== undefined && minutes !== undefined) {
-        const causes = boundary.split ?? [{ cause: boundary.cause, checks: [] }];
+        const causes = boundary.split ?? [{ cause: boundary.cause, checks: [] as string[] }];
         const prUrl = urlByRun.get(runId) ?? boundary.prUrl;
         // A `test.flake_retry` row whose retry ALSO failed names the titles a round's own log may not have carried.
         const retryEvidence = retriesByPrHead.get(`${pr}@${String(boundary.headSha)}`);
@@ -1368,6 +1376,8 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
             ...(evidence.length > 0 && prUrl !== undefined ? { prUrl } : {}) };
           // W1-T13525: the head only keys the diff read, so it is not enumerable: a round's compared and serialized shape stays as it was.
           if (boundary.headSha !== undefined) Object.defineProperty(round, "headSha", { value: boundary.headSha, enumerable: false });
+          const repairedChecks = [...new Set((boundary.split ? checks : boundary.dispatchedChecks ?? []).map(ciCheckFamily))];
+          if (repairedChecks.length > 0) Object.defineProperty(round, "repairedChecks", { value: repairedChecks, enumerable: false });
           const coverageShards = coverageShardObservations(checks, evidence, retryEvidence?.shards);
           if (coverageShards.length > 0) Object.defineProperty(round, "coverageShards", { value: coverageShards });
           rounds.push(round);
