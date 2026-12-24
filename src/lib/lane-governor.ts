@@ -26,9 +26,12 @@ import {
   defaultShadowMemoryPorts,
   evaluateShadowMemory,
   gatherShadowInputs,
+  swapInCounters,
+  swapInRateOf,
   type ContainerLift,
   type HostMemoryBudgetPolicy,
   type ShadowMemoryPorts,
+  type SwapInReading,
 } from "./host-memory-shadow.js";
 import { loadLaneGovernorMode, type LaneGovernorMode } from "./policy.js";
 import { publishStaticWorkProjection, STATIC_WORK_PROJECTION_STALE_MS } from "./test-slot.js";
@@ -50,6 +53,11 @@ export interface LaneMemoryReading {
   hostBaseAvailableMib: number | null;
   /** W1-T14903 — the kernel MemAvailable that projection was cut from, in the same sample. Absent or null: unread. */
   hostMeasuredAvailableMib?: number | null;
+  /** The part of that projection kept for merge checks that wait for memory; absent, none waits. */
+  hostWaitingMergeMib?: number;
+  /** The part of that projection taken off for things that could not be measured. Absent under memory pressure, where a start
+   *  waits whatever that margin is, and while this reader has not measured the host's swap-in. */
+  hostMarginMib?: number;
   hostReserveMib: number;
   /** One more run tree at the learned class tail (p90 peak) of the next build. */
   perLaneMib: number;
@@ -540,10 +548,34 @@ function containerArmCounts(lift: ContainerLift | undefined): boolean {
   return lift.afterProjection - lift.afterAny > lift.noise;
 }
 
+/** Two of this reader's readings closer together than this share one swap-in rate: a few pages over milliseconds is no rate. */
+const LANE_SWAP_IN_MIN_INTERVAL_MS = 5_000;
+/** This reader's own last sample of the host's swap-in counters, apart from the one the shadow budget's verdicts keep. */
+let laneSwapIn: { atMs: number; counters: NonNullable<ReturnType<typeof swapInCounters>>; reading: SwapInReading } | undefined;
+
+/** W1-T18591: the host's swap-in rate since this reader's previous sample. */
+function readLaneSwapIn(read: ShadowMemoryPorts["readFile"], nowMs: number, staleMs: number): SwapInReading {
+  const prior = laneSwapIn, elapsedMs = prior === undefined ? 0 : nowMs - prior.atMs;
+  if (prior !== undefined && elapsedMs >= 0 && elapsedMs < LANE_SWAP_IN_MIN_INTERVAL_MS) return prior.reading;
+  laneSwapIn = undefined;
+  let counters: ReturnType<typeof swapInCounters>;
+  try { counters = swapInCounters(read("/proc/vmstat")); }
+  catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { unmeasured: reason };
+  }
+  if (counters === undefined) return { unmeasured: "no pswpin line" };
+  const reading: SwapInReading = prior === undefined || elapsedMs < 0 || elapsedMs > staleMs
+    ? { unmeasured: "no recent sample to compare with" } : swapInRateOf(counters, prior.counters, elapsedMs / 1000);
+  laneSwapIn = { atMs: nowMs, counters, reading };
+  return reading;
+}
+
 /**
  * The real reading over the state root `root`: the shadow budget's snapshot for a zero-claim build start, so every
  * figure is the one its verdicts judge. It never trains that budget: the pressure store is not written and the host
  * swap-in sample (a module-level prior) is not taken, so the host arm carries the unmeasured-swap-in margin instead.
+ * Whether the host is pressed is judged with this reader's own swap-in sample; unmeasured, it counts as pressed.
  */
 export function readLaneMemory(root: string, overrides: Partial<ShadowMemoryPorts> = {}): LaneMemoryReading {
   const base = { ...defaultShadowMemoryPorts(), ...overrides };
@@ -558,7 +590,9 @@ export function readLaneMemory(root: string, overrides: Partial<ShadowMemoryPort
   // The class modes only decide whether gathering may refuse an unqualified enforce; this reading enforces nothing.
   const policy: HostMemoryBudgetPolicy = { ...ports.policy(), mode: "shadow", classModes: {} };
   const inputs = gatherShadowInputs({ workerClass: "implement", root, estimateMib: 0 }, ports, policy);
-  const numbers = evaluateShadowMemory(inputs, policy).numbers;
+  const { numbers } = evaluateShadowMemory(inputs, policy);
+  const swapIn = readLaneSwapIn(base.readFile, base.clock.now(), policy.staleReadingMs);
+  const pressed = "unmeasured" in swapIn || evaluateShadowMemory({ ...inputs, swapIn }, policy).reasons.some((reason) => reason === "psi" || reason === "swap-in" || reason === "container-ceiling");
   const perLaneMib = ports.estimate("implement");
   // The class median the shadow budget splits a tree's claim at; unreadable, the whole estimate stays typical.
   let perLaneTypicalMib: number | undefined;
@@ -584,6 +618,8 @@ export function readLaneMemory(root: string, overrides: Partial<ShadowMemoryPort
     containerBasis: numbers.containerBasis,
     hostBaseAvailableMib: numbers.projectedAvailableMib,
     hostMeasuredAvailableMib: numbers.memAvailableMib,
+    ...(numbers.staticWorkWaitingMib === undefined ? {} : { hostWaitingMergeMib: numbers.staticWorkWaitingMib }),
+    ...(pressed ? {} : { hostMarginMib: numbers.marginMib }),
     hostReserveMib: numbers.hostReserveMib,
     perLaneMib,
     ...(perLaneTypicalMib !== undefined ? { perLaneTypicalMib } : {}),
@@ -688,7 +724,11 @@ export function publishSharedHostMemory(reading: LaneMemoryReading | { unread: s
     return;
   }
   // W1-T15179: a static stage (a warm tsc) in this process is admitted against the same projection, not raw headroom.
-  publishStaticWorkProjection(reading.hostBaseAvailableMib, atMs, dir);
+  // It leaves out what is kept for a waiting merge check: that room is the check's own, and every admission adds an earlier
+  // waiter's peak itself.
+  const availableMib = reading.hostBaseAvailableMib + (reading.hostWaitingMergeMib ?? 0);
+  publishStaticWorkProjection(availableMib, atMs, dir, undefined,
+    reading.hostMarginMib === undefined ? undefined : availableMib + reading.hostMarginMib - reading.hostReserveMib);
   publishedSharedHostMemory = {
     atMs,
     availableMib: reading.hostBaseAvailableMib,
