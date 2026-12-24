@@ -866,7 +866,7 @@ export function taskTargetsRepo(taskRepo: string | undefined, targetRepo: string
 }
 
 /** W1-T16030: the record's own status says done or merged; credit decides first, so this is one with no merged credit. */
-function hasClosedRecordStatus(task: Task): boolean {
+export function hasClosedRecordStatus(task: Task): boolean {
   return task.status === "done" || task.status === "merged";
 }
 
