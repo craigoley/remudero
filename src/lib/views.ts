@@ -79,6 +79,12 @@ export interface ViewDefinition<T = unknown> {
   version: number;
   /** Per data path, the reading (or each reading) it is copied from ({@link ShadowReadingSpec}): the shadow pairs the two reads by it. */
   shadowReadings?: Readonly<Record<string, ShadowReadingSpec | readonly ShadowReadingSpec[]>>;
+  /**
+   * W1-T18618: for a view whose parts both sides read from files that carry no time of their own, the body source whose
+   * as-of is the instant the view read them. The shadow then also shows legacy's previous read of the same key: a value
+   * the view holds and legacy itself read the last time changed between the two reads (view-shadow.ts).
+   */
+  shadowPrevious?: string;
   /** A view's query parameters narrow it; an unusable one is `{ error }`, answered 400 `invalid_request`. */
   compute: (params: URLSearchParams) => { data: T; sources: ViewSource[] } | ViewRequestFailure;
   /** A maintained page may reject a cursor before a held body or its ETag can answer. Memory only. */

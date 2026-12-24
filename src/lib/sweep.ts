@@ -22920,6 +22920,13 @@ export function securityApiUnavailableWait(pr: OpenPrView): boolean {
  *  answers the outage dispatches nothing, and the next pass reads again. */
 export async function observeSecurityApiUnavailable(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>,
   pr: OpenPrView, waitReason: string): Promise<string> {
+  return redispatchOnSettledRead(deps, lines, pr, waitReason, (decision) => decision.reason !== SECURITY_API_UNAVAILABLE);
+}
+
+/** One full pass over a wait on a posted policy error: re-read the decision, and only a `settled` answer at this head spends
+ *  the head's one producer dispatch. Anything else writes no receipt, so a later pass can still recover. */
+async function redispatchOnSettledRead(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView,
+  waitReason: string, settled: (decision: SecurityMergeObservation["decision"]) => boolean): Promise<string> {
   if (!deps.readSecurityMergeObservation) return waitReason;
   let observed: SecurityMergeObservation;
   try {
@@ -22933,7 +22940,7 @@ export async function observeSecurityApiUnavailable(deps: SweepDeps, lines: Read
       `${observed.headSha?.slice(0, 7) ?? "no head"}, not this head — re-read next pass`;
   }
   const fresh = `${observed.decision.state}: ${observed.decision.reason}`;
-  if (observed.decision.reason === SECURITY_API_UNAVAILABLE || !deps.dispatchSecurityMergeProducer) {
+  if (!settled(observed.decision) || !deps.dispatchSecurityMergeProducer) {
     return `${waitReason} — the fresh read still answers ${fresh}; re-read next pass`;
   }
   const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha };
@@ -25541,6 +25548,12 @@ export function abortInProcessReviewPastCeiling(prNumber: number, ceilingMs: num
 export function abandonInProcessReview(settled: Promise<void>): void {
   if (inFlightReviewRuns.has(settled)) reviewLaneTransition(() => inFlightReviewRuns.delete(settled));
   inFlightReviewStops.delete(settled);
+}
+
+/** W1-T18594: each review of this process, with every head it holds and when it was admitted. */
+export function inFlightReviewsNow(): Array<{ prNumber?: number; heads: string[]; admittedAtMs: number }> {
+  return [...inFlightReviewRuns.values()].map((review) => ({ prNumber: review.prNumber, admittedAtMs: review.admittedAtMs,
+    heads: [...new Set([...(review.headSha === undefined ? [] : [review.headSha]), ...(review.heldHeads ?? [])])] }));
 }
 
 export function inFlightReviewRunsNow(): Promise<void>[] {
@@ -33078,17 +33091,23 @@ async function runSweepPinned(
     }
     // W1-T10653: an already-open-escalation stand-down is not a hold, so it never reached the SLO below; once it has aged past
     // the SLO it is read as one, so the ladder's rebuild clears it instead of the fix lane standing down for good.
-    if (heldEscalationAt === undefined && disposition === "blocked-fixable" && !deps.dryRun) {
+    // W1-T18607: a merge conflict whose question went to a person ages the same way. No review or check round clears a
+    // conflict, so the parked-PR remedy below leaves it to the ladder: a rebuild on today's main meets no conflict.
+    const conflictAsked = disposition === "conflicted" && hasCapturedMergeConflictEvidence(pr.mergeConflict) && escalationHoldKept === undefined;
+    let conflictAskExpired = false;
+    if (heldEscalationAt === undefined && (disposition === "blocked-fixable" || conflictAsked) && !deps.dryRun) {
       const openSince = await openEscalationSince(pr);
       if (openSince !== undefined && now - Date.parse(openSince) >= HELD_ESCALATION_SLO_MS) {
         const issues = await readOpenEscalations();
         const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha,
           pr.mergeConflict !== undefined, isBlockedCi(pr), deps.readTaskContractRevision?.(escalationTaskIdFor(pr)));
         const stillOpen = openEscalationStandDownReason(pr.headSha, matchDuplicateEscalation(key, issues),
-          key.contractRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha },
+          key.contractRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha,
+            ...(conflictAsked ? { conflictRound: true as const } : {}) },
           isBlockedCi(pr) ? redCheckNames(pr) : undefined, pr.pendingAnswer) !== undefined;
         if (stillOpen) {
           heldEscalationAt = openSince;
+          conflictAskExpired = conflictAsked;
           disposition = "refused-escalate";
           reason = `fix stood down on an already-open needs-human escalation since ${openSince} (head ${pr.headSha.slice(0, 7)}) — ` +
             "unanswered past the held-escalation SLO, so the ladder's rebuild acts";
@@ -33105,7 +33124,7 @@ async function runSweepPinned(
     // writes its remedy row (standDownHoldRemedy) in place of the needs-human issue.
     const ownStandDownHold = standDownHold !== undefined && !standDownHold.reason.includes("ALREADY OPEN");
     if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && !designAdoptionDeferred &&
-        (disposition === "refused-escalate" ||
+        !conflictAskExpired && (disposition === "refused-escalate" ||
         disposition === "blocked-ambiguous" && (noFailureRemedyDue || ruleBlockerByIndex.get(prIndex) === "escalated"))) {
       const designQuestion = terminalDesignHold !== undefined && disposition === "refused-escalate" ? reason : undefined;
       // W1-T13046: refused-escalate means the hold's one main adoption is not due (invariant main-first), so the hold's
@@ -33590,9 +33609,12 @@ async function runSweepPinned(
         // is no refusal to distinguish, but the row still read `acted:false` with nothing saying why. `reason` already narrates what is being waited on, reused verbatim.
         // W1-T13470: a full pass observes a configuration-not-found wait; it still acts on nothing the arms own.
         // W1-T14772: the same full-pass gate re-reads a security-api-unavailable wait.
+        // W1-T11776: and a missing CodeQL result, which is settled only once the decision allows the merge or blocks it.
         if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
           if (codeqlConfigurationWarningWait(pr)) reason = await observeCodeqlConfigurationWarning(deps, ledgerLines, pr, reason);
           else if (securityApiUnavailableWait(pr)) reason = await observeSecurityApiUnavailable(deps, ledgerLines, pr, reason);
+          else if (codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING)) reason = await redispatchOnSettledRead(deps, ledgerLines, pr, reason,
+            (decision) => decision.mergeAllowed || decision.state === "blocked");
         }
         dedupStandDownReason = reason;
         break;
