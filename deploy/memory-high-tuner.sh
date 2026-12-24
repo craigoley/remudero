@@ -499,6 +499,32 @@ mht_apply() {
   [ "${live}" = "${bytes}" ]
 }
 
+# W1-T18693: raise the RUNNING container $1 to the policy's memory $2, memory-swap $3 and memory.high $4 (bytes; 0 leaves
+# that limit alone), so a limit that only grew needs no new container. `docker update` stores memory and memory-swap in the
+# container's config and applies them live, so they survive a restart (read in moby v29.1.3, daemon/update.go). It cannot
+# change an annotation: memory.high goes to the scope as the tuner's own writes do, and a restart brings the old value back
+# for the next watchdog tick to raise again. Every value is read back; any difference is a failure the caller sees.
+mht_grow_running() {
+  local container="$1" memory="$2" swap="$3" high="$4" id cg unit="" live v
+  for v in "${memory}" "${swap}" "${high}"; do
+    case "${v}" in '' | *[!0-9]*) echo "grow ${container}: '${v}' is not a byte count" >&2; return 2 ;; esac
+  done
+  id="$(docker inspect --format '{{.Id}}' "${container}" 2>/dev/null)" && cg="$(mht_cgroup_dir "${id}")" ||
+    { echo "grow ${container}: no running container with a readable cgroup" >&2; return 1; }
+  case "${cg}" in *.scope) unit="${cg##*/}" ;; esac
+  if [ "${memory}" -gt 0 ]; then
+    docker update "--memory=${memory}" "--memory-swap=${swap}" "${container}" >/dev/null || return 1
+    live="$(cat "${cg}/memory.max" 2>/dev/null)"
+    [ "${live}" = "${memory}" ] || { echo "grow ${container}: memory.max reads '${live}' after the update, not ${memory}" >&2; return 1; }
+  fi
+  live="$(cat "${cg}/memory.high" 2>/dev/null)"
+  case "${live}" in '' | *[!0-9]*) echo "grow ${container}: memory.high reads '${live}', not a number" >&2; return 1 ;; esac
+  # The tuner may already hold it above the policy: a value is only ever raised here.
+  [ "${live}" -lt "${high}" ] || return 0
+  mht_apply "${unit}" "${cg}" "${high}" ||
+    { echo "grow ${container}: memory.high reads '$(cat "${cg}/memory.high" 2>/dev/null)' after the write, not ${high}" >&2; return 1; }
+}
+
 memory_high_tune() {
   local container="" state_root=""
   while [ $# -gt 0 ]; do
