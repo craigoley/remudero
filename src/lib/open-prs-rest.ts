@@ -1574,6 +1574,26 @@ export function activeCiRerunEvidence(raw: unknown, headSha: string): WorkflowRu
   return { headSha, runId: run.id, attempt: run.run_attempt, startedAt: run.run_started_at };
 }
 
+/**
+ * W1-T18622: the workflow runs of a head whose loaded checks still show an unfinished job. A job is a check run, so a
+ * finished run that is not named here has no job left to stall, and its jobs need no read. OBSERVED 2026-12-23/24: these
+ * jobs reads were most of the largest stage of every open-PR read, 27% of 248 passes.
+ * Undefined, and every finished run is read as before, when the checks cannot answer: none were given, an unfinished one
+ * names no workflow run, or they fill GitHub's page of 100, so there may be more.
+ */
+export function runsWithUnfinishedJobs(rollup: readonly RestRollupEntry[] | undefined): ReadonlySet<number> | undefined {
+  const checks = rollup?.filter((entry) => entry.context === undefined);
+  if (checks === undefined || checks.length === 0 || checks.length >= 100) return undefined;
+  const runs = new Set<number>();
+  for (const check of checks) {
+    if (check.status === "COMPLETED") continue;
+    const run = check.workflowRunId ?? Number(check.detailsUrl?.match(/\/actions\/runs\/(\d+)\/job\//)?.[1]);
+    if (!Number.isSafeInteger(run) || run <= 0) return undefined;
+    runs.add(run);
+  }
+  return runs;
+}
+
 /** Observations for one head: every workflow run on it, with jobs attached to the runs that have
  *  already concluded. A run still in progress is reported without jobs, since the predicate cannot
  *  fire on it. Throws only if the run listing itself fails; a per-run jobs failure leaves that run's
@@ -1596,6 +1616,7 @@ function* workflowRunObservationSteps(
   fetch: GhApiFetcher,
   jobsCache: ConcludedRunJobsCache,
   suspects: StuckRunSuspects,
+  unfinishedRuns?: ReadonlySet<number>,
 ): GhReadSteps<WorkflowRunObservation[]> {
   const listing = (yield* ghRead(fetch, runsForHeadRestArgs(owner, repo, headSha))) as {
     workflow_runs?: ReadonlyArray<Record<string, unknown> & { id?: number; run_attempt?: number; conclusion?: string | null }>;
@@ -1613,6 +1634,10 @@ function* workflowRunObservationSteps(
     let jobs: ReadonlyArray<WorkflowRunJobObservation> | undefined = key === undefined ? undefined : jobsCache.get(key);
     if (jobs) {
       out.push({ conclusion, jobs });
+      continue;
+    }
+    if (unfinishedRuns !== undefined && !unfinishedRuns.has(run.id)) {
+      out.push({ conclusion });
       continue;
     }
     try {
@@ -1645,14 +1670,14 @@ export function hydrateWorkflowRuns(
 export function* hydrateWorkflowRunsSteps(
   owner: string,
   repo: string,
-  pendingPrs: readonly { number: number; headRefOid: string }[],
+  pendingPrs: readonly { number: number; headRefOid: string; unfinishedRuns?: ReadonlySet<number> }[],
   fetch: GhApiFetcher,
   cap: number = WORKFLOW_RUN_HYDRATION_CAP,
 ): GhReadSteps<Map<number, readonly WorkflowRunObservation[]>> {
   const out = new Map<number, readonly WorkflowRunObservation[]>();
   for (const p of pendingPrs.slice(0, cap)) {
     try {
-      out.set(p.number, yield* workflowRunObservationSteps(owner, repo, p.headRefOid, fetch, concludedRunJobs, stuckRunSuspects));
+      out.set(p.number, yield* workflowRunObservationSteps(owner, repo, p.headRefOid, fetch, concludedRunJobs, stuckRunSuspects, p.unfinishedRuns));
     } catch {
       /* best-effort: this PR keeps the pre-existing undefined workflowRuns, the pass continues */
     }
