@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import { readActorEvidence } from "./actor-evidence.js";
+import { failingRuleSuitesFromCiFailures, RULE_CHECKS_CHECK } from "./base-reproduction.js";
 import { ledgerRowActor, type LedgerLine } from "./ledger.js";
 
 /**
@@ -121,6 +123,63 @@ export function normalizeClassToken(text: unknown, max = 40): string {
     .replace(/-+$/g, "");
 }
 
+/** The `sweep.disposed` field that names the rule suites behind a red `rule-checks`. */
+export const FAILED_RULE_SUITES_FIELD = "failed_rule_suites";
+
+/** The field for a pull request that a red `rule-checks` holds. Beside another red check the suite is not the whole cause:
+ *  the field is then empty, which also ends what an earlier pass read at this head. Nothing when no log names a suite. */
+export function failedRuleSuiteFields(failures: Parameters<typeof failingRuleSuitesFromCiFailures>[0] | undefined): Record<string, string[]> {
+  const suites = failingRuleSuitesFromCiFailures(failures ?? []);
+  if (suites.length === 0) return {};
+  return { [FAILED_RULE_SUITES_FIELD]: failures!.some((failure) => failure.name !== RULE_CHECKS_CHECK) ? [] : suites.sort() };
+}
+
+/** The suites each red head's newest row with the field names. A pass that did not read the log writes no field, and its
+ *  row still has the head. */
+export function ruleSuitesByHead(rows: readonly Record<string, unknown>[]): ReadonlyMap<string, readonly string[]> {
+  const byHead = new Map<string, readonly string[]>();
+  for (const row of [...rows].sort((a, b) => tsMs(a) - tsMs(b))) {
+    const named = row[FAILED_RULE_SUITES_FIELD];
+    if (typeof row.head_sha !== "string" || !Array.isArray(named)) continue;
+    const suites = named.filter((suite): suite is string => typeof suite === "string" && suite.startsWith("test/"));
+    if (suites.length > 0) byHead.set(row.head_sha, suites);
+    else byHead.delete(row.head_sha);
+  }
+  return byHead;
+}
+
+/** What to call an own-red row's cause when its head's failed rule suites are known. The suite's own name comes first:
+ *  a task's file name and an escalation's id are cut short, and the folder is the same for many suites. */
+export function ruleSuiteCause(row: Record<string, unknown>, byHead: ReadonlyMap<string, readonly string[]>): string | undefined {
+  const suites = row.blocker === "own-red" && typeof row.head_sha === "string" ? byHead.get(row.head_sha) : undefined;
+  if (suites === undefined) return undefined;
+  if (suites.length > 1) return "several rule suites";
+  return `rule suite ${posix.basename(suites[0]!, ".test.ts")} in ${posix.dirname(suites[0]!)}`;
+}
+
+/** The suite a cause key names, as a path. */
+export function ruleSuiteOfCause(key: string): string | undefined {
+  const named = /(?:^|:)rule suite (\S+) in (test(?:\/\S+)?)$/.exec(key);
+  return named ? `${named[2]}/${named[1]}.test.ts` : undefined;
+}
+
+/** Modules a suite imports to run, whatever it checks. */
+const SUITE_TOOLS: ReadonlySet<string> = new Set(["src/lib/tmp.ts", "src/lib/clock.ts"]);
+
+/** The code a suite checks: the src and scripts modules it imports, the one that shares most words with its name first. */
+export function modulesOfSuite(suite: string, text: string, fileExists: (file: string) => boolean): string[] {
+  const words = new Set(posix.basename(suite, ".test.ts").split("-"));
+  const shared = (file: string) => posix.basename(file).replace(/\.\w+$/, "").split("-").filter((word) => words.has(word)).length;
+  const modules = [...text.matchAll(/\bfrom\s+["']([^"']+)["']/g)].flatMap(([, specifier]) => {
+    const path = specifier!.startsWith("#") ? specifier!.slice(1)
+      : specifier!.startsWith(".") ? posix.join(posix.dirname(suite), specifier!) : "";
+    if (!/^(?:src|scripts)\//.test(path)) return [];
+    const file = [path, path.replace(/\.js$/, ".ts"), path.replace(/\.mjs$/, ".mts")].find(fileExists);
+    return file === undefined || SUITE_TOOLS.has(file) ? [] : [file];
+  });
+  return [...new Set(modules)].sort((a, b) => shared(b) - shared(a));
+}
+
 const tsMs = (row: Record<string, unknown>): number => (typeof row.ts === "string" ? Date.parse(row.ts) : NaN);
 
 /**
@@ -141,7 +200,10 @@ export function prCauseClass(rows: readonly Record<string, unknown>[], pr: numbe
   if (!best) return "undisposed:none";
   const blocker = normalizeClassToken(best.blocker) || "none";
   const owner = normalizeClassToken(best.blocker_owner) || "none";
-  const reason = normalizeClassToken(best.reason);
+  const head = best.head_sha;
+  // W1-T18469: the rule a red rule-checks broke, as an earlier pass at this head may have read it.
+  const seen = rows.filter((row) => row.step === "sweep.disposed" && row.head_sha === head && tsMs(row) <= atMs);
+  const reason = ruleSuiteCause(best, ruleSuitesByHead(seen)) ?? normalizeClassToken(best.reason);
   return reason ? `${blocker}:${owner}:${reason}` : `${blocker}:${owner}`;
 }
 
@@ -157,11 +219,46 @@ function latestBefore(rows: readonly Record<string, unknown>[], atMs: number, ma
   return best;
 }
 
+/**
+ * W1-T17899: what a hand-run `review` or `release` was pointed at, for its `cli.invoked` row: `pr#<number>` or a task id,
+ * read from the first argument only. Any other shape is undefined, so no free text can reach the ledger through it. A
+ * review of another repository's pull request (`--repo` naming one) is undefined too: its number means nothing in this
+ * instance's ledger. Only 0 of 49 hand reviews from 2026-12-14 to 2026-12-22 could be tied to a pull request.
+ */
+export function cliInvocationTarget(verb: string | undefined, argv: readonly string[], selfRepo: () => string): string | undefined {
+  if (verb === "release") return /^[A-Z][A-Z0-9]{0,15}-T\d{1,9}$/.test(argv[0] ?? "") ? argv[0] : undefined;
+  if (verb !== "review") return undefined;
+  const pr = /^#?([1-9]\d{0,6})$/.exec(argv[0] ?? "")?.[1];
+  if (pr === undefined) return undefined;
+  const at = argv.findIndex((arg) => arg === "--repo" || arg.startsWith("--repo="));
+  const repo = at < 0 ? undefined : argv[at].startsWith("--repo=") ? argv[at].slice("--repo=".length) : argv[at + 1] ?? "";
+  return repo === undefined || repo.split("/").at(-1) === selfRepo() ? `pr#${pr}` : undefined;
+}
+
+/** The pull request number a `cli.invoked` row targets, or undefined. */
+export function targetedPullRequest(target: unknown): number | undefined {
+  const pr = typeof target === "string" ? /^pr#(\d+)$/.exec(target)?.[1] : undefined;
+  return pr === undefined ? undefined : Number(pr);
+}
+
+/** The step a pull request's cause is read from ({@link prCauseClass}). */
+export const PR_DISPOSITION_STEP = "sweep.disposed";
+
 const scopeOf = (row: Record<string, unknown>): string =>
   row.scope === "fleet" ? "fleet" : typeof row.instance === "string" ? row.instance : "instance";
 
+/** The breaker record a release answered: the trip's verified disposition, or that it was never verified. */
+function breakerCauseClass(task: unknown, atMs: number, all: readonly Record<string, unknown>[]): string | undefined {
+  const verified = latestBefore(all, atMs, (r) => r.step === "dispatch.circuit_broken.verified" && (r.task_id ?? r.task) === task);
+  if (verified) return `breaker:${normalizeClassToken(verified.disposition) || "unclassified"}`;
+  return latestBefore(all, atMs, (r) => r.step === "dispatch.circuit_broken" && (r.task_id ?? r.task) === task) ? "breaker:unverified" : undefined;
+}
+
+/** W1-T17899: whether the caller read the pull requests' dispositions. "unread" is never reported as "nothing found". */
+export type DispositionRead = "read" | "unread";
+
 /** The cause a control row answered, read from the ledger at or before the row. */
-function controlCauseClass(row: Record<string, unknown>, atMs: number, all: readonly Record<string, unknown>[]): string {
+function controlCauseClass(row: Record<string, unknown>, atMs: number, all: readonly Record<string, unknown>[], dispositions: DispositionRead): string {
   switch (row.step) {
     case "fleet.resume": {
       const pause = latestBefore(all, atMs, (r) => r.step === "fleet.pause" && scopeOf(r) === scopeOf(row) && tsMs(r) < atMs);
@@ -173,19 +270,21 @@ function controlCauseClass(row: Record<string, unknown>, atMs: number, all: read
       return `hand-recycle:${readActorEvidence(row.actor_evidence)?.caller_class ?? "actor unrecorded"}`;
     case "fleet.pause":
       return `hand-pause:${normalizeClassToken(row.reason) || "no-reason"}`;
-    case "dispatch.breaker_released": {
-      const task = row.task_id ?? row.task;
-      const verified = latestBefore(all, atMs, (r) => r.step === "dispatch.circuit_broken.verified" && (r.task_id ?? r.task) === task);
-      if (verified) return `breaker:${normalizeClassToken(verified.disposition) || "unclassified"}`;
-      const tripped = latestBefore(all, atMs, (r) => r.step === "dispatch.circuit_broken" && (r.task_id ?? r.task) === task);
-      return tripped ? "breaker:unverified" : "breaker:not-tripped";
-    }
+    case "dispatch.breaker_released":
+      return breakerCauseClass(row.task_id ?? row.task, atMs, all) ?? "breaker:not-tripped";
     case "automerge.hold_engaged":
     case "automerge.hold_released":
       return `automerge-hold:${normalizeClassToken(row.reason) || "no-reason"}`;
     default: {
-      // cli.invoked: the invocation records no target, so the cause is the verb's own unclassified class.
+      // cli.invoked: W1-T17899's target names what to look up; a row with none keeps the verb's own unclassified class.
       const verb = normalizeClassToken(row.verb) || "unknown";
+      const pr = targetedPullRequest(row.target);
+      if (pr !== undefined) {
+        if (dispositions === "unread") return `cli-${verb}:pull-request-disposition-unread`;
+        const cause = prCauseClass(all, pr, atMs);
+        return cause === "undisposed:none" ? `cli-${verb}:pull-request-has-no-recorded-disposition` : cause;
+      }
+      if (typeof row.target === "string") return breakerCauseClass(row.target, atMs, all) ?? `cli-${verb}:task-has-no-recorded-breaker`;
       return `cli-${verb}:no-recorded-cause`;
     }
   }
@@ -193,6 +292,7 @@ function controlCauseClass(row: Record<string, unknown>, atMs: number, all: read
 
 function controlTarget(row: Record<string, unknown>): string {
   if (row.step === "dispatch.breaker_released") return String(row.task_id ?? row.task ?? "unknown");
+  if (row.step === "cli.invoked" && typeof row.target === "string") return row.target;
   if (row.step === "cli.invoked") return `cli:${String(row.verb ?? "unknown")}`;
   if (typeof row.pr_number === "number") return `pr#${row.pr_number}`;
   return scopeOf(row);
@@ -222,7 +322,7 @@ function cliInvocationRan(invoked: Record<string, unknown>, completed: ReadonlyM
  * evidence rides along when the row carries it. A pure function of its input: the same rows give the same answer,
  * so a re-read of the same window never mints a second intervention.
  */
-export function deriveControlInterventions(rows: readonly Record<string, unknown>[]): OperatorInterventionRow[] {
+export function deriveControlInterventions(rows: readonly Record<string, unknown>[], dispositions: DispositionRead = "read"): OperatorInterventionRow[] {
   const seen = new Set<string>();
   const out: OperatorInterventionRow[] = [];
   const timeline = [...rows].filter((r) => Number.isFinite(tsMs(r))).sort((a, b) => tsMs(a) - tsMs(b));
@@ -253,7 +353,7 @@ export function deriveControlInterventions(rows: readonly Record<string, unknown
       actor,
       ...(row.actor_evidence !== undefined ? { actor_evidence: row.actor_evidence } : {}),
       ...(invocation !== undefined ? { invocation_id: invocation } : {}),
-      cause_class: controlCauseClass(row, tsMs(row), timeline),
+      cause_class: controlCauseClass(row, tsMs(row), timeline, dispositions),
       source: "ledger",
     });
   }
@@ -290,6 +390,16 @@ export function interventionLedgerLine(row: OperatorInterventionRow): LedgerLine
 export function interventionKey(row: Pick<OperatorInterventionRow, "surface" | "action" | "target" | "at" | "invocation_id">): string {
   const invocation = row.invocation_id !== undefined ? `|${encodeURIComponent(row.invocation_id)}` : "";
   return `${row.surface}|${row.action}|${row.target}${invocation}|${row.at}`;
+}
+
+/**
+ * W1-T17900: the fields an {@link interventionKey} carries, or undefined for a string that is not one. Every routed
+ * `incident.event` names its key, rows written before this change included, so the published body needs no new row field.
+ */
+export function interventionFieldsOfKey(key: string): { surface: string; action: string; target: string; atMs: number } | undefined {
+  const parts = key.split("|");
+  const atMs = Date.parse(parts.at(-1) ?? "");
+  return parts.length < 4 || !Number.isFinite(atMs) ? undefined : { surface: parts[0], action: parts[1], target: parts[2], atMs };
 }
 
 /** An `operator.intervention` ledger row read back as an {@link OperatorInterventionRow}; undefined if malformed. */
@@ -329,6 +439,8 @@ export function interventionIncidentEvent(row: OperatorInterventionRow, nowMs: n
     step: "incident.event",
     source: "sre-lane",
     kind: INTERVENTION_INCIDENT_KIND,
+    // W1-T14647: the lane-owned intervention template (incident-templates.ts); the row keeps its own fingerprint.
+    template_id: "sre-lane.intervention",
     name: row.cause_class,
     fingerprint: interventionFingerprint(row.cause_class, file),
     subject: file === undefined ? `cause=${row.cause_class}` : `cause=${row.cause_class} file=${file}`,

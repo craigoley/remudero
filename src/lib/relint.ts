@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 import { loadPlanKeepingUnseenDependencies, parseTasksFromYaml } from "./plan.js";
-import { lintTask, type LintOpts } from "./task-linter.js";
+import { lintTask, promoteIntroducedPlanOnlyDiagnostics, type LintOpts } from "./task-linter.js";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
 
 /**
@@ -65,7 +65,7 @@ export function relintGuidanceLines(violations: ReadonlyArray<RelintViolation>):
     "BLOCKING VIOLATIONS:",
     ...violations.map((v) => `  - [${v.check}] ${v.message}`),
     "",
-    "For a [call-site] violation (impl-DO): the task CREATES a src/ module or ADDS an export to one and no criterion proves anything CALLS it. Eleven modules have merged green and unreached — console-freshness.ts shipped 111 lines with 83 lines of tests that serve.ts never imported, and the bug it fixed is still on screen. Add a criterion whose proof is 'grep: <symbol>( in <the src file that calls it>', where that file ALREADY EXISTS in the tree (you cannot see the tree: use only a path listed for you below, never invent one, and never add a new caller file to files:). If no existing file calls it and the task adds no src module (a recon or docs task), remove the src path from files: and drop the claim. THE OPEN PAREN IS THE WHOLE POINT: 'grep: foo in x.ts' passes on a COMMENT mentioning foo, which is how a proof once exited 0 against entirely unbuilt work; 'grep: foo( in x.ts' can only be satisfied by something shaped like a call. The path must be a DIFFERENT src file from the new module or export — a module calling itself, or a test calling it, proves nothing about whether the program reaches it.",
+    "For a [call-site] violation (impl-DO): the task CREATES a src/ module or ADDS an export to one and no criterion proves anything CALLS it. Eleven modules have merged green and unreached — console-freshness.ts shipped 111 lines with 83 lines of tests that serve.ts never imported, and the bug it fixed is still on screen. Add a criterion whose proof is 'grep: <symbol>( in <the src file that calls it>', where that file ALREADY EXISTS in the tree (you cannot see the tree: use only a path listed for you below, never invent one, and never add a new caller file to files:). If no existing file calls it and the task adds no src module (a recon or docs task), remove the src path from files: and drop the claim. THE OPEN PAREN IS THE WHOLE POINT: 'grep: foo in x.ts' passes on a COMMENT mentioning foo, which is how a proof once exited 0 against entirely unbuilt work; 'grep: foo( in x.ts' can only be satisfied by something shaped like a call. A React component is reached by rendering it: 'grep: <Component in <the .tsx file that renders it>' counts too. The path must be a DIFFERENT src file from the new module or export — a module calling itself, or a test calling it, proves nothing about whether the program reaches it.",
     "",
     "For a [proof-grep-already-true] violation: the grep already matches on the base tree, so it proves nothing the task changes and can never fail at base. Make it grep for text the change ADDS — a new symbol, call or message — or prove the behaviour with a unit test. Declare kind: guard only when keeping existing text unchanged is the point.",
     "",
@@ -115,6 +115,10 @@ export function newMonolithIdsAgainstBase(worktreeRoot: string, baseRef = "origi
     return new Set();
   }
 }
+
+/** W1-T17655: the plan-only checks a filed shard's self-lint blocks, as the plan PR's gate does. */
+export const FILED_SHARD_PROMOTED_CHECKS: ReadonlySet<string> = new Set(["shared-proof", "call-site", "proof-scope",
+  "invariant-unguarded", "guards-only"]); // W1-T14817
 
 /**
  * Lint the tasks THIS RUN filed, exactly as `rmd lint-plan` would, and return every BLOCKING
@@ -169,9 +173,17 @@ export function lintFiledTasks(
           pathExists: (repoRelPath: string) => existsSync(join(worktreeRoot, repoRelPath)),
         },
       };
+  // W1-T17655: a filed id is a new plan-only shard, and its plan PR's gate promotes shared-proof, call-site and
+  // proof-scope warnings to blocks. Promote those here too, so a redraft fixes the record before the PR opens
+  // rather than after it reds (ops #5585, 2026-12-21). The other promoted checks stay as they were.
   for (const task of plan.tasks) {
     if (!wanted.has(task.id)) continue;
-    for (const v of lintTask(task, { ...taskLintOpts, ...admissionOpts, localRepoName }).violations) if (v.severity === "block") out.push(v);
+    const raw = lintTask(task, { ...taskLintOpts, ...admissionOpts, localRepoName }).violations;
+    const promoted = promoteIntroducedPlanOnlyDiagnostics(raw, undefined, true);
+    raw.forEach((v, i) => {
+      const filed = FILED_SHARD_PROMOTED_CHECKS.has(v.check) ? promoted[i]! : v;
+      if (filed.severity === "block") out.push(filed);
+    });
   }
   return out;
 }

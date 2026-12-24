@@ -1,0 +1,13 @@
+{
+  "suite": "test/paired-review-live-runner.test.ts",
+  "edges": [
+    {
+      "path": "src/lib/tmp.ts",
+      "recordedBy": "coverage run 50457473203"
+    },
+    {
+      "path": "test/infra/a-temp-dir-holding-a-read-only-tree-is-removed-and-never-replaces-its-result.test.ts",
+      "recordedBy": "coverage run 50457473203"
+    }
+  ]
+}

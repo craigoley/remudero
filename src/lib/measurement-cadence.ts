@@ -1,3 +1,4 @@
+import { clusterRefusalReasons, type RefusalClusterPorts, type RefusalClusterResult } from "./refusal-clusters.js";
 import { inboxMechanicalProposalDigest, inboxSemanticDigest, mechanicalAskPurpose, stampMechanicalAsk } from "./inbox-retirement.js";
 import { composeRecordStatuses, reconcilePlanByFile, requeueRevertedShard, type RevertedRequeue } from "./plan-reconcile.js";
 import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, takePlanReconcileBatch } from "./plan-reconcile-batch.js";
@@ -54,6 +55,8 @@ import {
   type LedgerRotationDigestCounts,
   type LedgerUnionRecordRead,
   type LedgerUnionRecordReadOptions,
+  ledgerStepsSeen,
+  type LedgerStepsSeen,
 } from "./ledger-union.js";
 import { noteLedgerColdReach } from "./ledger-cold-index.js";
 import {
@@ -1210,6 +1213,8 @@ export function runVerbCensus(opts: {
   checkoutDir?: string;
   stateDir: string;
   ledgerUnion: (stateDir: string, pattern: RegExp, fsDeps?: undefined, opts?: LedgerUnionOptions & { keep?: (line: string) => boolean }) => LedgerUnionResult;
+  /** W1-T18682: the steps the ledger holds ({@link ledgerStepsSeen}). Given, no archive is scanned for them. */
+  stepsSeen?: LedgerStepsSeen;
   allowlist?: ReadonlyMap<string, string>;
   /** See {@link VerbCensusReaddir}. Absent ⇒ the real `readdirSync`, unchanged. */
   readdirImpl?: VerbCensusReaddir;
@@ -1262,14 +1267,16 @@ export function runVerbCensus(opts: {
     if (m && dot !== -1) counts.set(m[1].slice(0, dot), (counts.get(m[1].slice(0, dot)) ?? 0) + 1);
     return false;
   };
-  const union = opts.ledgerUnion(opts.stateDir, pattern, undefined, { keep: tally });
+  const union = opts.stepsSeen ?? opts.ledgerUnion(opts.stateDir, pattern, undefined, { keep: tally });
   if (!union.ok) {
     return refuse(
       `ledger corpus incomplete under ${union.stateDir} (${union.archiveCount} archive(s), ${union.unread.length} unread)`,
       { measurableCount: measurable.length, unmeasurableCount: unmeasurableVerbs.length, unmeasurableVerbs },
     );
   }
-  for (const line of union.matches) tally(line);
+  if ("steps" in union) {
+    for (const step of union.steps) if (step.includes(".")) counts.set(step.slice(0, step.indexOf(".")), 1);
+  } else for (const line of union.matches) tally(line);
 
   const allow = opts.allowlist ?? EMISSIONS_ALLOWLIST;
   const silentVerbs: string[] = [];
@@ -1997,6 +2004,7 @@ export async function verifyHumanCadence(opts: VerifyHumanCadenceOpts): Promise<
 }
 
 export interface MeasurementCadenceRunResult {
+  refusalClusters?: RefusalClusterResult;
   ruleEfficacy: RuleEfficacyCadenceResult;
   verdictCalibration: VerdictCalibrationCadenceResult;
   autonomyRate: AutonomyRateCadenceResult;
@@ -2050,6 +2058,7 @@ export function defaultMeasurementCadenceGitLog(cwd: string): { dump: string; re
 }
 
 export interface MeasurementCadenceReportOpts {
+  refusalClusters?: Partial<RefusalClusterPorts>;
   /** `<root>/state`, the ledger union's root. */
   stateDir: string;
   landingStateRoot?: string;
@@ -2068,6 +2077,8 @@ export interface MeasurementCadenceReportOpts {
   checkoutDir?: string;
   /** Injectable only for tests; production takes `defaultAdoptionShipDate`. */
   shipDateFor?: (checkoutDir: string, file: string, needle?: string) => string;
+  /** See {@link runVerbCensus}. {@link runMeasurementCadenceReportAsync} supplies it. */
+  stepsSeen?: LedgerStepsSeen;
   /** {@link runMeasurementCadenceReportAsync}'s lookup; injectable only for tests. */
   shipDateForAsync?: (checkoutDir: string, file: string, needle?: string) => Promise<string>;
   /** Injectable only for tests; production takes {@link resolveLedgerUnion}. */
@@ -2874,6 +2885,7 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     checkoutDir: opts.checkoutDir,
     stateDir: opts.stateDir,
     ledgerUnion,
+    stepsSeen: opts.stepsSeen,
   });
 
   // ── wipe-test's report seat (W1-T2659): per-factor aggregates only above the pairing floor ──
@@ -3054,8 +3066,12 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
   const digests = opts.ledgerUnion ? undefined : (opts.ledgerDigestUnion ?? measurementCadenceDigestUnion(opts.stateDir));
   const result = runMeasurementCadenceReport({
     ...opts,
-    ...(digests ? readsThroughDigests(opts, digests.ledgerUnion) : {}),
+    ...(digests ? { ...readsThroughDigests(opts, digests.ledgerUnion), stepsSeen: opts.stepsSeen ?? await ledgerStepsSeen(opts.stateDir) } : {}),
     shipDateFor: (c, file, needle) => resolved.get(keyOf(file, needle)) ?? fallback(c, file, needle),
+  });
+  if (opts.escalate) result.refusalClusters = await clusterRefusalReasons({
+    cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
+    windowMs: DAY_MS, ports: opts.refusalClusters,
   });
   shipDates?.finish();
   noteMeasurementCadencePhase("spend_per_merged");
@@ -4375,7 +4391,8 @@ export function nextMeasurementCadenceChildHeapLimitMb(statePath: string, parent
 }
 /** BACKSTOP: a dead child's run gets this many attempts in all, then is discarded. */
 export const MEASUREMENT_CADENCE_CHILD_MAX_ATTEMPTS = 2;
-const MEASUREMENT_CADENCE_CHILD_NICENESS = 10;
+/** Housekeeping, like a garden pass (garden-registry.ts GARDEN_CHILD_NICENESS). */
+const MEASUREMENT_CADENCE_CHILD_NICENESS = 19;
 /** Runs the entry as a cadence child. */
 export const MEASUREMENT_CADENCE_CHILD_FLAG = "--measurement-cadence-child";
 const MEASUREMENT_CADENCE_CHILD_POLL_MS = 5_000;

@@ -7,13 +7,14 @@ import { operatorReleaseContractChanged, qualifyReleaseEvidence, releaseContract
  *  {@link haltsDrain} and the six {@link NON_HALTING_VERDICTS}; daemon skip-and-continue is W1-T46. */
 // Why: the stop-on-block rule and the argument behind it (W1-T46) — docs/forensics/drain.md.
 
+import { runEndedBy } from "./run-child-contract.js";
 import type { RunResult } from "./run-result.js";
 import { systemClock } from "./clock.js";
 import { headroomExhausted, UNREADABLE_DEGRADED_LIMIT } from "./headroom.js";
 import type { UsageSnapshot } from "./headroom.js";
 import { expeditePastWipInFlight, EXPEDITE_PAST_WIP, EXPEDITE_PAST_WIP_SETTLED, queueGovernorDeferralFields, type CostGovernorResult, type MemoryGovernorResult, type QueueGovernorResult } from "./sweep.js";
 import { checkDispatchGovernors, checkNewBuildReservation, consultMemoryReads, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadHold, type MemoryReadTracker, type NewBuildReservationVerdict } from "./dispatch-governor.js";
-import { loadPlanKeepingUnseenDependencies, loadPlanQuarantiningDuplicates, unmetDependencies, unmetTaskPrecondition, type KeepsUnseenDependency, type Plan, type Task, type TaskPreconditionOptions, type UnmetTaskPrecondition } from "./plan.js";
+import { loadPlanQuarantiningDuplicates, reloadPlanKeepingUnseenDependencies, unmetDependencies, unmetTaskPrecondition, type KeepsUnseenDependency, type Plan, type Task, type TaskPreconditionOptions, type UnmetTaskPrecondition } from "./plan.js";
 import { createPlanRevisionStore, type PlanRevisionStore } from "./plan-revision-store.js";
 import {
   NO_OBSERVED_SCOPE,
@@ -23,7 +24,8 @@ import {
   type ObservedScopeByTask,
 } from "./dispatch-overlap.js";
 import { taskIdFromRunBranch } from "./status.js";
-import { isRecordTask, taskRulingPin } from "./task-linter.js";
+import { isRecordTask, taskRulingPin, workflowPaths } from "./task-linter.js";
+export { workflowPaths };
 import type { OpenSiblingBuild, StatusProjection } from "./status.js";
 import { measuredDispatchValue, redealFanoutOver, stridePassInputs, type DispatchValueContext } from "./dispatch-value.js";
 import type { computeFlowAllocation, FlowAllocationMode } from "./flow-allocation.js";
@@ -453,7 +455,16 @@ export const MACHINE_SHARE_STEP = "dispatch.machine_share";
 export interface MachineShareStart { taskId: string; authorClass: string | undefined; atMs?: number }
 export interface MachineShareMove {
   share: number; machine_starts: number; starts: number; queue_judge_fresh: boolean; queue_judge_stale_ms?: number;
+  /** W1-T13992: present when a running task blocked at least one machine task. `startable` false means it blocked them
+   *  all, so the start goes to ordinary work; `machine_tried` counts the tasks checked, the startable one included. */
+  startable?: boolean;
+  machine_tried?: number;
+  blocked?: MachineShareBlocked[];
+  /** W1-T13992: the machine task oldest-first would have moved, when it is not the one moved. */
+  oldest_task_id?: string;
 }
+/** W1-T13992: one machine task the reserved start passed over: the running tasks that hold its files, and the files. */
+export interface MachineShareBlocked { task_id: string; held_by: string[]; paths: string[] }
 export interface MachineShareInput {
   queueJudgeStaleMs: number | undefined;
   /** Undefined when the rows may not hold every start in the window: the share is then unknown and not applied. */
@@ -475,6 +486,30 @@ export function machineShareStarts(rows: readonly Record<string, unknown>[], tas
   return starts;
 }
 
+/** W1-T13992: the reserved start goes to the first machine task, in dispatch order, whose files no running task holds.
+ *  Oldest-first gave it to one task whatever held that task, so while a running build held its file the start went to
+ *  ordinary work and no other machine task was tried (W1-T16578 on fix.ts, 2026-12-21). When every machine task is
+ *  blocked, the best-ordered one leads, the pack serializes it and ordinary work starts. */
+function bestOrderedMachineTask(
+  machine: readonly Task[], inFlight: readonly Task[], observedByTask: ObservedScopeByTask,
+): { pick: Task | undefined; startable: boolean; blocked: MachineShareBlocked[] } {
+  const blocked: MachineShareBlocked[] = [];
+  for (const task of machine) {
+    const holders = inFlight.filter((held) => !isDisjointFromEvery([held], task, observedByTask));
+    if (holders.length === 0) return { pick: task, startable: true, blocked };
+    blocked.push({ task_id: task.id, held_by: holders.map((h) => h.id), paths: [...new Set(holders.flatMap((h) => overlapPaths(h, task, observedByTask)))] });
+  }
+  return { pick: machine[0], startable: false, blocked };
+}
+
+/** The task oldest-first would have moved, which the move row names when it differs from the pick (W1-T13992). */
+function oldestMachineTask(machine: readonly Task[], context: DispatchValueContext | undefined): Task | undefined {
+  const age = (t: Task) => context?.costOfDelayInputsByTaskId?.get(t.id)?.filing_age_ms;
+  const dated = machine.filter((t) => age(t) !== undefined);
+  return dated.length > 0 ? dated.reduce((a, b) => (age(b)! > age(a)! ? b : a))
+    : [...machine].sort((a, b) => idOrdinal(a.id).workstream - idOrdinal(b.id).workstream || idOrdinal(a.id).ordinal - idOrdinal(b.id).ordinal)[0];
+}
+
 /** INVARIANT the-share-never-grants-eligibility: `ordered` is already the eligible set, and only its order changes.
  *  W1-T16812: a `closed` record (W1-T16030) can never start, so it is filtered out before the pick is chosen. */
 function applyMachineShare(ordered: Task[], opts: NextRunnableOpts, closed: ReadonlySet<string>): Task[] {
@@ -488,18 +523,20 @@ function applyMachineShare(ordered: Task[], opts: NextRunnableOpts, closed: Read
   const machineStarts = starts.filter((s) => s.authorClass === "machine").length;
   if (starts.length > 0 && machineStarts / starts.length >= MACHINE_DISPATCH_SHARE) return ordered;
   const resumable = opts.resumableTaskIds ?? new Set<string>();
-  const startable = ordered.filter((t) => !closed.has(t.id));
-  const machine = startable.filter((t) => t.author_class === "machine" && !resumable.has(t.id));
-  const age = (t: Task) => opts.dispatchValueContext?.costOfDelayInputsByTaskId?.get(t.id)?.filing_age_ms;
-  const dated = machine.filter((t) => age(t) !== undefined);
-  const pick = dated.length > 0 ? dated.reduce((a, b) => (age(b)! > age(a)! ? b : a))
-    : [...machine].sort((a, b) => idOrdinal(a.id).workstream - idOrdinal(b.id).workstream || idOrdinal(a.id).ordinal - idOrdinal(b.id).ordinal)[0];
+  const inFlight = opts.inFlight ?? [];
+  const inFlightIds = new Set(inFlight.map((t) => t.id));
+  const machine = ordered.filter((t) => t.author_class === "machine" && !closed.has(t.id) && !resumable.has(t.id) && !inFlightIds.has(t.id));
+  const { pick, startable, blocked } = bestOrderedMachineTask(machine, inFlight, opts.observedByTask ?? NO_OBSERVED_SCOPE);
   if (pick === undefined) return ordered;
   const lead = ordered.filter((t) => resumable.has(t.id));
   const next = [...lead, pick, ...ordered.filter((t) => t !== pick && !resumable.has(t.id))];
-  if (next.some((t, i) => t !== ordered[i])) {
+  // A pass where no machine task can start is reported even when the order does not change, or the lost start is silent.
+  if (!startable || next.some((t, i) => t !== ordered[i])) {
+    const oldest = oldestMachineTask(machine, opts.dispatchValueContext);
     input.onMoved?.(pick, { share: MACHINE_DISPATCH_SHARE, machine_starts: machineStarts, starts: starts.length,
-      queue_judge_fresh: !(staleMs !== undefined && staleMs > QUEUE_JUDGE_STALE_MS), ...(staleMs === undefined ? {} : { queue_judge_stale_ms: staleMs }) });
+      queue_judge_fresh: !(staleMs !== undefined && staleMs > QUEUE_JUDGE_STALE_MS), ...(staleMs === undefined ? {} : { queue_judge_stale_ms: staleMs }),
+      ...(blocked.length === 0 ? {} : { startable, machine_tried: blocked.length + (startable ? 1 : 0), blocked }),
+      ...(oldest === undefined || oldest === pick ? {} : { oldest_task_id: oldest.id }) });
   }
   return next;
 }
@@ -694,7 +731,9 @@ export type DispatchFilterReason =
   // W1-T5351: the task edits a workflow file, which the fleet App cannot push. Built by an operator.
   | "operator-build"
   // W1-T16030: the record's own status says done or merged, but its id has no merged credit.
-  | "status-done-without-credit";
+  | "status-done-without-credit"
+  // W1-T14015: a person set dispatch_hold on the record. A choice, not a fault, so it never counts as starvation.
+  | "held";
 
 /** How many ids each bucket names before truncating — a count tells the operator something is
  *  wrong, ids tell him WHICH, and 8 keeps the line readable against today's largest bucket (18). */
@@ -733,6 +772,7 @@ export function tallyDispatchFilters(): {
     "run-branch-already-pushed": [],
     "operator-build": [],
     "status-done-without-credit": [],
+    held: [],
   };
   const snapshot = (): IdleReasonTally =>
     (Object.keys(seen) as DispatchFilterReason[]).reduce((acc, r) => {
@@ -786,7 +826,7 @@ export function targetPlanRevisionStore(foreignTargetRepo: string | undefined): 
 /** W1-T14712 — a foreign target's plan reload: loadPlan's strict read, keeping another repository's unseen dependency
  *  as its boot read does, so a changed ops catalog reloads instead of failing every reload. */
 export function loadTargetPlanForReload(path: string, targetRepo: string): Plan {
-  return loadPlanKeepingUnseenDependencies(path, keepsForeignTaskUnseenDependency(targetRepo));
+  return reloadPlanKeepingUnseenDependencies(path, keepsForeignTaskUnseenDependency(targetRepo));
 }
 
 /** W1-T14575 — true only when stat answers ENOENT for BOTH the monolith and its sibling `tasks.d`: the shape of a
@@ -826,8 +866,25 @@ export function taskTargetsRepo(taskRepo: string | undefined, targetRepo: string
 }
 
 /** W1-T16030: the record's own status says done or merged; credit decides first, so this is one with no merged credit. */
-function hasClosedRecordStatus(task: Task): boolean {
+export function hasClosedRecordStatus(task: Task): boolean {
   return task.status === "done" || task.status === "merged";
+}
+
+/** W1-T18461: the options a closed record's later guards run with. The record is already named once, as
+ *  `status-done-without-credit`, and nobody can act on what a later guard would add, so each hook that names a task as
+ *  held, broken or in need of a person is dropped: a finished task's old breaker trip paged as the blocker of a queue
+ *  that had none. Every predicate stays, so the guards still give the same answer. */
+function quietForClosedRecord(opts: NextRunnableOpts): NextRunnableOpts {
+  return {
+    ...opts,
+    onFiltered: undefined,
+    onCircuitBreak: undefined,
+    onIndeterminate: undefined,
+    onLifetimeCapExceeded: undefined,
+    onLifetimePressure: undefined,
+    onRecordTaskRouted: undefined,
+    onOperatorBuildRouted: undefined,
+  };
 }
 
 /** Shared, ordered eligibility chain for {@link nextRunnable} and {@link runnableCandidates}.
@@ -859,7 +916,7 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
   // withholds it from dispatch (see `closed` in dispatchEligibleCandidates).
   if (hasClosedRecordStatus(t)) {
     opts.onFiltered?.(t, "status-done-without-credit");
-    return eligibleAfterCredit(plan, t, isMerged, { ...opts, onFiltered: undefined });
+    return eligibleAfterCredit(plan, t, isMerged, quietForClosedRecord(opts));
   }
   return eligibleAfterCredit(plan, t, isMerged, opts);
 }
@@ -878,7 +935,7 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
     return false;
   }
   if (guard("guard_dispatch_hold", () => t.dispatch_hold === true)) {
-    opts.onFiltered?.(t, "blocked");
+    opts.onFiltered?.(t, "held");
     return false;
   }
   if (guard("guard_operator_release_contract_changed", () => operatorReleaseContractChanged(t))) {
@@ -1353,7 +1410,7 @@ export function isWorktreeNodeModulesRefusal(err: unknown): err is { reasonClass
 
 /** W1-T5344 — which kind of per-task DELIVERY failure ended a lane. */
 export type LaneDeliveryFailureClass =
-  | "command_failed" | "pr_open_refused" | "push_credential_missing" | "spawn_output_overflow" | "spawn_no_pid";
+  | "command_failed" | "pr_open_refused" | "push_credential_missing" | "spawn_output_overflow" | "spawn_no_pid" | "run_failed" | "run_child_lost";
 
 /** W1-T5344 — a lane's rejection recognised as ONE TASK's delivery failure: its class and the
  *  first line of its message (the ledger carries no multi-line stderr). */
@@ -1398,17 +1455,23 @@ export const CREDENTIAL_REFUSAL_RE = /Bad credentials|HTTP 401|Authentication fa
  *  Repeated delivery-refusal crashes previously restarted the daemon on the same task.
  *  Match PR refusals by name/tag, not prose; importing pr-open.ts creates a
  *  daemon → drain → pr-open → self-sync → daemon cycle (cf. {@link isWorktreeNodeModulesRefusal}).
- *  In-process defects (W1-T2546 criterion 3), non-Errors and {@link CREDENTIAL_REFUSAL_RE} stay fatal.
+ *  W1-T18038 adds any error of a run that recorded its own failed ending: that task failed, not the scheduler.
+ *  W1-T18443 adds a lost run child, matched by name for the same import cycle: its process is gone, the scheduler's is not.
+ *  Other in-process defects (W1-T2546 criterion 3), non-Errors and {@link CREDENTIAL_REFUSAL_RE} stay fatal.
  *  Callers check transient/spawn-infra/read-failure backoffs first. Shared with daemon settlement. */
 export function laneDeliveryFailure(err: unknown): LaneDeliveryFailure | undefined {
   if (isPrOpenRefusal(err)) return { failureClass: "pr_open_refused", firstLine: firstLineOf(err.message) };
+  if (err instanceof Error && err.name === "RunChildLostError") return { failureClass: "run_child_lost", firstLine: firstLineOf(err.message) };
   const overflow = spawnOutputOverflow(err);
   if (overflow) return overflow;
   if (err instanceof Error && SPAWN_NO_PID_RE.test(err.message)) return { failureClass: "spawn_no_pid", firstLine: firstLineOf(err.message) };
-  if (!(err instanceof Error) || !SPAWNED_COMMAND_FAILED_RE.test(err.message)) return undefined;
+  const spawned = err instanceof Error && SPAWNED_COMMAND_FAILED_RE.test(err.message);
+  // `blocked_toolchain` is every lane's failure, not this task's: the daemon backs off on it and a drain stops.
+  const runFailed = runEndedBy(err) && (err as { reasonClass?: unknown }).reasonClass !== "blocked_toolchain";
+  if (!(err instanceof Error) || !(spawned || runFailed)) return undefined;
   const stderr = (err as { stderr?: unknown }).stderr;
   if (CREDENTIAL_REFUSAL_RE.test(`${err.message}\n${stderr == null ? "" : String(stderr)}`)) return undefined;
-  return { failureClass: "command_failed", firstLine: firstLineOf(err.message) };
+  return { failureClass: spawned ? "command_failed" : "run_failed", firstLine: firstLineOf(err.message) };
 }
 
 /** W1-T9680 — a spawned command's failure whose text is a credential refusal ({@link CREDENTIAL_REFUSAL_RE}): its
@@ -1704,7 +1767,7 @@ function judgeCurated(plan: Plan, id: string, isMerged: MergedSet, opts: NextRun
   const closedRecord = hasClosedRecordStatus(t);
   if (closedRecord) opts.onFiltered?.(t, "status-done-without-credit");
   // A closed record is named once, above; origin/main's checks then answer for it quietly.
-  const checks: NextRunnableOpts = closedRecord ? { ...opts, onFiltered: undefined } : opts;
+  const checks: NextRunnableOpts = closedRecord ? quietForClosedRecord(opts) : opts;
   if (checks.excludeIds?.has(id)) {
     checks.onFiltered?.(t, "continued-this-pass");
     return undefined;
@@ -2061,21 +2124,22 @@ export function recordTaskRoutedLogger(
   };
 }
 
-/** W1-T5351: the `files:` entries under `.github/workflows/` — what the fleet App cannot push. */
-export function workflowPaths(t: Task): string[] {
-  return (t.files ?? []).filter((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
-}
-
 /** W1-T5351: `recordTaskRoutedLogger`'s twin — one `dispatch.operator_build_routed` row per task id
- *  per drain run, naming the workflow paths so an operator sees what to hand-build. */
+ *  per drain run, naming the workflow paths so an operator sees what to hand-build. The daemon runs on across plan
+ *  reloads, so it passes `revisionOf` (W1-T13159): one row per task and contract revision, with the revision on it. */
 export function operatorBuildRoutedLogger(
   seen: Set<string>,
   log: (event: string, detail: Record<string, unknown>) => void,
+  revisionOf?: (task: Task) => string,
 ): (task: Task) => void {
   return (t) => {
-    if (seen.has(t.id)) return;
-    seen.add(t.id);
-    log("dispatch.operator_build_routed", { task: t.id, paths: workflowPaths(t) });
+    const revision = revisionOf?.(t);
+    const key = revision === undefined ? t.id : `${t.id}\u0000${revision}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    log("dispatch.operator_build_routed", {
+      task: t.id, paths: workflowPaths(t), ...(revision === undefined ? {} : { contract_revision: revision }),
+    });
   };
 }
 

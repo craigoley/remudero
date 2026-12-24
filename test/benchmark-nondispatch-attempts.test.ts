@@ -7,13 +7,17 @@ import { benchmarkNonDispatchSpawn } from "../src/lib/benchmark-run.js";
 import { spawnFlightJudgeWorker } from "../src/lib/flight-judge.js";
 import { spawnSpecialistWorker } from "../src/lib/specialist-panel.js";
 import { runOpenWeightWalkingLadder, spawnWorker } from "../src/lib/worker.js";
-import { clearOpenWeightAbsence } from "../src/lib/worker-provider.js";
+import { clearOpenWeightAbsence, foundryClaudeLadder } from "../src/lib/worker-provider.js";
 import type { Config } from "../src/lib/config.js";
 import type { SpawnWorkerArgs, WorkerResult, WorkerSelectionAssignment } from "../src/lib/worker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { spendRoleOf } from "#src/lib/spend-rows.js";
 import { captureGardenerSpendSource, foldGardenerSpend } from "#src/lib/gardener-spend.js";
 import { workerExecutionEvidence } from "#src/lib/worker-execution-evidence.js";
+
+/** The Foundry deployment a sonnet spawn from this checkout starts on: the committed table picks it, so it moves with the lead. */
+const SONNET = foundryClaudeLadder("sonnet", "balanced", loadMounts(mountsPath(REPO_ROOT)).capabilities)[0]!;
 
 function assignment(id: string, provider: "cash" | "codex", model: string): WorkerSelectionAssignment {
   return { version: 1, id, phase: "pre-execution",
@@ -318,7 +322,7 @@ test("real cash worker boundary emits a distinct assignment for each walked mode
           : result("cash", selection.model, "pending");
       } },
     } as never);
-    assert.deepEqual(models, ["gpt-5-nano", "gpt-oss-120b"]);
+    assert.deepEqual(models, ["gpt-oss-120b", "gpt-6-luna"]);
     const ledger = rows(root);
     const assignments = ledger.filter((row) => row.step === "worker.assignment");
     const attempts = ledger.filter((row) => row.step === "worker.attempt");
@@ -355,7 +359,7 @@ test("real cash ladder continues when a fallback telemetry callback throws", asy
           : result("cash", selection.model, "pending");
       } },
     } as never);
-    assert.deepEqual(models, ["gpt-5-nano", "gpt-oss-120b"]);
+    assert.deepEqual(models, ["gpt-oss-120b", "gpt-6-luna"]);
     assert.equal(final.isError, false, "the telemetry sink cannot cancel the fallback rung");
     assert.ok(warnings.some((line) => line.includes("worker.openweight.rung_telemetry_unavailable")));
   } finally { clearOpenWeightAbsence(); console.error = originalError;
@@ -434,7 +438,7 @@ test("W1-T10668: outer fallback retains both selection receipts", async () => {
     const ledger = rows(root);
     const selections = ledger.filter(row => row.step === "worker.assignment");
     const attempts = ledger.filter(row => row.step === "worker.attempt");
-    assert.deepEqual(models, ["claude-sonnet-5-5", "gpt-5-nano"]);
+    assert.deepEqual(models, [SONNET, "gpt-oss-120b"]);
     assert.equal(returned, successor, "the observer never replaces the actual successor result");
     assert.equal(callbacks.length, 1);
     assert.equal(callbacks[0]!.reason, "cash-sonnet-refused");
@@ -548,7 +552,7 @@ test("W1-T10668: observer failures preserve flow and removal fails", async () =>
           }) : first;
         } },
       });
-      assert.deepEqual(models, ["claude-sonnet-5-5", "gpt-5-nano"], "the successor runs with the same two adapter calls");
+      assert.deepEqual(models, [SONNET, "gpt-oss-120b"], "the successor runs with the same two adapter calls");
       assert.equal(final.isError, false);
       assert.equal(final.routedModel, models[1]);
       assert.equal(callbacks, 1, "removing only the outer observer loses this terminal notification, not the successor");
@@ -594,7 +598,7 @@ test("W1-T10668: terminal invocation and price uncertainty stay explicit", async
           return models.length === 1 ? first : result("cash", selection.model, "successor");
         } },
       });
-      assert.equal(models[0], "claude-sonnet-5-5");
+      assert.equal(models[0], SONNET);
       assert.equal(models.length, kind === "completed" ? 1 : 2, "only the existing routing predicate chooses a successor");
       assert.equal(final.isError, false);
       const attempts = rows(root).filter(row => row.step === "worker.attempt");

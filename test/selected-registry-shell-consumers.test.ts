@@ -17,6 +17,7 @@ import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { hermeticToolPath, registryShellFixture } from "#test/helpers/registry-shell-fixture.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js"; // W1-T14646: host switch seams at dead paths
 
 type Row = Record<string, unknown>;
 
@@ -771,8 +772,10 @@ test("selected shell revisions invalidate generated child and heartbeat observat
 });
 
 /** W1-T14778 removed the refresh's GitHub page bound on purpose. The pinned old revision still passes
- *  `--max-pages 24`, and that one argument is the only effect in which the two versions may differ. */
+ *  `--max-pages 24`, and that argument and the one below are the only effects in which the two versions may differ. */
 const withoutRetiredPageBound = (call: string) => call.replace(" --max-pages 24 ", " ");
+/** W1-T18273 gave the refresh's hours-long steps a /tmp of their own, which the pinned old revision lacks. */
+const withoutOwnTmp = (call: string) => call.replace(" --mount type=volume,dst=/tmp ", " ");
 
 test("selected shell qualification preserves mixed version legacy effects", t => {
   const f = refreshFixture(t);
@@ -795,7 +798,7 @@ test("selected shell qualification preserves mixed version legacy effects", t =>
     const bytes = readFileSync(script);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     assert.ok(calls.at(-1)?.endsWith(`--refresh-script-blob ${blob}`), "each version reports its own actual script blob");
-    return calls.map(call => withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION")));
+    return calls.map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
   };
   assert.deepEqual(withoutVersionReceipt(old.calls, join(pinned, "deploy/field-trials-refresh.sh")),
     withoutVersionReceipt(before.calls, join(REPO_ROOT, "deploy/field-trials-refresh.sh")),
@@ -862,7 +865,7 @@ test("selected shell defaults and failures remain shadow only without live effec
     assert.deepEqual(github.calls(), [], "no GitHub operation may escape the input matrix");
   }
   const githubControl = spawnSync("sh", ["-c", "gh --version"], {
-    env: { PATH: `${github.dir}:${process.env.PATH ?? ""}` }, encoding: "utf8",
+    env: { ...deadHostSwitchEnv(), PATH: `${github.dir}:${process.env.PATH ?? ""}` }, encoding: "utf8",
   });
   assert.equal(githubControl.status, 97, "the shared GitHub guard must intercept and refuse commands");
   assert.deepEqual(github.calls(), ["--version"], "the empty call census above has a recording control");
@@ -892,7 +895,7 @@ test("bash 3.2 runs the old and maintained shell consumers and launchers with un
     const bytes = readFileSync(script);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     assert.ok(calls.at(-1)?.endsWith(`--refresh-script-blob ${blob}`), "each version reports its own actual script blob");
-    return calls.map(call => withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION")));
+    return calls.map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
   };
   for (const script of [join(pinned, "deploy/field-trials-refresh.sh"), join(REPO_ROOT, "deploy/field-trials-refresh.sh")]) {
     const result = f.run([], script, historical.shell, historical.env);

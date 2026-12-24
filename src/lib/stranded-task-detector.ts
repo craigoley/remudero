@@ -277,6 +277,8 @@ export async function evaluateStrandedTaskDetectors(input: FleetFlowInput): Prom
     const event: LedgerLine = {
       run_id: `FLOW-${input.nowMs}-${detector.id}`, task_id: "INCIDENT", step: "incident.event",
       source: "sre-lane", kind: "flow", name: finding.name,
+      // W1-T14647: the lane-owned flow template (incident-templates.ts); the row keeps its own fingerprint.
+      template_id: "sre-lane.flow-finding",
       fingerprint: createHash("sha256").update(`flow\u0000${finding.name}\u0000${identity}`, "utf8").digest("hex"),
       subject: finding.subject, population: finding.population, measured: finding.measured, bound: finding.bound,
       message: finding.message,

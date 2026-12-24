@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { withTempDir } from "#src/lib/tmp.js";
 import { accountOwnedFixtureRoot } from "#test/helpers/account-owned-fixture-root.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js";
 
 function host(root: string) {
   const sentinel = join(root, "default-scratch");
@@ -30,7 +31,7 @@ function host(root: string) {
       fi
     `, "probe", join(REPO_ROOT, "deploy/scratch-mounts.sh"), sentinel, state, container, String(prepare)], {
       encoding: "utf8",
-      env: { PATH: process.env.PATH, RMD_SCRATCH: "on", RMD_SCRATCH_MOUNTS_FILE: mounts, ...env },
+      env: { ...deadHostSwitchEnv(), PATH: process.env.PATH, RMD_SCRATCH: "on", RMD_SCRATCH_MOUNTS_FILE: mounts, ...env },
     });
     assert.equal(run.status, 0, run.stderr);
     return run.stdout;

@@ -306,6 +306,13 @@ export function recordCheckRunOutcome(
  *  never special-cases a CI-sourced row. */
 export const CI_INCIDENT_STEP = "incident.event";
 
+/** W1-T14647: each CI kind's catalog template (incident-templates.ts). The row's own `fingerprint` stays the per-test
+ *  {@link fingerprintCiTest} id the flake state machine reads; the SRE lane groups by the template instead. */
+export const CI_INCIDENT_TEMPLATE_IDS: Readonly<Record<CiIncidentEvent["kind"], string>> = {
+  test_failure: "ci.test-failure",
+  flake: "ci.flake",
+};
+
 /** One {@link CiIncidentEvent} as the `incident.event` ledger row serve.ts's `onCheckRunCompleted`
  *  hook appends. */
 export function ciIncidentEventLedgerLine(event: CiIncidentEvent, nowMs: number): LedgerLine {
@@ -313,6 +320,7 @@ export function ciIncidentEventLedgerLine(event: CiIncidentEvent, nowMs: number)
     run_id: `CI-INCIDENT-${nowMs}-${event.fingerprint.slice(0, 12)}`,
     task_id: "INCIDENT",
     step: CI_INCIDENT_STEP,
+    template_id: CI_INCIDENT_TEMPLATE_IDS[event.kind],
     fingerprint: event.fingerprint,
     source: event.source,
     kind: event.kind,

@@ -2,7 +2,8 @@
 // API storm or the Codex output cap each wrote the same durable `dispatch.blocked_independent` a
 // task-caused failure writes, and only a new run.start cleared it — so on 2026-09-27 the console fleet
 // starved (#1782) behind three blocks that said nothing about their tasks. An environmental block is now
-// re-offered once the daemon runs different code or a cooldown passes, at most twice in a row.
+// re-offered once the daemon runs different code or a cooldown passes, twice in a row. After that only a wait that
+// doubles with each further block re-offers it (W1-T17771).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -78,13 +79,13 @@ test("W1-T4597: an environmental block is re-offered once after a code change or
   // The re-offered run.start supersedes the block exactly as before.
   assert.equal(latestIndependentFailureBlock([...containment, boot(HOUR, "bbb"), start(2 * HOUR, "r2")], TASK), false);
 
-  // A third consecutive environmental block stays durable instead of looping.
+  // A third consecutive environmental block waits past the plain cooldown instead of looping.
   const later = ENVIRONMENTAL_BLOCK_COOLDOWN_MS + HOUR;
   const streak = (n: number) => [boot(-HOUR, "aaa"), ...Array.from({ length: n }, (_, i) => failedRun(i * later, `r${i + 1}`, "blocked_containment")).flat()];
   const lastBlockAt = (n: number) => T0 + (n - 1) * later + 2000;
   assert.equal(MAX_ENVIRONMENTAL_REOFFERS, 2);
   assert.equal(latestIndependentFailureBlock(streak(2), TASK, undefined, lastBlockAt(2) + ENVIRONMENTAL_BLOCK_COOLDOWN_MS), false, "the second is re-offered");
-  assert.equal(latestIndependentFailureBlock(streak(3), TASK, undefined, lastBlockAt(3) + ENVIRONMENTAL_BLOCK_COOLDOWN_MS), true, "the third stays blocked");
+  assert.equal(latestIndependentFailureBlock(streak(3), TASK, undefined, lastBlockAt(3) + ENVIRONMENTAL_BLOCK_COOLDOWN_MS), true, "the third waits longer");
 
   // A task-caused outcome in between resets the streak: the environment is judged afresh.
   const reset = [
@@ -94,4 +95,31 @@ test("W1-T4597: an environmental block is re-offered once after a code change or
     ...failedRun(3 * later + 5000, "r4", "blocked_containment"),
   ];
   assert.equal(latestIndependentFailureBlock(reset, TASK, undefined, T0 + 3 * later + 5000 + ENVIRONMENTAL_BLOCK_COOLDOWN_MS + 7000), false);
+});
+
+test("W1-T17771: a task blocked by its environment past the limit is offered again after a wait that doubles", () => {
+  const later = ENVIRONMENTAL_BLOCK_COOLDOWN_MS + HOUR;
+  const streak = (n: number) => [boot(-HOUR, "aaa"), ...Array.from({ length: n }, (_, i) => failedRun(i * later, `r${i + 1}`, "blocked_isolation")).flat()];
+  const lastBlockAt = (n: number) => T0 + (n - 1) * later + 2000;
+  for (const [n, wait] of [[3, 2], [4, 4], [5, 8]] as const) {
+    const due = lastBlockAt(n) + wait * ENVIRONMENTAL_BLOCK_COOLDOWN_MS;
+    assert.equal(latestIndependentFailureBlock(streak(n), TASK, undefined, due - 1), true, `block ${n} holds until its wait ends`);
+    assert.equal(latestIndependentFailureBlock(streak(n), TASK, undefined, due), false, `block ${n} is offered again after ${wait} cooldowns`);
+  }
+});
+
+test("W1-T17771: past the limit a deploy does not cut the wait short, and a task-caused block still never expires", () => {
+  const later = ENVIRONMENTAL_BLOCK_COOLDOWN_MS + HOUR;
+  const three = [boot(-HOUR, "aaa"), ...[0, 1, 2].flatMap((i) => failedRun(i * later, `r${i + 1}`, "blocked_isolation"))];
+  const lastBlock = 2 * later + 2000;
+  assert.equal(latestIndependentFailureBlock([...three, boot(lastBlock + HOUR, "bbb")], TASK, undefined, T0 + lastBlock + 2 * HOUR), true);
+  const taskCaused = [...three, ...failedRun(3 * later, "r4", "blocked_ci")];
+  assert.equal(latestIndependentFailureBlock(taskCaused, TASK, undefined, T0 + 3 * later + ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 100), true);
+});
+
+test("W1-T17771: one block whose row a rotated ledger carries twice counts once", () => {
+  const twice = (rows: ReturnType<typeof failedRun>) => rows.flatMap((row) => [row, row]);
+  const later = ENVIRONMENTAL_BLOCK_COOLDOWN_MS + HOUR;
+  const two = [boot(-HOUR, "aaa"), ...twice(failedRun(0, "r1", "blocked_isolation")), ...twice(failedRun(later, "r2", "blocked_isolation"))];
+  assert.equal(latestIndependentFailureBlock(two, TASK, undefined, T0 + later + 2000 + ENVIRONMENTAL_BLOCK_COOLDOWN_MS), false);
 });

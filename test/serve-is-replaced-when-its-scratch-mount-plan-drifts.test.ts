@@ -18,6 +18,7 @@ import type { DeployDeps, MountPlanDrift, ResourcePolicyDrift } from "#src/lib/d
 import type { Escalation } from "#src/lib/escalate.js";
 import { SERVE_POLICY_CONTAINER, realServePolicyDeps, runServePolicyCycle } from "#src/lib/serve-policy-convergence.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js";
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const NOW = Date.parse("2026-10-07T12:00:00.000Z");
@@ -153,7 +154,9 @@ function fixture(t: { after: (fn: () => void) => void }) {
     join(install, ".remudero", "daemon-instances.yaml"),
     `instances:\n  core:\n    repo: remudero\n    primary: true\n    container_name: remudero-daemon\n    state_dir: ${state}\n`,
   );
+  // W1-T14646: this env replaces the process env, so every host switch seam points at a dead path.
   const env: NodeJS.ProcessEnv = {
+    ...deadHostSwitchEnv(),
     PATH: process.env.PATH,
     NODE_V8_COVERAGE: "",
     RMD_SCRATCH: "on",

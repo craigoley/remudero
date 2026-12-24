@@ -227,7 +227,15 @@ test("W1-T3220: the corpus includes an UNSTAGED suite, because that is the one a
   // than for want of coverage. MEASURED while building this: 35 without the flag, 36 with it.
   const probe = join(REPO_ROOT, "test", "zz-w1t3220-untracked-probe.test.ts");
   const before = ciReadingSuites(REPO_ROOT).length;
-  writeFileSync(probe, 'import { test } from "node:test";\n// reads .github/workflows/ci.yml\ntest("probe", () => {});\n');
+  // W1-T15237: the corpus admits only suites that READ the workflow, so the probe reads it rather than naming it.
+  writeFileSync(probe, [
+    'import { readFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    'import { test } from "node:test";',
+    'import { REPO_ROOT } from "#test/helpers/repo-root.js";',
+    'test("probe", () => { readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8"); });',
+    "",
+  ].join("\n"));
   try {
     assert.equal(
       ciReadingSuites(REPO_ROOT).length,

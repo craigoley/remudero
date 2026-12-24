@@ -1490,3 +1490,11 @@ Base revision `ea02cc83`, line 3421, 12 comment lines.
 // ALREADY-READ input — no filesystem I/O, consistent with this module's contract.
 ```
 
+
+## W1-T11746 proof-hook insertion points
+
+Line numbers are accurate for the commit this section was written against; the symbols are the anchors.
+
+- W1-T11746 insertion point: task-linter. In `src/lib/task-linter.ts`, a compatibility-invariant proof check belongs inside `lintTask`, in the run of calls that begins with `invariantSlugViolations(task, opts)`. It follows `invariantSlugViolations` (blocking `design-invariant-proof`), `unguardedInvariantViolations` (warn-only) and `blockedRecordUnruledViolations`. The next calls are `callSiteViolations`, `monolithFilingViolations` and `newPublicTaskRecordViolations`. Both earlier checks return `[]` unless `opts.requireDesignInvariantDeclaration === true`; a new check should use the same guard. It needs a new member of the check-name union (beside `"design-invariant-proof"`) and, if it needs more facts, a new `LintOpts` field beside `requireDesignInvariantDeclaration`. `createdPathUndeclaredViolations` is another changed-pass-only check gated the same way.
+- W1-T11746 insertion point: base changed-task path. In `src/run-task.ts`, `lintPlanCommand` builds the `--base` changed-task set. It loads the base plan and sets `scope = changedTaskIds(oldPlan.tasks, plan.tasks)` (`changedTaskIds` is exported from `task-linter.ts`), and builds `oldById` from the base plan. In the per-task loop, `if (scope)` selects the changed tasks and resolves `oldTask = oldById?.get(task.id)`. A changed task reaches the linter through `lintTask(task, opts)`, where the changed-pass `opts` literal sets `requireDesignInvariantDeclaration: designContractChanged(oldTask, task) || declaresDesignInvariant(task)`. A new opt fact sits beside that line, derived from `oldTask` and `task` with no new git reads. A changed-task-only, warn-only result is appended in the `violations = scope ? [...lintViolations, ...proofGrepUnmatchableViolations, ...] : lintViolations` composition after `lintTask`.
+- Without `--base`, `scope` is unset and the opt stays `undefined`, so whole-plan lint and dispatch never run the check.

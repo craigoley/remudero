@@ -4,7 +4,6 @@
  * otherwise npm builds the staged tree. The live tree serves until verification completes.
  * A failed second rename restores the previous tree. Install markers stay private.
  */
-import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
@@ -49,6 +48,9 @@ export interface StagedInstallOptions {
   donorDirs?: readonly string[];
   device?: (path: string) => number;
   linkInstall?: (donorDir: string, stagingDir: string) => void;
+  /** Where the new tree is built; default a sibling of the checkout. A checkout that is its own bind mount needs a
+   *  folder inside itself, because a rename between two mounts fails (EXDEV). */
+  stagingRoot?: string;
 }
 
 export type StagedInstallOutcome = "noop" | "refreshed" | "skipped_symlink";
@@ -131,20 +133,10 @@ function copyInstallInputs(repoDir: string, stagingDir: string): void {
   }
 }
 
+/** Looks only in the staged tree: Node's own resolution also walks up, so a staging folder inside the checkout would
+ *  find a package it lacks in the old tree above it. */
 function defaultVerify(stagingDir: string, directDependencies: string[]): string[] {
-  const resolveFromStaging = createRequire(join(stagingDir, "package.json")).resolve;
-  const missing: string[] = [];
-  for (const name of directDependencies) {
-    try {
-      resolveFromStaging(`${name}/package.json`);
-      continue;
-    } catch (error) {
-      // A package whose `exports` hides package.json still resolves on disk; only an absent directory is missing.
-      void error;
-    }
-    if (!existsSync(join(stagingDir, "node_modules", name, "package.json"))) missing.push(name);
-  }
-  return missing;
+  return directDependencies.filter((name) => !existsSync(join(stagingDir, "node_modules", name, "package.json")));
 }
 
 function defaultRunInstall(stagingDir: string): void {
@@ -235,7 +227,7 @@ export function stagedInstall(repoDir: string, deps: StagedInstallOptions = {}):
   }
 
   const startedAt = clock.now();
-  const stagingRoot = join(dirname(repoDir), `.rmd-staged-install-${basename(repoDir)}`);
+  const stagingRoot = deps.stagingRoot ?? join(dirname(repoDir), `.rmd-staged-install-${basename(repoDir)}`);
   const stagingDir = join(stagingRoot, "stage");
   const previousTree = join(stagingRoot, "previous");
   let swapped = false;

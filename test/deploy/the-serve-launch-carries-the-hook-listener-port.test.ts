@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js"; // W1-T14646: host switch seams at dead paths
 
 /** A --dry-run serve launch against a fake docker. `existingPort` makes a running remudero-serve whose env holds that port. */
 function dryRun(t: { after: (fn: () => void) => void }, opts: { args?: string[]; env?: Record<string, string>; existingPort?: string } = {}): string {
@@ -41,7 +42,7 @@ exit 1
     timeout: 60000,
     // A minimal env, never ...process.env: a reviewer's proof env carries the daemon's own names
     // (RMD_INSTANCE_REGISTRY*, serve waits), which turn on paths this dry run is not about.
-    env: {
+    env: { ...deadHostSwitchEnv(),
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       HOME: root,
       GH_TOKEN: "test-token",

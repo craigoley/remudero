@@ -276,9 +276,12 @@ test("a cash-arm decision moves the spawn onto the trial models and a control ke
 });
 
 test("the cash ladder restricted to the trial models never reaches nano", () => {
-  const ladder = loadMounts(mountsPath(REPO_ROOT)).capabilities;
+  const live = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
   const ready = () => true;
-  assert.equal(selectOpenWeightModel(ladder, "sonnet", "high", undefined, { ready }).model, "gpt-5-nano", "the balanced row leads nano");
+  assert.equal(selectOpenWeightModel(live, "sonnet", "high", undefined, { ready }).model, "gpt-oss-120b", "the balanced row leads gpt-oss");
+  // W1-T17479 took nano off the live ladder; this fixture row puts it back so `only` still has a lead to skip.
+  const ladder = { ...live, cash: { ...live.cash!, balanced: { high: ["gpt-5-nano", "gpt-oss-120b"] } } };
+  assert.equal(selectOpenWeightModel(ladder, "sonnet", "high", undefined, { ready }).model, "gpt-5-nano", "the fixture row leads nano");
   assert.equal(selectOpenWeightModel(ladder, "sonnet", "high", undefined, { ready, only: ["gpt-oss-120b"] }).model, "gpt-oss-120b");
   assert.throws(() => selectOpenWeightModel(ladder, "sonnet", "high", undefined, { ready, only: ["nonexistent"] }), /no safe deployment/);
 });

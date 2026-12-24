@@ -36,3 +36,12 @@ test("W1-T10550: boundary matcher rejects same-suffix siblings lacking a '/' bou
   assert.equal(ownTscDiagnostics(line("test/worker/check-ci-log-ci-shard.test.ts"), own).length, 1);
   assert.equal(ownTscDiagnostics(line(own), own).length, 1);
 });
+
+test("ci-shard own diagnostics ignore a same-basename sibling without a slash boundary", () => {
+  const own = "/runner/repo/test/worker/check-ci-log-ci-shard.test.ts";
+  const siblingDiagnostic = "x/check-ci-log-ci-shard.test.ts(1,1): error TS2304: sibling test error";
+  const ownDiagnostic = "test/worker/check-ci-log-ci-shard.test.ts(1,1): error TS2304: own test error";
+
+  assert.deepEqual(ownTscDiagnostics(siblingDiagnostic, own), []);
+  assert.deepEqual(ownTscDiagnostics(ownDiagnostic, own), [ownDiagnostic]);
+});

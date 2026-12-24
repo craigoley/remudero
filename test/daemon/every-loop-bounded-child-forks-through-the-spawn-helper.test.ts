@@ -18,12 +18,10 @@ import { runCheckProofChild } from "#src/lib/repair-proof-grader.js";
 import { installSpawnHelper, startSpawnHelper, type SpawnHelper, type SpawnRequest } from "#src/lib/spawn-helper.js";
 import { readVmStatAsync } from "#src/lib/test-slot.js";
 import { selectOpenWeightUnitTestSuitesOffLoop } from "#src/lib/worker-provider.js";
+import { DEFINING_LOOP_CHILD_MODULES, directLoopBoundedSites, type LoopChildSite } from "#test/helpers/loop-child-remedy.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-type Site = { file: string; line: number };
-
-/** The defining modules: loop-bounded-child.ts is the primitive, spawn-helper.ts is its routed seam. */
-const DEFINING = new Set(["src/lib/loop-bounded-child.ts", "src/lib/spawn-helper.ts"]);
+type Site = LoopChildSite;
 
 /** A direct call stays only where the helper cannot carry it. Each entry is a count and its reason. */
 const CLASSIFIED: Record<string, { count: number; reason: string }> = {
@@ -39,14 +37,8 @@ function sources(dir: string): string[] {
   });
 }
 
-/** A call, or the function passed as a default value (`= execFileLoopBounded`, `?? execFileLoopBounded`). */
-const SITE = /\bexecFileLoopBounded\s*\(|(?:=|\?\?)\s*execFileLoopBounded\b/g;
-
-function sites(file: string, text: string): Site[] {
-  if (DEFINING.has(file)) return [];
-  const code = text.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " ")).replace(/\/\/[^\n]*/g, "");
-  return code.split("\n").flatMap((line, index) => [...line.matchAll(SITE)].map(() => ({ file, line: index + 1 })));
-}
+/** Direct sites, read through the one detector the wall-clock child census shares (test/helpers/loop-child-remedy.ts, W1-T17489). */
+const sites: (file: string, text: string) => Site[] = directLoopBoundedSites;
 
 function unclassified(all: readonly Site[]): Site[] {
   const seen = new Map<string, number>();
@@ -69,7 +61,8 @@ test("W1-T11369 criterion 1: the census refuses every direct execFileLoopBounded
 
   const all = sources(join(REPO_ROOT, "src")).flatMap((path) => {
     const file = relative(REPO_ROOT, path).replaceAll("\\", "/");
-    return sites(file, readFileSync(path, "utf8"));
+    // The defining modules are the mechanism, not a site (the shared detector skips them too).
+    return DEFINING_LOOP_CHILD_MODULES.has(file) ? [] : sites(file, readFileSync(path, "utf8"));
   });
   for (const [file, entry] of Object.entries(CLASSIFIED)) {
     const found = all.filter((site) => site.file === file).length;

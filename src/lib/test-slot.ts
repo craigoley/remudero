@@ -20,14 +20,15 @@
  *   wait past bound  → `wait_bound_exceeded`: run UNSLOTTED at concurrency 1 — slow, never deadlocked;
  *   slot dir unusable → `slot_unavailable`: run unslotted at the load-derived concurrency.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, futimesSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, statfsSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { availableParallelism, hostname, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleepAsync } from "node:timers/promises";
 
-import { systemClock, type Clock } from "./clock.js";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { configPath, loadConfig } from "./config.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
@@ -50,7 +51,7 @@ export const TEST_SLOTS_ENV = "RMD_TEST_SLOTS";
 export const TEST_SLOT_PARENT_ENV = "RMD_TEST_SLOT_PARENT";
 /** The host side of the scratch mount (deploy/scratch-mounts.sh `scratch_root`/rmd). */
 export const HOST_SCRATCH_RMD_DIR = "/mnt/scratch/rmd";
-/** A test child's CPU niceness — the same yield {@link import("./garden-registry.js").GARDEN_CHILD_NICENESS} uses. */
+/** Added to the niceness of whatever starts a test child: 10 for a proof of a review the daemon runs, above housekeeping. */
 export const TEST_RUN_NICENESS = 10;
 /** Cores left for the daemon, serve and reviews before any test concurrency is granted. */
 export const TEST_RUN_HEADROOM_CORES = 2;
@@ -63,6 +64,10 @@ export const TEST_SLOT_WAIT_BOUND_MS = 45 * 60_000;
  *  a boot id is missing on either side (macOS), outside the Linux same-kernel seam. */
 export const TEST_SLOT_LEASE_MS = 90 * 60_000;
 const TEST_SLOT_POLL_MS = 5_000;
+/** W1-T18338: how long an ended hold waits before it asks again for its slot's guard, which another process holds for milliseconds. */
+const TEST_SLOT_RELEASE_RETRY_MS = 250;
+/** BACKSTOP: an exiting process has no later turn, so it waits here for the guard, at most a second in all. */
+const TEST_SLOT_EXIT_RELEASE_TRIES = 100;
 /** Covered descendants inherit the existing parent claim, including the reservation nonce and process start. */
 export const TEST_SLOT_RUN_ENV = TEST_SLOT_PARENT_ENV;
 /** A beating lease's cadence. A record names it only while a live event loop really beats it. */
@@ -96,6 +101,15 @@ export function readMemoryTotal(read: (path: string) => string = (path) => readF
  */
 export function readMemoryHeadroom(read: (path: string) => string = (path) => readFileSync(path, "utf8"),
   darwin: { platform?: NodeJS.Platform; vmStat?: () => string | undefined } = {}): number | undefined {
+  const { host, container } = readMemoryRoom(read, darwin);
+  return host === undefined || container === undefined ? host ?? container?.free : Math.min(host, container.free);
+}
+
+/** The two readings {@link readMemoryHeadroom} takes the smaller of: what the host can hand out, and what this container can still hold. */
+export interface MemoryRoom { host?: number; container?: { free: number; limit: number } }
+
+export function readMemoryRoom(read: (path: string) => string = (path) => readFileSync(path, "utf8"),
+  darwin: { platform?: NodeJS.Platform; vmStat?: () => string | undefined } = {}): MemoryRoom {
   const readings: number[] = [];
   // W1-T9952: macOS has neither file; its reading is vm_stat's reclaimable pages, read only on darwin and only through
   // a reader the caller hands in, so no daemon-loop caller of this default ever spawns (test-slot admission does).
@@ -109,14 +123,16 @@ export function readMemoryHeadroom(read: (path: string) => string = (path) => re
   } catch {
     // No /proc (macOS): the host reading is skipped.
   }
+  const host = readings.length === 0 ? {} : { host: Math.min(...readings) };
   try {
     const current = Number(read("/sys/fs/cgroup/memory.current").trim());
     const bounds = ["memory.high", "memory.max"].map((name) => Number(read(`/sys/fs/cgroup/${name}`).trim())).filter(Number.isFinite);
-    if (Number.isFinite(current) && bounds.length > 0) readings.push(Math.min(...bounds) - current + droppableCacheBytes(read));
+    const limit = Math.min(...bounds);
+    if (Number.isFinite(current) && bounds.length > 0) return { ...host, container: { free: limit - current + droppableCacheBytes(read), limit } };
   } catch {
     // No cgroup v2 here (a host process, macOS): the host reading alone stands.
   }
-  return readings.length === 0 ? undefined : Math.min(...readings);
+  return host;
 }
 
 /** The darwin `vm_stat` report, or undefined when it cannot be read (bounded spawn; memory then closes no slot). */
@@ -251,10 +267,47 @@ export function pressureWidth(sample: HostPressure | undefined, current: number,
   return kept;
 }
 
+/** One reading of the host's cumulative CPU ticks (the first line of /proc/stat). */
+export interface HostCpuTimes {
+  atMs: number;
+  /** Ticks idle, waiting on I/O, or running low-priority (nice) work: what a niced proof can have. */
+  yielding: number;
+  total: number;
+}
+
+/** PSI's avg10 window: CPU given up is measured over the same span the stall reading covers (W1-T18014). */
+const HOST_CPU_WINDOW_MS = 10_000;
+
+/** The host's CPU ticks now, or undefined where /proc/stat does not read as expected (macOS, a masked /proc). */
+export function readHostCpuTimes(nowMs: number, read: (path: string) => string = (path) => readFileSync(path, "utf8")): HostCpuTimes | undefined {
+  let line: string | undefined;
+  try {
+    line = /^cpu +(\d+(?: \d+){7,})/.exec(read("/proc/stat"))?.[1];
+  } catch {
+    return undefined; // no /proc/stat here: the stall reading decides alone
+  }
+  if (line === undefined) return undefined;
+  // user nice system idle iowait irq softirq steal; the guest columns after them are already inside user and nice.
+  const ticks = line.split(" ").slice(0, 8).map(Number);
+  return { atMs: nowMs, yielding: ticks[1]! + ticks[3]! + ticks[4]!, total: ticks.reduce((sum, n) => sum + n, 0) };
+}
+
+/** Cores idle or on low-priority work between two readings; undefined when the counters have not moved. */
+export function givenUpCores(from: HostCpuTimes | undefined, to: HostCpuTimes | undefined, cores: number): number | undefined {
+  if (from === undefined || to === undefined || to.total <= from.total) return undefined;
+  return cores * Math.min(1, Math.max(0, to.yielding - from.yielding) / (to.total - from.total));
+}
+
 /** W1-T15002: the step one CPU admission wait writes, with its reading, the host-wide in-flight count and its wait. */
 export const PROOF_CPU_ADMISSION_WAIT_STEP = "proof.cpu_admission_wait";
 /** How often a waiting proof re-reads CPU pressure; PSI's avg10 moves within seconds. */
 export const PROOF_CPU_ADMISSION_POLL_MS = 1_000;
+/** W1-T18129: the step a CPU wait writes when it starts and while it lasts, with its place in line and who is ahead. */
+export const PROOF_CPU_WAITING_STEP = "proof.cpu_admission_waiting";
+/** How often a wait that lasts writes {@link PROOF_CPU_WAITING_STEP} again. */
+const PROOF_CPU_WAITING_ROW_MS = 5 * 60_000;
+/** A waiter beats its ticket this often; one silent for {@link TEST_SLOT_SILENT_BEATS} of these is passed over. */
+const PROOF_CPU_LINE_BEAT_MS = 5_000;
 
 /** One reading a proof child's CPU admission rests on (W1-T15002). */
 export interface ProofCpuReading {
@@ -263,14 +316,18 @@ export interface ProofCpuReading {
   sample?: HostPressure;
   /** Live proof and test-child leases host-wide, before this one. */
   inFlight: number;
-  /** {@link pressureWidth}: the host's unstalled cores at this reading. */
+  /** {@link pressureWidth}, or {@link givenUpCores} rounded down when that is more. */
   width: number;
+  /** {@link givenUpCores} at this reading, where two CPU readings were at hand (W1-T18014). */
+  givenUp?: number;
 }
 
 export interface ProofCpuAdmissionPorts {
   /** The host-wide lease directory; it defaults beside the shared test slots ({@link resolveTestSlotDir}). */
   dir?: string;
   readPressure?: () => HostPressure | undefined;
+  /** Defaults to {@link readHostCpuTimes}; a caller that injects `readPressure` alone reads no real CPU times. */
+  readCpuTimes?: (nowMs: number) => HostCpuTimes | undefined;
   clock?: Clock;
   sleep?: (ms: number) => Promise<unknown>;
   pollMs?: number;
@@ -278,10 +335,24 @@ export interface ProofCpuAdmissionPorts {
   pidNs?: string;
   isPidAlive?: (pid: number) => boolean;
   log?: (step: string, fields: Record<string, unknown>) => void;
+  /** Ends the wait when its review or fix round is stopped (W1-T18129). */
+  signal?: AbortSignal;
+  /** When this caller's turn counts from: the time its review was admitted. Default: when it first asks. */
+  turnAtMs?: number;
 }
 
 /** A held CPU admission; `release` removes its lease and is safe to call twice. */
 export interface ProofCpuAdmission { release(): void }
+
+/** W1-T18129: one proof's place in the host-wide line for CPU. */
+export interface ProofCpuLine {
+  /** A CPU place for this proof, or undefined while it waits. A caller that waits keeps its turn. */
+  tryTake(): ProofCpuAdmission | undefined;
+  /** When this proof's turn counts from: its review's admission. Undefined: from when it asks. */
+  readonly turnAtMs?: number;
+  /** Stop waiting, so nobody waits behind this proof. Asking again takes the same turn back. */
+  leave(): void;
+}
 
 function proofCpuLeaseDir(ports: ProofCpuAdmissionPorts): string {
   return ports.dir ?? join(resolveTestSlotDir().dir, "proof-cpu");
@@ -309,13 +380,18 @@ function liveProofCpuLeases(dir: string, ports: ProofCpuAdmissionPorts, nowMs: n
   return live;
 }
 
-/** Whether one more proof child starts now: while the host's unstalled cores exceed the live leases (no fixed count). */
-export function readProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}): ProofCpuReading {
+/**
+ * Whether one more proof child starts now: while the host's unstalled cores exceed the live leases (no fixed count).
+ * W1-T18014: PSI's stall share counts low-priority work that waits, so on a full host it reads about 90% whatever the
+ * mix is. `givenUp`, the cores idle or on such work, admits a proof that share alone would hold; it never holds one.
+ */
+export function readProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}, givenUp?: (cores: number) => number | undefined): ProofCpuReading {
   const sample = (ports.readPressure ?? readHostPressure)();
   if (sample?.cpuStallPercent === undefined) return { admit: true, inFlight: 0, width: pressureWidth(sample, 1) };
   const inFlight = liveProofCpuLeases(proofCpuLeaseDir(ports), ports, (ports.clock ?? systemClock).now());
-  const width = pressureWidth(sample, 1);
-  return { admit: width > inFlight, sample, inFlight, width };
+  const spare = givenUp?.(Math.floor(sample.cores));
+  const width = Math.max(pressureWidth(sample, 1), Math.floor(spare ?? 0));
+  return { admit: width > inFlight, sample, inFlight, width, ...(spare !== undefined ? { givenUp: spare } : {}) };
 }
 
 function holdProofCpuLease(ports: ProofCpuAdmissionPorts): ProofCpuAdmission {
@@ -336,25 +412,117 @@ function holdProofCpuLease(ports: ProofCpuAdmissionPorts): ProofCpuAdmission {
 }
 
 /**
+ * W1-T18129 — THE WAIT FOR CPU IS A LINE, IN ORDER OF TURN, HOST-WIDE. OBSERVED 2026-12-23: seven reviews in five
+ * containers sat in their proofs for 25 to 57 minutes with no row. Every waiter looked once a second and whoever looked first
+ * after a place opened took it, so under steady work one proof could wait for ever.
+ *
+ * Each waiter now holds a ticket beside the leases, and starts once the free places outnumber the waiters ahead of it.
+ * The oldest review goes first: every proof of a review counts from the time the review was admitted, so a review with
+ * ten proofs does not start again at the end of the line ten times. There is no wait limit: a proof that gave up would
+ * lose its turn and could repeat that for ever, while in a line that moves its turn comes.
+ *
+ * Nobody blocks the line by ending: a ticket that has not beaten for three beats is passed over, whatever container or pid
+ * wrote it. A waiter that was only slow beats again and is back at its own place. A line that cannot be read orders nobody.
+ * What admits a proof, {@link readProofCpuAdmission}, is unchanged, and so is an unreadable PSI: it admits at once.
+ */
+export function proofCpuLine(ports: ProofCpuAdmissionPorts = {}): ProofCpuLine {
+  const clock = ports.clock ?? systemClock, pid = ports.pid ?? process.pid, dir = proofCpuLeaseDir(ports);
+  const readTimes = ports.readCpuTimes ?? (ports.readPressure === undefined ? readHostCpuTimes : () => undefined);
+  const judge: TicketJudge = { now: () => clock.now(), hostname, bootId: () => readBootId(), pidNamespace: () => ports.pidNs ?? readPidNamespace(),
+    isPidAlive: ports.isPidAlive ?? defaultIsPidAlive, silentBeats: TEST_SLOT_SILENT_BEATS };
+  const times: HostCpuTimes[] = [];
+  let firstAskedMs: number | undefined, ticket: OwnTicket | undefined, beatMs = 0, rowMs: number | undefined, lineError: string | undefined;
+  /** W1-T18487: how long a CPU place stood free while this proof waited, and the last look that found one free. */
+  let placeFreeMs = 0, freeSinceMs: number | undefined;
+  const sampleTimes = (): void => {
+    const now = readTimes(clock.now());
+    if (now === undefined) return;
+    times.push(now);
+    while (times.length > 2 && now.atMs - times[1]!.atMs >= HOST_CPU_WINDOW_MS) times.shift();
+  };
+  /** Runs one step on the line's files; a failure is named on the next row and leaves this proof unordered, as before. */
+  const onLine = <T>(step: () => T, unread: T): T => {
+    try { return step(); }
+    catch (error) {
+      // Kept for this wait's next row as `line_error`; the proof then waits on the pressure rule alone.
+      lineError = String(error);
+      return unread;
+    }
+  };
+  const turnMs = (t: TestSlotTicket): number => Date.parse(t.turnAt ?? t.arrivedAt);
+  const waitersAhead = (): TestSlotTicket[] => onLine(() => {
+    const nowMs = clock.now();
+    if (ticket !== undefined && nowMs - beatMs >= PROOF_CPU_LINE_BEAT_MS) { ticket.beat(clock.iso()); beatMs = nowMs; }
+    // The beat decides for a waiter of this container too: a live process whose loop stands still takes no place.
+    const line = readTestSlotQueue(dir, judge, () => {}, ticket?.name).filter(t => t.name === ticket?.name ||
+      nowMs - Date.parse(t.ticket.heartbeatAt) <= TEST_SLOT_SILENT_BEATS * t.ticket.heartbeatIntervalMs);
+    line.sort((a, b) => turnMs(a.ticket) - turnMs(b.ticket) || (a.name < b.name ? -1 : 1));
+    const own = line.findIndex(t => t.name === ticket?.name);
+    // Not in line yet: whoever waits there goes first, except a waiter whose turn comes after this one's.
+    return (own === -1 ? line.filter(t => turnMs(t.ticket) <= Math.min(ports.turnAtMs ?? Infinity, firstAskedMs!)) : line.slice(0, own)).map(t => t.ticket);
+  }, []);
+  const join = (): void => onLine(() => {
+    const at = clock.iso();
+    ticket = takeTestSlotTicket(dir, { pid, host: hostname(), bootId: readBootId(), pidNs: judge.pidNamespace(), label: "proof-cpu",
+      arrivedAt: fixedClock(firstAskedMs!).iso(), heartbeatAt: at, heartbeatIntervalMs: PROOF_CPU_LINE_BEAT_MS,
+      ...(ports.turnAtMs === undefined ? {} : { turnAt: fixedClock(Math.min(ports.turnAtMs, firstAskedMs!)).iso() }) });
+    beatMs = clock.now();
+  }, undefined);
+  const leave = (): void => {
+    const own = ticket;
+    ticket = undefined;
+    times.length = 0;
+    onLine(() => own?.drop(), undefined);
+  };
+  return {
+    turnAtMs: ports.turnAtMs,
+    leave() { freeSinceMs = undefined; leave(); },
+    tryTake() {
+      firstAskedMs ??= clock.now();
+      if (times.length > 0) sampleTimes();
+      const reading = readProofCpuAdmission(ports, times.length < 2 ? undefined : (cores) => givenUpCores(times[0], times.at(-1), cores));
+      const ahead = reading.sample?.cpuStallPercent === undefined ? [] : waitersAhead();
+      const nowMs = clock.now();
+      if (freeSinceMs !== undefined) placeFreeMs += nowMs - freeSinceMs;
+      freeSinceMs = reading.width > reading.inFlight ? nowMs : undefined;
+      const readings = { cpu_stall_percent: reading.sample?.cpuStallPercent, cores: reading.sample?.cores,
+        width: reading.width, in_flight: reading.inFlight, wait_ms: nowMs - firstAskedMs, place_free_ms: placeFreeMs,
+        ...(reading.givenUp !== undefined ? { given_up_cores: Math.round(reading.givenUp * 100) / 100 } : {}) };
+      if (reading.sample?.cpuStallPercent === undefined) { leave(); return { release() {} }; }
+      if (reading.width > reading.inFlight + ahead.length) {
+        if (rowMs !== undefined) ports.log?.(PROOF_CPU_ADMISSION_WAIT_STEP, readings);
+        // The lease first, then the ticket: a waiter behind may count this proof twice for a moment, never zero times.
+        const held = holdProofCpuLease(ports);
+        leave();
+        return held;
+      }
+      if (times.length === 0) sampleTimes();
+      if (ticket === undefined) join();
+      if (rowMs === undefined || nowMs - rowMs >= PROOF_CPU_WAITING_ROW_MS) {
+        rowMs = nowMs;
+        ports.log?.(PROOF_CPU_WAITING_STEP, { ...readings, position: ahead.length + 1,
+          ahead: ahead.slice(0, 5).map(t => ({ host: t.host, pid: t.pid, turn_at: t.turnAt ?? t.arrivedAt })),
+          ...(lineError === undefined ? {} : { line_error: lineError }) });
+      }
+      return undefined;
+    },
+  };
+}
+
+/**
  * W1-T15002 — a proof sandbox or test child waits while host CPU pressure leaves no unstalled core across every proof
- * child in flight host-wide, and starts on the first reading that shows one free. Unreadable PSI admits at once.
+ * child in flight host-wide, and starts on the first reading that shows one free at its turn ({@link proofCpuLine}).
  */
 export async function acquireProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}): Promise<ProofCpuAdmission> {
-  const clock = ports.clock ?? systemClock;
-  const startedMs = clock.now();
-  let reading = readProofCpuAdmission(ports);
-  let waited = false;
-  while (!reading.admit) {
-    waited = true;
-    await (ports.sleep ?? sleepAsync)(ports.pollMs ?? PROOF_CPU_ADMISSION_POLL_MS);
-    reading = readProofCpuAdmission(ports);
-  }
-  if (reading.sample === undefined) return { release() {} };
-  if (waited) {
-    ports.log?.(PROOF_CPU_ADMISSION_WAIT_STEP, { cpu_stall_percent: reading.sample.cpuStallPercent, cores: reading.sample.cores,
-      width: reading.width, in_flight: reading.inFlight, wait_ms: clock.now() - startedMs });
-  }
-  return holdProofCpuLease(ports);
+  const line = proofCpuLine(ports);
+  try {
+    for (;;) {
+      ports.signal?.throwIfAborted();
+      const admission = line.tryTake();
+      if (admission !== undefined) return admission;
+      await (ports.sleep ?? sleepAsync)(ports.pollMs ?? PROOF_CPU_ADMISSION_POLL_MS);
+    }
+  } finally { line.leave(); }
 }
 
 /** An UNSLOTTED caller's share divisor: `RMD_TEST_SLOTS`, else one per four cores, at least one. The slot pool itself
@@ -438,6 +606,95 @@ export interface LowPriorityCommand {
   priority: "nice+ionice" | "nice" | "none";
 }
 
+export type OutOfMemoryChildKind = "worker" | "test" | "typecheck" | "log-read";
+export interface OutOfMemoryPriorityPorts {
+  platform?: NodeJS.Platform;
+  read?: (path: string) => string;
+  write?: (path: string, value: string) => void;
+  noted?: Set<string>;
+}
+
+const outOfMemoryRanks = { daemon: 0, worker: 1, test: 2, typecheck: 3, "log-read": 3 } as const;
+const notedOutOfMemoryRefusals = new Set<string>();
+
+/** Raise only the child, dividing the daemon's remaining kernel raise range evenly by redo cost. */
+export function rankTestSlotChildForOutOfMemory(
+  pid: number | undefined, kind: OutOfMemoryChildKind, log: (step: string, fields?: Record<string, unknown>) => void, ports: OutOfMemoryPriorityPorts = {},
+): string | undefined {
+  if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return undefined;
+  const refused = (reason: string, detail: { error: string }): string => {
+    const noted = ports.noted ?? notedOutOfMemoryRefusals;
+    if (!noted.has(reason)) {
+      noted.add(reason);
+      try {
+        log("run_child.priority_degraded", { how: "oom_score_adj", kind, reason, ...detail, child_pid: pid });
+      } catch (logError) {
+        void logError; // A failed ledger must not prevent the already-spawned child from running.
+      }
+    }
+    return reason;
+  };
+  if ((ports.platform ?? process.platform) !== "linux") return refused("unsupported-platform", { error: "oom_score_adj requires Linux" });
+  try {
+    const read = ports.read ?? ((path: string) => readFileSync(path, "utf8"));
+    const score = (path: string): number => {
+      const raw = read(path).trim();
+      const value = Number(raw);
+      if (!/^-?\d+$/.test(raw) || !Number.isInteger(value) || value < -1000 || value > 1000) {
+        throw Object.assign(new Error(`invalid oom_score_adj at ${path}`), { code: "invalid-score" });
+      }
+      return value;
+    };
+    const parent = score(`/proc/${process.pid}/oom_score_adj`);
+    const path = `/proc/${pid}/oom_score_adj`;
+    const inherited = score(path);
+    if (parent === 1000) return refused("raise-range-exhausted", { error: "no higher rank fits below the kernel ceiling" });
+    let daemon = parent;
+    if (kind === "test") {
+      // CLI wrappers can sit between a run child and this caller. Find the actual run entry,
+      // whose argv is produced by spawnRunChild, rather than assuming this caller is a worker.
+      const seen = new Set<number>();
+      for (let ancestor = process.pid; ancestor > 0 && !seen.has(ancestor);) {
+        seen.add(ancestor);
+        const argv = read(`/proc/${ancestor}/cmdline`).split("\0");
+        const ppid = Number(/^PPid:\s*(\d+)$/m.exec(read(`/proc/${ancestor}/status`))?.[1]);
+        if (!Number.isSafeInteger(ppid) || ppid < 0) throw new Error("unavailable parent identity");
+        if (argv.includes("--run-dir") && argv.some(arg => /(?:^|\/)run-child(?:-main\.ts|\.mjs)$/.test(arg))) {
+          if (ppid === 0) throw new Error("run child's daemon is unavailable");
+          daemon = score(`/proc/${ppid}/oom_score_adj`);
+          break;
+        }
+        ancestor = ppid;
+      }
+    }
+    const target = daemon + Math.floor((1000 - daemon) * outOfMemoryRanks[kind] / outOfMemoryRanks.typecheck);
+    if (target <= daemon) return refused("raise-range-exhausted", { error: "no higher rank fits below the kernel ceiling" });
+    if (target > inherited) (ports.write ?? writeFileSync)(path, String(target));
+    return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return refused(typeof code === "string" ? code : "unavailable", { error: String((error as Error | null)?.message ?? error) });
+  }
+}
+
+// Node's constructor notification lets us observe the real spawn without changing any caller's
+// argv, options or spawn implementation. Commands remain reusable; GC retires unused descriptions.
+const testPriorityCommands = new Map<string, number>();
+const retiredTestPriorityCommand = new FinalizationRegistry<string>(key => {
+  const remaining = testPriorityCommands.get(key)! - 1;
+  if (remaining === 0) testPriorityCommands.delete(key);
+  else testPriorityCommands.set(key, remaining);
+});
+channel("child_process").subscribe(message => {
+  const child = (message as { process: ChildProcess }).process;
+  child.once("spawn", () => {
+    const key = JSON.stringify([child.spawnfile, ...child.spawnargs.slice(1)]);
+    if (testPriorityCommands.has(key)) {
+      rankTestSlotChildForOutOfMemory(child.pid, "test", (step, fields) => writeTestSlotLedgerRow({ step, ...fields }));
+    }
+  });
+});
+
 /**
  * `file args` re-spelled to start under `nice -n 10` (and `ionice -c 2 -n 7`, best-effort lowest,
  * where it exists — never the idle class, which can starve a suite into its own timeouts). The
@@ -446,11 +703,17 @@ export interface LowPriorityCommand {
  */
 export function lowPriorityCommand(file: string, args: readonly string[], exists: BinaryProbe = existsSync): LowPriorityCommand {
   const nice = NICE_PATHS.find((path) => exists(path));
-  if (nice === undefined) return { file, args: [...args], priority: "none" };
-  const niced = ["-n", String(TEST_RUN_NICENESS), file, ...args];
-  const ionice = IONICE_PATHS.find((path) => exists(path));
-  if (ionice === undefined) return { file: nice, args: niced, priority: "nice" };
-  return { file: ionice, args: ["-c", "2", "-n", "7", nice, ...niced], priority: "nice+ionice" };
+  let command: LowPriorityCommand = { file, args: [...args], priority: "none" };
+  if (nice !== undefined) {
+    const niced = ["-n", String(TEST_RUN_NICENESS), file, ...args];
+    const ionice = IONICE_PATHS.find((path) => exists(path));
+    command = ionice === undefined ? { file: nice, args: niced, priority: "nice" }
+      : { file: ionice, args: ["-c", "2", "-n", "7", nice, ...niced], priority: "nice+ionice" };
+  }
+  const key = JSON.stringify([command.file, ...command.args]);
+  testPriorityCommands.set(key, (testPriorityCommands.get(key) ?? 0) + 1);
+  retiredTestPriorityCommand.register(command.args, key);
+  return command;
 }
 
 /** The node executable and argv inside a {@link lowPriorityCommand} wrapper (identity when unwrapped). */
@@ -525,6 +788,8 @@ export interface TestSlotHolder {
   pidNs?: string;
   /** The peak the holder's run named ({@link TestSlotOptions.memoryBytes}); a later costed run reserves room for it. */
   memoryBytes?: number;
+  /** A passed pull request's merge waits for this run ({@link TestSlotOptions.holdsMerge}). */
+  holdsMerge?: true;
   filePeaks?: readonly TestFileSize[];
   ownershipProtocol?: "private-capacity-v1";
   /** A private owner has finished its work; same-uid recovery need not wait for its long-lived parent to exit. */
@@ -807,6 +1072,10 @@ const kernelStartOf = (raw: string): string | undefined => {
 const kernelStateOf = (raw: string): string | undefined =>
   raw.includes(")") ? raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[0] : undefined;
 
+/** W1-T18337: an exited process that its parent never reaped. A first thread that ended reads Z too while others still run. */
+const ranToItsEnd = (stat: string): boolean =>
+  kernelStateOf(stat) === "Z" && /^[01]$/.test(stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[17] ?? "");
+
 /**
  * W1-T17038: true when a process whose namespace link this user may not read is still proven outside the recorded
  * namespace by its world-readable NSpid and cgroup: it is in the initial namespace, or its cgroup names exactly one
@@ -818,6 +1087,19 @@ function outsideRecordedNamespace(pid: string, held: TestSlotHolder, read: (path
   if (ids.length === 1) return true;
   const containers = [...read(`/proc/${pid}/cgroup`).matchAll(/docker[-/]([0-9a-f]{64})\b/g)].map(match => match[1]!);
   return /^[0-9a-f]{12}$/.test(held.host) && containers.length === 1 && !containers[0]!.startsWith(held.host);
+}
+
+/**
+ * W1-T18016: true when a listed process is gone by the time it is read. It cannot hide a live namespace: while a pid
+ * namespace has any member its init lives, and an init that outlives the scan is in the listing and read there. If the
+ * gone process was that init, the kernel ended every member with it.
+ */
+function exitedDuringScan(pid: string, read: (path: string) => string): boolean {
+  try { read(`/proc/${pid}/status`); return false; }
+  catch (error) {
+    // Only "no such process" proves an exit; a refused or failed read is false, so the caller keeps the hold.
+    return goneProcess(error);
+  }
 }
 
 /** Namespace-id reuse or complete absence proves the old namespace's whole tree ended (W1-T12504). */
@@ -884,7 +1166,8 @@ export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTr
       } catch (error) {
         // W1-T17038: the sweep's non-root user cannot read another user's link, so decide from what it can read.
         try { if (outsideRecordedNamespace(pid, held, read)) continue; }
-        catch { /* Reason: the fallback could not read this entry either, so the first error stands and keeps the hold. */ }
+        catch { /* Reason: the fallback could not read this entry either, so only a proven exit below can excuse it. */ }
+        if (exitedDuringScan(pid, read)) continue;
         unreadable.push(`${pid}: ${String(error)}`);
       }
     }
@@ -964,6 +1247,85 @@ export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeP
   } catch (error) {
     // The waiter's own namespace or the process table could not be read: the scan proves nothing.
     return unknown(`reservation marker scan unreadable: ${String(error)}`);
+  }
+}
+
+/** How many listings {@link probeOwnerInLiveContainer} takes before a container that keeps forking is left unjudged. */
+const LIVE_CONTAINER_SCAN_ROUNDS = 5;
+
+/**
+ * W1-T18329 — did the owner end while its container lived on? OBSERVED 2026-12-23: a site process died holding the only open
+ * slot at 10:16Z. Its container kept running, so {@link probeRecordedPidNamespace} saw a live init and
+ * {@link ownerContainerGone} a live container. Waiters elsewhere cannot probe that pid, and the site daemon was parked with
+ * no waiter of its own, so eight waiters in three containers stood still.
+ *
+ * The host's initial namespace lists every process of every container on one kernel clock. "ended" needs a scan that read
+ * every process of that container started at or after the owner, and found neither the owner (its start time and its pid in
+ * its own namespace) nor a process that carries this reservation's marker. A reused pid has another start time. A process
+ * that exits mid-scan can have left a child, so the table is listed again until it shows nothing new; a child keeps its
+ * parent's cgroup. What this user may not read in that container leaves the answer unknown. Silence is never read here.
+ */
+export function probeOwnerInLiveContainer(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservedTreeEvidence {
+  const evidence = (state: ReservedTreeEvidence["state"], reason: string): ReservedTreeEvidence => ({
+    state, coverage: "owner-ended-in-live-container", reason, ...(state === "ended" ? { complete: true, reservation: testSlotReservationIdentity(held) } : {}),
+  });
+  const unknown = (reason: string) => evidence("unknown", reason);
+  if ((host.platform ?? process.platform) !== "linux") return unknown("live container scan requires linux");
+  const boot = "bootId" in host ? host.bootId : readBootId();
+  if (!held.bootId || !boot || held.bootId !== boot) return unknown("boot identity unproven");
+  if (!/^[0-9a-f]{12}$/.test(held.host)) return unknown(`recorded host ${JSON.stringify(held.host)} is not a docker short id`);
+  if (!/^proc:[0-9]+$/.test(held.processStart ?? "") || !held.ownerNonce) return unknown("recorded owner identity missing or invalid");
+  const ownerStart = BigInt(held.processStart!.slice(5));
+  const read = host.read ?? ((path: string) => path.endsWith("/ns/pid") ? readlinkSync(path) : readFileSync(path, "utf8"));
+  const list = () => (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name));
+  try {
+    if (read("/proc/self/ns/pid") !== INITIAL_PID_NAMESPACE || nsPids(read("/proc/self/status"))?.length !== 1) {
+      return unknown("waiter is not in the initial pid namespace");
+    }
+    const deadline = performance.now() + 2_000;
+    const judged = new Set<string>();
+    let checked = 0;
+    for (let round = 0; round < LIVE_CONTAINER_SCAN_ROUNDS; round += 1) {
+      const pids = list();
+      // A hidepid mount hides other users' processes, pid 1 among them: an absence there proves nothing.
+      if (!pids.includes("1")) return unknown("incomplete: /proc lists no pid 1");
+      let grew = false;
+      for (const pid of pids) {
+        if (performance.now() >= deadline) return unknown("incomplete: live container scan exceeded its bound");
+        try {
+          const stat = read(`/proc/${pid}/stat`), start = kernelStartOf(stat);
+          if (start === undefined) return unknown(`incomplete: /proc/${pid}/stat unparseable`);
+          const key = `${pid}@${start}`;
+          if (judged.has(key)) continue;
+          grew = true;
+          // W1-T18337: a zombie runs nothing, be it the owner itself, and the kernel refuses its environment to every reader.
+          // OBSERVED 2026-12-23: one unreaped esbuild kept this scan incomplete. Its children are listed by themselves.
+          if (BigInt(start) >= ownerStart && !ranToItsEnd(stat) && !outsideRecordedNamespace(pid, held, read)) {
+            const inner = nsPids(read(`/proc/${pid}/status`))?.at(-1);
+            if (inner === undefined) return unknown(`incomplete: /proc/${pid}/status has no readable namespace pid`);
+            if (BigInt(start) === ownerStart && inner === String(held.pid)) return evidence("live", `owner pid ${held.pid} still runs in container ${held.host}`);
+            const environ = read(`/proc/${pid}/environ`);
+            const after = read(`/proc/${pid}/stat`);
+            if (kernelStartOf(after) !== start) return unknown(`incomplete: /proc/${pid} changed during the scan`);
+            if (environ === "" && !ranToItsEnd(after)) return unknown(`incomplete: /proc/${pid} shows no environment`);
+            if (environ.includes(held.ownerNonce)) return evidence("live", `pid ${pid} in container ${held.host} still carries this reservation`);
+            checked += 1;
+          }
+          judged.add(key);
+        } catch (error) {
+          if (!goneProcess(error)) return unknown(`incomplete: /proc/${pid} unreadable: ${String(error)}`);
+          // Gone now: a child it left shows in the next listing.
+          grew = true;
+        }
+      }
+      if (!grew) {
+        return evidence("ended", `no process of container ${held.host} is owner pid ${held.pid} started at ${held.processStart}, and none of ` +
+          `${checked} started since carries its reservation`);
+      }
+    }
+    return unknown("incomplete: the container kept starting processes during the scan");
+  } catch (error) {
+    return unknown(`live container scan unreadable: ${String(error)}`);
   }
 }
 
@@ -1766,7 +2128,16 @@ export interface NamespaceSweepRow {
   slot: string;
   outcome: "released" | "kept" | "skipped";
   reason: string;
+  /** W1-T18016: silent for {@link NAMESPACE_SWEEP_STUCK_MS} or more and still neither proven ended nor seen alive. */
+  stuck?: true;
 }
+
+/** W1-T18016: how long a slot must be silent before the sweep runs its proof. Terminal evidence decides, never age, so a
+ *  record that states no cadence is judged after one beat's time, not after {@link TEST_SLOT_LEASE_MS}. */
+export const NAMESPACE_SWEEP_SILENT_MS = TEST_SLOT_HEARTBEAT_MS;
+
+/** W1-T18016: past this silence a slot the sweep cannot judge is reported, no longer kept without a word. */
+export const NAMESPACE_SWEEP_STUCK_MS = 5 * 60_000;
 
 /**
  * W1-T15858 — free the slots of a container that is gone, from the host's initial pid namespace. A waiter inside a
@@ -1775,9 +2146,11 @@ export interface NamespaceSweepRow {
  * runs the SAME proof an initial-namespace waiter runs ({@link probeRecordedPidNamespace}: no process is a member of
  * the recorded namespace after a complete scan, or its init started after the owner) and releases on "ended". When that
  * proof is inconclusive (a non-root host cannot read every /proc entry), it asks docker whether the owner container
- * still exists ({@link ownerContainerGone}).
- * Nothing new counts as evidence; heartbeat silence alone never releases. Only an aged foreign hold on this boot is
- * judged, each under the slot mutation guard, and the unlink re-checks the exact inode and bytes. It takes no slot.
+ * still exists ({@link ownerContainerGone}). W1-T18329: when the container lives on, it asks whether the owner itself still
+ * runs there ({@link probeOwnerInLiveContainer}).
+ * Nothing new counts as evidence; heartbeat silence alone never releases. Only a foreign hold on this boot silent past
+ * {@link NAMESPACE_SWEEP_SILENT_MS} is judged, each under the slot mutation guard, and the unlink re-checks the exact
+ * inode and bytes. It takes no slot.
  */
 export function sweepEndedNamespaceTestSlots(dir: string, opts: {
   host?: ReservedTreeProbeHost;
@@ -1810,12 +2183,17 @@ export function sweepEndedNamespaceTestSlots(dir: string, opts: {
       const age = judgeTestSlotHoldAge(held, { hostname: (opts.hostname ?? hostname)(), bootId: boot, pidNs: waiterNs,
         slotDir: dir, slot: Number(name.slice(5, -5)) }, clock.now());
       if (age === undefined) return row("skipped", "owner is local to this namespace: its own waiters judge it");
-      if (!age.aged) return row("kept", `foreign hold within its bound (${age.silentMs} ms silent of ${age.boundMs})`);
+      const boundMs = Math.min(age.boundMs, NAMESPACE_SWEEP_SILENT_MS);
+      if (age.silentMs <= boundMs) return row("kept", `foreign hold within its bound (${age.silentMs} ms silent of ${boundMs})`);
       const namespace = probeRecordedPidNamespace(structuredClone(held), opts.host ?? {});
-      const evidence = namespace.state === "unknown" ? ownerContainerGone(held, takeCensus()) : namespace;
+      const container = namespace.state === "unknown" ? ownerContainerGone(held, takeCensus()) : namespace;
+      // W1-T18329: the container lives on, so ask whether the owner itself does.
+      const owner = container.state === "ended" ? container : probeOwnerInLiveContainer(structuredClone(held), opts.host ?? {});
+      const evidence = owner.state === "ended" ? owner : container;
       if (evidence.state !== "ended") {
-        return row("kept", `owner not proven gone: pid namespace probe: ${namespace.reason}` +
-          (evidence === namespace ? "" : `; container census: ${evidence.reason}`));
+        const kept = row("kept", `owner not proven gone: pid namespace probe: ${namespace.reason}` +
+          (evidence === namespace ? "" : `; container census: ${evidence.reason}`) + `; owner scan: ${owner.reason}`);
+        return owner.state === "unknown" && age.silentMs >= NAMESPACE_SWEEP_STUCK_MS ? { ...kept, stuck: true } : kept;
       }
       const result = reclaimStaleLock(path, {
         parseHolder: raw => ({ holder: parseTestSlotHolder(raw) }),
@@ -1876,11 +2254,17 @@ export interface TestSlotOptions {
   costMs?: number;
   /** The human line a queued waiter prints when where it stands changes; default stderr unless `log` is injected. */
   say?: (line: string) => void;
+  /** W1-T18129: this run also needs a place in the CPU line. It takes both at once: it waits for CPU with no slot in hand,
+   *  and for a slot with no CPU place in hand. The lease then carries the place, which its caller releases. */
+  proofCpu?: ProofCpuLine;
   /** Which priority binaries exist, for the caller's {@link lowPriorityCommand}. */
   binaryExists?: BinaryProbe;
   /** This run's expected peak (bytes). Set, a slot opens to it only while the memory headroom holds it plus every
    *  other live holder's named peak; unset, memory sizes nothing (today's count-only admission). */
   memoryBytes?: number;
+  /** A passed pull request's merge waits for this run. While a static stage says so and waits, the host memory projection
+   *  charges its named peak, so no newer start takes the room it waits for. In the test-slot line it stands level with reviews. */
+  holdsMerge?: true;
   /** A test run's per-file peak (bytes). Set, the run is sized by memory too: its concurrency is the smaller of the
    *  CPU-derived count and what the headroom, less the live holders' named peaks, holds at this much per file; its
    *  record names concurrency × this as its peak, and a slot opens to it while the headroom holds one file beside them. */
@@ -1934,6 +2318,11 @@ export interface TestSlotLease {
   childEnvironment?: Record<string, string>;
   /** Lets a process with a live event loop beat this legacy reservation while its owner blocks. */
   heartbeat?: TestSlotHeartbeatHandle;
+  /** W1-T18021: whether a review proof waits for a slot now, so a long background run can give this one back between two
+   *  pieces of its work. Absent when no slot is held; false when this lease's line cannot be read. */
+  reviewWaits?(): boolean;
+  /** W1-T18129: the CPU place taken with the slot, when the run asked for one. `release` below leaves it held. */
+  proofCpu?: ProofCpuAdmission;
   refresh(): void;
   release(): void;
 }
@@ -1947,6 +2336,18 @@ export function testSlotExecutionAllowed(lease: TestSlotLease): boolean {
  *  only caller is `npm run typecheck`'s own process (scripts/typecheck.mjs), never the daemon loop or a serve route. */
 export function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** W1-T18340: what each slot this process still holds does when the process exits. */
+const slotsHeldAtExit = new Set<() => void>();
+const releaseSlotsAtExit = (): void => { for (const releaseHeld of [...slotsHeldAtExit]) releaseHeld(); };
+/** One listener serves every held slot; it goes with the last one. */
+function releaseSlotAtExit(releaseHeld: () => void): () => void {
+  if (slotsHeldAtExit.size === 0) process.on("exit", releaseSlotsAtExit);
+  slotsHeldAtExit.add(releaseHeld);
+  return () => {
+    if (slotsHeldAtExit.delete(releaseHeld) && slotsHeldAtExit.size === 0) process.removeListener("exit", releaseSlotsAtExit);
+  };
 }
 
 /** Same host and pid namespace: the holder's pid names a process here. */
@@ -2101,7 +2502,8 @@ export function acquireTestSlot(label: string, opts: TestSlotOptions = {}): Test
   return next.value;
 }
 
-export async function acquireTestSlotAsync(label: string, opts: Omit<TestSlotOptions, "sleep"> = {}): Promise<TestSlotLease> {
+/** `signal` ends the wait and leaves the line when the work that waits is stopped (W1-T18129). */
+export async function acquireTestSlotAsync(label: string, opts: Omit<TestSlotOptions, "sleep"> & { signal?: AbortSignal } = {}): Promise<TestSlotLease> {
   const darwin = darwinHeadroom(opts);
   // The event loop keeps turning: the report is awaited before each poll, never spawned synchronously inside one.
   const refresh = async (): Promise<void> => {
@@ -2114,6 +2516,10 @@ export async function acquireTestSlotAsync(label: string, opts: Omit<TestSlotOpt
   let next = acquisition.next();
   while (!next.done) {
     await sleepAsync(next.value);
+    if (opts.signal?.aborted) {
+      acquisition.return(undefined as never); // Runs the acquisition's own cleanup: its tickets go before the throw.
+      opts.signal.throwIfAborted();
+    }
     await refresh();
     next = acquisition.next();
   }
@@ -2131,6 +2537,16 @@ function darwinHeadroom(opts: TestSlotOptions): { active: boolean; opts: TestSlo
 
 /** A ticket with the suite work its run was priced at; the queue module writes and reads back every field it is handed. */
 export type PricedTestSlotTicket = TestSlotTicket & { costMs?: number };
+
+/** The label a review proof takes its slot under (review.ts); its waiter goes ahead of other work (W1-T18020). */
+export const REVIEW_PROOF_SLOT_LABEL = "review-vitest-proof";
+
+/**
+ * W1-T18020: how long work that is not a review waits before reviews stop going ahead of it: two thirds of the wait
+ * bound. Past that bound the run starts with NO slot, on top of the slot holder, so its turn has to come first. The last
+ * third is room for the review proof then running (three minutes at most) several times over.
+ */
+const REVIEWS_FIRST_UNTIL_WAITED_MS = TEST_SLOT_WAIT_BOUND_MS * 2 / 3;
 
 /** The price a ticket carries: a finite positive number of ms, or nothing. An unpriced run is never handed a number here. */
 function ticketPrice(costMs: unknown): { costMs?: number } {
@@ -2151,14 +2567,35 @@ function ticketPrice(costMs: unknown): { costMs?: number } {
  * ceiling is involved. A ticket with no price is ordered as the median of the prices the live tickets carry; when none
  * carries one every cost is the same whichever number stands for it, and the order is the waits alone, which is
  * arrival order. Equal scores keep arrival order (the ticket names').
+ *
+ * REVIEWS FIRST (W1-T18020): a review proof goes ahead of every other waiter that has waited less than
+ * {@link REVIEWS_FIRST_UNTIL_WAITED_MS}. Work past that bound goes ahead of every review, in arrival order whatever its
+ * price. The rule above orders the rest, and the whole line when no review waits.
+ * OBSERVED 2026-12-22: four review proofs, none priced, stood behind one background check that holds its slot for up to
+ * an hour, while the 13 newest review proofs held theirs for 32 seconds at most.
+ *
+ * A MERGE CHECK STANDS LEVEL WITH REVIEWS (W1-T18592): a passed pull request's merge waits for it, so its ticket carries the
+ * reviews' mark and it takes its turn among them by when it came. OBSERVED 2026-12-24: such a check waited 22 minutes here.
+ *
+ * THE OLDEST REVIEW FIRST (W1-T18487): review proofs go by their review's turn, as in the line for CPU
+ * ({@link proofCpuLine}). OBSERVED 2026-12-23: here they went by each proof's own arrival, so the first in this line could be
+ * a young review's proof, far back in the line for CPU. It kept the open slot from the older reviews behind it.
  */
 export function testSlotAdmissionOrder(live: readonly QueuedTicket[], now: number): QueuedTicket[] {
   const price = (t: QueuedTicket): number | undefined => ticketPrice((t.ticket as PricedTestSlotTicket).costMs).costMs;
   const priced = live.map(price).filter((ms): ms is number => ms !== undefined).sort((a, b) => a - b);
   const mid = priced.length >> 1;
   const median = priced.length === 0 ? 1 : priced.length % 2 === 1 ? priced[mid]! : (priced[mid - 1]! + priced[mid]!) / 2;
-  return live.map(t => ({ t, score: (price(t) ?? median) / (1 + Math.max(0, now - Date.parse(t.ticket.arrivedAt))) }))
-    .sort((a, b) => a.score - b.score || (a.t.name < b.t.name ? -1 : a.t.name > b.t.name ? 1 : 0)).map(scored => scored.t);
+  const reviewWaits = live.some(t => t.ticket.reviewProof === true);
+  const waitedMs = (t: QueuedTicket): number => Math.max(0, now - Date.parse(t.ticket.arrivedAt));
+  const turnMs = (t: QueuedTicket): number => Date.parse(t.ticket.turnAt ?? t.ticket.arrivedAt);
+  return live.map(t => {
+    if (!reviewWaits) return { t, group: 0, score: (price(t) ?? median) / (1 + waitedMs(t)) };
+    if (t.ticket.reviewProof === true) return { t, group: 1, score: turnMs(t) };
+    return waitedMs(t) >= REVIEWS_FIRST_UNTIL_WAITED_MS ? { t, group: 0, score: -waitedMs(t) }
+      : { t, group: 2, score: (price(t) ?? median) / (1 + waitedMs(t)) };
+  })
+    .sort((a, b) => a.group - b.group || a.score - b.score || (a.t.name < b.t.name ? -1 : a.t.name > b.t.name ? 1 : 0)).map(scored => scored.t);
 }
 
 /** A suite ticket taken ahead of its admission (W1-T9951): its wait counts from here while other work runs. */
@@ -2455,9 +2892,15 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     const others = othersThan(slot);
     return { holders: others.length, cpu: cpuAdmission(load(), grantedTo(others), 1 + behind) };
   };
+  /**
+   * W1-T18487: whether the line for CPU alone decides when this proof starts. The pool's own count reads CPU stall, which
+   * also counts low-priority work that gives way, so on a busy host it left one slot for every product. The line knows that
+   * difference (W1-T18014). Where CPU pressure cannot be read the line admits everyone, so the pool's count stays.
+   */
+  const cpuLineDecides = (): boolean => measured && opts.proofCpu !== undefined && load().cpuStallPercent !== undefined;
   /** Why a measured pool stays closed to this run on CPU, or undefined: no other holder, or one worker still left. */
   const cpuShort = (slot: number): string | undefined => {
-    if (!measured) return undefined;
+    if (!measured || cpuLineDecides()) return undefined;
     const { holders, cpu } = cpuFor(slot);
     if (holders === 0 || cpu.left >= 1) return undefined;
     return `CPU full: ${cpu.granted} worker(s) granted to ${holders} live holder(s) and non-test load ${cpu.nonTestLoad} leave ` +
@@ -2494,6 +2937,9 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
   // W1-T9950: a ticket per waiter, so admission follows one shared order rather than whose poll lands first; W1-T11915
   // makes that order cheapest first, aged by wait. An explicit protected parent gets no new entry.
   const queueEnabled = !parentPolicy && (opts.queue ?? (opts.ticket !== undefined || (opts.dir === undefined && scope !== "test-process")));
+  /** The CPU place taken for the slot this poll is about to take, until a lease carries it. */
+  let cpuPlace: ProofCpuAdmission | undefined;
+  const giveCpuPlaceBack = (): void => { cpuPlace?.release(); cpuPlace = undefined; };
   let queueing = queueEnabled, ticket: OwnTicket | undefined = queueEnabled ? opts.ticket : undefined, lastQueued = "";
   const say = opts.say ?? (opts.log ? undefined : (line: string) => void process.stderr.write(`${line}\n`));
   const judge: TicketJudge = { now: () => clock.now(), hostname: host, bootId, pidNamespace, isPidAlive, silentBeats: TEST_SLOT_SILENT_BEATS };
@@ -2513,7 +2959,9 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     if (!queueing || ticket) return;
     try {
       ticket = takeTestSlotTicket(dir, { pid: opts.pid ?? process.pid, host: host(), bootId: bootId(), pidNs: pidNamespace(), processStart,
-        label, arrivedAt: startedIso, heartbeatAt: clock.iso(), heartbeatIntervalMs: pollMs, ...ticketPrice(opts.costMs) });
+        label, arrivedAt: startedIso, heartbeatAt: clock.iso(), heartbeatIntervalMs: pollMs, ...ticketPrice(opts.costMs),
+        ...(label === REVIEW_PROOF_SLOT_LABEL || opts.holdsMerge ? { reviewProof: true as const } : {}),
+        ...(opts.proofCpu?.turnAtMs === undefined ? {} : { turnAt: fixedClock(Math.min(opts.proofCpu.turnAtMs, startedAt)).iso() }) });
     } catch (error) {
       // Collapses "cannot queue" into today's unqueued polling — never a refusal; queueFailed logs the reason.
       queueFailed(error);
@@ -2538,8 +2986,8 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     }
   };
   /** Read-only view of each slot's holder: never creates, reclaims or guards a slot file. */
-  const slotView = (judgeOpen: boolean): { open: number; holders: QueueHolderView[]; privateSeen: boolean; unproven: boolean } => {
-    const view = { open: 0, holders: [] as QueueHolderView[], privateSeen: false, unproven: false };
+  const slotView = (judgeOpen: boolean): { open: number; free: number; holders: QueueHolderView[]; privateSeen: boolean; unproven: boolean } => {
+    const view = { open: 0, free: 0, holders: [] as QueueHolderView[], privateSeen: false, unproven: false };
     let granted = 0;
     for (let i = 1; i <= slots; i += 1) {
       const path = join(dir, `slot-${i}.json`);
@@ -2561,6 +3009,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
         else { view.holders.push({ slot: i, label: `unreadable: ${(error as NodeJS.ErrnoException).code ?? String(error)}` }); granted += 1; }
       }
     }
+    view.free = view.open;
     // W1-T9952: a measured pool is open only as far as CPU still holds one-worker runs (one when nobody holds a slot).
     if (measured && judgeOpen) view.open = Math.min(view.open, granted === 0 ? Math.max(1, cpuAdmission(load(), 0).left) : Math.max(0, cpuAdmission(load(), granted).left));
     return view;
@@ -2584,9 +3033,9 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     const message = describeQueuePosition(position, aheadOf, holding, eta);
     return { fields: { position, ahead: aheadOf, holding, etaMs: eta.etaMs, etaBasis: eta.basis, message }, message };
   };
-  const recordHold = (acquiredAt: number, held: number): void => {
+  const recordHold = (acquiredAt: number, endedAt: number, held: number): void => {
     if (!queueEnabled) return;
-    try { recordTestSlotHold(dir, { label, heldMs: clock.now() - acquiredAt, concurrency: held, endedAt: clock.iso() }, slots); }
+    try { recordTestSlotHold(dir, { label, heldMs: endedAt - acquiredAt, concurrency: held, endedAt: clock.iso() }, slots); }
     catch (error) { cleanupLog({ step: "test_slot.hold_history_failed", label, error: String(error) }); }
   };
   try {
@@ -2599,16 +3048,24 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
   } finally {
     // Acquired, past the bound, unavailable or abandoned: the ticket never outlives this acquisition.
     dropTicket();
+    giveCpuPlaceBack();
+    opts.proofCpu?.leave();
   }
   function* waitForSlot(): Generator<number, TestSlotLease> {
+    /** Time spent waiting for CPU while a slot stood open: the slot's wait bound does not run meanwhile. */
+    let cpuWaitedMs = 0;
     for (;;) {
       poll += 1;
+      let cpuAsked = false, cpuShut = false;
       // W1-T9950: only the queue's head — or a waiter with fewer live tickets ahead than open slots — touches a slot.
       // W1-T11915: "ahead" is the admission order (cheapest first, aged by wait); the open-slot rule is unchanged.
       const ahead = queueAhead();
       const view = ahead.length > 0 ? slotView(true) : undefined;
       const holders: string[] = [];
-      if (view && ahead.length >= view.open) {
+      // W1-T18487: a proof the CPU line decides for waits here only while other work past its bound is ahead, or while the
+      // proofs ahead could fill every slot nobody holds.
+      const others = ahead.filter(t => t.ticket.reviewProof !== true).length;
+      if (view && (cpuLineDecides() ? (others > 0 && others >= view.open) || ahead.length >= view.free : ahead.length >= view.open)) {
         // Fail closed while yielding: what this poll saw only adds to what the last admitted poll derived.
         if (view.privateSeen) privateRequired = true;
         if (view.unproven) reservedWorkUnproven = true;
@@ -2637,8 +3094,20 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") log(JSON.stringify({ step: "test_slot.owner_recovery_refused", slot: i, error: String(error) }));
         }
       }
-      for (let i = 1; i <= slots; i += 1) {
+      /** Only an open slot asks for CPU: a proof that waits for a held slot would keep a CPU place from everyone else. */
+      const cpuClosed = (i: number, path: string): boolean => {
+        if (!opts.proofCpu || cpuPlace !== undefined || existsSync(path)) return false;
+        cpuAsked = true;
+        cpuPlace = opts.proofCpu.tryTake();
+        if (cpuPlace !== undefined) return false;
+        cpuShut = true;
+        holders.push(`slot ${i} is open; waiting in line for CPU`);
+        return true;
+      };
+      for (let i = 1; i <= slots && !cpuShut; i += 1) {
         const path = join(dir, `slot-${i}.json`);
+        // W1-T18487: every waiting proof looks once a second now, so it asks before it takes the slot's guard.
+        if (cpuLineDecides() && memoryShort(i) === undefined && cpuClosed(i, path)) break;
         for (let attempt = 0; attempt < 2; attempt += 1) {
           const mutation = takeMutation(path);
           if (mutation.state !== "acquired") {
@@ -2655,6 +3124,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             if (!holders.includes(short)) holders.push(short);
             break;
           }
+          if (cpuClosed(i, path)) break;
           let openedFd: number | undefined;
           let removeCapacity: (() => void) | undefined;
           let createdRecord: TestSlotHolder | undefined;
@@ -2689,9 +3159,16 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             const acquiredAt = clock.now();
             let held = true;
             let closed = false;
+            let leaveExit = (): void => {};
+            let exiting = false;
+            /** W1-T18338: set while an ended hold waits for the slot's guard; the record stays ours until it is gone. */
+            let releaseRetry: NodeJS.Timeout | undefined;
+            let endedAt: number | undefined;
             const close = (): void => {
               if (closed) return;
               closed = true;
+              clearInterval(releaseRetry);
+              leaveExit();
               closeSync(fd);
             };
             const stillOwnsRecord = (): boolean => {
@@ -2703,8 +3180,17 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               return holder?.ownerNonce === ownerNonce && holder.pid === (opts.pid ?? process.pid) && sameHost(holder.host, host());
             };
             const parentClaim = JSON.stringify({ path, pid: process.pid, nonce: ownerNonce, start: processStart, concurrency });
+            const proofCpu = cpuPlace;
+            cpuPlace = undefined;
+            // W1-T18340: a command can return while its proof still runs, and then no `finally` releases the slot.
+            // INVARIANT marked-work-keeps-its-slot: a work identity covers a tree that can outlive this process.
+            if (!privateWriter && (opts.pid ?? process.pid) === process.pid) leaveExit = releaseSlotAtExit(() => {
+              exiting = true;
+              try { if (releaseRetry !== undefined || readTestSlotHolder(path, fstatSync(fd))?.workIdentity === undefined) admittedLease?.release(); }
+              catch (error) { cleanupLog({ step: "test_slot.release_failed", label, path, error: String(error) }); }
+            });
             return admittedLease = {
-              outcome: "acquired", executionAllowed: true, concurrency, waitedMs,
+              outcome: "acquired", executionAllowed: true, concurrency, waitedMs, ...(proofCpu ? { proofCpu } : {}),
               ...((opts.pid ?? process.pid) === process.pid && sameHost(host(), hostname()) && processStart ? {
                 childEnvironment: { [TEST_SLOT_PARENT_ENV]: parentClaim,
                   [TEST_SLOT_DIR_ENV]: dir, NODE_COMPILE_CACHE: join(dir, "node-compile-cache") },
@@ -2714,8 +3200,17 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               } : {}),
               note: `host-wide test slot ${i}/${slots} (${scope}: ${dir})` +
                 `${announced ? `, after waiting ${Math.round(waitedMs / 1000)}s` : ""}; --test-concurrency=${concurrency}, niced${basisNote}; ${describeAdmission(admission)}`,
+              reviewWaits: () => {
+                if (!queueEnabled) return false;
+                try { return readTestSlotQueue(dir, judge, row => log(JSON.stringify({ ...row, by: label }))).some(t => t.ticket.reviewProof === true); }
+                catch (error) {
+                  // An unreadable line names no review; the holder keeps its slot, as it did before anyone could ask.
+                  cleanupLog({ step: "test_slot.queue_unavailable", label, dir: testSlotQueueDir(dir), error: String(error) });
+                  return false;
+                }
+              },
               refresh: () => {
-                if (!held) return;
+                if (!held || releaseRetry !== undefined) return;
                 const refreshMutation = acquireSlotMutation(path);
                 if (refreshMutation.state !== "acquired") {
                   log(JSON.stringify({ step: "test_slot.refresh_deferred", label, path })); return;
@@ -2731,11 +3226,17 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               },
               release: () => {
                 if (!held) return;
-                let lastError: unknown;
+                endedAt ??= clock.now();
+                let lastError: unknown, guardBusy = false;
                 // BACKSTOP: three immediate attempts cover a transient read/unlink failure, never an unbounded wait.
-                for (let n = 0; n < 3; n += 1) {
+                for (let n = 0; n < (exiting ? TEST_SLOT_EXIT_RELEASE_TRIES : 3); n += 1) {
                   const releaseMutation = acquireSlotMutation(path);
-                  if (releaseMutation.state !== "acquired") { lastError = new Error("slot mutation pending during release"); continue; }
+                  guardBusy = releaseMutation.state !== "acquired";
+                  if (releaseMutation.state !== "acquired") {
+                    lastError = new Error("slot mutation pending during release");
+                    if (exiting) sleepSync(10);
+                    continue;
+                  }
                   try {
                     if (!stillOwnsRecord()) {
                       held = false; close();
@@ -2750,13 +3251,22 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                       : reclaimStaleLock(path, { parseHolder: parseTestSlotHolder, isStale: ours, onReclaim: () => {}, onLostReclaim: () => {} });
                     held = false; close();
                     if (result.outcome !== "reclaimed" && result.outcome !== "missing") cleanupLog({ step: "test_slot.release_lost", label, path });
-                    else recordHold(acquiredAt, concurrency);
+                    else if (!exiting) recordHold(acquiredAt, endedAt, concurrency); // A hold cut short by an exit is no measure of the work.
                     return;
                   } catch (error) {
                     // Preserve the latest failure for the bounded terminal cleanup receipt.
                     lastError = error;
                   }
                   finally { finishMutation(releaseMutation); }
+                }
+                // W1-T18338: a waiter that polls holds the guard for milliseconds. Giving up here would leave this living
+                // process's record in place, and no sweep may free that. So the hold ends when the guard is free.
+                if (guardBusy && !privateWriter && !exiting) {
+                  if (releaseRetry === undefined) {
+                    cleanupLog({ step: "test_slot.cleanup_incomplete", label, path, retryMs: TEST_SLOT_RELEASE_RETRY_MS, error: String(lastError) });
+                    releaseRetry = setInterval(() => admittedLease?.release(), TEST_SLOT_RELEASE_RETRY_MS).unref();
+                  }
+                  return;
                 }
                 const terminalMutation = acquireSlotMutation(path);
                 try {
@@ -2962,8 +3472,11 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
       }
       }
       joinQueue();
-      const waitedMs = clock.now() - startedAt;
-      if (waitedMs >= waitBoundMs) {
+      // A peer took the slot between the look and the take, or this poll reached no open slot: hold no CPU turn meanwhile.
+      giveCpuPlaceBack();
+      if (!cpuAsked) opts.proofCpu?.leave();
+      const waitedMs = clock.now() - startedAt, boundMs = waitBoundMs + cpuWaitedMs;
+      if (waitedMs >= boundMs && !cpuShut) {
         log(JSON.stringify({ step: "test_slot.wait_bound_exceeded", label, waitedMs, holders }));
         return unslotted("wait_bound_exceeded", 1,
           `test slot WAIT BOUND EXCEEDED after ${Math.round(waitedMs / 1000)}s (${holders.join("; ")}); ran UNSLOTTED at --test-concurrency=1`);
@@ -2975,7 +3488,11 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
         log(JSON.stringify({ step: "test_slot.waiting", label, dir, holders, ...report?.fields }));
       } else if (report) log(JSON.stringify({ step: "test_slot.queued", label, ...report.fields }));
       if (report) say?.(report.message);
-      yield Math.min(pollMs, Math.max(0, waitBoundMs - waitedMs));
+      if (cpuShut) {
+        const from = clock.now();
+        yield Math.min(pollMs, PROOF_CPU_ADMISSION_POLL_MS);
+        cpuWaitedMs += clock.now() - from;
+      } else yield Math.min(pollMs, Math.max(0, boundMs - waitedMs));
     }
   }
 }
@@ -3044,13 +3561,42 @@ function staticSlotAdmission(why: string, lease: TestSlotLease, opts: Pick<TestS
     note: `${why}; ${lease.note}`, ...(lease.childEnvironment ? { childEnvironment: lease.childEnvironment } : {}), release: () => lease.release() };
 }
 
+/**
+ * W1-T18591: one admitted static stage's memory place, handed on by merge checks that run one after another, so a line of
+ * them waits for memory once. A place is handed on only as it was admitted: a stage that ran without its room, or that
+ * needs more than the place holds, is admitted on its own.
+ */
+export class StaticPlace {
+  private held?: { admission: StaticAdmission; memoryBytes: number };
+
+  /** The place, when one is held that is large enough; a smaller one is given back. */
+  take(memoryBytes: number): StaticAdmission | undefined {
+    const held = this.held;
+    if (held === undefined || held.memoryBytes < memoryBytes) { this.release(); return undefined; }
+    this.held = undefined;
+    return { ...held.admission, waitedMs: 0 };
+  }
+
+  /** Keep what an ended stage held, for the next in line. */
+  keep(admission: StaticAdmission, memoryBytes: number): void {
+    this.release();
+    if (admission.outcome === "admitted") this.held = { admission, memoryBytes };
+    else admission.release();
+  }
+
+  release(): void {
+    this.held?.admission.release();
+    this.held = undefined;
+  }
+}
+
 /** W1-T15179 — a live static admission record (`static-<nonce>.json`): who holds it and the peak it named. */
-export interface LiveStaticWork { name: string; label: string; pid: number; processStart?: string; memoryBytes: number; admitted: boolean }
+export interface LiveStaticWork { name: string; label: string; pid: number; processStart?: string; memoryBytes: number; admitted: boolean; holdsMerge?: true }
 
 /**
  * W1-T15179 — the live static records beside the slot records, judged live as {@link admitStaticWork}'s own scan
  * judges them (same host and namespace: the pid and its start; another: the boot id, or the lease). The host memory
- * projection charges each admitted one its unrealized peak. Absent directory: none. Unreadable: `unread`, said.
+ * projection charges each admitted one its unrealized peak, and one a merge waits for its whole peak while it waits. Absent directory: none. Unreadable: `unread`, said.
  */
 export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname" | "bootId" | "isPidAlive" | "pidNamespace" | "clock" | "platform" | "processStartScan" | "pidNamespaceListing"> = {}):
   { records: LiveStaticWork[] } | { unread: string } {
@@ -3086,7 +3632,7 @@ export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname
       continue;
     }
     records.push({ name, label: held.label, pid: held.pid, memoryBytes: held.memoryBytes, admitted: held.admittedAt !== undefined,
-      ...(held.processStart ? { processStart: held.processStart } : {}) });
+      ...(held.processStart ? { processStart: held.processStart } : {}), ...(held.holdsMerge === true ? { holdsMerge: true as const } : {}) });
   }
   if (foreign.length > 0) {
     let scan: ProcessStartScan;
@@ -3117,7 +3663,7 @@ export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname
         if (removed) continue;
       }
       records.push({ name, label: held.label, pid: held.pid, memoryBytes, admitted: held.admittedAt !== undefined,
-        ...(held.processStart ? { processStart: held.processStart } : {}) });
+        ...(held.processStart ? { processStart: held.processStart } : {}), ...(held.holdsMerge === true ? { holdsMerge: true as const } : {}) });
     }
     if (removalUnread) return { unread: `foreign static record removal unread: ${removalUnread}` };
   }
@@ -3132,23 +3678,27 @@ const STATIC_WORK_PROJECTION_FILE = "host-memory-projection.json";
  * W1-T15179 — the daemon publishes the host projection its lanes cut from (MemAvailable after every in-flight
  * worker's remaining claim and every admitted static stage's unrealized peak); a static stage in this process is
  * admitted only while that projection holds its own peak. Null clears it: the raw headroom alone decides.
+ * `startRoomMib` (W1-T18591) is the room a new start has once the margin for unmeasured things no longer holds it: the
+ * projection with that margin back and the host reserve kept free. Absent under memory pressure, and may be negative.
  */
 export function publishStaticWorkProjection(availableMib: number | null, atMs: number, dir?: string,
-  self: ProjectionPublisher = { pidNs: readPidNamespace(), bootId: readBootId(), host: hostname() }): void {
+  self: ProjectionPublisher = { pidNs: readPidNamespace(), bootId: readBootId(), host: hostname() }, startRoomMib?: number): void {
   try {
     const path = join(dir ?? resolveTestSlotDir().dir, STATIC_WORK_PROJECTION_FILE);
     if (availableMib === null || !Number.isFinite(availableMib)) unlinkSync(path);
     // W1-T15480: the publisher (the daemon, never a sandbox) names its own namespace, so a scanner can tell it is that root.
-    else writeAtomic(path, JSON.stringify({ availableBytes: Math.max(0, availableMib) * 1024 ** 2, atMs, publisher: self }), { mode: 0o644 });
+    else writeAtomic(path, JSON.stringify({ availableBytes: Math.max(0, availableMib) * 1024 ** 2, atMs, publisher: self,
+      ...(startRoomMib === undefined ? {} : { startRoomBytes: startRoomMib * 1024 ** 2 }) }), { mode: 0o644 });
   } catch { /* A missing shared directory leaves warm admission on its raw headroom, as before. */ }
 }
 
-function freshStaticWorkProjection(nowMs: number, dir: string): { availableBytes: number; atMs: number } | undefined {
+function freshStaticWorkProjection(nowMs: number, dir: string): { availableBytes: number; atMs: number; startRoomBytes?: number } | undefined {
   try {
-    const p = JSON.parse(readFileSync(join(dir, STATIC_WORK_PROJECTION_FILE), "utf8")) as { availableBytes?: unknown; atMs?: unknown };
+    const p = JSON.parse(readFileSync(join(dir, STATIC_WORK_PROJECTION_FILE), "utf8")) as { availableBytes?: unknown; atMs?: unknown; startRoomBytes?: unknown };
     if (typeof p.availableBytes !== "number" || !Number.isFinite(p.availableBytes) || typeof p.atMs !== "number" ||
       !Number.isFinite(p.atMs) || nowMs - p.atMs < 0 || nowMs - p.atMs > STATIC_WORK_PROJECTION_STALE_MS) return undefined;
-    return { availableBytes: p.availableBytes, atMs: p.atMs };
+    return { availableBytes: p.availableBytes, atMs: p.atMs,
+      ...(typeof p.startRoomBytes === "number" && Number.isFinite(p.startRoomBytes) ? { startRoomBytes: p.startRoomBytes } : {}) };
   } catch (error) {
     // An absent, malformed, stale, or unreadable shared snapshot leaves the pre-existing raw-headroom fallback in force.
     void error;
@@ -3210,7 +3760,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
   let unrecorded: string | undefined;
   const write = (admittedAt?: string): void => {
     const body: TestSlotHolder & { admittedAt?: string } = { pid, host: host(), bootId: bootId(), pidNs: pidNamespace(), startedAt: startedIso,
-      heartbeatAt: clock.iso(), label, processStart: testSlotProcessFacts(pid)?.start, memoryBytes: opts.memoryBytes, ...(admittedAt ? { admittedAt } : {}) };
+      heartbeatAt: clock.iso(), label, processStart: testSlotProcessFacts(pid)?.start, memoryBytes: opts.memoryBytes, ...(opts.holdsMerge ? { holdsMerge: true as const } : {}), ...(admittedAt ? { admittedAt } : {}) };
     const temp = join(dir, `.${ownName}.tmp`);
     // Exclusive, link-refusing creation: a foreign file or symlink already at this name is never written through.
     const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -3358,8 +3908,13 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     const uncharged = projection === undefined ? 0 : seen.counted.reduce((sum, held) => sum + (held.slot ||
       held.admittedAtMs === undefined || !Number.isFinite(held.admittedAtMs) || held.admittedAtMs > projection.atMs ? held.bytes : 0), 0);
     const projectedNeed = opts.memoryBytes + uncharged;
-    const projectedShort = projected !== undefined && projected < projectedNeed;
-    const beside = projected === undefined ? "" : `; projection ${mib(projected)} MiB after the workers' claims, ${mib(projectedNeed)} MiB needed of it`;
+    // W1-T18591: a merge check goes by the rule every start has. The margin for unmeasured things holds it only until a
+    // reading newer than its wait, and then it leaves the host reserve free. OBSERVED 2026-12-24 on the fleet host: that margin
+    // was 5.5 GiB in the median, so a check waited up to 20 minutes for 3.25 GiB while 9.1 GiB was free and starts went in.
+    const startRoom = opts.holdsMerge && projection !== undefined && projection.atMs > startedAt ? projection.startRoomBytes : undefined;
+    const roomAsStart = startRoom !== undefined && startRoom >= projectedNeed;
+    const projectedShort = projected !== undefined && projected < projectedNeed && !roomAsStart;
+    const beside = projected === undefined ? "" : `; projection ${mib(projected)} MiB after the workers' claims, ${mib(projectedNeed)} MiB needed of it${roomAsStart ? `, which the ${mib(startRoom)} MiB a start has holds` : ""}`;
     if (!projectedShort && (headroom === undefined || Number.isNaN(headroom))) return admit("open", "static admission OPEN: no memory reading on this host");
     if (projected !== undefined && !projectedShort && headroom! >= opts.memoryBytes) {
       return admit("admitted", `static admission by projection: ${mib(projected)} MiB holds ${mib(projectedNeed)} MiB for this stage and ${mib(uncharged)} MiB the projection has not charged; headroom ${mib(headroom!)} MiB${beside}`);

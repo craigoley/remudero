@@ -31,7 +31,7 @@ import { runAutomatedRetroSubprocess } from "#src/lib/retro-subprocess.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import {
   adoptChildWork, buildFixDispatchEnvelope, childWorkCount, childWorkHoldsReviewKey, childWorkLeftRunning, detachedSweepActionCount,
-  detachSweepAction, detachedActionInFlight, drainDetachedSweepActions, installDetachedWorkHost, readFixDispatchEnvelope, resetChildWork, reviewAdmissionBound, runFixDispatchChild, runSweep,
+  detachSweepAction, detachedActionInFlight, drainDetachedSweepActions, installDetachedWorkHost, readFixDispatchEnvelope, resetChildWork, reviewAdmissionBound, runFixDispatchChild, runSweep, runSweepLightPass,
   type BuildSweepEffectsDeps, type DetachedActionKind, type FixDispatchChildPorts, type FixDispatchEnvelope, type OpenPrView, type SweepDeps,
 } from "#src/lib/sweep.js";
 import type { SweepCommandHost } from "#src/cli/commands/sweep.js";
@@ -659,11 +659,11 @@ test("W1-T9114: the production host starts a review as a child only where the le
   try {
     const spawned: Array<{ taskId: string; lane?: string; work?: DetachedWorkSpec }> = [];
     const settled = Promise.resolve(result("A"));
-    let spawnOutcome: "started" | "unavailable" = "started";
+    let spawnOutcome: "started" | "unavailable" = "started", aborts = 0;
     const spawn = (async (input: { taskId: string; lane?: string; work?: DetachedWorkSpec }) => {
       spawned.push(input);
       return spawnOutcome === "started"
-        ? { started: true, runId: "work-review-A-9", dir: f.root, pid: 1, settled, abort: async () => ({}) }
+        ? { started: true, runId: "work-review-A-9", dir: f.root, pid: 1, settled, abort: async () => { aborts++; return {}; } }
         : { started: false, reason: "no engine tree has been built yet" };
     }) as unknown as typeof spawnRunChild;
     let probes = 0;
@@ -682,6 +682,8 @@ test("W1-T9114: the production host starts a review as a child only where the le
 
     const launched = await ask(host("on"));
     assert.equal(launched?.runId, "work-review-A-9");
+    await launched?.abort?.();
+    assert.equal(aborts, 1, "W1-T18330: the sweep can stop the review child it started");
     assert.equal(spawned.length, 1);
     assert.equal(spawned[0]!.lane, "review", "the child reserves on the review class");
     assert.deepEqual(spawned[0]!.work, { kind: "review", prNumber: 7, headSha: "h".repeat(40), reviewKey: "review-key-7",
@@ -928,14 +930,14 @@ test("W1-T9114: a review the sweep starts as a child is held by the registry and
       taskId: "W1-T9114", reviewState: "success", checksState: "green", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
       lastActivityAt: new Date().toISOString(),
     };
-    let finish!: () => void;
+    let finish!: () => void, aborts = 0;
     const settled = new Promise<RunResult>((resolve) => { finish = () => resolve(result("W1-T9114")); });
     const asked: Array<{ reviewKey: string; reviewAttemptId: string | undefined; prNumber: number }> = [];
     installDetachedWorkHost({
       hosts: new Set(["review"]), mode: () => "on",
       spawnReview: async ({ pr: asking, reviewKey, reviewAttemptId }) => {
         asked.push({ reviewKey, reviewAttemptId, prNumber: asking.prNumber });
-        return { runId: "work-review-W1-T9114-1", settled };
+        return { runId: "work-review-W1-T9114-1", settled, abort: async () => { aborts++; } };
       },
     });
 
@@ -953,6 +955,13 @@ test("W1-T9114: a review the sweep starts as a child is held by the registry and
     await effects.postReview!(pr, { kind: "discriminate-only", judgedHeadSha: "b".repeat(40) });
     assert.equal(asked.length, 1);
     assert.equal(gateCalls.length, 1);
+
+    // W1-T18330: the sweep keeps the child's own stop, so a pass whose list and live read name another head ends this review.
+    const moved: OpenPrView = { ...pr, headSha: "c".repeat(40), checksState: "pending" };
+    await runSweepLightPass([moved], { ledgerPath: deps.ledgerPath, runId: "SWEEP-CHILD", readLedger: () => [], readActiveWorkerCount: () => 0,
+      appendLine: () => {}, arm: () => {}, close: () => {}, dispatchFix: () => {}, escalate: () => {}, postReview: () => {},
+      readLiveStateAtAct: () => ({ ok: true, state: "OPEN", headSha: moved.headSha }) });
+    assert.equal(aborts, 1);
 
     // The child ends: slot and key are released, and the next pass re-admits the PR.
     finish();
@@ -1678,6 +1687,54 @@ test("W1-T17013: the fix run path reads the head's workflow runs fresh before a 
     await runDetachedWork(work, ctx, ports);
     assert.deepEqual(dispatched, [envelope.pr]);
     assert.ok(runReads.some((args) => args.join(" ").endsWith("page=2")), "every page is read");
+  } finally {
+    process.argv.splice(0, process.argv.length, ...argv);
+    f.cleanup();
+  }
+});
+
+test("W1-T17633: the fix run path admits a round while only the run that produced the red still runs", async () => {
+  const f = fixture();
+  const argv = [...process.argv];
+  process.argv.push("--repo-root", REPO_ROOT);
+  try {
+    const { runDetachedWork } = await import("#src/run-task.js");
+    const planPath = join(f.root, "tasks.yaml");
+    writeFileSync(planPath, JSON.stringify([{ id: FIX_TASK, title: "fix child fixture", repo: "remudero", type: "implement",
+      verify: "auto", depends_on: [], status: "queued", files: ["src/lib/sweep.ts"], design: "the original canonical design" }]));
+    const red = "2026-12-21T05:50:00Z";
+    const envelope = buildFixDispatchEnvelope(fixPr(), { unmetCriteria: [],
+      ciFailures: [{ name: "ci-shard (1/8)", conclusion: "FAILURE", logTail: "not ok 1", completedAt: "2026-12-21T05:41:00Z" },
+        { name: "ci-shard (2/8)", conclusion: "FAILURE", logTail: "not ok 2", completedAt: red }] }, {
+      fixKey: `${FIX_TASK}@${FIX_HEAD}`, decidedAtMs: 1,
+      planContextDigest: riskJudgePlanContextDigestFor(loadPlan(planPath))({ taskId: FIX_TASK }),
+    });
+    const work: DetachedWorkSpec = { kind: "fix-dispatch", prNumber: envelope.pr.prNumber, headSha: envelope.pr.headSha,
+      fixKey: envelope.fixKey, inputs: { envelope } };
+    const ctx = { taskId: FIX_TASK, runId: "work-fix-first-red-1" };
+    const dispatched: OpenPrView[] = [];
+    const live = (started?: string) => ({ workflow_runs: [{ path: ".github/workflows/ci.yml", head_sha: FIX_HEAD, status: "in_progress",
+      ...(started === undefined ? {} : { run_started_at: started }) }] });
+    let runs: unknown = live("2026-12-21T05:30:00Z");
+    const github = fakeGitHub({ findMergedByTrailer: () => null, listMergedHeadBranches: () => [], listOpenHeadBranches: () => [] });
+    const ports = {
+      planPath, planSnapshot: () => ({ plan: loadPlan(planPath), staleDispatch: false }),
+      config: { root: f.root, claudeBin: "/bin/true" } as Config, github, hold: () => undefined, log: f.log,
+      claimFixAdmission: () => ({ admitted: true as const }),
+      readPr: async () => ({ state: "OPEN", mergedAt: null, headRefOid: FIX_HEAD }),
+      readCiRuns: async () => runs,
+      dispatcher: () => ({ dispatchFix: async (pr: OpenPrView) => { dispatched.push(pr); } }),
+    };
+    // The run that produced the red began before its newest failure completed: its other jobs decide nothing about those.
+    await runDetachedWork(work, ctx, ports);
+    assert.deepEqual(dispatched, [envelope.pr], "the first red admits the round");
+    // The remaining refusals still fire: a rerun (its attempt restarts run_started_at after the red), a run started at
+    // the red's own second is not, and a live run with no readable start time counts as live.
+    for (const later of [live("2026-12-21T05:52:00Z"), live(undefined), live("not a time")]) {
+      runs = later;
+      await assert.rejects(runDetachedWork(work, ctx, ports), /a CI run for 9c0fa1b0aa is queued or in progress/);
+    }
+    assert.equal(dispatched.length, 1, "no round while a later run is live");
   } finally {
     process.argv.splice(0, process.argv.length, ...argv);
     f.cleanup();

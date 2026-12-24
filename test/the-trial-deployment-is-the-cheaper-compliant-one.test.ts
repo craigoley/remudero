@@ -10,9 +10,9 @@
  *     inbox_draft       259,181        452         2,207     nano,    2.83x
  *     escalation judge      446        177           993     gpt-oss, 2.40x
  *
- * So `balanced` (large-context lanes) still leads with nano and `economy` (short-prompt, high-volume
- * lanes such as the zero-tool judges) now leads with gpt-oss. Whether either model's OUTPUT is
- * better remains W1-T3570's measured trial to decide, not this suite's.
+ * So `balanced` (large-context lanes) led with nano and `economy` (short-prompt, high-volume
+ * lanes such as the zero-tool judges) led with gpt-oss. W1-T17479 then took nano off both rows before
+ * Azure retires it (2027-02-09), so gpt-oss-120b now leads both; nano keeps its price rows.
  *
  * The fallback assertions matter as much as the leading ones: each row keeps BOTH deployments, so a
  * deployment that stops answering degrades the lane instead of killing it — and a test that only
@@ -67,29 +67,26 @@ test("the openweight ladder leads each row with the deployment measured cheaper 
 
   // W1-T3614: the LEAD differs by capability because the winner differs by input:output ratio.
   // economy = short-prompt, high-volume (the zero-tool judges); balanced = large-context lanes.
-  const leadFor = { economy: OSS, balanced: NANO } as const;
+  // W1-T17479: nano left both rows before its Azure retirement, so gpt-oss-120b leads both.
+  const leadFor = { economy: OSS, balanced: OSS } as const;
 
   for (const capability of ["economy", "balanced"] as const) {
     for (const effort of ["low", "medium", "high"] as const) {
       const row = rows[capability]?.[effort];
       const lead = leadFor[capability];
-      const trail = lead === NANO ? OSS : NANO;
+      const trail = LUNA;
       assert.ok(Array.isArray(row), `${capability}.${effort} must be an ordered candidate list`);
       assert.equal(row[0], lead, `${capability}.${effort} must LEAD with the deployment measured cheaper for its prompt shape`);
       // THE FALLBACK ARMS. Without these, deleting a trailing deployment would pass — and that is
       // the regression that turns a bad deployment day into a dead lane rather than a degraded one.
       assert.ok(row.includes(trail), `${capability}.${effort} must keep ${trail} reachable as a fallback`);
       assert.ok(row.indexOf(lead) < row.indexOf(trail), "the measured-cheaper deployment must be preferred, not merely present");
-      assert.ok(row.includes(LUNA), `${capability}.${effort} must keep Luna available to the cash squeeze selector`);
+      assert.equal(row.includes(NANO), false, `${capability}.${effort} must not list the retiring ${NANO}`);
       if (capability === "balanced") {
         assert.ok(row.indexOf(LUNA) < row.indexOf("gpt-6.1-sol"), "cheap Luna must precede the Sol cash fallback");
       }
     }
   }
-
-  // AND THE TWO ROWS MUST GENUINELY DIVERGE, or this test would pass on a table that had collapsed
-  // back to one lead everywhere — the exact regression the measurement above argues against.
-  assert.notEqual(rows.economy?.low?.[0], rows.balanced?.low?.[0], "economy and balanced must not share a lead");
 
   // FRONTIER (measured 2026-09-16) LEADS WITH gpt-6-luna: it is on this row for capability alone
   // (5x nano on both cost axes), and gpt-oss-120b trails as the fallback rather than being dropped
@@ -104,7 +101,7 @@ test("the openweight ladder leads each row with the deployment measured cheaper 
   // about YAML that nothing reads.
   const capabilities = { openweight: rows } as never;
   assert.equal(openWeightCandidatesForCapability(capabilities, "economy", "low")[0], OSS);
-  assert.equal(openWeightCandidatesForCapability(capabilities, "balanced", "high")[0], NANO);
+  assert.equal(openWeightCandidatesForCapability(capabilities, "balanced", "high")[0], OSS);
   assert.deepEqual(openWeightCandidatesForCapability(capabilities, "frontier", "medium"), [LUNA, TERRA]);
 });
 
@@ -201,14 +198,14 @@ test("the code fallback and the mounts ladder name one leading deployment", () =
 
   // The divergence this guards is DIRECTIONAL: if they disagreed, the tableless checkout would route
   // the DEARER deployment while the configured fleet routed the cheaper, and nothing would say so.
-  // W1-T3614: economy's lead is gpt-oss (short prompts), balanced's is nano (large context). Both
-  // are pinned here so a tableless checkout cannot quietly adopt a single lead for every capability.
+  // W1-T17479: economy and balanced both lead with gpt-oss now that nano has left the ladder. Both
+  // are pinned here so a tableless checkout cannot quietly adopt a different lead from the table.
   // frontier's lead is gpt-6-luna, which replaced gpt-5-mini outright (cheaper on both
   // axes, 0 reasoning tokens where mini spent 64 of 76). gpt-6.1-terra is the ESCALATION behind it,
   // at 10x luna, reached only when luna is unavailable.
   assert.equal(openWeightCandidatesForCapability(undefined, "economy", "low")[0], OSS);
-  assert.ok(openWeightCandidatesForCapability(undefined, "economy", "low").includes(NANO), "the fallback keeps gpt-5-nano reachable too");
+  assert.equal(openWeightCandidatesForCapability(undefined, "economy", "low").includes(NANO), false, "the fallback drops gpt-5-nano too");
   assert.ok(openWeightCandidatesForCapability(undefined, "economy", "low").includes(LUNA), "the fallback keeps Luna reachable for a cash squeeze too");
-  assert.equal(openWeightCandidatesForCapability(undefined, "balanced", "high")[0], NANO);
+  assert.equal(openWeightCandidatesForCapability(undefined, "balanced", "high")[0], OSS);
   assert.deepEqual(openWeightCandidatesForCapability(undefined, "frontier", "high"), [LUNA, TERRA]);
 });

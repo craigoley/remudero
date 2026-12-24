@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, opendirSync, readFileSync, statfsSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readFileSync, statfsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -70,9 +70,16 @@ export function privateTmpSample(
 /** Compatibility for callers that explicitly request only the byte value. */
 export function privateTmpBytes(...args: Parameters<typeof privateTmpSample>): number { return privateTmpSample(...args).bytes; }
 
+/** The cache folder the installed tsx writes: tsx-cache-<uid> after 4.23.15, tsx-<uid> up to it.
+ * The newer name wins whenever anything sits there, so a symlink stays an unknown reading. */
+export function tsxCacheRoot(base = tmpdir(), uid = process.geteuid?.() ?? 0): string {
+  const current = join(base, `tsx-cache-${uid}`);
+  return lstatSync(current, { throwIfNoEntry: false }) ? current : join(base, `tsx-${uid}`);
+}
+
 /** Enumerate only this uid's tsx cache. A partial or symlinked tree is unknown, never a smaller total. */
 export function compileCacheSize(
-  root = join(tmpdir(), `tsx-${process.geteuid?.() ?? 0}`), maxEntries = 10_000, now = () => performance.now(),
+  root = tsxCacheRoot(), maxEntries = 10_000, now = () => performance.now(),
   platform: NodeJS.Platform = process.platform,
 ): CacheSize {
   if (platform !== "linux") throw Error("cache measurement requires Linux descriptor-backed directories");

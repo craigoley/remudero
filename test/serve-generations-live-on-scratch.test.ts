@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js"; // W1-T14646: host switch seams at dead paths
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const GENS_DEST = "/home/node/rmd-serve-gens";
@@ -55,7 +56,7 @@ function dryRunServe(h: Host, env: Record<string, string> = {}): { status: numbe
   const r = spawnSync("bash", [join(REPO_ROOT, "deploy", "serve-container.sh"), "--dry-run"], {
     cwd: REPO_ROOT,
     encoding: "utf8",
-    env: {
+    env: { ...deadHostSwitchEnv(),
       ...base, ...h.env,
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       HOME: h.root,

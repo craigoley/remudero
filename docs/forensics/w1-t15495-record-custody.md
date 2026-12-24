@@ -11,6 +11,27 @@ connector fetches at the pinned revision were performed here. No fresh fetch
 or behind-count measurement was performed, so this is not a claim about the
 latest remote main or the installed host's current cleanup eligibility.
 
+## W1-T16561 task record location
+
+- W1-T16561-record-path-result: recovered in `craigoley/remudero-ops` at `plan/tasks.d/W1-T16561-custody-check-for-a-triage-incident-record-that-exists-only-in-its-workt.yaml`
+- W1-T16561-report-path: docs/forensics/w1-t15495-record-custody.md
+
+At public revision `6274460de230671c4a290aff2687d58ed2b55580`, a search
+of `plan/tasks.yaml` and `plan/tasks.d/` found no W1-T16561 entry and did
+find the W1-T10000 control. The
+[pinned ops shard](https://github.com/craigoley/remudero-ops/blob/1ab97c92c9e1b47f40829192b01f3aadf2af4d8e/plan/tasks.d/W1-T16561-custody-check-for-a-triage-incident-record-that-exists-only-in-its-workt.yaml)
+contains `id: W1-T16561` in blob `49ebb1d0d5935a82b97dbd38877e9d3ae0e46625`.
+The same path and ID were verified at the merge commit of
+[ops filing PR #3767](https://github.com/craigoley/remudero-ops/pull/3767).
+
+The shard lists this report as its deliverable.
+[Public PR #22295](https://github.com/craigoley/remudero/pull/22295)
+published it in merge commit `3c2e9e61a1563dafd47fc81c61312ac93479d49e`,
+which carries the `Remudero-Task: W1-T16561` trailer. The report had blob
+`54eaf1f6c8854307c52e9a69ae8f577dc8235656` at both that merge and the
+inspected public revision. The original W1-T15495 record and its alleged
+worktree-only artifact remain unresolved.
+
 ## Identity and premise
 
 The local search, before creating this note, was:

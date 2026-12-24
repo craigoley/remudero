@@ -31,7 +31,7 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { loadConfig, type Config } from "./config.js";
 import { cashDeploymentEndpoint } from "./config-schema.js";
-import { withTempDir } from "./tmp.js";
+import { removeOwnedTree, withTempDir } from "./tmp.js";
 import { verifyReviewerCaseEvidence } from "./review-finding-evidence.js";
 import { CASH_RESPONSES_DEPLOYMENTS, CashResponsesConversation } from "./cash-responses.js";
 import { OPENWEIGHT_MAX_COMPLETION_TOKENS, OPENWEIGHT_OUTPUT_CONTRACT, codexNotionalCostUsd, openWeightReservationUsd,
@@ -549,6 +549,7 @@ export function sealedReviewer(input: SealedReviewerInput): (arm: BlindedReviewI
     const files = snapshotFiles(source, arm.headSha).sort((a, b) => a.path.localeCompare(b.path));
     const cwd = join(root, "snapshot");
     mkdirSync(cwd);
+    let failed = false;
     try {
       for (const file of files) {
         const path = join(cwd, file.path);
@@ -582,7 +583,16 @@ export function sealedReviewer(input: SealedReviewerInput): (arm: BlindedReviewI
         servedEffort: result.effort === "unknown" ? undefined : result.effort,
         assignmentId: randomUUID(), observedStack: actualStack, billingMode: "api", costUsd: result.costUsd,
         elapsedMs: result.workerDurationMs, inputTokens: result.tokens.input, outputTokens: result.tokens.output };
-    } finally { thawSnapshot(cwd); }
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      thawSnapshot(cwd);
+      // W1-T4956: a paid snapshot left on disk is withheld. withTempDir never throws on cleanup
+      // (W1-T17356), so the arm removes its own snapshot and names the failure as its error.
+      const removal = removeOwnedTree(cwd);
+      if (!removal.ok && !failed) throw new Error("reviewer-snapshot-cleanup-failed");
+    }
   }).catch((error: unknown) => {
     const reason = error instanceof Error ? error.message : String(error);
     const named = new Error(reason);

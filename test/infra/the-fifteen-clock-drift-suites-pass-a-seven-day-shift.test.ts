@@ -69,7 +69,7 @@ const DRIFTING: readonly { file: string; tests: readonly string[]; bash4?: reado
     "W1-T13709 criterion 2: a stale served generation uses the hook's own read and keeps its source",
   ] },
   { file: "test/dispatch/product-plan-operation.test.ts", tests: [
-    "W1-T10823: the real CLI launcher correlates the native plan brief across distinct PIDs",
+    "W1-T10823: the real CLI launcher correlates the native plan brief",
     "W1-T13875: a nonzero child exit preserves an opened proposal across resumes",
     "W1-T13875: a resume of a refused hand-off reads no ledger evidence after keeping a proposal recovered from nonadjacent compacted rotations",
   ] },

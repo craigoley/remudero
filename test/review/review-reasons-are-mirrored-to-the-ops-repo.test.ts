@@ -235,6 +235,8 @@ test("W1-T15465 criterion 3: invariant:mirror-changes-nothing — no status, com
       assert.deepEqual(live.destination(), { off: `${join(dir, "plan-destination.json")}: not valid JSON` });
       writeFileSync(join(dir, "plan-destination.json"), JSON.stringify({ repository: "acme/remudero-ops", kinds: ["task"] }));
       assert.deepEqual(live.destination(), { owner: "acme", repo: "remudero-ops" });
+      assert.deepEqual(daemonLog.splice(0).map(([step, extra]) => [step, extra.reader]), [["private_records.off", "review-reasons"], ["private_records.off", "review-reasons"]],
+        "each reason it was off for is one row (W1-T18390)");
       assert.deepEqual(await live.api(["api", "repos/acme/remudero-ops"]), { private: true });
       assert.deepEqual(calls, [["api", "repos/acme/remudero-ops"]]);
       live.log({ step: REVIEW_REASONS_MIRRORED_STEP, pr_number: 41, at: "2026-12-01T10:00:00.000Z" });

@@ -342,12 +342,20 @@ export function recordCostAnomalies(
 // not by task" (this task's own design note i).
 const ANOMALY_INCIDENT_KIND = "anomaly";
 
-function incidentEventLine(input: { runId: string; name: string; message: string }): LedgerLine {
+/** W1-T14647: each sentinel's catalog template (incident-templates.ts). The row's own `fingerprint` stays the class
+ *  hash below; the SRE lane groups by the template instead. */
+const ANOMALY_INCIDENT_TEMPLATE_IDS = {
+  cost: "anomaly.cost",
+  running_long: "anomaly.running-long",
+} as const;
+
+function incidentEventLine(input: { sentinel: keyof typeof ANOMALY_INCIDENT_TEMPLATE_IDS; runId: string; name: string; message: string }): LedgerLine {
   const fingerprint = createHash("sha256").update(`${ANOMALY_INCIDENT_KIND}\u0000${input.name}`, "utf8").digest("hex");
   return {
     run_id: `INCIDENT-${input.runId}`,
     task_id: "INCIDENT",
     step: "incident.event",
+    template_id: ANOMALY_INCIDENT_TEMPLATE_IDS[input.sentinel],
     fingerprint,
     source: "daemon",
     kind: ANOMALY_INCIDENT_KIND,
@@ -360,13 +368,13 @@ function incidentEventLine(input: { runId: string; name: string; message: string
  *  a NEW `cost.anomaly` finding earns: `name` carries only the task CLASS, so two findings in the
  *  same class fingerprint identically no matter which run/task each names. */
 export function costAnomalyIncidentEvent(finding: CostAnomalyFinding): LedgerLine {
+  const excluded = finding.excludedCount !== undefined ? `, excluded=${finding.excludedCount}` : "";
   return incidentEventLine({
+    sentinel: "cost",
     runId: finding.runId,
     name: `cost.anomaly:${finding.taskClass}`,
-    message:
-      `task ${finding.taskId} (run ${finding.runId}) cost $${finding.costUsd} against class ` +
-      `"${finding.taskClass}"'s median $${finding.medianCostUsd} (×${finding.multiplier}, n=${finding.sampleSize}` +
-      `${finding.excludedCount !== undefined ? `, excluded=${finding.excludedCount}` : ""})`,
+    // W1-T14647: one source line, so incident-templates.ts quotes it whole.
+    message: `task ${finding.taskId} (run ${finding.runId}) cost $${finding.costUsd} against class "${finding.taskClass}"'s median $${finding.medianCostUsd} (×${finding.multiplier}, n=${finding.sampleSize}${excluded})`,
   });
 }
 
@@ -555,13 +563,13 @@ export function recordRunningLong(
 /** Build (never write) the one incident event a NEW `run.running_long` finding earns — same
  *  class-grouped fingerprint discipline as {@link costAnomalyIncidentEvent}. */
 export function runningLongIncidentEvent(finding: RunningLongFinding): LedgerLine {
+  const excluded = finding.excludedCount !== undefined ? `, excluded=${finding.excludedCount}` : "";
   return incidentEventLine({
+    sentinel: "running_long",
     runId: finding.runId,
     name: `run.running_long:${finding.taskClass}`,
-    message:
-      `task ${finding.taskId} (run ${finding.runId}) has run ${finding.elapsedMs}ms against class ` +
-      `"${finding.taskClass}"'s median ${finding.medianMs}ms (×${finding.multiplier}, n=${finding.sampleSize}` +
-      `${finding.excludedCount !== undefined ? `, excluded=${finding.excludedCount}` : ""})`,
+    // W1-T14647: one source line, so incident-templates.ts quotes it whole.
+    message: `task ${finding.taskId} (run ${finding.runId}) has run ${finding.elapsedMs}ms against class "${finding.taskClass}"'s median ${finding.medianMs}ms (×${finding.multiplier}, n=${finding.sampleSize}${excluded})`,
   });
 }
 

@@ -9,6 +9,7 @@ import { runServePolicyCycle } from "#src/lib/serve-policy-convergence.js";
 import { createClaudeFleetLoginStagingDir, replaceClaudeFleetCredential } from "#src/lib/worker-home.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js"; // W1-T14646: host switch seams at dead paths
 
 const DEST = "/home/node/.claude/fleet-auth";
 
@@ -36,7 +37,7 @@ case "$*" in
 esac
 `, { mode: 0o755 });
   writeFileSync(join(bin, "az"), "#!/bin/sh\nexit 91\n", { mode: 0o755 });
-  const env: NodeJS.ProcessEnv = {
+  const env: NodeJS.ProcessEnv = { ...deadHostSwitchEnv(),
     PATH: `${bin}:${process.env.PATH}`, HOME: home, GH_TOKEN: "fixture-only",
     RMD_STATE_DIR: state, RMD_SERVE_REPO_DIR: join(root, "serve-repo"),
     RMD_SERVE_DOCKERENV_PATH: join(root, "no-dockerenv"), RMD_SERVE_SUPERVISOR: "off",

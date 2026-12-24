@@ -103,6 +103,43 @@ if [ -z "${RMD_HEARTBEAT_LOCK_HELD:-}" ]; then
   fi
 fi
 
+# W1-T17939: a short disk starts every store's own cleanup now (scripts/disk-relief.mjs), not at the janitor's next
+# six-hour pass. It runs before the beat, because a full disk fails the beat. On a disk with room this is one `df`.
+# The cleanup is detached, at the lowest priority, and closes the inherited lock descriptor, or it would hold back
+# every beat until it ends. Only on a host with the data disk, and in a test only through the seam.
+RELIEF_DISK="${RMD_HEARTBEAT_DATA_DISK:-/mnt/rmd}"
+RELIEF_TOOL="${RMD_HEARTBEAT_RELIEF_TOOL:-}"
+if [ -z "$RELIEF_TOOL" ] && [ -z "${NODE_TEST_CONTEXT:-}" ] && [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
+  RELIEF_TOOL="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/disk-relief.mjs"
+fi
+if [ -n "$RELIEF_TOOL" ] && [ -d "$RELIEF_DISK" ] && [ "$(uname -s 2>/dev/null)" = "Linux" ] && command -v node >/dev/null 2>&1; then
+  RELIEF_USED_PCT="$(df -Pk / "$RELIEF_DISK" 2>/dev/null | awk 'NR>1 {sub(/%/, "", $5); if ($5+0 > m) m=$5+0} END {print m+0}')"
+  # W1-T18034: since when a disk is short, for the beat's verdict on the cleanup. A `df` that read nothing changes nothing.
+  # The cleanup starts at SHORT_PCT of scripts/disk-relief.mjs; the clock of the verdict still starts at 80%.
+  RELIEF_SINCE_FILE="${RMD_ROOT}/state/disk-relief-short-since"
+  RELIEF_START=""
+  if [ "${RELIEF_USED_PCT:-0}" -ge "${RMD_HEARTBEAT_RELIEF_PCT:-80}" ]; then
+    [ -s "$RELIEF_SINCE_FILE" ] || date -u +%s >"$RELIEF_SINCE_FILE" 2>/dev/null || true
+  elif [ "${RELIEF_USED_PCT:-0}" -gt 0 ]; then
+    rm -f "$RELIEF_SINCE_FILE"
+  fi
+  if [ "${RELIEF_USED_PCT:-0}" -ge "${RMD_HEARTBEAT_RELIEF_PCT:-76}" ]; then
+    RELIEF_START=1
+  elif [ "${RELIEF_USED_PCT:-0}" -gt 0 ]; then
+    # W1-T18131: a cleanup that left a disk above its goal goes on below the start mark; the tool ends it at the goal.
+    grep -q '"unfinished":\["' "${RMD_ROOT}/state/disk-relief-last.json" 2>/dev/null && RELIEF_START=1
+  fi
+  if [ -n "$RELIEF_START" ]; then
+    (
+      for fd in /proc/self/fd/*; do
+        fd="${fd##*/}"
+        [ "$fd" -le 2 ] || [ "$fd" -eq 255 ] || eval "exec ${fd}>&-" # 255 is bash's own, closed by exec
+      done
+      RMD_ROOT="$RMD_ROOT" RMD_DISK_RELIEF_BASE="$RELIEF_DISK" exec setsid nice -n 19 node --no-warnings "$RELIEF_TOOL"
+    ) </dev/null >"${RMD_ROOT}/state/disk-relief.log" 2>&1 &
+  fi
+fi
+
 # Try GNU date, then BSD date. An unparseable timestamp has unknown age.
 epoch_of() {
   local iso="$1" out
@@ -1827,6 +1864,27 @@ if [ -f "$BACKUP_RECEIPT" ]; then
   esac
 fi
 
+# W1-T18034: whether the cleanup of a short disk works. Empty where no cleanup runs, which says nothing.
+RELIEF_VERDICT=""
+if [ "${RELIEF_USED_PCT:-0}" -gt 0 ]; then
+  RELIEF_VERDICT=ok
+  RELIEF_SINCE="$(grep -oE '^[0-9]+$' "$RELIEF_SINCE_FILE" 2>/dev/null)"
+  if [ -n "$RELIEF_SINCE" ]; then
+    RELIEF_LAST="$(cat "${RMD_ROOT}/state/disk-relief-last.json" 2>/dev/null)"
+    RELIEF_LAST_MS="$(printf '%s' "$RELIEF_LAST" | sed -nE 's/.*"at_ms":([0-9]+).*/\1/p')"
+    RELIEF_SHORT_S=$((NOW_EPOCH - RELIEF_SINCE))
+    RELIEF_IDLE_S=$((NOW_EPOCH - ${RELIEF_LAST_MS:-0} / 1000))
+    RELIEF_SAID="$(printf '%s' "$RELIEF_LAST" | sed -nE 's/.*"verdict":"([^"]*)".*/\1/p')"
+    if [ "$RELIEF_SHORT_S" -ge 10800 ] && [ "$RELIEF_IDLE_S" -ge 10800 ]; then
+      RELIEF_VERDICT="STALE: a disk has been short for $(human_age "$RELIEF_SHORT_S") and no cleanup pass has ended for 3 hours"
+    elif [ "${RELIEF_SAID#FAILED}" != "$RELIEF_SAID" ]; then
+      RELIEF_VERDICT="$RELIEF_SAID"
+    elif [ "$RELIEF_SHORT_S" -ge 21600 ]; then
+      RELIEF_VERDICT="FAILED: a disk has been short for $(human_age "$RELIEF_SHORT_S") although the cleanup runs"
+    fi
+  fi
+fi
+
 SPOOL_DIR="${RMD_ROOT}/state/escalation-spool"
 SPOOL_PENDING=0
 SPOOL_OLDEST_TS=""
@@ -2238,6 +2296,7 @@ acr_login_registry=${ACR_LOGIN_REGISTRY}
 backup_verdict=${BACKUP_VERDICT}
 backup_ts=${BACKUP_TS}
 backup_offhost=${BACKUP_OFFHOST}
+disk_relief_verdict=${RELIEF_VERDICT}
 EOF
 )"
 
@@ -2450,6 +2509,14 @@ if [ "$CONSUMER_PROBE" = "walked" ]; then
   CONSUMER_MOUNTS="$("$CONSUMER_RUNTIME" inspect "${RMD_HEARTBEAT_CONTAINER:-remudero-daemon}" \
     --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' 2>/dev/null)" || CONSUMER_MOUNTS=""
   LIVE_TMP="$(live_consumer_path "${RMD_ROOT}/tmp" /home/node/Remudero/tmp)"
+  if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+    DATA_DISK="${RMD_HEARTBEAT_DATA_DISK:-/mnt/rmd}"
+    consumer_kb compiled_builds "$DATA_DISK"/*/child-entries
+    consumer_kb codex_home "$DATA_DISK"/agent-codex*
+    consumer_kb state_backups "$DATA_DISK"/*/state-backups
+    consumer_kb review_trees "$DATA_DISK"/*/state/engines/worktrees
+    consumer_kb state_cache "$DATA_DISK"/*/state/cache
+  fi
   consumer_kb worktrees "$(live_consumer_path "${RMD_ROOT}/worktrees" /home/node/Remudero/worktrees)"
   consumer_kb state "${RMD_ROOT}/state"
   if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
@@ -2477,7 +2544,7 @@ if [ "$CONSUMER_PROBE" = "walked" ]; then
   # The host's own /tmp, beside $TMPDIR. RMD_HEARTBEAT_SYSTEM_TMP is the fixtures' seam: without it a
   # fixture walks the real /tmp, and a busy CI runner's thousands of rmd-* dirs slow every beat.
   for temp_root in "$CONSUMER_TMP" "${RMD_HEARTBEAT_SYSTEM_TMP:-/tmp}" /mnt/scratch/tmp; do
-    for temp_path in "$temp_root"/tsx-[0-9]*; do
+    for temp_path in "$temp_root"/tsx-[0-9]* "$temp_root"/tsx-cache-[0-9]*; do
       [ -d "$temp_path" ] && TSX_CACHE_PATHS+=("$temp_path")
     done
     for temp_path in "$temp_root"/rmd-* "$temp_root"/remudero-*; do

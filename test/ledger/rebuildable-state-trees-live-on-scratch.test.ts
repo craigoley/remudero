@@ -13,6 +13,7 @@ import { test } from "node:test";
 
 import { STATE_BACKUP_EXCLUDED_RELPATHS } from "#src/lib/ledger.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js"; // W1-T14646: host switch seams at dead paths
 
 const LIB = join(REPO_ROOT, "deploy", "scratch-mounts.sh");
 const TREES = ["proof-dependency-seeds", "daemon-slots"];
@@ -50,7 +51,7 @@ exit 1
   chmodSync(join(bin, "docker"), 0o755);
   return {
     root, scratch, state, bin,
-    env: {
+    env: { ...deadHostSwitchEnv(),
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       RMD_SCRATCH_ROOT: scratch,
       RMD_SCRATCH_MOUNTS_FILE: join(root, "mounts"),

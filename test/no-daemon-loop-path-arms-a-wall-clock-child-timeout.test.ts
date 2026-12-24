@@ -21,6 +21,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { loopReachable, topLevelFunctions, type Fn } from "./helpers/daemon-loop-walk.js";
+import { directLoopBoundedSites, LOOP_CHILD_REMEDY } from "#test/helpers/loop-child-remedy.js";
 
 /** Loop-reachable functions that still arm a wall-clock bound on an async child, with their count. EMPTY since
  *  W1-T9651: every site routes through src/lib/loop-bounded-child.ts. A new name is refused. */
@@ -160,9 +161,9 @@ function refusals(fns: Fn[], baseline: Readonly<Record<string, number>>): string
     const count = reach.has(name) ? pop.get(name) ?? 0 : 0;
     const row = Object.hasOwn(baseline, name) ? baseline[name]! : undefined;
     if (row === undefined) {
-      out.push(`${name} arms ${count} wall-clock bound(s) on an async child and is reachable from the daemon loop (daemonCommand) — bound it with execFileLoopBounded or boundChildByLoopTime (src/lib/loop-bounded-child.ts)`);
+      out.push(`${name} arms ${count} wall-clock bound(s) on an async child and is reachable from the daemon loop (daemonCommand) — ${LOOP_CHILD_REMEDY}`);
     } else if (count > row) {
-      out.push(`${name} arms ${count} wall-clock bound(s) on an async child, above its WALL_CLOCK_CHILD_LOOP_BASELINE row of ${row} — bound it with src/lib/loop-bounded-child.ts`);
+      out.push(`${name} arms ${count} wall-clock bound(s) on an async child, above its WALL_CLOCK_CHILD_LOOP_BASELINE row of ${row} — ${LOOP_CHILD_REMEDY}`);
     } else if (count < row) {
       out.push(count === 0
         ? `${name} arms 0 wall-clock bound(s) < row ${row} — delete the \`${name}\` row from WALL_CLOCK_CHILD_LOOP_BASELINE (${BASELINE_FILE}) in this PR`
@@ -211,6 +212,7 @@ test("W1-T9651: the census names a daemon-reachable async child call that arms a
   for (const body of [
     '  await execFileLoopBounded("git", ["status"], { encoding: "utf8", timeout: 1000 });',
     '  const c = spawn("git", ["fetch"]); boundChildByLoopTime(c, 1000);',
+    '  await execFileRouted("git", ["status"], { encoding: "utf8", timeout: 1000 });',
   ]) {
     assert.equal(wallClockChildArms({ name: "x", file: "x", body }, ["execFile", "spawn", "fork"]), 0, body);
   }
@@ -295,4 +297,42 @@ test("W1-T9703: the census names an AbortController-plus-timer kill of a daemon-
   ]) {
     assert.equal(wallClockChildArms({ name: "x", file: "x", body }, childNames), 0, body);
   }
+});
+
+/** The W1-T9651 control's planted call, appended to sweepLandingSteps (a function the daemon loop reaches). */
+const PLANTED_TIMEOUT_CALL = '  execFile("git", ["status"], { timeout: 1000 }, cb);';
+
+function plantInSweep(fns: Fn[], line: string): Fn[] {
+  return fns.map((f) => (f.name === "sweepLandingSteps" ? { ...f, body: f.body + "\n" + line } : f));
+}
+
+test("W1-T17489 criterion 1: a planted daemon-reachable execFile timeout is refused with execFileRouted (src/lib/spawn-helper.ts) named as the remedy", () => {
+  const fns = topLevelFunctions({ objectLiterals: true });
+  const named = refusals(plantInSweep(fns, PLANTED_TIMEOUT_CALL), WALL_CLOCK_CHILD_LOOP_BASELINE);
+  assert.equal(named.length, 1, named.join("\n"));
+  assert.match(named[0]!, /^sweepLandingSteps arms 1 wall-clock bound\(s\) on an async child and is reachable from the daemon loop/);
+  assert.ok(named[0]!.includes("route it through execFileRouted (src/lib/spawn-helper.ts)"), `the refusal names the spawn helper first: ${named[0]}`);
+  assert.ok(named[0]!.endsWith(LOOP_CHILD_REMEDY), `the refusal ends with the shared remedy: ${named[0]}`);
+  // The count-above-row refusal names the same remedy.
+  const above = refusals(plantInSweep(fns, PLANTED_TIMEOUT_CALL), { sweepLandingSteps: 0 });
+  assert.equal(above.length, 1, above.join("\n"));
+  assert.match(above[0]!, /above its WALL_CLOCK_CHILD_LOOP_BASELINE row of 0 — route it through execFileRouted \(src\/lib\/spawn-helper\.ts\)/);
+});
+
+test("W1-T17489 criterion 2: census-remedies-agree — the first remedy named arms 0 wall-clock bounds and leaves no direct site, while execFileLoopBounded is a direct site", () => {
+  const first = /^route it through (\w+) \(/.exec(LOOP_CHILD_REMEDY)?.[1];
+  assert.equal(first, "execFileRouted", "the remedy names the spawn helper's routed call first");
+  const childNames = ["execFile", "spawn", "fork"];
+
+  // The planted site rewritten to the first named remedy: no wall-clock bound, and no direct loop-bounded site.
+  const routed = PLANTED_TIMEOUT_CALL.replace(/^ {2}execFile\(("git", \["status"\], \{ timeout: 1000 \}), cb\);$/, `  await ${first}($1);`);
+  assert.equal(routed, '  await execFileRouted("git", ["status"], { timeout: 1000 });');
+  assert.equal(wallClockChildArms({ name: "sweepLandingSteps", file: "src/lib/new-caller.ts", body: routed }, childNames), 0, routed);
+  assert.deepEqual(directLoopBoundedSites("src/lib/new-caller.ts", routed), [], "the W1-T11369 detector finds no direct site in the routed call");
+  const fns = topLevelFunctions({ objectLiterals: true });
+  assert.deepEqual(refusals(plantInSweep(fns, routed), WALL_CLOCK_CHILD_LOOP_BASELINE), [], "the routed call is accepted by the wall-clock census");
+
+  // The same site rewritten to execFileLoopBounded: the W1-T11369 detector catches exactly that line.
+  const direct = routed.replace(first, "execFileLoopBounded");
+  assert.deepEqual(directLoopBoundedSites("src/lib/new-caller.ts", direct), [{ file: "src/lib/new-caller.ts", line: 1 }]);
 });

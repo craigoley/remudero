@@ -131,7 +131,7 @@ test("test/a-fix-round-checks-its-edits-from-a-harness-git-snapshot.test.ts: no 
   const reachArgs = ["--test", "--test-reporter=tap", "--import", "tsx"];
   const clean = run(REACH, reachArgs, f.env);
   assert.equal(clean.status, 0, clean.text);
-  assert.match(clean.text, /^# tests 8$/m);
+  assert.match(clean.text, /^# tests 10$/m);
   writeFileSync(join(f.root, "test/new.test.ts"), IMPORT_CLI);
   const refused = run(REACH, reachArgs, f.env);
   assert.equal(refused.status, 1, refused.text);
@@ -507,6 +507,7 @@ async function productionCensusCaller(t: TestContext, competingOwner: boolean | 
   writeFileSync(join(repo.dir, "plan/tasks.yaml"), planText);
   // The real proof sandbox sees only its checkout and dependencies. Carry the unchanged suite
   // and its local import closure into the fixture, rather than reaching outside that sandbox.
+  // @census-closure: none — the copy follows every import as it is, so a changed import cannot change the answer.
   const copied = new Set<string>(["src/run-task.ts"]);
   const copyTrusted = (path: string) => {
     if (copied.has(path)) return;

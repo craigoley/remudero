@@ -160,6 +160,20 @@ test("W1-T12240 criterion 3: a changed checkout copy replaces the running one af
   assert.equal(rows(fx, "entrypoint.supervise_fallback").length, 0);
 });
 
+test("W1-T18115: a wake from a park also takes the newest supervisor loop", (t) => {
+  const fx = fixture(t, markedSupervise("fixture second stage v1"));
+  const work = gitRepo({ scope: t, cloneFrom: fx.origin.dir, kind: "park-wake-work" });
+  writeFileSync(join(work.dir, SUPERVISE), markedSupervise("fixture second stage v2"));
+  work.git("commit", "--quiet", "-am", "chore: supervise v2");
+  writeFileSync(join(fx.record, "on-first-start.sh"), `git -C '${work.dir}' push --quiet origin HEAD:main\n`);
+  // Exit 78 parks; with no --repo to watch, the park ends at once.
+  const run = boot(fx, "78,0");
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(starts(fx), 2);
+  assert.equal(count(run.stderr, "fixture second stage v2"), 1, run.stderr);
+  assert.ok(run.stderr.indexOf("disabling quiet mode") < run.stderr.indexOf("fixture second stage v2"), run.stderr);
+});
+
 test("W1-T12240 criterion 4: a checkout copy that fails before the first daemon start does not end the container", (t) => {
   const fx = fixture(t, 'log "fixture copy that fails"\nexit 3\n');
   const run = boot(fx, "0");

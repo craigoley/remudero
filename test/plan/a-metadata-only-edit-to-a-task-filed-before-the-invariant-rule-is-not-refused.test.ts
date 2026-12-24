@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { Task } from "#src/lib/plan.js";
-import { declaresDesignInvariant, designContractChanged } from "#src/lib/task-linter.js";
+import { declaresDesignInvariant, designContractChanged, invariantSlugViolations } from "#src/lib/task-linter.js";
 
 const PROSE = "Change the thing in the usual place; nothing here declares an invariant form.";
 
@@ -36,7 +36,7 @@ test("W1-T12832 criterion 1: each bookkeeping field alone leaves the contract un
   assert.equal(declaresDesignInvariant({ design: "INVARIANT: prose convention\nINVARIANT <slug>: <statement>\nNO-INVARIANTS: <reason>" }), false);
 });
 
-test("W1-T12832 criterion 2: the contract comparison reads design text and every claim and proof", () => {
+test("W1-T12832 criterion 2: the contract comparison reads design text and every claim", () => {
   const base = { id: "ZZ-P", design: PROSE, acceptance: [{ claim: "a", proof: "unit test: a.test.ts" }, { claim: "b", proof: "unit test: b.test.ts" }] } as unknown as Task;
   const [first, second] = base.acceptance!;
   assert.equal(designContractChanged(undefined, base), true, "a task absent at the base is new");
@@ -44,11 +44,23 @@ test("W1-T12832 criterion 2: the contract comparison reads design text and every
   assert.equal(designContractChanged(base, { ...base, design: `${PROSE}\n` }), true, "design text is compared byte for byte");
   assert.equal(designContractChanged(base, { ...base, design: undefined }), true);
   assert.equal(designContractChanged(base, { ...base, acceptance: [first!, { ...second!, claim: "b2" }] }), true);
-  assert.equal(designContractChanged(base, { ...base, acceptance: [first!, { ...second!, proof: "unit test: c.test.ts" }] }), true);
   assert.equal(designContractChanged(base, { ...base, acceptance: [first!] }), true);
   assert.equal(designContractChanged(base, { ...base, acceptance: [first!, second!, first!] }), true);
   assert.equal(designContractChanged(base, { ...base, acceptance: [second!, first!] }), true, "a reorder changes the list");
   assert.equal(designContractChanged(base, { ...base, acceptance: undefined }), true);
+});
+
+test("a repaired proof is no new contract: an old task is not asked to declare, and a declaring task still is", () => {
+  const acceptance = [{ claim: "a", proof: "unit test: test/old.test.ts" }];
+  const base = { id: "ZZ-R", type: "implement", design: PROSE, acceptance } as unknown as Task;
+  const repaired = (task: Task, proof: string) => ({ ...task, acceptance: [{ ...task.acceptance![0]!, proof }] }) as Task;
+  const violations = (before: Task, after: Task) => invariantSlugViolations(after,
+    { requireDesignInvariantDeclaration: designContractChanged(before, after) || declaresDesignInvariant(after) }).map((v) => v.message);
+  assert.deepEqual(violations(base, repaired(base, "unit test: test/ci/old.test.ts")), []);
+  assert.equal(violations(base, { ...base, acceptance: [{ ...acceptance[0]!, claim: "a, and also b" }] } as Task).length, 1, "a new promise still needs one");
+  const declaring = { ...base, design: "INVARIANT keep-a: a stays", acceptance: [{ claim: "invariant:keep-a — a stays", proof: acceptance[0]!.proof }] } as unknown as Task;
+  assert.deepEqual(violations(declaring, repaired(declaring, "unit test: test/ci/old.test.ts")), []);
+  assert.equal(violations(declaring, repaired(declaring, "")).length, 1, "a declared invariant keeps its proof");
 });
 
 test("W1-T12832 criterion 3: a design that declares in either form is asked for the full check on every pass", () => {

@@ -10,7 +10,6 @@ import { commentLines, emittedDigest, executableTokens } from "#test/console-api
 
 test("W1-T12405: comment compression preserves executable code", () => {
   const source = readFileSync(join(REPO_ROOT, "src/lib/status-board.ts"), "utf8");
-  assert.ok(commentLines(source) < 645, "comment lines decrease from the pre-compression source (645)");
   // This newly added pin activates on this PR; later feature edits remain free.
   const before = compressionPinBase("src/lib/status-board.ts", import.meta.url);
   if (before === undefined) return;

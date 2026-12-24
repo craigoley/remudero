@@ -14,6 +14,7 @@ import { type FleetFlowDetector, type FleetFlowInput } from "./fleet-flow-detect
 import { evaluateForeignPauseDetectors, FOREIGN_PAUSE_DETECTOR_ID, foreignPauseDetector } from "./foreign-pause-detector.js";
 import { evaluateIdleCapacityDetectors, idleCapacityDetector } from "./idle-capacity-detector.js";
 import { evaluateStrandedTaskDetectors, STRANDED_TASK_DETECTOR_ID, strandedTaskDetector } from "./stranded-task-detector.js";
+import { sweepStageRegressionDetector } from "./sweep-stage-regression-detector.js";
 import { assertInstanceRegistryRuntimeCurrent, runtimeInstanceRegistryText, runtimeInstanceRegistryInstanceName, InstanceRegistryRuntimeError } from "./instance-registry-selection.js";
 import { parseInstanceRegistry, type RegistryInstance } from "./instance-registry.js";
 import { observeSelectedRegistrySync, selectedRegistryObserverInContext } from "./selected-registry-consumers.js";
@@ -29,8 +30,10 @@ import { createHash } from "node:crypto";
 import {
   INCIDENT_TEMPLATE_REFUSAL_REASONS,
   isPublishableIncidentFingerprint,
+  incidentTemplateFingerprint,
   laneOwnedIncidentTemplateId,
   renderIncidentPublication,
+  type IncidentSample,
   resolveIncidentTemplate,
   summarizeIncidentRefusalRows,
   type IncidentTemplate,
@@ -39,19 +42,24 @@ import {
 import {
   CONTROL_INTERVENTION_STEPS,
   deriveControlInterventions,
+  interventionFieldsOfKey,
   interventionFromLedgerRow,
   interventionIncidentEvent,
   interventionKey,
   interventionLedgerLine,
   INTERVENTION_INCIDENT_KIND,
   OPERATOR_INTERVENTION_STEP,
+  PR_DISPOSITION_STEP,
+  targetedPullRequest,
   type OperatorInterventionRow,
 } from "./operator-interventions.js";
 
 export type { IncidentEvidence } from "./sre-runbooks.js";
 
 /** Individual flow detectors register here when their own tasks land. */
-export const SRE_LANE_DETECTORS: readonly FleetFlowDetector[] = [idleCapacityDetector(), strandedTaskDetector(), foreignPauseDetector()];
+export const SRE_LANE_DETECTORS: readonly FleetFlowDetector[] = [
+  idleCapacityDetector(), strandedTaskDetector(), foreignPauseDetector(), sweepStageRegressionDetector(),
+];
 
 /**
  * lib/sre-lane.ts (W1-T4385) — the SRE gardener's phase 3, in its OWN lane, not inside the core
@@ -80,9 +88,10 @@ export const SRE_LANE_DETECTORS: readonly FleetFlowDetector[] = [idleCapacityDet
  * (incident-templates.ts) before it is aggregated, handed to a runbook or published. An unresolved
  * one is refused and counted once per input across passes ({@link admitTemplatedEvents}); the filed
  * body is the template's literal plus named safe fields ({@link renderIncidentPublication}), never a
- * ledgered message, name or route. Producers that write no template id stay refused until converted:
- * ci-incidents.ts (test_failure/flake), cost-anomaly.ts (anomaly) and incident-invariants.ts, and any
- * legacy `incident.event` row. This lane's own flow and intervention producers are bound by kind.
+ * ledgered message, name or route. W1-T14647: every in-process producer now writes a source-literal
+ * template id (ci-incidents.ts, cost-anomaly.ts, incident-invariants.ts, sweep.ts and this lane's own
+ * flow/intervention producers); a legacy `incident.event` row with none stays refused. A row of a
+ * `groupedByTemplate` template is grouped under its template's fingerprint, never its producer's.
  */
 
 // ── evidence ──────────────────────────────────────────────────────────────────────────────────
@@ -106,7 +115,12 @@ export interface IncidentLedgerEvent {
   templateId?: unknown;
   /** W1-T13131: the reporting source the row names; a template must declare it. */
   source?: string;
+  /** W1-T18463: a flow row's own fields as text, unchecked — the flow template's policies decide what is printed. */
+  flow?: Readonly<Record<string, string>>;
 }
+
+/** The fields a flow detector writes beside a finding's name. */
+const FLOW_ROW_FIELDS = ["subject", "population", "measured", "bound"] as const;
 
 /** One `incident.event`/`incident.sampled` ledger row (loosely typed like the rest of this repo's
  *  ledger readers: any object, since a torn or foreign line must never throw mid-scan) reduced to
@@ -129,7 +143,9 @@ export function incidentEventFromLedgerRow(row: Record<string, unknown>, instanc
   // W1-T13131: the row's own template id, unchecked; admitTemplatedEvents resolves it (or binds this lane's own kinds).
   const template = row.template_id === undefined ? {} : { templateId: row.template_id };
   const source = typeof row.source === "string" ? { source: row.source } : {};
-  return { fingerprint, ts, kind, name, message, route, sha, instance, ...key, ...template, ...source };
+  const flow = kind !== "flow" ? {} : { flow: Object.fromEntries(FLOW_ROW_FIELDS.flatMap((field) =>
+    typeof row[field] === "string" || typeof row[field] === "number" ? [[field, String(row[field])]] : [])) };
+  return { fingerprint, ts, kind, name, message, route, sha, instance, ...key, ...template, ...source, ...flow };
 }
 
 /** One reported in-app frame — mirrors {@link import("./incident-events.js").IncidentEventFrame}
@@ -438,6 +454,7 @@ function incidentFeedbackRaw(evidence: IncidentEvidence, admitted: AdmittedIncid
     burnPerHour: evidence.burnPerHour,
     deployShas: evidence.deployShas,
     suspectPrs,
+    samples: [...admitted.samples.values()].sort((a, b) => a.atMs - b.atMs),
   });
 }
 
@@ -447,6 +464,9 @@ function incidentFeedbackRaw(evidence: IncidentEvidence, admitted: AdmittedIncid
 export interface AdmittedIncident {
   template: IncidentTemplate;
   sources: Set<string>;
+  /** W1-T17900: each intervention's (W1-T18463: and flow finding's) raw fields by its key, so a repeat routing is one sample. Unchecked values: only
+   *  {@link renderIncidentPublication}'s policies decide what is printed. */
+  samples: Map<string, IncidentSample>;
 }
 
 export interface TemplateAdmission {
@@ -494,27 +514,41 @@ export function admitTemplatedEvents(
   input: { stateDir: string; nowMs: number; log: SreLaneInput["log"]; readRefusalRows?: SreLaneInput["readRefusalRows"] },
 ): TemplateAdmission {
   const zero = () => Object.fromEntries(INCIDENT_TEMPLATE_REFUSAL_REASONS.map((r) => [r, 0])) as Record<IncidentTemplateRefusalReason, number>;
+  // W1-T14647: a row an in-process producer templated (groupedByTemplate) keeps its own fingerprint for that producer's
+  // other readers; this lane groups it under the template's, AFTER the template resolved. Every other row (HTTP ingest,
+  // whose fingerprint already is the template's, and this lane's own flow/intervention rows) groups by its own, as before.
   const resolutions = events.map((event) => {
     const templateId = event.templateId !== undefined ? event.templateId : laneOwnedIncidentTemplateId(event.source, event.kind);
     const resolved = resolveIncidentTemplate({ templateId, kind: event.kind, source: event.source });
-    return resolved.ok && !isPublishableIncidentFingerprint(event.fingerprint) ? { ok: false as const, reason: "malformed" as const } : resolved;
+    if (!resolved.ok) return resolved;
+    const group = event.templateId !== undefined && resolved.template.groupedByTemplate
+      ? incidentTemplateFingerprint(resolved.template, event.kind) : event.fingerprint;
+    return isPublishableIncidentFingerprint(group) ? { ...resolved, group } : { ok: false as const, reason: "malformed" as const };
   });
   const templatesOf = new Map<string, Set<string>>();
-  events.forEach((event, i) => {
-    const resolved = resolutions[i];
-    if (resolved.ok) templatesOf.set(event.fingerprint, (templatesOf.get(event.fingerprint) ?? new Set()).add(resolved.template.id));
-  });
+  for (const resolved of resolutions) {
+    if (resolved.ok) templatesOf.set(resolved.group, (templatesOf.get(resolved.group) ?? new Set()).add(resolved.template.id));
+  }
   const admitted = new Map<string, AdmittedIncident>();
   const eligible: IncidentLedgerEvent[] = [];
   const refusals: Array<{ event: IncidentLedgerEvent; reason: IncidentTemplateRefusalReason }> = [];
   events.forEach((event, i) => {
     const resolved = resolutions[i];
     if (!resolved.ok) return void refusals.push({ event, reason: resolved.reason });
-    if (templatesOf.get(event.fingerprint)!.size > 1) return void refusals.push({ event, reason: "mismatched" });
-    const bound = admitted.get(event.fingerprint) ?? { template: resolved.template, sources: new Set<string>() };
+    if (templatesOf.get(resolved.group)!.size > 1) return void refusals.push({ event, reason: "mismatched" });
+    const bound = admitted.get(resolved.group) ?? { template: resolved.template, sources: new Set<string>(), samples: new Map<string, IncidentSample>() };
     if (event.source !== undefined) bound.sources.add(event.source);
-    admitted.set(event.fingerprint, bound);
-    eligible.push(event);
+    const fields = event.interventionKey === undefined ? undefined : interventionFieldsOfKey(event.interventionKey);
+    if (fields !== undefined) {
+      const { atMs, ...values } = fields;
+      bound.samples.set(event.interventionKey!, { atMs, values: { ...values, cause: event.name } });
+    }
+    // W1-T18463: a finding's own row is its sample. One read twice is the same finding at the same instant.
+    if (event.flow !== undefined) {
+      bound.samples.set(JSON.stringify([event.name, event.flow.subject, event.ts]), { atMs: event.ts, values: { ...event.flow, finding: event.name } });
+    }
+    admitted.set(resolved.group, bound);
+    eligible.push(resolved.group === event.fingerprint ? event : { ...event, fingerprint: resolved.group });
   });
   const refused = zero();
   for (const { reason } of refusals) refused[reason] += 1;
@@ -577,6 +611,8 @@ export type SreLaneInput = Pick<FleetLaneDeps, "stateDir" | "mergedLastDay" | "c
   /** W1-T14005 seam: the intervention incident.event rows written since an instant, rotated ones included. Absent,
    *  {@link readInterventionRoutingHistory} over `stateDir`'s ledger union. */
   readRoutingHistory?: InterventionRoutingHistory;
+  /** W1-T17899 seam: a hand review's pull request dispositions. Absent, one read of `stateDir`'s ledger union. */
+  readDispositions?: DispositionReader;
   detectors?: readonly FleetFlowDetector[];
   readFlowRows?: FleetFlowInput["readRows"];
   writeFlowEvent?: FleetFlowInput["writeEvent"];
@@ -615,7 +651,7 @@ export async function runSreLanePass(deps: SreLaneInput): Promise<SreLanePass> {
     // W1-T8245: a foreign hold is judged by its idle cost against the instance's own automation holds, from the ledger.
     ...await evaluateForeignPauseDetectors({ ...flowInput, detectors }),
     // W1-T8264: every hand action is a cause-classed intervention, routed as one incident per class.
-    ...await routeOperatorInterventions({ ...flowInput, detectors, readRoutingHistory: deps.readRoutingHistory, log: deps.log }),
+    ...await routeOperatorInterventions({ ...flowInput, detectors, readRoutingHistory: deps.readRoutingHistory, readDispositions: deps.readDispositions, log: deps.log }),
   ];
   const store = readSreLaneStore(deps.stateDir);
   const withinDay = (ts: string) => now - Date.parse(ts) < DAY_MS;
@@ -1150,6 +1186,24 @@ function interventionMemoryKeep(memory: ReadonlyMap<string, number>, sinceMs: nu
   return new Map([...memory].filter(([, seenMs]) => seenMs >= sinceMs));
 }
 
+/** W1-T17899: how far before a hand review its pull request's last disposition is looked for. The sweep disposes every
+ *  open pull request on each full pass, so a day is many passes. */
+const DISPOSITION_LOOKBACK_MS = DAY_MS;
+
+/** W1-T17899: the `sweep.disposed` rows of these pull requests since an instant. */
+export type DispositionReader = (prs: ReadonlySet<number>, sinceMs: number) => Promise<ReadonlyArray<Record<string, unknown>>>;
+
+/** One read, kept by nothing: `sweep.disposed` is too frequent to join the lane's standing slice, and a hand review that
+ *  needs it comes a few times a day. */
+async function readPullRequestDispositions(stateDir: string, prs: ReadonlySet<number>, sinceMs: number, nowMs: number): Promise<Array<Record<string, unknown>>> {
+  const wanted = (rows: Array<Record<string, unknown>>) => rows.filter((r) => r.step === PR_DISPOSITION_STEP && prs.has(Number(r.pr_number)));
+  const result = await readLedgerUnionRecordsMemoized(stateDir, createLedgerRotationMemo(wanted, { pattern: /"step"\s*:\s*"sweep\.disposed"/ }), {
+    since: fixedClock(sinceMs).iso(), rotationWindowMs: Math.max(DISPOSITION_LOOKBACK_MS, nowMs - sinceMs), step: PR_DISPOSITION_STEP, refuseIncomplete: true,
+  });
+  if (!result.ok) throw new Error(`Pull request dispositions unreadable: ${result.unread.join(", ")}`);
+  return wanted(result.rows);
+}
+
 /**
  * Derive the control-surface interventions from the ledger, write each new one as an `operator.intervention` row,
  * and route every intervention (control and the PR-surface rows the fix-lane gardener wrote) as ONE
@@ -1157,7 +1211,7 @@ function interventionMemoryKeep(memory: ReadonlyMap<string, number>, sinceMs: nu
  * store, keyed by {@link interventionKey}: a re-read of the same window never routes a second event.
  */
 export async function routeOperatorInterventions(
-  input: FleetFlowInput & { readRoutingHistory?: InterventionRoutingHistory; log?: SreLaneInput["log"] },
+  input: FleetFlowInput & { readRoutingHistory?: InterventionRoutingHistory; readDispositions?: DispositionReader; log?: SreLaneInput["log"] },
 ): Promise<LedgerLine[]> {
   const sinceMs = input.nowMs - INTERVENTION_WINDOW_MS;
   let rows: readonly Record<string, unknown>[];
@@ -1224,8 +1278,24 @@ export async function routeOperatorInterventions(
   // A row already in the ledger, or already routed, is never written a second time (a reader that lags the
   // pass's own writes must not mint it again).
   const recorded = new Set([...all.keys(), ...routed.keys()]);
-  for (const derived of deriveControlInterventions(rows.filter((r) => r.step !== OPERATOR_INTERVENTION_STEP))) {
+  const controls = rows.filter((r) => r.step !== OPERATOR_INTERVENTION_STEP);
+  let interventions = deriveControlInterventions(controls, "unread");
+  // W1-T17899: a new hand review's cause is its pull request's last disposition, read only when there is such a review.
+  const reviews = interventions.filter((i) => i.action === "cli.review" && targetedPullRequest(i.target) !== undefined && !recorded.has(interventionKey(i)));
+  if (reviews.length) {
+    const prs = new Set(reviews.map((i) => targetedPullRequest(i.target)!));
+    const since = Math.min(...reviews.map((i) => Date.parse(i.at))) - DISPOSITION_LOOKBACK_MS;
+    try {
+      const found = await (input.readDispositions ?? ((p, s) => readPullRequestDispositions(input.stateDir, p, s, input.nowMs)))(prs, since);
+      interventions = deriveControlInterventions([...controls, ...found]);
+    } catch (error) {
+      input.log?.("sre_lane.dispositions_unread", { reviews: reviews.length, error: String((error as Error)?.message ?? error) });
+    }
+  }
+  for (const derived of interventions) {
     const key = interventionKey(derived);
+    // The recorded row keeps the cause it was written with: a later pass does not read its pull request again.
+    if (derived.action === "cli.review" && all.has(key)) continue;
     if (!recorded.has(key)) {
       write(interventionLedgerLine(derived));
       carried.set(key, latestMs(carried.get(key), input.nowMs));

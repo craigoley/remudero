@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js"; // W1-T14646: host switch seams at dead paths
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = join(REPO_ROOT, "deploy", "recycle-container.sh");
@@ -88,7 +89,7 @@ function runScript(opts: {
   const r = spawnSync("bash", [SCRIPT], {
     encoding: "utf8",
     timeout: 60000,
-    env: {
+    env: { ...deadHostSwitchEnv(),
       PATH: `${dockerDir}:${process.env.PATH}`,
       HOME: process.env.HOME ?? "/tmp",
       RMD_CLAUDE_DIR: credDir,

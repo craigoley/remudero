@@ -36,7 +36,7 @@ import {
 } from "./knowledge-dedup.js";
 import { BRE_CONSTRUCT_AFTER_BACKSLASH, breMetacharsIn } from "./bre-metachars.js";
 export { breMetacharsIn };
-import { classifyGrepZeroHit } from "./grep-zero-cause.js";
+import { classifyGrepZeroHit, type GrepZeroCause } from "./grep-zero-cause.js";
 import { isRuleSuitePath } from "./rule-suites.js";
 import { unresolvedDoctrineCitations, type DoctrineCitationFacts } from "./doctrine-citations.js";
 
@@ -109,8 +109,11 @@ export type LintCheck =
   | "doctrine-citation-unresolved"
   | "design-invariant-proof"
   | "invariant-unguarded"
+  | "guards-only"
   | "needs-input"
+  | "after-check-missing"
   | "production-caller"
+  | "operator-build"
   | "verb-registry-files";
 export type LintSeverity = "block" | "warn";
 
@@ -369,9 +372,24 @@ export function proofTargetPaths(task: Task): string[] {
   return out;
 }
 
-/** Criteria text with each declared or proof-target path blanked (plain or escaped): the files: tally counts that file. */
+/** A machine filing's text with its own `origin:` cause key masked out. A filer quotes the key it measured
+ *  (W1-T9042, 2026-10-13: W1-T5984's `own-red:required checks red`), which names an observed symptom, not
+ *  what the record will do. Only a machine record is masked; an operator record is read as written. */
+export function withoutOwnCauseKey(text: string, task: { origin?: string; author_class?: string }): string {
+  const origin = task.origin?.trim() ?? "";
+  if (task.author_class !== "machine" || origin === "") return text;
+  const colon = origin.indexOf(":");
+  const keys = [origin, colon < 0 ? "" : origin.slice(colon + 1).trim()].filter((k) => k !== "");
+  return keys.reduce((t, k) => t.replace(new RegExp(k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "<cause key>"), text);
+}
+
+/** Criteria text with each declared or proof-target path blanked (plain or escaped): the files: tally counts that file.
+ *  A machine record's own cause key is masked first: a red named `no-daemon-loop-path` is a quoted symptom, not a
+ *  daemon concern. The key is quoted without its origin's `#r<n>` rung, and a proof title writes its " in " as " within ". */
 export function sizedCriteriaText(task: Task): string {
-  let text = (task.acceptance ?? []).map((c) => `${c.claim ?? ""} ${c.proof ?? ""}`).join("\n");
+  const criteria = (task.acceptance ?? []).map((c) => `${c.claim ?? ""} ${c.proof ?? ""}`).join("\n");
+  const plainIn = (value: string): string => value.replace(/ within /g, " in ");
+  let text = withoutOwnCauseKey(plainIn(criteria), { ...task, origin: task.origin && plainIn(task.origin).replace(/#r\d+$/, "") });
   const paths = [...new Set([...(task.files ?? []), ...proofTargetPaths(task)])].filter((p) => p.includes("/"));
   for (const path of paths.sort((a, b) => b.length - a.length)) {
     const source = [...path].map((ch) => (/[A-Za-z0-9_-]/.test(ch) ? ch : `\\\\?${ch.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}`)).join("");
@@ -437,15 +455,30 @@ export function ownFalsifierRenameCandidates(
   return out;
 }
 
+/** The suite path a candidate would take so its stem equals the shard's slug: same folder, same
+ *  final extension, stem `<slug>.test`. Undefined without a slug or a folder. */
+export function ownFalsifierSuiteRename(candidate: string, ownFalsifierSlug: string | undefined): string | undefined {
+  if (!ownFalsifierSlug) return undefined;
+  const m = /^(.*)\/[^/]+\.([A-Za-z0-9]+)$/.exec(candidate);
+  return m ? `${m[1]}/${ownFalsifierSlug}.test.${m[2]}` : undefined;
+}
+
 /** Offer a rename only when {@link ownFalsifierRenameCandidates} proves it resolves the span.
- *  State the discount's condition: renaming must not hide two genuine concerns. */
-export function ownFalsifierRenameExit(candidates: readonly string[]): string {
+ *  State the discount's condition: renaming must not hide two genuine concerns. With the shard's
+ *  slug known, name the suite rename first: an ops record can take it, while the ops gate counts a
+ *  shard rename as a deletion (W1-T17546). */
+export function ownFalsifierRenameExit(candidates: readonly string[], ownFalsifierSlug?: string): string {
   if (candidates.length === 0) return "";
   const named = candidates.map((c) => `\`${c}\``).join(", ");
   const id = moduleIdFromPath(candidates[0]);
+  const suite = ownFalsifierSuiteRename(candidates[0], ownFalsifierSlug);
+  const suiteExit = suite === undefined
+    ? ""
+    : `rename that suite to \`${suite}\` so its stem is this shard's filename slug (the rename an ops-catalog ` +
+      `record can take: the ops gate counts a renamed shard as a deletion), or, for a public-plan record, `;
   return (
     ` — or, ONLY IF ${named} is THIS task's own falsifier (the suite written to prove THESE ` +
-    `acceptance criteria, not a suite that already exists for another concern), rename this shard ` +
+    `acceptance criteria, not a suite that already exists for another concern), ${suiteExit}rename this shard ` +
     `so its filename slug is \`${id}\` and the two match: the span here exists solely because those ` +
     `two names differ, and W1-T2525's own-falsifier discount then applies. If the suite is not this ` +
     `task's own falsifier, the span is REAL and renaming to silence it is gaming Rule 19, not ` +
@@ -495,7 +528,7 @@ function sizingVerdict(task: Task, opts: LintOpts): LintViolation | undefined {
       message:
         `spans ${subsystems.size} distinct subsystems/concerns (${[...subsystems].sort().join(", ")}) ` +
         `at risk:${task.risk} — Rule 19: raise to risk:high or decompose into one task per concern` +
-        ownFalsifierRenameExit(ownFalsifierRenameCandidates(task, ownFalsifierSlug)),
+        ownFalsifierRenameExit(ownFalsifierRenameCandidates(task, ownFalsifierSlug), ownFalsifierSlug),
     };
   }
 
@@ -959,6 +992,7 @@ export const GREP_TARGET_EXTENSIONLESS = "grep-target-extensionless-heuristic";
 /** Every criterion whose `grep:` proof carries an unescaped BRE metacharacter. */
 export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   const violations: LintViolation[] = [];
+  const declaredFiles = task.files ?? [];
   for (const [i, c] of (task.acceptance ?? []).entries()) {
     const proof = typeof c.proof === "string" ? c.proof : "";
     const m = proof.trim().match(/^grep(?:-absent)?:\s*([\s\S]*)$/i);
@@ -968,13 +1002,17 @@ export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): Lint
     const pathClause = opts.grepProofTargetKind ? /^([\s\S]*?)\s+in\s+(\S+)\s*$/i : /^([\s\S]*?)\s+in\s+(\S*[./]\S*)\s*$/i;
     const split = m[1].match(pathClause);
     if (!split) continue;
-    if (opts.grepProofTargetKind && (split[2].includes("..") || split[2].includes("*") || posix.isAbsolute(split[2]))) continue;
+    const path = split[2];
+    if (opts.grepProofTargetKind && (path.includes("..") || path.includes("*") || posix.isAbsolute(path))) continue;
     const pattern = split[1].trim();
     if (!pattern) continue;
+    const kind = opts.grepProofTargetKind?.(path);
+    // An absent bare word may be trailing prose. Let proof-resolvability handle it unless the task names it as a file.
+    if (kind === "absent" && !/[./]/.test(path) && !declaredFiles.includes(path)) continue;
     const where = `criterion ${i + 1} ("${(c.claim ?? "").slice(0, 56)}")`;
     // R-12/W1-T3653: checkout facts distinguish extensionless files, directories and typos;
     // without them, GREP_TARGET_EXTENSIONLESS keeps parseDialectGrep's heuristic and wording.
-    const noFile = grepProofTargetRefusal(split[2], opts.grepProofTargetKind);
+    const noFile = grepProofTargetRefusal(path, () => kind);
     if (noFile !== undefined) {
       violations.push({
         check: "proof-grep-safety",
@@ -1106,6 +1144,40 @@ function ownPlanRecordOutsideAcceptance(taskId: string, path: string, fileText: 
   return stripped ? kept.join("\n") : undefined;
 }
 
+/**
+ * W1-T17645: the grep-proof verdicts below are pure in their pattern and file text, and an inbox reclassification
+ * asks them again for every proposal whenever its key moves (OBSERVED 2026-12-21, RECON DN3: 4.8 s of every 15 s
+ * busy minute of serve's slow lane). Each verdict is held per target slot (a path, or a path read as one task's
+ * own record) under the digest of the text it was judged on; a slot whose text changed is judged afresh.
+ */
+const grepVerdicts = new Map<string, { digest: string; verdicts: Map<string, unknown> }>();
+let grepJudgements = 0;
+
+/** How many grep-proof verdicts were judged rather than read back held, since this module loaded. */
+export function grepVerdictsJudged(): number {
+  return grepJudgements;
+}
+
+function heldGrepVerdict<T>(slot: string, fileText: string, question: string, judge: () => T): T {
+  const digest = createHash("sha1").update(fileText).digest("hex");
+  let held = grepVerdicts.get(slot);
+  if (held?.digest !== digest) grepVerdicts.set(slot, held = { digest, verdicts: new Map() });
+  if (held.verdicts.has(question)) return held.verdicts.get(question) as T;
+  const verdict = judge();
+  grepJudgements++;
+  held.verdicts.set(question, verdict);
+  return verdict;
+}
+
+function grepZeroHitIn(slot: string, pattern: string, fileText: string): GrepZeroCause {
+  return heldGrepVerdict(slot, fileText, `zero\u0000${pattern}`, () => classifyGrepZeroHit(pattern, fileText));
+}
+
+/** The slot a proof's text is held under: its path, or its path as `taskId`'s own record when that is what was read. */
+function grepSlot(path: string, taskId: string, rawFileText: string, fileText: string): string {
+  return fileText === rawFileText ? path : `${path}\u0000${taskId}`;
+}
+
 /** Every `grep:` proof aimed at the task's OWN plan record whose pattern finds nothing there but the
  *  criterion carrying it. A pattern is everything before `" in <path>"` (`parseDialectGrep`,
  *  review.ts), so such a proof matches its own `proof:` line BY CONSTRUCTION and certifies its own
@@ -1126,8 +1198,8 @@ export function proofGrepSelfCertifyingViolations(task: Task, opts: LintOpts = {
     if (fileText === undefined) return; // not on disk yet — a legitimate forward reference
     const outside = ownPlanRecordOutsideAcceptance(task.id, target.path, fileText);
     if (outside === undefined) return; // not this task's own record
-    if (classifyGrepZeroHit(target.pattern, fileText) !== "matched") return; // absent, or the sibling's
-    if (classifyGrepZeroHit(target.pattern, outside) !== "absent") return; // real evidence, or the sibling's
+    if (grepZeroHitIn(target.path, target.pattern, fileText) !== "matched") return; // absent, or the sibling's
+    if (grepZeroHitIn(grepSlot(target.path, task.id, fileText, outside), target.pattern, outside) !== "absent") return; // real evidence, or the sibling's
     const claimHead = (c.claim ?? "").slice(0, 60);
     const patternHead = target.pattern.slice(0, 70);
     violations.push({
@@ -1162,7 +1234,7 @@ export function proofGrepAlreadyTrueViolations(task: Task, opts: LintOpts = {}):
     const rawFileText = readGrepProofFile(target.path);
     if (rawFileText === undefined) return;
     const fileText = ownPlanRecordOutsideAcceptance(task.id, target.path, rawFileText) ?? rawFileText;
-    if (classifyGrepZeroHit(target.pattern, fileText) !== "matched") return;
+    if (grepZeroHitIn(grepSlot(target.path, task.id, rawFileText, fileText), target.pattern, fileText) !== "matched") return;
     violations.push({
       check: "proof-grep-already-true",
       severity: "warn",
@@ -1198,7 +1270,11 @@ export function proofGrepCommentOnlyViolations(task: Task, opts: LintOpts = {}):
     if (!target) return;
     const rawFileText = readGrepProofFile?.(target.path);
     const fileText = rawFileText === undefined ? undefined : (ownPlanRecordOutsideAcceptance(task.id, target.path, rawFileText) ?? rawFileText);
-    if (!grepProofCanOnlyCertifyComments(target.pattern, target.path, fileText)) return;
+    const commentOnly = fileText === undefined || rawFileText === undefined
+      ? grepProofCanOnlyCertifyComments(target.pattern, target.path, fileText)
+      : heldGrepVerdict(grepSlot(target.path, task.id, rawFileText, fileText), fileText, `comment\u0000${target.pattern}`,
+        () => grepProofCanOnlyCertifyComments(target.pattern, target.path, fileText));
+    if (!commentOnly) return;
     violations.push({
       check: "proof-grep-comment-only",
       severity: "block",
@@ -1286,7 +1362,7 @@ export function proofGrepUnmatchableViolations(task: Task, opts: LintOpts = {}):
     // family read "matched" here and this check stayed silent about it. Judge such a proof against
     // the record MINUS its own acceptance block; every other target is unchanged.
     const fileText = ownPlanRecordOutsideAcceptance(task.id, target.path, rawFileText) ?? rawFileText;
-    const cause = classifyGrepZeroHit(target.pattern, fileText);
+    const cause = grepZeroHitIn(grepSlot(target.path, task.id, rawFileText, fileText), target.pattern, fileText);
     if (cause !== "line-seam" && cause !== "case-only") return; // matched / absent: both silent
     const claimHead = (c.claim ?? "").slice(0, 60);
     const where = `criterion ${i + 1} ("${claimHead}")`;
@@ -1657,6 +1733,30 @@ export function creditedFileCoverageViolations(task: Task, opts: LintOpts = {}):
         "advisory elsewhere by design and this does not refuse the build.",
     },
   ];
+}
+
+// ── OPERATOR-BUILD (W1-T13159 — a task the fleet cannot push says so when it is filed) ──
+
+/** W1-T5351: the `files:` entries under `.github/workflows/`, which the fleet App cannot push. drain.ts holds a task by
+ *  this same predicate and re-exports it, so the finding and the hold cannot disagree. */
+export function workflowPaths(t: Task): string[] {
+  return (t.files ?? []).filter((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
+}
+
+/** WARN only, and only for a record this diff adds or changes: `blockedDisposition` is the context those passes set.
+ *  `operator_build: true` acknowledges the wait and lifts this finding, never the hold. */
+function operatorBuildViolations(task: Task, opts: LintOpts): LintViolation[] {
+  if (opts.blockedDisposition === undefined || NON_OPEN_FILING_STATUSES.has(task.status)) return [];
+  if (task.operator_build === true) return [];
+  const paths = workflowPaths(task);
+  if (paths.length === 0) return [];
+  const one = paths.length === 1;
+  return [{
+    check: "operator-build",
+    severity: "warn",
+    message: `${paths.join(", ")} ${one ? "is a workflow file" : "are workflow files"}: the fleet cannot push ${one ? "it" : "them"} (W1-T5351), ` +
+      "so this task waits for an operator build. Split the workflow edit into its own task, or declare `operator_build: true`.",
+  }];
 }
 
 // ── VERB-REGISTRY-FILES (W1-T13382 — a task adding a COMMANDS verb declares the registries it touches) ──
@@ -2334,6 +2434,21 @@ export interface BlockedDispositionContext {
  *  `ctx.baseTask` that was also blocked warns, and anything else blocks. A VALUE OUTSIDE {@link
  *  RETIREMENT_REASONS} IS TREATED AS ABSENT — "present" means present AND legal, so a bogus string
  *  cannot slip past, and nothing here writes or infers one. Why: W1-T2487, W1-T2474. */
+/** Endings that make a dotted word a file or a site. */
+const FILE_OR_SITE_WORD = /\.(?:[cm]?[jt]sx?|json|ndjson|ya?ml|md|sh|py|css|html|txt|com|org|io)$/;
+
+/** W1-T18047: a title that names a ledger step says which failure the task should reduce, so the record can say it too.
+ *  A step is read by its shape, `area.what_happened`: the step registry is not loaded here, because every process that
+ *  lints a task would then load it, and the daemon must not (SERVE_OWN_CODE_DAEMON_INERT_PATHS). */
+function afterCheckMissingViolations(task: Task): LintViolation[] {
+  if (task.after_check !== undefined || task.retirement !== undefined) return [];
+  // The author gate lints a record built from its own fields only, which may hold no title.
+  const words = (task.title ?? "").match(/(?<![\w./-])[a-z][a-z0-9_:-]*(?:\.[a-z0-9_:-]*[a-z0-9_])*\.[a-z0-9_:-]+[a-z0-9_](?![\w/(-])/g) ?? [];
+  const step = words.find((word) => !FILE_OR_SITE_WORD.test(word));
+  return step === undefined ? [] : [{ check: "after-check-missing", severity: "warn",
+    message: `task ${task.id}'s title names ${step}; if that is a ledger step this work should make rarer, add after_check: {step: ${step}}` }];
+}
+
 /** W1-T12715: a needs_input block holds a queued task until its question is answered, so it must ask something. */
 function needsInputViolations(task: Task): LintViolation[] {
   if (task.needs_input === undefined) return [];
@@ -2341,9 +2456,10 @@ function needsInputViolations(task: Task): LintViolation[] {
   if (task.needs_input.question.trim() === "") {
     out.push({ check: "needs-input", severity: "block", message: `task ${task.id} has a needs_input block with an empty question` });
   }
-  if (task.status !== "queued") {
+  const writtenStatus = task.retired_status ?? task.status;
+  if (writtenStatus !== "queued") {
     out.push({ check: "needs-input", severity: "block",
-      message: `task ${task.id} carries needs_input at status: ${task.status}; only a queued task can wait for an answer` });
+      message: `task ${task.id} carries needs_input at status: ${writtenStatus}; only a queued task can wait for an answer` });
   }
   return out;
 }
@@ -2353,9 +2469,10 @@ export function blockedDispositionViolations(task: Task, opts: LintOpts = {}): L
   if (!ctx) return []; // whole-plan pass: no base to compare against, so no opinion at all
   // A disposition on a still-runnable record is inert at every retirement consumer. Diagnose
   // the changed record before publication; only the operator performs the status transition.
-  if (task.retirement !== undefined && task.status !== "blocked") {
+  const writtenStatus = task.retired_status ?? task.status; // W1-T18606: the plan reader turns an open one into `blocked`
+  if (task.retirement !== undefined && writtenStatus !== "blocked") {
     return [{ check: "blocked-task-disposition", severity: "block", message:
-      `task ${task.id} carries retirement: ${task.retirement} at status: ${task.status}; ` +
+      `task ${task.id} carries retirement: ${task.retirement} at status: ${writtenStatus}; ` +
       "retirement requires status: blocked to reach its reader and stop dispatch" }];
   }
   if (task.status !== "blocked") return [];
@@ -3598,6 +3715,10 @@ export function learningDuplicateViolation(
 
 // ── Aggregator ────────────────────────────────────────────────────────────────
 
+/** W1-T17982: a React component is reached by rendering it, `<WorldDrive`. A type argument (`useRef<Car`) is not a render,
+ *  so nothing word-like may stand before the bracket. */
+const JSX_OPENING = /(?:^|[^\w$])<([A-Z][\w$]*)/;
+
 /** CALL-SITE — the code is REACHED, not merely that it exists. NO EXISTING GATE CATCHES IT:
  *  `lint-plan` never opens src/, `tsc` is satisfied because a TEST is an importer,
  *  `coverage-ratchet` because a unit test covers 100% of it, and the reviewer runs those same tests.
@@ -3629,8 +3750,8 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
     const m = /^grep:\s*(.+?)\s+in\s+(\S+)\s*$/i.exec(String(c.proof).trim());
     if (!m) return undefined;
     const [, pattern, path] = m;
-    // A CALL, not a mention: the pattern must demand an invocation…
-    if (!pattern.includes("(")) return undefined;
+    // A CALL, not a mention: the pattern must demand an invocation, or in a .tsx file a rendered component…
+    if (!pattern.includes("(") && !(path.endsWith(".tsx") && JSX_OPENING.test(pattern))) return undefined;
     // …in a src/ file, not a test. Tests prove behavior; they do not prove production reachability.
     if (!path.startsWith("src/") || (!path.endsWith(".ts") && !path.endsWith(".tsx")) || path.includes("*")) return undefined;
     return { pattern, path };
@@ -3640,7 +3761,8 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
   const heldProofs = proofs.filter((p) => opts.moduleExists!(p.path));
   const createdCovered = created.length === 0 || heldProofs.some((p) => !created.includes(p.path));
   const missingExports = addedExports.filter(
-    (e) => !heldProofs.some((p) => p.path !== e.path && p.pattern.includes(`${e.symbol}(`)),
+    (e) => !heldProofs.some((p) => p.path !== e.path &&
+      (p.pattern.includes(`${e.symbol}(`) || (p.path.endsWith(".tsx") && JSX_OPENING.exec(p.pattern)?.[1] === e.symbol))),
   );
 
   if (createdCovered && missingExports.length === 0) return [];
@@ -3659,7 +3781,7 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
       message:
         `task ${task.id} adds ${subjects.join(", ")} but no acceptance criterion proves a CALL SITE ` +
         `for it. Add one of the form: grep: <symbol>( in <the file that calls it> — the open paren is ` +
-        `required (a bare symbol name passes on a comment), and the path must be a different src/ ` +
+        `required (a bare symbol name passes on a comment), or grep: <Component in <the .tsx file that renders it>, and the path must be a different src/ ` +
         `file that EXISTS in the tree today; never invent a caller file or add one to files:. A task ` +
         `that adds no src module (a recon or docs task) removes the src path from files: and drops ` +
         `the claim.${testNote} WHAT "UNREACHED" MEANS HERE, because the word names three different sets and a ` +
@@ -3686,6 +3808,8 @@ export const PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS: ReadonlySet<LintCheck> = new 
   "shard-shape",
   "proof-grep-already-true",
   "proof-test-only-discrimination",
+  "invariant-unguarded",
+  "guards-only",
 ]);
 
 /** W1-T4700 (#7608): verify in the enum, a known repo, criteria unless human. WARN; promoted above when introduced. */
@@ -4113,8 +4237,10 @@ export function invariantSlugViolations(task: Task, opts: LintOpts = {}): LintVi
 
 /** W1-T14915 — an `invariant:<slug>` claim proved by a unit test usually passes at the merge base by design, so
  *  proof-discrimination refuses it unless the criterion declares `kind: guard` or carries `satisfied_by`. Three filed
- *  tasks needed a guard amendment after filing (W1-T14876, W1-T14877, W1-T14913). WARN only: an invariant can be new
- *  behaviour that does fail at base. Runs on the changed-task pass, as {@link invariantSlugViolations} does. */
+ *  tasks needed a guard amendment after filing (W1-T14876, W1-T14877, W1-T14913). W1-T14817: PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS
+ *  promotes it to BLOCK on a new or changed shard, because the warn left six finished builds without a pull request. The kind
+ *  is never inferred from the label: the filer says whether the behaviour holds on main or the build creates it.
+ *  Runs on the changed-task pass, as {@link invariantSlugViolations} does. */
 function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   if (opts.requireDesignInvariantDeclaration !== true) return [];
   const out: LintViolation[] = [];
@@ -4132,10 +4258,27 @@ function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViol
       severity: "warn",
       message: `task ${task.id}: acceptance claim ${index + 1} is an invariant proved by a unit test with no kind and no ` +
         "satisfied_by; this invariant probably passes at the merge base by design; declare `kind: guard` or prove it " +
-        "with a grep on text the build adds",
+        "with a grep on text the build adds. Declare the guard only when the behaviour already holds on main: a behaviour " +
+        "this build creates is not a guard",
     });
   });
   return out;
+}
+
+/** W1-T14817 — a guard skips the head-vs-base comparison, so an implement task that changes source and marks EVERY judged
+ *  criterion `kind: guard` could merge with nothing that fails on main. A test-only task is exempt: its regression test is
+ *  the deliverable (#13796). WARN; PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS promotes a new or changed shard to BLOCK. */
+function guardsOnlyViolations(task: Task): LintViolation[] {
+  if (task.type !== "implement") return [];
+  if (!(task.files ?? []).some((f) => !f.startsWith("plan/") && !isTestPath(f))) return [];
+  const judged = (task.acceptance ?? []).filter((c) => !c.satisfied_by);
+  if (judged.length === 0 || judged.some((c) => (c as { kind?: unknown }).kind !== "guard")) return [];
+  return [{
+    check: "guards-only",
+    severity: "warn",
+    message: `task ${task.id}: every judged criterion is \`kind: guard\`, so none has to fail on main and the build could change ` +
+      "nothing; add a criterion for what the build changes, with a proof that fails on main",
+  }];
 }
 
 /** W1-T12832 — does the design carry a declaration {@link invariantSlugViolations} reads, in either form? */
@@ -4145,15 +4288,16 @@ export function declaresDesignInvariant(task: Pick<Task, "design">): boolean {
 }
 
 /** W1-T12832 — was this task's contract text authored in the diff? True for a task absent at the base, a design
- *  that differs by a byte, or acceptance that differs in length or in any claim or proof. Bookkeeping (priority,
- *  verify, risk_ruling, status, attempts, note, depends_on) is not contract text, so a machine lane's edit to a
- *  task filed before W1-T11746 is not asked for a declaration its edit never touched. */
+ *  that differs by a byte, or acceptance that differs in length or in any claim. Bookkeeping (priority, verify,
+ *  risk_ruling, status, attempts, note, depends_on) is not contract text, and neither is a proof: re-pointing one
+ *  promises nothing new, and the proof checks judge it. So an edit to a task filed before W1-T11746 is not asked for
+ *  a declaration it never touched. A task that already declares is always checked ({@link declaresDesignInvariant}). */
 export function designContractChanged(base: Task | undefined, task: Task): boolean {
   if (base === undefined) return true;
   if ((base.design ?? "") !== (task.design ?? "")) return true;
   const before = base.acceptance ?? [];
   const after = task.acceptance ?? [];
-  return before.length !== after.length || before.some((c, i) => c.claim !== after[i]!.claim || c.proof !== after[i]!.proof);
+  return before.length !== after.length || before.some((c, i) => c.claim !== after[i]!.claim);
 }
 
 /** W1-T16030: a done record with no retirement warns unless the injected merged credit says its id merged.
@@ -4187,6 +4331,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...creditedTestPathViolations(task, opts));
   violations.push(...creditedFileCoverageViolations(task, opts));
   violations.push(...verbRegistryFilesViolations(task));
+  violations.push(...operatorBuildViolations(task, opts));
   violations.push(...sharedProofViolations(task));
   violations.push(...unboundCriterionViolations(task, opts));
   violations.push(...proofBaseDiscriminationViolations(task, opts));
@@ -4202,8 +4347,10 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...blockedDispositionViolations(task, opts));
   violations.push(...statusDoneWithoutRetirementViolations(task, opts));
   violations.push(...needsInputViolations(task));
+  violations.push(...afterCheckMissingViolations(task));
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));
+  violations.push(...guardsOnlyViolations(task));
   violations.push(...blockedRecordUnruledViolations(task));
   violations.push(...callSiteViolations(task, opts));
   violations.push(...monolithFilingViolations(task, opts));

@@ -20,8 +20,11 @@
  * passes the state directory and its own public repository and checkout as plain values, so the `off`
  * answer is exactly what the caller uses today, and there is no injection seam to count.
  */
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { systemClock } from "./clock.js";
 import { readFileIfExists } from "./fs-race-safe.js";
+import { InstanceRegistryError, parseInstanceNames, registryEscalationRepository, registryInstanceForRepo, registrySharesRepository } from "./instance-registry.js";
 
 export const PLAN_DESTINATION_KINDS = ["decision", "feedback", "task"] as const;
 export type PlanDestinationKind = typeof PLAN_DESTINATION_KINDS[number];
@@ -144,4 +147,128 @@ export function resolvePlanDestinationForTarget(
     return { outcome: "unreadable", reason: "the instance's own repository cannot be read, so the plan destination cannot be applied" };
   }
   return sameRepository(target, own) ? destination : { outcome: "another_repository", ...target };
+}
+
+/**
+ * W1-T15071 — WHERE AN INSTANCE'S ESCALATIONS ARE FILED, from the instance registry (daemon-instances.yaml): its row's
+ * `escalation_repository`, the private ops repository. INVARIANT no-public-escalation: it takes an issue only once its
+ * `.private` answer reads true; a public repository, or one whose visibility cannot be read, takes none, with the reason.
+ */
+export type EscalationRegistryRead = () => string | undefined;
+
+/** The repo-tracked registry of the checkout this module came from: the deploy config the fleet shares. */
+const engineRegistryText: EscalationRegistryRead = () =>
+  readFileIfExists(join(resolve(dirname(fileURLToPath(import.meta.url)), "../.."), ".remudero", "daemon-instances.yaml"));
+
+/** The route the registry gives `code`: named (to be checked private), or unfiled with a reason; undefined when it names none. */
+export function registryEscalationRoute(code: string, read: EscalationRegistryRead = engineRegistryText):
+  { outcome: "named"; repository: string; checkPrivate: true } | { outcome: "unfiled"; reason: string } | undefined {
+  const unreadable = (why: string) => ({ outcome: "unfiled" as const, reason: `escalation-registry-unreadable: ${why}` });
+  let text: string | undefined;
+  try {
+    text = read();
+  } catch (error) {
+    const errno = (error as NodeJS.ErrnoException | undefined)?.code;
+    return { outcome: "unfiled", reason: `escalation-registry-unreadable: ${typeof errno === "string" ? errno : "error"}` };
+  }
+  if (text === undefined) return undefined;
+  try {
+    const found = registryEscalationRepository(text, code);
+    if (found.outcome === "none") return undefined;
+    return found.outcome === "named" ? { outcome: "named", repository: found.repository, checkPrivate: true } : unreadable(found.reason);
+  } catch (error) {
+    return { outcome: "unfiled", reason: `escalation-registry-unreadable: ${error instanceof InstanceRegistryError ? error.code : "error"}` };
+  }
+}
+
+/** One row each time a reader of {@link privateRecordsDestination} finds no private repository for a new reason. */
+export const PRIVATE_RECORDS_OFF_STEP = "private_records.off";
+
+/** The name the registry gives the live instance of `code`; undefined when it names none, or cannot be read. */
+export function registryInstanceName(code: string, read: EscalationRegistryRead = engineRegistryText): string | undefined {
+  try {
+    const found = registryInstanceForRepo(read() ?? "", code);
+    return "name" in found ? found.name : undefined;
+  } catch {
+    // deliberate: the name is one more alias, so a registry nobody can read leaves the names the repository gives.
+    return undefined;
+  }
+}
+
+/** Every instance the registry names (W1-T18568); a registry nobody can read throws. */
+export const registryInstanceNames = (read: EscalationRegistryRead = engineRegistryText): string[] => parseInstanceNames(read() ?? "");
+
+function privateRecordsRepository(stateDir: string, code: string | undefined, read: EscalationRegistryRead): { owner: string; repo: string } | { off: string } {
+  const named = planDestinationRepository(stateDir);
+  if (named.outcome === "named") return { owner: named.owner, repo: named.repo };
+  if (named.outcome === "unreadable") return { off: named.reason };
+  const route = code === undefined ? undefined : registryEscalationRoute(code, read);
+  if (route?.outcome === "unfiled") return { off: route.reason };
+  const repository = route?.repository ?? (code !== undefined && registrySharesRepository(read() ?? "instances:", code) ? code : undefined);
+  if (repository === undefined) return { off: "no private plan destination is named" };
+  const [owner, repo] = repository.split("/");
+  return { owner: owner!, repo: repo! };
+}
+
+/**
+ * W1-T18390 — WHERE AN INSTANCE KEEPS THE RECORDS THAT ONLY THE FLEET'S PRIVATE REPOSITORY MAY HOLD: log request answers and
+ * review reasons. The host file wins. Only core's state directory has one, so a product's daemon did neither and said
+ * nothing. Without it the answer is the shared private repository the instance's registry row names, or the instance's
+ * own repository when that is the shared one. A NEW PLAN FILE never follows this: {@link resolvePlanDestination} keeps it in the product.
+ * The caller still checks before each write that GitHub reports the repository private.
+ */
+export function privateRecordsDestination(o: { stateDir: string; code?: string; reader: string; log: (step: string, extra: Record<string, unknown>) => void;
+  registry?: EscalationRegistryRead }): () => { owner: string; repo: string } | { off: string } {
+  let said: string | undefined;
+  return () => {
+    const found = privateRecordsRepository(o.stateDir, o.code, o.registry ?? engineRegistryText);
+    const why = "off" in found ? found.off : undefined;
+    if (why !== undefined && why !== said) o.log(PRIVATE_RECORDS_OFF_STEP, { reader: o.reader, reason: why });
+    said = why;
+    return found;
+  };
+}
+
+/** A repository confirmed private is not asked again for this long; a failed or public answer is never remembered. */
+const PRIVATE_CONFIRMATION_MS = 60_000;
+const confirmedPrivate = new Map<string, number>();
+
+/** The reason a `.private` answer forbids filing in `repository`, or undefined when it reads true. */
+function privacyRefusal(repository: string, answer: string): string | undefined {
+  const verdict = answer.trim();
+  if (verdict === "true") {
+    confirmedPrivate.set(repository.toLowerCase(), systemClock.now() + PRIVATE_CONFIRMATION_MS);
+    return undefined;
+  }
+  return verdict === "false" ? "escalation-repository-public" : "escalation-repository-visibility-unreadable";
+}
+
+/** The unreadable-visibility reason, with the error's code when it has one; the message can name a private repository. */
+function unreadableVisibility(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return `escalation-repository-visibility-unreadable${typeof code === "string" ? `: ${code}` : ""}`;
+}
+
+const privateConfirmed = (repository: string): boolean => (confirmedPrivate.get(repository.toLowerCase()) ?? 0) > systemClock.now();
+const visibilityArgs = (repository: string): string[] => ["api", `repos/${repository}`, "--jq", ".private"];
+
+/** The reason `repository` must not take an escalation issue, or undefined when it is private. A failed read is no answer. */
+export function privacyRefusalSync(repository: string, run: (args: string[]) => string): string | undefined {
+  if (privateConfirmed(repository)) return undefined;
+  try {
+    return privacyRefusal(repository, run(visibilityArgs(repository)));
+  } catch (error) {
+    const reason = unreadableVisibility(error);
+    return reason;
+  }
+}
+
+export async function privacyRefusalAsync(repository: string, run: (args: string[]) => string | Promise<string>): Promise<string | undefined> {
+  if (privateConfirmed(repository)) return undefined;
+  try {
+    return privacyRefusal(repository, await run(visibilityArgs(repository)));
+  } catch (error) {
+    const reason = unreadableVisibility(error);
+    return reason;
+  }
 }

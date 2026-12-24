@@ -65,8 +65,8 @@ test("cash economy and balanced rows retain Luna as the independent squeeze cand
   const cash = mounts.capabilities?.cash;
   assert.ok(cash, "the cash ladder must exist");
   for (const effort of ["low", "medium", "high"] as const) {
-    assert.deepEqual(cash.economy[effort], ["gpt-oss-120b", "gpt-5-nano", "gpt-6-luna", "claude-haiku-5-5"]);
-    assert.deepEqual(cash.balanced[effort], ["gpt-5-nano", "gpt-oss-120b", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-sol"]);
+    assert.deepEqual(cash.economy[effort], ["gpt-oss-120b", "gpt-6-luna", "claude-haiku-5-5"]);
+    assert.deepEqual(cash.balanced[effort], ["gpt-oss-120b", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-sol"]);
   }
 });
 
@@ -105,5 +105,5 @@ test("the inbox-draft lane leads with gpt-oss-120b, the bake-off winner", () => 
   const lane = mounts.synthesis.inbox_draft;
   const pick = selectOpenWeightModel(mounts.capabilities, lane.model, lane.effort, 32_000, { ready: () => true });
   assert.equal(pick.model, "gpt-oss-120b");
-  assert.equal(pick.alternatives[0], "gpt-5-nano");
+  assert.equal(pick.alternatives[0], "gpt-6-luna");
 });

@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { promisedFollowUps } from "./promised-follow-ups.js";
 import { execWhitelistedProof, parseWhitelistedProof, resolveProofTestPath, type ProofExecutor, type WhitelistedProof } from "./review.js";
 
@@ -50,10 +51,72 @@ export interface SyntheticPilotReport {
 
 export interface SyntheticMiningOptions {
   repoDir: string;
+  stateDir?: string;
   mainRef?: string;
   /** The pilot never examines more than 30 merged tasks. */
   pilotSize?: number;
   execProof?: ProofExecutor;
+}
+
+export type SyntheticRecordReadResult =
+  | { state: "found"; record: SyntheticTaskRecord }
+  | { state: "absent" }
+  | { state: "unreadable"; reason: string };
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isSyntheticRecord(value: unknown): value is SyntheticTaskRecord {
+  if (!isObject(value) || value.sealed !== true || value.dispatchable !== false ||
+    typeof value.id !== "string" || typeof value.sourceTaskId !== "string" ||
+    typeof value.mainSha !== "string" || typeof value.mergedSha !== "string" || typeof value.reversePatch !== "string" ||
+    !isObject(value.grading) || value.grading.main !== "pass" || value.grading.candidate !== "fail" ||
+    !Array.isArray(value.proofs) || !value.proofs.every((proof) => isObject(proof) &&
+      typeof proof.claim === "string" && typeof proof.proof === "string" && typeof proof.holdout === "boolean")) return false;
+  if (value.sourcePrUrl !== undefined && typeof value.sourcePrUrl !== "string") return false;
+  if (value.spec !== undefined && (!isObject(value.spec) || typeof value.spec.type !== "string" ||
+    typeof value.spec.verify !== "string" || !Array.isArray(value.spec.files) ||
+    !value.spec.files.every((path) => typeof path === "string"))) return false;
+  return value.promises === undefined || (Array.isArray(value.promises) && value.promises.every((promise) =>
+    isObject(promise) && typeof promise.path === "string" && typeof promise.text === "string"));
+}
+
+type SyntheticRecordStore =
+  | { state: "readable"; records: SyntheticTaskRecord[] }
+  | Exclude<SyntheticRecordReadResult, { state: "found" }>;
+
+function readSyntheticRecordStore(stateDir: string): SyntheticRecordStore {
+  try {
+    const raw = readFileIfExists(join(stateDir, "synthetic-records.json"));
+    if (raw === undefined) return { state: "absent" };
+    const records: unknown = JSON.parse(raw);
+    if (!Array.isArray(records) || !records.every(isSyntheticRecord)) {
+      return { state: "unreadable", reason: "synthetic record store must be an array of sealed records with valid promises" };
+    }
+    if (new Set(records.map((record) => record.id)).size !== records.length) {
+      return { state: "unreadable", reason: "synthetic record store contains duplicate ids" };
+    }
+    return { state: "readable", records };
+  } catch (error) {
+    return { state: "unreadable", reason: `synthetic record store could not be read: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+export function readSyntheticRecord(stateDir: string, id: string): SyntheticRecordReadResult {
+  const store = readSyntheticRecordStore(stateDir);
+  if (store.state !== "readable") return store;
+  const record = store.records.find((entry) => entry.id === id);
+  return record === undefined ? { state: "absent" } : { state: "found", record };
+}
+
+function persistSyntheticRecords(stateDir: string, kept: readonly SyntheticTaskRecord[]): void {
+  const store = readSyntheticRecordStore(stateDir);
+  if (store.state === "unreadable") throw new Error(`Cannot persist synthetic record store: ${store.reason}`);
+  const merged = new Map((store.state === "readable" ? store.records : []).map((record) => [record.id, record]));
+  for (const record of kept) merged.set(record.id, record);
+  const records = [...merged.values()].sort((a, b) => a.id.localeCompare(b.id));
+  writeAtomic(join(stateDir, "synthetic-records.json"), `${JSON.stringify(records, null, 2)}\n`);
 }
 
 function git(repoDir: string, args: string[], input?: string): string {
@@ -167,5 +230,6 @@ export function mineSyntheticTasks(items: readonly SyntheticSourceItem[], option
       rmSync(root, { recursive: true, force: true });
     }
   }
+  if (options.stateDir !== undefined) persistSyntheticRecords(options.stateDir, kept);
   return { sampled, kept, excluded, keepRate: sampled === 0 ? 0 : kept.length / sampled };
 }

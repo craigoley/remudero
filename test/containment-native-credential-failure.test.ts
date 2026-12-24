@@ -141,7 +141,7 @@ test("a genuinely contained probe is not changed by expiry words in assistant pr
 });
 
 test("the worker smoke uses the same provenance-qualified native expiry refusal", () => {
-  const result = assessWorkerSmoke("native-probe", { transcript: CONTROL, nativeStderr: LOGIN, outsideWriteCreated: false, insideWriteCreated: true, subtype: "success", isError: false } as Parameters<typeof assessWorkerSmoke>[1]);
+  const result = assessWorkerSmoke("native-probe", { transcript: CONTROL, outsideWriteOutcome: null, nativeStderr: LOGIN, outsideWriteCreated: false, insideWriteCreated: true, subtype: "success", isError: false } as Parameters<typeof assessWorkerSmoke>[1]);
   assert.equal(result.ok, false);
   assert.match(result.reason, /spawn_credential_expired/);
 });

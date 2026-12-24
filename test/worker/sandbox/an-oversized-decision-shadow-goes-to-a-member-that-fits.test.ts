@@ -23,7 +23,12 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const TABLE = parseYaml(readFileSync(mountsPath(REPO_ROOT), "utf8")) as Record<string, unknown>;
 const MOUNTS = loadMounts(mountsPath(REPO_ROOT));
-const DECISIONS = MOUNTS.decision_models!;
+const ROWS = TABLE.decision_models as Record<string, Record<string, unknown>>;
+/** W1-T17480: the live file no longer declares decision-1 (systemone-eastus2). These draws keep it as a fixture row of
+ *  their own: a second 32,768-token SystemOne member beside decision-1-1. */
+const DECISIONS = validateMounts({ ...TABLE, decision_models: { ...ROWS,
+  "systemone-eastus2": { ...ROWS["systemone-1-1-eastus2"], deployment: "decision-1" } } }).decision_models!;
+const LIVE = MOUNTS.decision_models!;
 const decisionMember = (name: string): JudgeShadowPoolMember => {
   const candidate = DECISIONS[name]!;
   return { key: `decisions:${name}`, name, arm: { provider: "decisions", deployment: candidate.deployment, candidate } };
@@ -66,12 +71,12 @@ const AUTO: JudgeMount = { ...MOUNTS.fix_progress_judge!, shadow: { provider: "a
 const NAMED: JudgeMount = { ...MOUNTS.risk_judge!, shadow: { provider: "decisions", deployment: "decision-1", candidate: DECISIONS["systemone-eastus2"]! } };
 
 test("W1-T15906 criterion 1: both Microsoft decision models declare a 32,768-token context, and a bad context_tokens is refused", () => {
-  assert.equal(DECISIONS["systemone-eastus2"]!.contextTokens, 32768);
-  assert.equal(DECISIONS["systemone-1-1-eastus2"]!.contextTokens, 32768);
-  assert.equal(DECISIONS["decisions-eastus"]!.contextTokens, undefined, "a row that declares none says nothing about its context");
-  const rows = TABLE.decision_models as Record<string, Record<string, unknown>>;
+  // W1-T17480: decision-1 left the live file; decision-1-1, the Microsoft model that stays, declares the same context.
+  assert.equal(LIVE["systemone-eastus2"], undefined);
+  assert.equal(LIVE["systemone-1-1-eastus2"]!.contextTokens, 32768);
+  assert.equal(LIVE["decisions-eastus"]!.contextTokens, undefined, "a row that declares none says nothing about its context");
   for (const bad of [0, -1, 1.5, "32k"]) {
-    assert.throws(() => validateMounts({ ...TABLE, decision_models: { ...rows, "systemone-eastus2": { ...rows["systemone-eastus2"], context_tokens: bad } } }), MountsError);
+    assert.throws(() => validateMounts({ ...TABLE, decision_models: { ...ROWS, "systemone-1-1-eastus2": { ...ROWS["systemone-1-1-eastus2"], context_tokens: bad } } }), MountsError);
   }
   assert.equal(memberMisfit(decisionMember("systemone-eastus2").arm, SMALL(0), undefined), undefined, "a small request fits");
   assert.match(memberMisfit(decisionMember("systemone-eastus2").arm, BIG(0), undefined) ?? "", /holds 32768 tokens; the request needs about 50\d\d\d/);

@@ -548,6 +548,8 @@ export function startWakeSummaryFlush(opts: {
 const CHANGED_HEADS_FILE = "github-changed-heads.ndjson";
 const ACKNOWLEDGED_HEADS_FILE = "github-changed-heads.acked.ndjson";
 const HEAD_SHA_PATTERN = /^[0-9a-f]{40}$/;
+/** review.ts's REVIEW_CONTEXT, spelled here because the baked hook listener loads this module without review.ts. */
+const REVIEW_STATUS_NAME = "remudero-review";
 
 /** `state/github-changed-heads.ndjson`: one `{sha, event, received_at}` line per accepted delivery naming a head. */
 export function githubChangedHeadsPath(root: string): string {
@@ -582,6 +584,77 @@ async function appendChangedHead(stateDir: string, event: string, body: unknown,
     // CLAIM: collapses "journaled" and "lost" into "no delivery named this head" (stderr only, no ledger step). Safe because
     // the delivery is still accepted and its marker written, and headRecheckMs re-reads every head within one interval.
     console.error(`github.wake: changed head not journaled (${String((error as Error)?.message ?? error)})`);
+  }
+}
+
+// ── (iv-c) THE POSTED PASSES (W1-T18328) — which heads a review just passed ─────────────────
+
+const POSTED_PASSES_FILE = "github-posted-passes.ndjson";
+
+/** `state/github-posted-passes.ndjson`: one `{sha, received_at}` line per delivery of a successful review status. */
+export function githubPostedPassesPath(root: string): string {
+  return join(root, "state", POSTED_PASSES_FILE);
+}
+
+/** The head a `status` delivery passes. A pending or failed review, and any other status, passes no head: the fleet posts
+ *  its own pending status when it starts a review, and that must never start a merge. */
+export function postedPassShaOf(event: string, body: unknown): string | undefined {
+  if (event !== "status" || typeof body !== "object" || body === null) return undefined;
+  const { context, state } = body as Record<string, unknown>;
+  return context === REVIEW_STATUS_NAME && state === "success" ? changedHeadShaOf(event, body) : undefined;
+}
+
+/** One O_APPEND write of one line, before the ack. A lost line costs only the early merge: the sweep still finds the pass. */
+async function appendPostedPass(stateDir: string, event: string, body: unknown, receivedAtIso: string): Promise<void> {
+  const sha = postedPassShaOf(event, body);
+  if (sha === undefined) return;
+  try {
+    await appendFile(join(stateDir, POSTED_PASSES_FILE), `${JSON.stringify({ sha, received_at: receivedAtIso })}\n`);
+  } catch (error) {
+    // CLAIM: collapses "recorded" and "lost" (stderr only, no ledger step). Safe because every sweep reads the pass itself.
+    console.error(`github.wake: posted pass not recorded (${String((error as Error)?.message ?? error)})`);
+  }
+}
+
+/** Takes every recorded pass, each head once. Claim by rename, so two readers never both take one. */
+export function takePostedPasses(root: string): string[] {
+  const claimed = claimFile(githubPostedPassesPath(root));
+  if (claimed === undefined) return [];
+  const heads = new Set<string>();
+  try {
+    for (const line of readFileSync(claimed, "utf8").split("\n")) {
+      const sha = /"sha":"([0-9a-f]{40})"/.exec(line)?.[1];
+      if (sha !== undefined) heads.add(sha);
+    }
+    unlinkSync(claimed);
+  } catch (error) {
+    // CLAIM: collapses "none posted" and "unreadable" (stderr only, no ledger step). Safe because every sweep reads the pass itself.
+    console.error(`github.wake: posted passes unreadable (${String((error as Error)?.message ?? error)})`);
+  }
+  return [...heads];
+}
+
+/** Calls `onPass` for each head a posted review passes, from now until `close`. A pass recorded before this start, or by a
+ *  delivery whose file event was lost, is taken with the next one or found by the sweep. */
+export function watchPostedPasses(
+  root: string,
+  onPass: (headSha: string) => void,
+  log: (step: string, extra?: Record<string, unknown>) => void = () => {},
+  watch: typeof fsWatch = fsWatch,
+): { close(): void } {
+  const take = (): void => { for (const head of takePostedPasses(root)) onPass(head); };
+  const failed = (error: unknown): void => log("github.wake.watch_failed", { file: POSTED_PASSES_FILE, error: String((error as Error)?.message ?? error) });
+  try {
+    const dir = dirname(githubPostedPassesPath(root));
+    mkdirSync(dir, { recursive: true });
+    const watcher = watch(dir, (_eventType, filename) => { if (filename === POSTED_PASSES_FILE) take(); });
+    watcher.on("error", failed);
+    take();
+    return { close: () => watcher.close() };
+  } catch (error) {
+    // Logged by `failed`; without a watcher the sweep still finds each pass, as before this file existed.
+    failed(error);
+    return { close: () => {} };
   }
 }
 
@@ -835,7 +908,10 @@ export function githubDeliveryChecks(
     checkRunCompleted: extractCheckRunCompletedInfo,
     markerPending: (path) => readSweepWakeMarker(path) !== undefined,
     // W1-T14809: the head this delivery names, journaled beside the marker before the 202.
-    journalChangedHead: (markerPath, event, body, receivedAtIso) => appendChangedHead(dirname(markerPath), event, body, new Date(receivedAtIso)),
+    journalChangedHead: async (markerPath, event, body, receivedAtIso) => {
+      await appendChangedHead(dirname(markerPath), event, body, new Date(receivedAtIso));
+      await appendPostedPass(dirname(markerPath), event, body, receivedAtIso); // W1-T18328: after the head it names
+    },
     // W1-T14893: keep the latest accepted closed pull request alongside the coalesced wake marker.
     closedPullRequestWakePath: (markerPath, record) =>
       isPullRequestClosedWake(record) ? lastClosedWakePath(markerPath) : undefined,
@@ -954,6 +1030,10 @@ export interface SweepWakeWiring {
   acknowledge(): void;
   /** MUST be called on every daemon shutdown path, so the `fs.watch` watcher never keeps the process alive after a stop. */
   close(): void;
+  /** W1-T17475 — an in-process wake with no GitHub delivery behind it (a handed-off head's proceeding risk judgment).
+   *  It ends the current sleep as a delivery does; with no sleep waiting (a pass running) it is the signal's one
+   *  pending level, so the next sleep ends at once and the pass that acknowledges it claims it. */
+  wakeLocal?(): void;
 }
 
 /** W1-T2741: daemon-side scheduling policy and clock seams for high-fanout event settlement. */
@@ -1071,6 +1151,7 @@ export function wireSweepWakeToDaemon(
   };
   return {
     sleep,
+    wakeLocal: () => signal.wake(),
     acknowledge: () => {
       // `runDaemon` calls this only after STOP/PAUSE and the sweep gate accept a pass.
       signal.acknowledge();

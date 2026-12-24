@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { execWhitelistedProof, parseWhitelistedProof, pinnedVitestCli } from "#src/lib/review.js";
+import { targetProfileFor } from "#src/lib/target-profiles.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -68,8 +69,22 @@ test("W1-T10614: a failing Wreckterra test cannot produce a passing proof", (t) 
 
 test("managed discovery includes only the exact owned Wreckterra addition", () => {
   const registry = JSON.parse(readFileSync(join(REPO_ROOT, ".remudero/managed-repos.json"), "utf8"));
-  // W1-T14552 adds oley-arcade for maintenance intake only; it registers no proof runner.
-  assert.deepEqual(registry.repos, ["craigoley/remudero-site", "craigoley/remudero-console", "craigoley/wreckterra", "craigoley/oley-arcade"]);
+  // W1-T14552 adds oley-arcade for maintenance intake only; it registers no proof runner. W1-T17648 adds askthebot, W1-T17908 Word Isles,
+  // W1-T18662 Wild Trails and Neon Drift.
+  assert.deepEqual(registry.repos, ["craigoley/remudero-site", "craigoley/remudero-console", "craigoley/wreckterra", "craigoley/oley-arcade", "craigoley/askthebot", "craigoley/v0-word-archipelago", "craigoley/wild-trails", "craigoley/neon-drift"]);
+});
+
+test("W1-T18662: both games resolve a title proof and register test folders only", () => {
+  for (const repo of ["wild-trails", "neon-drift"]) {
+    const roots = targetProfileFor("craigoley", repo)?.suiteRoots.map((r) => r.root) ?? [];
+    assert.ok(roots.length > 1, repo);
+    // Core copies files under a registered folder to the comparison checkout, so product code must be under none.
+    for (const root of roots) assert.match(root, /^src\/[a-z]+\/__tests__\/$/);
+    const proof = parseWhitelistedProof(`unit test: ${TITLE}`, { owner: "craigoley", repo });
+    assert.deepEqual(proof?.args.slice(-roots.length), roots);
+    assert.equal(parseWhitelistedProof("unit test: src/state/__tests__/a.test.ts", { owner: "craigoley", repo })?.runner, "vitest");
+    assert.equal(parseWhitelistedProof("unit test: src/state/a.test.ts", { owner: "craigoley", repo }), null);
+  }
 });
 
 test("existing registered proof runners retain their roots and target ownership", () => {

@@ -20,6 +20,7 @@ import { readMountPlanDrift } from "../src/lib/deployer.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { gitRepo } from "./helpers/git-repo.js";
 import { age, fixture as cleanupFixture, git as cleanupGit, repos as cleanupRepos, run as runCleanup } from "./helpers/host-cleanup-fixture.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js"; // W1-T14646: host switch seams at dead paths
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const LIB = join(REPO_ROOT, "deploy", "scratch-mounts.sh");
@@ -256,7 +257,7 @@ test("W1-T9617: a boot with the scratch checkout missing re-creates it and the r
   const ambient = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("RMD_") && !/^(GH_APP_|GH_TOKEN$|GITHUB_TOKEN$)/.test(k)));
   const boot = spawnSync("bash", [join(REPO_ROOT, "deploy", "entrypoint.sh"), "true"], {
     cwd: REPO_ROOT, encoding: "utf8", timeout: 60_000,
-    env: { ...ambient, PATH: `${stubs}:${process.env.PATH ?? ""}`, HOME: home, RMD_REPO_URL: origin.dir, RMD_REF: "main", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+    env: { ...deadHostSwitchEnv(), ...ambient, PATH: `${stubs}:${process.env.PATH ?? ""}`, HOME: home, RMD_REPO_URL: origin.dir, RMD_REF: "main", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
   });
   assert.equal(boot.status, 0, boot.stdout + boot.stderr);
   assert.match(boot.stdout + boot.stderr, /no work tree at .* — cloning/, "the empty bind takes the clone path");
@@ -447,7 +448,7 @@ echo '259:6'
   chmodSync(join(stubs, "docker"), 0o755);
   chmodSync(join(stubs, "date"), 0o755);
   chmodSync(join(stubs, "stat"), 0o755);
-  const env = { PATH: `${stubs}:${process.env.PATH ?? ""}`, RMD_SYS_DEV_BLOCK: sys, RMD_CGROUP_ROOT: cg, STUB_DOCKER: "up" };
+  const env = { ...deadHostSwitchEnv(), PATH: `${stubs}:${process.env.PATH ?? ""}`, RMD_SYS_DEV_BLOCK: sys, RMD_CGROUP_ROOT: cg, STUB_DOCKER: "up" };
   const reads = lib(h, `scratch_outgoing_reads remudero-daemon`, [], env).stdout;
   const parsed = JSON.parse(`{${reads}}`) as { outgoing_age_s: number | null; outgoing_reads: Record<string, { rios: number; rbytes: number }> };
   assert.deepEqual(parsed.outgoing_reads, { nvme0n1: { rios: 2592899, rbytes: 73570668544 }, nvme1n1: { rios: 1, rbytes: 4096 } }, "whole disks, by name; a malformed line is skipped");

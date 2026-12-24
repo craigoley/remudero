@@ -232,7 +232,8 @@ mode for its configured temporary roots, `~/Remudero` and `~/rmd-work`.
 Discovery reaches historical job TMPDIRs up to eight levels deep, without
 following symlinks or entering Git metadata, dependencies or runtime/state
 directories. Both the regular temporary cleaner and this delegated mode
-discover nested numeric `tsx-<uid>` caches. Only recognized generated cache
+discover nested numeric `tsx-<uid>` caches, and the `tsx-cache-<uid>` ones that tsx
+writes after 4.23.15, with their `<number>-expiry` marker. Only recognized generated cache
 files are eligible in discovered caches; Git-owned, retained, seed or
 unrecognized contents stay protected. Each file needs six hours of both mtime
 and ctime inactivity. The pass reads the processes, the working directories and
@@ -604,6 +605,23 @@ passes report zero retirements, with held repositories unknown because no scan r
 excludes the preservation phase. The `free=before->afterGiB` readings cover the
 whole pass and can also reflect concurrent writers. `planned` retains its legacy
 scope; `preservation-planned` is separate and can overlap with those dry-run plans.
+
+## Orphaned ssh clients (Mac)
+
+After disk cleanup and before refreshing its installation, the Mac janitor checks this account's
+`ssh` clients to `remudero` (or the whitespace-separated aliases in
+`REMUDERO_JANITOR_FLEET_SSH_HOSTS`). A client must have parent PID 1 and both stdout and stderr
+closed, on `/dev/null`, or on a pipe with no reader. A regular output file, live tty, pipe reader,
+or an unavailable or unrecognized fd probe keeps it. Other accounts, destinations, and parented
+clients are excluded. Linux only records an informational row.
+
+The first qualifying pass records a planned decision and the PID/start time in
+`~/.local/state/remudero/janitor-orphan-ssh.tsv`. Only the same client qualifying on the next pass
+can receive SIGTERM, followed by SIGKILL after a ten-second grace if its identity still matches.
+Dry runs only plan; the observations retain only qualifying clients from the current pass.
+Decisions use `orphaned_ssh_client` and name PID, elapsed age, destination, and at most 80 characters
+of the remote command after removing leading `NAME=value` words. The phase reads argv, never
+process environments. It does not change the Azure session reaper.
 
 ## Session and process reaper (Azure)
 

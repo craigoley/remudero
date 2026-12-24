@@ -22,7 +22,7 @@ const clock = fixedClock(Date.parse("2026-12-04T12:00:00Z"));
 const WORDS = "Exercise the entry behavior directly.";
 
 /** A task held at one head whose criterion 1 proof resolves there; `worded` records the draft's words already. */
-function fixture(t: TestContext, edit: RedesignEdit, opts: { held?: boolean; worded?: boolean } = {}) {
+function fixture(t: TestContext, edit: RedesignEdit, opts: { held?: boolean; worded?: boolean; repair?: RedesignEdit } = {}) {
   const { held = true, worded = false } = opts;
   const repo = gitRepo({ scope: t, kind: "redesign-keeps-amendment" });
   const root = repo.dir;
@@ -63,9 +63,9 @@ function fixture(t: TestContext, edit: RedesignEdit, opts: { held?: boolean; wor
   const overrides = {
     ledger: (steps: readonly string[], since: string) => rows.filter((r) => steps.includes(String(r.step)) && String(r.ts) >= since),
     judgeText: async (prompt: string) => {
-      prompts.push(prompt);
-      return `REDESIGN: ${JSON.stringify({ verdict: "amend", reason: edit.reason, amendment: edit.amendment,
-        files_add: edit.filesAdd, proofs: edit.proofs })}`;
+      const answer = prompts.push(prompt) > 1 ? opts.repair ?? edit : edit;
+      return `REDESIGN: ${JSON.stringify({ verdict: "amend", reason: answer.reason, amendment: answer.amendment,
+        files_add: answer.filesAdd, proofs: answer.proofs })}`;
     },
   };
   const sources = buildRedesignSources(deps, overrides, ops);
@@ -95,6 +95,13 @@ test("W1-T17354 criterion 1: a draft refused only for a resolving proof rewrite 
   assert.equal(only.prompts.length, 1);
   assert.deepEqual(proofsOf(only.proposed[0]!.content), [`unit test: ${TITLE}`, MISSING]);
   assert.ok(only.proposed[0]!.content.includes(`- ${SUITE}`));
+
+  // The one repair is a draft too: it keeps the rest of its amendment in the same way.
+  const repaired = fixture(t, { ...draft([]), filesAdd: ["../escape"] }, { repair: draft([{ criterion: 1, proof: replacement }], [SUITE]) });
+  await repaired.run();
+  assert.equal(repaired.prompts.length, 2);
+  assert.deepEqual(proofsOf(repaired.proposed[0]?.content ?? ""), [`unit test: ${TITLE}`, MISSING], JSON.stringify(judged(repaired.rows)));
+  assert.ok(repaired.proposed[0]!.content.includes(`- ${SUITE}`));
 });
 
 test("W1-T17354 criterion 2: the repair prompt names the resolving criteria and says to leave their proofs unchanged", async (t) => {
@@ -105,6 +112,11 @@ test("W1-T17354 criterion 2: the repair prompt names the resolving criteria and 
   assert.ok(repair.includes(`Criterion 1's current proof already resolves at the held head ${w.head}: leave it unchanged`), repair);
   assert.ok(!repair.includes("Criterion 2's current proof"), "a criterion whose proof is missing is not named");
   assert.ok(!repair.includes("Use distinct per-criterion test titles"), "the title instruction is dropped for this refusal");
+
+  // A second refusal behind the first is named in the same repair, so the one repair can answer both.
+  const both = fixture(t, draft([{ criterion: 1, proof: replacement }, { criterion: 2, proof: "no dialect prefix" }]));
+  await both.run();
+  assert.match(both.prompts[1]!, /PLAN LINT REFUSAL\ncriterion 1's proof already resolves at [0-9a-f]{40}; it is not what held the PR\ncriterion 2's proof has no dialect prefix/);
 
   const unrelated = fixture(t, { ...draft([]), filesAdd: ["../escape"] }, { worded: true });
   await unrelated.run();

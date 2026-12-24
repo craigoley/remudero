@@ -41,11 +41,14 @@
 //
 // Why: recon-2026-09-05 R-40 — plan/tasks.d/W1-T2904-*.yaml; plan/tasks.d/W1-T3699-*.yaml.
 
-import { appendFileSync, readFileSync, writeFileSync, readdirSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync, readdirSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { POOL_ISOLATION_FLAG, runShardWithPool, spawnJudgedRun, testFilesInArgv } from "./pure-test-pool.mjs";
+import {
+  POOL_ISOLATION_FLAG, RUN_PAST_DEADLINE, UNREPORTED_FILE_PREFIX,
+  runShardWithPool, spawnJudgedRun, spawnWithinTestDeadline, testFilesInArgv, unfinishedTestFiles,
+} from "./pure-test-pool.mjs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -210,6 +213,29 @@ export function withCoverageHangBound(args, manifestPath, root = ".") {
  *  this ceiling prints nothing, so the shard count below keeps every shard well inside it. */
 export const SLOW_TIER_JOB_CEILING_MS = 35 * 60_000;
 
+function slowTierDeadlineMs(env, log) {
+  if (env.GITHUB_ACTIONS !== "true") return undefined;
+  try {
+    const { mtimeMs, birthtimeMs } = statSync(env.GITHUB_EVENT_PATH);
+    // Actions rewrites the payload before each step. Its inode keeps the first write's time.
+    // Fall back to mtime where the filesystem supplies no birth time.
+    const started = Math.min(mtimeMs, birthtimeMs || mtimeMs);
+    const elapsed = Math.max(1, Date.now() - started);
+    return Math.floor(SLOW_TIER_JOB_CEILING_MS - 2 * elapsed);
+  } catch (error) {
+    log(`test-tier-manifest: slow-tier deadline unavailable (cannot stat GITHUB_EVENT_PATH: ${error.code})`);
+    return undefined;
+  }
+}
+
+function reportSlowTierDeadline(files, deadlineMs, log) {
+  log(deadlineMs > 0
+    ? `test-tier-manifest: slow shard ended at its ${deadlineMs} ms deadline`
+    : "test-tier-manifest: slow shard could not start before its deadline");
+  for (const file of files) log(`${UNREPORTED_FILE_PREFIX}${file}`);
+  return 1;
+}
+
 /** W1-T11206 — CALIBRATION: 3 workers, matching ubuntu-latest's default file concurrency.
  *  2026-10-30 job 124081712339 (run 41059481182), shard 2: 297 file durations from the
  *  test-duration-slow evidence retained by proposal artifact 12981014507 predict 31.6133 min;
@@ -273,14 +299,18 @@ export const FAILING_TESTS_REPORTER_SOURCE = `export default async function* fai
 `;
 
 /** W1-T11206 — the `node --test` reporter flags that write {@link FAILING_TESTS_REPORTER_SOURCE}'s lines to `destination`. */
-export function failingTestsReporterArgs(destination, { append = false } = {}) {
+export function failingTestsReporterArgs(destination, { append = false, progressPath } = {}) {
   // A scoped retry keeps these reporter flags. Append each attempt's events to one private file
   // instead of letting Node truncate pass one's evidence when pass two opens its destination.
-  const source = append
-    ? `import { appendFileSync } from "node:fs";
+  const progress = progressPath ? `import { recordTestFileSummaries } from ${JSON.stringify(new URL("./pure-test-pool.mjs", import.meta.url).href)};` : "";
+  const events = progressPath ? `recordTestFileSummaries(source, ${JSON.stringify(progressPath)})` : "source";
+  const emit = append ? `appendFileSync(${JSON.stringify(destination)}, line)` : "yield line";
+  const source = append || progressPath
+    ? `${append ? 'import { appendFileSync } from "node:fs";' : ""}
+${progress}
 ${FAILING_TESTS_REPORTER_SOURCE.replace("export default ", "")}
 export default async function* collect(source) {
-  for await (const line of failingTests(source)) appendFileSync(${JSON.stringify(destination)}, line);
+  for await (const line of failingTests(${events})) ${emit};
 }`
     : FAILING_TESTS_REPORTER_SOURCE;
   const url = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
@@ -582,20 +612,25 @@ export function predictMakespanMs(files, manifest, workers, medianMs = medianMea
  *  file goes to the shard whose simulated wall time is lowest WITH it, then to the smaller rise,
  *  the lighter shard, the shorter list, the lower index. A long file is a floor: a file that would
  *  delay its alphabetical start lifts that shard's wall time, so it lands elsewhere. `workers === 1`
- *  is the serial sum, so it is exactly {@link balanceFilesByDuration}. */
-export function packFilesByMakespan(testFiles, manifest, shardCount, workers = COVERAGE_SHARD_WORKERS) {
+ *  is the serial sum, so it is exactly {@link balanceFilesByDuration}.
+ *  W1-T18703: `onto` is an earlier pack's answer. Its files stay on their shards and `testFiles` are placed around
+ *  them, so what `onto` holds never depends on what is added to it. */
+export function packFilesByMakespan(testFiles, manifest, shardCount, workers = COVERAGE_SHARD_WORKERS, onto = undefined) {
   if (!Number.isInteger(workers) || workers < 1) throw new RangeError("workers must be a positive integer");
-  if (workers === 1) return balanceFilesByDuration(testFiles, manifest, shardCount);
+  if (workers === 1 && onto === undefined) return balanceFilesByDuration(testFiles, manifest, shardCount);
   if (!Number.isInteger(shardCount) || shardCount < 1) throw new RangeError("shardCount must be a positive integer");
   const medianMs = medianMeasuredDurationMs(manifest);
   const weight = (file) => weightedDurationMs(file, manifest, medianMs);
-  const shards = Array.from({ length: shardCount }, () => ({ files: [], makespanMs: 0, durationMs: 0 }));
+  const shards = Array.from({ length: shardCount }, (_, index) => {
+    const files = [...(onto?.[index] ?? [])].sort(runOrder);
+    return { files, makespanMs: simulatedMakespanMs(files, weight, workers), durationMs: files.reduce((sum, file) => sum + weight(file), 0) };
+  });
   const ordered = [...testFiles].sort((a, b) => weight(b) - weight(a) || runOrder(a, b));
   ordered.forEach((file, rank) => {
     const ms = weight(file);
     let best;
     shards.forEach((shard, index) => {
-      if (rank < shardCount && index !== rank) return;
+      if (onto === undefined && rank < shardCount && index !== rank) return;
       const at = insertionIndex(shard.files, file);
       const after = simulatedMakespanMs(shard.files, weight, workers, ms, at);
       const key = [after, after - shard.makespanMs, shard.durationMs, shard.files.length, index];
@@ -852,7 +887,10 @@ export function summarizeShardBalance(testFiles, manifest, shardCount, balancedS
  * shard. The caller may execute only this returned subset. Any ambiguity throws so workflow
  * callers can take the complete source-CI fallback instead of manufacturing an empty green. A
  * candidate with no manifest row is NOT ambiguous (W1-T4430): it is the fast tier at duration 0. */
-export function selectPlanReadingShard(candidateText, testFiles, manifest, shard) {
+/** W1-T18703: with `workers` the candidates are packed by makespan, as a full coverage run packs its files. `alsoText`
+ *  lists more suites, placed around the packed candidates: a shard given another list, or none, still runs its own
+ *  candidates. Without either this is the plan-reading lane's split. */
+export function selectPlanReadingShard(candidateText, testFiles, manifest, shard, { workers, alsoText = "" } = {}) {
   if (!shard || !Number.isInteger(shard.index) || !Number.isInteger(shard.count) ||
       shard.count < 1 || shard.index < 1 || shard.index > shard.count) {
     throw new Error("plan-reading candidates require a valid shard index/count");
@@ -864,9 +902,11 @@ export function selectPlanReadingShard(candidateText, testFiles, manifest, shard
     throw new Error("plan-reading candidate set is empty or contains a blank entry");
   }
 
+  const also = alsoText.split(/\r?\n/).filter((line) => line.length > 0);
+  if (also.length > 0 && workers === undefined) throw new Error("added suites need a worker count to be placed by");
   const known = new Set(testFiles);
   const seen = new Set();
-  for (const file of lines) {
+  for (const file of [...lines, ...also]) {
     if (
       file !== file.trim() ||
       file.includes("\\") ||
@@ -890,7 +930,10 @@ export function selectPlanReadingShard(candidateText, testFiles, manifest, shard
   }
 
   const candidates = [...seen].sort();
-  const balanced = balanceFilesByDuration(candidates, manifest, shard.count);
+  const own = [...lines].sort();
+  const balanced = workers === undefined
+    ? balanceFilesByDuration(candidates, manifest, shard.count)
+    : packFilesByMakespan(also, manifest, shard.count, workers, packFilesByMakespan(own, manifest, shard.count, workers));
   const files = balanced[shard.index - 1];
   const balance = summarizeShardBalance(candidates, manifest, shard.count, balanced);
   return {
@@ -899,6 +942,8 @@ export function selectPlanReadingShard(candidateText, testFiles, manifest, shard
     files,
     predictedDurationMs: files.reduce((sum, file) => sum + weightedDurationMs(file, manifest), 0),
     balance,
+    addedCount: also.length,
+    ...(workers === undefined ? {} : { makespansMs: balanced.map((shardFiles) => predictMakespanMs(shardFiles, manifest, workers)) }),
   };
 }
 
@@ -1137,6 +1182,26 @@ function parseShard(raw) {
   return { index, count };
 }
 
+/** The weights and the worker count one coverage split uses, from its flags (W1-T5923, W1-T4071). A full run and a
+ *  short one read them here, so both weigh a file alike (W1-T18703). Throws a RangeError on a bad `--workers`. */
+function coverageWeighing(argv, root, manifest, env) {
+  const instrumentedPath = getFlagValue(argv, "--instrumented-manifest");
+  const snapshotPath = getFlagValue(argv, "--snapshot");
+  const workersRaw = getFlagValue(argv, "--workers");
+  const workers = workersRaw === undefined ? undefined : Number(workersRaw);
+  if (workers !== undefined && (!Number.isInteger(workers) || workers < 1)) {
+    throw new RangeError(`--workers requires a positive integer, got ${JSON.stringify(workersRaw)}`);
+  }
+  const resolvedPath = getFlagValue(argv, "--resolved-ledger");
+  if (argv.includes("--resolved-ledger") && !resolvedPath) throw new Error("resolved coverage ledger requires a choice path");
+  if (resolvedPath !== undefined && (instrumentedPath === undefined || snapshotPath === undefined)) throw new Error("resolved coverage ledger requires an instrumented manifest and the chosen snapshot path");
+  const choice = resolvedPath === undefined ? undefined : readCoverageLedgerChoice(resolve(root, resolvedPath), env);
+  const ledger = instrumentedPath === undefined ? undefined : loadInstrumentedLedger(resolve(root, instrumentedPath),
+    snapshotPath === undefined ? undefined : resolve(root, snapshotPath), choice);
+  if (ledger?.warning) console.error(`test-tier-manifest: warning: ${ledger.warning}`);
+  return { ledger, workers, weighed: ledger === undefined ? manifest : instrumentedManifest(manifest, ledger.manifest) };
+}
+
 // W1-T10171: `log` receives the pool ladder's lines (default stderr); a test running the fast tier over
 // fixtures passes one, or its fixture POOL DEFECT verdict lands in the real CI log as a shard's failure.
 export function main(argv, { spawn = spawnSync, env = process.env, log = (line) => console.error(line) } = {}) {
@@ -1179,7 +1244,12 @@ export function main(argv, { spawn = spawnSync, env = process.env, log = (line) 
     // piped run to TAP. Reporters pair with destinations in order, so the duration reporter follows.
     const testArgs = ["--test", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--test-reporter=tap", "--test-reporter-destination=stdout"];
     if (pool) testArgs.push(POOL_ISOLATION_FLAG);
-    if (bounded) testArgs.push(...(bounded === "slow" ? slowTierHangBoundArgs() : fastTierHangBoundArgs(manifest)));
+    // Every bounded run force-exits, so it carries the exit-freeze flags too: a ci-shard file child froze in
+    // process.exit() after its last test had passed and held the shard to its 35-minute cancel (W1-T17702).
+    if (bounded) {
+      const bound = bounded === "slow" ? slowTierHangBoundArgs() : fastTierHangBoundArgs(manifest);
+      testArgs.push(...bound, ...NODE_EXIT_DEADLOCK_WORKAROUND_ARGS.filter((flag) => !bound.includes(flag)));
+    }
     const durationOutputRaw = env.RMD_TEST_DURATION_OUTPUT;
     if (durationOutputRaw && !quiet) {
       const resolved = resolve(root, durationOutputRaw);
@@ -1214,13 +1284,19 @@ export default async function* perAttempt(source) {
     const failuresPath = join(failuresDir, "failures.ndjson");
     try {
       const retry = argv.includes("--retry");
-      const args = [...testArgs, ...failingTestsReporterArgs(failuresPath, { append: retry })];
+      const progressPath = deadlineMs > 0 ? join(failuresDir, "summaries.ndjson") : undefined;
+      if (progressPath) writeFileSync(progressPath, "");
+      const args = [...testArgs, ...failingTestsReporterArgs(failuresPath, { append: retry, progressPath })];
       // The retry wrapper owns judging each attempt. Keeping it inside this runner makes this
-      // summary follow ALL its output, including scoped retries and tracked-tree diagnostics.
-      const status = retry
-        ? spawn(process.execPath, [resolve(root, "scripts/test-with-retry.mjs"), process.execPath, ...args, ...files],
-          { cwd: root, stdio: "inherit", env }).status ?? 1
-        : spawnJudgedRun(files, { spawn, cwd: root, args, pool, quiet, role, prefix, log, deadlineMs });
+      // summary follow all its output. One deadline around the wrapper covers both attempts.
+      let status;
+      if (retry) {
+        const result = spawnWithinTestDeadline(spawn, [resolve(root, "scripts/test-with-retry.mjs"), process.execPath, ...args, ...files],
+          { cwd: root, stdio: "inherit", env }, { deadlineMs, log });
+        status = deadlineMs > 0 && result.error?.code === "ETIMEDOUT" ? RUN_PAST_DEADLINE : result.status ?? 1;
+      } else {
+        status = spawnJudgedRun(files, { spawn, cwd: root, args, pool, quiet, role, prefix, log, deadlineMs });
+      }
       let text = "";
       try {
         text = readFileSync(failuresPath, "utf8");
@@ -1229,6 +1305,7 @@ export default async function* perAttempt(source) {
         // No reporter output means no test:fail event reached it.
       }
       for (const line of formatFailingTests(readFailingTests(text, root))) log(line);
+      if (status === RUN_PAST_DEADLINE) return reportSlowTierDeadline(unfinishedTestFiles(files, progressPath, root), deadlineMs, log);
       return status;
     } finally {
       rmSync(failuresDir, { recursive: true, force: true });
@@ -1374,11 +1451,14 @@ export default async function* perAttempt(source) {
       return 2;
     }
     try {
+      const { ledger, weighed, workers } = coverageWeighing(argv, root, manifest, env);
+      const alsoPath = getFlagValue(argv, "--also");
       const selection = selectPlanReadingShard(
         readFileSync(resolve(root, candidatePath), "utf8"),
         testFiles,
-        manifest,
+        weighed,
         shard,
+        { workers, alsoText: alsoPath === undefined ? "" : readFileSync(resolve(root, alsoPath), "utf8") },
       );
       console.error(
         "test-tier-manifest: plan-reading shard summary " +
@@ -1392,7 +1472,11 @@ export default async function* perAttempt(source) {
           `binding_floor_file=${selection.balance.bindingFloor?.file ?? "none"} ` +
           `binding_floor_duration_ms=${selection.balance.bindingFloor?.durationMs ?? 0} ` +
           `binding_floor_excess_ms=${selection.balance.bindingFloor?.excessOverMeanMs ?? 0} ` +
-          `fallback=none shard=${shard.index}/${shard.count}`,
+          `fallback=none shard=${shard.index}/${shard.count}` +
+          (selection.makespansMs === undefined
+            ? ""
+            : ` ledger=${ledger === undefined ? "uninstrumented" : `${ledger.source}:${ledger.digest}`} added_count=${selection.addedCount} workers=${workers} ` +
+              `predicted_makespan_ms=${selection.makespansMs[shard.index - 1]} slowest_makespan_ms=${Math.max(...selection.makespansMs)}`),
       );
       if (candidateMode === "select") {
         if (selection.files.length > 0) console.log(selection.files.join("\n"));
@@ -1426,28 +1510,14 @@ export default async function* perAttempt(source) {
     // W1-T5923: the coverage lane passes its instrumented ledger; without the flag this is
     // byte-for-byte the former uninstrumented split. W1-T4071: `--snapshot` names CI's folded
     // ledger, which replaces the committed one only when it is usable; `--workers` packs by makespan.
-    const instrumentedPath = getFlagValue(argv, "--instrumented-manifest");
-    const snapshotPath = getFlagValue(argv, "--snapshot");
-    const workersRaw = getFlagValue(argv, "--workers");
-    const workers = workersRaw === undefined ? undefined : Number(workersRaw);
-    if (workers !== undefined && (!Number.isInteger(workers) || workers < 1)) {
-      console.error(`test-tier-manifest: --workers requires a positive integer, got ${JSON.stringify(workersRaw)}`);
-      return 2;
-    }
-    const resolvedPath = getFlagValue(argv, "--resolved-ledger");
-    let ledger;
+    let weighing;
     try {
-      if (argv.includes("--resolved-ledger") && !resolvedPath) throw new Error("resolved coverage ledger requires a choice path");
-      if (resolvedPath !== undefined && (instrumentedPath === undefined || snapshotPath === undefined)) throw new Error("resolved coverage ledger requires an instrumented manifest and the chosen snapshot path");
-      const choice = resolvedPath === undefined ? undefined : readCoverageLedgerChoice(resolve(root, resolvedPath), env);
-      ledger = instrumentedPath === undefined ? undefined : loadInstrumentedLedger(resolve(root, instrumentedPath),
-        snapshotPath === undefined ? undefined : resolve(root, snapshotPath), choice);
+      weighing = coverageWeighing(argv, root, manifest, env);
     } catch (error) {
       console.error(`test-tier-manifest: ${error.message}`);
-      return 1;
+      return error instanceof RangeError ? 2 : 1;
     }
-    if (ledger?.warning) console.error(`test-tier-manifest: warning: ${ledger.warning}`);
-    const weighed = ledger === undefined ? manifest : instrumentedManifest(manifest, ledger.manifest);
+    const { ledger, weighed, workers } = weighing;
     if (ledger !== undefined) reportManifestFallbacks(testFiles, weighed);
     const balanced = workers === undefined
       ? balanceFilesByDuration(testFiles, weighed, shard.count)
@@ -1544,7 +1614,9 @@ export default async function* perAttempt(source) {
     if (runTier === "fast" && env.RMD_TEST_POOL !== "0") {
       return runShardWithPool(files, { fast, root, env, log, run: (subset, opts) => spawnTestFiles(subset, { ...opts, bounded: true }) }).status;
     }
-    return spawnTestFiles(files, { bounded: runTier, failures: runTier === "slow" });
+    const deadlineMs = runTier === "slow" ? slowTierDeadlineMs(env, log) : undefined;
+    if (deadlineMs <= 0) return reportSlowTierDeadline(files, deadlineMs, log);
+    return spawnTestFiles(files, { bounded: runTier, failures: runTier === "slow", deadlineMs });
   }
 
   const { fast, slow } = tierFiles(testFiles, manifest);
@@ -1559,5 +1631,5 @@ export default async function* perAttempt(source) {
 
 const isMain = Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  process.exit(main(process.argv.slice(2)));
+  process.exitCode = main(process.argv.slice(2));
 }

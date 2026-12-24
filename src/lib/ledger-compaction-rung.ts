@@ -35,7 +35,17 @@
  * a compaction fault can never block a write.
  */
 
-import { compactionStamp, LEDGER_COMPACTION_ARCHIVE_BOUND } from "./ledger-compact.js";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { basename } from "node:path";
+
+import { fixedClock } from "./clock.js";
+
+import {
+  compactionStamp,
+  LEDGER_COMPACT_MAX_ARCHIVE_BYTES,
+  LEDGER_COMPACTION_ARCHIVE_BOUND,
+  selectLedgerCompactionSources,
+} from "./ledger-compact.js";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 
@@ -100,7 +110,13 @@ export function decideLedgerCompaction(
   nowMs: number,
   trigger: LedgerCompactionTrigger = DEFAULT_LEDGER_COMPACTION_TRIGGER,
   /** W1-T16870: the corpus as this tick sees it, and what the last pass found when it found nothing. */
-  outcome?: { corpusKey: string; lastNothingEligible: LedgerCompactionNothingEligible | undefined },
+  outcome?: {
+    corpusKey: string;
+    lastNothingEligible: LedgerCompactionNothingEligible | undefined;
+    /** W1-T17059: the sources a pass at this tick would select, and the last pass its pricing declined. */
+    selectionKey?: string | undefined;
+    lastDeclined?: LedgerCompactionDeclined | undefined;
+  },
 ): LedgerCompactionDecision {
   const overCount = pressure.archiveCount > trigger.maxArchives;
   const overBytes = pressure.archiveBytes > trigger.maxArchiveBytes;
@@ -152,7 +168,106 @@ export function decideLedgerCompaction(
     };
   }
 
+  // W1-T17059: a pass over exactly these sources was priced and declined as unprofitable, and the same sources price
+  // the same, however many unselected rotations have arrived since. A different selection fires as before.
+  const declined = outcome?.lastDeclined;
+  if (declined !== undefined && outcome?.selectionKey !== undefined && declined.selectionKey === outcome.selectionKey) {
+    return {
+      fire: false,
+      overBound: true,
+      reason: `over bound (${over}) but the sources a pass would select are unchanged since its pricing declined them — ${declined.reason}`,
+    };
+  }
+
   return { fire: true, overBound: true, reason: `over bound — ${over}` };
+}
+
+/** W1-T17059: a pass whose pricing declined its selection, and the selection it declined. */
+export interface LedgerCompactionDeclined {
+  selectionKey: string;
+  /** The report's reason, which names the retired and re-read bytes. */
+  reason: string;
+}
+
+/**
+ * W1-T17059: what to remember from one pass. Only an exit-0 pass whose report is valid, compacted nothing, and gives
+ * the `unprofitable` reason `rmd ledger-compact` writes when it prices a rewrite and declines it is remembered, under
+ * the selection key the firing check computed; every other outcome returns undefined.
+ */
+export function ledgerCompactionDeclined(
+  selectionKey: string | undefined,
+  code: number,
+  report: string | undefined,
+): LedgerCompactionDeclined | undefined {
+  if (selectionKey === undefined || code !== 0 || report === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(report);
+  } catch {
+    // An unreadable report says nothing about what the pricing found; the caller reports it, and the next decision fires.
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object") return undefined;
+  const r = parsed as Record<string, unknown>;
+  if (r.sourceCount !== 0 || typeof r.reason !== "string" || !r.reason.startsWith("unprofitable")) return undefined;
+  return { selectionKey, reason: r.reason };
+}
+
+/** The gzip trailer's inflated size, as `rmd ledger-compact` reads it; undefined when the file is too short for one. */
+function gzipTrailerSize(path: string): number | undefined {
+  const fd = openSync(path, "r");
+  try {
+    const { size } = fstatSync(fd);
+    if (size < 20) return undefined;
+    const tail = Buffer.alloc(4);
+    readSync(fd, tail, 0, 4, size - 4);
+    return tail.readUInt32LE(0);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** What the selection key reads from the state directory: names, sizes and gzip trailers. */
+export interface LedgerSelectionIo {
+  readdir: (dir: string) => string[];
+  sizeOf: (path: string) => number;
+  gzipTrailerSizeOf?: (path: string) => number | undefined;
+}
+
+/**
+ * W1-T17059: identifies the sources a pass at `nowMs` would select, by name and compressed size, computed as the pass
+ * computes them (`selectLedgerCompactionSources`, with the age `daemonLedgerCompactArgs` passes) from names, sizes and
+ * gzip trailers alone; no archive is opened. Undefined when the selection cannot be computed or is empty, so nothing
+ * is skipped on a guess.
+ */
+export function ledgerCompactionSelectionKey(
+  stateDir: string,
+  pressure: LedgerCorpusPressure,
+  nowMs: number,
+  io: LedgerSelectionIo,
+  trigger: LedgerCompactionTrigger = DEFAULT_LEDGER_COMPACTION_TRIGGER,
+): string | undefined {
+  const trailerOf = io.gzipTrailerSizeOf ?? gzipTrailerSize;
+  try {
+    const selection = selectLedgerCompactionSources(
+      io.readdir(stateDir), stateDir, ledgerCompactionProtectedHours(pressure, trigger) / 24, undefined, fixedClock(nowMs).date(),
+      io.sizeOf,
+      (entry) => {
+        if (entry.form === "plain") return io.sizeOf(entry.path);
+        const size = trailerOf(entry.path);
+        // The pass would inflate this archive to learn its size; the key will not, and declines to name a selection.
+        if (size === undefined) throw new Error(`no gzip trailer for ${entry.path}`);
+        return size;
+      },
+      LEDGER_COMPACT_MAX_ARCHIVE_BYTES,
+    );
+    if (selection.sources.length === 0) return undefined;
+    return JSON.stringify(selection.sources.map(({ path }) => `${basename(path)}:${io.sizeOf(path)}`).sort());
+  } catch {
+    // A selection that cannot be computed (a rotation gone between listing and sizing) names no key, so the next
+    // decision is the one it would have been with no memory.
+    return undefined;
+  }
 }
 
 /** W1-T16870: what a pass that compacted nothing reported, and the corpus it judged. */

@@ -50,13 +50,14 @@ import {
   type MountHeadroomCell,
   type RandomisedMountRecommendation,
 } from "#src/lib/mount-recommender.js";
-import { loadMounts, mountsPath } from "#src/lib/mounts.js";
+import { loadMounts, mountsPath, resolveClaudeModelAlias } from "#src/lib/mounts.js";
 import { parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
 import { recordRoutingExperimentResults, type RoutingExperimentResult } from "#src/lib/routing-experiment-result.js";
 import { experimentArmForTask, routingExperimentFor, ROUTING_EXPERIMENTS, type RoutingExperiment } from "#src/lib/routing-experiments.js";
 import { recordRoutingPolicyEstimates, routingPolicyFloor, ROUTING_POLICY_ESTIMATE_STEP, type RoutingPolicyEstimate } from "#src/lib/routing-policy-estimate.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ROUTING_DRAW_METHOD } from "#src/lib/worker-provider.js";
+import { withClaudeLead } from "#test/helpers/claude-ladder.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
@@ -449,7 +450,7 @@ test("W1-T12143 criterion 2: on the production mounts table every covered row is
   const realText = readFileSync(realPath, "utf8");
   const real = loadMounts(realPath);
   // The same arms and cell, the treatments set to whatever the production table serves first today.
-  const experiment = { ...small("sol62-vs-sonnet55"), claudeModel: exact(real.capabilities!.claudeCandidates!.balanced![0]!),
+  const experiment = { ...small("sol62-vs-sonnet55"), claudeModel: exact(resolveClaudeModelAlias("sonnet", real.capabilities)),
     codexModel: exact(real.capabilities!.codex.balanced!.high![0]!) };
   writeFileSync(join(h.root, MOUNTS), realText);
   const [rec] = randomisedMountRecommendations(h.evidence(), real, [experiment], HOST).recommendations;
@@ -707,9 +708,10 @@ test("W1-T12143 criterion 4: a routing.policy.estimate cell the producer leaves 
 
 // ── Round 1 (review 6010388498): each finding reproduced on the production path ──────────────────────────────
 
-/** The production mounts table, copied into `h`'s repo, and as the loader reads it. */
+/** The production mounts table, copied into `h`'s repo with the experiments' own Claude arms leading, and as the loader reads it. */
 function productionTable(h: ReturnType<typeof harness>) {
-  const text = readFileSync(join(REPO_ROOT, MOUNTS), "utf8");
+  const text = withClaudeLead(withClaudeLead(readFileSync(join(REPO_ROOT, MOUNTS), "utf8"), "economy", "claude-haiku-5-5"),
+    "balanced", "claude-sonnet-5-5");
   writeFileSync(join(h.root, MOUNTS), text);
   return { text, mounts: loadMounts(join(h.root, MOUNTS)) };
 }

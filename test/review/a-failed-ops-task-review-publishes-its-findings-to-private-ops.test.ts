@@ -139,7 +139,7 @@ test("W1-T15077 criterion 2: the public status and comment carry no claim or fin
   assert.ok(page.includes(REASON) && page.includes(MECHANISM), "positive control: the private page carries the text");
   const comment = opsReviewCommentBody("failure", [{ claim: "a renewed token posts", proof: "unit test: c1" },
     { claim: "a 401 retries once", proof: "unit test: c2" }] as never, record("failure").criteria as never);
-  assert.equal(comment, "**remudero-review=failure** — detailed evidence retained on host\n\n- PASS: a renewed token posts\n- FAIL: a 401 retries once",
+  assert.equal(comment, "**remudero-review=failure** — detailed evidence retained on host\n\n- PASS: a renewed token posts\n- FAIL: a 401 retries once\n  - unmet: proof passed, judged unmet; detailed evidence is retained on the host",
     "THE CLAIM: the public comment is today's, byte for byte");
   for (const text of [REASON, MECHANISM, REMEDY, "8118"]) {
     assert.ok(!posted[0]!.description!.includes(text) && !comment.includes(text), `THE CLAIM: no public text carries ${text}`);

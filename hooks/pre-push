@@ -75,6 +75,21 @@ dispatch_claim_update() {
   case "$1" in refs/rmd-dispatch/?*) ;; *) return 1 ;; esac
   dispatch_object_id "$2" && dispatch_object_id "$3"
 }
+# W1-T17681 — A TASK-ID RESERVATION PUSH CARRIES NO SOURCE CONTENT EITHER. `rmd next-task-id` claims an id by
+# pushing an orphan commit over the EMPTY TREE to refs/rmd-id/W1-T<n> (task-id-reservation.ts
+# commitReservationAnchorSteps), one push per probed id. OBSERVED 2026-12-21: each probe ran every content gate
+# below (about 9 s idle, minutes under host load), so one contested id took about 50 min to reserve. A line counts
+# as a reservation only when the ref name, both object ids AND the pushed commit's tree (the empty tree, read from
+# this clone) all match; anything else keeps every gate.
+reservation_refs=""
+empty_tree=""
+reservation_update() {
+  case "$1" in refs/rmd-id/W1-T[0-9]*) ;; *) return 1 ;; esac
+  case "${1#refs/rmd-id/W1-T}" in *[!0-9]*) return 1 ;; esac
+  dispatch_object_id "$2" && dispatch_object_id "$3" || return 1
+  [ -n "$empty_tree" ] || empty_tree="$(git hash-object -t tree /dev/null 2>/dev/null)" || return 1
+  [ -n "$empty_tree" ] && [ "$(git rev-parse --verify --quiet "$2^{tree}" 2>/dev/null)" = "$empty_tree" ]
+}
 while read -r _local_ref _local_sha remote_ref _remote_sha; do
   if [ -z "$_local_sha" ]; then
     [ -z "$_local_ref" ] || dispatch_input_known=0
@@ -87,18 +102,24 @@ while read -r _local_ref _local_sha remote_ref _remote_sha; do
     deleted_refs="${deleted_refs:+$deleted_refs }${remote_ref:-?}"
   elif dispatch_claim_update "$remote_ref" "$_local_sha" "$_remote_sha"; then
     dispatch_refs="${dispatch_refs:+$dispatch_refs }$remote_ref"
+  elif reservation_update "$remote_ref" "$_local_sha" "$_remote_sha"; then
+    reservation_refs="${reservation_refs:+$reservation_refs }$remote_ref"
   else
     live_lines=$((live_lines + 1))
   fi
 done <<EOF_PUSH_LINES
 $push_lines
 EOF_PUSH_LINES
-if [ -n "$deleted_refs" ] && [ "$live_lines" -eq 0 ] && [ -z "$dispatch_refs" ]; then
+if [ -n "$deleted_refs" ] && [ "$live_lines" -eq 0 ] && [ -z "$dispatch_refs" ] && [ -z "$reservation_refs" ]; then
   echo "pre-push: deletion-only push of $deleted_refs — no content to gate, every check skipped (a named skip, NOT a pass)" >&2
   exit 0
 fi
-if [ -n "$dispatch_refs" ] && [ "$live_lines" -eq 0 ] && [ "$dispatch_input_known" -eq 1 ]; then
+if [ -n "$dispatch_refs" ] && [ "$live_lines" -eq 0 ] && [ -z "$reservation_refs" ] && [ "$dispatch_input_known" -eq 1 ]; then
   echo "pre-push: dispatch-claim-only push of $dispatch_refs — no source content to gate, every content check skipped (a named skip, NOT a pass)" >&2
+  exit 0
+fi
+if [ -n "$reservation_refs" ] && [ "$live_lines" -eq 0 ] && [ -z "$dispatch_refs" ] && [ "$dispatch_input_known" -eq 1 ]; then
+  echo "pre-push: reservation-only push of $reservation_refs — no source content to gate, every content check skipped (a named skip, NOT a pass)" >&2
   exit 0
 fi
 

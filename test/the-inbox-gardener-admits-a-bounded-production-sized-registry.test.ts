@@ -80,11 +80,10 @@ test("W1-T10038 criterion 2: an oversized registry is refused before projection 
 });
 
 test("W1-T10038 criterion 3: count and identity protections survive larger byte admission", async t => {
-  // W1-T13202 raised the count bound; the fixture stays one past it and under the byte bound.
-  const f = await fixture(t, INBOX_GARDENER_SOURCE_LIMITS.proposals + 1, 0);
+  // W1-T18524: the number of asks refuses nothing; the old bound was 8,192. Every ask becomes a candidate, none is cut off.
+  const f = await fixture(t, 8193, 0);
   assert.ok(Buffer.byteLength(readFileSync(f.registry, "utf8")) < INBOX_GARDENER_SOURCE_LIMITS.registryBytes);
-  await assert.rejects(f.ports().capture(), /population exceeds/);
-  assert.equal(existsSync(f.index), false);
+  assert.equal((await f.ports().capture()).candidates.length, 8193);
   const proposals = parseProposalRegistry(readFileSync(f.registry, "utf8")).slice(0, 1400);
   for (const p of proposals) if (!mechanicalAskPurpose(p)) p.summary += "x".repeat(850);
   writeFileSync(f.registry, JSON.stringify({ proposals })); await f.refresh();

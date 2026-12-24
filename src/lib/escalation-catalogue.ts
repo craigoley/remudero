@@ -2,7 +2,7 @@ import { DISK_FAIL_BYTES, DISK_WARN_BYTES, humanBytes } from "./doctor.js";
 import type { IdleReasonBucket } from "./drain.js";
 import { ghRateLimitWindow, type GhRateLimitProvenance } from "./daemon-health.js";
 import { quantileOf } from "./daemon-memory-policy.js";
-import { ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
 import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
 import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./ledger.js";
 import type { ReplayStranded } from "./inbox-replay.js";
@@ -243,6 +243,60 @@ export const DAEMON_CLEAN_EXIT_STEPS: ReadonlySet<string> = new Set([
  *  the newest boot, so these rows are the instance's lifetime history. */
 export const DAEMON_ABNORMAL_EXIT_STEP = "daemon.crash.abnormal_exit";
 export const DAEMON_CLEAN_EXIT_OBSERVED_STEP = "daemon.clean_exit.observed";
+/** An idle product daemon parks on purpose: it writes this row and this summary, and the entrypoint records exit 78.
+ *  The code alone proves nothing, so a 78 without that record stays an abnormal exit. */
+export const DAEMON_PARK_STEP = "daemon.idle_starved.enter";
+export const DAEMON_PARK_EXIT_CODE = 78;
+export const DAEMON_PARK_STOP_DETAIL = "confirmed empty PR board and no task that can start";
+
+/** W1-T17385: the row a daemon process writes as an exception nothing caught ends it. It sits beside
+ *  `cli.unhandled_rejection` and, like it, carries a `CLI-` run id: the listener cannot know the daemon's own run id, so
+ *  {@link classifyEndedDaemonProcesses} ties the row to its process by the `host` and `actor_pid` every row is stamped with. */
+export const CLI_UNCAUGHT_EXCEPTION_STEP = "cli.uncaught_exception";
+/** Row-size bounds, not gates: the message as an issue title can show it, and the top frames of the stack. */
+export const UNCAUGHT_EXCEPTION_MESSAGE_CHARS = GITHUB_ISSUE_TITLE_LIMIT;
+export const UNCAUGHT_EXCEPTION_STACK_FRAMES = 8;
+export const UNCAUGHT_EXCEPTION_STACK_CHARS = 2_000;
+
+const cut = (text: string, chars: number): string => (text.length > chars ? `${text.slice(0, chars - 1)}…` : text);
+
+/** Pure: the error's message and the top of its stack, each cut to its bound. A thrown non-Error has no stack. */
+export function uncaughtExceptionFields(error: unknown): { error: string; stack: string | null } {
+  const message = error instanceof Error ? error.message : String(error);
+  const stack = error instanceof Error && typeof error.stack === "string" ? error.stack : null;
+  let frames = 0;
+  const top = stack?.split("\n").filter((line) => !/^\s+at /.test(line) || ++frames <= UNCAUGHT_EXCEPTION_STACK_FRAMES).join("\n");
+  return { error: cut(message, UNCAUGHT_EXCEPTION_MESSAGE_CHARS), stack: top === undefined ? null : cut(top, UNCAUGHT_EXCEPTION_STACK_CHARS) };
+}
+
+/** Set once the process carries the listener, so a second install does not write a second row. */
+let uncaughtExceptionLedgered = false;
+
+/**
+ * W1-T17385 — an exception no code catches ends Node with exit code 1 and only a stack on stderr. A fleet daemon's
+ * stderr is the container's, so the next boot's crash row read exit code 1 and stop_detail null with nothing to say why.
+ * This registers an `uncaughtExceptionMonitor` listener on the process, which only OBSERVES: Node still prints the stack
+ * and exits as it did. The listener appends one row, synchronously, naming the error and the top of its stack, and never
+ * the process environment. A row that cannot be written is said on stderr and never replaces the exception being reported.
+ * `step` is the step the row is written under (the daemon's install in src/run-task.ts names it); `ledgerPath` is
+ * resolved when the exception comes.
+ *
+ * @returns whether this call installed the listener — `false` when the process already has it.
+ */
+export function installUncaughtExceptionLedger(row: { step: string; ledgerPath: () => string }): boolean {
+  if (uncaughtExceptionLedgered) return false;
+  uncaughtExceptionLedgered = true;
+  process.on("uncaughtExceptionMonitor", (error: unknown, origin: string) => {
+    try {
+      appendLedger(row.ledgerPath(), {
+        run_id: `CLI-${systemClock.now()}`, task_id: "CLI", step: row.step, verb: process.argv[2] ?? "(none)", origin, ...uncaughtExceptionFields(error),
+      });
+    } catch (failure) {
+      process.stderr.write(`rmd: the uncaught exception was not ledgered -- ${String((failure as Error)?.message ?? failure)}\n`);
+    }
+  });
+  return true;
+}
 
 /** The last `daemon.memory` sample an ended process wrote. */
 export interface DaemonMemoryEvidence {
@@ -267,7 +321,8 @@ export interface DaemonProcessEnd {
   heapLimitLine?: string;
   exitCode?: number;
   heapLimitBytes?: number;
-  /** W1-T14733: the stopDetail of the process's own daemon.summary, when it wrote one: what it stopped on. */
+  /** W1-T14733: the stopDetail of the process's own daemon.summary, when it wrote one: what it stopped on. W1-T17385:
+   *  without one, the error of the {@link CLI_UNCAUGHT_EXCEPTION_STEP} row the process wrote as it died. */
   stopDetail?: string;
 }
 
@@ -301,8 +356,12 @@ export function classifyEndedDaemonProcesses(
   currentBootTs: string,
 ): DaemonProcessEnd[] {
   const judged = new Set<string>();
-  const boots: { runId: string; ts: string; ms: number }[] = [];
+  const boots: { runId: string; ts: string; ms: number; process?: string }[] = [];
   const perRun = new Map<string, { ms: number; row: Record<string, unknown> }[]>();
+  // W1-T17385: an uncaught-exception row carries a CLI- run id, so it is tied to its process by host and pid.
+  const processKey = (row: Record<string, unknown>): string | undefined =>
+    typeof row.host === "string" && finiteNumber(row.actor_pid) !== undefined ? `${row.host}\u0000${row.actor_pid}` : undefined;
+  const uncaught = new Map<string, { ms: number; error: string }[]>();
   for (const row of rows) {
     const step = row.step;
     if ((step === DAEMON_ABNORMAL_EXIT_STEP || step === DAEMON_CLEAN_EXIT_OBSERVED_STEP) && typeof row.prior_run_id === "string") {
@@ -310,8 +369,12 @@ export function classifyEndedDaemonProcesses(
     }
     const runId = row.run_id;
     const ms = Date.parse(String(row.ts ?? ""));
+    const key = processKey(row);
+    if (step === CLI_UNCAUGHT_EXCEPTION_STEP && key !== undefined && Number.isFinite(ms) && typeof row.error === "string") {
+      uncaught.set(key, [...(uncaught.get(key) ?? []), { ms, error: row.error }]);
+    }
     if (typeof runId !== "string" || !runId.startsWith("DAEMON-") || !Number.isFinite(ms)) continue;
-    if (step === "daemon.boot") boots.push({ runId, ts: String(row.ts), ms });
+    if (step === "daemon.boot") boots.push({ runId, ts: String(row.ts), ms, ...(key === undefined ? {} : { process: key }) });
     const seen = perRun.get(runId) ?? [];
     seen.push({ ms, row });
     perRun.set(runId, seen);
@@ -333,7 +396,9 @@ export function classifyEndedDaemonProcesses(
     // Without it, only stop reasons whose exit mapping is clean may teach clean lifetime history.
     const cleanSummary = summary && ["stopped", "max_reached", "stale", "heap_pressure"].includes(String(summary.stopReason))
       ? { row: summary } : undefined;
-    const clean = exit
+    const parked = (exit === undefined || exit.exit_code === DAEMON_PARK_EXIT_CODE) &&
+      (summary?.stopReason === "idle_starved" || own.some(({ row }) => row.step === DAEMON_PARK_STEP));
+    const clean = parked ? { row: { step: DAEMON_PARK_STEP } } : exit
       ? (exit.clean_exit === true ? { row: exit } : undefined)
       : (own.find(({ row }) => DAEMON_CLEAN_EXIT_STEPS.has(String(row.step))) ?? cleanSummary);
     const memory = own.filter(({ row }) => row.step === "daemon.memory").at(-1)?.row;
@@ -342,6 +407,9 @@ export function classifyEndedDaemonProcesses(
       .map(({ row }) => heapLimitLineOf(row)).filter(Boolean).at(-1);
     const freshnessMarker = rows.find((r) => r.step === "daemon.boot" && r.run_id === nextBoot?.runId)?.priorExitReason === "freshness";
     const freshness = freshnessMarker && (!exit || exit.clean_exit === true);
+    const died = boot.process === undefined ? undefined
+      : (uncaught.get(boot.process) ?? []).filter((r) => r.ms >= boot.ms && r.ms <= nextMs).at(-1);
+    const stopDetail = typeof summary?.stopDetail === "string" ? summary.stopDetail : died?.error;
     ended.push({
       runId: boot.runId,
       bootTs: boot.ts,
@@ -353,7 +421,7 @@ export function classifyEndedDaemonProcesses(
       ...(heapLine ? { heapLimitLine: heapLine } : {}),
       exitCode: finiteNumber(exit?.exit_code),
       heapLimitBytes: finiteNumber(policy?.heap_size_limit),
-      ...(typeof summary?.stopDetail === "string" ? { stopDetail: summary.stopDetail } : {}),
+      ...(stopDetail === undefined ? {} : { stopDetail }),
     });
   });
   return ended;
@@ -379,6 +447,8 @@ export interface DaemonLifetimeRecord {
   endedTs: string;
   lifetimeMs: number;
   clean: boolean;
+  /** An idle park. It ends a run of crashes, but how long it lived says nothing about how long a busy daemon lives. */
+  parked?: boolean;
   /** W1-T14733: what an abnormal exit stopped on, when its summary said; null when it said nothing. */
   stopDetail?: string | null;
 }
@@ -433,6 +503,10 @@ function lifetimeRecordOf(row: Record<string, unknown>): DaemonLifetimeRecord | 
   if (row.step !== DAEMON_ABNORMAL_EXIT_STEP && row.step !== DAEMON_CLEAN_EXIT_OBSERVED_STEP) return undefined;
   const lifetimeMs = row.lifetime_ms;
   if (typeof row.prior_run_id !== "string" || typeof row.ended_ts !== "string" || typeof lifetimeMs !== "number") return undefined;
+  // Rows written before parks were told apart hold a park as an abnormal exit; its code and detail still name it.
+  const parked = row.clean_step === DAEMON_PARK_STEP ||
+    (row.exit_code === DAEMON_PARK_EXIT_CODE && row.stop_detail === DAEMON_PARK_STOP_DETAIL);
+  if (parked) return { runId: row.prior_run_id, endedTs: row.ended_ts, lifetimeMs, clean: true, parked };
   return { runId: row.prior_run_id, endedTs: row.ended_ts, lifetimeMs, clean: row.step === DAEMON_CLEAN_EXIT_OBSERVED_STEP,
     ...(row.step === DAEMON_ABNORMAL_EXIT_STEP ? { stopDetail: typeof row.stop_detail === "string" ? row.stop_detail : null } : {}) };
 }
@@ -584,7 +658,7 @@ export function runDaemonCrashSentinel(
   for (const row of newRows) appendLedger(ctx.ledgerPath, row);
   const allRows = [...lines.filter((l) => lifetimeRecordOf(l) !== undefined), ...newRows];
   const history = allRows.map(lifetimeRecordOf).filter((r): r is DaemonLifetimeRecord => r !== undefined);
-  const learned = learnedCleanLifetime(history.filter((r) => r.clean).map((r) => r.lifetimeMs));
+  const learned = learnedCleanLifetime(history.filter((r) => r.clean && !r.parked).map((r) => r.lifetimeMs));
   if (!learned) return {};
   const abnormalRows = newRows.filter((row) => row.step === DAEMON_ABNORMAL_EXIT_STEP);
   const state = incidentState(lines);
@@ -595,6 +669,12 @@ export function runDaemonCrashSentinel(
   const outlived = newestEnd?.cleanStep && newestEnd.lifetimeMs > recoveryP90 ? newestEnd : undefined;
   if (open && outlived) {
     clearDaemonCrashLoopIncident(open, `${outlived.runId} lived ${minutes(outlived.lifetimeMs)} min, past the learned p90 (${learnedLine(learned)})`, ctx);
+    open = undefined;
+    incident = "cleared";
+  }
+  const openedOn = open?.runFirst;
+  if (open && history.some((r) => r.runId === openedOn && r.parked)) {
+    clearDaemonCrashLoopIncident(open, `${openedOn} stopped on purpose because it had no work`, ctx, "there was no crash loop");
     open = undefined;
     incident = "cleared";
   }
@@ -1733,7 +1813,9 @@ export function createHostHeadroomPage(
 
   const readRows = async (since: number, steps: readonly string[]): Promise<readonly HeadroomRow[]> => {
     const read = await (ports.readHistory ?? ledgerRowsFor)(stateDir, { since: clockFromMillisFn(() => since).iso(), steps },
-      { refuseIncomplete: true, signal: stopped.signal });
+      { refuseIncomplete: true, signal: stopped.signal,
+        // W1-T18008: the page's own rows are kept per archive. The older steps are the ledger's commonest rows: never copied.
+        ...(steps === HOST_HEADROOM_STEPS ? { rotationLines: ledgerLineDigests(stateDir, { holder: "host-headroom", version: "1", steps }) } : {}) });
     if (!read.ok) throw new Error(`host headroom history unreadable (${read.unread.length} ledger sources)`);
     return read.rows;
   };
@@ -1792,6 +1874,54 @@ export function createHostHeadroomPage(
     }
   })().finally(() => { reading = undefined; });
 
+  /** True from the decision to page until the page is recorded: a hold observed meanwhile owes no second page. */
+  let raising = false;
+  /** Files the page for a hold past its bound and records it. */
+  const deliver = async (at: number, observation: HostHeadroomObservation,
+    hold: { since: number; duration: number; bound: number; samples: number; learned: boolean }): Promise<void> => {
+    const { since, duration, bound, samples, learned } = hold;
+    const host = (ports.readHost ?? readReviewHostObservation)();
+    const value = (reading: number | undefined): string => reading === undefined ? "unavailable" : String(reading);
+    const minutes = (ms: number): string => `${Number((ms / 60_000).toFixed(2))} min`;
+    let processes: string;
+    try {
+      const top = await (ports.readProcesses?.() ?? readHeadroomCpuConsumers(stateDir));
+      const cell = (s: string) => `\`${s.replace(/[\x00-\x1f\x7f`]/g, "?")}\``;
+      processes = top.map(process => `- ${cell(process.command)} (${process.cpu}% CPU), cwd ${process.cwd ? cell(process.cwd) : "unavailable"}`).join("\n")
+        || "No attributable consumers were visible.";
+    } catch (error) {
+      const reason = error instanceof Error ? error.name : "unknown error";
+      processes = `Process table read failed (${reason}).`;
+    }
+    const runId = `DAEMON-host-headroom-${at}`;
+    const issueUrl = await tryEscalateAsync({
+      class: "BLOCKED", taskId: `daemon-host-headroom-${since}`, runId,
+      summary: "Build lanes held for host headroom while tasks wait",
+      detail: `${observation.reason} has held all ${observation.freeLanes} free lanes for ${minutes(duration)} with ` +
+        `${observation.dispatchable} dispatchable task(s) waiting. Bound ${minutes(bound)} (${learned
+          ? `p90 of ${samples} holds that ended with a build start over the last 30 days`
+          : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).\n\n` +
+        `Admission evidence: ${JSON.stringify(observation.evidence)}.\n` +
+        `Host load (1 min) ${value(host.hostLoad1)} on ${value(host.hostCpuCount)} CPUs. ` +
+        `CPU PSI avg10 some ${value(host.cpuPsiSomeAvg10Pct)}%, full ${value(host.cpuPsiFullAvg10Pct)}%. ` +
+        `Memory PSI avg10 some ${value(host.memoryPsiSomeAvg10Pct)}%, MemAvailable ${value(host.memAvailableMib)} MiB.\n\n` +
+        `Top CPU consumers outside this fleet's process tree in the daemon's visible process table:\n${processes}`,
+      options: [
+        { label: "inspect the reported workload", detail: "Check the listed working directories and confirm which work can yield CPU." },
+        { label: "wait for dispatch to resume", detail: "The first subsequent build start closes this issue." },
+      ],
+      recommendation: "inspect the reported workload",
+      consequence: "Queued builds continue to wait while admission is held.",
+    }, { issues: gateway(), ledgerPath: ctx.ledgerPath, runId, triage: { mode: "shadow" } });
+    pending = { since, at, url: issueUrl };
+    marker(HOST_HEADROOM_ESCALATED, at, {
+      reason: observation.reason, hold_started_at_ms: since, duration_ms: duration,
+      free_lanes: observation.freeLanes, dispatchable: observation.dispatchable,
+      bound_ms: bound, bound_source: learned ? "p90" : "fallback", samples,
+      issue_url: issueUrl, delivered: issueUrl !== null,
+    });
+  };
+
   return {
     loaded: () => history !== undefined,
     /** Starts the history read unless it is made, running, stopped or just failed. */
@@ -1809,63 +1939,26 @@ export function createHostHeadroomPage(
     interrupt: (at?: number) => { if (episode !== undefined && (at === undefined || episode.since <= at)) episode = undefined; },
     armed: () => episode !== undefined || pending !== undefined,
     recover,
-    /** Judges the hold at `at`. Waits for the history when it is unread; the daemon calls {@link hold} and `load` then. */
-    async observe(at: number, observation: HostHeadroomObservation): Promise<void> {
+    /** Judges the hold at `at`. Waits for the history when it is unread; the daemon calls {@link hold} and `load` then.
+     *  W1-T18130: a page it owes is returned as `delivering`, never awaited here: before it is filed a judge worker runs,
+     *  and that worker waits for the very memory whose shortage the page reports. */
+    async observe(at: number, observation: HostHeadroomObservation): Promise<{ delivering?: Promise<void> }> {
       if (observation.dispatchable <= 0 || observation.freeLanes <= 0) {
         episode = undefined;
-        return;
+        return {};
       }
       const active = episode ??= { since: at };
       if (history === undefined) await (await read(at)).closing;
-      if (pending !== undefined || episode !== active) return;
+      if (raising || pending !== undefined || episode !== active) return {};
       const { since } = active;
       history = history!.filter(sample => sample.ended >= at - HEADROOM_HISTORY_MS && sample.ended <= at);
       const samples = history.length;
       const learned = samples >= HEADROOM_MIN_SAMPLES;
       const bound = learned ? quantileOf(history.map(sample => sample.duration), 0.9)! : HEADROOM_FALLBACK_MS;
       const duration = at - since;
-      if (duration <= bound) return;
-
-      const host = (ports.readHost ?? readReviewHostObservation)();
-      const value = (reading: number | undefined): string => reading === undefined ? "unavailable" : String(reading);
-      const minutes = (ms: number): string => `${Number((ms / 60_000).toFixed(2))} min`;
-      let processes: string;
-      try {
-        const top = await (ports.readProcesses?.() ?? readHeadroomCpuConsumers(stateDir));
-        const cell = (s: string) => `\`${s.replace(/[\x00-\x1f\x7f`]/g, "?")}\``;
-        processes = top.map(process => `- ${cell(process.command)} (${process.cpu}% CPU), cwd ${process.cwd ? cell(process.cwd) : "unavailable"}`).join("\n")
-          || "No attributable consumers were visible.";
-      } catch (error) {
-        const reason = error instanceof Error ? error.name : "unknown error";
-        processes = `Process table read failed (${reason}).`;
-      }
-      const runId = `DAEMON-host-headroom-${at}`;
-      const issueUrl = await tryEscalateAsync({
-        class: "BLOCKED", taskId: `daemon-host-headroom-${since}`, runId,
-        summary: "Build lanes held for host headroom while tasks wait",
-        detail: `${observation.reason} has held all ${observation.freeLanes} free lanes for ${minutes(duration)} with ` +
-          `${observation.dispatchable} dispatchable task(s) waiting. Bound ${minutes(bound)} (${learned
-            ? `p90 of ${samples} holds that ended with a build start over the last 30 days`
-            : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).\n\n` +
-          `Admission evidence: ${JSON.stringify(observation.evidence)}.\n` +
-          `Host load (1 min) ${value(host.hostLoad1)} on ${value(host.hostCpuCount)} CPUs. ` +
-          `CPU PSI avg10 some ${value(host.cpuPsiSomeAvg10Pct)}%, full ${value(host.cpuPsiFullAvg10Pct)}%. ` +
-          `Memory PSI avg10 some ${value(host.memoryPsiSomeAvg10Pct)}%, MemAvailable ${value(host.memAvailableMib)} MiB.\n\n` +
-          `Top CPU consumers outside this fleet's process tree in the daemon's visible process table:\n${processes}`,
-        options: [
-          { label: "inspect the reported workload", detail: "Check the listed working directories and confirm which work can yield CPU." },
-          { label: "wait for dispatch to resume", detail: "The first subsequent build start closes this issue." },
-        ],
-        recommendation: "inspect the reported workload",
-        consequence: "Queued builds continue to wait while admission is held.",
-      }, { issues: gateway(), ledgerPath: ctx.ledgerPath, runId, triage: { mode: "shadow" } });
-      pending = { since, at, url: issueUrl };
-      marker(HOST_HEADROOM_ESCALATED, at, {
-        reason: observation.reason, hold_started_at_ms: since, duration_ms: duration,
-        free_lanes: observation.freeLanes, dispatchable: observation.dispatchable,
-        bound_ms: bound, bound_source: learned ? "p90" : "fallback", samples,
-        issue_url: issueUrl, delivered: issueUrl !== null,
-      });
+      if (duration <= bound) return {};
+      raising = true;
+      return { delivering: deliver(at, observation, { since, duration, bound, samples, learned }).finally(() => { raising = false; }) };
     },
   };
 }
@@ -1877,9 +1970,13 @@ export const CLAIM_STALL_CLEARED_STEP = "dispatch.claim_stall.cleared";
 type ClaimStallCtx = { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway };
 
 /** The page's own rows, read off the event loop from the ledger union (live file and rotations). W1-T15633: through the
- *  key manifests, so only rotations holding one of `steps` are opened; a boot's page had streamed every rotation. */
+ *  key manifests, so only rotations holding one of `steps` are opened; a boot's page had streamed every rotation.
+ *  W1-T18634: every task start asks for the page markers, so those few rows are kept per archive and each archive is
+ *  opened once. A read that also asks for a common step (`run.start`, `dispatch.claim`) runs only to open a page. */
 async function claimStallRows(ctx: ClaimStallCtx, steps: readonly string[]): Promise<Array<Record<string, unknown>>> {
-  return (await ledgerRowsFor(dirname(ctx.ledgerPath), { steps: [...steps] })).rows;
+  const stateDir = dirname(ctx.ledgerPath);
+  return (await ledgerRowsFor(stateDir, { steps: [...steps] }, steps.every((step) => PAGE_MARKER_STEPS.includes(step))
+    ? { rotationLines: ledgerLineDigests(stateDir, { holder: "dispatch-pages", version: "1", steps: PAGE_MARKER_STEPS }) } : {})).rows;
 }
 
 /**
@@ -2113,11 +2210,11 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
         `W1-T14608: the newest task started at ${info.lastStartAt}, ${minutes(info.sinceLastStartMs)} ago, past the bound of ` +
         `${minutes(info.boundMs)} (${info.source}: ${bound}). For ${info.ticksWithoutStart} ticks in a row past that bound, ` +
         `${info.freeLanes} lane(s) were free and ${info.dispatchable} task(s) were dispatchable, and no task started. The newest ` +
-        `tick ended on \`${ended}\`. The daemon is live; it closes this issue when a task next starts.`,
+        `tick ended on \`${ended}\`. The ${ctx.repo} daemon is live; it closes this issue when a task next starts.`,
       options: [
         {
           label: "inspect the stalled path",
-          detail: `Read the core daemon's rows for \`${ended}\` and the branch that writes them: each tick ended there before a task started.`,
+          detail: `Read the ${ctx.repo} daemon's rows for \`${ended}\` and the branch that writes them: each tick ended there before a task started.`,
         },
         {
           label: "acknowledge and wait",
@@ -2476,6 +2573,10 @@ export function escalateReplayStranded(
 /** W1-T14611: the ledger markers of the unresolved-instance SRE lane page — one per open, one per clear. */
 export const SRE_LANE_UNRESOLVED_ESCALATED_STEP = "sre_lane.unresolved_escalated";
 export const SRE_LANE_UNRESOLVED_CLEARED_STEP = "sre_lane.unresolved_cleared";
+
+/** W1-T18634: the open and cleared markers of the pages {@link claimStallRows} serves: a few rows a week. */
+const PAGE_MARKER_STEPS: readonly string[] = [CLAIM_STALL_ESCALATED_STEP, CLAIM_STALL_CLEARED_STEP, NO_START_ESCALATED_STEP,
+  NO_START_CLEARED_STEP, SRE_LANE_UNRESOLVED_ESCALATED_STEP, SRE_LANE_UNRESOLVED_CLEARED_STEP];
 
 export interface SreLaneUnresolvedInfo {
   primary: string;

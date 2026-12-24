@@ -1821,6 +1821,33 @@ export interface components {
       /** W1-T5626: `queued` when this write's feedback record was staged under the state root for the daemon's landing sweep (W1-T5460) and is not yet on origin/main; absent when staging or its queue confirmation fails, with `landing_error` recorded in the `panel.feedback_submitted` ledger row (W1-T5731). */
       landing?: "queued";
     };
+    ProductNote: {
+      id: string;
+      text: string;
+      submittedAt: string;
+      /** `built` means that every task the note led to is merged; it does not say that a release is live. `stuck` still retries, no sooner than `retryAt`. */
+      state: "received" | "planning" | "stuck" | "question" | "covered" | "plan_change_open" | "closed" | "planned" | "built";
+      detail?: string;
+      retryAt?: string;
+      prUrl?: string;
+      issueUrl?: string;
+      tasks?: (string)[];
+    };
+    ProductNotesResult: {
+      repository: string;
+      accepts: boolean;
+      notes: (ProductNote)[];
+    };
+    SubmitProductNoteRequest: {
+      /** At most 8192 bytes of UTF-8, with no NUL character. */
+      text: string;
+      submissionKey: string;
+    };
+    SubmitProductNoteResult: {
+      ok: boolean;
+      replayed: boolean;
+      note: ProductNote;
+    };
     /** One bounded activity, workstream, or authoritative artifact row. */
     OperatorActivityItem: {
       id: string;
@@ -4069,7 +4096,7 @@ export interface components {
     };
     ProviderRoutingPreferenceBypass: {
       provider: "claude" | "codex" | "cash" | "openweight";
-      reason: "unreadable" | "below-reserve";
+      reason: "unreadable" | "below-reserve" | "excluded";
     };
     /** GET /v1/provider-routing's body: the daemon's last provider-routing decision as the daemon wrote it to `state/provider-routing-status.json` (src/lib/provider-routing-status.ts's `ProviderRoutingStatus`, projected field by field by `readProviderRoutingStatus`), with `policy` overlaid by a live resolution. The console process never probes a provider. */
     ProviderRoutingStatus: {
@@ -4085,6 +4112,8 @@ export interface components {
       providers?: (ProviderRoutingProviderStatus)[];
       selected?: ProviderRoutingSelectedStatus;
       blockedReason?: "no-provider-headroom";
+      /** When `modelHealth` and the stored `policy` were observed. A newer policy refresh file replaces both and leaves `observedAt` as it is. */
+      policyObservedAt?: string;
       modelHealth?: ProviderRoutingModelHealthStatus;
       policy?: ProviderRoutingPolicyStatus;
       preferenceBypass?: ProviderRoutingPreferenceBypass;
@@ -5034,11 +5063,22 @@ export interface components {
       coverage: "partial" | "unavailable";
       countSemantics: "observed_snapshot_not_verified";
     });
+    /** W1-T18005: where the operator's approval of this item stands while it is not filed yet. `queued`, `running` and `waiting` need nothing from the operator; `returned` was handed back and asks them again. */
+    InboxApprovalProgress: {
+      state: "queued" | "running" | "waiting" | "returned";
+      approvedAt: string;
+      /** How many tries ended without filing. */
+      tries: number;
+      nextTryAt?: string;
+      /** Why the last try did not file it. */
+      reason?: string;
+    };
     /** One item of the `inbox` view (src/lib/inbox-view.ts): GET /v1/inbox's item for its section, unchanged. A `needsYou` item adds the `lane` it sits in; a `fleet` item is InboxFleetItem. */
     InboxViewItem: {
       snapshotAttention?: InboxSnapshotAttention;
       /** Why the previous keep decision lapsed after a material state change. */
       keptChanged?: string;
+      approval?: InboxApprovalProgress;
       from?: InboxSender;
       /** When the item arrived (RFC 3339 UTC), from a recorded instant (a ruling's judged_at, else the first time the inbox classified it); null only when neither exists. */
       receivedAt?: string | null;
@@ -5994,6 +6034,7 @@ export interface components {
       snapshotAttention?: InboxSnapshotAttention;
       /** Why the previous keep decision lapsed after a material state change. */
       keptChanged?: string;
+      approval?: InboxApprovalProgress;
       from?: InboxSender;
       /** When the item arrived (RFC 3339 UTC), from a recorded instant (a ruling's judged_at, else the first time the inbox classified it); null only when neither exists. */
       receivedAt?: string | null;
@@ -6017,6 +6058,7 @@ export interface components {
       snapshotAttention?: InboxSnapshotAttention;
       /** Why the previous keep decision lapsed after a material state change. */
       keptChanged?: string;
+      approval?: InboxApprovalProgress;
       from?: InboxSender;
       /** When the item arrived (RFC 3339 UTC), from a recorded instant (a ruling's judged_at, else the first time the inbox classified it); null only when neither exists. */
       receivedAt?: string | null;
@@ -6038,6 +6080,7 @@ export interface components {
       snapshotAttention?: InboxSnapshotAttention;
       /** Why the previous keep decision lapsed after a material state change. */
       keptChanged?: string;
+      approval?: InboxApprovalProgress;
       retirement?: InboxRetirement;
       needsTriageReason?: string;
       from?: InboxSender;
@@ -7809,6 +7852,26 @@ export interface paths {
           "403": Error;
           "404": Error;
           "503": Error;
+        };
+    };
+  };
+  "/v1/i/{instance}/product-notes": {
+    get: {
+      responses: {
+          "200": ProductNotesResult;
+          "401": Error;
+          "403": Error;
+          "404": Error;
+        };
+    };
+    post: {
+      responses: {
+          "200": SubmitProductNoteResult;
+          "400": Error;
+          "401": Error;
+          "403": Error;
+          "404": Error;
+          "409": Error;
         };
     };
   };

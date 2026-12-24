@@ -31,12 +31,13 @@ function fixture(kind: string, ownerFile: string, gate = "gate") {
   mkdirSync(stateDir, { recursive: true });
   const landed: string[][] = [];
   const events: string[] = [];
+  const rows: { step: string; extra?: Record<string, unknown> }[] = [];
   const land: GardenCheckout["land"] = (opts) => (landed.push(opts.paths), "https://github.com/acme/remudero/pull/1");
   const deps: GardenerDeps = {
     stateDir,
     repoRoot: repo.dir,
     openWorkspace: () => ({ root: repo.dir, branch: "ci-friction-garden-1", land, dispose: () => {} }),
-    log: (step) => { events.push(step); },
+    log: (step, extra) => { events.push(step); rows.push({ step, extra }); },
     seed: 1,
   };
   // No source file names the cause; only the workflow search resolves it — the #10446 shape.
@@ -56,7 +57,7 @@ function fixture(kind: string, ownerFile: string, gate = "gate") {
     ownerSearch,
     mintTaskId: () => "W1-T99990",
   };
-  return { repo, landed, events, pass: () => runGarden(ciFrictionGardenSpec(deps, sources), deps) };
+  return { repo, landed, events, rows, pass: () => runGarden(ciFrictionGardenSpec(deps, sources), deps) };
 }
 
 test("a workflow-owned ci-friction draft files a shard lint-plan's machine-filing admission passes", () => {
@@ -109,4 +110,39 @@ test("ci-friction census and baseline causes retain separate admitted regression
   const census = admittedNewDraft("a-census-refusal");
   const baseline = admittedNewDraft("a-baseline-refusal");
   assert.notEqual(census.files?.[1], baseline.files?.[1]);
+});
+
+test("W1-T15049 criterion 1: a ci-friction draft's pull request url is defined once the remedy opens its pull request", () => {
+  // The October failure (PR #14152, `pass.prUrl` undefined) does not reproduce: each cause shape below lands one PR.
+  for (const [kind, owner, gate] of [
+    ["ci-friction-t15049-workflow", ".github/workflows/ci.yml", "gate"],
+    ["ci-friction-t15049-coverage", ".github/workflows/ci.yml", "ci-log:coverage-ratchet:diff-coverage-blocked-this-diff-adds-source-line-s-with-zero"],
+  ] as const) {
+    const fx = fixture(kind, owner, gate);
+    const pass = fx.pass();
+    assert.equal(pass.prUrl, "https://github.com/acme/remudero/pull/1", `${kind}: the remedy's PR url is defined (events: ${fx.events.join(", ")})`);
+    assert.equal(fx.landed.length, 1, `${kind}: the remedy opened exactly one PR`);
+    assert.deepEqual(fx.events.filter((e) => e.endsWith(".garden_filing_failed") || e.endsWith(".landing_refused")), [], `${kind}: no refusal row`);
+    const scorecard = fx.rows.find((r) => r.step === "ci-friction.scorecard");
+    assert.equal(scorecard?.extra?.pr_url, pass.prUrl, `${kind}: the scorecard row records the same url`);
+  }
+});
+
+test("W1-T15049 criterion 2: the ci-friction remedy names where an undefined pull request url originates or reports it does not reproduce", () => {
+  // Origin: `runGarden` leaves `prUrl` unset only when no landing returned one. For this fixture that is the
+  // ci-friction spec's `apply` (src/lib/ci-friction-gardener.ts), which runs `machineShardFilingRefusal` over the
+  // drafted shard and throws "drafted record failed machine-filing admission" before any file is written, so
+  // `ws.land` is never called. `runGarden` records `garden_filing_failed` with that reason and returns no url.
+  const refused = fixture("ci-friction-t15049-origin", "notes/friction.md");
+  const unset = refused.pass();
+  assert.equal(unset.prUrl, undefined);
+  assert.deepEqual(refused.landed, [], "ws.land never ran, so no PR url could be returned");
+  const failed = refused.rows.find((r) => r.step === "ci-friction.garden_filing_failed");
+  assert.match(String(failed?.extra?.reason), /ci-friction gardener: drafted record failed machine-filing admission/);
+  assert.equal(failed?.extra?.refusal, undefined, "the throw is the spec's own apply, not the runner's landing guard");
+  // Does not reproduce: the same fixture with an admissible owner defines the url, with no filing failure.
+  const admitted = fixture("ci-friction-t15049-admitted", ".github/workflows/ci.yml");
+  const defined = admitted.pass();
+  assert.equal(defined.prUrl, "https://github.com/acme/remudero/pull/1", "the October undefined url does not reproduce at head");
+  assert.equal(admitted.rows.some((r) => r.step === "ci-friction.garden_filing_failed"), false);
 });

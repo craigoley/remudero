@@ -44,6 +44,8 @@ export const GENERATION_MESSAGES = {
   githubDelivery: "rmd.github_delivery",
   /** W1-T14986: generation -> supervisor, the hook config the listener answers with. */
   githubHookConfig: "rmd.github_hook_config",
+  /** W1-T17589: supervisor -> active generation, the hour ran over serve's CPU budget; profile your threads. */
+  threadProfile: "rmd.thread_profile",
 } as const;
 
 export interface GenerationMessage {
@@ -137,6 +139,13 @@ export function onSwapProbeRequest(channel: GenerationChannel, probe: (request: 
     const { trigger, generation, sha, fromSha } = message;
     if (typeof trigger !== "string" || !SWAP_PROBE_TRIGGERS.includes(trigger) || typeof generation !== "number" || typeof sha !== "string") return;
     probe({ trigger: trigger as SwapProbeTrigger, generation, sha, ...(typeof fromSha === "string" ? { fromSha } : {}) });
+  });
+}
+
+/** W1-T17589: the supervisor's ask to profile this generation's threads (and its read-model child's). */
+export function onThreadProfileRequest(channel: GenerationChannel, profile: (reason: string) => void): void {
+  channel.onMessage((message) => {
+    if (message.type === GENERATION_MESSAGES.threadProfile) profile(message.reason ?? "over_budget");
   });
 }
 

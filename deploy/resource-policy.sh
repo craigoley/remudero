@@ -28,8 +28,14 @@ RMD_SERVE_MEMORY_LIMIT_MIB="${RMD_SERVE_MEMORY_LIMIT_MIB:-}"         # empty = t
 RMD_SITE_MEMORY_LIMIT_MIB="${RMD_SITE_MEMORY_LIMIT_MIB:-}"           # a positive integer = operator override of the site daemon's ceiling
 RMD_SERVE_SWAP_MIB="${RMD_SERVE_SWAP_MIB:-2048}"                     # operator ruling 2026-10-19 (was 1024: 95% full)
 RMD_SERVE_CPUS="${RMD_SERVE_CPUS:-}"                                 # empty = no CPU quota, weight only
-RMD_SERVE_CPU_SHARES="${RMD_SERVE_CPU_SHARES:-4096}"        # W1-T13293: 8x a build daemon (operator ruling 2026-11-17), never lower
-RMD_BUILD_CPU_SHARES="${RMD_BUILD_CPU_SHARES:-512}"
+RMD_SERVE_CPU_SHARES="${RMD_SERVE_CPU_SHARES:-4096}"        # W1-T13293: operator ruling 2026-11-17, never lower
+# W1-T17897: THE CORE FLEET GETS CPU BEFORE THE QUIET ONES (operator ruling 2026-12-22). MEASURED that day: every daemon
+# held 59 of 816 (7%); core waited for a CPU 82% of the time and the six others 5-16%. 2800 is cpu.weight 223 and 232 is
+# 32 (runc 1.3), about 27% and 4% of a full host. The daemons' total and serve's 303 stay as they were. A weight is a
+# share, not a cap: an idle core is still anyone's. An explicit RMD_BUILD_CPU_SHARES still gives every daemon that weight.
+RMD_CORE_CPU_SHARES="${RMD_CORE_CPU_SHARES:-${RMD_BUILD_CPU_SHARES:-2800}}"
+RMD_QUIET_CPU_SHARES="${RMD_QUIET_CPU_SHARES:-${RMD_BUILD_CPU_SHARES:-232}}"
+RMD_BUILD_CPU_SHARES="${RMD_BUILD_CPU_SHARES:-512}" # the operator session's weight is derived from this one
 
 # ── memory.high: A SOFT CEILING SIZED FROM ONE HOST BUDGET (2026-10-09) ─────────────────────────
 # OBSERVED 2026-10-09 on the 15.6 GiB fleet host: three build daemons at memory.max 8.6 GiB + 4 GiB
@@ -380,6 +386,18 @@ resource_policy_running_max() {
   return 0
 }
 
+# The memory.high (bytes) container $1 runs with NOW, from its cgroup. W1-T18693: a value raised on the running container
+# is not in its create-time annotation, so the drift check reads it here. Status 1 when there is no number to read.
+resource_policy_live_high() {
+  local id raw
+  id="$(docker inspect --format '{{.Id}}' "$1" 2>/dev/null)" || return 1
+  case "${id}" in '' | *[!0-9a-f]*) return 1 ;; esac
+  raw="$(cat "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-${id}.scope/memory.high" 2>/dev/null)" ||
+    raw="$(cat "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/docker/${id}/memory.high" 2>/dev/null)" || return 1
+  case "${raw}" in '' | *[!0-9]*) return 1 ;; esac
+  printf '%s' "${raw}"
+}
+
 # Where the last host.memory_max.overcommitted values written for container $1 are kept: beside
 # memory-peak-<container>.json in the caller's state dir, the dir whose ledger.ndjson gets the row.
 resource_policy_overcommit_file() {
@@ -571,28 +589,30 @@ resource_policy_serve_args() {
   fi
 }
 
-# A build daemon gets a low CPU weight and a memory ceiling from the shared budget, which leaves
+# A build daemon gets a CPU weight under serve's and a memory ceiling from the shared budget, which leaves
 # room for the other containers' peaks. At the ceiling it swaps its own pages, then the kernel
 # OOM-kills inside THAT container (its largest process, a test runner) — never serve.
 # $1 names the container (default the core daemon): its memory.high is its own share, not a shared one.
 resource_policy_build_args() {
+  local total ceiling container="${1:-remudero-daemon}" shares="${RMD_QUIET_CPU_SHARES}"
+  # NOT RMD_DAEMON_CONTAINER: every quiet fleet's launch sets that to its own name, so each would read as core.
+  if [ "${container}" = "${RMD_CORE_CONTAINER_NAME:-remudero-daemon}" ]; then shares="${RMD_CORE_CPU_SHARES}"; fi
   resource_policy_glibc_args
-  RESOURCE_POLICY_BUILD_ARGS=("--cpu-shares=${RMD_BUILD_CPU_SHARES}" "${RP_GLIBC_ARGS[@]+"${RP_GLIBC_ARGS[@]}"}")
-  local total ceiling container="${1:-remudero-daemon}"
+  RESOURCE_POLICY_BUILD_ARGS=("--cpu-shares=${shares}" "${RP_GLIBC_ARGS[@]+"${RP_GLIBC_ARGS[@]}"}")
   # shellcheck disable=SC2034 # RP_HIGH_POLICY is read by the tuner and the drift check
   RP_HIGH="" RP_HIGH_POLICY="" RP_HIGH_LEARNED=""
   # W1-T15298: the operator override replaces the shared budget for the site daemon alone, as serve's does.
   if [ "${container}" = "${RMD_SITE_CONTAINER_NAME:-remudero-site-daemon}" ] && [[ "${RMD_SITE_MEMORY_LIMIT_MIB}" =~ ^[1-9][0-9]*$ ]]; then
     ceiling="${RMD_SITE_MEMORY_LIMIT_MIB}"
     RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + RMD_BUILD_SWAP_MIB))m")
-    RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap) from operator override RMD_SITE_MEMORY_LIMIT_MIB=${ceiling}"
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap) from operator override RMD_SITE_MEMORY_LIMIT_MIB=${ceiling}"
     resource_policy_memory_high "${container}" "${ceiling}"
     [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
     return 0
   fi
   if ! total="$(resource_policy_mem_total_mib)" || [ -z "${total}" ]; then
-    RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; NO memory ceiling — host MemTotal unreadable at ${RMD_MEMINFO_PATH:-/proc/meminfo}"
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; NO memory ceiling — host MemTotal unreadable at ${RMD_MEMINFO_PATH:-/proc/meminfo}"
     return 0
   fi
   # W1-T11130: this container's memory.max from resource_policy_shared_memory_max: the formula, or today's
@@ -602,7 +622,7 @@ resource_policy_build_args() {
   # is still sized then (it has no memory.max to stay under).
   resource_policy_shared_memory_max "${container}"
   if [ -n "${RP_MAX_UNLIMITED:-}" ]; then
-    RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; ${RP_MAX_NOTE}"
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; ${RP_MAX_NOTE}"
     resource_policy_memory_high "${container}" ""
     [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
@@ -612,14 +632,14 @@ resource_policy_build_args() {
   local build_floor="${RMD_MIN_BUILD_CEILING_MIB}"
   [ -z "${RP_MAX_OWN:-}" ] || build_floor=1
   if [ "${ceiling}" -lt "${build_floor}" ]; then
-    RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; NO memory ceiling — ${RP_MAX_NOTE}, under the ${build_floor} MiB floor"
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; NO memory ceiling — ${RP_MAX_NOTE}, under the ${build_floor} MiB floor"
     resource_policy_memory_high "${container}" ""
     [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
     return 0
   fi
   RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + RMD_BUILD_SWAP_MIB))m")
-  RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap), ${RP_MAX_NOTE}"
+  RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap), ${RP_MAX_NOTE}"
   resource_policy_memory_high "${container}" "${ceiling}"
   [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
   RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
@@ -636,18 +656,18 @@ resource_policy_build_args() {
 # claimant on the same budget as the containers above: RMD_SESSION_MEMORY_WEIGHT against
 # RMD_MEMORY_WEIGHTS. It is rounded to RMD_SESSION_HIGH_STEP_MIB so a MemTotal that moves by a few
 # MiB across kernels never rewrites the file. The container shares are left as they are: memory.high
-# is soft, and on this host their working-set floors already exceed the budget. CPUWeight also goes
-# on user.slice, which competes with system.slice; the UID slice alone has no rival (W1-T12060).
+# is soft, and on this host their working-set floors already exceed the budget.
 RMD_SESSION_MEMORY_WEIGHT="${RMD_SESSION_MEMORY_WEIGHT:-24}"
 RMD_SESSION_CPU_WEIGHT="${RMD_SESSION_CPU_WEIGHT:-30}"
 RMD_SESSION_HIGH_STEP_MIB="${RMD_SESSION_HIGH_STEP_MIB:-256}"
+RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT=100
 
 # Sets RP_SESSION_HIGH_MIB (empty when MemTotal is unreadable) and RP_SESSION_NOTE.
 resource_policy_session_slice() {
   local total budget sum=0 entry share step="${RMD_SESSION_HIGH_STEP_MIB}"
   RP_SESSION_HIGH_MIB="" RP_SESSION_NOTE=""
   if ! total="$(resource_policy_mem_total_mib)" || [ -z "${total}" ]; then
-    RP_SESSION_NOTE="NO session cap — host MemTotal unreadable at ${RMD_MEMINFO_PATH:-/proc/meminfo}, CPUWeight ${RMD_SESSION_CPU_WEIGHT} on user.slice"
+    RP_SESSION_NOTE="NO session cap — host MemTotal unreadable at ${RMD_MEMINFO_PATH:-/proc/meminfo}"
     return 0
   fi
   budget=$((total - RMD_HOST_RESERVE_MIB))
@@ -657,16 +677,54 @@ resource_policy_session_slice() {
   [ "${step}" -gt 0 ] 2>/dev/null || step=1
   share=$(((share + step / 2) / step * step))
   if [ "${share}" -le 0 ]; then
-    RP_SESSION_NOTE="NO session cap — weight ${RMD_SESSION_MEMORY_WEIGHT}/${sum} of a ${budget} MiB budget rounds to nothing, CPUWeight ${RMD_SESSION_CPU_WEIGHT} on user.slice"
+    RP_SESSION_NOTE="NO session cap — weight ${RMD_SESSION_MEMORY_WEIGHT}/${sum} of a ${budget} MiB budget rounds to nothing"
     return 0
   fi
   RP_SESSION_HIGH_MIB="${share}"
-  RP_SESSION_NOTE="session MemoryHigh ${share} MiB = weight ${RMD_SESSION_MEMORY_WEIGHT}/${sum} of a ${budget} MiB budget (host ${total} - reserve ${RMD_HOST_RESERVE_MIB}), CPUWeight ${RMD_SESSION_CPU_WEIGHT} on user.slice"
+  RP_SESSION_NOTE="session MemoryHigh ${share} MiB = weight ${RMD_SESSION_MEMORY_WEIGHT}/${sum} of a ${budget} MiB budget (host ${total} - reserve ${RMD_HOST_RESERVE_MIB}), CPUWeight ${RMD_SESSION_CPU_WEIGHT} on the UID slice"
+}
+
+resource_policy_session_scope_weight() {
+  local build="$RMD_BUILD_CPU_SHARES" serve="$RMD_SERVE_CPU_SHARES" weight
+  if ! [[ "$build" =~ ^[0-9]+$ && "$serve" =~ ^[0-9]+$ ]] || ((10#$build >= 10#$serve)); then
+    printf 'resource policy: session CPU weight requires 0 <= RMD_BUILD_CPU_SHARES < RMD_SERVE_CPU_SHARES\n' >&2
+    return 1
+  fi
+  weight=$((RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT * 10#$build / 10#$serve))
+  if [ "$weight" -lt 1 ]; then weight=1; fi
+  printf '%s\n' "$weight"
+}
+
+resource_policy_session_scope_dropin() {
+  local weight
+  weight="$(resource_policy_session_scope_weight)" || return 1
+  printf '# Rendered by deploy/install-host-units.sh from deploy/resource-policy.sh; edits are converged away.\n'
+  printf '# Session CPUWeight %s from default %s times RMD_BUILD_CPU_SHARES=%s / RMD_SERVE_CPU_SHARES=%s.\n' \
+    "$weight" "$RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT" "$RMD_BUILD_CPU_SHARES" "$RMD_SERVE_CPU_SHARES"
+  printf '[Scope]\nCPUWeight=%s\n' "$weight"
 }
 
 resource_policy_session_cpu_slice_dropin() {
-  printf '# CPUWeight %s on user.slice, the sibling of system.slice (W1-T12060).\n' "${RMD_SESSION_CPU_WEIGHT}"
-  printf '[Slice]\nCPUWeight=%s\n' "${RMD_SESSION_CPU_WEIGHT}"
+  local default="$RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT" peer="${1:-$RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT}"
+  local baseline="$RMD_SESSION_CPU_WEIGHT" scope numerator denominator weight
+  scope="$(resource_policy_session_scope_weight)" || return 1
+  if ! [[ "$baseline" =~ ^[0-9]+$ ]] || ((10#$baseline < 1)); then
+    printf 'resource policy: RMD_SESSION_CPU_WEIGHT must be a positive integer\n' >&2
+    return 1
+  fi
+  baseline=$((10#$baseline))
+  # Compare against the old parent weight after the existing cap below system.slice.
+  if [ "$baseline" -ge "$peer" ]; then baseline=$((peer - 1)); fi
+  # Preserving user@'s old host share with one busy session binds. With more sessions,
+  # the smaller session weight only increases the ratio of the new user@ share to the old one.
+  numerator=$((peer * baseline * (default + scope)))
+  denominator=$((2 * default * (baseline + peer) - baseline * (default + scope)))
+  weight=$(((numerator + denominator - 1) / denominator))
+  printf '# user.slice baseline CPUWeight %s, system.slice %s, session scopes %s.\n' "$baseline" "$peer" "$scope"
+  printf '# With both slices contending, user.slice gets %s/(%s+%s) of host CPU, formerly %s/(%s+%s).\n' \
+    "$weight" "$weight" "$peer" "$baseline" "$baseline" "$peer"
+  printf '# With one busy session, user@ gets %s/(%s+%s) of that share, formerly half.\n' "$default" "$default" "$scope"
+  printf '[Slice]\nCPUWeight=%s\n' "$weight"
 }
 
 # The systemd drop-in for user-<uid>.slice, or nothing when no cap can be sized.

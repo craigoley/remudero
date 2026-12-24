@@ -16,7 +16,7 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { diffCoverageTargets } from "./diff-coverage-targets.js";
 import { checkRunsRestArgs, contentRestArgs } from "./open-prs-rest.js";
@@ -24,15 +24,22 @@ import type { CiFrictionPlanState } from "./ci-friction-gardener.js";
 import type { OwnerSearch } from "./ci-friction-remedy.js";
 import type { Escalation } from "./escalate.js";
 import type { GardenerDeps } from "./gardener.js";
+import {
+  FIX_PROMPT_LESSON_ASSIGNMENT, FIX_PROMPT_LESSON_FILE, FIX_PROMPT_LESSON_FLOOR, FIX_PROMPT_LESSON_GUARDS,
+  FIX_PROMPT_LESSON_SHARE, FIX_PROMPT_LESSON_UNIT, fixPromptLessonObservations, parseFixPromptLessonState,
+  proposePromptEvolutionPromotion, registerFixPromptLesson, stepCanary,
+} from "./experiment-promotion.js";
+import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import {
-  episodesOf, ladderGardenSpec, ladderOf, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
+  episodesOf, ladderGardenSpec, ladderOf, ladderOpsReader, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
   type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type PrOutcome,
 } from "./flow-remedy-gardener.js";
 import type { LedgerRecord } from "./retro.js";
 import { loadPlanForLayout } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { fixTranscriptsFromLedger, reflectOnTranscripts, splitHeldOut } from "./prompt-evolution.js";
+import { fixPromptCandidateLesson, fixRefusalLesson, fixTranscriptsFromLedger, reflectOnTranscripts, scoreFixRefusalLesson,
+  splitHeldOut, type FixTranscript } from "./prompt-evolution.js";
 import {
   fileEvidence, HAND_BUILD_ACTION, interventionFromLedgerRow, interventionKey, interventionLedgerFields, OPERATOR_INTERVENTION_STEP, prCauseClass,
   type InterventionEvidence, type OperatorInterventionRow,
@@ -53,6 +60,19 @@ export const FIX_LANE_CODE: readonly string[] = [
  */
 export const OPERATOR_INTERVENTION_HOURS = 4;
 
+/**
+ * W1-T17728: the class of a refusal or stand-down is the rule that made it, never the line it refused or the worker's own
+ * prose. OBSERVED 2026-12-21: two pull requests refused by one guard were two classes (W1-T17488, W1-T17517), each filed
+ * and priced alone, because the key carried the refused test path and assertion. A key already in this form is unchanged.
+ */
+export function fixLaneClassKey(key: string): string {
+  return key
+    .replace(/^(commit-refused:fix-round-[a-z-]+):.*$/s, "$1")
+    // The refusal can carry more text after its bracket, such as the repairs a partial round pushed.
+    .replace(/^(commit-refused:non-test paths need scope \([a-z-]+):.*$/s, "$1)")
+    .replace(/^(stood-down:rung\.needs_design):.*$/s, "$1");
+}
+
 export const FIX_LANE_LADDER: LadderKind = {
   name: "fix-lane", prefix: "fix-lane", receiptStep: "fix-lane.scorecard", escalatedStep: "fixlane.remedy_escalated", stem: "fix-lane",
   title: a => `THE FIX-LANE GARDENER'S COSTLIEST DEFECT CLASS — ${a.price.key} cost ${a.price.hours.toFixed(2)} PR-hours`,
@@ -63,6 +83,7 @@ export const FIX_LANE_LADDER: LadderKind = {
   escalationSummary: cause => `Fix-lane defect: ${cause} still costs PR-hours`,
   fallbackFiles: FIX_LANE_CODE,
   ownModules: ["src/lib/fix-lane-gardener.ts"],
+  classKey: fixLaneClassKey,
 };
 
 export type InterventionKind = "push" | "close" | "unfiled-pr" | "update-branch" | "merge" | typeof HAND_BUILD_ACTION;
@@ -108,7 +129,8 @@ export const isFleetActor = (actor: string | null | undefined) => typeof actor =
 /** W1-T12836: `verdict`/`verdict.merged` say whether a task's fleet run ended without a merged PR (a hand build's cause), and
  *  `operator.intervention` lets a pass see the rows it already wrote, so a hand commit's files are read once. */
 const STEPS = ["sweep.disposed", "fix.dispatch", "fix.done", "fix.commit_refused", "fix.stood_down", "pr.terminal", "automerge.arm_skipped",
-  "fix.update_merge_adopted", "verdict", "verdict.merged", OPERATOR_INTERVENTION_STEP] as const;
+  "fix.update_merge_adopted", "verdict", "verdict.merged", OPERATOR_INTERVENTION_STEP, FIX_PROMPT_LESSON_ASSIGNMENT,
+  "fix.learnings_outcome"] as const;
 
 interface DefectEvent { pr: number; at: number; key: string; evidence: string; elapsedMs?: number }
 
@@ -366,7 +388,7 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
   for (const r of rows) if (r.step === "fix.done" && typeof r.round_id === "string") doneByRound.set(r.round_id, r);
   const events: DefectEvent[] = [];
   const add = (r: LedgerRecord, key: string, evidence: string, pr = prOfRow(r, byHead, byRound), elapsedMs?: number) =>
-    events.push({ pr, at: tsOf(r), key, evidence, elapsedMs: elapsedMs ?? (typeof r.elapsed_ms === "number" ? r.elapsed_ms : undefined) });
+    events.push({ pr, at: tsOf(r), key: fixLaneClassKey(key), evidence, elapsedMs: elapsedMs ?? (typeof r.elapsed_ms === "number" ? r.elapsed_ms : undefined) });
   const pushed = new Map<string, { pr: number; done: LedgerRecord }>();
   const adoptions = new Map<string, { ownHead: string; adoptedHead: string }>();
   const previousRound = new Map<number, LedgerRecord>();
@@ -705,22 +727,99 @@ function summaryOf(inv: FixLaneInventory, now: number): string {
   return lines.join("\n") + "\n";
 }
 
-function promptLessonsShadow(deps: GardenerDeps, records: readonly LedgerRecord[], now: number): string {
+const PROMPT_SHADOW_SEED = "fix-lane-prompt-shadow-v1";
+const PROMPT_SCORING_INTERVAL = 7 * DAY;
+
+function promptLessonTranscripts(deps: GardenerDeps, records: readonly LedgerRecord[], now: number) {
+  const window = records.filter(row => {
+    const ts = Date.parse(row.ts ?? "");
+    return ts >= now - FIX_LANE_WINDOW_MS && ts <= now;
+  });
+  let taskTypes: Map<string, string> | undefined;
+  return fixTranscriptsFromLedger(window, id => {
+    taskTypes ??= new Map(loadPlanForLayout(resolveRepoLayout(deps.repoRoot)).tasks.map(task => [task.id, task.type]));
+    return taskTypes.get(id);
+  });
+}
+
+type PromptLessonRead = () => ReturnType<typeof promptLessonTranscripts>;
+
+function tendFixPromptLessons(deps: GardenerDeps, repo: string, records: readonly LedgerRecord[], now: number,
+  readTranscripts: () => readonly FixTranscript[]): void {
+  const path = join(deps.stateDir, FIX_PROMPT_LESSON_FILE);
+  const raw = readFileIfExists(path);
+  const state = parseFixPromptLessonState(raw);
+  const at = fixedClock(now).iso();
+  const events: Record<string, unknown>[] = [];
+  const lessons = state.lessons.map(entry => {
+    const { promotion } = entry;
+    if (promotion.scope.repo !== repo || (promotion.state !== "canary" && promotion.state !== "observing")) return entry;
+    const observations = fixPromptLessonObservations(entry, records, at);
+    const step = stepCanary(promotion, observations, at);
+    if (step.state === promotion.state) return entry;
+    events.push({ model: promotion.scope.model, protocol_hash: entry.protocolHash, state: step.state,
+      reason: step.reason, observations });
+    return { ...entry, promotion: { ...promotion, state: step.state } };
+  });
+
+  let lastScoredAt = state.lastScoredAt;
+  const due = lastScoredAt === null || now - Date.parse(lastScoredAt) >= PROMPT_SCORING_INTERVAL;
+  const hasReplay = due && records.some(row => row.step === "fix.commit_refused" && typeof row.reason === "string" &&
+    fixRefusalLesson(row.reason) !== undefined && tsOf(row) >= now - FIX_LANE_WINDOW_MS && tsOf(row) <= now);
+  let replay: FixTranscript[] = [];
+  if (hasReplay) {
+    try {
+      replay = readTranscripts().map(transcript => {
+        const lesson = fixRefusalLesson(transcript.commitRefusedReason);
+        return { ...transcript, commitRefusedReason: lesson?.id ?? "unclassified",
+          excerpt: lesson?.guidance ?? "No pre-commit guidance for this refusal." };
+      });
+    } catch (error) {
+      events.push({ reason: String(error).slice(0, 320) });
+    }
+  }
+  if (replay.some(t => t.commitRefusedReason !== "unclassified")) {
+    lastScoredAt = at;
+    const expiresAt = fixedClock(now + FIX_LANE_WINDOW_MS).iso();
+    for (const model of new Set(replay.map(t => t.model))) {
+      const prior = lessons.filter(entry => entry.promotion.scope.repo === repo && entry.promotion.scope.model === model);
+      if (prior.some(({ promotion }) => ["canary", "observing", "promoted"].includes(promotion.state))) continue;
+      const own = replay.filter(t => t.model === model);
+      const { heldOut } = splitHeldOut(own, PROMPT_SHADOW_SEED);
+      if (heldOut.length < FIX_PROMPT_LESSON_FLOOR) continue;
+      const result = proposePromptEvolutionPromotion({
+        basePrompt: "Fix prompt before the learned pre-commit lesson.",
+        transcripts: own, seed: PROMPT_SHADOW_SEED, model, baseline: "fix-prompt-without-lesson",
+        scope: { repo, policyScope: FIX_PROMPT_LESSON_UNIT, lane: "fix" },
+        comparisonPopulation: `${repo} fix rounds assigned to ${model}`,
+        denominatorFloor: FIX_PROMPT_LESSON_FLOOR, observationWindow: { start: at, end: expiresAt },
+        guardMetrics: FIX_PROMPT_LESSON_GUARDS, maxExposure: FIX_PROMPT_LESSON_SHARE,
+        owner: FIX_LANE_LADDER.name, createdAt: at, expiresAt,
+        rollback: { plan: "Remove the learned lesson.", reason: "Either treatment guard regressed." },
+        scoreHeldOut: (candidate, transcript) => prior.some(entry => entry.promotion.candidate === candidate.id)
+          ? "fail" : scoreFixRefusalLesson(candidate, transcript),
+      });
+      const guidance = fixPromptCandidateLesson(result.winner)?.guidance;
+      const registered = guidance ? registerFixPromptLesson(result, guidance) : undefined;
+      if (registered) lessons.push(registered);
+      events.push({ model, protocol_hash: registered?.protocolHash, state: registered?.promotion.state,
+        reason: result.reason, held_out_scores: result.scores, score: "held-out refusal coverage", cost_usd: 0 });
+    }
+  }
+  if (events.length || lastScoredAt !== state.lastScoredAt) {
+    writeAtomic(path, JSON.stringify({ lastScoredAt, lessons }) + "\n", { mode: 0o600 });
+    for (const event of events) deps.log("prompt_evolution.shadow", { assessment: "promotion", ...event });
+  }
+}
+
+function promptLessonsShadow(deps: GardenerDeps, readTranscripts: PromptLessonRead): string {
   const heading = "\n## Prompt lessons (shadow — nothing installed)\n\n";
   try {
-    const window = records.filter(row => {
-      const ts = Date.parse(row.ts ?? "");
-      return ts >= now - FIX_LANE_WINDOW_MS && ts <= now;
-    });
-    let taskTypes: Map<string, string> | undefined;
-    const { transcripts, unmodelled } = fixTranscriptsFromLedger(window, id => {
-      taskTypes ??= new Map(loadPlanForLayout(resolveRepoLayout(deps.repoRoot)).tasks.map(task => [task.id, task.type]));
-      return taskTypes.get(id);
-    });
+    const { transcripts, unmodelled } = readTranscripts();
     const lines = [`Unmodelled refused rounds: ${unmodelled}.`, ""];
     for (const model of [...new Set(transcripts.map(t => t.model))].sort()) {
       const own = transcripts.filter(t => t.model === model);
-      const { train } = splitHeldOut(own, "fix-lane-prompt-shadow-v1");
+      const { train } = splitHeldOut(own, PROMPT_SHADOW_SEED);
       const lessons = reflectOnTranscripts(train).slice(0, 16).map(r => ({
         reason: r.reason.slice(0, 320), lesson: r.lesson.slice(0, 320), task_shapes: r.taskShapes.slice(0, 16), count: r.count,
       }));
@@ -739,14 +838,23 @@ function promptLessonsShadow(deps: GardenerDeps, records: readonly LedgerRecord[
 /** The fix-lane garden: once per UTC day, clusters the lane's defects and files one remedy for the top-priced class. */
 export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
   const clock = deps.clock ?? systemClock;
-  const shadowInputs = new WeakMap<Inventory, { records: readonly LedgerRecord[]; now: number }>();
-  const readInputs = () => {
+  const shadowInputs = new WeakMap<Inventory, PromptLessonRead>();
+  // W1-T17719: new remedies are filed in the ops catalog, so a plan read of this repository alone misses them all.
+  const ops = ladderOpsReader(deps, FIX_LANE_LADDER, sources);
+  const readInputs = (opsRead?: CiFrictionPlanState) => {
     const now = clock.now();
     const records = sources.ledgerRecords ? sources.ledgerRecords() : readLadderRecords(deps.stateDir, FIX_LANE_LADDER, STEPS);
-    const plan = sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FIX_LANE_LADDER);
+    let transcripts: ReturnType<PromptLessonRead> | undefined;
+    const readTranscripts = () => transcripts ??= promptLessonTranscripts(deps, records, now);
+    // A stable remedy fingerprint can skip the scorecard. Lesson outcomes still advance on that pass.
+    try { tendFixPromptLessons(deps, `${sources.owner}/${sources.repo}`, records, now, () => readTranscripts().transcripts); }
+    catch (error) {
+      deps.log("prompt_evolution.shadow", { assessment: "promotion", reason: String(error).slice(0, 320) });
+    }
+    const plan = opsRead ?? (sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FIX_LANE_LADDER));
     if (plan.degraded) deps.log("fix-lane.origins_degraded", { reason: plan.degraded });
     if (plan.unreadable?.length) throw new Error(`fix-lane plan shards unreadable: ${plan.unreadable.join(", ")}`);
-    return { now, records, plan };
+    return { now, records, plan, readTranscripts };
   };
   const readsOf = (now: number, records: readonly LedgerRecord[], evidence: FixLaneEvidence) => {
     const sinceMs = now - FIX_LANE_WINDOW_MS;
@@ -758,15 +866,16 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
     return { outcomes, read };
   };
   const inventoryOf = (now: number, records: readonly LedgerRecord[], plan: CiFrictionPlanState, evidence: FixLaneEvidence,
-    reads: { outcomes: ReadonlyMap<number, PrOutcome>; read: InterventionRead }) => {
+    reads: { outcomes: ReadonlyMap<number, PrOutcome>; read: InterventionRead }, readTranscripts: PromptLessonRead) => {
     const inventory = fixLaneInventoryOf(records, plan.tasks, reads.outcomes, reads.read, now, evidence);
-    shadowInputs.set(inventory, { records, now });
+    shadowInputs.set(inventory, readTranscripts);
     return inventory;
   };
   return ladderGardenSpec(deps, {
     kind: FIX_LANE_LADDER, sources, bucket: c => Math.floor(c.now() / DAY),
     inventory: () => {
-      const { now, records, plan } = readInputs();
+      if (ops.needed()) return ops.unavailable("ops-async-read-required");
+      const { now, records, plan, readTranscripts } = readInputs();
       const coverageRows = records.filter(row => row.step === "fix.dispatch" && failuresOf(row).some(isCoverage));
       if (coverageRows.length && (!sources.readHeadSource ||
           (coverageRows.some(row => failuresOf(row).some(f => isCoverage(f) && typeof f.logTail !== "string")) && !sources.readCoverageLog))) {
@@ -784,13 +893,13 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
           return logCache.get(head);
         },
       };
-      return inventoryOf(now, records, plan, evidence, readsOf(now, records, evidence));
+      return inventoryOf(now, records, plan, evidence, readsOf(now, records, evidence), readTranscripts);
     },
     inventoryAsync: async () => {
-      const { now, records, plan } = readInputs();
+      const { now, records, plan, readTranscripts } = readInputs((await ops.read())?.plan);
       const evidence = await readFixLaneEvidence(sources, records, deps.log);
       const reads = readsOf(now, records, evidence);
-      return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, reads.read, records) });
+      return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, reads.read, records) }, readTranscripts);
     },
     onScorecard: (inv, scorecard) => {
       const full = inv as FixLaneInventory;
@@ -807,8 +916,7 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
       deps.log(FIXLANE_REPORT_STEP, { class: null, classes: inv.priced.length, hours: scorecard.total_pr_hours, interventions: read.ok ? full.interventions.total : null,
         ...(read.ok ? {} : { interventions_unknown: read.reason }), next: scorecard.next });
       mkdirSync(deps.stateDir, { recursive: true });
-      const input = shadowInputs.get(inv)!;
-      writeFileSync(join(deps.stateDir, FIXLANE_REPORT_FILE), summaryOf(full, now) + promptLessonsShadow(deps, input.records, input.now));
+      writeFileSync(join(deps.stateDir, FIXLANE_REPORT_FILE), summaryOf(full, now) + promptLessonsShadow(deps, shadowInputs.get(inv)!));
     },
   });
 }

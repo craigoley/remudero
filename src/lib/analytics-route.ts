@@ -700,9 +700,11 @@ type CheckpointHistoryState = {
   assignedFromStart: boolean;
 };
 
+type CheckpointTerminal = { verdict?: string; success?: boolean; endedBeforeWorker: boolean };
+
 type CheckpointBreakdownState = {
   starts: Set<string>;
-  terminals: Map<string, { verdict?: string; success?: boolean }>;
+  terminals: Map<string, CheckpointTerminal>;
   startsWithoutRunId: number;
   terminalsWithoutRunId: number;
   workCategories: Map<string, number>;
@@ -798,7 +800,7 @@ type AnalyticsCheckpointState = {
   usage?: UsageTelemetryState;
   breakdowns: {
     starts: string[];
-    terminals: Array<[string, { verdict?: string; success?: boolean }]>;
+    terminals: Array<[string, Partial<CheckpointTerminal>]>;
     startsWithoutRunId: number;
     terminalsWithoutRunId: number;
     workCategories: Array<[string, number]>;
@@ -1014,13 +1016,15 @@ function captureCheckpointLine(acc: AnalyticsAccumulator, line: Record<string, u
     if (prior === undefined || timestamp < prior) acc.checkpointHistory.starts.set(runId, timestamp);
   }
   if (step === "worker.assignment" && runId) acc.checkpointHistory.assigned.add(runId);
+  const endedBeforeWorker = step === "verdict" && runId !== undefined && endedBeforeWorkerAssignment(
+    line,
+    acc.checkpointHistory.assigned.has(runId) ? true : acc.checkpointHistory.assignedFromStart ? false : undefined,
+  );
   if (step === "verdict" && runId && Number.isFinite(timestamp)) {
     const started = acc.checkpointHistory.starts.get(runId);
     if (started !== undefined && day !== undefined) {
       const bucket = checkpointHistoryBucket(acc.checkpointHistory, day);
-      // W1-T12154: the same shared test the one-pass series applies (analytics-timeseries.ts).
-      const runAssigned = acc.checkpointHistory.assigned.has(runId) ? true : acc.checkpointHistory.assignedFromStart ? false : undefined;
-      if (endedBeforeWorkerAssignment(line, runAssigned)) {
+      if (endedBeforeWorker) {
         bucket.endedBeforeWorkerAssignment = (bucket.endedBeforeWorkerAssignment ?? 0) + 1;
       } else {
         bucket.completedRuns += 1;
@@ -1065,6 +1069,7 @@ function captureCheckpointLine(acc: AnalyticsAccumulator, line: Record<string, u
     const terminal = {
       ...(str(line.verdict) ? { verdict: str(line.verdict) } : {}),
       ...(typeof line.success === "boolean" ? { success: line.success } : {}),
+      endedBeforeWorker,
     };
     if (runId) breakdowns.terminals.set(runId, terminal);
     else breakdowns.terminalsWithoutRunId += 1;
@@ -1130,21 +1135,17 @@ function checkpointBreakdowns(
   const counts = new Map<string, number>();
   const add = (key: string) => counts.set(key, (counts.get(key) ?? 0) + 1);
   for (const runId of state.starts) {
-    const terminal = state.terminals.get(runId);
-    if (!terminal) add("missing-terminal-receipt");
-    else if (CHECKPOINT_SUCCESS_VERDICTS.has(terminal.verdict ?? "") && terminal.success !== false) add("success");
-    else if (!terminal.verdict) add("unknown");
-    else add("failure");
+    if (!state.terminals.has(runId)) add("missing-terminal-receipt");
   }
   for (let index = 0; index < state.startsWithoutRunId; index += 1) add("missing-terminal-receipt");
   for (let index = 0; index < state.terminalsWithoutRunId; index += 1) add("unknown");
-  for (const [runId, terminal] of state.terminals) {
-    if (state.starts.has(runId)) continue;
-    if (terminal.verdict) add(CHECKPOINT_SUCCESS_VERDICTS.has(terminal.verdict) && terminal.success !== false ? "success" : "failure");
+  for (const terminal of state.terminals.values()) {
+    if (terminal.endedBeforeWorker) add("ended-before-worker");
+    else if (terminal.verdict) add(CHECKPOINT_SUCCESS_VERDICTS.has(terminal.verdict) && terminal.success !== false ? "success" : "failure");
     else add("unknown");
   }
   const outcomeDenominator = [...counts.values()].reduce((sum, value) => sum + value, 0);
-  const outcomeBuckets = ["success", "failure", "missing-terminal-receipt", "unknown"]
+  const outcomeBuckets = ["success", "failure", "ended-before-worker", "missing-terminal-receipt", "unknown"]
     .filter((key) => (counts.get(key) ?? 0) > 0)
     .map((key) => ({ key, label: key, count: counts.get(key)!, denominator: outcomeDenominator }));
   if (outcomes?.status === "measured") {
@@ -2176,7 +2177,9 @@ function hydrateCheckpointState(state: AnalyticsCheckpointState): AnalyticsAccum
   acc.checkpointHistory.assignedFromStart = state.history.assigned !== undefined && state.history.assignedIncomplete !== true;
   acc.usage = JSON.parse(JSON.stringify(state.usage ?? usageTelemetryState())) as UsageTelemetryState;
   acc.checkpointBreakdowns.starts = new Set(state.breakdowns.starts);
-  acc.checkpointBreakdowns.terminals = new Map(state.breakdowns.terminals.map(([key, value]) => [key, { ...value }]));
+  acc.checkpointBreakdowns.terminals = new Map(state.breakdowns.terminals.map(([key, value]) => [
+    key, { ...value, endedBeforeWorker: value.endedBeforeWorker ?? false },
+  ]));
   acc.checkpointBreakdowns.startsWithoutRunId = state.breakdowns.startsWithoutRunId;
   acc.checkpointBreakdowns.terminalsWithoutRunId = state.breakdowns.terminalsWithoutRunId;
   acc.checkpointBreakdowns.workCategories = new Map(state.breakdowns.workCategories);

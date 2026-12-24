@@ -12,9 +12,12 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 const proposal = "P9";
 const stamp = "- P9 (check Dockerfile file targets) — RATIFIED 2026-12-05 -> NEW-1.";
 const proof = "grep: FROM in deploy/Dockerfile";
+const trailingProse = "grep: FROM in context";
 const facts = inbox.checkoutRepoFacts(REPO_ROOT);
 
-function draft(grepProof: string): string {
+function draft(grepProofs: readonly string[], files = "deploy/Dockerfile"): string {
+  const criteria = grepProofs.map((grepProof) => `    - claim: the Dockerfile names a base image
+      proof: ${JSON.stringify(grepProof)}`).join("\n");
   return `- id: NEW-1
   title: Adjust the Docker base image
   repo: remudero
@@ -24,18 +27,21 @@ function draft(grepProof: string): string {
   risk: medium
   status: queued
   attempts: 0
-  files: [deploy/Dockerfile]
+  files: [${files}]
   design: 'NO-INVARIANTS: adjust the Docker base image.'
   acceptance:
-    - claim: the Dockerfile names a base image
-      proof: ${JSON.stringify(grepProof)}
+${criteria}
   origin: architect
 `;
 }
 
-function lint(grepProof: string) {
-  return inbox.lintDraftedFragment(draft(grepProof), proposal, stamp, new Set(["remudero"]), facts.moduleExists,
+function lintDraft(fragment: string) {
+  return inbox.lintDraftedFragment(fragment, proposal, stamp, new Set(["remudero"]), facts.moduleExists,
     facts.readGrepProofFile, facts.pathIsDirectory, facts.pathExistsAtBase);
+}
+
+function lint(...grepProofs: string[]) {
+  return lintDraft(draft(grepProofs));
 }
 
 test("W1-T16045 criterion 1: review and draft lint use the checkout and repair can aim at Dockerfile", async (t) => {
@@ -67,9 +73,9 @@ test("W1-T16045 criterion 1: review and draft lint use the checkout and repair c
     assert.deepEqual(lint(proof), []);
   });
   await t.test("repair supplies the one declared file and relints", () => {
-    const result = inbox.lintDraftedFragmentWithRepair(draft("grep: FROM"), proposal, stamp, facts);
+    const result = inbox.lintDraftedFragmentWithRepair(draft(["grep: FROM"]), proposal, stamp, facts);
     assert.deepEqual(result.repaired, ["grep-target:NEW-1"]);
-    assert.equal(result.fragmentYaml, draft(proof));
+    assert.equal(result.fragmentYaml, draft([proof]));
     assert.deepEqual(result.violations, []);
   });
 });
@@ -104,6 +110,34 @@ test("W1-T16045 criterion 2: checkout wording distinguishes non-files and the ch
   assert.equal(parseWhitelistedProof(proof), null);
   assert.match(explainGrepProofRefusal(proof) ?? "", /names no file/);
   assert.equal(parseWhitelistedProof("grep: export in src/lib/review.ts")?.kind, "grep");
+});
+
+test("W1-T16045 follow-up: trailing prose after in is not an absent checkout target", () => {
+  for (const candidate of [trailingProse, "grep: FROM in practice"]) {
+    const violations = lint(candidate);
+    assert.ok(violations.some(({ check, message }) =>
+      check === "proof-resolvability" && message.includes("names no resolvable artifact")));
+    assert.ok(violations.every(({ message }) => !message.includes("does not exist in this checkout")));
+  }
+});
+
+test("checkout-confirmed grep targets retain their existing classification", () => {
+  const violations = lint(trailingProse, proof, "grep: Apache License in LICENSE", "grep: export in src/lib/review.ts");
+  const targetChecks = ["proof-dialect", "proof-resolvability", "proof-grep-safety"];
+  const targetDiagnostics = violations.filter(({ check }) => targetChecks.includes(check));
+  assert.deepEqual(targetDiagnostics.map(({ check }) => check).sort(), ["proof-dialect", "proof-resolvability"]);
+  assert.ok(targetDiagnostics.every(({ message }) => message.includes(`proof "${trailingProse}"`)));
+});
+
+test("an absent extensionless grep target is reported as absent from the checkout", () => {
+  const missing = ["deploy/absent-Dockerfile", "./absent-Dockerfile", "absent-Dockerfile"];
+  const criteria = [trailingProse, ...missing.map((path) => `grep: FROM in ${path}`)];
+  const violations = lintDraft(draft(criteria, "deploy/Dockerfile, absent-Dockerfile"));
+  const targetDiagnostics = violations.filter(({ check }) => check === "proof-grep-safety");
+  assert.equal(targetDiagnostics.length, missing.length);
+  for (const path of missing) {
+    assert.ok(targetDiagnostics.some(({ message }) => message.includes(`target \`${path}\` does not exist in this checkout`)));
+  }
 });
 
 test("W1-T16045: a tracked extensionless grep match already at base is stale", () => {

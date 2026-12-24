@@ -61,7 +61,7 @@ test("W1-T4081: the retirement waits for seven days of service", () => {
   assert.equal(selectOpenWeightModel(ladder, "haiku", "low").model, "gpt-oss-120b", "cheap work stays cheap");
   assert.deepEqual(openWeightCandidatesForCapability(undefined, "frontier", "high"), ["gpt-6-luna", "gpt-6.1-terra"],
     "a checkout with no mounts table mirrors the retired frontier row");
-  assert.deepEqual(openWeightCandidatesForCapability(undefined, "economy", "low"), ["gpt-oss-120b", "gpt-5-nano", "gpt-6-luna"]);
+  assert.deepEqual(openWeightCandidatesForCapability(undefined, "economy", "low"), ["gpt-oss-120b", "gpt-6-luna"]);
   for (const [tier, efforts] of Object.entries(cashRows())) {
     for (const [effort, candidates] of Object.entries(efforts as Record<string, string[]>)) {
       const ready = candidates.filter((c) => openWeightDeploymentReady(c, NOW));

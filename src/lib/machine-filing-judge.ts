@@ -166,6 +166,47 @@ export function reRecordLegacyOperatorReleasePins(stateDir: string, tasks: Reado
   return moved;
 }
 
+/** W1-T17918: approvals the fleet's own scope amendment voided, by task id. */
+export const SCOPE_VOIDED_APPROVALS_FILE = "scope-voided-approvals.json";
+export interface ScopeVoidedApproval {
+  /** The pin of the contract the operator approved. */
+  voided_pin: string;
+  /** The pin of the record the amendment left: any later edit no longer matches it, and the hold returns. */
+  amended_pin: string;
+  amendment_url: string;
+}
+
+export function readScopeVoidedApprovals(stateDir: string): Map<string, ScopeVoidedApproval> {
+  const raw = readFileIfExists(join(stateDir, SCOPE_VOIDED_APPROVALS_FILE));
+  if (raw === undefined) return new Map();
+  const parsed = JSON.parse(raw) as { approvals?: unknown };
+  const approvals = parsed?.approvals;
+  if (approvals === null || typeof approvals !== "object" || Array.isArray(approvals) || !Object.values(approvals).every((a) =>
+    a !== null && typeof a === "object" && typeof a.voided_pin === "string" && typeof a.amended_pin === "string")) {
+    throw new Error("scope-voided approval state is malformed");
+  }
+  return new Map(Object.entries(approvals as Record<string, ScopeVoidedApproval>));
+}
+
+/**
+ * W1-T17918: records that a scope amendment, and nothing else, voided an operator approval. OBSERVED 2026-12-22: the
+ * amendment says the record "returns to the judge", but the changed contract no longer matched its approval, so the judge
+ * left W1-T10143 and W1-T9941 for an operator re-approval from 11-17 on. `before` must still carry the operator's own
+ * ruling at its approved contract, or be the exact record an earlier amendment left. Returns whether one was recorded.
+ */
+export function recordScopeVoidedApproval(stateDir: string, before: Task, after: Task, amendmentUrl: string): boolean {
+  if (after.id !== before.id || after.author_class !== "machine" || after.verify !== "human" || isRulingShaped(after)) return false;
+  const approvals = readScopeVoidedApprovals(stateDir);
+  const earlier = approvals.get(before.id);
+  const ruling = before.risk_ruling;
+  const approved = ruling?.verdict === "operator" && ruling.action === "proceed" && releasePinMatches(before, ruling.operator_release_pin);
+  const voided = approved ? operatorReleasePin(before) : releasePinMatches(before, earlier?.amended_pin) ? earlier!.voided_pin : undefined;
+  if (voided === undefined) return false;
+  approvals.set(after.id, { voided_pin: voided, amended_pin: operatorReleasePin(after), amendment_url: amendmentUrl });
+  writeAtomic(join(stateDir, SCOPE_VOIDED_APPROVALS_FILE), JSON.stringify({ approvals: Object.fromEntries(approvals) }) + "\n");
+  return true;
+}
+
 export interface FamilyTrackRecord {
   family: string;
   merged: number;
@@ -696,6 +737,8 @@ interface MachineJudgeState {
   unansweredWithdrawn?: Record<string, string>;
   operatorDeclined?: Record<string, string>;
   operatorReapprovalRequired?: string[];
+  /** W1-T17918: per re-judged record, the amended pin its voided approval was ledgered at, so it is ledgered once. */
+  approvalVoided?: Record<string, string>;
   pending?: { prUrl: string; ids: string[]; records?: RulingPins[]; repoRoot?: string };
   /** W1-T12221: rulings whose records wait for the shared landing PR of task files. The judge rules on
    *  nothing while they wait; the landing PR that later carries them becomes `pending`. */
@@ -873,6 +916,9 @@ export interface MachineJudgeComposedPlan {
   refusal?: string;
   /** Public records the composition holds (a duplicate id, or a public record naming an ops id), as the dispatch tick holds them. */
   heldPublic: number;
+  /** W1-T17635: the ops checkout each ops-only record's `sourcePath` is anchored in. Absent: no checkout is known, so each
+   *  ops-only record carries no `sourcePath` and the caller holds it out of judgement (W1-T15246). */
+  opsCheckoutDir?: string;
 }
 
 /**
@@ -883,37 +929,58 @@ export interface MachineJudgeComposedPlan {
  * public plan itself with a refusal code. `opsSnapshot` is the producer: absent, the named destination's snapshot is read.
  */
 export async function machineJudgeComposedPlan(
-  publicPlan: Plan, sources: { stateDir?: string; opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined } = {},
+  publicPlan: Plan, sources: {
+    stateDir?: string;
+    opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
+    /** W1-T17635: the ops checkout to anchor ops-only records in when `opsSnapshot` is given; a named destination's own
+     *  checkout is used when the snapshot is read from it. */
+    opsCheckoutDir?: string;
+  } = {},
 ): Promise<MachineJudgeComposedPlan> {
   const publicOnly = (refusal?: string): MachineJudgeComposedPlan =>
     ({ plan: publicPlan, opsIds: new Set(), heldPublic: 0, ...(refusal === undefined ? {} : { refusal }) });
   let snapshot: OpsCatalogSnapshot | undefined;
+  let opsCheckoutDir = sources.opsCheckoutDir;
   if (sources.opsSnapshot !== undefined) snapshot = await sources.opsSnapshot();
   else {
     const destination = planDestinationRepository(sources.stateDir);
     if (destination.outcome === "off") return publicOnly();
     if (destination.outcome === "unreadable") return publicOnly("destination-unreadable");
     snapshot = await readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` });
+    opsCheckoutDir = destination.checkoutDir;
   }
   if (snapshot === undefined) return publicOnly("absent");
   if (snapshot.outcome !== "ok" || snapshot.plan === undefined) return publicOnly(snapshot.outcome === "ok" ? "unreadable" : snapshot.outcome);
   const composition = composeSecondaryPlan(publicPlan, snapshot.plan);
   if (composition.outcome !== "ok") return publicOnly(`compose-${composition.outcome}`);
+  // W1-T17635: with a known ops checkout an ops-only record is anchored there (`<checkout>/<plan>/tasks.d/<file>`), the
+  // shape W1-T14656's ops landing addresses a record by, so the judge rules on it and lands its rewrite in the ops repo.
+  const opsPlanDir = opsCheckoutDir === undefined ? undefined : resolveRepoLayout(opsCheckoutDir).planDir;
   const tasks = composition.plan.tasks.map((task) => {
     if (!composition.secondaryIds.has(task.id)) return task;
-    const { sourcePath: _held, ...rest } = task;
-    void _held;
-    return rest as Task;
+    const { sourcePath, ...rest } = task;
+    return (opsPlanDir !== undefined && sourcePath !== undefined ? { ...rest, sourcePath: join(opsPlanDir, sourcePath) } : rest) as Task;
   });
   const publicKept = tasks.length - composition.secondaryIds.size;
   return { plan: { tasks, byId: new Map(tasks.map((task) => [task.id, task])) }, opsIds: composition.secondaryIds,
-    heldPublic: publicPlan.tasks.length - publicKept };
+    heldPublic: publicPlan.tasks.length - publicKept, ...(opsPlanDir === undefined ? {} : { opsCheckoutDir: opsCheckoutDir! }) };
+}
+
+type MachineJudgeOpsGetter = () => { outcome: string; opsCommit?: string; identityDigest?: string } | undefined;
+
+function machineJudgeOpsStamp(ops?: MachineJudgeOpsGetter): string {
+  if (ops === undefined) return "";
+  const snapshot = ops();
+  return snapshot === undefined ? ":ops=pending"
+    : `:ops=${snapshot.outcome}:${snapshot.opsCommit ?? "-"}:${snapshot.identityDigest ?? "-"}`;
 }
 
 /** What the machine judge reads that a pass can change: the plan tree it judges (and its risk policy, which
  *  lives in it) and the operator's releases. A plan that cannot be resolved stamps as unreadable, so it
- *  differs from any recorded tree and the pass runs and reports the failure. */
-export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HEAD"): string {
+ *  differs from any recorded tree and the pass runs and reports the failure. An optional ops getter
+ *  supplies the cached catalog identity synchronously, without another process or network read. */
+export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HEAD", ops?: MachineJudgeOpsGetter): string {
+  const opsStamp = machineJudgeOpsStamp(ops);
   let plan: string;
   try {
     plan = hostWorktreeGit(repoRoot, ["rev-parse", `${ref}:${relative(repoRoot, resolveRepoLayout(repoRoot).planDir)}`], { stdio: "pipe" }).trim();
@@ -922,10 +989,11 @@ export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HE
     plan = "unreadable";
   }
   const releases = statSync(join(stateDir, OPERATOR_RELEASES_FILE), { throwIfNoEntry: false });
-  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}`;
+  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}${opsStamp}`;
 }
 
-export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string, ref = "HEAD"): Promise<string> {
+export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string, ref = "HEAD", ops?: MachineJudgeOpsGetter): Promise<string> {
+  const opsStamp = machineJudgeOpsStamp(ops);
   let plan: string;
   try {
     plan = (await hostWorktreeGitAsync(repoRoot, ["rev-parse", `${ref}:${relative(repoRoot, resolveRepoLayout(repoRoot).planDir)}`], { stdio: "pipe" })).trim();
@@ -934,7 +1002,7 @@ export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string
     plan = "unreadable";
   }
   const releases = statSync(join(stateDir, OPERATOR_RELEASES_FILE), { throwIfNoEntry: false });
-  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}`;
+  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}${opsStamp}`;
 }
 
 /** Whether a pass moved anything: a ruling proceeded, escalated, refused or settled, or a PR opened. Waiting
@@ -1536,6 +1604,20 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
   const rerecorded = reRecordLegacyOperatorReleasePins(ports.stateDir, plan.byId);
   if (rerecorded.length > 0) report.rerecorded = rerecorded;
   for (const task of plan.tasks) if (operatorReleaseContractChanged(task) && releaseEvidence.authors.get(task.id) !== "operator") releaseEvidence.reapproval.add(task.id);
+  // W1-T17918: the judge rules afresh on a machine record whose approval only the fleet's own amendment voided. The old
+  // approval releases nothing: the record is judged like any other, and an escalation still waits for the operator.
+  const voidedApprovals = releaseEvidence.reapproval.size === 0 ? new Map<string, ScopeVoidedApproval>() : readScopeVoidedApprovals(ports.stateDir);
+  for (const id of [...releaseEvidence.reapproval]) {
+    const task = plan.byId.get(id);
+    const voided = voidedApprovals.get(id);
+    if (task?.author_class !== "machine" || voided === undefined || isRulingShaped(task) || operatorReleaseContractChanged(task) ||
+        !releasePinMatches(task, voided.amended_pin)) continue;
+    releaseEvidence.reapproval.delete(id);
+    if (state.approvalVoided?.[id] === voided.amended_pin) continue;
+    (state.approvalVoided ??= {})[id] = voided.amended_pin;
+    ports.log("machine_judge.approval_voided", { task_id: id, voided_pin: voided.voided_pin, amended_pin: voided.amended_pin,
+      amendment_url: voided.amendment_url, reason: "the fleet's own scope amendment changed the approved contract; the judge rules on it afresh" });
+  }
   const priorReapproval = new Set(state.operatorReapprovalRequired ?? []);
   state.operatorReapprovalRequired = [...releaseEvidence.reapproval].sort();
   const released = new Set([...releaseEvidence.authors].filter(([, author]) => author === "operator").map(([id]) => id));
@@ -1632,7 +1714,13 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
       ports.log("machine_judge.reused", { task_id: task.id, action: judged.ruling.action, pin: cached.pin });
       continue;
     }
-    if (!judged.byOperator) state.rulings[task.id] = { pin: taskRulingPin(task), ruling: judged.ruling, bar: judged.bar };
+    if (!judged.byOperator) {
+      state.rulings[task.id] = { pin: taskRulingPin(task), ruling: judged.ruling, bar: judged.bar };
+      // W1-T17676: saved as it is made. A pass is a model call per record and can outlast a daemon handoff, which ends
+      // it before landing (2026-12-21: two passes of ~11 min died at the 15:42Z and 16:37Z handoffs, no ruling saved).
+      // The next pass reuses each saved ruling whose pin still matches (machine_judge.reused) and reaches landing.
+      writeAtomic(statePath, JSON.stringify(state) + "\n");
+    }
     ports.log("machine_judge.ruled", {
       task_id: task.id,
       action: judged.ruling.action,
@@ -1843,10 +1931,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
         ports.log("machine_judge.pin_stale", { task_id: r.id, pin: r.pin, main_pin: r.main_pin });
       }
       landed = landed.filter((l) => !staleIds.has(l.id));
-      report.proceeded = report.proceeded.filter((id) => !staleIds.has(id));
-      report.escalated = report.escalated.filter((id) => !staleIds.has(id));
-      if (report.retired) report.retired = report.retired.filter((id) => !staleIds.has(id));
-      if (report.withdrawn) report.withdrawn = report.withdrawn.filter((id) => !staleIds.has(id));
+      dropFromReport(report, staleIds);
       for (const r of ruled) if (report.escalated.includes(r.task.id)) ports.stageProposal(machineJudgeProposal(r));
     }
     if (ws && landed.length > 0) {
@@ -1855,23 +1940,49 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
         title: `chore(plan): the machine-filing judge rules on ${landed.length} machine-filed task(s)`,
         body: machineJudgePrBody(landed),
       });
-      const ids = landed.map((l) => l.id);
+      // W1-T17745: the plan-PR preflight names the records it refused. Each is held at its pin like any refused ruling,
+      // so it is judged again once it changes; the others keep their saved rulings and land without it on the next pass.
+      const refusals = isGardenLandRefused(result) ? result.refused : isGardenLandWaiting(result) ? result.refused ?? [] : [];
+      const reasons = new Map(landed.flatMap((l) => refusals.filter((f) => f.path === l.relPath).map((f) => [l.id, f.reason] as const)));
+      for (const [id, reason] of reasons) {
+        const task = plan.byId.get(id)!;
+        const byOperator = ruled.some((r) => r.task.id === id && r.byOperator);
+        if (byOperator) {
+          (state.refusedReleases ??= {})[id] = operatorReleasePin(task);
+          ports.stageProposal(refusedReleaseProposal(task, reason));
+        } else (state.declined ??= {})[id] = taskRulingPin(task);
+        report.refused.push(id);
+        ports.log("machine_judge.refused", { task_id: id, reason, by_preflight: true, ...(byOperator ? { operator_release: true } : {}) });
+      }
+      dropFromReport(report, new Set(reasons.keys()));
+      const carried = landed.filter((l) => !reasons.has(l.id));
+      const ids = carried.map((l) => l.id);
       const repoRoot = dirname(dirname(dirname((ruled[0]?.task ?? retire[0]?.task ?? mechRetire[0]?.task ?? withdraw[0]!.task).sourcePath!)));
       if (isGardenLandWaiting(result)) {
-        state.waitingLanding = { ...result.waiting, ids, records: landed, repoRoot, since: ports.clock.iso() };
+        state.waitingLanding = { ...result.waiting, ids, records: carried, repoRoot, since: ports.clock.iso() };
         report.waiting = ids;
       } else {
         report.prUrl = isGardenLandRefused(result) ? result.opened : result;
-        if (report.prUrl) state.pending = { prUrl: report.prUrl, ids, records: landed, repoRoot };
+        if (report.prUrl) state.pending = { prUrl: report.prUrl, ids, records: carried, repoRoot };
         else report.unlanded = ids;
       }
-      ports.log("machine_judge.landed", { pr_url: report.prUrl ?? null, ids, ...(report.waiting ? { waiting: true } : {}) });
+      if (report.unlanded === undefined) ports.log("machine_judge.landed", { pr_url: report.prUrl ?? null, ids, ...(report.waiting ? { waiting: true } : {}) });
+      else ports.log("machine_judge.landing_refused", { ids, held: [...reasons.keys()] });
     }
   } finally {
     await ws?.dispose();
   }
   writeAtomic(statePath, JSON.stringify(state) + "\n");
   return report;
+}
+
+/** Take the records a landing did not carry out of the pass's outcome lists. */
+function dropFromReport(report: MachineJudgeReport, ids: ReadonlySet<string>): void {
+  const kept = (list: string[]) => list.filter((id) => !ids.has(id));
+  report.proceeded = kept(report.proceeded);
+  report.escalated = kept(report.escalated);
+  if (report.retired) report.retired = kept(report.retired);
+  if (report.withdrawn) report.withdrawn = kept(report.withdrawn);
 }
 
 /** How each landed action reads in the judge PR, and the proof its acceptance block carries. */
