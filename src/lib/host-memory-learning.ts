@@ -98,7 +98,9 @@ export interface PeakSample {
 /** W1-T13878: why a tree's concurrent RSS peak was not measured. */
 export type UnmeasuredReason =
   | "listing-incomplete" | "listing-failed" | "member-status-unreadable" | "member-rss-missing" | "never-observed"
-  | "no-concurrent-sampler";
+  | "no-concurrent-sampler"
+  /** W1-T17609: with the cause the listing gave (its bound, or the process it could not read). */
+  | `listing-incomplete: ${string}`;
 
 export interface LearnedEstimate {
   estimateMib: number;
@@ -749,6 +751,8 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
       try {
         const status = ports.readFile(`/proc/${pid}/status`);
         const rss = /^VmRSS:\s+(\d+)/m.exec(status)?.[1];
+        // W1-T17609: it exited after the listing, so it holds no memory: it counts zero and nothing is unmeasured.
+        if (rss === undefined && /^State:\s+[ZX]/m.test(status)) continue;
         const member = rows.get(pid)!;
         // W1-T14153: tsc has its own admission, so the tree's peak leaves it out; the descendant bound still sees it.
         if (argvOf(`${pid}:${member.start}`, pid).tsc) {
@@ -874,7 +878,8 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
         return;
       }
       if (!listing.complete) {
-        const reason = listing.reason?.startsWith("proc unreadable:") ? "listing-failed" : "listing-incomplete";
+        const reason: UnmeasuredReason = listing.reason?.startsWith("proc unreadable:") ? "listing-failed"
+          : listing.reason ? `listing-incomplete: ${listing.reason}` : "listing-incomplete";
         for (const entry of tracked.values()) unmeasure(entry, reason);
         return;
       }
