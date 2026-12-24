@@ -23,6 +23,7 @@ import {
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { buildSweepLightHook } from "../src/run-task.js";
 import { ghShim, type GhShimRoute } from "./helpers/gh-shim.js";
+import { removeGithubReadGap } from "#test/helpers/no-github-read-gap.js";
 import { appendGitConfigEnv } from "./setup/no-live-remote.js";
 import { taskContractRevision } from "#src/lib/escalate.js";
 import { reviewInputDigest } from "#src/lib/review.js";
@@ -218,6 +219,7 @@ async function assertReadyOverlapRefresh(refusal?: string): Promise<void> {
   process.env.RMD_GH_TRANSPORT_FLOOR = "advisory";
   process.env.RMD_GH_CACHE_HOME = join(root, "gh-cache");
   process.env.RMD_GH_SHARED_READ_GAP_MS = "0";
+  const restoreReadGap = removeGithubReadGap();
   // The proof sandbox masks git config; composition needs the fixture's origin, not the host's.
   appendGitConfigEnv("remote.origin.url", "https://github.com/o/r.git");
   const logs: Array<{ step: string; extra?: Record<string, unknown> }> = [];
@@ -244,6 +246,7 @@ async function assertReadyOverlapRefresh(refusal?: string): Promise<void> {
       assert.equal(rows[1]?.error, refusal + "\n");
     }
   } finally {
+    restoreReadGap();
     process.env.PATH = oldPath;
     for (const [key, value] of oldFixtureEnv) {
       if (value === undefined) delete process.env[key];
@@ -290,6 +293,7 @@ test("the production light hook refreshes an approved contract held at the old h
   process.env.RMD_GH_TRANSPORT_FLOOR = "advisory";
   process.env.RMD_GH_CACHE_HOME = join(root, "gh-cache");
   process.env.RMD_GH_SHARED_READ_GAP_MS = "0";
+  const restoreReadGap = removeGithubReadGap();
   appendGitConfigEnv("remote.origin.url", "https://github.com/o/r.git");
   const logs: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   try {
@@ -307,6 +311,7 @@ test("the production light hook refreshes an approved contract held at the old h
     assert.ok(updates[0].includes(`expected_head_sha=${HEAD.sha}`));
     assert.equal(logs.some(row => row.step === "fix.dispatch"), false);
   } finally {
+    restoreReadGap();
     process.env.PATH = oldPath;
     for (const [key, value] of prior) if (value === undefined) delete process.env[key]; else process.env[key] = value;
     rmSync(shim.dir, { recursive: true, force: true });
