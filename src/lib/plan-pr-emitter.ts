@@ -997,9 +997,9 @@ function lintsWithFleet(cwd: string, codeRoot: string | undefined, asked: true |
 }
 const HARNESS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const RUN_TASK_ENTRY = "src/run-task.ts";
-const fleetLintArgv = (cwd: string, mergeBase: string): string[] => childEntryArgv(HARNESS_ROOT, "run-task", RUN_TASK_ENTRY,
-  ["lint-plan", "--plan", join(cwd, "plan", "tasks.yaml"), "--base", mergeBase.trim(), "--offline", "--repo-root", cwd]).argv;
-const FLEET_LINT_BASE_ARGS = ["merge-base", "origin/main", "HEAD"];
+/** The child finds the merge base itself: the daemon loop reaches the sync form below, which may gain no blocking git call. */
+const fleetLintArgv = (cwd: string): string[] => childEntryArgv(HARNESS_ROOT, "run-task", RUN_TASK_ENTRY,
+  ["lint-plan", "--plan", join(cwd, "plan", "tasks.yaml"), "--base", "origin/main", "--merge-base", "--offline", "--repo-root", cwd]).argv;
 /** Exit 0 and 1 are verdicts only beside the lint's own summary; without one the child never linted. */
 function fleetLintReading(cwd: string, reading: PlanPrPreflightReading): PlanPrPreflightReading {
   if (reading.timedOutMs !== undefined) return reading;
@@ -1014,7 +1014,7 @@ const defaultPreflightChecks = {
   lintPlan: (cwd: string, budgetMs: number, codeRoot?: string, fleetLint?: true): PlanPrPreflightReading => {
     if (lintsWithFleet(cwd, codeRoot, fleetLint)) {
       try {
-        return fleetLintReading(cwd, runInTree(HARNESS_ROOT, RUN_TASK_ENTRY, fleetLintArgv(cwd, hostWorktreeGit(cwd, FLEET_LINT_BASE_ARGS)), budgetMs));
+        return fleetLintReading(cwd, runInTree(HARNESS_ROOT, RUN_TASK_ENTRY, fleetLintArgv(cwd), budgetMs));
       } catch (error) {
         const reason = errorText(error).split("\n")[0]!;
         return fleetLintHeld(reason);
@@ -1049,8 +1049,7 @@ const defaultPreflightChecksAsync = {
   lintPlan: async (cwd: string, budgetMs: number, codeRoot?: string, fleetLint?: true): Promise<PlanPrPreflightReading> => {
     if (lintsWithFleet(cwd, codeRoot, fleetLint)) {
       try {
-        const argv = fleetLintArgv(cwd, await hostWorktreeGitAsync(cwd, FLEET_LINT_BASE_ARGS));
-        return fleetLintReading(cwd, await runInTreeAsync(HARNESS_ROOT, RUN_TASK_ENTRY, argv, budgetMs));
+        return fleetLintReading(cwd, await runInTreeAsync(HARNESS_ROOT, RUN_TASK_ENTRY, fleetLintArgv(cwd), budgetMs));
       } catch (error) {
         const reason = errorText(error).split("\n")[0]!;
         return fleetLintHeld(reason);
