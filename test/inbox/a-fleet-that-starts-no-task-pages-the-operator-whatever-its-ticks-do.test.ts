@@ -8,14 +8,16 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync, rmSync } from "node:fs";
+import { dirname } from "node:path";
 import { test } from "node:test";
 
 import {
-  noStartBound, runDaemon, type DaemonDeps, type DaemonKick, type NoTaskStartedClearedInfo, type NoTaskStartedInfo,
+  noStartBound, readRestartHistoryLines, runDaemon, type DaemonDeps, type DaemonKick, type NoTaskStartedClearedInfo, type NoTaskStartedInfo,
 } from "#src/lib/daemon.js";
 import { escalateNoTaskStarted, escalateNoTaskStartedCleared } from "#src/lib/escalation-catalogue.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import { isRecyclePauseDetail } from "#src/lib/fleet-control.js";
+import { rotateLedger } from "#src/lib/ledger.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -82,6 +84,8 @@ interface FleetOpts {
   wipLimit?: number;
   openPrCount?: number;
   seed?: readonly Row[];
+  /** The boot's read of the archives and the live file; absent leaves the daemon with the live rows. */
+  history?: () => readonly string[];
   /** false leaves onNoTaskStarted and its cleared half unwired. */
   wired?: boolean;
   pageThrows?: boolean;
@@ -112,6 +116,7 @@ async function fleet(opts: FleetOpts) {
     checkStop: () => (tick > opts.ticks ? "test tick cap" : undefined),
     ...(opts.pause !== undefined ? { checkPause: () => opts.pause } : {}),
     readLedgerLines: () => { calls.ledgerReads++; return ledger.map((row) => JSON.stringify(row)); },
+    ...(opts.history ? { readRestartHistory: opts.history } : {}),
     adoptRunChildren: () => adopted,
     isOpenPr: () => { calls.isOpenPr++; return undefined; },
     isIndependentFailureBlocked: () => tick < (opts.filteredUntilTick ?? 0),
@@ -401,8 +406,9 @@ test("W1-T14608 criterion 3: with onNoTaskStarted not wired the daemon makes the
 const daemonRow = (step: "daemon.boot" | "daemon.idle_starved.enter", beforeMin: number): Row =>
   ({ ts: iso(T0 - beforeMin * MIN), run_id: "D-1", task_id: "DAEMON", step });
 /** The newest task started two hours ago, and the daemon has run these minutes since. */
+const beforeWake = startedTasks(10, 20 * MIN, T0 - 120 * MIN);
 const waking = (...rows: Row[]) =>
-  fleet({ ticks: 12, laneCount: 1, core: ["A1"], filteredUntilTick: Infinity, seed: [...startedTasks(10, 20 * MIN, T0 - 120 * MIN), ...rows] });
+  fleet({ ticks: 12, laneCount: 1, core: ["A1"], filteredUntilTick: Infinity, seed: [...beforeWake, ...rows] });
 
 test("W1-T18392: a daemon that wakes from a park is not reported for the time it was parked", async () => {
   assert.deepEqual((await waking()).pages.map((p) => p.tick), [3], "the control: two hours with no park are reported at once");
@@ -411,6 +417,24 @@ test("W1-T18392: a daemon that wakes from a park is not reported for the time it
   assert.equal(run.pages[0]!.info.lastStartAt, iso(T0 - 120 * MIN), "the report still names the real last start");
   const wakeRowLost = await waking(daemonRow("daemon.idle_starved.enter", 120));
   assert.deepEqual(wakeRowLost.pages.map((p) => p.tick), [6]);
+
+  // A rotation during the sleep archives the park row and leaves the task starts in the live file.
+  const s = scratch();
+  try {
+    for (const row of [...beforeWake, daemonRow("daemon.idle_starved.enter", 118), daemonRow("daemon.boot", 60),
+      daemonRow("daemon.idle_starved.enter", 57)]) s.append(row);
+    const ceilingBytes = 64 * 1024;
+    s.append({ ...daemonRow("daemon.boot", 90), step: "daemon.tick", filler: "x".repeat(ceilingBytes) });
+    assert.equal(rotateLedger(s.path, { ceilingBytes, smoothingWindowMs: 0, now: () => new Date(T0 - 10 * MIN) }).rotated, true);
+    s.append(daemonRow("daemon.boot", 0));
+    const live = s.rows();
+    assert.equal(live.some((row) => row.step === "daemon.idle_starved.enter"), false, "the live file no longer holds a park");
+    assert.equal(live.filter((row) => row.step === "run.start").length, 11, "and it still holds every task start");
+    const wake = { ticks: 12, laneCount: 1, core: ["A1"], filteredUntilTick: Infinity, seed: live };
+    assert.deepEqual((await fleet(wake)).pages.map((p) => p.tick), [3], "the control: without the archives the sleep is reported");
+    const rotated = await fleet({ ...wake, history: () => readRestartHistoryLines(dirname(s.path), T0) });
+    assert.deepEqual(rotated.pages.map((p) => p.tick), [5], "the five minutes awake before the two parks still count");
+  } finally { s.cleanup(); }
 });
 
 test("W1-T18392: a daemon that keeps waking and parking without starting its task is still reported", async () => {

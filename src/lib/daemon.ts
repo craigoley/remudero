@@ -27,7 +27,7 @@ import { startRecommendationBackfill, type RecommendationBackfill } from "./inbo
 import { startFleetLane, triageFleetLaneAsync, type FleetLaneDeps } from "./fleet-lane.js";
 import { escalateAsync, ghIssueGatewayAsync, splitConcatenatedJsonPages, type AsyncIssueGateway, type Escalation } from "./escalate.js";
 import {
-  createHostHeadroomPage, DAEMON_PARK_EXIT_CODE, DAEMON_PARK_STOP_DETAIL, TARGET_JOB_STALL_BOUND_MS,
+  createHostHeadroomPage, DAEMON_PARK_EXIT_CODE, DAEMON_PARK_STEP, DAEMON_PARK_STOP_DETAIL, TARGET_JOB_STALL_BOUND_MS,
   type ClaimStallClearedInfo, type ClaimStallInfo, type CrashLoopVerdict, type HostHeadroomPagePorts,
   type LearnedCrashLoopSummary, type NoTaskStartedBound, type NoTaskStartedClearedInfo, type NoTaskStartedInfo,
   type StarvationCensus, type StarvationClearedInfo, type TargetJobStallInfo,
@@ -620,7 +620,9 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
   "lane.idle_changed", "lane.idle_checkpoint", "lane.idle_summary",
   "dispatch.host_headroom.escalated", "dispatch.host_headroom.cleared",
   // W1-T15427 (#21395 review): a stopped cycle's boundary, which rotation may archive before the successor's boot reads it.
-  ...STOPPED_CYCLE_BOUNDARY_STEPS];
+  ...STOPPED_CYCLE_BOUNDARY_STEPS,
+  // W1-T18392: rotation archives a park long before the wake that asks how long it lasted.
+  "daemon.idle_starved.enter"];
 /** W1-T17905: the archives of {@link readRestartHistoryLines}, from the digests earlier starts kept. */
 export const restartHistoryDigests = (stateDir: string, extraSteps: readonly string[] = []): LedgerRotationHook =>
   bootLedgerDigests(stateDir, extraSteps.length === 0 ? "boot.restart-history" : "boot.restart-history-ops", [...RESTART_HISTORY_STEPS, ...extraSteps]);
@@ -1415,21 +1417,24 @@ function taskStartTimes(rows: readonly Record<string, unknown>[]): number[] {
   return times.sort((a, b) => a - b);
 }
 
+const isParkOrBootLine = (raw: string): boolean => raw.includes(`"${DAEMON_PARK_STEP}"`) || raw.includes('"daemon.boot"');
+
 /**
  * How long the daemon was parked since `lastStartMs`. A daemon parks only when no task can start, so that time is not a stall. The
- * time between the parks still counts, so a daemon that keeps waking and parking beside a waiting task is reported.
+ * time between the parks still counts, so a daemon that keeps waking and parking beside a waiting task is reported. The lines may
+ * come from the archives and the live file, in any order, and one row may be in both.
  */
 function parkedMsSince(lines: readonly string[], lastStartMs: number, nowMs: number): number {
+  const events = lines.filter(isParkOrBootLine)
+    .map((raw) => ({ atMs: Date.parse(String(ledgerRow(raw)?.ts)), parks: raw.includes(`"${DAEMON_PARK_STEP}"`) }))
+    .filter(({ atMs }) => atMs >= lastStartMs)
+    .sort((a, b) => a.atMs - b.atMs);
   let parkedMs = 0;
   let parkedAtMs: number | undefined;
-  for (const raw of lines) {
-    const parks = raw.includes('"daemon.idle_starved.enter"');
-    if (!parks && (parkedAtMs === undefined || !raw.includes('"daemon.boot"'))) continue;
-    const atMs = Date.parse(String(ledgerRow(raw)?.ts));
-    if (!(atMs >= lastStartMs)) continue;
+  for (const { atMs, parks } of events) {
     if (parks) parkedAtMs ??= atMs;
-    else {
-      parkedMs += atMs - parkedAtMs!;
+    else if (parkedAtMs !== undefined) {
+      parkedMs += atMs - parkedAtMs;
       parkedAtMs = undefined;
     }
   }
@@ -5971,6 +5976,7 @@ export async function runDaemon(
     end();
   };
   // W1-T14608: the no-start watch. Unwired, it does not exist: no ledger read, no predicate, no row.
+  let parkHistoryLines: readonly string[] = []; // W1-T18392: parks and boots of the last week, read with the restart history
   const noStart = deps.onNoTaskStarted === undefined ? undefined : {
     lastStartMs: undefined as number | undefined, parkedMs: 0, ticks: 0, paged: false, bound: undefined as NoTaskStartedBound | undefined,
     lastStep: undefined as string | undefined,
@@ -6448,6 +6454,8 @@ export async function runDaemon(
   if (hostHeadroom && [...bootLedgerLines, ...restartHistoryLines].some(line => line.includes('"dispatch.host_headroom.escalated"'))) {
     loadHeadroomHistory(idleLaneClock.now());
   }
+  // Only these rows: the no-start watch keeps them past boot, and the whole history would stay in memory with them.
+  parkHistoryLines = restartHistoryLines === bootLedgerLines ? [] : restartHistoryLines.filter(isParkOrBootLine);
   const archivedStarts = restartHistoryLines === bootLedgerLines ? [] :
     restartCycleLedgerRows(restartHistoryLines.filter(raw =>
       raw.includes("daemon.iteration") || raw.includes("run.start") || raw.includes(EXPEDITED_STEP))).rows;
@@ -8538,7 +8546,7 @@ export async function runDaemon(
         const lines = ledgerReader?.() ?? [];
         const rows = noStartRows(lines);
         noStart.lastStartMs = taskStartTimes(rows).at(-1) ?? nowMs;
-        noStart.parkedMs = parkedMsSince(lines, noStart.lastStartMs, nowMs);
+        noStart.parkedMs = parkedMsSince([...parkHistoryLines, ...lines], noStart.lastStartMs, nowMs);
         noStart.bound = noStartBound(rows, pollIntervalMs);
         return undefined;
       }
