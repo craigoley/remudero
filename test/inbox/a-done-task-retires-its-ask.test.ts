@@ -39,9 +39,10 @@ function opsCatalog(records: Record<string, string>): OpsCatalogSnapshot {
       shardBlobs: Object.fromEntries(Object.keys(records).map((id, i) => [`${id}.yaml`, String(i % 10).repeat(40)])) } };
 }
 
-async function fixture(t: Parameters<typeof world>[0]) {
+async function fixture(t: Parameters<typeof world>[0], publicRecords = "") {
   const w = await world(t), git = gitRepo({ kind: "inbox-task-record" });
   t.after(() => git.cleanup());
+  appendFileSync(w.planPath, publicRecords); // in the plan that the snapshot reads too, so the older closing rule may act on it
   mkdirSync(join(git.dir, "plan"));
   const planPath = join(git.dir, "plan", "tasks.yaml");
   const commit = (doneStatus: string) => {
@@ -50,8 +51,11 @@ async function fixture(t: Parameters<typeof world>[0]) {
   };
   commit("done");
   const registry = JSON.parse(readFileSync(w.registry, "utf8")) as { proposals: Array<Record<string, unknown>> };
-  for (const id of Object.values(ASK)) registry.proposals.push({ id, summary: `This still needs a person (${id})`, evidenceAnchors: [] });
-  writeFileSync(w.registry, JSON.stringify(registry));
+  const add = (ids: readonly string[]) => {
+    for (const id of ids) registry.proposals.push({ id, summary: `This still needs a person (${id})`, evidenceAnchors: [] });
+    writeFileSync(w.registry, JSON.stringify(registry));
+  };
+  add(Object.values(ASK));
   appendThreadMessage(inboxThreadIdentity(ASK.replied), "reply", "Wait, I still need to look at this", { threadStorePath: join(w.state, "inbox-threads.jsonl") });
   await w.refresh();
   const now = Date.now(), scope: InboxGardenerScope = { repository: w.repository, instance: w.instance, root: w.root };
@@ -68,7 +72,7 @@ async function fixture(t: Parameters<typeof world>[0]) {
   const shown = (id: string) => readPersistedInbox(w.state)!.classifications.find(c => c.proposalId === id);
   const listed = () => readFileSync(join(w.state, "ledger.ndjson"), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>)
     .filter(row => row.step === INBOX_RECORD_LISTED_STEP);
-  return { ...w, scope, ops, commit, pass, store, closed, shown, listed, planPath, now };
+  return { ...w, scope, ops, add, commit, pass, store, closed, shown, listed, planPath, now };
 }
 
 test("W1-T13480 criterion 1: an ask closes once its task's own record is merged, done, withdrawn or released, in either plan", async t => {
@@ -166,4 +170,50 @@ test("W1-T13480 criterion 5: the first pass only lists what it would close, and 
   await f.pass(25.1);
   assert.deepEqual(f.closed(), CLOSES);
   assert.equal(f.listed().length, CLOSES.length, "the list is written once");
+});
+
+// W1-T18548. OBSERVED 2026-12-24: 14 asks named machine-judge-release:<task> were open, and every one of their tasks was settled.
+const release = (id: string) => `machine-judge-release:${id}`;
+const RELEASES = [MERGED, WITHDRAWN, RELEASED, LEFTOVER, DONE].map(release).sort();
+
+test("W1-T18548 criterion 1: a leftover release ask closes with its task's record, a day after its own list", async t => {
+  const f = await fixture(t);
+  await f.pass(0); await f.pass(25);
+  assert.deepEqual(f.closed(), CLOSES, "the first list and its day are over");
+  f.add(RELEASES);
+  await f.refresh();
+  await f.pass(30);
+  const listed = f.listed().filter(row => String(row.task_id).startsWith("machine-judge-release:"));
+  assert.deepEqual(listed.map(row => row.task_id).sort(), RELEASES);
+  assert.equal(listed[0]?.closes_from, fixedClock(f.now + 30 * 3_600_000 + INBOX_RECORD_LIST_HOLD_MS).iso());
+  await f.pass(53.9);
+  assert.deepEqual(f.closed(), CLOSES, "no release ask closes on the day of the first list");
+  assert.equal((await f.pass(54.1)).record_retired, RELEASES.length);
+  assert.deepEqual(f.closed(), [...CLOSES, ...RELEASES].sort());
+  await f.refresh();
+  for (const id of RELEASES) assert.equal(f.shown(id)?.state, "retired", id);
+  assert.equal(f.listed().length, CLOSES.length + RELEASES.length, "each ask is listed once");
+});
+
+test("W1-T18548 criterion 2: a release ask whose task still waits for a person stays open", async t => {
+  const f = await fixture(t), open = [WAITING, HELD, UNKNOWN, "W1-T216", REPLIED].map(release);
+  f.add([...open, release(MERGED)]);
+  appendThreadMessage(inboxThreadIdentity(release(REPLIED)), "reply", "Wait, I still need to look at this", { threadStorePath: join(f.state, "inbox-threads.jsonl") });
+  await f.refresh();
+  await f.pass(0); await f.pass(25);
+  assert.equal(f.closed().includes(release(MERGED)), true, "positive control: a settled one closes in the same pass");
+  for (const id of open) assert.equal(f.closed().includes(id), false, id);
+});
+
+test("W1-T18548 criterion 3: nothing but the listed record closes a release ask", async t => {
+  const RETIRED = "W1-T1420", f = await fixture(t, record(RETIRED, "blocked", "  retirement: withdrawn\n"));
+  f.add([`verify-human:${RETIRED}`, release(RETIRED)]);
+  await f.refresh();
+  await f.pass(0);
+  assert.deepEqual(f.closed(), [`verify-human:${RETIRED}`], "the older rule closes the verify-human ask at once and leaves the release ask");
+  const proof = f.store().events[0]!.proof, ask = { id: release(RETIRED), summary: "", evidenceAnchors: [] };
+  assert.equal(validInboxTerminalProof(proof, f.scope, ask), false);
+  assert.equal(validInboxTerminalProof({ ...proof, byRecord: true } as InboxTerminalProof, f.scope, ask), true);
+  await f.pass(25);
+  assert.equal(f.closed().includes(release(RETIRED)), true);
 });

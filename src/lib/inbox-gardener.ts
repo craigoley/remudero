@@ -89,7 +89,8 @@ const RECORD_WORDS: Record<TaskRecordClosure, string> = { merged: "merged", done
 
 /** W1-T13480: close the asks whose task's own record leaves nothing to decide. It needs only the registry, the threads and one
  *  plan, so a pass that lacks the ledger, GitHub or a fresh snapshot still closes these, and an ask whose task is in no plan it
- *  read stays open and is named. The first pass that read every plan and found such asks only lists them; closing starts {@link INBOX_RECORD_LIST_HOLD_MS} later. */
+ *  read stays open and is named. The first pass that read every plan and found such asks only lists them; closing starts {@link INBOX_RECORD_LIST_HOLD_MS} later.
+ *  W1-T18548: the leftover release asks have a list and a day of their own, because the first list may have passed long before. */
 async function closeAsksByRecord(options: { stateDir: string; scope: InboxGardenerScope; ports: InboxGardenerPorts; mode: InboxGardenerMode;
   clock: Clock; stopped?: () => boolean; codeSha: string }, store: InboxGardenerStore): Promise<Record<string, unknown>> {
   const { stateDir, scope, ports, clock } = options, source = await ports.records!();
@@ -110,16 +111,18 @@ async function closeAsksByRecord(options: { stateDir: string; scope: InboxGarden
   const closable = asks.flatMap(a => { const { closure } = source.closure(a.taskId); return closure ? [{ ask: a, closure }] : []; });
   const seen = { ...(source.missing.length ? { record_sources_missing: source.missing } : {}), ...(unread.length ? { record_left: unread } : {}),
     ...(reopened ? { record_reopened: reopened } : {}) };
-  if (store.recordsListedAt === undefined && source.missing.length === 0 && closable.length > 0) {
+  const listKey = (a: InboxRecordAsk) => { const ask = retirementAsk(a.proposal); return ask?.kind === "finished-task" && ask.release ? "releasesListedAt" as const : "recordsListedAt" as const; };
+  for (const key of ["recordsListedAt", "releasesListedAt"] as const) {
+    const unlisted = store[key] === undefined && source.missing.length === 0 ? closable.filter(c => listKey(c.ask) === key) : [];
+    if (unlisted.length === 0) continue;
     const at = clock.iso();
-    source.list(closable.map(c => ({ proposalId: c.ask.proposal.id, closure: c.closure })), fixedClock(Date.parse(at) + INBOX_RECORD_LIST_HOLD_MS).iso());
-    store.recordsListedAt = at; save();
+    source.list(unlisted.map(c => ({ proposalId: c.ask.proposal.id, closure: c.closure })), fixedClock(Date.parse(at) + INBOX_RECORD_LIST_HOLD_MS).iso());
+    store[key] = at; save();
   }
-  if (options.mode !== "act" || store.recordsListedAt === undefined || clock.now() - Date.parse(store.recordsListedAt) < INBOX_RECORD_LIST_HOLD_MS)
-    return { ...seen, record_closable: closable.length, record_retired: 0 };
+  const due = options.mode !== "act" ? [] : closable.filter(c => { const at = store[listKey(c.ask)]; return at !== undefined && clock.now() - Date.parse(at) >= INBOX_RECORD_LIST_HOLD_MS; });
   let retired = 0;
   const unproven: Array<{ ask: string; reason: string }> = [];
-  for (const { ask, closure } of closable) {
+  for (const { ask, closure } of due) {
     if (options.stopped?.()) break;
     const p = ask.proposal;
     // One record that cannot be proved leaves its own ask open and is named; the others still close.
@@ -145,6 +148,7 @@ export function inboxGardenerSemanticInput(c: InboxGardenerCandidate, proof?: In
 const protectedCandidate = (c: InboxGardenerCandidate, scope: InboxGardenerScope) => {
   const ask = retirementAsk(c.proposal);
   return c.task?.id === "W1-T216" || c.task?.dispatch_hold === true || c.task?.repo !== scope.repository.split("/")[1] || !ask || !c.task ||
+    ask.kind === "finished-task" && ask.release === true || // W1-T18548: closeAsksByRecord alone closes a release ask, after its list
     ask.kind === "mechanical" && ask.purpose.taskDigest !== inboxMechanicalTaskDigest(c.task);
 };
 /** W1-T13337: each qualification check that fails, sorted; empty exactly when the pack qualifies. */
