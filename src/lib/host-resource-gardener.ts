@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statS
 import { dirname, join, relative, resolve } from "node:path";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
-import type { Escalation } from "./escalate.js";
+import { escalationTaskId, NEEDS_HUMAN_LABEL, type AsyncIssueGateway, type Escalation, type OpenIssue } from "./escalate.js";
 import { slug as kebabSlug } from "./feedback-docket.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { gitDirOf } from "./typecheck-buildinfo.js";
@@ -903,6 +903,8 @@ export interface HostResourcePorts {
   openIncidentOrigins?: () => ReadonlySet<string>;
   escalate?: (e: Escalation) => string;
   closeIssue?: (url: string, comment: string) => void | Promise<void>;
+  /** The open escalation issues, so a recovered disk page is found even when no episode remembers it. Throws on a failed read. */
+  listOpenPages?: () => readonly OpenIssue[] | Promise<readonly OpenIssue[]>;
   /** The backup failure and close rows a corpus cut since `since` holds; it skips rotations, never a row,
    *  because a failure row is stamped with its receipt's time and that can be days older. */
   readBackupRows?: EscalationRowsRead;
@@ -947,6 +949,8 @@ interface GardenState {
   stateBackup: Record<string, EscalatedEpisode & { verdict: string }>;
   cloneHealth: Record<string, CloneEpisode>;
   janitorPasses: Record<string, string>;
+  /** When each healthy disk page key was last read as having no open issue; see {@link closeRecoveredPages}. */
+  pagesClear: Record<string, string>;
 }
 
 /** W1-T13410: the install clone of one host, as its newest beats read. */
@@ -970,11 +974,11 @@ export function hostResourceOffPath(stateDir: string): string {
 
 function readState(stateDir: string): GardenState {
   const path = hostResourceStatePath(stateDir);
-  const empty = { episodes: {}, filed: {}, acrLogin: {}, stateBackup: {}, cloneHealth: {}, janitorPasses: {} };
+  const empty = { episodes: {}, filed: {}, acrLogin: {}, stateBackup: {}, cloneHealth: {}, janitorPasses: {}, pagesClear: {} };
   if (!existsSync(path)) return empty;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<GardenState>;
-    return { episodes: parsed.episodes ?? {}, filed: parsed.filed ?? {}, acrLogin: parsed.acrLogin ?? {}, stateBackup: parsed.stateBackup ?? {}, cloneHealth: parsed.cloneHealth ?? {}, janitorPasses: parsed.janitorPasses ?? {} };
+    return { episodes: parsed.episodes ?? {}, filed: parsed.filed ?? {}, acrLogin: parsed.acrLogin ?? {}, stateBackup: parsed.stateBackup ?? {}, cloneHealth: parsed.cloneHealth ?? {}, janitorPasses: parsed.janitorPasses ?? {}, pagesClear: parsed.pagesClear ?? {} };
   } catch (error) {
     // A damaged state file resets episodes and pass cursors. Feedback and plan origins dedup handoffs.
     void error;
@@ -1029,11 +1033,13 @@ export function hostResourceEscalation(f: Finding): Escalation {
 
 /** The episode of a host whose own cleanup of a short disk fails. Only an `ok` verdict on a beat ends it. */
 const CLEANUP_EPISODE = ":cleanup";
+const cleanupPageTaskId = (host: string): string => `host-disk-cleanup-${host}`;
+const reservePageTaskId = (host: string, device: string): string => `host-reserve-${host}-${device}`;
 
 function cleanupEscalation(host: string, verdict: string): Escalation {
   return {
     class: "MANUAL",
-    taskId: `host-disk-cleanup-${host}`,
+    taskId: cleanupPageTaskId(host),
     summary: `the disk cleanup on ${host} doesn't work`,
     detail: `Host ${host}: ${verdict}.\nThe newest host_cleanup.disk_relief row in the ledger says what each step freed and why one failed. Without the cleanup the disk fills until writes fail.`,
     options: [{ label: "repair-cleanup", detail: `read that row, then repair the step it names in scripts/disk-relief.mjs or on ${host}`, kind: { type: "operator-only" } }],
@@ -1042,12 +1048,14 @@ function cleanupEscalation(host: string, verdict: string): Escalation {
   };
 }
 
+const gibText = (kb: number): string => `${(kb / 1024 ** 2).toFixed(1)} GiB`;
+
 function reserveEscalation(f: ReserveFinding): Escalation {
-  const gib = (kb: number): string => `${(kb / 1024 ** 2).toFixed(1)} GiB`;
+  const gib = gibText;
   const summary = `Free disk on ${f.host} ${f.device} is ${gib(f.freeKb)}. The reserve is ${gib(f.reserveKb)}.`;
   return {
     class: "BLOCKED",
-    taskId: `host-reserve-${f.host}-${f.device}`,
+    taskId: reservePageTaskId(f.host, f.device),
     summary,
     detail: [summary,
       ...(f.consumersTs ? [`Largest measured consumers at ${f.consumersTs}:`] : []),
@@ -1327,6 +1335,52 @@ function* closeRecoveredAlarm(
   return true;
 }
 
+/** The issue ports of a production pass, over the gateway its escalations are filed through. */
+export function hostPageIssues(issues: Pick<AsyncIssueGateway, "listOpen" | "closeWithComment">): Required<Pick<HostResourcePorts, "listOpenPages" | "closeIssue">> {
+  return {
+    listOpenPages: async () => {
+      if (!issues.listOpen) throw new Error("issue gateway cannot list open issues");
+      return await issues.listOpen(NEEDS_HUMAN_LABEL);
+    },
+    closeIssue: async (url, comment) => {
+      if (!issues.closeWithComment) throw new Error("issue gateway cannot close issues");
+      await issues.closeWithComment(url, comment);
+    },
+  };
+}
+
+/** A healthy disk's pages are looked for again this often, which costs one issue read a day for each page key. */
+const PAGES_CLEAR_MS = DAY_MS;
+
+/** Ends the page episode `key` of a disk measured as healthy and closes every open issue about it. The open issues name
+ *  the pages, never the episode, so a page whose episode was lost is closed too, and so is each deeper page of one fall.
+ *  A failed read or close keeps the episode, and the next pass tries again. */
+function* closeRecoveredPages(
+  ports: HostResourcePorts, state: GardenState, clock: Clock, page: { key: string; taskId: string; comment: string }, closeRecovered: boolean,
+): Steps<void> {
+  const { key, taskId, comment } = page;
+  const { listOpenPages, closeIssue } = ports;
+  const known = state.episodes[key] !== undefined;
+  const closed: string[] = [];
+  if (closeRecovered && listOpenPages && closeIssue) {
+    const clearMs = Date.parse(state.pagesClear[key] ?? "");
+    if (!known && clock.now() - clearMs < PAGES_CLEAR_MS) return;
+    try {
+      const open = yield* step(() => listOpenPages());
+      for (const issue of open.filter((i) => escalationTaskId(i.body) === taskId)) {
+        yield* step(() => closeIssue(issue.url, comment));
+        closed.push(issue.url);
+      }
+    } catch (error) {
+      ports.log(`${HOST_RESOURCE}.failed`, { key, stage: "close_page", issue_urls: closed, error: String((error as Error)?.message ?? error), reason: "the page stays open and the next pass tries again" });
+      return;
+    }
+    state.pagesClear[key] = clock.iso();
+  }
+  if (known || closed.length) ports.log(`${HOST_RESOURCE}.recovered`, { key, ...(closed.length ? { issue_urls: closed } : {}) });
+  delete state.episodes[key];
+}
+
 function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true): Steps<PassResult> {
   const clock = ports.clock ?? systemClock;
   if (existsSync(hostResourceOffPath(ports.stateDir))) return { ran: false, appended: 0, findings: [] };
@@ -1419,12 +1473,13 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true)
     }
     const cleanupVerdict = payload["disk_relief_verdict"];
     const cleanupKey = `${beat.host}${CLEANUP_EPISODE}`;
-    if (cleanupVerdict === "ok" && state.episodes[cleanupKey]) {
-      ports.log(`${HOST_RESOURCE}.recovered`, { key: cleanupKey });
-      delete state.episodes[cleanupKey];
+    if (cleanupVerdict === "ok") {
+      yield* closeRecoveredPages(ports, state, clock, { key: cleanupKey, taskId: cleanupPageTaskId(beat.host),
+        comment: `The disk cleanup on ${beat.host} works again: its newest report is ok. A new issue opens if it fails again.` }, closeRecovered);
     } else if (/^(FAILED|STALE)/.test(cleanupVerdict ?? "") && !state.episodes[cleanupKey] && ports.escalate) {
       const issueUrl = ports.escalate(cleanupEscalation(beat.host, cleanupVerdict!));
       state.episodes[cleanupKey] = { tier: "escalate", escalatedAt: clock.iso() };
+      delete state.pagesClear[cleanupKey];
       ports.log(`${HOST_RESOURCE}.escalated`, { key: cleanupKey, host: beat.host, verdict: cleanupVerdict, issue_url: issueUrl });
     }
     observeCloneHealth(state, beat.host, payload, ports, clock);
@@ -1504,19 +1559,20 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true)
         const issueUrl = ports.escalate(reserveEscalation(f));
         episode.escalatedAt = clock.iso();
         episode.pagedStep = step;
+        delete state.pagesClear[key];
         ports.log(`${HOST_RESOURCE}.escalated`, { key, host, device: f.device, step, free_kb: f.freeKb, reserve_kb: f.reserveKb, issue_url: issueUrl });
       }
     }
     const sample = newestHostSample(host, all)!;
     for (const device of ["root", "state"] as const) {
       const key = `${host}:${device}:reserve`;
-      if (live.has(key) || !state.episodes[key]) continue;
+      if (live.has(key)) continue;
       const free = sample.values[`${device}_free_kb`];
       const reserve = sample.values[`${device}_reserve_kb`];
       // Missing measurements cannot establish recovery or reset the persisted deduplication.
       if (Number.isFinite(free) && Number.isFinite(reserve) && free! >= 1.5 * reserve!) {
-        ports.log(`${HOST_RESOURCE}.recovered`, { key });
-        delete state.episodes[key];
+        yield* closeRecoveredPages(ports, state, clock, { key, taskId: reservePageTaskId(host, device),
+          comment: `Free disk on ${host} ${device} is ${gibText(free!)} again, above the ${gibText(1.5 * reserve!)} at which this issue opens. A new issue opens if it falls below that.` }, closeRecovered);
       }
     }
   }

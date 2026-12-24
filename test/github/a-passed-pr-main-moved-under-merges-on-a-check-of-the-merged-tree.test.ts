@@ -230,10 +230,15 @@ test("W1-T17930 criterion 3: a main or a head that moved during the check or bef
   });
 });
 
-test("W1-T17930 criterion 4: invariant:every-other-cause-still-refreshes — a head without green checks, a refresh-relevant path beside the overlap and a check that throws or judged another head update the branch as before", async (t) => {
+test("W1-T17930 criterion 4: invariant:every-other-cause-still-refreshes — a refresh-relevant path beside the overlap and a check that throws or judged another head update the branch as before; a head without green checks waits", async (t) => {
   await t.test("checks not green", async (sub) => {
     const w = world(sub);
-    assertUpdated(w, await inside(w, (shim) => pass(w, shim, { readChecksGreenReviewed: () => false })), undefined);
+    const waiting = await inside(w, (shim) => pass(w, shim, { readChecksGreenReviewed: () => false }));
+    assert.equal(waiting.outcome, "direct-merge-preflight-refused", waiting.said);
+    assert.deepEqual([waiting.updates, waiting.armed, waiting.merges.length], [0, 0, 0]);
+    assert.equal(waiting.row.reason, "own_checks_not_green");
+    assert.equal(waiting.row.merged_head_check, undefined, "the check was not asked");
+    assertClean(w);
   });
   await t.test("a package.json change beside the overlap", async (sub) => {
     const w = world(sub, { main: { ...MAIN_SIDE, "package.json": `${JSON.stringify({ name: "fixture", type: "module", version: "2.0.0" })}\n` } });
