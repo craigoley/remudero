@@ -6481,7 +6481,7 @@ function linkWorkspacePackages(repoDir: string, setDir: string): void {
   if (!existsSync(lock)) return;
   const packages = (JSON.parse(readFileSync(lock, "utf8")) as { packages?: Record<string, { link?: boolean; resolved?: string } | undefined> }).packages ?? {};
   for (const [path, entry] of Object.entries(packages)) {
-    if (!entry?.link || !/^node_modules\/(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(path)) continue;
+    if (entry === undefined || entry.link !== true || !/^node_modules\/(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(path)) continue;
     if (!entry.resolved || entry.resolved.includes("*") || !isSafeWorkspaceGlob(entry.resolved)) continue;
     const dest = join(setDir, path);
     if (lstatSync(dest, { throwIfNoEntry: false })) continue;
