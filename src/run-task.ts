@@ -3166,7 +3166,7 @@ import { readGithubWebhookSecret, resolveGithubWebhookSecretFilePath } from "./l
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { armCliTokenRenewal } from "./lib/cli-token-renewal.js";
 import { withManagedGardenTokenRefresh } from "./lib/managed-garden-token.js";
-import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, remoteBranchNamesSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry } from "./lib/branch-reaper.js";
+import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, movedNoPrRunBranches, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry } from "./lib/branch-reaper.js";
 // The repo-location cluster (W1-T2260) MOVED to ./lib/repo-location.ts, together with the
 // initialiser (`resolveRepoRoot`) its own declaration (`repoRoot`) depends on — a move, never
 // an interface change. `resolveRepoRoot` is re-exported below so every existing import path
@@ -33611,9 +33611,9 @@ function* automaticBranchReapSteps(
 ): Steps<void> {
   const checkoutRoot = opts.root ?? (repo === resolveOwnerRepo().repo ? repoRoot : join(config.root, "repos", repo));
   const exec = opts.exec ?? branchReapExec(checkoutRoot);
-  let names: string[];
+  let heads: ReadonlyMap<string, string>;
   try {
-    names = yield* remoteBranchNamesSteps(exec);
+    heads = yield* remoteBranchHeadsSteps(exec);
   } catch (e) {
     log("branch_reap.sweep.failed", {
       outcome: "unreadable",
@@ -33622,6 +33622,7 @@ function* automaticBranchReapSteps(
     });
     return;
   }
+  const names = [...heads.keys()];
   if (names.length === 0) {
     log("branch_reap.sweep.failed", {
       outcome: "unreadable",
@@ -33631,7 +33632,7 @@ function* automaticBranchReapSteps(
   }
 
   const nowMs = (opts.clock ?? systemClock).now();
-  const decision = decideAutomaticBranchReap(state, names, nowMs, opts.intervalMs);
+  const decision = decideAutomaticBranchReap(state, names, nowMs, opts.intervalMs, movedNoPrRunBranches(state, heads));
   state.lastBranchFingerprint = decision.branchFingerprint;
   if (!decision.fire) return;
   state.lastRunAtMs = nowMs;
@@ -33690,8 +33691,11 @@ function* automaticBranchReapSteps(
   } finally {
     // The prune changed the remote branch set. Refresh the cheap fingerprint so the next ordinary
     // poll does not immediately spend another full REST classification on our own deletion.
+    // W1-T18628: only what this pass itself listed counts as seen; a branch or tip pushed meanwhile gets the next pass.
     try {
-      state.lastBranchFingerprint = branchNamesFingerprint(yield* remoteBranchNamesSteps(exec));
+      const after = yield* remoteBranchHeadsSteps(exec);
+      const still = new Map([...heads].filter(([name, sha]) => after.get(name) === sha));
+      state.lastBranchFingerprint = branchNamesFingerprint([...names.filter((name) => after.has(name)), ...movedNoPrRunBranches(state, still)]);
     } catch {
       // Keep the pre-pass fingerprint; a later poll will retry because the remote cannot be proved current.
     }
