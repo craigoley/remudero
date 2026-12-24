@@ -802,7 +802,8 @@ export function createBoardSnapshotCache(): BoardSnapshotCache {
       // Index, health or truncation changes re-derive the whole plan.
       const gatewayKey = prQueueIndexKey + "|" + ghFailed + "|" + ghTruncated;
       taskFingerprints = foldTaskFingerprints(lines, taskFingerprints);
-      if (heldGatewayKey !== gatewayKey || cached?.plan !== deps.plan || !sameBoardCatalogTasks(cached?.catalog, catalog)) {
+      const sameCatalog = sameBoardCatalogTasks(cached?.catalog, catalog);
+      if (heldGatewayKey !== gatewayKey || cached?.plan !== deps.plan || !sameCatalog) {
         // A new gateway key or plan invalidates every held projection.
         projectionByTask.clear();
         heldGatewayKey = gatewayKey;
