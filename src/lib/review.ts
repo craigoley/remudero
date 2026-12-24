@@ -3883,12 +3883,13 @@ export function filesUnderProofRoots(w: TitleProofScope, cwd: string): string[] 
 
 /**
  * Choose files by observed title, then by titles that could render to it (W1-T18474); a single diff-named test
- * file wins. No candidate means "no-match" at once (never the whole suite).
+ * file wins, but only in a product with one folder: a title held in several folders runs in each (W1-T18663).
+ * No candidate means "no-match" at once (never the whole suite).
  */
 function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
   const files = filesUnderProofRoots(w, cwd)
     .filter((file) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && !/(?:^|\/)e2e\//.test(file));
-  const inDiff = (file: string) => w.diffTestFiles?.includes(file) === true;
+  const inDiff = (file: string) => w.testRoots === undefined && w.diffTestFiles?.includes(file) === true;
   const titleHits = files.filter((file) => {
     try { return readFileSync(join(cwd, file), "utf8").includes(w.label); }
     catch (error) {

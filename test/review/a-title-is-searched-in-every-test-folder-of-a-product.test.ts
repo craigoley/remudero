@@ -78,11 +78,22 @@ test("W1-T18663: a title proof finds its test in any registered folder of the pr
   assert.deepEqual(calls(dir), [[`${STATE}b.test.ts`], [`${STATE}b.test.ts`]], "only the file that holds the title runs");
 });
 
-test("W1-T18663: a title that two folders hold runs in both, and one failure fails the proof", (t) => {
-  const proof = proofFor(t);
-  const dir = checkout(t, { [`${GAME}a.test.ts`]: holds, [`${STATE}b.test.ts`]: `${holds}// BROKEN\n` });
-  assert.equal(execWhitelistedProof(proof, dir, 10_000, undefined, { preflightBrowsers: () => {} }), "fail");
-  assert.deepEqual(calls(dir), [[`${GAME}a.test.ts`, `${STATE}b.test.ts`]]);
+test("W1-T18663: a title that two folders hold runs in both, and one failure fails the proof", async (t) => {
+  const [game, state] = [`${GAME}a.test.ts`, `${STATE}b.test.ts`];
+  const deps = { preflightBrowsers: () => {} };
+  for (const broken of [game, state, undefined]) {
+    // The review names the test files of the change. A passing file it names must not hide the failing one in the other folder.
+    for (const changed of [undefined, [game], [state], [game, state]]) {
+      const proof: WhitelistedProof = { ...proofFor(t), ...(changed ? { diffTestFiles: changed } : {}) };
+      const text = (file: string) => (file === broken ? `${holds}// BROKEN\n` : holds);
+      const dir = checkout(t, { [game]: text(game), [state]: text(state) });
+      const expected = broken ? "fail" : "pass";
+      const label = `broken: ${broken ?? "none"}, changed: ${changed?.join(" and ") ?? "none"}`;
+      assert.equal(execWhitelistedProof(proof, dir, 10_000, undefined, deps), expected, label);
+      assert.equal(await execWhitelistedProofAsync(proof, dir, 10_000, undefined, deps), expected, label);
+      assert.deepEqual(calls(dir), [[game, state], [game, state]], label);
+    }
+  }
 });
 
 test("W1-T18663: a folder that the checkout does not have yet is passed over, and no folder at all is an error", (t) => {
