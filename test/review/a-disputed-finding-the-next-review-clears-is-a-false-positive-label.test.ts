@@ -4,12 +4,23 @@
  * still judges it unmet, and unknown whenever a fact is missing.
  */
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
 
-import { projectFlowRow } from "#src/lib/field-trials-flow.js";
+import { runFixRung } from "#src/cli/commands/fix.js";
+import { fixedClock } from "#src/lib/clock.js";
+import type { Config } from "#src/lib/config.js";
+import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, projectFlowRow, readFieldTrialsLedger } from "#src/lib/field-trials-flow.js";
+import { emptyRepoStore } from "#src/lib/field-trials-github.js";
+import { appendLedger, type LedgerLine } from "#src/lib/ledger.js";
+import { ledgerLivePath } from "#src/lib/ledger-union.js";
 import {
   deriveReviewFindingOutcomes, findingAnswerFacts, type ChangedFilesBetween, type FindingFlowRow, type VerifiedFindingEvidence,
 } from "#src/lib/review-finding-outcomes.js";
+import type { CriterionVerdict } from "#src/lib/review.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { fixCommandHost } from "#test/helpers/run-task-test.js";
 
 const PR = "https://github.com/acme/core/pull/23522";
 const HEAD = "a".repeat(40);
@@ -130,5 +141,105 @@ test("W1-T17143 criterion 4: existing outcomes keep their counts, and only a cle
     const report = fold([...reviewed, answer(5, over), posted(9, NEXT, [true, true])]);
     assert.equal(report.findings[0]!.outcome, "not-re-raised", `another finding's answer: ${JSON.stringify(over)}`);
     assert.equal(report.unmatchedDisputes, 1, "and it is counted, not lost");
+  }
+});
+
+const PROSE = "the guard on the second line already refuses it";
+
+/** A state directory whose ledger holds the disputed review, every row a real reviewer-unmet round logs, and the next review. */
+async function disputedRound(t: TestContext) {
+  const repo = gitRepo({ scope: t, branch: "run-W1-T17725-1" });
+  const put = (content: string) => { mkdirSync(join(repo.dir, "src/lib"), { recursive: true }); writeFileSync(join(repo.dir, CITED), content); };
+  const commit = (subject: string) => { repo.git("add", "-A"); repo.git("commit", "-qm", subject); return repo.git("rev-parse", "HEAD"); };
+  writeFileSync(join(repo.dir, ".gitignore"), "state/\n");
+  put("export const parse = 1;\n");
+  repo.git("update-ref", "refs/remotes/origin/main", commit("test: base"));
+  put("export const parse = 2;\n// refuses\n");
+  const reviewedHead = commit("feat: parser");
+  const stateDir = join(repo.dir, "state");
+  mkdirSync(stateDir);
+  const ledgerPath = ledgerLivePath(stateDir);
+  const history = [finding(1, reviewedHead), posted(1, reviewedHead, [true, false])];
+  const seed = (rows: Raw[]) => appendFileSync(ledgerPath, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+  seed(history);
+
+  const criteria = (met: boolean): CriterionVerdict[] => [
+    { claim: "an instance that was down closes its page", proof: `grep: parse in ${CITED}`, met: true, reason: "met", proof_exec: "executed_pass" },
+    { claim: "a torn row is refused", proof: `grep: refuses in ${CITED}`, met, proof_exec: "executed_pass",
+      reason: "reused hosted proof PASS — NOTE: reviewer judged the proof non-responsive (semantic downgrade): still open" }];
+  const pushed: string[] = [];
+  const verdict = (state: "success" | "failure") => ({ state, criteria: criteria(state === "success"), summary: state, headSha: pushed[0] ?? reviewedHead,
+    testTheater: false, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, reviewerOutcome: "success" as const });
+  const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
+  const result = await runFixRung({
+    taskId: "W1-T17725", task: { id: "W1-T17725", title: "fixture", files: [CITED], acceptance: criteria(false) }, runId: "DAEMON-1", prUrl: PR,
+    branch: "run-W1-T17725-1", worktreePath: repo.dir, initialSessionId: "s", mount, settingsFile: join(repo.dir, "settings.json"),
+    config: { root: repo.dir } as Config, budgetUsd: 4, strikeCap: 1, initialReview: verdict("failure"),
+    reviewBase: { owner: "acme", repo: "core", headCheckoutDir: repo.dir, reviewerMount: mount },
+    escalationJudge: async () => ({ decision: "deliver", reason: "fixture" }),
+    deps: {
+      spawn: async () => {
+        writeFileSync(join(repo.dir, "src/lib/other.ts"), "export const other = 1;\n");
+        commit("fix(parser): cover the caller");
+        return { sessionId: "s", subtype: "success", costUsd: 0, numTurns: 1, blocks: [], stderr: "", isError: false, apiError: false,
+          text: `REPORT\nFINDING_DISPOSITION: criterion=2 | DISPUTED | evidence=${CITED}:2 — ${PROSE}\n\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(parser): cover the caller`,
+          permissionDenials: [], childEnvKeys: [], model: "sonnet", effort: "medium", tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
+          modelUsage: {}, compactionEvents: [], qualitySuspect: false, provider: "claude" };
+      },
+      push: (_cwd, _branch, sha) => { pushed.push(sha!); }, waitForCiGreen: async () => "green", runReview: async () => verdict("success"),
+      fixProgressJudge: async () => ({ verdict: "continue", reason: "try the review" }), fetchPrBody: async () => "REPORT",
+      fetchPrDiffFiles: async () => [CITED], readLiveState: async () => ({ ok: true, state: "OPEN" }), readHeadShaForProvenance: () => pushed[0],
+      issues: { create: () => "https://github.com/acme/core/issues/1", listOpen: () => [], comment: () => {} },
+      ledgerPath, ledgerLines: () => history,
+      // As the run's own logger does: the production append stamps the row and writes the line.
+      log: (step, fields) => appendLedger(ledgerPath, { run_id: "DAEMON-1", task_id: "W1-T17725", step, ...fields } as LedgerLine,
+        { clock: fixedClock(Date.parse(at(5))) }),
+      say: () => {}, account: (worker) => worker,
+    },
+  }, fixCommandHost());
+  assert.equal(result.outcome, "fixed", result.reason);
+  seed([posted(9, pushed[0]!, [true, true])]);
+  return { stateDir, ledgerPath, root: repo.dir };
+}
+
+/** Every file under `dir`, as one text. */
+const filesText = (dir: string): string => readdirSync(dir, { withFileTypes: true }).map((entry) =>
+  entry.isDirectory() ? filesText(join(dir, entry.name)) : readFileSync(join(dir, entry.name), "utf8")).join("\n");
+
+test("W1-T17143 criterion 6: the live snapshot counts a disputed finding the next review clears", async (t) => {
+  const { stateDir, ledgerPath, root } = await disputedRound(t);
+  const raw = readFileSync(ledgerPath, "utf8");
+  assert.equal(raw.split("\n").filter((line) => line.includes('"step":"fix.finding_disposition"')).length, 1, "control: the round wrote its answer");
+  assert.ok(raw.includes(PROSE) && raw.includes(CITED), "control: the ledger holds the evidence");
+
+  const ledger = await readFieldTrialsLedger(stateDir, Date.parse(at(30)));
+  assert.equal(ledger.state, "observed", ledger.reason ?? "");
+  const build = (rows: typeof ledger.rows) => buildFieldTrialsFlowSnapshot({ asOf: at(30), sources: [{ label: "core", repo: "acme/core", ledger: { ...ledger, rows } }],
+    github: { version: "field-trials-github-v1", repos: { "acme/core": emptyRepoStore() } } });
+  const snapshot = build(ledger.rows);
+  assert.deepEqual(snapshot.reviewFindingOutcomes.findings.map((item) => item.outcome), ["disputed-cleared"]);
+  const cell = snapshot.reviewFindingOutcomes.cells.find((item) => item.model === "claude-sonnet-5-5" && item.category === "wiring")!;
+  assert.deepEqual([cell.disputedCleared, cell.disputedUpheld], [1, 0]);
+  assert.equal(snapshot.reviewFindingOutcomes.unmatchedDisputes, 0);
+
+  // Admitting the row moves nothing else the snapshot counts.
+  const without = build(ledger.rows.filter((row) => row.step !== "fix.finding_disposition"));
+  assert.deepEqual(without.reviewFindingOutcomes.findings.map((item) => item.outcome), ["not-re-raised"], "control: the answer made the label");
+  assert.deepEqual([snapshot.families, snapshot.links, snapshot.assignmentTelemetry, snapshot.privateKeys],
+    [without.families, without.links, without.assignmentTelemetry, without.privateKeys]);
+
+  // The offline pass writes the snapshot and a consented release. Neither they nor its output carries the evidence or its path.
+  const outDir = join(root, "state", "out");
+  const consent = join(root, "state", "consent.json");
+  writeFileSync(consent, JSON.stringify({ version: "field-trials-consent-v1", repos: [{ repo: "acme/core", rights: "aggregate-opt-in", receipt: "fixture" }] }));
+  const printed: string[] = [];
+  const print = (line: string) => { printed.push(line); };
+  assert.equal(await fieldTrialsCommand(["--source", "core=acme/core", "--ledger", `core=${stateDir}`, "--out-dir", outDir, "--consent", consent, "--offline", "--json"],
+    buildFieldTrialsFlowSnapshot, { nowIso: at(30), print, printError: print, resolveConfig: () => ({ root }) }), 0, printed.join("\n"));
+  assert.equal(readdirSync(join(outDir, "releases")).length, 1, "control: the pass wrote a release");
+  const written = filesText(outDir);
+  assert.ok(written.includes('"disputed-cleared"'), "control: the pass wrote the label");
+  for (const [where, text] of [["snapshot", JSON.stringify(snapshot)], ["written files", written], ["printed output", printed.join("\n")]] as const) {
+    for (const secret of [PROSE, CITED, "answerFacts", "evidencePath"]) assert.ok(!text.includes(secret), `${where} must not carry ${secret}`);
   }
 });

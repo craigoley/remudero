@@ -203,7 +203,7 @@ test("W1-T17143 criterion 3: a reviewer-unmet round writes one fix.finding_dispo
   assert.deepEqual(edited.answers().map((row) => row.evidence_path_touched), [true], "an edited citation is recorded as touched");
 });
 
-test("W1-T17143 criterion 3: the round takes the same decisions with and without the lines", async (t) => {
+test("W1-T17143 criterion 7: invariant:fix-round-decisions-unchanged — a fix round takes the same decisions with and without the lines", async (t) => {
   // Clock readings, random call ids, and the size of the archived transcript that holds the lines themselves. An input_key
   // hashes each fixture's own commit shas, so the judge's whole input is compared instead. ledger_rows counts every row read.
   const volatile = /^(?:.*_ms|bytes|input_key|ledger_rows)$/;
