@@ -954,6 +954,14 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
     opts.onFiltered?.(t, "verify-not-auto");
     return false;
   }
+  if (guard("guard_status_blocked", () => t.status === "blocked")) {
+    // W1-T2474: SPLIT AT THE FILTER, NOT AT THE CENSUS. A `blocked` task carrying a `retirement`
+    // ruling (plan.ts's `RETIREMENT_REASONS`, W1-T1287) will never be built, rather than being
+    // dependency-stalled. Both refuse identically; only the NAME reported to `onFiltered` differs.
+    // Ahead of the workflow guard: a closed record waits for no build, so it must not ask a person for one.
+    opts.onFiltered?.(t, t.retirement !== undefined ? "retired" : "blocked");
+    return false;
+  }
   // W1-T5351: a task whose `files:` touches .github/workflows/ cannot be pushed by the fleet App
   // (no `workflows` permission, by operator decision). Not lifted by `releasedIds` — release
   // waives `verify: human`, not the missing permission. LIMIT: detection reads `files:` only, so a
@@ -961,13 +969,6 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
   if (guard("guard_workflow_paths", () => workflowPaths(t).length > 0)) {
     opts.onOperatorBuildRouted?.(t);
     opts.onFiltered?.(t, "operator-build");
-    return false;
-  }
-  if (guard("guard_status_blocked", () => t.status === "blocked")) {
-    // W1-T2474: SPLIT AT THE FILTER, NOT AT THE CENSUS. A `blocked` task carrying a `retirement`
-    // ruling (plan.ts's `RETIREMENT_REASONS`, W1-T1287) will never be built, rather than being
-    // dependency-stalled. Both refuse identically; only the NAME reported to `onFiltered` differs.
-    opts.onFiltered?.(t, t.retirement !== undefined ? "retired" : "blocked");
     return false;
   }
   if (opts.isIndependentFailureBlocked?.(t.id)) {
