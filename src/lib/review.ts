@@ -12078,6 +12078,7 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   // W1-T17961: decides which pull request heads run a short selection, and the selector picks the tests that run then.
   "^scripts/refresh-short-run\\.mjs$",
   "^scripts/select-affected-suites\\.mjs$",
+  "^scripts/select-executed-suites\\.mjs$",
   "^scripts/ci-shard-admission\\.mjs$",
   // 2026-10-10: the flake screen fails ci-shard 1 when a test file the PR adds fails one rerun.
   "^scripts/flake-screen\\.mjs$",

@@ -2471,7 +2471,7 @@ jobs:
               # so a shard that has no map, or another night's, can lose only its own additions.
               if [ -s "${RUNNER_TEMP}/impact-map/test-impact-map.json" ]; then
                 node --import tsx scripts/select-executed-suites.mjs --changed-files changed-files.txt --selected coverage-narrow-suites.txt \
-                  --impact-map "${RUNNER_TEMP}/impact-map/test-impact-map.json" --shard ${{ matrix.shard }}/24 \
+                  --impact-map "${RUNNER_TEMP}/impact-map/test-impact-map.json" --shard-index ${{ matrix.shard }} \
                   >> coverage-test-files.txt 2>> coverage-shard-selection.log \
                   || echo "W1-T18629: the executed suites could not be read; this shard runs its short selection alone."
               fi

@@ -103,23 +103,23 @@ test("a comment edited in a source over 1 MiB, as src/run-task.ts is, picks noth
 
 test("W1-T18629 criterion 4: each added suite runs in exactly one shard, and a selected or deleted one is not added", () => {
   const { dir, out, map } = movedSource();
-  const run = (shard: string, over: Record<string, string> = {}) => {
+  const run = (index: number, over: Record<string, string> = {}) => {
     const printed: string[] = [];
     const said: string[] = [];
-    const flags = { "changed-files": join(out, "changed.txt"), selected: join(out, "selected.txt"), "impact-map": map, shard, ...over };
-    const status = script.main(Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v]), { root: dir, out: (s: string) => printed.push(s), err: (s: string) => said.push(s) });
+    const flags = { "changed-files": join(out, "changed.txt"), selected: join(out, "selected.txt"), "impact-map": map, "shard-index": String(index), ...over };
+    const status = script.main(Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v]), { root: dir, shards: 3, out: (s: string) => printed.push(s), err: (s: string) => said.push(s) });
     return { status, printed, said: said.join("\n") };
   };
-  const shards = [1, 2, 3].map((i) => run(`${i}/3`));
+  const shards = [1, 2, 3].map((i) => run(i));
   assert.deepEqual(shards.flatMap((r) => r.printed), [DEEP], "one shard runs it; the deleted suite runs nowhere");
   assert.match(shards[0]!.said, /EXECUTED-SUITES: \{"added":1/);
   writeFileSync(join(out, "selected.txt"), `${DEEP}\n`);
-  assert.deepEqual([1, 2, 3].flatMap((i) => run(`${i}/3`).printed), [], "a suite the short run already takes");
-  const none = run("1/3", { "impact-map": join(out, "absent.json") });
+  assert.deepEqual([1, 2, 3].flatMap((i) => run(i).printed), [], "a suite the short run already takes");
+  const none = run(1, { "impact-map": join(out, "absent.json") });
   assert.equal(none.status, 0);
   assert.deepEqual(none.printed, []);
   assert.match(none.said, /"problem":"no impact map at/);
-  assert.equal(run("4/3").status, 2);
+  assert.equal(run(4).status, 2);
 });
 
 test("W1-T18629 criterion 3: the coverage shard adds the executed suites to its short selection, and keeps that selection when they cannot be read", () => {
@@ -133,7 +133,7 @@ test("W1-T18629 criterion 3: the coverage shard adds the executed suites to its 
     mkdirSync(join(dir, "impact-map"));
     if (map) writeFileSync(join(dir, "impact-map/test-impact-map.json"), "{}");
     writeFileSync(join(dir, "coverage-narrow-suites.txt"), "test/short.test.ts\n");
-    writeFileSync(join(dir, "bin/node"), `#!/usr/bin/env bash\ncase "$*" in\n  *--select-candidates*) echo test/short.test.ts ;;\n  *select-executed-suites.mjs*--shard\\ 7/24*) ${answer} ;;\nesac\n`);
+    writeFileSync(join(dir, "bin/node"), `#!/usr/bin/env bash\ncase "$*" in\n  *--select-candidates*) echo test/short.test.ts ;;\n  *select-executed-suites.mjs*--shard-index\\ 7) ${answer} ;;\nesac\n`);
     chmodSync(join(dir, "bin/node"), 0o755);
     const r = spawnSync("bash", ["--noprofile", "--norc", "-e", "-c", `SELECTION=all\n${block}\necho "SELECTION=$SELECTION"`], {
       cwd: dir, encoding: "utf8", env: { PATH: `${join(dir, "bin")}:${process.env.PATH}`, RUNNER_TEMP: dir },
@@ -150,7 +150,7 @@ test("W1-T18629 criterion 3: the coverage shard adds the executed suites to its 
 });
 
 test("the shadow record counts an executed suite as picked by the short run", () => {
-  const files = new Map([["src/a.ts", SOURCE.join("\n")], [DEEP, "export {};\n"], [LOADS, 'import "../src/a.js";\n']]);
+  const files = new Map([["src/a.ts", SOURCE.join("\n")], [DEEP, "export {};\n"], [LOADS, "export {};\n"]]);
   const pick = (executed: string[]) => selectAffectedSuites(["src/a.ts"], { files, pathReaders: [], symbolSuites: [LOADS], executed }).narrow;
   assert.deepEqual(pick([]), [LOADS]);
   assert.deepEqual(pick([DEEP]), [DEEP, LOADS]);

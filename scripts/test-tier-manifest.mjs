@@ -1157,7 +1157,7 @@ function getFlagValues(argv, flag) {
   return values;
 }
 
-export function parseShard(raw) {
+function parseShard(raw) {
   if (raw === undefined) return undefined;
   const match = /^(\d+)\/(\d+)$/.exec(raw);
   if (!match) return null;

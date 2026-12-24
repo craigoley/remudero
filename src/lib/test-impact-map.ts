@@ -1039,7 +1039,8 @@ export function readImpactArmInput(root: string, mapPath: string, base: string, 
 /** W1-T18629: how many suites may have executed a changed function (or loaded a changed module) before that says
  *  nothing about which of them asserts on it. MEASURED 2026-12-24 on 39 real failures the narrow selection missed in
  *  seven days: 200 picks 13 of them for 15.7 more test minutes a pull request (on 170); 300 picks the same 13 for
- *  19.4, and 2,000 picks 19 for 45. Code that more suites run is left to the full run on main. */
+ *  19.4, and 2,000 picks 19 for 45. Code that more suites run is left to the full run on main.
+ *  PRIMARY CONTROL: it alone decides whether a changed function adds its suites. */
 export const EXECUTED_SUITE_LIMIT = 200;
 
 /** The suites that ran the changed code when the map was taken, or why there is no answer. */
