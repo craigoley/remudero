@@ -722,6 +722,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "panel.question_answered", // W1-T13940: taskInputAnswerWithLedger releases a needs_input task from this row.
   "queue_judge.scorecard", // W1-T12551: the machine dispatch share reads the last completed queue-judge pass.
   "queue_judge.unavailable", // W1-T12551: and the unavailable passes after it.
+  "queue_judge.packs_left_out", // W1-T15361: queue-judge-gardener.ts:869 carries the newest left-out packs into the next pass; pruned, the carry silently resets.
   "daemon.in_flight_review_abandoned", // W1-T12229: restart-cycle recovery needs the pre-cancel review identity and age after rotation.
   DISPATCH_PICK_SCORED_STEP, // W1-T15198: boot restores measured waits even after a quiet week.
   "dispatch.claim", // W1-T9001: promise recovery uses the earliest claim to bound its archive read.
@@ -756,6 +757,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "repair.lease_posted",
   PARKED_PR_REMEDY_LEDGER_STEP, // W1-T13405: standDownHoldRemedied/openEscalationRelease/takeParkedPrRemedy; boundParkedPrRemedyRows carries the newest row per outcome and key.
   "pr.opened",
+  "pr.open_refused", // W1-T17685: the next identical refusal is compared with it; rotated away, the task is rebuilt unchanged.
   "pr.open_satisfied_by_main", // the backlog gardener retires the task from it; rotated away, a satisfied task is rebuilt.
   "pr.identity_trailer.started", // W1-T9055: a retried trailer commit on the same head reuses its started row; rotated away, it writes a second.
   "pr.identity_trailered", // W1-T9055: a completed trailer commit is never repeated for the same head.
@@ -976,6 +978,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "inbox.draft_rung.error",
   "ratify.approved",
   "ratify.approve_refused", // `rmd approve --each` tells the ids already answered from those to try again (W1-T18376).
+  "approve.error", // The fleet lane tells a refused draft from another failure by it (W1-T18636).
   "approve.id_materialized", // The saved improvement filing receipt recovers the actual task identities from this row.
   "ratify.reframed",
   // W1-T2604: inbox.ts's `declinedReasonInLedger` reads this row — the decline's one receipt.

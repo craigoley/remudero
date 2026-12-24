@@ -14,7 +14,7 @@ import { headroomExhausted, UNREADABLE_DEGRADED_LIMIT } from "./headroom.js";
 import type { UsageSnapshot } from "./headroom.js";
 import { expeditePastWipInFlight, EXPEDITE_PAST_WIP, EXPEDITE_PAST_WIP_SETTLED, queueGovernorDeferralFields, type CostGovernorResult, type MemoryGovernorResult, type QueueGovernorResult } from "./sweep.js";
 import { checkDispatchGovernors, checkNewBuildReservation, consultMemoryReads, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadHold, type MemoryReadTracker, type NewBuildReservationVerdict } from "./dispatch-governor.js";
-import { loadPlanKeepingUnseenDependencies, loadPlanQuarantiningDuplicates, unmetDependencies, unmetTaskPrecondition, type KeepsUnseenDependency, type Plan, type Task, type TaskPreconditionOptions, type UnmetTaskPrecondition } from "./plan.js";
+import { loadPlanQuarantiningDuplicates, reloadPlanKeepingUnseenDependencies, unmetDependencies, unmetTaskPrecondition, type KeepsUnseenDependency, type Plan, type Task, type TaskPreconditionOptions, type UnmetTaskPrecondition } from "./plan.js";
 import { createPlanRevisionStore, type PlanRevisionStore } from "./plan-revision-store.js";
 import {
   NO_OBSERVED_SCOPE,
@@ -24,7 +24,8 @@ import {
   type ObservedScopeByTask,
 } from "./dispatch-overlap.js";
 import { taskIdFromRunBranch } from "./status.js";
-import { isRecordTask, taskRulingPin } from "./task-linter.js";
+import { isRecordTask, taskRulingPin, workflowPaths } from "./task-linter.js";
+export { workflowPaths };
 import type { OpenSiblingBuild, StatusProjection } from "./status.js";
 import { measuredDispatchValue, redealFanoutOver, stridePassInputs, type DispatchValueContext } from "./dispatch-value.js";
 import type { computeFlowAllocation, FlowAllocationMode } from "./flow-allocation.js";
@@ -825,7 +826,7 @@ export function targetPlanRevisionStore(foreignTargetRepo: string | undefined): 
 /** W1-T14712 — a foreign target's plan reload: loadPlan's strict read, keeping another repository's unseen dependency
  *  as its boot read does, so a changed ops catalog reloads instead of failing every reload. */
 export function loadTargetPlanForReload(path: string, targetRepo: string): Plan {
-  return loadPlanKeepingUnseenDependencies(path, keepsForeignTaskUnseenDependency(targetRepo));
+  return reloadPlanKeepingUnseenDependencies(path, keepsForeignTaskUnseenDependency(targetRepo));
 }
 
 /** W1-T14575 — true only when stat answers ENOENT for BOTH the monolith and its sibling `tasks.d`: the shape of a
@@ -865,8 +866,25 @@ export function taskTargetsRepo(taskRepo: string | undefined, targetRepo: string
 }
 
 /** W1-T16030: the record's own status says done or merged; credit decides first, so this is one with no merged credit. */
-function hasClosedRecordStatus(task: Task): boolean {
+export function hasClosedRecordStatus(task: Task): boolean {
   return task.status === "done" || task.status === "merged";
+}
+
+/** W1-T18461: the options a closed record's later guards run with. The record is already named once, as
+ *  `status-done-without-credit`, and nobody can act on what a later guard would add, so each hook that names a task as
+ *  held, broken or in need of a person is dropped: a finished task's old breaker trip paged as the blocker of a queue
+ *  that had none. Every predicate stays, so the guards still give the same answer. */
+function quietForClosedRecord(opts: NextRunnableOpts): NextRunnableOpts {
+  return {
+    ...opts,
+    onFiltered: undefined,
+    onCircuitBreak: undefined,
+    onIndeterminate: undefined,
+    onLifetimeCapExceeded: undefined,
+    onLifetimePressure: undefined,
+    onRecordTaskRouted: undefined,
+    onOperatorBuildRouted: undefined,
+  };
 }
 
 /** Shared, ordered eligibility chain for {@link nextRunnable} and {@link runnableCandidates}.
@@ -898,7 +916,7 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
   // withholds it from dispatch (see `closed` in dispatchEligibleCandidates).
   if (hasClosedRecordStatus(t)) {
     opts.onFiltered?.(t, "status-done-without-credit");
-    return eligibleAfterCredit(plan, t, isMerged, { ...opts, onFiltered: undefined });
+    return eligibleAfterCredit(plan, t, isMerged, quietForClosedRecord(opts));
   }
   return eligibleAfterCredit(plan, t, isMerged, opts);
 }
@@ -936,6 +954,14 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
     opts.onFiltered?.(t, "verify-not-auto");
     return false;
   }
+  if (guard("guard_status_blocked", () => t.status === "blocked")) {
+    // W1-T2474: SPLIT AT THE FILTER, NOT AT THE CENSUS. A `blocked` task carrying a `retirement`
+    // ruling (plan.ts's `RETIREMENT_REASONS`, W1-T1287) will never be built, rather than being
+    // dependency-stalled. Both refuse identically; only the NAME reported to `onFiltered` differs.
+    // Ahead of the workflow guard: a closed record waits for no build, so it must not ask a person for one.
+    opts.onFiltered?.(t, t.retirement !== undefined ? "retired" : "blocked");
+    return false;
+  }
   // W1-T5351: a task whose `files:` touches .github/workflows/ cannot be pushed by the fleet App
   // (no `workflows` permission, by operator decision). Not lifted by `releasedIds` — release
   // waives `verify: human`, not the missing permission. LIMIT: detection reads `files:` only, so a
@@ -943,13 +969,6 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
   if (guard("guard_workflow_paths", () => workflowPaths(t).length > 0)) {
     opts.onOperatorBuildRouted?.(t);
     opts.onFiltered?.(t, "operator-build");
-    return false;
-  }
-  if (guard("guard_status_blocked", () => t.status === "blocked")) {
-    // W1-T2474: SPLIT AT THE FILTER, NOT AT THE CENSUS. A `blocked` task carrying a `retirement`
-    // ruling (plan.ts's `RETIREMENT_REASONS`, W1-T1287) will never be built, rather than being
-    // dependency-stalled. Both refuse identically; only the NAME reported to `onFiltered` differs.
-    opts.onFiltered?.(t, t.retirement !== undefined ? "retired" : "blocked");
     return false;
   }
   if (opts.isIndependentFailureBlocked?.(t.id)) {
@@ -1749,7 +1768,7 @@ function judgeCurated(plan: Plan, id: string, isMerged: MergedSet, opts: NextRun
   const closedRecord = hasClosedRecordStatus(t);
   if (closedRecord) opts.onFiltered?.(t, "status-done-without-credit");
   // A closed record is named once, above; origin/main's checks then answer for it quietly.
-  const checks: NextRunnableOpts = closedRecord ? { ...opts, onFiltered: undefined } : opts;
+  const checks: NextRunnableOpts = closedRecord ? quietForClosedRecord(opts) : opts;
   if (checks.excludeIds?.has(id)) {
     checks.onFiltered?.(t, "continued-this-pass");
     return undefined;
@@ -2106,21 +2125,22 @@ export function recordTaskRoutedLogger(
   };
 }
 
-/** W1-T5351: the `files:` entries under `.github/workflows/` — what the fleet App cannot push. */
-export function workflowPaths(t: Task): string[] {
-  return (t.files ?? []).filter((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
-}
-
 /** W1-T5351: `recordTaskRoutedLogger`'s twin — one `dispatch.operator_build_routed` row per task id
- *  per drain run, naming the workflow paths so an operator sees what to hand-build. */
+ *  per drain run, naming the workflow paths so an operator sees what to hand-build. The daemon runs on across plan
+ *  reloads, so it passes `revisionOf` (W1-T13159): one row per task and contract revision, with the revision on it. */
 export function operatorBuildRoutedLogger(
   seen: Set<string>,
   log: (event: string, detail: Record<string, unknown>) => void,
+  revisionOf?: (task: Task) => string,
 ): (task: Task) => void {
   return (t) => {
-    if (seen.has(t.id)) return;
-    seen.add(t.id);
-    log("dispatch.operator_build_routed", { task: t.id, paths: workflowPaths(t) });
+    const revision = revisionOf?.(t);
+    const key = revision === undefined ? t.id : `${t.id}\u0000${revision}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    log("dispatch.operator_build_routed", {
+      task: t.id, paths: workflowPaths(t), ...(revision === undefined ? {} : { contract_revision: revision }),
+    });
   };
 }
 

@@ -610,6 +610,13 @@ export interface SealedPairedAttemptOptions {
   skillsPartFor?: (request: PairedAttemptRequest<string>) => string;
 }
 
+/** What a sealed attempt's worker used, for an attempt that failed after its worker had ended: its error carries no result. */
+const spentByLostAttempt = new WeakMap<object, { costUsd: number; servedModel: string | null }>();
+
+/** The cost and served model behind a dispatcher's error, or undefined when its worker never reported any. */
+export const lostAttemptSpend = (error: unknown): { costUsd: number; servedModel: string | null } | undefined =>
+  (typeof error === "object" && error !== null ? spentByLostAttempt.get(error) : undefined);
+
 /**
  * W1-T4638: the production {@link PairedAttemptDispatch}. Each attempt gets a fresh DETACHED worktree at one base shared
  * by both arms, primed the way the reviewer primes a checkout, and spawns its pinned arm through the ordinary
@@ -631,6 +638,7 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
       rmSync(settingsOut, { force: true });
       return (options.removeTree ?? worktreeRemove)(options.repoDir, dir);
     };
+    let spent: { costUsd: number; servedModel: string | null } | undefined;
     try {
       registerReviewerCheckout(dir);
       if (options.installDependencies === undefined) await ensureDepsAsync(dir);
@@ -654,6 +662,7 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
         ...(options.clockBoundMs === undefined ? {} : { clockBound: { boundMs: options.clockBoundMs } }),
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       }));
+      spent = { costUsd: result.costUsd, servedModel: result.servedModel ?? null };
       request.signal?.throwIfAborted();
       const probe: SealedProbeInput = { repoDir: options.repoDir, dir, base, text: [result.text, ...result.blocks].join("\n") };
       const reading = options.probeIsolation?.(probe)
@@ -666,8 +675,11 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
         ...("harnessContract" in result ? { harnessContract: result.harnessContract } : {}),
         billingMode: result.provider === "cash" ? "api" : billingMode(result.childEnvKeys), costUsd: result.costUsd, ...reading, cleanup };
     } catch (error) {
+      // A signal throws its own reason, which may be plain text (recycle-yield.ts); only an object can carry what was spent.
+      const lost = typeof error === "object" && error !== null ? error : new Error(String(error));
+      if (spent !== undefined) spentByLostAttempt.set(lost, spent);
       await cleanup();
-      throw error;
+      throw lost;
     }
   };
 }

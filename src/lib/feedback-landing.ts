@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { secretScanArgs } from "./worktree-git.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
   closeSync,
@@ -31,6 +32,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml, parseDocument } from "yaml";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { childEntryArgv } from "./child-entry-argv.js";
+import { machineNoteGatherMs } from "./actions-minutes.js";
 import { systemClock, type Clock } from "./clock.js";
 import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
 import { failedGitAnswer, filedTaskIdAsync, planDestinationPlacesAsync, type FiledIdPlace } from "./filed-task-ids.js";
@@ -254,11 +256,11 @@ const ACKNOWLEDGEMENT_PATH_LIMIT = 50;
 
 const refusedPlanPrTrees = new Map<string, PlanPrPreflightResult>();
 
-type PlanPrPreflightAsk = { commitSha: string; pr: { title: string; body: string; headRef?: string } };
+type PlanPrPreflightAsk = { commitSha: string; pr: { title: string; body: string; headRef?: string; fleetLint?: true } };
 type PlanPrPreflightFn = (commitSha: string, pr: PlanPrPreflightAsk["pr"]) => PlanPrPreflightResult;
 type PlanPrPreflightAsyncFn = (commitSha: string, pr: PlanPrPreflightAsk["pr"]) => PlanPrPreflightResult | Promise<PlanPrPreflightResult>;
 /** W1-T5672: a child-process ask; the sync driver runs `run`, the async one awaits `runAsync` so the loop turns meanwhile. */
-type NetAsk = { run: () => string; runAsync: () => Promise<string>; verb?: "git" | "gh" };
+type NetAsk = { run: () => string; runAsync: () => Promise<string>; verb?: "git" | "gh"; scanned?: boolean };
 type LandingAsk = PlanPrPreflightAsk | NetAsk;
 type AskReply = PlanPrPreflightResult | string;
 type PreflightSteps<R> = Generator<LandingAsk, R, AskReply>;
@@ -278,6 +280,7 @@ function landingNet(git: GitExec, gh: GhExec, seam: { gitAsync?: GitExecAsync; g
     *git(args, opts) {
       return (yield {
         verb: "git",
+        scanned: secretScanArgs(args) !== undefined,
         run: () => git(args, opts),
         runAsync: () => (seam.gitAsync ? seam.gitAsync(args, opts) : Promise.resolve().then(() => git(args, opts))),
       }) as string;
@@ -316,7 +319,8 @@ const newGitMeter = (driver: LandingGitMeter["driver"]): LandingGitMeter => ({ d
 
 function meterGit(meter: LandingGitMeter | undefined, ask: NetAsk, loopMs: number, wallMs: number): void {
   if (meter === undefined || ask.verb !== "git") return;
-  meter.calls++;
+  // W1-T18479: a push is two children, its secret scan and itself.
+  meter.calls += ask.scanned ? 2 : 1;
   meter.loopMs += loopMs;
   meter.wallMs += wallMs;
 }
@@ -383,13 +387,17 @@ const syncPreflightOf = (root: string, opts: LandFeedbackOpts): PlanPrPreflightF
 const GIT_OUTPUT_BYTES = 1 << 26;
 
 function defaultGit(root: string): GitExec {
-  return (args, opts) =>
-    execFileSync("git", ["-C", root, ...args], {
+  return (args, opts) => {
+    const run = (argv: string[]) => execFileSync("git", ["-C", root, ...argv], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: GIT_OUTPUT_BYTES,
       env: opts?.env ?? process.env,
     });
+    const scan = secretScanArgs(args);
+    if (scan) run(scan);
+    return run(args);
+  };
 }
 
 function defaultGh(): GhExec {
@@ -400,8 +408,13 @@ const execFileAsync = promisify(execFile);
 
 /** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here. */
 function defaultGitAsync(root: string): GitExecAsync {
-  return async (args, opts) =>
-    (await execFileAsync("git", ["-C", root, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+  return async (args, opts) => {
+    const run = async (argv: string[]) =>
+      (await execFileAsync("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+    const scan = secretScanArgs(args);
+    if (scan) await run(scan);
+    return run(args);
+  };
 }
 
 /** {@link defaultGh} through the paced, timeout-bound async transport (W1-T5672). */
@@ -988,6 +1001,7 @@ export function rawDiffBases(out: string): Map<string, string | null> {
 function* readBranchPending(
   net: LandingNet,
   kind: LandingKind,
+  mainRev = "origin/main",
 ): Generator<LandingAsk, BranchPending | { ok: false; reason: string }, AskReply> {
   let remoteHasBranch: boolean;
   try {
@@ -1008,7 +1022,7 @@ function* readBranchPending(
     // Scope carry-forward to this kind's directory; unfiltered it reverted merged work (PR #1025).
     // Why: docs/forensics/feedback-landing.md#landcontent_scoped_carry_forward.
     const own = rawDiffBases(yield* net.git(
-      ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", `origin/main...${tipSha}`, "--", ...ownedDirs(kind)],
+      ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", `${mainRev}...${tipSha}`, "--", ...ownedDirs(kind)],
     ));
     const tipBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", tipSha, "--", ...ownedDirs(kind)]));
     return { ok: true, tipSha, own, tipBlobs };
@@ -1025,11 +1039,12 @@ function* stageBranchPending(
   root: string,
   kind: LandingKind,
   pending: BranchPending,
-  env: NodeJS.ProcessEnv,
+  build: { env: NodeJS.ProcessEnv; mainSha: string },
   scratchDir: string,
 ): Generator<LandingAsk, { refused: FeedbackRefusal[]; carry: LandingCarry }, AskReply> {
+  const { env, mainSha } = build;
   const refused: FeedbackRefusal[] = [];
-  const mainBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", "origin/main", "--", ...ownedDirs(kind)]));
+  const mainBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", mainSha, "--", ...ownedDirs(kind)]));
   const carry: LandingCarry = { carried: 0, inheritedSkipped: 0 };
   for (const [f, tipBlob] of pending.tipBlobs) {
     if (!pending.own.has(f) && tipBlob !== mainBlobs.get(f)) carry.inheritedSkipped++;
@@ -1453,6 +1468,8 @@ interface DeferredLandingKind {
  * notes within the hour: triage reads the first, and a person reads the second when they look into a failed review.
  */
 export const LANDING_COMPANY_WAIT_MS = 60 * 60_000;
+/** W1-T18368: a daemon that swept within this long takes the queued findings along; it is no wait, so it never grows. */
+const FINDINGS_SWEEP_FRESH_MS = 60 * 60_000;
 
 /**
  * When this pending file began to wait, or undefined when it may not wait: anything that is not a review's findings,
@@ -1477,8 +1494,8 @@ function waitingSince(rel: string, abs: string): number | undefined {
   }
 }
 
-/** W1-T18368: set while every pending file may wait and none has waited the bound; otherwise all of them land together. */
-function companyWait(pending: ReadonlyArray<[string, string]>, now: number): { count: number; oldestMs: number } | undefined {
+/** W1-T18368: set while every pending file may wait and none has waited `waitMs`; otherwise all of them land together. */
+function companyWait(pending: ReadonlyArray<[string, string]>, now: number, waitMs: number): { count: number; oldestMs: number } | undefined {
   let oldestMs = 0;
   for (const [rel, abs] of pending) {
     let since: number | undefined;
@@ -1487,7 +1504,7 @@ function companyWait(pending: ReadonlyArray<[string, string]>, now: number): { c
     } catch {
       return undefined; // a file that can't be read is never held here; the landing below names what is wrong with it
     }
-    if (since === undefined || now - since >= LANDING_COMPANY_WAIT_MS) return undefined;
+    if (since === undefined || now - since >= waitMs) return undefined;
     oldestMs = Math.max(oldestMs, now - since);
   }
   return pending.length === 0 ? undefined : { count: pending.length, oldestMs };
@@ -1536,14 +1553,19 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
         ...(yield* listDirtyRelFiles(root, kind.ownedDir, net)).map((rel): [string, string] => [rel, join(root, rel)]),
         ...queuedFeedbackSources(queueRoot, opts.queueScope),
       ];
-      waitingForCompany = companyWait(pending, opts.companyClock.now());
+      const now = opts.companyClock.now();
+      // W1-T18358: longer while the month's Actions minutes are on course to run over what is included.
+      const waitMs = opts.stateRoot === undefined ? LANDING_COMPANY_WAIT_MS : machineNoteGatherMs(join(opts.stateRoot, "state"), LANDING_COMPANY_WAIT_MS, now);
+      waitingForCompany = companyWait(pending, now, waitMs);
       if (waitingForCompany) return withAcknowledgement({ landed: false, files: [] });
     }
 
     // W1-T3561: new blobs stage, identical blobs skip; changed feedback records use the shared
     // §7B merge predicate and report backward-copy refusals. Other paths retain byte inequality.
     type LocalScan = { files: string[]; sources: Map<string, string>; contents: Map<string, string>; refused: FeedbackRefusal[] };
-    const scanLocalUnlanded = function* (env?: NodeJS.ProcessEnv): Generator<LandingAsk, LocalScan, AskReply> {
+    const scanLocalUnlanded = function* (build?: { env: NodeJS.ProcessEnv; mainSha: string }): Generator<LandingAsk, LocalScan, AskReply> {
+      const env = build?.env;
+      const mainRev = build?.mainSha ?? "origin/main";
       const files: string[] = [];
       const sources = new Map<string, string>();
       const contents = new Map<string, string>();
@@ -1556,15 +1578,15 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
         const gateRefusal = destinationGateRefusal(opts, rel, readFileSync(abs, "utf8"));
         if (gateRefusal) { refused.push(gateRefusal); continue; }
         const localSha = (yield* net.git(["hash-object", abs])).trim();
-        let mainSha: string | null = null;
+        let mainBlob: string | null = null;
         if (env) {
-          try { mainSha = (yield* net.git(["rev-parse", `origin/main:${rel}`])).trim(); }
+          try { mainBlob = (yield* net.git(["rev-parse", `${mainRev}:${rel}`])).trim(); }
           catch { /* Still pending: absence on main is not absence from the landing index. */ }
-          if (mainSha === localSha) continue;
+          if (mainBlob === localSha) continue;
         }
         let remoteSha: string | null;
         try {
-          remoteSha = (yield* net.git(["rev-parse", env ? `:${rel}` : `origin/main:${rel}`], env ? { env } : undefined)).trim();
+          remoteSha = (yield* net.git(["rev-parse", env ? `:${rel}` : `${mainRev}:${rel}`], env ? { env } : undefined)).trim();
         } catch {
           remoteSha = null; // not on origin/main at all yet
         }
@@ -1579,12 +1601,12 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
           }
           continue;
         }
-        if (env && remoteSha !== null && remoteSha !== mainSha && isFeedbackRecordPath(kind, rel)) {
-          if (!(yield* hasFeedbackLineage(net, remoteSha))) remoteSha = mainSha;
+        if (env && remoteSha !== null && remoteSha !== mainBlob && isFeedbackRecordPath(kind, rel)) {
+          if (!(yield* hasFeedbackLineage(net, remoteSha))) remoteSha = mainBlob;
         }
         if (remoteSha !== null && isFeedbackRecordPath(kind, rel)) {
           // Main can move between the acknowledgement above and a rebuild of this tree.
-          const moved = mainSha === null ? undefined : yield* movedSinceDecided(net, rel, abs);
+          const moved = mainBlob === null ? undefined : yield* movedSinceDecided(net, rel, abs, mainRev);
           if (moved !== undefined) { refused.push({ path: rel, reason: moved }); continue; }
           const decision = yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"));
           if (decision.kind === "refuse") {
@@ -1606,13 +1628,14 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
     const env = { ...process.env, GIT_INDEX_FILE: join(scratchDir, "index") };
 
     // W1-T3560: union fresh main, other owners' pending branch records, then this root's disk.
-    // Re-read main on every build so a lost-lease retry sees both main and branch movement.
+    // Re-read main on every build so a lost-lease retry sees both main and branch movement. Inside one build every read of
+    // main names `mainSha`: a fetch moves origin/main at any time, and the commit's tree must match its parent (W1-T18261).
     const buildTree = function* (mainSha: string): Generator<LandingAsk, LandingTreeBuild, AskReply> {
-      const pending = yield* readBranchPending(net, kind);
+      const pending = yield* readBranchPending(net, kind, mainSha);
       if (!pending.ok) throw new Error(pending.reason);
-      yield* net.git(["read-tree", "origin/main"], { env });
-      const carried = pending.tipSha ? yield* stageBranchPending(net, root, kind, pending, env, scratchDir as string) : undefined;
-      const { files: unlanded, sources, contents, refused } = yield* scanLocalUnlanded(env);
+      yield* net.git(["read-tree", mainSha], { env });
+      const carried = pending.tipSha ? yield* stageBranchPending(net, root, kind, pending, { env, mainSha }, scratchDir as string) : undefined;
+      const { files: unlanded, sources, contents, refused } = yield* scanLocalUnlanded({ env, mainSha });
       refused.push(...(carried?.refused ?? []));
       for (const rel of unlanded) {
         let source = sources.get(rel) as string;
@@ -1820,7 +1843,7 @@ function queueReviewFindings(stateDir: string, relPath: string, content: string,
   if (!REVIEW_FINDINGS_FILE.test(relPath)) return false;
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
   try {
-    if (!(clock.now() - Date.parse(readFileSync(findingsSweepMark(stateRoot), "utf8")) < LANDING_COMPANY_WAIT_MS)) return false;
+    if (!(clock.now() - Date.parse(readFileSync(findingsSweepMark(stateRoot), "utf8")) < FINDINGS_SWEEP_FRESH_MS)) return false;
     writeAtomic(abs, content);
     return true;
   } catch {
@@ -2004,13 +2027,12 @@ function* landContentSteps(
     const pendingCheck = join(scratchDir, "pending-status");
 
     const buildTree = function* (mainSha: string): Generator<LandingAsk, LandingTreeBuild, AskReply> {
-      const pending = yield* readBranchPending(net, kind);
+      const pending = yield* readBranchPending(net, kind, mainSha);
       if (!pending.ok) throw new Error(pending.reason);
-      const mainRef = editPaths.size > 0 ? mainSha : "origin/main";
 
       // Always start from fresh origin/main, never a possibly-stale pending branch — unrelated
       // content landed on main since must not be silently reverted by this force-push.
-      yield* net.git(["read-tree", mainRef], { env });
+      yield* net.git(["read-tree", mainSha], { env });
 
       // W1-T191/W1-T3560: carry earlier unmerged calls forward; content-only writes have no disk retry.
       if (kind.family === "plan-reconcile" && editPaths.size > 0) {
@@ -2032,7 +2054,7 @@ function* landContentSteps(
           pending.tipBlobs.delete(path);
         }
       }
-      const carried = pending.tipSha ? yield* stageBranchPending(net, root, kind, pending, env, scratchDir as string) : undefined;
+      const carried = pending.tipSha ? yield* stageBranchPending(net, root, kind, pending, { env, mainSha }, scratchDir as string) : undefined;
 
       const unlanded: string[] = [];
       // W1-T3561: status writes obey the disk scanner's §7B monotonic predicate, not blob identity.
@@ -2059,7 +2081,7 @@ function* landContentSteps(
         writeFileSync(tmpFile, content);
         let blobSha = (yield* net.git(["hash-object", "-w", tmpFile], { env })).trim();
         let mainBlob: string | null;
-        try { mainBlob = (yield* net.git(["rev-parse", `${mainRef}:${relPath}`])).trim(); }
+        try { mainBlob = (yield* net.git(["rev-parse", `${mainSha}:${relPath}`])).trim(); }
         catch { /* Preserve pending staging when main is unreadable; publication evidence is rechecked separately. */ mainBlob = null; }
         let remoteSha: string | null;
         try {
@@ -2493,10 +2515,10 @@ function queuedFeedbackBasis(abs: string): string | undefined {
 }
 
 /** W1-T17973: why a queued record may not land: main's copy is neither the version it was decided from nor the record itself. */
-function* movedSinceDecided(net: LandingNet, rel: string, abs: string): Generator<LandingAsk, string | undefined, AskReply> {
+function* movedSinceDecided(net: LandingNet, rel: string, abs: string, mainRev = "origin/main"): Generator<LandingAsk, string | undefined, AskReply> {
   const basis = queuedFeedbackBasis(abs);
   if (basis === undefined) return undefined;
-  const onMain = feedbackRecordDigest(yield* net.git(["show", `origin/main:${rel}`]));
+  const onMain = feedbackRecordDigest(yield* net.git(["show", `${mainRev}:${rel}`]));
   return onMain === basis || onMain === feedbackRecordDigest(readFileSync(abs, "utf8")) ? undefined
     : "the record on main changed after this result was decided, so the saved result does not land";
 }
@@ -3122,6 +3144,26 @@ export function stagedTaskFileOrigins(stateRoot: string): Array<{ relPath: strin
   return held;
 }
 
+/** W1-T17902: each waiting task file with its text, for a lane that compares a new record with the ones not yet on main. */
+export function stagedTaskFileTexts(stateRoot: string): Array<{ relPath: string; origin: string; text: string; prUrl?: string }> {
+  return readStagedTaskFiles(stateRoot).flatMap(({ relPath, abs, prUrl }) => {
+    const text = readFileIfExists(abs);
+    return text === undefined ? [] : [{ relPath, origin: taskFileOrigin(text), text, ...(prUrl ? { prUrl } : {}) }];
+  });
+}
+
+/** W1-T17902: each task file a landing set aside whose origin starts with `prefix`, and the reason it was set aside. */
+export function setAsideTaskFiles(stateRoot: string, prefix: string): Array<{ relPath: string; origin: string; reason: string }> {
+  const root = taskFilesRefusedRoot(stateRoot);
+  return listRelFiles(root, ".").filter((rel) => /\.ya?ml$/.test(rel)).flatMap((rel) => {
+    const origin = taskFileOrigin(readFileIfExists(join(root, rel)) ?? "");
+    if (!origin.startsWith(prefix)) return [];
+    const meta = readFileIfExists(join(root, `${rel}${TASK_FILE_META_SUFFIX}`));
+    const reason = meta === undefined ? "the landing set it aside and recorded no cause" : String((JSON.parse(meta) as { reason?: unknown }).reason);
+    return [{ relPath: rel.slice(2), origin, reason }];
+  });
+}
+
 /** The record a parked-PR rebuild files, or undefined for any other task file. */
 function rebuildRecordOf(text: string): { rationale: string; needs_input?: { source_pr?: unknown; asked_at?: unknown } } | undefined {
   if (!/^\s*rationale:/m.test(text) || !text.includes("REBUILD of ")) return undefined;
@@ -3343,6 +3385,11 @@ function landingWaitChanged(stateRoot: string, branch: string, state: Record<str
   return true;
 }
 
+/** Why a preflight with no verdict holds the landing: the check that could not run (W1-T17810), or the spent budget. */
+const noVerdictText = (findings: PlanPrPreflightResult["failures"]): string => {
+  const held = findings.find((f) => f.couldNotRun);
+  return held === undefined ? "the plan preflight ran out of its budget" : `[${held.check}] ${held.firstLine}`;
+};
 /** As W1-T5531: a red is main's when every failing check reads the plan tree and fails on main alone too. */
 function taskFileRedIsMainCaused(failures: PlanPrPreflightResult["failures"], base: PlanPrPreflightResult["failures"]): boolean {
   return readsOnlyPlanTree(failures) && failures.every((f) => base.some((b) => b.check === f.check));
@@ -3356,8 +3403,24 @@ interface TaskFilesVerdict extends PlanPrPreflightResult {
   mainRedPassed?: { main_sha: string; checks: string[] };
   /** `failures` are the landing's own records'; `onMain` when main's copies of them already fail as much. */
   ownRecordsRed?: { onMain: boolean };
+  /** W1-T18564: records whose edit only ended a hold; the plan lint refuses them on main as they stand, with no new finding. */
+  holdEndPassed?: { main_sha: string; task_ids: string[] };
   /** Why the own records could not be linted; the red is then decided as before. */
   ownLintUnread?: string;
+}
+/**
+ * W1-T18564: whether `after` is `before` with its dispatch hold removed and nothing else changed. Such an edit cannot
+ * add or repair a lint finding, so a finding main's copy already carries is no reason to keep the hold.
+ */
+export function onlyEndsAHold(before: string, after: string): boolean {
+  const recordsOf = (text: string): Array<Record<string, unknown>> => {
+    const parsed: unknown = parseYaml(text);
+    return Array.isArray(parsed) ? parsed.filter((r) => typeof r === "object" && r !== null) as Array<Record<string, unknown>> : [];
+  };
+  const [was, now] = [recordsOf(before), recordsOf(after)];
+  if (was.length !== 1 || now.length !== 1 || was[0]!.dispatch_hold !== true || now[0]!.dispatch_hold !== undefined) return false;
+  const rest = ({ dispatch_hold: _hold, dispatch_hold_until: _until, hold_released: _released, ...fields }: Record<string, unknown>) => fields;
+  return isDeepStrictEqual(rest(was[0]!), rest(now[0]!));
 }
 type OwnRecordLint = { ran: true; failures: PlanPrPreflightResult["failures"]; onMain?: boolean } | { ran: false; reason: string };
 
@@ -3777,7 +3840,7 @@ function* taskFilesLandingSteps(
       if (green) return green;
       const known = refusedPlanPrTrees.get(key);
       const commitSha = yield* commitOf(treeSha, files.map((f) => f.relPath));
-      let verdict: TaskFilesVerdict = known ?? (yield { commitSha, pr: { title: kind.prTitle, body, headRef: kind.branch } }) as PlanPrPreflightResult;
+      let verdict: TaskFilesVerdict = known ?? (yield { commitSha, pr: { title: kind.prTitle, body, headRef: kind.branch, fleetLint: true } }) as PlanPrPreflightResult;
       if (!known) planPrPreflightAllows(verdict, { lane, branch: kind.branch, log: opts.log });
       if (!verdict.ok) {
         refusedPlanPrTrees.set(key, verdict);
@@ -3789,14 +3852,29 @@ function* taskFilesLandingSteps(
       }
       return verdict;
     };
-    /** W1-T16838: a red main shares holds a landing only while one of the landing's own records fails the review's lint. */
+    /**
+     * W1-T16838: a red main shares holds a landing only while one of the landing's own records fails the review's lint.
+     * W1-T18564: nor does a record's own lint red that main's copy carries, when the edit only ends the record's hold.
+     */
     const settleMainRed = function* (verdict: PlanPrPreflightResult, commitSha: string, files: readonly Tested[]): Generator<LandingAsk, TaskFilesVerdict, AskReply> {
-      if (!readsOnlyPlanTree(verdict.failures) || !(yield* mainProbeOf(verdict)).mainRed) return verdict;
+      if (!readsOnlyPlanTree(verdict.failures)) return verdict;
+      const { mainRed } = yield* mainProbeOf(verdict);
+      if (!mainRed && !verdict.failures.every((f) => f.check === "lint-plan")) return verdict;
       const main_sha = yield* freshMain();
+      const ids = new Set<string>();
+      const holdEnds = new Set<string>();
       let lint: OwnRecordLint;
       try {
-        const ids = new Set<string>();
-        for (const f of files) for (const m of (yield* net.git(["cat-file", "blob", f.blob])).matchAll(/^\s*(?:-\s+)?id:\s*["']?([A-Z][A-Z0-9]*-T\d+[A-Za-z]?)["']?\s*$/gm)) ids.add(m[1]!);
+        for (const f of files) {
+          const text = yield* net.git(["cat-file", "blob", f.blob]);
+          const onMain = yield* mainBlobOf(f.relPath);
+          const endsHold = onMain !== null && onlyEndsAHold(yield* net.git(["cat-file", "blob", onMain]), text);
+          for (const m of text.matchAll(/^\s*(?:-\s+)?id:\s*["']?([A-Z][A-Z0-9]*-T\d+[A-Za-z]?)["']?\s*$/gm)) {
+            ids.add(m[1]!);
+            if (endsHold) holdEnds.add(m[1]!);
+          }
+        }
+        if (!mainRed && holdEnds.size === 0) return verdict;
         lint = JSON.parse((yield {
           run: () => { throw new Error("the task-file landing lints its own records only under the async driver"); },
           runAsync: async () => JSON.stringify(await lintOwnRecordsAsync(root, commitSha, main_sha, ids)),
@@ -3806,7 +3884,16 @@ function* taskFilesLandingSteps(
         lint = { ran: false, reason };
       }
       if (!lint.ran) return { ...verdict, ownLintUnread: lint.reason };
-      if (lint.failures.length > 0) return { ...verdict, failures: lint.failures, ownRecordsRed: { onMain: lint.onMain === true } };
+      if (lint.failures.length > 0) {
+        const named = lint.failures.flatMap((f) => f.task_ids ?? []);
+        // Only a counted row says what main's copy already carries: a row that two catalogs differ can be new with this edit.
+        const counted = lint.failures.every((f) => (f.lines ?? []).every((line) => !line.startsWith("✗ ") || /violation\(s\) \(\d+ pre-existing/.test(line)));
+        if (lint.onMain === true && counted && named.length > 0 && named.every((id) => holdEnds.has(id))) {
+          return { ...verdict, ok: true, failures: [], holdEndPassed: { main_sha, task_ids: named } };
+        }
+        return { ...verdict, failures: lint.failures, ownRecordsRed: { onMain: lint.onMain === true } };
+      }
+      if (!mainRed) return verdict; // the red is neither main's nor one the changed records explain
       return { ...verdict, ok: true, failures: [], mainRedPassed: { main_sha, checks: verdict.failures.map((f) => f.check) } };
     };
     /** Main's own preflight, kept for this call: one red landing asks about the same main once for each file. */
@@ -3816,7 +3903,7 @@ function* taskFilesLandingSteps(
       try {
         const sha = yield* freshMain();
         const onBase = mainPreflight?.sha === sha ? mainPreflight.onBase
-          : (yield { commitSha: sha, pr: { title: kind.prTitle, body: taskFilesPrBody([]) } }) as PlanPrPreflightResult;
+          : (yield { commitSha: sha, pr: { title: kind.prTitle, body: taskFilesPrBody([]), fleetLint: true } }) as PlanPrPreflightResult;
         if (onBase.timedOut === undefined) mainPreflight = { sha, onBase };
         return { mainRed: verdict.ownRecordsRed?.onMain ?? taskFileRedIsMainCaused(verdict.failures, onBase.failures), base: onBase };
       } catch (e) {
@@ -3895,7 +3982,7 @@ function* taskFilesLandingSteps(
       }
       const verdict = yield* verdictOf(files);
       if (verdict.timedOut !== undefined) {
-        refusal("the atomic landing preflight timed out", { failures: verdict.timedOut, timedOut: true });
+        refusal(`the atomic landing waits: ${noVerdictText(verdict.timedOut)}`, { failures: verdict.timedOut, timedOut: true });
         continue;
       }
       if (!verdict.ok) {
@@ -3990,7 +4077,12 @@ function* taskFilesLandingSteps(
         continue;
       }
       if (verdict.timedOut !== undefined) {
-        yield* refuse("the plan preflight ran out of its budget, so the file was not staged", { failures: verdict.timedOut, timedOut: true });
+        const reason = `${noVerdictText(verdict.timedOut)}, so the file was not staged`;
+        // W1-T17810: a spent budget has its own row; a check that cannot run is said once for each change of cause.
+        if (verdict.timedOut.some((f) => f.couldNotRun) && landingWaitChanged(stateRoot, `${kind.branch}#preflight_could_not_run`, { reason })) {
+          opts.log?.("task_files_landing.waiting", { branch: kind.branch, reason, files: [relPath] });
+        }
+        yield* refuse(reason, { failures: verdict.timedOut, timedOut: true });
         continue;
       }
       if (queued().some((f) => f.atomicPaths !== undefined && f.relPath === relPath)) {
@@ -4325,7 +4417,7 @@ function* taskFilesLandingSteps(
       verdict = yield* verdictOf(landing);
       if (!verdict.ok) return hold(`the files that pass alone fail together: ${refusalText(verdict.failures)}`);
     }
-    if (verdict.timedOut !== undefined) return hold("the plan preflight ran out of its budget, so the landing waits");
+    if (verdict.timedOut !== undefined) return hold(`${noVerdictText(verdict.timedOut)}, so the landing waits`);
 
     // W1-T13209: the preflight takes minutes and another caller may have opened the pull request meanwhile.
     const sealedAfter = yield* sealed();
@@ -4368,6 +4460,7 @@ function* taskFilesLandingSteps(
     opts.log?.("task_files_landing.opened", {
       branch: kind.branch, pr_url: prUrl, files: paths, pushed: result.pushed,
       ...(verdict.mainRedPassed === undefined ? {} : { main_red_passed: verdict.mainRedPassed }),
+      ...(verdict.holdEndPassed === undefined ? {} : { hold_end_passed: verdict.holdEndPassed }),
       ...(rebuilding === undefined ? {} : { rebuilt: {
         head_sha: rebuilding.headRefOid, checks: rebuilding.checks, failing_checks: rebuilding.failing,
         ...(retryMissingChecks ? { reason: rebuilding.missingChecksReason } : {}),

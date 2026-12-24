@@ -221,18 +221,16 @@ test("W1-T12703 criterion 4: the boot review is admitted first and a fix takes n
   assert.equal(open.admitted, today.admitted);
 });
 
-test("W1-T12703 criterion 5: a boot pass still holds arms, and pause drain and idle keep repair lanes closed", async () => {
-  assert.equal(lightPassArmAdmitted(BOOT), false);
+test("W1-T12703 criterion 5: a boot pass arms a ready head (W1-T18718), and pause drain and idle keep repair lanes closed", async () => {
+  assert.equal(lightPassArmAdmitted(BOOT), true);
   const ready = openPr(1270331);
   const boot = fixture([ready]);
   try {
     await boot.hook(BOOT);
-    assert.deepEqual(boot.armed, [], "boot arms nothing");
-    const row = boot.disposed(ready.prNumber);
-    assert.equal(row?.acted, false);
-    assert.equal(row?.stand_down_reason, reviewOnlyStandDownReason("boot"));
-    assert.match(String(row?.stand_down_reason), /boot review/);
-    assert.doesNotMatch(String(row?.stand_down_reason), CLOSED);
+    assert.equal(boot.armed.length, 1, "boot arms the ready head");
+    assert.equal(boot.disposed(ready.prNumber)?.acted, true);
+    assert.match(reviewOnlyStandDownReason("boot"), /boot review/);
+    assert.doesNotMatch(reviewOnlyStandDownReason("boot"), CLOSED);
   } finally { boot.cleanup(); }
   for (const scope of ["pause", "drain", "idle"] as const satisfies readonly LightPassScopeName[]) {
     const f = fixture([ownRedPr(1270332), conflictedPr(1270333)]);

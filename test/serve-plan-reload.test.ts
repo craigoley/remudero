@@ -5,10 +5,11 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { createBoardSnapshotCache, type BoardDeps } from "#src/lib/board.js";
-import type { Plan, Task } from "#src/lib/plan.js";
+import { loadPlanQuarantiningDuplicates, PlanBlobCache, type Plan, type Task } from "#src/lib/plan.js";
 import { assessGatewayCheckout, gateStaleCodeExit, type StaleCodeExitDeps } from "#src/lib/serve.js";
-import { readServePlanAtRef, reloadServePlan, SERVE_PLAN_RELOADABLE_PATHS, type PlanRead } from "#src/lib/serve-plan-reload.js";
+import { planFromText, readServePlanAtRef, reloadServePlan, SERVE_PLAN_RELOADABLE_PATHS, type PlanRead } from "#src/lib/serve-plan-reload.js";
 import { serveRestartRelevant, type ChangedPathsRead } from "#src/lib/serve-restart-relevance.js";
+import { swapThreadPlanParser, adoptThreadPlan, threadPlanLoad, threadPlanPin } from "#src/lib/thread-plan.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
@@ -200,4 +201,75 @@ test("a plan-only advance of the gateway checkout reloads at origin's sha instea
   await rec.gate.recheck();
   assert.deepEqual(reloads, [NEW]);
   assert.deepEqual(rec.exits, []);
+});
+
+// W1-T18746: each of serve's threads parsed every plan file again, at the moment serve and its view worker are fullest.
+const record = (id: string, extra = ""): string =>
+  `- id: ${id}\n  title: "${id} \u2014 t\u00eftle"\n  repo: remudero\n  depends_on: []\n  type: implement\n  verify: auto\n  status: queued\n  attempts: 0\n${extra}`;
+
+function committedPlan(shards: Record<string, string>): { dir: string; commit: (files: Record<string, string>) => string } {
+  const repo = gitRepo();
+  mkdirSync(join(repo.dir, "plan", "tasks.d"), { recursive: true });
+  const commit = (files: Record<string, string>): string => {
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(repo.dir, "plan", name), text);
+    repo.git("add", "plan");
+    repo.git("commit", "-q", "-m", "plan");
+    return repo.git("rev-parse", "HEAD");
+  };
+  commit({ "tasks.yaml": record("W1-T1"), ...shards });
+  return { dir: repo.dir, commit };
+}
+
+const SHARDS = {
+  "tasks.d/a.yaml": record("W1-T2", "  expedite: 7\n"),
+  "tasks.d/b.yaml": record("W1-T3").replace("depends_on: []", "depends_on: [W1-T2]"),
+  "tasks.d/c.yaml": record("W1-T4"),
+  "tasks.d/d.yaml": record("W1-T4"),
+  "tasks.d/e.yaml": record("W1-T5", "  risk: impossible\n"),
+  "tasks.d/f.yaml": record("W1-T6").replace("depends_on: []", "depends_on: [W1-T5]"),
+};
+
+test("W1-T18746 criterion 1: a thread takes over the parse serve's reload made, and answers what its own parse answers", async () => {
+  const plan = committedPlan(SHARDS);
+  const first = await readServePlanAtRef(plan.dir, plan.commit({ "tasks.d/g.yaml": record("W1-T7") }));
+  const cache = new PlanBlobCache();
+  const taken = planFromText(first.text!, cache);
+  assert.equal(cache.parsedBlobs, 0, "no plan file is parsed a second time");
+  assert.deepStrictEqual(taken, { plan: first.plan, quarantined: first.quarantined }, "the same tasks, undefined fields included, and the same quarantine");
+  assert.equal(taken.plan.byId.get("W1-T2")!.expedite_invalid, first.plan.byId.get("W1-T2")!.expedite_invalid);
+  assert.notEqual(taken.plan.byId.get("W1-T2")!.expedite_invalid, undefined, "positive control: the fixture's expedite is one the plan refuses");
+  assert.deepEqual(taken.quarantined.map((q) => [q.id, q.reason]), [["W1-T4", "duplicate_id"], ["W1-T5", "shard_invalid"], ["W1-T6", "depends_on_quarantined"]]);
+
+  const next = await readServePlanAtRef(plan.dir, plan.commit({ "tasks.d/g.yaml": record("W1-T8") }));
+  const kept = taken.plan.byId.get("W1-T3")!;
+  const moved = planFromText(next.text!, cache);
+  assert.deepStrictEqual(moved, { plan: next.plan, quarantined: next.quarantined }, "a later commit answers its own plan and labels");
+  assert.equal(cache.parsedBlobs, 0);
+  assert.equal(cache.reusedBlobs, 6, "a file whose content did not move is not read again, except the refused one");
+  assert.equal(moved.plan.byId.get("W1-T2")!.expedite_invalid, taken.plan.byId.get("W1-T2")!.expedite_invalid);
+  assert.equal(moved.plan.byId.get("W1-T3")!.depends_on, kept.depends_on);
+});
+
+test("W1-T18746 criterion 4: a thread that cannot use the handed-over plan reads the plan files itself", async (t) => {
+  const plan = committedPlan({ "tasks.d/a.yaml": record("W1-T2") });
+  const path = join(plan.dir, "plan", "tasks.yaml");
+  const { text } = await readServePlanAtRef(plan.dir, plan.commit({ "tasks.d/b.yaml": record("W1-T3") }));
+  let fileReads = 0;
+  const prior = swapThreadPlanParser((at) => (fileReads++, loadPlanQuarantiningDuplicates(at)));
+  t.after(() => void swapThreadPlanParser(prior));
+  const pinned = (ref: string, broken?: typeof text) => adoptThreadPlan({ pin: { path, repoDir: plan.dir, ref }, ...(broken ? { text: broken } : {}) });
+  const zeroed = { ...text!, buffer: new SharedArrayBuffer(text!.buffer.byteLength) };
+  for (const [ref, broken] of [["missing", undefined], ["damaged", zeroed]] as const) {
+    pinned(ref, broken);
+    assert.equal(threadPlanPin(path), "", `${ref}: the thread follows its files, not the pin`);
+  }
+  assert.deepEqual(threadPlanLoad(path).plan.tasks.map((x) => x.id), ["W1-T1", "W1-T2", "W1-T3"]);
+  assert.equal(fileReads, 1);
+});
+
+test("W1-T18746 criterion 3: a part that is not the file its list names is refused", async () => {
+  const plan = committedPlan({ "tasks.d/a.yaml": record("W1-T2") });
+  const { text } = await readServePlanAtRef(plan.dir, plan.commit({ "tasks.d/b.yaml": record("W1-T3") }));
+  const swapped = { ...text!, hashes: [text!.hashes![0]!, text!.hashes![2]!, text!.hashes![1]!] };
+  assert.throws(() => planFromText(swapped, new PlanBlobCache()), /is not that file's/);
 });

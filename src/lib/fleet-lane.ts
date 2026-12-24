@@ -13,7 +13,8 @@ import { observeWhyMeFeedback, validWhyMeFeedback, type WhyMeFeedback } from "./
 import { validInboxDismissalAudit, type InboxDismissalAudit } from "./inbox-dismissal-audit.js";
 
 import { declinedWithReceipts } from "./inbox-verdict-receipts.js";
-import { isRatifiedInLedger, parseDraftCache, parseProposalRegistry, type InboxClassification, type Proposal } from "./inbox.js";
+import { draftRefusalReason, isRatifiedInLedger, parseDraftCache, parseProposalRegistry, updateProposalRegistry, updateProposalRegistryAsync,
+  type DraftCache, type FilingRefusal, type InboxClassification, type Proposal } from "./inbox.js";
 import { parseTasksFromYaml } from "./plan.js";
 import { fleetExecutionEligible, inboxKind, inboxOwner } from "./inbox-owner.js";
 import type { AttentionCensus, AttentionJudgment } from "./inbox-responder.js";
@@ -365,8 +366,9 @@ export type DecisionStore = Record<string, {
   /** 2026-11-29: a fingerprint of the draft this `file` decision handed over; absent on decisions made before it. */
   draft?: string;
   /** 2026-11-29: how many hand-offs in a row the approve step refused, and the draft the last of them handed over.
-   *  Cleared by an approval. */
-  refused?: { count: number; draft?: string };
+   *  Cleared by an approval. W1-T18636: `drafts` is how many different drafts in a row were refused, when
+   *  more than one. */
+  refused?: { count: number; draft?: string; drafts?: number };
   /** W1-T16752: the ratify.approved receipt this `file` decision's hand-off settled on. The finding stays decided, as a
    *  merge does, once the receipt has rotated out of the live ledger; only a later band-replay re-offer releases it. */
   approved?: { ts: string; pr_url?: string };
@@ -380,7 +382,8 @@ export type DecisionStore = Record<string, {
 const REFUSAL_OUTCOME_STEPS: ReadonlySet<string> = new Set(["ratify.approve_refused", "approve.error"]);
 
 /** 2026-11-29: how long a finding refused `count` times in a row waits before the lane files the same draft again: a day,
- *  then 2, 4, 8 and at most 16. A changed draft waits only the ordinary day. */
+ *  then 2, 4, 8 and at most 16. W1-T18636: a changed draft waits by the number of different drafts refused before it, so the
+ *  first redraft waits only the ordinary day and a finding no redraft can cure costs less and less. */
 export function refusedHoldMs(count: number): number {
   return DAY_MS * 2 ** (Math.min(Math.max(count, 1), 5) - 1);
 }
@@ -504,7 +507,8 @@ function approvalMark(row: Record<string, unknown>): NonNullable<DecisionStore[s
 
 /** One pass over the fleet lane. Pure over its deps except for the ledger rows and approve calls. */
 export function triageFleetLane(deps: FleetLaneDeps): FleetLanePass {
-  return runStepsSync(triageFleetLaneSteps(deps, (path, since, steps) => readLedgerUnionRecordsSync(dirname(path), { since, step: steps }).rows));
+  return runStepsSync(triageFleetLaneSteps(deps, (path, since, steps) => readLedgerUnionRecordsSync(dirname(path), { since, step: steps }).rows,
+    (path, update) => void updateProposalRegistry(path, update)));
 }
 
 // The daemon closes over ONE deps object for its timer's life. Weak ownership keeps no per-root process memo;
@@ -527,6 +531,7 @@ function replayRegistryReader(deps: FleetLaneDeps<number | Promise<number>>): Ba
 
 export function triageFleetLaneAsync(deps: FleetLaneDeps<number | Promise<number>>): Promise<FleetLanePass> {
   return runStepsAsync(triageFleetLaneSteps(deps, readHandoffRows,
+    async (path, update) => void await updateProposalRegistryAsync(path, update, { maxWaitMs: REFUSAL_WRITE_WAIT_MS }),
     (input) => replayBandMeaningRefusalsAsync(input, replayRegistryReader(deps))));
 }
 
@@ -538,23 +543,32 @@ export function triageFleetLaneAsync(deps: FleetLaneDeps<number | Promise<number
  * gateway this process no longer runs) without one writes `fleet_lane.approve_unrecorded` and frees
  * the finding. A running one is left alone.
  */
-function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: DecisionStore, readRows: HandoffRows, withinDay: (ts: string) => boolean): Steps<void> {
+function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: DecisionStore, drafts: DraftCache, readRows: HandoffRows,
+  writeRegistry: RegistryWrite, withinDay: (ts: string) => boolean): Steps<void> {
   const pending = Object.entries(store).filter(([, d]) => d.handoff === "pending" && withinDay(d.ts));
   if (pending.length === 0) return;
   const since = pending.map(([, d]) => d.ts).sort()[0]!;
   const rows = yield* step(() => readRows(deps.ledgerPath, since, HANDOFF_STEPS));
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
+  const returned = new Map<string, FilingRefusal>();
   let changed = false;
   for (const [id, entry] of pending) {
     const mine = rows.filter((r) => r.task_id === id && typeof r.ts === "string" && r.ts >= entry.ts);
     const gateway = (name: string) => mine.filter((r) => r.step === name && r.verb === "approve").at(-1);
     const outcome = mine.find((r) => HANDOFF_OUTCOME_STEPS.has(String(r.step)));
     if (outcome) {
+      // A refusal of another draft than the last one refused starts the count again.
+      const again = entry.refused !== undefined && entry.refused.draft === entry.draft;
+      const distinct = entry.refused === undefined ? 1 : (entry.refused.drafts ?? 1) + (again ? 0 : 1);
       const refused = REFUSAL_OUTCOME_STEPS.has(String(outcome.step))
-        // A refusal of another draft than the last one refused starts the count again.
-        ? { refused: { count: (entry.refused !== undefined && entry.refused.draft === entry.draft ? entry.refused.count : 0) + 1,
+        ? { refused: { count: (again ? entry.refused!.count : 0) + 1, ...(distinct > 1 ? { drafts: distinct } : {}),
           ...(entry.draft ? { draft: entry.draft } : {}) } }
         : outcome.step === "ratify.approved" || !entry.refused ? {} : { refused: entry.refused };
+      const reason = draftRefusalReason(outcome, again);
+      // A draft replaced since the hand-off is not the one that was refused.
+      if (reason !== undefined && entry.draft !== undefined && draftFingerprint(drafts[id]) === entry.draft) {
+        returned.set(id, { draft: entry.draft, reason, fragmentYaml: drafts[id]!.fragmentYaml });
+      }
       store[id] = { decision: entry.decision, ts: entry.ts, ...(entry.draft ? { draft: entry.draft } : {}), ...refused,
         ...(entry.restored ? { restored: entry.restored } : {}),
         ...(outcome.step === "ratify.approved" ? { approved: approvalMark(outcome) } : {}) };
@@ -581,7 +595,22 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
       code: exited ? exited.code ?? null : null, signal: exited?.signal ?? null, log: fate.log ?? null, sha: sha ?? null, count,
     });
   }
+  // Before the store: a pass that stops between the two settles the same refusals again and changes nothing twice.
+  if (returned.size > 0) yield* step(() => writeRegistry(`${deps.stateDir}/inbox-proposals.json`, returnRefusals(deps, returned)));
   if (changed) writeAtomic(fleetLaneStorePath(deps.stateDir), JSON.stringify(store) + "\n");
+}
+
+type RegistryWrite = (path: string, update: (current: Proposal[]) => Proposal[] | null) => void | Promise<void>;
+const REFUSAL_WRITE_WAIT_MS = 30_000;
+
+/** W1-T18636: put each refused draft and its reason on its proposal, where it is new input to the draft rung. */
+function returnRefusals(deps: FleetLaneDeps<number | Promise<number>>, returned: ReadonlyMap<string, FilingRefusal>) {
+  return (current: Proposal[]): Proposal[] | null => {
+    const changed = new Set(current.filter((p) => returned.has(p.id) && p.filingRefusal?.draft !== returned.get(p.id)!.draft).map((p) => p.id));
+    if (changed.size === 0) return null;
+    for (const id of changed) appendPanelLedger(deps.ledgerPath, "fleet_lane.refusal_returned", id, ORIGIN, { draft: returned.get(id)!.draft });
+    return current.map((p) => changed.has(p.id) ? { ...p, filingRefusal: returned.get(p.id)! } : p);
+  };
 }
 
 /** A hand-off that failed unrecorded frees its finding, unless it failed twice at the sha main still reads. */
@@ -729,7 +758,7 @@ function* mergeFollowupRestatements(deps: FleetLaneDeps<number | Promise<number>
   return { merged, survivors: survivors.filter((p) => !gone.has(p.id)) };
 }
 
-function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, readRows: HandoffRows,
+function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, readRows: HandoffRows, writeRegistry: RegistryWrite,
   replay: (input: BandMeaningReplayInput) => BandMeaningReplayPass | Promise<BandMeaningReplayPass> = replayBandMeaningRefusals): Steps<FleetLanePass> {
   // W1-T8714: the one-shot replay of the proposals the band split lost. It only drops their cached drafts, so the
   // draft rung re-drafts them and the FILE step below hands each to `rmd approve` at this lane's own pace. W1-T9041:
@@ -760,7 +789,7 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   // A merge is final (the finding is declined). A file is retried after a day if the finding is
   // still open — `rmd approve` refuses one that is not ready, and that must not strand it.
   const withinDay = (ts: string) => now - Date.parse(ts) < DAY_MS;
-  yield* settleHandoffs(deps, store, readRows, withinDay);
+  yield* settleHandoffs(deps, store, drafts, readRows, writeRegistry, withinDay);
   const released = yield* releasedHandoffs(deps, store);
   const unrecorded = (id: string) => store[id]?.handoff === undefined && store[id]?.unrecorded !== undefined;
   const reoffered = replayReofferTimes(deps.stateDir);
@@ -769,11 +798,12 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
     const at = reoffered.get(id);
     return at !== undefined && Date.parse(ts) < at;
   };
-  // 2026-11-29: a finding the approve step refused waits longer each time, unless its draft has changed since.
+  // 2026-11-29: a finding the approve step refused waits longer each time; a new draft waits by the drafts refused before it.
   const fingerprintOf = (id: string) => draftFingerprint(drafts[id]);
   const heldRefused = (id: string, d: DecisionStore[string]) => d.decision === "file" && d.handoff === undefined &&
-    d.refused !== undefined && d.refused.draft !== undefined && d.refused.draft === fingerprintOf(id) &&
-    now - Date.parse(d.ts) < refusedHoldMs(d.refused.count) && !staleDecision(id, d.ts);
+    d.refused !== undefined && d.refused.draft !== undefined &&
+    now - Date.parse(d.ts) < refusedHoldMs(Math.max(d.refused.draft === fingerprintOf(id) ? d.refused.count : 1, d.refused.drafts ?? 1)) &&
+    !staleDecision(id, d.ts);
   const heldForRefusal = new Set<string>();
   const decidedIds = new Set(
     Object.entries(store).filter(([id, d]) => {

@@ -12,7 +12,9 @@
  *      While that step holds the gate, the read-only stall observer may report an in-flight move;
  *   4. the mover's dry run at those heads (`movePlanTask` without --apply): WAIT, HELD, UNKNOWN or nothing to move
  *      stands down. A dry-run answer is kept until a ref of either repository moves, so a quiet pair of mains
- *      costs no repeated catalog read; an UNKNOWN answer is never kept;
+ *      costs no repeated catalog read; an UNKNOWN answer is never kept. W1-T18481: a "nothing to move" answer that
+ *      names what it rests on is kept until one of those things changes, since either repository moves some ref about
+ *      once a minute and each dry run reads both whole catalogs;
  *   5. a converging step (REMOVE, ROLLBACK, RESTORE) runs even while the pick gates below are closed, so a
  *      stranded transient is repaired as soon as it can be. A new pick (COPY) also needs the daemon's ops dispatch
  *      unheld and the ops catalog read the claim path uses answering `ok`;
@@ -30,6 +32,7 @@ import { createHash } from "node:crypto";
 import { execFileRouted } from "./spawn-helper.js";
 import { ghJsonAsync } from "./github-transport.js";
 import { gitReservationRunnerAsync } from "./task-id-reservation.js";
+import type { AnswerRestsOn } from "./plan-task-migration.js";
 
 export const PLAN_TASK_MOVE_ACTION = "plan-task-move";
 export const PLAN_MOVE_STAND_DOWN = "plan.move.stand_down";
@@ -67,7 +70,9 @@ export type PlanTaskMoveFlag = { outcome: "off" } | { outcome: "on"; repository:
 export interface PlanTaskMoveSwitch { move: PlanTaskMoveFlag; dispatch: PlanTaskMoveFlag }
 export interface OpsTarget { repository: string; checkoutDir: string }
 /** Both mains as one tick pins them; `key` changes whenever any ref of either repository moves. */
-export interface MovePin { ops: OpsTarget; publicRepository: string; publicCommit: string; opsCommit: string; key: string }
+export interface MovePin { ops: OpsTarget; publicRepository: string; publicCommit: string; opsCommit: string; key: string;
+  /** W1-T18481: the names of the public refs this pin was read from. */
+  publicRefs?: ReadonlySet<string> }
 export interface MoveRun { status: number; out: Json }
 export type MoverPull = { state: "OPEN" } | { state: "CLOSED" } | { state: "MERGED"; mergeCommit: string };
 /** W1-T16038: what a completed stall observation saw: the epoch ms the earliest in-flight move crosses its bound. */
@@ -92,10 +97,23 @@ export interface PlanTaskMovePorts {
   observeStalls?(pin: MovePin): Promise<StallObservation>;
   /** A direct read of one pull request (never a search), so one just opened is never missed. */
   readPull(pin: MovePin, side: Side, number: number): Promise<MoverPull>;
+  /** W1-T18481: does a kept "nothing to move" answer still hold at this pin? Absent: any moved ref ends the answer. */
+  stillHolds?(settled: SettledAnswer, pin: MovePin): Promise<boolean>;
   /** Is `commit` on the pinned main of that side? */
   onMain(pin: MovePin, side: Side, commit: string): Promise<boolean>;
   /** W1-T14448: the live ledger's lines, read once when a janitor is created, to seed the step it waits on. */
   readLedgerLines?: () => readonly string[];
+}
+
+/** W1-T18481: a kept "nothing to move" answer: both commits it was last found to hold at, and what it rests on. */
+export interface SettledAnswer { publicCommit: string; opsCommit: string; restsOn: AnswerRestsOn }
+
+/** What the mover said its answer rests on, or undefined when it said nothing usable: then any moved ref ends it. */
+function restsOnOf(out: Json): AnswerRestsOn | undefined {
+  const value = out.restsOn as Json | undefined;
+  if (value === null || typeof value !== "object") return undefined;
+  const lists = [value.publicPaths, value.opsPaths, value.owners, value.reservations];
+  return lists.every(list => Array.isArray(list) && list.every(item => typeof item === "string")) ? value as unknown as AnswerRestsOn : undefined;
 }
 
 /** What a janitor keeps between ticks in one daemon process. */
@@ -107,7 +125,7 @@ export interface PlanTaskMoveMemory {
   /** W1-T16038: the last completed stall observation while `lastStep` holds the gate: the pin it read and the crossing
    *  it saw ahead. The run that opened the step observed too, so this survives into every tick the step holds. */
   stallObserved?: { key: string; dueAtMs: number | undefined };
-  answer?: { key: string; run: MoveRun };
+  answer?: { key: string; run: MoveRun; settled?: SettledAnswer };
   /** W1-T14536: the tick in flight: the phase it is in, set before each awaited port, and when it started; cleared
    *  when it settles. The daemon's plan.move.tick_in_flight row names the phase. */
   inFlight?: { phase: PlanTaskMovePhase; startedAtMs?: number };
@@ -225,11 +243,20 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
       memory.stallObserved = undefined;
       memory.answer = undefined;
     }
+    const kept = memory.answer;
+    if (kept?.settled && kept.key !== pin.key && ports.stillHolds) {
+      let holds = false;
+      try { holds = await ports.stillHolds(kept.settled, pin); }
+      catch (error) { void error; /* An unread change is a change: the dry run below reads everything again. */ }
+      if (holds) memory.answer = { ...kept, key: pin.key, settled: { ...kept.settled, publicCommit: pin.publicCommit, opsCommit: pin.opsCommit } };
+    }
     let dry = memory.answer?.key === pin.key ? memory.answer.run : undefined;
     if (dry === undefined) {
       enter("dry_run");
       dry = await ports.move(pin, false);
-      memory.answer = KEPT.has(String(dry.out.step)) ? { key: pin.key, run: dry } : undefined;
+      const restsOn = dry.out.step === "none" || dry.out.step === "complete" ? restsOnOf(dry.out) : undefined;
+      memory.answer = KEPT.has(String(dry.out.step)) ? { key: pin.key, run: dry,
+        ...(restsOn ? { settled: { publicCommit: pin.publicCommit, opsCommit: pin.opsCommit, restsOn } } : {}) } : undefined;
     }
     const step = text(dry.out.step) ?? "unknown";
     if (step === "wait") return standDown("mover_pull_request_open");
@@ -322,6 +349,12 @@ function lastLine(stdout: string): Json {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : { reason: "answer_not_an_object" };
 }
 
+/** W1-T18481: can this ops catalog patch give the mover work? Only when a record leaves (a removed id line) or a moved
+ *  record comes, goes or changes (its moved_from line). A record filed or revised in ops alone never does. */
+export function opsPatchCanFree(patch: string): boolean {
+  return /^-(?!--).*\bid["']?\s*:/m.test(patch) || /^[+-].*\bmoved_from["']?\s*:/m.test(patch);
+}
+
 /** The host's ports: bounded git reads off the loop, GitHub's REST pull read, and the verb in its own process. */
 export function planTaskMovePorts(host: PlanTaskMoveHost): PlanTaskMovePorts {
   const git = host.git ?? ((root: string) => gitReservationRunnerAsync(root));
@@ -368,7 +401,17 @@ export function planTaskMovePorts(host: PlanTaskMoveHost): PlanTaskMovePorts {
       // The public side only: the gate reads the code root's origin/main. The ops side writes no ref.
       await advancePublicTrackingRef(git(host.publicRoot), pub.commit, pub.listing);
       const key = createHash("sha256").update(pub.listing).update("\0").update(opsHead.listing).digest("hex");
-      return { ops, publicRepository: host.publicRepository, publicCommit: pub.commit, opsCommit: opsHead.commit, key };
+      return { ops, publicRepository: host.publicRepository, publicCommit: pub.commit, opsCommit: opsHead.commit, key,
+        publicRefs: new Set(pub.listing.split("\n").map(line => line.slice(line.indexOf("\t") + 1))) };
+    },
+    stillHolds: async ({ publicCommit, opsCommit, restsOn }, pin) => {
+      const refs = pin.publicRefs;
+      if (!refs || restsOn.owners.some(ref => !refs.has(ref)) || restsOn.reservations.some(ref => refs.has(ref))) return false;
+      const plan = await git(host.publicRoot)(["diff", "--quiet", "--no-ext-diff", publicCommit, pin.publicCommit, "--", ...restsOn.publicPaths]);
+      if (plan.status !== 0) return false;
+      const patch = await git(pin.ops.checkoutDir)(["diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "-U0",
+        opsCommit, pin.opsCommit, "--", ...restsOn.opsPaths]);
+      return patch.status === 0 && !opsPatchCanFree(patch.stdout);
     },
     move: async (pin, apply) => await runVerb(pin, apply ? ["--apply"] : []),
     // W1-T16038: the observation parses both catalogs, so it runs in its own process like a step, never on the daemon

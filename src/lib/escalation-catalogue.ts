@@ -1970,9 +1970,13 @@ export const CLAIM_STALL_CLEARED_STEP = "dispatch.claim_stall.cleared";
 type ClaimStallCtx = { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway };
 
 /** The page's own rows, read off the event loop from the ledger union (live file and rotations). W1-T15633: through the
- *  key manifests, so only rotations holding one of `steps` are opened; a boot's page had streamed every rotation. */
+ *  key manifests, so only rotations holding one of `steps` are opened; a boot's page had streamed every rotation.
+ *  W1-T18634: every task start asks for the page markers, so those few rows are kept per archive and each archive is
+ *  opened once. A read that also asks for a common step (`run.start`, `dispatch.claim`) runs only to open a page. */
 async function claimStallRows(ctx: ClaimStallCtx, steps: readonly string[]): Promise<Array<Record<string, unknown>>> {
-  return (await ledgerRowsFor(dirname(ctx.ledgerPath), { steps: [...steps] })).rows;
+  const stateDir = dirname(ctx.ledgerPath);
+  return (await ledgerRowsFor(stateDir, { steps: [...steps] }, steps.every((step) => PAGE_MARKER_STEPS.includes(step))
+    ? { rotationLines: ledgerLineDigests(stateDir, { holder: "dispatch-pages", version: "1", steps: PAGE_MARKER_STEPS }) } : {})).rows;
 }
 
 /**
@@ -2206,11 +2210,11 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
         `W1-T14608: the newest task started at ${info.lastStartAt}, ${minutes(info.sinceLastStartMs)} ago, past the bound of ` +
         `${minutes(info.boundMs)} (${info.source}: ${bound}). For ${info.ticksWithoutStart} ticks in a row past that bound, ` +
         `${info.freeLanes} lane(s) were free and ${info.dispatchable} task(s) were dispatchable, and no task started. The newest ` +
-        `tick ended on \`${ended}\`. The daemon is live; it closes this issue when a task next starts.`,
+        `tick ended on \`${ended}\`. The ${ctx.repo} daemon is live; it closes this issue when a task next starts.`,
       options: [
         {
           label: "inspect the stalled path",
-          detail: `Read the core daemon's rows for \`${ended}\` and the branch that writes them: each tick ended there before a task started.`,
+          detail: `Read the ${ctx.repo} daemon's rows for \`${ended}\` and the branch that writes them: each tick ended there before a task started.`,
         },
         {
           label: "acknowledge and wait",
@@ -2569,6 +2573,10 @@ export function escalateReplayStranded(
 /** W1-T14611: the ledger markers of the unresolved-instance SRE lane page — one per open, one per clear. */
 export const SRE_LANE_UNRESOLVED_ESCALATED_STEP = "sre_lane.unresolved_escalated";
 export const SRE_LANE_UNRESOLVED_CLEARED_STEP = "sre_lane.unresolved_cleared";
+
+/** W1-T18634: the open and cleared markers of the pages {@link claimStallRows} serves: a few rows a week. */
+const PAGE_MARKER_STEPS: readonly string[] = [CLAIM_STALL_ESCALATED_STEP, CLAIM_STALL_CLEARED_STEP, NO_START_ESCALATED_STEP,
+  NO_START_CLEARED_STEP, SRE_LANE_UNRESOLVED_ESCALATED_STEP, SRE_LANE_UNRESOLVED_CLEARED_STEP];
 
 export interface SreLaneUnresolvedInfo {
   primary: string;

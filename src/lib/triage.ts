@@ -5,7 +5,7 @@ import { closeSync, existsSync, ftruncateSync, openSync, readFileSync, writeSync
 import { join, resolve, sep } from "node:path";
 import { shapeCommitMessage } from "./commit-message.js";
 import { loadPlan } from "./plan.js";
-import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
+import { ACCEPTANCE_PROOF_GRAMMAR, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { diffEmptyAgainstScope } from "./review.js";
 import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, feedbackHeld, instanceStateDir, readFeedbackEntry } from "./feedback.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
@@ -167,7 +167,7 @@ export function triagePrompt(
     "  PROPOSED — the ask is CLEAR and NOVEL. Edit ONLY plan files in this working directory",
     "  (NEVER src/ or test/) to add or rewire whatever the feedback calls for.",
     "  A NEW task MUST be created as its OWN SHARD at plan/tasks.d/<id>-<kebab-slug>.yaml — one task",
-    "  per file, a single-element YAML list. plan/tasks.d/W1-T278-task-id-from-plan-history.yaml is the",
+    "  per file, a single-element YAML list. Any shard already in plan/tasks.d/ is the",
     "  model for that STRUCTURE (file shape and fields) only; for `proof:` values follow the ACCEPTANCE",
     "  PROOFS rules below, which are what CI actually enforces.",
     "  NEVER append a new task to plan/tasks.yaml: 69 filings appending to one 12.5k-line file all",
@@ -206,6 +206,7 @@ export function triagePrompt(
           "  monolith AND every shard — read both, never the monolith alone.",
         ]),
     ...ACCEPTANCE_PROOF_GRAMMAR,
+    ...GUARD_CRITERION_RULES.map((line) => `  ${line}`),
     "  End your output with a line",
     "  starting exactly `PROPOSED:` with a one-line summary of what changed and why, e.g.",
     "  `PROPOSED: add W1-T200 (origin: feedback#" + entry.id + ") to cover the requested CLI flag`.",

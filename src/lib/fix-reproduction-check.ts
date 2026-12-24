@@ -2,9 +2,10 @@ import { visibleCriteria, type AcceptanceCriterion } from "./plan.js";
 import {
   execWhitelistedProofAsync, nameFilteredOutcome, narrowNameFilteredArgs, parseWhitelistedProof,
   preexistingProofHits, PROOF_DIALECT, type AsyncProofSpawner, type CriterionVerdict, type NameFilterResolution, type ProofExecutor,
-  type WhitelistedProof,
+  type SuiteRegistryTarget, type WhitelistedProof,
 } from "./review.js";
 import type { BaseProofDir, buildBaseProofDirAsync } from "./check-proof.js";
+import { registeredTestRoots } from "./target-profiles.js";
 import { BASE_REPRODUCTION_MAX_FILES, baseReproductionFiles } from "./base-reproduction.js";
 
 const SEMANTIC_DOWNGRADE_NOTE = "reviewer judged the proof non-responsive (semantic downgrade)";
@@ -19,7 +20,12 @@ export interface ReproductionTest {
   title: string;
   files: readonly string[];
   scopedFile?: string;
+  /** W1-T18552: the registered repository whose runner and test folder the proof uses; absent means core's own. */
+  target?: SuiteRegistryTarget;
 }
+
+/** The test files that hold a proof's title, looked up the way the proof's own runner scopes them. */
+type ResolveTitle = (title: string, proof: WhitelistedProof) => NameFilterResolution | Promise<NameFilterResolution>;
 
 interface ReproductionCriterion {
   index: number;
@@ -64,8 +70,9 @@ async function declaresTitle(readTestFile: ReadTestFile, file: string, title: st
 export async function reproductionCriteria(
   unmet: readonly UnmetCriterion[],
   acceptance: readonly (AcceptanceCriterion & { kind?: string })[],
-  resolveTitle: (title: string) => NameFilterResolution | Promise<NameFilterResolution>,
+  resolveTitle: ResolveTitle,
   readTestFile: ReadTestFile,
+  target?: SuiteRegistryTarget,
 ) {
   const indexed = unmet.flatMap((criterion, offset) => {
     const index = criterion.criterionIndex ?? offset + 1;
@@ -76,7 +83,8 @@ export async function reproductionCriteria(
   const noRunnableProof: number[] = [];
   for (const criterion of visible) {
     if (criterion.proof_exec !== "executed_pass" && criterion.proof_exec !== "executed_stale") continue;
-    const test = await reproductionTest(criterion.proof, resolveTitle, readTestFile);
+    const found = await reproductionTest(criterion.proof, resolveTitle, readTestFile, target);
+    const test = found && target ? { ...found, target } : found;
     if (!test) {
       noRunnableProof.push(criterion.index);
       continue;
@@ -94,18 +102,21 @@ export async function reproductionCriteria(
  *  a name filter matching nothing would read every leg as fail and hold back a valid fix. */
 async function reproductionTest(
   proof: string,
-  resolveTitle: Parameters<typeof reproductionCriteria>[2],
+  resolveTitle: ResolveTitle,
   readTestFile: ReadTestFile,
+  target: SuiteRegistryTarget | undefined,
 ): Promise<ReproductionTest | undefined> {
-  const parsed = parseWhitelistedProof(proof);
+  const parsed = parseWhitelistedProof(proof, target);
   if (parsed?.kind === "test" && PROOF_DIALECT.unitTest.prefixRe.test(proof.trim().replace(/^`+\s*/, ""))) {
-    if (!parsed.nameFiltered || parsed.runner === "vitest") {
+    if (!parsed.nameFiltered) {
       const file = parsed.args.at(-1)!;
       if (await readTestFile(file) === undefined) return undefined;
       return { proof, title: parsed.label, files: [file] };
     }
-    const resolution = await resolveTitle(parsed.label);
+    const resolution = await resolveTitle(parsed.label, parsed);
     if (resolution.status !== "resolved") return { proof, title: parsed.label, files: [] };
+    // The review already ran this title through Vitest, which joins describe names to it, so no one line need declare it.
+    if (parsed.runner === "vitest") return { proof, title: parsed.label, files: resolution.files };
     const files: string[] = [];
     for (const file of resolution.files) if (await declaresTitle(readTestFile, file, parsed.label)) files.push(file);
     return files.length > 0 ? { proof, title: parsed.label, files } : undefined;
@@ -114,11 +125,11 @@ async function reproductionTest(
   const [, , pattern, file] = parsed.args;
   if (!pattern || file === undefined || !file.startsWith("test/")) return undefined;
   const title = grepPatternTitle(pattern);
-  const scoped = parseWhitelistedProof(`unit test: ${file}`);
-  const named = title ? parseWhitelistedProof(`unit test: ${title}`) : null;
+  const scoped = parseWhitelistedProof(`unit test: ${file}`, target);
+  const named = title ? parseWhitelistedProof(`unit test: ${title}`, target) : null;
   if (scoped?.kind !== "test" || scoped.nameFiltered || scoped.runner
     || named === null || named === undefined || named.nameFiltered !== true) return undefined;
-  const resolution = await resolveTitle(title);
+  const resolution = await resolveTitle(title, named);
   if (resolution.status !== "resolved" || !resolution.files.includes(file)) return undefined;
   if (!(await declaresTitle(readTestFile, file, title))) return undefined;
   return { proof: `unit test: ${title}`, title, files: [file], scopedFile: file };
@@ -147,11 +158,11 @@ export async function reproductionLeg(
 }
 
 async function runReproductionTest(test: ReproductionTest, cwd: string, spawn: AsyncProofSpawner) {
-  const named = parseWhitelistedProof(test.proof)!;
+  const named = parseWhitelistedProof(test.proof, test.target)!;
   return reproductionLeg(named, cwd, async () => {
     if (!test.scopedFile) return execWhitelistedProofAsync(named, cwd, undefined, spawn);
     // Use the single-file setup and tally with the parsed title's literal name filter.
-    const scoped = { ...parseWhitelistedProof(`unit test: ${test.scopedFile}`)!, args: narrowNameFilteredArgs(named.args, [test.scopedFile]) };
+    const scoped = { ...parseWhitelistedProof(`unit test: ${test.scopedFile}`, test.target)!, args: narrowNameFilteredArgs(named.args, [test.scopedFile]) };
     let output = "";
     const result = await execWhitelistedProofAsync(scoped, cwd, undefined, async (...args) => {
       output = await spawn(...args);
@@ -191,7 +202,7 @@ export async function measureFixReproduction(
   const buildTree = async (revision: string) => {
     try {
       const overlay = (await io.git(cwd, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=AM",
-        revision, head, "--", "test/"])).split("\0").filter(Boolean);
+        revision, head, "--", ...registeredTestRoots()])).split("\0").filter(Boolean);
       return await io.buildTree([], cwd, { revision, overlay });
     } catch {
       return undefined; // The edited test cannot be measured against this revision.

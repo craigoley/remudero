@@ -46,7 +46,7 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { INSTALLATION_SHARE_DIVISOR_ENV, runChildInstallationEnv } from "./installation-budget-start.js";
 import { killProcessGroup } from "./worker-containment.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { keptOpsCatalogBlobsForChild } from "./ops-catalog-source.js";
+import { keptOpsCatalogBlobsForChild, OPS_CATALOG_MAX_OFFER_BYTES } from "./ops-catalog-source.js";
 import type { ReviewerCodeFreshness } from "./self-sync.js";
 import { workerSpawnRetiredBy } from "./worker.js";
 import { reviewLanePr } from "./review.js";
@@ -67,6 +67,14 @@ async function requireDetachedWorkEntry(launch: EngineChildLaunch, kind: Detache
     throw new Error(`detached-work capability unavailable: ${reasonOf(error)}`);
   });
   if (stdout.trim() !== `${DETACHED_WORK_CAPABILITY}:${kind}`) throw new Error(`detached-work capability mismatch for ${kind}`);
+}
+
+/** W1-T18279: an engine whose source carries this token reads a review spec's `recheck`. An older one would drop it and run a full review. */
+export const PROOF_RECHECK_ENGINE_TOKEN = "detached-proof-recheck-v1";
+function requireProofRecheckEngine(engineRoot: string): void {
+  if (!readFileSync(join(engineRoot, "src/lib/run-child.ts"), "utf8").includes(PROOF_RECHECK_ENGINE_TOKEN)) {
+    throw new Error("the engine predates proof re-checks in a run child");
+  }
 }
 /** BACKSTOP on how long a probe may run before it is killed: the load is seconds, so only a wedged child reaches this. */
 export const PROBE_TIMEOUT_MS = 180_000;
@@ -710,6 +718,8 @@ export interface SpawnRunChildPorts {
   /** W1-T10001: the fleet STOP/PAUSE hold, read again once the reservation admits and before the spawn. Default: the local flag files under `input.root`. */
   workerAdmissionHold?: () => { control: "STOP" | "PAUSE"; detail: string } | undefined;
   probe?: RunChildProbe;
+  /** W1-T15145: the ops catalog blobs offered a child for a task the public plan lacks; default {@link keptOpsCatalogBlobsForChild}. */
+  opsOffer?: (taskId: string) => Buffer | undefined;
   env?: NodeJS.ProcessEnv;
   clock?: () => number;
   pollMs?: number;
@@ -1012,12 +1022,21 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     engineMs = engineResolvedAt - launchStartedAt;
     const entry = (ports.launch ?? ((tree, args) => engineChildEntryArgv(tree.root, RUN_CHILD_ENTRY.name, RUN_CHILD_ENTRY.source, args, undefined, { log })))(engine, [], log);
     if (input.work) await requireDetachedWorkEntry(entry, input.work.kind);
+    if (input.work?.recheck !== undefined) requireProofRecheckEngine(engine.root);
     const entryResolvedAt = clock();
     entryMs = entryResolvedAt - engineResolvedAt;
     const admitted = await input.plan();
     // W1-T13691: a task the public plan holds never reads the ops catalog, so its child is offered nothing.
-    const offer = admitted.plan.tasks.some((task) => (task as { id?: unknown } | null)?.id === input.taskId)
-      ? undefined : keptOpsCatalogBlobsForChild(input.taskId);
+    const kept = admitted.plan.tasks.some((task) => (task as { id?: unknown } | null)?.id === input.taskId)
+      ? undefined : (ports.opsOffer ?? keptOpsCatalogBlobsForChild)(input.taskId);
+    // W1-T15145: the offer ceiling is judged here too, before the spec says a pipe is offered or any byte reaches the child.
+    // A refused offer is ledgered once with the ceiling it breached, and the child reads the catalog from GitHub as it would
+    // with no offer (W1-T14368).
+    const offer = kept && kept.length > OPS_CATALOG_MAX_OFFER_BYTES ? undefined : kept;
+    if (kept && !offer) {
+      log(RUN_CHILD_OPS_BLOBS_UNSENT_STEP, { task_id: input.taskId, run_id: runId,
+        reason: `the offer of ${kept.length} bytes is above OPS_CATALOG_MAX_OFFER_BYTES (${OPS_CATALOG_MAX_OFFER_BYTES} bytes)` });
+    }
     dir = runDir(input.stateRoot, runId);
     launch = { ...entry, argv: [...entry.argv, "--run-dir", dir] };
     log(CHILD_ENTRY_SPAWNED_STEP, childEntrySpawnedRow(RUN_CHILD_ENTRY.name, "run", launch));
@@ -1513,8 +1532,11 @@ export interface DetachedWorkChildHost {
     admittedAtMs?: number;
     /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
     noPassWhenChosen?: boolean;
+    recheck?: ProofRecheck;
     beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
   }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; abort?: () => Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
+  /** W1-T18279: `spawnReview` for a proof re-check, which `recheck` names. */
+  spawnRecheck: DetachedWorkChildHost["spawnReview"];
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` when it stays in process. */
   spawnFix: (input: {
     pr: { prNumber: number; headSha: string; taskId?: string };
@@ -1746,6 +1768,21 @@ export const DETACHED_WORK_INVENTORY: Readonly<Record<DetachedWorkKind, Detached
 
 export const DETACHED_WORK_KINDS = Object.keys(DETACHED_WORK_INVENTORY) as DetachedWorkKind[];
 
+/** W1-T18279: what a discriminate-only review reads, as the sweep chose it: the mode with its judged head, and the sweep's whole view
+ *  of the pull request. Only the fields the spec's reader checks are named here. */
+export interface ProofRecheck {
+  mode: { kind: "discriminate-only"; judgedHeadSha: string };
+  pr: { prNumber: number; prUrl: string; headSha: string };
+}
+
+function readProofRecheck(raw: unknown, work: DetachedWorkSpec): ProofRecheck | undefined {
+  const { mode, pr } = (raw ?? {}) as { mode?: Partial<ProofRecheck["mode"]> | null; pr?: Partial<ProofRecheck["pr"]> | null };
+  return work.kind === "review" && mode?.kind === "discriminate-only" &&
+    typeof mode.judgedHeadSha === "string" && /^[0-9a-f]{40}$/i.test(mode.judgedHeadSha) &&
+    typeof pr?.prUrl === "string" && pr.prNumber !== undefined && pr.prNumber === work.prNumber &&
+    pr.headSha !== undefined && pr.headSha === work.headSha ? raw as ProofRecheck : undefined;
+}
+
 /** What a work child's `spec.json` carries beside the contract's own fields: the kind and the serializable inputs of the in-process call. */
 export interface DetachedWorkSpec {
   kind: DetachedWorkKind;
@@ -1756,6 +1793,8 @@ export interface DetachedWorkSpec {
   reviewKey?: string;
   /** The fix-dispatch mutex key the child's fix holds. */
   fixKey?: string;
+  /** W1-T18279: set, the review is a proof re-check. One that cannot be read makes the whole spec malformed, never a full review. */
+  recheck?: ProofRecheck;
   inputs?: Record<string, unknown>;
 }
 
@@ -1779,6 +1818,11 @@ export function readWorkSpec(dir: string): DetachedWorkSpec | "malformed" | unde
   if (typeof w.admittedAtMs === "number" && Number.isFinite(w.admittedAtMs)) out.admittedAtMs = w.admittedAtMs;
   for (const key of ["headSha", "reviewKey", "fixKey"] as const) if (typeof w[key] === "string") out[key] = w[key] as string;
   if (typeof w.inputs === "object" && w.inputs !== null && !Array.isArray(w.inputs)) out.inputs = w.inputs as Record<string, unknown>;
+  if (w.recheck !== undefined) {
+    const recheck = readProofRecheck(w.recheck, out);
+    if (recheck === undefined) return "malformed";
+    out.recheck = recheck;
+  }
   return out;
 }
 
@@ -1993,7 +2037,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
   return {
     hosts: HOSTED_DETACHED_WORK_KINDS,
     mode,
-    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, admittedAtMs = reviewLanePr.admittedAtMs(), noPassWhenChosen, beforeLaunch }) {
+    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, admittedAtMs = reviewLanePr.admittedAtMs(), noPassWhenChosen, recheck, beforeLaunch }) {
       // W1-T11162: a plan-only filing is lint and grep proofs, so it never pays for a run child's start.
       if (pr.isPlanFiling === true) {
         log("review.placement", { pr_number: pr.prNumber, head_sha: pr.headSha, placement: "in-process", reason: "plan-only-filing" });
@@ -2001,7 +2045,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       }
       const current = mode();
       const work: DetachedWorkSpec = {
-        kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey,
+        kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, ...(recheck === undefined ? {} : { recheck }),
         ...(admittedAtMs === undefined ? {} : { admittedAtMs }),
         // W1-T16175: an older child engine reads the admission from inputs.
         inputs: { repo: input.repo, ...(reviewAttemptId !== undefined ? { reviewAttemptId } : {}),
@@ -2012,7 +2056,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
           ...(pr.excludeProviders?.length ? { excludeProviders: [...pr.excludeProviders] } : {}) },
       };
       if (current === "shadow") {
-        if (!probing) {
+        if (!probing && recheck === undefined) {
           probing = true;
           void (input.probe ?? startRunChildProbe)({
             taskId: `review-PR${pr.prNumber}`, stateRoot: input.stateRoot, repoDir: input.repoDir, root: input.root,
@@ -2033,6 +2077,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       return { runId: launch.runId, pid: launch.pid, reservationId: launch.reservationId, settled: launch.settled, acknowledge: launch.acknowledge,
         abort: () => launch.abort(), readPhase: () => readOwnedChildPhase(launch.dir, launch.runId) };
     },
+    spawnRecheck(input) { return this.spawnReview(input); },
     async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight, reviewPrecedence, beforeLaunch }) {
       // A fix has no shadow probe of its own: the review's probe already round-trips the contract. Only `on` moves it.
       if (mode() !== "on") return undefined;

@@ -7,7 +7,7 @@
  * and the same at every hour, so that quiet hours count no more than busy ones. The live verdict stands whatever the
  * shadows say; model-trial-reviews.ts scores them later.
  *
- * ADMISSION is W1-T15448's: measured Claude subscription headroom above the reserve. One head is reviewed at a time in a
+ * ADMISSION is W1-T15448's: measured Claude subscription headroom, which runs out for a comparison before live work. One head is reviewed at a time in a
  * process, so the trial never takes more than one worker's memory from live work.
  */
 import { createHash } from "node:crypto";
@@ -17,7 +17,7 @@ import { readLedgerUnionRecords } from "./ledger-union.js";
 import { MODEL_TRIAL_REVIEW_STEP } from "./model-trial-reviews.js";
 import { modelTrialActive, readModelTrialResult, readModelTrials, type ModelTrial, type ModelTrialArm } from "./model-trial.js";
 import { liveShadowPairPorts, postedLiveReviewOf, shadowAttemptIdFor, shadowPairHook, type PostedLiveReview, type ShadowPairPorts, type ShadowReviewOutcome } from "./review-shadow-pairs.js";
-import { providerEligibility } from "./worker-provider.js";
+import { comparisonEligibility } from "./worker-provider.js";
 
 /** The share of heads both models review again, by the live verdict: a failed head may prove a defect, the rarer case. */
 export const TRIAL_HEAD_SHARES: Readonly<Record<PostedLiveReview["verdict"], number>> = { FAIL: 1 / 4, PASS: 1 / 16 };
@@ -73,9 +73,9 @@ export async function pairTrialReviews(pr: { prUrl: string; headSha: string }, p
     const row = { step: MODEL_TRIAL_REVIEW_STEP, trial_id: trial.id, started_at: startedAt, pr_url: live.prUrl, head_sha: live.headSha,
       share: TRIAL_HEAD_SHARES[live.verdict], live: { provider: live.provider, model: live.model, verdict: live.verdict, criteria: live.criteria } };
     const capacity = await ports.capacity("claude");
-    const room = capacity === undefined ? undefined : providerEligibility(capacity, ports.reservePercent, ports.timing);
+    const room = capacity === undefined ? undefined : comparisonEligibility(capacity, ports.reservePercent);
     if (room === undefined || !room.eligible || room.lane !== undefined) {
-      ports.log({ ...row, outcome: "skipped", at: startedAt, reason: room === undefined ? "Claude capacity could not be read" : "no Claude subscription headroom above the reserve",
+      ports.log({ ...row, outcome: "skipped", at: startedAt, reason: room === undefined ? "Claude capacity could not be read" : "no Claude subscription headroom for a comparison beside ordinary work",
         headroom_percent: room?.headroomPercent ?? null });
       continue;
     }
@@ -87,7 +87,7 @@ export async function pairTrialReviews(pr: { prUrl: string; headSha: string }, p
       const outcome: ShadowReviewOutcome = await ports.runShadow(live, { provider: "claude", model }, attemptId).catch((error: unknown) => ({
         verdict: null, criteria: null, costUsd: null, reason: `the review could not run: ${String((error as Error)?.message ?? error)}` }));
       arms[arm] = { model, verdict: outcome.verdict, criteria: outcome.criteria, cost_usd: outcome.costUsd, review_attempt_id: attemptId,
-        ...(outcome.reason === undefined ? {} : { reason: outcome.reason }) };
+        ...(outcome.reason === undefined ? {} : { reason: outcome.reason }), ...(outcome.headMoved ? { head_moved: true } : {}) };
     }
     ports.log({ ...row, outcome: "paired", at: ports.clock.iso(), order, arms });
     taken += 1;

@@ -1,0 +1,4 @@
+# Where this repository differs from docs/fleet-standard.md on purpose. Core's daily check skips these points.
+exceptions:
+  review-source: "The operator's own review from the Mac also counts here, and it posts as a person, not as the fleet's app (ruling of 2026-12-16)."
+  live-check: "Core has no web page to test. fleet-heartbeat-watch.yml watches the running fleet instead."

@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
+import { STANDARD_SETTINGS } from "#src/lib/fleet-standard.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
   buildProjectInit,
+  projectInitSteps,
   captureBaselines,
   KNOWN_PROFILES,
   parseProfileFlag,
@@ -31,8 +38,8 @@ function fixtureInput(profile: Profile = "ts-node") {
 
 test("acceptance 1: buildProjectInit's branch-protection payload names exactly [ci-gate, remudero-review]", () => {
   const payload = buildProjectInit(fixtureInput());
-  assert.deepEqual(payload.branchProtection.required_status_checks.contexts, ["ci-gate", "remudero-review"]);
-  assert.equal(payload.branchProtection.required_status_checks.strict, true);
+  assert.deepEqual(payload.branchProtection.required_status_checks.checks.map((c) => c.context), ["ci-gate", "remudero-review"]);
+  assert.equal(payload.branchProtection.required_status_checks.strict, false);
   assert.equal(payload.branchProtection.enforce_admins, true);
   assert.equal(payload.branchProtection.required_pull_request_reviews, null);
   assert.equal(payload.branchProtection.restrictions, null);
@@ -79,6 +86,101 @@ test("acceptance 1: no live repo / no network required — buildProjectInit is a
   const a = buildProjectInit(fixtureInput());
   const b = buildProjectInit(fixtureInput());
   assert.deepEqual(a, b, "same fixture input must always produce the same output (pure, no hidden I/O)");
+});
+
+// ── W1-T18681: a new repository is set up to the fleet standard, judged by the check that core runs daily ──
+
+const LIVE_URL = "https://widget.example";
+const points = (gaps: Array<{ point: string }>) => gaps.map((g) => g.point);
+
+for (const profile of KNOWN_PROFILES) {
+  test(`W1-T18681 criterion 1: the ${profile} stack leaves open only what core or the repository itself must add`, () => {
+    for (const isPrivate of [false, true]) {
+      const payload = buildProjectInit({ ...fixtureInput(profile), isPrivate, liveUrl: LIVE_URL });
+      assert.deepEqual(points(payload.remaining), ["agent-rules", "plan", "test-folders"]);
+    }
+    assert.deepEqual(points(buildProjectInit(fixtureInput(profile)).remaining), ["live-check", "agent-rules", "plan", "test-folders"]);
+  });
+}
+
+test("W1-T18681 criterion 2: the printed settings carry every setting that the daily check reads, except the one GitHub takes separately", () => {
+  const { repositorySettings } = buildProjectInit(fixtureInput());
+  const { dependabot_security_updates: separate, ...security } = STANDARD_SETTINGS.security_and_analysis;
+  assert.deepEqual(separate, { status: "enabled" });
+  // GitHub refuses the squash message without a title.
+  assert.deepEqual(repositorySettings, { ...STANDARD_SETTINGS, squash_merge_commit_title: "COMMIT_OR_PR_TITLE", security_and_analysis: security });
+});
+
+test("W1-T18681 criterion 3: each required check is accepted from one app only", () => {
+  const { required_status_checks } = buildProjectInit(fixtureInput()).branchProtection;
+  assert.deepEqual(required_status_checks.checks, [{ context: "ci-gate", app_id: 15368 }, { context: "remudero-review", app_id: 4648213 }]);
+  // GitHub takes `checks` or the older `contexts`, never both.
+  assert.ok(!("contexts" in required_status_checks));
+});
+
+test("W1-T18681 criterion 4: a private repository scans a pull request only when dependencies or workflows change, and probes once a day", () => {
+  const triggers = (isPrivate: boolean, name: string) =>
+    (parseYaml(buildProjectInit({ ...fixtureInput(), isPrivate, liveUrl: LIVE_URL }).workflows[name]!) as { on: Record<string, any> }).on;
+  assert.equal(triggers(false, "scanners.yml").pull_request.paths, undefined);
+  assert.ok(triggers(true, "scanners.yml").pull_request.paths.includes("**/package-lock.json"));
+  assert.ok(triggers(true, "scanners.yml").pull_request.paths.includes(".github/workflows/**"));
+  for (const isPrivate of [false, true]) assert.deepEqual(triggers(isPrivate, "scanners.yml").schedule, [{ cron: "17 4 * * *" }]);
+  assert.deepEqual(triggers(false, "live-check.yml").schedule, [{ cron: "47 * * * *" }]);
+  assert.deepEqual(triggers(true, "live-check.yml").schedule, [{ cron: "47 5 * * *" }]);
+});
+
+test("W1-T18681 criterion 5: the generated live check passes on a healthy page and fails on an error or a page without a title", () => {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}live-check-`));
+  try {
+    const script = join(dir, "live-check.sh");
+    writeFileSync(script, buildProjectInit({ ...fixtureInput(), liveUrl: LIVE_URL }).configs["scripts/live-check.sh"]!);
+    // Stands in for curl: writes the page to the file after -o, prints the status, and records the address it was given.
+    writeFileSync(join(dir, "curl"), `#!/bin/sh\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && out="$2"; shift; done\necho "$1" > "${dir}/address"\nprintf '%s' "$PAGE" > "$out"\nprintf '%s' "$CODE"\n`, { mode: 0o755 });
+    const probe = (CODE: string, PAGE: string) => spawnSync("bash", [script], {
+      encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LIVE_CHECK_TRIES: "1", CODE, PAGE },
+    });
+    const healthy = probe("200", "<html><title>Widget</title></html>");
+    assert.equal(healthy.status, 0, healthy.stdout + healthy.stderr);
+    assert.equal(readFileSync(join(dir, "address"), "utf8").trim(), `${LIVE_URL}/`);
+    assert.equal(probe("500", "<title>Widget</title>").status, 1);
+    const blank = probe("200", "");
+    assert.equal(blank.status, 1);
+    assert.match(blank.stdout, /FAILED: home page \(\/\): HTTP 200 with the wrong content/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("W1-T18681 criterion 6: --private and --live-url are read, and only a plain https address is taken", () => {
+  const parse = (...extra: string[]) => parseProjectInitArgs(["widget", "--coverage-pct", "70", "--branches-pct", "60", "--mutation-pct", "50", "--dup-pct", "3", ...extra]);
+  const ok = parse("--private", "--live-url", "https://widget.example/some/page?q=1");
+  assert.ok(ok.ok);
+  assert.equal(ok.args.isPrivate, true);
+  assert.equal(ok.args.liveUrl, LIVE_URL);
+  const plain = parse();
+  assert.ok(plain.ok && plain.args.isPrivate === undefined && plain.args.liveUrl === undefined);
+  for (const bad of [["--live-url"], ["--live-url", "widget.example"], ["--live-url", "http://widget.example"], ["--live-url", "https://a$(id).example"]]) {
+    const refused = parse(...bad);
+    assert.ok(!refused.ok && /--live-url needs an https address/.test(refused.error), bad.join(" "));
+  }
+});
+
+test("W1-T18681 criterion 7: the printed steps carry the settings, the branch protection and the points of the fleet standard still open", () => {
+  const body = (out: string, call: string): Record<string, unknown> => {
+    const after = out.split(`gh api -X ${call} --input - <<'JSON'\n`)[1];
+    assert.ok(after, `no command for ${call} in:\n${out}`);
+    return JSON.parse(after.split("\nJSON")[0]!) as Record<string, unknown>;
+  };
+  const steps = projectInitSteps("acme/widget", buildProjectInit(fixtureInput()), false);
+  assert.equal(body(steps, "PATCH repos/acme/widget").squash_merge_commit_message, STANDARD_SETTINGS.squash_merge_commit_message);
+  assert.deepEqual(body(steps, "PUT repos/acme/widget/branches/main/protection").required_status_checks,
+    { strict: false, checks: [{ context: "ci-gate", app_id: 15368 }, { context: "remudero-review", app_id: 4648213 }] });
+  assert.match(steps, /PUT repos\/acme\/widget\/vulnerability-alerts\n.*PUT repos\/acme\/widget\/automated-security-fixes/);
+  assert.match(steps, /Write the files listed above into a branch of acme\/widget/);
+  assert.match(steps, /- live-check: no scheduled live-check workflow/);
+  assert.match(steps, /- test-folders: /);
+
+  const written = projectInitSteps("acme/widget", buildProjectInit({ ...fixtureInput(), liveUrl: LIVE_URL }), true);
+  assert.match(written, /Commit the written files to a branch of acme\/widget/);
+  assert.doesNotMatch(written, /- live-check: /);
 });
 
 // ── W1-T27 acceptance 2: ratchet baselines captured at onboarding are NEVER zero ─────────────────
@@ -160,7 +262,7 @@ for (const profile of KNOWN_PROFILES) {
     // Every profile still ships the profile-independent pieces.
     assert.ok(payload.configs["dependabot.yml"]?.length);
     assert.ok(payload.configs["SECURITY.md"]?.length);
-    assert.deepEqual(payload.branchProtection.required_status_checks.contexts, ["ci-gate", "remudero-review"]);
+    assert.deepEqual(payload.branchProtection.required_status_checks.checks.map((c) => c.context), ["ci-gate", "remudero-review"]);
     // The principles.yaml declares which profile it was generated for.
     const parsed = parseYaml(payload.principlesYaml) as Record<string, any>;
     assert.equal(parsed.profile, profile);

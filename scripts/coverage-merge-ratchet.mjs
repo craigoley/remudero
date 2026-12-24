@@ -258,10 +258,14 @@ export function mergeShardLineHits(summary, lcovTexts, definePlanters = []) {
   return { shardCount: lcovTexts.length, rescuedLines, rescuedHits };
 }
 
-function readCoverageSource(file, limit = Infinity) {
+function readCoverageBytes(file, limit = Infinity) {
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.size > limit) throw new Error(`${file} exceeds its coverage file byte bound or is not regular`);
-  return readCoverageChunkBytes(file, stat.size, limit).toString('utf8');
+  return readCoverageChunkBytes(file, stat.size, limit);
+}
+
+function readCoverageSource(file, limit = Infinity) {
+  return readCoverageBytes(file, limit).toString('utf8');
 }
 
 /**
@@ -962,9 +966,10 @@ function firstDefineTexts(files) {
   const texts = new Map();
   const coverage = newTestCoverage(loadTestCoverage(), { cwd: process.cwd(), excludeGlobs: ['test/**'], includeGlobs: undefined, sourceMaps: true });
   for (const file of files) {
-    const source = readCoverageSource(file);
-    if (!source.includes('%3Cdefine:') && !source.includes('<define:')) continue;
-    const report = JSON.parse(source);
+    // W1-T17938: searched as bytes. Few reports hold such a source, and decoding each one costs several times the read.
+    const bytes = readCoverageBytes(file);
+    if (!bytes.includes('%3Cdefine:') && !bytes.includes('<define:')) continue;
+    const report = JSON.parse(bytes.toString('utf8'));
     for (const { url } of retainDescribedScripts(report.result ?? [], report['source-map-cache'], { droppedRepeatInstances: 0 })) {
       const { sources = [], sourcesContent = [] } = report['source-map-cache']?.[url]?.data ?? {};
       if (coverage.shouldSkipFileCoverage(url)) continue;

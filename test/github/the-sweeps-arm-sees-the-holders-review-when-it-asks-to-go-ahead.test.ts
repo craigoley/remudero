@@ -18,17 +18,17 @@ const SHARED = "src/run-task.ts";
 const NOW = Date.parse("2026-12-22T23:53:00Z");
 const MIN = 60_000;
 const iso = (at: number): string => new Date(at).toISOString();
-const posted = (prUrl: string, head: string, at: number, state = "success"): Row =>
-  ({ step: "review.posted", ts: iso(at), pr_url: prUrl, head_sha: head, state, capped: false, plan_only: false });
+const posted = (prUrl: string, head: string, at: number): Row =>
+  ({ step: "review.posted", ts: iso(at), pr_url: prUrl, head_sha: head, state: "success", capped: false, plan_only: false });
 
 /** The holder passed at OLD, main changed the shared file, and its refreshed head has no review yet. */
-function ledger(holderState = "success"): Row[] {
+function ledger(): Row[] {
   const laps = Array.from({ length: OWN_FILES_HOLD_MIN_LAPS }, (_, i) => {
     const at = NOW - (i + 2) * 120 * MIN;
     return [{ ts: iso(at), step: "automerge.direct_merge_updated", pr_url: pr(21000 + i), prior_head_sha: OLD },
       { ts: iso(at + 60 * MIN), step: "automerge.armed", pr_url: pr(21000 + i) }];
   }).flat().sort((a, b) => a.ts.localeCompare(b.ts));
-  return [...laps, posted(HOLDER, OLD, NOW - 45 * MIN, holderState),
+  return [...laps, posted(HOLDER, OLD, NOW - 45 * MIN),
     { ts: iso(NOW - 38 * MIN), step: "automerge.direct_merge_updated", pr_url: HOLDER, prior_head_sha: OLD,
       reason: "main_changed_own_files", own_files_cause: "overlap", own_files: [SHARED] },
     posted(READY, HEAD, NOW - 27 * MIN)];
@@ -56,9 +56,9 @@ test("W1-T18043 criterion 1: the sweep's arm lets a ready pull request go ahead 
   assert.deepEqual(calls, ["merge"]);
 });
 
-test("W1-T18043 criterion 2: invariant:unpassed-holder-keeps-its-files — a holder whose earlier head failed its review is not passed", (t) => {
+test("W1-T18043 criterion 2: invariant:passed-holder-keeps-its-files — a holder whose refreshed head passed its review goes first", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: NOW });
-  const { result, calls } = arm(ledger("failure"));
+  const { result, calls } = arm([...ledger(), posted(HOLDER, HEAD, NOW - 20 * MIN)]);
   assert.equal(result.directMergePreflight?.ownFilesHeldBy, HOLDER);
   assert.deepEqual(calls, []);
 });

@@ -1091,6 +1091,13 @@ const reportedUnknownKeys = new Set<string>();
  * own table is remembered: a worker checkout's path is short-lived, also when the checkout is inside the install root.
  */
 export function loadMounts(path: string, opts: MountsOptions = {}, ownTree: string = OWN_TREE): Mounts {
+  return loadMountsNamingUnknownKeys(path, opts, ownTree).mounts;
+}
+
+/** W1-T18467: {@link loadMounts}, which also tells the caller the keys of the table at `path` that this code does not know. */
+export function loadMountsNamingUnknownKeys(
+  path: string, opts: MountsOptions = {}, ownTree: string = OWN_TREE,
+): { mounts: Mounts; unknownKeys: string[] } {
   let raw: unknown;
   try {
     raw = parseYaml(readFileSync(path, "utf8"));
@@ -1103,7 +1110,7 @@ export function loadMounts(path: string, opts: MountsOptions = {}, ownTree: stri
   const file = realFile(path);
   if (keys.length === 0) {
     if (file === realFile(mountsPath(ownTree))) understoodTables.set(file, raw);
-    return mounts;
+    return { mounts, unknownKeys: keys };
   }
   const understood = understoodTables.get(file);
   const report = JSON.stringify([file, keys]);
@@ -1111,7 +1118,7 @@ export function loadMounts(path: string, opts: MountsOptions = {}, ownTree: stri
     reportedUnknownKeys.add(report);
     console.error(JSON.stringify({ event: "mounts.newer_than_code", path, keys, kept: understood !== undefined }));
   }
-  return understood === undefined ? mounts : validateMounts(understood, opts);
+  return { mounts: understood === undefined ? mounts : validateMounts(understood, opts), unknownKeys: keys };
 }
 
 /**

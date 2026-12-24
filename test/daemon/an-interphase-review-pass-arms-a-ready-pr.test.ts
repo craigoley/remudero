@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { lightPassArmAdmitted, lightPassFixAdmitted, type LightPassScope } from "#src/lib/daemon.js";
+import { lightPassArmAdmitted, lightPassFixAdmitted, type LightPassScope, type RestartAdmission } from "#src/lib/daemon.js";
 import {
   CODE_SCANNING_FIX_STEP,
   decideSweepArm,
@@ -143,8 +143,25 @@ test("the interphase-review pass arms a ready code PR through the guarded path",
   } finally { f.cleanup(); }
 });
 
-test("pause drain boot and idle passes hold arms while an ordinary pass arms", async () => {
-  for (const scope of ["pause", "drain", "boot", "idle"] as const satisfies readonly LightPassScopeName[]) {
+test("W1-T18718 criterion 1: the boot pass and a container recycle's pass arm a ready PR through the guarded path", async () => {
+  const recycleWait: RestartAdmission = Object.assign(() => false, { recycleWait: true as const });
+  for (const scope of [{ reviewOnly: true, scope: "boot" }, { reviewOnly: true, scope: "pause", admit: recycleWait }] as const) {
+    assert.equal(lightPassArmAdmitted(scope), true, scope.scope);
+    const ready = readyPr(1151015);
+    const held = readyPr(1151016);
+    const f = fixture([ready, held], { liveHead: (p) => p.prNumber === held.prNumber ? "head-pushed" : p.headSha });
+    try {
+      await f.hook(scope);
+      assert.deepEqual(f.armed, [{ pr: 1151015, head: "head-1151015" }], `${scope.scope} arms the ready head, and not one that moved`);
+      assert.equal(f.disposed(1151015)?.light_pass_scope, scope.scope);
+      assert.deepEqual(f.updates, [], "arming refreshes nothing");
+      assert.deepEqual(f.fixes, []);
+    } finally { f.cleanup(); }
+  }
+});
+
+test("W1-T18718 criterion 4: invariant:an-operators-pause-merges-nothing: its passes, drain and idle hold arms while an ordinary pass arms", async () => {
+  for (const scope of ["pause", "drain", "idle"] as const satisfies readonly LightPassScopeName[]) {
     assert.equal(lightPassArmAdmitted({ reviewOnly: true, scope }), false, scope);
     const f = fixture([readyPr(1151011)]);
     try {
@@ -221,7 +238,7 @@ test("interphase pass holds compare and refresh-selected heads without update-br
   const waiting = readyPr(1151033);
   const clean = readyPr(1151034);
   const ownOnly = readyPr(1151035); // W1-T18065: main changed only this PR's own file, so the merge step judges it
-  const BESIDE = [{ filename: FILE }, { filename: ".github/workflows/ci.yml" }];
+  const BESIDE = [{ filename: FILE }, { filename: "package.json" }];
   const f = fixture([unreadable, overlapping, waiting, clean, ownOnly], {
     compare: (n) => n === unreadable.prNumber ? new Error("compare: HTTP 502")
       : n === overlapping.prNumber ? { ahead_by: 2, files: BESIDE }

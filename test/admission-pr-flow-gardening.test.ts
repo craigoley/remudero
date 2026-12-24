@@ -288,7 +288,9 @@ test("W1-T7756 production: both registered gardens use the bounded corpus withou
       await pass();
     }
     assert.equal(logs.filter(step => step === flow.ADMISSION_FLOW_STEP).length, 2);
-    const calls = shim.calls();
+    const listings = shim.calls().filter(call => call.startsWith("api installation/repositories?"));
+    assert.equal(listings.length, 1, "the self flow pass asks once which private repositories to count Actions minutes for (W1-T18358)");
+    const calls = shim.calls().filter(call => !listings.includes(call));
     assert.equal(calls.length, 3, "flow adds one batched open-queue census beside the two admission reads");
     assert.equal(calls.filter(call => call.includes("pullRequests(states:OPEN,first:100")).length, 1,
       "the queue census stays one GraphQL read, not one read per PR");

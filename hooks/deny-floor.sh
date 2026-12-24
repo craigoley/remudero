@@ -854,7 +854,7 @@ ft_check() {  # deny unless tool $1's target $2 is inside the worktree or an all
       proj="$(ft_canon "$HOME/.claude/projects/$slug")" && ft_under "$real" "$proj" && ok=1
     done
   fi
-  [ "$ok" -eq 1 ] || deny "$tool outside the assigned worktree ($target resolves to $real; worktree $ft_root, W1-T5016, W1-T5354) — file tools stay inside the worktree, and scratch goes under ${TMPDIR:-/tmp}"
+  [ "$ok" -eq 1 ] || deny "$tool outside the assigned worktree ($target resolves to $real; worktree $ft_root, W1-T5016, W1-T5354) — file tools stay inside the worktree. Look there instead: name a path under it, or give Grep and Glob no path to search all of it. Scratch goes under ${TMPDIR:-/tmp}"
 }
 if [ "$confine_file_tools" -eq 1 ]; then
   if [ "$have_jq" -eq 0 ]; then

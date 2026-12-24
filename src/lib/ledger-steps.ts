@@ -161,9 +161,9 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "model_trial.build_pair",
-    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them.",
+    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them. skipped: no copy was scored; kind says why (repeat: the task already has its pair; seal: the copies could not see what it needs; quota or memory: no room, with the measured figures; fault: an error) and reason says it in words.",
     writer: ["runTrialBuildPair"],
-    outcomes: ["paired"],
+    outcomes: ["paired", "skipped"],
   },
   {
     step: "routing.policy.estimate",
@@ -185,7 +185,7 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "host_cleanup.disk_relief",
-    meaning: "A watched host disk was at least 80% used, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives what each step freed, for the Codex databases also the room left inside the files, any step that failed or folder it could not read, and whether every short disk was relieved.",
+    meaning: "A watched host disk was at least 76% used, or a cleanup had left it at 75% or more, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives what each step freed, for the Codex databases also the room left inside the files, any step that failed or folder it could not read, and whether every short disk was relieved.",
     writer: ["scripts/disk-relief.mjs main"],
     outcomes: ["relieved", "still-short"],
   },
@@ -675,6 +675,68 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["configured", "unconfigured"],
   },
   {
+    step: "actions_minutes.report",
+    meaning: "The self flow pass counted what the private repositories spend on GitHub Actions, in standard Linux minutes: the month " +
+      "so far, the last 24 hours, the projected month and the largest jobs. It is a count from workflow runs, not the bill. " +
+      "`unread_slots` above zero means the month so far is a floor. `over` also makes machine notes gather longer.",
+    writer: ["runActionsMinutesPass"],
+    outcomes: ["over", "within"],
+  },
+  {
+    step: "actions_minutes.job_grew",
+    meaning: "One or more jobs of a private repository cost at least twice their usual share, and at least 100 standard minutes a day " +
+      "more. The jobs go to triage as one incident, unless one is open or was handed over within seven days.",
+    writer: ["handOffGrowth"],
+    outcomes: ["handed-off", "already-open"],
+  },
+  {
+    step: "actions_minutes.notice",
+    meaning: "The one notice that the included GitHub Actions minutes run out was raised, with the run-out day, or closed because the " +
+      "month recovered or a new one began.",
+    writer: ["settleNotice"],
+    outcomes: ["raised", "closed"],
+  },
+  {
+    step: "actions_minutes.unread",
+    meaning: "A private repository's workflow runs could not be read in full. It files nothing this pass and is tried again within the hour.",
+    writer: ["runActionsMinutesPass"],
+    outcomes: ["unread"],
+  },
+  {
+    step: "actions_minutes.failed",
+    meaning: "The count itself failed: `state` is a damaged count file, which is counted anew, and `pass` is a pass that threw. " +
+      "The flow report was written before it.",
+    writer: ["runActionsMinutesPass", "flowGardenPass"],
+    outcomes: ["state", "pass"],
+  },
+  {
+    step: "fleet_standard.report",
+    meaning: "The self flow pass compared every live registered repository with docs/fleet-standard.md. It names each repository's " +
+      "gaps, what GitHub did not show (`unknown`, never a gap) and the points it excepts on purpose.",
+    writer: ["runFleetStandardPass"],
+    outcomes: ["met", "gaps"],
+  },
+  {
+    step: "fleet_standard.unread",
+    meaning: "A registered repository could not be read. Its earlier gaps stand, and it is tried again within the hour.",
+    writer: ["runFleetStandardPass"],
+    outcomes: ["unread"],
+  },
+  {
+    step: "fleet_standard.notice",
+    meaning: "The one notice that lists every gap was raised, or closed because no gap is left or a newer list replaces it. " +
+      "`undelivered`: the open notices could not be read, so it is raised again within the hour.",
+    writer: ["runFleetStandardPass"],
+    outcomes: ["raised", "closed", "undelivered"],
+  },
+  {
+    step: "fleet_standard.failed",
+    meaning: "The check itself failed: `state` is a damaged state file, which is started anew, and `pass` is a pass that threw, " +
+      "for example on a registry it could not parse.",
+    writer: ["runFleetStandardPass", "flowGardenPass"],
+    outcomes: ["state", "pass"],
+  },
+  {
     step: "flow.open_repair_ages",
     meaning:
       "The daily flow pass read the open pull requests whose checks are red or whose branch conflicts. " +
@@ -790,10 +852,10 @@ const SEED_ROWS: readonly SeedRow[] = [
     meaning:
       "A new fix round (lane \"fix\") or build lane (lane \"build\") did not start, because the review width " +
       "was held by a shortage of host workers, CPU or memory (`width_reason`) and a green head had waited for review longer than one sweep cadence. " +
-      "One row per held spell: `waiting_heads` names the heads that waited and `oldest_wait_ms` the longest wait. " +
+      "One row starts each held spell, and a spell that lasts writes another every ten minutes with `held_ms`: `waiting_heads` names the heads that waited and `oldest_wait_ms` the longest wait. " +
       "No running worker is stopped and the budget is unchanged; the held work starts once no such head waits. " +
       "`hold: \"review-room\"` marks a build that would have taken a worker the waiting reviews want: `reviews_wanted` and " +
-      "`other_workers` of `host_worker_budget` are the counts it was held on.",
+      "`other_workers` of `host_worker_budget` are the counts it was held on, and `reviews_starting` the reviews with a lane that had not begun.",
     writer: ["decideReviewPrecedence", "reviewRoomHold"],
     outcomes: ["fix", "build"],
   },
@@ -924,7 +986,8 @@ const SEED_ROWS: readonly SeedRow[] = [
     // W1-T14036: one row per proof execution of a review, so the proof phase's time is measurable.
     step: "review.proof_execution",
     meaning:
-      "One proof execution of a review's proof phase, on a checkout the reviewer cut. Fields: `phase` (shared with " +
+      "One proof execution of a review's proof phase, on a checkout the reviewer cut, under that review's run id. " +
+      "Fields: `pr_url`, `phase` (shared with " +
       "the phase's review.proof_phase row), `fold`, `side` (head or base), `kind` (test or grep), `proof`, `checkout`, " +
       "`run_ms` (the run without the install wait), `install_ms` (the wait on a dependency install, 0 when the checkout " +
       "was already primed), `start_load` (the host load at its start), `slots` (how many executions of the fold could " +
@@ -936,11 +999,22 @@ const SEED_ROWS: readonly SeedRow[] = [
     // W1-T14036: one row per proof phase of a review.
     step: "review.proof_phase",
     meaning:
-      "The end of one review's proof phase, on a checkout the reviewer cut. Fields: `phase`, `outcome` (converged, " +
+      "The end of one review's proof phase, on a checkout the reviewer cut, under that review's run id. Fields: " +
+      "`pr_url`, `phase`, `outcome` (converged, " +
       "or not_converged when the folds ran out), `folds`, `executions`, `max_slots` and `total_ms`, the phase's " +
       "whole time. Nothing decides on it.",
     writer: ["proofPhaseRecorder"],
     outcomes: ["converged", "not_converged"],
+  },
+  {
+    // W1-T18472: the base run of a new test that never reached the merge-base checkout says nothing about the change.
+    step: "review.base_tests_not_copied",
+    meaning:
+      "A review's merge-base checkout lacks a new test that a proof names, so that proof's base run cannot find it. " +
+      "Fields: `head_sha`, `pr_number` and `tests`, one `file`, `title` and `why` each (the file is under no test folder " +
+      "registered in contracts/target-profiles.json, or its copy failed). Nothing decides on it.",
+    writer: ["reviewCommand"],
+    outcomes: ["not_copied"],
   },
   {
     // W1-T14987: a serve handoff the spacing would have held ran at once, because a merge changed only serve's own code.

@@ -2355,11 +2355,20 @@ jobs:
             echo "W1-T6107: no impact map is fetched for a ${GITHUB_EVENT_NAME} ${CLASS} diff (the shadow selector runs on SOURCE pull requests)."
             exit 0
           fi
+          # W1-T18703: each shard places the executed suites by itself, so all must read ONE map: with two, a suite could be
+          # placed on no shard. The newest nightly that ended before THIS run was created is the same answer in every shard
+          # and every retry. A read that fails names no map, never another night's.
+          MAP_RUN=""
+          STARTED="$(gh api "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at 2>/dev/null || true)"
           RUNS="$(gh run list --workflow coverage-nightly.yml --branch main --status completed --limit 5 \
-            --json databaseId --jq '.[].databaseId' 2>/dev/null || true)"
+            --json databaseId,updatedAt --jq ".[] | select(.updatedAt < \"${STARTED}\") | .databaseId" 2>/dev/null || true)"
           for RUN in $RUNS; do
-            if gh run download "$RUN" -n test-impact-map -D "$MAP_DIR" 2>/dev/null && [ -s "$MAP_DIR/test-impact-map.json" ]; then
-              echo "W1-T6107: the shadow selector reads coverage-nightly run ${RUN}'s impact map."
+            HELD="$(gh api "repos/${GH_REPO}/actions/runs/${RUN}/artifacts?name=test-impact-map" --jq '[.artifacts[] | select(.expired | not)] | length' 2>/dev/null || true)"
+            if [ "$HELD" != "0" ]; then MAP_RUN="${HELD:+$RUN}"; break; fi
+          done
+          for ATTEMPT in 1 2; do
+            if [ -n "$MAP_RUN" ] && gh run download "$MAP_RUN" -n test-impact-map -D "$MAP_DIR" 2>/dev/null && [ -s "$MAP_DIR/test-impact-map.json" ]; then
+              echo "W1-T6107: the shadow selector reads coverage-nightly run ${MAP_RUN}'s impact map."
               exit 0
             fi
           done
@@ -2463,9 +2472,23 @@ jobs:
               writeFileSync(outPath, narrow.length === 0 ? "full\n" : narrow.join("\n") + "\n");
               console.log("W1-T5705: live coverage selection -> " + (narrow.length === 0 ? "FULL: " + (sel.reasons[0] ?? "no narrow set") : narrow.length + " narrow suite(s)"));
             ' changed-files.txt "${RUNNER_TEMP}/affected.diff" coverage-narrow-suites.txt || echo "full" > coverage-narrow-suites.txt
+            : > coverage-executed-suites.txt
+            : > coverage-shard-selection.log
+            # W1-T18629: also run the suites last night's map saw execute the changed code. W1-T18703: they are placed around
+            # the short selection, so a shard that has no map can lose only its own additions.
+            if [ "$(head -n 1 coverage-narrow-suites.txt 2>/dev/null || true)" != "full" ] && [ -s "${RUNNER_TEMP}/impact-map/test-impact-map.json" ]; then
+              node --import tsx scripts/select-executed-suites.mjs --changed-files changed-files.txt --selected coverage-narrow-suites.txt \
+                --impact-map "${RUNNER_TEMP}/impact-map/test-impact-map.json" > coverage-executed-suites.txt 2>> coverage-shard-selection.log || {
+                : > coverage-executed-suites.txt
+                echo "W1-T18629: the executed suites could not be read; this shard runs its short selection alone."
+              }
+            fi
+            # W1-T18703: a short run weighs its split as a full one does: instrumented durations from recent runs, three files at once.
             if [ "$(head -n 1 coverage-narrow-suites.txt 2>/dev/null || true)" != "full" ] \
               && node scripts/test-tier-manifest.mjs --select-candidates coverage-narrow-suites.txt --shard ${{ matrix.shard }}/24 --base HEAD^1 \
-                > coverage-test-files.txt 2> coverage-shard-selection.log && grep -q . coverage-test-files.txt; then
+                --also coverage-executed-suites.txt --instrumented-manifest scripts/test-tier-coverage-manifest.json \
+                --snapshot coverage/ledger-snapshot.manifest --workers 3 --resolved-ledger coverage/ledger-choice.json \
+                > coverage-test-files.txt 2>> coverage-shard-selection.log && grep -q . coverage-test-files.txt; then
               SELECTION="narrow"
             else
               cat coverage-shard-selection.log 2>/dev/null || true

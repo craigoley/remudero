@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { updateProposalRegistry, type EvidenceAnchor, type Proposal, type UpdateProposalRegistryOpts } from "./inbox.js";
+import { loadProposalRegistry, ProposalRegistryBusyError, updateProposalRegistry, type EvidenceAnchor, type Proposal, type UpdateProposalRegistryOpts } from "./inbox.js";
 
 /**
  * lib/board-review.ts — W1-T2304: the rung whose UNIT is the whole open board, not one PR.
@@ -550,6 +550,19 @@ export interface ReconcileBoardReviewResult {
   /** Same rows as {@link retiredProposalIds}, each paired with why it left — the loud-not-silent
    *  observability this task's design (iv) requires. */
   retired: RetiredBoardReviewProposal[];
+  /** Why this pass retired nothing although a row was due: another writer held the registry lock. */
+  deferred?: string;
+}
+
+/** W1-T9941: the default writer takes the registry lock only for a real change. This pass runs on every check, and
+ *  almost every one has nothing to retire. `update` runs again under the lock, on the population read there. */
+const updateRegistryOnlyForAChange: NonNullable<ReconcileBoardReviewOpts["updateRegistry"]> = (registryPath, update, opts) =>
+  update(loadProposalRegistry(registryPath)) === null ? null : updateProposalRegistry(registryPath, update, opts);
+
+/** The two ways `updateProposalRegistry` says a live writer holds the lock. */
+function isRegistryLockContention(error: unknown): error is Error {
+  if (error instanceof ProposalRegistryBusyError) return true;
+  return error instanceof Error && error.message.startsWith("updateProposalRegistry: timed out after ");
 }
 
 /**
@@ -563,11 +576,11 @@ export function reconcileBoardReviewReferents(opts: ReconcileBoardReviewOpts): R
   // `[]` on any outage) — never read as "every referent resolved". No items, no registry touch.
   if (opts.items.length === 0) return { retiredProposalIds: [], retired: [] };
 
-  const updateRegistry = opts.updateRegistry ?? updateProposalRegistry;
+  const updateRegistry = opts.updateRegistry ?? updateRegistryOnlyForAChange;
   const liveIds = new Set(opts.items.map((it) => it.id));
   let retired: RetiredBoardReviewProposal[] = [];
 
-  updateRegistry(opts.registryPath, (current) => {
+  const retireGone = (current: Proposal[]): Proposal[] | null => {
     const survivors: Proposal[] = [];
     const removed: RetiredBoardReviewProposal[] = [];
     for (const p of current) {
@@ -581,10 +594,20 @@ export function reconcileBoardReviewReferents(opts: ReconcileBoardReviewOpts): R
         survivors.push(p);
       }
     }
+    retired = removed; // assigned before the early return, so a later run of this closure replaces an earlier one
     if (removed.length === 0) return null; // nothing changed — updateRegistry skips the write
-    retired = removed;
     return survivors;
-  });
+  };
+
+  try {
+    updateRegistry(opts.registryPath, retireGone);
+  } catch (error) {
+    if (!isRegistryLockContention(error)) throw error;
+    // Retirement is idempotent and runs on every check, so the next one does it. Throwing here would discard the
+    // tick's cadence decision too (W1-T9941).
+    console.error(`board-review: retirement deferred to the next check: ${error.message}`);
+    return { retiredProposalIds: [], retired: [], deferred: error.message };
+  }
 
   return { retiredProposalIds: retired.map((r) => r.id), retired };
 }

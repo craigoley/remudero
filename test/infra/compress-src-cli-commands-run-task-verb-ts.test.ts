@@ -49,3 +49,30 @@ test("W1-T10888: comment compression preserves executable code", (t) => {
   assert.ok(actual.commentLines < base.commentLines, "comment lines decrease from the PR base");
   assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease from the PR base");
 });
+
+// W1-T18492: this pin predates the task; compressionPinBase arms on the added proof title.
+function w1T18492Snapshots() {
+  const path = "src/cli/commands/run-task-verb.ts";
+  const before = compressionPinBase(path, import.meta.url);
+  if (before === undefined) return undefined;
+  return { base: snapshot(before), actual: snapshot(readFileSync(join(REPO_ROOT, path), "utf8")) };
+}
+
+test("W1-T18492: the compressed file keeps its executable tokens", () => {
+  const pair = w1T18492Snapshots();
+  if (pair === undefined) return;
+  assertSameTokens(pair.actual.tokens, pair.base.tokens, "all executable tokens survive compression");
+  assert.equal(pair.actual.syntaxDigest, pair.base.syntaxDigest, "syntax and automatic semicolon insertion survive");
+});
+
+test("W1-T18492: comment compression preserves executable code", (t) => {
+  const pair = w1T18492Snapshots();
+  if (pair === undefined) return;
+  const { base, actual } = pair;
+  t.diagnostic(`comments: ${base.commentLines} -> ${actual.commentLines} lines; ` +
+    `${base.commentBytes} -> ${actual.commentBytes} bytes`);
+  assertSameTokens(actual.tokens, base.tokens, "all executable tokens survive compression");
+  assert.equal(actual.syntaxDigest, base.syntaxDigest, "syntax and automatic semicolon insertion survive");
+  assert.ok(actual.commentLines < base.commentLines, "comment lines decrease");
+  assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease");
+});

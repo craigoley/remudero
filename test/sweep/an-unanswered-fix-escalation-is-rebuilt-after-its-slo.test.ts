@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import type { IssueGateway, OpenIssue } from "#src/lib/escalate.js";
+import { PARKED_PR_REMEDY_STEP, type ParkedPrHost } from "#src/lib/parked-pr-remedy.js";
 import type { Plan } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { buildSweepEffects, HELD_ESCALATION_SLO_MS, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
@@ -76,6 +77,11 @@ function fixture(t: { after: (fn: () => void) => void }, heldForMs: number, cloc
       judged.push(String(input.parkedReason));
       return { verdict: "change-approach", reason: "the same round stood down twice", approach: "publish the proof through the PR body" };
     }),
+    withRebuildCloseFence: async (_pr, _head, writeNote, close) => {
+      if (!writeNote()) return { closed: false };
+      await close();
+      return { closed: true };
+    },
     readTaskContractRevision: () => "contract-A",
     arm: () => { calls.push("arm"); },
     close: (candidate) => { calls.push("close"); closed.add(candidate.prNumber); },
@@ -96,7 +102,7 @@ function fixture(t: { after: (fn: () => void) => void }, heldForMs: number, cloc
     priorStrikes: 1, autoMergeArmed: false, lastActivityAt: stamp(-heldForMs),
     body: `Builds the remedy.\n\nRemudero-Task: ${TASK}\n`,
   };
-  return { rows, calls, judged, logged, effects, pr, sweep: () => runSweep([pr], deps) };
+  return { rows, calls, judged, logged, effects, pr, open, deps, sweep: () => runSweep([pr], deps) };
 }
 
 test("an unanswered fix-lane escalation past its SLO is judged, closed and requeued with the hold in its note", async (t) => {
@@ -108,8 +114,9 @@ test("an unanswered fix-lane escalation past its SLO is judged, closed and reque
   assert.ok(f.rows.some(r => r.step === "sweep.strike_ladder.requeued" && r.pr_number === PR), "the task is requeued");
   assert.equal(f.judged.length, 1, "the fix-progress judge decides before the close");
   assert.match(f.judged[0]!, /held on an unanswered escalation: fix stood down at rung\.needs_design/);
-  const notes = f.effects.strikeLadder!.readNotes(TASK);
-  assert.equal(notes.length, 1);
+  const all = f.effects.strikeLadder!.readNotes(TASK);
+  assert.deepEqual(all.map(note => note.author), ["strike-ladder-pending", "strike-ladder"]);
+  const notes = all.filter(note => note.author === "strike-ladder");
   assert.match(notes[0]!.note, /Unanswered escalation it was held on: fix stood down at rung\.needs_design/);
   assert.ok(notes[0]!.note.includes(HOLD_REASON), "the next build reads why the last one stopped");
   assert.match(notes[0]!.note, /approach: publish the proof through the PR body/);
@@ -158,4 +165,65 @@ test("a ladder that holds past the SLO escalates once, records why, and never es
   const second = f.rows.findLast(r => r.step === "sweep.disposed" && r.pr_number === PR)!;
   assert.equal(second.acted, false);
   assert.match(String(second.stand_down_reason), /escalated once for this head .*; ladder: /);
+});
+
+// W1-T18607. The fix lane asked a person about a merge conflict it may not resolve (core #23625's was in src/lib/review.ts).
+const CONFLICT_ISSUE = "https://github.com/acme/remudero/issues/90";
+
+function conflictFixture(t: { after: (fn: () => void) => void }, heldForMs: number, cause = "conflict") {
+  const f = fixture(t, heldForMs);
+  Object.assign(f.pr, { reviewState: "none", unmetCriteria: [], mergeState: "dirty", mergeable: false,
+    mergeConflict: { base: "main", baseSha: "b".repeat(40), oursIntent: "ours", theirsIntent: "theirs",
+      files: [{ path: "src/lib/review.ts", oursDeleted: 1, theirsDeleted: 1 }] } });
+  f.open.push({ number: 90, url: CONFLICT_ISSUE, title: `[BLOCKED] ${TASK}`,
+    body: `**Task:** ${TASK}\n**Class:** BLOCKED\n${f.pr.prUrl}\n**Head:** ${HEAD}\n**Cause:** ${cause}\n` });
+  Object.assign(f.rows[0]!, { disposition: "conflicted" });
+  Object.assign(f.rows[1]!, { mode: "merge-conflict" });
+  Object.assign(f.rows[2]!, { site: "rung.strike",
+    reason: `a needs-human escalation for this exact (task, PR, head ${HEAD}, cause) is ALREADY OPEN and awaiting a human (${CONFLICT_ISSUE})` });
+  f.deps.readOpenEscalations = async () => f.open;
+  return f;
+}
+
+const parkedHost = (calls: string[]): ParkedPrHost => ({
+  planFilingTarget: { owner: "acme", repo: "remudero", checkoutDir: "/unused" },
+  readTaskShard: async () => ({ outcome: "refused", reason: "task-absent" }), reserveTaskId: () => "W1-T910661",
+  landTaskFiles: async () => ({ prUrl: "https://github.com/acme/remudero/pull/99" }), closePr: async () => { calls.push("parked-close"); },
+});
+
+test("W1-T18607 criterion 1: a merge conflict nobody answered for six hours is closed and its task is queued again", async (t) => {
+  const f = conflictFixture(t, HELD_ESCALATION_SLO_MS + 10 * MIN);
+  await f.sweep();
+  assert.deepEqual(f.calls, ["close"], "the ladder rebuilds; no fix round and no second question");
+  assert.ok(f.rows.some(r => r.step === "sweep.strike_ladder.requeued" && r.pr_number === PR), "the task is requeued");
+  assert.match(f.judged[0]!, /held on an unanswered escalation: fix stood down on an already-open needs-human escalation/);
+  assert.equal(f.effects.strikeLadder!.readNotes(TASK).filter(note => note.author === "strike-ladder").length, 1, "the next build reads why the last one stopped");
+});
+
+test("W1-T18607 criterion 2: the parked-PR remedy never sends an unanswered merge conflict to a review", async (t) => {
+  const f = conflictFixture(t, HELD_ESCALATION_SLO_MS + 10 * MIN);
+  f.deps.parkedPr = parkedHost(f.calls);
+  await f.sweep();
+  assert.deepEqual(f.calls, ["close"]);
+  assert.equal(f.rows.some(r => r.step === PARKED_PR_REMEDY_STEP), false, "no fix-on-pr remedy is recorded for the conflict");
+});
+
+test("W1-T18607 criterion 3: a merge conflict asked about for less than six hours is not closed", async (t) => {
+  const f = conflictFixture(t, HELD_ESCALATION_SLO_MS - 10 * MIN);
+  await f.sweep();
+  assert.equal(f.calls.includes("close"), false);
+  assert.equal(f.judged.length, 0, "no judge is asked about a rebuild");
+});
+
+test("W1-T18607 criterion 4: an open question about something other than the conflict never closes a conflicting pull request", async (t) => {
+  const f = conflictFixture(t, HELD_ESCALATION_SLO_MS + 10 * MIN, "review");
+  await f.sweep();
+  assert.deepEqual(f.calls, ["fix"], "the conflict still gets its own round");
+});
+
+test("W1-T18607 criterion 5: a person's answer that no round has used yet keeps the pull request open", async (t) => {
+  const f = conflictFixture(t, HELD_ESCALATION_SLO_MS + 10 * MIN);
+  Object.assign(f.pr, { pendingAnswer: { constraint: "keep both sides", questionTs: stamp(-MIN) } });
+  await f.sweep();
+  assert.equal(f.calls.includes("close"), false);
 });
