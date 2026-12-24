@@ -4096,7 +4096,7 @@ export function codexNetworkDomains(domains: readonly string[] = ALLOWED_NETWORK
  * while its egress goes through Codex's allowlist proxy instead of `network_access=true`. The host test
  * slot and the native cache keep their `--add-dir` and are also granted here, so a profile never narrows them.
  */
-function codexWriterProfileArgs(nativeCacheRoot: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
+export function codexWriterProfileArgs(nativeCacheRoot: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
   const slot = env[TEST_SLOT_DIR_ENV] && !env.NODE_TEST_CONTEXT ? env[TEST_SLOT_DIR_ENV] : undefined;
   const writable = [slot, nativeCacheRoot].filter((dir): dir is string => typeof dir === "string" && dir !== "");
   return [

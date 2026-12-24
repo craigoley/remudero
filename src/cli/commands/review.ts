@@ -2843,7 +2843,7 @@ export async function runReview(host: ReviewCommandHost, args: {
         const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};
         // W1-T4615: assigned before the provider call, so every later stream event names the routed model.
         let reviewerAssignment: WorkerSelectionAssignment | undefined;
-        const reviewerSpawnWorker = async (spawnArgs: SpawnWorkerArgs): Promise<WorkerResult> => {
+        const reviewerSpawnWorker = async (spawnArgs: SpawnWorkerArgs, tailDoublings: number): Promise<WorkerResult> => {
           const stop = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
           // W1-T14872: a reviewer whose checkout disappears is stopped at once, and the run stands down below.
@@ -2862,7 +2862,7 @@ export async function runReview(host: ReviewCommandHost, args: {
                 const model = assignment.selected.model;
                 const boundMs = model === undefined ? undefined
                   : escalatedReviewerTailBound(
-                    reviewerDurationTail(reviewerHistory, model, reviewerTailRecordOnlyNames), priorTailStops, reviewerClockBoundMs);
+                    reviewerDurationTail(reviewerHistory, model, reviewerTailRecordOnlyNames), tailDoublings, reviewerClockBoundMs);
                 if (boundMs === undefined) return;
                 const startedAt = systemClock.now();
                 timer = setTimeout(() => {
@@ -2896,7 +2896,9 @@ export async function runReview(host: ReviewCommandHost, args: {
           .filter((execution) => execution.cwd === args.headCheckoutDir)
           .map(({ command, args: argv, cwd }) => ({ command, args: [...argv], cwd }));
         // W1-T15413: one semantic sample of this exact input, run again (fresh) by the flip settle below.
-        const askReviewer = async (): Promise<WorkerResult> => {
+        // W1-T18538: stopping an extra sample throws away the finished samples beside it, so it gets the room a repeat review
+        // gets: twice the bound. OBSERVED on #23570: two finished samples were lost when the third was stopped.
+        const askReviewer = async (extraSample = false): Promise<WorkerResult> => {
           let reviewer: WorkerResult;
           let priorSignal: string | undefined;
           for (;;) {
@@ -2936,7 +2938,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               reviewer: { recordedProofCommands, cwd: snapshot.cwd, onCommand: (call) => { reviewerLast.call = call; } },
               promptTemplate,
               prompt, // NEVER resumeSessionId, NEVER forkSession — fresh by construction.
-            });
+            }, priorTailStops + (extraSample ? 1 : 0));
             await assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha, { lastCall: reviewerLast.call });
             if (priorSignal !== undefined && reviewer.exit?.kind === "signal") {
               log("review.reviewer.signal_ended_twice", {
@@ -3050,7 +3052,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           const takeSample = async () => {
             const stopSampleTelemetry = args.workerTelemetry?.startPolling();
             try {
-              const extra = await askReviewer();
+              const extra = await askReviewer(true);
               const extraTranscript = workerTranscript(extra);
               const extraSemantic = semanticSample(extraTranscript, criteria.length, usable(extra));
               samples.push(extraSemantic);
