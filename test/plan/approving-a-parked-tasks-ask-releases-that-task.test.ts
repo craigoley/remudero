@@ -11,7 +11,7 @@ import { test, type TestContext } from "node:test";
 import type { RatifyGateway } from "#src/lib/inbox.js";
 import type { Task } from "#src/lib/plan.js";
 import { rulingVerifyViolation } from "#src/lib/task-linter.js";
-import { approveCommand } from "#src/run-task.js";
+import { approveCommand } from "#test/helpers/run-task-test.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
