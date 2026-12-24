@@ -44,7 +44,7 @@ import { type BoardItem } from "./board-review.js";
 import { loadPlan, DEFAULT_RISK, readBlobsAtRefAsync, type QuarantinedTask, type MergedResolver, type Plan, type Task } from "./plan.js";
 import { cappedOverrideFromLedger, postedArmFactsFromLedger, lastPendingReviewStatusFromLedger, assessPendingReviewOwner, priorReviewVerdictFromLedger, reviewLedgerKeyFor, reviewLiveStatusWriterRun, reviewRowNamesPr, reviewStatusEndedRun, UNFILED_RUN_SENTINEL, planFilingFromChangedFiles, bodyReviewContractDigest, reviewContractDigest, reviewTaskNarrative, reviewInputDigest, isCriterionRefusal, type PendingReviewOwnerAssessment, type PendingReviewStatusRecord, type CriterionVerdict, type CriterionRefusal } from "./review.js";
 import { type ProjectPlanPhases, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, buildCommitTrailerIndex, planCreditOverridePath, type CommitTrailerIndexReader, deriveStatus, isGhRateLimitError, projectPlan, readLedgerLines, type DeriveDeps, type GitHub, isBookkeepingOnlyChangeset, type PrRef, type StatusProjection, taskIdFromRunBranch, creditsByAnchoredTrailer, readMergeCreditedTaskIds, readRequiredStatusCheckContextsAsync, isPlanTextDeliverable, type RequiredContextsRead } from "./status.js";
-import { RUNNER_TIMEOUT_LINE, actionableGateFailuresFromReasons, cancelledRequiredCheckNames, withoutDownstreamGateFailure, earlyRedEvidenceRollup, checksStateFromRollup, checksPendingSinceFromRollup, checksGreenSinceFromRollup, ciStartedAtFromRollup, dedupeRollupByLatestAttempt, fixLedgerRowsForHead, fixRoundTally, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, pendingAnswerFor, REQUIRED_CHECK_FAIL, closedPrFacts, type ClosedPrFact, redQualityGateNames, pendingQualityGateNames, dependabotCheckStates, usableInstrumentEntanglementPaths, type ActionableGateFailure, type CancelledRequiredCheck, type CiFailure, type CiLogUnavailableCause, MAX_CI_LOG_FAILURE_DETAIL, type CiTailSource, type CiAnnotationFallback, type CreditCandidate, type EscalationReconcileCandidate, type EscalationConditionEvidence, escalationNamedChecks, MAX_ESCALATION_CLOSES_PER_CYCLE, type InstrumentEntanglementPaths, type OpenPrView, type StrikeAttempt, DEFAULT_FIX_CLASSES, checkJobId, corroboratedIneligibility, creditSubjectIsImplementation, isPostReviewDiffCeilingRefusal, isRetryableReviewThrow, codeScanningHeadSettled, reviewInputLoopFacts, REVIEW_INPUT_ADMISSION_BACKSTOP, type ReviewSetupRefusal, type BaseChangedFiles } from "./sweep.js";
+import { RUNNER_TIMEOUT_LINE, actionableGateFailuresFromReasons, cancelledRequiredCheckNames, withoutDownstreamGateFailure, earlyRedEvidenceRollup, checksStateFromRollup, checksPendingSinceFromRollup, checksGreenSinceFromRollup, ciStartedAtFromRollup, dedupeRollupByLatestAttempt, fixLedgerRowsForHead, fixRoundTally, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, pendingAnswerFor, REQUIRED_CHECK_FAIL, closedPrFacts, type ClosedPrFact, redQualityGateNames, pendingQualityGateNames, dependabotCheckStates, usableInstrumentEntanglementPaths, type ActionableGateFailure, type CancelledRequiredCheck, type CiFailure, type CiLogUnavailableCause, MAX_CI_LOG_FAILURE_DETAIL, type CiTailSource, type CiAnnotationFallback, type CreditCandidate, type EscalationReconcileCandidate, type EscalationConditionEvidence, escalationNamedChecks, escalationAsksOnlyAboutTask, MAX_ESCALATION_CLOSES_PER_CYCLE, type InstrumentEntanglementPaths, type OpenPrView, type StrikeAttempt, DEFAULT_FIX_CLASSES, checkJobId, corroboratedIneligibility, creditSubjectIsImplementation, isPostReviewDiffCeilingRefusal, isRetryableReviewThrow, codeScanningHeadSettled, reviewInputLoopFacts, REVIEW_INPUT_ADMISSION_BACKSTOP, type ReviewSetupRefusal, type BaseChangedFiles } from "./sweep.js";
 import { loadedReviewerCodeSha } from "./reviewer-health.js";
 import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource, type CiGateRequiredSource } from "./ci-gate-required.js";
 import { ghJson } from "./worker.js";
@@ -3966,6 +3966,7 @@ export function buildEscalationReconcileCandidates(
       issueNumber: issue.number,
       taskId,
       ...escalatedCondition(owner, repo, issue.body),
+      ...taskRetirement(task, proj, issue.title),
       derived: {
         merged: implementationGuardedMerged,
         closed: closedWithoutMerge,
@@ -3988,6 +3989,14 @@ export function buildEscalationReconcileCandidates(
     /* observability only — never fatal */
   }
   return candidates;
+}
+
+/** W1-T18684: the withdrawal or retirement on the task's own record, when the issue asks only about that task. A pull
+ *  request of the task that is still open is a live matter whatever the record says. */
+function taskRetirement(task: Task, projection: StatusProjection, title: string | undefined): Pick<EscalationReconcileCandidate, "retirement"> {
+  if (task.retirement !== "withdrawn" && task.retirement !== "retired") return {};
+  if (projection.prState?.toUpperCase() === "OPEN" || !escalationAsksOnlyAboutTask(title, task.id)) return {};
+  return { retirement: { reason: task.retirement, ...(task.superseded_by === undefined ? {} : { supersededBy: task.superseded_by }) } };
 }
 
 /** W1-T13995: the pull request, Head line and checks an escalation's body names, only when all three read exactly. */
@@ -4056,16 +4065,27 @@ async function personCommented(owner: string, repo: string, issueNumber: number,
 
 /** W1-T13995: pair each escalation that names an open pull request with its current head and the named checks' state
  *  there. Comments are read (one page each, at most MAX_ESCALATION_CLOSES_PER_CYCLE a pass) only when the head moved
- *  and the checks are green; an escalation left unread never reads as cleared. */
+ *  and the checks are green, or when the task was withdrawn or retired (W1-T18684); an escalation left unread never
+ *  reads as cleared. */
 export async function attachEscalationConditions(
   owner: string, repo: string, candidates: EscalationReconcileCandidate[],
   openPrRows: readonly EscalationConditionPr[] | undefined, read: GhApiFetcher,
 ): Promise<EscalationReconcileCandidate[]> {
-  if (!openPrRows) return candidates;
-  const rows = new Map(openPrRows.map((pr) => [pr.number, pr]));
+  const rows = new Map((openPrRows ?? []).map((pr) => [pr.number, pr]));
   let reads = 0;
+  // W1-T14998: the issue's thread lives where it was filed, named by its own URL (the escalation repository).
+  const replied = (issueUrl: string, issueNumber: number): Promise<boolean> => {
+    reads++;
+    const [issueOwner, issueRepo] = (issueUrlRepository(issueUrl) ?? `${owner}/${repo}`).split("/") as [string, string];
+    return personCommented(issueOwner, issueRepo, issueNumber, read);
+  };
   const out: EscalationReconcileCandidate[] = [];
   for (const c of candidates) {
+    if (c.retirement !== undefined && !c.derived.merged && !c.derived.closed && !c.derived.indeterminate &&
+      c.issueNumber !== undefined && reads < MAX_ESCALATION_CLOSES_PER_CYCLE) {
+      out.push({ ...c, retirement: { ...c.retirement, personReplied: await replied(c.issueUrl, c.issueNumber) } });
+      continue;
+    }
     const pr = c.condition && rows.get(c.condition.prNumber);
     if (!c.condition || !pr || c.issueNumber === undefined) {
       out.push(c);
@@ -4075,10 +4095,7 @@ export async function attachEscalationConditions(
       ...c.condition, prUrl: pr.url, currentHead: pr.headRefOid, checksGreen: checksGreenAtHead(pr, c.condition.checks),
     };
     if (condition.currentHead !== condition.escalatedHead && condition.checksGreen && reads < MAX_ESCALATION_CLOSES_PER_CYCLE) {
-      reads++;
-      // W1-T14998: the issue's thread lives where it was filed, named by its own URL (the escalation repository).
-      const [issueOwner, issueRepo] = (issueUrlRepository(c.issueUrl) ?? `${owner}/${repo}`).split("/") as [string, string];
-      condition.personReplied = await personCommented(issueOwner, issueRepo, c.issueNumber, read);
+      condition.personReplied = await replied(c.issueUrl, c.issueNumber);
     }
     out.push({ ...c, condition });
   }

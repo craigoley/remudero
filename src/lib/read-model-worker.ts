@@ -31,12 +31,12 @@ import { createInstancesView, INSTANCES_VIEW_NAME, INSTANCES_QUALIFICATION_GENER
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerProjector, openProjectorReadModel, watchLedgerDir, type LedgerProjector, type ProjectorTickResult } from "./ledger-projector.js";
 import { createNavBadgeReadModelView, NAV_BADGE_VIEW_NAME } from "./nav-badge-view.js";
-import { createNowView, NOW_VIEW_NAME } from "./now-view.js";
+import { createNowView, NOW_VIEW_NAME, releaseBoardSnapshots } from "./now-view.js";
 import { BOARD_CATALOG_WIRE_VERSION, createBoardCatalogParentBridge, createWorkerBoardCatalogClient,
   isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest } from "./serve-plan-reload.js";
 import { createOperatorAgentRowsView, OPERATOR_AGENT_ROWS_VIEW } from "./operator-agent-read-model.js";
 import { createTaskView, type ReadModelInstanceState as TaskViewInstanceState } from "./task-view.js";
-import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, threadPlanPin, type PinPost } from "./thread-plan.js";
+import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, releaseThreadPlans, threadPlanPin, type PinPost } from "./thread-plan.js";
 import { createWorkstreamsView, WORKSTREAMS_VIEW_NAME } from "./workstreams-view.js";
 import { ACTIONS_VIEW_NAME, createActionsView } from "./actions-view.js";
 import { createDemandBook, TASK_VIEW_NAME, VIEW_DEMAND_EVICT_MS, type DemandBook } from "./view-demand.js";
@@ -1641,9 +1641,31 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
   }
 
   const costKey = (unit: ViewUnit): string => `view_cost:${JSON.stringify([unit.view.name, unit.slot?.instance.name ?? null])}`;
+  /**
+   * W1-T18665: during a container swap the old container keeps the leases for up to a minute, and a view thread opens no
+   * store until they are released. Costs read only then came too late: workstreams was built on the fast lane first and
+   * on the heavy lane after it. They are read without the lease, before the first build; nothing else is.
+   */
   function seedUnitCosts(): void {
-    const home = slots[0]?.db;
-    if (!home || opts.restoreCosts === false) return;
+    if (opts.restoreCosts === false || !units.some((unit) => !unit.costSeeded && unit.costMs === undefined)) return;
+    const attached = slots[0]?.db;
+    if (attached) return seedUnitCostsFrom(attached);
+    const home = slots[0]?.instance.name;
+    if (!viewsOnly || home === undefined || !existsSync(currentReadModelPath(opts.stateDir, home, LEDGER_PROJECTOR_SCHEMA_VERSION))) return;
+    let reader: ReadModelDb | undefined;
+    try {
+      reader = openReadModel({ stateDir: opts.stateDir, instance: home, schemaVersion: LEDGER_PROJECTOR_SCHEMA_VERSION, readOnly: true });
+      seedUnitCostsFrom(reader);
+    } catch (error) {
+      const message = (error as Error).message;
+      if (costReadError !== message) log("read_model.view_cost_read_failed", { error: message });
+      costReadError = message;
+    } finally {
+      reader?.close();
+    }
+  }
+  let costReadError: string | undefined;
+  function seedUnitCostsFrom(home: ReadModelDb): void {
     for (const unit of units) {
       if (unit.costSeeded || unit.costMs !== undefined) continue;
       unit.costSeeded = true;
@@ -2216,6 +2238,11 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     unit.cold = undefined;
     unit.startedAt = undefined;
     unit.peakMs = undefined;
+    // W1-T18665: the view's plans and pull requests are this thread's, not the view's, so they would outlive the move.
+    if (viewsOnly) {
+      releaseThreadPlans();
+      releaseBoardSnapshots();
+    }
   }
   function legacyOf(name: string, key: string, now: number, data: unknown): ShadowLegacy | undefined {
     const spec = views.find((view) => view.name === name);

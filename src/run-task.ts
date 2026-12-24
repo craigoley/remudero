@@ -1377,7 +1377,7 @@ import { DRAIN_READ_STOP_AFTER_MS, ledgerStepPattern, readProgressWatchdogDrain,
 import { impossibleCanaryCommand, runImpossibleCanary } from "./lib/impossible-canary.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand } from "./lib/field-trials-flow.js";
 import { foldTriageLaneOutcomes, triageOutcomesCommand } from "./lib/triage-lane-outcomes.js";
-import { benchmarkNonDispatchSpawn, benchmarkResourceGapFields, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader } from "./lib/benchmark-run.js";
+import { benchmarkNonDispatchSpawn, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, dispatchFallbackObserver, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader } from "./lib/benchmark-run.js";
 export { planTaskBenchmarkWork };
 import { repairReceiptFields, type RepairReceiptContext } from "./lib/repair-cost-evidence.js";
 
@@ -1419,7 +1419,7 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
@@ -1536,6 +1536,7 @@ import {
   planShardSlugCorpus,
   proofGrepUnmatchableViolations,
   proofGrepSelfCertifyingViolations,
+  rulingVerifyViolation,
   // Source-text compatibility: GENERATED_LEDGER_CLASSES and isCompanionPath moved with
   // scopeGuardOutOfScopeFiles into lib/prompt-render.ts.
   type AddedExport,
@@ -10150,7 +10151,7 @@ export function benchmarkRunLedgerLogger(write: (step: string, fields: Record<st
 
 /** Owns the one worker-attempt receipt on every dispatch path through the shared spawn wrapper (W1-T13868: it lives
  * beside the non-dispatch receipt writer it shares the per-call served-model table with). */
-export { recordBenchmarkWorkerAttempt };
+export { dispatchFallbackObserver, recordBenchmarkWorkerAttempt };
 
 /** Ledger non-dispatch assignments before execution; the worker catches sink failures. */
 function ledgerNonDispatchAssignment(
@@ -10184,29 +10185,6 @@ export function ledgeredNonDispatchSpawn(lane: string, raw: typeof spawnWorker =
 
 /** A failed fallback call is a worker attempt, not a second task outcome. Telemetry and caller
  * hooks are both best-effort so a faulty observer never changes the worker's retry path. */
-export function dispatchFallbackObserver(
-  log: (step: string, fields: Record<string, unknown>) => void,
-  caller?: SpawnWorkerArgs["onModelFallbackAttempt"],
-): NonNullable<SpawnWorkerArgs["onModelFallbackAttempt"]> {
-  return (attempt) => {
-    let resources: Record<string, unknown> = {};
-    try { if (attempt.result) resources = benchmarkWorkerAttemptResources(attempt.result); }
-    catch (error) {
-      const reason = "worker-result-fields-unavailable";
-      resources = { benchmark_run_unavailable_reason: reason, ...benchmarkResourceGapFields(reason) };
-      console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_resource_unavailable", reason,
-        error_class: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error" }));
-    }
-    try { log("worker.attempt", { ...attemptAssignmentJoin(attempt.selectionAssignmentId, false),
-      attempted_model: attempt.model, success: false, worker_failure: attempt.reason, ...resources }); }
-    catch { console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_attempt_unavailable",
-      reason: "ledger-write-failed" })); }
-    try { caller?.(attempt); }
-    catch { console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_hook_unavailable",
-      reason: "caller-hook-failed" })); }
-  };
-}
-
 export function unwireOwnCheckoutCredentialHelper(
   checkout: string,
   log: (step: string, extra?: Record<string, unknown>) => unknown,
@@ -21470,6 +21448,8 @@ export function ratifyCommand(rest: string[], deps: { now?: () => Date; ratified
 export function buildAutoTriageDaemonHooks(deps: {
   check?: (signals: { deferralPending: boolean; dispatchCount: number; laneBudget: number }) => AutoTriageDecision | Promise<AutoTriageDecision>;
   runTriage?: (feedbackId: string) => Promise<number>;
+  /** The command the default `runTriage` calls, so a test sees the options the daemon passes. */
+  triage?: typeof triageCommand;
   config?: Config;
   now?: () => Date;
   repairSnapshot?: () => DepReviewRepairSnapshot | undefined;
@@ -21491,7 +21471,8 @@ export function buildAutoTriageDaemonHooks(deps: {
     ((signals: { deferralPending: boolean; dispatchCount: number; laneBudget: number }) =>
       autoTriageCheck({ config: deps.config, now: deps.now?.(), policy: deps.policy, ratifications: deps.ratifications,
         repairSnapshot: deps.repairSnapshot, feedbackRoot: deps.feedbackRoot, ...signals }));
-  const runTriage = deps.runTriage ?? ((feedbackId: string) => triageCommand([feedbackId]));
+  // W1-T17886: the overlap note only prints, and nobody reads this process's output. Its open-PR reads held the loop for 74 s.
+  const runTriage = deps.runTriage ?? ((feedbackId: string) => (deps.triage ?? triageCommand)([feedbackId], { overlapNote: false }));
   const configFor = () => deps.config ?? loadConfig();
   return {
     checkAutoTriage: (signals: { deferralPending: boolean; dispatchCount: number; laneBudget: number }) => check(signals),
@@ -22488,12 +22469,12 @@ export function buildDigestCadenceDaemonHooks(deps: {
       // W1-T2485: the verb census's own digest line. Read FRESH here rather than threaded from
       // measurement-cadence's own fire — this cadence runs on its OWN, independently-throttled
       // interval (its own marker/policy row above), so a snapshot from measurement-cadence's last
-      // fire could be hours stale by the time this one sends. `runVerbCensus` is cheap (a source
-      // walk plus one ledger-union query), the same cost `runMeasurementCadenceReport` already
-      // pays for it on its own cadence — see that function's own doc for why it is exported for
-      // exactly this second caller. SELF-TARGET ONLY, same as every rung beside it: `repoRoot`/
+      // fire could be hours stale by the time this one sends. W1-T18682: it takes the steps
+      // from `ledgerStepsSeen`; scanning every archive here held the daemon's loop for five minutes a day.
+      // SELF-TARGET ONLY, same as every rung beside it: `repoRoot`/
       // `config.root` are always THIS process's own checkout, never a drained target's.
-      const verbCensus = runVerbCensus({ checkoutDir: repoRoot, stateDir: join(config.root, "state"), ledgerUnion: resolveLedgerUnion });
+      const stateDir = join(config.root, "state");
+      const verbCensus = runVerbCensus({ checkoutDir: repoRoot, stateDir, ledgerUnion: resolveLedgerUnion, stepsSeen: await ledgerStepsSeen(stateDir) });
       const verbCensusSuggestion: GenerativeDigestItem = { kind: "generative", text: renderVerbCensusDigestLine(verbCensus) };
       const runId = `DIGEST-${now.getTime()}`;
       const report = runDigestCadenceReport({
@@ -35041,7 +35022,7 @@ export const TRIAGE_MAX_NEW_TASKS = 3;
 
 export async function triageCommand(
   rest: string[],
-  opts: { spawn?: typeof spawnWorker; config?: Config; overlap?: OverlapWarningDeps; lintPlanForReviewFn?: typeof lintPlanForReview } = {},
+  opts: { spawn?: typeof spawnWorker; config?: Config; overlap?: OverlapWarningDeps; overlapNote?: boolean; lintPlanForReviewFn?: typeof lintPlanForReview } = {},
 ): Promise<number> {
   const cfg = opts.config ?? loadConfig();
   const lockPath = triageLockPath(cfg.root);
@@ -35323,7 +35304,7 @@ async function followUpBatchLocked(_rest: string[], opts: NonNullable<Parameters
 
 async function triageCommandLocked(
   rest: string[],
-  opts: { spawn?: typeof spawnWorker; config?: Config; overlap?: OverlapWarningDeps; lintPlanForReviewFn?: typeof lintPlanForReview } = {},
+  opts: { spawn?: typeof spawnWorker; config?: Config; overlap?: OverlapWarningDeps; overlapNote?: boolean; lintPlanForReviewFn?: typeof lintPlanForReview } = {},
 ): Promise<number> {
   const parsed = parseTriageArgs(rest);
   if ("error" in parsed) {
@@ -35735,13 +35716,16 @@ async function triageCommandLocked(
     // The candidate list is read HERE and handed in explicitly, rather than the helper going
     // looking for the shard (design (iv)) — the three lanes reach their filed shards by three
     // different routes. Nothing below can refuse the filing, change an id, or alter the exit code.
-    printLaneOverlapAdvisory(
-      declaredFilesForFiledIds(join(worktreePath, "plan", "tasks.yaml"), reservedIds, opts.overlap),
-      owner,
-      repo,
-      join(worktreePath, "plan", "tasks.yaml"),
-      opts.overlap,
-    );
+    // W1-T17886: a person who runs `rmd triage` still gets the note; the daemon passes `overlapNote: false`.
+    if (opts.overlapNote !== false) {
+      printLaneOverlapAdvisory(
+        declaredFilesForFiledIds(join(worktreePath, "plan", "tasks.yaml"), reservedIds, opts.overlap),
+        owner,
+        repo,
+        join(worktreePath, "plan", "tasks.yaml"),
+        opts.overlap,
+      );
+    }
 
     // FAIL EARLY, AND SAY WHY. Before this, a violating filing became a PR that opened, burned CI,
     // and reported only "ci failure" — indistinguishable from a flake.
@@ -38998,6 +38982,13 @@ export function namesATask(token: string): boolean {
   return /^W\d+-T[0-9A-Za-z]+$/.test(token);
 }
 
+/** W1-T18439: the parked task a `verify-human:<id>` or `machine-judge:<id>` ask is about, or undefined for any other ask. */
+function parkedTaskOfAsk(askId: string, plan: Plan): string | undefined {
+  const taskId = /^(?:verify-human|machine-judge):/.test(askId) ? deriveTaskReferent(askId) : undefined;
+  const task = taskId === undefined ? undefined : plan.byId.get(taskId);
+  return task?.verify === "human" && task.status === "queued" ? taskId : undefined;
+}
+
 /** W1-T4050 — the proposal `approveParkedTask` stages when `risk.verifyHumanReleaseEnabled` is
  *  `false`, rather than writing the release row directly. Derived from `taskId` alone, so
  *  naming the same parked task twice while the switch stays off stages one proposal, not two
@@ -39066,6 +39057,10 @@ export function approveParkedTask(
   }
   if (task.status !== "queued") {
     return { code: 2, message: `rmd approve: ${taskId} is status:${task.status} — only a queued task can be released` };
+  }
+  // W1-T18439: the linter refuses a task that lists the decision log at verify auto; the same test says it cannot be released.
+  if (rulingVerifyViolation({ ...task, verify: "auto" }) !== undefined) {
+    return { code: 2, message: `rmd approve: ${taskId} lists DECISIONS.md, and no build can record a person's ruling — the ruling must reach DECISIONS.md by pull request; nothing released` };
   }
   // The writer is the last authority boundary: callers other than the cadence helper may supply
   // machine provenance. Neither a stale release nor a low model verdict can lift a plan hold or
@@ -39421,7 +39416,13 @@ export async function approveCommand(
     console.error(`rmd approve: unknown proposal '${proposalId}' — not in the ACTIVE registry (state/inbox-proposals.json)`);
     return 2;
   }
-  if (needsDraftBeforeApprove(proposal, classification)) {
+  // W1-T18439: approving a parked task's ask releases that task, whatever draft the ask holds: the draft used to be filed as a
+  // new task while the approved one stayed parked. A settled ask is refused below, and an ask the operator reframed is drafted and
+  // filed with that feedback, both as before.
+  const settled = classification.state === "ratified" || classification.state === "declined" || classification.state === "retired";
+  const reframed = (proposal.reframeHistory ?? []).some((round) => !round.retracted);
+  const parkedTaskId = settled || reframed ? undefined : parkedTaskOfAsk(proposalId, plan);
+  if (parkedTaskId === undefined && needsDraftBeforeApprove(proposal, classification)) {
     // W1-T14312: the daemon left this operator-only proposal undrafted; the operator's approve is the ask that drafts it.
     const drafting = await draftOnApprove(proposal, { config, owner, repo, inboxRoot, ledgerPath, draftBatch: deps.draftBatch });
     if (!drafting.ok) {
@@ -39440,11 +39441,12 @@ export async function approveCommand(
     return 1;
   }
 
-  if (classification.state === "ready" && classification.releaseTaskId) {
-    const code = await approveCommand([classification.releaseTaskId], deps);
-    if (code === 0 && releasedTaskIds(readLedgerRawLines(ledgerPath), plan).has(classification.releaseTaskId)) {
+  const releaseTaskId = parkedTaskId ?? (classification.state === "ready" ? classification.releaseTaskId : undefined);
+  if (releaseTaskId) {
+    const code = await approveCommand([releaseTaskId], deps);
+    if (code === 0 && releasedTaskIds(readLedgerRawLines(ledgerPath), plan).has(releaseTaskId)) {
       appendLedger(ledgerPath, { run_id: `APPROVE-${proposalId}`, task_id: proposalId,
-        step: "ratify.approved", release_task_id: classification.releaseTaskId });
+        step: "ratify.approved", release_task_id: releaseTaskId });
       approveNoteChain(rest, proposalId, config, deps);
     }
     return code;

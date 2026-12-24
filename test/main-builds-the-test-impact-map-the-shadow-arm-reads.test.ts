@@ -187,6 +187,9 @@ test("W1-T6107: the real builder makes a map from compact shards and cannot from
   }
 });
 
+/** What every fetch reads first: when this run was created, and that `run` holds a map (W1-T18703). */
+const holds = (run: string, count = "1") => ({ when: `runs/${run}/artifacts`, stdout: count });
+const CREATED = { when: "actions/runs/900 ", stdout: "2026-12-24T12:00:00Z" };
 /** Run ci.yml's fetch step body with `RUNNER_TEMP`, the event and the class it reads. */
 function fetch(routes: Parameters<typeof ghShim>[0], env: { event: string; klass: string }, seedStale = false) {
   const temp = mkdtempSync(join(tmpdir(), "rmd-t6107-fetch-"));
@@ -197,7 +200,7 @@ function fetch(routes: Parameters<typeof ghShim>[0], env: { event: string; klass
   }
   const r = bash(step(SHARD_JOB, FETCH).run!, {
     cwd: temp, path: [shim.dir],
-    env: { RUNNER_TEMP: temp, GITHUB_EVENT_NAME: env.event, CLASS: env.klass, GH_TOKEN: "t", GH_REPO: "o/r" },
+    env: { RUNNER_TEMP: temp, GITHUB_EVENT_NAME: env.event, CLASS: env.klass, GH_TOKEN: "t", GH_REPO: "o/r", GITHUB_RUN_ID: "900" },
   });
   const mapPath = join(temp, "impact-map", "test-impact-map.json");
   const map = existsSync(mapPath) ? readFileSync(mapPath, "utf8") : undefined;
@@ -214,21 +217,21 @@ test("W1-T6107: on a SOURCE pull request the fetch step downloads the newest nig
   // The route writes where `gh run download -D` would, inside the RUNNER_TEMP this run is given.
   const temp = mkdtempSync(join(tmpdir(), "rmd-t6107-fetch-ok-"));
   const shim = ghShim([
+    CREATED, holds("111", "0"), holds("222"),
     { when: "run list", stdout: "111\n222" },
     { when: "run download 222", writes: { path: join(temp, "impact-map", "test-impact-map.json"), content: '{"format":"rmd-test-impact-map-v1"}' } },
-    { when: "run download 111", exit: 1, stderr: "no artifact named test-impact-map" },
   ], { kind: "t6107-gh" });
   try {
     const r = bash(step(SHARD_JOB, FETCH).run!, {
       cwd: temp, path: [shim.dir],
-      env: { RUNNER_TEMP: temp, GITHUB_EVENT_NAME: "pull_request", CLASS: "SOURCE", GH_TOKEN: "t", GH_REPO: "o/r" },
+      env: { RUNNER_TEMP: temp, GITHUB_EVENT_NAME: "pull_request", CLASS: "SOURCE", GH_TOKEN: "t", GH_REPO: "o/r", GITHUB_RUN_ID: "900" },
     });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /reads coverage-nightly run 222's impact map/);
     assert.equal(readFileSync(join(temp, "impact-map", "test-impact-map.json"), "utf8"), '{"format":"rmd-test-impact-map-v1"}');
     const calls = shim.calls();
-    assert.match(calls[0]!, /^run list --workflow coverage-nightly\.yml --branch main --status completed --limit 5/);
-    assert.deepEqual(calls.slice(1).map((c) => c.split(" -D ")[0]), ["run download 111 -n test-impact-map", "run download 222 -n test-impact-map"]);
+    assert.match(calls[1]!, /^run list --workflow coverage-nightly\.yml --branch main --status completed --limit 5/);
+    assert.deepEqual(calls.filter((c) => c.includes("download")).map((c) => c.split(" -D ")[0]), ["run download 222 -n test-impact-map"]);
   } finally {
     rmSync(temp, { recursive: true, force: true });
     rmSync(shim.dir, { recursive: true, force: true });
@@ -240,7 +243,7 @@ test("W1-T6107: with no nightly map, or off a SOURCE pull request, the fetch ste
   assert.equal(none.r.status, 0);
   assert.equal(none.map, undefined, "a map left by an earlier step never survives a failed fetch");
   assert.match(none.r.stdout, /no coverage-nightly impact map could be fetched; the shadow selector records no impact arm/);
-  const failing = fetch([{ when: "run list", stdout: "7" }, { when: "run download", exit: 1 }], { event: "pull_request", klass: "SOURCE" });
+  const failing = fetch([CREATED, holds("7"), { when: "run list", stdout: "7" }, { when: "run download", exit: 1 }], { event: "pull_request", klass: "SOURCE" });
   assert.equal(failing.r.status, 0);
   assert.equal(failing.map, undefined);
   for (const env of [{ event: "push", klass: "SOURCE" }, { event: "merge_group", klass: "SOURCE" }, { event: "pull_request", klass: "PLAN_ONLY" }]) {
@@ -292,10 +295,10 @@ test("W1-T6107, W1-T18629: the map reaches only the shadow selector and a pull r
   const text = readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
   const users = SHARD_JOB.steps.filter((s) => (s.run ?? "").includes("impact-map")).map((s) => s.name);
   assert.deepEqual(users, [FETCH, step(SHARD_JOB, "Test with coverage").name]);
-  // The short run's block sits after the narrow selection took, and before the arm that runs the full shard.
+  // The short run's block sits between the narrow selection and the arm that runs the full shard.
   const run = step(SHARD_JOB, "Test with coverage").run!;
   const at = run.indexOf('elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ]');
-  const shortRun = run.slice(run.indexOf('SELECTION="narrow"', at), run.indexOf("no usable narrow selection for this shard", at));
+  const shortRun = run.slice(run.indexOf(": > coverage-executed-suites.txt", at), run.indexOf("no usable narrow selection for this shard", at));
   assert.ok(at > 0 && shortRun.includes("select-executed-suites.mjs"), "only a pull request's short run adds the executed suites");
   const mentions = (part: string) => part.split("impact-map").length - 1;
   assert.equal(mentions(text), mentions(step(SHARD_JOB, FETCH).run!) + mentions(selectorBlock()) + mentions(shortRun),
