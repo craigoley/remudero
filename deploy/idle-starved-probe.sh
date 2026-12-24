@@ -129,8 +129,11 @@ if [ "$young" != none ]; then
     printf '%s' "$files" | jq -e 'type == "array" and length > 0 and length < 100
       and all(.[] | .filename, (.previous_filename // empty); startswith("plan/"))' >/dev/null 2>&1 || exit 10
     checks="$(run_bounded gh api "repos/$repo/commits/$head/check-runs?per_page=100")" || exit 2
-    printf '%s' "$checks" | jq -e '[.check_runs[].conclusion | select(. != null)]
-      | all(. != "failure" and . != "timed_out" and . != "action_required" and . != "startup_failure")' >/dev/null 2>&1 || exit 10
+    printf '%s' "$checks" | jq -e '(.check_runs | length) < 100 and ([.check_runs[].conclusion | select(. != null)]
+      | all(. != "failure" and . != "timed_out" and . != "action_required" and . != "startup_failure"))' >/dev/null 2>&1 || exit 10
+    # A review verdict is a commit status, not a check run. GitHub's combined state is "failure" when any status failed.
+    statuses="$(run_bounded gh api "repos/$repo/commits/$head/status?per_page=1")" || exit 2
+    printf '%s' "$statuses" | jq -e '.state == "success" or .state == "pending"' >/dev/null 2>&1 || exit 10
     if [ -z "$first" ] || [ "$created" -lt "$first" ]; then first="$created"; fi
   done <<< "$young"
   printf '%s\n' "$((first + PLAN_PR_SETTLE_S))" > "$look_at" || exit 2

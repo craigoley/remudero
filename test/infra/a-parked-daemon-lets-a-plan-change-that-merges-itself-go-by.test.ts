@@ -22,6 +22,7 @@ function parked(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}plan-change-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const github = ghShim([{ when: "/pulls?", stdoutEnv: "FIXTURE_BOARD" }, { when: "/files?", stdoutEnv: "FIXTURE_FILES" }, { when: "/check-runs?", stdoutEnv: "FIXTURE_CHECKS" },
+    { when: "/status?", stdoutEnv: "FIXTURE_STATUS" },
     { when: "/actions/runs?", stdout: '{"workflow_runs":[]}' }, { when: "/alerts?", stdout: "[]" }]);
   t.after(() => rmSync(github.dir, { recursive: true, force: true }));
   const origin = gitRepo();
@@ -45,12 +46,13 @@ function parked(t: TestContext) {
   writeFileSync(join(stubs, "date"), '#!/bin/sh\ncase "$*" in +%s) printf "%s\\n" "$FIXTURE_NOW";; *) exit 2;; esac\n', { mode: 0o755 });
   return {
     clone, tracked, lookAt: join(state, "idle-starved.look-at"), land,
-    look: (elapsed: number, o: { mode?: string; board?: unknown; files?: unknown; checks?: unknown } = {}): number | null => {
+    look: (elapsed: number, o: { mode?: string; board?: unknown; files?: unknown; checks?: unknown; status?: unknown } = {}): number | null => {
       const run = spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/plans", clone.dir, base, state, SINCE, marker, root, o.mode ?? "full"], {
         encoding: "utf8", timeout: 20_000,
         env: { ...process.env, GH_APP_ID: "", GH_TOKEN: "fixture", PATH: `${stubs}:${github.dir}:${process.env.PATH ?? ""}`, FIXTURE_NOW: String(START + elapsed),
           FIXTURE_BOARD: JSON.stringify(o.board ?? []), FIXTURE_FILES: JSON.stringify(o.files ?? [{ filename: "plan/tasks.d/B.yaml" }]),
-          FIXTURE_CHECKS: JSON.stringify(o.checks ?? { check_runs: [{ conclusion: null }, { conclusion: "success" }] }) },
+          FIXTURE_CHECKS: JSON.stringify(o.checks ?? { check_runs: [{ conclusion: null }, { conclusion: "success" }] }),
+          FIXTURE_STATUS: JSON.stringify(o.status ?? { state: "pending", statuses: [] }) },
       });
       assert.equal(run.signal, null, run.stderr);
       return run.status;
@@ -76,6 +78,10 @@ test("W1-T18398: any other pull request wakes the daemon at once", (t) => {
     ["a file moved into plan", { board: young, files: [{ filename: "plan/x.yaml", previous_filename: "x.yaml" }] }],
     ["no files listed", { board: young, files: [] }],
     ["a failed check", { board: young, checks: { check_runs: [{ conclusion: "failure" }] } }],
+    ["a check that ran out of time", { board: young, checks: { check_runs: [{ conclusion: "timed_out" }] } }],
+    ["more checks than it reads", { board: young, checks: { check_runs: Array.from({ length: 100 }, () => ({ conclusion: "success" })) } }],
+    ["a review that said no", { board: young, status: { state: "failure" } }],
+    ["a status it cannot read", { board: young, status: { message: "no" } }],
     ["checks it cannot read", { board: young, checks: { message: "no" } }],
     ["an older one beside a young one", { board: [pull(600), pull(100, 8)] }],
     ["no creation time", { board: [{ number: 7 }] }],
