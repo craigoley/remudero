@@ -47,6 +47,8 @@ import { appendLedger, appendLedgerWhole, deriveLedgerActor, type LedgerLine, RE
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest, UNTASKED_NO_CRITERIA_FAIL_SUMMARY } from "../../lib/required-semantic-review.js";
 import { deriveTaskClass } from "../../lib/task-class.js";
 import { withReceiptWork } from "../../lib/benchmark-run.js";
+import { answeredFindings, earlierDigestToCompare, earlierFindingFields, earlierFindingLines, unchangedCodeFindings,
+  type EarlierFinding } from "../../lib/review-earlier-findings.js";
 import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settledRequiresCompleteVerdicts as settledRequiresCompleteVerdictsOf,
   settleSemanticSamples } from "../../lib/review-verdict-settle.js";
 import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, REVIEWER_TAIL_STOPPED_STEP, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "../../lib/reviewer-duration-tail.js";
@@ -2748,6 +2750,12 @@ export async function runReview(host: ReviewCommandHost, args: {
   let settledVerdictLines: string[] | undefined;
   let settledHistoryEvidence: ReturnType<typeof semanticSample>["historyEvidence"] | undefined;
   let settledRequiresCompleteVerdicts = false;
+  // W1-T18547: what earlier reviews found in this same code, and every sample's transcript to read the answers from.
+  let earlierFindings: EarlierFinding[] = [];
+  const reviewerSamples: { transcript: string; semantic: readonly (boolean | undefined)[] }[] = [];
+  let reuseFactsRead = retryReuseFacts;
+  const readReuseFacts = (): ReviewReuseFacts | undefined =>
+    reuseFactsRead ??= (args.readReviewReuseFacts ?? (() => tryFetchReviewReuseFacts(owner, repo, "main", headSha, ghJson)))();
   if (planOnlySkip) {
     // The ledger must say WHICH PATH RAN. Without this row a skipped review and a completed one
     // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
@@ -2761,10 +2769,10 @@ export async function runReview(host: ReviewCommandHost, args: {
     if (abortedBeforeReviewer !== undefined) return abortedBeforeReviewer;
     try {
       const reviewerHistory = priorReviewRows();
-      const priorHeadFindings = priorHeadFindingsFromLedger(
-        await priorHeadReviewRows(args.ledgerPath, reviewerHistory, task.id, prUrl, { prCreatedAt, signal }),
-        task.id, prUrl, headSha,
-      );
+      const earlierRows = await priorHeadReviewRows(args.ledgerPath, reviewerHistory, task.id, prUrl, { prCreatedAt, signal });
+      const priorHeadFindings = priorHeadFindingsFromLedger(earlierRows, task.id, prUrl, headSha);
+      earlierFindings = unchangedCodeFindings(earlierRows, { taskId: task.id, prUrl, headSha, criteria,
+        ownDiffDigest: earlierDigestToCompare(earlierRows, task.id, prUrl, headSha) ? readReuseFacts()?.ownDiffDigest : undefined });
       // W1-T115: withTempDir cleans up after throws too. Leaked rmd-review-* dirs drove the ENOSPC incident.
       await withTempDir("review", async (reviewRoot) => {
         const snapshot = await materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha, { stateDir: dirname(args.ledgerPath) });
@@ -2809,6 +2817,7 @@ export async function runReview(host: ReviewCommandHost, args: {
             ...scopeContext,
             priorReproducedFailures: initialStatusHistory.kind === "readable" ? initialStatusHistory.failures : [],
             priorHeadFindings,
+            earlierFindingLines: earlierFindingLines(earlierFindings),
           }) +
           "\n" +
           reviewerVerdictContract(criteria.length);
@@ -3045,6 +3054,7 @@ export async function runReview(host: ReviewCommandHost, args: {
         // a tunable bound. Only the semantic judgment is sampled: the proofs already ran and stand.
         const usable = (result: WorkerResult) => result.subtype === "success" && !result.apiError && !result.isError;
         const first = semanticSample(reviewerFindingText, criteria.length, usable(reviewer));
+        reviewerSamples.push({ transcript: reviewerFindingText, semantic: first.semantic });
         if (usable(reviewer) && sampleFails(first)) {
           const samples = [first];
           const sessions: (string | null)[] = [reviewer.sessionId ?? null];
@@ -3056,6 +3066,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               const extraTranscript = workerTranscript(extra);
               const extraSemantic = semanticSample(extraTranscript, criteria.length, usable(extra));
               samples.push(extraSemantic);
+              reviewerSamples.push({ transcript: extraTranscript, semantic: extraSemantic.semantic });
               sessions.push(extra.sessionId ?? null);
               errors.push(usable(extra) ? null : String(extra.subtype));
               // Calibration prices each reviewer call by summing `review.reviewer` rows carrying its attempt id.
@@ -3307,7 +3318,7 @@ export async function runReview(host: ReviewCommandHost, args: {
 
   // W1-T3704: attach reuse provenance after applyVerdictStability so it cannot change the verdict.
   // Missing compare evidence omits both fields and forces reviewReuseVerdict to review in full.
-  const reuseFacts = retryReuseFacts ?? (args.readReviewReuseFacts ?? (() => tryFetchReviewReuseFacts(owner, repo, "main", headSha, ghJson)))();
+  const reuseFacts = readReuseFacts();
   if (reuseFacts) verdict = { ...verdict, ...reuseFacts };
 
   let decisionDisposition: "computed" | "conflict" = "computed";
@@ -3672,6 +3683,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     finding_unverified_count: findingCapture.findings.length - findingCapture.verifiedCount,
     finding_invalid_count: findingCapture.invalidCount,
     finding_dropped_count: findingCapture.droppedCount,
+    ...earlierFindingFields(answeredFindings(earlierFindings, reviewerSamples, semantic)),
     // W1-T65/P15: per-criterion proof_exec, index-aligned to verdict.criteria.
     proof_exec: proofExec,
     // The review width judges how long reviews take without this time (review-capacity.ts summarizeReviewSettlements).
