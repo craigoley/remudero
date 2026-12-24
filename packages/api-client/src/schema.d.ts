@@ -4112,6 +4112,8 @@ export interface components {
       providers?: (ProviderRoutingProviderStatus)[];
       selected?: ProviderRoutingSelectedStatus;
       blockedReason?: "no-provider-headroom";
+      /** When `modelHealth` and the stored `policy` were observed. A newer policy refresh file replaces both and leaves `observedAt` as it is. */
+      policyObservedAt?: string;
       modelHealth?: ProviderRoutingModelHealthStatus;
       policy?: ProviderRoutingPolicyStatus;
       preferenceBypass?: ProviderRoutingPreferenceBypass;

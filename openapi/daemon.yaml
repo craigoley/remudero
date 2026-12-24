@@ -10026,6 +10026,9 @@ components:
         blockedReason:
           type: string
           enum: [no-provider-headroom]
+        policyObservedAt:
+          type: string
+          description: When `modelHealth` and the stored `policy` were observed. A newer policy refresh file replaces both and leaves `observedAt` as it is.
         modelHealth:
           $ref: "#/components/schemas/ProviderRoutingModelHealthStatus"
         policy:
