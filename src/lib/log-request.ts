@@ -590,6 +590,9 @@ export function renderLogAnswer(id: string, requestText: string, answer: LogRequ
 /** The page for a request that got no count, and why. */
 export const renderLogRefusal = (id: string, why: string, at: string): string => `# No answer to ${id}\n\nClosed ${at}.\n\nReason: ${why}\n`;
 
+/** What a request file may be called, for the guide and for the page a file with another name gets. */
+export const LOG_REQUEST_NAME_RULE = "A name is 3 to 100 letters, digits, hyphens and underscores, starts with a letter or digit, and ends in .json.";
+
 /** The guide kept at the top of the branch, written from this file so it never drifts from what is accepted. */
 export function logRequestGuide(): string {
   const text = Object.keys(LOG_REQUEST_TEXT_FIELDS);
@@ -597,7 +600,7 @@ export function logRequestGuide(): string {
 
 Written by the daemon from \`src/lib/log-request.ts\`. Edits here are overwritten.
 
-1. Commit one file to this branch: \`requests/<name>.json\`. A name is 3 to 61 lowercase letters, digits and hyphens.
+1. Commit one file to this branch: \`requests/<name>.json\`. ${LOG_REQUEST_NAME_RULE}
 2. The daemon you named writes \`seen/<name>.json\` when it picks the request up.
 3. The answer lands in \`answers/<name>.md\`. A refused request gets a page there that says why.
 
