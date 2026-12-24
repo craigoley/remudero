@@ -196,6 +196,9 @@ async function fixRung(t: TestContext, replaces_pinned?: Pin[], namesSuite = tru
   if (amended) {
     const origin = gitRepo({ scope: t, bare: true, kind: "replaced-pin-origin" });
     repo.addRemote("origin", origin.dir);
+    // The round merges main itself, and a CI runner has no git identity of its own.
+    repo.git("config", "user.name", "fixture");
+    repo.git("config", "user.email", "fixture@example.invalid");
     // Main gains the amended record; the branch gains one of its own when it names pins.
     repo.git("checkout", "-q", "--detach", base);
     if (!amended.ops) put(SHARD, amendedRecord([CPU, EXTRA], amended.main));
