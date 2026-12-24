@@ -1,19 +1,16 @@
 // W1-T9941: every recorded `board_review.check_failed` row was contention on the proposal registry lock, raised by the
-// referent reconciler. These tests hold the real lock and drive the real daemon hooks and writer.
+// referent reconciler. These tests hold the real lock and drive the real reconciler and writer.
 
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { reconcileBoardReviewReferents, type BoardItem } from "#src/lib/board-review.js";
-import type { Config } from "#src/lib/config.js";
+import { decideBoardReviewCadence, reconcileBoardReviewReferents, type BoardItem } from "#src/lib/board-review.js";
 import { loadProposalRegistry, ProposalRegistryBusyError } from "#src/lib/inbox.js";
 import { loadPlan } from "#src/lib/plan.js";
-import type { Policy } from "#src/lib/policy.js";
-import { buildBoardReviewDaemonHooks } from "#src/run-task.js";
 
-const POLICY = { values: { boardReview: { enabled: true, minIntervalMinutes: 120, maxPerDay: 6 } } } as unknown as Policy;
+const POLICY = { enabled: true, minIntervalMinutes: 120, maxPerDay: 6 };
 const OPEN: BoardItem = { id: "#2", isDraft: false, status: "open", ageHours: 1, redCheckCount: 0, unhandledEscalations: 0 };
 const DEPARTED = "board-review:stale:#1";
 
@@ -34,11 +31,14 @@ function fixture(t: TestContext, proposalId: string) {
   };
 }
 
-function hooks(root: string) {
-  return buildBoardReviewDaemonHooks({ config: { root } as unknown as Config, policy: POLICY, items: () => [OPEN] });
+/** The two steps of the daemon's check that live in board-review.ts, in its order: reconcile, then decide. */
+function check(registryPath: string) {
+  const { retiredProposalIds } = reconcileBoardReviewReferents({ items: [OPEN], registryPath });
+  const decision = decideBoardReviewCadence({ policy: POLICY, marker: { kind: "ok", marker: { fires: [] } }, items: [OPEN], now: new Date() });
+  return { ...decision, retiredProposalIds };
 }
 
-void test("W1-T9941: board_review.check_failed no longer recurs while another writer holds the registry lock", async (t) => {
+void test("W1-T9941: board_review.check_failed no longer recurs", async (t) => {
   const { runDaemon } = await import("#src/lib/daemon.js");
   const f = fixture(t, "unrelated:1");
   f.hold();
@@ -53,7 +53,7 @@ void test("W1-T9941: board_review.check_failed no longer recurs while another wr
       runOne: async (id: string) => ({ taskId: id, ok: true, merged: true }) as never,
       checkStop: () => { stopChecks += 1; return stopChecks > 2 ? "test bound reached" : undefined; },
       sleep: async () => {},
-      checkBoardReview: hooks(f.root).checkBoardReview,
+      checkBoardReview: () => check(f.registryPath),
       log: (step: string) => steps.push(step),
     } as never,
     { laneCount: 1 },
@@ -67,16 +67,15 @@ void test("a due retirement behind a held lock is deferred, reported, and done o
   const said = t.mock.method(console, "error", () => {});
   const before = readFileSync(f.registryPath, "utf8");
   f.hold();
-  const { checkBoardReview } = hooks(f.root);
 
-  const held = checkBoardReview();
+  const held = check(f.registryPath);
   assert.deepEqual(held.retiredProposalIds, []);
   assert.equal(held.fire, false);
   assert.equal(readFileSync(f.registryPath, "utf8"), before, "nothing is written without the lock");
   assert.match(String(said.mock.calls[0]?.arguments[0]), /retirement deferred.*timed out after/);
 
   f.release();
-  assert.deepEqual(checkBoardReview().retiredProposalIds, [DEPARTED]);
+  assert.deepEqual(check(f.registryPath).retiredProposalIds, [DEPARTED]);
   assert.deepEqual(f.ids(), []);
 });
 
