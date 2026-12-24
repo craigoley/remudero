@@ -189,7 +189,7 @@ export function buildEscalationIndexSnapshot(deps: EscalationIndexOptions): Snap
   let board: EscalationIndexBoard;
   try { board = deps.readBoard(); }
   catch { board = { state: "unavailable", reason: "board read failed" }; }
-  if (board.state !== "ready") reasons.push("The current board flags are unavailable.");
+  if (board.state !== "ready") reasons.push(clip(`The current board flags are unavailable: ${board.reason}`));
   if (!repository) reasons.push("No serving repository is configured.");
   const issueRepositories = new Set((deps.issueRepositories ?? (repository ? [repository] : [])).map(r => r.toLowerCase()));
 
@@ -314,7 +314,8 @@ export function createEscalationConversationIndexReader(deps: EscalationIndexOpt
     const snap = buildEscalationIndexSnapshot(deps);
     const total = snap.rows.length;
     const folderCounts = Object.fromEntries(FOLDERS.map(f => [f, snap.rows.filter(r => r.correspondence.state === f).length])) as Record<EscalationAttention, number>;
-    const version = digest([deps.repository.toLowerCase(), snap.rows, snap.coverage]);
+    // A reason can hold a running age ("projector 900 s behind"), so the words stay out of the version that a cursor names.
+    const version = digest([deps.repository.toLowerCase(), snap.rows, { ...snap.coverage, reasons: undefined }]);
     let offset = 0;
     if (cursor) {
       if (cursor.r !== deps.repository.toLowerCase() || cursor.s !== version || cursor.f !== folder) {

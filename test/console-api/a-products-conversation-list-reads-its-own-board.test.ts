@@ -9,13 +9,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fixedClock, systemClock } from "#src/lib/clock.js";
 import { daemonInstanceRegistryPath } from "#src/lib/deployer.js";
-import { boardFlagsOfNow, buildEscalationIndexSnapshot, keepLastFlags, type EscalationIndexBoard } from "#src/lib/escalation-conversation-index.js";
+import { boardFlagsOfNow, buildEscalationIndexSnapshot, createEscalationConversationIndexReader, keepLastFlags, type EscalationIndexBoard } from "#src/lib/escalation-conversation-index.js";
 import { createLedgerProjector, openProjectorReadModel } from "#src/lib/ledger-projector.js";
 import { NOW_DECISIONS_CAP } from "#src/lib/now-decisions.js";
 import { createNowView, NOW_VIEW_NAME, NOW_VIEW_VERSION, type NowViewContext, type NowViewData } from "#src/lib/now-view.js";
 import { loadPlan, type Plan } from "#src/lib/plan.js";
 import { acquireLease } from "#src/lib/read-model-db.js";
-import { createReadModelTicker, readScopeOf, viewsReadBy, type ReadModelView, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
+import { createReadModelTicker, readScopeOf, viewsReadBy, type ReadModelView, type ReadModelViewFactory, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
 import { buildServeServer, stopServeReadModel, type ServeDeps } from "#src/lib/serve.js";
 import type { GitHub } from "#src/lib/status.js";
 import type { ViewSource } from "#src/lib/views.js";
@@ -87,6 +87,7 @@ test("W1-T18570 criterion 2: a board that is late, not fully read or absent is n
   assert.equal(unread.state, "unavailable", "an issue whose state GitHub did not give is not a complete board");
   for (const board of [late, unread]) {
     const snapshot = list(board);
+    assert.ok(board.state === "unavailable" && snapshot.coverage.reasons.some((said) => said.endsWith(`unavailable: ${board.reason}`)), "the list itself names the reason");
     assert.deepEqual(snapshot.rows.map((r) => r.issueUrl), [url(1)], "the question is still shown");
     assert.equal(snapshot.coverage.sources.board, "unavailable");
     assert.equal(snapshot.complete, false);
@@ -95,7 +96,17 @@ test("W1-T18570 criterion 2: a board that is late, not fully read or absent is n
     const board = boardFlagsOfNow(absent);
     assert.equal(board.state, "unavailable");
     assert.equal(list(board).complete, false);
+    assert.deepEqual(list(board).coverage.reasons, ["The current board flags are unavailable: this instance has no now body with its decisions yet"]);
   }
+  // The reason holds a running age. A reader in the middle of the pages keeps their place while only that number moves.
+  let behind = 900;
+  const read = createEscalationConversationIndexReader({ repository: REPOSITORY, threadStorePath: "unused", readThreads: () => ({ status: "ok", threads: new Map() }),
+    readBoard: () => ({ state: "unavailable", reason: `projector ${behind++} s behind`, lastFlags: [{ taskId: "SITE-T1", issueUrl: url(1) }, { taskId: "SITE-T2", issueUrl: url(2) }] }) });
+  const first = read({ limit: "1" });
+  assert.ok(first.state === "served" && first.page.nextCursor);
+  const second = read({ limit: "1", cursor: first.page.nextCursor });
+  assert.ok(second.state === "served", "the next page is served, not refused as a changed mailbox");
+  assert.deepEqual([first.coverage.reasons, second.coverage.reasons].map(([said]) => said), ["The current board flags are unavailable: projector 900 s behind", "The current board flags are unavailable: projector 901 s behind"]);
   const unnamed = boardFlagsOfNow({ data: { humanGates: { gates: [], sources: [] } }, sources: [{ name: "plan:site", state: "stale" }] });
   assert.equal(unnamed.state === "unavailable" && unnamed.reason, "plan:site is stale");
   assert.equal(boardFlagsOfNow({ data: { humanGates: { gates: [], sources: [] } }, sources: FRESH }).state, "unavailable", "a body that names no escalations source proves nothing");
@@ -181,9 +192,44 @@ test("W1-T18570 criterion 4: the running service answers a product's list from t
   }
 });
 
-test("W1-T18570 criterion 5: reading a product's list keeps that product's now body building, and no other's", () => {
+test("W1-T18570 criterion 5: reading a product's list keeps that product's now body building, and no other's", (t) => {
   const names = ["now", "needs-you"];
   assert.deepEqual(viewsReadBy("/v1/i/site/escalation/threads", names), ["now"]);
   assert.deepEqual(readScopeOf("/v1/i/site/escalation/threads"), { direct: "now", instance: "site" });
   assert.deepEqual(viewsReadBy("/v1/escalation/threads", names), [], "core's list has its own board");
+
+  // The running ticker, with every now unit slowed down because nobody read it for an hour.
+  let ms = T0;
+  const clock = { now: () => ms, date: () => new Date(ms), iso: () => new Date(ms).toISOString() };
+  const stateDir = readModelFixtureDir(t, "list-paces").dir;
+  const instances = ["core", "site", "other"].map((name) => {
+    const ledgerDir = readModelFixtureDir(t, `list-paces-${name}`).dir;
+    writeFileSync(join(ledgerDir, "ledger.ndjson"), `${JSON.stringify({ ts: at(10), run_id: "r", task_id: "T-1", step: "run.start" })}\n`);
+    return { name, ledgerDir };
+  });
+  mkdirSync(join(stateDir, "read-model"), { recursive: true });
+  writeFileSync(join(stateDir, "read-model", "switches.json"), JSON.stringify({ views: { now: "shadow" } }));
+  const posted: ReadModelWorkerMessage[] = [];
+  const projector = createReadModelTicker({ stateDir, instances, clock, holder: "list-paces", views: [], oracle: "off", post: (m) => void posted.push(m) });
+  onReadModelClose(t, () => void projector.release());
+  projector.start();
+  projector.tick();
+  const states = posted.flatMap((m) => m.type === "state" ? [m.instances] : []).at(-1)!;
+  let builds: string[] = [];
+  const now: ReadModelViewFactory = { name: "now", perInstance: true, readPaced: true, create: () => ({ name: "now", version: 1, perInstance: true,
+    materialize: (ctx) => ctx.instances.map(({ state }) => { builds.push(state.instance); ms += 400; return { key: `instance=${state.instance}`, data: {}, sources: [] }; }) }) };
+  const ticker = createReadModelTicker({ stateDir, instances, clock, holder: "list-paces", views: [now], viewsOnly: true, oracle: "off", post: () => {} });
+  onReadModelClose(t, () => void ticker.release());
+  ticker.observe(states);
+  const run = (span: number): void => { for (const end = ms + span; ms < end;) { ms += 250; ticker.tick(); } };
+  const builtAfter = (path: string): string[] => {
+    run(60 * 60_000);
+    builds = [];
+    ticker.read(path);
+    run(1_000);
+    return [...new Set(builds)];
+  };
+  assert.deepEqual(builtAfter("/v1/i/site/escalation/threads"), ["site"], "the product's body is built again at once, and no other");
+  assert.deepEqual(builtAfter("/v1/i/core/escalation/threads"), [], "core's own copy of the route is core's list");
+  assert.deepEqual(builtAfter("/v1/escalation/threads"), []);
 });
