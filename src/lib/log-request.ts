@@ -601,6 +601,8 @@ Written by the daemon from \`src/lib/log-request.ts\`. Edits here are overwritte
 2. The daemon you named writes \`seen/<name>.json\` when it picks the request up.
 3. The answer lands in \`answers/<name>.md\`. A refused request gets a page there that says why.
 
+A request and its answer are removed a week after the answer. Both stay in the history of this branch.
+
 Waiting requests are answered in up to three shared reads of the logs, by how far back they go: the last two days first, then about
 the last week, then older ones. **Ask for a day or less when you can.** A longer window needs more free memory, and it waits or starts
 again when the host runs short. To ask again, use a new name.

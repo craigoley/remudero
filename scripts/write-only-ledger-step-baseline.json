@@ -1449,6 +1449,7 @@
     "ledger.rotation_shed": "W1-T18576: names the rows a rotation dropped to fit its ceiling, for the operator; the own-file hold's receipts were its only reader, and they are gone.",
     "ledger_evidence.staged": "W1-T16950: records what the dispatch extracted for a task's ledger_evidence (window, rows per step, sources read) so a report's coverage can be audited; the extract itself is the worker's input and nothing reads this receipt.",
     "ledger_evidence.unavailable": "W1-T16950: records why a task's ledger_evidence could not be extracted; the worker is told in its prompt and nothing reads this receipt.",
+    "log_request.cleaned": "W1-T18596: one receipt per clean-up of the log-requests branch, naming the requests and files removed, the files left and the commit; people read it to see that the branch stays small",
     "log_request.closed": "W1-T18063: one receipt per log request answered or refused, naming the form, the rows used and the commit; the answer page on the private branch is what a requester reads.",
     "log_request.pass": "W1-T18444: what a look for log requests came to, at the first look, at each change and at least hourly; a longer silence tells the operator that the daemon does not look, and no decision reads it.",
     "log_request.pass_failed": "W1-T18063: one evidence row per pass that could not read or write the request branch, naming the error; the request stays open and the next pass retries it.",
