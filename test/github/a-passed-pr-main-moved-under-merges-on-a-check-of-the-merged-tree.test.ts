@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { test, type TestContext } from "node:test";
 
 // The namespace form, so this suite still loads (and reddens on behaviour) against a source without the new entries.
@@ -10,6 +10,7 @@ import "#src/cli/commands/sweep.js"; // registers the merged tree's type check, 
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { mergedHeadTypechecks } from "#src/lib/merge-probe.js";
 import { registerMergedTreeTypecheck } from "#src/lib/merged-head-check.js";
+import * as mergeSafety from "#src/lib/plan-pr-merge-safety.js";
 import { onlyOwnFilesRefresh, type BaseChangedFiles } from "#src/lib/plan-pr-merge-safety.js";
 import { withGhShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
@@ -407,9 +408,13 @@ const MAIN_BOTH: Files = { ...MAIN_SIDE, "src/old.ts": "export {};\n", "src/new.
   [LEDGER_BASELINE]: `${JSON.stringify({ writeOnly: [], recordOnly: { "fixture.fresh": "kept for the record" } }, null, 2)}\n` };
 function gatedWorld(t: TestContext, options: Parameters<typeof world>[1] = {}): World {
   const w = world(t, { ...options, start: { ...GATED, ...options.start }, main: options.main ?? MAIN_BOTH });
+  linkGateInstall(w);
+  return w;
+}
+/** The two packages the gate imports. */
+function linkGateInstall(w: World): void {
   mkdirSync(join(w.clone, "node_modules", "@swc"), { recursive: true });
   for (const name of ["typescript", "@swc/core"]) symlinkSync(realpathSync(join(REPO_ROOT, "node_modules", name)), join(w.clone, "node_modules", name));
-  return w;
 }
 
 test("W1-T18362 criterion 5: invariant:the-ledger-gate-still-decides — a passed PR whose own file and the write-only ledger baseline main both changed is merged once the merged tree passes the type check and that gate", async (t) => {
@@ -450,20 +455,19 @@ test("W1-T18270 criterion 2: a merged tree the baseline's gate refuses or cannot
 
 test("W1-T18270 criterion 3: the sweep leaves such a PR to the merge step instead of refreshing it first", async (t) => {
   const w = lightWorld(t, { start: GATED, main: MAIN_BOTH });
-  mkdirSync(join(w.clone, "node_modules", "@swc"), { recursive: true });
-  for (const name of ["typescript", "@swc/core"]) symlinkSync(realpathSync(join(REPO_ROOT, "node_modules", name)), join(w.clone, "node_modules", name));
+  linkGateInstall(w);
   const p = await inside(w, (shim) => lightPass(w, shim));
   assert.deepEqual([p.updates, p.merges.length], [0, 1], JSON.stringify(p.rows, null, 1));
   assert.deepEqual(p.rows.filter((row) => String(row.step).startsWith("sweep.update_branch")), []);
 });
 
-test("W1-T18270 criterion 4: invariant:any-other-cause-still-refreshes — another baseline, a package or compiler file, and an edit to the gate's own script on either side keep the branch update", () => {
+test("W1-T18270 criterion 4: invariant:any-other-cause-still-refreshes — another baseline, a package or compiler file, and a PR's edit to the gate's own script keep the branch update", () => {
   const own = ["src/mine.ts"];
   const only = (files: string[], pr = own, truncated = false) => onlyOwnFilesRefresh(pr, { files, truncated });
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE, "src/theirs.ts"]), true);
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE], [...own, LEDGER_BASELINE]), true, "a PR that edits the baseline itself");
   assert.equal(only([LEDGER_BASELINE]), false, "the baseline alone has its own check");
-  for (const other of ["scripts/x-baseline.json", "tsconfig.json", "package.json", GATE]) assert.equal(only(["src/mine.ts", LEDGER_BASELINE, other]), false, other);
+  for (const other of ["scripts/x-baseline.json", "tsconfig.json", "package.json"]) assert.equal(only(["src/mine.ts", LEDGER_BASELINE, other]), false, other);
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE], [...own, GATE]), false, "the PR edits the gate");
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE], own, true), false, "a cut list");
 });
@@ -518,8 +522,96 @@ test("W1-T18476 criterion 6: invariant:any-other-cause-still-refreshes — a PR 
   for (const workflow of [CI, CI_GATE]) {
     for (const own of [CI, CI_GATE]) assert.equal(only([workflow, "src/theirs.ts"], ["src/mine.ts", own]), false, `the PR edits ${own}, main ${workflow}`);
     for (const other of ["package.json", "package-lock.json", "tsconfig.json", "scripts/x-baseline.json"]) assert.equal(only([workflow, other]), false, other);
-    assert.equal(only([workflow, LEDGER_BASELINE, GATE]), false, "main edits the gate");
+    assert.equal(only([workflow, LEDGER_BASELINE, GATE], ["src/mine.ts", GATE]), false, "the PR edits the gate");
     assert.equal(only([workflow], undefined, true), false, "a cut list");
   }
   assert.equal(only(["src/theirs.ts"]), false, "nothing refreshes it");
+});
+
+/** A gate that answers by itself, so a test can tell which copy ran. */
+const speakingGate = (says: string, exit: number): string => `console.log(${JSON.stringify(says)});\nprocess.exit(${exit});\n`;
+/** Main replaces the gate's script and its baseline and touches nothing of the PR's. */
+const { "src/shared.ts": _notOurs, ...MAIN_LIST } = MAIN_BOTH;
+
+test("W1-T18529 criterion 1: a passed PR is merged at its exact head when main changed the ledger gate's script and baseline, once main's new script passes the merged tree", async (t) => {
+  // The PR's own copy would refuse everything, so only main's can have let it through.
+  const old = { [GATE]: speakingGate("the old gate ran", 1) };
+  for (const [name, main] of [["the script and its baseline alone", MAIN_LIST], ["beside the PR's own file", MAIN_BOTH]] as Array<[string, Files]>) await t.test(name, async (sub) => {
+    const w = gatedWorld(sub, { start: old, main: { ...main, [GATE]: GATED[GATE]! } });
+    const p = await inside(w, (shim) => pass(w, shim));
+    assert.equal(p.outcome, "direct-merged", `${p.said}\n${JSON.stringify(p.check)}`);
+    assert.deepEqual([p.updates, p.armed, p.merges.length], [0, 0, 1]);
+    assert.match(p.merges[0]!, new RegExp(`sha=${w.headSha}`), "the merge names the head that was checked");
+    assert.deepEqual([p.check.verdict, p.check.main_sha, p.check.ledger_gate], ["pass", w.mainSha, "pass"]);
+    assertClean(w);
+  });
+});
+
+test("W1-T18529 criterion 2: what main's new gate script finds in the merged tree updates the branch, and the row quotes that script", async (t) => {
+  await t.test("the real gate finds the PR's unread step", async (sub) => {
+    const w = gatedWorld(sub, { start: { [GATE]: speakingGate("the old gate ran", 0) }, main: { ...MAIN_LIST, [GATE]: GATED[GATE]! }, pr: { ...PR_SIDE, "src/extra.ts": emits("extra") } });
+    const p = await inside(w, (shim) => pass(w, shim));
+    assert.deepEqual([p.outcome, p.updates, p.merges.length, p.check.ledger_gate], ["direct-merge-updated", 1, 0, "refused"]);
+    assert.match(String(p.check.reason), /fixture\.extra/);
+    assertClean(w);
+  });
+  await t.test("the copy that ran is main's", async (sub) => {
+    const w = gatedWorld(sub, { start: { [GATE]: speakingGate("the old gate ran", 0) }, main: { ...MAIN_LIST, [GATE]: speakingGate("the new gate ran", 1) } });
+    const p = await inside(w, (shim) => pass(w, shim));
+    assert.deepEqual([p.outcome, p.updates, p.merges.length, p.check.ledger_gate], ["direct-merge-updated", 1, 0, "refused"]);
+    assert.match(String(p.check.reason), /the new gate ran$/);
+  });
+});
+
+test("W1-T18529 criterion 3: the light pass leaves such a PR to the merge step, which merges it with no branch update", async (t) => {
+  const w = lightWorld(t, { start: { ...GATED, [GATE]: speakingGate("the old gate ran", 1) }, main: { ...MAIN_LIST, [GATE]: GATED[GATE]! } });
+  linkGateInstall(w);
+  const p = await inside(w, (shim) => lightPass(w, shim));
+  assert.deepEqual([p.updates, p.merges.length], [0, 1], JSON.stringify(p.rows, null, 1));
+  assert.deepEqual(p.rows.filter((row) => String(row.step).startsWith("sweep.update_branch")), []);
+});
+
+test("W1-T18529 criterion 4: invariant:a-gate-that-cannot-run-still-refreshes — main's new script that crashes and a host with no sandbox update the branch", async (t) => {
+  await t.test("the script crashes", async (sub) => {
+    const w = gatedWorld(sub, { main: { ...MAIN_LIST, [GATE]: speakingGate("no answer", 2) } });
+    const p = await inside(w, (shim) => pass(w, shim));
+    assert.deepEqual([p.outcome, p.updates, p.armed, p.merges.length], ["direct-merge-updated", 1, 0, 0], p.said);
+    assertClean(w);
+  });
+  await t.test("no sandbox", async (sub) => {
+    const w = gatedWorld(sub, { main: { ...MAIN_LIST, [GATE]: speakingGate("never run", 0) } });
+    w.ports = { sandbox: () => ({ mode: "unavailable", reason: "none here" }) };
+    const p = await inside(w, (shim) => pass(w, shim));
+    assert.deepEqual([p.outcome, p.updates, p.armed, p.merges.length], ["direct-merge-updated", 1, 0, 0], p.said);
+  });
+});
+
+test("W1-T18529 criterion 5: a PR that edits the gate's script or a file it imports is never merged on the check", async (t) => {
+  // The list is the script's real import graph, so a new import cannot be missed.
+  const graph = new Set<string>();
+  const walk = (path: string): void => {
+    if (graph.has(path)) return;
+    graph.add(path);
+    for (const [, from] of readFileSync(join(REPO_ROOT, path), "utf8").matchAll(/^(?:import|export)\b[^;]*?["'](\.[^"']+)["']/gm)) {
+      const target = posix.join(posix.dirname(path), from!);
+      if (!target.startsWith("node_modules/")) walk(target);
+    }
+  };
+  walk(GATE);
+  assert.deepEqual([...mergeSafety.WRITE_ONLY_LEDGER_GATE_FILES].sort(), [...graph].sort());
+  for (const file of graph) {
+    for (const main of [[LEDGER_BASELINE, GATE], [LEDGER_BASELINE, GATE, "src/mine.ts"], [LEDGER_BASELINE, "src/mine.ts"], ["src/mine.ts"], [GATE, file]]) {
+      assert.equal(onlyOwnFilesRefresh(["src/mine.ts", file], { files: main, truncated: false }), false, `the PR edits ${file}, main ${main.join(", ")}`);
+    }
+  }
+  const w = gatedWorld(t, { main: { ...MAIN_LIST, [GATE]: `${GATED[GATE]!}// main's edit\n` }, pr: { ...PR_SIDE, "scripts/lib/git.mjs": `${GATED["scripts/lib/git.mjs"]!}// the PR's edit\n` } });
+  const p = await inside(w, (shim) => pass(w, shim));
+  assert.deepEqual([p.outcome, p.updates, p.merges.length, p.row.merged_head_check], ["direct-merge-updated", 1, 0, undefined], "updated without asking the check");
+});
+
+test("W1-T18529 criterion 6: invariant:any-other-cause-still-refreshes — another baseline, a package file, a compiler file and a cut list beside the script keep the branch update", () => {
+  const only = (files: string[], truncated = false) => onlyOwnFilesRefresh(["src/mine.ts"], { files, truncated });
+  for (const other of ["scripts/x-baseline.json", "package.json", "package-lock.json", "tsconfig.json"]) assert.equal(only([LEDGER_BASELINE, GATE, other]), false, other);
+  assert.equal(only([LEDGER_BASELINE, GATE], true), false, "a cut list");
+  assert.equal(only([GATE]), false, "the script alone refreshes nothing");
 });
