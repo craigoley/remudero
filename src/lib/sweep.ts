@@ -14229,18 +14229,16 @@ export function decideBaseRed(
   if (history.refreshed.has(key)) return { kind: "own" };
   // W1-T9930: a red cleared at the head by its own failing tests releases the holds it caused, as green does.
   const released = main?.state === "green" || (main?.state === "undetermined" && main.headReproduction === "cleared");
-  // A rule-checks census entry can come from a probe of other suites, so it is never main's own observation.
-  const unobserved = (name: string) => main?.observedChecks !== undefined &&
-    (!main.observedChecks.includes(name) || (name === RULE_CHECKS_CHECK && main.ruleChecks !== undefined));
+  const unobserved = (name: string) => main?.observedChecks !== undefined && !main.observedChecks.includes(name);
   const probeFirst = opts.probe === true &&
     (pr.ciFailures ?? []).some((failure) => unobserved(failure.name) && baseReproductionFiles([failure]).length > 0);
   if (recorded !== undefined && names.includes(recorded) && !PR_OWN_INPUT_CHECKS.includes(recorded)) {
     if (!released) return { kind: "wait", check: recorded };
     return probeFirst && unobserved(recorded) ? { kind: "own" } : { kind: "refresh", check: recorded };
   }
-  if (probeFirst) return { kind: "own" };
   // W1-T6024: a head whose failing tests a probe reproduced on main is main's red, whatever its check is called.
   const named = names[0];
+  if (named !== undefined && probeFirst && unobserved(named)) return { kind: "own" };
   return main?.state === "green" && named !== undefined && history.reproducedBeforeGreen.has(key) ? { kind: "refresh", check: named } : { kind: "own" };
 }
 
@@ -34884,14 +34882,16 @@ async function runSweepPinned(
               // W1-T9375 — A GREEN MAIN SAYS NOTHING ABOUT A CHECK ITS RUN NEVER OBSERVED (`rule-checks`), so the held head's
               // failing tests run at the tip first. They still fail: hold for a newer tip. They pass: refresh if the merge can
               // clear the red, else it is the PR's own. No answer, or one main's own CI overrules: refresh, as before the probe.
+              const failures = pr.ciFailures ?? [];
+              const files = baseReproductionFiles(failures);
+              // One probe per head and tip: a setup failure is not in the probe cache, and must not run again every pass.
+              const answered = baseRed.kind !== "refresh" ? undefined : ledgerLines.findLast((line) => line.step === "sweep.base_reproduction" &&
+                line.pr_number === pr.prNumber && line.head_sha === pr.headSha && line.main_sha === mainTipSha && Array.isArray(line.files) &&
+                (files.length > BASE_REPRODUCTION_MAX_FILES || files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file))));
+              // This head's own answer puts rule-checks in main's census, and still decides: a refused refresh stays refused.
               if (baseRed.kind === "refresh" && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain &&
-                  decideBaseRed(pr, mainLatestRun, baseRedHistory, { probe: true }).kind === "own") {
-                const failures = pr.ciFailures ?? [];
-                const files = baseReproductionFiles(failures);
-                // One probe per head and tip: a setup failure is not in the probe cache, and must not run again every pass.
-                const answered = ledgerLines.findLast((line) => line.step === "sweep.base_reproduction" && line.pr_number === pr.prNumber &&
-                  line.head_sha === pr.headSha && line.main_sha === mainTipSha && Array.isArray(line.files) &&
-                  (files.length > BASE_REPRODUCTION_MAX_FILES || files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file))));
+                  ((baseRed.check === RULE_CHECKS_CHECK && answered !== undefined) ||
+                    decideBaseRed(pr, mainLatestRun, baseRedHistory, { probe: true }).kind === "own")) {
                 const probed = answered === undefined ? (await probeMain(pr, files, mainTipSha, deps.reproduceFailingTestsOnMain))?.files
                   : answered.files as BaseProbeFile[];
                 if (probed === undefined) {

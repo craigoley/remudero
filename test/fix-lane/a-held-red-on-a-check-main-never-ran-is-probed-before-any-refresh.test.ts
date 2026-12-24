@@ -138,6 +138,25 @@ test("W1-T9375: a check the main census observed is refreshed at the green tip w
   h.at(M2, answer("fails"));
   await h.sweep(pr);
   assert.deepEqual([h.probed, h.refreshed, h.fixed], [[], [9800], []], "main's own green run is the observation");
+
+  // A red reproduced at M1 on that same check, which main's run at M2 observed.
+  const shardRed = reproducedPr({ ciFailures: [{ name: "coverage-ratchet", logTail: `not ok 1 - ${SHARD_FILE}` }] });
+  // The same head with an unobserved red beside it: the check the refresh names is still the observed one.
+  const both = reproducedPr({ ciFailures: [...shardRed.ciFailures!, ruleRed(SUITE)] });
+  for (const held of [shardRed, both]) {
+    const other = harness();
+    other.rows.push({ step: "sweep.base_reproduction", pr_number: 9724, head_sha: held.headSha, main_sha: M1, verdict: "reproduced", files: [] });
+    other.at(M2, answer("fails"));
+    await other.sweep(held);
+    assert.deepEqual([other.probed, other.refreshed, other.fixed], [[], [9724], []], held.ciFailures!.map((failure) => failure.name).join(" and "));
+  }
+
+  // rule-checks itself, once a probe at M2 put it in main's census.
+  const ruled = stoodDown(stoodDownPr(), "rule-checks");
+  ruled.rows.push({ step: "main.rule_checks.observed", main_sha: M2, state: "green", suites: [SUITE] });
+  ruled.at(M2, answer("fails"));
+  await ruled.sweep(stoodDownPr());
+  assert.deepEqual([ruled.probed, ruled.refreshed, ruled.fixed], [[], [9800], []], "rule-checks observed at this tip");
 });
 
 test("W1-T9375: with no probe wired a held rule red still refreshes once main is green", async () => {
@@ -207,6 +226,18 @@ test("W1-T9375: a clear probe whose trial merge stays red sends the head to its 
   assert.deepEqual(merged, [SUITE], "one trial merge for this head and tip");
 });
 
+test("W1-T9375: a head whose own clear probe put rule-checks in the census is still judged on that answer", async () => {
+  // The pass that probed ended before a fix round could start. Its rows are all the next pass has.
+  const pr = stoodDownPr();
+  const h = stoodDown(pr, "rule-checks", { reproduceFailingTestsOnMerge: async (_pr, files) => answer("fails")(files) });
+  h.rows.push({ step: "sweep.base_reproduction", pr_number: 9800, head_sha: pr.headSha, main_sha: M2, verdict: "clear",
+    files: [{ file: SUITE, outcome: "passes", duration_ms: 1, cached: false }] },
+  { step: "main.rule_checks.observed", main_sha: M2, state: "green", suites: [SUITE] });
+  h.at(M2, answer("fails"));
+  await h.sweep(pr);
+  assert.deepEqual([h.probed, h.refreshed, h.fixed], [[], [], [9800]], "the merge stays red, so the red is this diff's");
+});
+
 test("W1-T9375: a probe main's own green run overrules keeps the refresh for any check but rule-checks", async () => {
   const pr = stoodDownPr({ ciFailures: [{ name: "coverage-shard (3/8)", logTail: `not ok 1 - ${SHARD_FILE}` }] });
   const h = stoodDown(pr, "coverage-shard (3/8)");
@@ -244,9 +275,8 @@ test("W1-T9375: the probe option asks only for a check main's run never observed
     assert.deepEqual(decideBaseRed(stoodDownPr({ ciFailures: [{ name: "rule-checks", logTail: "" }] }), main, past, { probe: true }), refresh,
       "a red that names no test file has no probe");
   }
-  // A probe of one suite says nothing about another, so its green row does not make rule-checks observed.
-  const otherSuite = mainLatestRunFromLedger([mainRow(M2), { step: "main.rule_checks.observed", main_sha: M2, state: "green", suites: [OTHER_SUITE] }]);
-  assert.deepEqual(decideBaseRed(stoodDownPr(), otherSuite, history, { probe: true }), { kind: "own" });
+  const observed = mainLatestRunFromLedger([mainRow(M2), { step: "main.rule_checks.observed", main_sha: M2, state: "green", suites: [SUITE] }]);
+  for (const past of [history, reproduced]) assert.deepEqual(decideBaseRed(stoodDownPr(), observed, past, { probe: true }), refresh, "the census holds rule-checks");
   const red = mainLatestRunFromLedger([mainRow(M2, { state: "undetermined" })]);
   assert.deepEqual(decideBaseRed(stoodDownPr(), red, history, { probe: true }), { kind: "wait", check: "rule-checks" }, "main is not green yet");
 });
