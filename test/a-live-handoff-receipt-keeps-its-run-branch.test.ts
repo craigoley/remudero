@@ -31,7 +31,7 @@ function reap(rows: Record<string, unknown>[], unreadable: boolean | "denied" | 
     }
     if (args[0] === "grep" && args.includes("-o")) return DECLARED_BRANCH_GUARDS.map((name) => `src/example.ts:1:${name}`).join("\n");
     if (args[0] === "grep") throw Object.assign(new Error("no citations"), { status: 1 });
-    if (args[0] === "push") { deleted.push(...args.slice(3)); return ""; }
+    if (args[0] === "push") { deleted.push(...args.slice(args.indexOf("--delete") + 1)); return ""; }
     if (cmd === "gh") {
       if (args[1]?.includes("?head=")) return "";
       if (args[1]?.includes("state=all")) return prState === "none" ? "" : `${branch}\tclosed\t${prState === "merged"}`;

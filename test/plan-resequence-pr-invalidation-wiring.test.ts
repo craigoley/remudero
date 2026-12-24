@@ -17,6 +17,7 @@ import { buildSweepHook, buildSweepLightHook } from "../src/run-task.js";
 import type { Config } from "../src/lib/config.js";
 import type { Plan, Task } from "../src/lib/plan.js";
 import { ghShim } from "./helpers/gh-shim.js";
+import { removeGithubReadGap } from "#test/helpers/no-github-read-gap.js";
 
 const TASK_ID = "W1-T9001";
 const DEP_ID = "W1-T9002";
@@ -101,6 +102,7 @@ test("W1-T3585 plan invalidation uses current plan eligibility in both sweep pat
     const shim = resequenceGh();
     const oldPath = process.env.PATH;
     process.env.PATH = `${shim.dir}:${oldPath}`;
+    const restoreReadGap = removeGithubReadGap();
     try {
       const hook = buildSweepHook(
         "o",
@@ -131,6 +133,7 @@ test("W1-T3585 plan invalidation uses current plan eligibility in both sweep pat
       assert.match(closeCall ?? "", new RegExp(`pull/${PR_NUMBER}`), "gh pr close was invoked for the invalidated PR");
       assert.doesNotMatch(closeCall ?? "", /--delete-branch/, "the close stays reversible — the head branch is preserved");
     } finally {
+      restoreReadGap();
       process.env.PATH = oldPath;
       rmSync(root, { recursive: true, force: true });
     }
@@ -145,6 +148,7 @@ test("W1-T3585 plan invalidation uses current plan eligibility in both sweep pat
     const shim = resequenceGh();
     const oldPath = process.env.PATH;
     process.env.PATH = `${shim.dir}:${oldPath}`;
+    const restoreReadGap = removeGithubReadGap();
     try {
       const hook = buildSweepLightHook(
         "o",
@@ -171,6 +175,7 @@ test("W1-T3585 plan invalidation uses current plan eligibility in both sweep pat
 
       assert.ok(!shim.calls().some((call) => call.includes("pr close")), "the light path never invokes gh pr close directly — that stays the full sweep's job");
     } finally {
+      restoreReadGap();
       process.env.PATH = oldPath;
       rmSync(root, { recursive: true, force: true });
     }

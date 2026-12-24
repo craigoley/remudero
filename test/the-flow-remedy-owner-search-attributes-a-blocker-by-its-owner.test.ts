@@ -84,5 +84,6 @@ test("W1-T9597: the fix-lane ladder keeps its text search for a blocker-shaped i
   const action: FlowAction = { ...flow, price: { ...flow.price, key }, origin: `fix-lane:${key}`, target: `fix-lane:${key}` };
   const task = loadPlanFromYaml(draftShard(action, "W1-T99598", search, FIX_LANE_LADDER), "fix-lane:W1-T99598").tasks[0]!;
   assert.deepEqual(calls, ["fix-lane:required checks red"], "an unchanged ladder still searches the reason text");
-  assert.equal(task.files![0], "src/lib/fix-lane-gardener.ts");
+  // W1-T17830: the top hit is this ladder's own module, which a remedy may not own, so the next file is the owner.
+  assert.equal(task.files![0], "src/lib/machine-filing.ts");
 });
