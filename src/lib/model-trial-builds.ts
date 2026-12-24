@@ -9,7 +9,7 @@
  *
  * Normal dispatch never waits for it and reads nothing back. There is no count limit: a pair starts when a worker is free
  * beside the running work and the reviews that want one (review-precedence.ts `comparisonBuildHold`), when Claude's
- * subscription headroom is above the whole reserve, also in the last day before a reset when live work may spend it, and
+ * subscription has room for a comparison (worker-provider.ts `comparisonEligibility`: it stops before live work does), and
  * the host and this container each have memory for it AND for the next live start, which comes first. A container restart
  * waits for every live worker, and nothing else starts while it does, so a pair gives way to one (W1-T18712).
  */
@@ -36,7 +36,7 @@ import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
 import { recycleYieldDetail, recycleYieldSignal } from "./recycle-yield.js";
 import { experimentTaskIdentity } from "./routing-experiments.js";
 import { deriveTaskClass, implementRouteClass } from "./task-class.js";
-import { providerEligibility, type ProviderCapacity } from "./worker-provider.js";
+import { comparisonEligibility, type ProviderCapacity } from "./worker-provider.js";
 import { CONSOLE_HOST, type spawnWorker } from "./worker.js";
 
 const draw = (...parts: string[]): number => createHash("sha256").update(parts.join("\0")).digest().readUInt32BE(0) / 0x1_0000_0000;
@@ -239,12 +239,10 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     if (input.noPlace !== undefined) return skip("review", input.noPlace);
     const settings = input.settings();
     const capacity = await input.capacity();
-    // One rung whatever the reset: the reserve that live work may spend in a window's last day is never a pair's.
-    const wholeReserve = { nowMs: clock.now(), policy: [{ maxHoursToReset: Infinity, limitPct: 100 - settings.reservePercent }] };
-    const room = capacity === undefined ? undefined : providerEligibility(capacity, settings.reservePercent, wholeReserve);
+    const room = capacity === undefined ? undefined : comparisonEligibility(capacity, settings.reservePercent);
     if (room === undefined || !room.eligible || room.lane !== undefined) {
       return skip("quota", room?.eligible === false && room.reason === "below-reserve"
-        ? "Claude's subscription is inside its reserve" : "Claude's subscription headroom could not be read", { headroom_percent: room?.headroomPercent ?? null });
+        ? "Claude's subscription has no room for a comparison beside ordinary work" : "Claude's subscription headroom could not be read", { headroom_percent: room?.headroomPercent ?? null });
     }
     const [availableMib, neededMib] = [(input.availableMib ?? availableMemoryMib)(), 2 * settings.memoryFloorMib];
     if (availableMib < neededMib) {
