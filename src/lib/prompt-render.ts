@@ -402,6 +402,18 @@ export const FIX_CLASS_NOT_PROBE_LINES: readonly string[] = [
   "Never reverse a requirement an earlier round of this PR satisfied without naming that requirement in your REPORT.",
 ];
 
+/** W1-T14113: a fix worker cannot reach the host ledger a build measured, so it must not stand down for want of it.
+ *  Many STOP clauses limit the edit itself ("never raise the ceiling"), so the line keeps those in force. */
+export const BUILD_MEASUREMENT_ANSWERED_LINE =
+  "This design's MEASURE FIRST step and any STOP and report clause were the build round's: it ran them before writing source, and its result is in the PR body. " +
+  "This round answers the review findings and CI reds of this head. " +
+  "A host ledger, history window or measurement you cannot reach is not a NEEDS_DESIGN blocker. " +
+  "If a finding or red truly needs a new measurement, or shows that a STOP condition is met, NEEDS_DESIGN may name that finding or red. " +
+  "A limit the design sets on an edit still binds yours.";
+
+/** A record's block text wraps, so either phrase may span a line break. */
+export const BUILD_MEASUREMENT_RE = /\bMEASURE\s+FIRST\b|\bSTOP\s+and\s+report\b/i;
+
 /** W1-T17143: a reviewer-unmet round records how it answered each finding (parsed by `anchoredFindingDispositions`,
  *  lib/fix-outcome.ts). Rendered ahead of the findings, because the check comes before the first edit. */
 export const FINDING_DISPOSITION_LINES: readonly string[] = [
@@ -507,6 +519,7 @@ export function renderFixPrompt(opts: {
     ...priorPartialWorkLines(opts.evidence.priorPartialWork),
     ...(taskSemanticRevision(opts.task) === undefined ? [] : [
       ...(opts.task.design ? ["", "AUTHORITATIVE TASK DESIGN:", opts.task.design] : []),
+      ...(BUILD_MEASUREMENT_RE.test(opts.task.design ?? "") ? [BUILD_MEASUREMENT_ANSWERED_LINE] : []),
       ...(opts.task.amendment ? ["", "AUTHORITATIVE TASK AMENDMENT:", opts.task.amendment] : []),
     ])];
   if (mode === "plan-gate") {

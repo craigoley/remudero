@@ -87,7 +87,7 @@ export async function pairTrialReviews(pr: { prUrl: string; headSha: string }, p
       const outcome: ShadowReviewOutcome = await ports.runShadow(live, { provider: "claude", model }, attemptId).catch((error: unknown) => ({
         verdict: null, criteria: null, costUsd: null, reason: `the review could not run: ${String((error as Error)?.message ?? error)}` }));
       arms[arm] = { model, verdict: outcome.verdict, criteria: outcome.criteria, cost_usd: outcome.costUsd, review_attempt_id: attemptId,
-        ...(outcome.reason === undefined ? {} : { reason: outcome.reason }) };
+        ...(outcome.reason === undefined ? {} : { reason: outcome.reason }), ...(outcome.headMoved ? { head_moved: true } : {}) };
     }
     ports.log({ ...row, outcome: "paired", at: ports.clock.iso(), order, arms });
     taken += 1;

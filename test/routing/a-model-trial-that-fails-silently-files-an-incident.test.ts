@@ -10,7 +10,7 @@ import { test } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { INVARIANT_INCIDENT_KIND, INVARIANT_INCIDENT_SOURCE, INVARIANT_INCIDENT_STEP } from "#src/lib/incident-invariants.js";
 import { incidentTemplateFingerprint, resolveIncidentTemplate } from "#src/lib/incident-templates.js";
-import { evaluateModelTrial, modelTrialPublication, type ModelTrial, type ModelTrialArm, type ModelTrialArmResult,
+import { evaluateModelTrial, MODEL_TRIAL_BUILD_STEP, modelTrialPublication, type ModelTrial, type ModelTrialArm, type ModelTrialArmResult,
   type ModelTrialResult } from "#src/lib/model-trial.js";
 import { MODEL_TRIAL_FAULT_RULE_ID, modelTrialFaults } from "#src/lib/model-trial-health.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -55,6 +55,18 @@ test("a trial that gets no tasks is named with its counts", () => {
   // One arm none in the first three days, while the other gets them all.
   const oneArm = tasks("baseline", 4, "2026-03-02");
   assert.deepEqual(messages("2026-03-04", oneArm), [named("the candidate arm got none of 4 tasks since 2026-03-01; 0 drawn for it ran elsewhere")]);
+});
+
+test("a trial that waits for another is judged by its sealed builds until its first live task", () => {
+  const waiting: ModelTrial = { ...TRIAL, after: "earlier", pairedBuilds: true };
+  const pair = (day: string): Row => ({ ts: iso(noon(day) - HOUR), step: MODEL_TRIAL_BUILD_STEP, trial_id: TRIAL.id, task_id: `W1-T${Number(day.slice(-2))}`, prompt: "live",
+    arms: { baseline: { outcome: "pass" }, candidate: { outcome: "pass" } } });
+  const faults = (day: string, rows: readonly Row[], earlierDays: readonly string[]): string[] => modelTrialFaults(waiting, evaluateModelTrial(rows, waiting, noon(day)),
+    earlierDays.map((d) => evaluateModelTrial(rows, waiting, noon(d)))).map((fault) => fault.message);
+  const built = [pair("2026-03-02"), pair("2026-03-06")];
+  assert.deepEqual(faults("2026-03-07", built, ["2026-03-04"]), [], "a pair since then");
+  assert.deepEqual(faults("2026-03-10", built, ["2026-03-07"]), [named("no new task since 2026-03-07, 2 in all")]);
+  assert.deepEqual(faults("2026-03-07", [...built, ...tasks("baseline", 1, "2026-03-06"), ...tasks("candidate", 1, "2026-03-06")], ["2026-03-04"]), [], "its first live tasks are new ones");
 });
 
 test("an arm served by another model is named", () => {

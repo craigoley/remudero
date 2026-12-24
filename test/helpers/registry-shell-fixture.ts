@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative } from "node:path";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 export interface Receipt { bin: string; args: string[]; selected?: string; workerEnv?: Record<string, string> }
@@ -217,3 +217,29 @@ process.exit(98);
     ["--install", ...(shadow ? ["--selected-registry-shadow", session] : [])]);
   return { root, state, checkout, foreign, output, selected, session, text, legacy, payload, env, run, cli, capture, receipts, rows, install };
 }
+
+/** The host sources of every bind mount in one recorded `docker run` argv (`-v src:dst[:ro]`, `--mount ...,src=...`). */
+export function mountSources(args: readonly string[]): string[] {
+  const sources: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "-v" || args[i] === "--volume") sources.push(args[++i]!.split(":")[0]!);
+    else if (args[i] === "--mount") {
+      const fields = Object.fromEntries(args[++i]!.split(",").map(part => {
+        const at = part.indexOf("="); return at < 0 ? [part, ""] : [part.slice(0, at), part.slice(at + 1)];
+      }));
+      const source = fields.src ?? fields.source;
+      if (source) sources.push(source);
+    }
+  }
+  return sources.filter(isAbsolute);
+}
+/** realpath through the nearest existing ancestor, as the observer canonicalizes a not-yet-created mount source. */
+const canonicalPath = (path: string): string => {
+  try { return realpathSync(path); }
+  catch { return dirname(path) === path ? path : join(canonicalPath(dirname(path)), basename(path)); }
+};
+/** Whether a path is a root or lies under it, both read through realpath. */
+export const within = (path: string, root: string) => {
+  const rel = relative(canonicalPath(root), canonicalPath(path));
+  return rel === "" || (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel));
+};

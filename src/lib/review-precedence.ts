@@ -442,6 +442,17 @@ export function reviewRoomAtStart(nowMs: number, cadenceMs: number, startedAtMs:
     host_worker_budget: places.budget };
 }
 
+/** W1-T18702: a build's comparison copies take a worker of their own, for longer than the build they copy, and publish nothing. So
+ *  none starts unless a worker is free beside the build that starts now, all other work and every review that wants one: the
+ *  reason, or undefined. Unlike a build, a pair also counts the places while no head waits, because it still runs when the next
+ *  heads turn green. `places` leaves the starting build out, as in {@link reviewRoomAtStart}. */
+export function comparisonBuildHold(nowMs: number, cadenceMs: number, startedAtMs: number | undefined, places: WorkerPlaces,
+  lightLanesNotStarted: number): string | undefined {
+  const { wanted, others } = countReviewRoom(readReviewRoom(nowMs, cadenceMs, startedAtMs, lightLanesNotStarted), places);
+  return others + 2 + wanted <= places.budget ? undefined
+    : `no worker is free for a copy: ${wanted} review(s) want one, and ${others + 1} of ${places.budget} do other work`;
+}
+
 /** W1-T17811: a comparison review publishes nothing and takes a worker, so none starts while another pull request's green
  *  head waits for its review: the reason, or undefined. It reads the newest pass's whole-queue reading for as long as that
  *  stands ({@link readingValidMs}); with none, nothing is known to wait. */

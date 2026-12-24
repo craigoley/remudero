@@ -146,6 +146,11 @@ function sweepWorld(t: { after: (fn: () => void) => void }, heldForMs: number, o
       judged.push(String(input.parkedReason));
       return { verdict: "change-approach", reason: "the amendment was never made", approach: "rebuild with the amendment as a note" };
     },
+    withRebuildCloseFence: async (_pr, _head, writeNote, close) => {
+      if (!writeNote()) return { closed: false };
+      await close();
+      return { closed: true };
+    },
     readTaskContractRevision: () => opts.contract ?? "contract-A",
     readOpenEscalations: () => open,
     arm: () => { calls.push("arm"); },

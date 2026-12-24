@@ -56,7 +56,7 @@ export const STANDARD_SETTINGS = {
 
 /** `appId` is null when any app may report the check, and undefined when GitHub names the check but not its source. */
 interface RequiredCheck { name: string; appId: number | null | undefined }
-export interface WorkflowFile { name: string; uses: string[]; languages: string[]; runs: string[]; scheduled: boolean; untimedJobs: string[] }
+export interface WorkflowFile { name: string; uses: string[]; languages: string[]; runs: string[]; images: string[]; scheduled: boolean; untimedJobs: string[] }
 export interface RepositoryFacts {
   owner: string; repo: string;
   /** A repository still in shadow: its review becomes required just before it goes live. */
@@ -112,8 +112,9 @@ export const FLEET_STANDARD_POINTS: readonly StandardPoint[] = [
   { id: "dependency-updates", check: (f) => some([
     ...(f.ecosystems.some((e) => e !== "github-actions") ? [] : ["packages"]), ...(f.ecosystems.includes("github-actions") ? [] : ["github-actions"]),
   ], "Dependabot does not update") },
-  { id: "pinned-actions", check: (f) => some(f.workflows.flatMap((w) => w.uses.filter((u) => !/@[0-9a-f]{40}$/.test(u) && !u.startsWith("./")).map((u) => `${u} in ${w.name}`)),
-    "not pinned to a commit") },
+  { id: "pinned-actions", check: (f) => some(f.workflows.flatMap((w) => [
+    ...w.uses.filter((u) => !/@[0-9a-f]{40}$/.test(u) && !u.startsWith("./")), ...w.images.filter((i) => !/@sha256:|:(?!latest$)[^/:]+$/.test(i)),
+  ].map((u) => `${u} in ${w.name}`)), "not pinned to a commit or version") },
   { id: "time-limits", check: (f) => some(f.workflows.flatMap((w) => w.untimedJobs.map((j) => `${j} in ${w.name}`)), "jobs without a time limit") },
   { id: "live-check", check: (f) => f.workflows.some((w) => /^live-check\.ya?ml$/.test(w.name) && w.scheduled) || "no scheduled live-check workflow" },
   { id: "agent-rules", check: (f) => f.hasAgentRules || "no CLAUDE.md or AGENTS.md" },
@@ -153,6 +154,9 @@ export function workflowFacts(name: string, text: string): WorkflowFile {
   return {
     name, uses: valuesOf(doc.jobs, ["uses"]), runs: valuesOf(doc.jobs, ["run"]),
     languages: valuesOf(doc.jobs, ["language", "languages"]).flatMap((v) => v.split(",").map((l) => l.trim())),
+    // The containers that jobs run in, and beside them. An `image` input of some action is not one of these.
+    images: jobs.map(([, job]) => object(job)).flatMap((job) => [job.container, ...Object.values(object(job.services))])
+      .map((c) => typeof c === "string" ? c : object(c).image).filter((i) => typeof i === "string"),
     scheduled: Object.hasOwn(object(doc.on), "schedule"),
     // A job that calls a reusable workflow cannot take a limit of its own.
     untimedJobs: jobs.filter(([, job]) => object(job).uses === undefined && object(job)["timeout-minutes"] === undefined).map(([id]) => id),

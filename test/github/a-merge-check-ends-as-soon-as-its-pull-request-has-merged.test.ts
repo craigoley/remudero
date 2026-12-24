@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import "#src/cli/commands/sweep.js"; // registers the merged tree's type check, as every rmd process does
 import * as arm from "#src/lib/arm-auto-merge.js";
 import type { loadConfig } from "#src/lib/config.js";
+import { startPostedPassLane } from "#src/lib/daemon.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
 // The namespace form, so this suite still loads (and reddens on behaviour) against a source without the new entries.
 import * as check from "#src/lib/merged-head-check.js";
@@ -103,6 +104,52 @@ test("W1-T18362 criterion 2: another process's check is not waited for", async (
   assert.deepEqual([judged.verdict, judged.reason], ["running", "another pull request's merge is being checked"]);
   held.release();
   assert.equal((await w.ask(0, true)).verdict, "pass");
+});
+
+test("W1-T18721 criterion 1: a check asked for while another process holds the lock keeps its place and runs when the lock is free", async (t) => {
+  const w = world(t);
+  mkdirSync(join(w.root, "state"), { recursive: true });
+  const held = acquireDrainLock(w.lock);
+  let polls = 0;
+  const sleep = async (): Promise<void> => { if (++polls === 3) held.release(); await new Promise((done) => setTimeout(done, 1)); };
+  for (const which of [0, 1] as const) {
+    const judged = await w.ask(which, false, { sleep });
+    assert.deepEqual([judged.verdict, judged.reason], ["running", "the merge with main is being checked"]);
+  }
+  assert.deepEqual(w.checked, [], "nothing runs while the other process holds the lock");
+  const [first, second] = await Promise.all([w.ask(0, true), w.ask(1, true)]);
+  assert.deepEqual([first.verdict, second.verdict], ["pass", "pass"], `${first.reason} ${second.reason}`);
+  assert.equal(polls, 3, "the line looked again until the lock was free");
+  assert.deepEqual(w.checked, w.targets.map((target) => target.headSha), "in the order asked, one at a time");
+  assertClean(w);
+});
+
+test("W1-T18721: a pull request that ends while its check waits for the lock leaves the line", async (t) => {
+  const w = world(t);
+  mkdirSync(join(w.root, "state"), { recursive: true });
+  const held = acquireDrainLock(w.lock);
+  const ports = { sleep: async () => {}, pullRequestEnded: async () => true };
+  assert.equal((await w.ask(0, false, ports)).verdict, "running");
+  assert.equal((await w.ask(0, true, ports)).ended, true);
+  held.release();
+  assert.deepEqual(w.checked, []);
+  assertClean(w);
+});
+
+test("W1-T18721 criterion 2: a head whose check passes gets its own merge pass at once, and one that is refused does not", async (t) => {
+  for (const conflicts of [false, true]) {
+    const w = world(t, { conflicts });
+    const tried: Array<string | undefined> = [];
+    const lane = startPostedPassLane({ watchPostedPasses: check.watchMergedHeadPasses, sweepLight: async (scope) => { tried.push(scope?.postedHead); },
+      checkStop: () => undefined, checkPause: () => undefined }, () => undefined, () => {});
+    assert.equal((await w.ask(0, false)).verdict, "running");
+    assert.equal((await w.ask(0, true)).verdict, conflicts ? "refused" : "pass");
+    await lane.settled();
+    assert.deepEqual(tried, conflicts ? [] : [w.targets[0].headSha]);
+    lane.stop();
+    await w.ask(1, true);
+    assert.equal(tried.includes(w.targets[1].headSha), false, "a stopped lane hears of no more passes");
+  }
 });
 
 test("W1-T18362 criterion 3: a pull request that ended while its check waited is not checked, and one that ended during its check is not sent back", async (t) => {
