@@ -1861,6 +1861,14 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "test/rules/a-newer-proof-discrimination-run-cancels-the-older-one.test.ts",
     ].includes(p)) && readHead?.("test/rules/a-newer-proof-discrimination-run-cancels-the-older-one.test.ts") != null,
     remedy: "keep proof-discrimination-gate.yml's per-PR concurrency group with cancel-in-progress, its four pull_request trigger types and its 20-minute bound" },
+  // W1-T18572: a suite that follows imports by reading files has to say where it starts. A fixture tree that never had the
+  // suite starts no child.
+  { testFile: "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts",
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      "src/lib/affected-suites.ts", "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts",
+    ].includes(p) || (/^test\/.*\.test\.ts$/.test(p) && /\bruntimeSpecifiers\s*\(|\.[mc]?js\$\//.test(readHead?.(p) ?? "")))
+      && readHead?.("test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts") != null,
+    remedy: "name the files where the suite's import walk starts in a `// @census-closure: src/lib/x.ts` line, or `none` with the reason" },
   { testFile: "test/rules/the-root-scratch-ignore-stays-root-only.test.ts",
     trigger: ({ changed }) => changed.some((p) => [".gitignore", "scripts/census-precheck.mjs",
       "test/rules/the-root-scratch-ignore-stays-root-only.test.ts"].includes(p)),
