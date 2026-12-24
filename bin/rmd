@@ -72,15 +72,33 @@ process.stdout.write(kept.join(" "));
   unset RMD_LEARNED_NODE_OPTIONS
 fi
 
+# W1-T18440: changed packages are installed BEFORE the code that needs them loads. ensureInstallFresh (src/run-task.ts)
+# does the same check, but it lives in that code: on 2026-12-23 new code met old packages, every start died at import and
+# the install never ran. Only a tree that was installed before (it has a marker) and is not a link is asked. A failed
+# install names itself on stderr and the start goes on, so a registry outage never stops a daemon that still works.
+if { [ "${1:-}" = "daemon" ] || [ "${1:-}" = "serve" ]; } && [ ! -L "$DIR/node_modules" ] &&
+  [ -f "$DIR/node_modules/.rmd-install-hash" ] && [ -f "$DIR/scripts/install-checkout-refresh.mjs" ]; then
+  RMD_WANT_HASH="$(node -e '
+const fs = require("fs"), hash = require("crypto").createHash("sha256"), dir = process.argv[1] + "/";
+hash.update(fs.readFileSync(dir + "package.json", "utf8")).update("\0").update(fs.readFileSync(dir + "package-lock.json", "utf8"));
+process.stdout.write(hash.digest("hex"));' "$DIR" 2>/dev/null || true)"
+  if [ -n "$RMD_WANT_HASH" ] && [ "$RMD_WANT_HASH" != "$(cat "$DIR/node_modules/.rmd-install-hash" 2>/dev/null || true)" ]; then
+    echo "rmd $1: the packages in $DIR do not match its lock file; installing them before the code loads" >&2
+    (cd "$DIR" && node --import tsx scripts/install-checkout-refresh.mjs --repo "$DIR" --in-tree) >&2 ||
+      echo "rmd $1: the package install in $DIR failed (reason above); starting with the packages it has" >&2
+  fi
+  unset RMD_WANT_HASH
+fi
+
 # W1-T14921: the host watchdog verbs start from the bundle too. A bundled main has no tsx loader, so a self-sync
 # re-exec of its .ts entry could not start: they use it only where no re-exec can happen. That is: the guard is set, or
 # HEAD is on no branch both in this tree (a daemon's detached tree) and in the cwd's. Self-sync acts on --repo-root,
 # else the cwd's tree, else this one (resolveRepoRoot, src/lib/repo-location.ts), so naming --repo-root is doubt too.
-# Anything else starts tsx exactly as before.
+# Anything else starts tsx exactly as before. W1-T18553: `approve` and `reframe` follow the same rule.
 RMD_MAIN_VERB=""
 case "${1:-}" in
   daemon|review) RMD_MAIN_VERB="$1" ;;
-  host-alert|live-edits|progress-watchdog|deploy-run)
+  approve|reframe|host-alert|live-edits|progress-watchdog|deploy-run)
     RMD_NAMES_ROOT=""
     for RMD_ARG in "$@"; do
       if [ "$RMD_ARG" = "--repo-root" ]; then RMD_NAMES_ROOT=1; fi
@@ -112,7 +130,7 @@ if [ -n "$RMD_MAIN_VERB" ]; then
   if [ "${1:-}" = "review" ]; then
     printf 'tsx\t%s\n' "${RMD_MAIN_REASON:-resolver-gave-no-answer}" 2>/dev/null >&3 || true
   fi
-  # A watchdog verb on tsx starts exactly as it did before W1-T14921, with no entry named.
+  # Any other verb on tsx starts exactly as it did before W1-T14921, with no entry named.
   if [ "$RMD_MAIN_VERB" = daemon ] || [ "$RMD_MAIN_VERB" = review ]; then
     export RMD_MAIN_ENTRY="tsx:${RMD_MAIN_REASON:-resolver-gave-no-answer}"
   fi

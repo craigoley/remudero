@@ -8,6 +8,8 @@ import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { deserialize } from "node:v8";
+import { gunzipSync } from "node:zlib";
 import {
   BOARD_ROW_PROBE_FIELDS,
   BOARD_ROW_RETENTION,
@@ -18,6 +20,7 @@ import {
   type BoardRetentionRule,
   type Row,
 } from "#src/lib/board-projection.js";
+import { BOARD_RESUME_SAVE_ROWS } from "#src/lib/board-resume.js";
 import type { Clock } from "#src/lib/clock.js";
 import type { FeedbackEntry } from "#src/lib/feedback.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "#src/lib/ledger-carry.js";
@@ -25,7 +28,7 @@ import { createLedgerProjector, openProjectorReadModel, type LedgerProjector } f
 import { createNowView, type NowViewContext, type NowViewData, type NowViewOptions } from "#src/lib/now-view.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { acquireLease, type ReadModelDb, type ReadModelLease } from "#src/lib/read-model-db.js";
-import { computeBoardSnapshot } from "#src/lib/board.js";
+import { computeBoardSnapshot, feedRecentActivity, recentActivityEntries, savedRecentActivity, type BoardDeps } from "#src/lib/board.js";
 import { projectPlan, type GitHub, type PrRef } from "#src/lib/status.js";
 import { onReadModelClose, readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
 
@@ -556,4 +559,205 @@ test("W1-T14431 criterion 2: invariant:same-table — after rows are let go the 
   drain(board);
   assert.ok(rowValues(board).length > 0);
   assert.equal(board.internedStrings(), rowValues(board).length);
+});
+
+/** What a board says it did about its saved fold (W1-T18574). */
+interface Said { step: string; extra: Record<string, unknown> }
+const RESUME = { code: "a test's feed", save: () => undefined, load: () => {} };
+/** A board that saves and resumes its fold, and the rows it logs about that. */
+function resuming(w: World, over: Partial<BoardProjectionOptions> = {}): { board: BoardProjection; said: Said[]; steps(): string[] } {
+  const said: Said[] = [];
+  const board = w.board({ lease: w.lease, resume: RESUME, log: (step, extra) => void said.push({ step, extra }), ...over });
+  return { board, said, steps: () => said.map((row) => row.step).filter((step) => /board_(resumed|not_resumed|saved|save_failed)$/.test(step)) };
+}
+/** Everything a reader can get from a board. */
+const readable = (board: BoardProjection) => ({
+  rows: board.rows(), size: board.size(), strings: board.internedStrings(), projections: canonicalProjections(board),
+});
+/** The state a board saves, without the arrival numbers: a stand-in is offered once per read, so they depend on the reads. */
+function savedState(w: World, board: BoardProjection): unknown {
+  w.db.exec("DROP TABLE IF EXISTS board_resume");
+  board.save();
+  const state = deserialize(gunzipSync(w.db.prepare("SELECT state FROM board_resume").get()!.state as Uint8Array)) as { numbers: { ins?: number } };
+  delete state.numbers.ins;
+  const plain = (v: unknown): unknown => v instanceof Map ? new Map([...v].map(([k, x]) => [plain(k), plain(x)])) : v instanceof Set ? new Set([...v].map(plain))
+    : Array.isArray(v) ? v.map(plain) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === "ord" ? (x as number[])[0] : plain(x)])) : v;
+  return plain(state);
+}
+/** The plan and GitHub after a sleep in which no row arrived: a task was filed that rows already name, one was withdrawn,
+ *  one was renamed, and a pull request has a new title. */
+const MOVED_TASKS = [...IDS.filter((id) => id !== "W1-T5"), "W1-T8"].map((id) => ({ ...task(id), title: id === "W1-T4" ? "renamed" : `task ${id}` }));
+const MOVED_PLAN: Plan = { tasks: MOVED_TASKS, byId: new Map(MOVED_TASKS.map((one) => [one.id, one])) };
+const MOVED_GATEWAY = { ...GATEWAY, prByRef: (ref: number | string) => { const pr = GATEWAY.prByRef(ref); return pr && { ...pr, title: `${pr.title} again` }; } } as GitHub;
+/** Rows that arrive after a save: live rows, the next day's, a row older than every saved one, and a worker's stand-in. */
+function whileAsleep(): Row[] {
+  return [
+    ...appended(NOW0 + 60_000),
+    { ts: at(NOW0 - 20 * DAY), host: "h1", step: "sweep.disposed", task_id: "W1-T1", pr_number: 11, pr_url: url(11), head_sha: "h0", disposition: "waiting", reason: "late" },
+    { ts: at(NOW0 - 20 * DAY), host: "h1", step: "run.start", task_id: "W1-T7", run_id: "r7z", type: "implement" },
+    ...nextDay(NOW0 + 15 * 60_000),
+  ];
+}
+
+test("W1-T18574 criterion 1: a resumed board reads only the rows added since it was saved", (t) => {
+  const w = world(t, longLoad());
+  const first = resuming(w);
+  drain(first.board);
+  assert.deepEqual(first.steps(), ["read_model.board_not_resumed", "read_model.board_saved"], "a store without a saved fold is read in full, then saved");
+  assert.equal(first.said[0]!.extra.reason, "none");
+
+  w.set(NOW0 + 16 * 60_000);
+  const facts = (): number => Number(w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n);
+  const before = facts();
+  w.append(whileAsleep());
+  const added = facts() - before;
+  const next = resuming(w);
+  let read = 0;
+  for (let n = 0; n < 1_000; n++) {
+    const update = next.board.update({ force: true });
+    read += update.newRows;
+    if (update.caughtUp) break;
+  }
+  assert.deepEqual(next.steps(), ["read_model.board_resumed"]);
+  assert.ok(added > 10 && before > 1_000, `control: ${added} rows were added to ${before}`);
+  assert.equal(read, added, "it read the added rows and none before them");
+});
+
+test("W1-T18574 criterion 2: a resumed board holds exactly what a full read of the same store holds", (t) => {
+  const w = world(t, longLoad());
+  drain(resuming(w).board);
+  const compare = (phase: string, over: Partial<BoardProjectionOptions> = {}): void => {
+    const next = resuming(w, over);
+    drain(next.board);
+    assert.ok(next.steps().includes("read_model.board_resumed"), `control: ${phase}: the board resumed`);
+    w.db.exec("DROP TABLE board_resume");
+    const cold = resuming(w, over);
+    drain(cold.board);
+    assert.ok(cold.steps().includes("read_model.board_not_resumed"), `control: ${phase}: the other board read in full`);
+    assert.deepEqual(readable(next.board), readable(cold.board), phase);
+    w.append([{ ts: at(w.clock.now()), host: "h1", step: "sweep.pass", task_id: "DAEMON" }]);
+    drain(next.board);
+    drain(cold.board);
+    assert.deepEqual(savedState(w, next.board), savedState(w, cold.board), `${phase}: what the next rows are folded into`);
+  };
+  compare("nothing new");
+  w.set(NOW0 + 60_000);
+  w.append(newerWaits(40));
+  compare("rows that replace saved ones");
+  w.set(NOW0 + 16 * 60_000);
+  w.append(whileAsleep());
+  compare("a late row and a new day and week");
+  w.set(NOW0 + 9 * DAY);
+  compare("a week later with nothing new");
+  w.set(NOW0 + 9 * DAY + 60_000);
+  compare("another plan and other pull request titles, with nothing new", { readPlan: () => MOVED_PLAN, github: MOVED_GATEWAY, githubGeneration: () => "g2" });
+});
+
+test("W1-T18574 criterion 2: a now view resumed after a sleep shows what a view of every row shows", (t) => {
+  const slept = world(t);
+  const every = world(t);
+  const said: string[] = [];
+  const log = (step: string): void => void said.push(step);
+  const portable = (w: World, data: NowViewData): unknown => JSON.parse(JSON.stringify(data).split(w.root).join("<root>"));
+  const first = slept.view({ log });
+  built(slept, first);
+  for (const [phase, ms, rows] of [["the same evening", NOW0 + 60_000, appended(NOW0 + 60_000)], ["the next day", NOW0 + 15 * 60_000, nextDay(NOW0 + 15 * 60_000)]] as const) {
+    for (const w of [slept, every]) {
+      w.set(ms);
+      w.append(rows);
+    }
+    said.length = 0;
+    const woken = slept.view({ log });
+    const body = built(slept, woken);
+    assert.ok(said.includes("read_model.board_resumed"), `control: ${phase}: the view resumed`);
+    assert.ok(body.recent.entries.length > 0, "control: the recent feed holds entries");
+    assert.deepEqual(portable(slept, body), portable(every, built(every, every.view({ boardOptions: EVERY_ROW }))), phase);
+    woken.save();
+    assert.ok(said.includes("read_model.board_saved"), `${phase}: the view saved its fold when asked`);
+  }
+});
+
+test("W1-T18574 criterion 2: a now view resumed under a changed plan, with no new row, shows what a full read shows", (t) => {
+  const w = world(t);
+  w.set(NOW0 + 15 * 60_000);
+  w.append(nextDay(NOW0 + 15 * 60_000));
+  const before = built(w, w.view());
+  const moved = { readPlan: () => MOVED_PLAN, github: () => ({ github: MOVED_GATEWAY, generation: "g2", source: { asOf: null, state: "fresh" as const } }) };
+  const said: string[] = [];
+  const resumed = built(w, w.view({ ...moved, log: (step) => void said.push(step) }));
+  assert.ok(said.includes("read_model.board_resumed"), "control: the view resumed");
+  w.db.exec("DROP TABLE board_resume");
+  const full = built(w, w.view(moved));
+  const names = (body: NowViewData, id: string): boolean => body.recent.entries.some((entry) => entry.taskId === id);
+  assert.deepEqual([names(before, "W1-T8"), names(before, "W1-T5")], [false, true], "control: the feed before the plan moved");
+  assert.deepEqual([names(full, "W1-T8"), names(full, "W1-T5")], [true, false], "control: a full read shows the filed task and not the withdrawn one");
+  assert.deepEqual(resumed, full);
+});
+
+test("W1-T18574 criterion 2: a saved feed keeps a filed task's entries behind many rows of unfiled ones", () => {
+  const event = (id: string, n: number): Row => ({ ts: at(NOW0 + n * 1_000), task_id: id, step: "verdict", verdict: "FAIL" });
+  const deps = (plan: Plan): BoardDeps => ({ plan, github: GATEWAY, ledgerPath: "" }) as unknown as BoardDeps;
+  const rows = [event("W1-T1", 0), ...Array.from({ length: 4_500 }, (_, n) => event(n % 10 === 0 ? "W1-T8" : `W1-T${900 + n}`, n + 1))];
+  const first = savedRecentActivity.create();
+  feedRecentActivity(deps(PLAN), first, rows);
+  const next = savedRecentActivity.create();
+  savedRecentActivity.load(next, structuredClone(savedRecentActivity.save(first)));
+  feedRecentActivity(deps(MOVED_PLAN), next, []);
+  const full = savedRecentActivity.create();
+  feedRecentActivity(deps(MOVED_PLAN), full, rows);
+  assert.equal(recentActivityEntries(full).length, 20, "control: a page of the filed task's entries");
+  assert.deepEqual(recentActivityEntries(next), recentActivityEntries(full));
+  assert.ok((savedRecentActivity.save(next) as { log: unknown[] }).log.length <= 2_000, "the saved feed stays bounded");
+});
+
+test("W1-T18574 criterion 3: a saved board that may not fit is not used, and the reason is logged", (t) => {
+  const w = world(t);
+  const cold = (): unknown => {
+    const board = w.board({ lease: w.lease });
+    drain(board);
+    return readable(board);
+  };
+  const refused = (over?: Partial<BoardProjectionOptions>): unknown => {
+    const next = resuming(w, over);
+    drain(next.board);
+    assert.deepEqual(next.steps(), ["read_model.board_not_resumed", "read_model.board_saved"], "read in full, then saved again");
+    assert.deepEqual(readable(next.board), cold(), "the board is the one a full read gives");
+    return next.said.find((row) => row.step === "read_model.board_not_resumed")!.extra.reason;
+  };
+  assert.equal(refused(), "none");
+  assert.equal(refused({ resume: { ...RESUME, code: "another feed" } }), "code_moved", "other code made it");
+  assert.equal(refused(), "code_moved");
+  w.db.exec("DELETE FROM fact WHERE seq = (SELECT min(seq) FROM fact WHERE step = 'sweep.disposed')");
+  assert.equal(refused(), "facts_moved", "a fact row under it was deleted");
+  w.db.exec("UPDATE fact SET ts_ms = ts_ms + 1 WHERE seq = (SELECT min(seq) FROM fact WHERE step = 'sweep.disposed')");
+  assert.equal(refused(), "facts_moved", "a fact row under it moved in time");
+  w.db.exec("UPDATE board_resume SET state = x'00'");
+  assert.equal(refused(), "unreadable", "its bytes do not read");
+  const last = resuming(w);
+  drain(last.board);
+  assert.deepEqual(last.steps(), ["read_model.board_resumed"], "control: the state saved after each refusal is used");
+});
+
+test("W1-T18574 criterion 3: a board that cannot save still shows its rows, and says so", (t) => {
+  const w = world(t);
+  const next = resuming(w, { resume: { ...RESUME, save: () => () => "a function does not serialize" } });
+  drain(next.board);
+  assert.deepEqual(next.steps().slice(0, 2), ["read_model.board_not_resumed", "read_model.board_save_failed"]);
+  assert.ok(next.board.rows().length > 1);
+});
+
+test("W1-T18574 criterion 4: a running board saves again only after many rows or when asked", (t) => {
+  const w = world(t);
+  const next = resuming(w);
+  drain(next.board);
+  w.set(NOW0 + 60_000);
+  w.append(appended(NOW0 + 60_000));
+  drain(next.board);
+  const saves = (): number => next.steps().filter((step) => step === "read_model.board_saved").length;
+  assert.ok(appended(NOW0).length < BOARD_RESUME_SAVE_ROWS);
+  assert.equal(saves(), 1, "a few live rows write nothing");
+  next.board.save();
+  assert.equal(saves(), 2, "asked, it saves");
+  next.board.save();
+  assert.equal(saves(), 2, "asked again with nothing new, it writes nothing");
 });

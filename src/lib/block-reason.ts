@@ -83,11 +83,15 @@ export function speaksOfFetching(text: string): boolean {
   return FETCH_WORD.test(flat) || namesFetchedData(flat);
 }
 
-/** The fetch command a worker's report names, or undefined. The contract's own `<...>` placeholder is no command. */
+/** A worker that needs no data sometimes fills the line in all the same: "not applicable (no external data needed)". */
+const NO_FETCH_NEEDED = /^(?:not applicable|not needed|no external data|none|n\/a|nothing)(?=$|[\s.,:;(])/i;
+
+/** The fetch command a worker's report names, or undefined. Neither the contract's own `<...>` placeholder nor an
+ *  answer that says no data is needed is a command. */
 export function parseExternalDataUnreachable(report: string): { fetchCommand: string } | undefined {
   const last = [...report.matchAll(new RegExp(`^[ \\t]*${EXTERNAL_DATA_REPORT_KEY}:[ \\t]*(.*)$`, "gm"))].at(-1);
   const fetchCommand = (last?.[1] ?? "").trim().replace(/^`(.*)`$/, "$1").trim();
-  return fetchCommand && !fetchCommand.startsWith("<") ? { fetchCommand } : undefined;
+  return fetchCommand && !fetchCommand.startsWith("<") && !NO_FETCH_NEEDED.test(fetchCommand) ? { fetchCommand } : undefined;
 }
 
 /** The blocked run's result. `RunResult`'s union does not list this verdict yet, so the one widening cast is here. */

@@ -40,7 +40,8 @@
     - learnings/testing.yaml
   origin: "feedback#fb-1789601878740-3711ab"
   plan_refs: ["W1-T3709", "W1-T3712"]
-  status: queued
+  status: blocked
+  retirement: closed  # operator 2026-12-23: CLAUDE.md and doctrine/ledger-and-evidence-discipline/git-fixture-identity.md already state this lesson
   attempts: 0
   note: |
     Add an entry with files matching the code it constrains and src citing the feedback id.
@@ -52,9 +53,9 @@
 - id: W1-T9960
   title: "Land the source-map coverage and explicit staging session lessons in testing learnings"
   repo: remudero
-  depends_on: [W1-T9959]
+  depends_on: []
   type: implement
-  verify: human
+  verify: auto  # operator 2026-12-23: released; low risk, one learnings file
   principles: {tdd: strict}
   risk: low
   budget_usd: 2.00
@@ -69,7 +70,7 @@
     Measure coverage with --enable-source-maps or tsx line numbers can misreport covered lines.
     Stage by explicit path rather than git add -A. After interrupted runs, sweep only owned
     disposable test/.tmp-w1-* and test/fixtures/**/zzz-*probe* artifacts; preserve shared or
-    unpublished work. This task follows the fixture lesson to serialize edits to testing.yaml.
+    unpublished work.
   acceptance:
     - claim: "the source-map coverage lesson is landed"
       proof: "grep: measure coverage with --enable-source-maps in learnings/testing.yaml"

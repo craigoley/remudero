@@ -120,7 +120,9 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // producer (test/fix-lane/a-fix-round-closes-the-class-of-its-finding.test.ts pins the footer text).
   // W1-T16035 re-baselined fix: the worker-owned footer says commit and do NOT push, and that the harness pushes after
   // its own pre-push checks (test/fix-lane/a-fix-round-typechecks-and-runs-its-affected-suites-before-push.test.ts pins the text).
-  assert.equal(sha256(fix), "8742c0c9cf86f4c059a57ab28ac280c7e550370566de5a6a245f60660ab572ea");
+  // W1-T17143 re-baselined fix: the reviewer-unmet round carries FINDING_DISPOSITION_LINES and nothing else changed: without that
+  // block the prompt still hashes to 8742c0c9 (test/fix-lane/a-fix-round-records-how-it-answered-each-unmet-review-finding.test.ts pins the text).
+  assert.equal(sha256(fix), "c8dd2a45a5f0bd4d9ea20ff71b7717d02745bf883024a2f0a142752554d1b46b");
   assert.equal(sha256(prerequisite), "802d1ed90dfcdf9bafe73c210c63c61a2856e36228cd268235bc412543518b2b");
   // W1-T3656 DELIBERATELY diverged this ONE template. renderReconPrompt no longer names shell
   // binaries ("git remote -v, git log --oneline -5, ls"), because a worker holding the allowlisted

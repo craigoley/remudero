@@ -118,13 +118,14 @@ import {
 import { routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
+import { noteReviewLaneChild } from "./review-lane-children.js";
 import { validateWorkerSettings, validateWorkerSettingsFile } from "./settings.js";
 import { resolveWorkerPolicyPaths } from "./worker-policy-paths.js";
 import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntimeFile, InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile } from "./instance-registry-selection.js";
 import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
-import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { foreignPackage, hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
@@ -176,9 +177,12 @@ import { feedbackLineagePayload, feedbackLineageSnapshot } from "./contributor-a
 import { envelope as feedbackLineageEnvelope } from "./untrusted-envelope.js";
 import { openLearnedReservation, type LearnedReservation, type LearnedReservationOptions } from "./host-memory-learning.js";
 import type { HostMemoryLedgerOptions, MemoryReservationHandle, WorkerClass } from "./host-memory-ledger.js";
+import { recordAbandonedOutput } from "./abandoned-output-record.js";
 import { recordShadowMemoryVerdict } from "./host-memory-shadow.js";
 import {
   buildContainedSpawnFn,
+  messagesUntilAbandoned,
+  type AbandonedOutput,
   spawnDetachedGroup,
   teardownProcessGroup,
   withWorkerGroupTeardown,
@@ -2509,6 +2513,7 @@ function reservationBoundContainment(
     spawn: (opts, onStderr, onSpawnError) => {
       const spawned = spawn(opts, onStderr, onSpawnError);
       memory.bindRoot(spawned.pid);
+      noteReviewLaneChild(spawned.pid, spawned.process);
       return spawned;
     },
   };
@@ -3886,7 +3891,15 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // `withWorkerGroupTeardown` guarantees teardown against it once the stream settles on EITHER path, so a run's process
     // group never outlives its own teardown. That closure also owns stderr piping, because a custom spawn gets none from the
     // SDK (W1-T117).
-    const pidRef: { pid?: number; outputClosed?: Promise<void> } = {};
+    // W1-T18569: when the exited CLI's output had to be closed for it, the reader below is told, and the ledger names the run.
+    let outputAbandoned!: (output: AbandonedOutput) => void;
+    const abandonedOutput = new Promise<AbandonedOutput>((resolve) => { outputAbandoned = resolve; });
+    const pidRef: Parameters<typeof buildContainedSpawnFn>[2] = {
+      onOutputAbandoned: (output) => {
+        outputAbandoned(output);
+        recordAbandonedOutput(config, args, "claude", output);
+      },
+    };
     const spawnContainedBase = boundContainment.spawn ?? spawnDetachedGroup;
     const spawnContained: typeof spawnContainedBase = withWorkerPidReport(spawnContainedBase, args.onWorkerPid);
     const teardownContained = args.containment?.teardown ?? ((pgid: number) => void teardownProcessGroup(pgid));
@@ -4086,6 +4099,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             harness: { fixture: args.queryFn !== undefined || args.containment?.spawn !== undefined, resume: options.resume !== undefined },
             stderrOutput,
             stderrFailure: () => stderrFailure,
+            outputAbandoned: abandonedOutput,
+            aborted: () => options.abortController?.signal.aborted === true,
             settleOutput: async () => {
               if (pidRef.pid !== undefined) teardownOnce(pidRef.pid);
               await pidRef.outputClosed;
@@ -4846,6 +4861,9 @@ export async function collectWorkerResult(
     stderrFailure?: () => StderrFailure | undefined;
     /** Teardown and drain the child pipes after the SDK stream ends, before judging retained output. */
     settleOutput?: () => Promise<void>;
+    /** W1-T18569: settles when the exited worker's output was closed for it; the stream then ends here. `aborted` says why. */
+    outputAbandoned?: Promise<AbandonedOutput>;
+    aborted?: () => boolean;
     /** Configured input, logged verbatim — defaults to `DEFAULT_MODEL_LABEL`. */
     model?: string;
     /** Configured input, logged verbatim — defaults to `DEFAULT_EFFORT_LABEL`. */
@@ -4930,7 +4948,7 @@ export async function collectWorkerResult(
     sink: opts.flightSignalSink });
 
   try {
-    for await (const raw of messages) {
+    for await (const raw of opts.outputAbandoned ? messagesUntilAbandoned(messages, opts.outputAbandoned, opts.aborted) : messages) {
       observeWorkerToolLineage(toolLineage, raw);
       const msg = raw as { type?: string; message?: unknown };
       if (msg.type === "system") {
@@ -6627,6 +6645,18 @@ export function reprovisionWorktreeDependencies(
   }
   opts.log?.("deps.reprovisioned", { package: name.name, worktreePath, from_hash: fromHash, to_hash: toHash, reason, node_modules: tree });
   return { kind: "reprovisioned", fromHash, toHash, nodeModules: tree };
+}
+
+/** W1-T18437: a tree cut at origin/main links the daemon's own packages, and those are older after a package upgrade until the
+ *  daemon restarts. On 2026-12-23 every review child of such a daemon died at import. A tree that needs another version of a
+ *  package gets the set keyed by its own lock file, installed once under the deps root; when that fails the tree is refused. */
+export function matchTreePackages(repoDir: string, worktreePath: string, opts: () => WorktreeAddDepsArg): void {
+  const foreign = foreignPackage(worktreePath);
+  if (foreign === undefined) return;
+  const outcome = reprovisionWorktreeDependencies(repoDir, worktreePath, `fresh origin/main tree: ${foreign}`, opts());
+  if (outcome.kind === "failed") {
+    throw new Error(`${worktreePath}: ${foreign}, and its own set could not be installed (${outcome.stage}): ${outcome.reason}`);
+  }
 }
 
 /** Is `glob` a workspace pattern this repo's workspace-linking is willing to read? Only a normalized relative path
