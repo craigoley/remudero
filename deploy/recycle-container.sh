@@ -1085,6 +1085,8 @@ FIRST_BOOT="${RMD_RECYCLE_FIRST_BOOT:-0}"
 
 # W1-T11454: an inherited selection re-runs this script with the same arguments, before anything is touched.
 RECYCLE_ORIGINAL_ARGS=("$@")
+# W1-T18400: a rollback starts an image that is already here. `:latest` is the image that just failed, so nothing is pulled.
+LOCAL_IMAGE_ID=""
 LEAVE_SELECTED_REGISTRY=0
 SELECTED_REGISTRY_LEAVING=0
 CLI_RETARGET=""
@@ -1095,6 +1097,7 @@ while [ $# -gt 0 ]; do
     --image)       IMAGE="${2:?--image needs a value}"; CLI_RETARGET="${CLI_RETARGET} --image"; shift 2 ;;
     --container)   CONTAINER_NAME="${2:?--container needs a value}"; CLI_RETARGET="${CLI_RETARGET} --container"; shift 2 ;;
     --instance)    shift 2 ;;
+    --local-image) LOCAL_IMAGE_ID="${2:?--local-image needs an image id}"; shift 2 ;;
     --first-boot)  FIRST_BOOT=1; shift ;;
     --leave-selected-registry) LEAVE_SELECTED_REGISTRY=1; shift ;;
     --commission-git-author) shift ;;
@@ -2062,7 +2065,9 @@ if [ -n "${HOST_RECYCLE_LOCK}" ]; then
 fi
 recycle_phase registry_login
 
-if command -v az >/dev/null 2>&1; then
+if [ -n "${LOCAL_IMAGE_ID}" ]; then
+  echo "recycle-container: no registry login and no pull — starting the local image ${LOCAL_IMAGE_ID}"
+elif command -v az >/dev/null 2>&1; then
   echo "recycle-container: az acr login -n ${REGISTRY}"
   source "${SCRIPT_DIR}/acr-login.sh"
   if ! rmd_acr_login "${REGISTRY}"; then
@@ -2103,6 +2108,7 @@ if ! PULL_LOG="$(mktemp "${RECYCLE_TMPDIR%/}/rmd-recycle-container-pull-log.XXXX
   exit 1
 fi
 
+if [ -z "${LOCAL_IMAGE_ID}" ]; then
 echo "recycle-container: docker pull ${REF}"
 # ${PIPESTATUS[0]}, NOT the pipeline's own status — the same trap deploy/host-update.sh guards
 # against: `docker pull | tee | sed` would report tee/sed's status, which is always 0, and a failed
@@ -2119,13 +2125,19 @@ if [ "${PULL_RC}" -ne 0 ] || grep -qiE 'authentication required|unauthorized|den
   echo "  failure of this exact kind silently relaunched the STALE cached image instead." >&2
   exit 1
 fi
-PULLED_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${REF}" 2>/dev/null || true)"
+fi
+PULLED_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${LOCAL_IMAGE_ID:-${REF}}" 2>/dev/null || true)"
+if [ -z "${PULLED_IMAGE_ID}" ] && [ -n "${LOCAL_IMAGE_ID}" ]; then
+  recycle_reason "recycle-container: REFUSING — the local image ${LOCAL_IMAGE_ID} is not on this host." >&2
+  echo "  ${CONTAINER_NAME} is untouched." >&2
+  exit 1
+fi
 if [ -z "${PULLED_IMAGE_ID}" ]; then
   recycle_reason "recycle-container: REFUSING — pulled ${REF} but could not read an image id back." >&2
   echo "  ${CONTAINER_NAME} is untouched." >&2
   exit 1
 fi
-echo "recycle-container: pulled image id ${PULLED_IMAGE_ID}"
+echo "recycle-container: $([ -n "${LOCAL_IMAGE_ID}" ] && echo local || echo pulled) image id ${PULLED_IMAGE_ID}"
 selected_registry_image "${PULLED_IMAGE_ID}"
 
 COMMISSION_PHASE="smoke"
@@ -3429,7 +3441,7 @@ fi
 if ! docker image inspect "${PULLED_IMAGE_ID}" >/dev/null 2>&1; then
   echo "recycle-container: pulled image ${PULLED_IMAGE_ID} is gone after the wait; re-pulling ${REF} once" >&2
   REPULLED_IMAGE_ID=""
-  if docker pull "${REF}" >/dev/null 2>&1; then
+  if [ -z "${LOCAL_IMAGE_ID}" ] && docker pull "${REF}" >/dev/null 2>&1; then
     REPULLED_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${REF}" 2>/dev/null || true)"
   fi
   if [ -z "${REPULLED_IMAGE_ID}" ]; then
@@ -3623,7 +3635,7 @@ elif [ "${SELECTED_REGISTRY_ACTIVE}" != 1 ] && declare -F rmd_launch_instance_na
 fi
 DOCKER_RUN_ARGS+=(-e "RMD_SERVE_API_URL=${SERVE_API_URL}")
 LAUNCH_IMAGE="${REF}"
-if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ]; then LAUNCH_IMAGE="${PULLED_IMAGE_ID}"; fi
+if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ] || [ -n "${LOCAL_IMAGE_ID}" ]; then LAUNCH_IMAGE="${PULLED_IMAGE_ID}"; fi
 DOCKER_RUN_ARGS+=("${LAUNCH_IMAGE}" ./bin/rmd daemon --repo "${DAEMON_REPO}" --allow-self-target)
 selected_registry_recheck
 selected_registry_mounts "${DOCKER_RUN_ARGS[@]}"
