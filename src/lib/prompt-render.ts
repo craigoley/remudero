@@ -861,8 +861,15 @@ export function renderFixPrompt(opts: {
               // end. The cause text is authored HERE, never by CI, but it is still neutralized
               // and kept inside the fence — the check name beside it is attacker-influenceable,
               // and a reader must not have to know which half of a fenced block to trust.
+              // W1-T15239: a verdict written into logTail beside a cause (a CodeQL policy status has
+              // no Actions job, so its cause stays no-job-id) is rendered, neutralized, BEFORE the
+              // cause sentence; an empty tail renders exactly as before.
+              const writtenVerdict = f.logUnavailable && f.logTail.trim() !== ""
+                ? `   log tail:\n${neutralizeFenceMarkers(f.logTail)}\n`
+                : "";
               const body = f.logUnavailable
-                ? `   ${neutralizeFenceMarkers(describeCiLogUnavailable(f.logUnavailable))}\n` +
+                ? writtenVerdict +
+                  `   ${neutralizeFenceMarkers(describeCiLogUnavailable(f.logUnavailable))}\n` +
                   (f.statusDescription ? `   The status description below is available; the Actions log remains unavailable.\n`
                     : `   TREAT THIS AS "I CANNOT SEE WHY THIS FAILED", NOT AS A CLEAN CHECK.\n`)
                 : `   log tail:\n${neutralizeFenceMarkers(f.logTail)}\n`;
