@@ -292,6 +292,8 @@ export interface RefusedPrOpenBranch {
   contractRevision?: string;
   /** W1-T17685: the task's previous `pr.open_refused` row, from {@link previousRefusedOpen}. */
   previousRefusal?: Record<string, unknown>;
+  /** W1-T18788: the worker's changes the pushed commit does not hold, and whether the refused proof passes beside them. */
+  leftOut?: { fields: Record<string, unknown>; proofPassesWithThem?: boolean };
 }
 
 /** W1-T17685: the task's newest `pr.open_refused` row. Repeats land hours apart, so the archives are read too, and only
@@ -343,6 +345,8 @@ export function recordRefusedPrOpen(
     ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
     ...(at.contractRevision !== undefined ? { pre_dispatch_contract_revision: at.contractRevision } : {}),
     ...(at.proofCorrection ? { proof_correction: at.proofCorrection.outcome } : {}),
+    ...at.leftOut?.fields,
+    ...(at.leftOut?.proofPassesWithThem === undefined ? {} : { passes_with_left_out: at.leftOut.proofPassesWithThem }),
   };
   log("pr.open_refused", refusal);
   const repeated = isIdenticalPrOpenRefusal(refusal, at.previousRefusal);
