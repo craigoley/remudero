@@ -719,7 +719,7 @@ export interface ArmDeps<A extends boolean = false> {
    *  baseline is the only refresh cause. Absent, or any answer but `pass`: the branch is updated. */
   judgeWriteOnlyBaseline?: (prUrl: string, headSha: string) => MaybeAsync<WriteOnlyBaselineJudgement, A>;
   /** W1-T17930 — OPTIONAL. The type check and closest suites on the merge of this exact green, passed head with main's tip,
-   *  asked when a main change to its own files is the only refresh cause. `wait` false may answer `running`. Absent, or any
+   *  asked when it judges every refresh cause ({@link onlyOwnFilesRefresh}). `wait` false may answer `running`. Absent, or any
    *  answer but `pass` and `running`: the branch is updated. */
   judgeMergedHead?: (prUrl: string, headSha: string, wait: boolean) => MaybeAsync<MergedHeadJudgement, A>;
   /** W1-T17930 — why a pass no longer counts at origin's tips; undefined when it does. Read at the write. */
@@ -1408,7 +1408,7 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
   ownFilesPassedHolders?: string[];
   /** W1-T15505 — the gate's answer on the merged tree when its baseline was the only refresh cause. */
   writeOnlyBaseline?: WriteOnlyBaselineJudgement;
-  /** W1-T17930 — the check of this head's merge with main, asked when an own-file overlap was the only refresh cause. */
+  /** W1-T17930 — the check of this head's merge with main, asked when it judges every refresh cause ({@link onlyOwnFilesRefresh}). */
   mergedHead?: MergedHeadJudgement;
   mergeabilityUnknownElapsedMs?: number;
   /** W1-T5748 — why a behind plan PR was safe to merge as-is. */
@@ -1816,7 +1816,7 @@ function* ownFilesRefreshSteps(
   if (merged !== undefined && "outcome" in merged) return { proceed: false, result: merged };
   if (merged?.verdict === "pass") {
     deps.say(`automerge.merged_head_passed (W1-T17930): head ${merged.headSha} type-checks merged with main ` +
-      `${merged.mainSha}, which changed its files ${own.files.join(",")} — not updated: ${prUrl}`);
+      `${merged.mainSha}, which changed ${own.files.join(",")} — not updated: ${prUrl}`);
     return { proceed: true, ...(bound !== undefined ? { bound } : {}), mergedHead: { judged: merged, refresh } };
   }
   if (merged?.ended) {
@@ -1832,7 +1832,7 @@ function* ownFilesRefreshSteps(
   return yield* updateBehindBranchSteps(prUrl, deps, baseEvidence, { ...refresh, ...(merged !== undefined ? { mergedHead: merged } : {}) }, context);
 }
 
-/** W1-T17930 — the merged head check when an own-file overlap is the only refresh cause and this head's required checks are
+/** W1-T17930 — the merged head check when it judges every refresh cause and this head's required checks are
  *  green; undefined when it is not asked. Only the sweep, which holds a whole pass, does not wait for the answer. */
 function* mergedHeadSteps(
   prUrl: string,
@@ -3629,7 +3629,7 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
   // every proof run again there, and the pass is kept only while the PR's own diff is unchanged (W1-T15392). Asked of every head,
   // each merge to a busy file or to package.json sent every green PR behind it back through CI, 72 times in 7 days.
   // W1-T17850: a head next in line is refreshed here, once, because its PASS would lead to the same refresh and a second slot.
-  // W1-T18019: only for a change the merge step cannot judge on the merged tree, such as a shared CI file.
+  // W1-T18019: only for a change the merge step cannot judge on the merged tree, such as a package file.
   // With no ledger to say whether this pull request had its one refresh, it gets none.
   const refreshLines = deps.ledgerLines?.();
   const nextInLine = ctx.nextInLine === true && refreshLines !== undefined && !refreshedNextInLine(refreshLines, prUrl);
