@@ -128,7 +128,7 @@ test("core's prefixed mount and the selected instance's mount each read only the
     assert.equal(siteBody.repository, "craigoley/remudero-site");
     assert.deepEqual(siteBody.items.map(i => i.issueUrl), [SITE_ISSUE], "no core conversation leaks into another instance's mailbox");
     assert.equal(siteBody.items[0]!.correspondence.state, "archived");
-    // A non-core instance has no cached board, so its counts honestly report incomplete coverage.
+    // This service runs no read model, so the instance has no board reading and its counts report incomplete coverage.
     assert.equal(siteBody.coverage.sources.board, "unavailable");
     assert.equal(siteBody.counts.complete, false);
     assert.equal(siteBody.counts.total, null);

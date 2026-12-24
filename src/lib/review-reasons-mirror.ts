@@ -5,8 +5,9 @@
  * Public remudero-review evidence carries no reasons ("detailed evidence retained on host"), so every build thread
  * had to wait on a host session to read `review.posted` rows by hand. This mirror renders each new `review.posted`
  * row into `review-reasons/pr-<n>/<head>.md` holding ONLY the pull request, head, round, reviewer code sha, provider
- * and model, verdict state and, per criterion, its claim, met, proof_exec and the reviewer's verbatim reason, and
- * commits every pending file in one commit to that one branch.
+ * and model, verdict state, per criterion its claim, met, proof_exec and the reviewer's verbatim reason, and the
+ * review's answer to each earlier finding on the same code (W1-T18547), and
+ * commits the pending files to that one branch, a bounded number per commit (W1-T15988).
  *
  * INVARIANT mirror-changes-nothing: the mirror never posts a status, comment or pull request, never writes any ref but
  * `refs/heads/review-reasons`, refuses a destination GitHub does not report private (checked before every push), and
@@ -17,8 +18,9 @@ import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Clock } from "./clock.js";
+import { earlierAnswersOfRow, type AnsweredFinding } from "./review-earlier-findings.js";
 import { createIncrementalLedgerUnion } from "./ledger-union.js";
-import { planDestinationRepository } from "./plan-destination.js";
+import { privateRecordsDestination, type EscalationRegistryRead } from "./plan-destination.js";
 
 type Row = Record<string, unknown>;
 
@@ -31,10 +33,12 @@ export const REVIEW_REASONS_MIRROR_FAILED_STEP = "review_reasons.mirror_failed";
 /** The steps the mirror reads: the reviews it mirrors, and its own rows. */
 export const REVIEW_REASONS_READ_STEPS = ["review.posted", REVIEW_REASONS_MIRRORED_STEP, REVIEW_REASONS_MIRROR_FAILED_STEP] as const;
 
-/** Where one pull request head's reasons live on the branch. */
-export function reviewReasonsPath(prNumber: number, headSha: string): string {
-  return `review-reasons/pr-${prNumber}/${headSha}.md`;
+/** Where one pull request head's reasons live on the branch: core's at the top, every other repository's in a folder of its name (W1-T18390). */
+export function reviewReasonsPath(prNumber: number, headSha: string, repo = "remudero"): string {
+  return `review-reasons/${repo.toLowerCase() === "remudero" ? "" : `${repo}/`}pr-${prNumber}/${headSha}.md`;
 }
+
+const pathOf = (r: MirroredReview): string => reviewReasonsPath(r.prNumber, r.headSha, r.prUrl.split("/").at(-3));
 
 /** One criterion as the mirror records it: exactly these four fields. */
 export interface MirroredCriterion {
@@ -57,6 +61,8 @@ export interface MirroredReview {
   model: string | null;
   state: string;
   criteria: MirroredCriterion[];
+  /** Absent for a review that was shown no earlier finding, so its record is unchanged. */
+  earlierAnswers?: AnsweredFinding[];
 }
 
 const prNumberOf = (url: string): number | undefined => {
@@ -99,6 +105,7 @@ export function mirroredReviewsOf(rows: readonly Row[]): MirroredReview[] {
     const prUrl = String(row.pr_url);
     const round = (rounds.get(prUrl) ?? 0) + 1;
     rounds.set(prUrl, round);
+    const earlierAnswers = earlierAnswersOfRow(row);
     const provenance = row.evaluator_provenance !== null && typeof row.evaluator_provenance === "object" ? row.evaluator_provenance as Row : {};
     out.push({
       key, ts: String(row.ts), prUrl, prNumber: prNumberOf(prUrl)!, headSha: String(row.head_sha), round,
@@ -107,6 +114,7 @@ export function mirroredReviewsOf(rows: readonly Row[]): MirroredReview[] {
       model: typeof provenance.requestedModel === "string" ? provenance.requestedModel : null,
       state: typeof row.state === "string" ? row.state : "unknown",
       criteria: criteriaOf(row.decision_verdict),
+      ...(earlierAnswers.length === 0 ? {} : { earlierAnswers }),
     });
   }
   return out;
@@ -137,6 +145,10 @@ export function renderHeadRecord(reviews: readonly MirroredReview[]): string {
       lines.push("", `### Criterion ${i + 1}`, "", `- Claim: ${c.claim}`, `- Met: ${c.met}`, `- Proof exec: ${c.proof_exec || "unrecorded"}`,
         "- Reason:", "", fenced(c.reason));
     });
+    for (const a of r.earlierAnswers ?? []) {
+      lines.push("", `### Earlier finding ${a.id}`, "", `- Criterion: ${a.criterion}`, `- Answer: ${a.answer}`,
+        "- Finding:", "", fenced(a.finding), "", "- Evidence:", "", fenced(a.evidence));
+    }
   }
   return `${lines.join("\n")}\n`;
 }
@@ -167,11 +179,61 @@ function failure(ports: ReviewReasonsMirrorPorts, rows: readonly Row[], pending:
 
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e).slice(0, 2000);
 
+/** How many head files one commit carries: GitHub times out on a tree write that holds a whole backlog. */
+export const REVIEW_REASONS_BATCH_HEADS = 100;
+
+/** The head files of the pending reviews, the one with the newest review first, cut into batches of one commit each. */
+function batchesOf(pending: readonly MirroredReview[]): string[][] {
+  const paths = [...new Set(pending.map(pathOf).reverse())];
+  return Array.from({ length: Math.ceil(paths.length / REVIEW_REASONS_BATCH_HEADS) },
+    (_, i) => paths.slice(i * REVIEW_REASONS_BATCH_HEADS, (i + 1) * REVIEW_REASONS_BATCH_HEADS));
+}
+
+/** Commits these head files on top of the branch, after GitHub reports the destination private. Returns the commit. */
+async function commitHeads(ports: ReviewReasonsMirrorPorts, destination: { owner: string; repo: string }, files: ReadonlyMap<string, string>, reviews: number): Promise<string> {
+  const repo = `repos/${destination.owner}/${destination.repo}`;
+  // Re-checked before EVERY push: a destination that is not private receives nothing.
+  const meta = await ports.api(["api", repo]) as Row;
+  if (meta?.private !== true || (meta.visibility !== undefined && meta.visibility !== "private")) {
+    throw new Error(`refused: GitHub does not report ${destination.owner}/${destination.repo} private`);
+  }
+  let parent: string | undefined;
+  let baseTree: string | undefined;
+  try {
+    const ref = await ports.api(["api", `${repo}/git/ref/heads/${REVIEW_REASONS_BRANCH}`]) as { object?: { sha?: unknown } };
+    parent = typeof ref?.object?.sha === "string" ? ref.object.sha : undefined;
+  } catch {
+    // deliberate: an absent branch reads as an error; the pass then creates it, and a create that collides fails the pass.
+    parent = undefined;
+  }
+  if (parent !== undefined) {
+    const commit = await ports.api(["api", `${repo}/git/commits/${parent}`]) as { tree?: { sha?: unknown } };
+    if (typeof commit?.tree?.sha !== "string") throw new Error(`the ${REVIEW_REASONS_BRANCH} head commit names no tree`);
+    baseTree = commit.tree.sha;
+  }
+  const tree = await ports.api(["api", "--method", "POST", `${repo}/git/trees`, "--input", "-"], {
+    ...(baseTree === undefined ? {} : { base_tree: baseTree }),
+    tree: [...files].map(([path, content]) => ({ path, mode: "100644", type: "blob", content })),
+  }) as { sha?: unknown };
+  if (typeof tree?.sha !== "string") throw new Error("the tree write returned no sha");
+  const commit = await ports.api(["api", "--method", "POST", `${repo}/git/commits`, "--input", "-"], {
+    message: `review-reasons: mirror ${reviews} review(s) across ${files.size} head(s) (W1-T15465)`,
+    tree: tree.sha, parents: parent === undefined ? [] : [parent],
+  }) as { sha?: unknown };
+  if (typeof commit?.sha !== "string") throw new Error("the commit write returned no sha");
+  if (parent === undefined) {
+    await ports.api(["api", "--method", "POST", `${repo}/git/refs`, "-f", `ref=refs/heads/${REVIEW_REASONS_BRANCH}`, "-f", `sha=${commit.sha}`]);
+  } else {
+    await ports.api(["api", "--method", "PATCH", `${repo}/git/refs/heads/${REVIEW_REASONS_BRANCH}`, "-f", `sha=${commit.sha}`, "-F", "force=false"]);
+  }
+  return commit.sha;
+}
+
 /**
- * One mirror pass. Every pending review's head file is re-rendered from all of that head's reviews and committed in
- * ONE commit to `review-reasons`, after GitHub reports the destination private. Then one `review_reasons.mirrored`
- * row per review makes the pass idempotent. Any failure writes one `review_reasons.mirror_failed` row and leaves
- * every review pending. Never throws.
+ * One mirror pass. Every pending review's head file is re-rendered from all of that head's reviews and committed to
+ * `review-reasons`, at most {@link REVIEW_REASONS_BATCH_HEADS} files a commit and the newest reviews first (W1-T15988).
+ * After each commit one `review_reasons.mirrored` row per review in it makes the pass idempotent. A failure writes one
+ * `review_reasons.mirror_failed` row and ends the pass: what landed stays mirrored, the rest stays pending. Never throws.
  */
 export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Promise<ReviewReasonsMirrorResult> {
   let rows: readonly Row[];
@@ -185,55 +247,30 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
   if (pending.length === 0) return { state: "idle" };
   const destination = ports.destination();
   if ("off" in destination) return { state: "off", reason: destination.off };
-  const repo = `repos/${destination.owner}/${destination.repo}`;
+  const reviewsAt = new Map<string, MirroredReview[]>();
+  for (const r of mirroredReviewsOf(rows)) {
+    const path = pathOf(r);
+    reviewsAt.set(path, [...(reviewsAt.get(path) ?? []), r]);
+  }
+  const landed = new Set<string>();
+  let files = 0;
+  let commit = "";
   try {
-    // Re-checked before EVERY push: a destination that is not private receives nothing.
-    const meta = await ports.api(["api", repo]) as Row;
-    if (meta?.private !== true || (meta.visibility !== undefined && meta.visibility !== "private")) {
-      return failure(ports, rows, pending, `refused: GitHub does not report ${destination.owner}/${destination.repo} private`);
+    for (const batch of batchesOf(pending)) {
+      const reviews = pending.filter((r) => batch.includes(pathOf(r)));
+      commit = await commitHeads(ports, destination, new Map(batch.map((path) => [path, renderHeadRecord(reviewsAt.get(path)!)])), reviews.length);
+      const at = ports.clock.iso();
+      for (const r of reviews) {
+        ports.log({ step: REVIEW_REASONS_MIRRORED_STEP, at, review_key: r.key, pr_number: r.prNumber, head_sha: r.headSha,
+          round: r.round, path: pathOf(r), commit });
+        landed.add(r.key);
+      }
+      files += batch.length;
     }
-    const all = mirroredReviewsOf(rows);
-    const heads = new Map<string, MirroredReview[]>();
-    for (const r of pending) heads.set(reviewReasonsPath(r.prNumber, r.headSha), []);
-    for (const r of all) heads.get(reviewReasonsPath(r.prNumber, r.headSha))?.push(r);
-    let parent: string | undefined;
-    let baseTree: string | undefined;
-    try {
-      const ref = await ports.api(["api", `${repo}/git/ref/heads/${REVIEW_REASONS_BRANCH}`]) as { object?: { sha?: unknown } };
-      parent = typeof ref?.object?.sha === "string" ? ref.object.sha : undefined;
-    } catch {
-      // deliberate: an absent branch reads as an error; the pass then creates it, and a create that collides fails the pass.
-      parent = undefined;
-    }
-    if (parent !== undefined) {
-      const commit = await ports.api(["api", `${repo}/git/commits/${parent}`]) as { tree?: { sha?: unknown } };
-      if (typeof commit?.tree?.sha !== "string") throw new Error(`the ${REVIEW_REASONS_BRANCH} head commit names no tree`);
-      baseTree = commit.tree.sha;
-    }
-    const tree = await ports.api(["api", "--method", "POST", `${repo}/git/trees`, "--input", "-"], {
-      ...(baseTree === undefined ? {} : { base_tree: baseTree }),
-      tree: [...heads].map(([path, reviews]) => ({ path, mode: "100644", type: "blob", content: renderHeadRecord(reviews) })),
-    }) as { sha?: unknown };
-    if (typeof tree?.sha !== "string") throw new Error("the tree write returned no sha");
-    const commit = await ports.api(["api", "--method", "POST", `${repo}/git/commits`, "--input", "-"], {
-      message: `review-reasons: mirror ${pending.length} review(s) across ${heads.size} head(s) (W1-T15465)`,
-      tree: tree.sha, parents: parent === undefined ? [] : [parent],
-    }) as { sha?: unknown };
-    if (typeof commit?.sha !== "string") throw new Error("the commit write returned no sha");
-    if (parent === undefined) {
-      await ports.api(["api", "--method", "POST", `${repo}/git/refs`, "-f", `ref=refs/heads/${REVIEW_REASONS_BRANCH}`, "-f", `sha=${commit.sha}`]);
-    } else {
-      await ports.api(["api", "--method", "PATCH", `${repo}/git/refs/heads/${REVIEW_REASONS_BRANCH}`, "-f", `sha=${commit.sha}`, "-F", "force=false"]);
-    }
-    const at = ports.clock.iso();
-    for (const r of pending) {
-      ports.log({ step: REVIEW_REASONS_MIRRORED_STEP, at, review_key: r.key, pr_number: r.prNumber, head_sha: r.headSha,
-        round: r.round, path: reviewReasonsPath(r.prNumber, r.headSha), commit: commit.sha });
-    }
-    return { state: "mirrored", reviews: pending.length, files: heads.size, commit: commit.sha };
+    return { state: "mirrored", reviews: landed.size, files, commit };
   } catch (e) {
-    // deliberate: any GitHub failure is one mirror_failed row naming the error; every review stays pending for the next pass.
-    return failure(ports, rows, pending, errorText(e));
+    // deliberate: any GitHub failure is one mirror_failed row naming the error; every review not yet landed stays pending for the next pass.
+    return failure(ports, rows, pending.filter((r) => !landed.has(r.key)), errorText(e));
   }
 }
 
@@ -272,16 +309,13 @@ export function ghMirrorApi(gh: GhJsonCall, dir: string = tmpdir()): MirrorApi {
   };
 }
 
-/** The daemon's live mirror ports: the ledger beside `stateDir`, the named private plan destination, `gh`, and the
- *  daemon's own ledger writer. */
-export function liveReviewReasonsMirrorPorts(stateDir: string, w: { gh: GhJsonCall; clock: Clock; log: (step: string, extra: Row) => void }): ReviewReasonsMirrorPorts {
+/** The daemon's live mirror ports: the ledger beside `stateDir`, the private repository of `code` (owner/name), `gh`, and
+ *  the daemon's own ledger writer. */
+export function liveReviewReasonsMirrorPorts(stateDir: string, w: { code?: string; gh: GhJsonCall; clock: Clock; log: (step: string, extra: Row) => void;
+  registry?: EscalationRegistryRead }): ReviewReasonsMirrorPorts {
   return {
     readRows: () => readReviewReasonsRows(stateDir),
-    destination: () => {
-      const named = planDestinationRepository(stateDir);
-      if (named.outcome === "named") return { owner: named.owner, repo: named.repo };
-      return { off: named.outcome === "unreadable" ? named.reason : "no private plan destination is named" };
-    },
+    destination: privateRecordsDestination({ stateDir, code: w.code, reader: "review-reasons", log: w.log, registry: w.registry }),
     api: ghMirrorApi(w.gh),
     log: ({ step, ...rest }) => w.log(String(step), rest),
     clock: w.clock,

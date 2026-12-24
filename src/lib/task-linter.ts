@@ -111,7 +111,9 @@ export type LintCheck =
   | "invariant-unguarded"
   | "guards-only"
   | "needs-input"
+  | "after-check-missing"
   | "production-caller"
+  | "operator-build"
   | "verb-registry-files";
 export type LintSeverity = "block" | "warn";
 
@@ -1733,6 +1735,30 @@ export function creditedFileCoverageViolations(task: Task, opts: LintOpts = {}):
   ];
 }
 
+// ── OPERATOR-BUILD (W1-T13159 — a task the fleet cannot push says so when it is filed) ──
+
+/** W1-T5351: the `files:` entries under `.github/workflows/`, which the fleet App cannot push. drain.ts holds a task by
+ *  this same predicate and re-exports it, so the finding and the hold cannot disagree. */
+export function workflowPaths(t: Task): string[] {
+  return (t.files ?? []).filter((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
+}
+
+/** WARN only, and only for a record this diff adds or changes: `blockedDisposition` is the context those passes set.
+ *  `operator_build: true` acknowledges the wait and lifts this finding, never the hold. */
+function operatorBuildViolations(task: Task, opts: LintOpts): LintViolation[] {
+  if (opts.blockedDisposition === undefined || NON_OPEN_FILING_STATUSES.has(task.status)) return [];
+  if (task.operator_build === true) return [];
+  const paths = workflowPaths(task);
+  if (paths.length === 0) return [];
+  const one = paths.length === 1;
+  return [{
+    check: "operator-build",
+    severity: "warn",
+    message: `${paths.join(", ")} ${one ? "is a workflow file" : "are workflow files"}: the fleet cannot push ${one ? "it" : "them"} (W1-T5351), ` +
+      "so this task waits for an operator build. Split the workflow edit into its own task, or declare `operator_build: true`.",
+  }];
+}
+
 // ── VERB-REGISTRY-FILES (W1-T13382 — a task adding a COMMANDS verb declares the registries it touches) ──
 // A new `rmd <verb>` must also land a console-parity row and its baseline, an operator-guide row, the
 // regenerated CLI reference and the reviewed inventory name in the help suite; a task that declared none
@@ -2408,6 +2434,21 @@ export interface BlockedDispositionContext {
  *  `ctx.baseTask` that was also blocked warns, and anything else blocks. A VALUE OUTSIDE {@link
  *  RETIREMENT_REASONS} IS TREATED AS ABSENT — "present" means present AND legal, so a bogus string
  *  cannot slip past, and nothing here writes or infers one. Why: W1-T2487, W1-T2474. */
+/** Endings that make a dotted word a file or a site. */
+const FILE_OR_SITE_WORD = /\.(?:[cm]?[jt]sx?|json|ndjson|ya?ml|md|sh|py|css|html|txt|com|org|io)$/;
+
+/** W1-T18047: a title that names a ledger step says which failure the task should reduce, so the record can say it too.
+ *  A step is read by its shape, `area.what_happened`: the step registry is not loaded here, because every process that
+ *  lints a task would then load it, and the daemon must not (SERVE_OWN_CODE_DAEMON_INERT_PATHS). */
+function afterCheckMissingViolations(task: Task): LintViolation[] {
+  if (task.after_check !== undefined || task.retirement !== undefined) return [];
+  // The author gate lints a record built from its own fields only, which may hold no title.
+  const words = (task.title ?? "").match(/(?<![\w./-])[a-z][a-z0-9_:-]*(?:\.[a-z0-9_:-]*[a-z0-9_])*\.[a-z0-9_:-]+[a-z0-9_](?![\w/(-])/g) ?? [];
+  const step = words.find((word) => !FILE_OR_SITE_WORD.test(word));
+  return step === undefined ? [] : [{ check: "after-check-missing", severity: "warn",
+    message: `task ${task.id}'s title names ${step}; if that is a ledger step this work should make rarer, add after_check: {step: ${step}}` }];
+}
+
 /** W1-T12715: a needs_input block holds a queued task until its question is answered, so it must ask something. */
 function needsInputViolations(task: Task): LintViolation[] {
   if (task.needs_input === undefined) return [];
@@ -4288,6 +4329,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...creditedTestPathViolations(task, opts));
   violations.push(...creditedFileCoverageViolations(task, opts));
   violations.push(...verbRegistryFilesViolations(task));
+  violations.push(...operatorBuildViolations(task, opts));
   violations.push(...sharedProofViolations(task));
   violations.push(...unboundCriterionViolations(task, opts));
   violations.push(...proofBaseDiscriminationViolations(task, opts));
@@ -4303,6 +4345,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...blockedDispositionViolations(task, opts));
   violations.push(...statusDoneWithoutRetirementViolations(task, opts));
   violations.push(...needsInputViolations(task));
+  violations.push(...afterCheckMissingViolations(task));
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));
   violations.push(...guardsOnlyViolations(task));

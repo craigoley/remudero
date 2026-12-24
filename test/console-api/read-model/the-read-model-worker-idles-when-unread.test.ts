@@ -10,7 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { Worker } from "node:worker_threads";
 import type { Clock } from "#src/lib/clock.js";
-import { READ_MODEL_HEAVY_IDLE_MS, threadViews, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
+import { createReadModelTicker, READ_MODEL_HEAVY_IDLE_MS, threadViews, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
 import { trackWorkerThreads } from "#src/lib/worker-heaps.js";
 import { onReadModelClose, readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
 
@@ -20,7 +20,7 @@ const lane = workerData.lane;
 const alive = setInterval(() => {}, 1000);
 const say = (step, extra = {}) => parentPort.postMessage({ type: "log", step, extra: { lane, ...extra } });
 parentPort.on("message", (msg) => {
-  if (msg.type === "stop") { clearInterval(alive); return parentPort.close(); }
+  if (msg.type === "stop") { say("fixture.stopped", { save: msg.save === true }); clearInterval(alive); return parentPort.close(); }
   if (msg.type === "lane" && lane === "heavy" && msg.heavy) {
     parentPort.postMessage({ type: "view_unit", view: msg.view, phase: "start" });
     parentPort.postMessage({ type: "view_unit", view: msg.view, phase: "end" });
@@ -111,4 +111,34 @@ test("W1-T15003 criterion 2: a read view rebuilds at today's pace", async (t) =>
   assert.equal(r.heavyThreads().length, 1);
   await until(() => r.said("fixture.read").filter((row) => row.lane === "heavy").length === 3, "each read reaches the running lane");
   assert.deepEqual(r.rows("read_model.view_lane_restarted"), [], "a read lane is never cold-started");
+});
+
+test("W1-T18574 criterion 4: a lane that ends because nobody reads is told to save, and a stopped one is not", async (t) => {
+  const r = servingLanes(t, "sleep-saves");
+  await r.moved();
+  r.advance(READ_MODEL_HEAVY_IDLE_MS);
+  r.check();
+  await until(() => r.said("fixture.stopped").length === 1, "the idle lane was asked to stop");
+  assert.deepEqual(r.said("fixture.stopped"), [{ lane: "heavy", save: true }]);
+  r.lanes.read("/v1/now");
+  await until(() => r.heavyBuilds() === 2, "the next read started the lane again");
+  r.lanes.close();
+  await until(() => r.said("fixture.stopped").length === 3, "both lanes were asked to stop");
+  assert.ok(r.said("fixture.stopped").slice(1).every((row) => row.save === false), "a worker that stops does not wait for a save");
+});
+
+test("W1-T18574 criterion 4: a save is announced as a unit, and one that fails does not stop the others", (t) => {
+  const dir = readModelFixtureDir(t, "sleep-announces").dir;
+  const posted: ReadModelWorkerMessage[] = [];
+  const saved: string[] = [];
+  const view = (name: string, save?: () => void) => ({ name, version: 1, materialize: () => [], ...(save ? { save } : {}) });
+  const ticker = createReadModelTicker({
+    stateDir: dir, instances: [], holder: "sleep-announces", oracle: "off", viewsOnly: true, lane: "heavy", post: (msg) => void posted.push(msg),
+    views: [view("broken", () => { throw new Error("disk full"); }), view("plain"), view("now", () => void saved.push("now"))],
+  });
+  onReadModelClose(t, () => void ticker.release());
+  ticker.saveViews();
+  assert.deepEqual(saved, ["now"]);
+  const told = posted.flatMap((msg) => msg.type === "view_unit" ? [`${msg.view} ${msg.phase}`] : msg.type === "log" && msg.step === "read_model.view_save_failed" ? [`${String(msg.extra.view)}: ${String(msg.extra.error)}`] : []);
+  assert.deepEqual(told, ["broken start", "broken: disk full", "broken end", "now start", "now end"], "each save is a unit, so the lane is not ended in the middle");
 });

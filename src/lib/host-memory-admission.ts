@@ -107,17 +107,19 @@ function chargeLiveFixSwap(inputs: ShadowInputs): ShadowInputs {
 
 /** W1-T15116: charge each live review only for the part of its learned peak not already present in memory.current.
  * Residents are keyed by the review process pid, so unrelated review-class trees cannot reduce this charge. A review
- * without its own readable tree keeps its full learned peak charged. `measured` counts the reviews whose own RSS was
+ * without its own readable tree keeps its full learned peak charged. A review inside the daemon is given as the list of
+ * processes it started (W1-T18465): what they hold together is what it has already used. `measured` counts the reviews whose own RSS was
  * read, and `measuredMib` is that RSS: already inside memory.current, so it is never charged a second time. */
 export function reviewAdmissionCharge(
-  reviewPids: readonly (number | undefined)[],
+  reviewPids: readonly (number | readonly number[] | undefined)[],
   estimateMib: number,
   residents: readonly { pid: number; mib: number }[] | undefined,
 ): { chargeMib: number; measured: number; measuredMib: number } {
   const byPid = new Map((residents ?? []).map((resident) => [resident.pid, resident.mib]));
   const out = { chargeMib: 0, measured: 0, measuredMib: 0 };
-  for (const pid of reviewPids) {
-    const resident = pid === undefined ? undefined : byPid.get(pid);
+  for (const pids of reviewPids) {
+    const read = [pids ?? []].flat().flatMap((pid) => byPid.get(pid) ?? []);
+    const resident = read.length === 0 ? undefined : read.reduce((sum, mib) => sum + mib, 0);
     if (resident !== undefined) {
       out.measured += 1;
       out.measuredMib += resident;
@@ -471,7 +473,7 @@ interface OwnTailRung {
   startTailMib: number;
   otherClaimsChargedMib: number;
   /** MemAvailable less the daemons' typical growth, the cold-start reserve, every typical claim, every validating tree's
-   *  tail (W1-T14155) and the margin. */
+   *  tail (W1-T14155), the room kept for a waiting merge check and the margin. */
   typicalHeadroomMib: number | null;
 }
 
@@ -480,7 +482,8 @@ function ownTailRung(root: string, inputs: ShadowInputs, verdict: ShadowVerdict,
   const n = verdict.numbers;
   const startTypicalMib = Math.min(inputs.start.typicalMib ?? inputs.start.estimateMib, inputs.start.estimateMib);
   const typicalHeadroomMib = n.memAvailableMib === null ? null
-    : n.memAvailableMib - n.daemonGrowthTypicalMib - n.coldStartReserveMib - n.hostTypicalMib - n.validatingTailsMib - n.marginMib;
+    : n.memAvailableMib - n.daemonGrowthTypicalMib - n.coldStartReserveMib - n.hostTypicalMib - n.validatingTailsMib
+      - (n.staticWorkWaitingMib ?? 0) - n.marginMib;
   const rung: OwnTailRung = { startTypicalMib, startTailMib: n.hostTailMib,
     otherClaimsChargedMib: Math.max(0, n.hostTypicalMib - startTypicalMib), typicalHeadroomMib };
   const blocked = (block: OwnTailBlock): OwnTailRung => ({ ...rung, block });

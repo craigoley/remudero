@@ -149,7 +149,8 @@ test("W1-T5066: a stage slower than the pass is named in its own row", (t) => {
     ...seams(w.clock, 0), readPlan: () => (w.clock.advance(NOW_SLOW_STAGE_MS + 1), PLAN),
   });
   assert.equal(view.materialize(w.ctx).length, 1);
-  assert.deepEqual(logged, [{ step: "read_model.now_slow_stage", instance: "core", stage: "plan", ms: NOW_SLOW_STAGE_MS + 1 }]);
+  const slow = logged.filter((row) => row.step === "read_model.now_slow_stage");
+  assert.deepEqual(slow, [{ step: "read_model.now_slow_stage", instance: "core", stage: "plan", ms: NOW_SLOW_STAGE_MS + 1 }]);
 });
 
 test("W1-T5066: a failed stage discards its partial build and retries cleanly", (t) => {

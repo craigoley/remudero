@@ -402,6 +402,16 @@ export const FIX_CLASS_NOT_PROBE_LINES: readonly string[] = [
   "Never reverse a requirement an earlier round of this PR satisfied without naming that requirement in your REPORT.",
 ];
 
+/** W1-T17143: a reviewer-unmet round records how it answered each finding (parsed by `anchoredFindingDispositions`,
+ *  lib/fix-outcome.ts). Rendered ahead of the findings, because the check comes before the first edit. */
+export const FINDING_DISPOSITION_LINES: readonly string[] = [
+  "ANSWER EACH FINDING (W1-T17143): before you edit, check each unmet criterion's finding below against the code at this head.",
+  "Fix every finding you do not dispute. Above the FIX_OUTCOME line, report exactly one line per unmet criterion, using its number below:",
+  "FINDING_DISPOSITION: criterion=<index> | FIXED|DISPUTED|INTENDED | evidence=<repo-relative path:line, or a command you ran>",
+  "DISPUTED: the finding is wrong for this code and the evidence shows why. INTENDED: the task record or an earlier ruling requires the behaviour.",
+  "These lines are a record only: they change no verdict and never replace the fix or the FIX_OUTCOME line.",
+];
+
 /**
  * Render the fix worker's prompt. The prompt NAMES its derived MODE and
  * carries ONLY that mode's inputs — never a mix, never the other modes'
@@ -1019,7 +1029,8 @@ export function renderFixPrompt(opts: {
     ...skillsBlock,
     `The review gate is FAILING (${n} UNMET acceptance criterion${n === 1 ? "" : "a"}). Resolve ALL`,
     `of them together in this ONE pass — never fix one and leave another; patching one criterion`,
-    `at a time is exactly what causes an infinite ping-pong across review rounds. Review summary:`,
+    `at a time is exactly what causes an infinite ping-pong across review rounds. ` +
+      (n > 0 ? `${FINDING_DISPOSITION_LINES.join("\n")}\n` : "") + `Review summary:`,
     `${summary}`,
     "",
     list,

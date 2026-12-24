@@ -26,7 +26,8 @@ import { readFileSync } from "node:fs";
 import { join, posix, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { parseSync } from "@swc/core";
-import { createScanner, SyntaxKind as K } from "typescript/unstable/ast";
+// By its file, as src/lib/typescript-scanner.ts explains: the daemon's bundle hoists this import to its own start.
+import { createScanner, SyntaxKind as K } from "../node_modules/typescript/dist/ast/index.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { git } from "./lib/git.mjs";
 

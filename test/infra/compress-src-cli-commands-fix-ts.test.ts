@@ -1,6 +1,7 @@
 // @source-text-subject: fix.ts comment volume, executable tokens, and syntax.
 // @census-reads: src/cli/commands/fix.ts
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -53,4 +54,39 @@ test("W1-T10893: comment compression preserves executable code", (t) => {
   assert.equal(after.syntaxDigest, before.syntaxDigest, "newline-sensitive syntax is preserved");
   assert.ok(after.commentLines < before.commentLines, "comment lines decrease from the pre-compression source");
   assert.ok(after.commentBytes < before.commentBytes, "comment bytes decrease from the pre-compression source");
+});
+
+// W1-T18341 recompresses the same module. compressionPinBase does not activate on an extended test file, so
+// compare while this title is absent at the merge base; after merge, later executable edits stay free.
+function preCompressionSource(): string | undefined {
+  const added = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (added !== undefined) return added;
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  const base = git("merge-base", "origin/main", "HEAD").trim();
+  const oldTest = git("show", `${base}:test/infra/compress-src-cli-commands-fix-ts.test.ts`);
+  if (oldTest.includes("W1-T18341: the compressed file keeps its executable tokens")) return undefined;
+  return git("show", `${base}:${SOURCE_PATH}`);
+}
+
+test("W1-T18341: comment compression preserves executable code", (t) => {
+  const original = preCompressionSource();
+  if (original === undefined) return;
+
+  const before = snapshot(original);
+  const after = snapshot(readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8"));
+  t.diagnostic(
+    `comment lines ${before.commentLines} -> ${after.commentLines}; bytes ${before.commentBytes} -> ${after.commentBytes}`,
+  );
+  assert.equal(after.syntaxDigest, before.syntaxDigest, "newline-sensitive syntax is preserved");
+  assert.ok(after.commentLines < before.commentLines, "comment lines decrease from the pre-compression source");
+  assert.ok(after.commentBytes < before.commentBytes, "comment bytes decrease from the pre-compression source");
+});
+
+test("W1-T18341: the compressed file keeps its executable tokens", () => {
+  const original = preCompressionSource();
+  if (original === undefined) return;
+
+  const after = snapshot(readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8"));
+  assertSameTokens(after.tokens, snapshot(original).tokens, "executable tokens match the pre-compression source");
 });
