@@ -31,7 +31,7 @@ page and that list equal.
 | `code-scan` | CodeQL scans the default branch on a schedule, workflow files included. | `codeql.yml` |
 | `dependency-scan` | OSV-Scanner scans the default branch on a schedule. | `osv-scanner.yml` |
 | `dependency-updates` | Dependabot updates the packages and GitHub Actions. | `.github/dependabot.yml` |
-| `pinned-actions` | Each action is pinned to a full commit. | Workflow files |
+| `pinned-actions` | Each action is pinned to a full commit, and each container image to a version or digest. | Workflow files |
 | `time-limits` | Each job has `timeout-minutes`. | Workflow files |
 | `live-check` | `live-check.yml` tests the live site on a schedule and opens one issue when it fails. | `live-check.yml` |
 | `agent-rules` | There is a `CLAUDE.md` or `AGENTS.md`. | The repository |

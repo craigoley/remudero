@@ -100,13 +100,14 @@ test("W1-T16101 criterion 1: the redesign Architect never rewrites a proof that 
         { heads: [w.base, w.head], resolves: (_, head) => head === w.base ? atBase : atHead }),
       `criterion 1's proof already resolves at ${w.head}; it is not what held the PR`);
       await w.run();
-      assert.deepEqual(w.proposed, [], "nothing is submitted to the landing");
+      // W1-T17354: the rest of the draft lands, and the resolving proof stays as the record had it.
+      assert.equal(w.proposed.length, 1, JSON.stringify(w.rows));
+      assert.deepEqual(parseTasksFromYaml(w.proposed[0]!.content, SHARD)[0]?.acceptance?.map((c) => c.proof),
+        [proof, "unit test: missing entry rejects input"], "the proof that resolves is never rewritten");
       assert.equal(w.sources.readShard(SHARD, ID), w.text);
-      assert.equal(w.prompts.length, 2, "the existing repair path gets one chance");
+      assert.equal(w.prompts.length, 1, "a draft that lands without the rewrite spends no repair");
       const judged = w.rows.filter((r) => r.step === REDESIGN_JUDGED_STEP);
-      assert.equal(judged.length, 1);
-      assert.equal(judged[0]?.outcome, "refused");
-      assert.ok(String(judged[0]?.reason).includes(`criterion 1's proof already resolves at ${w.head}`));
+      assert.deepEqual(judged, [], "no draft is recorded as refused");
     });
   }
 });
@@ -171,7 +172,7 @@ test("a task held at several heads preserves a proof resolving at any qualifying
   })));
   assert.deepEqual(redesignCandidates(w.sources)[0]?.heldHeads, [w.base, w.head]);
   await w.run();
-  assert.deepEqual(w.proposed, []);
-  assert.ok(w.rows.some((r) => r.step === REDESIGN_JUDGED_STEP && r.outcome === "refused" &&
-    String(r.reason).includes(`criterion 1's proof already resolves at ${w.head}`)));
+  // W1-T17354: the draft's words land; the proof that resolves at the second of the two heads does not change.
+  assert.equal(w.proposed.length, 1, JSON.stringify(w.rows));
+  assert.deepEqual(parseTasksFromYaml(w.proposed[0]!.content, SHARD)[0]?.acceptance?.map((c) => c.proof), [`unit test: ${TITLE}`]);
 });

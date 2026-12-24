@@ -244,6 +244,18 @@ test("paired builds can end the safety stage early or stop the trial, and never 
   assert.equal(evaluateModelTrial(pairs(400, 1, "pass", "pass"), { ...TRIAL, pairedBuilds: false }, NOW).builds, null);
 });
 
+test("a trial that waits for another counts as started by its sealed builds, and its candidate leads nothing yet", () => {
+  const waiting: ModelTrial = { ...TRIAL, after: "earlier" };
+  const result = evaluateModelTrial(pairs(400, 1, "pass", "pass"), waiting, NOW);
+  assert.deepEqual([result.stage, result.default_arm, result.winner], ["safety", "baseline", null]);
+  const harm = evaluateModelTrial(pairs(200, 1, "pass", "fail"), waiting, NOW);
+  assert.deepEqual([harm.status, harm.winner], ["stopped-harm", "baseline"], "harm in the sealed builds still stops it");
+  const publish = (rows: Row[]) => modelTrialPublication([{ ts: new Date(NOW).toISOString(), step: MODEL_TRIAL_RESULT_STEP, ...evaluateModelTrial(rows, waiting, NOW) }], waiting, NOW);
+  assert.equal(publish(pairs(1, 1, "pass", "unmeasurable")).startedAt, "2026-03-01T00:00:00.000Z");
+  assert.equal(publish([]).startedAt, null);
+  assert.ok(!("after" in publish([])), "the page gets no field it does not know");
+});
+
 test("paired builds are published as their own comparison", () => {
   const result = evaluate([...pairs(30, 1, "pass", "pass"), ...pairs(3, 31, "fail", "pass")]);
   const row = { ts: new Date(NOW).toISOString(), step: MODEL_TRIAL_RESULT_STEP, ...result };

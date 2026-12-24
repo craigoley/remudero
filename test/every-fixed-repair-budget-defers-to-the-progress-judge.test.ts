@@ -239,14 +239,20 @@ describe("test/every-fixed-repair-budget-defers-to-the-progress-judge.test.ts", 
         return verdict === "unavailable" ? undefined : verdict === "continue"
           ? { verdict, reason: "main contains the cure" } : { verdict, loop: "identical rebuilds", reason: "no progress" };
       });
-      let closed = false, notes = 0;
+      let closed = false;
+      const notes: string[] = [];
       const digests: string[] = [];
       f.deps.close = () => { closed = true; };
+      f.deps.withRebuildCloseFence = async (_pr, _head, writeNote, close) => {
+        if (!writeNote()) return { closed: false };
+        await close();
+        return { closed: true };
+      };
       f.deps.readLiveState = () => ({ ok: true, state: closed ? "CLOSED" : "OPEN", headSha: "head" });
       f.deps.strikeLadder = {
         readNotes: () => Array.from({ length: 2 }, () => ({ author: "strike-ladder" })) as never,
         readAuthor: async () => "remudero-fleet[bot]",
-        readMergeBase: async () => "main", appendNote: () => { notes++; return true; },
+        readMergeBase: async () => "main", appendNote: (entry) => { notes.push(entry.author); return true; },
         digest: (_pr, cause, _count, _issues, reason) => {
           assert.match(reason!, /identical rebuilds/);
           digests.push(cause);
@@ -256,7 +262,7 @@ describe("test/every-fixed-repair-budget-defers-to-the-progress-judge.test.ts", 
       f.deps.readMainRepair = async () => ({ sha: "main", committedAt: new Date(NOW).toISOString() });
       const summary = await runSweep([pr({ priorStrikes: 2, currentMergeBaseSha: "main" })], f.deps);
       assert.equal(closed, verdict === "continue");
-      assert.equal(notes, verdict === "continue" ? 1 : 0);
+      assert.deepEqual(notes, verdict === "continue" ? ["strike-ladder-pending", "strike-ladder"] : []);
       assert.equal(digests.length, verdict === "escalate" ? 1 : 0);
       if (verdict === "escalate") assert.match(summary.actions[0].reason, /identical rebuilds/);
       if (verdict === "unavailable") assert.match(summary.actions[0].reason, /absent or unparseable/);

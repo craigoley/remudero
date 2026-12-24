@@ -173,6 +173,24 @@ test("W1-T18666 criterion 1: the other forms of a met or missed point are read t
   assert.deepEqual(workflowFacts("a.yml", "on: push\njobs: {a: {uses: o/r/x.yml@v1}, b: {steps: []}}").untimedJobs, ["b"], "a reusable call takes no limit");
 });
 
+test("W1-T18692 criterion 1: a container image needs a version or a digest, and an image that no job runs in does not count", async (t) => {
+  const h = world(t, { [SITE]: good() });
+  const gap = async (container: string) => {
+    h.repos[SITE]!.workflows["scan.yml"] = `on: push\njobs: {scan: {timeout-minutes: 5, ${container}, steps: [{run: x}]}}`;
+    await h.pass();
+    return h.gaps()[0];
+  };
+  for (const image of ["tool/tool", "tool/tool:latest", "host.example:5000/tool"]) {
+    assert.deepEqual(await gap(`container: "${image}"`), ["pinned-actions"], image);
+    assert.deepEqual(await gap(`services: {db: {image: "${image}"}}`), ["pinned-actions"], `a service in ${image}`);
+  }
+  assert.match(h.notices.at(-1)!.detail, /pinned-actions: .*tool\/tool in scan\.yml/);
+  for (const image of ["tool/tool:1.2", `tool/tool@sha256:${"b".repeat(64)}`, "host.example:5000/tool:v1.61.0-noble"]) assert.deepEqual(await gap(`container: {image: "${image}"}`), [], image);
+  h.repos[SITE]!.workflows["scan.yml"] = `on: push\njobs: {scan: {timeout-minutes: 5, steps: [{uses: "o/r@${SHA}", with: {image: tool/tool}}]}}`;
+  await h.pass();
+  assert.deepEqual(h.gaps(), [[]]);
+});
+
 test("W1-T18666 criterion 2: every live registry row is read, a new row at once, and a retired one never", async (t) => {
   const h = world(t, { [SITE]: good(), [APP]: good() }, `instances:\n${row("site", SITE)}`);
   assert.equal(h.due(START), true);

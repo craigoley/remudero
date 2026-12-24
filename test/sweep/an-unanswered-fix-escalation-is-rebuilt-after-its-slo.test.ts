@@ -77,6 +77,11 @@ function fixture(t: { after: (fn: () => void) => void }, heldForMs: number, cloc
       judged.push(String(input.parkedReason));
       return { verdict: "change-approach", reason: "the same round stood down twice", approach: "publish the proof through the PR body" };
     }),
+    withRebuildCloseFence: async (_pr, _head, writeNote, close) => {
+      if (!writeNote()) return { closed: false };
+      await close();
+      return { closed: true };
+    },
     readTaskContractRevision: () => "contract-A",
     arm: () => { calls.push("arm"); },
     close: (candidate) => { calls.push("close"); closed.add(candidate.prNumber); },
@@ -109,8 +114,9 @@ test("an unanswered fix-lane escalation past its SLO is judged, closed and reque
   assert.ok(f.rows.some(r => r.step === "sweep.strike_ladder.requeued" && r.pr_number === PR), "the task is requeued");
   assert.equal(f.judged.length, 1, "the fix-progress judge decides before the close");
   assert.match(f.judged[0]!, /held on an unanswered escalation: fix stood down at rung\.needs_design/);
-  const notes = f.effects.strikeLadder!.readNotes(TASK);
-  assert.equal(notes.length, 1);
+  const all = f.effects.strikeLadder!.readNotes(TASK);
+  assert.deepEqual(all.map(note => note.author), ["strike-ladder-pending", "strike-ladder"]);
+  const notes = all.filter(note => note.author === "strike-ladder");
   assert.match(notes[0]!.note, /Unanswered escalation it was held on: fix stood down at rung\.needs_design/);
   assert.ok(notes[0]!.note.includes(HOLD_REASON), "the next build reads why the last one stopped");
   assert.match(notes[0]!.note, /approach: publish the proof through the PR body/);
@@ -191,7 +197,7 @@ test("W1-T18607 criterion 1: a merge conflict nobody answered for six hours is c
   assert.deepEqual(f.calls, ["close"], "the ladder rebuilds; no fix round and no second question");
   assert.ok(f.rows.some(r => r.step === "sweep.strike_ladder.requeued" && r.pr_number === PR), "the task is requeued");
   assert.match(f.judged[0]!, /held on an unanswered escalation: fix stood down on an already-open needs-human escalation/);
-  assert.equal(f.effects.strikeLadder!.readNotes(TASK).length, 1, "the next build reads why the last one stopped");
+  assert.equal(f.effects.strikeLadder!.readNotes(TASK).filter(note => note.author === "strike-ladder").length, 1, "the next build reads why the last one stopped");
 });
 
 test("W1-T18607 criterion 2: the parked-PR remedy never sends an unanswered merge conflict to a review", async (t) => {
