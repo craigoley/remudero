@@ -532,6 +532,8 @@ export type { WorkflowRunObservation } from "./workflow-run.js";
 
 export interface ReviewReuseDiscriminationInput {
   prior: ReviewVerdict;
+  /** W1-T18699: `prior` is this very head's own verdict, so a proof that passes now earns it no second full review. */
+  priorJudgedThisHead?: boolean;
   /** W1-T18322: the repository under review, which names the suite roots and runner a `unit test:` proof runs with. Required,
    *  since the parser reads a missing one as this repository and finds none of a Vitest repository's tests. */
   target: SuiteRegistryTarget;
@@ -550,7 +552,7 @@ export interface ReviewReuseDiscriminationInput {
 
 export type ReviewReuseDiscriminationResult =
   | { ok: true; verdict: ReviewVerdict }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; /** W1-T18699: why a full review is owed. */ failedProofNowPasses?: true };
 
 export function discriminateReviewReuse(
   input: ReviewReuseDiscriminationInput,
@@ -751,6 +753,14 @@ function assessReviewReuse(
   if (notObserved) {
     return { ok: false, reason: `proof discrimination did not produce an observed result for ${notObserved.claim}` };
   }
+
+  // W1-T18699: a re-check runs because main moved, and main may be what cured a proof. wreckterra #179 took the fix of its
+  // one failed test from main, the test passed, and the old failure was posted again. A pass here is no verdict, so a full
+  // review judges the head, once: a head that already has its own verdict keeps it, or a flaky proof would ask again and
+  // again. A failure that came from elsewhere, such as the reviewer's judgement, still stands below.
+  const cured = input.priorJudgedThisHead === true ? undefined : computed.criteria.find((criterion, index) =>
+    input.prior.criteria[index]?.proof_exec === "executed_fail" && criterion.proof_exec !== "executed_fail");
+  if (cured) return { ok: false, reason: `the proof that failed before now passes for ${cured.claim}`, failedProofNowPasses: true };
 
   const criteriaWithPriorFailures = computed.criteria.map((criterion, index) => {
     const prior = input.prior.criteria[index];
