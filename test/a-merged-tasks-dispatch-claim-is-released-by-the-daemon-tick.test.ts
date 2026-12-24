@@ -343,13 +343,13 @@ test("W1-T14874: the daemon command runs the silence pass over the tick listing,
     anchorMessage: () => "rmd-dispatch claim 1@elsewhere 2026-10-14T12:00:00.000Z",
     listHeld: () => ({ ok: true, claims: [...refs].map(([taskId, holder]) => ({ taskId, holder })) }),
   };
-  const calls: Array<{ listing: DispatchClaimListing; skip: string[]; stateDir: string }> = [];
+  const calls: Array<{ listing: DispatchClaimListing; skip: string[]; stateDir: string; seesOwnProcess: boolean | undefined }> = [];
   const boot = { mintAnchor: () => "x", attempt: () => "taken" as const, holder: () => undefined, drop: () => false, list: () => [] };
   const code = await daemonCommand(["--repo", "remudero-sandbox", "--plan", planPath, "--max", "0"], {
     bootClaimReserver: boot,
     tickClaimReserver: reserver,
     sweepSilentClaims: async (_r, listing, d) => {
-      calls.push({ listing, skip: [...(d.skip ?? [])], stateDir: d.stateDir });
+      calls.push({ listing, skip: [...(d.skip ?? [])], stateDir: d.stateDir, seesOwnProcess: d.hostProbe?.pidPresent(process.pid) });
       return [{ taskId: "W1-T13878", verdict: "reclaim", reason: "silent", dropped: true }];
     },
     runDaemon: async (_plan, wired): Promise<DaemonSummary> => {
@@ -362,5 +362,6 @@ test("W1-T14874: the daemon command runs the silence pass over the tick listing,
   assert.equal(calls.length, 1, "THE CLAIM: the tick sweep runs the silence pass");
   assert.deepEqual(calls[0]!.skip, ["W1-T6369"], "a claim the landed sweep dropped is not judged again");
   assert.equal(calls[0]!.stateDir, join(root, "state"));
+  assert.equal(calls[0]!.seesOwnProcess, true, "W1-T18747: the pass can read whether a claim's own process still exists");
   assert.equal((calls[0]!.listing as { ok: true; claims: unknown[] }).claims.length, 2, "it reads the listing selection shares");
 });
