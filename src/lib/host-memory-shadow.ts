@@ -301,12 +301,14 @@ export interface ShadowInputs {
   strictEvidence?: StrictPressureEvidence;
   /** The learned review estimate, for the counterfactual review (W1-T7095). Absent: the class default. */
   reviewEstimateMib?: number;
-  /** W1-T15179: admitted static stages' charges. */
+  /** W1-T15179: admitted static stages' charges, and those of stages a passed pull request's merge waits for. */
   staticWork?: { records: StaticWorkCharge[] } | { unread: string };
 }
 
 /** Named peak less its tree's RSS. */
-export interface StaticWorkCharge { label: string; peakMib: number; treeMib: number; chargeMib: number; basis: string }
+export interface StaticWorkCharge { label: string; peakMib: number; treeMib: number; chargeMib: number; basis: string;
+  /** It waits for its own room, and a passed pull request's merge waits for it. */
+  waiting?: true }
 
 /** The host swap-in's parts as every memory_budget row carries them (OPERATOR RULING 2026-10-19 (4)). Pure. */
 export function swapInRowFields(numbers: Pick<ShadowVerdict["numbers"], "swapInDiskPagesPerSec" | "swapInZswapPagesPerSec" | "swapInZswapBasis">): {
@@ -518,6 +520,8 @@ export interface ShadowVerdict {
     /** W1-T15179: static charges summed, or why unread. */
     staticWorkChargeMib?: number;
     staticWorkStages?: number;
+    /** The part of `staticWorkChargeMib` kept for stages that wait and that a passed pull request's merge waits for. */
+    staticWorkWaitingMib?: number;
     staticWorkUnread?: string;
   };
 }
@@ -724,6 +728,7 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
   // W1-T15179: no static record, no charge.
   const staticRecords = inputs.staticWork !== undefined && "records" in inputs.staticWork ? inputs.staticWork.records : [];
   const staticCharge = staticRecords.reduce((sum, r) => sum + r.chargeMib, 0);
+  const staticWaiting = staticRecords.reduce((sum, r) => sum + (r.waiting ? r.chargeMib : 0), 0);
   let memAvailable: number | null = null;
   let projected: number | null = null;
   let projectedAllPeaks: number | null = null;
@@ -813,6 +818,7 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
       unattributedContainerMibApprox: containerCurrent === null || reservationRss === null ? null : containerCurrent - reservationRss,
       unattributedContainerBasis: "approximate-cgroup-current-minus-reservation-rss",
       ...(staticRecords.length > 0 ? { staticWorkChargeMib: staticCharge, staticWorkStages: staticRecords.length } : {}),
+      ...(staticWaiting > 0 ? { staticWorkWaitingMib: staticWaiting } : {}),
       ...(inputs.staticWork !== undefined && "unread" in inputs.staticWork ? { staticWorkUnread: inputs.staticWork.unread } : {}),
     },
   };
@@ -2119,7 +2125,8 @@ function subtreeOf(procs: ListedProcs, root: number): number[] {
   return found;
 }
 
-/** W1-T15179: charge max(0, peak - tree RSS). */
+/** W1-T15179: charge max(0, peak - tree RSS). W1-T18591: a stage a passed pull request's merge waits for is charged its whole peak
+ *  while it waits; its record goes when it gives up, and a dead process's record is not read as live. */
 function staticWorkOf(ports: ShadowMemoryPorts): Pick<ShadowInputs, "staticWork"> {
   if (ports.readStaticWork === undefined) return {};
   let read: ReturnType<NonNullable<ShadowMemoryPorts["readStaticWork"]>>;
@@ -2130,7 +2137,11 @@ function staticWorkOf(ports: ShadowMemoryPorts): Pick<ShadowInputs, "staticWork"
   }
   if ("unread" in read) return { staticWork: read };
   const admitted = read.records.filter((r) => r.admitted);
-  if (admitted.length === 0) return {};
+  const waiting = read.records.filter((r) => !r.admitted && r.holdsMerge === true).map((r): StaticWorkCharge => {
+    const peakMib = r.memoryBytes / 1024 ** 2;
+    return { label: r.label, peakMib, treeMib: 0, chargeMib: peakMib, waiting: true, basis: `peak ${Math.round(peakMib)} MiB kept while a passed pull request's merge waits for it` };
+  });
+  if (admitted.length === 0) return waiting.length === 0 ? {} : { staticWork: { records: waiting } };
   const daemonPid = ports.daemonPid();
   let procs: Map<number, { parent: number; start: string }> | undefined, unlisted: string | undefined;
   try {
@@ -2183,7 +2194,7 @@ function staticWorkOf(ports: ShadowMemoryPorts): Pick<ShadowInputs, "staticWork"
   const records = new Array<StaticWorkCharge>(admitted.length);
   const ofDaemon = (i: number): number => Number(holders[i] !== undefined && holders[i] === daemonPid);
   for (const i of [...admitted.keys()].sort((a, b) => ofDaemon(a) - ofDaemon(b))) records[i] = charge(admitted[i]!, holders[i]);
-  return { staticWork: { records } };
+  return { staticWork: { records: [...records, ...waiting] } };
 }
 
 /** One bounded snapshot for one start. `admitted`: its start runs whatever the verdict (a shadow-mode class). */

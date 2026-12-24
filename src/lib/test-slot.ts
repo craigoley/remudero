@@ -788,6 +788,8 @@ export interface TestSlotHolder {
   pidNs?: string;
   /** The peak the holder's run named ({@link TestSlotOptions.memoryBytes}); a later costed run reserves room for it. */
   memoryBytes?: number;
+  /** A passed pull request's merge waits for this run ({@link TestSlotOptions.holdsMerge}). */
+  holdsMerge?: true;
   filePeaks?: readonly TestFileSize[];
   ownershipProtocol?: "private-capacity-v1";
   /** A private owner has finished its work; same-uid recovery need not wait for its long-lived parent to exit. */
@@ -2260,6 +2262,9 @@ export interface TestSlotOptions {
   /** This run's expected peak (bytes). Set, a slot opens to it only while the memory headroom holds it plus every
    *  other live holder's named peak; unset, memory sizes nothing (today's count-only admission). */
   memoryBytes?: number;
+  /** A passed pull request's merge waits for this run. While a static stage says so and waits, the host memory projection
+   *  charges its named peak, so no newer start takes the room it waits for. */
+  holdsMerge?: true;
   /** A test run's per-file peak (bytes). Set, the run is sized by memory too: its concurrency is the smaller of the
    *  CPU-derived count and what the headroom, less the live holders' named peaks, holds at this much per file; its
    *  record names concurrency × this as its peak, and a slot opens to it while the headroom holds one file beside them. */
@@ -3553,13 +3558,42 @@ function staticSlotAdmission(why: string, lease: TestSlotLease, opts: Pick<TestS
     note: `${why}; ${lease.note}`, ...(lease.childEnvironment ? { childEnvironment: lease.childEnvironment } : {}), release: () => lease.release() };
 }
 
+/**
+ * W1-T18591: one admitted static stage's memory place, handed on by merge checks that run one after another, so a line of
+ * them waits for memory once. A place is handed on only as it was admitted: a stage that ran without its room, or that
+ * needs more than the place holds, is admitted on its own.
+ */
+export class StaticPlace {
+  private held?: { admission: StaticAdmission; memoryBytes: number };
+
+  /** The place, when one is held that is large enough; a smaller one is given back. */
+  take(memoryBytes: number): StaticAdmission | undefined {
+    const held = this.held;
+    if (held === undefined || held.memoryBytes < memoryBytes) { this.release(); return undefined; }
+    this.held = undefined;
+    return { ...held.admission, waitedMs: 0 };
+  }
+
+  /** Keep what an ended stage held, for the next in line. */
+  keep(admission: StaticAdmission, memoryBytes: number): void {
+    this.release();
+    if (admission.outcome === "admitted") this.held = { admission, memoryBytes };
+    else admission.release();
+  }
+
+  release(): void {
+    this.held?.admission.release();
+    this.held = undefined;
+  }
+}
+
 /** W1-T15179 — a live static admission record (`static-<nonce>.json`): who holds it and the peak it named. */
-export interface LiveStaticWork { name: string; label: string; pid: number; processStart?: string; memoryBytes: number; admitted: boolean }
+export interface LiveStaticWork { name: string; label: string; pid: number; processStart?: string; memoryBytes: number; admitted: boolean; holdsMerge?: true }
 
 /**
  * W1-T15179 — the live static records beside the slot records, judged live as {@link admitStaticWork}'s own scan
  * judges them (same host and namespace: the pid and its start; another: the boot id, or the lease). The host memory
- * projection charges each admitted one its unrealized peak. Absent directory: none. Unreadable: `unread`, said.
+ * projection charges each admitted one its unrealized peak, and one a merge waits for its whole peak while it waits. Absent directory: none. Unreadable: `unread`, said.
  */
 export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname" | "bootId" | "isPidAlive" | "pidNamespace" | "clock" | "platform" | "processStartScan" | "pidNamespaceListing"> = {}):
   { records: LiveStaticWork[] } | { unread: string } {
@@ -3595,7 +3629,7 @@ export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname
       continue;
     }
     records.push({ name, label: held.label, pid: held.pid, memoryBytes: held.memoryBytes, admitted: held.admittedAt !== undefined,
-      ...(held.processStart ? { processStart: held.processStart } : {}) });
+      ...(held.processStart ? { processStart: held.processStart } : {}), ...(held.holdsMerge === true ? { holdsMerge: true as const } : {}) });
   }
   if (foreign.length > 0) {
     let scan: ProcessStartScan;
@@ -3626,7 +3660,7 @@ export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname
         if (removed) continue;
       }
       records.push({ name, label: held.label, pid: held.pid, memoryBytes, admitted: held.admittedAt !== undefined,
-        ...(held.processStart ? { processStart: held.processStart } : {}) });
+        ...(held.processStart ? { processStart: held.processStart } : {}), ...(held.holdsMerge === true ? { holdsMerge: true as const } : {}) });
     }
     if (removalUnread) return { unread: `foreign static record removal unread: ${removalUnread}` };
   }
@@ -3641,23 +3675,27 @@ const STATIC_WORK_PROJECTION_FILE = "host-memory-projection.json";
  * W1-T15179 — the daemon publishes the host projection its lanes cut from (MemAvailable after every in-flight
  * worker's remaining claim and every admitted static stage's unrealized peak); a static stage in this process is
  * admitted only while that projection holds its own peak. Null clears it: the raw headroom alone decides.
+ * `startRoomMib` (W1-T18591) is the room a new start has once the margin for unmeasured things no longer holds it: the
+ * projection with that margin back and the host reserve kept free. Absent under memory pressure, and may be negative.
  */
 export function publishStaticWorkProjection(availableMib: number | null, atMs: number, dir?: string,
-  self: ProjectionPublisher = { pidNs: readPidNamespace(), bootId: readBootId(), host: hostname() }): void {
+  self: ProjectionPublisher = { pidNs: readPidNamespace(), bootId: readBootId(), host: hostname() }, startRoomMib?: number): void {
   try {
     const path = join(dir ?? resolveTestSlotDir().dir, STATIC_WORK_PROJECTION_FILE);
     if (availableMib === null || !Number.isFinite(availableMib)) unlinkSync(path);
     // W1-T15480: the publisher (the daemon, never a sandbox) names its own namespace, so a scanner can tell it is that root.
-    else writeAtomic(path, JSON.stringify({ availableBytes: Math.max(0, availableMib) * 1024 ** 2, atMs, publisher: self }), { mode: 0o644 });
+    else writeAtomic(path, JSON.stringify({ availableBytes: Math.max(0, availableMib) * 1024 ** 2, atMs, publisher: self,
+      ...(startRoomMib === undefined ? {} : { startRoomBytes: startRoomMib * 1024 ** 2 }) }), { mode: 0o644 });
   } catch { /* A missing shared directory leaves warm admission on its raw headroom, as before. */ }
 }
 
-function freshStaticWorkProjection(nowMs: number, dir: string): { availableBytes: number; atMs: number } | undefined {
+function freshStaticWorkProjection(nowMs: number, dir: string): { availableBytes: number; atMs: number; startRoomBytes?: number } | undefined {
   try {
-    const p = JSON.parse(readFileSync(join(dir, STATIC_WORK_PROJECTION_FILE), "utf8")) as { availableBytes?: unknown; atMs?: unknown };
+    const p = JSON.parse(readFileSync(join(dir, STATIC_WORK_PROJECTION_FILE), "utf8")) as { availableBytes?: unknown; atMs?: unknown; startRoomBytes?: unknown };
     if (typeof p.availableBytes !== "number" || !Number.isFinite(p.availableBytes) || typeof p.atMs !== "number" ||
       !Number.isFinite(p.atMs) || nowMs - p.atMs < 0 || nowMs - p.atMs > STATIC_WORK_PROJECTION_STALE_MS) return undefined;
-    return { availableBytes: p.availableBytes, atMs: p.atMs };
+    return { availableBytes: p.availableBytes, atMs: p.atMs,
+      ...(typeof p.startRoomBytes === "number" && Number.isFinite(p.startRoomBytes) ? { startRoomBytes: p.startRoomBytes } : {}) };
   } catch (error) {
     // An absent, malformed, stale, or unreadable shared snapshot leaves the pre-existing raw-headroom fallback in force.
     void error;
@@ -3719,7 +3757,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
   let unrecorded: string | undefined;
   const write = (admittedAt?: string): void => {
     const body: TestSlotHolder & { admittedAt?: string } = { pid, host: host(), bootId: bootId(), pidNs: pidNamespace(), startedAt: startedIso,
-      heartbeatAt: clock.iso(), label, processStart: testSlotProcessFacts(pid)?.start, memoryBytes: opts.memoryBytes, ...(admittedAt ? { admittedAt } : {}) };
+      heartbeatAt: clock.iso(), label, processStart: testSlotProcessFacts(pid)?.start, memoryBytes: opts.memoryBytes, ...(opts.holdsMerge ? { holdsMerge: true as const } : {}), ...(admittedAt ? { admittedAt } : {}) };
     const temp = join(dir, `.${ownName}.tmp`);
     // Exclusive, link-refusing creation: a foreign file or symlink already at this name is never written through.
     const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -3867,8 +3905,13 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     const uncharged = projection === undefined ? 0 : seen.counted.reduce((sum, held) => sum + (held.slot ||
       held.admittedAtMs === undefined || !Number.isFinite(held.admittedAtMs) || held.admittedAtMs > projection.atMs ? held.bytes : 0), 0);
     const projectedNeed = opts.memoryBytes + uncharged;
-    const projectedShort = projected !== undefined && projected < projectedNeed;
-    const beside = projected === undefined ? "" : `; projection ${mib(projected)} MiB after the workers' claims, ${mib(projectedNeed)} MiB needed of it`;
+    // W1-T18591: a merge check goes by the rule every start has. The margin for unmeasured things holds it only until a
+    // reading newer than its wait, and then it leaves the host reserve free. OBSERVED 2026-12-24 on the fleet host: that margin
+    // was 5.5 GiB in the median, so a check waited up to 20 minutes for 3.25 GiB while 9.1 GiB was free and starts went in.
+    const startRoom = opts.holdsMerge && projection !== undefined && projection.atMs > startedAt ? projection.startRoomBytes : undefined;
+    const roomAsStart = startRoom !== undefined && startRoom >= projectedNeed;
+    const projectedShort = projected !== undefined && projected < projectedNeed && !roomAsStart;
+    const beside = projected === undefined ? "" : `; projection ${mib(projected)} MiB after the workers' claims, ${mib(projectedNeed)} MiB needed of it${roomAsStart ? `, which the ${mib(startRoom)} MiB a start has holds` : ""}`;
     if (!projectedShort && (headroom === undefined || Number.isNaN(headroom))) return admit("open", "static admission OPEN: no memory reading on this host");
     if (projected !== undefined && !projectedShort && headroom! >= opts.memoryBytes) {
       return admit("admitted", `static admission by projection: ${mib(projected)} MiB holds ${mib(projectedNeed)} MiB for this stage and ${mib(uncharged)} MiB the projection has not charged; headroom ${mib(headroom!)} MiB${beside}`);

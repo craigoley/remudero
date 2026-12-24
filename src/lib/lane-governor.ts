@@ -50,6 +50,11 @@ export interface LaneMemoryReading {
   hostBaseAvailableMib: number | null;
   /** W1-T14903 — the kernel MemAvailable that projection was cut from, in the same sample. Absent or null: unread. */
   hostMeasuredAvailableMib?: number | null;
+  /** The part of that projection kept for merge checks that wait for memory; absent, none waits. */
+  hostWaitingMergeMib?: number;
+  /** The part of that projection taken off for things that could not be measured. Absent under memory pressure, where a start
+   *  waits whatever that margin is. */
+  hostMarginMib?: number;
   hostReserveMib: number;
   /** One more run tree at the learned class tail (p90 peak) of the next build. */
   perLaneMib: number;
@@ -558,7 +563,8 @@ export function readLaneMemory(root: string, overrides: Partial<ShadowMemoryPort
   // The class modes only decide whether gathering may refuse an unqualified enforce; this reading enforces nothing.
   const policy: HostMemoryBudgetPolicy = { ...ports.policy(), mode: "shadow", classModes: {} };
   const inputs = gatherShadowInputs({ workerClass: "implement", root, estimateMib: 0 }, ports, policy);
-  const numbers = evaluateShadowMemory(inputs, policy).numbers;
+  const { numbers, reasons } = evaluateShadowMemory(inputs, policy);
+  const pressed = reasons.some((reason) => reason === "psi" || reason === "swap-in" || reason === "container-ceiling");
   const perLaneMib = ports.estimate("implement");
   // The class median the shadow budget splits a tree's claim at; unreadable, the whole estimate stays typical.
   let perLaneTypicalMib: number | undefined;
@@ -584,6 +590,8 @@ export function readLaneMemory(root: string, overrides: Partial<ShadowMemoryPort
     containerBasis: numbers.containerBasis,
     hostBaseAvailableMib: numbers.projectedAvailableMib,
     hostMeasuredAvailableMib: numbers.memAvailableMib,
+    ...(numbers.staticWorkWaitingMib === undefined ? {} : { hostWaitingMergeMib: numbers.staticWorkWaitingMib }),
+    ...(pressed ? {} : { hostMarginMib: numbers.marginMib }),
     hostReserveMib: numbers.hostReserveMib,
     perLaneMib,
     ...(perLaneTypicalMib !== undefined ? { perLaneTypicalMib } : {}),
@@ -688,7 +696,11 @@ export function publishSharedHostMemory(reading: LaneMemoryReading | { unread: s
     return;
   }
   // W1-T15179: a static stage (a warm tsc) in this process is admitted against the same projection, not raw headroom.
-  publishStaticWorkProjection(reading.hostBaseAvailableMib, atMs, dir);
+  // It leaves out what is kept for a waiting merge check: that room is the check's own, and every admission adds an earlier
+  // waiter's peak itself.
+  const availableMib = reading.hostBaseAvailableMib + (reading.hostWaitingMergeMib ?? 0);
+  publishStaticWorkProjection(availableMib, atMs, dir, undefined,
+    reading.hostMarginMib === undefined ? undefined : availableMib + reading.hostMarginMib - reading.hostReserveMib);
   publishedSharedHostMemory = {
     atMs,
     availableMib: reading.hostBaseAvailableMib,
