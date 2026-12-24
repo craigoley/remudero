@@ -3034,6 +3034,17 @@ assignment from unseen history when interpreting legacy rows.
 | `triage.ts` | Triage decision. The `verdict` variant is the parsed feedback recommendation. |
 | `wipe-test.ts` | Paired test result. Compares `RunResult.verdict` values and measures paired wipe-test receipts. |
 
+### W1-T15250 index-work closure (W1-T18140)
+
+No-op closure. W1-T15250's index criterion was satisfied by W1-T15249 / PR #22162, so no duplicate index change is needed.
+The criterion asks that the committed `docs/docs-index.json` be fresh generator output that lists the scout audit
+(proof: `grep: scout-test-only-rewrite-gap\.md in docs/docs-index.json`). Merge `d780bc9d1d` (#22162) added
+`docs/audits/scout-test-only-rewrite-gap.md` together with its index entry. At `25a07f91f5`, `npm run --silent docs-index:check`
+reports the index matches `docs/**/*.md`, and the audit path is listed in the index. The same disposition is recorded in
+[docs/research/w1-t15250-authoritative-task-record.md](docs/research/w1-t15250-authoritative-task-record.md) (W1-T17422, #22823)
+and [docs/forensics/generated-entry-followup.md](docs/forensics/generated-entry-followup.md) (W1-T17318, #22748).
+The index work is credited to W1-T15249, not W1-T15250.
+
 ## 14. Immediate queue
 
 **SETUP COMPLETE (2026-07-14)** — the full inventory (repos, org settings, workspace, auth, deny-floor)
