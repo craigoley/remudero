@@ -157,6 +157,13 @@ export const CENSUS_POPULATION: readonly CensusPopulationMember[] = [
       "The test remains an ordinary test/rules suite and runs in normal full CI.",
   ),
   refusedForPredicate(
+    "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts",
+    "a",
+    "W1-T18572's import-walk suite. git ls-files over src/ supplies the import graph that one selection is computed on; the " +
+      "property every enumerated file must hold is about test/ suites, never about a src/ file. The census precheck asks this " +
+      "suite before the push, and CI runs it as an ordinary test/rules suite.",
+  ),
+  refusedForPredicate(
     "test/node-24-runtime-compatibility.test.ts",
     "c",
     "W1-T5882's Node 24 suite. It walks tracked src/, scripts/ and bin/ via git ls-files and asserts every nested `node --test` " +

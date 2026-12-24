@@ -11,8 +11,9 @@
  * installation scope. Missing or foreign attribution is reported, not killed.
  */
 import { accessSync, constants as fsConstants, existsSync, readFileSync } from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import type { Socket } from "node:net";
 import { resolve } from "node:path";
 import type { SpawnedProcess as SdkSpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 
@@ -78,6 +79,97 @@ export interface ContainedProcess {
   process: SdkSpawnedProcess;
   pid: number;
   outputClosed?: Promise<void>;
+  /** Settles only when the harness closed this process's output itself ({@link watchWorkerOutput}). */
+  outputAbandoned?: Promise<AbandonedOutput>;
+}
+
+/** What {@link watchWorkerOutput} saw when it closed the output of a process that had already exited. */
+export interface AbandonedOutput {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  /** Time from the exit to the close, and how much of its end brought no byte. */
+  waitedMs: number;
+  quietMs: number;
+  /** Bytes read from stdout and stderr over the process's whole life. */
+  bytesRead: number;
+}
+
+/** bound kind: calibrated — how long the output of an EXITED process may stay open: `quietTicks` with no byte, or `maxTicks`
+ *  while something it started still writes. A live process is never measured, however long it runs. */
+export const EXITED_OUTPUT_WAIT = { tickMs: 1_000, quietTicks: 5, maxTicks: 30 } as const;
+
+/**
+ * Watch a child's output from its exit on. `closed` is Node's own `close`, which waits for every pipe to end; two things
+ * keep a pipe from ending after the exit, and each held a run open for good (W1-T18569, 2026-12-23: 12 h):
+ *  - a program the child started still holds it;
+ *  - its reader stopped with bytes left unread, so its end is never seen even when every process is gone.
+ * Past {@link EXITED_OUTPUT_WAIT} the unread bytes are let through first, one tick, then both pipes are closed, which makes
+ * Node emit `close`. Only `bytesRead` is polled: a `data` listener here would take bytes the reader has not asked for yet.
+ */
+export function watchWorkerOutput(
+  child: ChildProcess,
+  wait: { tickMs: number; quietTicks: number; maxTicks: number } = EXITED_OUTPUT_WAIT,
+): { closed: Promise<void>; abandoned: Promise<AbandonedOutput> } {
+  const pipes = [child.stdout, child.stderr].filter((pipe) => pipe !== null) as Socket[];
+  const bytesRead = (): number => pipes.reduce((sum, pipe) => sum + (pipe.bytesRead ?? 0), 0);
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const abandoned = new Promise<AbandonedOutput>((resolve) => child.once("exit", (exitCode, signal) => {
+    let last = bytesRead(), ticks = 0, quietTicks = 0, drained = false;
+    // An interval, not one deadline: each tick follows a read of the pipes, so a stalled loop never counts as silence.
+    const timer = setInterval(() => {
+      const now = bytesRead();
+      quietTicks = now === last ? quietTicks + 1 : 0;
+      last = now;
+      ticks++;
+      if (quietTicks < wait.quietTicks && ticks < wait.maxTicks) return;
+      if (!drained) {
+        drained = true;
+        for (const pipe of pipes) pipe.resume();
+        return;
+      }
+      clearInterval(timer);
+      for (const pipe of pipes) pipe.destroy();
+    }, wait.tickMs);
+    child.once("close", () => {
+      clearInterval(timer);
+      if (drained) resolve({ exitCode, signal, waitedMs: ticks * wait.tickMs, quietMs: quietTicks * wait.tickMs, bytesRead: bytesRead() });
+    });
+  }));
+  return { closed, abandoned };
+}
+
+/** Read `messages` until they end, or until `abandoned` settles: the process is gone and its pipe was closed for it, so the
+ *  reader would wait for good. An exit that failed, or one an abort asked for, throws as the reader itself would have. */
+export async function* messagesUntilAbandoned<T>(
+  messages: AsyncIterable<T>, abandoned: Promise<AbandonedOutput>, aborted: () => boolean = () => false,
+): AsyncGenerator<T> {
+  const reader = messages[Symbol.asyncIterator]();
+  let gone: AbandonedOutput | undefined;
+  let wake: (() => void) | undefined;
+  void abandoned.then((output) => { gone = output; wake?.(); });
+  let ended = false;
+  try {
+    for (;;) {
+      // One waiter per read: racing one long promise would keep every message of the run alive.
+      const step = gone ? undefined : await new Promise<IteratorResult<T> | undefined>((resolve, reject) => {
+        wake = () => resolve(undefined);
+        reader.next().then(resolve, (error: unknown) => { ended = true; reject(error); });
+      });
+      if (step === undefined) break;
+      if (step.done) { ended = true; return; }
+      yield step.value;
+    }
+    const { exitCode, signal } = gone!;
+    if (aborted()) throw new Error("Claude Code process aborted by user");
+    if (signal) throw Object.assign(new Error(`Claude Code process terminated by signal ${signal}`), { signal });
+    if (exitCode !== 0) throw Object.assign(new Error(`Claude Code process exited with code ${exitCode}`), { exitCode });
+  } finally {
+    // Never awaited after an abandoned read: a generator queues this behind the read that will not settle.
+    if (!ended) {
+      const returned = reader.return?.().catch(() => { /* Reason: the read already ended this stream; its close has no reader. */ });
+      if (!gone) await returned;
+    }
+  }
 }
 
 /** Longest args excerpt {@link describeSpawnTarget} will put on a throw. The
@@ -170,7 +262,7 @@ export function spawnDetachedGroup(
     windowsHide: true,
   });
   // Exit can precede the final pipe bytes and the decoder's EOF validation.
-  const outputClosed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const { closed: outputClosed, abandoned: outputAbandoned } = watchWorkerOutput(child);
   // A no-pid spawn (below) still fires its 'error' event ASYNCHRONOUSLY after
   // this function has already thrown — with no listener attached, Node
   // treats that as an uncaught exception (crashing the caller's process)
@@ -244,7 +336,7 @@ export function spawnDetachedGroup(
   // `ChildProcess.stdin: Writable | null` typing, which does not narrow off
   // the literal `stdio` tuple. The SDK's own doc comment on `SpawnedProcess`
   // states "ChildProcess already satisfies this interface".
-  return { process: child as unknown as SdkSpawnedProcess, pid: child.pid, outputClosed };
+  return { process: child as unknown as SdkSpawnedProcess, pid: child.pid, outputClosed, outputAbandoned };
 }
 
 /**
@@ -369,13 +461,14 @@ export function buildContainedSpawnFn(
     onSpawnError?: (err: NodeJS.ErrnoException) => void,
   ) => ContainedProcess,
   onStderr: StderrSink,
-  pidRef: { pid?: number; outputClosed?: Promise<void> },
+  pidRef: { pid?: number; outputClosed?: Promise<void>; onOutputAbandoned?: (output: AbandonedOutput) => void },
   onSpawnError?: (err: NodeJS.ErrnoException) => void,
 ): (spawnOpts: ContainedSpawnOptions) => SdkSpawnedProcess {
   return (spawnOpts) => {
     const spawned = spawnContained(spawnOpts, onStderr, onSpawnError);
     pidRef.pid = spawned.pid;
     pidRef.outputClosed = spawned.outputClosed;
+    void spawned.outputAbandoned?.then((output) => pidRef.onOutputAbandoned?.(output));
     return spawned.process;
   };
 }
