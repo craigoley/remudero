@@ -2778,7 +2778,7 @@ function draftResolvingProofViolations(task: import("./plan.js").Task, baseTestT
     const held = baseTestTitles().find((title) => title.includes(label)); // W1-T16813: review's escaped name filter
     if (held !== undefined) out.push({ check: "draft-proof-already-resolves", severity: "block",
       message: `${task.id}: criterion ${i + 1} proof ${JSON.stringify(criterion.proof.trim())} names the existing test ${JSON.stringify(held)} ` +
-        "in test/, so it passes at origin/main and the plan-PR preflight refuses it, kind: guard and invariant criteria included. " +
+        "in test/, so it passes at origin/main and shows nothing about this task, kind: guard and invariant criteria included. " +
         `Title the test the task adds "${task.id} criterion ${i + 1}: <what it proves>"` });
   }
   return out;
