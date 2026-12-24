@@ -32,6 +32,8 @@ export const ESCALATION_SPOOL_DIRNAME = "escalation-spool";
 export const ESCALATION_SPOOL_DRAIN_PASS = ".drain-pass";
 const DELIVERED_DIRNAME = "delivered";
 const HEADLINE_CHARS = 240;
+/** The close of an issue whose condition ended before GitHub had taken it. */
+const ENDED_WHILE_POSTED = "The condition ended while this alert was being posted.";
 
 export const HOST_ESCALATION_STEPS = {
   spooled: "host_escalation.spooled",
@@ -309,8 +311,15 @@ export async function drainEscalationSpool(stateDir: string, d: SpoolPoster): Pr
       if (entry.kind === "escalate") {
         url = await d.escalate({ ...entry.escalation, detail: entry.escalation.detail + provenance(entry) });
         if (!url) throw new Error("escalate opened no issue (its dedup read was unreadable, or it refused)");
+        // The host may have posted it itself meanwhile (recordHostDeliveredEscalation): that issue is still wanted.
+        const postedByHost = delivered(stateDir, entry.escalation).url !== undefined;
         mkdirSync(join(dir, DELIVERED_DIRNAME), { recursive: true });
         writeAtomic(join(dir, DELIVERED_DIRNAME, name), `${JSON.stringify({ url, detail: digest(entry.escalation.detail), deliveredAt: d.clock.iso() })}\n`);
+        // Withdrawn while it was being posted: the withdrawal knew no issue to close, so close the new one here. Checked
+        // after the record is written, so a later withdrawal finds the URL itself.
+        if (!postedByHost && !existsSync(path)) {
+          spoolIssueAction(stateDir, { kind: "close", url, body: ENDED_WHILE_POSTED }, { source: entry.source, host: entry.host, clock: d.clock });
+        }
       } else {
         url = entry.url;
         await (entry.kind === "close" ? d.close(url, entry.body) : d.comment(url, entry.body));
