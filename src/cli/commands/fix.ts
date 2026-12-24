@@ -85,7 +85,7 @@ import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FI
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
 import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
-import { recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
+import { type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { ghRequiredStatusCheckContexts, readLedgerLines, taskIdFromRunBranch } from "../../lib/status.js";
@@ -5791,6 +5791,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       const git = (args: string[], input?: string) =>
         (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { input, maxBuffer: 1 << 26 });
+      // W1-T18220: the pins come from the record on main, so an entry that only the pull request's branch holds exempts nothing.
+      const adoptAmendedContract = (files: string[], contract: PlanCriteriaAtHeadResult,
+        pinsOnMain: readonly ReplacedPin[] | undefined) => {
+        opts.task = { ...opts.task, files, acceptance: contract.criteria, replaces_pinned: pinsOnMain };
+        verifiedScopePaths = paths;
+        currentContractRevision = taskContractRevision(opts.task);
+      };
       let mergeSha: string | undefined;
       let mergeAttempted = false;
       if (opsScope) {
@@ -5803,9 +5810,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             task_id: opts.taskId, paths, head_sha: priorHeadSha, pr_number: prNumber, amendment_number: resumed.amendmentNumber });
           return { outcome: "stood_down", review, strikes, retriggers, reason: "ops_catalog_pending" };
         }
-        opts.task = { ...opts.task, files: declaredFiles, acceptance: contract.criteria };
-        verifiedScopePaths = paths;
-        currentContractRevision = taskContractRevision(opts.task);
+        adoptAmendedContract(declaredFiles, contract, contract.taskReplacesPinned);
       } else try {
         if ((await git(["status", "--porcelain", "-z", host.GIT_UNTRACKED_FILES_ALL])).trim()) {
           throw new Error("local scope merge requires a clean worktree");
@@ -5821,9 +5826,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (contract.divergence || declaredFiles === undefined || !paths.every((path) => declaredFiles.includes(path))) {
           throw new Error(`the locally merged task contract does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(contract.taskDeclaredFiles)}`);
         }
-        opts.task = { ...opts.task, files: contract.taskDeclaredFiles, acceptance: contract.criteria };
-        verifiedScopePaths = paths;
-        currentContractRevision = taskContractRevision(opts.task);
+        const mainPlan = await loadPlanAtRefAsync(opts.worktreePath, "plan/tasks.yaml", "refs/remotes/origin/main", git);
+        adoptAmendedContract(declaredFiles, contract, mainPlan.byId.get(opts.taskId)?.replaces_pinned);
       } catch (error) {
         let reason = `${String(error)}\n${String((error as { stdout?: unknown }).stdout ?? "")}\n${String((error as { stderr?: unknown }).stderr ?? "")}`;
         // W1-T10787: the conflict is read while the merge is still pending; an unreadable one is a named gap, never evidence.
@@ -5872,9 +5876,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           if (contract.divergence || declaredFiles === undefined || !paths.every((path) => declaredFiles.includes(path))) {
             throw new Error(`the amended task contract on main does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(declaredFiles)}`);
           }
-          opts.task = { ...opts.task, files: declaredFiles, acceptance: contract.criteria };
-          verifiedScopePaths = paths;
-          currentContractRevision = taskContractRevision(opts.task);
+          adoptAmendedContract(declaredFiles, contract, contract.taskReplacesPinned);
           admitted = mainSha;
         } catch (proofError) {
           deps.log("fix.scope_amendment", { outcome: "conflict_repair_refused", reason: String(proofError), paths,
