@@ -8483,6 +8483,20 @@ export async function runDaemon(
       standbyReady ? plannedExitDrain : undefined);
     return preExitPass;
   };
+  // W1-T18714: a pause outranks a decided restart, so the loop goes on instead of exiting. Everything the decision set is
+  // undone here. On 2026-12-24 the prepared exit stayed set for the 57 minutes of a container recycle: it reads as "a restart
+  // is decided", so all 11 sweeps of that wait ended before their walk and no passed pull request was merged by one.
+  const withdrawDecidedRestart = (): void => {
+    restartWindow = undefined;
+    latchDrain = undefined;
+    preparedFreshnessExit = undefined;
+    sweepEndedEarly = false;
+    measuredStandbyReady = undefined;
+    // The standby runs the code of this decision; the next one starts its own.
+    void handoffStart?.then((attempt) => attempt?.abort("restart_withdrawn", "a pause outranked the decided restart"));
+    handoffStart = undefined;
+    openDirectMergeAdmissions();
+  };
   const stopForFreshness = async (
     freshness: Extract<DaemonFreshness, { stale: true }>, dispatchLatchAtMs?: number, advanceSinceMs?: number,
   ): Promise<DaemonSummary> => {
@@ -13237,8 +13251,7 @@ export async function runDaemon(
       return held("stop_for_freshness", stopForFreshness(restartDecided, restartWait.decidedAtMs));
     }
     setIdleLaneFreshnessDrain(false);
-    restartWindow = undefined;
-    openDirectMergeAdmissions();
+    withdrawDecidedRestart();
 
     if (apiWindowHoldMs > 0) {
       // Consecutive different-task transient refusals at or above the floor: hold dispatch rather than let
