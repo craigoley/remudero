@@ -18747,14 +18747,14 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
       // allSettled and failure propagation; this callback never replaces that promise.
     });
   };
-  // Every record path this run's ops landing carries bytes for (pin-derived, see `sources`).
-  const opsCarriedPaths = new Set<string>();
-  const opsLanding = planReconcileLanding(target.checkoutDir, () => ({
-    targetRepository: { owner: target.owner, repo: target.repo }, landingOwner: "measurement-cadence", log: deps.log,
+  // One landing per batch, each on its own branch; `carriedPaths` are the records it carries bytes for (pin-derived, see `sources`).
+  const opsLandingOf = (index: number, carriedPaths: ReadonlySet<string>) => planReconcileLanding(target.checkoutDir, () => ({
+    targetRepository: { owner: target.owner, repo: target.repo },
+    landingOwner: index === 0 ? "measurement-cadence" : `measurement-cadence-${index + 1}`, log: deps.log,
     // A candidate based on a newer main must never overwrite it with bytes read from our older pin:
     // W1-T14574 accepts a newer parent only when no commit since the pin touched a carried record.
     // Later main changes are left to the ordinary three-way PR merge and its required gates.
-    planPrPreflight: opsPlanLandingPreflight({ checkoutDir: target.checkoutDir, pin, carriedPaths: opsCarriedPaths, codeRoot: deps.checkoutRoot, log: deps.log }),
+    planPrPreflight: opsPlanLandingPreflight({ checkoutDir: target.checkoutDir, pin, carriedPaths, codeRoot: deps.checkoutRoot, log: deps.log }),
   }), deps.land);
   const opsById = ops.byId;
   return {
@@ -18789,17 +18789,21 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
             for (const rule of blocks) held.push({ taskId: write.taskId, rule });
             return blocks.size === 0;
           });
-          // W1-T14485: cut at the plan review's record bound, so `landed` counts only records that went into the landing.
-          const batch = takePlanReconcileBatch(landable, write => taskPaths.get(write.taskId)!,
-            { files: PLAN_RECONCILE_LANDING_RECORD_LIMIT, bodyChars: PLAN_RECONCILE_LANDING_BODY_BUDGET });
-          const byPath = new Map<string, Set<string>>();
-          for (const write of batch) { const path = taskPaths.get(write.taskId)!; const ids = byPath.get(path) ?? new Set<string>(); ids.add(write.taskId); byPath.set(path, ids); }
-          const inputs = [...byPath].map(([relPath, ids]) => ({ relPath,
-            content: mergedCatalogStatusBytes(sources.get(relPath)!, ids, relPath === "plan/tasks.yaml") }));
-          if (inputs.length) {
-            for (const input of inputs) opsCarriedPaths.add(input.relPath);
-            opsLanding.land(inputs); retainSettlement(opsLanding.settled()); landed += batch.length;
-          }
+          // W1-T14485: cut at the plan review's record bound, so `landed` counts only records that went into a landing. More
+          // tasks merge in a day than one batch holds, so every batch lands now, one after another: they share a checkout.
+          let previous: Promise<void> = Promise.resolve();
+          planReconcileBatches(landable, write => taskPaths.get(write.taskId)!,
+            { files: PLAN_RECONCILE_LANDING_RECORD_LIMIT, bodyChars: PLAN_RECONCILE_LANDING_BODY_BUDGET }).forEach((batch, index) => {
+            const byPath = new Map<string, Set<string>>();
+            for (const write of batch) { const path = taskPaths.get(write.taskId)!; const ids = byPath.get(path) ?? new Set<string>(); ids.add(write.taskId); byPath.set(path, ids); }
+            const inputs = [...byPath].map(([relPath, ids]) => ({ relPath,
+              content: mergedCatalogStatusBytes(sources.get(relPath)!, ids, relPath === "plan/tasks.yaml") }));
+            const landing = opsLandingOf(index, new Set(byPath.keys()));
+            const start = (): Promise<void> => { landing.land(inputs); return landing.settled(); };
+            // A refused batch is reported by settled() and does not stop the ones after it.
+            previous = index === 0 ? start() : previous.then(start, start);
+            retainSettlement(previous); landed += batch.length;
+          });
         } catch (error) {
           // Preserve the original failure for settled(); already-started public work is not discarded.
           retainSettlement(Promise.reject(error));
@@ -18809,7 +18813,7 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
       return { landed, held };
     },
     settled: async () => {
-      const results = await Promise.allSettled([publicInput.settled(), opsLanding.settled(), ...pending]);
+      const results = await Promise.allSettled([publicInput.settled(), ...pending]);
       const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
       if (failure) throw failure.reason;
     },
@@ -44439,7 +44443,7 @@ function commandSyntax(name: string): string {
 // InstallFreshnessDeps consumers below) keeps its import path unchanged. This is a
 // PURE MOVE — the function body and behaviour are byte-identical to the pre-move version.
 import { readPlanShards, reconcilePlan, reconcileShardStatus, revertedRequeues, type RevertedRequeue, type ReconcileSummary } from "./lib/plan-reconcile.js";
-import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, takePlanReconcileBatch } from "./lib/plan-reconcile-batch.js";
+import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, planReconcileBatches } from "./lib/plan-reconcile-batch.js";
 import { stagedInstall, type StagedInstallFailure } from "./lib/staged-install.js";
 import { hashInstallInputs, installHashMarkerPath } from "./lib/install-hash.js";
 import { isTaskShardName } from "./lib/task-shard-name.js";
