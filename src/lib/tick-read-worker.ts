@@ -3536,6 +3536,23 @@ function reconcileImplementationEvidence(
   return undefined;
 }
 
+/** W1-T18730: a listing GitHub never answered (socket closed, EPIPE) or answered 5xx. */
+const TRANSIENT_ESCALATION_LIST = /in-process read failed to reach GitHub|HTTP 5\d\d/;
+const ESCALATION_LIST_ATTEMPTS = 3;
+const ESCALATION_LIST_RETRY_MS = 500;
+
+/** Retries an idempotent listing; a failure that persists still throws, so the caller still records it. */
+async function retryTransientListing<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      if (attempt >= ESCALATION_LIST_ATTEMPTS || !TRANSIENT_ESCALATION_LIST.test(String((error as Error)?.message ?? error))) throw error;
+      await new Promise((resume) => setTimeout(resume, ESCALATION_LIST_RETRY_MS * attempt));
+    }
+  }
+}
+
 /** Await the daemon's issue listings before the synchronous derivation consumes their snapshot. */
 export async function buildEscalationReconcileCandidatesAsync(
   owner: string, repo: string, plan: Plan, ledgerPath: string,
@@ -3548,11 +3565,11 @@ export async function buildEscalationReconcileCandidatesAsync(
   let open: OpenIssue[];
   const source = injected.issues ?? ghIssueGatewayAsync(owner, repo);
   try {
-    open = await listRetirableEscalationIssuesAsync(source)
+    open = await retryTransientListing(() => listRetirableEscalationIssuesAsync(source))
       .catch((error: unknown) => {
         if (injected.issues || !(error instanceof GhPaceFloorStandDownError) || error.resource !== "core") throw error;
         // GraphQL has a separate budget. Re-read both labels so a partial REST list cannot reach the closer.
-        return listRetirableEscalationIssuesAsync(ghIssueGatewayGraphql(owner, repo));
+        return retryTransientListing(() => listRetirableEscalationIssuesAsync(ghIssueGatewayGraphql(owner, repo)));
       });
   } catch (error) {
     log?.("sweep.escalation_reconcile.list_failed", { error: String((error as Error)?.message ?? error) });
