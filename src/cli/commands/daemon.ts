@@ -2682,16 +2682,16 @@ export async function daemonCommand(
   // row this daemon writes since (`childLog`); it keeps counts. W1-T9816: that window and the settlements are one UNION read,
   // because rotation prunes them from the live file. Read here, before adoption, so the boot's adoption pass is folded once.
   bootPhases.mark("wiring");
-  let bootLedgerLines: ReadonlyArray<Record<string, unknown>> = readLedgerLines(ledgerPath);
+  const bootLedger: { lines: ReadonlyArray<Record<string, unknown>> } = { lines: readLedgerLines(ledgerPath) };
   bootPhases.mark("ledger_read");
   const childPolicy = deps.readRunChildMode ?? (() => loadRunChildMode());
   const bootChildPolicy = readRunChildPolicy(childPolicy);
   // `auto` adopts whatever it decides: a child an earlier `on` started outlives a demotion and must still be adopted.
   const childMode = bootChildPolicy.mode === "on" || bootChildPolicy.mode === "auto";
   const childBoot = childMode
-    ? bootRunChildMode({ stateDir: dirname(ledgerPath), auto: bootChildPolicy.mode === "auto", liveRows: bootLedgerLines, log,
+    ? bootRunChildMode({ stateDir: dirname(ledgerPath), auto: bootChildPolicy.mode === "auto", liveRows: bootLedger.lines, log,
       ...(rotationCache ? { rotationRecords: rotationCache.hook([...RUN_CHILD_MODE_EVIDENCE_STEPS], runChildModeDigests(dirname(ledgerPath))) } : {}) }) : undefined;
-  const childModeTracker = childBoot?.tracker ?? createRunChildModeTracker(bootLedgerLines);
+  const childModeTracker = childBoot?.tracker ?? createRunChildModeTracker(bootLedger.lines);
   const childLog = (step: string, extra: Record<string, unknown> = {}): void => {
     log(step, extra);
     childModeTracker.observe(step, extra);
@@ -2725,7 +2725,7 @@ export async function daemonCommand(
   // W1-T215 crash-loop input, snapshotted EAGERLY — before daemonBoot writes this boot's own
   // `daemon.boot` line — so the check's `priorBoots` contract (prior boots ONLY) holds even
   // though the closure is invoked after that write. See the crashLoopCheck argument below.
-  const priorDaemonBootTs = bootLedgerLines
+  const priorDaemonBootTs = bootLedger.lines
     .filter((l) => l.step === "daemon.boot")
     .map((l) => String(l.ts ?? ""))
     .filter(Boolean)
@@ -2853,7 +2853,7 @@ export async function daemonCommand(
       onBreach: (verdict: CrashLoopVerdict) =>
         escalateCrashLoop(verdict, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
       // W1-T11421: the same pre-boot snapshot, judged against this instance's learned clean lifetime.
-      sentinel: daemonCrashSentinel(bootLedgerLines, { owner: target.owner, repo: target.repo, ledgerPath, runId }, {
+      sentinel: daemonCrashSentinel(bootLedger.lines, { owner: target.owner, repo: target.repo, ledgerPath, runId }, {
         onArmed: (cancel) => cleanup.push({ resource: "crashloop_clear_timer", close: cancel }),
       }),
     },
@@ -3046,10 +3046,10 @@ export async function daemonCommand(
     const explicitShadow = shadowOpsCatalog === undefined ? undefined
       : opsCatalogShadowFeed(createOpsCatalogShadowSource({ repository: shadowOpsCatalog }, deps.opsCatalogApi), opsClock);
     // W1-T14707: seeded from the live file now and from the boot's union read once runDaemon makes it (readRestartHistory).
-    const bootRefreshRows = bootLedgerLines.filter((row) => row.step === OPS_CATALOG_REFRESHED_STEP);
+    const bootRefreshRows = bootLedger.lines.filter((row) => row.step === OPS_CATALOG_REFRESHED_STEP);
     // W1-T18813: the last read of the boot's rows. This command waits for as long as the daemon runs, and a waiting async
     // function keeps every local it has, so the rows are let go here.
-    bootLedgerLines = [];
+    bootLedger.lines = [];
     let seededFullRefreshes = recentOpsFullRefreshes(bootRefreshRows);
     const fullRefreshes: number[] = [];
     // W1-T14214: an ops task is dated from the ops checkout's history at the commit the dispatch capture is bound to.

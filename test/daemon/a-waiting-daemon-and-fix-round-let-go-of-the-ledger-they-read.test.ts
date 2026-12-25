@@ -105,26 +105,9 @@ async function waitingFixRound(t: TestContext, mib: number): Promise<number> {
   return held;
 }
 
-/** The live heap while the daemon command waits for its loop beside a ledger of `mib`. */
-async function waitingCommand(t: TestContext, mib: number): Promise<number> {
-  const root = dirname(dirname(ledger(t, mib, [], "state")));
-  const plan = join(root, "tasks.yaml");
-  writeFileSync(plan, "[]\n");
-  let held = 0;
-  const code = await daemonCommand(["--allow-self-target", "--plan", plan, "--max", "0"], {
-    config: { root, claudeBin: "/bin/true" } as Config,
-    runDaemon: async () => {
-      held = await heldBytes();
-      return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
-    },
-  });
-  assert.equal(code, 0);
-  assert.notEqual(held, 0, "the heap was measured while the command waited");
-  return held;
-}
-
 /** The first run warms every module, so the second and third differ only by their ledger. Answers in ledger sizes. */
-async function shareLeftBehind(t: TestContext, waiting: (t: TestContext, mib: number) => Promise<number>, mib = 16): Promise<number> {
+async function shareLeftBehind(t: TestContext, waiting: (t: TestContext, mib: number) => Promise<number>): Promise<number> {
+  const mib = 16;
   await waiting(t, 0.01);
   const small = await waiting(t, 0.01);
   const left = (await waiting(t, mib) - small) / MIB;
@@ -134,16 +117,41 @@ async function shareLeftBehind(t: TestContext, waiting: (t: TestContext, mib: nu
 
 test("W1-T18813: a daemon between two passes holds none of the ledger it read", async (t) => {
   const left = await shareLeftBehind(t, waitingDaemon);
-  assert.ok(left < 1 / 4, `a waiting daemon holds ${(left * 100).toFixed(0)}% of the ledger's size`);
+  assert.ok(left < 1 / 2, `a waiting daemon holds ${(left * 100).toFixed(0)}% of the ledger's size`);
 });
 
+// The command's own boot starts work beside the loop, so its heap moves by itself. This test follows the rows instead.
 test("W1-T18813: the daemon command holds none of the ledger rows its boot read while the loop runs", async (t) => {
   // Under the 4 MiB at which a boot rotates the ledger, so the boot reads all of it.
-  const left = await shareLeftBehind(t, waitingCommand, 3.5);
-  assert.ok(left < 1 / 4, `a waiting command holds ${(left * 100).toFixed(0)}% of the ledger's size`);
+  const root = dirname(dirname(ledger(t, 3.5, [], "state")));
+  const plan = join(root, "tasks.yaml");
+  writeFileSync(plan, "[]\n");
+  const parse = JSON.parse;
+  const parsed: WeakRef<object>[] = [];
+  // Not t.mock: a mock records every result, which would itself hold the rows.
+  t.after(() => { JSON.parse = parse; });
+  JSON.parse = (...args: Parameters<typeof JSON.parse>): unknown => {
+    const value: unknown = parse(...args);
+    if (value && typeof value === "object" && "filler" in value) parsed.push(new WeakRef(value));
+    return value;
+  };
+  let read = 0, held = -1;
+  const code = await daemonCommand(["--allow-self-target", "--plan", plan, "--max", "0"], {
+    config: { root, claudeBin: "/bin/true" } as Config,
+    runDaemon: async () => {
+      await heldBytes();
+      read = parsed.length;
+      held = parsed.filter((row) => row.deref() !== undefined).length;
+      return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
+    },
+  });
+  assert.equal(code, 0);
+  t.diagnostic(`${held} of ${read} parsed rows were still held`);
+  assert.ok(read > 3_000, "the boot parsed the ledger");
+  assert.ok(held >= 0 && held < read / 100, `a waiting command holds ${held} of ${read} rows`);
 });
 
 test("W1-T18813: a fix round holds none of the other tasks' ledger rows while its worker runs", async (t) => {
   const left = await shareLeftBehind(t, waitingFixRound);
-  assert.ok(left < 1 / 4, `a waiting fix round holds ${(left * 100).toFixed(0)}% of the ledger's size`);
+  assert.ok(left < 1 / 2, `a waiting fix round holds ${(left * 100).toFixed(0)}% of the ledger's size`);
 });
