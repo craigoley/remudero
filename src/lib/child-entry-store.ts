@@ -328,7 +328,7 @@ async function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOpti
     const result = await running;
     return result.kind === "built" ? { kind: "present", hash } : result;
   }
-  const pass = buildAndPublish(script, run, validator, treeRoot, hash, stored, opts.storeRoot, () => clock.now() - started);
+  const pass = buildRerunningMovedSource(script, run, validator, treeRoot, hash, stored, opts.storeRoot, () => clock.now() - started);
   hashBuilds.set(key, pass);
   try {
     return await pass;
@@ -339,6 +339,28 @@ async function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOpti
 
 /** Per (store, source hash): the build of any tree now running in this process. */
 const hashBuilds = new Map<string, Promise<StoreBuildResult>>();
+
+/** What scripts/build-child-entries.mjs throws when the tree's src/ changed under its own build; it asks for a rerun. */
+export const SOURCE_CHANGED_DURING_BUILD = "src/ changed while the child entries were being built";
+/** W1-T18727: reruns allowed after that message; a tree still moving after them fails as before, ledgered. */
+export const SOURCE_CHANGED_RERUNS = 2;
+
+/**
+ * W1-T18727: a worktree being edited moves src/ under a build of its own tree (14 of the 20 failed builds of the
+ * trailing window). The script's message asks for a rerun, so the build is rerun in a fresh temporary directory; any
+ * other failure, and a tree that keeps moving, still reaches the caller and is ledgered as store_build_failed.
+ */
+async function buildRerunningMovedSource(
+  script: string, run: RunBuildScript, validator: BuildScript, treeRoot: string, hash: string, stored: string, storeRoot: string, elapsedMs: () => number,
+): Promise<StoreBuildResult> {
+  for (let rerun = 0; ; rerun++) {
+    try {
+      return await buildAndPublish(script, run, validator, treeRoot, hash, stored, storeRoot, elapsedMs);
+    } catch (err) {
+      if (rerun >= SOURCE_CHANGED_RERUNS || !String((err as Error)?.message ?? err).includes(SOURCE_CHANGED_DURING_BUILD)) throw err;
+    }
+  }
+}
 
 async function buildAndPublish(
   script: string, run: RunBuildScript, validator: BuildScript, treeRoot: string, hash: string, stored: string, storeRoot: string, elapsedMs: () => number,
