@@ -32,7 +32,7 @@ import {
   proposePromptEvolutionPromotion, registerFixPromptLesson, stepCanary,
 } from "./experiment-promotion.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
-import { ghExec, ghJsonAsync, ghTextAsync } from "./github-transport.js";
+import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import {
   briefCause, episodesOf, ladderGardenSpec, ladderOf, ladderOpsReader, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
   type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type PrOutcome,
@@ -119,7 +119,7 @@ export interface FixLaneSources extends FixLaneEvidence {
   planState?: () => CiFrictionPlanState;
   prOutcomes?: (prs: readonly number[]) => ReadonlyMap<number, PrOutcome>;
   /** Pushes to / closes of fleet PRs by a non-fleet actor, and operator run-unfiled PRs touching fix-lane code. */
-  interventions?: (prs: readonly number[], sinceMs: number, records: readonly LedgerRecord[]) => InterventionRead;
+  interventions?: (prs: readonly number[], sinceMs: number, records: readonly LedgerRecord[]) => InterventionRead | Promise<InterventionRead>;
   /** W1-T12836 seam: one hand commit's changed files. Absent, the commit's REST read through the GitHub transport. */
   commitFiles?: (oid: string) => Promise<ReadonlyArray<{ path: string; additions?: number; deletions?: number }>>;
   ownerSearch?: OwnerSearch;
@@ -820,16 +820,17 @@ export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" 
   return { ok: true, interventions: out };
 }
 
-/** Reads operator interventions through the GitHub transport; any failed read is `ok: false` (unknown), never zero. */
-export function readOperatorInterventions(sources: Pick<FixLaneSources, "owner" | "repo">, prs: readonly number[], sinceMs: number,
-  records: readonly LedgerRecord[] = []): InterventionRead {
+/** Reads operator interventions through the GitHub transport; any failed read is `ok: false` (unknown), never zero.
+ *  W1-T18942: awaited, so a pass that outlived its App token renews it here instead of being refused. */
+export async function readOperatorInterventions(sources: Pick<FixLaneSources, "owner" | "repo">, prs: readonly number[], sinceMs: number,
+  records: readonly LedgerRecord[] = []): Promise<InterventionRead> {
   try {
     const found: OperatorIntervention[] = [];
     for (let offset = 0; offset < prs.length; offset += 25) {
       const batch = prs.slice(offset, offset + 25);
       const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
         `p${pr}:pullRequest(number:${pr}) { author { login } state mergedAt mergedBy { login } commits(last:100) { nodes { commit { oid committedDate message additions deletions parents(first:1) { totalCount nodes { oid } } author { name user { login } } } } } timelineItems(itemTypes:[CLOSED_EVENT], last:5) { nodes { ... on ClosedEvent { createdAt actor { login } } } } }`).join(" ")} } }`;
-      const body = JSON.parse(ghExec(["api", "graphql", "-f", `query=${query}`], { encoding: "utf8" }));
+      const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: Record<string, unknown> | null } | null };
       const repository = body.data === undefined || body.data === null ? undefined : body.data.repository;
       if (body.errors || repository === undefined || repository === null) throw new Error("fix-lane PR interventions unreadable: GraphQL errors or no repository");
       for (const pr of batch) {
@@ -838,8 +839,8 @@ export function readOperatorInterventions(sources: Pick<FixLaneSources, "owner" 
         found.push(...interventionsFromPullRequest(pr, node, sinceMs));
       }
     }
-    const listed = JSON.parse(ghExec(["pr", "list", "--repo", `${sources.owner}/${sources.repo}`, "--state", "all", "--limit", "100",
-      "--json", "number,headRefName,author,createdAt,files,state,mergedAt,mergeCommit"], { encoding: "utf8" })) as ListedPullRequest[];
+    const listed = await ghJsonAsync(["pr", "list", "--repo", `${sources.owner}/${sources.repo}`, "--state", "all", "--limit", "100",
+      "--json", "number,headRefName,author,createdAt,files,state,mergedAt,mergeCommit"]) as ListedPullRequest[];
     for (const p of listed) {
       if (!/^run-unfiled-\d+$/.test(p.headRefName) || isFleetActor(p.author?.login) || Date.parse(p.createdAt) < sinceMs) continue;
       const touched = (p.files ?? []).map(f => f.path).filter(f => FIX_LANE_PATHS.test(f));
@@ -993,13 +994,26 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
     if (plan.unreadable?.length) throw new Error(`fix-lane plan shards unreadable: ${plan.unreadable.join(", ")}`);
     return { now, records, plan, readTranscripts };
   };
-  const readsOf = (now: number, records: readonly LedgerRecord[], evidence: FixLaneEvidence) => {
+  const prsOf = (now: number, records: readonly LedgerRecord[], evidence: FixLaneEvidence) => {
     const sinceMs = now - FIX_LANE_WINDOW_MS;
     const events = defectEventsOf(records, now, evidence);
     const prs = [...new Set(events.filter(e => e.pr > 0 && e.at >= sinceMs).map(e => e.pr))];
     const openPrs = [...new Set(events.filter(e => e.pr > 0).map(e => e.pr))];
-    const outcomes = sources.prOutcomes ? sources.prOutcomes(openPrs) : readOutcomes(openPrs, sources);
-    const read = sources.interventions ? sources.interventions(prs, sinceMs, records) : readOperatorInterventions(sources, prs, sinceMs, records);
+    return { sinceMs, prs, openPrs };
+  };
+  // Only injected answers: GitHub is read on the awaited transport, which renews an expired App token first (W1-T18942).
+  const injectedReadsOf = (now: number, records: readonly LedgerRecord[], evidence: FixLaneEvidence) => {
+    const { sinceMs, prs, openPrs } = prsOf(now, records, evidence);
+    const outcomes = sources.prOutcomes?.(openPrs), read = sources.interventions?.(prs, sinceMs, records);
+    if (outcomes === undefined || read === undefined || read instanceof Promise) {
+      throw new Error("fix-lane GitHub reads require asynchronous inventory or injected readers");
+    }
+    return { outcomes, read };
+  };
+  const readsOf = async (now: number, records: readonly LedgerRecord[], evidence: FixLaneEvidence) => {
+    const { sinceMs, prs, openPrs } = prsOf(now, records, evidence);
+    const outcomes = sources.prOutcomes ? sources.prOutcomes(openPrs) : await readOutcomes(openPrs, sources);
+    const read = await (sources.interventions ?? ((...of) => readOperatorInterventions(sources, ...of)))(prs, sinceMs, records);
     return { outcomes, read };
   };
   const inventoryOf = (now: number, records: readonly LedgerRecord[], plan: CiFrictionPlanState, evidence: FixLaneEvidence,
@@ -1030,12 +1044,12 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
           return logCache.get(head);
         },
       };
-      return inventoryOf(now, records, plan, evidence, readsOf(now, records, evidence), readTranscripts);
+      return inventoryOf(now, records, plan, evidence, injectedReadsOf(now, records, evidence), readTranscripts);
     },
     inventoryAsync: async () => {
       const { now, records, plan, readTranscripts } = readInputs((await ops.read())?.plan);
       const evidence = await readFixLaneEvidence(sources, records, deps.log, deps.stateDir);
-      const reads = readsOf(now, records, evidence);
+      const reads = await readsOf(now, records, evidence);
       return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, reads.read, records) }, readTranscripts);
     },
     onScorecard: (inv, scorecard) => {

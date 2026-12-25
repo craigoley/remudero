@@ -28679,8 +28679,8 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         let openings: FixLanePrOpenings | undefined;
         const spec = fixLaneGardenSpec(d, {
           ...sources,
-          interventions: (prs, sinceMs, records) => {
-            const read = readOperatorInterventions(sources, prs, sinceMs, records);
+          interventions: async (prs, sinceMs, records) => {
+            const read = await readOperatorInterventions(sources, prs, sinceMs, records);
             return openings === undefined ? read : filterFixLaneInterventions(read, openings);
           },
         });
