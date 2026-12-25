@@ -136,6 +136,8 @@ import { enrichWorkerStreamEvent } from "../../lib/worker-telemetry.js";
 import { toolStepSignature } from "../../lib/tool-step-signature.js";
 import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "../../lib/cost-anomaly.js";
 import { leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "../../lib/left-out-files.js";
+import { fetchOriginRetryingRefLockAsync } from "../../lib/git-fetch-retry.js";
+import { isDialectGrepProof, PROOF_STALE_AT_DISPATCH_STEP, staleAtDispatchBase } from "../../lib/proof-base-stale.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
 import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
@@ -4730,6 +4732,7 @@ export async function runTask(
       }
     }
     assertLintClean(task, preDispatchLint);
+    await assertProofsMissAtBase(task, join(config.root, "repos", task.repo), log);
   } catch (e) {
     if (e instanceof TaskLintError) {
       log("lint.blocked", { violations: e.violations });
@@ -4905,6 +4908,43 @@ export function claimRunTaskFixBranch(input: {
       return reason;
     }
   });
+}
+
+/** W1-T8759: refuse a task whose filed `grep:` proof already passes on main, before a worker is paid to build it. Whatever
+ *  cannot be read is recorded and dispatches as before: only a certain match refuses. */
+async function assertProofsMissAtBase(task: Task, repoDir: string,
+  log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
+  const criteria = task.acceptance ?? [];
+  if (!criteria.some((c) => isDialectGrepProof(c.proof ?? ""))) return;
+  const mainSha = async () => (await hostWorktreeGitAsync(repoDir, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])).trim();
+  let base: string | undefined;
+  let found: Awaited<ReturnType<typeof staleAtDispatchBase>>;
+  try {
+    base = await mainSha();
+    found = await staleAtDispatchBase(criteria, repoDir, base);
+    if (found.stale.length > 0) {
+      // The managed checkout is refreshed only after this guard, so a match on an old main is asked again on today's.
+      await fetchOriginRetryingRefLockAsync((args, signal) => hostWorktreeGitAsync(repoDir, args, { signal }), undefined, undefined, undefined, "main");
+      const fetched = await mainSha();
+      if (fetched !== base) found = await staleAtDispatchBase(criteria, repoDir, base = fetched);
+    }
+  } catch (error) {
+    log(PROOF_STALE_AT_DISPATCH_STEP, { task_id: task.id, outcome: "unreadable", base_sha: base, reason: String((error as Error)?.message ?? error).slice(0, 512) });
+    return;
+  }
+  const { stale, unknown } = found;
+  if (stale.length === 0) {
+    if (unknown.length > 0) log(PROOF_STALE_AT_DISPATCH_STEP, { task_id: task.id, outcome: "unreadable", base_sha: base, unknown });
+    return;
+  }
+  log(PROOF_STALE_AT_DISPATCH_STEP, { task_id: task.id, outcome: "refused", base_sha: base, proofs: stale, unknown });
+  // No sha in the text: the repair path compares it, and a moving main must not read as a new verdict.
+  throw new TaskLintError(task.id, stale.map(({ proof, why }) => ({
+    check: "proof-grep-already-true" as const,
+    severity: "block" as const,
+    message: `proof \`${proof}\` cannot show this task's work: ${why}, so the pull request would be refused as stale. Amend the ` +
+      "proof in the task's record so that it fails until the build lands, or retire the task if main already does the work.",
+  })));
 }
 
 /** Cross-repository dispatch pins the selected record before any worker starts. Same-repository runs use the local opener. */
