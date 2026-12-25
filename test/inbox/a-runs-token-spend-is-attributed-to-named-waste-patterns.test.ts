@@ -4,8 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import type { Config } from "#src/lib/config.js";
 import { runDigestCadenceReport } from "#src/lib/digest.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { measureRunWaste, renderTokenWasteReport, reportTokenWaste, type RunWaste, type WasteTag } from "#src/lib/token-waste.js";
+import { runRound } from "#test/helpers/fix-preflight-round.js";
+import { buildSweepEffects, DEFAULT_SWEEP_POLICY, type OpenPrView } from "#test/helpers/sweep-test.js";
 
 type Row = Record<string, unknown>;
 
@@ -248,4 +252,84 @@ test("a review directory matches only its own review run", (t) => {
   assert.deepEqual(tags(report.runs[0]).map((tag) => tag.tokens), [10]);
   assert.deepEqual(tags(report.runs[1]).map((tag) => tag.tokens), [20]);
   assert.deepEqual(report.runs[2], { runId: "review-PR43-1797498194591", state: "unmeasured", reason: "no transcript" });
+});
+
+test("a fix round records the worktree directory it ran in on its fix.done row", async (t) => {
+  const round = await runRound(t, [({ writeSource }) => writeSource("stored", 1)]);
+  const done = round.rows.filter((row) => row.step === "fix.done");
+  assert.equal(done.length, 1);
+  assert.equal(done[0]!.worktree_path, round.repo.dir, "the directory the worker spawned in");
+
+  // The sweep's plan-scoped round writes its own fix.done, from the checkout its adapter materialized.
+  const root = tmp(t);
+  const logged: Array<{ step: string; extra?: Row }> = [];
+  const head = "a".repeat(40);
+  const headRef = "ci-friction-garden-1791084979333"; // a machine plan lane, so the round is dispatched
+  const effects = buildSweepEffects({
+    owner: "acme", repo: "remudero", config: { root } as Config, repoRoot: process.cwd(),
+    ledgerPath: join(root, "ledger.ndjson"), runId: "DAEMON-1", plan: { tasks: [] } as never, policy: DEFAULT_SWEEP_POLICY,
+    log: (step: string, extra?: Row) => { logged.push({ step, extra }); },
+    dispatchFixPreflightStandDownImpl: async () => undefined,
+    ghJsonImpl: () => ({ head: { ref: headRef, sha: head }, user: { login: "remudero-fleet[bot]" }, title: "t", body: "" }),
+    fetchPrDiffFilesImpl: async () => ["plan/tasks.d/W1-T1-fixture.yaml"],
+    fixBranchClaimKeyImpl: () => "token-waste-plan-round",
+    materializePlanRoundWorktreeImpl: () => ({ worktreePath: join(root, "plan-round-tree") }),
+    restRollupForImpl: async () => [], fetchCiFailuresImpl: () => [],
+    runPlanScopedFixRoundImpl: async (input: { deps: { log: (step: string, extra?: Row) => void } }) => {
+      input.deps.log("fix.dispatch", { round_id: "p1" });
+      input.deps.log("fix.done", { round_id: "p1" });
+      return { outcome: "pushed" };
+    },
+    worktreeRemoveImpl: () => {},
+  });
+  const pr = { prNumber: 9, prUrl: "https://github.com/acme/remudero/pull/9", headSha: head, headRefName: headRef } as OpenPrView;
+  const outcome = await withLiveWritesAllowed(() => effects.dispatchPlanGateRound!(pr));
+  assert.equal(outcome.outcome, "pushed", outcome.reason);
+  assert.deepEqual(logged.filter((row) => row.step.startsWith("fix.")), [
+    { step: "fix.dispatch", extra: { round_id: "p1" } },
+    { step: "fix.done", extra: { round_id: "p1", worktree_path: join(root, "plan-round-tree") } },
+  ]);
+});
+
+/** The weekly section over `rows`, stamped now, reading the store a temporary HOME holds. */
+function weeklyText(t: TestContext, projects: Record<string, number>, rows: Row[]): string {
+  const home = tmp(t);
+  const priorHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => { process.env.HOME = priorHome; });
+  for (const [project, input] of Object.entries(projects)) writeTranscript(join(home, ".claude", "projects"), project, "session", input);
+  const ledgerPath = join(tmp(t), "ledger.ndjson");
+  const ts = new Date().toISOString();
+  writeFileSync(ledgerPath, jsonl(rows.map((row) => ({ ts, ...row }))));
+  return runDigestCadenceReport({
+    ledgerPath,
+    sinceIso: ts,
+    deps: { channel: { send: () => {} }, ledgerPath, runId: "DIGEST-1", taskId: "DIGEST" },
+  }).text;
+}
+
+test("a fix round is measured from the directory it recorded", (t) => {
+  const done = (run_id: string, round_id: string, dir: string) =>
+    ({ step: "fix.done", run_id, round_id, worktree_path: `/srv/worktrees/${dir}` });
+  const text = weeklyText(t, {
+    "-srv-worktrees-sweep-W1-T1-100": 10,
+    "-srv-worktrees-run-DAEMON-1": 400, // named by the round's run id, not by any directory it recorded
+    "-srv-worktrees-run-W1-T2-200": 20,
+  }, [
+    done("DAEMON-1", "r1", "sweep-W1-T1-100"),
+    done("DAEMON-1", "r2", "sweep-W1-T1-100"), // a second strike in one directory is not a second read of it
+    { step: "run.start", run_id: "W1-T2-200", task_id: "W1-T2", task_class: "src" },
+    done("W1-T2-200", "r3", "run-W1-T2-200"), // a round in its build run's own directory is that run's spend
+  ]);
+  assert.match(text, / {2}fix: 1 run\(s\) measured, 0 unmeasured .*preload 1x ~10 tok/);
+  assert.match(text, / {2}src: 1 run\(s\) measured, 0 unmeasured .*preload 1x ~20 tok/);
+});
+
+test("a fix round with no recorded directory is not matched by its run id", (t) => {
+  const text = weeklyText(t, { "-srv-worktrees-run-W1-T3-300": 30 }, [
+    { step: "fix.done", run_id: "W1-T3-300", round_id: "r1" },
+    { step: "fix.done", run_id: "W1-T3-300", worktree_path: "" }, // an empty path records nothing either
+  ]);
+  assert.match(text, / {2}fix: unmeasured, 2 run\(s\) \(no recorded worktree directory\)/);
+  assert.doesNotMatch(text, /preload/);
 });
