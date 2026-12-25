@@ -243,7 +243,7 @@ test("after-check: the daemon's plan garden stages the incident for triage, and 
   mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
   mkdirSync(join(root, "src"));
   writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
-  const mergedMs = Math.floor((systemClock.now() - 3 * DAY) / HOUR) * HOUR;
+  const mergedMs = Math.floor((systemClock.now() - 3 * DAY) / HOUR) * HOUR + 10 * 60_000;
   writeFileSync(join(root, "plan", "tasks.d", "W1-T1-x.yaml"), "- id: W1-T1\n  title: \"W1-T1\"\n  repo: remudero\n  depends_on: []\n  type: implement\n  status: queued\n" +
     "  files: [src/a.ts]\n  after_check: {step: build.gate, has: [hosted_outcome], appears_when: {step: build.gate}}\n");
   fixture.git("add", "plan");
@@ -252,7 +252,7 @@ test("after-check: the daemon's plan garden stages the incident for triage, and 
   fixture.git("add", "src");
   fixture.git("commit", "-qm", "feat: a gate\n\nRemudero-Task: W1-T1", "--date", iso(mergedMs));
   fixture.git("-c", "rebase.autoStash=false", "rebase", "-q", "--committer-date-is-author-date", "HEAD~1");
-  writeLedger(Array.from({ length: 120 }, (_, i) => ({ ts: iso(mergedMs - 2 * DAY + i * HOUR + 60_000), step: "build.gate" })), { dir: stateDir });
+  writeLedger(Array.from({ length: 264 }, (_, i) => ({ ts: iso(mergedMs - 8 * DAY + i * HOUR + 60_000), step: "build.gate" })), { dir: stateDir });
   const day = async (): Promise<Row[]> => {
     writeFileSync(gardenStatePath(stateDir, "plan"), JSON.stringify({ ...initialGardenState(PLAN_GARDEN_CLASSES), lastCheap: planCheapFingerprint(root, stateDir) }));
     const written: Row[] = [];

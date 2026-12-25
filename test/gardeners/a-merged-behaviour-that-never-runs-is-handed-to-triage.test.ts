@@ -20,9 +20,9 @@ const HOSTED: AfterCheckSpec = { step: "build.gate", has: ["hosted_outcome"], ap
 /** One row an hour from `from` to `to`, so that no day is empty. */
 const hourly = (step: string, from: number, to: number, fields: Row = {}): Row[] =>
   Array.from({ length: Math.floor((to - from) / HOUR) }, (_, i) => ({ ts: iso(from + i * HOUR + 60_000), step, ...fields }));
-const beat = hourly("daemon.beat", MERGED - 2 * DAY, MERGED + 9 * DAY);
+const beat = hourly("daemon.beat", MERGED - 8 * DAY, MERGED + 9 * DAY);
 
-function harness(t: TestContext, ledger: Row[], check: AfterCheckSpec = HOSTED, handoff?: () => void) {
+function harness(t: TestContext, ledger: Row[], check: AfterCheckSpec = HOSTED, handoff?: () => void, merged = MERGED) {
   const { dir } = writeLedger([...ledger].sort((a, b) => String(a.ts).localeCompare(String(b.ts))), { scope: t });
   const written: Row[] = [];
   const incidents: Array<{ id: string; raw: string; origin: string }> = [];
@@ -30,7 +30,7 @@ function harness(t: TestContext, ledger: Row[], check: AfterCheckSpec = HOSTED, 
     stateDir: dir, clock: fixedClock(now),
     tasks: async () => [{ id: "W1-T1", after_check: check } as Task],
     credited: () => new Set(),
-    mergeLog: async () => `\x1e${iso(MERGED)}\nfeat: a thing\n\nRemudero-Task: W1-T1\n\x1d\n\nsrc/lib/a.ts\n`,
+    mergeLog: async () => `\x1e${iso(merged)}\nfeat: a thing\n\nRemudero-Task: W1-T1\n\x1d\n\nsrc/lib/a.ts\n`,
     record: (step, fields) => void written.push({ step, ...fields }),
     handoff: (incident) => { handoff?.(); incidents.push(incident); },
   }).run();
@@ -66,6 +66,14 @@ test("after-check: a behaviour that ran is appeared, and hands nothing over", as
     { step: "claim.released", match: { after: "mine" }, appears_when: { step: "daemon.beat", match: { kind: "none" } } });
   await matched.pass(MERGED + 2 * DAY);
   assert.equal(matched.verdicts()[0]!.verdict, "appeared", "one row is enough, however few chances there were");
+
+  // A merge falls inside a clock hour, and so does the pass that judges it. The one row can share either hour.
+  const merged = MERGED + 10 * 60_000, look = MERGED + 2 * DAY + 90 * 60_000;
+  for (const at of [merged, MERGED + 20 * 60_000, look - 60_000]) {
+    const edge = harness(t, [...beat, ...hourly("build.gate", MERGED - 2 * DAY, look), { ts: iso(at), step: "build.gate", hosted_outcome: "passed" }], HOSTED, undefined, merged);
+    await edge.pass(look);
+    assert.deepEqual([edge.verdicts()[0]!.verdict, edge.verdicts()[0]!.before, edge.verdicts()[0]!.after, edge.incidents.length], ["appeared", 0, 1, 0], iso(at));
+  }
 });
 
 test("after-check: silence is never called a failure without enough chances and whole logs", async (t) => {
@@ -85,6 +93,13 @@ test("after-check: silence is never called a failure without enough chances and 
   const old = harness(t, [...beat, { ts: iso(MERGED - 5 * HOUR), step: "build.gate", hosted_outcome: "passed" }, ...hourly("build.gate", MERGED, MERGED + 9 * DAY)]);
   await old.pass(MERGED + 2 * DAY);
   assert.deepEqual([old.verdicts()[0]!.verdict, old.verdicts()[0]!.why, old.incidents.length], ["not_measured", "appeared-before-merge", 0], "rows older than the merge prove nothing about it");
+
+  const merged = MERGED + 10 * 60_000, look = MERGED + 2 * DAY + HOUR;
+  for (const at of [merged - 1, MERGED + 5 * 60_000, MERGED - 6 * DAY]) {
+    const edge = harness(t, [...beat, ...hourly("build.gate", MERGED, look), { ts: iso(at), step: "build.gate", hosted_outcome: "passed" }], HOSTED, undefined, merged);
+    await edge.pass(look);
+    assert.deepEqual([edge.verdicts()[0]!.why, edge.verdicts()[0]!.before, edge.verdicts()[0]!.after, edge.incidents.length], ["appeared-before-merge", 1, 0, 0], iso(at));
+  }
 });
 
 test("after-check: an incident that could not be handed over is tried again the next day", async (t) => {

@@ -55,6 +55,8 @@ export interface StepHours {
   steps: ReadonlyMap<string, Hours>;
   /** The hours of each `match` selection, by {@link selectionKey}. */
   matched: ReadonlyMap<string, Hours>;
+  /** By record id, for a check that names chances: its rows in the week before the exact merge time, and since it. */
+  appeared: ReadonlyMap<string, { before: number; after: number }>;
   /** Spans in hours whose archive could not be read. */
   unread: ReadonlyArray<readonly [from: number, to: number]>;
 }
@@ -102,8 +104,8 @@ const selects = (rows: LedgerRowSelector, row: Record<string, unknown>): boolean
   (rows.has ?? []).every((field) => row[field] !== undefined && row[field] !== null);
 const hoursOf = (rows: LedgerRowSelector, hours: StepHours): Hours | undefined => narrows(rows) ? hours.matched.get(selectionKey(rows)) : hours.steps.get(rows.step);
 /** Whether an archive in this span could not be read, or a day of it holds no row at all. */
-const logsMissing = (window: readonly [number, number], hours: StepHours): boolean => {
-  if (hours.unread.some(([from, to]) => from < window[1] && window[0] < to)) return true;
+const logsMissing = (window: readonly [number, number], hours: StepHours, readTo = window[1]): boolean => {
+  if (hours.unread.some(([from, to]) => from < readTo && window[0] < to)) return true;
   for (let from = window[0]; from < window[1]; from += DAY_HOURS) {
     if (![...hours.steps.values()].some((step) => sum(step, [from, Math.min(from + DAY_HOURS, window[1])]) > 0)) return true;
   }
@@ -125,15 +127,14 @@ const sharedWith = (record: MergedRecord, near: readonly MergedRecord[]): string
 export function judgeAppearance(record: MergedRecord & { mergedMs: number }, chance: LedgerRowSelector, hours: StepHours, nowMs: number): AfterCheckVerdict | undefined {
   const merged = Math.ceil(record.mergedMs / HOUR_MS);
   if (nowMs < (merged + FIRST_LOOK_HOURS) * HOUR_MS) return undefined;
-  const end = Math.min(Math.floor(nowMs / HOUR_MS), windowsOf(record.mergedMs).after[1]);
-  const live: readonly [number, number] = [merged + CHANCES_AFTER_HOURS, end];
-  const seen = hoursOf(record.check, hours);
-  const counts = { before: sum(seen, [merged - 1 - DAY_HOURS, merged - 1]), after: sum(seen, [merged, end]), chances: sum(hoursOf(chance, hours), live),
-    compared: 0, fell_as_far: 0, shared_with: [] };
+  const windows = windowsOf(record.mergedMs);
+  const end = Math.min(Math.floor(nowMs / HOUR_MS), windows.after[1]);
+  const { before, after } = hours.appeared.get(record.id) ?? { before: 0, after: 0 };
+  const counts = { before, after, chances: sum(hoursOf(chance, hours), [merged + CHANCES_AFTER_HOURS, end]), compared: 0, fell_as_far: 0, shared_with: [] };
   const gap = (why: AfterCheckGap): AfterCheckVerdict => ({ verdict: "not_measured", why, ...counts });
   if (counts.before > 0) return gap("appeared-before-merge");
   if (counts.after > 0) return { verdict: "appeared", ...counts };
-  const missing = logsMissing([merged, end], hours);
+  const missing = logsMissing([windows.before[0], end], hours, Infinity);
   if (!missing && counts.chances >= MIN_CHANCES) return { verdict: "never_ran", ...counts };
   return nowMs < afterCheckDueMs(record.mergedMs) ? undefined : gap(missing ? "logs-missing" : "too-few-chances");
 }
@@ -191,9 +192,11 @@ export function judgeAfterCheck(record: MergedRecord | UnnamedRecord, others: re
  * Rows per step and hour since `sinceMs`. Rotation carries rows forward into the next file, so a row counts only in the
  * first file cut after it was written. Each archive's counts are kept beside the ledger, so it is read once.
  */
-export async function readStepHours(stateDir: string, sinceMs: number, checks: readonly LedgerRowSelector[]): Promise<StepHours> {
+export async function readStepHours(stateDir: string, sinceMs: number, checks: readonly LedgerRowSelector[],
+  appearing: ReadonlyArray<MergedRecord & { mergedMs: number }> = []): Promise<StepHours> {
   const steps = new Map<string, Map<number, number>>();
   const matched = new Map<string, Map<number, number>>();
+  const appeared = new Map(appearing.map(({ id }) => [id, { before: 0, after: 0 }]));
   const unread: Array<readonly [number, number]> = [];
   const add = (into: Map<string, Map<number, number>>, key: string, hour: number, n: number): void => {
     if (hour * HOUR_MS < sinceMs) return;
@@ -201,9 +204,13 @@ export async function readStepHours(stateDir: string, sinceMs: number, checks: r
     held.set(hour, (held.get(hour) ?? 0) + n);
     into.set(key, held);
   };
-  const hourOf = (row: Record<string, unknown>, cutMs: number): number | undefined => {
+  const timeOf = (row: Record<string, unknown>, cutMs: number): number | undefined => {
     const ms = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
-    return ms > cutMs && typeof row.step === "string" ? Math.floor(ms / HOUR_MS) : undefined;
+    return ms > cutMs && typeof row.step === "string" ? ms : undefined;
+  };
+  const hourOf = (row: Record<string, unknown>, cutMs: number): number | undefined => {
+    const ms = timeOf(row, cutMs);
+    return ms === undefined ? undefined : Math.floor(ms / HOUR_MS);
   };
   const stampMs = (path: string): number => Date.parse(rotationStampIso(basename(path)) ?? "");
 
@@ -241,16 +248,21 @@ export async function readStepHours(stateDir: string, sinceMs: number, checks: r
   }
 
   const selections = new Map(checks.filter(narrows).map((c) => [selectionKey(c), c]));
-  if (selections.size > 0) {
+  if (selections.size + appearing.length > 0) {
+    const named = new Set([...selections.values(), ...appearing.map((r) => r.check)].map((c) => c.step));
     let readTo = -Infinity;
-    for await (const row of openLedgerUnion(stateDir, { since, dedupe: false, step: [...new Set([...selections.values()].map((c) => c.step))],
+    for await (const row of openLedgerUnion(stateDir, { since, dedupe: false, step: [...named],
       onSourceRead: ({ path }) => { readTo = Math.max(readTo, stampMs(path) || -Infinity); } })) {
-      const hour = hourOf(row, readTo);
-      if (hour === undefined) continue;
-      for (const [key, check] of selections) if (selects(check, row)) add(matched, key, hour, 1);
+      const ms = timeOf(row, readTo);
+      if (ms === undefined) continue;
+      for (const [key, check] of selections) if (selects(check, row)) add(matched, key, Math.floor(ms / HOUR_MS), 1);
+      // By exact time, not by the hour: one row decides here, and it can share the clock hour of the merge or of this pass.
+      for (const { id, check, mergedMs } of appearing) {
+        if (ms >= mergedMs - WINDOW_HOURS * HOUR_MS && selects(check, row)) appeared.get(id)![ms < mergedMs ? "before" : "after"]++;
+      }
     }
   }
-  return { steps, matched, unread };
+  return { steps, matched, appeared, unread };
 }
 
 /** The first merge of each task that changed more than plan files, from `git log` in {@link AFTER_CHECK_MERGE_LOG_ARGS}' shape. */
@@ -312,8 +324,8 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
       : (Math.ceil(r.mergedMs / HOUR_MS) + FIRST_LOOK_HOURS) * HOUR_MS;
     const ready = named.filter((r) => state.judged[r.id] === undefined && (r.mergedMs === undefined || dueMs({ ...r, mergedMs: r.mergedMs }) <= now));
     const readable = ready.filter((r): r is MergedRecord & { mergedMs: number } => r.mergedMs !== undefined && recent(r.mergedMs));
-    const hours: StepHours = readable.length === 0 ? { steps: new Map(), matched: new Map(), unread: [] }
-      : await readStepHours(ports.stateDir, Math.min(...readable.map((r) => windowsOf(r.mergedMs).before[0])) * HOUR_MS, readable.flatMap(({ check }) => (check.appears_when === undefined ? [check] : [check, check.appears_when])));
+    const hours: StepHours = readable.length === 0 ? { steps: new Map(), matched: new Map(), appeared: new Map(), unread: [] }
+      : await readStepHours(ports.stateDir, Math.min(...readable.map((r) => windowsOf(r.mergedMs).before[0])) * HOUR_MS, readable.map(({ check }) => check.appears_when ?? check), readable.filter(({ check }) => check.appears_when !== undefined));
     const handoffFailed: string[] = [];
     for (const r of ready) {
       const chance = r.check.appears_when;

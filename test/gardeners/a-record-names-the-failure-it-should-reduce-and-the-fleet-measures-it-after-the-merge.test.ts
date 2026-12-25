@@ -54,7 +54,7 @@ const byStep = (all: Row[]): StepHours => {
     const held = steps.get(String(row.step)) ?? new Map<number, number>();
     steps.set(String(row.step), held.set(hour, (held.get(hour) ?? 0) + 1));
   }
-  return { steps, matched: new Map(), unread: [] };
+  return { steps, matched: new Map(), appeared: new Map(), unread: [] };
 };
 const merged = (id: string, step = "build.refused", mergedMs: number | undefined = MERGED): MergedRecord => ({ id, mergedMs, check: { step } });
 
