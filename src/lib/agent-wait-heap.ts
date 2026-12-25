@@ -30,7 +30,8 @@ export const AGENT_WAIT_SECOND_READING_MS = 10 * 60_000;
 export interface PrivateMemorySplit {
   /** What the C allocator holds: its main area and its further arenas, with the pages it keeps after a free. */
   malloc_bytes?: number;
-  /** Every other private mapping: V8's heap, and the buffers mapped on their own. */
+  /** Every other private page: V8's heap, the buffers mapped on their own, and what the process wrote into its own copy
+   *  of a file's pages (a binary's or library's data). */
   other_private_bytes?: number;
   /** The part of the whole process that is in swap. */
   swap_bytes?: number;
@@ -68,14 +69,15 @@ export function privateMemorySplit(smaps: () => string = () => readFileSync("/pr
     return {};
   }
   let malloc = 0, other = 0, swap = 0;
-  let owner: "malloc" | "other" | "file" = "file";
+  let owner: "malloc" | "other" | "shared" = "shared";
   for (const line of text.split("\n")) {
     const mapping = /^([0-9a-f]+)-[0-9a-f]+ (\S+) \S+ \S+ (\d+) *(.*)$/.exec(line);
     if (mapping) {
       const [, start, mode, inode, name] = mapping;
       // glibc maps each further arena at a multiple of 64 MiB; V8's code range can sit on one too, and is executable.
       const arena = Number.parseInt(start!, 16) % (64 * 1024 * 1024) === 0 && !mode!.includes("x");
-      owner = name === "[heap]" ? "malloc" : inode !== "0" ? "file" : arena ? "malloc" : "other";
+      const malloced = name === "[heap]" || (inode === "0" && arena);
+      owner = mode!.endsWith("s") ? "shared" : malloced ? "malloc" : "other";
       continue;
     }
     const size = /^(Anonymous|Swap): +(\d+) kB$/.exec(line);

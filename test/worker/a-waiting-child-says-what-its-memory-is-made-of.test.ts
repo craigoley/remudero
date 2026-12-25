@@ -5,6 +5,7 @@
 // and fix rounds use them is proved in the two a-run-child-* files beside this one.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { promisify } from "node:util";
 
@@ -23,7 +24,10 @@ const mapping = (header: string, anonymousKb: number, swapKb: number): string =>
 
 test("W1-T18833 criterion 1: the split counts RAM and swap by owner, and leaves the fields out where there is no smaps", () => {
   const smaps = [
-    mapping("00400000-05f1c000 r-xp 00000000 00:4f 1234                               /usr/local/bin/node", 1_000, 1_000),
+    mapping("00400000-05f1c000 r-xp 00000000 00:4f 1234                               /usr/local/bin/node", 0, 0),
+    mapping("05f1c000-05f40000 rw-p 05b1c000 00:4f 1234                               /usr/local/bin/node", 140, 12), // its own copy of data pages
+    mapping("7f1008000000-7f1008200000 rw-p 00000000 00:4f 77                         /usr/lib/libc.so.6", 16, 3), // a file at a multiple of 64 MiB
+    mapping("7f100c000000-7f100c200000 rw-s 00000000 00:01 99                         /memfd:shared (deleted)", 0, 500),
     mapping("2a3f0000-31000000 rw-p 00000000 00:00 0                                  [heap]", 100, 20),
     mapping("7f1000000000-7f1000800000 rw-p 00000000 00:00 0 ", 30, 4), // a further arena: a multiple of 64 MiB
     mapping("7f1004000000-7f1004800000 rwxp 00000000 00:00 0 ", 5, 0), // V8's code range on the same multiple
@@ -32,8 +36,8 @@ test("W1-T18833 criterion 1: the split counts RAM and swap by owner, and leaves 
   ].join("");
   assert.deepEqual(privateMemorySplit(() => smaps), {
     malloc_bytes: (100 + 20 + 30 + 4) * KIB,
-    other_private_bytes: (5 + 200 + 60 + 8) * KIB,
-    swap_bytes: (1_000 + 20 + 4 + 60) * KIB,
+    other_private_bytes: (140 + 12 + 16 + 3 + 5 + 200 + 60 + 8) * KIB,
+    swap_bytes: (12 + 3 + 500 + 20 + 4 + 60) * KIB,
   });
   assert.deepEqual(privateMemorySplit(() => { throw new Error("ENOENT: /proc/self/smaps"); }), {});
 });
@@ -46,6 +50,21 @@ test("W1-T18833 criterion 1: a real process names the owner of the memory it tak
   assert.ok(before.malloc_bytes! > 0);
   assert.ok(after.other_private_bytes! - before.other_private_bytes! > 60 * 1024 * KIB, JSON.stringify({ before, after }));
   assert.ok(after.malloc_bytes! - before.malloc_bytes! < 16 * 1024 * KIB, JSON.stringify({ before, after }));
+});
+
+test("W1-T18833 criterion 1: in a real process every private page has an owner", { skip: process.platform !== "linux" }, () => {
+  const text = readFileSync("/proc/self/smaps", "utf8");
+  let priv = 0, inFiles = 0;
+  for (const block of text.split(/\n(?=[0-9a-f]+-[0-9a-f]+ )/)) {
+    const [, share, inode] = /^\S+ ...(.) \S+ \S+ (\d+)/.exec(block)!;
+    const anonymous = Number(/^Anonymous: +(\d+) kB$/m.exec(block)?.[1] ?? 0) + Number(/^Swap: +(\d+) kB$/m.exec(block)?.[1] ?? 0);
+    if (share !== "p") continue;
+    priv += anonymous * KIB;
+    if (inode !== "0") inFiles += anonymous * KIB;
+  }
+  const split = privateMemorySplit(() => text);
+  assert.ok(inFiles > 0, "the control: this process wrote to its own copies of file pages");
+  assert.equal(split.malloc_bytes! + split.other_private_bytes!, priv);
 });
 
 test("W1-T18833 criterion 2: a wait is read again after ten minutes, once, and a wait that ended sooner is not", async (t) => {
