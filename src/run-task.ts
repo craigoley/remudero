@@ -24455,7 +24455,7 @@ export function retroPrompt(gatherReport: string, calTable: string, runId: strin
     "You are the REMUDERO ARCHITECT running a RETRO (MASTER-PLAN §Self-improvement). You ride a HIGHER",
     "tier than implement workers. You are fed ONLY the deterministic GATHER below and the current",
     "MASTER-PLAN.md in this working directory. Produce a PLAN-ONLY sync PR — edit ONLY MASTER-PLAN.md",
-    "and records under plan/proposals.d/ or task shards under plan/tasks.d/.",
+    "and the proposal records under plan/proposals.d/ or task shards under plan/tasks.d/.",
     "NEVER touch src/ or test/ (this is plan-only; a code change fails the retro).",
     "NEVER touch docs/ORIENTATION.md — it is HARNESS-OWNED: the harness deterministically regenerates",
     "it from this same gather right after you finish and commits it separately. Any edit you make to it",
