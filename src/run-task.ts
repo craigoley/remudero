@@ -41574,8 +41574,8 @@ function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: 
 }
 /**
  * W1-T6403 — ONE revert PR of the offending merge: `git revert --no-edit <sha>` on a fresh branch off origin/main, the branch pushed (never forced, never
- * to main) and the PR opened over REST through `fetch`. A revert that does not apply cleanly is aborted and refused with its conflicting paths. An
- * available grader requires a surviving proof candidate before the branch is pushed. Inconclusive proofs retain their criteria.
+ * to main) and the PR opened over REST through `fetch`. A revert that does not apply cleanly is aborted and refused with its conflicting paths.
+ * A surviving proof candidate is required before the branch is pushed, graded or not. Inconclusive proofs retain their criteria.
  */
 export async function openMainRepairRevertPr(
   owner: string,
@@ -41628,12 +41628,12 @@ export async function openMainRepairRevertPr(
     const evidence = { testFiles, revertDiff, revertDiffBytes, readFile: (path: string) => decode(readFileBytes(path)), readFileBytes, treeChecks };
     const { criteria, stale } = await mainRepairRevertCriteria(request, evidence, grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
-    if (criteria.length === 0 && grade !== undefined) {
+    if (criteria.length === 0) { // W1-T15605: graded or not, a revert with no discriminator never opens
       const reason = "no-discriminating-proof";
-      log("main-repair.revert_refused", { branch, offending_sha: request.offendingSha, reason, ...staleProofEvidence });
+      for (const step of ["main-repair.revert_refused_no_discriminator", "main-repair.revert_refused"]) log(step, { branch, offending_sha: request.offendingSha, reason, ...staleProofEvidence });
       return { refused: reason };
     }
-    const body = renderMainRepairRevertBody(request, criteria.length > 0 ? criteria : PR_OPEN_TIME_ACCEPTANCE_FALLBACK);
+    const body = renderMainRepairRevertBody(request, criteria);
     await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
     const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
     const created = (await fetch(
