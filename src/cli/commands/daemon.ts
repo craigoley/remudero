@@ -1075,6 +1075,18 @@ export function createNativeTargetJobRunner(ctx: NativeTargetJobContext): (kick:
   };
 }
 
+/** W1-T15823: the plan and ops readers that both the full and the light sweep hooks run under. */
+export function daemonSweepTaskReaders(o: {
+  activePlanRef: { readonly current: Plan };
+  opsRepository: () => string | undefined;
+  currentOpsCatalog: () => OpsCatalogShadowInput | undefined;
+}) {
+  return {
+    reloadPlanForFixImpl: () => o.activePlanRef.current,
+    opsCatalogForContract: { get repository() { return o.opsRepository(); }, current: o.currentOpsCatalog },
+  };
+}
+
 /** W1-T10897: the checkout whose `origin` is the target repo: this one for self, else the clone under `repos/`. */
 export function daemonTargetCheckoutRoot(target: { repo: string; isSelf: boolean }, configRoot: string, selfRoot: string = repoRoot): string {
   return target.isSelf ? selfRoot : join(configRoot, "repos", target.repo);
@@ -2941,10 +2953,7 @@ export async function daemonCommand(
     const currentOpsCatalog = () => filingFeeds.opsShadow?.forDispatch() ?? explicitShadow?.forDispatch();
     // W1-T14643: one answer reader for dispatch and for the censored tier-wait sample, so both hold back the same records.
     const dispatchInputAnswer = taskInputAnswerWithLedger(effectiveRepoRoot, ledgerPathFor(config));
-    const sweepTaskReaders = {
-      reloadPlanForFixImpl: () => activePlanRef.current,
-      opsCatalogForContract: { get repository() { return opsSourceRepository; }, current: currentOpsCatalog },
-    };
+    const sweepTaskReaders = daemonSweepTaskReaders({ activePlanRef, opsRepository: () => opsSourceRepository, currentOpsCatalog });
     judgeOpsFeed.view = sweepTaskReaders.opsCatalogForContract;
     const buildSweepHook: DaemonSweepHookBuilder = (...args) => {
       const sweep: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> =

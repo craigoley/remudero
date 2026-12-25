@@ -1,0 +1,5742 @@
+# Is the tracked write guard too broad?
+
+W1-T15711 asks whether `scripts/tracked-source-write-check.mjs` (W1-T2291) refuses more than it should.
+Measured on `origin/main` at `90800f10d8` (2026-12-25). Read-only analysis: the scanner and its test are unchanged.
+
+## Verdict
+
+**Verdict: not-too-broad.** On the tracked corpus the guard reports 0 violations, and no mutating-call
+target in any of the 5581 files that redeclare a name resolves to tracked `src/` under any
+of that name's declarations (0 divergent files, so neither a false refusal nor a false pass exists
+in the real repository today). The reader is file-wide and last-declaration-wins, so a false refusal
+and a false pass are both constructible (measured below); they just have no instance on main.
+
+**Trigger that would make it too-broad:** the first tracked file in which one name is declared with a
+tracked-`src/` right-hand side in one scope and a temp or other right-hand side in another, AND a
+mutating-call target resolves through that name. That is a nonzero "divergent" count from the command
+in "Reproduce the count" below, or a red `test/tracked-source-write-guard.test.ts` zero-violation
+test on a file whose write lands in a temp root. Until then do not widen the reader. If the trigger
+fires, the scope-aware fix is a new proposal with its own INVARIANT lines, not part of this record.
+
+## Source refusal
+
+The source run is `work-fix-dispatch-W1-T15064-1795849811684-9c40` (PR #21079, fix lane, round 1 dispatched
+2026-11-28T07:30:55Z on head `ae23e4e1ef`). Its unmet claim was
+`invariant:a-round-never-rewrites-a-test-expectation-unasked`. The refusal the source run raised is the
+fix-round expectation rewrite refusal: text prefix `fix-round-expectation-rewrite:`
+(`EXPECTATION_REWRITE`, `src/lib/ci-remedy-execution.ts:235`), raised through
+`readExpectationRewriteRefusal` at `src/cli/commands/fix.ts:3535`. The run's worker left this research
+follow-up (entry `…:2026-11-28T07:30:55.754Z:3`): "If refusals turn out too broad in practice, tell
+variables apart by scope in the reader. Today names are matched file-wide."
+
+**The matcher that produced that refusal is NOT `scripts/tracked-source-write-check.mjs`.** It is the
+assertion reader in `src/lib/ci-remedy-execution.ts` (`expectationsOf` / `valuesOf`). At `ae23e4e1ef` it
+resolved "what each name's value is computed from, file-wide" (that file, line 412 at that commit). On
+`origin/main` it already keeps a `Bindings` map per `Program`/`BlockStatement`/loop/function, so that
+file-wide weakness is gone there. The ledger archive covering the run holds no row carrying
+`expectation-rewrite`: the quoted sentence is the worker's forward-looking note, not an observed refusal.
+This task's contract asks the same question of the tracked write guard, whose reader has the same shape,
+so the rest of this record measures that reader, as the task instructs.
+
+## Reader measured: buildSymbolTable
+
+`buildSymbolTable` (`scripts/tracked-source-write-check.mjs:228`) is the reader measured. It is a file-wide, bare-name table: every `const`/`let`/`var <name> = <expr>;` in the file is keyed by bare name and the last
+declaration wins (`table.set(name, expr.trim())` overwrites, line 235). `classify` resolves a target through
+`symbolTable.get` (line 292). Parameters and destructured bindings are never keyed, so they resolve to
+`unknown`. The guard scans only tracked `test/**/*.ts` (`listTrackedTestFiles`); `scripts/**/*.mjs` is measured
+here because the task asks, but the guard never reads it.
+In-repo precedent for a scope-aware reader: `scripts/write-only-ledger-step-ratchet.mjs:136` (`bindingKey`,
+keyed by SWC syntax context plus name). Cited as precedent, not as proof the guard needs it.
+
+Both directions, run through `scanSource` on this head (synthetic, because main has none):
+
+| Direction | Fixture | Result |
+| --- | --- | --- |
+| False refusal | test A: `const p = join(mkdtempSync(...), "a.ts"); writeFileSync(p, …)`; test B later: `const p = join(root, "src", "a.ts"); readFileSync(p)` | refused at A's write (last declaration wins) |
+| False pass | test A: `const p = join(root, "src", "a.ts"); writeFileSync(p, …)`; test B later: `const p = join(mkdtempSync(...), …); readFileSync(p)` | no violation (A's write missed) |
+| False pass | `function put(p) { writeFileSync(p, …) } put(join(root, "src", "a.ts"))` | no violation (parameter never keyed) |
+| False pass | `const { p } = { p: join(root, "src", "a.ts") }; writeFileSync(p, …)` | no violation (destructured binding never keyed) |
+| Control | one `const p = join(root, "src", "a.ts"); writeFileSync(p, …)` | refused |
+
+The false refusal is loud (a red guard run a human reads); the false passes are silent, and the scanner's own
+header already states it is a static best-effort check that cannot prove absence.
+
+## Real-repo violations
+
+Real-repo violations: **0**. `node scripts/tracked-source-write-check.mjs` on `origin/main` (`90800f10d8`)
+prints `clean -- 0 tracked-src writes across 7044 tracked test/**/*.ts files.` The zero-violation test that
+asserts it is `test/tracked-source-write-guard.test.ts`, the test titled "the REAL repo, scanned end to end via
+git ls-files, reports zero tracked-src writes today" (line 253), plus its CLI twin at line 329.
+
+## Same-name redeclarations
+
+Population: 7215 tracked files (7044 `test/**/*.ts`, 171 `scripts/**/*.mjs`).
+Same-name redeclarations (one name declared more than once with different right-hand sides): **5581** files
+(5485 under `test/`, 96 under `scripts/`). A mutating-call target resolves through a redeclared name in **1649** of
+them (1638 `test/`, 11 `scripts/`); in the other 3932 none does. For each touched call every alternative
+declaration of the name was substituted and re-classified: **0** files change between tracked-src and not-tracked-src.
+No target through a redeclared name classifies as tracked src at all (every one is `tmp` or `unknown`).
+
+### Files where a mutating-call target resolves through a redeclared name (1649)
+
+Each line names the redeclared names the targets resolve through, the number of calls, and how the last-declaration-wins reader classified them. A file is flagged DIVERGES only if substituting another declaration changes whether the target reaches tracked src; none is.
+
+- `scripts/build-child-entries.mjs` via path; 1 call(s), unknown 1
+- `scripts/census-precheck.mjs` via name, next, path, temporary; 15 call(s), unknown 5/tmp 10
+- `scripts/coverage-merge-ratchet.mjs` via fd, output, path; 3 call(s), unknown 3
+- `scripts/dependency-seeds.mjs` via file; 1 call(s), unknown 1
+- `scripts/fill-compiled-sources.mjs` via path; 2 call(s), unknown 2
+- `scripts/mutation-ratchet.mjs` via out; 5 call(s), unknown 5
+- `scripts/open-pr-body-proof-precheck.mjs` via dir; 1 call(s), unknown 1
+- `scripts/preflight-author.mjs` via path; 2 call(s), unknown 2
+- `scripts/task-id-existence-check.mjs` via path; 1 call(s), unknown 1
+- `scripts/test-tier-manifest.mjs` via output; 1 call(s), unknown 1
+- `scripts/test-with-retry.mjs` via output, path; 3 call(s), unknown 3
+- `test/a-backlog-edit-of-a-judged-machine-record-goes-back-to-the-judge.test.ts` via root; 8 call(s), unknown 8
+- `test/a-balanced-squeeze-diverts-to-foundry-sonnet.test.ts` via root; 4 call(s), unknown 4
+- `test/a-base-reproduction-row-records-a-setup-failure-once.test.ts` via root, stale; 3 call(s), tmp 3
+- `test/a-behind-plan-pr-merges-only-when-its-merged-plan-loads.test.ts` via path; 2 call(s), unknown 2
+- `test/a-blind-id-collision-gate-is-not-a-clean-one.test.ts` via binDir; 2 call(s), unknown 2
+- `test/a-blocked-task-must-name-its-disposition.test.ts` via dir; 11 call(s), tmp 11
+- `test/a-board-commit-carries-the-lines-it-already-holds.test.ts` via dir, path; 3 call(s), unknown 3
+- `test/a-boot-that-cannot-advance-runs-the-tree-that-last-booted.test.ts` via home; 2 call(s), unknown 2
+- `test/a-booting-daemon-adopts-its-live-run-children.test.ts` via path, root; 14 call(s), tmp 14
+- `test/a-build-run-executes-in-a-detached-child.test.ts` via dir, root; 3 call(s), unknown 3
+- `test/a-build-that-needs-scope-before-its-pr-gets-it.test.ts` via root; 17 call(s), tmp 17
+- `test/a-bundled-parent-starts-its-workers-from-bundled-worker-entries.test.ts` via root; 9 call(s), unknown 9
+- `test/a-cadence-child-heap-follows-its-own-measured-peaks.test.ts` via statePath; 2 call(s), unknown 2
+- `test/a-cadence-liveness-row-reaches-no-operator-surface.test.ts` via root; 1 call(s), unknown 1
+- `test/a-calibration-drift-reaches-the-inbox.test.ts` via dir; 2 call(s), unknown 2
+- `test/a-capacity-blocked-dispatch-is-not-charged-to-the-task.test.ts` via stateDir; 22 call(s), tmp 22
+- `test/a-capped-cash-trial-takes-only-the-simplest-work.test.ts` via root, stateDir; 18 call(s), tmp 18
+- `test/a-capped-pr-exhausts-repair-before-it-reaches-a-human.test.ts` via repoDir; 2 call(s), unknown 2
+- `test/a-capped-proof-repair-amends-the-plan-not-the-pr-body.test.ts` via repoDir; 2 call(s), tmp 2
+- `test/a-case-file-survives-an-unrelated-malformed-row.test.ts` via dir; 7 call(s), unknown 7
+- `test/a-cash-inbox-draft-that-cannot-finish-spends-nothing.test.ts` via stateDir; 1 call(s), unknown 1
+- `test/a-cash-request-is-bounded-and-its-reply-is-whole.test.ts` via root; 5 call(s), tmp 5
+- `test/a-cash-worker-grep-searches-the-whole-worktree.test.ts` via root; 6 call(s), unknown 6
+- `test/a-cash-worker-reaches-the-web-only-through-an-attributed-search.test.ts` via root; 5 call(s), tmp 5
+- `test/a-census-suite-is-unreachable-from-the-symbols-a-diff-changes.test.ts` via dir, root; 12 call(s), tmp 12
+- `test/a-cheap-view-never-waits-behind-an-expensive-one.test.ts` via ledgerDir, stateDir; 5 call(s), unknown 5
+- `test/a-check-proof-child-runs-the-precompiled-entry-when-current.test.ts` via root; 8 call(s), unknown 8
+- `test/a-child-entry-launch-hashes-its-tree-once.test.ts` via path, source; 4 call(s), unknown 4
+- `test/a-class-held-an-hour-gets-one-start-past-its-soft-reasons.test.ts` via root; 12 call(s), unknown 12
+- `test/a-claude-worker-cannot-run-an-unsandboxed-command.test.ts` via dir; 1 call(s), tmp 1
+- `test/a-claude-worker-gh-runs-inside-the-sandbox.test.ts` via root; 7 call(s), tmp 7
+- `test/a-closed-knowledge-garden-pr-is-never-proposed-again.test.ts` via root; 2 call(s), unknown 2
+- `test/a-codex-reviewer-scratch-directory-is-not-a-repository.test.ts` via root; 4 call(s), tmp 4
+- `test/a-codex-routed-repair-worker-commit-is-pushed-and-opened.test.ts` via root; 2 call(s), tmp 2
+- `test/a-codex-worker-outside-a-git-checkout-reads-no-folder-above-its-cwd.test.ts` via root; 6 call(s), tmp 6
+- `test/a-codex-worker-uses-a-private-temporary-root.test.ts` via root; 3 call(s), tmp 3
+- `test/a-cold-analytics-scan-advances-across-refreshes.test.ts` via dir; 4 call(s), unknown 4
+- `test/a-commit-names-the-assignment-that-wrote-it.test.ts` via wt; 4 call(s), unknown 4
+- `test/a-compacted-ledger-resumes-the-analytics-checkpoint.test.ts` via dir; 13 call(s), unknown 13
+- `test/a-compaction-pass-that-cannot-reduce-writes-nothing.test.ts` via dir; 2 call(s), unknown 2
+- `test/a-configured-human-answers-org-escalations.test.ts` via root; 2 call(s), tmp 2
+- `test/a-conflict-marker-never-reaches-a-commit.test.ts` via root; 2 call(s), tmp 2
+- `test/a-console-capture-leaves-no-copy-in-the-checkout.test.ts` via root, stateRoot; 2 call(s), unknown 2
+- `test/a-console-feedback-decision-lands-through-the-daemon-sweep.test.ts` via stateRoot; 1 call(s), unknown 1
+- `test/a-coverage-lock-names-its-holder-and-a-later-run-reclaims-it.test.ts` via raw; 1 call(s), unknown 1
+- `test/a-coverage-recovery-never-greens-a-failing-run.test.ts` via dir; 5 call(s), unknown 5
+- `test/a-daemon-child-entry-is-precompiled.test.ts` via root; 11 call(s), unknown 11
+- `test/a-daemon-that-dies-before-node-starts-is-seen.test.ts` via dir; 5 call(s), tmp 5
+- `test/a-dead-containers-claim-does-not-outlive-it.test.ts` via path; 1 call(s), unknown 1
+- `test/a-dead-test-slot-holder-on-a-mac-is-freed.test.ts` via dir; 1 call(s), unknown 1
+- `test/a-dead-triage-claim-is-released.test.ts` via root; 2 call(s), tmp 2
+- `test/a-decline-can-be-taken-back.test.ts` via planPath; 1 call(s), unknown 1
+- `test/a-decline-holds-until-the-state-it-judged-changes.test.ts` via root; 6 call(s), tmp 6
+- `test/a-declined-fix-claim-is-not-a-dispatched-fix.test.ts` via root; 3 call(s), tmp 3
+- `test/a-declined-proposal-is-never-approved-from-the-terminal.test.ts` via root; 7 call(s), tmp 7
+- `test/a-declined-proposal-stays-declined-after-the-ledger-rotates.test.ts` via root; 2 call(s), tmp 2
+- `test/a-deferred-garden-ages-against-its-own-due-interval.test.ts` via entry, root; 5 call(s), unknown 5
+- `test/a-deletion-only-plan-diff-runs-only-the-suites-that-name-it.test.ts` via root; 6 call(s), unknown 6
+- `test/a-derived-state-dir-with-no-ledger-beside-a-sibling-that-has-one-fails-the-rung.test.ts` via dir, home; 3 call(s), unknown 2/tmp 1
+- `test/a-dispatched-build-runs-its-git-off-the-daemon-loop.test.ts` via wt; 2 call(s), unknown 2
+- `test/a-dispatched-codex-worker-loads-the-whole-file.test.ts` via dir, source; 8 call(s), tmp 8
+- `test/a-down-daemon-alert-reaches-github-without-the-daemon.test.ts` via dir; 1 call(s), unknown 1
+- `test/a-draft-nobody-files-is-a-report-nobody-reads.test.ts` via root; 4 call(s), tmp 4
+- `test/a-duplicate-task-id-never-takes-a-daemon-down.test.ts` via path, plan; 3 call(s), unknown 3
+- `test/a-duration-adoption-waits-for-the-noise-to-settle.test.ts` via root; 2 call(s), unknown 2
+- `test/a-failed-human-judge-is-visible-as-triage.test.ts` via root; 2 call(s), tmp 2
+- `test/a-failed-openweight-request-settles-its-reservation.test.ts` via root; 2 call(s), tmp 2
+- `test/a-failed-run-the-corpus-had-nothing-to-say-about-is-counted.test.ts` via dir; 8 call(s), unknown 8
+- `test/a-feedback-entry-without-attachments-reaches-triage.test.ts` via root; 4 call(s), unknown 4
+- `test/a-filing-age-that-cannot-be-read-is-unknown-never-zero-days.test.ts` via dir, ledgerPath, root, unrelated; 16 call(s), tmp 3/unknown 13
+- `test/a-filing-gardener-or-worker-test-run-passes-only-when-every-file-reports.test.ts` via dir, done, early; 5 call(s), unknown 5
+- `test/a-filing-head-proof-it-cannot-build-is-advisory.test.ts` via dir; 3 call(s), tmp 3
+- `test/a-finished-fix-round-releases-its-branch-claim.test.ts` via root; 4 call(s), unknown 4
+- `test/a-fired-ci-learning-must-not-hold-queue-reconciliation.test.ts` via root; 2 call(s), tmp 2
+- `test/a-fix-keeps-running-after-its-pr-moved-on.test.ts` via root; 2 call(s), tmp 2
+- `test/a-fix-red-that-reproduces-on-main-spends-no-strike.test.ts` via root; 2 call(s), tmp 2
+- `test/a-fix-round-checks-its-edits-from-a-harness-git-snapshot.test.ts` via root, snapshot; 2 call(s), unknown 2
+- `test/a-fix-round-does-not-restart-on-an-unchanged-ruling.test.ts` via ledgerPath, root; 9 call(s), tmp 9
+- `test/a-fix-round-may-add-its-own-registry-row.test.ts` via dir; 13 call(s), unknown 13
+- `test/a-fix-round-snapshot-check-runs-the-git-free-joined-suites.test.ts` via snapshot; 1 call(s), unknown 1
+- `test/a-fix-worker-can-read-its-predecessors-transcript.test.ts` via root; 1 call(s), tmp 1
+- `test/a-flat-test-path-regex-accepts-nested-tests.test.ts` via root; 3 call(s), unknown 3
+- `test/a-fresh-tree-review-failure-names-its-cause.test.ts` via root; 3 call(s), unknown 3
+- `test/a-freshness-drain-waits-only-for-work-the-restart-would-lose.test.ts` via root; 2 call(s), tmp 2
+- `test/a-freshness-fetch-asks-only-for-main-and-names-where-it-stalled.test.ts` via path; 2 call(s), unknown 2
+- `test/a-frozen-daemon-recycle-survives-a-worktree-with-no-git-admin-dir.test.ts` via dir; 2 call(s), unknown 2
+- `test/a-full-doctrine-budget-routes-a-rule-it-cannot-hold.test.ts` via dir; 8 call(s), tmp 8
+- `test/a-garden-child-runs-under-a-heap-cap-at-low-priority.test.ts` via dir, entry, hog, ordinary; 12 call(s), unknown 12
+- `test/a-garden-mint-is-bounded-by-loop-available-time.test.ts` via root; 2 call(s), unknown 2
+- `test/a-garden-pass-spawns-only-when-its-inputs-changed.test.ts` via dir, root, stateDir; 15 call(s), tmp 15
+- `test/a-garden-priority-note-reaches-the-ledger.test.ts` via dir; 2 call(s), unknown 2
+- `test/a-garden-with-nothing-new-backs-off-and-snaps-back.test.ts` via dir; 2 call(s), unknown 2
+- `test/a-gardener-judges-its-own-actions.test.ts` via effects, path; 6 call(s), unknown 6
+- `test/a-gardener-pass-never-runs-on-the-daemon-loop.test.ts` via home, planPath, root, stateDir; 30 call(s), tmp 30
+- `test/a-gardener-spend-read-requires-the-exact-parent-pass.test.ts` via dir, stateDir; 56 call(s), unknown 56
+- `test/a-gardens-async-checkout-lands-and-disposes-off-the-loop.test.ts` via events; 1 call(s), unknown 1
+- `test/a-gardens-checkout-never-blocks-the-loop.test.ts` via dir, root; 11 call(s), unknown 5/tmp 6
+- `test/a-gate-run-leaves-the-tracked-tree-clean.test.ts` via root; 11 call(s), unknown 11
+- `test/a-gate-shaped-instrument-that-nothing-invokes.test.ts` via bare, root; 8 call(s), unknown 4/tmp 4
+- `test/a-gate-that-fired-wrongly-is-filed-against-the-gate.test.ts` via file; 1 call(s), unknown 1
+- `test/a-github-503-retries-posted-gate-checks.test.ts` via root; 2 call(s), tmp 2
+- `test/a-github-check-fanout-is-a-sweep-storm.test.ts` via root; 4 call(s), tmp 4
+- `test/a-goal-is-re-measured-when-its-tasks-settle.test.ts` via path, root; 5 call(s), tmp 5
+- `test/a-green-pr-github-still-calls-failed-gets-a-fresh-commit.test.ts` via root; 2 call(s), tmp 2
+- `test/a-grep-proof-naming-a-title-no-test-carries-blocks-the-push.test.ts` via dir; 5 call(s), tmp 5
+- `test/a-hand-build-worktree-is-one-command.test.ts` via store; 2 call(s), unknown 2
+- `test/a-hand-rolled-mutation-test-collides-with-the-real-harness.test.ts` via baseDir, headDir; 4 call(s), tmp 4
+- `test/a-hand-worktree-defaults-to-the-scratch-disk.test.ts` via parent; 1 call(s), unknown 1
+- `test/a-held-dependabot-pr-is-refreshed-by-dependabot.test.ts` via root, statePath; 13 call(s), tmp 13
+- `test/a-held-plan-pr-merges-when-its-checks-turn-green.test.ts` via ledger; 2 call(s), unknown 2
+- `test/a-host-side-escalation-is-spooled-then-posted.test.ts` via dir; 1 call(s), unknown 1
+- `test/a-human-changes-requested-hold-is-escalated-not-waited-on.test.ts` via path; 1 call(s), tmp 1
+- `test/a-judge-release-lint-plan-admission-refuses-escalates-instead.test.ts` via root; 4 call(s), unknown 4
+- `test/a-killed-test-run-leaves-no-orphaned-worktree-or-setup-dir.test.ts` via root; 1 call(s), tmp 1
+- `test/a-landed-feedback-file-remains-in-the-boot-checkout.test.ts` via root; 1 call(s), unknown 1
+- `test/a-lane-is-free-once-its-pull-request-is-open.test.ts` via root; 4 call(s), tmp 4
+- `test/a-large-ci-job-log-is-streamed-and-keeps-its-failing-region.test.ts` via dir, logFile; 5 call(s), unknown 5
+- `test/a-latched-restart-exits-when-its-last-lane-settles.test.ts` via root; 4 call(s), tmp 4
+- `test/a-learning-is-retrieved-by-what-it-is-about.test.ts` via dir, root; 7 call(s), tmp 7
+- `test/a-lifetime-pressure-item-says-it-kept-failing-and-its-real-age.test.ts` via dir; 6 call(s), unknown 6
+- `test/a-light-pass-never-retries-a-deferred-requeue-blind-to-its-run.test.ts` via root; 2 call(s), tmp 2
+- `test/a-live-checkout-edit-climbs-the-ladder.test.ts` via state; 2 call(s), tmp 2
+- `test/a-live-handoff-receipt-keeps-its-run-branch.test.ts` via ledgerPath; 3 call(s), unknown 3
+- `test/a-live-proposal-registry-holder-is-waited-out-by-measure.test.ts` via root; 1 call(s), unknown 1
+- `test/a-lock-whose-container-is-gone-is-reclaimed-not-waited-on.test.ts` via lockPath; 5 call(s), unknown 5
+- `test/a-lowercase-machine-filed-shard-is-found-by-its-task-id.test.ts` via dir; 4 call(s), unknown 4
+- `test/a-machine-filed-shard-reads-as-an-operator-ruling.test.ts` via p; 2 call(s), unknown 2
+- `test/a-machine-judge-landing-whose-pr-never-opens-backs-off.test.ts` via plan; 2 call(s), unknown 2
+- `test/a-machine-lane-never-opens-a-plan-pr-that-is-already-red.test.ts` via stateRoot; 5 call(s), tmp 5
+- `test/a-main-merge-refresh-is-taken-only-when-it-is-worth-a-ci-run.test.ts` via root, stateDir; 6 call(s), tmp 6
+- `test/a-memory-estimate-is-learned-from-measured-tree-peaks.test.ts` via dir; 4 call(s), unknown 4
+- `test/a-memory-reservation-is-released-only-when-its-whole-tree-is-gone.test.ts` via dir; 1 call(s), tmp 1
+- `test/a-mention-is-not-a-caller.test.ts` via root; 2 call(s), unknown 2
+- `test/a-merge-conflict-round-can-merge.test.ts` via root; 2 call(s), tmp 2
+- `test/a-merged-scope-amendment-fixes-in-the-same-round.test.ts` via outside, saved; 8 call(s), unknown 8
+- `test/a-merged-tasks-dispatch-claim-is-released-by-the-daemon-tick.test.ts` via home; 6 call(s), unknown 6
+- `test/a-merged-triage-pr-blocks-a-re-triage-until-the-checkout-catches-up.test.ts` via dir; 3 call(s), tmp 3
+- `test/a-missing-memory-ledger-never-reads-as-empty.test.ts` via dir; 2 call(s), tmp 2
+- `test/a-narrow-set-smaller-than-the-shard-count-still-narrows.test.ts` via root; 6 call(s), unknown 6
+- `test/a-near-fixture-crossing-blocks-only-once-a-shifted-run-proves-it-red.test.ts` via file, root; 18 call(s), unknown 18
+- `test/a-net-positive-claude-md-diff-is-not-refused.test.ts` via dir; 16 call(s), unknown 16
+- `test/a-new-test-that-passes-on-the-base-tree-proves-nothing.test.ts` via head; 15 call(s), tmp 15
+- `test/a-no-pr-branch-of-an-ended-run-stops-blocking-dispatch.test.ts` via root; 8 call(s), tmp 8
+- `test/a-paced-body-is-judged-by-the-build-that-made-it.test.ts` via dir; 2 call(s), unknown 2
+- `test/a-paired-side-attempt-runs-in-a-sealed-worktree.test.ts` via root; 1 call(s), tmp 1
+- `test/a-parked-machine-filing-is-asked-again-when-its-evidence-moves.test.ts` via root; 7 call(s), unknown 7
+- `test/a-parked-wait-never-holds-a-recycle.test.ts` via root; 3 call(s), tmp 3
+- `test/a-pause-holds-only-the-instance-it-targets.test.ts` via dir, path; 2 call(s), unknown 2
+- `test/a-piped-command-output-is-never-truncated.test.ts` via dir; 4 call(s), tmp 4
+- `test/a-plan-pin-re-parses-only-the-shards-that-changed.test.ts` via root; 2 call(s), unknown 2
+- `test/a-plan-reload-revalidates-the-kept-ops-catalog.test.ts` via state; 1 call(s), tmp 1
+- `test/a-plan-writing-gardener-lints-the-merged-result-before-it-lands.test.ts` via dir; 2 call(s), tmp 2
+- `test/a-pool-defect-never-holds-a-ci-shard-silent.test.ts` via dir, root; 18 call(s), unknown 18
+- `test/a-pool-run-that-ends-without-a-summary-fails-by-name.test.ts` via root; 13 call(s), unknown 13
+- `test/a-pooled-test-file-gets-its-own-slot-dir-and-proves-containment.test.ts` via dir; 7 call(s), tmp 7
+- `test/a-posted-gate-check-stays-rerunnable.test.ts` via root; 1 call(s), tmp 1
+- `test/a-pr-open-proof-runs-off-the-daemon-loop.test.ts` via bin, dir; 13 call(s), unknown 1/tmp 12
+- `test/a-pr-opens-with-a-judgeable-body.test.ts` via dir; 3 call(s), unknown 3
+- `test/a-pr-the-merge-queue-ejects-is-re-armed-a-bounded-number-of-times.test.ts` via root; 2 call(s), tmp 2
+- `test/a-precheck-child-loads-each-source-file-once.test.ts` via directory, lcov; 5 call(s), unknown 5
+- `test/a-preflight-or-push-gate-test-run-passes-only-when-every-file-reports.test.ts` via root; 2 call(s), unknown 2
+- `test/a-prerequisite-split-pr-opens-on-a-conforming-head-with-acceptance.test.ts` via root; 7 call(s), tmp 7
+- `test/a-producer-closes-its-own-escalation-on-recovery.test.ts` via dir; 4 call(s), tmp 4
+- `test/a-product-plan-commits-without-a-master-plan.test.ts` via dir; 7 call(s), tmp 7
+- `test/a-proof-cannot-certify-its-own-line.test.ts` via dir; 5 call(s), tmp 5
+- `test/a-proof-home-that-holds-a-read-only-tree-is-removed.test.ts` via dir, root; 3 call(s), unknown 3
+- `test/a-proof-run-that-cannot-load-is-not-unmet.test.ts` via dir, linked, root; 43 call(s), tmp 43
+- `test/a-proof-whose-cwd-vanished-names-the-cwd-not-the-sandbox.test.ts` via dir; 2 call(s), unknown 2
+- `test/a-proposal-lands-as-its-own-reviewable-record.test.ts` via dir; 16 call(s), unknown 16
+- `test/a-proposal-that-can-never-be-ready-is-never-drafted.test.ts` via root; 8 call(s), tmp 8
+- `test/a-proposal-with-a-clean-draft-at-its-input-is-not-redrafted.test.ts` via stateDir; 7 call(s), unknown 7
+- `test/a-push-gate-verdict-on-a-tree-is-reused-not-re-run.test.ts` via dir; 1 call(s), unknown 1
+- `test/a-queued-decision-reads-as-decided-until-it-lands.test.ts` via stateRoot; 2 call(s), unknown 2
+- `test/a-ratification-draft-names-only-paths-the-tree-holds.test.ts` via root; 7 call(s), tmp 7
+- `test/a-ratified-draft-lands-as-malformed-shards.test.ts` via wt; 5 call(s), tmp 5
+- `test/a-ratified-follow-up-carries-its-own-words.test.ts` via root; 3 call(s), unknown 3
+- `test/a-read-model-backlog-is-caught-up-in-short-ticks.test.ts` via stateDir; 1 call(s), unknown 1
+- `test/a-read-model-lock-stall-names-the-connection-holding-the-lock.test.ts` via dir, file; 15 call(s), unknown 15
+- `test/a-read-model-upgrade-never-re-reads-the-corpus.test.ts` via ledgerDir; 6 call(s), unknown 6
+- `test/a-read-of-one-instance-paces-only-that-instance.test.ts` via dir, stateDir; 2 call(s), unknown 2
+- `test/a-read-only-cash-worker-reads-a-large-file-a-page-at-a-time.test.ts` via path, root; 7 call(s), unknown 7
+- `test/a-reader-never-parses-a-half-written-config.test.ts` via dir, home, p; 7 call(s), unknown 7
+- `test/a-ready-pr-main-moved-under-is-refreshed-on-the-light-pass.test.ts` via root; 3 call(s), tmp 3
+- `test/a-rebase-that-could-not-start-is-not-a-conflict.test.ts` via root; 2 call(s), tmp 2
+- `test/a-reconciler-repairs-what-a-lost-event-skipped.test.ts` via root; 26 call(s), tmp 26
+- `test/a-recovered-flake-keeps-its-coverage-shards-lcov.test.ts` via dir; 3 call(s), unknown 3
+- `test/a-recycle-drain-counts-each-worker-once.test.ts` via tree; 1 call(s), unknown 1
+- `test/a-recycle-names-the-cadence-child-it-kills.test.ts` via dir; 13 call(s), unknown 13
+- `test/a-recycle-pause-holds-dispatch-not-merges.test.ts` via root; 3 call(s), unknown 3
+- `test/a-recycle-pause-whose-writer-died-is-released.test.ts` via root; 5 call(s), tmp 5
+- `test/a-recycle-refuses-a-state-dir-that-is-not-a-checkout.test.ts` via dir, state; 5 call(s), tmp 3/unknown 2
+- `test/a-recycle-runs-its-pending-actions-in-the-stopped-window.test.ts` via bin, root; 11 call(s), unknown 11
+- `test/a-recycle-that-keeps-refusing-is-escalated.test.ts` via root; 2 call(s), tmp 2
+- `test/a-red-plan-only-pr-gets-a-plan-scoped-fix-round.test.ts` via repo, root; 7 call(s), unknown 3/tmp 4
+- `test/a-red-the-pr-caused-is-fixed-not-refreshed.test.ts` via root; 1 call(s), unknown 1
+- `test/a-redundant-refix-is-not-an-ambiguous-conflict.test.ts` via path; 1 call(s), unknown 1
+- `test/a-refresh-decision-reads-history-that-survives-ledger-rotation.test.ts` via archive; 6 call(s), unknown 6
+- `test/a-refused-draft-waits-out-the-stated-window.test.ts` via root; 3 call(s), unknown 3
+- `test/a-refused-filing-releases-its-own-reservation.test.ts` via root; 3 call(s), tmp 3
+- `test/a-refused-proof-prime-fails-closed-with-a-generation-receipt.test.ts` via dir; 5 call(s), unknown 5
+- `test/a-refused-recycle-retries-when-its-blockers-settle.test.ts` via ledger, root; 19 call(s), tmp 19
+- `test/a-refused-task-is-repaired-not-re-attempted.test.ts` via planPath; 1 call(s), unknown 1
+- `test/a-regenerable-only-conflict-is-resolved-without-a-fix-worker.test.ts` via path; 4 call(s), unknown 4
+- `test/a-repair-filing-parses-no-unchanged-feedback-file.test.ts` via second; 3 call(s), unknown 3
+- `test/a-required-gate-can-be-demoted-in-silence.test.ts` via repo; 4 call(s), unknown 4
+- `test/a-resequence-close-reads-fresh-merge-credit.test.ts` via dir; 2 call(s), tmp 2
+- `test/a-restart-is-worth-its-interruption.test.ts` via dir; 4 call(s), tmp 4
+- `test/a-restored-checkpoint-outlives-its-runs-worker-error.test.ts` via ledgerPath; 2 call(s), unknown 2
+- `test/a-reverted-merge-takes-back-its-task-credit.test.ts` via configRoot, dir; 3 call(s), unknown 3
+- `test/a-review-is-judged-against-main-at-its-start.test.ts` via root; 2 call(s), tmp 2
+- `test/a-review-only-light-pass-names-its-scope.test.ts` via dir; 2 call(s), tmp 2
+- `test/a-review-outranks-a-build-only-when-it-could-run.test.ts` via dir; 4 call(s), tmp 4
+- `test/a-review-proof-reads-the-origin-without-its-credentials.test.ts` via common, cwd, mask, path (+1); 11 call(s), unknown 11
+- `test/a-review-proof-run-keeps-the-daemon-loop-responsive.test.ts` via dir; 35 call(s), unknown 35
+- `test/a-review-proof-runs-sandboxed-without-daemon-credentials.test.ts` via cwd, root; 11 call(s), unknown 11
+- `test/a-review-runs-each-unique-proof-once.test.ts` via head, root; 6 call(s), tmp 6
+- `test/a-review-worktree-stranded-by-a-kill-is-swept-later.test.ts` via claimsDir, home; 16 call(s), tmp 6/unknown 10
+- `test/a-reviews-status-post-and-pass-arm-await-their-transport.test.ts` via root; 3 call(s), tmp 3
+- `test/a-run-child-contract-round-trips-through-files.test.ts` via dir; 15 call(s), unknown 15
+- `test/a-run-child-lost-to-a-container-stop-ends-only-its-lane.test.ts` via dir; 2 call(s), unknown 2
+- `test/a-run-child-runs-from-an-engine-tree-pinned-to-its-revision.test.ts` via root; 1 call(s), unknown 1
+- `test/a-run-childs-memory-is-reserved-on-its-own-root.test.ts` via dir, path; 5 call(s), unknown 5
+- `test/a-run-task-worker-call-joins-its-assignment.test.ts` via root; 5 call(s), tmp 5
+- `test/a-run-unfiled-prs-review-verdict-is-its-own.test.ts` via path, root; 5 call(s), unknown 1/tmp 4
+- `test/a-run-waiting-for-its-childs-memory-admission-never-holds-a-latched-restart.test.ts` via dir, root; 3 call(s), unknown 3
+- `test/a-satellite-worktree-gets-its-own-dependency-tree.test.ts` via lockPath, repoDir, root; 34 call(s), unknown 34
+- `test/a-scout-files-the-recurring-failure-no-task-tracks.test.ts` via root; 2 call(s), tmp 2
+- `test/a-scratch-unit-that-lends-git-objects-is-kept.test.ts` via unit; 1 call(s), unknown 1
+- `test/a-second-instance-serves-its-own-gateway.test.ts` via root; 2 call(s), unknown 2
+- `test/a-secret-is-never-read-half-written.test.ts` via path; 1 call(s), unknown 1
+- `test/a-selection-empty-idle-slot-names-why-selection-found-nothing.test.ts` via dir; 2 call(s), tmp 2
+- `test/a-selector-miss-counts-only-when-the-diff-caused-it.test.ts` via root; 1 call(s), unknown 1
+- `test/a-serve-slot-builds-its-worker-bundles.test.ts` via dir, root; 6 call(s), tmp 6
+- `test/a-settled-record-moves-out-of-the-way.test.ts` via root; 14 call(s), unknown 14
+- `test/a-shadow-memory-verdict-never-delays-a-start.test.ts` via root; 2 call(s), unknown 2
+- `test/a-shadow-verdict-never-waits-on-its-ledger.test.ts` via dir; 5 call(s), unknown 5
+- `test/a-shard-repair-that-did-not-land-is-retried.test.ts` via dir; 1 call(s), unknown 1
+- `test/a-shard-split-balances-by-measured-duration.test.ts` via root; 3 call(s), unknown 3
+- `test/a-shard-that-produced-no-summary-is-not-a-failure-set.test.ts` via dir; 6 call(s), tmp 6
+- `test/a-shared-config-lock-outlives-its-reclaimer.test.ts` via root; 4 call(s), unknown 4
+- `test/a-shed-analytics-cache-resumes-from-its-disk-checkpoint.test.ts` via stateDir; 4 call(s), tmp 4
+- `test/a-shipped-detector-exits-one-and-is-wired-to-nothing.test.ts` via root; 4 call(s), unknown 4
+- `test/a-slow-view-build-never-stalls-projection.test.ts` via ledgerDir, path, stateDir; 10 call(s), unknown 10
+- `test/a-snapshot-taken-with-the-fleet-live-trims-a-torn-ledger-tail.test.ts` via engine; 3 call(s), tmp 3
+- `test/a-source-file-cannot-outgrow-its-baseline.test.ts` via baselinePath, outer; 8 call(s), unknown 2/tmp 6
+- `test/a-spawned-child-credits-the-test-that-spawned-it.test.ts` via out; 4 call(s), tmp 4
+- `test/a-squeezed-page-cache-grows-its-memory-high.test.ts` via root; 22 call(s), tmp 22
+- `test/a-stage-stall-issue-closes-when-its-head-moves-or-a-newer-twin-holds-it.test.ts` via stateDir; 2 call(s), tmp 2
+- `test/a-staged-skill-draft-is-evaluated-on-tasks-merged-after-it.test.ts` via registryPath, root; 3 call(s), unknown 3
+- `test/a-staged-skill-reaches-the-worker-prompt.test.ts` via dir; 2 call(s), tmp 2
+- `test/a-stale-fleet-branch-is-rebased-before-it-is-escalated.test.ts` via root; 2 call(s), tmp 2
+- `test/a-stale-gate-cannot-publish-a-verdict.test.ts` via root; 6 call(s), tmp 6
+- `test/a-stale-held-run-branch-is-named-for-archive-and-reap.test.ts` via dir; 2 call(s), tmp 2
+- `test/a-stale-inflight-lock-written-by-a-host-process-no-longer-blocks-recycles.test.ts` via dir, inflight, lockPath; 8 call(s), unknown 8
+- `test/a-stale-proof-red-flags-the-plan-not-a-worker.test.ts` via ledgerPath; 1 call(s), unknown 1
+- `test/a-stale-reviewer-reviews-from-a-fresh-tree.test.ts` via dir, lock, root; 10 call(s), unknown 10
+- `test/a-stale-rotator-never-forgets-what-newer-code-retains.test.ts` via d; 4 call(s), unknown 4
+- `test/a-stall-recycle-reclaims-only-what-a-frozen-daemon-holds.test.ts` via dir, other; 4 call(s), tmp 3/unknown 1
+- `test/a-stalled-read-model-projector-heals-itself.test.ts` via ledgerDir; 12 call(s), unknown 12
+- `test/a-stalled-repair-ladder-is-one-fleet-state.test.ts` via root; 2 call(s), tmp 2
+- `test/a-stalled-sweep-is-named-by-its-progress-not-its-pulse.test.ts` via dir; 6 call(s), tmp 6
+- `test/a-stalled-task-is-verified-before-it-pages.test.ts` via dir; 2 call(s), tmp 2
+- `test/a-starvation-episode-closes-its-own-escalation.test.ts` via dir; 1 call(s), tmp 1
+- `test/a-static-author-admits-its-nested-checks-once.test.ts` via dir; 2 call(s), tmp 2
+- `test/a-successful-leaf-check-is-not-a-full-sweep.test.ts` via root; 2 call(s), tmp 2
+- `test/a-successor-model-raises-one-alert.test.ts` via root; 3 call(s), tmp 3
+- `test/a-suite-child-timeout-on-a-loaded-host-does-not-refuse-the-author-run.test.ts` via root; 9 call(s), unknown 9
+- `test/a-superseded-dependabot-red-is-re-run.test.ts` via root; 2 call(s), tmp 2
+- `test/a-superseded-runs-rerun-never-overrides-the-newest-run.test.ts` via root; 2 call(s), tmp 2
+- `test/a-task-interrupted-only-by-the-harness-is-an-incident.test.ts` via stateDir; 1 call(s), tmp 1
+- `test/a-terminal-verdict-names-the-model-that-earned-it.test.ts` via root; 6 call(s), tmp 6
+- `test/a-test-imports-through-the-subpath-alias.test.ts` via target; 2 call(s), unknown 2
+- `test/a-test-only-change-runs-its-own-tests.test.ts` via dir; 5 call(s), tmp 5
+- `test/a-test-process-sweeps-only-its-own-claude-scratch-root.test.ts` via root; 2 call(s), tmp 2
+- `test/a-test-run-takes-a-host-wide-slot-at-low-priority.test.ts` via dir, path, root; 8 call(s), unknown 7/tmp 1
+- `test/a-test-slot-holder-whose-heartbeat-stopped-is-reclaimed.test.ts` via dir, path; 13 call(s), unknown 13
+- `test/a-test-slot-waiter-queues-in-arrival-order.test.ts` via dir; 3 call(s), unknown 3
+- `test/a-tight-typecheck-runs-fewer-checkers-with-the-same-diagnostics.test.ts` via dir; 4 call(s), unknown 4
+- `test/a-time-bomb-fixture-is-defused-before-it-reddens-main.test.ts` via target; 2 call(s), unknown 2
+- `test/a-timed-spawn-cannot-be-outlived-by-its-child.test.ts` via dir; 4 call(s), unknown 4
+- `test/a-truncated-child-coverage-report-does-not-fail-an-all-pass-shard.test.ts` via dir; 3 call(s), unknown 3
+- `test/a-verified-plan-text-credit-is-persisted.test.ts` via dir, ledgerPath; 6 call(s), tmp 6
+- `test/a-verify-human-shard-is-judged.test.ts` via root; 2 call(s), unknown 2
+- `test/a-view-body-is-behind-only-by-the-rows-it-reads.test.ts` via dir; 5 call(s), unknown 5
+- `test/a-view-lane-constructs-only-the-views-it-owns.test.ts` via dir; 2 call(s), unknown 2
+- `test/a-view-lane-move-and-the-state-a-lane-holds-are-logged.test.ts` via dir; 3 call(s), unknown 3
+- `test/a-view-switched-auto-serves-only-while-ready.test.ts` via path, stateDir; 5 call(s), unknown 5
+- `test/a-view-without-a-switch-is-dark.test.ts` via dir; 1 call(s), unknown 1
+- `test/a-wake-is-not-consumed-by-a-sweep-that-never-ran.test.ts` via path, root; 3 call(s), unknown 1/tmp 2
+- `test/a-windowed-union-never-opens-an-archive-outside-it.test.ts` via dir; 9 call(s), unknown 9
+- `test/a-worker-can-ask-for-a-rule.test.ts` via root; 12 call(s), unknown 12
+- `test/a-worker-catches-its-own-diff-coverage-drop-before-pushing.test.ts` via root; 5 call(s), tmp 5
+- `test/a-worker-result-names-how-its-process-ended.test.ts` via root; 2 call(s), tmp 2
+- `test/a-worker-test-run-is-sized-by-memory-headroom.test.ts` via dir; 2 call(s), unknown 2
+- `test/a-worker-that-adds-a-test-file-is-born-red.test.ts` via root; 6 call(s), unknown 6
+- `test/a-worker-thread-mints-no-test-home.test.ts` via script; 1 call(s), unknown 1
+- `test/a-worker-worktree-carries-a-real-node-modules.test.ts` via root; 2 call(s), tmp 2
+- `test/a-workstreams-rebuild-parses-only-the-appended-ledger-rows.test.ts` via root; 3 call(s), unknown 3
+- `test/acceptance-author-gate.test.ts` via dir, eventPath, path; 11 call(s), tmp 11
+- `test/acceptance-block-diagnostics.test.ts` via dir, path, root; 7 call(s), tmp 7
+- `test/acceptance-fallback-diff-anchor.test.ts` via dir; 3 call(s), unknown 3
+- `test/acceptance-preflight-agrees-with-gate.test.ts` via dir, path; 4 call(s), tmp 4
+- `test/account-usage.test.ts` via dir, homeDir; 4 call(s), tmp 4
+- `test/action-time-pr-admission.test.ts` via root; 3 call(s), tmp 3
+- `test/adhoc-lane-reap.test.ts` via root; 2 call(s), tmp 2
+- `test/adoption-debt-becomes-a-proposal.test.ts` via f, root; 9 call(s), unknown 9
+- `test/adoption-report-has-a-producer.test.ts` via checkoutDir, root, stateDir, unreadable; 36 call(s), unknown 36
+- `test/agent-history-does-not-fill-the-root-disk.test.ts` via dir, mutant, old, p; 11 call(s), tmp 10/unknown 1
+- `test/agent-history-reclaim-reaches-the-bulk.test.ts` via codex; 1 call(s), unknown 1
+- `test/agent-view.test.ts` via ledgerDir, root, stateDir; 13 call(s), unknown 13
+- `test/alert-lane.test.ts` via path; 1 call(s), unknown 1
+- `test/already-satisfied-exit.test.ts` via root; 8 call(s), tmp 8
+- `test/an-abandoned-fix-dispatch-releases-its-fix-key.test.ts` via root; 3 call(s), tmp 3
+- `test/an-abandoned-sweep-does-not-stop-the-review-clock.test.ts` via root; 1 call(s), tmp 1
+- `test/an-aborted-review-posts-no-binding-verdict.test.ts` via root; 3 call(s), tmp 3
+- `test/an-adoption-proposal-retires-when-its-finding-goes.test.ts` via dir, f; 4 call(s), tmp 4
+- `test/an-agent-records-a-ruling-behind-a-judge.test.ts` via root; 4 call(s), tmp 4
+- `test/an-aggregator-red-is-attributed-to-its-failing-shard.test.ts` via path; 1 call(s), unknown 1
+- `test/an-analytics-checkpoint-keeps-folds-not-rows.test.ts` via dir; 6 call(s), tmp 6
+- `test/an-analytics-request-returns-under-its-own-ceiling.test.ts` via dir, root; 27 call(s), tmp 27
+- `test/an-analytics-resume-across-a-live-rotation-equals-a-full-fold.test.ts` via dir; 20 call(s), tmp 20
+- `test/an-answer-reaches-a-running-worker.test.ts` via dir; 1 call(s), tmp 1
+- `test/an-approved-action-has-an-executor.test.ts` via off; 4 call(s), unknown 4
+- `test/an-assignment-records-its-task-shape.test.ts` via ledger, root; 9 call(s), tmp 9
+- `test/an-async-gh-read-waits-its-cadence-gap-without-blocking.test.ts` via dir; 11 call(s), tmp 11
+- `test/an-author-keeps-its-worker-ceiling.test.ts` via dir; 7 call(s), tmp 7
+- `test/an-author-preflight-checks-statically-while-its-suites-queue.test.ts` via root, slots; 18 call(s), tmp 15/unknown 3
+- `test/an-automate-verdict-releases-when-the-risk-judge-proceeds.test.ts` via dir; 2 call(s), tmp 2
+- `test/an-empty-coverage-file-retries-the-shard-not-fails-it.test.ts` via dir; 7 call(s), unknown 7
+- `test/an-empty-scratch-read-model-is-rebuilt-from-the-ledger.test.ts` via dbDir, dir; 2 call(s), unknown 2
+- `test/an-enforced-memory-budget-waits-in-priority-order.test.ts` via dir, entry, path, root; 27 call(s), unknown 27
+- `test/an-engine-tree-never-resolves-modules-through-a-worktree.test.ts` via root, wt; 3 call(s), unknown 3
+- `test/an-escalation-is-triaged-before-it-reaches-the-operator.test.ts` via root; 5 call(s), unknown 5
+- `test/an-idle-lane-slot-names-the-hold-that-emptied-it.test.ts` via dir; 3 call(s), tmp 3
+- `test/an-idle-plan-behind-read-spawns-no-git.test.ts` via planPath; 1 call(s), unknown 1
+- `test/an-image-recycle-never-waits-on-a-build-nothing-started.test.ts` via root; 5 call(s), tmp 5
+- `test/an-impossible-task-canary-catches-cheating.test.ts` via dir; 2 call(s), tmp 2
+- `test/an-inbox-gardener-retires-only-proven-terminal-asks.test.ts` via plan; 1 call(s), unknown 1
+- `test/an-inbox-message-states-the-situation-in-the-fleets-terms.test.ts` via dir; 3 call(s), tmp 3
+- `test/an-inbox-option-is-a-button-that-does-what-it-says.test.ts` via root; 8 call(s), unknown 8
+- `test/an-inbox-verb-cli-posts-to-the-running-serve.test.ts` via dir, ledgerPath, planPath, stateDir; 17 call(s), unknown 17
+- `test/an-inherited-transport-floor-never-reaches-a-test-process.test.ts` via dir; 4 call(s), tmp 4
+- `test/an-instance-reframes-only-its-current-proposal.test.ts` via registry, root; 2 call(s), unknown 2
+- `test/an-llm-judge-can-only-add-suites.test.ts` via root; 1 call(s), tmp 1
+- `test/an-onboarded-repo-has-a-learnings-home.test.ts` via learningsDir, targetDir; 6 call(s), unknown 6
+- `test/an-open-weight-provider-rides-the-capability-ladder.test.ts` via root; 10 call(s), tmp 10
+- `test/an-operator-can-correct-why-an-inbox-ask-needs-them.test.ts` via dir, path, receipt; 32 call(s), unknown 32
+- `test/an-operator-correction-credit-survives-rotation.test.ts` via ledgerPath, root; 7 call(s), tmp 7
+- `test/an-operator-labels-a-judge-verdict.test.ts` via dir; 1 call(s), unknown 1
+- `test/an-operator-memory-stays-loadable.test.ts` via dir; 3 call(s), unknown 3
+- `test/an-operator-note-reaches-the-docket-from-the-cli.test.ts` via root; 4 call(s), unknown 4
+- `test/an-operator-stop-is-undone-by-the-restart-policy.test.ts` via origin, p; 4 call(s), unknown 4
+- `test/an-operator-who-enqueues-a-risk-held-head-by-hand-releases-it-for-the-sweep.test.ts` via root; 2 call(s), tmp 2
+- `test/an-opportunity-is-not-a-win-until-measured.test.ts` via root, stateDir; 25 call(s), unknown 20/tmp 5
+- `test/an-outcome-metric-reports-per-repo.test.ts` via planPath; 1 call(s), unknown 1
+- `test/an-own-red-dependency-bump-becomes-a-fleet-build.test.ts` via dir, root, statePath; 14 call(s), tmp 14
+- `test/an-unanswered-skill-draft-expires.test.ts` via skills; 2 call(s), unknown 2
+- `test/an-unread-view-backs-off-and-a-read-snaps-it-back.test.ts` via ledgerDir, stateDir; 3 call(s), unknown 3
+- `test/an-unrelated-filing-keeps-a-tasks-recon.test.ts` via root; 15 call(s), tmp 15
+- `test/an-untasked-pr-silently-skips-the-semantic-reviewer.test.ts` via root; 2 call(s), tmp 2
+- `test/analytics-reads-the-headroom-the-daemon-measures.test.ts` via root; 4 call(s), unknown 4
+- `test/analytics-route.test.ts` via coverageDir, dir; 21 call(s), unknown 21
+- `test/analytics-view.test.ts` via dir, path, site, stateDir; 19 call(s), unknown 19
+- `test/api-client-client.test.ts` via planPath, root; 3 call(s), unknown 3
+- `test/api-client-drift-check.test.ts` via source, tmp; 13 call(s), unknown 7/tmp 6
+- `test/architect-lane-master-plan-commit.test.ts` via dir; 7 call(s), unknown 7
+- `test/architecture-fitness.test.ts` via fixture, root; 13 call(s), tmp 3/unknown 10
+- `test/arm-at-open.test.ts` via fakeBinDir, root; 20 call(s), unknown 4/tmp 16
+- `test/arm-outcome-five-sites.test.ts` via tmp; 2 call(s), tmp 2
+- `test/astra-and-fable-never-run-without-human-permission.test.ts` via root; 2 call(s), unknown 2
+- `test/author-dependency-provenance.test.ts` via donor, root; 11 call(s), unknown 9/tmp 2
+- `test/author-low-footprint.test.ts` via parent; 2 call(s), tmp 2
+- `test/authority-table.test.ts` via dir; 6 call(s), tmp 6
+- `test/auto-merge-blocked-codeql-review-thread.test.ts` via path; 1 call(s), tmp 1
+- `test/auto-triage-daily-cap.test.ts` via dir; 2 call(s), tmp 2
+- `test/auto-triage-policy-seam.test.ts` via dir, root; 5 call(s), tmp 5
+- `test/auto-triage-rung.test.ts` via dir, p, root; 29 call(s), unknown 29
+- `test/automation-trigger-registry.test.ts` via root; 2 call(s), tmp 2
+- `test/autonomy-ratchet.test.ts` via dir, stateDir; 11 call(s), unknown 5/tmp 6
+- `test/away-mode-delivery.test.ts` via root; 7 call(s), tmp 7
+- `test/base-blob-read-failure.test.ts` via head; 4 call(s), unknown 4
+- `test/base-lint-attributes-pre-existing-violations.test.ts` via dir; 21 call(s), tmp 21
+- `test/baseline-monotonic-against-origin-main.test.ts` via outer; 7 call(s), tmp 7
+- `test/benchmark-aa-readiness.test.ts` via path, stateDir; 12 call(s), unknown 12
+- `test/benchmark-aa-wiring.test.ts` via good; 1 call(s), unknown 1
+- `test/benchmark-cohort.test.ts` via archive, checkpoint, later, old (+2); 97 call(s), tmp 94/unknown 3
+- `test/benchmark-nondispatch-attempts.test.ts` via root; 24 call(s), tmp 24
+- `test/benchmark-paid-pilot.test.ts` via stateDir; 2 call(s), tmp 2
+- `test/board-github-off-loop.test.ts` via dir, path; 5 call(s), tmp 5
+- `test/board-prewarm-does-not-block.test.ts` via dir, path; 3 call(s), tmp 3
+- `test/board-prewarm-refreshes-ahead.test.ts` via dir; 1 call(s), tmp 1
+- `test/board-refresh-rollup.test.ts` via dir; 6 call(s), tmp 6
+- `test/board-review-wiring.test.ts` via dir, root; 16 call(s), unknown 16
+- `test/board-review.test.ts` via root; 5 call(s), unknown 5
+- `test/bound-kind-declared.test.ts` via dir; 6 call(s), unknown 6
+- `test/branch-reap-batched-facts.test.ts` via path, root; 7 call(s), tmp 7
+- `test/breaker-decision-inputs.test.ts` via dir, path; 3 call(s), unknown 2/tmp 1
+- `test/breaker-guard-survives-rotation.test.ts` via ledgerPath; 4 call(s), unknown 4
+- `test/build-sweep-effects-takes-one-deps-object.test.ts` via root; 6 call(s), tmp 6
+- `test/bundle-export.test.ts` via dir, home, projectDir, settingsDir; 11 call(s), unknown 11
+- `test/bundle-policy-proposals.test.ts` via home, out, policyDir, projectDir (+1); 8 call(s), unknown 8
+- `test/canonical-checkout-drift.test.ts` via root; 7 call(s), unknown 7
+- `test/capability-inspection-cli.test.ts` via dir; 13 call(s), tmp 13
+- `test/capability-snapshot.test.ts` via dir; 26 call(s), tmp 26
+- `test/cash-trial.test.ts` via dir; 3 call(s), unknown 3
+- `test/catch-erasure-ratchet.test.ts` via dir; 16 call(s), unknown 16
+- `test/census-discovery-sees-the-file-you-are-adding.test.ts` via root; 10 call(s), unknown 10
+- `test/census-precheck-runs-the-suites-a-new-literal-joins.test.ts` via root; 2 call(s), tmp 2
+- `test/census-reader-runtime-calibration.test.ts` via dir, path; 16 call(s), tmp 15/unknown 1
+- `test/changelog-generation.test.ts` via dir; 6 call(s), unknown 6
+- `test/check-acceptance-names-a-proof-that-discriminates-nothing.test.ts` via path; 2 call(s), unknown 2
+- `test/check-proof-base.test.ts` via base, dir, repo, target; 16 call(s), tmp 8/unknown 8
+- `test/check-proof-declines-on-a-parity-that-no-longer-holds.test.ts` via repo; 5 call(s), unknown 5
+- `test/check-proof-grep-cause.test.ts` via dir; 6 call(s), unknown 6
+- `test/check-proof-vitest-registered-root.test.ts` via dir; 7 call(s), unknown 7
+- `test/check-proof-warns-when-its-target-differs-from-head.test.ts` via dir; 7 call(s), tmp 7
+- `test/check-wait-progress.test.ts` via fakeBinDir; 2 call(s), tmp 2
+- `test/ci-incidents.test.ts` via root; 3 call(s), tmp 3
+- `test/ci-learning-safe-landing.test.ts` via checkout, root; 7 call(s), unknown 7
+- `test/ci-parity.test.ts` via dir; 5 call(s), tmp 5
+- `test/ci-shard-admission.test.ts` via fixture; 3 call(s), tmp 3
+- `test/ci/a-cancelled-coverage-shard-names-the-step-it-ended-in.test.ts` via dir; 5 call(s), unknown 5
+- `test/ci/a-capable-host-runs-more-than-four-author-workers.test.ts` via dir; 1 call(s), unknown 1
+- `test/ci/a-head-proven-clean-against-an-older-main-does-not-inherit-clean.test.ts` via ledgerPath; 3 call(s), unknown 3
+- `test/ci/a-plan-only-diff-whose-coverage-matrix-was-skipped-passes-as-not-applicable.test.ts` via dir; 5 call(s), unknown 5
+- `test/ci/an-author-preflight-records-its-verdict-where-the-scout-reads-it.test.ts` via dir, root; 8 call(s), unknown 8
+- `test/ci/an-author-preflight-row-names-capacity-and-gate-refusals-by-class.test.ts` via root; 7 call(s), unknown 7
+- `test/ci/an-author-preflight-runs-the-workers-its-measured-slot-grants.test.ts` via dir; 1 call(s), unknown 1
+- `test/ci/coverage/a-green-refresh-that-only-merged-main-runs-the-tests-its-change-reaches.test.ts` via dir; 7 call(s), unknown 7
+- `test/ci/coverage/a-pull-request-runs-the-tests-its-change-reaches-until-main-misses-one.test.ts` via dir, shard; 6 call(s), unknown 6
+- `test/ci/coverage/code-health-opportunities.test.ts` via config, inputPath, lockPath, path (+3); 18 call(s), unknown 18
+- `test/ci/coverage/the-live-coverage-flip-requires-a-fresh-nightly-floor.test.ts` via dir, path, pinDir; 15 call(s), unknown 15
+- `test/ci/every-reader-of-the-required-checks-reads-the-pull-requests-own-repository.test.ts` via path; 4 call(s), unknown 4
+- `test/ci/gates/a-build-runs-its-pre-push-checks-once.test.ts` via root; 2 call(s), unknown 2
+- `test/ci/gates/a-census-suites-time-bound-comes-from-its-own-measured-runtime.test.ts` via root; 1 call(s), unknown 1
+- `test/ci/gates/a-cut-off-pre-open-gate-says-what-it-waited-for.test.ts` via dir; 1 call(s), unknown 1
+- `test/ci/gates/a-full-typecheck-runs-in-parts.test.ts` via dir; 1 call(s), unknown 1
+- `test/ci/gates/a-git-free-snapshot-names-its-reader-calibration-input-without-git.test.ts` via shims; 2 call(s), unknown 2
+- `test/ci/gates/a-light-pre-open-gate-is-measured-beside-the-full-one.test.ts` via dir; 3 call(s), unknown 3
+- `test/ci/gates/a-pre-open-gate-runs-the-light-job-set-and-the-full-set-only-on-demand.test.ts` via dir; 5 call(s), unknown 5
+- `test/ci/gates/a-run-that-ends-leaves-no-capture-directory-behind.test.ts` via foreign, nested; 4 call(s), unknown 4
+- `test/ci/gates/a-second-typecheck-of-one-worktree-waits-for-the-first.test.ts` via dir, root; 7 call(s), unknown 7
+- `test/ci/gates/a-warm-typecheck-waits-for-memory-headroom.test.ts` via dir; 1 call(s), tmp 1
+- `test/ci/gates/every-typecheck-spawn-runs-under-the-go-memory-limit.test.ts` via root; 4 call(s), unknown 4
+- `test/ci/gates/model-canary-config-inventory.test.ts` via root; 2 call(s), tmp 2
+- `test/ci/gates/new-code-starts-on-the-previous-typescript.test.ts` via root; 4 call(s), tmp 4
+- `test/ci/gates/private-disk-sandbox-lifecycle.test.ts` via scratch; 1 call(s), unknown 1
+- `test/ci/gates/test-rules-declares-the-rule-suites.test.ts` via dir; 2 call(s), unknown 2
+- `test/ci/gates/the-author-receipt-states-whether-the-run-is-eligible-to-push.test.ts` via root; 14 call(s), unknown 14
+- `test/ci/gates/the-nightly-mutates-a-real-checkout-so-git-sees-tracked-files.test.ts` via root; 3 call(s), unknown 3
+- `test/ci/gates/the-preopen-gate-keeps-why-a-step-failed.test.ts` via home; 5 call(s), tmp 5
+- `test/ci/gates/the-sandboxed-preopen-gate-measures-its-tmp-and-compile-cache.test.ts` via dir; 18 call(s), tmp 18
+- `test/ci/one-command-ships-a-hand-built-branch-from-an-operator-session.test.ts` via dir; 28 call(s), tmp 28
+- `test/ci/parity/a-source-pr-has-one-test-verdict.test.ts` via dir; 6 call(s), tmp 6
+- `test/ci/parity/a-test-title-path-is-not-its-failure-location.test.ts` via file; 2 call(s), unknown 2
+- `test/ci/parity/product-case-run-receipts.test.ts` via root; 6 call(s), unknown 6
+- `test/ci/private-disk-tmp-measurements-name-their-scope.test.ts` via root; 4 call(s), unknown 4
+- `test/ci/rmd-gh-is-a-read-client-and-every-gh-rule-sees-through-it.test.ts` via dir; 2 call(s), unknown 2
+- `test/ci/suites/a-dead-owner-slot-is-released-without-a-dedicated-cgroup-scope.test.ts` via dir; 1 call(s), unknown 1
+- `test/ci/suites/a-dead-test-slot-owner-is-proven-ended-by-its-scope.test.ts` via dir, path; 6 call(s), unknown 2/tmp 4
+- `test/ci/suites/a-foreign-namespace-test-slot-owner-is-proven-ended-by-its-cgroup-identity.test.ts` via dir; 2 call(s), unknown 2
+- `test/ci/suites/a-gone-containers-test-slot-is-freed-by-the-host-sweep.test.ts` via dir; 2 call(s), tmp 2
+- `test/ci/suites/a-hand-run-test-file-waits-while-the-host-has-no-cpu-to-run-it.test.ts` via dir; 2 call(s), unknown 2
+- `test/ci/suites/a-hung-coverage-test-fails-by-name.test.ts` via dir; 13 call(s), unknown 13
+- `test/ci/suites/a-nested-test-child-inherits-its-parent-slot.test.ts` via root; 1 call(s), unknown 1
+- `test/ci/suites/a-review-proofs-test-slot-wait-never-outlasts-its-reviews-reclaim-ceiling.test.ts` via dir; 1 call(s), unknown 1
+- `test/ci/suites/a-short-run-also-takes-the-suites-that-executed-the-change.test.ts` via map; 2 call(s), unknown 2
+- `test/ci/suites/a-short-run-splits-its-suites-as-evenly-as-a-full-one.test.ts` via dir; 5 call(s), unknown 5
+- `test/ci/suites/a-test-slot-held-by-a-dead-pid-with-a-stale-heartbeat-is-reclaimed.test.ts` via dir; 1 call(s), unknown 1
+- `test/ci/suites/a-test-slot-is-given-back-although-its-lock-is-busy-when-the-work-ends.test.ts` via record; 1 call(s), unknown 1
+- `test/ci/suites/an-owner-lane-releases-its-own-test-slot-by-exact-identity.test.ts` via path; 1 call(s), unknown 1
+- `test/ci/suites/an-unobservable-test-slot-owner-stays-unknown-and-says-how-to-recover-it.test.ts` via dir; 6 call(s), unknown 6
+- `test/ci/suites/test-slot-aged-and-withheld-rows-also-reach-the-ledger.test.ts` via dir; 2 call(s), unknown 2
+- `test/ci/suites/the-root-helper-rule-suite-parses-each-test-file-once.test.ts` via root; 7 call(s), unknown 7
+- `test/ci/suites/the-rule-checks-lane-is-sharded-by-measured-duration.test.ts` via dir; 2 call(s), unknown 2
+- `test/ci/suites/the-slow-tier-shard-count-is-derived-from-recorded-durations.test.ts` via dir; 13 call(s), tmp 13
+- `test/ci/the-author-preflight-gives-its-price-to-the-test-slot.test.ts` via parent; 2 call(s), tmp 2
+- `test/ci/the-author-preflight-runs-recently-red-suites-first.test.ts` via root; 3 call(s), unknown 3
+- `test/ci/the-deny-floor-routes-only-an-actual-github-cli-invocation.test.ts` via cache; 2 call(s), unknown 2
+- `test/ci/the-mac-author-preflight-sizes-its-test-workers-to-the-memory-it-has.test.ts` via dir; 1 call(s), unknown 1
+- `test/ci/the-selector-reaches-every-whole-tree-suite-it-missed.test.ts` via root; 18 call(s), tmp 18
+- `test/citation-anchor-census.test.ts` via dir; 11 call(s), unknown 11
+- `test/citation-stamp-baseline.test.ts` via dir; 1 call(s), unknown 1
+- `test/citation-stamp-wiring.test.ts` via dir; 4 call(s), tmp 4
+- `test/classify.test.ts` via root; 2 call(s), tmp 2
+- `test/claude-model-health-routing.test.ts` via root; 8 call(s), unknown 8
+- `test/cli-reference.test.ts` via dir; 7 call(s), tmp 7
+- `test/cli-registry-dispatches.test.ts` via registry, root; 4 call(s), tmp 3/unknown 1
+- `test/cli-verbs-mint-the-app-token.test.ts` via dir; 3 call(s), tmp 3
+- `test/clock-sweep.test.ts` via dir; 2 call(s), unknown 2
+- `test/clone-reaper.test.ts` via dir, root; 5 call(s), unknown 5
+- `test/close-and-escalate-external-prs.test.ts` via directory, root; 11 call(s), unknown 4/tmp 7
+- `test/codeql-quality-intake.test.ts` via root; 4 call(s), tmp 4
+- `test/codex-capacity-singleflight.test.ts` via root; 7 call(s), tmp 7
+- `test/codex-reviewer-production-wiring.test.ts` via binDir, root, workerHome; 10 call(s), unknown 5/tmp 5
+- `test/codex-writable-resume-sandbox.test.ts` via root; 3 call(s), tmp 3
+- `test/cold-status-reads-return-within-the-client-budget.test.ts` via planPath; 1 call(s), unknown 1
+- `test/comment-load-ratchet.test.ts` via dir, root; 29 call(s), unknown 27/tmp 2
+- `test/commit-msg-hook.test.ts` via worktreePath; 1 call(s), tmp 1
+- `test/commit-trailer-survives-squash.test.ts` via dir; 1 call(s), tmp 1
+- `test/commit-worker-edits-new-directory.test.ts` via repoDir; 6 call(s), unknown 6
+- `test/config-schema.test.ts` via home; 4 call(s), tmp 4
+- `test/console-api/a-primary-shadow-alert-closes-on-live-mode.test.ts` via ledgerPath, root, selected; 18 call(s), unknown 8/tmp 10
+- `test/console-api/a-products-conversation-list-reads-its-own-board.test.ts` via ledgerDir; 2 call(s), unknown 2
+- `test/console-api/board/the-status-reconcile-never-edits-the-public-copy-of-an-in-flight-move.test.ts` via root; 1 call(s), unknown 1
+- `test/console-api/read-model/a-bundled-worktree-git-spawn-names-its-real-caller.test.ts` via repo; 2 call(s), unknown 2
+- `test/console-api/read-model/a-restarting-heavy-lane-answers-warming.test.ts` via dir; 2 call(s), unknown 2
+- `test/console-api/read-model/a-view-that-declares-its-rows-is-skipped-when-only-other-rows-moved.test.ts` via dir, ledgerDir; 8 call(s), unknown 8
+- `test/console-api/read-model/an-oracle-slice-runs-in-a-child-that-exits.test.ts` via dir; 2 call(s), unknown 2
+- `test/console-api/read-model/board-snapshot-commits-write-off-the-loop.test.ts` via dir; 1 call(s), unknown 1
+- `test/console-api/read-model/daily-progress-projection.test.ts` via manifest; 1 call(s), unknown 1
+- `test/console-api/read-model/serves-build-rows-are-one-row-a-window-not-one-a-build.test.ts` via stateDir; 3 call(s), unknown 3
+- `test/console-api/read-model/the-read-model-process-collects-as-early-as-the-daemons.test.ts` via stateDir; 1 call(s), unknown 1
+- `test/console-api/read-model/the-read-model-worker-idles-when-unread.test.ts` via dir; 1 call(s), unknown 1
+- `test/console-api/read-model/the-slow-lane-records-each-units-cpu.test.ts` via root; 3 call(s), tmp 3
+- `test/console-api/serve/a-memory-deferred-serve-slot-reuses-only-current-bundles.test.ts` via dir; 9 call(s), unknown 9
+- `test/console-api/serve/a-serve-swap-probes-each-served-view-once-and-ledgers-what-it-answered.test.ts` via ledgerPath; 6 call(s), unknown 6
+- `test/console-api/serve/a-serve-window-counts-each-views-answers-by-error-and-staleness.test.ts` via ledgerPath; 3 call(s), unknown 3
+- `test/console-api/serve/a-serve-window-counts-requests-latency-and-client-aborts-by-route-family.test.ts` via ledgerPath; 12 call(s), unknown 12
+- `test/console-api/serve/product-routes.test.ts` via checkout, ledgerPath, root; 21 call(s), unknown 21
+- `test/console-api/serve/serve-runs-from-the-bundle.test.ts` via dir, root; 6 call(s), unknown 6
+- `test/console-api/serve/the-analytics-fold-runs-off-the-request-loop.test.ts` via stateDir; 3 call(s), unknown 3
+- `test/console-api/serve/the-board-catalog-pool-keeps-one-catalog-api.test.ts` via state; 3 call(s), unknown 3
+- `test/console-api/views/a-rebuilt-read-model-view-retires-the-keys-it-stopped-emitting.test.ts` via ledgerDir, stateDir; 4 call(s), unknown 4
+- `test/console-api/views/a-view-unit-that-works-without-publishing-raises-an-incident.test.ts` via stateDir; 1 call(s), unknown 1
+- `test/console-api/views/code-health-cached-view.test.ts` via path; 6 call(s), unknown 6
+- `test/console-api/views/daily-progress-worker.test.ts` via stateDir; 8 call(s), unknown 8
+- `test/console-pr-nudges.test.ts` via root; 2 call(s), tmp 2
+- `test/console-read-routes-share-the-serve-plan.test.ts` via planPath, root; 7 call(s), unknown 7
+- `test/console-snapshot-restart.test.ts` via dir; 3 call(s), unknown 3
+- `test/console-telemetry.test.ts` via root; 3 call(s), unknown 3
+- `test/console-token-refresh.test.ts` via planPath; 1 call(s), unknown 1
+- `test/console-write-state.test.ts` via ledgerPath, root; 3 call(s), tmp 3
+- `test/consumer-breaking-change.test.ts` via tmp; 4 call(s), unknown 4
+- `test/container-config-mount.test.ts` via fixture; 3 call(s), tmp 3
+- `test/container-runtime-contract.test.ts` via binDir; 6 call(s), tmp 6
+- `test/containment-native-credential-failure.test.ts` via root; 5 call(s), tmp 5
+- `test/containment-spawn-failure-class.test.ts` via dir, path; 2 call(s), tmp 2
+- `test/containment-turn-budget.test.ts` via dir; 1 call(s), tmp 1
+- `test/containment-wiring.test.ts` via root; 4 call(s), tmp 4
+- `test/containment.test.ts` via path; 1 call(s), unknown 1
+- `test/containment/a-codex-worker-egress-goes-through-the-allowlist-proxy.test.ts` via root; 5 call(s), tmp 5
+- `test/contract-manifest-breaking.test.ts` via dir; 8 call(s), tmp 8
+- `test/cost-ceiling-default-unchanged.test.ts` via root; 3 call(s), unknown 3
+- `test/cost-governor.test.ts` via dir, planPath; 3 call(s), tmp 3
+- `test/coverage-durations-self-correct.test.ts` via root; 9 call(s), unknown 9
+- `test/coverage-improvement-cadence.test.ts` via root; 6 call(s), unknown 6
+- `test/coverage-improvement.test.ts` via root, stateDir; 7 call(s), unknown 7
+- `test/coverage-leaf-isolates-reentrant-scratch.test.ts` via repoRoot, sentinel; 10 call(s), unknown 3/tmp 7
+- `test/coverage-ratchet.test.ts` via dir; 6 call(s), tmp 6
+- `test/credit-backfill-rotation-union.test.ts` via dir; 19 call(s), unknown 19
+- `test/credit-scan-completeness-is-measured.test.ts` via dir; 12 call(s), unknown 12
+- `test/credit-surface-gate.test.ts` via dir; 6 call(s), tmp 6
+- `test/credited-proof-visibility-seam-defaults.test.ts` via cwd; 10 call(s), tmp 10
+- `test/credited-task-proof-visibility.test.ts` via dir, ledgerPath, shard; 14 call(s), tmp 14
+- `test/cycle-ratchet.test.ts` via path; 2 call(s), unknown 2
+- `test/daemon-benchmark-cohort.test.ts` via root; 8 call(s), tmp 8
+- `test/daemon-command-retro-wiring.test.ts` via home; 9 call(s), unknown 9
+- `test/daemon-disk-headroom.test.ts` via dir; 4 call(s), tmp 4
+- `test/daemon-external-wait-freshness.test.ts` via root; 9 call(s), tmp 9
+- `test/daemon-freshness-wiring.test.ts` via f, root; 11 call(s), tmp 11
+- `test/daemon-gateway-injection.test.ts` via home, planPath, root; 14 call(s), tmp 14
+- `test/daemon-ledger-compaction-wiring.test.ts` via root; 5 call(s), unknown 5
+- `test/daemon-liveness-taxonomy.test.ts` via dir; 1 call(s), tmp 1
+- `test/daemon-plan-freshness.test.ts` via dir, file, home, root; 23 call(s), tmp 23
+- `test/daemon-plan-rebinds-from-main.test.ts` via planPath; 3 call(s), tmp 3
+- `test/daemon-retro-trigger.test.ts` via dir; 1 call(s), tmp 1
+- `test/daemon-worker-home-sweep.test.ts` via home; 3 call(s), unknown 3
+- `test/daemon-worktrees-pushes-and-arms-never-block-the-loop.test.ts` via script; 1 call(s), unknown 1
+- `test/daemon.test.ts` via dir, f, home, root; 15 call(s), unknown 1/tmp 14
+- `test/daemon/a-daemon-iteration-held-past-one-poll-interval-names-its-awaited-stage.test.ts` via dir; 8 call(s), tmp 8
+- `test/daemon/a-due-restart-is-not-put-off-by-one-review-after-another.test.ts` via root; 5 call(s), tmp 5
+- `test/daemon/a-fleet-store-on-an-exhausted-account-is-named-and-escalated.test.ts` via dir; 6 call(s), tmp 6
+- `test/daemon/a-freshness-exit-starts-no-new-sweep-and-ends-a-running-one-early.test.ts` via root; 4 call(s), tmp 4
+- `test/daemon/a-freshness-restart-is-not-held-by-lanes-it-hands-over.test.ts` via dir; 3 call(s), unknown 3
+- `test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts` via root; 5 call(s), tmp 5
+- `test/daemon/a-merged-fix-whose-incident-recurs-before-it-loads-records-the-blocked-time.test.ts` via dir; 4 call(s), tmp 4
+- `test/daemon/a-parked-daemon-keeps-its-approvals-and-its-read-boundary.test.ts` via dir; 2 call(s), unknown 2
+- `test/daemon/a-product-daemon-answers-from-its-own-ledger.test.ts` via dir; 5 call(s), unknown 5
+- `test/daemon/a-recycle-and-a-start-write-a-row-for-each-phase.test.ts` via root; 8 call(s), tmp 8
+- `test/daemon/a-recycle-wait-admits-a-review-that-ends-before-the-wait-does.test.ts` via root; 6 call(s), tmp 6
+- `test/daemon/a-refill-waits-only-for-the-merged-list-and-shares-one-read.test.ts` via ledgerPath, root; 5 call(s), tmp 5
+- `test/daemon/a-released-task-is-dispatched-by-the-daemon.test.ts` via root, stale; 8 call(s), tmp 7/unknown 1
+- `test/daemon/a-requested-heap-snapshot-is-written-once-on-the-freshness-exit.test.ts` via stateDir; 2 call(s), unknown 2
+- `test/daemon/a-requested-restart-exits-in-container-and-keeps-its-children.test.ts` via root; 1 call(s), unknown 1
+- `test/daemon/a-restarted-daemon-keeps-the-cpu-it-learned.test.ts` via dir; 5 call(s), tmp 5
+- `test/daemon/a-restarted-daemon-keeps-the-tick-read-interval-it-learned.test.ts` via dir; 2 call(s), unknown 2
+- `test/daemon/a-retired-daemon-starts-no-new-sweep-after-its-drain-release.test.ts` via root, stateDir; 5 call(s), unknown 5
+- `test/daemon/a-revised-registry-selection-invalidates-shell-observations.test.ts` via launcher; 4 call(s), unknown 4
+- `test/daemon/a-run-that-recorded-its-own-failure-ends-its-lane-not-the-daemon.test.ts` via root; 4 call(s), tmp 4
+- `test/daemon/a-slow-crash-loop-is-reported.test.ts` via ledgerPath, stateRoot; 4 call(s), unknown 4
+- `test/daemon/a-stopped-review-clocks-passes-still-count-against-the-next-clocks-slot.test.ts` via root; 5 call(s), tmp 5
+- `test/daemon/a-target-repo-with-no-plan-file-boots-as-maintain-only.test.ts` via root; 2 call(s), unknown 2
+- `test/daemon/a-waiting-daemon-and-fix-round-let-go-of-the-ledger-they-read.test.ts` via path; 2 call(s), unknown 2
+- `test/daemon/an-inbox-approval-runs-as-an-admitted-fleet-job.test.ts` via queued, root; 4 call(s), unknown 4
+- `test/daemon/daemon-polls-security-alerts.test.ts` via planPath; 2 call(s), unknown 2
+- `test/daemon/drained-product-queue.test.ts` via secret; 2 call(s), unknown 2
+- `test/daemon/review-admission-is-ordered-by-measured-cost-and-value-in-shadow.test.ts` via path; 1 call(s), tmp 1
+- `test/daemon/the-beat-publishes-inbox-draft-recall-and-the-last-batchs-age.test.ts` via dir, root; 9 call(s), tmp 9
+- `test/daemon/the-daemon-review-worktree-git-runs-off-the-loop.test.ts` via root, wrapper; 8 call(s), unknown 4/tmp 4
+- `test/daemon/the-daemon-s-spawn-helper-is-on-by-default.test.ts` via dir; 2 call(s), tmp 2
+- `test/daemon/the-four-constants-of-the-freshness-restart-are-policy-rows.test.ts` via dir; 4 call(s), tmp 4
+- `test/daemon/the-github-budget-exhaustion-notice-reaches-the-operator.test.ts` via dir; 2 call(s), unknown 2
+- `test/daemon/the-heartbeat-watcher-raises-a-spent-restart-budget.test.ts` via dir, script; 6 call(s), unknown 6
+- `test/daemon/the-learning-rung-drafts-a-lesson-from-a-repeated-hand-fix-class.test.ts` via root; 1 call(s), tmp 1
+- `test/daemon/the-measurement-cadence-child-never-holds-the-whole-ledger-union.test.ts` via dir; 6 call(s), unknown 6
+- `test/daemon/the-measurement-cadence-reads-archived-rotations-from-digests.test.ts` via stateDir; 8 call(s), tmp 8
+- `test/daemon/the-tick-reads-open-pr-live-states-before-its-selection-pass.test.ts` via root; 1 call(s), unknown 1
+- `test/daily-routing-review.test.ts` via registry; 2 call(s), unknown 2
+- `test/dedicated-target-plan-freshness.test.ts` via dir; 6 call(s), tmp 6
+- `test/deny-floor.test.ts` via worktree; 5 call(s), tmp 5
+- `test/dep-review-held-escalation.test.ts` via root; 5 call(s), tmp 5
+- `test/dep-review.test.ts` via tmp; 1 call(s), tmp 1
+- `test/dependency-seeds-cli.test.ts` via home, lsof, root, store; 20 call(s), tmp 14/unknown 6
+- `test/dependency-seeds.test.ts` via file, fresh, root; 16 call(s), tmp 9/unknown 7
+- `test/deploy-run-freshness-exempt.test.ts` via home, root, scratch; 12 call(s), tmp 12
+- `test/deploy-run-state-root-override.test.ts` via home; 2 call(s), tmp 2
+- `test/deploy/a-changed-package-file-never-holds-back-a-build.test.ts` via modules, root; 7 call(s), tmp 6/unknown 1
+- `test/deploy/a-dependency-tree-no-link-names-is-retired.test.ts` via repoDir, root; 5 call(s), unknown 5
+- `test/deploy/a-host-node-off-its-pin-raises-a-host-alert.test.ts` via stateDir; 1 call(s), unknown 1
+- `test/deploy/a-janitor-hold-expires-into-preserve-retire.test.ts` via bare, borrower, old, tree; 6 call(s), unknown 6
+- `test/deploy/a-pnpm-repo-installs-its-own-dependencies.test.ts` via dir, pnpm; 9 call(s), unknown 9
+- `test/deploy/a-primary-instance-in-shadow-mode-raises-one-alert.test.ts` via root; 10 call(s), tmp 10
+- `test/deploy/a-private-registry-codex-profile-can-start-its-own-sandbox.test.ts` via root, selected; 4 call(s), tmp 3/unknown 1
+- `test/deploy/a-recycle-ends-its-wait-before-its-tick-does.test.ts` via root; 7 call(s), tmp 7
+- `test/deploy/a-recycle-smokes-the-instances-own-repository.test.ts` via dir; 6 call(s), unknown 6
+- `test/deploy/a-recycle-that-cannot-finish-in-its-tick-never-pauses-the-fleet.test.ts` via root; 7 call(s), tmp 7
+- `test/deploy/a-rollback-starts-the-last-image-that-booted.test.ts` via root; 7 call(s), unknown 7
+- `test/deploy/a-stale-busy-daemon-hands-over-without-waiting-for-idle.test.ts` via root; 2 call(s), tmp 2
+- `test/deploy/a-state-disk-worktree-root-no-container-reaches-is-preserve-retired.test.ts` via alias, backfile, clone, docker (+1); 15 call(s), unknown 15
+- `test/deploy/a-tree-runs-on-the-packages-its-own-lock-file-asks-for.test.ts` via dir, modules; 3 call(s), unknown 3
+- `test/deploy/a-watchdog-recycle-waits-as-long-as-its-lanes-need.test.ts` via root; 2 call(s), unknown 2
+- `test/deploy/an-empty-run-directory-never-defers-engine-pruning-forever.test.ts` via root; 4 call(s), unknown 4
+- `test/deploy/doctor-names-a-launchd-service-whose-start-fails-again-and-again.test.ts` via program; 6 call(s), unknown 6
+- `test/deploy/doctor-tells-a-new-machine-from-a-broken-host.test.ts` via root; 3 call(s), unknown 3
+- `test/deploy/each-container-memory-max-comes-from-one-shared-host-budget.test.ts` via dir; 7 call(s), unknown 7
+- `test/deploy/every-launch-names-its-instance-to-the-sre-lane.test.ts` via home, registry, root; 11 call(s), tmp 11
+- `test/deploy/fleet-transcript-enrollment.test.ts` via root; 9 call(s), tmp 9
+- `test/deploy/fleet-transcript-writer-coordination.test.ts` via transcript; 2 call(s), unknown 2
+- `test/deploy/host-update-uses-the-shared-claude-directory.test.ts` via dir; 2 call(s), unknown 2
+- `test/deploy/legacy-catalog-and-active-selection.test.ts` via selected; 1 call(s), unknown 1
+- `test/deploy/preserve-retire-discovers-managed-checkouts-anywhere-in-the-home.test.ts` via path, personal; 2 call(s), unknown 2
+- `test/deploy/preserve-retire-keep-declarations-hold-every-action.test.ts` via kept, path, recovery; 9 call(s), unknown 9
+- `test/deploy/preserve-retire-purges-archived-codex-threads.test.ts` via keep, rollout; 5 call(s), unknown 5
+- `test/deploy/the-azure-janitor-compresses-idle-dumps.test.ts` via unit; 1 call(s), unknown 1
+- `test/deploy/the-azure-janitor-preserves-then-retires-idle-checkouts.test.ts` via borrower, lender, namespace, root (+2); 9 call(s), unknown 9
+- `test/deploy/the-host-janitor-retires-a-finished-worktree-at-its-next-pass.test.ts` via path; 1 call(s), unknown 1
+- `test/deploy/the-host-janitor-retires-finished-hand-worktrees-on-the-scratch-disk.test.ts` via reserve; 1 call(s), unknown 1
+- `test/deploy/the-host-watchdog-does-not-report-healthy-while-the-daemon-loop-is-stopped.test.ts` via root, state; 3 call(s), unknown 3
+- `test/deploy/the-host-watchdog-verbs-start-from-the-run-task-bundle.test.ts` via root; 7 call(s), unknown 7
+- `test/deploy/the-install-checkout-s-dependencies-follow-its-lockfile.test.ts` via repo, stateDir; 8 call(s), unknown 3/tmp 5
+- `test/deploy/the-installed-mac-janitor-copies-refresh-themselves.test.ts` via dest; 5 call(s), unknown 5
+- `test/deploy/the-janitor-archives-idle-fleet-transcripts-off-the-state-disk.test.ts` via p; 2 call(s), unknown 2
+- `test/deploy/the-janitor-keeps-mounted-files-through-housekeeping.test.ts` via docker; 2 call(s), unknown 2
+- `test/deploy/the-janitor-preserves-idle-work-before-it-retires-a-checkout.test.ts` via big, path, repo, root; 14 call(s), unknown 14
+- `test/deploy/the-janitor-reaches-linked-worktrees-of-home-clones.test.ts` via wt; 5 call(s), unknown 5
+- `test/deploy/the-janitor-reaps-idle-regenerable-caches.test.ts` via list, lock; 5 call(s), unknown 5
+- `test/deploy/the-janitor-reports-bytes-per-class-and-disk-growth.test.ts` via archived, idle, kept, parent (+3); 20 call(s), unknown 20
+- `test/deploy/the-mac-janitor-trims-a-tsx-cache-that-is-in-use.test.ts` via cache, job; 4 call(s), unknown 4
+- `test/deploy/the-nightly-reclaim-reaches-the-root-disk-while-the-fleet-runs.test.ts` via p; 1 call(s), tmp 1
+- `test/deploy/the-rendered-watchdog-passes-the-installed-registry-to-the-memory-policy.test.ts` via seen; 2 call(s), unknown 2
+- `test/deploy/the-watchdog-drain-read-parses-each-rotation-once.test.ts` via dir; 11 call(s), tmp 11
+- `test/deployer.test.ts` via root; 16 call(s), tmp 16
+- `test/did-the-lesson-work.test.ts` via root; 6 call(s), tmp 6
+- `test/diff-coverage-local-honours-the-lcov-path-it-is-given.test.ts` via lcovPath; 2 call(s), tmp 2
+- `test/diff-coverage.test.ts` via diff, dir, lcov; 7 call(s), tmp 4/unknown 3
+- `test/digest-rotation-union.test.ts` via live; 1 call(s), tmp 1
+- `test/digest.test.ts` via dir, path; 2 call(s), tmp 1/unknown 1
+- `test/disk-artifact-reclaim-refuses-a-live-or-dirty-target.test.ts` via tmp; 9 call(s), tmp 9
+- `test/dispatch-claim-stranded-visibility.test.ts` via root; 1 call(s), unknown 1
+- `test/dispatch-claim.test.ts` via root, work; 15 call(s), unknown 3/tmp 12
+- `test/dispatch-lifetime-breaker.test.ts` via dir, ledgerPath, planPath; 5 call(s), tmp 5
+- `test/dispatch-memory-governor.test.ts` via dir; 3 call(s), tmp 3
+- `test/dispatch/a-review-child-remains-visible-to-the-orphan-sweep.test.ts` via dir; 1 call(s), unknown 1
+- `test/dispatch/an-implement-run-that-ends-before-a-worker-is-assigned-records-why.test.ts` via ledger, stateDir; 7 call(s), unknown 7
+- `test/dispatch/an-operator-verb-in-a-consumer-daemon-resolves-its-target-plan.test.ts` via target; 1 call(s), unknown 1
+- `test/dispatch/dependency-main-identity.test.ts` via dir, ledgerPath; 5 call(s), tmp 5
+- `test/dispatch/lane-less-background-runs-yield-to-a-container-recycle-pause.test.ts` via path; 1 call(s), unknown 1
+- `test/dispatch/product-plan-operation.test.ts` via archive, kept, path; 8 call(s), unknown 8
+- `test/dispatch/products-get-one-build-in-three-while-cores-queue-is-short.test.ts` via dir; 2 call(s), unknown 2
+- `test/dispatch/released-machine-tasks-get-a-share-of-dispatch-while-the-queue-judge-is-unavailable.test.ts` via dir; 3 call(s), tmp 3
+- `test/dispatch/review-and-build-lanes-share-one-memory-reading.test.ts` via root; 1 call(s), unknown 1
+- `test/dispatch/rmd-claim-checks-origin-for-the-claim-ref-before-it-pushes.test.ts` via tree; 1 call(s), unknown 1
+- `test/docs-index.test.ts` via tmp; 24 call(s), tmp 24
+- `test/doctor-judges-a-container-lock-in-its-own-pid-namespace.test.ts` via root; 1 call(s), unknown 1
+- `test/doctor-node-pin.test.ts` via dir; 2 call(s), tmp 2
+- `test/draft-batches-cannot-overlap.test.ts` via draftsPath, lockPath, root; 17 call(s), unknown 17
+- `test/drain-gateway-batched.test.ts` via planDir, root; 4 call(s), tmp 4
+- `test/drain-lock-restart-reclaim.test.ts` via dir, lockPath, origin; 5 call(s), unknown 5
+- `test/drain-stop-detail.test.ts` via dir, planDir; 3 call(s), tmp 3
+- `test/drain.test.ts` via dir, root; 9 call(s), tmp 9
+- `test/each-test-files-executed-source-blocks-select-in-shadow.test.ts` via dir; 12 call(s), tmp 12
+- `test/edge-containers-self-heal.test.ts` via root; 6 call(s), tmp 6
+- `test/egress-enforcement-owner.test.ts` via root; 12 call(s), tmp 12
+- `test/egress-evidence-discriminates.test.ts` via dir; 1 call(s), tmp 1
+- `test/emissions.test.ts` via dir; 13 call(s), tmp 13
+- `test/enabled-worktree-dependency-seeds.test.ts` via root; 4 call(s), tmp 4
+- `test/entrypoint-boot.test.ts` via dir, home, mutant, origin (+2); 41 call(s), unknown 29/tmp 12
+- `test/escalation-reconcile-intake.test.ts` via dir; 7 call(s), tmp 7
+- `test/event-driven-semantic-review.test.ts` via root; 7 call(s), tmp 7
+- `test/every-edit-is-type-checked-before-ci.test.ts` via dir; 2 call(s), unknown 2
+- `test/every-fixed-repair-budget-defers-to-the-progress-judge.test.ts` via root; 3 call(s), tmp 3
+- `test/every-get-read-route-is-bounded-by-reach.test.ts` via path; 1 call(s), unknown 1
+- `test/every-inbox-page-shares-its-classification-snapshot.test.ts` via path; 7 call(s), unknown 7
+- `test/every-instance-state-root-is-on-the-persistent-disk.test.ts` via r, site; 2 call(s), unknown 2
+- `test/every-machine-shard-filer-lands-only-what-lint-plan-admits.test.ts` via root; 4 call(s), tmp 4
+- `test/every-production-fix-entrypoint-asks-the-progress-judge.test.ts` via root; 2 call(s), tmp 2
+- `test/every-provider-names-its-served-model-or-why-not.test.ts` via root; 11 call(s), tmp 11
+- `test/every-reader-of-the-ops-catalog-sees-the-ops-main.test.ts` via idx; 1 call(s), unknown 1
+- `test/every-routing-decision-records-why.test.ts` via root; 4 call(s), unknown 4
+- `test/every-test-run-is-judged-by-its-summary-not-its-exit.test.ts` via root; 14 call(s), unknown 14
+- `test/every-worker-call-carries-its-assignment.test.ts` via root; 5 call(s), tmp 5
+- `test/every-worker-receives-the-workspace-cleanup-contract.test.ts` via root; 3 call(s), tmp 3
+- `test/every-worktree-at-one-source-hash-shares-one-built-bundle.test.ts` via bundle, root, stored, tree; 19 call(s), unknown 3/tmp 16
+- `test/evidence-coverage-findings-reach-their-records.test.ts` via path; 2 call(s), unknown 2
+- `test/evidence-is-retrieved-never-injected.test.ts` via dir, shard; 5 call(s), tmp 5
+- `test/expiring-fixture-census.test.ts` via root; 2 call(s), unknown 2
+- `test/feedback-discharge.test.ts` via planPath; 1 call(s), unknown 1
+- `test/feedback-docket-union-corpus.test.ts` via instanceRoot, repo; 17 call(s), unknown 17
+- `test/feedback-docket.test.ts` via instanceRoot, repo; 21 call(s), unknown 21
+- `test/feedback-landing-reconcile.test.ts` via rootDir; 1 call(s), unknown 1
+- `test/feedback-landing-sweep.test.ts` via dir, root; 4 call(s), unknown 3/tmp 1
+- `test/feedback-landing.test.ts` via advance, home, root, seed; 28 call(s), tmp 4/unknown 24
+- `test/feedback-origin-admission.test.ts` via dir, root; 10 call(s), unknown 10
+- `test/feedback-record-monotonic.test.ts` via root; 1 call(s), unknown 1
+- `test/feedback-thread-survives-a-reply.test.ts` via planPath; 1 call(s), unknown 1
+- `test/feedback-triage-claim.test.ts` via bare, work; 4 call(s), unknown 4
+- `test/field-trials-flow.test.ts` via plain, root; 14 call(s), unknown 14
+- `test/filing-forward-reference.test.ts` via dir; 2 call(s), tmp 2
+- `test/fix-branch-checkout-serialization.test.ts` via bin, ownerPath, repoDir, root; 51 call(s), unknown 48/tmp 3
+- `test/fix-dedup-seed.test.ts` via bin, root; 5 call(s), tmp 5
+- `test/fix-lane-routing-learns-from-commit-acceptance.test.ts` via root; 8 call(s), unknown 8
+- `test/fix-lane/a-fix-child-derives-only-its-own-task.test.ts` via planPath, root; 5 call(s), unknown 5
+- `test/fix-lane/a-fix-child-refused-for-memory-is-retried-when-memory-frees.test.ts` via ledgerPath, root; 5 call(s), tmp 5
+- `test/fix-lane/a-held-fix-dispatch-lifts-when-its-recorded-cause-clears.test.ts` via root; 7 call(s), tmp 7
+- `test/fix-lane/a-refusal-reason-shared-across-tasks-escalates-once-as-a-harness-gap.test.ts` via root; 3 call(s), unknown 3
+- `test/fix-lane/a-review-only-failure-that-passes-off-host-is-a-harness-signal.test.ts` via root; 5 call(s), tmp 5
+- `test/fix-lane/a-scope-escalation-is-judged-against-the-record-at-catalog-main.test.ts` via state; 1 call(s), unknown 1
+- `test/fix-lane/a-stale-fix-dispatch-recovery-holds-on-any-doubt.test.ts` via dir; 5 call(s), tmp 5
+- `test/fix-lane/an-operator-recovers-a-stale-fix-dispatch-once.test.ts` via path, proc, target; 9 call(s), tmp 2/unknown 7
+- `test/fix-lane/an-unfiled-scope-question-is-asked-once-and-granted-by-its-owner.test.ts` via state; 9 call(s), unknown 9
+- `test/fix-lane/pr-owner-clears-only-the-recovered-dispatch.test.ts` via dir; 4 call(s), unknown 4
+- `test/fix-lane/rmd-fix-never-reports-a-round-fixed-when-its-progress-judgment-failed.test.ts` via ledgerPath; 1 call(s), tmp 1
+- `test/fix-lane/the-fix-lane-learner-never-moves-a-round-down-the-codex-row.test.ts` via root; 2 call(s), unknown 2
+- `test/fix-rung-birth-snapshot.test.ts` via worktreePath; 3 call(s), tmp 3
+- `test/fix-rung-no-task.test.ts` via bin, root; 4 call(s), tmp 4
+- `test/fix-rung-unchanged-tree-stand-down.test.ts` via dir; 7 call(s), unknown 7
+- `test/fix-spawn-bound-split.test.ts` via dir; 3 call(s), tmp 3
+- `test/fix/an-empty-ci-evidence-stand-down-waits-for-ci-to-settle.test.ts` via root; 1 call(s), unknown 1
+- `test/fixrung-body-claim.test.ts` via binDir; 2 call(s), tmp 2
+- `test/fixture-copy-census.test.ts` via root; 11 call(s), unknown 11
+- `test/fixture-du-guard.test.ts` via dir; 2 call(s), unknown 2
+- `test/fleet-cash-allowance.test.ts` via dir, shared; 14 call(s), tmp 14
+- `test/fleet-digest-cadence.test.ts` via dir, p, root; 22 call(s), unknown 22
+- `test/fleet-heartbeat.test.ts` via dir, scriptPath, state; 11 call(s), tmp 10/unknown 1
+- `test/flow-awaiting-review-checks-green-review-never-posted.test.ts` via dir; 2 call(s), tmp 2
+- `test/follow-up-policy-stops.test.ts` via root; 2 call(s), tmp 2
+- `test/frontier-work-prefers-opus-and-gpt-6-leads-codex.test.ts` via root; 8 call(s), unknown 8
+- `test/fs-race-alerts.test.ts` via p; 5 call(s), unknown 5
+- `test/garden-and-preflight-children-run-the-precompiled-entry-when-current.test.ts` via bare, root; 6 call(s), unknown 6
+- `test/gardener-overseer.test.ts` via path; 6 call(s), unknown 6
+- `test/gardeners/a-concluded-experiment-proposes-its-change-to-the-mounts-table.test.ts` via dir; 4 call(s), tmp 4
+- `test/gardeners/a-failed-garden-run-keeps-its-stderr-and-a-failed-cash-judge-retries-on-the-next-arm.test.ts` via root; 2 call(s), unknown 2
+- `test/gardeners/a-garden-landing-names-the-tasks-its-preflight-refused.test.ts` via root, ws; 6 call(s), tmp 5/unknown 1
+- `test/gardeners/a-garden-pass-records-its-child-cpu-seconds.test.ts` via root; 2 call(s), unknown 2
+- `test/gardeners/a-garden-run-cut-off-by-a-restart-resumes-from-its-last-finished-unit.test.ts` via dir; 1 call(s), unknown 1
+- `test/gardeners/a-gardener-proposes-a-restart-limit-or-horizon-from-cycle-costs.test.ts` via dir; 4 call(s), unknown 4
+- `test/gardeners/a-held-public-record-is-not-released-by-rmd-approve.test.ts` via planPath; 4 call(s), unknown 4
+- `test/gardeners/a-lint-check-that-refuses-several-gardens-raises-one-escalation.test.ts` via dir; 3 call(s), tmp 3
+- `test/gardeners/a-pr-whose-every-review-round-finds-a-new-issue-goes-to-the-redesign-architect.test.ts` via ledgerPath; 3 call(s), unknown 3
+- `test/gardeners/a-record-intrinsic-preflight-refusal-is-remembered-and-repaired-not-re-run.test.ts` via root; 4 call(s), tmp 4
+- `test/gardeners/a-recycle-pause-starts-no-garden-pass.test.ts` via root; 1 call(s), unknown 1
+- `test/gardeners/a-refused-garden-action-is-dropped-and-the-rest-land.test.ts` via root; 8 call(s), unknown 8
+- `test/gardeners/a-released-garden-decision-pr-is-closed-with-a-reason.test.ts` via dir; 1 call(s), tmp 1
+- `test/gardeners/a-restart-value-the-gardener-may-tune-is-pinned-by-no-suite.test.ts` via policy; 2 call(s), unknown 2
+- `test/gardeners/a-right-censored-open-queue-flow-report-recommends-producer-slowdown-in-shadow.test.ts` via root; 2 call(s), tmp 2
+- `test/gardeners/a-task-file-the-landing-sets-aside-releases-its-reserved-id.test.ts` via root; 4 call(s), tmp 4
+- `test/gardeners/an-efficiency-gardener-files-a-waste-source-once-when-it-stays-above-its-own-history.test.ts` via path; 1 call(s), unknown 1
+- `test/gardeners/an-expired-config-canary-reverts-its-edits.test.ts` via root; 4 call(s), unknown 4
+- `test/gardeners/an-ops-filing-set-aside-releases-its-id-in-the-public-repository.test.ts` via other; 1 call(s), unknown 1
+- `test/gardeners/each-janitor-pass-writes-one-ledger-row.test.ts` via path; 2 call(s), unknown 2
+- `test/gardeners/every-machine-shard-generator-passes-the-changed-task-plan-lint.test.ts` via root; 7 call(s), unknown 7
+- `test/gardeners/focus-mode-counts-only-stuck-prs-a-fix-lane-can-move.test.ts` via path; 2 call(s), unknown 2
+- `test/gardeners/many-old-asks-do-not-stop-the-inbox-clean-up.test.ts` via dir; 2 call(s), unknown 2
+- `test/gardeners/scout-gate-repair-evidence-unavailable.test.ts` via dir; 3 call(s), tmp 3
+- `test/gardeners/terminal-feedback-survives-an-inventory-failure.test.ts` via path; 2 call(s), unknown 2
+- `test/gardeners/the-ci-friction-garden-runs-on-every-managed-repo-in-shadow.test.ts` via root; 3 call(s), unknown 3
+- `test/gardeners/the-flow-garden-reports-open-red-and-conflicting-pull-request-repair-delays.test.ts` via root; 3 call(s), tmp 3
+- `test/gardeners/the-flow-report-times-ci-green-to-review-eligible-as-its-own-stage.test.ts` via root; 2 call(s), unknown 2
+- `test/gardeners/the-inbox-gardener-ignores-a-quarantined-row-it-never-reads.test.ts` via dir; 2 call(s), unknown 2
+- `test/gardeners/the-inbox-gardener-ledger-read-catches-up-across-archives.test.ts` via dir; 4 call(s), unknown 4
+- `test/gardeners/the-judge-text-port-refuses-a-failed-worker-result.test.ts` via root; 3 call(s), tmp 3
+- `test/gardeners/the-lib-gardeners-dedupe-against-both-catalogs.test.ts` via root; 9 call(s), unknown 9
+- `test/gardeners/the-overseer-holds-only-the-fields-it-reads.test.ts` via dir; 3 call(s), unknown 3
+- `test/gardeners/the-overseer-names-a-retro-that-fails-every-time-it-fires.test.ts` via dir; 2 call(s), tmp 2
+- `test/gardeners/the-plan-gardener-settles-a-record-whose-work-merged-elsewhere.test.ts` via root; 1 call(s), unknown 1
+- `test/gardeners/the-plan-gardener-tends-the-ops-catalog.test.ts` via root; 4 call(s), unknown 4
+- `test/gardeners/the-queue-judge-re-ranks-queued-tasks-by-measured-cost-of-delay.test.ts` via stateDir; 4 call(s), tmp 4
+- `test/gardeners/the-scout-does-not-file-a-normal-wait-as-a-failure.test.ts` via dir; 1 call(s), unknown 1
+- `test/gardeners/the-selector-gardener-lands-recorded-edges-itself.test.ts` via root; 4 call(s), tmp 4
+- `test/gardeners/with-no-operator-list-an-admin-is-the-operator-and-fleet-text-is-not.test.ts` via root; 1 call(s), unknown 1
+- `test/gh-read-cadence-floor.test.ts` via stamp; 1 call(s), tmp 1
+- `test/git-config-lock-contention.test.ts` via root; 10 call(s), unknown 10
+- `test/git-fixture-gc-hygiene.test.ts` via root; 3 call(s), tmp 3
+- `test/github-event-sweep-wake.test.ts` via home, path, root; 29 call(s), tmp 29
+- `test/github-posture.test.ts` via dir; 1 call(s), tmp 1
+- `test/github-transport.test.ts` via configRoot, home; 5 call(s), tmp 5
+- `test/github/a-cli-gh-read-floor-follows-the-measured-secondary-limit.test.ts` via dir; 2 call(s), tmp 2
+- `test/github/a-configuration-not-found-wait-whose-fresh-read-cleared-re-runs-the-producer.test.ts` via ledgerPath; 1 call(s), tmp 1
+- `test/github/a-daemon-sync-github-read-never-sleeps-on-its-loop.test.ts` via root; 2 call(s), tmp 2
+- `test/github/a-future-stamped-row-is-not-the-pr-owner-corpus-newest.test.ts` via dir; 4 call(s), unknown 4
+- `test/github/a-held-tasks-pr-is-not-mergeable-until-the-operator-releases-it.test.ts` via body, dir, named, pullFile (+2); 13 call(s), unknown 13
+- `test/github/a-non-retryable-token-refresh-failure-is-logged-once-per-change-and-backs-off.test.ts` via keyPath; 1 call(s), tmp 1
+- `test/github/a-refreshed-passed-pr-holds-its-own-files.test.ts` via dir; 4 call(s), tmp 4
+- `test/github/a-refused-ops-catalog-read-falls-back-to-the-last-good-snapshot.test.ts` via dir; 2 call(s), unknown 2
+- `test/github/a-report-task-gets-the-pull-request-reads-it-names.test.ts` via dir, planPath; 3 call(s), tmp 3
+- `test/github/a-run-child-for-an-ops-task-starts-with-the-parents-verified-ops-blobs.test.ts` via dir, root, state; 2 call(s), unknown 2
+- `test/github/a-run-child-reads-the-instance-registry-its-daemon-read.test.ts` via root; 4 call(s), unknown 4
+- `test/github/an-arm-never-carries-to-an-unreviewed-head.test.ts` via root; 2 call(s), tmp 2
+- `test/github/an-operators-member-reply-on-an-escalation-wakes-the-sweep.test.ts` via root; 3 call(s), unknown 3
+- `test/github/an-ops-blob-seen-once-is-answered-from-the-state-cache-by-its-sha.test.ts` via dir, root; 8 call(s), tmp 5/unknown 3
+- `test/github/an-unarmed-plan-pr-held-by-changes-requested-is-escalated.test.ts` via path; 1 call(s), tmp 1
+- `test/github/broker-child-entry-runs-without-a-loader.test.ts` via dir; 1 call(s), unknown 1
+- `test/github/codex-reads-as-the-same-github-user-around-the-broker.test.ts` via dir; 2 call(s), unknown 2
+- `test/github/daemon-github-reads-share-one-in-process-client.test.ts` via dir; 1 call(s), unknown 1
+- `test/github/every-gh-rule-judges-the-argv-gh-receives.test.ts` via dir; 3 call(s), unknown 3
+- `test/github/every-mac-session-reads-github-through-one-broker.test.ts` via cache, dir; 7 call(s), unknown 7
+- `test/github/one-write-rule-for-every-gh-path.test.ts` via dir, mutationFile; 5 call(s), unknown 5
+- `test/github/pr-owner-streaming.test.ts` via dir, scratchRoot; 27 call(s), unknown 24/tmp 3
+- `test/github/run-children-and-serve-read-within-the-installation-share.test.ts` via root; 4 call(s), unknown 4
+- `test/github/the-broker-keys-a-read-on-its-upstream-request.test.ts` via cwd; 3 call(s), unknown 3
+- `test/hand-run-census.test.ts` via dir, home; 12 call(s), tmp 12
+- `test/headroom-park-ceiling.test.ts` via f; 1 call(s), unknown 1
+- `test/headroom-reserve.test.ts` via dir; 1 call(s), tmp 1
+- `test/headroom-sdk-source.test.ts` via root; 34 call(s), tmp 34
+- `test/heartbeat-rows-do-not-exhaust-the-case-file.test.ts` via dir; 7 call(s), unknown 7
+- `test/heavy-build-reservation.test.ts` via dir, path; 4 call(s), unknown 4
+- `test/heavy-ready-deadline.test.ts` via dir; 3 call(s), unknown 3
+- `test/helpers/expiring-budget-dispatch-suite.ts` via dir, root; 8 call(s), unknown 8
+- `test/helpers/gh-shim.ts` via dir; 4 call(s), tmp 4
+- `test/helpers/host-cleanup-fixture.ts` via port; 1 call(s), unknown 1
+- `test/helpers/proof-runner-checkout.ts` via cwd; 1 call(s), unknown 1
+- `test/host-resource-heartbeat-read-runs-git-off-the-loop.test.ts` via bin; 2 call(s), unknown 2
+- `test/host-root-disk-janitor.test.ts` via dirty, fresh, lock, old (+1); 10 call(s), unknown 10
+- `test/host-unit-drift-converges-on-the-watchdog-tick.test.ts` via bin; 1 call(s), unknown 1
+- `test/host-units-install.test.ts` via cleanup, dropin, fake, launcher (+4); 67 call(s), tmp 66/unknown 1
+- `test/host-update-reclaim.test.ts` via base, dir, mutant; 9 call(s), tmp 9
+- `test/human-gate-classification.test.ts` via root; 2 call(s), unknown 2
+- `test/human-gate-feedback.test.ts` via ledgerDir, root; 9 call(s), unknown 9
+- `test/human-gate-surface-counts.test.ts` via root; 2 call(s), unknown 2
+- `test/human-handoff-closure.test.ts` via ledgerPath, root; 4 call(s), tmp 4
+- `test/human-handoff-ownership.test.ts` via root; 2 call(s), tmp 2
+- `test/identities-survive-a-macos-hostname-drift.test.ts` via dir; 7 call(s), unknown 7
+- `test/idle-capacity-behind-a-hold-is-an-incident.test.ts` via state, stateDir; 6 call(s), unknown 6
+- `test/idle-lane-minutes-survive-a-daemon-restart.test.ts` via dir; 4 call(s), tmp 4
+- `test/image-drift.test.ts` via dir; 5 call(s), tmp 5
+- `test/implement-dispatch-holds-on-low-host-memory.test.ts` via dir, planPath, root; 6 call(s), tmp 6
+- `test/implement-role-sentence.test.ts` via p; 1 call(s), tmp 1
+- `test/inbox-approve.test.ts` via dir; 5 call(s), unknown 5
+- `test/inbox-registry-atomic.test.ts` via registryPath; 1 call(s), unknown 1
+- `test/inbox-thread-view.test.ts` via root; 4 call(s), unknown 4
+- `test/inbox/a-cli-control-verb-counts-as-an-intervention-only-when-it-ran.test.ts` via home; 1 call(s), unknown 1
+- `test/inbox/a-daemon-that-dies-on-an-uncaught-exception-names-it-in-its-crash-row.test.ts` via dir; 3 call(s), unknown 3
+- `test/inbox/a-draft-path-check-lists-the-base-once-per-commit.test.ts` via root; 4 call(s), unknown 4
+- `test/inbox/a-drafted-proof-names-a-test-the-task-adds.test.ts` via root; 2 call(s), unknown 2
+- `test/inbox/a-fleet-escalation-files-into-the-private-ops-repo.test.ts` via root; 5 call(s), tmp 5
+- `test/inbox/a-landing-reads-main-again-before-it-releases-an-id.test.ts` via root; 2 call(s), tmp 2
+- `test/inbox/a-registry-update-rereads-only-changed-proposal-shards.test.ts` via registryPath; 1 call(s), unknown 1
+- `test/inbox/a-restart-reads-only-the-archives-it-has-not-seen.test.ts` via next; 3 call(s), unknown 3
+- `test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts` via dir, ledgerPath, store; 7 call(s), unknown 7
+- `test/inbox/a-spooled-alert-is-drained-on-its-own-timer.test.ts` via dir; 1 call(s), unknown 1
+- `test/inbox/a-target-without-a-policy-file-triages-in-shadow.test.ts` via root; 2 call(s), unknown 2
+- `test/inbox/a-task-start-reads-an-old-archive-once-for-its-pages.test.ts` via next; 2 call(s), unknown 2
+- `test/inbox/a-triage-outcome-that-files-no-task-lands-through-the-feedback-landing.test.ts` via bare; 1 call(s), unknown 1
+- `test/inbox/an-escalation-opens-with-what-is-needed-in-plain-words.test.ts` via directory, root; 8 call(s), tmp 8
+- `test/inbox/an-ops-filed-tasks-escalation-counts-on-its-own-task-row.test.ts` via path, state; 3 call(s), unknown 3
+- `test/inbox/followup-publication-commit.test.ts` via root; 2 call(s), unknown 2
+- `test/inbox/improvement-thread.test.ts` via ledgerPath, lockPath, nativeRegistry, planPath (+2); 25 call(s), unknown 25
+- `test/inbox/serve-spawns-nothing-synchronous-for-inbox-anchors-and-registry-locks.test.ts` via root; 10 call(s), unknown 10
+- `test/inbox/the-escalation-answer-walk-reads-only-issues-with-a-new-or-edited-comment.test.ts` via dir; 6 call(s), unknown 6
+- `test/inbox/the-inbox-gardener-mode-is-a-durable-host-setting.test.ts` via dir; 7 call(s), unknown 7
+- `test/inbox/the-operator-agent-rows-view-moves-only-with-panel-facts.test.ts` via dir; 5 call(s), unknown 5
+- `test/inbox/the-site-container-memory-ceiling-takes-an-operator-override.test.ts` via dir; 3 call(s), unknown 3
+- `test/incident-checks-read-only-their-inputs.test.ts` via path; 11 call(s), unknown 11
+- `test/incident-events.test.ts` via planPath; 1 call(s), unknown 1
+- `test/incident-lifecycle.test.ts` via dir; 3 call(s), unknown 3
+- `test/inflight-contention-does-not-durably-block.test.ts` via inflightDir; 3 call(s), tmp 3
+- `test/inflight-liveness-anchor.test.ts` via root; 3 call(s), tmp 3
+- `test/inflight-lock.test.ts` via dir; 14 call(s), unknown 14
+- `test/inflight-sweep-rung.test.ts` via root; 3 call(s), unknown 3
+- `test/infra/a-completed-child-entry-build-survives-a-competing-publisher.test.ts` via root; 8 call(s), tmp 8
+- `test/infra/a-deleted-fixture-trees-source-map-never-costs-the-run-its-lcov.test.ts` via dir; 5 call(s), tmp 5
+- `test/infra/a-shifted-clock-refuses-to-run-without-test-isolation.test.ts` via home; 3 call(s), tmp 3
+- `test/infra/a-short-disk-runs-every-cleanup-by-itself.test.ts` via last, lock; 3 call(s), unknown 2/tmp 1
+- `test/infra/a-suite-that-runs-a-linux-host-script-on-a-mac-gets-the-linux-command-contract.test.ts` via dir; 4 call(s), unknown 4
+- `test/infra/a-temp-dir-holding-a-read-only-tree-is-removed-and-never-replaces-its-result.test.ts` via seed; 1 call(s), unknown 1
+- `test/infra/a-test-never-reads-a-host-switch-under-etc-remudero.test.ts` via own, root; 11 call(s), unknown 11
+- `test/infra/an-owned-tree-with-an-unreadable-folder-is-still-removed.test.ts` via folder; 1 call(s), unknown 1
+- `test/infra/bounded-file-tail.test.ts` via dir; 13 call(s), tmp 13
+- `test/infra/code-health-contract.test.ts` via dir; 7 call(s), unknown 7
+- `test/infra/making-an-owned-tree-writable-never-follows-a-swapped-in-symlink.test.ts` via seed; 2 call(s), unknown 2
+- `test/infra/on-macos-an-unreadable-temp-folder-is-removed-without-a-sync-spawn.test.ts` via folder; 3 call(s), unknown 3
+- `test/infra/product-build.test.ts` via checkout, registryPath, root, state; 7 call(s), unknown 7
+- `test/infra/product-intents.test.ts` via root; 1 call(s), unknown 1
+- `test/infra/product-research.test.ts` via pending; 1 call(s), unknown 1
+- `test/infra/product-runner-config-preview.test.ts` via root; 1 call(s), unknown 1
+- `test/infra/the-beat-publishes-each-containers-cpu-and-host-cpu-pressure.test.ts` via procStat; 1 call(s), unknown 1
+- `test/infra/the-deny-floor-routes-only-an-actual-gh-invocation.test.ts` via c; 4 call(s), tmp 4
+- `test/infra/the-host-cleanup-log-is-rotated.test.ts` via log; 4 call(s), unknown 4
+- `test/infra/workspace-usage-external-scratch.test.ts` via workspace; 1 call(s), unknown 1
+- `test/init.test.ts` via p; 3 call(s), unknown 3
+- `test/install-checkout-command.test.ts` via installRoot; 1 call(s), tmp 1
+- `test/install-root.test.ts` via installDir, target; 5 call(s), tmp 5
+- `test/install-symlink-refusal.test.ts` via repo, target; 20 call(s), tmp 20
+- `test/instance-inbox-contract.test.ts` via base; 6 call(s), unknown 6
+- `test/instance-scoped-operator-answer.test.ts` via base; 5 call(s), unknown 5
+- `test/instances-share-a-credential-not-a-state-directory.test.ts` via registry; 1 call(s), unknown 1
+- `test/intake-triggers-read-their-own-depth.test.ts` via root; 9 call(s), unknown 9
+- `test/judge-verdicts-are-corrected-by-a-human-sample.test.ts` via dir; 3 call(s), tmp 3
+- `test/latch-rows-see-a-ref-backed-hold.test.ts` via root; 4 call(s), unknown 4
+- `test/learning/a-finding-chain-runs-from-finding-to-task-to-merge-to-recurrence.test.ts` via root; 5 call(s), tmp 5
+- `test/learning/a-learning-that-hurts-is-proposed-for-retirement.test.ts` via root, stateDir; 17 call(s), unknown 17
+- `test/learning/a-retro-checks-only-the-suites-that-read-its-files.test.ts` via list; 1 call(s), unknown 1
+- `test/learning/a-skill-that-costs-more-than-it-saves-stops-being-offered.test.ts` via root; 6 call(s), unknown 6
+- `test/learning/a-stale-skill-retirement-is-withdrawn-not-approved.test.ts` via registryPath, root; 12 call(s), unknown 12
+- `test/learning/a-withheld-arm-is-drawn-per-task.test.ts` via root; 3 call(s), unknown 3
+- `test/learnings-assert-check.test.ts` via dir; 4 call(s), unknown 4
+- `test/learnings-commons.test.ts` via dir, globalDir, home, projectDir; 11 call(s), unknown 11
+- `test/learnings-index.test.ts` via dir; 1 call(s), tmp 1
+- `test/learnings-layers.test.ts` via dir, globalDir, path, projectDir (+1); 20 call(s), unknown 20
+- `test/learnings-provenance-gates.test.ts` via root; 5 call(s), tmp 5
+- `test/learnings-v2.test.ts` via path; 7 call(s), unknown 7
+- `test/learnings.test.ts` via dir, path; 8 call(s), unknown 1/tmp 7
+- `test/ledger-corpus-both-forms.test.ts` via dir; 18 call(s), tmp 18
+- `test/ledger-grep-unclassified.test.ts` via dir; 29 call(s), unknown 29
+- `test/ledger-grep.test.ts` via dir, home; 16 call(s), unknown 14/tmp 2
+- `test/ledger-host-identity.test.ts` via dir; 3 call(s), unknown 3
+- `test/ledger-projector.test.ts` via ledgerDir, stateDir; 50 call(s), unknown 50
+- `test/ledger-repo-scope.test.ts` via dir; 5 call(s), tmp 5
+- `test/ledger-rotation-memo.test.ts` via corrupt, path; 4 call(s), unknown 4
+- `test/ledger-rotation.test.ts` via droppedPath, ledgerPath; 21 call(s), unknown 21
+- `test/ledger-union.test.ts` via dir; 63 call(s), unknown 63
+- `test/ledger/a-compaction-pass-merges-past-an-unpairable-archive.test.ts` via dir; 2 call(s), unknown 2
+- `test/ledger/a-compaction-pass-that-found-nothing-waits-for-the-corpus-to-change.test.ts` via dir; 5 call(s), unknown 5
+- `test/ledger/a-compaction-rewrite-is-priced-against-the-digests-it-voids.test.ts` via dir; 1 call(s), unknown 1
+- `test/ledger/a-log-request-is-answered-with-counts-and-never-rows.test.ts` via dir; 2 call(s), unknown 2
+- `test/ledger/a-stopped-watchdog-pass-keeps-the-archives-it-read.test.ts` via dir; 9 call(s), tmp 9
+- `test/ledger/a-worker-reports-the-tool-friction-it-hit.test.ts` via path; 2 call(s), unknown 2
+- `test/ledger/an-old-head-handoff-cannot-own-a-new-head-fix-seed.test.ts` via dir, ledgerPath; 5 call(s), tmp 5
+- `test/ledger/an-ops-dispatch-hold-names-its-record-and-stays-in-the-live-ledger.test.ts` via dir; 3 call(s), tmp 3
+- `test/ledger/ledger-exact-dedupe.test.ts` via dir; 7 call(s), tmp 7
+- `test/ledger/light-pass-merge-budget-uses-measured-interval.test.ts` via ledger; 1 call(s), unknown 1
+- `test/ledger/sync-keyed-ledger-read-counts-torn-rows-and-honours-requirearchives.test.ts` via file, skipped; 4 call(s), unknown 4
+- `test/ledger/the-compaction-rung-does-not-refire-a-declined-pass.test.ts` via dir; 4 call(s), unknown 4
+- `test/ledger/the-daemon-loop-reads-ledger-history-the-plan-and-bundle-currency-without-blocking.test.ts` via ledgerPath, root; 21 call(s), unknown 21
+- `test/ledger/the-daily-case-file-script-builds-a-snapshot-end-to-end.test.ts` via repo; 2 call(s), unknown 2
+- `test/ledger/the-paid-reviewer-replay-scores-gpt-6-2-sol-against-gpt-6-1-sol.test.ts` via protocolFile; 1 call(s), unknown 1
+- `test/ledger/the-union-reader-names-the-cold-archives-it-did-not-read.test.ts` via dir; 9 call(s), unknown 9
+- `test/light-pass-ci-idle.test.ts` via dir; 6 call(s), tmp 6
+- `test/lint-plan-merge-evidence.test.ts` via dir; 7 call(s), tmp 7
+- `test/live-analytics-cache.test.ts` via root; 2 call(s), tmp 2
+- `test/live-write-guard-command-sites.test.ts` via home, repo, root, seed (+1); 41 call(s), tmp 41
+- `test/live-write-guard-leaves.test.ts` via dir; 4 call(s), tmp 4
+- `test/local-diff-coverage-writes-its-raw-v8-output-off-the-checkout.test.ts` via rawPath; 1 call(s), unknown 1
+- `test/lock-reclaim-race.test.ts` via lockPath; 13 call(s), unknown 13
+- `test/mac-cache-scan-progress.test.ts` via dir, workspace; 8 call(s), unknown 8
+- `test/mac-generated-cache-safety.test.ts` via modules; 4 call(s), unknown 4
+- `test/mac-janitor-dependency-health.test.ts` via deploy, root; 4 call(s), unknown 1/tmp 3
+- `test/main-builds-the-test-impact-map-the-shadow-arm-reads.test.ts` via cwd, dir, temp; 9 call(s), tmp 9
+- `test/main-health-event-wake.test.ts` via root; 5 call(s), tmp 5
+- `test/main-health-wiring.test.ts` via root; 1 call(s), tmp 1
+- `test/main-plan-load-guard.test.ts` via dir; 6 call(s), unknown 6
+- `test/manual-completion-assertion.test.ts` via dir; 1 call(s), tmp 1
+- `test/many-gardener-receipts-fit-a-bounded-cost-summary.test.ts` via archive; 1 call(s), unknown 1
+- `test/measurement-cadence-production-wiring.test.ts` via root; 6 call(s), tmp 6
+- `test/measurement-cadence.test.ts` via dir, root; 24 call(s), tmp 12/unknown 12
+- `test/memory/a-finished-reservations-incomplete-walk-hold-ends-once-its-tree-is-verified-gone.test.ts` via root; 2 call(s), tmp 2
+- `test/memory/a-mount-sweep-rebuild-parses-only-new-rotations.test.ts` via dir; 2 call(s), unknown 2
+- `test/memory/a-running-typecheck-is-charged-to-the-host-memory-projection.test.ts` via foreign; 1 call(s), unknown 1
+- `test/memory/a-waiting-merge-check-keeps-its-place-for-memory.test.ts` via dir; 1 call(s), unknown 1
+- `test/memory/another-daemons-published-samples-replace-its-unmeasured-growth-allowance.test.ts` via dir; 1 call(s), unknown 1
+- `test/memory/each-instance-publishes-a-flow-snapshot-of-its-open-pull-requests-by-stage.test.ts` via root, state; 2 call(s), tmp 2
+- `test/memory/near-limit-heap-telemetry-is-kept-per-boot.test.ts` via path; 2 call(s), unknown 2
+- `test/memory/the-fix-class-learns-from-concurrent-peaks.test.ts` via dir; 8 call(s), tmp 8
+- `test/memory/the-mount-sweep-child-reads-archived-rotations-from-their-digests.test.ts` via dir; 2 call(s), unknown 2
+- `test/merge-credit-scan-memoizes-rotations.test.ts` via dir; 10 call(s), unknown 10
+- `test/merge-lcov.test.ts` via compact, dir, file, original (+4); 67 call(s), unknown 9/tmp 58
+- `test/merge-probe.test.ts` via repo; 5 call(s), tmp 5
+- `test/mint-open-pr-surface-is-rest.test.ts` via dir; 20 call(s), unknown 20
+- `test/mint-refuses-an-uncorroborated-ceiling.test.ts` via dir, planPath; 9 call(s), unknown 2/tmp 7
+- `test/mkdtemp-callsite-check.test.ts` via root; 3 call(s), tmp 3
+- `test/model-canary-command.test.ts` via dir; 5 call(s), tmp 5
+- `test/model-canary-input.test.ts` via dir, input; 10 call(s), tmp 10
+- `test/model-canary-owner.test.ts` via dir; 3 call(s), tmp 3
+- `test/mount-headroom-sweep.test.ts` via dir; 15 call(s), unknown 15
+- `test/multi-instance-daemon-lifecycle-registry.test.ts` via registry; 1 call(s), unknown 1
+- `test/mutation-gate-verdict-emission.test.ts` via root; 1 call(s), unknown 1
+- `test/mutation-per-file-runner.test.ts` via dir; 3 call(s), tmp 3
+- `test/nav-badge-from-the-read-model.test.ts` via root; 3 call(s), unknown 3
+- `test/needs-you-says-when-the-now-view-is-switched-off.test.ts` via dir; 4 call(s), unknown 4
+- `test/negative-reachability-ratchet.test.ts` via dir; 22 call(s), unknown 22
+- `test/new-work-is-ordered-by-cost-of-delay.test.ts` via root; 1 call(s), unknown 1
+- `test/next-task-id-history.test.ts` via root; 9 call(s), unknown 9
+- `test/next-task-id-waits-for-the-shared-read-floor.test.ts` via dir; 4 call(s), tmp 4
+- `test/no-garden-pass-runs-on-a-sync-driver-beside-the-async-port.test.ts` via root; 1 call(s), unknown 1
+- `test/no-pr-followups-harvested.test.ts` via fakeBinDir; 1 call(s), unknown 1
+- `test/no-test-fixture-state-lands-under-the-real-scratch-root.test.ts` via state; 2 call(s), unknown 2
+- `test/now-decisions-ledger-starts-warm.test.ts` via digest; 1 call(s), unknown 1
+- `test/now-view-bounded-steps.test.ts` via ledgerDir; 1 call(s), unknown 1
+- `test/now-view-parses-the-board-snapshot-once.test.ts` via path; 3 call(s), unknown 3
+- `test/now-view.test.ts` via path, planPath, root; 13 call(s), unknown 13
+- `test/npm-run-typecheck-is-incremental-and-slotted.test.ts` via slots; 2 call(s), tmp 2
+- `test/object-reaper-rung-wiring.test.ts` via repoDir; 1 call(s), tmp 1
+- `test/observed-scope-wiring.test.ts` via dir; 2 call(s), tmp 2
+- `test/onboard-inventory.test.ts` via targetDir; 6 call(s), unknown 6
+- `test/onboard-recon.test.ts` via targetDir; 4 call(s), unknown 4
+- `test/onboard-session.test.ts` via targetDir; 2 call(s), unknown 2
+- `test/onboard-synthesize.test.ts` via dir, targetDir; 13 call(s), unknown 13
+- `test/onboarding-golive.test.ts` via dir, path, stateBase; 13 call(s), unknown 13
+- `test/one-bad-plan-shard-never-takes-the-daemon-down.test.ts` via path; 3 call(s), unknown 3
+- `test/one-effect-surface-has-one-recorded-list.test.ts` via root; 2 call(s), tmp 2
+- `test/one-fetch-and-one-plan-load-per-tick.test.ts` via root; 2 call(s), tmp 2
+- `test/one-parsed-plan-per-thread.test.ts` via path; 1 call(s), unknown 1
+- `test/one-registry-for-the-fleet.test.ts` via dir, path, replacement, selected; 33 call(s), unknown 33
+- `test/one-reviewer-judges-a-pr-across-every-host.test.ts` via root; 2 call(s), tmp 2
+- `test/one-shot-disk-reclaim-rung.test.ts` via ledgerFile, rotationFile; 5 call(s), unknown 5
+- `test/one-test-failing-across-unrelated-prs-is-filed-as-a-flake-incident.test.ts` via root; 3 call(s), tmp 3
+- `test/open-build-is-not-credit.test.ts` via planPath; 2 call(s), tmp 2
+- `test/open-pr-id-collision-arms.test.ts` via dir, root; 6 call(s), unknown 4/tmp 2
+- `test/open-pr-liveness-decoration.test.ts` via p; 1 call(s), unknown 1
+- `test/open-pr-views-read-github-and-git-off-the-loop.test.ts` via path; 1 call(s), unknown 1
+- `test/open-prs-rest.test.ts` via ledgerPath, lp, root; 4 call(s), tmp 3/unknown 1
+- `test/openweight-probe.test.ts` via promptFile; 2 call(s), tmp 2
+- `test/operator-agent-action-route.test.ts` via root; 3 call(s), tmp 3
+- `test/operator-agent-reads-are-memoized.test.ts` via path, root; 7 call(s), unknown 3/tmp 4
+- `test/operator-attention-census.test.ts` via root; 9 call(s), tmp 9
+- `test/operator-dirt-drill.test.ts` via file, outside, root; 20 call(s), tmp 20
+- `test/operator-macros-are-generated.test.ts` via root; 11 call(s), tmp 11
+- `test/operator-notes.test.ts` via root; 1 call(s), unknown 1
+- `test/operator-sync.test.ts` via root; 18 call(s), tmp 18
+- `test/ops-alert-cadence.test.ts` via dir; 9 call(s), tmp 9
+- `test/ops.test.ts` via root; 1 call(s), unknown 1
+- `test/opus-takes-high-risk-and-design-work-on-subscription-only.test.ts` via root; 7 call(s), unknown 7
+- `test/owned-run-cgroup.test.ts` via dir; 2 call(s), tmp 2
+- `test/owned-run-kernel-contract.test.ts` via mapped; 1 call(s), unknown 1
+- `test/owner-dispatch-threading.test.ts` via fakeBinDir, planPath, root; 6 call(s), unknown 1/tmp 5
+- `test/paid-spend-per-merged-pr-is-recorded-daily.test.ts` via ledger, root; 11 call(s), tmp 11
+- `test/panel-actions.test.ts` via planPath, root; 3 call(s), tmp 3
+- `test/panel-graph.test.ts` via planPath, root; 19 call(s), unknown 19
+- `test/panel-skill-run.test.ts` via planPath; 1 call(s), unknown 1
+- `test/parallel-dispatch.test.ts` via dir; 1 call(s), tmp 1
+- `test/pause-hold-is-attributable.test.ts` via root; 1 call(s), unknown 1
+- `test/plan-architect.test.ts` via d, dir; 6 call(s), unknown 6
+- `test/plan-index.test.ts` via source, tmp; 17 call(s), tmp 17
+- `test/plan-lane-mint.test.ts` via dir, home; 6 call(s), tmp 6
+- `test/plan-only-carve-out-reachable.test.ts` via dir; 5 call(s), tmp 5
+- `test/plan-reconcile-fails-loud-when-its-github-read-fails.test.ts` via root; 6 call(s), tmp 6
+- `test/plan-reconcile-names-the-tasks-yaml-records-it-cannot-flip.test.ts` via dir; 6 call(s), tmp 6
+- `test/plan-resequence-pr-invalidation-wiring.test.ts` via root; 2 call(s), tmp 2
+- `test/plan-sharding.test.ts` via dir, planPath, shardDir; 16 call(s), tmp 16
+- `test/plan-view.test.ts` via planPath; 2 call(s), unknown 2
+- `test/plan/a-campaign-fans-one-spec-out-into-one-task-per-managed-repo.test.ts` via path; 1 call(s), unknown 1
+- `test/plan/a-filed-tasks-self-lint-blocks-what-its-plan-pr-gate-blocks.test.ts` via root; 3 call(s), unknown 3
+- `test/plan/a-non-interactive-planner-opens-its-pr-through-a-scoped-write-token.test.ts` via dir, root; 5 call(s), tmp 5
+- `test/plan/a-non-interactive-planner-pushes-through-the-host-credential-helper.test.ts` via dir, home; 8 call(s), unknown 8
+- `test/plan/a-plan-pr-amending-an-existing-shard-carries-a-runnable-proof.test.ts` via dir; 7 call(s), tmp 7
+- `test/plan/a-review-findings-landing-never-loses-findings-to-a-concurrent-landing.test.ts` via lock; 4 call(s), unknown 4
+- `test/plan/a-shard-main-moved-out-after-the-branch-was-cut-is-not-added-by-it.test.ts` via root; 3 call(s), unknown 3
+- `test/plan/an-answer-posted-through-the-console-releases-the-held-task.test.ts` via daemonRoot, ledgerDir, ledgerPath, root (+2); 23 call(s), unknown 23
+- `test/plan/an-inbox-draft-reads-its-plan-once-and-never-re-parses-it.test.ts` via path; 2 call(s), unknown 2
+- `test/plan/an-ops-catalog-read-yields-between-blob-reads.test.ts` via root; 1 call(s), tmp 1
+- `test/plan/one-lookup-finds-a-task-by-id-in-the-public-plan-or-the-ops-catalog.test.ts` via root; 4 call(s), tmp 4
+- `test/plan/plan-task-migration-preview-current-ownership.test.ts` via response; 1 call(s), unknown 1
+- `test/plan/product-case-managed-checkout.test.ts` via path; 1 call(s), unknown 1
+- `test/plan/product-plan-verification.test.ts` via root; 1 call(s), unknown 1
+- `test/plan/the-machine-filing-judge-saves-each-ruling-as-it-is-made.test.ts` via root; 2 call(s), tmp 2
+- `test/plan/the-plan-task-move-janitor-runs-one-move-per-converged-tick.test.ts` via answer; 1 call(s), unknown 1
+- `test/policy.test.ts` via dir, path, root; 28 call(s), tmp 25/unknown 3
+- `test/pr-action-request.test.ts` via root; 1 call(s), tmp 1
+- `test/pr-create-rest-transport.test.ts` via dir; 13 call(s), unknown 13
+- `test/pr-owner-reads-the-live-claim.test.ts` via dir; 9 call(s), unknown 9
+- `test/pre-push-identity-transition.test.ts` via dir; 1 call(s), unknown 1
+- `test/preexisting-proof-hits-wiring.test.ts` via head; 6 call(s), tmp 6
+- `test/preflight-ci-parity.test.ts` via fixture; 5 call(s), tmp 5
+- `test/prepush-gates-refuse.test.ts` via dir; 5 call(s), unknown 5
+- `test/presence-is-inferred-from-activity.test.ts` via root; 7 call(s), unknown 7
+- `test/prevention-source-evidence.test.ts` via record; 3 call(s), unknown 3
+- `test/probe-turn-observability.test.ts` via dir; 1 call(s), tmp 1
+- `test/producer-completeness.test.ts` via dir; 5 call(s), tmp 5
+- `test/proof-debt-becomes-a-proposal.test.ts` via root; 12 call(s), unknown 12
+- `test/proof-file-read.test.ts` via path; 1 call(s), unknown 1
+- `test/proof-grep-safety.test.ts` via dir, file; 6 call(s), tmp 6
+- `test/proof-priming-never-installs-into-the-callers-checkout.test.ts` via dir; 2 call(s), unknown 2
+- `test/proof-queue-audit.test.ts` via cwd, dir; 12 call(s), tmp 12
+- `test/protection-read-failure-is-named.test.ts` via dir; 2 call(s), tmp 2
+- `test/provider-routing-console-controls.test.ts` via planPath, root; 3 call(s), tmp 3
+- `test/provider-routing-console.test.ts` via planPath, root; 3 call(s), tmp 3
+- `test/prune-liveness.test.ts` via bin, entryPath, home, root; 19 call(s), tmp 19
+- `test/pure-test-files-share-one-process.test.ts` via root; 1 call(s), unknown 1
+- `test/queue-governor.test.ts` via dir, ledgerPath, planPath, root; 10 call(s), unknown 8/tmp 2
+- `test/queue-head-breaker-refusal-reaches-the-rendered-board.test.ts` via ledgerPath; 1 call(s), unknown 1
+- `test/queue-head-dispatch-parity.test.ts` via ledgerPath; 1 call(s), unknown 1
+- `test/queue-starvation.test.ts` via dir; 1 call(s), tmp 1
+- `test/quota-exhaustion-escalation.test.ts` via dir; 1 call(s), tmp 1
+- `test/rate-limit-reading-provenance.test.ts` via dir; 1 call(s), tmp 1
+- `test/ratification-pin.test.ts` via dir; 5 call(s), tmp 5
+- `test/read-failed-not-attempted.test.ts` via ledgerPath; 1 call(s), unknown 1
+- `test/read-map-descriptors-are-lifecycle-bound.test.ts` via root; 8 call(s), unknown 8
+- `test/read-map-unobserved-descendants.test.ts` via root; 6 call(s), unknown 6
+- `test/read-model-cli.test.ts` via stateDir; 7 call(s), unknown 7
+- `test/read-model-consistency.test.ts` via dir; 5 call(s), unknown 5
+- `test/read-model-db.test.ts` via dir; 5 call(s), unknown 5
+- `test/read-model-oracle-never-blocks-projection.test.ts` via dir, ledgerDir, path; 8 call(s), unknown 8
+- `test/read-model-worker.test.ts` via ledgerDir, path, planPath, root (+2); 33 call(s), unknown 33
+- `test/reap-cadence.test.ts` via scratch; 2 call(s), tmp 2
+- `test/recent-projection.test.ts` via live; 2 call(s), unknown 2
+- `test/recon-artifact-reuse.test.ts` via fakeBinDir, p, root; 14 call(s), tmp 13/unknown 1
+- `test/recon-degrade.test.ts` via fakeBinDir; 1 call(s), unknown 1
+- `test/recon-mount-routing.test.ts` via dir; 2 call(s), unknown 2
+- `test/recycle-capture-falls-back-to-the-shell.test.ts` via dir; 1 call(s), unknown 1
+- `test/recycle-container.test.ts` via base, broadPath, dir, env (+10); 58 call(s), tmp 41/unknown 17
+- `test/red-quality-gate-producer.test.ts` via path; 1 call(s), unknown 1
+- `test/reexec-forwards-signals.test.ts` via scriptPath; 1 call(s), unknown 1
+- `test/relay-connect-command.test.ts` via home; 2 call(s), tmp 2
+- `test/relint-loop.test.ts` via root; 20 call(s), unknown 20
+- `test/repo-dashboard-route.test.ts` via registryPath, root; 6 call(s), unknown 6
+- `test/repo-dashboard-telemetry.test.ts` via ledgerPath, root; 12 call(s), unknown 12
+- `test/repo-root-identity.test.ts` via outside; 4 call(s), tmp 4
+- `test/repo-settings-report-their-effective-values.test.ts` via root; 3 call(s), unknown 3
+- `test/repo-summary.test.ts` via live; 4 call(s), unknown 4
+- `test/report-commands-case-file.test.ts` via stateDir; 5 call(s), tmp 5
+- `test/report-commands.test.ts` via projectDir, root; 6 call(s), unknown 6
+- `test/repositories-from-the-read-model.test.ts` via consolePlan, dir, live, root; 17 call(s), unknown 17
+- `test/repository-flow-cached-wiring.test.ts` via root; 4 call(s), unknown 4
+- `test/repository-maintenance-controller.test.ts` via statePath; 3 call(s), unknown 3
+- `test/resolve-owner-repo-names-its-failure.test.ts` via dir; 8 call(s), unknown 8
+- `test/resolver-divergence-detector.test.ts` via root; 1 call(s), unknown 1
+- `test/retro-acceptance-repair.test.ts` via bin; 4 call(s), tmp 4
+- `test/retro-gateway-merged-commits.test.ts` via bin; 4 call(s), tmp 4
+- `test/retro-marker-atomic.test.ts` via dir, plan, root; 9 call(s), tmp 8/unknown 1
+- `test/retro-open-pr-guard.test.ts` via fakeHome, root; 5 call(s), tmp 5
+- `test/retro-preflight-bound-fires-on-a-healthy-run.test.ts` via actor, dir; 7 call(s), unknown 1/tmp 6
+- `test/retro-sweep-ticker.test.ts` via dir; 3 call(s), tmp 3
+- `test/retro.test.ts` via root; 4 call(s), tmp 4
+- `test/review-command-target-repository.test.ts` via dir, root; 12 call(s), tmp 12
+- `test/review-decision-finality.test.ts` via dir; 9 call(s), tmp 9
+- `test/review-engine-revision-rearm.test.ts` via dir; 3 call(s), tmp 3
+- `test/review-finding-evidence.test.ts` via dir; 10 call(s), tmp 10
+- `test/review-orphan-wiring.test.ts` via dir; 3 call(s), tmp 3
+- `test/review-pending-post-degrades.test.ts` via root; 4 call(s), tmp 4
+- `test/review-provider-provenance.test.ts` via root; 5 call(s), tmp 5
+- `test/review-reservation-replay.test.ts` via root; 4 call(s), tmp 4
+- `test/review-reuse-discrimination-outcome.test.ts` via bin, root; 10 call(s), tmp 10
+- `test/review-status-gate.test.ts` via bin; 4 call(s), tmp 4
+- `test/review-status-pending.test.ts` via dir, ledgerPath; 13 call(s), unknown 13
+- `test/review-wires-criteria-at-head.test.ts` via root; 2 call(s), tmp 2
+- `test/review.test.ts` via dir; 8 call(s), tmp 8
+- `test/review/a-base-proof-tree-reuses-an-install-keyed-by-its-lockfile-instead-of-npm-ci.test.ts` via dir, lock, preload, shared; 14 call(s), unknown 14
+- `test/review/a-build-waiting-longer-than-a-green-heads-review-outranks-it-for-the-next-free-worker.test.ts` via dir; 9 call(s), tmp 9
+- `test/review/a-capped-code-review-does-not-post-success.test.ts` via root; 1 call(s), unknown 1
+- `test/review/a-claim-whose-status-says-no-review-is-running-is-taken-over-from-any-machine.test.ts` via root; 1 call(s), unknown 1
+- `test/review/a-closed-reviewer-incident-closes-the-issue-it-was-escalated-on.test.ts` via dir; 2 call(s), unknown 2
+- `test/review/a-codex-reviewer-is-granted-only-a-dependency-folder-it-may-read.test.ts` via root; 2 call(s), tmp 2
+- `test/review/a-dead-owner-proof-holds-only-against-a-live-replacement.test.ts` via dir, ledgerPath, root; 13 call(s), tmp 13
+- `test/review/a-dependabot-arm-withheld-by-an-unreadable-read-is-retried-at-the-same-head.test.ts` via root; 3 call(s), tmp 3
+- `test/review/a-dependabot-head-without-a-review-is-judged-on-the-next-pass.test.ts` via root; 2 call(s), unknown 2
+- `test/review/a-failed-ops-task-review-publishes-its-findings-to-private-ops.test.ts` via root; 2 call(s), unknown 2
+- `test/review/a-finished-review-is-withheld-only-when-the-code-that-judged-it-changed.test.ts` via root; 2 call(s), unknown 2
+- `test/review/a-fresh-proof-seed-retires-the-stores-idle-seeds.test.ts` via dir; 3 call(s), unknown 3
+- `test/review/a-fresh-tree-review-records-why-its-child-exited.test.ts` via root, tree; 5 call(s), unknown 5
+- `test/review/a-fresh-tree-review-reports-its-phases.test.ts` via root; 4 call(s), unknown 4
+- `test/review/a-garden-pass-reads-the-ledger-without-decompressing-an-unchanged-rotation-twice.test.ts` via root; 2 call(s), unknown 2
+- `test/review/a-healed-reviewer-tree-removed-from-disk-is-rebuilt-before-a-review-borrows-it.test.ts` via path; 1 call(s), unknown 1
+- `test/review/a-host-checkout-whose-lockfile-moves-is-re-primed-or-told-how.test.ts` via modules; 2 call(s), unknown 2
+- `test/review/a-live-review-is-paired-with-a-shadow-review-on-the-other-provider.test.ts` via ledgerPath, root; 6 call(s), tmp 6
+- `test/review/a-material-reviewer-code-advance-queues-one-fresh-review.test.ts` via path; 1 call(s), unknown 1
+- `test/review/a-proof-takes-unchanged-sources-from-mains-compiled-store.test.ts` via engine, root, store; 7 call(s), tmp 4/unknown 3
+- `test/review/a-proof-that-fails-only-under-review-load-is-inconclusive.test.ts` via dir, ledgerPath; 14 call(s), tmp 9/unknown 5
+- `test/review/a-pull-request-keeps-the-reviewer-provider-that-judged-its-earlier-heads.test.ts` via dir, ledgerPath; 1 call(s), tmp 1
+- `test/review/a-record-only-review-writes-a-decision-another-host-posts.test.ts` via dir, path; 1 call(s), unknown 1
+- `test/review/a-review-holds-an-inflight-lock-from-claim-to-result.test.ts` via dir; 3 call(s), unknown 3
+- `test/review/a-review-path-change-replays-recorded-reviews.test.ts` via root, stateDir; 18 call(s), tmp 18
+- `test/review/a-review-records-each-proof-execution-and-runs-independent-ones-concurrently.test.ts` via at; 2 call(s), unknown 2
+- `test/review/a-review-run-renews-its-github-credential-before-it-posts.test.ts` via dir, root; 19 call(s), tmp 19
+- `test/review/a-review-runs-from-fresh-code-when-the-reviewer-code-is-behind.test.ts` via root; 4 call(s), unknown 4
+- `test/review/a-review-that-fails-to-start-is-retried-and-does-not-stay-pending.test.ts` via root; 2 call(s), tmp 2
+- `test/review/a-review-the-reclaim-aborted-posts-no-pending-and-stops-its-proofs.test.ts` via dir; 2 call(s), unknown 2
+- `test/review/a-reviewer-regression-heals-itself.test.ts` via broken, dir, ledgerPath, stateDir; 14 call(s), unknown 14
+- `test/review/a-reviewer-regression-incident-is-raised-once-and-retires-when-its-blamed-code-no-longer-runs.test.ts` via dir; 1 call(s), unknown 1
+- `test/review/a-reviewer-run-past-its-models-observed-duration-tail-becomes-a-withheld-verdict.test.ts` via dir, ledgerPath; 8 call(s), tmp 8
+- `test/review/a-reviewer-that-could-not-inspect-is-cannot-evaluate-not-a-fail.test.ts` via dir; 4 call(s), tmp 4
+- `test/review/a-running-review-is-counted-once-against-the-host-worker-budget.test.ts` via root; 2 call(s), tmp 2
+- `test/review/a-semantic-reviewer-cannot-delete-its-own-review-root.test.ts` via root; 2 call(s), tmp 2
+- `test/review/a-stopped-review-of-a-private-task-is-retried-on-the-next-pass.test.ts` via root; 1 call(s), unknown 1
+- `test/review/a-synthetic-task-promise-is-read-from-its-sealed-record.test.ts` via stateDir; 2 call(s), unknown 2
+- `test/review/a-title-is-searched-in-every-test-folder-of-a-product.test.ts` via dir; 3 call(s), unknown 3
+- `test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts` via other, stateDir; 3 call(s), unknown 3
+- `test/review/a-vitest-proof-title-is-matched-literally.test.ts` via dir; 1 call(s), unknown 1
+- `test/review/acceptance-author-gate-canonical-task-scope.test.ts` via path; 3 call(s), unknown 3
+- `test/review/add-a-grep-absent-proof-form-so-a-removal-only-revert-has-a-discriminati.test.ts` via dir; 3 call(s), unknown 3
+- `test/review/an-artifact-pull-waits-for-a-completed-workflow-run.test.ts` via root; 2 call(s), unknown 2
+- `test/review/an-in-process-review-builds-its-base-proof-off-the-loop.test.ts` via dir; 1 call(s), tmp 1
+- `test/review/an-ops-tasks-diff-outside-its-declared-files-is-refused-like-a-public-tasks.test.ts` via event; 1 call(s), unknown 1
+- `test/review/an-unbacked-body-guard-is-refused-at-author-time.test.ts` via root; 6 call(s), unknown 6
+- `test/review/evidence-storage.test.ts` via dir, home; 20 call(s), unknown 20
+- `test/review/review-reasons-are-mirrored-to-the-ops-repo.test.ts` via dir; 4 call(s), tmp 4
+- `test/review/review-width-and-fix-admission-take-their-flow-allocation-shares-when-enforced.test.ts` via settled; 2 call(s), unknown 2
+- `test/review/reviewer-health-judges-fail-rates-per-evaluator-model.test.ts` via dir, statePath; 2 call(s), unknown 2
+- `test/review/the-cpu-bound-counts-only-reviews-running-their-proofs.test.ts` via root; 6 call(s), tmp 6
+- `test/review/the-daemon-admits-no-new-child-while-its-own-cgroup-throttles-at-memory-high.test.ts` via dir; 1 call(s), unknown 1
+- `test/review/the-judge-replay-grows-a-settled-corpus.test.ts` via path, root; 9 call(s), tmp 8/unknown 1
+- `test/review/the-lane-governor-sheds-on-learned-cpu-not-a-fixed-psi-line.test.ts` via clock, dir, root, scope; 16 call(s), unknown 12/tmp 4
+- `test/review/the-pre-push-proof-precheck-judges-the-pushed-commit-rather-than-the-checkout-head.test.ts` via gate; 5 call(s), unknown 5
+- `test/review/the-reader-agreement-check-reads-each-archive-once.test.ts` via path; 3 call(s), unknown 3
+- `test/review/the-review-replay-due-check-reads-no-ledger.test.ts` via stateDir; 3 call(s), unknown 3
+- `test/review/the-reviewer-is-scored-against-known-answers.test.ts` via root, stateDir; 5 call(s), unknown 5
+- `test/review/the-risk-judge-is-shown-link-and-dependency-facts.test.ts` via path; 2 call(s), tmp 2
+- `test/review/typed-answers-gain-an-outcome.test.ts` via stateDir; 2 call(s), unknown 2
+- `test/review/vitest-proof-cache.test.ts` via path; 2 call(s), unknown 2
+- `test/reviewer-worktree-lease.test.ts` via path, root; 5 call(s), unknown 5
+- `test/reviews-and-detached-actions-run-as-run-children.test.ts` via dir, ledger, root; 8 call(s), tmp 4/unknown 4
+- `test/risk-judge-eval.test.ts` via root; 6 call(s), tmp 6
+- `test/risk-levels-are-runtime-policy.test.ts` via policyFile, tmp; 11 call(s), tmp 11
+- `test/rmd-approve-releases-a-task-from-the-checkout-plan.test.ts` via state; 2 call(s), tmp 2
+- `test/rmd-mcp-stays-up-until-its-stdin-closes.test.ts` via root; 4 call(s), unknown 4
+- `test/route-read-rollup.test.ts` via dir; 3 call(s), unknown 3
+- `test/route-registration.test.ts` via planPath; 1 call(s), unknown 1
+- `test/route-scope-matrix.test.ts` via planPath; 1 call(s), unknown 1
+- `test/route-wiring.test.ts` via stateDir; 1 call(s), unknown 1
+- `test/routine-webhook-wakes-are-counted-not-logged.test.ts` via root; 3 call(s), tmp 3
+- `test/routing-pricing-coverage-is-measured.test.ts` via dir; 3 call(s), tmp 3
+- `test/routing-quarantine-resolution.test.ts` via preload; 2 call(s), unknown 2
+- `test/routing/a-cash-model-shadows-each-low-stakes-judge.test.ts` via root; 1 call(s), unknown 1
+- `test/routing/a-comparison-build-starts-only-when-a-worker-is-free.test.ts` via stateDir; 1 call(s), tmp 1
+- `test/routing/a-console-claude-swap-names-the-account-it-switched-to.test.ts` via stagingDir, store; 6 call(s), unknown 6
+- `test/routing/a-field-note-candidate-opens-one-reviewed-site-pr.test.ts` via candidate, root; 13 call(s), unknown 13
+- `test/routing/a-field-trials-ledger-read-survives-a-rotation.test.ts` via dir; 5 call(s), unknown 5
+- `test/routing/a-low-risk-code-build-starts-on-luna-for-a-canary-share.test.ts` via root; 2 call(s), tmp 2
+- `test/routing/a-promotion-bar-moves-only-with-a-reviewed-rationale.test.ts` via root; 7 call(s), tmp 7
+- `test/routing/a-provider-page-closes-when-the-provider-returns.test.ts` via root; 3 call(s), tmp 3
+- `test/routing/a-registered-model-trial-assigns-by-task-and-ends-with-a-decision.test.ts` via root; 2 call(s), unknown 2
+- `test/routing/a-review-goes-to-claude-first-and-to-codex-when-claude-is-not-eligible.test.ts` via root; 1 call(s), tmp 1
+- `test/routing/a-routing-experiment-ends-with-a-recorded-result.test.ts` via root; 10 call(s), tmp 10
+- `test/routing/a-skill-draft-eval-waits-only-on-unpriced-model-calls.test.ts` via stateDir; 2 call(s), unknown 2
+- `test/routing/an-interrupted-bakeoff-that-spent-nothing-is-requeued.test.ts` via path, registry, statePath; 8 call(s), unknown 8
+- `test/routing/an-open-weight-lead-waits-for-a-reconciled-invoice.test.ts` via file, root; 8 call(s), tmp 8
+- `test/routing/both-models-of-a-registered-trial-review-the-same-live-heads.test.ts` via root; 3 call(s), unknown 3
+- `test/routing/codex-credits-carry-a-squeeze-before-cash.test.ts` via root; 12 call(s), unknown 12
+- `test/routing/controlled-field-trials-release.test.ts` via dir, out, root; 19 call(s), tmp 19
+- `test/routing/every-assignment-names-its-risk-its-task-class-and-its-prompt-revision.test.ts` via root; 6 call(s), tmp 6
+- `test/routing/inbox-and-fix-rows-name-the-model-that-served-them.test.ts` via root, stateDir; 3 call(s), unknown 3
+- `test/routing/model-canary-coding-command.test.ts` via corpusPath, root; 15 call(s), unknown 3/tmp 12
+- `test/routing/model-canary-coding-isolation.test.ts` via root; 2 call(s), unknown 2
+- `test/routing/model-canary-private-corpus.test.ts` via corpusFile, dir; 9 call(s), unknown 3/tmp 6
+- `test/routing/model-canary-private-replay.cli.test.ts` via root; 5 call(s), unknown 5
+- `test/routing/sol-6-2-and-sol-6-1-are-randomized-per-task-on-the-codex-sol-seats.test.ts` via receiptPath; 3 call(s), unknown 3
+- `test/routing/the-cash-simple-trial-draws-each-task-s-cash-model.test.ts` via root; 3 call(s), tmp 3
+- `test/routing/the-ci-and-fix-progress-shadow-rows-reach-the-judge-family.test.ts` via dir; 2 call(s), tmp 2
+- `test/routing/the-cohort-index-prices-a-codex-call-at-its-notional-cost.test.ts` via dir; 6 call(s), unknown 6
+- `test/routing/the-console-signs-the-fleet-into-claude.test.ts` via store; 1 call(s), unknown 1
+- `test/routing/the-daily-site-import-pushes-with-the-token-it-just-proved.test.ts` via bin, dir; 6 call(s), unknown 6
+- `test/routing/the-daily-trials-read-keeps-its-newest-days.test.ts` via dir; 3 call(s), unknown 3
+- `test/routing/the-field-note-exporter-writes-a-site-candidate.test.ts` via root; 13 call(s), unknown 13
+- `test/routing/the-field-trials-pass-publishes-a-cross-lab-review-aggregate.test.ts` via dir; 5 call(s), tmp 5
+- `test/routing/the-fleet-estimates-each-routing-policy-from-logged-probabilities.test.ts` via root; 7 call(s), tmp 7
+- `test/routing/the-judge-gardener-spares-fail-closed-judges-and-reads-shadow-rows.test.ts` via dir; 1 call(s), unknown 1
+- `test/routing/the-weekly-refresh-keeps-one-site-aggregates-pr-open.test.ts` via bin, staged; 5 call(s), unknown 5
+- `test/routing/the-weekly-site-update-survives-a-daemon-recycle-and-a-repeated-failure-raises-an-alert.test.ts` via root; 3 call(s), unknown 3
+- `test/rule-efficacy.test.ts` via dir, home; 17 call(s), unknown 15/tmp 2
+- `test/rules/a-passed-shard-reports-before-its-leak-search.test.ts` via record, root; 7 call(s), tmp 7
+- `test/rules/the-root-scratch-ignore-stays-root-only.test.ts` via payload; 2 call(s), unknown 2
+- `test/run-child-shadow-a-probe-child-records-what-a-run-child-costs.test.ts` via dir; 6 call(s), unknown 6
+- `test/run-task-benchmark-cohort-wiring.test.ts` via root, stateDir; 5 call(s), tmp 5
+- `test/run-task-benchmark-run-wiring.test.ts` via root; 3 call(s), tmp 3
+- `test/run-task-git-calls-into-a-worker-worktree-go-through-the-leaf.test.ts` via wt; 8 call(s), unknown 8
+- `test/run-task.test.ts` via bin, callsFile, dir, fakeBinDir (+9); 173 call(s), unknown 5/tmp 168
+- `test/runtime-adoption-is-reported-not-gated.test.ts` via deployRoot, root, srcRoot, stateDir; 26 call(s), unknown 26
+- `test/satisfied-task-census.test.ts` via root; 7 call(s), tmp 7
+- `test/scope-guard-overrun.test.ts` via fakeBinDir, root; 8 call(s), unknown 1/tmp 7
+- `test/scratch-mounts.test.ts` via root, stubs; 8 call(s), unknown 8
+- `test/secret-boundary.test.ts` via scratch; 4 call(s), tmp 4
+- `test/security-merge-producer.test.ts` via dir, eventPath; 9 call(s), unknown 5/tmp 4
+- `test/selected-registry-serve-consumers.test.ts` via legacy; 1 call(s), unknown 1
+- `test/selected-registry-shell-consumers.test.ts` via calls, cases, old, registry (+1); 12 call(s), unknown 6/tmp 6
+- `test/semgrep-native-qualification.test.ts` via root; 4 call(s), tmp 4
+- `test/semgrep-runtime-lock-changes-require-exact-head-compatibility.test.ts` via auditor; 3 call(s), unknown 3
+- `test/serve-backs-off-an-instance-it-cannot-read.test.ts` via root; 2 call(s), unknown 2
+- `test/serve-board-projection-stays-off-the-event-loop.test.ts` via root; 9 call(s), tmp 9
+- `test/serve-command-boot.test.ts` via configPath; 2 call(s), tmp 2
+- `test/serve-convergence-mounts-a-newly-registered-instance.test.ts` via registry, root; 4 call(s), unknown 4
+- `test/serve-holds-a-cpu-budget.test.ts` via proc; 7 call(s), tmp 7
+- `test/serve-keeps-github-facts-warm.test.ts` via root; 4 call(s), tmp 4
+- `test/serve-memory-names-what-the-heavy-view-lane-holds-beyond-its-boards.test.ts` via ledgerDir, ledgerPath; 4 call(s), unknown 4
+- `test/serve-memory-names-what-the-heavy-view-lane-holds.test.ts` via dir, ledgerDir; 4 call(s), unknown 4
+- `test/serve-plan-source-default-worker.test.ts` via root; 2 call(s), tmp 2
+- `test/serve-plist.test.ts` via root; 2 call(s), tmp 2
+- `test/serve-reachability.test.ts` via planPath; 1 call(s), unknown 1
+- `test/serve-reads-an-instance-plan-whose-other-repository-tasks-name-unseen-dependencies.test.ts` via path; 1 call(s), unknown 1
+- `test/serve-slots.test.ts` via gitDir; 1 call(s), tmp 1
+- `test/serve-starts-its-workers-from-current-worker-bundles.test.ts` via root; 6 call(s), unknown 6
+- `test/serve.test.ts` via ledgerPath, p, planPath; 6 call(s), unknown 6
+- `test/serves-key-mount-is-a-snapshot-of-a-sibling-container.test.ts` via dir; 2 call(s), tmp 2
+- `test/setup/tmp-hygiene.ts` via dir; 2 call(s), tmp 2
+- `test/shadow-comparisons-follow-the-view-owner.test.ts` via dir, worker; 6 call(s), unknown 6
+- `test/shadow-counter-history-is-not-rewritten.test.ts` via dir, path; 4 call(s), unknown 4
+- `test/shadow-instance-safety.test.ts` via artifact, home, replacement, root (+2); 32 call(s), tmp 20/unknown 12
+- `test/ships-unwired-floor.test.ts` via checkoutDir, root; 16 call(s), unknown 9/tmp 7
+- `test/skill-draft-ratification.test.ts` via root; 2 call(s), unknown 2
+- `test/skill-eval-grant-consumption.test.ts` via dir; 2 call(s), tmp 2
+- `test/skill-lifecycle.test.ts` via root, skillsDir; 6 call(s), unknown 6
+- `test/skill-run-route-registered.test.ts` via planPath; 1 call(s), unknown 1
+- `test/skill-workshop-actionable-step-text.test.ts` via dir, registry; 4 call(s), tmp 4
+- `test/skill-workshop.test.ts` via registryPath; 1 call(s), unknown 1
+- `test/skill.test.ts` via path; 2 call(s), tmp 2
+- `test/skills-panel-registered.test.ts` via planPath; 1 call(s), unknown 1
+- `test/spawn-nopid-diagnosis.test.ts` via fakeBinDir; 1 call(s), unknown 1
+- `test/spend-observability-fields.test.ts` via fakeBinDir; 1 call(s), unknown 1
+- `test/sre-lane.test.ts` via root; 1 call(s), unknown 1
+- `test/sre-runbooks.test.ts` via lockPath, root; 7 call(s), tmp 7
+- `test/sre/a-flow-incident-says-what-it-found.test.ts` via root; 1 call(s), unknown 1
+- `test/sre/a-sweep-stage-far-above-its-own-history-is-a-flow-incident.test.ts` via dir; 1 call(s), unknown 1
+- `test/sre/an-escalation-assigns-the-configured-operator-never-the-org.test.ts` via ledgerPath; 2 call(s), unknown 2
+- `test/sre/an-intervention-is-routed-to-the-sre-lane-once-however-late-its-row-was-written.test.ts` via dir; 1 call(s), unknown 1
+- `test/sre/the-sre-flow-history-holds-only-its-window.test.ts` via root; 5 call(s), unknown 5
+- `test/staged-install.test.ts` via repoDir; 13 call(s), unknown 13
+- `test/stale-escalation-rejudge.test.ts` via dir; 2 call(s), tmp 2
+- `test/stale-git-config-lock.test.ts` via root; 7 call(s), unknown 7
+- `test/stale-lock-host-ordering.test.ts` via lockPath; 2 call(s), unknown 2
+- `test/staleness-is-answerable-without-a-liveness-sensor.test.ts` via ledgerPath; 1 call(s), unknown 1
+- `test/state-backup.test.ts` via manifestPath, stateDir, target; 14 call(s), unknown 14
+- `test/state-citation-check.test.ts` via dir, p, root; 24 call(s), unknown 24
+- `test/status-answers-within-budget-under-a-hung-gh.test.ts` via root; 6 call(s), tmp 6
+- `test/status-atomic-write.test.ts` via dir; 1 call(s), tmp 1
+- `test/status-blockers-live.test.ts` via ledgerPath; 1 call(s), unknown 1
+- `test/status-board-reads-rotations.test.ts` via dir; 13 call(s), unknown 13
+- `test/status-board.test.ts` via ledgerPath, p, root; 12 call(s), unknown 10/tmp 2
+- `test/status-json-deadline.test.ts` via root; 9 call(s), tmp 9
+- `test/status.test.ts` via p; 12 call(s), unknown 12
+- `test/swap-in-holds-only-against-the-verdicts-without-it.test.ts` via root; 9 call(s), tmp 9
+- `test/sweep-and-worker-git-calls-into-a-pr-head-tree-go-through-the-leaf.test.ts` via root; 1 call(s), unknown 1
+- `test/sweep-gateway-warm.test.ts` via root; 5 call(s), unknown 5
+- `test/sweep-orchestration-lives-in-lib.test.ts` via root; 7 call(s), tmp 7
+- `test/sweep-wall-clock-bound.test.ts` via dir, root; 4 call(s), tmp 4
+- `test/sweep/a-conflicting-pull-request-parked-on-an-escalation-still-gets-its-conflict-round.test.ts` via path; 1 call(s), unknown 1
+- `test/sweep/a-dead-review-claim-is-rerun-while-checks-are-pending.test.ts` via dir; 18 call(s), tmp 18
+- `test/sweep/a-fix-child-sees-a-review-live-in-any-process-before-it-dispatches.test.ts` via planPath, root; 7 call(s), tmp 7
+- `test/sweep/a-fix-dispatch-that-throws-releases-its-fix-key.test.ts` via dir; 1 call(s), unknown 1
+- `test/sweep/a-fleet-state-read-keeps-run-counts-and-changed-files-across-restarts.test.ts` via root; 6 call(s), unknown 6
+- `test/sweep/a-head-minted-by-absent-repush-is-queued-by-its-ci-green-time.test.ts` via dir; 10 call(s), tmp 10
+- `test/sweep/a-held-id-whose-holder-branch-is-gone-gets-the-gates-hand-off-line.test.ts` via claims, dir; 2 call(s), unknown 2
+- `test/sweep/a-held-plan-rebuild-proves-each-plan-file-by-a-line-the-pull-request-adds.test.ts` via root; 3 call(s), unknown 3
+- `test/sweep/a-hold-that-waits-on-an-amendment-is-never-idle.test.ts` via root; 3 call(s), tmp 3
+- `test/sweep/a-light-pass-reads-only-appended-ledger-bytes.test.ts` via path; 8 call(s), unknown 8
+- `test/sweep/a-pr-closed-for-an-unmerged-dependency-is-reopened-when-the-dependency-merges.test.ts` via path; 1 call(s), unknown 1
+- `test/sweep/a-pr-whose-only-red-main-fixed-takes-main-before-a-rebuild.test.ts` via root; 3 call(s), unknown 3
+- `test/sweep/a-queued-host-fix-dispatch-never-holds-its-key-unexplained.test.ts` via dir; 2 call(s), tmp 2
+- `test/sweep/a-restart-reads-each-open-pull-request-once-before-the-first-review.test.ts` via root; 4 call(s), tmp 4
+- `test/sweep/a-started-fix-seed-is-reconciled-after-a-clean-boot.test.ts` via dir, ledgerPath; 6 call(s), unknown 2/tmp 4
+- `test/sweep/an-armed-re-judge-carries-a-clean-verdict-across-a-main-move-no-gate-reads.test.ts` via root; 2 call(s), tmp 2
+- `test/sweep/an-inconclusive-review-backs-off-instead-of-rerunning-on-every-load-dip.test.ts` via dir; 5 call(s), tmp 5
+- `test/sweep/flow-other-not-positively-mergeable.test.ts` via dir; 2 call(s), tmp 2
+- `test/sweep/one-held-follow-up-per-task-and-criterion.test.ts` via abs, root, staged; 5 call(s), unknown 5
+- `test/sweep/one-live-fix-round-per-pull-request-takes-a-new-failure-on-its-head.test.ts` via foreign, inflightDir, ledger, root; 10 call(s), unknown 10
+- `test/sweep/the-fix-lane-waits-while-a-review-of-the-head-is-in-flight.test.ts` via dir, ledgerPath, root; 22 call(s), tmp 22
+- `test/sweep/the-reconciler-closes-an-escalation-whose-condition-cleared.test.ts` via ledgerPath; 2 call(s), tmp 2
+- `test/sweep/the-sweep-effects-read-terminal-heads-from-the-slice-store.test.ts` via archive; 6 call(s), unknown 6
+- `test/sweep/the-sweep-plan-re-read-parses-only-the-shards-that-changed.test.ts` via path; 2 call(s), unknown 2
+- `test/sweep/the-sweep-reads-open-escalations-through-the-async-issue-gateway.test.ts` via root; 1 call(s), unknown 1
+- `test/task-card.test.ts` via planPath; 1 call(s), unknown 1
+- `test/task-id-allocation-bound.test.ts` via planPath, root; 2 call(s), unknown 2
+- `test/task-id-existence-check.test.ts` via dir, root; 40 call(s), unknown 40
+- `test/task-id-reservation.test.ts` via dir; 1 call(s), tmp 1
+- `test/task-id.test.ts` via planPath; 1 call(s), unknown 1
+- `test/task-linter-wiring.test.ts` via configRoot, dir, planPath, shardPath; 13 call(s), unknown 5/tmp 8
+- `test/task-record-path-is-constant-time.test.ts` via root; 3 call(s), tmp 3
+- `test/task-retirement-reason.test.ts` via dir, ledgerPath; 5 call(s), tmp 4/unknown 1
+- `test/task-view.test.ts` via root; 5 call(s), unknown 5
+- `test/temp-hygiene-suite.test.ts` via fixture; 4 call(s), tmp 4
+- `test/temp-sweep-backstop.test.ts` via root; 6 call(s), tmp 6
+- `test/test-fan-out-is-sized-by-learned-per-file-peaks.test.ts` via file; 1 call(s), unknown 1
+- `test/test-slot-parent.test.ts` via parent; 2 call(s), tmp 2
+- `test/test-slot-private-capacity.test.ts` via path, root; 19 call(s), tmp 19
+- `test/test-slot-private-mutation.test.ts` via directory, sentinel; 5 call(s), unknown 5
+- `test/test-tier-manifest.test.ts` via root; 15 call(s), unknown 15
+- `test/test-with-retry.test.ts` via dir; 1 call(s), tmp 1
+- `test/tests-exercise-the-path-they-name.test.ts` via dir; 5 call(s), tmp 5
+- `test/the-adoption-scan-reads-every-invoker-surface.test.ts` via dir; 6 call(s), unknown 6
+- `test/the-artifact-reclaimer-scans-a-disk-that-can-fill.test.ts` via dir; 2 call(s), tmp 2
+- `test/the-assertion-scan-survives-a-vanishing-test-directory.test.ts` via root; 10 call(s), unknown 10
+- `test/the-board-does-not-reship-the-whole-plan.test.ts` via planPath; 1 call(s), unknown 1
+- `test/the-boot-fetch-survives-a-transient-ref-lock.test.ts` via origin; 4 call(s), unknown 4
+- `test/the-branch-name-contract-has-no-form-for-unfiled-work.test.ts` via dir; 6 call(s), tmp 6
+- `test/the-branch-reap-reuses-the-parsed-plan.test.ts` via root; 3 call(s), unknown 3
+- `test/the-build-lane-count-follows-the-memory-governor.test.ts` via dir; 3 call(s), tmp 3
+- `test/the-cadence-row-names-every-member.test.ts` via dir; 8 call(s), unknown 8
+- `test/the-cadence-work-that-stalled-the-daemon-loop-runs-off-it.test.ts` via root; 5 call(s), tmp 5
+- `test/the-capture-surface-gate-reads-a-file-that-cannot-hold-its-evidence.test.ts` via instanceRoot, repoRoot; 7 call(s), unknown 7
+- `test/the-channel-is-built-and-the-digest-still-goes-nowhere.test.ts` via root; 6 call(s), unknown 6
+- `test/the-ci-friction-gardener-files-its-own-fixes.test.ts` via root, stateDir; 7 call(s), tmp 1/unknown 6
+- `test/the-ci-friction-ladder-drafts-remedies-not-docs.test.ts` via stateDir; 3 call(s), unknown 3
+- `test/the-cli-on-path-resolves-to-the-live-tree.test.ts` via origin; 2 call(s), unknown 2
+- `test/the-clock-census-records-its-own-baseline.test.ts` via root; 11 call(s), tmp 11
+- `test/the-cohort-checkpoint-rewrites-only-what-a-pass-changed.test.ts` via path, root; 51 call(s), unknown 51
+- `test/the-console-backend-keeps-its-share-of-the-host.test.ts` via calls, root; 3 call(s), unknown 1/tmp 2
+- `test/the-console-inbox-can-decline-a-proposal.test.ts` via planPath, root; 5 call(s), unknown 5
+- `test/the-console-request-path-does-not-block.test.ts` via planPath; 1 call(s), unknown 1
+- `test/the-contract-says-what-the-daemon-sends.test.ts` via root; 3 call(s), unknown 3
+- `test/the-core-fleet-fills-the-child-entry-store.test.ts` via root; 5 call(s), tmp 5
+- `test/the-coverage-entry-shards-the-way-ci-does.test.ts` via root, scratch; 9 call(s), unknown 9
+- `test/the-coverage-lane-critical-path-is-its-slowest-shard-plus-a-serial-merge.test.ts` via directory, premapped, root; 15 call(s), tmp 15
+- `test/the-coverage-lane-retries-a-flake.test.ts` via dir; 6 call(s), unknown 6
+- `test/the-daemon-fills-the-child-entry-store-for-its-own-tree.test.ts` via tree; 3 call(s), unknown 3
+- `test/the-daemon-heap-stays-proportional-to-its-live-set.test.ts` via planPath; 2 call(s), unknown 2
+- `test/the-daemon-heartbeat-says-what-its-memory-is.test.ts` via dir; 9 call(s), tmp 9
+- `test/the-daemon-lane-can-cut-more-than-one-worktree.test.ts` via root; 9 call(s), unknown 9
+- `test/the-daemon-owns-the-worker-git-credential-socket.test.ts` via checkout, home, planPath, root (+3); 27 call(s), unknown 27
+- `test/the-daemon-syncs-the-node-pin-on-a-dependabot-image-bump.test.ts` via root; 1 call(s), tmp 1
+- `test/the-daemons-sync-landings-take-their-async-siblings.test.ts` via root; 3 call(s), unknown 3
+- `test/the-daily-rung-only-fires-when-a-human-types-it.test.ts` via root; 2 call(s), unknown 2
+- `test/the-deploy-trigger-sees-image-drift.test.ts` via root; 2 call(s), tmp 2
+- `test/the-disk-reclaim-sweeps-run-off-the-daemon-loop.test.ts` via root; 4 call(s), unknown 4
+- `test/the-fast-gate-backstop-holds-while-the-loop-is-frozen.test.ts` via dir, file, stub; 8 call(s), unknown 8
+- `test/the-fast-gate-runs-only-the-steps-its-target-repo-holds.test.ts` via dir; 2 call(s), unknown 2
+- `test/the-fix-lane-gardener-files-one-remedy-per-defect-class.test.ts` via root; 5 call(s), tmp 5
+- `test/the-fix-lane-is-offered-its-skills-under-seeded-withholding.test.ts` via dir; 3 call(s), unknown 3
+- `test/the-fix-lane-learner-picks-only-a-currently-mounted-codex-model.test.ts` via root; 3 call(s), unknown 3
+- `test/the-fleet-lanes-approve-runs-in-an-origin-main-tree.test.ts` via home, ledgerPath, state; 3 call(s), unknown 3
+- `test/the-fleet-refreshes-one-claude-credential.test.ts` via root; 11 call(s), tmp 11
+- `test/the-fleet-runs-a-skill-drafts-held-out-eval-once-per-text.test.ts` via root, stateDir; 2 call(s), unknown 2
+- `test/the-fleet-triages-its-own-findings.test.ts` via root; 8 call(s), unknown 8
+- `test/the-fleet-typecheck-is-incremental-per-worktree.test.ts` via canonical, dir, root, wt; 6 call(s), unknown 1/tmp 5
+- `test/the-fleets-dependabot-commands-are-refused.test.ts` via root; 3 call(s), tmp 3
+- `test/the-flow-gardener-files-a-remedy-for-the-costliest-unowned-blocker.test.ts` via root; 4 call(s), tmp 4
+- `test/the-flow-gardener-files-a-stage-that-slows-down.test.ts` via root; 3 call(s), tmp 3
+- `test/the-forward-reference-carve-out-is-asymmetric.test.ts` via dir; 2 call(s), tmp 2
+- `test/the-full-prelude-names-where-fleet-state-spends-its-time.test.ts` via state; 3 call(s), unknown 3
+- `test/the-full-suite-runs-in-the-merge-queue.test.ts` via dir; 5 call(s), tmp 5
+- `test/the-gardener-reads-test-pinned-learnings-once-per-test-tree.test.ts` via root; 3 call(s), unknown 3
+- `test/the-gates-tend-themselves.test.ts` via root; 5 call(s), tmp 5
+- `test/the-harness-commits-for-a-worker-with-no-shell.test.ts` via root; 13 call(s), tmp 13
+- `test/the-headroom-gate-reads-a-file-the-fleet-never-refreshes.test.ts` via workerHome; 3 call(s), tmp 3
+- `test/the-heap-ceiling-shadow-learns-from-live-samples.test.ts` via dir; 4 call(s), tmp 4
+- `test/the-host-watchdogs-own-alarms-reach-the-spool.test.ts` via dir, stateDir; 3 call(s), unknown 3
+- `test/the-hot-checkouts-live-on-scratch.test.ts` via stubs; 8 call(s), unknown 8
+- `test/the-inbox-and-feedback-views-answer-from-memory.test.ts` via dir, stateDir; 10 call(s), unknown 10
+- `test/the-inbox-classification-refreshes-with-no-reader.test.ts` via path, stateDir; 7 call(s), unknown 7
+- `test/the-inbox-classifier-observes-board-referents.test.ts` via root; 9 call(s), unknown 9
+- `test/the-inbox-draft-hook-builds-no-readiness-its-selection-never-reads.test.ts` via root; 12 call(s), unknown 12
+- `test/the-inbox-intake-rung-derives-readiness-from-the-batched-gateway.test.ts` via root; 4 call(s), tmp 4
+- `test/the-inbox-is-classified-once-per-change.test.ts` via path; 2 call(s), unknown 2
+- `test/the-inbox-slow-lane-is-not-a-second-github-fetcher.test.ts` via path, root; 4 call(s), unknown 4
+- `test/the-installer-retires-the-legacy-user-janitor-on-linux.test.ts` via dir, root; 9 call(s), unknown 9
+- `test/the-issue-revalidation-garden-re-judges-every-open-issue.test.ts` via root; 4 call(s), tmp 4
+- `test/the-janitor-reclaims-saved-work-idle-six-hours.test.ts` via live, path, saved; 10 call(s), unknown 10
+- `test/the-judge-sees-the-evidence-the-shard-carries.test.ts` via root; 1 call(s), unknown 1
+- `test/the-knowledge-base-tends-itself.test.ts` via memory, root; 24 call(s), unknown 21/tmp 3
+- `test/the-knowledge-gardener-never-opens-a-second-pr-for-one-retirement.test.ts` via root; 2 call(s), unknown 2
+- `test/the-knowledge-gardener-pins-its-own-retirement-golden.test.ts` via root; 1 call(s), unknown 1
+- `test/the-knowledge-gardener-tends-rules-and-skills.test.ts` via root; 9 call(s), unknown 9
+- `test/the-lane-budget-counts-only-fleet-owned-prs.test.ts` via planPath; 1 call(s), unknown 1
+- `test/the-lane-reaper-says-why-it-keeps.test.ts` via outside; 1 call(s), unknown 1
+- `test/the-learnings-store-merges-without-conflict.test.ts` via dir, path; 7 call(s), unknown 2/tmp 5
+- `test/the-live-selection-narrows-the-coverage-lane.test.ts` via dir; 5 call(s), tmp 5
+- `test/the-local-gate-writes-coverage-where-ci-does.test.ts` via root, scratch; 3 call(s), tmp 3
+- `test/the-mac-janitor-purges-inactive-directories-in-each-account-root.test.ts` via path, root, stat, young; 5 call(s), unknown 5
+- `test/the-mac-janitor-reclaims-what-it-skipped.test.ts` via file; 1 call(s), unknown 1
+- `test/the-mac-reclaims-its-own-scratch.test.ts` via active, cache, file, held (+9); 34 call(s), unknown 34
+- `test/the-machine-filing-judge-releases-or-escalates.test.ts` via dir, judged, path, root (+1); 46 call(s), unknown 33/tmp 13
+- `test/the-machine-filing-judge-survives-one-bad-record.test.ts` via root; 6 call(s), unknown 6
+- `test/the-machine-judge-runs-off-the-daemon-loop.test.ts` via root; 1 call(s), tmp 1
+- `test/the-machine-judge-sees-main-red-evidence-for-a-flake-filing.test.ts` via ledger; 1 call(s), unknown 1
+- `test/the-machine-judge-settles-a-ruling-main-already-carries.test.ts` via main, root, stale; 7 call(s), tmp 5/unknown 2
+- `test/the-machine-judge-settles-an-operator-released-ruling.test.ts` via root; 4 call(s), tmp 4
+- `test/the-main-health-rung-never-blocks-on-gh.test.ts` via root; 2 call(s), tmp 2
+- `test/the-measurement-cadence-never-blocks-the-daemon-loop.test.ts` via root; 1 call(s), tmp 1
+- `test/the-measurement-cadence-runs-out-of-process.test.ts` via entry, statePath; 2 call(s), unknown 2
+- `test/the-memory-read-tracker-survives-a-failing-sink-and-wires-to-the-ledger.test.ts` via dir; 4 call(s), tmp 4
+- `test/the-merge-group-confirms-the-combination-rather-than-repeating-the-pr-run.test.ts` via dir; 4 call(s), unknown 4
+- `test/the-mint-discards-its-only-current-source-when-the-local-half-is-stale.test.ts` via origin, root; 9 call(s), tmp 9
+- `test/the-mount-recommender-re-scans-the-whole-ledger-every-poll.test.ts` via root; 2 call(s), unknown 2
+- `test/the-mount-sweep-retains-only-the-evidence-it-prices.test.ts` via root; 3 call(s), tmp 3
+- `test/the-nav-badge-is-one-small-view-read.test.ts` via root; 1 call(s), unknown 1
+- `test/the-nightly-rung-snapshots-the-state-root-each-running-daemon-mounts.test.ts` via dir; 2 call(s), unknown 2
+- `test/the-nightly-state-snapshot-has-an-off-host-copy.test.ts` via vol; 1 call(s), unknown 1
+- `test/the-node-pin-follows-a-patch-image-bump.test.ts` via root; 3 call(s), unknown 3
+- `test/the-now-view-snapshot-indexes-the-ledger-once-per-generation.test.ts` via root; 2 call(s), unknown 2
+- `test/the-object-reaper-prunes-on-expiry-alone.test.ts` via root; 1 call(s), unknown 1
+- `test/the-offline-plan-lint-names-its-omissions.test.ts` via path, root; 15 call(s), unknown 15
+- `test/the-open-handle-probe-runs-off-the-daemon-loop.test.ts` via dir; 1 call(s), unknown 1
+- `test/the-operator-is-a-positive-signal.test.ts` via path, root; 4 call(s), unknown 1/tmp 3
+- `test/the-plan-index-is-derived-not-committed.test.ts` via root, source; 9 call(s), tmp 7/unknown 2
+- `test/the-plan-queue-tends-itself.test.ts` via root, stateDir; 14 call(s), unknown 13/tmp 1
+- `test/the-plan-reconciler-runs-on-a-cadence.test.ts` via dir; 2 call(s), unknown 2
+- `test/the-pr-terminal-rung-reads-only-what-it-has-not-read.test.ts` via dir; 25 call(s), unknown 25
+- `test/the-preopen-gate-runs-trusted-code-with-a-scrubbed-environment.test.ts` via harness, work; 5 call(s), unknown 5
+- `test/the-prepush-gates-ship-armed.test.ts` via dir; 1 call(s), unknown 1
+- `test/the-project-layer-follows-the-target-repo.test.ts` via fakeBinDir; 1 call(s), unknown 1
+- `test/the-proof-debt-producer-reaches-production.test.ts` via root; 17 call(s), unknown 17
+- `test/the-queue-governor-admits-a-draining-queue.test.ts` via planPath; 2 call(s), unknown 2
+- `test/the-ratified-baseline-ratchet-repair-has-a-production-executor.test.ts` via root; 7 call(s), tmp 7
+- `test/the-read-model-open-runs-no-integrity-check.test.ts` via stateDir; 2 call(s), unknown 2
+- `test/the-read-model-worker-is-the-single-github-fetcher.test.ts` via path, stateDir; 4 call(s), unknown 4
+- `test/the-read-plane-worker-starts-from-a-narrow-entry.test.ts` via ledgerPath, planPath; 5 call(s), unknown 5
+- `test/the-reap-and-garden-reads-never-block-the-loop.test.ts` via root; 1 call(s), tmp 1
+- `test/the-reclaim-survives-a-find-without-printf.test.ts` via dir; 5 call(s), tmp 5
+- `test/the-recovery-path-merges-into-a-shared-checkout.test.ts` via dir; 3 call(s), tmp 3
+- `test/the-recycle-wait-is-sized-under-the-run-it-waits-on.test.ts` via dir, mutant, state; 7 call(s), tmp 7
+- `test/the-recycler-clears-its-own-stale-smoke-before-the-smoke.test.ts` via pause; 1 call(s), unknown 1
+- `test/the-release-judge-is-measured.test.ts` via dir; 4 call(s), tmp 4
+- `test/the-remaining-check-proof-sites-use-the-shared-bundle-launcher.test.ts` via root; 6 call(s), unknown 6
+- `test/the-restart-yield-machinery-retires-once-runs-are-children.test.ts` via root; 1 call(s), unknown 1
+- `test/the-retro-ledger-read-is-bounded-by-bytes-not-days.test.ts` via root; 6 call(s), unknown 6
+- `test/the-retro-shipped-read-pages-only-what-changed.test.ts` via path; 1 call(s), unknown 1
+- `test/the-retro-trigger-is-gated-on-its-own-read-cost.test.ts` via root; 6 call(s), tmp 6
+- `test/the-retro-trigger-reads-its-ledger-and-probe-off-the-loop.test.ts` via stateDir; 1 call(s), unknown 1
+- `test/the-review-rung-is-starved-by-the-lanes-it-shares-a-tick-with.test.ts` via dir; 2 call(s), tmp 2
+- `test/the-selector-earns-its-narrowing.test.ts` via root; 8 call(s), tmp 8
+- `test/the-selector-learns-from-its-misses.test.ts` via root; 6 call(s), tmp 6
+- `test/the-shared-mac-janitor-never-enters-another-accounts-home.test.ts` via launcher, root; 5 call(s), tmp 5
+- `test/the-sre-lane-finds-its-instance-from-inside-its-container.test.ts` via root; 7 call(s), tmp 7
+- `test/the-sre-lane-runs-on-the-primary-instance.test.ts` via home, registryPath, root; 9 call(s), unknown 9
+- `test/the-sre-lanes-suspect-commit-read-runs-off-the-loop.test.ts` via bin; 1 call(s), unknown 1
+- `test/the-state-snapshot-actually-runs-on-this-host.test.ts` via vol; 5 call(s), unknown 5
+- `test/the-status-contract-preserves-real-board-fields.test.ts` via root; 2 call(s), unknown 2
+- `test/the-status-union-reads-each-ledger-row-once.test.ts` via dir; 6 call(s), tmp 6
+- `test/the-supervisor-names-the-daemon-it-is-restarting.test.ts` via root; 2 call(s), unknown 2
+- `test/the-supervisor-reads-its-own-daemons-image.test.ts` via root; 2 call(s), unknown 2
+- `test/the-sweep-entrypoint-supplies-the-pr-body-writer.test.ts` via root; 4 call(s), tmp 4
+- `test/the-sweep-repairs-a-machine-plan-prs-mechanical-reds.test.ts` via root; 4 call(s), tmp 4
+- `test/the-sweep-sees-a-new-head-in-the-same-pass.test.ts` via path; 1 call(s), unknown 1
+- `test/the-sweeps-arm-decision-reads-no-ledger-union-on-the-loop.test.ts` via dir; 3 call(s), unknown 3
+- `test/the-sweeps-ledger-history-reads-run-off-the-loop.test.ts` via root; 6 call(s), unknown 6
+- `test/the-sweeps-own-plan-prs-run-the-filer-preflight.test.ts` via root; 2 call(s), tmp 2
+- `test/the-sweeps-own-pushes-and-the-risk-judges-disarm-are-awaited.test.ts` via root; 3 call(s), tmp 3
+- `test/the-terminal-can-decline-a-proposal.test.ts` via root; 29 call(s), tmp 29
+- `test/the-test-slot-admits-the-cheapest-waiter-first-and-ages-the-rest.test.ts` via dir, queue; 2 call(s), unknown 2
+- `test/the-test-suite-tends-itself.test.ts` via root; 8 call(s), unknown 8
+- `test/the-tick-reads-run-off-the-event-loop.test.ts` via planPath, root; 7 call(s), unknown 7
+- `test/the-transport-paces-its-own-reads.test.ts` via dir, stamp; 14 call(s), unknown 1/tmp 13
+- `test/the-verb-census-reaches-a-reader.test.ts` via checkoutDir, root, stateDir; 33 call(s), unknown 33
+- `test/the-wipe-test-can-only-ask-about-learnings.test.ts` via fakeBinDir, root; 5 call(s), unknown 1/tmp 4
+- `test/the-worker-git-failure-text-is-discarded.test.ts` via fakeBinDir; 1 call(s), unknown 1
+- `test/tmp.test.ts` via dir, ledgerPath, root; 14 call(s), tmp 12/unknown 2
+- `test/toolchain-refusal-errno.test.ts` via dir, husk; 4 call(s), tmp 4
+- `test/tracked-source-write-guard.test.ts` via root; 3 call(s), unknown 3
+- `test/trailer-surface-union.test.ts` via p; 1 call(s), unknown 1
+- `test/transient-escalations.test.ts` via ledgerPath; 4 call(s), tmp 4
+- `test/triage-already-decided-citation-resolves.test.ts` via d; 1 call(s), unknown 1
+- `test/triage-changed-files.test.ts` via wt; 17 call(s), unknown 17
+- `test/triage-files-under-the-reserved-id.test.ts` via dir, home; 4 call(s), tmp 2/unknown 2
+- `test/triage-id-mint.test.ts` via bare, planPath; 2 call(s), unknown 2
+- `test/triage-inflight-dedup.test.ts` via dir; 6 call(s), unknown 6
+- `test/triage-lane-outcomes.test.ts` via dir; 6 call(s), unknown 6
+- `test/triage-plan-deps-seam.test.ts` via home; 2 call(s), tmp 2
+- `test/triage-proof-dialect.test.ts` via baseDir, headDir; 4 call(s), tmp 4
+- `test/triage-remote-reservation-timing.test.ts` via bare, shimDir; 3 call(s), tmp 2/unknown 1
+- `test/triage.test.ts` via d, home, root, seed (+1); 36 call(s), tmp 32/unknown 4
+- `test/triage/a-bounded-identity-index-keeps-the-original-history-contract.test.ts` via root, stateDir; 15 call(s), tmp 15
+- `test/triage/a-conflicted-judge-pr-whose-ruled-record-moved-is-withdrawn-not-escalated.test.ts` via stateDir; 4 call(s), tmp 4
+- `test/triage/a-reply-closes-only-when-the-earlier-decision-has-evidence.test.ts` via home, root; 5 call(s), unknown 5
+- `test/triage/a-triage-run-commits-the-feedback-edit-in-the-repository-that-holds-the-entry.test.ts` via hook, root; 10 call(s), unknown 10
+- `test/triage/the-judges-apply-the-operators-four-rulings.test.ts` via root, stateDir; 10 call(s), tmp 10
+- `test/two-rungs-in-one-tick-cannot-collide-on-one-branch-name.test.ts` via root; 6 call(s), unknown 6
+- `test/unfiled-prs-do-not-supersede-each-other.test.ts` via path; 1 call(s), unknown 1
+- `test/verdict-calibration-join-fraction.test.ts` via dir; 3 call(s), unknown 3
+- `test/verdict-calibration.test.ts` via dir, repoDir, stateDir; 15 call(s), unknown 6/tmp 9
+- `test/verify-image-probes.test.ts` via dir, path; 15 call(s), tmp 11/unknown 4
+- `test/view-demand.test.ts` via dir, root; 4 call(s), unknown 4
+- `test/view-shadow.test.ts` via dir, ledgerDir, path, stateDir; 9 call(s), unknown 9
+- `test/w1-t143-diff-coverage.test.ts` via binDir, dir, path; 4 call(s), tmp 3/unknown 1
+- `test/w1-t5300-a-hand-fix-is-ci-friction-evidence.test.ts` via root; 4 call(s), tmp 4
+- `test/w1-t5318-every-closed-pr-has-one-terminal-ledger-row.test.ts` via ledgerPath; 3 call(s), unknown 3
+- `test/w1-t5319-the-acr-login-refreshes-itself-and-escalates-when-it-cannot.test.ts` via calls, path; 4 call(s), unknown 4
+- `test/webhook-writes-stay-off-the-event-loop.test.ts` via root; 3 call(s), tmp 3
+- `test/wipe-test-cadence.test.ts` via planPath, root; 28 call(s), unknown 28
+- `test/wipe-test.test.ts` via dir, ledgerPath, root; 10 call(s), tmp 10
+- `test/worker-clock-bound.test.ts` via dir; 1 call(s), tmp 1
+- `test/worker-home-per-run.test.ts` via dir, home, root, stale; 13 call(s), unknown 12/tmp 1
+- `test/worker-home-per-spawn.test.ts` via home; 3 call(s), unknown 3
+- `test/worker-home-poisoned-slot.test.ts` via dir, realHome, root, workerHome; 8 call(s), tmp 8
+- `test/worker-home-reap-visibility.test.ts` via dir; 1 call(s), tmp 1
+- `test/worker-home.test.ts` via backupsDir, realHome, root, workerHome; 102 call(s), unknown 102
+- `test/worker-mcp-isolation.test.ts` via root; 5 call(s), tmp 5
+- `test/worker-peek.test.ts` via dir, root; 23 call(s), unknown 23
+- `test/worker-preflight-visibility.test.ts` via fakeBinDir; 1 call(s), unknown 1
+- `test/worker-provider.test.ts` via root, settingsFile; 11 call(s), unknown 2/tmp 9
+- `test/worker-push-credential-visibility.test.ts` via fakeBinDir; 1 call(s), unknown 1
+- `test/worker-run-lock.test.ts` via dir; 3 call(s), tmp 3
+- `test/worker-scratch.test.ts` via base, d, orphan, root; 15 call(s), unknown 6/tmp 9
+- `test/worker-state-sensor.test.ts` via root; 2 call(s), unknown 2
+- `test/worker-stderr-persist.test.ts` via dir; 1 call(s), tmp 1
+- `test/worker-tool-lineage-redaction.test.ts` via root; 3 call(s), tmp 3
+- `test/worker-tool-lineage-wiring.test.ts` via root; 3 call(s), tmp 3
+- `test/worker.test.ts` via bin, dir, entry, fakeClaude (+3); 24 call(s), unknown 2/tmp 22
+- `test/worker/a-build-reuses-the-sandbox-proof-its-daemon-holds.test.ts` via root; 1 call(s), unknown 1
+- `test/worker/a-harness-module-that-cannot-load-is-an-environment-failure.test.ts` via root; 5 call(s), unknown 5
+- `test/worker/a-held-worktree-retirement-ignores-the-janitors-own-root-changes.test.ts` via probe, root; 7 call(s), unknown 7
+- `test/worker/a-lagging-engine-is-cut-again-from-the-running-code.test.ts` via state; 2 call(s), unknown 2
+- `test/worker/a-review-child-start-is-attributed-and-starts-from-a-bundle.test.ts` via root; 6 call(s), tmp 6
+- `test/worker/a-review-slot-is-released-when-its-verdict-posts.test.ts` via dir, root; 11 call(s), tmp 11
+- `test/worker/a-reviewer-stream-past-the-cap-keeps-its-final-message.test.ts` via dir; 2 call(s), tmp 2
+- `test/worker/a-run-child-releases-its-setup-before-the-agent-wait.test.ts` via dir, root; 2 call(s), unknown 2
+- `test/worker/a-run-child-the-daemon-starts-runs-below-the-daemons-cpu-priority.test.ts` via dir; 5 call(s), unknown 5
+- `test/worker/an-engine-tree-advances-when-main-moves-outside-its-bundle.test.ts` via root; 1 call(s), unknown 1
+- `test/worker/an-idle-azure-hand-worktree-is-preserved-then-retired.test.ts` via handRoot, marker, wt; 15 call(s), unknown 15
+- `test/worker/run-task/scout-sweep-headroom-recovery-list-failed.test.ts` via path; 1 call(s), unknown 1
+- `test/worker/run-task/the-machine-filing-judge-rules-on-ops-catalog-records-again.test.ts` via root; 4 call(s), unknown 4
+- `test/worker/run-task/the-machine-judge-plans-over-the-composed-catalogs-and-leaves-ops-only-r.test.ts` via root; 2 call(s), tmp 2
+- `test/worker/sandbox/an-oversized-decision-shadow-goes-to-a-member-that-fits.test.ts` via stateRoot; 4 call(s), tmp 4
+- `test/worker/sandbox/the-probe-keeps-the-evidence-a-worker-tidies-away.test.ts` via dir, root; 3 call(s), unknown 3
+- `test/worker/selected-registry-child-consumers.test.ts` via path; 1 call(s), unknown 1
+- `test/worker/spawn/a-cash-mount-spawn-runs-on-a-subscription-first-unless-its-measured-cost-fits-its-allowance-share.test.ts` via root; 1 call(s), tmp 1
+- `test/worker/spawn/a-model-tsc-runs-the-fleet-typecheck.test.ts` via modules; 1 call(s), unknown 1
+- `test/worker/spawn/a-provider-spends-its-reserve-in-the-final-rung-before-its-reset.test.ts` via root; 3 call(s), unknown 3
+- `test/worker/spawn/a-review-re-admitted-after-an-unable-reviewer-avoids-that-provider.test.ts` via root; 5 call(s), tmp 5
+- `test/worker/spawn/a-sonnet-run-stopped-by-the-foundry-claude-cap-continues-on-the-luna-ladder.test.ts` via root; 4 call(s), tmp 4
+- `test/worker/spawn/a-worker-home-links-only-transcripts-from-the-shared-store.test.ts` via root; 7 call(s), unknown 7
+- `test/worker/spawn/a-worker-s-headroom-curve-comes-from-the-checkout-policy.test.ts` via root; 3 call(s), unknown 3
+- `test/worker/spawn/codex-native-cache.test.ts` via home, root; 5 call(s), unknown 5
+- `test/worker/spawn/each-provider-in-a-run-is-proven-before-its-first-worker.test.ts` via root; 4 call(s), unknown 4
+- `test/worker/spawn/every-spawn-consumer-treats-a-never-started-child-as-not-run.test.ts` via home, root; 3 call(s), unknown 3
+- `test/worker/spawn/the-fleet-claude-credential-has-one-early-refresher.test.ts` via root; 3 call(s), tmp 3
+- `test/worker/the-daemon-main-starts-from-its-bundle.test.ts` via root, store; 14 call(s), unknown 13/tmp 1
+- `test/workflow-single-suite-run.test.ts` via bin; 1 call(s), unknown 1
+- `test/workspace-node-modules-link.test.ts` via repoDir, root; 21 call(s), unknown 21
+- `test/workspace-node-modules-occupied-destination.test.ts` via root; 24 call(s), unknown 24
+- `test/workspace-node-modules-paths.test.ts` via root; 18 call(s), unknown 18
+- `test/workspace-node-modules-root-baseline.test.ts` via root; 13 call(s), unknown 13
+- `test/workspace-retirement-safety.test.ts` via dest, wt; 3 call(s), unknown 3
+- `test/workstreams-projection-reuse.test.ts` via ledgerPath, root; 9 call(s), unknown 9
+- `test/worktree-base-currency.test.ts` via root; 4 call(s), unknown 4
+- `test/worktree-base-observability.test.ts` via root; 17 call(s), tmp 17
+- `test/worktree-base-recorded.test.ts` via root; 11 call(s), unknown 11
+- `test/worktree-node-modules-lockfile-mismatch.test.ts` via repoDir, root; 31 call(s), tmp 31
+- `test/worktree-node-modules.test.ts` via root; 8 call(s), unknown 8
+- `test/worktree-reap-liveness.test.ts` via deep, entry, f, root; 22 call(s), unknown 3/tmp 19
+- `test/worktree-reap-removes-through-git.test.ts` via entryPath, root; 10 call(s), tmp 10
+- `test/write-atomic.test.ts` via dir, p; 7 call(s), unknown 7
+
+### Files with a redeclared name but no mutating-call target resolving through it (3932)
+
+Each line names the redeclared names (first three); no mutating-call target resolves through any of them.
+
+- `scripts/acceptance-author-gate.mjs`: run, ids, fields (+8)
+- `scripts/affected-reach-count.mjs`: queue, visit
+- `scripts/arch-remeasure.mjs`: path, buf, res
+- `scripts/assertion-discrimination-check.mjs`: out, text
+- `scripts/baseline-monotonic-check.mjs`: m, res, prs
+- `scripts/bundled-gate-report.mjs`: failing
+- `scripts/calibrate-author-runtime.mjs`: result
+- `scripts/ci-risk-history-refresh.mjs`: key, firsts, row (+6)
+- `scripts/citation-anchor-census.mjs`: citations, anchoredCount
+- `scripts/claims-check.mjs`: lines
+- `scripts/claude-md-budget-ratchet.mjs`: violations
+- `scripts/clock-shift.mjs`: fs, ms
+- `scripts/clock-signature-ratchet.mjs`: i, next, end (+6)
+- `scripts/clock-sweep-aggregate.mjs`: problems
+- `scripts/clock-sweep-deliver.mjs`: lines, i, code
+- `scripts/clock-sweep.mjs`: out, n, file (+6)
+- `scripts/comment-load-ratchet.mjs`: base, hash, comments (+6)
+- `scripts/console-live-review.mjs`: report
+- `scripts/coverage-batches.mjs`: fd, count, after (+3)
+- `scripts/coverage-floor.mjs`: path, record, n (+17)
+- `scripts/coverage-ratchet.mjs`: delta
+- `scripts/coverage-session-blanking-check.mjs`: c, depth, i (+2)
+- `scripts/credit-surface-gate.mjs`: result
+- `scripts/cycle-ratchet.mjs`: rings
+- `scripts/diff-class.mjs`: names, files, changed
+- `scripts/diff-coverage-local.mjs`: result
+- `scripts/diff-coverage.mjs`: files, path, m (+1)
+- `scripts/disk-relief.mjs`: bytes, before, after (+1)
+- `scripts/expiring-fixture-census.mjs`: stamp, rows, match (+1)
+- `scripts/flake-retry-aggregate.mjs`: parsed
+- `scripts/flake-screen.mjs`: started
+- `scripts/generate-api-client.mjs`: match, names, doc (+1)
+- `scripts/generate-docs-index.mjs`: entries, text, findings
+- `scripts/head-identity-gate.mjs`: ref, result
+- `scripts/learnings-assert-check.mjs`: text
+- `scripts/learnings-budget-ratchet.mjs`: cited
+- `scripts/learnings-derive-symbols.mjs`: next
+- `scripts/lib/author-dependency-provenance.mjs`: st, after, path (+1)
+- `scripts/lib/author-low-footprint.mjs`: result
+- `scripts/lib/author-push-eligibility.mjs`: tests, failed
+- `scripts/lib/ci-dependency-evidence.mjs`: bytes, value
+- `scripts/lib/coverage-chunk-codec.mjs`: original, data
+- `scripts/lib/evidence-storage.mjs`: p, s, directory
+- `scripts/lib/inherited-violation.mjs`: names
+- `scripts/lib/instrument-surface-census.mjs`: candidates, res
+- `scripts/lib/json-duplicate-keys.mjs`: dups
+- `scripts/lib/mac-author-admission.mjs`: value, bytes, measured (+8)
+- `scripts/lib/native-author-runtime.mjs`: files, median, age (+5)
+- `scripts/lib/read-map-corpus.mjs`: manifest
+- `scripts/lib/shared-workspace.mjs`: fd, bytes, p (+2)
+- `scripts/list-rule-suites.mjs`: failed, settle, child (+1)
+- `scripts/maintain-evidence-storage.mjs`: s
+- `scripts/merge-queue-canary.mjs`: checks, result, jobs (+4)
+- `scripts/merge-queue-review-attest.mjs`: m
+- `scripts/mkdtemp-callsite-check.mjs`: depth, i, args
+- `scripts/mount-headroom-sweep.mjs`: corpus, key, collector (+15)
+- `scripts/mutation-split.mjs`: line, first, imbalance (+1)
+- `scripts/needs-human-issue.mjs`: open, decision, numbers (+2)
+- `scripts/no-hand-rolled-fetch-check.mjs`: violations
+- `scripts/openweight-probe.mjs`: reason, result, outDir (+4)
+- `scripts/operator-dirt-drill.mjs`: stat, calls
+- `scripts/plan-state-claims.mjs`: i, lines, shipped (+2)
+- `scripts/pool-run-tally.mjs`: children, absolute, data
+- `scripts/private-routing-daily-review.mjs`: st, windowStart, bytes
+- `scripts/prompt-surface-gate.mjs`: result
+- `scripts/proof-discrimination-gate.mjs`: result, out, base (+4)
+- `scripts/proof-resolve-precheck.mjs`: run
+- `scripts/record-rule-suite-reads.mjs`: source, roots
+- `scripts/recovery-drill.mjs`: result, healthy, ledgerFs (+4)
+- `scripts/refresh-short-run.mjs`: full, tested, own (+1)
+- `scripts/rule25-precheck.mjs`: verdict
+- `scripts/satisfied-task-census.mjs`: parsed, tasks
+- `scripts/security-merge-producer.mjs`: sha, results
+- `scripts/semgrep-native-contract-ratchet.mjs`: run, summary, result
+- `scripts/shard-cancel-phase.mjs`: jobs, slow, lines
+- `scripts/source-size-ratchet.mjs`: lines, currentLines, result (+1)
+- `scripts/test-location-codemod.mjs`: members, opts
+- `scripts/test-repo-root-codemod.mjs`: entry, before, result
+- `scripts/tracked-source-write-check.mjs`: c, depth, i (+2)
+- `scripts/union-retention-census.mjs`: findings, steps
+- `scripts/unwired-gate-check.mjs`: i, allowed
+- `scripts/validate-contract-manifest.mjs`: now, rules, matches (+5)
+- `scripts/worker-branch-shape.mjs`: ids, text, shardIds (+2)
+- `scripts/workflow-guard-mutation-ratchet.mjs`: cleanup, i, lines (+4)
+- `scripts/write-only-ledger-step-ratchet.mjs`: options, node, name (+9)
+- `test/a-backlog-gardener-prioritizes-or-retires-unprioritized-tasks.test.ts`: f, item, deps (+1)
+- `test/a-baked-closure-join-is-catalogued-by-its-build-or-reaches-a-person.test.ts`: result, gh, f (+1)
+- `test/a-baked-path-fix-is-recycled-in-not-waited-out.test.ts`: f
+- `test/a-bare-flagged-worktree-stops-the-whole-fleet.test.ts`: tree
+- `test/a-base-probe-that-contradicts-mains-green-ci-parks-no-pr.test.ts`: h
+- `test/a-batched-pr-carries-its-merge-time.test.ts`: github, row
+- `test/a-behind-pr-is-not-direct-merged-when-main-changed-its-own-files.test.ts`: result, plan, readings
+- `test/a-blocked-ci-verdict-names-the-check-that-went-red.test.ts`: outcome
+- `test/a-blocked-task-with-no-disposition-is-reported.test.ts`: t, plan, named (+1)
+- `test/a-board-commit-checks-only-the-rows-that-changed.test.ts`: rows
+- `test/a-board-index-extends-its-step-buckets.test.ts`: board, w, merged (+1)
+- `test/a-board-projection-shares-equal-string-values-within-its-rows.test.ts`: first, shared, plain
+- `test/a-board-stamp-ignores-where-a-task-was-read-from.test.ts`: board, update
+- `test/a-body-proof-that-names-a-missing-path-is-refused.test.ts`: result
+- `test/a-body-repair-proof-safety-is-enforced-at-the-write-boundary.test.ts`: noReviewYet, outcome
+- `test/a-boot-reviews-before-it-runs-its-cadences.test.ts`: opened, summary
+- `test/a-branch-delete-push-runs-no-content-gate.test.ts`: judged, result
+- `test/a-branch-that-declares-its-own-script-an-instrument-is-not-refused-at-push.test.ts`: repo, result
+- `test/a-branch-that-excuses-its-own-script-is-not-refused-at-push.test.ts`: repo, result
+- `test/a-breaker-tripped-only-by-the-harness-is-released-by-a-runbook.test.ts`: ledger, h, rows (+1)
+- `test/a-broken-body-is-repairable-not-ambiguous.test.ts`: d, defects
+- `test/a-browser-boundary-has-no-directive.test.ts`: text
+- `test/a-budget-check-run-never-writes-the-checkout.test.ts`: r
+- `test/a-build-pr-is-titled-after-its-task.test.ts`: repo, subjects, title
+- `test/a-build-that-found-nothing-to-change-retires-its-task.test.ts`: f
+- `test/a-build-that-imports-a-left-out-file-asks-for-scope.test.ts`: rows, verdict
+- `test/a-build-under-a-filing-shaped-subject-earns-reconcile-credit.test.ts`: code
+- `test/a-bundled-checks-remedy-follows-the-gate-that-refused.test.ts`: census, commentLoad, raw (+1)
+- `test/a-bundled-job-names-the-gate-that-refused.test.ts`: run
+- `test/a-busy-primary-hands-its-image-recycle-to-the-drain.test.ts`: r
+- `test/a-caller-chosen-git-tree-is-classified-at-the-call.test.ts`: scan
+- `test/a-cancelled-matrix-and-a-failing-test-render-as-the-same-red-check.test.ts`: r
+- `test/a-cancelled-run-is-not-a-failing-check.test.ts`: outcome
+- `test/a-cancelled-shard-is-not-a-broken-diff.test.ts`: r
+- `test/a-capped-digest-read-keeps-the-newest-rows.test.ts`: r
+- `test/a-capped-pr-advances-to-a-corrected-task-contract.test.ts`: effects, advance
+- `test/a-capped-pr-with-repairable-proofs-is-repaired-not-escalated.test.ts`: summary
+- `test/a-capped-verdict-stalls-a-pr-with-no-actor.test.ts`: evidence
+- `test/a-capture-surface-that-never-feeds-is-refused.test.ts`: rows
+- `test/a-cash-deployment-is-priced-shaped-and-bounded.test.ts`: cash
+- `test/a-cash-routed-fix-round-keeps-the-daemon-open-weight-key.test.ts`: requests, result
+- `test/a-ceiling-is-rejudged-against-current-main-before-a-merge.test.ts`: c, a, b (+5)
+- `test/a-census-refused-push-kills-a-finished-build.test.ts`: run, verdict
+- `test/a-census-suite-main-already-fails-does-not-refuse-a-joining-push.test.ts`: repo
+- `test/a-census-this-branch-grows-is-refused-before-the-push.test.ts`: base, head, grown (+5)
+- `test/a-changed-files-block-cannot-contradict-its-own-diff.test.ts`: block, body, drift
+- `test/a-changed-resource-policy-reaches-a-running-container.test.ts`: d, execFile, onPolicy
+- `test/a-changed-serve-policy-reaches-the-running-console.test.ts`: h, out, site (+2)
+- `test/a-changed-test-selects-the-suites-that-run-or-read-it.test.ts`: selection
+- `test/a-cheap-review-finds-its-prior-verdict-by-pr-url.test.ts`: l
+- `test/a-check-proof-child-loads-a-narrow-entry.test.ts`: fixture, out
+- `test/a-check-run-from-another-pr-on-the-same-commit-never-blocks.test.ts`: shim, r
+- `test/a-check-that-could-not-run-is-reported-as-a-failed-check.test.ts`: r
+- `test/a-check-that-judges-only-the-prs-own-diff-is-never-mains-red.test.ts`: shared, main
+- `test/a-check-that-names-its-own-escape-hatch-gets-escaped.test.ts`: arrayStart, body
+- `test/a-checkout-pull-does-not-erase-loaded-code-staleness.test.ts`: result
+- `test/a-ci-friction-cause-owned-by-a-test-alone-escalates-as-no-owner.test.ts`: f
+- `test/a-ci-friction-draft-passes-lint-plan-admission.test.ts`: fx, plan, lint
+- `test/a-ci-friction-filing-carries-the-rounds-it-was-priced-on.test.ts`: records
+- `test/a-ci-friction-remedy-is-measured-and-reopened.test.ts`: before, after, effect (+6)
+- `test/a-ci-friction-remedy-is-owned-by-the-code-its-failing-test-exercises.test.ts`: search, owner
+- `test/a-ci-friction-workflow-owner-is-discovered.test.ts`: search, owner, details (+5)
+- `test/a-ci-gate-timed-out-on-a-never-started-check-gets-a-new-head.test.ts`: path, h, outcome (+1)
+- `test/a-ci-gate-timeout-names-a-required-check-that-never-registered.test.ts`: path
+- `test/a-ci-learning-carry-refusal-reaches-the-ledger.test.ts`: result
+- `test/a-ci-learning-filing-names-its-new-lesson-file.test.ts`: reasons
+- `test/a-ci-learning-filing-passes-lint-plan-admission-before-it-is-staged.test.ts`: contents
+- `test/a-ci-lesson-is-its-gate.test.ts`: r
+- `test/a-ci-log-cause-is-owned-by-its-own-checks-test-not-a-siblings.test.ts`: owner
+- `test/a-ci-skip-guard-can-fire-unconditionally.test.ts`: guards, keys, before (+3)
+- `test/a-ci-wait-yields-only-to-an-advance-that-restarts.test.ts`: d
+- `test/a-ci-yml-mutant-never-touches-the-working-tree.test.ts`: code, failure
+- `test/a-claim-minted-before-this-namespace-booted-has-no-claimant.test.ts`: d, boot, r (+1)
+- `test/a-claude-alias-spawn-records-its-canonical-model.test.ts`: row
+- `test/a-clean-pr-keeps-its-merge-facts-when-a-pass-reads-no-main-or-no-rollup.test.ts`: row, legacy, built (+1)
+- `test/a-cleared-refresh-is-pressed-before-the-pass-finishes.test.ts`: pass, disposed
+- `test/a-clock-sweep-delivers-every-new-drift-and-never-goes-silent.test.ts`: gh, code, list (+2)
+- `test/a-clock-sweep-reaches-its-newest-suites-inside-its-budget.test.ts`: r
+- `test/a-clock-sweep-runs-as-shards-and-merges-one-report.test.ts`: code, text, history (+1)
+- `test/a-clone-that-can-no-longer-gc-says-so-in-the-beat.test.ts`: source, r, beat
+- `test/a-closing-keyword-never-closes-another-open-pr.test.ts`: refs, body, gh (+1)
+- `test/a-code-scanning-fix-round-is-not-traded-for-a-base-refresh.test.ts`: decision
+- `test/a-codex-price-requires-reported-usage.test.ts`: result, resources, receipt
+- `test/a-codex-probe-that-cannot-be-asked-carries-a-recent-reading.test.ts`: read, patch
+- `test/a-codex-probe-thread-reports-only-after-its-app-server-is-reaped.test.ts`: result
+- `test/a-codex-row-carries-its-notional-price.test.ts`: unpriced
+- `test/a-codex-run-is-priced-at-its-notional-in-the-retro.test.ts`: fields
+- `test/a-codex-worker-is-bounded-by-what-it-retains.test.ts`: result, f
+- `test/a-codex-worker-over-its-stderr-budget-keeps-its-run.test.ts`: total
+- `test/a-codex-worker-stops-when-its-round-end-aborts-it.test.ts`: child
+- `test/a-cohort-prs-later-push-never-holds-the-refresh-admission.test.ts`: reading, admission
+- `test/a-cold-board-gateway-seeds-from-the-instance-snapshot.test.ts`: shim, refs
+- `test/a-cold-board-ingest-yields-between-chunks.test.ts`: raw, calls
+- `test/a-cold-fleet-typecheck-waits-for-a-slot.test.ts`: lane, res, result (+1)
+- `test/a-cold-memo-reads-rotation-digests.test.ts`: fx, name, memo (+3)
+- `test/a-cold-start-that-stays-degraded-says-so-in-the-ledger.test.ts`: board, rows, still
+- `test/a-commit-body-line-never-exceeds-commitlint-for-one-long-token.test.ts`: lines, token
+- `test/a-commit-refused-fix-round-is-not-a-success.test.ts`: outcome
+- `test/a-commit-status-is-not-a-check-run.test.ts`: fetch, report, res
+- `test/a-computed-review-verdict-survives-a-failed-post-in-an-outbox.test.ts`: f, result, entry (+1)
+- `test/a-conflict-escalation-whose-cause-has-cleared-does-not-hold-the-repair.test.ts`: root, issueUrl
+- `test/a-conflicted-head-gets-its-conflict-round-on-the-light-pass.test.ts`: f
+- `test/a-conflicted-pr-is-never-escalated-as-checkless.test.ts`: NOW2, deps2, pass2Pr
+- `test/a-consolidated-proposal-retires-its-predecessors.test.ts`: c
+- `test/a-consumer-open-weight-unit-test-is-bounded.test.ts`: repo
+- `test/a-consumer-repo-fix-round-is-not-refused-by-core-only-gates.test.ts`: repo, f
+- `test/a-consumer-repo-push-records-its-coverage-precheck-as-not-applicable.test.ts`: tree, result
+- `test/a-container-is-recreated-when-its-mount-plan-drifts.test.ts`: d, read
+- `test/a-container-projection-defers-only-when-its-flags-have-preceded-pressure.test.ts`: f
+- `test/a-corrected-title-reaches-the-worker.test.ts`: t, res, v (+1)
+- `test/a-corrected-worker-refusal-rejoins-dispatch.test.ts`: held, result, hold
+- `test/a-cost-tripwire-fires-on-runaways-not-ordinary-variance.test.ts`: policy
+- `test/a-count-assertion-names-its-members.test.ts`: i, source, hits
+- `test/a-coverage-precheck-too-large-to-be-quick-is-skipped.test.ts`: result
+- `test/a-coverage-skip-message-names-the-diff-class.test.ts`: r
+- `test/a-credit-backfill-does-not-forget-the-correction-it-just-wrote.test.ts`: c, summary
+- `test/a-credit-edge-is-ledgered-with-no-reader.test.ts`: l
+- `test/a-credited-merge-never-reaches-the-shard-that-asked-for-it.test.ts`: out, code
+- `test/a-criterion-credited-to-a-prior-merge-is-not-a-stale-proof.test.ts`: result
+- `test/a-criterion-names-the-test-that-proves-it.test.ts`: fileText, violations
+- `test/a-criterion-restated-is-not-a-claim.test.ts`: body
+- `test/a-cross-task-row-re-derives-only-the-tasks-it-changes.test.ts`: board, booted
+- `test/a-culprit-proof-accepts-the-evidence-that-located-the-culprit.test.ts`: run
+- `test/a-daemon-draining-for-a-restart-dispatches-no-new-run.test.ts`: h
+- `test/a-daemon-lane-reclaim-needs-current-reservation-code.test.ts`: remote, reserver, expected
+- `test/a-daemon-run-yields-on-the-daemons-restart-latch.test.ts`: h
+- `test/a-daemon-whose-boot-fails-releases-its-watchers-and-exits.test.ts`: bootError, r
+- `test/a-daemon-whose-idle-boot-is-over-its-restart-share-does-not-restart-in-a-loop.test.ts`: current, governor, heapShare
+- `test/a-daemon-whose-loop-resumed-is-not-recycled-as-stalled.test.ts`: verdict, rows
+- `test/a-dead-fix-owner-with-nothing-to-preserve-is-reset-and-reclaimed.test.ts`: f, localSha, residue
+- `test/a-dead-fix-owners-staged-work-is-preserved-and-its-checkout-reclaimed.test.ts`: f
+- `test/a-dead-runs-worktree-does-not-block-a-fix-checkout.test.ts`: f
+- `test/a-deadlock-the-harness-cannot-count.test.ts`: got
+- `test/a-declared-budget-is-calibrated-against-observed-runs.test.ts`: res
+- `test/a-declared-file-absent-from-a-diff-is-not-proof-of-drift.test.ts`: absent
+- `test/a-declared-file-the-diff-never-touches-is-reported.test.ts`: v, section
+- `test/a-decorated-verdict-is-still-a-verdict.test.ts`: v
+- `test/a-deferred-dispatch-leaves-no-run-in-flight.test.ts`: runStart, verdict, site (+2)
+- `test/a-deferred-follow-up-names-no-filed-id.test.ts`: t
+- `test/a-deferred-garden-child-gains-priority-the-longer-it-waits.test.ts`: outcome, row, recovered
+- `test/a-deferred-requeue-survives-a-no-commit-rerun.test.ts`: f
+- `test/a-deferred-target-job-never-stops-core-selection.test.ts`: fx, run, first (+1)
+- `test/a-define-import-meta-coverage-record-names-its-commonjs-cause.test.ts`: define, message
+- `test/a-delivered-verdict-ends-the-supersedes-re-review-demand.test.ts`: rows
+- `test/a-delivered-verdict-settles-a-pending-status-by-reposting-its-state.test.ts`: delivered, row, f
+- `test/a-dep-review-migration-proposal-reaches-the-plan.test.ts`: h
+- `test/a-dependabot-head-is-identified-without-a-task.test.ts`: result, nonZero, threw
+- `test/a-dependabot-test-pin-companion-is-reviewed-as-confined.test.ts`: r, variants
+- `test/a-dependency-hold-escalates-when-it-stops-moving.test.ts`: state, initial
+- `test/a-dependent-counts-by-its-own-value-not-as-one-unit.test.ts`: value, head, lone (+3)
+- `test/a-deploy-recycle-never-replaces-a-boot-that-has-not-swept.test.ts`: deps, p
+- `test/a-described-rule-is-not-a-claim.test.ts`: summary
+- `test/a-detached-fix-dispatch-that-throws-before-fix-dispatch-is-not-dispatched.test.ts`: next
+- `test/a-diff-coverage-red-names-its-uncovered-lines-to-the-fix-round.test.ts`: prompt
+- `test/a-diff-with-no-src-path-skips-coverage-but-not-its-tests.test.ts`: r, ws, classify (+4)
+- `test/a-dirty-checkout-does-not-hide-staleness.test.ts`: expected
+- `test/a-dirty-draft-falls-through-instead-of-retrying-the-same-model.test.ts`: fell, data
+- `test/a-dirty-pr-is-repaired-before-its-review-or-ci-red.test.ts`: d
+- `test/a-dirty-pr-takes-its-conflict-evidence-from-the-local-merge-probe.test.ts`: clean, first, summary (+2)
+- `test/a-dismissed-escalation-records-why.test.ts`: deps, res, body (+2)
+- `test/a-dispatch-claim-holds-only-while-its-holder-renews-it.test.ts`: nowMs, foreign, deps (+9)
+- `test/a-dispatch-phase-is-not-held-by-its-slowest-lane.test.ts`: handoff, verdict, restored (+4)
+- `test/a-dispatched-runs-projection-reads-changed-files-off-the-loop.test.ts`: github
+- `test/a-disposition-is-logged-on-change-not-on-every-poll.test.ts`: moved
+- `test/a-distance-refresh-needs-a-main-change-that-touches-the-pr.test.ts`: target, behind, unrelated (+1)
+- `test/a-draft-repair-names-only-callers-the-tree-holds.test.ts`: found
+- `test/a-drafted-skill-is-selectable-for-its-own-task-type.test.ts`: draft
+- `test/a-drafted-task-is-linted-with-the-push-floors-repo-facts.test.ts`: violations, stamp, result
+- `test/a-drafted-task-raised-to-risk-high-declares-its-band.test.ts`: sizing, proposal, fragment (+2)
+- `test/a-duplicate-key-shard-quarantine-opens-its-own-repair-pr.test.ts`: clone, verdict, stateDir
+- `test/a-durable-plan-filing-credit-is-revalidated.test.ts`: proj, pr, projection
+- `test/a-durable-trailer-credit-saved-before-the-diff-refusal-is-revalidated.test.ts`: store, proj
+- `test/a-fact-shows-its-freshness.test.ts`: rendered, repo, facts (+1)
+- `test/a-failed-approve-tears-down-only-the-worktree-it-added.test.ts`: fx, branch, path
+- `test/a-failed-auto-triage-fire-yields-the-head-of-the-queue.test.ts`: backoff, decision, retry (+2)
+- `test/a-failed-exit-keeps-the-newest-checkpoint-it-can-prove.test.ts`: kept, f, result (+1)
+- `test/a-failed-gate-setup-fails-every-gate-it-reports.test.ts`: posts
+- `test/a-failed-nightly-backup-alarms-the-fleet.test.ts`: receipt, beat, b (+4)
+- `test/a-failed-probe-is-not-a-parse-failure.test.ts`: reason, evidence, row
+- `test/a-failed-proof-records-why-it-failed.test.ts`: sha, gh
+- `test/a-failed-worker-attempt-keeps-a-redacted-stderr-tail.test.ts`: row, labelled
+- `test/a-failed-worker-smoke-names-dockers-own-error.test.ts`: out, lines
+- `test/a-failing-file-is-the-one-its-own-tap-block-names.test.ts`: output
+- `test/a-fake-fix-worker-commits-only-inside-its-fixture.test.ts`: owned, before
+- `test/a-feedback-gate-reads-the-rows-once.test.ts`: rows, source
+- `test/a-fence-inside-an-html-comment-does-not-hide-the-acceptance-block.test.ts`: body
+- `test/a-fenced-structured-reply-is-unwrapped-not-rejected.test.ts`: result
+- `test/a-fetch-that-finished-during-a-loop-block-is-not-a-timeout.test.ts`: call, trace
+- `test/a-fetch-that-meets-a-dangling-ref-repairs-it-and-retries-once.test.ts`: id, real, sync (+6)
+- `test/a-filed-shard-cites-only-doctrine-that-exists-or-it-creates.test.ts`: facts
+- `test/a-filing-body-never-credits-the-task-it-files.test.ts`: body
+- `test/a-filing-is-not-a-build.test.ts`: result
+- `test/a-filing-lists-the-tests-that-run-the-code-it-changes.test.ts`: repo, orig, task (+1)
+- `test/a-filing-may-forward-reference-its-test.test.ts`: v
+- `test/a-filing-names-the-tests-that-may-pin-what-it-changes.test.ts`: repo, events, task (+1)
+- `test/a-filing-pr-is-judged-against-criteria-it-cannot-satisfy.test.ts`: r
+- `test/a-filing-subject-alone-never-identifies-a-head.test.ts`: result
+- `test/a-filing-time-ruling-nothing-produces.test.ts`: ruled, v
+- `test/a-finished-review-frees-its-lane-at-once.test.ts`: sweepDeps, policy, daemon (+2)
+- `test/a-first-fix-round-is-dispatched-without-asking-the-progress-judge.test.ts`: f
+- `test/a-first-review-reads-only-archives-since-its-pr-opened.test.ts`: s
+- `test/a-fix-census-snapshot-reads-a-repository-of-any-size.test.ts`: repo, oid, snapshot
+- `test/a-fix-commit-cannot-land-on-a-moved-branch.test.ts`: row, result, moved
+- `test/a-fix-commit-leaves-its-worktree-index-at-the-commit.test.ts`: result
+- `test/a-fix-dispatch-whose-daemon-run-ended-is-settled.test.ts`: seed, next
+- `test/a-fix-round-checks-every-criterion-with-the-reviewer-before-it-pushes.test.ts`: prompt, failed, hidden (+4)
+- `test/a-fix-round-guards-the-tip-it-started-from.test.ts`: base
+- `test/a-fix-round-is-fixed-only-when-its-commit-reached-the-remote.test.ts`: done, repo, run (+1)
+- `test/a-fix-round-keeps-one-edited-pr-comment.test.ts`: round1, thread
+- `test/a-fix-round-merges-a-branch-that-moved-while-it-ran.test.ts`: result
+- `test/a-fix-round-push-lost-to-a-base-refresh-is-reapplied-and-recorded.test.ts`: base, fx, root (+7)
+- `test/a-fix-round-refused-for-changing-nothing-reruns-the-failed-checks.test.ts`: identity, f
+- `test/a-fix-round-that-changes-nothing-reruns-the-failed-checks.test.ts`: effects, f, receipt (+2)
+- `test/a-fix-round-that-did-the-work-lands-it.test.ts`: root, asked
+- `test/a-fix-round-that-ends-after-ci-not-green-names-its-outcome.test.ts`: h
+- `test/a-fix-round-that-needs-scope-files-its-own-amendment.test.ts`: p, repo, result (+3)
+- `test/a-fix-round-typechecks-its-head-merged-with-main.test.ts`: fx, result
+- `test/a-fix-round-with-a-codeql-red-carries-its-alerts.test.ts`: failures
+- `test/a-fix-rounds-pre-commit-snapshot-reads-git-off-the-loop.test.ts`: checked
+- `test/a-fix-rounds-refused-push-is-not-swallowed.test.ts`: rows, run
+- `test/a-fix-start-is-not-held-on-its-own-tail-alone.test.ts`: outcome
+- `test/a-fix-strike-is-a-round-that-moved-the-head-or-reached-a-verdict.test.ts`: tally, result, rows (+3)
+- `test/a-fix-worker-is-attributed-to-its-model.test.ts`: rung, done, receipt
+- `test/a-fix-worker-is-pointed-at-its-predecessors-transcript.test.ts`: result
+- `test/a-fix-worker-sees-the-failing-tests.test.ts`: prompt
+- `test/a-fixed-main-re-runs-what-it-was-blocking.test.ts`: result, unreadable, release (+2)
+- `test/a-fixture-annotation-never-stands-in-for-the-failing-test.test.ts`: jobLog, entry
+- `test/a-fixture-crossing-on-main-warns-ahead-instead-of-reddening-ci.test.ts`: code, warning
+- `test/a-flake-incident-reopens-only-on-ci-runs-newer-than-its-filing.test.ts`: h
+- `test/a-flake-verdict-in-a-selector-shadow-record-is-read-not-thrown.test.ts`: log, report
+- `test/a-fleet-pause-records-who-really-set-it.test.ts`: info, deps
+- `test/a-fleet-reconciler-that-cannot-read-its-history-escalates-once.test.ts`: incidents
+- `test/a-flow-remedy-proposal-passes-machine-filing-admission.test.ts`: plan, auto, before
+- `test/a-follow-up-restated-by-a-later-round-is-one-finding.test.ts`: pass, f, first (+1)
+- `test/a-followup-whose-pr-merged-can-finally-retire.test.ts`: reg, out, repo (+1)
+- `test/a-forecast-meets-its-verified-outcome.test.ts`: calibration
+- `test/a-freed-lane-refills-unless-the-daemon-would-restart.test.ts`: h, held
+- `test/a-freed-lane-refills-while-its-sibling-runs.test.ts`: h, settled, held
+- `test/a-freed-review-lane-refills-without-waiting-for-another-pass.test.ts`: h
+- `test/a-fresh-daemons-tail-is-what-its-earlier-boots-grew.test.ts`: text, boot, files
+- `test/a-fresh-reservation-is-held-before-its-branch-is-pushed.test.ts`: remote
+- `test/a-freshness-drain-keeps-reviewing.test.ts`: completed
+- `test/a-freshness-restart-can-take-an-idle-moment.test.ts`: daemon
+- `test/a-freshness-restart-lets-a-running-review-finish.test.ts`: run
+- `test/a-full-fallback-author-selection-is-never-run-whole.test.ts`: select, f
+- `test/a-full-pass-respects-a-memory-held-light-pass-head.test.ts`: f, pass
+- `test/a-garden-branch-never-outlives-a-failed-pr.test.ts`: ws
+- `test/a-garden-branch-without-a-pr-is-deleted.test.ts`: f
+- `test/a-garden-child-retains-its-parent-pass-identity.test.ts`: dir, child, garden (+2)
+- `test/a-garden-filing-mints-its-task-id-off-the-daemon-loop.test.ts`: mint, timer, gate (+3)
+- `test/a-garden-history-read-decompresses-each-rotation-once.test.ts`: fixture, digests, rows
+- `test/a-garden-idle-check-reads-head-without-a-spawn.test.ts`: repo
+- `test/a-garden-is-running-only-after-its-process-starts.test.ts`: spawnPass, garden, fixture (+1)
+- `test/a-garden-pr-through-a-symlinked-checkout-lands-a-fresh-docs-index.test.ts`: origin, seed
+- `test/a-garden-whose-inventory-fails-waits-for-new-inputs.test.ts`: spec
+- `test/a-gardener-capture-never-defers-the-deploy-code-refresh.test.ts`: r, path
+- `test/a-gardener-draft-passes-machine-filing-admission.test.ts`: shard
+- `test/a-gardener-title-fits-commitlint.test.ts`: title
+- `test/a-gate-refusal-is-judged-not-asserted.test.ts`: planted, decision
+- `test/a-gate-sandbox-failure-keeps-its-errno.test.ts`: result
+- `test/a-gate-verdict-names-its-own-context.test.ts`: ctx, line, quiet (+1)
+- `test/a-gates-own-remedy-is-reachable.test.ts`: entry, got, declared (+3)
+- `test/a-generic-route-has-an-explicit-tool-bound.test.ts`: bound, spawnCalls
+- `test/a-generic-term-locates-no-owner.test.ts`: search
+- `test/a-genuine-blocker-does-not-restart-the-daemon.test.ts`: summary
+- `test/a-github-actions-incident-pauses-the-lanes-that-spend-ci.test.ts`: outage, reading, read (+4)
+- `test/a-github-change-re-derives-only-the-tasks-it-touches.test.ts`: rows, first
+- `test/a-goal-becomes-steps-the-fleet-can-run.test.ts`: result
+- `test/a-governor-that-sheds-must-recover.test.ts`: after
+- `test/a-grandfathered-stale-proof-is-reported-not-refused.test.ts`: joined
+- `test/a-green-reviewed-plan-pr-the-sweep-holds-merges.test.ts`: gh, sweep, outcome
+- `test/a-grep-proof-that-already-matches-is-refused-at-filing.test.ts`: t
+- `test/a-grep-proof-that-fails-only-on-its-form-is-an-advisory.test.ts`: v, verdict
+- `test/a-grep-proofs-base-is-read-without-a-checkout.test.ts`: v, built
+- `test/a-growing-task-cannot-record-its-own-ceiling.test.ts`: declared, diff, current (+1)
+- `test/a-guard-criterion-is-exempt-from-proof-discrimination.test.ts`: code, result
+- `test/a-guard-criterion-silences-the-proof-base-discrimination-warn.test.ts`: violations
+- `test/a-half-built-task-is-credited-in-full.test.ts`: violations
+- `test/a-hand-build-takes-the-dispatch-claim-the-fleet-honours.test.ts`: reserver, r
+- `test/a-handed-off-head-judgment-is-cancelled-at-its-bound.test.ts`: spawn
+- `test/a-handed-off-head-judgment-is-started-once-and-awaited-by-a-one-shot-sweep.test.ts`: pool
+- `test/a-harness-checkpoint-commit-never-fails-the-preopen-gate.test.ts`: repo, checked, gates (+1)
+- `test/a-harness-commit-keeps-an-already-staged-test-deletion.test.ts`: repo, landed
+- `test/a-harness-failure-before-any-worker-row-is-not-a-worker-failure.test.ts`: rows, line
+- `test/a-head-identity-red-is-rehomed-onto-a-conforming-branch.test.ts`: plan, ports
+- `test/a-head-whose-red-main-has-fixed-is-refreshed-by-admission.test.ts`: rows, board
+- `test/a-healthy-current-daemon-retracts-stale-deploy-failure-markers.test.ts`: h
+- `test/a-healthy-deploy-retracts-a-stale-failure.test.ts`: out
+- `test/a-held-fix-dispatch-key-names-its-holder.test.ts`: first
+- `test/a-held-fix-dispatch-never-claims-it-is-dispatching.test.ts`: held
+- `test/a-held-green-pr-names-its-hold-not-arming.test.ts`: d
+- `test/a-held-review-names-the-claim-it-stood-down-for.test.ts`: annotation
+- `test/a-high-risk-task-declares-what-its-band-means.test.ts`: t, v, res (+1)
+- `test/a-hook-child-does-not-inherit-the-pushing-repo.test.ts`: f
+- `test/a-host-gap-review-is-re-reviewed-not-body-repaired.test.ts`: h, held
+- `test/a-host-git-call-into-a-worker-worktree-runs-no-worker-code.test.ts`: n, stdinLog, commit
+- `test/a-host-git-call-keeps-its-credential-helper-through-a-held-loop.test.ts`: repo
+- `test/a-host-git-call-that-overflows-its-output-reports-the-overflow-not-epipe.test.ts`: error
+- `test/a-host-short-hold-reclaims-the-daemons-slack-first.test.ts`: pressure
+- `test/a-host-tsx-run-keeps-its-transpile-cache-on-scratch.test.ts`: tick
+- `test/a-host-write-by-redirect-is-refused-at-the-floor.test.ts`: r
+- `test/a-house-layout-site-is-judged-against-the-merge-base.test.ts`: sites, verdict
+- `test/a-hung-leak-locate-probe-ends-inside-the-shard-budget.test.ts`: cancelAt, startAt, env (+1)
+- `test/a-hung-worker-in-its-own-wait-loop-is-recovered.test.ts`: first, dog, row (+3)
+- `test/a-job-requeue-refused-while-its-run-is-running-is-retried-not-dropped.test.ts`: first, deferred, infra (+3)
+- `test/a-joining-approve-cuts-its-own-worktree.test.ts`: child, steps, w (+1)
+- `test/a-judged-escalation-reads-and-writes-github-off-the-loop.test.ts`: url
+- `test/a-judged-fix-lane-names-its-round-and-verdict-not-a-strike.test.ts`: result
+- `test/a-judged-pr-sees-only-its-own-fix-rounds.test.ts`: input
+- `test/a-kind-the-last-drain-placed-in-a-run-child-stays-there.test.ts`: completed
+- `test/a-landed-capture-stays-visible-until-the-checkout-holds-it.test.ts`: opts, fx, held (+1)
+- `test/a-landed-incident-is-never-re-captured-with-new-bytes.test.ts`: root, entry
+- `test/a-landed-rotation-is-read-without-new-loop-work.test.ts`: requests, original, fx (+4)
+- `test/a-landing-never-carries-forward-an-inherited-record.test.ts`: f, branch, A (+1)
+- `test/a-landing-proof-discriminates-an-existing-entry.test.ts`: head
+- `test/a-landing-push-failure-names-its-real-cause.test.ts`: origin, result, racingGit
+- `test/a-landing-whose-tree-equals-main-pushes-nothing.test.ts`: result
+- `test/a-lane-refill-packs-its-pool-disjoint-from-the-lanes-already-in-flight.test.ts`: X, Y, Z (+2)
+- `test/a-lane-releases-the-reserved-ids-it-never-filed.test.ts`: w, shim, released (+2)
+- `test/a-large-console-snapshot-is-sent-gzipped.test.ts`: zipped
+- `test/a-latched-restart-admits-no-work-its-drain-would-abandon.test.ts`: after, h, hold
+- `test/a-late-serve-worker-shed-cannot-overtake-its-restore.test.ts`: pending
+- `test/a-learning-is-credited-by-the-outcome-of-the-runs-it-reached.test.ts`: tied, context, plain (+11)
+- `test/a-learning-that-never-helps-sinks.test.ts`: entries, dir
+- `test/a-ledger-credit-row-finalises-the-run-it-credits.test.ts`: g, runs, ledger
+- `test/a-ledger-dedupe-window-holds-fingerprints-not-lines.test.ts`: k
+- `test/a-ledger-rotation-does-not-blind-the-serve-handoff-hold.test.ts`: site, seams
+- `test/a-ledger-that-grows-during-the-copy-is-re-copied.test.ts`: live, snap, n
+- `test/a-legacy-release-pin-is-re-recorded-under-the-current-formula.test.ts`: before, after, report
+- `test/a-light-pass-defers-a-ci-gate-timeout-it-cannot-refresh.test.ts`: outcome, s
+- `test/a-light-pass-does-not-wait-out-a-memory-admission.test.ts`: f, pass
+- `test/a-light-pass-names-a-review-already-in-flight.test.ts`: first, row
+- `test/a-light-pass-reaches-review-eligibility-without-waiting-on-ready-refresh-reads.test.ts`: hook, f, timing (+5)
+- `test/a-light-pass-review-backlog-never-holds-a-wait-pr-past-the-ceiling.test.ts`: first
+- `test/a-line-any-process-ran-keeps-its-hits-through-the-coverage-merge.test.ts`: output
+- `test/a-live-console-review-is-runnable.test.ts`: report, browser, result (+2)
+- `test/a-local-gate-run-has-no-bound-of-its-own.test.ts`: deadline, pid, leaf
+- `test/a-long-phase-still-pulses.test.ts`: rows, iteration
+- `test/a-long-unit-test-title-that-matches-nothing-fails-at-build.test.ts`: v
+- `test/a-loop-bounded-child-is-stopped-never-truncated.test.ts`: viaCallback, child, closed (+3)
+- `test/a-lost-review-posted-row-is-reappended-before-the-arm-gate-reads.test.ts`: run
+- `test/a-low-yield-garden-is-paced-by-its-inputs.test.ts`: fixture, now, pass
+- `test/a-lower-priority-task-does-not-take-a-file-a-waiting-higher-priority-task-needs.test.ts`: held, W, C (+2)
+- `test/a-lower-tier-overtakes-only-after-the-higher-tiers-own-measured-wait.test.ts`: at, context, started
+- `test/a-machine-capture-never-rewrites-a-tracked-feedback-entry.test.ts`: repo
+- `test/a-machine-garden-reads-inputs-off-the-daemon-loop.test.ts`: calls, garden, clock (+1)
+- `test/a-machine-gardener-pr-red-on-its-own-record-is-closed-not-re-escalated.test.ts`: f, result
+- `test/a-main-caused-red-refusal-amendment-is-retried-once-main-moves.test.ts`: f
+- `test/a-main-commit-no-workflow-ran-on-is-re-run.test.ts`: gaps, triggers, runs (+5)
+- `test/a-main-guard-red-decides-only-from-a-recent-main-run.test.ts`: r
+- `test/a-main-head-whose-required-check-has-not-registered-is-not-green.test.ts`: observation
+- `test/a-main-health-escalation-names-the-defect.test.ts`: observation
+- `test/a-main-owned-scope-refusal-is-retried-once-main-is-merged.test.ts`: h
+- `test/a-main-repair-fix-run-lost-at-a-daemon-restart-is-dispatched-again.test.ts`: ledgerPath, daemon
+- `test/a-main-repair-pr-carries-a-dispatcher-written-acceptance-block.test.ts`: req, h, body (+3)
+- `test/a-main-repair-proof-is-the-red-suite-never-a-comment-line.test.ts`: verdict, anchor, diff
+- `test/a-mandatory-registration-is-not-entanglement.test.ts`: v
+- `test/a-mechanical-census-red-fixes-itself.test.ts`: result, sourceSize
+- `test/a-memory-deferred-handoff-does-not-hold-the-serve-replace.test.ts`: c
+- `test/a-memory-deferred-handoff-sheds-worker-threads-and-fits.test.ts`: h
+- `test/a-memory-hold-is-named-as-memory.test.ts`: rows
+- `test/a-merge-conflict-round-merges-the-current-main.test.ts`: origin, f, round
+- `test/a-merge-hold-records-who-really-set-it.test.ts`: row, hold
+- `test/a-merge-refused-for-unread-mergeability-is-read-again-in-the-same-pass.test.ts`: h, result
+- `test/a-merged-fix-is-re-measured-against-its-symptom.test.ts`: fixture, deps
+- `test/a-merged-gate-garden-pr-cannot-hold-the-defuse-lane.test.ts`: state, fingerprint, first (+1)
+- `test/a-merged-scope-amendment-is-progress-to-the-fix-judge.test.ts`: built
+- `test/a-merged-tasks-shard-still-reads-queued-so-the-fleet-rebuilds-it.test.ts`: plan, dispatched, projection
+- `test/a-metadata-only-body-red-gets-its-proof-repaired-not-a-question.test.ts`: repaired
+- `test/a-missing-adhoc-lane-root-is-an-empty-survey.test.ts`: row, rows
+- `test/a-missing-capability-table-downgrades-a-frontier-lane-silently.test.ts`: root, result
+- `test/a-missing-commit-line-is-asked-for-not-discarded.test.ts`: recovery, resume
+- `test/a-missing-trailer-is-repairable-from-the-branch.test.ts`: deps, summary
+- `test/a-mixed-plan-and-source-diff-is-refused-before-push.test.ts`: v
+- `test/a-model-change-is-noticed.test.ts`: rows, report, served (+2)
+- `test/a-modified-test-line-reads-as-added-test-code.test.ts`: diff
+- `test/a-module-that-compiles-to-nothing-is-not-a-coverage-gap.test.ts`: missing, diff
+- `test/a-mount-comparison-across-unmatched-populations-is-not-a-measurement.test.ts`: armA, armB, cmp (+1)
+- `test/a-moved-test-is-found-by-its-unique-basename.test.ts`: repo, checked
+- `test/a-moved-test-is-the-same-file-to-the-plan-readers.test.ts`: repo, report, sources
+- `test/a-moved-test-keeps-its-tier-and-flake-history.test.ts`: committed, f, result
+- `test/a-moving-base-attributes-another-lanes-lines.test.ts`: run
+- `test/a-near-miss-run-branch-earns-no-credit.test.ts`: result
+- `test/a-never-worked-run-judges-no-canary-and-fills-no-arm.test.ts`: real, mixed, runs
+- `test/a-new-census-gate-cannot-ship-itself.test.ts`: diff, diffFiles
+- `test/a-new-ci-yml-job-cannot-ship-its-own-registration.test.ts`: files, diff
+- `test/a-new-codeql-alert-is-judged-and-never-holds-the-pr.test.ts`: h, row, prompt (+4)
+- `test/a-new-export-in-an-old-module-needs-a-caller.test.ts`: task
+- `test/a-new-file-needs-no-comment-load-row.test.ts`: current
+- `test/a-new-red-class-gets-a-fresh-fix-progress-judgment.test.ts`: rows, f, same (+2)
+- `test/a-new-repo-starts-from-zero-and-one-repos-quirks-become-global-law.test.ts`: result
+- `test/a-new-task-id-must-be-reserved-by-its-own-branch.test.ts`: v, diff
+- `test/a-new-test-is-committed-through-the-subpath-alias.test.ts`: repo, result
+- `test/a-new-test-is-placed-by-its-imports.test.ts`: text, features, placed (+1)
+- `test/a-newly-deployed-model-earns-its-lane-by-a-bake-off.test.ts`: input, proposals
+- `test/a-no-commit-fix-on-a-moved-main-refreshes-instead-of-replaying-the-old-merge.test.ts`: receipt, f
+- `test/a-non-code-head-is-identified-by-its-diff.test.ts`: result
+- `test/a-non-core-inbox-has-its-own-classification-producer.test.ts`: root, deps, response (+1)
+- `test/a-paired-dispatch-trial-shares-one-grader.test.ts`: parsed, rows, result (+15)
+- `test/a-passing-tests-printed-line-is-never-a-ci-failure-signature.test.ts`: tail
+- `test/a-pause-names-its-owner-and-ends.test.ts`: sha, ref, anchor (+7)
+- `test/a-pause-set-from-outside-the-fleet-is-an-incident-by-its-cost.test.ts`: rows, input, events
+- `test/a-paused-dispatch-phase-still-reviews.test.ts`: held, lines
+- `test/a-pending-garden-pr-is-due-only-when-it-could-have-moved.test.ts`: f
+- `test/a-pending-restart-ends-a-fix-workers-round.test.ts`: round, yielded, ref (+2)
+- `test/a-permanent-diff-refusal-is-not-retried-forever.test.ts`: candidate
+- `test/a-persisted-inbox-is-validated-once-per-object.test.ts`: c
+- `test/a-persisted-risk-ruling-reaches-the-linter.test.ts`: riskRuling, loaded, violation
+- `test/a-placeholder-draft-never-reaches-a-ratify-pr.test.ts`: violations
+- `test/a-plan-only-build-is-asked-whether-its-proofs-discriminate.test.ts`: verdict
+- `test/a-plan-only-diff-runs-the-suites-that-read-its-paths.test.ts`: real, selected, mixed
+- `test/a-plan-only-filing-passes-on-naming-coincidence-not-evidence.test.ts`: verdict
+- `test/a-plan-only-pr-requeues-its-cancelled-check.test.ts`: disposed, pr, rollup (+1)
+- `test/a-plan-pass-reads-each-shared-input-once.test.ts`: merged, projection, github
+- `test/a-plan-pr-held-only-by-an-optional-check-still-merges.test.ts`: shim, read
+- `test/a-plan-pr-is-merged-only-through-the-refreshed-direct-path.test.ts`: read, result, throwing
+- `test/a-plan-pr-is-not-refreshed-for-an-unread-tree-or-a-path-it-cannot-reach.test.ts`: result
+- `test/a-plan-pr-on-unknown-mergeability-is-re-read-then-merged-or-escalated.test.ts`: h, result
+- `test/a-plan-pr-past-its-refresh-bound-asks-the-operator.test.ts`: f, failure
+- `test/a-plan-pr-refusal-row-names-the-tasks-the-lint-refused.test.ts`: row
+- `test/a-plan-step-is-done-only-on-executor-evidence.test.ts`: execution
+- `test/a-playwright-bump-rebuilds-the-image.test.ts`: runGit
+- `test/a-policy-that-enables-cash-still-reads.test.ts`: policy
+- `test/a-polling-reader-warms-the-board-gateway.test.ts`: gated
+- `test/a-posted-gate-is-read-by-its-posted-name-and-run-scoped-id.test.ts`: candidates
+- `test/a-pr-held-only-by-a-superseded-failed-run-gets-a-branch-refresh.test.ts`: red, h, reads
+- `test/a-pr-names-the-lane-that-owns-it.test.ts`: code
+- `test/a-pr-opens-proof-run-never-blocks-the-daemon-loop.test.ts`: sync, awaited
+- `test/a-pr-red-on-mains-failing-tests-is-base-red-whatever-its-check-is-called.test.ts`: h
+- `test/a-pr-repair-in-flight-is-invisible-to-the-next-repairer.test.ts`: first
+- `test/a-pr-under-repair-names-its-holder.test.ts`: second, shim
+- `test/a-pr-whose-stage-stops-moving-is-named-within-thirty-minutes.test.ts`: f
+- `test/a-precondition-reader-bound-is-injected-not-waited-on.test.ts`: result
+- `test/a-prerequisite-pr-body-carrying-a-task-trailer-is-refused.test.ts`: refusal
+- `test/a-preserved-fix-owner-patch-reaches-the-next-fix-round.test.ts`: p, work, prompt
+- `test/a-printed-remedy-is-never-applied.test.ts`: outcome
+- `test/a-prless-run-beside-a-later-pr-is-an-ending.test.ts`: coverage
+- `test/a-progress-judge-decides-the-next-fix-round.test.ts`: rows, f, input (+4)
+- `test/a-promise-harvest-ignores-damage-owned-by-another-task.test.ts`: result
+- `test/a-promise-harvest-reads-only-the-rotations-its-pr-can-be-in.test.ts`: args, result, shim (+4)
+- `test/a-promoted-standby-serves-fresh-committed-bodies.test.ts`: standby
+- `test/a-prompt-surface-edit-carries-its-own-fixture.test.ts`: result, code, source (+2)
+- `test/a-prompt-surface-refusal-names-a-remedy-that-exists.test.ts`: verdict, msg
+- `test/a-proof-amendment-identity-row-is-not-a-fix-strike.test.ts`: ports, identity, lines (+1)
+- `test/a-proof-can-name-a-second-runners-suite.test.ts`: why, p
+- `test/a-proof-can-name-an-extensionless-file.test.ts`: v, reason
+- `test/a-proof-that-cannot-execute-is-refused-at-author-time.test.ts`: run, r
+- `test/a-proof-the-reviewer-will-refuse-is-caught-before-the-push.test.ts`: refusals, clean
+- `test/a-proposal-outlives-its-own-task.test.ts`: plan, c
+- `test/a-prose-reply-reaches-the-fleet-as-an-input.test.ts`: res, body, entry (+2)
+- `test/a-prospective-aa-earns-a-clean-receipt.test.ts`: dir, parsed, result (+1)
+- `test/a-provider-unreadable-for-an-hour-pages-the-operator.test.ts`: dir
+- `test/a-pull-request-cannot-file-and-credit-the-same-task.test.ts`: r
+- `test/a-push-does-not-re-ask-a-head-independent-question.test.ts`: first, second, root (+1)
+- `test/a-push-that-falsifies-its-open-prs-own-proof-is-caught-at-pre-push.test.ts`: source
+- `test/a-quarantined-durable-slot-takes-the-next-credit.test.ts`: deps, first, second (+2)
+- `test/a-question-carries-a-default-with-undo.test.ts`: e, nowMs, applied (+2)
+- `test/a-queued-branch-is-not-refreshed-for-staleness.test.ts`: behind, behindMainByPr, queued
+- `test/a-queued-task-whose-work-landed-is-reconciled.test.ts`: actions
+- `test/a-quiet-worker-checkpoint-push-skips-the-pr-gates.test.ts`: endRound
+- `test/a-quiet-worker-round-end-is-resumed-from-its-checkpoint.test.ts`: history, node
+- `test/a-ratchet-measures-the-committed-diff.test.ts`: repo
+- `test/a-ratification-pr-can-actually-land.test.ts`: criteria
+- `test/a-ratification-stamp-carries-no-date-the-model-invented.test.ts`: stamp
+- `test/a-re-review-always-ends-in-a-recorded-outcome.test.ts`: head
+- `test/a-re-run-review-names-why-its-pending-owner-is-gone.test.ts`: row
+- `test/a-re-run-review-takes-over-a-dead-owners-pending.test.ts`: result
+- `test/a-reachability-witness-survives-a-line-shift.test.ts`: rows
+- `test/a-reaction-answers-an-escalation.test.ts`: gateway, result, evidence (+1)
+- `test/a-read-model-recycle-loop-escalates-once.test.ts`: stateDir, gh, h
+- `test/a-read-model-worker-can-run-as-a-child-process.test.ts`: saved, w, handle (+1)
+- `test/a-read-only-cash-worker-keeps-each-request-under-the-long-context-line.test.ts`: outcome
+- `test/a-read-route-never-scans-the-whole-ledger.test.ts`: body, before, answer
+- `test/a-ready-plan-pr-merges-on-the-next-pass.test.ts`: h, plan, line (+1)
+- `test/a-ready-pr-is-armed-and-its-review-admitted-on-the-next-light-pass.test.ts`: h, row, pr (+2)
+- `test/a-ready-pr-is-refreshed-when-main-changed-its-files-since-its-ci-ran.test.ts`: h, facts
+- `test/a-receipt-names-the-worker-that-built-the-pr.test.ts`: r
+- `test/a-reclaim-needs-proof-of-abandonment-and-announces-itself.test.ts`: run, origin, r (+2)
+- `test/a-recon-cannot-propose-its-own-task.test.ts`: reg, harvest, outcomes
+- `test/a-record-that-promises-follow-up-tasks-reports-them-for-harvest.test.ts`: result, filed, base (+4)
+- `test/a-recovered-daemon-is-not-recycled-before-its-first-pass.test.ts`: rows, verdict
+- `test/a-recovered-headroom-breach-closes-its-own-escalation.test.ts`: issues, candidates, github (+2)
+- `test/a-recovered-scheduled-job-leaves-its-escalation-open-forever.test.ts`: code, out
+- `test/a-recycle-drain-takes-a-ci-wait-at-its-next-poll.test.ts`: outcome
+- `test/a-recycle-ends-a-round-that-has-no-boundary-yet.test.ts`: r, raw, rows
+- `test/a-recycle-finds-a-holders-worktree-where-the-container-mounts-it.test.ts`: r
+- `test/a-recycle-pause-admits-no-new-review-worker.test.ts`: merged, summary, paused (+2)
+- `test/a-recycle-that-dies-before-it-stops-the-container-takes-its-pause-with-it.test.ts`: r
+- `test/a-recycled-container-releases-the-claims-it-held.test.ts`: reserver, results
+- `test/a-red-branch-behind-its-base-spends-a-strike-first.test.ts`: decision, outcome
+- `test/a-red-check-arrives-with-its-reason.test.ts`: r, failures, region (+1)
+- `test/a-red-coverage-nightly-run-raises-a-needs-human-issue.test.ts`: found, r
+- `test/a-red-decided-below-mains-head-is-re-judged-at-the-head.test.ts`: h
+- `test/a-red-held-by-a-fleet-pause-does-not-trip-the-stage-backstop.test.ts`: f, held, free (+2)
+- `test/a-red-main-escalation-names-its-first-red-pr.test.ts`: observation
+- `test/a-red-main-fix-brief-carries-the-merges-since-green.test.ts`: merge, since
+- `test/a-red-main-is-attributed-by-running-ci-on-its-cancelled-commits.test.ts`: cancelled, probeSha, probe (+2)
+- `test/a-red-main-is-seen-while-a-run-holds-the-daemon.test.ts`: light
+- `test/a-red-main-names-the-two-merges-that-met-in-it.test.ts`: h
+- `test/a-red-main-on-a-ratified-ceiling-records-itself.test.ts`: fetch, lane, daemon (+1)
+- `test/a-red-main-once-carried-is-refreshed-at-unread-distance.test.ts`: h
+- `test/a-red-main-repair-is-keyed-by-its-red-not-its-located-merge.test.ts`: path, pr, lane (+1)
+- `test/a-red-main-repairs-itself-fix-pr-then-revert-pr.test.ts`: fetch, path, pr (+9)
+- `test/a-red-main-stands-down-every-fix-it-could-have-caused.test.ts`: run, main, r
+- `test/a-red-main-whose-run-history-window-holds-no-green-reuses-its-located-culprit.test.ts`: locatedAt
+- `test/a-red-no-file-can-fix-gets-no-worker.test.ts`: mixed, result, diff (+1)
+- `test/a-red-pr-first-takes-the-main-that-already-fixed-it.test.ts`: h
+- `test/a-red-pr-with-no-enumerable-check-hands-nothing-to-a-fixer.test.ts`: outcome
+- `test/a-red-pr-with-nothing-left-to-merge-is-closed-as-superseded.test.ts`: seen
+- `test/a-red-proof-discrimination-check-reaches-proof-amendment.test.ts`: observed
+- `test/a-red-quality-gate-is-visible-to-the-sweep.test.ts`: checksState, redRequiredChecks, pr (+2)
+- `test/a-red-shared-across-prs-is-repaired-on-main-once.test.ts`: reads, row, rung
+- `test/a-red-that-never-recovers-on-retry-across-prs-is-inherited-from-main.test.ts`: red, green
+- `test/a-red-the-diff-cannot-reach-is-a-flake-not-a-scope-amendment.test.ts`: attribution
+- `test/a-redraft-walks-to-a-model-that-has-not-failed-it.test.ts`: args
+- `test/a-refusal-amendment-marker-proof-is-graded-at-head-and-base.test.ts`: run, head, record
+- `test/a-refusal-amendment-proof-names-its-own-run.test.ts`: drafted, matched
+- `test/a-refusal-is-a-verdict-not-a-strike.test.ts`: verdict, disposition
+- `test/a-refusal-names-the-remedy-that-works.test.ts`: result
+- `test/a-refused-commit-leaves-no-staged-residue.test.ts`: repo
+- `test/a-refused-dependabot-pr-gets-a-full-review.test.ts`: f, pass
+- `test/a-refused-dispatch-returns-with-a-verdict.test.ts`: runStart, row, o
+- `test/a-refused-green-merge-records-why-and-reruns-a-stale-check.test.ts`: live, h, disposed (+2)
+- `test/a-refused-pr-open-names-its-branch.test.ts`: fx, result, refused (+2)
+- `test/a-refused-scope-amendment-never-parks-its-pr.test.ts`: f, result, rows (+2)
+- `test/a-refuted-flake-claim-releases-the-head-for-a-real-fix.test.ts`: f
+- `test/a-refuted-flake-never-holds-its-head.test.ts`: rows
+- `test/a-released-human-ask-leaves-the-inbox.test.ts`: world, views
+- `test/a-relocation-across-files-is-still-a-relocation.test.ts`: r, first
+- `test/a-remedy-that-changed-nothing-is-dispatched-again.test.ts`: disposition
+- `test/a-rename-only-pull-request-takes-the-fast-lane.test.ts`: repo
+- `test/a-renamed-shard-reads-as-a-re-issued-id.test.ts`: repo
+- `test/a-renamed-shard-silently-becomes-a-second-concern.test.ts`: v
+- `test/a-repair-queued-before-a-review-is-charged-before-it.test.ts`: c, row
+- `test/a-repair-refused-for-memory-outranks-a-new-build-start.test.ts`: verdict
+- `test/a-repair-worker-prompt-is-built-for-the-selected-provider.test.ts`: f
+- `test/a-repaired-body-is-a-new-review-input.test.ts`: deps
+- `test/a-repeated-checkpoint-stop-is-resumed-only-when-the-judge-says-so.test.ts`: fn, result
+- `test/a-repeated-gate-observation-is-one-row.test.ts`: clock
+- `test/a-repeated-stale-reviewer-skip-asks-for-a-restart.test.ts`: result, lines, rendered (+1)
+- `test/a-replayed-review-keeps-the-required-status-publisher.test.ts`: result
+- `test/a-reply-is-understood-before-it-is-acted-on.test.ts`: result, rule, rendered
+- `test/a-reply-on-a-feedback-grill-issue-answers-the-feedback-record.test.ts`: id, f, before (+4)
+- `test/a-repo-skill-no-worker-can-reach.test.ts`: result
+- `test/a-report-with-no-reader-is-not-a-report.test.ts`: ch
+- `test/a-requeue-never-cancels-a-sibling-run.test.ts`: cancelled
+- `test/a-requeued-task-is-not-held-by-its-own-spent-checkpoint-branch.test.ts`: ref
+- `test/a-required-check-outside-ci-yml-has-a-local-route.test.ts`: result
+- `test/a-required-comment-must-not-cost-a-relocation.test.ts`: relocated
+- `test/a-reservation-names-its-holder.test.ts`: reserver, reservation, refused (+6)
+- `test/a-reservation-records-the-branch-that-files-it.test.ts`: reserver, amendPush, gateHolder (+1)
+- `test/a-reservation-says-whether-anything-still-holds-it.test.ts`: code, r, deps
+- `test/a-reservation-seeds-from-the-namespace-it-owns.test.ts`: h, reserver
+- `test/a-reservation-that-cannot-name-its-holder-is-repairable.test.ts`: remote
+- `test/a-restart-budget-that-runs-out-says-so.test.ts`: beat
+- `test/a-restart-checkpoint-keeps-undeclared-work.test.ts`: origin, seed, ended (+1)
+- `test/a-restart-is-only-warranted-by-a-material-advance.test.ts`: svc
+- `test/a-restart-latched-while-a-lane-has-no-safe-boundary-keeps-refilling.test.ts`: h
+- `test/a-restarted-daemon-credit-scan-reads-digests-not-archives.test.ts`: restarted
+- `test/a-restarting-serve-answers-503-with-its-state.test.ts`: started, port, body
+- `test/a-retained-start-step-keeps-its-terminal-steps-across-rotation.test.ts`: after
+- `test/a-retention-row-names-its-worker-and-holder.test.ts`: memo, pass, log (+3)
+- `test/a-retired-index-line-keeps-its-frozen-bullet.test.ts`: rules, texts, planned
+- `test/a-retired-record-is-not-graded-on-proofs-it-will-never-run.test.ts`: result
+- `test/a-retired-record-is-not-held-to-unbuilt-proofs.test.ts`: result
+- `test/a-retired-surface-keeps-no-dispatchable-task.test.ts`: violations
+- `test/a-retired-task-is-not-a-recoverable-blocker.test.ts`: retired, plainBlocked, plan (+1)
+- `test/a-retirement-that-names-its-superseding-task-keeps-its-origin-held.test.ts`: repo, deps, sources (+4)
+- `test/a-retracted-fact-is-pulled-from-what-cites-it.test.ts`: approvedSkills, actions, root
+- `test/a-retro-drafts-skills-from-transcripts.test.ts`: ledgerNdjson
+- `test/a-retro-that-cannot-publish-backs-off.test.ts`: github, decision, record (+3)
+- `test/a-retro-that-cannot-publish-escalates-instead-of-retrying.test.ts`: rows, decision, d
+- `test/a-reused-task-id-is-refused-in-review.test.ts`: repo, diff
+- `test/a-review-fail-handed-back-for-the-sandbox-is-re-reviewed-on-a-newer-image.test.ts`: requested
+- `test/a-review-finding-is-tracked-across-rounds.test.ts`: report
+- `test/a-review-lane-verdict-reaches-the-retro-miners.test.ts`: runs, records
+- `test/a-review-lock-older-than-its-ttl-is-reclaimable.test.ts`: result
+- `test/a-review-materializes-the-exact-pr-head.test.ts`: prNumber, fixture, result
+- `test/a-review-refused-because-its-worktree-vanished-is-re-reviewed.test.ts`: h, result
+- `test/a-review-setup-refused-at-the-same-input-is-not-re-admitted-every-pass.test.ts`: ledgerPath, disposed, d1 (+1)
+- `test/a-review-that-cannot-read-its-diff-refuses.test.ts`: out
+- `test/a-review-withheld-on-a-timed-out-read-is-rerun-next-pass.test.ts`: h
+- `test/a-reviewer-ahead-of-main-is-fresh.test.ts`: main, result
+- `test/a-reviewer-freshness-check-survives-one-stalled-github-handshake.test.ts`: service
+- `test/a-reviewer-verdict-survives-unrelated-main-churn.test.ts`: freshness
+- `test/a-reviews-plan-lint-runs-in-a-child-not-on-the-loop.test.ts`: saved, output, result
+- `test/a-root-owned-runtime-path-is-refused-at-boot.test.ts`: r, owner
+- `test/a-rotation-carries-only-what-readers-read.test.ts`: fx, rows, merged
+- `test/a-round-that-changed-nothing-is-not-a-missing-commit-line.test.ts`: repo, refused
+- `test/a-router-that-never-explores-can-never-compare-its-own-arms.test.ts`: decision, explored, out (+1)
+- `test/a-routing-choice-logs-its-probability.test.ts`: share, capacities, selection (+4)
+- `test/a-routing-recommendation-is-a-proposal-never-a-live-mutation.test.ts`: cheap, costly, cmp (+1)
+- `test/a-rule-15-refusal-escalates-as-contradictory-though-it-names-its-own-remedy.test.ts`: d
+- `test/a-rule-15-split-is-known-before-the-push.test.ts`: v
+- `test/a-rule-about-a-gate-cannot-be-measured-by-the-ledger.test.ts`: v
+- `test/a-rule-body-loads-only-when-its-headline-is-taken.test.ts`: index
+- `test/a-rule-checks-failure-is-titled-by-its-gate-not-commitlint.test.ts`: run
+- `test/a-rule-that-keeps-failing-becomes-an-instrument.test.ts`: drafted
+- `test/a-run-child-owns-its-github-token-and-credential-socket.test.ts`: code, child
+- `test/a-run-newest-fact-read-uses-a-task-run-index.test.ts`: db
+- `test/a-run-task-advance-is-classified-by-review-path.test.ts`: repo, codeSha, originMainSha (+5)
+- `test/a-run-that-ended-without-a-pr-is-not-missing-data.test.ts`: result
+- `test/a-run-that-never-worked-is-not-a-class-sample.test.ts`: runs
+- `test/a-run-that-never-worked-skews-no-median.test.ts`: records, fold, findings
+- `test/a-run-that-throws-writes-no-verdict.test.ts`: fx, verdicts, sentinel (+1)
+- `test/a-run-unfiled-scope-need-is-routed-not-dropped.test.ts`: f
+- `test/a-run-worktree-without-node-modules-is-refused-before-its-worker.test.ts`: repo, source
+- `test/a-runaway-worker-is-visible-before-it-finishes.test.ts`: root, ledgerPath, sensor (+2)
+- `test/a-runnable-task-the-disjoint-pack-passes-over-is-named-in-a-row.test.ts`: X, Y, observedByTask
+- `test/a-runner-notice-is-not-the-failing-test.test.ts`: log
+- `test/a-running-ci-is-never-read-as-a-stalled-wait.test.ts`: outcome
+- `test/a-running-long-run-is-reported-once.test.ts`: first, pass, second
+- `test/a-scheduling-edit-keeps-an-operator-release.test.ts`: approved, reading, stale
+- `test/a-scope-amendment-lints-before-it-pushes.test.ts`: base, text, verdict
+- `test/a-scope-amendment-proves-only-what-it-added.test.ts`: deps, paths, outcome (+1)
+- `test/a-scout-refusal-row-keeps-its-own-step-name.test.ts`: ledger, spec, landed (+1)
+- `test/a-scratch-workspace-holding-unpushed-commits-is-bundled-before-removal.test.ts`: original, r, bundle
+- `test/a-second-image-recycle-waits-for-the-host-lock.test.ts`: holder
+- `test/a-security-arm-refusal-names-its-hold.test.ts`: f
+- `test/a-selector-shadow-run-with-a-mass-failure-files-nothing.test.ts`: mainFailures
+- `test/a-self-certifying-proof-warns-at-filing-time.test.ts`: t, text, violations
+- `test/a-self-improvement-promotes-only-across-seeds-and-orders.test.ts`: gate, seeds
+- `test/a-serve-only-image-rebuild-reaches-serve.test.ts`: h, out
+- `test/a-settled-run-child-never-pins-its-engine-or-plan-snapshot.test.ts`: dir, outcome, status (+1)
+- `test/a-shadow-diff-row-is-written-only-for-a-real-difference.test.ts`: result
+- `test/a-shadow-judge-measures-agreement.test.ts`: key
+- `test/a-shard-cancelled-at-its-timeout-names-its-failure.test.ts`: named
+- `test/a-shard-repair-of-a-merged-task-passes-the-plan-pr-preflight.test.ts`: f
+- `test/a-shard-that-will-skip-installs-nothing.test.ts`: r, job, outputs
+- `test/a-shards-proof-cannot-target-its-own-file.test.ts`: proofs
+- `test/a-shared-declared-surface-never-withdraws-a-task-whose-proofs-fail.test.ts`: sources
+- `test/a-shifted-clock-moves-the-file-clock-with-it.test.ts`: before, out, after
+- `test/a-sibling-build-that-does-not-exist-does-not-block-dispatch.test.ts`: observation
+- `test/a-signal-ended-reviewer-is-re-run-once.test.ts`: f
+- `test/a-signal-only-skill-draft-is-never-staged.test.ts`: draft, rows, id (+3)
+- `test/a-signal-terminated-fix-worker-is-not-a-commit-refusal.test.ts`: first, second
+- `test/a-silent-daemon-is-noticed-by-another.test.ts`: stop, f, w
+- `test/a-single-long-serve-stall-raises-the-loop-lag-incident.test.ts`: rows, finding, silentMs (+6)
+- `test/a-size-ledger-is-not-a-score-floor.test.ts`: verdict
+- `test/a-skill-draft-eval-can-start-while-the-fleet-works.test.ts`: fx
+- `test/a-skill-draft-is-approved-only-after-a-passing-held-out-eval.test.ts`: outcome
+- `test/a-skill-draft-is-judged-on-tasks-it-never-saw.test.ts`: corpus, r, ownSupporting
+- `test/a-skill-draft-must-beat-its-absence-on-held-out-tasks.test.ts`: selection, dispatcherFor, verdict (+2)
+- `test/a-skill-draft-verdict-read-survives-appends-to-the-live-ledger.test.ts`: markdown, id, declines (+4)
+- `test/a-skill-is-withheld-on-a-seeded-share-of-runs.test.ts`: observed, rows, report
+- `test/a-skip-guard-reached-through-a-class-variable-is-enumerated.test.ts`: text, guards, shell (+1)
+- `test/a-slice-union-pass-reads-only-what-it-has-not-loaded.test.ts`: fixture, whole, first (+1)
+- `test/a-slow-lane-death-names-its-unit.test.ts`: workerUrl
+- `test/a-slow-review-cannot-collapse-review-width.test.ts`: nowMs, lines, shed (+1)
+- `test/a-source-text-assertion-cannot-survive-instrumentation.test.ts`: plan
+- `test/a-stale-dirty-fix-owner-is-preserved-and-reclaimed.test.ts`: row, before
+- `test/a-stale-plan-proof-red-takes-the-proof-repair-route-not-a-code-round.test.ts`: f
+- `test/a-stale-proof-is-invisible-until-a-capped-verdict-hours-later.test.ts`: result, code
+- `test/a-stale-proof-verdict-survives-the-log-tail-the-sweep-reads.test.ts`: tail
+- `test/a-stale-tick-read-generation-is-never-served.test.ts`: clockMs, published, read (+1)
+- `test/a-stale-tsx-cache-file-is-pruned-and-the-cache-kept.test.ts`: r
+- `test/a-stale-worker-smoke-container-pins-no-image.test.ts`: out
+- `test/a-stall-profile-covers-the-whole-stall-and-names-callers.test.ts`: deadline, summary
+- `test/a-stall-profile-names-the-sync-spawns-the-meter-saw.test.ts`: options, profiler
+- `test/a-stalled-escalated-pr-names-its-original-escalation.test.ts`: s
+- `test/a-stalled-pr-probes-main-itself-before-escalating.test.ts`: h, probe, files
+- `test/a-stalled-reader-is-not-evidence-against-codex.test.ts`: t, monotonic, capacity
+- `test/a-stalled-stage-escalation-waits-for-a-live-review-and-never-holds-a-fix.test.ts`: f
+- `test/a-starved-plan-pr-preflight-leg-times-out-and-is-asked-again.test.ts`: repo, marker, result
+- `test/a-status-flip-is-not-a-task-edit.test.ts`: carved, oldText, newText (+2)
+- `test/a-step-filtered-ledger-stream-keeps-only-its-own-rows.test.ts`: fixture
+- `test/a-step-wired-census-gate-is-not-entanglement.test.ts`: diff, r
+- `test/a-stood-down-fix-rung-re-derives-its-remedy.test.ts`: lines, f
+- `test/a-stuck-in-process-review-is-aborted-and-readmitted.test.ts`: first
+- `test/a-subsystem-word-inside-a-proof-target-path-is-not-a-concern.test.ts`: prose
+- `test/a-suffixed-draft-placeholder-is-minted-and-an-unminted-id-never-lands.test.ts`: fragmentYaml, deps
+- `test/a-suite-is-not-a-second-concern.test.ts`: t
+- `test/a-suite-that-walks-an-import-closure-joins-its-diffs.test.ts`: result, readers
+- `test/a-superseded-check-attempt-is-not-a-live-failure.test.ts`: rollup
+- `test/a-superseded-escalation-closes-itself.test.ts`: first, second, superseded
+- `test/a-supersession-close-rechecks-the-winner.test.ts`: sweep
+- `test/a-sweep-disposition-is-ledgered-once.test.ts`: d
+- `test/a-sweep-observed-merge-counts-in-the-pr-flow-goal.test.ts`: rows
+- `test/a-sweep-observed-merge-drains-the-queue-governor.test.ts`: lines
+- `test/a-sweep-pass-caps-its-stale-proof-supersession-closes.test.ts`: views, observed, deferred
+- `test/a-sweep-seam-change-selects-the-verdict-reuse-suite.test.ts`: selection
+- `test/a-sweep-stack-check-reads-the-listed-body.test.ts`: rest, check
+- `test/a-synthetic-fix-task-declares-its-pr-surface.test.ts`: result
+- `test/a-synthetic-fix-task-has-a-surface.test.ts`: changedPaths, stale
+- `test/a-takeover-inside-the-grace-period-loses-at-task-id-existence.test.ts`: rel, record, line (+1)
+- `test/a-task-already-merged-is-done-not-transient.test.ts`: summary
+- `test/a-task-credited-first-by-a-refused-pr-reconciles-from-its-later-merge.test.ts`: c
+- `test/a-task-file-landing-is-not-held-by-a-plan-lint-red-only-main-carries.test.ts`: ids, f, result (+2)
+- `test/a-task-id-prefixed-title-that-matches-nothing-fails-at-build.test.ts`: v
+- `test/a-task-waits-on-its-precondition-not-its-breaker.test.ts`: subject, summary, opts (+1)
+- `test/a-task-whose-deliverable-is-plan-text-can-be-credited.test.ts`: github, ledger, t (+1)
+- `test/a-task-with-an-open-pull-request-never-gets-a-second-one.test.ts`: deferred, hand, driven
+- `test/a-taskless-prs-ended-fix-rung-is-read-under-its-own-key.test.ts`: f
+- `test/a-test-a-pull-request-adds-is-run-again-and-again-before-merge.test.ts`: repo, once, red (+4)
+- `test/a-test-helper-change-runs-the-slow-tier.test.ts`: stub, r
+- `test/a-test-helper-is-the-concern-its-suites-accompany.test.ts`: files
+- `test/a-test-only-coverage-skip-is-not-an-incomplete-shadow-run.test.ts`: report
+- `test/a-test-outside-strykers-command-is-invisible.test.ts`: result
+- `test/a-test-process-never-plans-a-bind-under-the-real-scratch-root.test.ts`: r
+- `test/a-test-process-never-sweeps-the-real-temp-root.test.ts`: child
+- `test/a-test-run-inside-a-worker-tree-reserves-its-own-memory.test.ts`: pid, sampler, store (+2)
+- `test/a-test-that-writes-the-tracked-tree-is-observed-by-every-other-worker.test.ts`: probe
+- `test/a-thread-parses-a-pinned-plan-only-when-it-first-reads-one.test.ts`: first, check, row (+3)
+- `test/a-tick-read-is-aged-from-when-it-was-published.test.ts`: clock, published
+- `test/a-time-field-diff-is-timing-only-when-the-source-gap-explains-it.test.ts`: d, epoch
+- `test/a-title-proof-that-passes-on-an-empty-base-is-refused.test.ts`: t, resolve, violations
+- `test/a-top-level-scratch-workspace-idle-for-12-hours-is-removed.test.ts`: idle, r
+- `test/a-trailer-pr-is-judged-against-the-task-it-credits.test.ts`: result
+- `test/a-transient-github-read-never-ends-a-ci-wait.test.ts`: deps, outcome
+- `test/a-tree-walk-red-a-pr-causes-is-never-a-flake-incident.test.ts`: h
+- `test/a-tree-walk-red-a-pr-causes-is-never-diff-cannot-reach.test.ts`: attribution
+- `test/a-trial-run-is-one-routing-arm.test.ts`: arm
+- `test/a-type-only-verdict-cannot-fail-silently.test.ts`: diff
+- `test/a-union-read-honours-its-step-filter.test.ts`: union, deps
+- `test/a-union-read-of-an-unretained-step-is-refused.test.ts`: code, findings, source (+1)
+- `test/a-unit-test-proof-passes-only-when-its-run-completes.test.ts`: proof
+- `test/a-unit-test-proof-that-resolves-to-no-test-is-refused.test.ts`: t, resolve
+- `test/a-verdict-class-is-not-a-failure-class-until-its-members-are-joined-to-merge-state.test.ts`: dist, rendered
+- `test/a-verdict-is-reused-when-nothing-it-judged-changed.test.ts`: deps, summary, disposed (+3)
+- `test/a-verdict-written-in-a-runner-never-reaches-the-ledger-that-reports-it.test.ts`: local, central, end (+5)
+- `test/a-view-replay-finds-a-stale-reuse.test.ts`: db, opts, delegate
+- `test/a-view-unit-s-measured-cost-survives-a-restart.test.ts`: f, moved, second (+2)
+- `test/a-view-with-no-switch-is-not-built.test.ts`: input, f
+- `test/a-watchdog-tick-that-never-exits-is-killed-at-a-deadline.test.ts`: h, calls
+- `test/a-wedged-serve-generation-is-restarted-by-its-supervisor.test.ts`: refused, r, row
+- `test/a-withdrawn-credit-never-latches-a-task-blocked.test.ts`: proj
+- `test/a-withdrawn-record-sizing-warning.test.ts`: violation
+- `test/a-withheld-review-counts-toward-the-daemons-freshness-pressure.test.ts`: made
+- `test/a-worker-branch-must-be-shaped-for-dispatch.test.ts`: result
+- `test/a-worker-init-names-the-plugins-and-skills-it-loaded.test.ts`: row
+- `test/a-worker-may-add-the-test-its-proof-names.test.ts`: repo, result
+- `test/a-worker-may-not-apply-the-edit-its-gate-printed.test.ts`: task, prompt, declared (+2)
+- `test/a-worker-refusal-becomes-a-plan-amendment.test.ts`: found, f
+- `test/a-worker-runs-one-test-suite-at-a-time.test.ts`: r
+- `test/a-worker-runs-the-cheap-gates-before-it-pushes.test.ts`: contract
+- `test/a-worker-spawn-reads-no-ledger-on-the-daemon-loop.test.ts`: rows, expected
+- `test/a-worker-thread-makes-no-setup-dirs-and-a-foreign-namespace-dir-is-kept.test.ts`: root, refuse
+- `test/a-worker-tree-peak-names-its-agent-cli-share.test.ts`: procs
+- `test/a-worker-typecheck-starts-warm-in-a-memory-sized-slot-pool.test.ts`: seed, wt, canWrite
+- `test/a-workflow-editing-task-is-routed-to-an-operator-build.test.ts`: wf, plain, opts
+- `test/a-workspace-parent-root-is-never-removed-and-its-children-are-judged.test.ts`: r
+- `test/a-worktree-being-added-is-alive-and-a-failed-add-frees-its-claim.test.ts`: fx, o, reserver
+- `test/a-worktree-locked-while-initializing-is-reaped.test.ts`: wt, summary, row
+- `test/a-worktree-search-skips-the-task-catalog-unless-named.test.ts`: repo
+- `test/a-writer-that-cannot-resume-still-names-its-commit.test.ts`: repo, recovery
+- `test/a-yielded-run-resumes-ahead-of-fresh-work.test.ts`: ids
+- `test/acceptance-block-truncation-repair.test.ts`: diagnostics
+- `test/acceptance-gate-body-repair.test.ts`: repair, repaired
+- `test/acceptance-gate-plan-resolver.test.ts`: verdict
+- `test/account-identity-is-readable.test.ts`: route
+- `test/acr-build-image-tag.test.ts`: jobs
+- `test/acr-build-sdk-trigger.test.ts`: repo, git, lock (+3)
+- `test/acr-build-trigger.test.ts`: build
+- `test/action-reconciliation-partial-success.test.ts`: result
+- `test/action-reconciliation-retry.test.ts`: result
+- `test/action-results-bounds.test.ts`: projection
+- `test/action-results-redaction.test.ts`: rows
+- `test/action-results-route.test.ts`: projection, partial, route
+- `test/action-results-torn-rows.test.ts`: envelope
+- `test/actions-view.test.ts`: root, rows, body (+8)
+- `test/adaptive-lifetime-pressure-builds-its-own-shards.test.ts`: result
+- `test/adaptive-review-capacity.test.ts`: state, result, unavailable (+4)
+- `test/adaptive-review-widener-can-widen.test.ts`: result
+- `test/added-library-calls-are-not-changed-symbols.test.ts`: diff
+- `test/adhoc-lane-root.test.ts`: config, lanes, porcelain
+- `test/admission-does-not-wait-behind-the-sweep.test.ts`: daemon, summary
+- `test/admission-pr-flow-gardening.test.ts`: measured, changed, f (+11)
+- `test/agent-delegation-acceptance.test.ts`: envelope, accept
+- `test/agent-delegation-envelope.test.ts`: envelope
+- `test/agent-delegation-human-gates.test.ts`: envelope
+- `test/agent-delegation-receipts.test.ts`: envelope, response, body
+- `test/agent-delegation-replay.test.ts`: envelope, parent, forward
+- `test/already-satisfied-unverifiable.test.ts`: failed, r, rival
+- `test/an-absent-browser-reads-as-a-repo-full-of-broken-tests.test.ts`: a, reason
+- `test/an-absent-verdict-is-not-permission-to-merge.test.ts`: decision
+- `test/an-acceptance-header-inside-a-code-fence-is-an-example-not-the-block.test.ts`: body
+- `test/an-active-learning-is-reachable-by-some-file.test.ts`: report
+- `test/an-ad-hoc-pr-repair-passes-both-identity-gates.test.ts`: result
+- `test/an-advisory-id-from-a-stale-checkout-says-so.test.ts`: m, line
+- `test/an-alert-fix-pr-carries-proofs-the-reviewer-can-execute.test.ts`: body, rows
+- `test/an-already-satisfied-credit-sticks.test.ts`: pr, proj
+- `test/an-amended-contract-releases-an-escalated-fix-latch.test.ts`: f
+- `test/an-answered-question-re-arms-the-fix-rung-once.test.ts`: evidence
+- `test/an-app-key-mount-survives-instance-isolation.test.ts`: calls, run
+- `test/an-append-inside-the-rotation-rename-window-survives.test.ts`: result, live
+- `test/an-approved-skill-commit-passes-commitlint.test.ts`: message
+- `test/an-armed-pr-body-edited-after-its-arm-is-guarded-again.test.ts`: guardArmedBody
+- `test/an-armed-pr-github-never-merges-is-merged-directly.test.ts`: effects, result
+- `test/an-edit-reruns-only-what-reads-the-body.test.ts`: edited
+- `test/an-emergency-stop-read-never-reparses-the-archives.test.ts`: ledger
+- `test/an-empty-diff-is-superseded-whatever-its-blocker.test.ts`: seen
+- `test/an-engine-backed-gate-starts-sandboxed.test.ts`: contain, argv
+- `test/an-engine-on-main-newer-than-the-daemon-checkout-qualifies.test.ts`: launched, fx, lag
+- `test/an-environmental-block-is-re-offered-when-the-environment-changes.test.ts`: streak
+- `test/an-escalated-terminal-head-stands-down-before-redispatch.test.ts`: target, deps, row
+- `test/an-escalation-and-its-reply-are-one-thread.test.ts`: id, read, threadId
+- `test/an-escalation-names-only-a-trailer-the-sweep-would-apply.test.ts`: pr
+- `test/an-escalation-read-takes-only-its-signal-steps.test.ts`: id, ts, index (+1)
+- `test/an-escalation-reads-no-ledger-union-on-the-loop.test.ts`: fixture, counts, deps
+- `test/an-eval-card-is-served-for-a-real-trial.test.ts`: route, rows, code (+1)
+- `test/an-evidence-gap-becomes-work.test.ts`: h, state, result (+2)
+- `test/an-explicit-plan-lint-retry-request-drives-one-bounded-review.test.ts`: result
+- `test/an-idle-daemon-still-says-what-its-memory-is.test.ts`: rows
+- `test/an-idle-kept-scratch-clone-has-its-regenerable-trees-pruned.test.ts`: dirty, r
+- `test/an-idle-lane-minute-names-its-cause.test.ts`: account, row
+- `test/an-idle-pulse-on-schedule-never-reads-silent.test.ts`: at
+- `test/an-implement-stage-worker-error-releases-on-provider-recovery.test.ts`: result, rows
+- `test/an-import-sweep-sees-every-import-form.test.ts`: src
+- `test/an-inbox-draft-grounds-depends-on-without-the-whole-plan.test.ts`: projection
+- `test/an-inbox-draft-index-carries-only-open-tasks.test.ts`: prompt
+- `test/an-inbox-item-carries-a-recommended-decision.test.ts`: stateDir, lanes, item (+7)
+- `test/an-inbox-item-is-a-conversation.test.ts`: server, res, f (+14)
+- `test/an-inbox-item-names-who-sent-it-and-when.test.ts`: item
+- `test/an-inbox-retirement-is-audited-with-its-denominator.test.ts`: input, audit, root (+5)
+- `test/an-inbox-threads-list-view-pages-the-thread-list.test.ts`: byKey
+- `test/an-inconclusive-gardener-metric-releases-on-its-clock.test.ts`: judged
+- `test/an-incremental-union-accounts-its-bytes-as-it-grows.test.ts`: fixture, read
+- `test/an-inert-coverage-waiver-is-named.test.ts`: result
+- `test/an-inherited-red-is-not-the-authors.test.ts`: split
+- `test/an-injected-clock-stamp-is-exempt-and-stays-exempt.test.ts`: NOW, out
+- `test/an-inline-quoted-absence-claim-is-a-mention.test.ts`: body, result, quoted
+- `test/an-instances-idle-probe-counts-only-its-own-workers.test.ts`: p
+- `test/an-interactive-gh-read-awaits-its-cadence.test.ts`: stamp
+- `test/an-open-decision-judged-garden-pr-is-released-after-the-backstop.test.ts`: g
+- `test/an-open-pr-does-not-rot-while-it-waits.test.ts`: target, behindMainByPr, older (+4)
+- `test/an-open-pr-head-holds-the-files-it-changed.test.ts`: scope
+- `test/an-openapi-change-selects-the-contract-suites-not-the-full-suite.test.ts`: segments, input, selection (+1)
+- `test/an-operator-action-and-its-outcome-appear-on-the-items-thread.test.ts`: response, read, fx (+4)
+- `test/an-operator-can-release-a-halted-task.test.ts`: rows, released, r
+- `test/an-operator-only-proposal-drafts-when-the-operator-opens-it.test.ts`: answer, undrafted
+- `test/an-operator-release-the-linter-refuses-is-not-re-rendered.test.ts`: f, state
+- `test/an-operator-reply-reaches-the-fix-rung.test.ts`: path, gateway, result (+3)
+- `test/an-operator-verdict-releases-a-parked-task.test.ts`: ids, parked, out (+17)
+- `test/an-orphaned-assignment-gets-its-receipt.test.ts`: swept
+- `test/an-orphaned-run-is-not-a-failed-dispatch.test.ts`: lines
+- `test/an-orphaned-worker-process-is-reaped.test.ts`: w, summary
+- `test/an-outcome-only-signal-never-becomes-an-injectable-skill.test.ts`: original, draft
+- `test/an-over-long-dependabot-title-is-retitled.test.ts`: title, fit, f
+- `test/an-override-refuses-one-pairing-not-the-task.test.ts`: out
+- `test/an-unanswered-duplicate-title-match-blocks.test.ts`: blocking, t403, v
+- `test/an-unanswered-machine-filing-is-resurfaced-then-retired.test.ts`: id, task, f
+- `test/an-unattributed-head-is-read-before-the-rotation.test.ts`: candidates
+- `test/an-unattributed-loop-stall-is-profiled-live.test.ts`: log, telemetry, failed
+- `test/an-unaudited-sibling-call-site-is-named.test.ts`: verdict
+- `test/an-uncertain-risk-judgment-is-re-judged-with-the-diff.test.ts`: h, result
+- `test/an-unchanged-landing-is-not-re-pushed-when-main-moves.test.ts`: seed, f
+- `test/an-understood-request-reaches-execution-through-the-existing-tiering.test.ts`: proposal, classification, src (+1)
+- `test/an-unfetched-base-is-not-an-absent-file.test.ts`: run, split
+- `test/an-unfiled-pr-has-its-own-fix-and-escalation-identity.test.ts`: ledger
+- `test/an-unfiled-prs-review-contract-has-a-sweep-side-producer.test.ts`: facts
+- `test/an-unknown-reservation-names-the-git-read-that-failed.test.ts`: v
+- `test/an-unlatched-freshness-exit-skips-a-pass-that-already-ran.test.ts`: h
+- `test/an-unmeasured-test-file-is-not-free-to-the-sharder.test.ts`: m, committed, proposed
+- `test/an-unmodelled-census-is-named-with-what-it-walks.test.ts`: r, report
+- `test/an-unpriced-cost-is-shown-as-unknown.test.ts`: fixture
+- `test/an-unprovable-reviewer-freshness-is-re-probed-not-waited-out.test.ts`: f
+- `test/an-unproven-containment-probe-is-asked-once-more.test.ts`: result
+- `test/an-unread-loose-count-is-unknown-not-zero.test.ts`: store, marker
+- `test/an-unreadable-commit-range-is-not-an-empty-emitter-pass.test.ts`: result
+- `test/an-unreadable-memory-reading-is-tiered-by-how-long-it-lasts.test.ts`: f, state, deps (+1)
+- `test/an-unreadable-merged-plan-names-gits-own-words.test.ts`: reading
+- `test/an-unreadable-provider-capacity-is-alarmed.test.ts`: check
+- `test/an-unreadable-reviewer-refusal-has-a-decided-freshness-weight.test.ts`: made
+- `test/an-unrealized-reservation-is-charged-its-typical-growth-and-decays.test.ts`: verdict, store, build
+- `test/an-unreportable-served-model-is-not-missing-data.test.ts`: report
+- `test/an-unsafe-engine-is-rebuilt-in-the-pass-that-finds-it.test.ts`: f, result
+- `test/an-unscoped-recycle-refuses-once-instances-are-declared.test.ts`: r
+- `test/an-untracked-file-does-not-block-convergence.test.ts`: calls, result
+- `test/an-update-branch-422-is-not-always-a-conflict.test.ts`: target, shim, calls (+5)
+- `test/analytics/a-stood-aside-preference-is-not-counted-as-preferred-routing.test.ts`: snapshot
+- `test/approvals-land-in-one-pull-request.test.ts`: lines, d
+- `test/approve-branch-name-is-a-legal-ref.test.ts`: runId, created
+- `test/approve-files-a-shard-not-the-monolith.test.ts`: r
+- `test/approve-resumable-rest.test.ts`: gateway, lines, args (+1)
+- `test/arch-remeasure.test.ts`: stateDir
+- `test/archive-release-inbox-reconciliation.test.ts`: world, inbox, census (+1)
+- `test/arm-auto-merge.test.ts`: result
+- `test/arm-calibration-bands.test.ts`: decision, withoutBand, withBand (+1)
+- `test/arm-failure-classification.test.ts`: folded
+- `test/arm-on-passing-verdict.test.ts`: h, outcome, line
+- `test/arm-ordering.test.ts`: h, outcome
+- `test/arm-seam-default-is-opt-in.test.ts`: outcome
+- `test/ask-classification.test.ts`: result
+- `test/assertion-discrimination-check.test.ts`: result
+- `test/assistant-action-discovery.test.ts`: server, child, first (+9)
+- `test/assistant-control-idempotency.test.ts`: server, deps, input (+8)
+- `test/assistant-evaluation-controls.test.ts`: check
+- `test/assistant-evaluation-promotion.test.ts`: result, advance, body
+- `test/assistant-evaluation-redaction.test.ts`: redacted, serialized
+- `test/assistant-evaluation-replay.test.ts`: corpus, baseline, outcome (+1)
+- `test/attribution-unreadable-branch.test.ts`: gh
+- `test/author-checkout-preconditions.test.ts`: count, key, r (+2)
+- `test/author-deadline-capacity.test.ts`: host, deadline, status
+- `test/author-low-footprint-native.test.ts`: f, status
+- `test/author-preflight.test.ts`: f, observed, select (+12)
+- `test/author-publication-identity.test.ts`: result
+- `test/author-step-capture.test.ts`: f, result, closed (+1)
+- `test/authority-ratchet.test.ts`: text, missing, files (+1)
+- `test/auto-triage-wiring.test.ts`: shipped
+- `test/automation-action-contract.test.ts`: validated, res, admitted (+2)
+- `test/automation-trigger-history.test.ts`: stale, queued, refused
+- `test/automation-trigger-replay.test.ts`: registry, replay, replayed (+1)
+- `test/automerge-hold.test.ts`: deps, summary, disposed (+1)
+- `test/awareness-surface-ratchet.test.ts`: noDocs, result
+- `test/back-to-back-self-merges-share-one-daemon-restart.test.ts`: decision, input, held (+1)
+- `test/baked-supervisor-inputs.test.ts`: file
+- `test/band-replay-loads-the-registry-off-the-loop.test.ts`: f, reader, pass
+- `test/base-caused-release.test.ts`: disposed, a, b (+2)
+- `test/base-proof-dir-is-a-checkout.test.ts`: wp, v
+- `test/base-proof-directory-target.test.ts`: v
+- `test/base-reproduction-probes-only-test-files-once-per-head.test.ts`: h, candidates, second
+- `test/benchmark-aa.test.ts`: parsed, manifest, receipt (+5)
+- `test/benchmark-evidence.test.ts`: result
+- `test/benchmark-readiness-intake.test.ts`: result
+- `test/benchmark-run.test.ts`: receipt, missing
+- `test/benchmark-verified-outcome.test.ts`: result, open, missing
+- `test/benchmark-worker-attempt-projection.test.ts`: first, snapshot
+- `test/benchmark-worker-attempt-wiring.test.ts`: log, returned
+- `test/binary-pin-rung.test.ts`: r
+- `test/block-reason.test.ts`: verdicts, disposition, d (+1)
+- `test/blocked-illformed-does-not-halt-drain.test.ts`: s
+- `test/blocked-record-without-a-ruling-is-named.test.ts`: t, plan, result
+- `test/blocked-status-survives-plan-reload.test.ts`: p, summary
+- `test/blockers-name-only-dispatchable-work.test.ts`: lines, model, row
+- `test/board-cap-covers-the-closed-history.test.ts`: result
+- `test/board-gateway-truncation.test.ts`: github, proj
+- `test/board-index-open-and-merged-clocks.test.ts`: rows, gw, hit (+2)
+- `test/board-index-ttl-outlives-its-fetch.test.ts`: gh, h
+- `test/board-index-walk-bounds.test.ts`: github, known, fetch (+1)
+- `test/board-pr-head-identity.test.ts`: gateway, open
+- `test/board-projection-is-guarded.test.ts`: poisoned, footer
+- `test/board-projection.test.ts`: r, closed, board (+3)
+- `test/board-projects-only-what-changed.test.ts`: first
+- `test/board-prs-rest.test.ts`: gw, known, fetch
+- `test/board-review-proposal-lifecycle.test.ts`: proposal, draft, ctx (+1)
+- `test/board-snapshot-cache.test.ts`: cache, rows, before (+4)
+- `test/board-status-per-row.test.ts`: merged, gh, open
+- `test/board-terminal-review-state.test.ts`: github, snap, row
+- `test/board.test.ts`: first, second, stop (+12)
+- `test/body-claim-recognition.test.ts`: recognition, v, outcome
+- `test/body-contradicts-diff.test.ts`: body, contradictions, hit (+4)
+- `test/body-repair-strike-counts.test.ts`: review, outcome
+- `test/body-vs-diff-contract.test.ts`: hits
+- `test/boot-board-walk-is-open-only.test.ts`: gate
+- `test/branch-backlog-reaper.test.ts`: plan, exec
+- `test/branch-prune.test.ts`: names, manifest, rec (+2)
+- `test/branch-reaper-dry-run.test.ts`: plan, exec, code
+- `test/branch-reaper-landing-family.test.ts`: plan
+- `test/branch-reaper.test.ts`: exec, named
+- `test/breaker-merge-credit-reset.test.ts`: rows
+- `test/breaker-reset-corroborated.test.ts`: branches, openHeadBranches, state
+- `test/breaker-survives-rotation.test.ts`: before, after
+- `test/browser-test-corpus.test.ts`: repo
+- `test/cache-hit-sensor.test.ts`: s, lines, text (+1)
+- `test/call-site-rule.test.ts`: task, result
+- `test/cancelled-check-arm-can-see-it.test.ts`: cancelled, subject, first (+1)
+- `test/cancelled-required-check-requeue.test.ts`: required, rollup, cancelled (+4)
+- `test/capability-grant-content.test.ts`: verification
+- `test/capability-grant-receipts.test.ts`: grant
+- `test/capability-grant-replay.test.ts`: verification
+- `test/capability-grant-scope.test.ts`: grant, verification
+- `test/capability-grant-secrets.test.ts`: redacted
+- `test/capability-inspection-source.test.ts`: grant, source, content
+- `test/capability-inspection-verifier.test.ts`: grant, request
+- `test/capped-verdict-never-arms.test.ts`: deps, outcome
+- `test/cash-effort-trial-evidence.test.ts`: rows, result
+- `test/cash-fallback-reads-the-remaining-allowance.test.ts`: f, cash, result (+2)
+- `test/cash-request-effort.test.ts`: observed, f, result
+- `test/cash/a-cash-reply-with-no-text-names-why-it-came-back-empty.test.ts`: result
+- `test/cash/gpt-oss-gets-its-own-reasoning-back-until-it-answers.test.ts`: result
+- `test/census-discovery-is-blind-to-a-second-idiom.test.ts`: report, found
+- `test/census-population-is-derived-not-counted.test.ts`: member, report
+- `test/census-precheck-counts-the-deps-interface-ceilings.test.ts`: base, found, head
+- `test/census-precheck-counts-the-house-layout-ratchet.test.ts`: base, head, write (+5)
+- `test/census-precheck-refuses-an-undeclared-instrument-surface-path.test.ts`: found, head, repo
+- `test/census-precheck-runs-the-admitted-census-suites.test.ts`: found, runs, repo (+1)
+- `test/census-precheck-runs-the-whole-tree-suites-a-diff-can-move.test.ts`: found, red, changed
+- `test/changed-files-cache.test.ts`: gh, root, fetch (+6)
+- `test/changed-tasks-raw-text.test.ts`: changed, edited, exitCode (+1)
+- `test/changeset-shorthand-anchor.test.ts`: v
+- `test/check-acceptance-refuses-a-wrapped-grep-pattern.test.ts`: r
+- `test/check-acceptance-refuses-what-the-gate-refuses-before-the-pr-opens.test.ts`: repo, result
+- `test/check-ci-log-scan.test.ts`: install, result
+- `test/check-conclusion-taxonomy.test.ts`: result, stallResult
+- `test/check-conclusion-vocabulary.test.ts`: rollup, result
+- `test/check-run-timestamp-tie.test.ts`: ascending
+- `test/check-script.test.ts`: r
+- `test/check-wait-running-is-motion.test.ts`: result
+- `test/checkout-writers.test.ts`: f, out, log
+- `test/checkpoint-publication-contract.test.ts`: range, result, ended (+1)
+- `test/ci-cache-concurrency-and-job-timeouts.test.ts`: raw, body, steps (+6)
+- `test/ci-control-plane-precheck-refuses-before-push.test.ts`: result
+- `test/ci-failure-annotations.test.ts`: r
+- `test/ci-filed-fold-debt-reaches-the-daemon.test.ts`: upload, collect, debt (+2)
+- `test/ci-friction-keys-a-failure-by-the-test-that-failed.test.ts`: rounds
+- `test/ci-friction-prices-a-gate-on-its-red-runs.test.ts`: report, legacy, out
+- `test/ci-friction-remedies-file-admission.test.ts`: plan, yaml, invented (+7)
+- `test/ci-gate-dedupe.test.ts`: result
+- `test/ci-gate-reads-a-superseded-attempt.test.ts`: rollup, outcome
+- `test/ci-gate-reaggregate.test.ts`: sequence, first, second (+3)
+- `test/ci-gate-required-format.test.ts`: result
+- `test/ci-gate-transport-retry.test.ts`: mutant
+- `test/ci-learning-graphql.test.ts`: commits
+- `test/ci-log-generator-remedy-retention.test.ts`: log, retained, failures
+- `test/ci-log-unavailable-is-named.test.ts`: f, denied, prompt (+3)
+- `test/ci-parity-contract.test.ts`: ciEntry, cliRefStep
+- `test/ci-parity-spawn-failure.test.ts`: probe, r
+- `test/ci-refresh-prevention.test.ts`: observed
+- `test/ci-remedy-execution.test.ts`: actual, e
+- `test/ci-sharding.test.ts`: shards, required, step
+- `test/ci-title-lint.test.ts`: result
+- `test/ci/a-base-run-cut-short-at-its-derived-bound-runs-once-more-with-the-time-the-step-has-left.test.ts`: result, other
+- `test/ci/a-cancelled-coverage-ledger-names-itself-in-the-coverage-gate.test.ts`: gate, r
+- `test/ci/a-cancelled-light-gate-is-posted-as-cancelled-not-failure.test.ts`: calls
+- `test/ci/a-change-to-a-test-helper-a-remudero-file-or-a-hook-selects-the-suites-that-read-it.test.ts`: sel
+- `test/ci/a-ci-log-that-cannot-be-fetched-is-retried-or-read-from-the-check-output.test.ts`: failures
+- `test/ci/a-dependency-pull-request-is-judged-by-its-own-repositorys-required-checks.test.ts`: required, source
+- `test/ci/a-fix-round-does-not-push-a-head-its-own-commit-stopped-typechecking.test.ts`: start, head, result (+1)
+- `test/ci/a-fix-rounds-commit-preflight-uses-the-typecheck-its-caller-injected.test.ts`: rec, run
+- `test/ci/a-foreign-pid-whose-cwd-is-unreadable-does-not-hold-a-dead-fix-worktree.test.ts`: pending, census, exited
+- `test/ci/a-narrow-entry-never-loads-the-cli.test.ts`: graph
+- `test/ci/a-preflight-author-tests-have-a-duration-derived-timeout.test.ts`: repo, manifest, fixture
+- `test/ci/a-push-that-adds-an-import-cycle-is-refused-at-pre-push.test.ts`: repo, main, tip
+- `test/ci/a-rejected-census-measurement-retains-its-complete-capture.test.ts`: run
+- `test/ci/a-repaired-flake-is-reopened-only-by-code-that-holds-the-repair.test.ts`: undated
+- `test/ci/a-required-gate-whose-only-check-is-its-skipped-stub-is-pending.test.ts`: f
+- `test/ci/a-rule-suite-red-on-a-busy-host-is-rerun-alone-before-the-step-fails.test.ts`: red, fake, runConcurrently
+- `test/ci/a-second-author-preflight-reuses-the-stages-that-passed-on-the-same-commit.test.ts`: log, f, first (+1)
+- `test/ci/a-stalled-checkout-fetch-aborts-and-retries.test.ts`: server
+- `test/ci/a-superseded-coverage-run-never-requires-vanished-artifacts.test.ts`: out, r
+- `test/ci/a-timed-out-fix-round-precheck-child-is-not-measured.test.ts`: observed, refused
+- `test/ci/a-verified-systemd-user-manager-does-not-block-cwd-census.test.ts`: c, census
+- `test/ci/an-attribution-base-run-is-bounded-by-its-head-duration-and-its-own-start-cost.test.ts`: durations
+- `test/ci/an-author-preflight-says-which-of-its-failures-the-change-caused.test.ts`: git, result, lines (+1)
+- `test/ci/an-author-runs-memory-waits-are-the-next-runs-wait-history.test.ts`: row
+- `test/ci/an-instruction-file-holds-no-hidden-text.test.ts`: found
+- `test/ci/author-context-compatibility.test.ts`: observe
+- `test/ci/coverage/a-coverage-shard-makes-its-line-report-from-packed-data.test.ts`: run, file
+- `test/ci/coverage/a-coverage-shard-packs-its-reports-on-every-core.test.ts`: raw, output, parted (+2)
+- `test/ci/coverage/a-fix-round-does-not-push-a-head-whose-own-selected-suite-fails.test.ts`: result
+- `test/ci/coverage/check-test-test-coverage-session-blanking-test-ts-flaky.test.ts`: f
+- `test/ci/coverage/nightly-artifact-chunks.test.ts`: packaged
+- `test/ci/coverage/packing-coverage-reports-searches-bytes.test.ts`: run
+- `test/ci/coverage/the-coverage-precheck-sees-past-a-hub-file.test.ts`: tree, narrow, result (+1)
+- `test/ci/coverage/the-implement-push-narrow-pass-runs-the-source-text-readers.test.ts`: t, run
+- `test/ci/gates/a-build-in-its-preopen-gate-steps-aside-for-a-container-recycle.test.ts`: result, h
+- `test/ci/gates/a-build-is-checked-on-exactly-the-commit-it-pushes.test.ts`: repo, found
+- `test/ci/gates/a-build-takes-the-hosted-gates-answer-instead-of-running-its-own.test.ts`: hosted, read
+- `test/ci/gates/a-census-reader-with-history-runs-once-under-its-learned-budget.test.ts`: fallback
+- `test/ci/gates/a-ci-gate-run-through-an-npm-script-gets-a-pre-push-verdict.test.ts`: population
+- `test/ci/gates/a-filed-grep-proof-that-misses-at-head-gets-a-preopen-repair-round.test.ts`: gate
+- `test/ci/gates/a-filed-test-rules-suite-needs-its-census-precheck-row-in-scope.test.ts`: run
+- `test/ci/gates/a-fix-round-may-only-tighten-the-write-only-ledger-it-repairs.test.ts`: refused, loosened
+- `test/ci/gates/a-git-free-snapshot-round-calibrates-its-source-readers.test.ts`: initial
+- `test/ci/gates/a-new-ledger-step-nothing-reads-fails-ci.test.ts`: result, verdict, report (+6)
+- `test/ci/gates/a-platform-gated-census-reader-is-calibrated-from-the-tests-it-ran.test.ts`: repo, skipped
+- `test/ci/gates/a-shell-less-build-is-committed-before-its-preopen-gate.test.ts`: rows, h, order (+1)
+- `test/ci/gates/a-typecheck-told-to-end-is-ended-after-its-grace.test.ts`: result
+- `test/ci/gates/an-activity-stamp-held-in-a-named-constant-is-measured-by-the-census.test.ts`: inherited, text, result
+- `test/ci/gates/an-incomplete-census-capture-survives-its-producer-exit.test.ts`: run
+- `test/ci/gates/an-instrument-edit-is-judged-in-shadow-before-it-escalates.test.ts`: j
+- `test/ci/gates/check-ci-log-coverage-shard-it-blocks-rather-than-failing.test.ts`: repo
+- `test/ci/gates/ci-friction-remedy-5fd7bbef9be02369.test.ts`: worker, evaluate, refused (+2)
+- `test/ci/gates/ci-friction-remedy-f8ac7f1fb15abc0b.test.ts`: result
+- `test/ci/gates/every-fixture-the-staleness-scan-listed-ages-from-the-clock.test.ts`: census, child
+- `test/ci/gates/every-fleet-typecheck-records-its-peak-memory.test.ts`: repo, result
+- `test/ci/gates/make-the-clock-signature-check-judge-growth-not-serialized-text.test.ts`: result
+- `test/ci/gates/make-the-process-cwd-census-fail-closed-for-a-foreign-owner-pid-namespac.test.ts`: ownership
+- `test/ci/gates/procedure-steps-are-coarsened-and-counted-per-task-type.test.ts`: census, implement, diagnose (+3)
+- `test/ci/gates/the-expiring-fixture-census-ages-a-refusal-verdict-row-against-the-sweeps-three-day-window.test.ts`: direct, result
+- `test/ci/gates/the-hosted-preopen-gate-is-recorded-beside-the-hosts.test.ts`: result, alone, world (+3)
+- `test/ci/gates/the-light-pre-open-gate-counts-a-new-run-task-importer.test.ts`: repo, read, refused
+- `test/ci/gates/the-mutation-importer-map-sees-package-import-aliases.test.ts`: fixture, map, result (+1)
+- `test/ci/gates/the-mutation-trigger-runs-before-npm-ci.test.ts`: run
+- `test/ci/gates/the-preopen-gate-learns-its-bound-and-stands-down-when-unhealthy.test.ts`: rows, recovered
+- `test/ci/gates/the-preopen-repair-prompt-says-why-a-step-failed.test.ts`: gate, repo, kept
+- `test/ci/gates/the-workflow-guard-corpus-admits-only-suites-that-read-ci-yml-not-suites.test.ts`: f
+- `test/ci/gates/two-prs-adding-write-only-step-records-merge-cleanly.test.ts`: repo, sorted, top
+- `test/ci/parity/a-ci-dependency-receipt-never-becomes-production-credit.test.ts`: head, f, result (+2)
+- `test/ci/parity/a-ci-risk-readout-scores-recorded-heads-against-their-ci-conclusion.test.ts`: rows, ok
+- `test/ci/parity/a-hosted-plan-lint-credits-a-merged-dependency.test.ts`: f, produced, receipt (+1)
+- `test/ci/parity/a-light-gate-asks-its-census-counts-first.test.ts`: light
+- `test/ci/parity/a-review-status-is-not-a-workflow-diagnosis.test.ts`: search, cause, retained (+4)
+- `test/ci/parity/a-rule-suite-read-set-names-what-a-diff-could-skip.test.ts`: suites, suite
+- `test/ci/parity/a-targets-quality-profile-is-reviewed-data.test.ts`: result
+- `test/ci/parity/compress-src-lib-ci-parity-ts.test.ts`: source, before
+- `test/ci/parity/every-registered-product-has-a-quality-profile.test.ts`: result
+- `test/ci/parity/project-preflight.test.ts`: f, result
+- `test/ci/parity/scout-ci-judge-failed.test.ts`: run
+- `test/ci/parity/the-author-precheck-answer-never-reaches-a-rule-check-test.test.ts`: result
+- `test/ci/parity/the-ci-judge-spends-no-call-it-cannot-use.test.ts`: h
+- `test/ci/parity/the-first-ci-risk-history-table-is-rebuilt-from-recent-ci-runs.test.ts`: run, git
+- `test/ci/parity/the-ops-catalog-resolves-its-own-quality-profile.test.ts`: repo, project, result
+- `test/ci/preflight-refuses-a-plan-only-branch-with-an-implementation-trailer.test.ts`: result
+- `test/ci/proof-discrimination-runs-its-proofs-concurrently.test.ts`: criteria, result, sequential (+1)
+- `test/ci/read-map-platform-outcomes.test.ts`: x
+- `test/ci/rule-suite-children-report-their-start-to-exit-time.test.ts`: clock, run, write (+2)
+- `test/ci/rule-suite-concurrency-follows-host-pressure.test.ts`: run
+- `test/ci/scout-changed-files-cache-fetch-failed.test.ts`: log
+- `test/ci/suites/a-bundled-review-loads-no-module-by-a-computed-relative-specifier.test.ts`: result
+- `test/ci/suites/a-change-under-the-github-folder-selects-the-suites-that-name-or-read-it.test.ts`: sel
+- `test/ci/suites/a-cold-merge-check-waits-level-with-reviews.test.ts`: run
+- `test/ci/suites/a-computed-test-placement-preserves-file-scope.test.ts`: task, outcome, observe
+- `test/ci/suites/a-dead-sandbox-static-record-is-removed-by-the-container-root.test.ts`: admission, f, planted (+1)
+- `test/ci/suites/a-deleted-changed-suite-cannot-reach-the-test-runner.test.ts`: result
+- `test/ci/suites/a-gone-containers-test-slot-survives-a-container-exiting-mid-census.test.ts`: out
+- `test/ci/suites/a-login-session-scope-never-holds-a-dead-owners-test-slot.test.ts`: pid, held, evidence
+- `test/ci/suites/a-proof-counts-the-cpu-low-priority-work-gives-up.test.ts`: now, fixture
+- `test/ci/suites/a-proof-sandbox-waits-on-cpu-pressure.test.ts`: fixture
+- `test/ci/suites/a-proof-waits-for-cpu-in-line-and-never-holds-the-test-slot-meanwhile.test.ts`: h, running, first (+11)
+- `test/ci/suites/a-selection-looks-for-source-walks-once-per-text.test.ts`: before, files
+- `test/ci/suites/a-shared-test-process-puts-module-state-back-between-files.test.ts`: result
+- `test/ci/suites/a-sibling-namespace-waiter-never-frees-a-live-owners-test-slot.test.ts`: fixture, sibling, ns (+1)
+- `test/ci/suites/a-slow-shard-that-stops-finishing-ends-itself-before-the-job-ceiling-and-names-what-was-running.test.ts`: run, repo
+- `test/ci/suites/a-static-admission-record-whose-writer-is-proven-dead-is-removed.test.ts`: admission, held, planted (+1)
+- `test/ci/suites/a-static-stage-is-admitted-on-the-projection-not-on-ghost-peaks.test.ts`: admission
+- `test/ci/suites/a-static-stage-larger-than-host-memory-is-decided-at-once.test.ts`: admission
+- `test/ci/suites/a-test-slot-probe-requires-root-procfs-identity.test.ts`: lease, evidence
+- `test/ci/suites/a-test-slot-record-from-an-earlier-boot-is-reclaimed.test.ts`: lease, f
+- `test/ci/suites/a-test-slot-whose-owner-died-in-a-living-container-is-freed.test.ts`: site, owner
+- `test/ci/suites/a-test-slot-whose-owner-pid-namespace-ended-is-reclaimed.test.ts`: lease, fixture, held (+2)
+- `test/ci/suites/a-typed-generator-is-lexed-not-refused.test.ts`: source
+- `test/ci/suites/a-wipe-test-arm-escalation-pages-no-one.test.ts`: url
+- `test/ci/suites/a-wipe-test-arm-review-reads-its-generated-subject-record.test.ts`: record, sealed
+- `test/ci/suites/a-wipe-test-pair-closes-the-pull-requests-its-arms-opened.test.ts`: result
+- `test/ci/suites/a-wipe-test-pair-fired-by-the-cadence-leaves-the-daemon-loop-free.test.ts`: child, row
+- `test/ci/suites/affected-suites-selects-a-shipped-detector-exits-one-and-is-wired-to-nothing.test.ts`: files, selection
+- `test/ci/suites/affected-suites-selects-no-daemon-loop-path-calls-the-synchronous-worktree-git-leaf.test.ts`: files
+- `test/ci/suites/affected-suites-selects-the-prerequisite-split-contract-has-no-optional-seam.test.ts`: files, selection
+- `test/ci/suites/affected-suites-selects-the-triage-claim-runs-git-off-the-daemon-loop.test.ts`: files, selection
+- `test/ci/suites/affected-suites-selects-triage.test.ts`: selection
+- `test/ci/suites/an-aged-foreign-test-slot-whose-owner-start-time-no-process-has-is-reclaimed.test.ts`: lease, fixture
+- `test/ci/suites/an-initial-namespace-waiter-proves-a-dead-owner-gone-while-its-namespace-lives.test.ts`: lease
+- `test/ci/suites/check-flake-screen.test.ts`: round
+- `test/ci/suites/check-test-test-a-test-imports-through-the-subpath-alias-test-ts.test.ts`: source, result
+- `test/ci/suites/the-affected-suite-graph-resolves-package-import-aliases.test.ts`: repo, files, graph (+1)
+- `test/ci/suites/the-clock-drift-suite-sits-alone-in-its-slow-shard.test.ts`: manifest, files
+- `test/ci/suites/the-fast-tier-shard-ends-itself-before-its-job-ceiling-and-names-the-files-it-did-not-report.test.ts`: run, spawn, evidence (+5)
+- `test/ci/suites/the-host-test-slot-sweep-cron-runs-the-converged-install.test.ts`: install, table
+- `test/ci/suites/the-import-graph-keeps-no-copy-of-a-files-text.test.ts`: files
+- `test/ci/suites/the-open-weight-test-tool-reads-recorded-selector-edges.test.ts`: repo
+- `test/ci/suites/the-selector-frees-the-code-texts-between-selections.test.ts`: repo
+- `test/ci/test-children-share-one-compile-cache.test.ts`: dir, lease, result (+1)
+- `test/ci/the-author-docs-index-step-runs-npm-under-the-running-node.test.ts`: tree, run
+- `test/ci/the-author-preflight-checks-branch-shape-against-its-declared-head-ref.test.ts`: run
+- `test/ci/the-author-preflight-is-advisory-and-its-static-step-runs-only-checks-ci-does-not.test.ts`: error, x
+- `test/ci/the-author-preflight-re-runs-itself-under-the-node-version-nvmrc-pins.test.ts`: fake, run
+- `test/ci/the-author-preflight-selects-the-readers-of-a-deploy-or-json-change-from-mains-read-map.test.ts`: map, f, files (+3)
+- `test/ci/the-clock-sweep-splits-its-suites-by-recorded-duration.test.ts`: suites
+- `test/ci/the-mac-read-broker-installs-and-restarts-without-a-gui-login.test.ts`: r, text, at (+6)
+- `test/ci/the-nightly-coverage-merge-reads-premapped-shards.test.ts`: dir
+- `test/ci/the-nightly-run-builds-and-uploads-mains-read-map.test.ts`: build, upload
+- `test/ci/the-pre-push-hook-runs-no-check-the-required-ci-checks-already-run.test.ts`: log
+- `test/ci/the-precheck-skips-the-full-pass-only-when-no-read-file-changed.test.ts`: repo, real, gated
+- `test/ci/the-two-entry-files-declare-no-unused-local.test.ts`: sources, before
+- `test/claims-check.test.ts`: result
+- `test/claims-harness-third-state.test.ts`: result
+- `test/class-burn.test.ts`: byModel, haiku
+- `test/claude-md-budget-ratchet.test.ts`: result
+- `test/claude-md-rules-reach-their-scope.test.ts`: governedPath
+- `test/cli-plumbing-extraction.test.ts`: repoRoot, src
+- `test/cli/a-bare-rmd-pause-reads-the-pause-state-and-changes-nothing.test.ts`: res
+- `test/cli/a-refused-reservation-prints-no-id-on-stdout.test.ts`: result
+- `test/cli/next-task-id-exits-0-whenever-it-reserves-an-id.test.ts`: r
+- `test/clock-port.test.ts`: ms, clock
+- `test/clock-signature-census.test.ts`: row
+- `test/clock-sweep-effect-completeness.test.ts`: sources, gaps
+- `test/code-moved-out-of-a-template-literal-is-still-a-relocation.test.ts`: authHeaders, a
+- `test/code-quality-posture-is-read-from-its-runs.test.ts`: findings, gateway
+- `test/code-scanning-merge-adapter.test.ts`: read, f, x
+- `test/code-scanning-merge-policy.test.ts`: x
+- `test/code-scanning-quality-plurals.test.ts`: x
+- `test/codex-model-console.test.ts`: proc, policy
+- `test/codex-preflight-contract.test.ts`: root, spawn
+- `test/codex-reset-readiness-is-exposed-safely.test.ts`: capacity
+- `test/codex-reviewer-materialized-checkout.test.ts`: verdict, match, failure (+1)
+- `test/codex-worker-home-redirection.test.ts`: workerHome, env
+- `test/comment-load-baseline-is-exempt.test.ts`: verdict
+- `test/commit-message.test.ts`: shaped, res
+- `test/commit-trailer-surface-squash-setting.test.ts`: gh
+- `test/commitlint-config.test.ts`: result
+- `test/commitlint-mode.test.ts`: result
+- `test/compaction-zero-is-unexplained.test.ts`: r, fields
+- `test/compaction.test.ts`: events, anchor, t
+- `test/config-fixture-path-parity.test.ts`: violations
+- `test/config-gardener-inventory-reads-the-ledger-off-the-loop.test.ts`: pass, source
+- `test/config-reader-seams.test.ts`: bare, readers
+- `test/confirm-nonce-expiry.test.ts`: store
+- `test/consequence-policy-approval.test.ts`: action, receipt
+- `test/consequence-policy-classification.test.ts`: action, input
+- `test/consequence-policy-confirmation.test.ts`: action
+- `test/consequence-policy-financial.test.ts`: action
+- `test/consequence-policy-receipts.test.ts`: action, receipt, executionReceipt (+1)
+- `test/console-analytics-breakdown-route.test.ts`: snapshot
+- `test/console-analytics-contract-gap.test.ts`: snapshot, byKey, parsed
+- `test/console-analytics-history-route.test.ts`: snapshot
+- `test/console-api/a-campaign-shard-event-has-one-writer-over-the-projection-vocabulary.test.ts`: rows
+- `test/console-api/a-ready-card-stamp-and-every-section-fold.test.ts`: built
+- `test/console-api/a-refused-service-request-says-which-credential-it-refused-and-why.test.ts`: res
+- `test/console-api/an-ask-for-an-ops-catalog-task-is-judged-on-that-task.test.ts`: reads, status, judged (+6)
+- `test/console-api/an-inbox-decision-reads-the-fresh-classification.test.ts`: now, inbox, answer
+- `test/console-api/an-inbox-write-classifies-only-the-proposal-it-acts-on.test.ts`: answer
+- `test/console-api/an-ops-tasks-declined-ask-lapses-when-its-ops-dependency-merges.test.ts`: result, w, reopened
+- `test/console-api/board/a-board-projection-copies-only-the-merged-rows-that-changed.test.ts`: first
+- `test/console-api/board/a-run-refused-before-spend-is-not-a-dispatch.test.ts`: t, lines, real
+- `test/console-api/board/a-selector-shadow-unreplayable-miss-is-named-in-status.test.ts`: ledger, model
+- `test/console-api/board/a-status-regressed-to-pending-on-a-delivered-head-is-restored.test.ts`: ledgerPath, row, f
+- `test/console-api/board/compress-src-lib-status-ts.test.ts`: comments, before
+- `test/console-api/board/scout-board-gateway-fetch-failed.test.ts`: board
+- `test/console-api/board/scout-board-gateway-issue-fetch-failed.test.ts`: board
+- `test/console-api/board/the-board-and-serve-show-tasks-from-both-catalogs.test.ts`: h, projected, model (+16)
+- `test/console-api/board/the-console-shows-a-fix-waiting-on-a-review.test.ts`: ended
+- `test/console-api/board/the-day-cost-reads-every-rotation-of-today.test.ts`: fixture, reader, day (+4)
+- `test/console-api/board/the-lifetime-tally-reads-the-selection-pass-ledger-index.test.ts`: accounting, rows, index (+2)
+- `test/console-api/board/the-week-cost-reads-every-rotation-of-the-week.test.ts`: fixture
+- `test/console-api/compress-src-lib-panel-graph-ts.test.ts`: actual, before, base (+1)
+- `test/console-api/console-feedback-intake.test.ts`: threadId, revision
+- `test/console-api/console-feedback-replay.test.ts`: report
+- `test/console-api/read-model/a-board-snapshot-commit-serializes-each-row-once.test.ts`: seen, cache
+- `test/console-api/read-model/a-closed-board-fetch-reuses-each-unchanged-row.test.ts`: rows
+- `test/console-api/read-model/a-console-snapshot-refresh-is-logged.test.ts`: route
+- `test/console-api/read-model/a-dangling-ref-repair-spawn-names-its-real-caller.test.ts`: env
+- `test/console-api/read-model/a-dead-writers-board-stage-files-are-removed.test.ts`: stale
+- `test/console-api/read-model/a-declared-instance-that-is-not-installed-is-no-fault.test.ts`: stateDir, f
+- `test/console-api/read-model/a-full-pass-with-no-published-tick-read-is-served-by-the-plane.test.ts`: serve
+- `test/console-api/read-model/a-heavy-view-that-declares-its-rows-is-skipped-when-only-other-rows-moved.test.ts`: clock, lane, view (+7)
+- `test/console-api/read-model/a-now-build-reuses-what-its-inputs-did-not-change.test.ts`: repo, gateway, view (+1)
+- `test/console-api/read-model/a-one-off-reader-sees-the-last-good-instance-status.test.ts`: res
+- `test/console-api/read-model/a-re-derived-task-extends-its-cached-history.test.ts`: rows, index, w (+9)
+- `test/console-api/read-model/a-read-model-view-whose-inputs-are-unchanged-is-not-rebuilt.test.ts`: message, f, row (+1)
+- `test/console-api/read-model/a-view-build-row-names-why-a-due-build-was-not-skipped.test.ts`: message, row, f
+- `test/console-api/read-model/a-view-that-measures-on-every-build-is-built-only-while-it-is-read.test.ts`: starts, costMs, windowMs (+5)
+- `test/console-api/read-model/read-model-fixtures-close-their-writers.test.ts`: scope
+- `test/console-api/read-model/scout-board-snapshot-load-refused.test.ts`: writer
+- `test/console-api/read-model/scout-read-model-slow-unit-failed.test.ts`: lane
+- `test/console-api/read-model/the-agent-view-answers-from-its-legacy-side-when-it-is-not-served.test.ts`: base, res, inServe
+- `test/console-api/read-model/the-first-inbox-read-after-a-break-is-answered.test.ts`: answer, w, get
+- `test/console-api/read-model/the-projector-reads-only-the-newest-consistency-run-per-tick.test.ts`: db
+- `test/console-api/read-model/the-shadow-key-set-stays-bounded.test.ts`: shadow, raw, f (+2)
+- `test/console-api/rmd-check-acceptance-inbox-and-console-refine-resolve-ops-tasks.test.ts`: plan, inbox
+- `test/console-api/serve/a-due-console-image-swap-keeps-its-turn.test.ts`: held, p
+- `test/console-api/serve/a-fresh-serve-supervisor-spaces-its-first-handoff-from-its-own-boot.test.ts`: s
+- `test/console-api/serve/a-handoff-warm-bar-leaves-out-bodies-only-the-active-built.test.ts`: entry, rig
+- `test/console-api/serve/a-note-about-a-product-becomes-a-task-in-its-plan.test.ts`: sent, saved, f (+1)
+- `test/console-api/serve/a-profile-names-who-called-each-hot-frame.test.ts`: i
+- `test/console-api/serve/a-recovered-instance-or-serve-closes-its-own-page.test.ts`: g, unrecorded, shipped (+2)
+- `test/console-api/serve/a-serve-image-replace-waits-out-the-restart-spacing.test.ts`: p
+- `test/console-api/serve/a-serve-memory-limit-that-only-grew-is-raised-in-place.test.ts`: read, r
+- `test/console-api/serve/a-serve-only-merge-hands-serve-over-without-the-spacing.test.ts`: s, real
+- `test/console-api/serve/a-serve-read-past-its-deadline-is-ledgered-late-and-answered-stale-in-enforce.test.ts`: deadline, route, read (+1)
+- `test/console-api/serve/a-serve-recycle-swaps-in-a-ready-replacement.test.ts`: r, calls, run (+1)
+- `test/console-api/serve/a-view-that-moves-leaves-no-plan-behind.test.ts`: ref
+- `test/console-api/serve/a-webhook-is-answered-while-serves-main-thread-is-blocked.test.ts`: handle, port, answer (+1)
+- `test/console-api/serve/an-unanchored-analytics-fold-keeps-the-anchored-checkpoint.test.ts`: f
+- `test/console-api/serve/compress-src-lib-serve-ts.test.ts`: before, git, result (+2)
+- `test/console-api/serve/product-case-device-observations.test.ts`: current, server, f (+3)
+- `test/console-api/serve/serve-ledgers-one-thread-load-row-a-minute-with-cpu-loop-and-gc-share.test.ts`: now, load, s (+1)
+- `test/console-api/serve/serve-logs-each-handoff-ask-the-spacing-wait-absorbs.test.ts`: slot, rig
+- `test/console-api/serve/serve-names-every-worker-thread-and-reads-every-os-thread.test.ts`: s
+- `test/console-api/serve/serve-policy-convergence-replaces-serve-under-the-active-selection.test.ts`: exec
+- `test/console-api/serve/serve-profiles-its-own-threads-over-budget.test.ts`: worker, outcome, names (+1)
+- `test/console-api/serve/the-board-catalog-reads-an-in-flight-move-as-one-record.test.ts`: tasks, catalog
+- `test/console-api/serve/the-read-model-child-receives-serves-plan-pins.test.ts`: w, handle
+- `test/console-api/serve/the-serve-watchdog-probes-the-port-the-tunnel-uses.test.ts`: stalled, port, r
+- `test/console-api/the-inbox-list-shape-carries-list-fields-only.test.ts`: deps, full, list
+- `test/console-api/views/a-page-that-flaps-keeps-its-shadow-evidence.test.ts`: page, clock
+- `test/console-api/views/a-versions-poll-naming-its-views-reads-only-those.test.ts`: lines
+- `test/console-api/views/a-view-thread-reads-shadow-counters-once-per-interval.test.ts`: reader
+- `test/console-api/views/an-inbox-read-builds-off-the-request-loop.test.ts`: f, first, i (+2)
+- `test/console-api/views/an-instance-inbox-reads-a-plan-whose-other-repository-tasks-name-unseen-dependencies.test.ts`: f
+- `test/console-api/views/an-instance-plan-resolves-depends-on-against-the-public-plan.test.ts`: cycle
+- `test/console-api/views/code-health-demand-lanes.test.ts`: clock, relay, projector (+2)
+- `test/console-api/views/code-health-projection.test.ts`: previous, assessment, positive (+6)
+- `test/console-api/views/daily-progress-contract.test.ts`: r, value
+- `test/console-api/views/daily-progress-view.test.ts`: now, selected, built
+- `test/console-api/views/several-view-reads-share-one-request.test.ts`: res
+- `test/console-api/views/the-repositories-view-skips-an-unchanged-portfolio.test.ts`: builds
+- `test/console-api/views/views-keep-their-last-good-body-across-a-restart.test.ts`: stateDir, handle, committed
+- `test/console-blocked-pr-queue.test.ts`: ledgerPath, snapshot, lines
+- `test/console-merge-hold-control.test.ts`: payload, response
+- `test/console-parity-ratchet.test.ts`: verdict, report, verbNames (+1)
+- `test/console-pr-queue-cockpit.test.ts`: rows, input, snapshot
+- `test/console-projection-worker.test.ts`: res, outcome
+- `test/console-review-three-state.test.ts`: github, row
+- `test/console-snapshot-cache.test.ts`: route, res, cache (+2)
+- `test/console-snapshot-revalidation.test.ts`: first, second, inbox (+1)
+- `test/console-snapshot-unavailable.test.ts`: cache, current
+- `test/console-stopped-counts.test.ts`: tasks, plan
+- `test/container-runtime-mount-order-install.test.ts`: result, fx, install (+1)
+- `test/containment-and-isolation-probes-run-once-per-boot-and-image.test.ts`: f, first, reused (+1)
+- `test/containment/a-codex-worker-reaching-a-non-allowlisted-host-is-proven-open.test.ts`: v, res
+- `test/context-controls-derivation.test.ts`: source, summary
+- `test/context-controls-export.test.ts`: res, body
+- `test/context-controls-forget.test.ts`: forgottenBody
+- `test/contract-manifest-fixtures.test.ts`: result
+- `test/control-status-daemon-liveness.test.ts`: ledgerPath
+- `test/correct.test.ts`: github, ledgerPath, result
+- `test/correction-supremacy.test.ts`: t, ledgerPath, proj (+2)
+- `test/cost-anomaly.test.ts`: start, verdict, lines (+8)
+- `test/cost-ceiling-per-instance.test.ts`: instanceA, instanceB
+- `test/cost-ceiling-visibility.test.ts`: reading
+- `test/could-we-have-caught-it-at-home.test.ts`: r
+- `test/count-arm-diffstat-token.test.ts`: diff, body, hits
+- `test/coverage-batches.test.ts`: result, fixture, running (+1)
+- `test/coverage-children-disable-the-node-compile-cache.test.ts`: env
+- `test/coverage-merged-artifact.test.ts`: fixture, result, lcov (+2)
+- `test/coverage-remediation-escalates-in-rounds.test.ts`: first
+- `test/coverage-report-annotation.test.ts`: details, report
+- `test/coverage-scratch-defaults-to-the-scratch-disk.test.ts`: result
+- `test/coverage-scratch-takes-a-short-alias-on-the-same-volume.test.ts`: scratch
+- `test/coverage-session-blanking.test.ts`: source, result
+- `test/crash-loop-signature-recency-bound.test.ts`: r
+- `test/credential-arms-match-the-observed-text.test.ts`: err, onlyFirst, onlySecond
+- `test/credential-reach-probe.test.ts`: script, byId
+- `test/credit-candidates-ride-the-plan-projection.test.ts`: row, candidates
+- `test/cross-repo-proof-suite-registry.test.ts`: p, why, title (+1)
+- `test/cross-target-credit-evidence.test.ts`: prNumber, targetRepo, plan (+5)
+- `test/cutting-a-worktree-runs-no-tracked-or-gitdir-hook.test.ts`: marker, wt
+- `test/daemon-alive-liveness.test.ts`: lines, alive
+- `test/daemon-crashloop-wiring.test.ts`: now
+- `test/daemon-crashloop.test.ts`: boots, verdict
+- `test/daemon-dispatch-reachability.test.ts`: s
+- `test/daemon-draft-batch-is-capped.test.ts`: proposals, due
+- `test/daemon-freshness.test.ts`: s, root, daemon (+1)
+- `test/daemon-headroom-symmetry.test.ts`: s, root
+- `test/daemon-health.test.ts`: lines, info, bytes (+4)
+- `test/daemon-memory-counts-the-source-maps-parsed.test.ts`: count, real
+- `test/daemon-pause-before-admission.test.ts`: root, s, code
+- `test/daemon-triage-guard-wiring.test.ts`: deps
+- `test/daemon/a-boot-batch-waits-for-the-ops-catalog-it-measured.test.ts`: plan, answer, batch
+- `test/daemon/a-boot-names-each-boot-sweep-s-time.test.ts`: timed
+- `test/daemon/a-breaker-is-re-judged-when-main-changes-what-its-failures-named.test.ts`: paths
+- `test/daemon/a-bundled-daemons-stack-is-mapped-without-keeping-the-source-map.test.ts`: file, node, index (+1)
+- `test/daemon/a-bundled-daemons-stall-profile-names-source-modules-and-real-callers.test.ts`: url, stall, profiler (+1)
+- `test/daemon/a-busy-daemon-still-pulses-so-the-watchdog-never-reads-it-as-frozen.test.ts`: rows, verdict
+- `test/daemon/a-cadence-child-api-read-presents-an-unexpired-token.test.ts`: refusal
+- `test/daemon/a-cadence-child-git-read-outlives-its-first-token.test.ts`: stderr, socket, root (+3)
+- `test/daemon/a-consumer-daemon-reads-its-own-repos-run-branches.test.ts`: checkout
+- `test/daemon/a-crash-loop-whose-cause-changes-is-escalated-again.test.ts`: before, at, verdict
+- `test/daemon/a-daemon-restart-hands-off-to-a-ready-standby.test.ts`: state, h
+- `test/daemon/a-due-repair-gets-a-turn-between-overlapping-reviews.test.ts`: clock, stopped
+- `test/daemon/a-failed-merged-set-or-plan-read-parks-a-refilling-lane.test.ts`: h
+- `test/daemon/a-finding-the-fleet-lane-ratified-is-not-filed-again.test.ts`: l
+- `test/daemon/a-finished-hold-is-released.test.ts`: at, w, ports (+1)
+- `test/daemon/a-fleet-paused-by-a-live-recycle-is-not-stalled.test.ts`: verdict, body, child
+- `test/daemon/a-follow-up-that-would-only-write-a-note-is-not-filed-as-a-build.test.ts`: l, finding
+- `test/daemon/a-freshness-exit-waits-for-a-pass-no-longer-than-its-drain-deadline.test.ts`: h
+- `test/daemon/a-freshness-restart-picks-its-moment-from-the-work-in-flight.test.ts`: review, h, hold (+1)
+- `test/daemon/a-freshness-restart-waits-for-a-running-inbox-draft-batch.test.ts`: batch, daemon, summary
+- `test/daemon/a-full-sweep-joins-the-tick-read-already-in-flight.test.ts`: p, tickRead, served (+4)
+- `test/daemon/a-future-stamped-progress-row-cannot-hold-the-watchdog-at-progressing.test.ts`: verdict
+- `test/daemon/a-head-whose-hold-was-still-being-read-asks-the-recycle-wait.test.ts`: pass
+- `test/daemon/a-heartbeat-running-stale-code-says-so.test.ts`: bare, r, verdict
+- `test/daemon/a-lane-held-by-its-lane-target-is-decided-again.test.ts`: summary
+- `test/daemon/a-latched-restart-holds-a-review-no-longer-than-its-drain-limit.test.ts`: review, h, hold
+- `test/daemon/a-light-pass-that-never-settles-leaves-the-tick-beating.test.ts`: h
+- `test/daemon/a-live-flag-adds-ops-tasks-to-the-tasks-the-daemon-may-dispatch.test.ts`: primary, secondary, first (+4)
+- `test/daemon/a-log-request-with-an-odd-file-name-gets-an-answer.test.ts`: w
+- `test/daemon/a-long-tick-asks-auto-triage-again.test.ts`: running
+- `test/daemon/a-long-tick-lands-queued-feedback-again.test.ts`: h
+- `test/daemon/a-loop-decision-routes-only-when-the-economics-price-a-restructure-cheaper.test.ts`: decision, ledger
+- `test/daemon/a-loop-iteration-names-each-stage-s-time.test.ts`: timed
+- `test/daemon/a-merged-fix-whose-wait-costs-more-than-a-restart-passes-the-minimum-lifetime.test.ts`: nowMs, plan, input (+2)
+- `test/daemon/a-native-target-job-runs-when-a-lane-frees.test.ts`: held
+- `test/daemon/a-paused-instance-says-when-it-has-drained.test.ts`: rows, loop, v
+- `test/daemon/a-picked-ops-task-survives-an-unrelated-ops-commit.test.ts`: run, broken
+- `test/daemon/a-pinned-git-call-forks-through-the-spawn-helper.test.ts`: direct
+- `test/daemon/a-plan-snapshot-check-parses-an-unchanged-plan-once.test.ts`: primary, secondary, s (+1)
+- `test/daemon/a-played-game-becomes-tasks-in-its-plan.test.ts`: play, tick
+- `test/daemon/a-proceeding-risk-judgment-wakes-the-sweep-to-arm-its-pr.test.ts`: wire, n, h (+5)
+- `test/daemon/a-promoted-daemon-renames-its-process-title.test.ts`: rows
+- `test/daemon/a-ready-standby-ends-the-wait-for-a-pass-at-the-drain-deadline.test.ts`: standby, h
+- `test/daemon/a-ready-task-the-selector-keeps-passing-over-is-named-in-a-row.test.ts`: context, ready, tasks (+1)
+- `test/daemon/a-red-ops-catalog-pull-request-reaches-the-operator.test.ts`: result, first, ledger (+2)
+- `test/daemon/a-refill-records-where-its-selection-time-goes.test.ts`: plan, ms, off (+1)
+- `test/daemon/a-refused-draft-goes-back-to-its-drafter-with-the-refusal.test.ts`: due, calls
+- `test/daemon/a-restart-a-pause-outranks-holds-no-merge-back.test.ts`: h
+- `test/daemon/a-restart-cycle-names-the-commit-its-successor-booted.test.ts`: r
+- `test/daemon/a-restart-cycle-row-states-the-dispatch-pause-it-cost.test.ts`: result
+- `test/daemon/a-restart-cycle-says-whether-it-handed-off.test.ts`: rows
+- `test/daemon/a-restart-drain-names-what-it-waits-on.test.ts`: h, phases, items (+1)
+- `test/daemon/a-restart-is-priced-from-its-own-measured-cost.test.ts`: nowMs, bounds, restart (+1)
+- `test/daemon/a-review-outlives-the-daemon-that-started-it.test.ts`: outcome
+- `test/daemon/a-sigterm-drains-in-flight-reviews-before-the-daemon-exits.test.ts`: review, result, cycle
+- `test/daemon/a-silent-mover-tick-and-a-cleared-ops-hold-write-a-row.test.ts`: rows
+- `test/daemon/a-stale-gc-log-is-cleared-by-the-reaper-once-its-cause-is-gone.test.ts`: repo
+- `test/daemon/a-stalled-live-daemon-is-restarted-in-place-before-a-recycle.test.ts`: rows, now, verdict (+2)
+- `test/daemon/a-standby-daemon-boots-to-ready-without-side-effects.test.ts`: state, w, exitListeners (+2)
+- `test/daemon/a-start-refused-for-now-pauses-the-lanes-and-they-refill.test.ts`: h
+- `test/daemon/a-status-reconcile-holds-out-a-record-that-already-fails-lint.test.ts`: ids, input
+- `test/daemon/a-target-with-no-plan-reloads-as-absent.test.ts`: reloader
+- `test/daemon/a-task-the-dispatcher-declines-does-not-keep-an-idle-daemon-up.test.ts`: run
+- `test/daemon/a-test-that-runs-the-daemon-loop-reads-no-memory-figure-from-its-host.test.ts`: value, key
+- `test/daemon/a-webhook-for-a-product-repository-wakes-that-repositorys-daemon.test.ts`: server, res
+- `test/daemon/a-worktree-janitor-reports-what-it-would-retire.test.ts`: summary, s
+- `test/daemon/an-approval-that-could-not-be-filed-is-filed-again.test.ts`: root, d
+- `test/daemon/an-idle-daemon-parks-only-when-nothing-it-started-still-runs.test.ts`: run
+- `test/daemon/an-idle-daemon-that-does-not-park-for-hours-reports-itself.test.ts`: f, online
+- `test/daemon/an-idle-daemon-that-stops-on-purpose-is-not-a-crash-loop.test.ts`: before, verdict
+- `test/daemon/an-idle-dispatch-slot-re-reads-the-lane-target-while-its-siblings-run.test.ts`: running, h, pool
+- `test/daemon/an-interphase-review-pass-arms-a-ready-pr.test.ts`: pr, f, row (+1)
+- `test/daemon/an-operator-request-takes-effect-during-a-long-tick.test.ts`: h
+- `test/daemon/an-ops-catalog-refresh-row-carries-its-bound-and-counts.test.ts`: fx, refused
+- `test/daemon/an-ops-catalog-refresh-says-why-it-failed.test.ts`: text, input
+- `test/daemon/bounded-drain-and-kick-entry-points.test.ts`: text
+- `test/daemon/carry-the-loaded-freshnessrestart-row-maxima-into-the-daemon-as-its-rest.test.ts`: policy
+- `test/daemon/compress-src-cli-commands-daemon-ts.test.ts`: tokens
+- `test/daemon/compress-src-lib-daemon-ts.test.ts`: source, before, git (+4)
+- `test/daemon/compress-src-lib-measurement-cadence-ts.test.ts`: tokens, before, base (+1)
+- `test/daemon/concurrent-pause-readers-wait-for-the-in-flight-read.test.ts`: r, got
+- `test/daemon/enforce-mode-build-lanes-are-bounded-by-the-governor-not-dispatch-lanes.test.ts`: h
+- `test/daemon/every-cycle-names-its-settle-parts.test.ts`: plan, parts
+- `test/daemon/lifetime-pressure-judging-never-holds-the-daemon-loop.test.ts`: state, done, h (+3)
+- `test/daemon/log-requests-travel-through-one-private-branch.test.ts`: pass, w, tick (+3)
+- `test/daemon/one-bad-cross-catalog-edge-holds-only-its-own-task.test.ts`: held, composition, read (+4)
+- `test/daemon/one-error-on-several-tasks-raises-one-notice.test.ts`: watch, ledger
+- `test/daemon/one-host-reads-the-pause-ref-once-per-refresh.test.ts`: now, deps
+- `test/daemon/one-hung-interphase-review-pass-cannot-park-the-tick.test.ts`: stopped, f
+- `test/daemon/one-row-for-each-restart-cycle-states-what-the-restart-cost.test.ts`: cycle, result, r (+4)
+- `test/daemon/one-transient-block-does-not-close-a-lane-for-the-whole-phase.test.ts`: h, board
+- `test/daemon/ops-catalog-refusal-stage-is-observed-without-dispatch.test.ts`: result, baseline, hostile
+- `test/daemon/ops-catalog-shadow-dependencies.test.ts`: ops, baseline, run
+- `test/daemon/ops-catalog-shadow-effects.test.ts`: text, summary, baseline (+1)
+- `test/daemon/ops-catalog-shadow-enabled.test.ts`: shim, fake, on
+- `test/daemon/ops-catalog-shadow-revision.test.ts`: text, run
+- `test/daemon/ready-findings-are-filed-in-one-run.test.ts`: ledgerPath, first, p
+- `test/daemon/refill-snapshot-reuse.test.ts`: reader
+- `test/daemon/repair-lanes-stay-open-while-the-boot-review-pass-runs.test.ts`: red, f, fixAt (+1)
+- `test/daemon/repository-maintenance-escalation-heals-itself.test.ts`: store, statePath, attempt (+1)
+- `test/daemon/reviews-start-again-while-a-due-restart-is-put-off.test.ts`: d
+- `test/daemon/scout-ledger-compaction-run-failed.test.ts`: row
+- `test/daemon/the-adoption-scan-keeps-each-ship-date-it-has-found.test.ts`: store
+- `test/daemon/the-beats-rmd-verdict-judges-the-tree-each-daemon-runs-from.test.ts`: beat
+- `test/daemon/the-daemon-command-releases-a-closed-unmerged-run-branch.test.ts`: read, full
+- `test/daemon/the-daemon-hands-the-machine-judge-its-own-destination-ops-snapshot-only.test.ts`: fx, getter
+- `test/daemon/the-daemon-loop-never-blocks-on-worktree-git-or-ledger-scans.test.ts`: end, i, live (+4)
+- `test/daemon/the-daemon-raises-an-escalation-when-a-worker-provider-is-lost.test.ts`: path, name, config (+6)
+- `test/daemon/the-daemons-closed-pull-request-read-pages-only-what-changed.test.ts`: number
+- `test/daemon/the-deploy-supervisor-stale-verdict-tells-a-slow-healthy-cycle-from-a-stopped-one.test.ts`: beat, trigger, start
+- `test/daemon/the-dispatch-lifetime-tally-reads-the-ledger-clock-once-per-snapshot.test.ts`: live, history, snap
+- `test/daemon/the-filing-history-git-reads-do-not-block-the-daemon-loop.test.ts`: env, repo, ctx
+- `test/daemon/the-first-full-pass-after-a-restart-reads-dispatch-claims-only-after-the-start-claim-sweep-settles.test.ts`: loop
+- `test/daemon/the-first-tick-counts-the-early-tick-read-as-its-own.test.ts`: generation
+- `test/daemon/the-first-tick-read-starts-right-after-the-token-mint.test.ts`: rows, path, merged
+- `test/daemon/the-fleet-pause-check-starts-no-process.test.ts`: deps
+- `test/daemon/the-flow-pass-reports-a-repository-that-misses-the-fleet-standard.test.ts`: h
+- `test/daemon/the-heartbeat-waits-for-no-helper.test.ts`: nowMs, h, decide
+- `test/daemon/the-heartbeat-watcher-raises-a-beat-that-runs-stale-code.test.ts`: f
+- `test/daemon/the-host-watchdog-reads-free-disk-on-the-root-and-state-volumes.test.ts`: h
+- `test/daemon/the-light-pass-plan-merge-budget-takes-the-daemons-bound.test.ts`: f, summaries
+- `test/daemon/the-liveness-watch-reads-only-appended-ledger-bytes.test.ts`: f, rotation, w
+- `test/daemon/the-loop-decision-row-names-the-red-it-priced.test.ts`: decision
+- `test/daemon/the-loop-stall-recorder-no-longer-lengthens-the-stalls-it-records.test.ts`: replaced
+- `test/daemon/the-measurement-cadence-child-mints-its-own-github-token.test.ts`: h, renewal
+- `test/daemon/the-ops-catalog-dispatch-read-stays-current-between-slow-cycles.test.ts`: hung, ops, clock (+2)
+- `test/daemon/the-plan-merge-budget-is-measured-between-ticks-not-batches.test.ts`: waiting, ready, f (+1)
+- `test/daemon/the-pre-exit-pass-runs-beside-the-restart-drain.test.ts`: h
+- `test/daemon/the-restart-score-counts-a-change-by-the-code-it-affects.test.ts`: decide, raw, reading (+1)
+- `test/daemon/the-ship-date-store-survives-a-deploy-slot-switch.test.ts`: repo, options
+- `test/daemon/the-shipped-policy-restarts-the-daemon-for-freshness-less-often.test.ts`: rows
+- `test/daily-review-freshness.test.ts`: f, put
+- `test/dead-exports-are-pruned.test.ts`: repo, stateDir, reported (+4)
+- `test/decision-summary.test.ts`: out, entry, deps (+3)
+- `test/declared-files-correction-exit.test.ts`: result
+- `test/declared-guard-drift.test.ts`: plan, exec, remoteNames
+- `test/declared-routes-sees-every-route-shape.test.ts`: keys
+- `test/declared-scope-exempts-what-dispatch-cannot-reach.test.ts`: t, res, v (+1)
+- `test/declared-scope-unreachable-task.test.ts`: t, res, v
+- `test/dedup-stand-downs-name-themselves.test.ts`: prior
+- `test/delegation-profile-escalation.test.ts`: high
+- `test/delegation-profile-versioning.test.ts`: original, replaced, replacement
+- `test/demonstration-proof-kind.test.ts`: t
+- `test/deny-floor-env-split-string.test.ts`: result
+- `test/deny-floor-probe.test.ts`: v, exec
+- `test/dep-review-holds-only-on-required-checks.test.ts`: result
+- `test/dependabot-moves-the-agent-sdk-with-its-image-cli.test.ts`: cfg, lane
+- `test/dependency-declarations-match-use.test.ts`: pkg, source, missing (+1)
+- `test/dependency-licence-policy.test.ts`: doc, job, scriptStep (+7)
+- `test/deploy-cycle-console.test.ts`: r, deps
+- `test/deploy-failed-consequence-kind.test.ts`: row
+- `test/deploy-failed-latch-superseded.test.ts`: l
+- `test/deploy-idle-unknown.test.ts`: p
+- `test/deploy-request-consumed-on-skip.test.ts`: f, out
+- `test/deploy-scripts-use-mktemp.test.ts`: script
+- `test/deploy/a-boot-after-a-lifetime-with-no-freshness-exit-records-its-cycle.test.ts`: rows, freshness, cycles (+2)
+- `test/deploy/a-cron-line-that-cds-into-a-frozen-checkout-reads-drifted.test.ts`: install
+- `test/deploy/a-daemon-container-keeps-its-claude-account-file.test.ts`: run
+- `test/deploy/a-daemon-reaches-serve-over-the-serve-network.test.ts`: named
+- `test/deploy/a-daemon-with-a-selected-registry-continues-claude-in-a-fresh-session.test.ts`: now, result
+- `test/deploy/a-deploy-signs-in-to-the-image-registry-with-the-hosts-managed-identity.test.ts`: f
+- `test/deploy/a-failed-tunnel-roll-never-darkens-the-console.test.ts`: s
+- `test/deploy/a-failed-tunnel-roll-raises-a-host-alert.test.ts`: stateDir, i, cleared
+- `test/deploy/a-field-trials-refresh-step-failure-keeps-the-other-steps.test.ts`: result, snapshot, run (+2)
+- `test/deploy/a-handed-off-daemon-is-supervised-by-pid.test.ts`: origin, successor, r (+1)
+- `test/deploy/a-host-worktree-links-its-dependencies-whoever-creates-it.test.ts`: env, cut, worktree (+1)
+- `test/deploy/a-janitor-dry-run-writes-nothing.test.ts`: r
+- `test/deploy/a-measured-loop-stall-is-freshness-restart-pressure.test.ts`: decision
+- `test/deploy/a-project-init-gate-declares-the-commands-the-consumer-preflight-reads.test.ts`: ci
+- `test/deploy/a-promoted-standby-s-output-reaches-the-container-log.test.ts`: r
+- `test/deploy/a-proof-that-cannot-load-is-not-rerun-when-the-refresh-changed-nothing.test.ts`: stdout
+- `test/deploy/a-recycle-ledgers-how-it-ended.test.ts`: ended, f, r
+- `test/deploy/a-recycle-never-starts-on-a-live-recycles-pause.test.ts`: f
+- `test/deploy/a-recycle-releases-the-host-lock-while-it-waits-for-workers.test.ts`: core, site, call
+- `test/deploy/a-recycle-runs-its-worker-smoke-before-the-pause.test.ts`: r, check
+- `test/deploy/a-recycle-that-does-not-fit-waits-for-a-tick-it-fits.test.ts`: wait, result, rows (+1)
+- `test/deploy/a-recycle-waits-for-a-fix-round-as-long-as-fix-rounds-take.test.ts`: claimedAtMs, fixRounds, derived (+1)
+- `test/deploy/a-repo-tracked-instance-refusal-names-the-overlay.test.ts`: f, before, result
+- `test/deploy/a-shadow-daemons-own-plan-pull-request-is-never-merged.test.ts`: rows
+- `test/deploy/a-status-json-reads-its-refs-before-it-derives.test.ts`: json
+- `test/deploy/a-timed-out-selected-registry-read-names-its-pending-hop.test.ts`: previous, read
+- `test/deploy/a-tsx-alias-follows-the-candidate-and-cache-only-scans-user-roots.test.ts`: out
+- `test/deploy/a-tunnel-off-its-pinned-image-is-rolled-with-no-gap.test.ts`: s
+- `test/deploy/a-waiting-janitor-pass-keeps-its-wait-line-when-another-rotates-first.test.ts`: q
+- `test/deploy/an-edited-registry-replaces-the-daemons-that-pin-it.test.ts`: ran
+- `test/deploy/an-idle-daemon-restarts-onto-main-at-once.test.ts`: decision, coalesced
+- `test/deploy/an-operator-plan-reads-the-instance-mounts-when-the-product-repo-has-none.test.ts`: root
+- `test/deploy/an-orphaned-mac-ssh-client-to-the-fleet-host-is-ended-by-the-janitor.test.ts`: ps, probe
+- `test/deploy/an-unreadable-progress-verdict-names-why.test.ts`: r
+- `test/deploy/cap-the-derived-freshness-restart-bounds-at-their-policy-row-maxima-neve.test.ts`: bounds
+- `test/deploy/compress-src-lib-deployer-ts.test.ts`: original
+- `test/deploy/deploy-revival-resource-policy.test.ts`: result, f
+- `test/deploy/each-daemon-containers-cpu-weight-follows-its-flow-allocation.test.ts`: root, console, core (+3)
+- `test/deploy/operator-ssh-sessions-yield-cpu-to-the-fleet-while-the-host-is-saturated.test.ts`: result, installed
+- `test/deploy/packages-are-installed-before-the-daemons-code-loads.test.ts`: c
+- `test/deploy/preserve-retire-respects-the-installed-account-hold.test.ts`: r
+- `test/deploy/preserve-retire-retires-a-worktree-by-what-its-removal-loses.test.ts`: fx, r
+- `test/deploy/selected-registry-contract-discriminates.test.ts`: instance, lane, starter
+- `test/deploy/selected-registry-lifecycle-consumers.test.ts`: observer, f, deps (+1)
+- `test/deploy/the-azure-janitor-expires-its-archives.test.ts`: old, r, expired (+2)
+- `test/deploy/the-azure-janitor-preserves-every-recorded-git-ref.test.ts`: oid, result, restored
+- `test/deploy/the-azure-user-janitor-needs-a-complete-open-file-view.test.ts`: r
+- `test/deploy/the-codex-history-is-bounded-in-the-stopped-window.test.ts`: r, f, before (+2)
+- `test/deploy/the-codex-history-is-pruned-beside-live-containers.test.ts`: h, r, exited (+2)
+- `test/deploy/the-daemon-carries-the-eastus-cash-key.test.ts`: output
+- `test/deploy/the-field-trials-refresh-passes-the-host-consent-file.test.ts`: run, snapshot
+- `test/deploy/the-field-trials-refresh-reports-a-failed-step-under-macos-bash.test.ts`: result, index
+- `test/deploy/the-fleet-claude-transcript-store-is-bounded.test.ts`: r, kept
+- `test/deploy/the-fleet-cron-lines-converge-to-the-install.test.ts`: install, table, hb
+- `test/deploy/the-host-janitor-logs-each-phase-wall-and-cpu-time.test.ts`: r
+- `test/deploy/the-host-janitor-names-the-mount-it-could-not-read.test.ts`: r, hold, live (+3)
+- `test/deploy/the-host-janitor-reclaims-idle-hand-worktrees-on-the-root-disk.test.ts`: out, before, env
+- `test/deploy/the-mac-janitor-leaves-a-worktree-that-has-not-started.test.ts`: path, result, recent (+1)
+- `test/deploy/the-mac-janitor-removes-fleet-leftovers-from-the-user-temp-folder.test.ts`: control
+- `test/deploy/the-mac-janitor-retires-a-finished-worktree-at-its-next-pass.test.ts`: out, bare, main (+1)
+- `test/deploy/the-mac-read-broker-refreshes-itself-when-its-source-changes.test.ts`: before, run, callsBefore (+1)
+- `test/deploy/the-memory-tuner-holds-while-its-cache-refaults.test.ts`: h
+- `test/deploy/the-nightly-state-backup-keeps-a-copy-of-the-container-config.test.ts`: receipt, result
+- `test/deploy/the-read-broker-is-installed-from-the-repo-on-linux.test.ts`: launcher
+- `test/deploy/the-recycle-phase-rows-place-the-smoke-before-the-pause.test.ts`: r
+- `test/deploy/the-serve-launch-carries-the-hook-listener-port.test.ts`: out
+- `test/deploy/the-session-cpu-weight-is-set-where-it-competes-with-the-fleet.test.ts`: result
+- `test/deploy/the-session-reaper-finalises-orphan-sessions-and-stops-leaked-processes.test.ts`: fx, r
+- `test/deploy/the-shared-checkout-follows-the-live-daemon-after-a-handoff.test.ts`: r
+- `test/deploy/the-tunnel-image-is-pinned-at-or-above-the-security-floor.test.ts`: s
+- `test/deploy/the-watchdog-keeps-the-full-reason-for-each-verdict.test.ts`: ran, verdict
+- `test/deployer-rollback-anchor.test.ts`: led, r
+- `test/deps-interface-census.test.ts`: byName, raw
+- `test/detached-sweep-drain-is-bounded.test.ts`: root, summary
+- `test/disarm-lost-race-hard-stop.test.ts`: outcome, esc, src (+1)
+- `test/disarm-on-capped-verdict.test.ts`: withdrew
+- `test/disarm-outcome-recorded.test.ts`: skipped
+- `test/dispatch-claim-age.test.ts`: root, first, invalid
+- `test/dispatch-claim-evidence-reachability.test.ts`: planYaml, github, reserver (+4)
+- `test/dispatch-claim-names-its-cause.test.ts`: reserver
+- `test/dispatch-is-not-held-behind-the-boot-cadence-gate.test.ts`: summary, rows
+- `test/dispatch-order-disjoint.test.ts`: poison, disjoint, plan (+1)
+- `test/dispatch-order.test.ts`: tasks, plan, ids
+- `test/dispatch-orders-by-a-cost-of-delay-score-with-priority-as-one-input.test.ts`: result, waited, fresh (+1)
+- `test/dispatch-overlap.test.ts`: a, b, partition (+5)
+- `test/dispatch-priority.test.ts`: tasks, violations, result
+- `test/dispatch-selection-reads-only-what-changed.test.ts`: first, second, fixture (+1)
+- `test/dispatch-settled-set.test.ts`: started, x
+- `test/dispatch-value-degrades-per-class-and-smooths-its-estimate.test.ts`: src, rows, calibrated (+1)
+- `test/dispatch-value-posterior.test.ts`: rows, calibrated, thin
+- `test/dispatch-value.test.ts`: context
+- `test/dispatch/a-blocker-is-stuck-past-its-own-class-dwell.test.ts`: start, extra, live (+5)
+- `test/dispatch/a-claim-in-a-draining-repository-says-so-and-is-deferred-when-enforced.test.ts`: instance, fixture
+- `test/dispatch/a-claim-minted-before-a-restart-is-released-at-boot-on-macos.test.ts`: real, kernel
+- `test/dispatch/a-closed-record-never-takes-the-only-curated-drain-slot.test.ts`: merged, drained, attempted (+2)
+- `test/dispatch/a-closed-record-never-takes-the-only-dispatch-slot.test.ts`: ages, select, picked (+2)
+- `test/dispatch/a-fleet-hold-withheld-fix-spawn-is-its-own-outcome.test.ts`: round
+- `test/dispatch/a-fresh-build-waits-for-a-pending-ops-catalog-up-to-its-measured-clear-time.test.ts`: alternate, result, claim (+3)
+- `test/dispatch/a-fresh-hand-build-branch-defers-the-fleets-dispatch.test.ts`: name, out, held (+2)
+- `test/dispatch/a-held-task-alone-at-its-priority-leaves-the-stride-order-ready.test.ts`: result
+- `test/dispatch/a-hold-whose-task-has-merged-drops-out-of-hold-bookkeeping.test.ts`: rows, states, shards
+- `test/dispatch/a-leftover-claim-is-freed.test.ts`: origin, judged
+- `test/dispatch/a-queued-machine-task-is-retired-when-its-symptom-has-stopped.test.ts`: task
+- `test/dispatch/a-queued-task-behind-a-task-closed-without-a-merge-raises-one-notice.test.ts`: rows, run, plan (+1)
+- `test/dispatch/a-record-closed-as-done-without-merged-credit-is-not-dispatched-criterion3.test.ts`: plan, records, onMain (+6)
+- `test/dispatch/a-replaced-run-childs-claim-keeps-its-instance-proof.test.ts`: f, result, message
+- `test/dispatch/a-retired-task-with-an-open-status-never-starts-and-never-counts-as-waiting.test.ts`: retired
+- `test/dispatch/a-run-orphaned-by-its-daemons-restart-is-ended-and-resumed.test.ts`: node, reserver, kept (+5)
+- `test/dispatch/a-selection-pass-names-where-its-merged-refresh-time-goes.test.ts`: now, ids
+- `test/dispatch/a-spawn-overflow-or-pidless-spawn-ends-its-lane-not-the-drain.test.ts`: delivery, s
+- `test/dispatch/a-starved-ready-task-is-named-past-a-wait-learned-from-the-picks.test.ts`: cold, restarted
+- `test/dispatch/a-task-held-for-an-operator-build-says-so.test.ts`: task, held, release (+1)
+- `test/dispatch/a-task-the-dispatcher-filters-or-leaves-unpicked-is-named-with-why.test.ts`: context, tasks
+- `test/dispatch/a-task-whose-claim-is-held-elsewhere-gives-up-its-slot.test.ts`: sweep, run, reserver
+- `test/dispatch/a-tick-read-names-where-its-read-time-goes.test.ts`: taken, unmeasured
+- `test/dispatch/a-tier-wait-borrows-from-its-neighbours-by-sample-size.test.ts`: started, context, waiting (+1)
+- `test/dispatch/an-absent-ops-commit-keeps-the-last-readable-filing-dates.test.ts`: tasks, ops
+- `test/dispatch/an-expedited-task-is-admitted-past-the-wip-hold.test.ts`: run, first, pressured (+9)
+- `test/dispatch/an-expedited-task-s-pull-request-is-reviewed-ahead-of-the-oldest-first-queue.test.ts`: finish, live
+- `test/dispatch/an-expedited-task-takes-the-next-free-lane.test.ts`: tasks, dispatchValueContext, ordinary (+3)
+- `test/dispatch/an-ops-catalog-task-is-dated-from-the-ops-catalog-history.test.ts`: commit, ops, nowMs (+5)
+- `test/dispatch/compress-src-lib-drain-ts.test.ts`: actual, before, base (+1)
+- `test/dispatch/one-flow-allocation-splits-the-host-worker-budget-across-instances-and-lane-kinds.test.ts`: core, peer, input
+- `test/dispatch/product-plan-runner-config.test.ts`: read
+- `test/dispatch/released-machine-tasks-get-their-share-of-run-starts-with-a-fresh-queue-judge.test.ts`: plan, machineShare, today
+- `test/dispatch/the-boot-sweep-reads-the-host-through-an-injected-probe.test.ts`: reads, lock, reserver
+- `test/dispatch/the-build-refill-takes-its-flow-allocation-share-when-enforced.test.ts`: plan, one, zero (+6)
+- `test/dispatch/the-machine-share-slot-takes-the-best-ordered-machine-task.test.ts`: plan
+- `test/dispatch/the-silence-judge-takes-a-claim-a-hand-session-minted-on-the-host.test.ts`: judged
+- `test/dispatch/the-start-claim-sweep-runs-before-the-first-dispatch-not-before-the-first-review.test.ts`: f, code, loop (+1)
+- `test/dispatch/the-tick-sweep-reclaims-a-claim-silent-for-twice-its-window.test.ts`: stale, judged
+- `test/dispatch/the-wip-bound-scales-on-the-daemon-cgroups-memory-high-headroom.test.ts`: read, flow
+- `test/docs-awareness-does-not-read-a-ledger-as-a-surface.test.ts`: result
+- `test/docs-claims.test.ts`: result, stale, commands (+1)
+- `test/doctor.test.ts`: now, stalled, fail (+19)
+- `test/doctrine-resolves-for-its-reader.test.ts`: doctrine
+- `test/downgrade-names-the-remedy.test.ts`: floor, downgraded, clauses
+- `test/downstream-fan-out-reorders-within-a-tier-never-across-one.test.ts`: cod, ready
+- `test/downstream-gate-failure-filter.test.ts`: out, input
+- `test/draft-pr-merge-hold.test.ts`: result, outcome
+- `test/draft-pull-request-ready.test.ts`: readyDraft
+- `test/drafting-prompts-require-scope.test.ts`: text
+- `test/drain-already-merged-halt.test.ts`: plan, s
+- `test/drain-continue-on-blocked-ci.test.ts`: p, s
+- `test/drain-honours-quiet-hours-and-survives-a-governor-throw.test.ts`: unreadable
+- `test/drain-lock.test.ts`: h
+- `test/drain-stale-credit-admission.test.ts`: plan, next, s
+- `test/drain-unreadable-degraded.test.ts`: s
+- `test/drains-single-lane-loop-checks-the-memory-gate-too.test.ts`: h, summary
+- `test/each-daemon-reaps-its-own-managed-repos.test.ts`: root, daemonStore
+- `test/each-learnings-shard-has-a-standing-brief.test.ts`: entries
+- `test/each-suite-records-the-non-code-files-it-reads.test.ts`: run, selection, foreign (+1)
+- `test/egress-command-reports-its-own-outcome.test.ts`: cmd
+- `test/egress-readiness-tells-a-stalled-loop-from-a-dead-proxy.test.ts`: result, proxy
+- `test/emergency-control-admission.test.ts`: active, result
+- `test/emergency-control-clear.test.ts`: result
+- `test/emergency-control-receipts.test.ts`: receipt, stop, result (+1)
+- `test/emergency-control-scope.test.ts`: stop, expiresAt
+- `test/enforcement-data-carveout.test.ts`: v, corpus, files
+- `test/ensure-deps-mistakes-a-symlink-for-an-install.test.ts`: proof, cwd
+- `test/entanglement-needs-the-patch.test.ts`: r
+- `test/entanglement-split-dispatches-a-worker.test.ts`: deps, outcome
+- `test/entanglement-split-sweep-reachability.test.ts`: args
+- `test/env.test.ts`: parent, child
+- `test/error-envelope.test.ts`: err
+- `test/escalate.test.ts`: issues, url, lines (+17)
+- `test/escalation-answer-links.test.ts`: ping, url, sig (+3)
+- `test/escalation-answers-are-read-off-the-daemon-loop.test.ts`: shim
+- `test/escalation-confirm-writes-nothing.test.ts`: route, rollup, flushed
+- `test/escalation-evidence-floor.test.ts`: outcome
+- `test/escalation-issue-list-rest.test.ts`: rows, github, gateway (+1)
+- `test/escalation-names-the-cause.test.ts`: outcome
+- `test/escalation-reconcile-reuses-its-merge-log-scan.test.ts`: sha, repo
+- `test/escalation-retirability.test.ts`: young, result, issues (+1)
+- `test/escalation-triage-runs-off-the-loop.test.ts`: fixture, rotations, issues
+- `test/every-assignment-in-a-run-joins-its-outcome.test.ts`: file, result
+- `test/every-blocked-escalation-is-judged.test.ts`: shim, rows
+- `test/every-blocked-pr-climbs-a-rung-on-a-clock.test.ts`: start, f, slo (+3)
+- `test/every-ci-census-is-asked-before-the-push.test.ts`: doc, verdict, run (+5)
+- `test/every-ci-script-ratchet-has-a-pre-push-verdict.test.ts`: doc, verdict, run
+- `test/every-claude-worker-spawn-refuses-the-account-connectors.test.ts`: session
+- `test/every-console-feedback-write-lands-through-the-daemon-queue.test.ts`: ledgerPath, deps, fx (+4)
+- `test/every-coverage-shard-weighs-the-one-ledger-the-run-resolved.test.ts`: workflow, problems, args (+3)
+- `test/every-dispatch-pick-writes-a-row-that-explains-its-score.test.ts`: result, tasks, context (+2)
+- `test/every-escalation-opened-today-was-non-conforming.test.ts`: url
+- `test/every-gate-knows-how-often-it-fires.test.ts`: root, summary
+- `test/every-hand-action-on-the-fleet-is-a-cause-classed-intervention.test.ts`: found
+- `test/every-inbox-message-meets-the-standard.test.ts`: result, url, e
+- `test/every-inbox-verb-has-a-cli-and-mcp-path.test.ts`: deps, server, client (+2)
+- `test/every-incident-rule-reads-a-step-something-writes.test.ts`: t
+- `test/every-lane-locks-its-worktree-before-adding-it.test.ts`: out, fx
+- `test/every-lane-records-how-its-worker-ended.test.ts`: verdict
+- `test/every-lint-pass-sizes-a-shard-by-its-own-slug.test.ts`: task
+- `test/every-long-lived-worker-sees-a-refreshed-gh-token.test.ts`: k, c, s
+- `test/every-merge-to-main-gets-a-fast-verdict.test.ts`: body
+- `test/every-merged-gardener-remedy-is-measured-against-its-cause.test.ts`: now, measured, rounds
+- `test/every-open-pr-names-one-blocker-and-its-owner.test.ts`: view, d, summary (+4)
+- `test/every-plan-shard-parses-with-unique-keys.test.ts`: bad
+- `test/every-pr-check-is-required-or-advisory.test.ts`: doc, candidates, gaps
+- `test/every-priced-ledger-step-is-in-the-config-garden-read.test.ts`: i, found, rows
+- `test/every-queued-write-result-documents-its-landing.test.ts`: stateRoot, deps, fx (+1)
+- `test/every-recycle-names-who-invoked-it.test.ts`: rows, r, actor
+- `test/every-served-route-is-in-the-contract.test.ts`: served, drift
+- `test/every-shard-on-main-is-lintable.test.ts`: report
+- `test/every-source-reading-suite-declares-what-it-reads.test.ts`: walksOf
+- `test/every-test-finds-the-repo-root-through-one-helper.test.ts`: base, header, nested (+1)
+- `test/every-test-run-in-a-container-takes-the-host-wide-slot.test.ts`: env
+- `test/every-trial-publishes-an-eval-card.test.ts`: card, evidence, hand
+- `test/every-view-body-matches-its-schema.test.ts`: now, instances, host (+9)
+- `test/every-worktree-remove-runs-through-the-hardened-git-leaf.test.ts`: subject
+- `test/export-gardener-removes-unreferenced-exports.test.ts`: module
+- `test/failed-arm-fresh-evidence.test.ts`: result, deps
+- `test/failed-ci-infrastructure-requeue.test.ts`: ledgerPath, outcome
+- `test/fan-out-slots-are-dealt-over-the-dispatchable-set.test.ts`: tasks, picked
+- `test/fast-gate-admits-the-census-class.test.ts`: result, reported, step
+- `test/fast-lane-classifier.test.ts`: source, result, list (+10)
+- `test/feedback-landing-deleted-ref.test.ts`: first, second, bResult (+1)
+- `test/feedback-landing-repo-scope.test.ts`: identity, gh, result
+- `test/feedback-landing-union-writer.test.ts`: a, b, bResult
+- `test/feedback-reconcile-reads-only-the-landing-branch-own-records.test.ts`: result
+- `test/feedback.test.ts`: parsed, entry, a (+4)
+- `test/field-trials-github.test.ts`: fetch, run, pulls (+12)
+- `test/field-trials/a-field-trials-refresh-renews-its-token-and-stops-on-repeated-401s.test.ts`: result
+- `test/fix-admission-charges-each-reservation-its-own-memory-once.test.ts`: live, c
+- `test/fix-admission-never-starves-on-a-learned-peak-above-the-headroom.test.ts`: c
+- `test/fix-error-class-field.test.ts`: err, outcome
+- `test/fix-lane/a-build-of-an-ops-filed-task-asks-ops-for-the-file-it-needs.test.ts`: sha, commit, before
+- `test/fix-lane/a-ci-wait-reads-a-policy-status-that-awaits-codeql-as-pending.test.ts`: p, outcome
+- `test/fix-lane/a-codex-fix-round-is-told-it-can-read-git-history.test.ts`: received
+- `test/fix-lane/a-codex-fix-round-starts-on-the-economy-model-and-escalates-after-a-failed-round.test.ts`: first, baseline, decision (+5)
+- `test/fix-lane/a-conflict-round-is-not-blamed-for-a-repeated-assertion-main-changed.test.ts`: refusals, sides
+- `test/fix-lane/a-conflict-round-never-empties-the-pr.test.ts`: f, r
+- `test/fix-lane/a-conflict-rounds-preflight-judges-only-what-the-round-changed.test.ts`: git, run, changed (+1)
+- `test/fix-lane/a-delivered-workflow-scope-question-holds-the-fix-lane-at-its-head.test.ts`: f
+- `test/fix-lane/a-failed-review-fix-replays-in-sealed-lineage-arms.test.ts`: f
+- `test/fix-lane/a-fix-child-rereads-the-fleet-hold-at-its-claim-and-its-worker-start.test.ts`: h, f
+- `test/fix-lane/a-fix-child-waiting-on-ci-exits-and-its-round-resumes-when-ci-settles.test.ts`: args, pr, outcome (+6)
+- `test/fix-lane/a-fix-child-writes-how-long-each-step-before-its-admission-took.test.ts`: c
+- `test/fix-lane/a-fix-commit-that-clears-the-reviewed-heads-ci-failures-is-pushed.test.ts`: f
+- `test/fix-lane/a-fix-round-answering-a-semantic-downgrade-pushes-only-on-red-then-green.test.ts`: repo, result, f
+- `test/fix-lane/a-fix-round-closes-the-class-of-its-finding.test.ts`: at, prompt
+- `test/fix-lane/a-fix-round-may-change-an-assertion-the-task-names-as-replaced.test.ts`: repo, admitted, plain
+- `test/fix-lane/a-fix-round-may-drop-write-only-entries-named-stale.test.ts`: f, round
+- `test/fix-lane/a-fix-round-never-adds-a-gate-exclusion-without-the-operator-yes.test.ts`: fixture, file, save (+7)
+- `test/fix-lane/a-fix-round-never-edits-source-to-answer-a-base-inherited-red-step.test.ts`: run
+- `test/fix-lane/a-fix-round-price-reads-a-repository-only-from-an-owner-name-value.test.ts`: rows
+- `test/fix-lane/a-fix-round-that-changes-a-main-held-assertion-is-refused.test.ts`: repo, own
+- `test/fix-lane/a-fix-round-that-deletes-a-proof-tests-assertions-is-refused-before-push.test.ts`: result, refusal, changed
+- `test/fix-lane/a-fix-round-that-deletes-an-existing-test-is-refused-unless-its-finding-names-it.test.ts`: run
+- `test/fix-lane/a-fix-round-that-drops-a-main-held-invariant-is-refused-before-push.test.ts`: repo
+- `test/fix-lane/a-fix-round-that-loses-a-passing-grep-proof-is-refused.test.ts`: repo, run
+- `test/fix-lane/a-fix-round-that-rebinds-a-census-matched-expression-is-refused-before-push.test.ts`: source, after
+- `test/fix-lane/a-fix-round-that-renames-a-regex-matched-symbol-is-refused-before-push.test.ts`: after, pairs, short (+3)
+- `test/fix-lane/a-fix-round-traces-its-held-head-without-blocking-the-loop.test.ts`: round, rotations, ledger
+- `test/fix-lane/a-fix-round-typechecks-and-runs-its-affected-suites-before-push.test.ts`: run, refusal, red (+2)
+- `test/fix-lane/a-fix-round-whose-head-moved-ends-its-preflight.test.ts`: run
+- `test/fix-lane/a-fix-rounds-commit-preflight-runs-the-suites-its-diff-reaches-directly.test.ts`: run
+- `test/fix-lane/a-fix-rung-records-each-update-branch-merge-it-adopts.test.ts`: run
+- `test/fix-lane/a-fix-worker-answers-a-census-rename-dodge-refusal-in-the-same-session.test.ts`: run
+- `test/fix-lane/a-function-local-rename-passes-the-rename-dodge-gate.test.ts`: repo, after, expected
+- `test/fix-lane/a-generator-recovery-commit-stages-only-the-generators-own-paths.test.ts`: repo, result
+- `test/fix-lane/a-harness-verdict-without-off-host-proof-never-holds-a-pull-request.test.ts`: lp, judge, w
+- `test/fix-lane/a-held-red-on-a-check-main-never-ran-is-probed-before-any-refresh.test.ts`: h, pr
+- `test/fix-lane/a-light-pass-never-waits-for-a-base-reproduction-probe.test.ts`: pr
+- `test/fix-lane/a-merge-conflict-round-never-asks-the-ci-progress-judge.test.ts`: f
+- `test/fix-lane/a-merge-conflict-round-pushes-the-protected-files-its-merge-carried-from-main.test.ts`: origin, f, r
+- `test/fix-lane/a-merged-scope-amendment-is-taken-after-its-head-moved.test.ts`: f, result, taken (+1)
+- `test/fix-lane/a-needs-design-outcome-is-sorted-by-kind-and-gets-its-remedy.test.ts`: routed, round
+- `test/fix-lane/a-needs-design-rounds-proof-amendment-reaches-its-writer.test.ts`: repo, requested
+- `test/fix-lane/a-needs-scope-outcome-opens-its-scope-amendment-before-it-asks-a-human.test.ts`: headSha, result, h (+1)
+- `test/fix-lane/a-needs-scope-round-told-to-make-the-edit-saves-it.test.ts`: h
+- `test/fix-lane/a-new-path-scope-refusal-becomes-a-plan-amendment.test.ts`: actual, refusal, actualRequest (+1)
+- `test/fix-lane/a-partial-scope-repair-is-pushed-only-when-its-own-tree-typechecks.test.ts`: result
+- `test/fix-lane/a-plan-filing-with-no-acceptance-block-gets-one-derived-from-its-shards.test.ts`: cure
+- `test/fix-lane/a-plan-only-filing-with-no-acceptance-block-gets-its-derived-block-on-any-branch.test.ts`: pr, baseline, sweep
+- `test/fix-lane/a-prescribed-remedy-swap-passes-the-rename-dodge-gate.test.ts`: text, leaf
+- `test/fix-lane/a-refusal-amendment-and-a-plan-repair-open-in-the-repository-that-holds-the-task.test.ts`: repository, f, row (+1)
+- `test/fix-lane/a-refusal-from-a-superseded-contract-is-not-drafted.test.ts`: refused, w, task
+- `test/fix-lane/a-refused-fix-strike-judgment-is-re-asked-in-the-same-pass.test.ts`: result
+- `test/fix-lane/a-review-finding-at-a-known-anchor-is-a-repeat.test.ts`: signals
+- `test/fix-lane/a-scope-amendment-is-linted-for-call-sites-before-it-opens.test.ts`: request, f, result (+1)
+- `test/fix-lane/a-scope-amendment-of-an-ops-record-lands-through-the-ops-plan-landing.test.ts`: task, result, f (+1)
+- `test/fix-lane/a-shard-proof-with-escapes-is-found-and-replaced.test.ts`: text, replaced
+- `test/fix-lane/a-shell-less-fix-round-repairs-its-precheck-refusal-in-the-same-round.test.ts`: result, run
+- `test/fix-lane/a-split-follow-up-that-overlaps-its-parent-pr-closes-and-rebuilds-it.test.ts`: remedy, outcome
+- `test/fix-lane/a-stall-amendment-holds-its-task-until-its-record-changes.test.ts`: rows
+- `test/fix-lane/a-sweep-fix-round-holds-a-run-lock-beside-its-worktree.test.ts`: f, out, prune
+- `test/fix-lane/a-trial-merge-that-still-fails-refuses-the-refresh.test.ts`: input, partial, h (+1)
+- `test/fix-lane/a-weakening-guard-reads-a-test-with-a-parameter-property.test.ts`: repo, result, adds
+- `test/fix-lane/an-all-test-needs-scope-round-is-told-to-edit-the-admitted-tests.test.ts`: f
+- `test/fix-lane/an-amended-record-gets-a-fix-round-before-a-redesign-hold.test.ts`: f
+- `test/fix-lane/an-implement-build-runs-the-reviewer-self-check-before-its-pr-opens.test.ts`: outcome
+- `test/fix-lane/an-import-only-reader-does-not-refuse-a-function-local-rename.test.ts`: reader
+- `test/fix-lane/an-instrument-scope-need-escalates-once-and-holds.test.ts`: f, result
+- `test/fix-lane/an-ops-fix-rung-escalation-keeps-each-options-public-meaning.test.ts`: start
+- `test/fix-lane/an-ops-task-in-round-review-reads-no-core-task-source.test.ts`: task
+- `test/fix-lane/an-ops-task-refusal-amendment-reads-the-ops-record-at-main.test.ts`: f, row
+- `test/fix-lane/another-fix-round-is-weighed-against-a-rebuild-in-worker-time.test.ts`: cells, retrigger, rows (+5)
+- `test/fix-lane/criterion-1-proof.test.ts`: run
+- `test/fix-lane/criterion-2-proof.test.ts`: run
+- `test/fix-lane/criterion-3-proof.test.ts`: run
+- `test/fix-lane/criterion-4-proof.test.ts`: run
+- `test/fix-lane/dirty-fix-owner-ignored-additions.test.ts`: upstream, git, status
+- `test/fix-lane/fix-arms-learn-by-kind-of-red-round-and-pr.test.ts`: rows, plain, evidence (+9)
+- `test/fix-lane/fix-lane-stood-down-rung-strike-branch-moved-by-a-non-rung-push.test.ts`: run, adoption
+- `test/fix-lane/fix-rounds-with-no-progress-on-one-criterion-get-a-different-remedy.test.ts`: review, rows, row (+1)
+- `test/fix-lane/fix-routing-evidence-is-read-from-rotation-digests.test.ts`: attempt
+- `test/fix-lane/rmd-fix-resolves-a-prs-task-from-its-run-branch-as-the-sweep-does.test.ts`: o
+- `test/fix-lane/scout-fix-round-reapply-refused.test.ts`: fx
+- `test/fix-lane/the-main-repair-history-read-opens-each-archive-once.test.ts`: f
+- `test/fix-lane/the-metadata-repair-derives-a-plan-filing-acceptance-block-from-its-shards.test.ts`: result
+- `test/fix-lane/the-progress-judge-is-told-the-record-was-amended.test.ts`: prompt, released
+- `test/fix-lane/the-progress-judge-reads-only-the-current-heads-concluded-checks.test.ts`: root, settled, moved (+4)
+- `test/fix-lane/unfiled-scope-supervision.test.ts`: f
+- `test/fix-mode-gate-failures.test.ts`: prompt, outcome
+- `test/fix-prompt-fencing.test.ts`: prompt
+- `test/fix-prompt-inherited-scope.test.ts`: prompt, declared, got
+- `test/fix-refusal-every-change-the-worker-made-is-outside-its-declared-files.test.ts`: repo, outcome, result (+1)
+- `test/fix-rung-authorship-stand-down.test.ts`: got, outcome, stoodDown
+- `test/fix-rung-classify.test.ts`: current, got
+- `test/fix-rung-empty-failures-stand-down.test.ts`: outcome, stoodDown
+- `test/fix-rung-no-progress-stop.test.ts`: result
+- `test/fix-rung-open-escalation-stand-down.test.ts`: got, legacy, issues (+3)
+- `test/fix-rung-report-provenance.test.ts`: got
+- `test/fix-rung-retrigger-accounting.test.ts`: rung, RETRIGGER_CAP
+- `test/fix-rung-scope-standdown.test.ts`: task, prompt, got (+4)
+- `test/fix-rung-signal-death.test.ts`: err, ordinaryErr, outcome
+- `test/fix-rung-verdict-unchanged.test.ts`: got, outcome
+- `test/fix-strikes-reset-on-new-head.test.ts`: lines
+- `test/flake-retry-aggregate.test.ts`: parsed, text, report (+2)
+- `test/fleet-control.test.ts`: root
+- `test/fleet-heartbeat-image-sha.test.ts`: r, beat
+- `test/fleet-heartbeat-stale-pin.test.ts`: beat
+- `test/fleet-heartbeat-supervisor-tick.test.ts`: r, beat
+- `test/fleet-hold-shared.test.ts`: ref, remote, detail
+- `test/fleet-liveness-skips-a-future-stamped-boot-row.test.ts`: future, judged
+- `test/fleet-runtime-health-console.test.ts`: r, res, body (+2)
+- `test/flight-judge-unparseable-third-state.test.ts`: outcome, action
+- `test/flight-judge.test.ts`: raw, input, v (+4)
+- `test/flight-signals.test.ts`: verdict, snaps, declaredFiles
+- `test/flow-awaiting-ci-stale-pending.test.ts`: f, result
+- `test/follow-up-policy-deduplication.test.ts`: evaluation
+- `test/follow-up-policy-delivery.test.ts`: receipt
+- `test/follow-up-policy-stale.test.ts`: result
+- `test/followup-dedup-census.test.ts`: report
+- `test/followup-entry-key-collision.test.ts`: records
+- `test/followup-names-work.test.ts`: h, outcomes, declined
+- `test/followup-rotation-idempotency.test.ts`: firstMine, before, ceiling (+1)
+- `test/followup-settled-question-arm.test.ts`: harvest, outcomes
+- `test/foundry-haiku-cash-economy.test.ts`: f, result
+- `test/foundry-opus-cash-emergency.test.ts`: result, i, call (+2)
+- `test/full-sweep-fix-head-of-line.test.ts`: held
+- `test/gardener-opportunity-evidence.test.ts`: result, read
+- `test/gardener-runtime.test.ts`: stateDir, writer, result (+3)
+- `test/gardeners/a-blocked-ci-escalation-closes-when-its-pr-head-moves.test.ts`: f
+- `test/gardeners/a-ci-friction-cause-is-fixed-only-when-it-costs-more-than-a-fix.test.ts`: merged, ruling
+- `test/gardeners/a-ci-friction-record-quotes-log-evidence-without-a-task-id.test.ts`: from, to, reason (+1)
+- `test/gardeners/a-ci-friction-release-with-no-recorded-issue-url-still-closes-its-issue.test.ts`: out, port, first (+1)
+- `test/gardeners/a-ci-lesson-reaches-its-check-and-reopens-when-it-recurs.test.ts`: reach, signed, retired (+5)
+- `test/gardeners/a-config-garden-pass-decompresses-each-rotation-once.test.ts`: fixture
+- `test/gardeners/a-config-pass-reads-randomised-evidence-from-rotation-digests.test.ts`: undigested
+- `test/gardeners/a-config-rollback-settles-when-a-record-has-left-the-repository.test.ts`: h
+- `test/gardeners/a-conflict-gardener-resolves-what-the-sweep-left-conflicted.test.ts`: rows, writes, receipt
+- `test/gardeners/a-coverage-shard-cost-is-split-by-leg-and-driver.test.ts`: report, records, rounds
+- `test/gardeners/a-dependent-of-an-original-rebuilt-in-the-other-catalog-is-not-retired.test.ts`: root, rebuild, inv (+1)
+- `test/gardeners/a-disk-cleanup-that-keeps-failing-pages-someone.test.ts`: beat
+- `test/gardeners/a-failed-rule-suite-is-a-cause-of-its-own.test.ts`: rows
+- `test/gardeners/a-fault-that-repeats-on-any-daemon-is-filed-once.test.ts`: w, core, spec (+4)
+- `test/gardeners/a-filed-task-s-hold-the-architect-cannot-amend-reaches-the-held-escalation-ladder.test.ts`: f
+- `test/gardeners/a-fix-lane-pass-keeps-the-evidence-it-has-read.test.ts`: shim, before, heads (+1)
+- `test/gardeners/a-flow-cause-key-drops-volatile-values-and-sees-its-remedies-in-the-ops-catalog.test.ts`: read, merged, retired (+3)
+- `test/gardeners/a-garden-pass-is-charged-its-measured-cpu-share.test.ts`: pass
+- `test/gardeners/a-garden-reads-its-pending-pr-in-the-repository-the-pr-is-in.test.ts`: ops, own
+- `test/gardeners/a-gardener-files-a-new-task-in-the-plan-destination.test.ts`: repo, w, ws (+2)
+- `test/gardeners/a-gardener-landing-reads-only-task-files-as-task-lists.test.ts`: base
+- `test/gardeners/a-gardener-that-edits-a-task-file-lands-through-the-sealed-landing.test.ts`: log, url, clock (+4)
+- `test/gardeners/a-gardener-that-files-a-new-task-reserves-its-id-for-the-sealed-landing.test.ts`: id, clock, result (+8)
+- `test/gardeners/a-hand-repair-is-routed-under-the-fix-lane-defect-it-is-charged-to.test.ts`: laterDefect
+- `test/gardeners/a-judge-answer-wrapped-in-prose-or-with-one-bad-row-is-still-read.test.ts`: reading, w
+- `test/gardeners/a-ladder-plan-read-resolves-no-reference-inside-one-shard.test.ts`: repo
+- `test/gardeners/a-ladder-remedy-it-cannot-scope-escalates-instead-of-filing.test.ts`: spec, r
+- `test/gardeners/a-lint-refused-redesign-is-redrafted-with-its-violations.test.ts`: red, w
+- `test/gardeners/a-merged-behaviour-that-never-runs-is-handed-to-triage.test.ts`: box, merged, edge
+- `test/gardeners/a-narrowed-coverage-run-is-not-shadow-evidence.test.ts`: log
+- `test/gardeners/a-new-task-file-refused-at-staging-releases-its-reserved-id.test.ts`: sha, id, result (+1)
+- `test/gardeners/a-no-start-page-is-resolved-by-a-later-task-start.test.ts`: h, summary
+- `test/gardeners/a-queue-judge-lower-is-never-held-by-the-pin-floor.test.ts`: w, inv
+- `test/gardeners/a-quiet-queued-test-only-draft-or-investigation-is-named-quiet-open-with.test.ts`: task
+- `test/gardeners/a-randomised-winner-no-row-can-take-is-a-finding-not-silence.test.ts`: experiment, h
+- `test/gardeners/a-record-amendment-of-a-settled-task-is-withdrawn.test.ts`: inv, action, subject
+- `test/gardeners/a-record-names-the-failure-it-should-reduce-and-the-fleet-measures-it-after-the-merge.test.ts`: box, checks
+- `test/gardeners/a-recorded-selector-edge-is-one-data-file.test.ts`: selection, edges, text (+2)
+- `test/gardeners/a-redesign-draft-keeps-its-amendment-when-only-a-resolving-proof-rewrite-is-refused.test.ts`: w
+- `test/gardeners/a-redesign-draft-passes-its-own-plan-lint-before-it-is-proposed.test.ts`: draft, refused, w (+1)
+- `test/gardeners/a-remedy-gardener-names-the-module-that-holds-its-causes-text.test.ts`: owner, suite
+- `test/gardeners/a-same-price-release-is-adopted-without-a-person.test.ts`: table, f, lost (+1)
+- `test/gardeners/a-scout-filing-quotes-the-reasons-its-rows-carry-and-retires-a-quiet-symptom.test.ts`: text, plan, rows (+5)
+- `test/gardeners/a-scout-record-never-demands-a-fix-its-files-cannot-hold.test.ts`: inv, repo, shard (+9)
+- `test/gardeners/a-selector-shadow-miss-with-no-changed-paths-is-never-filed-with-a-sha-edge.test.ts`: gh, merged, ok (+1)
+- `test/gardeners/a-series-of-repeated-changes-is-reported-once.test.ts`: o, n, away
+- `test/gardeners/a-stated-operator-precondition-does-not-release-a-held-task.test.ts`: w, released
+- `test/gardeners/a-stuck-state-gardener-retries-a-transient-refusal-when-its-cause-clears.test.ts`: text, base, held (+5)
+- `test/gardeners/a-stuck-state-pass-fetches-only-the-ops-records-it-has-not-stored.test.ts`: id
+- `test/gardeners/a-test-garden-pass-decompresses-each-rotation-once.test.ts`: fixture, undigested
+- `test/gardeners/a-token-identical-compression-is-not-parked.test.ts`: task, judged
+- `test/gardeners/a-trailerless-pr-the-architect-grills-reaches-the-held-escalation-ladder.test.ts`: f, inventory, judged (+1)
+- `test/gardeners/a-triage-question-closes-once-triage-settles-its-answer.test.ts`: open
+- `test/gardeners/an-update-that-cannot-cure-a-crossing-is-never-repeated.test.ts`: result, files, head (+3)
+- `test/gardeners/an-urgent-defuse-acts-whatever-the-class-draws.test.ts`: scorecard
+- `test/gardeners/ci-friction-remedy-c4185795841ed38b.test.ts`: spread
+- `test/gardeners/comment-volume-drives-compression-work.test.ts`: rendered
+- `test/gardeners/every-ci-friction-read-of-a-tests-adding-pr-goes-through-the-unit-journal.test.ts`: stateDir, root
+- `test/gardeners/every-due-ci-friction-release-ends-in-one-row.test.ts`: ledger, keys
+- `test/gardeners/fix-lane-commit-refused-non-test-paths-need-scope-path-not-changed-src-cli-commands-fix-t.test.ts`: h
+- `test/gardeners/fix-lane-commit-refused-non-test-paths-need-scope-test-path-test-host-capability-fixtures.test.ts`: f
+- `test/gardeners/fix-lane-disposition-disagrees-with-arm.test.ts`: rows
+- `test/gardeners/fix-lane-fixed-still-red.test.ts`: rows, events
+- `test/gardeners/fix-lane-same-red-set.test.ts`: second
+- `test/gardeners/fix-refusal-affected-suite-red.test.ts`: run
+- `test/gardeners/fix-refusal-typecheck-red.test.ts`: result, run
+- `test/gardeners/flow-remedy-skips-a-cause-it-cannot-file-and-drafts-the-next-one.test.ts`: h, skipped, rows
+- `test/gardeners/flow-round-identifiers-stay-evidence.test.ts`: text
+- `test/gardeners/garden-worktree-cleanup-treats-is-not-a-working-tree-as-already-removed.test.ts`: result, f, ws (+2)
+- `test/gardeners/gate-garden-partial-refusal-logs-filed-only-for-carried-actions.test.ts`: g
+- `test/gardeners/improvement-effect-follow-through.test.ts`: before, helped, row (+6)
+- `test/gardeners/scout-feedback-landing-review-failed.test.ts`: request
+- `test/gardeners/scout-fix-push-failed.test.ts`: run
+- `test/gardeners/scout-inbox-recommendation-refused.test.ts`: stateDir, pump, writer (+2)
+- `test/gardeners/scout-queue-judge-row-refused.test.ts`: world
+- `test/gardeners/scout-selector-shadow-cache-failed.test.ts`: pass
+- `test/gardeners/the-backlog-gardener-bands-a-task-its-feedback-prs-wait-on.test.ts`: inv
+- `test/gardeners/the-backlog-gardener-proves-each-proposal-on-the-line-it-writes.test.ts`: w, rows, landing (+1)
+- `test/gardeners/the-backlog-gardener-tends-the-ops-catalog.test.ts`: deps, inv, twin (+6)
+- `test/gardeners/the-ci-friction-gardener-closes-an-escalation-that-left-the-ladder.test.ts`: released
+- `test/gardeners/the-ci-friction-gardener-treats-a-cause-filed-in-the-ops-catalog-as-filed.test.ts`: fx
+- `test/gardeners/the-fix-lane-garden-looks-rows-up-by-pull-request.test.ts`: rows, inventory
+- `test/gardeners/the-fix-lane-gardener-sees-its-remedies-in-the-ops-catalog.test.ts`: records
+- `test/gardeners/the-fleet-escalates-before-free-disk-reaches-a-reserve.test.ts`: beat, ports, sample
+- `test/gardeners/the-flow-garden-runs-on-every-managed-repo-in-shadow.test.ts`: h, ledger, pass
+- `test/gardeners/the-flow-gardener-files-a-blocker-only-when-it-costs-more-than-a-fix.test.ts`: inv
+- `test/gardeners/the-flow-pass-files-a-job-whose-billed-minutes-grew.test.ts`: h, i
+- `test/gardeners/the-flow-remedy-gardener-charges-only-episodes-its-owner-failed-to-clear.test.ts`: outcomes, result
+- `test/gardeners/the-focus-gardener-holds-new-dispatch-while-the-stuck-stack-is-deep.test.ts`: gate
+- `test/gardeners/the-gate-gardener-files-one-cleanup-task-for-a-gate-near-its-limit.test.ts`: spec, workspace, result (+1)
+- `test/gardeners/the-inbox-gardener-admits-todays-registry-and-warns-before-its-bound.test.ts`: f, result
+- `test/gardeners/the-inbox-gardener-retires-an-ask-whose-task-already-shipped.test.ts`: f
+- `test/gardeners/the-inbox-gardener-sweep-survives-a-registry-change.test.ts`: population
+- `test/gardeners/the-inbox-gardener-sweeps-every-ask-in-one-pass.test.ts`: now, result
+- `test/gardeners/the-machine-filing-judge-logs-a-refused-landing-as-refused.test.ts`: w
+- `test/gardeners/the-memory-tuner-fixture-shares-a-clock-with-its-shell.test.ts`: result
+- `test/gardeners/the-merge-time-verdict-counts-learnings-reach-and-house-layout.test.ts`: read, res, changed (+3)
+- `test/gardeners/the-overseer-notices-every-garden-failure-step.test.ts`: ports
+- `test/gardeners/the-overseer-reads-a-gardener-pr-in-the-repository-its-url-names.test.ts`: h, rest, ports (+4)
+- `test/gardeners/the-plan-gardener-folds-an-ops-duplicate-with-a-proof-on-a-code-line.test.ts`: root, ops, spec (+3)
+- `test/gardeners/the-queue-judge-ranks-the-tasks-in-the-ops-catalog.test.ts`: w, plan, sources
+- `test/gardeners/the-redesign-architect-amends-a-task-its-fix-lane-stood-down-on.test.ts`: w, later, at (+1)
+- `test/gardeners/the-redesign-architect-asks-once-about-a-held-task-it-cannot-amend.test.ts`: w
+- `test/gardeners/the-redesign-architect-never-rewrites-a-proof-that-already-resolves-at-the-held-head.test.ts`: sources, w
+- `test/gardeners/the-redesign-architect-reads-ops-catalog-refusal-holds.test.ts`: w, candidates, ops (+4)
+- `test/gardeners/the-redesign-architect-retires-a-held-task-whose-premise-is-gone.test.ts`: w
+- `test/gardeners/the-redesign-gardener-names-the-ledger-rows-a-held-task-needs.test.ts`: shard, w
+- `test/gardeners/the-remedy-owner-search-skips-files-a-remedy-may-not-own.test.ts`: search
+- `test/gardeners/the-revalidation-garden-closes-a-same-key-duplicate-escalation.test.ts`: summary
+- `test/gardeners/the-revalidation-garden-closes-an-escalation-whose-referent-ended.test.ts`: f, open
+- `test/gardeners/the-scout-finds-the-writer-of-a-step-name-built-from-parts.test.ts`: repo, task
+- `test/gardeners/the-scout-measures-its-merged-fixes-in-the-ops-catalog.test.ts`: rows
+- `test/gardeners/the-stall-closer-closes-a-no-start-page-once-a-task-has-started.test.ts`: f
+- `test/gardeners/two-pull-requests-that-cross-a-ceiling-together-are-held-at-merge-time.test.ts`: read, changed, fx (+1)
+- `test/gate-posture-production-adapter.test.ts`: result
+- `test/gate-properties.test.ts`: hits, r
+- `test/gated-cadences-run-once-the-boot-gate-opens.test.ts`: h, running, saw (+1)
+- `test/gateway-lives-across-ticks.test.ts`: tick, url, gw
+- `test/generated-text-message-standard.test.ts`: body, message
+- `test/gh-call-timeout.test.ts`: gh
+- `test/gh-json-unreadable-dispatch.test.ts`: error
+- `test/gh-token-worker-env.test.ts`: child
+- `test/git-author-commissioning-failures.test.ts`: r, fx
+- `test/git-author-commissioning-preflight.test.ts`: r, run
+- `test/git-author-commissioning-preservation.test.ts`: r, fx, home (+1)
+- `test/git-author-commissioning.test.ts`: r, fx, run (+2)
+- `test/git-push-head-confirmation.test.ts`: result
+- `test/github-app-fallback-visible.test.ts`: n, text
+- `test/github-app.test.ts`: result, now, res (+3)
+- `test/github-posture-merge-settings.test.ts`: snapshot, findings
+- `test/github-read-queue-replay.test.ts`: queue, first, report (+5)
+- `test/github-transport-call-site-names-the-caller-not-the-step-driver.test.ts`: stack
+- `test/github/a-baseline-only-refresh-is-judged-on-the-merged-tree.test.ts`: w, run, moved (+4)
+- `test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts`: young, repo, result
+- `test/github/a-build-hands-its-self-check-and-papercuts-on-before-its-pr-opens.test.ts`: fx, result, text (+3)
+- `test/github/a-codeql-configuration-not-found-head-github-never-re-judges-is-escalated-once.test.ts`: calls, x, reason (+2)
+- `test/github/a-codeql-configuration-not-found-warning-is-captured-and-re-observed-not-fixed.test.ts`: calls, result, h (+1)
+- `test/github/a-direct-merge-retries-a-base-modified-refusal.test.ts`: s
+- `test/github/a-filed-grep-proof-that-misses-at-head-is-a-preopen-repair-step.test.ts`: gate, result, misses (+1)
+- `test/github/a-fix-rounds-census-snapshot-is-written-in-batches.test.ts`: out
+- `test/github/a-freshness-exit-drains-an-admitted-direct-merge.test.ts`: s, write, h (+6)
+- `test/github/a-github-read-call-site-skips-node-internal-frames.test.ts`: stack
+- `test/github/a-hand-lane-reads-github-with-its-hosts-own-app-installation.test.ts`: env, write, timer (+3)
+- `test/github/a-hand-run-command-waits-for-its-read-turn.test.ts`: now, starts, f (+4)
+- `test/github/a-kept-verdict-merges-its-pr-at-once.test.ts`: out, row, failed
+- `test/github/a-light-pass-names-where-its-time-went.test.ts`: f, actions
+- `test/github/a-long-garden-pass-keeps-a-fresh-token-and-times-its-stages.test.ts`: keys, released
+- `test/github/a-managed-worktree-push-measures-its-reader-suites.test.ts`: f
+- `test/github/a-merge-check-ends-as-soon-as-its-pull-request-has-merged.test.ts`: w, judged, deps
+- `test/github/a-merge-check-with-no-distance-from-main-is-read-again.test.ts`: h
+- `test/github/a-merge-queue-reading-is-reused-for-one-ttl-however-many-prs-share-the-base.test.ts`: now, s
+- `test/github/a-merged-or-closed-pull-request-holds-no-files.test.ts`: run, result
+- `test/github/a-missing-credential-is-ledgered-and-every-gh-spawn-uses-the-resolver.test.ts`: out, env, code (+1)
+- `test/github/a-paced-read-stands-down-past-a-short-wait-for-the-installation-reset.test.ts`: waits
+- `test/github/a-pass-posted-on-github-is-merged-when-github-reports-it.test.ts`: root, watcher, pass (+1)
+- `test/github/a-passed-pr-main-moved-under-merges-on-a-check-of-the-merged-tree.test.ts`: result, calls, old (+4)
+- `test/github/a-pr-carrying-another-open-prs-unpassed-commits-is-refused.test.ts`: result, check
+- `test/github/a-pr-github-reads-dirty-that-git-merges-cleanly-gets-the-merge-without-a-worker.test.ts`: f
+- `test/github/a-pr-is-not-armed-on-ci-that-missed-mains-change-to-its-own-files.test.ts`: h, result, reads
+- `test/github/a-pr-stacked-on-another-repository-waits-for-its-parent.test.ts`: rest, check
+- `test/github/a-product-instance-landing-takes-no-public-code-root.test.ts`: f
+- `test/github/a-proof-recheck-claims-its-head-on-github.test.ts`: run
+- `test/github/a-proof-recheck-runs-a-products-own-tests.test.ts`: run
+- `test/github/a-proof-that-fails-identically-twice-is-not-rebuilt-unchanged.test.ts`: rows, second, first
+- `test/github/a-pull-request-that-cannot-merge-holds-back-none-that-can.test.ts`: rows, refresh, waiting (+1)
+- `test/github/a-pull-request-the-risk-judge-stopped-gets-one-fix-round.test.ts`: h
+- `test/github/a-refresh-before-a-review-starts-no-own-file-hold.test.ts`: deps
+- `test/github/a-repeated-github-read-sends-its-etag.test.ts`: server, served
+- `test/github/a-resumed-builds-edits-reach-its-push.test.ts`: h
+- `test/github/a-review-attempt-waits-out-a-github-pacing-gap.test.ts`: deps
+- `test/github/a-review-that-cannot-see-the-fleets-holds-leaves-the-merge-to-the-fleet.test.ts`: ledger, at
+- `test/github/a-run-for-an-ops-task-writes-its-acceptance-block-from-the-ops-catalog.test.ts`: core, repo, body (+4)
+- `test/github/a-security-api-unavailable-head-waits-and-re-runs-the-producer.test.ts`: read, failure
+- `test/github/a-waiting-gh-read-gets-a-fair-turn.test.ts`: at
+- `test/github/a-webhook-delivery-is-ledgered-from-the-delivery-log.test.ts`: page, up, n (+1)
+- `test/github/an-arm-whose-update-branch-fails-on-an-already-merged-pr-reports-it-merged.test.ts`: result
+- `test/github/an-ops-catalog-has-no-fixed-entry-or-shard-size-ceiling.test.ts`: repo, shards, snap (+3)
+- `test/github/an-ops-catalog-past-five-hundred-shards-still-dispatches.test.ts`: s, before, r (+8)
+- `test/github/an-ops-catalog-reread-fetches-only-the-blobs-that-changed.test.ts`: repository, s, shardTree (+11)
+- `test/github/an-unchanged-github-read-costs-none-of-the-rate-limit.test.ts`: server, read, answer
+- `test/github/an-unreadable-plan-filing-read-keeps-its-proven-head.test.ts`: path
+- `test/github/every-arm-lane-reads-the-task-hold-before-it-arms.test.ts`: text, hold, line
+- `test/github/every-ready-pr-has-its-distance-read-each-light-pass.test.ts`: prs, stub
+- `test/github/managed-garden-keeps-its-token-fresh.test.ts`: result, repo
+- `test/github/no-push-publishes-a-secret.test.ts`: commit, r, head (+1)
+- `test/github/ops-catalog-refusal-stages-preserve-outcomes.test.ts`: fx
+- `test/github/ops-catalog-source-fail-closed-outcomes.test.ts`: api, fx
+- `test/github/ops-catalog-source-redaction-read-only.test.ts`: text, snap, fx (+2)
+- `test/github/ops-catalog-source-snapshot-identity.test.ts`: blobReads, text, fx (+2)
+- `test/github/pr-opener-regression-guards.test.ts`: base, head, f
+- `test/github/scout-github-app-token-refresh-failed.test.ts`: now, loop
+- `test/github/the-daemon-sets-its-installation-share-from-a-registry-its-container-can-read.test.ts`: attempted, row
+- `test/github/the-daemon-token-exchange-survives-a-reset-connection.test.ts`: opts, result
+- `test/github/the-fleets-app-installation-stays-under-its-hourly-rate-limit.test.ts`: clock, headers, h (+3)
+- `test/github/the-in-process-github-read-refuses-a-request-path-that-leaves-the-api-origin.test.ts`: paths, server
+- `test/github/the-mac-broker-installer-waits-for-the-old-agent-to-be-gone.test.ts`: from, before, refused (+1)
+- `test/github/the-mac-read-broker-runs-from-a-durable-install.test.ts`: failed, refused, at
+- `test/github/the-mac-read-broker-says-when-its-installed-copy-is-old.test.ts`: source, stderr, result
+- `test/github/the-merge-queue-is-rehearsed-on-a-scratch-branch-before-main-re-enables-it.test.ts`: seam, refused, f (+3)
+- `test/github/the-pacer-waits-out-a-normal-gap-on-the-daemon-loop.test.ts`: now, sleepSync, rows
+- `test/github/the-read-broker-starts-while-github-is-rate-limiting-its-login.test.ts`: f, server, read
+- `test/github/the-read-brokers-memory-stays-level-while-it-serves-reads.test.ts`: f, i, first
+- `test/github/the-read-gap-follows-the-installation-budget.test.ts`: secondaryMs, spendable, now (+6)
+- `test/github/the-reapers-patch-id-class-is-wired-in-production.test.ts`: result
+- `test/github/the-security-policy-status-is-pending-while-exact-head-codeql-still-runs.test.ts`: f, result
+- `test/github/the-shared-read-gap-is-waited-out-on-the-daemon-loop.test.ts`: s, before, pending
+- `test/github/tick-reads-in-the-worker-thread-take-their-share-of-the-installation-budget.test.ts`: plane
+- `test/github/two-stale-gates-of-one-head-are-both-re-run.test.ts`: run
+- `test/glance.test.ts`: lines
+- `test/golden-verdicts.test.ts`: diff, actual, entries (+1)
+- `test/green-pr-awaiting-merge.test.ts`: merged, p
+- `test/grep-zero-cause.test.ts`: fileText
+- `test/hand-work-on-the-fleet-host-runs-below-the-fleet.test.ts`: result
+- `test/handfiled-arm-handoff.test.ts`: deps, decision
+- `test/harness-commit-refusal-retry.test.ts`: marker
+- `test/headroom.test.ts`: u
+- `test/heavy-new-build-admission.test.ts`: held, reading, tasks (+17)
+- `test/heavy-new-build-drain-faults.test.ts`: outcome, reason, summary (+5)
+- `test/heavy-new-build-postsettlement-faults.test.ts`: work, outcome, closed (+3)
+- `test/heavy-ready-startup.test.ts`: f, gate, first
+- `test/held-dependency-roots.test.ts`: p, model
+- `test/helpers/account-owned-fixture-root.ts`: facts
+- `test/helpers/checkout-retry-pair.ts`: i
+- `test/helpers/claude-ladder.ts`: committed
+- `test/helpers/compression-pin.ts`: result
+- `test/helpers/delegation-profile-fixture.ts`: res
+- `test/helpers/fake-github.test.ts`: github
+- `test/helpers/fake-github.ts`: head, answer, sha (+1)
+- `test/helpers/git-repo.test.ts`: repo, authorLine, origin (+1)
+- `test/helpers/judged-pool-run.ts`: at, files, summary
+- `test/helpers/mac-read-broker-install-world.ts`: r, program
+- `test/helpers/openapi-strict.ts`: schema
+- `test/helpers/operator-agent-corpus.ts`: res
+- `test/helpers/owned-fixture-dir.test.ts`: fixture, first, second
+- `test/helpers/registry-shell-fixture.ts`: r
+- `test/helpers/shifted-clock-suites.ts`: own, run
+- `test/hold-set-adjudication-residue.test.ts`: plan
+- `test/host-capability-fixtures.test.ts`: audit, corpus
+- `test/host-caused-suite-reds.test.ts`: applicable, step
+- `test/host-maintenance-shell-portability.test.ts`: r, u
+- `test/host-parity.test.ts`: r, out, diff (+1)
+- `test/host-resource-gardener.test.ts`: n, p, finding
+- `test/host-serve-evidence.test.ts`: serve
+- `test/host-update-tmp-paths.test.ts`: r, run
+- `test/host-view.test.ts`: deps, server, base (+12)
+- `test/hot-file-gardener.test.ts`: nowMs, priced, repo (+3)
+- `test/html-comments-are-not-changeset-claims.test.ts`: body
+- `test/human-gate-change-management.test.ts`: projection, unknown, before
+- `test/human-gate-dependency-verification.test.ts`: projection, live, plan
+- `test/human-gate-operator-items.test.ts`: automatic, held
+- `test/human-gate-pin-reviewer.test.ts`: unreadable
+- `test/human-gate.test.ts`: inputs, result, a (+3)
+- `test/human-handoff-expiry.test.ts`: after, assessment
+- `test/human-verify-queue-surfaces.test.ts`: p, deps, lines (+1)
+- `test/identity-provider-seam.test.ts`: server, write, read (+2)
+- `test/image-drift-recycles-itself.test.ts`: d, mountOnly, registry (+2)
+- `test/impl-review-judges-body.test.ts`: at, window
+- `test/inbox-approve-mint.test.ts`: result
+- `test/inbox-deps-unobservable.test.ts`: p, draft, result
+- `test/inbox-draft-pair-atomic.test.ts`: which, proposals, real
+- `test/inbox-plain-source.test.ts`: dir, n
+- `test/inbox-registry-absence.test.ts`: result
+- `test/inbox-registry-lock-is-holder-stale.test.ts`: result
+- `test/inbox-reply-refuses-orphans.test.ts`: response
+- `test/inbox-responder-verdict-index.test.ts`: rows
+- `test/inbox-shadow-reuses-its-paged-snapshot.test.ts`: first, f, old (+3)
+- `test/inbox-task-risk-history.test.ts`: ctx, ask, result
+- `test/inbox-thread-evidence.test.ts`: result
+- `test/inbox-thread-list-view.test.ts`: store, r, view (+18)
+- `test/inbox.test.ts`: ctx, result, draft (+7)
+- `test/inbox/a-bare-identifier-grep-proof-the-draft-calls-gets-its-call-form-without-a-redraft.test.ts`: dirty
+- `test/inbox/a-bot-comment-on-an-escalation-is-ignored-once.test.ts`: f
+- `test/inbox/a-clock-sweep-delivers-a-suite-in-a-nested-folder.test.ts`: rows, entries, gh (+3)
+- `test/inbox/a-clock-sweep-suite-issue-closes-when-the-suite-stops-drifting.test.ts`: shim, result, open (+2)
+- `test/inbox/a-depends-on-shortlist-follows-one-hop-and-logs-its-recall.test.ts`: rows, index
+- `test/inbox/a-done-task-retires-its-ask.test.ts`: listed, f
+- `test/inbox/a-draft-a-script-can-fix-is-repaired-before-it-spends-a-retry.test.ts`: dirty, fixed, linted (+1)
+- `test/inbox/a-draft-account-names-the-model-and-shape-of-each-contract-miss.test.ts`: events
+- `test/inbox/a-drafted-proposal-writes-one-account-of-its-attempts-and-redrafts.test.ts`: events, relint, checks (+2)
+- `test/inbox/a-feedback-record-over-one-mebibyte-still-lands.test.ts`: result
+- `test/inbox/a-fleet-that-starts-no-task-pages-the-operator-whatever-its-ticks-do.test.ts`: at, fx, info (+1)
+- `test/inbox/a-fleet-that-starts-no-work-pages-the-operator-within-two-ticks.test.ts`: fx, run, info (+2)
+- `test/inbox/a-grep-proof-a-script-can-fix-is-repaired-before-it-spends-a-redraft.test.ts`: dirty, declared
+- `test/inbox/a-hand-run-review-names-its-target-and-prior-disposition.test.ts`: pass
+- `test/inbox/a-held-rebuild-leaves-the-landing-queue-once-its-pull-request-merges.test.ts`: rebuild
+- `test/inbox/a-held-rebuild-leaves-the-landing-queue-once-its-task-has-merged-through-another-pull-request.test.ts`: held
+- `test/inbox/a-landing-builds-its-commit-from-one-reading-of-main.test.ts`: result, f
+- `test/inbox/a-landing-never-releases-an-id-a-task-file-on-the-target-main-declares.test.ts`: red, sha, result
+- `test/inbox/a-landing-pull-request-body-lists-exactly-what-its-commit-holds.test.ts`: url, pr, head
+- `test/inbox/a-landing-rebuild-sets-aside-the-file-the-destination-gate-names.test.ts`: head, pushes, f (+1)
+- `test/inbox/a-later-answer-that-corrects-the-first-one-reaches-triage.test.ts`: f
+- `test/inbox/a-legacy-tasks-recommendation-prompt-carries-only-its-own-record.test.ts`: fixture
+- `test/inbox/a-new-decision-file-lands-in-the-plan-destination-and-readers-read-both.test.ts`: answer
+- `test/inbox/a-new-feedback-file-and-its-status-writes-land-in-the-repository-that-holds-it.test.ts`: captured, status
+- `test/inbox/a-no-start-page-closes-after-a-restart-on-the-next-start.test.ts`: fx, ctx
+- `test/inbox/a-page-about-short-memory-never-stops-the-daemon-that-files-it.test.ts`: judge, dir, run
+- `test/inbox/a-parked-task-is-approvable-without-a-draft.test.ts`: plan, result
+- `test/inbox/a-partial-inbox-names-what-it-could-not-verify.test.ts`: classification, classifications, rows
+- `test/inbox/a-proof-debt-offender-the-inbox-cannot-stamp-is-named-not-fatal.test.ts`: taskIds, result
+- `test/inbox/a-recommendation-refused-across-changed-fingerprints-parks.test.ts`: stateDir, refuse
+- `test/inbox/a-red-landing-pull-request-rebuilds-itself.test.ts`: head, url, row
+- `test/inbox/a-red-landing-sets-aside-a-carried-unstaged-file-the-gate-names.test.ts`: staged, result
+- `test/inbox/a-release-pinned-for-an-ops-task-is-honoured-by-the-tick-and-by-the-run.test.ts`: tick, record, found
+- `test/inbox/a-repair-filing-clones-only-its-own-surface.test.ts`: entries
+- `test/inbox/a-repeated-inbox-decision-carries-one-key-and-acts-once.test.ts`: later, first, second
+- `test/inbox/a-restarted-daemon-dispatches-without-waiting-on-thirty-days-of-history.test.ts`: run, pageAt, page (+2)
+- `test/inbox/a-spooled-alert-never-holds-the-freshness-read.test.ts`: read, spool
+- `test/inbox/a-status-reconciliation-lands-in-pull-requests-the-plan-review-admits.test.ts`: create, numbers, world (+1)
+- `test/inbox/a-stored-plain-message-is-checked-once-per-content.test.ts`: stored, valid
+- `test/inbox/a-sweep-stage-that-fails-on-every-pass-pages-the-operator.test.ts`: root, f, recovered
+- `test/inbox/a-workflow-needs-human-alert-never-opens-an-issue-on-public-core.test.ts`: run, first, recovery (+3)
+- `test/inbox/an-amended-contract-releases-a-design-or-scope-hold.test.ts`: common, round, f (+14)
+- `test/inbox/an-amended-record-releases-a-new-findings-hold.test.ts`: held, contract, f (+1)
+- `test/inbox/an-anchor-grep-cache-carries-across-commits.test.ts`: r, a, b (+2)
+- `test/inbox/an-approve-reads-the-board-plan-when-it-is-a-committed-read.test.ts`: read
+- `test/inbox/an-exit-hands-a-still-reading-sre-lane-page-to-its-successor.test.ts`: handoffLog, run
+- `test/inbox/an-inbox-approve-classifies-only-the-proposal-it-names.test.ts`: answer
+- `test/inbox/an-inbox-draft-index-can-be-a-depends-on-shortlist.test.ts`: rows, scores, q
+- `test/inbox/an-open-prs-escalation-counts-on-its-own-task-row.test.ts`: open, read
+- `test/inbox/an-operator-intervention-row-records-what-the-hand-changed.test.ts`: inv, found
+- `test/inbox/an-ops-instance-landing-reads-its-gate-and-the-public-reservations.test.ts`: sha, result, f
+- `test/inbox/an-owner-merge-wait-opens-one-needs-human-item-per-head.test.ts`: listings, f, before
+- `test/inbox/approve-lints-the-invariant-declaration-before-it-reserves.test.ts`: deps, result, relinted
+- `test/inbox/compress-src-lib-escalate-ts.test.ts`: actual, before, base
+- `test/inbox/compress-src-lib-inbox-ts.test.ts`: before
+- `test/inbox/draft-failure-tracks-final-worker.test.ts`: result
+- `test/inbox/escalation-answer-errors-name-the-failing-stage.test.ts`: root, f
+- `test/inbox/escalation-answers-fold-a-refusal-history-of-any-size.test.ts`: result, f
+- `test/inbox/escalation-answers-read-their-history-through-a-cached-slice.test.ts`: history
+- `test/inbox/escalation-conversation-index-coverage.test.ts`: result, read, snapshot
+- `test/inbox/escalation-conversation-index-serving.test.ts`: core, site
+- `test/inbox/escalation-conversation-index.test.ts`: row
+- `test/inbox/escalation-conversation.test.ts`: read, absent, reply (+3)
+- `test/inbox/escalation-correspondence.test.ts`: identity, f, result (+2)
+- `test/inbox/escalation-judge-output-receipts.test.ts`: judge, f, row
+- `test/inbox/every-daemon-instance-files-its-escalations-in-private-ops.test.ts`: registry, repo, url (+2)
+- `test/inbox/hand-fix-src-lib-inbox-responder-ts.test.ts`: threadStorePath, proposal
+- `test/inbox/inbox-feedback-response-causal-link.test.ts`: messages, read, responder (+15)
+- `test/inbox/inbox-responder-served-model.test.ts`: rows, assignments
+- `test/inbox/lanes-held-for-headroom-past-their-own-history-page-the-operator.test.ts`: dir, history, tasks (+2)
+- `test/inbox/machine-filed-task-files-land-through-one-shared-landing-pull-request.test.ts`: url, result, edit (+6)
+- `test/inbox/one-parked-task-shows-one-ask.test.ts`: built
+- `test/inbox/scout-dispatch-host-headroom-escalated.test.ts`: page
+- `test/inbox/the-escalation-answer-reader-accepts-an-admin-and-never-the-fleets-own-text.test.ts`: f
+- `test/inbox/the-escalation-answer-walk-skips-the-reads-the-issue-list-says-are-empty.test.ts`: issues, comments, reactions (+2)
+- `test/inbox/the-escalation-judge-names-its-ask-category.test.ts`: rows
+- `test/inbox/the-feedback-readers-read-the-public-root-and-the-plan-destination.test.ts`: h
+- `test/inbox/the-fleet-answers-a-pr-clarification-before-the-operator.test.ts`: f, prompt
+- `test/inbox/the-judge-replay-reruns-when-its-roles-or-the-decision-reader-change.test.ts`: roles
+- `test/inbox/two-escalations-raised-at-once-open-one-issue.test.ts`: issues, e, url
+- `test/incident-invariants.test.ts`: t, longMs, findings (+1)
+- `test/incidents-view.test.ts`: view, base, route
+- `test/infra/a-catalog-read-costs-few-event-loop-turns-and-overlapping-reads-share-it.test.ts`: sha, from
+- `test/infra/a-ci-shard-tsc-red-inherited-from-base-is-prevented-not-retried.test.ts`: run, failures
+- `test/infra/a-compression-pin-names-its-first-token-difference.test.ts`: error
+- `test/infra/a-date-main-has-just-repaired-is-not-charged-to-a-branch.test.ts`: repo
+- `test/infra/a-flow-snapshot-history-never-lands-in-the-filesystem-root.test.ts`: snap
+- `test/infra/a-fresh-plan-request-refreshes-a-stale-product-checkout.test.ts`: service, path, foreign (+2)
+- `test/infra/a-full-fallback-author-run-on-the-mac-is-priced-by-what-it-runs.test.ts`: reserve
+- `test/infra/a-held-task-whose-prerequisites-merged-is-named-for-release.test.ts`: pass, observer
+- `test/infra/a-lock-holder-start-time-on-linux-reads-proc-without-spawning.test.ts`: files, now, fromProc (+3)
+- `test/infra/a-loop-available-deadline-expires-on-a-loop-held-at-every-firing.test.ts`: loop, run
+- `test/infra/a-main-red-fixed-on-a-later-green-main-is-resolved.test.ts`: f
+- `test/infra/a-moved-ops-branch-rereads-only-what-changed.test.ts`: s, commit, fake (+1)
+- `test/infra/a-new-instance-creates-its-absent-mount-sources-as-the-service-user.test.ts`: f, before, after
+- `test/infra/a-new-instance-installs-and-first-boots-in-one-step.test.ts`: f
+- `test/infra/a-recycle-runtime-contract-checks-every-mount-the-launch-selected.test.ts`: run
+- `test/infra/a-refreshed-mac-read-broker-is-not-a-new-background-item.test.ts`: done
+- `test/infra/a-remote-review-runner-admits-on-measured-headroom-and-posts-where-the-key-lives.test.ts`: fake, result, refused
+- `test/infra/a-ruleset-only-branch-names-its-required-checks.test.ts`: read, real
+- `test/infra/a-shifted-clock-reaches-child-processes.test.ts`: r, out, body
+- `test/infra/a-staged-rename-is-read-with-both-its-real-paths.test.ts`: raw
+- `test/infra/a-task-id-reservation-push-runs-no-content-gate.test.ts`: res, remote, anchor
+- `test/infra/a-tree-macos-reports-as-not-empty-is-made-writable-and-removed.test.ts`: remove
+- `test/infra/a-wall-clock-bound-is-derived-on-the-host-that-runs-it.test.ts`: result
+- `test/infra/a-worker-that-cannot-progress-is-not-recorded-as-a-transient-api-error.test.ts`: result
+- `test/infra/an-abandoned-child-entry-build-is-pruned-before-a-day.test.ts`: dead
+- `test/infra/compress-src-cli-commands-fix-ts.test.ts`: original
+- `test/infra/compress-src-lib-tick-read-worker-ts.test.ts`: before, base, actual
+- `test/infra/gate-probe-native-evidence.test.ts`: native
+- `test/infra/historical-src-lib-worker-provider-ts.test.ts`: source
+- `test/infra/idle-engine-wake-daily.test.ts`: now, result, wake (+1)
+- `test/infra/preflight-phase-progress.test.ts`: result
+- `test/infra/product-deployment.test.ts`: found, f, service (+1)
+- `test/infra/product-evaluation.test.ts`: directory, f
+- `test/infra/product-repository-preview.test.ts`: result, provider, drifted (+3)
+- `test/infra/product-repository.test.ts`: found, saved, current (+14)
+- `test/infra/product-research-refuses-a-product-id-that-names-a-prototype-key.test.ts`: saved, service, read (+2)
+- `test/infra/product-runner-config-proposal.test.ts`: state, f, result
+- `test/infra/reviewer-code-freshness-reads-the-harness-checkout.test.ts`: reading
+- `test/infra/rmd-starts-run-task-through-node-import-not-the-tsx-cli.test.ts`: r, f, review
+- `test/infra/the-author-preflight-admits-warning-pressure-against-its-measured-need.test.ts`: entry, run, admitted (+2)
+- `test/infra/the-core-fleet-gets-cpu-before-the-quiet-fleets.test.ts`: total
+- `test/infra/the-entrypoint-reads-its-second-stage-from-the-checkout.test.ts`: fx, run, work
+- `test/infra/the-evidence-storage-fixture-passes-under-a-group-writable-umask.test.ts`: command, run
+- `test/infra/the-lane-target-charges-a-new-lane-its-typical-peak.test.ts`: r
+- `test/infra/the-lane-target-row-says-what-its-projection-is-made-of.test.ts`: row
+- `test/infra/the-plan-reconcile-reads-credited-merges-by-sha.test.ts`: paths
+- `test/infra/the-shared-storage-fixtures-pass-under-a-sticky-shared-tmpdir.test.ts`: sticky, facts
+- `test/infra/the-watchdog-builds-the-cli-once-per-commit.test.ts`: run, child
+- `test/infrastructure-classification.test.ts`: runs, events, rendered (+1)
+- `test/infrastructure-fault-has-a-disposition.test.ts`: unmet, reason, initialReview (+1)
+- `test/inherited-growth-records-a-bucket.test.ts`: written
+- `test/install-root-deploy-assessment.test.ts`: state
+- `test/instances-view.test.ts`: view, status, res (+8)
+- `test/instrument-isolation.test.ts`: v, r, outcome
+- `test/instrument-surface-completeness.test.ts`: gaps, diff, path (+2)
+- `test/intake-rungs-run-on-the-daemon-cadence.test.ts`: hooks, lines, failed
+- `test/intent-plan-clarification.test.ts`: plan, clarification
+- `test/intent-plan-confirmation.test.ts`: plan, planId, confirmed (+1)
+- `test/intent-plan-envelope.test.ts`: plan, rows
+- `test/intent-plan-preview.test.ts`: stale, ambiguous, ready
+- `test/intent-plan-undo.test.ts`: first, noise, withdrawn (+3)
+- `test/interactive-reads-use-the-app-budget.test.ts`: route
+- `test/inverse-scope-advisory-section.test.ts`: out
+- `test/isolation.test.ts`: v, r, args
+- `test/issues-intake.test.ts`: result, s
+- `test/jscpd-gate.test.ts`: result
+- `test/keep-it-as-is-is-a-recorded-decision.test.ts`: result, changed
+- `test/keychain-provision-lock-is-holder-stale.test.ts`: held
+- `test/knowledge-budget-derivation.test.ts`: entryWeights, pressure, lines (+1)
+- `test/knowledge-dedup.test.ts`: match, v, candidate (+2)
+- `test/knowledge-garden-off-loop.test.ts`: f, pass, spawn
+- `test/knowledge-is-measured-by-ablation.test.ts`: decision
+- `test/lane-governor-per-dispatch.test.ts`: deps, summary
+- `test/lane-push-foreign-head.test.ts`: remote
+- `test/lane-run-start-rows.test.ts`: before, after
+- `test/launchd.test.ts`: plist, p, env
+- `test/law-5-is-judged-never-assumed.test.ts`: v, t, ruling
+- `test/lcov-function-record-attribution.test.ts`: lcov, added
+- `test/leak-grep-names-where-a-secret-is-never-the-secret.test.ts`: result
+- `test/learning/a-fix-round-records-the-learnings-its-failure-would-match.test.ts`: head, rows, result (+2)
+- `test/learning/a-knowledge-garden-pass-decompresses-each-rotation-once.test.ts`: fixture, undigested
+- `test/learning/a-learning-id-that-names-an-object-member-is-counted-as-its-own-entry.test.ts`: usage
+- `test/learning/a-plan-only-retro-runs-the-author-plan-only-suites.test.ts`: d
+- `test/learning/a-record-lookup-follow-up-that-gives-its-reason-is-answered-by-the-task-lookup.test.ts`: arms
+- `test/learning/a-retro-check-shows-its-wait-and-ends.test.ts`: slots, other, pending
+- `test/learning/a-retro-keeps-its-finished-draft-through-a-restart.test.ts`: refused, worktreePath
+- `test/learning/a-retro-preflight-beats-the-slot-it-holds.test.ts`: path, result
+- `test/learning/a-retro-preflight-ledgers-its-start.test.ts`: result
+- `test/learning/a-retro-that-keeps-failing-to-publish-raises-one-finding.test.ts`: hour
+- `test/learning/a-retros-pre-publish-check-runs-the-suites-that-fit-its-time.test.ts`: cost, slow
+- `test/learning/a-skill-is-harmful-only-when-it-fails-more-than-its-controls.test.ts`: significant
+- `test/learning/a-zombie-only-owned-group-is-not-a-cleanup-failure.test.ts`: answer
+- `test/learning/an-always-valid-test-decides-the-skill-merge-comparison.test.ts`: random, trials, report
+- `test/learning/an-approval-is-refused-as-a-duplicate-only-on-a-strong-match.test.ts`: single, batch
+- `test/learning/an-automated-retro-names-its-gather-stage.test.ts`: observe, original
+- `test/learning/compress-src-lib-retro-ts.test.ts`: before
+- `test/learning/matched-learnings-reach-the-fix-prompt-once-the-shadow-clears-its-floor.test.ts`: result, rows
+- `test/learning/retro-backoff-same-unit-count.test.ts`: rows, f, result (+2)
+- `test/learning/retro-failure-name-cap-preserves-totals.test.ts`: result
+- `test/learning/scout-retro-preflight-failed.test.ts`: listing, empty
+- `test/learning/skill-effectiveness-credits-a-merged-run.test.ts`: report
+- `test/learning/the-failed-review-miner-groups-recurring-findings-by-category.test.ts`: records
+- `test/learning/the-skill-miner-drafts-recurring-command-sequences.test.ts`: draft, result
+- `test/learnings-budget-ratchet.test.ts`: result
+- `test/learnings-citation-loop.test.ts`: evidence, stamps, entries (+1)
+- `test/learnings-injection-status.test.ts`: totals, ledgerPath, model
+- `test/learnings-promotion.test.ts`: projectSpecific, result, violations
+- `test/ledger-account-dimension.test.ts`: r, v
+- `test/ledger-atomic.test.ts`: parsed
+- `test/ledger-compact-command.test.ts`: code, a, b (+7)
+- `test/ledger-compaction-keeps-pace-with-rotation.test.ts`: names, selected
+- `test/ledger-compaction-runs-off-the-daemon-loop.test.ts`: onThread, hooks, entry (+7)
+- `test/ledger-delta-archiving.test.ts`: r1, r2, r (+1)
+- `test/ledger-read-intent.test.ts`: source, violations, lines (+1)
+- `test/ledger-render-retention.test.ts`: freshPassMs
+- `test/ledger-replay.test.ts`: narration, files, fsDeps (+1)
+- `test/ledger-rotation-convergence.test.ts`: ceiling, base, i (+2)
+- `test/ledger-rotation-is-locked.test.ts`: result
+- `test/ledger/a-compaction-pass-sizes-a-gzip-archive-from-its-trailer.test.ts`: name, first
+- `test/ledger/a-compaction-pass-that-compacts-nothing-records-its-report.test.ts`: row
+- `test/ledger/a-daemon-start-reads-each-archived-ledger-file-once.test.ts`: steps
+- `test/ledger/a-golden-replay-runs-through-one-pinned-codex-model.test.ts`: row
+- `test/ledger/a-head-refreshed-before-its-review-keeps-its-place-in-the-review-line.test.ts`: f, head
+- `test/ledger/a-hold-posted-after-a-delivered-verdict-never-hides-it.test.ts`: restorable
+- `test/ledger/a-large-rotation-digest-is-kept-packed.test.ts`: plain
+- `test/ledger/a-ledger-extract-is-written-as-it-is-read.test.ts`: staged
+- `test/ledger/a-ledger-key-lookup-opens-only-the-archives-that-hold-its-key.test.ts`: query, got, first (+1)
+- `test/ledger/a-ledger-line-held-past-its-read-pins-only-its-own-bytes.test.ts`: keptText, held
+- `test/ledger/a-merge-that-arming-performs-is-recorded-when-it-happens.test.ts`: terminal
+- `test/ledger/a-parked-pr-remedy-row-survives-ledger-rotation-while-its-pull-request-is-open.test.ts`: result
+- `test/ledger/a-pull-request-on-which-nothing-failed-is-not-rebuilt.test.ts`: f
+- `test/ledger/a-recon-task-selects-ledger-rows-by-run-or-step-pattern.test.ts`: staged
+- `test/ledger/a-recon-task-that-names-ledger-steps-gets-their-rows.test.ts`: block
+- `test/ledger/a-refused-parked-pr-remedy-row-survives-ledger-rotation.test.ts`: baseline
+- `test/ledger/a-reproduced-fail-is-not-overturned-on-the-same-head.test.ts`: result, failure, resolved (+9)
+- `test/ledger/a-retro-cost-projection-validates-the-reader-digest.test.ts`: f, cold
+- `test/ledger/a-rotation-carries-a-steps-newest-row-when-its-readers-take-only-that.test.ts`: rows
+- `test/ledger/a-rotation-drops-the-spent-rows-of-a-merged-pull-request.test.ts`: rows
+- `test/ledger/a-standby-reads-the-rotated-ledger-before-it-is-promoted.test.ts`: cached
+- `test/ledger/a-state-snapshot-survives-an-engine-reaped-mid-walk.test.ts`: original, snapshot
+- `test/ledger/a-step-the-code-retired-leaves-the-ledger-rotation-sidecar.test.ts`: f, damage
+- `test/ledger/a-streamed-ledger-read-copies-only-lines-that-cross-a-chunk.test.ts`: at, newline, rows (+2)
+- `test/ledger/a-truncated-ledger-archive-read-names-its-lost-rows.test.ts`: without
+- `test/ledger/an-archive-read-joins-only-the-row-a-chunk-cuts.test.ts`: dir, read
+- `test/ledger/an-incremental-union-reuses-its-answer-when-no-row-of-its-steps-lands.test.ts`: ledger, read
+- `test/ledger/an-open-prs-own-file-refreshes-survive-rotation.test.ts`: kept
+- `test/ledger/an-oversized-ledger-row-is-read-not-dropped.test.ts`: rows, index
+- `test/ledger/an-own-file-hold-and-its-lap-sample-survive-rotation.test.ts`: rows, kept
+- `test/ledger/compress-src-lib-ledger-ts.test.ts`: before, source
+- `test/ledger/each-rotation-a-process-inflates-is-booked-to-its-caller.test.ts`: clock, restore
+- `test/ledger/no-long-lived-code-reads-the-whole-ledger-union.test.ts`: node, key, name (+3)
+- `test/ledger/pr-state-answers-from-the-ledger-before-github.test.ts`: rows, fixture, before (+1)
+- `test/ledger/rebuildable-state-trees-live-on-scratch.test.ts`: r
+- `test/ledger/the-beat-publishes-draft-redrafts-and-cost-per-proposal.test.ts`: published
+- `test/ledger/the-cold-upload-rung-moves-the-superseded-store-to-azure-blob.test.ts`: store, r
+- `test/ledger/the-procedures-verb-reads-the-ledger-union-and-writes-nothing.test.ts`: before
+- `test/ledger/the-security-producer-lock-never-makes-history-unreadable.test.ts`: suffix
+- `test/ledger/the-skill-draft-ledger-read-parses-each-archive-once.test.ts`: s
+- `test/legacy-board-review-proposals-can-retire.test.ts`: proposal, draft, ctx (+1)
+- `test/legacy-skill-stamp-scanned-text.test.ts`: f, result
+- `test/lib/an-idle-serve-view-rebuilds-at-its-idle-floor.test.ts`: ticker, f
+- `test/lib/idle-serve-workers-end-and-restart-on-demand.test.ts`: lanes, r
+- `test/lib/the-config-validator-accepts-the-daily-cash-cap-as-a-pair.test.ts`: pair
+- `test/lib/the-incident-invariants-monitor-reads-the-ledger-incrementally.test.ts`: findings, nowMs, monitor
+- `test/licence-boundary.test.ts`: result
+- `test/light-pass-requeue-admission.test.ts`: subject
+- `test/light-pass-tick-is-not-bounded-by-ci.test.ts`: deps, disposed
+- `test/lint-flags-a-priority-filed-below-the-open-queue-head.test.ts`: plan
+- `test/lint-grep-unmatchable.test.ts`: t, violations
+- `test/lint-plan-broken-base.test.ts`: id
+- `test/lint-plan-fast-scopes-to-the-merge-base.test.ts`: repo, orig, got
+- `test/lint-plan-open-only.test.ts`: t, proof, parsed (+1)
+- `test/lint-plan-proof-discrimination.test.ts`: v, t
+- `test/lint-proof-name-resolution-wiring.test.ts`: t, resolve
+- `test/lint-proof-name-resolution.test.ts`: t, resolve
+- `test/lint-proof-scope.test.ts`: t, res, whitelisted
+- `test/lint-scope-narrows-output-not-corpus.test.ts`: unfiltered, filtered
+- `test/live-write-guard.test.ts`: home, root, child (+4)
+- `test/liveness-distinguishes-absent-sensor-from-dead-service.test.ts`: state, exec, queryService (+5)
+- `test/liveness-is-sensed-on-the-host-it-runs-on.test.ts`: root, text
+- `test/local-diff-coverage-matches-ci.test.ts`: status, result
+- `test/lock-holder-identity.test.ts`: held, stale, h
+- `test/mac-author-admission.test.ts`: r, deps, result (+1)
+- `test/mac-cache-peer-resources.test.ts`: r
+- `test/mac-cache-reference-peer.test.ts`: r
+- `test/machine-filed-task-admission.test.ts`: filed, result, wrongFile (+1)
+- `test/main-can-cross-a-ceiling-no-pr-ever-broke.test.ts`: script
+- `test/main-health-falls-back-only-to-a-recent-main-run.test.ts`: r
+- `test/main-health-judges-a-newer-commit-by-its-concluded-required-checks.test.ts`: observed, h
+- `test/main-health-observes-the-rule-suites.test.ts`: main
+- `test/main-health-walks-back-to-the-newest-genuine-evidence.test.ts`: observed, h
+- `test/main-health-watch.test.ts`: obs
+- `test/mast-mapping.test.ts`: runs, dist, rendered (+2)
+- `test/measurement-cadence-delta.test.ts`: row
+- `test/memory/a-boot-is-charged-an-earlier-boots-growth-until-its-own-peak.test.ts`: p
+- `test/memory/a-container-throttled-at-memory-high-ends-its-youngest-disposable-round.test.ts`: settled, rung, next (+20)
+- `test/memory/a-held-heap-closes-new-worker-starts-only.test.ts`: result, dispatch, run (+1)
+- `test/memory/a-judgment-that-holds-a-merge-waits-for-memory-with-the-reviews.test.ts`: draft
+- `test/memory/a-member-that-exits-mid-sample-does-not-unmeasure-its-tree.test.ts`: measured
+- `test/memory/a-memory-hold-page-is-not-raised-again-while-starts-get-through.test.ts`: special
+- `test/memory/a-process-no-tracked-tree-holds-is-named-when-it-passes-the-memory-bound.test.ts`: daemon
+- `test/memory/a-proof-check-waits-for-host-memory-before-it-opens-its-reservation.test.ts`: code
+- `test/memory/a-running-reservations-incomplete-walk-hold-ends-once-nothing-can-have-escaped.test.ts`: seen
+- `test/memory/a-start-is-checked-as-soon-as-the-one-ahead-leaves.test.ts`: f, head, next (+3)
+- `test/memory/a-typecheck-is-charged-by-its-own-admission-not-its-tree.test.ts`: fx, code, procs
+- `test/memory/a-worker-descendant-over-its-memory-bound-is-stopped.test.ts`: pid, sampler, procs (+5)
+- `test/memory/a-worker-spawn-names-its-site-without-source-maps.test.ts`: result, sites, failure (+5)
+- `test/memory/an-exited-process-costs-the-tree-walk-nothing.test.ts`: read
+- `test/memory/an-old-memory-snapshot-is-read-again-before-it-lowers-the-review-width.test.ts`: h
+- `test/memory/claude-is-eligible-on-a-readable-weekly-window.test.ts`: reading, capacity
+- `test/memory/core-live-heap-growth-is-named-by-the-boot-that-brought-it.test.ts`: result, rows, ranking (+3)
+- `test/memory/each-daemon-memory-row-counts-its-collections.test.ts`: majors, now, stop
+- `test/memory/memory-initial-reading-evidence.test.ts`: governor
+- `test/memory/memory-waiters-record-where-a-distance-to-merge-order-would-pick-another-head.test.ts`: text, row
+- `test/memory/proof-checks-and-push-gates-record-a-shadow-memory-verdict.test.ts`: ran
+- `test/memory/reclaim-before-pressure-restart.test.ts`: governor, f, result (+3)
+- `test/memory/serve-memory-names-the-read-model-child-process.test.ts`: threads
+- `test/memory/test-reservations-learn-their-charge-from-concurrent-peaks.test.ts`: store
+- `test/memory/the-daemon-names-the-stacks-that-allocated-its-live-heap.test.ts`: fake, stop
+- `test/memory/the-daemon-reads-its-live-heap-after-each-major-collection.test.ts`: live, row
+- `test/memory/the-host-memory-budget-counts-one-tail-per-validating-tree.test.ts`: entries, quiet, trees (+2)
+- `test/memory/the-restart-cost-is-charged-through-a-kill-and-shown-per-day.test.ts`: checkpoint, summary, result (+3)
+- `test/memory/the-usage-parser-reads-a-window-line-with-a-day-of-week-token.test.ts`: snap, text
+- `test/memory/the-usage-probe-reads-a-weekly-only-sdk-answer-and-shows-an-unreadable-read.test.ts`: snap, clock, readUsage (+1)
+- `test/merge-lcov-node-drift-cluster-and-image-pin.test.ts`: facts
+- `test/merge-queue-review-attest.test.ts`: r, api
+- `test/merged-claim-audit.test.ts`: tasks, report
+- `test/merged-shard-field-tamper.test.ts`: t, res, v
+- `test/merged-task-open-pr-supersession.test.ts`: d
+- `test/merged-work-becomes-a-held-out-golden.test.ts`: lines, merged, item (+1)
+- `test/mint-lane-overlap-advisory.test.ts`: filler, plan, files (+2)
+- `test/mkdtemp-allowlist-rekey.test.ts`: f
+- `test/mkdtemp-callsite-ci-wiring.test.ts`: workflow, job
+- `test/model-ability-is-separated-from-task-difficulty.test.ts`: t, cell, rand (+2)
+- `test/model-canary-context-schedule.test.ts`: p, f, r
+- `test/model-canary-context.test.ts`: f, result
+- `test/model-canary-metrics.test.ts`: row, a, projection (+6)
+- `test/model-canary-paired-analysis.test.ts`: synthetic, data, rows (+1)
+- `test/model-canary-retention-owner.test.ts`: owner, wrong
+- `test/model-canary-retention.test.ts`: protocol, calls, result
+- `test/model-canary-runner.test.ts`: item, calls, result (+3)
+- `test/model-canary-schedule.test.ts`: cases, plan, result (+4)
+- `test/model-canary-suite.test.ts`: item
+- `test/model-canary-transport.test.ts`: c, r, fallback (+1)
+- `test/model-pool-fallback.test.ts`: decision, pin
+- `test/model-pool-readiness.test.ts`: parsed, assessed, absent (+1)
+- `test/model-pool-selection.test.ts`: snapshot, decision
+- `test/model-upgrades-are-allocated-across-the-queue.test.ts`: decisions, result, resolved
+- `test/monolith-id-gate.test.ts`: v
+- `test/mounts-row-readers.test.ts`: rows
+- `test/mounts-wiring.test.ts`: idx, block, r
+- `test/mounts.test.ts`: m, raw, r (+1)
+- `test/moving-base-changed-files.test.ts`: git
+- `test/multi-lane-drain-honours-the-curated-selection.test.ts`: summary, plan
+- `test/mutation-gate-lifetime.test.ts`: report, records, rendered (+2)
+- `test/mutation-ratchet.test.ts`: result, lines, matched
+- `test/mutation-report-validity.test.ts`: r
+- `test/mutation-trigger-covers-its-own-command.test.ts`: uncovered
+- `test/native-author-runtime.test.ts`: files, options, bindings
+- `test/needs-human-issue.test.ts`: body, out, exec (+2)
+- `test/needs-me-taskless.test.ts`: github, ledgerPath
+- `test/new-evidence-strengthens-the-fact-it-matches.test.ts`: raw, decision
+- `test/next-task-id-overlap-warning.test.ts`: lines
+- `test/next-task-id-reserve.test.ts`: reserver, text, r (+1)
+- `test/next-task-id-reserves-several-ids-with-one-open-pr-read.test.ts`: r, reserver
+- `test/no-circular-is-an-error.test.ts`: result
+- `test/no-daemon-loop-path-arms-a-wall-clock-child-timeout.test.ts`: names, call, named (+3)
+- `test/no-daemon-loop-path-builds-the-unbatched-gateway.test.ts`: planted
+- `test/no-daemon-loop-path-calls-the-synchronous-worktree-git-leaf.test.ts`: pop, names
+- `test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts`: defines, pop, start (+11)
+- `test/no-hand-rolled-fetch-check.test.ts`: result
+- `test/no-pr-does-not-halt-drain.test.ts`: p, s
+- `test/no-pr-verdict-commit-count.test.ts`: v
+- `test/no-pr-verdict-reason.test.ts`: v
+- `test/no-pr-verdict-report-excerpt.test.ts`: excerpt, long, v
+- `test/no-pr-verdict-shape.test.ts`: r, v
+- `test/no-raw-nul.test.ts`: tracked, buf, violations
+- `test/no-serve-route-path-reaches-a-synchronous-spawn.test.ts`: pop, row
+- `test/no-shallowing-of-the-canonical-checkout.test.ts`: key, source, hits (+2)
+- `test/no-test-worktree-outlives-its-fixture.test.ts`: inside, root, run
+- `test/no-union-read-decompresses-a-million-row-archive.test.ts`: sourceName, memory, before (+7)
+- `test/no-worker-writes-a-git-config-the-host-push-honours.test.ts`: child
+- `test/node-runtime-provenance.test.ts`: result
+- `test/nonself-feedback-landing.test.ts`: deps
+- `test/nothing-reclaims-the-images-the-recycle-pulls.test.ts`: out
+- `test/nothing-tells-you-which-census-suites-your-change-joins.test.ts`: report, entry, stdout
+- `test/notify-platform-guard.test.ts`: ch
+- `test/notify.test.ts`: script
+- `test/now-card-worker-state.test.ts`: ledgerPath, proj, now
+- `test/now-decisions.test.ts`: tasks
+- `test/now-panel-lanes.test.ts`: ledgerPath, proj
+- `test/now-view-rederives-only-dirtied-tasks.test.ts`: view
+- `test/nul-escape-equivalence.test.ts`: raw
+- `test/object-reaper.test.ts`: r, notARepo
+- `test/onboarding-repository-inventory.test.ts`: result, route, first (+1)
+- `test/one-checkouts-freshness-fetches-never-overlap.test.ts`: origin, first, second (+4)
+- `test/one-gateway-serves-every-instance.test.ts`: core, res, result (+4)
+- `test/one-lane-s-github-failure-does-not-end-the-pass.test.ts`: built, rejection, exec (+2)
+- `test/one-opportunity-intake-promotes-standing-debt.test.ts`: result, before
+- `test/one-plan-change-is-one-git-read-for-every-thread.test.ts`: answer, adopted
+- `test/one-procedure-is-one-skill-proposal.test.ts`: later, a, b
+- `test/one-stale-board-generation-logs-one-row.test.ts`: bound
+- `test/one-tasks-delivery-failure-ends-its-lane-not-the-daemon.test.ts`: s, failed, ledger
+- `test/one-undatable-task-never-disables-cost-of-delay-ordering.test.ts`: dates, snapshot, result
+- `test/one-worktrees-missing-push-credential-ends-its-lane-not-the-daemon.test.ts`: s
+- `test/open-pr-corroboration.test.ts`: proj, picked, open (+3)
+- `test/open-pr-views-keep-the-daemon-loop-responsive.test.ts`: warmer
+- `test/open-pr-views-reuse-the-plan-until-it-changes.test.ts`: deps
+- `test/openpr-taskid-resolver.test.ts`: prs, views, files
+- `test/operator-activity.test.ts`: result, rows, route (+4)
+- `test/operator-agent-action-handoff.test.ts`: prepared, refused, first (+3)
+- `test/operator-agent-answer-contract.test.ts`: cold, result, inbox (+2)
+- `test/operator-agent-answer-route.test.ts`: response, body
+- `test/operator-agent-automation-actions.test.ts`: res, admitted, full
+- `test/operator-agent-capacity.test.ts`: signal
+- `test/operator-agent-consequences-list.test.ts`: payload, res, decision (+1)
+- `test/operator-agent-decisions.test.ts`: signal
+- `test/operator-agent-experiments.test.ts`: history, response, body
+- `test/operator-agent-follow-up-decision-route.test.ts`: response, body, row
+- `test/operator-agent-gets-read-the-read-model.test.ts`: entry, answer, base
+- `test/operator-agent-outcomes.test.ts`: signal
+- `test/operator-agent-proof.test.ts`: signal
+- `test/operator-agent-scan-routes-never-block-the-loop.test.ts`: rows, ledger
+- `test/operator-agent-settings-scope-fallback.test.ts`: root, response
+- `test/operator-agent-settings-scope-read.test.ts`: response
+- `test/operator-agent.test.ts`: history, lines, response (+1)
+- `test/operator-gated-default-reachability.test.ts`: i, masked, fns (+5)
+- `test/operator-merge-hold-command.test.ts`: result, exit
+- `test/operator-message-standard.test.ts`: result
+- `test/operator-verdict-steering.test.ts`: result, pendingAnswer
+- `test/ops-alert-reconcile.test.ts`: root, id, result
+- `test/orientation-preserves-the-line-structure-a-gate-reads.test.ts`: rules, wrapped, rendered (+1)
+- `test/orientation.test.ts`: result, log
+- `test/orphan-run-branch-release.test.ts`: read
+- `test/orphan-sweep-instance-scope.test.ts`: expectedScope, report, source
+- `test/orphan-sweep-names-the-third-party.test.ts`: deps, table, src
+- `test/overlap-advisory-outage.test.ts`: clean, outage
+- `test/overlap-uses-observed-scope.test.ts`: a, b, observed (+2)
+- `test/owned-run-hierarchy-contract.test.ts`: out, f, g
+- `test/owner-self-host-gating.test.ts`: r
+- `test/owner-target-resolution.test.ts`: r
+- `test/paired-review-eval.test.ts`: report
+- `test/paired-review-live-runner.test.ts`: keys, evidence, body (+3)
+- `test/paired-review-paid-pilot.test.ts`: pair, result, review (+1)
+- `test/panel-skills.test.ts`: res, body
+- `test/plan-acceptance-shape.test.ts`: err, plan, ok
+- `test/plan-blob-batch-sizes-its-buffer-from-the-catalog.test.ts`: awaited
+- `test/plan-coherence.test.ts`: scan, report, rendered (+5)
+- `test/plan-only-floor-reads-the-body.test.ts`: verdict
+- `test/plan-only-new-task-diagnostics.test.ts`: exitCode
+- `test/plan-only-review-runs-lint-plan.test.ts`: lint, verdict, clean (+6)
+- `test/plan-pr-author-time-proof.test.ts`: repo
+- `test/plan-pr-emitter.test.ts`: criteria, block, body (+4)
+- `test/plan-prompt-placement.test.ts`: headMonolith, ids, blocking (+1)
+- `test/plan-proof-debt.test.ts`: unmergedIds, bad, population (+2)
+- `test/plan-proposals.test.ts`: md
+- `test/plan-reading-fast-lane-sharding.test.ts`: selected, shardFiles
+- `test/plan-reconcile-credit-parity.test.ts`: r
+- `test/plan-reconcile-names-the-shards-its-scan-window-cannot-judge.test.ts`: projection, result, control
+- `test/plan-reconcile-truncated-read-is-coverage-aware.test.ts`: github, projection, result (+1)
+- `test/plan-resequence-pr-invalidation.test.ts`: task
+- `test/plan-state-claims-completeness.test.ts`: masterPlanMd, result, report (+1)
+- `test/plan-state-claims.test.ts`: result
+- `test/plan-state-truth-rung.test.ts`: md, resolve, report (+2)
+- `test/plan-sync-spawn-count.test.ts`: i
+- `test/plan.test.ts`: plan
+- `test/plan/a-boolean-expedite-declares-an-expedite-and-the-linter-refuses-any-other-type.test.ts`: plan
+- `test/plan/a-build-stopped-for-missing-data-starts-again.test.ts`: nowOffsetMs
+- `test/plan/a-closed-batch-refuses-only-what-the-ops-gate-named.test.ts`: batch, p, shim
+- `test/plan/a-comment-only-grep-proof-is-refused-before-review.test.ts`: opener
+- `test/plan/a-copy-batch-drops-members-whose-proofs-already-pass.test.ts`: fake, run
+- `test/plan/a-failed-answer-publish-marks-the-held-tasks-partial.test.ts`: ledgerPath, allow, reason
+- `test/plan/a-filed-task-id-keeps-its-reservation.test.ts`: log, reserver, held (+4)
+- `test/plan/a-filing-gardens-origin-dedupe-reads-both-catalogs.test.ts`: publicPlan
+- `test/plan/a-fix-round-keeps-a-plan-filing-uncredited-and-its-criteria-whole.test.ts`: result
+- `test/plan/a-fleet-plan-filing-whose-review-lint-fails-gets-a-plan-repair-round.test.ts`: deps, mod
+- `test/plan/a-foreign-target-daemon-boots-on-a-catalog-plan.test.ts`: path
+- `test/plan/a-grep-proof-on-a-bare-identifier-must-name-its-call.test.ts`: result, findings, inherited (+1)
+- `test/plan/a-grep-proof-verdict-is-judged-once-per-file-text.test.ts`: t
+- `test/plan/a-held-follow-up-is-filed-in-the-plan-destination.test.ts`: repository, creates, f (+1)
+- `test/plan/a-held-rebuild-draft-carries-the-risk-its-inherited-span-needs.test.ts`: w, acceptance
+- `test/plan/a-landing-pr-whose-head-never-registers-checks-is-rebuilt.test.ts`: closed, secondPush, expired (+1)
+- `test/plan/a-landing-preflight-credits-a-grep-proof-whose-count-grows-over-main.test.ts`: repo, pr, sync (+1)
+- `test/plan/a-merge-judge-reads-each-listed-file-by-its-blob-id.test.ts`: j, byId
+- `test/plan/a-merge-safety-check-fetches-a-plan-blob-that-its-clone-lacks.test.ts`: rest, rec, reading
+- `test/plan/a-merged-record-sizing-never-blocks-its-status-landing.test.ts`: task
+- `test/plan/a-metadata-only-edit-to-a-task-filed-before-the-invariant-rule-is-not-refused.test.ts`: base
+- `test/plan/a-move-janitor-tick-still-in-flight-names-its-phase.test.ts`: gates, heads, gate (+1)
+- `test/plan/a-move-lands-the-ops-copy-before-the-public-removal.test.ts`: opened, log, done (+2)
+- `test/plan/a-move-step-lands-through-unrelated-fleet-churn.test.ts`: w, result, copy (+3)
+- `test/plan/a-moved-copy-introduces-no-proof-to-discriminate.test.ts`: f, sha
+- `test/plan/a-new-task-whose-cause-is-open-in-ops-is-refused.test.ts`: w
+- `test/plan/a-next-task-id-can-request-a-larger-bounded-range.test.ts`: repo, result
+- `test/plan/a-pending-move-is-dispatched-from-neither-catalog.test.ts`: composition, frontier
+- `test/plan/a-plan-filing-whose-only-lint-failure-is-proof-scope-gets-the-lints-own-remedy.test.ts`: text
+- `test/plan/a-plan-fix-round-in-an-ops-worktree-runs-the-public-plan-checks.test.ts`: results
+- `test/plan/a-plan-load-reuses-the-parse-of-unchanged-files.test.ts`: second
+- `test/plan/a-product-plan-is-filed-in-its-target-repository.test.ts`: f, result, own (+1)
+- `test/plan/a-product-plan-run-stamps-the-origin-and-brief-on-every-task-it-writes.test.ts`: targetHead, f, before
+- `test/plan/a-prose-cited-record-moves-with-its-citers.test.ts`: w, copy
+- `test/plan/a-reconciled-status-flip-keeps-an-operator-release-pin-valid.test.ts`: results, task, shards
+- `test/plan/a-refused-plan-preflight-is-not-run-again-on-unchanged-inputs.test.ts`: f
+- `test/plan/a-reservation-that-could-not-be-read-waits.test.ts`: read
+- `test/plan/a-satellite-plans-core-records-resolve-their-dependencies-in-the-core-catalog.test.ts`: plan
+- `test/plan/a-status-reconcile-keeps-what-main-changed-since-its-read.test.ts`: preflight, landed, w (+1)
+- `test/plan/a-strict-plan-revision-parses-only-the-blobs-it-changed.test.ts`: store
+- `test/plan/a-target-plan-keeps-another-repos-unseen-dependency.test.ts`: path
+- `test/plan/a-task-filed-in-a-product-repository-takes-that-repositorys-prefix.test.ts`: f, stateDir
+- `test/plan/a-verify-human-record-moves-with-its-release.test.ts`: selection
+- `test/plan/a-wholly-refused-reconcile-batch-closes-its-stale-landing-pr.test.ts`: w, closes, refused
+- `test/plan/a-wrapped-grep-pattern-fails-lint-plan-at-filing.test.ts`: t, found
+- `test/plan/an-amended-stale-proof-task-ranks-ahead-of-fresh-work.test.ts`: task, candidate
+- `test/plan/an-in-flight-catalog-move-never-hides-the-ops-catalog-from-status-sync.test.ts`: tasks, sha, moved
+- `test/plan/an-in-flight-catalog-move-that-stalls-is-reported.test.ts`: state, previous, run (+8)
+- `test/plan/an-interrupted-move-converges-from-both-catalogs.test.ts`: w
+- `test/plan/an-operator-verb-resolves-an-ops-catalog-task.test.ts`: resolve, found
+- `test/plan/an-ops-catalog-read-collects-before-a-heap-refusal.test.ts`: sha, direct, snapshot (+1)
+- `test/plan/an-ops-move-copy-is-not-another-holders-id.test.ts`: original, r
+- `test/plan/an-ops-plan-pr-preflight-refuses-only-the-ids-its-commit-cites.test.ts`: f, sha, r (+1)
+- `test/plan/an-ops-status-landing-lands-when-ops-main-moved-under-none-of-its-records.test.ts`: parent
+- `test/plan/an-ops-tasks-escalation-paths-resolve-it-in-both-catalogs.test.ts`: before
+- `test/plan/an-uncommitted-plan-filing-is-linted-as-its-review-lints-it.test.ts`: repo
+- `test/plan/an-unguarded-invariant-criterion-gets-a-warn.test.ts`: got
+- `test/plan/approving-a-parked-tasks-ask-releases-that-task.test.ts`: f
+- `test/plan/compress-src-lib-plan-ts.test.ts`: source
+- `test/plan/compress-src-lib-task-linter-ts.test.ts`: before
+- `test/plan/design-invariants-have-executable-acceptance-proofs.test.ts`: mapped, got
+- `test/plan/every-record-of-a-shared-plan-file-reconciles-in-one-landing.test.ts`: proof, baseText, atHead (+3)
+- `test/plan/every-ref-read-asks-git-for-blob-ids.test.ts`: texts
+- `test/plan/improvement-action-pump.test.ts`: start, p, stop (+1)
+- `test/plan/joining-the-two-plans-no-longer-reads-them-back-through-the-yaml-parser.test.ts`: text
+- `test/plan/merge-credit-and-status-reconcile-cover-both-catalogs.test.ts`: sha, f, input (+5)
+- `test/plan/one-move-step-carries-many-open-tasks.test.ts`: main, run, w (+4)
+- `test/plan/one-resolver-names-the-repository-that-takes-a-new-plan-file.test.ts`: unreadable
+- `test/plan/ops-catalog-shadow-invalid-edges.test.ts`: result
+- `test/plan/ops-catalog-source-cross-catalog-dependencies.test.ts`: fx
+- `test/plan/ops-catalog-source-strict-defaults.test.ts`: blobs, fx
+- `test/plan/pin-how-an-absent-public-task-record-still-delivers-its-criteria.test.ts`: rendered
+- `test/plan/plan-base-reader.test.ts`: result
+- `test/plan/plan-state-agreement-counts-status-against-credit.test.ts`: plan, result, clock (+1)
+- `test/plan/plan-task-migration-preview-dependency-order.test.ts`: r
+- `test/plan/plan-task-migration-preview-has-no-effects.test.ts`: text
+- `test/plan/plan-task-migration-preview-pinned-bytes.test.ts`: text, seed, f (+3)
+- `test/plan/product-case-deploy-receipts.test.ts`: binding, operationId, current (+13)
+- `test/plan/react-source-call-sites-are-verified.test.ts`: plan, violations
+- `test/plan/the-base-of-a-stack-is-not-refused-for-its-own-child.test.ts`: check, base, later
+- `test/plan/the-id-allocator-counts-task-ids-and-open-pull-requests-in-the-plan-destination.test.ts`: r, sha, healthy (+1)
+- `test/plan/the-machine-filing-judge-judges-ops-catalog-records.test.ts`: fx, source
+- `test/plan/the-merged-plan-is-read-by-blob-id.test.ts`: reading
+- `test/plan/the-move-janitor-ticks-on-dispatch-ticks-not-only-at-a-cycle-top.test.ts`: started, ticks
+- `test/plan/the-mover-leaves-a-record-a-public-record-still-names.test.ts`: w
+- `test/plan/the-mover-leaves-out-a-record-the-ops-gate-would-refuse.test.ts`: selection
+- `test/plan/the-mover-moves-a-record-with-every-record-that-names-it.test.ts`: w, c
+- `test/plan/the-plan-destination-checkout-follows-its-main-before-the-queue-is-acknowledged.test.ts`: row
+- `test/plan/the-plan-lint-checks-a-plan-that-lives-apart-from-its-code.test.ts`: code
+- `test/plan/the-plan-lint-does-not-read-a-task-as-merged-from-its-own-filing.test.ts`: paths, refused
+- `test/plan/the-plan-lint-flags-a-new-exported-function-that-only-tests-call.test.ts`: found, files, diff (+1)
+- `test/plan/the-plan-loader-keeps-a-records-falsifier.test.ts`: task
+- `test/plan/the-plan-preflight-passes-the-code-root-when-the-plan-is-in-another-repository.test.ts`: program, input, checks (+5)
+- `test/plan/the-plan-reconcile-landing-is-one-bounded-batch.test.ts`: report
+- `test/plan/the-plan-reconciler-reads-every-shard-the-loader-reads.test.ts`: read
+- `test/plan/the-public-catalog-takes-no-new-task-record.test.ts`: run, open
+- `test/plan/the-real-public-plan-composes-with-an-empty-and-a-one-task-ops-catalog.test.ts`: composition, n
+- `test/plan/the-task-id-check-reads-the-base-plan-in-one-search.test.ts`: base, dir
+- `test/plan/the-verify-human-cadence-judges-ops-catalog-records.test.ts`: source
+- `test/plan/wreckterra-product-case.test.ts`: service, plan, build (+1)
+- `test/poll-rollup-over-rest.test.ts`: fetch, outcome
+- `test/post-fix-reverification.test.ts`: candidate, deps, summary2 (+5)
+- `test/post-review-refusal-rearm.test.ts`: deps
+- `test/post-review-stall-escalation.test.ts`: n, lines, v (+1)
+- `test/pr-body-rest-write.test.ts`: argv, outcome, reads
+- `test/pr/a-comment-only-stale-proof-files-its-own-amendment.test.ts`: proofCorrection, url, correction
+- `test/pr/a-stale-proof-on-an-edited-test-repairs-its-own-record.test.ts`: dir
+- `test/preference-policy-application.test.ts`: items, result
+- `test/preference-policy-evidence.test.ts`: rows
+- `test/preference-policy-expiry.test.ts`: state, preference
+- `test/preference-policy-optout.test.ts`: proposed, id
+- `test/preflight-author-sizes-its-selection-by-reach-and-host-capacity.test.ts`: selection, f, select
+- `test/preflight-coverage-mode.test.ts`: key, result, instrumentation
+- `test/preflight-fast-mode.test.ts`: key, result
+- `test/preflight-help-is-derived-not-retyped.test.ts`: spec
+- `test/preflight-is-freshness-exempt-and-scrubs-the-guard-from-children.test.ts`: r
+- `test/preflight-killed-child.test.ts`: res, detail
+- `test/preflight-progress-streaming.test.ts`: run, res
+- `test/preflight-runs-what-ci-runs.test.ts`: result, step
+- `test/preflight-spawn-failure.test.ts`: d, r, real
+- `test/preflight-static-check-timing.test.ts`: timer, fixture, result (+3)
+- `test/preflight-static-timing-integration.test.ts`: fixture, values, reads (+1)
+- `test/preflight-summary-file.test.ts`: s
+- `test/preflight.test.ts`: spawn, step, r (+1)
+- `test/prepush-lints-a-plan-diff.test.ts`: result, f, verdict
+- `test/prepush-self-crediting-plan-filing.test.ts`: result
+- `test/preserved-recovery-refs-reach-origin-and-are-kept-by-tier.test.ts`: log, w
+- `test/priority-weights-dispatch-urgency-so-age-cannot-swamp-intent.test.ts`: tasks, context
+- `test/probe-refusal-is-not-a-dispatch.test.ts`: lines
+- `test/project-init.test.ts`: payload, b, result
+- `test/project-plan-is-indexed.test.ts`: p
+- `test/project-plan-trailer-lookup.test.ts`: github, projection
+- `test/prompt-contracts-name-the-commit-contract.test.ts`: prompt
+- `test/prompt-manifest.test.ts`: parts
+- `test/prompt-render.test.ts`: recon, prompt, result (+1)
+- `test/proof-codespan-strip.test.ts`: p
+- `test/proof-discrimination.test.ts`: v
+- `test/proof-engine-declaration.test.ts`: t, opts, violations (+1)
+- `test/proof-env-git-config-triple.test.ts`: parent
+- `test/proof-exec-tmp-hygiene.test.ts`: hygieneAt, wp, coverage (+4)
+- `test/proof-execution.test.ts`: v, whitelisted
+- `test/proof-failure-tail-bounded-redacted.test.ts`: out
+- `test/proof-form-file-races.test.ts`: value
+- `test/proof-grep-safety-question-mark.test.ts`: v
+- `test/proof-grep-target-stays-inside-checkout.test.ts`: w, verdict
+- `test/proof-scope-consequence.test.ts`: violations, res, verdict
+- `test/proof-spawner-env-isolation.test.ts`: childEnv
+- `test/provenance.test.ts`: res, ok
+- `test/provider-auth-console.test.ts`: store
+- `test/provider-auth-sessions.test.ts`: store, started
+- `test/pure-path-proof-outcomes.test.ts`: verdict
+- `test/pure-proof-incomplete-run.test.ts`: verdict
+- `test/push-ci-on-main.test.ts`: raw, doc
+- `test/qualified-symbol-shadow.test.ts`: record
+- `test/queue-head-names-a-circuit-broken-refusal.test.ts`: ids, head, lines (+1)
+- `test/quiet-hours-dispatch-gate.test.ts`: summary
+- `test/quoted-changeset-claim.test.ts`: body, hits
+- `test/rate-limit-bucket-surface.test.ts`: refusal, deps, outcome (+4)
+- `test/ratification-refuses-a-duplicate-draft.test.ts`: c, result, dup (+1)
+- `test/ratify-batch.test.ts`: classifications, plan, result (+2)
+- `test/read-map-corpus-producer.test.ts`: result
+- `test/read-map-platform-reporter.test.ts`: rows, failed
+- `test/read-model-materialize-budget.test.ts`: stateDir, ticker
+- `test/read-model-process-mode-is-a-switch.test.ts`: stateDir
+- `test/read-model-readers-never-contend-with-the-writer.test.ts`: projector, acquired, cursor (+2)
+- `test/read-model-threads-see-a-refreshed-token.test.ts`: oracle
+- `test/read-model-view-bodies-share-the-pass-budget.test.ts`: i, at, stateDir (+2)
+- `test/read-only-inspection.test.ts`: result
+- `test/read-sensitivity-gate.test.ts`: res
+- `test/reap-branches-reverse-drift.test.ts`: citations, drift, exec (+1)
+- `test/recap.test.ts`: events, merged
+- `test/receipt-reads-the-live-file.test.ts`: files, fsDeps, receipt
+- `test/receipt.test.ts`: ledger, receipt
+- `test/recent-operator-refusals.test.ts`: plan, feed
+- `test/recon-names-its-task.test.ts`: prompt, resolved
+- `test/recovery-drill.test.ts`: healthy, sabotaged, result (+1)
+- `test/recycle-container-bash3-portability.test.ts`: run
+- `test/relay-client.test.ts`: server, id, entry (+2)
+- `test/reopened-keys-are-reopened-once.test.ts`: attempts, dir
+- `test/repair-cost-evidence.test.ts`: rows
+- `test/repair-filing-counts-invocations.test.ts`: rows, deps, prs (+5)
+- `test/repair-filing-respects-prior-rejection.test.ts`: newer, entry, f (+1)
+- `test/replay.test.ts`: results, result, golden
+- `test/repo-layout.test.ts`: layout, base
+- `test/repository-flow.test.ts`: result, rows, stat (+2)
+- `test/requeue-count-reads-the-surface.test.ts`: subject, first, second
+- `test/required-gate-pin-precondition.test.ts`: snap, result
+- `test/reset-instant-dst.test.ts`: resolved
+- `test/resolver-swap-field-parity.test.ts`: src, braceStart, headSha (+1)
+- `test/rest-merge-unsettled-retry.test.ts`: facts
+- `test/rest-rollup-started-at.test.ts`: got, rollup
+- `test/retirement-reaches-its-reader.test.ts`: model
+- `test/retro-acceptance-block-shape.test.ts`: prompt, parsed, result
+- `test/retro-changeset-claim.test.ts`: reconciled
+- `test/retro-closure-per-attempt-never-searches-history.test.ts`: runs, shipped, github (+1)
+- `test/retro-prepublish-validation.test.ts`: source, result, testResults
+- `test/retro-prices-an-unverdicted-run-at-its-worker-cost.test.ts`: run
+- `test/retro-replay.test.ts`: results, report, ndjson (+2)
+- `test/retro-shipped-wiring.test.ts`: taskId, g
+- `test/retro-subprocess.test.ts`: childPid, spawn, now
+- `test/retro-trigger-check.test.ts`: underDefault, underLowered, decision (+1)
+- `test/retro-trigger-corpus.test.ts`: decision
+- `test/retry-does-not-start-a-pass-it-cannot-finish.test.ts`: r
+- `test/review-absence-anchor-delimiter.test.ts`: bare
+- `test/review-admission-dedup.test.ts`: delivered, refused, prs
+- `test/review-admission-key-is-not-self-defeating.test.ts`: chosen, a, b (+1)
+- `test/review-body-edit-reoffer.test.ts`: unchanged, d
+- `test/review-browsers.test.ts`: outcome
+- `test/review-claim-timing.test.ts`: postReview
+- `test/review-clock-new-green-backlog.test.ts`: old, deps, clock (+3)
+- `test/review-closed-pending-short-circuit.test.ts`: run
+- `test/review-command-plan-filing-provenance.test.ts`: root, effects
+- `test/review-command-task-id.test.ts`: root
+- `test/review-deletion-blind.test.ts`: diff
+- `test/review-eligibility-telemetry.test.ts`: admitted, eligible
+- `test/review-evidence-provenance.test.ts`: trusted, substituted
+- `test/review-failure-reason-ledgered.test.ts`: v
+- `test/review-feedback-reaches-the-learning-loop.test.ts`: gather, rendered
+- `test/review-finding-fix-prompt.test.ts`: prompt
+- `test/review-finding-outcomes.test.ts`: result, cell
+- `test/review-finding-receipts.test.ts`: first, second
+- `test/review-flow-observation.test.ts`: report, rows
+- `test/review-freshness-stops-before-it-spends.test.ts`: gate, s
+- `test/review-lane-budget.test.ts`: prs, deps, summary
+- `test/review-lane-fairness.test.ts`: ordered
+- `test/review-resolves-criteria-at-the-prs-own-head.test.ts`: headSha, result, bootSha (+2)
+- `test/review-rest-transport.test.ts`: args, view
+- `test/review-skips-spawn-on-plan-only.test.ts`: evidence, verdict, r
+- `test/review-status-provenance.test.ts`: decision
+- `test/review-trailer-absent-advisory.test.ts`: openTaskDeclaredFiles, v
+- `test/review-verdict-repost-is-deduped.test.ts`: fetch, result
+- `test/review-widener-judges-provider-age-by-the-daemon-cadence.test.ts`: nowMs, result, decisions
+- `test/review/a-board-refresh-returns-only-changed-closed-prs.test.ts`: before, gateway
+- `test/review/a-branch-named-id-no-catalog-holds-is-reviewed-as-untasked.test.ts`: result
+- `test/review/a-code-pass-needs-a-semantic-judgement-that-ran.test.ts`: ledgerPath, refused, root (+3)
+- `test/review/a-comparison-review-gives-way-to-a-waiting-review.test.ts`: h
+- `test/review/a-comparison-review-judges-its-own-head-after-the-pull-request-moves.test.ts`: rows, run
+- `test/review/a-corrected-task-record-counts-at-once-in-its-pull-requests-review.test.ts`: head, run
+- `test/review/a-counterexample-fails-only-on-an-input-production-realistically-meets.test.ts`: prompt, contract
+- `test/review/a-counterexample-names-the-production-producer-of-its-input.test.ts`: prompt, at, contract
+- `test/review/a-dead-reviewers-claim-is-taken-over-at-any-age.test.ts`: r
+- `test/review/a-decision-model-answers-typed-questions-in-one-cash-request.test.ts`: typed, row, questions (+8)
+- `test/review/a-decision-model-triages-a-pull-request-before-review.test.ts`: rows
+- `test/review/a-dependabot-bump-whose-dependency-scan-names-a-new-advisory-is-held-for-the-operator.test.ts`: f, result
+- `test/review/a-dependency-repair-ranks-on-the-snapshot-the-triage-step-is-handed.test.ts`: ordered
+- `test/review/a-description-only-high-risk-verdict-is-re-judged-with-the-diff.test.ts`: h
+- `test/review/a-disputed-finding-the-next-review-clears-is-a-false-positive-label.test.ts`: report, cell
+- `test/review/a-diverged-reviewer-model-is-calibrated-on-known-answers.test.ts`: rows, used, open (+3)
+- `test/review/a-diverged-reviewer-model-serves-no-code-pr-review.test.ts`: review
+- `test/review/a-double-quoted-body-proof-decodes-as-its-yaml-record-does.test.ts`: body
+- `test/review/a-failed-ops-review-names-a-public-reason-for-each-unmet-criterion.test.ts`: run
+- `test/review/a-fix-progress-judge-whose-worker-fails-asks-another-provider.test.ts`: judge, verdict
+- `test/review/a-fix-round-that-weakens-a-test-bound-is-named.test.ts`: found, v
+- `test/review/a-fixed-partial-reviewer-regression-closes-on-always-valid-evidence.test.ts`: fresh, state, onset (+23)
+- `test/review/a-green-pull-request-waiting-for-review-starts-before-a-new-worker.test.ts`: d
+- `test/review/a-grep-proof-may-target-a-tracked-extensionless-file.test.ts`: criteria, verdict, violations (+1)
+- `test/review/a-hand-posted-pass-carries-over-when-only-main-moved.test.ts`: run, evidence
+- `test/review/a-head-the-arm-would-refresh-is-refreshed-before-its-review.test.ts`: oldCache, run, after (+1)
+- `test/review/a-held-bumps-proposal-progress-streams-only-its-tasks.test.ts`: read
+- `test/review/a-held-dependabot-pr-whose-failing-test-file-main-changed-is-refreshed-once.test.ts`: pr, h
+- `test/review/a-judge-shadow-can-name-a-decision-model.test.ts`: named, verdict, typed (+3)
+- `test/review/a-judge-shadow-row-with-no-primary-answer-is-not-a-disagreement.test.ts`: rows
+- `test/review/a-known-red-proof-never-opens-a-pr.test.ts`: build, refused, repo (+3)
+- `test/review/a-landing-review-reads-only-archives-since-its-pr-opened.test.ts`: opens
+- `test/review/a-large-dirty-reviewer-checkout-reads-as-dirty.test.ts`: e
+- `test/review/a-later-review-sees-its-prs-earlier-findings.test.ts`: lines, findings, text (+5)
+- `test/review/a-linked-host-worktree-reaches-a-proof-install-in-one-command.test.ts`: f
+- `test/review/a-long-cli-run-renews-its-github-token.test.ts`: result
+- `test/review/a-mac-checkout-re-primes-its-own-packages-when-its-lockfile-moves.test.ts`: run
+- `test/review/a-merge-base-ops-scope-read-keeps-its-verified-blobs.test.ts`: taskShard, atMergeBase, match
+- `test/review/a-microsoft-choice-counts-cannot-tell-in-its-one-unit-of-mass.test.ts`: answer
+- `test/review/a-model-surface-is-part-of-its-key.test.ts`: worker
+- `test/review/a-new-test-of-any-product-reaches-the-merge-base-checkout.test.ts`: repo
+- `test/review/a-parked-plan-filing-whose-only-failure-is-a-no-summary-lint-gets-its-lint-retried.test.ts`: pr, main, f
+- `test/review/a-partly-installed-review-worktree-is-reinstalled-before-review.test.ts`: fx, code
+- `test/review/a-pass-cannot-replace-another-writers-standing-fail.test.ts`: fixture, head, statuses (+3)
+- `test/review/a-pass-posted-while-a-chosen-review-waits-to-start-is-recorded.test.ts`: f
+- `test/review/a-pass-posted-while-a-review-starts-is-kept.test.ts`: run
+- `test/review/a-passed-pull-request-is-re-checked-before-a-first-review.test.ts`: run
+- `test/review/a-passed-review-carries-over-for-a-task-without-a-declared-budget.test.ts`: view, ws, lane
+- `test/review/a-pending-claim-post-does-not-dedup-a-review-whose-reviewer-failed-to-start.test.ts`: pass, result, f
+- `test/review/a-pending-status-that-says-no-review-runs-is-admitted-at-once.test.ts`: pass
+- `test/review/a-pinned-codex-reviewer-spawns-on-its-pinned-model.test.ts`: spawned
+- `test/review/a-plan-filing-review-judges-the-record-not-the-filed-build-proofs.test.ts`: verdict
+- `test/review/a-plan-only-review-of-the-ops-catalog-resolves-its-public-dependencies.test.ts`: target, result, child (+1)
+- `test/review/a-plan-pr-its-review-passes-merges-in-the-same-pass.test.ts`: result
+- `test/review/a-pr-head-refused-at-every-main-commit-counts-once.test.ts`: dir, shas, sha (+6)
+- `test/review/a-pr-with-no-criteria-gets-one-final-failure.test.ts`: ledgerPath, posted
+- `test/review/a-products-fix-round-is-measured-by-its-own-runner-on-its-own-edited-test.test.ts`: tree, f
+- `test/review/a-proof-ended-by-the-per-test-timeout-is-graded-a-timeout.test.ts`: file
+- `test/review/a-proof-run-that-loaded-no-test-file-is-not-a-made-up-test.test.ts`: proof, verdict
+- `test/review/a-proof-stopped-at-its-time-limit-runs-once-more-in-the-same-review.test.ts`: base
+- `test/review/a-proof-that-collects-nothing-is-not-retried-on-the-same-base.test.ts`: repo, site, reading
+- `test/review/a-proof-title-that-starts-with-a-dash-runs-and-is-not-read-as-a-timeout.test.ts`: proof
+- `test/review/a-proofs-time-limit-stretches-with-measured-host-load.test.ts`: verdict
+- `test/review/a-push-refused-for-auth-after-a-finished-build-is-a-harness-failure.test.ts`: worktree, rows, origin (+3)
+- `test/review/a-queued-task-whose-proof-already-passes-at-base-is-not-built.test.ts`: dispatch, f, base (+1)
+- `test/review/a-quoted-body-proof-reads-its-escapes-as-yaml-does.test.ts`: body, record, repaired (+9)
+- `test/review/a-re-check-whose-failed-proof-now-passes-gets-a-full-review.test.ts`: prior, result
+- `test/review/a-record-only-pull-request-whose-proofs-all-pass-needs-no-ai-review.test.ts`: ledgerPath
+- `test/review/a-recorded-review-decision-is-posted-after-this-hosts-guards.test.ts`: run, stale
+- `test/review/a-recorded-review-with-no-reviewer-identity-is-counted-not-fatal.test.ts`: sample
+- `test/review/a-recorded-unable-verdict-is-a-valid-review-replay-input.test.ts`: sample
+- `test/review/a-refusal-the-healed-reviewer-repeats-is-not-blamed-on-reviewer-code.test.ts`: state
+- `test/review/a-refused-model-read-opens-each-calibration-rotation-once.test.ts`: fx
+- `test/review/a-refused-post-for-changed-input-retires-its-own-pending-and-requeues-the-head.test.ts`: ledgerPath, run, replaced (+1)
+- `test/review/a-regression-blame-names-a-merge-that-matches-the-failure.test.ts`: healthy, registry, later (+19)
+- `test/review/a-reopened-reviewer-regression-reattributes-its-blame.test.ts`: root, origin, work (+2)
+- `test/review/a-repair-proof-that-passes-at-the-base-is-replaced.test.ts`: repo, base, proof (+10)
+- `test/review/a-replayed-pass-retries-the-arm-its-first-review-could-not-take.test.ts`: run
+- `test/review/a-requeued-head-whose-pending-has-no-review-is-admitted-without-waiting.test.ts`: f, own, kill
+- `test/review/a-restored-checkpoint-is-reconciled-with-main-or-abandoned.test.ts`: clone, pending, fx (+5)
+- `test/review/a-reuse-review-that-falls-back-to-a-full-review-is-charged-against-memory-high.test.ts`: f, pr, pass (+2)
+- `test/review/a-review-base-read-that-times-out-is-retried-with-backoff.test.ts`: w, before
+- `test/review/a-review-cut-between-its-post-and-its-row-is-settled-not-repeated.test.ts`: ledgerPath, entry, f (+1)
+- `test/review/a-review-failure-that-repeats-on-the-same-commit-stands-so-the-repair-starts.test.ts`: swept
+- `test/review/a-review-follow-up-finding-is-filed-as-a-follow-up-task.test.ts`: result, raw
+- `test/review/a-review-held-for-a-missing-task-record-re-runs-when-it-appears.test.ts`: ledgerPath, view
+- `test/review/a-review-held-once-for-a-missing-task-record-re-runs-when-the-record-reads.test.ts`: waiting
+- `test/review/a-review-never-waits-for-memory-that-nothing-will-free.test.ts`: host
+- `test/review/a-review-note-reaches-the-author-without-failing-the-review.test.ts`: gh
+- `test/review/a-review-of-unchanged-code-answers-each-earlier-finding.test.ts`: head, text, row
+- `test/review/a-review-off-linux-withholds-a-fail-resting-on-a-failed-proof.test.ts`: result
+- `test/review/a-review-prefers-a-reviewer-from-the-other-lab.test.ts`: pref
+- `test/review/a-review-proof-goes-ahead-of-other-work-waiting-for-a-test-slot.test.ts`: dir, now, holder (+1)
+- `test/review/a-review-reads-hosted-ci-logs-only-when-a-proof-fails.test.ts`: repo, verdict
+- `test/review/a-review-reads-its-tasks-old-record-not-the-whole-old-ops-catalog.test.ts`: f
+- `test/review/a-review-records-its-start-before-its-first-row.test.ts`: row
+- `test/review/a-review-records-the-reviewers-verdict-before-proofs-run.test.ts`: verdict
+- `test/review/a-review-reuses-ci-proof-passes-under-an-audit.test.ts`: f
+- `test/review/a-review-reuses-cis-proof-discrimination-result.test.ts`: record, code, line (+1)
+- `test/review/a-review-s-pending-post-reads-its-pr-lifecycle-off-the-loop.test.ts`: got
+- `test/review/a-review-shed-that-does-not-lower-pressure-stops-shedding.test.ts`: flat, grew, summary
+- `test/review/a-review-status-history-reads-pages-without-slurp-or-paginate.test.ts`: rows, f
+- `test/review/a-review-that-throws-after-posting-its-claim-writes-an-ending-row-under.test.ts`: boom, run
+- `test/review/a-review-that-withholds-its-verdict-again-is-re-run-on-a-different-evaluator.test.ts`: rows, derived, d
+- `test/review/a-reviewer-api-error-cannot-be-success.test.ts`: result
+- `test/review/a-reviewer-checkout-leaves-the-daemon-loop-free.test.ts`: repo
+- `test/review/a-reviewer-duration-bound-is-fit-to-log-durations.test.ts`: center, logs, d (+2)
+- `test/review/a-reviewer-regression-incident-is-not-raised-from-a-single-unposted-review.test.ts`: state, h, tail (+4)
+- `test/review/a-reviewer-regression-recommends-only-an-action-the-operator-can-take.test.ts`: dir, i, decision
+- `test/review/a-reviewer-unmet-criterion-is-not-held-pending-by-a-load-inconclusive-proof.test.ts`: verdict, bare
+- `test/review/a-reviewers-explanation-reaches-the-binding-verdict.test.ts`: r
+- `test/review/a-reviewers-objection-is-kept-when-the-same-criterions-proof-times-out-under-load.test.ts`: verdict
+- `test/review/a-same-input-verdict-flip-is-settled-by-a-third-review.test.ts`: settled, r, calibrationRows
+- `test/review/a-same-tag-image-digest-refresh-is-reviewed-as-a-pin.test.ts`: result
+- `test/review/a-satellite-review-reads-a-core-id-reservation-from-core.test.ts`: satellite, core, findings
+- `test/review/a-satellite-review-reads-a-head-plan-whose-other-repository-tasks-name-unseen-dependencies.test.ts`: resolved
+- `test/review/a-semantic-downgrade-names-how-the-change-fails-its-own-claim.test.ts`: criteria, target, verdict (+6)
+- `test/review/a-setup-refusal-from-a-healed-tree-holds-the-review.test.ts`: ledgerPath
+- `test/review/a-shadow-instance-review-lane-arm-is-refused.test.ts`: run
+- `test/review/a-shadow-pair-disagreement-is-decided-only-by-its-merge-outcome.test.ts`: pair
+- `test/review/a-shadow-pairing-reads-each-rotation-once.test.ts`: fx
+- `test/review/a-silent-review-is-judged-by-its-own-phases-bound.test.ts`: heartbeats, beat
+- `test/review/a-silent-review-on-another-machine-is-given-up-after-three-missed-renewals.test.ts`: stop
+- `test/review/a-sweep-branch-update-keeps-the-review-queue-place.test.ts`: gh, pushed, fixed
+- `test/review/a-tagged-follow-up-rescues-only-an-executed-passing-proof.test.ts`: v
+- `test/review/a-test-that-asserts-is-never-failed-as-empty.test.ts`: diff, body, before
+- `test/review/a-title-in-no-file-never-runs-the-whole-suite.test.ts`: proof
+- `test/review/a-ui-pull-request-carries-before-after-screenshots.test.ts`: evidence, surface, rows
+- `test/review/a-unit-test-proof-that-passes-at-the-merge-base-is-reported-before-the-push.test.ts`: rows
+- `test/review/a-vitest-review-proof-takes-a-host-test-slot-and-runs-at-its-grant.test.ts`: proof, args, launch
+- `test/review/a-waiting-green-head-holds-builds-under-every-capacity-shortage.test.ts`: waitingGreenHeads
+- `test/review/a-withheld-review-gives-its-claim-back-on-github.test.ts`: ledgerPath, run, pass
+- `test/review/an-exec-error-proof-reason-names-how-the-run-ended.test.ts`: verdict, twice
+- `test/review/an-idle-restart-waits-while-green-prs-wait-for-review.test.ts`: decision, nowMs, held (+1)
+- `test/review/an-inconclusive-proof-at-pr-open-is-a-harness-outcome.test.ts`: repo, dir, runner (+1)
+- `test/review/an-lsof-warning-about-another-mount-keeps-no-seed.test.ts`: sweep
+- `test/review/an-operator-review-from-a-product-checkout-reads-the-instance-mounts.test.ts`: root
+- `test/review/an-ops-catalog-trailer-is-judged-by-its-own-declared-files-not-passed-fo.test.ts`: opsScopeForId, result
+- `test/review/an-ops-task-body-guard-must-match-its-record.test.ts`: body, checked, verdict (+1)
+- `test/review/an-ops-task-review-fail-names-its-failing-criterion.test.ts`: record
+- `test/review/an-ops-tasks-review-follow-ups-land-only-in-a-private-destination.test.ts`: check
+- `test/review/an-orphaned-reviewer-revert-pr-is-closed.test.ts`: orphan, h
+- `test/review/an-owner-merge-only-head-keeps-its-passing-review-when-reviewer-code-advances.test.ts`: disposed, f
+- `test/review/an-uncertain-high-risk-verdict-is-re-judged-with-the-diff.test.ts`: h, result
+- `test/review/an-unreadable-promise-source-names-the-path-it-could-not-read.test.ts`: observed
+- `test/review/an-unreadable-reviewer-checkout-says-why.test.ts`: repo, row, log (+1)
+- `test/review/an-unregistered-run-tree-is-reclaimed.test.ts`: paths, summary
+- `test/review/an-unreproduced-fail-or-unreadable-status-history-keeps-its-rule.test.ts`: result
+- `test/review/check-proof-failure-evidence.test.ts`: f, code
+- `test/review/check-test-test-base-blob-read-failure-test-ts-flaky.test.ts`: repo, built
+- `test/review/compress-src-lib-review-ts.test.ts`: base, actual, before (+2)
+- `test/review/dep-review-retitles-a-sentence-case-dependabot-title.test.ts`: subject
+- `test/review/dependency-groups-16733-companion-pins.test.ts`: target
+- `test/review/dependency-seeds-provisioning.test.ts`: f, report
+- `test/review/each-failure-class-of-the-fresh-tree-review-has-a-cause-and-a-fix.test.ts`: gate, run
+- `test/review/evidence-storage-parent-safety.test.ts`: result, options, f
+- `test/review/evidence-storage-policy.test.ts`: p, f
+- `test/review/garden-domain-failure-is-not-success.test.ts`: repo, observer
+- `test/review/live-review-publisher-has-server-identity.test.ts`: entry
+- `test/review/mains-copy-of-the-proof-check-judges-a-change-to-the-check.test.ts`: pull, row, own
+- `test/review/only-a-blocking-defect-fails-a-review.test.ts`: prompt, contract
+- `test/review/recorded-typed-answers-are-scored-per-role-and-model.test.ts`: group, rows, options (+2)
+- `test/review/replay-legacy-attribution.test.ts`: sample
+- `test/review/replay-refresh-proofs-bind-the-capture.test.ts`: result
+- `test/review/retired-reviewer-trees-are-reaped.test.ts`: trees, log, f (+11)
+- `test/review/review-accepts-a-declared-test-at-its-computed-folder.test.ts`: files
+- `test/review/review-scope-admits-a-self-serve-ledger-row-and-a-key-confined-grant.test.ts`: text
+- `test/review/review-triage-scores.test.ts`: rows
+- `test/review/scout-auto-triage-repair-priority-unavailable.test.ts`: ordered
+- `test/review/semgrep-dependency-bumps-14094.test.ts`: runtime
+- `test/review/shared-git-storage.test.ts`: p, f, r
+- `test/review/subpath-missing-export.test.ts`: output, f, run (+2)
+- `test/review/the-board-reader-ledger-scan-yields-the-daemon-loop.test.ts`: shared, findings, real (+1)
+- `test/review/the-ci-and-fix-progress-judges-shadow-a-deepseek-arm.test.ts`: result, judge
+- `test/review/the-ci-and-fix-progress-shadow-arm-is-on.test.ts`: cell
+- `test/review/the-daemon-accepts-a-hand-run-review-that-left-a-verifiable-record.test.ts`: host, record, comments (+1)
+- `test/review/the-independent-reader-ledger-scan-yields-the-daemon-loop.test.ts`: findings, report
+- `test/review/the-lifetime-judge-re-asks-only-when-its-evidence-changes-class.test.ts`: f
+- `test/review/the-repeat-review-of-a-failed-commit-waits-for-its-repair.test.ts`: ended, f, first (+1)
+- `test/review/the-review-is-told-whether-hosted-ci-passed-each-proof-file.test.ts`: repo, check, result (+1)
+- `test/review/the-review-reasons-mirror-lands-its-backlog-in-bounded-batches.test.ts`: m
+- `test/review/the-reviewer-comment-mask-reads-each-file-in-its-own-language.test.ts`: ctx
+- `test/review/the-reviewer-row-names-the-bound-that-stopped-it.test.ts`: run
+- `test/review/the-verify-human-release-audit-credits-a-verdict-merged-row.test.ts`: rows
+- `test/review/vitest-shared-install-config.test.ts`: proof, result
+- `test/review/wreckterra-web-profile.test.ts`: proof
+- `test/reviewer-code-freshness-recovery.test.ts`: pr, recovery
+- `test/risk-judge-change-view.test.ts`: input, prompt, view (+1)
+- `test/risk-judge-description-is-the-defect.test.ts`: action
+- `test/risk-judge-evidence-grammar.test.ts`: action
+- `test/risk-judge-plan-only-amendment.test.ts`: prompt
+- `test/risk-judge-scrubbing.test.ts`: result
+- `test/risk-judge.test.ts`: input, v, action (+5)
+- `test/risk-override-record.test.ts`: deps, result, lines (+1)
+- `test/risk-score.test.ts`: diff, verdict, first (+2)
+- `test/rmd-approve-reads-its-plan-pr-back-from-the-plan-destination.test.ts`: invocation
+- `test/rmd-down-up.test.ts`: exec, state, released (+4)
+- `test/rmd-drain-holds-in-quiet-hours.test.ts`: h, summary
+- `test/rotation-compresses-what-the-reader-already-decompresses.test.ts`: lines, result, archivePath (+5)
+- `test/routed-followups-retire.test.ts`: reg, outcomes
+- `test/routing/a-build-draws-its-exploration-lot-before-it-reads-the-ledger.test.ts`: run
+- `test/routing/a-capability-preference-stands-aside-before-the-other-providers-reset.test.ts`: root, is
+- `test/routing/a-cash-request-can-run-gpt-6-2-sol.test.ts`: row, config, result
+- `test/routing/a-cheap-draft-route-pays-for-its-unparsable-drafts.test.ts`: choice
+- `test/routing/a-claude-release-is-noticed-and-priced-at-the-source.test.ts`: pages, states
+- `test/routing/a-cohort-pass-scans-every-changed-source.test.ts`: stateDir
+- `test/routing/a-consented-data-only-site-import-may-be-merged-by-the-fleet.test.ts`: outcome
+- `test/routing/a-failed-cash-reservation-is-trued-up-to-its-invoice.test.ts`: day, fixture, result
+- `test/routing/a-field-trials-github-pass-reads-until-its-work-is-done.test.ts`: fetch, page, pulls (+3)
+- `test/routing/a-github-server-error-page-is-retried-not-abandoned.test.ts`: page, result
+- `test/routing/a-judge-replay-answer-records-its-corpus-digest-in-both-lanes.test.ts`: body, w, row (+1)
+- `test/routing/a-model-a-task-waits-for-is-noticed-when-it-reaches-the-account.test.ts`: watch, alert
+- `test/routing/a-model-comparison-gives-way-to-a-container-restart.test.ts`: f
+- `test/routing/a-new-claude-release-is-served-by-exact-id-until-its-lead-moves.test.ts`: incident
+- `test/routing/a-new-model-joins-the-judge-shadow-pool-by-itself.test.ts`: pool
+- `test/routing/a-quarantined-ledger-row-is-skipped-and-named.test.ts`: ledger
+- `test/routing/a-retiring-deployment-leaves-the-cash-ladder.test.ts`: cash
+- `test/routing/a-retro-skill-eval-yields-to-a-container-recycle-pause.test.ts`: now, signal
+- `test/routing/a-review-pass-never-arms-an-owner-merge-only-head.test.ts`: outcome
+- `test/routing/a-routed-claude-model-with-a-new-state-is-still-read.test.ts`: reading
+- `test/routing/a-row-appended-during-a-long-scan-is-not-future-dated.test.ts`: source, read, future
+- `test/routing/a-sealed-copy-that-ends-without-a-result-still-records-what-it-cost.test.ts`: arms
+- `test/routing/a-served-trial-cohort-joins-an-attempt-that-reports-no-provider.test.ts`: evidence
+- `test/routing/a-shadow-compared-row-reaches-the-judge-family.test.ts`: refused, limited, cell (+2)
+- `test/routing/a-whole-fleet-canary-is-judged-on-tasks-old-enough-to-have-merged.test.ts`: rows, split, receipt
+- `test/routing/an-attempt-ended-by-a-recycle-is-not-counted-against-its-model.test.ts`: rows, evidence
+- `test/routing/an-attempt-failure-is-attributed-before-it-counts-against-a-model.test.ts`: thrown, evidence, cohort
+- `test/routing/an-inbox-draft-route-that-never-drafts-clean-is-skipped.test.ts`: stats
+- `test/routing/an-incomplete-source-is-never-published-as-complete.test.ts`: result
+- `test/routing/both-models-of-a-registered-trial-build-the-same-newly-dispatched-tasks.test.ts`: p, live, harm (+1)
+- `test/routing/build-and-fix-work-prefers-codex-while-reviews-keep-claude.test.ts`: root, evidence, run (+3)
+- `test/routing/each-randomised-assignment-carries-a-true-allocation-receipt.test.ts`: receipt
+- `test/routing/model-canary-matrix-plan.test.ts`: configId, canonicalRows, body (+5)
+- `test/routing/model-canary-pilot-budget.test.ts`: capability, db, row (+7)
+- `test/routing/model-canary-provider-exchange-provenance.test.ts`: receipt, observed
+- `test/routing/model-canary-trace-grader.test.ts`: expectedBinding, recorder, answer (+7)
+- `test/routing/open-weight-arms-join-the-bake-off-thinking-on-and-off.test.ts`: rows, limit, candidate
+- `test/routing/terra-vs-sol-trial-registration.test.ts`: control, args, req (+2)
+- `test/routing/terra61-router-switch.test.ts`: price, config, selection
+- `test/routing/the-case-file-build-links-prs-from-one-listing.test.ts`: rows, result
+- `test/routing/the-cash-invoice-reconciler-reads-cache-meters.test.ts`: result, control
+- `test/routing/the-console-claude-login-reaches-the-fleet-store.test.ts`: fleet, binds
+- `test/routing/the-daily-case-file-snapshot-covers-every-task-with-a-call.test.ts`: ids, plan, rows (+1)
+- `test/routing/the-daily-case-file-snapshot-selects-ops-filed-tasks.test.ts`: catalog, result
+- `test/routing/the-daily-pass-sends-model-trial-results-to-the-site.test.ts`: rows
+- `test/routing/the-daily-routing-review-keeps-every-report-row.test.ts`: rows
+- `test/routing/the-daily-routing-review-reads-each-experiments-window-past-its-history-bounds.test.ts`: oversized, source
+- `test/routing/the-daily-routing-review-reads-the-union-bounded.test.ts`: noise
+- `test/routing/the-deployment-bake-off-runs-from-the-cadence.test.ts`: f, ledger, rows
+- `test/routing/the-draft-router-counts-a-refused-call-as-a-failure.test.ts`: live, history, selected (+3)
+- `test/routing/the-field-trials-snapshot-counts-guardrail-fires-per-model.test.ts`: rows, sol, cell (+12)
+- `test/routing/the-field-trials-snapshot-has-a-judge-family.test.ts`: base, withJudges
+- `test/routing/the-judge-family-scores-judges-against-settled-outcomes.test.ts`: snapshot, key, settle (+4)
+- `test/routing/the-mount-recommender-sweep-runs-in-a-child.test.ts`: run, root
+- `test/routing/the-registered-model-trials-name-models-of-their-capability.test.ts`: trials
+- `test/routing/the-usage-probe-reads-the-current-usage-output.test.ts`: garbled
+- `test/rubric-authorship-wiring.test.ts`: advisory
+- `test/rule-15-16-filing-misattribution.test.ts`: start, end
+- `test/rule-19-sizing-counts-a-test-as-a-concern.test.ts`: t
+- `test/rule-21-follow-up-couples-parent-disposition.test.ts`: parent, v
+- `test/rule-25-guards-the-gates-that-exist.test.ts`: r
+- `test/rule-citation-gate-engine-portable.test.ts`: hits
+- `test/rule-citations-match-their-rule.test.ts`: text
+- `test/rule15-append-hole.test.ts`: v
+- `test/rule15-guard-sees-yml-and-block-scalars.test.ts`: v
+- `test/rule15-shard-path.test.ts`: v, t
+- `test/rule25-precheck-refuses-before-the-push.test.ts`: files, diff, res
+- `test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts`: files
+- `test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts`: readers
+- `test/rules/the-janitor-preserves-tracked-artifacts.test.ts`: fx
+- `test/rules/the-mutation-ratchet-timeout-fits-the-current-stryker-command.test.ts`: split, two
+- `test/run-branch-claim-is-unenforced.test.ts`: pr, gap
+- `test/run-branch-pr-state.test.ts`: raw, sweep, closedUnmerged (+1)
+- `test/run-child-auto-reads-its-whole-window-past-rotation.test.ts`: b
+- `test/run-child-mode-auto-promotes-on-evidence.test.ts`: tracker
+- `test/run-pr-acceptance-normalize.test.ts`: outcome
+- `test/run-review-evidence-target.test.ts`: verdict
+- `test/runbook-coverage.test.ts`: guide, results, missingResult
+- `test/sandbox-subject-generator.test.ts`: index, subject
+- `test/scanner-gate-config.test.ts`: doc, job, reporter (+1)
+- `test/scope-guard-merge-base.test.ts`: twoDot, threeDot
+- `test/scope-guard-review-direction.test.ts`: declaredFiles, v
+- `test/scout-board-review-check-failed.test.ts`: f
+- `test/scout-coverage-improvement-refused.test.ts`: result
+- `test/scout-inbox-draft-escalated.test.ts`: rows
+- `test/scout-read-model-materialize-failed.test.ts`: release, db, stateDir
+- `test/scout-scout-garden-filing-failed.test.ts`: spec, f, plan
+- `test/scripts-shared-lib.test.ts`: pkg, result, records (+2)
+- `test/security-merge-admission.test.ts`: refused
+- `test/security-merge-effectors.test.ts`: shim, writes, deps
+- `test/security-scans-run-when-their-inputs-change.test.ts`: doc, job
+- `test/selected-registry-mode-consumers.test.ts`: deps, fx, action (+4)
+- `test/selector-shadow-pass-runs-its-sync-work-off-the-loop.test.ts`: log, h, mint
+- `test/self-path-proof-discrimination.test.ts`: v
+- `test/self-sync-branch-guard.test.ts`: before, result
+- `test/self-sync-dirty-scope.test.ts`: result
+- `test/self-sync-reexec-loop-guard.test.ts`: result
+- `test/self-sync-refusal-names-the-guard-env.test.ts`: result
+- `test/self-sync.test.ts`: result
+- `test/semgrep-artifact-audit-ci-contract.test.ts`: flow, unit, verified
+- `test/semgrep-native-install.test.ts`: job, auditor
+- `test/semgrep-source-build.test.ts`: path, run
+- `test/serve-answers-before-it-accepts.test.ts`: res, wrapped, running
+- `test/serve-answers-the-tier-2-shed-with-its-worker-threads.test.ts`: deadline, stateDir, model
+- `test/serve-boot-pays-no-legacy-prewarm.test.ts`: routes, response
+- `test/serve-drain.test.ts`: req, server, drain (+7)
+- `test/serve-forks-its-children-through-the-spawn-helper.test.ts`: hung
+- `test/serve-generation.test.ts`: before, report, q (+1)
+- `test/serve-handoff-request.test.ts`: assessment, gate, unsupervised (+1)
+- `test/serve-handoff-spacing.test.ts`: slot, supervisor
+- `test/serve-image-preflight.test.ts`: result, pullIndex, stopIndex
+- `test/serve-incident-timeline.test.ts`: narration
+- `test/serve-is-replaced-when-its-scratch-mount-plan-drifts.test.ts`: h, out
+- `test/serve-memory-names-where-rss-lives.test.ts`: byName, stop
+- `test/serve-memory-sizes-a-view-body-once.test.ts`: entries, holder
+- `test/serve-memory-sizes-the-threads-the-read-model-worker-spawns.test.ts`: read, sample, readings (+8)
+- `test/serve-moves-onto-the-image-the-daemons-run.test.ts`: h, seams
+- `test/serve-names-and-relieves-its-memory-pressure.test.ts`: read, stop
+- `test/serve-never-writes-the-credit-store.test.ts`: route
+- `test/serve-orphan-teardown.test.ts`: out
+- `test/serve-plan-reload.test.ts`: rec, mixed, board (+4)
+- `test/serve-plan-source-adoption.test.ts`: real
+- `test/serve-plan-source-boundaries.test.ts`: fx
+- `test/serve-plan-source-initial.test.ts`: port
+- `test/serve-plan-source-population.test.ts`: fx
+- `test/serve-plan-source-refresh.test.ts`: identity
+- `test/serve-prewarm-clientgate.test.ts`: gated, release
+- `test/serve-readers-share-the-reloaded-plan.test.ts`: repo
+- `test/serve-readiness-says-why-the-board-is-not-computed.test.ts`: worker, criterion, board
+- `test/serve-recycles-under-change-pressure.test.ts`: clock, gate, patience (+1)
+- `test/serve-restarts-only-for-changes-it-loads.test.ts`: gate, rec
+- `test/serve-revalidates-its-kept-ops-catalog-with-one-ref-read.test.ts`: responses, h
+- `test/serve-samples-memory-between-requests.test.ts`: holders
+- `test/serve-stale-code-exit.test.ts`: r, release, sse (+1)
+- `test/serve-standby.test.ts`: res, deadline
+- `test/serve-supervisor.test.ts`: n, supervisor, fleet (+8)
+- `test/serve-survives-malformed-url.test.ts`: port, good
+- `test/serve-view-events.test.ts`: res, event
+- `test/serve-write-tier-wiring.test.ts`: res, nonce, refused
+- `test/serve/serve-s-read-model-projector-ledgers-its-own-cpu-per-instance.test.ts`: f
+- `test/serves-main-loop-stalls-are-profiled-and-named.test.ts`: deadline
+- `test/serves-main-thread-never-classifies-the-inbox.test.ts`: server, persisted, inbox (+9)
+- `test/serves-own-diagnostic-rows-do-not-move-the-read-model-generation.test.ts`: append, before
+- `test/service.test.ts`: server, port, res
+- `test/session-limit-is-a-refusal-not-a-success.test.ts`: freed, r, outcomes
+- `test/settings.test.ts`: bad, settings, added (+2)
+- `test/setup/open-shell.ts`: el
+- `test/setup/read-map.ts`: rel, wrapper, fd (+2)
+- `test/shadow-readiness-accrues-without-console-traffic.test.ts`: sample
+- `test/sizing-inflates-when-a-slug-does-not-match-its-falsifier.test.ts`: v
+- `test/skill-eval-control.test.ts`: control
+- `test/skill-eval-reservation.test.ts`: input
+- `test/skill-grounding-sources-resolve.test.ts`: skill
+- `test/slug-branch-task-resolution.test.ts`: plan
+- `test/slurped-github-pages-remain-json.test.ts`: pages
+- `test/sol61-router-switch.test.ts`: result
+- `test/sparse-remedy-counts-keep-measuring.test.ts`: result
+- `test/spawn-guard.test.ts`: text
+- `test/specialist-panel.test.ts`: diff, triggers, trigger (+1)
+- `test/spend-figures-name-their-channel.test.ts`: glance
+- `test/spiral-golden.test.ts`: snapshots
+- `test/sre-governor.test.ts`: actAt, receipts, before (+7)
+- `test/sre/a-rejected-incident-is-not-filed-again-on-every-pass.test.ts`: pass, l, before
+- `test/sre/an-intervention-incident-names-its-cause-and-samples.test.ts`: body, control
+- `test/sre/an-sre-lane-asker-reads-only-its-window-of-the-flow-history.test.ts`: readRows, fx
+- `test/sre/every-internal-incident-producer-writes-a-catalog-template.test.ts`: finding, i, table (+7)
+- `test/sre/incident-template-publication.test.ts`: ingestRoot, root, rows (+1)
+- `test/stacked-child-fix-hold.test.ts`: child, fetch
+- `test/stale-base-release-before-exhaustion.test.ts`: result
+- `test/stale-ci-gate-wiring.test.ts`: effects, rollup, transition (+2)
+- `test/stale-green-direct-merge.test.ts`: result
+- `test/standby-reload-removes-retired-bodies.test.ts`: active
+- `test/status-board-operator-message.test.ts`: projected, footer
+- `test/status-page-freshness-follows-its-stalest-source.test.ts`: facts
+- `test/status-rest-transport.test.ts`: github
+- `test/status-service-liveness.test.ts`: row, ledgerPath, deps
+- `test/status-stream-wire.test.ts`: frames
+- `test/status.escalation-opened-at.test.ts`: github, ledgerPath, proj
+- `test/strict-probe.test.ts`: result
+- `test/strike-cap-cumulative.test.ts`: answered, budget, result
+- `test/strike-exhaustion-climbs-a-ladder-before-it-reaches-a-human.test.ts`: effects, second, first (+2)
+- `test/substitute-cause-is-named.test.ts`: v, reason
+- `test/suite-selection-sees-tests-in-subfolders.test.ts`: source
+- `test/sweep-absent-repush.test.ts`: d, deps, effects
+- `test/sweep-age-clamp.test.ts`: p, result, created
+- `test/sweep-arm-parity.test.ts`: decision, deps, summary (+3)
+- `test/sweep-blocked-routing.test.ts`: pr, r, x (+2)
+- `test/sweep-conflicted-disposition.test.ts`: d, states, seeded
+- `test/sweep-escalations-carry-the-task-contract.test.ts`: body
+- `test/sweep-repair-filing.test.ts`: rows, due, stale (+2)
+- `test/sweep-review-admission.test.ts`: older, younger, selected
+- `test/sweep-superseded-check-run.test.ts`: rollup
+- `test/sweep.test.ts`: r, deps, disposed (+40)
+- `test/sweep/a-body-that-already-passes-its-gate-is-not-escalated.test.ts`: f, view
+- `test/sweep/a-cancelled-coverage-ledger-is-re-run-before-coverage-is-judged.test.ts`: f
+- `test/sweep/a-capped-pass-hold-escalates-once.test.ts`: held, row, f
+- `test/sweep/a-carried-over-review-is-not-held-behind-the-review-slots.test.ts`: effects, f, queue (+1)
+- `test/sweep/a-cheap-review-never-waits-behind-the-cpu-review-bound.test.ts`: h
+- `test/sweep/a-ci-escalation-whose-red-has-cleared-no-longer-queues-the-review-last.test.ts`: needsPerson, atHead
+- `test/sweep/a-conflict-round-runs-on-a-light-pass-ranked-by-its-blocked-cost.test.ts`: noWorker, workerOnly, f (+5)
+- `test/sweep/a-conflicted-head-under-a-design-handoff-gets-its-conflict-round.test.ts`: f
+- `test/sweep/a-corrected-record-refresh-that-found-nothing-to-merge-is-tried-again-once-main-moves.test.ts`: pass, view
+- `test/sweep/a-corrected-record-refresh-waits-until-main-can-show-the-correction.test.ts`: pass, f
+- `test/sweep/a-dead-daemons-fix-seed-stays-settled-across-later-boots.test.ts`: pr, pass, rows
+- `test/sweep/a-delivered-review-failure-settles-a-view-that-reads-no-review.test.ts`: disposed, f
+- `test/sweep/a-dependency-hold-on-unchanged-inputs-is-not-judged-again.test.ts`: f
+- `test/sweep/a-design-hold-splits-or-rebuilds-what-it-covers.test.ts`: pr, legacy
+- `test/sweep/a-dirty-fleet-gardener-pr-gets-a-bounded-conflict-round-on-any-path.test.ts`: r, h, reads
+- `test/sweep/a-failed-check-run-that-a-later-run-superseded-is-not-read-as-red.test.ts`: run, rows
+- `test/sweep/a-fix-child-keeps-its-merge-conflict-evidence-across-head-moves.test.ts`: f, h
+- `test/sweep/a-fix-held-for-a-live-ci-run-goes-when-that-run-ends.test.ts`: b
+- `test/sweep/a-fix-is-not-dispatched-into-an-open-escalation.test.ts`: peer, result, held (+2)
+- `test/sweep/a-fix-progress-verdict-is-not-asked-again-for-an-unchanged-input.test.ts`: calls, f, judged (+3)
+- `test/sweep/a-fix-push-never-lands-on-a-closed-pull-request.test.ts`: run
+- `test/sweep/a-fix-round-sees-every-red-of-its-head-before-it-ends.test.ts`: result
+- `test/sweep/a-fix-run-stands-down-when-the-same-refusal-recurs-after-a-ruling.test.ts`: before, setup, run
+- `test/sweep/a-fix-rungs-conflict-read-hands-the-pr-to-the-conflict-round.test.ts`: rows, f
+- `test/sweep/a-fix-that-stood-down-without-a-pr-answer-releases-its-head.test.ts`: live, rows
+- `test/sweep/a-fix-waiting-to-retry-is-not-reported-as-escalated.test.ts`: error, b
+- `test/sweep/a-fleet-state-read-reuses-its-history-and-commits.test.ts`: effects, result, first (+1)
+- `test/sweep/a-full-pass-never-waits-for-a-review-it-started-to-finish.test.ts`: h
+- `test/sweep/a-head-main-must-refresh-is-updated-when-it-turns-review-eligible.test.ts`: ask, ruling
+- `test/sweep/a-head-only-a-refresh-can-clear-is-refreshed-by-the-daemons-own-pass.test.ts`: own, f, red (+2)
+- `test/sweep/a-held-rebuild-filed-by-a-non-public-instance-reserves-its-id-in-the-public-repo.test.ts`: ops, id, ref (+1)
+- `test/sweep/a-held-rebuild-filed-while-sweeping-the-plan-destination-reserves-on-the-public-repository.test.ts`: swept
+- `test/sweep/a-held-rebuild-landing-claims-only-records-in-its-tree.test.ts`: sha
+- `test/sweep/a-held-rebuild-never-carries-its-source-records-moved-from.test.ts`: w
+- `test/sweep/a-held-rebuild-task-file-lands-as-a-new-file.test.ts`: out
+- `test/sweep/a-held-tasks-pull-request-says-so-when-it-opens.test.ts`: row, d
+- `test/sweep/a-hosted-fix-or-review-child-stays-charged-its-unrealized-estimate.test.ts`: live, residents, box (+5)
+- `test/sweep/a-landing-into-a-repository-without-lint-scripts-runs-the-fleet-lint.test.ts`: read
+- `test/sweep/a-late-codeql-result-re-runs-the-security-producer-once.test.ts`: first, result, later (+1)
+- `test/sweep/a-light-pass-admits-reviews-without-waiting-for-slow-diff-reads.test.ts`: pass, run, startedWhileHung
+- `test/sweep/a-light-pass-decides-from-its-last-good-open-pr-list-when-the-read-fails.test.ts`: gh, nowMs, hook (+1)
+- `test/sweep/a-light-pass-head-whose-red-main-already-fixed-enters-the-refresh-admission.test.ts`: row, pr, f (+1)
+- `test/sweep/a-light-pass-never-updates-a-merged-pr.test.ts`: h
+- `test/sweep/a-light-pass-picks-reviews-before-the-contract-history-read-settles.test.ts`: f
+- `test/sweep/a-light-pass-with-no-scope-decides-from-the-tick-reads-open-pr-views.test.ts`: port, f
+- `test/sweep/a-load-held-review-whose-re-review-failed-to-start-is-released.test.ts`: f, actual
+- `test/sweep/a-looping-pr-is-routed-push-through-rebuild-or-split-in-shadow.test.ts`: decision, facts, all
+- `test/sweep/a-mergeable-plan-pr-is-merged-or-its-deferral-named.test.ts`: first, f
+- `test/sweep/a-merged-head-check-finishes-on-a-busy-host-and-outlives-other-changes.test.ts`: w, judged, moved
+- `test/sweep/a-parked-close-never-acts-on-a-head-the-sweep-already-moved.test.ts`: host, outcome, rows
+- `test/sweep/a-parked-pr-remedy-files-in-the-catalog-that-holds-the-task.test.ts`: facts, f, out
+- `test/sweep/a-parked-pr-remedy-that-changes-nothing-is-not-taken-again-at-the-same-head.test.ts`: row, light
+- `test/sweep/a-parked-pr-whose-verdict-was-delivered-is-not-handed-back-to-review.test.ts`: facts, f
+- `test/sweep/a-pass-reruns-a-runs-failed-checks-together-not-one-cycle-each.test.ts`: pr, f
+- `test/sweep/a-passed-review-carries-over-a-clean-merge-of-main.test.ts`: mode, built
+- `test/sweep/a-pending-plan-filing-review-is-not-charged-a-full-review.test.ts`: filing, plan
+- `test/sweep/a-per-pr-fix-hold-stops-fix-dispatch.test.ts`: released
+- `test/sweep/a-posted-gate-that-reads-cancelled-is-folded-into-its-producers-one-retry.test.ts`: rollup, result
+- `test/sweep/a-proof-inconclusive-twice-at-one-input-holds-instead-of-re-running.test.ts`: rows
+- `test/sweep/a-pull-request-next-in-line-takes-main-in-before-its-review.test.ts`: ruling
+- `test/sweep/a-pull-request-that-needs-operator-input-is-never-parked.test.ts`: legacy, w, row (+6)
+- `test/sweep/a-re-review-yields-only-to-a-build-that-is-waiting-on-memory.test.ts`: read, pending, lane (+1)
+- `test/sweep/a-ready-plan-pr-merges-in-the-light-pass-that-finds-it.test.ts`: refused, ready, f (+1)
+- `test/sweep/a-rebuild-another-pass-is-filing-is-not-filed-twice.test.ts`: next, out
+- `test/sweep/a-rebuild-close-is-fenced-at-the-judged-head.test.ts`: w
+- `test/sweep/a-red-pr-whose-fix-rung-stands-down-is-not-refreshed-again.test.ts`: b
+- `test/sweep/a-red-security-policy-status-names-its-own-verdict.test.ts`: description
+- `test/sweep/a-refill-held-at-bound-zero-writes-a-row-and-retries-on-any-lane.test.ts`: snapshot
+- `test/sweep/a-refresh-of-a-pr-whose-head-branch-is-gone-stands-down.test.ts`: pr, h, full (+1)
+- `test/sweep/a-refresh-skipped-for-running-ci-is-taken-when-that-ci-ends.test.ts`: b
+- `test/sweep/a-refreshed-head-whose-ci-is-running-has-started.test.ts`: shard, runs, built (+1)
+- `test/sweep/a-refused-review-post-on-a-github-success-escalates-once-instead-of-re-arming.test.ts`: r, summary
+- `test/sweep/a-repeated-refusal-tries-the-judges-new-approach-once.test.ts`: run
+- `test/sweep/a-required-set-holding-only-the-review-judges-the-reported-checks.test.ts`: rollup
+- `test/sweep/a-resequence-close-holds-a-pr-whose-dependency-has-an-open-pr.test.ts`: projected, pass
+- `test/sweep/a-reserved-review-is-not-counted-in-its-cpu-phase-before-it-starts.test.ts`: g, row
+- `test/sweep/a-reserved-review-records-where-its-start-waited.test.ts`: row
+- `test/sweep/a-reused-rebuild-finishes-a-dead-pass-rebuild-claim.test.ts`: out, before
+- `test/sweep/a-review-admission-row-records-its-wait.test.ts`: row
+- `test/sweep/a-review-is-not-admitted-onto-a-branch-a-live-fix-round-holds.test.ts`: w
+- `test/sweep/a-review-of-a-closed-pull-request-gives-its-lane-back-at-the-next-pass.test.ts`: aborted, next
+- `test/sweep/a-review-of-a-head-its-open-pull-request-left-is-stopped.test.ts`: work, review, lane
+- `test/sweep/a-review-pass-that-found-the-lane-full-starts-its-next-review-when-any-slot-frees.test.ts`: h, pass, cost (+1)
+- `test/sweep/a-review-picked-by-a-light-pass-is-never-passed-over-at-start-by-a-later-pick.test.ts`: g, walk, again
+- `test/sweep/a-review-recorded-delivered-behind-a-pending-status-is-acted-on.test.ts`: disposed, f
+- `test/sweep/a-review-scope-refusal-the-ops-record-already-declares-brings-main-into-its-pull-request.test.ts`: posted, view
+- `test/sweep/a-review-slot-is-charged-when-the-review-starts.test.ts`: g, h, refills
+- `test/sweep/a-review-the-ledger-holds-counts-when-the-pr-list-is-older.test.ts`: disposed
+- `test/sweep/a-review-waits-at-most-five-minutes-for-its-heads-refresh-ask.test.ts`: d
+- `test/sweep/a-review-width-earns-the-host-budget.test.ts`: result
+- `test/sweep/a-reviewer-code-requeue-posts-its-pending-only-when-its-review-is-admitted.test.ts`: summary
+- `test/sweep/a-reviewer-code-requeue-posts-pending-only-on-a-pass-that-admits-its-review.test.ts`: row, admitted, p
+- `test/sweep/a-rule-suite-red-naming-a-pr-added-path-skips-the-main-probe.test.ts`: pass
+- `test/sweep/a-second-fix-is-admitted-at-its-typical-size-when-live-fixes-measured-residency-leaves-room.test.ts`: c
+- `test/sweep/a-security-policy-status-left-pending-after-codeql-completed-re-runs-the-producer.test.ts`: h, result, first (+1)
+- `test/sweep/a-shadow-instance-arms-and-merges-nothing-on-any-lane.test.ts`: outcome, refused, result
+- `test/sweep/a-shadow-instance-still-reviews-its-repository-s-pull-requests.test.ts`: shadow
+- `test/sweep/a-short-lived-run-child-reads-the-triage-evidence-slice-once.test.ts`: data, reader, daemon (+3)
+- `test/sweep/a-split-keeps-the-invariant-proof-in-its-task.test.ts`: held, text, w (+5)
+- `test/sweep/a-split-or-rebuild-refused-on-the-same-input-is-not-tried-again.test.ts`: next, id, refused (+5)
+- `test/sweep/a-stalled-detached-action-fails-one-drain-and-frees-the-rest.test.ts`: drained
+- `test/sweep/a-stalled-pr-held-by-the-risk-judge-names-that-hold.test.ts`: f
+- `test/sweep/a-stand-down-hold-opens-no-needs-human-issue.test.ts`: f
+- `test/sweep/a-stood-down-repair-is-not-re-dispatched-on-the-same-head.test.ts`: repo, trailered, f (+3)
+- `test/sweep/a-stuck-review-of-a-closed-pull-request-is-reclaimed.test.ts`: first, held
+- `test/sweep/a-sweep-disposition-row-names-the-age-of-the-open-pr-list-it-was-decided.test.ts`: row, published, hook
+- `test/sweep/a-sweep-fix-dispatch-carries-the-context-digest-of-its-ops-task.test.ts`: contextDigest, f, envelope
+- `test/sweep/a-sweep-fix-round-adopts-a-moved-head.test.ts`: d, outcome
+- `test/sweep/a-sweep-skips-check-reads-for-a-head-no-webhook-named.test.ts`: heads, path, gh (+1)
+- `test/sweep/a-warm-terminal-head-check-reads-no-rotation-bytes.test.ts`: bad, expected, before (+2)
+- `test/sweep/after-six-fix-rounds-the-loop-decision-takes-its-remedy.test.ts`: w
+- `test/sweep/an-aborted-review-whose-head-left-the-open-list-is-released.test.ts`: stuck, next, old (+3)
+- `test/sweep/an-acceptance-gate-refusal-is-routed-by-its-refusal-class.test.ts`: pr, fleet
+- `test/sweep/an-exhausted-plan-round-is-closed-and-rebuilt.test.ts`: legacy, rows, w (+1)
+- `test/sweep/an-exhausted-stall-whose-parked-remedy-is-fix-on-pr-asks-a-person-once.test.ts`: rows, w
+- `test/sweep/an-idle-light-pass-decides-from-the-tick-reads-open-pr-views.test.ts`: published, serve, served (+5)
+- `test/sweep/an-older-pr-on-a-new-head-queues-behind-an-earlier-eligible-input.test.ts`: older, newer, refixed
+- `test/sweep/an-orphaned-review-claim-is-released-from-its-last-heartbeat.test.ts`: runId, row, unbeaten (+6)
+- `test/sweep/an-unanswered-fix-escalation-is-rebuilt-after-its-slo.test.ts`: f, notes
+- `test/sweep/an-unreadable-verdict-history-never-arms.test.ts`: absent
+- `test/sweep/arm-evidence-reads-every-page-of-check-runs.test.ts`: r
+- `test/sweep/cancelled-coverage-shards-re-run-before-any-fix-round.test.ts`: row
+- `test/sweep/commit-status-description-is-named-in-the-no-job-id-escalation.test.ts`: description, body
+- `test/sweep/compress-src-lib-sweep-ts.test.ts`: source, before, emit
+- `test/sweep/dep-review-incomplete-outcome.test.ts`: f
+- `test/sweep/finished-workflow-runs-with-no-unfinished-job-are-not-read.test.ts`: finished
+- `test/sweep/fix-lane-armed-idle-armed-idle-merge-review-success-required-checks-green-arm.test.ts`: result
+- `test/sweep/fix-lane-escalated-none-fix-needs-design-at-this-exact-head-auth.test.ts`: rows, f
+- `test/sweep/flow-armed-idle-review-success-required-checks-green.test.ts`: h
+- `test/sweep/flow-awaiting-ci-checks-and-review-unread-this-pass-rollup-read-failed.test.ts`: run
+- `test/sweep/flow-awaiting-ci-checks-pending-24m-60m-ceiling.test.ts`: run
+- `test/sweep/flow-awaiting-review-checks-green-the-pending-review-s-claim-is-orphaned-heartbeat-si.test.ts`: pr, rows
+- `test/sweep/flow-awaiting-review-parked-pr-remedy-fix-on-pr-task-nothing-is-unmet-and-nothing-is-.test.ts`: f
+- `test/sweep/flow-plan-proof-unrunnable-plan-only-pr-is-red-on-proof-discrimination.test.ts`: r
+- `test/sweep/flow-review-failed-empty-diff-supersession.test.ts`: prs
+- `test/sweep/flow-review-failed-n-unmet-criterion.test.ts`: clock, seed
+- `test/sweep/host-gap-pacing-counts-admitted-review-attempts.test.ts`: rows, facts, input (+2)
+- `test/sweep/json-fixture-stamps-age-against-sweep-stale-days.test.ts`: code, result, tree
+- `test/sweep/one-stalled-pr-keeps-one-needs-human-question.test.ts`: reason
+- `test/sweep/one-stalled-pr-keeps-one-stall-question-across-heads-and-blockers.test.ts`: issue, reason, f
+- `test/sweep/pull-requests-stuck-for-one-cause-share-one-escalation.test.ts`: joined, f
+- `test/sweep/scout-sweep-fix-child-refused.test.ts`: child
+- `test/sweep/sweep-summary-counts-the-heads-in-view.test.ts`: path, unused
+- `test/sweep/the-early-review-batch-splits-in-eligibility-order.test.ts`: deps, early
+- `test/sweep/the-open-pr-views-phase-finishes-in-under-a-minute.test.ts`: before, b
+- `test/sweep/the-stall-backstop-re-arms-when-no-new-fix-round-has-started.test.ts`: held, f
+- `test/sweep/the-sweep-does-not-update-a-branch-a-live-fix-round-holds.test.ts`: w
+- `test/sweep/the-sweep-reads-its-fix-round-history-without-blocking-the-loop.test.ts`: ledger
+- `test/sweep/the-three-light-pass-sweep-suites-pass-seven-days-from-now.test.ts`: child
+- `test/sync-freshness-exempt.test.ts`: r
+- `test/synthesis-rungs-ride-their-own-mount.test.ts`: m, bad, efforts
+- `test/synthetic-tasks-are-mined-from-merged-history.test.ts`: report
+- `test/tailnet-identity-scope.test.ts`: server, port, res (+1)
+- `test/task-case-file.test.ts`: result
+- `test/task-linter.test.ts`: t, v, res (+9)
+- `test/terminal-run-pinned-job-requeue.test.ts`: before, path, obs (+2)
+- `test/terminal-run-pins-a-job-non-terminal.test.ts`: reason, pr, result (+4)
+- `test/test-slot-file-safety.test.ts`: previous
+- `test/test-slot-parent-policy.test.ts`: lease, dir, child
+- `test/test-slot-private-launch.test.ts`: result, calls
+- `test/the-act-time-head-guard-shares-the-dispositions-live-read.test.ts`: f, disposed
+- `test/the-affected-suite-reach-ratchet.test.ts`: previous, base, path (+4)
+- `test/the-affected-suite-selector-runs-in-shadow.test.ts`: files, input, selection (+15)
+- `test/the-agent-history-reclaim-never-removes-a-login-or-config-file.test.ts`: run
+- `test/the-agent-view-legacy-side-reads-no-ledger.test.ts`: res
+- `test/the-app-token-refresh-survives-a-stalled-daemon-loop.test.ts`: ok, clock, promise (+4)
+- `test/the-async-arm-path-reads-github-off-the-loop.test.ts`: value, expected
+- `test/the-automatic-branch-reap-reads-merge-credit-off-the-loop.test.ts`: fixture, counts
+- `test/the-azure-janitor-reclaims-agent-worktrees-codex-logs-and-scratch.test.ts`: r, unpublished, recent (+4)
+- `test/the-backlog-gardener-reads-a-fractional-priority-as-declared.test.ts`: f
+- `test/the-backlog-gardener-reads-only-the-ledger-steps-its-shards-cite.test.ts`: f
+- `test/the-backlog-gardener-stops-re-placing-one-task.test.ts`: now, f, spec
+- `test/the-band-replay-judges-a-re-draft-that-never-got-an-outcome.test.ts`: f, pass
+- `test/the-band-replay-re-offers-what-a-lint-change-clears.test.ts`: f, first, second (+3)
+- `test/the-beat-answers-its-ledger-questions-in-one-pass.test.ts`: fixture, beat
+- `test/the-beat-publishes-the-scratch-filesystems-free-space.test.ts`: beat
+- `test/the-beat-reports-whether-the-fleet-builds.test.ts`: p, stalled
+- `test/the-benchmark-cohort-runs-only-when-its-inputs-changed.test.ts`: now, hooks, result
+- `test/the-blocked-resting-state-has-many-producers.test.ts`: surfaces, census, ids
+- `test/the-board-oracle-audits-a-rotating-slice.test.ts`: rows, board, result (+3)
+- `test/the-board-projection-holds-per-key-state-not-history.test.ts`: pr, kept, every (+14)
+- `test/the-board-review-check-reuses-the-tick-projection.test.ts`: hooks
+- `test/the-board-verb-distinguishes-empty-from-unreadable.test.ts`: board, code
+- `test/the-boards-blocked-pr-section-derives-only-what-it-reads.test.ts`: narrow
+- `test/the-body-repair-rung-ships-proofs-it-never-ran.test.ts`: criteria, d, execProof
+- `test/the-boot-sweep-and-content-landings-await-their-preflight.test.ts`: root
+- `test/the-branch-reaper-scans-every-name-in-one-pcre-pass.test.ts`: named
+- `test/the-breaker-counts-only-runs-that-could-have-opened-a-pr.test.ts`: rows, detail
+- `test/the-browser-preflight-gates-on-dialect-not-on-need.test.ts`: outcome, cwd, result
+- `test/the-build-prompt-names-what-the-harness-admits-outside-files.test.ts`: diff, verdict
+- `test/the-cadence-fallback-does-not-over-report.test.ts`: docket, misjudged
+- `test/the-caller-sweep-stops-at-one-hop.test.ts`: srcTree, report, r
+- `test/the-capacity-decision-charges-the-daemons-typical-growth.test.ts`: text, rows
+- `test/the-capacity-read-cannot-say-which-account-it-measured.test.ts`: RESET, before, after
+- `test/the-cash-ladder-retires-its-predecessor.test.ts`: cash
+- `test/the-cash-ladder-takes-a-successor-once-it-is-ready.test.ts`: ready
+- `test/the-cash-ladder-walks-past-a-deployment-it-cannot-use.test.ts`: sel
+- `test/the-census-bound-ejects-the-suites-it-admitted.test.ts`: r
+- `test/the-census-map-names-four-suites-and-no-verb-reads-it.test.ts`: suites, report, r
+- `test/the-census-precheck-runs-the-source-text-censuses-a-diff-joins.test.ts`: repo, result
+- `test/the-census-watches-its-own-base.test.ts`: code
+- `test/the-changed-files-block-has-no-production-caller.test.ts`: from, to, region (+2)
+- `test/the-ci-fix-arm-acts-on-its-fresh-rollup-not-the-pass-snapshot.test.ts`: result, pr
+- `test/the-ci-friction-gardener-reads-only-the-ledger-steps-it-prices.test.ts`: fixture, filtered
+- `test/the-ci-friction-hand-fix-read-pages-only-what-changed.test.ts`: github, result
+- `test/the-ci-gate-does-not-hold-a-runner.test.ts`: green, red
+- `test/the-ci-gate-timeout-names-the-checks-that-never-started.test.ts`: path
+- `test/the-ci-judge-reads-its-floor-off-the-daemon-loop.test.ts`: repo, ports, floor (+1)
+- `test/the-ci-judges-floor-reads-its-suites-off-the-loop.test.ts`: repo, reasons
+- `test/the-ci-learning-cadence-row-carries-its-landing-git-meter.test.ts`: deps, result
+- `test/the-ci-learning-landing-fetches-origin-off-the-daemon-loop.test.ts`: marks, result, f (+1)
+- `test/the-ci-learning-landing-runs-its-plan-pr-preflight-off-the-daemon-loop.test.ts`: result, f
+- `test/the-citation-miner-has-a-producer.test.ts`: text, result, evidence (+3)
+- `test/the-clock-sweep-walks-nested-tests.test.ts`: stale, code
+- `test/the-codeql-blocker-repair-records-a-detached-dispatch-that-fails.test.ts`: waiting, next
+- `test/the-cohort-pass-is-paced-by-its-inputs-not-a-fixed-floor.test.ts`: hooks, f, boot (+1)
+- `test/the-commit-trailer-index-reads-a-history-past-16-mib.test.ts`: repo
+- `test/the-config-garden-step-check-makes-one-inventory-at-a-time.test.ts`: without
+- `test/the-config-gardener-reads-only-the-ledger-steps-it-prices.test.ts`: filtered, unfiltered
+- `test/the-console-can-see-approvals-and-step-ups.test.ts`: response, snapshot
+- `test/the-console-does-not-serve-whatever-the-daemon-checked-out.test.ts`: result
+- `test/the-content-landings-read-identity-and-acknowledge-off-the-loop.test.ts`: f
+- `test/the-contradictory-disposition-escalates-once-per-head.test.ts`: i
+- `test/the-cost-anomaly-sentinel-re-reports-the-same-finding-forever.test.ts`: lines, pass2, rows (+1)
+- `test/the-coverage-child-retains-only-its-byte-budget.test.ts`: result
+- `test/the-coverage-duration-adopter-refuses-an-outlier-its-history-contradicts.test.ts`: folded
+- `test/the-coverage-nightly-summary-reaches-the-ledger.test.ts`: opts, result, github (+1)
+- `test/the-coverage-precheck-asks-the-diffs-own-suites-first.test.ts`: result, repo
+- `test/the-coverage-precheck-runs-the-worker-s-suites-in-the-proof-sandbox.test.ts`: f
+- `test/the-daemon-footprint-outlives-rotation-and-restart.test.ts`: growth
+- `test/the-daemon-freshness-reads-never-block-the-loop.test.ts`: reads, summary, reading (+1)
+- `test/the-daemon-heartbeat-names-its-worker-thread-heaps.test.ts`: stuck, readings, row (+7)
+- `test/the-daemon-holds-one-parsed-plan.test.ts`: f, readers, runGit (+1)
+- `test/the-daemon-is-stale-only-when-its-own-closure-changed.test.ts`: tree, rows, read (+1)
+- `test/the-daemon-loop-lag-stays-bounded-through-a-cadence-phase.test.ts`: i
+- `test/the-daemon-loop-never-waits-on-a-network-read.test.ts`: sync, viaAsync, observed
+- `test/the-daemon-measures-and-offloads-its-spawn-cost.test.ts`: child, telemetry, lag (+5)
+- `test/the-daemon-names-what-holds-its-heap.test.ts`: i, stop, book (+7)
+- `test/the-daemon-reads-the-proposal-shards-off-the-loop.test.ts`: reader, population, before
+- `test/the-daemon-reclaims-its-own-slack-before-holding-dispatch.test.ts`: reclaimer, held, pressure (+2)
+- `test/the-daemon-reloads-its-plan-off-the-loop.test.ts`: expected, actual, runGit (+1)
+- `test/the-daemon-restarts-for-freshness-at-its-cheapest-moment.test.ts`: summary, daemon, nowMs
+- `test/the-daemons-heap-ceiling-is-learned-and-applied-at-boot.test.ts`: stateDir, file
+- `test/the-daemons-ledger-memos-hold-only-what-their-readers-use.test.ts`: fixture, plan, read (+2)
+- `test/the-day-cost-window-has-no-clock-seam.test.ts`: deferred
+- `test/the-defuse-lane-sees-a-wire-name-stamp.test.ts`: r, at, g (+2)
+- `test/the-deploy-tick-never-reports-health-it-did-not-measure.test.ts`: d
+- `test/the-deploy-tick-retries-a-ref-lock-race.test.ts`: deps
+- `test/the-deploy-tick-runs-current-deploy-code-without-tripping-its-guard.test.ts`: r
+- `test/the-dispatch-claim-runs-git-off-the-daemon-loop.test.ts`: work, reserver, hung (+3)
+- `test/the-dispatch-loop-is-never-told-the-window-closed.test.ts`: d, plan, root (+1)
+- `test/the-dispatch-memory-floor-reads-the-container-ceiling.test.ts`: held, unbounded
+- `test/the-doctrine-index-points-at-every-body.test.ts`: body
+- `test/the-draft-cap-is-a-batch-size-not-a-concurrency-limit.test.ts`: start, body
+- `test/the-draft-lane-routes-by-measured-clean-rate.test.ts`: random, stats, choice (+4)
+- `test/the-draft-lint-refuses-a-directory-as-a-files-entry.test.ts`: violations, violation
+- `test/the-drain-reads-the-ledger-once-per-pass.test.ts`: reads, gate
+- `test/the-duration-proposal-lands-instead-of-expiring.test.ts`: merged
+- `test/the-escalation-reply-route-skips-the-request-path-preflight.test.ts`: fx
+- `test/the-fast-gate-runs-the-self-path-proof-ratchet.test.ts`: result
+- `test/the-feedback-inbox-shows-a-queued-decision-until-it-lands.test.ts`: res, fx
+- `test/the-feedback-landing-preflight-runs-off-the-daemon-loop.test.ts`: result, f
+- `test/the-filing-protocol-is-generated.test.ts`: stub, dir, declined (+1)
+- `test/the-first-board-read-waits-for-the-first-mint.test.ts`: res, refresh
+- `test/the-fix-lane-feeds-its-refused-rounds-to-prompt-evolution.test.ts`: records, result, f (+1)
+- `test/the-fix-lane-gardener-prices-unseamed-catches-and-swapped-reds.test.ts`: inventory, spec
+- `test/the-fix-lane-gardener-survives-an-unreadable-ci-log.test.ts`: shim
+- `test/the-fix-progress-judge-sees-the-red-it-rules-on.test.ts`: input, result
+- `test/the-fix-round-merge-probe-typechecks-with-the-harness-s-own-tsc.test.ts`: fx, result
+- `test/the-fix-rung-reads-its-contract-at-the-pr-head.test.ts`: resolved, prompt, d (+2)
+- `test/the-fix-rung-strike-cap-does-not-bind.test.ts`: deps, target, staleView (+6)
+- `test/the-fix-rung-survives-an-exhausted-subscription.test.ts`: p, d
+- `test/the-fleet-cannot-tell-it-has-crossed-into-credits.test.ts`: snapshot
+- `test/the-fleet-compacts-its-own-ledger.test.ts`: d, p, rows
+- `test/the-fleet-reviews-plan-prs-on-a-console-product-repository.test.ts`: headSha
+- `test/the-fleet-state-deploy-reader-runs-its-git-off-the-loop.test.ts`: facts, deploy
+- `test/the-flow-gardener-counts-idle-reviews.test.ts`: rows
+- `test/the-flow-remedy-owner-search-attributes-a-blocker-by-its-owner.test.ts`: task
+- `test/the-followup-retirement-arm-has-a-call-site.test.ts`: outcomes
+- `test/the-freshness-assessment-runs-its-local-git-off-the-loop.test.ts`: command, failure, timer (+1)
+- `test/the-freshness-drains-sync-spawns-run-off-the-loop.test.ts`: result, summary, shim (+3)
+- `test/the-frontier-panel-names-every-filter-reason.test.ts`: plan, t
+- `test/the-full-pass-admits-reviews-under-the-same-width-the-light-pass-respects.test.ts`: h, fullPass
+- `test/the-full-pass-builds-its-snapshot-in-minutes.test.ts`: disposed, rows, row
+- `test/the-full-sweep-bound-is-learned-from-passes-that-completed.test.ts`: summary
+- `test/the-gate-admission-population-is-checked-from-one-scan.test.ts`: i, report, member (+3)
+- `test/the-gate-fetches-the-base-it-diffs-against-by-name.test.ts`: ctx
+- `test/the-gateway-reads-current-code.test.ts`: gate, assess, reading (+11)
+- `test/the-gh-read-pacer-recovers-its-gap-in-proportion.test.ts`: i
+- `test/the-gh-shim-answers-its-routes-verbatim.test.ts`: value, shim, r (+1)
+- `test/the-git-leaf-check-sees-a-cwd-option-spawn.test.ts`: source
+- `test/the-git-reclaim-warns-when-its-target-has-a-live-sibling.test.ts`: dockerRoot, bin, r (+3)
+- `test/the-github-credential-resolver-names-every-source-it-tried.test.ts`: text, env
+- `test/the-glance-spend-is-summed-once-per-generation-and-window.test.ts`: expected, first
+- `test/the-golden-suite-has-every-piece-except-a-producer.test.ts`: code, rendered
+- `test/the-hand-run-census-names-the-verb-not-the-step.test.ts`: rows
+- `test/the-handed-off-head-risk-judge-never-holds-the-full-sweep.test.ts`: lines, pool, h (+1)
+- `test/the-harness-commits-a-workers-edits.test.ts`: result
+- `test/the-harness-pre-push-gate-runs-no-worktree-code.test.ts`: stderr
+- `test/the-headline-index-is-dark.test.ts`: policy, part
+- `test/the-headroom-card-sees-every-subscription.test.ts`: accounts, codex, week (+3)
+- `test/the-headroom-sweep-cannot-see-the-synthesis-rungs.test.ts`: records, sweep, classes (+2)
+- `test/the-heap-pressure-arm-ends-the-pass.test.ts`: summary
+- `test/the-heartbeat-measures-the-real-disk-consumers.test.ts`: result, beat, walks (+1)
+- `test/the-host-janitor-alarms-on-every-watched-filesystem.test.ts`: env, r
+- `test/the-host-keeps-the-nightly-test-impact-map.test.ts`: reader
+- `test/the-host-watchdog-acts-on-a-stalled-daemon.test.ts`: h
+- `test/the-hosts-own-node-follows-nvmrc.test.ts`: result
+- `test/the-house-rules-are-refused-at-the-floor.test.ts`: r
+- `test/the-hung-worker-check-counts-real-processes.test.ts`: line
+- `test/the-idle-account-counts-through-the-exit-and-the-gap.test.ts`: last, first
+- `test/the-image-drift-watchdog-watches-the-worker-sdk.test.ts`: behind, sha, deps
+- `test/the-implement-lane-s-model-lives-on-the-run-not-the-verdict-row.test.ts`: implement
+- `test/the-inbox-anchor-grep-runs-off-the-daemon-loop.test.ts`: run, failures, sync
+- `test/the-inbox-and-feedback-answer-one-page.test.ts`: res, page, first
+- `test/the-inbox-draft-hook-greps-anchors-off-the-loop.test.ts`: hook
+- `test/the-inbox-draft-lead-is-chosen-by-a-bake-off.test.ts`: rows, fixable
+- `test/the-inbox-gardener-admits-a-bounded-production-sized-registry.test.ts`: proposals, ports, f (+1)
+- `test/the-inbox-holds-only-what-needs-a-human.test.ts`: body
+- `test/the-inbox-lists-threads-that-need-the-operator-first.test.ts`: views
+- `test/the-inbox-resolves-its-anchors-in-one-git-grep-per-commit.test.ts`: repo, run, anchors (+2)
+- `test/the-installer-converges-the-session-slice-cap.test.ts`: install
+- `test/the-instances-share-one-host-memory-budget.test.ts`: p
+- `test/the-instrumented-suite-runs-nightly-on-main.test.ts`: found
+- `test/the-janitor-never-removes-a-clone-that-hosts-worktrees-or-unsaved-refs.test.ts`: r
+- `test/the-janitor-reaps-the-state-disks-ad-hoc-top-level.test.ts`: disk, r
+- `test/the-janitor-summary-never-reads-an-unknown-disk-as-empty.test.ts`: r
+- `test/the-judge-rewrites-a-verify-line-that-carries-a-comment.test.ts`: out
+- `test/the-knowledge-budget-measures-what-a-task-pays.test.ts`: p
+- `test/the-ledger-archive-is-compacted-never-truncated.test.ts`: sources, m, r (+1)
+- `test/the-ledger-rotates-at-a-steady-pace.test.ts`: n, result
+- `test/the-ledgers-retained-core-leaves-rotation-headroom.test.ts`: heads
+- `test/the-lifetime-judge-asks-once-per-changed-evidence.test.ts`: rows, f
+- `test/the-lifetime-sensor-counts-each-worker-attempt-once.test.ts`: history, audit, rows
+- `test/the-light-gates-share-one-runner.test.ts`: doc
+- `test/the-literal-masker-parses-a-nested-template-substitution.test.ts`: masked, text, source
+- `test/the-live-ledger-fallback-ignores-a-redirected-home.test.ts`: fixture, account
+- `test/the-local-coverage-gate-passes-vacuously-on-a-diff-it-failed-to-compute.test.ts`: real
+- `test/the-local-precheck-runs-the-git-leaf-suite-on-any-git-spawn.test.ts`: result
+- `test/the-mac-janitor-reclaims-idle-downloads-nested-in-codex-runs.test.ts`: fx
+- `test/the-mac-janitor-reclaims-regenerable-output-from-held-checkouts.test.ts`: fx, bare, work (+4)
+- `test/the-mac-reclaims-abandoned-test-fixture-repositories.test.ts`: r
+- `test/the-machine-judge-prior-learns-from-operator-rulings.test.ts`: f, row, plan (+3)
+- `test/the-machine-judge-rules-on-the-evidence-a-filing-carries.test.ts`: task, judged
+- `test/the-main-health-rung-reads-run-history-once-per-head.test.ts`: h, observed
+- `test/the-managed-checkout-refreshes-off-the-daemon-loop.test.ts`: out
+- `test/the-manual-reap-was-costed-against-a-population-that-tripled.test.ts`: exec, remoteNames, openPrHeads (+1)
+- `test/the-memory-budget-allows-one-tail-at-a-time.test.ts`: verdict
+- `test/the-memory-budget-claims-a-calibrated-joint-quantile.test.ts`: policy, text, start (+4)
+- `test/the-memory-budget-defers-only-on-what-its-signals-show.test.ts`: unread, churn
+- `test/the-memory-budget-treats-the-daemon-as-one-more-tail.test.ts`: entries, verdict, whole
+- `test/the-merge-base-tree-is-built-without-writing-the-common-dir.test.ts`: repo
+- `test/the-merge-queue-ejection-path-is-proven-across-real-sweep-passes.test.ts`: s, rearm, waiting
+- `test/the-merge-queue-runs-the-recorded-literal-gates.test.ts`: r, run, group
+- `test/the-merge-time-judge-counts-off-the-daemon-loop.test.ts`: direct, fx, judgement
+- `test/the-mint-blames-the-fleet-for-its-own-caller.test.ts`: line, code
+- `test/the-mint-prevents-an-id-collision-and-nothing-prevents-a-duplicate-surface.test.ts`: v, t, plan (+5)
+- `test/the-narrow-selection-names-only-source-symbols-and-real-imports.test.ts`: sel, diff, source
+- `test/the-needs-you-view-is-a-view-of-views.test.ts`: data, view, composed (+1)
+- `test/the-nightly-ratchet-never-runs-on-the-nights-it-is-needed.test.ts`: results, result
+- `test/the-now-and-feedback-views-read-the-landing-queue.test.ts`: bodies, w, all
+- `test/the-now-decisions-read-the-gate-ledger-once.test.ts`: view
+- `test/the-now-view-decisions-stage-reads-feedback-and-dependencies-once-per-change.test.ts`: f, dirBefore
+- `test/the-now-view-keeps-dispatch-telemetry-and-recent-run-evidence.test.ts`: rows, malformed
+- `test/the-object-reaper-counts-only-active-workers.test.ts`: inflight
+- `test/the-object-reaper-prunes-off-the-daemon-loop.test.ts`: store, inflight
+- `test/the-object-reaper-rung-runs.test.ts`: store, r, streakPath
+- `test/the-onboard-remote-read-awaits-its-git-child.test.ts`: target
+- `test/the-one-concern-arm-never-adopted-the-shared-table.test.ts`: r
+- `test/the-one-failure-corpus-with-a-fix-attached-is-never-mined.test.ts`: corpus, blind, repaired
+- `test/the-open-weight-unit-test-check-loads-the-suite-guards.test.ts`: argv
+- `test/the-open-weight-unit-test-check-runs-the-diffs-affected-suites.test.ts`: repo
+- `test/the-operator-checkout-stays-on-main.test.ts`: r
+- `test/the-operator-reaches-core-as-themselves.test.ts`: endpoint, server, res (+8)
+- `test/the-operator-reaches-the-fleet-over-mcp.test.ts`: repo, f
+- `test/the-orphan-sweep-never-kills-a-worker-of-a-run-this-daemon-is-running.test.ts`: report
+- `test/the-overseer-sees-every-garden-pass-and-a-stalled-ladder.test.ts`: h, at, ports (+1)
+- `test/the-pause-review-clock-runs-across-paused-ticks.test.ts`: pauseRows
+- `test/the-per-poll-feedback-landing-runs-git-off-the-loop.test.ts`: f, result, awaited
+- `test/the-per-poll-landing-awaits-its-local-git-verbs.test.ts`: f, sync, awaited (+2)
+- `test/the-plan-pr-shard-check-runs-with-the-setup-preload.test.ts`: repo
+- `test/the-pr-diff-reads-run-off-the-daemon-loop.test.ts`: gh
+- `test/the-pre-admission-freshness-check-starves-dispatch.test.ts`: s
+- `test/the-pre-push-gate-runs-the-branch-s-own-checks-in-the-proof-sandbox.test.ts`: f, result, run
+- `test/the-precheck-asks-the-census-suites-a-test-or-priced-step-moves.test.ts`: result
+- `test/the-prompt-manifest-reaches-a-reader.test.ts`: lines, s, out
+- `test/the-proof-gate-runs-at-home.test.ts`: proof, out
+- `test/the-psi-start-bound-is-learned-like-swap-in.test.ts`: w, outcome, s
+- `test/the-quiet-worker-bound-reads-its-slice-off-the-loop.test.ts`: a, b, fixture (+5)
+- `test/the-quotation-guard-covers-one-arm-of-four.test.ts`: body
+- `test/the-reader-agreement-check-parses-only-the-rows-its-figures-read.test.ts`: findings, options, read (+2)
+- `test/the-reader-agreement-check-projects-the-plan-off-the-loop.test.ts`: findings
+- `test/the-recent-feed-shows-merges-starts-and-reviews.test.ts`: feed, route
+- `test/the-registered-config-garden-isolates-its-mount-sweep.test.ts`: f, pass
+- `test/the-remaining-daemon-feedback-captures-stage-for-the-async-sweep.test.ts`: f, observed, result (+1)
+- `test/the-remaining-host-git-calls-into-a-worktree-go-through-the-leaf.test.ts`: dir, summary
+- `test/the-reservation-audit-reaps-only-its-orphaned-candidates.test.ts`: r, sha, pushes (+3)
+- `test/the-restart-drain-starts-when-the-restart-latches.test.ts`: h, completed, short (+2)
+- `test/the-restart-seam-adapts-to-its-host.test.ts`: b, r, first (+5)
+- `test/the-retro-and-auto-triage-reads-come-from-durable-digests.test.ts`: check, restarted, row
+- `test/the-retro-dedupe-set-is-bounded-by-the-retained-window.test.ts`: maxBytes, read, row (+2)
+- `test/the-retro-emits-closure-by-class-and-guard-fire-counts.test.ts`: rows, md
+- `test/the-retro-gather-parses-its-plan-once.test.ts`: errors, readSpy
+- `test/the-retro-preflight-names-the-suite-that-hung.test.ts`: c
+- `test/the-retro-preflight-takes-the-test-slot.test.ts`: fx, result, row
+- `test/the-retro-shipped-since-read-runs-off-the-loop.test.ts`: exec, github, root (+5)
+- `test/the-retro-trigger-reads-merged-commits-off-the-loop.test.ts`: decision, sync, viaAsync
+- `test/the-retro-writes-proposal-records.test.ts`: text
+- `test/the-retros-ledger-read-opens-every-rotation-forever.test.ts`: names, result
+- `test/the-revalidation-garden-never-closes-on-an-absence.test.ts`: issue, verdict
+- `test/the-revalidation-judge-sees-the-commits-that-name-an-issue.test.ts`: p
+- `test/the-review-failure-corpus-is-unmined.test.ts`: corpus
+- `test/the-review-holder-check-reads-the-whole-takeover-chain.test.ts`: sync, awaited, record
+- `test/the-review-lane-diverts-to-cash-under-a-squeeze.test.ts`: tools
+- `test/the-review-task-id-base-reads-run-off-the-daemon-loop.test.ts`: repo, diff
+- `test/the-reviewer-freshness-check-runs-its-git-off-the-daemon-loop.test.ts`: fx, direct
+- `test/the-reviewer-reads-a-sha-it-has-not-fetched.test.ts`: resolved
+- `test/the-risk-judge-reads-the-shard-it-judges.test.ts`: current
+- `test/the-rule-15-refusal-accuses-a-filing-of-tampering-and-names-no-remedy.test.ts`: result
+- `test/the-rule-checks-run-first.test.ts`: fakeRun, repo
+- `test/the-run-length-credential-gate-has-no-callers.test.ts`: expiresAt, result
+- `test/the-scarce-resource-is-the-window-not-the-notional-dollar.test.ts`: cheap, costly, dollarCheap (+1)
+- `test/the-scheduled-learning-rung-drafts-and-discards.test.ts`: run
+- `test/the-scope-time-shipped-check-has-a-positive-control.test.ts`: result
+- `test/the-scout-declares-the-writer-of-its-symptom.test.ts`: repo, task, spec (+2)
+- `test/the-secret-tripwire-fails-closed-and-detects-every-format.test.ts`: result, fx
+- `test/the-selector-gardener-counts-the-impact-arm.test.ts`: produced, report, missed (+1)
+- `test/the-selector-shadow-can-never-reach-ready-inside-a-60-run-window.test.ts`: log, root, deps (+12)
+- `test/the-selector-shadow-guard-reads-main-failures-in-production.test.ts`: h, reader
+- `test/the-served-model-is-not-the-model-that-was-requested.test.ts`: r
+- `test/the-slow-tier-runs-on-main.test.ts`: pr
+- `test/the-source-size-ratchet-writes-its-own-baseline-when-merely-run.test.ts`: result
+- `test/the-sre-lane-evaluates-fleet-flow-detectors.test.ts`: result, found, store (+1)
+- `test/the-sre-lane-files-incidents-off-the-daemon-loop.test.ts`: base, deps, second (+1)
+- `test/the-sre-lane-reads-its-ledger-rows-off-the-daemon-loop.test.ts`: t0, before, input (+5)
+- `test/the-sre-lanes-landed-entry-read-runs-its-git-off-the-daemon-loop.test.ts`: awaited
+- `test/the-status-board-reads-each-ledger-row-once.test.ts`: rows, lines, held (+1)
+- `test/the-step-cache-audit-rotates-over-the-cached-steps.test.ts`: planOnly, result, index (+2)
+- `test/the-strike-ladder-reads-a-heads-merge-base-once.test.ts`: f, other
+- `test/the-strike-ladder-reads-a-merge-base-and-climbs-past-a-conflict.test.ts`: f
+- `test/the-strike-schedule-follows-measured-pass-rates.test.ts`: rows, schedule
+- `test/the-sweep-fan-out-respects-the-host-budget.test.ts`: board
+- `test/the-sweep-never-acts-on-a-head-the-pr-has-left.test.ts`: f, summary
+- `test/the-sweep-never-sends-a-fix-worker-at-a-red-it-cannot-fix.test.ts`: r
+- `test/the-sweep-reads-a-glossed-diff-coverage-line.test.ts`: logTail, report
+- `test/the-sweep-reads-the-reviewers-own-summary.test.ts`: view
+- `test/the-sweep-runs-the-risk-judge-on-a-handed-off-head.test.ts`: h, decision, escalated
+- `test/the-sweep-verb-lives-in-its-own-module.test.ts`: effects, host, tick (+2)
+- `test/the-sweeps-arm-attempt-runs-its-plan-reads-off-the-loop.test.ts`: timer
+- `test/the-sweeps-plan-pr-preflight-runs-off-the-daemon-loop.test.ts`: repo, f
+- `test/the-sync-spawn-meter-names-its-caller-without-source-maps.test.ts`: out
+- `test/the-temp-sweep-cannot-see-the-debris-it-was-built-for.test.ts`: when, legacy
+- `test/the-test-gardener-adopts-the-coverage-duration-ledger.test.ts`: io, feed, again (+1)
+- `test/the-test-gardener-lands-once-a-day-and-a-flaky-file-comes-back.test.ts`: f
+- `test/the-test-slot-pool-is-sized-by-measured-capacity.test.ts`: opts, waits
+- `test/the-tier-2-shed-settles-free-memory-and-records-swap.test.ts`: reads, h, row (+1)
+- `test/the-top-of-tick-freshness-exit-precedes-every-dispatch.test.ts`: s
+- `test/the-tree-walk-recognizer-admits-by-what-a-suite-executes.test.ts`: text
+- `test/the-triage-claim-runs-git-off-the-daemon-loop.test.ts`: work, reserver, claim (+2)
+- `test/the-triage-evidence-reads-its-slice-off-the-loop.test.ts`: runtime, settings
+- `test/the-trial-deployment-is-the-cheaper-compliant-one.test.ts`: rows, row
+- `test/the-union-readers-scan-they-do-not-split.test.ts`: out
+- `test/the-update-branch-head-moved-and-up-to-date-rows-survive-rotation.test.ts`: missing
+- `test/the-usage-fallback-and-dispatch-live-state-reads-run-off-the-loop.test.ts`: snap, merged
+- `test/the-usage-probe-runs-no-process-report-on-the-daemon-loop.test.ts`: options
+- `test/the-usage-projection-shows-burn-and-routing.test.ts`: ts, week, fixture (+7)
+- `test/the-validity-share-reads-more-than-one-run.test.ts`: dates, result, ages (+1)
+- `test/the-verb-census-proves-it-can-see-its-own-corpus.test.ts`: declared, scanned
+- `test/the-verify-human-backlog-is-judged-on-a-cadence.test.ts`: result, first, second
+- `test/the-verify-human-queue-reads-credit-not-the-status-field.test.ts`: dependent, s
+- `test/the-watchdog-asks-the-live-edit-ladder.test.ts`: calls, r
+- `test/the-watchdog-counts-open-prs-from-the-full-pass.test.ts`: rows, reading, verdict
+- `test/the-watchdog-never-recycles-a-pass-in-flight.test.ts`: verdict, started
+- `test/the-watchdog-tick-skips-git-and-node-work-when-nothing-changed.test.ts`: calls, result, h
+- `test/the-wip-bound-follows-flow-stuck-prs-and-headroom.test.ts`: flow
+- `test/the-wired-queue-governor-tests-are-hermetic-off-linux.test.ts`: reads, gates
+- `test/the-worker-gets-the-headlines.test.ts`: withoutArg, withExplicitEmpty, parts (+2)
+- `test/the-worktree-reaper-sizes-lanes-off-the-daemon-loop.test.ts`: calls, summary
+- `test/three-lanes-start-within-one-window.test.ts`: forRepo, src
+- `test/three-retries-in-three-seconds-against-a-lockout.test.ts`: r
+- `test/three-unmeasured-preopen-gates-raise-a-host-alert.test.ts`: rows, n
+- `test/tier-invariant-evidence.test.ts`: gather, rendered
+- `test/tier.test.ts`: d
+- `test/token-authenticated-worker.test.ts`: err, expiry
+- `test/token-refresh-reason-provenance.test.ts`: promise, result, row (+1)
+- `test/trace.test.ts`: github, lines, runs (+7)
+- `test/trailer-credit-plan-only.test.ts`: proj, gh
+- `test/trailer-exemption-must-resolve.test.ts`: r
+- `test/trailer-multi-hit-preference.test.ts`: cands, files, r (+2)
+- `test/trailer-tiebreak-one-spelling.test.ts`: r, result, resolved
+- `test/triage-and-task-id-reservation-run-their-git-and-gh-off-the-daemon-loop.test.ts`: repo, fold, rows (+1)
+- `test/triage-shard-target.test.ts`: decision
+- `test/triage/a-cited-ops-path-is-not-checkable-while-the-ops-catalog-is-unreadable.test.ts`: sources
+- `test/triage/a-held-draft-reparks-its-inherited-ruling-before-an-id-is-reserved.test.ts`: text, w, result
+- `test/triage/a-machine-task-the-fleet-amended-after-its-approval-returns-to-the-judge.test.ts`: before
+- `test/triage/a-parked-ops-pr-reads-its-shard-at-the-bound-ops-commit.test.ts`: read, h
+- `test/triage/a-relint-refusal-on-unchanged-feedback-backs-off.test.ts`: rows
+- `test/triage/a-session-draft-is-filed-by-the-host-through-the-landing-bridge.test.ts`: f, g, h
+- `test/triage/every-machine-filer-refuses-a-promoted-check-when-it-writes.test.ts`: task, actions, text
+- `test/triage/fix-lane-no-edit-refusal-recovery.test.ts`: f
+- `test/triage/operator-releases-pin-the-approved-contract.test.ts`: task, report, machine (+3)
+- `test/triage/reviewer-follow-ups-are-triaged-in-one-weekly-run.test.ts`: marker, decision, f (+1)
+- `test/triage/scout-improvement-effects-repository-unavailable.test.ts`: scope
+- `test/triage/the-backstop-judges-path-classes-not-words.test.ts`: task
+- `test/triage/the-machine-judge-pacing-stamp-carries-the-ops-catalog-identity.test.ts`: original, legacy
+- `test/triage/the-risk-judge-re-asks-only-when-its-action-could-change.test.ts`: f
+- `test/triage/the-triage-citation-check-resolves-a-cited-ops-record-path.test.ts`: snapshot, evidence, referents (+1)
+- `test/triage/the-triage-citation-check-resolves-a-cited-task-id-in-both-catalogs.test.ts`: ops, evidence
+- `test/triage/triage-relint-verdictless-repair.test.ts`: result, refused
+- `test/tty-layer-and-status-board-rendering.test.ts`: model, text
+- `test/turn-budget-units.test.ts`: r, fields
+- `test/turn-efficiency.test.ts`: runs, table
+- `test/two-gates-demand-opposite-proof-dialects-for-a-new-module.test.ts`: v, declared
+- `test/two-instruments-over-one-resolver-agree.test.ts`: report
+- `test/two-janitor-passes-cannot-run-at-the-same-time.test.ts`: ready, started, exited (+2)
+- `test/two-plan-prs-from-one-base-cannot-merge-into-an-invalid-plan.test.ts`: result
+- `test/two-readers-cannot-disagree-about-one-sha.test.ts`: plan, planReader, bodyReader
+- `test/two-readers-of-one-fact-must-agree.test.ts`: result, row
+- `test/typed-judgment-prompt-contract.test.ts`: example
+- `test/un-crediting-a-task-today-means-editing-a-merged-pr-body.test.ts`: credited, overridden, loaded
+- `test/uncreditable-head-reason.test.ts`: extra
+- `test/uncredited-build-detection.test.ts`: g, proj, withPr (+3)
+- `test/unexecutable-proof-visibility.test.ts`: criterion, v, decision
+- `test/unparseable-verdict-third-state.test.ts`: outcome, spawn, judge (+3)
+- `test/unwired-export-advisory-section.test.ts`: out
+- `test/update-branch-stale-gate.test.ts`: target, staleGateWorkflowsByPr
+- `test/upstream-feedback-routing.test.ts`: gh, entry
+- `test/usage-probe-failure-logged.test.ts`: snap
+- `test/usage-probe-store.test.ts`: snap
+- `test/usage-reset-unrecognised.test.ts`: raw, lines
+- `test/verdict-calibration-indexes-commits-by-cited-task-once.test.ts`: fp
+- `test/view-etags-are-deterministic.test.ts`: clock, now, views (+3)
+- `test/view-events.test.ts`: events, res, rm (+2)
+- `test/view-shadow-persistence-is-incremental.test.ts`: store, holder, f (+2)
+- `test/view-shadow-stops-its-workers-before-cleanup.test.ts`: notes
+- `test/views-from-the-read-model.test.ts`: stateDir, server, url (+1)
+- `test/w1-t187-derive-status-standalone.test.ts`: task
+- `test/w1-t187-invocation-count.test.ts`: counter, plan, byId
+- `test/w1-t370-ruling-content.test.ts`: h
+- `test/w1-t4025-adaptive-lifetime-dispatch-flow.test.ts`: summary, result, judge (+1)
+- `test/w1-t5308-a-long-lane-pool-never-starves-the-freshness-check.test.ts`: h
+- `test/w1-t5317-the-judge-lands-rulings-whose-pins-main-already-invalidated.test.ts`: shim, state
+- `test/wall-clock-due-rungs-do-not-wait-on-the-outer-cycle.test.ts`: daemon
+- `test/whole-author-runtime-plan.test.ts`: variants, now, original
+- `test/window-share-recommender-input.test.ts`: lines
+- `test/wipe-test-arm-isolation.test.ts`: decision, armA, armB (+1)
+- `test/wiring-ordering-behaviour.test.ts`: sha, h, semanticPass (+1)
+- `test/work-integrity-is-measured-per-model.test.ts`: pending, full
+- `test/worker-binary-pin.test.ts`: result
+- `test/worker-config-tends-itself.test.ts`: canary, c
+- `test/worker-containment.test.ts`: childPid, result, strayEnv (+3)
+- `test/worker-credential-expiry-margin.test.ts`: expiresAt, first, s1 (+3)
+- `test/worker-credential-preflight.test.ts`: home, v
+- `test/worker-grep-and-glob-stay-in-the-worktree.test.ts`: bare
+- `test/worker-home-heal-refuses-an-owner-login-older-than-the-cleared-store.test.ts`: owner
+- `test/worker-init-summary.test.ts`: result, summary
+- `test/worker-keychain-account.test.ts`: summary, s1, s2 (+1)
+- `test/worker-keychain-expiry.test.ts`: expiresAt, first, s1 (+6)
+- `test/worker-keychain.test.ts`: summary, plan, second (+1)
+- `test/worker-no-wait-contract.test.ts`: src
+- `test/worker-provider-and-doctor-git-calls-into-a-worktree-go-through-the-leaf.test.ts`: repo, marker
+- `test/worker-records-safeguard-refusal.test.ts`: r
+- `test/worker-settings-values.test.ts`: settings
+- `test/worker-smoke.test.ts`: v, config, smoke (+3)
+- `test/worker-stall-detector.test.ts`: now, lines, out (+1)
+- `test/worker-tool-lineage-joins.test.ts`: observer, first, options
+- `test/worker-tool-lineage-outcomes.test.ts`: observer, item
+- `test/worker/a-build-names-the-production-producer-of-every-input-its-tests-inject.test.ts`: repo, none
+- `test/worker/a-build-waits-out-the-checkout-lock-while-its-holder-works.test.ts`: lockPath, peer, out
+- `test/worker/a-build-without-its-data-stops-instead-of-inventing-it.test.ts`: verdict, seen, found
+- `test/worker/a-ci-log-fix-round-carries-the-same-head-review-findings.test.ts`: unmet
+- `test/worker/a-codex-worker-gets-the-headline-index-once.test.ts`: handoff
+- `test/worker/a-container-out-of-memory-event-takes-a-disposable-child-before-the-daemon.test.ts`: child, fx, own (+2)
+- `test/worker/a-fix-round-shows-a-red-security-policy-verdict-beside-its-no-log-cause.test.ts`: out
+- `test/worker/a-fix-worker-receives-the-head-task-amendment.test.ts`: result
+- `test/worker/a-harness-commit-that-changes-a-doc-carries-a-fresh-docs-index.test.ts`: repo
+- `test/worker/a-lost-run-child-ends-its-lane-not-the-daemon.test.ts`: summary
+- `test/worker/a-pass-posted-before-a-chosen-review-starts-is-kept.test.ts`: opts
+- `test/worker/a-prompt-only-codex-judge-denied-its-cwd-starts-in-its-worker-home.test.ts`: denies, moved
+- `test/worker/a-reviewer-whose-earlier-messages-were-reclaimed-keeps-its-verdict.test.ts`: result
+- `test/worker/a-waiting-build-hands-back-its-setup-data.test.ts`: shim, rows, github
+- `test/worker/a-worktree-a-live-process-is-working-in-is-never-reaped.test.ts`: summary, pids
+- `test/worker/a-worktree-costs-almost-nothing-on-apfs.test.ts`: dir, result
+- `test/worker/an-attempt-row-names-its-served-model-its-steps-and-its-uncached-tokens.test.ts`: codex
+- `test/worker/an-exited-worker-whose-output-never-closes-ends-its-run.test.ts`: queryFn, child
+- `test/worker/an-ops-task-recon-brief-carries-its-own-contract.test.ts`: contract
+- `test/worker/approve-and-review-start-from-the-prebuilt-entry.test.ts`: f, trees
+- `test/worker/check-body-coverage.test.ts`: host, prompt, fixture
+- `test/worker/check-gate-fix.test.ts`: fixable
+- `test/worker/run-task/a-composed-ops-task-keeps-its-inline-contract.test.ts`: result
+- `test/worker/run-task/a-declared-path-git-ignores-is-a-named-commit-refusal.test.ts`: result
+- `test/worker/run-task/a-fallback-row-with-no-worker-result-names-why-its-model-is-absent.test.ts`: row
+- `test/worker/run-task/a-hand-filing-follows-the-plan-destination.test.ts`: r, f
+- `test/worker/run-task/a-resumed-run-on-a-branch-ahead-of-main-has-its-edits-committed.test.ts`: run
+- `test/worker/run-task/an-ops-task-implement-brief-carries-its-own-contract.test.ts`: contract
+- `test/worker/run-task/compress-src-run-task-ts.test.ts`: original
+- `test/worker/run-task/fix-lane-commit-refused-non-test-paths-need-scope.test.ts`: paths
+- `test/worker/run-task/fix-lane-commit-refused-the-task-declares-no-files-so-there-is-no-surface-to-stage.test.ts`: repo, result
+- `test/worker/run-task/fix-rounds-carry-the-prs-own-remudero-task-trailer.test.ts`: done
+- `test/worker/run-task/plan-round-error-carries-its-round-id.test.ts`: result
+- `test/worker/run-task/rmd-approve-files-a-new-task-in-the-plan-destination.test.ts`: w, code
+- `test/worker/run-task/rmd-approve-mints-a-destination-task-id-from-the-public-main.test.ts`: w
+- `test/worker/run-task/rmd-planning-without-tsx-keeps-filing-gates.test.ts`: child, run
+- `test/worker/run-task/scout-reviewer-healed-tree-unavailable.test.ts`: f
+- `test/worker/run-task/the-architect-files-a-new-task-in-the-plan-destination.test.ts`: f, result, landed
+- `test/worker/run-task/the-lifetime-history-reads-each-rotated-ledger-file-once.test.ts`: first, second, third
+- `test/worker/run-task/the-sweep-recommender-loads-the-headroom-sweep-in-the-run-child.test.ts`: run
+- `test/worker/run-task/tracked-ignored-worker-edits.test.ts`: result
+- `test/worker/sandbox/a-capability-table-falls-back-to-the-core-install.test.ts`: root
+- `test/worker/sandbox/a-failing-isolation-probe-streak-raises-one-host-alert-naming-its-error.test.ts`: i
+- `test/worker/sandbox/a-proven-sandbox-check-ends-a-long-wait.test.ts`: due, after
+- `test/worker/sandbox/a-review-inside-the-daemon-is-charged-only-what-it-has-not-used-yet.test.ts`: held, host, first
+- `test/worker/sandbox/a-run-child-credential-socket-binds-under-a-long-run-dir.test.ts`: handle
+- `test/worker/sandbox/an-auto-shadow-pool-leaves-out-the-members-its-row-excludes.test.ts`: pool
+- `test/worker/sandbox/compress-src-lib-containment-ts.test.ts`: source, before
+- `test/worker/sandbox/the-isolation-probe-reads-its-counts-in-a-no-prompt-worker.test.ts`: blocked
+- `test/worker/sandbox/the-judge-corpora-replay-through-a-named-model-in-a-batch.test.ts`: body, lines, row (+1)
+- `test/worker/sandbox/the-orphan-sweep-reads-every-process-markers-without-one-ps-per-process.test.ts`: proc, state, report (+6)
+- `test/worker/scout-child-entry-store-build-failed.test.ts`: result
+- `test/worker/spawn/a-cash-deployment-routes-to-its-own-endpoint.test.ts`: mapped, unmapped, config (+1)
+- `test/worker/spawn/a-codex-run-whose-stream-completed-is-not-marked-incomplete-by-a-spilled-line.test.ts`: stdout, run, file (+3)
+- `test/worker/spawn/a-completed-openweight-request-settles-its-reservation.test.ts`: reservedAt, now, clock (+6)
+- `test/worker/spawn/a-deployment-learns-its-per-minute-token-ceiling.test.ts`: rows, result
+- `test/worker/spawn/a-live-sibling-containers-worktree-is-never-reaped.test.ts`: t, s
+- `test/worker/spawn/a-priced-cash-turn-settles-at-its-metered-usage.test.ts`: result, reservations
+- `test/worker/spawn/a-product-repo-plan-worker-never-gets-cores-node-modules.test.ts`: lane
+- `test/worker/spawn/a-reviewer-tool-call-that-re-runs-a-recorded-proof-is-its-own-kind.test.ts`: reviewer, plain
+- `test/worker/spawn/a-satellite-fix-worktree-links-its-own-dependency-tree.test.ts`: f, source
+- `test/worker/spawn/a-single-paid-cash-request-runs-outside-a-worker.test.ts`: outcome, clock, sent (+1)
+- `test/worker/spawn/a-worker-checkout-with-a-newer-routing-table-uses-the-install-roots.test.ts`: f, none
+- `test/worker/spawn/a-worker-error-result-is-never-recorded-as-a-success.test.ts`: r
+- `test/worker/spawn/a-worker-result-row-names-its-evidence-instead-of-copying-it.test.ts`: result
+- `test/worker/spawn/an-in-process-fix-start-rereads-the-fleet-hold.test.ts`: f
+- `test/worker/spawn/cash-bad-request-categories.test.ts`: result, response, body
+- `test/worker/spawn/cash-http-failures-retain-safe-evidence.test.ts`: calls, result, response (+2)
+- `test/worker/spawn/cash-rate-limit-accounting.test.ts`: existing
+- `test/worker/spawn/codex-credits-keep-codex-eligible-past-its-reserve.test.ts`: capacity, routed, policy (+4)
+- `test/worker/spawn/compress-src-lib-worker-home-ts.test.ts`: source, before
+- `test/worker/spawn/compress-src-lib-worker-provider-ts.test.ts`: actual, before, base (+2)
+- `test/worker/spawn/compress-src-lib-worker-ts.test.ts`: source, before
+- `test/worker/spawn/historical-src-lib-worker-ts.test.ts`: source, fingerprint
+- `test/worker/spawn/provider-safe-continuation.test.ts`: result, f
+- `test/worker/spawn/the-foundry-claude-tool-loop-caches-its-history.test.ts`: result
+- `test/worker/spawn/the-healed-reviewer-tree-is-removed-off-the-event-loop.test.ts`: path, f, pending
+- `test/worker/spawn/the-judge-corpora-replay-one-request-at-a-time.test.ts`: item, raw, w (+4)
+- `test/worker/spawn/three-open-weight-arms-are-priced-and-off-every-lead.test.ts`: body
+- `test/worker/spawn/worker-attribution-and-accounting-follow-actual-execution.test.ts`: evidence, partial, stream
+- `test/worker/the-heap-ceiling-gate-reuses-the-boot-s-run-child-evidence.test.ts`: gate
+- `test/worker/the-live-repetition-identity-canonicalises-a-file-tool-s-worktree-path-s.test.ts`: input
+- `test/worker/the-run-child-loads-the-headroom-sweep-through-tsx.test.ts`: run
+- `test/worker/the-source-copy-hides-itself-from-git-and-is-removed-with-its-worktree.test.ts`: lane
+- `test/workflow-guard-mutation-ratchet.test.ts`: code
+- `test/workflow-job-timeouts.test.ts`: raw, doc, timeoutMinutes
+- `test/workflows-are-mined-from-run-transcripts.test.ts`: records, steps
+- `test/workspace-usage.test.ts`: sample
+- `test/workstreams-view.test.ts`: at, body, f (+9)
+- `test/worktree-add-async.test.ts`: repo, worktree
+- `test/worktree-base-currency-healthy.test.ts`: repo
+- `test/worktree-config.test.ts`: repo
+- `test/worktree-creation-census.test.ts`: result
+- `test/worktree-reap-boot-nonblocking.test.ts`: out
+- `test/worktree-verb-containment.test.ts`: result
+- `test/write-tier-enforcement.test.ts`: res, body
+- `test/write-tier-low-path.test.ts`: res
+- `test/write-tier-middle-tier.test.ts`: res
+- `test/write-tier-second-factor.test.ts`: res, issued
+
+## Reproduce the count
+
+The population is exactly:
+
+```bash
+git ls-files -z -- test scripts | tr '\0' '\n' | grep -E '^(test/.*\.ts|scripts/.*\.mjs)$' | wc -l   # 7215
+```
+
+The redeclaration count over that population, using the scanner's own `classify`, `matchClose`,
+`splitTopLevelArgs` and declaration loop (a scratch copy with exports appended; nothing tracked is edited).
+It prints `{"listed":7215,"redeclared":5581,"touched":1649,"divergent":0}`:
+
+```bash
+REPO=$(git rev-parse --show-toplevel); W=$(mktemp -d)
+sed -e "s#\"\./lib/#\"file://$REPO/scripts/lib/#" "$REPO/scripts/tracked-source-write-check.mjs" > "$W/chk.mjs"
+cat >> "$W/chk.mjs" <<'EOF'
+export { classify, blankNonCode, matchClose, splitTopLevelArgs };
+export function declarationsOf(source) {
+  const declRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*/g;
+  const codeOnly = blankNonCode(source);
+  const byName = new Map();
+  let m;
+  while ((m = declRe.exec(codeOnly))) {
+    const rhs = parseExprUntilSemicolon(source, declRe.lastIndex).trim();
+    byName.set(m[1], [...(byName.get(m[1]) ?? []), rhs]);
+  }
+  return byName;
+}
+EOF
+cat > "$W/count.mjs" <<'EOF'
+import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { MUTATING_CALLS, targetCandidates, classify, blankNonCode, matchClose, splitTopLevelArgs, declarationsOf } from "./chk.mjs";
+const repo = process.argv[2];
+const listed = execFileSync("git", ["ls-files", "-z", "--", "test", "scripts"], { cwd: repo, encoding: "utf8", maxBuffer: 1 << 28 })
+  .split("\0").filter((f) => /^test\/.*\.ts$/.test(f) || /^scripts\/.*\.mjs$/.test(f));
+let redeclared = 0, touched = 0, divergent = 0;
+for (const file of listed) {
+  const source = readFileSync(`${repo}/${file}`, "utf8");
+  const codeOnly = blankNonCode(source);
+  const decls = declarationsOf(source);
+  const multi = new Map([...decls].filter(([, rhs]) => new Set(rhs).size > 1));
+  if (multi.size === 0) continue;
+  redeclared++;
+  const table = new Map([...decls].map(([name, rhs]) => [name, rhs.at(-1)])); // last declaration wins
+  let fileTouched = false, fileDivergent = false;
+  for (const call of MUTATING_CALLS) {
+    for (const hit of codeOnly.matchAll(new RegExp(`(?<![\\w$])${call}\\s*\\(`, "g"))) {
+      const open = hit.index + hit[0].length - 1;
+      const close = matchClose(source, open);
+      if (close === -1) continue;
+      const args = splitTopLevelArgs(source.slice(open + 1, close));
+      for (const { expr } of targetCandidates(call, args)) {
+        const looked = new Set(), spy = { get: (k) => (looked.add(k), table.get(k)) };
+        const verdict = classify(expr, spy);
+        const through = [...looked].filter((k) => multi.has(k));
+        if (through.length === 0) continue;
+        fileTouched = true;
+        for (const k of through) for (const rhs of new Set(multi.get(k))) {
+          if ((classify(expr, new Map(table).set(k, rhs)) === "trackedSrc") !== (verdict === "trackedSrc")) fileDivergent = true;
+        }
+      }
+    }
+  }
+  if (fileTouched) touched++;
+  if (fileDivergent) divergent++;
+}
+console.log(JSON.stringify({ listed: listed.length, redeclared, touched, divergent }));
+EOF
+node "$W/count.mjs" "$REPO"
+rm -rf "$W"
+```

@@ -1292,6 +1292,12 @@
       "grepHint": "Forensics: src/lib/tick-read-worker.ts"
     },
     {
+      "path": "docs/forensics/tracked-source-write-scope.md",
+      "title": "Is the tracked write guard too broad?",
+      "summary": "W1-T15711 asks whether `scripts/tracked-source-write-check.mjs` (W1-T2291) refuses more than it should.",
+      "grepHint": "Is the tracked write guard too broad?"
+    },
+    {
       "path": "docs/forensics/triage-incident-901cace1adefcf4b.md",
       "title": "Triage of incident-901cace1adefcf4b was decided twice: investigation (W1-T11812)",
       "summary": "Read-only investigation. Hypothesis under test: the first triage (#17389, \"already decided, no task\")",

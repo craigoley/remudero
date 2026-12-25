@@ -2071,15 +2071,25 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     suitePath("test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts"),
     suitePath("test/the-fleet-reviews-plan-prs-on-a-console-product-repository.test.ts"),
   ];
-  if (input.files.has(triageClaim)) {
+  // The src/ modules `suite` imports, and the src/ modules those import.
+  const twoSrcHops = (suite: string): Set<string> => {
     const hop = new Set<string>();
-    for (const first of directImports.get(triageClaim) ?? []) {
+    for (const first of directImports.get(suite) ?? []) {
       if (!first.startsWith("src/")) continue;
       hop.add(first);
       for (const second of directImports.get(first) ?? []) if (second.startsWith("src/")) hop.add(second);
     }
+    return hop;
+  };
+  if (input.files.has(triageClaim)) {
+    const hop = twoSrcHops(triageClaim);
     if (files.some((f) => hop.has(f) || triageClaimEdges.includes(f))) pathReaders.push(triageClaim);
   }
+  // W1-T17286: the diff-coverage strike suite was missed again after its narrow edge merged (#22714). Select it
+  // for the src/ modules it loads and their direct imports; its recorded edges stay in scripts/selector-edges/.
+  const coverageStrike = suitePath("test/a-diff-coverage-red-on-the-prs-own-lines-takes-a-strike-not-a-refresh.test.ts");
+  const coverageStrikeHop = twoSrcHops(coverageStrike);
+  if (files.some((f) => coverageStrikeHop.has(f))) pathReaders.push(coverageStrike);
   const moverRemoval = suitePath("test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts");
   const moverRemovalEdges = [
     "src/lib/ledger.ts",
