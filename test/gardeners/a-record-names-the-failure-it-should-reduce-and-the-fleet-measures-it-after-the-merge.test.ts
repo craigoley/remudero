@@ -42,6 +42,7 @@ function harness(t: TestContext, ledger: Row[], checks: Record<string, AfterChec
     credited: () => new Set(opts.credited ?? []),
     mergeLog: async () => Object.entries(merges).map(([id, when]) => `\x1e${when}\nfix: a thing\n\nRemudero-Task: ${id}\n\x1d\n\nsrc/lib/a.ts\n`).join(""),
     record: (step, fields) => void written.push({ step, ...fields }),
+    handoff: () => { throw new Error("a check for a rarer failure hands nothing over"); },
   });
   return { dir, at, written, merges, verdicts: () => written.filter((r) => r.step === AFTER_CHECK_VERDICT_STEP), scorecard: () => written.filter((r) => r.step === AFTER_CHECK_SCORECARD_STEP).at(-1)! };
 }
@@ -53,7 +54,7 @@ const byStep = (all: Row[]): StepHours => {
     const held = steps.get(String(row.step)) ?? new Map<number, number>();
     steps.set(String(row.step), held.set(hour, (held.get(hour) ?? 0) + 1));
   }
-  return { steps, matched: new Map(), unread: [] };
+  return { steps, matched: new Map(), appeared: new Map(), unread: [] };
 };
 const merged = (id: string, step = "build.refused", mergedMs: number | undefined = MERGED): MergedRecord => ({ id, mergedMs, check: { step } });
 

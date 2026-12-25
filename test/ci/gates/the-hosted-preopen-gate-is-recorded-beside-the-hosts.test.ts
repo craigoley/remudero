@@ -12,137 +12,19 @@ import { test } from "node:test";
 import { parse } from "yaml";
 
 import { hostedPreopenGateRun } from "#src/cli/commands/run-task-verb.js";
-import { CENSUS_COUNTS_STEP_JOB } from "#src/lib/ci-parity.js";
 import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import {
   HOSTED_GATE_ARTIFACT_MAX_BYTES, HOSTED_GATE_EVENT, HOSTED_GATE_REF_MAX_AGE_MS, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW,
-  findSecretInNewCommits, hostedGateLedgerFields, hostedGateTarget, leakGrepPatterns, startHostedGate, type HostedGatePorts, type HostedGateRun,
+  findSecretInNewCommits, hostedGateLedgerFields, hostedGateTarget, leakGrepPatterns, startHostedGate, type HostedGatePorts,
 } from "#src/lib/preopen-gate-hosted.js";
 import { classifyHostedGate, preopenGateLedgerFields, runPreopenGate, type GateRun, type PreopenGateOptions, type PreopenGateResult } from "#src/lib/preopen-gate.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import {
+  failedAt, HEAD, HOST_FAIL, HOST_PASS, hostedWorld, KEY, NOW, OTHER_HEAD, passed, storedZip, TARGET, zipOf, type Files, type World,
+} from "#test/helpers/hosted-gate-world.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-
-const NOW = 1_700_000_000_000;
-const HEAD = "a".repeat(40);
-const OTHER_HEAD = "b".repeat(40);
-const KEY = { tree: "c".repeat(40), head: HEAD, base: "d".repeat(40), recipe: "recipe" };
-const TARGET = { owner: "acme", repo: "core", branch: "run-W1-T1-1700000000000" };
-const at = (seconds: number) => new Date(NOW + seconds * 1000).toISOString();
-
-/** A zip whose members are stored, not compressed: the shape GitHub serves an artifact in, without its compression. */
-function storedZip(files: Record<string, string>): Buffer {
-  const locals: Buffer[] = [];
-  const centrals: Buffer[] = [];
-  let offset = 0;
-  for (const [name, text] of Object.entries(files)) {
-    const data = Buffer.from(text);
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0);
-    local.writeUInt32LE(data.length, 18);
-    local.writeUInt32LE(data.length, 22);
-    local.writeUInt16LE(name.length, 26);
-    const central = Buffer.alloc(46);
-    central.writeUInt32LE(0x02014b50, 0);
-    central.writeUInt32LE(data.length, 20);
-    central.writeUInt32LE(data.length, 24);
-    central.writeUInt16LE(name.length, 28);
-    central.writeUInt32LE(offset, 42);
-    locals.push(local, Buffer.from(name), data);
-    centrals.push(central, Buffer.from(name));
-    offset += 30 + name.length + data.length;
-  }
-  const directory = Buffer.concat(centrals);
-  const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(Object.keys(files).length, 8);
-  end.writeUInt16LE(Object.keys(files).length, 10);
-  end.writeUInt32LE(directory.length, 12);
-  end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...locals, directory, end]);
-}
-
-/** A light gate's step log: a plan, one phase, one fast job and the census counts, the named ones failing. */
-const stepRecords = (failed: string[] = []) => [
-  { plan: { phases: ["default", "fast"], fast_jobs: ["rule-checks"] } },
-  { phase: "default", ok: true, ms: 1 },
-  { job: "rule-checks", ok: !failed.includes("rule-checks"), ms: 2 },
-  { job: CENSUS_COUNTS_STEP_JOB, ok: true, ms: 3 },
-];
-
-interface Files { receipt: Record<string, unknown>; summary: Record<string, unknown>; steps: unknown[] }
-
-const passed = (gateId: string): Files => ({
-  receipt: { gate_id: gateId, head_sha: HEAD, exit_code: 0 },
-  summary: { ok: true, headSha: HEAD, finishedAt: at(200), durationMs: 90_000, steps: [{ name: "rule-checks", ok: true }] },
-  steps: stepRecords(),
-});
-const failedAt = (gateId: string): Files => ({
-  receipt: { gate_id: gateId, head_sha: HEAD, exit_code: 1 },
-  summary: { ok: false, headSha: HEAD, finishedAt: at(200), durationMs: 90_000, steps: [{ name: "rule-checks", ok: false, detail: "refused" }] },
-  steps: stepRecords(["rule-checks"]),
-});
-const zipOf = ({ receipt, summary, steps }: Files) =>
-  storedZip({ "receipt.json": JSON.stringify(receipt), "summary.json": JSON.stringify(summary), "steps.ndjson": steps.map((row) => JSON.stringify(row)).join("\n") });
-
-interface World {
-  ports?: Partial<HostedGatePorts>;
-  zip?: (gateId: string) => Buffer;
-  run?: Record<string, unknown>;
-  artifact?: Record<string, unknown>;
-  /** Refs another builder left on origin. */
-  leftRefs?: string[];
-}
-
-/** GitHub as the harness sees it: refs appear when pushed, and a run exists once its event was sent. */
-function hostedWorld(world: World = {}) {
-  const events: string[] = [];
-  const refs = new Set(world.leftRefs ?? []);
-  let gateId = "";
-  const ports: HostedGatePorts = {
-    findSecret: async () => undefined,
-    async push(refspecs) {
-      for (const spec of refspecs) {
-        const [source, ref] = spec.split(":") as [string, string];
-        events.push(source === "" ? `delete ${ref}` : `push ${source}`);
-        if (source === "") refs.delete(ref);
-        else {
-          refs.add(ref);
-          gateId = ref.slice(HOSTED_GATE_REF_PREFIX.length);
-        }
-      }
-    },
-    listRefs: async () => [...refs],
-    async sendEvent(payload) {
-      events.push(`event ${payload.head_sha} ${payload.head_branch}`);
-      assert.deepEqual(Object.keys(payload).sort(), ["gate_id", "head_branch", "head_sha"], "the event tells GitHub these three things and no more");
-      assert.equal(payload.gate_id, gateId, "the event names the ref that was pushed");
-    },
-    async readJson(args) {
-      const path = args[1]!;
-      events.push(`read ${path.split("/actions/")[1]!.split("?")[0]}`);
-      if (path.includes(`/workflows/${HOSTED_GATE_WORKFLOW}/runs`)) {
-        return { workflow_runs: [
-          { id: 1, display_title: "preopen-gate another", status: "completed" },
-          { id: 7, display_title: `preopen-gate ${gateId}`, status: "completed", conclusion: "success", created_at: at(0), ...world.run },
-        ] };
-      }
-      if (path.includes("/runs/7/jobs")) return { jobs: [{ started_at: at(12), completed_at: at(132) }] };
-      assert.match(path, /\/runs\/7\/artifacts/);
-      return { artifacts: [{ id: 9, name: `preopen-gate-${gateId}`, size_in_bytes: 900, expired: false, ...world.artifact }] };
-    },
-    async readZip(args) {
-      assert.match(args[1]!, /\/actions\/artifacts\/9\/zip$/);
-      return (world.zip ?? ((id: string) => zipOf(passed(id))))(gateId);
-    },
-    ...world.ports,
-  };
-  return { events, refs, gateId: () => gateId, run: { ...TARGET, ...ports } satisfies HostedGateRun };
-}
-
-const HOST_PASS: GateRun = { exitCode: 0, gateMode: "light", stepLog: stepRecords() };
-const HOST_FAIL: GateRun = { exitCode: 1, gateMode: "light", stepLog: stepRecords(["rule-checks"]), summary: { failedSteps: ["rule-checks"] } };
 
 function gateDeps(host: GateRun, extra: PreopenGateOptions = {}): PreopenGateOptions {
   return {

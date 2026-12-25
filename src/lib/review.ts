@@ -14430,12 +14430,14 @@ export function fetchPrLifecycle(
  *  the same fold, so a daemon review's lifecycle read before its status post leaves the loop free. */
 export async function fetchPrLifecycleAsync(
   prUrl: string,
-  fetch: (args: string[]) => Promise<unknown> = ghJsonAsync,
+  fetch: (args: string[], options: { fresh: true }) => Promise<unknown> = (args, options) => ghJsonAsync(args, undefined, undefined, options),
   engineRevision: string = REVIEW_ENGINE_REVISION,
 ): Promise<PrLifecycleState> {
   const target = prLifecycleUrlTarget(prUrl);
   if (!target) throw new Error(`fetchPrLifecycleAsync: cannot resolve owner/repo/number from ${JSON.stringify(prUrl)}`);
-  return prLifecycleFromRow(await fetch(singlePrRestArgs(target.owner, target.repo, target.number)) as RestPullRow, engineRevision);
+  // W1-T15602: this read gates a status post against the PR's CURRENT head+body, so it asks for revalidation: a
+  // broker-cached pre-edit body would hand the guard a stale digest and refuse a held pending post as stale.
+  return prLifecycleFromRow(await fetch(singlePrRestArgs(target.owner, target.repo, target.number), { fresh: true }) as RestPullRow, engineRevision);
 }
 
 function prLifecycleFromRow(row: RestPullRow, engineRevision: string): PrLifecycleState {

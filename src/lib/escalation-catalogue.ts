@@ -1,12 +1,12 @@
 import { DISK_FAIL_BYTES, DISK_WARN_BYTES, humanBytes } from "./doctor.js";
-import type { IdleReasonBucket } from "./drain.js";
+import type { DispatchFilterReason, IdleReasonBucket } from "./drain.js";
 import { ghRateLimitWindow, type GhRateLimitProvenance } from "./daemon-health.js";
 import { quantileOf } from "./daemon-memory-policy.js";
 import { ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
-import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
+import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, issueGatewayUnfiled, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
 import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./ledger.js";
 import type { ReplayStranded } from "./inbox-replay.js";
-import type { Task } from "./plan.js";
+import type { Plan, Task } from "./plan.js";
 import { DEFAULT_MAX_TASK_LIFETIME_DISPATCHES, readLedgerLines } from "./status.js";
 import type { EscalationTriageSlice, OpenPrView, PostReviewStallVerdict } from "./sweep.js";
 import { randomUUID } from "node:crypto";
@@ -2691,4 +2691,161 @@ export async function escalateSreLaneUnresolvedCleared(
     delivered,
     ...(failure ? { failure } : {}),
   });
+}
+
+/** W1-T18384: the ledger markers of the closed-dependency notice. The newest one without a `failure` is its state. */
+export const CLOSED_DEPENDENCY_ESCALATED_STEP = "dispatch.closed_dependency.escalated";
+export const CLOSED_DEPENDENCY_UPDATED_STEP = "dispatch.closed_dependency.updated";
+export const CLOSED_DEPENDENCY_CLEARED_STEP = "dispatch.closed_dependency.cleared";
+/** BACKSTOP: the wait before a failed read or write of the notice is tried again, so an outage costs one row an hour. */
+export const CLOSED_DEPENDENCY_RETRY_MS = 60 * 60_000;
+
+/** A queued task, and the closed task it waits on whose own pull request never merged. */
+export interface ClosedDependencyPair {
+  waiting: string;
+  closed: string;
+}
+
+/** W1-T18384: the pairs one whole selection pass found, read from its filter tallies. A retired dependency holds nothing. */
+export function closedDependencyPairs(plan: Plan, declined: Pick<Record<DispatchFilterReason, readonly string[]>,
+  "unmet-deps" | "status-done-without-credit">): ClosedDependencyPair[] {
+  const closed = new Set(declined["status-done-without-credit"].filter((id) => plan.byId.get(id)?.retirement === undefined));
+  return declined["unmet-deps"].flatMap((waiting) => {
+    const task = plan.byId.get(waiting);
+    return task?.status !== "queued" ? [] : task.depends_on.filter((id) => closed.has(id)).map((id) => ({ waiting, closed: id }));
+  });
+}
+
+export interface ClosedDependencyPass {
+  pairs: readonly ClosedDependencyPair[];
+  /** True for a task this pass could not judge: its merge credit or its catalog was not read. */
+  unread: (taskId: string) => boolean;
+}
+
+export interface ClosedDependencyNoticePorts {
+  /** Every row of the notice's own steps, archives included; a throw is a history that could not be read. */
+  readHistory: () => Promise<ReadonlyArray<Record<string, unknown>>>;
+  issues?: AsyncIssueGateway;
+}
+
+/** The pairs as the notice lists them: one line each, in an order the selector's own order cannot change. */
+const pairLines = (pairs: readonly ClosedDependencyPair[]): string[] =>
+  [...new Set(pairs.map(({ waiting, closed }) => `- ${waiting} waits on ${closed}`))].sort();
+
+function closedDependencyEscalation(pairs: readonly ClosedDependencyPair[], runId: string): Escalation {
+  const remove = "remove the dependency, if the work is on main";
+  return {
+    class: "BLOCKED", taskId: "daemon", runId,
+    // No count and no id: the title is what finds an open issue again when its ledger row was lost.
+    summary: "Queued tasks wait on closed tasks that never merged",
+    detail: "Each queued task below waits on a task whose record is closed, but GitHub shows no merged pull request of that " +
+      `closed task's own. Such a dependency never counts as met, so the queued task cannot start.\n\n${pairLines(pairs).join("\n")}\n\n` +
+      "This list is kept up to date. The issue closes itself when no queued task waits on such a task (W1-T18384).",
+    options: [
+      { label: remove, detail: "Take the closed task out of `depends_on` in the waiting task's record. The waiting task can then start." },
+      { label: "withdraw the waiting task", detail: "If the waiting task is no longer needed, retire its record as withdrawn." },
+    ],
+    recommendation: remove,
+    consequence: "The queued tasks listed here never start.",
+  };
+}
+
+/**
+ * W1-T18384: one open issue for the instance while a queued task waits on a closed task that never merged. Like the
+ * starved-queue notice it names task ids only and files where the instance's escalations go. State is the ledger's, so
+ * a restarted daemon writes nothing for a list it already reported.
+ *
+ * INVARIANT unread-is-not-gone: a pair with an unread task is never added, and never dropped once listed.
+ */
+export function createClosedDependencyNotice(
+  ctx: { repository: string; ledgerPath: string; clock?: Pick<Clock, "now"> },
+  ports: ClosedDependencyNoticePorts,
+) {
+  const [owner, repo] = ctx.repository.split("/") as [string, string];
+  const now = () => (ctx.clock ?? systemClock).now();
+  /** What the open notice lists; empty while none is open. */
+  let listed: readonly ClosedDependencyPair[] = [];
+  let issueUrl: string | null = null;
+  let loaded = false;
+  let retryAt = -Infinity;
+  let working: Promise<void> | undefined;
+
+  const load = async (): Promise<void> => {
+    for (const row of await ports.readHistory()) {
+      if (row.repository !== ctx.repository || !Array.isArray(row.pairs)) continue;
+      if (typeof row.failure === "string") {
+        retryAt = Number(row.at_ms) + CLOSED_DEPENDENCY_RETRY_MS;
+        continue;
+      }
+      listed = row.pairs as ClosedDependencyPair[];
+      issueUrl = typeof row.issue_url === "string" ? row.issue_url : null;
+      retryAt = -Infinity;
+    }
+    loaded = true;
+  };
+
+  /** Brings the issue to `next` and returns the issue it left. A throw is a delivery that failed. */
+  const deliver = async (next: readonly ClosedDependencyPair[], runId: string): Promise<{ url: string | null; unfiled?: string }> => {
+    const issues = ports.issues ?? ghIssueGatewayAsync(owner, repo);
+    if (next.length === 0) {
+      if (issueUrl !== null) {
+        if (!issues.closeWithComment) throw new Error("issue gateway cannot close issues");
+        await issues.closeWithComment(issueUrl, "No queued task waits on a closed task that never merged. Closing automatically (W1-T18384).");
+      }
+      return { url: issueUrl };
+    }
+    const notice = closedDependencyEscalation(next, runId);
+    if (issueUrl !== null) {
+      const url = issueUrl;
+      if (!issues.listOpen || (await issues.listOpen(NEEDS_HUMAN_LABEL)).some((issue) => issue.url === url)) {
+        if (!issues.editBody) throw new Error("issue gateway cannot edit issues");
+        await issues.editBody(url, renderIssueBody(notice));
+        return { url };
+      }
+      // A person closed it. A shorter list tells them nothing new; a new pair is raised again below.
+      const known = pairLines(listed);
+      if (pairLines(next).every((line) => known.includes(line))) return { url };
+    }
+    const unfiled = issueGatewayUnfiled(issues);
+    // No judge worker and no archive read for a class tier: shadow triage delivers whatever they answer.
+    const url = await tryEscalateAsync(notice, { issues, ledgerPath: ctx.ledgerPath, runId,
+      triage: { mode: "shadow", judge: undefined, evidence: () => ({ classTier: undefined }) } });
+    if (url === null && unfiled === undefined) throw new Error("issue delivery failed");
+    return { url, ...(unfiled === undefined ? {} : { unfiled }) };
+  };
+
+  const reconcile = async (pass: ClosedDependencyPass): Promise<void> => {
+    const at = now();
+    if (at < retryAt) return;
+    if (!loaded) {
+      try { await load(); }
+      catch (error) { retryAt = at + CLOSED_DEPENDENCY_RETRY_MS; throw error; }
+      if (at < retryAt) return;
+    }
+    const unread = ({ waiting, closed }: ClosedDependencyPair): boolean => pass.unread(waiting) || pass.unread(closed);
+    const next = [...pass.pairs.filter((pair) => !unread(pair)), ...listed.filter(unread)];
+    if (pairLines(next).join() === pairLines(listed).join()) return;
+    const runId = `DAEMON-closed-dependency-${at}`;
+    const step = next.length === 0 ? CLOSED_DEPENDENCY_CLEARED_STEP
+      : listed.length === 0 ? CLOSED_DEPENDENCY_ESCALATED_STEP : CLOSED_DEPENDENCY_UPDATED_STEP;
+    const row = { run_id: runId, task_id: "daemon", repository: ctx.repository, step, at_ms: at, pairs: next };
+    try {
+      const { url, unfiled } = await deliver(next, runId);
+      appendLedger(ctx.ledgerPath, { ...row, issue_url: url, delivered: url !== null, ...(unfiled === undefined ? {} : { unfiled }) });
+      listed = next;
+      issueUrl = next.length === 0 ? null : url;
+    } catch (error) {
+      // CANNOT-OBSERVE MEANS WAIT (W1-T130): the notice stays as it was, and the row says why.
+      retryAt = at + CLOSED_DEPENDENCY_RETRY_MS;
+      appendLedger(ctx.ledgerPath, { ...row, issue_url: issueUrl, delivered: false, failure: String((error as Error)?.message ?? error) });
+    }
+  };
+
+  return {
+    /** Brings the notice in line with one whole pass. A pass that ends while the last is still being written is skipped. */
+    observe: (pass: ClosedDependencyPass): Promise<void> | undefined =>
+      working ? undefined : working = reconcile(pass).finally(() => { working = undefined; }),
+    /** The write under way, if any. It never rejects. */
+    settled: (): Promise<void> | undefined => working?.catch(() => { /* deliberate: observe's caller reports the failure */ }),
+  };
 }

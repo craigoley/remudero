@@ -6,6 +6,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { makeTempDir } from "#src/lib/tmp.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 const NOW = Date.now();
 const URL = "https://github.com/craigoley/remudero/pull/19400";
@@ -20,6 +21,7 @@ async function run(over: Partial<OpenPrView>, state: "success" | "failure" = "su
     ts: new Date(NOW - 3_600_000).toISOString(), run_id: "review-original", task_id: "W1-T90535", step: "review.posted",
     state, pr_url: URL, head_sha: HEAD, review_input_digest: DIGEST, reviewer_code_sha: CODE,
   });
+  if (state === "failure") appendLedger(ledgerPath, spentRepairTurn({ run_id: "review-original", task_id: "W1-T90535", head_sha: HEAD }, 19400));
   const pr: OpenPrView = {
     prNumber: 19400, prUrl: URL, taskId: "W1-T90535", headSha: HEAD, reviewInputDigest: DIGEST, reviewState: state,
     checksState: "pending", redRequiredChecks: ["unit"], unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,

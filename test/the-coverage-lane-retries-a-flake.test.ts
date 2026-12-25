@@ -209,3 +209,9 @@ test("W1-T4398: a retry never changes the coverage figures", () => {
   assert.equal(coverageRetryInvocation("npm", ["test"], ["test/b.test.ts"]), null);
   assert.equal(coverageRetryInvocation("node", ["scripts/x.mjs"], ["test/b.test.ts"]), null);
 });
+
+test("a coverage retry does not hand its tests the shard's packed-coverage setting", () => {
+  // ci.yml sets it for the whole step. A test that runs this wrapper in a fixture failed every retry while it leaked.
+  const retry = coverageRetryInvocation("node", ["--test", "test/a.test.ts"], ["test/a.test.ts"], { RMD_COVERAGE_PACKED: "coverage/packed", KEEP: "1" });
+  assert.deepEqual(retry?.env, { KEEP: "1", NODE_V8_COVERAGE: "" });
+});

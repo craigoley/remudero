@@ -629,6 +629,27 @@ export interface SelectorEdge {
   recordedBy: string;
 }
 
+/** W1-T17397 — the first changed suite that imports, directly or transitively, a source file a recorded edge names. */
+function changedSuiteReachingEdge(
+  edges: readonly SelectorEdge[],
+  changed: readonly string[],
+  importers: ReadonlyMap<string, ReadonlySet<string>>,
+  suitePath: (cited: string) => string,
+): { suite: string; edge: string } | undefined {
+  const changedSuites = new Set(changed.filter((f) => SUITE.test(f)));
+  if (changedSuites.size === 0) return undefined;
+  for (const edge of edges) {
+    const start = suitePath(edge.path);
+    if (SUITE.test(start)) continue;
+    const seen = new Set([start]);
+    for (const file of seen) {
+      if (changedSuites.has(file)) return { suite: file, edge: edge.path };
+      for (const next of importers.get(file) ?? []) seen.add(next);
+    }
+  }
+  return undefined;
+}
+
 /** Every file of the directory but its README, so a misnamed or nested one is refused rather than ignored. */
 function isSelectorEdgeFile(path: string): boolean {
   return path.startsWith(`${SELECTOR_EDGES_DIR}/`) && path !== `${SELECTOR_EDGES_DIR}/README.md`;
@@ -1203,9 +1224,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   // W1-T17022: the recorded edges kept as data feed the same list as the blocks below.
   for (const { file, suite, edges } of recordedEdges) {
     const hit = edges.find((edge) => changedSet.has(suitePath(edge.path)));
-    if (hit === undefined && !changedSet.has(file)) continue;
+    // W1-T17397: a changed suite that reaches a recorded source edge shares that edge's coverage, so it selects the
+    // suite too, rather than needing its own filename recorded after each miss.
+    const sharing = hit === undefined && !changedSet.has(file) ? changedSuiteReachingEdge(edges, files, importers, suitePath) : undefined;
+    if (hit === undefined && sharing === undefined && !changedSet.has(file)) continue;
     pathReaders.push(suite);
-    pick(suite, hit === undefined ? `its edges changed in ${file}` : `recorded edge from ${hit.path} in ${file}`);
+    pick(suite, hit === undefined
+      ? sharing === undefined ? `its edges changed in ${file}` : `changed suite ${sharing.suite} reaches recorded edge ${sharing.edge} in ${file}`
+      : `recorded edge from ${hit.path} in ${file}`);
   }
   const edgesSuite = trackedSuite(SELECTOR_EDGES_SUITE);
   if (edgesSuite !== undefined && files.some(isSelectorEdgeFile)) pathReaders.push(edgesSuite);
@@ -1979,6 +2005,33 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(opsGateMover) && opsGateMoverEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(opsGateMover);
   }
+  // W1-T16730: keep the wall-clock child-timeout census selected for each recorded edge.
+  const wallClockChild = suitePath("test/no-daemon-loop-path-arms-a-wall-clock-child-timeout.test.ts");
+  const wallClockChildEdges = [
+    "scripts/write-only-ledger-step-baseline.json",
+    "src/cli/commands/fix.ts",
+    "src/cli/commands/run-task-verb.ts",
+    "src/run-task.ts",
+    "test/a-commit-names-the-assignment-that-wrote-it.test.ts",
+    "test/a-conflict-marker-never-reaches-a-commit.test.ts",
+    "test/a-fix-commit-cannot-land-on-a-moved-branch.test.ts",
+    "test/a-fix-round-may-add-its-own-registry-row.test.ts",
+    "test/a-merge-conflict-round-merges-the-current-main.test.ts",
+    "test/a-new-test-is-committed-through-the-subpath-alias.test.ts",
+    "test/a-round-that-changed-nothing-is-not-a-missing-commit-line.test.ts",
+    "test/a-worker-may-add-the-test-its-proof-names.test.ts",
+    "test/a-writer-that-cannot-resume-still-names-its-commit.test.ts",
+    "test/an-unresolved-conflict-outside-the-declared-paths-is-a-named-refusal.test.ts",
+    "test/harness-commit-refusal-retry.test.ts",
+    "test/retro-cash-divert.test.ts",
+    "test/review-provider-provenance.test.ts",
+    "test/the-harness-commits-for-a-worker-with-no-shell.test.ts",
+    "test/worker/a-harness-commit-that-changes-a-doc-carries-a-fresh-docs-index.test.ts",
+    "test/worker/run-task/a-fix-lane-commit-body-never-carries-an-over-long-line.test.ts",
+  ];
+  if (input.files.has(wallClockChild) && wallClockChildEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(wallClockChild);
+  }
   const moverRemoval = suitePath("test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts");
   const moverRemovalEdges = [
     "src/lib/ledger.ts",
@@ -2037,6 +2090,12 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(spawnGuard) && spawnGuardEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(spawnGuard);
+  }
+  // W1-T16905: a coverage shard missed the fix-arm learning suite on these recorded edges, which it does not import.
+  const fixArmsLearn = suitePath("test/fix-lane/fix-arms-learn-by-kind-of-red-round-and-pr.test.ts");
+  const fixArmsLearnEdges = ["src/lib/affected-suites.ts", suitePath("test/the-affected-suite-selector-runs-in-shadow.test.ts")];
+  if (input.files.has(fixArmsLearn) && fixArmsLearnEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(fixArmsLearn);
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");

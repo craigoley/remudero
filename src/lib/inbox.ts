@@ -14,7 +14,7 @@ import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
-import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
+import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "./task-linter.js";
 import { bestNearDuplicate, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
@@ -1403,6 +1403,7 @@ export function blockingLintMessages(
       baseTask ? lintTask(baseTask).violations : undefined,
       baseTask === undefined,
     );
+    if (baseTask === undefined) violations.push(...planGateProofViolations(task)); // W1-T18828
     for (const v of violations) out.push(`${task.id}: [${v.check}] ${v.message}`);
   }
   return out;
@@ -1751,6 +1752,7 @@ export function classifyProposal(
 /** The bounded Architect worker's prompt for ONE proposal — a fragment plus the stamp line, nothing else. The worker
  *  has Read/Grep/Glob only, enforced by {@link INBOX_DRAFT_DISALLOWED_TOOLS}. */
 const SCOPE_HINT = "files: — the repo-relative paths this task will touch";
+const AFTER_CHECK_FORM = "after_check: {step: <ledger step>, match: {<field>: <value>}, has: [<field>], appears_when: {step: <ledger step>}}";
 const LEDGER_EVIDENCE_FORM = "ledger_evidence: {steps: [<exact ledger step names it counts>], window_days: <whole days>}";
 
 /**
@@ -2133,6 +2135,8 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     "behavior it keeps, each mapped by ONE claim `invariant:<slug>` with its own proof, or else the line `NO-INVARIANTS: <reason>`.",
     `A \`type: recon\` or \`type: diagnose\` task that reads host ledger rows MUST carry \`${LEDGER_EVIDENCE_FORM}\`: its worker cannot`,
     "read the ledger, and gets only the rows named there. `run_ids: [<run or task id>]` selects the rows that name an id instead.",
+    `A \`type: implement\` task whose result shows in ledger rows says so with \`${AFTER_CHECK_FORM}\`: \`step\` alone names rows that`,
+    "should become rarer; with `appears_when`, `step` names rows the new behaviour writes and `appears_when` the rows that show it had a chance to run.",
     "Every files: path must exist in this checkout or origin/main: confirm with Glob before listing it.",
     "A new file is either test/<folder>/<task-title-slug>.test.ts, where <folder> is the folder placeTest computes from the src modules in files: (see `rmd test-place`; never directly under test/), or declared in design on its own CREATES: <path> line.",
     "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main, except a `kind: guard` criterion's.",
@@ -2332,6 +2336,8 @@ export function parseDraftedCandidate(text: string, proposal?: Proposal, current
 /** The structured-fragment block. Not global, so `.test` is stateless; the parser matches with a global copy. */
 export const FRAGMENT_JSON_RE = /=== FRAGMENT JSON START ===\r?\n([\s\S]*?)\r?\n=== FRAGMENT JSON END ===/;
 
+const LEDGER_ROW_SELECTOR_SCHEMA = { step: { type: "string", minLength: 1 }, match: { type: "object" }, has: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } } } as const;
+
 /** The JSON schema the draft's structured form is requested against (and {@link validateDraftFragmentData} enforces). */
 export const INBOX_DRAFT_FRAGMENT_SCHEMA = {
   type: "array",
@@ -2368,6 +2374,7 @@ export const INBOX_DRAFT_FRAGMENT_SCHEMA = {
           window_days: { type: "integer", minimum: 1 },
         },
       },
+      after_check: { type: "object", required: ["step"], properties: { ...LEDGER_ROW_SELECTOR_SCHEMA, appears_when: { type: "object", required: ["step"], properties: LEDGER_ROW_SELECTOR_SCHEMA } } },
     },
     // An implement task without a design always fails invariantSlugViolations, so requiring it here refuses no draft the
     // lint would have passed; other types keep design optional, as the linter does.
@@ -3011,6 +3018,7 @@ export function lintDraftedFragment(
     violations.push(...draftMissingPathViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
     violations.push(...draftCallSiteAbsentViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
     violations.push(...filingBlockers(lintTask(task, draftSizingOptions(opts, task)).violations, undefined, true));
+    violations.push(...planGateProofViolations(task)); // W1-T18828
     violations.push(...draftPlaceholderViolations(task, pathExists));
     violations.push(...draftAbsenceProofViolations(task));
     violations.push(...draftResolvingProofViolations(task, baseTestTitles));
@@ -5163,7 +5171,7 @@ export function relintRatificationFragment(fragmentYaml: string, proposalId: str
   const violations: DraftLintViolation[] = [];
   try {
     for (const task of parseTasksFromYaml(repaired.fragmentYaml, `approve ${proposalId}`)) {
-      violations.push(...filingBlockers(lintTask(task, draftSizingOptions(draftFilingLintOptions(facts), task)).violations, undefined, true));
+      violations.push(...filingBlockers(lintTask(task, draftSizingOptions(draftFilingLintOptions(facts), task)).violations, undefined, true), ...planGateProofViolations(task));
     }
   } catch (error) {
     return { ok: false, reason: `draft-parse: ${String((error as Error)?.message ?? error)}` };

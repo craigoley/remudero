@@ -76,3 +76,36 @@ test("W1-T12355: comment compression preserves executable code", (t) => {
   t.diagnostic(`comments: ${original.commentLines} → ${actual.commentLines} lines; ` +
     `${original.commentBytes} → ${actual.commentBytes} bytes`);
 });
+
+// W1-T18803 retires once its own title reaches the merge base: this file predates the task.
+function w1T18803Snapshots() {
+  const sourcePath = "src/lib/drain.ts";
+  const git = (args: string[]) => execFileSync("git", args, {
+    cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  });
+  const base = git(["merge-base", "origin/main", "HEAD"]).trim();
+  if (git(["show", `${base}:test/dispatch/compress-src-lib-drain-ts.test.ts`])
+    .includes('test("W1-T18803: the compressed file keeps its executable tokens"')) return undefined;
+  return {
+    previous: snapshot(git(["show", `${base}:${sourcePath}`])),
+    actual: snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8")),
+  };
+}
+
+test("W1-T18803: the compressed file keeps its executable tokens", () => {
+  const pair = w1T18803Snapshots();
+  if (pair === undefined) return;
+  assertSameTokens(pair.actual.tokens, pair.previous.tokens, "all executable tokens survive compression");
+  assert.equal(pair.actual.astDigest, pair.previous.astDigest, "syntax and automatic semicolon insertion survive");
+});
+
+test("W1-T18803: comment compression preserves executable code", (t) => {
+  const pair = w1T18803Snapshots();
+  if (pair === undefined) return;
+  const { previous, actual } = pair;
+  t.diagnostic(`comments: ${previous.commentLines} -> ${actual.commentLines} lines`);
+  assertSameTokens(actual.tokens, previous.tokens, "all executable tokens survive compression");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax and automatic semicolon insertion survive");
+  assert.ok(actual.commentLines < previous.commentLines, "comment lines decrease");
+  assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
+});

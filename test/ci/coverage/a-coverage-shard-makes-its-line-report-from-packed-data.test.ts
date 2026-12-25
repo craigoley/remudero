@@ -131,6 +131,16 @@ function covered(lcov: string): string[] {
   return lines.sort();
 }
 
+/** Raw report names, each with one that sorts the test's own process before the child it started. Real names sort by
+ *  process id as text, so ids that pass 9999 swap the two, and which shape of a file the merge meets first decides
+ *  what its combined ranges cover. The child ends first, so its report has the earlier time. */
+function testProcessFirst(names: string[]): [string, string][] {
+  const parts = names.map((name) => ({ name, pid: name.split("-")[1]!, at: Number(name.split("-")[2]) }));
+  const ended = (pid: string) => Math.max(...parts.filter((part) => part.pid === pid).map((part) => part.at));
+  const pids = [...new Set(parts.map((part) => part.pid))].sort((a, b) => ended(b) - ended(a));
+  return parts.map(({ name, pid }) => [name, name.replace(/^coverage-\d+/, `coverage-${1000 + pids.indexOf(pid)}`)]);
+}
+
 /** `file:line` of every line one process of a packed shard ran, read from the pack's own records. */
 function ranInOneProcess(dir: string, packed: string): Set<string> {
   const ran = new Set<string>();
@@ -175,8 +185,8 @@ test("W1-T17155 criterion 2: the final merge covers every line some process ran,
   for (const [index, made] of shards.entries()) {
     const raw = join(dir, `raw-${index}`);
     mkdirSync(raw);
-    for (const name of readdirSync(join(made.dir, "coverage", "raw"))) {
-      writeFileSync(join(raw, name), readFileSync(join(made.dir, "coverage", "raw", name), "utf8").replaceAll(made.dir, dir));
+    for (const [name, ordered] of testProcessFirst(readdirSync(join(made.dir, "coverage", "raw")))) {
+      writeFileSync(join(raw, ordered), readFileSync(join(made.dir, "coverage", "raw", name), "utf8").replaceAll(made.dir, dir));
     }
     const pack = join(dir, `pack-${index}`);
     merger(dir, "--premap-output", pack, raw);
@@ -208,6 +218,13 @@ test("W1-T17155 criterion 2: the final merge covers every line some process ran,
   merger(dir, "--output", join(dir, "combined.info"), packs[0]!);
   assert.notDeepEqual(covered(readFileSync(join(dir, "combined.info"), "utf8")).filter((line) => !ran.has(line)), [],
     "control: the combined ranges of the first shard do cover a line no process ran");
+});
+
+test("raw reports are merged test process first when their process ids pass 9999", () => {
+  // The child is 10012 and its report is the earlier one; by name alone it would sort before 9998's.
+  const ordered = testProcessFirst(["coverage-10012-1798178875289-0.json", "coverage-9998-1798178876919-1.json", "coverage-9998-1798178876934-0.json"]);
+  assert.deepEqual(ordered.sort(([, a], [, b]) => (a < b ? -1 : 1)).map(([name]) => name),
+    ["coverage-9998-1798178876919-1.json", "coverage-9998-1798178876934-0.json", "coverage-10012-1798178875289-0.json"]);
 });
 
 test("W1-T17155 criterion 3: bad raw reports and deleted fixtures are set aside as before, and an in-tree missing source or a failing test still fails the shard", (t) => {
