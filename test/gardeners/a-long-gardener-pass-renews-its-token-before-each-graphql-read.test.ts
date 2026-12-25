@@ -60,6 +60,7 @@ test("W1-T18942 criterion 1: a fix-lane pass that outlived its token renews it f
   assert.equal(h.mints(), 2, "the pass's first token, and one renewal");
   const asked = h.shim.calls();
   for (const read of ["mergedAt closedAt", "timelineItems", "pr list"]) assert.equal(asked.filter((call) => call.includes(read)).length, 1, `the control: ${read} reached GitHub`);
+  assert.throws(() => spec.inventory(), /GitHub reads require asynchronous inventory/, "no synchronous read is left to be refused");
 });
 
 test("W1-T18942 criterion 2: a flow-remedy pass that outlived its token renews it for its pull request outcomes", async (t) => {
