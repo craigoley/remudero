@@ -66,7 +66,8 @@ export const SCOUT_UNPRIORITIZED_SHARE_BOUND = 0.25;
 /** Step names that carry a failure shape. Only dotted names are considered: a cited step must be citable. */
 const FAILURE_SHAPE = /failed|refused|unavailable|escalated|unhealthy/;
 const DOTTED_STEP = /^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+$/;
-const EXPECTED_RECOVERY_STEP = "inbox.draft_escalated";
+/** Steps that record a hand-off the code makes on purpose (W1-T18735: the risk judge's escalation). Their rows are still written. */
+const INTENTIONAL_RECORD_STEPS: ReadonlySet<string> = new Set(["inbox.draft_escalated", "risk_judge.escalated"]);
 const DRAFT_ERROR_STEPS = new Set(["inbox.draft_error", "inbox.draft_escalation_error"]);
 /** W1-T12842: the author preflight's own verdict rows (scripts/preflight-author.mjs), named so a rename cannot drop them. */
 export const AUTHOR_PREFLIGHT_SYMPTOM_STEPS: readonly string[] = ["author_preflight.refused", "author_preflight.failed"];
@@ -99,7 +100,7 @@ const overTargetReading = (row: Record<string, unknown>): string =>
 export const scoutOrigin = (step: string): string => `scout:${step}`;
 
 export function isFailureShapedStep(step: string): boolean {
-  return DOTTED_STEP.test(step) && step !== EXPECTED_RECOVERY_STEP &&
+  return DOTTED_STEP.test(step) && !INTENTIONAL_RECORD_STEPS.has(step) &&
     (DRAFT_ERROR_STEPS.has(step) || AUTHOR_PREFLIGHT_SYMPTOM_STEPS.includes(step) || FAILURE_SHAPE.test(step));
 }
 
