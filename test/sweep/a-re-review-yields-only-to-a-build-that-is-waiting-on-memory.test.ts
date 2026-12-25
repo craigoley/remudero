@@ -32,6 +32,7 @@ import {
 import { makeTempDir } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 type Row = Record<string, unknown>;
 const OWNER = "craigoley";
@@ -170,6 +171,7 @@ function failedHead() {
     owner_started_at: iso(verdictAt - 5 * MINUTE_MS), head_hold: true });
   write({ ts: iso(verdictAt), run_id: firstRun, step: "review.posted", state: "failure", reviewer_code_sha: CODE, reviewer_outcome: "failure",
     decision_verdict: { ...judged, state: "failure" } });
+  write(spentRepairTurn({ ts: iso(verdictAt), run_id: firstRun, task_id: taskId, head_sha: headSha }, prNumber));
   const view: OpenPrView = {
     prNumber, prUrl, taskId, headSha, reviewInputDigest, reviewState: "failure", reviewedHeadSha: headSha, checksState: "green",
     reviewVerdictPostedAt: iso(verdictAt), unmetCriteria: [{ claim: "the change works", proof: "grep: t in src/x.ts", met: false, reason: "not shown", proof_exec: "executed_fail" }], priorStrikes: 0, autoMergeArmed: true,
