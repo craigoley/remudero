@@ -701,6 +701,9 @@ export function isDispatchPickWait(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+/** W1-T15362: the once-per-dispatch row saying no task record path resolved; it names the task and the resolver, never a path. */
+export const TASK_RECORD_ABSENT_STEP = "task_record.absent";
+
 export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.started", "pr.rehomed"]);
 
 /** Deciding readers' steps: retain through rotation, bounded by MAX_RETAINED_LINES_PER_STEP.
