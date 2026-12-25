@@ -24,6 +24,9 @@ RMD_SERVE_MEMORY_RESERVE_MIB="${RMD_SERVE_MEMORY_RESERVE_MIB:-5120}" # active ge
 RMD_HOST_OVERHEAD_MIB="${RMD_HOST_OVERHEAD_MIB:-2048}"               # OS, cloudflared, the small daemons
 RMD_BUILD_SWAP_MIB="${RMD_BUILD_SWAP_MIB:-4096}"                     # a build container pages its OWN memory
 RMD_MIN_BUILD_CEILING_MIB="${RMD_MIN_BUILD_CEILING_MIB:-2048}"
+# W1-T18956: the memory.max of a container that has learned nothing yet. It only stops a runaway: the largest learned
+# high of any product daemon was 8,988 MiB and the largest use 4,544 (heartbeats 2026-12-18 to 12-25).
+RMD_FIRST_BUILD_CEILING_MIB="${RMD_FIRST_BUILD_CEILING_MIB:-12288}"
 RMD_SERVE_MEMORY_LIMIT_MIB="${RMD_SERVE_MEMORY_LIMIT_MIB:-}"         # empty = the shared budget; set = operator override (0 = none)
 RMD_SITE_MEMORY_LIMIT_MIB="${RMD_SITE_MEMORY_LIMIT_MIB:-}"           # a positive integer = operator override of the site daemon's ceiling
 RMD_SERVE_SWAP_MIB="${RMD_SERVE_SWAP_MIB:-2048}"                     # operator ruling 2026-10-19 (was 1024: 95% full)
@@ -629,6 +632,14 @@ resource_policy_build_args() {
     return 0
   fi
   ceiling="${RP_MAX}"
+  # W1-T18956: on an overcommitted host the formula left a new container with NO limit, and a recycle keeps the "max"
+  # it runs with, so three products ran a day or more without one. It starts at the first ceiling, within the budget.
+  local first="${RMD_FIRST_BUILD_CEILING_MIB}" budget=$((total - RMD_HOST_RESERVE_MIB))
+  [ "${first}" -le "${budget}" ] || first="${budget}"
+  if [ -z "${RP_MAX_OWN:-}" ] && [ "${ceiling}" -lt "${first}" ]; then
+    ceiling="${first}"
+    RP_MAX_NOTE="memory.max ${first} MiB = the first ceiling of a container that has learned nothing yet; the formula gives ${RP_MAX_FORMULA} MiB: ${RP_MAX_NOTE#*= }"
+  fi
   local build_floor="${RMD_MIN_BUILD_CEILING_MIB}"
   [ -z "${RP_MAX_OWN:-}" ] || build_floor=1
   if [ "${ceiling}" -lt "${build_floor}" ]; then

@@ -15,6 +15,7 @@ import { computeFlowAllocation, createFlowAllocationReader, readFlowAllocationMo
 import type { DaemonHandoff, HandoffAttempt } from "./daemon-handoff.js";
 import { dirname, join } from "node:path";
 import { defaultGeneration, defaultInstance, defaultMemoryLedgerLocation, flowWorkerLaunchHold } from "./host-memory-ledger.js";
+import { enterKeptRead } from "./kept-reads.js";
 import type { LedgerRecord } from "./retro.js";
 import type { ReleaseEvidence } from "./operator-release.js";
 /** Scheduler core (W1-T12a): headless loop; launchd lives in lib/launchd.ts (W1-T12b).
@@ -666,7 +667,8 @@ export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.no
     throw new Error(`restart history unreadable: ${[...read.unread, ...read.unclassified].join(", ")} `
       + `(window start ${sinceTs}; steps ${steps.join(", ")})`);
   }
-  return read.rows.map((row) => JSON.stringify(row));
+  const lines = read.rows.map((row) => JSON.stringify(row));
+  return enterKeptRead("record-read", lines, { entries: lines.length, bytes: lines.reduce((sum, line) => sum + line.length, 0) });
 }
 
 export function restartWorkHistory(rawLines: readonly string[], nowMs: number): RestartWorkHistory {
