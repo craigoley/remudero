@@ -49,6 +49,8 @@ export interface ReadModelInstanceState {
   newestTs: string | null;
   /** Present while one of its oracle slices is running. */
   checking?: true;
+  /** W1-T18787: the last try found an instance that is declared but not installed. */
+  notInstalled?: true;
   /** Present while a backlog is being applied: how far behind, and the ETA measured at `at`. */
   catchUp?: { rowsBehind: number; etaMs: number; at: number };
 }
