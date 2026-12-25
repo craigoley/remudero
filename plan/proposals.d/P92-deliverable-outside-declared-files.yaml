@@ -10,6 +10,9 @@
 # R137: W1-T15688's edit to an undeclared wipe-test suite was dropped between rounds twice, turning coverage shard 12/24 red;
 # W1-T15802 (a main-held assertion) and W1-T15803 (the ledger-step baseline) each needed a file outside declared scope.
 # R138: W1-T15822 asks for a rename test to join its files:, because that test's old expectation contradicts criterion (b).
+# R139: W1-T18731's producer (src/run-task.ts, src/lib/retro-subprocess.ts) sits outside its files:, so the PR could only
+# enrich the run_failed row. W1-T15806 needs src/cli/commands/sweep.ts, W1-T15747 the PROCEDURES_LEDGER_STEPS pin tests, W1-T18834
+# scripts/test-tier-manifest.json and W1-T18725 an inbox test, each outside declared scope.
 id: P92
 title: 'A task whose deliverable path is absent from its own declared files loses that file at push, and fix rounds re-find the loss'
 status: open

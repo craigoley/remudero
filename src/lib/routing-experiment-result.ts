@@ -4,8 +4,9 @@ import { systemClock } from "./clock.js";
 import { twoProportionSampleSize } from "./eval-card.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { dailyPassCovered, noteDailyPass } from "./daily-pass.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
-import { evaluateSolModelExperiment, experimentArmForTask, experimentTaskIdentity, firstSolModelTerminalResult, registerSolModelExperiment,
+import { evaluateSolModelExperiment, experimentArmForTask, experimentTaskIdentity, firstSolModelTerminalResult, readSolModelExperiment, registerSolModelExperiment,
   requiredSolModelTasksPerArm, ROUTING_EXPERIMENTS, routingDayValid, type RoutingExperiment, type SolModelExperiment,
   type SolModelExperimentResult } from "./routing-experiments.js";
 
@@ -223,6 +224,11 @@ export async function recordRoutingExperimentResults(opts: {
 }): Promise<Array<RoutingExperimentResult | SolModelExperimentResult>> {
   const today = opts.today ?? systemClock.iso().slice(0, 10);
   if (!routingDayValid(today)) throw new Error(`invalid routing result day: ${today}`);
+  // The Sol trial is registered from the history, so until it is registered every pass reads the history.
+  const due = (sol: SolModelExperiment | undefined): string[] => [...(opts.experiments ?? ROUTING_EXPERIMENTS), ...(sol ? [sol] : [])]
+    .filter(experiment => today >= experiment.startedOn).map(experiment => experiment.id);
+  const registered = opts.experiments ? undefined : readSolModelExperiment(opts.stateDir);
+  if ((opts.experiments || registered) && dailyPassCovered(opts.stateDir, "routing.experiment.result", today, due(registered))) return [];
   const steps = ["worker.assignment", "worker.attempt", "worker.done", "verdict", "verdict.merged", "fix.done", "review.posted", "pr.opened", "routing.experiment.result"];
   // run.start: the Sol trial keeps a no_pr or failed build open while a retry has started since (as routing-ab does).
   if (!opts.experiments) steps.push("pr.terminal", "fix.dispatch", "fix.retrigger", "run.start", "codex_experiment.assignment", "codex_experiment.receipt", "codex_experiment.excluded");
@@ -255,5 +261,6 @@ export async function recordRoutingExperimentResults(opts: {
       append(terminal ? { ...terminal, day: today } : evaluateSolModelExperiment(rows, solExperiment, today));
     }
   }
+  noteDailyPass(opts.stateDir, "routing.experiment.result", today, due(opts.experiments ? undefined : readSolModelExperiment(opts.stateDir)));
   return recorded;
 }
