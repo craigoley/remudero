@@ -2019,7 +2019,7 @@ export function tryAcquireRotationLock(lockPath: string, runId?: string): (() =>
   };
 }
 
-/** W1-T15596: how long a writer waits for the append lock, and how old a foreign host's holder may grow. */
+/** W1-T15596 BACKSTOP: a holder's release normally ends the wait. Also the age at which a foreign host's lock is stale. */
 export const LEDGER_APPEND_LOCK_MAX_WAIT_MS = 60_000;
 /** A lock file is empty only between its create and its write; an older empty one was left by a dead writer. */
 const APPEND_LOCK_EMPTY_GRACE_MS = 5_000;
