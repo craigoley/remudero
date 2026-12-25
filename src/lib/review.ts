@@ -4099,6 +4099,11 @@ function resolvedTestFilesNeedBrowserPreflight(cwd: string, files: readonly stri
   return false;
 }
 
+/** W1-T18900: whether a file the proof is known to run imports a browser driver, for either runner and either proof form. */
+function proofFileStartsBrowser(cwd: string, files: readonly string[] | undefined): boolean {
+  return files !== undefined && files.length > 0 && resolvedTestFilesNeedBrowserPreflight(cwd, files);
+}
+
 /** Test path(s) of a pure-path `unit test:` proof: its `label` is the path for every target (W1-T3525). */
 function purePathTestFiles(whitelisted: WhitelistedProof): string[] {
   if (whitelisted.kind !== "test" || whitelisted.nameFiltered) return [];
@@ -4505,6 +4510,7 @@ export function execWhitelistedProof(
   let args = (deps.preparedArgs ?? whitelisted.args) as readonly string[];
   let preflightFiles: readonly string[] | undefined =
     whitelisted.kind === "test" && !whitelisted.nameFiltered ? purePathTestFiles(whitelisted) : undefined;
+  let titleFiles: readonly string[] | undefined;
   if (deps.preparedArgs === undefined && whitelisted.nameFiltered && !vitestNameFiltered) {
     const resolution = resolveNameFilteredCandidates(cwd, whitelisted.label);
     // Fail fast on positive absence: no file could hold the name. `unresolvable` is not evidence (W1-T18474).
@@ -4516,6 +4522,7 @@ export function execWhitelistedProof(
     const scope = vitestNameFilterScope(whitelisted, cwd);
     if (scope.length === 0) return "no-match";
     args = argsScopedToFiles(whitelisted, scope);
+    titleFiles = scope;
   }
   const titleHeld = deps.titleHeld ?? (vitestNameFiltered || (preflightFiles?.length ?? 0) > 0);
   // AFTER the fast path on purpose: priming a checkout's node_modules is only worth 120s of `npm ci` if we are
@@ -4528,7 +4535,7 @@ export function execWhitelistedProof(
     args = argsWithCheckoutRunner(whitelisted, args, cwd);
     // Same placement as ensureDeps: a `grep` proof never launches a browser; a resolved set with no browser import skips this CDN-facing step.
     if (preflightFiles === undefined || preflightFiles.length === 0 || resolvedTestFilesNeedBrowserPreflight(cwd, preflightFiles)) {
-      (deps.preflightBrowsers ?? ensureBrowsersOnce)(cwd, (preflightFiles?.length ?? 0) > 0);
+      (deps.preflightBrowsers ?? ensureBrowsersOnce)(cwd, proofFileStartsBrowser(cwd, titleFiles ?? preflightFiles));
     }
   }
   // R-18: BEFORE the spawn, and outside the try on purpose — a target outside the checkout is not an execution
@@ -4786,6 +4793,7 @@ export async function execWhitelistedProofAsync(
   let args = whitelisted.args as readonly string[];
   let preflightFiles: readonly string[] | undefined =
     whitelisted.kind === "test" && !whitelisted.nameFiltered ? purePathTestFiles(whitelisted) : undefined;
+  let titleFiles: readonly string[] | undefined;
   if (whitelisted.nameFiltered && !vitestNameFiltered) {
     const resolution = await resolveNameFilteredCandidatesAsync(cwd, whitelisted.label);
     if (resolution.status === "absent") return "no-match";
@@ -4796,6 +4804,7 @@ export async function execWhitelistedProofAsync(
     const scope = vitestNameFilterScope(whitelisted, cwd);
     if (scope.length === 0) return "no-match";
     args = argsScopedToFiles(whitelisted, scope);
+    titleFiles = scope;
   }
   if (whitelisted.kind === "test") {
     signal?.throwIfAborted();
@@ -4811,8 +4820,9 @@ export async function execWhitelistedProofAsync(
     }
     args = argsWithCheckoutRunner(whitelisted, args, cwd);
     if (preflightFiles === undefined || preflightFiles.length === 0 || resolvedTestFilesNeedBrowserPreflight(cwd, preflightFiles)) {
-      if (deps.preflightBrowsers) deps.preflightBrowsers(cwd, (preflightFiles?.length ?? 0) > 0);
-      else await ensureBrowsersOnceAsync(cwd, (preflightFiles?.length ?? 0) > 0);
+      const startsBrowser = proofFileStartsBrowser(cwd, titleFiles ?? preflightFiles);
+      if (deps.preflightBrowsers) deps.preflightBrowsers(cwd, startsBrowser);
+      else await ensureBrowsersOnceAsync(cwd, startsBrowser);
     }
   }
   signal?.throwIfAborted();
