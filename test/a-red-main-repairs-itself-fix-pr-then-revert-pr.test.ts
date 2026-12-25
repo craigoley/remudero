@@ -432,6 +432,55 @@ test("W1-T15040 criterion 2: an unreadable merge base leaves revert proofs ungra
   }
 });
 
+/** An unreadable merge base as git reports it: with origin/main gone from the revert worktree there is no grader, no
+ *  revert diff and no tree check, so a revert with no reported suite has nothing left to prove itself with. */
+function loseTheMergeBase(worktree: string): undefined {
+  execFileSync("git", ["-C", worktree, "update-ref", "-d", "refs/remotes/origin/main"]);
+  return undefined;
+}
+
+test("a revert with no anchor and no test file refuses before the push and opens no PR", async () => {
+  const git = gitFixture({ addition: "file" });
+  try {
+    assert.deepEqual(await git.revert(revertRequest(git.offending), [], loseTheMergeBase), { refused: "no-discriminating-proof" });
+    assert.deepEqual(git.originBranches(), ["main"], "no branch is pushed");
+    assert.equal(git.originMain(), git.mainBefore);
+    assert.equal(git.prs.length, 0, "and no PR is opened");
+    assert.equal(rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_refused")[0]?.anchor_reason, "no-diff");
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("a refused revert ledgers main-repair.revert_refused with reason no-discriminating-proof", async () => {
+  const git = gitFixture({ addition: "file" });
+  try {
+    // The revert only removes a file, so its diff has no line to anchor on, and its one absence check is stale.
+    await git.revert(revertRequest(git.offending), [], () => async () => "stale");
+    const [row] = rowsOf(join(git.root, "ledger.ndjson"), "main-repair.revert_refused");
+    assert.equal(row?.reason, "no-discriminating-proof");
+    assert.equal(row?.anchor_reason, "no-safe-candidate");
+    assert.equal(row?.offending_sha, git.offending);
+    assert.deepEqual(row?.stale_proofs, ["file state: absent in added.txt"]);
+  } finally {
+    git.cleanup();
+  }
+});
+
+test("an ungradeable revert with no anchor refuses rather than shipping the fallback unmeasured", async () => {
+  const git = gitFixture({ addition: "file" });
+  try {
+    const ledgerPath = join(git.root, "ledger.ndjson");
+    await git.revert(revertRequest(git.offending), [], loseTheMergeBase);
+    const [row] = rowsOf(ledgerPath, "main-repair.revert_refused");
+    assert.deepEqual([row?.reason, row?.anchor_reason], ["no-discriminating-proof", "no-diff"]);
+    assert.deepEqual(rowsOf(ledgerPath, "main-repair.revert_pr_opened"), []);
+    assert.equal(git.prs.length, 0, "no body carrying the fallback grep is published");
+  } finally {
+    git.cleanup();
+  }
+});
+
 test("W1-T15040 criterion 1: a source-only addition opens with an executable absence check", async (t) => {
   const checks = [
     { addition: "file", pattern: /^file state: absent in added\.txt$/ },

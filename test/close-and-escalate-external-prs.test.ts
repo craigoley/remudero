@@ -314,7 +314,7 @@ test("W1-T7755: selected sweep and CLI callers record shadow disposition without
       } else {
         await assert.rejects(reviewCommand("42", ["--repo", "acme/core"], { loadConfig: () => config,
           resolveOwnerRepo: () => ({ owner: "acme", repo: "core" }), contributorAdmission: async () => {},
-          fetchView: () => ({ ...pull(8, sourceHead), body: "Remudero-Task: W1-T7755", html_url: "https://github.com/acme/core/pull/42" }),
+          fetchView: () => ({ ...pull(8, sourceHead), head: { sha: sourceHead, ref: "feature", repo: pull().base.repo }, body: "Remudero-Task: W1-T7755", html_url: "https://github.com/acme/core/pull/42" }),
           reviewerCodeFreshness: () => ({ status: "fresh", codeSha: sha, originMainSha: sha, advance: "none" }),
           postReviewPending: async () => ({ posted: true }) as never, fetchHead: () => {},
           materialize: () => { events.push("ordinary-materialize"); throw Error("effect trap"); } }));
@@ -477,7 +477,7 @@ test("W1-T7755: CLI owner comment forwarding preserves current-head checks and o
       } else {
         await assert.rejects(reviewCommand("42", ["--repo", "acme/core", "--admission-adopt-comment", "9"], {
           loadConfig: () => config, resolveOwnerRepo: () => ({ owner: "acme", repo: "core" }), contributorAdmission: async () => {},
-          fetchView: () => ({ ...pull(8, sourceHead), body: "Remudero-Task: W1-T7755", html_url: "https://github.com/acme/core/pull/42" }),
+          fetchView: () => ({ ...pull(8, sourceHead), head: { sha: sourceHead, ref: "feature", repo: pull().base.repo }, body: "Remudero-Task: W1-T7755", html_url: "https://github.com/acme/core/pull/42" }),
           reviewerCodeFreshness: () => ({ status: "fresh", codeSha: sha, originMainSha: sha, advance: "none" }),
           postReviewPending: async () => ({ posted: true }) as never, fetchHead: () => {},
           materialize: () => { ordinary = true; throw Error("ordinary effect trap"); } }));

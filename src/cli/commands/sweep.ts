@@ -1256,6 +1256,8 @@ export function buildSweepHook(
   const resolvedReadMainPlan = legacyResequenceShape
     ? (isMergedOrReadMainPlan as ((root: string) => Plan) | undefined)
     : readMainPlan;
+  // W1-T18904: the target's own plan, which the daemon holds; without it each read loads and keeps the engine's plan.
+  const planReads = resolvedReadMainPlan ? { readMainPlan: resolvedReadMainPlan } : { heldPlan: planAccessor };
   let ciGateSourceRead: Promise<CiGateRequiredSource> | undefined;
   // W1-T192: the daemon-side draft rung, built ONCE per daemon start (mirrors this
   // function's own once-per-daemon-start construction) — see buildInboxDraftHook's doc for
@@ -1405,7 +1407,7 @@ export function buildSweepHook(
           planFilingFileCache,
           onPlanFilingClassification: reportPlanFilingClassification,
           isMerged,
-          readMainPlan: resolvedReadMainPlan,
+          ...planReads,
         }));
       // W1-T4002 — derived ONLY from the `openPrs` just built: no second GitHub read.
       thisPassPlanOnlyRunBranchReceipts = planOnlyRunBranchReceipts(openPrs);
@@ -1486,7 +1488,7 @@ export function buildSweepHook(
             pacer,
             fetchAsync: readSweepPrAtAct,
             views: { planFilingFileCache, onPlanFilingClassification: reportPlanFilingClassification, isMerged,
-              readMainPlan: resolvedReadMainPlan, ciGateSource, log },
+              ...planReads, ciGateSource, log },
           }),
           ...(servedAtMs !== undefined ? { snapshotPublishedAtMs: servedAtMs } : {}),
           ...(listReadStartedAtMs !== undefined ? { listReadStartedAtMs } : {}),
@@ -1720,6 +1722,8 @@ export function buildSweepLightHook(
   const resolvedReadMainPlan = legacyResequenceShape
     ? (isMergedOrReadMainPlan as ((root: string) => Plan) | undefined)
     : readMainPlan;
+  // W1-T18904: the target's own plan, which the daemon holds; without it each read loads and keeps the engine's plan.
+  const planReads = resolvedReadMainPlan ? { readMainPlan: resolvedReadMainPlan } : { heldPlan: planAccessor };
   const ciGateSource = resolveCiGateRequiredSource({ owner, repo }, {
     self: resolveOwnerRepo(), selfRoot: repoRoot, configRoot: config.root,
   });
@@ -1778,7 +1782,7 @@ export function buildSweepLightHook(
           planFilingFileCache,
           onPlanFilingClassification: reportPlanFilingClassification,
           isMerged,
-          readMainPlan: resolvedReadMainPlan,
+          ...planReads,
           pacer: viewsPacer,
           stageReuse,
           stagesMs: timing.openPrViewStagesMs,
@@ -1855,7 +1859,7 @@ export function buildSweepLightHook(
       const rereadPrAtAct = effects.rereadPrAtAct ?? buildRereadPrAtAct(owner, repo, ledgerPath, {
         fetchAsync: readSweepPrAtAct,
         views: { planFilingFileCache, onPlanFilingClassification: reportPlanFilingClassification, isMerged,
-          readMainPlan: resolvedReadMainPlan, ciGateSource, log },
+          ...planReads, ciGateSource, log },
       });
       const postedHead = scope?.postedHead;
       // `mergeHold`, when set, is the one reason a batch's ready heads stand down instead of arming.

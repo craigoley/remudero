@@ -702,6 +702,28 @@ function ownMaterializationInputs(owner: string, modules: string, checkout: stri
   return ready.files;
 }
 
+const packageNames = (modules: string): string[] => readdirSync(modules).filter(name => !name.startsWith("."))
+  .flatMap(name => name.startsWith("@") ? readdirSync(join(modules, name)).map(pkg => `${name}/${pkg}`) : [name]);
+
+/** W1-T18891: what identifies the private copy of a generation that `checkout` runs from, while the copy is intact: made for this
+ * checkout, from the inputs it still has, holding every package its generation holds. Undefined for any other install.
+ * An install that cannot be read throws. */
+export function privateCopyIdentity(checkout: string): string | undefined {
+  const owner = realpathSync(checkout), modules = join(owner, "node_modules");
+  const stat = lstatSync(modules);
+  if (!stat.isDirectory()) return undefined;
+  const marker = readRegularJson<{ version?: unknown; key?: unknown; checkout?: unknown; seed?: unknown; method?: unknown }>(join(modules, CONSUMER_MARKER));
+  if (!marker || marker.version !== VERSION || marker.checkout !== owner || !["apfs-clone", "private-copy"].includes(marker.method as string) ||
+      typeof marker.key !== "string" || typeof marker.seed !== "string" || !isAbsolute(marker.seed)) return undefined;
+  const ready = readRegularJson<SeedMetadata>(join(marker.seed, "ready.json"));
+  if (!ready || ready.version !== VERSION || ready.key !== marker.key) return undefined;
+  const current = readInputs(owner);
+  const names = new Set([...Object.keys(ready.files), ...Object.keys(current)]);
+  if ([...names].some(name => ready.files[name] !== current[name])) return undefined;
+  if (packageNames(join(marker.seed, "node_modules")).some(name => !existsSync(join(modules, name, "package.json")))) return undefined;
+  return `${modules}\0${stat.ino}\0${marker.key}`;
+}
+
 /** W1-T11468: the node_modules directories (root, then workspaces) to replace when the checkout's
  * own verified materialization was made from inputs its lockfile has since left; otherwise undefined. */
 function ownStaleMaterialization(checkout: string, dest: string, opts: DependencySeedOptions): string[] | undefined {

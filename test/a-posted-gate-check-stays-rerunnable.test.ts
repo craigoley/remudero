@@ -28,7 +28,7 @@ test("W1-T4438: a posted gate's job id is read from external_id", () => {
   const prs = fetchOpenPrsWithPostedIds(OWNER, REPO, (args) => {
     const url = args[1];
     urls.push(url);
-    if (url.includes("/pulls?")) return [{ number: 1, html_url: "https://github.com/owner/repo/pull/1", updated_at: POSTED.started_at, head: { ref: "fix", sha: SHA } }];
+    if (url.includes("/pulls?")) return [{ number: 1, html_url: "https://github.com/owner/repo/pull/1", updated_at: POSTED.started_at, head: { ref: "fix", sha: SHA, repo: { full_name: "owner/repo" } } }];
     if (url.includes("/check-runs?")) return { check_runs: [POSTED] };
     if (url.endsWith("/status")) return { statuses: [] };
     throw new Error(`unexpected read: ${url}`);
@@ -54,7 +54,7 @@ test("W1-T4438: a posted gate's job id is read from external_id", () => {
   const views = buildOpenPrViews(OWNER, REPO, ledgerPath, {
     fetch: (args) => {
       const url = args[1];
-      if (url.includes("/pulls?")) return [{ number: 1, html_url: "https://github.com/owner/repo/pull/1", updated_at: POSTED.started_at, head: { ref: "fix", sha: SHA } }];
+      if (url.includes("/pulls?")) return [{ number: 1, html_url: "https://github.com/owner/repo/pull/1", updated_at: POSTED.started_at, head: { ref: "fix", sha: SHA, repo: { full_name: "owner/repo" } } }];
       if (url.includes("/check-runs?")) return { check_runs: [POSTED] };
       if (url.endsWith("/status")) return { statuses: [] };
       return [];
@@ -120,7 +120,7 @@ function linkedChecks() {
 
 test("the default REST transport binds cancelled posted claims to exactly one physical producer", () => {
   const shim = ghShim([
-    { when: "/pulls?", stdout: JSON.stringify([{ number: 13501, html_url: "https://github.com/owner/repo/pull/13501", head: { ref: "run-unfiled-1", sha: LINK_HEAD }, updated_at: "2026-10-22T02:36:53Z" }]) },
+    { when: "/pulls?", stdout: JSON.stringify([{ number: 13501, html_url: "https://github.com/owner/repo/pull/13501", head: { ref: "run-unfiled-1", sha: LINK_HEAD, repo: { full_name: "owner/repo" } }, updated_at: "2026-10-22T02:36:53Z" }]) },
     { when: "/check-runs?", stdout: JSON.stringify({ check_runs: linkedChecks() }) },
     { when: "/status", stdout: JSON.stringify({ statuses: [] }) },
   ], { kind: "cancelled-producer-rest" });
@@ -140,7 +140,7 @@ test("the default REST transport binds cancelled posted claims to exactly one ph
 test("posted cancellation evidence refuses wrong or missing heads, jobs, runs, attempts and constituent outcomes", () => {
   const raw = linkedChecks();
   const read = (checks = raw) => fetchOpenPrsWithPostedIds(OWNER, REPO, args => {
-    if (args[1].includes("/pulls?")) return [{ number: 13501, html_url: "https://github.com/owner/repo/pull/13501", head: { ref: "run-unfiled-1", sha: LINK_HEAD }, updated_at: "2026-10-22T02:36:53Z" }];
+    if (args[1].includes("/pulls?")) return [{ number: 13501, html_url: "https://github.com/owner/repo/pull/13501", head: { ref: "run-unfiled-1", sha: LINK_HEAD, repo: { full_name: "owner/repo" } }, updated_at: "2026-10-22T02:36:53Z" }];
     if (args[1].includes("/check-runs?")) return { check_runs: checks };
     if (args[1].endsWith("/status")) return { statuses: [] };
     throw Error("unexpected fixture route");
@@ -181,7 +181,7 @@ test("a posted gate reading CANCELLED binds to the same physical producer", () =
   checks[1].conclusion = "cancelled";
   const rollup = fetchOpenPrsWithPostedIds(OWNER, REPO, args => {
     if (args[1].includes("/pulls?")) return [{ number: 13501, html_url: "https://github.com/owner/repo/pull/13501",
-      head: { ref: "run-unfiled-1", sha: LINK_HEAD }, updated_at: checks[1].started_at }];
+      head: { ref: "run-unfiled-1", sha: LINK_HEAD, repo: { full_name: "owner/repo" } }, updated_at: checks[1].started_at }];
     if (args[1].includes("/check-runs?")) return { check_runs: checks };
     if (args[1].endsWith("/status")) return { statuses: [] };
     throw Error("unexpected fixture route");

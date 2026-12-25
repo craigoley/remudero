@@ -8,6 +8,10 @@
 # $21.481 and the class table 38 / $21.236 over the same 13 merges, so R130's first reconciled pair did not hold.
 # R136: closure publishes docs at 1.2 (6 merges of 5 attempts), unrefused at floor 5; the merge-state join excludes 17
 # runs while 23 new gate-side merges sit on runs observed handed_off; types and classes reconcile (40 runs / $28.832).
+# R137: docs refused at floor 5 yet printing 2 merges of 1 attempt; every calibration row 0 merged beside 34 ships; eleven
+# gate-side ships (W1-T15600, W1-T15807, W1-T15808, W1-T15821 and seven more) outside the merge-state join, unexplained.
+# R138: closure prints src at 1.92 (48 merges of 25 attempts) as a rate, unrefused; docs prints 6 of 2, plan-lint 4 of 1,
+# design 1 of 0. Types and classes reconcile at 32 runs / $22.496 / 4 merged a third cycle (a covered window, DR-18(i)).
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open

@@ -25,7 +25,8 @@ import { createBoardSnapshotCache } from "./board-snapshot-cache.js";
 import { createChangedFilesCache } from "./changed-files-cache.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { escalationListingIsRouted, escalationTaskId, issueGatewayRepository, issueUrlRepository, pooledIssueIsCodeRepositorys, ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, type AsyncIssueGateway, type IssueGateway, type OpenIssue, prReferentFromIssueText, escalationHeadSha } from "./escalate.js";
-import { checkRunsRestArgs, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, runsWithUnfinishedJobs, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_CACHE_MAX_ENTRIES, PLAN_FILING_FILE_MISS_CAP, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, openPrsRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate } from "./open-prs-rest.js";
+import { checkRunsRestArgs, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, runsWithUnfinishedJobs, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_CACHE_MAX_ENTRIES, PLAN_FILING_FILE_MISS_CAP, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, openPrsRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate, headRepositoryRefusal, ownHeadRows, type LeftToPerson, type RestPullRow } from "./open-prs-rest.js";
+import { leftToPersonRecorder } from "./left-to-person.js";
 import { peekChangedHeads, pruneAcknowledgedChangedHeads } from "./github-event-wake.js";
 import { readDrainLock } from "./drain-lock.js";
 import { DEFAULT_GITHUB_EVENT_WAKE_HEAD_RECHECK_MS, loadDefaultPolicy, type Policy } from "./policy.js";
@@ -40,7 +41,7 @@ import { classifyLogFetchFailure, logFetchRetryAtMs, readCheckRunOutputAsync } f
 import { createSizedMemo } from "./ledger-union.js";
 import { type BoardItem } from "./board-review.js";
 import { loadPlan, DEFAULT_RISK, readBlobsAtRefAsync, type QuarantinedTask, type MergedResolver, type Plan, type Task } from "./plan.js";
-import { cappedOverrideFromLedger, postedArmFactsFromLedger, lastPendingReviewStatusFromLedger, assessPendingReviewOwner, priorReviewVerdictFromLedger, reviewClaimUnseenHere, reviewLedgerKeyFor, reviewLiveStatusWriterRun, reviewRowNamesPr, reviewStatusEndedRun, UNFILED_RUN_SENTINEL, planFilingFromChangedFiles, bodyReviewContractDigest, reviewContractDigest, reviewTaskNarrative, reviewInputDigest, isCriterionRefusal, type PendingReviewOwnerAssessment, type PendingReviewStatusRecord, type CriterionVerdict, type CriterionRefusal } from "./review.js";
+import { cappedOverrideFromLedger, postedArmFactsFromLedger, lastPendingReviewStatusFromLedger, assessPendingReviewOwner, priorReviewVerdictFromLedger, reviewClaimUnseenHere, reviewLedgerKeyFor, reviewLiveStatusWriterRun, reviewRowNamesPr, reviewRunThrew, reviewStatusEndedRun, UNFILED_RUN_SENTINEL, planFilingFromChangedFiles, bodyReviewContractDigest, reviewContractDigest, reviewTaskNarrative, reviewInputDigest, isCriterionRefusal, type PendingReviewOwnerAssessment, type PendingReviewStatusRecord, type CriterionVerdict, type CriterionRefusal } from "./review.js";
 import { type ProjectPlanPhases, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, buildCommitTrailerIndex, planCreditOverridePath, type CommitTrailerIndexReader, deriveStatus, isGhRateLimitError, projectPlan, readLedgerLines, type DeriveDeps, type GitHub, isBookkeepingOnlyChangeset, type PrRef, type StatusProjection, taskIdFromRunBranch, creditsByAnchoredTrailer, readMergeCreditedTaskIds, readRequiredStatusCheckContextsAsync, isPlanTextDeliverable, type RequiredContextsRead } from "./status.js";
 import { RUNNER_TIMEOUT_LINE, actionableGateFailuresFromReasons, cancelledRequiredCheckNames, withoutDownstreamGateFailure, earlyRedEvidenceRollup, checksStateFromRollup, checksPendingSinceFromRollup, checksGreenSinceFromRollup, ciStartedAtFromRollup, dedupeRollupByLatestAttempt, fixLedgerRowsForHead, fixRoundTally, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, pendingAnswerFor, REQUIRED_CHECK_FAIL, closedPrFacts, type ClosedPrFact, redQualityGateNames, pendingQualityGateNames, dependabotCheckStates, usableInstrumentEntanglementPaths, type ActionableGateFailure, type CancelledRequiredCheck, type CiFailure, type CiLogUnavailableCause, MAX_CI_LOG_FAILURE_DETAIL, type CiTailSource, type CiAnnotationFallback, type CreditCandidate, type EscalationReconcileCandidate, type EscalationConditionEvidence, escalationNamedChecks, escalationAsksOnlyAboutTask, MAX_ESCALATION_CLOSES_PER_CYCLE, type InstrumentEntanglementPaths, type OpenPrView, type StrikeAttempt, DEFAULT_FIX_CLASSES, checkJobId, corroboratedIneligibility, creditSubjectIsImplementation, isPostReviewDiffCeilingRefusal, isRetryableReviewThrow, codeScanningHeadSettled, reviewInputLoopFacts, REVIEW_INPUT_ADMISSION_BACKSTOP, type ReviewSetupRefusal, type BaseChangedFiles } from "./sweep.js";
 import { loadedReviewerCodeSha } from "./reviewer-health.js";
@@ -79,7 +80,7 @@ export function attachPostedGateIds<T extends object>(
   return rollup;
 }
 
-export function* openPrsWithPostedIdsSteps(owner: string, repo: string, fetch: GhApiFetcher): Steps<OpenPrRest[]> {
+export function* openPrsWithPostedIdsSteps(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson): Steps<OpenPrRest[]> {
   const checkRuns = new Map<string, unknown>();
   const combined = new Map<string, unknown>();
   const prs = yield* fetchOpenPrsRestSteps(owner, repo, (args, onRateLimit) => {
@@ -90,7 +91,7 @@ export function* openPrsWithPostedIdsSteps(owner: string, repo: string, fetch: G
     };
     const response = fetch(args, onRateLimit);
     return response instanceof Promise ? response.then(remember) : remember(response);
-  });
+  }, left);
   for (const pr of prs) {
     if (pr.statusCheckRollup) {
       attachPostedGateIds(pr.statusCheckRollup, checkRuns.get(checkRunsRestArgs(owner, repo, pr.headRefOid)[1]));
@@ -363,7 +364,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
       await headReadSweeper.begin(config.root, checkoutRoot, io.headReads);
       // W1-T15341: the list read starts where this stage ends; openPrListReadStart dates it from here.
       lap("before_open_pr_list");
-      try { openPrRows = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate); }
+      try { openPrRows = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate, leftToPersonRecorder(ledgerPath, "listing")); }
       catch (error) {
         openPrError = String(error);
         log("read_plane.open_failed", { reason: openPrError });
@@ -422,7 +423,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     }
     const openPrViews = openPrRows ? await buildOpenPrViewsAsync(owner, repo, ledgerPath, {
       ciGateSource, log, onPlanFilingClassification, ...io.viewsDeps, fetchAsync, pacer, planFilingFileCache: filingFiles, openPrRows, stageReuse,
-      readMainPlan: () => plan, isMerged: (task) => projection.get(task.id)?.merged ?? false,
+      heldPlan: () => plan, isMerged: (task) => projection.get(task.id)?.merged ?? false,
     }) : [];
     if (openPrRows) {
       filingFiles.retain(owner, repo, openPrRows.map((pr) => pr.number));
@@ -2333,6 +2334,9 @@ export function* openPrViewSteps(
     /** W1-T3283: main-plan read for branch-derived trailer repair; injectable so the unreadable-plan arm is testable.
      *  Omitted, `loadPlan`. */
     readMainPlan?: (root: string) => Plan;
+    /** W1-T18904: the plan the caller already holds for its target. Read once per call and never kept, so no plan file
+     *  is read or checked; it comes before `readMainPlan`. Throwing reads as an unreadable plan, never as core's. */
+    heldPlan?: () => Plan;
     /** Plan-file location for identity checks and the default loader; omitted uses the checkout. */
     mainPlanPath?: string;
     /** W1-T3585: the daemon's own freshly-derived merged set, so {@link currentPlanIneligibilityReason} resolves unmet
@@ -2408,15 +2412,19 @@ export function* openPrViewSteps(
   const mainPlanPath = deps.mainPlanPath ?? join(repoRoot, "plan", "tasks.yaml");
   const planReader = deps.readMainPlan ?? loadPlan;
   try {
-    const observation = openPrPlanIdentity(mainPlanPath);
-    const identity = observation.kind === "readable" ? observation.identity : undefined;
-    const held = openPrViewPlans.get(planReader);
-    if (identity !== undefined && held?.path === mainPlanPath && held.identity === identity) {
-      mainPlan = held.plan;
+    if (deps.heldPlan) {
+      mainPlan = deps.heldPlan();
     } else {
-      openPrViewPlans.delete(planReader);
-      mainPlan = deps.readMainPlan ? deps.readMainPlan(repoRoot) : loadPlan(mainPlanPath);
-      if (identity !== undefined) openPrViewPlans.set(planReader, { path: mainPlanPath, identity, plan: mainPlan });
+      const observation = openPrPlanIdentity(mainPlanPath);
+      const identity = observation.kind === "readable" ? observation.identity : undefined;
+      const held = openPrViewPlans.get(planReader);
+      if (identity !== undefined && held?.path === mainPlanPath && held.identity === identity) {
+        mainPlan = held.plan;
+      } else {
+        openPrViewPlans.delete(planReader);
+        mainPlan = deps.readMainPlan ? deps.readMainPlan(repoRoot) : loadPlan(mainPlanPath);
+        if (identity !== undefined) openPrViewPlans.set(planReader, { path: mainPlanPath, identity, plan: mainPlan });
+      }
     }
   } catch {
     // An unreadable local plan only disables branch-derived trailer repair for this pass.
@@ -2789,8 +2797,12 @@ export function* openPrViewSteps(
     const reviewEndedRun = reviewState === "pending" && !statusConflict ? reviewStatusEndedRun((pr.statusCheckRollup ?? [])
       .find((c) => c.context === REVIEW_CTX || c.name === REVIEW_CTX)?.description) : undefined;
     const reviewEnded = reviewPendingOwnerDead !== true && reviewEndedRun !== undefined && reviewEndedRun === statusRunId;
+    // W1-T15805: the run that posted the live status wrote its own ending row for this head (it threw after claiming), so
+    // nothing owns the claim; another head's or another run's row is not read.
+    const ownerEnded = reviewPendingOwnerDead !== true && !reviewEnded && !statusConflict && reviewState === "pending" &&
+      statusRunId !== undefined && reviewRunThrew(ledger, statusRunId, pr.headRefOid, { prUrl: pr.url });
     // W1-T17691: the run that posted this hold has exited and the record it could not read now reads.
-    const recordReadable = reviewPendingOwnerDead !== true && !reviewEnded && !statusConflict && recoveredMetadata.has(pr.number) &&
+    const recordReadable = reviewPendingOwnerDead !== true && !reviewEnded && !ownerEnded && !statusConflict && recoveredMetadata.has(pr.number) &&
       refusal !== undefined && isUnreadRecordHold(pr.statusCheckRollup, refusal.missingMetadataRuns);
     // W1-T923 (ii): the synthetic `PR-<n>` fallback WITHOUT the plan-only restriction (#1991 is a DECISIONS.md PR).
     // Widens only where a gate failure's remedy is read from, not `unmetKey`/`criteriaRecoverable`.
@@ -2807,10 +2819,10 @@ export function* openPrViewSteps(
       taskId,
       reviewState,
       reviewPendingSince,
-      reviewPendingOwnerDead: reviewEnded || recordReadable ? true : reviewPendingOwnerDead,
+      reviewPendingOwnerDead: reviewEnded || ownerEnded || recordReadable ? true : reviewPendingOwnerDead,
       reviewPendingOwnerGone: reviewPendingOwnerDead === true ? "owner-pid-dead" : reviewEnded ? "review-ended"
-        : recordReadable ? "task-record-readable" : undefined,
-      reviewPendingOwnerGoneReason: reviewEnded ? reviewEndedRun : undefined,
+        : ownerEnded ? "owner-ended" : recordReadable ? "task-record-readable" : undefined,
+      reviewPendingOwnerGoneReason: reviewEnded ? reviewEndedRun : ownerEnded ? statusRunId : undefined,
       reviewPendingOwnerRunId: currentPendingRecord?.runId ? currentPendingRecord.runId : undefined,
       reviewPendingStatusRunId: statusRunId,
       reviewPendingUnseenHere,
@@ -2950,11 +2962,11 @@ type OpenPrCiFailureRead = (owner: string, repo: string, rollup: RollupCheck[] |
 const TICK_OPEN_PRS_QUERY =
   "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){" +
   "pullRequests(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:DESC}){" +
-  "nodes{number url headRefName headRefOid createdAt updatedAt body isDraft autoMergeRequest{enabledAt}}}}}";
+  "nodes{number url headRefName headRefOid createdAt updatedAt body isDraft isCrossRepository autoMergeRequest{enabledAt}}}}}";
 
-async function fetchTickOpenPrs(owner: string, repo: string, read: GhApiFetcher, pacer: GhCallPacer, gate: HeadReadGate): Promise<OpenPrRest[]> {
+async function fetchTickOpenPrs(owner: string, repo: string, read: GhApiFetcher, pacer: GhCallPacer, gate: HeadReadGate, left: LeftToPerson): Promise<OpenPrRest[]> {
   try {
-    return await fetchOpenPrsWithPostedIdsAsync(owner, repo, read, pacer, gate);
+    return await fetchOpenPrsWithPostedIdsAsync(owner, repo, read, pacer, gate, left);
   } catch (restError) {
     if (!(restError instanceof GhPaceFloorStandDownError) || restError.resource !== "core") throw restError;
     const admission = githubInstallationBudget().admit();
@@ -2969,15 +2981,20 @@ async function fetchTickOpenPrs(owner: string, repo: string, read: GhApiFetcher,
         if (answer?.errors !== undefined) throw new Error("GraphQL open PR list returned errors");
         const nodes = answer?.data?.repository?.pullRequests?.nodes;
         if (!Array.isArray(nodes)) throw new Error("GraphQL open PR list carried no nodes");
-        return nodes.map((node) => {
+        return nodes.flatMap((node) => {
           if (!node || !Number.isSafeInteger(node.number) || node.number <= 0 || typeof node.url !== "string" ||
               typeof node.headRefName !== "string" || typeof node.headRefOid !== "string" || !node.headRefOid ||
               typeof node.updatedAt !== "string" || typeof node.createdAt !== "string" || typeof node.body !== "string" ||
               typeof node.isDraft !== "boolean" || node.autoMergeRequest === undefined) {
             throw new Error("GraphQL open PR list returned incomplete PR metadata");
           }
+          const refusal = headRepositoryRefusal(node, owner, repo);
+          if (refusal !== undefined) {
+            left({ number: node.number, url: node.url, headSha: node.headRefOid }, refusal);
+            return [];
+          }
           const { number, url, headRefName, headRefOid, createdAt, updatedAt, body, isDraft, autoMergeRequest } = node;
-          return { number, url, headRefName, headRefOid, createdAt, updatedAt, body, isDraft, autoMergeRequest, rollupUnreadable: true };
+          return [{ number, url, headRefName, headRefOid, createdAt, updatedAt, body, isDraft, autoMergeRequest, rollupUnreadable: true as const }];
         });
       });
     } catch (graphqlError) {
@@ -2992,10 +3009,11 @@ export function fetchOpenPrsWithPostedIdsAsync(
   read: GhApiFetcher,
   pacer: GhCallPacer | undefined,
   gate?: HeadReadGate,
+  left?: LeftToPerson,
 ): Promise<OpenPrRest[]> {
   const gated = gate ? gate.wrap(read) : read;
   return paceGhEntryAsync(pacer, isGhRateLimitError,
-    () => runStepsAsync(openPrsWithPostedIdsSteps(owner, repo, rollupPrefetchRead(owner, repo, gated, pacer, gate))));
+    () => runStepsAsync(openPrsWithPostedIdsSteps(owner, repo, rollupPrefetchRead(owner, repo, gated, pacer, gate), left)));
 }
 
 /** W1-T12530: when the open-PR list arrives, every head's check-run/status reads start at once through the pacer.
@@ -3020,7 +3038,7 @@ function rollupPrefetchRead(owner: string, repo: string, read: GhApiFetcher, pac
     const answer = read(args, onRateLimit);
     if (key !== list) return answer;
     return Promise.resolve(answer).then((rows) => {
-      for (const row of Array.isArray(rows) ? rows as Array<{ head?: { sha?: unknown } | null }> : []) {
+      for (const row of Array.isArray(rows) ? ownHeadRows(rows as RestPullRow[], owner, repo) : []) {
         const sha = row?.head?.sha;
         if (typeof sha !== "string" || sha === "") continue;
         start(checkRunsRestArgs(owner, repo, sha));
@@ -3147,7 +3165,7 @@ export function buildOpenPrViewsAsync(
       await sweeper.begin(dirname(stateDir), deps.ciGateSource?.checkoutRoot, deps.headReads?.io);
       let rows: OpenPrRest[] | undefined;
       try {
-        return (rows = await fetchOpenPrsWithPostedIdsAsync(owner, repo, transport, deps.pacer, sweeper.gate));
+        return (rows = await fetchOpenPrsWithPostedIdsAsync(owner, repo, transport, deps.pacer, sweeper.gate, leftToPersonRecorder(ledgerPath, "listing")));
       } finally {
         recordHeadReadCounts(stateDir, withHeadsInView(sweeper.gate.counts(), rows));
       }
@@ -3529,6 +3547,23 @@ function reconcileImplementationEvidence(
   return undefined;
 }
 
+/** W1-T18730: a listing GitHub never answered (socket closed, EPIPE) or answered 5xx. */
+const TRANSIENT_ESCALATION_LIST = /in-process read failed to reach GitHub|HTTP 5\d\d/;
+const ESCALATION_LIST_ATTEMPTS = 3;
+const ESCALATION_LIST_RETRY_MS = 500;
+
+/** Retries an idempotent listing; a failure that persists still throws, so the caller still records it. */
+async function retryTransientListing<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      if (attempt >= ESCALATION_LIST_ATTEMPTS || !TRANSIENT_ESCALATION_LIST.test(String((error as Error)?.message ?? error))) throw error;
+      await new Promise((resume) => setTimeout(resume, ESCALATION_LIST_RETRY_MS * attempt));
+    }
+  }
+}
+
 /** Await the daemon's issue listings before the synchronous derivation consumes their snapshot. */
 export async function buildEscalationReconcileCandidatesAsync(
   owner: string, repo: string, plan: Plan, ledgerPath: string,
@@ -3541,11 +3576,11 @@ export async function buildEscalationReconcileCandidatesAsync(
   let open: OpenIssue[];
   const source = injected.issues ?? ghIssueGatewayAsync(owner, repo);
   try {
-    open = await listRetirableEscalationIssuesAsync(source)
+    open = await retryTransientListing(() => listRetirableEscalationIssuesAsync(source))
       .catch((error: unknown) => {
         if (injected.issues || !(error instanceof GhPaceFloorStandDownError) || error.resource !== "core") throw error;
         // GraphQL has a separate budget. Re-read both labels so a partial REST list cannot reach the closer.
-        return listRetirableEscalationIssuesAsync(ghIssueGatewayGraphql(owner, repo));
+        return retryTransientListing(() => listRetirableEscalationIssuesAsync(ghIssueGatewayGraphql(owner, repo)));
       });
   } catch (error) {
     log?.("sweep.escalation_reconcile.list_failed", { error: String((error as Error)?.message ?? error) });

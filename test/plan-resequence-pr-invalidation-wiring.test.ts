@@ -68,7 +68,7 @@ function resequenceGh() {
         state: "open",
         body: `Remudero-Task: ${TASK_ID}\n`,
         updated_at: "2026-09-14T00:00:00Z",
-        head: { ref: `run-${TASK_ID}-1789232400000`, sha: SHA },
+        head: { ref: `run-${TASK_ID}-1789232400000`, sha: SHA, repo: { full_name: "o/r" } },
         auto_merge: null,
       }]),
     },

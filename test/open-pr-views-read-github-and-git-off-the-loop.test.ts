@@ -24,7 +24,7 @@ function row(number: number): Record<string, unknown> {
   return {
     number, html_url: `https://github.com/o/r/pull/${number}`, state: "open", draft: false,
     title: `fix: ${number}`, body: `Remudero-Task: W1-T${number}`, updated_at: "2026-10-08T00:00:00Z",
-    created_at: "2026-10-08T00:00:00Z", head: { ref: `run-W1-T${number}-1`, sha: `sha${number}` },
+    created_at: "2026-10-08T00:00:00Z", head: { ref: `run-W1-T${number}-1`, sha: `sha${number}`, repo: { full_name: "o/r" } },
   };
 }
 

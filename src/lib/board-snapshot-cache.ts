@@ -262,6 +262,21 @@ function writeFully(io: BoardSnapshotIo, fd: number, buffer: Buffer): void {
   }
 }
 
+/** What the readers of a closed pull request's text look for besides a task id, each at the start of a line. */
+const TEXT_MARKERS = /^Remudero-Task:\s*.*$|(?<![^\n])Resolves feedback\b[^\n]*/gm;
+
+/**
+ * W1-T18934: a closed pull request's row for a thread that reads the board: of its text only the marker lines and the task
+ * ids. MEASURED 2026-12-25 on 700 of core's pull requests: the text of 24,892 takes 103 MiB per thread, this part under 1.
+ * The ids come first, so that none of them can follow a marker that has no value and be taken for it. A row that lost text
+ * says so. {@link TEXT_MARKERS} must name what a new reader looks for; the collectors' own cache keeps the whole text.
+ */
+export function boardReaderRow(row: BoardPrRest): BoardPrRest {
+  const kept = [...new Set(row.body.match(/W1-T[0-9]+/g) ?? []), ...(row.body.match(TEXT_MARKERS) ?? [])].join("\n");
+  // A match is a slice that keeps the whole text in memory; a round trip through JSON is a copy of its own.
+  return kept.length >= row.body.length ? row : { ...row, body: JSON.parse(JSON.stringify(kept)) as string, bodyCut: true };
+}
+
 /** W1-T13665: a row's line as read, copied out of the read buffer, with its newline. */
 function lineCopy(raw: Buffer): Buffer {
   const line = Buffer.allocUnsafe(raw.length + 1);
@@ -511,6 +526,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   const emit = options.log ?? (() => {});
   const rollup = boardRefreshRollup(options.log);
   const unchangedWritten = new Set<string>();
+  const readerOnly = options.readerOnly;
   const repository = `${owner}/${repo}`;
   const path = boardSnapshotPath(root, owner, repo);
   const maxBytes = options.bounds?.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -592,17 +608,20 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
           throw new SnapshotRefusal("invalid_row");
         }
         if (closed.has(record.row.number)) throw new SnapshotRefusal("duplicate_row");
-        const held = { ...record.row, autoMergeRequest: null };
-        closed.set(record.row.number, held);
+        const whole: BoardPrRest = { ...record.row, autoMergeRequest: null };
+        const held = readerOnly ? boardReaderRow(whole) : whole;
+        const prior = readerOnly?.prior?.closed?.get(record.row.number);
+        closed.set(record.row.number, prior && sameScalarFields(held, prior) ? prior : held);
         // Held only when the parsed row is the commit's own disk form, so a reused line is byte-for-byte the fresh one.
-        if (sameFlatRow(record.row, closedForDisk(held))) loadedLines.closed.set(record.row.number, { row: record.row, line: lineCopy(raw) });
+        if (!readerOnly && sameFlatRow(record.row, closedForDisk(held))) loadedLines.closed.set(record.row.number, { row: record.row, line: lineCopy(raw) });
       } else if (record.type === "issues") {
         if (!header.channels.issues.complete || !isIssueRow(record.row, maxStringBytes)) {
           throw new SnapshotRefusal("invalid_row");
         }
         if (issues.has(record.row.url)) throw new SnapshotRefusal("duplicate_row");
-        issues.set(record.row.url, { ...record.row });
-        loadedLines.issues.set(record.row.url, { row: record.row, line: lineCopy(raw) });
+        const prior = readerOnly?.prior?.issues?.get(record.row.url);
+        issues.set(record.row.url, prior && sameScalarFields(record.row, prior) ? prior : { ...record.row });
+        if (!readerOnly) loadedLines.issues.set(record.row.url, { row: record.row, line: lineCopy(raw) });
       } else {
         throw new SnapshotRefusal("invalid_row");
       }
@@ -716,6 +735,8 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   };
 
   state = load();
+  // The options live as long as this cache, so a `prior` left in them would keep every earlier copy of the board.
+  if (readerOnly) readerOnly.prior = undefined;
   reobserve();
 
   /**
@@ -1191,7 +1212,7 @@ export function createBoardSnapshotReader(options: SnapshotOptions = {}): BoardS
       }
       return hit.rows;
     }
-    const cache = createBoardSnapshotCache(root, owner, repo, options);
+    const cache = createBoardSnapshotCache(root, owner, repo, { ...options, readerOnly: { prior: hit?.rows } });
     const rows = cache.rows!();
     if (identity === undefined) held.delete(path);
     else held.set(path, { identity, observation, cache, rows });
@@ -1218,6 +1239,12 @@ interface SnapshotOptions {
    * per cache, the latest commit replacing any queued one. Serve sets it: its board pass runs on the request loop.
    */
   writeBehind?: boolean | { write?: (stage: string, path: string, buffers: readonly Buffer[]) => Promise<void> };
+  /**
+   * W1-T18903: the load is for a thread that reads the board and never commits. It keeps no line bytes, which only a commit
+   * reuses, and a row that is the same as in `prior` stays the object the thread already holds, so a changed file adds
+   * its changed rows and not a second copy of every row. A closed row keeps part of its text ({@link boardReaderRow}). The load takes `prior` out again.
+   */
+  readerOnly?: { prior?: SharedBoardSnapshotRows };
 }
 
 /**
