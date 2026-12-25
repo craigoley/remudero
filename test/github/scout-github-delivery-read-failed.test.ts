@@ -28,7 +28,7 @@ const readKey = (): string => privateKey.export({ type: "pkcs8", format: "pem" }
 const networkError = (code: string): Error => new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) });
 
 /** GitHub's two reads; the first `failures` requests throw `error` before any answer. */
-function github(failures: number, error: () => Error) {
+function droppingFetch(failures: number, error: () => Error) {
   const methods: string[] = [];
   const waits: number[] = [];
   const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
@@ -51,9 +51,9 @@ async function pass(t: TestContext, api: ReturnType<typeof defaultDeliveryLogApi
   return { result, rows };
 }
 
-test("W1-T18734: github.delivery.read_failed no longer recurs when a connection fails for a moment", async (t) => {
+test("W1-T18734: github.delivery.read_failed no longer recurs", async (t) => {
   for (const code of ["ENOTFOUND", "ECONNRESET"]) {
-    const up = github(2, () => networkError(code));
+    const up = droppingFetch(2, () => networkError(code));
     const { result, rows } = await pass(t, up.api);
     assert.deepEqual(result, { ledgered: 1, failed: false }, code);
     assert.deepEqual(rows.map((row) => row.step), [GITHUB_DELIVERY_STEP], code);
@@ -61,24 +61,24 @@ test("W1-T18734: github.delivery.read_failed no longer recurs when a connection 
   }
 });
 
-test("W1-T18734: the symptom is still recorded when its failure occurs, naming the network error", async (t) => {
-  const down = github(Infinity, () => networkError("ENOTFOUND"));
+test("W1-T18734: the symptom is still recorded when its failure occurs", async (t) => {
+  const down = droppingFetch(Infinity, () => networkError("ENOTFOUND"));
   const { result, rows } = await pass(t, down.api);
   assert.deepEqual(result, { ledgered: 0, failed: true });
   assert.deepEqual(rows, [{ step: GITHUB_DELIVERY_READ_FAILED_STEP, hook_id: APP_HOOK_ID, status_class: "transport", code: "ENOTFOUND" }]);
   assert.equal(down.methods.length, 3, "the retries are bounded");
 
-  const timedOut = github(Infinity, () => new DOMException("aborted", "TimeoutError"));
+  const timedOut = droppingFetch(Infinity, () => new DOMException("aborted", "TimeoutError"));
   assert.equal((await pass(t, timedOut.api)).rows[0]!.code, "TimeoutError");
 });
 
 test("a redelivery POST is resent only when GitHub never received it", async () => {
   const post = "app/hook/deliveries/7/attempts";
-  const unsent = github(1, () => networkError("UND_ERR_CONNECT_TIMEOUT"));
+  const unsent = droppingFetch(1, () => networkError("UND_ERR_CONNECT_TIMEOUT"));
   await unsent.api(post, "POST");
   assert.deepEqual(unsent.methods, ["POST", "POST"]);
 
-  const maybeSent = github(1, () => networkError("ECONNRESET"));
+  const maybeSent = droppingFetch(1, () => networkError("ECONNRESET"));
   await assert.rejects(maybeSent.api(post, "POST"), (error) => (error as DeliveryLogReadError).code === "ECONNRESET");
   assert.deepEqual(maybeSent.methods, ["POST"]);
 });
