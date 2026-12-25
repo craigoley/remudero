@@ -3192,7 +3192,7 @@ import { readGithubWebhookSecret, resolveGithubWebhookSecretFilePath } from "./l
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { armCliTokenRenewal } from "./lib/cli-token-renewal.js";
 import { withManagedGardenTokenRefresh } from "./lib/managed-garden-token.js";
-import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, movedNoPrRunBranches, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry } from "./lib/branch-reaper.js";
+import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, movedNoPrRunBranches, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readPatchIdEquivalenceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry, type PatchIdMiss } from "./lib/branch-reaper.js";
 // The repo-location cluster (W1-T2260) MOVED to ./lib/repo-location.ts, together with the
 // initialiser (`resolveRepoRoot`) its own declaration (`repoRoot`) depends on — a move, never
 // an interface change. `resolveRepoRoot` is re-exported below so every existing import path
@@ -14153,6 +14153,9 @@ export type ReapBranchesOpts = {
    *  leaves out the update, and then no set is removed. */
   leftoverPullSets?: Readonly<Record<string, number>>;
   onLeftoverPullSetsUpdate?: (next: Record<string, number>) => void;
+  /** Patch comparisons the last pass made that found work not in main; kept, they are made again only when main changes them. */
+  patchIdMisses?: Readonly<Record<string, PatchIdMiss>>;
+  onPatchIdMissesUpdate?: (next: Record<string, PatchIdMiss>) => void;
   /** Names why a pass exits non-zero (drift, a refused or failed prune), so a caller's ledger row
    *  reports the cause rather than only the code. */
   onExitReason?: (reason: string) => void;
@@ -14398,26 +14401,20 @@ function* reapBranchesSteps(
   // A failed bulk walk reads every head "open", so it proves no "none" and must not clear the cache.
   if (!prReadFailed) opts.onNoPrHeadCacheUpdate?.(nextNoPrHeadCache(facts, tipShaByName));
 
-  // PRIMARY CONTROL: bound patch-id work per head; over-cap or unreadable histories stay unknown.
-  const patchIdCommitCap = 100;
-  for (const f of facts) {
-    const sha = tipShaByName.get(f.name);
-    if (f.prState !== "none" || f.tipInMain !== false || sha === undefined) continue;
-    try {
-      const commits = (yield* step(() => containmentGit([
-        "log", "--format=%H", `--max-count=${patchIdCommitCap + 1}`, `origin/main..${sha}`,
-      ]))).trim().split("\n").filter(Boolean);
-      if (commits.length === 0 || commits.length > patchIdCommitCap) continue;
-      const patches = (yield* step(() => containmentGit(["cherry", "origin/main", sha])))
-        .trim().split("\n").filter(Boolean);
-      // Cherry omits merges: only a complete answer for every counted commit can certify a head.
-      if (patches.length === commits.length && patches.every((line) => /^[+-] [0-9a-f]+$/.test(line))) {
-        f.patchIdEquivalentInMain = patches.every((line) => line.startsWith("- "));
-      }
-    } catch (err) {
-      if (!opts.quiet) console.error(`rmd reap-branches: patch-id equivalence unknown for ${f.name} (${String(err)})`);
-    }
-  }
+  // Compared with one main commit throughout, so an answer kept for the next pass names exactly what it was judged against.
+  const mainTip = remoteTips.get("main")?.sha;
+  const patchIds = mainTip === undefined ? undefined : yield* readPatchIdEquivalenceSteps(
+    containmentGit, mainTip,
+    new Map(facts.flatMap((f): Array<[string, string]> => {
+      const sha = tipShaByName.get(f.name);
+      return f.prState === "none" && f.tipInMain === false && sha !== undefined ? [[f.name, sha]] : [];
+    })),
+    opts.patchIdMisses ?? {},
+    (name, why) => printError(`rmd reap-branches: patch-id equivalence unknown for ${name} (${why})`),
+  );
+  for (const f of facts) f.patchIdEquivalentInMain = patchIds?.equivalent.get(f.name);
+  // A failed bulk walk reads every head "open", so none was compared and the kept answers must stand.
+  if (patchIds && !prReadFailed) opts.onPatchIdMissesUpdate?.(patchIds.misses);
 
   const plan = planBranchReap(facts, DECLARED_BRANCH_GUARDS);
   const readFile = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
@@ -14564,6 +14561,7 @@ function* reapBranchesSteps(
         leftover_pull_refs_removed: leftoverPullSets.removedRefs,
         leftover_pull_sets_waiting: Object.keys(leftoverPullSets.firstSeen).length,
       }),
+      ...(patchIds && { patch_ids_compared: patchIds.compared, patch_ids_reused: patchIds.reused }),
       reasons,
     });
   }
@@ -14641,7 +14639,7 @@ function* reapBranchesSteps(
   const openNumbers = new Set<string>();
   let openSnapshotMatches = true;
   try {
-    // The patch-id reads above take minutes on a large corpus, and any open PR that moves meanwhile voids the whole
+    // The first patch comparison of a large corpus takes minutes, and any open PR that moves meanwhile voids the whole
     // walk. So a stale walk is read once more here, seconds before the open heads it is compared with.
     for (let walkedAgain = false; ; walkedAgain = true) {
       openHeads = undefined;
@@ -33884,6 +33882,10 @@ function* automaticBranchReapSteps(
       leftoverPullSets: state.leftoverPullSets,
       onLeftoverPullSetsUpdate: (next) => {
         state.leftoverPullSets = next;
+      },
+      patchIdMisses: state.patchIdMisses,
+      onPatchIdMissesUpdate: (next) => {
+        state.patchIdMisses = next;
       },
     }, hostWorktreeGitAsync, exec);
   } catch (e) {
