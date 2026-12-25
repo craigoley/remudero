@@ -77,12 +77,13 @@ export function snapshotParseCount(): number {
 
 /** INVARIANT bounded-canonical-validation-memory (W1-T15570): tasks are serialized, hashed and visited one record at a
  *  time, so the scratch text never holds more than one task. The one-item array gives the task's text as a list element. */
-function digestRecords(tasks: readonly Task[], visit?: (record: string) => void): string {
+function digestRecords(tasks: readonly Task[], visit?: (record: string, index: number) => void): string {
   const hash = createHash("sha256");
-  for (const task of tasks) {
+  for (let index = 0; index < tasks.length; index++) {
+    const task = tasks[index]!;
     const record = JSON.stringify([task]);
     hash.update(record, "utf8");
-    visit?.(record);
+    visit?.(record, index);
   }
   return hash.digest("hex");
 }
@@ -97,22 +98,41 @@ function canonicalParseVerdict(tasks: readonly Task[]): boolean {
   }
   snapshotParses++;
   let verdict = true;
-  // The one rule the parser applies across records: an id appears once in the whole list.
-  const ids = new Set<string>();
-  const validated = digestRecords(tasks, record => {
-    if (!verdict) return;
+  // Ordinary records use their task object's id, which the structural pass checks for duplicates.
+  // Only custom serialization needs the parser's separate cross-record duplicate check; do that
+  // pairwise so even that path retains no plan-sized collection of parsed ids.
+  let customSerializedId = false;
+  const parseId = (index: number): string | undefined => {
     try {
-      const { id } = parseTasksFromJson(record, "secondary catalog shadow snapshot")[0]!;
-      verdict = !ids.has(id);
-      ids.add(id);
+      const record = JSON.stringify([tasks[index]]);
+      return parseTasksFromJson(record, "secondary catalog shadow snapshot")[0]!.id;
     } catch (error: unknown) {
       // The parser refuses this text whenever it sees it, so its refusal is the verdict.
       void error;
       verdict = false;
+      return undefined;
     }
+  };
+  const inspected = digestRecords(tasks, (record, index) => {
+    if (!verdict) return;
+    let id: string | undefined;
+    try { id = parseTasksFromJson(record, "secondary catalog shadow snapshot")[0]!.id; }
+    catch (error: unknown) { void error; verdict = false; }
+    if (id !== tasks[index]!.id) customSerializedId = true;
   });
+  if (verdict && customSerializedId) {
+    for (let index = 0; index < tasks.length && verdict; index++) {
+      const id = parseId(index);
+      if (id === undefined) break;
+      for (let earlier = 0; earlier < index && verdict; earlier++) {
+        const earlierId = parseId(earlier);
+        if (earlierId === undefined || earlierId === id) verdict = false;
+      }
+    }
+  }
+  const validated = digestRecords(tasks);
   // A snapshot that reads differently the second time is refused, and nothing is kept under either content.
-  if (validated !== key) return false;
+  if (inspected !== key || validated !== key) return false;
   snapshotVerdicts.set(key, verdict);
   if (snapshotVerdicts.size > KEPT_SNAPSHOT_VERDICTS) snapshotVerdicts.delete(snapshotVerdicts.keys().next().value!);
   return verdict;
