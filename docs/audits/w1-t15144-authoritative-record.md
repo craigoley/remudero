@@ -45,3 +45,42 @@ Before editing, `git show origin/main:docs/audits/w1-t15144-authoritative-record
 reported that the path did not exist, so neither required grep proof could pass
 there. Its local `origin/main` path history was empty. The live W1-T17087 dispatch
 ref was present; it was consulted only for the current task's claim check.
+
+## GitHub evidence from PR #22160 (added later)
+
+Source record: [pr-22160-api-record.md](pr-22160-api-record.md), at repository path docs/audits/pr-22160-api-record.md. Every value below is copied from that record; GitHub, the ledger and commits were not re-fetched for this section.
+
+The ABSENT verdict above is not overturned by the API evidence below; it remains a statement about the checkout's plan surfaces.
+
+Recorded API fields:
+
+```text
+endpoint: repos/craigoley/remudero/pulls/22160
+merged: true
+merged_at: 2026-12-13T10:51:25Z
+merge_commit_sha: 769ffb5f48a9a45d21db6cfde457966fa1d1c540
+head_ref: run-W1-T15144-1797153463543
+base_ref: main
+body_sha256: 1cf0afa2d211b312d726b1d4774e228e0aef054eeba219029666ebb8a1683a35
+merge_commit_trailer: Remudero-Task: W1-T15144
+```
+
+Stored body of PR #22160, verbatim (519 bytes, SHA-256 1cf0afa2d211b312d726b1d4774e228e0aef054eeba219029666ebb8a1683a35):
+
+```markdown
+Trace the plan-task-move offer path to its last-good record and record each ceiling it enforces
+
+## Decisions
+
+- Keep private task fields host-side.
+
+Acceptance:
+- the note traces the plan-task-move offer path to the last-good record it reads | grep: last-good in docs/recon/plan-task-move-offer-ceilings.md
+- the note states, for the plan-task-move offer path, whether it enforces each ceiling it defines or inherits | grep: ceiling enforcement in docs/recon/plan-task-move-offer-ceilings.md
+
+Remudero-Task: W1-T15144
+```
+
+This establishes the public task description and acceptance record, not recovery of the original private host-side catalog. The public record carries the Remudero-Task: W1-T15144 trailer and its two grep-labelled acceptance criteria.
+
+The proof labels are recorded here; this audit does not claim they were executed or independently establish the underlying implementation.
