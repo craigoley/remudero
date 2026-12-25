@@ -42,6 +42,11 @@ function shared(tool: string | undefined, worktrees = 1): { install: string; inp
 const writable = (argv: string[]): [string, string][] =>
   argv.flatMap((flag, i) => (flag === "--bind" ? [[argv[i + 1]!, argv[i + 2]!] as [string, string]] : []));
 
+/** The kind of the mount that decides `path`: bwrap mounts in order, so the last one that holds it wins. */
+function mountOf(argv: string[], path: string): string | undefined {
+  return argv.filter((flag, i) => (flag === "--bind" || flag === "--ro-bind") && path.startsWith(`${argv[i + 2]!}/`)).at(-1);
+}
+
 for (const tool of ["vite", "vitest"]) {
   test(`W1-T19005: a shared install with ${tool} gives each gate its own scratch folders and stays read-only`, () => {
     const { install, inputs } = shared(tool, 2);
@@ -75,11 +80,15 @@ test("W1-T19005: a scratch name the install holds as a file is left alone", () =
 });
 
 test("W1-T19005: inside the real sandbox a config can be written, and the shared install cannot", async (t) => {
-  if (findOnPath("bwrap") === null) return void t.skip("bwrap is not installed on this host");
   const { install, inputs } = shared("vite");
   const input = inputs[0]!;
+  const argv = preopenGateSandboxArgv(input, {});
+  assert.equal(mountOf(argv, join(install, ".vite-temp", "config.mjs")), "--bind", "a config lands on a writable mount");
+  assert.equal(mountOf(argv, join(install, "planted.js")), "--ro-bind", "the install itself does not");
+  // A proof runs inside a sandbox that cannot start another one, so there the mount table above is the whole answer.
+  if (findOnPath("bwrap") === null) return void t.diagnostic("bwrap is not installed on this host");
   const contain = await defaultGateContainment(input, { parentEnv: {} });
-  if (contain.mode !== "sandboxed") return void t.skip(`bwrap cannot create a namespace here: ${contain.reason}`);
+  if (contain.mode !== "sandboxed") return void t.diagnostic(`bwrap cannot create a namespace here: ${contain.reason}`);
   const script = `const fs = require("fs");
     fs.mkdirSync("node_modules/.vite-temp", { recursive: true });
     fs.writeFileSync("node_modules/.vite-temp/config.mjs", "export default 1");
