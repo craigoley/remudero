@@ -78,7 +78,7 @@ import {
   BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason,
   baseReproductionFiles, ciContradictedProbeFiles, decideBaseReproduction, failingRuleSuitesFromCiFailures, failingTestFilesFromCiFailures,
   isMainGreenOnItsOwnHead, mainFailingTestFiles, mainFormerlyFailingTestFiles, RULE_CHECKS_CHECK,
-  probeCacheFromLedger, probeCacheKey, refundedStrikeKeys, strikesToRefund, type BaseProbeFile, type BaseProbeResult,
+  probeCacheFromLedger, probeCacheKey, refundedStrikeKeys, standingClearProbe, strikesToRefund, type BaseProbeFile, type BaseProbeResult,
   assessRefreshClearance, GITHUB_COMPARE_FILES_LISTED, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshClearanceKey,
   refreshedOnSameRed, refreshRecordsFromLedger, refusedRefreshClearancesFromLedger,
   topLevelTapFailures, type ImportClosureRead, type RefreshArm, type RefreshClearance, type RefreshHistorySource,
@@ -35125,7 +35125,13 @@ async function runSweepPinned(
                 if (mainCannotFail) extraDisposedFields = { ...extraDisposedFields, main_probe_skipped: reproductionFiles };
               }
               if (reproductionFiles.length > 0 && !mainCannotFail && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
-                const row = await probeMain(pr, reproductionFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
+                // W1-T18996: a later main cannot have caused a red this head already had, so a finished clear probe is not run again.
+                const standing = reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
+                  ? standingClearProbe(reproductionHistory, pr, reproductionFiles) : undefined;
+                if (standing !== undefined) extraDisposedFields = { ...extraDisposedFields, main_probe_standing: standing.main_sha };
+                const row = standing !== undefined
+                  ? { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, head_sha: pr.headSha, ...standing }
+                  : await probeMain(pr, reproductionFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
                 if (row === undefined) {
                   acted = false;
                   const reason = `${BASE_PROBE_RUNNING_REASON} at main ${mainTipSha}: ${reproductionFiles.join(", ")} — no fix dispatched or strike spent`;
@@ -35135,7 +35141,7 @@ async function runSweepPinned(
                 const { verdict } = row;
                 const contradicted = verdict !== "clear" && reproductionFiles.every((file) => ciContradictedProbeFiles([...reproductionHistory, { ...row, step: "sweep.base_reproduction" }]).has(file));
                 // W1-T7848: what this probe saw of main's rule suites, the only observer rule-checks has on main.
-                if (!contradicted) observeRuleChecks(pr, mainTipSha, verdict, failingRuleSuitesFromCiFailures(ciFailuresForFix));
+                if (!contradicted) observeRuleChecks(pr, row.main_sha, verdict, failingRuleSuitesFromCiFailures(ciFailuresForFix));
                 if (contradicted) {
                   appendLine(deps.ledgerPath, { ...row, step: BASE_REPRODUCTION_CONTRADICTED_STEP });
                 } else if (verdict === "reproduced") {
@@ -35195,7 +35201,7 @@ async function runSweepPinned(
                 const arm = fixedOnMain ? "base-fixed" as const : "base-red" as const;
                 const admit = { pr, arm, heldSinceMs: heldSinceMs(pr), row: fixedOnMain
                   ? baseFixedRefreshRow(deps.runId, pr, mainTipSha, reproductionFiles, undefined, refreshChecks)
-                  : { ...row, step: BASE_RED_REFRESH_STEP, check_names: refreshChecks } };
+                  : { ...row, main_sha: mainTipSha, step: BASE_RED_REFRESH_STEP, check_names: refreshChecks } };
                 // W1-T13156: a light pass assesses the head, presses nothing, and names it for the pass's one admission.
                 const handOff = handsRefreshToLightAdmission && refreshable && fixedOnMain;
                 const clearance = refreshable && (deps.updateBranch || handOff)
