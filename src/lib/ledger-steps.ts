@@ -594,7 +594,7 @@ const SEED_ROWS: readonly SeedRow[] = [
     step: "review.reviewer.learned_preference",
     meaning:
       "The reviewer provider learned for one risk level changed. from and to are the provider before and after " +
-      "(null: the preference .remudero/mounts.yaml declares). The row gives each provider's false-FAIL rate on " +
+      "(null: the reviewer preference the mounts table declares). The row gives each provider's false-FAIL rate on " +
       "controls and detection rate on escaped defects over the cases both judged, with their counts, and the " +
       "sequential test's p-value per metric and for the decision. The router reads each level's newest row.",
     writer: ["refreshLearnedReviewers"],
