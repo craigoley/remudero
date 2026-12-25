@@ -7166,6 +7166,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         settled.abort();
       }
     };
+    // W1-T18858: the trailer goes on before the checks. Added after the first push, it made a new head of the same tree, and that
+    // head was checked and pushed a second time. A branch that is already on origin keeps the amend after the push, below.
+    const addTrailerBeforeFirstPush = async (): Promise<void> => {
+      if (harnessCommitRefusedNow()) return;
+      const pushed = await hostWorktreeGitAsync(worktreePath, ["for-each-ref", `refs/remotes/origin/${branch}`]);
+      if (pushed.trim() === "") appendTaskTrailerToCommit(worktreePath, task.id);
+    };
     const gateDue = preopenGate !== undefined && !parseReport(fullText(impl))?.prUrl;
     if (gateDue) {
       const workerYield = await yieldAtWorkerBoundary("worker", "preopen_gate");
@@ -7173,6 +7180,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       reprovisionInstallIfDrifted("preopen_gate");
       // W1-T9741: commit first, so the gate judges the tree the push sends; a refused commit spends no gate.
       await commitShellLessBuild();
+      await addTrailerBeforeFirstPush();
     }
     const gateRan = gateDue && !harnessCommitRefusedNow();
     if (preopenGate !== undefined && gateRan) {
@@ -7214,6 +7222,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const gateFail = failOnWorkerError(impl, "implement.preopen_continued");
         if (gateFail) return gateFail;
         await commitShellLessEditsAgain();
+        await addTrailerBeforeFirstPush();
         const regated = await gateOrYield(preopenGate);
         if ("yielded" in regated) return regated.yielded;
         const repairedGate = regated.result;
@@ -7539,6 +7548,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             `the task under-declares files:; pushing and flagging on the PR: ${outOfScope.join(", ")}`,
         );
       }
+      await addTrailerBeforeFirstPush();
       say("fallback: pushing branch from orchestrator (outside sandbox)");
       dropTierRowsBeforePush(worktreePath, log);
       // W1-T4797: CI's diff-coverage, scoped, BEFORE the push. `uncovered` goes to the bounded repair rung with

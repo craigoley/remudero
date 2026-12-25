@@ -35,7 +35,7 @@ export const PUSH_GATE_TRUST = "harness-observed";
 export interface PushGateKey {
   tree: string;
   head: string;
-  /** The origin/main sha the hook judges against. */
+  /** The merge base of origin/main and the head: the commit that the hook's checks compare the head with (W1-T18858). */
   base: string;
   localRef: string;
   localSha: string;
