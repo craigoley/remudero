@@ -610,6 +610,15 @@ const batchedOnce = (source: BoardPrRest): { row: BatchedPr; hash: string } => {
   batchedRows.set(source, made);
   return made;
 };
+/** An issue row is taken as it is, so only its hash is kept. */
+const issueHashes = new WeakMap<BoardIssueRest, string>();
+const issueHashOnce = (row: BoardIssueRest): string => {
+  const held = issueHashes.get(row);
+  if (held !== undefined) return held;
+  const hash = createHash("sha1").update(JSON.stringify(row)).digest("hex");
+  issueHashes.set(row, hash);
+  return hash;
+};
 
 /** A gateway keeps the rows it was built over, so a reader that keeps one keeps its parse from being repeated. */
 const gatewayRows = new WeakMap<GitHub, SharedBoardSnapshotRows>();
@@ -626,7 +635,7 @@ function closedHalfOf(rows: SharedBoardSnapshotRows): ClosedHalf {
   const hash = createHash("sha1");
   for (const b of batched) hash.update(`${b.hash}\n`);
   hash.update("issues\n");
-  for (const row of issues) hash.update(`${JSON.stringify(row)}\n`);
+  for (const row of issues) hash.update(`${issueHashOnce(row)}\n`);
   const half: ClosedHalf = { closed, issues, present: rows.closed !== undefined, digest: hash.digest("hex") };
   closedHalves.set(key, { issues: rows.issues, half });
   return half;

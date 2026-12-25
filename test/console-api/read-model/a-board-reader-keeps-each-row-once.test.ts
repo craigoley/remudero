@@ -104,14 +104,15 @@ test("W1-T18903 criterion 3: the reader lets go of earlier versions of the board
   assert.deepEqual(earlier.map((ref) => ref.deref() === undefined), [true, true, true]);
 });
 
-/** The closed rows of the fixture that `fn` turns into text, by number. */
-function textedRows(t: { mock: { method: typeof import("node:test").mock.method } }, fn: () => void): number[] {
+/** The rows of the fixture that `fn` turns into text: a pull request by its number, an issue by its address. */
+function textedRows(t: { mock: { method: typeof import("node:test").mock.method } }, fn: () => void): Array<number | string> {
   const spy = t.mock.method(JSON, "stringify");
   try {
     fn();
     return spy.mock.calls.flatMap((call) => {
-      const value = call.arguments[0] as { number?: unknown; headRefOid?: unknown } | null;
-      return typeof value?.number === "number" && typeof value.headRefOid === "string" ? [value.number] : [];
+      const value = call.arguments[0] as { number?: unknown; headRefOid?: unknown; url?: unknown } | null;
+      if (typeof value?.number !== "number" || typeof value.url !== "string") return [];
+      return [typeof value.headRefOid === "string" ? value.number : value.url];
     });
   } finally {
     spy.mock.restore();
@@ -120,25 +121,24 @@ function textedRows(t: { mock: { method: typeof import("node:test").mock.method 
 
 test("W1-T18903 criterion 4: a new observation time alone rebuilds nothing, and a changed file hashes only its changed rows", (t) => {
   const dir = root(t);
-  write(dir, prs(50), [issue(1)]);
-  const read = createBoardSnapshotReader();
+  write(dir, prs(50), [issue(1), issue(2)]);
+  const read = createBoardSnapshotReader({ clock: fixedClock(Date.now() + 20 * 60_000) });
   const gateway = () => snapshotGithub(dir, "o", "r", undefined, { read });
   let first: ReturnType<typeof gateway> | undefined;
-  assert.equal(textedRows(t as never, () => (first = gateway())).length, 50, "positive control: the first read hashes every row");
+  assert.equal(textedRows(t as never, () => (first = gateway())).length, 52, "positive control: the first read hashes every row");
 
   const seenBefore = read(dir, "o", "r").closedObservedAt;
   // An unchanged complete read in serve, minutes later: only the observation beside the file moves.
   assert.equal(createBoardSnapshotCache(dir, "o", "r", { clock: fixedClock(Date.now() + 10 * 60_000) }).commitClosed(prs(50)), true);
-  const later = createBoardSnapshotReader({ clock: fixedClock(Date.now() + 20 * 60_000) });
-  assert.notEqual(later(dir, "o", "r").closedObservedAt, seenBefore, "positive control: the observation moved");
+  assert.notEqual(read(dir, "o", "r").closedObservedAt, seenBefore, "positive control: the observation moved");
   let observed: ReturnType<typeof gateway> | undefined;
   assert.deepEqual(textedRows(t as never, () => (observed = gateway())), []);
   assert.equal(observed!.github, first!.github, "the gateway and its index are kept");
   assert.equal(observed!.content, first!.content);
 
-  write(dir, [...prs(50), pr(51)], [issue(1)]);
+  write(dir, [...prs(50), pr(51)], [issue(1), { ...issue(2, "CLOSED"), updatedAt: new Date(Date.parse(STAMP) + 1_000).toISOString() }]);
   let changed: ReturnType<typeof gateway> | undefined;
-  assert.deepEqual(textedRows(t as never, () => (changed = gateway())), [51]);
+  assert.deepEqual(textedRows(t as never, () => (changed = gateway())), [51, issue(2).url]);
   assert.notEqual(changed!.content, first!.content);
   assert.notEqual(changed!.github, first!.github);
   assert.equal(changed!.content, snapshotGithub(dir, "o", "r", undefined, { read: createBoardSnapshotReader() }).content, "a first read of the same file gives the same content");
