@@ -40,7 +40,7 @@ import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
-import { loadConfig, type Config } from "../../lib/config.js";
+import { loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
@@ -90,6 +90,7 @@ import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRoun
 import { type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
+import { headProviderClaimsOf, noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
 import { ghRequiredStatusCheckContexts, readLedgerLines, taskIdFromRunBranch } from "../../lib/status.js";
 import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, refusalRecurredAfterRuling, refusedTwiceOverride, repeatedFixRefusalReason, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type RedBaseRefreshFacts, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
 import { forcedRefreshFields, REFRESH_DECIDED_STEP } from "../../lib/refresh-value.js";
@@ -6519,6 +6520,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (repairHistory?.ok) repairHistory = { ...repairHistory, rows: repairHistory.rows.filter((row) => row.task_id === opts.taskId) };
     };
     keepThisRoundsRows();
+    // The providers this round's workers really ran on, so its self-check can prefer another lab.
+    const roundWriters = new Set<WorkerProviderId>();
+    const accountWriter = (result: WorkerResult): WorkerResult => {
+      const writer = deps.account(result);
+      noteWriter(roundWriters, writer);
+      return writer;
+    };
     let fixResult: WorkerResult;
     // W1-T1219: the spawn's elapsed ms on the SUCCESS path, the field `fix.spawn_abandoned` carries
     // on failure, folded into `fix.dispatch` so a completed spawn's duration is measurable at all.
@@ -6583,7 +6591,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return finish({ outcome: "spawn_abandoned", review, strikes, retriggers, reason: "spawn wall-clock bound exceeded", spawnAbandonedElapsedMs: spawnOutcome.elapsedMs });
       }
       spawnElapsedMs = spawnOutcome.elapsedMs;
-      fixResult = deps.account(spawnOutcome.result);
+      fixResult = accountWriter(spawnOutcome.result);
       const servedFields = fixReceipt.ledgerFields(fixResult);
       learnedArms?.settle?.(fixServedArm(servedFields, fixResult));
       if (fixResult.spawnWithheld) {
@@ -6688,7 +6696,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           resumeSessionId: fixResult.sessionId, continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
         }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
         if (turn.kind === "spawned") {
-          renameTurnCostUsd = deps.account(turn.result).costUsd ?? 0;
+          renameTurnCostUsd = accountWriter(turn.result).costUsd ?? 0;
           renameRefusal = await checkRoundRename();
         }
         deps.log("fix.rename_dodge_turn", { ...row, outcome: turn.kind !== "spawned" ? turn.kind : renameRefusal === undefined ? "cleared" : "still_refused",
@@ -6856,7 +6864,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           });
         // A turn the worker never started (a fleet hold, an abandoned admission) leaves the first refusal deciding.
         if (turn.kind === "spawned" && turn.result.notStarted === undefined) {
-          const answer = deps.account(turn.result);
+          const answer = accountWriter(turn.result);
           censusRetryCostUsd = answer.costUsd ?? 0;
           censusCheck = await checkRoundCensus();
           retryRefusal = censusCheck?.refusal;
@@ -7278,7 +7286,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           resumeSessionId: fixResult.sessionId, continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
         }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
         if (turn.kind !== "spawned" || turn.result.notStarted !== undefined) return undefined;
-        const result = deps.account(turn.result);
+        const result = accountWriter(turn.result);
         additionalFixCostUsd += result.costUsd ?? 0;
         const report = workerTranscript(result);
         const answered = anchoredFixOutcome(report);
@@ -7465,6 +7473,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const row = { round_id: roundId, pr_url: opts.prUrl, strike: attempt, head_sha: commitSha, attempt: check,
           ...selfCheckBoundFields(checkBound) };
         let decision: FixSelfCheckDecision;
+        const preference = selfCheckReviewerPreference({ runWriters: roundWriters, prClaims: headProviderClaimsOf(roundLedger, opts.prUrl),
+          pinnedReviewer: opts.reviewBase.reviewerMount.provider });
+        let reviewerFields = selfCheckReviewerFields(preference);
         try {
           const checkPrompt = buildFixSelfCheckPrompt({ task: opts.task, prUrl: opts.prUrl, owner: opts.reviewBase.owner,
             repo: opts.reviewBase.repo, commitSha, priorReasons });
@@ -7472,18 +7483,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           const result = await runBoundedFixSelfCheck(host.runFixSelfCheck({ worktreePath: opts.worktreePath, commitSha,
             prompt: checkPrompt, timeoutMs, signal: bound.signal, mount: opts.reviewBase.reviewerMount,
             settingsFile: opts.settingsFile, config: opts.config, budgetUsd: opts.budgetUsd, runId: opts.runId, taskId: opts.taskId,
+            excludeProviders: preference.excludeProviders,
           }), bound, timeoutMs);
+          reviewerFields = selfCheckReviewerFields(preference, result.worker);
           if (result.worker) additionalFixCostUsd += deps.account(result.worker).costUsd ?? 0;
           const headAfter = (await hostWorktreeGitAsync(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
           if (headAfter !== commitSha) throw new Error(`the self-check moved the worktree head to ${headAfter}`);
           decision = decideFixSelfCheck(result.transcript, acceptance);
         } catch (error) {
-          deps.log("fix.self_check", { ...row, state: "unavailable", criteria_total: acceptance.length,
+          deps.log("fix.self_check", { ...row, ...reviewerFields, state: "unavailable", criteria_total: acceptance.length,
             reason: String((error as Error)?.message ?? error).slice(0, 500), duration_ms: systemClock.now() - startedMs });
           return;
         }
         const stalled = selfCheckStalled(decision, previousUncleared);
-        deps.log("fix.self_check", { ...row, state: decision.state, criteria_total: decision.criteriaTotal,
+        deps.log("fix.self_check", { ...row, ...reviewerFields, state: decision.state, criteria_total: decision.criteriaTotal,
           cleared_count: decision.clearedCount, uncleared_count: decision.unclearedIndices.length,
           uncleared_indices: decision.unclearedIndices, duration_ms: systemClock.now() - startedMs,
           ...(stalled ? { stopped: "no-progress" } : {}) });
@@ -7497,7 +7510,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             resumeSessionId: fixResult.sessionId, continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
           }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
           if (turn.kind !== "spawned") return;
-          const turnResult = deps.account(turn.result);
+          const turnResult = accountWriter(turn.result);
           additionalFixCostUsd += turnResult.costUsd ?? 0;
           renameRefusal = await checkRoundRename();
           if (renameRefusal) return;
@@ -8182,7 +8195,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             continuation: workerContinuation(previousTurn, followupPrompt, opts.worktreePath),
           }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
           if (next.kind !== "spawned") break;
-          const result = deps.account(next.result);
+          const result = accountWriter(next.result);
           additionalFixCostUsd += result.costUsd ?? 0;
           previousTurn = result;
           sessionToResume = result.sessionId;

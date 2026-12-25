@@ -122,6 +122,7 @@ import { computeMatchedLearningsForArm, REAL_LEARNINGS_INJECTION_DEPS, resolveWi
 import { loadPlanIndex, renderPlanIndex } from "../../lib/plan-index.js";
 import { cappedOverrideFromLedger, isTddStrict, judgeRubric, resolveAutoMergeArm, type PlanCriteriaAtHeadResult, execWhitelistedProofAsync, type ReviewVerdict, type ReviewEvaluatorProvenance } from "../../lib/review.js";
 import { recordHeadProviderAfterPush, type HeadReflogEntry } from "../../lib/review-provider-provenance.js";
+import { noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
 import { decideDispatchClaim, releaseDispatchClaimAsync, releaseHeldDispatchClaim, realBootSweepHostProbe, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, yieldToFreshHandBuild, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { classifyGhFailure, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
@@ -6567,8 +6568,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const branch = await readPapercutRepositoryPaths(worktreePath, "HEAD", declared);
       return new Set([...base, ...declared.filter(path => branch.has(path))]);
     };
+    // The providers the build's workers really ran on, repair turns included, so its self-check can prefer another lab.
+    const implementWriters = new Set<WorkerProviderId>();
     const accountImplement = async (result: WorkerResult): Promise<WorkerResult> => {
       const worker = account(result);
+      noteWriter(implementWriters, worker);
       // Capture each terminal report before a repair continuation replaces it.
       const reportText = worker.text || worker.blocks.at(-1) || "";
       const parsed = parseWorkerPapercuts(reportText);
@@ -7331,6 +7335,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       runner: opts.implementSelfCheck ?? host.runImplementSelfCheck, gateRan, workerOpenedPr: parseReport(fullText(impl))?.prUrl !== undefined,
       task: { ...task, acceptance: [...((opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [])] },
       owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
+      writers: implementWriters,
       headSha: async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim(),
       continueWorker: async (lines) => {
         const next = await accountImplement(await spawn({
@@ -8636,6 +8641,8 @@ export async function maybeRunImplementSelfCheck(input: {
   reviewerMount: Pick<Mount, "model" | "provider" | "effort" | "maxTurns">;
   settingsFile: string;
   config: Config;
+  /** The providers this run's workers ran on, read at each check: a continuation can add one. */
+  writers?: ReadonlySet<WorkerProviderId>;
   budgetUsd?: number;
   runId: string;
   taskId: string;
@@ -8648,15 +8655,20 @@ export async function maybeRunImplementSelfCheck(input: {
   const runner = input.runner;
   if (!runner || !input.gateRan || input.workerOpenedPr || criteria.length === 0) return undefined;
   const timeoutMs = input.timeoutMs ?? FIX_SELF_CHECK_TIMEOUT_MS;
+  let reviewerFields: Record<string, unknown> = {};
   return runImplementSelfCheck({
     criteria, headSha: input.headSha, continueWorker: input.continueWorker, log: input.log,
     check: async (_attempt, commitSha) => {
       const bound = new AbortController();
+      const preference = selfCheckReviewerPreference({ runWriters: input.writers ?? [], pinnedReviewer: input.reviewerMount.provider });
+      reviewerFields = selfCheckReviewerFields(preference);
       const result = await runBoundedFixSelfCheck(runner({ worktreePath: input.worktreePath, commitSha,
         prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha }),
         timeoutMs, signal: bound.signal, mount: input.reviewerMount, settingsFile: input.settingsFile, config: input.config,
-        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId }), bound, timeoutMs);
+        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId, excludeProviders: preference.excludeProviders }), bound, timeoutMs);
+      reviewerFields = selfCheckReviewerFields(preference, result.worker);
       return result.transcript;
     },
+    reviewerFields: () => reviewerFields,
   });
 }

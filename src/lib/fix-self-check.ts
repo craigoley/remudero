@@ -7,7 +7,7 @@
  * and records the result. The posted review stays the only gate: this module never blocks a push.
  */
 import { systemClock, type Clock } from "./clock.js";
-import type { Config } from "./config.js";
+import type { Config, WorkerProviderId } from "./config.js";
 import { createIncrementalLedgerUnion } from "./ledger-union.js";
 import type { Mount } from "./mounts.js";
 import { visibleCriteria, type AcceptanceCriterion } from "./plan.js";
@@ -202,6 +202,8 @@ export interface FixSelfCheckRunArgs {
   budgetUsd?: number;
   runId: string;
   taskId: string;
+  /** Providers to skip while another is eligible: the writer's, so another lab judges. */
+  excludeProviders?: readonly WorkerProviderId[];
 }
 
 export interface FixSelfCheckRunResult { transcript: string; worker?: WorkerResult }
@@ -213,6 +215,7 @@ export async function runFixSelfCheckWith(
   const worker = await spawn({
     cwd: args.worktreePath, permissionMode: "bypassPermissions", settingsFile: args.settingsFile,
     model: args.mount.model, mountProvider: args.mount.provider, effort: args.mount.effort, maxTurns: args.mount.maxTurns,
+    ...(args.excludeProviders?.length ? { excludeProviders: args.excludeProviders } : {}),
     maxBudgetUsd: args.budgetUsd, config: args.config,
     tools: SPECIALIST_TOOLS, sandboxIntent: "disposable-review", ...cashDivertSpawnFields("review"),
     runId: args.runId, taskId: args.taskId, signal: args.signal, prompt: args.prompt,
@@ -265,6 +268,8 @@ export async function runImplementSelfCheck(input: {
   check: ImplementSelfCheckRun;
   continueWorker: ImplementSelfCheckContinue;
   log: (step: string, row: Record<string, unknown>) => void;
+  /** Read after each check, for its row: who wrote the change and who judged it. */
+  reviewerFields?: () => Record<string, unknown>;
   clock?: Clock;
 }): Promise<ImplementSelfCheckOutcome> {
   const clock = input.clock ?? systemClock;
@@ -279,13 +284,13 @@ export async function runImplementSelfCheck(input: {
     try {
       decision = decideFixSelfCheck(await input.check(attempt, headSha), input.criteria);
     } catch (error) {
-      input.log("implement.self_check", { ...row, state: "unavailable",
+      input.log("implement.self_check", { ...row, ...input.reviewerFields?.(), state: "unavailable",
         reason: String((error as Error)?.message ?? error).slice(0, 500), duration_ms: now() - startedMs });
       return { state: "unavailable", checks: attempt, continuations };
     }
     const uncleared = decision.unclearedIndices.length;
     const stalled = selfCheckStalled(decision, previousUncleared);
-    input.log("implement.self_check", { ...row, state: decision.state, cleared_count: decision.clearedCount,
+    input.log("implement.self_check", { ...row, ...input.reviewerFields?.(), state: decision.state, cleared_count: decision.clearedCount,
       uncleared_count: uncleared, uncleared_indices: decision.unclearedIndices, duration_ms: now() - startedMs,
       ...(stalled ? { stopped: "no-progress" } : {}) });
     if (decision.state === "clear") return { state: "clear", checks: attempt, continuations };
