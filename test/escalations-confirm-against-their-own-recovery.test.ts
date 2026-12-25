@@ -4,24 +4,33 @@
  * main-health rung, which is the call that runs again.
  */
 import assert from "node:assert/strict";
-import fs, { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 
-import { FLEET_NOTICE_LABEL, isEngineRepository, NEEDS_HUMAN_LABEL, type AsyncIssueGateway, type IssueGateway } from "#src/lib/escalate.js";
+import { clockFromMillisFn } from "#src/lib/clock.js";
+import { PARK_MIN_WAIT_MS, runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { FLEET_NOTICE_LABEL, NEEDS_HUMAN_LABEL, type AsyncIssueGateway, type IssueGateway } from "#src/lib/escalate.js";
 import { escalateStarvation, escalateStarvationCleared, starvationSettler, type StarvationCensus } from "#src/lib/escalation-catalogue.js";
 import { confirmEscalation, mainHealthEpisodes, readMainHealthEpisodes, starvationEpisodes, type EpisodeHistory } from "#src/lib/escalation-debounce.js";
 import { rotateLedger } from "#src/lib/ledger.js";
-import { buildMainHealthRung } from "#src/lib/main-health-rung.js";
+import { buildMainHealthRung, type MainHealthRung } from "#src/lib/main-health-rung.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
-import { resolveOwnerRepoAt } from "#src/lib/owner-repo.js";
+import { loadPlan } from "#src/lib/plan.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { setProcessEnv } from "#test/helpers/process-env.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { daemonCommand } from "#test/helpers/run-task-daemon.js";
 
 const MIN = 60_000;
+const SHORTEST_RETRY = 2 * PARK_MIN_WAIT_MS;
 type Row = Record<string, unknown>;
-type State = "red" | "green";
+type State = "red" | "green" | "unread";
 
 const none = { count: 0, ids: [], truncated: 0 };
 const CENSUS: StarvationCensus = { circuitBroken: none, blocked: { count: 1, ids: ["W1-X"], truncated: 0 }, unmetDeps: none, retired: none };
@@ -65,7 +74,7 @@ function world(t: TestContext, rowsAt: (now: number) => Row[], opts: { repo?: st
     const route = args[1] ?? "";
     if (route === `repos/o/${repo}`) return { default_branch: "main" };
     if (route === `repos/o/${repo}/commits/main`) return { sha: main.sha };
-    if (route.includes("/check-runs?")) return { check_runs: [{ name: "ci", status: "completed", conclusion: main.state === "red" ? "failure" : "success" }] };
+    if (route.includes("/check-runs?")) return { check_runs: main.state === "unread" ? [] : [{ name: "ci", status: "completed", conclusion: main.state === "red" ? "failure" : "success" }] };
     if (route.endsWith("/status")) return { statuses: [] };
     if (route.includes("/actions/runs?")) return { workflow_runs: [] };
     throw new Error(`unrouted gh api path: ${route}`);
@@ -79,7 +88,7 @@ function world(t: TestContext, rowsAt: (now: number) => Row[], opts: { repo?: st
   });
   const ctx = { owner: "o", repo, ledgerPath: path, runId: "RUN", issues: gateway };
   return {
-    path, clock, main, issues, logs, gateway, start,
+    path, repo, clock, main, issues, logs, gateway, start,
     starve: () => escalateStarvation(CENSUS, ctx),
     clear: () => escalateStarvationCleared({ reason: "dispatchable-task", taskId: "W1-Y" }, ctx),
     pages: () => issues.filter((issue) => issue.label === NEEDS_HUMAN_LABEL),
@@ -292,31 +301,289 @@ test("W1-T4069: a history that cannot be read pages at once instead of staying s
   assert.ok(main.logs.some((row) => row.step === "main.health.error" && row.source === "episode_history"));
 });
 
-test("W1-T4069: a daemon that may park with a starved queue pages and closes at the first observation", async (t) => {
-  setProcessEnv(t, { RMD_IDLE_STARVED_SUPERVISED: "1" });
-  const parks = world(t, (now) => [...starvationPast(now), ...mainPast(now)]);
-  const rung = parks.start("RUN");
-  parks.append({ step: "run.start", run_id: "R", task_id: "T" });
-  await parks.starve();
-  assert.deepEqual([parks.pages().length, parks.notices().length], [1, 0], "nothing would call again after the park");
-  await parks.clear();
-  assert.equal(parks.pages()[0]!.open, false);
-  parks.main.state = "red";
-  await rung();
-  assert.deepEqual([parks.pages().length, parks.notices().length], [2, 0], "a red main neither");
-  parks.main.state = "green";
-  parks.clock.now += MIN;
-  await rung();
-  assert.equal(parks.pages()[1]!.open, false);
-  // The engine's own daemon never parks.
-  const { owner, repo } = resolveOwnerRepoAt(REPO_ROOT);
-  assert.equal(isEngineRepository(`${owner}/${repo}`.toUpperCase()), true);
-  assert.equal(isEngineRepository("o/r"), false);
-  const own = world(t, starvationPast);
-  const settle = starvationSettler({ owner, repo, ledgerPath: own.path, runId: "RUN", issues: own.gateway, now: () => own.clock.now, log: () => {} });
-  await own.starve();
-  await settle();
-  assert.deepEqual([own.pages().length, own.notices().length], [0, 1]);
+/** One daemon process of a product target over `w`'s ledger, with the real loop, hooks and rung: it ends when it parks or
+ *  after `polls` idle polls of a minute. */
+async function daemonRun(t: TestContext, w: ReturnType<typeof world>, runId: string,
+  opts: { starved?: boolean; polls?: number; over?: (rung: MainHealthRung) => Partial<DaemonDeps> } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}held-page-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "tasks.yaml");
+  writeFileSync(file, `- id: SITE-T1\n  title: One task\n  repo: r\n  type: implement\n  verify: auto\n  depends_on: []\n  status: ${opts.starved === false ? "merged" : "blocked"}\n`);
+  const rung = w.start(runId);
+  const ctx = { owner: "o", repo: w.repo, ledgerPath: w.path, runId, issues: w.gateway };
+  let slept = 0;
+  let ended = false;
+  let passing: Promise<void> | undefined;
+  const rows: Array<Row & { step: string }> = [];
+  const wakes: Array<number | undefined> = [];
+  const summary = await runDaemon(loadPlan(file), {
+    ...hostIndependentDaemonDeps(),
+    now: () => new Date(w.clock.now),
+    refreshMerged: () => () => opts.starved === false,
+    runOne: async (id) => { throw new Error(`unexpected dispatch of ${id}`); },
+    isCreditIndeterminate: () => false,
+    readLedgerLines: () => [],
+    confirmedOpenPrCount: () => 0,
+    idleStarvedSupervised: true,
+    targetRepo: "remudero-site",
+    sweep: () => passing = rung(),
+    onStarvation: (census) => escalateStarvation(census, ctx),
+    onStarvationCleared: (info) => escalateStarvationCleared(info, ctx),
+    heldPageDueAtMs: rung.heldPageDueAtMs,
+    recordIdleBoundary: (_since, wakeAtMs) => { wakes.push(wakeAtMs); },
+    checkStop: () => slept >= (opts.polls ?? 4) ? "test stop" : undefined,
+    // A real pass ends well inside one idle sleep.
+    sleep: async () => {
+      await passing;
+      await delay(50);
+      if (ended) return;
+      slept++;
+      w.clock.now += MIN;
+    },
+    log: (step, extra) => { rows.push({ step, ...extra }); },
+    ...opts.over?.(rung),
+  });
+  ended = true;
+  return { reason: summary.stopReason, ticks: rows.filter((row) => row.step === "daemon.tick").length, wakes, staysUp: rows.filter((row) => row.step === "daemon.idle_starved.stays_up").map((row) => row.reason),
+    enter: rows.filter((row) => row.step === "daemon.idle_starved.enter") };
+}
+
+test("W1-T4069: a daemon that parks with a held page wakes when the page is due", async (t) => {
+  const w = world(t, starvationPast);
+  const dueAtMs = w.clock.now + 30 * MIN + 1;
+  const parked = await daemonRun(t, w, "RUN");
+  assert.deepEqual([parked.reason, parked.wakes], ["idle_starved", [dueAtMs]]);
+  assert.equal(parked.enter[0]!.wake_at, new Date(dueAtMs).toISOString());
+  assert.deepEqual([w.notices().length, w.pages().length], [1, 0]);
+
+  // Woken early by something else, it parks again for the same time.
+  w.clock.now += 5 * MIN;
+  assert.deepEqual((await daemonRun(t, w, "RUN-2")).wakes, [dueAtMs]);
+  assert.equal(w.issues.length, 1);
+
+  // At the due time the next process files the page on its first idle tick, and no process files another.
+  w.clock.now = dueAtMs;
+  const woken = await daemonRun(t, w, "RUN-3");
+  assert.deepEqual([woken.reason, woken.ticks, woken.wakes], ["idle_starved", 1, [undefined]]);
+  assert.deepEqual([w.pages().length, w.notices()[0]!.open], [1, false]);
+  w.clock.now += 60 * MIN;
+  await daemonRun(t, w, "RUN-4");
+  assert.equal(w.issues.length, 2);
+
+  // When the queue is no longer starved the close is held the same way, and the last process parks with nothing held.
+  const clearing = await daemonRun(t, w, "RUN-5", { starved: false });
+  assert.deepEqual([clearing.reason, w.pages()[0]!.open], ["idle_starved", true]);
+  assert.ok(clearing.wakes[0]! > w.clock.now);
+  w.clock.now = clearing.wakes[0]!;
+  assert.deepEqual((await daemonRun(t, w, "RUN-6", { starved: false })).wakes, [undefined]);
+  assert.equal(w.pages()[0]!.open, false);
+});
+
+test("W1-T4069: a woken daemon whose queue is no longer starved closes the notice and files no page", async (t) => {
+  const w = world(t, starvationPast);
+  await daemonRun(t, w, "RUN");
+  w.clock.now += 40 * MIN;
+  const closing = await daemonRun(t, w, "RUN-2", { starved: false });
+  w.clock.now = closing.wakes[0]!;
+  assert.deepEqual((await daemonRun(t, w, "RUN-3", { starved: false })).wakes, [undefined]);
+  assert.deepEqual([w.pages().length, w.notices().map((issue) => issue.open)], [0, [false]]);
+});
+
+test("W1-T4069: a held page due within the shortest park keeps the daemon up, and it files the page", async (t) => {
+  const w = world(t, starvationPast);
+  await daemonRun(t, w, "RUN");
+  w.clock.now += 30 * MIN - PARK_MIN_WAIT_MS / 2;
+  const run = await daemonRun(t, w, "RUN-2", { polls: 20 });
+  assert.deepEqual([run.staysUp[0], run.reason, run.wakes], ["work_due_soon", "idle_starved", [undefined]]);
+  assert.equal(w.pages().length, 1);
+});
+
+test("W1-T4069: a held red main and its held close give the parked daemon their due times too", async (t) => {
+  const w = world(t, mainPast);
+  w.main.state = "red";
+  const dueAtMs = w.clock.now + 30 * MIN + 1;
+  assert.deepEqual((await daemonRun(t, w, "RUN", { starved: false })).wakes, [dueAtMs]);
+  assert.deepEqual([w.notices().length, w.pages().length], [1, 0]);
+  w.clock.now = dueAtMs;
+  assert.deepEqual((await daemonRun(t, w, "RUN-2", { starved: false })).wakes, [undefined]);
+  assert.equal(w.pages().length, 1);
+  w.main.state = "green";
+  const closeAtMs = w.clock.now + 15 * MIN + 1;
+  assert.deepEqual((await daemonRun(t, w, "RUN-3", { starved: false })).wakes, [closeAtMs]);
+  w.clock.now = closeAtMs;
+  assert.deepEqual((await daemonRun(t, w, "RUN-4", { starved: false })).wakes, [undefined]);
+  assert.equal(w.pages()[0]!.open, false);
+});
+
+test("W1-T4069: with nothing held the park is what it is without the hook, and an unknown hold parks after one try", async (t) => {
+  for (const [starved, rows] of [[true, () => []], [false, () => []], [false, (now: number) => [...starvationPast(now), ...mainPast(now)]]] as const) {
+    const parks = [];
+    for (const over of [undefined, () => ({ heldPageDueAtMs: undefined })]) {
+      const w = world(t, rows, { startMs: 1_800_000_000_000 });
+      parks.push(await daemonRun(t, w, "RUN", { starved, ...(over ? { over } : {}) }));
+    }
+    assert.equal(parks[0]!.reason, "idle_starved");
+    assert.deepEqual(parks[0], parks[1]);
+    assert.equal("wake_at" in parks[0]!.enter[0]!, false);
+  }
+
+  // No pass runs the rung, so the first question starts the try that reads what an earlier process left held.
+  const unread = world(t, starvationPast);
+  const run = await daemonRun(t, unread, "RUN", { starved: false, over: () => ({ sweep: undefined }) });
+  assert.deepEqual([run.reason, run.staysUp, run.ticks, run.wakes], ["idle_starved", ["work_due_soon"], 2, [undefined]]);
+
+  // A hold that changes while the park is being made stops it.
+  const held = world(t, starvationPast);
+  let asked = 0;
+  const moved = await daemonRun(t, held, "RUN-2", { starved: false, polls: 1, over: () => ({ heldPageDueAtMs: () => ++asked === 2 ? held.clock.now : undefined }) });
+  assert.deepEqual([moved.reason, moved.wakes], ["stopped", []]);
+});
+
+/** The archives, with one that does not open; it returns the way to remove it. */
+function tearArchive(w: ReturnType<typeof world>): () => void {
+  const path = join(w.path, "..", "ledger.2026-01-01T00-00-00-000Z.ndjson.gz");
+  writeFileSync(path, "not gzip");
+  return () => rmSync(path);
+}
+
+test("W1-T4069: the daemon command gives a product target's loop the due time of the rung it built", async (t) => {
+  const { dir: home } = ownedFixtureDir(t, "held-page-wiring");
+  const root = join(home, "Remudero");
+  mkdirSync(join(root, "state"), { recursive: true });
+  mkdirSync(join(home, ".config", "remudero"), { recursive: true });
+  writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ root, claudeBin: "/bin/true" }));
+  const planPath = join(home, "tasks.yaml");
+  writeFileSync(planPath, "[]\n");
+  const shim = ghShim([{ when: "", exit: 97 }], { kind: "held-page-wiring", parent: home });
+  setProcessEnv(t, { HOME: home, PATH: `${shim.dir}:${process.env.PATH ?? ""}` });
+  const answers: Array<number | undefined> = [];
+  await daemonCommand(["--repo", "remudero-sandbox", "--plan", planPath, "--max", "0"], {
+    runDaemon: async (_plan, deps) => {
+      const ask = () => answers.push(deps.heldPageDueAtMs?.(SHORTEST_RETRY));
+      const askedAtMs = Date.now();
+      ask();
+      assert.ok(answers[0]! >= askedAtMs && answers[0]! <= Date.now(), "nothing has been tried yet, so it is due now");
+      for (let i = 0; i < 200 && answers.at(-1) !== undefined; i++) {
+        await delay(50);
+        ask();
+      }
+      return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
+    },
+  });
+  assert.equal(answers.at(-1), undefined, "the first question started the try that found nothing held");
+});
+
+test("W1-T4069: a due page whose main cannot be judged parks the daemon for one more bound, and goes out once it can", async (t) => {
+  const w = world(t, mainPast);
+  w.main.state = "red";
+  const [dueAtMs] = (await daemonRun(t, w, "RUN", { starved: false })).wakes;
+  w.main.state = "unread";
+  let wakeAtMs = dueAtMs!;
+  for (const runId of ["RUN-2", "RUN-3"]) {
+    w.clock.now = wakeAtMs;
+    const run = await daemonRun(t, w, runId, { starved: false });
+    assert.deepEqual([run.reason, run.ticks, run.wakes], ["idle_starved", 1, [wakeAtMs + 30 * MIN]], "one try, then a later wake");
+    wakeAtMs = run.wakes[0]!;
+  }
+  assert.equal(w.pages().length, 0);
+  w.main.state = "red";
+  w.clock.now = wakeAtMs;
+  assert.deepEqual((await daemonRun(t, w, "RUN-4", { starved: false })).wakes, [undefined]);
+  assert.equal(w.pages().length, 1);
+});
+
+test("W1-T4069: a main that cannot be judged and archives that cannot be read park the daemon after one try", async (t) => {
+  const w = world(t, mainPast);
+  w.main.state = "red";
+  const [dueAtMs] = (await daemonRun(t, w, "RUN", { starved: false })).wakes;
+  const mend = tearArchive(w);
+  w.main.state = "unread";
+  w.clock.now = dueAtMs!;
+  const run = await daemonRun(t, w, "RUN-2", { starved: false });
+  assert.deepEqual([run.ticks, run.wakes], [1, [dueAtMs! + SHORTEST_RETRY]]);
+  mend();
+  w.main.state = "red";
+  w.clock.now = run.wakes[0]!;
+  assert.deepEqual((await daemonRun(t, w, "RUN-3", { starved: false })).wakes, [undefined]);
+  assert.deepEqual([w.pages().length, w.notices()[0]!.open], [1, false]);
+});
+
+test("W1-T4069: a page or a close that GitHub refuses is tried once per wake until it is taken", async (t) => {
+  const down = () => { throw new Error("GitHub is down"); };
+  for (const cls of ["starvation", "main"] as const) {
+    const w = world(t, cls === "main" ? mainPast : starvationPast);
+    const starved = cls === "starvation";
+    w.main.state = starved ? "green" : "red";
+    const { create, closeWithComment } = w.gateway;
+    const [dueAtMs] = (await daemonRun(t, w, "RUN", { starved })).wakes;
+    w.gateway.create = down;
+    w.clock.now = dueAtMs!;
+    const run = await daemonRun(t, w, "RUN-2", { starved });
+    assert.deepEqual([run.ticks, run.wakes, w.pages().length], [1, [dueAtMs! + 30 * MIN], 0], cls);
+    w.gateway.create = create;
+    w.clock.now = run.wakes[0]!;
+    assert.deepEqual((await daemonRun(t, w, "RUN-3", { starved })).wakes, [undefined]);
+    assert.equal(w.pages().length, 1, `${cls}: the page goes out once GitHub takes it`);
+    if (starved) continue;
+
+    w.main.state = "green";
+    const [closeAtMs] = (await daemonRun(t, w, "RUN-4", { starved })).wakes;
+    w.gateway.closeWithComment = down;
+    w.clock.now = closeAtMs!;
+    const refused = await daemonRun(t, w, "RUN-5", { starved });
+    assert.deepEqual([refused.ticks, refused.wakes], [1, [closeAtMs! + SHORTEST_RETRY]], "the learned bound is shorter than a park");
+    w.gateway.closeWithComment = closeWithComment;
+    w.clock.now = refused.wakes[0]!;
+    assert.deepEqual((await daemonRun(t, w, "RUN-6", { starved })).wakes, [undefined]);
+    assert.equal(w.pages()[0]!.open, false);
+  }
+
+  // With no learned bound the first observation pages, and an undelivered one is still tried again.
+  const fresh = world(t, () => []);
+  fresh.main.state = "red";
+  const { create } = fresh.gateway;
+  fresh.gateway.create = down;
+  const at = fresh.clock.now;
+  assert.deepEqual((await daemonRun(t, fresh, "RUN", { starved: false })).wakes, [at + SHORTEST_RETRY]);
+  fresh.gateway.create = create;
+  fresh.clock.now = at + SHORTEST_RETRY;
+  assert.deepEqual((await daemonRun(t, fresh, "RUN-2", { starved: false })).wakes, [undefined]);
+  assert.equal(fresh.pages().length, 1);
+});
+
+test("W1-T4069: a starvation whose history is not read keeps the daemon up for one try only", async (t) => {
+  // The archives are never read, because the rung never runs: the live file's history gives the due time.
+  const w = world(t, starvationPast);
+  const rung = w.start("RUN");
+  const settling = starvationSettler({ owner: "o", repo: "r", ledgerPath: w.path, runId: "RUN", issues: w.gateway, clock: clockFromMillisFn(() => w.clock.now), log: () => {} });
+  assert.equal(settling.dueAtMs(SHORTEST_RETRY), w.clock.now, "nothing has been tried yet");
+  await w.starve();
+  const dueAtMs = w.clock.now + 30 * MIN + 1;
+  assert.equal(settling.dueAtMs(SHORTEST_RETRY), dueAtMs);
+  assert.equal(rung.heldPageDueAtMs(SHORTEST_RETRY), w.clock.now, "main has not been observed yet");
+
+  // The next process cannot read the ledger itself.
+  const next = starvationSettler({ owner: "o", repo: "r", ledgerPath: w.path, runId: "RUN-2", issues: w.gateway, clock: clockFromMillisFn(() => w.clock.now), log: () => {} });
+  const kept = readFileSync(w.path);
+  rmSync(w.path);
+  mkdirSync(w.path);
+  await next.settle();
+  assert.equal(next.dueAtMs(SHORTEST_RETRY), w.clock.now + SHORTEST_RETRY);
+  rmSync(w.path, { recursive: true });
+  writeFileSync(w.path, kept);
+  w.clock.now = dueAtMs;
+  await w.starve();
+  assert.equal(w.pages().length, 1);
+});
+
+test("W1-T4069: a starvation hook with no rung in its process pages early, never late", async (t) => {
+  const first = world(t, starvationPast);
+  await first.start("RUN")();
+  await first.starve();
+  const rows = first.rows();
+  const next = world(t, () => rows, { startMs: first.clock.now + 5 * MIN });
+  await next.starve();
+  assert.deepEqual([next.pages().length, next.notices().length], [1, 0]);
 });
 
 test("W1-T4069: an episode an earlier process left open is closed once its end shows in the ledger", async (t) => {

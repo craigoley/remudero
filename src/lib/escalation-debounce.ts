@@ -96,6 +96,20 @@ export function confirmEscalation(
   return { ...verdict, confirmed: held > bound, basis: "learned", bound_ms: bound, samples: edge === "open" ? verdict.samples : flaps.length };
 }
 
+/** The last finished try to page, or to close, what is held. */
+export interface HeldAttempt {
+  startedAtMs: number;
+  endedAtMs: number;
+}
+
+/** When a hold next needs a running daemon: at its due time, `nowMs` until one try has been made since then, and after a
+ *  try that settled nothing one more bound later. So a hold never keeps a daemon up for more than one try. */
+export function heldDueAtMs(verdict: EscalationConfirmation, attempt: HeldAttempt | undefined, nowMs: number, minRetryMs: number): number {
+  const dueAtMs = verdict.bound_ms === undefined ? -Infinity : verdict.since_ms + verdict.bound_ms + 1;
+  if (!verdict.confirmed) return dueAtMs;
+  return attempt === undefined || attempt.startedAtMs < dueAtMs ? nowMs : attempt.endedAtMs + Math.max(verdict.bound_ms ?? 0, minRetryMs);
+}
+
 /** The first comment of the notice that stands in for a page while `held` waits. */
 export function heldNoticeReason(held: EscalationConfirmation): string {
   return `Held as a fleet notice: most of the last ${held.samples} episodes of this condition cleared on their own within ` +

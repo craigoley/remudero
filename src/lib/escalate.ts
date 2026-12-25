@@ -2761,16 +2761,6 @@ function engineRepository(): string {
   return engineRepositoryCache.value;
 }
 
-/** W1-T4069: whether `repository` is this engine's own; false when the engine's cannot be read. */
-export function isEngineRepository(repository: string): boolean {
-  try {
-    return engineRepository().toLowerCase() === repository.toLowerCase();
-  } catch (error) {
-    if (!(error instanceof OwnerRepoUnresolvableError)) throw error;
-    return false;
-  }
-}
-
 const OPEN_ISSUES_BY_LABEL_QUERY =
   "query($owner:String!,$name:String!,$label:String!,$cursor:String){repository(owner:$owner,name:$name){" +
   "issues(labels:[$label],states:OPEN,first:100,after:$cursor){nodes{number url title body}pageInfo{hasNextPage endCursor}}}}";

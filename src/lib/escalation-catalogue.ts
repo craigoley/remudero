@@ -3,8 +3,8 @@ import type { DispatchFilterReason, IdleReasonBucket } from "./drain.js";
 import { ghRateLimitWindow, type GhRateLimitProvenance } from "./daemon-health.js";
 import { quantileOf } from "./daemon-memory-policy.js";
 import { ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecords, rotationStampIso } from "./ledger-union.js";
-import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, isEngineRepository, issueGatewayUnfiled, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
-import { confirmEscalation, ESCALATION_CONFIRMATION_PENDING_STEP, heldNoticeReason, readStarvationEpisodes, starvationEpisodes, type EpisodeHistory } from "./escalation-debounce.js";
+import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, issueGatewayUnfiled, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
+import { confirmEscalation, ESCALATION_CONFIRMATION_PENDING_STEP, heldDueAtMs, heldNoticeReason, readStarvationEpisodes, starvationEpisodes, type EpisodeHistory, type HeldAttempt } from "./escalation-debounce.js";
 import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./ledger.js";
 import type { ReplayStranded } from "./inbox-replay.js";
 import type { Plan, Task } from "./plan.js";
@@ -1530,13 +1530,19 @@ function starvationRow(census: StarvationCensus, runId: string, issueUrl: string
 /** W1-T4069: the daemon calls each starvation hook once per edge, so whatever a hook defers lives here until a later
  *  {@link starvationSettler} call acts on it. No entry for a ledger means nothing runs again: the hooks act at once. */
 interface StarvationSettling {
-  now: () => number;
+  clock: Clock;
   settle: () => Promise<void>;
   running?: Promise<void>;
+  /** The last finished call since `inherited` was last reopened. */
+  attempt?: HeldAttempt;
   open?: { census: StarvationCensus; sinceMs: number; noticed: boolean };
   close?: { info: StarvationClearedInfo; sinceMs: number };
-  /** Until this process has seen the queue starve, an open episode in the ledger is an earlier process's. */
-  inherited: boolean;
+  /** Whether an earlier process left an episode open that this one has not judged yet. */
+  inherited: "unread" | "open" | "none";
+  /** When this daemon first found its queue not starved while an inherited episode was open. */
+  endedAtMs?: number;
+  /** The ledger's episodes at the last read. */
+  live?: EpisodeHistory;
   /** Every past episode, archives included, once that read has finished. */
   past?: EpisodeHistory;
   loading?: Promise<void>;
@@ -1568,11 +1574,12 @@ export function escalateStarvation(census: StarvationCensus, ctx: StarvationCtx)
   }
   const history = lines && withPastEpisodes(starvationEpisodes(lines), settling?.past);
   if (settling && history) {
-    settling.inherited = false;
-    const now = settling.now();
+    settling.inherited = "none";
+    settling.endedAtMs = settling.close = undefined;
+    settling.live = history;
+    const now = settling.clock.now();
     if (history.clearedAtMs !== undefined) {
       // The clear did not last: the same episode goes on, in the issue it already has.
-      settling.close = undefined;
       appendLedger(ctx.ledgerPath, starvationRow(census, ctx.runId, history.pageUrl ?? history.noticeUrl ?? null,
         { stage: "reopened", started_at_ms: history.openedAtMs, at_ms: now }));
       if (history.pagedAtMs !== undefined) return;
@@ -1591,7 +1598,8 @@ export function escalateStarvation(census: StarvationCensus, ctx: StarvationCtx)
     if (l.step === "dispatch.starvation.escalated" && (l.stage === undefined || l.stage === "page")) lastEscalatedIdx = i;
     if (l.step === "run.start") lastDispatchIdx = i;
   });
-  if (lastEscalatedIdx !== -1 && lastEscalatedIdx > lastDispatchIdx) return;
+  const heldPage = history?.openedAtMs !== undefined && history.pagedAtMs === undefined;
+  if (lastEscalatedIdx !== -1 && lastEscalatedIdx > lastDispatchIdx && !heldPage) return;
 
   const issueUrl = tryEscalate(starvationEscalation(census, ctx.runId), {
     issues: ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo),
@@ -1622,16 +1630,20 @@ export function escalateStarvationCleared(info: StarvationClearedInfo, ctx: Star
   if (settling) {
     // The queue is no longer starved, so no later call may page it; if the read below fails, a later call finds what is open.
     settling.open = undefined;
-    settling.inherited = true;
+    settling.inherited = "unread";
+    settling.attempt = undefined;
   }
   const history = withPastEpisodes(starvationEpisodes(readLedgerLines(ctx.ledgerPath)), settling?.past);
+  if (settling) {
+    settling.inherited = "none";
+    settling.live = history;
+  }
   if (!history.pageUrl && history.noticeUrl === undefined) return;
   if (settling) {
-    const now = settling.now();
+    const now = settling.clock.now();
     if (!confirmEscalation("dispatch-starvation", { edge: "close", sinceMs: now, nowMs: now, history }).confirmed) {
       settling.close = { info, sinceMs: now };
-      appendLedger(ctx.ledgerPath, { run_id: ctx.runId, task_id: info.taskId ?? "daemon", step: "dispatch.starvation.cleared",
-        stage: "pending", reason: info.reason, issue_url: history.pageUrl ?? history.noticeUrl ?? null, cleared_at_ms: now });
+      appendLedger(ctx.ledgerPath, starvationPendingClear(settling.close, ctx.runId, history));
       return;
     }
   }
@@ -1652,6 +1664,11 @@ export function escalateStarvationCleared(info: StarvationClearedInfo, ctx: Star
     }
   }
   appendLedger(ctx.ledgerPath, starvationClearedRow(info, ctx.runId, history.pageUrl ?? history.noticeUrl ?? null, failure));
+}
+
+function starvationPendingClear(close: NonNullable<StarvationSettling["close"]>, runId: string, history: EpisodeHistory) {
+  return { run_id: runId, task_id: close.info.taskId ?? "daemon", step: "dispatch.starvation.cleared", stage: "pending",
+    reason: close.info.reason, issue_url: history.pageUrl ?? history.noticeUrl ?? null, cleared_at_ms: close.sinceMs };
 }
 
 function starvationClosingComment(info: StarvationClearedInfo): string {
@@ -1675,26 +1692,16 @@ function starvationClearedRow(info: StarvationClearedInfo, runId: string, issueU
   };
 }
 
-/** W1-T4069: a supervised managed target's daemon can exit to park, with its queue starved or its main red, and then nothing
- *  runs that could file a held page. So it holds none. The engine's own daemon never parks. */
-export function daemonMayPark(owner: string, repo: string): boolean {
-  return process.env.RMD_IDLE_STARVED_SUPERVISED === "1" && !isEngineRepository(`${owner}/${repo}`);
-}
-
 /**
  * W1-T4069: the call that runs again. Registers this ledger's starvation episodes as confirmable and returns the step that
  * pages or closes them once their wait has passed. The caller must keep calling it (the main-health rung does, on every
- * full sweep and light pass), which is what makes a deferred page safe.
- * A daemon that {@link daemonMayPark} registers nothing, so it pages and closes at the first observation.
+ * full sweep and light pass), which is what makes a deferred page safe. A parked daemon calls nothing, so before it parks
+ * it asks `dueAtMs` for the time to wake at, and the next process finds what is held in the ledger.
  */
 export function starvationSettler(ctx: {
-  owner: string; repo: string; ledgerPath: string; runId: string; issues: AsyncIssueGateway; now: () => number;
+  owner: string; repo: string; ledgerPath: string; runId: string; issues: AsyncIssueGateway; clock: Clock;
   log: (step: string, extra?: Record<string, unknown>) => void;
-}): () => Promise<void> {
-  if (daemonMayPark(ctx.owner, ctx.repo)) {
-    starvationSettling.delete(ctx.ledgerPath);
-    return async () => {};
-  }
+}): { settle: () => Promise<void>; dueAtMs: (minRetryMs: number) => number | undefined } {
   const deps = { issues: ctx.issues, ledgerPath: ctx.ledgerPath, runId: ctx.runId };
   const pending = (verdict: ReturnType<typeof confirmEscalation>): void =>
     appendLedger(ctx.ledgerPath, { run_id: ctx.runId, task_id: "daemon", step: ESCALATION_CONFIRMATION_PENDING_STEP, ...verdict });
@@ -1719,8 +1726,8 @@ export function starvationSettler(ctx: {
       notice_closed: !!noticeUrl && failure === undefined, ...(failure === undefined ? {} : { failure }) }));
   };
   const step = async (): Promise<void> => {
-    if (!entry.open && !entry.close && !entry.inherited) return;
-    const now = ctx.now();
+    if (!entry.open && !entry.close && entry.inherited === "none") return;
+    const now = ctx.clock.now();
     let history: EpisodeHistory;
     try {
       const text = await readFile(ctx.ledgerPath, "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -1741,11 +1748,18 @@ export function starvationSettler(ctx: {
       if (entry.open) await page(entry.open, now, undefined);
       return;
     }
-    if (entry.inherited && !entry.open && !entry.close) {
-      // An episode an earlier process left open has ended if its clear was pending or a build has started since.
-      const sinceMs = history.clearedAtMs ?? history.dispatchedAtMs;
-      if (history.openedAtMs === undefined) entry.inherited = false;
-      else if (sinceMs !== undefined) entry.close = { info: { reason: "dispatchable-task" }, sinceMs };
+    entry.live = history;
+    if (entry.inherited !== "none" && !entry.open && !entry.close) {
+      // An episode an earlier process left open has ended if its clear was pending, if a build has started since, or if
+      // this daemon found its queue not starved.
+      const { clearedAtMs, dispatchedAtMs } = history;
+      const sinceMs = clearedAtMs ?? dispatchedAtMs ?? entry.endedAtMs;
+      entry.inherited = history.openedAtMs === undefined ? "none" : "open";
+      if (entry.inherited === "open" && sinceMs !== undefined) {
+        entry.close = { info: { reason: (clearedAtMs ?? dispatchedAtMs) === undefined ? "no-recoverable-blockers" : "dispatchable-task" }, sinceMs };
+        entry.inherited = "none";
+        if (clearedAtMs === undefined) appendLedger(ctx.ledgerPath, starvationPendingClear(entry.close, ctx.runId, history));
+      }
     }
     if (entry.close) {
       const { info, sinceMs } = entry.close;
@@ -1756,7 +1770,6 @@ export function starvationSettler(ctx: {
       appendLedger(ctx.ledgerPath, { ...starvationClearedRow(info, ctx.runId, history.pageUrl ?? history.noticeUrl ?? null, failures[0]),
         cleared_at_ms: sinceMs });
       entry.close = undefined;
-      entry.inherited = false;
       return;
     }
     const open = entry.open;
@@ -1771,23 +1784,43 @@ export function starvationSettler(ctx: {
     pending(verdict);
   };
   const entry: StarvationSettling = {
-    now: ctx.now,
-    inherited: true,
-    settle: () => entry.running ??= step()
+    clock: ctx.clock,
+    inherited: "unread",
+    settle: () => entry.running ??= attempt(ctx.clock.now()),
+  };
+  const attempt = (startedAtMs: number): Promise<void> => step()
       .catch(async (error: unknown) => {
         ctx.log("daemon.escalation.failed", { reason: "starvation confirmation failed", error: String(error) });
         // What cannot be recorded cannot be held, so page now.
-        if (entry.open) await page(entry.open, ctx.now(), undefined);
+        if (entry.open) await page(entry.open, ctx.clock.now(), undefined);
       })
       .catch((error: unknown) => ctx.log("daemon.escalation.failed", { reason: "starvation page failed", error: String(error) }))
-      .finally(() => { entry.running = undefined; }),
-  };
+      .finally(() => {
+        entry.running = undefined;
+        entry.attempt = { startedAtMs, endedAtMs: ctx.clock.now() };
+      });
   starvationSettling.set(ctx.ledgerPath, entry);
-  return async () => {
-    // The hooks never wait for this read: until it ends they judge by the live file, and page if that knows too little.
-    entry.loading ??= readStarvationEpisodes(ctx.ledgerPath).then((past) => { entry.past = past; }, (error: unknown) =>
-      ctx.log("daemon.escalation.failed", { reason: "starvation archives unreadable", error: String(error) }));
-    await Promise.all([entry.settle(), entry.loading]);
+  return {
+    settle: async () => {
+      // The hooks never wait for this read: until it ends they judge by the live file, and page if that knows too little.
+      entry.loading ??= readStarvationEpisodes(ctx.ledgerPath).then((past) => { entry.past = past; }, (error: unknown) =>
+        ctx.log("daemon.escalation.failed", { reason: "starvation archives unreadable", error: String(error) }));
+      await Promise.all([entry.settle(), entry.loading]);
+    },
+    // The daemon asks after it has judged this tick's queue, so an inherited episode its hook did not report has ended.
+    // The answer `now` keeps it up for the call that is running, or for the first one that can read what is held.
+    dueAtMs: (minRetryMs) => {
+      const now = ctx.clock.now();
+      if (entry.inherited === "open" && entry.endedAtMs === undefined) {
+        entry.endedAtMs = now;
+        entry.attempt = undefined;
+      }
+      if (entry.running || !entry.attempt) return now;
+      if (entry.inherited !== "none") return entry.attempt.endedAtMs + minRetryMs;
+      const held = entry.open ?? entry.close;
+      return held && heldDueAtMs(confirmEscalation("dispatch-starvation", { edge: entry.open ? "open" : "close", sinceMs: held.sinceMs,
+        nowMs: now, history: entry.live && withPastEpisodes(entry.live, entry.past) }), entry.attempt, now, minRetryMs);
+    },
   };
 }
 

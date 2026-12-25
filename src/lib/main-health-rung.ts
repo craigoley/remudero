@@ -1,4 +1,5 @@
 import {
+  issueGatewayUnfiled,
   NEEDS_HUMAN_LABEL,
   tryEscalateAsync,
   type AsyncIssueGateway,
@@ -6,13 +7,13 @@ import {
   type OpenIssue,
 } from "./escalate.js";
 import { prFilesRestArgs, rollupForAsync, type GhApiFetcher } from "./open-prs-rest.js";
-import { daemonMayPark, starvationSettler } from "./escalation-catalogue.js";
-import { confirmEscalation, ESCALATION_CONFIRMATION_PENDING_STEP, heldNoticeReason, noteEpisode, readMainHealthEpisodes,
-  type EpisodeHistory, type EscalationConfirmation } from "./escalation-debounce.js";
+import { starvationSettler } from "./escalation-catalogue.js";
+import { confirmEscalation, ESCALATION_CONFIRMATION_PENDING_STEP, heldDueAtMs, heldNoticeReason, noteEpisode, readMainHealthEpisodes,
+  type EpisodeHistory, type EscalationConfirmation, type HeldAttempt } from "./escalation-debounce.js";
 import { appendLedger } from "./ledger.js";
 import { dirname } from "node:path";
 import { ledgerLineDigests, ledgerRowsFor, type LedgerRotationLineStore } from "./ledger-union.js";
-import { systemClock, type Clock } from "./clock.js";
+import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { readLedgerLines } from "./status.js";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -1629,6 +1630,10 @@ function isMainHealthIssue(issue: OpenIssue): boolean {
   return /^\*\*Task:\*\*\s+MAIN-HEALTH\s*$/m.test(issue.body ?? "");
 }
 
+/** The rung, and when the earliest page or close it holds comes due: a daemon that parks must wake by then. A hold that a
+ *  finished try did not settle is due again after its class's own bound, and never sooner than `minRetryMs`. */
+export type MainHealthRung = (() => Promise<void>) & { heldPageDueAtMs: (minRetryMs: number) => number | undefined };
+
 /** Build once per daemon; invoke on settled checks and every FULL sweep. Cache the branch name;
  *  refresh head/rollup after the settlement window. Name and swallow errors so failed GitHub/issue
  *  transport cannot stop the following PR reconciler. */
@@ -1636,24 +1641,27 @@ export function buildMainHealthRung(
   owner: string,
   repo: string,
   deps: MainHealthRungDeps,
-): () => Promise<void> {
+): MainHealthRung {
   let defaultBranch: string | undefined;
   let escalatedSignature: string | undefined;
   let resolvedSignature: string | undefined;
   /** W1-T4069: the red whose page waits, and main's past episodes, read once and then kept by this process. */
   let heldSignature: string | undefined;
   let episodes: EpisodeHistory | undefined;
-  const holdsPages = !daemonMayPark(owner, repo);
-  /** Undefined confirms at once, so a daemon that may park, or an unreadable history, holds no page and no close. */
-  const readEpisodes = async (): Promise<EpisodeHistory | undefined> => {
-    if (!holdsPages) return undefined;
-    try {
-      episodes ??= await readMainHealthEpisodes(deps.ledgerPath);
-    } catch (error) {
+  let episodesRead: Promise<EpisodeHistory | undefined> | undefined;
+  /** False until this process knows what an earlier one left held: its history read, or main judged without it. */
+  let heldKnown = false;
+  /** Undefined confirms at once, so an unreadable history holds no page and no close. A failed read is tried again. */
+  const readEpisodes = (): Promise<EpisodeHistory | undefined> => episodesRead ??= readMainHealthEpisodes(deps.ledgerPath).then(
+    (history) => {
+      heldKnown = true;
+      return episodes = history;
+    },
+    (error: unknown) => {
+      episodesRead = undefined;
       deps.log("main.health.error", { source: "episode_history", error: String((error as Error)?.message ?? error) });
-    }
-    return episodes;
-  };
+      return undefined;
+    });
   const logPending = (verdict: EscalationConfirmation, extra: Record<string, unknown> = {}): void =>
     deps.log(ESCALATION_CONFIRMATION_PENDING_STEP, { ...verdict, ...extra });
   const confirmRed = (history: EpisodeHistory | undefined, nowMs: number): EscalationConfirmation =>
@@ -1668,10 +1676,11 @@ export function buildMainHealthRung(
       return false;
     }
   };
-  const settleStarvation = starvationSettler({ owner, repo, ledgerPath: deps.ledgerPath, runId: deps.runId, issues: deps.issues,
-    now: deps.now ?? Date.now, log: deps.log });
+  const starvation = starvationSettler({ owner, repo, ledgerPath: deps.ledgerPath, runId: deps.runId, issues: deps.issues,
+    clock: clockFromMillisFn(deps.now), log: deps.log });
   let lastSuccessfulObservationAtMs: number | undefined;
   let inFlight: Promise<void> | undefined;
+  let attempt: HeldAttempt | undefined;
   const localProbes = new Set<string>();
   // W1-T9930: re-judge older reds locally at the head; track per-file outcomes, red files and in-flight
   // files for the current head only. A new head is a new question.
@@ -3497,15 +3506,17 @@ export function buildMainHealthRung(
           return;
         }
         const issueUrl = await tryEscalateAsync(escalation, issueDeps);
+        if (issueUrl || issueGatewayUnfiled(deps.issues) !== undefined) {
+          // A host with nowhere to file has recorded the page in its ledger instead, so none is owed.
+          heldKnown = true;
+          if (history) noteEpisode(history, "paged", startedAtMs);
+        }
         if (issueUrl) {
           escalatedSignature = signature;
           let noticeClosed: boolean | undefined;
-          if (history) {
-            noteEpisode(history, "paged", startedAtMs);
-            if (history.noticeUrl) {
-              noticeClosed = await closeNotice(history.noticeUrl, `This red outlasted most past episodes, so it is now a page: ${issueUrl}.`);
-              if (noticeClosed) history.noticeUrl = undefined;
-            }
+          if (history?.noticeUrl) {
+            noticeClosed = await closeNotice(history.noticeUrl, `This red outlasted most past episodes, so it is now a page: ${issueUrl}.`);
+            if (noticeClosed) history.noticeUrl = undefined;
           }
           deps.log("main.health.escalated", {
             branch,
@@ -3568,6 +3579,7 @@ export function buildMainHealthRung(
         if (open.length === 0) deps.log("main.health.resolved", { branch, sha, issue_url: null });
         noteEpisode(history, "ended", startedAtMs);
       }
+      heldKnown = true;
       resolvedSignature = signature;
       lastSuccessfulObservationAtMs = startedAtMs;
     } catch (error) {
@@ -3589,13 +3601,36 @@ export function buildMainHealthRung(
     inFlight = started;
     void started.finally(() => {
       if (inFlight === started) inFlight = undefined;
+      attempt = { startedAtMs, endedAtMs: now() };
     });
     return started;
   };
-  // The starvation step runs on every call, whatever main's own read does: it is what files a page the daemon's hook held.
-  return async () => {
-    await Promise.all([observeWhenDue(), settleStarvation()]);
+  /** When main's held page or close is due. The answer `now` keeps the daemon up for the observation that is running, or for
+   *  the first one. */
+  const mainDueAtMs = (minRetryMs: number): number | undefined => {
+    const nowMs = now();
+    if (inFlight || !attempt) return nowMs;
+    if (!heldKnown) return attempt.endedAtMs + minRetryMs;
+    if (episodes?.openedAtMs === undefined) return undefined;
+    const { openedAtMs, clearedAtMs, pagedAtMs } = episodes;
+    if (clearedAtMs === undefined && pagedAtMs !== undefined) return undefined;
+    return heldDueAtMs(confirmEscalation("main-health", { edge: clearedAtMs === undefined ? "open" : "close",
+      sinceMs: clearedAtMs ?? openedAtMs, nowMs, history: episodes }), attempt, nowMs, minRetryMs);
   };
+  // The starvation step runs on every call, whatever main's own read does: it is what files a page the daemon's hook held.
+  const rung = async (): Promise<void> => {
+    await Promise.all([readEpisodes(), observeWhenDue(), starvation.settle()]);
+  };
+  return Object.assign(rung, {
+    heldPageDueAtMs: (minRetryMs: number) => {
+      const due = [mainDueAtMs(minRetryMs), starvation.dueAtMs(minRetryMs)].filter((atMs) => atMs !== undefined);
+      if (due.length === 0) return undefined;
+      const dueAtMs = Math.min(...due);
+      // Make the try that the daemon stays up for now, whether or not a pass still reaches this rung.
+      if (dueAtMs <= now()) void rung();
+      return dueAtMs;
+    },
+  });
 }
 
 /** How often a light pass also observes main. A run in flight starves the full sweep (one tick read
