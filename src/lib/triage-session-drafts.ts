@@ -215,7 +215,11 @@ export async function runSessionDraftPass(p: SessionDraftPorts): Promise<void> {
   const folder = `${relative(at.checkoutDir, resolveRepoLayout(at.checkoutDir).planDir)}/tasks.d`;
   const drafts = withQueuedAnswers(await draftsOnMain(git), p.stateRoot);
 
-  const answer = (draft: SessionDraftEntry, status: "accepted" | "rejected", outcome: string, proposalPr?: string): void => {
+  // W1-T18889: a refused draft gives its id back, and the plan may not name an id that nothing holds. An entry that quoted
+  // one kept every feedback filing off main for an hour, so a reason keeps only the ids of filed tasks and of task files waiting to land.
+  let holds: (id: string) => boolean = () => false;
+  const answer = (draft: SessionDraftEntry, status: "accepted" | "rejected", said: string, proposalPr?: string): void => {
+    const outcome = status === "accepted" ? said : said.replace(/\b[A-Z][A-Z0-9]*-T\d+[A-Za-z]?\b/g, (id) => holds(id) ? id : "W1-T<n>");
     setFeedbackStatus(at.checkoutDir, draft.entry.id, status, {
       draft: { entry: draft.entry, outcome }, ...(proposalPr === undefined ? {} : { proposalPr }),
       land: { stateRoot: p.stateRoot, basis: feedbackRecordDigest(draft.text) },
@@ -235,6 +239,7 @@ export async function runSessionDraftPass(p: SessionDraftPorts): Promise<void> {
       let catalog: Plan;
       try {
         catalog = await p.catalog();
+        holds = (id) => catalog.byId.has(id) || stagedTaskFileTexts(p.stateRoot).some((f) => tasksOf(f.text).some((t) => t.id === id));
       } catch (error) {
         // An unread catalog proves nothing about a draft, so each one waits with the reason for a later pass.
         for (const { entry } of open) wait(entry.id, `a task catalog could not be read: ${reasonOf(error)}`);
@@ -242,8 +247,8 @@ export async function runSessionDraftPass(p: SessionDraftPorts): Promise<void> {
       }
       for (const draft of recalled) {
         const refusal = refusedFor(draft.entry.id)!;
-        const holds = (t: Pick<Task, "origin">) => t.origin === refusal.origin;
-        if (!catalog.tasks.some(holds) && !stagedTaskFileTexts(p.stateRoot).some(holds)) answer(draft, "rejected", refusal.reason);
+        const isRefiled = (t: Pick<Task, "origin">) => t.origin === refusal.origin;
+        if (!catalog.tasks.some(isRefiled) && !stagedTaskFileTexts(p.stateRoot).some(isRefiled)) answer(draft, "rejected", refusal.reason);
       }
       for (const draft of open) {
         const { entry } = draft;

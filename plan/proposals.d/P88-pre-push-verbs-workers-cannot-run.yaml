@@ -9,6 +9,8 @@
 # W1-T14183 (fast preflight needs loopback) ask for their checks to be rerun outside the sandbox.
 # R136: W1-T15500 and W1-T16520 report test files that hang in the worker sandbox; W1-T17563 reports
 # `rmd preflight --fast` running over two hours there.
+# R137: W1-T17834's "fail-closed 5" test fails where /tmp is read-only; W1-T17647's combined run stalled over an hour in
+# test/run-task.test.ts; W1-T15688 and W1-T15605 report fix rounds with no shell.
 id: P88
 title: 'The pre-push prompt prescribes verbs the worker environment cannot run'
 status: open

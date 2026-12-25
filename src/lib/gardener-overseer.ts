@@ -64,11 +64,20 @@ export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_faile
  *  2026-12-24, nearly all of it scorecard detail that no pass reads, and the pass ran out of its heap. */
 const OVERSEER_ROW_FIELDS = ["step", "ts", "name", "exit", "error", "reason", "heap_exhausted", "streak_failures", "delivered", "issue_url", "gardener",
   "filing_failed", "landing_refused", "pr_url", "acting", "actions", "awaiting", "causes", "total_pr_hours", "class", "hours", "failures",
-  "gardener_origin", "lane", "exit_class", "untracked"] as const;
+  "gardener_origin", "lane", "exit_class", "untracked", "executionMs"] as const;
 const PRICE_LINE_FIELDS = ["cause", "key", "state", "minutes", "hours"] as const;
 /** A cause is its name, or an object that names its kind too. */
 const CAUSE_FIELDS = ["kind", "name"] as const;
 const NAMING_FIELDS: ReadonlySet<string> = new Set(["class", "cause", "key", "kind", "name"]);
+
+/** W1-T18951: the line of a failed pass's stderr that names its error: the `GardenPassError` line its child writes
+ *  (W1-T15726), else the last line that names one, else the last line. */
+function passErrorLine(stderr: unknown): string | undefined {
+  if (typeof stderr !== "string") return undefined;
+  const lines = stderr.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  const line = lines.findLast((l) => l.startsWith("GardenPassError: ")) ?? lines.findLast((l) => /^\w*Error\b.*: /.test(l)) ?? lines.at(-1);
+  return line?.slice(0, 500);
+}
 
 /** W1-T18785: cuts a row to those fields. A cause's name can be a whole refusal text and returns in every pass's rows, so
  *  each name is held once for all the rows of one read. */
@@ -92,6 +101,8 @@ export function overseerRowCut(): (row: Row) => Row {
   };
   return (row) => {
     const kept = cut(row, OVERSEER_ROW_FIELDS);
+    const said = passErrorLine(row.stderr);
+    if (said !== undefined) kept.stderr = said;
     for (const list of ["ladder", "priced"]) {
       if (Array.isArray(row[list])) kept[list] = row[list].map((line: unknown) => isRecord(line) ? cut(line, PRICE_LINE_FIELDS) : line);
       else if (row[list] !== undefined) kept[list] = row[list];
@@ -454,6 +465,14 @@ function retroStreakEvent(attempt: Pick<RetroAttemptRecord, "retroAttemptAt" | "
       (typeof check === "string" ? `the newest failed pre-publish check ended \`${check}\`` : "no pre-publish check recorded a failure") } };
 }
 
+/** W1-T18951: how many passes failed. A failed pass writes its garden's own failure rows and then one `garden.pass` row, so
+ *  the rows written while that pass ran are the same failure. A row with no such pass around it counts on its own. */
+function failedPassCount(failures: readonly GardenerEvent[]): number {
+  const passes = failures.filter((e) => e.row.step === "garden.pass");
+  const within = (e: GardenerEvent) => passes.some((p) => typeof p.row.executionMs === "number" && e.at <= p.at && e.at >= p.at - p.row.executionMs);
+  return passes.length + failures.filter((e) => e.row.step !== "garden.pass" && !within(e)).length;
+}
+
 function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: number | undefined, failureOnly: boolean): { health?: Health; cadence?: number } {
   const cadence = gardenerCadenceMs(events.map((e) => e.at));
   const registryPasses = events.filter(e => e.row.step === "garden.pass");
@@ -465,12 +484,12 @@ function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: n
   if (failed.length + filing.length > 0) {
     const last = [...failed, ...filing].sort((a, b) => a.at - b.at).at(-1)!;
     const lastError = String(last.row.error ?? last.row.reason ?? (last.row.heap_exhausted === true ? "heap_exhausted" :
-      last.row.step === "garden.pass" ? `garden.pass exited ${String(last.row.exit)}` : ""));
+      last.row.step === "garden.pass" ? passErrorLine(last.row.stderr) ?? `garden.pass exited ${String(last.row.exit)}` : ""));
     // The retro's own publication notice owns the streak it already raised, unless that notice was never delivered.
     const owned = failed.every((e) => e.row.streak_failures !== undefined) &&
       since.some((e) => e.kind === "filing_escalated" && e.row.delivered !== false);
     const streak = failed.find((e) => e.row.streak_failures !== undefined)?.row.streak_failures;
-    return { cadence, health: { kind: "failure", failures: Math.max(failed.length + filing.length, typeof streak === "number" ? streak : 0), lastError, owned } };
+    return { cadence, health: { kind: "failure", failures: Math.max(failedPassCount([...failed, ...filing]), typeof streak === "number" ? streak : 0), lastError, owned } };
   }
   if (cadence !== undefined && !failureOnly) {
     const lastActivity = Math.max(events.at(-1)?.at ?? Number.NEGATIVE_INFINITY, mtimeMs ?? Number.NEGATIVE_INFINITY);
@@ -534,6 +553,41 @@ function nearIdentical(a: GardenerPrInfo, b: GardenerPrInfo): boolean {
   const shared = b.paths.filter((p) => pa.has(p)).length;
   const smaller = Math.min(pa.size, new Set(b.paths).size);
   return smaller > 0 && shared / smaller >= 0.5;
+}
+
+type MergedPr = TrackedGardenerPr & { info: GardenerPrInfo & { mergedAt: string } };
+
+function mergedPrs(state: OverseerState): MergedPr[] {
+  return Object.values(state.prs).filter((p): p is MergedPr => p.info?.state === "merged" && typeof p.info.mergedAt === "string" && p.actionClass !== "");
+}
+
+/** Every repeat, as the near-identical merges of one gardener and class up to and including it, oldest first. */
+function churnRuns(state: OverseerState, cadences: ReadonlyMap<string, number | undefined>): MergedPr[][] {
+  const groups = new Map<string, MergedPr[]>();
+  for (const pr of mergedPrs(state)) {
+    const key = `${pr.gardener}\u0000${pr.actionClass}`;
+    groups.set(key, [...(groups.get(key) ?? []), pr]);
+  }
+  const runs: MergedPr[][] = [];
+  for (const group of groups.values()) {
+    group.sort((a, b) => Date.parse(a.info.mergedAt) - Date.parse(b.info.mergedAt));
+    const windowMs = CHURN_CADENCES * Math.max(cadences.get(group[0]!.gardener) ?? 0, HOUR_MS);
+    let run: MergedPr[] = [];
+    for (const pr of group) {
+      const prev = run.at(-1);
+      run = prev && nearIdentical(prev.info, pr.info) && Date.parse(pr.info.mergedAt) - Date.parse(prev.info.mergedAt) < windowMs ? [...run, pr] : [pr];
+      if (run.length >= 2) runs.push(run);
+    }
+  }
+  return runs;
+}
+
+/** W1-T18890: one report stands for a whole series, so its mark is put on every change of it. True when `run` was reported. */
+function carryChurnMark(state: OverseerState, run: readonly MergedPr[]): boolean {
+  const reportedAt = run.map((p) => state.churnEscalated[p.url]).find((at) => at !== undefined);
+  if (reportedAt === undefined) return false;
+  for (const p of run) state.churnEscalated[p.url] ??= reportedAt;
+  return true;
 }
 
 function churnEscalation(name: string, actionClass: string, run: readonly TrackedGardenerPr[]): Escalation {
@@ -972,9 +1026,12 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
       state.prs[url] = { gardener: name, actionClass: typeof acting === "string" ? acting : "", url, openedAt: fixedClock(e.at).iso() };
     }
   }
+  // Before a change is forgotten its mark goes to the rest of its series, or the rest would be reported as a new one.
+  for (const run of churnRuns(state, cadences)) carryChurnMark(state, run);
   for (const [url, pr] of Object.entries(state.prs)) {
     if (nowMs - Date.parse(pr.openedAt) > KEEP_MS) {
       delete state.prs[url];
+      delete state.churnEscalated[url];
       continue;
     }
     if (pr.info && pr.info.state !== "open" && pr.info.state !== "unknown") continue;
@@ -996,7 +1053,7 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   const hasVerdict = (id: string): IssuedVerdict | undefined => state.verdicts.find((v) => v.id === id);
 
   // EFFECT — a merged change whose targeted cost fell beyond one standard error credits its class; a rise debits it.
-  const merged = Object.values(state.prs).filter((p): p is TrackedGardenerPr & { info: GardenerPrInfo & { mergedAt: string } } => p.info?.state === "merged" && typeof p.info.mergedAt === "string" && p.actionClass !== "");
+  const merged = mergedPrs(state);
   for (const pr of merged) {
     // ci-friction's effect is judged by the remedy's share of fix rounds (ci-friction-remedy.ts) from
     // 2026-10-02; the old decayed-minutes verdicts stand under their own id and these are new ones.
@@ -1015,36 +1072,24 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
 
   // CHURN — near-identical merges from one gardener and class, landing faster than its metric could move.
   const churnEpisodes = new Map<string, number>();
-  const groups = new Map<string, typeof merged>();
-  for (const pr of merged) {
-    const key = `${pr.gardener}\u0000${pr.actionClass}`;
-    groups.set(key, [...(groups.get(key) ?? []), pr]);
-  }
-  for (const group of groups.values()) {
-    group.sort((a, b) => Date.parse(a.info.mergedAt) - Date.parse(b.info.mergedAt));
-    const windowMs = CHURN_CADENCES * Math.max(cadences.get(group[0]!.gardener) ?? 0, HOUR_MS);
-    let run: typeof group = [];
-    for (const pr of group) {
-      const prev = run.at(-1);
-      run = prev && nearIdentical(prev.info, pr.info) && Date.parse(pr.info.mergedAt) - Date.parse(prev.info.mergedAt) < windowMs ? [...run, pr] : [pr];
-      if (run.length < 2) continue;
-      const id = `churn:${pr.url}`;
-      if (!hasVerdict(id)) {
-        issue({ id, gardener: pr.gardener, actionClass: pr.actionClass, verdict: "debit", kind: "churn" });
-        if (run.length === 2) churnEpisodes.set(pr.gardener, (churnEpisodes.get(pr.gardener) ?? 0) + 1);
-        recordTelemetry(`${OVERSEER_NAME}.churn`, { gardener: pr.gardener, class: pr.actionClass, pr_url: pr.url, run: run.length, title: pr.info.title });
-      }
-      // The debits were already in effect when this repeat merged, and it landed anyway.
-      const head = run[0]!.url;
-      const slowed = run.slice(1, -1).some((p) => {
-        const v = hasVerdict(`churn:${p.url}`);
-        return v !== undefined && Date.parse(v.at) < Date.parse(pr.info.mergedAt);
-      });
-      if (slowed && !state.churnEscalated[head] && deps.escalate) {
-        const issueUrl = deps.escalate(churnEscalation(pr.gardener, pr.actionClass, run));
-        state.churnEscalated[head] = clock.iso();
-        recordTelemetry(`${OVERSEER_NAME}.churn_escalated`, { gardener: pr.gardener, class: pr.actionClass, run: run.length, issue_url: issueUrl });
-      }
+  for (const run of churnRuns(state, cadences)) {
+    const pr = run.at(-1)!;
+    const id = `churn:${pr.url}`;
+    if (!hasVerdict(id)) {
+      issue({ id, gardener: pr.gardener, actionClass: pr.actionClass, verdict: "debit", kind: "churn" });
+      if (run.length === 2) churnEpisodes.set(pr.gardener, (churnEpisodes.get(pr.gardener) ?? 0) + 1);
+      recordTelemetry(`${OVERSEER_NAME}.churn`, { gardener: pr.gardener, class: pr.actionClass, pr_url: pr.url, run: run.length, title: pr.info.title });
+    }
+    if (carryChurnMark(state, run)) continue;
+    // The debits were already in effect when this repeat merged, and it landed anyway.
+    const slowed = run.slice(1, -1).some((p) => {
+      const v = hasVerdict(`churn:${p.url}`);
+      return v !== undefined && Date.parse(v.at) < Date.parse(pr.info.mergedAt);
+    });
+    if (slowed && deps.escalate) {
+      const issueUrl = deps.escalate(churnEscalation(pr.gardener, pr.actionClass, run));
+      for (const p of run) state.churnEscalated[p.url] = clock.iso();
+      recordTelemetry(`${OVERSEER_NAME}.churn_escalated`, { gardener: pr.gardener, class: pr.actionClass, run: run.length, issue_url: issueUrl });
     }
   }
   if (state.lastScorecardAt === undefined || nowMs - Date.parse(state.lastScorecardAt) >= WEEK_MS) {

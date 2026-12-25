@@ -200,8 +200,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   readMergeSubjectsByPr: 1,
   readMergedPathsByPr: 1,
   readMutationVerdictZip: 1,
-  readOperatorInterventions: 2,
-  readOutcomes: 1,
   readTaskPrecondition: 1,
   readyDraftViaGh: 1,
   realArmDeps: 7, // +1 2026-10-11: the closing-reference guard reads the PR body before a sync arm (ghJson handed over); +1 W1-T9536: the sync own-files compare reader (realArmDepsAsync overrides it)
@@ -368,7 +366,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   reapBranchesSteps: 1,
   reappendLostReviewPosted: 2,
   receiptOrphanedAssignments: 1,
-  recordRoutingExperimentResults: 1,
   recordWorkerProvidersAtStart: 1,
   registryThreadItems: 1,
   releaseBreaker: 1,
@@ -419,7 +416,7 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
  *  readMergeCreditedTaskIdsAsync, readOperatorAgentUnionAsync, readOperatorPreferenceStates,
  *  readProgressWatchdogDrainRows, readPromotionRows, readReportedAnomalies, readRetainedHumanReleases,
  *  readRetroTriggerLedger, readRows, readSelectorShadowObservations, readSettingsRows, readShadowPairRows,
- *  readStickyReviewerHistory, readTestGardenFlakeRows, reapBranchesCommand, recordRoutingExperimentResults,
+ *  readStickyReviewerHistory, readTestGardenFlakeRows, reapBranchesCommand,
  *  recordWorkerProvidersAtStart, reservationReapJournal, resolveReceiptLedgerLines, resolveReplayLedgerLines,
  *  rowsWithArchivedVerifyHumanVerdicts, ruleEfficacyReport, runDeploymentBakeoff, runKnowledgeMeasurement,
  *  settleRunChildBacklog, stageSkillLifecycleForAction, terminalKeysInArchives, triageOutcomesCommand,
@@ -431,7 +428,6 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   buildDaemonInboxDraftHook: 1,
   buildEscalationTriageRuntime: 2,
   buildInboxDraftHook: 1,
-  buildMeasurementCadenceDaemonHooks: 1,
   buildSweepEffects: 2,
   buildSweepHook: 2,
   compactRotations: 1,
@@ -496,7 +492,6 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   recentRows: 1,
   reclaimSilentDispatchClaim: 1,
   reconcileManagedImprovementEffects: 1,
-  recordRoutingExperimentResults: 1,
   recordWorkerProvidersAtStart: 1,
   resolveLedgerUnion: 1,
   retroTriggerCheck: 1,
@@ -1367,9 +1362,13 @@ test("W1-T13416 criterion 4: measured rows are exact and no build-base row from 
     withheldReviewsSince: 1,
   };
   assert.equal(Object.values(previous).reduce((sum, n) => sum + n, 0), 128, "the frozen corpus matches its measured total");
-  assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), [], "every original ledger row is preserved");
+  // W1-T18902: the exact census above has such a function's row deleted, so it is named here instead.
+  const awaited = ["recordRoutingExperimentResults"];
+  assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), awaited, "every original ledger row is preserved, except one whose function awaits its read now");
+  const measured = population(fns, syncScanCalls);
+  for (const name of awaited) assert.equal(measured.get(name) ?? 0, 0, `${name} makes no synchronous ledger scan`);
   const first = Object.keys(previous)[0]!;
-  assert.deepEqual(loweredRows(previous, { ...SYNC_LEDGER_SCAN_LOOP_BASELINE, [first]: previous[first]! - 1 }), [first], "a lowered old row fails");
+  assert.deepEqual(loweredRows(previous, { ...SYNC_LEDGER_SCAN_LOOP_BASELINE, [first]: previous[first]! - 1 }), [first, ...awaited], "a lowered old row fails");
   const { [first]: _removed, ...without } = SYNC_LEDGER_SCAN_LOOP_BASELINE;
-  assert.deepEqual(loweredRows(previous, without), [first], "a removed old row fails");
+  assert.deepEqual(loweredRows(previous, without), [first, ...awaited], "a removed old row fails");
 });

@@ -14,7 +14,7 @@ import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedR
 import { recyclePauseDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { execFileSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { rm as rmAsync } from "node:fs/promises";
-import { RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
+import { observeAgentWait, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
 import { type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
@@ -1515,6 +1515,8 @@ function watchDispatchSpawn(
     log: (step: string, fields: Record<string, unknown>) => void;
     /** The daemon's recycle-PAUSE reader: a pending recycle ends the round on the checkpoint path. */
     recyclePending?: () => string | undefined;
+    /** Only a run child gives its collection here: it then forgets the bound's history once the bound is derived. */
+    collectAfterBound?: () => Promise<unknown>;
   },
   seams: {
     runWatchdog?: typeof runQuietWorkerWatchdog;
@@ -1544,7 +1546,7 @@ function watchDispatchSpawn(
         const read = readRows(dirname(watch.ledgerPath), { step: ["worker.state", "worker.assignment"] });
         return read.ok ? read.rows : [];
       },
-    } : quietHistoryOptions(dirname(watch.ledgerPath), seams.history ?? quietBoundHistory)),
+    } : quietHistoryOptions(dirname(watch.ledgerPath), seams.history ?? quietBoundHistory, watch.collectAfterBound)),
     fallbackBoundMs: watch.fallbackBoundMs,
     quietFloorMs: DEFAULT_WORKER_QUIET_FLOOR_MS,
     ledger: (step, fields) => log(step, fields),
@@ -4345,7 +4347,7 @@ export async function runTask(
     /** W1-T2513: drain and daemon share one fetch and parse per tick through
      * {@link createPlanSyncCoalescer} and {@link syncPlanOrRefuse}. Other callers sync independently. */
     planSnapshot?: (o: { allowStale?: boolean }) => SyncedPlan | Promise<SyncedPlan>;
-    /** A run child's collection at each agent wait, ledgered as {@link RUN_AGENT_WAIT_HEAP_STEP}; absent in-process. */
+    /** A run child's collection at each agent wait, ledgered by {@link observeAgentWait}; absent in-process. */
     atAgentWait?: () => Promise<AgentWaitHeap>;
     /** W1-T319 (fb-1784773321502-86793d): override the zero-cost refusal for a merged task.
      * `dispatch.rerun_override` records deliberate reruns. */
@@ -4558,17 +4560,14 @@ export async function runTask(
   const providerProof = createProviderProofGate();
   const cashContainmentBoundary = opts.cashContainmentBoundary ?? assertOpenWeightToolBoundary;
   // A wait allocates almost nothing, so no GC would take the setup garbage before the kernel swapped it (agent-wait-heap.ts).
-  const observeAgentWait = (): void => {
-    if (!opts.atAgentWait) return;
+  const noteAgentWait = (): (() => void) => {
+    if (!opts.atAgentWait) return () => {};
     const waitingOn = restartPhase.current;
-    opts.atAgentWait().then(
-      (heap) => log(RUN_AGENT_WAIT_HEAP_STEP, { waiting_on: waitingOn, ...heap }),
-      (error: unknown) => log(RUN_AGENT_WAIT_HEAP_STEP, { waiting_on: waitingOn, error: String((error as Error)?.message ?? error) }),
-    );
+    return observeAgentWait(opts.atAgentWait, (step, fields) => log(step, { waiting_on: waitingOn, ...fields }));
   };
   const spawn: typeof spawnWorker = (requestedSpawnArgs) => {
     noteRestartPhase(restartPhase.current);
-    observeAgentWait();
+    const agentWaitEnded = noteAgentWait();
     // W1-T5115: at the ONE wrapper every dispatch spawn passes, so no spawn added later can miss the socket.
     const socketPath = runChildCredentialSocket(opts.gitCredentialSocketPath);
     const spawnArgs = chainAbortSignal(socketPath
@@ -4583,6 +4582,7 @@ export async function runTask(
     const watchedSpawn = watchDispatchSpawn(rawSpawn, {
       enabled: !opts.spawn, taskId, runId, ledgerPath, fallbackBoundMs: workerStallFallbackMs, spawnArgs: effectiveSpawnArgs, task, log,
       provider: () => selectionAssignment?.selected.provider, recyclePending: opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)),
+      collectAfterBound: opts.atAgentWait,
     });
     return recordBenchmarkWorkerAttempt(() => providerProof.launch(() => watchedSpawn({
       ...effectiveSpawnArgs,
@@ -4620,7 +4620,7 @@ export async function runTask(
       // its own `clockBound` (none exist today) is respected; every future dispatch call site
       // through this wrapper is covered without remembering to add it individually.
       clockBound: effectiveSpawnArgs.clockBound ?? { boundMs: workerAbandonMs },
-    })), receiptLog, () => selectionAssignment, stopPolling);
+    })), receiptLog, () => selectionAssignment, () => { agentWaitEnded(); stopPolling(); });
   };
   // W1-T143: a raw synchronous write, not console.log — this narration is exactly what the
   // daemon's `runOne` exercises on every dispatch, and console.log's async, non-TTY-buffered

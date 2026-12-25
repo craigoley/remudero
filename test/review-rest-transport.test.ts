@@ -73,8 +73,8 @@ test("a bare branch name keeps the gh pr view path, because REST cannot address 
   const args = reviewViewArgs(OWNER, REPO, "fix/some-branch");
   assert.deepEqual(args, [
     "pr", "view", "fix/some-branch", "--repo", "craigoley/remudero",
-    "--json", "headRefOid,headRefName,body,url,number",
-  ], "the fallback must be byte-identical to the pre-migration argv");
+    "--json", "headRefOid,headRefName,body,url,number,isCrossRepository",
+  ], "the fallback asks for the pre-migration fields and where the head is");
 });
 
 test("a branch literally named pull/7 is NOT mistaken for PR 7", () => {
@@ -175,5 +175,5 @@ test("reviewCommand ISSUES the gh pr view argv for a branch name REST cannot add
     (e: Error) => e.message === SENTINEL,
   );
   assert.equal(calls[0]?.[0], "pr", "the branch arm still uses gh pr view");
-  assert.deepEqual(calls[0]?.slice(-2), ["--json", "headRefOid,headRefName,body,url,number"]);
+  assert.deepEqual(calls[0]?.slice(-2), ["--json", "headRefOid,headRefName,body,url,number,isCrossRepository"]);
 });

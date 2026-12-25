@@ -19,7 +19,7 @@ import { instanceRegistryRuntimePresent, runtimeInstanceRegistryText, runtimeIns
   runtimeInstanceRegistryPrivateFile, runtimeInstanceRegistryDigest, type RegistryFileIO } from "./instance-registry-selection.js";
 import { parseInstanceRegistry } from "./instance-registry.js";
 import { selectedInstanceRegistryEnvPath } from "./instance-registry-selection.js";
-import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, resolveFixProgress, parseFixProgressVerdict, scopeEscalationStandDown, priorRoundHold, PRIOR_ROUND_HOLD_FIELD,
+import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, progressHeadMoved, resolveFixProgress, parseFixProgressVerdict, scopeEscalationStandDown, priorRoundHold, PRIOR_ROUND_HOLD_FIELD,
   scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, FIX_PROGRESS_REDESIGN_SITE, type PriorRoundFacts,
   type FixProgressWitness, type FixProgressHostedProofResult,
   type FixProgressInput, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict,
@@ -712,9 +712,9 @@ export async function planHostGapRereview(
   }
   if (prior >= 1) {
     const { decision: progress, receipt } = await resolveFixProgress(opts.input, opts.ledger ?? [], opts);
-    opts.log?.(receipt.step, { ...receipt, site: "host-gap-rereview", pr_number: opts.input.prNumber,
+    opts.log?.(receipt.step, { site: "host-gap-rereview", pr_number: opts.input.prNumber,
       head_sha: opts.input.headSha, parked_reason: opts.input.parkedReason, round_count: opts.input.rounds.length,
-      signals: opts.input.signals, ...failureEvidenceField(opts.input), ...progress });
+      signals: opts.input.signals, ...failureEvidenceField(opts.input), ...progress, ...receipt });
     if (progress.verdict === "unavailable") return { kind: "hold", reason: progress.reason, progress };
     if (progress.verdict === "escalate") {
       return { kind: "escalate", progress, reason: `host gap persists across ${prior} re-review(s) — ` +
@@ -5141,11 +5141,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // moment ago. No job id resolvable (rollup unreadable, or neither URL nor external id carries one) degrades to a NAMED no-op — never a guessed target, exactly like
     // `requeueCheck`'s own contract above.
     reaggregateCiGate: async (pr, transition) => {
-      let jobId: string | undefined;
+      const jobIds: string[] = [];
       try {
         const rollup = await restRollupFor(owner, repo, pr.headSha, readJsonImpl);
-        const gate = ciGateReaggregateTarget(rollup, transition.gateRunId);
-        jobId = gate && checkJobId(gate);
+        for (const runId of transition.gateRunIds ?? [transition.gateRunId]) {
+          const gate = ciGateReaggregateTarget(rollup, runId);
+          const jobId = gate && checkJobId(gate);
+          if (jobId) jobIds.push(jobId);
+        }
       } catch (e) {
         log("sweep.ci_gate_reaggregate.rollup_error", {
           pr_number: pr.prNumber,
@@ -5153,24 +5156,26 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           error: String((e as Error)?.message ?? e),
         });
       }
-      if (!jobId) {
+      if (jobIds.length === 0) {
         log("sweep.ci_gate_reaggregate.no_job_id", { pr_number: pr.prNumber, sibling_name: transition.siblingName });
         return;
       }
-      try {
-        ghRunImpl("gh", ["api", "-X", "POST", `repos/${owner}/${repo}/actions/jobs/${jobId}/rerun`]);
-        log("sweep.ci_gate_reaggregate.dispatched", {
-          pr_number: pr.prNumber,
-          job_id: jobId,
-          sibling_name: transition.siblingName,
-          sibling_started_at: transition.siblingStartedAt,
-        });
-      } catch (e) {
-        log("sweep.ci_gate_reaggregate.error", {
-          pr_number: pr.prNumber,
-          job_id: jobId,
-          error: String((e as Error)?.message ?? e),
-        });
+      for (const jobId of jobIds) {
+        try {
+          ghRunImpl("gh", ["api", "-X", "POST", `repos/${owner}/${repo}/actions/jobs/${jobId}/rerun`]);
+          log("sweep.ci_gate_reaggregate.dispatched", {
+            pr_number: pr.prNumber,
+            job_id: jobId,
+            sibling_name: transition.siblingName,
+            sibling_started_at: transition.siblingStartedAt,
+          });
+        } catch (e) {
+          log("sweep.ci_gate_reaggregate.error", {
+            pr_number: pr.prNumber,
+            job_id: jobId,
+            error: String((e as Error)?.message ?? e),
+          });
+        }
       }
     },
     // W1-T13470: two GET reads, the first through the security metadata mapping. No write.
@@ -8461,7 +8466,8 @@ function producerProvedOwnerDead(
   pr: Pick<SweepPrView, "reviewPendingOwnerDead" | "reviewPendingOwnerGone" | "reviewPendingOwnerPidProven">,
 ): boolean {
   return pr.reviewPendingOwnerPidProven === true || (pr.reviewPendingOwnerDead === true &&
-    (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead"));
+    (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead" ||
+      pr.reviewPendingOwnerGone === "owner-ended"));
 }
 
 /** W1-T14035 — the alongside-CI row's release of a pending claim: GitHub reads pending and the view producer's own process
@@ -8883,7 +8889,8 @@ export function pendingHoldOwnerProvenDead(
   lines: ReadonlyArray<Record<string, unknown>>,
 ): boolean {
   if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead !== true) return false;
-  if (pr.reviewPendingOwnerGone !== undefined && pr.reviewPendingOwnerGone !== "owner-pid-dead") return false;
+  // W1-T18438: a status that says its review ended with none running has no owner either.
+  if (![undefined, "owner-pid-dead", "review-ended"].includes(pr.reviewPendingOwnerGone)) return false;
   const posted = postedRowsForInput(pr, lines);
   const newest = posted.at(-1);
   return reviewPostOutcome(newest) === "proof-hold" && !posted.some(row => reviewPostOutcome(row) === "delivered");
@@ -10536,7 +10543,7 @@ export interface OpenPrView {
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
     "proof-withheld-exhausted" | "task-record-readable" |
     "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished" |
-    "hold-unread" | "hold-lifted" | "review-ended";
+    "hold-unread" | "hold-lifted" | "review-ended" | "owner-ended";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
   reviewPendingOwnerRunId?: string;
@@ -12355,6 +12362,8 @@ export function earlyFixRoundCheckReader(
 export interface StaleCiGateTransition {
   /** Bind fresh retry targeting to the failed aggregate's run, never a same-named independent job. */
   gateRunId?: number;
+  /** Set when more than one workflow's ci-gate failed and all of them are stale: each run's own job is re-run. */
+  gateRunIds?: readonly number[];
   jobId?: string;
   /** The required sibling whose later terminal success makes ci-gate's own verdict stale. */
   siblingName: string;
@@ -12372,31 +12381,40 @@ function ciGateReaggregateTarget(rollup: readonly RollupCheckEntry[], gateRunId?
   return failed[0];
 }
 
+/** The failed gates a later sibling success can make stale: the one target, or, when each workflow that posts a ci-gate has
+ *  failed its own, all of them. One that is still running, or whose run is not known, leaves nothing to re-run. */
+function failedCiGates(rollup: readonly RollupCheckEntry[]): RollupCheckEntry[] {
+  const single = ciGateReaggregateTarget(rollup);
+  if (single) return [single];
+  const gates = rollup.filter((c) => (c.name ?? c.context) === CI_GATE_CHECK_NAME && !REQUIRED_CHECK_OK.has(rollupState(c)));
+  return gates.every((c) => REQUIRED_CHECK_FAIL.has(rollupState(c)) && rollupRunId(c) !== undefined) ? gates : [];
+}
+
 /** W1-T1275 — detect the ONE shape design note iii pins, and nothing wider. `ci-gate` must have a
  *  CONCLUDED failing attempt, since a still-pending gate has no verdict to be stale, and only a
- *  literal SUCCESS started STRICTLY LATER qualifies as the sibling. A genuinely failing suite is
- *  never re-run by this path. */
+ *  literal SUCCESS started STRICTLY LATER than every failed gate qualifies as the sibling. A genuinely
+ *  failing suite is never re-run by this path. */
 export function staleCiGateTransition(rollup: RollupCheckEntry[] | undefined): StaleCiGateTransition | undefined {
   const all = (rollup ?? []).filter((c) => c.name !== REVIEW_CONTEXT && c.context !== REVIEW_CONTEXT);
   if (all.length === 0) return undefined;
   const deduped = dedupeRollupByLatestAttempt(all);
-  const gate = ciGateReaggregateTarget(deduped);
-  if (!gate || !gate.startedAt) return undefined;
-  const gateState = (gate.state ?? gate.conclusion ?? gate.status ?? "").toUpperCase();
-  if (!REQUIRED_CHECK_FAIL.has(gateState)) return undefined;
+  const failed = failedCiGates(deduped);
+  if (failed.length === 0 || failed.some((c) => !c.startedAt)) return undefined;
+  const gate = failed.reduce((newest, c) => (c.startedAt! > newest.startedAt! ? c : newest));
 
   let latest: RollupCheckEntry | undefined;
   for (const c of deduped) {
     if ((c.name ?? c.context ?? "") === CI_GATE_CHECK_NAME) continue;
     const state = (c.state ?? c.conclusion ?? c.status ?? "").toUpperCase();
     if (state !== "SUCCESS") continue;
-    if (!c.startedAt || c.startedAt <= gate.startedAt) continue;
+    if (!c.startedAt || c.startedAt <= gate.startedAt!) continue;
     if (!latest || c.startedAt > (latest.startedAt ?? "")) latest = c;
   }
   if (!latest) return undefined;
   const gateRunId = rollupRunId(gate);
   return { siblingName: latest.name ?? latest.context ?? "unknown", siblingStartedAt: latest.startedAt!,
-    ...(gateRunId === undefined ? {} : { gateRunId }) };
+    ...(gateRunId === undefined ? {} : { gateRunId }),
+    ...(failed.length > 1 ? { gateRunIds: failed.map((c) => rollupRunId(c)!) } : {}) };
 }
 
 /** The (head, sibling-transition) identity {@link CI_GATE_REAGGREGATE_STEP}'s rows are keyed on.
@@ -14103,6 +14121,15 @@ function postRefreshHeadReader(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLi
   const head = deps.readLiveHeadSha;
   if (head !== undefined) return async (pr) => head(pr);
   return deps.readLiveState === undefined ? undefined : liveHeadShaFrom(deps.readLiveState);
+}
+
+/** W1-T11146 — the live head read made before the progress judge is asked about `pr`; none when neither seam is wired.
+ *  It asks for a fresh answer: the read broker's cached one can still name the head a push has just replaced. */
+function judgeLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveState">, pr: OpenPrView):
+  { readLiveHead?: () => Promise<string | undefined> } {
+  const { readLiveState, readLiveHeadSha } = deps;
+  if (readLiveState !== undefined) return { readLiveHead: async () => (await readLiveState(pr, true)).headSha };
+  return readLiveHeadSha === undefined ? {} : { readLiveHead: async () => readLiveHeadSha(pr) };
 }
 
 /** W1-T16834 — the live head read a parked-PR close-and-rebuild makes for `pr` before it acts; none when neither seam is wired. */
@@ -20570,6 +20597,7 @@ export interface FixDispatchHoldOptions {
   sweepPassMs?: number;
   fleetHold?: () => string | undefined;
   judge?: FixProgressJudge;
+  readLiveHead?: () => Promise<string | undefined>;
   record?: (row: Record<string, unknown> & { step: string }) => void;
   onProgress?: (progress: FixProgressResult) => void;
   /** W1-T13750: the stuck-state registry's probe for a cause it names (task catalog unreadable: ops-<outcome>). */
@@ -20731,11 +20759,11 @@ function* fixDispatchHoldAtHeadSteps(
       parkedReason: `fix dispatch cause: ${cause}`, signals: { noOpRounds: consecutive, identicalRedSets: consecutive,
         identicalDiffs: 0, oscillating: false, refusedRounds: consecutive, incompleteRounds: 0, reviewerOnlyFailurePersists: 0 } };
     const watched = watchWithheldFixProgressJudge(options.judge);
-    const judged = yield* step(() => resolveFixProgress(input, lines, { judge: watched.judge }));
+    const judged = yield* step(() => resolveFixProgress(input, lines, { judge: watched.judge, readLiveHead: options.readLiveHead }));
     progress = judged.decision;
     // W1-T14916: a judge a retired daemon withheld ruled nothing. Its receipt would stand in for a judgment at this
     // failure key, so the successor would never ask; with none written, the successor's next pass judges it.
-    if (watched.withheld() === undefined) options.record?.({ ...judged.receipt, ...progress, site: "fix-dispatch-cause",
+    if (watched.withheld() === undefined) options.record?.({ ...progress, ...judged.receipt, site: "fix-dispatch-cause",
       pr_number: pr.prNumber, head_sha: pr.headSha, cause, failure_key: failureKey });
   }
   options.onProgress?.(progress);
@@ -22098,7 +22126,7 @@ function promiseHarvestRetryView(
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "proof-withheld-exhausted" }
     : pr.reviewState === "pending" && started.standing !== undefined &&
       (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead" ||
-        pr.reviewPendingOwnerGone === "review-ended") &&
+        pr.reviewPendingOwnerGone === "review-ended" || pr.reviewPendingOwnerGone === "owner-ended") &&
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "start-failed", reviewPendingOwnerGoneReason: started.standing }
     : pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === undefined
@@ -29171,7 +29199,9 @@ async function runSweepPinned(
   };
   const progressWitness = (pr: OpenPrView): FixProgressWitness => ({ reviewInputDigest: pr.reviewInputDigest,
     contractRevision: pr.taskId === undefined || pr.taskId === "unfiled" || pr.taskId === `PR-${pr.prNumber}`
-      ? null : readWitnessContractRevision(pr.taskId) });
+      ? null : readWitnessContractRevision(pr.taskId),
+    // The stand-in for an unwired judge asks no one, so it needs no read.
+    ...(deps.fixProgressJudge ? judgeLiveHead(deps, pr) : {}) });
   // W1-T14872: the pending claims' heartbeats, read once per pass off the loop (an injected ledger is read as given).
   const claimHeartbeats = await sweepClaimHeartbeats(openPrs, deps, ledgerLines, now);
   if (deps.repairAdmissionSurface !== "light") await readTaskHolds(openPrs, deps, ledgerLines);
@@ -29518,6 +29548,7 @@ async function runSweepPinned(
       ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}) };
     if (!deps.dryRun) {
       opts.judge = deps.fixProgressJudge;
+      opts.readLiveHead = judgeLiveHead(deps, pr).readLiveHead;
       opts.record = row => appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", ...row });
     }
     dispatchCauseHolds.set(pr.prNumber, await fixDispatchHoldAtHeadAsync(pr, ledgerLines, existsSync,
@@ -30742,13 +30773,18 @@ async function runSweepPinned(
           history.push({ rung: "rebuild", atMs: now, atThisHead: false });
         }
         // Remedy selection already ran. The judge decides whether the proposed repair can make progress.
+        const progressInput = await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
+          currentRed: redCheckNames(pr), ledger: strikeLadderRows, operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults);
+        const moved = await progressHeadMoved(progressInput, judgeLiveHead(deps, pr).readLiveHead);
+        if (moved) {
+          record("fix.progress_deferred", { site: "rebuild", live_head_sha: moved.liveHeadSha, ...moved.notYet });
+          return hold(moved.notYet.reason);
+        }
         const progress = await judgeSloRebuild({
           blocker: slo?.blocker ?? "strikes-exhausted", owner: slo?.owner ?? "strike-ladder",
           blockerAgeMs: slo?.ageMs ?? 0, deadlineMs: slo?.deadlineMs, repairAlreadySelected: true, reasonClass: "no-op-hold",
           nowMs: now, rungHistory: history, unavailable: ["refresh"],
-        }, await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
-          currentRed: redCheckNames(pr), ledger: strikeLadderRows, operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults),
-        deps.fixProgressJudge, record, slo?.held);
+        }, progressInput, deps.fixProgressJudge, record, slo?.held);
         if (progress.rung === "none") return hold(progress.reason);
         decision = { rung: progress.rung, reason: progress.reason };
         judged = true;
@@ -33046,7 +33082,13 @@ async function runSweepPinned(
           prNumber: pr.prNumber, headSha: pr.headSha, currentRed: proofDiscrimination.proofs.map(proof => `proof:${proof.proof}`),
           ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
         }) : undefined;
-        const action = deps.fixProgressJudge && cappedInput
+        const moved = cappedInput && pr.priorStrikes >= ceiling
+          ? await progressHeadMoved(cappedInput, judgeLiveHead(deps, pr).readLiveHead) : undefined;
+        if (moved) {
+          appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? `PR-${pr.prNumber}`, step: "fix.progress_deferred",
+            site: "capped-repair", pr_number: pr.prNumber, head_sha: pr.headSha, live_head_sha: moved.liveHeadSha, ...moved.notYet });
+        }
+        const action = moved ? { kind: "hold" as const, reason: moved.notYet.reason } : deps.fixProgressJudge && cappedInput
           ? await judgeCappedRepair({ bodyStrikes: pr.priorStrikes, planRepairStrikes }, ceiling, {
               planRepairCapable, judge: deps.fixProgressJudge,
               input: { ...cappedInput, remedyHistory: ledgerLines.filter(row => row.step === PLAN_REPAIR_DISPATCH_STEP && row.task_id === pr.taskId) },
@@ -33355,7 +33397,22 @@ async function runSweepPinned(
       // W1-T13361: the remedy's row records this head's body and red checks, so a fix-on-pr that dispatches nothing is not
       // taken again while they stand; with no remedy left one needs-human issue is opened. A pass that may not escalate
       // (a light pass) records and compares too, and leaves the issue to a full pass.
-      const observed = observeParkedPr(pr, facts.redChecks, disposition, deps, readOpenEscalations);
+      // A person's filing gets its blocker's learned deadline for their own push before anyone is asked; unlearned is no wait.
+      const observed: ParkedPrObserved = { ...observeParkedPr(pr, facts.redChecks, disposition, deps, readOpenEscalations),
+        authorWait: { ms: Math.min(sloContext.deadlineMs ?? 0, HELD_ESCALATION_SLO_MS), writtenByPerson: async () => {
+          if (!deps.readPlanRepairFacts) return false;
+          try {
+            // A pass that read only the gate's hand-off log for this filing kept facts that name no author.
+            const cached = planRoundFacts.get(pr.prNumber);
+            const read = cached?.authorLogin !== undefined ? cached : { ...cached, ...await deps.readPlanRepairFacts(pr) };
+            planRoundFacts.set(pr.prNumber, read);
+            return read.authorLogin !== undefined && !isFleetAppAuthor(read.authorLogin);
+          } catch (error) {
+            // An unread author gets no wait: the issue is opened now, as before.
+            log(`${PLAN_REPAIR_STEP}.read_error`, { pr_number: pr.prNumber, head_sha: pr.headSha, error: String(error) });
+            return false;
+          }
+        } } };
       const parked = repeatsDesignRound ? undefined : await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
         cause, text: reason, append: (row) => appendLine(deps.ledgerPath, row), observed, ...parkedPrLiveHead(deps, pr) });
       if (parked !== undefined) parkedBlockerByPr.set(pr.prNumber, parked.blocker);
@@ -38451,6 +38508,44 @@ function recordLightPassPick(key: string, prNumber: number, pickedAtMs: number):
   };
 }
 
+/** W1-T17647: a picked review short of its start check, and the picks that passed one since it was picked. */
+type ReviewPickTrace = { order: number; prNumber: number; headSha: string; pickedAtMs: number;
+  startedSince: Array<{ order: number; pr_number: number; head_sha: string }> };
+let reviewPickTraceOrder = 0;
+const openReviewPickTraces = new Set<ReviewPickTrace>();
+
+function openReviewPickTrace(pr: OpenPrView, pickedAtMs: number): ReviewPickTrace {
+  const trace = { order: ++reviewPickTraceOrder, prNumber: pr.prNumber, headSha: pr.headSha, pickedAtMs, startedSince: [] };
+  openReviewPickTraces.add(trace);
+  return trace;
+}
+
+/** W1-T17647: an open pick passed its start check: every pick still short of its own now lists it, once. */
+function passReviewPickTrace(trace: ReviewPickTrace | undefined): void {
+  if (trace === undefined || !openReviewPickTraces.delete(trace)) return;
+  for (const other of openReviewPickTraces) {
+    other.startedSince.push({ order: trace.order, pr_number: trace.prNumber, head_sha: trace.headSha });
+  }
+}
+
+/** W1-T17647, observe only: one `sweep.review_start_refused` row for a pick still open, which this ends. A failed write
+ *  is logged and changes no admission: the caller's refusal stands and its claims are still released. The text is
+ *  `stand_down_reason`, not `reason`: the `repeated-refusal` invariant counts `*_refused` rows by `reason`, and a full
+ *  lane refusing picks is no incident. */
+function recordReviewStartRefused(deps: SweepDeps, pr: OpenPrView, trace: ReviewPickTrace | undefined, reason: string): void {
+  if (trace === undefined || !openReviewPickTraces.delete(trace) || deps.dryRun) return;
+  const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.review_start_refused",
+    pr_number: pr.prNumber, head_sha: pr.headSha, picked_at: fixedClock(trace.pickedAtMs).iso(),
+    stand_down_reason: reason, started_since_pick: trace.startedSince.sort((a, b) => a.order - b.order)
+      .map(({ pr_number, head_sha }) => ({ pr_number, head_sha })) };
+  try {
+    (deps.appendLine ?? appendLedger)(deps.ledgerPath, row);
+  } catch (error) {
+    // Not an erasing catch: the error is logged with the row that was not written.
+    deps.log?.("sweep.review_start_refused", { ...row, error: String((error as Error)?.message ?? error) });
+  }
+}
+
 /** W1-T18562: the heads a light pass or refill gave a review lane whose review has not begun, so they want a worker and none
  *  counts them yet. A pick ends when it starts, is refused or is released, however its pass ended. One that does neither
  *  counts for {@link BUILD_HOLD_MAX_READING_AGE_MS} at most, so it holds no build for good. */
@@ -39265,6 +39360,16 @@ function nameLightPassWaits(deps: SweepDeps, prNumber: number, note: LightPassPr
 const unadoptedPostedReviews = new Map<string, { reading: string; headSha: string; reasons: Set<string> }>();
 const postedReviewReading = (pr: OpenPrView): string => [pr.headSha, pr.reviewInputDigest, pr.reviewState, pr.lastActivityAt].join("|");
 
+/** W1-T18344: what rows that landed during the evidence read leave this pass to do. A verdict settles the input and a
+ *  claim is another review's to finish; a cannot-evaluate hold judged nothing, so the head keeps its review (undefined). */
+function arrivedReviewRowStandDown(arrived: ReadonlyArray<Record<string, unknown>>): string | undefined {
+  const held = (row: Record<string, unknown>) => (row.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true;
+  const verdict = arrived.findLast((row) => !held(row) && reviewPostOutcome(row) === "delivered");
+  if (verdict !== undefined) return `the exact-input ${verdict.state} verdict was recorded during the evidence read`;
+  const newest = arrived.at(-1)!;
+  return held(newest) ? undefined : `review run ${newest.run_id} claimed this exact input during the evidence read`;
+}
+
 /** W1-T12159, W1-T17913: records the verdict already posted on GitHub for this exact head and input, which runs no
  *  reviewer. Returns what it did, or undefined when the head still needs the fleet's own review. */
 async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostGap: boolean, deps: SweepDeps,
@@ -39282,7 +39387,8 @@ async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostG
     let rejection: string | undefined;
     const record = await deps.readReviewEvidenceRecord(pr, undefined, (reason) => { rejection = reason; });
     // Check for a local verdict before appending: a review may have settled during the GitHub read.
-    if (postedRowsForInput(pr, readLedger()).length > 0) return "a review row for the exact input arrived during the evidence read";
+    const arrived = postedRowsForInput(pr, readLedger());
+    if (arrived.length > 0) return arrivedReviewRowStandDown(arrived);
     if (record === undefined) {
       const known = unadoptedPostedReviews.get(memoryKey);
       const reasons = known?.headSha === pr.headSha ? known.reasons : new Set<string>();
@@ -39446,8 +39552,16 @@ async function runSweepLightPassCore(
   recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes, selectionLedgerLines),
     selected.spawning, now, semanticBound);
   const latchHeld = new Set<number>();
-  const admitAfterLatch = (pr: OpenPrView): boolean => (reviewIntakeHeldBy() === undefined
-    && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false) || !latchHeld.add(pr.prNumber);
+  const latchHoldReason = (): string => reviewIntakeHeldBy() !== undefined ? `not admitted this pass: ${reviewIntakeHeldBy()}`
+    : deps.restartAdmission?.heldBy !== undefined ? `not admitted this pass: ${deps.restartAdmission.heldBy}`
+    : "not admitted this pass: restart latched, and the review would outlast its drain";
+  const admitAfterLatch = (pr: OpenPrView): boolean => {
+    if (reviewIntakeHeldBy() === undefined
+      && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false) return true;
+    latchHeld.add(pr.prNumber);
+    recordReviewStartRefused(deps, pr, openReviewPickTrace(pr, now), latchHoldReason());
+    return false;
+  };
   const spawning = selected.spawning.filter(admitAfterLatch);
   const planSlots = flowShares === undefined ? Infinity : Math.max(0, flowReviewRoom(policySemanticBound, flowShares) - spawning.length);
   const planFilings = selected.planFilings.slice(0, planSlots).filter(admitAfterLatch);
@@ -39466,6 +39580,8 @@ async function runSweepLightPassCore(
   const pickTurnMs = lightPassPickTurnMs(selectionLedgerLines);
   const pickEnds = new Map(spawning.map((pr) =>
     [pr.prNumber, recordLightPassPick(lightPassHeadKey(pr), pr.prNumber, deps.now ? deps.now() : systemClock.now())]));
+  const pickTraces = new Map([...spawning, ...planFilings].map((pr) =>
+    [pr.prNumber, openReviewPickTrace(pr, deps.now ? deps.now() : systemClock.now())]));
   // W1-T16879: each reserved head times its way from this reservation to its review's start.
   const reviewStartTimers = new Map(spawning.map((pr) =>
     [pr.prNumber, openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()))]));
@@ -39610,9 +39726,11 @@ async function runSweepLightPassCore(
     const recycleHeld = recycleWaitRefusal(pr);
     if (recycleHeld !== undefined) {
       pickEnds.get(pr.prNumber)?.("refused");
+      recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), recycleHeld);
       return recycleHeld;
     }
-    if (!spawningHeads.has(pr.prNumber)) return undefined;
+    // W1-T17647: a plan filing passes its start check here, so picks still short of theirs list it too.
+    if (!spawningHeads.has(pr.prNumber)) return void passReviewPickTrace(pickTraces.get(pr.prNumber));
     const room = sharedSlot ? undefined : flowShares !== undefined ? ordinaryReviewRoom() : startRoom();
     const heldForEarlier = room === undefined || room.bound === 0 ? undefined
       : earlierPicksHoldTheRoom(lightPassHeadKey(pr), room, deps.now ? deps.now() : systemClock.now(), pickTurnMs);
@@ -39623,8 +39741,11 @@ async function runSweepLightPassCore(
       // Keep the previous review order when a slot opens during this pass.
       const firstUnselected = refillTail.findIndex(head => !spawningHeads.has(head.prNumber));
       refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
-      return heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
+      const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
+      recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), refusal);
+      return refusal;
     }
+    passReviewPickTrace(pickTraces.get(pr.prNumber));
     startedSpawning.add(pr.prNumber);
     unstartedMarks.get(pr.prNumber)?.();
   };
@@ -39636,6 +39757,7 @@ async function runSweepLightPassCore(
       if (released) return;
       released = true;
       releaseExpedite?.();
+      openReviewPickTraces.delete(pickTraces.get(pr.prNumber)!);
       if (lightPassHeadReleases.get(headKey) === release) lightPassHeadReleases.delete(headKey);
       if (spawningHeads.has(pr.prNumber)) {
         lightPassSpawningReservations--;
@@ -39764,9 +39886,7 @@ async function runSweepLightPassCore(
               standDownReasonFor: (d) =>
                 isReviewLaneDisposition(d)
                   ? (latchHeld.has(pr.prNumber)
-                      ? (reviewIntakeHeldBy() !== undefined ? `not admitted this pass: ${reviewIntakeHeldBy()}`
-                        : deps.restartAdmission?.heldBy !== undefined ? `not admitted this pass: ${deps.restartAdmission.heldBy}`
-                        : "not admitted this pass: restart latched, and the review would outlast its drain")
+                      ? latchHoldReason()
                       : heldElsewhere.has(lightPassHeadKey(pr))
                       // W1-T7955: the review is running, admitted by an overlapping pass — not a lost admission.
                       ? "review already in flight for this head (admitted by an overlapping light pass)"
@@ -40161,6 +40281,7 @@ async function runSweepLightPassCore(
     refillTurn.add(key);
     const markStarted = refillAllocation === undefined ? markUnstartedReview(key) : undefined;
     const endPick = recordLightPassPick(key, next.prNumber, nowMs);
+    const pickTrace = openReviewPickTrace(next, nowMs);
     // W1-T16879: the refilled review times its way from this reservation to its start, its live head read first.
     const startTimer = openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()));
     const reason = reviewExpediteReason(next);
@@ -40174,6 +40295,7 @@ async function runSweepLightPassCore(
       lightPassSpawningReservations--;
       markStarted?.();
       endPick();
+      openReviewPickTraces.delete(pickTrace);
       lightPassReservedHeads.delete(key);
       releaseReviewSlot();
       return true;
@@ -40207,7 +40329,12 @@ async function runSweepLightPassCore(
     }
     try {
       if (released) return true;
-      if (refillsClosed() || refillHeldForRetirement() || refillHeldForRecycle(true)) {
+      const latched = refillsClosed() ? reviewIntakeHeldBy() ?? "review refills closed"
+        : refillHeldForRetirement() ? `retired by ${workerSpawnRetiredBy()}`
+        : refillHeldForRecycle(true) ? deps.restartAdmission?.heldBy ?? recycleRefillDetail() ?? "recycle pause"
+        : undefined;
+      if (latched !== undefined) {
+        recordReviewStartRefused(deps, next, pickTrace, `not admitted this pass: ${latched}`);
         unreserve();
         refilledHeads.delete(key);
         refillTail.splice(index, 0, next);
@@ -40239,10 +40366,13 @@ async function runSweepLightPassCore(
           endPick("refused");
           refilledHeads.delete(key);
           refillTail.splice(index, 0, next);
-          return heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
+          const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
+          recordReviewStartRefused(deps, next, pickTrace, refusal);
+          return refusal;
         }
       }
       endPick("started");
+      passReviewPickTrace(pickTrace);
       markStarted?.();
       return undefined;
     };

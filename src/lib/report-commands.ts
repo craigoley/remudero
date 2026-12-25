@@ -1500,7 +1500,7 @@ export function reviewPrNumber(prArg: string): number | undefined {
 export function reviewViewArgs(owner: string, repo: string, prArg: string): string[] {
   const n = reviewPrNumber(prArg);
   if (n !== undefined) return singlePrRestArgs(owner, repo, n);
-  return ["pr", "view", prArg, "--repo", `${owner}/${repo}`, "--json", "headRefOid,headRefName,body,url,number"];
+  return ["pr", "view", prArg, "--repo", `${owner}/${repo}`, "--json", "headRefOid,headRefName,body,url,number,isCrossRepository"];
 }
 
 /** Seams for {@link receiptCommand} — defaulted to the real gateways; a test injects fakes so

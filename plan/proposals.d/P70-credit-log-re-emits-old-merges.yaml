@@ -7,6 +7,8 @@
 # sitting 21.5 hours before R129's merged sync (P69); the key is still absent.
 # R131: the marker (2026-12-23T12:24Z) precedes R130's sync (#23605, 12-24T02:59Z) by 14.6 hours; all 13
 # Merged-since-marker rows and 24 of 25 union pairs repeat R129 or R130, so one ship (W1-T18545, #23612) is new.
+# R138: 47 of 59 union pairs repeat R136 or R137, and all 47 carry a ledger-credit row stamped 2026-12-25T12:07:47.24-.26Z;
+# the four Merged-since-marker rows (W1-T15807, W1-T15808, W1-T15821, W1-T18906) are among them, already logged by R137.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open

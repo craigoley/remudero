@@ -790,7 +790,7 @@ test("W1-T9689 the default dep review reader binds checks to the selected head",
   for (const row of cases) await t.test(row.label, async () => {
     const tmp = mkdtempSync(join(tmpdir(), "rmd-dep-current-")), ledgerPath = join(tmp, "state", "ledger.ndjson");
     const shim = ghShim([
-      { when: "pr view", stdout: JSON.stringify({ number: 3654, url, title: PR80_FITTED_TITLE, body: PR80_BODY, headRefOid: sha,
+      { when: "pr view", stdout: JSON.stringify({ number: 3654, url, title: PR80_FITTED_TITLE, body: PR80_BODY, headRefOid: sha, isCrossRepository: false,
         author: DEPENDABOT_GRAPHQL_AUTHOR, statusCheckRollup: GREEN_CHECKS }) },
       { when: "/pulls/3654", stdout: JSON.stringify(pull) },
       ...(row.checkPage2 ? [{ when: "/check-runs?per_page=100&filter=all&page=2", stdout: JSON.stringify(row.checkPage2) }] : []),

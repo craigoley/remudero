@@ -1140,9 +1140,15 @@ export async function readLedgerUnionRecords(
 ): Promise<Array<Record<string, unknown>>> {
   // A caller that is told about rows or files as they stream, or that fixed its own file list, cannot take a second pass.
   if (UNREPEATABLE_READ_OPTIONS.some((name) => opts[name] !== undefined)) return collectLedgerUnion(stateDir, opts);
+  // Compaction can come round again before a long read ends, so a repeat opens only the archives no earlier pass read whole.
+  // The lines kept are the ones the read's own dedupe holds already; a read without that dedupe, or with `where`, keeps none.
+  const steps = opts.step === undefined ? [] : [opts.step].flat();
+  const keepsLines = steps.length > 0 && opts.dedupe !== false && opts.dedupeWindowPerStep === undefined && opts.where === undefined &&
+    opts.rotationLines === undefined && opts.rotationStartOffset === undefined;
+  const rotationLines = keepsLines ? rotationLinesInMemory(steps) : opts.rotationLines;
   for (;;) {
     const archives: string[] = [], live: string[] = [], directories: Array<[string, unknown]> = [];
-    const rows = await collectLedgerUnion(stateDir, { ...opts, onUnreadArchive: (path) => archives.push(path),
+    const rows = await collectLedgerUnion(stateDir, { ...opts, rotationLines, onUnreadArchive: (path) => archives.push(path),
       onUnreadLive: (path) => live.push(path), onUnreadDirectory: (path, error) => directories.push([path, error]) });
     // Compaction merges old archives into one and moves the originals away, so a file listed before it is gone when a
     // long read reaches it, and its rows are in a file this pass did not list. Each pass lists the files anew, and
@@ -1784,31 +1790,35 @@ let digestCodecWorker: Worker | undefined;
 let digestCodecId = 0;
 const digestCodecPending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
 
+/** Starts the codec thread. On its own, because the thread's listeners live as long as it does and keep the scope they were
+ *  made in: made beside a request, they kept the first one's rows until the process ended (OBSERVED 2026-12-25, W1-T18925). */
+function startDigestCodecWorker(): Worker {
+  const spawned = new Worker(new URL(import.meta.url), {
+    // A literal, not threadName(): this module is in the baked supervisor's closure, and thread-names.ts is not.
+    // The census in serve-names-every-worker-thread-and-reads-every-os-thread.test.ts holds it to THREAD_NAMES.
+    name: "rmd-ledger-dgst", execArgv: ["--import", "tsx"], workerData: { kind: ROTATION_DIGEST_CODEC },
+  });
+  const failed = (error: Error): void => {
+    if (digestCodecWorker !== spawned) return;
+    digestCodecWorker = undefined;
+    for (const pending of digestCodecPending.values()) pending.reject(error);
+    digestCodecPending.clear();
+  };
+  spawned.on("message", (reply: DigestCodecReply) => {
+    const pending = digestCodecPending.get(reply.id)!;
+    digestCodecPending.delete(reply.id);
+    if (digestCodecPending.size === 0) spawned.unref();
+    if (reply.error) pending.reject(Object.assign(new Error("rotation digest codec failed"), { name: reply.error }));
+    else pending.resolve(reply.value);
+  });
+  spawned.on("error", failed);
+  spawned.on("exit", (code) => failed(new Error(`rotation digest codec exited: ${code}`)));
+  return spawned;
+}
+
 function rotationDigestCodec<T>(operation: DigestCodecRequest["operation"], value: unknown): Promise<T> {
   return new Promise((resolve, reject) => {
-    if (!digestCodecWorker) {
-      const spawned = new Worker(new URL(import.meta.url), {
-        // A literal, not threadName(): this module is in the baked supervisor's closure, and thread-names.ts is not.
-        // The census in serve-names-every-worker-thread-and-reads-every-os-thread.test.ts holds it to THREAD_NAMES.
-        name: "rmd-ledger-dgst", execArgv: ["--import", "tsx"], workerData: { kind: ROTATION_DIGEST_CODEC },
-      });
-      digestCodecWorker = spawned;
-      const failed = (error: Error): void => {
-        if (digestCodecWorker !== spawned) return;
-        digestCodecWorker = undefined;
-        for (const pending of digestCodecPending.values()) pending.reject(error);
-        digestCodecPending.clear();
-      };
-      spawned.on("message", (reply: DigestCodecReply) => {
-        const pending = digestCodecPending.get(reply.id)!;
-        digestCodecPending.delete(reply.id);
-        if (digestCodecPending.size === 0) spawned.unref();
-        if (reply.error) pending.reject(Object.assign(new Error("rotation digest codec failed"), { name: reply.error }));
-        else pending.resolve(reply.value);
-      });
-      spawned.on("error", failed);
-      spawned.on("exit", (code) => failed(new Error(`rotation digest codec exited: ${code}`)));
-    }
+    digestCodecWorker ??= startDigestCodecWorker();
     const id = ++digestCodecId;
     const target = digestCodecWorker;
     digestCodecPending.set(id, { resolve: (result) => resolve(result as T), reject });
@@ -2494,6 +2504,25 @@ export interface LedgerRotationLineStore {
   get(entry: LedgerCorpusEntry): Promise<string[] | undefined>;
   put(entry: LedgerCorpusEntry, lines: string[]): Promise<void>;
   counts(): LedgerRotationDigestCounts;
+}
+
+/** A {@link LedgerRotationLineStore} for the passes of one read: an archive is written once, so its name is its key. */
+function rotationLinesInMemory(steps: readonly string[]): LedgerRotationLineStore {
+  const counts: LedgerRotationDigestCounts = { hits: 0, parsed: 0, writeFailed: 0, pruned: 0 };
+  const kept = new Map<string, string[]>();
+  return {
+    steps,
+    get: async (entry) => {
+      const lines = kept.get(entry.path);
+      if (lines) counts.hits += 1;
+      return lines;
+    },
+    put: async (entry, lines) => {
+      counts.parsed += 1;
+      kept.set(entry.path, lines);
+    },
+    counts: () => ({ ...counts }),
+  };
 }
 
 /** W1-T15628 — {@link ledgerRotationDigests} for the async stream: each rotation's `steps` lines, keyed by size:mtime,

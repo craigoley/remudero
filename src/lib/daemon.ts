@@ -653,13 +653,19 @@ export async function readClosedDependencyRows(stateDir: string): Promise<Readon
 /** W1-T14707: `extraSteps` lets a caller add rows it writes and reads back itself, after the daemon's own list. */
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
   rotationRecords?: LedgerRotationHook, extraSteps: readonly string[] = []): readonly string[] {
+  const sinceTs = fixedClock(nowMs - RESTART_HISTORY_WINDOW_MS).iso();
+  const steps = [...RESTART_HISTORY_STEPS, ...extraSteps];
   const read = readLedgerUnionRecordsSync(stateDir, {
     rotationRecords: rotationRecords ?? restartHistoryDigests(stateDir, extraSteps),
-    refuseIncomplete: true, sinceTs: fixedClock(nowMs - RESTART_HISTORY_WINDOW_MS).iso(),
+    refuseIncomplete: true, sinceTs,
     rotationWindowMs: RESTART_HISTORY_WINDOW_MS,
-    step: [...RESTART_HISTORY_STEPS, ...extraSteps],
+    step: steps,
   });
-  if (!read.ok) throw new Error(`restart history unreadable: ${[...read.unread, ...read.unclassified].join(", ")}`);
+  // W1-T15807: the refusal names the window it asked for and the steps it could not read, so it can be attributed to a window.
+  if (!read.ok) {
+    throw new Error(`restart history unreadable: ${[...read.unread, ...read.unclassified].join(", ")} `
+      + `(window start ${sinceTs}; steps ${steps.join(", ")})`);
+  }
   return read.rows.map((row) => JSON.stringify(row));
 }
 
@@ -5743,11 +5749,11 @@ function bootLedgerReads(live: readonly string[] = []): BootLedgerReads {
   return { live, history: live, liveRows: restartCycleLedgerRows(live).rows, archivedStarts: [], stoppedCycleRows: [] };
 }
 
-export async function runDaemon(
-  plan: Plan,
-  deps: DaemonDeps,
-  opts: DaemonOpts = {},
-): Promise<DaemonSummary> {
+/** W1-T18933: a waiting async function keeps every named argument it was called with, even one it has since replaced. So
+ *  the arguments arrive in a list that is emptied, and only the loop's own current plan stays in memory. */
+export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonOpts]): Promise<DaemonSummary> {
+  let [plan, deps, opts = {}] = args;
+  args.splice(0);
   openDirectMergeAdmissions();
   // Pending cycle consumers share one tick read, including failures and freshness scoring.
   const ledgerReader = deps.readLedgerLines;

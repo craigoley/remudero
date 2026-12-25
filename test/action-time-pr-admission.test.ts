@@ -53,7 +53,7 @@ test("W1-T7753: direct and sweep PR actions share fresh admission", async () => 
 
     calls.length = 0;
     await assert.rejects(reviewCommand("42", ["--repo", "example/core"], { loadConfig: () => config,
-      resolveOwnerRepo: () => ({ owner: "example", repo: "core" }), fetchView: () => ({ ...row(1, "User", checkoutSha), body: "Remudero-Task: W1-T7753", html_url: pr().prUrl }),
+      resolveOwnerRepo: () => ({ owner: "example", repo: "core" }), fetchView: () => ({ ...row(1, "User", checkoutSha), head: { sha: checkoutSha, repo: { id: 3, full_name: "example/core" } }, body: "Remudero-Task: W1-T7753", html_url: pr().prUrl }),
       reviewerCodeFreshness: () => ({ status: "fresh", codeSha: sha, originMainSha: sha, advance: "none" }),
       postReviewPending: async () => ({ posted: true }) as never, fetchHead: () => {},
       contributorAdmission: observer, materialize: () => { calls.push("materialize"); throw Error("effect trap"); } }));
@@ -347,7 +347,7 @@ test("default direct and sweep wiring records shadow results before protected ef
     assert.ok(reviewEvents.includes("effect"));
     await assert.rejects(reviewCommand("42", ["--repo", "example/core"], {
       loadConfig: () => config, resolveOwnerRepo: () => ({ owner: "example", repo: "core" }),
-      fetchView: () => ({ ...row(1, "User", checkoutSha), body: "Remudero-Task: W1-T7753", html_url: pr().prUrl }), fetchHead: () => {},
+      fetchView: () => ({ ...row(1, "User", checkoutSha), head: { sha: checkoutSha, repo: { id: 3, full_name: "example/core" } }, body: "Remudero-Task: W1-T7753", html_url: pr().prUrl }), fetchHead: () => {},
       postReviewPending: async () => ({ posted: true }) as never,
       reviewerCodeFreshness: () => ({ status: "fresh", codeSha: checkoutSha, originMainSha: checkoutSha, advance: "none" }),
       materialize: () => { throw Error("effect trap"); },

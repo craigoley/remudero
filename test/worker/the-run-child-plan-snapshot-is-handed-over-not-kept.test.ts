@@ -39,11 +39,13 @@ test("the agent-wait collection measures the heap around one collection", async 
     collect: async () => { collected += 1; },
     clock: () => clock.shift() ?? 0,
     rss: () => rss.shift() ?? 0,
+    externalBytes: () => 50,
     maxRssBytes: () => 900,
+    smaps: () => { throw new Error("no smaps here"); },
   });
   assert.equal(collected, 1);
   assert.deepEqual(heap, {
-    heap_used_before_bytes: 300, heap_used_after_bytes: 120, heap_total_after_bytes: 200, rss_before_bytes: 700, rss_after_bytes: 400, max_rss_bytes: 900, collect_ms: 45,
+    heap_used_before_bytes: 300, heap_used_after_bytes: 120, heap_total_after_bytes: 200, external_bytes: 50, rss_before_bytes: 700, rss_after_bytes: 400, max_rss_bytes: 900, collect_ms: 45,
   });
   await assert.rejects(collectAtAgentWait({ collect: () => Promise.reject(new Error("no measure")) }), /no measure/);
 });

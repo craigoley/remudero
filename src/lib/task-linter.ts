@@ -2118,22 +2118,23 @@ export function proofUnitTestBaseWrapperViolations(task: Task, opts: LintOpts = 
 
 /** W1-T5662 — a `verify: auto` task whose every non-`plan/` `files:` entry is under `test/` and
  *  whose every judged criterion (not `kind: guard`, no `satisfied_by`) is a `unit test:` proof,
- *  with no `grep:` proof among them. WARN; see the section comment above for the promotion. */
+ *  with no `grep:` proof among them. When every criterion is a guard, the guards are read instead: they pass at base
+ *  too, so the review counts 0 proofs executed and holds the pull request for good (#23969). WARN; see the section comment above for the promotion. */
 export function proofTestOnlyDiscriminationViolations(task: Task): LintViolation[] {
   if (task.verify !== "auto") return [];
   const declared = (task.files ?? []).filter((f) => !f.startsWith("plan/"));
   if (declared.length === 0 || !declared.every((f) => f.startsWith("test/"))) return [];
-  const judged = (task.acceptance ?? []).filter(
-    (c) => !c.satisfied_by && (c as { kind?: unknown }).kind !== "guard",
-  );
-  const kinds = judged.map((c) => parseWhitelistedProof(c.proof ?? "")?.kind);
+  const checked = (task.acceptance ?? []).filter((c) => !c.satisfied_by);
+  const judged = checked.filter((c) => (c as { kind?: unknown }).kind !== "guard");
+  const onlyGuards = judged.length === 0;
+  const kinds = (onlyGuards ? checked : judged).map((c) => parseWhitelistedProof(c.proof ?? "")?.kind);
   if (kinds.length === 0 || kinds.some((k) => k !== "test")) return []; // a grep (or unparsed) proof is another check's concern
   return [
     {
       check: "proof-test-only-discrimination",
       severity: "warn",
       message:
-        `task ${task.id} declares only test/ files (${declared.join(", ")}) and every judged criterion is a ` +
+        `task ${task.id} declares only test/ files (${declared.join(", ")}) and every ${onlyGuards ? "criterion is a `kind: guard`" : "judged criterion is a"} ` +
         "`unit test:` proof, so it discriminates nothing: buildBaseProofDir copies the diff's added test " +
         "files into the merge-base checkout, the proof passes on BOTH trees, grades executed_stale, and " +
         "the build cannot go green without a plan amendment (W1-T5527 #9103, W1-T5622 #9120). Add a " +
