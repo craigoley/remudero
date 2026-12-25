@@ -21,8 +21,10 @@ const edges = [
 
 function tree(): Map<string, string> {
   const files = new Map(edges.map((path) => [path, "export {};"]));
-  files.set(suite, 'import "../src/run-task.js";\nimport "../src/lib/auto-triage.js";');
-  files.set("src/run-task.ts", 'import "./lib/new-hop.js";');
+  const up = ["..", "src"].join("/");
+  const here = [".", "lib"].join("/");
+  files.set(suite, `import "${up}/run-task.js";\nimport "${up}/lib/auto-triage.js";`);
+  files.set("src/run-task.ts", `import "${here}/new-hop.js";`);
   files.set("src/lib/auto-triage.ts", "export {};");
   files.set("src/lib/new-hop.ts", "export {};");
   return files;
