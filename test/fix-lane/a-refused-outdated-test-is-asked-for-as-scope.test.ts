@@ -55,7 +55,7 @@ async function round(t: TestContext, over: { reports: string[]; refused?: string
   repo.git("add", "-A");
   repo.git("commit", "-qm", "seed");
   repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
-  put(kept, "export const value = 2;\n");
+  for (const path of [kept, caller]) put(path, "export const value = 2;\n");
   for (const path of [outdated, added]) put(path, "import { test } from 'node:test';\ntest('new', () => {});\n");
   repo.git("add", "-A");
   repo.git("commit", "-qm", "the build edits an older test");
@@ -94,7 +94,7 @@ async function round(t: TestContext, over: { reports: string[]; refused?: string
       },
       scopeDeclaredAtCatalogMain: async (_id, paths) => ({ declared: [], undeclared: [...paths], commit: "main" }),
       scopeAmendmentWritePorts: ports.deps,
-      fetchPrBody: async () => `Remudero-Task: ${taskId}`, fetchPrDiffFiles: async () => [kept, outdated],
+      fetchPrBody: async () => `Remudero-Task: ${taskId}`, fetchPrDiffFiles: async () => [kept, caller, outdated],
       readHeadShaForProvenance: () => headSha, readLiveState: async () => ({ ok: true, state: "OPEN" }),
       push: () => assert.fail("the round waits for its amendment"), readRemoteBranchHead: async () => headSha,
       waitForCiGreen: async () => "green", runReview: async () => ({ ...review, state: "success" }),
@@ -117,6 +117,9 @@ test("W1-T19002 criterion 1: a refused older test the worker asks for opens one 
   }
   const mixed = await round(t, { refused: [outdated], edits: [caller], reports: [`FIX_OUTCOME: NEEDS_SCOPE ${caller},${outdated}`] });
   assert.deepEqual(mixed.ports.files(), [[kept, caller, outdated]], "one amendment carries both");
+  // Both edits are on the head already, so the round edits neither.
+  const unedited = await round(t, { refused: [caller, outdated], reports: [`FIX_OUTCOME: NEEDS_SCOPE ${caller},${outdated}`] });
+  assert.deepEqual(unedited.ports.files(), [[kept, caller, outdated]], "and so it does when the round edits neither");
 });
 
 test("W1-T19002 criterion 2: a test no refusal named is never asked for as scope", async (t) => {

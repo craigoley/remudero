@@ -3684,10 +3684,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   };
   // W1-T19002: read at each use, since the review and the red checks move with every push. A task that declares no
   // files has no scope to amend.
-  const refusedTests = (): string[] => (opts.task.files ?? []).length === 0 ? [] : scopeRefusedTestPaths([
+  const scopeRefusedPaths = (): string[] => (opts.task.files ?? []).length === 0 ? [] : [
     ...review.criteria.filter((c) => !c.met && c.reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`)).flatMap((c) => mergeBaseScopeQuotedPaths(c.reason)),
     ...gateScopeExceededPaths({ ciFailures: currentCiFailures }),
-  ], (paths) => changedPathsOutsideDeclaredFiles(paths, roundDeclaredFiles()), testsOnMain);
+  ];
+  const refusedTests = (): string[] => scopeRefusedTestPaths(scopeRefusedPaths(),
+    (paths) => changedPathsOutsideDeclaredFiles(paths, roundDeclaredFiles()), testsOnMain);
   const branchClaimLost = (): FixRungOutcome | undefined => {
     const reason = deps.branchClaim?.reacquire();
     if (reason === undefined) return undefined;
@@ -8029,8 +8031,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const ask = async (extra: { retry?: 1 }): Promise<ScopeAmendmentOutcome> => {
           scopeAsks++;
           try {
-            // A refused test is on the head already, so this pull request changed it even when this round did not.
-            const changed = [...readWorkerChanged(), ...refusedTests()];
+            // A refused path is on the head already, so this pull request changed it even when this round did not. A
+            // request for a refused test carries the refused source files beside it: one amendment covers both.
+            const tests = refusedTests().filter((path) => scopeAction.paths.includes(path));
+            const changed = [...readWorkerChanged(), ...tests,
+              ...(tests.length > 0 ? scopeRefusedPaths().filter((path) => !path.startsWith("test/")) : [])];
             // W1-T10900: requestScopeAmendment refuses the whole ask on any untouched path (path-not-changed) with no retry,
             // so drop those first. W1-T15484: with nothing touched, judge the ask itself and open one reviewed amendment.
             const touched = scopeAction.paths.filter((path) => changed.includes(path));
