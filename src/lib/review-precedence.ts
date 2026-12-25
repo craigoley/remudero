@@ -29,6 +29,9 @@
  * never sees the review queue, so a round the pass had not claimed started past waiting reviews. The work host asks
  * {@link fixChildPrecedenceHold} after that admission and before the child starts; a yield keeps the round queued.
  *
+ * W1-T18796: a review can fit the width and still be stood down because its container has no room under memory.high
+ * ({@link recordReviewMemoryHold}). A new build would take the room it waits for, so that hold yields for builds too.
+ *
  * W1-T17943: the hold above needs a width that is already short, so builds could fill the pool first and make it short.
  * {@link reviewRoomHold} asks before each new build whether the reviews that want a worker still fit beside it.
  */
@@ -152,6 +155,8 @@ interface PrecedenceReading { atMs: number; heads: readonly WaitingGreenHead[]; 
 // One process holds one daemon and its sweep passes. The fix claim decides on its own batch's reading, kept here; the build
 // dispatch decides on it only when no pass as new recorded the whole queue.
 let latestReading: PrecedenceReading | undefined;
+/** W1-T18796: the green head whose review a pass last stood down for its container's memory.high, until a review passes that check. */
+let reviewMemoryHold: (WaitingGreenHead & { atMs: number }) | undefined;
 const heldSpells = new Map<PrecedenceLane | "build-room", { sinceMs: number; writtenMs: number }>();
 /** W1-T18562: a hold that lasts writes its row again this often. One row per spell read the same as a loop that had stopped. */
 const HELD_ROW_EVERY_MS = 10 * 60_000;
@@ -198,22 +203,41 @@ export function recordBuildDemandSince(sinceMs: number | undefined): void {
   buildDemandSinceMs = sinceMs;
 }
 
-/** Decide for one lane and write one `sweep.budget_yield` row when a held spell begins; a proceed ends the spell. */
+/** W1-T18796: the reason a build's hold names when the waiting review fits the width but not its container's memory. */
+export const REVIEW_MEMORY_HOLD_REASON = "container-memory-high";
+
+/** W1-T18796: what the memory.high check said of the review a pass was about to start: the head it stood down, or `undefined` once one
+ *  is let in. It names the head itself, because that head already had a review lane, so no queue reading counts it as waiting. */
+export function recordReviewMemoryHold(hold: (WaitingGreenHead & { atMs: number }) | undefined): void {
+  reviewMemoryHold = hold;
+}
+
+/** The recorded hold while it stands: as long as a queue reading does ({@link readingValidMs}), and each pass that asks renews it. */
+const standingMemoryHold = (nowMs: number, cadenceMs: number): WaitingGreenHead | undefined =>
+  reviewMemoryHold !== undefined && nowMs - reviewMemoryHold.atMs <= readingValidMs(cadenceMs) ? reviewMemoryHold : undefined;
+
+/** `heads` and the head held for memory, each head once. */
+const withHeldHead = (heads: readonly WaitingGreenHead[], held: WaitingGreenHead | undefined): readonly WaitingGreenHead[] =>
+  held === undefined ? heads : [...heads.filter((head) => head.prNumber !== held.prNumber), { prNumber: held.prNumber, sinceMs: held.sinceMs }];
+
+/** Decide for one lane and write one `sweep.budget_yield` row when a held spell begins; a proceed ends the spell. A head held for its
+ *  container's memory (`memoryHeld`, W1-T18796) yields at once: a pass already tried to start its review, so no cadence has to pass. */
 function decideReviewPrecedence(lane: PrecedenceLane, surface: string, reading: PrecedenceReading, nowMs: number, cadenceMs: number,
-  log: Log | undefined, claimant?: number, buildWaitingSinceMs?: number): { decision: ReviewPrecedence; waiting: readonly WaitingGreenHead[] } {
+  log: Log | undefined, claimant?: number, buildWaitingSinceMs?: number, memoryHeld?: WaitingGreenHead): { decision: ReviewPrecedence; waiting: readonly WaitingGreenHead[] } {
   const heads = reading.heads.filter((head) => head.prNumber !== claimant);
   const widthReason = lane === "fix" && !FIX_WIDTH_REASONS.has(reading.widthReason ?? "") ? undefined : reading.widthReason;
-  const decision = reviewPrecedence({ waitingGreenHeads: heads, cadenceMs, nowMs, widthReason, buildWaitingSinceMs });
+  const outranked = reviewPrecedence({ waitingGreenHeads: heads, cadenceMs, nowMs, widthReason, buildWaitingSinceMs });
+  const decision = memoryHeld === undefined ? outranked : "yield";
   if (decision === "proceed") {
     heldSpells.delete(lane);
     return { decision, waiting: [] };
   }
   // W1-T15456: every head past one cadence holds the build, so the hold names them all, as W1-T12712 did.
-  const waiting = heads.filter((head) => nowMs - head.sinceMs > cadenceMs);
+  const waiting = withHeldHead(outranked === "yield" ? outrankingHeads(heads, nowMs, cadenceMs) : [], memoryHeld);
   const due = heldRowDue(lane, nowMs);
   if (due !== undefined) {
     log?.("sweep.budget_yield", {
-      lane, surface, width_reason: reading.widthReason, cadence_ms: cadenceMs,
+      lane, surface, width_reason: reading.widthReason, cadence_ms: cadenceMs, ...(memoryHeld !== undefined ? { hold: REVIEW_MEMORY_HOLD_REASON } : {}),
       waiting_heads: waiting.map((head) => head.prNumber),
       oldest_wait_ms: Math.max(...waiting.map((head) => nowMs - head.sinceMs)),
       ...(buildWaitingSinceMs === undefined ? {} : { build_waiting_since: fixedClock(buildWaitingSinceMs).iso() }), ...due,
@@ -225,6 +249,11 @@ function decideReviewPrecedence(lane: PrecedenceLane, surface: string, reading: 
 const waitingText = (waiting: readonly WaitingGreenHead[], widthReason: string | undefined): string =>
   `${waiting.length} green head(s) wait for review longer than one cadence (${waiting.map((head) => `#${head.prNumber}`).join(", ")})` +
   ` and the review width is held by ${widthReason}`;
+
+/** W1-T18796: the same for a hold that one head's container memory causes; `waiting` may name more heads than that one. */
+const memoryHeldText = (waiting: readonly WaitingGreenHead[], held: WaitingGreenHead): string =>
+  `${waiting.length} green head(s) wait for review (${waiting.map((head) => `#${head.prNumber}`).join(", ")})` +
+  ` and the review of #${held.prNumber} is held by ${REVIEW_MEMORY_HOLD_REASON}`;
 
 const buildWaitText = (sinceMs: number, nowMs: number): string =>
   `build demand has waited ${Math.max(0, Math.floor((nowMs - sinceMs) / 60_000))} min (since ${fixedClock(sinceMs).iso()})`;
@@ -248,6 +277,7 @@ export function fixChildPrecedenceHold(prNumber: number, nowMs: number, cadenceM
 /** Forgets every sweep reading, the pace between them and the held spells, as a fresh process has none. For tests. */
 export function resetPrecedenceReadings(): void {
   latestReading = undefined;
+  reviewMemoryHold = undefined;
   childAdmissionReading = undefined;
   readingGapsMs = [];
   heldSpells.clear();
@@ -352,12 +382,14 @@ export function reviewPrecedenceHold(surface: string, now: number | (() => numbe
   if (surface !== "dispatch" && surface !== "lane-refill") return undefined;
   // No sweep reading yet: nothing waits, and the injected clock is not advanced by a question that has no answer.
   const newest = newestQueueReading();
-  if (newest === undefined) return undefined;
+  if (newest === undefined && reviewMemoryHold === undefined) return undefined;
   const nowMs = typeof now === "function" ? now() : now;
-  const reading = nowMs - newest.reading.atMs <= newest.validMs(cadenceMs) ? newest.reading : { atMs: nowMs, heads: [], widthReason: undefined };
-  const precedence = decideReviewPrecedence("build", surface, reading, nowMs, cadenceMs, log, undefined, buildWaitingSinceMs);
+  const counted: PrecedenceReading = newest !== undefined && nowMs - newest.reading.atMs <= newest.validMs(cadenceMs) ? newest.reading
+    : { atMs: nowMs, heads: [], widthReason: undefined };
+  const held = standingMemoryHold(nowMs, cadenceMs);
+  const precedence = decideReviewPrecedence("build", surface, counted, nowMs, cadenceMs, log, undefined, buildWaitingSinceMs, held);
   if (precedence.decision === "proceed") return undefined;
-  const detail = waitingText(precedence.waiting, reading.widthReason);
+  const detail = held === undefined ? waitingText(precedence.waiting, counted.widthReason) : memoryHeldText(precedence.waiting, held);
   return { control: "REVIEW", detail, reason: `review precedence hold: ${detail}` };
 }
 
@@ -455,10 +487,11 @@ export function comparisonBuildHold(nowMs: number, cadenceMs: number, startedAtM
 
 /** W1-T17811: a comparison review publishes nothing and takes a worker, so none starts while another pull request's green
  *  head waits for its review: the reason, or undefined. It reads the newest pass's whole-queue reading for as long as that
- *  stands ({@link readingValidMs}); with none, nothing is known to wait. */
+ *  stands ({@link readingValidMs}); with none, nothing is known to wait. W1-T18796: a head held for memory waits too. */
 export function comparisonReviewHold(prNumber: number | undefined, nowMs: number): string | undefined {
   const reading = childAdmissionReading;
-  if (reading === undefined || nowMs - reading.atMs > readingValidMs(daemonCadenceMs ?? DEFAULT_POLL_INTERVAL_MS)) return undefined;
-  const waiting = reading.heads.filter((head) => head.prNumber !== prNumber);
+  const cadenceMs = daemonCadenceMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const heads = reading === undefined || nowMs - reading.atMs > readingValidMs(cadenceMs) ? [] : reading.heads;
+  const waiting = withHeldHead(heads, standingMemoryHold(nowMs, cadenceMs)).filter((head) => head.prNumber !== prNumber);
   return waiting.length === 0 ? undefined : `${waiting.length} green pull request(s) wait for a review, and a comparison review publishes nothing`;
 }
