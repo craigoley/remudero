@@ -18,6 +18,9 @@
  * at a load the earlier days also had. New code is what that kind of process ran: a run child takes main's newest engine while
  * the daemon waits for its restart. No saving: one more task that names the first. No saving again: the operator's inbox. No
  * comparable day: neither, because nothing was measured.
+ * HELD, NOT FILED (W1-T18963). A finding waits while work on its part is under way: a performance change of its code landed since
+ * the measured day began, or an open task names it. When the code that measures a kind changes, the days before it no longer
+ * compare: they are forgotten, and the kind's history starts again. Whoever changes a count needs to do nothing here.
  * The host's low points of free memory are recorded beside it as context; they judge nothing, since load moves them too.
  *
  * FALSIFIER: test/gardeners/the-memory-loop-files-one-task-for-the-part-that-grew-or-costs-most.test.ts.
@@ -31,6 +34,7 @@ import { CENSUS_FILING_BYTES, CENSUS_FILING_SHARE, DAEMON_MEMORY_STEP, quantile 
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import type { MeasuredShard } from "./efficiency-gardener.js";
 import type { Escalation } from "./escalate.js";
+import { defaultGitCaptureAsync, type GitCaptureAsync } from "./git-push.js";
 import { slug } from "./feedback-docket.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { HOST_MEMORY_SHARED_STEP } from "./lane-governor.js";
@@ -106,7 +110,7 @@ export interface MemoryFinding {
   /** The task whose change brought no saving, on the second filing. */
   previous?: string;
 }
-interface Pending { finding: MemoryFinding; filing: string; tries: number; spread: number; loads: [number, number]; seen?: true; unmeasured?: true; closed?: { day: string; shas: string[] } }
+interface Pending { finding: MemoryFinding; filing: string; tries: number; spread: number; loads: [number, number]; seen?: true; unmeasured?: true; recounted?: true; closed?: { day: string; shas: string[] } }
 interface MemoryState {
   through?: string;
   days: MemoryDay[];
@@ -116,8 +120,38 @@ interface MemoryState {
   raised: Record<string, number>;
 }
 
+/** What main's history says about the code behind a measurement. */
+export interface MemoryHistory {
+  /** Whether any commit between two that ran touched these files. */
+  changed: (from: string, to: string, files: readonly string[]) => Promise<boolean>;
+  /** The newest performance change of these files on main since the commit, by its subject. */
+  cut: (since: string, files: readonly string[]) => Promise<string | undefined>;
+  /** An open task that names this part. */
+  task: (part: string) => Promise<string | undefined>;
+}
+/** What {@link gitMemoryHistory} reads of a task that is still open in the catalog. */
+export interface OpenTaskText { id: string; title: string; origin?: string; rationale?: string; design?: string }
+
+/** The history from a checkout whose origin/main is current. A git failure is thrown, so an unread history files nothing. */
+export function gitMemoryHistory(repoRoot: string, open: () => Promise<readonly OpenTaskText[]>, capture: GitCaptureAsync = defaultGitCaptureAsync): MemoryHistory {
+  const log = async (...args: string[]): Promise<string> => (await capture("git", ["-C", repoRoot, "log", "-1", ...args])).trim();
+  return {
+    changed: async (from, to, files) => await log("--format=%H", `${from}...${to}`, "--", ...files) !== "",
+    cut: async (since, files) => await log("--format=%s", "--extended-regexp", "--grep=^perf[(:!]", `${since}..origin/main`, "--", ...files) || undefined,
+    task: async (part) => {
+      for (const task of await open()) {
+        if (task.origin?.startsWith("memory:") || ![task.title, task.rationale, task.design].some((text) => text?.includes(part))) continue;
+        // A record can stay open in the catalog after its change landed; main's own commit names the task.
+        if (await log("--format=%H", "--fixed-strings", `--grep=Remudero-Task: ${task.id}`, `--grep=(${task.id})`, "origin/main") === "") return task.id;
+      }
+      return undefined;
+    },
+  };
+}
+
 export interface MemoryWastePorts {
   stateDir: string;
+  history: MemoryHistory;
   log: (step: string, fields: Record<string, unknown>) => void;
   /** Each origin's task in either catalog, or a filing not landed yet. */
   tasks: () => Promise<ReadonlyMap<string, { id: string; state: "open" | "closed" | "withdrawn" }>>;
@@ -311,7 +345,39 @@ export function steadyMemory(state: Pick<MemoryState, "days" | "raised">, decisi
   })).sort((a, b) => b.hostBytes - a.hostBytes);
 }
 
-type Verdict = "saved" | "accepted" | "withdrawn" | "not-landed" | "no-saving" | "unmeasured";
+/** The code that turns a process's memory into the rows {@link foldMemoryDays} reads. */
+const measuredBy = (kind: string): readonly string[] => [kind === "daemon" ? "src/lib/daemon-memory-census.ts" : "src/lib/agent-wait-heap.ts"];
+
+/** Forgets what each kind measured before its measuring code last changed, and names the newest day forgotten. A day that ran both is forgotten too. */
+async function forgetOldCounts(state: MemoryState, history: MemoryHistory): Promise<string[]> {
+  const forgotten: string[] = [];
+  for (const kind of new Set(state.days.flatMap((day) => Object.keys(day.kinds)))) {
+    const ran = state.days.flatMap(({ day, kinds }) => (kinds[kind]?.shas ?? []).map((sha) => ({ day, sha })));
+    let last: string | undefined;
+    if (ran.length === 0 || !await history.changed(ran[0]!.sha, ran.at(-1)!.sha, measuredBy(kind))) continue;
+    for (const [i, { sha }] of ran.entries()) {
+      const before = ran[i - 1];
+      if (before && before.sha !== sha && await history.changed(before.sha, sha, measuredBy(kind))) last = before.day;
+    }
+    if (last === undefined) continue;
+    for (const day of state.days) if (day.day <= last) delete day.kinds[kind];
+    for (const key of Object.keys(state.best)) if (key.startsWith(`${kind}:`)) delete state.best[key];
+    for (const pending of Object.values(state.pending)) if (pending.finding.kind === kind && pending.finding.day <= last) pending.recounted = true;
+    forgotten.push(`${kind} to ${last}`);
+  }
+  return forgotten;
+}
+
+/** Why a finding is recorded and not filed, or undefined when nothing is under way on its part. */
+async function heldBy(state: MemoryState, { kind, part }: MemoryFinding, history: MemoryHistory): Promise<string | undefined> {
+  const code = ownCode(kind, part), since = state.days.at(-1)!.kinds[kind]!.shas[0];
+  if (since === undefined) return "a day whose rows name no commit";
+  const cut = await history.cut(since, code.length > 0 ? code : ["src"]);
+  if (cut !== undefined) return cut;
+  return kind === "daemon" && code.length > 0 ? history.task(part) : undefined;
+}
+
+type Verdict = "recounted" | "saved" | "accepted" | "withdrawn" | "not-landed" | "no-saving" | "unmeasured";
 
 /** Settles one filed task, or returns undefined while its day has not come. */
 function judge(state: MemoryState, pending: Pending, task: { state: string } | undefined, decisions: readonly MemoryDecision[]): { verdict: Verdict; bytes?: number; day?: string } | undefined {
@@ -323,6 +389,7 @@ function judge(state: MemoryState, pending: Pending, task: { state: string } | u
   // A filing no catalog ever showed has not landed: it is waited for, then dropped, and the part may be found again.
   if (!pending.seen) return startOf(today.day) - startOf(pending.finding.day) >= CHECK_DAYS * DAY_MS ? { verdict: "not-landed" } : undefined;
   pending.closed ??= { day: today.day, shas: state.days.findLast((d) => d.kinds[kind] !== undefined)?.kinds[kind]!.shas ?? [] };
+  if (pending.recounted) return { verdict: "recounted" }; // Before and after were counted in two ways.
   const closed = pending.closed;
   const accepted = allowed(state, decisions, kind, part);
   if (accepted > 0 && before <= accepted + margin(accepted, 0)) return { verdict: "accepted" };
@@ -370,6 +437,7 @@ async function pass(ports: MemoryWastePorts): Promise<void> {
     keepBestWeeks(state);
     ports.log("memory_waste.day", { ...day, frames: day.frames.length });
   }
+  const recounted = await forgetOldCounts(state, ports.history);
   state.through = through;
   const save = (): void => void writeAtomic(path, JSON.stringify(state) + "\n");
   save();
@@ -400,14 +468,20 @@ async function pass(ports: MemoryWastePorts): Promise<void> {
   }
   save();
   const busy = (kind: string): boolean => Object.values(state.pending).some((p) => !p.unmeasured && p.finding.kind === kind) || findings.some((f) => f.finding.kind === kind);
-  findings.push(...memoryGrowth(state, decisions).filter((f) => !busy(f.kind)).map((finding) => ({ finding, tries: 1 })));
+  const show = (f: MemoryFinding): string => `${f.kind}: ${f.part}, ${mib(f.level)} to ${mib(f.bytes)}, ${mib(f.hostBytes)} on the host`;
+  const held: string[] = [];
+  const free = async (finding: MemoryFinding): Promise<boolean> => {
+    const by = await heldBy(state, finding, ports.history);
+    if (by !== undefined) held.push(`${finding.reason} ${show(finding)}, held by ${by}`);
+    return by === undefined;
+  };
+  for (const finding of memoryGrowth(state, decisions).filter((f) => !busy(f.kind))) if (await free(finding)) findings.push({ finding, tries: 1 });
   const steady = steadyMemory(state, decisions).filter((f) => state.pending[keyOf(f.kind, f.part)] === undefined);
-  if (findings.length === 0 && Object.values(state.pending).every((p) => p.unmeasured) && steady[0]) findings.push({ finding: steady[0], tries: 1 });
-  if (!(ports.filesTasks ?? MEMORY_FILES_TASKS)) {
-    const show = (f: MemoryFinding): string => `${f.kind}: ${f.part}, ${mib(f.level)} to ${mib(f.bytes)}, ${mib(f.hostBytes)} on the host`;
-    ports.log("memory_waste.found", { day: through, would_file: findings.map(({ finding }) => `${finding.reason} ${show(finding)}`), steady: steady.slice(0, 12).map(show) });
-    return save();
+  if (findings.length === 0 && Object.values(state.pending).every((p) => p.unmeasured)) {
+    for (const finding of steady) if (await free(finding)) { findings.push({ finding, tries: 1 }); break; }
   }
+  ports.log("memory_waste.found", { day: through, would_file: findings.map(({ finding }) => `${finding.reason} ${show(finding)}`), held, recounted, steady: steady.slice(0, 12).map(show) });
+  if (!(ports.filesTasks ?? MEMORY_FILES_TASKS)) return save();
   for (const { finding, tries } of findings) {
     if (existsSync(join(ports.stateDir, MEMORY_WASTE_OFF))) return ports.log("memory_waste.declined", { reason: MEMORY_WASTE_OFF });
     const { kind, part, origin } = finding;
@@ -450,6 +524,12 @@ function partFiles(kind: string, part: string): string[] {
   const holder = part.startsWith("board-snapshot.") ? "src/lib/board-snapshot-cache.ts" : /^(incremental-union|rotation-memo):/.test(part) ? "src/lib/ledger-union.ts" : undefined;
   if (part.startsWith("thread: ")) return ["src/lib/daemon-memory-telemetry.ts", "src/cli/commands/daemon.ts", "test/the-daemon-names-what-holds-its-heap.test.ts"];
   return [...(holder ? [holder] : []), "src/lib/daemon-memory-census.ts", "test/the-daemon-names-what-holds-its-heap.test.ts"];
+}
+
+/** The code of one part alone, where main's history can show a change of it. None for a share no holder names. */
+function ownCode(kind: string, part: string): string[] {
+  if (kind !== "daemon") return ["src/lib/agent-wait-heap.ts", "src/lib/run-child-allocator.ts", "src/lib/rebuildable-caches.ts", "src/run-child-main.ts", "src/cli/commands/run-task-verb.ts"];
+  return partFiles(kind, part).filter((file) => file.startsWith("src/") && !measuredBy(kind).includes(file));
 }
 
 /** The task one finding becomes: cut the part, or accept it with a reason, and say which in memory-decisions.ts. */

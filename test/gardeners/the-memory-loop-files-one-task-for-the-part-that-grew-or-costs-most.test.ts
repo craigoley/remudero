@@ -8,8 +8,9 @@ import { fileMeasuredShardVia } from "#src/lib/efficiency-gardener.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import { machineSplitChildJudge } from "#src/lib/machine-filing-judge.js";
 import type { MemoryDecision } from "#src/lib/memory-decisions.js";
-import { MEMORY_WASTE_OFF, memoryShard, runMemoryWaste, type MemoryFinding, type MemoryWastePorts } from "#src/lib/memory-waste.js";
+import { gitMemoryHistory, MEMORY_WASTE_OFF, memoryShard, runMemoryWaste, type MemoryFinding, type MemoryHistory, type MemoryWastePorts, type OpenTaskText } from "#src/lib/memory-waste.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
@@ -29,8 +30,9 @@ function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
   const tasks = new Map<string, { id: string; state: "open" | "closed" | "withdrawn" }>();
   let days = 0;
   let unread = false;
+  const history: MemoryHistory = { changed: async () => false, cut: async () => undefined, task: async () => undefined };
   const ports: MemoryWastePorts = {
-    stateDir, decisions, filesTasks: true, log: (step, fields) => void events.push({ step, fields }), tasks: async () => tasks,
+    stateDir, history, decisions, filesTasks: true, log: (step, fields) => void events.push({ step, fields }), tasks: async () => tasks,
     file: async (finding) => {
       filed.push(finding);
       tasks.set(finding.origin, { id: `W1-T${filed.length}`, state: "open" });
@@ -70,7 +72,7 @@ function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
   };
   const next = async (day?: Day): Promise<void> => { addDay(day); await runMemoryWaste(ports); };
   const steps = (step: string): Row[] => events.filter((e) => e.step === step).map((e) => e.fields);
-  return { stateDir, ports, addDay, next, steps, filed, raised, tasks, decisions, events, setUnread: (value: boolean) => { unread = value; } };
+  return { stateDir, ports, addDay, next, steps, filed, raised, tasks, decisions, events, history, setUnread: (value: boolean) => { unread = value; } };
 }
 const finding = (over: Partial<MemoryFinding> = {}): MemoryFinding => ({ reason: "steady", kind: "daemon", part: "unnamed", origin: "memory:daemon:unnamed", bytes: 1400 * MIB,
   level: 0, hostBytes: 1400 * MIB, alive: 1, day: "2026-12-24", frames: ["90 MiB parse file:///app/x.js:1:2 < readRows file:///app/y.js:3:4"], ...over });
@@ -235,7 +237,7 @@ test("W1-T18929: a withdrawn task is a ruling, a filing that never landed is dro
 
 test("W1-T18929: while the loop only records, it names what it would file and files nothing", async (t) => {
   const f = fleet(t);
-  delete f.ports.filesTasks; // The mode the fleet runs in.
+  f.ports.filesTasks = false;
   for (let i = 0; i < 3; i++) await f.next({ closed: 226 });
   const found = f.steps("memory_waste.found");
   assert.equal(found.length, 3);
@@ -304,4 +306,86 @@ test("W1-T18929: a finding becomes a task the fleet can build, judged before it 
   assert.match(shard, /grew from 40 MiB to 1,400 MiB/);
   assert.match(shard, /aaa\.\.\.?bbb/);
   assert.match(shard, /no measured saving: https:\/\/github\.com\/o\/r\/pull\/1/);
+});
+
+/** Two sha names as days: whether the measuring code changed between them. */
+const recountAt = (first: number) => async (from: string, to: string): Promise<boolean> =>
+  [from, to].map((sha) => Number(sha.replace(/\D/g, "")) >= first).filter(Boolean).length === 1;
+
+test("W1-T18963: a new way to count a part is no growth, and the days before it no longer compare", async (t) => {
+  // The plan copies of 2026-12-25: 146 MiB, then 348 when each plan counted whole. The memory itself did not grow.
+  const f = fleet(t);
+  f.history.changed = recountAt(7);
+  for (let day = 0; day < 7; day++) await f.next({ other: 146, closed: 5, unnamed: 5 });
+  const before = f.filed.length;
+  for (let day = 7; day < 9; day++) await f.next({ other: 348, closed: 5, unnamed: 5 });
+  assert.deepEqual(f.filed.slice(before).filter((x) => x.reason === "growth"), []);
+  assert.deepEqual(f.steps("memory_waste.found")[7]!.recounted, ["build to 2026-12-07", "daemon to 2026-12-07"]);
+  assert.deepEqual(f.steps("memory_waste.found")[8]!.recounted, [], "the days that remain were all counted one way");
+
+  const g = fleet(t, [{ task: "W1-T1", kind: "daemon", part: "plan-copies", outcome: "accepted", bytes: 146 * MIB, reason: "needed" }]);
+  for (let day = 0; day < 7; day++) await g.next({ other: 146, closed: 5, unnamed: 5 });
+  for (let day = 7; day < 9; day++) await g.next({ other: 348, closed: 5, unnamed: 5 });
+  assert.deepEqual(g.filed.map((x) => [x.reason, x.part]), [["growth", "plan-copies"]], "without the change of the count it is one");
+});
+
+test("W1-T18963: a task whose part is counted anew is neither a saving nor a failure", async (t) => {
+  const f = fleet(t);
+  f.history.changed = recountAt(3);
+  await f.next({ closed: 226 });
+  await f.next({ closed: 226 });
+  f.tasks.set(f.filed[0]!.origin, { id: "W1-T1", state: "closed" });
+  await f.next({ closed: 226 });
+  await f.next({ closed: 400 });
+  assert.deepEqual(f.steps("memory_waste.checked").map((e) => e.verdict), ["recounted"]);
+  assert.deepEqual([f.filed.length, f.raised.length], [1, 0]);
+});
+
+test("W1-T18963: a part whose code was just cut, or that an open task names, is held and the next part is filed", async (t) => {
+  const f = fleet(t);
+  const asked: string[] = [];
+  f.history.cut = async (since, files) => { asked.push(since); return files.includes("src/lib/board-snapshot-cache.ts") ? "perf(board): keep one copy (#1)" : undefined; };
+  f.history.task = async (part) => part === "incremental-union:x" ? "W1-T9" : undefined;
+  for (let day = 0; day < 2; day++) await f.next({ closed: 300, unnamed: 200 });
+  assert.deepEqual(f.filed.map((x) => x.part), ["unnamed"]);
+  assert.match(String((f.steps("memory_waste.found")[1]!.held as string[])[0]), /^steady daemon: board-snapshot\.closed, .*held by perf\(board\): keep one copy \(#1\)$/);
+  assert.equal(asked[0], "sha1", "counted from the first code of the measured day");
+
+  const g = fleet(t);
+  g.history.task = async (part) => part === "board-snapshot.closed" ? "W1-T9" : undefined;
+  for (let day = 0; day < 6; day++) await g.next({ closed: 20 });
+  for (let day = 0; day < 2; day++) await g.next({ closed: 300 });
+  assert.deepEqual(g.filed, []);
+  assert.match(String(g.steps("memory_waste.found").at(-1)!.held), /^growth daemon: board-snapshot\.closed, .*held by W1-T9,steady .*held by W1-T9$/);
+
+  const h = fleet(t);
+  for (let day = 0; day < 2; day++) await h.next({ closed: 300, sha: "" });
+  assert.match(String(h.steps("memory_waste.found")[1]!.held), /held by a day whose rows name no commit/);
+
+  const i = fleet(t);
+  i.history.cut = async () => { throw new Error("git did not answer"); };
+  for (let day = 0; day < 2; day++) await i.next({ closed: 300 });
+  assert.deepEqual([i.filed.length, i.steps("memory_waste.declined")[0]!.reason], [0, "Error: git did not answer"], "an unread history files nothing");
+});
+
+test("W1-T18963: main's history says what changed, what was cut and which task is still open", async () => {
+  const { dir: root, git } = gitRepo({ kind: "memory-history" });
+  const commit = (path: string, message: string): string => {
+    writeFileSync(join(root, path), message);
+    git("add", ".");
+    git("commit", "-qm", message);
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    return git("rev-parse", "HEAD").trim();
+  };
+  const a = commit("a.ts", "feat: a (W1-T1)");
+  const b = commit("b.ts", "fix(b): no performance change of b");
+  const c = commit("b.ts", "perf(b): b holds less (#7)\n\nRemudero-Task: W1-T2");
+  const open: OpenTaskText[] = [{ id: "W1-T1", title: "x", design: "cuts plan-copies" }, { id: "W1-T2", title: "plan-copies hold less" }, { id: "W1-T3", title: "x", origin: "memory:daemon:plan-copies", rationale: "plan-copies" }];
+  const history = gitMemoryHistory(root, async () => open);
+  assert.deepEqual([await history.changed(a, b, ["b.ts"]), await history.changed(c, a, ["b.ts"]), await history.changed(a, c, ["a.ts"])], [true, true, false]);
+  assert.deepEqual([await history.cut(a, ["b.ts"]), await history.cut(a, ["a.ts"]), await history.cut(c, ["b.ts"])], ["perf(b): b holds less (#7)", undefined, undefined]);
+  assert.equal(await history.task("plan-copies"), undefined, "both landed, and the loop's own task is no other work");
+  open.push({ id: "W1-T4", title: "x", rationale: "plan-copies counts twice" });
+  assert.equal(await history.task("plan-copies"), "W1-T4");
+  await assert.rejects(() => history.changed("0".repeat(40), c, ["b.ts"]));
 });
