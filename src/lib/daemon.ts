@@ -28,8 +28,9 @@ import { startRecommendationBackfill, type RecommendationBackfill } from "./inbo
 import { startFleetLane, triageFleetLaneAsync, type FleetLaneDeps } from "./fleet-lane.js";
 import { escalateAsync, ghIssueGatewayAsync, splitConcatenatedJsonPages, type AsyncIssueGateway, type Escalation } from "./escalate.js";
 import {
-  createHostHeadroomPage, DAEMON_PARK_EXIT_CODE, DAEMON_PARK_STEP, DAEMON_PARK_STOP_DETAIL, TARGET_JOB_STALL_BOUND_MS,
-  type ClaimStallClearedInfo, type ClaimStallInfo, type CrashLoopVerdict, type HostHeadroomPagePorts,
+  CLOSED_DEPENDENCY_CLEARED_STEP, CLOSED_DEPENDENCY_ESCALATED_STEP, CLOSED_DEPENDENCY_UPDATED_STEP,
+  closedDependencyPairs, createClosedDependencyNotice, createHostHeadroomPage, DAEMON_PARK_EXIT_CODE, DAEMON_PARK_STEP, DAEMON_PARK_STOP_DETAIL, TARGET_JOB_STALL_BOUND_MS,
+  type ClaimStallClearedInfo, type ClaimStallInfo, type ClosedDependencyNoticePorts, type CrashLoopVerdict, type HostHeadroomPagePorts,
   type LearnedCrashLoopSummary, type NoTaskStartedBound, type NoTaskStartedClearedInfo, type NoTaskStartedInfo,
   type StarvationCensus, type StarvationClearedInfo, type TargetJobStallInfo,
 } from "./escalation-catalogue.js";
@@ -253,7 +254,7 @@ import { clockFromDateFn, clockFromIsoFn, clockFromMillisFn, fixedClock, loopAva
 import { createNearLimitHeapTelemetry, NEAR_HEAP_FILE, type NearLimitHeapTelemetry, type NearLimitSample } from "./daemon-heap-near-limit.js";
 import { createHeapAdmissionHold, type HeapAdmissionHoldLatch, type HeapAdmissionHoldMode, type HeapHoldTrace } from "./daemon-heap-admission-hold.js";
 import { bootLedgerDigests } from "./boot-ledger-digests.js";
-import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerRotationHook } from "./ledger-union.js";
+import { createLedgerRotationMemo, ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerRotationHook } from "./ledger-union.js";
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_TIERS, CONFLICT_GARDEN_VERIFIED,
   conflictGardenGovernorVerdict, type ConflictGardenTier } from "./conflict-gardener-governor.js";
 import { conflictGardenPass } from "./garden-registry.js";
@@ -638,6 +639,16 @@ export const RESTART_HISTORY_STEPS: readonly string[] = ["run.start", "verdict",
 /** W1-T17905: the archives of {@link readRestartHistoryLines}, from the digests earlier starts kept. */
 export const restartHistoryDigests = (stateDir: string, extraSteps: readonly string[] = []): LedgerRotationHook =>
   bootLedgerDigests(stateDir, extraSteps.length === 0 ? "boot.restart-history" : "boot.restart-history-ops", [...RESTART_HISTORY_STEPS, ...extraSteps]);
+
+const CLOSED_DEPENDENCY_READ_STEPS: readonly string[] =
+  [CLOSED_DEPENDENCY_ESCALATED_STEP, CLOSED_DEPENDENCY_UPDATED_STEP, CLOSED_DEPENDENCY_CLEARED_STEP];
+/** W1-T18384: the closed-dependency notice's own rows, however old: its issue can stay open past any window. */
+export async function readClosedDependencyRows(stateDir: string): Promise<ReadonlyArray<Record<string, unknown>>> {
+  const read = await ledgerRowsFor(stateDir, { steps: [...CLOSED_DEPENDENCY_READ_STEPS] }, { refuseIncomplete: true,
+    rotationLines: ledgerLineDigests(stateDir, { holder: "closed-dependency", version: "1", steps: CLOSED_DEPENDENCY_READ_STEPS }) });
+  if (!read.ok) throw new Error(`closed dependency history unreadable (${read.unread.length} ledger sources)`);
+  return read.rows;
+}
 
 /** W1-T14707: `extraSteps` lets a caller add rows it writes and reads back itself, after the daemon's own list. */
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
@@ -2079,6 +2090,7 @@ export interface DaemonDeps {
   /** W1-T12715: the operator answer for a held task; absent, a task with needs_input is never dispatched. */
   taskInputAnswer?: TaskInputAnswer;
   hostHeadroomPage?: HostHeadroomPagePorts;
+  closedDependencyNotice?: Partial<ClosedDependencyNoticePorts>;
   /** Complete archive union for the boot-time restart estimates and sweep-bound seed (W1-T9632); unreadable disables holdouts. */
   readRestartHistory?: () => readonly string[];
   /** W1-T18594: the running reviews' heartbeats, archives included. Absent, an overdue restart holds no review back. */
@@ -5761,6 +5773,10 @@ export async function runDaemon(
   const hostHeadroom = inbox && repository && ledgerReader
     ? createHostHeadroomPage({ repository, ledgerPath: inbox.ledgerPath, clock: clockFromDateFn(deps.now) }, deps.hostHeadroomPage)
     : undefined;
+  const closedDependencies = inbox && repository
+    ? createClosedDependencyNotice({ repository, ledgerPath: inbox.ledgerPath, clock: clockFromDateFn(deps.now) },
+      { readHistory: () => readClosedDependencyRows(dirname(inbox.ledgerPath)), ...deps.closedDependencyNotice })
+    : undefined;
   const alertPoll = deps.alertPoll ?? installedAlertPoll;
   // One attempt holds the interval; the ledger is read once per process; no poll due means no promise and no yield.
   let alertPollAttemptIso: string | undefined;
@@ -6531,6 +6547,15 @@ export async function runDaemon(
       log(DISPATCH_STARVED_STEP, { ...row });
     }
   };
+  /** W1-T18384: brings the closed-dependency notice in line with one whole pass. Never awaited: it may write to GitHub.
+   *  `opsHeld`: the plan lacks the private catalog's tasks, so a task it does not hold was not judged. */
+  const noteClosedDependencies = (current: Plan, declined: Record<DispatchFilterReason, string[]>, opsHeld: boolean): void => {
+    const unread = new Set([...declined["credit-indeterminate"], ...pendingMergedCredit, ...lastOpsTaskHolds.keys()]);
+    void closedDependencies?.observe({ pairs: closedDependencyPairs(current, declined),
+      unread: (id) => unread.has(id) || (opsHeld && !current.byId.has(id)) })?.catch((error: unknown) => {
+      log("daemon.escalation.failed", { task: "daemon", reason: "closed dependency", error: String((error as Error)?.message ?? error) });
+    });
+  };
   // W1-T17269: every eligible task the pick leaves and every filtered task is named once per UTC day, uncapped.
   const frontierSummaryDays = indexFrontierSummaryDays(bootReads.live);
   const logDispatchFrontier = (current: Plan, eligible: readonly Task[], picked: readonly Task[],
@@ -7129,6 +7154,8 @@ export async function runDaemon(
     if (headroomRecovery) await headroomRecovery;
     scanHeadroomRecovery();
     if (headroomRecovery) await headroomRecovery;
+    // A parked process may not come back for days, so its notice is written first. Any other exit has a successor.
+    if (stopReason === "idle_starved") await closedDependencies?.settled();
     const headroomClose = hostHeadroom?.stop();
     if (headroomClose) await headroomClose.catch(headroomFailure);
     const releaseReviewIntake = holdReviewIntake(`daemon exiting (${stopReason}); review intake is closed`);
@@ -11312,6 +11339,8 @@ export async function runDaemon(
     let dispatchSet: Task[];
     let tickEligible: Task[];
     let tickFiltered: Readonly<Record<string, readonly string[]>> = {};
+    /** Set only when the selector walked the whole plan: with no free lane it walks nothing, and an expedite tick walks a part. */
+    let wholePassDeclined: Record<DispatchFilterReason, string[]> | undefined;
     let tickContext: DispatchValueContext | undefined;
     let freshnessReadsAsync: boolean;
     let selfFreshness: DaemonFreshness | undefined;
@@ -11639,6 +11668,7 @@ export async function runDaemon(
       tickEligible = selection.eligible;
       tickContext = selection.context;
       tickFiltered = idleReasons.all();
+      wholePassDeclined = budget > 0 && tickExpedite === undefined ? idleReasons.all() : undefined;
       // Passed explicitly rather than relying on the partition's own default parameter — see
       // `DaemonDeps.observedByTask` (W1-T2286).
       const partition = tickTiming.probe("partitionByFileOverlap", () =>
@@ -11682,6 +11712,11 @@ export async function runDaemon(
         await held("refresh", refresh);
         continue;
       }
+    }
+
+    if (wholePassDeclined) {
+      noteClosedDependencies(planForBatch, wholePassDeclined,
+        opsDispatchObservation !== undefined && opsDispatchObservation.outcome !== "off" && !opsDispatchContexts.has(planForBatch));
     }
 
     // Clear an empty ordinary selection before auto-triage can exit the tick.
