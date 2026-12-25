@@ -1,4 +1,12 @@
 // The Architect retro prompt and its acceptance-block grammar, extracted from run-task.ts (W1-T15436).
+import { join, relative } from "node:path";
+import { resolveRepoLayout } from "./repo-layout.js";
+
+// The house names, resolved through the layout rather than restated (the house-layout census): the prompt addresses
+// this checkout's own plan, so the pure house defaults (no override file read) are the right layout.
+const HOUSE_LAYOUT = resolveRepoLayout("/", () => undefined);
+const MASTER_PLAN_FILE = relative(HOUSE_LAYOUT.root, HOUSE_LAYOUT.masterPlan);
+const TASK_SHARD_DIR = relative(HOUSE_LAYOUT.root, join(HOUSE_LAYOUT.planDir, "tasks.d"));
 
 /**
  * The retro's OWN Acceptance-block authoring rules (the truncated-claim guard). `renderAcceptanceBlock` (lib/plan-pr-emitter.ts) enforces "one bullet per
@@ -12,7 +20,7 @@
  * test/retro-acceptance-block-shape.test.ts extracts these forms straight from this array and runs them through the real parser, the same discipline
  * test/proof-grammar.test.ts already applies to the filing lanes' own grammar ({@link "./lib/proof-grammar.js".ACCEPTANCE_PROOF_GRAMMAR}). NOT that same
  * constant reused verbatim: that one is FRAMED for a task-filing worker proving its own not-yet-built acceptance criteria ("you are FILING work, so its
- * test does not exist yet") — the wrong framing for a retro, whose claims are about MASTER-PLAN.md prose it is editing in the SAME turn, never a test file
+ * test does not exist yet") — the wrong framing for a retro, whose claims are about the master plan prose it is editing in the SAME turn, never a test file
  * it is deferring.
  */
 export const RETRO_ACCEPTANCE_BLOCK_GRAMMAR: readonly string[] = [
@@ -24,7 +32,7 @@ export const RETRO_ACCEPTANCE_BLOCK_GRAMMAR: readonly string[] = [
   "  block itself parsed fine — a wrap and a missing dialect are two SEPARATE failures; fixing one",
   "  never fixes the other. Two forms:",
   "    grep: <pattern> in <path>                         — greps LITERAL text THIS diff adds to",
-  "      MASTER-PLAN.md (a SHIPPED entry's PR link, the calibration table's own header row, NET",
+  `      ${MASTER_PLAN_FILE} (a SHIPPED entry's PR link, the calibration table's own header row, NET`,
   "      STATE's refreshed line)",
   "    demonstration: <what a human can check>           — for a claim with nothing stable to grep,",
   "      e.g. naming the section a COMPRESSION pass deleted (a negative diff has nothing new to match)",
@@ -36,18 +44,18 @@ export const RETRO_ACCEPTANCE_BLOCK_GRAMMAR: readonly string[] = [
 export function retroPrompt(gatherReport: string, calTable: string, runId: string, shellLessFallback = false): string {
   const commitInstructions = shellLessFallback
     ? [
-        "- If your surface includes Bash, git add MASTER-PLAN.md (plus any plan/proposals.d/ record or",
-        "  plan/tasks.d/ shard you wrote) && commit with a concise message;",
+        `- If your surface includes Bash, git add ${MASTER_PLAN_FILE} (plus any plan/proposals.d/ record or`,
+        `  ${TASK_SHARD_DIR}/ shard you wrote) && commit with a concise message;`,
         "  if your surface is shell-less, do NOT run git commands: include one anchored",
         "  `COMMIT_MESSAGE: <type>(<scope>): <subject>` line in your REPORT and the harness commits,",
         "  regenerates its artifacts, pushes and opens the PR.",
       ]
-    : ["- git add MASTER-PLAN.md (plus any plan/proposals.d/ record or plan/tasks.d/ shard you wrote) && commit with a concise message;"];
+    : [`- git add ${MASTER_PLAN_FILE} (plus any plan/proposals.d/ record or ${TASK_SHARD_DIR}/ shard you wrote) && commit with a concise message;`];
   return [
     "You are the REMUDERO ARCHITECT running a RETRO (MASTER-PLAN §Self-improvement). You ride a HIGHER",
     "tier than implement workers. You are fed ONLY the deterministic GATHER below and the current",
-    "MASTER-PLAN.md in this working directory. Produce a PLAN-ONLY sync PR — edit ONLY MASTER-PLAN.md",
-    "and the proposal records under plan/proposals.d/ or task shards under plan/tasks.d/.",
+    `${MASTER_PLAN_FILE} in this working directory. Produce a PLAN-ONLY sync PR — edit ONLY ${MASTER_PLAN_FILE}`,
+    `and the proposal records under plan/proposals.d/ or task shards under ${TASK_SHARD_DIR}/.`,
     "NEVER touch src/ or test/ (this is plan-only; a code change fails the retro).",
     "NEVER touch docs/ORIENTATION.md — it is HARNESS-OWNED: the harness deterministically regenerates",
     "it from this same gather right after you finish and commits it separately. Any edit you make to it",
@@ -60,7 +68,7 @@ export function retroPrompt(gatherReport: string, calTable: string, runId: strin
     "=== DETERMINISTIC GATHER (no LLM produced this) ===",
     gatherReport,
     "",
-    "Editing MASTER-PLAN.md in the current directory, do ALL of:",
+    `Editing ${MASTER_PLAN_FILE} in the current directory, do ALL of:`,
     "1. Append SHIPPED-log entries for what landed (from 'Merged since marker'), each with its PR link.",
     "2. Refresh the NET STATE section so it reflects reality (it currently predates WS-0).",
     "3. Add the observed CALIBRATION TABLE below (the numbers mounts.yaml/W1-T5 needs).",
@@ -71,7 +79,7 @@ export function retroPrompt(gatherReport: string, calTable: string, runId: strin
     "   proof dialect: `unit test: <title substring>` or `grep: <pattern> in <path>` — prose is",
     "   refused by `rmd lint-plan`. A record may be filed as a task: MASTER-PLAN rule 27 PERMITS",
     "   automatic filing, so there is no 'proposals only' restriction on this lane. A task may be",
-    "   filed as a new plan/tasks.d/<id>-<slug>.yaml shard through the usual task-filing route; do not",
+    `   filed as a new ${TASK_SHARD_DIR}/<id>-<slug>.yaml shard through the usual task-filing route; do not`,
     "   hand-edit plan/tasks.yaml. Task shards remain within this plan-only edit scope.",
     "   BEFORE MINTING ANY NEW PROPOSAL ID: take the NEXT UNUSED number across BOTH stores — the",
     "   highest P<N> among the plan/proposals.d/ records AND the '- **[★ ]P<N>' bullets in this",
@@ -84,7 +92,7 @@ export function retroPrompt(gatherReport: string, calTable: string, runId: strin
     "   this cycle') in the PR body.",
     "   ONE-TIME MIGRATION: if this file still has a '## Retro proposals' section AND plan/proposals.d/",
     "   does not exist, migrate the LIVE '- **[★ ]P<N>' bullets (not the 'Closed proposals' block) into",
-    "   one record each — keeping each id, never renumbering — then reduce the MASTER-PLAN.md section",
+    `   one record each — keeping each id, never renumbering — then reduce the ${MASTER_PLAN_FILE} section`,
     "   to a short pointer at plan/proposals.d/. RE-DERIVE the bullet count yourself from the file in",
     "   front of you (it was 21 at 855dcb0b6, not the 31 W1-T3102 measured); never copy a count.",
     "5. ★ COMPRESSION (REQUIRED — a retro that only ADDS is a failed retro): find what is STALE,",
