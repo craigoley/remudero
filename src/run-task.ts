@@ -10782,7 +10782,7 @@ export async function pushFixRound(
   // W1-T5658: BOTH fix paths (the run loop's and the sweep's) push through here, so this is the one place a head that
   // does not compile merged with main, or on its own by this round's doing (W1-T13421), is refused before it leaves.
   const verdict = fixPushTypecheckVerdict(await mergedHeadTypechecks(wt, { ...deps.mergedTypecheck,
-    fixRound: { startSha: priorHeadSha ?? deps.ownedSessionGuard?.prHeadSha } }));
+    fixRound: { startSha: priorHeadSha ?? deps.ownedSessionGuard?.prHeadSha, branch } }));
   if (verdict !== undefined && "refuse" in verdict) {
     const { check, text } = verdict.refuse;
     throw new FixRoundPushError("run-error", { text, censuses: [check], offeredBaselines: [] }, text);

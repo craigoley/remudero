@@ -290,8 +290,9 @@ export type MergedTypecheckPorts = {
   /** The ref the head is merged with. */
   mainRef?: string;
   /** W1-T13421: set by a fix round's push alone. A head that contains main is then compiled too, and a head that fails
-   *  on its own is compared with `startSha`, the commit the round began from, when the caller knows it. */
-  fixRound?: { startSha?: string };
+   *  on its own is compared with the commit the round began from: `startSha`, or what `branch` holds on the remote now. The
+   *  second is the usual round, whose worker commits its own work and is pushed with no lease. */
+  fixRound?: { startSha?: string; branch?: string };
   testSlot?: Omit<TestSlotOptions, "sleep">;
   /** The memory place this check shares with the merge checks in line behind it. */
   place?: StaticPlace;
@@ -479,6 +480,13 @@ function rememberPassedTree(wt: string, treeish: string): void {
   if (passedTrees.size > PASSED_TREES_MAX) passedTrees.delete(passedTrees.values().next().value as string);
 }
 
+/** The commit `branch` holds on the remote, which a push from this worktree would replace. Undefined when it holds none or cannot be read. */
+async function publishedHead(git: MergeProbeGit, branch: string | undefined): Promise<string | undefined> {
+  if (branch === undefined) return undefined;
+  const read = await git(["ls-remote", "origin", `refs/heads/${branch}`]);
+  return read.status === 0 ? /^[0-9a-f]{40,64}(?=\s)/.exec(read.stdout)?.[0] : undefined;
+}
+
 export type PartialRepairTypecheck =
   | { outcome: "passes" }
   | { outcome: "fails"; text: string }
@@ -599,7 +607,7 @@ export async function mergedHeadTypechecks(wt: string, ports: MergedTypecheckPor
       const undecided = (reason: string) => ({ outcome: "skipped" as const, reason, errors: failed.text });
       // A compiler that crashed or ran out of memory exits non-zero too, and that says nothing about the code.
       if (!/\berror TS\d/.test(alone.output)) return undecided(`head typecheck exited ${alone.status} and named no compiler error`);
-      const { startSha } = fixRound;
+      const startSha = fixRound.startSha ?? await publishedHead(git, fixRound.branch);
       if (startSha === undefined) return { ...failed, origin: { round: false, why: "the head this round began from is not known" } };
       const start = await compile(startSha, "start", "the round's starting head");
       if ("reason" in start) return undecided(start.reason);

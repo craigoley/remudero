@@ -69,20 +69,37 @@ async function push(fx: Lane, start: string | undefined, mergedTypecheck: Merged
   }
 }
 
-test("W1-T13421 criterion 1: the real compiler refuses a head that contains main when the round's own commit broke it, and nothing is pushed", async (t) => {
+/** The two pushes a fix round makes: under a lease the harness holds, or, when the worker committed its own work, with none. */
+for (const leased of [true, false]) {
+  test(`W1-T13421 criterion 1: the real compiler refuses a head that contains main when the round's own commit broke it, and nothing is pushed (${leased ? "leased" : "no lease"})`, async (t) => {
+    const fx = lane(t);
+    const start = fx.commit("round.ts", GOOD);
+    fx.publish();
+    const head = fx.commit("round.ts", BAD);
+    const rows: Row[] = [];
+    // The production path: the prechecked push over the real pushFixRound, with no typecheck port.
+    const refusal: unknown = await withLiveWritesAllowed(() => pushFixRoundPrechecked((step, extra) => rows.push({ step, ...extra }), fx.dir, BRANCH, head,
+      { repo: "example-consumer", conflictMarkers: () => [] }, undefined, leased ? start : undefined)).then(() => undefined, (e: unknown) => e);
+    assert.ok(refusal instanceof FixRoundPushError, `expected a named refusal, got ${String(refusal)}`);
+    assert.deepEqual(refusal.refusal?.censuses, ["head-typecheck"]);
+    assert.match(refusal.refusal!.text, /round\.ts\(1,14\): error TS2322/);
+    assert.match(refusal.refusal!.text, new RegExp(start.slice(0, 9)));
+    assert.equal(fx.remote(), start, "the remote still holds the head the round began from");
+  });
+}
+
+test("W1-T13421 criterion 1: a later strike on top of a refused commit is judged against the published head, not that commit", async (t) => {
   const fx = lane(t);
   const start = fx.commit("round.ts", GOOD);
   fx.publish();
-  const head = fx.commit("round.ts", BAD);
-  const rows: Row[] = [];
-  // The production path: the prechecked push over the real pushFixRound, with no typecheck port.
-  const refusal: unknown = await withLiveWritesAllowed(() => pushFixRoundPrechecked((step, extra) => rows.push({ step, ...extra }), fx.dir, BRANCH, head,
-    { repo: "example-consumer", conflictMarkers: () => [] }, undefined, start)).then(() => undefined, (e: unknown) => e);
-  assert.ok(refusal instanceof FixRoundPushError, `expected a named refusal, got ${String(refusal)}`);
-  assert.deepEqual(refusal.refusal?.censuses, ["head-typecheck"]);
-  assert.match(refusal.refusal!.text, /round\.ts\(1,14\): error TS2322/);
-  assert.match(refusal.refusal!.text, new RegExp(start.slice(0, 9)));
-  assert.equal(fx.remote(), start, "the remote still holds the head the round began from");
+  fx.commit("round.ts", BAD); // the first strike's commit, refused and kept in the worktree
+  fx.commit("more.ts", GOOD);
+  const { refused } = await push(fx, undefined, { typecheck: compiler().typecheck });
+  assert.deepEqual(refused?.refusal?.censuses, ["head-typecheck"]);
+  assert.equal(fx.remote(), start);
+  const fixed = fx.commit("round.ts", GOOD);
+  assert.deepEqual(await push(fx, undefined, { typecheck: compiler().typecheck }), { rows: [] });
+  assert.equal(fx.remote(), fixed);
 });
 
 test("W1-T13421 criterion 1: only a fix push compiles a head that contains main; the sweep's check still gets its skip", async (t) => {
@@ -132,18 +149,20 @@ test("W1-T13421 criterion 1: an operator-session round is judged against the pul
 });
 
 test("W1-T13421 criterion 2: a head behind main that fails merged and on its own is refused when the round's starting head passes", async (t) => {
-  const fx = lane(t);
-  const start = fx.commit("round.ts", GOOD);
-  fx.publish();
-  fx.commit("round.ts", BAD);
-  fx.moveMain("other.ts", GOOD);
-  const tsc = compiler();
-  const { refused, rows } = await push(fx, start, { typecheck: tsc.typecheck });
-  assert.deepEqual(refused?.refusal?.censuses, ["head-typecheck"]);
-  assert.match(refused!.refusal!.text, /round\.ts\(1,1\): error TS2322/);
-  assert.deepEqual(tsc.trees, ["tree", "head", "start"]);
-  assert.deepEqual(rows, []);
-  assert.equal(fx.remote(), start);
+  for (const leased of [true, false]) {
+    const fx = lane(t);
+    const start = fx.commit("round.ts", GOOD);
+    fx.publish();
+    fx.commit("round.ts", BAD);
+    fx.moveMain("other.ts", GOOD);
+    const tsc = compiler();
+    const { refused, rows } = await push(fx, leased ? start : undefined, { typecheck: tsc.typecheck });
+    assert.deepEqual(refused?.refusal?.censuses, ["head-typecheck"]);
+    assert.match(refused!.refusal!.text, /round\.ts\(1,1\): error TS2322/);
+    assert.deepEqual(tsc.trees, ["tree", "head", "start"]);
+    assert.deepEqual(rows, []);
+    assert.equal(fx.remote(), start);
+  }
 });
 
 test("W1-T13421 criterion 3: a head whose starting head fails too, or is not known, is pushed with a row that says so", async (t) => {
@@ -162,14 +181,21 @@ test("W1-T13421 criterion 3: a head whose starting head fails too, or is not kno
   assert.equal(row?.reason, `the failure was there before the round: the head this round began from (${start.slice(0, 9)}) fails too`);
   assert.match(String(row?.errors), /round\.ts\(1,14\): error TS2322/);
 
-  const next = fx.commit("round.ts", `${BAD}// red again\n`);
-  const tsc = compiler();
-  const unknown = await push(fx, undefined, { typecheck: tsc.typecheck });
-  assert.equal(unknown.refused, undefined);
-  assert.equal(fx.remote(), next);
-  assert.deepEqual(tsc.trees, ["head"]);
-  assert.deepEqual(unknown.rows.map((r) => [r.outcome, r.reason]),
-    [["head_fails", "the failure was there before the round: the head this round began from is not known"]]);
+  // Not known: the branch is not on the remote yet, or the remote cannot be read.
+  const unread = (dir: string): MergeProbeGit => async (args) => args[0] === "ls-remote" ? { status: 128, stdout: "" } : defaultMergeProbeGit(dir)(args);
+  for (const published of [false, true]) {
+    const other = lane(t);
+    other.commit("round.ts", GOOD);
+    if (published) other.publish();
+    const next = other.commit("round.ts", BAD);
+    const tsc = compiler();
+    const unknown = await push(other, undefined, { typecheck: tsc.typecheck, ...(published ? { git: unread(other.dir) } : {}) });
+    assert.equal(unknown.refused, undefined);
+    assert.equal(other.remote(), next);
+    assert.deepEqual(tsc.trees, ["head"]);
+    assert.deepEqual(unknown.rows.map((r) => [r.outcome, r.reason]),
+      [["head_fails", "the failure was there before the round: the head this round began from is not known"]]);
+  }
 });
 
 test("W1-T13421 criterion 3: a round that merged a red main is not blamed for main's failure, and one that merged a green main is judged as usual", async (t) => {
