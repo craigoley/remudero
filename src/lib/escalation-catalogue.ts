@@ -1712,6 +1712,7 @@ export function starvationSettler(ctx: {
       await ctx.issues.closeWithComment(url, comment);
       return undefined;
     } catch (error) {
+      // The failure text is the answer: only undefined means closed, and the caller records the text.
       return String((error as Error)?.message ?? error);
     }
   };
