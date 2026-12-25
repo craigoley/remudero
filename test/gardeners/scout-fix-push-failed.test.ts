@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
-import { harnessCommitForShellLessWorker, pushFixRound, runFixRung } from "#test/helpers/run-task-test.js";
+import { harnessCommitForShellLessWorker, pushFixRound, pushFixRoundPrechecked, runFixRung } from "#test/helpers/run-task-test.js";
 
 interface RoundOptions {
   /** Another writer lands a commit on the branch just before this round's push. */
@@ -13,6 +13,8 @@ interface RoundOptions {
   /** What the remote head read answers once a push was tried; before that it reads the real branch. */
   readAfterPush?: () => string;
   guardRoundHead?: boolean;
+  /** Push as production does: a push that lost its lease merges the moved tip and tries once more. */
+  retryOnMovedTip?: boolean;
 }
 
 async function retainedRound(t: TestContext, rejectPush = false, options: RoundOptions = {}) {
@@ -71,12 +73,19 @@ async function retainedRound(t: TestContext, rejectPush = false, options: RoundO
         ahead: () => 1,
       }),
       push: (cwd, target, head, prior) => {
-        leases.push(prior);
-        if (options.moveRemote) {
-          moved = origin.git("commit-tree", `${published}^{tree}`, "-p", published, "-m", "another writer's commit");
-          origin.git("update-ref", `refs/heads/${branch}`, moved);
-        }
-        return pushFixRound(cwd, target, head, prior);
+        const pushOnce = (wt: string, name: string, sha?: string, lease?: string) => {
+          leases.push(lease);
+          if (options.moveRemote) {
+            moved = origin.git("commit-tree", `${published}^{tree}`, "-p", moved || published, "-m", "another writer's commit");
+            origin.git("update-ref", `refs/heads/${branch}`, moved);
+          }
+          return pushFixRound(wt, name, sha, lease);
+        };
+        if (!options.retryOnMovedTip) return pushOnce(cwd, target, head, prior);
+        lane.git("config", "user.name", "fixture");
+        lane.git("config", "user.email", "fixture@example.com");
+        return pushFixRoundPrechecked((step, fields) => { rows.push({ step, ...fields }); }, cwd, target, head,
+          { conflictMarkers: () => [], changedFiles: () => [], select: () => ({ suites: [] }) } as never, pushOnce, prior);
       },
       ...(readAfterPush === undefined ? {} : { readRemoteBranchHead: async () => leases.length > 0
         ? readAfterPush() : origin.git("rev-parse", `refs/heads/${branch}`) }),
@@ -170,5 +179,16 @@ test("W1-T17368: a push with no lease leaves lease_expected_sha off the failing 
   const row = failedRow(run);
   assert.equal("lease_expected_sha" in row, false);
   assert.equal(row.remote_head_sha, run.published);
+  assertStoodDown(run);
+});
+
+test("W1-T17368: when the retry on a moved tip also fails, the row names the lease that retry used", async (t) => {
+  const run = await retainedRound(t, false, { moveRemote: true, retryOnMovedTip: true });
+  assert.equal(run.leases.length, 2, "the branch moved before each of the two pushes");
+  assert.equal(run.leases[0], run.published);
+  assert.notEqual(run.leases[1], run.published);
+  const row = failedRow(run);
+  assert.equal(row.lease_expected_sha, run.leases[1], "the failed push's own lease, not the first one's");
+  assert.equal(row.remote_head_sha, run.moved);
   assertStoodDown(run);
 });

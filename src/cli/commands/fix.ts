@@ -4065,7 +4065,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     deps.say(`fix rung: standing down before push — ${reason}`);
     return (closedBeforePush = { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
   };
-  // `leaseSha` is the lease `push` itself uses; a push with none passes undefined.
+  // `leaseSha` is the lease handed to `push`; a push with none passes undefined. A retry on a moved tip names its own.
   const landRoundPush = async (push: () => unknown, headSha: string | undefined, site: string, leaseSha: string | undefined,
     // W1-T18600: the round this push belongs to, as its own rows name it. A push with no round names the PR's head.
     joinFields: { round_id?: string; strike?: number; head_sha: string } = { head_sha: currentPrHeadSha }): Promise<FixRungOutcome | "refused" | undefined> => {
@@ -4149,7 +4149,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       try { remoteHeadSha = (await (deps.readRemoteBranchHead ?? lsRemoteBranchHead)(opts.worktreePath, opts.branch)) || undefined; }
       catch { /* An unread head leaves its field off the row; the failed push is still recorded. */ }
       deps.log("fix.push_failed", { site, strike: strikes, cause: e.pushCause, error: text, head_sha: headSha, pr_head_sha: review.headSha,
-        lease_expected_sha: leaseSha, round_start_sha: gateRoundStartSha, remote_head_sha: remoteHeadSha });
+        lease_expected_sha: e.retryLeaseSha ?? leaseSha, round_start_sha: gateRoundStartSha, remote_head_sha: remoteHeadSha });
       const reason = `fix round push failed (${e.pushCause})`;
       deps.say(`fix rung: ${reason} — standing down without waiting on CI for the old head`);
       return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: `${reason}: ${text}` };

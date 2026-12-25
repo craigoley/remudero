@@ -10762,14 +10762,13 @@ export async function preserveInheritedCensusWork(root: string, worktreePath: st
 
 /** W1-T4693: a fix round's push that did not land — `refusal` set when the pre-push census refused it. */
 export class FixRoundPushError extends RmdError {
+  /** W1-T17368: the lease of the one retry on a moved tip, when that retry is the push that failed. */
+  retryLeaseSha?: string;
   constructor(readonly pushCause: RunErrorCause, readonly refusal: CensusPushRefusal | undefined, readonly detail: string) {
     super("git", GENERIC_EXIT_CODE, `fix round push did not land (${pushCause}): ${detail}`, { pushCause });
     this.name = "FixRoundPushError";
   }
 }
-
-
-
 
 export function fixRoundLandingFields(landing: FixRoundLanding | undefined, workerSubtype: string, workerFixOutcome: string): Record<string, unknown> {
   return fixCommandHelpers(fixCommandHost()).fixRoundLandingFields(landing, workerSubtype, workerFixOutcome);
@@ -11149,6 +11148,7 @@ export async function pushFixRoundPrechecked(
       ? await pushFixRound(wt, branch, expectedHeadSha, priorHeadSha, { log, ownedSessionGuard: guard })
       : await push(wt, branch, expectedHeadSha, priorHeadSha);
   } catch (error) {
+    if (reapply.attempted && error instanceof FixRoundPushError) error.retryLeaseSha = priorHeadSha;
     // A census refusal is the round's own red; only a leased push the remote outran may be re-applied, once.
     if (!(error instanceof FixRoundPushError) || error.refusal !== undefined || reapply.attempted ||
       priorHeadSha === undefined || expectedHeadSha === undefined) throw error;
