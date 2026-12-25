@@ -3046,11 +3046,10 @@ export async function daemonCommand(
     const explicitShadow = shadowOpsCatalog === undefined ? undefined
       : opsCatalogShadowFeed(createOpsCatalogShadowSource({ repository: shadowOpsCatalog }, deps.opsCatalogApi), opsClock);
     // W1-T14707: seeded from the live file now and from the boot's union read once runDaemon makes it (readRestartHistory).
-    const bootRefreshRows = bootLedger.lines.filter((row) => row.step === OPS_CATALOG_REFRESHED_STEP);
-    // W1-T18813: the last read of the boot's rows. This command waits for as long as the daemon runs, and a waiting async
-    // function keeps every local it has, so the rows are let go here.
-    bootLedger.lines = [];
-    let seededFullRefreshes = recentOpsFullRefreshes(bootRefreshRows);
+    // W1-T18813: only that second seed still reads the boot's rows. This command waits for as long as the daemon runs, and a
+    // waiting async function keeps every local it has, so the other rows are let go here and these after the seed.
+    bootLedger.lines = bootLedger.lines.filter((row) => row.step === OPS_CATALOG_REFRESHED_STEP);
+    let seededFullRefreshes = recentOpsFullRefreshes(bootLedger.lines);
     const fullRefreshes: number[] = [];
     // W1-T14214: an ops task is dated from the ops checkout's history at the commit the dispatch capture is bound to.
     // W1-T14218: each ok snapshot the source settles starts that read, so the first selection after a boot is dated.
@@ -3291,7 +3290,8 @@ export async function daemonCommand(
           try { lines = readRestartHistoryLines(dirname(ledgerPathFor(config)), undefined, warm, OPS_RESTART_HISTORY_STEPS); }
           finally { rotationCache?.dispose(); }
           // W1-T14707: the full refreshes rotation archived seed the ops wait's bound beside the live file's.
-          seededFullRefreshes = recentOpsFullRefreshes([...lines, ...bootRefreshRows], runId);
+          seededFullRefreshes = recentOpsFullRefreshes([...lines, ...bootLedger.lines], runId);
+          bootLedger.lines = [];
           return lines;
         },
         taskInputAnswer: dispatchInputAnswer,

@@ -4386,12 +4386,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // the current PR head, and compare the carried head to that same head when selecting its cause.
     let holdRows: ReadonlyArray<Record<string, unknown>> = holdLedgerRows;
     // W1-T13712: the rotations come from the sweep's async reader, kept across rounds, never from a synchronous union read.
-    const repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath);
+    let repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath);
     const holdHeadSha = prNumber === undefined || repairHistory === undefined ? currentPrHeadSha : conflictRoundHeldHead(
       { taskId: opts.taskId, prNumber, prUrl: opts.prUrl, headSha: currentPrHeadSha },
       holdLedgerRows,
       deps.ledgerPath,
-      () => fixRoundArchiveRows(repairHistory),
+      () => repairHistory === undefined ? undefined : fixRoundArchiveRows(repairHistory),
       (head, history) => {
         holdRows = history;
         if (history.some(row => row.step === "fix.needs_design" && row.task_id === opts.taskId &&
@@ -6442,6 +6442,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const keepThisRoundsRows = (): void => {
       roundLedger = roundLedger.filter((row) => row.task_id === opts.taskId || row.head_sha === priorHeadSha ||
         row.step === "fix.scope_amendment" || (prNumber !== undefined && row.pr_number === prNumber));
+      // Only the count of this task's rounds to green still reads the repair history.
+      if (repairHistory?.ok) repairHistory = { ...repairHistory, rows: repairHistory.rows.filter((row) => row.task_id === opts.taskId) };
     };
     keepThisRoundsRows();
     let fixResult: WorkerResult;

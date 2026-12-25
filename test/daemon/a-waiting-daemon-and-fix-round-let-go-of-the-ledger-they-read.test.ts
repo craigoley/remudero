@@ -15,6 +15,7 @@ import type { Config } from "#src/lib/config.js";
 import { readRestartHistoryLines, runDaemon } from "#src/lib/daemon.js";
 import { readReleaseLedgerLines } from "#src/lib/operator-release.js";
 import type { Plan } from "#src/lib/plan.js";
+import { readSweepRepairHistory } from "#src/lib/sweep.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -23,6 +24,8 @@ import { daemonCommand, runFixRung } from "#test/helpers/run-task-test.js";
 
 const MIB = 2 ** 20;
 type Row = Record<string, unknown>;
+/** Mostly rows nobody waits for, with some of each kind that the boot, a pass or a fix round picks out of the ledger. */
+const STEPS = ["run.start", "daemon.idle", "dispatch.ops_catalog_refreshed", "daemon.idle", "fix.dispatch", "daemon.idle", "fix.done", "daemon.idle"];
 
 setFlagsFromString("--expose-gc");
 const gc = runInNewContext("gc") as () => void;
@@ -43,12 +46,28 @@ function ledger(t: TestContext, mib: number, extra: readonly Row[] = [], folder 
   const lines = [...extra.map((row) => JSON.stringify(row))];
   const ts = new Date(Date.now() - 60_000).toISOString();
   for (let k = 0, bytes = 0; bytes < mib * MIB; k++) {
-    const line = JSON.stringify({ ts, step: k % 8 === 0 ? "run.start" : "daemon.idle", run_id: `r${k}`, task_id: `OTHER-T${k}`, filler: `${k}`.padEnd(900, "x") });
+    const line = JSON.stringify({ ts, step: STEPS[k % STEPS.length], run_id: `r${k}`, task_id: `OTHER-T${k}`, filler: `${k}`.padEnd(900, "x") });
     lines.push(line);
     bytes += line.length;
   }
   writeFileSync(path, `${lines.join("\n")}\n`);
   return path;
+}
+
+/** Follows each ledger row parsed from here on, and counts those still held. Not `t.mock`: a mock records every result. */
+function parsedRows(t: TestContext): () => Promise<{ read: number; held: number }> {
+  const parse = JSON.parse;
+  const rows: WeakRef<object>[] = [];
+  t.after(() => { JSON.parse = parse; });
+  JSON.parse = (...args: Parameters<typeof JSON.parse>): unknown => {
+    const value: unknown = parse(...args);
+    if (value && typeof value === "object" && "filler" in value) rows.push(new WeakRef(value));
+    return value;
+  };
+  return async () => {
+    await heldBytes();
+    return { read: rows.length, held: rows.filter((row) => row.deref() !== undefined).length };
+  };
 }
 
 /** The live heap of a daemon that waits between two passes beside a ledger of `mib`. */
@@ -73,38 +92,6 @@ async function waitingDaemon(t: TestContext, mib: number): Promise<number> {
   return held;
 }
 
-/** The live heap of a fix round that waits for its worker beside a ledger of `mib`. */
-async function waitingFixRound(t: TestContext, mib: number): Promise<number> {
-  const path = ledger(t, mib);
-  const repo = gitRepo({ kind: "waiting-fix-round" });
-  const mount = { model: "sonnet", effort: "medium", maxTurns: 400, contextBudget: 120_000 } as const;
-  const state = makeTempDir("waiting-fix-state");
-  t.after(() => rmSync(state, { recursive: true, force: true }));
-  mkdirSync(join(state, "state"), { recursive: true });
-  const review = { state: "failure", criteria: [{ claim: "c", met: false, proof: "p", reason: "", proof_exec: "not_executable" }], testTheater: false,
-    summary: "unmet", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, headSha: "deadbeef", reviewerOutcome: "success" } as never;
-  let held = 0;
-  await runFixRung({
-    taskId: "W1-T1X", runId: "W1-T1X-1730000000000", task: { id: "W1-T1X", title: "t", acceptance: [{ claim: "c", proof: "p" }] },
-    prUrl: "https://github.com/acme/remudero/pull/1", branch: "main", worktreePath: repo.dir, initialSessionId: "s0", mount,
-    settingsFile: join(state, "settings.json"), config: { root: state } as Config, budgetUsd: 10,
-    reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount }, strikeCap: 1, initialReview: review,
-    deps: {
-      spawn: async (): Promise<WorkerResult> => {
-        held ||= await heldBytes();
-        return { sessionId: "s1", costUsd: 0, numTurns: 0, text: "", blocks: [], stderr: "", subtype: "success", isError: false, apiError: false,
-          permissionDenials: [], childEnvKeys: [], model: "default", effort: "default", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
-          modelUsage: {}, compactionEvents: [], qualitySuspect: false };
-      },
-      waitForCiGreen: async () => "red", runReview: async () => review, push: () => {},
-      issues: { create: () => "https://github.com/acme/remudero/issues/1", listOpen: () => [], comment: () => {} },
-      ledgerPath: path, log: () => {}, say: () => {}, account: (r: WorkerResult) => r, readLiveState: async () => ({ ok: true, state: "OPEN" }),
-    },
-  } as unknown as Parameters<typeof runFixRung>[0]);
-  assert.notEqual(held, 0, "a worker ran and the heap was measured");
-  return held;
-}
-
 /** The first run warms every module, so the second and third differ only by their ledger. Answers in ledger sizes. */
 async function shareLeftBehind(t: TestContext, waiting: (t: TestContext, mib: number) => Promise<number>): Promise<number> {
   const mib = 16;
@@ -126,32 +113,56 @@ test("W1-T18813: the daemon command holds none of the ledger rows its boot read 
   const root = dirname(dirname(ledger(t, 3.5, [], "state")));
   const plan = join(root, "tasks.yaml");
   writeFileSync(plan, "[]\n");
-  const parse = JSON.parse;
-  const parsed: WeakRef<object>[] = [];
-  // Not t.mock: a mock records every result, which would itself hold the rows.
-  t.after(() => { JSON.parse = parse; });
-  JSON.parse = (...args: Parameters<typeof JSON.parse>): unknown => {
-    const value: unknown = parse(...args);
-    if (value && typeof value === "object" && "filler" in value) parsed.push(new WeakRef(value));
-    return value;
-  };
+  const parsed = parsedRows(t);
   let read = 0, held = -1;
   const code = await daemonCommand(["--allow-self-target", "--plan", plan, "--max", "0"], {
     config: { root, claudeBin: "/bin/true" } as Config,
-    runDaemon: async () => {
-      await heldBytes();
-      read = parsed.length;
-      held = parsed.filter((row) => row.deref() !== undefined).length;
+    runDaemon: async (_plan, deps) => {
+      deps.readRestartHistory?.(); // as the loop's boot does
+      ({ read, held } = await parsed());
       return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
     },
   });
   assert.equal(code, 0);
   t.diagnostic(`${held} of ${read} parsed rows were still held`);
   assert.ok(read > 3_000, "the boot parsed the ledger");
-  assert.ok(held >= 0 && held < read / 100, `a waiting command holds ${held} of ${read} rows`);
+  assert.equal(held, 0, `a waiting command holds ${held} of ${read} rows`);
 });
 
 test("W1-T18813: a fix round holds none of the other tasks' ledger rows while its worker runs", async (t) => {
-  const left = await shareLeftBehind(t, waitingFixRound);
-  assert.ok(left < 1 / 2, `a waiting fix round holds ${(left * 100).toFixed(0)}% of the ledger's size`);
+  const path = ledger(t, 3.5);
+  const parsed = parsedRows(t);
+  const repo = gitRepo({ kind: "waiting-fix-round" });
+  const mount = { model: "sonnet", effort: "medium", maxTurns: 400, contextBudget: 120_000 } as const;
+  const state = makeTempDir("waiting-fix-state");
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  mkdirSync(join(state, "state"), { recursive: true });
+  const review = { state: "failure", criteria: [{ claim: "c", met: false, proof: "p", reason: "", proof_exec: "not_executable" }], testTheater: false,
+    summary: "unmet", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, headSha: "deadbeef", reviewerOutcome: "success" } as never;
+  let read = 0, held = -1;
+  await runFixRung({
+    taskId: "W1-T1X", runId: "W1-T1X-1730000000000", task: { id: "W1-T1X", title: "t", acceptance: [{ claim: "c", proof: "p" }] },
+    prUrl: "https://github.com/acme/remudero/pull/1", branch: "main", worktreePath: repo.dir, initialSessionId: "s0", mount,
+    settingsFile: join(state, "settings.json"), config: { root: state } as Config, budgetUsd: 10,
+    reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount }, strikeCap: 1, initialReview: review,
+    deps: {
+      spawn: async (): Promise<WorkerResult> => {
+        if (read === 0) {
+          // The sweep's reader keeps one copy of the repair rows for the whole process. Emptied, it leaves only the round's own.
+          writeFileSync(path, "");
+          assert.equal((await readSweepRepairHistory(path)).rows.length, 0);
+          ({ read, held } = await parsed());
+        }
+        return { sessionId: "s1", costUsd: 0, numTurns: 0, text: "", blocks: [], stderr: "", subtype: "success", isError: false, apiError: false,
+          permissionDenials: [], childEnvKeys: [], model: "default", effort: "default", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+          modelUsage: {}, compactionEvents: [], qualitySuspect: false };
+      },
+      waitForCiGreen: async () => "red", runReview: async () => review, push: () => {},
+      issues: { create: () => "https://github.com/acme/remudero/issues/1", listOpen: () => [], comment: () => {} },
+      ledgerPath: path, log: () => {}, say: () => {}, account: (r: WorkerResult) => r, readLiveState: async () => ({ ok: true, state: "OPEN" }),
+    },
+  } as unknown as Parameters<typeof runFixRung>[0]);
+  t.diagnostic(`${held} of ${read} parsed rows were still held`);
+  assert.ok(read > 3_000, "the round parsed the ledger before its worker started");
+  assert.equal(held, 0, `a waiting fix round holds ${held} of ${read} rows`);
 });
