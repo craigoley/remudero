@@ -566,7 +566,6 @@ export async function runActionsMinutesPass(ports: ActionsMinutesPorts): Promise
   }
   const save = () => writeAtomic(join(ports.stateDir, ACTIONS_MINUTES_STATE_FILE), JSON.stringify(state) + "\n");
   const reader = new MinutesReader(ports, state, nowMs);
-  state.lastPassMs = nowMs;
   const repos = await reader.privateRepositories();
   const detailFrom = dayStart(endMs) - DETAIL_DAYS * DAY_MS;
   const keepFrom = Math.min(monthStart(endMs - 1), detailFrom);
@@ -607,6 +606,8 @@ export async function runActionsMinutesPass(ports: ActionsMinutesPorts): Promise
   // Days still to be counted are missing from every total. A repository that cannot be read is named instead.
   const counting = left.some(([repo]) => !unread.has(repo));
   state.backlog = left.length > 0;
+  // Written only now: a pass that is cut off leaves the old times, so the next one does not wait its hour.
+  state.lastPassMs = nowMs;
   state.lastSettledMs = endMs;
   const projection = projectMonth(state.slices, repos, endMs);
   const verdict: MinutesVerdict = { atMs: nowMs, over: projection.over };

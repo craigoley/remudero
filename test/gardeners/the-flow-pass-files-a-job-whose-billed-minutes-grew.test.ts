@@ -198,19 +198,27 @@ test("several repositories are read at the same time, up to the width, and count
 });
 
 test("a pass that a restart cuts off keeps what it read, and the next one is due at once and goes on", async (t) => {
-  const h = world(t, daily(1, 10, 2, 3));
-  await h.pass(nov(11, 1));
-  const whole = h.hub.reads.length;
-  const cut = world(t, daily(1, 10, 2, 3));
-  // The process ends in the middle of its reads: this one never comes back.
-  await new Promise<void>((ended) => {
-    const readJson = (args: string[]) => cut.hub.reads.length < 30 ? cut.hub.readJson(args) : new Promise<never>(() => ended());
-    void runActionsMinutesPass({ ...cut.ports(nov(11, 1)), readJson });
-  });
-  assert.equal(actionsMinutesDue(cut.stateDir, fixedClock(nov(11, 1) + 60_000)), true);
-  await cut.pass(nov(11, 1) + 60_000);
-  assert.ok(cut.hub.reads.length < whole + 10, `${cut.hub.reads.length} reads in both, ${whole} in one whole pass`);
-  assert.deepEqual([cut.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.used, cut.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.unread_slots], [60, 0]);
+  const alone = world(t, daily(1, 10, 2, 3));
+  await alone.pass(nov(11, 1));
+  const whole = alone.hub.reads.length;
+  // The very first pass is cut off, and then one that goes on with a month an earlier pass left unfinished.
+  for (const earlier of [0, 12]) {
+    const h = world(t, daily(1, 10, 2, 3));
+    if (earlier > 0) await runActionsMinutesPass({ ...h.ports(nov(11, 1)), readsPerPass: earlier });
+    const at = nov(11, 2.5);
+    assert.equal(actionsMinutesDue(h.stateDir, fixedClock(at)), true);
+    // The process ends in the middle of its reads: this one never comes back.
+    await new Promise<void>((ended) => {
+      const readJson = (args: string[]) => h.hub.reads.length < earlier + 30 ? h.hub.readJson(args) : new Promise<never>(() => ended());
+      void runActionsMinutesPass({ ...h.ports(at), readJson });
+    });
+    assert.equal(actionsMinutesDue(h.stateDir, fixedClock(at + 60_000)), true);
+    await h.pass(at + 60_000);
+    assert.ok(h.hub.reads.length < whole + 20, `${h.hub.reads.length} reads in all, ${whole} in one whole pass`);
+    const report = h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!;
+    assert.deepEqual([report.used, report.unread_slots], [60, 0]);
+    assert.equal(actionsMinutesDue(h.stateDir, fixedClock(at + 120_000)), false, "a finished pass waits as before");
+  }
 });
 
 test("a count from before runners were observed starts over once", async (t) => {
