@@ -117,14 +117,13 @@ test("W1-T13994 criterion 2: the fix prompt names each undeclared path by its ki
   const line = (path: string) => constraint.split("\n").find((l) => l.startsWith(`- ${path} `)) ?? "";
   assert.match(line(NEW_PATH), /new on this head.*request a scope amendment/);
   assert.match(line(SRC_PATH), /exists at the merge base.*request a scope amendment/);
-  assert.match(line(SIBLING_SUITE), /test file that exists at the merge base.*revert-or-justify/);
-  assert.match(line(SIBLING_SUITE), /never adds an edit to an existing test file to scope/);
-  assert.doesNotMatch(line(SIBLING_SUITE), /request a scope amendment/);
+  assert.match(line(SIBLING_SUITE), /test file that exists at the merge base.*keep every assertion that still applies.*request a scope amendment/);
+  assert.match(line(SIBLING_SUITE), /otherwise restore its merge-base content/);
+  assert.doesNotMatch(line(SIBLING_SUITE), /revert-or-justify/);
   assert.match(line(PLAN_PATH), /a plan path.*revert-or-justify/);
   assert.doesNotMatch(line(PLAN_PATH), /request a scope amendment/);
   const scopeRequest = constraint.split("\n").find((l) => l.includes("FIX_OUTCOME: NEEDS_SCOPE")) ?? "";
-  assert.ok(scopeRequest.endsWith(`NEEDS_SCOPE ${NEW_PATH},${SRC_PATH}`), "only new-on-head and non-test paths go to the scope amendment");
-  assert.ok(!scopeRequest.includes(SIBLING_SUITE), "an existing test file is never sent to the scope amendment");
+  assert.ok(scopeRequest.endsWith(`NEEDS_SCOPE ${NEW_PATH},${SIBLING_SUITE},${SRC_PATH}`), "every path but the plan path may go to the scope amendment (W1-T19002)");
   assert.ok(!scopeRequest.includes(PLAN_PATH), "a plan path is never sent to the scope amendment");
   const disposed = fleet.rows.find((row) => row.step === "sweep.disposed" && row.scope_refusal_outcome === "fix-round");
   assert.deepEqual(disposed?.scope_refusal_paths, { new_on_head: [NEW_PATH], existing_at_base: [SIBLING_SUITE, SRC_PATH, PLAN_PATH] });
@@ -132,8 +131,8 @@ test("W1-T13994 criterion 2: the fix prompt names each undeclared path by its ki
   const unreadFiles = harness("remudero-fleet[bot]");
   unreadFiles.deps.readPrFileStatuses = () => { throw new Error("files read failed"); };
   await runSweep([gateRed(scopeLog([NEW_PATH]))], unreadFiles.deps, DEFAULT_SWEEP_POLICY);
-  assert.match(unreadFiles.dispatched[0]?.constraint ?? "", /a test file that exists at the merge base.*revert-or-justify/,
-    "an unreadable file list never sends a test path to the scope amendment");
+  assert.match(unreadFiles.dispatched[0]?.constraint ?? "", /a test file that exists at the merge base.*keep every assertion that still applies/,
+    "an unreadable file list treats a test path as an existing one");
   assert.deepEqual((unreadFiles.rows.find((row) => row.scope_refusal_outcome === "fix-round")?.scope_refusal_paths as
     { read_errors?: string[] } | undefined)?.read_errors, ["file statuses: files read failed"]);
 });

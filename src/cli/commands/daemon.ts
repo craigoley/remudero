@@ -126,6 +126,7 @@ import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.
 import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackReclaimer, installDaemonSlackReclaimer, readDaemonMemoryPolicy } from "../../lib/daemon-memory-policy.js";
 import { workerThreads } from "../../lib/worker-heaps.js";
 import { enterKeptRead, keptLedgerReads, keptReads } from "../../lib/kept-reads.js";
+import { sharedLiveLedgerRowsSize } from "../../lib/live-ledger-tail.js";
 import { readCiGateRequiredChecks } from "../../lib/ci-gate-required.js";
 import { activeWorkerCount, inProcessWorkerOwners, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
 import { publishingFootprintIo, sharedDaemonFootprintPath } from "../../lib/shared-daemon-footprint.js";
@@ -2904,7 +2905,8 @@ export async function daemonCommand(
     holders: daemonHolderSource({
       planCopies: daemonPlanCopies,
       sizedMemos: { terminalUnionScans: terminalUnionScans.size, mergeLogEvidenceByRoot: mergeLogEvidenceByRoot.size,
-        dispatchFilingCache: dispatchFilingCache.size, baseReproductionHostCache: baseReproductionHostCache.size },
+        dispatchFilingCache: dispatchFilingCache.size, baseReproductionHostCache: baseReproductionHostCache.size,
+        liveLedgerRows: sharedLiveLedgerRowsSize },
       boardSnapshots: boardSnapshotFor.built,
       tickRead: () => tickReadGeneration?.facts,
       ledgerMemos: ledgerMemoHolders,
@@ -3357,7 +3359,8 @@ export async function daemonCommand(
           }
         },
         // oper#queue-starvation-2026-08-03: starvation notification; dispatch is already idle.
-        onStarvation: (census) => escalateStarvation(census, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
+        onStarvation: (census) => escalateStarvation(census, { owner: target.owner, repo: target.repo, ledgerPath, runId,
+          mode: instanceMode(`${target.owner}/${target.repo}`, readInstanceRegistryText(repoRoot)) }),
         // This task: the cleared half closes the `escalateStarvation` issue on the edge that resets `starvationEscalated`.
         onStarvationCleared: (info) => escalateStarvationCleared(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
         // W1-T13248: the page for a fleet whose slots go only to refused runs, and its close on the next claim-passing run.
