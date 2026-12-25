@@ -22,6 +22,8 @@ function sandboxGit(shown: string[]) {
       throw new Error(`fatal: path '${argv[1]}' does not exist in '${BASE}'`);
     }
     if (argv[0] === "grep") throw Object.assign(new Error("no match"), { code: 1 });
+    // A shard listed at the base but unreadable: the listing answers the queried path, so the `show` above is what fails.
+    if (argv[0] === "ls-tree") return `${argv[argv.length - 1]}\n`;
     return "";
   };
 }
