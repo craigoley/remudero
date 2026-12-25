@@ -1964,6 +1964,12 @@
       "grepHint": "Ops-catalog task record delivery"
     },
     {
+      "path": "docs/recon/w1-t15362-head-vs-main.md",
+      "title": "HEAD vs origin/main rebase measurement",
+      "summary": "Measured after `git fetch origin main`.",
+      "grepHint": "HEAD vs origin/main rebase measurement"
+    },
+    {
       "path": "docs/recon/w1-t16298-task-record-missing.md",
       "title": "W1-T16298 task record location",
       "summary": "W1-T16298 was filed in the ops catalog and never merged into the public `plan/tasks.d` history checked here.",
