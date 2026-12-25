@@ -36636,8 +36636,10 @@ async function runSweepPinned(
       admittedChargeMib: charge.chargeMib, measured: charge.measured, measuredMib: charge.measuredMib, candidateMib: estimateMib,
       // Every kind of review counts here, a plan review and one hosted in its own child as well: each ends and frees its room.
       nothingRunning: inFlightReviewCount() + childWorkCount("review") === 0 && sweepActiveWorkerCount(deps) === 0 });
-    const sinceMs = Date.parse(pr.checksGreenSince ?? fullQueuedAt(pr) ?? pr.createdAt ?? "");
-    recordReviewMemoryHold(verdict.admit ? undefined : { prNumber: pr.prNumber, sinceMs, atMs: deps.now?.() ?? systemClock.now() });
+    const atMs = deps.now?.() ?? systemClock.now();
+    const greenSinceMs = Date.parse(pr.checksGreenSince ?? fullQueuedAt(pr) ?? pr.createdAt ?? "");
+    recordReviewMemoryHold(verdict.admit ? undefined
+      : { prNumber: pr.prNumber, sinceMs: Number.isFinite(greenSinceMs) ? greenSinceMs : atMs, atMs });
     return verdict.admit ? undefined : verdict.reason;
   };
 

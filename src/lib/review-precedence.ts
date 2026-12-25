@@ -108,15 +108,14 @@ const buildWaitedLonger = (waiterSinceMs: number, buildWaitingSinceMs: number | 
 const outrankingHeads = (heads: readonly WaitingGreenHead[], nowMs: number, cadenceMs: number): WaitingGreenHead[] =>
   heads.filter((head) => nowMs - head.sinceMs > cadenceMs);
 
-/** Pure. `yield` when the width decision's reason is one of {@link WIDTH_REASON_YIELDS}, or a review is held for its container's memory
- *  (`memoryHeld`, W1-T18796), and a green head has waited for review longer
+/** Pure. `yield` when the width decision's reason is one of {@link WIDTH_REASON_YIELDS} and a green head has waited for review longer
  *  than one cadence, however long build demand (`buildWaitingSinceMs`) has waited (W1-T15456); `proceed` otherwise (and
  *  for a cadence that is not positive). */
 export function reviewPrecedence(input: {
   waitingGreenHeads: readonly WaitingGreenHead[]; cadenceMs: number; nowMs: number; widthReason: string | undefined;
-  buildWaitingSinceMs?: number; memoryHeld?: boolean;
+  buildWaitingSinceMs?: number;
 }): ReviewPrecedence {
-  if (!(input.memoryHeld === true || precedenceReason(input.widthReason)) || !(input.cadenceMs > 0)) return "proceed";
+  if (!precedenceReason(input.widthReason) || !(input.cadenceMs > 0)) return "proceed";
   return outrankingHeads(input.waitingGreenHeads, input.nowMs, input.cadenceMs).length > 0 ? "yield" : "proceed";
 }
 
@@ -217,26 +216,28 @@ export function recordReviewMemoryHold(hold: (WaitingGreenHead & { atMs: number 
 const standingMemoryHold = (nowMs: number, cadenceMs: number): WaitingGreenHead | undefined =>
   reviewMemoryHold !== undefined && nowMs - reviewMemoryHold.atMs <= readingValidMs(cadenceMs) ? reviewMemoryHold : undefined;
 
-/** `heads` and the head held for memory, once each. */
+/** `heads` and the head held for memory, each head once. */
 const withHeldHead = (heads: readonly WaitingGreenHead[], held: WaitingGreenHead | undefined): readonly WaitingGreenHead[] =>
   held === undefined ? heads : [...heads.filter((head) => head.prNumber !== held.prNumber), { prNumber: held.prNumber, sinceMs: held.sinceMs }];
 
-/** Decide for one lane and write one `sweep.budget_yield` row when a held spell begins; a proceed ends the spell. */
+/** Decide for one lane and write one `sweep.budget_yield` row when a held spell begins; a proceed ends the spell. A head held for its
+ *  container's memory (`memoryHeld`, W1-T18796) yields at once: a pass already tried to start its review, so no cadence has to pass. */
 function decideReviewPrecedence(lane: PrecedenceLane, surface: string, reading: PrecedenceReading, nowMs: number, cadenceMs: number,
-  log: Log | undefined, claimant?: number, buildWaitingSinceMs?: number, memoryHeld = false): { decision: ReviewPrecedence; waiting: readonly WaitingGreenHead[] } {
+  log: Log | undefined, claimant?: number, buildWaitingSinceMs?: number, memoryHeld?: WaitingGreenHead): { decision: ReviewPrecedence; waiting: readonly WaitingGreenHead[] } {
   const heads = reading.heads.filter((head) => head.prNumber !== claimant);
   const widthReason = lane === "fix" && !FIX_WIDTH_REASONS.has(reading.widthReason ?? "") ? undefined : reading.widthReason;
-  const decision = reviewPrecedence({ waitingGreenHeads: heads, cadenceMs, nowMs, widthReason, buildWaitingSinceMs, memoryHeld });
+  const outranked = reviewPrecedence({ waitingGreenHeads: heads, cadenceMs, nowMs, widthReason, buildWaitingSinceMs });
+  const decision = memoryHeld === undefined ? outranked : "yield";
   if (decision === "proceed") {
     heldSpells.delete(lane);
     return { decision, waiting: [] };
   }
   // W1-T15456: every head past one cadence holds the build, so the hold names them all, as W1-T12712 did.
-  const waiting = heads.filter((head) => nowMs - head.sinceMs > cadenceMs);
+  const waiting = withHeldHead(outranked === "yield" ? outrankingHeads(heads, nowMs, cadenceMs) : [], memoryHeld);
   const due = heldRowDue(lane, nowMs);
   if (due !== undefined) {
     log?.("sweep.budget_yield", {
-      lane, surface, width_reason: reading.widthReason, cadence_ms: cadenceMs, ...(memoryHeld ? { hold: REVIEW_MEMORY_HOLD_REASON } : {}),
+      lane, surface, width_reason: reading.widthReason, cadence_ms: cadenceMs, ...(memoryHeld !== undefined ? { hold: REVIEW_MEMORY_HOLD_REASON } : {}),
       waiting_heads: waiting.map((head) => head.prNumber),
       oldest_wait_ms: Math.max(...waiting.map((head) => nowMs - head.sinceMs)),
       ...(buildWaitingSinceMs === undefined ? {} : { build_waiting_since: fixedClock(buildWaitingSinceMs).iso() }), ...due,
@@ -248,6 +249,11 @@ function decideReviewPrecedence(lane: PrecedenceLane, surface: string, reading: 
 const waitingText = (waiting: readonly WaitingGreenHead[], widthReason: string | undefined): string =>
   `${waiting.length} green head(s) wait for review longer than one cadence (${waiting.map((head) => `#${head.prNumber}`).join(", ")})` +
   ` and the review width is held by ${widthReason}`;
+
+/** W1-T18796: the same for a hold that one head's container memory causes; `waiting` may name more heads than that one. */
+const memoryHeldText = (waiting: readonly WaitingGreenHead[], held: WaitingGreenHead): string =>
+  `${waiting.length} green head(s) wait for review (${waiting.map((head) => `#${head.prNumber}`).join(", ")})` +
+  ` and the review of #${held.prNumber} is held by ${REVIEW_MEMORY_HOLD_REASON}`;
 
 const buildWaitText = (sinceMs: number, nowMs: number): string =>
   `build demand has waited ${Math.max(0, Math.floor((nowMs - sinceMs) / 60_000))} min (since ${fixedClock(sinceMs).iso()})`;
@@ -381,10 +387,9 @@ export function reviewPrecedenceHold(surface: string, now: number | (() => numbe
   const counted: PrecedenceReading = newest !== undefined && nowMs - newest.reading.atMs <= newest.validMs(cadenceMs) ? newest.reading
     : { atMs: nowMs, heads: [], widthReason: undefined };
   const held = standingMemoryHold(nowMs, cadenceMs);
-  const reading = { ...counted, heads: withHeldHead(counted.heads, held) };
-  const precedence = decideReviewPrecedence("build", surface, reading, nowMs, cadenceMs, log, undefined, buildWaitingSinceMs, held !== undefined);
+  const precedence = decideReviewPrecedence("build", surface, counted, nowMs, cadenceMs, log, undefined, buildWaitingSinceMs, held);
   if (precedence.decision === "proceed") return undefined;
-  const detail = waitingText(precedence.waiting, precedenceReason(reading.widthReason) ? reading.widthReason : REVIEW_MEMORY_HOLD_REASON);
+  const detail = held === undefined ? waitingText(precedence.waiting, counted.widthReason) : memoryHeldText(precedence.waiting, held);
   return { control: "REVIEW", detail, reason: `review precedence hold: ${detail}` };
 }
 

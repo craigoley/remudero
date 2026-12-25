@@ -35,7 +35,7 @@ function fresh(t: TestContext): void {
 }
 
 /** A real pass with one green pull request, in a daemon with one other worker and a container that holds `workingSetMib` of 3,952. */
-async function sweepOnce(t: TestContext, workingSetMib: number): Promise<number[]> {
+async function sweepOnce(t: TestContext, workingSetMib: number, greenForMs = 90 * 60_000): Promise<number[]> {
   const { dir } = ownedFixtureDir(t, "t18796-pass");
   const started: number[] = [];
   const reading: DaemonCgroupMemoryReading = { kind: "bounded", cgroupDir: "/sys/fs/cgroup", highMib: 3_952, currentMib: workingSetMib, workingSetMib };
@@ -45,7 +45,7 @@ async function sweepOnce(t: TestContext, workingSetMib: number): Promise<number[
     postReview: (pr) => { started.push(pr.prNumber); } });
   const pr: OpenPrView = { prNumber: 193, prUrl: "https://github.com/acme/fixture/pull/193", taskId: "W1-T193", reviewState: "none",
     checksState: "green", unmetCriteria: [], priorStrikes: 0, lastActivityAt: iso(NOW - 60_000), headSha: "head193", autoMergeArmed: false,
-    isPlanFiling: false, createdAt: iso(NOW - 90 * 60_000) };
+    isPlanFiling: false, createdAt: iso(NOW - greenForMs) };
   await runSweep([pr], deps, { ...DEFAULT_SWEEP_POLICY, reviewLanes: 1, reviewLaneMin: 1, reviewLaneMax: 1 });
   return started;
 }
@@ -59,11 +59,18 @@ test("W1-T18796 criterion 1: a pass that stands a review down for memory.high ho
   for (const surface of ["dispatch", "lane-refill"]) {
     const hold = reviewPrecedenceHold(surface, NOW, CADENCE, (step, extra) => yielded.push({ step, ...extra }));
     assert.equal(hold?.control, "REVIEW", surface);
-    assert.match(hold?.detail ?? "", /#193.* and the review width is held by container-memory-high$/);
+    assert.match(hold?.detail ?? "", /#193.* and the review of #193 is held by container-memory-high$/);
   }
   assert.deepEqual(yielded.map((row) => [row.step, row.lane, row.hold, row.waiting_heads]), [["sweep.budget_yield", "build", REVIEW_MEMORY_HOLD_REASON, [193]]]);
   assert.match(comparisonReviewHold(195, NOW) ?? "", /^1 green pull request/, "a comparison review waits as well");
   assert.equal(comparisonReviewHold(193, NOW), undefined, "its own comparison does not wait for itself");
+
+  resetPrecedenceReadings();
+  assert.deepEqual(await sweepOnce(t, 3_055, 30_000), [], "setup: stood down as well");
+  for (const surface of ["dispatch", "lane-refill"]) {
+    assert.equal(reviewPrecedenceHold(surface, NOW, CADENCE)?.control, "REVIEW", `${surface}: a review green for 30 seconds holds a build too`);
+  }
+  assert.match(comparisonReviewHold(195, NOW) ?? "", /^1 green pull request/);
 });
 
 test("W1-T18796 criterion 2: the hold ends when a review is let in or no pass asks for one any more", async (t) => {
