@@ -3,6 +3,9 @@
  * code repository files no escalation anywhere -- but a spooled close or comment already names its issue by URL, so
  * the daemon's drain delivers it there. The drain is built by `escalationSpoolDrainWiring` with only the `gh`
  * transport injected.
+ *
+ * W1-T18954: a product's daemon posts its queued host alerts through its product's route. Until then it asked for the
+ * route of the checkout it runs from, which names none, so no such alert was posted, and each pass wrote a row.
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -13,9 +16,14 @@ import { pathToFileURL } from "node:url";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { fixedClock, type Clock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
-import type { Escalation } from "#src/lib/escalate.js";
-import { escalationSpoolDir, type escalationSpoolDrain, spoolEscalation, spoolIssueAction, type SpoolEntry, type SpoolMeta } from "#src/lib/host-escalation-spool.js";
+import { escalationCodeRepository, type Escalation } from "#src/lib/escalate.js";
+import {
+  escalationSpoolDir, type escalationSpoolDrain, HOST_MEMORY_ALERT_SOURCE, REOPEN_WITHIN_MS, spoolEscalation, spoolIssueAction,
+  type SpoolEntry, type SpoolMeta, withdrawSpooledEscalation,
+} from "#src/lib/host-escalation-spool.js";
+import { parseInstanceRegistry } from "#src/lib/instance-registry.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { writeDaemonTargetRecord } from "#src/lib/repo-location.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 // Loaded by a computed URL, not a static import: a direct importer of run-task counts against the affected-suite
@@ -126,4 +134,161 @@ test("W1-T16312 criterion 3: an escalate entry routes as before -- nowhere on an
   const create = named.calls.find((a) => a[0] === "issue" && a[1] === "create");
   assert.ok(create, "the escalation was filed");
   assert.equal(create![create!.indexOf("--repo") + 1], "ops/private");
+});
+
+const MINUTE = 60_000;
+const registry = parseInstanceRegistry(readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8")).instances;
+const routed = registry.find((instance) => instance.escalationRepository !== undefined && instance.live)!;
+const PRODUCT = routed.repo;
+const PRIVATE = routed.escalationRepository!;
+
+const alert = (detail = "3 gates in a row were unmeasured"): Escalation => ({
+  class: "BLOCKED", taskId: "HARNESS", summary: "pre-open gates are unmeasured", detail,
+  options: [{ label: "repair the gate", detail: "inspect it" }], recommendation: "repair the gate",
+});
+const metaAt = (atMs = T0, source = "preopen-gate"): SpoolMeta => ({ source, host: "fleet-host", clock: fixedClock(atMs) });
+
+interface Issue { repo: string; url: string; title: string; body: string; open: boolean; comments: string[] }
+
+function productRig(t: TestContext, target: string | undefined, opts: { visibility?: Record<string, boolean>; reopenFails?: boolean } = {}) {
+  const saved = process.env.RMD_ESCALATION_REPOSITORY;
+  delete process.env.RMD_ESCALATION_REPOSITORY;
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}product-alert-`));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    if (saved !== undefined) process.env.RMD_ESCALATION_REPOSITORY = saved;
+  });
+  const dir = join(root, "state");
+  mkdirSync(dir, { recursive: true });
+  if (target !== undefined) {
+    const [owner, repo] = target.split("/") as [string, string];
+    assert.deepEqual(writeDaemonTargetRecord(dir, { owner, repo, isSelf: false, checkoutRoot: root }), { written: true });
+  }
+  const issues: Issue[] = [];
+  const calls: string[][] = [];
+  const visibility = opts.visibility ?? { [PRIVATE]: true };
+  const flag = (args: string[], name: string) => args[args.indexOf(name) + 1]!;
+  const exec = async (args: string[]): Promise<string> => {
+    calls.push(args);
+    if (args[0] === "api" && /^repos\/[^/]+\/[^/]+$/.test(args[1]!)) return `${visibility[args[1]!.slice("repos/".length)]}\n`;
+    if (args[0] === "api" && args[1]!.includes("/issues?")) {
+      return JSON.stringify(issues.filter((i) => i.open && args[1]!.startsWith(`repos/${i.repo}/`))
+        .map((i) => ({ number: Number(i.url.split("/").at(-1)), html_url: i.url, state: "open", title: i.title, body: i.body })));
+    }
+    if (args[0] !== "issue") return args[0] === "api" ? "[]" : "";
+    if (args[1] === "create") {
+      const repo = flag(args, "--repo");
+      const url = `https://github.com/${repo}/issues/${issues.length + 1}`;
+      issues.push({ repo, url, title: flag(args, "--title"), body: flag(args, "--body"), open: true, comments: [] });
+      return `${url}\n`;
+    }
+    const issue = issues.find((i) => i.url === args[2])!;
+    if (args[1] === "reopen" && opts.reopenFails) throw new Error("HTTP 410: this issue was deleted");
+    if (args[1] === "close" || args[1] === "reopen") issue.open = args[1] === "reopen";
+    if (args.includes("--comment")) issue.comments.push(flag(args, "--comment"));
+    return "";
+  };
+  const config = { root, claudeBin: "/bin/true" } as Config;
+  // One drain per daemon life; its clock moves with the pass.
+  let nowMs = T0;
+  const clock: Clock = { now: () => nowMs, date: () => new Date(nowMs), iso: () => new Date(nowMs).toISOString() };
+  const drain = escalationSpoolDrainWiring(config, clock, exec);
+  return {
+    dir, issues, calls,
+    pass: (atMs = T0) => { nowMs = atMs; return withLiveWritesAllowed(() => drain()); },
+    pending: () => existsSync(escalationSpoolDir(dir)) ? readdirSync(escalationSpoolDir(dir)).filter((n) => n.endsWith(".json")) : [],
+    rows: (step: string) => existsSync(join(dir, "ledger.ndjson"))
+      ? readFileSync(join(dir, "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>).filter((r) => r.step === step) : [],
+  };
+}
+
+test("W1-T18954 criterion 1: a product's daemon posts its queued alert on its product's private page", async (t) => {
+  const r = productRig(t, PRODUCT);
+  spoolEscalation(r.dir, alert(), metaAt());
+  assert.deepEqual(await r.pass(), { delivered: 1, failed: 0 });
+  assert.equal(r.issues.length, 1);
+  assert.equal(r.issues[0]!.repo, PRIVATE);
+  assert.equal(escalationCodeRepository(r.issues[0]!.body), PRODUCT, "the page names the product, not the engine");
+  assert.deepEqual(r.rows("escalation.not_filed"), []);
+  assert.deepEqual(r.pending(), []);
+});
+
+test("W1-T18954 criterion 1: a product that no registry row routes files in itself only while it is private", async (t) => {
+  const open = productRig(t, "example/private-product", { visibility: { "example/private-product": true } });
+  spoolEscalation(open.dir, alert(), metaAt());
+  assert.deepEqual(await open.pass(), { delivered: 1, failed: 0 });
+  assert.equal(open.issues[0]!.repo, "example/private-product");
+
+  const shut = productRig(t, "example/public-product", { visibility: { "example/public-product": false } });
+  spoolEscalation(shut.dir, alert(), metaAt());
+  assert.deepEqual(await shut.pass(), { delivered: 0, failed: 1 });
+  assert.deepEqual(shut.issues, [], "nothing is posted in public");
+  assert.equal(shut.pending().length, 1, "the alert stays queued");
+});
+
+test("W1-T18954 criterion 2: an alert that has no route is recorded once per episode and stays queued", async (t) => {
+  const r = productRig(t, undefined);
+  spoolEscalation(r.dir, alert(), metaAt());
+  for (let i = 0; i < 5; i += 1) assert.deepEqual(await r.pass(T0 + i * MINUTE), { delivered: 0, failed: 1 });
+  assert.equal(r.rows("escalation.not_filed").length, 1);
+  assert.equal(r.pending().length, 1);
+  assert.deepEqual(r.calls, [], "it still files nowhere");
+
+  withdrawSpooledEscalation(r.dir, alert(), "over", metaAt(T0 + 6 * MINUTE));
+  spoolEscalation(r.dir, alert(), metaAt(T0 + 7 * MINUTE));
+  await r.pass(T0 + 8 * MINUTE);
+  await r.pass(T0 + 9 * MINUTE);
+  assert.equal(r.rows("escalation.not_filed").length, 2, "a new episode is recorded again");
+});
+
+test("W1-T18954 criterion 3: a product's daemon opens no page for host memory, and core's still tries to", async (t) => {
+  const product = productRig(t, PRODUCT);
+  spoolEscalation(product.dir, { ...alert(), taskId: "MEMORY-BUDGET" }, metaAt(T0, HOST_MEMORY_ALERT_SOURCE));
+  assert.deepEqual(await product.pass(), { delivered: 0, failed: 0 });
+  assert.deepEqual(product.calls, []);
+  assert.deepEqual(product.pending(), []);
+  assert.equal(product.rows("host_escalation.withdrawn")[0]?.posted_elsewhere, true, "the ledger says who posts it");
+
+  const core = productRig(t, undefined);
+  spoolEscalation(core.dir, { ...alert(), taskId: "MEMORY-BUDGET" }, metaAt(T0, HOST_MEMORY_ALERT_SOURCE));
+  await core.pass();
+  assert.equal(core.pending().length, 1, "the engine's daemon keeps it");
+});
+
+test("W1-T18954 criterion 4: a condition that comes back reopens its page and opens no new one", async (t) => {
+  const r = productRig(t, PRODUCT);
+  spoolEscalation(r.dir, alert(), metaAt());
+  await r.pass();
+  withdrawSpooledEscalation(r.dir, alert(), "The gate passed again.", metaAt(T0 + MINUTE));
+  await r.pass(T0 + MINUTE);
+  assert.equal(r.issues[0]!.open, false);
+
+  assert.equal(spoolEscalation(r.dir, alert("5 gates in a row were unmeasured"), metaAt(T0 + 2 * MINUTE)), "", "a closed page is not a live one");
+  assert.deepEqual(await r.pass(T0 + 2 * MINUTE), { delivered: 1, failed: 0 });
+  assert.equal(r.issues.length, 1);
+  assert.equal(r.issues[0]!.open, true);
+  assert.match(r.issues[0]!.comments.at(-1)!, /came back[\s\S]*5 gates in a row/);
+  assert.equal(r.rows("host_escalation.delivered").at(-1)?.reopened, true);
+
+  withdrawSpooledEscalation(r.dir, alert(), "The gate passed again.", metaAt(T0 + 3 * MINUTE));
+  await r.pass(T0 + 3 * MINUTE);
+  assert.equal(r.issues[0]!.open, false, "a reopened page closes like any other");
+
+  const late = T0 + 4 * MINUTE + REOPEN_WITHIN_MS;
+  spoolEscalation(r.dir, alert(), metaAt(late));
+  await r.pass(late);
+  assert.equal(r.issues.length, 2, "after a week it is a new page");
+});
+
+test("W1-T18954 criterion 4: a page that cannot be reopened is replaced by a new one", async (t) => {
+  const r = productRig(t, PRODUCT, { reopenFails: true });
+  spoolEscalation(r.dir, alert(), metaAt());
+  await r.pass();
+  withdrawSpooledEscalation(r.dir, alert(), "over", metaAt(T0 + MINUTE));
+  await r.pass(T0 + MINUTE);
+  spoolEscalation(r.dir, alert(), metaAt(T0 + 2 * MINUTE));
+  assert.deepEqual(await r.pass(T0 + 2 * MINUTE), { delivered: 1, failed: 0 });
+  assert.equal(r.issues.length, 2);
+  assert.equal(r.issues[1]!.open, true);
+  assert.match(String(r.rows("host_escalation.drain_failed").at(-1)?.error), /410/);
 });
