@@ -31,7 +31,7 @@ import { resolveInstallRoot } from "./install-root.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "./learnings.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
-import { openLedgerUnion } from "./ledger-union.js";
+import { readLedgerUnionRecords, type OpenLedgerUnionOptions } from "./ledger-union.js";
 import { loadMounts, mountsPath, resolveMount, type Mount } from "./mounts.js";
 import { PAIRED_ATTEMPT_MAX_BUDGET_USD, sealedPairedAttemptDispatcher, type PairedAttemptDispatch, type PairedAttemptRequest,
   type PairedGrader } from "./paired-trial.js";
@@ -75,8 +75,8 @@ export interface SkillEvalCommandInput {
   stack: () => SkillEvalRunInput["stack"];
   readIdle: () => Promise<ReplayIdleSignal>;
   log: (row: LedgerLine) => void;
-  /** Absent: {@link openLedgerUnion} over every rotation form, reporting each unread source. */
-  readLedger?: (stateDir: string, onUnread: (path: string) => void) => AsyncIterable<Record<string, unknown>>;
+  /** Absent: {@link readCorpusRows} over every rotation form, reporting each unread source. */
+  readLedger?: (stateDir: string, onUnread: (path: string) => void, signal?: AbortSignal) => AsyncIterable<Record<string, unknown>>;
   /** Absent: each item's proofs through the reviewer's own executor. */
   grade?: PairedGrader;
   /** Optional whole-loop control supplied by the caller. */
@@ -102,8 +102,18 @@ const sha256 = (text: string): string => createHash("sha256").update(text).diges
 /** The loader's own order: directory names compared by code unit, as `readdirSync(...).sort()` leaves them. */
 const byName = (a: InjectableSkill, b: InjectableSkill): number => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
-function readCorpusRows(stateDir: string, onUnread: (path: string) => void): AsyncIterable<Record<string, unknown>> {
-  return openLedgerUnion(stateDir, { step: CORPUS_STEPS, onUnreadArchive: onUnread, onUnreadLive: onUnread });
+/**
+ * The corpus rows of every ledger rotation form. W1-T18297: this read takes minutes, and compaction merges archives
+ * while it runs. A streaming read reported an archive it had listed and compaction then moved away as unread, so the
+ * eval refused `ledger-unreadable` for a ledger that was whole. {@link readLedgerUnionRecords} lists the files again
+ * and starts over when an archive is gone from the directory, and reports only an archive that is still listed and
+ * cannot be read. `probe.where` is a test seam that runs on each row, to move an archive mid-read.
+ */
+export async function* readCorpusRows(stateDir: string, onUnread: (path: string) => void, signal?: AbortSignal,
+  probe: Pick<OpenLedgerUnionOptions, "where"> = {}): AsyncGenerator<Record<string, unknown>> {
+  const rows = await readLedgerUnionRecords(stateDir, { step: CORPUS_STEPS, onUnreadArchive: onUnread, onUnreadLive: onUnread,
+    ...(signal === undefined ? {} : { signal }), ...probe });
+  yield* rows;
 }
 
 /**
@@ -191,15 +201,22 @@ export async function evaluateStagedSkillDraft(proposalId: string, approval: Ski
   // would date it after the stamp, so a partial read refuses rather than draws.
   const unread: string[] = [];
   const rows: Record<string, unknown>[] = [];
-  for await (const row of (input.readLedger ?? readCorpusRows)(input.stateDir(), (path) => unread.push(path))) {
-    // W1-T18445: this read takes minutes, and a container recycle waits for the process that does it.
-    if (input.control?.signal?.aborted) {
-      const cancelledDetail = String(input.control.signal.reason);
-      write(SKILL_EVAL_STEPS.cancelled, { detail: cancelledDetail });
-      print(`skill-eval: cancelled ${proposalId} while it read the ledger: ${cancelledDetail}`);
-      return { ...ended(2, true), cancelledDetail };
+  // W1-T18445: this read takes minutes, and a container recycle waits for the process that does it.
+  const cancelledWhileReading = (): SkillEvalOutcome => {
+    const cancelledDetail = String(input.control!.signal!.reason);
+    write(SKILL_EVAL_STEPS.cancelled, { detail: cancelledDetail });
+    print(`skill-eval: cancelled ${proposalId} while it read the ledger: ${cancelledDetail}`);
+    return { ...ended(2, true), cancelledDetail };
+  };
+  try {
+    for await (const row of (input.readLedger ?? readCorpusRows)(input.stateDir(), (path) => unread.push(path), input.control?.signal)) {
+      if (input.control?.signal?.aborted) return cancelledWhileReading();
+      rows.push(row);
     }
-    rows.push(row);
+  } catch (error) {
+    // The reader throws the signal's reason when it is aborted mid-read; any other failure is not a cancellation.
+    if (input.control?.signal?.aborted) return cancelledWhileReading();
+    throw error;
   }
   if (unread.length > 0) return refuse(2, "ledger-unreadable", `unread ledger source(s): ${unread.join(", ")}`);
   const tasks = input.loadPlanTasks();
