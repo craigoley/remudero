@@ -647,6 +647,7 @@ import {
 } from "./lib/drain.js";
 import { readRestartHistoryLines, type RetroCheckCompanions, type RetroReadProjection, restartWorkHistory, type DaemonFreshness, type IntakeRungDecision, type IntakeRungRunResult, type LightPassScope, type ReviewAdmissionGate, type SweepCycleOutcome, pendingWorkerBoundaryHandoffs, v8HeapStatistics } from "./lib/daemon.js";
 export { readRestartHistoryLines } from "./lib/daemon.js";
+import { noteReviewLaneChild } from "./lib/review-lane-children.js";
 import { holdReviewWorktree, releaseReviewWorktree } from "./lib/review-worktree-reclaim.js";
 import { ReviewerWorktreeLeasedError, withReviewerWorktreeLease } from "./lib/reviewer-worktree-lease.js";
 import { reviewerTreeCutRoot } from "./lib/reviewer-tree-reaper.js";
@@ -2336,6 +2337,8 @@ export async function spawnRmdReviewForFreshTree(
       // The child IS at origin/main, so a self-sync there is a refusal and a wasted fetch.
       env: reviewAdmissionEnv({ ...parentEnv, RMD_SELF_SYNC_DONE: "1", ...(appConfigured ? { GH_TOKEN: "" } : {}) }),
     });
+    // W1-T18794: the review runs in this child, so its memory is that review's own in the daemon's memory.high check.
+    noteReviewLaneChild(child.pid, child);
     const stopPhase = followFreshTreePhase(reviewPhaseFileFor(exitFile), onPhase);
     let entryReport = "";
     (child.stdio[3] as import("node:stream").Readable).on("data", (chunk: Buffer) => {
