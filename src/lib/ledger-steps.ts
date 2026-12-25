@@ -155,9 +155,9 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "model_trial.review_pair",
-    meaning: "paired: after a live review posted at a head, both models of a registered trial reviewed that head as shadows that published nothing; the row names the trial, the live verdict and its criteria, the order, and each model's verdict, criteria, cost and attempt id (a null verdict carries its reason). skipped: Claude's measured subscription headroom did not admit the reviews. unread: the registration or the ledger could not be read. The trial's daily result scores the paired rows once the pull request's later history is known.",
+    meaning: "paired: after a live review posted at a head, both models of a registered trial reviewed that head as shadows that published nothing; the row names the trial, the live verdict and its criteria, the order, and each model's verdict, criteria, cost and attempt id (a null verdict carries its reason), and waited_ms, how long the pair waited in all. waiting: the pair waits because a green pull request waits for its review; written once, when its first wait starts, so one without a later row was lost to a restart. skipped: Claude's measured subscription headroom did not admit the reviews. unread: the registration or the ledger could not be read. The trial's daily result scores the paired rows once the pull request's later history is known.",
     writer: ["pairTrialReviews", "reviewTrialHook"],
-    outcomes: ["paired", "skipped", "unread"],
+    outcomes: ["paired", "waiting", "skipped", "unread"],
   },
   {
     step: "model_trial.build_pair",
@@ -1063,9 +1063,11 @@ const SEED_ROWS: readonly SeedRow[] = [
       "merge. `checked_task` and `checked_step` say what was measured; `before` and `after` are that step's rows in the 7 days " +
       "before the merge and in 7 days from 12 hours after it. `compared` steps had a similar size, and `fell_as_far` of them " +
       "fell at least as much. `shared_with` names other merged records aimed at the same step, and then none is credited alone. " +
-      "`why` says what evidence was missing. Nothing decides on the row.",
+      "`why` says what evidence was missing. A check with `appears_when` is read from 2 days after the merge instead: `after` " +
+      "counts the rows the new behaviour wrote, `chances` the rows that show it could have run, and `never_ran` was handed to " +
+      "triage as one incident. Nothing else decides on the row.",
     writer: ["afterCheckPass"],
-    outcomes: ["fell", "did_not_fall", "not_measured"],
+    outcomes: ["fell", "did_not_fall", "appeared", "never_ran", "not_measured"],
   },
   {
     step: "after_check.shared",
@@ -1081,7 +1083,8 @@ const SEED_ROWS: readonly SeedRow[] = [
       "The plan garden's daily count of records merged in the last `window_days` days: how many `named` a step to reduce, how " +
       "many did not, how many verdicts are `waiting` for their window, and each verdict. `not_measured_why` counts each reason; " +
       "a record that named no step counts there as `no-step-named`. `error` stands in for the counts " +
-      "when the day's pass failed. Nothing decides on the row.",
+      "when the day's pass failed. `handoff_failed` names records that never ran and could not be handed to triage; they are " +
+      "judged again the next day. Nothing decides on the row.",
     writer: ["afterCheckPass"],
     outcomes: ["counted", "error"],
   },

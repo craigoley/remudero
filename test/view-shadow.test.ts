@@ -118,7 +118,7 @@ function evidenceDb(t: TestCtx): ReadModelDb {
 }
 
 const NONE: ShadowEvidence = {
-  legacyAsOfMs: T0, viewAsOfMs: T0, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0,
+  legacyAsOfMs: T0, viewAsOfMs: T0, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0,
 };
 
 /** A producer-owned manifest; exact routing keys change while logical page identities remain scoped. */
@@ -218,7 +218,6 @@ test("a diff about a task a row between the two sources' ages names is timing", 
   const db = evidenceDb(t);
   const [diff] = diffViewData({ tasks: [{ taskId: "W1-T2", status: "queued" }] }, { tasks: [{ taskId: "W1-T2", status: "running" }] });
   const ev = readShadowEvidence([db], { ids: diff!.ids, legacyAsOfMs: T0 - HOUR, viewAsOfMs: T0 });
-  assert.equal(ev.rowsInGap, 2);
   assert.equal(classifyShadowDiff(diff!, ev).classification, "timing");
   const sameAge = readShadowEvidence([db], { ids: diff!.ids, legacyAsOfMs: T0, viewAsOfMs: T0 });
   assert.equal(classifyShadowDiff(diff!, sameAge).classification, "real", "equal ages explain nothing");
@@ -226,7 +225,23 @@ test("a diff about a task a row between the two sources' ages names is timing", 
   const olderTask = readShadowEvidence([db], { ids: old!.ids, legacyAsOfMs: T0 - HOUR, viewAsOfMs: T0 });
   assert.equal(classifyShadowDiff(old!, olderTask).classification, "real", "a busy gap does not explain a task no gap row names");
   assert.equal(classifyShadowDiff({ path: "health.lastPollAgeMs", legacy: 1, view: 2, ids: [] }, { ...NONE, legacyAsOfMs: T0 - 1 }).classification, "timing");
-  assert.equal(classifyShadowDiff({ path: "counts.running", legacy: 1, view: 2, ids: [] }, { ...NONE, legacyAsOfMs: T0 - 1, rowsInGap: 3 }).classification, "real", "a busy gap does not explain a count no member names");
+  assert.equal(classifyShadowDiff({ path: "counts.running", legacy: 1, view: 2, ids: [] }, { ...NONE, legacyAsOfMs: T0 - 1 }).classification, "real", "a busy gap does not explain a count no member names");
+});
+
+test("W1-T18882 criterion 1: evidence across a long gap never reads the table that names every ledger row", (t) => {
+  const db = evidenceDb(t);
+  const input = { ids: ["W1-T1", "W1-T2"], legacyAsOfMs: T0 - HOUR, viewAsOfMs: T0, legacyHorizonMs: T0 - DAY };
+  const before = readShadowEvidence([db], input);
+  assert.deepEqual([[...before.named].sort(), [...before.namedBeforeHorizon], [...before.namedInGap]], [["W1-T1", "W1-T2"], ["W1-T1"], ["W1-T2"]]);
+  db.exec("DROP TABLE seen");
+  assert.deepEqual(readShadowEvidence([db], input), before);
+});
+
+test("W1-T18882 criterion 2: a timing diff keeps its verdict and says how far apart the sources are", (t) => {
+  const ev = readShadowEvidence([evidenceDb(t)], { ids: ["W1-T1", "W1-T2"], legacyAsOfMs: T0 - HOUR, viewAsOfMs: T0 });
+  const judge = (taskId: string) => classifyShadowDiff(diffViewData({ tasks: [{ taskId, status: "queued" }] }, { tasks: [{ taskId, status: "running" }] })[0]!, ev);
+  assert.deepEqual(judge("W1-T2"), { classification: "timing", reason: `sources ${HOUR} ms apart` });
+  assert.equal(judge("W1-T1").classification, "real", "no row between the two ages names it");
 });
 
 test("a diff where legacy counted duplicate rows is dedupe", (t) => {

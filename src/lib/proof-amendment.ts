@@ -637,6 +637,9 @@ export interface ScopeAmendmentRequest {
   /** W1-T15484: "judged-on-request" skips ONLY the changed-path check, for a fix round whose diff touches none of the
    *  requested paths yet. Every other check and the reviewed amendment PR are unchanged; a build-kind ask ignores it. */
   readonly mode?: "judged-on-request";
+  /** W1-T18795: a build has no pull request to read, so it names its own work: the repository, a checkout of it, and a
+   *  commit that holds the requested files too ({@link buildScopeSourceCommit}). */
+  readonly buildSource?: { readonly repo: string; readonly dir: string; readonly sha: string };
 }
 
 export type ScopeAmendmentOutcome = Exclude<ProofAmendmentOutcome, { kind: "ineligible" } | { kind: "refused" }> |
@@ -734,7 +737,7 @@ async function scopeSource(dir: string, baseRef: string, request: ScopeAmendment
     tree: {
       moduleExists: (path) => paths.has(path),
       readGrepProofFile: (path) => proofFiles.get(path),
-      localRepoName: mergeTargetFromPrUrl(request.prUrl)?.repo,
+      localRepoName: request.buildSource?.repo ?? mergeTargetFromPrUrl(request.prUrl)?.repo,
     },
     diff,
   };
@@ -1129,6 +1132,22 @@ function startPublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAm
   return { wp, stage };
 }
 
+/** W1-T18795: the build's commit with the files it left out added, for the amendment to read. It moves no ref and no index. */
+export async function buildScopeSourceCommit(worktreePath: string, headSha: string, leftOut: readonly string[]): Promise<string> {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-build-scope-index-"));
+  const identity = { NAME: "remudero-fleet[bot]", EMAIL: "remudero-fleet[bot]@users.noreply.github.com" };
+  const env = { ...process.env, GIT_INDEX_FILE: join(dir, "index"), GIT_AUTHOR_NAME: identity.NAME, GIT_AUTHOR_EMAIL: identity.EMAIL,
+    GIT_COMMITTER_NAME: identity.NAME, GIT_COMMITTER_EMAIL: identity.EMAIL };
+  const git = async (...args: string[]) => (await hostWorktreeGitAsync(worktreePath, args, { env })).trim();
+  try {
+    await git("read-tree", headSha);
+    await git("--literal-pathspecs", "add", "--", ...leftOut);
+    return await git("commit-tree", await git("write-tree"), "-p", headSha, "-m", "the build with the files it left out");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export interface OpsScopeAmendmentIo {
   destination: () => PlanDestinationRepositoryRead;
   readRecord: (at: PlanDestinationRepository, sourcePath: string | undefined) => Promise<(ScopeShard & { pin: string }) | undefined>;
@@ -1154,11 +1173,14 @@ export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, s
   }
   if (shard === undefined) return refuse("ops-record-unreadable", `no record at ops main for ${request.taskId}`);
   const targetPr = mergeTargetFromPrUrl(request.prUrl);
-  const hosted = await hasHostedScopeOrigin(at.checkoutDir);
+  // W1-T18795: a build asks before it has a pull request, so there is none to read: its own commit is the source.
+  const own = request.kind === "build" ? request.buildSource : undefined;
+  const hosted = request.kind !== "build" && await hasHostedScopeOrigin(at.checkoutDir);
   if (hosted && (!targetPr || !/^[A-Za-z0-9_.-]+$/.test(targetPr.repo) || /^\.+$/.test(targetPr.repo))) {
     return refuse("invalid-pr", request.prUrl);
   }
-  const source = hosted && targetPr ? await scopeSource(join(at.checkoutDir, "..", targetPr.repo), "refs/remotes/origin/main", request, prepared.paths)
+  const source = own ? await scopeSource(own.dir, "refs/remotes/origin/main", { ...request, headSha: own.sha }, prepared.paths)
+    : hosted && targetPr ? await scopeSource(join(at.checkoutDir, "..", targetPr.repo), "refs/remotes/origin/main", request, prepared.paths)
     : undefined;
   const amended = amendScopeShard(shard, request, prepared.paths, true, source);
   if ("kind" in amended) return amended;

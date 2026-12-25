@@ -163,7 +163,10 @@ import { createIndexedLifetimeAccounting, tallyAuditedLifetimeDispatches, type L
 import { defaultCreditOverridePath, planCreditOverridePath, durableDependencyCredit, loadCreditOverrides, SERVE_KEEPS_CREDITS_IN_MEMORY,
   type CreditOverrideRow, type CreditReadState, type CreditStore, type ProjectPlanPhases } from "./lib/status.js";
 import type { DependencyMergeEvidence } from "./lib/plan.js";
-import { porcelainChangedPaths, porcelainStatusEntries, stagedDeletionPaths } from "./lib/porcelain-status.js";
+import {
+  addAllArgs, pathIsUnderDeclaredSurface, porcelainChangedPaths, porcelainStatusEntries, sandboxPlaceholderPaths, stagedDeletionPaths, WORKER_CHANGED_NOTHING_REASON,
+} from "./lib/porcelain-status.js";
+export { WORKER_CHANGED_NOTHING_REASON };
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
 import { DEFAULT_WORKER_QUIET_FLOOR_MS } from "./lib/worker.js";
 void DEFAULT_WORKER_QUIET_FLOOR_MS;
@@ -647,6 +650,7 @@ import {
 } from "./lib/drain.js";
 import { readRestartHistoryLines, type RetroCheckCompanions, type RetroReadProjection, restartWorkHistory, type DaemonFreshness, type IntakeRungDecision, type IntakeRungRunResult, type LightPassScope, type ReviewAdmissionGate, type SweepCycleOutcome, pendingWorkerBoundaryHandoffs, v8HeapStatistics } from "./lib/daemon.js";
 export { readRestartHistoryLines } from "./lib/daemon.js";
+import { noteReviewLaneChild } from "./lib/review-lane-children.js";
 import { holdReviewWorktree, releaseReviewWorktree } from "./lib/review-worktree-reclaim.js";
 import { ReviewerWorktreeLeasedError, withReviewerWorktreeLease } from "./lib/reviewer-worktree-lease.js";
 import { reviewerTreeCutRoot } from "./lib/reviewer-tree-reaper.js";
@@ -786,7 +790,7 @@ import {
 import { ghIssueListGateway, pollIssues, renderIssuesSummary } from "./lib/issues-intake.js";
 import { type EscalationAnswerGateway } from "./lib/escalation-answers.js";
 import { loadManagedRepos, ManagedReposError, type ManagedRepo } from "./lib/managed-repos.js";
-import { mergedHeadTypechecks, type MergedTypecheckPorts } from "./lib/merge-probe.js";
+import { FIX_PUSH_TYPECHECK_STEP, fixPushTypecheckVerdict, mergedHeadTypechecks, type MergedTypecheckPorts } from "./lib/merge-probe.js";
 import { surveyPullRequestBoard, type PullRequestBoard } from "./lib/pr-board.js";
 import {
   captureFeedback,
@@ -2336,6 +2340,8 @@ export async function spawnRmdReviewForFreshTree(
       // The child IS at origin/main, so a self-sync there is a refusal and a wasted fetch.
       env: reviewAdmissionEnv({ ...parentEnv, RMD_SELF_SYNC_DONE: "1", ...(appConfigured ? { GH_TOKEN: "" } : {}) }),
     });
+    // W1-T18794: the review runs in this child, so its memory is that review's own in the daemon's memory.high check.
+    noteReviewLaneChild(child.pid, child);
     const stopPhase = followFreshTreePhase(reviewPhaseFileFor(exitFile), onPhase);
     let entryReport = "";
     (child.stdio[3] as import("node:stream").Readable).on("data", (chunk: Buffer) => {
@@ -6218,10 +6224,11 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
     ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-conflict" });
+  let titleFields: { title_refused?: string } = {};
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
       deps.log("fix.commit_refused", { ...roundFields(), reason });
-      deps.log("fix.done", { ...roundFields(), subtype: "commit_refused" });
+      deps.log("fix.done", { ...roundFields(), ...titleFields, subtype: "commit_refused" });
     }
     return { outcome: "refused" as const, reason, preflight: verdict };
   };
@@ -6254,10 +6261,11 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
       if (markers.status === 0) return refuse(`conflict markers remain: ${markers.out.split("\n")[0]}`);
       if (markers.status !== 1) return refuse(`checking for conflict markers failed: ${markers.error}`);
     }
-    const proposedTitle = /^PR_TITLE:[ \t]*(.+)$/m.exec(report)?.[1];
+    const proposal = proposedPlanTitle(report);
+    titleFields = proposal.fields;
     const proposedAcceptance = /^PR_ACCEPTANCE:[ \t]*\r?\n([\s\S]*?)^END_PR_ACCEPTANCE[ \t]*$/m.exec(report)?.[1];
     const proposedBody = /^PR_BODY:[ \t]*\r?\n([\s\S]*?)^END_PR_BODY[ \t]*$/m.exec(report)?.[1];
-    if (proposedTitle) metadata.title = proposedTitle.trim();
+    if (proposal.title !== undefined) metadata.title = proposal.title;
     if (proposedBody) metadata.body = proposedBody.trimEnd();
     if (proposedAcceptance) {
       const check = acceptanceAuthorTimeCheck(proposedAcceptance);
@@ -6281,7 +6289,7 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
     if (metadata.title !== input.title || metadata.body !== input.body) await deps.updateMetadata(metadata);
     await deps.push(sha);
     deps.log("sweep.plan_round.merged", { pr_number: pr.prNumber, head_sha: pr.headSha, merge_sha: sha, conflicted: unmerged });
-    if (roundId) deps.log("fix.done", { ...roundFields(), subtype: "success", pushed_head_sha: sha });
+    if (roundId) deps.log("fix.done", { ...roundFields(), ...titleFields, subtype: "success", pushed_head_sha: sha });
     return { outcome: "pushed", headSha: sha, preflight: verdict };
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
@@ -6291,10 +6299,14 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
   }
 }
 
-function fixRoundCommitMessage(report: string, subject: string, prTaskId?: string): string {
+function fixRoundCommitMessage(report: string, subject: string, prTaskId?: string, buildTaskId?: string): string {
   // The subject parser omits continuations; keep task trailers for the before-push filing guard.
   const reported = [...report.matchAll(/^Remudero-Task:[ \t]*(\S+)[ \t]*$/gm)];
-  if (prTaskId === undefined) return [subject, ...reported.map(match => match[0])].join("\n\n");
+  if (prTaskId === undefined) {
+    // W1-T18858: a build's own trailer comes last, and once. The reported ones stay for the filing guard.
+    const own = buildTaskId === undefined ? [] : [`Remudero-Task: ${buildTaskId}`];
+    return [subject, ...reported.filter(match => match[1] !== buildTaskId).map(match => match[0]), ...own].join("\n\n");
+  }
   // W1-T14420: the PR's own id is the only Remudero-Task line; a worker-reported id never overrides it, and a message
   // that already carries it (the subject included) gets no second line. The new commit holds it: no amend.
   const line = `Remudero-Task: ${prTaskId}`;
@@ -6308,6 +6320,15 @@ function unusableCommitMessageForm(report: string): string {
   if (subject === undefined) return /COMMIT_MESSAGE[^\w\n]*:/i.test(report) ? "unanchored" : "absent";
   if (subject.length > CONVENTIONAL_LIMITS.headerMaxLength) return "over-length";
   return `invalid:${checkCommitMessage(subject).map((violation) => violation.rule).join(",")}`;
+}
+
+/** The title a plan round's report proposes. It is optional, and preflight refuses the whole round for one that breaks the
+ *  commit rules, so such a title is left out and the pull request keeps the title it has. */
+function proposedPlanTitle(report: string): { title?: string; fields: { title_refused?: string } } {
+  const title = /^PR_TITLE:[ \t]*(.+)$/m.exec(report)?.[1]?.trim();
+  if (!title) return { fields: {} };
+  const rules = checkCommitMessage(title).map((violation) => violation.rule);
+  return rules.length === 0 ? { title, fields: {} } : { fields: { title_refused: rules.join(",") } };
 }
 
 /** W1-T10047: `derivedFixCommit` for a plan round. A check name is CI text, so only its plain characters are kept. */
@@ -6334,10 +6355,11 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-gate" });
   let subjectFields: Record<string, unknown> = {};
+  let titleFields: { title_refused?: string } = {};
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
       deps.log("fix.commit_refused", { ...roundFields(), reason });
-      deps.log("fix.done", { ...roundFields(), ...subjectFields, subtype: "commit_refused" });
+      deps.log("fix.done", { ...roundFields(), ...subjectFields, ...titleFields, subtype: "commit_refused" });
     }
     return { outcome: "refused" as const, reason, preflight: verdict };
   };
@@ -6391,9 +6413,10 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       const prior = git(["diff", "--unified=0", `origin/main...${pr.headSha}`, "--", path]);
       if (untouchedPlanCriterion(diff, prior, path)) return refuse(`plan round changed an untouched criterion in ${path}`);
     }
-    const proposedTitle = /^PR_TITLE:[ \t]*(.+)$/m.exec(report)?.[1];
+    const proposal = proposedPlanTitle(report);
+    titleFields = proposal.fields;
     const proposedAcceptance = /^PR_ACCEPTANCE:[ \t]*\r?\n([\s\S]*?)^END_PR_ACCEPTANCE[ \t]*$/m.exec(report)?.[1];
-    if (proposedTitle) metadata.title = proposedTitle.trim();
+    if (proposal.title !== undefined) metadata.title = proposal.title;
     if (proposedAcceptance) {
       const check = acceptanceAuthorTimeCheck(proposedAcceptance);
       if (!check.ok) return refuse(check.message);
@@ -6418,7 +6441,10 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       const filedTask = taskIdFromRunBranch(pr.headRefName) === input.task.id && namesATask(input.task.id);
       git(["commit", "-m", message, ...(filedTask ? ["-m", `Remudero-Task: ${input.task.id}`] : [])]);
       sha = git(["rev-parse", "HEAD"]).trim();
-    } else if (metadata.title === input.title && metadata.body === input.body) return refuse("the worker changed nothing");
+    } else if (metadata.title === input.title && metadata.body === input.body) {
+      const refusedTitle = titleFields.title_refused;
+      return refuse(`the worker changed nothing${refusedTitle === undefined ? "" : `, and its proposed PR title breaks ${refusedTitle}`}`);
+    }
     const filingRefusal = planFilingFixRoundRefusal(await readPlanFilingFixRoundInput(
       files, pr.headSha, sha, git));
     if (filingRefusal) return refuse(filingRefusal);
@@ -6427,11 +6453,11 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     if (!verdict.ok || verdict.unreadable.length || verdict.timedOut) return refuse((verdict.failures[0] ?? verdict.unreadable[0] ?? verdict.timedOut?.[0])!.firstLine, verdict);
     if (metadata.title !== input.title || metadata.body !== input.body) await deps.updateMetadata(metadata);
     if (sha === pr.headSha) {
-      deps.log("fix.done", { ...roundFields(), subtype: "success" });
+      deps.log("fix.done", { ...roundFields(), ...titleFields, subtype: "success" });
       return { outcome: "metadata-repaired", headSha: sha, preflight: verdict };
     }
     await deps.push(sha);
-    deps.log("fix.done", { ...roundFields(), ...subjectFields, subtype: "success", pushed_head_sha: sha });
+    deps.log("fix.done", { ...roundFields(), ...subjectFields, ...titleFields, subtype: "success", pushed_head_sha: sha });
     return { outcome: "pushed", headSha: sha, preflight: verdict };
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
@@ -8507,7 +8533,8 @@ export function commitGeneratorOutputViaGit(opts: {
       `commitGeneratorOutputViaGit: snapshot.error ${String((e as Error)?.message ?? e)}\n`,
     );
   }
-  git(opts.cwd, ["add", "-A"]);
+  const placeholders = sandboxPlaceholderPaths(opts.cwd, git(opts.cwd, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]));
+  git(opts.cwd, addAllArgs(placeholders));
   if (carried) {
     try {
       // W1-T15824: a carried edit is unstaged again, so the commit holds only what the generator changed.
@@ -8523,7 +8550,7 @@ export function commitGeneratorOutputViaGit(opts: {
       throw resetError;
     }
   }
-  const staged = carried ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
+  const staged = carried || placeholders.size > 0 ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
   if (staged.trim().length === 0) return { sha: "", changed: false };
   try {
     git(opts.cwd, ["commit", "-m", opts.message]);
@@ -9779,7 +9806,7 @@ export function createProbeVerdictCache(): ProbeVerdictCache {
   return createProbeVerdictCacheFromModule();
 }
 
-/** The one cache a daemon's implement lanes share — they run inside the daemon's own process. */
+// W1-T18827: a daemon's builds are processes of their own, so it serves them its one cache on a pipe (lib/probe-verdicts.ts).
 
 
 
@@ -10389,7 +10416,6 @@ const CENSUS_SNAPSHOT_LIST_BOUND = 128 * 1024 * 1024;
  *  limit: every file is read. bound kind: calibrated (MEASURED 2026-12-22: 8 MiB reads core's 173 MB snapshot in 22 reads). */
 const CENSUS_SNAPSHOT_BATCH_BYTES = 8 * 1024 * 1024;
 const COVERAGE_PUSH_CHECK = "pre-push coverage-precheck";
-const MERGED_TYPECHECK_PUSH_CHECK = "merged-tree-typecheck";
 const CENSUS_PUSH_NEVER_BYPASS =
   "Apply the remedy each row names, preferring the code change; record a baseline row only where that row offers\n" +
   "one. Never push with --no-verify or RMD_PREPUSH_GATES=0: the harness retries the push through the hook.";
@@ -10750,16 +10776,18 @@ export function fixRoundLandingFields(landing: FixRoundLanding | undefined, work
 export async function pushFixRound(
   wt: string, branch: string, expectedHeadSha?: string, priorHeadSha?: string,
   deps: Pick<PushRunBranchAsyncOpts, "capture" | "exec"> & { mergedTypecheck?: MergedTypecheckPorts;
+    log?: (step: string, extra?: Record<string, unknown>) => void;
     ownedSessionGuard?: { prHeadSha: string; verifyOwnership: () => Promise<string | undefined> } } = {},
 ): Promise<FixRoundPushReceipt> {
-  // W1-T5658: BOTH fix paths (the run loop's and the sweep's) push through here, so this is the one place a head
-  // that compiles alone but not merged with main is refused before it leaves the worktree.
-  const merged = await mergedHeadTypechecks(wt, deps.mergedTypecheck);
-  if (merged.outcome === "merged_fails") {
-    const text = `${MERGED_TYPECHECK_PUSH_CHECK}: this head compiles alone but NOT merged with origin/main (${merged.mainSha.slice(0, 9)}), ` +
-      `which is the tree CI builds — merge origin/main into the branch and fix the errors:\n${merged.text}`;
-    throw new FixRoundPushError("run-error", { text, censuses: ["merged-tree-typecheck"], offeredBaselines: [] }, text);
+  // W1-T5658: BOTH fix paths (the run loop's and the sweep's) push through here, so this is the one place a head that
+  // does not compile merged with main, or on its own by this round's doing (W1-T13421), is refused before it leaves.
+  const verdict = fixPushTypecheckVerdict(await mergedHeadTypechecks(wt, { ...deps.mergedTypecheck,
+    fixRound: { startSha: priorHeadSha ?? deps.ownedSessionGuard?.prHeadSha, branch } }));
+  if (verdict !== undefined && "refuse" in verdict) {
+    const { check, text } = verdict.refuse;
+    throw new FixRoundPushError("run-error", { text, censuses: [check], offeredBaselines: [] }, text);
   }
+  if (verdict !== undefined) deps.log?.(FIX_PUSH_TYPECHECK_STEP, { site: "rung.fix_push", head_sha: expectedHeadSha, ...verdict.row });
   const capture = deps.capture ?? worktreeGitCaptureAsync(wt);
   // W1-T14234: asked last, after the typecheck above and the pre-push gate inside the push, which can outlast the PR.
   let standDownRefusal: string | undefined;
@@ -11112,8 +11140,8 @@ export async function pushFixRoundPrechecked(
   const refusal = coveragePushRefusal(await coveragePrecheck(wt, ports, COVERAGE_FIX_PUSH_SITE), log, COVERAGE_FIX_PUSH_SITE);
   if (refusal) throw new FixRoundPushError("run-error", refusal, refusal.text);
   try {
-    return guard !== undefined && push === pushFixRound
-      ? await pushFixRound(wt, branch, expectedHeadSha, priorHeadSha, { ownedSessionGuard: guard })
+    return push === pushFixRound
+      ? await pushFixRound(wt, branch, expectedHeadSha, priorHeadSha, { log, ownedSessionGuard: guard })
       : await push(wt, branch, expectedHeadSha, priorHeadSha);
   } catch (error) {
     // A census refusal is the round's own red; only a leased push the remote outran may be re-applied, once.
@@ -18724,14 +18752,14 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
       // allSettled and failure propagation; this callback never replaces that promise.
     });
   };
-  // Every record path this run's ops landing carries bytes for (pin-derived, see `sources`).
-  const opsCarriedPaths = new Set<string>();
-  const opsLanding = planReconcileLanding(target.checkoutDir, () => ({
-    targetRepository: { owner: target.owner, repo: target.repo }, landingOwner: "measurement-cadence", log: deps.log,
+  // One landing per batch, each on its own branch; `carriedPaths` are the records it carries bytes for (pin-derived, see `sources`).
+  const opsLandingOf = (index: number, carriedPaths: ReadonlySet<string>) => planReconcileLanding(target.checkoutDir, () => ({
+    targetRepository: { owner: target.owner, repo: target.repo },
+    landingOwner: index === 0 ? "measurement-cadence" : `measurement-cadence-${index + 1}`, log: deps.log,
     // A candidate based on a newer main must never overwrite it with bytes read from our older pin:
     // W1-T14574 accepts a newer parent only when no commit since the pin touched a carried record.
     // Later main changes are left to the ordinary three-way PR merge and its required gates.
-    planPrPreflight: opsPlanLandingPreflight({ checkoutDir: target.checkoutDir, pin, carriedPaths: opsCarriedPaths, codeRoot: deps.checkoutRoot, log: deps.log }),
+    planPrPreflight: opsPlanLandingPreflight({ checkoutDir: target.checkoutDir, pin, carriedPaths, codeRoot: deps.checkoutRoot, log: deps.log }),
   }), deps.land);
   const opsById = ops.byId;
   return {
@@ -18766,17 +18794,21 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
             for (const rule of blocks) held.push({ taskId: write.taskId, rule });
             return blocks.size === 0;
           });
-          // W1-T14485: cut at the plan review's record bound, so `landed` counts only records that went into the landing.
-          const batch = takePlanReconcileBatch(landable, write => taskPaths.get(write.taskId)!,
-            { files: PLAN_RECONCILE_LANDING_RECORD_LIMIT, bodyChars: PLAN_RECONCILE_LANDING_BODY_BUDGET });
-          const byPath = new Map<string, Set<string>>();
-          for (const write of batch) { const path = taskPaths.get(write.taskId)!; const ids = byPath.get(path) ?? new Set<string>(); ids.add(write.taskId); byPath.set(path, ids); }
-          const inputs = [...byPath].map(([relPath, ids]) => ({ relPath,
-            content: mergedCatalogStatusBytes(sources.get(relPath)!, ids, relPath === "plan/tasks.yaml") }));
-          if (inputs.length) {
-            for (const input of inputs) opsCarriedPaths.add(input.relPath);
-            opsLanding.land(inputs); retainSettlement(opsLanding.settled()); landed += batch.length;
-          }
+          // W1-T14485: cut at the plan review's record bound, so `landed` counts only records that went into a landing. More
+          // tasks merge in a day than one batch holds, so every batch lands now, one after another: they share a checkout.
+          let previous: Promise<void> = Promise.resolve();
+          planReconcileBatches(landable, write => taskPaths.get(write.taskId)!,
+            { files: PLAN_RECONCILE_LANDING_RECORD_LIMIT, bodyChars: PLAN_RECONCILE_LANDING_BODY_BUDGET }).forEach((batch, index) => {
+            const byPath = new Map<string, Set<string>>();
+            for (const write of batch) { const path = taskPaths.get(write.taskId)!; const ids = byPath.get(path) ?? new Set<string>(); ids.add(write.taskId); byPath.set(path, ids); }
+            const inputs = [...byPath].map(([relPath, ids]) => ({ relPath,
+              content: mergedCatalogStatusBytes(sources.get(relPath)!, ids, relPath === "plan/tasks.yaml") }));
+            const landing = opsLandingOf(index, new Set(byPath.keys()));
+            const start = (): Promise<void> => { landing.land(inputs); return landing.settled(); };
+            // A refused batch is reported by settled() and does not stop the ones after it.
+            previous = index === 0 ? start() : previous.then(start, start);
+            retainSettlement(previous); landed += batch.length;
+          });
         } catch (error) {
           // Preserve the original failure for settled(); already-started public work is not discarded.
           retainSettlement(Promise.reject(error));
@@ -18786,7 +18818,7 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
       return { landed, held };
     },
     settled: async () => {
-      const results = await Promise.allSettled([publicInput.settled(), opsLanding.settled(), ...pending]);
+      const results = await Promise.allSettled([publicInput.settled(), ...pending]);
       const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
       if (failure) throw failure.reason;
     },
@@ -28404,6 +28436,11 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         },
         credited: () => new Set(Object.keys(loadCreditStore(join(stateDir, "merge-credit.json")))),
         mergeLog: () => hostWorktreeGitAsync(repoRoot, [...AFTER_CHECK_MERGE_LOG_ARGS], { maxBuffer: 1 << 28 }),
+        handoff: ({ id, raw, origin }) => {
+          if (openIncidentFeedbackOrigins(repoRoot, config.root).has(origin)) return;
+          const staged = stageFeedbackCapture(repoRoot, config.root, { id, raw, origin: origin as FeedbackOrigin });
+          if (staged.error !== undefined) throw new Error(`the incident was not staged: ${staged.error}`);
+        },
       });
       const planAndOps = withDue(async () => {
         try {
@@ -31943,7 +31980,8 @@ export function commitWorkerEdits(
   }
 
   const status = runGit(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
-  const changed = workerChangedPaths(status);
+  const placeholders = sandboxPlaceholderPaths(repoDir, status, declaredPaths);
+  const changed = workerChangedPaths(status).filter((path) => !placeholders.has(path));
   if (changed.length === 0) {
     const existing = declaredPaths.filter((path) => existsSync(join(repoDir, path)));
     const ignored = existing.length === 0 ? [] : runGit([
@@ -32293,8 +32331,6 @@ export function scopeAmendmentFromFixReport(report: string): string | undefined 
  *  two functions can never drift on what "the missing-line refusal" means. */
 const MISSING_COMMIT_MESSAGE_REASON = "no anchored COMMIT_MESSAGE line in the report";
 
-/** The reason a harness commit names when the worker left no edit to commit. */
-export const WORKER_CHANGED_NOTHING_REASON = "the worker changed nothing";
 
 
 
@@ -32314,7 +32350,24 @@ export async function harnessCommitForShellLessWorker(
   input: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0],
   deps: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[1] = {},
 ): Promise<number> {
-  if (!input.harnessOwnsGit || input.commitCount !== 0) return input.commitCount;
+  // A fix round (it names its PR's task) counts from its own start, so a count there is the worker's own commit: leave it.
+  if (!input.harnessOwnsGit || (input.commitCount !== 0 && input.prTaskId !== undefined)) return input.commitCount;
+  // W1-T16762: a branch with earlier commits goes on with them after a refusal, so its row and the operator line say what was left.
+  const prior = input.commitCount === 0 ? {} : { prior_commits: input.commitCount };
+  const refused = (reason: string, undeclared: readonly string[] = [], conflictMarkerFiles?: readonly string[]): number => {
+    input.onRefusal?.(reason, undeclared, conflictMarkerFiles);
+    if (input.commitCount !== 0) input.say(`harness commit refused, and the edits stay uncommitted beside the branch's earlier commits (${input.commitCount}): ${reason}`);
+    return input.commitCount;
+  };
+  if (input.commitCount !== 0) {
+    try {
+      if (!(input.leftEdits ?? (() => worktreeHasUncommittedChanges(input.worktreePath)))()) return input.commitCount;
+    } catch (error) {
+      const reason = `could not read the worktree status for pending edits: ${String((error as Error)?.message ?? error).slice(0, 300)}`;
+      input.log("implement.harness_commit_refused", { reason, ...prior });
+      return refused(reason);
+    }
+  }
   if (input.requireMergeHead && !mergeHeadPresent(worktreeGitRunner(input.worktreePath))) {
     input.log("implement.harness_commit_refused", { reason: MERGE_HEAD_ABSENT_REASON });
     input.onRefusal?.(MERGE_HEAD_ABSENT_REASON, []);
@@ -32327,14 +32380,13 @@ export async function harnessCommitForShellLessWorker(
     const reason = workerLeftEdits(input) ? MISSING_COMMIT_MESSAGE_REASON : WORKER_CHANGED_NOTHING_REASON;
     // W1-T4450: the tail of the report that was parsed, so the next diagnosis has evidence instead
     // of a transcript a later round overwrote.
-    input.log("implement.harness_commit_refused", { reason, report_tail: input.report.slice(-REFUSED_REPORT_TAIL_CHARS) });
-    input.onRefusal?.(reason, []);
-    return input.commitCount;
+    input.log("implement.harness_commit_refused", { reason, report_tail: input.report.slice(-REFUSED_REPORT_TAIL_CHARS), ...prior });
+    return refused(reason);
   }
   const prTaskId = typeof input.prTaskId === "function" ? await input.prTaskId() : input.prTaskId;
   const message = withAssignmentTrailer(
     fixRoundCommitMessage(input.report, wrapLongBodyLines(
-      asked ?? `${input.derivedCommit!.subject}\n\nHarness-derived subject: ${input.derivedCommit!.reason}`), prTaskId),
+      asked ?? `${input.derivedCommit!.subject}\n\nHarness-derived subject: ${input.derivedCommit!.reason}`), prTaskId, input.buildTaskId),
     input.assignmentId,
   );
   const subjectSource = asked === undefined ? "harness-derived" : input.subjectSource ?? "worker-authored";
@@ -32359,15 +32411,12 @@ export async function harnessCommitForShellLessWorker(
     ...(committed.proofMatchedTests?.length ? { proofMatchedTests: committed.proofMatchedTests } : {}),
     ...(ledgerEdit.recorded ? { record_only_steps: ledgerEdit.recorded } : {}),
     ...(ledgerEdit.refused ? { ledger_edit_refused: ledgerEdit.refused } : {}),
-    ...(!committed.committed ? { reason: refusalReason } : {}),
+    ...(!committed.committed ? { reason: refusalReason, ...prior } : {}),
     ...(committed.undeclared.length > 0 ? { undeclared: committed.undeclared } : {}),
     ...(committed.conflictMarkerFiles?.length ? { conflict_marker_files: committed.conflictMarkerFiles } : {}),
     ...aliasRewriteFields(committed.aliasRewrite),
   });
-  if (!committed.committed) {
-    input.onRefusal?.(refusalReason, committed.undeclared, committed.conflictMarkerFiles);
-    return input.commitCount;
-  }
+  if (!committed.committed) return refused(refusalReason, committed.undeclared, committed.conflictMarkerFiles);
   if (committed.sha) input.onCommit?.(committed.sha, committed.undeclared, committed.admittedTestPaths ?? []);
   input.say(`harness committed the worker's edits (${committed.sha?.slice(0, 8)}) — it had no shell of its own`);
   return ahead(input.worktreePath, "origin/main");
@@ -32651,15 +32700,7 @@ export function workerChangedPaths(raw: string): string[] {
   return porcelainChangedPaths(raw);
 }
 
-/** Is `path` inside the declared surface? A declared entry is either the path itself or a
- *  directory prefix of it -- `src/lib/` covers `src/lib/a.ts`, and `src/lib` does NOT cover
- *  `src/libel.ts`, which a bare `startsWith` would wrongly admit. */
-export function pathIsUnderDeclaredSurface(path: string, declaredPaths: readonly string[]): boolean {
-  return declaredPaths.some((declared) => {
-    const d = declared.endsWith("/") ? declared.slice(0, -1) : declared;
-    return path === d || path.startsWith(`${d}/`);
-  });
-}
+export { pathIsUnderDeclaredSurface };
 
 
 function remoteHeadShaFromLsRemote(raw: string, ref: string): string | null {
@@ -44412,7 +44453,7 @@ function commandSyntax(name: string): string {
 // InstallFreshnessDeps consumers below) keeps its import path unchanged. This is a
 // PURE MOVE — the function body and behaviour are byte-identical to the pre-move version.
 import { readPlanShards, reconcilePlan, reconcileShardStatus, revertedRequeues, type RevertedRequeue, type ReconcileSummary } from "./lib/plan-reconcile.js";
-import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, takePlanReconcileBatch } from "./lib/plan-reconcile-batch.js";
+import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, planReconcileBatches } from "./lib/plan-reconcile-batch.js";
 import { stagedInstall, type StagedInstallFailure } from "./lib/staged-install.js";
 import { hashInstallInputs, installHashMarkerPath } from "./lib/install-hash.js";
 import { isTaskShardName } from "./lib/task-shard-name.js";
@@ -45888,6 +45929,7 @@ function runTaskCommandHost(): RunTaskCommandHost {
     runFixRung,
     buildProofAmendmentGitOps,
     buildProofAmendmentWritePorts,
+    buildOpsScopeAmendmentIo,
     prNumberFromRef,
     workerSignal,
     harvestFollowupsFromReport,

@@ -9,13 +9,19 @@
  *
  * ADMISSION is W1-T15448's: measured Claude subscription headroom, which runs out for a comparison before live work. One head is reviewed at a time in a
  * process, so the trial never takes more than one worker's memory from live work.
+ *
+ * W1-T18806: each of the two reviews waits while another green pull request waits for its own ({@link comparisonReviewHold}). It waits
+ * and is not skipped, so how busy an hour is does not decide which heads the trial sees. Only core's daemon starts these reviews:
+ * a daemon scores its own ledger, and no product task enters a trial.
  */
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fixedClock } from "./clock.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
 import { MODEL_TRIAL_REVIEW_STEP } from "./model-trial-reviews.js";
 import { modelTrialActive, readModelTrialResult, readModelTrials, type ModelTrial, type ModelTrialArm } from "./model-trial.js";
+import { comparisonReviewHold } from "./review-precedence.js";
 import { liveShadowPairPorts, postedLiveReviewOf, shadowAttemptIdFor, shadowPairHook, type PostedLiveReview, type ShadowPairPorts, type ShadowReviewOutcome } from "./review-shadow-pairs.js";
 import { comparisonEligibility } from "./worker-provider.js";
 
@@ -36,14 +42,17 @@ export interface ReviewTrialPorts extends Omit<ShadowPairPorts, "attemptId" | "r
   /** The live reviews posted lately, the one being paired among them. */
   postedReviews: () => Promise<Record<string, unknown>[]>;
   trials: () => readonly ModelTrial[];
+  /** W1-T18806: the time between two looks at whether a green pull request still waits. Default a minute. */
+  pause?: () => Promise<unknown>;
 }
 
 /** The sweep builds its effects afresh every poll, so what this process has begun and is waiting to run is kept here. */
 const begun = new Set<string>();
 let queue: Promise<unknown> = Promise.resolve();
 
-/** The registered trials that review pull requests today and are not decided. */
-export function reviewingTrials(stateDir: string, today: string, trials: readonly ModelTrial[] = readModelTrials()): ModelTrial[] {
+/** The registered trials that this repo's daemon reviews for today and that are not decided. */
+export function reviewingTrials(repo: string, stateDir: string, today: string, trials: readonly ModelTrial[] = readModelTrials()): ModelTrial[] {
+  if (repo !== "remudero") return [];
   return trials.filter((trial) => trial.reviews === true && modelTrialActive(trial, readModelTrialResult(stateDir, trial.id), today));
 }
 
@@ -57,7 +66,7 @@ export async function postedReviewsOfLastDay(stateDir: string, nowMs: number): P
   return rows;
 }
 
-/** Both models' reviews of one head, as one row per trial. Returns how many trials took the head. */
+/** Both models' reviews of one head, as one row per trial, and one before it if the pair had to wait. Returns how many trials took the head. */
 export async function pairTrialReviews(pr: { prUrl: string; headSha: string }, ports: ReviewTrialPorts): Promise<number> {
   const key = `${pr.prUrl}\0${pr.headSha}`;
   const trials = ports.trials();
@@ -72,16 +81,30 @@ export async function pairTrialReviews(pr: { prUrl: string; headSha: string }, p
     const startedAt = ports.clock.iso();
     const row = { step: MODEL_TRIAL_REVIEW_STEP, trial_id: trial.id, started_at: startedAt, pr_url: live.prUrl, head_sha: live.headSha,
       share: TRIAL_HEAD_SHARES[live.verdict], live: { provider: live.provider, model: live.model, verdict: live.verdict, criteria: live.criteria } };
+    let waitedMs = 0;
+    let waited = false;
+    const noReviewWaits = async (): Promise<void> => {
+      const sinceMs = ports.clock.now();
+      for (let held = comparisonReviewHold(prNumber, sinceMs); held !== undefined; held = comparisonReviewHold(prNumber, ports.clock.now())) {
+        // One row a pair, at its first wait: a restart that loses the pair leaves this row without a paired one.
+        if (!waited) ports.log({ ...row, outcome: "waiting", at: ports.clock.iso(), reason: held });
+        waited = true;
+        await (ports.pause?.() ?? sleep(60_000, undefined, { ref: false }));
+      }
+      waitedMs += ports.clock.now() - sinceMs;
+    };
+    await noReviewWaits();
     const capacity = await ports.capacity("claude");
     const room = capacity === undefined ? undefined : comparisonEligibility(capacity, ports.reservePercent);
     if (room === undefined || !room.eligible || room.lane !== undefined) {
-      ports.log({ ...row, outcome: "skipped", at: startedAt, reason: room === undefined ? "Claude capacity could not be read" : "no Claude subscription headroom for a comparison beside ordinary work",
+      ports.log({ ...row, outcome: "skipped", at: ports.clock.iso(), waited_ms: waitedMs, reason: room === undefined ? "Claude capacity could not be read" : "no Claude subscription headroom for a comparison beside ordinary work",
         headroom_percent: room?.headroomPercent ?? null });
       continue;
     }
     const order = trialReviewOrder(trial.id, live.headSha);
     const arms: Partial<Record<ModelTrialArm, Record<string, unknown>>> = {};
     for (const arm of order) {
+      await noReviewWaits();
       const model = trial.arms[arm].modelId;
       const attemptId = shadowAttemptIdFor(prNumber);
       const outcome: ShadowReviewOutcome = await ports.runShadow(live, { provider: "claude", model }, attemptId).catch((error: unknown) => ({
@@ -89,7 +112,7 @@ export async function pairTrialReviews(pr: { prUrl: string; headSha: string }, p
       arms[arm] = { model, verdict: outcome.verdict, criteria: outcome.criteria, cost_usd: outcome.costUsd, review_attempt_id: attemptId,
         ...(outcome.reason === undefined ? {} : { reason: outcome.reason }), ...(outcome.headMoved ? { head_moved: true } : {}) };
     }
-    ports.log({ ...row, outcome: "paired", at: ports.clock.iso(), order, arms });
+    ports.log({ ...row, outcome: "paired", at: ports.clock.iso(), waited_ms: waitedMs, order, arms });
     taken += 1;
   }
   return taken;
@@ -104,12 +127,12 @@ export function reviewTrialHook(ports: ReviewTrialPorts): (pr: { prUrl: string; 
 }
 
 /** Everything that follows a settled live review: its shadow on the other provider (W1-T15448), and the registered trials' reviews. */
-export function liveReviewPairHook(wiring: Parameters<typeof liveShadowPairPorts>[0]): (pr: { prUrl: string; headSha: string }) => void {
+export function liveReviewPairHook(wiring: Parameters<typeof liveShadowPairPorts>[0], registered?: readonly ModelTrial[]): (pr: { prUrl: string; headSha: string }) => void {
   const ports = liveShadowPairPorts(wiring);
   const shadow = shadowPairHook(ports);
   const stateDir = dirname(wiring.ledgerPath);
   const trial = reviewTrialHook({ ...ports, postedReviews: () => postedReviewsOfLastDay(stateDir, ports.clock.now()),
-    trials: () => reviewingTrials(stateDir, ports.clock.iso().slice(0, 10)) });
+    trials: () => reviewingTrials(wiring.repo, stateDir, ports.clock.iso().slice(0, 10), registered) });
   return (pr) => {
     shadow(pr);
     trial(pr);

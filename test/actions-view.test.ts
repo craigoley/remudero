@@ -180,7 +180,7 @@ test("unit test: a reconciled row older than the route's window is in neither th
 // Serve reading 2026-12-24 00:11:48Z, just after a planned replacement: four comparisons of actions each found 40 real
 // differences. The view said `ledger-unavailable` for all eight instances, whose stores its thread had not opened yet,
 // and the route said `verified`. The streak went from 67 samples to 0.
-const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0 };
+const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0 };
 
 /** Two projected instances whose projectors are both caught up; `open` says which stores the view's thread has open. */
 function twoInstances(t: TestCtx) {

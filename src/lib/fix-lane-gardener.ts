@@ -14,14 +14,16 @@
  * No fixed threshold gates a draft (operator ruling 2026-10-09, "I hate hard ceilings"): classes are RANKED by price and
  * the machine-filing judge decides whether the top one merits a draft.
  */
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import { fixedClock, systemClock } from "./clock.js";
-import { diffCoverageTargets } from "./diff-coverage-targets.js";
+import { diffCoverageLines, diffCoverageTargets } from "./diff-coverage-targets.js";
 import { checkRunsRestArgs, contentRestArgs } from "./open-prs-rest.js";
 import type { CiFrictionPlanState } from "./ci-friction-gardener.js";
 import type { OwnerSearch } from "./ci-friction-remedy.js";
+import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import type { Escalation } from "./escalate.js";
 import type { GardenerDeps } from "./gardener.js";
 import {
@@ -32,7 +34,7 @@ import {
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import {
-  episodesOf, ladderGardenSpec, ladderOf, ladderOpsReader, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
+  briefCause, episodesOf, ladderGardenSpec, ladderOf, ladderOpsReader, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
   type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type PrOutcome,
 } from "./flow-remedy-gardener.js";
 import type { LedgerRecord } from "./retro.js";
@@ -106,6 +108,8 @@ export type InterventionRead = { ok: true; interventions: readonly OperatorInter
 export interface FixLaneEvidence {
   readHeadSource?: (head: string, file: string) => string | undefined;
   readCoverageLog?: (head: string) => string | undefined;
+  /** W1-T18831: the answer already worked out for one line, null when it names no seam; undefined asks the source. */
+  seamAt?: (head: string, file: string, line: number) => string | null | undefined;
 }
 
 export interface FixLaneSources extends FixLaneEvidence {
@@ -282,11 +286,15 @@ function unseamedCoverage(r: LedgerRecord, sources: FixLaneEvidence): string | u
   if (!parsed || parsed.unlisted > 0 || !parsed.targets.length) return undefined;
   const evidence: string[] = [];
   for (const target of parsed.targets) {
-    const source = sources.readHeadSource?.(r.head_sha, target.file);
-    if (source === undefined) return undefined;
+    let source: string | undefined;
     for (const line of target.lines) {
-      const dependency = missingSeam(source, line);
-      if (dependency === undefined) return undefined;
+      let dependency = sources.seamAt?.(r.head_sha, target.file, line);
+      if (dependency === undefined) {
+        source ??= sources.readHeadSource?.(r.head_sha, target.file);
+        if (source === undefined) return undefined;
+        dependency = missingSeam(source, line) ?? null;
+      }
+      if (dependency === null) return undefined;
       evidence.push(`${target.file}:${line} — ${dependency}: missing injectable seam`);
     }
   }
@@ -306,17 +314,67 @@ export function actionsJobIdOf(check: CheckRunRef): string | undefined {
   return undefined;
 }
 
+/** W1-T18831: what earlier passes worked out per head, beside the ledger. It names no more heads than the ledger does. */
+export const FIX_LANE_EVIDENCE_FILE = "fix-lane-evidence.json";
+interface KeptEvidence {
+  /** The reader that worked the answers out: a changed reader starts over. */
+  reader: string;
+  /** Per head: the failed coverage jobs read once all had finished, and only the lines of their logs that name targets. */
+  logs: Record<string, { jobs: string[]; lines: string }>;
+  /** Per head, per `file:line`: the dependency with no seam, or null. */
+  seams: Record<string, Record<string, string | null>>;
+}
+
+const evidenceReader = (): string => createHash("sha256").update(`${missingSeam}${diffCoverageLines}`).digest("hex").slice(0, 16);
+
+function readKeptEvidence(stateDir: string | undefined): KeptEvidence {
+  const reader = evidenceReader();
+  const text = stateDir === undefined ? undefined : readFileIfExists(join(stateDir, FIX_LANE_EVIDENCE_FILE));
+  if (text !== undefined) {
+    try {
+      const kept = JSON.parse(text) as KeptEvidence;
+      if (kept.reader === reader) return { reader, logs: { ...kept.logs }, seams: { ...kept.seams } };
+    } catch {
+      // deliberate: a torn file is only a cache. Every head is read again, as without one.
+    }
+  }
+  return { reader, logs: {}, seams: {} };
+}
+
+/** GitHub refused or did not answer one read: the head's evidence is unknown, never "no failure". */
+class HeadUnreadError extends RmdError {
+  constructor(readonly answer: unknown, readonly gone: boolean) {
+    super("github", GENERIC_EXIT_CODE, String((answer as Error)?.message ?? answer));
+  }
+}
+
+/** One read, asked again once. A commit, file or log GitHub no longer has is not asked again. */
+async function askTwice<T>(read: () => Promise<T>): Promise<T> {
+  for (let last = false; ; last = true) {
+    try { return await read(); } catch (error) {
+      const gone = /HTTP (404|410|422)\b/.test(String((error as Error)?.message ?? error));
+      if (gone || last) throw new HeadUnreadError(error, gone);
+    }
+  }
+}
+
 /**
  * Reads only the exact-head coverage evidence the ledger rows can consume, off the daemon loop. An unreadable log is
  * missing evidence for that head (ledgered once as `fix-lane.evidence_unreadable`), never a failed pass.
+ * W1-T18831: so is an unreadable check list or source file. Two heads in a row that GitHub did not answer for, or no
+ * head with evidence at all, mean GitHub is not answering, and the pass ends. With a `stateDir` the evidence of each
+ * finished head is kept there, so neither that end nor a restart loses it, and a pass reads only the unfinished heads.
  */
 export async function readFixLaneEvidence(
   sources: Pick<FixLaneSources, "owner" | "repo" | "readHeadSource" | "readCoverageLog">,
   records: readonly LedgerRecord[],
   log?: (step: string, extra?: Record<string, unknown>) => void,
+  stateDir?: string,
 ): Promise<FixLaneEvidence> {
+  const kept = readKeptEvidence(stateDir);
   const logCache = new Map<string, string | undefined>();
   const sourceCache = new Map<string, string | undefined>();
+  let changed = false;
   const readCoverageLog = async (head: string): Promise<string | undefined> => {
     if (logCache.has(head)) return logCache.get(head);
     if (sources.readCoverageLog) {
@@ -324,20 +382,29 @@ export async function readFixLaneEvidence(
       logCache.set(head, injected);
       return injected;
     }
-    const pages = await ghJsonAsync([...checkRunsRestArgs(sources.owner, sources.repo, head), "--paginate", "--slurp"]) as Array<{
-      check_runs: Array<CheckRunRef & { name: string; conclusion: string }>;
+    const known = kept.logs[head];
+    if (known) {
+      logCache.set(head, known.lines);
+      return known.lines;
+    }
+    const pages = await askTwice(() => ghJsonAsync([...checkRunsRestArgs(sources.owner, sources.repo, head), "--paginate", "--slurp"])) as Array<{
+      check_runs: Array<CheckRunRef & { name: string; conclusion: string | null }>;
     }>;
     const checks = pages.flatMap(page => page.check_runs);
     const latest = new Map<string, typeof checks[number]>();
     for (const check of checks) if (check.id > (latest.get(check.name)?.id ?? 0)) latest.set(check.name, check);
-    const logs: string[] = [], unreadable: Array<{ check: string; reason: string }> = [];
-    for (const check of latest.values()) {
-      if (check.conclusion !== "failure" || !isCoverage({ check: check.name })) continue;
+    const coverageChecks = [...latest.values()].filter(check => isCoverage({ check: check.name }));
+    const logs: string[] = [], jobs: string[] = [], unreadable: Array<{ check: string; reason: string }> = [];
+    for (const check of coverageChecks) {
+      if (check.conclusion !== "failure") continue;
       const job = actionsJobIdOf(check);
       if (job === undefined) continue;
       try {
-        logs.push(await ghTextAsync(["api", `repos/${sources.owner}/${sources.repo}/actions/jobs/${job}/logs`]));
+        logs.push(diffCoverageLines(await askTwice(() => ghTextAsync(["api", `repos/${sources.owner}/${sources.repo}/actions/jobs/${job}/logs`]))));
+        jobs.push(job);
       } catch (error) {
+        // A log GitHub no longer has is unknown for good. One it did not answer for may be an outage, which the caller counts.
+        if (!(error instanceof HeadUnreadError && error.gone)) throw error;
         unreadable.push({ check: check.name, reason: String((error as Error)?.message ?? error) });
       }
     }
@@ -347,9 +414,16 @@ export async function readFixLaneEvidence(
       logCache.set(head, undefined);
       return undefined;
     }
-    const joined = logs.join("\n");
-    logCache.set(head, joined);
-    return joined;
+    const lines = logs.join("\n");
+    logCache.set(head, lines);
+    // A check still running can yet fail, so only a head whose coverage checks have all finished is kept: also one whose
+    // failed checks passed when they were run again, which names no job. Without any coverage check, every check counts.
+    const decisive = coverageChecks.length ? coverageChecks : checks;
+    if (decisive.length && decisive.every(check => check.conclusion)) {
+      kept.logs[head] = { jobs, lines };
+      changed = true;
+    }
+    return lines;
   };
   const readHeadSource = async (head: string, file: string): Promise<string | undefined> => {
     const key = `${head}:${file}`;
@@ -359,10 +433,10 @@ export async function readFixLaneEvidence(
       sourceCache.set(key, source);
       return source;
     }
-    let body = await ghJsonAsync(contentRestArgs(sources.owner, sources.repo, file, head)) as { encoding?: string; content?: string; sha?: string };
+    let body = await askTwice(() => ghJsonAsync(contentRestArgs(sources.owner, sources.repo, file, head))) as { encoding?: string; content?: string; sha?: string };
     if (body.encoding === "none" && typeof body.sha === "string" && /^[a-f0-9]{40}$/.test(body.sha)) {
       const sha = body.sha;
-      body = await ghJsonAsync(["api", `repos/${sources.owner}/${sources.repo}/git/blobs/${sha}`]) as typeof body;
+      body = await askTwice(() => ghJsonAsync(["api", `repos/${sources.owner}/${sources.repo}/git/blobs/${sha}`])) as typeof body;
       if (body.sha !== sha) throw new Error(`fix-lane source blob identity mismatch: ${file}@${head}`);
     }
     if (body.encoding !== "base64" || typeof body.content !== "string") throw new Error(`fix-lane source unreadable: ${file}@${head}`);
@@ -370,23 +444,65 @@ export async function readFixLaneEvidence(
     sourceCache.set(key, source);
     return source;
   };
-
-  // Prefetch sequentially through the paced async transport. This makes the returned evidence readers pure cache
-  // lookups, so `defectEventsOf` stays synchronous and cannot spawn `gh` from the daemon's inventory path.
-  for (const row of records) {
-    if (row.step !== "fix.dispatch" || typeof row.head_sha !== "string") continue;
-    const failures = failuresOf(row).filter(isCoverage);
-    if (!failures.length) continue;
+  const readSeams = async (head: string, file: string, lines: readonly number[]): Promise<void> => {
+    if (lines.every(line => kept.seams[head]?.[`${file}:${line}`] !== undefined)) return;
+    const source = await readHeadSource(head, file);
+    if (source === undefined || sources.readHeadSource) return;
+    const answers = kept.seams[head] ??= {};
+    for (const line of lines) answers[`${file}:${line}`] = missingSeam(source, line) ?? null;
+    changed = true;
+  };
+  const readHead = async (head: string, failures: readonly Failure[]): Promise<void> => {
     const tails = failures.flatMap(f => typeof f.logTail === "string" ? [f.logTail] : []);
     if (tails.length !== failures.length) {
-      const read = await readCoverageLog(row.head_sha);
+      const read = await readCoverageLog(head);
       if (read !== undefined) tails.push(read);
     }
     const parsed = diffCoverageTargets(tails.map(tail => tail.replace(/^\d{4}-\d\d-\d\dT\S+ ?/gm, "")));
-    if (!parsed || parsed.unlisted > 0 || !parsed.targets.length) continue;
-    for (const target of parsed.targets) await readHeadSource(row.head_sha, target.file);
+    if (!parsed || parsed.unlisted > 0 || !parsed.targets.length) return;
+    for (const target of parsed.targets) await readSeams(head, target.file, target.lines);
+  };
+  const keep = (): void => {
+    if (!changed || stateDir === undefined) return;
+    writeAtomic(join(stateDir, FIX_LANE_EVIDENCE_FILE), JSON.stringify(kept));
+    changed = false;
+  };
+
+  // Prefetch sequentially through the paced async transport. This makes the returned evidence readers pure cache
+  // lookups, so `defectEventsOf` stays synchronous and cannot spawn `gh` from the daemon's inventory path.
+  const named = new Set<string>(), unread = new Set<string>();
+  let finished = 0, unansweredInARow = 0, lastUnread: HeadUnreadError | undefined;
+  for (const row of records) {
+    if (row.step !== "fix.dispatch" || typeof row.head_sha !== "string") continue;
+    const failures = failuresOf(row).filter(isCoverage), head = row.head_sha;
+    if (!failures.length) continue;
+    named.add(head);
+    if (unread.has(head)) continue;
+    try {
+      await readHead(head, failures);
+      finished++;
+      unansweredInARow = 0;
+    } catch (error) {
+      if (!(error instanceof HeadUnreadError)) throw error;
+      log?.("fix-lane.evidence_unreadable", { head_sha: head, check: failures.map(f => f.check).join(", "), reason: error.message });
+      unread.add(head);
+      if (!error.gone) {
+        lastUnread = error;
+        if (++unansweredInARow >= 2) throw error.answer;
+      }
+    } finally { keep(); }
   }
-  return { readHeadSource: (head, file) => sourceCache.get(`${head}:${file}`), readCoverageLog: head => logCache.get(head) };
+  if (lastUnread && finished === 0) throw lastUnread.answer;
+  for (const part of [kept.logs, kept.seams] as Array<Record<string, unknown>>) {
+    for (const head of Object.keys(part)) if (!named.has(head)) { delete part[head]; changed = true; }
+  }
+  keep();
+  return {
+    readHeadSource: (head, file) => sourceCache.get(`${head}:${file}`),
+    readCoverageLog: head => logCache.get(head),
+    // A failure with one unread file stays unknown: unseamedCoverage needs an answer for every line it names.
+    seamAt: (head, file, line) => kept.seams[head]?.[`${file}:${line}`],
+  };
 }
 
 /** Clusters the fix lane's ledger rows into defect events, each with a normalised class key. */
@@ -918,7 +1034,7 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
     },
     inventoryAsync: async () => {
       const { now, records, plan, readTranscripts } = readInputs((await ops.read())?.plan);
-      const evidence = await readFixLaneEvidence(sources, records, deps.log);
+      const evidence = await readFixLaneEvidence(sources, records, deps.log, deps.stateDir);
       const reads = readsOf(now, records, evidence);
       return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, reads.read, records) }, readTranscripts);
     },
@@ -928,9 +1044,10 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
       const now = clock.now();
       for (const p of inv.priced) {
         const rung = inv.ladder.find(l => l.cause === p.key);
-        deps.log(FIXLANE_REPORT_STEP, { class: p.key, count: inv.episodes.filter(e => e.key === p.key).length, hours: p.hours, prs: p.prs,
+        deps.log(FIXLANE_REPORT_STEP, { class: briefCause(p.key), count: inv.episodes.filter(e => e.key === p.key).length, hours: p.hours, prs: p.prs,
           interventions: read.ok ? (full.interventions.byClass.get(p.key) ?? 0) : null,
-          ...(read.ok ? {} : { interventions_unknown: read.reason }),
+          // The pass's last row carries the whole reason; a class row only says why its count is missing.
+          ...(read.ok ? {} : { interventions_unknown: briefCause(read.reason) }),
           open_remedy: rung && (rung.state === "in_progress" || rung.state === "measuring") ? rung.state : null, remedy_state: rung?.state ?? null });
       }
       for (const row of full.interventions.fresh) deps.log(OPERATOR_INTERVENTION_STEP, interventionLedgerFields(row));

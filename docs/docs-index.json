@@ -1490,6 +1490,12 @@
       "grepHint": "W1-T16553 authoritative record lookup"
     },
     {
+      "path": "docs/forensics/w1-t16831-record-location.md",
+      "title": "W1-T16831 task record location",
+      "summary": "The W1-T16831 task record is in the `craigoley/remudero-ops` catalog, not in this repository's plan.",
+      "grepHint": "W1-T16831 task record location"
+    },
+    {
       "path": "docs/forensics/w1-t16913-authoritative-record.md",
       "title": "W1-T16913 authoritative record and affected run",
       "summary": "The affected run is the W1-T15158 fix run investigated by W1-T16913; the proposal's source run is the later investigation.",
@@ -1706,6 +1712,12 @@
       "grepHint": "W1-T13561 task record"
     },
     {
+      "path": "docs/recon/absent-task-record-pattern.md",
+      "title": "Absent task record: how it is rendered, ledgered and delivered",
+      "summary": "Read at HEAD 404248d0e4. Line numbers are from this worktree and drift; the task text cited",
+      "grepHint": "Absent task record: how it is rendered, ledgered and delivered"
+    },
+    {
       "path": "docs/recon/cash-gpt-6-2-sol-bakeoff.md",
       "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
       "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
@@ -1776,6 +1788,12 @@
       "title": "Kimi-K3.1-Pro canary ruling status",
       "summary": "Checkout observation at `532a509615539537392e323a567d2d4ed4feb93b`; HEAD and the locally",
       "grepHint": "Kimi-K3.1-Pro canary ruling status"
+    },
+    {
+      "path": "docs/recon/ledger-retained-set-census.md",
+      "title": "Ledger retained-set census: step reads the falsifier cannot see",
+      "summary": "A read-only census (W1-T18819) taken at `bda6cd5430`. No source or test file changed.",
+      "grepHint": "Ledger retained-set census: step reads the falsifier cannot see"
     },
     {
       "path": "docs/recon/light-pass-review-admission-order-and-width.md",
@@ -1950,6 +1968,12 @@
       "title": "Ops-catalog task record delivery",
       "summary": "Recon and implement should receive the bound ops contract inline. Recon should use a held-record notice when it has only the task identity.",
       "grepHint": "Ops-catalog task record delivery"
+    },
+    {
+      "path": "docs/recon/w1-t15362-head-vs-main.md",
+      "title": "HEAD vs origin/main rebase measurement",
+      "summary": "Measured after `git fetch origin main`.",
+      "grepHint": "HEAD vs origin/main rebase measurement"
     },
     {
       "path": "docs/recon/w1-t16298-task-record-missing.md",
@@ -2296,7 +2320,7 @@
     {
       "path": "docs/ripgrep-invocation.md",
       "title": "Ripgrep invocation inside task workers",
-      "summary": "Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default; the empty root .ripgreprc has no effect.",
+      "summary": "Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default, and ripgrep never finds a .ripgreprc by name.",
       "grepHint": "Ripgrep invocation inside task workers"
     },
     {

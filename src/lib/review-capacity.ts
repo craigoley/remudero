@@ -190,6 +190,8 @@ export interface ReviewCapacityEvidence {
   localCpuWorkers: number;
   /** W1-T17816 — localCpuWorkers less the reviews the width already holds: what the budget and lane bound added to it. */
   workersBesideWidth: number;
+  /** The worker count this decision was held to ({@link reviewWorkerBudget}). */
+  workerBudget: number;
   healthySamples: number;
   memAvailableMib?: number;
   cpuPsiSomeAvg10Pct?: number;
@@ -353,6 +355,17 @@ export function cpuPressureTier(
   return { tier: "calm", calm: true };
 }
 
+/** How many workers may run before the count alone costs a review its lane. The policy row is one worker per core, but most
+ *  workers wait on a model. The lane governor's learned CPU bound is what this host was measured to carry, so it lifts the
+ *  row; it never lowers it, because a bound below the row already sheds through the CPU verdict. No bound: the row. */
+export function reviewWorkerBudget(
+  policy: Pick<ReviewCapacityPolicy, "hostWorkerBudget">,
+  observation: Pick<ReviewCapacityObservation, "laneCpuBound">,
+): number {
+  const row = Math.trunc(policy.hostWorkerBudget);
+  return finite(observation.laneCpuBound) ? Math.max(row, Math.trunc(observation.laneCpuBound)) : row;
+}
+
 /** How many CPU readings the noise band looks back over. */
 const CPU_READING_HISTORY = 16;
 
@@ -391,7 +404,8 @@ export function selectAdaptiveReviewWidth(
   const localWorkers = localCpuWorkers(observation);
   const besideWidth = workersBesideWidth(observation);
   const readingNow = finite(observation.cpuPsiFullAvg10Pct) ? observation.cpuPsiFullAvg10Pct : undefined;
-  const pressureSource = reviewPressureSource(observation, policy.hostWorkerBudget);
+  const workerBudget = reviewWorkerBudget(policy, observation);
+  const pressureSource = reviewPressureSource(observation, workerBudget);
   const settleMs = finite(observation.settlements.cpuPhaseMs) && observation.settlements.cpuPhaseMs > 0
     ? observation.settlements.cpuPhaseMs
     : policy.telemetryCadenceMs;
@@ -451,7 +465,7 @@ export function selectAdaptiveReviewWidth(
     observation.hostCpuCount > 0 && observation.hostLoad1 - observation.reviewCpuChildren > observation.hostCpuCount;
   const restoreBase = (): void => {
     if (!(psiCalm || notReviewsCpu) || effectiveWidth >= baseWidth) return;
-    const room = Math.trunc(policy.hostWorkerBudget) - Math.max(0, Math.trunc(besideWidth));
+    const room = workerBudget - Math.max(0, Math.trunc(besideWidth));
     effectiveWidth = Math.max(effectiveWidth, Math.min(baseWidth, room));
   };
 
@@ -463,7 +477,7 @@ export function selectAdaptiveReviewWidth(
     suspended = undefined; // the source changed, the lane's own CPU share rose, or the pressure ended
   }
   const band = cpuNoiseBand(cpuReadings, (shed?.atMs ?? observation.nowMs) - settleMs);
-  const roomNow = Math.trunc(policy.hostWorkerBudget) - Math.max(0, Math.trunc(besideWidth));
+  const roomNow = workerBudget - Math.max(0, Math.trunc(besideWidth));
   if (shed && shed.effect === "pending" && shareKnown && readingNow !== undefined && observation.nowMs - shed.atMs >= settleMs) {
     if (shed.reading - readingNow > band) {
       shed.effect = "effective";
@@ -553,7 +567,7 @@ export function selectAdaptiveReviewWidth(
     healthySamples = 0;
     lastHealthySampleAtMs = undefined;
     reason = "review-latency-expanded";
-  } else if (besideWidth + effectiveWidth > policy.hostWorkerBudget) {
+  } else if (besideWidth + effectiveWidth > workerBudget) {
     directPressure("host-worker-budget");
   } else {
     // W1-T2987 — THE TWO TELEMETRY SOURCES ARE SEPARATE, BECAUSE THEIR ABSENCES MEAN DIFFERENT
@@ -611,7 +625,7 @@ export function selectAdaptiveReviewWidth(
       healthySamples = 0;
       lastHealthySampleAtMs = undefined;
       reason = "backlog-not-sustained";
-    } else if (besideWidth + Math.min(maxWidth, effectiveWidth + 1) > policy.hostWorkerBudget) {
+    } else if (besideWidth + Math.min(maxWidth, effectiveWidth + 1) > workerBudget) {
       restoreBase();
       healthySamples = 0;
       lastHealthySampleAtMs = undefined;
@@ -672,6 +686,7 @@ export function selectAdaptiveReviewWidth(
     activeWorkers: Math.max(0, Math.trunc(observation.activeWorkers)),
     localCpuWorkers: Math.max(0, Math.trunc(localWorkers)),
     workersBesideWidth: Math.max(0, Math.trunc(besideWidth)),
+    workerBudget,
     healthySamples,
     ...(finite(observation.memAvailableMib) ? { memAvailableMib: observation.memAvailableMib } : {}),
     ...(finite(observation.cpuPsiSomeAvg10Pct) ? { cpuPsiSomeAvg10Pct: observation.cpuPsiSomeAvg10Pct } : {}),
@@ -1166,6 +1181,7 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
       // W1-T11129 — the CPU verdict's two learned inputs, so a shed or hold is auditable from its own row.
       cpu_weight_share: observation.cpuWeightShare ?? null,
       lane_cpu_bound: observation.laneCpuBound ?? null,
+      worker_budget: result.decision.evidence.workerBudget,
       // Which host readings were non-finite. Empty whenever telemetry was complete.
       telemetry_absent: result.decision.evidence.absentHostReadings,
       provider_fresh: result.decision.evidence.providerFresh,
@@ -1289,21 +1305,27 @@ export interface ReviewMemoryHighCharge {
   measuredMib?: number;
   /** The candidate's learned peak, MiB. */
   candidateMib: number;
+  /** W1-T18794: this daemon runs nothing, no review and no other worker, whose end could free room. */
+  nothingRunning?: boolean;
 }
 
-export type ReviewMemoryHighVerdict = { admit: true; why: "fits" | "unbounded" | "unread" } | { admit: false; reason: string };
+export type ReviewMemoryHighVerdict = { admit: true; why: "fits" | "unbounded" | "unread" | "nothing-to-wait-for" } | { admit: false; reason: string };
 
 /**
  * W1-T15116 — admit the next review only while the daemon cgroup's working set, plus this pass's admitted reviews'
  * charge, plus the candidate, stays at or under memory.high. No count, width or time bound: room admits every
  * candidate (INVARIANT room-still-admits). `unbounded` and `unread` admit as before this task, and say which they were;
  * the memory-pressure and memory-reserve sheds of the width above are untouched. Pure.
+ * W1-T18794: a review that does not fit waits for running work to end. With none running nothing would ever free the room,
+ * so it is admitted, as the host's memory admission does for the same reason ("nothing-to-wait-for"). That admission still
+ * holds each process the review starts under observed pressure, and the container's memory.max still bounds the review.
  */
 export function reviewMemoryHighVerdict(reading: DaemonCgroupMemoryReading, charge: ReviewMemoryHighCharge): ReviewMemoryHighVerdict {
   if (reading.kind === "unbounded") return { admit: true, why: "unbounded" };
   if (reading.kind === "unread") return { admit: true, why: "unread" };
   const projected = reading.workingSetMib + charge.admittedChargeMib + charge.candidateMib;
   if (projected <= reading.highMib) return { admit: true, why: "fits" };
+  if (charge.nothingRunning === true && charge.admitted === 0) return { admit: true, why: "nothing-to-wait-for" };
   const mib = (n: number): string => `${Math.round(n)} MiB`;
   return {
     admit: false,

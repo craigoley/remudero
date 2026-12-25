@@ -787,6 +787,11 @@ export interface LedgerUnionStreamIO {
   readFileSync?: (path: string) => Buffer;
 }
 
+/** W1-T18832: V8 refuses a Set's or Map's 16,777,217th entry with this RangeError. */
+export function isCollectionLimit(error: unknown): boolean {
+  return error instanceof RangeError && (error.message === "Set maximum size exceeded" || error.message === "Map maximum size exceeded");
+}
+
 const realLedgerUnionStreamIO: LedgerUnionStreamIO = {
   readdirSync: (dir) => nodeReaddirSync(dir),
   existsSync: (path) => nodeExistsSync(path),
@@ -1011,6 +1016,8 @@ export async function* openLedgerUnion(
     } catch (error) {
       if (exact?.isError(error)) throw error;
       if (opts.signal?.aborted) throw opts.signal.reason ?? error;
+      // W1-T18832: a full Set or Map is the reader's limit, not this file's fault; every later file would fail the same way.
+      if (isCollectionLimit(error)) throw error;
       // deliberate: an unreadable file costs that file, not the stream; resolveLedgerUnion refuses for audits.
       archiveUnread = true;
     } finally {
@@ -1125,10 +1132,36 @@ export async function auditLedgerUnion(
   };
 }
 
+/** Every matching row of the ledger as an array. An archive that compaction moves away during the read is not unread:
+ *  the read lists the files again and starts over. */
 export async function readLedgerUnionRecords(
   stateDir: string,
   opts: OpenLedgerUnionOptions = {},
 ): Promise<Array<Record<string, unknown>>> {
+  // A caller that is told about rows or files as they stream, or that fixed its own file list, cannot take a second pass.
+  if (UNREPEATABLE_READ_OPTIONS.some((name) => opts[name] !== undefined)) return collectLedgerUnion(stateDir, opts);
+  for (;;) {
+    const archives: string[] = [], live: string[] = [], directories: Array<[string, unknown]> = [];
+    const rows = await collectLedgerUnion(stateDir, { ...opts, onUnreadArchive: (path) => archives.push(path),
+      onUnreadLive: (path) => live.push(path), onUnreadDirectory: (path, error) => directories.push([path, error]) });
+    // Compaction merges old archives into one and moves the originals away, so a file listed before it is gone when a
+    // long read reaches it, and its rows are in a file this pass did not list. Each pass lists the files anew, and
+    // compaction only ever lowers their number, so the passes end. A file still listed is reported as before.
+    if (archives.length > 0) {
+      const listed = new Set(listedLedgerFiles(stateDir, realLedgerUnionStreamIO).rotations.map((entry) => entry.path));
+      if (archives.some((path) => !listed.has(path))) continue;
+    }
+    for (const path of archives) opts.onUnreadArchive?.(path);
+    for (const path of live) opts.onUnreadLive?.(path);
+    for (const [path, error] of directories) opts.onUnreadDirectory?.(path, error);
+    return rows;
+  }
+}
+
+const UNREPEATABLE_READ_OPTIONS = ["corpusSnapshot", "onAcceptedRecord", "onSourceRead", "onLiveRead", "onMalformedRow", "onOversizedRow",
+  "onColdExcluded", "exactDedupe", "stopAfterRotation"] as const satisfies ReadonlyArray<keyof OpenLedgerUnionOptions>;
+
+async function collectLedgerUnion(stateDir: string, opts: OpenLedgerUnionOptions): Promise<Array<Record<string, unknown>>> {
   const rows: Array<Record<string, unknown>> = [];
   for await (const row of openLedgerUnion(stateDir, opts)) rows.push(row);
   return rows;

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 
 /** One entry of `git status --porcelain -z`: its two status letters, its path, and a rename's or copy's source path. */
@@ -31,4 +31,42 @@ export function stagedDeletionPaths(raw: string, dir: string): Set<string> {
   return new Set(porcelainStatusEntries(raw)
     .flatMap(({ code, path, source }) => code === "D " ? [path] : code[0] === "R" && source !== undefined ? [source] : [])
     .filter((path) => !existsSync(join(dir, path))));
+}
+
+/** Is `path` inside the declared surface? A declared entry is either the path itself or a
+ *  directory prefix of it -- `src/lib/` covers `src/lib/a.ts`, and `src/lib` does NOT cover
+ *  `src/libel.ts`, which a bare `startsWith` would wrongly admit. */
+export function pathIsUnderDeclaredSurface(path: string, declaredPaths: readonly string[]): boolean {
+  return declaredPaths.some((declared) => {
+    const d = declared.endsWith("/") ? declared.slice(0, -1) : declared;
+    return path === d || path.startsWith(`${d}/`);
+  });
+}
+
+/** The reason a harness commit names when the worker left no edit to commit. */
+export const WORKER_CHANGED_NOTHING_REASON = "the worker changed nothing";
+
+/** The root names an agent's sandbox write-protects. When one does not exist, the sandbox makes an empty file there so
+ *  that it has something to mount over, and takes it away when the command ends. */
+const SANDBOX_PLACEHOLDER_ROOT_NAMES: ReadonlySet<string> = new Set([
+  ".bash_profile", ".bashrc", ".gitconfig", ".gitmodules", ".idea", ".mcp.json", ".profile", ".ripgreprc", ".vscode",
+  ".zprofile", ".zshrc",
+]);
+
+/** W1-T18810: the untracked, empty files that an agent's sandbox left in `dir`, which no commit may take. A restart ends a
+ *  worker in the middle of a command, so they were still there: wild-trails #276 and remudero-console #2836 each committed
+ *  22 of them. A name the task declared, a file with any content and a tracked file are never placeholders. */
+export function sandboxPlaceholderPaths(dir: string, rawStatus: string, declaredPaths: readonly string[] = []): Set<string> {
+  return new Set(porcelainStatusEntries(rawStatus)
+    .filter(({ code, path }) => code === "??" && (SANDBOX_PLACEHOLDER_ROOT_NAMES.has(path) || /^\.claude\/[^/]+$/.test(path)) && !pathIsUnderDeclaredSurface(path, declaredPaths))
+    .map(({ path }) => path)
+    .filter((path) => {
+      const stat = lstatSync(join(dir, path), { throwIfNoEntry: false });
+      return stat === undefined || (!stat.isDirectory() && !stat.isSymbolicLink() && stat.size === 0);
+    }));
+}
+
+/** `git add -A` for the whole worktree, without `placeholders`. */
+export function addAllArgs(placeholders: ReadonlySet<string>): string[] {
+  return placeholders.size === 0 ? ["add", "-A"] : ["add", "-A", "--", ".", ...[...placeholders].map((path) => `:(exclude,literal)${path}`)];
 }

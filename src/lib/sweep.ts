@@ -3,6 +3,8 @@ import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
 import { envelope as wrapUntrusted } from "./untrusted-envelope.js";
 import { onlyDurationTailStops } from "./reviewer-duration-tail.js";
+import { closeRepairTurn, openRepeatReviewHold, repeatReviewEndedRow, repeatReviewHeldRow, repeatReviewHold,
+  type RepairLaneView } from "./repeat-review-hold.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
@@ -340,7 +342,7 @@ import {
 import {
   buildHeldForHostMemorySince, flushLateSharedHostMemoryPass, flushSharedHostMemoryPass, openSharedHostMemoryPass, type SharedHostMemoryPass,
 } from "./lane-governor.js";
-import { BUILD_HOLD_MAX_READING_AGE_MS, fixChildPrecedenceHold, recordChildAdmissionReading, recordReviewStarted, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
+import { BUILD_HOLD_MAX_READING_AGE_MS, fixChildPrecedenceHold, recordChildAdmissionReading, recordReviewMemoryHold, recordReviewStarted, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
 import {
   capacityDecisionText,
   publishReviewDemand,
@@ -5575,7 +5577,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             ghJsonForBuild(["api", "-X", "PATCH", `repos/${owner}/${repo}/pulls/${pr.prNumber}`,
               "-f", `title=${metadata.title}`, "-f", `body=${metadata.body}`]);
           },
-          log,
+          // W1-T16520: this round's worker spawns in `worktreePath` (`spawn`, above), so its fix.done names it.
+          log: (step, extra) => log(step, step === "fix.done" ? { ...extra, worktree_path: worktreePath } : extra),
         };
         return await runPlanScopedFixRound({ pr: { ...pr, headRefName: live.head.ref, ciFailures }, task, worktreePath,
           title: live.title, body: live.body, runId, admission: config.contributorAdmission,
@@ -19719,7 +19722,7 @@ function judgedFailure(row: Record<string, unknown>): boolean {
 
 type ReviewerCodeRequeueDecision = { admit: boolean; reason: string };
 type ReviewerCodeRequeue = { reason: string } & (
-  { kind: "waiting" | "already-pending" } |
+  { kind: "waiting" | "already-pending" | "held" } |
   { kind: "queued"; postPending: () => Promise<ReviewerCodeRequeueDecision> }
 );
 
@@ -19734,7 +19737,9 @@ async function reviewerCodeRequeue(
   pr: OpenPrView,
   lines: Array<Record<string, unknown>>,
   advance: ReviewerCodeAdvance,
-  at: { ledgerPath: string; runId: string; ts: string; append: (path: string, line: LedgerLine) => void; actionHold?: string },
+  at: { ledgerPath: string; runId: string; ts: string; append: (path: string, line: LedgerLine) => void; actionHold?: string;
+    /** W1-T18830: set only for a head whose failure the repair lane owns. */
+    repairLane?: RepairLaneView & { turns: Set<string> } },
 ): Promise<ReviewerCodeRequeue | undefined> {
   const taskId = reviewOutcomeTaskIdFor(pr);
   let delivered: Record<string, unknown> | undefined;
@@ -19756,10 +19761,12 @@ async function reviewerCodeRequeue(
     return undefined;
   }
   const codeSha = delivered.reviewer_code_sha;
-  if (!requeued) {
-    const code = await advance.judge(codeSha);
-    const incomplete = !isFullReviewerCodeSha(codeSha);
-    if (code.status !== "stale" && !incomplete) return undefined;
+  const incomplete = !isFullReviewerCodeSha(codeSha);
+  const code = requeued ? undefined : await advance.judge(codeSha);
+  if (code !== undefined && code.status !== "stale" && !incomplete) return undefined;
+  const held = repeatHeldForRepair(pr, lines, delivered, at);
+  if (held !== undefined) return held;
+  if (code !== undefined) {
     const row = {
       ts: at.ts, run_id: at.runId, task_id: taskId, step: REVIEW_REQUEUED_STEP, reason: REVIEWER_CODE_ADVANCED,
       pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest,
@@ -19767,6 +19774,8 @@ async function reviewerCodeRequeue(
       judged_reviewer_code_sha: incomplete ? null : codeSha, reviewer_code_freshness: incomplete ? "incomplete" : code.status,
       ...(code.status === "stale" ? { origin_main_sha: code.originMainSha, changed_paths: code.changedPaths } : {}),
       delivered_run_id: delivered.run_id, delivered_state: delivered.state,
+      // W1-T18830: tells a repeat whose repair had its turn from one a review-only pass found first.
+      ...(at.repairLane === undefined ? {} : { repair_admitted: at.repairLane.admits }),
     };
     at.append(at.ledgerPath, row);
     lines.push(row);
@@ -19776,6 +19785,24 @@ async function reviewerCodeRequeue(
   if (pr.reviewState === "pending") return { kind: "already-pending", reason: `${judged} — one fresh review of this head (W1-T11847)` };
   if (at.actionHold !== undefined) return { kind: "waiting", reason: reviewerCodeRequeueWait(judged, at.actionHold) };
   return { kind: "queued", reason: judged, postPending: () => postReviewerCodeRequeuePending(pr, advance, judged) };
+}
+
+/** W1-T18830: the repeat review of a failed commit waits while its repair is queued or running, and gives the repair lane the
+ *  first turn. Nothing is requeued meanwhile, so the failure stays showing and the repair starts on it. */
+function repeatHeldForRepair(pr: OpenPrView, lines: Array<Record<string, unknown>>, delivered: Record<string, unknown>,
+  at: Parameters<typeof reviewerCodeRequeue>[3]): ReviewerCodeRequeue | undefined {
+  if (at.repairLane === undefined || pr.reviewState !== "failure" || !judgedFailure(delivered)) return undefined;
+  const fixTaskId = fixLedgerTaskIdFor(pr);
+  const subject = { fixKey: `${fixTaskId}@${pr.headSha}`, fixTaskId, prNumber: pr.prNumber, headSha: pr.headSha, delivered };
+  const hold = repeatReviewHold(subject, at.repairLane, lines, at.repairLane.turns);
+  if (hold === undefined) return undefined;
+  const open = openRepeatReviewHold(pr.prNumber, lines);
+  if (open?.head_sha !== pr.headSha || open.delivered_run_id !== delivered.run_id) {
+    const row = { ts: at.ts, run_id: at.runId, task_id: reviewOutcomeTaskIdFor(pr), ...repeatReviewHeldRow(subject, hold) };
+    at.append(at.ledgerPath, row);
+    lines.push(row);
+  }
+  return { kind: "held", reason: hold.reason };
 }
 
 async function postReviewerCodeRequeuePending(pr: OpenPrView, advance: ReviewerCodeAdvance,
@@ -25185,13 +25212,14 @@ interface DetachedFixClaim {
  *  still registered: a claim nobody ran by then is held by nobody, whether a throw (a ledger read, an admission
  *  check) skipped its release or a new claim site never wrote one, and it would otherwise read as a duplicate key
  *  to every later pass on the head in this process. Per pass, so a concurrent or nested pass's claims are its own. */
-interface FixClaimScope { open: Map<string, () => void> }
+interface FixClaimScope { open: Map<string, () => void>; repairTurns: Set<string> }
 
 function settleFixClaimScope(scope: FixClaimScope, log: SweepDeps["log"]): void {
   for (const [fixKey, release] of [...scope.open]) {
     release();
     log?.("sweep.fix.claim_released_at_pass_end", { fix_key: fixKey });
   }
+  for (const fixKey of [...scope.repairTurns]) closeRepairTurn(fixKey, scope.repairTurns);
 }
 
 interface DetachedSweepActionRegistration {
@@ -25775,6 +25803,14 @@ function fixChildHolder(fixKey: string, nowMs: number, child: RegisteredChildWor
     reason: `duplicate fix-dispatch key (${fixKey}) is held by fix run child ${child.runId}, running for ${Math.floor(ageMs / 1000)}s`,
     fields: { in_flight_action: "fix-child", in_flight_run_id: child.runId, in_flight_age_ms: ageMs },
   };
+}
+
+/** W1-T18830: why a repair of this exact head is queued or running in this process. Never read from the ledger: a repair that died
+ *  with an earlier process holds nothing. */
+function liveFixOfHead(pr: OpenPrView, nowMs: number): string | undefined {
+  const fixKey = `${fixLedgerTaskIdFor(pr)}@${pr.headSha}`;
+  const holder = detachedFixHolder(fixKey, nowMs) ?? fixChildHolder(fixKey, nowMs, registeredFixChild(fixKey));
+  return holder?.reason ?? (inFlightFixKeys.has(fixKey) ? `a fix dispatch of ${pr.headSha.slice(0, 7)} is being started` : undefined);
 }
 
 function refreshChildReviewPhase(work: RegisteredChildWork): void {
@@ -28918,7 +28954,7 @@ export async function runSweep(
   // The caller's deps object is passed on as it is (a caller may change a seam on it while the pass runs).
   const outerPass = sweepDeps.sharedMemoryPass;
   const memoryPass = outerPass ?? openSharedHostMemoryPass(sweepDeps.now ? sweepDeps.now() : systemClock.now());
-  const fixClaims: FixClaimScope = { open: new Map() };
+  const fixClaims: FixClaimScope = { open: new Map(), repairTurns: new Set() };
   try {
     return await runSweepPinned(openPrs, sweepDeps, policy, memoryPass, fixClaims);
   } finally {
@@ -32309,13 +32345,30 @@ async function runSweepPinned(
     }
     // W1-T13535: a required check that is red already blocks the merge and belongs to the fix lane; a reviewer-code requeue
     // here replaced its blocked-fixable disposition with a wait while the red went unowned.
-    const codeAdvance = deps.reviewerCodeAdvance && !deps.dryRun && REVIEWER_CODE_REQUEUE_DISPOSITIONS.has(disposition) &&
+    const repeatHold = deps.reviewerCodeAdvance && !deps.dryRun ? openRepeatReviewHold(pr.prNumber, ledgerLines) : undefined;
+    const endRepeatHold = (outcome: "new-commit" | "run"): void => {
+      if (repeatHold === undefined) return;
+      const row = { ts: clockFromMillisFn(() => now).iso(), run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(pr),
+        ...repeatReviewEndedRow(repeatHold, outcome, now, outcome === "new-commit" ? pr.headSha : undefined) };
+      appendLine(deps.ledgerPath, row);
+      ledgerLines.push(row);
+    };
+    if (repeatHold !== undefined && repeatHold.head_sha !== pr.headSha) endRepeatHold("new-commit");
+    // The repair rounds a repeat waited for can end by escalating. The repeat still runs then, as it did before it waited.
+    const heldRepeatDue = repeatHold?.head_sha === pr.headSha &&
+      (disposition === "blocked-ambiguous" || disposition === "refused-escalate");
+    const codeAdvance = deps.reviewerCodeAdvance && !deps.dryRun &&
+      (REVIEWER_CODE_REQUEUE_DISPOSITIONS.has(disposition) || heldRepeatDue) &&
       !(disposition === "blocked-fixable" && isBlockedCi(pr)) &&
       (pr.checksState === "green" || pr.checksState === "pending") ? await reviewerCodeRequeue(pr, ledgerLines, deps.reviewerCodeAdvance,
       { ledgerPath: deps.ledgerPath, runId: deps.runId, ts: clockFromMillisFn(() => now).iso(), append: appendLine,
         actionHold: deps.actionable?.("post-review", pr) === false
-          ? deps.standDownReasonFor?.("post-review") ?? "post-review deferred by this pass" : undefined }) : undefined;
-    if (codeAdvance !== undefined) {
+          ? deps.standDownReasonFor?.("post-review") ?? "post-review deferred by this pass" : undefined,
+        ...(disposition === "blocked-fixable" || heldRepeatDue ? { repairLane: { live: () => liveFixOfHead(pr, deps.now?.() ?? systemClock.now()),
+          admits: disposition === "blocked-fixable" && (deps.actionable?.("blocked-fixable", pr) ?? true), turns: fixClaims.repairTurns } } : {}) }) : undefined;
+    // W1-T18830: a held repeat leaves the failure to the repair lane, so the disposition stands.
+    if (codeAdvance !== undefined && codeAdvance.kind !== "held") {
+      if (codeAdvance.kind === "queued" && repeatHold?.head_sha === pr.headSha) endRepeatHold("run");
       if (codeAdvance.kind !== "waiting") prior.reviewDelivered.delete(reviewOutcomeKeyForPr(pr));
       disposition = codeAdvance.kind === "waiting" ? "wait" : "post-review";
       reason = codeAdvance.reason;
@@ -36542,6 +36595,7 @@ async function runSweepPinned(
         contradictory_interval_ms: state.interval, contradictory_next_row_at: state.next };
       contradictoryCheckpoint = state;
     }
+    closeRepairTurn(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`, fixClaims.repairTurns);
     let fixHolder = refusedFixHolder;
     if (fixHolder === undefined && !acted && (disposition === "blocked-fixable" || disposition === "conflicted" || disposition === "mergeable")) {
       const fixKey = `${fixLedgerTaskIdFor(pr)}@${pr.headSha}`;
@@ -36626,14 +36680,20 @@ async function runSweepPinned(
   // child joins that same PR@head entry with its launched pid, and that pid's own tree RSS is what is read. A review
   // that runs in this process is read by the processes it started (W1-T18465).
   const memoryHigh = deps.reviewMemoryHigh ?? productionReviewMemoryHighReaders(deps);
-  const reviewMemoryHighHold = (): string | undefined => {
+  const reviewMemoryHighHold = (pr: OpenPrView): string | undefined => {
     if (memoryHigh === undefined) return undefined;
     const estimateMib = memoryHigh.estimateMib();
     const admittedPids = inFlightFullReviewPids();
     const known = admittedPids.flat();
     const charge = reviewAdmissionCharge(admittedPids, estimateMib, known.length === 0 ? [] : memoryHigh.residents(known));
     const verdict = reviewMemoryHighVerdict(memoryHigh.read(), { admitted: admittedPids.length,
-      admittedChargeMib: charge.chargeMib, measured: charge.measured, measuredMib: charge.measuredMib, candidateMib: estimateMib });
+      admittedChargeMib: charge.chargeMib, measured: charge.measured, measuredMib: charge.measuredMib, candidateMib: estimateMib,
+      // Every kind of review counts here, a plan review and one hosted in its own child as well: each ends and frees its room.
+      nothingRunning: inFlightReviewCount() + childWorkCount("review") === 0 && sweepActiveWorkerCount(deps) === 0 });
+    const atMs = deps.now?.() ?? systemClock.now();
+    const greenSinceMs = Date.parse(pr.checksGreenSince ?? fullQueuedAt(pr) ?? pr.createdAt ?? "");
+    recordReviewMemoryHold(verdict.admit ? undefined
+      : { prNumber: pr.prNumber, sinceMs: Number.isFinite(greenSinceMs) ? greenSinceMs : atMs, atMs });
     return verdict.admit ? undefined : verdict.reason;
   };
 
@@ -36667,7 +36727,7 @@ async function runSweepPinned(
     const job = lane.jobs[index];
     if (job === undefined) return undefined;
     if (job.mode.kind === "full-review") {
-      const held = reviewMemoryHighHold();
+      const held = reviewMemoryHighHold(job.pr);
       if (held !== undefined) {
         closeAdmissions(held);
         return undefined;

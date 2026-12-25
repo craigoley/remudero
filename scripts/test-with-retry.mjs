@@ -329,6 +329,8 @@ export function coverageRetryInvocation(cmd, args, failedFiles, env = process.en
   // key, so a deleted key still hands an enclosing coverage run's directory to the retry.
   const retryEnv = { ...env, NODE_V8_COVERAGE: "" };
   delete retryEnv[COVERAGE_HANG_MANIFEST_ENV];
+  // As for the first attempt: a retried test that runs a copy of this wrapper would otherwise inherit it.
+  delete retryEnv[COVERAGE_PACKED_ENV];
   return { cmd, args: [...withTapReporter(cmd, retained), ...failedFiles], env: retryEnv };
 }
 

@@ -101,6 +101,7 @@ export type LintCheck =
   | "proof-unit-test-base-wrapper"
   | "proof-test-only-discrimination"
   | "new-shard-rule-suite"
+  | "rule-suite-precheck-scope"
   | "human-only-report"
   | "shard-shape"
   | "unminted-task-id"
@@ -868,6 +869,25 @@ export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintVio
     });
   });
   return violations;
+}
+
+/** W1-T18828: what a proof starts with for remudero-ops' ops-gate (its PROOF_PREFIXES): the one copy core reads. */
+export const PLAN_GATE_PROOF_PREFIXES = ["unit test:", "grep:"] as const;
+
+/** Whether the plan PR's gate reads `proof` as executable: it starts, letter for letter, with one of the two prefixes. */
+export const hasPlanGateProofPrefix = (proof: string): boolean => PLAN_GATE_PROOF_PREFIXES.some((prefix) => proof.startsWith(prefix));
+
+/** W1-T18828 — a proof this linter can run and the plan PR's gate refuses. {@link parseWhitelistedProof} runs prose that names
+ *  one test file; ops-gate reads the prefix alone, so two machine filings went red (ops #6704 and #7489) and #7489 held two
+ *  good records back with it. Only the checks that run before a plan PR opens ask this; a filed record is not judged again. */
+export function planGateProofViolations(task: Task): LintViolation[] {
+  return (task.acceptance ?? []).flatMap((criterion, i): LintViolation[] => {
+    const proof = criterion.proof ?? "";
+    if (criterion.satisfied_by || isDemonstrationProof(proof) || hasPlanGateProofPrefix(proof) || !parseWhitelistedProof(proof)) return [];
+    return [{ check: "proof-dialect", severity: "block", message:
+      `criterion ${i + 1} ("${(criterion.claim ?? "").slice(0, 60)}") proof "${proof.trim().slice(0, 80)}" does not start with ` +
+      "`unit test:` or `grep:`, so the plan PR's gate refuses it: rewrite as `unit test: <path-or-test-title>` or `grep: <pattern> in <path>`" }];
+  });
 }
 
 // ── PROOF-RESOLVABILITY (W1-T101 — a dialect prefix is a promise) ───────────
@@ -2154,6 +2174,14 @@ export function humanOnlyReportViolations(task: Task, opts: LintOpts = {}): Lint
   ];
 }
 
+/** The task's prose, and the header a suite it files will carry: the design promises that future header,
+ *  so only a reasoned `@not-a-rule-suite` marker is used as it. */
+function plannedSuiteProse(task: Task): { prose: string; header: string } {
+  const prose = [task.rationale, task.note, task.prompt, (task as Task & { design?: string }).design].join("\n");
+  const marker = prose.match(/@not-a-rule-suite[ \t]*:[ \t]*\S[^\r\n]*/)?.[0];
+  return { prose, header: marker ? `// ${marker}` : "" };
+}
+
 export function newShardRuleSuiteViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   const isNew = opts.riskTransition
     ? opts.riskTransition.baseTask === undefined
@@ -2163,12 +2191,8 @@ export function newShardRuleSuiteViolations(task: Task, opts: LintOpts = {}): Li
   if (!isNew) return [];
   const proofs = (task.acceptance ?? []).map((c) => c.proof ?? "").filter((p) => /^\s*`?unit test:/i.test(p));
   const named = [...(task.files ?? []), ...proofs.flatMap((p) => p.match(/test\/[^\s"'`,;()]+\.test\.ts/g) ?? [])];
-  const prose = [task.rationale, task.note, task.prompt, (task as Task & { design?: string }).design].join("\n");
-  // The design promises a future header; use only a reasoned marker as that header.
-  const marker = prose.match(/@not-a-rule-suite[ \t]*:[ \t]*\S[^\r\n]*/)?.[0];
-  const paths = [...new Set(named)].filter(
-    (p) => isRuleSuitePath(p, marker ? `// ${marker}` : "") && !opts.pathExistsAtBase?.(p),
-  );
+  const { prose, header } = plannedSuiteProse(task);
+  const paths = [...new Set(named)].filter((p) => isRuleSuitePath(p, header) && !opts.pathExistsAtBase?.(p));
   if (paths.length === 0) return [];
   const parityRow = (p: string): boolean =>
     (task.files ?? []).includes("scripts/census-precheck.mjs") &&
@@ -2186,6 +2210,32 @@ export function newShardRuleSuiteViolations(task: Task, opts: LintOpts = {}): Li
         "(test/rules/, census roster, or census/ratchet/baseline basename) and every-ci-census-is-asked-before-the-push refuses with no " +
         "parity row — for a legacy name match rename the slug or declare `@not-a-rule-suite: <reason>` in the design; otherwise list " +
         "scripts/census-precheck.mjs in files and name the test's basename beside PRECHECK_PARITY",
+    },
+  ];
+}
+
+// ── RULE-SUITE-PRECHECK-SCOPE (W1-T17563 — the check above never reads an amended record) ──
+// WARN; PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS promotes a finding a plan-only change introduces to BLOCK.
+
+/** A record whose `files:` adds a rule suite but leaves out scripts/census-precheck.mjs cannot write the
+ *  suite's parity row. The base lint of an edited record carries only `moduleExists`, so that is the
+ *  fallback: a finding the record already had then reads as inherited, not as this edit's own. */
+export function ruleSuitePrecheckScopeViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
+  const exists = opts.pathExistsAtBase ?? opts.moduleExists;
+  const files = task.files ?? [];
+  if (!exists || files.includes("scripts/census-precheck.mjs")) return [];
+  const { header } = plannedSuiteProse(task);
+  const paths = files.filter((p) => isRuleSuitePath(p, header) && !exists(p));
+  if (paths.length === 0) return [];
+  return [
+    {
+      check: "rule-suite-precheck-scope",
+      severity: "warn",
+      message:
+        `task ${task.id} adds the CI rule suite ${paths.join(", ")} without scripts/census-precheck.mjs in files:, so its ` +
+        "build cannot write the parity row every-ci-census-is-asked-before-the-push requires. Add " +
+        "scripts/census-precheck.mjs to files:, or place the suite where `rmd test-place` puts it outside test/rules/ " +
+        "(a census, ratchet or baseline basename must be renamed too)",
     },
   ];
 }
@@ -2445,8 +2495,12 @@ function afterCheckMissingViolations(task: Task): LintViolation[] {
   // The author gate lints a record built from its own fields only, which may hold no title.
   const words = (task.title ?? "").match(/(?<![\w./-])[a-z][a-z0-9_:-]*(?:\.[a-z0-9_:-]*[a-z0-9_])*\.[a-z0-9_:-]+[a-z0-9_](?![\w/(-])/g) ?? [];
   const step = words.find((word) => !FILE_OR_SITE_WORD.test(word));
-  return step === undefined ? [] : [{ check: "after-check-missing", severity: "warn",
+  if (step !== undefined) return [{ check: "after-check-missing", severity: "warn",
     message: `task ${task.id}'s title names ${step}; if that is a ledger step this work should make rarer, add after_check: {step: ${step}}` }];
+  const inWords = [task.design, task.rationale, task.note].some((text) => /\bAFTER-CHECK\b|\bEFFECT,? measured after\b/.test(text ?? ""));
+  return !inWords ? [] : [{ check: "after-check-missing", severity: "warn",
+    message: `task ${task.id} describes its after-check in words, which nothing reads. If a ledger row shows it, add ` +
+      "after_check: {step: <rows that should become rarer>}, or after_check: {step: <rows the new behaviour writes>, appears_when: {step: <rows that show it had a chance to>}}" }];
 }
 
 /** W1-T12715: a needs_input block holds a queued task until its question is answered, so it must ask something. */
@@ -3810,6 +3864,7 @@ export const PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS: ReadonlySet<LintCheck> = new 
   "proof-test-only-discrimination",
   "invariant-unguarded",
   "guards-only",
+  "rule-suite-precheck-scope",
 ]);
 
 /** W1-T4700 (#7608): verify in the enum, a known repo, criteria unless human. WARN; promoted above when introduced. */
@@ -4103,6 +4158,7 @@ const BUILD_VERIFICATION_CHECKS = new Set<LintCheck>([
   "proof-base-discrimination",
   "proof-unit-test-base-wrapper",
   "proof-test-only-discrimination",
+  "rule-suite-precheck-scope",
   "shared-proof",
   "unbound-criterion",
 ]);
@@ -4342,6 +4398,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...proofUnitTestBaseWrapperViolations(task, opts));
   violations.push(...proofTestOnlyDiscriminationViolations(task));
   violations.push(...newShardRuleSuiteViolations(task, opts));
+  violations.push(...ruleSuitePrecheckScopeViolations(task, opts));
   violations.push(...humanOnlyReportViolations(task, opts));
   violations.push(...postMergeAmendmentViolations(task, opts));
   violations.push(...blockedDispositionViolations(task, opts));

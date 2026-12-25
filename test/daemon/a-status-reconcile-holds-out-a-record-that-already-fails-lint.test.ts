@@ -140,7 +140,8 @@ test("W1-T14968 criterion 2: clean ops records land in the same ordered batches 
 
   const batches: Array<Array<{ relPath: string; content: string }>> = [];
   const api = opsApi(origin);
-  for (const drift of [52, 2, 0]) {
+  // One run lands both batches; the next finds nothing left.
+  for (const drift of [52, 0]) {
     const input = await buildPlanReconcileProductionInput({
       checkoutRoot: publicRepo.dir,
       stateDir,
