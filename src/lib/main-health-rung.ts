@@ -6,6 +6,9 @@ import {
   type OpenIssue,
 } from "./escalate.js";
 import { prFilesRestArgs, rollupForAsync, type GhApiFetcher } from "./open-prs-rest.js";
+import { daemonMayPark, starvationSettler } from "./escalation-catalogue.js";
+import { confirmEscalation, ESCALATION_CONFIRMATION_PENDING_STEP, heldNoticeReason, noteEpisode, readMainHealthEpisodes,
+  type EpisodeHistory, type EscalationConfirmation } from "./escalation-debounce.js";
 import { appendLedger } from "./ledger.js";
 import { dirname } from "node:path";
 import { ledgerLineDigests, ledgerRowsFor, type LedgerRotationLineStore } from "./ledger-union.js";
@@ -1637,6 +1640,36 @@ export function buildMainHealthRung(
   let defaultBranch: string | undefined;
   let escalatedSignature: string | undefined;
   let resolvedSignature: string | undefined;
+  /** W1-T4069: the red whose page waits, and main's past episodes, read once and then kept by this process. */
+  let heldSignature: string | undefined;
+  let episodes: EpisodeHistory | undefined;
+  const holdsPages = !daemonMayPark(owner, repo);
+  /** Undefined confirms at once, so a daemon that may park, or an unreadable history, holds no page and no close. */
+  const readEpisodes = async (): Promise<EpisodeHistory | undefined> => {
+    if (!holdsPages) return undefined;
+    try {
+      episodes ??= await readMainHealthEpisodes(deps.ledgerPath);
+    } catch (error) {
+      deps.log("main.health.error", { source: "episode_history", error: String((error as Error)?.message ?? error) });
+    }
+    return episodes;
+  };
+  const logPending = (verdict: EscalationConfirmation, extra: Record<string, unknown> = {}): void =>
+    deps.log(ESCALATION_CONFIRMATION_PENDING_STEP, { ...verdict, ...extra });
+  const confirmRed = (history: EpisodeHistory | undefined, nowMs: number): EscalationConfirmation =>
+    confirmEscalation("main-health", { edge: "open", sinceMs: history?.openedAtMs ?? nowMs, nowMs, history });
+  const closeNotice = async (url: string, comment: string): Promise<boolean> => {
+    try {
+      if (!deps.issues.closeWithComment) throw new Error("issue gateway cannot close issues");
+      await deps.issues.closeWithComment(url, comment);
+      return true;
+    } catch (error) {
+      deps.log("main.health.error", { source: "notice_close", issue_url: url, error: String((error as Error)?.message ?? error) });
+      return false;
+    }
+  };
+  const settleStarvation = starvationSettler({ owner, repo, ledgerPath: deps.ledgerPath, runId: deps.runId, issues: deps.issues,
+    now: deps.now ?? Date.now, log: deps.log });
   let lastSuccessfulObservationAtMs: number | undefined;
   let inFlight: Promise<void> | undefined;
   const localProbes = new Set<string>();
@@ -3303,6 +3336,21 @@ export function buildMainHealthRung(
         resolvedSignature = undefined;
         withheldNote = undefined;
         const signature = `${sha}:${[...observation.failingChecks].sort().join(",")}`;
+        const history = await readEpisodes();
+        if (history?.clearedAtMs !== undefined) {
+          // The green did not last: the same episode goes on, in the issue it already has.
+          noteEpisode(history, "reopened", startedAtMs);
+          logPending(confirmRed(history, startedAtMs), { reopened_at_ms: startedAtMs });
+        }
+        if (signature === heldSignature) {
+          const verdict = confirmRed(history, startedAtMs);
+          if (!verdict.confirmed) {
+            logPending(verdict);
+            lastSuccessfulObservationAtMs = startedAtMs;
+            return;
+          }
+          heldSignature = undefined;
+        }
         if (signature === escalatedSignature) {
           lastSuccessfulObservationAtMs = startedAtMs;
           return;
@@ -3437,18 +3485,34 @@ export function buildMainHealthRung(
           return;
         }
         if (withheldNote) observation = { ...observation, reason: `${observation.reason}; ${withheldNote}` };
-        const issueUrl = await tryEscalateAsync(escalationFor(observation, branch, metLookup?.met), {
-          issues: deps.issues,
-          ledgerPath: deps.ledgerPath,
-          runId: deps.runId,
-        });
+        const escalation = escalationFor(observation, branch, metLookup?.met);
+        const issueDeps = { issues: deps.issues, ledgerPath: deps.ledgerPath, runId: deps.runId };
+        if (history) noteEpisode(history, "opened", startedAtMs);
+        const verdict = confirmRed(history, startedAtMs);
+        if (history && history.pagedAtMs === undefined && !verdict.confirmed) {
+          history.noticeUrl ??= await tryEscalateAsync(escalation, { ...issueDeps, heldNotice: heldNoticeReason(verdict) });
+          heldSignature = signature;
+          logPending(verdict, { notice_url: history.noticeUrl });
+          lastSuccessfulObservationAtMs = startedAtMs;
+          return;
+        }
+        const issueUrl = await tryEscalateAsync(escalation, issueDeps);
         if (issueUrl) {
           escalatedSignature = signature;
+          let noticeClosed: boolean | undefined;
+          if (history) {
+            noteEpisode(history, "paged", startedAtMs);
+            if (history.noticeUrl) {
+              noticeClosed = await closeNotice(history.noticeUrl, `This red outlasted most past episodes, so it is now a page: ${issueUrl}.`);
+              if (noticeClosed) history.noticeUrl = undefined;
+            }
+          }
           deps.log("main.health.escalated", {
             branch,
             sha,
             failing_checks: observation.failingChecks,
             issue_url: issueUrl,
+            ...(noticeClosed === undefined ? {} : { notice_closed: noticeClosed }),
             ...(metLookup?.met ? metPrFields(metLookup) : {}),
           });
         }
@@ -3457,6 +3521,7 @@ export function buildMainHealthRung(
       }
 
       escalatedSignature = undefined;
+      heldSignature = undefined;
       repairedSignature = undefined;
       if (deps.repair && inheritedRepairs && (observation.state !== "green" || inheritedRepairs.failing.size > 0)) {
         await repairInheritedReds(deps.repair, observation, sha, branch, inheritedRepairs);
@@ -3478,13 +3543,30 @@ export function buildMainHealthRung(
       if (!deps.issues.listOpen || !deps.issues.closeWithComment) {
         throw new Error("main-health resolution requires issue list and close support");
       }
-      const open = (await deps.issues.listOpen(NEEDS_HUMAN_LABEL)).filter(isMainHealthIssue);
-      for (const issue of open) {
+      const history = await readEpisodes();
+      if (history?.openedAtMs !== undefined) {
+        noteEpisode(history, "cleared", startedAtMs);
+        const verdict = confirmEscalation("main-health", { edge: "close", sinceMs: history.clearedAtMs!, nowMs: startedAtMs, history });
+        if (!verdict.confirmed) {
+          // This green is not remembered as resolved, so every later observation judges the close again.
+          logPending(verdict);
+          lastSuccessfulObservationAtMs = startedAtMs;
+          return;
+        }
+      }
+      const open = (await deps.issues.listOpen(NEEDS_HUMAN_LABEL)).filter(isMainHealthIssue).map((issue) => issue.url);
+      if (history?.noticeUrl) open.push(history.noticeUrl);
+      for (const url of open) {
         await deps.issues.closeWithComment(
-          issue.url,
+          url,
           `Resolved automatically: default branch \`${branch}\` at \`${sha}\` now has genuine passing check evidence. ${observation.reason}`,
         );
-        deps.log("main.health.resolved", { branch, sha, issue_url: issue.url });
+        deps.log("main.health.resolved", { branch, sha, issue_url: url });
+      }
+      if (history?.openedAtMs !== undefined) {
+        // An episode whose issue is already gone still ends in the ledger, or the next process would think it open.
+        if (open.length === 0) deps.log("main.health.resolved", { branch, sha, issue_url: null });
+        noteEpisode(history, "ended", startedAtMs);
       }
       resolvedSignature = signature;
       lastSuccessfulObservationAtMs = startedAtMs;
@@ -3493,7 +3575,7 @@ export function buildMainHealthRung(
     }
   };
 
-  return () => {
+  const observeWhenDue = (): Promise<void> => {
     const startedAtMs = now();
     if (
       lastSuccessfulObservationAtMs !== undefined &&
@@ -3509,6 +3591,10 @@ export function buildMainHealthRung(
       if (inFlight === started) inFlight = undefined;
     });
     return started;
+  };
+  // The starvation step runs on every call, whatever main's own read does: it is what files a page the daemon's hook held.
+  return async () => {
+    await Promise.all([observeWhenDue(), settleStarvation()]);
   };
 }
 
