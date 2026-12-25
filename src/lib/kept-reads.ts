@@ -34,6 +34,12 @@ const READERS: ReadonlySet<string> = new Set([
   "validatedPlan", "validate", "readMergedPlan", "readMergedPlanReusingParses", "quarantineDuplicates",
   "mergePlanBlobs", "mergePlanBlobsReusingParses", "mergePlanBlobsQuarantiningDuplicates", "loadPlan", "loadPlanAtRef", "loadPlanAtRefAsync", "loadPlanReusingParses",
   "loadPlanQuarantiningDuplicates", "loadPlanKeepingUnseenDependencies", "reloadPlanKeepingUnseenDependencies",
+  "mergeParsedPlanBlobs", "mergeQuarantining", "loadPlanFromYaml", "loadPlanForLayout",
+  // Loaders in other modules that hand the plan on as they got it.
+  "loadTargetPlanQuarantiningDuplicates", "loadTargetPlanForReload", "loadTargetPlanOrEmptyWhenAbsent", "loadDaemonPlan",
+  "load", // `loadDaemonPlan`'s own default loader, a name that says nothing of a caller
+  "adopt", "planAtRevisionAsync", "strictPlanOf", "reloadPlanRevisionAsync",
+  "syncedPlanFromBlobs", "syncPlanFromOrigin", "syncPlanFromOriginAsync", "syncPlanOrRefuse", "syncPlanOrRefuseAsync",
 ]);
 
 type Frame = Pick<NodeJS.CallSite, "getFileName" | "getFunctionName">;

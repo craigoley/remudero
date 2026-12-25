@@ -90,7 +90,7 @@ import { appendLedger, markDaemonProcessActor } from "../../lib/ledger.js";
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "../../lib/clock.js";
 import { getHeapStatistics } from "node:v8";
 import { sweepInflightLocksWithReceipts } from "../../lib/benchmark-run.js";
-import { bookRecordReadsWith, ledgerMemoHolders, readLedgerUnionRawLinesAsync, readLedgerUnionRawLinesSync, readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
+import { bookRecordReadsWith, ledgerMemoHolders, readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
 import { runsBundled } from "../../lib/child-entry-argv.js";
 import { installOwnBundleStackMap } from "../../lib/bundle-stack-map.js";
 import { childMeasurementCadenceSpawn, childWipeTestCadenceSpawn, measurementCadenceChildRunner, wipeTestCadenceChildRunner } from "../../lib/measurement-cadence.js";

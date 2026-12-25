@@ -7,19 +7,21 @@
  */
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import type { Config } from "#src/lib/config.js";
 import { createPlanCopyBook, daemonHolderSource, type DaemonMemoryHolder } from "#src/lib/daemon-memory-census.js";
+import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent } from "#src/lib/drain.js";
 import { enterKeptRead, keptLedgerReads, keptReads, readCaller } from "#src/lib/kept-reads.js";
 import { bookRecordReadsWith, readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
 import { readReleaseLedgerLines } from "#src/lib/operator-release.js";
-import { loadPlan } from "#src/lib/plan.js";
+import { loadPlan, loadPlanForLayout, loadPlanQuarantiningDuplicates, loadPlanReusingParses, PlanBlobCache } from "#src/lib/plan.js";
+import { resolveRepoLayout } from "#src/lib/repo-layout.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { makeTempDir } from "#src/lib/tmp.js";
-import { daemonCommand } from "#test/helpers/run-task-test.js";
+import { daemonCommand, loadDaemonPlan } from "#test/helpers/run-task-test.js";
 
 const ROWS = Array.from({ length: 50 }, (_, i) => JSON.stringify({ ts: "2026-12-04T08:00:00.000Z", step: "a.row", i }));
 const TEXT_BYTES = ROWS.join("\n").length + 1;
@@ -108,7 +110,7 @@ test("W1-T18932: a plan a waiting function still holds is counted with the plan 
   assert.equal(holder("plan-copies")?.entries, 0);
 });
 
-test("W1-T18932: a caller is the first named function outside the shared readers", () => {
+test("W1-T18932: a caller is the first named function outside the shared readers", (t) => {
   const frame = (fn: string | null, file = "/app/run-task.mjs") => ({ getFunctionName: () => fn, getFileName: () => file });
   assert.equal(readCaller([frame("readMergedPlan"), frame("loadPlan"), frame("openPrViewSteps"), frame("runDaemon")]), "openPrViewSteps");
   assert.equal(readCaller([frame("readLedgerLines2"), frame("runStepsAsync2")]), "runStepsAsync", "a bundle's number is not part of the name");
@@ -116,6 +118,29 @@ test("W1-T18932: a caller is the first named function outside the shared readers
   assert.equal(readCaller([frame(null), frame("loadPlanAtRefAsync"), frame("processTicksAndRejections", "node:internal/process/task_queues")]),
     "loadPlanAtRefAsync", "a reader that went on after a wait names itself");
   assert.equal(readCaller([]), "unknown");
+  // Every loader that hands its plan on as it got it, asked for real.
+  const { plan } = stateDir(t);
+  const layout = { ...resolveRepoLayout(dirname(dirname(plan))), planMonolith: plan, planDir: dirname(plan) };
+  const loaders: Record<string, () => object> = {
+    loadPlan: () => loadPlan(plan),
+    loadPlanForLayout: () => loadPlanForLayout(layout),
+    loadPlanReusingParses: () => loadPlanReusingParses(plan, new PlanBlobCache()),
+    loadPlanQuarantiningDuplicates: () => loadPlanQuarantiningDuplicates(plan),
+    loadTargetPlanForReload: () => loadTargetPlanForReload(plan, "remudero"),
+    loadTargetPlanOrEmptyWhenAbsent: () => loadTargetPlanOrEmptyWhenAbsent(plan, "remudero", () => {}),
+    loadDaemonPlan: () => loadDaemonPlan(plan, () => {}, () => ""),
+  };
+  for (const [loader, load] of Object.entries(loaders)) {
+    const before = new Set(keptReads("plan-read").map((read) => read.target));
+    function asksForThePlan(): object {
+      const got = load();
+      return got;
+    }
+    const held = asksForThePlan();
+    const callers = keptReads("plan-read").filter((read) => !before.has(read.target)).map((read) => read.caller);
+    assert.ok(held);
+    assert.deepEqual([...new Set(callers)], ["asksForThePlan"], `${loader} is a reader, not the caller`);
+  }
 });
 
 test("W1-T18932: the daemon's own census lists the reads its process still holds", async (t) => {
