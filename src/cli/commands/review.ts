@@ -21,7 +21,7 @@ import {
 import { feedbackEntryRepoPath, instanceStateDir } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
@@ -920,7 +920,47 @@ export async function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHo
 
 /** What {@link reappendLostReviewPosted} found: THIS run's `review.posted` row in the ledger the arm
  *  gate reads, a row it had to re-append, or a ledger it could not re-read (nothing appended). */
-export type ReviewPostedRecheck = "present" | "reappended" | "unreadable";
+export type ReviewPostedRecheck = "present" | "reappended" | "unreadable" | "append_failed";
+
+/** W1-T15940: what {@link tailSafeAppend} made of one multi-row append. */
+export type TailSafeAppendResult = { ok: true } | { ok: false; error: string; restored: boolean };
+
+/** W1-T15940: run `write` (one or more ledger appends) and, if it throws, put the ledger back to the exact bytes it held
+ *  before — a partial write (ENOSPC mid-row) must not leave a torn tail for the next row to be swallowed by. The restore
+ *  only truncates the SAME file (inode) at or past the recorded size; a replaced or shrunk ledger is left alone and
+ *  reported as `restored: false`. `truncate` is a seam for the restore's own failure arm. */
+export function tailSafeAppend(ledgerPath: string, write: () => void,
+  truncate: (path: string, size: number) => void = truncateSync): TailSafeAppendResult {
+  let before: { size: number; ino: number } | undefined;
+  try {
+    const st = statSync(ledgerPath);
+    before = { size: st.size, ino: st.ino };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ok: false, error: `could not stat the ledger before the re-append: ${String((e as Error)?.message ?? e)}`, restored: false };
+    }
+  }
+  try {
+    write();
+    return { ok: true };
+  } catch (writeError) {
+    const error = String((writeError as Error)?.message ?? writeError);
+    try {
+      if (before === undefined) {
+        rmSync(ledgerPath, { force: true });
+        return { ok: false, error, restored: true };
+      }
+      const now = statSync(ledgerPath);
+      if (now.ino !== before.ino || now.size < before.size) {
+        return { ok: false, error: `${error}; the ledger was replaced, so the tail was not restored`, restored: false };
+      }
+      if (now.size > before.size) truncate(ledgerPath, before.size);
+      return { ok: false, error, restored: true };
+    } catch (restoreError) {
+      return { ok: false, error: `${error}; restoring the ledger tail failed: ${String((restoreError as Error)?.message ?? restoreError)}`, restored: false };
+    }
+  }
+}
 
 /** W1-T5516 — re-read the ledger for THIS run's `review.posted` (run, head, decision digest) and
  *  re-append `row` plus a `review.posted_reappended` row when it is gone, so a row lost by any cause
@@ -937,6 +977,7 @@ export function reappendLostReviewPosted(
     say: (msg: string) => void;
   },
   readLines: (path: string) => ReadonlyArray<Record<string, unknown>> = readLedgerLines,
+  appendTailSafe: (ledgerPath: string, write: () => void) => TailSafeAppendResult = tailSafeAppend,
 ): ReviewPostedRecheck {
   let lines: ReadonlyArray<Record<string, unknown>>;
   try {
@@ -954,13 +995,21 @@ export function reappendLostReviewPosted(
       l.review_decision_digest === ctx.decisionDigest,
   );
   if (present) return "present";
-  ctx.log("review.posted", ctx.row);
-  ctx.log("review.posted_reappended", {
-    head_sha: ctx.headSha,
-    pr_url: ctx.prUrl,
-    review_decision_digest: ctx.decisionDigest,
-    reason: "this run's review.posted row was not in the ledger the arm gate reads",
+  // W1-T15940: both rows land or neither does; a failed write is its own outcome, never a re-append.
+  const appended = appendTailSafe(ctx.ledgerPath, () => {
+    ctx.log("review.posted", ctx.row);
+    ctx.log("review.posted_reappended", {
+      head_sha: ctx.headSha,
+      pr_url: ctx.prUrl,
+      review_decision_digest: ctx.decisionDigest,
+      reason: "this run's review.posted row was not in the ledger the arm gate reads",
+    });
   });
+  if (!appended.ok) {
+    ctx.say(`remudero-review: re-appending review.posted for ${ctx.headSha.slice(0, 7)} failed (${appended.error}); ` +
+      `${appended.restored ? "the ledger tail was restored" : "the ledger tail could not be restored"} — the arm gate fails closed (W1-T15940)`);
+    return "append_failed";
+  }
   ctx.say(`remudero-review: review.posted for ${ctx.headSha.slice(0, 7)} was missing from the ledger — re-appended (W1-T5516)`);
   return "reappended";
 }
