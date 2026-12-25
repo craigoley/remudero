@@ -413,11 +413,17 @@ test("W1-T15207 criterion 4: both commit ownership modes refuse the dodge and te
     if (NEEDS_DESIGN_REPORTS[kind]) {
       assert.ok(refusals.length >= 2, `${kind}: ${refusals.length}`);
       assert.ok(run.rows.some((row) => row.step === "fix.needs_design_routed"), kind);
-    } else if (kind.endsWith("-generator")) {
+    } else if (kind === "harness-generator") {
       // The generator's own commit carries the refused change on top (git add -A takes a dirty one): never pushed.
       assert.equal(run.generatorCommits.length, 1, kind);
       const held = refusals.filter((row) => row.site === "rung.generator_fix");
       assert.deepEqual(held.map((row) => [row.head_sha, row.reason]), [[run.generatorCommits[0], expected]], kind);
+    } else if (kind === "worker-generator") {
+      // W1-T15822: the worker's refused commit is unpushed, so the generator stands down and commits nothing on it.
+      assert.deepEqual(run.generatorCommits, [], kind);
+      const stoodDown = run.rows.filter((row) => row.step === "fix.generator_fix_refused");
+      assert.deepEqual([...new Set(stoodDown.map((row) => row.reason))], ["the worktree HEAD is not the PR head"], kind);
+      assert.equal(refusals.length, 2, kind);
     } else assert.equal(refusals.length, 2, kind);
     for (const refusal of refusals.slice(0, 2)) assert.equal(refusal.reason, expected, kind);
     assert.ok(run.prompts[1]?.includes(expected), kind);

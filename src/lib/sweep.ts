@@ -8466,7 +8466,8 @@ function producerProvedOwnerDead(
   pr: Pick<SweepPrView, "reviewPendingOwnerDead" | "reviewPendingOwnerGone" | "reviewPendingOwnerPidProven">,
 ): boolean {
   return pr.reviewPendingOwnerPidProven === true || (pr.reviewPendingOwnerDead === true &&
-    (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead"));
+    (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead" ||
+      pr.reviewPendingOwnerGone === "owner-ended"));
 }
 
 /** W1-T14035 — the alongside-CI row's release of a pending claim: GitHub reads pending and the view producer's own process
@@ -8888,7 +8889,8 @@ export function pendingHoldOwnerProvenDead(
   lines: ReadonlyArray<Record<string, unknown>>,
 ): boolean {
   if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead !== true) return false;
-  if (pr.reviewPendingOwnerGone !== undefined && pr.reviewPendingOwnerGone !== "owner-pid-dead") return false;
+  // W1-T18438: a status that says its review ended with none running has no owner either.
+  if (![undefined, "owner-pid-dead", "review-ended"].includes(pr.reviewPendingOwnerGone)) return false;
   const posted = postedRowsForInput(pr, lines);
   const newest = posted.at(-1);
   return reviewPostOutcome(newest) === "proof-hold" && !posted.some(row => reviewPostOutcome(row) === "delivered");
@@ -10541,7 +10543,7 @@ export interface OpenPrView {
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
     "proof-withheld-exhausted" | "task-record-readable" |
     "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished" |
-    "hold-unread" | "hold-lifted" | "review-ended";
+    "hold-unread" | "hold-lifted" | "review-ended" | "owner-ended";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
   reviewPendingOwnerRunId?: string;
@@ -22124,7 +22126,7 @@ function promiseHarvestRetryView(
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "proof-withheld-exhausted" }
     : pr.reviewState === "pending" && started.standing !== undefined &&
       (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead" ||
-        pr.reviewPendingOwnerGone === "review-ended") &&
+        pr.reviewPendingOwnerGone === "review-ended" || pr.reviewPendingOwnerGone === "owner-ended") &&
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "start-failed", reviewPendingOwnerGoneReason: started.standing }
     : pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === undefined
@@ -38491,6 +38493,44 @@ function recordLightPassPick(key: string, prNumber: number, pickedAtMs: number):
   };
 }
 
+/** W1-T17647: a picked review short of its start check, and the picks that passed one since it was picked. */
+type ReviewPickTrace = { order: number; prNumber: number; headSha: string; pickedAtMs: number;
+  startedSince: Array<{ order: number; pr_number: number; head_sha: string }> };
+let reviewPickTraceOrder = 0;
+const openReviewPickTraces = new Set<ReviewPickTrace>();
+
+function openReviewPickTrace(pr: OpenPrView, pickedAtMs: number): ReviewPickTrace {
+  const trace = { order: ++reviewPickTraceOrder, prNumber: pr.prNumber, headSha: pr.headSha, pickedAtMs, startedSince: [] };
+  openReviewPickTraces.add(trace);
+  return trace;
+}
+
+/** W1-T17647: an open pick passed its start check: every pick still short of its own now lists it, once. */
+function passReviewPickTrace(trace: ReviewPickTrace | undefined): void {
+  if (trace === undefined || !openReviewPickTraces.delete(trace)) return;
+  for (const other of openReviewPickTraces) {
+    other.startedSince.push({ order: trace.order, pr_number: trace.prNumber, head_sha: trace.headSha });
+  }
+}
+
+/** W1-T17647, observe only: one `sweep.review_start_refused` row for a pick still open, which this ends. A failed write
+ *  is logged and changes no admission: the caller's refusal stands and its claims are still released. The text is
+ *  `stand_down_reason`, not `reason`: the `repeated-refusal` invariant counts `*_refused` rows by `reason`, and a full
+ *  lane refusing picks is no incident. */
+function recordReviewStartRefused(deps: SweepDeps, pr: OpenPrView, trace: ReviewPickTrace | undefined, reason: string): void {
+  if (trace === undefined || !openReviewPickTraces.delete(trace) || deps.dryRun) return;
+  const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.review_start_refused",
+    pr_number: pr.prNumber, head_sha: pr.headSha, picked_at: fixedClock(trace.pickedAtMs).iso(),
+    stand_down_reason: reason, started_since_pick: trace.startedSince.sort((a, b) => a.order - b.order)
+      .map(({ pr_number, head_sha }) => ({ pr_number, head_sha })) };
+  try {
+    (deps.appendLine ?? appendLedger)(deps.ledgerPath, row);
+  } catch (error) {
+    // Not an erasing catch: the error is logged with the row that was not written.
+    deps.log?.("sweep.review_start_refused", { ...row, error: String((error as Error)?.message ?? error) });
+  }
+}
+
 /** W1-T18562: the heads a light pass or refill gave a review lane whose review has not begun, so they want a worker and none
  *  counts them yet. A pick ends when it starts, is refused or is released, however its pass ended. One that does neither
  *  counts for {@link BUILD_HOLD_MAX_READING_AGE_MS} at most, so it holds no build for good. */
@@ -39486,8 +39526,16 @@ async function runSweepLightPassCore(
   recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes, selectionLedgerLines),
     selected.spawning, now, semanticBound);
   const latchHeld = new Set<number>();
-  const admitAfterLatch = (pr: OpenPrView): boolean => (reviewIntakeHeldBy() === undefined
-    && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false) || !latchHeld.add(pr.prNumber);
+  const latchHoldReason = (): string => reviewIntakeHeldBy() !== undefined ? `not admitted this pass: ${reviewIntakeHeldBy()}`
+    : deps.restartAdmission?.heldBy !== undefined ? `not admitted this pass: ${deps.restartAdmission.heldBy}`
+    : "not admitted this pass: restart latched, and the review would outlast its drain";
+  const admitAfterLatch = (pr: OpenPrView): boolean => {
+    if (reviewIntakeHeldBy() === undefined
+      && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false) return true;
+    latchHeld.add(pr.prNumber);
+    recordReviewStartRefused(deps, pr, openReviewPickTrace(pr, now), latchHoldReason());
+    return false;
+  };
   const spawning = selected.spawning.filter(admitAfterLatch);
   const planSlots = flowShares === undefined ? Infinity : Math.max(0, flowReviewRoom(policySemanticBound, flowShares) - spawning.length);
   const planFilings = selected.planFilings.slice(0, planSlots).filter(admitAfterLatch);
@@ -39506,6 +39554,8 @@ async function runSweepLightPassCore(
   const pickTurnMs = lightPassPickTurnMs(selectionLedgerLines);
   const pickEnds = new Map(spawning.map((pr) =>
     [pr.prNumber, recordLightPassPick(lightPassHeadKey(pr), pr.prNumber, deps.now ? deps.now() : systemClock.now())]));
+  const pickTraces = new Map([...spawning, ...planFilings].map((pr) =>
+    [pr.prNumber, openReviewPickTrace(pr, deps.now ? deps.now() : systemClock.now())]));
   // W1-T16879: each reserved head times its way from this reservation to its review's start.
   const reviewStartTimers = new Map(spawning.map((pr) =>
     [pr.prNumber, openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()))]));
@@ -39650,9 +39700,11 @@ async function runSweepLightPassCore(
     const recycleHeld = recycleWaitRefusal(pr);
     if (recycleHeld !== undefined) {
       pickEnds.get(pr.prNumber)?.("refused");
+      recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), recycleHeld);
       return recycleHeld;
     }
-    if (!spawningHeads.has(pr.prNumber)) return undefined;
+    // W1-T17647: a plan filing passes its start check here, so picks still short of theirs list it too.
+    if (!spawningHeads.has(pr.prNumber)) return void passReviewPickTrace(pickTraces.get(pr.prNumber));
     const room = sharedSlot ? undefined : flowShares !== undefined ? ordinaryReviewRoom() : startRoom();
     const heldForEarlier = room === undefined || room.bound === 0 ? undefined
       : earlierPicksHoldTheRoom(lightPassHeadKey(pr), room, deps.now ? deps.now() : systemClock.now(), pickTurnMs);
@@ -39663,8 +39715,11 @@ async function runSweepLightPassCore(
       // Keep the previous review order when a slot opens during this pass.
       const firstUnselected = refillTail.findIndex(head => !spawningHeads.has(head.prNumber));
       refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
-      return heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
+      const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
+      recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), refusal);
+      return refusal;
     }
+    passReviewPickTrace(pickTraces.get(pr.prNumber));
     startedSpawning.add(pr.prNumber);
     unstartedMarks.get(pr.prNumber)?.();
   };
@@ -39676,6 +39731,7 @@ async function runSweepLightPassCore(
       if (released) return;
       released = true;
       releaseExpedite?.();
+      openReviewPickTraces.delete(pickTraces.get(pr.prNumber)!);
       if (lightPassHeadReleases.get(headKey) === release) lightPassHeadReleases.delete(headKey);
       if (spawningHeads.has(pr.prNumber)) {
         lightPassSpawningReservations--;
@@ -39804,9 +39860,7 @@ async function runSweepLightPassCore(
               standDownReasonFor: (d) =>
                 isReviewLaneDisposition(d)
                   ? (latchHeld.has(pr.prNumber)
-                      ? (reviewIntakeHeldBy() !== undefined ? `not admitted this pass: ${reviewIntakeHeldBy()}`
-                        : deps.restartAdmission?.heldBy !== undefined ? `not admitted this pass: ${deps.restartAdmission.heldBy}`
-                        : "not admitted this pass: restart latched, and the review would outlast its drain")
+                      ? latchHoldReason()
                       : heldElsewhere.has(lightPassHeadKey(pr))
                       // W1-T7955: the review is running, admitted by an overlapping pass — not a lost admission.
                       ? "review already in flight for this head (admitted by an overlapping light pass)"
@@ -40201,6 +40255,7 @@ async function runSweepLightPassCore(
     refillTurn.add(key);
     const markStarted = refillAllocation === undefined ? markUnstartedReview(key) : undefined;
     const endPick = recordLightPassPick(key, next.prNumber, nowMs);
+    const pickTrace = openReviewPickTrace(next, nowMs);
     // W1-T16879: the refilled review times its way from this reservation to its start, its live head read first.
     const startTimer = openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()));
     const reason = reviewExpediteReason(next);
@@ -40214,6 +40269,7 @@ async function runSweepLightPassCore(
       lightPassSpawningReservations--;
       markStarted?.();
       endPick();
+      openReviewPickTraces.delete(pickTrace);
       lightPassReservedHeads.delete(key);
       releaseReviewSlot();
       return true;
@@ -40247,7 +40303,12 @@ async function runSweepLightPassCore(
     }
     try {
       if (released) return true;
-      if (refillsClosed() || refillHeldForRetirement() || refillHeldForRecycle(true)) {
+      const latched = refillsClosed() ? reviewIntakeHeldBy() ?? "review refills closed"
+        : refillHeldForRetirement() ? `retired by ${workerSpawnRetiredBy()}`
+        : refillHeldForRecycle(true) ? deps.restartAdmission?.heldBy ?? recycleRefillDetail() ?? "recycle pause"
+        : undefined;
+      if (latched !== undefined) {
+        recordReviewStartRefused(deps, next, pickTrace, `not admitted this pass: ${latched}`);
         unreserve();
         refilledHeads.delete(key);
         refillTail.splice(index, 0, next);
@@ -40279,10 +40340,13 @@ async function runSweepLightPassCore(
           endPick("refused");
           refilledHeads.delete(key);
           refillTail.splice(index, 0, next);
-          return heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
+          const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
+          recordReviewStartRefused(deps, next, pickTrace, refusal);
+          return refusal;
         }
       }
       endPick("started");
+      passReviewPickTrace(pickTrace);
       markStarted?.();
       return undefined;
     };
