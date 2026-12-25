@@ -3,7 +3,8 @@
  *
  * The second kind of source of the efficiency garden (efficiency-gardener.ts). Once a UTC day has ended, it reads that day's
  * rows and keeps one median per process kind and per part of that kind's memory:
- *   daemon              `daemon.memory`: the live heap, each named holder, and the share nothing names ({@link UNNAMED_PART});
+ *   daemon              `daemon.memory`: the live heap, each named holder, the share nothing names ({@link UNNAMED_PART}),
+ *                       and what V8 counts outside the heap ({@link BUFFERS_PART}, {@link EXTERNAL_PART});
  *                       `daemon.alive`: the heap of its helper threads, by what they do
  *   build, review, fix  `run.agent_wait_heap` / `run.agent_wait_memory`: what a run child holds while its agent works
  *
@@ -53,6 +54,9 @@ const PARTS_KEPT = 24;
 
 export const UNNAMED_PART = "unnamed";
 export const TOTAL_PART = "total";
+/** Buffers hold file bytes and serialized rows; V8 counts them outside its heap, so no heap figure has them. */
+export const BUFFERS_PART = "buffers outside the heap";
+export const EXTERNAL_PART = "other memory outside the heap";
 export const MEMORY_WASTE_OFF = "EFFICIENCY_OFF";
 const CHILD_SETTLED_STEP = "run_child.settled";
 const DAEMON_ALIVE_STEP = "daemon.alive";
@@ -160,7 +164,9 @@ export async function foldMemoryDays(rows: AsyncIterable<Row>, fromDay: string, 
       const live = num(row.live_after_gc_bytes);
       threadsDue = false;
       if (live === undefined || (num(row.uptime_s) ?? 0) < SETTLED_UPTIME_S) continue;
-      const parts: Record<string, number | undefined> = { [TOTAL_PART]: live, [UNNAMED_PART]: num(row.unattributed_live_bytes) };
+      const buffers = num(row.array_buffers_bytes), external = num(row.external_bytes);
+      const parts: Record<string, number | undefined> = { [TOTAL_PART]: live, [UNNAMED_PART]: num(row.unattributed_live_bytes),
+        [BUFFERS_PART]: buffers, [EXTERNAL_PART]: buffers === undefined || external === undefined ? undefined : external - buffers };
       for (const holder of Array.isArray(row.holders) ? row.holders as Row[] : []) {
         if (holder.error === undefined && holder.truncated !== true) parts[String(holder.name)] = num(holder.bytes);
       }
@@ -444,6 +450,7 @@ export function memoryShard(finding: MemoryFinding, root: string): MeasuredShard
         "2. Free it, share it or read it when it is needed. Do not add a limit or a cap, and do not raise one.",
         `3. Add one row to MEMORY_DECISIONS: task "${taskId}", kind "${kind}", part "${part}". Say "cut" with the bytes expected now, or "accepted" with the bytes it needs and the reason, when every way to cut it costs more than it saves.`,
         ...(part === UNNAMED_PART && kind === "daemon" ? ["4. The census names no holder for this part. Start from the heap profile below. A holder that is found and stays is added to the census, so the next look can name it."] : []),
+        ...(part === BUFFERS_PART || part === EXTERNAL_PART ? ["4. V8 counts this memory outside its heap, so the heap census and the heap profile do not show it. Start from what the daemon keeps as a Buffer or as source text between ticks."] : []),
         "NO-INVARIANTS: The code that holds this part is not known yet. The change may alter only what is kept in memory, never an answer.",
       ].join("\n"),
       rationale,
