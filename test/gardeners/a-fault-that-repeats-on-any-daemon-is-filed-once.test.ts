@@ -229,3 +229,32 @@ test("W1-T18568: the scout's own pass asks the daemons before it reads its inven
   assert.deepEqual((card.scorecard!(card.inventory(), {} as never) as Row).repeats, [{ cause: CAUSE, covered_by: [] }]);
   assert.equal("repeats" in (spec.scorecard!(spec.inventory(), {} as never) as Row), false);
 });
+
+const slice = (instance: string, day: string, hour: number, rows: number, ends: number, over: Row = {}): Row => ({ ...answerRow(instance, 0, `${day}T18:05:00.000Z`, day),
+  request: `repeats-${day}-${hour}-${instance}`, through_hour: hour, ends: { "fix.done": ends }, endings: rows === 0 ? [] : [{ step: "fix.done", ending: "NEEDS_REPRODUCTION", rows, subjects: 1, most: rows, subject: "112" }], ...over });
+const judged = (rows: Row[]) => { const inv = scout({ rows }).inventory(); return [inv.selected.map((s) => s.step), inv.repeats.map((r) => r.held)]; };
+
+test("W1-T18742: a repeated fault that has stopped is not filed", () => {
+  const night = slice("site", "2026-12-23", 6, 7, 9);
+  assert.deepEqual(judged([night, slice("site", "2026-12-23", 12, 9, 14)]), [[CAUSE], [undefined]], "still going");
+  assert.deepEqual(judged([night, slice("site", "2026-12-23", 12, 7, 14)]), [[], ["stopped"]], "the day's count is high, but nothing was added");
+  assert.deepEqual(judged([slice("site", "2026-12-22", 24, 7, 9), slice("site", "2026-12-23", 6, 0, 5)]), [[], ["stopped"]], "it ended with the day before");
+  assert.deepEqual(judged([slice("site", "2026-12-23", 18, 7, 9)]), [[], ["no-newer-ends"]], "a stretch of 18 hours may hold a fault that ended early in it");
+  assert.deepEqual(judged([night, slice("site", "2026-12-23", 12, 7, 14), slice("wreck", "2026-12-23", 12, 6, 8)]), [[CAUSE], [undefined]], "one daemon where it goes on is enough");
+  assert.deepEqual(judged([night, slice("site", "2026-12-23", 12, 7, 14), slice("wreck", "2026-12-23", 12, 2, 8)]), [[], ["stopped"]], "a few below the limit elsewhere are not");
+});
+
+test("W1-T18742: a daemon without newer work leaves its fault waiting, not stopped", () => {
+  const night = slice("site", "2026-12-23", 6, 7, 9);
+  assert.deepEqual(judged([night, slice("site", "2026-12-23", 12, 7, 9)]), [[], ["no-newer-ends"]], "parked since");
+  assert.deepEqual(judged([slice("site", "2026-12-22", 24, 7, 9), slice("site", "2026-12-23", 6, 0, 0)]), [[], ["no-newer-ends"]], "idle overnight");
+  assert.deepEqual(judged([night, slice("site", "2026-12-23", 12, 7, 9), slice("site", "2026-12-23", 18, 8, 11)]), [[CAUSE], [undefined]], "it is filed once the daemon works again and it is still there");
+  assert.deepEqual(judged([night, slice("site", "2026-12-23", 12, 7, 9), slice("wreck", "2026-12-23", 6, 7, 9), slice("wreck", "2026-12-23", 12, 7, 14)]), [[], ["no-newer-ends"]], "stopped on one daemon, unknown on the other");
+});
+
+test("W1-T18742: a task covers a one-word ending only when it names the step too", () => {
+  const rows = [slice("core", "2026-12-23", 12, 0, 0, { ends: { "dispatch_hold.release": 9 }, endings: [{ step: "dispatch_hold.release", ending: "refused", rows: 2, subjects: 1, most: 2, subject: "W1-T5" }] })];
+  const covered = (rationale: string) => scout({ rows, open: [task("W1-T1", { rationale })] }).inventory().repeats.map((r) => r.covered_by);
+  assert.deepEqual(covered("A push was refused."), [[]]);
+  assert.deepEqual(covered("dispatch_hold.release ends refused twice a day."), [["W1-T1"]]);
+});

@@ -69,7 +69,7 @@ function checkout(t: TestContext, repo: string, tools = ["tsc", "vitest", "vite"
 }
 
 test("W1-T15818: an owner/repo with no profile row resolves unavailable", (t) => {
-  for (const [owner, repo] of [["craigoley", "unregistered"], ["someone", "remudero-console"], ["craigoley", "remudero-site"]]) {
+  for (const [owner, repo] of [["craigoley", "unregistered"], ["someone", "remudero-console"], ["craigoley", "oley-arcade"]]) {
     const result = resolveProjectPreflight(checkout(t, repo!, undefined, owner));
     assert.equal(result.kind, "unavailable");
     assert.match(result.kind === "unavailable" ? result.reason : "", new RegExp(`unregistered quality profile: ${owner}/${repo}`));

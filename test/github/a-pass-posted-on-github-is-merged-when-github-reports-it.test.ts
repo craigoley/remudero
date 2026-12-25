@@ -74,7 +74,8 @@ const recordFor = (pr: OpenPrView) => ({ commentId: 7, row: {
 } });
 
 /** The real light-pass hook. The list it is served was read before the pass was posted, so it shows no verdict. */
-async function lightPass(t: TestContext, fresh: OpenPrView[], opts: { record?: SweepDeps["readReviewEvidenceRecord"]; listed?: OpenPrView[]; effects?: Partial<SweepDeps> } = {}) {
+async function lightPass(t: TestContext, fresh: OpenPrView[], opts: { record?: SweepDeps["readReviewEvidenceRecord"]; listed?: OpenPrView[]; effects?: Partial<SweepDeps>;
+  openPrViews?: () => Promise<OpenPrView[]>; clock?: { now: () => number } } = {}) {
   const root = stateRoot(t);
   const rows: Array<Record<string, unknown>> = [];
   const logged: Array<Record<string, unknown>> = [];
@@ -94,11 +95,12 @@ async function lightPass(t: TestContext, fresh: OpenPrView[], opts: { record?: S
   };
   const hook = buildSweepLightHook("o", "r", { root } as never, effects.ledgerPath, "T18328", { tasks: [], byId: new Map() } as never,
     (step, extra) => { logged.push({ step, ...extra }); }, undefined, undefined, undefined, undefined, undefined, {
-      openPrViews: async () => opts.listed ?? [pull(1, HEAD, { reviewState: "none" }), pull(2, OTHER, { reviewState: "none" })],
+      ...(opts.clock === undefined ? {} : { clock: opts.clock }),
+      openPrViews: opts.openPrViews ?? (async () => opts.listed ?? [pull(1, HEAD, { reviewState: "none" }), pull(2, OTHER, { reviewState: "none" })]),
       effects: () => effects, readCompare: async () => ({ ahead_by: 0, files: [] }), sleep: async (ms: number) => { seen.slept.push(ms); },
     } as Parameters<typeof buildSweepLightHook>[12]);
   const held = () => logged.filter((row) => row.step === "daemon.sweep_light.held").map((row) => row.reason);
-  return { hook, rows, seen, held };
+  return { hook, rows, logged, seen, held };
 }
 const posted = (postedHead: string): daemon.LightPassScope => ({ reviewOnly: true, scope: "posted-pass", postedHead } as daemon.LightPassScope);
 const inShim = (body: () => Promise<void>) => withGhShim([{ when: "", stdout: "[]" }], body);
@@ -181,6 +183,20 @@ test("W1-T18328 criterion 3: a pass whose record follows its status by a few sec
   assert.deepEqual(pass.seen.armed, [1]);
 });
 
+test("W1-T18718 criterion 3: a posted pass is merged while a container recycle waits", async () => {
+  const ran: Array<string | undefined> = [];
+  let onPass: (head: string) => void = () => {};
+  const lane = daemon.startPostedPassLane({
+    watchPostedPasses: (listener) => { onPass = listener; return () => {}; },
+    sweepLight: async (scope) => { ran.push(scope?.postedHead); },
+    checkStop: () => undefined,
+    checkPause: () => "PAUSE requested: container recycle (deploy/recycle-container.sh); actor: operator@fleet",
+  }, () => undefined, () => {});
+  onPass(HEAD); await lane.settled(); await turns();
+  assert.deepEqual(ran, [HEAD]);
+  lane.stop();
+});
+
 test("W1-T18328 criterion 4: invariant:a-missed-event-leaves-the-pass-to-the-sweep", async (t) => {
   const heads = ["1", "2", "3", "4"].map((digit) => digit.repeat(40));
   const state: { stop?: string; pause?: string; latched?: boolean } = {};
@@ -237,4 +253,54 @@ test("W1-T18328: a pass file that cannot be written, read or watched never fails
   wake.watchPostedPasses(root, () => {}, log, (() => { throw new Error("no watches left"); }) as never).close();
   assert.deepEqual(logged.map((row) => [row.step, row.error]),
     [["github.wake.watch_failed", "watch lost"], ["github.wake.watch_failed", "no watches left"]]);
+});
+
+/** The hook after one ordinary pass kept a list that shows #1 with its checks still running. A later list read is counted;
+ *  one that is not `answered` stays open, as a slow read does. */
+async function afterOneList(t: TestContext, fresh: OpenPrView[], opts: { answered?: OpenPrView[] } = {}) {
+  let nowMs = Date.now(), reads = 0;
+  const pass = await lightPass(t, fresh, { clock: { now: () => nowMs }, openPrViews: () => {
+    reads += 1;
+    if (reads === 1) return Promise.resolve([pull(1, HEAD, { reviewState: "none", checksState: "pending" })]);
+    return opts.answered === undefined ? new Promise<OpenPrView[]>(() => {}) : Promise.resolve(opts.answered);
+  } });
+  await pass.hook();
+  assert.deepEqual([reads, pass.seen.armed], [1, []], "the ordinary pass kept its list and merged nothing");
+  const source = () => pass.logged.findLast((row) => row.step === "sweep_light.pre_review_timing")?.views_source;
+  return { ...pass, source, laterReads: () => reads - 1, age: (ms: number) => { nowMs += ms; } };
+}
+
+test("W1-T18792 criterion 1: a posted pass merges from the last good list and asks for no new one", async (t) => {
+  await inShim(async () => {
+    const pass = await afterOneList(t, [pull(1, HEAD)]);
+    const done = await Promise.race([pass.hook(posted(HEAD)).then(() => "merged"), new Promise((resolve) => setTimeout(resolve, 5_000, "waiting for the list"))]);
+    assert.equal(done, "merged");
+    assert.deepEqual([pass.seen.armed, pass.laterReads(), pass.source()], [[1], 0, "last_good"]);
+    assert.equal(pass.logged.some((row) => row.step === "sweep_light.views_fallback"), false, "nothing failed, so no fallback is recorded");
+  });
+});
+
+test("W1-T18792 criterion 2: a head that is not on the last good list, or a list that is too old, takes a new read", async (t) => {
+  await inShim(async () => {
+    const opened = await afterOneList(t, [pull(2, OTHER)], { answered: [pull(2, OTHER, { reviewState: "none" })] });
+    await opened.hook(posted(OTHER));
+    assert.deepEqual([opened.seen.armed, opened.laterReads()], [[2], 1], "a pull request opened since the list");
+    const old = await afterOneList(t, [pull(1, HEAD)], { answered: [pull(1, HEAD, { reviewState: "none" })] });
+    old.age(60 * 60_000);
+    await old.hook(posted(HEAD));
+    assert.deepEqual([old.seen.armed, old.laterReads()], [[1], 1], "a list an hour old");
+  });
+});
+
+test("W1-T18792 criterion 3: what changed since the last good list stops the merge", async (t) => {
+  const answered = [pull(1, HEAD, { reviewState: "none" })];
+  const changed: Array<[string, OpenPrView[], string]> = [["it closed", [], "head_moved"], ["it moved", [pull(1, "d".repeat(40))], "head_moved"],
+    ["it failed", [pull(1, HEAD, { reviewState: "failure" })], "review_not_passed"], ["it turned red", [pull(1, HEAD, { checksState: "red" })], "checks_not_green"]];
+  await inShim(async () => {
+    for (const [name, fresh, reason] of changed) {
+      const pass = await afterOneList(t, fresh, { answered });
+      await pass.hook(posted(HEAD));
+      assert.deepEqual([pass.seen.armed, pass.held()], [[], [reason]], name);
+    }
+  });
 });

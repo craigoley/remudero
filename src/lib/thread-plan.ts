@@ -7,8 +7,8 @@ import { readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { BroadcastChannel, isMainThread, threadId, workerData } from "node:worker_threads";
 import { systemClock } from "./clock.js";
-import { loadPlan, loadPlanQuarantiningDuplicates, mergePlanBlobsQuarantiningDuplicates, PlanBlobCache, type Plan, type QuarantinedTask } from "./plan.js";
-import { unpackPlanBlobs, type PlanText } from "./serve-plan-reload.js";
+import { loadPlan, loadPlanQuarantiningDuplicates, PlanBlobCache, type Plan, type QuarantinedTask } from "./plan.js";
+import { planFromText, type PlanText } from "./serve-plan-reload.js";
 
 type PlanLoad = { plan: Plan; quarantined: QuarantinedTask[] };
 
@@ -74,7 +74,7 @@ export function adoptThreadPlan(pinned: PinPost): void {
     if (!text) throw new Error(`the pin for ${pin.ref} carried no plan text, and a thread never reads git`);
     const startedAt = systemClock.now();
     const cache = blobCaches.get(pin.path) ?? new PlanBlobCache();
-    const read = mergePlanBlobsQuarantiningDuplicates(unpackPlanBlobs(text), cache);
+    const read = planFromText(text, cache);
     blobCaches.set(pin.path, cache);
     pending.delete(pin.path);
     held.set(pin.path, { identity, load: { plan: read.plan, quarantined: read.quarantined }, pinned, ref: pin.ref });

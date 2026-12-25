@@ -51,6 +51,7 @@ import { isInPlanScope } from "./plan-architect.js";
 import { isDeclaredBranchGuard } from "./branch-reaper.js";
 import { activeCategorizedRefusal, categorizedRefusalRejoin, type CategorizedRefusalRejoin } from "./refusal-amendment.js";
 import { preDispatchContractRevision } from "./dispatch-repair.js";
+import { refusedBuildInRows, type RefusedBuildContract } from "./refused-build-head.js";
 import { DEFAULT_LIVENESS_BOUND_MS, infrastructureRefusal, lifetimeInfrastructureRefusal, provenOrphanRunIds, runErrorRunRows, streakRefusal } from "./non-worker-verdict.js";
 import { startWorker } from "./child-entry-argv.js";
 import { hostWorktreeGit } from "./worktree-git.js";
@@ -415,6 +416,9 @@ export interface GitHub {
   /** OPTIONAL: the last settled warm walk's cost and quota reading, for the keep-warm pacer (github-refresh-pacer.ts). */
   warmTelemetry?(): WarmRefreshTelemetry;
   seedBoardSnapshot?(cache: BoardSnapshotCache): void;
+  /** W1-T18811: hand back the held PR and issue rows; the next read loads the instance snapshot and asks GitHub for
+   *  what changed. Does nothing where no instance snapshot could give the rows back. */
+  releaseHeldRows?(): void;
   /** W1-T119: failed differs from successful-empty, so defer. W1-T2219: sticky last completed verdict;
    *  never fetch here (asking used to perform the read). */
   readFailed?(): boolean;
@@ -3550,8 +3554,9 @@ export const INDEPENDENT_BLOCK_RELEASED_STEP = "dispatch.independent_block_relea
 export interface IndependentBlockRelease {
   blockingRunId: string;
   blockedAt: string;
-  /** W1-T18537, `scope_granted`: the record now declares every file that the stopped build asked for. */
-  evidence: "main_moved" | "contract_revised" | "provider_recovered" | "scope_granted";
+  /** W1-T18537, `scope_granted`: the record now declares every file that the stopped build asked for.
+   *  W1-T18774, `proof_corrected`: the record no longer holds the proof that kept the finished build from opening. */
+  evidence: "main_moved" | "contract_revised" | "provider_recovered" | "scope_granted" | "proof_corrected";
   /** For `main_moved`: the first merge credit (any task) dated after the block. */
   mergedTaskId?: string;
   mergedAt?: string;
@@ -3573,6 +3578,22 @@ export interface IndependentBlockRelease {
 function scopeGranted(asked: unknown, declared: readonly string[]): boolean {
   return Array.isArray(asked) && asked.length > 0 && asked.every((path) => typeof path === "string" &&
     declared.some((entry) => path === entry || path.startsWith(entry.endsWith("/") ? entry : `${entry}/`)));
+}
+
+/** W1-T18774: the latched run finished its build, one proof kept that build from opening, and the record has since replaced
+ *  that very proof under the same claims, so the kept build can be checked again without a worker. */
+function refusedProofCorrected(
+  rows: Iterable<Record<string, unknown>>,
+  taskId: string,
+  latchedRunId: string,
+  refusedOpen: Record<string, unknown> | undefined,
+  record: RefusedBuildContract | undefined,
+): boolean {
+  if (record === undefined || refusedOpen?.run_id !== latchedRunId || typeof refusedOpen.proof !== "string") return false;
+  const refusedProof = refusedOpen.proof.trim();
+  if ((record.acceptance ?? []).some((criterion) => criterion.proof?.trim() === refusedProof)) return false;
+  const kept = refusedBuildInRows(rows, taskId, record);
+  return kept !== undefined && kept.branch === refusedOpen.branch && kept.headSha === refusedOpen.head_sha;
 }
 
 /** W1-T7533: the first merge credit (any task) dated strictly after `blockMs`, if main has moved since. */
@@ -3688,6 +3709,8 @@ export function isIdenticalPrOpenRefusal(
  * same rule. Other verdict classes keep their own rules.
  * W1-T18537: a stop that asked for more files releases at once when the record declares them all (`declaredFiles`): the
  * record holds the very answer the build waited for. A stop that already saw this record's revision stays.
+ * W1-T18774: a finished build that could not open releases at once when the record replaced the proof that stopped it
+ * (`record`): it is checked again, not built again. A record that still holds that proof keeps the wait.
  * W1-T8676: a `failed` latch from a worker error releases at once when the same provider later ends a worker
  * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back.
  * W1-T17685: when the latched run's PR open was refused exactly as the task's previous refused one, a merge is no evidence
@@ -3700,6 +3723,7 @@ export function independentFailureLatch(
   categorizedRefusalRunId?: string,
   currentContractRevision?: string | (() => string),
   declaredFiles?: readonly string[],
+  record?: RefusedBuildContract,
 ): { blocked: boolean; release?: IndependentBlockRelease; retryAtMs?: number; hold?: "identical-refusal" } {
   let retryAtMs: number | undefined;
   let last: "run" | "blocked" | "admission_refused" | "inflight_deferral" | "credit_refused" | undefined;
@@ -3888,6 +3912,10 @@ export function independentFailureLatch(
       return { blocked: false, release: { blockingRunId: failureLatch.runId, blockedAt: failureLatch.ts, latchCount, backoffMs: 0,
         receiptRecorded: releasedRuns.has(failureLatch.runId), evidence: "scope_granted" } };
     }
+    if (refusedProofCorrected(indexedTaskRows(lines, taskId, index), taskId, failureLatch.runId, refusedOpen, record)) {
+      return { blocked: false, release: { blockingRunId: failureLatch.runId, blockedAt: failureLatch.ts, latchCount, backoffMs: 0,
+        receiptRecorded: releasedRuns.has(failureLatch.runId), evidence: "proof_corrected" } };
+    }
     const backoffMs = INDEPENDENT_BLOCK_BASE_BACKOFF_MS * 2 ** (latchCount - 1);
     if (now - failureLatch.ms >= backoffMs) {
       const served = { blockingRunId: failureLatch.runId, blockedAt: failureLatch.ts, latchCount, backoffMs,
@@ -3980,7 +4008,7 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
   const taskRows = indexedTaskRows(ledgerLines, task.id, deps.ledgerIndex);
   const refusalSource = activeCategorizedRefusal(task.id, taskRows);
   const latch = independentFailureLatch(
-    ledgerLines, task.id, deps.ledgerIndex, now(), refusalSource?.runId, () => preDispatchContractRevision(task), task.files,
+    ledgerLines, task.id, deps.ledgerIndex, now(), refusalSource?.runId, () => preDispatchContractRevision(task), task.files, task,
   );
   if (latch.release) projection.independentBlockRelease = latch.release;
   if (latch.blocked) {
@@ -5508,12 +5536,14 @@ export function buildBatchedGithub(
   // discipline — an independent map, the two deltas having independent row shapes and failure modes.
   let knownIssues: BoardIssueRest[] | undefined = issueSeedRows(snapshotCache?.issueSeed());
   let instanceSeedDue = snapshotCache === undefined && opts.ttlMs !== 0 && opts.exec === undefined && opts.fetchAll === undefined;
+  let seededFromInstance = false;
   const seedFromInstance = (): void => {
     if (!instanceSeedDue) return;
     instanceSeedDue = false;
     const cache = instanceBoardSnapshotCache(owner, repo, process.env, opts.log ? { log: opts.log } : {});
     if (!cache) return;
     snapshotCache = cache;
+    seededFromInstance = true;
     knownBoardPrs ??= cache.closedSeed();
     knownIssues ??= issueSeedRows(cache.issueSeed());
   };
@@ -6322,7 +6352,28 @@ export function buildBatchedGithub(
       }
       runPrewarmWorker();
     },
+    // W1-T18811: a run child reads the board once and then waits for its agent, often for an hour, holding every closed
+    // PR's text twice (rows and snapshot lines). Those rows are past their TTL when it reads again, so all they still save
+    // is the delta's starting point, and the snapshot file has that. A missing or refused file gives no starting point:
+    // the next read is then the full walk, never an empty board. The halves go with the rows, so no emptied half can be
+    // served as "GitHub has no PRs".
+    releaseHeldRows() {
+      if (!seededFromInstance || offLoop || prewarmWorker) return;
+      snapshotCache = undefined;
+      knownBoardPrs = undefined;
+      knownIssues = undefined;
+      openHalf = undefined;
+      mergedHalf = undefined;
+      issueCache = undefined;
+      cache = undefined;
+      composedFrom = undefined;
+      trailersOf = undefined;
+      trailerIndexOf = undefined;
+      seededFromInstance = false;
+      instanceSeedDue = true;
+    },
     seedBoardSnapshot(cache) {
+      seededFromInstance = false;
       instanceSeedDue = false;
       snapshotCache = cache;
       knownBoardPrs ??= cache.closedSeed();

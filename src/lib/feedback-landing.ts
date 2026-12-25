@@ -3144,6 +3144,26 @@ export function stagedTaskFileOrigins(stateRoot: string): Array<{ relPath: strin
   return held;
 }
 
+/** W1-T17902: each waiting task file with its text, for a lane that compares a new record with the ones not yet on main. */
+export function stagedTaskFileTexts(stateRoot: string): Array<{ relPath: string; origin: string; text: string; prUrl?: string }> {
+  return readStagedTaskFiles(stateRoot).flatMap(({ relPath, abs, prUrl }) => {
+    const text = readFileIfExists(abs);
+    return text === undefined ? [] : [{ relPath, origin: taskFileOrigin(text), text, ...(prUrl ? { prUrl } : {}) }];
+  });
+}
+
+/** W1-T17902: each task file a landing set aside whose origin starts with `prefix`, and the reason it was set aside. */
+export function setAsideTaskFiles(stateRoot: string, prefix: string): Array<{ relPath: string; origin: string; reason: string }> {
+  const root = taskFilesRefusedRoot(stateRoot);
+  return listRelFiles(root, ".").filter((rel) => /\.ya?ml$/.test(rel)).flatMap((rel) => {
+    const origin = taskFileOrigin(readFileIfExists(join(root, rel)) ?? "");
+    if (!origin.startsWith(prefix)) return [];
+    const meta = readFileIfExists(join(root, `${rel}${TASK_FILE_META_SUFFIX}`));
+    const reason = meta === undefined ? "the landing set it aside and recorded no cause" : String((JSON.parse(meta) as { reason?: unknown }).reason);
+    return [{ relPath: rel.slice(2), origin, reason }];
+  });
+}
+
 /** The record a parked-PR rebuild files, or undefined for any other task file. */
 function rebuildRecordOf(text: string): { rationale: string; needs_input?: { source_pr?: unknown; asked_at?: unknown } } | undefined {
   if (!/^\s*rationale:/m.test(text) || !text.includes("REBUILD of ")) return undefined;

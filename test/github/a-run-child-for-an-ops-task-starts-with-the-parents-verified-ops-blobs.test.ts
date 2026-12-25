@@ -334,9 +334,9 @@ test("W1-T13691 criterion 3: no blob byte is written to a file; the spec says on
   const spec = JSON.parse(readFileSync(specFile, "utf8")) as Record<string, unknown>;
   assert.equal(spec.opsCatalogBlobsOffered, true);
   assert.deepEqual(Object.keys(spec).sort(),
-    ["engine", "instance", "opsCatalogBlobsOffered", "options", "planSnapshotPath", "reservationId", "runId", "schema", "taskId"]);
+    ["engine", "instance", "opsCatalogBlobsOffered", "options", "planSnapshotPath", "probeVerdictsServed", "reservationId", "runId", "schema", "taskId"]);
   assert.deepEqual(spec.schema, { ...RUN_CHILD_SCHEMA });
-  assert.equal(RUN_CHILD_SCHEMA.minor, 3, "a minor bump: a child built before this reads the spec and ignores the field");
+  assert.equal(RUN_CHILD_SCHEMA.minor, 4, "a minor bump: a child built before this reads the spec and ignores the field");
 
   // The child side keeps the blobs in memory: accepting and reading attempt no filesystem write.
   const payload = Buffer.concat(received);
@@ -446,8 +446,8 @@ test("W1-T13691 criterion 5: a child for a public plan task is spawned as before
   assert.ok(keptOpsCatalogBlobsForChild(OPS_TASK), "positive control: this process holds blobs for an ops task");
   const fx = spawnFixture("c5", PUBLIC_TASK);
   const { options, received } = await spawnWithFakeChild(fx);
-  assert.equal(options?.offerPipe, undefined, "no fourth stdio entry");
-  assert.deepEqual(Object.keys(options ?? {}).sort(), ["cwd", "env", "stderrFd"]);
+  assert.equal(options?.offerPipe, undefined, "no pipe for blobs");
+  assert.deepEqual(Object.keys(options ?? {}).sort(), ["cwd", "env", "stderrFd", "verdictPipe"]);
   assert.equal(received.length, 0);
   const spec = readSpec(join(fx.state, "runs", readdirSync(join(fx.state, "runs"))[0]!));
   assert.ok(spec.ok && spec.value.opsCatalogBlobsOffered === undefined, "the spec offers nothing");

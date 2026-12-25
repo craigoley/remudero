@@ -311,7 +311,9 @@ test("W1-T1268 WIRED: run-task.ts calls decideDispatchClaim, after the inflight 
   assert.ok(claimIdx < worktreeAddIdx, "the cross-host claim precedes worktree materialization");
   assert.ok(claimIdx < reconIdx, "the cross-host claim precedes the recon worker spawn — refused before any spend");
   // The holder-arm release must exist too, or a won claim would never be dropped.
-  assert.match(RUN_TASK_SRC, /releaseDispatchClaim(?:Async)?\(task\.id, claimReserver, \{ anchor: claimAnchor \}\)/);
+  assert.match(RUN_TASK_SRC, /releaseHeldDispatchClaim\(task\.id, claimReserver, claimAnchor, log\)/);
+  // W1-T18747: a lane that meets a claim can read whether the claim's own process still exists.
+  assert.match(RUN_TASK_SRC, /reclaimSilentDispatchClaim\(task\.id, claimReserver, \{[^}]*hostProbe: realBootSweepHostProbe \}\)/);
 });
 
 test("W1-T1268 WIRED: an unreachable claim refuses via blocked_git_fetch, and contention via blocked_inflight — no new RunResult verdict", () => {
@@ -721,8 +723,7 @@ test("W1-T1268 BEHAVIORAL: a REAL runTask() drops its own dispatch claim when th
     assert.equal(res.verdict, "failed");
     assert.equal(res.merged, false);
     assert.equal(res.costUsd, 0);
-    // The catch branch calls `releaseDispatchClaim(task.id, claimReserver, { anchor: claimAnchor })`
-    // directly (no separate ledger line at that call site) — assert the I/O it authorises instead:
+    // The catch branch calls `releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log)` — assert the I/O it authorises instead:
     // this run holds the claim (an anchor was minted and attempted), so the release is the HOLDER
     // arm, a conditional delete keyed to the exact anchor this run took.
     assert.ok(reserver.calls.includes("mintAnchor"), "this run minted its own anchor before attempting");

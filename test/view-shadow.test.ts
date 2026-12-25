@@ -955,3 +955,43 @@ test("W1-T18498 criterion 5: a view ready by a full day of samples stays ready w
   assert.deepEqual([ready.ready, ready.reason], [true, "zero real diffs in 1440 samples over 2 day(s)"]);
   assert.equal(shadowReadiness("agent", { ...state, streakSamples: 1439 }, T0).ready, false, "control: the day itself is still asked for");
 });
+
+/** A view read once a minute beside its route, both over one value the test moves; `rebuild` false leaves the last body. */
+function sampledMinutes() {
+  let at = T0;
+  let value = "paused";
+  const clock: Clock = { now: () => at, date: () => new Date(at), iso: () => new Date(at).toISOString() };
+  let body = { data: { control: value }, asOf: "", sources: [{ name: "probe:core", asOf: "", state: "fresh" as const }] };
+  const route: ViewDefinition = { name: "flags", version: 1, shadowPrevious: "probe:core", compute: () => ({ data: { control: value }, sources: [] }) };
+  const posted: ShadowRequest[] = [];
+  const sample = legacyViewSampler({ legacy: [route], clock, defer: (run) => run(), post: (request) => posted.push(request) });
+  const shadow = createViewShadow({ clock, log: () => {}, evidence: () => ({ namedInGap: new Set(), namedBeforeHorizon: new Set() }) as unknown as ShadowEvidence });
+  const minute = (rebuild: boolean, next = value): { classes: string[]; skipped: string | undefined } => {
+    if (rebuild) body = { data: { control: value }, asOf: clock.iso(), sources: [{ name: "probe:core", asOf: clock.iso(), state: "fresh" }] };
+    at += 20_000;
+    value = next;
+    sample("flags", "", new URLSearchParams());
+    const compared = shadow.compare({ view: "flags", key: "", requests: 0, legacy: posted.at(-1)!.legacy!, body });
+    at += 40_000;
+    return { classes: compared.diffs.map((d) => d.classification), skipped: compared.skipped };
+  };
+  return { minute, state: () => shadow.readiness().find((state) => state.view === "flags")! };
+}
+
+test("W1-T18763 criterion 1: a sample whose body missed one rebuild is skipped, counted and named, and keeps the matches", () => {
+  const { minute, state } = sampledMinutes();
+  assert.deepEqual([minute(true), minute(true)], [{ classes: [], skipped: undefined }, { classes: [], skipped: undefined }], "control: both sides agree");
+  assert.deepEqual(minute(true, "running").classes, ["timing"], "control: the route read the view's value the time before");
+  const missed = minute(false);
+  assert.deepEqual(missed, { classes: [], skipped: "view probe:core missed a rebuild: read at 2026-09-30T12:02:00.000Z, before legacy's previous read" });
+  assert.deepEqual([state().streakSamples, state().skipped, state().lastSkipReason], [3, 1, missed.skipped], "the matches stay, and the skip is on record");
+  assert.deepEqual([minute(true), state().streakSamples], [{ classes: [], skipped: undefined }, 4], "the rebuilt body is compared again");
+});
+
+test("W1-T18763 criterion 2: a body that misses a second rebuild is compared, and its old value is a real difference", () => {
+  const { minute, state } = sampledMinutes();
+  minute(true);
+  minute(true, "running");
+  minute(false);
+  assert.deepEqual([minute(false), state().streakSamples], [{ classes: ["real"], skipped: undefined }, 0]);
+});

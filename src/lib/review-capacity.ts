@@ -1289,21 +1289,27 @@ export interface ReviewMemoryHighCharge {
   measuredMib?: number;
   /** The candidate's learned peak, MiB. */
   candidateMib: number;
+  /** W1-T18794: this daemon runs nothing, no review and no other worker, whose end could free room. */
+  nothingRunning?: boolean;
 }
 
-export type ReviewMemoryHighVerdict = { admit: true; why: "fits" | "unbounded" | "unread" } | { admit: false; reason: string };
+export type ReviewMemoryHighVerdict = { admit: true; why: "fits" | "unbounded" | "unread" | "nothing-to-wait-for" } | { admit: false; reason: string };
 
 /**
  * W1-T15116 — admit the next review only while the daemon cgroup's working set, plus this pass's admitted reviews'
  * charge, plus the candidate, stays at or under memory.high. No count, width or time bound: room admits every
  * candidate (INVARIANT room-still-admits). `unbounded` and `unread` admit as before this task, and say which they were;
  * the memory-pressure and memory-reserve sheds of the width above are untouched. Pure.
+ * W1-T18794: a review that does not fit waits for running work to end. With none running nothing would ever free the room,
+ * so it is admitted, as the host's memory admission does for the same reason ("nothing-to-wait-for"). That admission still
+ * holds each process the review starts under observed pressure, and the container's memory.max still bounds the review.
  */
 export function reviewMemoryHighVerdict(reading: DaemonCgroupMemoryReading, charge: ReviewMemoryHighCharge): ReviewMemoryHighVerdict {
   if (reading.kind === "unbounded") return { admit: true, why: "unbounded" };
   if (reading.kind === "unread") return { admit: true, why: "unread" };
   const projected = reading.workingSetMib + charge.admittedChargeMib + charge.candidateMib;
   if (projected <= reading.highMib) return { admit: true, why: "fits" };
+  if (charge.nothingRunning === true && charge.admitted === 0) return { admit: true, why: "nothing-to-wait-for" };
   const mib = (n: number): string => `${Math.round(n)} MiB`;
   return {
     admit: false,

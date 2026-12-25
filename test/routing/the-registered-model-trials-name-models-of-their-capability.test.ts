@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { trialRecordFor } from "#src/lib/model-adoption-gardener.js";
 import { readModelTrials } from "#src/lib/model-trial.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -20,5 +21,16 @@ test("every registered trial compares two models of its own capability's ladder"
   for (const { id, capability, arms } of trials) for (const { modelId } of Object.values(arms)) {
     assert.equal(claude[modelId], capability, `${id}: ${modelId} is not a ${capability} model`);
     assert.ok(claudeCandidates![capability]!.includes(modelId), `${id}: ${modelId} is not on the ${capability} ladder`);
+  }
+});
+
+test("trials registered from 2026-12-24 on carry the operator's cost limit, and the two that ran before keep the shared ceiling", () => {
+  const trials = readModelTrials(REPO_ROOT);
+  const limits = Object.fromEntries(trials.map(({ id, decision }) => [id, decision.clearlyBetterMaxCostRatio]));
+  assert.deepEqual([limits["sonnet-5-6-low-vs-5-5"], limits["opus-5-6-vs-5-5"], limits["sonnet-5-6-vs-5-5"]], [3, undefined, undefined]);
+  // The adoption gardener copies an older trial's rules into a new one, and the limit does not depend on that one having it.
+  for (const capability of ["frontier", "balanced"]) {
+    const started = trialRecordFor({ model: "claude-next", incumbent: "claude-now", capability }, trials, "2027-06-01");
+    assert.equal(started.decision.clearlyBetterMaxCostRatio, 3, capability);
   }
 });

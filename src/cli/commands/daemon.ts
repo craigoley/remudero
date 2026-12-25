@@ -134,7 +134,7 @@ import { focusGateFor } from "../../lib/focus-gardener.js";
 import { captureHeavyNewBuildStartupGate } from "../../lib/heavy-ready-startup.js";
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { startHoldReadinessObserver } from "../../lib/hold-readiness.js";
-import { startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
+import { askedOnce, startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
 import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { mainEvidenceReader } from "../../lib/stall-verifier.js";
 import { step } from "../../lib/git-push.js";
@@ -1133,7 +1133,8 @@ export function daemonHoldRelease(o: {
     },
     staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
     land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),
-    report: (escalation) => tryEscalateAsync(escalation, { issues: issues ?? ghIssueGatewayAsync(o.owner, o.repo), ledgerPath: o.ledgerPath, runId: o.runId }),
+    report: askedOnce(join(o.stateRoot, "hold-questions-asked.json"), (escalation) =>
+      tryEscalateAsync(escalation, { issues: issues ?? ghIssueGatewayAsync(o.owner, o.repo), ledgerPath: o.ledgerPath, runId: o.runId })),
   };
 }
 
@@ -3331,7 +3332,7 @@ export async function daemonCommand(
           // W1-T14874: then every claim the landed sweep left is judged by the W1-T9432 silence judge, which no lane
           // reaches for a task selection defers as claim-held; a claim silent for 2W is dropped, and nothing is minted.
           return Object.assign(landed.then(async (released) => [...released, ...(await (deps.sweepSilentClaims ?? sweepSilentDispatchClaims)(reserver, await listing, {
-            run: gitClaimRunnerAsync(claimDir), stateDir: dirname(ledgerPath), log, localHost: hostname(),
+            run: gitClaimRunnerAsync(claimDir), stateDir: dirname(ledgerPath), log, localHost: hostname(), hostProbe: realBootSweepHostProbe,
             skip: new Set(released.filter((r) => r.dropped).map((r) => r.taskId)),
           }))]), { listing });
         },

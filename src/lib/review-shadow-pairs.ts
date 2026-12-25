@@ -9,7 +9,7 @@
  * pair gets one `review.shadow_pair.scored` row, and {@link pairScores} turns those into the per-model false-FAIL and
  * detection scores {@link scoreCalibrationModel} reports.
  *
- * ADMISSION is the shadow provider's measured headroom alone ({@link providerEligibility}, the live auction's own test):
+ * ADMISSION is the shadow provider's measured headroom alone ({@link comparisonEligibility}, which stops before live work does):
  * no count, share or percent bound. A pair without headroom is skipped, and its row names the short resource.
  * W1-T17811: a pair also gives way while another green pull request waits for its review ({@link comparisonReviewHold}),
  * and never starts on a pull request that is no longer open.
@@ -34,7 +34,7 @@ import {
 import { REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_STEP_PREFIX, REVIEWER_SHADOW_VERDICT_STEP } from "./reviewer-health.js";
 import { isVerdictOutcomeKind, VERDICT_OUTCOME_STEP } from "./verdict-calibration.js";
 import { readClaudeProviderCapacity } from "./worker.js";
-import { providerEligibility, readCodexCapacity, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
+import { comparisonEligibility, comparisonReservePercent, readCodexCapacity, type ProviderCapacity } from "./worker-provider.js";
 
 /** One pair: both providers, models, verdicts and per-criterion disagreements, or a skip naming the short resource. */
 export const REVIEW_SHADOW_PAIR_STEP = "review.shadow_pair" as const;
@@ -129,8 +129,8 @@ export type ShadowPairAdmission =
     reason: string; headroomPercent: number | null };
 
 /**
- * The admission for one live review's shadow. Only the shadow provider's measured headroom decides it — the live
- * auction's own {@link providerEligibility} over its capacity reading and reserve — and nothing counts pairs or caps a
+ * The admission for one live review's shadow. Only the shadow provider's measured headroom decides it —
+ * {@link comparisonEligibility} over its capacity reading and reserve, so real work outlasts it — and nothing counts pairs or caps a
  * share of them.
  */
 export function shadowPairAdmission(
@@ -138,7 +138,6 @@ export function shadowPairAdmission(
   shadowModel: string | undefined,
   capacity: ProviderCapacity | undefined,
   reservePercent: number,
-  timing?: ProviderHeadroomTiming,
 ): ShadowPairAdmission {
   const provider = shadowProviderOf(live.provider);
   if (provider === undefined) {
@@ -150,18 +149,19 @@ export function shadowPairAdmission(
   if (capacity === undefined) {
     return { admitted: false, provider, short: "capacity-unread", reason: `${provider} capacity could not be read`, headroomPercent: null };
   }
-  const eligibility = providerEligibility(capacity, reservePercent, timing);
+  const eligibility = comparisonEligibility(capacity, reservePercent);
+  const needed = comparisonReservePercent(reservePercent);
   if (!eligibility.eligible) {
     const short = eligibility.reason === "unreadable" ? "capacity-unread" : "headroom";
     const where = eligibility.headroomPercent === null ? "no readable window" : `${eligibility.headroomPercent}% remaining`;
-    return { admitted: false, provider, short, reason: `${provider} is ${eligibility.reason ?? "ineligible"} (${where}, reserve ${reservePercent}%)`,
+    return { admitted: false, provider, short, reason: `${provider} is ${eligibility.reason ?? "ineligible"} (${where}, reserve ${needed}%)`,
       headroomPercent: eligibility.headroomPercent };
   }
   // A shadow runs on subscription headroom only: the auction's credits lane is spend past the reserve, and a measurement
   // that publishes nothing never spends what a build would need. No subscription headroom is a headroom skip.
   if (eligibility.lane !== undefined) {
     return { admitted: false, provider, short: "headroom",
-      reason: `${provider} has no subscription headroom above the reserve (${eligibility.headroomPercent ?? "no"}% remaining, reserve ${reservePercent}%); ` +
+      reason: `${provider} has no subscription headroom above the reserve (${eligibility.headroomPercent ?? "no"}% remaining, reserve ${needed}%); ` +
         `the ${eligibility.lane} lane is not spent on a shadow`, headroomPercent: eligibility.headroomPercent };
   }
   return { admitted: true, provider, model: shadowModel, headroomPercent: eligibility.headroomPercent };
@@ -421,7 +421,6 @@ export interface ShadowPairPorts {
   readRows: () => Promise<Row[]>;
   capacity: (provider: WorkerProviderId) => Promise<ProviderCapacity | undefined>;
   reservePercent: number;
-  timing?: ProviderHeadroomTiming;
   /** Runs one shadow review of the live review's pull request with `model` pinned on `provider`; never publishes. */
   runShadow: (live: PostedLiveReview, model: CalibrationModel, attemptId: string) => Promise<ShadowReviewOutcome>;
   log: (row: Row) => void;
@@ -479,7 +478,7 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
     // An unread capacity admits nothing: the skipped row says `capacity-unread`, never a guessed headroom.
     capacity = undefined;
   }
-  const admission = shadowPairAdmission(live, model, capacity, ports.reservePercent, ports.timing);
+  const admission = shadowPairAdmission(live, model, capacity, ports.reservePercent);
   if (!admission.admitted) {
     ports.log(skippedPairRow(live, admission, ports.clock.iso()));
     return "skipped";

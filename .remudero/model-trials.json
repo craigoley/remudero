@@ -64,7 +64,8 @@
         "confidence": 0.9,
         "minPerArm": 20,
         "horizonHours": 48,
-        "stopOn": "2027-03-15"
+        "stopOn": "2027-03-15",
+        "clearlyBetterMaxCostRatio": 3
       }
     }
   ]

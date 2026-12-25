@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { bodyCreditedMergeTimes, ciFrictionRoundsFromLedger, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, withCiFrictionDestinationPlan, type CiFrictionGit } from "./ci-friction-gardener.js";
+import { bodyCreditedMergeTimes, ciFrictionRoundRow, ciFrictionRoundsFromLedger, cutLedgerRows, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, withCiFrictionDestinationPlan, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { ciFrictionRemedyEffect, isDocOnlyRemedy, parseCiFrictionOrigin, type CiFrictionRemedyTask, type RemedyRound } from "./ci-friction-remedy.js";
 import { relative } from "node:path";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -10,6 +10,7 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { ghIssueGateway, type Escalation } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { GardenEffectsUnreadableError, GardenStateUnreadableError, gardenEffectsPath, gardenStatePath, readGardenEffects, readGardenState, writeGardenEffects, type GardenEffect, type PrState } from "./gardener.js";
+import { briefCause } from "./flow-remedy-gardener.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { GARDENER_RUNTIME_FILE, parseGardenerRuntime } from "./gardener-runtime.js";
@@ -58,6 +59,46 @@ export const OVERSEER_MIN_INTERVAL_MS = HOUR_MS;
 /** The ledger lines the overseer reads — a raw-line prefilter, so the union is not parsed whole.
  *  W1-T10728: the retro's steps match whole, never as a suffix, as does W1-T12834's plan-PR refusal. */
 export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged|landing_refused|garden_dispose_failed)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.(failed|file_failed)|(flow|flake_incident|evidence_coverage)\.filing_failed|issue_revalidation\.(failed|action_failed)|plan\.ops_landing_failed)|retro\.(marker\.advanced|no_op|error|preflight_failed|publication\.escalated)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
+
+/** W1-T18785: every field a pass reads of a row, beside the two price lists. The rows of 14 days were 367 MB of text on
+ *  2026-12-24, nearly all of it scorecard detail that no pass reads, and the pass ran out of its heap. */
+const OVERSEER_ROW_FIELDS = ["step", "ts", "name", "exit", "error", "reason", "heap_exhausted", "streak_failures", "delivered", "issue_url", "gardener",
+  "filing_failed", "landing_refused", "pr_url", "acting", "actions", "awaiting", "causes", "total_pr_hours", "class", "hours", "failures",
+  "gardener_origin", "lane", "exit_class", "untracked"] as const;
+const PRICE_LINE_FIELDS = ["cause", "key", "state", "minutes", "hours"] as const;
+/** A cause is its name, or an object that names its kind too. */
+const CAUSE_FIELDS = ["kind", "name"] as const;
+const NAMING_FIELDS: ReadonlySet<string> = new Set(["class", "cause", "key", "kind", "name"]);
+
+/** W1-T18785: cuts a row to those fields. A cause's name can be a whole refusal text and returns in every pass's rows, so
+ *  each name is held once for all the rows of one read. */
+export function overseerRowCut(): (row: Row) => Row {
+  const names = new Map<string, string>();
+  const once = (value: unknown): unknown => {
+    if (typeof value !== "string") return value;
+    const held = names.get(value);
+    if (held !== undefined) return held;
+    names.set(value, value);
+    return value;
+  };
+  const cut = (row: Row, fields: readonly string[]): Row => {
+    const kept: Row = {};
+    for (const field of fields) {
+      const value = row[field];
+      if (value === undefined) continue;
+      kept[field] = !NAMING_FIELDS.has(field) ? value : isRecord(value) ? cut(value, CAUSE_FIELDS) : once(value);
+    }
+    return kept;
+  };
+  return (row) => {
+    const kept = cut(row, OVERSEER_ROW_FIELDS);
+    for (const list of ["ladder", "priced"]) {
+      if (Array.isArray(row[list])) kept[list] = row[list].map((line: unknown) => isRecord(line) ? cut(line, PRICE_LINE_FIELDS) : line);
+      else if (row[list] !== undefined) kept[list] = row[list];
+    }
+    return kept;
+  };
+}
 
 /**
  * W1-T10728: loops the overseer judges by their failures alone, each with the ledger rows that are its evidence.
@@ -605,11 +646,17 @@ function ladderReading(row: Row): LadderReading | undefined {
     const line = ladder.find(item => item.cause === cause);
     const minutes = price.minutes ?? line?.minutes;
     const hours = price.hours ?? line?.hours ?? (row.causes === 1 ? row.total_pr_hours : undefined);
-    if (isCount(minutes)) return { cause, cost: minutes, unit: "minutes", settled: above };
-    if (isCount(hours)) return { cause, cost: hours, unit: "hours", settled: above };
+    if (isCount(minutes)) return { cause: briefCause(cause), cost: minutes, unit: "minutes", settled: above.map(briefCause) };
+    if (isCount(hours)) return { cause: briefCause(cause), cost: hours, unit: "hours", settled: above.map(briefCause) };
     return undefined;
   }
   return undefined;
+}
+
+/** An escalated stall's `[gardener, cause]` key with the cause as {@link briefCause} names it. */
+function briefStalledKey(key: string): string {
+  const [name, cause] = JSON.parse(key) as [string, string];
+  return JSON.stringify([name, briefCause(cause)]);
 }
 
 function stalledCause(events: readonly GardenerEvent[], rows: readonly Row[], name: string): { reading: LadderReading; costs: number[] } | undefined {
@@ -791,7 +838,8 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
     }
     const { reading, costs } = stalled;
     const key = JSON.stringify([name, reading.cause]);
-    if (state.stalledEscalated[key] !== undefined) continue;
+    // W1-T18793: a cause escalated under its whole text stays escalated under its brief name.
+    if (Object.keys(state.stalledEscalated).some((held) => held === key || briefStalledKey(held) === key)) continue;
     const detail = `Cause ${reading.cause} grew across three successive scorecards (${costs.join(" -> ")} ${reading.unit}) while nothing was drafted or filed. Settled causes above it: ${reading.settled.join(", ") || "none"}.`;
     const escalation = observationEscalation(name, "stalled_cause", detail);
     escalation.taskId += `:${reading.cause}`;
@@ -1131,7 +1179,7 @@ export function productionGardenerOverseerPorts(opts: {
   const roundsOnce = (): RemedyRound[] => {
     if (!rounds) {
       try {
-        rounds = remedyRoundsOf(ciFrictionRoundsFromLedger(readCiFrictionLedgerRecords(opts.stateDir)));
+        rounds = remedyRoundsOf(ciFrictionRoundsFromLedger(readCiFrictionLedgerRecords(opts.stateDir, undefined, undefined, ciFrictionRoundRow)));
       } catch (error) {
         opts.log(`${OVERSEER_NAME}.remedy_rounds_unreadable`, { error: String((error as Error)?.message ?? error) });
         rounds = [];
@@ -1162,10 +1210,11 @@ export function productionGardenerOverseerPorts(opts: {
     }),
     readRows: () => {
       const since = fixedClock(clock.now() - OVERSEER_LEDGER_WINDOW_MS).iso();
-      const read = readLedgerUnionRecordsSync(opts.stateDir, { since, pattern: OVERSEER_STEP_PATTERN,
+      const held = cutLedgerRows(overseerRowCut());
+      const read = readLedgerUnionRecordsSync(opts.stateDir, { ...held.options, since, pattern: OVERSEER_STEP_PATTERN,
         rotationWindowMs: OVERSEER_LEDGER_WINDOW_MS, minRotations: 2, refuseIncomplete: true });
       if (!read.ok) throw new Error(`overseer ledger union incomplete: ${read.unread.length} file(s) unread`);
-      return read.rows;
+      return held.rows;
     },
     retroAttempt: () => loadRetroAttemptRecord(join(opts.stateDir, RETRO_ATTEMPT_FILE)),
     prInfo: (url) => {

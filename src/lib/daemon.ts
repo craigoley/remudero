@@ -3403,11 +3403,13 @@ export function lightPassFixAdmitted(scope?: LightPassScope): boolean {
     scope?.admit?.("fix-dispatch", "light") !== false;
 }
 
-/** W1-T11510: may this light pass arm a ready PR? The ordinary pass, and of the review-only scopes only an
- * interphase-review pass (operator ruling 2026-11-06) and the merge of one posted pass (W1-T18328): an allowlist, so
- * pause, drain, boot, idle and any later scope stay held. Arming only — its repair lanes stay closed ({@link lightPassFixAdmitted}). */
+/** W1-T11510: may this light pass arm a ready PR? The ordinary pass, and of the review-only scopes an interphase-review
+ * pass (operator ruling 2026-11-06), the merge of one posted pass (W1-T18328), and since the operator ruling of 2026-12-24
+ * (W1-T18718) the boot pass and a pass inside a container recycle's own pause. An allowlist: an operator's pause, drain,
+ * idle and any later scope stay held. Arming only — its repair lanes stay closed ({@link lightPassFixAdmitted}). */
 export function lightPassArmAdmitted(scope?: LightPassScope): boolean {
-  return scope?.reviewOnly !== true || scope.scope === "interphase-review" || scope.scope === "posted-pass";
+  return scope?.reviewOnly !== true || scope.scope === "interphase-review" || scope.scope === "posted-pass" ||
+    scope.scope === "boot" || (scope.scope === "pause" && scope.admit?.recycleWait === true);
 }
 
 interface InterphaseReviewClock {
@@ -4214,6 +4216,10 @@ export function recycleWaitAdmission(
     heldBy: "recycle pause, and the review would not end before the first run the wait waits for" });
 }
 
+/** W1-T18718: the admission of a recycle-pause pass no review fits in: it starts no worker and only merges what passed. */
+const mergeOnlyAdmission: RestartAdmission = Object.assign(() => false,
+  { recycleWait: true as const, heldBy: "recycle pause, and no review would end before the first run the wait waits for" });
+
 function recycleWaitPassAdmission(
   recycleWait: (() => RestartAdmission) | undefined, admit: RestartAdmission | undefined,
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -4544,17 +4550,16 @@ function startInFlightTicker(
             // lane is in flight; in a recycle, only a review that ends before the wait (W1-T12241). STOP wins.
             // `daemon.sweep_light.held` keeps meaning "nothing ran" and names which guard held it.
             const stopped = deps.checkStop?.();
+            // W1-T18718: with no review that fits, a recycle's pass still merges what already passed.
             const recycleAdmit = !stopped && isRecyclePauseDetail(lightHalt)
-              ? recycleWaitPassAdmission(owner.sweepRetrigger?.recycleWaitAdmission, admit, log) : undefined;
+              ? recycleWaitPassAdmission(owner.sweepRetrigger?.recycleWaitAdmission, admit, log) ?? mergeOnlyAdmission : undefined;
             const heldBy = stopped
               ? "stop"
-              : isRecyclePauseDetail(lightHalt) && recycleAdmit === undefined
-                ? "recycle_pause"
-                : !deps.sweepLight
-                  ? "no_light_pass"
-                  : pausedReviewPass
-                    ? "review_in_flight"
-                    : lightPassSlotsFull(deps)
+              : !deps.sweepLight
+                ? "no_light_pass"
+                : pausedReviewPass
+                  ? "review_in_flight"
+                  : lightPassSlotsFull(deps)
                     ? "passes_in_flight"
                     : (owner.lanesInFlight?.() ?? 0) === 0
                       ? "no_lane"
@@ -4565,7 +4570,8 @@ function startInFlightTicker(
                 ...(full ? heldLightPassFields(full, daemonClock.now()) : {}) });
               continue;
             }
-            log("daemon.sweep_light.review_only", { phase: owner.phase, detail: lightHalt });
+            log("daemon.sweep_light.review_only", { phase: owner.phase, detail: lightHalt,
+              ...(recycleAdmit === mergeOnlyAdmission ? { merge_only: true } : {}) });
             const waits = new LightPassWaits();
             const pass = (async () => {
               try {
@@ -5292,8 +5298,8 @@ export function startPrActionPump(
 /** W1-T18328 — A PASS POSTED ON GITHUB IS MERGED WHEN GITHUB REPORTS IT. Core's passes run back to back, so a wake that only
  *  ends a sleep changed nothing: on 2026-12-23 a hand-posted pass waited a median 10 minutes to be noticed and 8 more to
  *  merge. Each reported head gets its own small light pass, one at a time and beside the ordinary ones, whose two slots
- *  ({@link LIGHT_PASSES_ALIVE}) are the wait this lane exists to skip. A stop, a pause, a latched restart or a failure
- *  drops the head: the next sweep reads the pass itself, as it always did. W1-T18477: `decidedRestart` answers only for a
+ *  ({@link LIGHT_PASSES_ALIVE}) are the wait this lane exists to skip. A stop, an operator's pause (not a container
+ *  recycle's, W1-T18718), a latched restart or a failure drops the head: the next sweep reads the pass itself, as it always did. W1-T18477: `decidedRestart` answers only for a
  *  restart that is decided. While one was merely likely, 10 of the lane's first 11 passes were dropped and none merged. */
 export function startPostedPassLane(
   deps: Pick<DaemonDeps, "watchPostedPasses" | "sweepLight" | "checkStop" | "checkPause">,
@@ -5309,7 +5315,9 @@ export function startPostedPassLane(
   const drain = async (): Promise<void> => {
     for (const postedHead of waiting) {
       waiting.delete(postedHead);
-      const heldBy = stopped ? "lane_stopped" : deps.checkStop?.() ? "stop" : deps.checkPause?.() ? "pause" : decidedRestart() ? "restart_latch" : undefined;
+      const pause = deps.checkPause?.();
+      const heldBy = stopped ? "lane_stopped" : deps.checkStop?.() ? "stop"
+        : pause && !isRecyclePauseDetail(pause) ? "pause" : decidedRestart() ? "restart_latch" : undefined;
       if (heldBy) {
         log("daemon.sweep_light.held", { phase: "posted-pass", head_sha: postedHead, reason: heldBy });
         continue;
@@ -8067,6 +8075,9 @@ export async function runDaemon(
   let likelyLengths: { atMs: number; lengths: RestartWindow["lengths"] } | undefined;
   const likelyRestartAdmission: RestartAdmission = (kind, surface) => {
     if (kind === "dispatch-refill") return true;
+    // W1-T18808: with no standby, a due restart that only running work puts off is decided once no review runs, so a review
+    // admitted now is not given up. `overdueRestart` counts from the same condition and holds reviews once it lasts too long.
+    if (kind !== "fix-dispatch" && restartOnceIdle !== undefined && deps.handoff?.enabled() !== true) return true;
     const likely = restartLikely();
     if (likely === undefined) return true;
     const nowMs = daemonClock.now();
@@ -11430,8 +11441,9 @@ export async function runDaemon(
         // W1-T18393: so does a stop for missing data, once the ledger has released that very run. A daemon that stays up for days
         // would otherwise hold the task until its next restart.
         // W1-T18537: and so does a stop for more files, once the record declares them.
+        // W1-T18774: and so does a finished build that could not open, once the record replaced the proof that stopped it.
         const hold = independentFailureBlocksThisRun.get(taskId);
-        if ((hold?.verdict === EXTERNAL_DATA_VERDICT || release?.evidence === "scope_granted") &&
+        if ((hold?.verdict === EXTERNAL_DATA_VERDICT || release?.evidence === "scope_granted" || release?.evidence === "proof_corrected") &&
           hold?.runId !== undefined && release?.blockingRunId === hold.runId) {
           independentFailureBlocksThisRun.delete(taskId);
         }
@@ -12157,14 +12169,15 @@ export async function runDaemon(
     const parkedLanes: Array<{ lane: number; finished: Task; wake: (next: Promise<Task | undefined>) => void }> = [];
     const laneParkedFor = new Map<number, string>();
     let opsPendingWakeScheduled = false;
-    // One row per lane and reason, not per tick; the row for a closed API window names when the lane is asked again.
-    const parkLane = (lane: number, finished: Task, reason: string, phaseAgeMs: number): Promise<Task | undefined> => {
-      if (laneParkedFor.get(lane) !== reason) log("dispatch.lane_parked", { lane, finished_task: finished.id, reason, phase_age_ms: phaseAgeMs,
+    // One row per lane and reason, not per tick; a failed `read` is one reason, though its error text may change each time.
+    const parkLane = (lane: number, finished: Task, reason: string, phaseAgeMs: number, read?: string): Promise<Task | undefined> => {
+      if (laneParkedFor.get(lane) !== (read ?? reason)) log("dispatch.lane_parked", { lane, finished_task: finished.id, reason, phase_age_ms: phaseAgeMs,
+        ...(read === undefined ? {} : { read }),
         ...(reason === "blocked_transient" ? { resumes_at_ms: apiWindowHeldUntilMs, consecutive_different_tasks: phaseApiWindow.streak } : {}),
         ...(reason === START_REFUSED_HOLD ? { resumes_at_ms: startHeldUntilMs } : {}),
         waiting_on: [...inFlightTasks].map((t) => t.id) });
       sampleLaneChange();
-      laneParkedFor.set(lane, reason);
+      laneParkedFor.set(lane, read ?? reason);
       if (reason === "source_pending" && !opsPendingWakeScheduled) {
         opsPendingWakeScheduled = true;
         // Leave the single-consumer GitHub wake signal with the sweep ticker.
@@ -12244,9 +12257,10 @@ export async function runDaemon(
     // W1-T13695: a grow is never parked. Its hold is the refill path's own row, once per lane and reason; the next
     // in-flight tick decides the lane again.
     const growHeldFor = new Map<number, string>();
-    const holdGrow = (lane: number, reason: string, extra: Record<string, unknown> = {}): undefined => {
-      if (growHeldFor.get(lane) !== reason) log("dispatch.lane_refill_held", { lane, finished_task: null, reason, ...extra, grow: true });
-      growHeldFor.set(lane, reason);
+    const holdGrow = (lane: number, reason: string, extra: Record<string, unknown> = {}, read?: string): undefined => {
+      if (growHeldFor.get(lane) !== (read ?? reason)) log("dispatch.lane_refill_held", { lane, finished_task: null, reason,
+        ...(read === undefined ? {} : { read }), ...extra, grow: true });
+      growHeldFor.set(lane, read ?? reason);
       return undefined;
     };
     type RefillExpediteCheck = { allowed: boolean; launchCount: number; timing: ReturnType<typeof dispatchSelectionTiming> };
@@ -12379,6 +12393,10 @@ export async function runDaemon(
         let publicRefillFallback = publicFallback;
         let withheldForOps: Task | undefined;
         let boardUnreadable = false;
+        let failedRead: "merged set" | "plan" | undefined;
+        const takeRead = <T>(read: NonNullable<typeof failedRead>, take: () => T): T => {
+          try { return take(); } catch (e) { failedRead = read; throw e; }
+        };
         let flowHold: ReturnType<typeof enforceBuildShare>["flowHold"];
         let offered: boolean | undefined; // W1-T15291: whether this refill's selection offered a candidate
         // W1-T15171: an expedite refill held before its reads holds as origin/main does; one held after it began reading
@@ -12448,7 +12466,7 @@ export async function runDaemon(
           const poolIds = new Set(pool.map((t) => t.id));
           for (const d of fits.serialized) if (poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
           if (!publicRefillFallback && shouldRefreshOpsPendingWait(refillOpsPendingHold)) {
-            const latest = captureOpsDispatchPlan(refillPublicPlan);
+            const latest = takeRead("plan", () => captureOpsDispatchPlan(refillPublicPlan));
             refillOpsPendingHold = opsPendingHold;
             if (latest.plan !== snapshot.plan) {
               refillReselectionPlan = latest.plan;
@@ -12470,7 +12488,8 @@ export async function runDaemon(
           } else next = candidates[0];
           if (next) nextSnapshot = snapshot;
         };
-        const readFailed = (e: unknown): void => {
+        const readFailed = (e: unknown, read = failedRead): void => {
+          failedRead = read;
           reason = `refill read failed: ${String((e as Error)?.message ?? e)}`;
         };
         // W1-T14233: only a promised closed-PR read makes a refill wait.
@@ -12500,10 +12519,10 @@ export async function runDaemon(
           // A review hold may take precedence over an empty expedite refill, but that selection still
           // represents the WIP-held path and must not erase ordinary build demand.
           if (expediteSelecting && !next) offered = undefined;
-          if (!review && boardUnreadable && inFlightTasks.size > 0) {
+          if (!review && (boardUnreadable || (failedRead && !expediteSelecting)) && inFlightTasks.size > 0) {
             if (selecting) interruptHostHeadroom();
             timing.write();
-            return grow ? holdGrow(lane, reason!) : parkLane(lane, finished!, reason!, phaseAgeMs);
+            return grow ? holdGrow(lane, reason!, {}, failedRead) : parkLane(lane, finished!, reason!, phaseAgeMs, failedRead);
           }
           // W1-T6274: the reads above are awaited; a restart, stop or pause decided meanwhile still holds the lane.
           const lateCandidate = next ?? withheldForOps;
@@ -12577,7 +12596,7 @@ export async function runDaemon(
             if (selectedPlan === undefined) refillPublicPlan = plan;
             const pendingBeforeCapture = shouldRefreshOpsPendingWait(opsPendingHold) || shouldRefreshOpsPendingWait(batchOpsPendingHold);
             const refillPlan = selectedPlan ?? (!publicRefillFallback && deps.readOpsTaskDispatch
-              ? timing.probe("captureOpsDispatchPlan", () => captureOpsDispatchPlan(refillPublicPlan).plan) : refillPublicPlan);
+              ? timing.probe("captureOpsDispatchPlan", () => takeRead("plan", () => captureOpsDispatchPlan(refillPublicPlan).plan)) : refillPublicPlan);
             refillOpsPendingHold = refillPlan === refillPublicPlan ? opsPendingHold : undefined;
             const restored = publicRefillFallback?.isMerged;
             if (restored) return deps.readLiveState ? decideLive(refillPlan, restored)
@@ -12594,31 +12613,32 @@ export async function runDaemon(
             const refillRead = freshProjection ? deps.refreshMergedAsync
               : deps.refreshMergedAsync && (deps.refreshMergedForRefill ?? deps.refreshMergedAsync);
             if (refillRead) {
-              return timing.probe("refreshMerged", () =>
-                freshProjection ? refillRead(refillPlan, "catalog-reselection") : refillRead(refillPlan)).then(
+              return timing.probe("refreshMerged", () => takeRead("merged set", () =>
+                freshProjection ? refillRead(refillPlan, "catalog-reselection") : refillRead(refillPlan))).then(
                 (isMerged) => {
                   timing.noteRefreshMergedPhases(deps.takeRefreshMergedPhases?.());
                   timing.noteTickReadStages(deps.takeTickReadStages?.());
                   if (deps.readLiveState) return decideLive(refillPlan, isMerged);
                   return decideThenConclude({ plan: refillPlan, isMerged });
                 },
-                (e) => { readFailed(e); return conclude(); },
+                (e) => { readFailed(e, "merged set"); return conclude(); },
               );
             }
-            const isMerged = timing.probe("refreshMerged", () => deps.refreshMerged(refillPlan));
+            const isMerged = timing.probe("refreshMerged", () => takeRead("merged set", () => deps.refreshMerged(refillPlan)));
             timing.noteRefreshMergedPhases(deps.takeRefreshMergedPhases?.());
             timing.noteTickReadStages(deps.takeTickReadStages?.());
             if (deps.readLiveState) return decideLive(refillPlan, isMerged);
             return decideThenConclude({ plan: refillPlan, isMerged });
           } catch (e) {
-            // The failure is carried as the reason: an unreadable board parks the lane (W1-T13283), any other read holds it.
+            // The failure is the reason: a board (W1-T13283), merged-set or plan read (W1-T13422) parks the lane, any other holds it.
             readFailed(e);
           }
           return conclude();
         };
         if (reason !== undefined) return conclude();
         // W1-T7743: the reload is awaited (its git runs off the loop); a deps object with no reloader stays synchronous.
-        return deps.reloadPlan ? timing.probe("reloadPlan", reloadPlanBinding).then(() => decideFromPlan()) : decideFromPlan();
+        return deps.reloadPlan ? timing.probe("reloadPlan", reloadPlanBinding)
+          .then(() => decideFromPlan(), (e) => { readFailed(e, "plan"); return conclude(); }) : decideFromPlan();
       };
       const runBranchRead = reason === undefined ? readRunBranchesFor(timing, "lane-refill", tickRunBranchListing) : undefined;
       return runBranchRead instanceof Promise ? runBranchRead.then(chooseRefill) : chooseRefill(runBranchRead);

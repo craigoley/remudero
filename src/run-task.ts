@@ -163,7 +163,10 @@ import { createIndexedLifetimeAccounting, tallyAuditedLifetimeDispatches, type L
 import { defaultCreditOverridePath, planCreditOverridePath, durableDependencyCredit, loadCreditOverrides, SERVE_KEEPS_CREDITS_IN_MEMORY,
   type CreditOverrideRow, type CreditReadState, type CreditStore, type ProjectPlanPhases } from "./lib/status.js";
 import type { DependencyMergeEvidence } from "./lib/plan.js";
-import { porcelainChangedPaths, porcelainStatusEntries, stagedDeletionPaths } from "./lib/porcelain-status.js";
+import {
+  addAllArgs, pathIsUnderDeclaredSurface, porcelainChangedPaths, porcelainStatusEntries, sandboxPlaceholderPaths, stagedDeletionPaths, WORKER_CHANGED_NOTHING_REASON,
+} from "./lib/porcelain-status.js";
+export { WORKER_CHANGED_NOTHING_REASON };
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
 import { DEFAULT_WORKER_QUIET_FLOOR_MS } from "./lib/worker.js";
 void DEFAULT_WORKER_QUIET_FLOOR_MS;
@@ -647,6 +650,7 @@ import {
 } from "./lib/drain.js";
 import { readRestartHistoryLines, type RetroCheckCompanions, type RetroReadProjection, restartWorkHistory, type DaemonFreshness, type IntakeRungDecision, type IntakeRungRunResult, type LightPassScope, type ReviewAdmissionGate, type SweepCycleOutcome, pendingWorkerBoundaryHandoffs, v8HeapStatistics } from "./lib/daemon.js";
 export { readRestartHistoryLines } from "./lib/daemon.js";
+import { noteReviewLaneChild } from "./lib/review-lane-children.js";
 import { holdReviewWorktree, releaseReviewWorktree } from "./lib/review-worktree-reclaim.js";
 import { ReviewerWorktreeLeasedError, withReviewerWorktreeLease } from "./lib/reviewer-worktree-lease.js";
 import { reviewerTreeCutRoot } from "./lib/reviewer-tree-reaper.js";
@@ -843,6 +847,7 @@ import {
   stagedTaskFileIds,
   stagedTaskFiles,
   stagedTaskFileOrigins,
+  stagedTaskFileTexts,
   taskFileOrigin,
   taskIdOfTaskFileText,
   taskFilesLandingBranchAsync,
@@ -860,6 +865,7 @@ import {
 // renderTraceChain/traceForward/traceReverse: only traceCommand read them, and it moved to
 // src/lib/report-commands.ts (W1-T2888); ghTraceGateway has a second caller here and stays.
 import { ghTraceGateway } from "./lib/trace.js";
+import { inCheckout, runSessionDraftPass, sessionDraftGit, sessionDraftsDue, type SessionDraftPorts } from "./lib/triage-session-drafts.js";
 import { CONVENTIONAL_LIMITS, checkCommitMessage, defaultPreflightSpawn, fitConventionalTitle, runPreflight, shapeCommitMessage, wrapBodyLines, type PreflightDeps, type PreflightSpawn } from "./lib/commit-message.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "./lib/plan-filing-fix-guard.js";
 import { resolveProjectPreflight, runProjectPreflight } from "./lib/ci-project-preflight.js";
@@ -2334,6 +2340,8 @@ export async function spawnRmdReviewForFreshTree(
       // The child IS at origin/main, so a self-sync there is a refusal and a wasted fetch.
       env: reviewAdmissionEnv({ ...parentEnv, RMD_SELF_SYNC_DONE: "1", ...(appConfigured ? { GH_TOKEN: "" } : {}) }),
     });
+    // W1-T18794: the review runs in this child, so its memory is that review's own in the daemon's memory.high check.
+    noteReviewLaneChild(child.pid, child);
     const stopPhase = followFreshTreePhase(reviewPhaseFileFor(exitFile), onPhase);
     let entryReport = "";
     (child.stdio[3] as import("node:stream").Readable).on("data", (chunk: Buffer) => {
@@ -3181,7 +3189,7 @@ import { branchCitationPattern, branchNamesFingerprint, containingPullState, dec
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
 import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
 import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js";
-import { planAmendmentReceipt, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
+import { planAmendmentReceipt, recordReplacedProof, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
 import { resolveOwnerRepoAt, resolveOwnerRepoAtAsync } from "./lib/owner-repo.js";
 import { mintProductTaskId, mintProductTaskIdAsync, planTextsAt, productIdFormat, taskIdNamespace, type ProductTaskIdMint, type TaskIdNamespace } from "./lib/task-id-namespace.js";
@@ -3351,10 +3359,13 @@ export function buildEscalationTriageRuntime(
             log: (step, extra = {}) => appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: e.taskId, step, ...extra }),
           }).draftRefusalAmendments!;
           // W1-T17657: a verified proposal for this head is written as the proof itself (and expedited), not as a pointer.
+          const proposal = proofProposals.get(e.taskId);
           const [result] = await draft([triageAmendmentCandidate(
-            { taskId: e.taskId, runId: e.runId ?? deps.runId, summary: e.summary, detail: e.detail },
-            proofProposals.get(e.taskId))]);
-          return planAmendmentReceipt(e.taskId, result);
+            { taskId: e.taskId, runId: e.runId ?? deps.runId, summary: e.summary, detail: e.detail }, proposal)]);
+          // W1-T17753: an amendment that was open already counts only when its own copy of the record lost the refused proof.
+          return planAmendmentReceipt(e.taskId, result?.outcome === "deduped" && proposal !== undefined
+            ? { ...result, proofReplaced: stagedTaskFileTexts(config.root).some(({ text }) => recordReplacedProof(text, e.taskId, proposal.oldProof)) }
+            : result);
         },
         rekick_once: (e) => {
           const receipt = `one dispatch requested for ${e.taskId}; clear its kick marker to undo`;
@@ -6213,10 +6224,11 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
     ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-conflict" });
+  let titleFields: { title_refused?: string } = {};
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
       deps.log("fix.commit_refused", { ...roundFields(), reason });
-      deps.log("fix.done", { ...roundFields(), subtype: "commit_refused" });
+      deps.log("fix.done", { ...roundFields(), ...titleFields, subtype: "commit_refused" });
     }
     return { outcome: "refused" as const, reason, preflight: verdict };
   };
@@ -6249,10 +6261,11 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
       if (markers.status === 0) return refuse(`conflict markers remain: ${markers.out.split("\n")[0]}`);
       if (markers.status !== 1) return refuse(`checking for conflict markers failed: ${markers.error}`);
     }
-    const proposedTitle = /^PR_TITLE:[ \t]*(.+)$/m.exec(report)?.[1];
+    const proposal = proposedPlanTitle(report);
+    titleFields = proposal.fields;
     const proposedAcceptance = /^PR_ACCEPTANCE:[ \t]*\r?\n([\s\S]*?)^END_PR_ACCEPTANCE[ \t]*$/m.exec(report)?.[1];
     const proposedBody = /^PR_BODY:[ \t]*\r?\n([\s\S]*?)^END_PR_BODY[ \t]*$/m.exec(report)?.[1];
-    if (proposedTitle) metadata.title = proposedTitle.trim();
+    if (proposal.title !== undefined) metadata.title = proposal.title;
     if (proposedBody) metadata.body = proposedBody.trimEnd();
     if (proposedAcceptance) {
       const check = acceptanceAuthorTimeCheck(proposedAcceptance);
@@ -6276,7 +6289,7 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
     if (metadata.title !== input.title || metadata.body !== input.body) await deps.updateMetadata(metadata);
     await deps.push(sha);
     deps.log("sweep.plan_round.merged", { pr_number: pr.prNumber, head_sha: pr.headSha, merge_sha: sha, conflicted: unmerged });
-    if (roundId) deps.log("fix.done", { ...roundFields(), subtype: "success", pushed_head_sha: sha });
+    if (roundId) deps.log("fix.done", { ...roundFields(), ...titleFields, subtype: "success", pushed_head_sha: sha });
     return { outcome: "pushed", headSha: sha, preflight: verdict };
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
@@ -6297,6 +6310,32 @@ function fixRoundCommitMessage(report: string, subject: string, prTaskId?: strin
   return carried ? subject : [subject, line].join("\n\n");
 }
 
+/** W1-T10047: what `anchoredCommitMessage` or commitlint could not use in a plan round's report. */
+function unusableCommitMessageForm(report: string): string {
+  const subject = [...report.matchAll(/^[ \t]*COMMIT_MESSAGE:(.*)$/gim)].at(-1)?.[1]!.trim();
+  if (subject === undefined) return /COMMIT_MESSAGE[^\w\n]*:/i.test(report) ? "unanchored" : "absent";
+  if (subject.length > CONVENTIONAL_LIMITS.headerMaxLength) return "over-length";
+  return `invalid:${checkCommitMessage(subject).map((violation) => violation.rule).join(",")}`;
+}
+
+/** The title a plan round's report proposes. It is optional, and preflight refuses the whole round for one that breaks the
+ *  commit rules, so such a title is left out and the pull request keeps the title it has. */
+function proposedPlanTitle(report: string): { title?: string; fields: { title_refused?: string } } {
+  const title = /^PR_TITLE:[ \t]*(.+)$/m.exec(report)?.[1]?.trim();
+  if (!title) return { fields: {} };
+  const rules = checkCommitMessage(title).map((violation) => violation.rule);
+  return rules.length === 0 ? { title, fields: {} } : { fields: { title_refused: rules.join(",") } };
+}
+
+/** W1-T10047: `derivedFixCommit` for a plan round. A check name is CI text, so only its plain characters are kept. */
+function derivedPlanRoundSubject(check: string | undefined, prNumber: number): string {
+  const prefix = "chore(plan): repair ";
+  const suffix = ` on #${prNumber}`;
+  const name = (check ?? "").toLowerCase().replace(/[^a-z0-9_./-]+/g, " ").trim()
+    .slice(0, CONVENTIONAL_LIMITS.headerMaxLength - prefix.length - suffix.length).trimEnd();
+  return `${prefix}${name || "plan checks"}${suffix}`;
+}
+
 export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Promise<{ outcome: "pushed" | "refused" | "metadata-repaired" | "not-started"; headSha?: string; reason?: string; preflight?: PlanPrPreflightResult }> {
   if (input.conflict === true) return runPlanScopedConflictRound(input);
   const { pr, deps, worktreePath } = input;
@@ -6311,10 +6350,12 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
     ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-gate" });
+  let subjectFields: Record<string, unknown> = {};
+  let titleFields: { title_refused?: string } = {};
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
       deps.log("fix.commit_refused", { ...roundFields(), reason });
-      deps.log("fix.done", { ...roundFields(), subtype: "commit_refused" });
+      deps.log("fix.done", { ...roundFields(), ...subjectFields, ...titleFields, subtype: "commit_refused" });
     }
     return { outcome: "refused" as const, reason, preflight: verdict };
   };
@@ -6368,9 +6409,10 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       const prior = git(["diff", "--unified=0", `origin/main...${pr.headSha}`, "--", path]);
       if (untouchedPlanCriterion(diff, prior, path)) return refuse(`plan round changed an untouched criterion in ${path}`);
     }
-    const proposedTitle = /^PR_TITLE:[ \t]*(.+)$/m.exec(report)?.[1];
+    const proposal = proposedPlanTitle(report);
+    titleFields = proposal.fields;
     const proposedAcceptance = /^PR_ACCEPTANCE:[ \t]*\r?\n([\s\S]*?)^END_PR_ACCEPTANCE[ \t]*$/m.exec(report)?.[1];
-    if (proposedTitle) metadata.title = proposedTitle.trim();
+    if (proposal.title !== undefined) metadata.title = proposal.title;
     if (proposedAcceptance) {
       const check = acceptanceAuthorTimeCheck(proposedAcceptance);
       if (!check.ok) return refuse(check.message);
@@ -6379,8 +6421,15 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     if (!filingSelfCreditCheck(metadata.body, introduced).ok || !acceptanceAuthorTimeCheck(metadata.body).ok) return refuse("the proposed filing body fails author-time acceptance");
     let sha = pr.headSha;
     if (changed.length) {
-      const subject = parseReport(report)?.commitMessage;
-      if (!subject || checkCommitMessage(subject).length) return refuse("the plan round needs a valid COMMIT_MESSAGE");
+      let subject = parseReport(report)?.commitMessage;
+      subjectFields = { subject_source: "worker-authored" };
+      if (!subject || checkCommitMessage(subject).length) {
+        const form = unusableCommitMessageForm(report);
+        subject = `${derivedPlanRoundSubject((initial.failures[0] ?? initial.unreadable[0])?.check ?? pr.ciFailures?.[0]?.name,
+          pr.prNumber)}\n\nHarness-derived subject: ${form}`;
+        subjectFields = { subject_source: "harness-derived", commit_message_form: form,
+          report_tail: report.slice(-REFUSED_REPORT_TAIL_CHARS) };
+      }
       const message = fixRoundCommitMessage(report, subject);
       const alreadyDeleted = stagedDeletionPaths(status, worktreePath);
       const addable = changed.filter((path) => !alreadyDeleted.has(path));
@@ -6388,7 +6437,10 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       const filedTask = taskIdFromRunBranch(pr.headRefName) === input.task.id && namesATask(input.task.id);
       git(["commit", "-m", message, ...(filedTask ? ["-m", `Remudero-Task: ${input.task.id}`] : [])]);
       sha = git(["rev-parse", "HEAD"]).trim();
-    } else if (metadata.title === input.title && metadata.body === input.body) return refuse("the worker changed nothing");
+    } else if (metadata.title === input.title && metadata.body === input.body) {
+      const refusedTitle = titleFields.title_refused;
+      return refuse(`the worker changed nothing${refusedTitle === undefined ? "" : `, and its proposed PR title breaks ${refusedTitle}`}`);
+    }
     const filingRefusal = planFilingFixRoundRefusal(await readPlanFilingFixRoundInput(
       files, pr.headSha, sha, git));
     if (filingRefusal) return refuse(filingRefusal);
@@ -6397,11 +6449,11 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     if (!verdict.ok || verdict.unreadable.length || verdict.timedOut) return refuse((verdict.failures[0] ?? verdict.unreadable[0] ?? verdict.timedOut?.[0])!.firstLine, verdict);
     if (metadata.title !== input.title || metadata.body !== input.body) await deps.updateMetadata(metadata);
     if (sha === pr.headSha) {
-      deps.log("fix.done", { ...roundFields(), subtype: "success" });
+      deps.log("fix.done", { ...roundFields(), ...titleFields, subtype: "success" });
       return { outcome: "metadata-repaired", headSha: sha, preflight: verdict };
     }
     await deps.push(sha);
-    deps.log("fix.done", { ...roundFields(), subtype: "success", pushed_head_sha: sha });
+    deps.log("fix.done", { ...roundFields(), ...subjectFields, ...titleFields, subtype: "success", pushed_head_sha: sha });
     return { outcome: "pushed", headSha: sha, preflight: verdict };
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
@@ -8477,7 +8529,8 @@ export function commitGeneratorOutputViaGit(opts: {
       `commitGeneratorOutputViaGit: snapshot.error ${String((e as Error)?.message ?? e)}\n`,
     );
   }
-  git(opts.cwd, ["add", "-A"]);
+  const placeholders = sandboxPlaceholderPaths(opts.cwd, git(opts.cwd, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]));
+  git(opts.cwd, addAllArgs(placeholders));
   if (carried) {
     try {
       // W1-T15824: a carried edit is unstaged again, so the commit holds only what the generator changed.
@@ -8493,7 +8546,7 @@ export function commitGeneratorOutputViaGit(opts: {
       throw resetError;
     }
   }
-  const staged = carried ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
+  const staged = carried || placeholders.size > 0 ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
   if (staged.trim().length === 0) return { sha: "", changed: false };
   try {
     git(opts.cwd, ["commit", "-m", opts.message]);
@@ -9749,7 +9802,7 @@ export function createProbeVerdictCache(): ProbeVerdictCache {
   return createProbeVerdictCacheFromModule();
 }
 
-/** The one cache a daemon's implement lanes share — they run inside the daemon's own process. */
+// W1-T18827: a daemon's builds are processes of their own, so it serves them its one cache on a pipe (lib/probe-verdicts.ts).
 
 
 
@@ -14291,7 +14344,7 @@ function* reapBranchesSteps(
   const containmentError = (why: string) => printError(`rmd reap-branches: PR-head containment: ${why}`);
   const containmentGit = opts.exec?.bind(undefined, "git") ??
     ((args: string[], input?: string) => gitLeaf(checkoutRoot, args, { input, maxBuffer: 1 << 26 }));
-  const containment = candidateShas.size === 0 ? undefined : yield* readPullHeadContainmentSteps(
+  let containment = candidateShas.size === 0 ? undefined : yield* readPullHeadContainmentSteps(
     containmentGit, candidateShas, containmentError,
   );
   const leftoverPullSets = opts.onLeftoverPullSetsUpdate && (yield* removeLeftoverPullSetsSteps(
@@ -14559,20 +14612,32 @@ function* reapBranchesSteps(
   const openNumbers = new Set<string>();
   let openSnapshotMatches = true;
   try {
-    const readShas = containment !== undefined;
-    const raw = yield* step(() => exec("gh", [
-      "api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`, "--jq",
-      readShas ? '.[]|"\\(.head.ref)\\t\\(.number)\\t\\(.head.sha)"' : ".[].head.ref",
-      ...(readShas ? ["--paginate"] : []),
-    ]));
-    openHeads = new Set();
-    for (const line of raw.split("\n").filter((l) => l.trim())) {
-      const [name, number, sha] = line.trim().split("\t");
-      openHeads.add(name);
-      if (readShas) {
-        openNumbers.add(number);
-        if (!sha || containment.headShas.get(number) !== sha) openSnapshotMatches = false;
+    // The patch-id reads above take minutes on a large corpus, and any open PR that moves meanwhile voids the whole
+    // walk. So a stale walk is read once more here, seconds before the open heads it is compared with.
+    for (let walkedAgain = false; ; walkedAgain = true) {
+      openHeads = undefined;
+      openNumbers.clear();
+      openSnapshotMatches = true;
+      const readShas = containment !== undefined;
+      const raw = yield* step(() => exec("gh", [
+        "api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`, "--jq",
+        readShas ? '.[]|"\\(.head.ref)\\t\\(.number)\\t\\(.head.sha)"' : ".[].head.ref",
+        ...(readShas ? ["--paginate"] : []),
+      ]));
+      openHeads = new Set();
+      for (const line of raw.split("\n").filter((l) => l.trim())) {
+        const [name, number, sha] = line.trim().split("\t");
+        openHeads.add(name);
+        if (containment !== undefined) {
+          openNumbers.add(number);
+          if (!sha || containment.headShas.get(number) !== sha) openSnapshotMatches = false;
+        }
       }
+      if (openSnapshotMatches || walkedAgain) break;
+      const fresh = yield* readPullHeadContainmentSteps(containmentGit, candidateShas, containmentError);
+      if (fresh === undefined) break;
+      containment = fresh;
+      for (const f of eligible) pullsByBranch.set(f.name, fresh.pullsByTip.get(liveHeads.get(f.name)!) ?? []);
     }
   } catch (err) {
     const why = String((err as Error)?.message ?? err);
@@ -14642,6 +14707,8 @@ function* reapBranchesSteps(
         ...("error" in claims ? { claims_error: claims.error } : {}),
         open_heads_read: openHeads !== undefined,
         would_reap: staleHolds.length,
+        withheld: staleHolds.length - actable.length,
+        open_pulls_moved: !openSnapshotMatches,
         archived: outcome.archived,
         failed: outcome.failed,
         capped: outcome.capped,
@@ -14673,6 +14740,7 @@ function* reapBranchesSteps(
         step: "branch_reap.pruned",
         withheld: screen!.withheld.length,
         withheld_branches: screen!.withheld.map((w) => w.name),
+        open_pulls_moved: !openSnapshotMatches,
         deleted: outcome.deleted.length,
         skipped: outcome.skipped.length,
         failed: outcome.failed.reduce((n, f) => n + f.names.length, 0),
@@ -22110,6 +22178,26 @@ export function buildSuccessorAlertHandler(opts: {
   };
 }
 
+/** Tell a person that the model `task` waits for can be used now. The text names the task only: the model can be private. */
+export function buildWantedModelAlertHandler(opts: Parameters<typeof buildSuccessorAlertHandler>[0]): (task: string) => string | null {
+  return (task) => {
+    const { owner, repo } = (opts.resolveOwnerRepo ?? resolveOwnerRepo)();
+    return (opts.successorEscalate ?? tryEscalate)(
+      {
+        class: "MANUAL",
+        taskId: task,
+        summary: `The model ${task} waits for is now in our Azure account's list`,
+        detail: `The daily model watch found the model that ${task} waits for. The task's own record names it. ` +
+          "It can be deployed now, and then the task can be released.",
+        options: [{ label: "Deploy it and release the task", detail: `Follow the steps in the record of ${task}.` }],
+        recommendation: "Deploy it and release the task",
+        consequence: "Without a deployment, the task stays on hold.",
+      },
+      { issues: (opts.issueGateway ?? ghIssueGateway)(owner, repo), ledgerPath: opts.ledgerPath, runId: opts.runId },
+    );
+  };
+}
+
 export function buildCoverageNightlyDaemonHook(opts: Omit<Parameters<typeof readCoverageNightlySummary>[0], "cadence"> & {
   next(): GithubPostureFinding[] | Promise<GithubPostureFinding[]>;
 }): () => Promise<GithubPostureFinding[]> {
@@ -22253,7 +22341,10 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       );
       const successorRunId = `MODEL-SUCCESSOR-CADENCE-${cadenceClock.now()}`;
       const successorLedgerPath = ledgerPathFor(configFor());
-      const successorWatch = deps.successorWatch ?? buildModelReleaseWatch({ checkoutRoot: repoRoot, stateDir: join(root, "state"), clock: cadenceClock });
+      const successorAlerts = policyFor().values.measurementCadence.escalate
+        ? { ledgerPath: successorLedgerPath, runId: successorRunId, successorEscalate: deps.successorEscalate } : undefined;
+      const successorWatch = deps.successorWatch ?? buildModelReleaseWatch({ checkoutRoot: repoRoot, stateDir: join(root, "state"), clock: cadenceClock,
+        alertWanted: successorAlerts && buildWantedModelAlertHandler(successorAlerts) });
       const successorWatchReading = await successorWatch({
         config: configFor(),
         routedModels: routedModelIdsFromCheckout(repoRoot),
@@ -22265,13 +22356,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
           lane: "measurement-cadence",
           ...row,
         } as LedgerLine),
-        alert: policyFor().values.measurementCadence.escalate
-          ? buildSuccessorAlertHandler({
-              ledgerPath: successorLedgerPath,
-              runId: successorRunId,
-              successorEscalate: deps.successorEscalate,
-            })
-          : undefined,
+        alert: successorAlerts && buildSuccessorAlertHandler(successorAlerts),
       });
       const bakeoffConfig = configFor();
       const bakeoffMounts = loadMounts(mountsPath(repoRoot));
@@ -27446,6 +27531,63 @@ export function withShardRepairs(stateDir: string, repairs: () => void | Promise
   }, { due: () => shardRepairsPending(stateDir) || (garden.due?.() ?? true) });
 }
 
+/** W1-T17902: the plan garden with the session draft pass in front of it: due while a draft waits, and a failed pass never skips the garden. */
+export function withSessionDrafts(drafts: SessionDraftPorts, garden: RegisteredGardenPass): RegisteredGardenPass {
+  return Object.assign(async () => {
+    try {
+      await runSessionDraftPass(drafts);
+    } catch (e) {
+      const reason = String((e as Error)?.message ?? e);
+      drafts.log("session_draft.waiting", { reason: `the pass failed: ${reason}` });
+    }
+    return garden();
+  }, { due: () => {
+    // A garden that is due answers at once: only one that is not has to ask git whether a draft waits.
+    const gardenDue = garden.due?.() ?? true;
+    if (gardenDue === true) return true;
+    return (async () => {
+      if (await gardenDue) return true;
+      try {
+        return await sessionDraftsDue(drafts);
+      } catch (e) {
+        const reason = String((e as Error)?.message ?? e);
+        drafts.log("session_draft.waiting", { reason: `the pass could not look for drafts: ${reason}` });
+        return false;
+      }
+    })();
+  } });
+}
+
+/** W1-T17902: the draft pass over this host's catalogs, id reservations and task files landing. */
+export function productionSessionDraftPorts(ctx: Pick<GardenBuildContext, "config" | "repoRoot" | "repo" | "log">,
+  mintOptions: Parameters<typeof ciLearningTaskIdMinter>[3]): SessionDraftPorts {
+  const { config, repoRoot, repo, log } = ctx;
+  const stateDir = join(config.root, "state");
+  let minter: ReturnType<typeof prepareGardenTaskIdMinter> | undefined;
+  const mint = () => (minter ??= prepareGardenTaskIdMinter(repoRoot, log, { destinationStateDir: () => stateDir }, mintOptions));
+  return {
+    stateDir, stateRoot: config.root, repo, log,
+    destination: () => planDestinationRepository(stateDir),
+    git: sessionDraftGit,
+    catalog: async () => {
+      const publicPlan = await loadPlanAtRefAsync(repoRoot, relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith), "origin/main");
+      const ops = await readEscalationOpsSnapshot(stateDir);
+      if (ops?.outcome !== "ok" || ops.plan === undefined) throw new Error(`the ops catalog read ended ${ops?.outcome ?? "off"}`);
+      // A record can say queued for hours after its task merged; the credit store is what dispatch reads.
+      const credited = new Set(Object.keys(loadCreditStore(join(stateDir, "merge-credit.json"))));
+      const tasks = [...publicPlan.tasks, ...ops.plan.tasks].map((t) => (credited.has(t.id) ? { ...t, status: "merged" as const } : t));
+      return { tasks, byId: new Map(tasks.map((t) => [t.id, t])) };
+    },
+    pathExists: inCheckout(repoRoot),
+    reserve: async (at) => (await mint()).async(await taskFilesLandingBranchAsync({ owner: at.owner, repo: at.repo })),
+    release: async (taskId, reason) => (await mint()).releaseAsync?.(taskId, reason),
+    land: async (at, input) => {
+      const pin = (await sessionDraftGit(at)(["rev-parse", "refs/remotes/origin/main"])).trim();
+      return landOpsPlanTaskFiles({ repoRoot, stateRoot: config.root, log }, at, [input], pin);
+    },
+  };
+}
+
 /** `opened.json`'s value per blob: the PR url, or — once a closed-unmerged PR was replaced — the fresh PR and the one it replaced. */
 type ShardRepairOpened = string | { pr_url: string; reopened_from: string };
 
@@ -28299,7 +28441,8 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         const planDue = planPass.due!();
         return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || afterChecks.due() || census.due());
       });
-      return withShardRepairs(stateDir, () => runShardRepairPass(repairs), planAndOps, log);
+      return withShardRepairs(stateDir, () => runShardRepairPass(repairs),
+        withSessionDrafts(productionSessionDraftPorts(ctx, mintOptions), planAndOps), log);
     }
     case "backlog": {
       // A filing streak escalates once (gardener.ts), so a refused change reaches a person rather than looping.
@@ -31823,7 +31966,8 @@ export function commitWorkerEdits(
   }
 
   const status = runGit(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
-  const changed = workerChangedPaths(status);
+  const placeholders = sandboxPlaceholderPaths(repoDir, status, declaredPaths);
+  const changed = workerChangedPaths(status).filter((path) => !placeholders.has(path));
   if (changed.length === 0) {
     const existing = declaredPaths.filter((path) => existsSync(join(repoDir, path)));
     const ignored = existing.length === 0 ? [] : runGit([
@@ -32173,8 +32317,6 @@ export function scopeAmendmentFromFixReport(report: string): string | undefined 
  *  two functions can never drift on what "the missing-line refusal" means. */
 const MISSING_COMMIT_MESSAGE_REASON = "no anchored COMMIT_MESSAGE line in the report";
 
-/** The reason a harness commit names when the worker left no edit to commit. */
-export const WORKER_CHANGED_NOTHING_REASON = "the worker changed nothing";
 
 
 
@@ -32194,7 +32336,24 @@ export async function harnessCommitForShellLessWorker(
   input: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0],
   deps: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[1] = {},
 ): Promise<number> {
-  if (!input.harnessOwnsGit || input.commitCount !== 0) return input.commitCount;
+  // A fix round (it names its PR's task) counts from its own start, so a count there is the worker's own commit: leave it.
+  if (!input.harnessOwnsGit || (input.commitCount !== 0 && input.prTaskId !== undefined)) return input.commitCount;
+  // W1-T16762: a branch with earlier commits goes on with them after a refusal, so its row and the operator line say what was left.
+  const prior = input.commitCount === 0 ? {} : { prior_commits: input.commitCount };
+  const refused = (reason: string, undeclared: readonly string[] = [], conflictMarkerFiles?: readonly string[]): number => {
+    input.onRefusal?.(reason, undeclared, conflictMarkerFiles);
+    if (input.commitCount !== 0) input.say(`harness commit refused, and the edits stay uncommitted beside the branch's earlier commits (${input.commitCount}): ${reason}`);
+    return input.commitCount;
+  };
+  if (input.commitCount !== 0) {
+    try {
+      if (!(input.leftEdits ?? (() => worktreeHasUncommittedChanges(input.worktreePath)))()) return input.commitCount;
+    } catch (error) {
+      const reason = `could not read the worktree status for pending edits: ${String((error as Error)?.message ?? error).slice(0, 300)}`;
+      input.log("implement.harness_commit_refused", { reason, ...prior });
+      return refused(reason);
+    }
+  }
   if (input.requireMergeHead && !mergeHeadPresent(worktreeGitRunner(input.worktreePath))) {
     input.log("implement.harness_commit_refused", { reason: MERGE_HEAD_ABSENT_REASON });
     input.onRefusal?.(MERGE_HEAD_ABSENT_REASON, []);
@@ -32207,9 +32366,8 @@ export async function harnessCommitForShellLessWorker(
     const reason = workerLeftEdits(input) ? MISSING_COMMIT_MESSAGE_REASON : WORKER_CHANGED_NOTHING_REASON;
     // W1-T4450: the tail of the report that was parsed, so the next diagnosis has evidence instead
     // of a transcript a later round overwrote.
-    input.log("implement.harness_commit_refused", { reason, report_tail: input.report.slice(-REFUSED_REPORT_TAIL_CHARS) });
-    input.onRefusal?.(reason, []);
-    return input.commitCount;
+    input.log("implement.harness_commit_refused", { reason, report_tail: input.report.slice(-REFUSED_REPORT_TAIL_CHARS), ...prior });
+    return refused(reason);
   }
   const prTaskId = typeof input.prTaskId === "function" ? await input.prTaskId() : input.prTaskId;
   const message = withAssignmentTrailer(
@@ -32239,15 +32397,12 @@ export async function harnessCommitForShellLessWorker(
     ...(committed.proofMatchedTests?.length ? { proofMatchedTests: committed.proofMatchedTests } : {}),
     ...(ledgerEdit.recorded ? { record_only_steps: ledgerEdit.recorded } : {}),
     ...(ledgerEdit.refused ? { ledger_edit_refused: ledgerEdit.refused } : {}),
-    ...(!committed.committed ? { reason: refusalReason } : {}),
+    ...(!committed.committed ? { reason: refusalReason, ...prior } : {}),
     ...(committed.undeclared.length > 0 ? { undeclared: committed.undeclared } : {}),
     ...(committed.conflictMarkerFiles?.length ? { conflict_marker_files: committed.conflictMarkerFiles } : {}),
     ...aliasRewriteFields(committed.aliasRewrite),
   });
-  if (!committed.committed) {
-    input.onRefusal?.(refusalReason, committed.undeclared, committed.conflictMarkerFiles);
-    return input.commitCount;
-  }
+  if (!committed.committed) return refused(refusalReason, committed.undeclared, committed.conflictMarkerFiles);
   if (committed.sha) input.onCommit?.(committed.sha, committed.undeclared, committed.admittedTestPaths ?? []);
   input.say(`harness committed the worker's edits (${committed.sha?.slice(0, 8)}) — it had no shell of its own`);
   return ahead(input.worktreePath, "origin/main");
@@ -32531,15 +32686,7 @@ export function workerChangedPaths(raw: string): string[] {
   return porcelainChangedPaths(raw);
 }
 
-/** Is `path` inside the declared surface? A declared entry is either the path itself or a
- *  directory prefix of it -- `src/lib/` covers `src/lib/a.ts`, and `src/lib` does NOT cover
- *  `src/libel.ts`, which a bare `startsWith` would wrongly admit. */
-export function pathIsUnderDeclaredSurface(path: string, declaredPaths: readonly string[]): boolean {
-  return declaredPaths.some((declared) => {
-    const d = declared.endsWith("/") ? declared.slice(0, -1) : declared;
-    return path === d || path.startsWith(`${d}/`);
-  });
-}
+export { pathIsUnderDeclaredSurface };
 
 
 function remoteHeadShaFromLsRemote(raw: string, ref: string): string | null {
@@ -45768,6 +45915,7 @@ function runTaskCommandHost(): RunTaskCommandHost {
     runFixRung,
     buildProofAmendmentGitOps,
     buildProofAmendmentWritePorts,
+    buildOpsScopeAmendmentIo,
     prNumberFromRef,
     workerSignal,
     harvestFollowupsFromReport,

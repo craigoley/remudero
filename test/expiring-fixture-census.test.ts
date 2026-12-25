@@ -262,6 +262,60 @@ test("W1-T3272: a fixture about to cross its threshold is reported, and the repo
   assert.match(report, /sweep\.staleDays/, "and the threshold that judges it is named");
 });
 
+test("W1-T15287: a named string-constant stamp is measured like a literal one in test/expiring-fixture-census.test.ts", () => {
+  const stamp = at(-10 * DAY);
+  for (const field of ["updated_at", "lastActivityAt"]) {
+    const use = `const reply = () => ({ ${field}: STAMP });`;
+    const shapes = {
+      "declared above": [`const STAMP = "${stamp}";`, use],
+      "declared below the function that reads it": [use, `const STAMP = "${stamp}";`],
+      "exported, declared below": [use, `export const STAMP = "${stamp}";`],
+      "as const": [`const STAMP = "${stamp}" as const;`, use],
+      "asserted at the use": [`const STAMP = "${stamp}";`, `const reply = { ${field}: STAMP as string };`],
+    };
+    for (const [shape, lines] of Object.entries(shapes)) {
+      const named = censusExpiringFixtures(tree({ "test/a.test.ts": lines.join("\n") }));
+      const line = lines.findIndex((text) => text.includes(`${field}:`)) + 1;
+      assert.deepEqual(named.reported.map((r) => [r.line, r.expiresAt]), [[line, NOW + 4 * DAY]], `${field}, ${shape}`);
+      assert.match(formatReport(named), /goes red 2026-09-13/, `${field}, ${shape}`);
+    }
+  }
+});
+
+test("W1-T15287: the 2026-11-14 STAMP fixture reports a crossing on 2026-11-28 in test/expiring-fixture-census.test.ts", () => {
+  const reply = ["const github = async () => ({", "  data: [{ number: 12702, updated_at: STAMP }],", "});"];
+  const declaration = 'const STAMP = "2026-11-14T16:41:24.000Z"';
+  // The pinned W1-T12702 shape, then the same fixture with its constant asserted or moved below the mock.
+  for (const lines of [[`${declaration};`, ...reply], [`${declaration} as const;`, ...reply], [...reply, `${declaration};`]]) {
+    const result = censusExpiringFixtures({
+      ...tree({ "test/a.test.ts": lines.join("\n") }),
+      now: Date.parse("2026-11-22T16:41:24.000Z"),
+    });
+    assert.deepEqual(result.reported.map((r) => r.expiresAt), [Date.parse("2026-11-28T16:41:24.000Z")], lines.join("\n"));
+    assert.match(formatReport(result), /vs sweep\.staleDays/);
+    assert.match(formatReport(result), /goes red 2026-11-28/);
+  }
+});
+
+test("W1-T15287: literal and derived stamps report unchanged dates in test/expiring-fixture-census.test.ts", () => {
+  const stamp = at(-10 * DAY);
+  const result = censusExpiringFixtures(tree({ "test/a.test.ts": [
+    `const STAMP = "${stamp}";`,
+    `const T0 = Date.parse("${stamp}");`,
+    `const literal = { lastActivityAt: "${stamp}" };`,
+    "const derived = { lastActivityAt: new Date(T0).toISOString() };",
+    "const named = { lastActivityAt: STAMP };",
+    "const asserted = () => ({ lastActivityAt: LATER });",
+    `const LATER = "${at(-9 * DAY)}" as const;`,
+  ].join("\n") }));
+  assert.deepEqual(result.reported.map((r) => [r.line, r.expiresAt]), [
+    [3, NOW + 4 * DAY],
+    [4, NOW + 4 * DAY],
+    [5, NOW + 4 * DAY],
+    [6, NOW + 5 * DAY],
+  ]);
+});
+
 test("W1-T3272: the margin fires BEFORE the boundary, not at it — a check that reddens the same hour as the suite has bought nothing", () => {
   const soon = censusExpiringFixtures(tree({ "test/a.test.ts": `lastActivityAt: "${at(-(THRESHOLD - 1) * DAY)}",` }));
   assert.equal(soon.reported.length, 1, `${MARGIN_DAYS}-day margin must catch a fixture one day out`);

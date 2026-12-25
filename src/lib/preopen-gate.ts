@@ -983,18 +983,24 @@ export function preopenGateStepDetail(result: PreopenGateResult): GateStepDetail
 
 /** `rmd check-proof` exit 1: an executed proof failed. The only verdict that blames the worker's tree. */
 const FILED_PROOF_FAILED_EXIT = 1;
+/** `rmd check-proof` exit 3: no test holds the proof's title. */
+const FILED_PROOF_NO_TEST_EXIT = 3;
 
 /**
  * The task's own filed `grep:` proofs, asked at the worker's head after the base gate. A proof that matches nothing
  * there (a criterion label the worker never wrote) is one named failed step in the existing repair round, instead of
  * a terminal `pr_open.refused` branch-gap at open. Only `grep:` proofs run (a suite proof is costly and PR open runs
  * it); a pass or an inconclusive run adds nothing. A gate that measured nothing is returned as it was.
+ *
+ * W1-T18788: a build that left files out of its commit has every filed proof run here, suite proofs too. One that passed
+ * for the worker only beside such a file fails at open, when nobody is left to fix it.
  */
 export function withFiledProofCheck(
   baseGate: (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult>,
   criteria: readonly AcceptanceCriterion[],
   runProof: AsyncOpenPullRequestProofRunner,
   target?: SuiteRegistryTarget,
+  leftFilesOut: () => boolean = () => false,
 ): (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult> {
   return async (worktreePath, signal) => {
     const base = await baseGate(worktreePath, signal);
@@ -1003,10 +1009,13 @@ export function withFiledProofCheck(
     for (const criterion of criteria) {
       if (criterion.satisfied_by) continue;
       const proof = criterion.proof.trim();
-      if (parseWhitelistedProof(proof, target)?.kind !== "grep") continue;
+      const kind = parseWhitelistedProof(proof, target)?.kind;
+      if (kind !== "grep" && (kind === undefined || !leftFilesOut())) continue;
       const run = await runProof(proof, undefined, worktreePath, target);
-      if (run.status !== FILED_PROOF_FAILED_EXIT || run.error || run.signal) continue;
-      misses.push(
+      // A suite proof that finds no test here is refused at open too: its test file may be the one left out.
+      const missed = run.status === FILED_PROOF_FAILED_EXIT || (kind !== "grep" && run.status === FILED_PROOF_NO_TEST_EXIT);
+      if (!missed || run.error || run.signal) continue;
+      misses.push(kind !== "grep" ? `filed-proof: \`${proof}\` does not pass on your commit` :
         `filed-proof: \`${proof}\` matches nothing at your head. The task's acceptance requires that text in that file: ` +
           "write it where the criterion is proven (a criterion label goes in the title of the test that proves it)",
       );
@@ -1072,11 +1081,21 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
  * The continuation prompt that hands a worker the fast-gate steps its tree fails, each with what it said (W1-T17726).
  * `failedDetail` is already redacted and bounded ({@link readGateSummary}); it is tool output, so it is fenced as data. Only a
  * step in `failedSteps` is printed: `failedDetail` also holds the steps the gate's own sandbox broke.
+ * W1-T18788: `leftOut` names the worker's changes the commit does not hold, while the worker can still act on them.
  */
-export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}): string {
+export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}, leftOut: readonly string[] = []): string {
   return [
     "Before your pull request opens, the harness ran `rmd preflight --fast` on your tree and these steps FAILED:",
     ...failedSteps.flatMap((s) => [`  - ${s}`, ...(Object.hasOwn(failedDetail, s) ? [envelope(neutralizeFenceMarkers(failedDetail[s]), "ci-log")] : [])]),
+    ...(leftOut.length === 0 ? [] : [
+      "",
+      "You changed these files, but your commit does NOT hold them, so the checks ran without them, as they will on the pull request:",
+      ...leftOut.map((path) => `  - ${JSON.stringify(path)}`),
+      harnessOwnsGit
+        ? "The harness commits only the files your task declares. If a failing step needs one of these, make that change inside a declared file."
+        : "If a failing step needs one of these and your task declares it, commit it. If your task does not, make that change inside a declared file.",
+      "If that is not possible, name the file and what needs it in your REPORT, so the task's `files:` can be corrected.",
+    ]),
     "",
     "Fix each one in your own change (never by lowering a baseline your change did not move), then re-run",
     "`rmd preflight --fast` until it passes.",

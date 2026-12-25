@@ -523,14 +523,21 @@ export function renderFixPrompt(opts: {
       ...(opts.task.amendment ? ["", "AUTHORITATIVE TASK AMENDMENT:", opts.task.amendment] : []),
     ])];
   if (mode === "plan-gate") {
+    // W1-T10047: only the header rules. The contract's trailer rule would credit the task a filing introduces.
+    const contract = commitMessageContractLines();
+    const headerRules = contract.slice(contract.findIndex((line) => line.includes("* Conventional Commits:")),
+      contract.findIndex((line) => line.includes("* Wrap every BODY")));
     return [header, ...constraintBlock,
       `STAGEABLE PLAN PATHS: ${(opts.task.files ?? []).join(", ")}. Edit only these exact paths.`,
       "The parent owns the commit, REST metadata write and push. You have no shell; save your edits.",
       "Never edit src/, test/, another plan path, or an existing task's untouched criterion.",
       "W1-T3231 self-credit rule: a filing cannot carry a Remudero-Task trailer for a task it introduces.",
       "Every proof must discriminate this head from its merge base; passing at both is a stale proof.",
-      "Return COMMIT_MESSAGE: type(plan): subject. Metadata proposals are optional:",
-      "PR_TITLE: type(plan): subject",
+      "Return your commit subject on its own line, starting at column one, at most 100 characters, with no markdown:",
+      "COMMIT_MESSAGE: chore(plan): <lower-case subject>",
+      ...headerRules,
+      "Metadata proposals are optional:",
+      "PR_TITLE: chore(plan): <lower-case subject>",
       "PR_ACCEPTANCE: followed by a complete ## Acceptance block, ending with END_PR_ACCEPTANCE.",
       "The parent applies proposals only after the same preflight passes on the new commit and metadata.",
       CI_LOG_FENCE_OPEN,

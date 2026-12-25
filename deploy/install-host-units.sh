@@ -871,13 +871,13 @@ recycle_continue_handover() {
 }
 
 # One recycle-container.sh run, shared by every rung that hands the daemon to its pause-and-drain
-# swap: $2 names the caller, $3 the reason it logs, $4 an RMD_RECYCLE_VERDICT (empty = none).
+# swap: $2 names the caller, $3 the reason it logs, $4 an RMD_RECYCLE_VERDICT (empty = none), $5 a cause for its log row.
 # Returns 0 only when it RAN the script.
 # W1-T18505: EVERY rung passes the lanes' derived wait (W1-T11320) and the second this tick ends at. On 2026-12-23 the
 # deploy-code rung passed neither: the script took its 3000s fallback, and systemd ended the unit under it.
 # SECONDS counts from this launcher's start, as the unit's limit does; the 60s are for the end of the tick.
 watchdog_recycle() {
-  local container="$1" who="$2" why="$3" verdict="${4:-}" wait_s now last out rc script="$CHECKOUT/deploy/recycle-container.sh" result reason args=() envs=()
+  local container="$1" who="$2" why="$3" verdict="${4:-}" cause="${5:-}" wait_s now last out rc script="$CHECKOUT/deploy/recycle-container.sh" result reason args=() envs=()
   now="$(date -u +%s)"
   last="$(cat "$WATCHDOG_RECYCLE_AT" 2>/dev/null || true)"
   case "$last" in ''|*[!0-9]*) last="" ;; esac
@@ -915,9 +915,43 @@ watchdog_recycle() {
   fi
   # W1-T6598: the END stamp -- WATCHDOG_RECYCLE_GAP_S now runs from when this attempt finished.
   date -u +%s > "$WATCHDOG_RECYCLE_AT" 2>/dev/null || true
-  printf '%s watchdog-recycle result=%s rc=%s reason=%s\n' "$(watchdog_stamp)" "$result" "$rc" "${reason:-none}" \
+  printf '%s watchdog-recycle result=%s rc=%s%s reason=%s\n' "$(watchdog_stamp)" "$result" "$rc" "${cause:+ cause=$cause}" "${reason:-none}" \
     >> "$REVIVAL_LOG" 2>/dev/null || true
   return 0
+}
+
+# W1-T18512 -- AN EDITED REGISTRY REPLACES THE CONTAINER THAT PINS IT. A container carries the registry's digest from its
+# creation, so after an edit the daemon refuses every worker and fails every restart (digest_mismatch) until
+# recycle-container.sh records the new one. On 2026-12-23 and 2026-12-24 a person had to notice that.
+# Prints "<recorded digest> <mounted file's digest>" only when the daemon reads that mount and both are readable;
+# anything else prints nothing. The template names the two variables, so no other environment value is read or printed.
+WATCHDOG_REGISTRY_FILE="/home/node/.config/remudero/selected-registry.yaml"
+registry_edit_digests() {
+  local container="$1" format rows recorded source current tmo=()
+  command -v timeout >/dev/null 2>&1 && tmo=(timeout 30)
+  format='{{range .Config.Env}}{{$p := split . "="}}{{if eq (index $p 0) "RMD_INSTANCE_REGISTRY_DIGEST"}}{{printf "digest\t%s\n" (index $p 1)}}{{end}}'
+  format+='{{if eq . "RMD_SELECTED_INSTANCE_REGISTRY='"$WATCHDOG_REGISTRY_FILE"'"}}{{printf "selected\tyes\n"}}{{end}}{{end}}'
+  format+='{{range .Mounts}}{{if eq .Destination "'"$WATCHDOG_REGISTRY_FILE"'"}}{{printf "source\t%s\n" .Source}}{{end}}{{end}}'
+  rows="$(${tmo[@]+"${tmo[@]}"} docker inspect "$container" --format "$format" 2>/dev/null)" || return 0
+  [ "$(printf '%s\n' "$rows" | grep -cxF "$(printf 'selected\tyes')")" = 1 ] || return 0
+  # Two rows of one kind leave a newline in the value, which the checks below refuse.
+  recorded="$(printf '%s\n' "$rows" | sed -n "s/^digest$(printf '\t')//p")"
+  source="$(printf '%s\n' "$rows" | sed -n "s/^source$(printf '\t')//p")"
+  [[ "$recorded" =~ ^[a-f0-9]{64}$ ]] && [ -f "$source" ] && [ -r "$source" ] || return 0
+  current="$(sha256sum < "$source" 2>/dev/null)" || return 0
+  current="${current%% *}"
+  [[ "$current" =~ ^[a-f0-9]{64}$ ]] || return 0
+  printf '%s %s\n' "$recorded" "$current"
+}
+# Returns 0 only when it RAN the recycle. Several instances share the file; each tick replaces its own container only.
+recycle_on_registry_edit() {
+  local recorded current
+  read -r recorded current <<< "$(registry_edit_digests "$1")"
+  [ -n "$recorded" ] && [ -n "$current" ] && [ "$recorded" != "$current" ] || return 1
+  daemon_code_resolve 2>/dev/null || :
+  read_progress_verdict
+  watchdog_recycle "$1" "registry edit" \
+    "the container records registry ${recorded:0:12}, its mounted file is now ${current:0:12}" "" "registry-edit"
 }
 
 # "sha=<origin/main> digest=<image id>" -- the two inputs a revive starts from; unreadable = unknown.
@@ -1794,6 +1828,8 @@ $(render_serve_memory_tuning)
       --container '${CONTAINER_NAME}' --state-dir "\$STATE_DIR" || true
   fi
   if [ "\$BOOT" -eq 0 ] && recycle_continue_handover '${CONTAINER_NAME}'; then exit 0; fi
+  # W1-T18512: before the parked and unchanged exits, which read a daemon that refuses every worker as healthy.
+  if [ "\$BOOT" -eq 0 ] && recycle_on_registry_edit '${CONTAINER_NAME}'; then exit 0; fi
   WATCHDOG_FULL_DUE=0
   if [ "\$BOOT" -eq 0 ] && watchdog_parked_tick '${CONTAINER_NAME}'; then exit 0; fi
   if [ "\$BOOT" -eq 0 ] && [ "\$WATCHDOG_FULL_DUE" -eq 0 ] && watchdog_unchanged_tick '${CONTAINER_NAME}'; then exit 0; fi
@@ -1884,6 +1920,9 @@ if [ ! -s "\$STATE_DIR/state/ledger.ndjson" ]; then
   echo "rmd-relaunch: FATAL -- \$STATE_DIR/state/ledger.ndjson missing or empty; wrong volume?" >&2
   exit 1
 fi
+
+# W1-T18512: a daemon that already died on the old digest is replaced, not revived without its registry.
+if [ "\$BOOT" -eq 0 ] && recycle_on_registry_edit '${CONTAINER_NAME}'; then exit 0; fi
 
 # W1-T5688 — HOLD, DON'T SPEND A BOOT ON AN UNCHANGED INPUT. Before the revival record, so a held
 # tick writes no revive line and the count below only sees boots that actually happened.

@@ -423,6 +423,58 @@ test("W1-T17979: a plan run that failed is tried again after the window, then on
   assert.equal(started, 3);
 });
 
+/** A planner over a child that opens whatever rows `rows` returns and then exits with `code`, on a clock the test moves. */
+function planRunFixture(t: TestContext, rows: (startedMs: number) => Array<Record<string, unknown>>, code: () => number | null) {
+  const f = fixture(t);
+  const clock = { nowMs: Date.parse("2026-12-09T00:00:00.000Z"), started: 0 };
+  const planner = () => drainedQueuePlanner({
+    repository, stateDir: join(f.root, "state"), checkout: f.checkout, ledgerPath: f.ledgerPath,
+    clock: { ...fixedClock(0), now: () => clock.nowMs, iso: () => new Date(clock.nowMs).toISOString() },
+    findProduct: () => ({ state: "unregistered" }), proposeProduct: async () => { throw new Error("not a product"); },
+    gateway: {}, expand: { async productPlan(call) {
+      clock.started++;
+      for (const row of rows(clock.nowMs)) appendLedger(f.ledgerPath, { run_id: "PLAN-create-1", task_id: "PLAN-create", step: "pr.opened", ...row });
+      appendLedger(f.ledgerPath, { run_id: "r", task_id: `product-plan:${call.operationId}`, step: "ratify.cli_exited", code: code(),
+        ts: new Date(clock.nowMs + 60_000).toISOString() });
+      return { outcome: "queued" };
+    } },
+  });
+  const ask = async (queue: DrainedQueue = open) => { const { outcome, reason } = await planner()(queue); return `${outcome} ${reason}`; };
+  return { clock, ask };
+}
+
+/** The row `rmd plan` writes once its plan pull request is open, `offsetMs` after the run was handed off. */
+const planOpened = (startedMs: number, offsetMs = 30_000): Record<string, unknown> => ({ lane: "plan", plan_only: true,
+  pr_url: "https://github.com/craigoley/wreckterra/pull/7", ts: new Date(startedMs + offsetMs).toISOString() });
+
+test("W1-T18380: a run that opened its plan pull request is answered, whatever its exit code", async (t) => {
+  for (const code of [1, 2, null]) {
+    const { clock, ask } = planRunFixture(t, (startedMs) => [planOpened(startedMs)], () => code);
+    assert.equal(await ask(), "started queue_drained");
+    clock.nowMs += DRAINED_QUEUE_IDLE_WINDOW_MS;
+    assert.equal(await ask(), "refused awaits_merged_task_or_steer", `exit code ${code}`);
+    assert.equal(clock.started, 1);
+    assert.equal(await ask({ ...open, merged: [...open.merged, { id: "WRECK-T2", title: "Second" }] }), "started queue_drained");
+  }
+});
+
+test("W1-T18380 invariant: a failed run without a plan pull request is still tried again", async (t) => {
+  const others: Array<[string, (startedMs: number) => Array<Record<string, unknown>>]> = [
+    ["no pull request", () => []],
+    ["another lane's plan-only pull request", (startedMs) => [{ ...planOpened(startedMs), lane: "triage" }]],
+    ["a pull request that is not plan-only", (startedMs) => [{ ...planOpened(startedMs), plan_only: false }]],
+    ["an earlier run's plan pull request", (startedMs) => [planOpened(startedMs, -1)]],
+    ["a plan pull request opened after the exit", (startedMs) => [planOpened(startedMs, 60_001)]],
+  ];
+  for (const [name, rows] of others) {
+    const { clock, ask } = planRunFixture(t, rows, () => 1);
+    assert.equal(await ask(), "started queue_drained");
+    clock.nowMs += DRAINED_QUEUE_IDLE_WINDOW_MS;
+    assert.equal(await ask(), "started queue_drained", name);
+    assert.equal(clock.started, 2);
+  }
+});
+
 test("W1-T17980: the brief is led by a product's roadmap and by what its users notice", async (t) => {
   for (const path of ["ROADMAP.md", "docs/ROADMAP.md", "plan/roadmap.md"]) {
     const dir = ownedFixtureDir(t, "roadmap-brief").dir;
