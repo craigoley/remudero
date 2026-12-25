@@ -113,7 +113,7 @@ test("W1-T17862 criterion 3: a pass holds only the fields it reads of a sweep ro
     return Reflect.get(own, key, self) as unknown;
   } })));
   assert.ok(read.has("blocker_owner"), "control: the reads are seen");
-  const allowed = new Set(["step", ...FIX_LANE_LADDER.sweepFields!]);
+  const allowed = new Set(["step", ...FIX_LANE_LADDER.rowFields!["sweep.disposed"]!]);
   // `gate` and `red_heads` belong to CI hand-off rows; the reader takes them off a row before it looks at the step.
   assert.deepEqual([...read].filter((field) => !allowed.has(field)).sort(), ["gate", "red_heads"], "every field the findings read is kept");
 

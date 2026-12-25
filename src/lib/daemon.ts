@@ -220,7 +220,7 @@ import {
 import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadTracker, type QuietHoursHoldResult } from "./dispatch-governor.js";
 import type { ProductNotesReport, ProductNotesTick } from "./product-notes.js";
 import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
-import { assertRunnable, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
+import { assertRunnable, retirementHoldsOrigin, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
 import { resolveReleases, closedUnmergedRunBranchRefs, hasClosedRecordStatus, taskTargetsRepo, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
@@ -2078,6 +2078,9 @@ export interface DaemonDeps {
   approvalJobsWaiting?: () => boolean;
   /** Tell the supervisor which inputs this process already read, so only a later one wakes the parked daemon. */
   recordIdleBoundary?: (readSinceMs: number, wakeAtMs?: number) => void;
+  /** W1-T4069: when the earliest held page, or held close of one, comes due. A parked daemon wakes then to act on it. One
+   *  that a finished try did not settle comes due again at least `minRetryMs` after that try. */
+  heldPageDueAtMs?: (minRetryMs: number) => number | undefined;
   /** W1-T18349: names a process this daemon started that still works (started-processes.ts). Parking would cut it off. */
   startedProcessStillRunning?: () => string | undefined;
   /** When the clock alone may lift the failure block {@link isIndependentFailureBlocked} reports; `undefined` means only new evidence can. */
@@ -4019,6 +4022,21 @@ export function stepSreGovernor(
     log("sre.governor.lane_resumed", { global: true });
   }
   return verdicts;
+}
+
+/**
+ * W1-T18731: the `daemon.retro_trigger.run_failed` row's fields. The row carried only the message, and for the
+ * retro subprocess that is "failed (exit 1)" for every cause (a red retro PR, a non-plan-only diff, a thrown error),
+ * so nine rows could not be told apart. The child's exit code, signal and bounded stderr tail ride along when the
+ * error carries them; the row is still written on every failure.
+ */
+export function retroRunFailedFields(e: unknown): Record<string, unknown> {
+  const err = e as { message?: unknown; exitCode?: unknown; signal?: unknown; stderrTail?: unknown } | null | undefined;
+  const fields: Record<string, unknown> = { error: String(err?.message ?? e) };
+  if (typeof err?.exitCode === "number") fields.exit_code = err.exitCode;
+  if (typeof err?.signal === "string") fields.signal = err.signal;
+  if (typeof err?.stderrTail === "string" && err.stderrTail !== "") fields.stderr_tail = err.stderrTail.slice(-2048);
+  return fields;
 }
 
 /** The needs-human issue for a governor stop — one per runbook, whatever incident was burning. */
@@ -9895,7 +9913,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
                   diskHeadroomLatch,
                   sweepRetrigger,
                 ).catch((e) => {
-                  log("daemon.retro_trigger.run_failed", { error: String((e as Error)?.message ?? e) });
+                  log("daemon.retro_trigger.run_failed", retroRunFailedFields(e));
                 }),
                 { actionKind: "retro", taskId: "DAEMON" },
               );
@@ -10024,6 +10042,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     try {
       productNotesReport = await deps.planProductNotes!({
         openPrTitles: deps.openPrTitles?.() ?? [], inPlan: (id) => plan.byId.has(id), isMerged: productNotesMerged,
+        // W1-T18997: retired in the plan, and no task that replaces it is still to land.
+        isWithdrawn: (id) => { const task = plan.byId.get(id); return task?.retirement !== undefined && !retirementHoldsOrigin(task, productNotesMerged); },
         admissionHold: () => {
           if (!spendGatesOpen) return "spend_gates_closed";
           const admission = holdWorkerAdmission("product_notes_plan");
@@ -11911,7 +11931,10 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         try {
           const upFor = workInThisProcess() ?? workWaitingOnDisk() ?? startedProcess();
           const wait = upFor === undefined ? parkedTaskWait(planForBatch, isMerged, tickReleases.ids, idleReasons.all(), circuitBrokenThisTick) : undefined;
-          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity);
+          // Twice the shortest park, or a hold that cannot be settled would keep the daemon up for its next try.
+          const heldPageDueAt = () => deps.heldPageDueAtMs?.(2 * PARK_MIN_WAIT_MS);
+          const heldPageDueAtMs = heldPageDueAt();
+          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity, heldPageDueAtMs ?? Infinity);
           if (upFor !== undefined) staysUp(upFor);
           else if (wait!.startable !== undefined) staysUp("task_can_start", wait!.startable);
           else if (wakeAtMs - daemonClock.now() < PARK_MIN_WAIT_MS) staysUp("work_due_soon");
@@ -11919,7 +11942,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
             // This tick's projection may predate a merge its own pass just credited, and that merge can free the task.
             parkConfirmedTick = ticks;
           } else if (!(await held("stop_interphase_review_clock", stopInterphaseReviewClock())) && workInThisProcess() === undefined && workWaitingOnDisk() === undefined
-            && startedProcess() === undefined) {
+            && startedProcess() === undefined && heldPageDueAt() === heldPageDueAtMs) {
             // The parked probe wakes only for alerts about as new as the park, so read the older ones now. What this read files is
             // work or this process's own write, so the next tick decides again.
             const alertsRead = pollAlertsWhenDue(PARK_ALERT_READ_MINUTES);

@@ -283,6 +283,7 @@ export default [{ name: "paired-worker", version: 1, materialize: () => {
     worker.stop(); await book.stop();
   });
   worker.start();
+  worker.noteViewRead?.("/v1/views/paired-worker"); // W1-T18973: a start waits for a reader before it runs the heavy lane.
   const state = () => readShadowCounters(viewShadowPath(dir), true)?.states["paired-worker"];
   // Native threads load the application under the flake screen's CPU contention before building.
   await until(() => logs.some((row) => row.step === "read_model.view_lane_moved" && row.extra.view === "paired-worker" && row.extra.to === "heavy"), 60_000);

@@ -1075,8 +1075,12 @@ test("W1-T13875: invariant:bounded-read preserves stale-target and changed-brief
   assert.deepEqual(calls, [REQUESTED, REQUESTED], "an incomplete view is retried and contributes no proposal");
 
   const never = reader(() => "never");
-  const expired = await ok(f.service({ gateway: false, ledgerReadBoundMs: 20, readLedgerLines: never.read }).execute(actor, f.command()));
-  assert.deepEqual([expired.observation.state, expired.observation.proposal], ["unknown", undefined]);
+  // The bound covers the kept-evidence lookup too, so on a busy machine it can pass before the read starts. That try
+  // is still "unknown", but shows nothing about an expired read: try again with twice the bound.
+  for (let bound = 20; never.reads.length === 0 && bound <= 10_240; bound *= 2) {
+    const expired = await ok(f.service({ gateway: false, ledgerReadBoundMs: bound, readLedgerLines: never.read }).execute(actor, f.command()));
+    assert.deepEqual([expired.observation.state, expired.observation.proposal], ["unknown", undefined]);
+  }
   assert.equal(never.reads.length, 1, "the expired read could not report either changed state");
 });
 

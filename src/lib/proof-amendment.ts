@@ -300,11 +300,25 @@ export function proofAmendmentBranchName(taskId: string, prNumber: number): stri
   return `proof-amendment/${taskId}-${prNumber}`;
 }
 
+/** The `proof:` scalar on this one line, as the YAML reader sees it; `undefined` when the line alone is not valid YAML. */
+function proofScalarOnLine(line: string) {
+  const doc = parseDocument(line);
+  const node = doc.errors.length === 0 ? doc.get("proof", true) : undefined;
+  return isScalar(node) && node.range ? { value: node.value, start: node.range[0], end: node.range[1] } : undefined;
+}
+
 /** W1-T14934 — rewrite `oldProof` on this line as `newProof`, escaped for the line's quoting style when its value is a
- *  quoted scalar equal to `oldProof`, so the shard re-parses to `newProof`; otherwise the literal replace, as before. */
+ *  quoted scalar equal to `oldProof`, so the shard re-parses to `newProof`. Any other line gets the text as written
+ *  (W1-T10373), or a double-quoted scalar when the line read as `oldProof` but would not read as `newProof`. */
 export function rewriteShardProofLine(line: string, oldProof: string, newProof: string): string {
   const quoted = quotedProofValue(line);
-  if (quoted === undefined || quoted.value !== oldProof) return line.replace(oldProof, newProof);
+  if (quoted === undefined || quoted.value !== oldProof) {
+    // A function, because a string replacement expands `$&`, `$'` and `$$` inside the proof.
+    const literal = line.replace(oldProof, () => newProof);
+    const old = proofScalarOnLine(line);
+    if (old?.value !== oldProof || proofScalarOnLine(literal)?.value === newProof) return literal;
+    return line.slice(0, old.start) + JSON.stringify(newProof) + line.slice(old.end);
+  }
   const scalar = quoted.quote === "'" ? `'${newProof.replace(/'/g, "''")}'` : JSON.stringify(newProof);
   return `${quoted.head}${scalar}${quoted.tail}`;
 }

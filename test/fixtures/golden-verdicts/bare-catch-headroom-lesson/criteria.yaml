@@ -1,0 +1,4 @@
+- claim: the bare-catch headroom lesson carries the re-measured figure
+  proof: "grep: 42 of 42 in learnings/architecture.yaml"
+- claim: the bare-catch headroom lesson names the baseline row its figure comes from
+  proof: "grep: BASELINE_BARE_CATCH_COUNTS in learnings/architecture.yaml"
