@@ -12,7 +12,9 @@ import { mutationVerdictArtifactZipRestArgs, zipTextMembers } from "./mutation-v
 const ARTIFACT_NAME = "rmd-workflow-alerts";
 const ALERT_FILE = `${ARTIFACT_NAME}.jsonl`;
 const STATE_FILE = "workflow-alert-intake.json";
-const SOURCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
+/** `/` belongs to a source: clock-sweep names a suite by its path under test/, and most suites are in a folder. A source is
+ *  only ever text in an issue marker, never a path that is opened. */
+const SOURCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$/;
 const OBSERVATION_MARKER = /^<!-- workflow-alert-run:[1-9]\d*:[1-9]\d*:[1-9]\d* -->$/;
 const WORKFLOW_SOURCES = new Map([
   ["clock-sweep", "clock-sweep"],

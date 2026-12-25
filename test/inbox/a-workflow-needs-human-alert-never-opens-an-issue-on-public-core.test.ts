@@ -261,6 +261,33 @@ test("W1-T15107 criterion 2: a workflow alert artifact is ingested and filed in 
   assert.equal(f.operations.length, 6, "another sweep does not replay delivered alerts");
 });
 
+/** A clock-sweep artifact as the stager will write it once it admits a suite in a folder; the other rows are staged by the script. */
+function clockSweepRun(t: TestContext, id: number, number: number, suite: string, action: ScriptEvent["action"]) {
+  const stand = "clock-sweep:suite";
+  const staged = hostedRun(t, id, number, [{ source: "clock-sweep:shards", action: "raise" }, { source: stand, action }], { workflow: "clock-sweep" });
+  const zip = artifactZip(staged.raw.replaceAll(stand, `clock-sweep:${suite}`));
+  return { ...staged, zip, listing: { ...staged.listing, size_in_bytes: zip.length } };
+}
+
+test("an alert for a clock-sweep suite in a folder is filed, and closed by its own recovery", async (t) => {
+  const suite = "inbox/a-suite-in-a-folder.test.ts";
+  const f = host(t, [clockSweepRun(t, 300, 1, suite, "raise"), clockSweepRun(t, 301, 2, suite, "resolve")]);
+  await f.run();
+  assert.deepEqual(f.operations, ["create clock-sweep:shards is red", `create clock-sweep:${suite} is red`,
+    `comment https://github.com/${PRIVATE_REPOSITORY}/issues/1`, `close https://github.com/${PRIVATE_REPOSITORY}/issues/2`],
+    "one nested suite used to refuse the whole artifact, so the shard alert beside it was lost too");
+  assert.equal((await f.run()).more, false, "the stored position of a nested suite is read back");
+  assert.equal(f.operations.length, 4);
+});
+
+test("an alert whose source holds anything but the named characters is still refused whole", async (t) => {
+  for (const suite of ["a b.test.ts", "a--><b>.test.ts", "a\\nb.test.ts"]) {
+    const f = host(t, [clockSweepRun(t, 310, 1, suite, "raise")]);
+    await f.run();
+    assert.deepEqual(f.operations, [], suite);
+  }
+});
+
 test("workflow alert intake resumes interrupted delivery and drains a retained backlog across bounded passes", async (t) => {
   const retained = Array.from({ length: 7 }, (_, i) => hostedRun(t, 210 + i, 10 + i,
     [{ source: "coverage-nightly", action: i === 6 ? "resolve" : "raise" }]));
