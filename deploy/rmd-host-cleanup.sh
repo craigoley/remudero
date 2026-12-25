@@ -400,8 +400,11 @@ audit_append() {
     >> "$AUDIT_LOG" 2>/dev/null
 }
 SUMMARY_KEYS=(); SUMMARY_FREED=(); SUMMARY_KEPT=(); SUMMARY_REFUSED=(); SUMMARY_UNKNOWN=(); SUMMARY_FREED_UNKNOWN=()
-SUMMARY_PATHS=(); SUMMARY_PATH_KEYS=(); SUMMARY_COUNT=0
-RECLAIM_PATHS=(); RECLAIM_CLASSES=(); RECLAIM_BYTES=(); RECLAIM_KINDS=()
+SUMMARY_COUNT=0
+# One record per element, path last because it may hold tabs or newlines. Readers walk each array
+# once: Bash indexed arrays are linked lists, so a lookup by index can walk past earlier records.
+SUMMARY_PATHS=()    # class index, path
+RECLAIM_RECORDS=()  # class index, kind, bytes, path
 summary_index() {
   local class="$1"
   case "$class" in
@@ -421,7 +424,7 @@ summary_index() {
 }
 summary_keep_path() {
   summary_index "$1"
-  SUMMARY_PATHS+=("$2"); SUMMARY_PATH_KEYS+=("$SUMMARY_INDEX")
+  SUMMARY_PATHS+=("$SUMMARY_INDEX"$'\t'"$2")
 }
 summary_decision() {
   case "$1" in
@@ -462,7 +465,7 @@ retention_window() {
 }
 fmt_minutes() { if [ $(( $1 % 60 )) = 0 ]; then printf '%s h' "$(( $1 / 60 ))"; else printf '%s min' "$1"; fi; }
 
-TALLY_KEYS=(); TALLY_BYTES=(); TALLY_COUNT=(); TALLY_WOULD=(); TALLY_N=0
+TALLY_RECORDS=()    # report-only flag, bytes, key; print_tallies groups them once
 du_bytes() { du -sk -- "$1" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }'; }
 summary_reclaim() {
   local class="$1" bytes="$2" path="$3" kind="$4"
@@ -471,71 +474,85 @@ summary_reclaim() {
     SUMMARY_FREED[SUMMARY_INDEX]=$(( SUMMARY_FREED[SUMMARY_INDEX] + bytes ))
     return
   fi
-  RECLAIM_PATHS+=("$path"); RECLAIM_CLASSES+=("$SUMMARY_INDEX")
-  RECLAIM_BYTES+=("$bytes"); RECLAIM_KINDS+=("$kind")
+  RECLAIM_RECORDS+=("$SUMMARY_INDEX"$'\t'"$kind"$'\t'"$bytes"$'\t'"$path")
 }
 tally() {
-  local key="$1" bytes="${2:-0}" i=0
+  local key="$1" bytes="${2:-0}"
   case "$bytes" in ""|*[!0-9]*) bytes=0 ;; esac
   [ "$DERIVED_REPORT" = 1 ] || summary_reclaim "${key%% *}" "$bytes" "${3:-${summary_path:-}}" "${4:-whole}"
-  while [ "$i" -lt "$TALLY_N" ]; do
-    if [ "${TALLY_KEYS[$i]}" = "$key" ] && [ "${TALLY_WOULD[$i]}" = "$DERIVED_REPORT" ]; then
-      TALLY_BYTES[i]=$(( TALLY_BYTES[i] + bytes )); TALLY_COUNT[i]=$(( TALLY_COUNT[i] + 1 )); return
-    fi
-    i=$(( i + 1 ))
-  done
-  TALLY_KEYS[TALLY_N]="$key"; TALLY_BYTES[TALLY_N]="$bytes"; TALLY_COUNT[TALLY_N]=1; TALLY_WOULD[TALLY_N]="$DERIVED_REPORT"
-  TALLY_N=$(( TALLY_N + 1 ))
+  TALLY_RECORDS+=("$DERIVED_REPORT $bytes $key")
+}
+# Sum bytes and entries per key and report-only flag, keeping first-seen order. Bash 3.2 has no
+# associative arrays, so awk groups; % and newlines are escaped to hold one record per line.
+tally_groups() {
+  local record
+  for record in "${TALLY_RECORDS[@]}"; do
+    record="${record//%/%25}"
+    printf '%s\n' "${record//$'\n'/%0A}"
+  done | LC_ALL=C awk '{
+    group = $1 " " substr($0, length($1) + length($2) + 3)
+    if (!(group in count)) order[++n] = group
+    count[group]++; total[group] += $2
+  }
+  END { for (i = 1; i <= n; i++) printf "%.0f %d %s\n", total[order[i]], count[order[i]], order[i] }'
 }
 print_tallies() {
-  local i=0 verb="reclaimed"
+  local verb="reclaimed" bytes count would key said
   [ "$DRY_RUN" = 1 ] && verb="would reclaim"
-  [ "$TALLY_N" -gt 0 ] || { log "rmd-host-cleanup: reclaim-total: nothing to reclaim in any root this pass"; return; }
-  while [ "$i" -lt "$TALLY_N" ]; do
-    local said="$verb"
-    [ "${TALLY_WOULD[$i]}" = 0 ] || said="would reclaim"
-    log "rmd-host-cleanup: reclaim-total ${TALLY_KEYS[$i]}: $said $(( TALLY_BYTES[i] / 1048576 )) MB (${TALLY_BYTES[$i]} bytes) in ${TALLY_COUNT[$i]} entries"
-    i=$(( i + 1 ))
-  done
+  [ "${#TALLY_RECORDS[@]}" -gt 0 ] || { log "rmd-host-cleanup: reclaim-total: nothing to reclaim in any root this pass"; return; }
+  while IFS= read -r key; do   # split by hand: read would trim a key's trailing space
+    bytes="${key%% *}"; key="${key#* }"; count="${key%% *}"; key="${key#* }"
+    would="${key%% *}"; key="${key#* }"; said="$verb"
+    [ "$would" = 0 ] || said="would reclaim"
+    key="${key//%0A/$'\n'}"; key="${key//%25/%}"
+    log "rmd-host-cleanup: reclaim-total $key: $said $(( bytes / 1048576 )) MB ($bytes bytes) in $count entries"
+  done < <(tally_groups)
 }
 
 # Terminate the path key with / so each subtree is contiguous, even beside e.g. dir-old.
-# Escape the field separator and its escape character. The index retains the original path.
+# Escape the field separator and its escape character. The last field retains the original path.
+# Each row carries what print_class_summary needs, so the sorted walk looks up no earlier record.
 summary_sort_row() {
   local path="${1%/}"
   path="${path//%/%25}"
   path="${path//$'\t'/%09}"
-  printf '%s/\t%s\t%012d\0' "$path" "$2" "$3"
+  printf '%s/\t%s\t%012d\t%s\t%s\t%s\0' "$path" "$2" "$3" "$4" "$5" "$1"
 }
 summary_rows() {
-  local i order
-  for i in "${!RECLAIM_PATHS[@]}"; do
+  local record class order bytes seq=0
+  for record in ${RECLAIM_RECORDS[@]+"${RECLAIM_RECORDS[@]}"}; do
+    class="${record%%$'\t'*}"; record="${record#*$'\t'}"
     order=partial
-    [ "${RECLAIM_KINDS[$i]}" != whole ] || order=entire
-    summary_sort_row "${RECLAIM_PATHS[$i]}" "$order" "$i"
+    [ "${record%%$'\t'*}" != whole ] || order=entire
+    record="${record#*$'\t'}"; bytes="${record%%$'\t'*}"
+    summary_sort_row "${record#*$'\t'}" "$order" "$seq" "$class" "$bytes"
+    seq=$(( seq + 1 ))
   done
-  for i in "${!SUMMARY_PATHS[@]}"; do
-    summary_sort_row "${SUMMARY_PATHS[$i]}" retained "$i"
+  for record in ${SUMMARY_PATHS[@]+"${SUMMARY_PATHS[@]}"}; do
+    summary_sort_row "${record#*$'\t'}" retained "$seq" "${record%%$'\t'*}" ""
+    seq=$(( seq + 1 ))
   done
 }
 # Dry runs can see a path again after projecting its removal. Visit parents before descendants
 # and whole removals before partial ones. One sort replaces scans of all earlier decisions.
 print_class_summary() {
-  local i row key kind index bytes kept freed mode=live deadline=$(( SECONDS + 5 ))
+  local i row key kind path bytes kept freed mode=live deadline=$(( SECONDS + 5 ))
   local whole="" partial="" partial_bytes=0 class deduction
   local -a kept_roots=() kept_remaining=()
   [ "$DRY_RUN" != 1 ] || mode=dry-run
   while IFS= read -r -d '' row; do
     key="${row%%$'\t'*}"; row="${row#*$'\t'}"
-    kind="${row%%$'\t'*}"; index=$(( 10#${row#*$'\t'} ))
+    kind="${row%%$'\t'*}"; row="${row#*$'\t'}"
+    row="${row#*$'\t'}"   # the sequence number only orders ties
+    i="${row%%$'\t'*}"; row="${row#*$'\t'}"
+    bytes="${row%%$'\t'*}"; path="${row#*$'\t'}"
     if [ "$kind" = retained ]; then
       [ -z "$whole" ] || [[ "$key" != "$whole"* ]] || continue
-      i="${SUMMARY_PATH_KEYS[$index]}"
       if [ -n "${kept_roots[$i]:-}" ] && [[ "$key" == "${kept_roots[$i]}"* ]]; then continue; fi
       kept_roots[i]="$key"; kept_remaining[i]=0
       bytes=""
       if [ "$SECONDS" -lt "$deadline" ]; then
-        bytes="$(timeout -k 1s 1s du -skx -- "${SUMMARY_PATHS[$index]}" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }')" || bytes=""
+        bytes="$(timeout -k 1s 1s du -skx -- "$path" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }')" || bytes=""
       fi
       if [ -z "$bytes" ]; then
         SUMMARY_UNKNOWN[i]=$(( SUMMARY_UNKNOWN[i] + 1 ))
@@ -552,7 +569,6 @@ print_class_summary() {
       [ "$kind" != partial ] || [ "$key" != "$partial" ] || continue
     fi
     if [ "$kind" = entire ] && { [ -z "$whole" ] || [[ "$key" != "$whole"* ]]; }; then whole="$key"; fi
-    i="${RECLAIM_CLASSES[$index]}"; bytes="${RECLAIM_BYTES[$index]}"
     if [ "$bytes" = unknown ]; then
       SUMMARY_FREED_UNKNOWN[i]=$(( SUMMARY_FREED_UNKNOWN[i] + 1 ))
       bytes=0
