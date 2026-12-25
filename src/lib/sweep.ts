@@ -254,7 +254,8 @@ import {
 } from "./status.js";
 import { resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
 import type { CreditBackfillReceipt, CreditStore } from "./status.js";
-import { createLiveLedgerTail, type LiveLedgerTail } from "./live-ledger-tail.js";
+import { liveLedgerRowsNow, readLiveLedgerRows } from "./live-ledger-tail.js";
+export { readLiveLedgerRows };
 import { installPolicyPath, loadDefaultPolicy, PolicyError, DEFAULT_FIX_STALL_ROUNDS, DEFAULT_FIX_MODEL_ORDER } from "./policy.js";
 import {
   costAnomalyIncidentEvent,
@@ -907,7 +908,7 @@ function ownerMergeOnlyHeadHeld(pr: OpenPrView, policy: SweepPolicy, ageDays: nu
  *  no `pr_url` stays). `unfiled` is the sentinel every run-unfiled PR shares, so the gate's last-row-wins
  *  read handed #9155 another PR's verdict: `ledger-refused` at 03:37, 04:02, 04:10 and 04:20Z. */
 export function armLedgerLinesForPr(
-  lines: Array<Record<string, unknown>>,
+  lines: ReadonlyArray<Record<string, unknown>>,
   prUrl: string,
 ): Array<Record<string, unknown>> {
   return lines.filter((line) => line.step !== "review.posted" || typeof line.pr_url !== "string" || line.pr_url === prUrl);
@@ -915,7 +916,7 @@ export function armLedgerLinesForPr(
 
 /** W1-T18043 — the arm's two ledger reads: the verdict gate sees one PR's reviews, the own-file hold sees every PR's. */
 export function armLedgerDepsForPr(
-  read: () => Array<Record<string, unknown>>, prUrl: string,
+  read: () => ReadonlyArray<Record<string, unknown>>, prUrl: string,
 ): Pick<ArmDeps, "ledgerLines" | "holdLedgerLines"> {
   return { ledgerLines: () => armLedgerLinesForPr(read(), prUrl), holdLedgerLines: read };
 }
@@ -4455,7 +4456,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const idleBase = mode === "armed-idle" ? realArmDepsAsync(() => config, selectedModeQualification) : undefined;
       const idleDeps: ArmDeps<true> | undefined = idleBase !== undefined ? {
         ...idleBase, ...(idleBase.sharedCommits ? passSharedCommits(openPrs) : {}),
-        ...armLedgerDepsForPr(() => readLedgerLines(ledgerPath), pr.prUrl), // ledger-read-intent: live
+        ...armLedgerDepsForPr(() => liveLedgerRowsNow(ledgerPath), pr.prUrl),
         headSha: (prUrl) => readArmHeadShaRest(prUrl, (args) => {
           const fresh = ghJsonForBuild(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
           if (fresh.state !== "open" || !fresh.auto_merge || fresh.head?.sha !== pr.headSha) {
@@ -39051,21 +39052,6 @@ function lightPassMemoryWaitSummary(pr: OpenPrView, deps: SweepDeps, sinceMs?: n
   byDisposition.wait = 1;
   return { total: 1, byDisposition, actionsTaken: 0, actionsFailed: 0, noneCount: 0,
     actions: [{ prNumber: pr.prNumber, prUrl: pr.prUrl, taskId: pr.taskId, disposition: "wait", reason, acted: false }] };
-}
-
-/** W1-T11260: one incremental tail per live ledger path, so a pass parses only bytes appended since the last read. */
-const liveLedgerTails = new Map<string, LiveLedgerTail>();
-
-/**
- * W1-T11260: the live file's rows, as {@link readLedgerLines} returns them, without re-reading and re-parsing
- * the whole 15 MB file on the daemon's thread for each pass and each PR. A rotation renames the file, which
- * resets its tail, so every row is kept. The array is shared between calls and read-only: a read over no new
- * bytes returns the same array, and an append yields a new one. A caller that mutates it copies it first.
- */
-export function readLiveLedgerRows(path: string): ReadonlyArray<Readonly<Record<string, unknown>>> {
-  let tail = liveLedgerTails.get(path);
-  if (!tail) liveLedgerTails.set(path, tail = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true }));
-  return tail(0);
 }
 
 /** W1-T11149: a review in its judge or posting phase waits on its LLM or GitHub, not the CPU, so the CPU bound skips it. */

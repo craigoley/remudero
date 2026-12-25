@@ -274,7 +274,7 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   buildMainHealthRung: 6,
   buildQueueJudgeSources: 1,
   buildRedesignSources: 1,
-  buildSweepEffects: 10,
+  buildSweepEffects: 9,
   buildSweepLightHook: 2,
   claimLedgerText: 1,
   closeRecoveredEscalation: 1,
@@ -319,7 +319,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   memoryReadTrackerFor: 1,
   mergeAtListHead: 1,
   observeAdmissionFlow: 1,
-  openPrViewSteps: 1,
   planTaskMovePorts: 1,
   pollAlerts: 1,
   probeOpenPrMerges: 1,
@@ -357,7 +356,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   readTargetExecution: 1,
   readTestGardenFlakeRows: 1,
   realArchiveFs: 1,
-  realArmDeps: 1,
   realDigestFs: 1,
   realFs: 2,
   realLedgerFs: 1,
@@ -1363,10 +1361,12 @@ test("W1-T13416 criterion 4: measured rows are exact and no build-base row from 
   assert.equal(Object.values(previous).reduce((sum, n) => sum + n, 0), 128, "the frozen corpus matches its measured total");
   // W1-T18902: the exact census above has such a function's row deleted, so it is named here instead.
   // W1-T18962: the queue governor takes the sweep's incremental rows and scans no whole ledger either.
-  const awaited = ["queueGovernorGateFor", "recordRoutingExperimentResults"];
-  assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), awaited, "every original ledger row is preserved, except those whose function makes no synchronous scan now");
+  // W1-T18978: the open pull request views and the arm step take those rows too, and so does one read of buildSweepEffects.
+  const scansNow: Readonly<Record<string, number>> = { buildSweepEffects: 9, openPrViewSteps: 0, queueGovernorGateFor: 0, realArmDeps: 0, recordRoutingExperimentResults: 0 };
+  const awaited = Object.keys(scansNow);
+  assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), awaited, "every original ledger row is preserved, except those whose function makes fewer synchronous scans now");
   const measured = population(fns, syncScanCalls);
-  for (const name of awaited) assert.equal(measured.get(name) ?? 0, 0, `${name} makes no synchronous ledger scan`);
+  for (const name of awaited) assert.equal(measured.get(name) ?? 0, scansNow[name], `${name} makes ${scansNow[name]} synchronous ledger scans`);
   const first = Object.keys(previous)[0]!;
   assert.deepEqual(loweredRows(previous, { ...SYNC_LEDGER_SCAN_LOOP_BASELINE, [first]: previous[first]! - 1 }), [first, ...awaited], "a lowered old row fails");
   const { [first]: _removed, ...without } = SYNC_LEDGER_SCAN_LOOP_BASELINE;
