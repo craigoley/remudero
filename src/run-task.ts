@@ -24057,7 +24057,7 @@ async function retroCommand(
       commitCount: commitsAhead(worktreePath, "origin/main"),
       report: workerTranscript(worker),
       worktreePath,
-      declaredPaths: ["MASTER-PLAN.md", "plan/proposals.d"],
+      declaredPaths: ["MASTER-PLAN.md", "plan/proposals.d", "plan/tasks.d"],
       assignmentId: worker.selectionAssignmentId,
       log,
       say,
@@ -24444,18 +24444,18 @@ export const RETRO_ACCEPTANCE_BLOCK_GRAMMAR: readonly string[] = [
 export function retroPrompt(gatherReport: string, calTable: string, runId: string, shellLessFallback = false): string {
   const commitInstructions = shellLessFallback
     ? [
-        "- If your surface includes Bash, git add MASTER-PLAN.md (plus any plan/proposals.d/ record you",
-        "  wrote) && commit with a concise message;",
+        "- If your surface includes Bash, git add MASTER-PLAN.md (plus any plan/proposals.d/ record or",
+        "  plan/tasks.d/ shard you wrote) && commit with a concise message;",
         "  if your surface is shell-less, do NOT run git commands: include one anchored",
         "  `COMMIT_MESSAGE: <type>(<scope>): <subject>` line in your REPORT and the harness commits,",
         "  regenerates its artifacts, pushes and opens the PR.",
       ]
-    : ["- git add MASTER-PLAN.md (plus any plan/proposals.d/ record you wrote) && commit with a concise message;"];
+    : ["- git add MASTER-PLAN.md (plus any plan/proposals.d/ record or plan/tasks.d/ shard you wrote) && commit with a concise message;"];
   return [
     "You are the REMUDERO ARCHITECT running a RETRO (MASTER-PLAN §Self-improvement). You ride a HIGHER",
     "tier than implement workers. You are fed ONLY the deterministic GATHER below and the current",
     "MASTER-PLAN.md in this working directory. Produce a PLAN-ONLY sync PR — edit ONLY MASTER-PLAN.md",
-    "and the proposal records under plan/proposals.d/.",
+    "and records under plan/proposals.d/ or task shards under plan/tasks.d/.",
     "NEVER touch src/ or test/ (this is plan-only; a code change fails the retro).",
     "NEVER touch docs/ORIENTATION.md — it is HARNESS-OWNED: the harness deterministically regenerates",
     "it from this same gather right after you finish and commits it separately. Any edit you make to it",
@@ -24478,8 +24478,9 @@ export function retroPrompt(gatherReport: string, calTable: string, runId: strin
     "   optionally rank and source. The falsifier must be EXECUTABLE, on ONE physical line, in the",
     "   proof dialect: `unit test: <title substring>` or `grep: <pattern> in <path>` — prose is",
     "   refused by `rmd lint-plan`. A record may be filed as a task: MASTER-PLAN rule 27 PERMITS",
-    "   automatic filing, so there is no 'proposals only' restriction on this lane. Do not hand-edit",
-    "   plan/tasks.yaml itself; file through the usual task-filing route.",
+    "   automatic filing, so there is no 'proposals only' restriction on this lane. A task may be",
+    "   filed as a new plan/tasks.d/<id>-<slug>.yaml shard through the usual task-filing route; do not",
+    "   hand-edit plan/tasks.yaml. Task shards remain within this plan-only edit scope.",
     "   BEFORE MINTING ANY NEW PROPOSAL ID: take the NEXT UNUSED number across BOTH stores — the",
     "   highest P<N> among the plan/proposals.d/ records AND the '- **[★ ]P<N>' bullets in this",
     "   file's '## Retro proposals' section (between that heading and the 'Closed proposals' block,",
@@ -24502,7 +24503,7 @@ export function retroPrompt(gatherReport: string, calTable: string, runId: strin
     "",
     "Then, from the working directory:",
     ...commitInstructions,
-    "- STOP after the local commit. Do NOT push, open or edit a PR, create a task, or change branches.",
+    "- STOP after the local commit. Do NOT push, open or edit a PR, or change branches.",
     "  The harness owns publication: it regenerates its artifacts, runs the exact plan-reading CI",
     "  suite set, and only after that passes pushes this branch and opens or updates its one PR.",
     "- In your REPORT, include an `Acceptance:` block covering: SHIPPED log added, NET STATE refreshed,",
