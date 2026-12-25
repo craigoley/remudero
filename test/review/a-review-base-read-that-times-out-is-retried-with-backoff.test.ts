@@ -11,7 +11,7 @@ import { test, type TestContext } from "node:test";
 import { clockFromMillisFn } from "#src/lib/clock.js";
 import { medianReviewRunMs } from "#src/lib/daemon.js";
 import {
-  gitBlobRunnerAsync, REVIEW_BASE_READ_GIT_TIMEOUT_MS, REVIEW_HEARTBEAT_SILENCE_FLOOR_MS, REVIEW_LOCK_TTL_MS, reviewHeartbeat,
+  gitBlobRunnerAsync, REVIEW_BASE_READ_GIT_TIMEOUT_MS, REVIEW_HEARTBEAT_SILENCE_FLOOR_MS, reviewHeartbeat,
   reviewLaneCancellation, reviewLanePr, reviewTaskIdEvidenceAsync, ReviewGitTimeout, type AsyncGitBlobRunner, type BaseReadRetryPorts,
 } from "#src/lib/review.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -85,23 +85,18 @@ test("W1-T11154 criterion 1: a base read that times out twice is retried with a 
   assert.deepEqual(loaded.readsAt, [0, 2 * BOUND, 5 * BOUND], "120 s waited after the first timeout, 240 s after the second");
 });
 
-test("W1-T11154 criterion 1: retries stop at the median review length, and earlier when the review's claim would run out", async (t) => {
-  const reads = async (medianMs: number | undefined, lane?: number) => {
+test("W1-T11154 criterion 1: the read is retried for as long as a retry starts within the median review length", async (t) => {
+  const readsAt = async (medianMs: number | undefined, usedMs = 0) => {
     const w = world(t, Infinity, { medianMs });
-    const evidence = await (lane === undefined ? w.evidence() : reviewLanePr.admitted({}, T0 - lane, () => w.evidence()));
-    assert.deepEqual(evidence, WITHHELD);
-    // The last read, at its worst, and a median review after it end before the claim does.
-    if (w.readsAt.length > 1) assert.ok((lane ?? 0) + w.readsAt.at(-1)! + 3 * BOUND + (medianMs ?? 0) <= REVIEW_LOCK_TTL_MS);
-    return w.readsAt.length;
+    assert.deepEqual(await reviewLanePr.admitted({}, T0 - usedMs, () => w.evidence()), WITHHELD);
+    return w.readsAt.map((at) => at / MIN);
   };
-  assert.equal(await reads(undefined), 2, "no history: one retry");
-  assert.equal(await reads(4 * MIN), 1, "the first retry would start at the median itself");
-  assert.equal(await reads(8 * MIN), 2);
-  assert.equal(await reads(12 * MIN), 3);
-  assert.equal(await reads(25 * MIN), 3);
-  assert.equal(await reads(30 * MIN), 2, "the claim has no room for the second retry");
-  assert.equal(await reads(35 * MIN), 1, "the claim has no room for a retry");
-  assert.equal(await reads(12 * MIN, 25 * MIN), 1, "time the review already used counts against its claim");
+  // Each wait doubles, so the retries of a read that times out after 2 minutes start 4, 10 and 20 minutes in.
+  for (const [median, starts] of [[undefined, [0, 4]], [4, [0]], [5, [0, 4]], [10, [0, 4]], [11, [0, 4, 10]], [20, [0, 4, 10]],
+    [21, [0, 4, 10, 20]], [35, [0, 4, 10, 20]]] as const) {
+    assert.deepEqual(await readsAt(median === undefined ? undefined : median * MIN), starts, `a median of ${median ?? "no"} minutes`);
+  }
+  assert.deepEqual(await readsAt(11 * MIN, 25 * MIN), [0, 4, 10], "what the review did before the read is not part of the budget");
 });
 
 test("W1-T11154 criterion 1: a retry starts early once the load falls below the load at the timeout", async (t) => {

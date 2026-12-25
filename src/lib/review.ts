@@ -11822,20 +11822,17 @@ async function measuredReviewMedianMs(): Promise<number | undefined> {
 const BASE_READ_RETRY_PHASE = "base-read-retry";
 /** How often a wait looks at the load: a 1-minute average says little new any sooner. */
 const BASE_READ_LOAD_CHECK_MS = 60_000;
-/** The longest a base read can take: three git calls (two listings and a batch), each killed at its own bound. */
-const BASE_READ_WORST_MS = 3 * (REVIEW_BASE_READ_GIT_TIMEOUT_MS + GIT_FETCH_KILL_GRACE_MS);
 
 /**
  * W1-T11154: `read`, run again after each {@link ReviewGitTimeout}. The wait is the timed-out attempt's own time, doubled per
- * attempt, and ends early once the load falls. A retry starts only within the median review length ({@link
- * BaseReadRetryPorts.medianReviewMs}; with none measured, one retry) and while a worst-case read and a median review still
- * fit in {@link REVIEW_LOCK_TTL_MS}. Out of budget or cancelled, the last timeout is thrown. The wait beats the review's
- * heartbeat: a claim silent for {@link REVIEW_HEARTBEAT_SILENCE_FLOOR_MS} can be given to another run.
+ * attempt, and ends early once the load falls. Every retry starts within the median review length ({@link
+ * BaseReadRetryPorts.medianReviewMs}; with none measured, one retry). Out of budget or cancelled, the last timeout is thrown.
+ * The wait beats the review's heartbeat: a claim silent for {@link REVIEW_HEARTBEAT_SILENCE_FLOOR_MS} can be given to
+ * another run. A claim that outlives {@link REVIEW_LOCK_TTL_MS} can too, and the verdict post checks that it is still held.
  */
 async function retryTimedOutBaseRead<T>(read: () => Promise<T>, headRef: string | undefined, ports: Partial<BaseReadRetryPorts>): Promise<T> {
   const { clock, sleep, load1, medianReviewMs, record } = { ...BASE_READ_RETRY_DEFAULTS, ...ports };
   const signal = reviewLaneCancellation.getStore(), beat = runningReviewBeat.getStore(), firstAt = clock.now();
-  const claimEndsAt = Math.min(reviewLanePr.startedAtMs() ?? reviewLanePr.turnAtMs() ?? firstAt, firstAt) + REVIEW_LOCK_TTL_MS;
   let medianMs: number | undefined;
   for (let attempt = 1; ; attempt++) {
     const attemptAt = clock.now();
@@ -11847,7 +11844,7 @@ async function retryTimedOutBaseRead<T>(read: () => Promise<T>, headRef: string 
       if (attempt === 1) medianMs = await medianReviewMs();
       const retryAt = timedOutAt + elapsedMs * 2 ** (attempt - 1);
       const withinBudget = medianMs === undefined ? attempt === 1 : retryAt - firstAt < medianMs;
-      if (!withinBudget || retryAt + BASE_READ_WORST_MS + (medianMs ?? 0) > claimEndsAt) throw error;
+      if (!withinBudget) throw error;
       let load = loadAtTimeout;
       beat?.(BASE_READ_RETRY_PHASE);
       for (let left = retryAt - clock.now(); left > 0 && load >= loadAtTimeout; left = retryAt - clock.now()) {
