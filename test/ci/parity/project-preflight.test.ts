@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { resolveProjectPreflight, runProjectPreflight } from "#src/lib/ci-project-preflight.js";
+import { parseTargetProfiles, targetDeclaredEmpty, targetProfileFor } from "#src/lib/target-profiles.js";
 import { preflightCommand } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -342,4 +343,14 @@ test("W1-T15863: sandbox preflight refuses coverage and proof options with the r
     assert.equal(result.ok, false);
     assert.match(result.steps[0]!.detail, reason);
   }
+});
+
+test("W1-T15863: the declared-empty row is reviewed data and registers no suite", () => {
+  const file = JSON.parse(readFileSync(join(REPO_ROOT, "contracts/target-profiles.json"), "utf8"));
+  assert.deepEqual(file.declaredEmpty, [{ owner: "craigoley", repo: "remudero-sandbox" }]);
+  assert.equal(targetDeclaredEmpty("craigoley", "remudero-sandbox"), true);
+  assert.equal(targetDeclaredEmpty("craigoley", "remudero-console"), false);
+  assert.equal(targetProfileFor("craigoley", "remudero-sandbox"), undefined);
+  file.declaredEmpty.push({ owner: "craigoley", repo: "wreckterra" });
+  assert.throws(() => parseTargetProfiles(JSON.stringify(file)), /duplicate target row: craigoley\/wreckterra/);
 });

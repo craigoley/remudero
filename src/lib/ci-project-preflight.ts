@@ -3,7 +3,7 @@ import { join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
-import { targetProfileFor } from "./target-profiles.js";
+import { targetDeclaredEmpty, targetProfileFor } from "./target-profiles.js";
 import { commitlintStep, defaultPreflightSpawn, emitterChecksStep, type PreflightDeps } from "./commit-message.js";
 import { boundedSuiteLeaf, LOCAL_FULL_SUITE_TIMEOUT_MS, type CiParityStepResult } from "./ci-parity.js";
 import { acquireTestSlot, lowPriorityCommand, readMemoryHeadroom, testSlotExecutionAllowed, type TestSlotLease, type TestSlotOptions } from "./test-slot.js";
@@ -52,9 +52,8 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
       accessSync(recordLint, constants.R_OK);
       return { kind: "consumer", root: resolve(root), repository, harnessRoot: resolve(HARNESS_ROOT), commands: [], recordLint };
     }
-    if (target.owner === "craigoley" && target.repo === "remudero-sandbox") {
-      // W1-T15863: a DECLARED-EMPTY consumer profile: zero quality commands, and no target package, CI or tool
-      // file is read. Declared here, like the catalog above: a data row must name a suite root and a command.
+    if (targetDeclaredEmpty(target.owner, target.repo)) {
+      // W1-T15863: zero quality commands, and no package, CI or tool file of the target is read.
       if (options.proofs) throw new Error("consumer proof discrimination is unavailable in this preflight profile");
       if (options.coverage) throw new Error("target declares no coverage command");
       accessSync(join(HARNESS_ROOT, "node_modules/.bin/commitlint"), constants.R_OK);
