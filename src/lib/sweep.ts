@@ -8466,7 +8466,8 @@ function producerProvedOwnerDead(
   pr: Pick<SweepPrView, "reviewPendingOwnerDead" | "reviewPendingOwnerGone" | "reviewPendingOwnerPidProven">,
 ): boolean {
   return pr.reviewPendingOwnerPidProven === true || (pr.reviewPendingOwnerDead === true &&
-    (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead"));
+    (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead" ||
+      pr.reviewPendingOwnerGone === "owner-ended"));
 }
 
 /** W1-T14035 — the alongside-CI row's release of a pending claim: GitHub reads pending and the view producer's own process
@@ -10541,7 +10542,7 @@ export interface OpenPrView {
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
     "proof-withheld-exhausted" | "task-record-readable" |
     "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished" |
-    "hold-unread" | "hold-lifted" | "review-ended";
+    "hold-unread" | "hold-lifted" | "review-ended" | "owner-ended";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
   reviewPendingOwnerRunId?: string;
@@ -22124,7 +22125,7 @@ function promiseHarvestRetryView(
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "proof-withheld-exhausted" }
     : pr.reviewState === "pending" && started.standing !== undefined &&
       (pr.reviewPendingOwnerGone === undefined || pr.reviewPendingOwnerGone === "owner-pid-dead" ||
-        pr.reviewPendingOwnerGone === "review-ended") &&
+        pr.reviewPendingOwnerGone === "review-ended" || pr.reviewPendingOwnerGone === "owner-ended") &&
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "start-failed", reviewPendingOwnerGoneReason: started.standing }
     : pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === undefined
