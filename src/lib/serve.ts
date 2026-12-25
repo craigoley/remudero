@@ -238,7 +238,7 @@ import { createServeDrain, exitWithin } from "./serve-drain.js";
 import { publishHostServeEvidence, HOST_SERVE_ERROR_STEP, type HostServePublishOptions } from "./host-serve-evidence.js";
 import { createServeMemoryRegistry, droppableRouteCache, LEGACY_CACHE_VIEWS, readWorkerHeaps, sampleServeMemorySliced, snapshotHolder, startServeMemoryMonitor, viewBodiesHolder,
   withoutRestore, workerThreads, type CgroupHeadroom, type ServeMemoryMonitorOptions, type ServeMemoryRegistry, type TrackedWorker } from "./serve-memory.js";
-import { githubAuthProbe, gatewayPrimedProbe, onGithubDelivery, planLoadedProbe, processChannel, readModelWarmProbe, startGithubHookConfigPush, supervisedRole,
+import { githubAuthProbe, gatewayPrimedProbe, isSupervisorRequest, onGithubDelivery, planLoadedProbe, processChannel, readModelWarmProbe, startGithubHookConfigPush, supervisedRole,
   type GenerationChannel, type GithubHookConfig, type ReadinessProbe, type SwapProbeRequest, type WorkerShedOutcome } from "./serve-generation.js";
 import { createCheckRunCompletedQueue } from "./github-delivery-accept.js";
 import type { ConsoleProjectionWorker, FeedbackProjectionInput } from "./console-projection-worker.js";
@@ -3656,6 +3656,8 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
       if (route.path === "/v1/status") boardPresence.noteStatusRead();
       prewarm.noteRead();
       readModel?.noteGithubRead?.();
+      // W1-T18973: the supervisor's smoke GETs at every start are no reader, so they start no view lane.
+      if (isSupervisorRequest(req)) return;
       // A per-instance view's read names its instance, so only that instance's unit keeps its cadence.
       // W1-T11979: a versions poll that names its page's views keeps only those on their cadence.
       const params = new URL(req.url ?? "/", "http://localhost").searchParams;

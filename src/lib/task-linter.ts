@@ -4490,15 +4490,17 @@ export function lintPlan(
 }
 
 /** Split a raw plan yaml corpus into per-task RECORD blocks, keyed by id. A block runs from its
- *  `- id:` line to the next one or EOF, trimmed of trailing whitespace so a record moved to a
- *  file's tail never differs by its final newline alone. Pure over the supplied text. Why: W1-T428. */
+ *  top-level `- ` line to the next one or EOF, trimmed of trailing whitespace so a record moved to a
+ *  file's tail never differs by its final newline alone. The id comes from a first-line `- id:`, else
+ *  the record's own two-space `  id:`; a record with neither is skipped. Why: W1-T428, W1-T15674. */
 export function splitTaskRecordBlocks(text: string): Map<string, string> {
   const blocks = new Map<string, string>();
-  const starts = [...text.matchAll(/^- id:[ \t]*(\S+)/gm)];
+  const starts = [...text.matchAll(/^- /gm)];
   for (let i = 0; i < starts.length; i++) {
-    const from = starts[i].index!;
     const to = i + 1 < starts.length ? starts[i + 1].index! : text.length;
-    blocks.set(starts[i][1], text.slice(from, to).trimEnd());
+    const record = text.slice(starts[i].index!, to);
+    const id = record.match(/^- id:[ \t]*(\S+)/)?.[1] ?? record.match(/^ {2}id:[ \t]*["']?([^"'\s#]+)/m)?.[1];
+    if (id !== undefined) blocks.set(id, record.trimEnd());
   }
   return blocks;
 }

@@ -21,7 +21,9 @@ export const AUTOMATED_RETRO_DECISION_ENV = "RMD_AUTOMATED_RETRO_DECISION";
 export const AUTOMATED_RETRO_HEAP_LIMIT_MB = 1792;
 export const AUTOMATED_RETRO_OUTPUT_TAIL_BYTES = 16 * 1024;
 
-export const RETRO_HANDOFF_EXIT_CODES = { 3: "ci_not_concluded", 4: "review_withheld" } as const;
+/** W1-T18731: a retro that made way for a container recycle. Its trigger runs it again after the restart, so it did not fail. */
+export const RETRO_YIELD_EXIT_CODE = 5;
+export const RETRO_HANDOFF_EXIT_CODES = { 3: "ci_not_concluded", 4: "review_withheld", [RETRO_YIELD_EXIT_CODE]: "recycle_yield" } as const;
 type RetroHandoffReason = (typeof RETRO_HANDOFF_EXIT_CODES)[keyof typeof RETRO_HANDOFF_EXIT_CODES];
 
 export function retroExitAfterPrOpened(ci: "green" | "red" | "timeout" | "freshness_handoff", reviewCode?: number): number {
@@ -32,7 +34,7 @@ export function retroExitAfterPrOpened(ci: "green" | "red" | "timeout" | "freshn
 }
 
 function handoffReason(exitCode: number | null): RetroHandoffReason | undefined {
-  return exitCode === 3 || exitCode === 4 ? RETRO_HANDOFF_EXIT_CODES[exitCode] : undefined;
+  return exitCode === 3 || exitCode === 4 || exitCode === RETRO_YIELD_EXIT_CODE ? RETRO_HANDOFF_EXIT_CODES[exitCode] : undefined;
 }
 
 type FiredRetroDecision = Extract<RetroTriggerDecision, { fire: true }>;
