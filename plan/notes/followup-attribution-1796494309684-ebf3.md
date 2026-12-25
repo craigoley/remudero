@@ -11,11 +11,14 @@ extract. Rows are selected as the follow-up family: steps `parked_pr.remedy`, `f
 
 ## Located rows
 
-rows-attributed: 23
+rows-attributed: 22
 
-The matched set is 23, not 22. The count 22 is quoted from the follow-up text ("the 22 rows"), which counted an
-earlier set of gardener escalation rows on PR 21730. Those rows do not name this run id: the extract holds no
-step with a gardener prefix (no `ci-friction.*`, `*-gardener.*`). They are not located, listed under UNKNOWN, and not padded in.
+The run holds 23 follow-up-family rows. One is the origin: `report.followups` (line 39) is the row that states the
+follow-up itself, so it is listed first and is not counted among the attributed rows. The other 22 are the rows the
+follow-up concerns: 20 `parked_pr.remedy`, 1 `followup.harvested`, 1 `followup.file_refused`. That is the matched set
+of 22. The "22 rows" quoted in the follow-up text came from an earlier set of gardener escalation rows on PR 21730;
+those do not name this run id and no step in the 132 has a gardener prefix. They are not located, are listed under
+UNKNOWN, and are not padded in.
 
 | Ledger line | ts | step | task id | cause key / remedy / outcome |
 |---|---|---|---|---|
@@ -43,7 +46,7 @@ step with a gardener prefix (no `ci-friction.*`, `*-gardener.*`). They are not l
 | 93 | 2026-12-06T02:07:01.533Z | parked_pr.remedy | W1-T12435 | needs-design / close-and-rebuild / refused |
 | 94 | 2026-12-06T02:07:01.535Z | parked_pr.remedy | W1-T12435 | needs-design / fix-on-pr / taken |
 
-Per step: parked_pr.remedy 20, report.followups 1, followup.harvested 1, followup.file_refused 1 (total 23).
+Per step: parked_pr.remedy 20, followup.harvested 1, followup.file_refused 1 (22 attributed) plus the origin row report.followups 1 (23 located).
 
 UNKNOWN:
 - the 22 gardener escalation rows the follow-up text counts: not in this run's rows (no gardener-prefixed step in the
