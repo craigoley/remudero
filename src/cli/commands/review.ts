@@ -35,6 +35,7 @@ import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP,
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { CALIBRATION_HEAD_FLAG, isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js";
+import { reviewerPreferenceAt } from "../../lib/reviewer-accuracy-preference.js";
 import { withTempDir } from "../../lib/tmp.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { reapWorkerScratch } from "../../lib/worker-scratch.js";
@@ -2836,10 +2837,13 @@ export async function runReview(host: ReviewCommandHost, args: {
         // W1-T14146: every reviewer call, the judge's and its shadow's, carries the reviewed work, so its assignment
         // receipt records the plan task's class.
         const reviewedWork = reviewedTaskWork(task, replayInput);
+        const reviewerPreference = reviewerSpawnMount!.provider === undefined && !args.shadow && task.risk !== undefined
+          ? await reviewerPreferenceAt(args.ledgerPath, args.runId, systemClock, task.risk) : undefined;
         const reviewerSpawnWithReceipt: typeof spawnWorker = (spawnArgs) => {
           signal?.throwIfAborted();
           const workerSignal = signal && spawnArgs.signal ? AbortSignal.any([signal, spawnArgs.signal]) : signal ?? spawnArgs.signal;
-          return reviewerSpawn(withReceiptWork({ ...spawnArgs, signal: workerSignal }, reviewedWork));
+          return reviewerSpawn(withReceiptWork(
+            { ...spawnArgs, signal: workerSignal, ...(reviewerPreference ? { reviewerPreference } : {}) }, reviewedWork));
         };
         // The calibration case reports its total separately; its call rows supply that total.
         const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};

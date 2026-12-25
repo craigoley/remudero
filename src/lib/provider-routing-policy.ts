@@ -493,6 +493,12 @@ export const LEARNED_REVIEWER_STEP = "review.reviewer.learned_preference" as con
 
 export type LearnedReviewers = Readonly<Partial<Record<TaskRisk, WorkerProviderId>>>;
 
+/** What `rmd review` hands the router for one head: its task's risk and the learned reviewers. */
+export interface ReviewerRiskPreference {
+  risk: TaskRisk;
+  learned: LearnedReviewers;
+}
+
 /** The learned reviewer per risk level, as that level's newest change row names it; a `to: null` row withdraws it. */
 export function learnedReviewersFromRows(rows: ReadonlyArray<Record<string, unknown>>): LearnedReviewers {
   const learned: Partial<Record<TaskRisk, WorkerProviderId>> = {};

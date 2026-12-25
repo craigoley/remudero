@@ -262,6 +262,7 @@ import {
   type CapabilityPreferenceStandAside,
   type EffectiveProviderRoutingPolicy,
   type ProviderRoutingPreference,
+  type ReviewerRiskPreference,
 } from "./provider-routing-policy.js";
 import { cashDeploymentEndpoint } from "./config-schema.js";
 import { FIX_ROUTING_LEARNER, fixRoutingDecisionFields, mountedFixArms, type FixLearnedArms, type FixRoutingWeights } from "./fix-routing-learner.js";
@@ -1343,6 +1344,8 @@ export interface SpawnWorkerArgs {
   excludeProviders?: readonly WorkerProviderId[];
   /** W1-T16623 (operator 2026-12-11): the exclusion is the cross-lab reviewer's, which Codex credits may honour. */
   crossLabExclusion?: boolean;
+  /** W1-T15449: the reviewed task's risk and the learned reviewers; only the disposable reviewer's auction reads them. */
+  reviewerPreference?: ReviewerRiskPreference;
   modelTrial?: ModelTrialAssignment;
   /** this spawn reached cash ONLY because the capacity auction found no subscription with
    *  readable headroom (the W1-T3692 fallback). Selects `dailyCapUsd.squeezed` over `.normal`. Set
@@ -3152,7 +3155,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           requestedCapability,
           capabilities?.providerPreference,
           // W1-T12172: the disposable review sandbox identifies the reviewer role for the router.
-          { role: args.sandboxIntent === "disposable-review" ? "reviewer" : undefined, preferences: capabilities?.rolePreference },
+          { role: args.sandboxIntent === "disposable-review" ? "reviewer" : undefined, preferences: capabilities?.rolePreference,
+            ...args.reviewerPreference },
           // W1-T14298: use this decision's capacities, exclusions and W1-T14200's clock and curve.
           { capacities, timing: headroomTiming, ...(args.excludeProviders ? { excludeProviders: args.excludeProviders } : {}) },
         );

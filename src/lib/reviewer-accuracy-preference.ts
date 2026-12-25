@@ -6,15 +6,15 @@
  * a level only when its false-FAIL and detection rates are both no worse than the other's and the W1-T14147 sequential
  * test reads one of them decided in its favour. Otherwise the level has none and the declared preference stands.
  *
- * NOT WIRED YET: no production caller runs {@link refreshLearnedReviewers} or hands `policyForCapability` a task's risk,
- * so live reviews still take the declared preference. That call belongs where `rmd review` spawns its reviewer.
+ * `rmd review` calls {@link reviewerPreferenceAt} where it spawns an unpinned reviewer, so a change the evidence made is
+ * logged at the next such review.
  */
 import { dirname } from "node:path";
 import type { Clock } from "./clock.js";
 import { appendLedger } from "./ledger.js";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, type LedgerRotationMemo } from "./ledger-union.js";
 import { TASK_RISKS, type TaskRisk } from "./plan.js";
-import { LEARNED_REVIEWER_STEP, learnedReviewersFromRows, type LearnedReviewers } from "./provider-routing-policy.js";
+import { LEARNED_REVIEWER_STEP, learnedReviewersFromRows, type LearnedReviewers, type ReviewerRiskPreference } from "./provider-routing-policy.js";
 import { pairScores, REVIEW_SHADOW_PAIR_SCORED_STEP, REVIEW_SHADOW_PAIR_STEP } from "./review-shadow-pairs.js";
 import { CALIBRATION_ALPHA, calibrationRunFromRow, REVIEW_CALIBRATION_CASE_STEP, type CalibrationRun } from "./reviewer-calibration.js";
 import { mergeDifferenceSequence } from "./sequential-test.js";
@@ -222,4 +222,20 @@ export async function refreshLearnedReviewers(ledgerPath: string, runId: string,
     const { provider } = comparisons[risk];
     return provider === null ? [] : [[risk, provider]];
   }));
+}
+
+/** The router's reviewer input for a head at `risk`. A history that cannot be read or logged leaves the declared
+ *  preference: no review is held over it. */
+export async function reviewerPreferenceAt(
+  ledgerPath: string,
+  runId: string,
+  clock: Clock,
+  risk: TaskRisk,
+): Promise<ReviewerRiskPreference | undefined> {
+  try {
+    return { risk, learned: await refreshLearnedReviewers(ledgerPath, runId, clock) };
+  } catch (error) {
+    console.error(`rmd review: learned reviewer unavailable, keeping the declared preference: ${String(error)}`);
+    return undefined;
+  }
 }
