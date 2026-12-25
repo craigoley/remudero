@@ -362,6 +362,32 @@ function forgetDelivered(dir: string, url: string): void {
   for (const name of deliveredNamesFor(dir, url)) rmSync(join(dir, DELIVERED_DIRNAME, name), { force: true });
 }
 
+/** A read GitHub never answered: the send failed, the child hit its bound, or the server returned 5xx. */
+const TRANSIENT_DEDUP_READ = /in-process read failed to reach GitHub|loop-available budget|HTTP 5\d\d|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up/i;
+const DEDUP_READ_ATTEMPTS = 3;
+const DEDUP_READ_RETRY_MS = 500;
+
+/**
+ * W1-T18300: every `drain_failed` row seen was one blip on the dedup read, after which `escalate` rightly opens nothing.
+ * The read is idempotent, so it is retried here; writes are never repeated. A failure that persists still throws.
+ */
+function retryingDedupRead(issues: AsyncIssueGateway): AsyncIssueGateway {
+  if (!issues.listOpen) return issues;
+  return {
+    ...issues,
+    listOpen: async (label) => {
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          return await issues.listOpen!(label);
+        } catch (error) {
+          if (attempt >= DEDUP_READ_ATTEMPTS || !TRANSIENT_DEDUP_READ.test(String((error as Error)?.message ?? error))) throw error;
+          await new Promise((resume) => setTimeout(resume, DEDUP_READ_RETRY_MS * attempt));
+        }
+      }
+    },
+  };
+}
+
 /**
  * The daemon's drain, speaking as the fleet through the needs-human transport. A close or comment names
  * its issue by URL, so `issueAt` (when given) supplies the gateway for that URL's own repository; without
@@ -374,7 +400,7 @@ export function escalationSpoolDrain(
   const forUrl = (url: string): AsyncIssueGateway => (issueAt ? issueAt(url) : w.issues());
   return () => drainEscalationSpool(w.stateDir, {
     clock: w.clock,
-    escalate: (e) => escalateAsync(e, { issues: w.issues(), ledgerPath: w.ledgerPath, runId: e.runId ?? e.taskId }),
+    escalate: (e) => escalateAsync(e, { issues: retryingDedupRead(w.issues()), ledgerPath: w.ledgerPath, runId: e.runId ?? e.taskId }),
     close: async (url, body) => {
       const issues = forUrl(url);
       if (!issues.closeWithComment) throw new Error("issue gateway cannot close issues");
