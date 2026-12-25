@@ -5575,7 +5575,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             ghJsonForBuild(["api", "-X", "PATCH", `repos/${owner}/${repo}/pulls/${pr.prNumber}`,
               "-f", `title=${metadata.title}`, "-f", `body=${metadata.body}`]);
           },
-          log,
+          // W1-T16520: this round's worker spawns in `worktreePath` (`spawn`, above), so its fix.done names it.
+          log: (step, extra) => log(step, step === "fix.done" ? { ...extra, worktree_path: worktreePath } : extra),
         };
         return await runPlanScopedFixRound({ pr: { ...pr, headRefName: live.head.ref, ciFailures }, task, worktreePath,
           title: live.title, body: live.body, runId, admission: config.contributorAdmission,
