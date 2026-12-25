@@ -1,5 +1,5 @@
-# W1-T17962: the pre-open gate of a build of this repository, run here beside the host's own gate. It only records:
-# the host's answer decides the build, and src/lib/preopen-gate-hosted.ts reads this one back for the ledger row.
+# W1-T17962: the pre-open gate of a build of this repository, run here. W1-T18857: this answer decides the build, and
+# the host's own gate runs only when this one gives no answer. src/lib/preopen-gate-hosted.ts reads the answer back.
 #
 # THE HEAD IS UNREVIEWED CODE, and this event runs on the default branch, whose cache scope it may write. So: a read-only
 # token that no step stores, no secret, no cache, and the gate runs as `nobody`, which cannot reach the runner's
