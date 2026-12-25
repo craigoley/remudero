@@ -50,6 +50,12 @@ import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUni
  */
 export type EscalationClass = "BLOCKED" | "MANUAL" | "HARD_STOP" | "GRILL";
 
+/** W1-T17654: whether a task id is a wipe-test arm subject, the `wt-sbx-<n>` id generateSandboxTask emits. An arm may
+ *  not merge by design and the pair closes its PR, so an escalation for one is never an operator page. */
+export function isWipeTestArmSubject(taskId: string): boolean {
+  return /^wt-sbx-\d+$/.test(taskId);
+}
+
 export type EscalationHeadDedup = "dependent" | "independent";
 
 /**
@@ -2269,6 +2275,12 @@ function* escalateSteps(e: Escalation, deps: EscalateDeps<AsyncIssueGateway>, al
   validateEscalationOptionKinds(e);
   const resolved = withExplicitConsequence(refuseUnlessResolvable(e));
   recordThreadMessage(resolved, deps);
+  // W1-T17654: a wipe-test arm may not merge by design and the pair closes its PR, so its escalation pages no one.
+  if (isWipeTestArmSubject(resolved.taskId)) {
+    appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: resolved.taskId, step: "escalation.not_filed",
+      class: resolved.class, summary: resolved.summary, reason: "wipe-test-arm" });
+    return "";
+  }
   // W1-T14998: with no private escalation repository the escalation is a ledger row only, never a public issue.
   const unfiled = issueGatewayUnfiled(deps.issues);
   if (unfiled !== undefined) {

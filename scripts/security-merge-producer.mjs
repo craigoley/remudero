@@ -39,12 +39,15 @@ export async function runSecurityMergeProducer(eventName, event, transport, targ
   // The workflow can finish before GitHub's separate CodeQL check finishes processing SARIF.
   // Reobserve only that positively identified pending analysis, within the existing five-minute
   // workflow deadline. Every observation still uses the complete classifier and fresh head/base.
-  if (eventName === 'workflow_run' && event.workflow_run.name === 'CodeQL' &&
-      event.workflow_run.status === 'completed' && event.workflow_run.conclusion === 'success') {
+  // A list of checks that grew between two of its pages proves nothing either way. Nothing else asks again after the
+  // last event of a head, so a completed run reads that list again under the same bound; it stays unknown until then.
+  if (eventName === 'workflow_run' && event.workflow_run.status === 'completed') {
+    const analysed=event.workflow_run.name === 'CodeQL' && event.workflow_run.conclusion === 'success';
     for (let round=0; round<3; round++) {
       const pending=results.flatMap((result,i)=>result.published === true &&
-        result.decision.reason === 'security-analysis-pending' && result.observation?.trustedCodeqlCount > 0 &&
-        result.observation.latest?.status !== 'completed' ? [i] : []);
+        (result.decision.reason === 'check-corpus-incomplete-or-changing' ||
+          (analysed && result.decision.reason === 'security-analysis-pending' && result.observation?.trustedCodeqlCount > 0 &&
+            result.observation.latest?.status !== 'completed')) ? [i] : []);
       if (pending.length === 0) break;
       await (transport.wait ?? delay)(60_000);
       for (const i of pending) results[i]=await publishSecurityMergeDecision({owner,repo,

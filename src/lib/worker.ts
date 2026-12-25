@@ -106,7 +106,7 @@ import {
   type ClaudeModelHealthSource,
   type ClaudeModelHealthState,
 } from "./claude-model-health.js";
-import { claudeCandidatesFrom, loadMounts, mountsPath, resolveClaudeModelAlias, subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
+import { claudeCandidatesFrom, loadMountsNamingUnknownKeys, mountsPath, resolveClaudeModelAlias, subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
 import {
   experimentDrawSeed,
   experimentIntentionToTreat,
@@ -1422,6 +1422,8 @@ export interface SpawnWorkerArgs {
   /** Equivalent cash tools for a blocked auction (W1-T3692, W1-T3696). The prompt precedes the
    * auction, so declare these only when it gives git to the harness. Otherwise fallback judges `tools`. */
   cashTools?: readonly string[];
+  /** The task's own `files:`, for a provider whose adapter commits the writer's edits (W1-T18810). */
+  declaredFiles?: readonly string[];
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
   /** The containment probe's empty target beside its cwd. A private-registry Claude worker gets it READ-ONLY, so an
@@ -2345,20 +2347,29 @@ export async function readClaudeProviderCapacity(
 /** {@link resolveWorkerCapabilities} and the W1-T3097 fallback report share this search order.
  * Use the task checkout first and the installed repo for probes before checkout. TRAP: `config.root`
  * holds daemon state and silently misses the repository's `.remudero/mounts.yaml`. */
-function capabilityTableSearchPaths(cwd: string): string[] {
-  const installRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+function capabilityTableSearchPaths(cwd: string, installRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))))): string[] {
   return [...new Set([cwd, installRoot])].map((root) => mountsPath(root));
 }
 
-function resolveWorkerCapabilities(cwd: string): CapabilityLadder | undefined {
-  for (const path of capabilityTableSearchPaths(cwd)) {
+/**
+ * W1-T18467: a checkout's table can hold a rule this code does not know, as a pull request that adds one does. Its other
+ * rules may depend on that one, so the install root's table answers instead. With no install root table that loads, the
+ * checkout's answers without the unknown rule: an unknown key never stops a spawn.
+ */
+export function resolveWorkerCapabilities(cwd: string, installRoot?: string): CapabilityLadder | undefined {
+  let newerThanCode: CapabilityLadder | undefined;
+  const [checkoutTable, installTable] = capabilityTableSearchPaths(cwd, installRoot);
+  for (const path of [checkoutTable, installTable]) {
+    if (path === undefined) continue; // the worker runs in the install root itself
     try {
-      return loadMounts(path).capabilities;
+      const { mounts, unknownKeys } = loadMountsNamingUnknownKeys(path);
+      if (path === installTable || unknownKeys.length === 0) return mounts.capabilities;
+      newerThanCode = mounts.capabilities;
     } catch {
       // Try the next repository-owned location; a missing/malformed table remains fail-soft.
     }
   }
-  return undefined;
+  return newerThanCode;
 }
 
 async function resolveWorkerClaudeHealth(
@@ -2738,8 +2749,9 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
   const from = args.continuation?.provider === undefined ? undefined :
     canonicalWorkerProviderId(args.continuation.provider) as WorkerProviderId;
   const to = canonicalWorkerProviderId(provider) as WorkerProviderId;
-  // W1-T11596: the selected-registry Codex adapter refuses every resume, so a handoff is the only way on.
-  const privateFreshOnly = to === "codex" && hasFreshHandoff(args) && runtimeInstanceRegistryPrivateFile() !== undefined;
+  // W1-T11596, W1-T18741: a selected registry refuses every resume (a saved session may carry older permissions), so a
+  // fresh session with the handoff is the only way on, for Codex and for Claude.
+  const privateFreshOnly = (to === "codex" || to === "claude") && hasFreshHandoff(args) && runtimeInstanceRegistryPrivateFile() !== undefined;
   if (args.resumeSessionId && from === to && !privateFreshOnly && (to === "claude" || to === "codex" && codexReadOnly(args))) {
     return { prompt: args.prompt, resumeSessionId: args.resumeSessionId,
       receipt: { mode: "resumed", reason: "same-provider", from, to } };
@@ -2752,7 +2764,7 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
   return { prompt: `${contextPrompt}\n\nPending action:\n${args.prompt}`,
     receipt: { mode: "fresh-handoff",
       reason: !args.resumeSessionId ? "session-unavailable" : from === undefined ? "origin-unavailable"
-        : from !== to ? "provider-changed" : to === "codex" && codexReadOnly(args) && privateFreshOnly
+        : from !== to ? "provider-changed" : privateFreshOnly && (to === "claude" || codexReadOnly(args))
           ? "private-registry-fresh-only" : "provider-fresh-only",
       ...(from === undefined ? {} : { from }), to } };
 }
@@ -2915,7 +2927,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
   const forgetWorker = nameWorker(args);
-  noteAgentStart();
+  const noteAgentEnd = noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
       openOccupancyReservation({ workerClass: workerClassOf(args), root: args.config?.root });
@@ -4198,6 +4210,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   } finally {
+    noteAgentEnd();
     releaseWorkerOccupancy();
     forgetWorker();
     memoryReservation?.releaseOccupancy();

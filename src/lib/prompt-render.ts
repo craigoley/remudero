@@ -49,6 +49,16 @@ export const ONE_TEST_SUITE_AT_A_TIME_LINE =
   "floor refuses it); a single file or --test-name-pattern is fine, and `rmd preflight --coverage` " +
   "runs the coverage shards one after another.";
 
+/** W1-T18885: what a first build agent tests itself. "Run ONE full test suite at a time" read as leave to run them all: in
+ *  three days builds waited 629 minutes on test runs that named no file, and 206 commands were cut off at ten minutes. */
+export const BUILD_TEST_SCOPE_LINES: readonly string[] = [
+  "Run the test files that cover your change, by name. Do not run the whole test suite or",
+  "`rmd preflight --fast`: the harness runs the fast checks before the pull request opens, and CI runs the",
+  "tests your change can reach. Your shell tool may stop a command after 10 minutes, so split a long list of",
+  "files over several commands, one after another: never background or parallelize `node --test` runs (the",
+  "deny floor refuses it). `rmd preflight --coverage` runs the coverage shards one after another.",
+];
+
 /**
  * W1-T142: `git reset --soft origin/main` forged a merge-base and silently reverted unrelated
  * merged work. Return out-of-scope paths to catch phantom reverts and scope creep.
@@ -402,6 +412,18 @@ export const FIX_CLASS_NOT_PROBE_LINES: readonly string[] = [
   "Never reverse a requirement an earlier round of this PR satisfied without naming that requirement in your REPORT.",
 ];
 
+/** W1-T14113: a fix worker cannot reach the host ledger a build measured, so it must not stand down for want of it.
+ *  Many STOP clauses limit the edit itself ("never raise the ceiling"), so the line keeps those in force. */
+export const BUILD_MEASUREMENT_ANSWERED_LINE =
+  "This design's MEASURE FIRST step and any STOP and report clause were the build round's: it ran them before writing source, and its result is in the PR body. " +
+  "This round answers the review findings and CI reds of this head. " +
+  "A host ledger, history window or measurement you cannot reach is not a NEEDS_DESIGN blocker. " +
+  "If a finding or red truly needs a new measurement, or shows that a STOP condition is met, NEEDS_DESIGN may name that finding or red. " +
+  "A limit the design sets on an edit still binds yours.";
+
+/** A record's block text wraps, so either phrase may span a line break. */
+export const BUILD_MEASUREMENT_RE = /\bMEASURE\s+FIRST\b|\bSTOP\s+and\s+report\b/i;
+
 /** W1-T17143: a reviewer-unmet round records how it answered each finding (parsed by `anchoredFindingDispositions`,
  *  lib/fix-outcome.ts). Rendered ahead of the findings, because the check comes before the first edit. */
 export const FINDING_DISPOSITION_LINES: readonly string[] = [
@@ -507,17 +529,25 @@ export function renderFixPrompt(opts: {
     ...priorPartialWorkLines(opts.evidence.priorPartialWork),
     ...(taskSemanticRevision(opts.task) === undefined ? [] : [
       ...(opts.task.design ? ["", "AUTHORITATIVE TASK DESIGN:", opts.task.design] : []),
+      ...(BUILD_MEASUREMENT_RE.test(opts.task.design ?? "") ? [BUILD_MEASUREMENT_ANSWERED_LINE] : []),
       ...(opts.task.amendment ? ["", "AUTHORITATIVE TASK AMENDMENT:", opts.task.amendment] : []),
     ])];
   if (mode === "plan-gate") {
+    // W1-T10047: only the header rules. The contract's trailer rule would credit the task a filing introduces.
+    const contract = commitMessageContractLines();
+    const headerRules = contract.slice(contract.findIndex((line) => line.includes("* Conventional Commits:")),
+      contract.findIndex((line) => line.includes("* Wrap every BODY")));
     return [header, ...constraintBlock,
       `STAGEABLE PLAN PATHS: ${(opts.task.files ?? []).join(", ")}. Edit only these exact paths.`,
       "The parent owns the commit, REST metadata write and push. You have no shell; save your edits.",
       "Never edit src/, test/, another plan path, or an existing task's untouched criterion.",
       "W1-T3231 self-credit rule: a filing cannot carry a Remudero-Task trailer for a task it introduces.",
       "Every proof must discriminate this head from its merge base; passing at both is a stale proof.",
-      "Return COMMIT_MESSAGE: type(plan): subject. Metadata proposals are optional:",
-      "PR_TITLE: type(plan): subject",
+      "Return your commit subject on its own line, starting at column one, at most 100 characters, with no markdown:",
+      "COMMIT_MESSAGE: chore(plan): <lower-case subject>",
+      ...headerRules,
+      "Metadata proposals are optional:",
+      "PR_TITLE: chore(plan): <lower-case subject>",
       "PR_ACCEPTANCE: followed by a complete ## Acceptance block, ending with END_PR_ACCEPTANCE.",
       "The parent applies proposals only after the same preflight passes on the new commit and metadata.",
       CI_LOG_FENCE_OPEN,
@@ -662,7 +692,7 @@ export function renderFixPrompt(opts: {
     ONE_TEST_SUITE_AT_A_TIME_LINE,
     ...(censusSnapshotEnv ? [
       "When your check tool accepts command arguments, check the edited tree with the harness's read-only census snapshot:",
-      `${censusSnapshotEnv} node scripts/census-precheck.mjs`,
+      `${censusSnapshotEnv} node scripts/census-precheck.mjs --counts-only`,
       `${censusSnapshotEnv} node --test --test-reporter=tap --import tsx --import ./test/setup/tmp-hygiene.ts test/the-affected-suite-reach-ratchet.test.ts`,
       "If your tool only offers run_check(unit_test/typecheck), save your edits and report that limit; the harness runs these census checks before committing.",
       "Repair any census refusal before finishing. NOT MEASURED is not a passing verdict; hosted CI remains required.",
@@ -1567,7 +1597,7 @@ export function renderImplementPromptWithParts(
     "# TASK",
     partValue("task_body"),
     "",
-    ONE_TEST_SUITE_AT_A_TIME_LINE,
+    ...BUILD_TEST_SCOPE_LINES,
     ...(speaksOfFetching([task.title, task.design, task.amendment, ...(task.acceptance ?? []).map((c) => c.claim)].join("\n"))
       ? NO_INVENTED_INPUTS_LINES : []),
     // Shared verbatim with the post-compaction ANCHOR (compaction.ts,

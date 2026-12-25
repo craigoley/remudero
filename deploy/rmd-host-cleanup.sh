@@ -400,8 +400,11 @@ audit_append() {
     >> "$AUDIT_LOG" 2>/dev/null
 }
 SUMMARY_KEYS=(); SUMMARY_FREED=(); SUMMARY_KEPT=(); SUMMARY_REFUSED=(); SUMMARY_UNKNOWN=(); SUMMARY_FREED_UNKNOWN=()
-SUMMARY_PATHS=(); SUMMARY_PATH_KEYS=(); SUMMARY_COUNT=0
-RECLAIM_PATHS=(); RECLAIM_CLASSES=(); RECLAIM_BYTES=(); RECLAIM_KINDS=()
+SUMMARY_COUNT=0
+# One record per element, path last because it may hold tabs or newlines. Readers walk each array
+# once: Bash indexed arrays are linked lists, so a lookup by index can walk past earlier records.
+SUMMARY_PATHS=()    # class index, path
+RECLAIM_RECORDS=()  # class index, kind, bytes, path
 summary_index() {
   local class="$1"
   case "$class" in
@@ -421,7 +424,7 @@ summary_index() {
 }
 summary_keep_path() {
   summary_index "$1"
-  SUMMARY_PATHS+=("$2"); SUMMARY_PATH_KEYS+=("$SUMMARY_INDEX")
+  SUMMARY_PATHS+=("$SUMMARY_INDEX"$'\t'"$2")
 }
 summary_decision() {
   case "$1" in
@@ -462,7 +465,7 @@ retention_window() {
 }
 fmt_minutes() { if [ $(( $1 % 60 )) = 0 ]; then printf '%s h' "$(( $1 / 60 ))"; else printf '%s min' "$1"; fi; }
 
-TALLY_KEYS=(); TALLY_BYTES=(); TALLY_COUNT=(); TALLY_WOULD=(); TALLY_N=0
+TALLY_RECORDS=()    # report-only flag, bytes, key; print_tallies groups them once
 du_bytes() { du -sk -- "$1" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }'; }
 summary_reclaim() {
   local class="$1" bytes="$2" path="$3" kind="$4"
@@ -471,71 +474,85 @@ summary_reclaim() {
     SUMMARY_FREED[SUMMARY_INDEX]=$(( SUMMARY_FREED[SUMMARY_INDEX] + bytes ))
     return
   fi
-  RECLAIM_PATHS+=("$path"); RECLAIM_CLASSES+=("$SUMMARY_INDEX")
-  RECLAIM_BYTES+=("$bytes"); RECLAIM_KINDS+=("$kind")
+  RECLAIM_RECORDS+=("$SUMMARY_INDEX"$'\t'"$kind"$'\t'"$bytes"$'\t'"$path")
 }
 tally() {
-  local key="$1" bytes="${2:-0}" i=0
+  local key="$1" bytes="${2:-0}"
   case "$bytes" in ""|*[!0-9]*) bytes=0 ;; esac
   [ "$DERIVED_REPORT" = 1 ] || summary_reclaim "${key%% *}" "$bytes" "${3:-${summary_path:-}}" "${4:-whole}"
-  while [ "$i" -lt "$TALLY_N" ]; do
-    if [ "${TALLY_KEYS[$i]}" = "$key" ] && [ "${TALLY_WOULD[$i]}" = "$DERIVED_REPORT" ]; then
-      TALLY_BYTES[i]=$(( TALLY_BYTES[i] + bytes )); TALLY_COUNT[i]=$(( TALLY_COUNT[i] + 1 )); return
-    fi
-    i=$(( i + 1 ))
-  done
-  TALLY_KEYS[TALLY_N]="$key"; TALLY_BYTES[TALLY_N]="$bytes"; TALLY_COUNT[TALLY_N]=1; TALLY_WOULD[TALLY_N]="$DERIVED_REPORT"
-  TALLY_N=$(( TALLY_N + 1 ))
+  TALLY_RECORDS+=("$DERIVED_REPORT $bytes $key")
+}
+# Sum bytes and entries per key and report-only flag, keeping first-seen order. Bash 3.2 has no
+# associative arrays, so awk groups; % and newlines are escaped to hold one record per line.
+tally_groups() {
+  local record
+  for record in "${TALLY_RECORDS[@]}"; do
+    record="${record//%/%25}"
+    printf '%s\n' "${record//$'\n'/%0A}"
+  done | LC_ALL=C awk '{
+    group = $1 " " substr($0, length($1) + length($2) + 3)
+    if (!(group in count)) order[++n] = group
+    count[group]++; total[group] += $2
+  }
+  END { for (i = 1; i <= n; i++) printf "%.0f %d %s\n", total[order[i]], count[order[i]], order[i] }'
 }
 print_tallies() {
-  local i=0 verb="reclaimed"
+  local verb="reclaimed" bytes count would key said
   [ "$DRY_RUN" = 1 ] && verb="would reclaim"
-  [ "$TALLY_N" -gt 0 ] || { log "rmd-host-cleanup: reclaim-total: nothing to reclaim in any root this pass"; return; }
-  while [ "$i" -lt "$TALLY_N" ]; do
-    local said="$verb"
-    [ "${TALLY_WOULD[$i]}" = 0 ] || said="would reclaim"
-    log "rmd-host-cleanup: reclaim-total ${TALLY_KEYS[$i]}: $said $(( TALLY_BYTES[i] / 1048576 )) MB (${TALLY_BYTES[$i]} bytes) in ${TALLY_COUNT[$i]} entries"
-    i=$(( i + 1 ))
-  done
+  [ "${#TALLY_RECORDS[@]}" -gt 0 ] || { log "rmd-host-cleanup: reclaim-total: nothing to reclaim in any root this pass"; return; }
+  while IFS= read -r key; do   # split by hand: read would trim a key's trailing space
+    bytes="${key%% *}"; key="${key#* }"; count="${key%% *}"; key="${key#* }"
+    would="${key%% *}"; key="${key#* }"; said="$verb"
+    [ "$would" = 0 ] || said="would reclaim"
+    key="${key//%0A/$'\n'}"; key="${key//%25/%}"
+    log "rmd-host-cleanup: reclaim-total $key: $said $(( bytes / 1048576 )) MB ($bytes bytes) in $count entries"
+  done < <(tally_groups)
 }
 
 # Terminate the path key with / so each subtree is contiguous, even beside e.g. dir-old.
-# Escape the field separator and its escape character. The index retains the original path.
+# Escape the field separator and its escape character. The last field retains the original path.
+# Each row carries what print_class_summary needs, so the sorted walk looks up no earlier record.
 summary_sort_row() {
   local path="${1%/}"
   path="${path//%/%25}"
   path="${path//$'\t'/%09}"
-  printf '%s/\t%s\t%012d\0' "$path" "$2" "$3"
+  printf '%s/\t%s\t%012d\t%s\t%s\t%s\0' "$path" "$2" "$3" "$4" "$5" "$1"
 }
 summary_rows() {
-  local i order
-  for i in "${!RECLAIM_PATHS[@]}"; do
+  local record class order bytes seq=0
+  for record in ${RECLAIM_RECORDS[@]+"${RECLAIM_RECORDS[@]}"}; do
+    class="${record%%$'\t'*}"; record="${record#*$'\t'}"
     order=partial
-    [ "${RECLAIM_KINDS[$i]}" != whole ] || order=entire
-    summary_sort_row "${RECLAIM_PATHS[$i]}" "$order" "$i"
+    [ "${record%%$'\t'*}" != whole ] || order=entire
+    record="${record#*$'\t'}"; bytes="${record%%$'\t'*}"
+    summary_sort_row "${record#*$'\t'}" "$order" "$seq" "$class" "$bytes"
+    seq=$(( seq + 1 ))
   done
-  for i in "${!SUMMARY_PATHS[@]}"; do
-    summary_sort_row "${SUMMARY_PATHS[$i]}" retained "$i"
+  for record in ${SUMMARY_PATHS[@]+"${SUMMARY_PATHS[@]}"}; do
+    summary_sort_row "${record#*$'\t'}" retained "$seq" "${record%%$'\t'*}" ""
+    seq=$(( seq + 1 ))
   done
 }
 # Dry runs can see a path again after projecting its removal. Visit parents before descendants
 # and whole removals before partial ones. One sort replaces scans of all earlier decisions.
 print_class_summary() {
-  local i row key kind index bytes kept freed mode=live deadline=$(( SECONDS + 5 ))
+  local i row key kind path bytes kept freed mode=live deadline=$(( SECONDS + 5 ))
   local whole="" partial="" partial_bytes=0 class deduction
   local -a kept_roots=() kept_remaining=()
   [ "$DRY_RUN" != 1 ] || mode=dry-run
   while IFS= read -r -d '' row; do
     key="${row%%$'\t'*}"; row="${row#*$'\t'}"
-    kind="${row%%$'\t'*}"; index=$(( 10#${row#*$'\t'} ))
+    kind="${row%%$'\t'*}"; row="${row#*$'\t'}"
+    row="${row#*$'\t'}"   # the sequence number only orders ties
+    i="${row%%$'\t'*}"; row="${row#*$'\t'}"
+    bytes="${row%%$'\t'*}"; path="${row#*$'\t'}"
     if [ "$kind" = retained ]; then
       [ -z "$whole" ] || [[ "$key" != "$whole"* ]] || continue
-      i="${SUMMARY_PATH_KEYS[$index]}"
       if [ -n "${kept_roots[$i]:-}" ] && [[ "$key" == "${kept_roots[$i]}"* ]]; then continue; fi
       kept_roots[i]="$key"; kept_remaining[i]=0
       bytes=""
       if [ "$SECONDS" -lt "$deadline" ]; then
-        bytes="$(timeout -k 1s 1s du -skx -- "${SUMMARY_PATHS[$index]}" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }')" || bytes=""
+        bytes="$(timeout -k 1s 1s du -skx -- "$path" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }')" || bytes=""
       fi
       if [ -z "$bytes" ]; then
         SUMMARY_UNKNOWN[i]=$(( SUMMARY_UNKNOWN[i] + 1 ))
@@ -552,7 +569,6 @@ print_class_summary() {
       [ "$kind" != partial ] || [ "$key" != "$partial" ] || continue
     fi
     if [ "$kind" = entire ] && { [ -z "$whole" ] || [[ "$key" != "$whole"* ]]; }; then whole="$key"; fi
-    i="${RECLAIM_CLASSES[$index]}"; bytes="${RECLAIM_BYTES[$index]}"
     if [ "$bytes" = unknown ]; then
       SUMMARY_FREED_UNKNOWN[i]=$(( SUMMARY_FREED_UNKNOWN[i] + 1 ))
       bytes=0
@@ -582,9 +598,12 @@ print_class_summary() {
 # keeps appending to it). The newest LOG_KEEP siblings are kept. A rotation that fails at any step leaves the live
 # log as it was, so this pass's lines still reach it. Only a log this pass's uid owns is rotated: the root tmp sweep
 # shares the cron log and must not leave root-owned siblings. A dry run rotates nothing.
-# INVARIANT the-current-run-is-logged: each log's size is read here, before this pass writes its first line, and
-# only those bytes are rotated. A pass that waits behind the lock logs "WAIT pass" first; that line, and every line
-# written after this point, stays in the live log.
+# INVARIANT the-current-run-is-logged: only the bytes a log held before this pass wrote to it are rotated.
+# INVARIANT every-queued-pass-keeps-its-wait-line (W1-T15600): before it logs "WAIT pass", a pass records each log's
+# size in <lock>.waiter.<pid> and holds a flock on that record while it lives. A rotation cuts no further than the
+# smallest offset of any live waiter, then moves every live waiter's offsets back by what it cut, so a queued pass
+# never applies a size read before a rotation. <lock>.registry serialises recording with rotating. A dead pass's
+# record is unlocked, so it is ignored and removed.
 LOG_MAX_MB="${RMD_CLEANUP_LOG_MAX_MB:-64}"
 LOG_KEEP="${RMD_CLEANUP_LOG_KEEP:-4}"
 LOG_ROTATE_PATHS="${RMD_CLEANUP_LOG_ROTATE_PATHS-$SCRIPT_DIR/host-cleanup.log:$AUDIT_LOG:$DECISION_LOG}"
@@ -594,16 +613,88 @@ esac
 log_bytes() { stat -c %s -- "$1" 2>/dev/null || stat -f %z -- "$1" 2>/dev/null; }
 IFS=: read -r -a LOG_ROTATE_LIST <<< "$LOG_ROTATE_PATHS"
 LOG_ROTATE_START=()
-for rotate_path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
-  rotate_start=""
-  [ -f "$rotate_path" ] && rotate_start=$(log_bytes "$rotate_path")
-  LOG_ROTATE_START+=("${rotate_start:-}")
-done
+log_sizes_now() {
+  local path size
+  LOG_ROTATE_START=()
+  for path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+    size=0
+    [ -f "$path" ] && size=$(log_bytes "$path")
+    LOG_ROTATE_START+=("${size:-0}")
+  done
+}
+REGISTRY_FILE="$LOCK_FILE.registry"
+WAITER_FILE="$LOCK_FILE.waiter.$$"
+registry_lock() {   # fd 7
+  ( set -C; umask 022; : > "$REGISTRY_FILE" ) 2>/dev/null
+  [ ! -L "$REGISTRY_FILE" ] && { exec 7<"$REGISTRY_FILE"; } 2>/dev/null && $FLOCK_CMD -w 60 -E 73 7
+}
+registry_unlock() { { exec 7<&-; } 2>/dev/null; }
+waiter_register() {   # under registry_lock; fd 8 stays locked while this pass waits
+  local i=0 path
+  log_sizes_now
+  rm -f -- "$WAITER_FILE"
+  ( set -C; umask 022
+    for path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+      printf '%s %s\n' "${LOG_ROTATE_START[$i]}" "$path"; i=$(( i + 1 ))
+    done > "$WAITER_FILE" ) 2>/dev/null && { exec 8<"$WAITER_FILE"; } 2>/dev/null && $FLOCK_CMD -n -E 73 8
+}
+waiter_offset() {   # waiter_offset <record> <log>: the offset the record holds for that log
+  local offset path
+  while read -r offset path; do
+    [ "$path" != "$2" ] || { printf '%s' "$offset"; return 0; }
+  done < "$1"
+  return 1
+}
+waiter_resume() {   # this pass's offsets as earlier rotations left them; with no record, nothing is rotated
+  local path offset
+  LOG_ROTATE_START=()
+  for path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+    offset=0
+    [ -f "$WAITER_FILE" ] && offset=$(waiter_offset "$WAITER_FILE" "$path")
+    LOG_ROTATE_START+=("${offset:-0}")
+  done
+  rm -f -- "$WAITER_FILE"; { exec 8<&-; } 2>/dev/null
+}
+LIVE_WAITERS=()
+waiters_clamp() {   # under registry_lock: lowers this pass's offsets to the smallest of any live waiter
+  local record i path offset held
+  LIVE_WAITERS=()
+  for record in "$LOCK_FILE".waiter.*; do
+    [ -f "$record" ] && [ ! -L "$record" ] && { exec 8<"$record"; } 2>/dev/null || continue
+    $FLOCK_CMD -n -E 73 8; held=$?
+    exec 8<&-
+    if [ "$held" = 0 ]; then rm -f -- "$record"; continue; fi
+    LIVE_WAITERS+=("$record")
+    i=0
+    for path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+      if offset=$(waiter_offset "$record" "$path"); then
+        # A record this pass cannot rewrite could not follow a cut, so that log is not cut at all.
+        [ -w "$record" ] || offset=0
+        [ "$offset" -ge "${LOG_ROTATE_START[$i]}" ] || LOG_ROTATE_START[$i]="$offset"
+      fi
+      i=$(( i + 1 ))
+    done
+  done
+}
+waiter_shift() {   # waiter_shift <record>: moves its offsets back by what this pass cut
+  local offset path i candidate next=""
+  [ -w "$1" ] || return 0
+  while read -r offset path; do
+    i=0
+    for candidate in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+      [ "$candidate" != "$path" ] || offset=$(( offset - ${LOG_ROTATE_CUT[$i]:-0} ))
+      i=$(( i + 1 ))
+    done
+    next+="$offset $path"$'\n'
+  done < "$1"
+  printf '%s' "$next" > "$1"   # in place: the waiter's flock is on this inode
+}
 
 # The lock is created once (O_EXCL, so never through a symlink) and then opened READ-ONLY: flock
 # needs no write access, so whichever identity created it, any mode the other can read works, and
 # an open without O_CREAT is outside fs.protected_regular entirely.
 [ "$DRY_RUN" = 1 ] || ( set -C; umask 022; : > "$LOCK_FILE" ) 2>/dev/null
+waited=0
 if [ "$DRY_RUN" = 1 ] && [ ! -e "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
   log "rmd-host-cleanup: dry run without the pass lock ($LOCK_FILE is absent and a dry run creates nothing)"
 else
@@ -613,10 +704,17 @@ else
   $FLOCK_CMD -n -E 73 9
   lock_status=$?
   if [ "$lock_status" = 73 ] && [ "$LOCK_WAIT_SECONDS" -gt 0 ]; then
+    waited=1
+    # A dry run creates nothing, so it records nothing.
+    if [ "$DRY_RUN" != 1 ]; then
+      registry_lock && waiter_register || printf '%s\n' "WARN pass: cannot record this waiting pass beside $LOCK_FILE; it will rotate no log"
+    fi
     log "WAIT pass: another janitor pass holds the lock; waiting up to ${LOCK_WAIT_SECONDS} s"
-    $FLOCK_CMD -w "$LOCK_WAIT_SECONDS" -E 73 9
+    registry_unlock
+    $FLOCK_CMD -w "$LOCK_WAIT_SECONDS" -E 73 9 8<&-
     lock_status=$?
     if [ "$lock_status" = 73 ]; then
+      [ "$DRY_RUN" = 1 ] || rm -f -- "$WAITER_FILE"
       log "KEEP pass: another janitor pass still holds the lock after ${LOCK_WAIT_SECONDS} s"; exit 0
     fi
   fi
@@ -627,10 +725,12 @@ else
   esac
 fi
 
-# Rotates the first <bytes at pass start> bytes of a log; whatever this pass (or anything else) wrote after that
-# point is put back as the new live log.
+if [ "$waited" = 1 ] && [ "$DRY_RUN" != 1 ]; then waiter_resume; else log_sizes_now; fi
+
+# Rotates the first <bytes> bytes of a log; whatever was written after that point is put back as the new live log.
 rotate_log() {
   local f="$1" bytes="$2" owner stamp sib old n=0
+  ROTATED_BYTES=0
   [ -f "$f" ] && [ ! -L "$f" ] || return 0
   case "$bytes" in ""|*[!0-9]*) return 0 ;; esac
   [ "$bytes" -gt $(( 10#$LOG_MAX_MB * 1048576 )) ] || return 0
@@ -647,6 +747,7 @@ rotate_log() {
     && tail -c "+$(( bytes + 1 ))" -- "$f" > "$f.tail.part" 2>/dev/null && mv -f -- "$sib.part" "$sib"; then
     cat -- "$f.tail.part" > "$f"
     rm -f -- "$f.tail.part"
+    ROTATED_BYTES="$bytes"
     printf '%s\n' "ROTATE $f: $bytes bytes to $sib"
   else
     rm -f -- "$sib.part" "$f.tail.part" 2>/dev/null
@@ -658,11 +759,27 @@ rotate_log() {
     [ "$n" -le "$(( 10#$LOG_KEEP ))" ] || rm -f -- "$old"
   done
 }
-rotate_i=0
-for rotate_path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
-  [ -n "$rotate_path" ] && [ "$rotate_path" != /dev/null ] && rotate_log "$rotate_path" "${LOG_ROTATE_START[$rotate_i]}"
-  rotate_i=$(( rotate_i + 1 ))
-done
+LOG_ROTATE_CUT=()
+rotate_logs() {
+  local i=0 path
+  for path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+    ROTATED_BYTES=0
+    [ -n "$path" ] && [ "$path" != /dev/null ] && rotate_log "$path" "${LOG_ROTATE_START[$i]}"
+    LOG_ROTATE_CUT[$i]="$ROTATED_BYTES"
+    i=$(( i + 1 ))
+  done
+}
+if [ "$DRY_RUN" = 1 ]; then
+  rotate_logs
+elif registry_lock; then
+  waiters_clamp
+  rotate_logs
+  for record in ${LIVE_WAITERS[@]+"${LIVE_WAITERS[@]}"}; do waiter_shift "$record"; done
+  registry_unlock
+else
+  registry_unlock
+  printf '%s\n' "WARN pass: cannot lock $REGISTRY_FILE; no log is rotated"
+fi
 
 # Every mutation goes through here, so DRY_RUN=1 has exactly one place to hold.
 act() {

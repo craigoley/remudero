@@ -334,6 +334,33 @@ test("W1-T18564 criterion 2: any other change beside the hold and any finding ma
   });
 });
 
+test("W1-T18887 criterion 1: a red the landing passes leaves a row of its own name and no refusal row", async (t) => {
+  await t.test("the end of a hold", async (t) => {
+    const f = fixture(t, { mainRecords: { [A]: held(A) } });
+    const result = await f.land([inputOf(A, ended(held(A)))], redOffMain(f));
+    assert.deepEqual([result.landed, f.rowsOf("plan_pr.preflight_refused")], [[pathOf(A)], []]);
+    const [passed, ...more] = f.rowsOf("task_files_landing.red_passed");
+    assert.deepEqual([passed!.hold_end_passed, passed!.main_red_passed, passed!.failures, more],
+      [{ main_sha: f.mainSha(), task_ids: [A] }, undefined, redOn("lint-plan").failures, []]);
+  });
+  await t.test("a red that is main's own, beside a check that could not run", async (t) => {
+    const f = fixture(t);
+    const unreadable: PlanPrPreflightResult["unreadable"] = [{ check: "shard-census", firstLine: "the census could not run" }];
+    const result = await f.land([clean(A)], async () => ({ ...redOn("lint-plan"), unreadable }));
+    assert.deepEqual([result.landed, f.rowsOf("plan_pr.preflight_refused")], [[pathOf(A)], []]);
+    assert.deepEqual(f.rowsOf("task_files_landing.red_passed").map((r) => [r.main_red_passed, r.hold_end_passed]),
+      [[{ main_sha: f.mainSha(), checks: ["lint-plan"] }, undefined]]);
+    assert.deepEqual(f.rowsOf("plan_pr.preflight_unreadable").map((r) => r.unreadable), [unreadable], "what could not be read is still on record");
+  });
+});
+
+test("W1-T18887 criterion 2: a filing that stays refused leaves the refusal row it left before", async (t) => {
+  const f = fixture(t);
+  const result = await f.land([broken(A)], async () => redOn("lint-plan"));
+  assert.deepEqual([result.refused.map((r) => r.path), f.rowsOf("task_files_landing.red_passed")], [[pathOf(A)], []]);
+  assert.deepEqual(f.rowsOf("plan_pr.preflight_refused").map((r) => r.failures), [redOn("lint-plan").failures]);
+});
+
 test("W1-T18564: only a hold that goes counts as the end of a hold", () => {
   const main = held(A);
   assert.equal(onlyEndsAHold(main, ended(main)), true);

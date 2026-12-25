@@ -96,6 +96,8 @@ export interface LadderKind {
   declaredOwners?: boolean;
   /** W1-T11097: the modules that measure this ladder's own cause; a remedy scoped to one is a relabel, so it escalates. */
   ownModules?: readonly string[];
+  /** W1-T17862: the fields of a `sweep.disposed` row this ladder reads. A read holds these alone; absent, the whole row. */
+  sweepFields?: readonly string[];
   /** W1-T17728: the class a stored origin's key belongs to today, so a remedy filed under an older key keeps its class. */
   classKey?: (key: string) => string;
 }
@@ -214,6 +216,16 @@ const volatileReasonValues = (reason: string) => reason
 export const reasonClass = (reason: string) => volatileReasonValues(reason.split(" — ")[0]!)
   .replace(/\b[0-9a-f]{7,40}\b/gi, "<sha>")
   .replace(/\/pull\/\d+/g, "/pull/<n>").replace(/\b\d+(?:\.\d+)?\b/g, "<n>").trim();
+/** W1-T18793: the longest cause name a ledger row carries whole. */
+const LEDGER_CAUSE_CHARS = 160;
+/** W1-T18793: a cause as a ledger row names it. A class can be a whole refusal text, and one pass wrote it into three rows, so
+ *  a scorecard row reached 4.8 MB. A long name keeps its first line's start and a digest of all of it, so two causes never
+ *  share a name; a name already in this form is unchanged. The garden itself keeps the whole key: it matches filed origins. */
+export function briefCause(cause: string): string {
+  if (cause.length <= LEDGER_CAUSE_CHARS) return cause;
+  const start = cause.split("\n", 1)[0]!.slice(0, LEDGER_CAUSE_CHARS - 20).trimEnd();
+  return `${start} … #${createHash("sha256").update(cause).digest("hex").slice(0, 12)}`;
+}
 /** A recurring check and its observed red heads, read beside the sweep's disposition rows. */
 export const CI_LESSON_HANDOFF_STEP = "ci_learning.ladder_handoff";
 /** The fleet App as REST (`remudero-fleet[bot]`), `gh` (`app/remudero-fleet`) and GraphQL (`remudero-fleet`) spell it —
@@ -236,24 +248,51 @@ export function ladderDigestHolder(steps: readonly string[]): string {
  * decompresses only rotations cut since the last one; the rows are the full read's. Only a line naming a wanted step
  * (or a torn one) is parsed.
  */
-export function ladderRotationDigests(stateDir: string, steps: readonly string[], fsDeps?: LedgerGrepFsDeps): LedgerRotationHook {
+export function ladderRotationDigests(stateDir: string, steps: readonly string[], fsDeps?: LedgerGrepFsDeps,
+  sweepFields?: readonly string[]): LedgerRotationHook {
   const wanted = new Set(steps);
   const rawPattern = new RegExp([...wanted].map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).concat("^[^{]", "[^}]$").join("|"));
-  return ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
-    { holder: ladderDigestHolder(steps), reducerVersion: LADDER_DIGEST_VERSION, rawPattern }, fsDeps).rotationRecords;
+  // The kept fields are part of the version, so a digest cut to other fields is never read as this one.
+  return ledgerRotationDigests(stateDir, (rows) => sweepRowsCutTo(sweepFields, rows.filter((row) => wanted.has(row.step as string))),
+    { holder: ladderDigestHolder(steps), reducerVersion: [LADDER_DIGEST_VERSION, ...(sweepFields ?? [])].join(","), rawPattern }, fsDeps).rotationRecords;
+}
+
+/** W1-T17862: `rows` with each `sweep.disposed` row cut to `fields`; every other row stays whole. */
+function sweepRowsCutTo(fields: readonly string[] | undefined, rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  if (fields === undefined) return rows;
+  return rows.map((row) => row.step !== "sweep.disposed" ? row
+    : Object.fromEntries(["step", ...fields].flatMap((field) => row[field] === undefined ? [] : [[field, row[field]]])));
+}
+
+/** W1-T17862: takes the union's rows one by one, cuts each and keeps it once. The archives' rows come cut and the live file's
+ *  whole, so a replay is only seen once both are cut; the union then keeps no row of its own. */
+function cutRowCollector(fields: readonly string[]): { rows: LedgerRecord[]; take: (row: Record<string, unknown>) => false } {
+  const rows: LedgerRecord[] = [];
+  const sameTime = new Map<unknown, LedgerRecord[]>();
+  return { rows, take: (whole) => {
+    const row = sweepRowsCutTo(fields, [whole])[0] as LedgerRecord;
+    const kept = sameTime.get(row.ts);
+    if (kept?.some((other) => JSON.stringify(other) === JSON.stringify(row))) return false;
+    if (kept === undefined) sameTime.set(row.ts, [row]);
+    else kept.push(row);
+    rows.push(row);
+    return false;
+  } };
 }
 
 /** The ledger union the ladder reads: `steps` plus the kind's own receipt and escalation rows. Archived rotations come
- *  from {@link ladderRotationDigests}; an injected hook replaces them, and `null` parses every archive. */
+ *  from {@link ladderRotationDigests}; an injected hook replaces them, and `null` parses every archive and keeps whole rows. */
 export function readLadderRecords(stateDir: string, kind: LadderKind, steps: readonly string[] = ["sweep.disposed"],
   rotationRecords?: LedgerRotationHook | null): LedgerRecord[] {
   const step = [...new Set([...steps, kind.receiptStep, kind.escalatedStep, PR_TERMINAL_STEP])];
-  const hook = rotationRecords === undefined ? ladderRotationDigests(stateDir, step) : rotationRecords;
+  const hook = rotationRecords === undefined ? ladderRotationDigests(stateDir, step, undefined, kind.sweepFields) : rotationRecords;
+  const cut = hook === null || kind.sweepFields === undefined ? undefined : cutRowCollector(kind.sweepFields);
   const read = readLedgerUnionRecordsSync(stateDir, {
     step, requireArchives: true, refuseIncomplete: true, ...(hook === null ? {} : { rotationRecords: hook }),
+    ...(cut === undefined ? {} : { dedupe: false, where: cut.take }),
   });
   if (!read.ok) throw new Error(`${kind.stem} ledger union unreadable: ${read.unread.join(", ") || "missing or incomplete rotations"}`);
-  return read.rows as LedgerRecord[];
+  return cut?.rows ?? read.rows as LedgerRecord[];
 }
 
 export function readLadderPlan(repoRoot: string, kind: LadderKind, opsPlan?: Plan): CiFrictionPlanState {
@@ -705,9 +744,14 @@ function chooseOwner(action: FlowAction, search: OwnerSearch, kind: LadderKind):
   });
   const whole = reason.join(":");
   let found = owner ? [{ file: owner.file, hits: 0 }] : [];
-  for (const term of owner || suite !== undefined ? [] : [whole, ...reasonSegments(whole), blocker!]) {
-    found = owned(term);
-    if (found.length) break;
+  // W1-T17830: an owner's name says who holds the cause, not where it is, so no search runs on it. The search stops at the
+  // first term that finds a file a remedy may own; with none, the first term's files stand and are refused by name as before.
+  const names = new Set([...action.price.owners, ...action.charges.map(c => c.owner)]);
+  for (const term of owner || suite !== undefined ? [] : [whole, ...reasonSegments(whole), blocker!].filter(t => !names.has(t))) {
+    const hit = owned(term);
+    const ownable = hit.filter(({ file }) => remedyScopeRefusal(file, kind) === undefined);
+    if (ownable.length) { found = ownable; break; }
+    if (!found.length) found = hit;
   }
   const files = (found.length ? found : (kind.fallbackFiles ?? []).filter(f => search.fileExists(f)).map(file => ({ file, hits: 0 })))
     .sort((a, b) => b.hits - a.hits || a.file.localeCompare(b.file));
@@ -824,8 +868,8 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
     candidates: inv => inv.next ? [inv.next] : [],
     scorecard: inv => {
       const scorecard = { causes: inv.priced.length, total_pr_hours: inv.priced.reduce((sum, p) => sum + p.hours, 0),
-        priced: inv.priced.map(({ key, hours }) => ({ key, hours })),
-        next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung } : null, ladder: inv.ladder,
+        priced: inv.priced.map(({ key, hours }) => ({ key: briefCause(key), hours })),
+        next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung } : null, ladder: inv.ladder.map(rung => ({ ...rung, cause: briefCause(rung.cause) })),
         ...(inv.costFloor ? { cost_floor: inv.costFloor } : {}) };
       input.onScorecard?.(inv, scorecard);
       return scorecard;

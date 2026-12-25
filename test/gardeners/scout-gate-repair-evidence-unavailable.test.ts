@@ -116,3 +116,33 @@ test("W1-T15729 criterion 1: a repaired pair an earlier pass found no evidence f
   const third = await inventoryOnce(memo, enrolled, true, other);
   assert.deepEqual(third.observations.map(({ pair }) => pair.gate), ["test/other.test.ts"]);
 });
+
+const unrelated: GateRepairRule = { gate: "test/unrelated.test.ts", recognizer: changedFile, symbol: "census", ownFiles: [], gateRegex: null };
+
+test("W1-T18723: gate.repair_evidence_unavailable no longer recurs", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t18723-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = failedJobLog("test/other.test.ts");
+  for (const [job, reason] of [[true, "no-enrolled-failed-suite"], [false, "no-actions-job"]] as const) {
+    const memo = join(dir, `${reason}.json`);
+    const first = await inventoryOnce(memo, rules, job, log);
+    assert.deepEqual(first.events, [{ step: "gate.repair_evidence_unavailable", reason }]);
+    // Enrolling a suite that did not fail on this pair cannot change its answer.
+    const later = await inventoryOnce(memo, [...rules, unrelated], job, log);
+    assert.deepEqual(later.events, [], `${reason} is not ledgered again`);
+    assert.deepEqual(later.reads, [], `${reason} is not read again`);
+  }
+  // Enrolling the pair's own gate does reopen it, with or without an Actions job.
+  const own: GateRepairRule = { ...unrelated, gate: "ci-shard (1/8)", trigger: () => true };
+  const reopened = await inventoryOnce(join(dir, "no-actions-job.json"), [...rules, own], false, log);
+  assert.deepEqual(reopened.observations.map(({ pair }) => pair.gate), [own.gate]);
+});
+
+test("W1-T18723: the symptom is still recorded when its failure occurs", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t18723-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [job, reason] of [[true, "no-enrolled-failed-suite"], [false, "no-actions-job"]] as const) {
+    const result = await inventoryOnce(join(dir, `${reason}.json`), rules, job, failedJobLog("test/other.test.ts"));
+    assert.deepEqual(result.events, [{ step: "gate.repair_evidence_unavailable", reason }]);
+  }
+});

@@ -184,23 +184,39 @@ function validateLedgerEvidence(value: unknown, id: string): LedgerEvidenceSpec 
   };
 }
 
-/** W1-T18047: the ledger step a fix expects to see less of, and the field values that narrow it when it also carries healthy rows. */
-export interface AfterCheckSpec {
+/** Rows of one ledger step. `match` (field values) and `has` (fields that are present) narrow a step that also carries other rows. */
+export interface LedgerRowSelector {
   step: string;
   match?: Readonly<Record<string, string | number | boolean>>;
+  has?: readonly string[];
+}
+
+/** W1-T18047: what the ledger should show once a task is live. Alone, `step` names rows that should become rarer. With
+ *  `appears_when`, it names rows that new behaviour should write, and `appears_when` the rows that show it had a chance to. */
+export interface AfterCheckSpec extends LedgerRowSelector {
+  appears_when?: LedgerRowSelector;
 }
 
 function validateAfterCheck(value: unknown, id: string): AfterCheckSpec {
   const refuse = (): never => {
-    throw new PlanError(`task ${id}: after_check takes step (one exact ledger step name) and an optional match (field: text, number or true/false)`);
+    throw new PlanError(`task ${id}: after_check takes step (one exact ledger step name), an optional match (field: text, number or true/false), ` +
+      "an optional has (a list of fields) and an optional appears_when with the same three keys");
   };
-  if (value === null || typeof value !== "object" || Array.isArray(value)) refuse();
-  const { step, match, ...unknown } = value as Record<string, unknown>;
-  if (Object.keys(unknown).length > 0 || typeof step !== "string" || !LEDGER_STEP_NAME.test(step)) refuse();
-  if (match === undefined) return { step: step as string };
-  if (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0 ||
-    !Object.values(match).every((v) => ["string", "number", "boolean"].includes(typeof v))) refuse();
-  return { step: step as string, match: match as AfterCheckSpec["match"] };
+  const selector = (raw: unknown): { rows: LedgerRowSelector; rest: Record<string, unknown> } => {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return refuse();
+    const { step, match, has, ...rest } = raw as Record<string, unknown>;
+    if (typeof step !== "string" || !LEDGER_STEP_NAME.test(step)) return refuse();
+    if (match !== undefined && (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0 ||
+      !Object.values(match).every((v) => ["string", "number", "boolean"].includes(typeof v)))) refuse();
+    if (has !== undefined && (!Array.isArray(has) || has.length === 0 || !has.every((field) => typeof field === "string" && field !== ""))) refuse();
+    return { rest, rows: { step, ...(match === undefined ? {} : { match: match as LedgerRowSelector["match"] }), ...(has === undefined ? {} : { has: has as string[] }) } };
+  };
+  const { rows, rest: { appears_when, ...unknown } } = selector(value);
+  if (Object.keys(unknown).length > 0) refuse();
+  if (appears_when === undefined) return rows;
+  const chance = selector(appears_when);
+  if (Object.keys(chance.rest).length > 0) refuse();
+  return { ...rows, appears_when: chance.rows };
 }
 
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
@@ -227,7 +243,7 @@ export interface Task {
   symptom_query?: SymptomQuery;
   /** Ledger rows the daemon extracts for the worker before it starts; absent for a task that reads none. */
   ledger_evidence?: LedgerEvidenceSpec;
-  /** W1-T18047: what should happen less often after this merges; lib/after-check.ts measures it, and nothing acts on it. */
+  /** W1-T18047: what the ledger should show less of, or start to show, after this merges; lib/after-check.ts measures it. */
   after_check?: AfterCheckSpec;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
@@ -800,7 +816,7 @@ function isCiLearningProposalShape(files: readonly string[]): boolean {
 }
 
 function isParkedMachineProposal(task: Task): boolean {
-  if (isFlowBlockerRemedyProposal(task)) return true;
+  if (isFlowBlockerRemedyProposal(task) || (isSessionDraftShape(task) && task.verify === "human" && task.status !== "blocked")) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
       (task.depends_on ?? []).length === 0 && (isExpiringFixtureDefuseShape(task) || isScoutDraftShape(task) || isCommentCompressionShape(task) || isRatchetHeadroomShape(task))) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
@@ -839,6 +855,14 @@ function isSelectorShadowStructuralShape(task: Task): boolean {
   const files = task.files ?? [];
   return task.origin?.startsWith("selector-shadow-structural:") === true && files.length === 2 &&
     files[0] === "src/lib/affected-suites.ts" && /^test\/(?:[\w-]+\/){0,2}affected-suites-selects-[\w.-]+\.test\.ts$/.test(files[1]!);
+}
+
+/** W1-T17902: the origin prefix of a record the host filed from a session's draft; the feedback entry's id follows it. */
+export const SESSION_DRAFT_ORIGIN = "session-draft:";
+
+/** A session's draft (W1-T17902): any shape a task may have, parked until the machine-filing judge rules on it. */
+function isSessionDraftShape(task: Task): boolean {
+  return task.author_class === "machine" && task.origin?.startsWith(SESSION_DRAFT_ORIGIN) === true;
 }
 
 /** A flake incident (W1-T6406): the one existing test file whose intermittent failure it names. */
@@ -1381,6 +1405,22 @@ type CachedPlanBlob = {
   malformedDependency?: string;
 };
 
+/**
+ * What one plan file's parse gave, in a form another thread reads without parsing its YAML again. The marks a clone
+ * drops travel beside the tasks, and a refused file keeps its text, which names the ids its quarantine reports.
+ */
+export type ParsedPlanBlob = CachedPlanBlob & { invalidExpedite?: Array<[at: number, value: string]>; text?: string };
+
+/** The parse `cache` holds for each of `blobs`, after {@link mergePlanBlobsQuarantiningDuplicates} filled it from them. */
+export function parsedPlanBlobs(blobs: ReadonlyArray<{ label: string; text: string }>, cache: PlanBlobCache): ParsedPlanBlob[] {
+  return blobs.map(({ label, text }) => {
+    const entry = cache.entries.get(planBlobPath(label));
+    if (!entry) throw new Error(`the plan parse holds no entry for ${label}`);
+    const invalidExpedite = entry.tasks.flatMap((task, at): Array<[number, string]> => (task.expedite_invalid === undefined ? [] : [[at, task.expedite_invalid]]));
+    return { ...entry, ...(invalidExpedite.length > 0 ? { invalidExpedite } : {}), ...(entry.error ? { text } : {}) };
+  });
+}
+
 /** One path's current pin only. A merge replaces the entries after validation succeeds. */
 export class PlanBlobCache {
   entries = new Map<string, CachedPlanBlob>();
@@ -1390,12 +1430,27 @@ export class PlanBlobCache {
   reusedBlobs = 0;
 }
 
+/** Ref labels are `<ref>:<repo-relative path>`; changing the ref must not invalidate unchanged content. */
+const planBlobPath = (label: string): string => label.slice(label.indexOf(":") + 1);
+
+const relabelled = (entry: CachedPlanBlob, label: string): CachedPlanBlob =>
+  entry.label === label ? entry : { ...entry, label, tasks: entry.tasks.map((task) => markInvalidExpedite({ ...task, sourcePath: label }, task.expedite_invalid)) };
+
+/** The tasks `entry` holds, its duplicates and its refusal told again as the parse itself tells them. */
+function answerBlob(entry: CachedPlanBlob, label: string, onDuplicate?: (id: string) => void): Task[] {
+  for (const id of entry.duplicates) (onDuplicate ?? rejectDuplicateTaskId)(id);
+  if (entry.error) {
+    const prefix = entry.error.prefix === "yaml" ? `plan is not valid YAML (${label}): ` : entry.error.prefix === "task" ? `${label}: task ` : "";
+    throw new PlanError(prefix + entry.error.message);
+  }
+  return entry.tasks;
+}
+
 function cachedBlobParser(
   cache: PlanBlobCache,
   next: Map<string, CachedPlanBlob>,
   counts: { parsedBlobs: number; reusedBlobs: number },
-  // Ref labels are `<ref>:<repo-relative path>`; changing the ref must not invalidate unchanged content.
-  pathForLabel = (label: string) => label.slice(label.indexOf(":") + 1),
+  pathForLabel = planBlobPath,
   /** W1-T13969: answer a blob this path no longer pins from any parse of the same content kept by `retained`. */
   acrossRefs = false,
   /** W1-T15662: the parse a miss runs; a strict merge binds its YAML options and dependency mode here. */
@@ -1408,7 +1463,7 @@ function cachedBlobParser(
     if (entry?.hash !== hash && acrossRefs) entry = cache.retained.get(hash);
     if (entry?.hash === hash) {
       counts.reusedBlobs++;
-      if (entry.label !== label) entry = { ...entry, label, tasks: entry.tasks.map((task) => markInvalidExpedite({ ...task, sourcePath: label }, task.expedite_invalid)) };
+      entry = relabelled(entry, label);
     } else {
       counts.parsedBlobs++;
       entry = { hash, label, tasks: [], duplicates: [] };
@@ -1428,12 +1483,7 @@ function cachedBlobParser(
       }
     }
     next.set(path, entry);
-    for (const id of entry.duplicates) (onDuplicate ?? rejectDuplicateTaskId)(id);
-    if (entry.error) {
-      const prefix = entry.error.prefix === "yaml" ? `plan is not valid YAML (${label}): ` : entry.error.prefix === "task" ? `${label}: task ` : "";
-      throw new PlanError(prefix + entry.error.message);
-    }
-    return entry.tasks;
+    return answerBlob(entry, label, onDuplicate);
   };
 }
 
@@ -1445,21 +1495,56 @@ export function mergePlanBlobsQuarantiningDuplicates(blobs: Array<{ label: strin
   plan: Plan;
   quarantined: QuarantinedTask[];
 } {
-  const duplicateFiles = new Map<string, string[]>();
-  const invalid: QuarantinedTask[] = [];
   const next = new Map<string, CachedPlanBlob>();
   const counts = { parsedBlobs: 0, reusedBlobs: 0 };
-  const tasks = mergeBlobTasks(
-    blobs,
-    (id, earlierLabel, laterLabel) => recordDuplicate(duplicateFiles, id, earlierLabel, laterLabel),
-    (label, err, text) => invalid.push(...invalidShard(label, err, text)),
-    cache ? cachedBlobParser(cache, next, counts) : parseRefusingBadVerify,
-  );
-  const read = quarantineDuplicates(tasks, duplicateFiles, blobs[0]?.label ?? "plan", invalid, keepsUnseenDependency);
+  const read = mergeQuarantining(blobs, cache ? cachedBlobParser(cache, next, counts) : parseRefusingBadVerify, keepsUnseenDependency);
   if (cache) {
     cache.entries = next;
     Object.assign(cache, counts);
   }
+  return read;
+}
+
+function mergeQuarantining(blobs: Array<{ label: string; text: string }>, parse: typeof parseTasksFromYaml, keepsUnseenDependency?: KeepsUnseenDependency) {
+  const duplicateFiles = new Map<string, string[]>();
+  const invalid: QuarantinedTask[] = [];
+  const tasks = mergeBlobTasks(
+    blobs,
+    (id, earlierLabel, laterLabel) => recordDuplicate(duplicateFiles, id, earlierLabel, laterLabel),
+    (label, err, text) => invalid.push(...invalidShard(label, err, text)),
+    parse,
+  );
+  return quarantineDuplicates(tasks, duplicateFiles, blobs[0]?.label ?? "plan", invalid, keepsUnseenDependency);
+}
+
+/**
+ * {@link mergePlanBlobsQuarantiningDuplicates} for files another thread already parsed ({@link parsedPlanBlobs}): the
+ * same merge, quarantine and dependency checks, with no YAML read. A file whose content `cache` holds is not read at all.
+ */
+export function mergeParsedPlanBlobs(blobs: ReadonlyArray<{ label: string; hash: string; read: () => ParsedPlanBlob }>, cache: PlanBlobCache): {
+  plan: Plan;
+  quarantined: QuarantinedTask[];
+} {
+  const next = new Map<string, CachedPlanBlob>();
+  const counts = { parsedBlobs: 0, reusedBlobs: 0 };
+  const texts = blobs.map(({ label, hash, read }) => {
+    const path = planBlobPath(label);
+    const kept = cache.entries.get(path);
+    // A refused file is read again: its text, which its quarantine needs, is not kept.
+    if (kept?.hash === hash && !kept.error) {
+      counts.reusedBlobs++;
+      next.set(path, relabelled(kept, label));
+      return { label, text: "" };
+    }
+    const { invalidExpedite = [], text = "", ...entry } = read();
+    if (entry.hash !== hash || entry.label !== label) throw new Error(`the handed-over parse of ${label} is not that file's`);
+    for (const [at, value] of invalidExpedite) markInvalidExpedite(entry.tasks[at]!, value);
+    next.set(path, entry);
+    return { label, text };
+  });
+  const read = mergeQuarantining(texts, (_text, label, onDuplicate) => answerBlob(next.get(planBlobPath(label))!, label, onDuplicate));
+  cache.entries = next;
+  Object.assign(cache, counts);
   return read;
 }
 
@@ -2331,7 +2416,8 @@ export function machineFilingAdmissionViolations(
   }
 
   const newTestAllowed = isCommentCompressionShape(task) || isCiFrictionRemedyProposal(task) || isFlowBlockerRemedyProposal(task) || isJudgeReleasedFlowBlockerRemedy(task) ||
-    isSelectorShadowStructuralShape(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task) || (isRatchetHeadroomShape(task) && task.files!.length === 2);
+    isSelectorShadowStructuralShape(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task) ||
+    isSessionDraftShape(task) || (isRatchetHeadroomShape(task) && task.files!.length === 2);
   // A merge-driver remedy creates the repository's .gitattributes; no other declared non-test file may be new.
   const created = (path: string) => NEW_TEST_FILE.test(path) || (path === ".gitattributes" && isHotFileRemedyProposal(task));
   const declared = task.files ?? [];

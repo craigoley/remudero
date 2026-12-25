@@ -51,7 +51,7 @@ test("a pair that lacks quota or memory leaves one row that names which, with wh
     return rest;
   };
   assert.deepEqual(await skipped({ capacity: async () => weekly(97) }),
-    { kind: "quota", reason: "Claude's subscription is inside its reserve", headroom_percent: 3 });
+    { kind: "quota", reason: "Claude's subscription has no room for a comparison beside ordinary work", headroom_percent: 3 });
   for (const capacity of [async () => undefined, async () => ({ ...weekly(10), readable: false, windows: [] })]) {
     assert.deepEqual(await skipped({ capacity }),
       { kind: "quota", reason: "Claude's subscription headroom could not be read", headroom_percent: null }, "an unread quota is not called a full one");

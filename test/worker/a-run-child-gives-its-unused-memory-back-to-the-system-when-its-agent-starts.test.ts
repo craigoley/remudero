@@ -10,7 +10,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 
-import type { AgentWaitHeap } from "#src/lib/agent-wait-heap.js";
+import { AGENT_WAIT_SECOND_READING_MS, type AgentWaitHeap } from "#src/lib/agent-wait-heap.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { DetachedWorkSpec } from "#src/lib/run-child.js";
 import { RUN_CHILD_SCHEMA, runDir, writeSpec, type RunChildProbe } from "#src/lib/run-child-contract.js";
@@ -24,23 +24,23 @@ const MIB = 1024 * 1024;
 const probe: RunChildProbe = { process: () => ({ state: "alive", start: "proc:1" }), generation: () => ({ containerId: "c", initStart: "i" }) };
 const CREDENTIAL = JSON.stringify({ claudeAiOauth: { accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 86_400_000 } });
 const HEAP: AgentWaitHeap = {
-  heap_used_before_bytes: 5, heap_used_after_bytes: 2, heap_total_after_bytes: 3, rss_before_bytes: 9, rss_after_bytes: 4, max_rss_bytes: 10, collect_ms: 1,
+  heap_used_before_bytes: 5, heap_used_after_bytes: 2, heap_total_after_bytes: 3, external_bytes: 1, rss_before_bytes: 9, rss_after_bytes: 4, max_rss_bytes: 10, collect_ms: 1,
 };
 
 /** One real worker start whose provider only records the order it was reached in. */
-async function startAgent(root: string, order: string[]): Promise<void> {
+async function startAgent(root: string, order: string[], whileItRuns?: () => void): Promise<void> {
   await assert.rejects(spawnWorker({
     cwd: root, permissionMode: "bypassPermissions", settingsFile: join(REPO_ROOT, "settings/worker.json"),
     config: { root, claudeBin: "/bin/bash" }, model: "haiku", effort: "low", tools: ["Read"], workerClass: "review",
     prompt: "wait", taskId: "T-HEAP", admitWorkerMemory: async () => ({ kind: "admitted", tier: "fits", waitedMs: 0, attempts: 1 }),
     claudeExecutable: { cache: { resolved: "/bin/bash" } }, mountProvider: "claude", keychain: { platform: "linux", readCredentialFile: () => CREDENTIAL },
-    queryFn: (() => { order.push("agent"); throw new Error("the agent started"); }) as never,
+    queryFn: (() => { order.push("agent"); whileItRuns?.(); throw new Error("the agent started"); }) as never,
   }), /the agent started/);
 }
 
 /** Runs the real child entry over detached work whose work starts two agents; returns its order of events and its rows. */
 async function hostDetachedWork(t: TestContext, kind: DetachedWorkSpec["kind"],
-  atAgentWait?: (order: string[]) => Promise<AgentWaitHeap>, brokenLedger = false) {
+  atAgentWait?: (order: string[]) => Promise<AgentWaitHeap>, brokenLedger = false, whileItRuns?: () => void) {
   const root = ownedFixtureDir(t, `child-heap-${kind}`).dir;
   const state = join(root, "state");
   mkdirSync(state, { recursive: true });
@@ -65,13 +65,14 @@ async function hostDetachedWork(t: TestContext, kind: DetachedWorkSpec["kind"],
     signals: { on() {}, off() {} }, probe, env: {}, stderr: (text) => { stderr += text; }, loadRunPath: async () => ({}),
     ...(atAgentWait ? { atAgentWait: () => atAgentWait(order) } : {}),
     runDetachedWork: async () => {
-      await startAgent(root, order);
-      await startAgent(root, order);
+      await startAgent(root, order, whileItRuns);
+      await startAgent(root, order, whileItRuns);
       return { taskId: "T-HEAP", runId, merged: false, verdict: "no_pr", costUsd: 0 };
     },
   }));
-  const rows = brokenLedger ? [] : readLedgerLines(ledger).filter((row) => row.step === "run.agent_wait_heap");
-  return { root, order, code, rows, stderr };
+  const written = brokenLedger ? [] : readLedgerLines(ledger);
+  const rows = written.filter((row) => row.step === "run.agent_wait_heap");
+  return { root, order, code, rows, second: written.filter((row) => row.step === "run.agent_wait_memory"), stderr };
 }
 
 test("W1-T17780 criterion 1: the collection at an agent wait returns the emptied pages to the system", { timeout: 60_000 }, async () => {
@@ -96,6 +97,29 @@ for (const kind of ["review", "fix-dispatch"] as const) {
       [[kind, "T-HEAP", 9, 4], [kind, "T-HEAP", 9, 4]]);
     await startAgent(root, order);
     assert.deepEqual(order.slice(4), ["agent"], "a process that hosts no such work, like the daemon, collects nothing");
+  });
+}
+
+for (const kind of ["review", "fix-dispatch"] as const) {
+  test(`W1-T18833 criterion 4: a hosted ${kind} is read again while its agent runs, and not once the agent has ended`, async (t) => {
+    const pending = new Map<unknown, () => void>();
+    const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+    t.mock.method(globalThis, "setTimeout", ((run: () => void, ms?: number, ...rest: unknown[]) => {
+      const timer = realSet(run, ms, ...rest);
+      if (ms === AGENT_WAIT_SECOND_READING_MS) pending.set(timer, run);
+      return timer;
+    }) as never);
+    t.mock.method(globalThis, "clearTimeout", ((timer: NodeJS.Timeout) => { pending.delete(timer); realClear(timer); }) as never);
+    let agents = 0;
+    const { code, second } = await hostDetachedWork(t, kind, async () => HEAP, false, () => {
+      agents += 1;
+      assert.equal(pending.size, 1, "the running agent has its reading ahead, and the one before it has none");
+      if (agents === 1) for (const read of pending.values()) read();
+    });
+    assert.equal(code, 0);
+    assert.equal(agents, 2);
+    assert.equal(pending.size, 0, "an agent that ended leaves no reading behind");
+    assert.deepEqual(second.map((row) => [row.waiting_on, row.task_id, row.after_ms]), [[kind, "T-HEAP", 600_000]]);
   });
 }
 

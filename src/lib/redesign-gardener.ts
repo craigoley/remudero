@@ -16,7 +16,8 @@ import { readOriginMainSha } from "./inbox.js";
 import { recordedLedgerSteps } from "./ledger-evidence.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
-import { renderFilingRulingBlock, type MachineJudgement } from "./machine-filing-judge.js";
+import { readOperatorReleaseRecords, renderFilingRulingBlock, type MachineJudgement } from "./machine-filing-judge.js";
+import { releasePinMatches } from "./operator-release.js";
 import { parseTasksFromYaml, type LedgerEvidenceSpec, type Plan, type Task } from "./plan.js";
 import { grepProofHeldAt, grepProofHolds, planCheapFingerprint, planInventory, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead } from "./plan-gardener.js";
 import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitter.js";
@@ -73,6 +74,9 @@ const isHold = (r: Row): r is Row & { reason: string } => typeof r.reason === "s
 const POINTER = /^ {2}# refusal-amendment \(.*(?:\n {2}# {3}.*)*/gm;
 /** The stamp refusal-amendment.ts writes into the pointer's head: `(<task>, run <run>, <iso>)`. */
 export const POINTER_STAMP_RE = /^ {2}# refusal-amendment \([^,]+, run [^,]+, (\d{4}-\d\d-\d\dT[\d:.]+Z)\)/;
+/** redesignEditRefusal's refusal of a rewrite of a proof that already resolves at a held head. */
+const HELD_HEAD_PROOF_REFUSAL = /^criterion \d+'s proof already resolves at /;
+const CHANGES_NOTHING = "the edit changes nothing";
 /** The head of the evidence line a shard's pointers make; every other evidence line is a held open pull request's. */
 const POINTER_EVIDENCE = "refusal-amendment pointer in the shard:";
 const MARKER = (signature: string) => `  # redesign: signature=${signature}`;
@@ -166,6 +170,8 @@ export interface RedesignSources {
   /** A repo file's text at the Architect's head, or undefined when it is absent; lets the edit guard read a grep proof's
    *  target. Without it only a pattern that opens with a comment opener is judged. */
   readTarget?: (rel: string) => string | undefined;
+  /** W1-T18767: when the operator released this task's present contract, or undefined. Throws when the releases cannot be read. */
+  operatorReleasedAt?: (task: Task) => number | undefined;
   /** Undefined means the head could not be read; it is not evidence that a proof is absent. */
   proofResolvesAt?: (proof: string, head: string) => boolean | undefined | Promise<boolean | undefined>;
   /** W1-T17184: every step the ledger's archives hold. Throws when none can be read. */
@@ -343,6 +349,15 @@ const trailerlessText = (id: string, prUrl: string | undefined) =>
   `${id} (${prUrl ?? "url unrecorded"}) carries no Remudero-Task trailer: its body's Acceptance block is its contract, ` +
   "and no plan record exists to amend.";
 
+/** W1-T18767: the pointer stays in the record as history after the refusal is settled. An operator's release of the present
+ *  contract that is newer than it answers it, and an amendment now would void that release. A hold line that still stands
+ *  ends only when the record changes, so its task stays the Architect's. */
+function releasedSinceRefusal(sources: RedesignSources, task: Task, shardText: string, refusedAt: number): boolean {
+  if (liveRefusalClasses(shardText).size > 0) return false;
+  const releasedAt = sources.operatorReleasedAt?.(task);
+  return releasedAt !== undefined && releasedAt > refusedAt;
+}
+
 /** The tasks a person was asked to redesign and has not: a refusal-amendment pointer, or a PR the sweep holds. A
  *  trailerless PR held on new findings each round (W1-T15384) is a candidate too, keyed `PR-<n>` with no shard. */
 export function redesignCandidates(sources: RedesignSources): RedesignCandidate[] {
@@ -401,15 +416,17 @@ export function redesignCandidates(sources: RedesignSources): RedesignCandidate[
     }
     add(holdId, `PR #${row.pr_number} at head ${String(row.head_sha).slice(0, 7)} is held: ${holdEvidence(row.reason).slice(0, 1500)}`);
   }
-  for (const [id] of open) {
+  for (const [id, task] of open) {
     const rel = plan.shards.get(id);
     if (rel === undefined || [...waiting].some((key) => key.startsWith(`${id}#`))) continue;
     // refusal-amendment.ts appends each run's pointer above `status:`, so a shard can hold several: every one is
     // evidence, and the NEWEST stamp is when the lane last stood down. A pointer set younger than the fix lane's hour,
     // or one with no stamp to age, is not yet the Architect's.
-    const pointers = [...sources.readShard(rel, id).matchAll(POINTER)].map((m) => refusalPointerAsRefused(m[0]));
+    const shardText = sources.readShard(rel, id);
+    const pointers = [...shardText.matchAll(POINTER)].map((m) => refusalPointerAsRefused(m[0]));
     const stamps = pointers.map((p) => Date.parse(POINTER_STAMP_RE.exec(p)?.[1] ?? ""));
-    if (pointers.length > 0 && stamps.every(Number.isFinite) && now - Math.max(...stamps) >= REDESIGN_AFTER_MS) {
+    if (pointers.length > 0 && stamps.every(Number.isFinite) && now - Math.max(...stamps) >= REDESIGN_AFTER_MS &&
+      !releasedSinceRefusal(sources, task, shardText, Math.max(...stamps))) {
       add(id, `${POINTER_EVIDENCE}\n${pointers.map((p) => p.trim()).join("\n")}`);
     }
   }
@@ -644,7 +661,7 @@ export function redesignEditRefusal(
     const commentOnly = commentOnlyGrepProofRefusal(proof, readTarget);
     if (commentOnly !== undefined) return `criterion ${criterion}'s proof is refused: ${commentOnly}`;
   }
-  if (edit.filesAdd.length === 0 && edit.proofs.length === 0 && !evidenceGrows(task, edit) && task.amendment?.includes(edit.amendment)) return "the edit changes nothing";
+  if (edit.filesAdd.length === 0 && edit.proofs.length === 0 && !evidenceGrows(task, edit) && task.amendment?.includes(edit.amendment)) return CHANGES_NOTHING;
   return undefined;
 }
 
@@ -971,13 +988,14 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         reason: `a trailerless PR has no task record to ${parsed.verdict}: ${parsed.edit.reason}` };
     } else if (parsed.verdict === "amend") {
       const task = plan.open.find((t) => t.id === candidate.id)!;
+      const holds = new Map<string, boolean | undefined>();
       const lint = async (edit: RedesignEdit) => {
-        const holds = new Map<string, boolean | undefined>();
         for (const { criterion, proof } of edit.proofs) {
           const current = task.acceptance?.[criterion - 1]?.proof;
           if (current === undefined || current === proof) continue;
           for (const head of candidate.heldHeads ?? []) {
-            holds.set(JSON.stringify([current, head]), await sources.proofResolvesAt?.(current, head));
+            const key = JSON.stringify([current, head]);
+            if (holds.get(key) === undefined) holds.set(key, await sources.proofResolvesAt?.(current, head));
           }
         }
         const dryRun = applyRedesignEdit(candidate.text, candidate.shard, edit, candidate.signature, "0000-00-00");
@@ -985,8 +1003,25 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           { heads: candidate.heldHeads ?? [], resolves: (proof, head) => holds.get(JSON.stringify([proof, head])) }) ??
           ("refused" in dryRun ? dryRun.refused : sources.landingRefusal(candidate.shard, dryRun.text, pinnedBase));
       };
-      let edit = parsed.edit;
-      let refused = await lint(edit);
+      /** W1-T17354: the draft's rewrites of a proof that already resolves at a held head, with the head that resolves it. */
+      const resolvingRewrites = (edit: RedesignEdit) => edit.proofs.flatMap(({ criterion, proof }) => {
+        const current = task.acceptance?.[criterion - 1]?.proof;
+        const head = current === undefined || current === proof ? undefined
+          : (candidate.heldHeads ?? []).find((sha) => holds.get(JSON.stringify([current, sha])) === true);
+        return head === undefined ? [] : [{ criterion, head }];
+      });
+      /** The draft as it can land: one refused only for those rewrites keeps the rest. A second refusal is named beside the first. */
+      const judged = async (draft: RedesignEdit): Promise<{ edit: RedesignEdit; refused?: string; resolving: { criterion: number; head: string }[] }> => {
+        const refusal = await lint(draft);
+        if (refusal === undefined || !HELD_HEAD_PROOF_REFUSAL.test(refusal)) return { edit: draft, refused: refusal, resolving: [] };
+        const resolving = resolvingRewrites(draft);
+        const rest = { ...draft, proofs: draft.proofs.filter((p) => !resolving.some((r) => r.criterion === p.criterion)) };
+        const left = await lint(rest);
+        if (left === undefined) return { edit: rest, resolving };
+        return { edit: draft, refused: left === CHANGES_NOTHING ? refusal : `${refusal}\n${left}`, resolving };
+      };
+      let { edit, refused, resolving } = await judged(parsed.edit);
+      const onlyResolving = refused !== undefined && resolving.length > 0 && candidate.lintRedraft === undefined;
       // W1-T17534: this lint passed the last draft and the ops landing's plan preflight refused it, so a redraft is
       // repaired once against the violations that preflight named, beside whatever this lint finds in it now.
       if (candidate.lintRedraft !== undefined) {
@@ -999,7 +1034,10 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           prompt,
           "",
           "Your amendment draft was refused. Return one corrected REDESIGN amendment, preserving every claim.",
-          "Use distinct per-criterion test titles or greps on those titles for proofs.",
+          ...resolving.map(({ criterion, head }) =>
+            `Criterion ${criterion}'s current proof already resolves at the held head ${head}: leave it unchanged and do not list it in proofs.`),
+          onlyResolving ? "Change something else the record needs: files_add, a ledger_evidence ask, or the amendment text."
+            : "Use distinct per-criterion test titles or greps on those titles for proofs.",
           "files_add may name only existing files or new tests. All earlier path restrictions still apply.",
           "",
           "REFUSED DRAFT",
@@ -1008,9 +1046,9 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           "PLAN LINT REFUSAL",
           refused,
         ].join("\n")));
-        if (repair.verdict === "amend") edit = repair.edit;
-        const repairRefusal = repair.verdict === "amend" ? await lint(edit)
-          : `repair returned ${repair.verdict} (${"reason" in repair ? repair.reason : repair.edit.reason})`;
+        let repairRefusal: string | undefined;
+        if (repair.verdict === "amend") ({ edit, refused: repairRefusal } = await judged(repair.edit));
+        else repairRefusal = `repair returned ${repair.verdict} (${"reason" in repair ? repair.reason : repair.edit.reason})`;
         refused = repairRefusal === undefined ? undefined : `Initial draft refused\n${refused}\nRepair refused\n${repairRefusal}`;
       }
       outcome = refused === undefined
@@ -1112,6 +1150,7 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
   const ops = opsRead?.outcome === "ok" ? opsRead : undefined;
   const readPublicShard = overrides.readShard ?? ((rel) => readFileSync(join(deps.repoRoot, rel), "utf8"));
   let recordedSteps: Promise<ReadonlySet<string>> | undefined;
+  let releases: ReadonlyMap<string, unknown> | undefined;
   const sources: Omit<RedesignSources, "settled"> = {
     clock: deps.clock ?? systemClock,
     plan: () => {
@@ -1149,6 +1188,12 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
     },
     proofResolvesAt: (proof, head) => proofResolvesAt(deps.repoRoot, proof, head),
     ledgerSteps: () => recordedSteps ??= recordedLedgerSteps(deps.stateDir),
+    operatorReleasedAt: (task) => {
+      releases ??= readOperatorReleaseRecords(deps.stateDir);
+      const { at, pin } = (releases.get(task.id) ?? {}) as { at?: unknown; pin?: unknown };
+      const ms = Date.parse(String(at));
+      return Number.isFinite(ms) && releasePinMatches(task, pin) ? ms : undefined;
+    },
     judgeText: () => Promise.reject(new Error("the redesign Architect's spawn is not wired")),
     // backlogLandingGuard's two arms over the drafted text: a machine record is linted whole with admission, any
     // other record only for block violations its base did not already have.

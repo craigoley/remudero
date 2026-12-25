@@ -22,6 +22,10 @@ const consumerProfile = z.strictObject({
   scripts: z.record(name, name),
   /** Extra argv appended to `npm run <script>`. */
   scriptArgs: z.record(name, z.array(name)).optional(),
+  /** The exact CI line that runs a script, where CI does not write it as `npm run <script>` (W1-T18748). */
+  ciCommands: z.record(name, name).optional(),
+  /** `.github/workflows/<name>` files read for those lines, besides `ci.yml`. */
+  ciWorkflows: z.array(z.string().regex(/^[\w-]+\.ya?ml$/)).optional(),
   /** `scripts/<check>.mjs` files in the target, run before the package scripts. */
   checks: z.array(name),
   run: z.array(name).min(1),
@@ -33,6 +37,7 @@ const consumerProfile = z.strictObject({
 }).superRefine((profile, ctx) => {
   // An undeclared name would compare `undefined === undefined` against a target missing the script, and pass.
   const named = [...profile.run, ...(profile.parity?.run ?? []), ...Object.keys(profile.scriptArgs ?? {}),
+    ...Object.keys(profile.ciCommands ?? {}),
     ...(profile.coverage ? [profile.coverage.replaces, profile.coverage.script] : [])];
   for (const script of named) {
     if (!Object.hasOwn(profile.scripts, script)) ctx.addIssue({ code: "custom", message: `undeclared script: ${script}` });

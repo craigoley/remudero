@@ -49,6 +49,10 @@ export const HOLDOUT_BASELINE_SHARE = 0.25;
  *  promote. A provider fallback that answers for the candidate makes the two arms look alike. */
 const MAX_SERVED_OTHER_SHARE = 0.1;
 const MIN_SERVED_KNOWN_SHARE = 0.5;
+/** What a new trial's record names as `clearlyBetterMaxCostRatio`, and the most that any may (operator, 2026-12-24). A trial measures
+ *  subscription work only; the cash lane and the configuration canaries keep the shared ceiling.
+ *  PRIMARY CONTROL: above it no trial promotes by itself. */
+export const CLEARLY_BETTER_MAX_COST_RATIO = 3;
 /** The hash domain of the arm draw. Changing the formula is a new version, never an edit of this one. */
 const DRAW_DOMAIN = "model-trial/v1";
 const HOUR_MS = 3_600_000;
@@ -72,6 +76,9 @@ export interface ModelTrial {
   closed?: boolean;
   /** The capability's models review pull requests, so the candidate must also be no worse a reviewer. */
   reviews?: boolean;
+  /** The trial of the same capability that this one waits for. Until that one ends, a spawn meets it first, so this trial has
+   *  sealed builds only. */
+  after?: string;
   /** Both models also build newly dispatched tasks in sealed copies. */
   pairedBuilds?: boolean;
   /** UTC days, inclusive. No spawn is assigned outside them. */
@@ -84,6 +91,9 @@ export interface ModelTrial {
     minPerArm: number;
     horizonHours: number;
     stopOn: string;
+    /** The most the candidate may cost, as a multiple of the baseline, and still win once it is clearly better. Absent: a candidate
+     *  above the shared ceiling never wins. */
+    clearlyBetterMaxCostRatio?: number;
   };
 }
 
@@ -178,7 +188,7 @@ const between = (value: unknown, low: number, high: number): value is number => 
 export function parseModelTrials(source: string): ModelTrial[] {
   const trials = record(JSON.parse(source)).trials;
   if (!Array.isArray(trials)) throw new Error(`${MODEL_TRIALS_FILE}: "trials" is not a list`);
-  const seen = new Set<string>();
+  const seen = new Map<string, string>();
   return trials.map((entry) => {
     const trial = record(entry) as unknown as ModelTrial;
     const { baseline, candidate } = record(trial.arms) as Partial<ModelTrial["arms"]>;
@@ -191,6 +201,8 @@ export function parseModelTrials(source: string): ModelTrial[] {
       : trial.closed !== undefined && typeof trial.closed !== "boolean" ? "closed"
       : trial.reviews !== undefined && typeof trial.reviews !== "boolean" ? "reviews"
       : trial.pairedBuilds !== undefined && typeof trial.pairedBuilds !== "boolean" ? "pairedBuilds"
+      : trial.after !== undefined && (seen.get(trial.after) !== trial.capability || trial.pairedBuilds !== true)
+        ? "after (it names a trial of the same capability listed before it, and needs pairedBuilds)"
       : trial.reviews === true && ARMS.some((arm) => trial.arms[arm].effort !== undefined) ? "reviews (a review runs at its mount's effort, so the arms may name none)"
       : !routingDayValid(trial.startedOn) ? "startedOn"
       : !between(d.nonInferiorityMargin, 0, 1) ? "decision.nonInferiorityMargin"
@@ -198,9 +210,11 @@ export function parseModelTrials(source: string): ModelTrial[] {
       : !Number.isInteger(d.minPerArm) || d.minPerArm! < 1 ? "decision.minPerArm"
       : !(typeof d.horizonHours === "number" && d.horizonHours > 0) ? "decision.horizonHours"
       : !routingDayValid(d.stopOn ?? "") || d.stopOn! < trial.startedOn ? "decision.stopOn"
+      : d.clearlyBetterMaxCostRatio !== undefined && !(typeof d.clearlyBetterMaxCostRatio === "number" && d.clearlyBetterMaxCostRatio > 1
+        && d.clearlyBetterMaxCostRatio <= CLEARLY_BETTER_MAX_COST_RATIO) ? `decision.clearlyBetterMaxCostRatio (above 1, at most ${CLEARLY_BETTER_MAX_COST_RATIO})`
       : undefined;
     if (bad) throw new Error(`${MODEL_TRIALS_FILE}: trial ${String(trial.id)} has an invalid ${bad}`);
-    seen.add(trial.id);
+    seen.set(trial.id, trial.capability);
     return trial;
   });
 }
@@ -267,13 +281,20 @@ export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort
   if (!task || !capability || (spawn.workerClass !== "implement" && spawn.workerClass !== "fix")) return undefined;
   const today = spawn.today ?? systemClock.iso().slice(0, 10);
   try {
-    for (const trial of (spawn.trials ?? readModelTrials)()) {
+    const trials = (spawn.trials ?? readModelTrials)();
+    // A decided trial gives way to one that waited for it, while that one compares its models and after its candidate wins.
+    const followed = (id: string): boolean => trials.some((next) => {
+      const latest = next.after === id ? readModelTrialResult(spawn.stateDir, next.id) : undefined;
+      return next.after === id && (modelTrialActive(next, latest, today) || latest?.winner === "candidate") && next.closed !== true;
+    });
+    for (const trial of trials) {
       if (trial.closed === true || trial.capability !== capability || today < trial.startedOn) continue;
       // A checkout whose own table does not name both models would route the arms differently, so its tasks stay out.
       if (ARMS.some((arm) => spawn.capabilities!.claude[trial.arms[arm].modelId] !== capability)) continue;
       const latest = readModelTrialResult(spawn.stateDir, trial.id);
       const stage = latest?.stage ?? "safety";
       if (latest === undefined || latest.status === "running" ? today > trial.decision.stopOn : latest.winner === null) continue;
+      if (latest?.winner && followed(trial.id)) continue;
       const drawn = latest === undefined || latest.winner === null;
       const entered: EnteredTask = latest?.winner ? { arm: latest.winner, stage, probability: 1 } : enteredArm(spawn.stateDir, trial.id, task, stage);
       const { modelId, effort } = trial.arms[entered.arm];
@@ -484,12 +505,17 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
   const ownModels = served.every((arm) => arm.ownModel);
   const delivered = ownModels && served.every((arm) => arm.recorded);
   const affordable = costRatio !== null && costRatio <= promotionCeiling("canaryMaxCostRatio");
-  const promote = noWorse === true && !harm && affordable && delivered;
+  // A dearer candidate wins only once the whole range of the live difference is above zero. Until then tasks split evenly: neither a
+  // close result nor the sealed builds put it in the lead at that cost.
+  const worthMore = costRatio !== null && costRatio <= (d.clearlyBetterMaxCostRatio ?? 0) && diff !== null && diff.lower > 0;
+  const promote = noWorse === true && !harm && (affordable || worthMore) && delivered;
   const near = (entry: TrialDifference | null): boolean => entry !== null && entry.estimate >= -d.nonInferiorityMargin / 2;
   const close = compared.every(near) && affordable && delivered;
   // The sealed builds stand in for the live tasks in the safety check only, on their own bound and cost, and never against live calls
   // that another model answered or that left no served model.
-  const provenApart = builds !== null && builds.difference !== null && builds.difference.lower > -d.nonInferiorityMargin && builds.costPairs > 0
+  // While a trial waits for another, its candidate leads nothing, whatever the sealed builds show.
+  const waiting = trial.after !== undefined && ARMS.every((arm) => arms[arm].assigned === 0);
+  const provenApart = !waiting && builds !== null && builds.difference !== null && builds.difference.lower > -d.nonInferiorityMargin && builds.costPairs > 0
     && builds.costUsd.candidate / builds.costUsd.baseline <= promotionCeiling("canaryMaxCostRatio")
     && (diff === null || near(diff)) && compared.slice(1).every(near) && served.every((arm) => arm.calls === 0 || (arm.ownModel && arm.recorded));
   // A noisy rate does not end the holdout; a candidate whose own model no longer does its work, or whose reviews are not compared, does,
@@ -545,7 +571,9 @@ export interface ModelTrialPublication {
   /** `safety`: an even split. `holdout`: the candidate is the default and the baseline keeps a random share. */
   stage: ModelTrialStage;
   defaultArm: ModelTrialArm;
-  rule: { registeredAt: string; primaryMetric: string; minPerArm: number; confidence: number; nonInferiorityMargin: number; intervalMethod: string };
+  rule: { registeredAt: string; primaryMetric: string; minPerArm: number; confidence: number; nonInferiorityMargin: number; intervalMethod: string;
+    /** Cost per task as a multiple of the baseline's: the most at which "no worse" wins, and the most at which "clearly better" does (null: never above the first). */
+    costLimits: { noWorse: number; clearlyBetter: number | null } };
   comparisons: Array<{
     role: "worker" | "reviewer-detection" | "reviewer-false-fail";
     kind: "concurrent-ab" | "judge-replay" | "paired-build";
@@ -586,6 +614,10 @@ function buildComparison(result: ModelTrialResult, builds: ModelTrialBuildResult
     paired: { bothRight, onlyBaseline, onlyCandidate, neither }, decision: publishedDecision(builds.difference, trial.decision.nonInferiorityMargin) };
 }
 
+/** The tasks both models of a trial have built in sealed copies, graded or not. */
+export const trialPairs = ({ builds }: Pick<ModelTrialResult, "builds">): number =>
+  builds ? builds.bothRight + builds.onlyBaseline + builds.onlyCandidate + builds.neither + builds.ungraded : 0;
+
 /** One trial as published: its latest result row, or zeros from its registration until the first one. */
 export function modelTrialPublication(rows: readonly Row[], trial: ModelTrial, asOfMs: number): ModelTrialPublication {
   const own = rows.filter((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id && Date.parse(text(row.ts) ?? "") <= asOfMs)
@@ -594,7 +626,7 @@ export function modelTrialPublication(rows: readonly Row[], trial: ModelTrial, a
   const result = decided ?? own.at(-1) ?? evaluateModelTrial([], trial, asOfMs);
   const { nonInferiorityMargin, confidence, minPerArm, horizonHours } = trial.decision;
   const status = { running: "collecting", concluded: "promoted", "stopped-harm": "stopped-harm", underpowered: "stopped-inconclusive" } as const;
-  const started = ARMS.some((arm) => result.arms[arm].assigned > 0);
+  const started = ARMS.some((arm) => result.arms[arm].assigned > 0) || trialPairs(result) > 0;
   return {
     trialId: trial.id, baselineModel: result.baseline_model, candidateModel: result.candidate_model, asOf: fixedClock(asOfMs).iso(),
     startedAt: started ? `${trial.startedOn}T00:00:00.000Z` : null, decidedAt: decided ? String(decided.ts) : null, status: status[result.status],
@@ -603,6 +635,7 @@ export function modelTrialPublication(rows: readonly Row[], trial: ModelTrial, a
       registeredAt: `${trial.startedOn}T00:00:00.000Z`, minPerArm, confidence, nonInferiorityMargin,
       primaryMetric: `Tasks merged within ${horizonHours} hours of the model's first work, with no later fix round`,
       intervalMethod: "Asymptotic confidence sequence on the difference in rates, valid at every daily check",
+      costLimits: { noWorse: promotionCeiling("canaryMaxCostRatio"), clearlyBetter: trial.decision.clearlyBetterMaxCostRatio ?? null },
     },
     comparisons: [{
       role: "worker", kind: "concurrent-ab", paired: null,

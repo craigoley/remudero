@@ -15,6 +15,7 @@ import { after, test } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
+import { AGENT_WAIT_SECOND_READING_MS } from "#src/lib/agent-wait-heap.js";
 import type { Config } from "#src/lib/config.js";
 import type { ProbeExecResult } from "#src/lib/containment.js";
 import { applyDaemonMemoryPolicy, DEFAULT_DAEMON_MEMORY_POLICY } from "#src/lib/daemon-memory-policy.js";
@@ -98,15 +99,16 @@ function rowsOf(ledger: string, step: string): Array<Record<string, unknown>> {
 /** Runs the real child entry over the real runTask; the agent spawn records what it sees and ends the run. */
 async function runToFirstAgentWait(
   atWait: (planRef: WeakRef<object> | undefined, ledger: string) => Promise<void>,
-  deps: { atAgentWait?: () => Promise<never> } = {},
+  { github = OFFLINE_GITHUB, priorRows, ...deps }: { atAgentWait?: () => Promise<never>; github?: GitHub; priorRows?: string[] } = {},
 ): Promise<{ code: number; ledger: string }> {
   const fx = runChildFixture();
+  if (priorRows) writeFileSync(fx.ledger, priorRows.join(""));
   let planRef: WeakRef<object> | undefined;
   const code = await withLiveWritesAllowed(() => runChildMain(["--run-dir", fx.dir], {
     signals: noSignals, probe, env: {}, stderr: () => {}, loadRunPath: async () => ({}), ...deps,
     runTask: (taskId, options) => runTask(taskId, {
       ...options,
-      config: fx.config, github: OFFLINE_GITHUB, containmentExec, isolationExec,
+      config: fx.config, github, containmentExec, isolationExec,
       planSnapshot: (o: { allowStale?: boolean }) => {
         const synced = (options.planSnapshot as (o: { allowStale?: boolean }) => { plan: Plan; staleDispatch: boolean })(o);
         planRef = new WeakRef(synced.plan);
@@ -138,6 +140,26 @@ test("a run child's parsed plan is collectable when its first agent wait starts"
   assert.equal(reachable, false, "neither the child entry nor runTask still holds the whole plan once the agent wait starts");
 });
 
+test("W1-T18811 criterion 5: when its first agent starts, a build has handed back its rows and holds no copy of the ledger text", { timeout: 120_000 }, async () => {
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const heapUsed = (): number => { for (let i = 0; i < 4; i++) gc(); return process.memoryUsage().heapUsed; };
+  // Under the 4 MiB at which a run rotates its ledger away; one arrow makes the text two bytes a character, as in production.
+  const priorRows = Array.from({ length: 3_600 }, (_, i) =>
+    `${JSON.stringify({ ts: "2026-01-01T00:00:00.000Z", run_id: "SWEEP-1", task_id: "SWEEP", step: "sweep.disposed", reason: `${i} → ${"y".repeat(900)}` })}\n`);
+  let released = 0;
+  const before = heapUsed();
+  let seen: { released: number; grew: number } | undefined;
+  await runToFirstAgentWait(async () => {
+    await sleep(250); // the setup's own background reads end
+    seen ??= { released, grew: heapUsed() - before };
+  }, { priorRows, github: { ...OFFLINE_GITHUB, releaseHeldRows: () => { released++; } } });
+  assert.equal(seen?.released, 1, "the gateway was told to hand back its rows before the agent started");
+  // The text is 3.7 MB on disk and 7 MB as a string: one kept copy alone is over this line.
+  const grew = seen!.grew / (1024 * 1024);
+  assert.ok(grew < 5, `a build at its agent wait holds ${grew.toFixed(1)} MiB more than before it began`);
+});
+
 test("a run child ledgers its heap before and after the collection at each agent wait", { timeout: 120_000 }, async () => {
   let row: Record<string, unknown> | undefined;
   await runToFirstAgentWait(async (_planRef, ledger) => {
@@ -153,6 +175,26 @@ test("a run child ledgers its heap before and after the collection at each agent
   }
   assert.ok((row.max_rss_bytes as number) >= (row.rss_after_bytes as number) - 4096 * 1024, "the high-water mark is at least the resident size");
   assert.ok((row.heap_used_after_bytes as number) > 0);
+});
+
+test("W1-T18833 criterion 5: a build is read again while its agent runs, and not once the agent has ended", { timeout: 120_000 }, async (t) => {
+  const pending = new Map<unknown, () => void>();
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  t.mock.method(globalThis, "setTimeout", ((run: () => void, ms?: number, ...rest: unknown[]) => {
+    const timer = realSet(run, ms, ...rest);
+    if (ms === AGENT_WAIT_SECOND_READING_MS) pending.set(timer, run);
+    return timer;
+  }) as never);
+  t.mock.method(globalThis, "clearTimeout", ((timer: NodeJS.Timeout) => { pending.delete(timer); realClear(timer); }) as never);
+  let ahead: number | undefined;
+  const { ledger } = await runToFirstAgentWait(async () => {
+    ahead ??= pending.size;
+    for (const read of pending.values()) read();
+  });
+  assert.equal(ahead, 1, "the running agent has one reading ahead");
+  assert.equal(pending.size, 0, "an agent that ended leaves no reading behind");
+  const [row] = rowsOf(ledger, "run.agent_wait_memory");
+  assert.deepEqual([row?.waiting_on, row?.after_ms], ["recon", 600_000]);
 });
 
 test("a failed collection at an agent wait is ledgered with its error and the run goes on", { timeout: 120_000 }, async () => {

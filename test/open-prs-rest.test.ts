@@ -2072,7 +2072,7 @@ async function operatorSecurityFixture(t: test.TestContext, options: {
     { when: `/pulls/${OPERATOR_SECURITY_PR}`, stdout: JSON.stringify({ number: OPERATOR_SECURITY_PR,
       html_url: `https://github.com/acme/operator-security/pull/${OPERATOR_SECURITY_PR}`, state: options.lookupState ?? "open", merged: false,
       title: "fix the backup links", body: "Remudero-Task: W1-T10086", updated_at: stamp,
-      head: { ref: "run-W1-T10086-1792566232199", sha: SHA }, auto_merge: null }) },
+      head: { ref: "run-W1-T10086-1792566232199", sha: SHA, repo: { full_name: "acme/operator-security" } }, auto_merge: null }) },
     { when: "/check-runs?", stdout: JSON.stringify({ check_runs: checks }) },
     { when: `/commits/${SHA}/status`, stdout: JSON.stringify({ statuses: [{ id: 3, context: "remudero-review", state: "success", created_at: stamp }] }) },
     { when: "required_status_checks", stdout: JSON.stringify({ contexts: ["ci-gate", "remudero-review"] }) },

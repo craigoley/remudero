@@ -6,6 +6,7 @@ import {
   type OpenPrView, type SweepDeps,
 } from "#src/lib/sweep.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 function fixture(t: TestContext) {
   const now = Date.now();
@@ -17,10 +18,11 @@ function fixture(t: TestContext) {
     headSha: "a".repeat(40), reviewInputDigest: "v2:t17049", reviewState: "failure", checksState: "green",
     unmetCriteria: [{ claim: "the change works", proof: "grep: t in src/x.ts", met: false, reason: "not shown", proof_exec: "executed_fail" }], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: verdictAt,
   };
-  const { path: ledgerPath } = writeLedger([{
+  const failed = {
     ts: verdictAt, run_id: "review-original", task_id: pr.taskId, step: "review.posted", state: "failure",
     pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest, reviewer_code_sha: code,
-  }], { scope: t });
+  };
+  const { path: ledgerPath } = writeLedger([failed, spentRepairTurn({ ...failed, task_id: "W1-T95049" }, pr.prNumber)], { scope: t });
   const effects: string[] = [];
   let status: string = pr.reviewState;
   const deps: SweepDeps = {
@@ -39,11 +41,12 @@ function fixture(t: TestContext) {
   return { pr, deps, effects, run, rows, status: () => status };
 }
 
-const shortOnMemory: SweepDeps["reviewMemoryHigh"] = {
+/** No room for a review while another worker, whose end will free some, still runs (W1-T18794). */
+const shortOnMemory: Partial<SweepDeps> = { readActiveWorkerCount: () => 1, reviewMemoryHigh: {
   read: () => ({ kind: "bounded", cgroupDir: "/fixture", currentMib: 10_000, workingSetMib: 10_000, highMib: 11_000 }),
   estimateMib: () => 1_500,
   residents: () => [],
-};
+} };
 
 test("W1-T17049 criterion 1: a requeue whose review is withheld by a yield posts no pending", async (t) => {
   await t.test("width", async (t) => {
@@ -63,7 +66,7 @@ test("W1-T17049 criterion 1: a requeue whose review is withheld by a yield posts
 
   await t.test("memory", async (t) => {
     const f = fixture(t);
-    const summary = await f.run({ reviewMemoryHigh: shortOnMemory });
+    const summary = await f.run(shortOnMemory);
     assert.equal(f.rows("sweep.disposed").at(-1)?.disposition, "wait");
     assert.match(String(f.rows("sweep.disposed").at(-1)?.stand_down_reason), /memory\.high headroom/);
     assert.equal(summary.actions[0]?.acted, false);
@@ -85,7 +88,7 @@ test("W1-T17049 criterion 2: an admitted requeue still posts one pending and adm
   assert.deepEqual(f.effects, []);
   assert.deepEqual(f.rows("sweep.review_admitted"), []);
 
-  await f.run({ reviewMemoryHigh: shortOnMemory });
+  await f.run(shortOnMemory);
   assert.deepEqual(f.effects, []);
   await f.run();
   assert.deepEqual(f.effects, [`pending ${f.pr.headSha}`, `full-review ${f.pr.headSha}`]);

@@ -71,6 +71,7 @@ import {
   FIXTURE_COPY_CENSUS_FILENAME,
   FIXTURE_COPY_SIGNATURES,
   countFixtureCopiesInTexts,
+  isIgnoredTestDir,
   listFixtureCopyFiles,
 } from "./fixture-copy-census.mjs";
 
@@ -102,15 +103,17 @@ function parseCensusSnapshot(text) {
   return snapshot;
 }
 
-// Include new census files before the harness stages them; deleted files disappear from the live population.
+// Include new census files before the harness stages them; deleted files disappear from the live population. A test run's
+// ignored leftovers are not among them: git never stages those.
 export function censusSnapshotPaths(snapshot) {
   const paths = new Set(snapshot.headPaths.filter((p) => existsSync(join(snapshot.root, p))));
   function walk(dir) {
     if (!existsSync(join(snapshot.root, dir))) return;
     for (const entry of readdirSync(join(snapshot.root, dir), { withFileTypes: true })) {
       const path = posix.join(dir, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else if (entry.isFile() && (/\.(?:ts|mts|mjs|js|cjs|json|ya?ml|sh|toml|txt)$/.test(path) || !posix.extname(path))) paths.add(path);
+      if (entry.isDirectory()) {
+        if (dir !== "test" || !isIgnoredTestDir(entry.name)) walk(path);
+      } else if (entry.isFile() && (/\.(?:ts|mts|mjs|js|cjs|json|ya?ml|sh|toml|txt)$/.test(path) || !posix.extname(path))) paths.add(path);
     }
   }
   for (const dir of CENSUS_SNAPSHOT_ROOTS) walk(dir);
@@ -1873,6 +1876,11 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed }) => changed.some((p) => [".gitignore", "scripts/census-precheck.mjs",
       "test/rules/the-root-scratch-ignore-stays-root-only.test.ts"].includes(p)),
     remedy: "preserve the operator-approved root-only scratch ignore and existing or tracked contents" },
+  // W1-T18829: only a push that adds or changes a protected name, or the list of them, can make the answer differ.
+  { testFile: "test/rules/no-empty-sandbox-file-is-tracked.test.ts",
+    trigger: ({ changed }) => changed.some((p) => /^(\.[a-z_]+|\.mcp\.json|\.claude\/[^/]+)$/.test(p) || [
+      "src/lib/porcelain-status.ts", "test/rules/no-empty-sandbox-file-is-tracked.test.ts"].includes(p)),
+    remedy: "delete the empty file that an agent's sandbox left at this name" },
   // The trust-root census joins a push that changes the scanner, or a file that instructs an agent whose new text the
   // same scanner refuses. A clean plan or doctrine push starts no child.
   { testFile: "test/rules/trust-root-hidden-text-census.test.ts",

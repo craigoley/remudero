@@ -140,7 +140,10 @@ test("every module that renders a machine shard lands it through the guard", () 
   // The CI-learning rung renders its shards here but lands them through feedback-landing.ts, which
   // cannot import machine-filing.ts (its import chain reaches the linter). Its one shape, learnings/ci.yaml,
   // is a parked machine proposal that admission already accepts.
-  const exempt = new Set(["measurement-cadence.ts"]);
+  // A session draft (W1-T17902) has no worktree when it is judged: it runs the guard's own check, machineShardFilingRefusal,
+  // on the text before it reserves an id, and its suite proves that a draft the check refuses is not filed.
+  const exempt = new Set(["measurement-cadence.ts", "triage-session-drafts.ts"]);
+  assert.match(readFileSync(join(lib, "triage-session-drafts.ts"), "utf8"), /\bmachineShardFilingRefusal\(/);
   const filers = readdirSync(lib)
     .filter((f) => f.endsWith(".ts") && f !== "machine-filing.ts")
     .filter((f) => /\b(renderMachineShard|machineShardHeaderLines)\b/.test(readFileSync(join(lib, f), "utf8")));

@@ -122,9 +122,8 @@ export interface ShadowEvidence {
   named: ReadonlySet<string>;
   /** Named by a row legacy's read could not see: older than its horizon, or one its own rows lack. */
   namedBeforeHorizon: ReadonlySet<string>;
+  /** Named by a row between the two sides' as-of times. Rows naming none of the ids explain nothing, so they are not counted. */
   namedInGap: ReadonlySet<string>;
-  /** Ledger rows stamped between the two sides' as-of times. */
-  rowsInGap: number;
   /** What the legacy reader counted more than once, when it reports it. */
   duplicateIds: ReadonlySet<string>;
   duplicateRows: number;
@@ -472,7 +471,7 @@ export function classifyShadowDiff(diff: ShadowFieldDiff, ev: ShadowEvidence): {
   if (agesDiffer) {
     const gapMs = Math.abs(ev.legacyAsOfMs! - ev.viewAsOfMs!);
     const explained = any(ev.namedInGap) || (TIME_LEAF.test(leaf) && timeDiffWithin(legacy, view, ev.legacyAsOfMs!, ev.viewAsOfMs!));
-    if (explained) return { classification: "timing", reason: `sources ${gapMs} ms apart; ${ev.rowsInGap} row(s) landed between` };
+    if (explained) return { classification: "timing", reason: `sources ${gapMs} ms apart` };
   }
   if (ev.legacyHorizonMs !== undefined && any(ev.namedBeforeHorizon)) {
     return { classification: "legacy_horizon", reason: "a row older than the legacy horizon names it (ruling Q1: the view is right)" };
@@ -547,7 +546,6 @@ export function readShadowEvidence(
   const named = new Set<string>();
   const before = new Set<string>();
   const inGap = new Set<string>();
-  let rowsInGap = 0;
   const lo = Math.min(input.legacyAsOfMs ?? 0, input.viewAsOfMs ?? 0);
   const hi = Math.max(input.legacyAsOfMs ?? 0, input.viewAsOfMs ?? 0);
   const gap = input.legacyAsOfMs !== null && input.viewAsOfMs !== null && lo < hi;
@@ -563,12 +561,11 @@ export function readShadowEvidence(
     if (live) for (const id of unseenBy(db, ids.filter((id) => !before.has(id)), live, input.legacyHorizonMs ?? 0, input.legacyAsOfMs ?? Number.MAX_SAFE_INTEGER)) before.add(id);
     if (!gap) continue;
     for (const id of namedBy(db, ids, " AND ts_ms > ? AND ts_ms <= ?", [lo, hi])) inGap.add(id);
-    rowsInGap += Number(db.prepare("SELECT count(*) AS n FROM seen WHERE ts_ms > ? AND ts_ms <= ?").get(lo, hi)?.n ?? 0);
   }
   return {
     legacyAsOfMs: input.legacyAsOfMs, viewAsOfMs: input.viewAsOfMs,
     ...(input.legacyHorizonMs !== undefined ? { legacyHorizonMs: input.legacyHorizonMs } : {}),
-    named, namedBeforeHorizon: before, namedInGap: inGap, rowsInGap,
+    named, namedBeforeHorizon: before, namedInGap: inGap,
     duplicateIds: new Set(input.duplicates?.ids ?? []), duplicateRows: input.duplicates?.rows ?? 0,
     ...(live ? { legacyRows: live } : {}), ...(input.orderRows ? { orderRows: input.orderRows } : {}),
   };
@@ -605,8 +602,8 @@ export interface ShadowLegacy {
   readings?: Readonly<Record<string, ShadowReadingSpec | readonly ShadowReadingSpec[]>>;
   /** When legacy read and judged those readings: the instant serve rendered it. */
   readAtMs?: number;
-  /** W1-T18618: legacy's read of this key before this one, and the body source that dates the view's ({@link ViewDefinition.shadowPrevious}). */
-  previous?: { data: unknown; readAtMs: number; viewReadAt: string };
+  /** W1-T18618: legacy's read of this key before this one, and the body source that dates the view's ({@link ViewDefinition.shadowPrevious}). `earlierReadAtMs`: the read before that. */
+  previous?: { data: unknown; readAtMs: number; viewReadAt: string; earlierReadAtMs?: number };
   /** Why legacy's own sources say it is not ready ({@link unreadySources}): the sample is skipped, not compared. */
   unready?: string;
   /** Per data path, the source it is computed from wholly and the as-of legacy read it at: a diff there when the
@@ -708,6 +705,19 @@ function readBefore(diff: ShadowFieldDiff, legacy: ShadowLegacy, body: { data: u
   const [legacySeen, viewSeen, before] = [legacy.data, body.data, previous.data].map((data) => canonical(valueAtDiffPath(data, diff.path)));
   if (legacySeen !== canonical(diff.legacy) || viewSeen !== canonical(diff.view) || before !== viewSeen) return undefined;
   return { classification: "timing", reason: `legacy read the view's value itself at ${fixedClock(previous.readAtMs).iso()}, and this one at ${fixedClock(readAtMs).iso()}: it changed between the two reads` };
+}
+
+/**
+ * W1-T18763: why a body that missed one rebuild is not compared. Its read is older than legacy's PREVIOUS read, so a value
+ * that moved between those two is held by neither of legacy's last two reads, and {@link readBefore} cannot prove it
+ * (host, 2026-12-24 19:45:52Z: an 81 s old body in a serve being replaced reset 442 matches). The skip is counted and
+ * named like any other, and the count of matches stands still. Only ONE missed rebuild is skipped: a body already
+ * there at the read before that one is compared as ever, so a view that stops rebuilding still shows its real differences.
+ */
+function missedRebuild({ previous }: ShadowLegacy, sources: readonly ViewSource[] | undefined): string | undefined {
+  const viewRead = Date.parse(sources?.find((source) => source.name === previous?.viewReadAt)?.asOf ?? "");
+  if (previous === undefined || !(viewRead < previous.readAtMs) || viewRead < (previous.earlierReadAtMs ?? Number.NEGATIVE_INFINITY)) return undefined;
+  return `${previous.viewReadAt} missed a rebuild: read at ${fixedClock(viewRead).iso()}, before legacy's previous read`;
 }
 
 /** What legacy read of each source its definition pairs ({@link ViewDefinition.shadowSources}). */
@@ -1082,7 +1092,7 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
       const state = stateOf(view);
       state.requests += requests;
       state.firstRequestMs ??= now;
-      const viewUnready = unreadySources(body.sources);
+      const viewUnready = unreadySources(body.sources) ?? missedRebuild(legacy, body.sources);
       const required = qualifications[view];
       const requirement = populationOf(view), population = requirement?.population;
       const matchedGeneration = population?.generation ?? required;
@@ -1252,7 +1262,7 @@ export function legacyViewSampler(opts: { legacy: readonly ViewDefinition[]; pos
   const clock = opts.clock ?? systemClock;
   const legacy = new Map(opts.legacy.map((view) => [view.name, view]));
   // Legacy's last read of each key whose view asks for it.
-  const lastRead = new Map<string, { data: unknown; readAtMs: number }>();
+  const lastRead = new Map<string, { data: unknown; readAtMs: number; earlierReadAtMs?: number }>();
   return createShadowSampler({
     clock, ...(opts.defer ? { defer: opts.defer } : {}), ...(opts.identity ? { identity: opts.identity } : {}),
     send: ({ view, key, params, requests }) => {
@@ -1267,7 +1277,7 @@ export function legacyViewSampler(opts: { legacy: readonly ViewDefinition[]; pos
       const viewReadAt = definition!.shadowPrevious, readAtMs = Date.parse(rendered.body.generatedAt), stamp = `${view}\u0000${key}`;
       const before = viewReadAt === undefined ? undefined : lastRead.get(stamp);
       const previous = before && viewReadAt !== undefined ? { readAtMs, previous: { ...before, viewReadAt } } : {};
-      if (viewReadAt !== undefined && !unready) lastRead.set(stamp, { data: rendered.body.data, readAtMs });
+      if (viewReadAt !== undefined && !unready) lastRead.set(stamp, { data: rendered.body.data, readAtMs, ...(before ? { earlierReadAtMs: before.readAtMs } : {}) });
       opts.post({ view, key, requests, legacy: { data: rendered.body.data, asOfMs: Number.isFinite(asOf) ? asOf : clock.now(), ...(unready ? { unready } : {}), ...(paired ? { paired } : {}), ...readings, ...previous } });
     },
   });

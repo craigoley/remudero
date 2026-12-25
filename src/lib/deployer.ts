@@ -1,33 +1,23 @@
 import { execFileRouted } from "./spawn-helper.js";
 /**
- * lib/deployer.ts — the OUT-OF-PROCESS deploy supervisor's decision core.
+ * lib/deployer.ts — the out-of-process deploy supervisor's decision core. The daemon cannot
+ * cleanly self-restart, so a separate job fast-forwards its checkout and kickstarts it.
  *
- * The daemon dispatches every task IN-PROCESS and cannot cleanly self-restart, so a
- * separate launchd job runs this supervisor instead: it fast-forwards the daemon's own
- * checkout and kickstarts it — the same manual redeploy, automated, the daemon itself
- * never modified.
+ * INVARIANT — HUMAN-GATED BY DEFAULT, EXCEPT A PUBLISHED IMAGE: deploy only when the operator
+ * marker is set (`rmd deploy`) and the install is behind origin/main; deploy-on-every-merge is the
+ * opt-in {@link TriggerInputs.autoMode}. The watchdog tick recycles published image drift itself
+ * (operator ruling 2026-09-22; state/DEPLOY_IMAGE_MANUAL opts out).
+ * INVARIANT — IDLE-GATED RESTART: the pull is safe anytime; the kickstart, which SIGKILLs a
+ * mid-task worker, runs only at a verified idle gap re-checked just before it fires.
+ * INVARIANT — HEALTH-CHECK + ROLLBACK: an unhealthy boot rolls back to a known-good sha and
+ * alerts, so a bad merge leaves "last-good daemon + alert", never a restart storm.
+ * INVARIANT — THE RESTART SEAM ADAPTS TO ITS HOST (W1-T3200): {@link selectRestartBackend} picks
+ * a {@link RestartBackend} by probed capability (launchctl, else `deploy/recycle-container.sh`);
+ * a host with neither refuses loudly.
  *
- * INVARIANT — HUMAN-GATED BY DEFAULT, EXCEPT A PUBLISHED IMAGE: deploy only when an operator
- * marker is set (`rmd deploy`) AND the install is behind origin/main; auto-deploy-on-every-merge is
- * an explicit opt-in ({@link TriggerInputs.autoMode}). The watchdog tick recycles image drift itself
- * once the new image is published (operator ruling 2026-09-22; state/DEPLOY_IMAGE_MANUAL opts out).
- * INVARIANT — IDLE-GATED RESTART: the pull is safe anytime; the kickstart — the dangerous
- * half, since an in-process restart mid-task SIGKILLs the worker — runs only at a
- * verified idle gap, re-checked immediately before it fires.
- * INVARIANT — HEALTH-CHECK + ROLLBACK: a bad merge degrades to "last-good daemon running
- * + alert", never a restart storm. After kickstart, an unhealthy boot rolls the checkout
- * back to a known-good sha and alerts.
- * INVARIANT — THE RESTART SEAM ADAPTS TO ITS HOST (W1-T3200): the kickstart step selects a
- * {@link RestartBackend} by PROBED capability, never a hard-coded platform string — launchctl on
- * a host that has it, `deploy/recycle-container.sh` on a host that only has docker + the
- * checkout. A host with neither refuses loudly and reports it; see {@link selectRestartBackend}.
- *
- * Every side effect (git, launchctl/recycle-container, process probes, clock, fs) is injected
- * via {@link DeployDeps}, so the whole sequence is unit-testable without a live daemon; the real
- * restart is additionally gated behind `dryRun`.
+ * Every side effect is injected via {@link DeployDeps}; the real restart is also gated by `dryRun`.
  */
-// Why: the full design rationale and every measured incident this module was built to
-// fix — docs/forensics/deployer.md#file-header
+// Why: design rationale and measured incidents — docs/forensics/deployer.md#file-header
 
 import { resolveRepoLayout } from "./repo-layout.js";
 import { execFileSync } from "node:child_process";
@@ -89,49 +79,35 @@ export interface TriggerInputs {
   markerPresent: boolean;
   /** Explicit opt-in to deploy on ANY new main without a per-deploy marker. */
   autoMode: boolean;
-  /** Auto-mode restart pressure, when the deployer has scored the pending mounted-code changes.
-   *  Omitted preserves the pre-accumulator behavior for callers that have not wired the scorer. */
+  /** Auto-mode restart pressure over the pending mounted-code changes; omitted keeps the old behavior. */
   autoRestartPressure?: { restart: boolean; reason: string; total: number; threshold: number };
   /** The install's current HEAD sha. */
   installHead: string;
   /** origin/main's sha after a fetch. */
   originMain: string;
-  /** In auto mode only: the last HEAD whose deploy FAILED — never auto-retried (a manual marker
-   * always retries; the operator asked explicitly). */
+  /** Auto mode only: the last HEAD whose deploy FAILED, never auto-retried (a marker always retries). */
   lastFailedHead?: string;
-  /** Why that head failed, so the skip line states the real cause instead of assuming a
-   *  health-check (a dirty-tree stall once misread as one — docs/forensics/deployer.md#triggerinputslastfailedkind).
-   *  Undefined for records written before this field shipped. */
+  /** Why that head failed, so the skip line names the real cause (docs/forensics/deployer.md#triggerinputslastfailedkind).
+   *  Undefined for older records. */
   lastFailedKind?: DeployFailureKind;
-  /** Actual daemon liveness; `undefined` = not observed. Only an explicit `false` can trigger
-   *  the liveness restart below — a caller that cannot probe degrades to today's behaviour. */
+  /** Actual daemon liveness, `undefined` when not observed; only an explicit `false` triggers a liveness restart. */
   daemonAlive?: boolean;
-  /** Is a STOP marker set? `undefined` reads as PRESENT (fail-safe) — see
-   *  {@link decideDeployTrigger}. A halted fleet must never restart into its own refusal. */
+  /** Is a STOP marker set? `undefined` reads as PRESENT (fail-safe): a halted fleet never restarts into its refusal. */
   stopPresent?: boolean;
-  /** The sha the DAEMON PROCESS actually booted on, captured at ITS boot — never re-read from
-   *  the checkout at comparison time, which always matches (see {@link decideDeployTrigger}).
-   *  `undefined` for a daemon that booted before this field shipped. */
+  /** The sha the daemon process booted on, captured at its boot, since the checkout always matches
+   *  (see {@link decideDeployTrigger}). `undefined` for a daemon that booted before this field. */
   runningHead?: string;
-  /** W1-T3240: how many BAKED-PATH commits the running IMAGE predates — see
-   *  {@link bakedPathCommitsBehind}. THE FOURTH QUANTITY. `installHead`, `originMain` and
-   *  `runningHead` are all read off the bind-mounted checkout, so all three can agree while the
-   *  image is months old; on 2026-09-09 they did, and the `core.bare` repair that had merged,
-   *  built and published that morning was not running.
-   *
-   *  `undefined` is UNKNOWN, never zero — the image sha is unreadable exactly when the container
-   *  is down, which is the crash-loop case this whole class of fix exists for. Unknown leaves
-   *  every decision byte-identical to before this field existed. */
+  /** W1-T3240: how many BAKED-PATH commits the running IMAGE predates ({@link bakedPathCommitsBehind}).
+   *  The other three heads are read off the bind-mounted checkout, so all can agree while the image is
+   *  months old (2026-09-09: a published `core.bare` repair was not running). `undefined` is UNKNOWN,
+   *  never zero (the image sha is unreadable when the container is down) and changes no decision. */
   imageBakedCommitsBehind?: number;
-  /** W1-T3245: read as the watchdog's RECYCLE question — image drift only, mount staleness ignored
-   *  because the daemon's own freshness restart already owns it. Absent ⇒ today's full reading. */
+  /** W1-T3245: the watchdog's RECYCLE question: image drift only, since the freshness restart owns mount staleness. */
   imageDriftOnly?: boolean;
-  /** W1-T4267: expected-versus-live Docker limits read by the watchdog tick. Undefined is
-   *  UNKNOWN (an unreadable inspect or policy), never drift. */
+  /** W1-T4267: expected-versus-live Docker limits from the watchdog tick; undefined is UNKNOWN, never drift. */
   resourcePolicyDrift?: ResourcePolicyDrift[];
   mountPlanDrift?: MountPlanDrift[]; // W1-T6110: scratch binds read by the tick; undefined is UNKNOWN
-  /** Is the image built for the newest image-input commit published? `undefined` is UNKNOWN,
-   *  which never recycles automatically — a recycle before the build lands would pull the old one. */
+  /** Is the image for the newest image-input commit published? `undefined` is UNKNOWN and never recycles. */
   imagePublished?: boolean;
   /** The newest commit on origin/main touching {@link IMAGE_BAKED_PATHS}, named in the reason. */
   newestBakedSha?: string;
@@ -141,14 +117,12 @@ export interface TriggerInputs {
   lastFailedAtMs?: number;
   /** The decision's clock, for the failure back-off above. */
   nowMs?: number;
-  /** W1-T8138: the last failure was a drain refusal, with the blockers a tick has not seen settle. When set,
-   *  the recycle's hold is "a named blocker is unsettled", not the hour's back-off. */
+  /** W1-T8138: the last failure was a drain refusal; the recycle then waits on its named blockers, not the hour. */
   drainRefusal?: DrainRefusalState;
 }
 
 export interface ResourcePolicyDrift {
-  /** MemoryHigh is cgroup memory.high in bytes, carried as the HostConfig annotation
-   *  {@link MEMORY_HIGH_ANNOTATION} (Docker has no memory.high flag; see deploy/resource-policy.sh). */
+  /** cgroup memory.high in bytes, carried as the {@link MEMORY_HIGH_ANNOTATION} annotation (deploy/resource-policy.sh). */
   field: "Memory" | "MemorySwap" | "CpuShares" | "MemoryReservation" | "MemoryHigh";
   expected: number;
   actual: number;
@@ -164,29 +138,32 @@ const POLICY_FIELD_BY_FLAG = {
   "memory-reservation": "MemoryReservation",
 } as const;
 
-/** The line readResourcePolicyDrift adds after the docker flags when deploy/memory-high-tuner.sh has
- *  learned a memory.high for the container: the policy's own value in bytes, the tuner's floor. */
+/** The line readResourcePolicyDrift adds when deploy/memory-high-tuner.sh learned a memory.high: the policy's floor in bytes. */
 export const LEARNED_MEMORY_HIGH_FLOOR = "learned-memory-high-floor=";
 
+/** W1-T18693: the line readResourcePolicyDrift adds for serve: the memory.high its cgroup holds now, in bytes. */
+export const LIVE_MEMORY_HIGH = "live-memory-high=";
+
 /** W1-T4267: the policy's `docker run` flags (one per line) against `docker inspect`'s HostConfig
- *  JSON. A flag the policy omits expects Docker's own 0; unparseable JSON or a non-numeric field is
- *  UNKNOWN (`undefined`), never drift.
+ *  JSON. An omitted flag expects Docker's 0; unparseable JSON or a non-numeric field is UNKNOWN.
  *
- *  memory.high is the one limit with a second owner. Once deploy/memory-high-tuner.sh has learned a
- *  value (a {@link LEARNED_MEMORY_HIGH_FLOOR} line), it sets the live memory.high at runtime and the
- *  annotation is only the value the container STARTED from. Any annotation at or above the policy's
- *  floor is then current: comparing it with the learned value would recycle the container back to
- *  policy after every tuner step, the two fighting forever. Below the floor (or absent) is still drift. */
+ *  memory.high has a second owner: once deploy/memory-high-tuner.sh learned a value (a
+ *  {@link LEARNED_MEMORY_HIGH_FLOOR} line) it sets the live value, so any annotation at or above the
+ *  policy's floor is current; otherwise each tuner step would recycle back to policy. W1-T18693: an
+ *  annotation below a grown policy is also current while {@link LIVE_MEMORY_HIGH} reads at or above it. */
 export function resourcePolicyDriftFrom(expectedArgs: string, hostConfigJson: string): ResourcePolicyDrift[] | undefined {
   const expected: Record<ResourcePolicyDrift["field"], number> = { Memory: 0, MemorySwap: 0, CpuShares: 0, MemoryReservation: 0, MemoryHigh: 0 };
   const highArg = `--annotation=${MEMORY_HIGH_ANNOTATION}=uint64 `;
   let learnedFloor: number | undefined;
+  let liveHigh: number | undefined;
   for (const arg of expectedArgs.split("\n")) {
     const m = /^--(memory|memory-swap|cpu-shares|memory-reservation)=(\d+)(m?)$/.exec(arg.trim());
     if (m) expected[POLICY_FIELD_BY_FLAG[m[1] as keyof typeof POLICY_FIELD_BY_FLAG]] = Number(m[2]) * (m[3] ? 1024 * 1024 : 1);
     if (arg.trim().startsWith(highArg) && /^\d+$/.test(arg.trim().slice(highArg.length))) expected.MemoryHigh = Number(arg.trim().slice(highArg.length));
     const floor = arg.trim().startsWith(LEARNED_MEMORY_HIGH_FLOOR) ? arg.trim().slice(LEARNED_MEMORY_HIGH_FLOOR.length) : "";
     if (/^\d+$/.test(floor) && Number(floor) > 0) learnedFloor = Number(floor);
+    const live = arg.trim().startsWith(LIVE_MEMORY_HIGH) ? arg.trim().slice(LIVE_MEMORY_HIGH.length) : "";
+    if (/^\d+$/.test(live)) liveHigh = Number(live);
   }
   let hostConfig: Record<string, unknown>;
   try {
@@ -200,8 +177,7 @@ export function resourcePolicyDriftFrom(expectedArgs: string, hostConfigJson: st
     if (typeof actual !== "number") return undefined;
     if (actual !== expected[field]) drift.push({ field, expected: expected[field], actual });
   }
-  // memory.high: Docker reports no annotations as null (a container created before the budget) —
-  // that is a real 0, drift against a policy that sets one. A value in another shape is UNKNOWN.
+  // memory.high: null annotations (a container older than the budget) are a real 0; another shape is UNKNOWN.
   const annotations = hostConfig?.Annotations;
   if (annotations !== undefined && annotations !== null && typeof annotations !== "object") return undefined;
   const raw = (annotations as Record<string, unknown> | null | undefined)?.[MEMORY_HIGH_ANNOTATION];
@@ -212,12 +188,14 @@ export function resourcePolicyDriftFrom(expectedArgs: string, hostConfigJson: st
     actualHigh = Number(m[1]);
   }
   const learnedCurrent = learnedFloor !== undefined && expected.MemoryHigh > 0 && actualHigh >= Math.min(learnedFloor, expected.MemoryHigh);
-  if (actualHigh !== expected.MemoryHigh && !learnedCurrent) drift.push({ field: "MemoryHigh", expected: expected.MemoryHigh, actual: actualHigh });
+  const grownLive = liveHigh !== undefined && actualHigh > 0 && actualHigh < expected.MemoryHigh
+    && liveHigh >= Math.min(learnedFloor ?? expected.MemoryHigh, expected.MemoryHigh);
+  if (actualHigh !== expected.MemoryHigh && !learnedCurrent && !grownLive) drift.push({ field: "MemoryHigh", expected: expected.MemoryHigh, actual: actualHigh });
   return drift;
 }
 
-/** W1-T4267: evaluate `role`'s policy through the sourced deploy/resource-policy.sh the launchers
- *  apply, and compare it with `container`'s live HostConfig. Any failure is UNKNOWN (`undefined`). */
+/** W1-T4267: compare `role`'s policy from deploy/resource-policy.sh with `container`'s live HostConfig.
+ *  Any failure is UNKNOWN (`undefined`). */
 export function readResourcePolicyDrift(
   exec: (cmd: string, args: string[]) => string,
   installPath: string,
@@ -230,7 +208,8 @@ export function readResourcePolicyDrift(
       "-c",
       'STATE_DIR="$4"; source "$1" || exit 2; if [ "$2" = serve ]; then resource_policy_serve_args; a=("${RESOURCE_POLICY_SERVE_ARGS[@]}"); ' +
         'else resource_policy_build_args "$3"; a=("${RESOURCE_POLICY_BUILD_ARGS[@]}"); fi; printf "%s\\n" "${a[@]}"; ' +
-        `if [ -n "\${RP_HIGH_LEARNED:-}" ] && [ -n "\${RP_HIGH_POLICY:-}" ]; then printf '${LEARNED_MEMORY_HIGH_FLOOR}%s\\n' "$((RP_HIGH_POLICY * 1024 * 1024))"; fi`,
+        `if [ -n "\${RP_HIGH_LEARNED:-}" ] && [ -n "\${RP_HIGH_POLICY:-}" ]; then printf '${LEARNED_MEMORY_HIGH_FLOOR}%s\\n' "$((RP_HIGH_POLICY * 1024 * 1024))"; fi; ` +
+        `if [ "$2" = serve ] && live="$(resource_policy_live_high "$3")"; then printf '${LIVE_MEMORY_HIGH}%s\\n' "$live"; fi`,
       "resource-policy",
       join(installPath, "deploy", "resource-policy.sh"),
       role,
@@ -321,10 +300,8 @@ export function readMountPlanDrift(
 export const IMAGE_RECYCLE_FAILURE_BACKOFF_MS = 60 * 60_000;
 
 // ── A REFUSED RECYCLE RETRIES WHEN ITS BLOCKERS SETTLE, AND WAITS AS LONG AS ITS LANES NEED (W1-T8138) ──
-// The fixed hour above was a clock: a drain refusal re-tried on it whether or not the lane that caused it
-// was still running, and the script's drain waited the same time for a fleet of 2-minute runs as for one
-// 90-minute run. Both bounds below are READ FROM DATA — the refusal's own blocker list, the ledger's rows,
-// the observed `implement.done` run lengths — and a case with no history says so (`no_history_fallback`).
+// The fixed hour above was a clock that ignored whether the refusing lane still ran. Both bounds below are
+// READ FROM DATA (the refusal's blockers, the ledger, `implement.done` run lengths); no history says so.
 
 /** One thing the drain was still waiting on when it refused, as the script's `recycle-blockers-json:` line names it. */
 export interface DrainBlocker {
@@ -348,8 +325,8 @@ export interface DrainRefusalRecord {
   blockers: DrainBlocker[];
 }
 
-/** Parse the script's `recycle-blockers-json:` line out of a refusal message. `undefined` = the refusal is
- *  not a drain refusal (no such line, unparseable, or an empty list), so today's back-off applies to it. */
+/** Parse the script's `recycle-blockers-json:` line out of a refusal message. `undefined` (no line, unparseable,
+ *  or empty) means not a drain refusal, so the hour's back-off applies. */
 export function parseDrainBlockers(message: string): DrainBlocker[] | undefined {
   const line = /^\s*recycle-blockers-json:\s*(\[.*\])\s*$/m.exec(message)?.[1];
   if (line === undefined) return undefined;
@@ -357,8 +334,7 @@ export function parseDrainBlockers(message: string): DrainBlocker[] | undefined 
   try {
     raw = JSON.parse(line);
   } catch (err) {
-    // A torn or hand-edited line names no blockers: the refusal is then NOT a drain refusal (the hour's
-    // back-off applies), which is the conservative direction — never a retry on evidence we could not read.
+    // A torn or hand-edited line names no blockers, so the hour's back-off applies: never retry on unread evidence.
     void err;
     return undefined;
   }
@@ -394,8 +370,8 @@ export interface DrainRefusalState {
   unsettled: DrainBlocker[];
 }
 
-/** The automatic recycle's hold after a recorded failure: a drain refusal holds while a named blocker is
- *  still unsettled and releases the moment none is; every other failure keeps the hour's back-off. */
+/** The automatic recycle's hold after a failure: a drain refusal holds while a named blocker is unsettled;
+ *  every other failure keeps the hour's back-off. */
 function failureHold(i: TriggerInputs): { hold: boolean; why: string } {
   if (i.drainRefusal !== undefined) {
     const hold = i.drainRefusal.unsettled.length > 0;
@@ -415,8 +391,7 @@ export const DRAIN_WAIT_GRANULARITY_S = 5;
 /** What the script waits when nothing supplies a wait; labelled `no_history_fallback` wherever it is used. */
 export const DRAIN_WAIT_FALLBACK_S = 3000;
 
-/** W1-T18169: the fewest measured fix rounds a fix lane is predicted from. Under it the {@link DRAIN_WAIT_QUANTILE} of
- *  the sample is only its longest round, so the lane keeps the prediction from builds. */
+/** W1-T18169: the fewest measured fix rounds a fix lane is predicted from; under it the quantile is just the max. */
 export const FIX_ROUND_MIN_SAMPLES = Math.ceil(1 / (1 - DRAIN_WAIT_QUANTILE));
 
 /** One in-flight lane as the supervisor reads it. */
@@ -424,8 +399,7 @@ export interface DrainWaitLane {
   runId: string;
   taskId?: string;
   ageS: number;
-  /** The quiet-worker watchdog's verdict on this lane (`worker.recycle_yield` decision): `ended` = it ended its
-   *  round, `end_failed` = it tried and the round did not end. Absent = never judged. */
+  /** The quiet-worker watchdog's `worker.recycle_yield` verdict: `ended` its round, or `end_failed`. Absent = unjudged. */
   judged?: "ended" | "end_failed";
 }
 
@@ -436,7 +410,7 @@ export interface DrainWaitLaneRead {
   judged?: "ended" | "end_failed";
   remaining_s: number;
   /** `ended`: not waited for. `conditioned_quantile`: the high quantile of runs at least this old, less its age.
-   *  `beyond_history`: older than every observed run, so nothing observed bounds it — the fallback applies. */
+   *  `beyond_history`: older than every observed run, so the fallback applies. */
   basis: "ended" | "conditioned_quantile" | "beyond_history";
   /** W1-T18169: the lane is a fix round, predicted from measured fix rounds. Absent = predicted from the runs given. */
   measured_from?: "fix_rounds";
@@ -454,8 +428,7 @@ function quantileOf(sorted: readonly number[], q: number): number {
   return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))]!;
 }
 
-/** W1-T18169: a fix round holds its branch under its own claim id (sweep.ts `fixRoundClaimId`), which ends in the PR
- *  number and the time of the claim in ms. */
+/** W1-T18169: a fix round's claim id (sweep.ts `fixRoundClaimId`) ends in the PR number and the claim time in ms. */
 const FIX_CLAIM_RUN_ID = /:fix-claim:\d+:(\d+)$/;
 
 /** Is this lane held by a fix round? */
@@ -463,8 +436,7 @@ export function fixRoundClaimLane(lane: Pick<DrainWaitLane, "runId">): boolean {
   return FIX_CLAIM_RUN_ID.test(lane.runId);
 }
 
-/** W1-T18169: how long each fix round whose worker ran held its lane, in ms: from its claim to its `fix.done` row.
- *  A lane's age counts from the claim too. */
+/** W1-T18169: each fix round's lane time in ms, from its claim to its `fix.done` row (lane ages count from the claim). */
 export function readFixRoundDurationsMs(rows: ReadonlyArray<Record<string, unknown>>): number[] {
   const out: number[] = [];
   for (const row of rows) {
@@ -475,11 +447,10 @@ export function readFixRoundDurationsMs(rows: ReadonlyArray<Record<string, unkno
   return out;
 }
 
-/** The drain wait the in-flight lanes need: over all lanes, the largest of each lane's expected remainder,
- *  where a lane's remainder is the {@link DRAIN_WAIT_QUANTILE} of the observed run lengths that were at least
- *  as old as the lane, less its age. A lane that ended its round is not waited for; one whose end failed is
- *  waited for like any other. No lane in flight reads as one that dispatches now (age 0).
- *  W1-T18169: a fix round's lane is read against `fixRoundsMs` once it holds {@link FIX_ROUND_MIN_SAMPLES} rounds. */
+/** The drain wait the in-flight lanes need: the largest lane remainder, each the {@link DRAIN_WAIT_QUANTILE} of
+ *  observed runs at least as old as the lane, less its age. An ended lane is not waited for; an end_failed one is.
+ *  No lane in flight reads as one dispatched now (age 0). W1-T18169: a fix round's lane uses `fixRoundsMs` once
+ *  it holds {@link FIX_ROUND_MIN_SAMPLES} rounds. */
 export function deriveDrainWait(
   durationsMs: readonly number[],
   lanes: readonly DrainWaitLane[],
@@ -516,8 +487,8 @@ export function deriveDrainWait(
   };
 }
 
-/** W1-T8138: a task's in-flight lock holder (`state/inflight/<task>.lock`), or null when absent or unshaped.
- *  Read locally rather than through inflight-lock.ts: this file is deploy logic and must not import run logic. */
+/** W1-T8138: a task's in-flight lock holder (`state/inflight/<task>.lock`), or null; read locally, as deploy
+ *  logic must not import run logic (inflight-lock.ts). */
 function readLockHolder(inflightDir: string, taskId: string): { run_id: string; startedAt: string } | null {
   try {
     const o = JSON.parse(readFileSync(join(inflightDir, `${taskId}.lock`), "utf8")) as { run_id?: unknown; startedAt?: unknown };
@@ -542,12 +513,11 @@ export function readImplementDurationsMs(ledgerText: string): number[] {
   return out;
 }
 
-/** W1-T12247: the seconds a recycle needs outside its wait when the ledger shows no recycle that replaced its
- *  container. The largest value on the core instance in the 7 days to 2026-11-11 was 759 s. */
+/** W1-T12247: a recycle's time outside its wait when the ledger has no replacing recycle (core max to 2026-11-11: 759 s). */
 const RECYCLE_REST_FALLBACK_S = 760;
 
-/** W1-T12247: the largest time, in seconds, that a recycle which replaced its container spent outside its wait:
- *  from its `recycle.invoked` row to its `recycle.ended` row, less `waited_s`. `undefined` = no such recycle. */
+/** W1-T12247: the largest time in seconds a replacing recycle spent outside its wait (`recycle.invoked` to
+ *  `recycle.ended`, less `waited_s`). `undefined` = no such recycle. */
 function readRecycleRestS(ledgerText: string): number | undefined {
   const invokedMs = new Map<string, number>();
   let rest: number | undefined;
@@ -573,9 +543,8 @@ function readRecycleRestS(ledgerText: string): number | undefined {
   return rest;
 }
 
-/** W1-T12247: does a recycle fit the time that the watchdog tick still allows its deploy step? It fits when its
- *  wait plus the time it needs outside the wait is no longer than the time left. With no end of the step (a run
- *  by hand, an older launcher, an unreadable value) the limit is unknown and the recycle runs as before. */
+/** W1-T12247: does a recycle's wait plus its time outside the wait fit what the tick leaves its deploy step?
+ *  With no known step end (a hand run, an older launcher) the limit is unknown and the recycle runs as before. */
 function recycleWaitFits(i: { waitS: number; stepEndsAtS: number | undefined; nowS: number; restS: number }): {
   fits: boolean;
   limit: "known" | "unknown";
@@ -590,8 +559,8 @@ function recycleWaitFits(i: { waitS: number; stepEndsAtS: number | undefined; no
   return { fits: i.waitS + i.restS <= left, limit: "known", ...inputs, step_ends_at_s: i.stepEndsAtS, step_left_s: left };
 }
 
-/** W1-T12294: how long a recycle may wait for a tick at which it fits: the longest observed run plus the time
- *  outside the wait. With no run history, the script's fallback wait stands in for the longest run. */
+/** W1-T12294: how long a recycle may wait for a tick it fits: the longest observed run (else the fallback wait)
+ *  plus the time outside the wait. */
 function fitDeferralBound(durationsMs: readonly number[], restS: number): {
   bound_s: number;
   bound_source: "observed" | "no_history_fallback";
@@ -600,8 +569,8 @@ function fitDeferralBound(durationsMs: readonly number[], restS: number): {
   return { bound_s: Math.ceil(Math.max(...durationsMs) / 1000) + restS, bound_source: "observed" };
 }
 
-/** W1-T12294: a recycle that does not fit its deploy step waits for a tick at which it fits; it is not a refusal.
- *  The throw is a plain Error; this map marks it, so only this file can make a deferral. */
+/** W1-T12294: a recycle that does not fit its deploy step waits for a tick it fits, not a refusal; this map marks
+ *  the plain Error, so only this file can make a deferral. */
 interface DeferredFit {
   since_ms: number;
   deferred_s: number;
@@ -620,9 +589,8 @@ function deferredFitError(message: string, fit: DeferredFit): Error {
   return err;
 }
 
-/** W1-T8138: which runs the ledger shows as finished or yielded, and what the quiet-worker watchdog judged.
- *  Settled = a `verdict` row, a `run.freshness_handoff` row, or an acted `worker.recycle_yield` row.
- *  Judged `end_failed` = a `worker.recycle_yield` whose round end failed (and no settling row followed). */
+/** W1-T8138: runs settled in the ledger (a `verdict`, `run.freshness_handoff` or acted `worker.recycle_yield`
+ *  row), and the watchdog's judgment; `end_failed` is a yield whose round end failed. */
 export function readRunSettlement(ledgerText: string): { settled: Set<string>; judged: Map<string, "ended" | "end_failed"> } {
   const settled = new Set<string>();
   const judged = new Map<string, "ended" | "end_failed">();
@@ -677,20 +645,15 @@ export function readDrainWaitLanes(stateDir: string, ledgerText: string, clock: 
 export interface Decision {
   deploy: boolean;
   reason: string;
-  /** Set ONLY on the `up-to-date` skip, from data rather than re-derived from `reason` text.
-   *  `true` iff the checkout matches origin/main AND liveness was OBSERVED alive — a request
-   *  satisfied by that state is safe to consume. Unobserved liveness leaves this `undefined`,
-   *  so a dead-or-stopped daemon's marker is never silently discarded; see runDeployCycle's
-   *  skip branch. */
+  /** Set ONLY on the `up-to-date` skip: `true` iff the checkout matches origin/main AND liveness was
+   *  OBSERVED alive, so the request is safe to consume. Unobserved liveness leaves it `undefined`,
+   *  so a dead daemon's marker is never discarded (see runDeployCycle's skip branch). */
   satisfied?: boolean;
-  /** W1-T3694 — present when the WATCHDOG TICK (`imageDriftOnly`) observed a stale-running
-   *  daemon (its boot sha behind the checkout) and, per W1-T3245's separation of actors,
-   *  deliberately did not restart on it. Named here as DATA — not only folded into `reason`'s
-   *  prose — so a caller (the ledger row, a future status row) can render it as a standing
-   *  blocker naming both shas without re-parsing text. */
+  /** W1-T3694: the watchdog tick (`imageDriftOnly`) saw a stale-running daemon and, per W1-T3245, did
+   *  not restart it. Carried as DATA so the ledger or a status row can name both shas without parsing. */
   blocker?: StaleRunningDaemonBlocker;
-  /** W1-T6249 — set ONLY on the tick's AUTOMATIC recycles (a published image, or create-time drift),
-   *  as data so runDeployCycle can hand a busy one to a self-draining backend without parsing text. */
+  /** W1-T6249: set ONLY on the tick's AUTOMATIC recycles (published image, create-time drift), so
+   *  runDeployCycle can hand a busy one to a self-draining backend. */
   recycle?: "image" | "create-drift";
 }
 
@@ -699,16 +662,14 @@ export interface StaleRunningDaemonBlocker {
   kind: "stale_running_daemon";
   /** The sha the DAEMON PROCESS actually booted on — {@link TriggerInputs.runningHead}. */
   runningHead: string;
-  /** origin/main's sha at comparison time — the checkout is already current with this; only the
-   *  daemon process is not. */
+  /** origin/main's sha at comparison time; the checkout is current with it, only the daemon process is not. */
   originMain: string;
   /** Why the tick did not act — names W1-T3245 so a reader is not left to guess. */
   note: string;
 }
 
-/** Same commit, tolerating a short-vs-full sha on either side — a format mismatch would read
- *  as STALE and restart the daemon every cycle, so the comparison is explicitly
- *  prefix-tolerant rather than left to luck. */
+/** Same commit, tolerating a short-vs-full sha on either side: a format mismatch would read as
+ *  STALE and restart the daemon every cycle. */
 export function sameCommit(a: string | undefined, b: string | undefined): boolean {
   if (!a || !b) return false;
   const x = a.trim().toLowerCase();
@@ -718,19 +679,14 @@ export function sameCommit(a: string | undefined, b: string | undefined): boolea
   return short.length >= 7 && long.startsWith(short);
 }
 
-/** The BAKED paths — the only files whose change can make a running image stale. Everything else
- *  under `src/`, `test/`, `plan/` and `scripts/` reaches the fleet through the bind mount the
- *  instant it merges, so counting ANY commit here would fire on tens of mounted-source merges a
- *  day and train an operator to ignore the signal. Mirrors `acr-build.yml`'s own `paths:` filter,
- *  which is what decides whether a new image is even built. */
+/** The BAKED paths, the only files whose change can make a running image stale; everything else reaches
+ *  the fleet through the bind mount at merge. Mirrors `acr-build.yml`'s `paths:` filter, which decides
+ *  whether a new image is built. */
 export { IMAGE_BAKED_PATHS };
 
-/** W1-T3732 — the instance registry's BASENAME. Its directory comes from
- *  `resolveRepoLayout(root).stateDir`, never an inline state-directory literal: `repo-layout.test.ts`
- *  ratchets how many non-test src files assume the house layout inline, and one more would be one
- *  more place a repo that overrides its layout silently reads the wrong file.
- *  `recycle-container.sh` resolves the SAME path from its own `${SCRIPT_DIR%/deploy}`, so the
- *  script and its only automated caller cannot disagree about which registry is in force. */
+/** W1-T3732: the instance registry's BASENAME. Its directory comes from `resolveRepoLayout(root).stateDir`,
+ *  never an inline state-directory literal (`repo-layout.test.ts` ratchets those). `recycle-container.sh`
+ *  resolves the SAME path, so the script and its only automated caller agree on the registry. */
 export const DAEMON_INSTANCE_REGISTRY_BASENAME = "daemon-instances.yaml";
 
 /** The registry on a given deploy checkout, resolved through the house layout. */
@@ -739,14 +695,11 @@ export function daemonInstanceRegistryPath(installPath: string): string {
 }
 
 /**
- * W1-T3732 — each declared instance mapped to the `state_dir` the registry records for it.
+ * W1-T3732: each declared instance mapped to the `state_dir` the registry records for it.
  *
- * DELIBERATELY NOT A YAML PARSER. It reads the two lines it needs out of the `instances:` block —
- * the instance name and its `state_dir` — exactly as `recycle-container.sh`'s own
- * `read_instance_registry` does with shell. A general parser would accept shapes the script
- * refuses, and the two must agree about what is declared or the supervisor names an instance the
- * script then rejects. Anything it cannot read is simply absent from the map: the caller treats an
- * empty map and an unreadable file identically (see {@link instanceForStateRoot}).
+ * DELIBERATELY NOT A YAML PARSER: it reads the instance name and `state_dir` exactly as
+ * `recycle-container.sh`'s `read_instance_registry` does, so the two agree about what is declared.
+ * Anything unreadable is absent; the caller treats an empty map like an unreadable file.
  */
 export function daemonInstanceStateDirs(text: string): Map<string, string> {
   return new Map([...daemonInstanceRows(text)].map(([name, row]) => [name, row.stateDir]));
@@ -759,20 +712,15 @@ export interface DaemonInstanceRow {
   containerName?: string;
   /** The `registry/name:tag` image the instance is recycled onto. */
   image?: string;
-  /**
-   * W1-T4527 — present when the row declares `primary:`; true only for `primary: true` on a row that
-   * is not `retired: true` (a retired row's `primary` is ignored).
-   */
+  /** W1-T4527: present when the row declares `primary:`; true only for `primary: true` on a row not `retired: true`. */
   primary?: boolean;
 }
 
-/** W1-T3733 — every declared instance's `state_dir`, `container_name`, `image` and `primary`, from one
+/** W1-T3733: every declared instance's `state_dir`, `container_name`, `image` and `primary`, from one
  *  pass. See {@link daemonInstanceStateDirs} for why this is not a YAML parser. */
 export function daemonInstanceRows(text: string): Map<string, DaemonInstanceRow> {
-  /** Every field seen per instance, ACCUMULATED REGARDLESS OF ORDER: the live registry writes
-   *  `container_name` BEFORE `state_dir`, and an earlier draft dropped the container whenever it
-   *  arrived first — a field-order dependency is exactly the silent widening a hand-rolled reader
-   *  invites. */
+  /** Fields seen per instance, accumulated in any order: the live registry writes `container_name`
+   *  before `state_dir`, and an earlier draft dropped it. */
   const seen = new Map<string, Partial<DaemonInstanceRow> & { retired?: boolean }>();
   let inInstances = false;
   let current: string | undefined;
@@ -783,8 +731,7 @@ export function daemonInstanceRows(text: string): Map<string, DaemonInstanceRow>
       continue;
     }
     if (!inInstances) continue;
-    // Any further top-level key ends the block — never read a sibling section's fields as an
-    // instance's, which is how a hand-rolled reader silently widens.
+    // Any further top-level key ends the block, so a sibling section's fields are never read as an instance's.
     if (/^\S/.test(raw)) break;
     const name = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(raw);
     if (name) {
@@ -805,8 +752,7 @@ export function daemonInstanceRows(text: string): Map<string, DaemonInstanceRow>
     const retired = /^ {4}retired:\s*(true|false)\s*$/.exec(raw);
     if (retired) row.retired = retired[1] === "true";
   }
-  // A row that never named a `state_dir` is an instance this deployment can never match, so it is
-  // dropped rather than carried with an empty directory that could compare equal to something.
+  // A row with no `state_dir` can never match this deployment, so it is dropped, not carried empty.
   const out = new Map<string, DaemonInstanceRow>();
   for (const [name, { stateDir, containerName, image, primary, retired }] of seen) {
     if (stateDir === undefined) continue;
@@ -826,25 +772,16 @@ function normalisedDir(dir: string): string {
 }
 
 /**
- * W1-T3732 — the instance whose recorded `state_dir` IS this deployment's state root.
- *
- * MATCHED ON THE STATE DIRECTORY, NOT THE CONTAINER NAME, and that is the whole safety argument:
- * W1-T3596 exists because the unscoped default recycled core against a state directory that was
- * not core's own. Two instances can be renamed onto one container; they cannot share one state
- * mount. `undefined` on no match AND on an ambiguous one — the caller then invokes the script
- * exactly as it does today, and the registry's refusal stands unchanged.
+ * W1-T3732: the instance whose recorded `state_dir` IS this deployment's state root. Matched on the
+ * state directory, not the container name (W1-T3596: two instances can share a container, never a
+ * state mount). `undefined` on no match or an ambiguous one, so the script is invoked as before.
  */
 /**
- * W1-T3733 — the container whose `/etc/rmd-build-sha` this deployment's image drift must be read
- * from. MEASURED 2026-09-17: `IMAGE_SHA_CONTAINER` was the literal `remudero-daemon` at its only
- * call site, so the site and console recycle ticks read CORE's image, saw its 0 baked-path commits
- * behind, and declined — while their own images sat 24 hours and one baked-path commit stale.
+ * W1-T3733: the container this deployment's image drift is read from. MEASURED 2026-09-17: the
+ * literal `remudero-daemon` made the site and console ticks read CORE's image while their own sat stale.
  *
- * Resolved through the SAME state-root match `--instance` uses, so one lookup answers both and
- * they cannot disagree about which daemon is being deployed. No match, no recorded
- * `container_name`, or an unreadable registry all fall back to {@link IMAGE_SHA_CONTAINER} — the
- * literal this replaces — so the core deployment is byte-for-byte unchanged and no fault can point
- * the read at nothing.
+ * Resolved through the SAME state-root match `--instance` uses. No match, no `container_name`, or an
+ * unreadable registry falls back to {@link IMAGE_SHA_CONTAINER}, so core is byte-for-byte unchanged.
  */
 export function imageShaContainerFor(registryText: string, stateRoot: string): string {
   const name = instanceForStateRoot(registryText, stateRoot);
@@ -864,12 +801,9 @@ export function instanceForStateRoot(registryText: string, stateRoot: string): s
 }
 
 /**
- * W1-T4527 — whether THIS deployment's instance is the registry's primary (the one that decides a
- * release), resolved through {@link instanceForStateRoot} — the same state-root match every other
- * per-instance lookup uses.
- *
- * `undefined` for an unreadable registry, no match, or an ambiguous one: the caller treats that as
- * "behave as today", never as "not primary". A matched instance that declares no `primary:` is `false`.
+ * W1-T4527: whether THIS deployment's instance is the registry's primary (the one that decides a
+ * release), via {@link instanceForStateRoot}. `undefined` (unreadable, no match, ambiguous) means
+ * "behave as today", never "not primary"; a matched instance with no `primary:` is `false`.
  */
 export function isPrimaryDeployment(registryText: string, stateRoot: string): boolean | undefined {
   const name = instanceForStateRoot(registryText, stateRoot);
@@ -878,27 +812,21 @@ export function isPrimaryDeployment(registryText: string, stateRoot: string): bo
   return row === undefined ? undefined : row.primary === true;
 }
 
-/** Where the image writes its own build sha. The SAME file `scripts/fleet-heartbeat.sh` reads to
- *  publish `image_build_sha` (W1-T496) — one path, so the beat and the deploy trigger can never
- *  disagree about which image is running. */
+/** Where the image writes its build sha: the file `scripts/fleet-heartbeat.sh` reads for `image_build_sha`
+ *  (W1-T496), so the beat and the deploy trigger agree on which image runs. */
 export const IMAGE_BUILD_SHA_PATH = "/etc/rmd-build-sha";
 
 /** The daemon container the image sha is read out of, matching the heartbeat's own default. */
 export const IMAGE_SHA_CONTAINER = "remudero-daemon";
 
 /**
- * W1-T3240 — how many BAKED-PATH commits `origin/main` has that the running image does not.
+ * W1-T3240: how many BAKED-PATH commits `origin/main` has that the running image does not; `> 0`
+ * means a merged image-only change is not running (MEASURED 2026-09-09: the `core.bare` repair).
  *
- * `> 0` means a merged change to a file that only reaches the fleet through an image rebuild is
- * published and not running. MEASURED 2026-09-09: exactly 1, and it was the `core.bare` repair
- * for that morning's 7h32m outage.
- *
- * RETURNS `undefined` FOR UNKNOWN, AND THE CALLER MUST NOT COERCE THAT TO ZERO. The image sha is
- * read via `docker exec <container> cat /etc/rmd-build-sha`, which fails precisely when the
- * container is down — the case this exists for. Unknown must leave the decision unchanged rather
- * than read as "current" (the silence being fixed) or "stale" (a restart storm against a host
- * that may be fine). `scripts/fleet-heartbeat.sh` already models this, recording an
- * `IMAGE_BUILD_SHA_SOURCE` naming why a read failed instead of blanking the field.
+ * RETURNS `undefined` FOR UNKNOWN, AND THE CALLER MUST NOT COERCE IT TO ZERO. The sha read
+ * (`docker exec <container> cat /etc/rmd-build-sha`) fails exactly when the container is down, and
+ * unknown must read neither "current" nor "stale" (a restart storm), as `scripts/fleet-heartbeat.sh`
+ * records `IMAGE_BUILD_SHA_SOURCE`.
  */
 export function bakedPathCommitsBehind(
   imageBuildSha: string | undefined,
@@ -929,9 +857,8 @@ function* bakedPathCommitsBehindSteps(
 export const IMAGE_DRIFT_SCOPED_STEP = "deploy.image_drift_scoped";
 
 /**
- * W1-T9094 — {@link bakedPathCommitsBehind} for `role`, ledgering `deploy.image_drift_scoped` whenever
- * the role's count differs from the full list's: the evidence for each recycle the scoping withheld.
- * `files` names the withheld baked paths those commits touched.
+ * W1-T9094: {@link bakedPathCommitsBehind} for `role`, ledgering `deploy.image_drift_scoped` when it
+ * differs from the full list's count, with `files` naming the withheld baked paths touched.
  */
 export function roleScopedBakedCommitsBehind(
   imageBuildSha: string | undefined,
@@ -973,17 +900,14 @@ function* roleScopedBakedCommitsBehindSteps(
 }
 
 /**
- * W1-T4061 — the ROOT lockfile, deliberately NOT in {@link IMAGE_BAKED_PATHS}: it changed 12
- * times in the 30 days to 2026-09-22, almost all unrelated dependency bumps, so watching the
- * whole file the way IMAGE_BAKED_PATHS does would rebuild and recycle about a dozen times a
- * month for nothing. Only a change to the pinned playwright-core version — the exact field
- * `deploy/Dockerfile` resolves PW_VERSION from (its REQ 15) — is real image drift.
+ * W1-T4061: the ROOT lockfile, deliberately NOT in {@link IMAGE_BAKED_PATHS}: it changed 12 times in
+ * 30 days, mostly unrelated bumps. Only the pinned playwright-core version, which `deploy/Dockerfile`
+ * resolves PW_VERSION from, is real image drift.
  */
 export const ROOT_LOCKFILE_PATH = "package-lock.json";
 
-/** W1-T10366: the recipe can fall back to full npm ci, so no dev/optional package is omitted.
- * Keep every parsed lock/manifest field conservatively; only object order and whitespace are
- * immaterial. Missing, old-format, malformed and incomplete inputs remain UNKNOWN. */
+/** W1-T10366: the recipe can fall back to a full clean install, so every lock/manifest field counts except
+ *  object order and whitespace. Missing, old-format, malformed and incomplete inputs remain UNKNOWN. */
 export function imageDependencyInputFingerprint(
   ref: string,
   runGit: (args: readonly string[]) => string,
@@ -1042,8 +966,8 @@ function* imageDependenciesCommitsBehindSteps(
   return before === undefined || after === undefined ? undefined : before === after ? 0 : 1;
 }
 
-/** First-parent push boundaries match the workflow's before/head pairs, including merge commits.
- * Never skip an unreadable newer input and misname an older commit as the current build input. */
+/** First-parent push boundaries match the workflow's before/head pairs, merges included. An unreadable
+ *  newer input is never skipped to misname an older commit as the build input. */
 export function newestImageDependencyInputSha(runGit: (args: readonly string[]) => string): string | undefined {
   return driveDeploySteps(newestImageDependencyInputShaSteps(runGit));
 }
@@ -1067,13 +991,11 @@ function* newestImageDependencyInputShaSteps(runGit: (args: readonly string[]) =
   }
 }
 
-/** The npm-lockfile key `deploy/Dockerfile` itself reads to pick the image's Chromium build, so
- *  the workflow guard and this drift check can never disagree about which field is authoritative. */
+/** The npm-lockfile key `deploy/Dockerfile` reads to pick Chromium, shared with the workflow guard. */
 const PLAYWRIGHT_CORE_LOCKFILE_KEY = "node_modules/playwright-core";
 
-/** Pulls the pinned playwright-core version out of a `package-lock.json`'s TEXT. Returns
- *  undefined for anything that does not parse as JSON or does not carry the key — never throws,
- *  so a caller can fail closed ("can't tell" -> "no drift") instead of crashing the trigger. */
+/** The pinned playwright-core version in a `package-lock.json`'s TEXT, or undefined when it does not parse
+ *  or lacks the key. Never throws, so a caller fails closed instead of crashing the trigger. */
 export function extractPlaywrightCoreVersion(lockfileText: string): string | undefined {
   try {
     const parsed = JSON.parse(lockfileText) as { packages?: Record<string, { version?: string }> };
@@ -1084,10 +1006,9 @@ export function extractPlaywrightCoreVersion(lockfileText: string): string | und
 }
 
 /**
- * True IFF the pinned playwright-core version differs between two `package-lock.json` texts —
- * the one change in that file W1-T4061 exists to catch. An unparseable or version-less lockfile
- * on EITHER side answers false: fail-closed against building on noise, the same "unknown never
- * reads as stale" rule {@link bakedPathCommitsBehind} keeps for the image sha it takes.
+ * True IFF the pinned playwright-core version differs between two `package-lock.json` texts (the
+ * change W1-T4061 catches). An unparseable or version-less side answers false: unknown never reads
+ * as stale, as in {@link bakedPathCommitsBehind}.
  */
 export function playwrightCoreVersionChanged(
   oldLockfileText: string | undefined,
@@ -1100,15 +1021,10 @@ export function playwrightCoreVersionChanged(
 }
 
 /**
- * W1-T4061 — how many playwright-core VERSION commits the image is behind, read off
- * {@link ROOT_LOCKFILE_PATH} rather than {@link IMAGE_BAKED_PATHS}. Compares the pinned version
- * at the running image's build sha against the version at `origin/main`: a version CHANGE counts
- * as one drift commit, an unrelated edit to the same file (a dependency bump the Playwright
- * pin never moved) counts as zero — so the recycle tick fires for a Playwright bump and for
- * nothing else in that file (the task's own falsifier).
- *
- * UNKNOWN (undefined) when either side cannot be read, never coerced to zero — the same contract
- * {@link bakedPathCommitsBehind} keeps.
+ * W1-T4061: how many playwright-core VERSION commits the image is behind, read off
+ * {@link ROOT_LOCKFILE_PATH}: a version change between the image's build sha and `origin/main` counts
+ * one, an unrelated edit to the file counts zero. UNKNOWN (undefined) when either side is unreadable,
+ * never coerced to zero.
  */
 export function playwrightCoreVersionCommitsBehind(
   imageBuildSha: string | undefined,
@@ -1127,16 +1043,13 @@ export function playwrightCoreVersionCommitsBehind(
   return playwrightCoreVersionChanged(oldLockfile, newLockfile) ? 1 : 0;
 }
 
-/** W1-T5367 — the npm-lockfile key acr-build.yml's image guard reads (W1-T5018) for the worker
- *  SDK the image's `/app` install bakes, so the guard and this drift check name the same field. */
+/** W1-T5367: the lockfile key acr-build.yml's image guard reads (W1-T5018) for the worker SDK baked into `/app`. */
 const WORKER_SDK_LOCKFILE_KEY = "node_modules/@anthropic-ai/claude-agent-sdk";
 
 /**
- * W1-T5367 — the worker SDK's resolved pin out of a `package-lock.json`'s TEXT, as the workflow
- * guard serialises it: `JSON.stringify([version, integrity])`. THREE outcomes, because a removed
- * entry is a change and an unreadable file is not: the pin string when the entry is present,
- * `null` when the lockfile parses but carries no such entry, and `undefined` when it does not
- * parse (UNKNOWN). Never throws.
+ * W1-T5367: the worker SDK's pin in a `package-lock.json`'s TEXT, serialised as the workflow guard does
+ * (`JSON.stringify([version, integrity])`). The pin when present, `null` when the lockfile has no such
+ * entry (a removal is a change), `undefined` when it does not parse (UNKNOWN). Never throws.
  */
 export function extractWorkerSdkPin(lockfileText: string): string | null | undefined {
   try {
@@ -1149,10 +1062,8 @@ export function extractWorkerSdkPin(lockfileText: string): string | null | undef
 }
 
 /**
- * W1-T5367 — true IFF the worker SDK's version+integrity differs between two `package-lock.json`
- * texts, counting an added or removed entry as a change exactly as acr-build.yml's guard does. An
- * unparseable or missing side answers false: the same fail-closed rule as
- * {@link playwrightCoreVersionChanged}.
+ * W1-T5367: true IFF the worker SDK's version+integrity differs between two lockfile texts, an added
+ * or removed entry included, as acr-build.yml's guard counts. An unparseable or missing side is false.
  */
 export function workerSdkChanged(oldLockfileText: string | undefined, newLockfileText: string | undefined): boolean {
   const oldPin = oldLockfileText === undefined ? undefined : extractWorkerSdkPin(oldLockfileText);
@@ -1162,10 +1073,8 @@ export function workerSdkChanged(oldLockfileText: string | undefined, newLockfil
 }
 
 /**
- * W1-T5367 — how many worker-SDK pin commits the image is behind, the sibling of
- * {@link playwrightCoreVersionCommitsBehind}: 1 when the pin at the image's build sha differs
- * from `origin/main`'s, 0 for unrelated lockfile churn, and UNKNOWN (undefined) when either side
- * cannot be read or parsed — never coerced to zero.
+ * W1-T5367: the sibling of {@link playwrightCoreVersionCommitsBehind} for the worker-SDK pin: 1 when it
+ * differs from `origin/main`'s, 0 for unrelated churn, UNKNOWN (undefined) when unreadable.
  */
 export function workerSdkCommitsBehind(
   imageBuildSha: string | undefined,
@@ -1186,12 +1095,9 @@ export function workerSdkCommitsBehind(
 }
 
 /**
- * W1-T4061 — the newest `origin/main` commit that actually MOVED the pinned playwright-core
- * version, walking {@link ROOT_LOCKFILE_PATH}'s own history newest-first rather than reading the
- * newest commit that merely TOUCHED the file (which is very often an unrelated bump that never
- * changed the pin, and would misname itself as "the" image input). Mirrors the walk
- * `acr-build.yml`'s own guard step does over the same two fields, so the sha this reports is
- * exactly the sha that workflow tags when it decides to build.
+ * W1-T4061: the newest `origin/main` commit that MOVED the playwright-core pin, walking the lockfile's
+ * history newest-first rather than taking the newest commit that merely touched it. Mirrors
+ * `acr-build.yml`'s guard walk, so this is exactly the sha that workflow tags when it builds.
  */
 export function newestPlaywrightVersionChangeSha(
   runGit: (args: readonly string[]) => string,
@@ -1201,9 +1107,8 @@ export function newestPlaywrightVersionChangeSha(
   );
 }
 
-/** The newest-first walk over {@link ROOT_LOCKFILE_PATH}'s history both readings above share:
- *  returns the first commit whose (parent, own) lockfile pair `moved` accepts. `before` is
- *  undefined for the commit that first added the file. */
+/** The newest-first walk over {@link ROOT_LOCKFILE_PATH}'s history: the first commit whose (parent, own)
+ *  lockfile pair `moved` accepts; `before` is undefined for the commit that added the file. */
 function newestLockfileChangeSha(
   runGit: (args: readonly string[]) => string,
   moved: (before: string | undefined, after: string) => boolean,
@@ -1236,41 +1141,27 @@ function newestLockfileChangeSha(
 }
 
 /**
- * Deploy IFF a trigger is present AND the fleet is not already running the checkout's code.
- * Either of two independent reasons suffices: BEHIND (fast-forward + restart) or RUNNING STALE
- * (checkout current, daemon not on it yet — restart only). Comparing the checkout alone used to
- * miss the second case and left a stale daemon running silently, indefinitely (2026-08-01). An
- * UNKNOWN running sha reads as STALE (fail-eager): costs at most one extra restart and
- * self-corrects once that restart records a sha.
+ * Deploy IFF a trigger is present AND the fleet is not already running the checkout's code: BEHIND
+ * (fast-forward + restart) or RUNNING STALE (checkout current, daemon not on it: restart only). An
+ * UNKNOWN running sha reads as STALE (fail-eager), costing at most one self-correcting restart.
  */
 // Why: docs/forensics/deployer.md#decidedeploytrigger
 export function decideDeployTrigger(i: TriggerInputs): Decision {
   const behind = !sameCommit(i.installHead, i.originMain);
   const runningStale = !sameCommit(i.runningHead, i.installHead);
-  // W1-T3240: the fourth quantity. `behind` and `runningStale` are BOTH read off the bind-mounted
-  // checkout, so both can read healthy — correctly — while the running image is months old. UNKNOWN
-  // (`undefined`) is deliberately NOT stale: an unreadable image sha means the container is down,
-  // which is the crash-loop case, and restarting on it would be a storm.
+  // W1-T3240: the fourth quantity; `behind` and `runningStale` both read the bind-mounted checkout. UNKNOWN is
+  // deliberately NOT stale: an unreadable image sha means the container is down, and restarting would storm.
   const imageStale = (i.imageBakedCommitsBehind ?? 0) > 0;
   const resourcePolicyDrift = i.resourcePolicyDrift ?? [];
-  // W1-T3245 — TWO DECISIONS, NOT ONE SCORE. `imageDriftOnly` is the WATCHDOG TICK's reading: it
-  // asks whether a RECYCLE is due and is deliberately blind to mount-side staleness, because that
-  // is a different event with a different cost and it is ALREADY HANDLED — the daemon's own
-  // freshness check exits 75 and the entrypoint re-fetches, tens of times a day, in seconds.
-  // Having the tick also act on `behind`/`runningStale` would put a second actor on the daemon's
-  // own job and race it. The operator's `rmd deploy` keeps today's full reading.
-  // W1-T4200: a PRESENT operator marker is that same operator's request, and the launcher passes
-  // `--image-drift-only` on every tick — so under the blind reading below the marker was never read
-  // and `rmd deploy` wrote a request only a hand-run deploy-run could act on. A marker widens the
-  // tick to the full reading (the guards after the decision are the same ones an unmarked full
-  // deploy has); no marker leaves the tick blind, exactly as before.
+  // W1-T3245: TWO DECISIONS. `imageDriftOnly` is the WATCHDOG TICK asking whether a RECYCLE is due, blind
+  // to mount staleness, which the daemon's own freshness exit (75) already handles; acting on it too would
+  // race the daemon. W1-T4200: a PRESENT operator marker widens the tick to the full reading, since the
+  // launcher passes `--image-drift-only` on every tick; with no marker the tick stays blind.
   const tickBlind = i.imageDriftOnly === true && !i.markerPresent;
   const restartReasons = tickBlind ? false : behind || runningStale;
-  // W1-T3694 — THE TICK'S OWN BLOCKER. `restartReasons` above DISCARDS `runningStale` whenever
-  // `imageDriftOnly` is true; that discard is correct (W1-T3245) but must not be reported as
-  // "up-to-date" below, which is what let a stale-running daemon read healthy for over an hour on
-  // 2026-09-16. `undefined` `runningHead` still reads STALE (fail-eager, per this function's own
-  // header) but there is no sha to name in a blocker, so that case is left to the reason text alone.
+  // W1-T3694: THE TICK'S OWN BLOCKER. The tick discards `runningStale` (correctly), but it must not read
+  // "up-to-date" (2026-09-16: a stale daemon read healthy for an hour). An `undefined` `runningHead`
+  // has no sha to name, so only the reason text covers it.
   const runningStaleIgnoredByTick = tickBlind && runningStale;
   const staleDaemonBlocker: StaleRunningDaemonBlocker | undefined =
     runningStaleIgnoredByTick && i.runningHead !== undefined
@@ -1284,9 +1175,8 @@ export function decideDeployTrigger(i: TriggerInputs): Decision {
         }
       : undefined;
   const alreadyFailed = i.lastFailedHead !== undefined && i.originMain === i.lastFailedHead;
-  // W1-T3245: in the tick's reading the REASON must name the image too. `behind` can be true while
-  // the tick is deliberately ignoring it, and reporting "install behind origin/main" for a recycle
-  // sends the reader to the checkout — which is exactly the misattribution W1-T3240 fixed.
+  // W1-T3245: the tick's REASON names the image too; "install behind origin/main" would send the
+  // reader to the checkout, the misattribution W1-T3240 fixed.
   const why = tickBlind
     ? `running image predates ${i.imageBakedCommitsBehind} baked-path commit(s) — a merged change to ` +
       `${IMAGE_BAKED_PATHS.join(" or ")} is published and not running (mount staleness is the daemon's own restart)`
@@ -1297,10 +1187,8 @@ export function decideDeployTrigger(i: TriggerInputs): Decision {
       : `running image predates ${i.imageBakedCommitsBehind} baked-path commit(s) — a merged change to ` +
         `${IMAGE_BAKED_PATHS.join(" or ")} is published and not running (install and daemon are current)`;
 
-  // Liveness is checked BEFORE the sha short-circuit: a dead daemon's last boot sha still
-  // equals the checkout, so that branch alone would report "running it" over a corpse. Restarts
-  // on liveness only when no STOP marker is set — unknown counts as SET (fail-safe), since
-  // relaunching into a live STOP refusal is a storm this repo has already paid for twice.
+  // Liveness is checked BEFORE the sha short-circuit, since a dead daemon's boot sha still matches.
+  // A liveness restart needs STOP to be known unset: relaunching into a STOP refusal is a storm.
   // Why: docs/forensics/deployer.md#decidedeploytrigger-liveness
   const stopUnknownOrSet = i.stopPresent !== false;
   if (i.daemonAlive === false && !stopUnknownOrSet) {
@@ -1330,9 +1218,8 @@ export function decideDeployTrigger(i: TriggerInputs): Decision {
     return { deploy: true, reason: createDrift.map((d) => `${d.recycle}: ${d.details.join(", ")}`).join("; "), recycle: "create-drift" };
   }
   if (!restartReasons && !imageStale) {
-    // W1-T3694: the tick computed `runningStale` and is deliberately ignoring it (W1-T3245) —
-    // that is NOT "up-to-date", it is a daemon known to be running old code. Name it, and never
-    // consume an operator's request over a fleet that is not actually current.
+    // W1-T3694: a running-stale daemon the tick ignores is NOT "up-to-date"; name it, and never
+    // consume an operator's request over a fleet that is not current.
     if (runningStaleIgnoredByTick) {
       return {
         deploy: false,
@@ -1347,9 +1234,7 @@ export function decideDeployTrigger(i: TriggerInputs): Decision {
         ...(staleDaemonBlocker ? { blocker: staleDaemonBlocker } : {}),
       };
     }
-    // Claim the daemon is running it only when liveness was actually OBSERVED — an unmeasured
-    // quantity is never reported "up-to-date" (W1-T3694): that word is reserved for the one case
-    // both the checkout AND the daemon's liveness were actually confirmed.
+    // "up-to-date" is reserved for an OBSERVED alive daemon on the current checkout (W1-T3694).
     return {
       deploy: false,
       reason:
@@ -1357,25 +1242,19 @@ export function decideDeployTrigger(i: TriggerInputs): Decision {
           ? "up-to-date (install HEAD == origin/main, daemon alive and running it)"
           : "daemon liveness not observed (install HEAD == origin/main) — cannot confirm the " +
             "running code is actually current",
-      // Only `daemonAlive === true` counts as OBSERVED — `false`/`undefined` both mean "not
-      // observed" (see the reason wording above) and must not consume a request out from under a
-      // fleet that might not even be running.
+      // Only `daemonAlive === true` is OBSERVED; otherwise a request is never consumed.
       satisfied: i.daemonAlive === true ? true : undefined,
     };
   }
-  // W1-T6282 — A PUBLISHED IMAGE PENDING ON THE TICK IS AN IMAGE RECYCLE on every path that deploys it,
-  // not only the default fleet's: core runs DEPLOY_AUTO, so its 2026-10-07T21:17:25Z decision carried no
-  // `recycle` and runDeployCycle idle-gated it on boot-settling instead of handing it to the drain.
+  // W1-T6282: a published image pending on the tick is an IMAGE RECYCLE on every path, DEPLOY_AUTO included
+  // (2026-10-07: core's lacked `recycle` and was idle-gated on boot-settling instead of drained).
   const pendingImage = i.imageDriftOnly === true && imageStale && i.imagePublished === true
     ? ({ recycle: "image" } as const)
     : {};
   if (i.markerPresent) return { deploy: true, reason: `operator marker present + ${why}`, ...pendingImage };
-  // IMAGE DRIFT RECYCLES ITSELF (operator ruling 2026-09-22: restarts that big changes need happen
-  // automatically). Mounted source already goes live through the daemon's own freshness restart, so
-  // the human gate below was holding back only the rarest and most necessary recycle. Still
-  // bounded: the watchdog tick only, the new image PUBLISHED, STOP respected (above), an hour's
-  // back-off after a failure, the idle gate and health check in runDeployCycle, and an opt-out.
-  // DEPLOY_AUTO keeps its own older path below; this is the default fleet's.
+  // IMAGE DRIFT RECYCLES ITSELF (operator ruling 2026-09-22), since mounted source already restarts itself.
+  // Bounded: the tick only, a PUBLISHED image, STOP respected, failure back-off, the idle gate and health
+  // check in runDeployCycle, and an opt-out. DEPLOY_AUTO keeps its own older path below.
   if (i.imageDriftOnly === true && imageStale && !i.autoMode && i.imageRecycleManual !== true) {
     if (stopUnknownOrSet) return { deploy: false, reason: `${why}, but STOP is set or unknown — no automatic recycle` };
     const image = i.newestBakedSha ? `the image for ${i.newestBakedSha.slice(0, 9)}` : "the new image";
@@ -1407,8 +1286,8 @@ export function decideDeployTrigger(i: TriggerInputs): Decision {
       reason: `${why} but ${i.autoRestartPressure.reason}`,
     };
   }
-  // W1-T4589: when image drift is the only staleness, auto mode waits for the build exactly like the
-  // default fleet above; recycling before publication restarts onto the old :latest image.
+  // W1-T4589: with image drift as the only staleness, auto mode waits for the build too; recycling
+  // earlier restarts onto the old :latest image.
   if (i.autoMode && imageStale && !restartReasons && i.imagePublished !== true) {
     return {
       deploy: false,
@@ -1426,24 +1305,19 @@ export interface IdleProbe {
   inflightLocks: number;
   /** `<name>.lock` files beside a run worktree (an active build). */
   worktreeLocks: number;
-  /** Which of the three probe reads FAILED, named — never folded into the counts above.
-   *  This repo's law: "a read failure degrades to UNKNOWN, never to zero" (`buildShellRoute`);
-   *  a probe that cannot see the daemon must not report it quiet. Optional — absent means every
-   *  read succeeded, so an existing {@link IdleProbe} literal is unaffected. */
+  /** Which probe reads FAILED, never folded into the counts: an unreadable read is UNKNOWN, never zero
+   *  (`buildShellRoute`). Absent means every read succeeded. */
   unreadable?: readonly string[];
   /** W1-T5764 — booted recently, no `sweep.pass` since. Optional: absent means not settling. */
   bootSettling?: boolean;
 }
 
 /**
- * The idle gap the manual deploy used: no worker mid-flight, no in-flight task. The
- * persistent drain loop staying alive is EXPECTED (the kickstart restarts it) — what
- * we must never interrupt is a WORKER or a claimed task.
+ * The idle gap the manual deploy used: no worker mid-flight, no in-flight task. The drain loop
+ * staying alive is EXPECTED (the kickstart restarts it).
  */
 export function daemonIsIdle(p: IdleProbe): boolean {
-  // UNKNOWN is not idle: deferring is bounded by DEPLOY_IDLE_DEFER_CEILING_MS, so an
-  // unreadable signal can never wedge the fleet — the alternative, an in-place restart, costs a
-  // SIGKILLed worker.
+  // UNKNOWN is not idle; deferral is bounded by DEPLOY_IDLE_DEFER_CEILING_MS, and the alternative costs a SIGKILLed worker.
   if (p.unreadable !== undefined && p.unreadable.length > 0) return false;
   if (p.bootSettling === true) return false;
   return p.workers === 0 && p.inflightLocks === 0 && p.worktreeLocks === 0;
@@ -1497,9 +1371,8 @@ export function readBootSettling(
   return { settling: nowMs - bootMs < backstopMs, unreadable: false };
 }
 
-/** Does this `pgrep` failure mean a TRUE zero (exit 1, no processes matched) rather than a read
- *  that produced no answer — the binary ABSENT (ENOENT/127) or one of pgrep's own fatal exits
- *  (2 = syntax, 3 = fatal)? Those must never be counted as zero workers. */
+/** Does this `pgrep` failure mean a TRUE zero (exit 1, nothing matched)? An absent binary (ENOENT/127)
+ *  or pgrep's fatal exits (2, 3) produced no answer and must never count as zero workers. */
 export function pgrepFailureMeansZero(e: unknown): boolean {
   return typeof e === "object" && e !== null && (e as { status?: unknown }).status === 1;
 }
@@ -1507,9 +1380,8 @@ export function pgrepFailureMeansZero(e: unknown): boolean {
 /** The worker command lines probeIdle counts — host `pgrep -f` and the container read alike. */
 const WORKER_PROCESS_PATTERN = "claude --output-format|codex exec";
 
-/** W1-T6260 — workers in ONE container's `docker top <c> -eo pid,ppid,args` table, each counted
- *  once: a match whose parent also matches (codex's musl binary under its node wrapper) is the
- *  same worker. `undefined` when no process row was read — a running container always has one. */
+/** W1-T6260: workers in ONE container's `docker top <c> -eo pid,ppid,args` table, a match under a matching
+ *  parent (codex's musl binary under its node wrapper) counted once. `undefined` when no row was read. */
 export function countContainerWorkers(top: string): number | undefined {
   const rows = top
     .split("\n")
@@ -1523,20 +1395,17 @@ export function countContainerWorkers(top: string): number | undefined {
   return matched.filter((m) => !pids.has(m[2])).length;
 }
 
-/** Does this `readdirSync` failure mean the directory genuinely holds no locks? ENOENT does — a
- *  directory never created holds none. EACCES, ENOTDIR, EIO and EMFILE do not: the directory may
- *  be full of locks nobody could count. */
+/** Does this `readdirSync` failure mean no locks? Only ENOENT; EACCES, ENOTDIR, EIO and EMFILE may hide
+ *  a directory full of locks. */
 export function lockReadFailureMeansZero(e: unknown): boolean {
   return typeof e === "object" && e !== null && (e as { code?: unknown }).code === "ENOENT";
 }
 
 /**
- * W1-T341 — the ceiling on how long the idle gate may defer a deploy. `daemonIsIdle` conjoins
- * GLOBAL fleet counters, so a common quiet window can become arbitrarily rare under enough
- * concurrent lanes; this bounds the wait rather than leaving it unbounded, at 30 minutes —
- * comfortably above a typical single-lane run. A forced deploy SIGKILLs whatever is still
- * running, survivable only because daemon.ts's crash-recovery pass re-dispatches any orphaned
- * run on every boot; this ceiling is correct only BECAUSE that path already exists.
+ * W1-T341: the ceiling on how long the idle gate may defer a deploy. `daemonIsIdle` conjoins GLOBAL
+ * counters, so a quiet window can grow arbitrarily rare; 30 minutes is above a typical run. A forced
+ * deploy SIGKILLs running work, survivable only because daemon.ts's crash recovery re-dispatches
+ * orphaned runs on every boot.
  */
 // Why: the sizing argument in full — docs/forensics/deployer.md#deploy_idle_defer_ceiling_ms
 export const DEPLOY_IDLE_DEFER_CEILING_MS = 30 * 60_000;
@@ -1548,15 +1417,13 @@ export interface IdleGateResult {
   proceed: boolean;
   /** `proceed && !idle`: the ceiling fired over a fleet that is still busy. */
   forced: boolean;
-  /** ms since this deferral began; 0 when nothing is tracked yet (a fresh deferral, or a
-   *  caller that never wired persistence — see {@link DeployDeps.deferredSince}). */
+  /** ms since this deferral began; 0 for a fresh deferral or an unwired {@link DeployDeps.deferredSince}. */
   waitedMs: number;
 }
 
-/** {@link daemonIsIdle} with a ceiling: `proceed: true` once idle, or once `waitedMs` reaches
- *  `ceilingMs` (`forced: true`). `deferredSinceMs === undefined` — including an unwired
- *  {@link DeployDeps.deferredSince} — reads as a fresh deferral (`waitedMs = 0`), so an
- *  unwired caller degrades to today's unbounded wait, never a surprise forced deploy. */
+/** {@link daemonIsIdle} with a ceiling: `proceed: true` once idle, or once `waitedMs` reaches `ceilingMs`
+ *  (`forced: true`). An undefined `deferredSinceMs` is a fresh deferral, so an unwired caller keeps the
+ *  unbounded wait, never a surprise forced deploy. */
 export function evaluateIdleGate(
   p: IdleProbe,
   deferredSinceMs: number | undefined,
@@ -1571,50 +1438,43 @@ export function evaluateIdleGate(
 }
 
 /**
- * ONE WAY THIS HOST MIGHT RESTART THE DAEMON — launchd's `launchctl kickstart -k` on macOS,
- * `deploy/recycle-container.sh` on the container fleet, or any future mechanism. Declared so
- * {@link selectRestartBackend} can pick between them WITHOUT ever reading `process.platform`
- * (W1-T3200 design (i)): what a host CAN DO decides, not what it calls itself.
+ * ONE WAY THIS HOST MIGHT RESTART THE DAEMON: `launchctl kickstart -k`, `deploy/recycle-container.sh`,
+ * or a future mechanism. {@link selectRestartBackend} picks by capability, never `process.platform`
+ * (W1-T3200 design (i)).
  */
 export interface RestartBackend {
   /** Stable, human-legible name for logs/alerts (e.g. "launchctl", "recycle-container"). */
   name: string;
-  /** Is this backend usable on THIS host, right now? MUST NOT throw — an unusable backend
-   *  probes false, it does not except; a throwing probe would wrongly abort selection over
-   *  every backend declared after it. */
+  /** Is this backend usable on THIS host now? MUST NOT throw: a throwing probe would abort selection
+   *  over every later backend. */
   probe: () => boolean;
-  /** What a restart via this backend would do, in words. Dry-run calls this — NEVER `restart()`
-   *  — on every registered backend, so dry-run means "describe, change nothing" identically
-   *  whichever backend would have been selected live (design (v)). */
+  /** What a restart would do, in words. Dry-run calls this, NEVER `restart()`, on every backend
+   *  (design (v)). */
   describe: () => string;
-  /** Perform the real restart. A script's own refusal (workers past the wait, a failed pull, an
-   *  image-id mismatch) THROWS; the caller reports it verbatim and never retries past it,
-   *  suppresses it, or falls back to a different backend or a bare `docker restart`
-   *  (design (iii)). `bootedImage` starts that local image instead of the newest published one. */
+  /** Perform the real restart. A script's refusal THROWS; the caller reports it verbatim and never retries,
+   *  suppresses it, or falls back to another backend or `docker restart` (design (iii)). `bootedImage`
+   *  starts that local image instead of the newest published one. */
   restart: (bootedImage?: string) => void;
   /** Keep the image the healthy daemon now runs, so that a later rollback can start it. Never throws. */
   keepBootedImage?: () => void;
   /** The image a rollback starts, or why there is none. Omitted where the checkout alone is the code (launchd). */
   rollbackImage?: () => { image: string } | { image?: undefined; reason: string };
-  /** W1-T6249 — the backend PAUSES dispatch and waits (bounded) for in-flight work itself, refusing
-   *  if it outlasts that wait. A busy automatic recycle is handed to it rather than idle-gated. */
+  /** W1-T6249: the backend PAUSES dispatch and waits (bounded) for in-flight work itself, so a busy
+   *  automatic recycle is handed to it rather than idle-gated. */
   drainsItself?: boolean;
 }
 
-/** The outcome of probing a set of {@link RestartBackend}s: which one (if any) is usable, and
- *  why — so an unsupported host can SAY SO on the surface an operator reads (design (ii))
- *  instead of declining invisibly, which is today's actual defect on a launchctl-less host. */
+/** The outcome of probing {@link RestartBackend}s: which one is usable and why, so an unsupported host
+ *  SAYS SO to the operator (design (ii)) instead of declining invisibly. */
 export interface RestartSelection {
   backend?: RestartBackend;
   reason: string;
 }
 
 /**
- * Pick the first backend that PROBES available, in declaration order — CAPABILITY decides,
- * never `process.platform` or any other host label (design (i); the falsifier explicitly refuses
- * a platform-string branch). No usable backend is itself a loud, reported outcome (design (ii)),
- * never a silent no-op: the caller logs/alerts `reason` and the cycle reports it as a refusal
- * rather than pretending nothing needed restarting.
+ * Pick the first backend that PROBES available, in declaration order: CAPABILITY decides, never a
+ * host label (design (i)). No usable backend is a loud, reported refusal (design (ii)), never a
+ * silent no-op.
  */
 export function selectRestartBackend(backends: readonly RestartBackend[]): RestartSelection {
   for (const backend of backends) {
@@ -1630,13 +1490,11 @@ export function selectRestartBackend(backends: readonly RestartBackend[]): Resta
   };
 }
 
-/** The three ways a deploy can fail and poison the auto-retry — a checkout-state problem the
- *  operator fixes locally, bad code that was rolled back, or a pull that landed with no usable
- *  way to restart onto it — never interchangeable. */
+/** The three ways a deploy can fail and poison the auto-retry, never interchangeable: a dirty checkout,
+ *  bad code rolled back, or a pull with no usable restart. */
 export type DeployFailureKind = "dirty-tree-conflict" | "health-check-rollback" | "restart-refused";
 
-/** Render a recorded failure kind for the skip line. An unrecorded kind is stated as unknown
- *  rather than assumed — assuming is exactly the defect this replaced. */
+/** Render a recorded failure kind for the skip line; an unrecorded kind is stated as unknown, never assumed. */
 export function describeFailureKind(kind: DeployFailureKind | undefined): string {
   if (kind === "dirty-tree-conflict") return "dirty-tree conflict — local files block the fast-forward";
   if (kind === "health-check-rollback") return "failed health-check";
@@ -1649,9 +1507,8 @@ export interface TreeFfInputs {
   dirtyFiles: string[];
   /** Paths the incoming fast-forward would change (git diff HEAD..origin/main). */
   incomingFiles: string[];
-  /** True when local `path` is BYTE-IDENTICAL to the incoming blob. Optional: omitted ⇒ nothing
-   *  is ever discardable, the pre-existing abort-on-any-overlap behaviour, so an unwired caller
-   *  cannot regress. */
+  /** True when local `path` is BYTE-IDENTICAL to the incoming blob. Omitted: nothing is discardable,
+   *  the old abort-on-any-overlap behaviour. */
   sameAsIncoming?: (path: string) => boolean;
 }
 
@@ -1659,18 +1516,14 @@ export interface TreeFfResult {
   ok: boolean;
   /** The locally-modified paths the ff would also touch AND whose content differs — a real conflict. */
   conflicting: string[];
-  /** Paths that overlap the incoming diff but whose local bytes ALREADY EQUAL what the ff would
-   *  write — lossless to discard, since the fast-forward reproduces them exactly. */
+  /** Overlapping paths whose local bytes already equal what the ff writes: lossless to discard. */
   discardable: string[];
 }
 
 /**
  * Fast-forward is safe IFF no locally-modified file is ALSO in the incoming diff with different
- * content; a genuinely divergent file aborts, never forced or reset. A file that is locally
- * modified but byte-identical to the incoming blob is discardable, never a conflict — this
- * closes a deadlock where the daemon's own exhaust blocked it from pulling the very commit that
- * contained that exhaust, sticking the install for ~2 hours (2026-08-02 —
- * docs/forensics/deployer.md#treeffsafe).
+ * content; a divergent file aborts, never forced or reset. A byte-identical one is discardable,
+ * which closed a ~2-hour deadlock on the daemon's own exhaust (2026-08-02).
  */
 // Why: docs/forensics/deployer.md#treeffsafe
 export function treeFfSafe(i: TreeFfInputs): TreeFfResult {
@@ -1690,15 +1543,14 @@ export function treeFfSafe(i: TreeFfInputs): TreeFfResult {
 export const BOOT_PROGRESS_STEPS = ["daemon.paths", "daemon.boot_held", "daemon.boot"] as const;
 export type BootProgressStep = (typeof BOOT_PROGRESS_STEPS)[number];
 
-/** BACKSTOP (W1-T5722): once a boot is OBSERVED in progress — a `daemon.paths` or
- *  `daemon.boot_held` row after the restart — the wait for `daemon.boot` extends to at least this.
- *  A 45 s window declared 8 of 15 kickstarts `unhealthy_rollback` at ~46 s, at least 3 of them on
- *  images that then booted (one boot held ~75 s). No progress row at all still fails at 45 s. */
+/** BACKSTOP (W1-T5722): once a `daemon.paths` or `daemon.boot_held` row shows a boot in progress, the
+ *  wait for `daemon.boot` extends to this (a 45 s window rolled back images that then booted, one
+ *  ~75 s). No progress row at all still fails at 45 s. */
 export const BOOT_IN_PROGRESS_WINDOW_MS = 180_000;
 
-/** BACKSTOP (W1-T18399): a container that Docker shows running since the kickstart, never restarted, is still in the work its
- *  entrypoint does before node writes a first row. On 2026-12-23, at a load of 55 on 8 cores, `daemon.boot` came 67 to 134 s
- *  after the old container stopped, and seven daemons that booted were rolled back at 45 s. Over twice the slowest of them. */
+/** BACKSTOP (W1-T18399): a container Docker shows running since the kickstart, never restarted, is still in its
+ *  entrypoint's pre-node work. On 2026-12-23 (load 55 on 8 cores) `daemon.boot` came 67 to 134 s after the old
+ *  container stopped, and seven booting daemons were rolled back at 45 s; this is over twice the slowest. */
 export const CONTAINER_STARTING_WINDOW_MS = 300_000;
 
 /** What Docker says about the container a recycle started; `unknown` when it could not be read. */
@@ -1733,10 +1585,8 @@ export interface HealthResult {
   reason: string;
 }
 
-/** Count `daemon.boot` ledger lines timestamped strictly after `sinceMs`. Extracted standalone
- *  (W1-T244) so a test can assert this reads IDENTICALLY across a ledger rotation — a
- *  false negative here once rolled back a healthy deploy by silently reading zero boots
- *  (docs/forensics/deployer.md#countledgerbootsafter). Absent ledger ⇒ 0. */
+/** Count `daemon.boot` ledger lines strictly after `sinceMs`; absent ledger ⇒ 0. Standalone (W1-T244) so a
+ *  test proves it reads identically across a rotation (docs/forensics/deployer.md#countledgerbootsafter). */
 export function countLedgerBootsAfter(ledgerPath: string, sinceMs: number): number {
   let n = 0;
   try {
@@ -1751,9 +1601,8 @@ export function countLedgerBootsAfter(ledgerPath: string, sinceMs: number): numb
   return n;
 }
 
-/** Scan for boot-progress rows ({@link BOOT_PROGRESS_STEPS}) timestamped strictly after `sinceMs`:
- *  the `daemon.boot` count (as {@link countLedgerBootsAfter}) and which of the three steps appeared
- *  at all. Matches the `step` field exactly, so `daemon.boot_held` is never read as a boot. */
+/** Boot-progress rows ({@link BOOT_PROGRESS_STEPS}) strictly after `sinceMs`: the `daemon.boot` count and
+ *  which steps appeared. Matches `step` exactly, so `daemon.boot_held` is never a boot. */
 export function readBootProgressAfter(ledgerPath: string, sinceMs: number): { boots: number; seen: BootProgressStep[] } {
   let boots = 0;
   const seen = new Set<BootProgressStep>();
@@ -1771,10 +1620,8 @@ export function readBootProgressAfter(ledgerPath: string, sinceMs: number): { bo
   return { boots, seen: BOOT_PROGRESS_STEPS.filter((s) => seen.has(s)) };
 }
 
-/** The `head_sha` on the MOST RECENT `daemon.boot` line — the sha the running daemon loaded at
- *  its boot. Scans forward and keeps the last hit (the ledger is append-only). `undefined` when
- *  no boot line carries one (a daemon that booted before this field shipped), which
- *  {@link decideDeployTrigger} treats as stale. */
+/** The `head_sha` on the MOST RECENT `daemon.boot` line, the sha the running daemon loaded. `undefined`
+ *  when no boot line carries one, which {@link decideDeployTrigger} treats as stale. */
 export function readLatestBootSha(ledgerPath: string): string | undefined {
   let sha: string | undefined;
   try {
@@ -1790,15 +1637,11 @@ export function readLatestBootSha(ledgerPath: string): string | undefined {
 }
 
 /**
- * The newest `daemon.boot` `head_sha` that is NOT `excludeSha` — the rollback target for
- * {@link runDeployCycle}. NEVER `installHead()`: self-sync.ts can fast-forward the checkout to
- * a broken head before this cycle runs, which is exactly what left seven consecutive rollbacks
- * resetting a broken head onto itself, 53 minutes down (2026-08-05 —
- * docs/forensics/deployer.md#readlastgoodbootsha). A boot line is the strongest evidence a sha
- * is runnable; `excludeSha` guards the failed sha having written one before dying. `undefined`
- * when nothing qualifies — callers MUST fall back to `installHead()`, never treat that as "roll
- * back to nothing". Reads the LIVE ledger only, so a boot older than the 15-minute
- * health-window retention can age out, degrading to `undefined`, never to a worse target.
+ * The newest `daemon.boot` `head_sha` that is NOT `excludeSha`: {@link runDeployCycle}'s rollback target.
+ * NEVER `installHead()`, which self-sync.ts may have moved to the broken head (2026-08-05: seven
+ * rollbacks onto itself, docs/forensics/deployer.md#readlastgoodbootsha). `excludeSha` guards a failed
+ * sha that wrote a boot line. `undefined` (nothing qualifies, or aged out of the live ledger) means
+ * callers MUST fall back to `installHead()`.
  */
 export function readLastGoodBootSha(ledgerPath: string, excludeSha?: string): string | undefined {
   let sha: string | undefined;
@@ -1826,13 +1669,12 @@ function short(sha: string): string {
   return sha.slice(0, 9);
 }
 
-/** Console-up poll: how many probes, and the gap between them. ~30s total — long enough for a
- *  normal tsx boot, short enough that a 120s supervisor cycle never overlaps itself. */
+/** Console-up poll: ~30 s total, enough for a tsx boot without a 120 s supervisor cycle overlapping itself. */
 const CONSOLE_UP_ATTEMPTS = 15;
 const CONSOLE_UP_DELAY_MS = 2000;
 
-/** The deploy tick's transient ref-lock retry budget. Keep this separate from the entrypoint's
- * boot budget: the tick is a bounded supervisor attempt, not an indefinite fetch loop. */
+/** The deploy tick's transient ref-lock retry budget, separate from the entrypoint's boot budget: the
+ *  tick is a bounded supervisor attempt. */
 const FETCH_LOCK_RETRY_MAX = 3;
 const FETCH_LOCK_RETRY_PAUSE_MS = 250;
 
@@ -1866,12 +1708,9 @@ export interface DeployDeps {
   discardLocal?: (path: string) => void;
   /** The sha the running daemon recorded at ITS boot; undefined if none has. */
   runningHead: () => string | undefined;
-  /** W1-T3240: how many BAKED-PATH commits the running IMAGE predates, via
-   *  {@link bakedPathCommitsBehind} over `/etc/rmd-build-sha`. {@link runningHead} above cannot
-   *  substitute for it — that one is read off the bind-mounted checkout and is current whenever
-   *  the checkout is. OPTIONAL: omitted leaves the decision byte-identical to before image drift
-   *  was consulted, which is what every pre-existing test does. `undefined` from a supplied
-   *  reader is UNKNOWN (the container is down — the crash-loop case), never "current". */
+  /** W1-T3240: how many BAKED-PATH commits the running IMAGE predates ({@link bakedPathCommitsBehind}
+   *  over `/etc/rmd-build-sha`); {@link runningHead} reads the checkout and cannot substitute. Omitted
+   *  leaves the decision as before image drift; `undefined` from a reader is UNKNOWN, never "current". */
   imageBakedCommitsBehind?: () => number | undefined;
   /** W1-T4267: compare policy arguments with Docker HostConfig. Undefined means UNKNOWN. */
   resourcePolicyDrift?: () => ResourcePolicyDrift[] | undefined;
@@ -1885,20 +1724,20 @@ export interface DeployDeps {
   serveHandoffInProgress?: () => boolean | undefined;
   /** Is remudero-serve running and not restarting? */
   serveHealthy?: () => boolean | undefined;
-  /** `deploy/serve-container.sh --replace`; throws when the launcher refuses or fails. W1-T8311: a fresh host
-   *  pressure refusal before the launcher's first destructive step RETURNS a {@link ServeReplaceHold}: the old
-   *  console is untouched, so it is a hold, never a failure. */
+  /** `deploy/serve-container.sh --replace`; throws when the launcher refuses or fails. W1-T8311: a host-pressure
+   *  refusal before the first destructive step RETURNS a {@link ServeReplaceHold}, a hold and never a failure. */
   replaceServe?: () => void | ServeReplaceHold;
+  /** W1-T18693: raise the running container's limits to `drift`'s expected values; throws when one does not take. */
+  growServe?: (drift: ResourcePolicyDrift[]) => void;
   servePolicyLastFailedAtMs?: () => number | undefined;
   recordServePolicyFailure?: (message: string, atMs: number) => void;
   clearServePolicyFailure?: () => void;
   /** The newest origin/main commit touching {@link IMAGE_BAKED_PATHS}. */
   newestBakedSha?: () => string | undefined;
-  /** Is an image CONTAINING that commit published (W1-T4809: tagged with it, or built from a
-   *  descendant of it)? `undefined` = could not tell. Asked only on drift. */
+  /** Is an image CONTAINING that commit published (W1-T4809: tagged with it or built from a descendant)?
+   *  `undefined` = could not tell. Asked only on drift. */
   imagePublished?: (sha: string) => boolean | undefined;
-  /** W1-T4809: is an acr-build run queued or in progress? `undefined` = could not tell, which
-   *  never licenses a dispatch. */
+  /** W1-T4809: is an acr-build run queued or in progress? `undefined` never licenses a dispatch. */
   imageBuildInFlight?: () => boolean | undefined;
   /** W1-T4809: dispatch `acr-build.yml` on main. Throws when it could not be dispatched. */
   dispatchImageBuild?: () => void;
@@ -1908,8 +1747,7 @@ export interface DeployDeps {
   lastFailedAtMs?: () => number | undefined;
   dirtyFiles: () => string[];
   incomingFiles: (from: string, to: string) => string[];
-  /** Each merged change whose daemon impact can contribute restart pressure. Optional only for
-   *  backwards-compatible tests/callers; realDeployDeps wires it. */
+  /** Each merged change whose daemon impact adds restart pressure; optional for older callers. */
   pendingChanges?: (from: string, to: string) => DeployWorthChange[];
   /** Persisted accumulator for scored-but-not-yet-restarted merged changes. */
   restartPressureState?: () => DeployRestartPressureState;
@@ -1925,19 +1763,14 @@ export interface DeployDeps {
   pullFf: () => void;
   /** git reset --hard <ref> — rollback only (recovery). */
   resetHard: (ref: string) => void;
-  /** The newest sha the daemon is OBSERVED to have booted on, excluding `excludeSha` — the
-   *  rollback target (wired to {@link readLastGoodBootSha}). Optional: omitted ⇒ the rollback
-   *  falls back to `installHead()`, the previous behaviour, never to no rollback at all. */
+  /** The newest sha the daemon is OBSERVED to have booted on, excluding `excludeSha` ({@link readLastGoodBootSha}).
+   *  Omitted: the rollback falls back to `installHead()`, never to no rollback. */
   lastGoodBootSha?: (excludeSha: string) => string | undefined;
   probeIdle: () => IdleProbe;
-  /** launchctl kickstart -k the daemon job. RETAINED as the fallback backend when
-   *  `restartBackends` below is omitted, and for direct callers/tests that already exercise it. */
+  /** launchctl kickstart -k the daemon job; the fallback backend when `restartBackends` is omitted. */
   kickstart: () => void;
-  /** OPTIONAL — the restart backends usable on THIS host, tried in probe order (see
-   *  {@link RestartBackend}, {@link selectRestartBackend}; W1-T3200). Omitted ⇒ a single
-   *  fallback backend wrapping `kickstart` above, unconditionally "available" — today's
-   *  launchctl-only behaviour, unchanged. Scoped to the DAEMON restart only: the console
-   *  kickstart below is a separate concern this task leaves untouched. */
+  /** OPTIONAL: the restart backends usable on THIS host, tried in probe order (W1-T3200). Omitted: one
+   *  always-available backend wrapping `kickstart`. Covers the DAEMON restart only, not the console. */
   restartBackends?: () => readonly RestartBackend[];
   /** Poll for boot health for the configured window; returns what was observed. */
   waitBootHealth: (sinceMs: number) => HealthInputs;
@@ -1946,15 +1779,12 @@ export interface DeployDeps {
   /** Consume the operator marker after a terminal outcome (success or rollback). */
   clearMarker: () => void;
   /** Retract the recorded failure (state/DEPLOY_FAILED + DEPLOY_LAST_FAILED) once a deploy is VERIFIED
-   *  healthy. Without it nothing ever unlinked the latch: core, console and site each carried a failure
-   *  days older than their newest `deploy.ok` (measured 2026-09-29). Optional for fake-dep callers. */
+   *  healthy; without it the latch outlived later `deploy.ok` rows by days (2026-09-29). */
   clearFailure?: (observedCurrentHead?: string) => void;
 
-  // ── PERSISTING REFUSAL (W1-T6062) ── a backend that refuses every recycle used to leave only
-  // state/DEPLOY_FAILED and an hourly `deploy.restart_refused` row (site and console, 2026-10-04 to
-  // 10-06). All OPTIONAL: an omitting caller keeps today's single marker and row, nothing more.
-  // ── W1-T8138 ── a drain refusal names its blockers, and the retry is driven by their settling. All OPTIONAL:
-  // an omitting caller keeps the hour's back-off for every failure.
+  // ── PERSISTING REFUSAL (W1-T6062) ── a backend refusing every recycle left only a marker and an hourly
+  // row (2026-10-04 to 10-06). W1-T8138: a drain refusal names its blockers, and their settling drives the
+  // retry. All OPTIONAL: an omitting caller keeps one marker and row, and the hour's back-off.
   /** The last drain refusal's blockers, persisted because each cycle is a fresh process. */
   drainRefusal?: () => DrainRefusalRecord | undefined;
   /** Store the drain refusal, or clear it with `undefined`. */
@@ -1973,38 +1803,31 @@ export interface DeployDeps {
   escalateRefusal?: (refusal: PersistingRefusal) => string | undefined;
   /** Close that issue once a recycle is VERIFIED healthy. */
   closeRefusalIssue?: (url: string, comment: string) => void;
-  /** A verified recycle ended a streak whose issue url this host never learned (it was spooled for
-   *  the daemon to post): drop the spooled escalation, or spool the close of the one it opened. */
+  /** A verified recycle ended a streak whose issue url was spooled for the daemon to post: drop the
+   *  spooled escalation, or spool the close of the one it opened. */
   withdrawRefusal?: (refusal: { instance: string; key: string }, comment: string) => void;
   /** The daemon instance this deployer serves, for naming the escalation. */
   refusalInstance?: () => string | undefined;
 
-  // ── DEFERRAL CEILING (W1-T341) ── each cycle is a fresh launchd one-shot with no in-memory
-  // continuity, so the idle-gate wait needs its own persisted clock. All three OPTIONAL: an
-  // omitting caller degrades to `waitedMs` always 0 (see {@link evaluateIdleGate}) — today's
-  // unbounded wait, never a surprise forced deploy.
+  // ── DEFERRAL CEILING (W1-T341) ── each cycle is a fresh one-shot, so the idle-gate wait needs a persisted
+  // clock. All OPTIONAL: an omitting caller keeps `waitedMs` 0, the unbounded wait ({@link evaluateIdleGate}).
   /** When this deploy attempt's deferral began, or `undefined` if none is tracked. */
   deferredSince?: () => number | undefined;
   /** Record the start of a new deferral (only called when none is tracked yet). */
   setDeferredSince?: (ms: number) => void;
-  /** Clear the deferral clock once it stops applying (no trigger, a conflict abort, or the
-   *  idle gate — genuinely or by ceiling — let the deploy proceed). */
+  /** Clear the deferral clock once it stops applying (no trigger, a conflict abort, or the gate let it proceed). */
   clearDeferredSince?: () => void;
 
-  // ── CONSOLE RESTART ── `rmd serve` loads its code once via tsx, so the running console
-  // keeps executing whatever was on disk when it last started until something restarts it —
-  // it once served stale code through two days of merges before an operator noticed
-  // (impl-BW/impl-BX — docs/forensics/deployer.md#deploydeps--the-console-restart-fields).
+  // ── CONSOLE RESTART ── `rmd serve` loads its code once via tsx, so it serves stale code until restarted
+  // (once for two days: docs/forensics/deployer.md#deploydeps--the-console-restart-fields).
   /** launchctl kickstart -k the CONSOLE job (same mechanism as `kickstart`, serve label). */
   kickstartConsole: () => void;
   /** The console job's current pid, for before/after evidence in the ledger. */
   consolePid: () => number | undefined;
-  /** Poll the configured port for a listener; true once the console is serving again. A
-   *  socket-listen probe needs no service token (impl-BZ rejected an authenticated check). */
+  /** Poll the configured port for a listener (no service token needed, impl-BZ); true once serving. */
   waitConsoleUp: () => boolean;
-  /** Operator-visible alert that does NOT write the failed-HEAD marker — deliberately separate
-   *  from {@link DeployDeps.alert}, which also poisons auto-retry. A console that fails to come
-   *  back must never freeze the pipeline for a sha the DAEMON deployed healthily. */
+  /** Operator-visible alert that does NOT write the failed-HEAD marker, unlike {@link DeployDeps.alert}:
+   *  a console failure must never freeze the pipeline for a sha the DAEMON deployed healthily. */
   alertConsoleOnly: (message: string) => void;
 }
 
@@ -2014,8 +1837,7 @@ export interface DeployOpts {
   /** W1-T3245: the watchdog tick's RECYCLE-only reading — see {@link TriggerInputs.imageDriftOnly}. */
   imageDriftOnly?: boolean;
   health?: HealthOpts;
-  /** Override {@link DEPLOY_IDLE_DEFER_CEILING_MS} (tests only; production always uses the
-   *  named default). */
+  /** Override {@link DEPLOY_IDLE_DEFER_CEILING_MS}; tests only. */
   idleDeferCeilingMs?: number;
 }
 
@@ -2031,19 +1853,15 @@ export interface DeployResult {
   consoleRestarted?: boolean;
   /** The console returned to listening within its window. `false` = loud failure, NOT a rollback. */
   consoleHealthy?: boolean;
-  /** W1-T3694 — carried through unchanged from {@link Decision.blocker} on a skip, so a caller
-   *  (the ledger row, `rmd deploy-run`'s own stdout) can render the standing state without
-   *  re-parsing `reason`'s prose. */
+  /** W1-T3694: {@link Decision.blocker} carried through on a skip, for the ledger row and `rmd deploy-run`. */
   blocker?: StaleRunningDaemonBlocker;
 }
 
 // ── A RECYCLE THAT KEEPS REFUSING IS ESCALATED (W1-T6062) ──────────────────────────────────────
-// Tiered, never one threshold: the first refusal keeps today's marker and `deploy.restart_refused`
-// row; a refusal recurring across consecutive ATTEMPTS (same instance, same reason — W1-T8138: an attempt,
-// not an hourly window, since a drain refusal now retries when its blockers settle) logs
-// `deploy.refusal_persisting`; once it has persisted REFUSAL_ESCALATE_AT attempts it opens ONE
-// needs-human issue per instance and reason and updates it while it persists. A VERIFIED recycle
-// closes it. FALSIFIER: test/a-recycle-that-keeps-refusing-is-escalated.test.ts.
+// Tiered: the first refusal keeps the marker and `deploy.restart_refused` row; one recurring across
+// consecutive ATTEMPTS (same instance and reason; W1-T8138) logs `deploy.refusal_persisting`; at
+// REFUSAL_ESCALATE_AT it opens ONE needs-human issue per instance and reason, closed by a VERIFIED
+// recycle. FALSIFIER: test/a-recycle-that-keeps-refusing-is-escalated.test.ts.
 
 /** Consecutive refused attempts at which the refusal is logged as persisting. */
 export const REFUSAL_PERSISTING_AT = 2;
@@ -2079,8 +1897,7 @@ export interface PersistingRefusal {
   backend: string;
 }
 
-/** Stable key for "the same refusal": digits and whitespace are normalised so a changing worker
- *  count or timestamp inside the message does not read as a different reason. */
+/** Stable key for "the same refusal": digits and whitespace are normalised so counts and timestamps do not differ. */
 export function refusalReasonKey(message: string): string {
   const reason = message.split(/\r?\n/).filter((line) => !/^\s*(smoke-output\||recycle-blockers-json:)/.test(line)).join("\n");
   const norm = reason.replace(/\d+/g, "#").replace(/\s+/g, " ").trim().toLowerCase();
@@ -2095,7 +1912,7 @@ export function refusalRemedyLine(message: string): string {
 }
 
 /** Record ONE refused recycle: count it, log it as persisting once it recurs, and escalate once it
- *  has persisted long enough. Never throws — an escalation fault must not break the cycle. */
+ *  persists. Never throws, so an escalation fault cannot break the cycle. */
 function recordRefusal(deps: DeployDeps, refusal: { toHead: string; backend: string; message: string }): void {
   if (!deps.setRefusalStreak) return;
   const nowMs = deps.now();
@@ -2210,13 +2027,10 @@ function retractRefusal(deps: DeployDeps, toHead: string, failedHead?: string): 
 }
 
 /**
- * Restart the console AFTER a deploy is verified healthy — ordering is the whole safety
- * argument: `assessBootHealth` never calls a deploy healthy before `daemon.boot` fires, and
- * that heartbeat only follows a finished install, so `node_modules` can't be mid-install under
- * a running service (a past crash-loop class) and a console can't be left on soon-to-be-rolled-
- * back code. A CONSOLE FAILURE NEVER ROLLS BACK MAIN — the daemon is already healthy on the new
- * code — so the operator gets NOISE instead: a loud alert that skips the failed-HEAD marker
- * (see {@link DeployDeps.alertConsoleOnly}).
+ * Restart the console AFTER a deploy is verified healthy: `daemon.boot` follows a finished install, so
+ * `node_modules` is never mid-install under it and it is never left on code about to roll back. A
+ * CONSOLE FAILURE NEVER ROLLS BACK MAIN (the daemon is healthy); it raises a loud alert that skips the
+ * failed-HEAD marker ({@link DeployDeps.alertConsoleOnly}).
  */
 // Why: docs/forensics/deployer.md#restartconsole
 export function restartConsole(deps: DeployDeps, toHead: string): { restarted: boolean; healthy: boolean } {
@@ -2244,9 +2058,8 @@ export function restartConsole(deps: DeployDeps, toHead: string): { restarted: b
   return { restarted: true, healthy: false };
 }
 
-/** Run ONE supervisor cycle. No-ops unless a trigger fires AND the daemon is idle; restarts
- *  only at a verified idle gap; self-heals a bad deploy via rollback. Never throws on a
- *  routine no-op. */
+/** Run ONE supervisor cycle: a no-op unless a trigger fires AND the daemon is idle; restarts only at a
+ *  verified idle gap and self-heals a bad deploy by rollback. Never throws on a routine no-op. */
 export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployResult {
   deps.fetch();
   const fromHead = deps.installHead();
@@ -2326,9 +2139,8 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
   const imageDrift = opts.imageDriftOnly === true && (imageBakedCommitsBehind ?? 0) > 0;
   const newestBakedSha = imageDrift ? deps.newestBakedSha?.() : undefined;
   const imagePublished = newestBakedSha ? deps.imagePublished?.(newestBakedSha) : undefined;
-  // W1-T4809: the registry ANSWERED that no image contains the baked change. A push event can be
-  // lost (two merges seconds apart), so nothing may be building it — dispatch the build once, and
-  // only while no acr-build run is queued or in progress (else every tick would dispatch again).
+  // W1-T4809: the registry ANSWERED that no image has the baked change, and a lost push event (two merges
+  // seconds apart) can leave nothing building it. Dispatch once, only while no acr-build run is queued or running.
   if (newestBakedSha && imagePublished === false && deps.dispatchImageBuild && deps.imageBuildInFlight?.() === false) {
     try {
       deps.dispatchImageBuild();
@@ -2341,8 +2153,8 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     }
   }
   const stopPresent = deps.stopPresent?.();
-  // W1-T8138: only a refusal whose own record names blockers (and only when something can read their state)
-  // leaves the hour's back-off. An unreadable blocker is unsettled — it holds the retry, never releases it.
+  // W1-T8138: only a refusal whose record names blockers, with a reader for them, leaves the hour's back-off.
+  // An unreadable blocker is unsettled and holds the retry.
   const drainRecord = deps.lastFailedKind?.() === "restart-refused" ? deps.drainRefusal?.() : undefined;
   const drainRefusal: DrainRefusalState | undefined =
     drainRecord && drainRecord.blockers.length > 0 && deps.blockerSettled
@@ -2362,9 +2174,7 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     daemonAlive: deps.daemonAlive?.(),
     stopPresent,
     runningHead,
-    // PRODUCER AND CONSUMER TOGETHER. A field the decision reads and nothing supplies is the
-    // #1066 shape this repo has paid for eleven times; `imageBuildSha` omitted yields `undefined`
-    // here, which reads UNKNOWN and changes nothing.
+    // PRODUCER AND CONSUMER TOGETHER (the #1066 shape): an omitted reader yields `undefined`, which is UNKNOWN.
     imageBakedCommitsBehind,
     resourcePolicyDrift,
     mountPlanDrift,
@@ -2377,10 +2187,8 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
   });
   if (!decision.deploy) {
     deps.clearDeferredSince?.(); // nothing being deferred — no active deploy attempt
-    // W1-T1239: the `up-to-date` skip is the one outcome no later tick revisits, so a request it
-    // satisfies must be CONSUMED here or it strands as a level trigger that pre-authorises the
-    // next deploy. Gated on `decision.satisfied` — DATA from decideDeployTrigger — rather than
-    // re-derived by matching `reason` text.
+    // W1-T1239: no later tick revisits the `up-to-date` skip, so a request it satisfies is CONSUMED here,
+    // gated on the `decision.satisfied` DATA rather than `reason` text.
     const request: "consumed" | "retained" | "none" = !markerWasPresent
       ? "none"
       : decision.satisfied
@@ -2391,8 +2199,7 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
       deps.clearFailure?.(fromHead);
       retractRefusal(deps, fromHead, lastFailedHead);
     }
-    // W1-T3694: the blocker rides the SAME skip row as `reason` — a stale-running daemon is
-    // legible off this one line, naming both shas, rather than requiring a second read.
+    // W1-T3694: the blocker rides the same skip row, naming both shas on one line.
     deps.log("deploy.skip", {
       reason: decision.reason,
       install: short(fromHead),
@@ -2416,20 +2223,15 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     deps.alert(msg, origin, "dirty-tree-conflict");
     return { deployed: false, reason: "dirty-tree-conflict", fromHead };
   }
-  // Lossless unblock: these overlap the incoming diff but already hold exactly the bytes the ff
-  // would write (see treeFfSafe). Logged by name so a silent discard is never mistaken for the
-  // force-reset this deliberately is not.
+  // Lossless unblock: these already hold the bytes the ff would write (treeFfSafe). Logged by name so
+  // the discard is never mistaken for a force-reset.
   if (tree.discardable.length > 0 && deps.discardLocal) {
     for (const f of tree.discardable) deps.discardLocal(f);
     deps.log("deploy.discarded_identical", { paths: tree.discardable, count: tree.discardable.length });
   }
 
-  // THE RESTART SEAM (W1-T3200): probed CAPABILITIES decide which backend restarts the daemon,
-  // never a hard-coded platform string — a host with launchctl uses it, a host with only the
-  // container scripts uses those, and either can be the sole backend a caller registers. Omitted
-  // ⇒ a single fallback wrapping `kickstart` below, unconditionally "available" — today's
-  // launchctl-only behaviour, unchanged (Rule 25: this supplies a second implementation of the
-  // existing seam, not a rewrite of every caller).
+  // THE RESTART SEAM (W1-T3200): probed CAPABILITIES pick the backend, never a platform string. Omitted:
+  // one always-available fallback wrapping `kickstart` (Rule 25: a second implementation of the seam).
   const restartBackends: readonly RestartBackend[] = deps.restartBackends?.() ?? [
     {
       name: "kickstart",
@@ -2439,18 +2241,16 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     },
   ];
 
-  // W1-T6249 — A BUSY AUTOMATIC RECYCLE IS HANDED TO A BACKEND THAT DRAINS ITSELF. recycle-container.sh
-  // pauses dispatch, then waits (bounded) for in-flight work and refuses past it; this gate only hopes
-  // for a gap, which on 2026-10-07 never came. Mount-side restarts and kickstart keep the gate below.
+  // W1-T6249: A BUSY AUTOMATIC RECYCLE IS HANDED TO A BACKEND THAT DRAINS ITSELF (recycle-container.sh pauses
+  // dispatch and waits, bounded); the idle gate only hopes for a gap, which on 2026-10-07 never came.
   const drainBackend = decision.recycle !== undefined ? selectRestartBackend(restartBackends).backend : undefined;
   const drainHandoff = drainBackend?.drainsItself === true;
   const handOff = (phase: string, fields: Record<string, unknown>): void => {
     deps.log("deploy.drain_handoff", { phase, recycle: decision.recycle, backend: drainBackend?.name, ...fields });
   };
 
-  // Idle gate, WITH A DEFERRAL CEILING (W1-T341): the pull is safe anytime, but hold if a task
-  // is in flight — unless the deferral has outlasted `ceilingMs`, in which case proceed anyway
-  // rather than defer indefinitely (see evaluateIdleGate).
+  // Idle gate WITH A DEFERRAL CEILING (W1-T341): hold while a task is in flight, unless the deferral
+  // has outlasted `ceilingMs` (see evaluateIdleGate).
   const probe1 = deps.probeIdle();
   const deferredSince1 = deps.deferredSince?.();
   const nowMs1 = deps.now();
@@ -2473,8 +2273,7 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     return { deployed: false, reason: "not-idle (task in flight) — retry next interval", fromHead };
   }
   if (gate1.forced) {
-    // Not a quiet fleet — the ceiling fired. The kickstart below will SIGKILL any in-flight
-    // worker; see DEPLOY_IDLE_DEFER_CEILING_MS's doc for why that is survivable.
+    // The ceiling fired: the kickstart will SIGKILL in-flight work (see DEPLOY_IDLE_DEFER_CEILING_MS).
     deps.log("deploy.idle_ceiling_forced", { phase: "pre-pull", ...gate1Fields });
   }
 
@@ -2482,9 +2281,8 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
   const toHead = deps.installHead();
   deps.log("deploy.pulled", { from: short(fromHead), to: short(toHead) });
 
-  // RE-CHECK idle in the same breath as the kickstart (poll-race mitigation): a task may have
-  // dispatched since the pre-pull check. The pull is already on disk but INERT, so aborting
-  // here is safe — retry next tick, on the same persisted clock.
+  // RE-CHECK idle right before the kickstart: a task may have dispatched since. The pull is INERT on disk,
+  // so aborting is safe; retry next tick on the same persisted clock.
   const probe2 = deps.probeIdle();
   const deferredSince2 = deps.deferredSince?.();
   const nowMs2 = deps.now();
@@ -2514,13 +2312,10 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     deps.log("deploy.idle_ceiling_forced", { phase: "pre-kickstart", ...gate2Fields });
   }
 
-  // W1-T380: a deferral episode ends ONLY on a cycle that actually restarts, so this branch
-  // keeps the persisted clock INTACT — clearing it here once let a forced dry-run reset the
-  // clock while the daemon sat stale for over an hour (docs/forensics/deployer.md#rundeploycycle--the-dry-run-deferral-bug).
+  // W1-T380: a deferral ends ONLY on a cycle that restarts, so dry-run keeps the persisted clock
+  // (docs/forensics/deployer.md#rundeploycycle--the-dry-run-deferral-bug).
   if (opts.dryRun) {
-    // DRY-RUN SURVIVES ON EVERY BACKEND (design (v)): `describe()` is read from EACH registered
-    // backend — `restart()` is called on NONE of them — so a dry run means the same thing
-    // whichever backend would have been selected live.
+    // DRY-RUN ON EVERY BACKEND (design (v)): `describe()` is read from each, `restart()` from none.
     deps.log("deploy.dry_run", {
       would_kickstart: true,
       to: short(toHead),
@@ -2530,18 +2325,14 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     return { deployed: false, reason: "dry-run (pulled; kickstart skipped)", fromHead, toHead };
   }
 
-  // Genuinely idle, or the ceiling carried it — and THIS cycle is restarting, so the episode
-  // ends. Kept ABOVE the restart call: a real cycle must clear unconditionally, or the clock
-  // never resets and every later tick forces a SIGKILL restart.
+  // THIS cycle restarts, so the episode ends. Cleared ABOVE the restart call, or the clock never
+  // resets and every later tick forces a SIGKILL restart.
   deps.clearDeferredSince?.();
 
   const selection = selectRestartBackend(restartBackends);
   if (!selection.backend) {
-    // NO USABLE BACKEND: refuse LOUDLY (design (ii)) rather than the silent decline this
-    // replaces — today, an absent launchctl just never restarts, indistinguishable from "nothing
-    // needed restarting". The pull already happened and is inert on disk; the marker is left in
-    // place (never consumed) so a later tick — on this host or once a backend becomes usable —
-    // retries automatically, exactly like the idle-gate deferrals above.
+    // NO USABLE BACKEND: refuse LOUDLY (design (ii)), never a silent decline. The pull is inert on disk
+    // and the marker is kept, so a later tick retries like the idle-gate deferrals.
     deps.log("deploy.no_restart_backend", { to: short(toHead), reason: selection.reason });
     deps.setDrainRefusal?.(undefined);
     deps.alert(`deploy of ${toHead} was pulled but could not be restarted: ${selection.reason}`, toHead, "restart-refused");
@@ -2554,10 +2345,8 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
   } catch (err) {
     const deferred = err instanceof Error ? deferredFits.get(err) : undefined;
     if (deferred) return deferRecycleForFit(deps, deferred, err as Error, fromHead, toHead);
-    // A BACKEND'S OWN REFUSAL IS AUTHORITATIVE AND NEVER SECOND-GUESSED (design (iii)) —
-    // recycle-container.sh refusing on workers past its wait, a failed pull, or an image-id
-    // mismatch throws exactly like this. Reported verbatim; never retried past, suppressed, or
-    // replaced by a different backend or a bare `docker restart`.
+    // A BACKEND'S OWN REFUSAL IS AUTHORITATIVE (design (iii)): reported verbatim, never retried past,
+    // suppressed, or replaced by another backend or a bare `docker restart`.
     const message = err instanceof Error ? err.message : String(err);
     const drainBlockers = parseDrainBlockers(message);
     deps.log("deploy.restart_refused", {
@@ -2566,8 +2355,8 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
       message,
       ...(drainBlockers ? { blockers: drainBlockers } : {}),
     });
-    // W1-T8138: the refusal's blocker list is what the next tick's retry is decided on; a refusal that names
-    // none (pull, smoke, health) clears a stale one and keeps the hour's back-off.
+    // W1-T8138: the next tick's retry is decided on this blocker list; a refusal naming none (pull, smoke,
+    // health) clears a stale one and keeps the hour's back-off.
     deps.setDrainRefusal?.(drainBlockers ? { atMs: deps.now(), toHead, blockers: drainBlockers } : undefined);
     deps.alert(`deploy of ${toHead} was pulled but ${selection.backend.name} refused the restart: ${message}`, toHead, "restart-refused");
     recordRefusal(deps, { toHead, backend: selection.backend.name, message });
@@ -2588,10 +2377,8 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     deps.setRestartPressureState?.(
       resetDeployRestartPressure(deps.restartPressureState?.() ?? { total: 0, scoredShas: [] }, deps.now()),
     );
-    // Restart the console ONLY here: the daemon is verified healthy, so no path can still roll
-    // this sha back (see restartConsole's doc). ONLY where the console is a launchd job: on the
-    // container fleet it is its own container, and a launchctl call there threw ENOENT after every
-    // healthy recycle (measured 2026-09-22T21:49:58Z, `deploy.ok` then `spawnSync launchctl ENOENT`).
+    // Restart the console ONLY here, once nothing can roll this sha back, and only under launchd: on the
+    // container fleet launchctl threw ENOENT after every healthy recycle (2026-09-22T21:49:58Z).
     if (selection.backend.name === "recycle-container") {
       deps.log("deploy.console_skipped", { to: short(toHead), reason: `no launchd console job under the ${selection.backend.name} backend` });
       return { deployed: true, reason: "deployed + healthy", fromHead, toHead, consoleRestarted: false };
@@ -2607,8 +2394,8 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     };
   }
 
-  // A restart starts the newest published image, which is the one that just failed. So without another image that
-  // booted, a rollback would only stop the daemon a second time: it is left as it is, and the operator is told.
+  // A restart starts the newest published image, the one that just failed; with no other booted image a
+  // rollback would only stop the daemon again, so it is left as it is and the operator is told.
   const booted = selection.backend.rollbackImage?.();
   const leftRunning = (why: string): DeployResult => {
     deps.log("deploy.unhealthy_left_running", {
@@ -2624,8 +2411,8 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
   };
   if (booted !== undefined && booted.image === undefined) return leftRunning(booted.reason);
 
-  // ROLLBACK — restore a head the daemon is OBSERVED to have booted on. NOT `fromHead`: it can
-  // itself already be the bad head (see {@link readLastGoodBootSha}); it is only the fallback.
+  // ROLLBACK to a head the daemon is OBSERVED to have booted on; `fromHead` may itself be the bad head
+  // ({@link readLastGoodBootSha}), so it is only the fallback.
   const bootedSha = deps.lastGoodBootSha?.(toHead);
   const rollbackTo = bootedSha ?? fromHead;
   deps.log("deploy.unhealthy_rollback", {
@@ -2634,17 +2421,13 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     rolling_back_to: short(rollbackTo),
     observed_rows: observedRows,
     ...(healthInputs.container === undefined ? {} : { container: healthInputs.container }),
-    // Distinguishes a rollback aimed by observed evidence from one that fell back to the install's
-    // own head — the latter is the shape that silently did nothing, so it must be legible in the
-    // ledger rather than inferred from two shas happening to match.
+    // Names a rollback that fell back to the install's own head, the shape that silently did nothing.
     anchor: bootedSha ? "booted" : "install-head",
     ...(booted === undefined ? {} : { image: booted.image }),
   });
   if (booted === undefined) deps.resetHard(rollbackTo);
-  // The SAME backend selected above, not the raw `kickstart` field — this host may have no
-  // launchctl at all, and the rollback restart must use whichever backend just proved itself
-  // usable (design (i)/(iii): capability decided once this cycle, and a script's earlier success
-  // is never second-guessed by falling back to a different mechanism here).
+  // The SAME backend selected above, not the raw `kickstart`: capability is decided once per cycle
+  // (design (i)/(iii)), and this host may have no launchctl.
   if (booted === undefined) selection.backend.restart();
   else {
     // The image first, the checkout after it: an older checkout's script may not know how to start a kept image.
@@ -2683,9 +2466,8 @@ export function deployLastFailedPath(stateRoot: string): string {
 export function deployFailedAlertPath(stateRoot: string): string {
   return join(stateRoot, "state", "DEPLOY_FAILED");
 }
-/** W1-T341: since when THIS deploy attempt has been deferred by the idle gate — the
- *  cross-cycle clock {@link evaluateIdleGate}'s ceiling measures against (each `deploy-run`
- *  cycle is a fresh launchd one-shot, so this cannot live in memory). */
+/** W1-T341: since when THIS attempt has been deferred by the idle gate, the cross-cycle clock
+ *  {@link evaluateIdleGate}'s ceiling measures (each `deploy-run` cycle is a fresh process). */
 export function deployIdleDeferredSincePath(stateRoot: string): string {
   return join(stateRoot, "state", "DEPLOY_IDLE_DEFERRED_SINCE");
 }
@@ -2727,45 +2509,36 @@ export interface RealDeployOpts {
   /** For `launchctl kickstart -k gui/<uid>/<label>`. */
   uid: number;
   ledgerPath: string;
-  /** OPTIONAL since impl-EP — omitted ⇒ {@link buildDeployLogger} against `ledgerPath`, which writes
-   *  to BOTH stdout and the ledger. Supplied only by tests that want to observe the calls. */
+  /** OPTIONAL since impl-EP: omitted ⇒ {@link buildDeployLogger} against `ledgerPath` (stdout AND the
+   *  ledger). Supplied by tests that observe the calls. */
   log?: (step: string, data?: Record<string, unknown>) => void;
-  /** Health window: total ms to watch the daemon after kickstart (default 45s; a boot observed in
-   *  progress extends it to at least {@link BOOT_IN_PROGRESS_WINDOW_MS}, W1-T5722). */
+  /** Health window after kickstart (default 45s), extended to {@link BOOT_IN_PROGRESS_WINDOW_MS} once a
+   *  boot is observed in progress (W1-T5722). */
   healthWindowMs?: number;
   /** Poll pace within the window (default 3s). */
   healthPollMs?: number;
   /** Injected blocking sleep (tests fake it; real = a busy-wait-free sleep). */
   sleep?: (ms: number) => void;
-  /** W1-T3732 — the daemon instance this deployment is for, passed to `recycle-container.sh` as
-   *  `--instance`. OMITTED ⇒ derived from the registry by matching {@link RealDeployOpts.stateRoot}
-   *  against each declared `state_dir` ({@link instanceForStateRoot}); still undefined ⇒ the script
-   *  is invoked exactly as before this field existed, and refuses exactly as it does today. */
+  /** W1-T3732: the daemon instance, passed to `recycle-container.sh` as `--instance`. Omitted ⇒ derived
+   *  via {@link instanceForStateRoot}; still undefined ⇒ the script is invoked as before. */
   instance?: string;
-  /** W1-T6062 — open or update the one needs-human issue for a persisting refusal; returns its url.
-   *  INJECTED, because importing escalate.ts here closes ten import cycles. OMITTED ⇒ the streak is
-   *  still counted and logged, but no issue is opened. */
+  /** W1-T6062: open or update the one needs-human issue for a persisting refusal; returns its url.
+   *  INJECTED (importing escalate.ts closes ten import cycles). Omitted ⇒ counted and logged, no issue. */
   escalateRefusal?: (refusal: PersistingRefusal) => string | undefined;
   /** W1-T6062 — close that issue with a citation once a recycle is verified healthy. */
   closeRefusalIssue?: (url: string, comment: string) => void;
   /** Withdraw a spooled refusal escalation once a recycle is verified healthy. */
   withdrawRefusal?: (refusal: { instance: string; key: string }, comment: string) => void;
-  /** W1-T18169 — the recent `fix.done` rows, archives included, read only while a fix round is in flight.
-   *  INJECTED, so the ledger memo stays out of the deploy logic's import closure. OMITTED ⇒ no fix round is measured. */
+  /** W1-T18169: the recent `fix.done` rows, archives included, read only while a fix round is in flight;
+   *  INJECTED to keep the ledger memo out of this import closure. Omitted ⇒ no fix round is measured. */
   readDrainRows?: () => ReadonlyArray<Record<string, unknown>>;
-  /** Injected subprocess runner (tests fake it; default = execFileSync, utf8, RAW — callers
-   *  trim, since `git status --porcelain`'s leading status column is significant). Throws on
-   *  a non-zero exit, like execFileSync — callers catch where that is expected (e.g. `pgrep`
-   *  with no matches). */
+  /** Injected subprocess runner (default execFileSync, utf8, RAW: `git status --porcelain`'s leading
+   *  column is significant, so callers trim). Throws on a non-zero exit, like execFileSync. */
   execFile?: (cmd: string, args: string[], options?: { env: NodeJS.ProcessEnv }) => string;
 }
 
-/** Resolve the deploy supervisor's ledger from the state root it is operating on.
- *
- * The caller's legacy `ledgerPath` is deliberately not consulted here: a supervisor can be
- * launched from a checkout whose default config points at another instance's state. A relative
- * or empty root is a refusal, never permission to fall back to that default; the state directory
- * may be created later by the ledger writer.
+/** Resolve the deploy supervisor's ledger from the state root it operates on, never the legacy
+ *  `ledgerPath`, which may point at another instance's state. A relative or empty root is refused.
  */
 export function deployLedgerPath(stateRoot: string): string {
   const validRoot =
@@ -2801,13 +2574,9 @@ function parseDeployRestartPressureState(raw: string): DeployRestartPressureStat
 }
 
 /**
- * The deploy cycle's logger — stdout AND the ledger (impl-EP). It used to write only to
- * `console.log`, so 107 dirty-tree aborts across 663 rotations left zero ledger rows and the
- * defect survived eleven days and six investigations
- * (docs/forensics/deployer.md#builddeploylogger). Not added to
- * `DECISION_RELEVANT_LEDGER_STEPS`: `deploy.*` is already retained through rotation by
- * ledger.ts's health-window prefix rule, the correct retention for an observability step.
- * Best-effort — a deploy must never fail because its own logging could not write.
+ * The deploy cycle's logger: stdout AND the ledger (impl-EP). Stdout alone hid 107 dirty-tree aborts
+ * for eleven days (docs/forensics/deployer.md#builddeploylogger). `deploy.*` is already kept through
+ * rotation by ledger.ts's health-window prefix rule. Best-effort: logging never fails a deploy.
  */
 export function buildDeployLogger(
   ledgerPath: string,
@@ -2827,11 +2596,9 @@ export function buildDeployLogger(
 }
 
 /**
- * Wire {@link runDeployCycle}'s side effects to the real world: every subprocess through one
- * injectable `execFile`, every file op via node:fs against `stateRoot` — so the whole adapter
- * is unit-testable without a real daemon/git/launchctl. Health after kickstart is judged by
- * watching the ledger for `daemon.boot` heartbeats newer than the kickstart instant: exactly
- * one is a clean boot, several means KeepAlive is restart-storming a broken daemon.
+ * Wire {@link runDeployCycle}'s side effects to the real world: subprocesses through one injectable
+ * `execFile`, file ops via node:fs against `stateRoot`. Health is judged by `daemon.boot` rows newer
+ * than the kickstart: one is a clean boot, several a KeepAlive restart storm.
  */
 /** W1-T4809: the workflow that builds the image, dispatched when a baked change has no build. */
 export const IMAGE_BUILD_WORKFLOW = "acr-build.yml";
@@ -2841,10 +2608,9 @@ const IMAGE_BUILD_ACTIVE_STATUSES: readonly string[] = ["queued", "in_progress",
 const IMAGE_TAG_SCAN_LIMIT = 10;
 
 /**
- * W1-T14360 — each pending commit's own `Remudero-Task:` lines, read from its body (`%b`, never the subject), anchored
- * to a whole line the way every other Remudero reader of the trailer is. Not git's `%(trailers)`: that parses only the
- * LAST paragraph, and a squash merge appends `Co-authored-by:` after the PR body, so it found the task on 39 of the last
- * 400 src/ or scripts/ commits on main where this read finds 381 (measured 2026-11-22).
+ * W1-T14360: each pending commit's `Remudero-Task:` lines, read from its body (`%b`) as whole lines. Not
+ * git's `%(trailers)`, which parses only the LAST paragraph and so misses a squash merge's trailer under
+ * `Co-authored-by:` (39 of 400 commits found, against 381 here, measured 2026-11-22).
  */
 const PENDING_COMMIT_TASKS_FORMAT = "--format=%x1e%H%x1f%b";
 const TASK_TRAILER_LINE = /^Remudero-Task:\s*(\S+)\s*$/gm;
@@ -2861,8 +2627,8 @@ export function parsePendingCommitTasks(text: string): Map<string, string[]> {
 }
 
 /**
- * Tags each change with the tasks its commit names. Commits never change, so a sha read once is not read again while
- * it stays pending. An unreadable log tags nothing: the minimum lifetime then holds as it would without the trailer.
+ * Tags each change with the tasks its commit names; a sha is read once while it stays pending. An
+ * unreadable log tags nothing, so the minimum lifetime holds as without the trailer.
  */
 export function pendingCommitTaskReader(git: (args: string[]) => Promise<string>) {
   let known = new Map<string, readonly string[] | undefined>();
@@ -2928,11 +2694,9 @@ export interface DeployFacts {
 }
 
 /**
- * W1-T9552: the fleet-state reconciler's deploy facts, awaited once per pass. Each fact is
- * `undefined` when its read fails, exactly as its getter answers. A throw from `newestBakedSha`
- * propagates (no rows can be built); any other throw is kept in `thrown` for replay, so the
- * reconciler still records that row's `reconcile.unreadable`. The reads are the ones the rows ask:
- * `imageBuildInFlight` only for an image the registry says is unpublished.
+ * W1-T9552: the fleet-state reconciler's deploy facts, awaited once per pass; a failed read is
+ * `undefined`. A `newestBakedSha` throw propagates; any other is kept in `thrown` so the reconciler
+ * records `reconcile.unreadable`. `imageBuildInFlight` is read only for an unpublished image.
  */
 export async function readDeployFactsAsync(sensors: DeployFactSensors): Promise<DeployFacts> {
   const facts: DeployFacts = { thrown: {} };
@@ -3050,11 +2814,9 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
   };
 
 
-  // ── THE RESTART SEAM'S TWO REAL BACKENDS (W1-T3200) ── selected by PROBED capability, never by
-  // `process.platform`: a host with launchctl uses it (today's only path, macOS); a host with only
-  // `deploy/recycle-container.sh` on its checkout and a docker client on PATH uses that instead
-  // (the fleet's only host, Linux, has no launchctl at all — see this module's file header). See
-  // {@link selectRestartBackend} for the probe-in-order selection itself.
+  // ── THE RESTART SEAM'S TWO REAL BACKENDS (W1-T3200) ── selected by PROBED capability, never
+  // `process.platform`: launchctl where it exists (macOS), else `deploy/recycle-container.sh` with a
+  // docker client on PATH (the Linux fleet host). See {@link selectRestartBackend}.
   const isBinaryAbsent = (err: unknown): boolean =>
     typeof err === "object" && err !== null && (err as { code?: unknown }).code === "ENOENT";
   const kickstartDaemon = () => {
@@ -3064,19 +2826,15 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
   };
   const launchctlBackend: RestartBackend = {
     name: "launchctl",
-    // Probes the BINARY, not this particular job: `launchctl list` (no label) runs cleanly on any
-    // macOS host regardless of whether THIS job happens to be loaded right now, so only ENOENT —
-    // the binary genuinely absent, as measured on this task's Linux fleet host — reads as
-    // unavailable. Any other failure still means launchctl ran, which is all "usable" asks here.
+    // Probes the BINARY, not this job: `launchctl list` runs on any macOS host, so only ENOENT (the
+    // binary absent, as on the Linux fleet host) reads as unavailable.
     probe: () => {
       if (selectedPacket !== undefined) return false;
       try {
         exec("launchctl", ["list"]);
         return true;
       } catch (err) {
-        // Anything OTHER than ENOENT still means launchctl RAN (a bad arg, a permission error,
-        // whatever it was) — "present but errored" and "present" coincide for this probe's only
-        // consumer, which asks nothing finer than usable/not; only genuine absence reads false.
+        // Anything OTHER than ENOENT means launchctl RAN, and usable/not is all this probe answers.
         return !isBinaryAbsent(err);
       }
     },
@@ -3084,11 +2842,9 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
     restart: kickstartDaemon,
   };
   const recycleContainerScript = join(o.installPath, "deploy", "recycle-container.sh");
-  // W1-T3732: resolved ONCE per deps object, from the registry on the checkout being deployed.
-  // An unreadable or absent registry is NOT a match — it leaves `recycleInstance` undefined and the
-  // invocation byte-identical to before this task, which is the fail-closed direction: a fault must
-  // never select a daemon, and must never restore the unscoped default the registry exists to forbid.
-  // W1-T3733: read ONCE, and reused for both the `--instance` flag and the image-sha container.
+  // W1-T3732: resolved ONCE per deps object from the deployed checkout's registry, and reused (W1-T3733)
+  // for `--instance` and the image-sha container. Unreadable or absent is NOT a match: the invocation
+  // stays as before, so a fault never selects a daemon or restores the unscoped default.
   const registryText = (() => {
     if (selectedText !== undefined) return selectedText;
     try {
@@ -3107,8 +2863,7 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       try {
         return registryText === undefined ? undefined : instanceForStateRoot(registryText, o.stateRoot);
       } catch {
-        // An absent or unreadable registry does not name an instance; preserve the script's
-        // fail-closed unscoped refusal instead of inferring one from unrelated host state.
+        // An absent or unreadable registry names no instance; keep the script's fail-closed unscoped refusal.
         return undefined;
       }
     })();
@@ -3125,8 +2880,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       return undefined; // absent or unreadable: no deferral yet, so this tick starts one
     }
   };
-  /** W1-T18169: every measured fix round. A failed read is no sample, so the lane keeps the prediction from builds and
-   *  the derived-wait row names the error. */
+  /** W1-T18169: every measured fix round. A failed read is no sample: the lane keeps the build-based prediction
+   *  and the derived-wait row names the error. */
   const readFixRounds = (): { durationsMs: number[]; error?: string } => {
     try {
       return { durationsMs: readFixRoundDurationsMs(o.readDrainRows?.() ?? []) };
@@ -3164,9 +2919,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       return undefined; // unreadable ledger or lock dir: the script's labelled fallback applies
     }
   };
-  // The record of the last image that booted IS a container made from it that never starts: Docker keeps every image
-  // a container uses, so no image prune removes it, and the record cannot name an image that is gone. Its label
-  // keeps it through deploy/host-update.sh's container prune. While the daemon runs that image it takes no extra disk.
+  // The last booted image is recorded as a never-started container made from it: Docker keeps an image a
+  // container uses, so no prune removes it, and its label survives deploy/host-update.sh's container prune.
   const keptName = `${imageShaContainer}-last-booted`;
   const imageOf = (container: string): string | undefined => {
     try {
@@ -3194,10 +2948,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
     name: "recycle-container",
     // Section 5 of the script: PAUSE, then a bounded wait for in-flight workers, refusing past it.
     drainsItself: true,
-    // Usable only when the SCRIPT is on this checkout AND a docker client is on PATH — everything
-    // past that is the script's own authority (design (iii)): a daemon it cannot reach, a failed
-    // pull, an image-id mismatch all surface as ITS OWN refusal (a thrown, non-zero exit), never
-    // second-guessed here.
+    // Usable when the SCRIPT is on this checkout AND a docker client is on PATH; everything past that is
+    // the script's own refusal (design (iii)), never second-guessed here.
     probe: () => {
       if (!existsSync(recycleContainerScript)) return false;
       try {
@@ -3220,12 +2972,9 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       if (selectedPacket !== undefined && trustedInstanceRegistryLaunchPacket(selectedInstance) !== selectedPacket) {
         throw new InstanceRegistryRuntimeError("revision_changed");
       }
-      // W1-T3732 — NAME THE INSTANCE. `recycle-container.sh` REFUSES an unscoped invocation whenever
-      // the registry declares instances (W1-T3596), and this call site passed nothing — so every
-      // automated restart on this fleet was a refusal. MEASURED 2026-09-17T13:07:36Z:
-      // `deploy.restart_refused`, "Declared: core site console", after the image had already been
-      // pulled. An unresolved instance still invokes the script bare, so the refusal stands wherever
-      // there is no answer rather than being replaced by a guess.
+      // W1-T3732: NAME THE INSTANCE. The script REFUSES an unscoped invocation when the registry declares
+      // instances (W1-T3596), which made every automated restart a refusal (2026-09-17T13:07:36Z). An
+      // unresolved instance still invokes it bare, so the refusal stands rather than a guess.
       const script = [recycleContainerScript, ...(recycleInstance ? ["--instance", recycleInstance] : []),
         ...(bootedImage === undefined ? [] : ["--local-image", bootedImage])];
       const options = { env: { ...process.env, RMD_RECYCLE_CALLER: "deploy-tick" } };
@@ -3239,12 +2988,12 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
           throw new InstanceRegistryRuntimeError("launcher_failed");
         }
       };
-      // W1-T8138: the drain wait comes from the lanes in flight, not a constant. With no run history to read
-      // (or an operator's own RMD_RECYCLE_WAIT_S) the script keeps its labelled fallback.
+      // W1-T8138: the drain wait comes from the lanes in flight; with no run history (or an operator's
+      // RMD_RECYCLE_WAIT_S) the script keeps its labelled fallback.
       const derived = deriveWaitFromState();
       const useDerived = derived !== undefined && derived.source !== "no_history_fallback";
-      // W1-T12247: a recycle that cannot end before the tick ends its deploy step is not started, so it
-      // pauses nothing. With no run in flight the script waits for nothing, so no wait is counted.
+      // W1-T12247: a recycle that cannot end within the tick's deploy step is not started and pauses nothing.
+      // With no run in flight the script waits for nothing, so no wait is counted.
       const ownWait = process.env.RMD_RECYCLE_WAIT_S ?? "";
       const stepEndsAt = process.env.RMD_DEPLOY_STEP_ENDS_AT ?? "";
       const waitS = /^\d+$/.test(ownWait) ? Number(ownWait) : useDerived ? derived.waitS : DRAIN_WAIT_FALLBACK_S;
@@ -3294,8 +3043,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         );
       }
       if (useDerived) {
-        // The derived wait is a DEFAULT: a RMD_RECYCLE_WAIT_S already in the supervisor's environment (an
-        // operator's explicit choice) wins, decided by the shell so this file reads no environment itself.
+        // The derived wait is a DEFAULT: an operator's RMD_RECYCLE_WAIT_S wins, decided by the shell so this
+        // file reads no environment itself.
         runScript(["-c", 'export RMD_RECYCLE_WAIT_S="${RMD_RECYCLE_WAIT_S:-$1}"; shift; exec bash "$@"', "recycle-wait", String(derived.waitS), ...script]);
         return;
       }
@@ -3328,17 +3077,10 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         return undefined; // absent/legacy/corrupt ⇒ "reason not recorded", never a guess
       }
     },
-    // Byte-identity via BLOB SHA, compared through the injected `git` helper.
-    //
-    // Two rejected alternatives, both unsafe here. Comparing decoded strings can false-MATCH on
-    // binary content, because invalid UTF-8 collapses to U+FFFD and two different blobs can decode
-    // alike — and a false match discards a file that actually differs. `git diff --quiet <ref> --
-    // <path>` is worse: it ignores UNTRACKED files entirely, so it reports "no difference" for
-    // precisely the alert-intake exhaust this fix exists to handle. Hashing the working file
-    // covers tracked and untracked identically, and git's hash is byte-exact.
-    //
-    // ANY failure (path absent from the ref, unreadable file, git error) answers false, so the
-    // conservative abort remains the default and only a positive match can unblock a deploy.
+    // Byte-identity via BLOB SHA through the injected `git` helper. Decoded strings can false-MATCH binary
+    // content (invalid UTF-8 collapses to U+FFFD), and `git diff --quiet` ignores UNTRACKED files, the very
+    // exhaust this handles; hashing the working file covers both exactly. ANY failure answers false, so
+    // only a positive match can unblock a deploy.
     sameAsIncoming: (path, ref) => {
       try {
         const local = git(["hash-object", "--", path]).trim();
@@ -3348,9 +3090,7 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         return false;
       }
     },
-    // Tracked ⇒ restore from HEAD (leaves a clean path the ff can advance); untracked ⇒ remove.
-    // Never `reset --hard`: this touches ONLY paths already proven byte-identical to the incoming
-    // blob, one at a time.
+    // Tracked ⇒ restore from HEAD; untracked ⇒ remove. Never `reset --hard`: only paths proven byte-identical, one at a time.
     discardLocal: (path) => {
       const tracked = (() => {
         try {
@@ -3364,11 +3104,9 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       else unlinkSync(join(o.installPath, path));
     },
     runningHead: () => readLatestBootSha(ledgerPath),
-    // W1-T3240 — THE PRODUCER, shipped with its consumer. `/etc/rmd-build-sha` is written into
-    // the image at build time and is the ONLY sha on this host not read off the bind mount,
-    // which is why `runningHead` above cannot stand in for it. Read through `docker exec`,
-    // exactly as scripts/fleet-heartbeat.sh already does to publish `image_build_sha` (W1-T496);
-    // a failure there means the container is down, and that becomes UNKNOWN, never a restart.
+    // W1-T3240: THE PRODUCER, shipped with its consumer. `/etc/rmd-build-sha` is baked at build time, the only
+    // sha here not read off the bind mount; read via `docker exec` like scripts/fleet-heartbeat.sh (W1-T496).
+    // A failure means the container is down: UNKNOWN, never a restart.
     imageBakedCommitsBehind: () => drive((function* (): DeploySteps<number | undefined> {
       let sha: string | undefined;
       try {
@@ -3379,17 +3117,16 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       // W1-T9094 — a build (daemon) container is stale only for the image inputs it executes.
       const role = process.env.RMD_RESOURCE_POLICY_ROLE;
       const baked = (yield* roleScopedBakedCommitsBehindSteps(sha, (args) => drive(gitSensor(args)), role, log));
-      // W1-T4061 — a playwright-core version bump is image drift too, even though it lands only
-      // in the root lockfile (never in IMAGE_BAKED_PATHS). UNKNOWN only when BOTH readings are:
-      // one known signal must never be swallowed by the other going unreadable.
+      // W1-T4061: a playwright-core bump is image drift too, though only in the root lockfile. UNKNOWN only
+      // when BOTH readings are, so one unreadable signal never swallows the other.
       const dependencies = (yield* imageDependenciesCommitsBehindSteps(sha, (args) => drive(gitSensor(args))));
       // A known positive survives an independent unknown, but a known zero cannot erase it.
       if ((baked ?? 0) > 0 || (dependencies ?? 0) > 0) return (baked ?? 0) + (dependencies ?? 0);
       return baked === undefined || dependencies === undefined ? undefined : 0;
     })()),
     resourcePolicyDrift: () =>
-      // W1-T4267: the launcher names the container and role it owns; the policy is evaluated by the
-      // SAME sourced shell file recycle-container.sh applies. Either side unreadable ⇒ UNKNOWN.
+      // W1-T4267: the policy is evaluated by the SAME sourced shell file recycle-container.sh applies;
+      // either side unreadable ⇒ UNKNOWN.
       readResourcePolicyDrift(
         exec,
         o.installPath,
@@ -3421,8 +3158,7 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       }
       return newestBaked;
     })()),
-    // The build tags each image with the commit that triggered it (acr-build.yml), so a tag for
-    // the newest image-input commit exists exactly when that image is published.
+    // Each image is tagged with its triggering commit (acr-build.yml), so the tag exists once it is published.
     imagePublished: (sha: string) => drive((function* (): DeploySteps<boolean | undefined> {
       const image = registryText === undefined ? undefined : imageRefFor(registryText, registryStateRoot);
       if (!image) return undefined;
@@ -3438,9 +3174,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       const classify = (error: unknown): boolean | undefined =>
         !authFailure(error) && /no such manifest|manifest unknown|not found/i.test(errorText(error))
           ? false : undefined;
-      // W1-T4809: a build of a DESCENDANT of `sha` also carries the change. Its git tag
-      // (`image/<date>-<sha7>`, pushed only after a successful build) names the commit; the
-      // registry then confirms that commit's full-sha tag exists.
+      // W1-T4809: a build of a DESCENDANT of `sha` carries the change too; its `image/<date>-<sha7>` git tag
+      // names the commit and the registry confirms that commit's full-sha tag.
       const containingImagePublished = function* (): DeploySteps<boolean> {
         try {
           const tags = (yield* gitSensor(["tag", "--list", "image/*", "--sort=-creatordate"]))
@@ -3472,8 +3207,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
           return exact === false && (yield* containingImagePublished()) ? true : exact;
         }
       }
-      // ACR's Docker token can expire while the Azure CLI session is still valid. Refresh once,
-      // then re-read the SAME tag; neither a failed refresh nor a second auth failure is absence.
+      // ACR's Docker token can expire under a valid Azure CLI session: refresh once and re-read the SAME tag.
+      // Neither a failed refresh nor a second auth failure is absence.
       const registry = /^([a-z0-9-]+)\.azurecr\.io\//i.exec(image)?.[1];
       if (!registry) return undefined;
       let method: "managed-identity" | "stored-login" | "none" = "none";
@@ -3503,9 +3238,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         return published === false && (yield* containingImagePublished()) ? true : published;
       }
     })()),
-    // W1-T4809: the two seams that heal a build nobody started. The GitHub CLI reads/dispatches
-    // against this checkout's own origin; any failure is UNKNOWN (undefined, or a throw the tick
-    // logs), never a "no build running".
+    // W1-T4809: the two seams that heal a build nobody started, against this checkout's origin. Any
+    // failure is UNKNOWN, never "no build running".
     imageBuildInFlight: () => drive((function* (): DeploySteps<boolean | undefined> {
       try {
         const slug = githubSlugOf((yield* gitSensor(["remote", "get-url", "origin"])));
@@ -3533,8 +3267,7 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         return undefined; // no failure recorded (or unreadable) — no back-off applies
       }
     },
-    // Same ledger, same live-file-only read as `runningHead` directly above — the rollback anchor
-    // (see runDeployCycle's rollback branch for why it is not `installHead()`).
+    // The rollback anchor, from the same live ledger as `runningHead` (not `installHead()`; see runDeployCycle).
     lastGoodBootSha: (excludeSha) => readLastGoodBootSha(ledgerPath, excludeSha),
     dirtyFiles: () =>
       git(["status", "--porcelain"])
@@ -3575,13 +3308,12 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       observeSelectedRegistry(selectedObserver, "deploy-rollback", lifecycleTarget, () => git(["reset", "--hard", ref]), true);
     },
     probeIdle: () => {
-      // ALL THREE READS DISCRIMINATE a true zero from a read that did not happen; see
-      // {@link IdleProbe.unreadable}. Every one of them used to catch into 0, and 0 on all three
-      // is precisely what {@link daemonIsIdle} calls quiet.
+      // ALL THREE READS tell a true zero from a read that did not happen ({@link IdleProbe.unreadable}); 0 on
+      // all three is what {@link daemonIsIdle} calls quiet.
       const unreadable: string[] = [];
       let workers = 0;
-      // W1-T6260: deploy-run runs ON THE HOST, so pgrep sees every instance's workers; the
-      // launcher's named container scopes the count to this instance. Unnamed ⇒ single-instance.
+      // W1-T6260: deploy-run runs ON THE HOST, so the launcher's named container scopes the count to this
+      // instance. Unnamed ⇒ single-instance pgrep.
       const container = process.env.RMD_RESOURCE_POLICY_CONTAINER;
       if (container) {
         let counted: number | undefined;
@@ -3624,13 +3356,11 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
     },
     kickstartConsole: () => {
       if (selectedPacket !== undefined) throw new InstanceRegistryRuntimeError("launcher_unsupported");
-      // The SAME mechanism as the daemon kickstart below — one way to restart a service,
-      // only the label differs. Both labels live in the same gui/<uid> domain.
+      // The SAME mechanism as the daemon kickstart, only the label differs (same gui/<uid> domain).
       observeSelectedRegistry(selectedObserver, "deploy-restart", lifecycleTarget,
         () => exec("launchctl", ["kickstart", "-k", `gui/${o.uid}/${o.serveLabel}`]), true);
     },
-    // Mirrors `consolePid` below — same launchctl query, same domain, only the label differs. A
-    // job that is loaded but not running reports no PID, which is precisely the corpse state.
+    // Mirrors `consolePid`: a job loaded but not running reports no PID, the corpse state.
     daemonAlive: () => {
       try {
         const out = exec("launchctl", ["list", o.daemonLabel]);
@@ -3640,9 +3370,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         return undefined; // not loaded / query failed — NOT observed, never asserted as dead
       }
     },
-    // No try/catch: `stopDetail` is existsSync + a swallowing read, so it cannot throw — a
-    // defensive catch here would be unreachable code, which diff-coverage correctly refuses. The
-    // trigger still treats `undefined` as PRESENT, which covers any caller that omits this dep.
+    // No try/catch: `stopDetail` cannot throw, and an unreachable catch fails diff-coverage. The trigger
+    // still treats `undefined` as PRESENT.
     stopPresent: () => stopDetail(o.stateRoot) !== undefined,
     consolePid: () => {
       try {
@@ -3654,9 +3383,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       }
     },
     waitConsoleUp: () => {
-      // A LISTENING SOCKET, not an authenticated request: the deployer holds no service token
-      // and must not learn one. Bounded poll; the serve job's ThrottleInterval is 60s, so a
-      // crash-then-relaunch can legitimately take a while — we report, we do not roll back.
+      // A LISTENING SOCKET, not an authenticated request: the deployer holds no service token. The serve job's
+      // ThrottleInterval is 60s, so a slow relaunch is reported, never rolled back.
       for (let i = 0; i < CONSOLE_UP_ATTEMPTS; i++) {
         try {
           exec("lsof", ["-nP", `-iTCP:${o.servePort}`, "-sTCP:LISTEN"]);
@@ -3685,8 +3413,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       // W1-T5722: a boot in progress with no boot yet earns the backstop; else the ordinary window.
       const limit = (): number =>
         boots === 0 && seen.length > 0 ? Math.max(windowMs, BOOT_IN_PROGRESS_WINDOW_MS) : windowMs;
-      // W1-T18399: no boot by then is a slow start, not a failed one, while the new container runs. A container that stopped or
-      // restarted, or that Docker cannot show, gets no more time.
+      // W1-T18399: while the new container runs, no boot yet is a slow start. A stopped, restarted or unreadable
+      // container gets no more time.
       let container: StartedContainer | undefined;
       const stillStarting = (): boolean => {
         if (boots > 0 || waited >= CONTAINER_STARTING_WINDOW_MS) return false;
@@ -3703,15 +3431,13 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         sleep(pollMs);
         waited += pollMs;
         ({ boots, seen } = readBootProgressAfter(ledgerPath, sinceMs));
-        // Keep watching for the whole window to catch a restart-storm; a single boot
-        // that stays is confirmed only once the window has elapsed with boots === 1.
+        // Watch the whole window for a restart storm; one boot is confirmed only when it ends with boots === 1.
       }
       return { bootObserved: boots >= 1, crashCount: Math.max(0, boots - 1), rowsSeen: seen, ...(container === undefined ? {} : { container }) };
     },
     alert: (message, failedHead, kind) => {
-      // `kind` is persisted so the NEXT poll's skip line can state the real cause. Without it the
-      // record and the message that cites it can disagree, which is how a dirty-tree stall spent
-      // an investigation being read as a health-check failure.
+      // `kind` is persisted so the next poll's skip line states the real cause (a dirty-tree stall was once
+      // read as a health-check failure).
       writeAtomic(
         deployFailedAlertPath(o.stateRoot),
         JSON.stringify({ message, failedHead, kind, at: new Date().toISOString() }, null, 2),
@@ -3833,10 +3559,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         }
       }
     },
-    // W1-T341's ceiling clock, persisted because a fresh process cannot remember it between
-    // `deploy-run` cycles (see this file's banner). A missing/unparseable record reads as
-    // "no deferral tracked" (undefined), which evaluateIdleGate treats as a fresh deferral —
-    // never as an already-elapsed one.
+    // W1-T341's ceiling clock, persisted across fresh `deploy-run` processes. A missing or unparseable record
+    // is no deferral tracked, which evaluateIdleGate treats as fresh, never as elapsed.
     deferredSince: () => {
       try {
         const raw = readFileSync(deployIdleDeferredSincePath(o.stateRoot), "utf8").trim();

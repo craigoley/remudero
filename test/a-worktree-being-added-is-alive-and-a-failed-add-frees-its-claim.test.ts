@@ -214,3 +214,24 @@ test("W1-T5280: a release that throws after a failed add is ledgered and never r
     fx.cleanup();
   }
 });
+
+test("W1-T18747 criterion 1: a run whose worktree add fails tries again to free its claim when the first try does not take, and one row says it is free", async () => {
+  const fx = buildFixture("unreachable");
+  try {
+    const first = fakeReserver();
+    let drops = 0;
+    const reserver = {
+      ...first,
+      drop: (taskId: string, o?: { expect?: string }) => (first.drop(taskId, o), ++drops > 1),
+      listHeld: () => ({ ok: true as const, claims: drops > 1 ? [] : [{ taskId: TASK_ID, holder: ANCHOR }] }),
+    };
+    const o = await dispatch(fx, reserver);
+    assert.ok(o.err instanceof Error, `got: ${String(o.err)}`);
+    assert.ok(o.ledger.some((row) => row.step === "worktree.add_failed"), "the run ended at the worktree add");
+    assert.deepEqual(first.calls, [`drop:${TASK_ID}:${ANCHOR}`, `drop:${TASK_ID}:${ANCHOR}`], "THE CLAIM: a drop that did not take is tried again, pinned to this run's anchor");
+    const released = o.ledger.filter((row) => row.step === "dispatch.claim_released");
+    assert.deepEqual(released.map((row) => [row.dropped, row.tries]), [[true, 2]], "one row says the claim is free, and after how many tries");
+  } finally {
+    fx.cleanup();
+  }
+});

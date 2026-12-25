@@ -38,6 +38,9 @@ function parked(t: TestContext) {
     origin.git("commit", "-qm", "land");
   };
   land({ "plan/tasks.d/A.yaml": task("A", "core"), "plan/policy.yaml": "a: 1\n" });
+  const engine = gitRepo();
+  t.after(() => rmSync(engine.dir, { recursive: true, force: true }));
+  engine.git("remote", "add", "origin", "https://github.com/fake/core.git");
   const clone = gitRepo({ cloneFrom: origin.dir });
   t.after(() => rmSync(clone.dir, { recursive: true, force: true }));
   const base = clone.git("rev-parse", "HEAD"), tracked = clone.git("rev-parse", "origin/main");
@@ -45,9 +48,9 @@ function parked(t: TestContext) {
   writeFileSync(marker, SINCE);
   writeFileSync(join(stubs, "date"), '#!/bin/sh\ncase "$*" in +%s) printf "%s\\n" "$FIXTURE_NOW";; *) exit 2;; esac\n', { mode: 0o755 });
   return {
-    clone, tracked, lookAt: join(state, "idle-starved.look-at"), land,
+    clone, engine, tracked, lookAt: join(state, "idle-starved.look-at"), land,
     look: (elapsed: number, o: { mode?: string; board?: unknown; files?: unknown; checks?: unknown; status?: unknown } = {}): number | null => {
-      const run = spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/plans", clone.dir, base, state, SINCE, marker, root, o.mode ?? "full"], {
+      const run = spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/plans", clone.dir, base, state, SINCE, marker, engine.dir, o.mode ?? "full"], {
         encoding: "utf8", timeout: 20_000,
         env: { ...process.env, GH_APP_ID: "", GH_TOKEN: "fixture", PATH: `${stubs}:${github.dir}:${process.env.PATH ?? ""}`, FIXTURE_NOW: String(START + elapsed),
           FIXTURE_BOARD: JSON.stringify(o.board ?? []), FIXTURE_FILES: JSON.stringify(o.files ?? [{ filename: "plan/tasks.d/B.yaml" }]),
@@ -116,6 +119,35 @@ test("W1-T18398: any other change to main wakes the daemon at once", (t) => {
   ];
   for (const [name, files] of cases) {
     const p = parked(t);
+    p.land(files);
+    assert.equal(p.look(60), 10, name);
+  }
+});
+
+const NOTE = "plan/feedback/incident-1a2b.yaml", FINDING = `plan/review-findings/pr-12/${HEAD}.md`;
+
+test("W1-T18893: main gaining only notes and review findings, which the home repository's daemon works on, is no wake", (t) => {
+  const p = parked(t);
+  p.land({ [NOTE]: "id: incident-1a2b\n" });
+  assert.equal(p.look(60), 0, "a note alone");
+  p.land({ [FINDING]: "finding\n", "plan/tasks.d/B.yaml": task("B", "core") });
+  assert.equal(p.look(120), 0, "beside a finding and another repository's task");
+  assert.equal(p.look(7_199), 0);
+  assert.equal(p.look(7_200), 10, "two hours at most, as for another repository's task");
+});
+
+test("W1-T18893: a note beside this daemon's own work, or one whose reader is in doubt, wakes the daemon at once", (t) => {
+  const cases: Array<[string, Record<string, string | null>, string?]> = [
+    ["its own task beside a note", { [NOTE]: "id: x\n", "plan/tasks.d/B.yaml": task("B", "plans") }],
+    ["code beside a note", { [NOTE]: "id: x\n", "src/x.ts": "1\n" }],
+    ["a file of another kind in the notes folder", { "plan/feedback/attachments/a/b.png": "1\n" }],
+    ["a file of another kind among the findings", { "plan/review-findings/README.md": "1\n" }],
+    ["the home repository's own daemon", { [NOTE]: "id: x\n" }, "git@github.com:Fake/Plans.git"],
+    ["a home repository it cannot name", { [NOTE]: "id: x\n" }, "/somewhere/else"],
+  ];
+  for (const [name, files, home] of cases) {
+    const p = parked(t);
+    if (home !== undefined) p.engine.git("remote", "set-url", "origin", home);
     p.land(files);
     assert.equal(p.look(60), 10, name);
   }

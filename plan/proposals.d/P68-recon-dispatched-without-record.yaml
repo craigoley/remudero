@@ -10,8 +10,11 @@
 # so the brief names an ops-catalog record the worktree never mounts.
 # R126: W1-T16764 reports its task record's path absent from its worktree.
 # R127: W1-T15575, W1-T15293, W1-T16076 (two runs), W1-T13722 and W1-T16778 (for W1-T14908) cannot locate their records.
+# R128: run W1-T17076-1797858824067 at head 2b9974e8bd5df69028e2009545cdd1c48add1112 was a read-only recon and could not write the catalog deliverables it was asked for; this is a write-authority gap, not the record-absence mechanism the falsifier names. See plan/research/W1-T17076-recon-read-only-deliverables.md.
 # R133: eighteen harvest items across fourteen task ids ask for the task's record from the ops catalog, because
 # the worktree does not hold it (W1-T15239, W1-T18501 and W1-T18631 twice each).
+# R137: sixteen tasks ask for the record their worktree lacks (W1-T15686, W1-T15688, W1-T15711, W1-T15801, W1-T15802,
+# W1-T15803, W1-T15805, W1-T15807, W1-T16190, W1-T17397, W1-T17401, W1-T17849, W1-T18054, W1-T18720, W1-T18841, W1-T18906).
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open

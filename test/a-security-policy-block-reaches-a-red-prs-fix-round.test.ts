@@ -60,7 +60,7 @@ function routes(policy: Record<string, unknown> | undefined): GhShimRoute[] {
       : [{ context: SECURITY_MERGE_CONTEXT, created_at: AT, updated_at: AT, ...policy }] }) },
     { when: "state=open", stdout: json([{ number: PR, html_url: PR_URL, state: "open", draft: false,
       title: "fix(code-health): provenance inputs", body: `Remudero-Task: ${TASK}`, updated_at: AT, created_at: AT,
-      head: { ref: `run-${TASK}-1792883946004`, sha: HEAD } }]) },
+      head: { ref: `run-${TASK}-1792883946004`, sha: HEAD, repo: { full_name: `${OWNER}/${REPO}` } } }]) },
     { when: `/pulls/${PR}/files`, stdout: json([{ filename: RACE.path, status: "modified" }]) },
     { when: `/pulls/${PR}`, stdout: json({ mergeable: true, mergeable_state: "blocked" }) },
     { when: "", stdout: "{}" },

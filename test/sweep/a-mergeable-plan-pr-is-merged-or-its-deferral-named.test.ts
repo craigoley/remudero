@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
-  MERGEABLE_PLAN_PR_REASON, runSweepLightPass, type OpenPrView, type SweepDeps,
+  DEFAULT_SWEEP_POLICY, MERGEABLE_PLAN_PR_REASON, mergeStepReader, runSweepLightPass, type OpenPrView, type SweepDeps,
 } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
@@ -177,4 +177,66 @@ test("a selected plan PR keeps its guard reason and a thrown merge still counts 
     assert.match(String(f.disposed(tried)?.action_error), /merge transport unavailable/);
     assert.equal(f.deferred(tried).length, 0, "a failed call is an attempt, so it is never logged as deferred");
   } finally { f.cleanup(); }
+});
+
+/** #23825, 2026-12-24: the verdict's row was written 49 s before GitHub dated its status. */
+function statusAfterRow(prNumber: number, over: Partial<OpenPrView> = {}): { pr: OpenPrView; posted: Record<string, unknown> } {
+  const pr = planPr(prNumber, { reviewInputDigest: "v2:judged", priorReviewAttemptsForInput: 1,
+    reviewInputLastAttemptAt: at(120_000), reviewVerdictPostedAt: at(71_000), ...over });
+  return { pr, posted: { ts: at(120_000), run_id: "review", task_id: pr.taskId, step: "review.posted", pr_number: prNumber,
+    pr_url: pr.prUrl, head_sha: pr.headSha, state: "success", capped: false, plan_only: pr.isPlanFiling,
+    review_input_digest: "v2:judged", decision_verdict: { state: "success", cannotEvaluate: false, criteria: [] } } };
+}
+
+test("W1-T18776 criterion 1: a plan PR whose status is dated after its recorded pass gets its merge turn", async () => {
+  const { pr, posted } = statusAfterRow(1877601);
+  const f = fixture([pr], [posted]);
+  try {
+    await runSweepLightPass([pr], f.deps);
+    assert.deepEqual(f.attempts, [pr.prNumber]);
+    assert.equal(f.disposed(pr)?.arm_outcome, "direct-merged");
+    assert.equal(f.deferred(pr).length, 0);
+  } finally { f.cleanup(); }
+});
+
+test("W1-T18776 criterion 2: a code PR whose status is dated after its recorded pass reaches the merge step", () => {
+  const { pr, posted } = statusAfterRow(1877602, { isPlanFiling: false, changedFiles: ["src/a.ts"] });
+  const reaches = (...rows: Array<Record<string, unknown>>) => mergeStepReader(rows, DEFAULT_SWEEP_POLICY, NOW)(pr);
+  assert.equal(reaches(posted), true);
+  assert.equal(reaches(posted, { ...posted, ts: at(90_000), state: "failure", decision_verdict: { state: "failure", criteria: [] } }), false,
+    "a later failure for the same input is no pass");
+});
+
+test("W1-T18776 criterion 3: a success with no verdict recorded for this input is not selected for a merge", async () => {
+  const { pr, posted } = statusAfterRow(1877603);
+  const otherInput = { ...posted, review_input_digest: "v2:other" };
+  const f = fixture([], [otherInput]);
+  try {
+    await runSweepLightPass([pr], f.deps);
+    assert.deepEqual(f.attempts, []);
+    assert.equal(f.disposed(pr)?.disposition, "post-review");
+  } finally { f.cleanup(); }
+  assert.equal(mergeStepReader([otherInput], DEFAULT_SWEEP_POLICY, NOW)({ ...pr, isPlanFiling: false, changedFiles: ["src/a.ts"] }), false);
+});
+
+test("W1-T18798 criterion 1: a plan PR whose listed attempt count predates its recorded pass gets its merge turn", async () => {
+  // #23844, 2026-12-24 23:08Z: passed at 23:06:35Z from outside the fleet, while the list in use still counted no review of it.
+  const { pr, posted } = statusAfterRow(1879801, { priorReviewAttemptsForInput: 0, reviewInputLastAttemptAt: undefined, reviewVerdictPostedAt: at(120_000) });
+  const f = fixture([pr], [posted]);
+  try {
+    await runSweepLightPass([pr], f.deps);
+    assert.deepEqual(f.attempts, [pr.prNumber]);
+    assert.equal(f.deferred(pr).length, 0);
+  } finally { f.cleanup(); }
+});
+
+test("invariant:no-pass-no-turn: a plan PR with no recorded pass, or a recorded failure, gets no merge turn", async () => {
+  for (const [n, row] of [[1879802, undefined], [1879803, { state: "failure" }]] as const) {
+    const { pr, posted } = statusAfterRow(n, { priorReviewAttemptsForInput: 0, reviewInputLastAttemptAt: undefined, reviewVerdictPostedAt: at(120_000) });
+    const f = fixture([pr], row === undefined ? [] : [{ ...posted, ...row }]);
+    try {
+      await runSweepLightPass([pr], f.deps);
+      assert.deepEqual(f.attempts, []);
+    } finally { f.cleanup(); }
+  }
 });

@@ -329,6 +329,8 @@ export function coverageRetryInvocation(cmd, args, failedFiles, env = process.en
   // key, so a deleted key still hands an enclosing coverage run's directory to the retry.
   const retryEnv = { ...env, NODE_V8_COVERAGE: "" };
   delete retryEnv[COVERAGE_HANG_MANIFEST_ENV];
+  // As for the first attempt: a retried test that runs a copy of this wrapper would otherwise inherit it.
+  delete retryEnv[COVERAGE_PACKED_ENV];
   return { cmd, args: [...withTapReporter(cmd, retained), ...failedFiles], env: retryEnv };
 }
 
@@ -853,6 +855,8 @@ async function packCoverage(rawDir, packedDir, lcov) {
   return true;
 }
 
+const TIER_DEADLINE_LINE = /^test-tier-manifest: fast shard (?:ended at its \d+ ms|could not start before its) deadline$/m;
+
 export async function main(argv) {
   if (argv[0] === "--rebuild-coverage") return rebuildCoverage(argv[1], argv.slice(2));
   const coverageFirstPass = argv[0] === "--coverage-first-pass";
@@ -901,6 +905,12 @@ export async function main(argv) {
   const failedFiles = failedFilesOf(first);
   recordFlakeEvidence("first attempt failed", firstNames);
   appendFlakeLedger(parseFailingTestEntries(first.output), "first attempt failed");
+
+  // W1-T18318: a tier shard its own deadline cut stays red: a second pass would run into the job's cancel.
+  if (args[0]?.endsWith("scripts/test-tier-manifest.mjs") && TIER_DEADLINE_LINE.test(first.output)) {
+    recordFlakeEvidence("declined retry — the shard reached its own deadline", firstNames);
+    return reportTrackedTreeDirt(treeBefore, first.code);
+  }
 
   const budgetSeconds = parseBudgetSeconds(process.env.TEST_RETRY_BUDGET_SECONDS);
   if (!shouldAttemptRetry({ budgetSeconds, firstPassElapsedMs })) {

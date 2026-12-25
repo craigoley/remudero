@@ -342,6 +342,44 @@ export function mapRestPr(row: RestPullRow): OpenPrRest {
   };
 }
 
+/** W1-T18901: why the fleet leaves a pull request to a person: its head is in another repository, or GitHub did not say where it
+ *  is (a deleted repository reads null). */
+export type HeadRepositoryRefusal = "head-in-another-repository" | "head-repository-unreadable";
+
+/** What either GitHub API says about where a pull request's head is. */
+interface HeadRepositoryFacts {
+  head?: { repo?: { id?: unknown; full_name?: unknown } | null };
+  base?: { repo?: { id?: unknown } | null };
+  /** GraphQL and `gh --json`: true for a fork, a deleted one included. */
+  isCrossRepository?: unknown;
+}
+
+/** Undefined for a head in `owner/repo` itself, whoever opened the pull request. The REST ids match across a rename.
+ *  Every GitHub answer states the place or null, because the transport's parser fills it in
+ *  (`withHeadRepositoriesStated`). Only a row built in this process can carry neither field, and it stays. */
+export function headRepositoryRefusal(pr: object | null | undefined, owner: string, repo: string): HeadRepositoryRefusal | undefined {
+  const { head, base, isCrossRepository } = (pr ?? {}) as HeadRepositoryFacts;
+  if (typeof isCrossRepository === "boolean") return isCrossRepository ? "head-in-another-repository" : undefined;
+  if (isCrossRepository === undefined && head?.repo === undefined) return undefined;
+  const name = head?.repo?.full_name;
+  if (typeof name !== "string" || name === "") return "head-repository-unreadable";
+  const id = head?.repo?.id;
+  if (typeof id === "number" && id === base?.repo?.id) return undefined;
+  return name.toLowerCase() === `${owner}/${repo}`.toLowerCase() ? undefined : "head-in-another-repository";
+}
+
+/** Told of each listed pull request that is left to a person. */
+export type LeftToPerson = (pr: { number: number; url: string; headSha: string }, reason: HeadRepositoryRefusal) => void;
+
+/** The listed rows whose head is in `owner/repo`; `left` hears of every other one. */
+export function ownHeadRows(rows: RestPullRow[], owner: string, repo: string, left?: LeftToPerson): RestPullRow[] {
+  return rows.filter((row) => {
+    const reason = headRepositoryRefusal(row, owner, repo);
+    if (reason !== undefined) left?.({ number: row.number, url: row.html_url, headSha: row.head?.sha ?? "" }, reason);
+    return reason === undefined;
+  });
+}
+
 /** Return terminalStateReason's uppercase state. Both endpoints carry merged_at; only single-PR
  *  carries merged. Ignoring merged_at mislabels merged list rows CLOSED; leaving open lowercase
  *  makes rmd fix refuse live PRs. Falsifier: test/open-prs-rest.test.ts's live-list fixtures.
@@ -559,13 +597,13 @@ export function fetchOpenPrsRest(owner: string, repo: string, fetch: GhApiFetche
   return runGhReadSteps(fetchOpenPrsRestSteps(owner, repo, fetch));
 }
 
-export function* fetchOpenPrsRestSteps(owner: string, repo: string, fetch: GhApiFetcher): GhReadSteps<OpenPrRest[]> {
+export function* fetchOpenPrsRestSteps(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson): GhReadSteps<OpenPrRest[]> {
   let budget: GhBudgetReading | undefined;
   const rows = (yield* ghRead(fetch, openPrsRestArgs(owner, repo), (reading) => {
     budget = budgetFromRateLimitLikeReading(reading);
   })) as RestPullRow[];
   const result: OpenPrRest[] = [];
-  for (const row of rows) result.push(yield* openPrWithRollupSteps(owner, repo, mapRestPr(row), fetch));
+  for (const row of ownHeadRows(rows, owner, repo, left)) result.push(yield* openPrWithRollupSteps(owner, repo, mapRestPr(row), fetch));
   return withGhBudgetReading(result, budget);
 }
 
@@ -583,9 +621,11 @@ export function fetchSinglePrRest(
   repo: string,
   prNumber: number,
   fetch: GhApiFetcher,
-): OpenPrRest & { state: string } {
+): OpenPrRest & { state: string; leftToPerson?: HeadRepositoryRefusal } {
   const row = fetch(singlePrRestArgs(owner, repo, prNumber)) as RestPullRow;
   const pr = mapRestPr(row);
+  const leftToPerson = headRepositoryRefusal(row, owner, repo);
+  if (leftToPerson !== undefined) return { ...pr, state: prStateFromRest(row), leftToPerson };
   return {
     ...pr,
     state: prStateFromRest(row),

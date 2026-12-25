@@ -9,11 +9,11 @@
 import { readFileSync } from "node:fs";
 import { Socket } from "node:net";
 import { basename } from "node:path";
-import type { Readable } from "node:stream";
+import type { Duplex, Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { isMainThread } from "node:worker_threads";
 
-import { collectAtAgentWait, installAgentStartHook, RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "./lib/agent-wait-heap.js";
+import { collectAtAgentWait, installAgentStartHook, observeAgentWait, type AgentWaitHeap } from "./lib/agent-wait-heap.js";
 import { runsBundled } from "./lib/child-entry-argv.js";
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { startRunChildInstallationBudget } from "./lib/installation-budget-start.js";
@@ -25,6 +25,7 @@ import { acceptOfferedOpsCatalogBlobs, OPS_CATALOG_MAX_OFFER_BYTES } from "./lib
 import { observeSelectedRegistry, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   type RegistryObservationSink } from "./lib/selected-registry-consumers.js";
 import type { Plan, Task } from "./lib/plan.js";
+import { createProbeVerdictCache, PROBE_VERDICTS_FD, readSharedProbeVerdicts, type ProbeVerdictCache } from "./lib/probe-verdicts.js";
 import { DETACHED_WORK_CAPABILITY, HOSTED_DETACHED_WORK_KINDS, readWorkSpec, type DetachedWorkKind, type DetachedWorkSpec } from "./lib/run-child.js";
 import { withRunChildReservation } from "./lib/run-child-reservation.js";
 import type { RunResult } from "./lib/run-result.js";
@@ -87,6 +88,8 @@ export interface RunChildMainPorts {
   selectedRegistryRecord?: RegistryObservationSink;
   /** W1-T13691: opens the parent's ops catalog offer; the default is the inherited fd 3. */
   offerPipe?: () => Readable;
+  /** W1-T18827: opens the pipe on which the parent serves its sandbox proofs; the default is the inherited fd 4. */
+  verdictPipe?: () => Duplex;
 }
 
 const defaultLoadRunPath = (): Promise<unknown> => import("./run-task.js");
@@ -119,6 +122,21 @@ export function readOfferedOpsCatalogBlobs(source: Readable): Promise<Buffer | u
     source.on("close", () => finish(undefined));
   });
 }
+
+/** W1-T18827: a pipe that cannot be opened, or a daemon that is gone, leaves the build to probe for itself, and its ledger row says why. */
+function sharedProbeVerdicts(open: () => Duplex): () => Promise<ProbeVerdictCache> {
+  return async () => {
+    try {
+      return await readSharedProbeVerdicts(open());
+    } catch (error) {
+      // Carried, not erased: the reason goes on the build's probe_cache.miss row, and the build probes for itself.
+      return createProbeVerdictCache(`the pipe could not be opened: ${String(error)}`);
+    }
+  };
+}
+
+/** Unref'd: the pipe stays open for this build's own verdict, and must not keep the process alive. */
+const openVerdictFd = (): Duplex => new Socket({ fd: PROBE_VERDICTS_FD, readable: true, writable: true }).unref();
 
 const openOfferFd = (): Readable => new Socket({ fd: 3, readable: true, writable: false });
 
@@ -298,16 +316,14 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
         const stopped = new Promise<{ error: unknown }>((resolve) => { abort.signal.addEventListener("abort", () => resolve(aborted()), { once: true }); });
         // A build run collects through runTask's own spawn wrapper; detached work collects where every worker starts.
         const collect = deps.atAgentWait ?? (() => collectAtAgentWait());
-        const row = (fields: Record<string, unknown>): void => {
-          try { appendLedger(ledgerPathFor(loadConfig()), { run_id: runId, task_id: spec.value.taskId, step: RUN_AGENT_WAIT_HEAP_STEP, waiting_on: work.kind, ...fields }); }
+        const row = (step: string, fields: Record<string, unknown>): void => {
+          try { appendLedger(ledgerPathFor(loadConfig()), { run_id: runId, task_id: spec.value.taskId, step, waiting_on: work.kind, ...fields }); }
           catch (error) {
             // Carried, not erased: stderr names it. A lost measurement never stops the work it measured.
             stderr(`run-child: the agent wait row could not be written: ${String(error)}\n`);
           }
         };
-        restoreAgentStart = installAgentStartHook(() => {
-          collect().then((heap) => row({ ...heap }), (error: unknown) => row({ error: String((error as Error)?.message ?? error) }));
-        });
+        restoreAgentStart = installAgentStartHook(() => observeAgentWait(collect, row));
         outcome = await Promise.race([
           withSelectedRegistryContext(observer, async () => {
             try {
@@ -333,7 +349,9 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
           ...(options.skipGitSync !== undefined ? { skipGitSync: options.skipGitSync } : {}),
           ...(options.handOffAtPrOpen !== undefined ? { handOffAtPrOpen: options.handOffAtPrOpen } : {}),
           ...(options.pairedTrialHost !== undefined ? { pairedTrialHost: options.pairedTrialHost } : {}),
+          ...(options.comparisonHold !== undefined ? { comparisonHold: options.comparisonHold } : {}),
           ...(planSnapshot ? { planSnapshot } : {}),
+          ...(spec.value.probeVerdictsServed ? { sharedProbeVerdicts: sharedProbeVerdicts(deps.verdictPipe ?? openVerdictFd) } : {}),
           atAgentWait: deps.atAgentWait ?? (() => collectAtAgentWait()),
           abortSignal: abort.signal,
           onBackgroundWork: (pending: Promise<unknown>) => { background.push(pending); },

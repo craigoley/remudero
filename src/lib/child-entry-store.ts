@@ -306,7 +306,25 @@ function dirBytes(dir: string): number {
   return readdirSync(dir).reduce((sum, name) => sum + statSync(join(dir, name)).size, 0);
 }
 
-async function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOptions): Promise<StoreBuildResult> {
+/**
+ * W1-T18727: a worktree being edited moves src/ under a build of its own tree (14 of the 20 failed builds of the
+ * trailing window). The build is rerun FROM THE HASH, because the tree it now builds is another source: either the
+ * script's own "src/ changed" refusal or a build that printed another hash than the one asked for. Any other failure,
+ * and a tree still moving after SOURCE_CHANGED_RERUNS, reaches the caller and is ledgered as store_build_failed.
+ */
+function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOptions, rerun = 0): Promise<StoreBuildResult> {
+  const again = (): Promise<StoreBuildResult> => buildIntoStoreUnlogged(treeRoot, opts, rerun + 1);
+  const spent = rerun >= SOURCE_CHANGED_RERUNS;
+  return hashAndBuild(treeRoot, opts)
+    .catch((err: unknown) => {
+      const moved = String((err as Error)?.message ?? err).includes(SOURCE_CHANGED_DURING_BUILD);
+      if (!moved || spent) throw err;
+      return "moved" as const;
+    })
+    .then((result) => (result === "moved" || (!spent && result.kind === "failed" && result.reason.startsWith("source-moved-during-build")) ? again() : result));
+}
+
+async function hashAndBuild(treeRoot: string, opts: BuildIntoStoreOptions): Promise<StoreBuildResult> {
   const script = join(treeRoot, BUILD_SCRIPT);
   if (!existsSync(script)) return { kind: "skipped", reason: "tree-has-no-build-script" };
   const run = opts.runScript ?? runBuildScriptInChild;
@@ -340,6 +358,11 @@ async function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOpti
 /** Per (store, source hash): the build of any tree now running in this process. */
 const hashBuilds = new Map<string, Promise<StoreBuildResult>>();
 
+/** What scripts/build-child-entries.mjs throws when the tree's src/ changed under its own build; it asks for a rerun. */
+export const SOURCE_CHANGED_DURING_BUILD = "src/ changed while the child entries were being built";
+/** W1-T18727: reruns allowed after a moved source; a tree still moving after them fails as before, ledgered. */
+export const SOURCE_CHANGED_RERUNS = 2;
+
 async function buildAndPublish(
   script: string, run: RunBuildScript, validator: BuildScript, treeRoot: string, hash: string, stored: string, storeRoot: string, elapsedMs: () => number,
 ): Promise<StoreBuildResult> {
@@ -351,17 +374,59 @@ async function buildAndPublish(
     if (built !== hash) return { kind: "failed", reason: `source-moved-during-build (${built ?? "no hash"})`, hash };
     const refusal = storedBuildRefusal(validator, temp, treeRoot, hash);
     if (refusal) return { kind: "failed", reason: `built-${refusal}`, hash };
-    publishStored(validator, temp, stored, treeRoot, hash);
+    try {
+      publishStored(validator, temp, stored, treeRoot, hash);
+    } catch (err) {
+      return { kind: "failed", reason: `publish-failed: ${String((err as Error)?.message ?? errorText(err)).slice(0, 200)}`, hash };
+    }
     return { kind: "built", hash, ms: elapsedMs(), bytes: dirBytes(stored) };
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
 }
 
-/** Publish `temp` as `stored`, never replacing another owner's completed VALID build; an invalid one is replaced. */
+/** The occupied-destination errors of a directory rename. */
+const isOccupied = (err: unknown): boolean => ["ENOTEMPTY", "EEXIST"].includes(String((err as NodeJS.ErrnoException)?.code));
+/** W1-T18054: how often a publisher re-judges a destination a peer keeps changing before it gives up with a typed failure. */
+export const PUBLISH_ATTEMPTS = 5;
+
+/**
+ * Publish `temp` as `stored`, never replacing a completed VALID build a peer published: an invalid one is replaced. The
+ * destination can change between judging it and moving it, so the directory actually moved aside is judged again, and a
+ * valid one is put back where it was found (the same inode). A destination that keeps changing throws, which the caller
+ * reports as a typed failure.
+ */
 function publishStored(script: BuildScript, temp: string, stored: string, treeRoot: string, hash: string): void {
-  if (existsSync(stored) && storedBuildRefusal(script, stored, treeRoot, hash) === null) return;
-  publishDir(temp, stored, `${temp}-invalid`);
+  const valid = (dir: string): boolean => storedBuildRefusal(script, dir, treeRoot, hash) === null;
+  for (let attempt = 0; attempt < PUBLISH_ATTEMPTS; attempt++) {
+    try {
+      renameSync(temp, stored);
+      return;
+    } catch (err) {
+      if (!isOccupied(err)) throw err;
+    }
+    if (valid(stored)) return;
+    const aside = `${temp}-aside-${attempt}`;
+    try {
+      renameSync(stored, aside);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+      throw err;
+    }
+    try {
+      if (valid(aside)) {
+        try {
+          renameSync(aside, stored);
+          return;
+        } catch (err) {
+          if (!isOccupied(err)) throw err;
+        }
+      }
+    } finally {
+      rmSync(aside, { recursive: true, force: true });
+    }
+  }
+  throw new Error(`publish-contended: ${hash.slice(0, 12)} changed under ${PUBLISH_ATTEMPTS} attempts`);
 }
 
 /** Retention after a build; a failure to prune is ledgered and changes nothing else. */

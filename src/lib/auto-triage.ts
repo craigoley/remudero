@@ -10,7 +10,7 @@ import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { parse as parseYaml } from "yaml";
 import { observeFeedbackAdmission } from "./authority.js";
 import type { FeedbackAdmissionContext } from "./contributor-admission.js";
-import { assertOneFeedbackCopy, feedbackReadRoots, instanceStateDir } from "./feedback.js";
+import { assertOneFeedbackCopy, feedbackReadRoots, instanceStateDir, WAITING_TASK_DRAFT } from "./feedback.js";
 import { planDestinationRepository } from "./plan-destination.js";
 
 /**
@@ -950,8 +950,12 @@ export function decideAutoTriage(i: AutoTriageInputs): AutoTriageDecision {
 function feedbackEntriesOldestFirst(root: string, admission?: FeedbackAdmissionContext): Array<{ id: string; ts: string }> {
   // W1-T12202: the public root and, while the host file names one, the destination checkout. One id is read once.
   const texts = new Map<string, { path: string; text: string }>();
+  const destination = planDestinationRepository(instanceStateDir());
   for (const r of triageFeedbackRoots(root)) {
+    // W1-T17902: a task draft on the plan destination's main is filed by the plan garden, with no model call.
+    const drafts = destination.outcome === "named" && resolve(destination.checkoutDir) === resolve(r) ? currentMainFeedbackView(r)?.mainNames : undefined;
     for (const [id, copy] of feedbackTextsOf(r)) {
+      if (drafts?.has(`${id}.yaml`) && WAITING_TASK_DRAFT.test(copy.text)) continue;
       const held = texts.get(id);
       if (held === undefined) texts.set(id, copy);
       else assertOneFeedbackCopy(id, held, copy);

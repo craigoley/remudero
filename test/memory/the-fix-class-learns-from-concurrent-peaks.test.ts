@@ -164,6 +164,8 @@ test("W1-T13878 criterion 2: compaction keeps a garden sample at the exact read-
 test("W1-T13878 criterion 3: a legacy-hwm row recorded at release names why the tree went unmeasured", async (t) => {
   const faults = ["member-rss-missing", "member-status-unreadable", "listing-incomplete", "listing-failed"] as const;
   for (const fault of faults) {
+    // W1-T17609: an incomplete listing is stored with the bound that ended it.
+    const reason = fault === "listing-incomplete" ? "listing-incomplete: entry bound 1" : fault;
     await t.test(fault, () => {
       resetLearnedEstimateCacheForTests();
       let currentFault: typeof faults[number] | undefined;
@@ -203,9 +205,9 @@ test("W1-T13878 criterion 3: a legacy-hwm row recorded at release names why the 
         assert.equal(samples.length, 1, workerClass);
         assert.equal(samples[0]!.measurementBasis, "legacy-hwm", workerClass);
         assert.equal(samples[0]!.peakMib, 400, workerClass);
-        assert.equal(samples[0]!.unmeasuredReason, fault, `${workerClass} row keeps the first reason`);
+        assert.equal(samples[0]!.unmeasuredReason, reason, `${workerClass} row keeps the first reason`);
       }
-      assert.equal(text().match(new RegExp(`"why":"${fault}"`, "g"))?.length, 2, "both rows store the reason");
+      assert.equal(text().match(new RegExp(`"why":"${reason}"`, "g"))?.length, 2, "both rows store the reason");
     });
   }
   resetLearnedEstimateCacheForTests();

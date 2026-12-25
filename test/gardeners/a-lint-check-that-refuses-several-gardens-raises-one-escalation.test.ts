@@ -42,7 +42,7 @@ function overseer() {
     log: (step, extra) => logs.push({ step, ...extra }),
     escalate: (e) => { escalations.push(e); return `https://github.com/o/r/issues/${escalations.length}`; },
   };
-  const pass = (at: number) => runGardenerOverseer({ ...deps, clock: fixedClock(at) });
+  const pass = (at: number, more: Partial<GardenerOverseerPorts> = {}) => runGardenerOverseer({ ...deps, ...more, clock: fixedClock(at) });
   const events = (step: string) => logs.filter((r) => r.step === `gardener_overseer.${step}`);
   return { dir, rows, logs, escalations, pass, events, dispose: () => rmSync(dir, { recursive: true, force: true }) };
 }
@@ -137,6 +137,75 @@ test("W1-T12834 criterion 3: a check refusing two gardens keeps the per-garden n
     h.rows.push(refusal("hot-file", T0 + 3 * HOUR));
     h.pass(T0 + 3 * HOUR);
     assert.deepEqual(h.events("filing_class_blocked").map((r) => r.gardens), [["ci-friction", "hot-file", "scout"]]);
+  } finally { h.dispose(); }
+});
+
+/** Three gardens refused at T0, the class raised as issue 1, and the closer that records what it was asked to close. */
+function blockedClass() {
+  const h = overseer();
+  const closed: Array<[string, string]> = [];
+  const closeIssue = (url: string, comment: string): void => void closed.push([url, comment]);
+  h.rows.push(refusal("scout", T0), refusal("ci-friction", T0), refusal("hot-file", T0));
+  h.pass(T0, { closeIssue });
+  /** One garden pass an hour, after `from` and up to `to`: what the ledger of a working fleet holds. */
+  const work = (from: number, to: number): void => {
+    for (let at = from + HOUR; at <= to; at += HOUR) h.rows.push({ step: "garden.pass", name: "scout", exit: 0, ts: iso(at) });
+  };
+  const open = (): string[] => Object.keys((JSON.parse(readFileSync(join(h.dir, "gardener-overseer.json"), "utf8")) as { filingClasses: object }).filingClasses);
+  return { ...h, closed, closeIssue, work, open };
+}
+
+test("W1-T18887 criterion 3: a filing class closes the issue it opened after a quiet day", () => {
+  const h = blockedClass();
+  try {
+    h.work(T0, T0 + DAY);
+    h.pass(T0 + DAY - HOUR, { closeIssue: h.closeIssue });
+    assert.deepEqual([h.closed, h.open()], [[], ["design-invariant-proof"]], "a refusal inside the day keeps the issue open");
+
+    // A close that fails keeps the class, and the next pass asks again.
+    h.pass(T0 + DAY, { closeIssue: () => { throw new Error("GitHub is away"); } });
+    assert.deepEqual(h.events("clear_failed").map((r) => [r.check, r.issue_url, r.error]),
+      [["design-invariant-proof", "https://github.com/o/r/issues/1", "GitHub is away"]]);
+    assert.deepEqual([h.open(), h.events("filing_class_cleared")], [["design-invariant-proof"], []]);
+
+    h.pass(T0 + DAY, { closeIssue: h.closeIssue });
+    assert.deepEqual(h.closed.map(([url]) => url), ["https://github.com/o/r/issues/1"]);
+    assert.match(h.closed[0]![1], /No filing was refused by `design-invariant-proof` in the last 24 hours/);
+    assert.deepEqual([h.open(), h.events("filing_class_cleared").length], [[], 1]);
+    h.pass(T0 + DAY + HOUR, { closeIssue: h.closeIssue });
+    assert.equal(h.closed.length, 1, "it closes once");
+  } finally { h.dispose(); }
+});
+
+test("W1-T18887 criterion 4: a day the ledger does not show whole closes no issue", () => {
+  const h = blockedClass();
+  const { closeIssue } = h;
+  try {
+    // The ledger cannot be read: the pass fails as a whole.
+    assert.throws(() => h.pass(T0 + DAY, { closeIssue, readRows: () => { throw new Error("ledger union incomplete"); } }), /ledger union incomplete/);
+    // Nothing ran for a day: no refusal, and nothing else either.
+    h.pass(T0 + 2 * DAY, { closeIssue });
+    // The fleet is back, but for 17 of the 24 hours nobody was there to be refused.
+    h.work(T0 + 2 * DAY, T0 + 2 * DAY + 7 * HOUR);
+    h.pass(T0 + 2 * DAY + 7 * HOUR, { closeIssue });
+    assert.deepEqual([h.closed, h.open(), h.events("filing_class_cleared")], [[], ["design-invariant-proof"], []]);
+
+    h.work(T0 + 2 * DAY + 7 * HOUR, T0 + 3 * DAY);
+    h.pass(T0 + 3 * DAY, { closeIssue });
+    assert.deepEqual([h.closed.length, h.open()], [1, []], "a whole observed day closes it");
+  } finally { h.dispose(); }
+});
+
+test("W1-T18887: one pass closes one filing class, and the next pass closes the next", () => {
+  const h = blockedClass();
+  try {
+    h.rows.push(...["scout", "flow", "gate"].map((garden) => refusal(garden, T0, "pr-title")));
+    h.pass(T0, { closeIssue: h.closeIssue });
+    h.work(T0, T0 + DAY + HOUR);
+    h.pass(T0 + DAY, { closeIssue: h.closeIssue });
+    assert.equal(h.closed.length, 1);
+    h.pass(T0 + DAY + HOUR, { closeIssue: h.closeIssue });
+    assert.deepEqual([h.closed.map(([url]) => url), h.open()], [["https://github.com/o/r/issues/1", "https://github.com/o/r/issues/2"], []]);
   } finally { h.dispose(); }
 });
 

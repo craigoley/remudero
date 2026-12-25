@@ -8,10 +8,12 @@
 import { threadName } from "./thread-names.js";
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { setFlagsFromString } from "node:v8";
 import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isMainThread, parentPort, SHARE_ENV, Worker, workerData } from "node:worker_threads";
+import { heapGrowingFlag } from "./daemon-memory-policy.js";
 import { installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, setLedgerMemoRetentionContext } from "./ledger-union.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { captureSelectedRegistryIntent, copySelectedRegistryIntent, selectedRegistryObserverFromIntent,
@@ -33,7 +35,7 @@ import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerP
 import { createNavBadgeReadModelView, NAV_BADGE_VIEW_NAME } from "./nav-badge-view.js";
 import { createNowView, NOW_VIEW_NAME, releaseBoardSnapshots } from "./now-view.js";
 import { BOARD_CATALOG_WIRE_VERSION, createBoardCatalogParentBridge, createWorkerBoardCatalogClient,
-  isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest } from "./serve-plan-reload.js";
+  isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest, type PlanText } from "./serve-plan-reload.js";
 import { createOperatorAgentRowsView, OPERATOR_AGENT_ROWS_VIEW } from "./operator-agent-read-model.js";
 import { createTaskView, type ReadModelInstanceState as TaskViewInstanceState } from "./task-view.js";
 import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, releaseThreadPlans, threadPlanPin, type PinPost } from "./thread-plan.js";
@@ -81,7 +83,7 @@ import { commitDailyProgressPublication, type DailyProgressPublication } from ".
 import { createDailyProgressView, DAILY_PROGRESS_VIEW_NAME } from "./daily-progress-view.js";
 import { readModelCommand } from "./read-model-cli.js";
 import { createRepositoriesReadModelView } from "./repositories-view.js";
-import { answerThreadHeaps, askNestedThreadHeaps, workerThreads, type ThreadHeapsAnswer, type ThreadHolds, type ThreadHoldsSnapshot } from "./worker-heaps.js";
+import { answerThreadHeaps, askNestedThreadHeaps, ownHeapReading, readChildProcessMemory, threadHeapsAsker, workerThreads, type ChildProcessMemory, type ThreadHeapsAnswer, type ThreadHolds, type ThreadHoldsSnapshot } from "./worker-heaps.js";
 import { createViewShadow, fileShadowStore, readShadowEvidence, storedShadowReadinessReader, unreadySources, viewShadowPath, type ShadowLegacy, type ShadowPopulation, type ShadowReadiness, type ShadowRequest, type ShadowSample, type ShadowSampleIdentity, type ViewShadow } from "./view-shadow.js";
 import { INBOX_VIEW_NAME, INBOX_QUALIFICATION_ERROR_META, INBOX_QUALIFICATION_PENDING, INBOX_QUALIFICATION_POPULATION_META, inboxQualificationPolicy, inboxShadowPopulation, inboxShadowSampleKey, parseInboxShadowPopulation, restoreInboxShadowPopulation, type InboxQualificationScope } from "./inbox-view.js";
 import { effectiveViewMode, oldestAsOf, READ_MODEL_STATUS_VIEW, shadowSampled, shownReadiness, viewEtag, viewKey, type EffectiveViewMode, type ViewBody, type ViewBodyEntry, type ViewSource, type ViewSwitchMode } from "./views.js";
@@ -140,11 +142,11 @@ function catalogReplyFromParent(msg: unknown): unknown {
 }
 
 /** W1-T14052: a plan pin as it crosses to the read-model child: its SharedArrayBuffer of blobs travels as bytes. */
-type PlanPinWire = { type: "plan_pin"; pin: PinPost["pin"]; gitMs?: number; text?: { bytes: Uint8Array; labels: string[]; ends: number[] } };
+type PlanPinWire = { type: "plan_pin"; pin: PinPost["pin"]; gitMs?: number; text?: Omit<PlanText, "buffer"> & { bytes: Uint8Array } };
 
 function planPinForChild({ pin, text, gitMs }: PinPost): PlanPinWire {
   return { type: "plan_pin", pin, ...(gitMs === undefined ? {} : { gitMs }),
-    ...(text ? { text: { bytes: Buffer.from(new Uint8Array(text.buffer)), labels: text.labels, ends: text.ends } } : {}) };
+    ...(text ? { text: { bytes: Buffer.from(new Uint8Array(text.buffer)), labels: text.labels, ends: text.ends, ...(text.hashes ? { hashes: text.hashes } : {}) } } : {}) };
 }
 
 /** The child's side of {@link planPinForChild}, or undefined for any other message. */
@@ -154,7 +156,7 @@ function planPinFromParent(msg: unknown): PinPost | undefined {
   if (!wire.text || !(wire.text.bytes instanceof Uint8Array)) return { pin: wire.pin, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
   const buffer = new SharedArrayBuffer(wire.text.bytes.byteLength);
   new Uint8Array(buffer).set(wire.text.bytes);
-  return { pin: wire.pin, text: { buffer, labels: wire.text.labels, ends: wire.text.ends }, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
+  return { pin: wire.pin, text: { buffer, labels: wire.text.labels, ends: wire.text.ends, ...(wire.text.hashes ? { hashes: wire.text.hashes } : {}) }, ...(wire.gitMs === undefined ? {} : { gitMs: wire.gitMs }) };
 }
 
 /** W1-T13205: wrap a forked read-model child as a {@link ReadModelWorkerPort}. */
@@ -1218,6 +1220,8 @@ interface Slot {
   catchUp?: { startedAt: number; ticks: number; maxTickMs: number; lines: number; sourceBytes: number; loggedAt: number };
   /** Present while work is outstanding and nothing commits: the watchdog's episode. */
   stall?: { since: number; generation: number; reopened: boolean; escalated: boolean };
+  /** W1-T18787: the last try found an instance that is declared but not installed; one ledger row per episode. */
+  notInstalled?: boolean;
   /** The next background integrity check: at once after an unclean shutdown, else on the interval. */
   integrity?: { at: number; reason: string; running: boolean };
 }
@@ -1454,6 +1458,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       }
       Object.assign(slot.state, { tickedAt, generation: Number(db.meta("generation")), failures: 0, newestTs: newest == null ? null : fixedClock(Number(newest)).iso() });
       delete slot.state.reason;
+      slot.notInstalled = false;
       if (result.unread.length > 0) slot.state.reason = `unread archives: ${result.unread.join("; ")}`;
       trackCatchUp(slot, result, now, tickedAt);
       slot.backoffUntil = 0;
@@ -1465,10 +1470,38 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       }
       watchProgress(slot, tickedAt, result.pending || result.unread.length > 0);
     } catch (error) {
+      if (isNotInstalled(slot, error)) return waitForInstall(slot, now);
+      slot.notInstalled = false;
       // failSlot logs it, backs this instance off, and closes the slot on a lost lease.
       failSlot(slot, now, error);
       watchProgress(slot, now, true);
     }
+  }
+
+  /**
+   * W1-T18787: the instance list comes from the checkout's registry, so a new instance is on it from the merge until the
+   * host installs it. That is a wait, not a fault: its mount is absent as a whole AND its store has never held a row.
+   * An instance that was read before, a mount without its state folder, and core stay errors.
+   */
+  function isNotInstalled(slot: Slot, error: unknown): boolean {
+    if (slot === slots[0] || (error as NodeJS.ErrnoException).code !== "ENOENT" || !slot.db) return false;
+    if (existsSync(dirname(slot.instance.ledgerDir))) return false;
+    try {
+      return slot.db.prepare("SELECT 1 FROM seen LIMIT 1").get() === undefined;
+    } catch {
+      // deliberate: a store that cannot say whether it ever held a row proves nothing, so the failure stays a failure.
+      return false;
+    }
+  }
+
+  function waitForInstall(slot: Slot, now: number): void {
+    slot.state.failures = 0;
+    slot.state.reason = "not installed: this server has no folder for the instance and has never read a row from it";
+    slot.backoffUntil = now + READ_MODEL_MAX_BACKOFF_MS;
+    watchProgress(slot, now, false);
+    if (slot.notInstalled) return;
+    slot.notInstalled = true;
+    log("read_model.not_installed", { instance: slot.instance.name, retryInMs: READ_MODEL_MAX_BACKOFF_MS });
   }
 
   function projectSlot(slot: Slot): ProjectorTickResult {
@@ -3139,14 +3172,19 @@ function hostOf(slowLane: SlowLaneConfig | undefined): { host?: HostViewConfig }
  * W1-T13205: the read-model child process. The parent sends {type:"init", data, stopReceipt} first; this runs the same
  * {@link runReadModelWorker} over the IPC channel, writes the stop receipt once the leases are released, applies
  * {type:"env"} token updates, and exits when the parent goes away.
+ *
+ * W1-T18790: before any thread starts it takes the init's `heapGrowingPercent`, which V8 applies to every thread of the
+ * process. OBSERVED 2026-12-24: at V8's default the slow lane held 1,301 MiB while each file it reads is under 103 MiB
+ * once parsed, and its own SLOW_LANE_HEAP_MB did not stop it.
  */
 export function runReadModelProcessChild(): void {
   const send = (value: unknown): void => { if (process.connected) process.send!(value as never); };
   // W1-T17591: this process's rotation inflates, booked to the code that asked for each.
   installLedgerRotationReadSink((reads) => send({ type: "log", step: LEDGER_ROTATION_READS_STEP, extra: { thread: "read-model", pid: process.pid, ...reads } }));
   process.on("disconnect", () => process.exit(0));
-  process.once("message", (first: { type?: string; data?: Omit<ReadModelWorkerData, "signal">; stopReceipt?: string }) => {
+  process.once("message", (first: { type?: string; data?: Omit<ReadModelWorkerData, "signal">; stopReceipt?: string; heapGrowingPercent?: number }) => {
     if (first?.type !== "init" || !first.data) return void process.exit(1);
+    if (first.heapGrowingPercent !== undefined) setFlagsFromString(heapGrowingFlag(first.heapGrowingPercent));
     const receipt = first.stopReceipt;
     const listeners: Array<(msg: { type?: string }) => void> = [];
     const profileChildThreads = createThreadProfileResponder("read-model", (step, extra) => send({ type: "log", step, extra }));
@@ -3281,7 +3319,7 @@ export function runReadModelWorker(
       slowLane?.catalog(msg);
       return void views.catalog(msg);
     }
-    if (answerThreadHeaps(port, msg, threads, views.holdsOf)) return;
+    if (answerThreadHeaps(port, msg, threads, views.holdsOf, systemClock, isMainThread ? ownHeapReading : undefined)) return;
     if (msg.type === "shadow") return void views.shadow(msg as unknown as ShadowRequest);
     if (msg.type === "want") return void views.want((msg as unknown as { view: string }).view, (msg as unknown as { key: string }).key);
     if (msg.type === "read") {
@@ -3433,6 +3471,8 @@ export interface ReadModelWorkerHandle {
   shadow(request: ShadowRequest): void;
   /** W1-T17589: asks the read-model child process to profile its threads and log one serve.thread_profile row. */
   threadProfile?(reason: string): void;
+  /** W1-T18664: the read-model child process's memory; undefined while the worker is a thread, whose heaps serve reads as its own. */
+  processMemory?(): Promise<ChildProcessMemory | undefined>;
   /** Asks the worker to materialize a key of an on-demand view (view-demand.ts); false when no worker is running to ask. */
   want?(view: string, key: string): boolean;
   /** While started, offers `sample` every key of each view switched `shadow` or `auto` on each switch recheck; its throttle keeps one per sample period. */
@@ -3461,6 +3501,9 @@ export interface ReadModelWorkerOptions {
   escalationRepository?: string;
   /** W1-T10290: handed to the worker thread in its data for the oracle child's command line. */
   childHeapArgs?: readonly string[];
+  /** W1-T18790: the growth percent the child process collects its threads' heaps under. A worker thread never takes it: V8
+   *  would apply it to the whole of serve. */
+  processHeapGrowingPercent?: number;
   /** Opens or closes a recycle loop's issue off serve's event loop; absent, one thread per request on `escalationRepository`. */
   issueRequest?: (request: ReadModelIssueRequest) => Promise<ReadModelIssueAnswer>;
   every?: (run: () => void, ms: number) => () => void;
@@ -3602,10 +3645,13 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
   // last handed to it.
   let stopReceipt: string | undefined;
   let sentToken: string | undefined;
+  /** W1-T18664: how the running child is asked for its memory. */
+  let readProcessMemory: (() => Promise<ChildProcessMemory>) | undefined;
   // W1-T13683: the environment switch, or else switches.json's `process`; one row names which.
   const processMode = readModelProcessMode(process.env, readModelSwitchesPath(opts.stateDir));
-  opts.log?.(READ_MODEL_PROCESS_MODE_STEP, processMode);
   const asChild = processMode.mode === "child";
+  const growth: { heapGrowingPercent?: number } = asChild && opts.processHeapGrowingPercent !== undefined ? { heapGrowingPercent: opts.processHeapGrowingPercent } : {};
+  opts.log?.(READ_MODEL_PROCESS_MODE_STEP, { ...processMode, ...(growth.heapGrowingPercent === undefined ? {} : { heap_growing_percent: growth.heapGrowingPercent }) });
   const sendToken = (): void => {
     const token = process.env.GH_TOKEN;
     if (!asChild || !worker || token === sentToken) return;
@@ -3793,9 +3839,14 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       const { signal: _signal, ...plain } = data;
       const launched = (opts.fork ?? forkWorkerEntry)(import.meta.url, [READ_MODEL_PROCESS_CHILD_ARG],
         { execArgv: [...process.execArgv], serialization: "advanced", stdio: ["ignore", "inherit", "inherit", "ipc"] }, { override: opts.workerUrl });
-      spawned = childPort(launched.child);
+      const port = childPort(launched.child);
+      spawned = port;
+      const asker = threadHeapsAsker((request) => port.postMessage(request));
+      heapAnswer = asker.settle;
+      const pid = launched.child.pid;
+      readProcessMemory = pid === undefined ? undefined : () => readChildProcessMemory({ name: "read-model", pid, ask: asker.ask });
       sentToken = undefined;
-      launched.child.send({ type: "init", data: plain, stopReceipt } as never);
+      launched.child.send({ type: "init", data: plain, stopReceipt, ...growth } as never);
       signal = undefined;
       worker = spawned;
       sendToken();
@@ -3834,6 +3885,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       if (worker === spawned) stopPlanForward();
       if (worker !== spawned || stopping) return;
       worker = undefined;
+      readProcessMemory = undefined;
       deaths++;
       const delayMs = Math.min((opts.tickMs ?? READ_MODEL_TICK_MS) * 2 ** deaths, READ_MODEL_MAX_BACKOFF_MS);
       opts.log?.("read_model.worker_exited", { code, deaths, respawnInMs: delayMs });
@@ -3934,6 +3986,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
     },
     shadow: (request) => worker?.postMessage({ type: "shadow", ...request }),
     // W1-T17589: only the child process answers; a worker thread is profiled with the generation that holds it.
+    processMemory: async () => worker ? readProcessMemory?.() : undefined,
     threadProfile: (reason) => worker?.postMessage({ type: READ_MODEL_THREAD_PROFILE_MESSAGE, reason }),
     want: (view, key) => {
       if (!worker) return false;

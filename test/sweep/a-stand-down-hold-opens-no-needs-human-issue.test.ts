@@ -61,6 +61,11 @@ function fixture(t: { after: (fn: () => void) => void }, opts: { heldForMs?: num
     ...(opts.parked === false ? {} : { parkedPr: effects.parkedPr }),
     fixProgressJudge: opts.judge ?? (async () => ({ verdict: "change-approach", reason: "the same round stood down twice",
       approach: "strike on new evidence only" })),
+    withRebuildCloseFence: async (_pr, _head, writeNote, close) => {
+      if (!writeNote()) return { closed: false };
+      await close();
+      return { closed: true };
+    },
     readTaskContractRevision: () => contract.revision,
     arm: () => { calls.push("arm"); },
     close: (candidate) => { calls.push("close"); closed.add(candidate.prNumber); },

@@ -9,7 +9,9 @@ import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmdirSync, rmSync, statSync, truncateSync, watch as fsWatch, type FSWatcher } from "node:fs";
 import { setPriority as osSetPriority } from "node:os";
+import { Socket } from "node:net";
 import { basename, dirname, join } from "node:path";
+import { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
@@ -40,6 +42,7 @@ import { rankTestSlotChildForOutOfMemory, type OutOfMemoryChildKind, type OutOfM
 import { waitingStarts } from "./host-memory-admission.js";
 import { copySelectedRegistryIntent, qualifySelectedRegistryIntent } from "./selected-registry-consumers.js";
 import { adoptRunChildReservation, reserveRunChild, runChildReservationAdoptable } from "./run-child-reservation.js";
+import { PROBE_VERDICTS_FD, PROCESS_PROBE_VERDICTS, serveProbeVerdicts, type ProbeVerdictCache } from "./probe-verdicts.js";
 import type { RunResult } from "./run-result.js";
 import { isWorkerProviderId, type WorkerProviderId } from "./config.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -712,7 +715,9 @@ export interface SpawnRunChildPorts {
   enginePin?: EnginePinOptions;
   launch?: (engine: EngineRef, args: readonly string[], log: Log) => EngineChildLaunch;
   /** `offerPipe` adds fd 3 as a pipe, for the verified ops catalog blobs (W1-T13691). */
-  spawn?: (command: string, args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv; stderrFd: number; offerPipe?: true }) => ChildProcess;
+  spawn?: (command: string, args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv; stderrFd: number; offerPipe?: true; verdictPipe?: true }) => ChildProcess;
+  /** W1-T18827: the sandbox proofs served to a build on fd 4; default this daemon's own. */
+  probeVerdicts?: ProbeVerdictCache;
   /** Admission and the reservation, in the daemon, before the spawn. The default is {@link reserveRunChild}. */
   reserve?: (entryKind: RunChildEntryKind, runId: string, admission: { signal: AbortSignal; sinceMs?: number }) => Promise<LearnedReservation>;
   /** W1-T10001: the fleet STOP/PAUSE hold, read again once the reservation admits and before the spawn. Default: the local flag files under `input.root`. */
@@ -947,7 +952,7 @@ async function reserveWhilePending(
 const defaultRunChildSpawn: NonNullable<SpawnRunChildPorts["spawn"]> = (command, args, options) =>
   nodeSpawn(command, [...args], {
     cwd: options.cwd, env: options.env, detached: true,
-    stdio: options.offerPipe ? ["ignore", "ignore", options.stderrFd, "pipe"] : ["ignore", "ignore", options.stderrFd],
+    stdio: ["ignore", "ignore", options.stderrFd, options.offerPipe ? "pipe" : "ignore", ...(options.verdictPipe ? ["pipe" as const] : [])],
   });
 
 export const RUN_CHILD_OPS_BLOBS_UNSENT_STEP = "run_child.ops_blobs_unsent";
@@ -1097,6 +1102,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
         reservationId: runReservation.id ?? "", options,
         ...(input.work ? { work: input.work } : {}),
         ...(offer ? { opsCatalogBlobsOffered: true } : {}),
+        ...(input.work ? {} : { probeVerdictsServed: true }),
       } as RunChildSpec), ports.enginePin);
     } catch (error) {
       inFlightRunDirs.delete(dir);
@@ -1133,13 +1139,18 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     child = (ports.spawn ?? defaultRunChildSpawn)(process.execPath, [...nodeArgs, ...launch.argv], {
       // W1-T13179: beside the divisor, the registry file this daemon read at its start and its wait bound.
       cwd: launch.cwd, env: { ...(ports.env ?? process.env), [INSTALLATION_SHARE_DIVISOR_ENV]: String(shareDivisor), ...runChildInstallationEnv() },
-      stderrFd, ...(offer ? { offerPipe: true as const } : {}),
+      stderrFd, ...(offer ? { offerPipe: true as const } : {}), ...(input.work ? {} : { verdictPipe: true as const }),
     });
     if (child.pid === undefined) throw new Error("the run child has no pid (spawn failed)");
     rankChildForOutOfMemory(child.pid, "worker", log, ports.outOfMemory);
     void lowerRunChildPriority(child.pid, log, ports.priority);
     reservation.bindRoot(child.pid);
     if (offer) offerOpsCatalogBlobs(child, offer, { task_id: input.taskId, run_id: runId }, log);
+    const verdictPipe = input.work ? undefined : child.stdio?.[PROBE_VERDICTS_FD];
+    if (verdictPipe instanceof Duplex) {
+      serveProbeVerdicts(verdictPipe, ports.probeVerdicts ?? PROCESS_PROBE_VERDICTS);
+      if (verdictPipe instanceof Socket) verdictPipe.unref(); // a build outlives its daemon, so it must not hold the daemon open
+    }
   } catch (error) {
     inFlightRunDirs.delete(runDir(input.stateRoot, runId));
     try {
@@ -1626,7 +1637,7 @@ export async function decideReviewPath<T>(
 
 const STALE_AT_OWN_START = "reviewer-stale-at-start";
 const VERDICT_CAUSES: ReadonlySet<string> = new Set(["verdict-failure", "verdict-pending", "verdict-not-success"]);
-const NO_VERDICT_CAUSES: ReadonlySet<string> = new Set(["closed-before-review", "review-claim-held", "own-task-record-missing"]);
+const NO_VERDICT_CAUSES: ReadonlySet<string> = new Set(["closed-before-review", "left-to-person", "review-claim-held", "own-task-record-missing"]);
 
 /** W1-T12226: `verdict` when the child posted its verdict status, `no_verdict` when it correctly had nothing to post. */
 function freshTreeEndedAs(code: number, cause: string): "verdict" | "no_verdict" | "defect" {

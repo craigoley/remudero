@@ -113,7 +113,9 @@ export const isRepeatCause = (step: string): boolean => step.startsWith("repeat.
 
 /** One daemon's day of one cause that is repeated somewhere. */
 export interface RepeatDay extends Pick<RepeatEnding, "rows" | "most" | "subject"> { instance: string; day: string; ends: number }
-export interface RepeatFault { cause: string; step: string; ending: string; limit: number; days: RepeatDay[] }
+/** Why a cause that reached its limit is not filed now: its daemons went on without it, or say nothing newer yet. */
+export type RepeatHeld = "stopped" | "no-newer-ends";
+export interface RepeatFault { cause: string; step: string; ending: string; limit: number; days: RepeatDay[]; held?: RepeatHeld }
 
 /** The last answer for each daemon's day: a later one holds all that an earlier one did. */
 function latestDays(rows: readonly Row[]): Row[] {
@@ -128,6 +130,21 @@ function latestDays(rows: readonly Row[]): Row[] {
 const endingsOf = (row: Row): RepeatEnding[] => row.endings as RepeatEnding[];
 const isRepeated = (e: RepeatEnding): boolean => e.most >= (REPEAT_LIMITS[e.step] ?? Infinity);
 
+/** A longer stretch than this also holds what happened before a fix, so it cannot show that a cause goes on. */
+const NEWEST_STRETCH_MAX_HOURS = 2 * REPEATS_EVERY_HOURS;
+
+/** W1-T18742: whether one daemon still ends that way: what its newest answer adds to the one before it on the same day.
+ *  A stretch in which the step never ended (a parked or idle daemon) proves nothing, so the cause waits for a later one. */
+function heldOn(rows: readonly Row[], instance: string, cause: string, step: string): RepeatHeld | undefined {
+  const answers = rows.filter((r) => r.step === REPEATS_READ_STEP && r.answered === true && Array.isArray(r.endings) && String(r.instance) === instance)
+    .sort((a, b) => String(a.day).localeCompare(String(b.day)) || Number(a.through_hour) - Number(b.through_hour));
+  const newest = answers.at(-1)!;
+  const before = answers.filter((r) => r.day === newest.day && Number(r.through_hour) < Number(newest.through_hour)).at(-1);
+  const added = (count: (row: Row) => number): number => count(newest) - (before === undefined ? 0 : count(before));
+  if (added((r) => Number(r.through_hour)) > NEWEST_STRETCH_MAX_HOURS || added((r) => Number((r.ends as Row | undefined)?.[step] ?? 0)) <= 0) return "no-newer-ends";
+  return added((r) => endingsOf(r).find((e) => repeatCause(e.step, e.ending) === cause)?.rows ?? 0) > 0 ? undefined : "stopped";
+}
+
 /** Every cause that reached its limit, with every daemon's count of it: one at none beside one at many is the best clue. */
 export function repeatFaults(rows: readonly Row[]): RepeatFault[] {
   const days = latestDays(rows);
@@ -137,12 +154,15 @@ export function repeatFaults(rows: readonly Row[]): RepeatFault[] {
     faults.set(cause, { cause, step: e.step, ending: e.ending, limit: REPEAT_LIMITS[e.step]!, days: [] });
   }
   for (const fault of faults.values()) {
-    const seenOn = new Set(days.filter((d) => endingsOf(d).some((e) => isRepeated(e) && repeatCause(e.step, e.ending) === fault.cause)).map((d) => d.day));
+    const reached = days.filter((d) => endingsOf(d).some((e) => isRepeated(e) && repeatCause(e.step, e.ending) === fault.cause));
+    const seenOn = new Set(reached.map((d) => d.day));
     for (const d of days.filter((row) => seenOn.has(row.day))) {
       const e = endingsOf(d).find((x) => repeatCause(x.step, x.ending) === fault.cause);
       fault.days.push({ instance: String(d.instance), day: String(d.day), ends: Number((d.ends as Row | undefined)?.[fault.step] ?? 0),
         rows: e?.rows ?? 0, most: e?.most ?? 0, subject: e?.subject ?? "" });
     }
+    const held = [...new Set(reached.map((d) => String(d.instance)))].map((instance) => heldOn(rows, instance, fault.cause, fault.step));
+    if (!held.includes(undefined)) fault.held = held.includes("no-newer-ends") ? "no-newer-ends" : "stopped";
     fault.days.sort((a, b) => b.most - a.most || b.rows - a.rows || b.ends - a.ends || a.instance.localeCompare(b.instance));
   }
   return [...faults.values()];
