@@ -6,9 +6,8 @@ import { DECLARED_BRANCH_GUARDS, readAutomaticBranchReapState, writeAutomaticBra
   type PatchIdMiss } from "#src/lib/branch-reaper.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { hostWorktreeGit } from "#src/lib/worktree-git.js";
-import { runAutomaticBranchReapRung } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
-import { reapBranchesCommand } from "#test/helpers/run-task-test.js";
+import { reapBranchesCommand, runAutomaticBranchReapRung } from "#test/helpers/run-task-test.js";
 
 /** An origin whose `held` branch has two commits: one changes `a`, one changes `b`. Neither is in main. */
 function fixture(t: TestContext) {
