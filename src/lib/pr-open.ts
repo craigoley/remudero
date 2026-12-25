@@ -213,6 +213,8 @@ export interface RefusedProofAtOpen {
   status: number | null;
   /** The bounded tail of the run's output. */
   detail: string;
+  /** W1-T17377: the SHA the runner was given as its base; absent for a head-only guard proof. */
+  mergeBase?: string;
 }
 
 /** BACKSTOP: the longest check-proof output tail a `pr.open_refused` row carries, so one row stays readable. */
@@ -342,6 +344,7 @@ export function recordRefusedPrOpen(
     ...(err.refusedProof
       ? { proof: err.refusedProof.proof, proof_status: err.refusedProof.status, proof_output: boundedTail(err.refusedProof.detail, REFUSED_PROOF_DETAIL_MAX) }
       : {}),
+    ...(err.refusedProof?.mergeBase !== undefined ? { merge_base: err.refusedProof.mergeBase } : {}),
     ...(err.runnerConfigDigest !== undefined ? { runner_config_digest: err.runnerConfigDigest } : {}),
     ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
     ...(at.contractRevision !== undefined ? { pre_dispatch_contract_revision: at.contractRevision } : {}),
@@ -957,6 +960,9 @@ export function openPullRequestChecked(
       const inconclusive: InconclusiveProofAtOpen | undefined = !stale && proofInconclusive(result)
         ? { proof, detail: detail.length > 3000 ? detail.slice(-3000) : detail, checkedBody, attempts: result.attempts ?? 1 }
         : undefined;
+      const refusedProof: RefusedProofAtOpen = {
+        proof, status: result.status, detail: boundedTail(detail, REFUSED_PROOF_DETAIL_MAX), mergeBase: proofBase,
+      };
       if (!stale && result.status === NO_MATCH_PROOF && COLLECTED_NOTHING_CAUSE.test(detail)) {
         return reject(
           `${taskId} proof collected no tests (${proof}): the runner's scope does not reach the files holding its title, ` +
@@ -965,7 +971,7 @@ export function openPullRequestChecked(
           undefined,
           undefined,
           runnerConfigDigest(repoRoot, "HEAD"),
-          { proof, status: result.status, detail: boundedTail(detail, REFUSED_PROOF_DETAIL_MAX) },
+          refusedProof,
         );
       }
       return reject(
@@ -976,7 +982,7 @@ export function openPullRequestChecked(
           : { proof, detail, checkedBody },
         inconclusive,
         undefined,
-        { proof, status: result.status, detail: boundedTail(detail, REFUSED_PROOF_DETAIL_MAX) },
+        refusedProof,
       );
     }
   }

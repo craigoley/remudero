@@ -292,7 +292,7 @@ test("W1-T4102: every build daemon is launched with a memory ceiling that leaves
   const { args, output } = recycle(HOST_MIB);
   const ceiling = CORE_KEPT_MIB; // an overcommitted host: core keeps its own peak, here its floor (W1-T11130)
   assert.ok(args.includes(`--memory=${ceiling}m`), `ceiling = core's own peak, the formula being below it:\n${args.join(" ")}`);
-  assert.ok(args.includes(`--memory-swap=${ceiling + 4096}m`), "swap is bounded, so the container pages its own memory");
+  assert.ok(args.includes(`--memory-swap=${ceiling + 8192}m`), "swap is bounded, so the container pages its own memory");
   assert.ok(args.includes("--cpu-shares=2800"));
   assert.match(output, /resource policy — build: cpu-shares 2800; memory ceiling/);
 });

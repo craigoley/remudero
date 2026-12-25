@@ -51,6 +51,7 @@ import { killProcessGroup } from "./worker-containment.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { keptOpsCatalogBlobsForChild, OPS_CATALOG_MAX_OFFER_BYTES } from "./ops-catalog-source.js";
 import type { ReviewerCodeFreshness } from "./self-sync.js";
+import { withRunChildAllocator } from "./run-child-allocator.js";
 import { workerSpawnRetiredBy } from "./worker.js";
 import { reviewLanePr } from "./review.js";
 
@@ -1138,7 +1139,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     spawnedAt = clock();
     child = (ports.spawn ?? defaultRunChildSpawn)(process.execPath, [...nodeArgs, ...launch.argv], {
       // W1-T13179: beside the divisor, the registry file this daemon read at its start and its wait bound.
-      cwd: launch.cwd, env: { ...(ports.env ?? process.env), [INSTALLATION_SHARE_DIVISOR_ENV]: String(shareDivisor), ...runChildInstallationEnv() },
+      cwd: launch.cwd, env: withRunChildAllocator({ ...(ports.env ?? process.env), [INSTALLATION_SHARE_DIVISOR_ENV]: String(shareDivisor), ...runChildInstallationEnv() }),
       stderrFd, ...(offer ? { offerPipe: true as const } : {}), ...(input.work ? {} : { verdictPipe: true as const }),
     });
     if (child.pid === undefined) throw new Error("the run child has no pid (spawn failed)");

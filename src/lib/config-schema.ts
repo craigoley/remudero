@@ -631,6 +631,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("RMD_REVIVAL_LOG", "Names the host watchdog's revival log, which the launcher hands rmd progress-watchdog so a container that died before node counts as a crash loop.", ["src/lib/progress-watchdog.ts"]),
   envEntry("RMD_RUN_CHILD_DIR", "Marks a run child so credential readers never fall back to the daemon's socket.", ["src/run-child-main.ts", "src/lib/secret-boundary.ts"]),
   envEntry("RMD_RUN_CHILD_GIT_SOCKET", "Carries the run child's own git credential socket to its worker spawns.", ["src/run-child-main.ts", "src/lib/secret-boundary.ts"]),
+  envEntry("RMD_RUN_CHILD_LAUNCHER_TUNABLES", "Set by the daemon on a run child whose GLIBC_TUNABLES it extended: the value before, which the child restores before it starts anything (W1-T18940).", ["src/lib/run-child-allocator.ts"]),
   envEntry("RMD_SELF_SYNC_DONE", "Guards CLI self-sync re-exec loops.", ["src/lib/self-sync.ts", "src/lib/commit-message.ts", "src/run-task.ts"]),
   envEntry("RMD_SERVE_HOST", "Overrides operator console bind hosts.", ["src/lib/serve.ts", "src/lib/launchd.ts", "src/run-task.ts"]),
   envEntry("RMD_SERVE_PORT", "Selects the deployment port and overrides serve.port for local serve and Inbox CLI port resolution.", ["src/lib/inbox-cli-serve.ts", "deploy/serve-container.sh", "deploy/host-update.sh"]),
