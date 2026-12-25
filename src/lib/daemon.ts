@@ -653,13 +653,19 @@ export async function readClosedDependencyRows(stateDir: string): Promise<Readon
 /** W1-T14707: `extraSteps` lets a caller add rows it writes and reads back itself, after the daemon's own list. */
 export function readRestartHistoryLines(stateDir: string, nowMs = systemClock.now(),
   rotationRecords?: LedgerRotationHook, extraSteps: readonly string[] = []): readonly string[] {
+  const sinceTs = fixedClock(nowMs - RESTART_HISTORY_WINDOW_MS).iso();
+  const steps = [...RESTART_HISTORY_STEPS, ...extraSteps];
   const read = readLedgerUnionRecordsSync(stateDir, {
     rotationRecords: rotationRecords ?? restartHistoryDigests(stateDir, extraSteps),
-    refuseIncomplete: true, sinceTs: fixedClock(nowMs - RESTART_HISTORY_WINDOW_MS).iso(),
+    refuseIncomplete: true, sinceTs,
     rotationWindowMs: RESTART_HISTORY_WINDOW_MS,
-    step: [...RESTART_HISTORY_STEPS, ...extraSteps],
+    step: steps,
   });
-  if (!read.ok) throw new Error(`restart history unreadable: ${[...read.unread, ...read.unclassified].join(", ")}`);
+  // W1-T15807: the refusal names the window it asked for and the steps it could not read, so it can be attributed to a window.
+  if (!read.ok) {
+    throw new Error(`restart history unreadable: ${[...read.unread, ...read.unclassified].join(", ")} `
+      + `(window start ${sinceTs}; steps ${steps.join(", ")})`);
+  }
   return read.rows.map((row) => JSON.stringify(row));
 }
 
