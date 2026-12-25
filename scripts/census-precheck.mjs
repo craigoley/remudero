@@ -1876,6 +1876,11 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed }) => changed.some((p) => [".gitignore", "scripts/census-precheck.mjs",
       "test/rules/the-root-scratch-ignore-stays-root-only.test.ts"].includes(p)),
     remedy: "preserve the operator-approved root-only scratch ignore and existing or tracked contents" },
+  // W1-T18829: only a push that adds or changes a protected name, or the list of them, can make the answer differ.
+  { testFile: "test/rules/no-empty-sandbox-file-is-tracked.test.ts",
+    trigger: ({ changed }) => changed.some((p) => /^(\.[a-z_]+|\.mcp\.json|\.claude\/[^/]+)$/.test(p) || [
+      "src/lib/porcelain-status.ts", "test/rules/no-empty-sandbox-file-is-tracked.test.ts"].includes(p)),
+    remedy: "delete the empty file that an agent's sandbox left at this name" },
   // The trust-root census joins a push that changes the scanner, or a file that instructs an agent whose new text the
   // same scanner refuses. A clean plan or doctrine push starts no child.
   { testFile: "test/rules/trust-root-hidden-text-census.test.ts",

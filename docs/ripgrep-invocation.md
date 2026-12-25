@@ -1,6 +1,6 @@
 # Ripgrep invocation inside task workers
 
-Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default; the empty root .ripgreprc has no effect.
+Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default, and ripgrep never finds a .ripgreprc by name.
 
 Observed on 2026-12-15 in the Codex worker checkout
 `run-W1-T15405-1797320108760`. Repository evidence and live measurements are
@@ -85,6 +85,9 @@ PCRE2 10.45 is available (JIT is available)
 unset in this worker shell; this is a measured absence, not an UNKNOWN probe.
 
 ## Why the root configuration file is inert
+
+The root `.ripgreprc` measured here was an empty file that an agent's sandbox had left; W1-T18829 removed it. The
+measurements stand for any file at that path.
 
 rg never discovers .ripgreprc by name. It reads a configuration file when
 `RIPGREP_CONFIG_PATH` points at it, unless `--no-config` disables configuration.

@@ -28,7 +28,7 @@ const blockedPapercutReport = [
 const blockedReportExcerpt = "REPORT: implementation blocked\nThe checkout could not be updated.";
 
 async function blockedRun(options: RunFixtureOptions, ...impl: WorkerResult[]) {
-  const fx = buildRun("grep: seed in README.md", options);
+  const fx = buildRun("grep: NEVER_WRITTEN_MARK in README.md", options);
   let calls = 0;
   const prompts: string[] = [];
   const toolBounds: Array<readonly string[] | undefined> = [];

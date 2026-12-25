@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { test, type TestContext } from "node:test";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -18,9 +19,7 @@ const RESOLVE = ["--resolved", "--source", "clock-sweep"];
 const issue = (number: number, source: string, extra = "") => ({ number, body: markerFor(source) + extra });
 const list = (issues: unknown[]) => ({ when: "issue list", stdout: JSON.stringify(issues) });
 
-function failingReport(unreached = ["unreached"]) {
-  const passed = ["recovered", "also-recovered"];
-  const drifted = ["still-drifting", "new-drift"];
+function failingReport(unreached = ["unreached"], passed = ["recovered", "also-recovered"], drifted = ["still-drifting", "new-drift"]) {
   const runnable = [...passed, ...drifted, ...unreached];
   const drift = drifted.map((suite) => ({ suite, fuse: 7, titles: [], detail: "" }));
   const progress = [...passed, ...drifted].map((suite, i) =>
@@ -60,10 +59,10 @@ function run(t: TestContext, args: string[], route: GhShimRoute, report?: string
 
 const closes = (calls: string[]) => calls.filter((call) => call.startsWith("issue close "));
 
-function failingAggregate() {
+function failingAggregate(nested = false) {
   const candidates: string[] = deriveCandidates();
   const runnable: string[] = runnableCandidates(candidates);
-  const [green, red, skipped] = runnable.filter((suite) => !suite.includes("/"));
+  const [green, red, skipped] = runnable.filter((suite) => suite.includes("/") === nested);
   assert.ok(green && red && skipped);
   const ran = runnable.filter((suite) => suite !== skipped);
   const report: string[] = [];
@@ -195,4 +194,26 @@ test("W1-T13403 criterion 3: an incomplete issue read closes nothing and recorde
   const result = run(t, [], list([issue(1, `clock-sweep:${green}`), issue(2, `clock-sweep:${red}`)]), report);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(closes(result.calls), ["issue close 1"]);
+});
+
+test("an issue for a suite in a folder closes when a sweep reaches it and finds it green", (t) => {
+  // An issue writes the folder's `/` as `:`, because an alert source may not hold a `/`.
+  const key = (suite: string) => `clock-sweep:${suite.replaceAll("/", ":")}`;
+  const report = failingReport(["ci/unreached"], ["ci/recovered", "ci/deep/recovered"], ["ci/still-drifting", "ci/new-drift"]);
+  const open = list(["ci/recovered", "ci/deep/recovered", "ci/still-drifting", "ci/unreached", "ci/elsewhere"].map((suite, i) => issue(i + 1, key(suite))));
+  const local = run(t, [], open, report);
+  assert.equal(local.status, 0, local.stderr);
+  assert.deepEqual(closes(local.calls), ["issue close 1", "issue close 2"]);
+  assert.deepEqual(runHosted(t, report).map(({ source, action }) => [source, action]), [
+    ["clock-sweep:ci:new-drift", "raise"],
+    ["clock-sweep:ci:recovered", "resolve"],
+    ["clock-sweep:ci:deep:recovered", "resolve"],
+  ]);
+
+  // The scheduled sweep merges its shards, and names only what failed or was not reached.
+  const merged = failingAggregate(true);
+  const alerts = runHosted(t, merged.report);
+  assert.equal(alerts.find((alert) => alert.source === key(merged.green))?.action, "resolve");
+  assert.ok(!alerts.some((alert) => [key(merged.red), key(merged.skipped)].includes(alert.source)));
+  assert.ok(gzipSync(alerts.map((alert) => JSON.stringify(alert)).join("\n")).length < 2 ** 20, "half of the 2 MiB that the daemon's intake takes");
 });

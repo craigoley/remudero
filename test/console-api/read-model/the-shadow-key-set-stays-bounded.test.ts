@@ -11,7 +11,7 @@ import { readShadowCounters, SHADOW_KEY_COUNT_SQL, SHADOW_KEY_RETIRE_MS, shadowC
 
 const START = Date.parse("2026-11-01T00:00:00Z");
 const DAY = SHADOW_KEY_RETIRE_MS;
-const evidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set<string>(), namedBeforeHorizon: new Set<string>(), namedInGap: new Set<string>(), rowsInGap: 0, duplicateIds: new Set<string>(), duplicateRows: 0 };
+const evidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set<string>(), namedBeforeHorizon: new Set<string>(), namedInGap: new Set<string>(), duplicateIds: new Set<string>(), duplicateRows: 0 };
 
 /** A real home read model and shadow store in a tmp dir, with a clock the test moves. */
 function fixture(t: TestContext) {

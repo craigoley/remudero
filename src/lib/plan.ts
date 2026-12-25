@@ -184,23 +184,39 @@ function validateLedgerEvidence(value: unknown, id: string): LedgerEvidenceSpec 
   };
 }
 
-/** W1-T18047: the ledger step a fix expects to see less of, and the field values that narrow it when it also carries healthy rows. */
-export interface AfterCheckSpec {
+/** Rows of one ledger step. `match` (field values) and `has` (fields that are present) narrow a step that also carries other rows. */
+export interface LedgerRowSelector {
   step: string;
   match?: Readonly<Record<string, string | number | boolean>>;
+  has?: readonly string[];
+}
+
+/** W1-T18047: what the ledger should show once a task is live. Alone, `step` names rows that should become rarer. With
+ *  `appears_when`, it names rows that new behaviour should write, and `appears_when` the rows that show it had a chance to. */
+export interface AfterCheckSpec extends LedgerRowSelector {
+  appears_when?: LedgerRowSelector;
 }
 
 function validateAfterCheck(value: unknown, id: string): AfterCheckSpec {
   const refuse = (): never => {
-    throw new PlanError(`task ${id}: after_check takes step (one exact ledger step name) and an optional match (field: text, number or true/false)`);
+    throw new PlanError(`task ${id}: after_check takes step (one exact ledger step name), an optional match (field: text, number or true/false), ` +
+      "an optional has (a list of fields) and an optional appears_when with the same three keys");
   };
-  if (value === null || typeof value !== "object" || Array.isArray(value)) refuse();
-  const { step, match, ...unknown } = value as Record<string, unknown>;
-  if (Object.keys(unknown).length > 0 || typeof step !== "string" || !LEDGER_STEP_NAME.test(step)) refuse();
-  if (match === undefined) return { step: step as string };
-  if (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0 ||
-    !Object.values(match).every((v) => ["string", "number", "boolean"].includes(typeof v))) refuse();
-  return { step: step as string, match: match as AfterCheckSpec["match"] };
+  const selector = (raw: unknown): { rows: LedgerRowSelector; rest: Record<string, unknown> } => {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return refuse();
+    const { step, match, has, ...rest } = raw as Record<string, unknown>;
+    if (typeof step !== "string" || !LEDGER_STEP_NAME.test(step)) return refuse();
+    if (match !== undefined && (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0 ||
+      !Object.values(match).every((v) => ["string", "number", "boolean"].includes(typeof v)))) refuse();
+    if (has !== undefined && (!Array.isArray(has) || has.length === 0 || !has.every((field) => typeof field === "string" && field !== ""))) refuse();
+    return { rest, rows: { step, ...(match === undefined ? {} : { match: match as LedgerRowSelector["match"] }), ...(has === undefined ? {} : { has: has as string[] }) } };
+  };
+  const { rows, rest: { appears_when, ...unknown } } = selector(value);
+  if (Object.keys(unknown).length > 0) refuse();
+  if (appears_when === undefined) return rows;
+  const chance = selector(appears_when);
+  if (Object.keys(chance.rest).length > 0) refuse();
+  return { ...rows, appears_when: chance.rows };
 }
 
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
@@ -227,7 +243,7 @@ export interface Task {
   symptom_query?: SymptomQuery;
   /** Ledger rows the daemon extracts for the worker before it starts; absent for a task that reads none. */
   ledger_evidence?: LedgerEvidenceSpec;
-  /** W1-T18047: what should happen less often after this merges; lib/after-check.ts measures it, and nothing acts on it. */
+  /** W1-T18047: what the ledger should show less of, or start to show, after this merges; lib/after-check.ts measures it. */
   after_check?: AfterCheckSpec;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];

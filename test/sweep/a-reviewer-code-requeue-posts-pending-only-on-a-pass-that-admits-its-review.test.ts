@@ -17,6 +17,7 @@ import {
   type SweepDeps,
 } from "#src/lib/sweep.js";
 import { makeTempDir } from "#src/lib/tmp.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 /** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
  *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
@@ -36,10 +37,12 @@ const NOW = Date.parse(clockAt(13 * HOUR_MS + 47000));
 
 function fixture() {
   const ledgerPath = join(makeTempDir("t13704-sweep"), "ledger.ndjson");
-  appendLedger(ledgerPath, {
+  const failed = {
     ts: clockAt(12 * HOUR_MS + 41 * MINUTE_MS + 2000), run_id: "review-original", task_id: TASK, step: "review.posted", state: "failure",
     pr_url: URL, head_sha: HEAD, review_input_digest: DIGEST, reviewer_code_sha: CODE,
-  });
+  };
+  appendLedger(ledgerPath, failed);
+  appendLedger(ledgerPath, spentRepairTurn(failed, PR));
   const pr: OpenPrView = {
     prNumber: PR, prUrl: URL, taskId: TASK, headSha: HEAD, reviewInputDigest: DIGEST, reviewState: "failure",
     checksState: "green", unmetCriteria: [{ claim: "the change works", proof: "grep: t in src/x.ts", met: false, reason: "not shown", proof_exec: "executed_fail" }], priorStrikes: 0, autoMergeArmed: false,

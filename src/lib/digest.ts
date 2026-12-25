@@ -1346,7 +1346,8 @@ export function inboxNotifyChannel(root: string): NotifyChannel {
 const TOKEN_WASTE_INTERVAL_MINUTES = 7 * 24 * 60;
 
 /** The week's runs, newest first, measured from their transcripts and rendered per task class.
- *  Empty when the weekly interval has not passed or the window has no starts or review settles. */
+ *  Empty when the weekly interval has not passed or the window has no starts, review settles or
+ *  fix rounds. Fix rounds sharing a directory are one entry, so no transcript is read twice. */
 function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date): string[] {
   const due = decideMeasurementCadence({
     policy: { enabled: true, minIntervalMinutes: TOKEN_WASTE_INTERVAL_MINUTES, maxPerDay: 1, escalate: false },
@@ -1356,13 +1357,18 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   if (!due.fire) return [];
   const sinceIso = fixedClock(now.getTime() - TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000).iso();
   const read = readDigestWindow(ledgerPath, sinceIso, {
-    keep: (row) => row.step === "run.start" || row.step === REVIEW_VERDICT_SETTLED_STEP,
+    keep: (row) => row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP,
   });
   const runs = new Map<string, TokenWasteRun>();
   for (const row of [...read.lines].reverse()) {
     if (typeof row.run_id !== "string") continue;
     const runId = row.run_id;
-    if (row.step === REVIEW_VERDICT_SETTLED_STEP) {
+    if (row.step === "fix.done") {
+      const worktreeDir = typeof row.worktree_path === "string" && row.worktree_path !== "" ? row.worktree_path : null;
+      // A fix round writes no run.start. Without a directory it is listed by its round, and stays unmeasured.
+      const key = worktreeDir ?? String(row.round_id ?? runId);
+      runs.set(`fix.done:${key}`, { runId: worktreeDir === null ? key : basename(key), taskClass: "fix", worktreeDir });
+    } else if (row.step === REVIEW_VERDICT_SETTLED_STEP) {
       const reviewSessionIds = Array.isArray(row.session_ids) ? row.session_ids.filter((id) => typeof id === "string") : [];
       runs.set(runId, { runId, taskClass: "review", reviewSessionIds });
     } else {

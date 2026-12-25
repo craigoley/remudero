@@ -34,7 +34,7 @@ function evidence(input: { ids: readonly string[]; legacyAsOfMs: number | null; 
   return {
     legacyAsOfMs: input.legacyAsOfMs, viewAsOfMs: input.viewAsOfMs,
     ...(input.legacyHorizonMs !== undefined ? { legacyHorizonMs: input.legacyHorizonMs } : {}),
-    named: new Set(input.ids), namedBeforeHorizon: new Set(["W1-T1"]), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0,
+    named: new Set(input.ids), namedBeforeHorizon: new Set(["W1-T1"]), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0,
   };
 }
 

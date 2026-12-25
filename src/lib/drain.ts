@@ -2043,10 +2043,8 @@ export interface DrainDeps extends TaskPreconditionOptions {
   readQueueAdmission?: () => QueueAdmissionReading | undefined;
 }
 
-/** The drain loop. Deterministic, with no LLM decisions. Each iteration: re-derive status, check
- *  headroom, pick the next runnable, run it, and stop on any halting verdict. `opts.laneCount >= 2`
- *  hands off to {@link runDrainLanes}, entirely separate code so this loop cannot drift under lane
- *  changes; omitted or <= 1 runs the single-task loop below. */
+/** The deterministic drain loop (no LLM decisions): re-derive status, check headroom, run the next
+ *  runnable, stop on any halting verdict. `opts.laneCount >= 2` hands off to {@link runDrainLanes}. */
 /** W1-T3216: produce operator-released ids ONCE PER PASS, never per candidate (ledger I/O).
  *  #4715's unconnected producer is the trap: both dispatch paths must wire this read.
  *  No reader means an empty set, never an open door. */
@@ -2536,13 +2534,9 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
   return summary("max_reached", `${max} task(s)`);
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// W1-T172 — PARALLEL DISPATCH. Ratifies P19's dispatch half (DECISIONS.md 2026-07-21): N lanes bounded
-// by the governor's WIP limit, with W1-T80's dedup and W1-T149's breaker reused unchanged through
-// `runnableCandidates`, and W1-T171's `partitionByFileOverlap` adding the across-candidate check the
-// single-task loop never needed. Little's law is the argument one layer up: lanes raise the RATE at
-// which the governor's bounded WIP fills, never the bound itself.
-// ────────────────────────────────────────────────────────────────────────────
+// W1-T172 PARALLEL DISPATCH (P19, DECISIONS.md 2026-07-21): N lanes bounded by the governor's WIP limit;
+// W1-T80 dedup and W1-T149 breaker reused via `runnableCandidates`; W1-T171 `partitionByFileOverlap`
+// adds the cross-candidate check. Lanes raise the RATE at which WIP fills, never the bound.
 
 /** {@link laneDispatchBudget}'s input — one pass's governor consultation. */
 export interface LaneBudgetInput {
@@ -2791,10 +2785,9 @@ function allLanesHeldStop(verdict: DispatchGovernorVerdict): { stopReason: StopR
 }
 
 /** The concurrent-lane pass loop (W1-T172), entered only via {@link runDrain} when
- *  `opts.laneCount >= 2`. Each pass: the same per-tick checks as the single-lane loop → this pass's
- *  lane BUDGET ({@link laneDispatchBudget}) → up to `budget` candidates from {@link
- *  runnableCandidates}, applying the EXACT per-task guards the single-lane path applies → partitioned
- *  for `files:` overlap across the co-dispatched set → the survivors run concurrently.
+ *  `opts.laneCount >= 2`. Each pass: the single-lane per-tick checks → lane BUDGET
+ *  ({@link laneDispatchBudget}) → up to `budget` {@link runnableCandidates} under the same per-task
+ *  guards → `files:` overlap partition → survivors run concurrently.
  *  INVARIANT: `Promise.allSettled`, never `Promise.all`, whose first rejection would abort every
  *  sibling still in flight. LANE-LOCAL BLOCK SEMANTICS: one lane's block or throw never halts,
  *  cancels or races ahead of its siblings, and every result is recorded before the pass decides. On

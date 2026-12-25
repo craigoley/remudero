@@ -3545,8 +3545,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(observation ? { early_ci_recheck: observation } : {}),
       ...(lateNames.length > 0 ? { unaddressed_checks: lateNames } : {}),
     } : row;
-    const attributed = roundModelFields && ["fix.dispatch", "fix.done", "fix.exhausted", "fix.commit_refused", "fix.stood_down"].includes(step)
+    const modelled = roundModelFields && ["fix.dispatch", "fix.done", "fix.exhausted", "fix.commit_refused", "fix.stood_down"].includes(step)
       ? { ...(step === "fix.dispatch" ? { requested_model: roundModelFields.requested_model } : roundModelFields), ...completed } : completed;
+    // W1-T16520: `opts.worktreePath` is the fix worker's spawn cwd, so the token-waste report can find its transcripts.
+    const attributed = step === "fix.done" ? { ...modelled, worktree_path: opts.worktreePath } : modelled;
     roundRows.push({ ...attributed, task_id: opts.taskId, step });
     opts.deps.log(step, attributed);
     if (step === "fix.dispatch" || step === "fix.done" || step === "fix.ci_not_green") {

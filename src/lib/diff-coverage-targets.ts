@@ -17,23 +17,36 @@ export interface DiffCoverageTargets {
   unlisted: number;
 }
 
+const BLOCKED_LINE = /diff-coverage: BLOCKED -- this diff adds source line\(s\) with zero covering tests/i;
+const LISTED_LINE = /^\s*-\s+((?:src|scripts|bin|deploy|packages|apps)\/[\w./@-]+\.[cm]?[jt]sx?):(\d+)(?:\s|$)/;
+const MORE_LINE = /^\s*\.\.\.\s+(\d+)\s+more not listed/;
+
+/** W1-T18831: only the parts of a job log {@link diffCoverageTargets} reads, so a log can be kept without its other text. */
+export function diffCoverageLines(log: string): string {
+  return log.split("\n").flatMap(raw => {
+    const line = raw.replace(/^\d{4}-\d\d-\d\dT\S+ ?/, "");
+    const part = BLOCKED_LINE.exec(line) ?? LISTED_LINE.exec(line) ?? MORE_LINE.exec(line);
+    return part ? [part[0].trimEnd()] : [];
+  }).join("\n");
+}
+
 /** The targets named by every diff-coverage BLOCKED report in `logTails`; undefined when none blocks. */
 export function diffCoverageTargets(logTails: readonly string[]): DiffCoverageTargets | undefined {
   const byFile = new Map<string, Set<number>>();
   let unlisted = 0;
   let blocked = false;
   for (const tail of logTails) {
-    if (!/diff-coverage: BLOCKED -- this diff adds source line\(s\) with zero covering tests/i.test(tail)) continue;
+    if (!BLOCKED_LINE.test(tail)) continue;
     blocked = true;
     for (const raw of tail.split("\n")) {
-      const listed = /^\s*-\s+((?:src|scripts|bin|deploy|packages|apps)\/[\w./@-]+\.[cm]?[jt]sx?):(\d+)(?:\s|$)/.exec(raw);
+      const listed = LISTED_LINE.exec(raw);
       if (listed) {
         const lines = byFile.get(listed[1]!) ?? new Set<number>();
         lines.add(Number(listed[2]));
         byFile.set(listed[1]!, lines);
         continue;
       }
-      const more = /^\s*\.\.\.\s+(\d+)\s+more not listed/.exec(raw);
+      const more = MORE_LINE.exec(raw);
       if (more) unlisted += Number(more[1]);
     }
   }

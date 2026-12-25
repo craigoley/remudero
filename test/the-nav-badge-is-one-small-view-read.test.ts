@@ -274,7 +274,7 @@ test("the assembled serve answers GET views nav-badge for its core instance and 
 // 2026-10-02 05:25:19 and 05:26:19Z: serve.handoff_shed at 05:25:04 and 05:26:04 dropped core's analytics cache
 // (serve.analytics_shed), so legacy answered agent.atLeast 6 with core uncounted while the worker's body
 // counted 10, and the comparator judged that partial answer as six real diffs.
-const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0 };
+const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0 };
 
 function shadowSample(legacy: ViewDefinition<NavBadgeData>, viewBody: ViewBody<NavBadgeData>, query = "") {
   const posted: ShadowRequest[] = [];
