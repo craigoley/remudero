@@ -6299,10 +6299,14 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
   }
 }
 
-function fixRoundCommitMessage(report: string, subject: string, prTaskId?: string): string {
+function fixRoundCommitMessage(report: string, subject: string, prTaskId?: string, buildTaskId?: string): string {
   // The subject parser omits continuations; keep task trailers for the before-push filing guard.
   const reported = [...report.matchAll(/^Remudero-Task:[ \t]*(\S+)[ \t]*$/gm)];
-  if (prTaskId === undefined) return [subject, ...reported.map(match => match[0])].join("\n\n");
+  if (prTaskId === undefined) {
+    // W1-T18858: a build's own trailer comes last, and once. The reported ones stay for the filing guard.
+    const own = buildTaskId === undefined ? [] : [`Remudero-Task: ${buildTaskId}`];
+    return [subject, ...reported.filter(match => match[1] !== buildTaskId).map(match => match[0]), ...own].join("\n\n");
+  }
   // W1-T14420: the PR's own id is the only Remudero-Task line; a worker-reported id never overrides it, and a message
   // that already carries it (the subject included) gets no second line. The new commit holds it: no amend.
   const line = `Remudero-Task: ${prTaskId}`;
@@ -32376,7 +32380,7 @@ export async function harnessCommitForShellLessWorker(
   const prTaskId = typeof input.prTaskId === "function" ? await input.prTaskId() : input.prTaskId;
   const message = withAssignmentTrailer(
     fixRoundCommitMessage(input.report, wrapLongBodyLines(
-      asked ?? `${input.derivedCommit!.subject}\n\nHarness-derived subject: ${input.derivedCommit!.reason}`), prTaskId),
+      asked ?? `${input.derivedCommit!.subject}\n\nHarness-derived subject: ${input.derivedCommit!.reason}`), prTaskId, input.buildTaskId),
     input.assignmentId,
   );
   const subjectSource = asked === undefined ? "harness-derived" : input.subjectSource ?? "worker-authored";

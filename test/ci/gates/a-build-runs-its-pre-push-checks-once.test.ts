@@ -110,8 +110,9 @@ function worker(text: string): WorkerResult {
     tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false };
 }
 
-/** One build. `gates` answers each pre-open gate; `published` makes the worker commit and push its own branch, without a trailer. */
-async function build(t: TestContext, { gates = ["pass"], published = false }: { gates?: ("pass" | "fail")[]; published?: boolean } = {}) {
+/** One build. `gates` answers each pre-open gate; `published` makes the worker commit and push its own branch, without a trailer.
+ *  `reported` are trailer lines in the worker's report. */
+async function build(t: TestContext, { gates = ["pass"], published = false, reported = [] }: { gates?: ("pass" | "fail")[]; published?: boolean; reported?: string[] } = {}) {
   const root = ownedFixtureDir(t, "rmd-w18858-run-").dir;
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, [`- id: ${TASK_ID}`, "  title: add the value", "  repo: remudero", "  type: implement", "  verify: auto",
@@ -144,7 +145,7 @@ async function build(t: TestContext, { gates = ["pass"], published = false }: { 
       seed.git("-C", args.cwd, "commit", "-q", "-m", "feat(lib): add the value");
       seed.git("-C", args.cwd, "push", "-q", "origin", "HEAD");
     }
-    return worker("REPORT\nCOMMIT_MESSAGE: feat(lib): add the value\n");
+    return worker(["REPORT", "COMMIT_MESSAGE: feat(lib): add the value", ...reported, ""].join("\n"));
   };
   await withLiveWritesAllowed(() => runTask(TASK_ID, {
     skipGitSync: true, owner: "acme", planPath,
@@ -180,6 +181,12 @@ test("W1-T18858 criterion 3: a repaired build pushes the head its second gate ju
   assert.notEqual(gated[0]!.sha, gated[1]!.sha, "the repair is a new head");
   assert.deepEqual(pushes, [{ ...gated[1]!, force: false }]);
   assert.ok(gated[1]!.message.endsWith(TRAILER), gated[1]!.message);
+});
+
+test("W1-T18858 criterion 3: the build's trailer is there once and last, and a reported one of another task stays", async (t) => {
+  const { gated, pushes } = await build(t, { reported: [TRAILER, "Remudero-Task: W1-T991859"] });
+  assert.deepEqual(gated[0]!.message.match(/^Remudero-Task: .*$/gm), ["Remudero-Task: W1-T991859", TRAILER]);
+  assert.deepEqual(pushes, [{ ...gated[0]!, force: false }]);
 });
 
 test("W1-T18858 criterion 4: a branch that is already on origin gets its trailer by the push that replaces its tip", async (t) => {
