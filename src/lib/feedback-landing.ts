@@ -27,12 +27,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml, parseDocument } from "yaml";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { childEntryArgv } from "./child-entry-argv.js";
-import { machineNoteGatherMs } from "./actions-minutes.js";
+import { GATHER_LONGER_MS, machineNoteGatherMs } from "./actions-minutes.js";
 import { systemClock, type Clock } from "./clock.js";
 import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
 import { failedGitAnswer, filedTaskIdAsync, planDestinationPlacesAsync, type FiledIdPlace } from "./filed-task-ids.js";
@@ -1468,24 +1468,34 @@ interface DeferredLandingKind {
  * notes within the hour: triage reads the first, and a person reads the second when they look into a failed review.
  */
 export const LANDING_COMPANY_WAIT_MS = 60 * 60_000;
-/** W1-T18368: a daemon that swept within this long takes the queued findings along; it is no wait, so it never grows. */
-const FINDINGS_SWEEP_FRESH_MS = 60 * 60_000;
+/** W1-T18368: a daemon that swept within this long takes the queued files along; it is no wait, so it never grows. */
+const SWEEP_FRESH_MS = 60 * 60_000;
+/** W1-T18966: twice the longest gather. A closure still queued after this is stuck, so its note goes back to triage. */
+const CLOSURE_STUCK_MS = 2 * GATHER_LONGER_MS;
+
+/** W1-T18966: triage's own closure of a note that a machine wrote. Nobody waits for it: it holds a reason, and it is no
+ *  answer and belongs to no conversation. */
+function isMachineNoteClosure(rel: string, record: Record<string, unknown> | null): boolean {
+  return /^plan\/feedback\/(?:incident|review-follow-up)-[^/]+\.yaml$/.test(rel) && record?.status === "rejected"
+    && typeof record.settled_reason === "string" && record.settled_reason !== "" && !record.answered_by && !record.thread_id;
+}
 
 /**
  * When this pending file began to wait, or undefined when it may not wait: anything that is not a review's findings,
- * or a review's new follow-up note. A person's request, an incident (triage turns it into a repair), an answer and every
- * triage outcome land at once, and what waits lands with them.
+ * a review's new follow-up note or triage's closure of a machine's note. A person's request, a new incident (triage turns
+ * it into a repair), an answer and every other triage outcome land at once, and what waits lands with them.
  */
 function waitingSince(rel: string, abs: string): number | undefined {
   const findings = REVIEW_FINDINGS_FILE.test(rel);
-  if (!findings && !/^plan\/feedback\/review-follow-up-[^/]+\.yaml$/.test(rel)) return undefined;
+  if (!findings && !/^plan\/feedback\/(?:incident|review-follow-up)-[^/]+\.yaml$/.test(rel)) return undefined;
   // One descriptor for both reads: a note replaced in between would pair one note's time with another's words.
   const fd = openSync(abs, "r");
   try {
     const since = fstatSync(fd).mtimeMs;
     if (findings) return since;
-    const record = parseYaml(readFileSync(fd, "utf8")) as { status?: unknown; ts?: unknown } | null;
-    if (record?.status !== "new") return undefined;
+    const record = parseYaml(readFileSync(fd, "utf8")) as Record<string, unknown> | null;
+    if (isMachineNoteClosure(rel, record)) return since; // its `ts` is the note's, often weeks before the closure
+    if (record?.status !== "new" || !rel.startsWith(`${FEEDBACK_REL_DIR}/review-follow-up-`)) return undefined;
     // A rewrite moves the file's time but not the record's own, so a note that is still being updated can't wait for good.
     const written = Date.parse(String(record.ts));
     return Number.isNaN(written) ? undefined : Math.min(since, written);
@@ -1783,7 +1793,7 @@ async function sweepWithPlanDestination(
       log: (step, extra) => log(step, { ...extra, plan_destination: "unreadable", plan_destination_reason: reason, queue_waiting: queued.length }),
     }) });
   }
-  markFindingsSweep(opts);
+  markSweep(opts);
   const toDestination = new Set<string>(findings), toPublic = new Set<string>();
   for (const rel of queued) {
     ((await queuedRecordHome(root, named.checkoutDir, rel, kindOn)) === "destination" ? toDestination : toPublic).add(rel);
@@ -1817,7 +1827,7 @@ async function sweepDestinationOnly(
   }
   if (!planDestinationCheckoutPresent(named.checkoutDir)) return wait("the plan destination checkout is not a git checkout");
 
-  markFindingsSweep(opts);
+  markSweep(opts);
   const scope = new Set<string>(queuedReviewFindings(opts.stateRoot));
   for (const rel of queued) {
     if (await queuedRecordHome(root, named.checkoutDir, rel, true) === "destination") scope.add(rel);
@@ -1825,13 +1835,46 @@ async function sweepDestinationOnly(
   return sweepPlanDestination(opts, named, scope);
 }
 
-const findingsSweepMark = (stateRoot: string): string => join(feedbackPendingRoot(stateRoot), ".destination-swept");
+const sweepMark = (stateRoot: string): string => join(feedbackPendingRoot(stateRoot), ".destination-swept");
 
-/** W1-T18368: say that a daemon's pass takes the queued findings of this state directory to the plan destination. */
-function markFindingsSweep({ stateRoot, clock = systemClock }: Pick<SweepFeedbackLandingOpts, "stateRoot" | "clock">): void {
+/** W1-T18368: say that a daemon's pass takes what is queued under this state directory to the plan destination. */
+function markSweep({ stateRoot, clock = systemClock }: Pick<SweepFeedbackLandingOpts, "stateRoot" | "clock">): void {
   if (stateRoot === undefined) return;
   mkdirSync(feedbackPendingRoot(stateRoot), { recursive: true });
-  writeFileSync(findingsSweepMark(stateRoot), clock.iso(), "utf8");
+  writeFileSync(sweepMark(stateRoot), clock.iso(), "utf8");
+}
+
+/** Whether a daemon swept lately, so a file queued now lands with its next shared pull request. No mark reads as no daemon. */
+function sweptLately(stateRoot: string, clock: Clock): boolean {
+  return clock.now() - Date.parse(readFileIfExists(sweepMark(stateRoot)) ?? "") < SWEEP_FRESH_MS;
+}
+
+/**
+ * W1-T18966: whether triage may leave its queued closure to the daemon's next shared landing. Each closure used to open
+ * a pull request of its own. False where no daemon has swept lately, or for any other record: the caller lands it.
+ */
+export function queuedClosureMayWait(stateRoot: string, relPath: string, clock: Clock = systemClock): boolean {
+  return isMachineNoteClosure(relPath, readQueuedFeedbackRecords(stateRoot).get(relPath) ?? null) && sweptLately(stateRoot, clock);
+}
+
+/**
+ * W1-T18966: the notes whose closure waits in the queue: id to the digest of the version triage read. Triage skips a note
+ * while main still holds that version. A closure that was set aside, whose note changed or that is stuck holds nothing.
+ */
+export function waitingNoteClosures(stateRoot: string, clock: Clock = systemClock): Map<string, string> {
+  const held = new Map<string, string>();
+  for (const rel of queuedFeedbackLandings(stateRoot)) {
+    const abs = join(feedbackPendingRoot(stateRoot), rel);
+    try {
+      const basis = queuedFeedbackBasis(abs);
+      const since = waitingSince(rel, abs);
+      if (basis === undefined || since === undefined || clock.now() - since >= CLOSURE_STUCK_MS) continue;
+      if (isMachineNoteClosure(rel, parseYaml(readFileSync(abs, "utf8")) as Record<string, unknown> | null)) held.set(basename(rel, ".yaml"), basis);
+    } catch (e) {
+      void e; // a closure that can't be read, or that landed meanwhile, holds nothing: main's copy decides
+    }
+  }
+  return held;
 }
 
 /**
@@ -1843,11 +1886,11 @@ function queueReviewFindings(stateDir: string, relPath: string, content: string,
   if (!REVIEW_FINDINGS_FILE.test(relPath)) return false;
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
   try {
-    if (!(clock.now() - Date.parse(readFileSync(findingsSweepMark(stateRoot), "utf8")) < FINDINGS_SWEEP_FRESH_MS)) return false;
+    if (!sweptLately(stateRoot, clock)) return false;
     writeAtomic(abs, content);
     return true;
   } catch {
-    return false; // no mark or no room for the file: the findings land at once, as they did before the queue
+    return false; // no room for the file: the findings land at once, as they did before the queue
   }
 }
 

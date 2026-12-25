@@ -44,7 +44,7 @@ function fixture(t: { after: (fn: () => void) => void }) {
 }
 
 /** The snapshot as today's unindexed path took it: its rows, never its index. */
-const unindexed = (snap: LedgerSnapshot) => ({ identity: snap.identity, content: snap.content, lines: snap.lines });
+const unindexed = (snap: LedgerSnapshot) => ({ lines: snap.lines });
 
 test("W1-T13608 criterion 1: 50 tallies over one 20,000-row snapshot make no full pass and build no index", async (t) => {
   const f = fixture(t);
@@ -62,7 +62,8 @@ test("W1-T13608 criterion 1: 50 tallies over one 20,000-row snapshot make no ful
       return Reflect.get(target, key, receiver);
     },
   });
-  const snap = { identity: undefined, content: "", lines: counted as unknown as LedgerSnapshot["lines"], index: buildLedgerIndex(counted) };
+  const snap = { lines: counted as unknown as LedgerSnapshot["lines"], index: buildLedgerIndex(counted) };
+  assert.ok(history.tallyFor("OTHER", snap), "the first tally takes each new row into the history once (W1-T18962)");
   reads = 0;
   const builds = ledgerIndexBuildCount();
   for (const task of tasks) assert.ok(history.tallyFor(task, snap), `${task} has a tally`);

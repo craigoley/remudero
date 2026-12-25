@@ -70,6 +70,12 @@ function parseLines(path: string, text: string, out: Array<Record<string, unknow
   }
 }
 
+/** W1-T18962: rows parsed from a last line that has no newline yet; a reader that counts each row once waits for it. */
+const unterminatedRows = new WeakSet<object>();
+export function isUnterminatedLedgerRow(row: Readonly<Record<string, unknown>>): boolean {
+  return row !== null && typeof row === "object" && unterminatedRows.has(row);
+}
+
 function tentativeRow(text: string, keepLine?: (line: string) => boolean): Record<string, unknown> | undefined {
   const line = text.trim();
   if (!line || (keepLine && !keepLine(line))) return undefined;
@@ -161,6 +167,7 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
       let start = 0;
       if (pendingRow && chunk[pendingBytes.length] === NEWLINE &&
           chunk.subarray(0, pendingBytes.length).equals(pendingBytes)) {
+        if (typeof pendingRow === "object") unterminatedRows.delete(pendingRow);
         appended.push(pendingRow);
         start = pendingBytes.length + 1;
       }
@@ -179,6 +186,7 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
       if (end > 0 || !tailBytes.equals(pendingBytes)) {
         pendingBytes = Buffer.from(tailBytes);
         pendingRow = tentativeRow(tailBytes.toString("utf8"), keepLine);
+        if (pendingRow && typeof pendingRow === "object") unterminatedRows.add(pendingRow);
         withPending = undefined;
       }
       if (!pendingRow || !retained(pendingRow, cutoff, keepUntimed)) return rows;
