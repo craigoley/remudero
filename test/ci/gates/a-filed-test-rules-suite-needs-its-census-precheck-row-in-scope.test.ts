@@ -1,3 +1,4 @@
+// @not-a-rule-suite: a unit test of one plan-lint check over fixture checkouts; it walks no repository population
 /**
  * W1-T17563 — a record whose `files:` adds a rule suite must also declare scripts/census-precheck.mjs.
  *
