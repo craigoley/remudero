@@ -143,3 +143,28 @@ test("W1-T17779 criterion 3: invariant:whole-catalog-still-answers — when the 
     assert.deepEqual(await f.scope(TASK), { outcome: "unreadable" });
   });
 });
+
+test("W1-T18960 criterion 1: a shard named by its bare id keeps every task's scope at one record read, its own included", async (t) => {
+  const bare = "W1-T900005";
+  const f = await fixture(t, { [`plan/tasks.d/${bare}.yaml`]: shard(bare, ["src/lib/bare.ts"]) });
+  assert.deepEqual(await f.scope(TASK), { outcome: "found", files: FILES_THEN });
+  assert.deepEqual(f.blobs(), [f.blobAt(`plan/tasks.d/${TASK}-a-reader.yaml`)]);
+  f.gets.length = 0;
+  assert.deepEqual(await f.scope(bare), { outcome: "found", files: ["src/lib/bare.ts"] });
+  assert.deepEqual(f.blobs(), [f.blobAt(`plan/tasks.d/${bare}.yaml`)]);
+  f.gets.length = 0;
+  assert.deepEqual(await f.scope(FILED_LATER), { outcome: "absent" });
+  assert.deepEqual(f.blobs(), [f.blobAt("plan/tasks.yaml")]);
+});
+
+test("W1-T18960 criterion 2: a shard whose name gives no owner does not send a task with its own named shard to the whole catalog", async (t) => {
+  const f = await fixture(t, { "plan/tasks.d/legacy-notes.yaml": shard("W1-T900003", ["src/lib/legacy.ts"]) });
+  assert.deepEqual(await f.scope(TASK), { outcome: "found", files: FILES_THEN });
+  assert.deepEqual(f.blobs(), [f.blobAt(`plan/tasks.d/${TASK}-a-reader.yaml`)]);
+});
+
+test("W1-T18960 criterion 3: a task that no shard name gives is still looked for in the whole catalog while a shard with no owner exists", async (t) => {
+  const f = await fixture(t, { "plan/tasks.d/legacy-notes.yaml": shard("W1-T900003", ["src/lib/legacy.ts"]) });
+  assert.deepEqual(await f.scope("W1-T900003"), { outcome: "found", files: ["src/lib/legacy.ts"] });
+  assert.ok(f.blobs().length >= AMENDED, "the versions the store lacks were read");
+});
