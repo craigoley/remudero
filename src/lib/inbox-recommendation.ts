@@ -72,6 +72,20 @@ function refusalsPath(stateDir: string): string {
   return `${stateDir}/inbox-recommendation-refusals.json`;
 }
 
+/** W1-T15592: the distinct fingerprints each proposal was refused at, by proposal id; runtime state beside the memo. */
+function refusalHistoryPath(stateDir: string): string {
+  return `${stateDir}/inbox-recommendation-refusal-history.json`;
+}
+
+/** A proposal refused at this many distinct fingerprints is parked: no writer is asked about it again. */
+const REFUSAL_PARK_FINGERPRINTS = 3;
+
+/** The distinct refused fingerprints recorded for one proposal; an absent or malformed entry reads as none. */
+function refusedFingerprints(history: Record<string, unknown>, id: string): string[] {
+  const entry = history[id];
+  return Array.isArray(entry) ? entry.filter((f): f is string => typeof f === "string") : [];
+}
+
 /** W1-T10229: writer spawns that failed, by proposal id: the fingerprint, its strikes and when it may be asked again. */
 function failuresPath(stateDir: string): string {
   return `${stateDir}/inbox-recommendation-failures.json`;
@@ -552,6 +566,8 @@ export interface RecommendationTick {
   seeded: number;
   written: number;
   refused: number;
+  /** W1-T15592: items parked this tick by their third distinct refused fingerprint. */
+  parked: number;
   dropped: number;
   /** W1-T10229: items whose writer threw; each is deferred, and the tick went on to the next item. */
   failed: number;
@@ -588,10 +604,18 @@ function clearFailure(deps: RecommendationBackfill, id: string): void {
   writeAtomic(failuresPath(deps.stateDir), JSON.stringify(failures, null, 2) + "\n");
 }
 
+/** Forget an item's refused fingerprints once it is answered: a written recommendation is never parked. */
+function clearRefusalHistory(deps: RecommendationBackfill, id: string): void {
+  const history = readJsonObject<unknown>(refusalHistoryPath(deps.stateDir));
+  if (history[id] === undefined) return;
+  delete history[id];
+  writeAtomic(refusalHistoryPath(deps.stateDir), JSON.stringify(history, null, 2) + "\n");
+}
+
 /** One tick: drop recommendations whose task record changed on main, import the seed once, then write at most `max`
  *  items with no current recommendation, oldest registry order first. */
 export async function backfillRecommendations(deps: RecommendationBackfill, max: number): Promise<RecommendationTick> {
-  const tick: RecommendationTick = { seeded: 0, written: 0, refused: 0, dropped: 0, failed: 0, failures: [] };
+  const tick: RecommendationTick = { seeded: 0, written: 0, refused: 0, parked: 0, dropped: 0, failed: 0, failures: [] };
   const snapshot = readClassificationSnapshot(deps.stateDir);
   const lanes = deps.readLanes ? deps.readLanes() : snapshotLanes(snapshot);
   // One verified commit of the selected repository is read for the whole pass; a pass that cannot pin it stores nothing.
@@ -638,6 +662,7 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
   if (!ask) return tick;
   const refusals = readJsonObject<string>(refusalsPath(deps.stateDir));
   const failures = readJsonObject<RecommendationFailureRecord>(failuresPath(deps.stateDir));
+  const refusalHistory = readJsonObject<unknown>(refusalHistoryPath(deps.stateDir));
   const now = (deps.clock ?? systemClock).now();
   // A failed fingerprint waits out its backoff, or stays parked, until its fingerprint changes.
   const deferred = (item: CurrentItem): boolean => {
@@ -645,7 +670,8 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
     return f?.fingerprint === item.fingerprint && (f.strikes >= FAILURE_PARK_STRIKES || f.retryAtMs > now);
   };
   const pending = [...items.values()]
-    .filter((item) => (store[item.proposal.id]?.sourceFingerprint !== item.fingerprint || (pinned && store[item.proposal.id]?.repository !== pinned.repository)) && refusals[item.proposal.id] !== item.fingerprint && !deferred(item));
+    .filter((item) => (store[item.proposal.id]?.sourceFingerprint !== item.fingerprint || (pinned && store[item.proposal.id]?.repository !== pinned.repository)) && refusals[item.proposal.id] !== item.fingerprint && !deferred(item)
+      && refusedFingerprints(refusalHistory, item.proposal.id).length < REFUSAL_PARK_FINGERPRINTS);
   const plainStore = readPlainStore(plainStorePath(deps.stateDir));
   let answered = 0;
   for (const item of pending) {
@@ -684,9 +710,19 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
       const fresh = readJsonObject<string>(refusalsPath(deps.stateDir));
       fresh[item.proposal.id] = item.fingerprint;
       writeAtomic(refusalsPath(deps.stateDir), JSON.stringify(fresh, null, 2) + "\n");
-      tick.refused += 1;
+      // Only a fingerprint not yet recorded advances the count; the third distinct one parks the item.
+      const history = readJsonObject<unknown>(refusalHistoryPath(deps.stateDir));
+      const seen = refusedFingerprints(history, item.proposal.id);
+      if (!seen.includes(item.fingerprint)) {
+        seen.push(item.fingerprint);
+        history[item.proposal.id] = seen;
+        writeAtomic(refusalHistoryPath(deps.stateDir), JSON.stringify(history, null, 2) + "\n");
+      }
+      if (seen.length >= REFUSAL_PARK_FINGERPRINTS) tick.parked += 1;
+      else tick.refused += 1;
       continue;
     }
+    clearRefusalHistory(deps, item.proposal.id);
     const a = accepted as unknown as InboxRecommendation;
     // A source that moved or changed during the answer is refused rather than stored as current.
     if (pinned) await sourceRead(() => pinned.assertUnchanged());
@@ -717,6 +753,7 @@ export function startRecommendationBackfill(
         if (t.seeded > 0) log("inbox.recommendation_seeded", { count: t.seeded });
         if (t.written > 0) log("inbox.recommendation_written", { count: t.written });
         if (t.refused > 0) log("inbox.recommendation_refused", { count: t.refused });
+        if (t.parked > 0) log("inbox.recommendation_parked", { count: t.parked });
         if (t.dropped > 0) log("inbox.recommendation_dropped", { count: t.dropped });
         for (const f of t.failures) {
           log("inbox.recommendation_failed", { proposal_id: f.proposalId, error: f.error, strikes: f.strikes, parked: f.parked, unattempted: f.unattempted });

@@ -34,7 +34,7 @@ const RECORD = `- id: ${TASK_ID}
     - ${DECLARED}
   acceptance:
     - claim: the reader reads the roster
-      proof: "grep: names in ${DECLARED}"
+      proof: "grep: names = roster() in ${DECLARED}"
 `;
 const READER = "import { roster } from \"./roster.js\";\nexport const names = roster();\n";
 const ROSTER = "export function roster() { return [\"a\"]; }\n";
