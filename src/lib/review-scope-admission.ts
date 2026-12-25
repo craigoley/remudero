@@ -8,6 +8,7 @@ import { judgeSelfServeRound, WRITE_ONLY_LEDGER_BASELINE, type SelfServeGit } fr
  * scope check may drop, because a merged judge admits their edit. A self-serve ledger row passes only when
  * judgeSelfServeRound admits it; a file#key grant passes only when the edit is confined to that key's one element.
  * W1-T17883: a declared new test passes at its computed folder only when the W1-T11501 placement rule admits it.
+ * W1-T19000: a new test passes when it declares the title of one of the record's own proofs, as the commit admits it.
  * Every refused, unread or unproven edit admits nothing, so the scope check judges it as before.
  */
 export interface ScopeAdmission {
@@ -26,6 +27,8 @@ export async function admittedOutsideScope(input: {
   scan?: Scan;
   /** The new tests the placement rule admits as a declared test's computed-folder home, judged against `files`. */
   placedTests?: ReadonlySet<string>;
+  /** The new tests that declare one of the record's own proof titles: the rule commitWorkerEdits commits them by. */
+  proofTests?: ReadonlySet<string>;
 }): Promise<ScopeAdmission> {
   const paths = new Set<string>();
   const notes: string[] = [];
@@ -52,6 +55,11 @@ export async function admittedOutsideScope(input: {
     const declared = [...plain].filter((entry) => posix.basename(entry) === posix.basename(path));
     paths.add(path);
     notes.push(`declared test admitted in its computed folder: ${path} stands for ${declared.join(", ")}`);
+  }
+  for (const path of input.diffPaths) {
+    if (plain.has(path) || paths.has(path) || input.proofTests?.has(path) !== true) continue;
+    paths.add(path);
+    notes.push(`new test admitted by the proof title it declares: ${path}`);
   }
   for (const entry of input.files) {
     const at = entry.indexOf("#");

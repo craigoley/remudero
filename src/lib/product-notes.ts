@@ -322,6 +322,8 @@ export interface ProductNotesTick {
   admissionHold: () => string | undefined;
   inPlan: (taskId: string) => boolean;
   isMerged: (taskId: string) => boolean;
+  /** W1-T18997: the plan withdrew this task and no task that replaces it is still to land, so it will never be built. */
+  isWithdrawn?: (taskId: string) => boolean;
 }
 export interface ProductNotesReport {
   outcome: "none" | "started" | "in_flight" | "held" | "waiting";
@@ -410,7 +412,12 @@ export function productNotesPlanner(options: ProductNotesPlannerOptions): (tick:
     const { outcome } = own;
     if (outcome?.state !== "planned" || outcome.built) return own;
     const inPlan = outcome.inPlan || (outcome.tasks.length > 0 && outcome.tasks.every(tick.inPlan));
-    const built = inPlan && outcome.tasks.length > 0 && outcome.tasks.every(tick.isMerged);
+    // A task the plan withdrew and that never merged is no work left to wait for; one that merged first still counts.
+    const buildable = outcome.tasks.filter((id) => tick.isMerged(id) || tick.isWithdrawn?.(id) !== true);
+    if (inPlan && outcome.tasks.length > 0 && buildable.length === 0) {
+      return { ...own, outcome: { state: "covered", detail: `The plan withdrew every task of this look (${outcome.tasks.join(", ")}) without building any of them.` } };
+    }
+    const built = inPlan && buildable.length > 0 && buildable.every(tick.isMerged);
     if (inPlan) return outcome.inPlan && !built ? own : { ...own, outcome: { ...outcome, inPlan, built } };
     if (clock.now() - Date.parse(outcome.checkedAt) < PRODUCT_NOTE_PR_CHECK_MS) return own;
     const pr = await options.prState(outcome.prUrl);

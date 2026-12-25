@@ -9,6 +9,7 @@
  * already running. A review started since the last load reading is charged against the headroom it has not yet shown.
  */
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { headRepositoryRefusal } from "./open-prs-rest.js";
@@ -191,10 +192,13 @@ export async function reviewOnce(input: {
   claudeTokenFile?: string;
   run?: RunCommand;
   readToken?: (path: string) => string;
+  /** Names this attempt's spool record, so a retry never addresses a file an earlier attempt left. Random when not given. */
+  attemptId?: string;
 }): Promise<RemoteReviewOutcome & { usage?: { cpuCores: number; memMib: number } }> {
   const run = input.run ?? runCommand;
   const { candidate, target } = input;
-  const name = `${candidate.owner}-${candidate.repo}-${candidate.number}-${candidate.headSha}.json`;
+  const attempt = input.attemptId ?? randomBytes(4).toString("hex");
+  const name = `${candidate.owner}-${candidate.repo}-${candidate.number}-${candidate.headSha}-${attempt}.json`;
   const record = join(input.localSpoolDir, name);
   const env: NodeJS.ProcessEnv = { ...input.env };
   if (input.claudeTokenFile !== undefined) env.CLAUDE_CODE_OAUTH_TOKEN = (input.readToken ?? ((p) => readFileSync(p, "utf8")))(input.claudeTokenFile).trim();

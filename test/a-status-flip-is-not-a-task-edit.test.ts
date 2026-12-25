@@ -123,6 +123,26 @@ test("in a multi-task corpus, only the genuinely flipped id is carved", () => {
   assert.deepEqual([...statusFlipOnlyTaskIds([oldText], [newText])], ["T2"]);
 });
 
+// ── W1-T15674: records that open with `- repo:` ─────────────────────────────────────────────
+
+function repoFirstShard(id: string, status: string, extraLine = ""): string {
+  const lines = ["- repo: remudero", `  id: ${id}`, `  title: "t ${id}"`, `  status: ${status}`];
+  if (extraLine) lines.push(extraLine);
+  return lines.join("\n") + "\n\n";
+}
+
+test("a pure status flip of a repo-first record is carved", () => {
+  const above = shard("T1", "queued");
+  const carved = statusFlipOnlyTaskIds([above + repoFirstShard("T2", "queued")], [above + repoFirstShard("T2", "merged")]);
+  assert.deepEqual([...carved], ["T2"]);
+});
+
+test("a repo-first flip riding a field edit stays in scope beside a carved sibling", () => {
+  const oldText = repoFirstShard("T2", "queued") + repoFirstShard("T3", "queued", '  title_extra: "a"');
+  const newText = repoFirstShard("T2", "merged") + repoFirstShard("T3", "merged", '  title_extra: "b"');
+  assert.deepEqual([...statusFlipOnlyTaskIds([oldText], [newText])], ["T2"]);
+});
+
 // ── STATUS_LINE_RE's own arms (test/negative-reachability-ratchet.test.ts, W1-T2317) ───────────
 
 test("STATUS_LINE_RE's healthy arm: a real top-level status field, captures the value", () => {

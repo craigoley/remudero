@@ -261,7 +261,7 @@ test("W1-T18694 a game is played again once every task of its last look has merg
   assert.equal(f.rows.filter(({ step }) => step === "play_report.noted").at(-1)!.follows, "play-1");
 });
 
-test("W1-T18694 a look is followed up once, and only when its tasks have merged", async (t) => {
+test("W1-T18694 a look is followed up once and only when its tasks have merged", async (t) => {
   const f = fixture(t);
   f.plays.push({ id: 1, report: reportOf(session()) });
   await f.intake();
@@ -412,6 +412,57 @@ test("W1-T18694 a weekly look may bring one improvement and a follow-up look non
   assert.equal(f.notes().find(({ playReport }) => playReport === "play-4")!.weekly, undefined);
 });
 
+const DAY = 24 * 60 * 60 * 1000;
+const weeklyAtOf = (stateDir: string) => (JSON.parse(readFileSync(join(stateDir, "play-reports.json"), "utf8")) as { weeklyAt?: string }).weeklyAt;
+
+test("W1-T18971 a follow-up look or a broken play does not move the weekly look", async (t) => {
+  const f = fixture(t);
+  f.plays.push({ id: 1, report: reportOf(session()) });
+  await f.intake();
+  const weeklyAt = f.clock.iso();
+  assert.equal(weeklyAtOf(f.stateDir), weeklyAt, "the weekly look writes its time");
+  const first = f.notes()[0]!;
+  f.outcomes({ [first.id]: planned(["W1-T1"], true) });
+  f.pass(PLAY_CHECK_MS);
+  await f.intake();
+  f.plays.push({ id: 2, report: reportOf(session()) });
+  f.pass(PLAY_CHECK_MS);
+  await f.intake();
+  const followUp = f.notes().find(({ playReport }) => playReport === "play-2")!;
+  assert.deepEqual([followUp.followUp, followUp.weekly], ["play-1", undefined], "a follow-up look is no weekly look");
+  assert.equal(weeklyAtOf(f.stateDir), weeklyAt, "a follow-up look leaves the weekly time where it was");
+  f.answer();
+  f.pass(3 * DAY - 2 * PLAY_CHECK_MS);
+  f.plays.push({ id: 3, report: reportOf(session({ crashes: ["boom"] })) });
+  await f.intake();
+  assert.equal(f.notes().find(({ playReport }) => playReport === "play-3")!.weekly, undefined);
+  assert.equal(weeklyAtOf(f.stateDir), weeklyAt, "a broken play leaves the weekly time where it was");
+  f.answer();
+  f.pass(4 * DAY);
+  f.plays.push({ id: 4, report: reportOf(session()) });
+  await f.intake();
+  assert.equal(f.notes().find(({ playReport }) => playReport === "play-4")!.weekly, true, "a week after the weekly look, however many looks came between");
+  assert.notEqual(weeklyAtOf(f.stateDir), weeklyAt);
+});
+
+test("W1-T18971 a game whose state is from before this change gets its weekly look at the next check", async (t) => {
+  const f = fixture(t);
+  f.plays.push({ id: 1, report: reportOf(session()) });
+  await f.intake();
+  f.answer();
+  const file = join(f.stateDir, "play-reports.json");
+  const { weeklyAt: _gone, ...legacy } = JSON.parse(readFileSync(file, "utf8")) as { weeklyAt?: string; checkedAt: string };
+  writeFileSync(file, `${JSON.stringify(legacy)}\n`);
+  f.pass(60 * 60 * 1000);
+  assert.equal(await f.intake(), Date.parse(legacy.checkedAt) + PLAY_CHECK_MS, "the idle daemon wakes at the next check, not in a week");
+  f.plays.push({ id: 2, report: reportOf(session()) });
+  f.pass(PLAY_CHECK_MS);
+  await f.intake();
+  const weekly = f.notes().find(({ playReport }) => playReport === "play-2");
+  assert.equal(weekly?.weekly, true, "its weekly look is made inside the week of its last look");
+  assert.equal(weeklyAtOf(f.stateDir), f.clock.iso());
+});
+
 test("W1-T18694 plays of pull requests do not hide the newest play of main", async (t) => {
   const f = fixture(t);
   f.plays.push({ id: 5, report: reportOf(session()) });
@@ -467,4 +518,37 @@ test("W1-T18694 the note lists what merged since the play", async (t) => {
   await g.intake();
   assert.match(g.notes()[0]!.text, /What merged since this play is unknown: GitHub did not answer/);
   assert.deepEqual([g.rows.at(-1)!.step, g.rows.at(-1)!.later, g.rows.at(-1)!.later_error], ["play_report.noted", "unknown", "HTTP 502"]);
+});
+
+test("W1-T18997 a game is played again once every task of its last look that was not withdrawn has merged", async (t) => {
+  const setup = async () => {
+    const f = fixture(t);
+    f.plays.push({ id: 1, report: reportOf(session()) });
+    await f.intake();
+    return { f, look: f.notes()[0]!.id };
+  };
+  const merged = new Set(["W1-T1"]), withdrawn = new Set(["W1-T2"]);
+  const planner = (f: ReturnType<typeof fixture>) => productNotesPlanner({ repository, stateDir: f.stateDir, checkout: f.root, ledgerPath: join(f.stateDir, "ledger.ndjson"),
+    clock: f.clock, prState: () => "open", gateway: { async productPlan() { return { outcome: "queued" }; } } });
+  const tick = { admissionHold: () => undefined, inPlan: () => true, isMerged: (id: string) => merged.has(id), isWithdrawn: (id: string) => withdrawn.has(id) };
+
+  const { f, look } = await setup();
+  const plan = planner(f);
+  const check = async () => { f.pass(PLAY_CHECK_MS); await plan(tick); return f.intake(); };
+  f.outcomes({ [look]: planned(["W1-T1", "W1-T2", "W1-T3"], false) });
+  await check();
+  assert.deepEqual(f.started, [], "a task that can be built and has not merged keeps the look waiting");
+  merged.add("W1-T3");
+  await check();
+  await check();
+  assert.equal(f.started.length, 1, "the withdrawn task is not waited for, and the follow-up starts once");
+  assert.deepEqual(f.rows.at(-1), { step: "play_report.play_started", repo: "craigoley/arcade", follows: "play-1" });
+
+  const all = await setup();
+  const planAll = planner(all.f);
+  all.f.outcomes({ [all.look]: planned(["W1-T2"], false) });
+  all.f.pass(PLAY_CHECK_MS);
+  await planAll(tick);
+  await all.f.intake();
+  assert.deepEqual(all.f.started, [], "a look whose tasks were all withdrawn is covered and is not followed up");
 });
