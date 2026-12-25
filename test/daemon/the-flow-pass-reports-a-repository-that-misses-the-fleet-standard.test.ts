@@ -7,7 +7,8 @@ import type { ActionsMinutesNotice } from "#src/lib/actions-minutes.js";
 import { fixedClock } from "#src/lib/clock.js";
 import {
   FLEET_STANDARD_FAILED_STEP, FLEET_STANDARD_NOTICE_STEP, FLEET_STANDARD_POINTS, FLEET_STANDARD_REPORT_STEP, FLEET_STANDARD_STATE_FILE,
-  FLEET_STANDARD_UNREAD_STEP, fleetStandardDue, runFleetStandardPass, STANDARD_EXCEPTIONS_FILE, workflowFacts,
+  FLEET_STANDARD_UNREAD_STEP, fleetStandardDue, runFleetStandardPass, SKIP_BUILD_FILE, SKIP_BUILD_SCRIPT, STANDARD_EXCEPTIONS_FILE, VERCEL_JSON,
+  workflowFacts,
 } from "#src/lib/fleet-standard.js";
 import { FLOW_REPORT_FILE } from "#src/lib/flow-gardener.js";
 import { flowGardenPass } from "#src/lib/garden-registry.js";
@@ -51,10 +52,11 @@ const good = (): FakeRepo => ({
   protection: { required_status_checks: { checks: [{ context: "ci", app_id: ACTIONS }, { context: "remudero-review", app_id: FLEET }] } },
   rules: [],
   workflows: { "codeql.yml": CODEQL, "osv-scanner.yml": OSV, "live-check.yml": LIVE },
-  files: { "CLAUDE.md": "rules", "plan/tasks.yaml": "[]", ".github/dependabot.yml": "updates: [{package-ecosystem: npm}, {package-ecosystem: github-actions}]" },
+  files: { "CLAUDE.md": "rules", "plan/tasks.yaml": "[]", ".github/dependabot.yml": "updates: [{package-ecosystem: npm}, {package-ecosystem: github-actions}]",
+    [SKIP_BUILD_FILE]: SKIP_BUILD_SCRIPT, "vercel.json": VERCEL_JSON },
 });
 const ALIASES: Record<string, string> = { dependabot: ".github/dependabot.yml", claude: "CLAUDE.md", agents: "AGENTS.md", plan: "plan/tasks.yaml",
-  tasks: "plan/tasks.d", exceptions: STANDARD_EXCEPTIONS_FILE };
+  tasks: "plan/tasks.d", exceptions: STANDARD_EXCEPTIONS_FILE, vercel: "vercel.json", skipBuild: SKIP_BUILD_FILE };
 
 const row = (name: string, repo: string, extra = "") => `  ${name}:\n    repo: ${repo.split("/")[1]}\n    github_repo: ${repo}\n${extra}`;
 const SITE = "craigoley/remudero-site";
@@ -124,6 +126,7 @@ test("W1-T18666 criterion 1: a repository that meets every point has no gap, and
     "pinned-actions": (r) => { r.workflows["ci.yml"] = "on: push\njobs: {ci: {timeout-minutes: 5, steps: [{uses: actions/checkout@v7}, {uses: ./local}]}}"; },
     "time-limits": (r) => { r.workflows["ci.yml"] = "on: push\njobs: {ci: {steps: [{run: npm test}]}}"; },
     "live-check": (r) => { delete r.workflows["live-check.yml"]; },
+    "build-skip": (r) => { delete r.files[SKIP_BUILD_FILE]; },
     "agent-rules": (r) => { delete r.files["CLAUDE.md"]; },
     plan: (r) => { delete r.files["plan/tasks.yaml"]; },
     "exceptions-file": (r) => { r.files[STANDARD_EXCEPTIONS_FILE] = "exceptions: {no-such-point: because}"; },
@@ -138,6 +141,22 @@ test("W1-T18666 criterion 1: a repository that meets every point has no gap, and
   await unlisted.pass();
   assert.deepEqual(unlisted.gaps(), [["test-folders"]], "core has no row for it");
   assert.deepEqual(FLEET_STANDARD_POINTS.map((p) => p.id).filter((id) => breaks[id] === undefined), ["test-folders"], "every point has a case here");
+});
+
+test("W1-T18999 criterion 1: a repository with a live site needs core's skip script and a vercel.json that runs it", async (t) => {
+  const missing = async (change: (files: Record<string, string>, repo: FakeRepo) => void) => {
+    const h = world(t, { [SITE]: good() });
+    change(h.repos[SITE]!.files, h.repos[SITE]!);
+    await h.pass();
+    return h.gaps()[0]!;
+  };
+  assert.deepEqual(await missing((files) => { files[SKIP_BUILD_FILE] += "exit 0\n"; }), ["build-skip"], "a changed copy");
+  assert.deepEqual(await missing((files) => { delete files["vercel.json"]; }), ["build-skip"], "nothing runs the script");
+  assert.deepEqual(await missing((files) => { files["vercel.json"] = '{"ignoreCommand": "exit 1"}'; }), ["build-skip"], "another command");
+  assert.deepEqual(await missing((files) => { files["vercel.json"] = "{"; }), ["build-skip"], "a file Vercel cannot read either");
+  assert.deepEqual(await missing((files) => { files["vercel.json"] = JSON.stringify({ framework: "nextjs", ...JSON.parse(VERCEL_JSON) }); }), [], "other settings may stand beside it");
+  assert.deepEqual(await missing((files, repo) => { delete files[SKIP_BUILD_FILE]; delete files["vercel.json"]; delete repo.workflows["live-check.yml"]; }),
+    ["live-check"], "a repository without a live site builds nothing on Vercel");
 });
 
 test("W1-T18666 criterion 1: the other forms of a met or missed point are read the same way", async (t) => {
