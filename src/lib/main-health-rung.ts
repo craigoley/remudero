@@ -251,6 +251,8 @@ export const MAIN_REPAIR_LOST_RUN_LIMIT = 2;
 /** W1-T13135 — PRIMARY CONTROL: how old a located culprit may be and still be reused for the same red
  *  when main's push run history window holds no green run to bound the red streak again. */
 export const MAIN_REPAIR_REUSE_WINDOW_MS = 24 * 60 * 60_000;
+/** W1-T11314: how long a repair kept past a green main stays open before the next green head closes it. */
+export const MAIN_REPAIR_KEEP_MS = 7 * 24 * 60 * 60_000;
 
 /** W1-T6403 — what the priority fix PR's worker is told: the failing checks, their failing test
  *  titles and log excerpt, and the merge that turned main red. */
@@ -993,6 +995,35 @@ function reusableMainRepairLocation(
   return reuse && { sha: reuse.sha, ...(reuse.pr !== undefined ? { pr: reuse.pr } : {}), ts: reuse.ts };
 }
 
+/** W1-T11314 — a fix PR left open although main turned green, since nothing had changed the files it repairs. */
+export interface KeptMainRepair {
+  prUrl: string;
+  offendingSha: string;
+  /** The green head up to which nothing had changed {@link files} when the PR was kept. */
+  headSha: string;
+  keptAtMs: number;
+  /** The failing test files plus the files the fix PR changes. */
+  files: string[];
+  red?: MainRedSignature;
+}
+
+/** W1-T11314 — the kept fix PRs whose end no later `main.repair.resolved` row records. */
+export function keptMainRepairsFromLedger(lines: readonly Record<string, unknown>[]): KeptMainRepair[] {
+  const kept = new Map<string, KeptMainRepair>();
+  for (const line of lines) {
+    if (line.step !== "main.repair.resolved") continue;
+    for (const ended of [line.closed_prs, line.kept_ended]) {
+      if (Array.isArray(ended)) for (const url of ended) kept.delete(String(url));
+    }
+    if (typeof line.kept_pr !== "string" || !Array.isArray(line.kept_files)) continue;
+    const red = mainRedOfRow(line);
+    kept.set(line.kept_pr, { prUrl: line.kept_pr, offendingSha: String(line.offending_sha),
+      headSha: String(line.head_sha), keptAtMs: Date.parse(String(line.ts)),
+      files: line.kept_files.map(String), ...(red ? { red } : {}) });
+  }
+  return [...kept.values()];
+}
+
 function inheritedMergeBases(line: Record<string, unknown>): string[] {
   const rows = Array.isArray(line.inherited_prs) ? (line.inherited_prs as Array<Record<string, unknown>>) : [];
   return rows.map((row) => row?.merge_base).filter((base): base is string => typeof base === "string");
@@ -1709,6 +1740,10 @@ export function buildMainHealthRung(
   // Why the lane handed this red back without a revert, for the escalation it then raises.
   let withheldNote: string | undefined;
   let repairsMayBeActive = true;
+  // W1-T11314: the green head the kept repairs were last judged against, while any is still open, and per kept PR
+  // the head its files are known to be unchanged up to.
+  let keptJudgedAt: string | undefined;
+  const keptUnchangedTo = new Map<string, string>();
   const fixInFlight = new Set<string>();
   const fixProgress = new Map<string, { marker: string; ticks: number; sinceMs: number }>();
   /** W1-T13438: `<merge>@<decided-by>` pairs already ledgered as waiting, so a wait logs once per red reading. */
@@ -2664,7 +2699,7 @@ export function buildMainHealthRung(
   /** Write `main.repair.located` for the named culprit and dispatch its fix. */
   const locate = async (
     lane: MainRepairLane,
-    { observation, sha, branch, failures, red }: RepairContext,
+    { observation, sha, branch, failures, red, lines }: RepairContext,
     located: { sha: string; pr?: number; method: string; fields: Record<string, unknown> },
     reason: string,
   ): Promise<boolean> => {
@@ -2679,6 +2714,12 @@ export function buildMainHealthRung(
       ...located.fields,
       ...mainRedFields(red),
     });
+    // W1-T11314: the red a kept fix PR repairs came back, so that PR is its fix and no second one is written.
+    const kept = keptMainRepairsFromLedger(lines).findLast((k) => k.red && mainRedSignaturesMatch(k.red, red));
+    if (kept && (await readRepairPr(kept.prUrl))?.state === "open") {
+      repairRow("main.repair.fix_opened", { offending_sha: located.sha, offending_pr: located.pr, pr_url: kept.prUrl, kept_from: kept.offendingSha });
+      return true;
+    }
     dispatchFix(lane, request, red);
     return true;
   };
@@ -2766,6 +2807,64 @@ export function buildMainHealthRung(
       ratchetOpened.delete(url);
     }
   };
+  /** W1-T11314 — whether a commit after `from`, up to `sha`, changed one of `files`; undefined when the range is not
+   *  readable in full. GitHub's compare names at most 300 files. */
+  const changedSince = async (from: string, sha: string, files: readonly string[]): Promise<boolean | undefined> => {
+    try {
+      const compare = (await deps.fetch(["api", `repos/${owner}/${repo}/compare/${from}...${sha}`])) as {
+        status?: unknown; files?: ReadonlyArray<{ filename?: unknown; previous_filename?: unknown }>;
+      };
+      if (compare?.status !== "ahead" || !Array.isArray(compare.files) || compare.files.length >= 300) return undefined;
+      return compare.files.some((file) => files.includes(String(file.filename)) || files.includes(String(file.previous_filename)));
+    } catch (error) {
+      deps.log("main.repair.proof_unreadable", { base_sha: from, head_sha: sha, error: String((error as Error)?.message ?? error) });
+      return undefined;
+    }
+  };
+  /** W1-T11314 — the files of a fix nothing has touched since the red: main's green is then a lucky pass, not a
+   *  repair. Undefined when a commit touched one, or when the PR or the range cannot be read. */
+  const untouchedRepairFiles = async (record: MainRepairRecord, prUrl: string, sha: string): Promise<string[] | undefined> => {
+    let changed: readonly string[];
+    try {
+      changed = await readPrFiles(Number(pullNumberOf(prUrl))) ?? [];
+    } catch (error) {
+      deps.log("main.repair.pr_unreadable", { pr_url: prUrl, error: String((error as Error)?.message ?? error) });
+      return undefined;
+    }
+    const files = [...new Set([...(record.testFiles ?? []), ...changed])];
+    return changed.length > 0 && await changedSince(record.offendingSha, sha, files) === false ? files : undefined;
+  };
+  /** W1-T11314 — end a kept fix PR once it merged or closed, a commit changed its files, or it outlived its window. */
+  const judgeKeptRepairs = async (sha: string, lines: readonly Record<string, unknown>[], records: readonly MainRepairRecord[]): Promise<boolean> => {
+    let open = false;
+    for (const kept of keptMainRepairsFromLedger(lines)) {
+      // An unresolved red that took this PR as its fix, or was located at the same merge, decides about it itself.
+      const owned = records.some((record) => record.fixPrUrl === kept.prUrl || record.offendingSha === kept.offendingSha);
+      const pr = owned || kept.headSha === sha ? undefined : await readRepairPr(kept.prUrl);
+      if (!pr) {
+        open = true;
+        continue;
+      }
+      let why = pr.state === "merged" ? "merged" : "closed";
+      if (pr.state === "open") {
+        const expired = now() - kept.keptAtMs >= MAIN_REPAIR_KEEP_MS;
+        const changed = expired ? undefined : await changedSince(keptUnchangedTo.get(kept.prUrl) ?? kept.headSha, sha, kept.files);
+        if (!expired && changed !== true) {
+          if (changed === false) keptUnchangedTo.set(kept.prUrl, sha);
+          open = true;
+          continue;
+        }
+        why = expired ? "expired" : "superseded";
+        await closeRepairPr(kept.prUrl, `Closed by the red-main repair lane (W1-T11314): ${expired
+          ? `main stayed green for ${MAIN_REPAIR_KEEP_MS / 86_400_000} days without this repair of \`${kept.offendingSha}\`.`
+          : `a commit up to \`${sha}\` changed the files this repair of \`${kept.offendingSha}\` changes, and main is green there.`}`);
+      }
+      repairRow("main.repair.resolved", { offending_sha: kept.offendingSha, head_sha: sha, by: why === "merged" ? "fix" : "other",
+        closed_prs: pr.state === "open" ? [kept.prUrl] : [], kept_ended: [kept.prUrl], kept_end: why });
+      keptUnchangedTo.delete(kept.prUrl);
+    }
+    return open;
+  };
   const resolveRepair = async (record: MainRepairRecord, sha: string, evidence?: { sha: string; method: "ci" | "base-reproduction" }): Promise<boolean> => {
     if (fixInFlight.has(record.offendingSha)) return false;
     const fix = record.fixPrUrl ? await readRepairPr(record.fixPrUrl) : undefined;
@@ -2773,8 +2872,11 @@ export function buildMainHealthRung(
     if (evidence && ((record.fixPrUrl && !fix) || (record.revertPrUrl && !revert))) return false;
     const by = revert?.state === "merged" ? "revert" : fix?.state === "merged" ? "fix" : "other";
     const closed: string[] = [];
+    // A merged revert removed the cause, and an inherited red closes on its own evidence.
+    const keptFiles = !evidence && by === "other" && record.fixPrUrl && fix?.state === "open"
+      ? await untouchedRepairFiles(record, record.fixPrUrl, sha) : undefined;
     for (const [url, pr] of [[record.fixPrUrl, fix], [record.revertPrUrl, revert]] as const) {
-      if (!url || pr?.state !== "open") continue;
+      if (!url || pr?.state !== "open" || (keptFiles && url === record.fixPrUrl)) continue;
       const reason = evidence
         ? `Superseded by main commit \`${evidence.sha}\`, where ${evidence.method === "ci" ? "main CI passed the repair's checks" : "base reproduction passed the repair's test files"}.`
         : `\`${owner}/${repo}\` is green on its own head \`${sha}\` again (resolved by ${by}), so this repair of \`${record.offendingSha}\` is redundant.`;
@@ -2782,8 +2884,10 @@ export function buildMainHealthRung(
       closed.push(url);
     }
     repairRow("main.repair.resolved", { offending_sha: record.offendingSha, head_sha: sha, by, closed_prs: closed,
+      ...(keptFiles ? { kept_pr: record.fixPrUrl, kept_files: keptFiles, ...(record.red ? mainRedFields(record.red) : {}) } : {}),
       ...(evidence ? { fixed_at_sha: evidence.sha, evidence: evidence.method, test_files: record.inherited?.testFiles } : {}) });
     fixProgress.delete(record.offendingSha);
+    if (keptFiles) keptJudgedAt = sha;
     return true;
   };
   /** Main's green CI or an all-passing probe of its head can supersede an inherited red. */
@@ -2843,12 +2947,16 @@ export function buildMainHealthRung(
     }
     return { waiting, failing };
   };
-  /** Main is green on its own head: close the repairs that did not come from inherited test failures. */
+  /** Main is green on its own head: close the repairs that did not come from inherited test failures, except a fix
+   *  whose files nothing has changed since the red (W1-T11314). */
   const resolveRepairs = async (sha: string): Promise<void> => {
-    if (!repairsMayBeActive) return;
+    if (!repairsMayBeActive && (keptJudgedAt === undefined || keptJudgedAt === sha)) return;
     let pending = false;
-    for (const record of mainRepairRecordsFromLedger(readLedgerLines(deps.ledgerPath)).values()) {
-      if (record.resolved || record.inherited?.testFiles.length) continue;
+    const lines = readLedgerLines(deps.ledgerPath);
+    const records = [...mainRepairRecordsFromLedger(lines).values()].filter((record) => !record.resolved);
+    keptJudgedAt = await judgeKeptRepairs(sha, lines, records) ? sha : undefined;
+    for (const record of records) {
+      if (record.inherited?.testFiles.length) continue;
       if (!await resolveRepair(record, sha)) pending = true;
     }
     repairsMayBeActive = pending;
