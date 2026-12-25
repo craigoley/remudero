@@ -2284,6 +2284,12 @@ export interface LedgerUnionRecordRead extends Omit<LedgerUnionRawRead, "rawLine
   readonly tornLines?: readonly string[];
 }
 
+/** W1-T18932: where the record reads below are booked. The host supervisor bundles this file and books nothing. */
+let bookedRecordRead = <T extends object>(rows: T, _size: { entries: number; bytes: number }): T => rows;
+export function bookRecordReadsWith(book: typeof bookedRecordRead): void {
+  bookedRecordRead = book;
+}
+
 export function readLedgerUnionRecordsSync(
   stateDir: string,
   opts: LedgerUnionRecordReadOptions = {},
@@ -2303,6 +2309,7 @@ export function readLedgerUnionRecordsSync(
   const stepsSeen = new Set<string>();
   let torn = 0;
   let filesRead = 0;
+  let scannedBytes = 0;
 
   // A buffer row arrives with its raw line; a live or memoized row arrives parsed, and is serialised only
   // if another row shares its `ts`.
@@ -2312,6 +2319,7 @@ export function readLedgerUnionRecordsSync(
     if (opts.dedupe !== false && !seen.add(raw ?? row)) return;
     opts.onRecord?.(row);
     rows.push(row);
+    scannedBytes += raw?.length ?? 0;
     if (typeof row.step === "string") stepsSeen.add(row.step);
   };
 
@@ -2406,7 +2414,8 @@ export function readLedgerUnionRecordsSync(
     unclassified,
     auxiliary,
     ok,
-    rows: ok ? rows : [],
+    // W1-T18932: a row a memo answered is the memo's own, so only the text scanned here counts.
+    rows: ok ? bookedRecordRead(rows, { entries: rows.length, bytes: scannedBytes }) : [],
     torn,
     filesRead,
     ...(coldExcluded === undefined ? {} : { coldExcluded }),
