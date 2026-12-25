@@ -10,7 +10,8 @@ import { loadMounts, mountsPath } from "./mounts.js";
 import {
   OPENWEIGHT_API_KEY_ENV,
   openWeightDeploymentReady,
-  readCodexRuntime,
+  readCodexRuntimeWithTimeoutHedge,
+  type CodexCapacityDeps,
   type CodexModelInfo,
 } from "./worker-provider.js";
 
@@ -257,9 +258,30 @@ export async function readCashModelCatalog(
   return modelIds([...models]);
 }
 
-/** Read Codex's account catalog through the same bounded app-server exchange as routing. */
-export async function readCodexModelCatalog(config: Config): Promise<string[]> {
-  const reading = await readCodexRuntime(config, config.workerProviders?.codexBin ?? "codex", { timeoutMs: 10_000 });
+/** PRIMARY CONTROL: how long the background catalog read waits for Codex. On a busy host a start took close to the
+ *  10 s routing allows (W1-T18928); nothing waits for this read, so only a start that hangs should reach it. */
+const CODEX_CATALOG_TIMEOUT_MS = 60_000;
+
+/** What one Codex catalog read cost, on the ledger so that the next slowdown shows before it refuses a pass. */
+export interface CodexCatalogTiming {
+  codex_read_ms: number;
+  /** The first app-server had not answered and a second one, started beside it, did. */
+  codex_second_try: boolean;
+}
+
+/** Read Codex's account catalog through the same app-server exchange as routing, its second try included. */
+export async function readCodexModelCatalog(
+  config: Config,
+  opts: { spawn?: CodexCapacityDeps["spawn"]; onTiming?: (timing: CodexCatalogTiming) => void } = {},
+): Promise<string[]> {
+  const startedAt = systemClock.now();
+  const reading = await readCodexRuntimeWithTimeoutHedge(config, config.workerProviders?.codexBin ?? "codex", {
+    timeoutMs: CODEX_CATALOG_TIMEOUT_MS, clock: systemClock, spawn: opts.spawn,
+  });
+  opts.onTiming?.({
+    codex_read_ms: systemClock.now() - startedAt,
+    codex_second_try: !("provider" in reading) && reading.retryDetail !== undefined,
+  });
   if ("provider" in reading) throw new Error(reading.detail ?? "Codex model catalog was unreadable");
   return modelIds(reading.models.flatMap((model: CodexModelInfo) => [model.id, model.model].filter((value): value is string => typeof value === "string")));
 }
@@ -277,12 +299,14 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
   // union it did not affect -- "one unreadable account is reported by name and does not hide the
   // other account's listing" (design ii).
   let complete = true;
+  let codexTiming: CodexCatalogTiming | undefined;
   const cashReader = opts.readCash ?? (providers.includes("cash") ? () => readCashModelCatalog(opts.config, undefined, undefined,
     (failure) => {
       complete = false;
       opts.ledger?.({ step: "model.successor.catalog_account_unreadable", source: "cash", endpoint: failure.endpoint, keyEnv: failure.keyEnv, reason: failure.reason });
     }) : undefined);
-  const codexReader = opts.readCodex ?? (providers.includes("codex") ? () => readCodexModelCatalog(opts.config) : undefined);
+  const codexReader = opts.readCodex ?? (providers.includes("codex")
+    ? () => readCodexModelCatalog(opts.config, { onTiming: (timing) => { codexTiming = timing; } }) : undefined);
   if (!cashReader && !codexReader) {
     opts.ledger?.({ step: "model.successor.read", successor_count: 0, reason: "no catalog providers enabled" });
     return { status: "measured", successors: [], alerted: [] };
@@ -297,7 +321,7 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
     ]);
   } catch (error) {
     const reason = `model catalog read refused: ${String((error as Error)?.message ?? error)}`;
-    opts.ledger?.({ step: "model.successor.refused", reason });
+    opts.ledger?.({ step: "model.successor.refused", reason, ...codexTiming });
     return { status: "refused", successors: [], alerted: [], refusedReason: reason };
   }
 
@@ -320,6 +344,7 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
       sources: successor.sources,
       gated: successor.gated,
       next_step: successor.nextStep,
+      ...codexTiming,
     });
     if (previous[successor.model]?.state === successor.state) continue;
     const issueUrl = opts.alert ? await opts.alert(alert) : null;
