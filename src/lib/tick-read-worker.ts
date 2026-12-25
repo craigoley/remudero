@@ -1857,13 +1857,15 @@ export function classifyPlanFiling(
     : { isPlanFiling: false, source: "not-plan-only" };
 }
 
-/** W1-T10334: each head's complete reading, by ledger path, PR and head, so the read paths of one process share it. */
-const planFilingHeadReadings = new Map<string, PlanFilingProofSource | "not-plan-only">();
+/** W1-T10334: each head's complete reading, by ledger path, PR and head, so the read paths of one process share it. `paths`
+ *  is the file list that proved a head plan-only: a carried answer without it would lose the plan repairs that read it. */
+const planFilingHeadReadings = new Map<string, { source: PlanFilingProofSource | "not-plan-only"; paths?: readonly string[] }>();
 
 /** Keeps a complete reading of one head. A reading that found code is never replaced, so contradicting proofs carry nothing. */
-function rememberPlanFilingReading(key: string, reading: PlanFilingReadSource): void {
-  if (reading === "unreadable") return;
-  const kept = planFilingHeadReadings.get(key) === "not-plan-only" ? "not-plan-only" : reading;
+function rememberPlanFilingReading(key: string, source: PlanFilingReadSource, files: PlanFilingFileObservation | undefined): void {
+  if (source === "unreadable") return;
+  const kept = planFilingHeadReadings.get(key)?.source === "not-plan-only" ? { source: "not-plan-only" as const }
+    : { source, ...(source === "github-files" && files?.state === "complete" ? { paths: files.paths } : {}) };
   planFilingHeadReadings.delete(key);
   planFilingHeadReadings.set(key, kept);
   if (planFilingHeadReadings.size > PLAN_FILING_FILE_CACHE_MAX_ENTRIES) {
@@ -1874,26 +1876,31 @@ function rememberPlanFilingReading(key: string, reading: PlanFilingReadSource): 
 /**
  * W1-T10334: classifies each open PR, and gives an unreadable read the proof another read path has for the same head:
  * a reading this process kept, else the file lists the read paths keep beside the ledger, which outlive a restart. The
- * lists are read with no miss budget, so nothing here asks GitHub.
+ * lists are read with no miss budget, so nothing here asks GitHub. A carried head's file list is put back into `files`.
  */
 function* classifyPlanFilingsSteps(
   owner: string, repo: string, ledgerPath: string, raw: readonly RawOpenPr[],
-  emitterPlanFilings: ReadonlyMap<number, boolean>, files: ReadonlyMap<number, PlanFilingFileObservation>, fetch: GhApiFetcher,
+  emitterPlanFilings: ReadonlyMap<number, boolean>, files: Map<number, PlanFilingFileObservation>, fetch: GhApiFetcher,
 ): Steps<Map<number, PlanFilingClassification>> {
   const headKey = (pr: RawOpenPr) => `${ledgerPath}#${pr.number}@${pr.headRefOid}`;
   const classify = (pr: RawOpenPr) => {
-    const reading = planFilingHeadReadings.get(headKey(pr));
+    const reading = planFilingHeadReadings.get(headKey(pr))?.source;
     return classifyPlanFiling(emitterPlanFilings.get(pr.number) === true, files.get(pr.number), reading === "not-plan-only" ? undefined : reading);
   };
   const unknown = raw.filter((pr) => classify(pr).source === "unreadable" && !planFilingHeadReadings.has(headKey(pr)));
   if (unknown.length > 0) {
     const kept = yield* hydratePlanFilingFilesSteps(owner, repo, unknown.map(({ number, headRefOid }) => ({ number, headRefOid })),
       fetch, loadPlanFilingFileCache(dirname(ledgerPath)), { missCap: 0 });
-    for (const pr of unknown) rememberPlanFilingReading(headKey(pr), classifyPlanFiling(false, kept.get(pr.number)).source);
+    for (const pr of unknown) {
+      const list = kept.get(pr.number);
+      rememberPlanFilingReading(headKey(pr), classifyPlanFiling(false, list).source, list);
+    }
   }
   return new Map(raw.map((pr) => {
     const classification = classify(pr);
-    rememberPlanFilingReading(headKey(pr), classification.carriedFrom ?? classification.source);
+    const paths = classification.carriedFrom && planFilingHeadReadings.get(headKey(pr))?.paths;
+    if (paths) files.set(pr.number, { state: "complete", paths, cache: "hit" });
+    rememberPlanFilingReading(headKey(pr), classification.carriedFrom ?? classification.source, files.get(pr.number));
     return [pr.number, classification] as const;
   }));
 }
