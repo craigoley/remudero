@@ -1034,19 +1034,26 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
         if (run.length === 2) churnEpisodes.set(pr.gardener, (churnEpisodes.get(pr.gardener) ?? 0) + 1);
         recordTelemetry(`${OVERSEER_NAME}.churn`, { gardener: pr.gardener, class: pr.actionClass, pr_url: pr.url, run: run.length, title: pr.info.title });
       }
+      // W1-T18890: one report stands for the whole series, so its mark is put on every change of it. A mark on the first
+      // change alone was forgotten with it after KEEP_MS, and the rest was reported again as a new series.
+      const reportedAt = run.map((p) => state.churnEscalated[p.url]).find((at) => at !== undefined);
+      if (reportedAt !== undefined) {
+        for (const p of run) state.churnEscalated[p.url] ??= reportedAt;
+        continue;
+      }
       // The debits were already in effect when this repeat merged, and it landed anyway.
-      const head = run[0]!.url;
       const slowed = run.slice(1, -1).some((p) => {
         const v = hasVerdict(`churn:${p.url}`);
         return v !== undefined && Date.parse(v.at) < Date.parse(pr.info.mergedAt);
       });
-      if (slowed && !state.churnEscalated[head] && deps.escalate) {
+      if (slowed && deps.escalate) {
         const issueUrl = deps.escalate(churnEscalation(pr.gardener, pr.actionClass, run));
-        state.churnEscalated[head] = clock.iso();
+        for (const p of run) state.churnEscalated[p.url] = clock.iso();
         recordTelemetry(`${OVERSEER_NAME}.churn_escalated`, { gardener: pr.gardener, class: pr.actionClass, run: run.length, issue_url: issueUrl });
       }
     }
   }
+  for (const url of Object.keys(state.churnEscalated)) if (!state.prs[url]) delete state.churnEscalated[url];
   if (state.lastScorecardAt === undefined || nowMs - Date.parse(state.lastScorecardAt) >= WEEK_MS) {
     recordTelemetry(`${OVERSEER_NAME}.scorecard`, scorecardRow(rows, events, state, deps.stateDir, nowMs, churnEpisodes, [...names]));
     state.lastScorecardAt = clock.iso();
