@@ -537,7 +537,7 @@ export function renderFixPrompt(opts: {
       "COMMIT_MESSAGE: chore(plan): <lower-case subject>",
       ...headerRules,
       "Metadata proposals are optional:",
-      "PR_TITLE: type(plan): subject",
+      "PR_TITLE: chore(plan): <lower-case subject>",
       "PR_ACCEPTANCE: followed by a complete ## Acceptance block, ending with END_PR_ACCEPTANCE.",
       "The parent applies proposals only after the same preflight passes on the new commit and metadata.",
       CI_LOG_FENCE_OPEN,
