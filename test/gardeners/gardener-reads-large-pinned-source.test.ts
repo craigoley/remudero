@@ -7,7 +7,16 @@ import { readFixLaneEvidence } from "#src/lib/fix-lane-gardener.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 
 test("the fix-lane gardener reads large source at its recorded blob and refuses unavailable evidence", async t => {
-  const source = "// retained source\n".repeat(60_000);
+  const source = `import { rmSync } from "node:fs";
+export function clean(value: string): string {
+  try {
+    rmSync(value);
+  } catch (error) {
+    return "failed";
+  }
+  return value;
+}
+${"// pinned source\n".repeat(60_000)}`;
   const sha = createHash("sha1").update(`blob ${Buffer.byteLength(source)}\0`).update(source).digest("hex");
   const head = "c".repeat(40);
   const rows = [{ step: "fix.dispatch", head_sha: head, pr_number: 1,
@@ -25,8 +34,9 @@ test("the fix-lane gardener reads large source at its recorded blob and refuses 
   t.after(() => { for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
   const read = () => readFixLaneEvidence({ owner: "acme", repo: "remudero" }, rows);
   const evidence = await read();
-  assert.equal(evidence.readHeadSource!(head, "src/run-task.ts"), source);
-  assert.equal(evidence.readHeadSource!("d".repeat(40), "src/run-task.ts"), undefined);
+  // W1-T18965: the evidence is the answer worked out from the source, never the text itself.
+  assert.equal(evidence.seamAt!(head, "src/run-task.ts", 6), "rmSync");
+  assert.equal(evidence.seamAt!("d".repeat(40), "src/run-task.ts", 6), undefined);
   assert.deepEqual(shim.calls(), [
     `api repos/acme/remudero/contents/src/run-task.ts?ref=${head}`,
     `api repos/acme/remudero/git/blobs/${sha}`,
