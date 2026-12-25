@@ -18,6 +18,9 @@
 # in neither ship list; R132's RETRO run is refused against #18670.
 # R134: R133's plan-sync #23722 merged 12-24T13:05Z under `chore(plan): regenerate docs/ORIENTATION.md`, the sixteenth
 # in a row, in neither ship list; R133's RETRO run is refused against #18670.
+# R138: the marker (2026-12-25T10:24Z) precedes R137's plan-sync (#23997, 12:54Z, the twentieth under
+# `chore(plan): regenerate docs/ORIENTATION.md`) by 2.5 hours; R137's RETRO run is refused against #18670, and
+# TRIAGE-evidence-coverage-review-cost is refused against #11574 (branch run-TRIAGE-evidence-coverage-review-cost-1791951528040).
 id: P69
 title: 'A lane whose runs share one task key cannot be credited, and the retro lane is that lane'
 status: open
