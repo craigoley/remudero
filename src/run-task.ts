@@ -6289,7 +6289,10 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
     const reason = String((error as Error)?.message ?? error);
-    deps.log("sweep.plan_round.error", { pr_number: pr.prNumber, head_sha: pr.headSha, reason });
+    // W1-T15808: when a round exists, the error row carries the round its `fix.done` receipt closes.
+    const { round_id, strike, mode } = roundFields();
+    deps.log("sweep.plan_round.error", { pr_number: pr.prNumber, head_sha: pr.headSha, reason,
+      ...(roundId ? { round_id, strike, mode } : {}) });
     return refuse(reason);
   }
 }
@@ -6457,7 +6460,10 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
     const reason = String((error as Error)?.message ?? error);
-    deps.log("sweep.plan_round.error", { pr_number: pr.prNumber, head_sha: pr.headSha, reason });
+    // W1-T15808: when a round exists, the error row carries the round its `fix.done` receipt closes.
+    const { round_id, strike, mode } = roundFields();
+    deps.log("sweep.plan_round.error", { pr_number: pr.prNumber, head_sha: pr.headSha, reason,
+      ...(roundId ? { round_id, strike, mode } : {}) });
     return refuse(reason);
   }
 }

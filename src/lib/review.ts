@@ -6625,19 +6625,24 @@ export async function observePromisedFollowUps(args: {
       env: { GIT_TERMINAL_PROMPT: "0" },
     });
   };
+  let at = { step: "task-source-check", path: String(args.task.sourcePath ?? "").slice(0, 200) };
   try {
-    if (args.task.sourcePath !== undefined && taskPath === undefined) throw new Error(`promise task source path is unavailable: ${args.task.sourcePath}`);
+    if (args.task.sourcePath !== undefined && taskPath === undefined) throw new Error(`promise task source path is unavailable: ${args.task.sourcePath.slice(0, 200)}`);
+    at = { step: "rev-parse", path: "HEAD origin/main" };
     const [headSha, baseSha] = (await runGit(["rev-parse", "HEAD", "origin/main"])).trim().split("\n");
     if (headSha !== args.headSha || !/^[a-f0-9]{40}$/.test(baseSha ?? "")) throw new Error("promise source is not the exact head/pinned origin/main");
+    at = { step: "ls-tree", path: paths.join(" ") };
     const present = paths.length ? (await runGit(["ls-tree", "--name-only", headSha, "--", ...paths])).trim().split("\n").filter(Boolean) : [];
     if (present.length > 256) throw new Error("promise ADR corpus exceeds its bounded read limit");
-    const blobs: string[] = []; for (const path of present) blobs.push(await runGit(["show", `${headSha}:${path}`]));
+    const blobs: string[] = []; for (const path of present) { at = { step: "show", path }; blobs.push(await runGit(["show", `${headSha}:${path}`])); }
     const contents = new Map(present.map((path, index) => [path, blobs[index]!]));
+    at = { step: "ls-tree-base", path: present.join(" ") };
     const atBase = new Set(present.length ? (await runGit(["ls-tree", "--name-only", baseSha!, "--", ...present])).trim().split("\n").filter(Boolean) : []);
-    const baseBlobs = new Map<string, string>(); for (const path of present) if (atBase.has(path)) baseBlobs.set(path, await runGit(["show", `${baseSha}:${path}`]));
+    const baseBlobs = new Map<string, string>(); for (const path of present) if (atBase.has(path)) { at = { step: "show-base", path }; baseBlobs.set(path, await runGit(["show", `${baseSha}:${path}`])); }
     const promised: PromisedFollowUp[] = promisedFollowUps(present, path => contents.get(path)!, path => baseBlobs.get(path) ?? "").map(promise => ({ ...promise, taskId: args.task.id }));
     if (taskPath !== undefined) {
       // W1-T15688: an absent own shard at the pinned base is named as such; the shard is never read from the PR head.
+      at = { step: "show-task-source", path: taskPath };
       if (args.task.sealedRecord === undefined &&
           (await runGit(["ls-tree", "--name-only", baseSha!, "--", taskPath])).trim() === "") {
         return { state: "unknown", cause: "task-shard-absent-at-base",
@@ -6647,9 +6652,11 @@ export async function observePromisedFollowUps(args: {
       promised.push(...promisedFollowUps([taskPath], () => blob).filter(promise => promise.taskId === args.task.id));
     }
     if (promised.length === 0) return empty;
+    at = { step: "ls-tree-corpus", path: "plan/tasks.yaml plan/tasks.d/" };
     const corpus = (await runGit(["ls-tree", "-r", "--name-only", baseSha!, "--", "plan/tasks.yaml", "plan/tasks.d/"])).trim().split("\n").filter(Boolean);
     let matching = "";
     if (corpus.length) {
+      at = { step: "grep-filings", path: "plan/tasks.yaml plan/tasks.d/" };
       try { matching = await runGit(["grep", "-l", "-F", "-e", args.task.id, baseSha!, "--", "plan/tasks.yaml", "plan/tasks.d/"]); }
       catch (error) { if ((error as { code?: unknown }).code !== 1) throw error; }
     }
@@ -6660,14 +6667,15 @@ export async function observePromisedFollowUps(args: {
     });
     if (filingPaths.length > 256) throw new Error("promise filing corpus exceeds its bounded read limit");
     const planRecords: FollowUpPlanRecord[] = [];
-    for (const path of filingPaths) planRecords.push(...followUpPlanRecords(await runGit(["show", `${baseSha}:${path}`])));
+    for (const path of filingPaths) { at = { step: "show-filing", path }; planRecords.push(...followUpPlanRecords(await runGit(["show", `${baseSha}:${path}`]))); }
+    at = { step: "rev-parse-recheck", path: "HEAD" };
     if ((await runGit(["rev-parse", "HEAD"])).trim() !== headSha) throw new Error("promise source head changed during observation");
     const unique = promised.filter((promise, index) => promised.findIndex(p => p.path === promise.path && p.text === promise.text && p.taskId === promise.taskId) === index);
     // The PR's own record counts beside records that list it in plan_refs (W1-T9283); it is kept last so filings come first.
     const kept = planRecords.filter(task => unique.some(promise => promise.taskId !== undefined && (task.id === promise.taskId || task.plan_refs?.includes(promise.taskId))));
     return { state: "complete", headSha, baseSha, promised: unique,
       planRecords: [...kept.filter(task => task.id !== args.task.id), ...kept.filter(task => task.id === args.task.id)] };
-  } catch (error) { return { state: "unknown", reason: `promise source unavailable: ${String(error)}` }; }
+  } catch (error) { return { state: "unknown", reason: `promise source unavailable: at ${at.step} reading ${at.path}: ${String(error)}` }; }
 }
 
 const followUpReport = (entries: readonly HarvestableFollowUp[]): string =>
