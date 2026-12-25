@@ -663,8 +663,8 @@ function endOfEvent(e: DefectEvent, sweeps: ReadonlyMap<number, readonly LedgerR
   if (e.pr <= 0) return e.at + (e.elapsedMs ?? 0);
   const released = sweeps.get(e.pr)?.find(r => tsOf(r) > e.at && r.blocker_owner !== "fix-lane");
   const ended = terminal.get(e.pr) ?? (() => { const o = outcomes.get(e.pr); const at = Date.parse(o?.at ?? ""); return o && o.state !== "open" && Number.isFinite(at) ? at : undefined; })();
-  if (ended !== undefined && ended < e.at && outcomes.get(e.pr)?.state !== "open" &&
-    !sweeps.get(e.pr)?.some(r => tsOf(r) > e.at)) return e.at;
+  const reopened = outcomes.get(e.pr)?.state === "open" || (sweeps.get(e.pr) ?? []).some(r => tsOf(r) > e.at);
+  if (ended !== undefined && ended < e.at && !reopened) return e.at;
   const candidates = [released ? tsOf(released) : undefined, ended].filter((n): n is number => n !== undefined && n >= e.at);
   return candidates.length ? Math.min(...candidates) : now;
 }
