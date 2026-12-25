@@ -897,7 +897,7 @@ type FixProgressResolveOptions = FixProgressWitness & { judge?: FixProgressJudge
   /** W1-T15386: re-ask a refused answer once in this pass; a second refusal is `unavailable`, as without a re-ask. */
   reaskThenHold?: boolean };
 type FixProgressReceipt = { step: "fix.progress_judged" | "fix.progress_reused" | "fix.progress_deferred"; input_key: string;
-  judged_at?: string; contract_revision?: string; live_head_sha?: string };
+  judged_at?: string; contract_revision?: string; live_head_sha?: string; verdict?: FixProgressNotYet["verdict"] };
 export function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
   opts: FixProgressResolveOptions & { reask: true }): Promise<{ decision: FixProgressReaskResult; receipt: FixProgressReceipt }>;
 export function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
@@ -910,10 +910,10 @@ export async function resolveFixProgress(input: FixProgressInput, ledger: readon
   const inputKey = createHash("sha256").update(JSON.stringify({ input,
     reviewInputDigest: opts.reviewInputDigest, contractRevision: opts.contractRevision })).digest("hex");
   const witness = typeof opts.contractRevision === "string" ? { contract_revision: opts.contractRevision } : {};
-  // A caller that does not handle `not_yet` holds the round instead, as on any judgment it could not get.
+  // A caller that does not handle `not_yet` holds the round, as on any judgment it could not get. Its row says `not_yet` all the same.
   const deferred = (notYet: FixProgressNotYet, liveHeadSha: string | undefined) => ({
     decision: opts.mayDefer ? notYet : { verdict: "unavailable" as const, reason: notYet.reason },
-    receipt: { step: "fix.progress_deferred" as const, input_key: inputKey, live_head_sha: liveHeadSha, ...witness } });
+    receipt: { step: "fix.progress_deferred" as const, input_key: inputKey, live_head_sha: liveHeadSha, verdict: notYet.verdict, ...witness } });
   const notYet = progressNotYet(input);
   if (notYet) return deferred(notYet, input.liveHeadSha);
   const readable = Boolean(opts.reviewInputDigest?.trim()) && opts.contractRevision !== undefined &&

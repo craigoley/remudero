@@ -6,7 +6,7 @@ import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolve
 import { ciRedCriteria, ciRedMayAnswer, decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
 import { buildFixProgressInput as buildShadowFixProgressInput, FIX_PROGRESS_REDESIGN_SITE, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, progressNotYet, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressNotYet, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
-import { buildFixProgressInputWithHostedProofs, liveHeadShaFrom, changedPathsOutsideDeclaredFiles, conflictRoundHeldHead, createEscalationTriageHistoryReader, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
+import { buildFixProgressInputWithHostedProofs, changedPathsOutsideDeclaredFiles, conflictRoundHeldHead, createEscalationTriageHistoryReader, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
 import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, proofChildEnv, proofSandboxArgv, proofSandboxStatus, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { buildAffectedSuitesGraph } from "../../lib/affected-suites.js";
@@ -2373,7 +2373,7 @@ async function routeFix(
     const judge = deps.fixProgressJudge ?? formerBoundStandIn(() => (pr.priorStrikes ?? 0) >= policy.strikeCap, log,
       (line) => console.error(line));
     const ledgerPath = deps.ledgerPath;
-    const liveHeadSha = await Promise.resolve().then(() => liveHeadShaFrom(deps.readLiveState)(pr)).catch((error: unknown): undefined => {
+    const liveHeadSha = await Promise.resolve().then(() => deps.readLiveState?.(pr, true)).then(live => live?.headSha).catch((error: unknown): undefined => {
       // An unread head defers nothing: the judge is asked as before.
       log("fix.live_head_indeterminate", { site: "fix-strike", pr_number: pr.prNumber, error: String(error) });
       return undefined;
@@ -4251,12 +4251,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     standInEscalates = true;
     try {
       const { decision, receipt } = await resolveFixProgress(input, persisted,
-        { judge: progressJudge, reviewInputDigest: progressReviewInputDigest, contractRevision: currentContractRevision,
-          ...(judgeIsStandIn ? {} : { readLiveHead: async () => {
-            // The rung's own push moves the branch before a review names it: that is still the head these facts are about.
-            const live = await liveHeadForJudge();
-            return live === currentPrHeadSha ? input.headSha : live;
-          } }) });
+        { judge: progressJudge, reviewInputDigest: progressReviewInputDigest, contractRevision: currentContractRevision });
       deps.log(receipt.step, { pr_number: prNumber, head_sha: review.headSha, site: "rung.parked",
         parked_reason: parkedReason, former_ceiling: input.formerCeiling,
         round_count: input.rounds.length, signals: input.signals, ...decision, ...receipt });

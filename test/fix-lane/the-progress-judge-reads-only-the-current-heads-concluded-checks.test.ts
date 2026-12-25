@@ -5,7 +5,7 @@ import { fixCommand, type FixCommandHost } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
 import { buildFixProgressInput, resolveFixProgress, type FixProgressCiFailure, type FixProgressInput, type FixProgressJudge } from "#src/lib/fix-progress-judge.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
-import { DEFAULT_SWEEP_POLICY, runSweep, type CiFailure, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type SweepDeps } from "#src/lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, HELD_ESCALATION_SLO_MS, planHostGapRereview, runSweep, type CiFailure, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type SweepDeps } from "#src/lib/sweep.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { routeFix, runFixRung } from "#test/helpers/run-task-test.js";
@@ -52,7 +52,7 @@ async function rung(t: TestContext, options: RungOptions) {
 }
 
 /** `rmd fix` through its own wiring: the live-state reader is the one its sweep effects carry. */
-async function rmdFix(t: TestContext, readLiveState: (() => Promise<LiveStateResult>) | undefined) {
+async function rmdFix(t: TestContext, readLiveState: ((pr: OpenPrView, fresh?: true) => Promise<LiveStateResult>) | undefined) {
   const root = ownedFixtureDir(t, "live-head-cli").dir, judged: FixProgressInput[] = [], rows: Row[] = [];
   const livePr = { number: PR, html_url: prUrl, state: "open", draft: false, title: "fixture", body: `Remudero-Task: ${TASK}`,
     head: { sha: OLD, ref: BRANCH, repo: { full_name: `${owner}/${repo}` } }, base: { ref: "main" }, mergeable_state: "clean",
@@ -92,8 +92,10 @@ test("W1-T11146 criterion 1: facts read at a head the pull request has left are 
   assert.deepEqual(moved.decision, { verdict: "not_yet", reason: MOVED });
   assert.equal(moved.receipt.step, "fix.progress_deferred");
   assert.equal(moved.receipt.live_head_sha, LIVE);
+  assert.equal(moved.receipt.verdict, "not_yet");
   const held = await resolveFixProgress(facts({ liveHeadSha: LIVE }), [earlier], witness);
   assert.deepEqual(held.decision, { verdict: "unavailable", reason: MOVED }, "a caller that does not know not_yet holds the round");
+  assert.equal(held.receipt.verdict, "not_yet", "its ledger row still says why");
   assert.equal(asked, 1, "the judge was never asked about the old head");
 });
 
@@ -147,23 +149,23 @@ test("a live head that cannot be read leaves the judge asked as before", async t
 });
 
 test("W1-T11146 criterion 1: rmd fix does not judge a pull request whose head moved since it was read", async t => {
-  const { result, judged, rows } = await rmdFix(t, async () => ({ ok: true, state: "OPEN", headSha: LIVE }));
+  const { result, judged, rows } = await rmdFix(t, async (_pr, fresh) => ({ ok: true, state: "OPEN", headSha: fresh ? LIVE : OLD }));
   assert.deepEqual(result, { outcome: "refused", reason: `fix progress not judged yet: ${MOVED}` });
   assert.equal(judged.length, 0);
   assert.deepEqual(rows, [{ step: "fix.progress_deferred", pr_number: PR, head_sha: OLD, live_head_sha: LIVE, site: "fix-strike",
     verdict: "not_yet", reason: MOVED }]);
 });
 
-/** One real sweep pass over a pull request read at OLD, whose head reads `live` once the pass reaches the judge. */
-async function sweepPass(rows: Row[], view: Partial<OpenPrView>, live: string) {
+/** One real sweep pass over a pull request read at OLD. Its head is `live` by now, and only a fresh read says so. */
+async function sweepPass(rows: Row[], view: Partial<OpenPrView>, live: string, extra: Partial<SweepDeps> = {}) {
   const judged: FixProgressInput[] = [], effects: string[] = [];
   const now = Date.now();
   const deps: SweepDeps = { ledgerPath: "/unused/live-head-ledger", runId: "live-head", now: () => now,
     readLedger: () => rows, appendLine: (_path, row) => { rows.push(row); },
-    readLiveState: async () => ({ ok: true, state: "OPEN", headSha: live }),
+    readLiveState: async (_pr, fresh) => ({ ok: true, state: "OPEN", headSha: fresh ? live : OLD }),
     fixProgressJudge: async input => { judged.push(input); return { verdict: "continue", reason: "new evidence" }; },
     dispatchFix: () => { effects.push("fix"); }, dispatchPlanOnlyRepair: () => { effects.push("plan"); return true; },
-    escalate: () => { effects.push("escalate"); }, close: () => { effects.push("close"); }, arm: () => { effects.push("arm"); return "armed"; } };
+    escalate: () => { effects.push("escalate"); }, close: () => { effects.push("close"); }, arm: () => { effects.push("arm"); return "armed"; }, ...extra };
   const summary = await runSweep([{ prNumber: PR, prUrl, taskId: TASK, headSha: OLD, headRefName: BRANCH, checksState: "red",
     reviewState: "pending", unmetCriteria: [], priorStrikes: DEFAULT_SWEEP_POLICY.strikeCap, autoMergeArmed: false,
     lastActivityAt: new Date(now).toISOString(), ciFailures: [red], ...view }], deps);
@@ -184,7 +186,7 @@ for (const [site, rows, view] of [
     assert.deepEqual(moved.asked, []);
     assert.deepEqual(moved.effects, [], "a deferred judgment starts, escalates and closes nothing");
     assert.equal(moved.deferred.length > 0, true);
-    for (const row of moved.deferred) assert.deepEqual([row.head_sha, row.live_head_sha, row.reason], [OLD, LIVE, MOVED]);
+    for (const row of moved.deferred) assert.deepEqual([row.verdict, row.head_sha, row.live_head_sha, row.reason], ["not_yet", OLD, LIVE, MOVED]);
     assert.equal(moved.action.acted, false);
 
     const still = await sweepPass(rows(), view, OLD);
@@ -192,6 +194,38 @@ for (const [site, rows, view] of [
     assert.deepEqual([still.deferred.length, still.effects], [0, ["fix"]]);
   });
 }
+
+test("W1-T11146 criterion 1: the sweep asks no verdict about rebuilding a head the pull request has left", async () => {
+  const stamp = (ago: number) => new Date(Date.now() - ago).toISOString(), held = HELD_ESCALATION_SLO_MS + 600_000;
+  /** A stood-down round whose hold is past its deadline, so the pass weighs a close and rebuild. */
+  const overdue = (): Row[] => [
+    { step: "sweep.disposed", pr_number: PR, head_sha: OLD, task_id: TASK, run_id: "r", disposition: "blocked-fixable", acted: true, ts: stamp(held + 1_200_000) },
+    { step: "fix.dispatch", task_id: TASK, head_sha: OLD, run_id: "r", mode: "reviewer-unmet", strike: 1, ts: stamp(held + 1_100_000) },
+    { step: "fix.stood_down", task_id: TASK, head_sha: OLD, run_id: "r", site: "rung.needs_design", reason: "the design is missing",
+      read_head_sha: OLD, read_contract_revision: "contract", ts: stamp(held) }];
+  const extra: Partial<SweepDeps> = { readTaskContractRevision: () => "contract", claimFixAdmission: () => ({ admitted: true }),
+    strikeLadder: { readNotes: () => [], readAuthor: async () => "remudero-fleet[bot]", readMergeBase: async () => "main", appendNote: () => true,
+      digest: () => assert.fail("no digest expected") } as unknown as NonNullable<SweepDeps["strikeLadder"]> };
+  const pass = (live: string) => sweepPass(overdue(), { checksState: "green", ciFailures: [], reviewState: "failure", priorStrikes: 1, lastActivityAt: stamp(held),
+    unmetCriteria: [{ claim: "the change does what it says", proof: "unit test: it does", met: false, reason: "it does not", proof_exec: "executed_pass" }],
+    strikeHistory: [{ strike: 1, mode: "reviewer-unmet", outcome: "NEEDS_DESIGN" }] as never }, live, extra);
+  const moved = await pass(LIVE);
+  assert.deepEqual([moved.judged.length, moved.asked, moved.effects.includes("close")], [0, [], false]);
+  const rebuild = moved.deferred.filter(row => row.site === "rebuild");
+  assert.deepEqual(rebuild.map(row => [row.verdict, row.head_sha, row.live_head_sha, row.reason]), [["not_yet", OLD, LIVE, MOVED]]);
+  const still = await pass(OLD);
+  assert.deepEqual([still.asked[0]?.site, still.deferred.length], ["rebuild", 0], "the same hold at an unmoved head is judged");
+});
+
+test("W1-T11146 criterion 1: a repeated host gap records not_yet when the head has moved", async () => {
+  const rows: Row[] = [];
+  const history = [{ atMs: 1, skips: ["runner-absent"] }];
+  const held = await planHostGapRereview({ history, skips: ["runner-absent"], nowMs: Number.MAX_SAFE_INTEGER } as unknown as Parameters<typeof planHostGapRereview>[0],
+    { input: facts(), judge: async () => assert.fail("the judge must not be asked"), readLiveHead: async () => LIVE,
+      log: (step, fields) => { rows.push({ step, ...fields }); } });
+  assert.deepEqual([held.kind, held.reason], ["hold", MOVED]);
+  assert.deepEqual(rows.map(row => [row.step, row.verdict, row.site, row.live_head_sha]), [["fix.progress_deferred", "not_yet", "host-gap-rereview", LIVE]]);
+});
 
 test("W1-T11146 criterion 1: a head that moved after the facts were built is read before the judge is asked, and only then", async () => {
   const input = facts(), asked: FixProgressInput[] = [];
