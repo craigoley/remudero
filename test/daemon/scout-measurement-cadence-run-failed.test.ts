@@ -84,7 +84,8 @@ async function daemonRows(stateDir: string, passes: () => Promise<void>) {
   return rows;
 }
 
-test("W1-T18732: measurement_cadence.run_failed no longer recurs when compaction merges archives away during a cadence read", async (t) => {
+// The scenario: compaction merges archives away, twice, while a cadence run is reading them.
+test("W1-T18732: measurement_cadence.run_failed no longer recurs", async (t) => {
   const { stateDir, compact } = corpus(t);
   const during: Record<string, () => void> = { [NAMES[1]!]: () => compact(NAMES.slice(1, 4), FIRST_MERGE) };
   whileReading(t, during);
