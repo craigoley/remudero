@@ -333,3 +333,50 @@ test("a fix round with no recorded directory is not matched by its run id", (t) 
   assert.match(text, / {2}fix: unmeasured, 2 run\(s\) \(no recorded worktree directory\)/);
   assert.doesNotMatch(text, /preload/);
 });
+
+/** The preload tokens measured for each of `runIds`, one transcript per project; `undefined` when unmeasured. */
+function preloads(t: TestContext, projects: Record<string, number>, runIds: string[]): Array<number[] | undefined> {
+  const store = tmp(t);
+  for (const [project, input] of Object.entries(projects)) writeTranscript(store, project, "session", input);
+  const report = reportTokenWaste(runIds.map((runId) => ({ runId, taskClass: "src" })), { transcriptsDir: store });
+  return report.runs.map((run) => (run.state === "measured" ? run.tags.map((tag) => tag.tokens).sort((a, b) => a - b) : undefined));
+}
+
+test("a source-view transcript is attributed to its run id", (t) => {
+  const projects = { "-srv-worktrees-run-W1-T1-1797498194591-source": 10 };
+  assert.deepEqual(preloads(t, projects, ["W1-T1-1797498194591"]), [[10]]);
+});
+
+test("a numbered run worktree is attributed to its run id", (t) => {
+  const run = "DRAFT-1797498194591";
+  const projects = {
+    [`-srv-worktrees-run-${run}-2`]: 10,
+    [`-srv-worktrees-run-${run}-9999`]: 20,
+    [`-srv-worktrees-run-${run}-1`]: 400, // the numbering starts at 2
+    [`-srv-worktrees-run-${run}-10000`]: 500, // and stops below 10000
+  };
+  assert.deepEqual(preloads(t, projects, [run]), [[10, 20]]);
+
+  const text = weeklyText(t, { [`-srv-worktrees-run-${run}-2`]: 30 }, [
+    { step: "run.start", run_id: run, task_id: "W1-T1", task_class: "src" },
+    { step: "fix.done", run_id: run, round_id: "r1", worktree_path: `/srv/worktrees/run-${run}-2` },
+  ]);
+  assert.match(text, / {2}src: 1 run\(s\) measured, 0 unmeasured .*preload 1x ~30 tok/);
+  assert.doesNotMatch(text, / {2}fix:/, "a round in its run's numbered directory is not counted twice");
+});
+
+test("a run id that prefixes another never claims its directory", (t) => {
+  const projects = {
+    "-srv-worktrees-run-DRAFT-1-2": 10, // the exact directory of the longer run, and a numbered form of the shorter
+    "-srv-worktrees-run-DRAFT-1-source": 20,
+    "-srv-worktrees-run-DRAFT-1-3": 30,
+    "-srv-worktrees-run-DRAFT-1-1797498194591": 40, // a run id outside the listed set, not a number
+  };
+  assert.deepEqual(preloads(t, projects, ["DRAFT-1", "DRAFT-1-2", "DRAFT-1-source"]), [[30], [10], [20]]);
+});
+
+test("a plain run directory still measures exactly as before", (t) => {
+  const projects = { "-srv-worktrees-run-W1-T1-1797498194591": 10, "-srv-worktrees-run-W1-T2-1797498194591": 20 };
+  assert.deepEqual(preloads(t, projects, ["W1-T1-1797498194591", "W1-T2-1797498194591", "W1-T3-1797498194591"]),
+    [[10], [20], undefined]);
+});
