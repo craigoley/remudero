@@ -11992,14 +11992,41 @@ function callArgCount(line: string, name: string): number | null {
 const CALLER_AUDIT_MAX_SITES = 5;
 
 const NON_CALL_IDENTIFIERS = new Set([
+  "as",
+  "async",
+  "await",
   "catch",
   "for",
   "function",
   "if",
   "new",
+  "return",
   "switch",
+  "typeof",
   "while",
 ]);
+
+/** What the language and Node themselves provide. A pull request can't change one of these, so a call to it is no caller to
+ *  audit. The names are read from the running platform, on first use: a global behind a getter is named but not loaded. */
+const NODE_MODULES_CALLED_BARE = ["assert", "child_process", "crypto", "fs", "os", "path", "url", "util"];
+let platformNames: { bare: Set<string>; members: Set<string>; byModule: Map<string, Set<string>> } | undefined;
+function readPlatformNames(): NonNullable<typeof platformNames> {
+  const load = createRequire(import.meta.url);
+  const byModule = new Map(NODE_MODULES_CALLED_BARE.map((name) => [name.replace("child_process", "childProcess"), new Set(Object.keys(load(`node:${name}`)))]));
+  const globals = Object.getOwnPropertyDescriptors(globalThis) as Record<string, PropertyDescriptor>;
+  const members = new Set<string>();
+  for (const { value } of Object.values(globals)) {
+    if (!(value instanceof Object) || value === globalThis) continue;
+    for (const owner of [value, value.prototype]) if (owner instanceof Object) for (const name of Object.getOwnPropertyNames(owner)) members.add(name);
+  }
+  return { bare: new Set(["test", ...Object.keys(globals), ...[...byModule.values()].flatMap((names) => [...names])]), members, byModule };
+}
+
+function isPlatformCall(line: string, at: number, name: string): boolean {
+  const { bare, members, byModule } = platformNames ??= readPlatformNames();
+  const receiver = line.slice(0, at).match(/(?:^|[^.])\.$/) && (line.slice(0, at).match(/([\w$]+)\??\.$/)?.[1] ?? "");
+  return receiver === null ? bare.has(name) : members.has(name) || byModule.get(receiver)?.has(name) === true;
+}
 
 interface UntouchedSiblingCallSite {
   symbol: string;
@@ -12022,12 +12049,13 @@ function callSiteProximity(file: string, changedFiles: ReadonlySet<string>): num
   return 2;
 }
 
-function calledNames(line: string): string[] {
+/** `changeable` leaves out calls to the platform, which only a definition in the diff can turn into a changed symbol. */
+function calledNames(line: string, changeable = false): string[] {
   if (parseDef(line)) return [];
   const names: string[] = [];
   for (const m of line.matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)\s*\(/g)) {
     const name = m[1];
-    if (!NON_CALL_IDENTIFIERS.has(name)) names.push(name);
+    if (!NON_CALL_IDENTIFIERS.has(name) && !(changeable && isPlatformCall(line, m.index, name))) names.push(name);
   }
   return names;
 }
@@ -12046,7 +12074,7 @@ function changedSymbols(lines: readonly DiffLine[]): Map<string, Set<string>> {
     if (d) add(d.name, l.file);
     const fileCalls = calls.get(l.file) ?? { add: new Set<string>(), del: new Set<string>() };
     calls.set(l.file, fileCalls);
-    for (const name of calledNames(l.text)) fileCalls[l.kind].add(name);
+    for (const name of calledNames(l.text, true)) fileCalls[l.kind].add(name);
   }
   for (const [file, fileCalls] of calls) {
     for (const name of fileCalls.add) if (fileCalls.del.has(name)) add(name, file);
