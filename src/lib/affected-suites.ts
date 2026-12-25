@@ -1503,6 +1503,26 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(prerequisiteSplit) && prerequisiteSplitEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(prerequisiteSplit);
   }
+  // W1-T17401: test/triage.test.ts was missed again after its narrow edge merged (#22791). Every recorded edge, whole.
+  const triageSuite = suitePath("test/triage.test.ts");
+  const triageEdges = [
+    "src/lib/task-id-reservation.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/daemon.ts",
+    "src/lib/sweep.ts",
+    "src/lib/parked-pr-remedy.ts",
+    "src/lib/branch-reaper.ts",
+    "src/run-task.ts",
+    suitePath("test/a-remote-task-reservation-never-crosses-the-allocation-ceiling.test.ts"),
+    suitePath("test/plan/a-prefixed-w1-mint-ignores-the-burned-sentinel-at-the-allocation-bound.test.ts"),
+    suitePath("test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"),
+    suitePath("test/sweep/a-held-rebuild-landing-claims-only-records-in-its-tree.test.ts"),
+    suitePath("test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts"),
+    suitePath("test/the-fleet-reviews-plan-prs-on-a-console-product-repository.test.ts"),
+  ];
+  if (input.files.has(triageSuite) && files.some((f) => triageEdges.includes(f))) {
+    pathReaders.push(triageSuite);
+  }
   // W1-T8471: a coverage shard failed on this suite (run 38231421366, PR #11044) and the narrow selector missed it.
   const repoLayoutSuite = suitePath("test/repo-layout.test.ts");
   const repoLayoutSuiteEdges = [
