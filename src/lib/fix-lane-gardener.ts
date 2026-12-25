@@ -474,7 +474,12 @@ export async function readFixLaneEvidence(
     const source = await readHeadSource(head, file);
     if (source === undefined || sources.readHeadSource) return;
     const answers = kept.seams[head] ??= {}, read = seamsOf(source);
-    for (const line of lines) answers[`${file}:${line}`] = read(line) ?? null;
+    for (const line of lines) {
+      const answer = read(line);
+      // A copy: V8 can hold a name cut from a text as a view of it, and a kept answer would then keep the whole text.
+      answers[`${file}:${line}`] = answer === undefined ? null : Buffer.from(answer).toString();
+    }
+    /^/.exec(""); // V8 keeps the last text a pattern matched (RegExp.input), here a name cut from this file: match an empty one.
     changed = true;
   };
   /** Every round of a head at once: two rounds can name other lines of one file, which is still read and scanned once. */

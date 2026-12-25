@@ -9,13 +9,15 @@ import assert from "node:assert/strict";
 import { rmSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setFlagsFromString } from "node:v8";
-import { runInNewContext } from "node:vm";
+import { setFlagsFromString, writeHeapSnapshot } from "node:v8";
 
 import { FIX_LANE_EVIDENCE_FILE, readFixLaneEvidence, seamReader } from "#src/lib/fix-lane-gardener.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { createScanner } from "#src/lib/typescript-scanner.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+
+// While V8 compiles a function to faster code it holds what that function last saw, the text included, until that is done.
+for (const flag of ["--no-opt", "--no-maglev"]) setFlagsFromString(flag);
 
 const FILE = "src/lib/reader.ts";
 /** Three functions a coverage line can fall in, each with a different answer. */
@@ -86,25 +88,38 @@ test("W1-T18965 criterion 1: rounds of one head that name other lines of a file 
   assert.equal(evidence.seamAt!(head(2), FILE, lineIn(1, 5)), "rmSync");
 });
 
+/** How many longer strings on the heap start with `start`, after a full collection: exact, where a reading of the heap's size is not. */
+function heldTexts(start: string, dir: string): number {
+  const path = writeHeapSnapshot(join(dir, "held.heapsnapshot"));
+  const { snapshot, nodes, strings } = JSON.parse(readFileSync(path, "utf8")) as {
+    snapshot: { meta: { node_fields: string[] } }; nodes: number[]; strings: string[] };
+  const names = new Set(strings.flatMap((name, at) => name.startsWith(start) && name !== start ? [at] : []));
+  const width = snapshot.meta.node_fields.length, nameAt = snapshot.meta.node_fields.indexOf("name");
+  let held = 0;
+  for (let at = nameAt; at < nodes.length; at += width) if (names.has(nodes[at]!)) held++;
+  rmSync(path);
+  return held;
+}
+
 test("W1-T18965 criterion 2: a head's texts are gone before anything of the next head is read", async (t) => {
-  const MIB = 1024 * 1024, FILES = 8;
-  const shim = answering(t, `${SOURCE}// ${"x".repeat(2 * MIB)}\n`);
+  const FILES = 3, start = ["// the text", "of one file"].join(" "), name = "importedUnderALongName";
+  const shim = answering(t, `${start}\n${SOURCE.replaceAll("readFileSync", name)}`);
   const rows = [1, 2].map((n) => ({ ...rowsOf([head(n), "1"])[0]!, ci_failures: [{ check: "coverage-ratchet", signature: "diff-coverage: BLOCKED" }] }));
-  setFlagsFromString("--expose-gc");
-  const gc = runInNewContext("gc") as () => void;
-  const atLog: number[] = [];
+  const held: number[] = [];
+  let whileRead = 0;
   const readCoverageLog = (sha: string): string => {
-    gc();
-    const { heapUsed, external } = process.memoryUsage();
-    atLog.push(heapUsed + external);
-    const targets = Array.from({ length: FILES }, (_, n) => `  - ${FILE}/${n}.ts:${lineIn(Number(sha[0]), 5)}`);
+    held.push(heldTexts(start, shim.dir));
+    const targets = Array.from({ length: FILES }, (_, n) => `  - ${FILE}/${n}.ts:${lineIn(Number(sha[0]), 10) + 1}`);
     return `diff-coverage: BLOCKED -- this diff adds source line(s) with zero covering tests\n${targets.join("\n")}`;
   };
-  const evidence = await readFixLaneEvidence({ owner: "acme", repo: "remudero", readCoverageLog }, rows, undefined, shim.dir);
-  for (const n of [1, 2]) assert.equal(evidence.seamAt!(head(n), `${FILE}/7.ts`, lineIn(n, 5)), "rmSync");
-  // Each text takes 4 MiB, 32 MiB for the first head. What the transport keeps of its last answer or two is far less.
-  const held = atLog[1]! - atLog[0]!;
-  assert.ok(held < FILES * 2 * MIB, `${(held / MIB).toFixed(1)} MiB held after the first head`);
+  const evidence = await readFixLaneEvidence({ owner: "acme", repo: "remudero", readCoverageLog }, rows, undefined, shim.dir, (source) => {
+    if (whileRead === 0) whileRead = heldTexts(start, shim.dir);
+    return seamReader(source);
+  });
+  // An answer is a name cut from the text. V8 can keep the whole text for it, so it must be a copy.
+  for (const n of [1, 2]) assert.equal(evidence.seamAt!(head(n), `${FILE}/2.ts`, lineIn(n, 10) + 1), name);
+  assert.ok(whileRead > 0, "the count sees a text while it is read");
+  assert.deepEqual(held, [0, 0]);
 });
 
 test("W1-T18965 criterion 2: a pass keeps the answers of the heads it read and none of their texts", async (t) => {
