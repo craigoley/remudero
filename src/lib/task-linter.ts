@@ -101,6 +101,7 @@ export type LintCheck =
   | "proof-unit-test-base-wrapper"
   | "proof-test-only-discrimination"
   | "new-shard-rule-suite"
+  | "rule-suite-precheck-scope"
   | "human-only-report"
   | "shard-shape"
   | "unminted-task-id"
@@ -2154,6 +2155,14 @@ export function humanOnlyReportViolations(task: Task, opts: LintOpts = {}): Lint
   ];
 }
 
+/** The task's prose, and the header a suite it files will carry: the design promises that future header,
+ *  so only a reasoned `@not-a-rule-suite` marker is used as it. */
+function plannedSuiteProse(task: Task): { prose: string; header: string } {
+  const prose = [task.rationale, task.note, task.prompt, (task as Task & { design?: string }).design].join("\n");
+  const marker = prose.match(/@not-a-rule-suite[ \t]*:[ \t]*\S[^\r\n]*/)?.[0];
+  return { prose, header: marker ? `// ${marker}` : "" };
+}
+
 export function newShardRuleSuiteViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   const isNew = opts.riskTransition
     ? opts.riskTransition.baseTask === undefined
@@ -2163,12 +2172,8 @@ export function newShardRuleSuiteViolations(task: Task, opts: LintOpts = {}): Li
   if (!isNew) return [];
   const proofs = (task.acceptance ?? []).map((c) => c.proof ?? "").filter((p) => /^\s*`?unit test:/i.test(p));
   const named = [...(task.files ?? []), ...proofs.flatMap((p) => p.match(/test\/[^\s"'`,;()]+\.test\.ts/g) ?? [])];
-  const prose = [task.rationale, task.note, task.prompt, (task as Task & { design?: string }).design].join("\n");
-  // The design promises a future header; use only a reasoned marker as that header.
-  const marker = prose.match(/@not-a-rule-suite[ \t]*:[ \t]*\S[^\r\n]*/)?.[0];
-  const paths = [...new Set(named)].filter(
-    (p) => isRuleSuitePath(p, marker ? `// ${marker}` : "") && !opts.pathExistsAtBase?.(p),
-  );
+  const { prose, header } = plannedSuiteProse(task);
+  const paths = [...new Set(named)].filter((p) => isRuleSuitePath(p, header) && !opts.pathExistsAtBase?.(p));
   if (paths.length === 0) return [];
   const parityRow = (p: string): boolean =>
     (task.files ?? []).includes("scripts/census-precheck.mjs") &&
@@ -2186,6 +2191,32 @@ export function newShardRuleSuiteViolations(task: Task, opts: LintOpts = {}): Li
         "(test/rules/, census roster, or census/ratchet/baseline basename) and every-ci-census-is-asked-before-the-push refuses with no " +
         "parity row — for a legacy name match rename the slug or declare `@not-a-rule-suite: <reason>` in the design; otherwise list " +
         "scripts/census-precheck.mjs in files and name the test's basename beside PRECHECK_PARITY",
+    },
+  ];
+}
+
+// ── RULE-SUITE-PRECHECK-SCOPE (W1-T17563 — the check above never reads an amended record) ──
+// WARN; PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS promotes a finding a plan-only change introduces to BLOCK.
+
+/** A record whose `files:` adds a rule suite but leaves out scripts/census-precheck.mjs cannot write the
+ *  suite's parity row. The base lint of an edited record carries only `moduleExists`, so that is the
+ *  fallback: a finding the record already had then reads as inherited, not as this edit's own. */
+export function ruleSuitePrecheckScopeViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
+  const exists = opts.pathExistsAtBase ?? opts.moduleExists;
+  const files = task.files ?? [];
+  if (!exists || files.includes("scripts/census-precheck.mjs")) return [];
+  const { header } = plannedSuiteProse(task);
+  const paths = files.filter((p) => isRuleSuitePath(p, header) && !exists(p));
+  if (paths.length === 0) return [];
+  return [
+    {
+      check: "rule-suite-precheck-scope",
+      severity: "warn",
+      message:
+        `task ${task.id} adds the CI rule suite ${paths.join(", ")} without scripts/census-precheck.mjs in files:, so its ` +
+        "build cannot write the parity row every-ci-census-is-asked-before-the-push requires. Add " +
+        "scripts/census-precheck.mjs to files:, or place the suite where `rmd test-place` puts it outside test/rules/ " +
+        "(a census, ratchet or baseline basename must be renamed too)",
     },
   ];
 }
@@ -3810,6 +3841,7 @@ export const PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS: ReadonlySet<LintCheck> = new 
   "proof-test-only-discrimination",
   "invariant-unguarded",
   "guards-only",
+  "rule-suite-precheck-scope",
 ]);
 
 /** W1-T4700 (#7608): verify in the enum, a known repo, criteria unless human. WARN; promoted above when introduced. */
@@ -4103,6 +4135,7 @@ const BUILD_VERIFICATION_CHECKS = new Set<LintCheck>([
   "proof-base-discrimination",
   "proof-unit-test-base-wrapper",
   "proof-test-only-discrimination",
+  "rule-suite-precheck-scope",
   "shared-proof",
   "unbound-criterion",
 ]);
@@ -4342,6 +4375,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...proofUnitTestBaseWrapperViolations(task, opts));
   violations.push(...proofTestOnlyDiscriminationViolations(task));
   violations.push(...newShardRuleSuiteViolations(task, opts));
+  violations.push(...ruleSuitePrecheckScopeViolations(task, opts));
   violations.push(...humanOnlyReportViolations(task, opts));
   violations.push(...postMergeAmendmentViolations(task, opts));
   violations.push(...blockedDispositionViolations(task, opts));
