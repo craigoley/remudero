@@ -1031,3 +1031,15 @@ test("W1-T14149 criterion 5: a step constant built from a template of constants 
   assert.ok(tree.emitted.get("redesign.scorecard")?.includes("src/lib/redesign-gardener.ts"),
     `the live redesign garden emits redesign.scorecard: ${JSON.stringify(tree.emitted.get("redesign.scorecard"))}`);
 });
+
+test("W1-T15821 criterion 1: the live baseline lists no stale write-only entry", () => {
+  const { scan: tree, baseline } = live();
+  const verdict = mod.ratchetVerdict({ writeOnly: tree.writeOnly, baseline, baseBaseline: null, baseWriteOnly: null });
+  assert.deepEqual(verdict.stale, [], `remove each from ${mod.BASELINE_PATH}'s "writeOnly": it gained a reader, or nothing emits it`);
+});
+
+test("the write-only baseline drops every record-only row the live ratchet now reads", () => {
+  const { scan: tree, baseline } = live();
+  const notWriteOnly = Object.keys(baseline.recordOnly).filter((step) => !tree.writeOnly.includes(step));
+  assert.deepEqual(notWriteOnly, [], `remove each from ${mod.BASELINE_PATH}'s "recordOnly": it gained a reader, or nothing emits it`);
+});

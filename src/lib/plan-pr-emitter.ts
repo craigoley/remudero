@@ -790,8 +790,27 @@ function inTreeCommand(cwd: string, relPath: string, argv: string[], judged?: Ju
   return { ...lowPriorityCommand(process.execPath, testRunArgv(args, 1)), env: { ...env, ...judged?.env } };
 }
 const absentFromTree = (relPath: string): PlanPrPreflightReading => ({ status: null, output: `${relPath} is absent from the tree` });
-const taskIdReading = (r: PlanPrPreflightReading): PlanPrPreflightReading =>
-  r.status === 1 && TASK_ID_UNREADABLE_RE.test(r.output) ? { ...r, status: null } : r;
+const taskIdReading = (r: PlanPrPreflightReading): PlanPrPreflightReading => {
+  if (r.status !== 1) return r;
+  if (TASK_ID_UNREADABLE_RE.test(r.output)) return { ...r, status: null };
+  const unread = unreadHolders(r.output);
+  return unread === undefined ? r
+    : { ...r, status: null, couldNotRun: `the reservation of ${unread.join(", ")} could not be read, so nothing is known about who holds it` };
+};
+const TASK_ID_FAILED = /^task-id-existence: FAILED -- /;
+const HOLDER_HEADER = /^task-id-existence: FAILED -- the following added id\(s\) are HELD by a different reservation holder:$/;
+const HOLDER_ROW = /^ {2}([A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?) -- (.*)$/;
+/**
+ * W1-T18889: the ids whose reservation could not be read, when that is all the check found. "Could not look" says nothing
+ * about the filing, so it waits for a later pass; it is neither refused nor let through. Any other finding beside it, or a
+ * reservation that was read and is not a valid claim, is a refusal as before.
+ */
+function unreadHolders(output: string): string[] | undefined {
+  const lines = output.split("\n");
+  if (!lines.filter((l) => TASK_ID_FAILED.test(l.trim())).every((l) => HOLDER_HEADER.test(l.trim()))) return undefined;
+  const rows = lines.flatMap((l) => { const row = HOLDER_ROW.exec(l); return row ? [{ id: row[1]!, why: row[2]! }] : []; });
+  return rows.length > 0 && rows.every((r) => /^holder unreadable \(could not (?:fetch|read) refs\/rmd-id\//.test(r.why)) ? rows.map((r) => r.id) : undefined;
+}
 /** W1-T14187: the unresolved-citation block of a task-id-existence reading (its two-space-indented id rows). */
 const UNRESOLVED_IDS_HEADER = /^task-id-existence: FAILED -- the following id\(s\) are cited under .+ but resolve to NEITHER a reservation ref NOR a declared plan record:$/;
 const UNRESOLVED_ID_ROW = /^ {2}([A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?)$/;

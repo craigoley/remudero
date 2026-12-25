@@ -1115,6 +1115,22 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
   return 0;
 }
 
+/**
+ * W1-T15803: the fix rung's behind-main read, compared against the main tip this pass's own effects read (the
+ * memoized `readMainTip`, so no extra network read) and not the moving `main` ref. An unread tip keeps the `main` ref.
+ */
+export async function readPassBehindMain(
+  owner: string, repo: string, prs: readonly OpenPrView[], effects: { readMainTip?: () => string | undefined | Promise<string | undefined> },
+  nowMs: number, baseChangedFilesOut: Map<number, BaseChangedFiles>,
+  log: (step: string, extra?: Record<string, unknown>) => void, fetch?: GhApiFetcher,
+): Promise<Map<number, number>> {
+  const mainSha = await Promise.resolve(effects.readMainTip?.()).catch((error: unknown) => {
+    log("sweep_light.main_tip_unreadable", { read: "behind_main", error: String(error) });
+    return undefined;
+  });
+  return buildBehindMainByPrAsync(owner, repo, prs, fetch, nowMs, baseChangedFilesOut, mainSha);
+}
+
 /** W1-T14302: the sweep's own credit read, with the remove-credit rows of the target checkout's plan. These
  *  candidates set taskMergedBy, which closes an open PR as a leftover. */
 export function sweepCreditCandidates(
@@ -1434,7 +1450,7 @@ export function buildSweepHook(
       const updatedForWorkflow = await prelude.time("updated_for_workflow", () => updatedForWorkflowFromLedger(ledgerPath));
       const freshBaseChangedFiles = new Map<number, BaseChangedFiles>();
       const behindMainByPr = await prelude.time("behind_main", () => tickRead?.behindMainByPr
-        ?? buildBehindMainByPrAsync(owner, repo, prsForFixRung, undefined, nextDistanceProbe(), freshBaseChangedFiles));
+        ?? readPassBehindMain(owner, repo, prsForFixRung, effects, nextDistanceProbe(), freshBaseChangedFiles, log));
       const baseChangedFilesByPr = tickRead?.baseChangedFilesByPr ?? freshBaseChangedFiles;
       // W1-T15390: a compare list GitHub cut at 300 files is read again from the local checkout.
       await prelude.time("base_delta_local", () =>

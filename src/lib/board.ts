@@ -36,7 +36,7 @@ import { readLedgerDayRows, readLedgerWeekRows } from "./ledger-day-rows.js";
 import { dirname } from "node:path";
 import {
   FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, REVIEW_HELD_PASS_STEPS, REVIEW_RUN_SETTLED_STEPS,
-  reviewAttemptRunIndex, reviewRowNamesRun, runThrewEndsWait,
+  REVIEW_IN_PROCESS_RECLAIMED_STEP, reviewAttemptRunIndex, reviewRowNamesRun, runThrewEndsWait,
 } from "./sweep.js";
 import { REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { deriveBlockedPrSections, type BlockedPrBlocker, type MergeHeldRow } from "./status-board.js";
@@ -354,7 +354,8 @@ function derivePrQueue(
   const disposedAt = new Map<string, Record<string, unknown>>();
   const wanted = new Set([...unique.values()].flatMap((pr) => (pr.headRefOid ? [`${pr.number}\u0000${pr.headRefOid}`] : [])));
   // W1-T15005: a fix round the sweep deferred for a review of the exact head, shown while that head's review is pending.
-  // A later row ends the wait: the review run's own ending or held-pass row on that head, or a fix round dispatched on it.
+  // A later row ends the wait on that head: the review run's own ending or held-pass row, a fix round dispatched on it,
+  // or the sweep's reclaim of the PR's review lane (W1-T15620).
   const waitingOn = new Map<string, string>();
   const endWaits = (headSha: unknown, ends: (prNumber: string, run: string) => boolean) => {
     if (typeof headSha !== "string") return;
@@ -374,6 +375,9 @@ function derivePrQueue(
           endWaits(line.head_sha, (_prNumber, run) => reviewRowNamesRun(line, run) || runThrewEndsWait(line, run, reviewRuns));
         } else if (line.step === "fix.dispatch") {
           endWaits(line.head_sha, (prNumber) => typeof line.pr_number !== "number" || String(line.pr_number) === prNumber);
+        } else if (line.step === REVIEW_IN_PROCESS_RECLAIMED_STEP && line.outcome !== "abort-failed") {
+          // The row is the sweep's own, so it names the PR, not the run. A failed stop leaves the review running.
+          endWaits(line.head_sha, (prNumber) => String(line.pr_number) === prNumber);
         }
       }
       if (line.step !== "sweep.disposed" || typeof line.pr_number !== "number" || typeof line.head_sha !== "string") continue;

@@ -750,9 +750,12 @@ import {
   type OpenPrRest,
   SECURITY_MERGE_POLICY_CONTEXT,
   fetchSinglePrRestAsync,
+  headRepositoryRefusal,
+  type LeftToPerson,
   liveStateFromRest,
   mapRestPr,
   openPrsRestArgs,
+  ownHeadRows,
   paceGhEntry,
   paceGhEntryAsync,
   prStateFromRest,
@@ -767,6 +770,7 @@ import {
   type RestRollupEntry,
   fetchBoardPrsRestAsync,
 } from "./lib/open-prs-rest.js";
+import { leftToPersonRecorder } from "./lib/left-to-person.js";
 import { mainCeilingLogReducer, mainRepairRecordsFromLedger, mainRepairMergesBrief, reviewerRegressionRevertText, type MainCeilingLogVerdict, type MainRatchetRecordOutcome, type MainRatchetRecordRequest, type MainRepairFixRequest, type MainRepairLane, type MainRepairRevertOutcome, type MainRepairRevertRequest } from "./lib/main-health-rung.js";
 import { emailChannel, imessageChannel, notify, renderEscalationPing, type NotifyChannel } from "./lib/notify.js";
 import {
@@ -1783,7 +1787,7 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError, reviewAdmissionEnv, underHandedReviewAdmission } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
-import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, publishRevertOrRefuse, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { readRevertProofText, readRevertTreeChecks } from "./lib/file-state-proof.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
 export { diffAnchor };
@@ -4484,14 +4488,9 @@ export function syncPlanFromOrigin(
   }
   // W1-T245: origin/main's plan/tasks.d/ shards belong to the synced view too, so it equals
   // loadPlan over a real checkout — everything from origin/main blobs, never the working tree (W1-T60 unweakened).
-  // READ IN ONE BATCH AND MERGED IN MEMORY. This used to write the monolith and every shard into
-  // a temp directory purely so `loadPlan` would have a directory to glob, at the cost of one
-  // `git show` spawn plus one file write PER SHARD — 1,079 of each, 4.3 s, on every dispatching
-  // daemon tick (measured 2026-09-05). `mergePlanBlobs` applies loadPlan's OWN merge contract
-  // (duplicate id across monolith/shard fails loud, every `depends_on` resolves within the
-  // merged view) to the bytes directly, so the returned Plan is deep-equal to what the temp-file
-  // round trip produced; only the LABEL in an error message changes, from a temp path nobody
-  // could look up to the `origin/main:<path>` the bytes actually came from.
+  // Read in one batch and merged in memory: one `git show` and one file write per shard cost 4.3 s on every dispatching
+  // tick (2026-09-05). `mergePlanBlobs` applies loadPlan's own merge contract, so the Plan is deep-equal to what loadPlan
+  // returns; error messages name `origin/main:<path>`.
   return syncedPlanFromBlobs(relPath, blob, readOriginShardsAtRef(repoDir, dirname(relPath)), staleDispatch, opts.quarantine);
 }
 
@@ -6294,7 +6293,10 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
     const reason = String((error as Error)?.message ?? error);
-    deps.log("sweep.plan_round.error", { pr_number: pr.prNumber, head_sha: pr.headSha, reason });
+    // W1-T15808: when a round exists, the error row carries the round its `fix.done` receipt closes.
+    const { round_id, strike, mode } = roundFields();
+    deps.log("sweep.plan_round.error", { pr_number: pr.prNumber, head_sha: pr.headSha, reason,
+      ...(roundId ? { round_id, strike, mode } : {}) });
     return refuse(reason);
   }
 }
@@ -6462,7 +6464,10 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
     const reason = String((error as Error)?.message ?? error);
-    deps.log("sweep.plan_round.error", { pr_number: pr.prNumber, head_sha: pr.headSha, reason });
+    // W1-T15808: when a round exists, the error row carries the round its `fix.done` receipt closes.
+    const { round_id, strike, mode } = roundFields();
+    deps.log("sweep.plan_round.error", { pr_number: pr.prNumber, head_sha: pr.headSha, reason,
+      ...(roundId ? { round_id, strike, mode } : {}) });
     return refuse(reason);
   }
 }
@@ -6861,8 +6866,8 @@ async function restRollupFor(
   return attachPostedGateIds(rollup, runs);
 }
 
-export function fetchOpenPrsWithPostedIds(owner: string, repo: string, fetch: GhApiFetcher): OpenPrRest[] {
-  return runStepsSync(openPrsWithPostedIdsSteps(owner, repo, fetch));
+export function fetchOpenPrsWithPostedIds(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson): OpenPrRest[] {
+  return runStepsSync(openPrsWithPostedIdsSteps(owner, repo, fetch, left));
 }
 
 /**
@@ -12111,7 +12116,7 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
     "--repo",
     slug,
     "--json",
-    "number,url,title,body,headRefOid,headRefName,baseRefName,author,statusCheckRollup,commits,mergeStateStatus,autoMergeRequest",
+    "number,url,title,body,headRefOid,headRefName,baseRefName,author,statusCheckRollup,commits,mergeStateStatus,autoMergeRequest,isCrossRepository",
   ])) as {
     number: number;
     url: string;
@@ -12127,6 +12132,12 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
     autoMergeRequest?: unknown;
   };
   const config = deps.config ?? loadConfig();
+  const refusal = headRepositoryRefusal(view, owner, repo);
+  if (refusal !== undefined) {
+    leftToPersonRecorder(ledgerPathFor(config), "dep-review")({ number: view.number, url: view.url, headSha: view.headRefOid }, refusal);
+    console.error(`rmd dep-review: PR #${view.number} is left to a person: ${refusal}`);
+    return 2;
+  }
   const adoptionComment = flagValue(rest, "--admission-adopt-comment");
   await observeAdmissionDisposition(config.contributorAdmission,
     { owner, repo, prNumber: view.number, headSha: view.headRefOid }, config.root,
@@ -12933,14 +12944,6 @@ export function mintNextTaskIdWithHistory(opts: {
   // injected thunk), so the remote read belongs on this side of the seam, beside
   // `taskIdsEverFiled`'s own git reader. Wired at THIS one function rather than at each of the
   // five `mintNextTaskIdWithHistory` call sites, so every caller inherits the current ceiling and no call site can silently opt out of it.
-  // SCOPE: `src/run-task.ts` is NOT in W1-T2710's declared `files:`. The widening is the same one
-  // W1-T1039 made in this exact function and for the same structural reason — a seam in
-  // `task-id.ts` with no producer here is a dead parameter (the #339/W1-T281 shape: removing the
-  // assignment fails no test), and the shard's own rationale asks for a source "that cannot
-  // silently lag", which only this side can supply. Recorded here and in the PR body because the
-  // linter refuses the shard edit that would record it there: adding a path outside plan scope to
-  // a `verify: auto` task's `files:` trips `rule15FilingViolation`. The review's `scope_violation`
-  // is ADVISORY and its own doc names review-ratified widenings as legitimate.
   const base = mintNextTaskId({
     planPath: opts.planPath,
     openPrTexts: opts.openPrTexts,
@@ -12963,21 +12966,6 @@ export function mintNextTaskIdWithHistory(opts: {
     // id keeps returning that id from `git log -p` forever. MEASURED before this line existed, with
     // the library bound already in place: the verb reported `shards 1044` (bounded, correct) beside
     // a history term six orders of magnitude higher, and still answered out of range.
-    // SCOPE: `src/run-task.ts` was NOT in W1-T1039's declared `files:` as filed. The shard names
-    // this exact case — "IF an implementer finds that term cannot be bounded without editing
-    // run-task.ts, the widening must be ratified before it is made and the W1-T471 cost accepted in
-    // writing then" — and it cannot: `taskIdsEverFiled` and this fold both live here, and no
-    // function in `task-id.ts` ever sees the history value. RATIFIED BY THE OPERATOR BEFORE THIS
-    // EDIT WAS MADE, and the W1-T471 cost accepted with it: this file carries 245 of 626 records,
-    // so naming it costs one effective dispatch lane while the task is in flight.
-    // THE SHARD'S `files:` IS DELIBERATELY NOT AMENDED, because the linter refuses that: adding
-    // either this path or the shard's own to a `verify: auto` task's `files:` trips
-    // `rule15FilingViolation` — "editing a task record removes a claim:/proof: line, and with a
-    // path outside plan scope the reviewer's planOnly carve-out is gone, so criteriaTampered
-    // refuses the PR however good the work is" (measured: `rmd lint-plan` exit 1 on that edit).
-    // So the widening is recorded HERE and in the PR body, and the review's `scope_violation`
-    // advisory is the expected, correct outcome — its own doc lists "operator-instructed or
-    // review-ratified widenings" among the legitimate cases and states it "does not affect remudero-review's verdict".
     const allocatableHistoryIds = history.ids.filter(isAllocatableTaskId);
     historyMax = allocatableHistoryIds.length ? Math.max(...allocatableHistoryIds) : null;
     historyDegraded = history.degraded;
@@ -22473,7 +22461,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
 async function fetchOpenPrsRestAsync(owner: string, repo: string, read: (args: string[]) => Promise<unknown>): Promise<OpenPrRest[]> {
   const rows = (await read(openPrsRestArgs(owner, repo))) as RestPullRow[];
   const prs: OpenPrRest[] = [];
-  for (const row of rows) {
+  for (const row of ownHeadRows(rows, owner, repo)) {
     const pr = mapRestPr(row);
     try {
       prs.push({ ...pr, statusCheckRollup: await rollupForAsync(owner, repo, pr.headRefOid, read) });
@@ -30799,7 +30787,7 @@ export function buildOpenPrViews(owner: string, repo: string, ledgerPath: string
   const fetch = deps.fetch ?? ghJson;
   return runStepsSync(openPrViewSteps(owner, repo, ledgerPath, deps, {
     read: fetch,
-    openPrRows: () => paceGhEntry(deps.pacer, isGhRateLimitError, () => fetchOpenPrsWithPostedIds(owner, repo, fetch)),
+    openPrRows: () => paceGhEntry(deps.pacer, isGhRateLimitError, () => fetchOpenPrsWithPostedIds(owner, repo, fetch, leftToPersonRecorder(ledgerPath, "listing"))),
     ciFailures: deps.fetchCiFailureEvidence ?? fetchCiFailures,
     requiredContexts: readRequiredStatusCheckContexts,
   }));
@@ -34922,12 +34910,8 @@ export async function escalateCommand(
     if (deliversRealtime(config.root)) {
       // W1-T144: the real-time ping deep-links to the console card alongside the GitHub
       // issue URL, same as the digest's own escalations line (digest.ts's renderDigest).
-      // W1-T2696 — SCOPE WIDENING, STATED RATHER THAN SLIPPED IN. This one call site is the
-      // fleet's only real-time ping, and it is in run-task.ts, which is NOT in W1-T2696's
-      // `files:`. The renderer, the link minting and the answer routes all live inside the
-      // declared scope; without this line they would ship inert, which is the "declared but
-      // unreachable" class serve.ts's own history has three prior instances of. The scope guard
-      // flags this as an overrun (advisory, never blocking) and the PR body names it.
+      // W1-T2696: this call site is the fleet's only real-time ping; without this line the renderer, the links and the answer
+      // routes would be unreachable.
       // A secret that cannot be read degrades to today's text rather than dropping the page:
       // renderEscalationPing takes `secret` as optional for exactly this reason.
       let linkSecret: string | undefined;
@@ -41584,8 +41568,8 @@ function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: 
 }
 /**
  * W1-T6403 — ONE revert PR of the offending merge: `git revert --no-edit <sha>` on a fresh branch off origin/main, the branch pushed (never forced, never
- * to main) and the PR opened over REST through `fetch`. A revert that does not apply cleanly is aborted and refused with its conflicting paths. An
- * available grader requires a surviving proof candidate before the branch is pushed. Inconclusive proofs retain their criteria.
+ * to main) and the PR opened over REST through `fetch`. A revert that does not apply cleanly is aborted and refused with its conflicting paths.
+ * A surviving proof candidate is required before the branch is pushed, graded or not. Inconclusive proofs retain their criteria.
  */
 export async function openMainRepairRevertPr(
   owner: string,
@@ -41638,28 +41622,26 @@ export async function openMainRepairRevertPr(
     const evidence = { testFiles, revertDiff, revertDiffBytes, readFile: (path: string) => decode(readFileBytes(path)), readFileBytes, treeChecks };
     const { criteria, stale } = await mainRepairRevertCriteria(request, evidence, grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
-    if (criteria.length === 0 && grade !== undefined) {
-      const reason = "no-discriminating-proof";
-      log("main-repair.revert_refused", { branch, offending_sha: request.offendingSha, reason, ...staleProofEvidence });
-      return { refused: reason };
-    }
-    const body = renderMainRepairRevertBody(request, criteria.length > 0 ? criteria : PR_OPEN_TIME_ACCEPTANCE_FALLBACK);
-    await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
-    const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
-    const created = (await fetch(
-      ratifyPrCreateRestArgs(owner, repo, {
-        title: reviewerRegressionRevertText(request)?.title ?? `revert(main): ${subject}, the first red merge on ${request.branch}`,
-        body,
-        head: branch,
-        base: request.branch,
-      }),
-    )) as { html_url?: unknown };
-    if (typeof created?.html_url !== "string") throw new Error(`GitHub's PR create for ${branch} returned no html_url`);
-    const prUrl = created.html_url;
-    log("main-repair.revert_pr_opened", {
-      pr_url: prUrl, branch, offending_sha: request.offendingSha, proofs_ungraded: grade === undefined, ...staleProofEvidence,
+    const refusalRow = { branch, offending_sha: request.offendingSha, ...staleProofEvidence };
+    return await publishRevertOrRefuse(criteria, refusalRow, log, async () => {
+      const body = renderMainRepairRevertBody(request, criteria);
+      await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
+      const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
+      const created = (await fetch(
+        ratifyPrCreateRestArgs(owner, repo, {
+          title: reviewerRegressionRevertText(request)?.title ?? `revert(main): ${subject}, the first red merge on ${request.branch}`,
+          body,
+          head: branch,
+          base: request.branch,
+        }),
+      )) as { html_url?: unknown };
+      if (typeof created?.html_url !== "string") throw new Error(`GitHub's PR create for ${branch} returned no html_url`);
+      const prUrl = created.html_url;
+      log("main-repair.revert_pr_opened", {
+        pr_url: prUrl, branch, offending_sha: request.offendingSha, proofs_ungraded: grade === undefined, ...staleProofEvidence,
+      });
+      return { prUrl };
     });
-    return { prUrl };
   } finally {
     try {
       await worktreeRemoveAsync(repoDir, worktreePath);
@@ -41789,7 +41771,7 @@ export async function openMainRatchetRecordPr(
 
     const listed = (await fetch(["api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`])) as unknown;
     if (!Array.isArray(listed)) throw new Error("GitHub's open pull request list was not a list");
-    const open = (listed as Array<{ number?: unknown; html_url?: unknown; head?: { ref?: unknown; sha?: unknown } }>).flatMap((pr) =>
+    const open = ownHeadRows(listed as RestPullRow[], owner, repo).flatMap((pr) =>
       typeof pr.number === "number" && typeof pr.html_url === "string" && typeof pr.head?.sha === "string"
         ? [{ number: pr.number, url: pr.html_url, ref: String(pr.head.ref ?? ""), sha: pr.head.sha }]
         : [],

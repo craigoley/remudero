@@ -13,6 +13,8 @@
 # R135: W1-T9941 refused twice for #23787 and W1-T18646 twice for #23866, each PR owned by a later sibling run; both merged.
 # R136: W1-T17563 refused twice for #23907, W1-T16520 once for #23927 and W1-T18646 twice more for #23866, each PR
 # owned by a later sibling run; all three merged.
+# R137: W1-T16520 (#23927), W1-T17834 (#23982), W1-T18720 (#23950), W1-T18841 (#23969), W1-T18728 (#23979), W1-T15620 (#23974)
+# and W1-T17401 (#23965) each refused for a PR a later sibling owns, all merged; five owners share one re-dispatch second.
 id: P74
 title: 'A routinely re-dispatched lane is uncreditable by re-dispatch, not by a constant key'
 status: open

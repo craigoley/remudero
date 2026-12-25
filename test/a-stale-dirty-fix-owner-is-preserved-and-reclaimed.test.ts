@@ -79,7 +79,7 @@ function conversationShim(f: Fixture) {
     { when: `pulls/${PR}/reviews`, stdout: "[]" },
     { when: `pulls/${PR}/comments`, stdout: "[]" },
     { when: `issues/${PR}/comments`, stdout: "[]" },
-    { when: `pulls/${PR}`, stdout: JSON.stringify({ state: "open", merged: false, head: { sha: f.head, ref: BRANCH }, base: { sha: f.localSha } }) },
+    { when: `pulls/${PR}`, stdout: JSON.stringify({ state: "open", merged: false, head: { sha: f.head, ref: BRANCH, repo: { full_name: "acme/scratch-fbcs-repo" } }, base: { sha: f.localSha } }) },
     { when: "", stdout: "{}" },
   ], { kind: "stale-dirty-owner" });
 }
@@ -165,7 +165,7 @@ test("W1-T7719 the PR review, review-comment and conversation reads are answered
     const slurped = ghJson(["api", `repos/acme/scratch-fbcs-repo/issues/${PR}/comments`, "--paginate", "--slurp"], undefined, undefined, env);
     assert.deepEqual(slurped, []);
     const pr = ghJson(["api", `repos/acme/scratch-fbcs-repo/pulls/${PR}`], undefined, undefined, env);
-    assert.deepEqual(pr, { state: "open", merged: false, head: { sha: f.head, ref: BRANCH }, base: { sha: f.localSha } });
+    assert.deepEqual(pr, { state: "open", merged: false, head: { sha: f.head, ref: BRANCH, repo: { full_name: "acme/scratch-fbcs-repo" } }, base: { sha: f.localSha } });
   } finally { rmSync(shim.dir, { recursive: true, force: true }); f.cleanup(); }
 });
 
