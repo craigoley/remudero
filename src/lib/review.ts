@@ -788,7 +788,7 @@ export interface CriterionVerdict {
   sandboxStartFailure?: SandboxStartFailure;
   /** W1-T18020: how long the proof waited for a test slot it never got. It did not run, so its `load` judges nothing. */
   slotWaitMs?: number;
-  cause?: "promise-harvest-incomplete";
+  cause?: "promise-harvest-incomplete" | "task-shard-absent-at-base";
   /** The reviewer sandbox's own output for an `executed_fail` proof ({@link proofFailureExcerpt}): command, exit
    *  status and output tail. #10555's fix rounds saw only `reason` and could not reproduce a reviewer-only red. */
   proofFailureOutput?: string;
@@ -838,7 +838,7 @@ export type ReportSubstituteCause =
 export type PromisedFollowUpObservation =
   | { state: "complete"; headSha?: string; baseSha?: string; promised: PromisedFollowUp[]; planRecords: FollowUpPlanRecord[];
       harvested?: HarvestableFollowUp[]; harvestCorpusComplete?: boolean }
-  | { state: "unknown"; reason: string; cause?: "promise-harvest-incomplete" };
+  | { state: "unknown"; reason: string; cause?: "promise-harvest-incomplete" | "task-shard-absent-at-base" };
 
 export interface ReviewEvidence {
   /** W1-T14671: the head-resolved task design and amendment, which say what data is fetched and whether a stand-in may stand. */
@@ -6641,6 +6641,12 @@ export async function observePromisedFollowUps(args: {
     const baseBlobs = new Map<string, string>(); for (const path of present) if (atBase.has(path)) baseBlobs.set(path, await runGit(["show", `${baseSha}:${path}`]));
     const promised: PromisedFollowUp[] = promisedFollowUps(present, path => contents.get(path)!, path => baseBlobs.get(path) ?? "").map(promise => ({ ...promise, taskId: args.task.id }));
     if (taskPath !== undefined) {
+      // W1-T15688: an absent own shard at the pinned base is named as such; the shard is never read from the PR head.
+      if (args.task.sealedRecord === undefined &&
+          (await runGit(["ls-tree", "--name-only", baseSha!, "--", taskPath])).trim() === "") {
+        return { state: "unknown", cause: "task-shard-absent-at-base",
+          reason: `promise source unavailable: task shard ${taskPath} is absent at pinned origin/main ${baseSha}` };
+      }
       const blob = args.task.sealedRecord ?? await runGit(["show", `${baseSha}:${taskPath}`]);
       promised.push(...promisedFollowUps([taskPath], () => blob).filter(promise => promise.taskId === args.task.id));
     }
@@ -7615,7 +7621,8 @@ export function judgeReview(
   if (promiseObservation?.state === "unknown") {
     verdicts.push({ claim: "promised follow-ups reported for harvest", proof: "", met: false, floorMet: false,
       reason: promiseObservation.reason, proof_exec: "cannot_evaluate",
-      ...(promiseObservation.cause ? { cause: promiseObservation.cause } : { loadError: promiseObservation.reason }) });
+      ...(promiseObservation.cause ? { cause: promiseObservation.cause } : {}),
+      ...(promiseObservation.cause !== "promise-harvest-incomplete" ? { loadError: promiseObservation.reason } : {}) });
   } else if (promiseObservation && promiseObservation.promised.length > 0) {
     const report = followUpReport([...(parseHarvestableFollowUps(evidence.implementationReport ?? "") ?? []), ...(promiseObservation.harvested ?? [])]);
     const missing = unreportedFollowUps(promiseObservation.promised, report, promiseObservation.planRecords);
