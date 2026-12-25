@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "#src/lib/left-out-files.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { defaultProofRunnerAsync, failingWithoutLeftOutFiles } from "#src/lib/pr-open.js";
 import { renderPreopenGatePrompt, withFiledProofCheck, type PreopenGateResult } from "#src/lib/preopen-gate.js";
 import type { WorkerResult, spawnWorker } from "#src/lib/worker.js";
 import { hostWorktreeGitAsync } from "#src/lib/worktree-git.js";
@@ -16,6 +17,7 @@ import { runTask } from "#test/helpers/run-task-test.js";
 const TASK_ID = "W1-T991878";
 const DECLARED = "src/lib/reader.ts";
 const LEFT_OUT = "contracts/targets.json";
+const ABSENT = "(no such file)";
 const PROOF = `grep: NEW_TARGET in ${LEFT_OUT}`;
 
 function put(root: string, path: string, text: string): void {
@@ -30,7 +32,7 @@ function worker(text: string): WorkerResult {
 }
 
 /** One build whose worker writes its declared file and one data file the task does not declare. */
-async function build(t: TestContext, opts: { proof?: string } = {}) {
+async function build(t: TestContext, opts: { proof?: string; isNew?: boolean } = {}) {
   const proof = opts.proof ?? PROOF;
   const root = ownedFixtureDir(t, "rmd-w18788-").dir;
   const planPath = join(root, "tasks.yaml");
@@ -43,7 +45,7 @@ async function build(t: TestContext, opts: { proof?: string } = {}) {
   mkdirSync(hooks);
   seed.git("config", "core.hooksPath", hooks);
   put(seed.dir, "plan/tasks.yaml", readFileSync(planPath, "utf8"));
-  put(seed.dir, LEFT_OUT, "[]\n");
+  if (opts.isNew !== true) put(seed.dir, LEFT_OUT, "[]\n");
   seed.git("add", "-A");
   seed.git("commit", "-q", "-m", "seed");
   seed.git("push", "-q", "origin", "main");
@@ -55,7 +57,7 @@ async function build(t: TestContext, opts: { proof?: string } = {}) {
 
   const seen: { at: string; text: string }[] = [];
   const read = (at: string, cwd: string) => {
-    const text = readFileSync(join(cwd, LEFT_OUT), "utf8");
+    const text = existsSync(join(cwd, LEFT_OUT)) ? readFileSync(join(cwd, LEFT_OUT), "utf8") : ABSENT;
     seen.push({ at, text });
     return text;
   };
@@ -90,6 +92,8 @@ async function build(t: TestContext, opts: { proof?: string } = {}) {
     prOpenProofRunner: async (asked: string, _base: string | undefined, cwd: string) => {
       read("proof", cwd);
       const [, pattern, path] = /^grep: (\S+) in (\S+)$/.exec(asked)!;
+      // What the real `rmd check-proof` answers for a file that is not there; the test below runs it.
+      if (!existsSync(join(cwd, path!))) return { status: 4, stdout: "verdict:    exec_error" };
       return readFileSync(join(cwd, path!), "utf8").includes(pattern!) ? { status: 0, stdout: "verdict:    pass" }
         : { status: 1, stdout: "verdict:    no-match" };
     },
@@ -101,25 +105,27 @@ async function build(t: TestContext, opts: { proof?: string } = {}) {
 }
 
 test("W1-T18788: a proof that passes only beside a file the commit left out does not open a pull request", async (t) => {
-  const { result, rows, seen, prompts, created } = await build(t);
-  assert.equal(created.length, 0, "the pull request would hold no file that proves its claim");
-  assert.equal(result.verdict, "failed");
-  assert.equal(rows.find((row) => row.step === "implement.harness_commit")?.undeclared?.toString(), LEFT_OUT, "control: the commit left it out");
-  for (const { at, text } of seen.filter((one) => one.at === "gate" || one.at === "push")) assert.equal(text, "[]\n", `${at} read the pushed tree`);
-  assert.equal(seen.find((one) => one.at === "repair")?.text, "[\"NEW_TARGET\"]\n", "the worker's own file is back when it is asked to repair");
-  assert.equal(prompts.length, 2);
-  assert.match(prompts[1]!, /your commit does NOT hold them/);
-  assert.ok(prompts[1]!.includes(`  - "${LEFT_OUT}"`), "the worker is told which file, while it can still act");
-  const gates = rows.filter((row) => row.step === "implement.preopen_gate");
-  assert.equal(gates.length, 2);
-  for (const gate of gates) {
-    assert.equal(gate.result, "fail");
-    assert.equal(gate.tree_committed, true);
-    assert.deepEqual(gate.left_out, [LEFT_OUT]);
+  for (const isNew of [false, true]) {
+    const { result, rows, seen, prompts, created } = await build(t, { isNew });
+    assert.equal(created.length, 0, "the pull request would hold no file that proves its claim");
+    assert.equal(result.verdict, "failed");
+    assert.equal(rows.find((row) => row.step === "implement.harness_commit")?.undeclared?.toString(), LEFT_OUT, "control: the commit left it out");
+    for (const { at, text } of seen.filter((one) => one.at === "gate" || one.at === "push")) assert.equal(text, isNew ? ABSENT : "[]\n", `${at} read the pushed tree`);
+    assert.equal(seen.find((one) => one.at === "repair")?.text, "[\"NEW_TARGET\"]\n", "the worker's own file is back when it is asked to repair");
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1]!, /your commit does NOT hold them/);
+    assert.ok(prompts[1]!.includes(`  - "${LEFT_OUT}"`), "the worker is told which file, while it can still act");
+    const gates = rows.filter((row) => row.step === "implement.preopen_gate");
+    assert.equal(gates.length, 2);
+    for (const gate of gates) {
+      assert.equal(gate.result, "fail");
+      assert.equal(gate.tree_committed, true);
+      assert.deepEqual(gate.left_out, [LEFT_OUT]);
+    }
+    const refused = rows.find((row) => row.step === "pr.open_refused");
+    assert.deepEqual(refused?.left_out, [LEFT_OUT]);
+    assert.equal(refused?.passes_with_left_out, true, "the refusal says the task's files are what is missing");
   }
-  const refused = rows.find((row) => row.step === "pr.open_refused");
-  assert.deepEqual(refused?.left_out, [LEFT_OUT]);
-  assert.equal(refused?.passes_with_left_out, true, "the refusal says the task's files are what is missing");
 });
 
 test("W1-T18788: a build that does not need the file it left out opens, and the worktree keeps the file", async (t) => {
@@ -242,6 +248,23 @@ test("W1-T18788: a build that left files out has its suite proofs run at the gat
   const gate = await withFiledProofCheck(async () => pass, criteria, failing, undefined, () => true)("/w");
   assert.equal(runs, 1, "prose is not a proof that runs");
   assert.deepEqual(gate.kind === "fail" ? gate.failedSteps : [], ["filed-proof: `unit test: the reader finds it` does not pass on your commit"]);
+  const noTest = await withFiledProofCheck(async () => pass, criteria, async () => ({ status: 3 }), undefined, () => true)("/w");
+  assert.equal(noTest.kind, "fail", "the test itself may be the file left out");
   assert.match(renderPreopenGatePrompt(["x"], false, {}, ["b.json"]), /your task declares it, commit it/);
   assert.doesNotMatch(renderPreopenGatePrompt(["x"], true), /does NOT hold/);
+});
+
+test("W1-T18788: a proof of a file that is not there fails only when the commit left that file out", async (t) => {
+  const repo = gitRepo({ kind: "left-out-proof", scope: t });
+  const asked = (leftOut: string[], proof = PROOF) => failingWithoutLeftOutFiles(defaultProofRunnerAsync, () => leftOut)(proof, undefined, repo.dir);
+  const [unrelated, left, inside] = await Promise.all([asked(["other.json"]), asked([LEFT_OUT]), asked([LEFT_OUT], "grep: NEW_TARGET in contracts/")]);
+  assert.equal(unrelated.status, 4, "a file nobody wrote is still no evidence against the work");
+  for (const run of [left, inside]) {
+    assert.equal(run.status, 1);
+    assert.match(run.stdout ?? "", /the commit does not hold contracts\/targets\.json/);
+  }
+  const stopped = { status: 4, error: "stopped at its bound" };
+  assert.equal(await failingWithoutLeftOutFiles(async () => stopped, () => [LEFT_OUT])(PROOF, undefined, repo.dir), stopped);
+  const suite = await failingWithoutLeftOutFiles(async () => ({ status: 4 }), () => [LEFT_OUT])("unit test: the reader finds it", undefined, repo.dir);
+  assert.equal(suite.status, 4);
 });

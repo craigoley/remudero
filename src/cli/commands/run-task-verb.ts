@@ -70,7 +70,7 @@ import { consumeSourceSizeFollowup, classifySourceSizeSummary, type ConsumeSourc
 import { decideGatePosture, type GatePostureDecision, type GatePostureFinding, type GatePostureRuntime } from "../../lib/gate-posture.js";
 import { gatherRuns, parseLedger } from "../../lib/retro.js";
 import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
-import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
+import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { findTaskShard, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import { appendLedger } from "../../lib/ledger.js";
@@ -7070,6 +7070,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         return check();
       });
     };
+    const runFiledProof: AsyncOpenPullRequestProofRunner = opts.prOpenProofRunner ??
+      ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } }));
+    const runProofOnPushedTree = failingWithoutLeftOutFiles(runFiledProof, () => leftOut.paths);
     // W1-T9741: whether the gate judged a committed tree, so the fleet can count dirty-tree gates per day.
     const treeCommittedField = async (): Promise<{ tree_committed: boolean } | { tree_committed_unread: string }> => {
       if (leftOut.paths.length > 0 && leftOut.keptReason === undefined) return { tree_committed: true };
@@ -7166,7 +7169,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const preopenGate = reconciledGate === undefined ? undefined : withFiledProofCheck(
       reconciledGate,
       (opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [],
-      opts.prOpenProofRunner ?? ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } })),
+      runProofOnPushedTree,
       { owner, repo: task.repo },
       () => leftOut.paths.length > 0,
     );
@@ -7658,7 +7661,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         // W1-T6034: the filed proofs run as awaited children, off the daemon loop. W1-T7952: titled after the task.
         const publication = opsCriteriaAtOpen ? opsRunPublication(taskId, opsCriteriaAtOpen.title, opsCriteriaAtOpen.criteria) : undefined;
         prCreate = await onPushedTree(() => ghPrCreateFillCommandAsync(worktreePath, owner, task.repo, branch,
-          branchPrTitle(worktreePath, task), opts.prOpenProofRunner, true, { log }, publication?.body, opsCriteriaAtOpen ?? coreCriteriaAtOpen));
+          branchPrTitle(worktreePath, task), runProofOnPushedTree, true, { log }, publication?.body, opsCriteriaAtOpen ?? coreCriteriaAtOpen));
       } catch (err) {
         if (!(err instanceof PrOpenRefusedError)) throw err;
         // The branch is already on origin (both push paths ran above), so a refusal names it rather than stranding it.
@@ -7668,14 +7671,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const keptHead = reopenedRefusedBuild ? undefined : keptHeadOfFailedRun();
         const changedFiles = refusedBranchChangedFiles(worktreePath);
         // W1-T10355: a stale proof's one deterministic replacement rides the amend-proof escalation, never this branch.
-        const runProof: AsyncOpenPullRequestProofRunner = opts.prOpenProofRunner ??
-          ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } }));
         const proofCorrection = await onPushedTree(() => proposeStaleProofReplacement(
-          err, { changedFiles, declaredFiles: task.files }, worktreePath, runProof, "origin/main", { owner, repo: task.repo },
+          err, { changedFiles, declaredFiles: task.files }, worktreePath, runFiledProof, "origin/main", { owner, repo: task.repo },
         ));
         // W1-T18788: the files are back in place here. A proof that passes beside them names a gap in the task's `files:`.
-        const besideThem = leftOut.paths.length === 0 || err.failingProof === undefined ? undefined
-          : await runProof(err.failingProof.proof, undefined, worktreePath, { owner, repo: task.repo });
+        const unproven = err.refusalClass === "stale-proof" ? undefined : err.refusedProof?.proof;
+        const besideThem = leftOut.paths.length === 0 || unproven === undefined ? undefined
+          : await runFiledProof(unproven, undefined, worktreePath, { owner, repo: task.repo });
         const contractRevision = preDispatchContractRevision(task);
         const previousRefusal = await previousRefusedOpen(ledgerPath, taskId);
         const issueUrl = recordRefusedPrOpen(err, { taskId, branch, headSha, changedFiles, declaredFiles: task.files, proofCorrection,

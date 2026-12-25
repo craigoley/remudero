@@ -983,6 +983,8 @@ export function preopenGateStepDetail(result: PreopenGateResult): GateStepDetail
 
 /** `rmd check-proof` exit 1: an executed proof failed. The only verdict that blames the worker's tree. */
 const FILED_PROOF_FAILED_EXIT = 1;
+/** `rmd check-proof` exit 3: no test holds the proof's title. */
+const FILED_PROOF_NO_TEST_EXIT = 3;
 
 /**
  * The task's own filed `grep:` proofs, asked at the worker's head after the base gate. A proof that matches nothing
@@ -1010,7 +1012,9 @@ export function withFiledProofCheck(
       const kind = parseWhitelistedProof(proof, target)?.kind;
       if (kind !== "grep" && (kind === undefined || !leftFilesOut())) continue;
       const run = await runProof(proof, undefined, worktreePath, target);
-      if (run.status !== FILED_PROOF_FAILED_EXIT || run.error || run.signal) continue;
+      // A suite proof that finds no test here is refused at open too: its test file may be the one left out.
+      const missed = run.status === FILED_PROOF_FAILED_EXIT || (kind !== "grep" && run.status === FILED_PROOF_NO_TEST_EXIT);
+      if (!missed || run.error || run.signal) continue;
       misses.push(kind !== "grep" ? `filed-proof: \`${proof}\` does not pass on your commit` :
         `filed-proof: \`${proof}\` matches nothing at your head. The task's acceptance requires that text in that file: ` +
           "write it where the criterion is proven (a criterion label goes in the title of the test that proves it)",
