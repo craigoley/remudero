@@ -8,7 +8,8 @@ import { sandboxPlaceholderPaths } from "#src/lib/porcelain-status.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 test("W1-T18829: no empty file from an agent's sandbox is tracked", () => {
-  const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+  // The sandbox makes these files at the root and directly in .claude/, so only those two places are listed.
+  const tracked = execFileSync("git", ["ls-files", "-z", "--", ":(glob)*", ":(glob).claude/*"], { cwd: REPO_ROOT, encoding: "utf8" })
     .split("\0").filter(Boolean);
   // The listing must hold this repository's own files, or an empty answer would prove nothing.
   assert.ok(tracked.includes("package.json"));
