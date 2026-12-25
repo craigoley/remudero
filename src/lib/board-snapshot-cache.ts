@@ -262,6 +262,21 @@ function writeFully(io: BoardSnapshotIo, fd: number, buffer: Buffer): void {
   }
 }
 
+/** What the readers of a closed pull request's text look for besides a task id, each at the start of a line. */
+const TEXT_MARKERS = /^Remudero-Task:\s*.*$|(?<![^\n])Resolves feedback\b[^\n]*/gm;
+
+/**
+ * W1-T18934: a closed pull request's row for a thread that reads the board: of its text only the marker lines and the task
+ * ids. MEASURED 2026-12-25 on 700 of core's pull requests: the text of 24,892 takes 103 MiB per thread, this part under 1.
+ * The ids come first, so that none of them can follow a marker that has no value and be taken for it. A row that lost text
+ * says so. {@link TEXT_MARKERS} must name what a new reader looks for; the collectors' own cache keeps the whole text.
+ */
+export function boardReaderRow(row: BoardPrRest): BoardPrRest {
+  const kept = [...new Set(row.body.match(/W1-T[0-9]+/g) ?? []), ...(row.body.match(TEXT_MARKERS) ?? [])].join("\n");
+  // A match is a slice that keeps the whole text in memory; a round trip through JSON is a copy of its own.
+  return kept.length >= row.body.length ? row : { ...row, body: JSON.parse(JSON.stringify(kept)) as string, bodyCut: true };
+}
+
 /** W1-T13665: a row's line as read, copied out of the read buffer, with its newline. */
 function lineCopy(raw: Buffer): Buffer {
   const line = Buffer.allocUnsafe(raw.length + 1);
@@ -593,7 +608,8 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
           throw new SnapshotRefusal("invalid_row");
         }
         if (closed.has(record.row.number)) throw new SnapshotRefusal("duplicate_row");
-        const held = { ...record.row, autoMergeRequest: null };
+        const whole: BoardPrRest = { ...record.row, autoMergeRequest: null };
+        const held = readerOnly ? boardReaderRow(whole) : whole;
         const prior = readerOnly?.prior?.closed?.get(record.row.number);
         closed.set(record.row.number, prior && sameScalarFields(held, prior) ? prior : held);
         // Held only when the parsed row is the commit's own disk form, so a reused line is byte-for-byte the fresh one.
@@ -1226,7 +1242,7 @@ interface SnapshotOptions {
   /**
    * W1-T18903: the load is for a thread that reads the board and never commits. It keeps no line bytes, which only a commit
    * reuses, and a row that is the same as in `prior` stays the object the thread already holds, so a changed file adds
-   * its changed rows and not a second copy of every row. The load takes `prior` out again.
+   * its changed rows and not a second copy of every row. A closed row keeps part of its text ({@link boardReaderRow}). The load takes `prior` out again.
    */
   readerOnly?: { prior?: SharedBoardSnapshotRows };
 }

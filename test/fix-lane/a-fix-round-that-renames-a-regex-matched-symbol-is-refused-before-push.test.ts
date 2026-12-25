@@ -628,3 +628,104 @@ test("W1-T15207 criterion 5: a merge round is judged on its own renames, never o
   put("test/reader.test.ts", 'const call = /\\bresult\\(/;\nconst named = "assist";\nconst unrelated = 1;\n');
   assert.equal(await judge(), undefined, "a reader the round itself moves to the new name lets the rename land");
 });
+
+/** Commit `before` and the census reader, leave `after` in the worktree, and judge that round as the fix lane does. */
+async function judgeRound(t: TestContext, before: Record<string, string>, after: Record<string, string>, reader = REGEX_READER) {
+  const repo = gitRepo({ scope: t, kind: "rename-dodge-retained" });
+  const put = (files: Record<string, string>) => {
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(repo.dir, path)), { recursive: true });
+      writeFileSync(join(repo.dir, path), text);
+    }
+  };
+  put({ ...before, [READER]: reader });
+  repo.git("add", "-A");
+  repo.git("commit", "-qm", "seed the sources and their reader");
+  const base = repo.git("rev-parse", "HEAD");
+  put(after);
+  const { readRenameDodgeRound, renameDodgeRefusal } = await import("#src/lib/fix-round-rename-dodge.js");
+  const input = await readRenameDodgeRound(repo.dir, base);
+  assert.ok(input, "the round holds a swap the gate judges");
+  const refusal = await renameDodgeRefusal(input);
+  repo.git("commit", "-qam", "swap the name");
+  const committed = await readRenameDodgeRound(repo.dir, base, "HEAD");
+  assert.ok(committed);
+  assert.equal(await renameDodgeRefusal(committed), refusal, "both commit modes answer alike");
+  return { pairs: input.pairs, refusal };
+}
+
+test("W1-T15207 criterion 4: identifier swap with old name retained in the changed file is allowed", async (t) => {
+  const retained = [{ old: OLD, next: NEXT, retained: true }];
+  const kept = `function ${OLD}() {}\nexport function call() { ${OLD}(); }\nexport function other() { ${OLD}(); }\n`;
+  const swapped = kept.replace(`call() { ${OLD}`, `call() { ${NEXT}`);
+  for (const [label, before, after] of [
+    ["another call and the definition remain", kept, swapped],
+  ] as const) {
+    await t.test(label, async (sub) => {
+      assert.deepEqual(await judgeRound(sub, { [SOURCE]: before }, { [SOURCE]: after }), { pairs: retained, refusal: undefined });
+    });
+  }
+  await t.test("a contextual keyword still used as a name", async (sub) => {
+    const before = "const from = 1;\nuse(from);\nkeep(from);\n";
+    const run = await judgeRound(sub, { [SOURCE]: before }, { [SOURCE]: before.replace("use(from)", "use(start)") },
+      "const call = /\\bfrom\\b/;\n");
+    assert.deepEqual(run, { pairs: [{ old: "from", next: "start", retained: true }], refusal: undefined });
+  });
+  for (const kind of ["harness", "worker"] as const) {
+    await t.test(`the fix rung commits and pushes the swap (${kind})`, async (sub) => {
+      const run = await fixRung(sub, kind, { before: kept, after: swapped });
+      assert.equal(run.rows.some((row) => row.step === "fix.commit_refused"), false);
+      assert.equal(run.pushes.length, 1);
+    });
+  }
+});
+
+test("W1-T15207 criterion 5: a full-file rename still refuses an unchanged literal reader", async (t) => {
+  const refused = (old: string, next: string, line: number) =>
+    `census-rename-dodge: ${old} → ${next} leaves an unchanged reader at ${READER}:${line}`;
+  const full = BEFORE.replaceAll(OLD, NEXT);
+  await t.test("the definition and its call site are both renamed", async (sub) => {
+    assert.deepEqual(await judgeRound(sub, { [SOURCE]: BEFORE }, { [SOURCE]: full }),
+      { pairs: [{ old: OLD, next: NEXT }], refusal: refused(OLD, NEXT, 2) });
+  });
+  for (const [label, left] of [
+    ["an alias", `const ${OLD} = ${NEXT};\n`],
+    ["an import", `import { ${OLD} } from ${JSON.stringify("./b.js")};\n`],
+    ["a generator declaration", `function* ${OLD}() {}\n`],
+    ["a parameter of the same spelling", `export function other(${OLD}: string) { return ${OLD}; }\n`],
+  ] as const) {
+    await t.test(`${label} left behind does not retain the old name`, async (sub) => {
+      assert.equal((await judgeRound(sub, { [SOURCE]: BEFORE }, { [SOURCE]: left + full })).refusal, refused(OLD, NEXT, 2));
+    });
+  }
+  await t.test("a comment and a string that spell the old name do not retain it", async (sub) => {
+    const mention = `// ${OLD} was here\nconst note = "${OLD}";\n`;
+    assert.deepEqual(await judgeRound(sub, { [SOURCE]: mention + BEFORE }, { [SOURCE]: mention + AFTER }),
+      { pairs: [{ old: OLD, next: NEXT }], refusal: refused(OLD, NEXT, 2) });
+  });
+  await t.test("one file that loses the name is refused even when another keeps it", async (sub) => {
+    const keeps = `export function twice() { ${OLD}(); ${OLD}(); }\n`;
+    const second = "src/second.ts";
+    const run = await judgeRound(sub, { [SOURCE]: BEFORE, [second]: keeps },
+      { [SOURCE]: AFTER, [second]: keeps.replace(`${OLD}();`, `${NEXT}();`) });
+    assert.equal(run.refusal, refused(OLD, NEXT, 2));
+  });
+  for (const [label, syntax] of [
+    ["an import clause", `import { a } from ${JSON.stringify("./b.js")};\n`],
+    ["a re-export clause", `export { a } from ${JSON.stringify("./b.js")};\n`],
+  ] as const) {
+    await t.test(`${label} does not retain a contextual keyword name`, async (sub) => {
+      const before = `${syntax}const from = 1;\nuse(from);\n`;
+      const after = `${syntax}const start = 1;\nuse(start);\n`;
+      const run = await judgeRound(sub, { [SOURCE]: before }, { [SOURCE]: after }, "const call = /\\bfrom\\b/;\n");
+      assert.deepEqual(run.pairs.map(({ old, retained }: { old: string; retained?: true }) => [old, retained]), [["from", undefined]]);
+      assert.match(run.refusal!, /^census-rename-dodge: from → start /);
+    });
+  }
+  await t.test("a type keyword left in a type does not retain the value name", async (sub) => {
+    const before = "const string = 'x';\nexport function f(v: string) { return string + v; }\n";
+    const run = await judgeRound(sub, { [SOURCE]: before }, { [SOURCE]: "const text = 'x';\nexport function f(v: string) { return text + v; }\n" },
+      "const call = /\\bstring\\b/;\n");
+    assert.match(run.refusal!, /^census-rename-dodge: string → text /);
+  });
+});
