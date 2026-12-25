@@ -9,9 +9,6 @@ import {
 } from "#src/lib/sweep.js";
 
 const issueUrl = "https://github.com/craigoley/remudero/issues/41";
-// Proof spellings retained for the task's grep executor:
-// test("W1-T18733: sweep.escalation_auto_resolve.failed no longer recurs"
-// test("W1-T18733: the symptom is still recorded when its failure occurs"
 const candidate: StaleEscalationRejudgeCandidate = {
   issueUrl,
   escalation: {
@@ -31,7 +28,7 @@ const candidate: StaleEscalationRejudgeCandidate = {
   stateKey: "same-state",
 };
 
-test("W1-T18733 criterion 1: sweep.escalation_auto_resolve.failed no longer recurs", async () => {
+test("W1-T18733: sweep.escalation_auto_resolve.failed no longer recurs", async () => {
   const rows: Record<string, unknown>[] = [{
     step: "escalation.issue_opened",
     issue_url: issueUrl,
@@ -61,7 +58,7 @@ test("W1-T18733 criterion 1: sweep.escalation_auto_resolve.failed no longer recu
   assert.ok(escalationAutoResolveFailureIssueUrls(rows).has(issueUrl));
 });
 
-test("W1-T18733 criterion 2: the symptom is still recorded when its failure occurs", async () => {
+test("W1-T18733: the symptom is still recorded when its failure occurs", async () => {
   const rows: Record<string, unknown>[] = [];
   const logged: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   await runStaleEscalationRejudge([candidate], {
