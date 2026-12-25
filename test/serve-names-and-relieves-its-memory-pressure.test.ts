@@ -186,7 +186,8 @@ test("W1-T5175: shrinking headroom drops a served view legacy cache first", () =
     sample: (holders) => sampleServeMemory(holders, { usage: () => USAGE, headroom: () => headroomAt(fraction)() }),
     modeOf: (view) => modes[view],
     log: (step, extra) => void rows.push({ step, ...extra }),
-    incident: (line) => void incidents.push(line),
+    // One reading under an eighth of the limit also files serve-memory-dip (W1-T18982); this test is about the relief's own.
+    incident: (line) => { if (line.name !== "serve-memory-dip") incidents.push(line); },
     clock: fixedClock(Date.UTC(2026, 9, 1, 16, 9, 17)),
     setInterval: timer.setInterval,
     clearInterval: timer.clearInterval,
@@ -305,7 +306,7 @@ test("W1-T5175: a holder is sized, an unmeasurable reading is named, and a faili
   });
   pressure.tick();
   stopPressure();
-  assert.deepEqual(escalations.filter((row) => row.step === "serve.memory_escalation_failed").map((row) => row.reason), ["ledger full"]);
+  assert.deepEqual(escalations.filter((row) => row.step === "serve.memory_escalation_failed").map((row) => row.reason), ["ledger full", "ledger full"], "the low reading and the relief are both refused");
 });
 
 test("W1-T5175: a dropped route cache rebuilds on demand without restoring what it shed", async () => {
@@ -364,7 +365,7 @@ test("W1-T5175: serve sheds its largest refreshable holder under pressure and le
     assert.deepEqual(relieved.map((row) => [row.holder, row.tier]), [["analytics", 2], ["analytics", 2]], "the analytics refresh result is the largest refreshable holder");
     assert.ok(rows.some((row) => row.step === "serve.analytics_shed"), "the relief is the analytics cache's own shed");
     const incidents = readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Row).filter((row) => row.step === "incident.event");
-    assert.deepEqual(incidents.map((row) => row.name), ["serve-memory-relief"], "the repeated relief reaches the incident path once");
+    assert.deepEqual(incidents.map((row) => row.name), ["serve-memory-dip", "serve-memory-relief"], "the low reading and the repeated relief each reach the incident path once");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

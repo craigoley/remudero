@@ -161,7 +161,7 @@ export function emDashSeparatedProof(claim: string): { claim: string; proof: str
  * proof that never had an `in <path>` clause at all, e.g. `grep: unit test: test/...`, the doubled
  * dialect measured on PR 5108).
  */
-export const GREP_PROOF_RE = /^\s*grep:\s*(.+?)\s+in\s+(\S+)\s*$/;
+export const GREP_PROOF_RE = /^\s*grep:\s*(.+?)\s+in\s+(\S+)(?:\s+>=\s*(\d+))?\s*$/;
 
 /** A `grep:` proof's pattern wholly enclosed in a matching delimiter pair, and its bare form. */
 export function unwrapGrepPattern(proof: string): { wrapped: string; bare: string } | undefined {
@@ -172,7 +172,7 @@ export function unwrapGrepPattern(proof: string): { wrapped: string; bare: strin
     if (pattern.length > 2 && pattern.startsWith(d) && pattern.endsWith(d)) {
       const inner = pattern.slice(1, -1);
       if (inner.length > 0 && !inner.includes(d)) {
-        return { wrapped: proof, bare: `grep: ${inner} in ${m[2]}` };
+        return { wrapped: proof, bare: `grep: ${inner} in ${m[2]}${m[3] === undefined ? "" : ` >= ${m[3]}`}` };
       }
     }
   }
