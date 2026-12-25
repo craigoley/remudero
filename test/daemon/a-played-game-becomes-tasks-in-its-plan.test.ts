@@ -7,12 +7,14 @@ import { deflateRawSync } from "node:zlib";
 import { daemonDrainedQueueDeps } from "#src/cli/commands/daemon.js";
 import { fixedClock, type Clock } from "#src/lib/clock.js";
 import { copyPlayReportIntoLane, PLAY_CHECK_MS, PLAY_LOOK_MS, playNoteText, playReportIntake, type PlayReport } from "#src/lib/play-reports.js";
-import { PRODUCT_NOTE_TEXT_BYTES, PRODUCT_NOTES_PROGRESS_FILE, productNotesPlanner, readProductNotes, saveProductNote } from "#src/lib/product-notes.js";
+import { PRODUCT_NOTE_TEXT_BYTES, PRODUCT_NOTES_PROGRESS_FILE, playNoteBrief, productNotesPlanner, readProductNotes, saveProductNote } from "#src/lib/product-notes.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const repository = { owner: "craigoley", name: "arcade" };
 const PICTURE = Buffer.from([0xff, 0xd8, 0x00, 0x80, 0xfe]);
+/** A play's workflow run has this id added to its artifact's id. */
+const RUN = 1000;
 
 function session(over: Partial<PlayReport["sessions"][number]> = {}): PlayReport["sessions"][number] {
   return { name: "phone, touch", outcome: "finished the round with 90 points", finished: true, facts: { score: 90 }, crashes: [], consoleErrors: [],
@@ -47,12 +49,30 @@ function fixture(t: TestContext) {
   const plays: Array<{ id: number; report: unknown; branch?: string; fork?: boolean; expired?: boolean; files?: Record<string, string | Buffer> }> = [];
   const rows: Array<Record<string, unknown> & { step: string }> = [];
   const asked: string[] = [], started: string[][] = [];
+  /** What GitHub answers to a compare of the played commit with main: nothing has merged until a test says so. */
+  const later: { value: unknown } = { value: { ahead_by: 0, commits: [], files: [] } };
   const options = {
     repository, stateDir, clock,
     readJson: async (args: string[]) => {
-      asked.push(args[1]!);
-      return { artifacts: plays.map(({ id, branch = "main", fork = false, expired = false }) => ({ id, name: "play-report", expired,
-        created_at: "2026-12-24T15:00:00Z", workflow_run: { head_branch: branch, repository_id: 1, head_repository_id: fork ? 2 : 1 } })) };
+      const path = args[1]!;
+      asked.push(path);
+      const artifact = ({ id, expired = false }: { id: number; expired?: boolean }) => ({ id, name: "play-report", expired });
+      if (path.includes("/compare/")) {
+        if (later.value instanceof Error) throw later.value;
+        return later.value;
+      }
+      // The runs of the play workflow, newest first, as GitHub filters them by branch and cuts them to a page.
+      if (path.includes("/actions/workflows/play.yml/runs?")) {
+        const query = new URLSearchParams(path.split("?")[1]);
+        return { workflow_runs: plays.filter(({ branch = "main" }) => branch === query.get("branch")).sort((a, b) => b.id - a.id)
+          .slice(0, Number(query.get("per_page"))).map(({ id, branch = "main", fork = false }) => ({ id: RUN + id, head_branch: branch,
+            repository: { id: 1 }, head_repository: { id: fork ? 2 : 1 } })) };
+      }
+      const run = /\/actions\/runs\/(\d+)\/artifacts\?name=play-report$/.exec(path);
+      if (run) return { artifacts: plays.filter(({ id }) => RUN + id === Number(run[1])).map(artifact) };
+      // The old reader's question: the newest artifacts of every branch, one page of them.
+      return { artifacts: plays.sort((a, b) => b.id - a.id).slice(0, 30).map((play) => ({ ...artifact(play), created_at: "2026-12-24T15:00:00Z",
+        workflow_run: { head_branch: play.branch ?? "main", repository_id: 1, head_repository_id: play.fork ? 2 : 1 } })) };
     },
     readZip: async (args: string[]) => {
       const play = plays.find(({ id }) => args[1]!.includes(`/artifacts/${id}/`))!;
@@ -61,7 +81,9 @@ function fixture(t: TestContext) {
     startPlay: async (args: string[]) => { started.push(args); },
     log: (step: string, extra: Record<string, unknown>) => { rows.push({ step, ...extra }); },
   };
-  return { root, stateDir, clock, plays, rows, asked, started, options, intake: playReportIntake(options),
+  const outcomes = (byNote: Record<string, unknown>) => writeFileSync(join(stateDir, PRODUCT_NOTES_PROGRESS_FILE), JSON.stringify({ version: 1,
+    notes: Object.fromEntries(Object.entries(byNote).map(([id, outcome]) => [id, { failures: 0, outcome }])) }));
+  return { root, stateDir, clock, plays, rows, asked, started, later, outcomes, options, intake: playReportIntake(options),
     notes: () => readProductNotes(stateDir), pass: (ms: number) => { nowMs += ms; },
     answer: () => writeFileSync(join(stateDir, PRODUCT_NOTES_PROGRESS_FILE), JSON.stringify({ version: 1,
       notes: Object.fromEntries(readProductNotes(stateDir).map(({ id }) => [id, { failures: 0, outcome: { state: "covered", detail: "CLEAR" } }])) })) };
@@ -78,7 +100,7 @@ test("W1-T18667 a play of the game's main becomes one note with its pictures, an
   const lookedAt = f.clock.now();
   assert.equal(await f.intake(), lookedAt + PLAY_LOOK_MS);
   assert.deepEqual(f.notes().map(({ playReport }) => playReport), ["play-7"], "a branch, a fork and an expired play are never read");
-  assert.match(f.notes()[0]!.text, /played Arcade at commit aaaaaaaaa\.\nphone, touch: finished the round with 90 points\n- score: 90\n- frame times are not real here/);
+  assert.match(f.notes()[0]!.text, /played Arcade at commit aaaaaaaaa\.\nNothing has merged since this play\.\nphone, touch: finished the round with 90 points\n- score: 90\n- frame times are not real here/);
   assert.deepEqual(readdirSync(join(f.stateDir, "play-reports", "play-7")).sort(), ["phone-1-start.jpg", "report.json"]);
   assert.deepEqual(readFileSync(join(f.stateDir, "play-reports", "play-7", "phone-1-start.jpg")), PICTURE, "a picture keeps every byte");
   f.pass(PLAY_CHECK_MS);
@@ -159,7 +181,7 @@ test("W1-T18667 a play is looked at alone, after what a person asked, and the ow
   const play = f.notes().find(({ playReport }) => playReport !== undefined)!;
   assert.deepEqual((await plan(tick)).notes, [play.id]);
   assert.match(calls[1]!, /folder play-7\/ in this worktree/);
-  assert.match(calls[1]!, /Never add a task that changes the rules, the scoring, the look/);
+  assert.match(calls[1]!, /Never add a task that costs money, collects data about players, needs an account or changes how a shared leaderboard scores/);
   assert.match(calls[1]!, /- #4 In progress/);
   assert.match(calls[1]!, new RegExp(`Play note ${play.id}`));
 
@@ -200,4 +222,199 @@ test("W1-T18667 a managed game's daemon reads its plays before it plans, and wak
   f.answer();
   const idle = await planProductNotes!(tick);
   assert.deepEqual([idle.outcome, idle.dueAtMs], ["none", f.clock.now() + PLAY_LOOK_MS]);
+});
+
+const PR_URL = "https://github.com/craigoley/arcade/pull/5";
+const planned = (tasks: string[], built: boolean) => ({ state: "planned", prUrl: PR_URL, tasks, inPlan: true, built, checkedAt: "2026-12-24T16:00:00.000Z" });
+const stateOf = (stateDir: string) => JSON.parse(readFileSync(join(stateDir, "play-reports.json"), "utf8")) as { followUp?: { of: number; seen: number } };
+const playerNote = (f: ReturnType<typeof fixture>, text: string, key: string) => saveProductNote(f.stateDir, { text, submissionKey: key, playReport: key }, f.clock);
+
+test("W1-T18694 a game is played again once every task of its last look has merged", async (t) => {
+  const f = fixture(t);
+  f.plays.push({ id: 1, report: reportOf(session()) });
+  await f.intake();
+  const [look] = f.notes();
+  assert.equal(look!.playReport, "play-1");
+  f.outcomes({ [look!.id]: planned(["W1-T1", "W1-T2"], true) });
+  f.pass(PLAY_CHECK_MS);
+  assert.equal(await f.intake(), f.clock.now() + PLAY_CHECK_MS, "the follow-up play is waited for at each check, not a week");
+  assert.deepEqual(f.started, [["api", "-X", "POST", "repos/craigoley/arcade/actions/workflows/play.yml/dispatches", "-f", "ref=main"]]);
+  assert.deepEqual(f.rows.at(-1), { step: "play_report.play_started", repo: "craigoley/arcade", follows: "play-1" });
+  assert.deepEqual([stateOf(f.stateDir).followUp?.of, stateOf(f.stateDir).followUp?.seen], [1, 1], "the newest play it saw is recorded");
+
+  f.pass(PLAY_CHECK_MS);
+  await f.intake();
+  assert.deepEqual([f.started.length, f.notes().length], [1, 1], "no newer play yet: nothing is looked at, nothing is started twice");
+
+  f.plays.push({ id: 2, report: reportOf(session()) });
+  f.pass(PLAY_CHECK_MS);
+  await f.intake();
+  assert.deepEqual(f.notes().map(({ playReport }) => playReport), ["play-1", "play-2"], "the first newer play is looked at inside the week");
+  assert.equal(f.rows.filter(({ step }) => step === "play_report.noted").at(-1)!.follows, "play-1");
+});
+
+test("W1-T18694 a look is followed up once, and only when its tasks have merged", async (t) => {
+  const f = fixture(t);
+  f.plays.push({ id: 1, report: reportOf(session()) });
+  await f.intake();
+  const look = f.notes()[0]!.id;
+  const check = async () => { f.pass(PLAY_CHECK_MS); return f.intake(); };
+
+  f.outcomes({ [look]: planned(["W1-T1", "W1-T2"], false) });
+  assert.equal(await check(), f.clock.now() + PLAY_CHECK_MS, "tasks being built are asked about again at the next check");
+  f.outcomes({ [look]: { state: "covered", detail: "CLEAR" } });
+  await check();
+  f.outcomes({ [look]: { state: "closed", prUrl: PR_URL } });
+  await check();
+  f.outcomes({ [look]: planned([], false) });
+  await check();
+  assert.deepEqual(f.started, [], "a look with an open task, with no task or closed without a merge is not followed up");
+
+  f.outcomes({ [look]: planned(["W1-T1"], true) });
+  await check();
+  await check();
+  await check();
+  assert.equal(f.started.length, 1, "one follow-up for the look, however often it is asked");
+
+  // The follow-up look is a look too: its own merged tasks are followed up once more.
+  f.plays.push({ id: 2, report: reportOf(session()) });
+  await check();
+  const second = f.notes().find(({ playReport }) => playReport === "play-2")!;
+  f.outcomes({ [look]: planned(["W1-T1"], true), [second.id]: planned(["W1-T9"], true) });
+  await check();
+  await check();
+  assert.deepEqual([f.started.length, f.rows.filter(({ step }) => step === "play_report.play_started").map(({ follows }) => follows)], [2, ["play-1", "play-2"]]);
+});
+
+test("W1-T18694 an unreadable note of the last look is on the ledger and stops nothing", async (t) => {
+  const f = fixture(t);
+  f.plays.push({ id: 1, report: reportOf(session()) });
+  await f.intake();
+  writeFileSync(join(f.stateDir, "product-notes", "note-0123456789abcdef.json"), "torn");
+  f.pass(1000);
+  const lookedAt = Date.parse(JSON.parse(readFileSync(join(f.stateDir, "play-reports.json"), "utf8")).look.at);
+  assert.equal(await f.intake(), lookedAt + PLAY_LOOK_MS, "the clock alone brings the next look");
+  assert.equal(f.rows.at(-1)!.step, "play_report.read_failed");
+  assert.match(String(f.rows.at(-1)!.error), /JSON|Unexpected/);
+});
+
+test("W1-T18694 the brief lists earlier looks with their tasks, their state and the reason", async (t) => {
+  const f = fixture(t);
+  const noted = ["play-1", "play-2", "play-3", "play-4"].map((id, n) => { f.pass(1000); return playerNote(f, `look ${n}`, id); });
+  const [built, open, closed, none] = noted.map((saved) => (saved.state === "conflict" ? undefined : saved.note.id)!);
+  const reason = "The picture shows the board in full.\nNothing is hidden, so there is no fault to fix.";
+  f.outcomes({ [built!]: planned(["W1-T1"], true), [open!]: planned(["W1-T2", "W1-T3"], false),
+    [closed!]: { state: "closed", prUrl: PR_URL }, [none!]: { state: "covered", detail: reason } });
+  f.pass(1000);
+  playerNote(f, "the newest look", "play-5");
+  const calls: string[] = [];
+  const plan = productNotesPlanner({ repository, stateDir: f.stateDir, checkout: f.root, ledgerPath: join(f.stateDir, "ledger.ndjson"), clock: f.clock,
+    prState: () => "open", gateway: { async productPlan({ brief }) { calls.push(brief); return { outcome: "queued" }; } } });
+  await plan({ admissionHold: () => undefined, inPlan: () => true, isMerged: () => false });
+  const brief = calls[0]!;
+  assert.match(brief, /Earlier looks at this game, newest first/);
+  const at = (needle: RegExp) => brief.search(needle);
+  assert.ok(at(/- play-4, .*: no task\. The reason, in full:\n    The picture shows the board in full\.\n    Nothing is hidden, so there is no fault to fix\./) > 0, "the whole reason");
+  assert.ok(at(/- play-3, .*: no task, closed without a merge \(https:\/\/github\.com\/craigoley\/arcade\/pull\/5\)\./) > at(/- play-4,/), "newest first");
+  assert.match(brief, /- play-2, .*: tasks W1-T2, W1-T3, still open/);
+  assert.ok(at(/- play-1, .*: tasks W1-T1, built \(all merged\)\./) > at(/- play-2,/));
+  assert.doesNotMatch(brief.slice(0, at(/Earlier looks/)), /play-5, /, "the look being planned is not an earlier one");
+});
+
+test("W1-T18694 the brief calls a fault gone only when this play reached the moment the task names", () => {
+  const note = { version: 1 as const, id: "note-0123456789abcdef", text: "x", submittedAt: "2026-12-24T15:00:00.000Z", playReport: "play-3" };
+  const brief = playNoteBrief(repository, note);
+  assert.match(brief, /For a built task, find the picture or the line in this play that shows the same moment as the one the task names/);
+  assert.match(brief, /The fault is\s+gone only when that moment is in this play and the fault is not/);
+  assert.match(brief, /When this play did not reach the moment, say "not reached" and\s+conclude nothing/);
+  assert.match(brief, /When the fault is still there, add a task that names the task that did not fix it/);
+  assert.match(brief, /For a finding that led to no task or was closed without a merge, read the reason\. Bring it back only when the reason no longer\s+holds, and say in the rationale what changed/);
+  assert.match(brief, /Never add a finding that an open task from the list covers/);
+});
+
+test("W1-T18694 the changes a report names are in the note", async (t) => {
+  const named = { ...reportOf(session()), changes: ["the start button moved to the middle", "a new sound on a hit"] };
+  assert.match(playNoteText(named), /^The fleet played Arcade at commit aaaaaaaaa\.\nWhat this play did that the last plays of main did not:\n- the start button moved to the middle\n- a new sound on a hit\nphone, touch:/);
+  const plain = "The fleet played Arcade at commit aaaaaaaaa.\nphone, touch: finished the round with 90 points\n- score: 90\n- frame times are not real here (drawn in software), so they say nothing about smoothness";
+  assert.equal(playNoteText(reportOf(session())), plain, "a report without them reads as before");
+  assert.equal(playNoteText({ ...reportOf(session()), changes: [] }), plain, "an empty list says nothing");
+  const f = fixture(t);
+  f.plays.push({ id: 1, report: named });
+  await f.intake();
+  assert.match(f.notes()[0]!.text, /did not:\n- the start button moved to the middle\n- a new sound on a hit\nNothing has merged since this play\./);
+});
+
+test("W1-T18694 a weekly look may bring one improvement and a follow-up look none", async (t) => {
+  const f = fixture(t);
+  f.plays.push({ id: 1, report: reportOf(session()) });
+  await f.intake();
+  const weekly = f.notes()[0]!;
+  assert.equal(weekly.weekly, true);
+  const brief = playNoteBrief(repository, weekly);
+  assert.match(brief, /this weekly look may also add one improvement of the graphics, the interface, the feel or the gameplay/);
+  assert.match(brief, /is it clear\s+what to do, does it look good, is it fun, where would I stop/);
+  assert.match(brief, /Begin its `rationale:` with `Improvement:` and name the picture or\s+the line of the report that shows the need/);
+  assert.match(brief, /Add at most 3 tasks in all/);
+  assert.match(brief, /Never add a task that costs money, collects data about players, needs an account or changes how a shared leaderboard scores/);
+
+  f.outcomes({ [weekly.id]: planned(["W1-T1"], true) });
+  f.plays.push({ id: 2, report: reportOf(session()) });
+  f.pass(PLAY_CHECK_MS);
+  await f.intake();
+  f.plays.push({ id: 3, report: reportOf(session()) });
+  f.pass(PLAY_CHECK_MS);
+  await f.intake();
+  const followUp = f.notes().find(({ playReport }) => playReport === "play-3")!;
+  assert.deepEqual([followUp.followUp, followUp.weekly], ["play-1", undefined]);
+  const faultsOnly = playNoteBrief(repository, followUp);
+  assert.doesNotMatch(faultsOnly, /one improvement|Improvement:/);
+  assert.match(faultsOnly, /adds no improvement of the look or the gameplay: it only checks faults/);
+  assert.match(faultsOnly, /This look follows play-1: all the tasks it led to have merged/);
+
+  // A broken play inside the week is looked at at once, and is no weekly look either.
+  f.plays.push({ id: 4, report: reportOf(session({ crashes: ["boom"] })) });
+  f.outcomes({ [weekly.id]: planned(["W1-T1"], true), [followUp.id]: { state: "covered", detail: "CLEAR" } });
+  f.pass(PLAY_CHECK_MS);
+  await f.intake();
+  assert.equal(f.notes().find(({ playReport }) => playReport === "play-4")!.weekly, undefined);
+});
+
+test("W1-T18694 plays of pull requests do not hide the newest play of main", async (t) => {
+  const f = fixture(t);
+  f.plays.push({ id: 5, report: reportOf(session()) });
+  for (let id = 6; id < 46; id += 1) f.plays.push({ id, report: reportOf(session()), branch: "claude/x" });
+  f.plays.push({ id: 46, report: reportOf(session()), fork: true });
+  await f.intake();
+  assert.deepEqual(f.notes().map(({ playReport }) => playReport), ["play-5"], "40 plays of pull requests and a fork in a row hide nothing");
+  assert.ok(f.asked.some((path) => /\/actions\/workflows\/play\.yml\/runs\?branch=main&/.test(path)), "GitHub is asked for the runs of main");
+  assert.equal(f.asked.filter((path) => path.includes("/artifacts?name=play-report") && !path.includes("/runs/")).length, 0);
+});
+
+test("W1-T18694 the note lists what merged since the play", async (t) => {
+  const f = fixture(t);
+  const commit = (letter: string, message: string) => ({ sha: letter.repeat(40), commit: { message } });
+  f.later.value = { ahead_by: 30, files: [{ filename: "src/ui/start.ts" }, { filename: "src/board.ts" }],
+    commits: [commit("b", "fix: the start button shows\n\nlong body"), ...Array.from({ length: 29 }, (_, n) => commit("c", `chore: change ${n}`))] };
+  f.plays.push({ id: 1, report: reportOf(session()) });
+  await f.intake();
+  const text = f.notes()[0]!.text;
+  assert.ok(f.asked.includes(`repos/craigoley/arcade/compare/${"a".repeat(40)}...main?per_page=100`), "one read of the compare");
+  assert.equal(f.asked.filter((path) => path.includes("/compare/")).length, 1);
+  assert.match(text, /Merged since this play \(30\); the pictures are older than all of it:\n- bbbbbbbbb fix: the start button shows\n- ccccccccc chore: change 0\n/);
+  assert.match(text, /\n- and 5 more\nFiles they changed: src\/ui\/start\.ts, src\/board\.ts\nphone, touch:/);
+  assert.doesNotMatch(text, /long body/);
+  assert.equal(f.rows.find(({ step }) => step === "play_report.noted")!.later, 30);
+
+  const brief = playNoteBrief(repository, f.notes()[0]!);
+  assert.match(brief, /The pictures are older than those commits, so a picture can never show that\s+one of them failed/);
+  assert.match(brief, /add no task for it and name that commit in your last line/);
+  assert.match(brief, /When the note says that later changes are unknown, go on/);
+
+  // GitHub not answering is said in the note and stops nothing.
+  const g = fixture(t);
+  g.later.value = new Error("HTTP 502");
+  g.plays.push({ id: 1, report: reportOf(session()) });
+  await g.intake();
+  assert.match(g.notes()[0]!.text, /What merged since this play is unknown: GitHub did not answer/);
+  assert.deepEqual([g.rows.at(-1)!.step, g.rows.at(-1)!.later, g.rows.at(-1)!.later_error], ["play_report.noted", "unknown", "HTTP 502"]);
 });
