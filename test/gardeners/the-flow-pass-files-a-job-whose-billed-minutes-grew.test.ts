@@ -219,6 +219,13 @@ test("a pass that a restart cuts off keeps what it read, and the next one is due
     assert.deepEqual([report.used, report.unread_slots], [60, 0]);
     assert.equal(actionsMinutesDue(h.stateDir, fixedClock(at + 120_000)), false, "a finished pass waits as before");
   }
+  // One repository has finished its slot while the one beside it is still being read.
+  const two = world(t, [...daily(10, 10, 2, 3), ...daily(10, 10, 2, 3, "push", "acme/slow")], { repos: { "acme/app": true, "acme/slow": true } });
+  const readJson = (args: string[]) => args.some((a) => a.includes("acme/slow") || a.includes('name:"slow"')) ? new Promise<never>(() => {}) : two.hub.readJson(args);
+  void runActionsMinutesPass({ ...two.ports(nov(11, 1)), readJson });
+  for (let i = 0; i < 50; i++) await new Promise((done) => setImmediate(done));
+  const { slices } = JSON.parse(readFileSync(join(two.stateDir, ACTIONS_MINUTES_STATE_FILE), "utf8")) as { slices: Array<{ repo: string }> };
+  assert.deepEqual(slices.map((s) => s.repo), ["acme/app"]);
 });
 
 test("a count from before runners were observed starts over once", async (t) => {

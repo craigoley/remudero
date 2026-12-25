@@ -575,17 +575,21 @@ export async function runActionsMinutesPass(ports: ActionsMinutesPorts): Promise
   const unread = new Map<string, string>();
   let spent = false;
   const readSlot = async ([repo, startMs, hours]: Slot): Promise<Slot[]> => {
+    let slice: Slice | "too-many";
     try {
-      const slice = await reader.slice(repo, startMs, hours);
-      if (slice === "too-many") return Array.from({ length: hours / SLICE_HOURS }, (_, i): Slot => [repo, startMs + i * SLICE_HOURS * HOUR_MS, SLICE_HOURS]);
-      state.slices.push(slice);
+      slice = await reader.slice(repo, startMs, hours);
     } catch (e) {
       if (e === READS_SPENT) spent = true;
       else {
         unread.set(repo, errorText(e));
         ports.log(ACTIONS_MINUTES_UNREAD_STEP, { repository: repo, from: isoOf(startMs), hours, error: errorText(e) });
       }
+      return [];
     }
+    if (slice === "too-many") return Array.from({ length: hours / SLICE_HOURS }, (_, i): Slot => [repo, startMs + i * SLICE_HOURS * HOUR_MS, SLICE_HOURS]);
+    state.slices.push(slice);
+    // At once, so a restart loses only the slots still being read, and the next pass goes on from there.
+    save();
     return [];
   };
   while (!spent && queue.length > 0) {
@@ -597,8 +601,6 @@ export async function runActionsMinutesPass(ports: ActionsMinutesPorts): Promise
     }
     const split = (await Promise.all(together.map(readSlot))).flat();
     queue = [...split, ...queue.slice(together.length)].filter(([repo]) => !unread.has(repo)).sort(newestFirst);
-    // A restart in the middle of a pass keeps what was read, and the next pass goes on at once.
-    save();
   }
   for (const slice of state.slices) if (slice.startMs < detailFrom) delete slice.jobs;
   for (const [key, { readMs }] of Object.entries(state.runners)) if (nowMs - readMs >= RATE_TTL_MS) delete state.runners[key];
