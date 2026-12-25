@@ -43351,7 +43351,9 @@ export function createEscalationTriageHistoryReader(
     return buf;
   };
   const union = createIncrementalLedgerUnion({ ...identity, rawPattern, strictFileIdentity: slice.strictFileIdentity,
-    verifyRotationContents: slice.verifyCurrentRotationContents }, { ...fsDeps,
+    verifyRotationContents: slice.verifyCurrentRotationContents,
+    // The next pass then loads every rotation off the loop again, rather than leaving the union to read them on it.
+    onForget: () => { loaded = new Map(); kept.clear(); snapshotKeys.clear(); } }, { ...fsDeps,
     readFileSync: (path) => counted(path, () => fsDeps.readFileSync(path)),
     readRangeSync: (path, start, end) => counted(path, () => (fsDeps.readRangeSync ?? realLedgerFs.readRangeSync)(path, start, end)),
   });
