@@ -150,6 +150,9 @@ export interface MemoryReading {
   maxMib?: number;
   policyHighMib?: number;
   fileMib?: number;
+  /** What it holds in swap, and its own limit there (absent when it has none). */
+  swapMib?: number;
+  swapMaxMib?: number;
   /** memory.events `high` over the beat: how often the kernel throttled it at memory.high. */
   highEvents?: number;
   /** memory.stat workingset_refault_file over the beat, in pages: evicted page cache read back. */
@@ -310,6 +313,8 @@ export function memoryFromPayload(payload: Record<string, string>): Record<strin
     put("maxMib", digits(payload[`mem_${c}_max_mib`]));
     put("policyHighMib", digits(payload[`mem_${c}_policy_high_mib`]));
     put("fileMib", digits(payload[`mem_${c}_file_mib`]));
+    put("swapMib", digits(payload[`mem_${c}_swap_mib`]));
+    put("swapMaxMib", digits(payload[`mem_${c}_swap_max_mib`]));
     put("highEvents", digits(payload[`mem_${c}_high_events_delta`]));
     put("refaultFilePages", digits(payload[`mem_${c}_refault_file_pages_delta`]));
     if (Object.keys(reading).length === 0) continue;
@@ -864,6 +869,60 @@ export function memoryEvidenceText(f: MemoryFinding): string {
     `Host ${f.host}, container ${f.container}: memory.high ${f.highMib} MiB${policy} is pinned at ${MEMORY_CEILING_PCT}% of its ${f.maxMib} MiB memory.max, ` +
       `and it still refaulted a median ${Math.round(f.refaultMibPer5Min)} MiB per 5 min — churn ${Math.round(f.churn * 100)}%${cache} — across ${f.points} beats of the last ${f.windowHours} h.`,
     `deploy/memory-high-tuner.sh cannot grow it further${f.tunerAction ? ` (its last adjustment: ${f.tunerAction})` : ""}: relief needs a larger memory.max or a smaller resident set in the container.`,
+  ].join("\n");
+}
+
+// ── a container's own swap limit that stays full ──────────────────────────────────────────────
+
+/**
+ * W1-T18927: OBSERVED 2026-12-25, core's container sat at its own 4 GiB swap limit at the median of a day's 7,183 readings while
+ * the host had 16 GB of swap free, and no pass named it. At that limit the kernel can take only file cache back from the
+ * container, so idle memory stays in RAM. The finding is recorded and handed over once per episode; it changes no limit.
+ * BACKSTOP: a burst shorter than this window is no finding.
+ */
+export const SWAP_LIMIT_WINDOW_H = 3;
+/** BACKSTOP: the share of its limit from which a container counts as full. */
+export const SWAP_LIMIT_FULL_SHARE = 0.95;
+
+export interface SwapLimitFinding {
+  host: string;
+  container: string;
+  /** Median fill of the container's own limit across the window, and the readings behind it. */
+  fill: number;
+  points: number;
+  swapMaxMib: number;
+  hostFreeMib: number;
+}
+
+/** Every container of one host whose own swap limit stayed full while the host had at least that much swap free. */
+export function evaluateSwapLimit(host: string, allSamples: readonly HostSample[], nowMs: number): SwapLimitFinding[] {
+  const samples = allSamples.filter((s) => s.host === host).sort((a, b) => a.tsMs - b.tsMs);
+  const last = samples.at(-1);
+  if (!last || heartbeatStale(samples, nowMs)) return [];
+  const window = samples.filter((s) => s.tsMs > last.tsMs - SWAP_LIMIT_WINDOW_H * HOUR_MS);
+  const out: SwapLimitFinding[] = [];
+  for (const [container, { swapMaxMib }] of Object.entries(last.memory ?? {})) {
+    if (!swapMaxMib) continue; // no limit, no swap allowed, or unread
+    const read = window.flatMap((s) => {
+      const m = s.memory?.[container], freeKb = freeOf(s, "swap");
+      // A limit that changed inside the window starts it again: the old one says nothing about the new.
+      return m?.swapMib === undefined || m.swapMaxMib !== swapMaxMib || freeKb === undefined ? [] : [{ tsMs: s.tsMs, fill: m.swapMib / swapMaxMib, freeMib: freeKb / 1024 }];
+    });
+    if (read.length < MIN_POINTS || read.at(-1)!.tsMs - read[0]!.tsMs < IO_MIN_COVERAGE * SWAP_LIMIT_WINDOW_H * HOUR_MS) continue;
+    const fill = median(read.map((p) => p.fill)), hostFreeMib = median(read.map((p) => p.freeMib));
+    if (fill >= SWAP_LIMIT_FULL_SHARE && hostFreeMib >= swapMaxMib) out.push({ host, container, fill, points: read.length, swapMaxMib, hostFreeMib });
+  }
+  return out;
+}
+
+export function swapLimitIncidentOrigin(host: string, container: string): string {
+  return `incident#${createHash("sha256").update(`host-swap-limit:${host}:${container}`).digest("hex")}`;
+}
+
+export function swapLimitEvidenceText(f: SwapLimitFinding): string {
+  return [
+    `Host ${f.host}, container ${f.container}: its own swap limit of ${f.swapMaxMib} MiB was ${Math.round(f.fill * 100)}% full at the median of ${f.points} beats over ${SWAP_LIMIT_WINDOW_H} h, while the host had ${Math.round(f.hostFreeMib)} MiB of swap free.`,
+    "At that limit the kernel can take only file cache back from the container, so its idle memory stays in RAM. First look for the idle memory to free at its source. A larger limit (deploy/resource-policy.sh) is the operator's decision.",
   ].join("\n");
 }
 
@@ -1624,15 +1683,30 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true)
       episode.handedOff = clock.iso();
     }
   }
+  for (const f of [...new Set(all.map((s) => s.host))].sort().flatMap((host) => evaluateSwapLimit(host, all, nowMs))) {
+    const key = `${f.host}:swaplimit:${f.container}`;
+    live.add(key);
+    if (state.episodes[key]) continue;
+    const episode: Episode = (state.episodes[key] = { tier: "projected" });
+    ports.log(`${HOST_RESOURCE}.swap_limit_full`, { host: f.host, container: f.container, fill_pct: Math.round(f.fill * 100),
+      swap_max_mib: f.swapMaxMib, host_free_mib: Math.round(f.hostFreeMib), window_hours: SWAP_LIMIT_WINDOW_H });
+    if (!ports.handoff) continue;
+    const origin = swapLimitIncidentOrigin(f.host, f.container);
+    if (!(ports.openIncidentOrigins?.() ?? new Set<string>()).has(origin)) {
+      ports.handoff({ origin, id: `host-swap-${origin.slice("incident#".length, "incident#".length + 16)}`, raw: `host-swap-limit:${f.host}:${f.container}\n\n${swapLimitEvidenceText(f)}` });
+    }
+    episode.handedOff = clock.iso();
+  }
   for (const key of Object.keys(state.episodes)) {
     if (key.endsWith(":reserve") || key.endsWith(CLEANUP_EPISODE)) continue; // Only a measured recovery closes these episodes.
     const episode = state.episodes[key]!;
     const isJanitor = key.endsWith(":janitor");
     const isIo = key.includes(":io:");
     const isMem = key.includes(":mem:");
+    const isSwapLimit = key.includes(":swaplimit:");
     if (live.has(key) && (isJanitor || isIo || isMem || episode.tier !== "record")) continue;
-    if (isIo || isMem) {
-      ports.log(`${HOST_RESOURCE}.${isIo ? "io_recovered" : "memory_pinned_recovered"}`, { key });
+    if (isIo || isMem || isSwapLimit) {
+      ports.log(`${HOST_RESOURCE}.${isIo ? "io_recovered" : isMem ? "memory_pinned_recovered" : "swap_limit_recovered"}`, { key });
       delete state.episodes[key];
       continue;
     }

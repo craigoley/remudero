@@ -1436,6 +1436,8 @@
     "head_write.deferred_review_in_flight": "W1-T15389: one evidence row when a push, update-branch or auto-merge arm waits because a live review holds the head it would replace; the write is simply not made, the caller's next pass retries it, so nothing re-reads the row.",
     "head_write.over_live_review": "W1-T15389: one evidence row when an operator's RMD_OVER_LIVE_REVIEW reason lets a head write go ahead over a live review hold; it records the override and its reason, and nothing re-reads the row.",
     "host_memory.shared": "W1-T14903: an audit row of the one host memory snapshot both lanes cut from; the widths act on the snapshot itself, and nothing decides on the row.",
+    "host_resource.swap_limit_full": "W1-T18927: names a container whose own swap limit stayed full; the handed-over finding carries the evidence, and the state file stops a second one.",
+    "host_resource.swap_limit_recovered": "W1-T18927: closes the record of a swap limit that stayed full, so a day of rows shows how long it lasted.",
     "implement.docs_index_regeneration_failed": "W1-T16629: the harness could not regenerate docs/docs-index.json for a worker commit, so the commit lands without it and docs-index-check decides on the PR; this row names the generator failure for the operator and nothing reads it.",
     "implement.harness_commit_rewound": "W1-T9741: an external-data stop rewinds pre-gate harness commits while leaving edits in the worktree; the stop uses the kept branch state, and nothing reads this audit row.",
     "implement.self_check": "W1-T15527: one evidence row per pre-open reviewer self-check on an implement build (state, uncleared criteria, duration); W1-T15529 will read the durations for the self-check bound.",

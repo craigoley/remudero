@@ -1292,10 +1292,11 @@ $(printf '%s\n' "$MEM_STATE_DIRS" | awk -v n="$_mem_name" '$1 == n { count++; in
 EOF_MEM_TARGET
     registry_shadow_observe heartbeat "$_mem_instance" "$_mem_repo" host "$_mem_id|$_mem_name"
     _mem_cg="$(mem_cgroup_dir "$_mem_id")"
-    _mem_high=""; _mem_max=""; _mem_cur=""; _mem_anon=""; _mem_file=""; _mem_ev=""; _mem_rf=""; _mem_swap=""
+    _mem_high=""; _mem_max=""; _mem_cur=""; _mem_anon=""; _mem_file=""; _mem_ev=""; _mem_rf=""; _mem_swap=""; _mem_swap_max=""
     if [ -n "$_mem_cg" ]; then
       _mem_high="$(cat "$_mem_cg/memory.high" 2>/dev/null)"
       _mem_swap="$(cat "$_mem_cg/memory.swap.current" 2>/dev/null)"
+      _mem_swap_max="$(cat "$_mem_cg/memory.swap.max" 2>/dev/null)"
       _mem_max="$(cat "$_mem_cg/memory.max" 2>/dev/null)"
       _mem_cur="$(cat "$_mem_cg/memory.current" 2>/dev/null)"
       _mem_ev="$(awk '$1 == "high" {print $2; exit}' "$_mem_cg/memory.events" 2>/dev/null)"
@@ -1311,7 +1312,8 @@ mem_${_mem_name}_max_mib=$(mem_mib "$_mem_max")
 mem_${_mem_name}_current_mib=$(mem_mib "$_mem_cur")
 mem_${_mem_name}_anon_mib=$(mem_mib "$_mem_anon")
 mem_${_mem_name}_file_mib=$(mem_mib "$_mem_file")
-mem_${_mem_name}_swap_mib=$(mem_mib "$_mem_swap")"
+mem_${_mem_name}_swap_mib=$(mem_mib "$_mem_swap")
+mem_${_mem_name}_swap_max_mib=$(mem_mib "$_mem_swap_max")"
     # Deltas only against the SAME container id: a recycle starts its counters from zero.
     _mem_dev="unknown"; _mem_drf="unknown"
     _mem_prev_line="$(printf '%s\n' "$MEM_PREV" | awk -v n="$_mem_name" -v id="$_mem_id" '$2 == n && $3 == id {print; exit}')"
