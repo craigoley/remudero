@@ -49,7 +49,8 @@ function warmTransformCache(coverage: boolean): string {
   ], {
     cwd: root,
     env: { HOME: root, TMPDIR: root, PATH: process.env.PATH ?? "", LANG: "C", TZ: "UTC",
-      ...(coverage ? { NODE_V8_COVERAGE: join(root, "coverage") } : {}) },
+      // W1-T17572: empty, not absent. Node hands its own coverage directory to a child whose env lacks the name.
+      NODE_V8_COVERAGE: coverage ? join(root, "coverage") : "" },
     timeout: 60_000,
   });
   const cache = tsxCachePath(root);
@@ -123,8 +124,9 @@ async function withDependencyCreditFixture(
       LANG: "C", TZ: "UTC", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null",
       GIT_AUTHOR_NAME: FIXTURE_IDENTITY.name, GIT_AUTHOR_EMAIL: FIXTURE_IDENTITY.email,
       GIT_COMMITTER_NAME: FIXTURE_IDENTITY.name, GIT_COMMITTER_EMAIL: FIXTURE_IDENTITY.email,
-      // Preserve only native coverage output routing, not credentials or admission-bypass variables.
-      ...(process.env.NODE_V8_COVERAGE ? { NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE } : {}),
+      // W1-T17572: a coverage shard's report (source maps of the whole program) is extra work inside the child's fixed
+      // budget, and the shard's retry runs without it. A test that wants child coverage sets its own directory.
+      NODE_V8_COVERAGE: "",
     };
     checkout.addRemote("origin", "https://github.com/fixture-owner/remudero.git");
     writeFileSync(join(root, "src/value.ts"), "export const fixtureValue = 1;\n");
@@ -331,6 +333,27 @@ for (const source of ["trailer", "head-branch"] as const) {
     });
   });
 }
+
+test("W1-T17572 pins the cause of the intermittent failure", async t => {
+  await withTempDir("offline-lint-inherited-coverage", async shard => {
+    const inherited = process.env.NODE_V8_COVERAGE;
+    process.env.NODE_V8_COVERAGE = shard;
+    try {
+      await withDependencyCreditFixture(t, f => {
+        const prepared = readdirSync(linkWarmCache(f.env)).sort();
+        f.store(nativeFixtureCredit("head-branch"));
+        const result = f.offline();
+        assert.equal(result.code, 0, result.output);
+        assert.deepEqual(readdirSync(shard), [], "the timed child writes no coverage report for the surrounding shard");
+        assert.deepEqual(readdirSync(tsxCachePath(f.env.TMPDIR!)).sort(), prepared, "and it still starts from compiled code");
+      });
+    } finally {
+      // Assigning undefined would store the string "undefined".
+      if (inherited === undefined) delete process.env.NODE_V8_COVERAGE;
+      else process.env.NODE_V8_COVERAGE = inherited;
+    }
+  });
+});
 
 const closedCreditCases: Array<{
   name: string; seed: (f: DependencyCreditFixture) => void; reason: RegExp;
