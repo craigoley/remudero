@@ -4899,6 +4899,7 @@ export async function runTask(
       releasePlan: () => {
         plan = { tasks: [task], byId: new Map([[task.id, task]]) };
         ctx.plan = plan;
+        github.releaseHeldRows?.();
       },
     };
     return await observeSelectedRegistry(selectedRegistryObserverInContext(), "run-task-resume", { repository: `${owner}/${task.repo}` },
@@ -5397,10 +5398,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T2557: derive the bound once from this class's observed turns, after resolveRunMounts.
   // An unreadable ledger or policy leaves the runaway signal quiet without blocking dispatch.
   try {
-    const historyNdjson = existsSync(ledgerPath) ? readFileSync(ledgerPath, "utf8") : "";
-    const classTurnHistory = gatherRuns(parseLedger(historyNdjson))
+    // W1-T18811: read inside its own call. A local of this function keeps the whole ledger text through every agent wait.
+    const classTurnHistory = ((): number[] => gatherRuns(parseLedger(existsSync(ledgerPath) ? readFileSync(ledgerPath, "utf8") : ""))
       .filter((r) => (r.taskClass ?? "unknown") === taskClass && r.numTurns > 0)
-      .map((r) => r.numTurns);
+      .map((r) => r.numTurns))();
     workerStateSensor.setRunawayBound(deriveRunawayTurnBound(classTurnHistory, loadDefaultCostAnomalyPolicy()));
   } catch {
     // best-effort — see this block's own doc above.
@@ -6044,10 +6045,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   const claimLease = holdDispatchClaim(task.id, claimReserver, claimAnchor, { log });
   try {
     provisionedInstallHash = hashInstallInputs(worktreePath);
-    const ledgerRows = readLedgerRawLines(ledgerPath);
-    const handoff = pendingWorkerBoundaryHandoffs(ledgerRows).get(taskId);
-    // A finished build refused at open is re-checked, not rebuilt, once its record's proofs are corrected.
-    const refusedBuild = handoff ? undefined : refusedBuildToReopen(ledgerRows, taskId, task);
+    // W1-T18811: the ledger's lines stay inside this call, for the reason the turn history above gives.
+    const { handoff, refusedBuild } = (() => {
+      const ledgerRows = readLedgerRawLines(ledgerPath);
+      const pending = pendingWorkerBoundaryHandoffs(ledgerRows).get(taskId);
+      // A finished build refused at open is re-checked, not rebuilt, once its record's proofs are corrected.
+      return { handoff: pending, refusedBuild: pending ? undefined : refusedBuildToReopen(ledgerRows, taskId, task) };
+    })();
     const checkpoint = handoff ?? refusedBuild;
     if (checkpoint) {
       try {
