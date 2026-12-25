@@ -28435,6 +28435,11 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         },
         credited: () => new Set(Object.keys(loadCreditStore(join(stateDir, "merge-credit.json")))),
         mergeLog: () => hostWorktreeGitAsync(repoRoot, [...AFTER_CHECK_MERGE_LOG_ARGS], { maxBuffer: 1 << 28 }),
+        handoff: ({ id, raw, origin }) => {
+          if (openIncidentFeedbackOrigins(repoRoot, config.root).has(origin)) return;
+          const staged = stageFeedbackCapture(repoRoot, config.root, { id, raw, origin: origin as FeedbackOrigin });
+          if (staged.error !== undefined) throw new Error(`the incident was not staged: ${staged.error}`);
+        },
       });
       const planAndOps = withDue(async () => {
         try {

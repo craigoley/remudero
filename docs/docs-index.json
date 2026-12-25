@@ -1490,6 +1490,12 @@
       "grepHint": "W1-T16553 authoritative record lookup"
     },
     {
+      "path": "docs/forensics/w1-t16831-record-location.md",
+      "title": "W1-T16831 task record location",
+      "summary": "The W1-T16831 task record is in the `craigoley/remudero-ops` catalog, not in this repository's plan.",
+      "grepHint": "W1-T16831 task record location"
+    },
+    {
       "path": "docs/forensics/w1-t16913-authoritative-record.md",
       "title": "W1-T16913 authoritative record and affected run",
       "summary": "The affected run is the W1-T15158 fix run investigated by W1-T16913; the proposal's source run is the later investigation.",
