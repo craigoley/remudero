@@ -566,17 +566,17 @@ const BASE_COMPARE_FILES_CAP = 300;
 
 export function buildBehindMainByPr(
   owner: string, repo: string, openPrs: readonly OpenPrView[], fetch: GhApiFetcher = ghJson,
-  nowMs: number = systemClock.now(), baseChangedFilesOut?: Map<number, BaseChangedFiles>,
+  nowMs: number = systemClock.now(), baseChangedFilesOut?: Map<number, BaseChangedFiles>, mainSha?: string,
 ): Map<number, number> {
-  return runStepsSync(behindMainByPrSteps(owner, repo, openPrs, fetch, nowMs, baseChangedFilesOut));
+  return runStepsSync(behindMainByPrSteps(owner, repo, openPrs, fetch, nowMs, baseChangedFilesOut, mainSha));
 }
 
 export function buildBehindMainByPrAsync(
   owner: string, repo: string, openPrs: readonly OpenPrView[],
   fetch: GhApiFetcher = (args, budget) => ghJsonAsync(args, undefined, budget),
-  nowMs: number = systemClock.now(), baseChangedFilesOut?: Map<number, BaseChangedFiles>,
+  nowMs: number = systemClock.now(), baseChangedFilesOut?: Map<number, BaseChangedFiles>, mainSha?: string,
 ): Promise<Map<number, number>> {
-  return runStepsAsync(behindMainByPrSteps(owner, repo, openPrs, fetch, nowMs, baseChangedFilesOut));
+  return runStepsAsync(behindMainByPrSteps(owner, repo, openPrs, fetch, nowMs, baseChangedFilesOut, mainSha));
 }
 
 function* behindMainByPrSteps(
@@ -586,11 +586,14 @@ function* behindMainByPrSteps(
   fetch: GhApiFetcher,
   nowMs: number = systemClock.now(),
   baseChangedFilesOut?: Map<number, BaseChangedFiles>,
+  /** W1-T15803: the main tip the caller's own pass read; absent, each head is compared against the `main` ref. */
+  mainSha?: string,
 ): Steps<Map<number, number>> {
   const out = new Map<number, number>();
+  const against = mainSha ?? "main";
   for (const pr of distanceRefreshProbeTargets(openPrs, nowMs)) {
     try {
-      const compare = (yield* step(() => fetch(["api", `repos/${owner}/${repo}/compare/${pr.headSha}...main`]))) as {
+      const compare = (yield* step(() => fetch(["api", `repos/${owner}/${repo}/compare/${pr.headSha}...${against}`]))) as {
         ahead_by?: unknown;
         files?: unknown;
       };
