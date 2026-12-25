@@ -45901,6 +45901,7 @@ function runTaskCommandHost(): RunTaskCommandHost {
     runFixRung,
     buildProofAmendmentGitOps,
     buildProofAmendmentWritePorts,
+    buildOpsScopeAmendmentIo,
     prNumberFromRef,
     workerSignal,
     harvestFollowupsFromReport,
