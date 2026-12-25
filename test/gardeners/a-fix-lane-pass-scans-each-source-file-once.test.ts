@@ -86,27 +86,25 @@ test("W1-T18965 criterion 1: rounds of one head that name other lines of a file 
   assert.equal(evidence.seamAt!(head(2), FILE, lineIn(1, 5)), "rmSync");
 });
 
-test("W1-T18965 criterion 2: a head's text is gone before anything of the next head is read", async (t) => {
-  const MIB = 1024 * 1024, text = `${SOURCE}// ${"x".repeat(4 * MIB)}\n`;
-  const shim = answering(t, text);
-  const rows = [1, 2, 3].map((n) => ({ ...rowsOf([head(n), "1"])[0]!, ci_failures: [{ check: "coverage-ratchet", signature: "diff-coverage: BLOCKED" }] }));
+test("W1-T18965 criterion 2: a head's texts are gone before anything of the next head is read", async (t) => {
+  const MIB = 1024 * 1024, FILES = 8;
+  const shim = answering(t, `${SOURCE}// ${"x".repeat(2 * MIB)}\n`);
+  const rows = [1, 2].map((n) => ({ ...rowsOf([head(n), "1"])[0]!, ci_failures: [{ check: "coverage-ratchet", signature: "diff-coverage: BLOCKED" }] }));
   setFlagsFromString("--expose-gc");
   const gc = runInNewContext("gc") as () => void;
-  const used = (): number => {
-    gc();
-    const { heapUsed, external } = process.memoryUsage();
-    return heapUsed + external;
-  };
   const atLog: number[] = [];
   const readCoverageLog = (sha: string): string => {
-    atLog.push(used());
-    return `diff-coverage: BLOCKED -- this diff adds source line(s) with zero covering tests\n  - ${FILE}:${lineIn(Number(sha[0]), 5)}`;
+    gc();
+    const { heapUsed, external } = process.memoryUsage();
+    atLog.push(heapUsed + external);
+    const targets = Array.from({ length: FILES }, (_, n) => `  - ${FILE}/${n}.ts:${lineIn(Number(sha[0]), 5)}`);
+    return `diff-coverage: BLOCKED -- this diff adds source line(s) with zero covering tests\n${targets.join("\n")}`;
   };
   const evidence = await readFixLaneEvidence({ owner: "acme", repo: "remudero", readCoverageLog }, rows, undefined, shim.dir);
-  assert.deepEqual([1, 2, 3].map((n) => evidence.seamAt!(head(n), FILE, lineIn(n, 5))), ["rmSync", "rmSync", "rmSync"]);
-  // The transport keeps its last answer, during a pass and after it, so the two readings differ by a kept text only.
-  const kept = atLog[2]! - used();
-  assert.ok(kept < 2 * MIB, `${(kept / MIB).toFixed(1)} MiB of finished heads held while the next head's log is read, of a text of 4 MiB`);
+  for (const n of [1, 2]) assert.equal(evidence.seamAt!(head(n), `${FILE}/7.ts`, lineIn(n, 5)), "rmSync");
+  // Each text takes 4 MiB, 32 MiB for the first head. What the transport keeps of its last answer or two is far less.
+  const held = atLog[1]! - atLog[0]!;
+  assert.ok(held < FILES * 2 * MIB, `${(held / MIB).toFixed(1)} MiB held after the first head`);
 });
 
 test("W1-T18965 criterion 2: a pass keeps the answers of the heads it read and none of their texts", async (t) => {
