@@ -85,7 +85,7 @@ test("W1-T11146 criterion 1: facts read at a head the pull request has left are 
   const settled = await resolveFixProgress(facts({ liveHeadSha: OLD }), [], witness);
   assert.equal(settled.receipt.step, "fix.progress_judged");
   assert.equal(asked, 1);
-  const earlier = { step: settled.receipt.step, pr_number: PR, head_sha: OLD, ts: new Date().toISOString(), ...settled.decision, ...settled.receipt };
+  const earlier = { pr_number: PR, head_sha: OLD, ts: new Date().toISOString(), ...settled.decision, ...settled.receipt };
   assert.equal((await resolveFixProgress(facts(), [earlier], witness)).receipt.step, "fix.progress_reused", "an unread live head changes nothing");
 
   const moved = await resolveFixProgress(facts({ liveHeadSha: LIVE }), [earlier], { ...witness, firstRound: true, mayDefer: true });
