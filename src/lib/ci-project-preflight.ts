@@ -52,6 +52,15 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
       accessSync(recordLint, constants.R_OK);
       return { kind: "consumer", root: resolve(root), repository, harnessRoot: resolve(HARNESS_ROOT), commands: [], recordLint };
     }
+    if (target.owner === "craigoley" && target.repo === "remudero-sandbox") {
+      // W1-T15863: a DECLARED-EMPTY consumer profile: zero quality commands, and no target package, CI or tool
+      // file is read. Declared here, like the catalog above: a data row must name a suite root and a command.
+      if (options.proofs) throw new Error("consumer proof discrimination is unavailable in this preflight profile");
+      if (options.coverage) throw new Error("target declares no coverage command");
+      accessSync(join(HARNESS_ROOT, "node_modules/.bin/commitlint"), constants.R_OK);
+      accessSync(join(HARNESS_ROOT, "commitlint.config.mjs"), constants.R_OK);
+      return { kind: "consumer", root, repository, harnessRoot: HARNESS_ROOT, commands: [] };
+    }
     const quality = targetProfileFor(target.owner, target.repo)?.preflight;
     if (quality?.kind === "core") return { kind: "core", root, repository };
     if (!quality) throw new Error(`unregistered quality profile: ${repository}`);
@@ -157,6 +166,8 @@ export function runProjectPreflight(
     if (lint) steps.push(lint);
     return { ok: steps.every(step => step.ok), steps };
   }
+  // With no target command there is nothing to admit: commit policy must not be refused for memory or a test slot.
+  if (project.commands.length === 0) return { ok: steps.every(step => step.ok), steps };
   let slot: TestSlotLease | undefined;
   try {
     const memory = (deps.testSlot?.memoryHeadroom ?? readMemoryHeadroom)();
