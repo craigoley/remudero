@@ -10,7 +10,7 @@ import type { IssueGateway } from "#src/lib/escalate.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { requestStop, stopDetail } from "#src/lib/fleet-control.js";
 import { loadPlan } from "#src/lib/plan.js";
-import type { RunResult } from "#src/run-task.js";
+import type { RunResult } from "#src/lib/run-result.js";
 
 const FIRST = "https://github.com/o/r/issues/101";
 const bucket = (ids: string[], truncated = 0) => ({ count: ids.length + truncated, ids, truncated });
