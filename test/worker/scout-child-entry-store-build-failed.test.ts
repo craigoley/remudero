@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { buildIntoStore, SOURCE_CHANGED_DURING_BUILD, SOURCE_CHANGED_RERUNS, type RunBuildScript } from "#src/lib/child-entry-store.js";
 
 const HASH = "a".repeat(64);
+const MOVED = "b".repeat(64);
 const fixture = (): { tree: string; store: string; done: () => void } => {
   const tree = mkdtempSync(join(tmpdir(), "rmd-t18727-tree-"));
   const store = mkdtempSync(join(tmpdir(), "rmd-t18727-store-"));
@@ -21,17 +22,30 @@ const moving = (failures: number, calls: { builds: number }): RunBuildScript => 
   return `source hash ${HASH}\n`;
 };
 
+/** A tree edited during its build: the first build is refused or prints the new hash, and the hash asked again is MOVED. */
+const edited = (how: "refused" | "other-hash", calls: { builds: number }): RunBuildScript => {
+  let hashes = 0;
+  return async (_s, args) => {
+    if (args.includes("--hash")) return `source hash ${hashes++ === 0 ? HASH : MOVED}\n`;
+    calls.builds++;
+    if (calls.builds > 1) return `source hash ${MOVED}\n`;
+    if (how === "refused") throw new Error(`CHILD-ENTRY BUILD FAILED: ${SOURCE_CHANGED_DURING_BUILD}; rerun the build`);
+    return `source hash ${MOVED}\n`;
+  };
+};
+
 test("W1-T18727: child_entry.store_build_failed no longer recurs", async () => {
   const { tree, store, done } = fixture();
   try {
-    const calls = { builds: 0 };
-    const steps: string[] = [];
-    // The tree moves once under its build: the rerun is the same build, not a failure. The empty fixture build then
-    // ends at built-manifest-invalid, which proves the rerun reached the publish check.
-    const result = await buildIntoStore(tree, { storeRoot: store, log: (s) => void steps.push(s), runScript: moving(1, calls) });
-    assert.equal(calls.builds, 2, "the build ran again after the tree moved");
-    assert.deepEqual(result, { kind: "failed", reason: "built-manifest-invalid", hash: HASH });
-    assert.deepEqual(readdirSync(store), []);
+    for (const how of ["refused", "other-hash"] as const) {
+      const calls = { builds: 0 };
+      // The empty fixture build ends at built-manifest-invalid, which proves the rerun, under the NEW hash, reached the
+      // publish check rather than failing on source-moved-during-build.
+      const result = await buildIntoStore(tree, { storeRoot: store, runScript: edited(how, calls) });
+      assert.equal(calls.builds, 2, `${how}: the build ran again after the tree moved`);
+      assert.deepEqual(result, { kind: "failed", reason: "built-manifest-invalid", hash: MOVED }, how);
+      assert.deepEqual(readdirSync(store), []);
+    }
   } finally { done(); }
 });
 
