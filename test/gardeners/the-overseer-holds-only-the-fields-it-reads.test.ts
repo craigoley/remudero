@@ -10,6 +10,7 @@ import { gzipSync } from "node:zlib";
 import { ciFrictionRoundRow, ciFrictionRoundsFromLedger, readCiFrictionLedgerRecords } from "#src/lib/ci-friction-gardener.js";
 import { fixedClock } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
+import { briefCause } from "#src/lib/flow-remedy-gardener.js";
 import { productionGardenerOverseerPorts, runGardenerOverseer } from "#src/lib/gardener-overseer.js";
 
 // W1-T18785: on 2026-12-24 both overseer passes ran out of their heap. Fourteen days of rows were 367 MB of text, nearly all of
@@ -116,7 +117,7 @@ test("W1-T18785 criterion 2: the rows cut to those fields give the notices, esca
   assert.deepEqual(cut, whole);
   const steps = new Set(cut.logs.map((r) => String(r.step).replace("gardener_overseer.", "")));
   for (const step of ["stalled_cause", "noticed", "unobserved", "filing_class_blocked", "scorecard"]) assert.ok(steps.has(step), `the control: ${step} was reached`);
-  assert.ok(cut.logs.some((r) => r.cause === REFUSAL), "the control: the long cause itself was found stalled");
+  assert.ok(cut.logs.some((r) => r.cause === briefCause(REFUSAL)), "the control: the long cause itself was found stalled");
 });
 
 test("W1-T18785 criterion 3: the CI rounds behind an effect verdict come from cut rows and are the same rounds", (t) => {

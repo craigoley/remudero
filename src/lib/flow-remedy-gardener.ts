@@ -216,6 +216,16 @@ const volatileReasonValues = (reason: string) => reason
 export const reasonClass = (reason: string) => volatileReasonValues(reason.split(" — ")[0]!)
   .replace(/\b[0-9a-f]{7,40}\b/gi, "<sha>")
   .replace(/\/pull\/\d+/g, "/pull/<n>").replace(/\b\d+(?:\.\d+)?\b/g, "<n>").trim();
+/** W1-T18793: the longest cause name a ledger row carries whole. */
+const LEDGER_CAUSE_CHARS = 160;
+/** W1-T18793: a cause as a ledger row names it. A class can be a whole refusal text, and one pass wrote it into three rows, so
+ *  a scorecard row reached 4.8 MB. A long name keeps its first line's start and a digest of all of it, so two causes never
+ *  share a name; a name already in this form is unchanged. The garden itself keeps the whole key: it matches filed origins. */
+export function briefCause(cause: string): string {
+  if (cause.length <= LEDGER_CAUSE_CHARS) return cause;
+  const start = cause.split("\n", 1)[0]!.slice(0, LEDGER_CAUSE_CHARS - 20).trimEnd();
+  return `${start} … #${createHash("sha256").update(cause).digest("hex").slice(0, 12)}`;
+}
 /** A recurring check and its observed red heads, read beside the sweep's disposition rows. */
 export const CI_LESSON_HANDOFF_STEP = "ci_learning.ladder_handoff";
 /** The fleet App as REST (`remudero-fleet[bot]`), `gh` (`app/remudero-fleet`) and GraphQL (`remudero-fleet`) spell it —
@@ -858,8 +868,8 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
     candidates: inv => inv.next ? [inv.next] : [],
     scorecard: inv => {
       const scorecard = { causes: inv.priced.length, total_pr_hours: inv.priced.reduce((sum, p) => sum + p.hours, 0),
-        priced: inv.priced.map(({ key, hours }) => ({ key, hours })),
-        next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung } : null, ladder: inv.ladder,
+        priced: inv.priced.map(({ key, hours }) => ({ key: briefCause(key), hours })),
+        next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung } : null, ladder: inv.ladder.map(rung => ({ ...rung, cause: briefCause(rung.cause) })),
         ...(inv.costFloor ? { cost_floor: inv.costFloor } : {}) };
       input.onScorecard?.(inv, scorecard);
       return scorecard;
