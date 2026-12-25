@@ -4065,7 +4065,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     deps.say(`fix rung: standing down before push — ${reason}`);
     return (closedBeforePush = { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
   };
-  const landRoundPush = async (push: () => unknown, headSha: string | undefined, site: string,
+  // `leaseSha` is the lease `push` itself uses; a push with none passes undefined.
+  const landRoundPush = async (push: () => unknown, headSha: string | undefined, site: string, leaseSha: string | undefined,
     // W1-T18600: the round this push belongs to, as its own rows name it. A push with no round names the PR's head.
     joinFields: { round_id?: string; strike?: number; head_sha: string } = { head_sha: currentPrHeadSha }): Promise<FixRungOutcome | "refused" | undefined> => {
     roundPushFailure = undefined;
@@ -4144,7 +4145,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         baseRefreshChecked = true;
         return "refused";
       }
-      deps.log("fix.push_failed", { site, strike: strikes, cause: e.pushCause, error: text, head_sha: headSha, pr_head_sha: review.headSha });
+      let remoteHeadSha: string | undefined;
+      try { remoteHeadSha = (await (deps.readRemoteBranchHead ?? lsRemoteBranchHead)(opts.worktreePath, opts.branch)) || undefined; }
+      catch { /* An unread head leaves its field off the row; the failed push is still recorded. */ }
+      deps.log("fix.push_failed", { site, strike: strikes, cause: e.pushCause, error: text, head_sha: headSha, pr_head_sha: review.headSha,
+        lease_expected_sha: leaseSha, round_start_sha: gateRoundStartSha, remote_head_sha: remoteHeadSha });
       const reason = `fix round push failed (${e.pushCause})`;
       deps.say(`fix rung: ${reason} — standing down without waiting on CI for the old head`);
       return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: `${reason}: ${text}` };
@@ -5160,7 +5165,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               deps.log("fix.done", { site: "rung.generator_fix", head_sha: o.expectedHeadSha, subtype: "commit_refused" });
               return;
             }
-            generatorPush = await landRoundPush(() => deps.push(o.cwd, o.branch, o.expectedHeadSha, undefined, ownedSessionPushGuard), o.expectedHeadSha, "rung.generator_fix");
+            generatorPush = await landRoundPush(() => deps.push(o.cwd, o.branch, o.expectedHeadSha, undefined, ownedSessionPushGuard), o.expectedHeadSha, "rung.generator_fix", undefined);
             if (generatorPush === undefined) generatorLanding = await roundLanding(o.expectedHeadSha);
           },
         },
@@ -6035,7 +6040,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (repairedHead) {
           const head = repairedHead;
           gateRoundStartSha = priorHeadSha;
-          const pushed = await landRoundPush(() => deps.push(worktree, opts.branch, head, priorHeadSha), head, site);
+          const pushed = await landRoundPush(() => deps.push(worktree, opts.branch, head, priorHeadSha), head, site, priorHeadSha);
           if (pushed === "refused") continue;
           if (pushed) return finish(pushed);
           const landing = await roundLanding(head);
@@ -7701,7 +7706,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // The worker's own commit is pushed as the strike push pushes it: unleased, from the worktree's HEAD.
           const lease = workerCommit === undefined && opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, candidate, lease, ownedSessionPushGuard),
-            candidate, "rung.needs_design", pushJoinFields);
+            candidate, "rung.needs_design", lease, pushJoinFields);
           const landing = await roundLanding(candidate);
           if (closedBeforePush) return { ended: endClosedRound(closedBeforePush, landing) };
           if (pushed !== undefined && pushed !== "refused") return notLanded(pushed.standDownReason ?? pushed.reason);
@@ -7872,7 +7877,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           if (await refuseRedCandidate(candidate, repair?.typecheck)) return undefined;
           const lease = workerCommit === undefined && opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, partialHead, lease, ownedSessionPushGuard),
-            partialHead, "rung.strike", pushJoinFields);
+            partialHead, "rung.strike", lease, pushJoinFields);
           landing = await roundLanding(partialHead);
           if (closedBeforePush) return endClosedRound(closedBeforePush, landing);
           return pushed === undefined && landing.landed ? landing.remoteHead : undefined;
@@ -8199,7 +8204,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let landing: FixRoundLanding = { landed: false, outcome: "failed", reason: "the push did not return" };
     try {
       const priorHeadSha = opts.guardRoundHead && fixHarnessOwnsGit && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
-      roundPush = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, expectedHeadShaForPush, priorHeadSha, ownedSessionPushGuard), expectedHeadShaForPush, "rung.strike", pushJoinFields);
+      roundPush = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, expectedHeadShaForPush, priorHeadSha, ownedSessionPushGuard), expectedHeadShaForPush, "rung.strike", priorHeadSha, pushJoinFields);
       landing = await roundLanding(expectedHeadShaForPush);
     } catch (error) {
       landing = pushThrew(error);
