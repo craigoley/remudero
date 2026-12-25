@@ -111,8 +111,8 @@ const byName = (a: InjectableSkill, b: InjectableSkill): number => (a.name < b.n
  */
 export async function* readCorpusRows(stateDir: string, onUnread: (path: string) => void, signal?: AbortSignal,
   probe: Pick<OpenLedgerUnionOptions, "where"> = {}): AsyncGenerator<Record<string, unknown>> {
-  const rows = await readLedgerUnionRecords(stateDir, { step: CORPUS_STEPS, onUnreadArchive: onUnread, onUnreadLive: onUnread,
-    ...(signal === undefined ? {} : { signal }), ...probe });
+  const rows = await readLedgerUnionRecords(stateDir, { ...probe, step: CORPUS_STEPS, onUnreadArchive: onUnread, onUnreadLive: onUnread,
+    ...(signal === undefined ? {} : { signal }) });
   yield* rows;
 }
 
