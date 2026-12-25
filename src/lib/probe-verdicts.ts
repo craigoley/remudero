@@ -5,6 +5,8 @@
 // and that is the very worker a later probe must catch.
 import type { Duplex } from "node:stream";
 
+import { systemClock, type Clock } from "./clock.js";
+
 /** The passing proof a later run with the same key may rely on. */
 export interface ProbeProof {
   runId: string;
@@ -120,10 +122,10 @@ const readKey = (value: unknown): string => {
  * The daemon's end. A build asks for the passes just before it would probe, and reports its own pass or failure as soon as it
  * has one, so the next build sees it. A failure clears every pass, for every build, exactly as inside one process.
  */
-export function serveProbeVerdicts(stream: Duplex, cache: ProbeVerdictCache, now: () => number): void {
+export function serveProbeVerdicts(stream: Duplex, cache: ProbeVerdictCache, clock: Pick<Clock, "now"> = systemClock): void {
   readMessages(stream, (message) => {
     if (message.op === "read") {
-      const passes = cache.entries().filter(([, proof]) => now() - proof.provedAtMs < SHARED_PROBE_PASS_MAX_AGE_MS);
+      const passes = cache.entries().filter(([, proof]) => clock.now() - proof.provedAtMs < SHARED_PROBE_PASS_MAX_AGE_MS);
       send(stream, { op: "state", ticket: cache.open(), passes, ...(cache.heldReason === undefined ? {} : { held: cache.heldReason }) });
     } else if (message.op === "pass") {
       if (typeof message.ticket !== "number") throw new Error("malformed ticket");

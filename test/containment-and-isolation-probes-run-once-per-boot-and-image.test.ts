@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { duplexPair } from "node:stream";
 import { test } from "node:test";
 import * as runTaskModule from "#src/run-task.js";
 import type { Config } from "#src/lib/config.js";
@@ -23,6 +24,7 @@ import type { GitHub } from "#src/lib/status.js";
 import type { spawnWorker } from "#src/lib/worker.js";
 import type { ProbeExecResult as ContainmentProbeExecResult } from "#src/lib/containment.js";
 import type { ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isolation.js";
+import { createProbeVerdictCache, readSharedProbeVerdicts, serveProbeVerdicts } from "#src/lib/probe-verdicts.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- read through the namespace; see header.
@@ -310,6 +312,34 @@ test("an injected probe executor without an injected cache, or an unreadable key
     const unkeyed = f.ledger().filter((l) => l.step === "probe_cache.miss" && String(l.reason).startsWith("unkeyed:"));
     assert.equal(unkeyed.length, 2);
     assert.equal(f.ledger().some((l) => l.step === "probe_cache.recorded" && l.probe_key === null), false);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T18827 criterion 1: a real build spawns no probe when the daemon holds a pass with its key, and names the build that proved it", async () => {
+  const probes = countingProbes();
+  const daemon = createProbeVerdictCache();
+  // Each run is a build of its own: it has no cache but the one it reads from the daemon.
+  const f = fixture(undefined, probes, unreachableReserver());
+  const sharedProbeVerdicts = () => {
+    const [ours, theirs] = duplexPair();
+    serveProbeVerdicts(theirs, daemon);
+    return readSharedProbeVerdicts(ours);
+  };
+  try {
+    const first = await f.run({ sharedProbeVerdicts });
+    await f.run({ sharedProbeVerdicts });
+    assert.deepEqual(probes.counts, { containment: 1, isolation: 1 });
+    writeFileSync(f.imageShaPath, "image-b\n");
+    await f.run({ sharedProbeVerdicts });
+    assert.deepEqual(probes.counts, { containment: 2, isolation: 2 }, "another setup is proven for itself");
+    const reused = f.ledger().filter((l) => l.cached === true);
+    assert.deepEqual(reused.map((l) => [l.step, l.proved_by_run]), [["containment.probe", first.runId], ["isolation.probe", first.runId]]);
+    await f.run({ sharedProbeVerdicts: () => Promise.resolve(createProbeVerdictCache("the pipe closed")) });
+    assert.deepEqual(probes.counts, { containment: 3, isolation: 3 }, "a build that cannot read the passes proves its own");
+    const misses = f.ledger().filter((l) => l.step === "probe_cache.miss").map((l) => l.unshared);
+    assert.deepEqual(misses, [undefined, undefined, "the pipe closed"]);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }

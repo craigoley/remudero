@@ -1148,7 +1148,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     if (offer) offerOpsCatalogBlobs(child, offer, { task_id: input.taskId, run_id: runId }, log);
     const verdictPipe = input.work ? undefined : child.stdio?.[PROBE_VERDICTS_FD];
     if (verdictPipe instanceof Duplex) {
-      serveProbeVerdicts(verdictPipe, ports.probeVerdicts ?? PROCESS_PROBE_VERDICTS, clock);
+      serveProbeVerdicts(verdictPipe, ports.probeVerdicts ?? PROCESS_PROBE_VERDICTS);
       if (verdictPipe instanceof Socket) verdictPipe.unref(); // a build outlives its daemon, so it must not hold the daemon open
     }
   } catch (error) {

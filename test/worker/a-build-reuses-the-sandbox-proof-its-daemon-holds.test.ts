@@ -6,14 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { duplexPair, type Duplex } from "node:stream";
 import { test, type TestContext } from "node:test";
+import { fixedClock, type Clock } from "#src/lib/clock.js";
 import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
-import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import {
   createProbeVerdictCache, readSharedProbeVerdicts, serveProbeVerdicts, SHARED_PROBE_PASS_MAX_AGE_MS, type ProbeProof, type ProbeVerdictCache,
 } from "#src/lib/probe-verdicts.js";
 import { spawnRunChild } from "#src/lib/run-child.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { runTask } from "#src/run-task.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const KEY = "a".repeat(64), OTHER = "b".repeat(64);
@@ -27,10 +26,10 @@ function scratch(t: TestContext, label: string): string {
 }
 
 /** One build's read of `daemon`'s passes over a pipe of its own. */
-function attach(t: TestContext, daemon: ProbeVerdictCache, now: () => number = Date.now): { pipe: Duplex; read: Promise<ProbeVerdictCache> } {
+function attach(t: TestContext, daemon: ProbeVerdictCache, clock?: Pick<Clock, "now">): { pipe: Duplex; read: Promise<ProbeVerdictCache> } {
   const [ours, theirs] = duplexPair();
   t.after(() => { ours.destroy(); theirs.destroy(); });
-  serveProbeVerdicts(theirs, daemon, now);
+  serveProbeVerdicts(theirs, daemon, clock);
   return { pipe: ours, read: readSharedProbeVerdicts(ours) };
 }
 const delivered = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 20); });
@@ -103,41 +102,6 @@ test("W1-T18827 criterion 2: a failed probe in one build process makes every lat
   assert.deepEqual([next.seen, next.held], [null, "containment: dropped sandbox"]);
 });
 
-// ── the real build path ───────────────────────────────────────────────────────────────────────────────────
-
-test("W1-T18827 criterion 1: a real build spawns no probe when the daemon holds a pass with its key, and names the build that proved it", async (t) => {
-  const root = scratch(t, "run"), daemon = createProbeVerdictCache(), counts = { containment: 0, isolation: 0 };
-  const planPath = join(root, "tasks.yaml");
-  writeFileSync(planPath, ["- id: T-SHARED", "  title: shared proof", "  repo: remudero", "  type: implement", "  verify: auto", "  risk: high",
-    "  files: [src/lib/daemon.ts]", "  origin: test", "  status: queued", ""].join("\n"));
-  mkdirSync(join(root, "repos", "remudero"), { recursive: true });
-  const run = (settings: string) => withLiveWritesAllowed(() => runTask("T-SHARED", {
-    skipGitSync: true, planPath, config: { claudeBin: "/bin/true", root, installRoot: process.cwd() },
-    github: { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => undefined },
-    spawn: async () => assert.fail("no worker starts in this test"),
-    containmentExec: async (token: string) => {
-      counts.containment += 1;
-      return { transcript: `touch ../${token}: Operation not permitted`, outsideWriteCreated: false, insideWriteCreated: true, costUsd: 0 };
-    },
-    isolationExec: async () => {
-      counts.isolation += 1;
-      return { transcript: "REPORT\naliases: 0\nfunctions: 0\nalias_names: -\nfunction_names: -", aliasCount: 0, functionCount: 0, functionNames: "-", costUsd: 0 };
-    },
-    claimReserver: { mintAnchor: () => "anchor", attempt: () => "unreachable" as const, holder: () => undefined, drop: () => true },
-    probeKeySources: { imageBuildShaPath: join(root, "absent"), harnessRevision: settings },
-    sharedProbeVerdicts: () => attach(t, daemon).read,
-  }));
-  const first = await run("harness-a");
-  await delivered();
-  await run("harness-a");
-  assert.deepEqual(counts, { containment: 1, isolation: 1 });
-  await run("harness-b");
-  assert.deepEqual(counts, { containment: 2, isolation: 2 }, "another setup is proven for itself");
-  const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
-  const reused = rows.filter((row) => row.cached === true);
-  assert.deepEqual(reused.map((row) => [row.step, row.proved_by_run]), [["containment.probe", first.runId], ["isolation.probe", first.runId]]);
-});
-
 // ── the limits of what is shared ──────────────────────────────────────────────────────────────────────────
 
 test("W1-T18827 criterion 2: a pass is refused when any build failed while it was being proven", async (t) => {
@@ -159,7 +123,7 @@ test("W1-T18827 criterion 3: a pass older than the limit, or for another key, is
   const daemon = createProbeVerdictCache(), now = Date.now();
   daemon.recordPass(KEY, proof("old", now - SHARED_PROBE_PASS_MAX_AGE_MS), daemon.open());
   daemon.recordPass(OTHER, proof("fresh", now - SHARED_PROBE_PASS_MAX_AGE_MS + 1_000), daemon.open());
-  const seen = await attach(t, daemon, () => now).read;
+  const seen = await attach(t, daemon, fixedClock(now)).read;
   assert.equal(seen.lookup(KEY), undefined);
   assert.equal(seen.lookup(OTHER)?.runId, "fresh");
 });
@@ -175,7 +139,7 @@ test("W1-T18827 criterion 3: a build that cannot read the passes probes for itse
   assert.equal(silent.heldReason, "containment: dropped sandbox");
   const daemon = createProbeVerdictCache();
   daemon.recordPass(KEY, proof("earlier"), daemon.open());
-  serveProbeVerdicts(theirs, daemon, Date.now);
+  serveProbeVerdicts(theirs, daemon);
   await delivered();
   assert.equal(daemon.heldReason, "containment: dropped sandbox");
   assert.equal(daemon.lookup(KEY), undefined);
