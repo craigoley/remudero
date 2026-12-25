@@ -1515,6 +1515,8 @@ function watchDispatchSpawn(
     log: (step: string, fields: Record<string, unknown>) => void;
     /** The daemon's recycle-PAUSE reader: a pending recycle ends the round on the checkpoint path. */
     recyclePending?: () => string | undefined;
+    /** Only a run child gives its collection here: it then forgets the bound's history once the bound is derived. */
+    collectAfterBound?: () => Promise<unknown>;
   },
   seams: {
     runWatchdog?: typeof runQuietWorkerWatchdog;
@@ -1544,7 +1546,7 @@ function watchDispatchSpawn(
         const read = readRows(dirname(watch.ledgerPath), { step: ["worker.state", "worker.assignment"] });
         return read.ok ? read.rows : [];
       },
-    } : quietHistoryOptions(dirname(watch.ledgerPath), seams.history ?? quietBoundHistory)),
+    } : quietHistoryOptions(dirname(watch.ledgerPath), seams.history ?? quietBoundHistory, watch.collectAfterBound)),
     fallbackBoundMs: watch.fallbackBoundMs,
     quietFloorMs: DEFAULT_WORKER_QUIET_FLOOR_MS,
     ledger: (step, fields) => log(step, fields),
@@ -4580,6 +4582,7 @@ export async function runTask(
     const watchedSpawn = watchDispatchSpawn(rawSpawn, {
       enabled: !opts.spawn, taskId, runId, ledgerPath, fallbackBoundMs: workerStallFallbackMs, spawnArgs: effectiveSpawnArgs, task, log,
       provider: () => selectionAssignment?.selected.provider, recyclePending: opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)),
+      collectAfterBound: opts.atAgentWait,
     });
     return recordBenchmarkWorkerAttempt(() => providerProof.launch(() => watchedSpawn({
       ...effectiveSpawnArgs,
