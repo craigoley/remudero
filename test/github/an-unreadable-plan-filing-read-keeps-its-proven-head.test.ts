@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { createGhCallPacer } from "#src/lib/github-transport.js";
 import {
   createPlanFilingFileCache,
   loadPlanFilingFileCache,
   PLAN_FILING_FILE_CACHE_MAX_ENTRIES,
   type GhApiFetcher,
 } from "#src/lib/open-prs-rest.js";
-import { classifyPlanFiling, type PlanFilingClassificationEvent } from "#src/lib/tick-read-worker.js";
+import { classifyPlanFiling, createTickReadProducer, type PlanFilingClassificationEvent } from "#src/lib/tick-read-worker.js";
+import { makeTempDir } from "#src/lib/tmp.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { buildOpenPrViews, createPlanFilingClassificationTelemetry } from "#test/helpers/run-task-test.js";
 import { planOnlyRunBranchReceipts, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
@@ -28,10 +31,36 @@ const PLAN_FILE = "plan/tasks.d/W1-T3000-a-filing.yaml";
 const FILING = [{ filename: PLAN_FILE }];
 const CODE = [{ filename: "src/lib/a.ts" }];
 
+/** GitHub's REST answers for one read; with no `files` the file-list read fails. */
+function restAnswers(opts: { files?: unknown; numbers?: number[]; head?: string }, fileReads: string[] = []): GhApiFetcher {
+  return (args) => {
+    const path = args[args.length - 1] ?? "";
+    if (/pulls\?state=open/.test(path)) {
+      return (opts.numbers ?? [PR]).map((number) => ({
+        number, html_url: `https://github.com/o/r/pull/${number}`, head: { ref: `run-W1-T${number}-1792157600000`, sha: opts.head ?? HEAD },
+        updated_at: new Date().toISOString(), created_at: new Date().toISOString(),
+        body: "a filing", auto_merge: null, state: "open",
+      }));
+    }
+    if (/\/files/.test(path)) {
+      fileReads.push(path);
+      if (opts.files === undefined) throw new Error("the file read failed");
+      return opts.files;
+    }
+    if (/\/pulls\/\d+$/.test(path)) return { mergeable: true, mergeable_state: "blocked" };
+    if (/check-runs/.test(path)) {
+      return { check_runs: [{ name: "lint-plan", status: "completed", conclusion: "failure", started_at: new Date().toISOString() }] };
+    }
+    if (/\/status$/.test(path)) return { statuses: [] };
+    return [];
+  };
+}
+
 function scene(t: TestContext) {
   const ledger = writeLedger([], { scope: t });
   return {
     stateDir: ledger.dir,
+    ledgerPath: ledger.path,
     emit: (pr: number) => ledger.append([{ step: "pr.opened", pr_url: `https://github.com/o/r/pull/${pr}`, plan_only: true }]),
     forgetRows: () => writeLedger([], { dir: ledger.dir }),
     keepFiles: (paths: string[], head = HEAD) => {
@@ -42,29 +71,8 @@ function scene(t: TestContext) {
     build(opts: { files?: unknown; numbers?: number[]; missCap?: number; head?: string } = {}) {
       const events: PlanFilingClassificationEvent[] = [];
       const fileReads: string[] = [];
-      const fetch: GhApiFetcher = (args) => {
-        const path = args[args.length - 1] ?? "";
-        if (/pulls\?state=open/.test(path)) {
-          return (opts.numbers ?? [PR]).map((number) => ({
-            number, html_url: `https://github.com/o/r/pull/${number}`, head: { ref: `run-W1-T${number}-1792157600000`, sha: opts.head ?? HEAD },
-            updated_at: new Date().toISOString(), created_at: new Date().toISOString(),
-            body: "a filing", auto_merge: null, state: "open",
-          }));
-        }
-        if (/\/files/.test(path)) {
-          fileReads.push(path);
-          if (opts.files === undefined) throw new Error("the file read failed");
-          return opts.files;
-        }
-        if (/\/pulls\/\d+$/.test(path)) return { mergeable: true, mergeable_state: "blocked" };
-        if (/check-runs/.test(path)) {
-          return { check_runs: [{ name: "lint-plan", status: "completed", conclusion: "failure", started_at: new Date().toISOString() }] };
-        }
-        if (/\/status$/.test(path)) return { statuses: [] };
-        return [];
-      };
       const views = buildOpenPrViews("o", "r", ledger.path, {
-        fetch,
+        fetch: restAnswers(opts, fileReads),
         requiredContexts: () => ["lint-plan"],
         readCiGateRequired: () => ["lint-plan"],
         readMainPlan: () => ({ tasks: [], byId: new Map() }),
@@ -112,6 +120,10 @@ test("W1-T10334: an unreadable read keeps a head proven plan-only", async (t) =>
   assert.equal(planOnlyRunBranchReceipts([proven.view]).length, 1);
   assert.deepEqual(planOnlyRunBranchReceipts([view]), [], "a carried classification releases no run branch");
   assert.deepEqual(events, [{ prNumber: PR, headSha: HEAD, source: "carried-from-github-files" }]);
+
+  const producer = tickRead(t, board.ledgerPath);
+  assert.deepEqual((await producer.read({})).map((served) => served.isPlanFiling), [true]);
+  assert.deepEqual(producer.rows, [classifiedRow("carried-from-github-files")], "the read plane records the carry");
 });
 
 test("W1-T10334: an unreadable read of an unproven head is still not a plan filing", async (t) => {
@@ -178,6 +190,55 @@ test("W1-T10334: the ledger row names a carried classification apart from a prov
   assert.deepEqual(rows, ["github-files", "carried-from-github-files"].map((classification_source) =>
     ({ step: "sweep.plan_filing_classified", pr_number: PR, head_sha: HEAD, classification_source })));
 });
+
+test("W1-T10334: the tick read producer logs each change of head or source once", async (t) => {
+  const board = scene(t);
+  board.build({ files: FILING });
+  const { read, rows } = tickRead(t, board.ledgerPath);
+
+  await read({});
+  await read({});
+  assert.deepEqual(rows, [classifiedRow("carried-from-github-files")], "an unchanged classification writes no second row");
+
+  await read({ head: OLDER_HEAD });
+  await read({ head: OLDER_HEAD, files: FILING });
+  assert.deepEqual(rows.slice(1), [classifiedRow("unreadable", OLDER_HEAD), classifiedRow("github-files", OLDER_HEAD)]);
+});
+
+const classifiedRow = (classification_source: string, head_sha = HEAD) =>
+  ({ step: "sweep.plan_filing_classified", pr_number: PR, head_sha, classification_source });
+
+/** The producer as the read plane runs it: its own empty file store, its own log, and no classification callback. */
+function tickRead(t: TestContext, ledgerPath: string) {
+  const root = makeTempDir("t10334-tick-read");
+  const shim = ghShim([{ when: "", stdout: "[]" }], { kind: "t10334-tick-read" });
+  const path = process.env.PATH;
+  process.env.PATH = `${shim.dir}:${path}`;
+  t.after(() => {
+    process.env.PATH = path;
+    rmSync(shim.dir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  });
+  const gh: { files?: unknown; head?: string } = {};
+  const answer: GhApiFetcher = (args) => restAnswers(gh)(args);
+  const rows: Array<Record<string, unknown>> = [];
+  const produce = createTickReadProducer(
+    { owner: "o", repo: "r", config: { root, claudeBin: process.execPath } as never, ledgerPath, checkoutRoot: root },
+    {
+      pacer: createGhCallPacer({ minGapMs: 0 }), fetch: answer, fetchAsync: async (args) => answer(args),
+      headReads: { lsRemoteHeads: async () => new Set([HEAD, OLDER_HEAD]), recheckMs: 600_000, holdsDrainLock: () => true },
+      changedFilesFetch: async () => [], commitTrailerIndex: () => new Map(), evidenceRootFor: () => undefined,
+      issues: { create: () => assert.fail("a read opens no issue"), listOpen: () => [] },
+      viewsDeps: { requiredContexts: () => ["lint-plan"], readCiGateRequired: () => ["lint-plan"], fetchCiFailureEvidence: () => [] },
+      log: (step, extra) => { if (step === "sweep.plan_filing_classified") rows.push({ step, ...extra }); },
+    },
+  );
+  const read = async (next: typeof gh) => {
+    Object.assign(gh, { files: undefined, head: HEAD }, next);
+    return (await produce({ plan: { tasks: [], byId: new Map() } as never })).openPrViews;
+  };
+  return { read, rows };
+}
 
 test("W1-T10334: a complete read decides by itself whatever was proven before", () => {
   const code = { state: "complete", paths: ["src/lib/a.ts"], cache: "miss" } as const;

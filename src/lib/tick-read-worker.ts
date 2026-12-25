@@ -283,6 +283,13 @@ export function createTickReadProducer(options: TickReadOptions, io: {
   let openFiles = files;
   const filingFiles = loadPlanFilingFileCache(join(config.root, "state"));
   const stageReuse = createOpenPrStageReuse();
+  // W1-T10334: this producer outlives its generations, so each PR writes a row only when its head or source changes.
+  const recordedPlanFilings = new Map<number, string>();
+  const onPlanFilingClassification = ({ prNumber, headSha, source }: PlanFilingClassificationEvent) => {
+    if (recordedPlanFilings.get(prNumber) === `${headSha} ${source}`) return;
+    recordedPlanFilings.set(prNumber, `${headSha} ${source}`);
+    log("sweep.plan_filing_classified", { pr_number: prNumber, head_sha: headSha, classification_source: source });
+  };
   const headReadSweeper = createHeadReadSweeper();
   const headReadGate = headReadSweeper.gate;
   if (filingFiles.unreadable !== undefined) log("plan_filing_files.store_unreadable", { reason: filingFiles.unreadable });
@@ -414,7 +421,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
         postFixCiFailuresByPr: new Map<number, CiFailure[] | undefined>(), closedPrs: [], escalationIntake: undefined };
     }
     const openPrViews = openPrRows ? await buildOpenPrViewsAsync(owner, repo, ledgerPath, {
-      ciGateSource, log, ...io.viewsDeps, fetchAsync, pacer, planFilingFileCache: filingFiles, openPrRows, stageReuse,
+      ciGateSource, log, onPlanFilingClassification, ...io.viewsDeps, fetchAsync, pacer, planFilingFileCache: filingFiles, openPrRows, stageReuse,
       readMainPlan: () => plan, isMerged: (task) => projection.get(task.id)?.merged ?? false,
     }) : [];
     if (openPrRows) {
