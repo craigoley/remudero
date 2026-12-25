@@ -17,7 +17,7 @@ const DAY = 86_400_000;
 const MIB = 1024 * 1024;
 const FIRST = Date.UTC(2026, 11, 1);
 /** One day of the fleet, in MiB of one process. */
-interface Day { closed?: number; other?: number; unnamed?: number; waitHeap?: number; waitAdded?: number; builds?: number; sha?: string; free?: number }
+interface Day { closed?: number; other?: number; unnamed?: number; waitHeap?: number; waitAdded?: number; builds?: number; sha?: string; free?: number; buffers?: number }
 
 function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
   const stateDir = mkdtempSync(join(tmpdir(), "rmd-memory-waste-"));
@@ -46,12 +46,13 @@ function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
   const addDay = (day: Day = {}): void => {
     const start = FIRST + days * DAY;
     const row = (minute: number, step: string, fields: Row): void => void rows.push({ ts: new Date(start + minute * 60_000).toISOString(), step, ...fields });
-    const { closed = 20, other = 10, unnamed = 30, waitHeap = 5, waitAdded = 1, builds = 24, sha = `sha${days}`, free = 7000 } = day;
+    const { closed = 20, other = 10, unnamed = 30, waitHeap = 5, waitAdded = 1, builds = 24, sha = `sha${days}`, free = 7000, buffers } = day;
     for (let i = 0; i < 24; i++) {
       const uptime = i % 4 === 0 ? 300 : 7200; // One reading in four comes from a young daemon, which holds little.
       const holders = [{ name: "board-snapshot.closed", bytes: closed * MIB }, { name: "plan-copies", bytes: other * MIB }];
       const live = (closed + other + unnamed) * MIB;
-      row(i * 60, "daemon.memory", { boot_head_sha: sha, uptime_s: uptime, live_after_gc_bytes: uptime < 1800 ? MIB : live, unattributed_live_bytes: unnamed * MIB, holders: uptime < 1800 ? [] : holders });
+      row(i * 60, "daemon.memory", { boot_head_sha: sha, uptime_s: uptime, live_after_gc_bytes: uptime < 1800 ? MIB : live, unattributed_live_bytes: unnamed * MIB,
+        ...(buffers === undefined ? {} : { array_buffers_bytes: buffers * MIB, external_bytes: (buffers + 5) * MIB }), holders: uptime < 1800 ? [] : holders });
       for (const minute of [1, 2]) row(i * 60 + minute, "daemon.alive", { worker_heaps: { threads: [{ role: "board-reader", state: "fresh", used_heap_bytes: 4 * MIB }, { role: "board-reader", state: "stale", used_heap_bytes: 3 * MIB },
         { role: "unmapped", site: "x:y", state: "fresh", used_heap_bytes: MIB }, { role: "board-reader", state: "exited", used_heap_bytes: 90 * MIB }] } });
       row(i * 60 + 1, "host_memory.shared", { measured_mib: i === 5 ? free - 4000 : free });
@@ -138,6 +139,15 @@ test("W1-T18929: the part that costs the host most is filed though it never grew
   await f.next({ closed: 226, waitAdded: 2, builds: 48 });
   assert.deepEqual(f.steps("memory_waste.checked").map((e) => [e.verdict, e.after_bytes]), [["saved", 2 * MIB]]);
   assert.deepEqual([f.filed.length, f.filed[1]!.part], [2, "board-snapshot.closed"]);
+});
+
+test("W1-T18929: memory V8 counts outside the heap is a part too, and its task says where to look", async (t) => {
+  const f = fleet(t);
+  await f.next({ buffers: 94 });
+  await f.next({ buffers: 94 });
+  assert.equal((f.steps("memory_waste.day")[0]!.kinds as Record<string, { parts: Row }>).daemon!.parts["other memory outside the heap"], 5 * MIB);
+  assert.deepEqual([f.filed[0]!.part, f.filed[0]!.bytes], ["buffers outside the heap", 94 * MIB]);
+  assert.match(String(memoryShard(f.filed[0]!, REPO_ROOT).record("W1-T1", "2026-12-25").design), /heap census and the heap profile do not show it/);
 });
 
 test("W1-T18929: a part with a share nothing names counts as a holder, and an accepted part does not", async (t) => {
