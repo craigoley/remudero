@@ -655,6 +655,8 @@ export interface RunTaskCommandHost {
     assignmentId?: string;
     /** W1-T14420: the PR's own anchored Remudero-Task id (or its reader, called only when a message is built). */
     prTaskId?: string | (() => Promise<string | undefined>);
+    /** W1-T18858: the task this build is for. Its commit carries the trailer from the start, so that no later amend makes a new head. */
+    buildTaskId?: string;
     requireMergeHead?: boolean;
     log: (step: string, extra?: Record<string, unknown>) => void;
     say: (msg: string) => void;
@@ -3475,6 +3477,7 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
       worktreePath: cwd,
       declaredPaths: [...(task.files ?? []), ...refusal.offeredBaselines, ...catalogFiles],
       acceptance: task.acceptance,
+      buildTaskId: task.id,
       assignmentId: result.selectionAssignmentId,
       log,
       say: input.say,
@@ -3906,6 +3909,7 @@ async function resumeForMissingCommitLine(
     worktreePath: string;
     declaredPaths: readonly string[];
     acceptance?: readonly AcceptanceCriterion[];
+    buildTaskId?: string;
     /** W1-T4614: the ORIGINAL worker's assignment — it did the edits; the resume only supplies the line. */
     assignmentId?: string;
     log: (step: string, extra?: Record<string, unknown>) => void;
@@ -3970,6 +3974,7 @@ async function resumeForMissingCommitLine(
       acceptance: input.acceptance,
       subjectSource: derivedCommit ? "harness-derived" : "re-asked",
       derivedCommit,
+      buildTaskId: input.buildTaskId,
       assignmentId: input.assignmentId,
       log: input.log,
       say: input.say,
@@ -6996,6 +7001,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         worktreePath,
         declaredPaths: task.files ?? [],
         acceptance: task.acceptance,
+        buildTaskId: task.id,
         assignmentId: impl.selectionAssignmentId,
         leftEdits: () => worktreeHasUncommittedChanges(worktreePath),
         log,
@@ -7018,6 +7024,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         worktreePath,
         declaredPaths: task.files ?? [],
         acceptance: task.acceptance,
+        buildTaskId: task.id,
         assignmentId: impl.selectionAssignmentId,
         log,
         say,
@@ -7067,6 +7074,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         declaredPaths: task.files ?? [],
         acceptance: task.acceptance,
         admittedTestPaths: [...harnessAdmittedTestPaths],
+        buildTaskId: task.id,
         assignmentId: impl.selectionAssignmentId,
         log,
         say,

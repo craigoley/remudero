@@ -776,7 +776,9 @@ function* pushGateKeySteps(gate: PrePushGate, read: (args: string[]) => string |
   const [localRef = "", localSha = "", remoteRef = "", remoteSha = ""] = gate.input.trim().split(" ");
   try {
     if (String(yield* step(() => read(["status", "--porcelain", "--untracked-files=all"]))).trim() !== "") return { unkeyed: "the worktree is dirty" };
-    const [tree = "", head = "", base = ""] = String(yield* step(() => read(["rev-parse", "HEAD^{tree}", "HEAD", "origin/main"]))).trim().split("\n");
+    const [tree = "", head = ""] = String(yield* step(() => read(["rev-parse", "HEAD^{tree}", "HEAD"]))).trim().split("\n");
+    // W1-T18858: every check compares with the merge base, never with main's tip, so main moving on alone voids no pass.
+    const base = String(yield* step(() => read(["merge-base", "origin/main", "HEAD"]))).trim();
     return { key: { tree, head, base, localRef, localSha, remoteRef, remoteSha, recipe } };
   } catch (error) {
     return { unkeyed: `the key is unreadable: ${String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 120)}` };
