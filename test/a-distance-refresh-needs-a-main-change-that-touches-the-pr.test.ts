@@ -199,7 +199,8 @@ test("unit test: the sweep pass hands its own main-tip sha to the behind-main re
     (step, extra) => logged.push([step, extra]),
     (argv: string[]) => { fallback.push(argv[1]!); return { ahead_by: 0 }; });
   assert.deepEqual(fallback, ["repos/o/r/compare/head5022...main"]);
-  assert.equal(logged[0]?.[0], "sweep.behind_main.main_tip_unreadable");
+  assert.equal(logged[0]?.[0], "sweep_light.main_tip_unreadable");
+  assert.equal(logged[0]?.[1]?.read, "behind_main");
   assert.match(String(logged[0]?.[1]?.error), /boom/);
 });
 
