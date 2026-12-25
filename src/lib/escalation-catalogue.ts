@@ -2,7 +2,7 @@ import { DISK_FAIL_BYTES, DISK_WARN_BYTES, humanBytes } from "./doctor.js";
 import type { DispatchFilterReason, IdleReasonBucket } from "./drain.js";
 import { ghRateLimitWindow, type GhRateLimitProvenance } from "./daemon-health.js";
 import { quantileOf } from "./daemon-memory-policy.js";
-import { ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecords, rotationStampIso } from "./ledger-union.js";
 import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, issueGatewayUnfiled, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
 import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./ledger.js";
 import type { ReplayStranded } from "./inbox-replay.js";
@@ -11,6 +11,7 @@ import { DEFAULT_MAX_TASK_LIFETIME_DISPATCHES, readLedgerLines } from "./status.
 import type { EscalationTriageSlice, OpenPrView, PostReviewStallVerdict } from "./sweep.js";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
 import { readFile, readlink } from "node:fs/promises";
 import { execFileRouted } from "./spawn-helper.js";
 import { readReviewHostObservation } from "./review-capacity.js";
@@ -1820,6 +1821,26 @@ export function createHostHeadroomPage(
     return read.rows;
   };
 
+  /** The live file is read without yielding, so a page is filed on the tick that judged it. Archives are opened only
+   *  when the ledger rotated during the hold; the read is bounded by the hold's start, and is not the history port. */
+  const runStartsSince = async (since: number): Promise<readonly HeadroomRow[]> => {
+    const sinceIso = clockFromMillisFn(() => since).iso();
+    if (readdirSync(stateDir).some(name => (rotationStampIso(name) ?? "") >= sinceIso)) {
+      const read = await ledgerRowsFor(stateDir, { since: sinceIso, steps: ["run.start"] }, { refuseIncomplete: true });
+      if (!read.ok) throw new Error(`${read.unread.length} ledger source(s) unread`);
+      return read.rows;
+    }
+    return readFileSync(ctx.ledgerPath, "utf8").split("\n").flatMap(line => {
+      if (!line.includes('"run.start"')) return [];
+      try {
+        return [JSON.parse(line) as HeadroomRow];
+      } catch (error) {
+        void error; // deliberate: a torn line is no row, so it is no evidence of a start.
+        return [];
+      }
+    });
+  };
+
   /** The page's own steps first: the older ones are 30 days of the ledger's commonest rows, and only stand in for holds
    *  the page has not recorded. Nothing is applied until every read has answered. */
   const loadHistory = async (now: number): Promise<HeadroomHistoryRead> => {
@@ -1880,6 +1901,21 @@ export function createHostHeadroomPage(
   const deliver = async (at: number, observation: HostHeadroomObservation,
     hold: { since: number; duration: number; bound: number; samples: number; learned: boolean }): Promise<void> => {
     const { since, duration, bound, samples, learned } = hold;
+    // W1-T18728: the live-ledger scan runs only between passes and can miss a start, so a page first asks every source.
+    let unverified = "";
+    try {
+      const rows = await runStartsSince(since);
+      const start = firstHeadroomStart(rows.filter(row => headroomAt(row) <= at), repo, since);
+      if (start !== undefined) {
+        if (episode !== undefined && episode.since < headroomAt(start)) episode = undefined;
+        recordRecovery(since, start);
+        return;
+      }
+    } catch (error) {
+      // An unreadable ledger is no evidence of a start: the page is still filed and says what was not checked.
+      const reason = error instanceof Error ? error.message : String(error);
+      unverified = ` Build starts since the hold began could not be verified (${reason}).`;
+    }
     const host = (ports.readHost ?? readReviewHostObservation)();
     const value = (reading: number | undefined): string => reading === undefined ? "unavailable" : String(reading);
     const minutes = (ms: number): string => `${Number((ms / 60_000).toFixed(2))} min`;
@@ -1900,7 +1936,7 @@ export function createHostHeadroomPage(
       detail: `${observation.reason} has held all ${observation.freeLanes} free lanes for ${minutes(duration)} with ` +
         `${observation.dispatchable} dispatchable task(s) waiting. Bound ${minutes(bound)} (${learned
           ? `p90 of ${samples} holds that ended with a build start over the last 30 days`
-          : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).\n\n` +
+          : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).${unverified}\n\n` +
         `Admission evidence: ${JSON.stringify(observation.evidence)}.\n` +
         `Host load (1 min) ${value(host.hostLoad1)} on ${value(host.hostCpuCount)} CPUs. ` +
         `CPU PSI avg10 some ${value(host.cpuPsiSomeAvg10Pct)}%, full ${value(host.cpuPsiFullAvg10Pct)}%. ` +
