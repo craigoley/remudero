@@ -787,6 +787,11 @@ export interface LedgerUnionStreamIO {
   readFileSync?: (path: string) => Buffer;
 }
 
+/** W1-T18832: V8 refuses a Set's or Map's 16,777,217th entry with this RangeError. */
+export function isCollectionLimit(error: unknown): boolean {
+  return error instanceof RangeError && (error.message === "Set maximum size exceeded" || error.message === "Map maximum size exceeded");
+}
+
 const realLedgerUnionStreamIO: LedgerUnionStreamIO = {
   readdirSync: (dir) => nodeReaddirSync(dir),
   existsSync: (path) => nodeExistsSync(path),
@@ -1011,6 +1016,8 @@ export async function* openLedgerUnion(
     } catch (error) {
       if (exact?.isError(error)) throw error;
       if (opts.signal?.aborted) throw opts.signal.reason ?? error;
+      // W1-T18832: a full Set or Map is the reader's limit, not this file's fault; every later file would fail the same way.
+      if (isCollectionLimit(error)) throw error;
       // deliberate: an unreadable file costs that file, not the stream; resolveLedgerUnion refuses for audits.
       archiveUnread = true;
     } finally {
