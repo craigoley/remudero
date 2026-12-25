@@ -1,0 +1,16 @@
+# P96 — minted by R135 (RETRO-1798164485025). Highest prior id was P95 across the records and the MASTER-PLAN index.
+# An operator retirement that names no `superseded_by` holds no origin, so the filing gardener files the declined work again.
+# `retirementHoldsOrigin` (src/lib/plan.ts) returns true only when `retirement` AND `superseded_by` are set and the
+# successor has not landed; `gate-gardener.ts` uses it to decide which `comment-compression:` origins stay held.
+# W1-T10974 (`comment-compression:src/lib/deployer.ts`) was retired by operator ruling with no successor, so its origin
+# was free; the gardener re-filed the same work as W1-T18646, which merged as #23866 at $3.633 notional, the costliest
+# ship of R135's window. W1-T18646's own recon asked the operator to confirm or withdraw it before dispatch, and asked
+# whether the six other files retired together in #20082 have been re-filed the same way.
+# Distinct from P59 (this file deleting a class deletes its only count) and P46 (premises rot between filing and dispatch).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P96
+title: 'An operator retirement without superseded_by holds no origin, so a gardener files the declined work again'
+status: open
+falsifier: 'grep: operatorRetirementHoldsOrigin in src/lib/plan.ts'
+source: 'R135 mint; DEBT (26)'
