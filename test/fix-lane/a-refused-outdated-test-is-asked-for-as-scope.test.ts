@@ -14,6 +14,7 @@ const kept = "src/kept.ts";
 const caller = "src/caller.ts";
 const outdated = "test/outdated.test.ts";
 const other = "test/other.test.ts";
+const added = "test/added.test.ts";
 const branch = `run-${taskId}-1791469669000`;
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 type Row = Record<string, unknown> & { step: string };
@@ -38,7 +39,7 @@ function writer(files: readonly string[]) {
 
 /** One fix round on a head whose review refused `refused` as undeclared; the worker answers with `reports`. */
 async function round(t: TestContext, over: { reports: string[]; refused?: string[]; gateRefused?: string[]; files?: string[];
-  edits?: string[]; ledger?: Row[]; ports?: ReturnType<typeof writer> }) {
+  edits?: string[]; ledger?: Row[]; noMain?: true; ports?: ReturnType<typeof writer> }) {
   const files = over.files ?? [kept];
   const ports = over.ports ?? writer(files);
   const repo = gitRepo({ scope: t, kind: "refused-test-scope" });
@@ -55,9 +56,11 @@ async function round(t: TestContext, over: { reports: string[]; refused?: string
   repo.git("commit", "-qm", "seed");
   repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
   put(kept, "export const value = 2;\n");
-  put(outdated, "import { test } from 'node:test';\ntest('new', () => {});\n");
-  repo.git("commit", "-qam", "the build edits an older test");
+  for (const path of [outdated, added]) put(path, "import { test } from 'node:test';\ntest('new', () => {});\n");
+  repo.git("add", "-A");
+  repo.git("commit", "-qm", "the build edits an older test");
   const headSha = repo.git("rev-parse", "HEAD");
+  if (over.noMain) repo.git("update-ref", "-d", "refs/remotes/origin/main");
   mkdirSync(join(repo.dir, ".git", "state"));
   const rows: Row[] = (over.ledger ?? []).map((row) => ({ head_sha: headSha, ...row }));
   const prompts: string[] = [];
@@ -122,9 +125,9 @@ test("W1-T19002 criterion 2: a test no refusal named is never asked for as scope
   assert.equal(unnamed.amendments.at(-1)?.reason, "test-path");
   assert.deepEqual(unnamed.ports.files(), []);
   const declared = await round(t, { refused: [outdated], files: [kept, outdated], reports: ["FIX_OUTCOME: NEEDS_DESIGN stop"] });
-  assert.doesNotMatch(declared.prompts[0]!, /Test files refused as outside/, "a test the contract now declares is no longer refused");
+  assert.doesNotMatch(declared.prompts[0]!, /test files refused as outside/, "a test the contract now declares is no longer refused");
   const undeclared = await round(t, { refused: [outdated], files: [], reports: ["FIX_OUTCOME: NEEDS_DESIGN stop"] });
-  assert.doesNotMatch(undeclared.prompts[0]!, /Test files refused as outside/, "a task without files has no scope to amend");
+  assert.doesNotMatch(undeclared.prompts[0]!, /test files refused as outside/, "a task without files has no scope to amend");
 
   const request = { taskId, prNumber: 7, prUrl: "https://github.com/acme/remudero/pull/7", headSha: "head", headRef: branch };
   const ask = (path: string, extra: Record<string, unknown>) => {
@@ -141,13 +144,13 @@ test("W1-T19002 criterion 2: a test no refusal named is never asked for as scope
 
 test("W1-T19002 criterion 3: the round is told to keep every assertion that still applies or restore the test", async (t) => {
   const f = await round(t, { refused: [outdated, caller], reports: ["FIX_OUTCOME: NEEDS_DESIGN stop"] });
-  const note = f.prompts[0]!.split("\n").find((line) => line.includes("Test files refused as outside")) ?? "";
+  const note = f.prompts[0]!.split("\n").find((line) => line.includes("test files refused as outside")) ?? "";
   assert.match(note, new RegExp(`declared files: ${outdated}\\.`), "only the test files are named");
   assert.match(note, /keep every assertion that still applies/);
   assert.match(note, /otherwise restore its merge-base content/);
   assert.match(note, /FIX_OUTCOME: NEEDS_SCOPE/);
   const plain = await round(t, { reports: ["FIX_OUTCOME: NEEDS_DESIGN stop"] });
-  assert.doesNotMatch(plain.prompts[0]!, /Test files refused as outside/);
+  assert.doesNotMatch(plain.prompts[0]!, /test files refused as outside/);
 });
 
 test("W1-T19002 criterion 4: a later round takes the merged amendment without asking again", async (t) => {
@@ -160,4 +163,17 @@ test("W1-T19002 criterion 4: a later round takes the merged amendment without as
   assert.deepEqual(waiting.amendments.slice(1).map((r) => [r.outcome, r.reason]), [["resumed", undefined]]);
   assert.equal(waiting.prompts.length, 0, "no worker runs while the amendment waits");
   assert.equal(ports.files().length, 1, "and no second amendment opens");
+});
+
+test("W1-T19002 criterion 5: a refused test that is new on the head stays refused", async (t) => {
+  const stop = ["FIX_OUTCOME: NEEDS_DESIGN stop"];
+  const asked = `FIX_OUTCOME: NEEDS_SCOPE ${added}`;
+  const f = await round(t, { refused: [added], reports: [asked, asked] });
+  assert.equal(f.amendments[0]?.outcome, "tests-admitted", "handled exactly as before the trial");
+  assert.equal(f.amendments.at(-1)?.reason, "test-path");
+  assert.deepEqual(f.ports.files(), []);
+  const both = await round(t, { refused: [outdated, added], reports: stop });
+  assert.match(both.prompts[0]!, new RegExp(`declared files: ${outdated}\\.`), "only the test main holds is named");
+  const unread = await round(t, { refused: [outdated], noMain: true, reports: stop });
+  assert.doesNotMatch(unread.prompts[0]!, /test files refused as outside/, "an unread main admits nothing");
 });

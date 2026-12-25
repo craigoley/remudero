@@ -3676,12 +3676,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let untouchedInstrumentNote: string | undefined;
   const roundDeclaredFiles = () => scopeCorrection
     ? [...new Set([...(opts.task.files ?? []), ...scopeCorrection.paths])] : opts.task.files;
+  // W1-T19002: the trial covers tests main already holds. An unread main proves nothing, so its tests stay refused.
+  const testsOnMain = (paths: string[]): string[] => {
+    const listed = host.hostWorktreeGitResult(opts.worktreePath, ["ls-tree", "-rz", "--name-only", "refs/remotes/origin/main", "--", ...paths]);
+    const held = listed.status === 0 ? String(listed.stdout).split("\0") : [];
+    return paths.filter((path) => held.includes(path));
+  };
   // W1-T19002: read at each use, since the review and the red checks move with every push. A task that declares no
   // files has no scope to amend.
   const refusedTests = (): string[] => (opts.task.files ?? []).length === 0 ? [] : scopeRefusedTestPaths([
     ...review.criteria.filter((c) => !c.met && c.reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`)).flatMap((c) => mergeBaseScopeQuotedPaths(c.reason)),
     ...gateScopeExceededPaths({ ciFailures: currentCiFailures }),
-  ], (paths) => changedPathsOutsideDeclaredFiles(paths, roundDeclaredFiles()));
+  ], (paths) => changedPathsOutsideDeclaredFiles(paths, roundDeclaredFiles()), testsOnMain);
   const branchClaimLost = (): FixRungOutcome | undefined => {
     const reason = deps.branchClaim?.reacquire();
     if (reason === undefined) return undefined;
