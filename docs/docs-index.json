@@ -1706,6 +1706,12 @@
       "grepHint": "W1-T13561 task record"
     },
     {
+      "path": "docs/recon/absent-task-record-pattern.md",
+      "title": "Absent task record: how it is rendered, ledgered and delivered",
+      "summary": "Read at HEAD 404248d0e4. Line numbers are from this worktree and drift; the task text cited",
+      "grepHint": "Absent task record: how it is rendered, ledgered and delivered"
+    },
+    {
       "path": "docs/recon/cash-gpt-6-2-sol-bakeoff.md",
       "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
       "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
