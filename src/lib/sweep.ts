@@ -4675,9 +4675,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
         };
         // W1-T18279: a proof re-check is offered too, with its mode and the view its runner reads.
-        const hosted = mode.kind === "full-review" ? await installedWorkHost?.spawnReview(ask)
+        const hosted = await whileReviewStartWaits(pr, async () => mode.kind === "full-review" ? await installedWorkHost?.spawnReview(ask)
           : mode.kind === "discriminate-only" && deps.reviewReuseRunner
-            ? await installedWorkHost?.spawnRecheck?.({ ...ask, recheck: { mode, pr } }) : undefined;
+            ? await installedWorkHost?.spawnRecheck?.({ ...ask, recheck: { mode, pr } }) : undefined);
         if (hosted !== undefined) {
           // Carry the daemon's hold through child startup and settlement, including a failed child.
           const releaseHostedHead = releaseHead;
@@ -38343,6 +38343,20 @@ export async function runLightPassRefreshAdmission(
 // W1-T4732: overlapping light passes share review admissions. Reserve synchronously at selection time, before either pass can reach an asynchronous reviewer.
 let lightPassSpawningReservations = 0;
 const lightPassReservedHeads = new Set<string>();
+/** W1-T18804: heads whose chosen review waits for its child to start (for memory, 20 min on core #23846, 2026-12-25). No
+ *  reviewer has read such a head, so a pass another reviewer posts meanwhile is recorded, though the head is reserved. */
+const reviewStartsWaiting = new Map<string, number>();
+async function whileReviewStartWaits<T>(pr: OpenPrView, start: () => Promise<T>): Promise<T> {
+  const key = lightPassHeadKey(pr);
+  reviewStartsWaiting.set(key, (reviewStartsWaiting.get(key) ?? 0) + 1);
+  try {
+    return await start();
+  } finally {
+    const left = reviewStartsWaiting.get(key)! - 1;
+    if (left > 0) reviewStartsWaiting.set(key, left);
+    else reviewStartsWaiting.delete(key);
+  }
+}
 // W1-T16878: the reservations above made with no flow plan whose review has not yet passed its start check, keyed by
 // head. Each holds a token, so only its own reservation clears it. They hold no CPU slot until their start.
 const lightPassUnstartedReviews = new Map<string, symbol>();
@@ -39287,7 +39301,8 @@ async function runSweepLightPassCore(
   let adopted = false;
   for (const pr of deps.dryRun ? [] : openPrs) {
     const { disposition } = deriveDisposition(pr, policy, now);
-    if (!isReviewLaneDisposition(disposition) || lightPassReservedHeads.has(lightPassHeadKey(pr))) continue;
+    const key = lightPassHeadKey(pr);
+    if (!isReviewLaneDisposition(disposition) || (lightPassReservedHeads.has(key) && !reviewStartsWaiting.has(key))) continue;
     if (await adoptPostedReview(pr, reviewDispatchModeFor(pr, disposition),
       selectionPrior.reviewHostGapRefusals.has(reviewOutcomeKeyForPr(pr)), deps, selectionLedgerLines, true) !== undefined) adopted = true;
   }
