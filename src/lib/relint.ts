@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 import { loadPlanKeepingUnseenDependencies, parseTasksFromYaml } from "./plan.js";
-import { lintTask, promoteIntroducedPlanOnlyDiagnostics, type LintOpts } from "./task-linter.js";
+import { lintTask, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts } from "./task-linter.js";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
 
 /**
@@ -184,6 +184,7 @@ export function lintFiledTasks(
       const filed = FILED_SHARD_PROMOTED_CHECKS.has(v.check) ? promoted[i]! : v;
       if (filed.severity === "block") out.push(filed);
     });
+    out.push(...planGateProofViolations(task)); // W1-T18828
   }
   return out;
 }

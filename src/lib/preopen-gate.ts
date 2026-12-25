@@ -43,7 +43,7 @@ import { TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { parseGateSandboxMeasurement, type GateSandboxMeasurement } from "./gate-sandbox-metrics.js";
 import { spoolEscalation, withdrawSpooledEscalation } from "./host-escalation-spool.js";
-import { preopenGateHealth, type PreopenGateHealth } from "./preopen-gate-health.js";
+import { hostedGateStanding, preopenGateHealth, type HostedGateStanding, type PreopenGateHealth } from "./preopen-gate-health.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle } from "./inflight-lock.js";
 import { producerAudit, producerAuditLedgerField, PRODUCER_AUDIT_METHOD, type ProducerAudit } from "./producer-audit.js";
 import { hostedGateLedgerFields, startHostedGate, type HostedGate, type HostedGateFiles, type HostedGateRecord, type HostedGateRun, type HostedGateVerdict } from "./preopen-gate-hosted.js";
@@ -144,7 +144,7 @@ export type PreopenGateResult = (
 ) & { sandboxMetrics?: GateSandboxMeasurement; containment?: GateContainmentMode; backstopMs?: number; backstopBasis?: PreopenGateHealth["backstopBasis"]; canary?: boolean; light?: LightGateShadow; gateMode?: "light";
   /** W1-T17901: what the gate was in and what it waited for, from its step log. */
   progress?: GateProgress;
-  /** W1-T17962: the same gate's answer from GitHub's runner, recorded beside this one; it never changes the kind or the steps. */
+  /** W1-T17962: the same gate's answer from GitHub's runner. W1-T18857: `decidedBy` says whether this result is that answer. */
   hosted?: HostedGateRecord;
   /** W1-T11257: the shadow producer audit of a measured tree; it never changes the kind or the steps. */
   producerAudit?: ProducerAudit };
@@ -268,6 +268,10 @@ export interface PreopenGateOptions {
   auditProducers?: (cwd: string) => Promise<ProducerAudit>;
   /** W1-T17962: where this build's hosted run goes, or undefined for a build that has none. Absent: no build has one. */
   hosted?: (cwd: string) => Promise<HostedGateRun | undefined>;
+  /** W1-T18857: when a build waiting for its hosted answer asks for it; default the hosted gate's own times. */
+  hostedLooks?: { firstLookMs: number; lookEveryMs: number };
+  /** Where {@link PREOPEN_GATE_MODE_ENV} is read when the hosted answer could decide; default this process's own. */
+  env?: NodeJS.ProcessEnv;
 }
 
 /** W1-T11257: run the shadow producer audit, recording a throw as unaudited; undefined when no audit applies. */
@@ -845,9 +849,10 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
   const startedAt = now();
   let health: PreopenGateHealth;
   let lease: InflightLockHandle | undefined;
+  let rows: readonly Record<string, unknown>[] = [];
   try {
     const stateDir = deps.history?.stateDir;
-    const rows = deps.history?.readRows() ?? [];
+    rows = deps.history?.readRows() ?? [];
     health = preopenGateHealth(rows, startedAt);
     if (health.state === "unhealthy" && stateDir) {
       try {
@@ -865,8 +870,10 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
   try {
     // A gate with no hosted run starts its child at once, as it always did.
     beside = deps.hosted ? await startHostedBeside(worktreePath, deps.hosted, deps, clock) : undefined;
-    const measured = await measurePreopenGate(worktreePath, deps, health.backstopMs, beside ? now() : startedAt, beside);
-    const result = beside ? { ...measured, hosted: { ...await beside.gate.finish(), hostResult: beside.hostResult } } : measured;
+    const asked = now();
+    const decision = beside ? await decideByHosted(beside, health.state === "unhealthy" ? "the host's gate is on trial" : hostedGateStanding(rows, asked), deps) : undefined;
+    const measured = await measurePreopenGate(worktreePath, deps, health.backstopMs, decision?.run ? asked : beside ? now() : startedAt, beside, decision?.run);
+    const result = beside ? { ...measured, hosted: { ...await beside.gate.finish(), hostResult: beside.hostResult, ...decision?.record } } : measured;
     // An injected runner without history owns its deadline; do not claim a bound it did not use.
     if (deps.runGate && !deps.history) return result;
     return { ...result, backstopMs: health.backstopMs, backstopBasis: health.backstopBasis, canary: lease !== undefined };
@@ -880,12 +887,39 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
 /** W1-T17962: the hosted run of one gate, the pre-push answer it waited for, and the host's own fast-gate result. */
 interface HostedBeside { gate: HostedGate; prePush?: { asked: PushGateOutcome; durationMs: number }; hostResult?: PreopenGateResult["kind"] }
 
+/** One head in this many is still judged by both gates, so that a hosted gate that has gone wrong is seen. */
+export const HOSTED_GATE_COMPARE_ONE_IN = 10;
+
+type HostedDecision = { run?: GateRun; record: Pick<HostedGateRecord, "decidedBy" | "hostDecides" | "waitedMs"> };
+
+/**
+ * W1-T18857: the hosted answer as the gate's own run, or why the host's gate has to run. A run that is `undefined` means it does.
+ * The answer is taken for a pass and for a failure: both went through the rules the host's light gate is judged by.
+ */
+async function decideByHosted({ gate, prePush }: HostedBeside, standing: HostedGateStanding | string, deps: PreopenGateOptions): Promise<HostedDecision> {
+  const host = (hostDecides: string, waitedMs?: number): HostedDecision =>
+    ({ record: { decidedBy: "host", hostDecides, ...(waitedMs === undefined ? {} : { waitedMs }) } });
+  if (typeof standing === "string") return host(standing);
+  if ((deps.env ?? process.env)[PREOPEN_GATE_MODE_ENV] === "full") return host(`${PREOPEN_GATE_MODE_ENV}=full asks for the full gate`);
+  if (prePush?.asked.kind !== "pass" || prePush.asked.key === undefined) return host("nothing was sent");
+  if (!standing.decides) return host(standing.reason!);
+  if (Number.parseInt(prePush.asked.key.head.slice(0, 8), 16) % HOSTED_GATE_COMPARE_ONE_IN === 0) return host("this head compares the two gates");
+  const answer = await gate.wait({ waitMs: standing.waitMs, signal: deps.signal, ...deps.hostedLooks });
+  if (deps.signal?.aborted) return { run: { exitCode: null, error: GATE_STOPPED_EARLY }, record: { waitedMs: answer.waitedMs } };
+  if (answer.verdict === undefined || answer.files === undefined) return host(`no hosted answer: ${answer.outcome}: ${answer.reason}`, answer.waitedMs);
+  if (answer.verdict.result === "unmeasured") return host(`the hosted gate measured nothing: ${answer.verdict.reason}`, answer.waitedMs);
+  return { run: hostedGateRun(answer.files), record: { decidedBy: "hosted", waitedMs: answer.waitedMs } };
+}
+
 /**
  * W1-T17962: ask the pre-push checks that guard the real push, then send the head they passed to GitHub's runner. The
  * push and the event go on beside the host's gate. Undefined for a build that has no hosted run.
  */
 async function startHostedBeside(worktreePath: string, hosted: NonNullable<PreopenGateOptions["hosted"]>, deps: PreopenGateOptions, clock: Clock): Promise<HostedBeside | undefined> {
-  const unsent = (reason: string): HostedGate => ({ finish: () => Promise.resolve({ outcome: "not_pushed", reason }) });
+  const unsent = (reason: string): HostedGate => {
+    const answer = () => Promise.resolve<HostedGateRecord>({ outcome: "not_pushed", reason });
+    return { wait: answer, finish: answer };
+  };
   try {
     const run = await hosted(worktreePath);
     if (run === undefined) return undefined;
@@ -915,17 +949,39 @@ async function unlessStopped<T>(work: () => Promise<T>, signal: AbortSignal | un
   }
 }
 
+/** A hosted run's files as the gate run they record. */
+function hostedGateRun(files: HostedGateFiles): GateRun {
+  return { exitCode: files.exitCode, gateMode: "light", summary: readGateSummary("/hosted/summary.json", 0, () => files.summary),
+    stepLog: readPreflightStepLog("steps.ndjson", () => files.stepLog ?? "") };
+}
+
+/** The fast tier's own words for a step whose script the head's package.json does not define (ci-parity.ts runPreflightFast). */
+const SCRIPT_MISSING_MARKER = "SCRIPT MISSING";
+
+/**
+ * W1-T18857: the failed steps whose script this head's package.json does not have. The hosted harness is main's newest commit, so
+ * a head that is minutes behind it can lack a check that main just got. That says nothing about the head.
+ */
+function stepsNewerThanHead(summary: string): string[] {
+  const { steps } = JSON.parse(summary) as { steps?: unknown };
+  return (Array.isArray(steps) ? steps as Array<{ name?: unknown; ok?: unknown; detail?: unknown }> : [])
+    .filter((step) => step?.ok === false && String(step.detail).includes(SCRIPT_MISSING_MARKER)).map((step) => String(step.name));
+}
+
 /** W1-T17962: a hosted run's files, judged by the rules the host's own light gate is judged by. */
 export function classifyHostedGate(files: HostedGateFiles): HostedGateVerdict {
-  const stepLog = readPreflightStepLog("steps.ndjson", () => files.stepLog ?? "");
-  const ran = classifyGateRun({ exitCode: files.exitCode, summary: readGateSummary("/hosted/summary.json", 0, () => files.summary) }, 0);
-  const verdict = lightGateVerdict(ran, deriveLightGate(stepLog, ran));
+  const run = hostedGateRun(files);
+  const ran = classifyGateRun(run, 0);
+  const newer = ran.kind === "fail" ? stepsNewerThanHead(files.summary) : [];
+  if (newer.length > 0) return { result: "unmeasured", failedSteps: [], reason: `this head does not have the script of ${newer.join(", ")}` };
+  const verdict = lightGateVerdict(ran, deriveLightGate(run.stepLog!, ran));
   return { result: verdict.kind, failedSteps: verdict.kind === "fail" ? verdict.failedSteps : [], ...(verdict.kind === "unmeasured" ? { reason: verdict.reason } : {}) };
 }
 
-async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions, backstopMs: number, startedAt: number, beside?: HostedBeside): Promise<PreopenGateResult> {
+async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions, backstopMs: number, startedAt: number, beside?: HostedBeside, given?: GateRun): Promise<PreopenGateResult> {
   const now = () => (deps.clock ?? systemClock).now();
-  const run = await (deps.runGate ?? ((cwd) => defaultRunGate(cwd, undefined, deps.log, { backstopMs, clock: deps.clock, signal: deps.signal }, { contain: deps.contain, readFile: deps.readFile })))(worktreePath);
+  // W1-T18857: a hosted answer that decides is judged below exactly as the host's own run is.
+  const run = given ?? await (deps.runGate ?? ((cwd) => defaultRunGate(cwd, undefined, deps.log, { backstopMs, clock: deps.clock, signal: deps.signal }, { contain: deps.contain, readFile: deps.readFile })))(worktreePath);
   const endedAt = now();
   // W1-T17962: one look for the hosted answer, beside the checks below. An unfinished run is not waited for.
   void beside?.gate.finish(deps.signal?.aborted);
@@ -935,7 +991,7 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
   // W1-T11818: when the child ran the light job set, that run is the gate and the step log decides whether it passed.
   const lightMode = run.gateMode === "light";
   const fast = lightMode ? lightGateVerdict(classified, derived) : classified;
-  if (beside) beside.hostResult = fast.kind;
+  if (beside && given === undefined) beside.hostResult = fast.kind;
   const light = lightMode ? lightModeShadow(derived) : derived;
   const progress = run.stepLog === undefined ? undefined : gateProgress(run.stepLog, endedAt);
   const lightShadow = <R extends PreopenGateResult>(result: R): R => (light === undefined && !lightMode && progress === undefined ? result : { ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}), ...(progress === undefined ? {} : { progress }) });
