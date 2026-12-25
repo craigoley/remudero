@@ -300,6 +300,8 @@ import {
   reviewRowNamesPr,
   reviewLaneCancellation,
   reviewLanePr,
+  priorReviewArchiveReader,
+  type PriorReviewArchiveReader,
   reviewTaskNarrative,
   REVIEW_REQUEUED_STEP,
   REVIEWER_CODE_ADVANCED,
@@ -2972,8 +2974,13 @@ let fleetStateHistoryReader: EscalationTriageHistoryReader | undefined;
 const ARM_VERDICT_HISTORY_SLICE: EscalationTriageSlice = {
   holder: "sweep.arm-verdict-history",
   steps: ["review.posted"],
-  version: "1",
+  project: projectArmVerdictRow, version: "2",
 };
+/** W1-T18941: the fields {@link postedArmFactsFromLedger} reads. OBSERVED 2026-12-25 on the core daemon: 19,299 whole
+ *  rows held 102 MiB of text for the life of the process, about 5.5 KB each. */
+function projectArmVerdictRow({ step, ts, task_id, pr_url, head_sha, capped, plan_only }: Record<string, unknown>): Record<string, unknown> {
+  return { step, ts, task_id, pr_url, head_sha, capped, plan_only };
+}
 let armVerdictHistoryReader: EscalationTriageHistoryReader | undefined;
 
 /** What one {@link readArmVerdictHistory} call found: the arm decision's union, and what the load cost. */
@@ -3006,6 +3013,61 @@ async function readArmVerdictHistory(stateDir: string): Promise<ArmVerdictHistor
     return { complete: false, lines: [], error: reason, archiveCount: 0, ms: Math.max(0, systemClock.now() - started) };
   }
 }
+/**
+ * W1-T15806: the prior-review lookup's archive read, served from each rotation's kept `review.posted` rows under the stat
+ * key the arm verdict slice keys on. A rotated file does not change, so a rotation is read once and answered from its
+ * kept rows after; a rotation whose size or mtime changed is read again before the lookup answers. The read is awaited
+ * (the memo's `load` decompresses and parses off the loop). Any rotation that cannot be kept returns `undefined`, and the
+ * lookup reads the bounded union as it did before. review.ts cannot import this file, so the lookup is handed the reader.
+ */
+export function createPriorReviewArchiveReader(
+  io: { readFile?: (path: string) => Promise<Buffer>; statSync?: typeof realLedgerFs.statSync } = {},
+): PriorReviewArchiveReader {
+  const stat = io.statSync ?? realLedgerFs.statSync;
+  const statKey = (path: string): string => rotationStatKey(stat(path));
+  // Only a row the lookup can answer from is kept: a posted row carrying its verdict.
+  const memo = createLedgerRotationMemo((rows) => rows.filter((row) => row.step === "review.posted" && Boolean(row.decision_verdict)), {
+    holder: "sweep.prior-review-rotations", durableDigest: { reducerVersion: "1" }, statKey, pattern: /review\.posted/,
+    ...(io.readFile ? { readFile: io.readFile } : {}),
+  });
+  return async (stateDir, afterRotation) => {
+    let names: string[];
+    try {
+      names = await readdir(stateDir);
+    } catch {
+      // deliberate: an unlistable state directory is answered by the union read, which reports it itself.
+      return undefined;
+    }
+    const entries = ledgerRotationEntries(names, stateDir)
+      .filter((entry) => afterRotation === undefined || basename(entry.path) > afterRotation);
+    const keys = new Map<string, string>();
+    const fresh: LedgerCorpusEntry[] = [];
+    for (const entry of entries) {
+      let key: string;
+      try {
+        key = statKey(entry.path);
+      } catch {
+        // deliberate: an unstattable rotation cannot be kept; the union read reports it unread.
+        return undefined;
+      }
+      keys.set(entry.path, key);
+      if (memo.kept(entry.path, key) === undefined) fresh.push(entry);
+    }
+    if (fresh.length > 0) await memo.load(fresh);
+    const rotations: Array<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> = [];
+    for (const entry of entries) {
+      const read = memo.kept(entry.path, keys.get(entry.path)!);
+      if (read === undefined) return undefined;
+      rotations.push({ path: entry.path, rows: read.rows });
+    }
+    return { rotations };
+  };
+}
+
+/** W1-T15806: the one reader the daemon sweep's review work shares, so a later lookup reads no rotation an earlier one read.
+ *  The review-reuse runner passes it too: a proof re-check in its own process answers from the digests kept beside the ledger. */
+export const sharedPriorReviewArchiveReader = createPriorReviewArchiveReader();
+
 // W1-T12234: one commit store for each state directory, loaded once in a daemon lifetime.
 const fleetStateCommitStores = new Map<string, FleetStateCommitStore>();
 
@@ -4724,10 +4786,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           return;
         }
         stickyRowUnwritten = writeStickyReviewerRow(pr, reviewAttemptId);
-        const exit = await reviewPhaseObserver.run(phase, async () =>
+        // W1-T15806: the review-reuse lookups under this call read their archives through the shared reader.
+        const exit = await priorReviewArchiveReader.run(sharedPriorReviewArchiveReader, () => reviewPhaseObserver.run(phase, async () =>
           mode.kind === "full-review" || !deps.reviewReuseRunner
             ? await reviewRunner(pr.prNumber, reviewPr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
-            : await deps.reviewReuseRunner(pr, mode, reviewAttemptId, phase));
+            : await deps.reviewReuseRunner(pr, mode, reviewAttemptId, phase)));
         log("sweep.post_review.done", {
           ...(postedAtMs === undefined ? {} : { post_to_settle_ms: Math.max(0, systemClock.now() - postedAtMs) }),
           pr_number: pr.prNumber,
@@ -25969,9 +26032,13 @@ export interface ReviewChildLaunch {
   acknowledge?: (outcome: PromiseSettledResult<never>) => void;
 }
 
+/** W1-T18968: a hosted fix round that would not fit once started: the refusal's words and the numbers it was made on. */
+export interface FixCapacityHold { detail: string; numbers: Readonly<Record<string, unknown>> }
+
 /** Abandoned admission refuses the dispatch; only ordinary unavailability permits an in-process fallback. */
 export type FixChildLaunch = ReviewChildLaunch | ({ abandoned: true; runId: string; waitedMs: number } &
-  ({ reason: "admission-abandoned" } | { reason: "review-in-flight"; reviewRun: string } | { reason: "review-precedence"; detail: string }));
+  ({ reason: "admission-abandoned" } | { reason: "review-in-flight"; reviewRun: string } | { reason: "review-precedence"; detail: string } |
+    ({ reason: "fix-capacity" } & FixCapacityHold)));
 
 /**
  * W1-T9114: what starts detached work as a run child in this process, installed by the daemon's composition root. Unset, every kind
@@ -26006,6 +26073,8 @@ export interface DetachedWorkHost {
     reviewInFlight?: () => string | undefined;
     /** W1-T15455: asked after child admission: why the round yields to waiting reviews, or `undefined` to start it. */
     reviewPrecedence?: () => string | undefined;
+    /** W1-T18968: asked after child admission: why the child would refuse itself on memory, or `undefined` to start it. */
+    fixCapacity?: (reservationId: string | undefined) => FixCapacityHold | undefined;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<FixChildLaunch | undefined>;
   /** Hosts the existing retro subprocess's settle when its measured drain cost moves it. */
@@ -26809,11 +26878,11 @@ export function productionFixAdmissionResidents(
   readFixMemoryCalm: () => boolean = () => productionFixMemoryCalm(),
   readChargeReleasedPids: () => ReadonlySet<number> = () => chargeReleasedFixPids(join(root, "state", "fix-admission")),
   selfPid: number = process.pid,
+  // The child's resident memory is already in the pressure reading. Its reservation cannot be another fix ahead of it.
+  ownReservationId: string | undefined = currentRunChildReservationId(),
 ): FixAdmissionResidents {
   const reading = readLedger(root);
   if (reading === undefined || reading.state === "unreadable") return undefined;
-  // The child's resident memory is already in the pressure reading. Its reservation cannot be another fix ahead of it.
-  const ownReservationId = currentRunChildReservationId();
   const live = reading.entries.filter((entry) => entry.status === "owned" && !entry.occupancyReleased &&
     (entry.workerClass === "review" || (entry.workerClass === "fix" && entry.id !== ownReservationId)));
   const residents = residentsOf(readFile, live.map((entry) => entry.path), undefined, { includeRss: true });
@@ -26915,6 +26984,46 @@ function sweepFixAdmissionReaders(
       classEstimate("fix").estimateMib, mode === "pass") : undefined),
     ...productionFixAdmissionReaders(deps, live),
   };
+}
+
+/** No process has this pid, so every entry is another worker's. */
+const NO_READER_PID = -1;
+
+/**
+ * W1-T18968 — THE CHILD'S OWN MEMORY CHECK, ASKED BEFORE IT STARTS. A hosted fix child claims its capacity again once it
+ * runs, and a refusal there has already cost its start, its memory and its place in line (OBSERVED 2026-12-24/25: 18 of 65
+ * started rounds in a day). This asks the same controller, on the same readings, for the reservation just granted: the
+ * memory that reservation stands for is the round's own, and every other entry, one this daemon has not started yet
+ * included, is charged as the child would charge it. The child still asks: this removes no check and moves no number.
+ * `undefined` starts the child: the round fits, or this process has no capacity readings (a test), or they threw.
+ */
+export function fixStartCapacityHold(
+  deps: Parameters<typeof sweepFixAdmissionReaders>[0] , policy: SweepPolicy, reservationId: string | undefined,
+  residentsFor: (ownReservationId: string | undefined) => FixAdmissionResidents = (own) => productionFixAdmissionResidents(
+    dirname(dirname(deps.ledgerPath)), undefined, undefined, undefined, undefined, undefined, undefined, NO_READER_PID, own),
+): FixCapacityHold | undefined {
+  const readers = sweepFixAdmissionReaders(deps, policy);
+  if (readers.readPressure === undefined) return undefined;
+  try {
+    const { charge, fixAdmissionsAvailable, pressure } = createSweepFixAdmissionController({
+      ...readers, surface: "full", queueDepth: 1, reviewReservations: 0,
+      // A child counts the workers of its own process, and it has none yet.
+      activeWorkers: 0, readActiveWorkers: undefined,
+      ...(readers.readResidents === undefined ? {} : { readResidents: () => residentsFor(reservationId) }),
+    }).snapshot();
+    if (fixAdmissionsAvailable > 0) return undefined;
+    return {
+      detail: charge === undefined ? `host memory could not be read (${pressure?.reason ?? "no reading"}) — repair remains queued`
+        : `the repair would not fit: ${Math.round(charge.headroomMib)} MiB free over the floor, ${Math.round(charge.liveChildChargeMib)} MiB kept for ` +
+          `${charge.liveChildCount} running workers to grow, and a fix needs ${charge.fixEstimateMib} MiB — repair remains queued`,
+      numbers: { pressure_reason: pressure?.reason, pressure_available_mib: pressure?.availableMib, pressure_floor_mib: pressure?.floorMib,
+        headroom_mib: charge?.headroomMib, live_child_charge_mib: charge?.liveChildChargeMib, live_child_count: charge?.liveChildCount,
+        fix_estimate_mib: charge?.fixEstimateMib, fix_typical_mib: charge?.fixTypicalMib },
+    };
+  } catch (error) {
+    void error; // No answer here: the child starts as before, asks with its own readings and records what it cannot read.
+    return undefined;
+  }
 }
 
 interface SweepFlowSample {
@@ -31095,7 +31204,8 @@ async function runSweepPinned(
           const checked = readReviewAtFixDispatch(pr, deps.ledgerPath, undefined, true);
           envelope.evidence.reviewInFlight = checked;
           return checked.reviewRun;
-        }, reviewPrecedence: () => fixChildPrecedenceHold(pr.prNumber, deps.now?.() ?? systemClock.now(), undefined, log) });
+        }, reviewPrecedence: () => fixChildPrecedenceHold(pr.prNumber, deps.now?.() ?? systemClock.now(), undefined, log),
+        fixCapacity: (reservationId) => fixStartCapacityHold(deps, policy, reservationId) });
       hosted = await (slot === undefined ? launchHostedFix() : slot.run(launchHostedFix));
       launched = hosted !== undefined && !("abandoned" in hosted);
     } catch (error) {
@@ -31134,13 +31244,15 @@ async function runSweepPinned(
     if (hosted === undefined) return false;
     if ("abandoned" in hosted) {
       if (hosted.reason === "review-in-flight") return deferFixForReview(pr, claim, hosted.reviewRun, dedupeKey);
-      if (hosted.reason === "review-precedence") {
-        // W1-T15455: reviews go first; the round stays queued and the next pass re-derives it.
+      if (hosted.reason === "review-precedence" || hosted.reason === "fix-capacity") {
+        // W1-T15455: reviews go first; the round stays queued and the next pass re-derives it. W1-T18968: so does one that
+        // would not fit, and its row carries the numbers it was held on.
         claim.release();
         // The row carries a CodeQL round's dedupe key: its key row was written before this admission, and the yield voids it,
         // so the next pass re-derives the unchanged head instead of reading it as dispatched.
         log(FIX_CLAIM_YIELDED_STEP, { surface: "child-admission", pr_number: pr.prNumber, head_sha: pr.headSha,
-          cause: "review_precedence", reason: hosted.detail, admission_run_id: hosted.runId, admission_waited_ms: hosted.waitedMs,
+          cause: hosted.reason === "fix-capacity" ? "memory" : "review_precedence", reason: hosted.detail, admission_run_id: hosted.runId,
+          admission_waited_ms: hosted.waitedMs, ...(hosted.reason === "fix-capacity" ? hosted.numbers : {}),
           ...(dedupeKey === undefined ? {} : { dedupe_key: dedupeKey }) });
         return hosted.detail;
       }
@@ -43594,7 +43706,7 @@ export function createEscalationTriageHistoryReader(
       if (slice.sharedSnapshot) {
         for (const entry of fresh) {
           const before = memo.retention();
-          const bytes = memo.approxBytes();
+          const bytes = memo.digestBytes();
           let digestBytes = 0;
           try {
             digestBytes = stat(join(stateDir, "cache", "rotation-digests",
@@ -43605,7 +43717,7 @@ export function createEscalationTriageHistoryReader(
           }
           await memo.load([entry]);
           const after = memo.retention();
-          if ((after.digestHits ?? 0) > (before.digestHits ?? 0)) lastLoad.bytesRead += memo.approxBytes() - bytes;
+          if ((after.digestHits ?? 0) > (before.digestHits ?? 0)) lastLoad.bytesRead += memo.digestBytes() - bytes;
           else {
             if (["corrupt", "identity", "version"].some((kind) =>
               (after.digestOutcomes?.[kind] ?? 0) > (before.digestOutcomes?.[kind] ?? 0))) lastLoad.bytesRead += digestBytes;

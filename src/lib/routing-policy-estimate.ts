@@ -4,6 +4,7 @@ import { fixedClock, systemClock } from "./clock.js";
 import { twoProportionSampleSize } from "./eval-card.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { dailyPassCovered, noteDailyPass } from "./daily-pass.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
 import { ROUTING_DRAW_METHOD } from "./worker-provider.js";
 
@@ -516,6 +517,8 @@ export const ROUTING_POLICY_SOURCE_STEPS = ["worker.assignment", "verdict", "ver
 export async function recordRoutingPolicyEstimates(opts: { stateDir: string; today?: string }): Promise<RoutingPolicyEstimate[]> {
   const today = opts.today ?? systemClock.iso().slice(0, 10);
   assertDay(today);
+  // One pass writes every cell, so the later passes of its day have nothing to add and read no history.
+  if (dailyPassCovered(opts.stateDir, ROUTING_POLICY_ESTIMATE_STEP, today, [])) return [];
   // The daemon loop reaches this pass, so it streams the ledger off the event loop. Any unread file refuses
   // the pass: an estimate from part of the log would read as a smaller, different experiment.
   const unread: string[] = [];
@@ -532,5 +535,6 @@ export async function recordRoutingPolicyEstimates(opts: { stateDir: string; tod
       task_id: "FLEET", step: ROUTING_POLICY_ESTIMATE_STEP, cell_key: estimate.cellKey, day: today, estimate });
     recorded.push(estimate);
   }
+  noteDailyPass(opts.stateDir, ROUTING_POLICY_ESTIMATE_STEP, today, []);
   return recorded;
 }

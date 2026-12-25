@@ -37,9 +37,10 @@ test("W1-T9764: a union state is sized without serializing its rows", (t) => {
 });
 
 test("W1-T9764: the incremental size stays within twice the old figure", (t) => {
-  const older = Array.from({ length: 3000 }, (_, i) => row(i, "λ🙂".repeat(80)));
-  const replayed = [...older.slice(0, 100), ...Array.from({ length: 2000 }, (_, i) => row(3000 + i, "quoted\\\"\n界".repeat(40)))];
-  const live = Array.from({ length: 300 }, (_, i) => row(5000 + i, "live".repeat(100)));
+  // Every payload differs: equal texts are held once and counted once (W1-T18941).
+  const older = Array.from({ length: 3000 }, (_, i) => row(i, `${i} ` + "λ🙂".repeat(80)));
+  const replayed = [...older.slice(0, 100), ...Array.from({ length: 2000 }, (_, i) => row(3000 + i, `${i} ` + "quoted\\\"\n界".repeat(40)))];
+  const live = Array.from({ length: 300 }, (_, i) => row(5000 + i, `${i} ` + "live".repeat(100)));
   const fixture = writeLedger(live, { rotations: [
     { at: "2026-10-02T00:00:00.000Z", rows: older, gz: true },
     { at: "2026-10-03T00:00:00.000Z", rows: replayed },

@@ -46,7 +46,7 @@ type Row = Record<string, unknown>;
 /** `epoch` numbers each fold afresh, so a store rebuilt below `seq` is a new input even when its row count is not. */
 type Fold = { seq: number; rows: Row[]; epoch: number };
 
-export interface ActionsViewOptions<S extends { instance: string; newestTs: string | null }> {
+export interface ActionsViewOptions<S extends { instance: string; newestTs: string | null; notInstalled?: true }> {
   instances: ReadonlyArray<{ name: string; ledgerDir: string }>;
   /** The worker's `ledger:<i>` source judge. */
   ledgerSource: (state: S, now: number) => ViewSource;
@@ -69,7 +69,7 @@ function foldFacts(folds: WeakMap<ReadModelDb, Fold>, db: ReadModelDb, nextEpoch
 }
 
 /** The `actions` view as the read-model worker materializes it: one body, key `""`. */
-export function createActionsView<S extends { instance: string; newestTs: string | null }>(opts: ActionsViewOptions<S>): {
+export function createActionsView<S extends { instance: string; newestTs: string | null; notInstalled?: true }>(opts: ActionsViewOptions<S>): {
   name: string;
   version: number;
   materialize(ctx: { now: number; instances: ReadonlyArray<{ state: S; db?: ReadModelDb }> }): Array<{ key: string; data: ActionsData; sources: ViewSource[] }>;
@@ -121,6 +121,12 @@ export function createActionsView<S extends { instance: string; newestTs: string
       }
       return [{ key: "", data: body, sources: slots.map(({ state, db }) => {
         const source = opts.ledgerSource(state, now);
+        // W1-T18970: an instance that is not installed has no ledger on either side, so both answer `ledger-unavailable`
+        // and the sample counts. Without a phase the source is a lasting state; once its ledger file is there, it is not.
+        if (state.notInstalled && !written.has(state.instance)) {
+          const { phase: _phase, ...lasting } = source;
+          return { ...lasting, state: "unavailable" };
+        }
         // W1-T18533: an instance this thread has no open store for answers `ledger-unavailable` while the route reads its
         // ledger, so its source says warming, whatever the projector's own state, and the shadow skips the sample.
         return db ? source : { ...source, state: "stale", phase: "warming", reason: `the ${state.instance} store is not open in this thread yet` };

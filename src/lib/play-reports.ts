@@ -64,6 +64,8 @@ const stateSchema = z.object({
   /** The newest play that was read, looked at or not. */
   readId: z.number().optional(),
   look: z.object({ id: z.number(), at: z.string().datetime() }).optional(),
+  /** When the last weekly look was made. A follow-up look or a look of a broken play does not move it; a state without it is due. */
+  weeklyAt: z.string().datetime().optional(),
   /** The play that follows the look `of`, started because every task of that look merged; `seen` is the newest play there was then. */
   followUp: z.object({ of: z.number(), seen: z.number(), at: z.string().datetime() }).optional(),
 }).strict();
@@ -141,7 +143,8 @@ export function playReportIntake(options: PlayReportsOptions): () => Promise<num
   const reports = join(stateDir, PLAY_REPORTS_DIR);
   const repo = `${owner}/${name}`;
   const reason = (error: unknown) => String((error as Error)?.message ?? error);
-  const nextLook = (state: State) => state.look === undefined ? undefined : Date.parse(state.look.at) + PLAY_LOOK_MS;
+  // The week counts from the last weekly look. A state from before `weeklyAt` has none, so its weekly look is due at once.
+  const nextLook = (state: State) => state.look === undefined ? undefined : state.weeklyAt === undefined ? 0 : Date.parse(state.weeklyAt) + PLAY_LOOK_MS;
   /** The follow-up that was started for the last look and has no look of its own yet. */
   const pendingFollowUp = (state: State) => state.followUp !== undefined && state.followUp.of === state.look?.id ? state.followUp : undefined;
   /** What became of the note of the last look. A note that cannot be read is on the ledger and counts as no answer. */
@@ -251,7 +254,7 @@ export function playReportIntake(options: PlayReportsOptions): () => Promise<num
       ...(followsLook === undefined ? {} : { follows: followsLook }), weekly: lookDue,
       later: later.known ? later.total : "unknown", ...(laterError === undefined ? {} : { later_error: laterError }),
       sessions: report.sessions.map((session) => ({ name: session.name, finished: session.finished, crashes: session.crashes.length })) });
-    return { ...read, look: { id: play.id, at: clock.iso() } };
+    return { ...read, look: { id: play.id, at: clock.iso() }, ...(lookDue ? { weeklyAt: clock.iso() } : {}) };
   };
 
   return async () => {

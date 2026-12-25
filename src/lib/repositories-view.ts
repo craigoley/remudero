@@ -171,6 +171,8 @@ interface InstanceSummary {
   /** The last attempt, successful or not. */
   atMs: number;
   generation: number;
+  /** The instance was not installed at that attempt, so it was summarized as one with no ledger. */
+  notInstalled: boolean;
   sourcesMtimeMs: number;
   summary?: RepoDashboardResult;
   reason?: string;
@@ -375,7 +377,7 @@ function publicPlanPath(sources: RepositoriesSources): string | undefined {
 }
 
 /** `repositories` materialized by the read-model worker; `ledgerSource` is the worker's own, passed in. */
-export function createRepositoriesReadModelView<S extends { instance: string; tickedAt?: number; generation: number; catchUp?: unknown }>(ledgerSource: (state: S, now: number) => ViewSource, selectedRegistryObserver?: SelectedRegistryObserver): {
+export function createRepositoriesReadModelView<S extends { instance: string; tickedAt?: number; notInstalled?: true; generation: number; catchUp?: unknown }>(ledgerSource: (state: S, now: number) => ViewSource, selectedRegistryObserver?: SelectedRegistryObserver): {
   name: string;
   version: number;
   prepare(ctx: { now: number; instances: ReadonlyArray<{ state: S; db?: ReadModelDb }>; committed?: CommittedReader }, more: () => boolean): boolean;
@@ -416,7 +418,7 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
   /** Whether an instance's summary is recomputed now: #7926's cadence, 30 s after an input moves, else 60 s. */
   const due = (instanceId: string, slot: Slot, sourcesMtimeMs: number, now: number): boolean => {
     const prior = computed.get(instanceId);
-    if (!prior) return true;
+    if (!prior || prior.notInstalled !== (slot?.state.notInstalled ?? false)) return true;
     const ageMs = now - prior.atMs;
     const moved = prior.generation !== (slot?.state.generation ?? -1) || prior.sourcesMtimeMs !== sourcesMtimeMs;
     return ageMs >= REPO_TELEMETRY_CACHE_TTL_MS || (moved && ageMs >= REPO_TELEMETRY_MIN_AGE_MS);
@@ -424,8 +426,9 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
   const refresh = (instanceId: string, slot: Slot, options: RepositoriesInstanceOptions, sourcesMtimeMs: number, now: number, committed?: CommittedReader): void => {
     // W1-T13457: an instance this run has not summarized yet starts from the summary committed before the restart.
     const kept = slot === undefined ? undefined : carriedFrom(committed)?.get(instanceId);
-    const prior = computed.get(instanceId) ?? (kept ? { atMs: Number.NEGATIVE_INFINITY, generation: -1, sourcesMtimeMs: -1, summary: kept, carried: true as const } : undefined);
+    const prior = computed.get(instanceId) ?? (kept ? { atMs: Number.NEGATIVE_INFINITY, generation: -1, notInstalled: false, sourcesMtimeMs: -1, summary: kept, carried: true as const } : undefined);
     const generation = slot?.state.generation ?? -1;
+    const notInstalled = slot?.state.notInstalled ?? false;
     let read: PlanRead | undefined;
     const next = summarize(slot, options, now, (path) => {
       const plan = plans.read(path);
@@ -437,9 +440,9 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
     // an instance with no slot at all is structurally unprojected and compared (2026-10-02 23:14Z, after a serve handoff).
     const warming = slot !== undefined && (slot.db === undefined || slot.state.tickedAt === undefined) ? { warming: true as const } : {};
     computed.set(instanceId, next.summary
-      ? { atMs: now, generation, sourcesMtimeMs, summary: next.summary, ...(next.shadow ? { shadow: next.shadow } : {}), ...(read ? { plan: read } : {}), ...(next.fileReads ? { fileReads: next.fileReads } : {}),
+      ? { atMs: now, generation, notInstalled, sourcesMtimeMs, summary: next.summary, ...(next.shadow ? { shadow: next.shadow } : {}), ...(read ? { plan: read } : {}), ...(next.fileReads ? { fileReads: next.fileReads } : {}),
         ...(next.through ? { through: next.through } : {}), ...partial }
-      : { atMs: now, generation, sourcesMtimeMs, reason: next.reason, ...warming, ...(prior?.summary ? { summary: prior.summary, ...(prior.shadow ? { shadow: prior.shadow } : {}), ...(prior.plan ? { plan: prior.plan } : {}),
+      : { atMs: now, generation, notInstalled, sourcesMtimeMs, reason: next.reason, ...warming, ...(prior?.summary ? { summary: prior.summary, ...(prior.shadow ? { shadow: prior.shadow } : {}), ...(prior.plan ? { plan: prior.plan } : {}),
         ...(prior.fileReads ? { fileReads: prior.fileReads } : {}), ...(prior.through ? { through: prior.through } : {}), ...(prior.partial ? { partial: true as const } : {}),
         ...(prior.carried ? { carried: true as const } : {}) } : {}) });
   };
@@ -594,19 +597,22 @@ export function repositoriesPortfolio(
 }
 
 function summarize(
-  slot: { state: { tickedAt?: number }; db?: ReadModelDb } | undefined,
+  slot: { state: { tickedAt?: number; notInstalled?: true }; db?: ReadModelDb } | undefined,
   options: RepositoriesInstanceOptions,
   now: number,
   readPlan: (path: string) => Plan,
 ): { summary?: RepoDashboardResult; reason?: string; shadow?: Record<string, RepoShadowFacts>; fileReads?: RepoSummaryFileReads; through?: RepoLedgerWatermark } {
   if (slot === undefined) return { reason: "the read model does not project this instance" };
-  if (slot.db === undefined) return { reason: "the read model has not opened this instance's store yet" };
-  if (slot.state.tickedAt === undefined) return { reason: "the read model has not projected this instance's ledger yet" };
+  // W1-T18976: an instance that is not installed has no ledger row on either side, so its summary is the one
+  // the route gives a ledger that is absent.
+  const { notInstalled } = slot.state;
+  if (slot.db === undefined && !notInstalled) return { reason: "the read model has not opened this instance's store yet" };
+  if (slot.state.tickedAt === undefined && !notInstalled) return { reason: "the read model has not projected this instance's ledger yet" };
   const db = slot.db;
   let rows: Array<Record<string, unknown>>;
   const read: { through?: RepoLedgerWatermark } = {};
   try {
-    rows = readRepoRows(db, now, undefined, read);
+    rows = db === undefined || notInstalled ? Object.assign([], { present: false }) : readRepoRows(db, now, undefined, read);
   } catch (error) {
     return { reason: `repository rows unreadable: ${(error as Error).message}` };
   }

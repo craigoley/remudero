@@ -26,6 +26,12 @@ function factsDigest(db: ReadModelDb, through: number): string {
   return `${Number(r?.n ?? 0)}:${Number(r?.s ?? 0)}:${Number(r?.t ?? 0)}`;
 }
 
+/** The code a saved state was made by; undefined when nothing is saved. Its own rows are not read. */
+export function savedBoardCode(db: ReadModelDb): string | undefined {
+  if (db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'board_resume'").get() === undefined) return undefined;
+  return db.prepare("SELECT code FROM board_resume WHERE id = 0").get()?.code as string | undefined;
+}
+
 /** Commits `state` as of fact `through`; returns its stored size. A writer that lost its lease throws and writes nothing. */
 export function writeBoardResume(db: ReadModelDb, lease: ReadModelLease, code: string, through: number, state: unknown): number {
   const blob = gzipSync(serialize(state), { level: 1 });

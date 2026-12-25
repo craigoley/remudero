@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { writeAtomic } from "../../lib/fs-race-safe.js";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { FIX_CONTEXT_DEFERRED_STEP, settleReaderAgreement } from "../../lib/sweep.js";
+import { FIX_CONTEXT_DEFERRED_STEP, settleReaderAgreement, sharedPriorReviewArchiveReader } from "../../lib/sweep.js";
 import { appendLedger, deriveLedgerActor } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { loadPlan, type Plan, type MergedResolver } from "../../lib/plan.js";
@@ -530,7 +530,8 @@ export function buildSweepEffects(
     if (mode.kind === "discriminate-only") {
       const reuseInputs = pr as OpenPrView & Partial<ReviewReuseInputs>;
       // W1-T11340: the PR's own created_at bounds the archive scan behind a live miss.
-      const priorRow = await priorPostedReviewRow(deps.ledgerPath, pr.taskId, pr.prUrl, { prCreatedAt: pr.createdAt });
+      const priorRow = await priorPostedReviewRow(deps.ledgerPath, pr.taskId, pr.prUrl,
+        { prCreatedAt: pr.createdAt, archiveReader: sharedPriorReviewArchiveReader });
       const { verdict: prior, refusal } = await verdictToCarryOver(priorRow, () => currentReviewContract(pr.taskId));
       const missing = refusal ?? missingReviewReuseFact(prior, reuseInputs);
       if (!prior || missing !== undefined) return fallbackToFullReview(missing ?? "no-prior-verdict");
@@ -705,7 +706,8 @@ export function buildSweepEffects(
     if (mode.kind !== "reuse") {
       return fallbackToFullReview("unknown review reuse mode");
     }
-    const reusedRow = await priorPostedReviewRow(deps.ledgerPath, pr.taskId, pr.prUrl, { prCreatedAt: pr.createdAt });
+    const reusedRow = await priorPostedReviewRow(deps.ledgerPath, pr.taskId, pr.prUrl,
+        { prCreatedAt: pr.createdAt, archiveReader: sharedPriorReviewArchiveReader });
     const carried = await verdictToCarryOver(reusedRow, () => currentReviewContract(pr.taskId));
     if (carried.refusal !== undefined) return fallbackToFullReview(carried.refusal);
     let verdict = carried.verdict;

@@ -675,7 +675,7 @@ import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsy
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
 import { daemonInstanceRegistryPath, deriveDrainWait, fixRoundClaimLane, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
-import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
+import { escalationSpoolDrain, HOST_MEMORY_ALERT_SOURCE, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear, type SpoolEntry } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
@@ -731,6 +731,10 @@ import {
   taskContractRevision,
   ghIssueGateway,
   ghIssueGatewayAsync,
+  hostEscalationDestination,
+  matchDuplicateEscalation,
+  NEEDS_HUMAN_LABEL,
+  type EscalationDestinationRead,
   maintenanceOperatorChannel,
   presenceMode,
   setPresenceMode,
@@ -832,6 +836,7 @@ import {
   feedbackRecordDigest,
   queuedFeedbackDir,
   queuedFeedbackLandings,
+  queuedClosureMayWait,
   releaseQueuedFeedback,
   landCiLearningShards,
   landCiLearningShardsAsync,
@@ -861,7 +866,7 @@ import {
   type TaskFilesLandingResult,
 } from "./lib/feedback-landing.js";
 export { readStandingDecisions };
-import { PLAN_DESTINATION_KINDS, resolvePlanDestination, resolvePlanDestinationForTarget, planDestinationPath, planDestinationRepository, type PlanDestinationKind, type PlanDestination, type PlanDestinationRepository } from "./lib/plan-destination.js";
+import { registryEscalationRoute, PLAN_DESTINATION_KINDS, resolvePlanDestination, resolvePlanDestinationForTarget, planDestinationPath, planDestinationRepository, type PlanDestinationKind, type PlanDestination, type PlanDestinationRepository } from "./lib/plan-destination.js";
 import {
   reconcileFeedbackLanding,
   type FeedbackReconcileRoot,
@@ -1259,6 +1264,7 @@ import {
   AUTOMATED_RETRO_DECISION_ENV,
   automatedRetroGatherObserver,
   decodeAutomatedRetroDecision,
+  RETRO_YIELD_EXIT_CODE,
   retroExitAfterPrOpened,
   runAutomatedRetroSubprocess,
 } from "./lib/retro-subprocess.js";
@@ -3186,14 +3192,14 @@ import { readGithubWebhookSecret, resolveGithubWebhookSecretFilePath } from "./l
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { armCliTokenRenewal } from "./lib/cli-token-renewal.js";
 import { withManagedGardenTokenRefresh } from "./lib/managed-garden-token.js";
-import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, movedNoPrRunBranches, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry } from "./lib/branch-reaper.js";
+import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, movedNoPrRunBranches, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readPatchIdEquivalenceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry, type PatchIdMiss } from "./lib/branch-reaper.js";
 // The repo-location cluster (W1-T2260) MOVED to ./lib/repo-location.ts, together with the
 // initialiser (`resolveRepoRoot`) its own declaration (`repoRoot`) depends on — a move, never
 // an interface change. `resolveRepoRoot` is re-exported below so every existing import path
 // (e.g. test/repo-root-identity.test.ts) keeps working unchanged; `repoRoot`/`resolveOwnerRepo`
 // were not exported before this move and stay that way, used here under their original names.
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
-import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
+import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type DaemonTargetRecord, type VerbPlanRoot } from "./lib/repo-location.js";
 import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js";
 import { planAmendmentReceipt, recordReplacedProof, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
@@ -6936,10 +6942,26 @@ export function daemonFreshnessReads(repoDir: string, env: NodeJS.ProcessEnv = p
   return { checkFreshness: read };
 }
 
-/** The fleet's own needs-human transport, as the daemon (which holds the App token) speaks it. */
-function fleetIssueGatewayAsync(): AsyncIssueGateway {
-  const self = resolveOwnerRepo();
-  return ghIssueGatewayAsync(self.owner, self.repo);
+/** The product this instance's daemon drains, or undefined for the engine's own daemon. */
+function productTarget(config: Config): DaemonTargetRecord | undefined {
+  const target = readDaemonTargetRecord(join(config.root, "state"));
+  return target.kind === "record" && !target.record.isSelf ? target.record : undefined;
+}
+
+/** W1-T18954: where a product's daemon files. An unrouted product files in itself, and every named repository, an
+ *  operator's override too, must be private. */
+function productEscalationRoute(code: string): ReturnType<EscalationDestinationRead> {
+  const route = hostEscalationDestination();
+  const named = route.outcome === "unfiled" && route.unrouted === true ? registryEscalationRoute(code) ?? { outcome: "named" as const, repository: code } : route;
+  return named.outcome === "named" ? { ...named, checkPrivate: true } : named;
+}
+
+/** The fleet's own needs-human transport, as the daemon (which holds the App token) speaks it. W1-T18954: a product's
+ *  daemon runs the engine's code, so its route is its product's, never that of the checkout it runs from. */
+function fleetIssueGatewayAsync(config: Config, exec?: (args: string[]) => Promise<string>): AsyncIssueGateway {
+  const product = productTarget(config);
+  const { owner, repo } = product ?? resolveOwnerRepo();
+  return ghIssueGatewayAsync(owner, repo, { ...(exec ? { exec } : {}), ...(product ? { destination: () => productEscalationRoute(`${owner}/${repo}`) } : {}) });
 }
 
 /** W1-T16312 — the gateway for the issue a spooled close or comment names: its own repository, whatever the host's
@@ -6957,14 +6979,24 @@ function spooledIssueGatewayAt(exec?: (args: string[]) => Promise<string>): (url
 /** The daemon's drain of what host-side code spooled because it could not post (host-escalation-spool.ts).
  *  `exec` injects the `gh` transport (tests); production passes none. */
 export function escalationSpoolDrainWiring(config: Config, clock: Clock = systemClock, exec?: (args: string[]) => Promise<string>): ReturnType<typeof escalationSpoolDrain> {
-  const issues = exec ? (): AsyncIssueGateway => { const self = resolveOwnerRepo(); return ghIssueGatewayAsync(self.owner, self.repo, { exec }); } : fleetIssueGatewayAsync;
-  return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues, clock }, spooledIssueGatewayAt(exec));
+  // W1-T18954: while core's page says that these starts wait for memory, a product's page would say it twice.
+  const toldByCore = async (entry: SpoolEntry): Promise<boolean> => {
+    const product = entry.kind === "escalate" && entry.source === HOST_MEMORY_ALERT_SOURCE ? productTarget(config) : undefined;
+    if (entry.kind !== "escalate" || product === undefined) return false;
+    const route = productEscalationRoute(`${product.owner}/${product.repo}`);
+    if (route.outcome !== "named") return false;
+    const core = resolveOwnerRepo();
+    const open = await ghIssueGatewayAsync(core.owner, core.repo, { ...(exec ? { exec } : {}), destination: () => route }).listOpen?.(NEEDS_HUMAN_LABEL);
+    return matchDuplicateEscalation(entry.escalation, open ?? []) !== undefined;
+  };
+  return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues: () => fleetIssueGatewayAsync(config, exec), clock },
+    spooledIssueGatewayAt(exec), toldByCore);
 }
 
 /** The daemon's live-edit ladder (live-edit-ladder.ts): its own tree and the install tree, escalating
  *  through the needs-human channel as the fleet's GitHub identity, which the host's watchdog lacks. */
 export function liveEditLadderWiring(config: Config, clock: Clock = systemClock): LiveEditLadderWiring {
-  const issues = fleetIssueGatewayAsync;
+  const issues = (): AsyncIssueGateway => fleetIssueGatewayAsync(config);
   return {
     daemonRepoDir: repoRoot,
     installRepoDir: resolveInstallRoot(config),
@@ -10766,14 +10798,13 @@ export async function preserveInheritedCensusWork(root: string, worktreePath: st
 
 /** W1-T4693: a fix round's push that did not land — `refusal` set when the pre-push census refused it. */
 export class FixRoundPushError extends RmdError {
+  /** W1-T17368: the lease of the one retry on a moved tip, when that retry is the push that failed. */
+  retryLeaseSha?: string;
   constructor(readonly pushCause: RunErrorCause, readonly refusal: CensusPushRefusal | undefined, readonly detail: string) {
     super("git", GENERIC_EXIT_CODE, `fix round push did not land (${pushCause}): ${detail}`, { pushCause });
     this.name = "FixRoundPushError";
   }
 }
-
-
-
 
 export function fixRoundLandingFields(landing: FixRoundLanding | undefined, workerSubtype: string, workerFixOutcome: string): Record<string, unknown> {
   return fixCommandHelpers(fixCommandHost()).fixRoundLandingFields(landing, workerSubtype, workerFixOutcome);
@@ -11153,6 +11184,7 @@ export async function pushFixRoundPrechecked(
       ? await pushFixRound(wt, branch, expectedHeadSha, priorHeadSha, { log, ownedSessionGuard: guard })
       : await push(wt, branch, expectedHeadSha, priorHeadSha);
   } catch (error) {
+    if (reapply.attempted && error instanceof FixRoundPushError) error.retryLeaseSha = priorHeadSha;
     // A census refusal is the round's own red; only a leased push the remote outran may be re-applied, once.
     if (!(error instanceof FixRoundPushError) || error.refusal !== undefined || reapply.attempted ||
       priorHeadSha === undefined || expectedHeadSha === undefined) throw error;
@@ -14121,6 +14153,9 @@ export type ReapBranchesOpts = {
    *  leaves out the update, and then no set is removed. */
   leftoverPullSets?: Readonly<Record<string, number>>;
   onLeftoverPullSetsUpdate?: (next: Record<string, number>) => void;
+  /** Patch comparisons the last pass made that found work not in main; kept, they are made again only when main changes them. */
+  patchIdMisses?: Readonly<Record<string, PatchIdMiss>>;
+  onPatchIdMissesUpdate?: (next: Record<string, PatchIdMiss>) => void;
   /** Names why a pass exits non-zero (drift, a refused or failed prune), so a caller's ledger row
    *  reports the cause rather than only the code. */
   onExitReason?: (reason: string) => void;
@@ -14366,26 +14401,20 @@ function* reapBranchesSteps(
   // A failed bulk walk reads every head "open", so it proves no "none" and must not clear the cache.
   if (!prReadFailed) opts.onNoPrHeadCacheUpdate?.(nextNoPrHeadCache(facts, tipShaByName));
 
-  // PRIMARY CONTROL: bound patch-id work per head; over-cap or unreadable histories stay unknown.
-  const patchIdCommitCap = 100;
-  for (const f of facts) {
-    const sha = tipShaByName.get(f.name);
-    if (f.prState !== "none" || f.tipInMain !== false || sha === undefined) continue;
-    try {
-      const commits = (yield* step(() => containmentGit([
-        "log", "--format=%H", `--max-count=${patchIdCommitCap + 1}`, `origin/main..${sha}`,
-      ]))).trim().split("\n").filter(Boolean);
-      if (commits.length === 0 || commits.length > patchIdCommitCap) continue;
-      const patches = (yield* step(() => containmentGit(["cherry", "origin/main", sha])))
-        .trim().split("\n").filter(Boolean);
-      // Cherry omits merges: only a complete answer for every counted commit can certify a head.
-      if (patches.length === commits.length && patches.every((line) => /^[+-] [0-9a-f]+$/.test(line))) {
-        f.patchIdEquivalentInMain = patches.every((line) => line.startsWith("- "));
-      }
-    } catch (err) {
-      if (!opts.quiet) console.error(`rmd reap-branches: patch-id equivalence unknown for ${f.name} (${String(err)})`);
-    }
-  }
+  // Compared with one main commit throughout, so an answer kept for the next pass names exactly what it was judged against.
+  const mainTip = remoteTips.get("main")?.sha;
+  const patchIds = mainTip === undefined ? undefined : yield* readPatchIdEquivalenceSteps(
+    containmentGit, mainTip,
+    new Map(facts.flatMap((f): Array<[string, string]> => {
+      const sha = tipShaByName.get(f.name);
+      return f.prState === "none" && f.tipInMain === false && sha !== undefined ? [[f.name, sha]] : [];
+    })),
+    opts.patchIdMisses ?? {},
+    (name, why) => printError(`rmd reap-branches: patch-id equivalence unknown for ${name} (${why})`),
+  );
+  for (const f of facts) f.patchIdEquivalentInMain = patchIds?.equivalent.get(f.name);
+  // A failed bulk walk reads every head "open", so none was compared and the kept answers must stand.
+  if (patchIds && !prReadFailed) opts.onPatchIdMissesUpdate?.(patchIds.misses);
 
   const plan = planBranchReap(facts, DECLARED_BRANCH_GUARDS);
   const readFile = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
@@ -14532,6 +14561,7 @@ function* reapBranchesSteps(
         leftover_pull_refs_removed: leftoverPullSets.removedRefs,
         leftover_pull_sets_waiting: Object.keys(leftoverPullSets.firstSeen).length,
       }),
+      ...(patchIds && { patch_ids_compared: patchIds.compared, patch_ids_reused: patchIds.reused }),
       reasons,
     });
   }
@@ -14609,7 +14639,7 @@ function* reapBranchesSteps(
   const openNumbers = new Set<string>();
   let openSnapshotMatches = true;
   try {
-    // The patch-id reads above take minutes on a large corpus, and any open PR that moves meanwhile voids the whole
+    // The first patch comparison of a large corpus takes minutes, and any open PR that moves meanwhile voids the whole
     // walk. So a stale walk is read once more here, seconds before the open heads it is compared with.
     for (let walkedAgain = false; ; walkedAgain = true) {
       openHeads = undefined;
@@ -23626,7 +23656,7 @@ async function retroCommand(
   // from a unit test. Written as an `if` here the reporting body was unreachable in every test
   // that does not truncate, and `diff-coverage` blocked the PR naming exactly those lines.
   reportRetroLedgerTruncation(retroLedgerRead, { ledgerPath, runId: `RETRO-${retroReadStartedMs}` });
-  if (retroYielded("pre-start:ledger-read", `RETRO-${retroReadStartedMs}`)) return 1;
+  if (retroYielded("pre-start:ledger-read", `RETRO-${retroReadStartedMs}`)) return RETRO_YIELD_EXIT_CODE;
   const observeGather = automatedRetroGatherObserver(opts.automated !== undefined && !dryRun, {
     log: (step, fields) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...fields }),
   });
@@ -23790,7 +23820,7 @@ async function retroCommand(
     console.log(reportWithoutPromotion + netStateAdvisorySection);
     return 0;
   }
-  if (retroYielded("pre-start:gather", `RETRO-${retroReadStartedMs}`)) return 1;
+  if (retroYielded("pre-start:gather", `RETRO-${retroReadStartedMs}`)) return RETRO_YIELD_EXIT_CODE;
 
   // INTEGRITY GATE (W1-T160): a HARD precondition INSIDE the automated path only — an
   // operator watching `rmd retro` run keeps today's behavior unchanged. Checked here,
@@ -23860,7 +23890,7 @@ async function retroCommand(
   );
   // W1-T13861: after staging and expiry, the fleet runs at most one staged draft's held-out eval, once per text and
   // inside the existing spend limits, so the Inbox shows a verdict. A throw is printed and never fails the retro.
-  if (retroYielded("pre-start:followups", runId)) return 1;
+  if (retroYielded("pre-start:followups", runId)) return RETRO_YIELD_EXIT_CODE;
   const retroSkillEvalYield = opts.recycleYield;
   const skillEvalInput = skillEvalProductionInput(checkoutRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk,
     { loadConfig: () => config, signal: retroSkillEvalYield });
@@ -23907,7 +23937,7 @@ async function retroCommand(
   const staleRetroPrs = staleOpenRetroPrs(openRetroRows, retroReadStartedMs, RETRO_OPEN_PR_MAX_AGE_MS);
   if (staleRetroPrs.length > 0) log("retro.open_pr_ignored_stale", { pr_numbers: staleRetroPrs.map((r) => r.number) });
 
-  if (retroYielded("pre-start:open-pr", runId)) return 1;
+  if (retroYielded("pre-start:open-pr", runId)) return RETRO_YIELD_EXIT_CODE;
   // W1-T2383 rank 3: the lane's own dispatch row, BESIDE its existing start row rather than
   // replacing it — `retro.start` carries this lane's own fields and has its own readers.
   log("run.start", laneRunStartFields({ lane: "retro", repo, architect: arch, worker: wrk }));
@@ -24009,7 +24039,7 @@ async function retroCommand(
       prompt,
       ...(opts.recycleYield ? { signal: opts.recycleYield } : {}),
     });
-    if (retroYielded("synthesis", runId)) { worktreeRemove(repoDir, worktreePath); return 1; }
+    if (retroYielded("synthesis", runId)) { worktreeRemove(repoDir, worktreePath); return RETRO_YIELD_EXIT_CODE; }
     // W1-T14916: a retro whose worker never started has synthesized nothing. Stand down before the
     // harness regenerates its own artifacts, which would otherwise publish an orientation-only PR and advance the marker past runs no Architect read.
     if (worker.notStarted) {
@@ -24026,7 +24056,7 @@ async function retroCommand(
       commitCount: commitsAhead(worktreePath, "origin/main"),
       report: workerTranscript(worker),
       worktreePath,
-      declaredPaths: ["MASTER-PLAN.md", "plan/proposals.d"],
+      declaredPaths: ["MASTER-PLAN.md", "plan/proposals.d", "plan/tasks.d"],
       assignmentId: worker.selectionAssignmentId,
       log,
       say,
@@ -24211,7 +24241,7 @@ async function retroCommand(
     const preflight = opts.prepublishPreflight
       ? await opts.prepublishPreflight(preflightOptions)
       : await runRetroPrepublishPreflight(preflightOptions);
-    if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return 1; }
+    if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return RETRO_YIELD_EXIT_CODE; }
     // A draft that failed its check, or that is about to be published, is never taken up again.
     dropRetroDraft(draftPath, preflight.ok ? "publishing" : "check-failed", log);
     if (!preflight.ok) {
@@ -24370,7 +24400,7 @@ async function retroCommand(
     } catch {
       /* best-effort */
     }
-    if (yieldedOnThrow) return 1;
+    if (yieldedOnThrow) return RETRO_YIELD_EXIT_CODE;
     throw e;
   } finally {
     removeRunLock(worktreePath); // terminal ⇒ drop the liveness token
@@ -24413,18 +24443,18 @@ export const RETRO_ACCEPTANCE_BLOCK_GRAMMAR: readonly string[] = [
 export function retroPrompt(gatherReport: string, calTable: string, runId: string, shellLessFallback = false): string {
   const commitInstructions = shellLessFallback
     ? [
-        "- If your surface includes Bash, git add MASTER-PLAN.md (plus any plan/proposals.d/ record you",
-        "  wrote) && commit with a concise message;",
+        "- If your surface includes Bash, git add MASTER-PLAN.md (plus any plan/proposals.d/ record or",
+        "  plan/tasks.d/ shard you wrote) && commit with a concise message;",
         "  if your surface is shell-less, do NOT run git commands: include one anchored",
         "  `COMMIT_MESSAGE: <type>(<scope>): <subject>` line in your REPORT and the harness commits,",
         "  regenerates its artifacts, pushes and opens the PR.",
       ]
-    : ["- git add MASTER-PLAN.md (plus any plan/proposals.d/ record you wrote) && commit with a concise message;"];
+    : ["- git add MASTER-PLAN.md (plus any plan/proposals.d/ record or plan/tasks.d/ shard you wrote) && commit with a concise message;"];
   return [
     "You are the REMUDERO ARCHITECT running a RETRO (MASTER-PLAN §Self-improvement). You ride a HIGHER",
     "tier than implement workers. You are fed ONLY the deterministic GATHER below and the current",
     "MASTER-PLAN.md in this working directory. Produce a PLAN-ONLY sync PR — edit ONLY MASTER-PLAN.md",
-    "and the proposal records under plan/proposals.d/.",
+    "and the proposal records under plan/proposals.d/ or task shards under plan/tasks.d/.",
     "NEVER touch src/ or test/ (this is plan-only; a code change fails the retro).",
     "NEVER touch docs/ORIENTATION.md — it is HARNESS-OWNED: the harness deterministically regenerates",
     "it from this same gather right after you finish and commits it separately. Any edit you make to it",
@@ -24447,8 +24477,9 @@ export function retroPrompt(gatherReport: string, calTable: string, runId: strin
     "   optionally rank and source. The falsifier must be EXECUTABLE, on ONE physical line, in the",
     "   proof dialect: `unit test: <title substring>` or `grep: <pattern> in <path>` — prose is",
     "   refused by `rmd lint-plan`. A record may be filed as a task: MASTER-PLAN rule 27 PERMITS",
-    "   automatic filing, so there is no 'proposals only' restriction on this lane. Do not hand-edit",
-    "   plan/tasks.yaml itself; file through the usual task-filing route.",
+    "   automatic filing, so there is no 'proposals only' restriction on this lane. A task may be",
+    "   filed as a new plan/tasks.d/<id>-<slug>.yaml shard through the usual task-filing route; do not",
+    "   hand-edit plan/tasks.yaml. Task shards remain within this plan-only edit scope.",
     "   BEFORE MINTING ANY NEW PROPOSAL ID: take the NEXT UNUSED number across BOTH stores — the",
     "   highest P<N> among the plan/proposals.d/ records AND the '- **[★ ]P<N>' bullets in this",
     "   file's '## Retro proposals' section (between that heading and the 'Closed proposals' block,",
@@ -24471,7 +24502,7 @@ export function retroPrompt(gatherReport: string, calTable: string, runId: strin
     "",
     "Then, from the working directory:",
     ...commitInstructions,
-    "- STOP after the local commit. Do NOT push, open or edit a PR, create a task, or change branches.",
+    "- STOP after the local commit. Do NOT push, open or edit a PR, or change branches.",
     "  The harness owns publication: it regenerates its artifacts, runs the exact plan-reading CI",
     "  suite set, and only after that passes pushes this branch and opens or updates its one PR.",
     "- In your REPORT, include an `Acceptance:` block covering: SHIPPED log added, NET STATE refreshed,",
@@ -26544,8 +26575,8 @@ export async function runRepositoryMaintenanceRung(
   const limits = policy ?? loadDefaultPolicy().values.objectReap;
   // W1-T10750: the gateway is resolved at first use, so a store that never escalates never reads the repo identity.
   const operator = {
-    open: (note: Parameters<ReturnType<typeof maintenanceOperatorChannel>["open"]>[0]) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync()).open(note),
-    close: (repo: string, url: string | undefined, comment: string) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync()).close(repo, url, comment),
+    open: (note: Parameters<ReturnType<typeof maintenanceOperatorChannel>["open"]>[0]) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync(config)).open(note),
+    close: (repo: string, url: string | undefined, comment: string) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync(config)).close(repo, url, comment),
   };
   const roots = new Set<string>();
   const reposRoot = join(config.root, "repos");
@@ -33852,6 +33883,10 @@ function* automaticBranchReapSteps(
       onLeftoverPullSetsUpdate: (next) => {
         state.leftoverPullSets = next;
       },
+      patchIdMisses: state.patchIdMisses,
+      onPatchIdMissesUpdate: (next) => {
+        state.patchIdMisses = next;
+      },
     }, hostWorktreeGitAsync, exec);
   } catch (e) {
     log("branch_reap.sweep.failed", {
@@ -35240,6 +35275,8 @@ async function landPrivateTriageStatus(root: string, queue: TriageLandingQueue, 
   const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
   const content = readFileSync(join(queuedFeedbackDir(queue.stateRoot), `${feedbackId}.yaml`), "utf8");
   if (content !== stringifyYaml(updated)) throw new Error("feedback status queue does not hold the requested edit");
+  // W1-T18966: a closed machine note waits there for the hourly shared pull request; anything else lands now.
+  if (queuedClosureMayWait(queue.stateRoot, feedbackEntryRepoPath(feedbackId))) return { landed: false, files: [], queued: [feedbackEntryRepoPath(feedbackId)] };
   const landing = await landFeedbackStatusContentAsync(home.root, feedbackEntryRepoPath(feedbackId), content,
     planDestinationLandingOpts<LandFeedbackAsyncOpts>({ log: opts.log }, home.destination));
   // W1-T17973: once the landing branch holds the result, the saved copy could only repeat it over a later change.
@@ -35362,6 +35399,12 @@ async function landTriageStatusOutcome(i: {
       const content = readFileSync(feedbackEntryPath(i.worktreePath, feedbackId), "utf8");
       return landFeedbackStatusContentAsync(i.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     })();
+  if (landing.queued !== undefined) {
+    log("triage.closure_queued", { feedback_id: feedbackId, action: decision.action });
+    say(`triage ${decision.action}: status ${decision.status} waits for the next shared feedback landing`);
+    worktreeRemove(i.repoDir, i.worktreePath);
+    return 0;
+  }
   if (!landing.landed) {
     const cause = landing.error ?? (landing.refused?.length ? `refused: ${JSON.stringify(landing.refused)}` : "nothing was landed");
     log("triage.error", { error: `feedback landing refused: ${cause}`, action: decision.action, landing_pr: landing.prUrl ?? null });
@@ -45376,7 +45419,7 @@ async function main(
   // W1-T17591: one row per ten minutes naming the code that inflated this process's gzip ledger rotations.
   installLedgerRotationReadSink((reads) => appendLedger(ledgerPathFor(loadConfig()),
     { run_id: "ledger-union", task_id: "_ledger", step: LEDGER_ROTATION_READS_STEP, host: hostname(), pid: process.pid, verb: process.argv[2] ?? "", ...reads }));
-  const starvationSpool = { source: "memory-budget", host: hostname(), clock: systemClock };
+  const starvationSpool = { source: HOST_MEMORY_ALERT_SOURCE, host: hostname(), clock: systemClock };
   installStarvationAlertSink(spoolingStarvationAlert(starvationSpool), spoolingStarvationClear(starvationSpool));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat

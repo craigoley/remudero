@@ -273,6 +273,11 @@ export function readModelWarmProbe(readModel: Pick<ReadModelWorkerHandle, "bodie
   };
 }
 
+/** The requests that came in on the private socket. */
+const supervisorRequests = new WeakSet<IncomingMessage>();
+/** W1-T18973: whether the supervisor asked, over the private socket. Its smoke GETs test a route; nobody looks at the answer. */
+export const isSupervisorRequest = (req: IncomingMessage): boolean => supervisorRequests.has(req);
+
 /**
  * The private listener: `/v1/ready` answers here and nowhere else; every other request is handed to
  * the real server's own listeners, so the supervisor's smoke GETs exercise the routes a client will.
@@ -284,6 +289,7 @@ export async function listenReadiness(server: Server, socketPath: string, probes
   const privateServer = createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     if (url.pathname !== SERVE_READY_PATH) {
+      supervisorRequests.add(req);
       if (readToken && !req.headers.authorization) req.headers.authorization = `Bearer ${readToken}`;
       for (const listener of server.listeners("request") as Array<(a: IncomingMessage, b: ServerResponse) => void>) listener(req, res);
       return;

@@ -34,6 +34,7 @@ import { loadPlan, type Plan } from "../src/lib/plan.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { offlineGithub } from "./setup/offline-github.js";
 import { withHealthyRetroProbeGh } from "./helpers/w4226-g1-retro-probe-gh.js";
+import { RETRO_YIELD_EXIT_CODE } from "#src/lib/retro-subprocess.js";
 import { runRetroPrepublishPreflight, type RunRetroPrepublishPreflightOptions, type RetroPrepublishResult } from "#src/lib/retro-preflight.js";
 
 /**
@@ -1664,8 +1665,9 @@ function draftFixture(t: TestContext, opts: Parameters<typeof setupFakeRetroFixt
 test("W1-T18445: a retro cut by a restart during its check is published by the next one without a second synthesis", async (t) => {
   const fx = draftFixture(t);
   await fx.run(async () => {
-    assert.equal(await fx.retro({ prepublishPreflight: fx.cutByRestart }), 1);
+    assert.equal(await fx.retro({ prepublishPreflight: fx.cutByRestart }), RETRO_YIELD_EXIT_CODE);
     assert.deepEqual(fx.steps("retro.recycle_yield").map((row) => row.phase), ["prepublish-preflight"]);
+    assert.notEqual(RETRO_YIELD_EXIT_CODE, 1, "a retro that made way for a restart is not a failed one");
     const draft = JSON.parse(readFileSync(fx.draftPath, "utf8"));
     assert.match(draft.patch, new RegExp(DRAFT_LINE));
     assert.doesNotMatch(draft.patch, /ORIENTATION/, "the harness's own files are regenerated, not kept");

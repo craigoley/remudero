@@ -17,6 +17,10 @@
 # W1-T15803, W1-T15805, W1-T15807, W1-T16190, W1-T17397, W1-T17401, W1-T17849, W1-T18054, W1-T18720, W1-T18841, W1-T18906).
 # R138: W1-T15730, W1-T15732, W1-T15769, W1-T15772 and W1-T15794 each ask for their record from the ops catalog, and
 # W1-T18371 needs PR numbers that only the private catalog holds.
+# R139: #24054 (W1-T15349, merged 17:47Z) makes the brief name a record path only where the worker holds it. Five recons
+# on base aa95c193db, which contains #24054, still ask for their record ~32 minutes later (W1-T15457, W1-T15678, W1-T15679,
+# W1-T15825, W1-T15859), as do W1-T15757, W1-T15806, W1-T15852, W1-T18212, W1-T18694, W1-T18896 and W1-T18971. The brief's
+# wording changed; the record's absence did not. No discharge is claimed (DR-18(i)); the falsifier does not match.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
