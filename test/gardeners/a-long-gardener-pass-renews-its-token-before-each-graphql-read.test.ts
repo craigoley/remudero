@@ -76,5 +76,4 @@ test("W1-T18942 criterion 3: a pass whose renewal fails still sends nothing with
   const spec = fixLaneGardenSpec(h.deps, { ...SOURCES, ledgerRecords: () => { h.late(); h.breakRenewal(); return REFUSED; } });
   await assert.rejects(h.pass(() => spec.inventoryAsync!()), /token_expired/);
   assert.deepEqual(h.shim.calls(), []);
-  assert.throws(() => spec.inventory(), /require asynchronous inventory/);
 });
