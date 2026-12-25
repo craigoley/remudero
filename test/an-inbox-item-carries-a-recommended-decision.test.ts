@@ -420,14 +420,15 @@ test("a fixed recommendation source refuses repository and revision drift", asyn
     assert.deepEqual([...(await pinned.shards()).keys()], ["W1-T5418"], "every read stays on the pinned commit");
     await assert.rejects(pinned.assertUnchanged(), /moved from .* during the pass/);
 
-    // End to end: a main that moves while the writer is answering stores nothing as current advice.
+    // End to end: a task record that changes while the writer is answering stores nothing as current advice. A main that
+    // only gained other work is accepted (W1-T18725, test/inbox/scout-inbox-recommendation-failed.test.ts).
     const { root, stateDir } = stateRoot(t);
     const proposal = { id: "machine-judge:W1-T5418", summary: READY_SUMMARY };
     const evidence = evidenceIn(target.git, target.dir);
     let moves = 0;
     const deps = { stateDir, evidence, readProposals: () => [proposal], readLanes: () => ({ [proposal.id]: "ready" as const }),
       summarize: async () => {
-        if (moves++ === 0) commitTask(target, `W1-T600${moves}`, "main moved while answering");
+        if (moves++ === 0) commitTask(target, "W1-T5418", "the task changed while answering");
         return { action: "approve", why: "Its proof passed.", evidence: ["W1-T5418"], obsolete: false };
       } };
     await assert.rejects(backfillRecommendations(deps, 1), /moved from/);

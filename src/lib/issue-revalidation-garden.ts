@@ -86,6 +86,9 @@ export interface IssueRevalidationPolicy {
   maxClosesPerPass: number;
   /** The managed daemon may finish its own no-start recovery while its general issue pass runs in shadow. */
   closeRecoveredNoStartPages?: boolean;
+  /** W1-T18958: the managed daemon may finish its own answered questions the same way: it alone recorded the answer.
+   *  An answer known only from triage's settlement is none of its own, so that page stays a preview. */
+  closeAnsweredQuestions?: boolean;
 }
 
 function mapping(path: string, raw: unknown): Record<string, unknown> {
@@ -691,6 +694,8 @@ export function conditionReobservedAtHead(comments: readonly RevalidationComment
 
 /** A question-store origin for an issue comment, as {@link import("./escalation-answers.js")} writes it. */
 export const ANSWER_COMMENT_ORIGIN_RE = /^issue#(\d+):comment:(\d+)$/;
+/** The row the answer reader writes beside each answer it records (escalation-answers.ts). */
+const QUESTION_ANSWERED_STEP = "panel.question_answered";
 /** Associations that can hold the operator role; the answer reader refuses every other author's text. */
 const ANSWER_AUTHOR_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 export const FLEET_COMMENT_RE = /^(?:Another escalation observed the same condition \(|Still open as of \S+ \(issue-revalidation garden, |Queued for conversion to a plan task as feedback |Closed by the (?:issue-revalidation garden|ci-friction gardener))/;
@@ -1109,6 +1114,8 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
     const noStart = stall && "started" in stall ? stall : undefined;
     const keptBy = stall === undefined ? superseded.get(issue.number) : undefined;
     let answer: RevalidationVerdict | undefined;
+    // W1-T18958: a recorded answer is newer than the page and than every sighting on it, so neither re-asks the question.
+    let answeredLast = false;
     // W1-T17970: how triage ended the answer says more than that the answer was read, so it is asked first.
     const grilledId = keptBy === undefined && escalationClass === "GRILL"
       ? /^TRIAGE-(.+)$/.exec(issueTaskId(issue) ?? "")?.[1] : undefined;
@@ -1124,11 +1131,13 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
         ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "triage-settlement", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
       }
     }
-    if (answer === undefined && keptBy === undefined && escalationClass !== undefined && OPERATOR_OWNED_CLASSES.has(escalationClass) && answeredIssues.has(issue.number)) {
+    if (keptBy === undefined && escalationClass !== undefined && OPERATOR_OWNED_CLASSES.has(escalationClass) && answeredIssues.has(issue.number)) {
       try {
         const comments = commentsByIssue.get(issue) ?? await ports.listComments(issue.number, issue.url);
         commentsByIssue.set(issue, comments);
-        answer = answeredEscalationResolution(issue, comments, answered);
+        const recorded = answeredEscalationResolution(issue, comments, answered);
+        answeredLast = recorded !== undefined;
+        answer ??= recorded;
       } catch (e) {
         ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "comments", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
       }
@@ -1207,7 +1216,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
         }
         spokeLast = operatorSpokeLast(comments, ports.operatorLogins, admins);
         // The page's creation or an edit to an older observation can lag the start it reports.
-        reobserved = noStart !== undefined
+        reobserved = answeredLast ? false : noStart !== undefined
           ? comments.some(c => /observed the same condition/i.test(c.body ?? "") &&
             Date.parse(newestStartInNoStartBody(c.body ?? "") ?? (c.updatedAt || c.createdAt)) >= Date.parse(noStart.started.ts))
           : escalationClass !== undefined && (headMovedTo !== undefined
@@ -1224,7 +1233,8 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
       : decideAction({ verdict, escalationClass, operatorSpokeLast: spokeLast, reobserved, stageStallResolved,
         terminalReferentResolved: terminal !== undefined, readModelResolved, answerResolved: answer !== undefined, prior: before, nowMs });
     // Shadow previews must not spend the managed daemon's live recovery budget.
-    const actOnRecovery = policy.mode === "shadow" && noStart !== undefined && policy.closeRecoveredNoStartPages === true;
+    const actOnRecovery = policy.mode === "shadow" && (noStart !== undefined ? policy.closeRecoveredNoStartPages === true
+      : answeredLast && policy.closeAnsweredQuestions === true);
     if (action === "close") {
       if ((actOnRecovery ? recoveryCloses : closes) >= policy.maxClosesPerPass) {
         action = "keep";
@@ -1556,7 +1566,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
   const pooled = destination.outcome === "named" || routedElsewhere;
   const sinceIso = () => fixedClock(clock.now() - ISSUE_REVALIDATION_LEDGER_WINDOW_MS).iso();
   let ownRows: Array<Record<string, unknown>> | undefined;
-  const rows = () => (ownRows ??= readLedgerRows([ISSUE_REVALIDATION_VERDICT_STEP, "read_model.consistency"], sinceIso()));
+  const rows = () => (ownRows ??= readLedgerRows([ISSUE_REVALIDATION_VERDICT_STEP, "read_model.consistency", QUESTION_ANSWERED_STEP], sinceIso()));
   const histories = new Map<string, ReadonlyMap<number, PriorVerdict>>();
   const history = (repository: string) => {
     let prior = histories.get(repository);
@@ -1575,7 +1585,8 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
     policy: () => {
       const policy = (opts.policy ?? loadIssueRevalidationPolicy)();
       if (policy.mode !== "shadow" || !opts.managedTarget || !ownsTarget()) return policy;
-      return { ...policy, closeRecoveredNoStartPages: loadIssueRevalidationPolicy().mode === "act" };
+      const acts = loadIssueRevalidationPolicy().mode === "act";
+      return { ...policy, closeRecoveredNoStartPages: acts, closeAnsweredQuestions: acts };
     },
     operatorLogins: opts.operatorLogins,
     clock,
@@ -1620,7 +1631,15 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       }
       return read;
     },
-    answeredOrigins: () => readAnsweredCommentOrigins(opts.repoRoot),
+    answeredOrigins: () => {
+      // W1-T18958: a checkout's store holds only the answers read since that checkout began, and a managed daemon keeps
+      // its answers in another checkout. The rows beside this instance's own ledger outlive both.
+      const origins = readAnsweredCommentOrigins(opts.repoRoot);
+      for (const { step, origin } of rows()) {
+        if (step === QUESTION_ANSWERED_STEP && typeof origin === "string" && ANSWER_COMMENT_ORIGIN_RE.test(origin)) origins.add(origin);
+      }
+      return origins;
+    },
     triageSettlement: (feedbackId, issueUrl) => {
       const settlement = readFeedbackSettlement(opts.repoRoot, feedbackId, () => (feedbackEntries ??= listFeedback(opts.repoRoot)));
       // An issue in the code repository can be public, and the reason can name private plan records.

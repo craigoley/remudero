@@ -519,3 +519,36 @@ test("W1-T18694 the note lists what merged since the play", async (t) => {
   assert.match(g.notes()[0]!.text, /What merged since this play is unknown: GitHub did not answer/);
   assert.deepEqual([g.rows.at(-1)!.step, g.rows.at(-1)!.later, g.rows.at(-1)!.later_error], ["play_report.noted", "unknown", "HTTP 502"]);
 });
+
+test("W1-T18997 a game is played again once every task of its last look that was not withdrawn has merged", async (t) => {
+  const setup = async () => {
+    const f = fixture(t);
+    f.plays.push({ id: 1, report: reportOf(session()) });
+    await f.intake();
+    return { f, look: f.notes()[0]!.id };
+  };
+  const merged = new Set(["W1-T1"]), withdrawn = new Set(["W1-T2"]);
+  const planner = (f: ReturnType<typeof fixture>) => productNotesPlanner({ repository, stateDir: f.stateDir, checkout: f.root, ledgerPath: join(f.stateDir, "ledger.ndjson"),
+    clock: f.clock, prState: () => "open", gateway: { async productPlan() { return { outcome: "queued" }; } } });
+  const tick = { admissionHold: () => undefined, inPlan: () => true, isMerged: (id: string) => merged.has(id), isWithdrawn: (id: string) => withdrawn.has(id) };
+
+  const { f, look } = await setup();
+  const plan = planner(f);
+  const check = async () => { f.pass(PLAY_CHECK_MS); await plan(tick); return f.intake(); };
+  f.outcomes({ [look]: planned(["W1-T1", "W1-T2", "W1-T3"], false) });
+  await check();
+  assert.deepEqual(f.started, [], "a task that can be built and has not merged keeps the look waiting");
+  merged.add("W1-T3");
+  await check();
+  await check();
+  assert.equal(f.started.length, 1, "the withdrawn task is not waited for, and the follow-up starts once");
+  assert.deepEqual(f.rows.at(-1), { step: "play_report.play_started", repo: "craigoley/arcade", follows: "play-1" });
+
+  const all = await setup();
+  const planAll = planner(all.f);
+  all.f.outcomes({ [all.look]: planned(["W1-T2"], false) });
+  all.f.pass(PLAY_CHECK_MS);
+  await planAll(tick);
+  await all.f.intake();
+  assert.deepEqual(all.f.started, [], "a look whose tasks were all withdrawn is covered and is not followed up");
+});

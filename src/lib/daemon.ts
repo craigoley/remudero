@@ -220,7 +220,7 @@ import {
 import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadTracker, type QuietHoursHoldResult } from "./dispatch-governor.js";
 import type { ProductNotesReport, ProductNotesTick } from "./product-notes.js";
 import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
-import { assertRunnable, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
+import { assertRunnable, retirementHoldsOrigin, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
 import { resolveReleases, closedUnmergedRunBranchRefs, hasClosedRecordStatus, taskTargetsRepo, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
@@ -4022,6 +4022,21 @@ export function stepSreGovernor(
     log("sre.governor.lane_resumed", { global: true });
   }
   return verdicts;
+}
+
+/**
+ * W1-T18731: the `daemon.retro_trigger.run_failed` row's fields. The row carried only the message, and for the
+ * retro subprocess that is "failed (exit 1)" for every cause (a red retro PR, a non-plan-only diff, a thrown error),
+ * so nine rows could not be told apart. The child's exit code, signal and bounded stderr tail ride along when the
+ * error carries them; the row is still written on every failure.
+ */
+export function retroRunFailedFields(e: unknown): Record<string, unknown> {
+  const err = e as { message?: unknown; exitCode?: unknown; signal?: unknown; stderrTail?: unknown } | null | undefined;
+  const fields: Record<string, unknown> = { error: String(err?.message ?? e) };
+  if (typeof err?.exitCode === "number") fields.exit_code = err.exitCode;
+  if (typeof err?.signal === "string") fields.signal = err.signal;
+  if (typeof err?.stderrTail === "string" && err.stderrTail !== "") fields.stderr_tail = err.stderrTail.slice(-2048);
+  return fields;
 }
 
 /** The needs-human issue for a governor stop — one per runbook, whatever incident was burning. */
@@ -9898,7 +9913,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
                   diskHeadroomLatch,
                   sweepRetrigger,
                 ).catch((e) => {
-                  log("daemon.retro_trigger.run_failed", { error: String((e as Error)?.message ?? e) });
+                  log("daemon.retro_trigger.run_failed", retroRunFailedFields(e));
                 }),
                 { actionKind: "retro", taskId: "DAEMON" },
               );
@@ -10027,6 +10042,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     try {
       productNotesReport = await deps.planProductNotes!({
         openPrTitles: deps.openPrTitles?.() ?? [], inPlan: (id) => plan.byId.has(id), isMerged: productNotesMerged,
+        // W1-T18997: retired in the plan, and no task that replaces it is still to land.
+        isWithdrawn: (id) => { const task = plan.byId.get(id); return task?.retirement !== undefined && !retirementHoldsOrigin(task, productNotesMerged); },
         admissionHold: () => {
           if (!spendGatesOpen) return "spend_gates_closed";
           const admission = holdWorkerAdmission("product_notes_plan");

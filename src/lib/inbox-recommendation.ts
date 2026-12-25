@@ -235,8 +235,9 @@ export interface PinnedRecommendationEvidence extends RecommendationEvidence {
   commit: string;
   /** Every shard task's blob and the plan-monolith task ids, at the pinned commit. */
   qualification(): Promise<RecommendationQualification>;
-  /** Throws when the selected repository's main moved off the pinned commit. */
-  assertUnchanged(): Promise<void>;
+  /** Throws when the selected repository's main moved off the pinned commit. With `reading`, a main that only moved
+   *  forward is accepted while the named task's record is unchanged (no task: any forward move). */
+  assertUnchanged(reading?: { taskId: string | undefined }): Promise<void>;
 }
 
 export type GitRunner = (args: string[]) => Promise<string>;
@@ -279,15 +280,14 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
       if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("recommendation source commit is unreadable");
       const at = evidenceAt(git, plan, commit);
       // Include monolith records with their actual immutable blob, so unchanged IDs cannot certify changed text.
-      let pendingRecords: Promise<{ shards: Map<string, { path: string; blob: string }>; monolith: string[] }> | undefined;
-      const records = () => pendingRecords ??= (async () => {
-        const shards = await at.shards();
-        const listing = await git(["ls-tree", commit, "--", plan.planMonolith]);
+      const recordsAt = async (ref: string) => {
+        const shards = await evidenceAt(git, plan, ref).shards();
+        const listing = await git(["ls-tree", ref, "--", plan.planMonolith]);
         const monolith: string[] = [];
         if (listing.trim() !== "") {
           const match = /^\d+ blob ([0-9a-f]{40})\t([^\n]+)\n?$/.exec(listing);
           if (!match || match[2] !== plan.planMonolith) throw new Error("recommendation source monolith identity is unreadable");
-          const parsed: unknown = parseYaml(await git(["show", commit + ":" + plan.planMonolith]));
+          const parsed: unknown = parseYaml(await git(["show", ref + ":" + plan.planMonolith]));
           if (!Array.isArray(parsed)) throw new Error("recommendation source monolith is malformed");
           const seen = new Set<string>();
           for (const row of parsed) {
@@ -298,7 +298,17 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
           }
         }
         return { shards, monolith };
-      })();
+      };
+      let pendingRecords: ReturnType<typeof recordsAt> | undefined;
+      const records = () => pendingRecords ??= recordsAt(commit);
+      // W1-T18725: main merges while the writer answers, so a forward move alone says nothing about the advice.
+      const stillReads = async (now: string, taskId: string | undefined) => {
+        if (!(await succeeds(git(["merge-base", "--is-ancestor", commit, now])))) return false;
+        if (taskId === undefined) return true;
+        const before = (await records()).shards.get(taskId);
+        const after = (await recordsAt(now)).shards.get(taskId);
+        return before?.path === after?.path && before?.blob === after?.blob;
+      };
       return {
         ...at, repository: selected.repository, commit,
         shards: async () => new Map((await records()).shards),
@@ -317,10 +327,11 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
           for (const [id, shard] of shards) tasks[id] = shard.blob;
           return { repository: selected.repository, commit, tasks, monolith };
         },
-        assertUnchanged: async () => {
+        assertUnchanged: async (reading) => {
           await assertRepository();
           const now = (await git(["rev-parse", "--verify", "origin/main^{commit}"])).trim();
-          if (now !== commit) throw new Error(`recommendation source moved from ${commit} to ${now} during the pass`);
+          if (now === commit || (reading && (await stillReads(now, reading.taskId)))) return;
+          throw new Error(`recommendation source moved from ${commit} to ${now} during the pass`);
         },
       };
     },
@@ -633,7 +644,7 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
   const shards = await sourceRead(() => evidence.shards());
   const captured = pinned ? await sourceRead(() => pinned.qualification()) : undefined;
   if (pinned && captured) {
-    await sourceRead(() => pinned.assertUnchanged());
+    await sourceRead(() => pinned.assertUnchanged({ taskId: undefined }));
     writeAtomic(recommendationSourcePath(deps.stateDir), JSON.stringify(captured, null, 2) + "\n");
   }
   const items = new Map<string, CurrentItem>();
@@ -724,8 +735,8 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
     }
     clearRefusalHistory(deps, item.proposal.id);
     const a = accepted as unknown as InboxRecommendation;
-    // A source that moved or changed during the answer is refused rather than stored as current.
-    if (pinned) await sourceRead(() => pinned.assertUnchanged());
+    // A record that changed, or a main that was rewritten, during the answer is refused rather than stored as current.
+    if (pinned) await sourceRead(() => pinned.assertUnchanged({ taskId: recommendationTaskId(item.proposal.id) }));
     latest[item.proposal.id] = {
       action: a.action, ...(typeof a.text === "string" && a.text.trim() !== "" ? { text: a.text } : {}), why: a.why, evidence: a.evidence, obsolete: a.obsolete,
       ...(typeof a.group === "string" && a.group.trim() !== "" ? { group: a.group } : {}),

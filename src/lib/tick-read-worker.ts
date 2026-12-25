@@ -39,11 +39,12 @@ import { isUnreadHoldRefusal, pullRequestOfUrl, readTaskDispatchHold } from "./t
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { classifyLogFetchFailure, logFetchRetryAtMs, readCheckRunOutputAsync } from "./ci-incidents.js";
 import { createSizedMemo } from "./ledger-union.js";
+import { liveLedgerRowsNow } from "./live-ledger-tail.js";
 import { type BoardItem } from "./board-review.js";
 import { loadPlan, DEFAULT_RISK, readBlobsAtRefAsync, type QuarantinedTask, type MergedResolver, type Plan, type Task } from "./plan.js";
 import { cappedOverrideFromLedger, postedArmFactsFromLedger, lastPendingReviewStatusFromLedger, assessPendingReviewOwner, priorReviewVerdictFromLedger, reviewClaimUnseenHere, reviewLedgerKeyFor, reviewLiveStatusWriterRun, reviewRowNamesPr, reviewRunThrew, reviewStatusEndedRun, UNFILED_RUN_SENTINEL, planFilingFromChangedFiles, bodyReviewContractDigest, reviewContractDigest, reviewTaskNarrative, reviewInputDigest, isCriterionRefusal, type PendingReviewOwnerAssessment, type PendingReviewStatusRecord, type CriterionVerdict, type CriterionRefusal } from "./review.js";
 import { type ProjectPlanPhases, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, buildCommitTrailerIndex, planCreditOverridePath, type CommitTrailerIndexReader, deriveStatus, isGhRateLimitError, projectPlan, readLedgerLines, type DeriveDeps, type GitHub, isBookkeepingOnlyChangeset, type PrRef, type StatusProjection, taskIdFromRunBranch, creditsByAnchoredTrailer, readMergeCreditedTaskIds, readRequiredStatusCheckContextsAsync, isPlanTextDeliverable, type RequiredContextsRead } from "./status.js";
-import { RUNNER_TIMEOUT_LINE, actionableGateFailuresFromReasons, cancelledRequiredCheckNames, withoutDownstreamGateFailure, earlyRedEvidenceRollup, checksStateFromRollup, checksPendingSinceFromRollup, checksGreenSinceFromRollup, ciStartedAtFromRollup, dedupeRollupByLatestAttempt, fixLedgerRowsForHead, fixRoundTally, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, pendingAnswerFor, REQUIRED_CHECK_FAIL, closedPrFacts, type ClosedPrFact, redQualityGateNames, pendingQualityGateNames, dependabotCheckStates, usableInstrumentEntanglementPaths, type ActionableGateFailure, type CancelledRequiredCheck, type CiFailure, type CiLogUnavailableCause, MAX_CI_LOG_FAILURE_DETAIL, type CiTailSource, type CiAnnotationFallback, type CreditCandidate, type EscalationReconcileCandidate, type EscalationConditionEvidence, escalationNamedChecks, escalationAsksOnlyAboutTask, MAX_ESCALATION_CLOSES_PER_CYCLE, type InstrumentEntanglementPaths, type OpenPrView, type StrikeAttempt, DEFAULT_FIX_CLASSES, checkJobId, corroboratedIneligibility, creditSubjectIsImplementation, isPostReviewDiffCeilingRefusal, isRetryableReviewThrow, codeScanningHeadSettled, reviewInputLoopFacts, REVIEW_INPUT_ADMISSION_BACKSTOP, type ReviewSetupRefusal, type BaseChangedFiles } from "./sweep.js";
+import { RUNNER_TIMEOUT_LINE, actionableGateFailuresFromReasons, cancelledRequiredCheckNames, withoutDownstreamGateFailure, earlyRedEvidenceRollup, checksStateFromRollup, checksPendingSinceFromRollup, checksGreenSinceFromRollup, ciStartedAtFromRollup, dedupeRollupByLatestAttempt, fixLedgerRowsForHead, fixRoundTally, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, operatorVerdictEvidence, REQUIRED_CHECK_FAIL, closedPrFacts, type ClosedPrFact, redQualityGateNames, pendingQualityGateNames, dependabotCheckStates, usableInstrumentEntanglementPaths, type ActionableGateFailure, type CancelledRequiredCheck, type CiFailure, type CiLogUnavailableCause, MAX_CI_LOG_FAILURE_DETAIL, type CiTailSource, type CiAnnotationFallback, type CreditCandidate, type EscalationReconcileCandidate, type EscalationConditionEvidence, escalationNamedChecks, escalationAsksOnlyAboutTask, MAX_ESCALATION_CLOSES_PER_CYCLE, type InstrumentEntanglementPaths, type OpenPrView, type StrikeAttempt, DEFAULT_FIX_CLASSES, checkJobId, corroboratedIneligibility, creditSubjectIsImplementation, isPostReviewDiffCeilingRefusal, isRetryableReviewThrow, codeScanningHeadSettled, reviewInputLoopFacts, REVIEW_INPUT_ADMISSION_BACKSTOP, type ReviewSetupRefusal, type BaseChangedFiles } from "./sweep.js";
 import { loadedReviewerCodeSha } from "./reviewer-health.js";
 import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource, type CiGateRequiredSource } from "./ci-gate-required.js";
 import { ghJson } from "./worker.js";
@@ -760,7 +761,7 @@ export function reviewPendingStatusRunId(
 /** Dedup refusals by task/synthetic key + PR URL + head + body digest. Ignore transient review.post_failed (must
  * retry) and review.posted (the live rollup carries it). */
 function reviewPostRefusedFor(
-  ledger: Array<Record<string, unknown>>,
+  ledger: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
   prUrl: string,
   headSha: string,
@@ -904,7 +905,7 @@ export interface ReviewInputAttemptFacts {
 }
 
 export function reviewAttemptsForInput(
-  ledger: Array<Record<string, unknown>>,
+  ledger: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
   prUrl: string,
   headSha: string,
@@ -935,7 +936,7 @@ function isReviewPostedStep(step: unknown): boolean {
 
 /** W1-T1015: the head a successful sweep update superseded. Non-success siblings (W1-T5949) are read so rotation
  * keeps their evidence but never suppress: they minted no replacement head. */
-function sweepUpdatedHeadsForTask(ledger: Array<Record<string, unknown>>, taskId: string, prUrl?: string): Set<string> {
+function sweepUpdatedHeadsForTask(ledger: ReadonlyArray<Record<string, unknown>>, taskId: string, prUrl?: string): Set<string> {
   const updatedHeads = new Set<string>();
   for (const line of ledger) {
     if (prUrl === undefined ? line.task_id !== taskId : !reviewRowNamesPr(line, taskId, prUrl)) continue;
@@ -979,7 +980,7 @@ interface ReviewOrphanFacts {
  * undefined: no recoverable verdict; arming treats absence as armable, so a rotated ledger never escalates.
  */
 export function terminalArmRefusal(
-  ledger: Array<Record<string, unknown>>,
+  ledger: ReadonlyArray<Record<string, unknown>>,
   taskId: string | undefined,
   headSha: string | undefined,
   prUrl?: string,
@@ -991,7 +992,7 @@ export function terminalArmRefusal(
 }
 
 export function reviewOrphansFor(
-  ledger: Array<Record<string, unknown>>,
+  ledger: ReadonlyArray<Record<string, unknown>>,
   taskId: string | undefined,
   headSha: string,
   diffDigestForHead?: (sha: string) => string | undefined,
@@ -1942,6 +1943,12 @@ function resolveOpenPrTaskId(pr: RawOpenPr, planOnlyFiling: boolean): string | u
   return resolveReviewTaskId(pr.body ?? "", pr.headRefName, planOnlyFiling);
 }
 
+/** W1-T15880: a taskless or `unfiled` PR reads its `PR-<n>` rows, never rows keyed by the shared sentinel. */
+export function pendingAnswerForPr(taskId: string | undefined, prNumber: number, ledger: ReadonlyArray<Record<string, unknown>>,
+  questionLines: ReadonlyArray<Record<string, unknown>>): OpenPrView["pendingAnswer"] {
+  return operatorVerdictEvidence(reviewLedgerKeyFor(taskId, prNumber), ledger, questionLines);
+}
+
 /**
  * MAY THIS ID ESTABLISH DUPLICATE-WORK OWNERSHIP? (W1-T3535)
  *
@@ -1975,7 +1982,7 @@ function refusalByClaimFromDecisionVerdict(value: unknown): Map<string, Criterio
  * The latest failing review's unmet criteria from review.posted rows, to ROUTE the disposition without a checkout
  * (the fix rung re-derives the authoritative verdict). Legacy rows lacking execution outcomes stay unknown.
  */
-export function unmetFromLedger(lines: Array<Record<string, unknown>>, taskId: string, prUrl?: string): CriterionVerdict[] {
+export function unmetFromLedger(lines: ReadonlyArray<Record<string, unknown>>, taskId: string, prUrl?: string): CriterionVerdict[] {
   let claims: string[] = [];
   let reasons: string[] = [];
   let refusals = new Map<string, CriterionRefusal>();
@@ -2036,7 +2043,7 @@ export function reviewSummaryFromLedger(
  * `failure_class`). Exactly one reason is copied; two or more name a choice, none yields `[]`. See
  * {@link actionableGateFailuresFromReasons}. Why: docs/forensics/tick-read-worker.md#actionablegatefailuresfromledger
  */
-function actionableGateFailuresFromLedger(lines: Array<Record<string, unknown>>, key: string, prUrl?: string): ActionableGateFailure[] {
+function actionableGateFailuresFromLedger(lines: ReadonlyArray<Record<string, unknown>>, key: string, prUrl?: string): ActionableGateFailure[] {
   let unmetCount = 0;
   let reasons: string[] = [];
   for (const line of lines) {
@@ -2051,7 +2058,7 @@ function actionableGateFailuresFromLedger(lines: Array<Record<string, unknown>>,
 }
 
 function instrumentEntanglementFromLedger(
-  lines: Array<Record<string, unknown>>,
+  lines: ReadonlyArray<Record<string, unknown>>,
   key: string,
   prUrl: string,
   headSha: string,
@@ -2089,7 +2096,7 @@ function instrumentEntanglementFromLedger(
 /** W1-T3309: the last Rule-25 refusal for THIS PR that reached the prerequisite-worker arm. Not `head_sha`-scoped
  * (a new head can keep the same entanglement); keyed on `pr_url`. A malformed newer row clears the value. */
 function previousInstrumentEntanglementFromLedger(
-  lines: Array<Record<string, unknown>>,
+  lines: ReadonlyArray<Record<string, unknown>>,
   key: string,
   prUrl: string,
 ): InstrumentEntanglementPaths | undefined {
@@ -2116,7 +2123,7 @@ function previousInstrumentEntanglementFromLedger(
  * The regime of the CURRENT verdict (W1-T199), from the latest `review.posted` `proof_exec`: keyword-era strikes
  * are amnestied only when the verdict now acted on is itself evidence.
  */
-export function currentStrikeRegimeFor(lines: Array<Record<string, unknown>>, taskId: string | undefined): StrikeRegime {
+export function currentStrikeRegimeFor(lines: ReadonlyArray<Record<string, unknown>>, taskId: string | undefined): StrikeRegime {
   if (!taskId) return "keyword_only";
   let latest: Record<string, unknown> | undefined;
   for (const line of lines) {
@@ -2140,7 +2147,7 @@ export type StrikeRegime = "executed" | "keyword_only";
  * vanishes. Current-regime strikes always count, and the ledger is never mutated.
  */
 export function priorStrikesFor(
-  lines: Array<Record<string, unknown>>,
+  lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string | undefined,
   currentRegime: StrikeRegime = "keyword_only",
   currentHeadSha?: string,
@@ -2153,7 +2160,7 @@ export function priorStrikesFor(
  * records its outcome; unmatched strikes never reached review. W1-T2788: same head generation as the cap.
  */
 export function deriveStrikeHistory(
-  lines: Array<Record<string, unknown>>,
+  lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string | undefined,
   currentHeadSha?: string,
 ): StrikeAttempt[] {
@@ -2379,7 +2386,7 @@ export function* openPrViewSteps(
       return JSON.stringify([pr.headRefOid, baseTip, rollup, pr.updatedAt, input]);
     },
   };
-  const ledger = readLedgerLines(ledgerPath);
+  const ledger = liveLedgerRowsNow(ledgerPath);
   // W1-T435: the same pass also derives `pendingAnswer` from answered clarifications, a local file read.
   const questionLines = readQuestionsNdjson(repoRoot);
   lap("ledger_read");
@@ -2945,7 +2952,7 @@ export function* openPrViewSteps(
       supersessionVerdict: supersessionVerdicts.get(pr.number),
       // W1-T435: `pendingAnswer`'s producer: a steering note or answered clarification re-arms `blocked-fixable` under
       // the same strikeCapForAnswer ceiling.
-      pendingAnswer: pendingAnswerFor(taskId, pr.number, ledger, questionLines),
+      pendingAnswer: pendingAnswerForPr(taskId, pr.number, ledger, questionLines),
     };
   });
   lap("views");

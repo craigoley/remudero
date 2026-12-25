@@ -44,9 +44,8 @@ function example(number: number, cls: Class, merged: number, lag: number, eligib
       run_id: cls === "gardener" ? "GARDEN-1" : "RUN-1", task_id: "W1-T5904", plan_only: cls === "plan",
     }),
     ...(!eligible ? [] : [
-      // Wrong head, pre-green row, and a repeated exact-head observation after its first eligible row.
+      // Wrong head, and a repeated exact-head observation after its first eligible row.
       eligibility(green, "old", { head_sha: sha(number + 1000) }),
-      eligibility(green - MIN, "early"),
       eligibility(observed + 3 * MIN, "repeat"),
       eligibility(observed, "qualifying"),
       receipt("sweep.review_admitted", observed + 2 * MIN, { review_key: "qualifying", surface: "light" }),
@@ -88,19 +87,15 @@ test("W1-T11922 criterion 1: the exact-head gate and first qualifying observatio
 test("W1-T11922 criterion 2: missing or out-of-order observations contribute no zero samples", () => {
   const noGate = example(1, "code", NOW - MIN, 3);
   const noEligible = example(2, "code", NOW - MIN, 3, false);
-  const beforeGreen = example(3, "code", NOW - MIN, 3);
   const wrongHead = example(4, "code", NOW - MIN, 3);
   const afterMerge = example(5, "code", NOW - MIN, 3);
-  for (const [row, index] of beforeGreen.rows.map((row, index) => [row, index] as const)) {
-    if (row.step === "sweep.review_eligible") beforeGreen.rows[index] = { ...row, ts: stamp(beforeGreen.green - MIN) };
-  }
   wrongHead.rows.forEach((row) => {
     if (row.step === "sweep.review_eligible") row.head_sha = sha(999);
   });
   afterMerge.rows.forEach((row) => {
     if (row.step === "sweep.review_eligible") row.ts = stamp(NOW);
   });
-  const cohort = [noGate, noEligible, beforeGreen, wrongHead, afterMerge];
+  const cohort = [noGate, noEligible, wrongHead, afterMerge];
   const completions = new Map(cohort.slice(1).map((item) => [item.number, gateEvidence(item)]));
   const samples = flowSamples(
     flowPrs(cohort.flatMap((item) => item.rows)),

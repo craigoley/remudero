@@ -70,7 +70,7 @@ test("every proof form the grammar shows parses under the real parseWhitelistedP
   const forms = proofFormsInGrammar();
   // Guard against a vacuous pass: if a reword drops the quoted forms, this suite must fail rather
   // than silently verify an empty list.
-  assert.equal(forms.length, 2, `expected the grammar to show both proof forms, found ${forms.length}`);
+  assert.equal(forms.length, 3, `expected the grammar to show all three proof forms, found ${forms.length}`);
 
   for (const form of forms) {
     const filled = instantiate(form);
@@ -82,6 +82,15 @@ test("every proof form the grammar shows parses under the real parseWhitelistedP
       assert.deepEqual(blocking, [], `the grammar's grep pattern carries blocking BRE metacharacters: "${pattern}"`);
     }
   }
+});
+
+test("a counted grammar example parses to a minimum match count", () => {
+  const counted = proofFormsInGrammar().filter((form) => / >= \d+$/.test(form));
+  assert.equal(counted.length, 1, "the grammar must teach exactly one counted grep example");
+  const parsed = parseWhitelistedProof(instantiate(counted[0]));
+  assert.ok(parsed, `the real parser REFUSES the counted example: "${counted[0]}"`);
+  assert.equal(parsed.kind, "grep");
+  assert.equal(parsed.minMatches, 2);
 });
 
 test("a task whose proofs follow the grammar lints with ZERO blocking violations", () => {
@@ -97,7 +106,9 @@ test("a task whose proofs follow the grammar lints with ZERO blocking violations
     // mask the thing under test. Everything else about the task is deliberately ordinary.
     files: ["src/lib/fs-safe.ts", "test/fs-safe.test.ts"],
     origin: "feedback#fb-1700000000000-abc123",
-    acceptance: proofFormsInGrammar().map((form, i) => ({
+    // The counted form is excluded: lintTask's payload shapes (no `grepProofTargetKind` opt here) require the path to end
+    // the proof, so a trailing ` >= N` is judged only where a checkout reader is supplied. Its parse is proven above.
+    acceptance: proofFormsInGrammar().filter((form) => !/ >= \d+$/.test(form)).map((form, i) => ({
       claim: `criterion ${i + 1} written the way the grammar teaches`,
       proof: instantiate(form),
     })),
