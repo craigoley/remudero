@@ -304,7 +304,8 @@ test("W1-T13700: the committed registry runs remudero-ops live, and every other 
     // W1-T14594: wreckterra joins as a second shadow row; W1-T14794 promotes it to live; W1-T15682 promotes oleyarcade.
     // W1-T17648: askthebot joins as a shadow row; W1-T17920 promotes it to live. W1-T17908 adds wordisles as a shadow row;
     // W1-T18035 promotes it to live. W1-T18662 adds wildtrails and neondrift as shadow rows.
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"], ["askthebot", "live"], ["wordisles", "live"], ["wildtrails", "shadow"], ["neondrift", "shadow"]],
+    // W1-T19004 promotes wildtrails to live.
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"], ["askthebot", "live"], ["wordisles", "live"], ["wildtrails", "live"], ["neondrift", "shadow"]],
   );
   // The ruling is written out: an absent mode also reads live, so only the ops block's own key tells
   // the promotion from a dropped one.
@@ -327,7 +328,7 @@ test("W1-T14794 every other registry row keeps its mode", () => {
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "wreckterra").map((i) => [i.name, i.mode ?? "live"]),
     // W1-T15682: oleyarcade has since been promoted to live by operator ruling.
     // W1-T17920: askthebot has since been promoted to live by operator ruling.
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["askthebot", "live"], ["wordisles", "live"], ["wildtrails", "shadow"], ["neondrift", "shadow"]],
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["askthebot", "live"], ["wordisles", "live"], ["wildtrails", "live"], ["neondrift", "shadow"]],
   );
 });
 
@@ -343,7 +344,7 @@ test("W1-T15682 every other registry row keeps its mode", () => {
   const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
   assert.deepEqual(
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "oleyarcade").map((i) => [i.name, i.mode ?? "live"]),
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["wreckterra", "live"], ["askthebot", "live"], ["wordisles", "live"], ["wildtrails", "shadow"], ["neondrift", "shadow"]],
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["wreckterra", "live"], ["askthebot", "live"], ["wordisles", "live"], ["wildtrails", "live"], ["neondrift", "shadow"]],
   );
   // W1-T18240: each pin of these rows' bytes in this file was renewed when the product rows gained `escalation_repository`.
   // Every row other than oleyarcade is byte-identical: the text before the oleyarcade row, and the wreckterra row up to
@@ -404,17 +405,34 @@ test("W1-T17908: wordisles joins in shadow mode and every row before it stays by
   assert.equal(createHash("sha256").update(before).digest("hex"), "5d91dab59535ac39376165922a1b3d7ab0d6cf7c48ebe95c8f5cd1a395c60edd");
 });
 
+test("W1-T19004 the committed registry runs wildtrails live", () => {
+  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  assert.equal(parseInstanceRegistry(text).instances.find((i) => i.name === "wildtrails")?.mode, "live");
+  // Written out, as the other promoted rows are: an absent mode also reads live, so only the row's own key tells a promotion.
+  const row = text.slice(text.indexOf("\n  wildtrails:") + 1).split(/\n(?= {2}\S)/)[0] ?? "";
+  assert.match(row, /^ {4}mode: live$/m);
+});
+
+test("W1-T19004 every other registry row keeps its mode and its bytes", () => {
+  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const start = text.indexOf("\n  wildtrails:") + 1;
+  assert.ok(start > 0);
+  const next = text.slice(start).search(/\n {2}\S/);
+  const others = text.slice(0, start) + (next === -1 ? "" : text.slice(start + next + 1));
+  assert.equal(createHash("sha256").update(others).digest("hex"), "3a094776c9f89ed5bf87dd5ac5d3f4790eae4f94d6a47631707d925b033fcc81");
+});
+
 test("W1-T18662: wildtrails and neondrift join in shadow mode and every row before them stays byte-identical", () => {
   const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
   const start = text.indexOf("\n  wildtrails:") + 1;
   assert.ok(start > 0);
   const joined = parseInstanceRegistry(text).instances.filter((i) => i.name === "wildtrails" || i.name === "neondrift");
   assert.deepEqual(joined.map((i) => [i.name, i.mode, i.project, i.repo, i.live]), [
-    ["wildtrails", "shadow", "remudero", "craigoley/wild-trails", true],
+    ["wildtrails", "live", "remudero", "craigoley/wild-trails", true],
     ["neondrift", "shadow", "remudero", "craigoley/neon-drift", true],
   ]);
-  // Written out in both rows: an absent mode reads live, so only the row's own key keeps it in shadow.
-  assert.equal([...text.slice(start).matchAll(/^ {4}mode: shadow$/gm)].length, 2);
+  // Written out: an absent mode reads live, so only a row's own key keeps it in shadow. W1-T19004 promoted wildtrails.
+  assert.equal([...text.slice(start).matchAll(/^ {4}mode: shadow$/gm)].length, 1);
   // The registry as it stood before these rows, byte for byte: re-pin it only when an existing row truly changes.
   assert.equal(createHash("sha256").update(text.slice(0, start)).digest("hex"), "9941e0af94d9bea39a7f4ddc377199e904932e648ab1177ca24b951d545dfaf1");
 });
