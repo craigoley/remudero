@@ -6673,7 +6673,7 @@ export async function observePromisedFollowUps(args: {
     const kept = planRecords.filter(task => unique.some(promise => promise.taskId !== undefined && (task.id === promise.taskId || task.plan_refs?.includes(promise.taskId))));
     return { state: "complete", headSha, baseSha, promised: unique,
       planRecords: [...kept.filter(task => task.id !== args.task.id), ...kept.filter(task => task.id === args.task.id)] };
-  } catch (error) { return { state: "unknown", reason: `promise source unavailable at ${at.step} reading ${at.path}: ${String(error)}` }; }
+  } catch (error) { return { state: "unknown", reason: `promise source unavailable: at ${at.step} reading ${at.path}: ${String(error)}` }; }
 }
 
 const followUpReport = (entries: readonly HarvestableFollowUp[]): string =>

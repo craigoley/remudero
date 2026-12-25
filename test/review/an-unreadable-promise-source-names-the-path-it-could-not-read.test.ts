@@ -21,7 +21,7 @@ test("W1-T15802 criterion 2: a failed promise source read names the git step and
   });
   assert.equal(observed.state, "unknown");
   if (observed.state !== "unknown") return;
-  assert.ok(observed.reason.startsWith(`promise source unavailable at show-task-source reading ${source}: `), observed.reason);
+  assert.ok(observed.reason.startsWith(`promise source unavailable: at show-task-source reading ${source}: `), observed.reason);
   assert.ok(observed.reason.includes("boom"), observed.reason);
 });
 
