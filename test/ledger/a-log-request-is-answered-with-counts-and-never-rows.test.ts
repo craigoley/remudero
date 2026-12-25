@@ -9,7 +9,7 @@ import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_STOP_BYTES, logRequestChildRunner } from "#src/lib/log-request-answers.js";
+import { LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_STOP_BYTES, logRequestChildRunner, type LogRequestRun } from "#src/lib/log-request-answers.js";
 import { readLedgerKeyManifest } from "#src/lib/ledger-key-manifest.js";
 import { fieldNameRefusal, logRequestGuide, parseLogRequest, renderLogAnswer, type LogRequestAnswer } from "#src/lib/log-request.js";
 import { answerLogRequests, logRequestChildMain } from "#src/log-request-child.js";
@@ -211,18 +211,46 @@ test("W1-T18522 criterion 1: in a run with coverage the child gets Node's covera
   assert.deepEqual(namesBeyondTheChildsOwn(env), []);
 });
 
+/** A real child reads the host's free memory and ends with `memory` when a busy CI host has little: that outcome says "ask
+ *  again later", so the test asks again rather than read it as a failure. */
+async function askUntilNotMemory(run: (texts: readonly string[]) => Promise<LogRequestRun>, texts: readonly string[]): Promise<LogRequestRun> {
+  let result = await run(texts);
+  for (let i = 0; i < 20 && result.outcome === "memory"; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    result = await run(texts);
+  }
+  return result;
+}
+
+test("W1-T18371 pins the cause of the intermittent failure", async (t) => {
+  const dir = ledger(t);
+  let starts = 0;
+  const run = logRequestChildRunner({ entry: CHILD, stateDir: dir, setPriority: () => {},
+    spawnChild: ((file: string, args: string[], o: object) => {
+      starts += 1;
+      // the first child meets a host with no memory to spare and ends with the memory code; the second meets room.
+      if (starts === 1) return spawn(process.execPath, ["-e", `process.exit(${LOG_REQUEST_MEMORY_EXIT})`], o);
+      return spawn(file, args, o);
+    }) as unknown as typeof spawn });
+  assert.equal((await run([COUNT])).outcome, "memory", "one read alone reports the host's low memory as an outcome");
+  starts = 0;
+  const result = await askUntilNotMemory(run, [COUNT]);
+  assert.ok(result.outcome === "answered", JSON.stringify(result));
+  assert.equal(starts, 2);
+});
+
 test("W1-T18063 criterion 4: a real child answers at the lowest priority with no credential in its environment", async (t) => {
   const dir = ledger(t);
   const started: { env?: NodeJS.ProcessEnv; nice?: number } = {};
   const run = logRequestChildRunner({ entry: CHILD, stateDir: dir, env: { ...process.env, GH_TOKEN: "x", ANTHROPIC_API_KEY: "y" },
     spawnChild: ((file: string, args: string[], o: { env: NodeJS.ProcessEnv }) => { started.env = o.env; return spawn(file, args, o as object); }) as unknown as typeof spawn,
     setPriority: (_pid, nice) => { started.nice = nice; } });
-  const result = await run([COUNT]);
+  const result = await askUntilNotMemory(run, [COUNT]);
   assert.ok(result.outcome === "answered", JSON.stringify(result));
   assert.equal(result.answers[0]!.read.rows, 3);
   assert.equal(started.nice, 19);
   assert.deepEqual(namesBeyondTheChildsOwn(started.env!), []);
-  const refused = await run(["{}"]);
+  const refused = await askUntilNotMemory(run, ["{}"]);
   assert.ok(refused.outcome === "failed" && /instance must name/.test(refused.why), JSON.stringify(refused));
 });
 
