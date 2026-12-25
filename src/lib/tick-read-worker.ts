@@ -25,7 +25,7 @@ import { createBoardSnapshotCache } from "./board-snapshot-cache.js";
 import { createChangedFilesCache } from "./changed-files-cache.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { escalationListingIsRouted, escalationTaskId, issueGatewayRepository, issueUrlRepository, pooledIssueIsCodeRepositorys, ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, type AsyncIssueGateway, type IssueGateway, type OpenIssue, prReferentFromIssueText, escalationHeadSha } from "./escalate.js";
-import { checkRunsRestArgs, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, runsWithUnfinishedJobs, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_MISS_CAP, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, openPrsRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate } from "./open-prs-rest.js";
+import { checkRunsRestArgs, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, runsWithUnfinishedJobs, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_CACHE_MAX_ENTRIES, PLAN_FILING_FILE_MISS_CAP, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, openPrsRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate } from "./open-prs-rest.js";
 import { peekChangedHeads, pruneAcknowledgedChangedHeads } from "./github-event-wake.js";
 import { readDrainLock } from "./drain-lock.js";
 import { DEFAULT_GITHUB_EVENT_WAKE_HEAD_RECHECK_MS, loadDefaultPolicy, type Policy } from "./policy.js";
@@ -1818,11 +1818,18 @@ export function cancelledRequiredChecks(
  */
 export { isPlanOnlyFilingPr };
 
-export type PlanFilingClassificationSource = "emitter-ledger" | "github-files" | "unreadable" | "not-plan-only";
+/** The sources that prove a head plan-only. */
+type PlanFilingProofSource = "emitter-ledger" | "github-files";
+type PlanFilingReadSource = PlanFilingProofSource | "unreadable" | "not-plan-only";
+
+/** What a classification row records. `carried-from-*` is an unreadable read that kept the head's earlier proof. */
+export type PlanFilingClassificationSource = PlanFilingReadSource | `carried-from-${PlanFilingProofSource}`;
 
 export interface PlanFilingClassification {
   isPlanFiling: boolean;
-  source: PlanFilingClassificationSource;
+  /** What this pass read; a carried classification stays `unreadable`, so no reader takes it for a proof. */
+  source: PlanFilingReadSource;
+  carriedFrom?: PlanFilingProofSource;
 }
 
 export interface PlanFilingClassificationEvent {
@@ -1831,19 +1838,64 @@ export interface PlanFilingClassificationEvent {
   source: PlanFilingClassificationSource;
 }
 
-export type ClassifiedOpenPrView = OpenPrView & { planFilingSource: PlanFilingClassificationSource };
+export type ClassifiedOpenPrView = OpenPrView & { planFilingSource: PlanFilingReadSource };
 
-/** Titles and branch names may nominate a read, but only the emitter record or material paths grant it. */
+/** Titles and branch names may nominate a read, but only the emitter record or material paths grant it.
+ *  W1-T10334: `proven` is an earlier proof of this same head. An unreadable read keeps it and never adds one. */
 export function classifyPlanFiling(
   emitterLedger: boolean,
   files: PlanFilingFileObservation | undefined,
+  proven?: PlanFilingProofSource,
 ): PlanFilingClassification {
   if (emitterLedger) return { isPlanFiling: true, source: "emitter-ledger" };
-  if (!files || files.state === "unreadable") return { isPlanFiling: false, source: "unreadable" };
+  if (!files || files.state === "unreadable") {
+    return proven ? { isPlanFiling: true, source: "unreadable", carriedFrom: proven } : { isPlanFiling: false, source: "unreadable" };
+  }
   // W1-T14902: the one rule, shared with the task-hold resolver so the hold and the board classify a PR alike.
   return planFilingFromChangedFiles(files.paths)
     ? { isPlanFiling: true, source: "github-files" }
     : { isPlanFiling: false, source: "not-plan-only" };
+}
+
+/** W1-T10334: each head's complete reading, by ledger path, PR and head, so the read paths of one process share it. */
+const planFilingHeadReadings = new Map<string, PlanFilingProofSource | "not-plan-only">();
+
+/** Keeps a complete reading of one head. A reading that found code is never replaced, so contradicting proofs carry nothing. */
+function rememberPlanFilingReading(key: string, reading: PlanFilingReadSource): void {
+  if (reading === "unreadable") return;
+  const kept = planFilingHeadReadings.get(key) === "not-plan-only" ? "not-plan-only" : reading;
+  planFilingHeadReadings.delete(key);
+  planFilingHeadReadings.set(key, kept);
+  if (planFilingHeadReadings.size > PLAN_FILING_FILE_CACHE_MAX_ENTRIES) {
+    planFilingHeadReadings.delete(planFilingHeadReadings.keys().next().value as string);
+  }
+}
+
+/**
+ * W1-T10334: classifies each open PR, and gives an unreadable read the proof another read path has for the same head:
+ * a reading this process kept, else the file lists the read paths keep beside the ledger, which outlive a restart. The
+ * lists are read with no miss budget, so nothing here asks GitHub.
+ */
+function* classifyPlanFilingsSteps(
+  owner: string, repo: string, ledgerPath: string, raw: readonly RawOpenPr[],
+  emitterPlanFilings: ReadonlyMap<number, boolean>, files: ReadonlyMap<number, PlanFilingFileObservation>, fetch: GhApiFetcher,
+): Steps<Map<number, PlanFilingClassification>> {
+  const headKey = (pr: RawOpenPr) => `${ledgerPath}#${pr.number}@${pr.headRefOid}`;
+  const classify = (pr: RawOpenPr) => {
+    const reading = planFilingHeadReadings.get(headKey(pr));
+    return classifyPlanFiling(emitterPlanFilings.get(pr.number) === true, files.get(pr.number), reading === "not-plan-only" ? undefined : reading);
+  };
+  const unknown = raw.filter((pr) => classify(pr).source === "unreadable" && !planFilingHeadReadings.has(headKey(pr)));
+  if (unknown.length > 0) {
+    const kept = yield* hydratePlanFilingFilesSteps(owner, repo, unknown.map(({ number, headRefOid }) => ({ number, headRefOid })),
+      fetch, loadPlanFilingFileCache(dirname(ledgerPath)), { missCap: 0 });
+    for (const pr of unknown) rememberPlanFilingReading(headKey(pr), classifyPlanFiling(false, kept.get(pr.number)).source);
+  }
+  return new Map(raw.map((pr) => {
+    const classification = classify(pr);
+    rememberPlanFilingReading(headKey(pr), classification.carriedFrom ?? classification.source);
+    return [pr.number, classification] as const;
+  }));
 }
 
 function introducedTaskIdsFromPlanPaths(paths: readonly string[]): string[] {
@@ -2375,11 +2427,12 @@ export function* openPrViewSteps(
     owner, repo, raw, planFilingFiles, io.dependencyIdentityRead ?? fetch, planFilingFileCache,
   );
   lap("dependency_identities");
-  const planFilingClassifications = new Map<number, PlanFilingClassification>();
+  const planFilingClassifications = yield* classifyPlanFilingsSteps(
+    owner, repo, ledgerPath, raw, emitterPlanFilings, planFilingFiles, fetch,
+  );
   for (const pr of raw) {
-    const classification = classifyPlanFiling(emitterPlanFilings.get(pr.number) === true, planFilingFiles.get(pr.number));
-    planFilingClassifications.set(pr.number, classification);
-    deps.onPlanFilingClassification?.({ prNumber: pr.number, headSha: pr.headRefOid, source: classification.source });
+    const { source, carriedFrom } = planFilingClassifications.get(pr.number)!;
+    deps.onPlanFilingClassification?.({ prNumber: pr.number, headSha: pr.headRefOid, source: carriedFrom ? `carried-from-${carriedFrom}` : source });
   }
 
   // MERGE STATE: the LIST endpoint omits `mergeable_state`, so one bounded, hard-capped follow-up fetch per PR (see
