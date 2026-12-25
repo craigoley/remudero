@@ -31,7 +31,9 @@ export const ESCALATION_SPOOL_DIRNAME = "escalation-spool";
 /** The daemon's last drain pass: ISO start time on line 1. Plain text, so bash can read it. */
 export const ESCALATION_SPOOL_DRAIN_PASS = ".drain-pass";
 const DELIVERED_DIRNAME = "delivered";
-/** The source of the memory budget's alert: a condition of the whole host, which every daemon on it meets. */
+/** Not `.json`: the drain and the heartbeat count every `.json` file in the spool as an entry. */
+const NOT_FILED_SUFFIX = ".not-filed";
+/** The source of the memory budget's alert. The host's daemons share that memory, so several often raise it together. */
 export const HOST_MEMORY_ALERT_SOURCE = "memory-budget";
 /** W1-T18954: a condition that returns within a week of its close is the same page again, not a new one. */
 export const REOPEN_WITHIN_MS = 7 * 24 * 3_600_000;
@@ -281,8 +283,9 @@ export interface SpoolPoster {
   escalate: (e: Escalation, firstAt: string) => Promise<string>;
   /** W1-T18954: reopens the page of a condition that came back; false when `escalate` must open one. */
   reopen?: (url: string, e: Escalation) => Promise<boolean>;
-  /** W1-T18954: true for an alert that another daemon on this host posts, so this one drops it. */
-  postedElsewhere?: (entry: SpoolEntry) => boolean;
+  /** W1-T18954: true while another daemon's open page tells the same condition. The entry waits in the spool, so it is
+   *  posted if that page closes first. */
+  toldElsewhere?: (entry: SpoolEntry) => Promise<boolean>;
   close: (url: string, body: string) => Promise<void>;
   comment: (url: string, body: string) => Promise<void>;
   clock: Clock;
@@ -328,12 +331,8 @@ export async function drainEscalationSpool(stateDir: string, d: SpoolPoster): Pr
       continue;
     }
     const taskId = entry.kind === "escalate" ? entry.escalation.taskId : "HOST-ESCALATION";
-    if (d.postedElsewhere?.(entry)) {
-      rmSync(path, { force: true });
-      ledger(stateDir, taskId, HOST_ESCALATION_STEPS.withdrawn, { key: entry.key, source: entry.source, posted_elsewhere: true });
-      continue;
-    }
     try {
+      if (await d.toldElsewhere?.(entry)) continue;
       let url: string;
       let reopened = false;
       if (entry.kind === "escalate") {
@@ -435,22 +434,21 @@ function retryingDedupRead(issues: AsyncIssueGateway): AsyncIssueGateway {
 export function escalationSpoolDrain(
   w: { stateDir: string; ledgerPath: string; issues: () => AsyncIssueGateway; clock: Clock },
   issueAt?: (url: string) => AsyncIssueGateway,
-  postedElsewhere?: SpoolPoster["postedElsewhere"],
+  toldElsewhere?: SpoolPoster["toldElsewhere"],
 ): () => Promise<SpoolDrainResult> {
   const forUrl = (url: string): AsyncIssueGateway => (issueAt ? issueAt(url) : w.issues());
-  // W1-T18954: the episode and reason last ledgered per condition. A pass a minute wrote one `escalation.not_filed` row a minute.
-  const notFiled = new Map<string, string>();
   return () => drainEscalationSpool(w.stateDir, {
     clock: w.clock,
-    ...(postedElsewhere ? { postedElsewhere } : {}),
+    ...(toldElsewhere ? { toldElsewhere } : {}),
     escalate: async (e, firstAt) => {
       const issues = w.issues();
       const unfiled = issueGatewayUnfiled(issues);
-      const key = escalationSpoolKey(e);
-      if (unfiled !== undefined && notFiled.get(key) === `${firstAt} ${unfiled}`) return "";
+      // W1-T18954: the episode and reason last ledgered, on disk so that a restarted daemon does not ledger them again.
+      const marker = join(escalationSpoolDir(w.stateDir), `${escalationSpoolKey(e)}${NOT_FILED_SUFFIX}`);
+      if (unfiled !== undefined && readJson<string>(marker) === `${firstAt} ${unfiled}`) return "";
       const url = await escalateAsync(e, { issues: retryingDedupRead(issues), ledgerPath: w.ledgerPath, runId: e.runId ?? e.taskId });
-      if (unfiled === undefined) notFiled.delete(key);
-      else notFiled.set(key, `${firstAt} ${unfiled}`);
+      if (unfiled === undefined) rmSync(marker, { force: true });
+      else writeAtomic(marker, JSON.stringify(`${firstAt} ${unfiled}`));
       return url;
     },
     reopen: async (url, e) => {

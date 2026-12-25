@@ -674,7 +674,7 @@ import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsy
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
 import { daemonInstanceRegistryPath, deriveDrainWait, fixRoundClaimLane, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
-import { escalationSpoolDrain, HOST_MEMORY_ALERT_SOURCE, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
+import { escalationSpoolDrain, HOST_MEMORY_ALERT_SOURCE, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear, type SpoolEntry } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
@@ -730,8 +730,10 @@ import {
   taskContractRevision,
   ghIssueGateway,
   ghIssueGatewayAsync,
-  issueGatewayRepository,
-  issueGatewayUnfiled,
+  hostEscalationDestination,
+  matchDuplicateEscalation,
+  NEEDS_HUMAN_LABEL,
+  type EscalationDestinationRead,
   maintenanceOperatorChannel,
   presenceMode,
   setPresenceMode,
@@ -862,7 +864,7 @@ import {
   type TaskFilesLandingResult,
 } from "./lib/feedback-landing.js";
 export { readStandingDecisions };
-import { PLAN_DESTINATION_KINDS, resolvePlanDestination, resolvePlanDestinationForTarget, planDestinationPath, planDestinationRepository, type PlanDestinationKind, type PlanDestination, type PlanDestinationRepository } from "./lib/plan-destination.js";
+import { registryEscalationRoute, PLAN_DESTINATION_KINDS, resolvePlanDestination, resolvePlanDestinationForTarget, planDestinationPath, planDestinationRepository, type PlanDestinationKind, type PlanDestination, type PlanDestinationRepository } from "./lib/plan-destination.js";
 import {
   reconcileFeedbackLanding,
   type FeedbackReconcileRoot,
@@ -6942,15 +6944,20 @@ function productTarget(config: Config): DaemonTargetRecord | undefined {
   return target.kind === "record" && !target.record.isSelf ? target.record : undefined;
 }
 
+/** W1-T18954: where a product's daemon files. An unrouted product files in itself, and every named repository, an
+ *  operator's override too, must be private. */
+function productEscalationRoute(code: string): ReturnType<EscalationDestinationRead> {
+  const route = hostEscalationDestination();
+  const named = route.outcome === "unfiled" && route.unrouted === true ? registryEscalationRoute(code) ?? { outcome: "named" as const, repository: code } : route;
+  return named.outcome === "named" ? { ...named, checkPrivate: true } : named;
+}
+
 /** The fleet's own needs-human transport, as the daemon (which holds the App token) speaks it. W1-T18954: a product's
  *  daemon runs the engine's code, so its route is its product's, never that of the checkout it runs from. */
 function fleetIssueGatewayAsync(config: Config, exec?: (args: string[]) => Promise<string>): AsyncIssueGateway {
-  const { owner, repo } = productTarget(config) ?? resolveOwnerRepo();
-  const opts = exec ? { exec } : {};
-  const issues = ghIssueGatewayAsync(owner, repo, opts);
-  if (issueGatewayRepository(issues) !== undefined || issueGatewayUnfiled(issues) !== undefined) return issues;
-  // A product with no route files in itself, and a host alert may only do that where the repository is private.
-  return ghIssueGatewayAsync(owner, repo, { ...opts, destination: () => ({ outcome: "named", repository: `${owner}/${repo}`, checkPrivate: true }) });
+  const product = productTarget(config);
+  const { owner, repo } = product ?? resolveOwnerRepo();
+  return ghIssueGatewayAsync(owner, repo, { ...(exec ? { exec } : {}), ...(product ? { destination: () => productEscalationRoute(`${owner}/${repo}`) } : {}) });
 }
 
 /** W1-T16312 — the gateway for the issue a spooled close or comment names: its own repository, whatever the host's
@@ -6968,9 +6975,18 @@ function spooledIssueGatewayAt(exec?: (args: string[]) => Promise<string>): (url
 /** The daemon's drain of what host-side code spooled because it could not post (host-escalation-spool.ts).
  *  `exec` injects the `gh` transport (tests); production passes none. */
 export function escalationSpoolDrainWiring(config: Config, clock: Clock = systemClock, exec?: (args: string[]) => Promise<string>): ReturnType<typeof escalationSpoolDrain> {
-  // Core's daemon meets the same host memory and posts it, so a product's daemon opens no page of its own for it.
+  // W1-T18954: while core's page says that these starts wait for memory, a product's page would say it twice.
+  const toldByCore = async (entry: SpoolEntry): Promise<boolean> => {
+    const product = entry.kind === "escalate" && entry.source === HOST_MEMORY_ALERT_SOURCE ? productTarget(config) : undefined;
+    if (entry.kind !== "escalate" || product === undefined) return false;
+    const route = productEscalationRoute(`${product.owner}/${product.repo}`);
+    if (route.outcome !== "named") return false;
+    const core = resolveOwnerRepo();
+    const open = await ghIssueGatewayAsync(core.owner, core.repo, { ...(exec ? { exec } : {}), destination: () => route }).listOpen?.(NEEDS_HUMAN_LABEL);
+    return matchDuplicateEscalation(entry.escalation, open ?? []) !== undefined;
+  };
   return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues: () => fleetIssueGatewayAsync(config, exec), clock },
-    spooledIssueGatewayAt(exec), (entry) => entry.source === HOST_MEMORY_ALERT_SOURCE && productTarget(config) !== undefined);
+    spooledIssueGatewayAt(exec), toldByCore);
 }
 
 /** The daemon's live-edit ladder (live-edit-ladder.ts): its own tree and the install tree, escalating

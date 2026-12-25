@@ -16,14 +16,14 @@ import { pathToFileURL } from "node:url";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { fixedClock, type Clock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
-import { escalationCodeRepository, type Escalation } from "#src/lib/escalate.js";
+import { escalateAsync, escalationCodeRepository, ghIssueGatewayAsync, type Escalation } from "#src/lib/escalate.js";
 import {
   escalationSpoolDir, type escalationSpoolDrain, HOST_MEMORY_ALERT_SOURCE, REOPEN_WITHIN_MS, spoolEscalation, spoolIssueAction,
   type SpoolEntry, type SpoolMeta, withdrawSpooledEscalation,
 } from "#src/lib/host-escalation-spool.js";
 import { parseInstanceRegistry } from "#src/lib/instance-registry.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { writeDaemonTargetRecord } from "#src/lib/repo-location.js";
+import { resolveOwnerRepo, writeDaemonTargetRecord } from "#src/lib/repo-location.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 // Loaded by a computed URL, not a static import: a direct importer of run-task counts against the affected-suite
@@ -189,12 +189,13 @@ function productRig(t: TestContext, target: string | undefined, opts: { visibili
     return "";
   };
   const config = { root, claudeBin: "/bin/true" } as Config;
-  // One drain per daemon life; its clock moves with the pass.
+  // One drain per daemon life, so `restart` makes a new one; its clock moves with the pass.
   let nowMs = T0;
   const clock: Clock = { now: () => nowMs, date: () => new Date(nowMs), iso: () => new Date(nowMs).toISOString() };
-  const drain = escalationSpoolDrainWiring(config, clock, exec);
+  let drain = escalationSpoolDrainWiring(config, clock, exec);
   return {
-    dir, issues, calls,
+    dir, issues, calls, exec,
+    restart: () => { drain = escalationSpoolDrainWiring(config, clock, exec); },
     pass: (atMs = T0) => { nowMs = atMs; return withLiveWritesAllowed(() => drain()); },
     pending: () => existsSync(escalationSpoolDir(dir)) ? readdirSync(escalationSpoolDir(dir)).filter((n) => n.endsWith(".json")) : [],
     rows: (step: string) => existsSync(join(dir, "ledger.ndjson"))
@@ -226,6 +227,20 @@ test("W1-T18954 criterion 1: a product that no registry row routes files in itse
   assert.equal(shut.pending().length, 1, "the alert stays queued");
 });
 
+test("W1-T18954 criterion 1: an operator's own escalation repository is used only while it is private", async (t) => {
+  for (const isPrivate of [true, false]) {
+    const chosen = isPrivate ? "example/chosen-private" : "example/chosen-public";
+    const r = productRig(t, PRODUCT, { visibility: { [chosen]: isPrivate } });
+    process.env.RMD_ESCALATION_REPOSITORY = chosen;
+    spoolEscalation(r.dir, alert(), metaAt());
+    const result = await r.pass();
+    delete process.env.RMD_ESCALATION_REPOSITORY;
+    assert.deepEqual(result, isPrivate ? { delivered: 1, failed: 0 } : { delivered: 0, failed: 1 });
+    assert.deepEqual(r.issues.map((issue) => issue.repo), isPrivate ? [chosen] : [], "nothing is posted in public");
+    assert.equal(r.pending().length, isPrivate ? 0 : 1);
+  }
+});
+
 test("W1-T18954 criterion 2: an alert that has no route is recorded once per episode and stays queued", async (t) => {
   const r = productRig(t, undefined);
   spoolEscalation(r.dir, alert(), metaAt());
@@ -233,6 +248,10 @@ test("W1-T18954 criterion 2: an alert that has no route is recorded once per epi
   assert.equal(r.rows("escalation.not_filed").length, 1);
   assert.equal(r.pending().length, 1);
   assert.deepEqual(r.calls, [], "it still files nowhere");
+  r.restart();
+  assert.deepEqual(await r.pass(T0 + 5 * MINUTE), { delivered: 0, failed: 1 });
+  assert.equal(r.rows("escalation.not_filed").length, 1, "a restarted daemon does not record it again");
+  assert.equal(r.pending().length, 1);
 
   withdrawSpooledEscalation(r.dir, alert(), "over", metaAt(T0 + 6 * MINUTE));
   spoolEscalation(r.dir, alert(), metaAt(T0 + 7 * MINUTE));
@@ -241,18 +260,45 @@ test("W1-T18954 criterion 2: an alert that has no route is recorded once per epi
   assert.equal(r.rows("escalation.not_filed").length, 2, "a new episode is recorded again");
 });
 
-test("W1-T18954 criterion 3: a product's daemon opens no page for host memory, and core's still tries to", async (t) => {
-  const product = productRig(t, PRODUCT);
-  spoolEscalation(product.dir, { ...alert(), taskId: "MEMORY-BUDGET" }, metaAt(T0, HOST_MEMORY_ALERT_SOURCE));
-  assert.deepEqual(await product.pass(), { delivered: 0, failed: 0 });
-  assert.deepEqual(product.calls, []);
-  assert.deepEqual(product.pending(), []);
-  assert.equal(product.rows("host_escalation.withdrawn")[0]?.posted_elsewhere, true, "the ledger says who posts it");
+const starts = (workerClass: string): Escalation => ({ ...alert(), taskId: "MEMORY-BUDGET", summary: `${workerClass} starts wait for memory` });
+/** Core's daemon opens its own page for these starts, in the same private repository. */
+async function corePage(r: ReturnType<typeof productRig>, e: Escalation): Promise<Issue> {
+  const core = resolveOwnerRepo();
+  const issues = ghIssueGatewayAsync(core.owner, core.repo, { exec: r.exec, destination: () => ({ outcome: "named", repository: PRIVATE }) });
+  const url = await withLiveWritesAllowed(() => escalateAsync(e, { issues, ledgerPath: join(r.dir, "ledger.ndjson"), runId: "core" }));
+  return r.issues.find((issue) => issue.url === url)!;
+}
 
-  const core = productRig(t, undefined);
-  spoolEscalation(core.dir, { ...alert(), taskId: "MEMORY-BUDGET" }, metaAt(T0, HOST_MEMORY_ALERT_SOURCE));
-  await core.pass();
-  assert.equal(core.pending().length, 1, "the engine's daemon keeps it");
+test("W1-T18954 criterion 3: a product's daemon opens no memory page while core's page tells the same, and posts it once that page closes", async (t) => {
+  const r = productRig(t, PRODUCT);
+  const page = await corePage(r, starts("implement"));
+  spoolEscalation(r.dir, starts("implement"), metaAt(T0, HOST_MEMORY_ALERT_SOURCE));
+  assert.deepEqual(await r.pass(), { delivered: 0, failed: 0 });
+  assert.deepEqual(r.issues, [page], "one page, and nothing added to it");
+  assert.deepEqual(page.comments, []);
+  assert.equal(r.pending().length, 1, "the alert waits");
+
+  page.open = false;
+  assert.deepEqual(await r.pass(T0 + MINUTE), { delivered: 1, failed: 0 });
+  assert.equal(r.issues.length, 2, "the product still waits for memory and core no longer says so");
+  assert.equal(escalationCodeRepository(r.issues[1]!.body), PRODUCT);
+});
+
+test("W1-T18954 criterion 3: a product's memory alert that core does not tell is posted, and one that ends while it waits is not", async (t) => {
+  const alone = productRig(t, PRODUCT);
+  await corePage(alone, starts("review"));
+  spoolEscalation(alone.dir, starts("implement"), metaAt(T0, HOST_MEMORY_ALERT_SOURCE));
+  assert.deepEqual(await alone.pass(), { delivered: 1, failed: 0 });
+  assert.equal(alone.issues.length, 2, "core's page is about other starts");
+
+  const ended = productRig(t, PRODUCT);
+  const page = await corePage(ended, starts("implement"));
+  spoolEscalation(ended.dir, starts("implement"), metaAt(T0, HOST_MEMORY_ALERT_SOURCE));
+  await ended.pass();
+  withdrawSpooledEscalation(ended.dir, starts("implement"), "a start fits", metaAt(T0 + MINUTE, HOST_MEMORY_ALERT_SOURCE));
+  page.open = false;
+  assert.deepEqual(await ended.pass(T0 + 2 * MINUTE), { delivered: 0, failed: 0 });
+  assert.equal(ended.issues.length, 1);
 });
 
 test("W1-T18954 criterion 4: a condition that comes back reopens its page and opens no new one", async (t) => {
