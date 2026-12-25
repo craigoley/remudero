@@ -1437,7 +1437,7 @@ function suiteExactReFor(roots: readonly SuiteRoot[]): RegExp {
   return isDefaultSuite(roots) ? TEST_PATH_EXACT_RE : suitePathExactRe(roots);
 }
 
-/** The checkout's OWN Vitest CLI — same pinning argument as {@link pinnedPlaywrightCli}: `npx`
+/** The checkout's OWN Vitest CLI — same pinning argument as {@link ownBrowserInstall}: `npx`
  *  resolves a NAME and on a cache miss fetches a different Vitest than this checkout installed. */
 export function pinnedVitestCli(cwd: string): string {
   return join(cwd, "node_modules", "vitest", "vitest.mjs");
@@ -2367,7 +2367,7 @@ export class ProofCannotLoadError extends RmdError {
     super("usage", GENERIC_EXIT_CODE, `proof test files could not load after a toolchain refresh: ${loadError}`, { loadError });
   }
 }
-export type BrowserPreflightRunner = (cwd: string) => void;
+export type BrowserPreflightRunner = (cwd: string, proofStartsBrowser?: boolean) => void;
 
 export interface ProofExecutionDeps {
   preflightBrowsers?: BrowserPreflightRunner;
@@ -2395,9 +2395,12 @@ const refusedProofPrimes = new Map<string, DependencyGenerationRefusalReceipt>()
  * this is NOT keyed by cwd the way {@link npmCiPrimed} is. */
 let browserPreflightDone = false;
 let browserPreflightPending: Promise<void> | undefined;
+/** The module {@link ownBrowserInstall} resolves this installation's Playwright from. */
+let browserInstallFrom: string = import.meta.url;
 
 /** Reset the process memo only in an isolated proof test, never in the review daemon. */
-export function resetBrowserPreflightForTests(): void {
+export function resetBrowserPreflightForTests(from: string = import.meta.url): void {
+  browserInstallFrom = from;
   browserPreflightDone = false;
   browserPreflightPending = undefined;
 }
@@ -3920,6 +3923,13 @@ class ProofRunnerUnavailableError extends RmdError {
   }
 }
 
+/** W1-T18900: the browser a proof starts is not installed, and this installation's own Playwright does not provide it. */
+class ProofBrowserUnavailableError extends RmdError {
+  constructor(missing: readonly string[]) {
+    super("usage", GENERIC_EXIT_CODE, `could not look: ${missing.join(", ")} is not installed, and this installation's Playwright does not provide it`, { missing });
+  }
+}
+
 /**
  * Required Chromium builds from pinned Playwright's `browsers.json` (e.g. `chromium-headless-shell` 1234 ->
  * `chromium_headless_shell-1234`). Trap: #863's bump falsely posted `executed_fail` (#892).
@@ -3983,38 +3993,74 @@ function oneLineErrorCause(error: unknown): string {
   return first ?? "unknown error";
 }
 
-/** Production {@link ensureBrowsers} wiring, memoised per process — the browser cache is HOST-global (not per-checkout
- * like `node_modules`), so one check per review process covers every proof it goes on to run. */
-function ensureBrowsersOnce(cwd: string): void {
-  if (browserPreflightDone) return;
+/** The Chromium builds this checkout's pinned Playwright wants and this host has not installed. An unreadable manifest names none. */
+function missingChromiumDirs(cwd: string): string[] {
+  let required: string[];
+  try {
+    required = requiredChromiumDirs(readFileSync(join(cwd, "node_modules", "playwright-core", "browsers.json"), "utf8"));
+  } catch {
+    return []; // Reason: without a readable manifest nothing says which build is wanted, so nothing is installed.
+  }
+  return required.filter((dir) => !existsSync(join(playwrightCacheRoot(), dir, "INSTALLATION_COMPLETE")));
+}
+
+/** W1-T18900: the browser install a review runs: this installation's own Playwright and the first install's settings. */
+export interface BrowserInstall { cli: string; provides: readonly string[]; env: NodeJS.ProcessEnv }
+
+/** Undefined when this installation has no Playwright of its own to run. `from` is the module it resolves from. */
+export function ownBrowserInstall(from: string = browserInstallFrom, parent: NodeJS.ProcessEnv = process.env): BrowserInstall | undefined {
+  try {
+    const playwright = createRequire(from).resolve("playwright/package.json");
+    const driver = createRequire(playwright).resolve("playwright-core/package.json");
+    return {
+      cli: join(dirname(playwright), "cli.js"),
+      provides: requiredChromiumDirs(readFileSync(join(dirname(driver), "browsers.json"), "utf8")),
+      env: { ...proofInstallEnv(parent), PLAYWRIGHT_BROWSERS_PATH: playwrightCacheRoot(parent) },
+    };
+  } catch {
+    return undefined; // Reason: the caller then answers that it could not look, and names the missing build.
+  }
+}
+
+/** The install that fetches every `missing` build, or undefined. A proof whose own file starts a browser is then not run,
+ *  because its result would say nothing about the change. */
+function installFor(missing: readonly string[], proofStartsBrowser: boolean): BrowserInstall | undefined {
+  const own = ownBrowserInstall();
+  if (own !== undefined && missing.every((dir) => own.provides.includes(dir))) return own;
+  const unavailable = new ProofBrowserUnavailableError(missing);
+  if (proofStartsBrowser) throw unavailable;
+  console.log(`(browser preflight: ${unavailable.message})`);
+  return undefined;
+}
+
+/** Production {@link ensureBrowsers} wiring. The download is tried once per process — the browser cache is HOST-global (not
+ * per-checkout like `node_modules`), so one try covers every proof a review goes on to run. */
+function ensureBrowsersOnce(cwd: string, proofStartsBrowser = false): void {
+  const missing = missingChromiumDirs(cwd);
+  if (missing.length === 0) return;
+  const install = installFor(missing, proofStartsBrowser);
+  if (install === undefined || browserPreflightDone) return;
   browserPreflightDone = true; // attempted regardless of outcome — never retry-storm a download
-  const manifest = join(cwd, "node_modules", "playwright-core", "browsers.json");
   ensureBrowsers({
-    browsersJsonText: existsSync(manifest) ? readFileSync(manifest, "utf8") : null,
-    isInstalled: (dir) => existsSync(join(playwrightCacheRoot(), dir, "INSTALLATION_COMPLETE")),
-    install: () => installPinnedChromium(cwd),
+    browsersJsonText: readFileSync(join(cwd, "node_modules", "playwright-core", "browsers.json"), "utf8"),
+    isInstalled: (dir) => !missing.includes(dir),
+    install: () => installPinnedChromium(install),
     log: (m) => console.log(m),
   });
 }
 
-async function ensureBrowsersOnceAsync(cwd: string): Promise<void> {
-  if (browserPreflightPending) return browserPreflightPending;
-  if (browserPreflightDone) return;
+async function ensureBrowsersOnceAsync(cwd: string, proofStartsBrowser = false): Promise<void> {
+  if (browserPreflightPending) await browserPreflightPending;
+  const missing = missingChromiumDirs(cwd);
+  if (missing.length === 0) return;
+  const install = installFor(missing, proofStartsBrowser);
+  if (install === undefined || browserPreflightDone) return;
   browserPreflightDone = true;
   const preflight = async (): Promise<void> => {
-    const manifest = join(cwd, "node_modules", "playwright-core", "browsers.json");
-    let required: string[];
-    try {
-      required = requiredChromiumDirs(readFileSync(manifest, "utf8"));
-    } catch {
-      return; // An unreadable manifest is the same best-effort outcome as the sync preflight.
-    }
-    const missing = required.filter((dir) => !existsSync(join(playwrightCacheRoot(), dir, "INSTALLATION_COMPLETE")));
-    if (missing.length === 0) return;
     console.log(`(browser preflight: installing Chromium for the pinned Playwright — missing ${missing.join(", ")})`);
     try {
-      await execFileAsync(process.execPath, [pinnedPlaywrightCli(cwd), "install", "chromium"], {
-        cwd, timeout: 600_000, killSignal: "SIGKILL",
+      await execFileAsync(process.execPath, [install.cli, "install", "chromium"], {
+        cwd: dirname(install.cli), env: install.env, timeout: 600_000, killSignal: "SIGKILL",
       });
     } catch (error) {
       console.log(`(browser preflight: install FAILED — ${oneLineErrorCause(error)}; browser proofs may report exec_error)`);
@@ -4084,16 +4130,12 @@ function hostedCiPassedProofFiles(
     resolution.files.every(file => hosted.get(file) === "passed");
 }
 
-/** The checkout's own Playwright CLI, never `npx` (which may fetch a different version and browser). */
-export function pinnedPlaywrightCli(cwd: string): string {
-  return join(cwd, "node_modules", "playwright", "cli.js");
-}
-
-// diff-cov: process-boundary — the irreducible browser download; argv is asserted via pinnedPlaywrightCli,
-// decisions live in ensureBrowsers.
-function installPinnedChromium(cwd: string): void {
-  execFileSync(process.execPath, [pinnedPlaywrightCli(cwd), "install", "chromium"], {
-    cwd,
+// diff-cov: process-boundary — the irreducible browser download; its command comes from ownBrowserInstall and its
+// decisions live in ensureBrowsers and installFor.
+function installPinnedChromium(install: BrowserInstall): void {
+  execFileSync(process.execPath, [install.cli, "install", "chromium"], {
+    cwd: dirname(install.cli),
+    env: install.env,
     stdio: "pipe",
     timeout: 600_000,
     // W1-T3266: the longest bound in this module, and therefore the one whose failure to fire
@@ -4486,7 +4528,7 @@ export function execWhitelistedProof(
     args = argsWithCheckoutRunner(whitelisted, args, cwd);
     // Same placement as ensureDeps: a `grep` proof never launches a browser; a resolved set with no browser import skips this CDN-facing step.
     if (preflightFiles === undefined || preflightFiles.length === 0 || resolvedTestFilesNeedBrowserPreflight(cwd, preflightFiles)) {
-      (deps.preflightBrowsers ?? ensureBrowsersOnce)(cwd);
+      (deps.preflightBrowsers ?? ensureBrowsersOnce)(cwd, (preflightFiles?.length ?? 0) > 0);
     }
   }
   // R-18: BEFORE the spawn, and outside the try on purpose — a target outside the checkout is not an execution
@@ -4769,8 +4811,8 @@ export async function execWhitelistedProofAsync(
     }
     args = argsWithCheckoutRunner(whitelisted, args, cwd);
     if (preflightFiles === undefined || preflightFiles.length === 0 || resolvedTestFilesNeedBrowserPreflight(cwd, preflightFiles)) {
-      if (deps.preflightBrowsers) deps.preflightBrowsers(cwd);
-      else await ensureBrowsersOnceAsync(cwd);
+      if (deps.preflightBrowsers) deps.preflightBrowsers(cwd, (preflightFiles?.length ?? 0) > 0);
+      else await ensureBrowsersOnceAsync(cwd, (preflightFiles?.length ?? 0) > 0);
     }
   }
   signal?.throwIfAborted();
@@ -5817,7 +5859,7 @@ export function judgeCriterion(
               proofExec = "not_executable";
               reason = `${reason} — NOTE: the proof sandbox could not start (${e.sandboxReason}); not executed, keyword floor applied`;
             }
-          } else if (e instanceof ProofRunnerUnavailableError) {
+          } else if (e instanceof ProofRunnerUnavailableError || e instanceof ProofBrowserUnavailableError) {
             proofExec = "not_executable";
             proofSkip = "runner-absent";
             reason =
