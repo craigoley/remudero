@@ -3688,6 +3688,8 @@ export function watchDispatchSpawn(
     log: (step: string, fields: Record<string, unknown>) => void;
     /** The daemon's recycle-PAUSE reader: a pending recycle ends the round on the checkpoint path. */
     recyclePending?: () => string | undefined;
+    /** Only a run child gives its collection here: it then forgets the bound's history once the bound is derived. */
+    collectAfterBound?: () => Promise<unknown>;
   },
   seams: {
     runWatchdog?: typeof runQuietWorkerWatchdog;
