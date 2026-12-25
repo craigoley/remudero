@@ -870,6 +870,25 @@ export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintVio
   return violations;
 }
 
+/** W1-T18828: what a proof starts with for remudero-ops' ops-gate (its PROOF_PREFIXES): the one copy core reads. */
+export const PLAN_GATE_PROOF_PREFIXES = ["unit test:", "grep:"] as const;
+
+/** Whether the plan PR's gate reads `proof` as executable: it starts, letter for letter, with one of the two prefixes. */
+export const hasPlanGateProofPrefix = (proof: string): boolean => PLAN_GATE_PROOF_PREFIXES.some((prefix) => proof.startsWith(prefix));
+
+/** W1-T18828 — a proof this linter can run and the plan PR's gate refuses. {@link parseWhitelistedProof} runs prose that names
+ *  one test file; ops-gate reads the prefix alone, so two machine filings went red (ops #6704 and #7489) and #7489 held two
+ *  good records back with it. Only the checks that run before a plan PR opens ask this; a filed record is not judged again. */
+export function planGateProofViolations(task: Task): LintViolation[] {
+  return (task.acceptance ?? []).flatMap((criterion, i): LintViolation[] => {
+    const proof = criterion.proof ?? "";
+    if (criterion.satisfied_by || isDemonstrationProof(proof) || hasPlanGateProofPrefix(proof) || !parseWhitelistedProof(proof)) return [];
+    return [{ check: "proof-dialect", severity: "block", message:
+      `criterion ${i + 1} ("${(criterion.claim ?? "").slice(0, 60)}") proof "${proof.trim().slice(0, 80)}" does not start with ` +
+      "`unit test:` or `grep:`, so the plan PR's gate refuses it: rewrite as `unit test: <path-or-test-title>` or `grep: <pattern> in <path>`" }];
+  });
+}
+
 // ── PROOF-RESOLVABILITY (W1-T101 — a dialect prefix is a promise) ───────────
 // A dialect prefix promises a resolvable artifact ({@link PROOF_PAYLOAD_SHAPES}); no prefix is
 // untouched. TRAP: parseTestTarget accepts any non-path `unit test:` body, including zero matches.

@@ -9,6 +9,7 @@ import { dispatchOrder } from "./drain.js";
 import { taskIdFromRunBranch, creditsByAnchoredTrailer } from "./status.js";
 import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, DEFAULT_GH_REFUSAL_BACKOFF_FLOOR_MS, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { RmdError } from "./errors.js";
+import { hasPlanGateProofPrefix } from "./task-linter.js";
 
 type Json = Record<string, unknown>;
 export type MigrationOptions = { publicRoot: string; publicCommit: string; publicRepo: string; opsRoot: string; opsCommit: string; opsRepo: string };
@@ -166,11 +167,11 @@ export function judgeOpsBatch(size: OpsCatalogSize, originals: readonly string[]
   const produced = { shards: size.shards + originals.length, bytes: size.bytes + bytes };
   if (opsCatalogBoundRefusal(produced, io)) return unknown("catalog_incompatible");
 }
-/** remudero-ops scripts/ops-gate.rb REQUIRED_KEYS without "id", NON_EMPTY_KEYS, RISKS, PROOF_PREFIXES and DEMONSTRATION_RE. */
+/** remudero-ops scripts/ops-gate.rb REQUIRED_KEYS without "id", NON_EMPTY_KEYS, RISKS and DEMONSTRATION_RE; its
+ *  PROOF_PREFIXES are {@link PLAN_GATE_PROOF_PREFIXES}. */
 const OPS_GATE_REQUIRED_KEYS = ["title", "repo", "type", "verify", "risk", "status", "attempts", "acceptance"] as const;
 const OPS_GATE_NON_EMPTY_KEYS = ["title", "repo", "type", "verify", "status", "attempts"] as const;
 const OPS_GATE_RISKS: readonly unknown[] = ["low", "medium", "high"];
-const OPS_GATE_PROOF_PREFIXES = ["unit test:", "grep:"] as const;
 const OPS_GATE_DEMONSTRATION = /^demonstration:[ \t\r\n\f\v]*[^ \t\r\n\f\v]/i;
 // Ruby's String#strip set, so a value of other Unicode spaces is not blank, as the gate reads it.
 const rubyStrip = (value: string): string => value.replace(/^[\0\t\n\v\f\r ]+|[\0\t\n\v\f\r ]+$/g, "");
@@ -220,7 +221,7 @@ export function opsGateShapeProblems(task: Json): string[] {
     if (!filled(proof)) problems.push(`acceptance item ${n} has no 'proof'`);
     else if (OPS_GATE_DEMONSTRATION.test(rubyStrip(proof))) {
       if (task.verify !== "human") problems.push(`acceptance item ${n} has a 'demonstration:' proof on a task that is not 'verify: human'`);
-    } else if (!OPS_GATE_PROOF_PREFIXES.some(prefix => proof.startsWith(prefix))) {
+    } else if (!hasPlanGateProofPrefix(proof)) {
       problems.push(`acceptance item ${n} has a 'proof' that does not start with 'unit test:' or 'grep:'`);
     }
   });
