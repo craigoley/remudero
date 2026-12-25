@@ -2065,6 +2065,12 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(spawnGuard) && spawnGuardEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(spawnGuard);
   }
+  // W1-T16905: a coverage shard missed the fix-arm learning suite on these recorded edges, which it does not import.
+  const fixArmsLearn = suitePath("test/fix-lane/fix-arms-learn-by-kind-of-red-round-and-pr.test.ts");
+  const fixArmsLearnEdges = ["src/lib/affected-suites.ts", suitePath("test/the-affected-suite-selector-runs-in-shadow.test.ts")];
+  if (input.files.has(fixArmsLearn) && fixArmsLearnEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(fixArmsLearn);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
   // W1-T18546: a path a suite names relative to itself is no edge of the import graph, so the walk above missed it.
