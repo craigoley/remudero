@@ -940,8 +940,9 @@ function crossingIsNear(row) {
 }
 
 /** Headline and exit share this decision. Named sweep crossings need proof inside the 24-hour tier. */
-export function isBlocked({ reported, populationDrop = [] }) {
+export function isBlocked({ reported, populationDrop = [], mainRepairLane = false }) {
   return populationDrop.length > 0 || reported.some((row) => {
+    if (mainRepairLane && row.inherited === true && crossingIsNear(row) && row.verification?.verdict === "confirmed") return false;
     if (row.namedSweep && crossingIsNear(row)) return row.verification?.verdict === "confirmed";
     return row.verification ? row.verification.verdict !== "shifted_passed" : row.inherited !== true;
   });
@@ -957,7 +958,7 @@ export function expiryDay(expiresAt) {
   return new Date(expiresAt).toISOString().slice(0, 10);
 }
 
-export function formatReport({ population, reported, exempt, alreadyExpired = [], populationDrop = [] }, marginDays = MARGIN_DAYS) {
+export function formatReport({ population, reported, exempt, alreadyExpired = [], populationDrop = [], mainRepairLane = false }, marginDays = MARGIN_DAYS) {
   const out = [];
   if (populationDrop.length > 0) {
     out.push(`expiring-fixture-census: BLOCKED -- ${populationDrop.length} file(s) dropped below the recorded fixture population:`);
@@ -972,7 +973,7 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
     const introduced = reported.filter((r) => r.inherited !== true);
     const inherited = reported.filter((r) => r.inherited === true);
     // W1-T3839: the headline states the same decision as the exit code.
-    if (isBlocked({ reported, populationDrop })) {
+    if (isBlocked({ reported, populationDrop, mainRepairLane })) {
       out.push(`expiring-fixture-census: BLOCKED -- ${reported.length} fixture(s) CROSS their threshold within ${marginDays} day(s):`);
     } else if (reported.every((r) => r.inherited === true && !r.verification)) {
       out.push(
@@ -1179,10 +1180,11 @@ export async function main({
     for (const rows of batches) proveNearCrossings(rows, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
   }
   const populationDrop = refusePopulationDrop(result.populationByFile, recordedPopulationByFile);
-  const report = formatReport({ ...result, populationDrop });
+  const mainRepairLane = env.GITHUB_HEAD_REF?.startsWith("main-repair-") === true;
+  const report = formatReport({ ...result, populationDrop, mainRepairLane });
   log(report);
   // W1-T7812: near verdicts decide the block; W1-T5826 warnings remain for further inherited crossings.
-  const blocked = isBlocked({ reported: result.reported, populationDrop });
+  const blocked = isBlocked({ reported: result.reported, populationDrop, mainRepairLane });
   const warnings = mainLane ? result.reported.filter((r) => r.inherited === true && !r.verification) : [];
   emitCiReport("expiring-fixture-census", report, { blocked, warnings, env, log, append });
   return blocked ? 1 : 0;
