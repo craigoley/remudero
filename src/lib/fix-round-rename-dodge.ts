@@ -7,8 +7,11 @@ import { CST, Parser } from "yaml";
 import { declaredRemedySwap } from "./census-remedy-swaps.js";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 
-/** `localTo` is set only when OLD was a function-local name wherever it was renamed: the repo paths of those files. */
-type RenamePair = { old: string; next: string; localTo?: readonly string[] };
+/**
+ * `localTo` is set only when OLD was a function-local name wherever it was renamed: the repo paths of those files.
+ * `retained` is set only when every one of those files still names OLD in code after the round, so nothing removed it.
+ */
+type RenamePair = { old: string; next: string; localTo?: readonly string[]; retained?: true };
 
 const STRING_LITERAL = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
 const SOURCE_TOKEN = new RegExp(`${STRING_LITERAL.source}|//[^\\n]*|/\\*[\\s\\S]*?\\*/|[A-Za-z_$][\\w$]*|\\s+|[^\\w\\s]`, "g");
@@ -332,7 +335,9 @@ export function renamePairs(diff: string): RenamePair[] {
   return pairsInHunks(sourceHunks(diff));
 }
 
-function pairsInHunks(hunks: readonly SourceHunk[], before?: CodeByPath, after?: CodeByPath): RenamePair[] {
+function pairsInHunks(
+  hunks: readonly SourceHunk[], before?: CodeByPath, after?: CodeByPath, stillNames?: (file: string, name: string) => boolean,
+): RenamePair[] {
   const pairs = new Map<string, { pair: RenamePair; hunks: SourceHunk[] }>();
   const codeNames = (lines: readonly string[], numbers: readonly number[], source?: ReadonlyMap<number, NameToken[]>) =>
     lines.map((line, i) => {
@@ -363,7 +368,13 @@ function pairsInHunks(hunks: readonly SourceHunk[], before?: CodeByPath, after?:
     const local = before !== undefined && renamedIn.every((hunk) =>
       [...before.get(hunk.previousFile ?? hunk.file)!.values()].flat()
         .every((token) => token.text !== pair.old || token.name === false || token.local === true));
-    return local ? { ...pair, localTo: [...new Set(renamedIn.flatMap((hunk) => [hunk.previousFile ?? hunk.file, hunk.file]))] } : pair;
+    // With no tree after the round, OLD is not known to remain anywhere.
+    const retained = stillNames !== undefined && renamedIn.every((hunk) => stillNames(hunk.file, pair.old));
+    return {
+      ...pair,
+      ...(local ? { localTo: [...new Set(renamedIn.flatMap((hunk) => [hunk.previousFile ?? hunk.file, hunk.file]))] } : {}),
+      ...(retained ? { retained } : {}),
+    };
   });
 }
 
@@ -500,6 +511,22 @@ function functionLocalOffsets(path: string, source: string): Set<number> {
   return offsets;
 }
 
+/**
+ * Whether a file still names `old` in code. A comment, a literal, a type keyword in a type and a contextual keyword
+ * spelled as syntax (`type Id =`, `} from "a"`, `get size()`) are not that name.
+ */
+function namesInCode(path: string, source: string, old: string): boolean {
+  const { tokens, values } = producerTokens(path, source);
+  const inferred = values === undefined ? typePositions(tokens) : undefined;
+  return tokens.some((token, i) => {
+    if (token.text !== old) return false;
+    const { name, typePosition } = classifyName(token, values, inferred?.[i] ?? false);
+    if (name === false || typePosition) return false;
+    return name === "identifier" ||
+      (VALUE_POSITION.test(tokens[i - 1]?.text ?? "") && !/^[\w$"'`{*#]/.test(tokens[i + 1]?.text ?? ""));
+  });
+}
+
 /** Project full-file tokens onto the changed Git lines. Portions of a multiline literal stay opaque. */
 function namesOnLines(path: string, source: string, changed: ReadonlySet<number>, locals?: ReadonlySet<number>): Map<number, NameToken[]> {
   const { tokens, values } = producerTokens(path, source);
@@ -543,6 +570,7 @@ async function renamesInTrees(diff: string, readBefore: ReadSource, readAfter: R
     }
   }
   // Read each changed source file once per side. Within a side, keep the Git reads sequential.
+  const afterSources = new Map<string, string>();
   const load = async (side: typeof before, read: ReadSource, localsOf?: typeof functionLocalOffsets): Promise<CodeByPath> => {
     const result = new Map<string, Map<number, NameToken[]>>();
     for (const [file, lines] of side) {
@@ -552,8 +580,13 @@ async function renamesInTrees(diff: string, readBefore: ReadSource, readAfter: R
     return result;
   };
   // Only the base tree says what scope OLD had.
-  const [oldCode, newCode] = await Promise.all([load(before, readBefore, functionLocalOffsets), load(after, readAfter)]);
-  return { pairs: pairsInHunks(hunks, oldCode, newCode), bindingRewrites: bindingsInHunks(hunks, oldCode, newCode) };
+  const [oldCode, newCode] = await Promise.all([load(before, readBefore, functionLocalOffsets), load(after, async (file) => {
+    const source = await readAfter(file);
+    afterSources.set(file, source);
+    return source;
+  })]);
+  const stillNames = (file: string, name: string) => namesInCode(file, afterSources.get(file)!, name);
+  return { pairs: pairsInHunks(hunks, oldCode, newCode, stillNames), bindingRewrites: bindingsInHunks(hunks, oldCode, newCode) };
 }
 
 interface RenameDodgeInput {
@@ -897,7 +930,9 @@ async function remedySwapStands(old: string, next: string, readFile: RenameDodge
 export async function renameDodgeRefusal({ pairs, bindingRewrites = [], changedPaths, readFile, listReaders }: RenameDodgeInput): Promise<string | undefined> {
   const locations = new Map<string, Array<{ at: string; source: string; path: string }>>();
   const refusals: string[] = [];
-  for (const { old, next, localTo } of pairs) {
+  for (const { old, next, localTo, retained } of pairs) {
+    // A swap that leaves OLD in each file it touched removed no name from them, so it is not a rename.
+    if (retained) continue;
     let readers = locations.get(old);
     if (!readers) {
       readers = [];
