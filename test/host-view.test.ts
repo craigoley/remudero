@@ -361,7 +361,7 @@ test("W1-T5053: the control part reads an unreadable ledger as unknown liveness,
 // on each spawn; the view read it at its probe and legacy when serve rendered the sample, so they read two
 // different writes (observedAt was itself one of the differing paths), and a reading judged `fresh` at the probe
 // is `stale` a minute later.
-const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0 };
+const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0 };
 
 /** A blocked routing reading observed at `observedAtMs`, valid for `validMs`, with `reservePercent` as its payload. */
 function writeRouting(root: string, observedAtMs: number, validMs: number, reservePercent: number): void {

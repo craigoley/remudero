@@ -118,7 +118,7 @@ test("W1-T10357: a warmed shadow-counter refusal reconciles missed keys and rese
     const f = fixture(t), store = f.store();
     store.save("v", state(["persisted"]));
     const shadow = createViewShadow({ clock: f.clock, log: () => {}, store,
-      evidence: () => ({ legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0 }) });
+      evidence: () => ({ legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0 }) });
     assert.equal(shadow.readiness()[0]!.ready, true, "positive durable qualification control");
     const holder = f.hold(); await holder.ready(); await holder.watch();
     const sample = { view: "v", key: "lost", requests: 0, legacy: { data: 1, asOfMs: null }, body: { data: reset ? 2 : 1, asOf: null } };
@@ -177,7 +177,7 @@ test("normalized shadow rows keep exact historical membership outside the hot co
 });
 
 test("shadow persistence preserves real-diff resets and generation refusals across a restart", t => {
-  const f = fixture(t), evidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set<string>(), namedBeforeHorizon: new Set<string>(), namedInGap: new Set<string>(), rowsInGap: 0, duplicateIds: new Set<string>(), duplicateRows: 0 };
+  const f = fixture(t), evidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set<string>(), namedBeforeHorizon: new Set<string>(), namedInGap: new Set<string>(), duplicateIds: new Set<string>(), duplicateRows: 0 };
   const make = () => createViewShadow({ clock: f.clock, log: () => {}, evidence: () => evidence, store: f.store(), qualifications: { v: "new" } });
   const sample = { view: "v", key: "k", requests: 1, qualificationGeneration: "new", legacy: { data: 1, asOfMs: null, qualificationGeneration: "new" }, body: { data: 1, asOf: null } };
   let shadow = make(); shadow.compare(sample); shadow.compare(sample);
@@ -282,7 +282,7 @@ test("uncommitted in-memory shadow counters cannot authorize readiness after a s
   assert.equal(shadowReadiness("v", measured, NOW).ready, true, "positive old ready control");
   const shadow = createViewShadow({ clock: fixedClock(NOW), log: () => {},
     store: { load: () => ({ v: measured }), save: () => { if (fail) throw Error("owned fixture write failed"); } },
-    evidence: () => ({ legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0 }) });
+    evidence: () => ({ legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0 }) });
   const sample = { view: "v", key: "k", requests: 0, legacy: { data: 1, asOfMs: null }, body: { data: 1, asOf: null } };
   assert.throws(() => shadow.compare(sample), /owned fixture write failed/);
   assert.equal(shadow.readiness()[0]!.ready, false);
@@ -298,7 +298,7 @@ for (const reset of [false, true]) test(`a successful shadow save reconciles a p
   let fail = true;
   const shadow = createViewShadow({ clock: f.clock, log: () => {},
     store: { load: store.load, save: (view, value, keys) => { if (fail) throw Error("owned fixture transient save failure"); store.save(view, value, keys); } },
-    evidence: () => ({ legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0 }) });
+    evidence: () => ({ legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0 }) });
   const sample = { view: "v", key: "lost", requests: 0, legacy: { data: 1, asOfMs: null }, body: { data: reset ? 2 : 1, asOf: null } };
   assert.throws(() => shadow.compare(sample), /owned fixture transient save failure/);
   assert.equal(shadow.readiness()[0]!.ready, false);
