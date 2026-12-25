@@ -44,6 +44,10 @@ export const PLAY_REPORT_ID = /\bplay-\d+\b/;
 const productNoteSchema = z.object({
   version: z.literal(1), id: z.string().regex(noteId), text: z.string().min(1), submittedAt: z.string().datetime(),
   playReport: z.string().regex(/^play-\d+$/).optional(),
+  /** W1-T18694: the look this one follows once all of that look's tasks merged. Such a look checks faults only. */
+  followUp: z.string().regex(/^play-\d+$/).optional(),
+  /** W1-T18694: the weekly look, the only one that may add an improvement. */
+  weekly: z.literal(true).optional(),
 }).strict();
 export type ProductNote = z.infer<typeof productNoteSchema>;
 
@@ -90,7 +94,8 @@ function readProgress(stateDir: string): Progress {
 }
 
 /** Saves one note under an id its submission key decides, so the same send twice is one note. */
-export function saveProductNote(stateDir: string, input: { text: string; submissionKey: string; playReport?: string }, clock: Clock = systemClock):
+export function saveProductNote(stateDir: string, input: { text: string; submissionKey: string; playReport?: string; followUp?: string; weekly?: boolean },
+  clock: Clock = systemClock):
   { state: "saved" | "replayed"; note: ProductNote } | { state: "conflict" } {
   const id = `note-${digest(input.submissionKey).slice(0, 16)}`;
   const path = notePath(stateDir, id);
@@ -100,7 +105,8 @@ export function saveProductNote(stateDir: string, input: { text: string; submiss
   })();
   if (existing) return existing.text === input.text ? { state: "replayed", note: existing } : { state: "conflict" };
   const note: ProductNote = { version: 1, id, text: input.text, submittedAt: clock.iso(),
-    ...(input.playReport === undefined ? {} : { playReport: input.playReport }) };
+    ...(input.playReport === undefined ? {} : { playReport: input.playReport }),
+    ...(input.followUp === undefined ? {} : { followUp: input.followUp }), ...(input.weekly === true ? { weekly: true as const } : {}) };
   writeAtomic(path, `${JSON.stringify(note)}\n`);
   return { state: "saved", note };
 }
@@ -136,6 +142,47 @@ export function productNoteViews(stateDir: string): ProductNoteView[] {
       ...(outcome && "issueUrl" in outcome && outcome.issueUrl !== undefined ? { issueUrl: outcome.issueUrl } : {}),
       ...(outcome?.state === "planned" ? { tasks: outcome.tasks } : {}),
     };
+  });
+}
+
+/** The state of the note a play became, or `undefined` when that play has no note. */
+export function playNoteState(stateDir: string, playReport: string): ProductNoteState | undefined {
+  const note = readProductNotes(stateDir).find((entry) => entry.playReport === playReport);
+  return note === undefined ? undefined : productNoteViews(stateDir).find((view) => view.id === note.id)?.state;
+}
+
+/** In a play's folder, beside its pictures: every earlier look at the game, however many fit in the planner's brief. */
+export const EARLIER_LOOKS_FILE = "earlier-looks.txt";
+/** The room earlier looks may take in a brief, which must stay inside the one argument a plan run takes (128 KiB on Linux).
+ *  The looks that do not fit are not lost: the play's folder holds all of them, and the brief says so. */
+export const EARLIER_LOOKS_BRIEF_BYTES = 48 * 1024;
+
+/** What became of one earlier look at the game. */
+export interface EarlierPlayNote {
+  note: string;
+  /** The play the look came from. */
+  play: string;
+  at: string;
+  tasks: string[];
+  /** `built`: every task merged. `open`: a task is not merged yet. `closed`: its plan change was closed without a merge. `none`: no task. */
+  state: "built" | "open" | "closed" | "none";
+  /** The planner's reason in full, for a look that led to no task. */
+  reason?: string;
+  prUrl?: string;
+}
+
+/** The earlier looks at a game, newest first, each with its tasks and what became of it. A look still being planned is no finding yet. */
+export function earlierPlayNotes(stateDir: string, exceptNoteId?: string): EarlierPlayNote[] {
+  const plays = new Map(readProductNotes(stateDir).flatMap((note) => note.playReport === undefined ? [] : [[note.id, note.playReport] as const]));
+  return productNoteViews(stateDir).flatMap((view): EarlierPlayNote[] => {
+    const play = plays.get(view.id);
+    if (play === undefined || view.id === exceptNoteId) return [];
+    const base = { note: view.id, play, at: view.submittedAt, tasks: view.tasks ?? [] };
+    if (view.state === "built") return [{ ...base, state: "built" }];
+    if (view.state === "planned" || view.state === "plan_change_open") return [{ ...base, state: "open", ...(view.prUrl ? { prUrl: view.prUrl } : {}) }];
+    if (view.state === "closed") return [{ ...base, state: "closed", ...(view.prUrl ? { prUrl: view.prUrl } : {}) }];
+    if (view.state === "covered" || view.state === "question") return [{ ...base, state: "none", reason: view.detail ?? "" }];
+    return [];
   });
 }
 
@@ -193,25 +240,62 @@ export function productNotesBrief(repository: { owner: string; name: string }, n
 /** The most tasks one look at a game may add, so the plan gets the best of it and not a list. */
 export const PLAY_NOTE_TASKS = 3;
 
-/** The brief for a look at what the fleet saw when it played the game. Rules, scoring and look stay the owner's. */
-export function playNoteBrief(repository: { owner: string; name: string }, note: ProductNote, openPrTitles: readonly string[] = []): string {
+/** Every earlier look in `earlier`, newest first. With `room`, the looks that fit in that many bytes and a line that says where the rest is. */
+export function earlierLooksText(earlier: readonly EarlierPlayNote[], room?: { bytes: number; rest: string }): string {
+  const lines = earlier.map((look) => {
+    const head = `- ${look.play}, looked at ${look.at}:`;
+    const tasks = look.tasks.length > 0 ? `tasks ${look.tasks.join(", ")}` : "no task";
+    if (look.state === "built") return `${head} ${tasks}, built (all merged).`;
+    if (look.state === "open") return `${head} ${tasks}, still open (not all merged yet).`;
+    if (look.state === "closed") return `${head} ${tasks}, closed without a merge${look.prUrl ? ` (${look.prUrl})` : ""}.`;
+    return `${head} no task. The reason, in full:\n    ${(look.reason || "(none was given)").replaceAll("\n", "\n    ")}`;
+  });
+  let used = 0;
+  const fitting = room === undefined ? lines.length : lines.filter((line) => (used += Buffer.byteLength(line) + 1) <= room.bytes).length;
+  const left = lines.length - fitting;
+  return ["Earlier looks at this game, newest first, with their tasks and what became of them:", ...lines.slice(0, fitting),
+    ...(left > 0 ? [`- and ${left} older, listed the same way in ${room!.rest}: read that file before you add a task.`] : [])].join("\n");
+}
+
+/** The brief for a look at what the fleet saw when it played the game. Money, player data, accounts and leaderboard scoring stay the owner's. */
+export function playNoteBrief(repository: { owner: string; name: string }, note: ProductNote, openPrTitles: readonly string[] = [],
+  earlier: readonly EarlierPlayNote[] = []): string {
   return [
     `The fleet played ${repository.owner}/${repository.name}. Find what would make the game better for a player, and add it to its plan.`,
     ["How to answer:",
       `- The folder ${note.playReport}/ in this worktree holds report.json and the pictures it names. Open every picture and look at it`,
       "  as a new player would. If the folder is missing, answer CLEAR and say so.",
       "- Look for what is broken, hidden, cut off, covered or unclear, and for a moment where a player would not know what to do.",
-      `- Add at most ${PLAY_NOTE_TASKS} tasks, the ones a player gains most from. No task is a good answer when the game played well.`,
+      `- Add at most ${PLAY_NOTE_TASKS} tasks in all, the ones a player gains most from. No task is a good answer when the game played well.`,
       "- Every task rests on something you saw. Name the picture or the line of the report in its `rationale:`, and say what you saw",
       "  apart from what you conclude. Then read the code and name the real files and the cause.",
       "- The player is a program. Something that only a program would trip over is not a fault in the game.",
       "- Do not judge smoothness, unless the report says that its frame times are real.",
-      "- Never add a task that changes the rules, the scoring, the look or the character of the game: the owner decides those. Name such",
-      "  an idea in your last line instead. The same goes for anything the roadmap puts under Not now.",
-      "- Add nothing that an existing task covers, merged ones included, unless a picture shows that its fault is still there.",
+      ...(note.weekly === true ? [
+        "- Beside faults, this weekly look may also add one improvement of the graphics, the interface, the feel or the gameplay: the one",
+        "  with the best case, and none when no case is good. It counts within the tasks above. Judge the play as a player would: is it clear",
+        "  what to do, does it look good, is it fun, where would I stop. Begin its `rationale:` with `Improvement:` and name the picture or",
+        "  the line of the report that shows the need."]
+        : ["- This look adds no improvement of the look or the gameplay: it only checks faults, so taste never fills the queue."]),
+      "- Never add a task that costs money, collects data about players, needs an account or changes how a shared leaderboard scores: the owner",
+      "  decides those. Name such an idea in your last line instead. The same goes for anything the roadmap puts under Not now, and for",
+      "  whatever a decision or a refused finding already ruled out.",
+      ...(note.followUp === undefined ? [] : [`- This look follows ${note.followUp}: all the tasks it led to have merged. Check whether each fault is gone, as below.`]),
+      "- The list of earlier looks, when there is one, says what became of each finding:",
+      "  - For a built task, find the picture or the line in this play that shows the same moment as the one the task names. The fault is",
+      "    gone only when that moment is in this play and the fault is not. When this play did not reach the moment, say \"not reached\" and",
+      "    conclude nothing. When the fault is still there, add a task that names the task that did not fix it.",
+      "  - For a finding that led to no task or was closed without a merge, read the reason. Bring it back only when the reason no longer",
+      "    holds, and say in the rationale what changed.",
+      "  - Never add a finding that an open task from the list covers.",
+      "- The note lists what merged after the pictures were taken. The pictures are older than those commits, so a picture can never show that",
+      "  one of them failed. When one of them deals with what a picture shows, add no task for it and name that commit in your last line.",
+      "  When the note says that later changes are unknown, go on.",
+      "- Add nothing else that an existing task covers, unless a picture shows that its fault is still there.",
       `- Write ${note.id} in the \`rationale:\` of every task you add.`,
       "- Do not GRILL. Answer CLEAR when you add no task."].join("\n"),
     ...(openPrTitles.length > 0 ? ["Open pull requests, already in progress:\n" + openPrTitles.map((title) => `- ${title.replaceAll("\n", " ")}`).join("\n")] : []),
+    ...(earlier.length > 0 ? [earlierLooksText(earlier, { bytes: EARLIER_LOOKS_BRIEF_BYTES, rest: `${note.playReport}/${EARLIER_LOOKS_FILE}` })] : []),
     `Play note ${note.id}, ${note.submittedAt}:\n  ${note.text.replaceAll("\n", "\n  ")}`,
   ].join("\n\n");
 }
@@ -374,7 +458,7 @@ export function productNotesPlanner(options: ProductNotesPlannerOptions): (tick:
     const operationId = digest(`product-notes\n${ids.join("\n")}\n${startedAt}`);
     // The operation id makes each try's brief its own, so a retry never reads an earlier run's rows as its answer.
     const asked = batch[0]!.playReport === undefined ? productNotesBrief(options.repository, batch, tick.openPrTitles)
-      : playNoteBrief(options.repository, batch[0]!, tick.openPrTitles);
+      : playNoteBrief(options.repository, batch[0]!, tick.openPrTitles, earlierPlayNotes(options.stateDir, batch[0]!.id));
     const brief = `${asked}\n\nOperation: ${operationId}`;
     // Written before the hand-off: a crash after this line never starts a second run beside the first.
     write({ ...progress, run: { operationId, startedAt, briefDigest: digest(brief), notes: ids } });

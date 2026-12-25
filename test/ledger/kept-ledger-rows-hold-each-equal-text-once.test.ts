@@ -146,6 +146,10 @@ test("W1-T18941 criterion 3: a text stays counted while a kept row holds it, and
   assert.equal(memo.retention().rows, 2);
   reach([]);
   assert.equal(memo.approxBytes(), 0);
+  await memo.load(archives.slice(0, 1));
+  assert.ok(memo.approxBytes() > LONG);
+  memo.forget();
+  assert.equal(memo.approxBytes(), 0, "a memo that forgets its rows forgets their texts");
 });
 
 test("W1-T18941 criterion 3: a reader that parses inline drops the texts of the archives that left", (t) => {
