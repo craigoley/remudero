@@ -32079,7 +32079,7 @@ async function runSweepPinned(
         actionHold: deps.actionable?.("post-review", pr) === false
           ? deps.standDownReasonFor?.("post-review") ?? "post-review deferred by this pass" : undefined,
         ...(disposition === "blocked-fixable" || heldRepeatDue ? { repairLane: { live: () => liveFixOfHead(pr, deps.now?.() ?? systemClock.now()),
-          admits: disposition === "blocked-fixable" && (deps.actionable?.("blocked-fixable", pr) ?? true), turns: fixClaims.repairTurns } } : {}) }) : undefined;
+          owns: disposition === "blocked-fixable", admits: disposition === "blocked-fixable" && (deps.actionable?.("blocked-fixable", pr) ?? true), turns: fixClaims.repairTurns } } : {}) }) : undefined;
     // W1-T18830: a held repeat leaves the failure to the repair lane, so the disposition stands.
     if (codeAdvance !== undefined && codeAdvance.kind !== "held") {
       if (codeAdvance.kind === "queued" && repeatHold?.head_sha === pr.headSha) endRepeatHold("run");
