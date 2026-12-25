@@ -831,6 +831,7 @@ import {
   feedbackRecordDigest,
   queuedFeedbackDir,
   queuedFeedbackLandings,
+  queuedClosureMayWait,
   releaseQueuedFeedback,
   landCiLearningShards,
   landCiLearningShardsAsync,
@@ -35223,6 +35224,8 @@ async function landPrivateTriageStatus(root: string, queue: TriageLandingQueue, 
   const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
   const content = readFileSync(join(queuedFeedbackDir(queue.stateRoot), `${feedbackId}.yaml`), "utf8");
   if (content !== stringifyYaml(updated)) throw new Error("feedback status queue does not hold the requested edit");
+  // W1-T18966: a closed machine note waits there for the hourly shared pull request; anything else lands now.
+  if (queuedClosureMayWait(queue.stateRoot, feedbackEntryRepoPath(feedbackId))) return { landed: false, files: [], queued: [feedbackEntryRepoPath(feedbackId)] };
   const landing = await landFeedbackStatusContentAsync(home.root, feedbackEntryRepoPath(feedbackId), content,
     planDestinationLandingOpts<LandFeedbackAsyncOpts>({ log: opts.log }, home.destination));
   // W1-T17973: once the landing branch holds the result, the saved copy could only repeat it over a later change.
@@ -35345,6 +35348,12 @@ async function landTriageStatusOutcome(i: {
       const content = readFileSync(feedbackEntryPath(i.worktreePath, feedbackId), "utf8");
       return landFeedbackStatusContentAsync(i.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     })();
+  if (landing.queued !== undefined) {
+    log("triage.closure_queued", { feedback_id: feedbackId, action: decision.action });
+    say(`triage ${decision.action}: status ${decision.status} waits for the next shared feedback landing`);
+    worktreeRemove(i.repoDir, i.worktreePath);
+    return 0;
+  }
   if (!landing.landed) {
     const cause = landing.error ?? (landing.refused?.length ? `refused: ${JSON.stringify(landing.refused)}` : "nothing was landed");
     log("triage.error", { error: `feedback landing refused: ${cause}`, action: decision.action, landing_pr: landing.prUrl ?? null });

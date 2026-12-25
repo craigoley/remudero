@@ -11,6 +11,7 @@ import { parse as parseYaml } from "yaml";
 import { observeFeedbackAdmission } from "./authority.js";
 import type { FeedbackAdmissionContext } from "./contributor-admission.js";
 import { assertOneFeedbackCopy, feedbackReadRoots, instanceStateDir, WAITING_TASK_DRAFT } from "./feedback.js";
+import { feedbackRecordDigest, waitingNoteClosures } from "./feedback-landing.js";
 import { planDestinationRepository } from "./plan-destination.js";
 
 /**
@@ -700,7 +701,7 @@ export interface AutoTriagePolicy {
 }
 
 export const AUTO_TRIAGE_REFUSAL_REPEATED_STEP = "auto_triage.refusal_repeated";
-const TRIAGE_PROGRESS_STEPS = ["pr.opened", "triage.grill_opened", "verdict"] as const;
+const TRIAGE_PROGRESS_STEPS = ["pr.opened", "triage.grill_opened", "triage.closure_queued", "verdict"] as const;
 const TRIAGE_PROGRESS: ReadonlySet<unknown> = new Set(TRIAGE_PROGRESS_STEPS);
 
 export const AUTO_TRIAGE_FAILURE_STEPS = [
@@ -962,7 +963,12 @@ function feedbackEntriesOldestFirst(root: string, admission?: FeedbackAdmissionC
     }
   }
   const out: Array<{ id: string; ts: string }> = [];
-  for (const [id, { text }] of texts) admitNewEntry(id, text, admission, out);
+  // W1-T18966: a note whose closure waits to land still reads `new` on main, so it is not triaged a second time.
+  const stateDir = instanceStateDir();
+  const closed = stateDir === undefined ? new Map<string, string>() : waitingNoteClosures(dirname(stateDir));
+  for (const [id, { text }] of texts) {
+    if (!closed.has(id) || closed.get(id) !== feedbackRecordDigest(text)) admitNewEntry(id, text, admission, out);
+  }
   return sortOldestFirst(out);
 }
 
