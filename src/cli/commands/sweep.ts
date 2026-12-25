@@ -1743,7 +1743,7 @@ export function buildSweepLightHook(
     liveCalls.set(lightTickId, call);
     for (const live of liveCalls.values()) live.peak = Math.max(live.peak, liveCalls.size - 1);
     let timingWritten = false;
-    let viewsSource: "tick_read" | "own_read" | "fallback" = "own_read";
+    let viewsSource: "tick_read" | "own_read" | "fallback" | "last_good" = "own_read";
     let viewsAgeMs: number | null = null;
     const finishTiming = () => {
       if (timingWritten) return;
@@ -1774,12 +1774,14 @@ export function buildSweepLightHook(
       };
       // W1-T12755: a failed or slow read decides from the last good list (a refill read too).
       const readViews = async (kind: "pass" | "refill", passScope?: LightPassScope, initial = false) => {
-        const served = io.openPrViews?.(passScope, kind);
-        const read = await openPrList.read(served, ownViews, { boot: passScope?.scope === "boot" },
+        // W1-T18792: a posted pass needs the list only to find its pull request, which it reads again by itself.
+        const wanted = initial ? passScope?.postedHead : undefined;
+        const listed = wanted === undefined ? undefined : openPrList.lastGoodHolding((pr) => pr.headSha === wanted);
+        const read = listed ?? await openPrList.read(io.openPrViews?.(passScope, kind), ownViews, { boot: passScope?.scope === "boot" },
           initial ? (source) => { viewsSource = source; } : undefined);
         // The row and the act-time guards follow the list the pass decided from, not the list it was offered.
         if (initial) {
-          viewsSource = read.fallback ? "fallback" : read.source;
+          viewsSource = listed !== undefined ? "last_good" : read.fallback ? "fallback" : read.source;
           viewsAgeMs = Math.max(0, (io.clock ?? systemClock).now() - read.readStartedAtMs);
         }
         return { ...read, views: await withoutMergedPrs(read.views, ledgerPath, read.readStartedAtMs) };
