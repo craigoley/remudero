@@ -8888,7 +8888,8 @@ export function pendingHoldOwnerProvenDead(
   lines: ReadonlyArray<Record<string, unknown>>,
 ): boolean {
   if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead !== true) return false;
-  if (pr.reviewPendingOwnerGone !== undefined && pr.reviewPendingOwnerGone !== "owner-pid-dead") return false;
+  // W1-T18438: a status that says its review ended with none running has no owner either.
+  if (![undefined, "owner-pid-dead", "review-ended"].includes(pr.reviewPendingOwnerGone)) return false;
   const posted = postedRowsForInput(pr, lines);
   const newest = posted.at(-1);
   return reviewPostOutcome(newest) === "proof-hold" && !posted.some(row => reviewPostOutcome(row) === "delivered");
