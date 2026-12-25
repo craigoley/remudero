@@ -198,7 +198,8 @@ import { runInboxGardener } from "./lib/inbox-gardener.js";
 import { proofDebtPopulationPermit } from "./lib/inbox-retirement.js";
 import { GARDEN_PLAN_FLAG, GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled } from "./lib/garden-registry.js";
 import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveInChild, productionStuckStatePorts, readApproveRelease, runStuckStateGardener } from "./lib/stuck-state-gardener.js";
-import { fileEfficiencyVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
+import { fileEfficiencyVia, fileMeasuredShardVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
+import { memoryShard, runMemoryWaste } from "./lib/memory-waste.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
 import { handShipArgs, runHandShip, stopHandShip, waitForHandShipStop, withHandShipRun } from "./lib/hand-ship.js";
@@ -28469,25 +28470,40 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     case "efficiency": {
       const risk = productionMachineFilingJudgePorts({ repoRoot, stateDir, worktreesRoot: worktreesDir(config), owner, repo, log });
       const mint = ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions);
-      return () => runEfficiencyGardener({
-        stateDir, log, file: fileEfficiencyVia(daemonGardenWorkspace(ctx, "efficiency"), mint, machineSplitChildJudge(risk), log, stateDir),
+      const workspace = daemonGardenWorkspace(ctx, "efficiency");
+      const bothPlans = async () => {
+        const publicPlan = await loadPlanAtRefAsync(repoRoot, relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith), "origin/main");
+        const ops = await readEscalationOpsSnapshot(stateDir);
+        if ((ops !== undefined && (ops.outcome !== "ok" || ops.plan === undefined)) ||
+            (ops === undefined && planDestinationRepository(stateDir).outcome !== "off")) {
+          throw new Error("efficiency filing could not read the ops catalog for origin dedupe");
+        }
+        return [...publicPlan.tasks, ...(ops?.plan?.tasks ?? [])];
+      };
+      const taskOpen = (task: Task) => task.retirement === undefined && task.status !== "done" && task.status !== "merged";
+      const fileMemory = fileMeasuredShardVia(workspace, mint, machineSplitChildJudge(risk), log, stateDir, "memory");
+      const efficiency = () => runEfficiencyGardener({
+        stateDir, log, file: fileEfficiencyVia(workspace, mint, machineSplitChildJudge(risk), log, stateDir),
         planOrigins: async () => {
-          const publicPlan = await loadPlanAtRefAsync(repoRoot, relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith), "origin/main");
-          const ops = await readEscalationOpsSnapshot(stateDir);
-          if ((ops !== undefined && (ops.outcome !== "ok" || ops.plan === undefined)) ||
-              (ops === undefined && planDestinationRepository(stateDir).outcome !== "off")) {
-            throw new Error("efficiency filing could not read the ops catalog for origin dedupe");
-          }
           const origins = new Map<string, string>();
-          for (const task of [...publicPlan.tasks, ...(ops?.plan?.tasks ?? [])]) {
-            if (task.origin && task.retirement === undefined && task.status !== "done" && task.status !== "merged") origins.set(task.origin, task.id);
-          }
+          for (const task of await bothPlans()) if (task.origin && taskOpen(task)) origins.set(task.origin, task.id);
           for (const staged of stagedTaskFileOrigins(config.root)) {
             if (!origins.has(staged.origin)) origins.set(staged.origin, staged.relPath);
           }
           return origins;
         },
       });
+      return async () => {
+        await efficiency();
+        await runMemoryWaste({
+          stateDir, log, escalate: raiseDuplicate, file: (finding) => fileMemory((root) => memoryShard(finding, root)),
+          tasks: async () => new Map([
+            ...stagedTaskFileOrigins(config.root).map((s) => [s.origin, { id: s.relPath, state: "open" as const }] as const),
+            ...(await bothPlans()).flatMap((task) => task.origin?.startsWith("memory:")
+              ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
+          ]),
+        });
+      };
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
     case "redesign": {
