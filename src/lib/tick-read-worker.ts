@@ -423,7 +423,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     }
     const openPrViews = openPrRows ? await buildOpenPrViewsAsync(owner, repo, ledgerPath, {
       ciGateSource, log, onPlanFilingClassification, ...io.viewsDeps, fetchAsync, pacer, planFilingFileCache: filingFiles, openPrRows, stageReuse,
-      readMainPlan: () => plan, isMerged: (task) => projection.get(task.id)?.merged ?? false,
+      heldPlan: () => plan, isMerged: (task) => projection.get(task.id)?.merged ?? false,
     }) : [];
     if (openPrRows) {
       filingFiles.retain(owner, repo, openPrRows.map((pr) => pr.number));
@@ -2334,6 +2334,9 @@ export function* openPrViewSteps(
     /** W1-T3283: main-plan read for branch-derived trailer repair; injectable so the unreadable-plan arm is testable.
      *  Omitted, `loadPlan`. */
     readMainPlan?: (root: string) => Plan;
+    /** W1-T18904: the plan the caller already holds for its target. Read once per call and never kept, so no plan file
+     *  is read or checked; it comes before `readMainPlan`. Throwing reads as an unreadable plan, never as core's. */
+    heldPlan?: () => Plan;
     /** Plan-file location for identity checks and the default loader; omitted uses the checkout. */
     mainPlanPath?: string;
     /** W1-T3585: the daemon's own freshly-derived merged set, so {@link currentPlanIneligibilityReason} resolves unmet
@@ -2409,15 +2412,19 @@ export function* openPrViewSteps(
   const mainPlanPath = deps.mainPlanPath ?? join(repoRoot, "plan", "tasks.yaml");
   const planReader = deps.readMainPlan ?? loadPlan;
   try {
-    const observation = openPrPlanIdentity(mainPlanPath);
-    const identity = observation.kind === "readable" ? observation.identity : undefined;
-    const held = openPrViewPlans.get(planReader);
-    if (identity !== undefined && held?.path === mainPlanPath && held.identity === identity) {
-      mainPlan = held.plan;
+    if (deps.heldPlan) {
+      mainPlan = deps.heldPlan();
     } else {
-      openPrViewPlans.delete(planReader);
-      mainPlan = deps.readMainPlan ? deps.readMainPlan(repoRoot) : loadPlan(mainPlanPath);
-      if (identity !== undefined) openPrViewPlans.set(planReader, { path: mainPlanPath, identity, plan: mainPlan });
+      const observation = openPrPlanIdentity(mainPlanPath);
+      const identity = observation.kind === "readable" ? observation.identity : undefined;
+      const held = openPrViewPlans.get(planReader);
+      if (identity !== undefined && held?.path === mainPlanPath && held.identity === identity) {
+        mainPlan = held.plan;
+      } else {
+        openPrViewPlans.delete(planReader);
+        mainPlan = deps.readMainPlan ? deps.readMainPlan(repoRoot) : loadPlan(mainPlanPath);
+        if (identity !== undefined) openPrViewPlans.set(planReader, { path: mainPlanPath, identity, plan: mainPlan });
+      }
     }
   } catch {
     // An unreadable local plan only disables branch-derived trailer repair for this pass.
