@@ -37,6 +37,7 @@ import {
 import {
   boardSweepRepeat, createBoardProjection, githubDigest, githubViewOf, recordingGithub, rowsNamingTasksBefore,
   type BoardProjection, type BoardProjectionOptions, type GithubReadLog, type Row,
+  savedBoardIsOld,
 } from "./board-projection.js";
 import { boardOpenSnapshotPath, boardSnapshotPath, createBoardSnapshotReader, OPEN_SNAPSHOT_RESAVE_MS, readOpenBoardSnapshot, type SharedBoardSnapshotRows } from "./board-snapshot-cache.js";
 import { changedFilesCachePath, createChangedFilesCache } from "./changed-files-cache.js";
@@ -1176,6 +1177,9 @@ const tsIsNewer = (a: unknown, b: unknown): boolean => {
   return !Number.isFinite(pb) || pa > pb;
 };
 /** The `now` view as the read-model worker materializes it: one body per instance, keyed `instance=<name>`. */
+/** W1-T18973: whether the next build of this instance's board reads all its facts, because other code saved it. */
+export const nowBoardIsOld = (db: ReadModelDb): boolean => savedBoardIsOld(db, savedRecentActivity.code());
+
 export function createNowView(opts: NowViewOptions): {
   name: string;
   version: number;

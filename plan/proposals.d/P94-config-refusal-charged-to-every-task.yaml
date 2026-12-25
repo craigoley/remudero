@@ -12,6 +12,8 @@
 # nearest writer change; nothing ties it to the storm, so no repair is claimed (DR-18(i)).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R139: wt-sbx-33 reports that craigoley/remudero-sandbox has no registered quality profile, so project preflight fails
+# for every task in that repository; two wt-sbx-33 recons hit it.
 id: P94
 title: 'A refusal every task would hit is charged to each task as failed, and dispatch keeps feeding the refusing lane'
 status: open

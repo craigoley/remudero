@@ -938,6 +938,9 @@ export const SCENARIO_NARRATIVE_BOUNDS = {
  *  See the module comment above for why a lone arrow does not, by itself, qualify. No LENGTH decides
  *  it (W1-T14653): a long single title is judged when the build runs the proof, not here. */
 function looksLikeScenarioNarrative(body: string): boolean {
+  // W1-T18867: a body whose FIRST thing is a task id (`W1-T123`, `CONSOLE-T12`) is one title, whatever its commas
+  // and semicolons. Mirrored by review.ts `readsAsScenarioNarrative`; the two change together.
+  if (/^[A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?(?![A-Za-z0-9])/.test(body)) return false;
   const commas = (body.match(/,/g) ?? []).length;
   return (
     commas >= SCENARIO_NARRATIVE_BOUNDS.commasToRefuseAlone ||
@@ -4490,15 +4493,17 @@ export function lintPlan(
 }
 
 /** Split a raw plan yaml corpus into per-task RECORD blocks, keyed by id. A block runs from its
- *  `- id:` line to the next one or EOF, trimmed of trailing whitespace so a record moved to a
- *  file's tail never differs by its final newline alone. Pure over the supplied text. Why: W1-T428. */
+ *  top-level `- ` line to the next one or EOF, trimmed of trailing whitespace so a record moved to a
+ *  file's tail never differs by its final newline alone. The id comes from a first-line `- id:`, else
+ *  the record's own two-space `  id:`; a record with neither is skipped. Why: W1-T428, W1-T15674. */
 export function splitTaskRecordBlocks(text: string): Map<string, string> {
   const blocks = new Map<string, string>();
-  const starts = [...text.matchAll(/^- id:[ \t]*(\S+)/gm)];
+  const starts = [...text.matchAll(/^- /gm)];
   for (let i = 0; i < starts.length; i++) {
-    const from = starts[i].index!;
     const to = i + 1 < starts.length ? starts[i + 1].index! : text.length;
-    blocks.set(starts[i][1], text.slice(from, to).trimEnd());
+    const record = text.slice(starts[i].index!, to);
+    const id = record.match(/^- id:[ \t]*(\S+)/)?.[1] ?? record.match(/^ {2}id:[ \t]*["']?([^"'\s#]+)/m)?.[1];
+    if (id !== undefined) blocks.set(id, record.trimEnd());
   }
   return blocks;
 }

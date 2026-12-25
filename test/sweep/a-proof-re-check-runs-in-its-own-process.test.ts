@@ -3,7 +3,7 @@
  * most. It now starts as a run child where the host places reviews, and the child calls the sweep's own re-check runner.
  */
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { buildSweepEffects, runDetachedProofRecheck, type SweepCommandHost } from "#src/cli/commands/sweep.js";
@@ -11,13 +11,13 @@ import type { Config } from "#src/lib/config.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { judgeReview, reviewInputDigest, reviewLedgerLegibilityFields, type ReviewVerdict } from "#src/lib/review.js";
+import { judgeReview, priorPostedReviewRow, reviewInputDigest, reviewLedgerLegibilityFields, type ReviewVerdict } from "#src/lib/review.js";
 import { childIdentity, readStatus, RUN_CHILD_SCHEMA, writeSpec, writeStatus } from "#src/lib/run-child-contract.js";
 import { adoptRunChildren, createDetachedWorkHost, spawnRunChild,
   type DetachedWorkHostInput, type DetachedWorkSpec, type SpawnRunChildInput } from "#src/lib/run-child.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { adoptChildWork, childWorkCount, DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, inFlightFullReviewCount, inFlightReviewCount,
+import { adoptChildWork, childWorkCount, createPriorReviewArchiveReader, DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, inFlightFullReviewCount, inFlightReviewCount,
   installDetachedWorkHost, resetChildWork, restartDrainInventory, runSweep, withFullSweepRepairAdmission,
   type OpenPrView, type ReviewDispatchMode, type SweepDeps } from "#src/lib/sweep.js";
 import { runChildMain } from "#src/run-child-main.js";
@@ -169,6 +169,30 @@ test("W1-T18279 criterion 2: the child re-checks the judged head through the swe
     assert.equal(await f.runChild(dir), 1);
     assert.deepEqual(shim.calls(), []);
   });
+});
+
+test("W1-T15806: a proof re-check in its own process reads no archived ledger again", async (t) => {
+  const f = fixture(t);
+  f.install();
+  await f.sweep(view());
+  // The judged row has rotated out of the live ledger since.
+  const live = join(f.stateRoot, "ledger.ndjson");
+  const archive = join(f.stateRoot, `ledger.${new Date().toISOString().replace(/[:.]/g, "-")}.ndjson`);
+  renameSync(live, archive);
+  const cutAt = new Date(); // a whole millisecond, so the time can be set back exactly
+  utimesSync(archive, cutAt, cutAt);
+  f.log("sweep.note");
+  const found = await priorPostedReviewRow(live, TASK_ID, PR, { prCreatedAt: view().createdAt!, archiveReader: createPriorReviewArchiveReader() });
+  assert.equal(found?.head_sha, JUDGED, "an earlier lookup read the archive and kept its rows on disk");
+  // Same size and time, no readable row: only a reader that opens the archive again can tell.
+  writeFileSync(archive, "x".repeat(statSync(archive).size));
+  utimesSync(archive, cutAt, cutAt);
+  await withRoutes(async (shim) => {
+    assert.equal(await f.runChild(f.children[0]!.dir), 0);
+    assert.equal(posts(shim).at(-1), "success");
+  });
+  assert.equal(f.rows("review.posted").at(-1)?.discriminated_from_head_sha, JUDGED);
+  assert.equal(f.seen.fullReviews, 0, "the judged row was found, so no full review replaced the re-check");
 });
 
 test("W1-T18279 criterion 3: a child spec with an unreadable mode or judged head is refused", async (t) => {

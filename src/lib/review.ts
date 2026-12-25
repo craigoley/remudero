@@ -1547,11 +1547,13 @@ export function looksLikeProseDescription(body: string): boolean {
 
 /**
  * Multi-clause narrative (two commas, or `"; "` with one): only this may degrade to `prose-no-match`
- * (W1-T14715). Every other title must resolve or fail (W1-T14658). Mirrors task-linter.ts
+ * (W1-T14715). Every other title must resolve or fail (W1-T14658). A body that STARTS with a task id is one title
+ * whatever its commas (W1-T18867). Mirrors task-linter.ts
  * `looksLikeScenarioNarrative`; test/a-task-id-prefixed-title-that-matches-nothing-fails-at-build.test.ts keeps
  * them agreeing.
  */
 function readsAsScenarioNarrative(body: string): boolean {
+  if (/^[A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?(?![A-Za-z0-9])/.test(body)) return false; // W1-T18867: a leading task id makes it one title
   const commas = (body.match(/,/g) ?? []).length;
   return commas >= 2 || (body.includes("; ") && commas >= 1);
 }
@@ -8499,7 +8501,19 @@ export interface PriorPostedReviewLookup {
   /** Read `created_at` only when the live file missed AND archives exist to bound; a failure keeps the full read. */
   fetchPrCreatedAt?: (prUrl: string) => Promise<string | undefined>;
   signal?: AbortSignal;
+  /** W1-T15806: serves the archive read from per-rotation kept rows. Absent, the lane's {@link priorReviewArchiveReader}
+   *  store supplies it; with neither, the bounded union reads the archives as it always did. */
+  archiveReader?: PriorReviewArchiveReader;
 }
+
+/** W1-T15806: each rotation after `afterRotation` with its `review.posted` rows, oldest first; `undefined` when any of
+ *  them cannot be answered from kept rows, which sends the lookup back to the bounded union. review.ts cannot import
+ *  sweep.ts, so the reader is handed in (sweep.ts builds it). */
+export type PriorReviewArchiveReader = (stateDir: string, afterRotation: string | undefined) =>
+  Promise<{ rotations: ReadonlyArray<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> } | undefined>;
+
+/** W1-T15806: the shared reader a sweep binds around its review work, the way {@link reviewLaneCancellation} carries the abort. */
+export const priorReviewArchiveReader = new AsyncLocalStorage<PriorReviewArchiveReader>();
 
 /**
  * W1-T9681: newest matching `review.posted` row; live file first, then archives, bounded by `created_at`
@@ -8533,6 +8547,16 @@ export async function priorPostedReviewRow(
   }
   const bounded = createdAt !== undefined && Number.isFinite(Date.parse(createdAt));
   let newest: Record<string, unknown> | undefined;
+  const reader = lookup.archiveReader ?? priorReviewArchiveReader.getStore();
+  if (reader !== undefined) {
+    // W1-T15806: an awaited read of kept rows; a rotation never read before is read once, a rewritten one again.
+    const kept = await reader(stateDir, bounded ? rotationBeforeTime(fileNames, createdAt!) : undefined);
+    signal?.throwIfAborted();
+    if (kept !== undefined) {
+      for (const rotation of kept.rotations) for (const row of rotation.rows) if (names(row)) newest = row;
+      return newest;
+    }
+  }
   for await (const row of openLedgerUnion(stateDir, {
     step: "review.posted", dedupe: false, ...(signal ? { signal } : {}),
     // The live file was read above; a bounded read opens only the PR's own lifetime of rotations.

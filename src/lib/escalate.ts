@@ -1433,6 +1433,9 @@ export interface EscalateDeps<G extends AsyncIssueGateway = IssueGateway> {
   triage?: EscalateTriageSettings;
   /** OPTIONAL (W1-T13218) — the clock the rolling observation comment reads; defaults to real time. */
   clock?: Clock;
+  /** OPTIONAL (W1-T4069) — why this condition is not a page yet. The issue opens under {@link FLEET_NOTICE_LABEL} with
+   *  this as its first comment, without triage: its caller pages it if it lasts. */
+  heldNotice?: string;
 }
 
 /** W1-T8868 — the knobs {@link triageRoute} reads. Every field is optional; an absent `execute`
@@ -1779,11 +1782,12 @@ export type DedupLookup =
 
 /** Creation-only twin of findDuplicateEscalation: same predicate, but throwing reads are unreadable.
  *  The pre-strike probe keeps its fail-open predicate. */
-function* lookupDuplicateEscalation(e: EscalationDedupKey, deps: Pick<EscalateDeps<AsyncIssueGateway>, "issues">): Steps<DedupLookup> {
+function* lookupDuplicateEscalation(e: EscalationDedupKey, deps: Pick<EscalateDeps<AsyncIssueGateway>, "issues">,
+  label = NEEDS_HUMAN_LABEL): Steps<DedupLookup> {
   if (!deps.issues.listOpen) return { kind: "none", open: [] };
   let open: OpenIssue[];
   try {
-    open = yield* step(() => deps.issues.listOpen!(NEEDS_HUMAN_LABEL));
+    open = yield* step(() => deps.issues.listOpen!(label));
   } catch (error) {
     return { kind: "unreadable", error };
   }
@@ -2236,10 +2240,10 @@ function* triageRoute(
  *  let it open a sibling. The key reads every field the dedup match reads, plus the ledger it writes to. */
 const escalationsInFlight = new Map<string, Promise<string>>();
 
-function escalationInFlightKey(e: Escalation, deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath">): string {
+function escalationInFlightKey(e: Escalation, deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "heldNotice">): string {
   return JSON.stringify([
     deps.ledgerPath, e.taskId, e.class, extractPrRef(`${e.summary}\n${e.detail}`) ?? null, e.headSha ?? null,
-    e.headDedup ?? null, e.cause ?? null, e.contractRevision ?? null, e.summary,
+    e.headDedup ?? null, e.cause ?? null, e.contractRevision ?? null, e.summary, deps.heldNotice !== undefined,
   ]);
 }
 
@@ -2299,6 +2303,13 @@ function* raiseEscalation(resolved: Escalation, deps: EscalateDeps<AsyncIssueGat
   if (dedup.kind === "found") return yield* recordDuplicateEscalation(resolved, dedup.issue, deps);
   if (dedup.kind === "unreadable") return recordUnreadableDedup(resolved, dedup.error, deps);
   const messageCheck = checkOperatorMessageSafe(resolved);
+  if (deps.heldNotice !== undefined) {
+    const noticed = yield* lookupDuplicateEscalation(resolved, deps, FLEET_NOTICE_LABEL);
+    if (noticed.kind === "found") return yield* recordDuplicateEscalation(resolved, noticed.issue, deps);
+    if (noticed.kind === "unreadable") return recordUnreadableDedup(resolved, noticed.error, deps);
+    return yield* createEscalationIssue(resolved, deps, { queueLabel: FLEET_NOTICE_LABEL, step: "escalation.demoted",
+      firstComment: deps.heldNotice, extra: { judge_reason: deps.heldNotice }, messageCheck });
+  }
   const awaited = { ran: false };
   const route = yield* triageRoute(resolved, deps, allowAsyncJudge, awaited);
   // W1-T14350: only an awaited judge or executor can outlast another process's open, so only then read the list again.
