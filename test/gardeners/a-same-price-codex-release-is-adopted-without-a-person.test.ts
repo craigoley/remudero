@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
@@ -22,6 +22,7 @@ import {
 } from "#src/lib/model-trial.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
+import { readLedgerLines } from "#src/lib/status.js";
 import { selectCodexModel, spawnCodexWorker } from "#src/lib/worker-provider.js";
 import { spawnWorker, workerLedgerFields, type WorkerSelectionAssignment } from "#src/lib/worker.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -74,7 +75,7 @@ function fleet(t: TestContext, committed = readFileSync(mountsPath(REPO_ROOT), "
     batch: {} as Prices,
   };
   const ledger = ledgerPathFor(config);
-  const ledgerRows = (): Array<Record<string, unknown>> => (existsSync(ledger) ? readFileSync(ledger, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
+  const rowsRead = () => readLedgerLines(ledger); // ledger-read-intent: live
   const landed: GardenLandOpts[] = [];
   const log: Array<Record<string, unknown>> = [];
   const deps: GardenerDeps = {
@@ -87,11 +88,11 @@ function fleet(t: TestContext, committed = readFileSync(mountsPath(REPO_ROOT), "
     const before = landed.length;
     await watchSuccessorModels({ config, statePath: join(stateDir, "model-successor-watch.json"), routedModels: routedModelIdsFromCheckout(root),
       readCodex: async () => world.listed, readCash: async () => world.azure, ledger: (row) => { log.push(row); } });
-    await runGardenAsync(modelAdoptionGardenSpec(deps, { probe: async () => assert.fail("a listed Codex model is not probed"), ledgerRows,
+    await runGardenAsync(modelAdoptionGardenSpec(deps, { probe: async () => assert.fail("a listed Codex model is not probed"), ledgerRows: rowsRead,
       readCodexPricing: async () => pricingPage(world.standard, world.batch), ...ports }), deps);
     return landed.length > before ? landed.at(-1) : undefined;
   };
-  return Object.assign(world, { root, stateDir, config, deps, table, trialsText, rows, incumbent, ledger, ledgerRows, landed, log, day });
+  return Object.assign(world, { root, stateDir, config, deps, table, trialsText, rows, incumbent, ledger, rowsRead, landed, log, day });
 }
 
 type Fleet = ReturnType<typeof fleet>;
@@ -434,7 +435,7 @@ sleep 2
     assert.equal(url, OPENAI_PRICING_URL);
     return answer();
   });
-  const pass = () => runGardenAsync(modelAdoptionGardenSpec(f.deps, { probe: async () => assert.fail("not probed"), ledgerRows: f.ledgerRows }), f.deps);
+  const pass = () => runGardenAsync(modelAdoptionGardenSpec(f.deps, { probe: async () => assert.fail("not probed"), ledgerRows: f.rowsRead }), f.deps);
   const [table, trials] = [f.table(), f.trialsText()];
   let reads = 0;
   for (const [response, reason] of [
