@@ -11,9 +11,8 @@ import type { Config } from "#src/lib/config.js";
 import type { ProofAmendmentWritePorts } from "#src/lib/proof-amendment.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { hostWorktreeGitAsync } from "#src/lib/worktree-git.js";
-import { commitGeneratorOutputViaGit, FixRoundPushError } from "#src/run-task.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
-import { runFixRung } from "#test/helpers/run-task-test.js";
+import { commitGeneratorOutputViaGit, FixRoundPushError, runFixRung } from "#test/helpers/run-task-test.js";
 
 type Run = Parameters<typeof runFixRung>[0];
 type Row = Record<string, unknown>;
