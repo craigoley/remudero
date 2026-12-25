@@ -27,8 +27,9 @@ const result = (id: string): RunResult =>
   ({ taskId: id, merged: true, verdict: "merged", costUsd: 0, prUrl: `https://x/${id}` }) as RunResult;
 
 /** Three lanes admit 9101..9103; freeing 9101 refills a lane with 9104. `withAsyncPort` wires
- *  `refreshMergedAsync`; both ports read the same merged set so the admissions can be compared. */
-async function phase(withAsyncPort: boolean, asyncRead?: () => Promise<(id: string) => boolean>) {
+ *  `refreshMergedAsync`; both ports read the same merged set so the admissions can be compared. `alsoFrees` is the
+ *  next lane to free, once the first one's refill has decided. */
+async function phase(withAsyncPort: boolean, asyncRead?: () => Promise<(id: string) => boolean>, alsoFrees?: string) {
   const dir = mkdtempSync(join(tmpdir(), "rmd-refill-async-merged-"));
   const path = join(dir, "tasks.yaml");
   writeFileSync(path, IDS.map((id) =>
@@ -64,6 +65,11 @@ async function phase(withAsyncPort: boolean, asyncRead?: () => Promise<(id: stri
     merged.add(IDS[0]);
     releases.get(IDS[0])!.resolve(result(IDS[0]));
     for (let i = 0; i < 8; i++) await drainMicrotasks();
+    if (alsoFrees) {
+      merged.add(alsoFrees);
+      releases.get(alsoFrees)!.resolve(result(alsoFrees));
+      for (let i = 0; i < 8; i++) await drainMicrotasks();
+    }
     return { started: [...started], rows: [...rows], refillCalls: { sync: calls.sync - before.sync, async: calls.async - before.async } };
   } finally {
     cleaningUp = true;
@@ -98,15 +104,18 @@ test("the refill admits the same tasks with or without the async merged-set port
   assert.deepEqual(refilledWith(withPort.rows), refilledWith(without.rows));
 });
 
-test("a refill whose async merged-set read rejects is held with a refill read failed reason", async () => {
+// W1-T13422 changed this on purpose: the lane used to be held for the rest of the phase.
+test("a refill whose async merged-set read rejects parks its lane, and the next lane event refills it", async () => {
   let reads = 0;
   const { started, rows } = await phase(true, async () => {
     reads++;
-    // The tick's own reads succeed; the refill's read is the one that fails.
-    if (reads > 1) throw new Error("gh exited 1");
+    // The tick's own reads succeed; the first refill's read is the one that fails.
+    if (reads === 2) throw new Error("gh exited 1");
     return () => false;
-  });
-  assert.deepEqual(started, IDS.slice(0, 3), "the failed read refills nothing");
-  const held = rows.filter((r) => r.step === "dispatch.lane_refill_held").at(-1);
-  assert.equal(held?.extra?.reason, "refill read failed: gh exited 1");
+  }, IDS[1]);
+  assert.deepEqual(rows.filter((r) => r.step === "dispatch.lane_parked").map((r) => [r.extra?.finished_task, r.extra?.reason]),
+    [[IDS[0], "refill read failed: gh exited 1"]]);
+  assert.ok(!rows.some((r) => String(r.extra?.reason).startsWith("refill read failed") && r.step === "dispatch.lane_refill_held"));
+  assert.deepEqual(started, IDS, "the failed read started nothing, and the next lane event asked again");
+  assert.equal(refilledWith(rows).length, 1);
 });
