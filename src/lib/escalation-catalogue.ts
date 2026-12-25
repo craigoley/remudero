@@ -1515,6 +1515,11 @@ function starvationEscalation(census: StarvationCensus, runId: string, heldMs?: 
   };
 }
 
+function starvationReopenComment(mode?: "shadow" | "live"): string {
+  return "oper#queue-starvation-2026-08-03: the queue is starved again by the tasks this page already named, so it is reopened." +
+    (mode === "shadow" ? ` ${SHADOW_STARVATION_NOTE}` : "");
+}
+
 /** W1-T18950: the page the fleet closed last, when every task of this census was already named by it. A truncated id list,
  *  on either side, names nothing. Reads the ledger rows only: the newest `dispatch.starvation.escalated` row that a later
  *  `dispatch.starvation.cleared` row (not a pending one) closed, with no close failure. */
@@ -1522,7 +1527,7 @@ function pageNamingEveryTask(census: StarvationCensus, lines: ReadonlyArray<Reco
   let page: Record<string, unknown> | undefined;
   let closed: Record<string, unknown> | undefined;
   for (const l of lines) {
-    if (l.step === "dispatch.starvation.escalated" && l.stage !== "notice" && typeof l.issue_url === "string") page = l;
+    if (l.step === "dispatch.starvation.escalated" && (l.stage === undefined || l.stage === "page") && typeof l.issue_url === "string") page = l;
     else if (l.step === "dispatch.starvation.cleared" && l.stage !== "pending" && page !== undefined) {
       closed = l.failure === undefined && l.issue_url === page.issue_url ? page : undefined;
       page = undefined;
@@ -1567,7 +1572,9 @@ interface StarvationSettling {
   running?: Promise<void>;
   /** The last finished call since `inherited` was last reopened. */
   attempt?: HeldAttempt;
-  open?: { census: StarvationCensus; sinceMs: number; noticed: boolean };
+  open?: { census: StarvationCensus; sinceMs: number; noticed: boolean; mode?: "shadow" | "live";
+    /** W1-T18950: the closed page that already named every task of `census`; it is reopened instead of a new one. */
+    named?: string };
   close?: { info: StarvationClearedInfo; sinceMs: number };
   /** Whether an earlier process left an episode open that this one has not judged yet. */
   inherited: "unread" | "open" | "none";
@@ -1620,7 +1627,7 @@ export function escalateStarvation(census: StarvationCensus, ctx: StarvationCtx)
     const sinceMs = waiting ? history.openedAtMs! : now;
     if (waiting || (history.openedAtMs === undefined &&
       !confirmEscalation("dispatch-starvation", { edge: "open", sinceMs, nowMs: now, history }).confirmed)) {
-      settling.open = { census, sinceMs, noticed: typeof history.noticeUrl === "string" };
+      settling.open = { census, sinceMs, noticed: typeof history.noticeUrl === "string", mode: ctx.mode, named: pageNamingEveryTask(census, lines!) };
       return settling.settle();
     }
   }
@@ -1638,7 +1645,7 @@ export function escalateStarvation(census: StarvationCensus, ctx: StarvationCtx)
   const named = lines && issues.reopenWithComment ? pageNamingEveryTask(census, lines) : undefined;
   if (named !== undefined) {
     try {
-      issues.reopenWithComment!(named, `oper#queue-starvation-2026-08-03: the queue is starved again by the tasks this page already named, so it is reopened.${ctx.mode === "shadow" ? ` ${SHADOW_STARVATION_NOTE}` : ""}`);
+      issues.reopenWithComment!(named, starvationReopenComment(ctx.mode));
       appendLedger(ctx.ledgerPath, starvationRow(census, ctx.runId, named, { reopened: true }));
       return;
     } catch (error) {
@@ -1761,14 +1768,27 @@ export function starvationSettler(ctx: {
       return String((error as Error)?.message ?? error);
     }
   };
+  /** Whether the closed page that already named these tasks is open again. False files a new page, so the operator is always told. */
+  const reopened = async (open: NonNullable<StarvationSettling["open"]>): Promise<boolean> => {
+    if (open.named === undefined || !ctx.issues.reopenWithComment) return false;
+    try {
+      await ctx.issues.reopenWithComment(open.named, starvationReopenComment(open.mode));
+      return true;
+    } catch (error) {
+      ctx.log("daemon.escalation.failed", { reason: "starvation page not reopened", issue_url: open.named, error: String(error) });
+      return false;
+    }
+  };
   const page = async (open: NonNullable<StarvationSettling["open"]>, now: number, noticeUrl: string | null | undefined): Promise<void> => {
+    const again = await reopened(open);
     // No judge or executor: a worker can wait minutes for host memory while a starvation hook waits for this call.
-    const issueUrl = await tryEscalateAsync(starvationEscalation(open.census, ctx.runId, now - open.sinceMs), { ...deps, triage: { judge: undefined, execute: {} } });
+    const issueUrl = again ? open.named! : await tryEscalateAsync(starvationEscalation(open.census, ctx.runId, now - open.sinceMs, open.mode), { ...deps, triage: { judge: undefined, execute: {} } });
     // An undelivered page stays owed, and the next call files it. A host with nowhere to file it has recorded that instead.
     if (issueUrl === null && issueGatewayUnfiled(ctx.issues) === undefined) return;
     entry.open = undefined;
     const failure = await close(noticeUrl, `This starvation outlasted most past episodes, so it is now a page: ${issueUrl ?? "not filed"}.`);
     appendLedger(ctx.ledgerPath, starvationRow(open.census, ctx.runId, issueUrl, { stage: "page", started_at_ms: open.sinceMs, at_ms: now,
+      ...(again ? { reopened: true } : {}),
       notice_closed: !!noticeUrl && failure === undefined, ...(failure === undefined ? {} : { failure }) }));
   };
   const step = async (): Promise<void> => {
@@ -1823,7 +1843,7 @@ export function starvationSettler(ctx: {
     const verdict = confirmEscalation("dispatch-starvation", { edge: "open", sinceMs: open.sinceMs, nowMs: now, history });
     if (verdict.confirmed) return page(open, now, history.noticeUrl);
     if (!open.noticed) {
-      const noticeUrl = await tryEscalateAsync(starvationEscalation(open.census, ctx.runId), { ...deps, heldNotice: heldNoticeReason(verdict) });
+      const noticeUrl = await tryEscalateAsync(starvationEscalation(open.census, ctx.runId, undefined, open.mode), { ...deps, heldNotice: heldNoticeReason(verdict) });
       appendLedger(ctx.ledgerPath, starvationRow(open.census, ctx.runId, noticeUrl, { stage: "notice", started_at_ms: open.sinceMs, at_ms: now }));
       open.noticed = true;
     }

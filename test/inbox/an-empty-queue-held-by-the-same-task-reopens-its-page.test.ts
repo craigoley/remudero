@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { runDaemon, type StarvationCensus } from "#src/lib/daemon.js";
-import { escalateStarvation, escalateStarvationCleared } from "#src/lib/escalation-catalogue.js";
+import { clockFromMillisFn } from "#src/lib/clock.js";
+import { escalateStarvation, escalateStarvationCleared, starvationSettler } from "#src/lib/escalation-catalogue.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { requestStop, stopDetail } from "#src/lib/fleet-control.js";
 import { loadPlan } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const FIRST = "https://github.com/o/r/issues/101";
 const bucket = (ids: string[], truncated = 0) => ({ count: ids.length + truncated, ids, truncated });
@@ -44,6 +46,38 @@ function gateway(reopenFails = false) {
   return { issues, calls };
 }
 
+const MIN = 60_000;
+
+/** The production path: five ended episodes, the last one's page naming `blocked`, so a new one first waits as a notice.
+ *  Runs one renewed episode until it is paged. */
+async function settledEpisode(blocked: string[], now: string[], opts: { reopenFails?: boolean; mode?: "shadow" | "live" } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-queue-page-settled-"));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const time = { now: Date.parse("2026-12-25T12:00:00.000Z") };
+  const past = [10, 20, 30, 30, 40].flatMap((length, i, all) => {
+    const at = time.now - (all.length - i) * 120 * MIN;
+    const url = i === all.length - 1 ? FIRST : `https://github.com/o/r/issues/${i + 1}`;
+    const stamp = (ms: number) => ({ ts: new Date(ms).toISOString(), run_id: `OLD-${i}`, task_id: "daemon", issue_url: url });
+    return [
+      { ...stamp(at), step: "dispatch.starvation.escalated", circuit_broken: 0, blocked: blocked.length, unmet_deps: 0,
+        circuit_broken_ids: [], blocked_ids: blocked, unmet_deps_ids: [] },
+      { ...stamp(at + length * MIN), step: "dispatch.starvation.cleared" },
+    ];
+  });
+  writeFileSync(ledgerPath, past.map((row) => `${JSON.stringify(row)}\n`).join(""));
+  const { issues, calls } = gateway(opts.reopenFails);
+  try {
+    const settler = starvationSettler({ owner: "o", repo: "r", ledgerPath, runId: "R2", issues,
+      clock: clockFromMillisFn(() => time.now), log: () => {} });
+    await escalateStarvation(census(now), ctx(ledgerPath, issues, opts.mode));
+    const atStart = { created: [...calls.created], reopened: [...calls.reopened] };
+    time.now += 60 * MIN;
+    await settler.settle();
+    const page = rows(ledgerPath).filter((r) => r.step === "dispatch.starvation.escalated" && r.stage === "page").at(-1);
+    return { atStart, calls, page };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 const rows = (ledgerPath: string) => readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
 const ctx = (ledgerPath: string, issues: IssueGateway, mode?: "shadow" | "live") =>
   ({ owner: "o", repo: "r", ledgerPath, runId: "R2", issues, ...(mode ? { mode } : {}) });
@@ -60,6 +94,16 @@ test("queue-page criterion 1: the same blocked task reopens the page that named 
     assert.equal(row.reopened, true);
     assert.equal(row.delivered, true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  // With enough past episodes the settler decides when the queue is paged, and it reopens the same page.
+  const settled = await settledEpisode(["W1-T1", "W1-T2"], ["W1-T2"]);
+  assert.equal(settled.atStart.reopened.length, 0, "a queue that may recover by itself pages nobody yet");
+  assert.deepEqual(settled.calls.reopened.map((r) => r.url), [FIRST]);
+  assert.equal(settled.calls.created.length, 1, "only the notice at the start, and no new page");
+  assert.deepEqual([settled.page?.issue_url, settled.page?.reopened], [FIRST, true]);
+  // CONTROL: a task that page did not name gets its own page on the same path.
+  const other = await settledEpisode(["W1-T1"], ["W1-T9"]);
+  assert.deepEqual([other.calls.reopened.length, other.calls.created.length, other.page?.reopened], [0, 2, undefined]);
 });
 
 test("queue-page criterion 2: a newly blocked task opens a new page", async () => {
@@ -111,6 +155,10 @@ test("queue-page criterion 3: a failed reopen opens a new page", async () => {
 
     await escalateStarvation(census(["W1-T1"]), ctx(ledger2, gatewayWithoutReopen.issues));
     assert.equal(gatewayWithoutReopen.calls.created.length, 1, "a gateway that cannot reopen opens a new page");
+
+    const settled = await settledEpisode(["W1-T1"], ["W1-T1"], { reopenFails: true });
+    assert.deepEqual([settled.calls.reopened.length, settled.calls.created.length], [1, 2], "the notice, then a new page");
+    assert.deepEqual([settled.page?.issue_url, settled.page?.reopened], ["https://github.com/o/r/issues/202", undefined]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(dir2, { recursive: true, force: true });
@@ -133,6 +181,12 @@ test("queue-page criterion 4: a shadow trial's page says that it merges nothing"
     await escalateStarvation(census(["W1-T7"]), ctx(live.ledgerPath, open.issues, "live"));
     assert.doesNotMatch(open.calls.created[0]!, /merges nothing/);
     assert.doesNotMatch(open.calls.created[0]!, /## Recommendation\nacknowledge and wait/);
+
+    const settled = await settledEpisode(["W1-T1"], ["W1-T7"], { mode: "shadow" });
+    assert.equal(settled.calls.created.length, 2, "a notice, then the page");
+    for (const text of settled.calls.created) assert.match(text, /merges nothing[^]*pull requests waiting for a merge are expected/);
+    const again = await settledEpisode(["W1-T1"], ["W1-T1"], { mode: "shadow" });
+    assert.match(again.calls.reopened[0]!.comment, /merges nothing/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(live.dir, { recursive: true, force: true });
@@ -171,6 +225,7 @@ test("REACHABILITY, end to end: runDaemon opens the page, a task that can start 
       reopenWithComment: () => {},
     };
     const stopped = await runDaemon(plan, {
+      ...hostIndependentDaemonDeps(),
       refreshMerged: () => (id) => merged.has(id),
       onStarvation: (c) => escalateStarvation(c, { ...ctx(ledgerPath, issues, "shadow"), runId: "R1" }),
       onStarvationCleared: (info) => escalateStarvationCleared(info, { ...ctx(ledgerPath, issues), runId: "R1" }),
