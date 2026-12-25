@@ -86,6 +86,9 @@ function scene(t: TestContext) {
   };
 }
 
+/** The fields that two builds of one head may differ in: when each was built, and what it read. */
+const lasting = ({ ciStartedAt: _a, lastActivityAt: _b, createdAt: _c, planFilingSource: _d, ...rest }: OpenPrView & { ciStartedAt?: unknown; createdAt?: unknown }) => rest;
+
 /** What the sweep decides for the view: the disposition and reason of its one `sweep.disposed` row. */
 async function disposed(view: OpenPrView): Promise<string> {
   const rows: Record<string, unknown>[] = [];
@@ -113,6 +116,8 @@ test("W1-T10334: an unreadable read keeps a head proven plan-only", async (t) =>
   const { view, events, fileReads } = board.build();
   assert.equal(view.isPlanFiling, true);
   assert.equal(view.taskId, undefined, "a filing does not take the task its run branch names");
+  assert.deepEqual([view.changedFiles, view.introducedTaskIds], [[PLAN_FILE], ["W1-T3000"]], "a plan repair needs the files as well as the answer");
+  assert.deepEqual(lasting(view), lasting(proven.view), "every rule that reads the view decides as it does after a proven read");
   assert.equal(fileReads.length, 1, "the proof costs no request beyond the pass's own failed read");
   assert.match(await disposed(view), /^refused-escalate: plan-only PR is red on lint-plan — the code-fix lane cannot stage/);
 
@@ -148,6 +153,7 @@ test("W1-T10334: an unreadable read of an unproven head is still not a plan fili
     const { view, events } = board.build();
     assert.equal(view.isPlanFiling, false, why);
     assert.equal(view.planFilingSource, "unreadable", why);
+    assert.equal(view.changedFiles, undefined, why);
     assert.equal(view.taskId, `W1-T${PR}`, why);
     assert.deepEqual(events.map((event) => event.source), ["unreadable"], why);
     if (why === "no reading") assert.match(await disposed(view), /^blocked-fixable: required checks red — ci-log fix, strike 1/);
@@ -160,6 +166,7 @@ test("W1-T10334: the kept file lists prove a head to a process that never read i
   const { view, events, fileReads } = board.build({ missCap: 0 });
   assert.equal(view.isPlanFiling, true);
   assert.equal(view.planFilingSource, "unreadable");
+  assert.deepEqual(view.changedFiles, [PLAN_FILE]);
   assert.deepEqual(events.map((event) => event.source), ["carried-from-github-files"]);
   assert.deepEqual(fileReads, []);
 });
