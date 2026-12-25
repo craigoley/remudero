@@ -1251,8 +1251,9 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     return repeat;
   }
 
-  /** Offers a run's stand-in; true when a rule keeps it. */
-  function standIn(standing: Map<string, Row>, key: string, row: Row, tsMs: number, bytes: number): boolean {
+  /** Offers a run's stand-in, cut to its readers' fields as a fact row is; true when a rule keeps it. */
+  function standIn(standing: Map<string, Row>, key: string, whole: Row, tsMs: number, bytes: number): boolean {
+    const row = keepAll ? whole : readerRow(whole, fieldsOf(whole.step));
     noteParsedTs(row.ts);
     latestTsMs = Math.max(latestTsMs, tsMs);
     const ord: Ord = [tsMs, ++ins];

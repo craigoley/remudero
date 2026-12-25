@@ -781,6 +781,7 @@ test("W1-T18931 criterion 1: a kept row holds its readers' fields only, and the 
     { ts: at(NOW0 - 2 * HOUR + n), host: "h1", step: "gate.checked", task_id: "W1-T9", run_id: `quiet-${n}` },
   ];
   w.append([...quiet(1), ...quiet(2), ...quiet(3),
+    { ts: at(NOW0 - 2_000), host: "h1", step: "worker.activity", task_id: "W1-T9", run_id: "quiet-1", event_kind: "working", provider: "anthropic", requested_model: "sonnet", served_model: "sonnet" },
     { ts: at(NOW0 - 1_000), host: "h1", step: "fix.done", task_id: "W1-T9", run_id: "quiet-3", cost_usd: 0.01, num_turns: 1, execution_evidence: { log: "x".repeat(5_000) }, sdk_init_summary: ["a"] }]);
   const board = w.board();
   const every = w.board({ keepEveryRow: true });
@@ -791,8 +792,11 @@ test("W1-T18931 criterion 1: a kept row holds its readers' fields only, and the 
   assert.deepEqual(done(board.rows()), { ts: at(NOW0 - 1_000), step: "fix.done", task_id: "W1-T9", run_id: "quiet-3", cost_usd: 0.01, num_turns: 1 });
   for (const row of board.rows()) {
     const fields = boardRowFields(row.step);
-    if (row.step !== "read_model.run_worker") assert.deepEqual(Object.keys(row).filter((key) => !fields.has(key)), [], `${String(row.step)} keeps only declared fields`);
+    assert.deepEqual(Object.keys(row).filter((key) => !fields.has(key)), [], `${String(row.step)} keeps only declared fields`);
   }
+  const worker = (rows: ReadonlyArray<Row>): Row | undefined => rows.find((r) => r.step === "read_model.run_worker" && r.run_id === "quiet-1");
+  assert.ok("provider" in worker(every.rows())!, "control: a worker's stand-in carries fields that no reader of a kept row takes");
+  assert.deepEqual(worker(board.rows()), { ts: at(NOW0 - 2_000), step: "read_model.run_worker", task_id: "W1-T9", run_id: "quiet-1" });
   const placeholders = (rows: ReadonlyArray<Row>): number => rows.filter((r) => r.step === "read_model.run_activity" && String(r.run_id).startsWith("quiet-")).length;
   assert.ok(placeholders(every.rows()) >= 2, `control: the store has placeholders of the quiet runs (${placeholders(every.rows())})`);
   assert.equal(placeholders(board.rows()), 0);
@@ -809,6 +813,7 @@ test("W1-T18931 criterion 2: a reader of a kept row's field that no rule declare
   const reads = new Set<string>();
   for (const value of [undefined, "h1b", 11]) built(w, w.view({ boardOptions: { keepEveryRow: true }, wrapBoardRows: recordingProxy(reads, { value }) }));
   assert.ok(reads.has("escalation.issue_opened\u0000class"), "control: a field is seen although the row lacks it");
+  assert.ok([...reads].some((read) => read.startsWith("read_model.run_worker\u0000")), "control: a worker's stand-in is read too");
   const declared = [...BOARD_ROW_RETENTION, ...BOARD_ROW_PASSING_READS];
   assert.deepEqual(uncovered(reads, declared), []);
   const without = declared.map((rule) => ({ ...rule, fields: rule.fields.filter((field) => field !== "class") }));
