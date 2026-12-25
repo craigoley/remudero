@@ -1211,6 +1211,9 @@ shared names with worker-home outputs are not evidence that the harness wrote th
 | `.vscode` | Repo-owned, tracked empty file | Added in #9286. Absent from worker-home rc files and grants; `.gitignore` ignores `.vscode/` directories, not this regular file. |
 | `.gitmodules` | Repo-owned, tracked empty file | Added in #9286. No worker-home producer; no submodule configuration to supply (see below). |
 
+W1-T18829 removed all ten on 2026-12-25. Their writer is known now: an agent's sandbox makes an empty file at each name that it
+write-protects, and a restart checkpoint had committed them (W1-T18810).
+
 The actual harness-written shell files live under the isolated worker HOME:
 `workerHomePlan` joins each rc name to `opts.workerHome`, and `materializeWorkerHome`
 truncates those rc files and writes the generated login profile there. Before any write,

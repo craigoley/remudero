@@ -2314,7 +2314,7 @@
     {
       "path": "docs/ripgrep-invocation.md",
       "title": "Ripgrep invocation inside task workers",
-      "summary": "Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default; the empty root .ripgreprc has no effect.",
+      "summary": "Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default, and ripgrep never finds a .ripgreprc by name.",
       "grepHint": "Ripgrep invocation inside task workers"
     },
     {
