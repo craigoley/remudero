@@ -51,14 +51,27 @@ function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> 
   return tokens;
 }
 
-test("W1-T12125: comment compression preserves executable code", () => {
+// A base pin compares only on the change that adds it. Afterwards it reports a skip, never a pass.
+const INERT_PIN = "inert: the merge base already holds this compression proof, so nothing was compared";
+
+test("the sweep pin comparator rejects a changed statement without needing a merge base", () => {
+  const source = "const a = 1; /* why */\nreturn a;";
+  const compare = (changed: string) =>
+    assertSameTokens(executableTokens(changed), executableTokens(source), "tokens differ");
+  compare(source.replace("why", "a shorter reason"));
+  for (const changed of [source.replace("1", "2"), source.replace("return a;", ""), source.replace("\n", " ")]) {
+    assert.throws(() => compare(changed), /first difference/, changed);
+  }
+});
+
+test("W1-T12125: comment compression preserves executable code", (t) => {
   const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
   let before = compressionPinBase(SOURCE_PATH, import.meta.url);
   if (before === undefined) {
     // This pin extends an existing file: activate until its own title reaches the merge base.
     const base = git(["merge-base", "origin/main", "HEAD"]);
     if (git(["show", `${base}:${TEST_PATH}`]).includes(
-      "W1-T12125: comment compression preserves executable code")) return;
+      "W1-T12125: comment compression preserves executable code")) return t.skip(INERT_PIN);
     before = git(["show", `${base}:${SOURCE_PATH}`]);
   }
   assertSameTokens(executableTokens(source), executableTokens(before),
@@ -115,7 +128,7 @@ function beforeW1T18102(): string | undefined {
 
 test("W1-T18102: comment compression preserves executable code", (t) => {
   const before = beforeW1T18102();
-  if (before === undefined) return;
+  if (before === undefined) return t.skip(INERT_PIN);
   const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
   assertSameTokens(executableTokens(source), executableTokens(before),
     "compression preserves executable tokens and line-break boundaries");
@@ -127,9 +140,9 @@ test("W1-T18102: comment compression preserves executable code", (t) => {
   t.diagnostic(`comment lines: ${previous} -> ${comments}`);
 });
 
-test("W1-T18102: the compressed file keeps its executable tokens", () => {
+test("W1-T18102: the compressed file keeps its executable tokens", (t) => {
   const before = beforeW1T18102();
-  if (before === undefined) return;
+  if (before === undefined) return t.skip(INERT_PIN);
   const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
   assertSameTokens(executableTokens(source), executableTokens(before),
     "a changed statement must fail the shared comparator");
@@ -152,7 +165,7 @@ function beforeW1T18959(): string | undefined {
 
 test("W1-T18959: comment compression preserves executable code", (t) => {
   const before = beforeW1T18959();
-  if (before === undefined) return;
+  if (before === undefined) return t.skip(INERT_PIN);
   const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
   assertSameTokens(executableTokens(source), executableTokens(before),
     "compression preserves executable tokens and line-break boundaries");
@@ -164,9 +177,9 @@ test("W1-T18959: comment compression preserves executable code", (t) => {
   t.diagnostic(`comment lines: ${previous} -> ${comments}`);
 });
 
-test("W1-T18959: the compressed file keeps its executable tokens", () => {
+test("W1-T18959: the compressed file keeps its executable tokens", (t) => {
   const before = beforeW1T18959();
-  if (before === undefined) return;
+  if (before === undefined) return t.skip(INERT_PIN);
   const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
   assertSameTokens(executableTokens(source), executableTokens(before),
     "a changed statement must fail the shared comparator");
