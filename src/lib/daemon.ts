@@ -2078,6 +2078,9 @@ export interface DaemonDeps {
   approvalJobsWaiting?: () => boolean;
   /** Tell the supervisor which inputs this process already read, so only a later one wakes the parked daemon. */
   recordIdleBoundary?: (readSinceMs: number, wakeAtMs?: number) => void;
+  /** W1-T4069: when the earliest held page, or held close of one, comes due. A parked daemon wakes then to act on it. One
+   *  that a finished try did not settle comes due again at least `minRetryMs` after that try. */
+  heldPageDueAtMs?: (minRetryMs: number) => number | undefined;
   /** W1-T18349: names a process this daemon started that still works (started-processes.ts). Parking would cut it off. */
   startedProcessStillRunning?: () => string | undefined;
   /** When the clock alone may lift the failure block {@link isIndependentFailureBlocked} reports; `undefined` means only new evidence can. */
@@ -11911,7 +11914,10 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         try {
           const upFor = workInThisProcess() ?? workWaitingOnDisk() ?? startedProcess();
           const wait = upFor === undefined ? parkedTaskWait(planForBatch, isMerged, tickReleases.ids, idleReasons.all(), circuitBrokenThisTick) : undefined;
-          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity);
+          // Twice the shortest park, or a hold that cannot be settled would keep the daemon up for its next try.
+          const heldPageDueAt = () => deps.heldPageDueAtMs?.(2 * PARK_MIN_WAIT_MS);
+          const heldPageDueAtMs = heldPageDueAt();
+          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity, heldPageDueAtMs ?? Infinity);
           if (upFor !== undefined) staysUp(upFor);
           else if (wait!.startable !== undefined) staysUp("task_can_start", wait!.startable);
           else if (wakeAtMs - daemonClock.now() < PARK_MIN_WAIT_MS) staysUp("work_due_soon");
@@ -11919,7 +11925,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
             // This tick's projection may predate a merge its own pass just credited, and that merge can free the task.
             parkConfirmedTick = ticks;
           } else if (!(await held("stop_interphase_review_clock", stopInterphaseReviewClock())) && workInThisProcess() === undefined && workWaitingOnDisk() === undefined
-            && startedProcess() === undefined) {
+            && startedProcess() === undefined && heldPageDueAt() === heldPageDueAtMs) {
             // The parked probe wakes only for alerts about as new as the park, so read the older ones now. What this read files is
             // work or this process's own write, so the next tick decides again.
             const alertsRead = pollAlertsWhenDue(PARK_ALERT_READ_MINUTES);

@@ -3100,6 +3100,7 @@ export async function daemonCommand(
         approvalJobsWaiting: () => approvalJobsWaiting(dirname(ledgerPath)),
         startedProcessStillRunning,
         recordIdleBoundary: (readSinceMs, wakeAtMs) => recordIdleBoundary(dirname(ledgerPath), readSinceMs, wakeAtMs),
+        heldPageDueAtMs: mainHealthRung.heldPageDueAtMs,
         independentFailureRetryAtMs: (id) => lastProj?.get(id)?.independentFailureRetryAtMs,
         confirmedOpenPrCount: boardOpenPrCount.readConfirmed,
         openPrTitles: () => (lastOpenRows ?? []).map((pr) => `#${pr.number} ${pr.title ?? "(title unread)"}`),

@@ -8,6 +8,9 @@
 # no gather section names either run, task or reason, so no cause is published (P48).
 # R135: MAST's +3 `inter-agent` is all `blocked_inflight` -- the dedup guard refusing a second claim, coded FM-2.5;
 # a guard working counted as a coordination failure. Bare `blocked`x2 stays unmapped and unnamed (P48).
+# R139: the merge-state join excludes 11 handed_off runs, every one started at or after 14:36Z. The discrepancy list credits
+# 13 more gate-side merges on runs started 09:33Z-13:17Z (W1-T17647 through W1-T18371), and none is excluded, so the 12 unmapped
+# handed_off verdicts are mostly merged work. The join and the discrepancy list read different run populations (DR-5).
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
 status: open

@@ -388,14 +388,14 @@ function findZipEndOfCentralDirectory(zip: Buffer): number {
   return -1;
 }
 
-/** Extract the first LCOV-looking text member from a GitHub Actions artifact zip. */
-export function extractLcovFromArtifactZip(zip: Buffer): string | undefined {
+/** Walk the readable members of a GitHub Actions artifact zip, stopping at the first malformed directory record. */
+function* artifactZipEntries(zip: Buffer): Generator<{ name: string; data: Buffer }> {
   const eocd = findZipEndOfCentralDirectory(zip);
-  if (eocd < 0 || eocd + 22 > zip.length) return undefined;
+  if (eocd < 0 || eocd + 22 > zip.length) return;
   const entryCount = zip.readUInt16LE(eocd + 10);
   let cursor = zip.readUInt32LE(eocd + 16);
   for (let i = 0; i < entryCount && cursor + 46 <= zip.length; i++) {
-    if (zip.readUInt32LE(cursor) !== 0x02014b50) return undefined;
+    if (zip.readUInt32LE(cursor) !== 0x02014b50) return;
     const compressionMethod = zip.readUInt16LE(cursor + 10);
     const compressedSize = zip.readUInt32LE(cursor + 20);
     const nameLen = zip.readUInt16LE(cursor + 28);
@@ -404,13 +404,28 @@ export function extractLcovFromArtifactZip(zip: Buffer): string | undefined {
     const localHeaderOffset = zip.readUInt32LE(cursor + 42);
     const name = zip.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
     const data = zipEntryData(zip, localHeaderOffset, compressedSize, compressionMethod);
-    if (data && (name.endsWith(".info") || /lcov/i.test(name))) {
+    if (data) yield { name, data };
+    cursor += 46 + nameLen + extraLen + commentLen;
+  }
+}
+
+/** Extract the first LCOV-looking text member from a GitHub Actions artifact zip. */
+export function extractLcovFromArtifactZip(zip: Buffer): string | undefined {
+  for (const { name, data } of artifactZipEntries(zip)) {
+    if (name.endsWith(".info") || /lcov/i.test(name)) {
       const text = data.toString("utf8");
       if (isLcovText(text)) return text;
     }
-    cursor += 46 + nameLen + extraLen + commentLen;
   }
   return undefined;
+}
+
+/** True iff the zip carries the `skipped` marker `ci.yml` uploads for a run that measured no full report. */
+function isSkippedCoverageArtifactZip(zip: Buffer): boolean {
+  for (const { name } of artifactZipEntries(zip)) {
+    if (name === "skipped") return true;
+  }
+  return false;
 }
 
 function writeCoverageArtifactLedgerLine(
@@ -509,11 +524,15 @@ export function fetchMergedCoverageArtifact(deps: FetchMergedCoverageArtifactDep
   }
 
   // A merged PR's aggregator run can be green yet carry no live `coverage-merged` artifact
-  // (expired, or never uploaded): that is a reason to try the next merged PR, not to refuse.
+  // (expired, or never uploaded), or one holding only the `skipped` marker (no source change, or a
+  // short selection): both are reasons to try the next merged PR, not to refuse.
   let selected: { prNumber: number; headSha: string; workflowRunId: number } | undefined;
   let artifactId: number | undefined;
+  let lcovText: string | undefined;
   let lastWithoutArtifact: { prNumber: number; headSha: string; workflowRunId: number } | undefined;
-  let lookingUp: "workflow run" | "artifact list" = "workflow run";
+  let newestSkipped: { prNumber: number; headSha: string; workflowRunId: number; artifactId: number } | undefined;
+  let lookingUp: "workflow run" | "artifact list" | "artifact download" = "workflow run";
+  let downloading: { prNumber: number; headSha: string; workflowRunId: number; artifactId: number } | undefined;
   try {
     for (const pr of prs) {
       lookingUp = "workflow run";
@@ -531,17 +550,34 @@ export function fetchMergedCoverageArtifact(deps: FetchMergedCoverageArtifactDep
         lastWithoutArtifact ??= candidate;
         continue;
       }
+      lookingUp = "artifact download";
+      downloading = { ...candidate, artifactId: found };
+      const zip = ghBuffer(workflowArtifactZipRestArgs(deps.owner, deps.repo, found));
+      lcovText = extract(zip);
+      if (lcovText === undefined && isSkippedCoverageArtifactZip(zip)) {
+        newestSkipped ??= downloading;
+        continue;
+      }
       selected = candidate;
       artifactId = found;
       break;
     }
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
-    return lookingUp === "workflow run"
-      ? refusal(deps, "github_unreadable", `workflow run lookup unreadable: ${msg}`)
-      : refusal(deps, "artifact_unreadable", `artifact list unreadable: ${msg}`, lastWithoutArtifact);
+    if (lookingUp === "workflow run") return refusal(deps, "github_unreadable", `workflow run lookup unreadable: ${msg}`);
+    return lookingUp === "artifact list"
+      ? refusal(deps, "artifact_unreadable", `artifact list unreadable: ${msg}`, lastWithoutArtifact)
+      : refusal(deps, "artifact_unreadable", `artifact ${downloading?.artifactId} download unreadable: ${msg}`, downloading);
   }
   if (!selected || artifactId === undefined) {
+    if (newestSkipped) {
+      return refusal(
+        deps,
+        "download_not_lcov",
+        `artifact ${newestSkipped.artifactId} holds only a skipped marker and no other merged PR's run has an LCOV report`,
+        newestSkipped,
+      );
+    }
     if (lastWithoutArtifact) {
       return refusal(
         deps,
@@ -552,17 +588,6 @@ export function fetchMergedCoverageArtifact(deps: FetchMergedCoverageArtifactDep
     }
     return refusal(deps, "no_completed_coverage_ratchet_run", `no merged PR head has a completed ${aggregatorJobName} run`);
   }
-
-  let zip: Buffer;
-  try {
-    zip = ghBuffer(workflowArtifactZipRestArgs(deps.owner, deps.repo, artifactId));
-  } catch (e) {
-    return refusal(deps, "artifact_unreadable", `artifact ${artifactId} download unreadable: ${String((e as Error)?.message ?? e)}`, {
-      ...selected,
-      artifactId,
-    });
-  }
-  const lcovText = extract(zip);
   if (lcovText === undefined) {
     return refusal(deps, "download_not_lcov", `artifact ${artifactId} did not contain an LCOV report`, { ...selected, artifactId });
   }

@@ -519,6 +519,9 @@ export function ledgerSource(state: ReadModelInstanceState, now: number, staleMs
   const lag = behindMs === undefined ? {} : { lagMs: behindMs };
   const eta = state.catchUp ? { etaMs: Math.max(0, state.catchUp.etaMs - (now - state.catchUp.at)) } : {};
   const stale = (reason: string): ViewSource => ({ ...base, state: "stale", reason, phase: ledgerPhase(state), ...lag, ...eta });
+  // W1-T18976: an instance that is not installed has no first read coming, so it is not warming. This is its lasting
+  // state, and with no phase a view that reads several instances is still compared.
+  if (state.notInstalled) return { ...base, state: "unavailable", ...(state.reason === undefined ? {} : { reason: state.reason }) };
   if (behindMs === undefined) return stale(state.reason ?? "projector has not ticked yet");
   if (behindMs > staleMs) return stale(`projector ${Math.round(behindMs / 1000)} s behind${state.reason ? `: ${state.reason}` : ""}`);
   if (state.reason) return stale(state.reason);
@@ -1483,13 +1486,18 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
    */
   function isNotInstalled(slot: Slot, error: unknown): boolean {
     if (slot === slots[0] || (error as NodeJS.ErrnoException).code !== "ENOENT" || !slot.db) return false;
-    if (existsSync(dirname(slot.instance.ledgerDir))) return false;
+    if (hasMount(slot)) return false;
     try {
       return slot.db.prepare("SELECT 1 FROM seen LIMIT 1").get() === undefined;
     } catch {
       // deliberate: a store that cannot say whether it ever held a row proves nothing, so the failure stays a failure.
       return false;
     }
+  }
+
+  /** The folder that installing an instance creates, on this host. */
+  function hasMount(slot: Slot): boolean {
+    return existsSync(dirname(slot.instance.ledgerDir));
   }
 
   function waitForInstall(slot: Slot, now: number): void {
@@ -2431,6 +2439,12 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       } else {
         for (const slot of slots) {
           if (stopRequested()) return;
+          // W1-T18976: once its folder is there, an instance is installed and warming, and it is read now, not at the next retry.
+          if (slot.state.notInstalled && hasMount(slot)) {
+            delete slot.state.notInstalled;
+            delete slot.state.reason;
+            slot.backoffUntil = 0;
+          }
           if (now >= slot.backoffUntil) tickSlot(slot, clock.now());
         }
       }
