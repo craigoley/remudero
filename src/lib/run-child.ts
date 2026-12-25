@@ -696,6 +696,9 @@ export interface SpawnRunChildInput {
   /** W1-T15455: asked after a fix's memory admission and before any run spec or child exists: why the round yields to
    *  waiting reviews, or `undefined` to start it. */
   reviewPrecedence?: () => string | undefined;
+  /** W1-T18968: asked last after a fix's memory admission, with the reservation it was granted: why the child would refuse
+   *  itself on memory once started, or `undefined` to start it. */
+  fixCapacity?: (reservationId: string | undefined) => FixCapacityHold | undefined;
   /** Synchronous final flow check after memory admission and engine pinning. */
   beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
 }
@@ -869,6 +872,9 @@ export function runChildOutsideKill(err: unknown): "oom_kill" | "container_stop"
 /** W1-T10001: a reservation admitted under a fleet hold released itself and spawned no child. */
 export const RUN_CHILD_SPAWN_WITHHELD_STEP = "run_child.spawn_withheld";
 
+/** W1-T18968: a fix child that would refuse itself on memory: the refusal's words and the numbers it was made on. */
+export interface FixCapacityHold { detail: string; numbers: Readonly<Record<string, unknown>> }
+
 /** W1-T10000: the wait for admission was abandoned. No claim was taken and no spec written, so nothing may run in-process. */
 export type RunChildAbandoned = {
   started: false;
@@ -881,6 +887,8 @@ export type RunChildAbandoned = {
   | { reason: "review-in-flight"; reviewRun: string }
   /** W1-T15455: present when the post-admission review precedence check withheld a fix child. */
   | { reason: "review-precedence"; detail: string }
+  /** W1-T18968: present when the post-admission capacity check withheld a fix child. */
+  | ({ reason: "fix-capacity" } & FixCapacityHold)
 );
 
 export type RunChildLaunch = { started: false; reason: string; abandoned?: undefined } | RunChildAbandoned | RunChildHandle;
@@ -1084,6 +1092,14 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
       reservation.releaseOccupancy();
       reservation = undefined;
       return { started: false, abandoned: true, reason: "review-precedence", detail: precedence, runId, waitedMs: admissionWaitMs };
+    }
+    // W1-T18968: the child asks this too, but only once it runs. A "no" here costs no start, and the granted memory goes
+    // back at once, so no start behind it waits on a round that would not have run.
+    const capacity = input.work?.kind === "fix-dispatch" ? input.fixCapacity?.(reservation.id) : undefined;
+    if (capacity !== undefined) {
+      reservation.releaseOccupancy();
+      reservation = undefined;
+      return { started: false, abandoned: true, reason: "fix-capacity", ...capacity, runId, waitedMs: admissionWaitMs };
     }
     // A held reservation spends any carried wait; a state root that refuses the removal fails the spawn like writeSpec would.
     rmSync(admissionWaitPath(input.stateRoot, input.taskId), { force: true });
@@ -1560,6 +1576,8 @@ export interface DetachedWorkChildHost {
     reviewInFlight?: () => string | undefined;
     /** W1-T15455: asked after child admission: why the round yields to waiting reviews, or `undefined`. */
     reviewPrecedence?: () => string | undefined;
+    /** W1-T18968: asked after child admission: why the child would refuse itself on memory, or `undefined`. */
+    fixCapacity?: SpawnRunChildInput["fixCapacity"];
     beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
   }) => Promise<{ runId: string; pid?: number; settled: Promise<unknown>; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | RunChildAbandoned | undefined>;
   spawnRetro: (input: { decision: Record<string, unknown> }) => ReturnType<DetachedWorkChildHost["spawnFix"]>;
@@ -2089,7 +2107,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
         abort: () => launch.abort(), readPhase: () => readOwnedChildPhase(launch.dir, launch.runId) };
     },
     spawnRecheck(input) { return this.spawnReview(input); },
-    async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight, reviewPrecedence, beforeLaunch }) {
+    async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight, reviewPrecedence, fixCapacity, beforeLaunch }) {
       // A fix has no shadow probe of its own: the review's probe already round-trips the contract. Only `on` moves it.
       if (mode() !== "on") return undefined;
       const placement = detachedWorkPlacement("fix-dispatch", { mode: "on", hosted: HOSTED_DETACHED_WORK_KINDS, ...ledgerEvidence() });
@@ -2099,7 +2117,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
         taskId: pr.taskId ?? `PR-${pr.prNumber}`, lane: "sweep-fix", stateRoot: input.stateRoot, repoDir: input.repoDir, root: input.root,
         plan: async () => ({ plan: { tasks: [] } }), options: options(), log, work, ...(onPending === undefined ? {} : { onPending }),
         ...(reviewInFlight === undefined ? {} : { reviewInFlight }), beforeLaunch,
-        ...(reviewPrecedence === undefined ? {} : { reviewPrecedence }),
+        ...(reviewPrecedence === undefined ? {} : { reviewPrecedence }), ...(fixCapacity === undefined ? {} : { fixCapacity }),
       });
       if (!launch.started) return launch.abandoned ? launch : undefined;
       return { runId: launch.runId, settled: launch.settled, acknowledge: launch.acknowledge };
