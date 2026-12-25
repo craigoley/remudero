@@ -6,7 +6,7 @@
  * The root-managed broker (rmd-claude-transcript-admission.py) starts this program, on the host or
  * through `docker exec`, as the dedicated writer uid and primary writer gid with no other group. The
  * shim runs no tool and opens no transcript, no store path and no file of any kind before the broker
- * authorizes it. It sets no-new-privileges, enters its own session, and connects to the broker. The
+ * authorizes it. It sets no-new-privileges, enters its own session, and connects to the broker. Its hello names only the token: the broker takes the pid from the kernel. The
  * broker authenticates it by peer credentials and by the physical identity of this very executable,
  * verifies the store, the current container and the original cgroup under the store's shared lock,
  * moves THIS process into the writer cgroup, verifies that membership, and only then answers "go".
@@ -81,7 +81,7 @@ int main(int argc, char **argv)
         return refuse("not the broker");
 
     char request[256];
-    int n = snprintf(request, sizeof request, "{\"token\":\"%s\",\"pid\":%ld}\n", argv[2], (long)getpid());
+    int n = snprintf(request, sizeof request, "{\"token\":\"%s\"}\n", argv[2]);
     if (n <= 0 || (size_t)n >= sizeof request) return USAGE;
     for (int sent = 0; sent < n;) {
         ssize_t w = write(fd, request + sent, (size_t)(n - sent));

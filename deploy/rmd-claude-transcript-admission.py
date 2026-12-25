@@ -644,9 +644,11 @@ def handle_shim(cfg, conn):
         pid, uid, gid = peer_credentials(conn)
         try:
             hello = json.loads(read_line(conn).decode("utf-8"))
-            token, claimed = hello["token"], hello["pid"]
-            if not isinstance(token, str) or claimed != pid:
-                raise Refused("the hello does not belong to its sender")
+            # The sender's pid is the kernel's SO_PEERCRED pid, translated into THIS pid namespace. A hello
+            # never names a pid: inside a container the shim's own getpid() is a different number.
+            token = hello["token"]
+            if not isinstance(token, str):
+                raise Refused("the hello is malformed")
         except (ValueError, KeyError, TypeError, UnicodeDecodeError):
             raise Refused("the hello is malformed")
         with PENDING_LOCK:

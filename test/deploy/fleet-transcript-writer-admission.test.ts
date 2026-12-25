@@ -46,7 +46,8 @@ s = socket.socket(socket.AF_UNIX)
 s.connect(path)
 if struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != broker_uid:
     sys.exit(75)
-s.sendall(json.dumps({"token": token, "pid": os.getpid()}).encode() + b"\n")
+# Inside a container the shim's own pid is not the broker's: a hello that names one must not matter.
+s.sendall(json.dumps({"token": token, "pid": 1}).encode() + b"\n")
 reply = b""
 while b"\n" not in reply:
     chunk = s.recv(16)
@@ -311,7 +312,7 @@ test("W1-T15457 criterion 2: a hello with no invocation behind it is refused", l
   const reply = await new Promise<string>((resolve, reject) => {
     const socket = connect(ctx.sockets.shim);
     let data = "";
-    socket.on("connect", () => socket.write(`${JSON.stringify({ token: "00", pid: process.pid })}\n`));
+    socket.on("connect", () => socket.write(`${JSON.stringify({ token: "00" })}\n`));
     socket.on("data", (d) => { data += d; });
     socket.on("end", () => resolve(data));
     socket.on("error", reject);
