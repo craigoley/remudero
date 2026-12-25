@@ -4432,9 +4432,12 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           head: { sha: string }; base: { sha: string; ref: string };
           mergeable: boolean | null; mergeable_state: string;
         };
-        const protection = await readJsonImpl(["api", `${target}/branches/${encodeURIComponent(fresh.base.ref)}/protection/required_status_checks`]) as {
-          contexts: string[]; checks?: { context: string }[];
-        };
+        // The shared read, so a branch that keeps its required checks in a ruleset (no classic protection) is read too.
+        const protection = await readRequiredStatusCheckContextsAsync(owner, repo, encodeURIComponent(fresh.base.ref),
+          async (args) => JSON.stringify(await readJsonImpl(args)));
+        if (protection.kind !== "contexts") {
+          throw new Error(protection.kind === "none" ? "the base branch names no required check" : protection.reason);
+        }
         const runs = await readJsonImpl(["api", `${target}/commits/${fresh.head.sha}/check-runs?filter=all&per_page=100`]) as {
           total_count: number; check_runs: Parameters<typeof rollupFromRest>[0];
         };
@@ -4457,7 +4460,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (typeof fresh.number !== "number" || !("auto_merge" in fresh) ||
             typeof fresh.head.sha !== "string" || typeof fresh.base.sha !== "string" ||
             !Number.isSafeInteger(runs.total_count) || !Number.isSafeInteger(statuses.total_count) ||
-            !Array.isArray(protection.contexts) || !Array.isArray(runs.check_runs) ||
+            !Array.isArray(runs.check_runs) ||
             !Array.isArray(statuses.statuses) || statuses.sha !== fresh.head.sha ||
             runs.total_count > runs.check_runs.length || statuses.total_count > statuses.statuses.length) {
           throw new Error("incomplete head-specific arm evidence");
@@ -4468,7 +4471,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           } : undefined;
         const latest = dedupeRollupByLatestAttempt(rollupFromRest(runs.check_runs, statuses.statuses,
           workflowListing === undefined ? undefined : workflowListing?.workflow_runs ?? []));
-        const required = new Set([...protection.contexts, ...(protection.checks ?? []).map(c => c.context), REVIEW_CONTEXT]);
+        const required = new Set([...protection.contexts, REVIEW_CONTEXT]);
         const checksGreen = [...required].every(name => latest.some(c => (c.name ?? c.context) === name &&
           REQUIRED_CHECK_OK.has((c.state ?? c.conclusion ?? c.status ?? "").toUpperCase())));
         return {
