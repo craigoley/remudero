@@ -34,7 +34,7 @@ import { writeAtomic } from "./fs-race-safe.js";
 import { HOST_MEMORY_SHARED_STEP } from "./lane-governor.js";
 import { openLedgerUnion } from "./ledger-union.js";
 import { costPriority } from "./machine-filing.js";
-import { MEMORY_DECISIONS, type MemoryDecision } from "./memory-decisions.js";
+import { MEMORY_DECISIONS, MEMORY_FILES_TASKS, type MemoryDecision } from "./memory-decisions.js";
 
 const DAY_MS = 86_400_000;
 const MIB = 1024 * 1024;
@@ -115,8 +115,9 @@ export interface MemoryWastePorts {
   log: (step: string, fields: Record<string, unknown>) => void;
   /** Each origin's task in either catalog, or a filing not landed yet. */
   tasks: () => Promise<ReadonlyMap<string, { id: string; state: "open" | "closed" | "withdrawn" }>>;
-  /** Absent, the loop only records what it would file ({@link MEMORY_FILES_TASKS}). */
-  file?: (finding: MemoryFinding) => Promise<string | undefined>;
+  /** Whether findings become tasks. Otherwise the loop only records what it would file. Default: {@link MEMORY_FILES_TASKS}. */
+  filesTasks?: boolean;
+  file: (finding: MemoryFinding) => Promise<string | undefined>;
   escalate: (e: Escalation) => string;
   clock?: Pick<Clock, "now">;
   rows?: (stateDir: string, since: string, onUnread: (path: string) => void) => AsyncIterable<Row>;
@@ -383,8 +384,7 @@ async function pass(ports: MemoryWastePorts): Promise<void> {
   findings.push(...memoryGrowth(state, decisions).filter((f) => !busy(f.kind)).map((finding) => ({ finding, tries: 1 })));
   const steady = steadyMemory(state, decisions);
   if (findings.length === 0 && Object.keys(state.pending).length === 0 && steady[0]) findings.push({ finding: steady[0], tries: 1 });
-  const { file } = ports;
-  if (file === undefined) {
+  if (!(ports.filesTasks ?? MEMORY_FILES_TASKS)) {
     const show = (f: MemoryFinding): string => `${f.kind}: ${f.part}, ${mib(f.level)} to ${mib(f.bytes)}, ${mib(f.hostBytes)} on the host`;
     ports.log("memory_waste.found", { day: through, would_file: findings.map(({ finding }) => `${finding.reason} ${show(finding)}`), steady: steady.slice(0, 12).map(show) });
     return save();
@@ -395,7 +395,7 @@ async function pass(ports: MemoryWastePorts): Promise<void> {
     const past = seriesOf(state.days, kind, part).slice(-WEEK);
     let filing = tasks.get(origin)?.state === "open" ? tasks.get(origin)!.id : undefined;
     try {
-      filing ??= await file(finding);
+      filing ??= await ports.file(finding);
     } catch (error) {
       ports.log("memory_waste.declined", { kind, part, origin, reason: String(error), failed: true });
     }

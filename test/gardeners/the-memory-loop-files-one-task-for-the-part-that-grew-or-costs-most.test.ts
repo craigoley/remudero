@@ -7,7 +7,7 @@ import { systemClock } from "#src/lib/clock.js";
 import { fileMeasuredShardVia } from "#src/lib/efficiency-gardener.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import { machineSplitChildJudge } from "#src/lib/machine-filing-judge.js";
-import { MEMORY_FILES_TASKS, type MemoryDecision } from "#src/lib/memory-decisions.js";
+import type { MemoryDecision } from "#src/lib/memory-decisions.js";
 import { MEMORY_WASTE_OFF, memoryShard, runMemoryWaste, type MemoryFinding, type MemoryWastePorts } from "#src/lib/memory-waste.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -30,7 +30,7 @@ function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
   let days = 0;
   let unread = false;
   const ports: MemoryWastePorts = {
-    stateDir, decisions, log: (step, fields) => void events.push({ step, fields }), tasks: async () => tasks,
+    stateDir, decisions, filesTasks: true, log: (step, fields) => void events.push({ step, fields }), tasks: async () => tasks,
     file: async (finding) => {
       filed.push(finding);
       tasks.set(finding.origin, { id: `W1-T${filed.length}`, state: "open" });
@@ -210,14 +210,13 @@ test("W1-T18929: a withdrawn task is a ruling, a filing that never landed is dro
 
 test("W1-T18929: while the loop only records, it names what it would file and files nothing", async (t) => {
   const f = fleet(t);
-  delete f.ports.file;
+  delete f.ports.filesTasks; // The mode the fleet runs in.
   for (let i = 0; i < 3; i++) await f.next({ closed: 226 });
   const found = f.steps("memory_waste.found");
   assert.equal(found.length, 3);
   assert.match(String((found.at(-1)!.would_file as string[])[0]), /^\S+ daemon: /);
   assert.ok((found.at(-1)!.steady as string[]).length > 0);
   assert.deepEqual([f.filed.length, f.steps("memory_waste.filed").length, f.steps("memory_waste.raised").length], [0, 0, 0]);
-  assert.equal(MEMORY_FILES_TASKS, false, "the fleet starts in this mode");
 });
 
 test("W1-T18929: an unread log, a failed filing, a busy lock and the off switch are named, and lose no day", async (t) => {
