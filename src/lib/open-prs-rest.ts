@@ -678,6 +678,8 @@ export interface BoardPrRest {
   /** REST's current `head.sha`; empty only when GitHub omitted it from a malformed/legacy row. */
   headRefOid: string;
   body: string;
+  /** W1-T18934: `body` lacks part of the pull request's text, so a marker missing from it proves nothing. */
+  bodyCut?: true;
   autoMergeRequest: unknown;
   title: string;
   /** REST's `updated_at`. Not rendered — the delta's stop key. */
