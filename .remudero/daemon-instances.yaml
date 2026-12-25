@@ -169,9 +169,9 @@ instances:
     project: remudero
     github_repo: craigoley/wild-trails
     escalation_repository: craigoley/remudero-ops
-    # W1-T18662 — joins as a shadow instance (operator ask 2026-12-24: onboard both games). It opens pull requests and
-    # never merges one.
-    mode: shadow
+    # PROMOTED TO LIVE (operator ruling 2026-12-25: Wild Trails goes live; it joined in shadow under W1-T18662). Host step, an
+    # operator act after this merges: set this row of /etc/remudero/daemon-instances.yaml to `mode: live`, then restart the daemon.
+    mode: live
     container_name: remudero-wildtrails-daemon
     state_dir: /mnt/rmd/remudero-wildtrails-state
     claude_dir: /home/craigoleyagent/.claude
