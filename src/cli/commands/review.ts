@@ -41,7 +41,8 @@ import { reapWorkerScratch } from "../../lib/worker-scratch.js";
 import type { ReviewerCommandCall } from "../../lib/worker-tool-lineage.js";
 import { resolveInstallRoot } from "../../lib/install-root.js";
 import { escalate, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway } from "../../lib/escalate.js";
-import { combinedStatusRestArgs, compareRestArgs, mapRestPr, rollupForAsync, tryFetchReviewReuseFacts, type ReviewReuseFacts, type RestPullRow } from "../../lib/open-prs-rest.js";
+import { combinedStatusRestArgs, compareRestArgs, headRepositoryRefusal, mapRestPr, rollupForAsync, tryFetchReviewReuseFacts, type OpenPrRest, type ReviewReuseFacts, type RestPullRow } from "../../lib/open-prs-rest.js";
+import { leftToPersonRecorder } from "../../lib/left-to-person.js";
 import { ghJsonAsync, ghLinesAsync, ghTextAsync, type GhAsyncExecutor } from "../../lib/github-transport.js";
 import { appendLedger, appendLedgerWhole, deriveLedgerActor, type LedgerLine, REVIEW_LANE_ABORTED_STEP } from "../../lib/ledger.js";
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest, UNTASKED_NO_CRITERIA_FAIL_SUMMARY } from "../../lib/required-semantic-review.js";
@@ -463,7 +464,7 @@ function reviewPhaseFileWriter(rest: string[]): ((phase: string) => void) | unde
 
 const REVIEW_EXIT_STEPS = ["view", "setup", "materialize", "review", "publish"] as const;
 export const REVIEW_EXIT_CAUSES = [
-  "repo-unresolvable", "closed-before-review", "subject-refused", "task-narrative-unavailable",
+  "repo-unresolvable", "closed-before-review", "left-to-person", "subject-refused", "task-narrative-unavailable",
   "task-metadata-unavailable", "semantic-setup-unavailable", "own-task-record-missing",
   "shadow-verdict-withheld", "replayed-verdict-withheld", "verdict-not-posted",
   "verdict-failure", "verdict-pending", "verdict-not-success", "review-claim-held", "reviewer-stale-at-start",
@@ -4574,6 +4575,14 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     });
     console.log(`rmd review: PR #${prArg} closed before review; no verdict posted`);
     exit.as("closed-before-review");
+    return 2;
+  }
+  const refusal = headRepositoryRefusal(raw as object, owner, repo);
+  if (refusal !== undefined) {
+    const pr = reviewPrNumber(prArg) !== undefined ? mapRestPr(raw as RestPullRow) : raw as Pick<OpenPrRest, "number" | "url" | "headRefOid">;
+    leftToPersonRecorder(ledgerPathFor(loadConfigDep()), "review")({ number: pr.number, url: pr.url, headSha: pr.headRefOid }, refusal);
+    console.error(`rmd review: PR #${pr.number} is left to a person: ${refusal}; no verdict posted`);
+    exit.as("left-to-person");
     return 2;
   }
   const view = (reviewPrNumber(prArg) !== undefined ? mapRestPr(raw as RestPullRow) : raw) as {

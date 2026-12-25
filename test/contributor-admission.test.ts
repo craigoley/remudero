@@ -40,11 +40,14 @@ test("W1-T7752: REST origin survives enumeration without changing legacy sparse 
     [`repos/example/core/commits/${legacy.head.sha}/check-runs?per_page=100`]: { check_runs: [] },
     [`repos/example/core/commits/${legacy.head.sha}/status`]: { statuses: [] },
   };
-  const prs = fetchOpenPrsRest("example", "core", (args) => {
+  const list = (rows: unknown[]) => fetchOpenPrsRest("example", "core", (args) => {
     assert.ok(args[1] in routes, `unexpected request: ${args[1]}`);
-    return routes[args[1]];
+    return args[1].includes("/pulls?") ? rows : routes[args[1]];
   });
-  assert.deepEqual(prs[0].contributionOrigin, {
+  assert.deepEqual(list([row]), [], "W1-T18901: a head in another repository is not listed");
+  const own = list([{ ...row, head: { ...row.head, repo: row.base.repo } }]);
+  assert.deepEqual(own[0].contributionOrigin, { ...mapRestPr(row).contributionOrigin, headRepository: { id: 20, fullName: "example/core" } });
+  assert.deepEqual(mapRestPr(row).contributionOrigin, {
     ...subject().origin, association: "MEMBER",
   });
   assert.deepEqual(mapRestPr({ ...legacy, user: null, head: { ...legacy.head, repo: null } }).contributionOrigin,

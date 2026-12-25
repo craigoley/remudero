@@ -51,6 +51,7 @@ import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRe
 import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
 import { escalateWithJudge, escalationCause, escalationContractRevision, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
 import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher, rollupForAsync } from "../../lib/open-prs-rest.js";
+import { leftToPersonRecorder } from "../../lib/left-to-person.js";
 import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/ci-parity.js";
 import { isSelfServeBaseline, judgeSelfServeRound, selfServeBaselinesForFailures, selfServedRemedies } from "../../lib/baseline-self-serve.js";
 import { isInPlanScope } from "../../lib/plan-architect.js";
@@ -8904,13 +8905,18 @@ export async function fixCommand(
   await (deps.contributorAdmission ?? ((target, action) => observeContributorAdmission(config.contributorAdmission, target, action, log)))
     ({ owner, repo, prNumber }, "repair");
 
-  let raw: RawOpenPr & { state?: string };
+  let raw: RawOpenPr & Pick<ReturnType<typeof fetchSinglePrRest>, "leftToPerson"> & { state?: string };
   try {
     // REST, as buildOpenPrViews: `rmd fix` is manual recovery and must work when the GraphQL budget is exhausted.
-    raw = fetchSinglePrRest(owner, repo, prNumber, deps.fetch ?? ghJson) as RawOpenPr & { state?: string };
+    raw = fetchSinglePrRest(owner, repo, prNumber, deps.fetch ?? ghJson) as typeof raw;
   } catch (e) {
     console.error(`### rmd fix — could not look up PR #${prNumber} in ${owner}/${repo}: ${String((e as Error)?.message ?? e)}`);
     return 1;
+  }
+  if (raw.leftToPerson !== undefined) {
+    leftToPersonRecorder(ledgerPath, "fix")({ number: raw.number, url: raw.url, headSha: raw.headRefOid }, raw.leftToPerson);
+    console.error(`rmd fix: PR #${raw.number} is left to a person: ${raw.leftToPerson}`);
+    return 2;
   }
 
   const ledger = readLedgerLines(ledgerPath);

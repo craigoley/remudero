@@ -11,6 +11,7 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { headRepositoryRefusal } from "./open-prs-rest.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 
 export interface HostCapacityReading {
@@ -225,9 +226,10 @@ export async function readMacCapacity(diskDir: string, run: RunCommand = runComm
 /** Open PRs and each head's remudero-review status, read with the host's own gh login (reads only). */
 export async function listReviewCandidates(at: { owner: string; repo: string }, skip: ReadonlySet<string>, run: RunCommand = runCommand): Promise<ReviewCandidate[]> {
   const pulls = await run("gh", ["api", "--paginate", `repos/${at.owner}/${at.repo}/pulls?state=open&per_page=100`,
-    "--jq", ".[] | {number, draft, created_at, head: {sha: .head.sha}}"]);
+    "--jq", ".[] | {number, draft, created_at, head: {sha: .head.sha, repo: .head.repo | {id, full_name}}, base: {repo: {id: .base.repo.id}}}"]);
   if (pulls.code !== 0) throw new Error(`gh pulls read failed: ${pulls.stderr.trim()}`);
-  const rows = pulls.stdout.split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line) as { number: number; draft?: boolean; created_at: string; head: { sha: string } });
+  const rows = pulls.stdout.split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line) as { number: number; draft?: boolean; created_at: string; head: { sha: string } })
+    .filter((row) => headRepositoryRefusal(row, at.owner, at.repo) === undefined);
   const statuses = new Map<string, string | undefined>();
   for (const row of rows) {
     if (row.draft === true || skip.has(candidateKey(at.owner, at.repo, row.number, row.head.sha))) continue;

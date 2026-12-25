@@ -181,7 +181,7 @@ test("W1-T7214: a rejected branch update records its error and releases the ligh
 
 // ── the production light hook wires it ───────────────────────────────────────────────────────────
 
-const HEAD = { ref: "run-W1-T7214-1", sha: "7214000000000000000000000000000000000d01" };
+const HEAD = { ref: "run-W1-T7214-1", sha: "7214000000000000000000000000000000000d01", repo: { full_name: "o/r" } };
 const PR = { number: 7214, html_url: "https://github.com/o/r/pull/7214", state: "open" };
 
 /** One ready PR (green, reviewed) whose own file main changed two commits ago. Routes are first-match

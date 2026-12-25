@@ -29,7 +29,7 @@ const T0 = "2026-10-01T00:00:00Z";
 const pull = (number: number, merged = false) => ({
   number, html_url: `https://github.com/o/r/pull/${number}`, state: merged ? "closed" : "open",
   merged_at: merged ? T0 : null, closed_at: merged ? T0 : null, title: `fix(read): implement ${number}`,
-  body: merged ? "" : "Remudero-Task: A", head: { ref: `run-A-${number}`, sha: `sha${number}` },
+  body: merged ? "" : "Remudero-Task: A", head: { ref: `run-A-${number}`, sha: `sha${number}`, repo: { full_name: "o/r" } },
   base: { ref: "main" }, created_at: T0, updated_at: T0, draft: false, labels: [],
 });
 /** Scripted `gh api` answers, first match wins; every other read answers `[]`. */

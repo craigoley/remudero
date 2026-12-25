@@ -56,7 +56,7 @@ function pullRow(headSha: string, repo = "r"): Record<string, unknown> {
   return {
     number: PR, html_url: `https://github.com/o/${repo}/pull/${PR}`, state: "open", draft: false,
     title: `feat: ${PR}`, body: `Remudero-Task: W1-T${PR}`, updated_at: recent,
-    created_at: recent, head: { ref: `run-W1-T${PR}-1`, sha: headSha },
+    created_at: recent, head: { ref: `run-W1-T${PR}-1`, sha: headSha, repo: { full_name: `o/${repo}` } },
   };
 }
 
