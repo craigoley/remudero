@@ -37,6 +37,13 @@ function root(t: { after: (fn: () => void) => void }): string {
   return dir;
 }
 const open = (dir: string) => createBoardSnapshotCache(dir, "o", "r", { clock });
+/** As serve opens it: only a cache that writes behind its caller keeps lines (W1-T18935). `written` settles with its first write. */
+function openBehind(dir: string) {
+  let settle = (): void => {};
+  const written = new Promise<void>((resolve) => { settle = resolve; });
+  const write = async (_stage: string, path: string, buffers: readonly Buffer[]) => { writeFileSync(path, Buffer.concat(buffers)); settle(); };
+  return { cache: createBoardSnapshotCache(dir, "o", "r", { clock, writeBehind: { write } }), written };
+}
 const file = (dir: string) => readFileSync(boardSnapshotPath(dir, "o", "r"));
 
 /** Counts JSON.stringify calls made by `fn`. */
@@ -45,14 +52,15 @@ function stringifies(t: { mock: { method: typeof import("node:test").mock.method
   try { fn(); return spy.mock.callCount(); } finally { spy.mock.restore(); }
 }
 
-test("W1-T13665: the first commit after a load reuses the lines it read and serializes only the changed row", (t) => {
+test("W1-T13665: the first commit after a load reuses the lines it read and serializes only the changed row", async (t) => {
   const dir = root(t);
   assert.equal(open(dir).commitClosed(prs(400)), true);
-  const booted = open(dir);
+  const { cache: booted, written } = openBehind(dir);
   const rows = prs(400);
   rows[123] = edited(124, "renamed after the boot");
   const calls = stringifies(t as never, () => assert.equal(booted.commitClosed(rows), true));
   assert.ok(calls <= 4, `only the changed row, the header and the footer were serialized (${calls})`);
+  await written;
 });
 
 test("W1-T13665: invariant:byte-identical — a file written from carried lines equals one a fresh cache writes", (t) => {
@@ -80,10 +88,10 @@ test("W1-T13665: invariant:byte-identical — a file written from carried lines 
   assert.deepEqual(file(carried), file(fresh));
 });
 
-test("W1-T13665: an issues commit carries every closed line without serializing or comparing a closed row", (t) => {
+test("W1-T13665: an issues commit carries every closed line without serializing or comparing a closed row", async (t) => {
   const dir = root(t);
-  const c = open(dir);
-  assert.equal(c.commitClosed(prs(300)), true);
+  assert.equal(open(dir).commitClosed(prs(300)), true);
+  const { cache: c, written } = openBehind(dir);
   const issues = [{ number: 9001, url: "https://github.com/o/r/issues/9001", title: "an issue", state: "OPEN",
     updatedAt: clockAt(0) }] as unknown as BoardIssueRest[];
   let accepted = false;
@@ -95,6 +103,7 @@ test("W1-T13665: an issues commit carries every closed line without serializing 
   assert.equal(accepted, true);
   assert.ok(calls <= 4, `no closed row was serialized (${calls})`);
   assert.ok(compared < 50, `no closed row was compared again (${compared} key reads for 300 closed rows)`);
+  await written;
   const fresh = root(t);
   assert.equal(open(fresh).commitClosed(prs(300)), true);
   assert.equal(open(fresh).commitIssues(issues), true);
