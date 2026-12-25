@@ -3,7 +3,8 @@
  *
  * The second kind of source of the efficiency garden (efficiency-gardener.ts). Once a UTC day has ended, it reads that day's
  * rows and keeps one median per process kind and per part of that kind's memory:
- *   daemon              `daemon.memory`: the live heap, each named holder, and the share nothing names ({@link UNNAMED_PART})
+ *   daemon              `daemon.memory`: the live heap, each named holder, and the share nothing names ({@link UNNAMED_PART});
+ *                       `daemon.alive`: the heap of its helper threads, by what they do
  *   build, review, fix  `run.agent_wait_heap` / `run.agent_wait_memory`: what a run child holds while its agent works
  *
  * TWO FINDINGS.
@@ -54,7 +55,8 @@ export const UNNAMED_PART = "unnamed";
 export const TOTAL_PART = "total";
 export const MEMORY_WASTE_OFF = "EFFICIENCY_OFF";
 const CHILD_SETTLED_STEP = "run_child.settled";
-const READ_STEPS = [DAEMON_MEMORY_STEP, DAEMON_HEAP_PROFILE_STEP, RUN_AGENT_WAIT_HEAP_STEP, RUN_AGENT_WAIT_MEMORY_STEP, CHILD_SETTLED_STEP,
+const DAEMON_ALIVE_STEP = "daemon.alive";
+const READ_STEPS = [DAEMON_MEMORY_STEP, DAEMON_ALIVE_STEP, DAEMON_HEAP_PROFILE_STEP, RUN_AGENT_WAIT_HEAP_STEP, RUN_AGENT_WAIT_MEMORY_STEP, CHILD_SETTLED_STEP,
   HOST_MEMORY_SHARED_STEP] as const;
 
 type Row = Record<string, unknown>;
@@ -129,6 +131,7 @@ export async function foldMemoryDays(rows: AsyncIterable<Row>, fromDay: string, 
   interface Draft { day: MemoryDay; values: Map<string, { readings: number; parts: Map<string, number[]> }>; aliveMs: Map<string, number>; free: number[] }
   const drafts = new Map<string, Draft>();
   const waits = new Map<string, { kind: string; from: number; draft: Draft; heap: number | undefined }>();
+  let threadsDue = false; // One threads reading beside each settled heap reading, so both have the same weight in the day.
   const take = (draft: Draft, kind: string, parts: Record<string, number | undefined>, counts: boolean): void => {
     const held = draft.values.get(kind) ?? { readings: 0, parts: new Map<string, number[]>() };
     draft.values.set(kind, held);
@@ -155,12 +158,24 @@ export async function foldMemoryDays(rows: AsyncIterable<Row>, fromDay: string, 
       const sha = row.boot_head_sha;
       if (typeof sha === "string" && !draft.day.shas.includes(sha)) draft.day.shas.push(sha);
       const live = num(row.live_after_gc_bytes);
+      threadsDue = false;
       if (live === undefined || (num(row.uptime_s) ?? 0) < SETTLED_UPTIME_S) continue;
       const parts: Record<string, number | undefined> = { [TOTAL_PART]: live, [UNNAMED_PART]: num(row.unattributed_live_bytes) };
       for (const holder of Array.isArray(row.holders) ? row.holders as Row[] : []) {
         if (holder.error === undefined && holder.truncated !== true) parts[String(holder.name)] = num(holder.bytes);
       }
       take(draft, "daemon", parts, true);
+      threadsDue = true;
+    } else if (row.step === DAEMON_ALIVE_STEP) {
+      const threads = (row.worker_heaps as Row | undefined)?.threads;
+      if (!threadsDue || !Array.isArray(threads)) continue;
+      threadsDue = false;
+      const parts: Record<string, number> = {};
+      for (const thread of threads as Row[]) {
+        const used = num(thread.used_heap_bytes), part = `thread: ${String(thread.role === "unmapped" ? thread.site : thread.role)}`;
+        if (used !== undefined && thread.state !== "exited") parts[part] = (parts[part] ?? 0) + used;
+      }
+      take(draft, "daemon", parts, false);
     } else if (row.step === DAEMON_HEAP_PROFILE_STEP) {
       if (Array.isArray(row.top)) {
         draft.day.frames = (row.top as Row[]).slice(0, 5).map((f) => [`${mib(num(f.live_bytes) ?? 0)} ${String(f.frame)}`,
@@ -401,6 +416,7 @@ function partFiles(kind: string, part: string): string[] {
   if (kind !== "daemon") return ["src/lib/agent-wait-heap.ts", ...(kind === "build" ? ["src/cli/commands/run-task-verb.ts"] : ["src/run-child-main.ts"]),
     "test/worker/a-waiting-child-says-what-its-memory-is-made-of.test.ts"];
   const holder = part.startsWith("board-snapshot.") ? "src/lib/board-snapshot-cache.ts" : /^(incremental-union|rotation-memo):/.test(part) ? "src/lib/ledger-union.ts" : undefined;
+  if (part.startsWith("thread: ")) return ["src/lib/daemon-memory-telemetry.ts", "src/cli/commands/daemon.ts", "test/the-daemon-names-what-holds-its-heap.test.ts"];
   return [...(holder ? [holder] : []), "src/lib/daemon-memory-census.ts", "test/the-daemon-names-what-holds-its-heap.test.ts"];
 }
 
