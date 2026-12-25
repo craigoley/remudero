@@ -32,7 +32,7 @@ function state(t: TestContext): string {
 
 test("W1-T10921: the backstop is learned from the gate s own measured runs", () => {
   const rows = [gate("pass", -500, { duration_ms: 4_000_000 }),
-    ...Array.from({ length: 98 }, (_, i) => gate("fail", -400 + i, { duration_ms: 400_000 + i * 10_000 })),
+    ...Array.from({ length: 98 }, (_, i) => gate("pass", -400 + i, { duration_ms: 400_000 + i * 10_000 })),
     gate("unmeasured", -1, { duration_ms: 9_000_000 }),
     gate("pass", -8 * day, { duration_ms: 20_000_000 }),
     { step: "other", result: "pass", ts: new Date(now).toISOString(), duration_ms: 99_000_000 }];
