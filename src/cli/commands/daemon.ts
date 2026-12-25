@@ -939,7 +939,7 @@ export function createNativeTargetRepository(root: string, owner: string, repo: 
   const ledgerPath = ledgerPathFor({ root });
   const state = join(root, "state", "target-repositories", encodeURIComponent(owner.toLowerCase()), encodeURIComponent(repo.toLowerCase()));
   const cache = createDispatchBreakerCache();
-  let snapshot: Pick<LedgerSnapshot, "lines" | "index"> | undefined;
+  let snapshot: ReturnType<typeof readLedgerSnapshot> | undefined;
   let details = new Map<string, DispatchBreakerDetail>();
   let branches: ReturnType<NonNullable<GitHub["listOpenHeadBranches"]>> | undefined;
   let branchesRead = false;

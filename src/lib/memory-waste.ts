@@ -1,0 +1,485 @@
+/**
+ * lib/memory-waste.ts — W1-T18929: THE FLEET FINDS ITS OWN MEMORY WASTE, FILES ONE TASK FOR IT AND CHECKS THE SAVING.
+ *
+ * The second kind of source of the efficiency garden (efficiency-gardener.ts). Once a UTC day has ended, it reads that day's
+ * rows and keeps one median per process kind and per part of that kind's memory:
+ *   daemon              `daemon.memory`: the live heap, each named holder, the share nothing names ({@link UNNAMED_PART}),
+ *                       and what V8 counts outside the heap ({@link BUFFERS_PART}, {@link EXTERNAL_PART});
+ *                       `daemon.alive`: the heap of its helper threads, by what they do
+ *   build, review, fix  `run.agent_wait_heap` / `run.agent_wait_memory`: what a run child holds while its agent works
+ *
+ * TWO FINDINGS.
+ * - growth: a part stayed above its own past for two days running. Its past is both the recent days and its best week, so a
+ *   slow rise that lifts the recent days with it is still seen.
+ * - steady: the part that cost the host most on two days, though it did not grow. One at a time, and none while any task here is open.
+ *
+ * ACCEPTED, NEVER GUESSED. A part stops being a finding only by a reviewed row in memory-decisions.ts, which names the task.
+ * AFTER THE TASK. The part the task named is measured again on the first whole day of code that is new since the task closed,
+ * at a load the earlier days also had. New code is what that kind of process ran: a run child takes main's newest engine while
+ * the daemon waits for its restart. No saving: one more task that names the first. No saving again: the operator's inbox. No
+ * comparable day: neither, because nothing was measured.
+ * The host's low points of free memory are recorded beside it as context; they judge nothing, since load moves them too.
+ *
+ * FALSIFIER: test/gardeners/the-memory-loop-files-one-task-for-the-part-that-grew-or-costs-most.test.ts.
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { RUN_AGENT_WAIT_HEAP_STEP, RUN_AGENT_WAIT_MEMORY_STEP } from "./agent-wait-heap.js";
+import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
+import { DAEMON_HEAP_PROFILE_STEP } from "./daemon-heap-profiler.js";
+import { CENSUS_FILING_BYTES, CENSUS_FILING_SHARE, DAEMON_MEMORY_STEP, quantile } from "./daemon-memory-census.js";
+import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
+import type { MeasuredShard } from "./efficiency-gardener.js";
+import type { Escalation } from "./escalate.js";
+import { slug } from "./feedback-docket.js";
+import { writeAtomic } from "./fs-race-safe.js";
+import { HOST_MEMORY_SHARED_STEP } from "./lane-governor.js";
+import { openLedgerUnion } from "./ledger-union.js";
+import { costPriority } from "./machine-filing.js";
+import { MEMORY_DECISIONS, MEMORY_FILES_TASKS, type MemoryDecision } from "./memory-decisions.js";
+
+const DAY_MS = 86_400_000;
+const MIB = 1024 * 1024;
+/** Days kept, and a week of measured days, whose median is a level. */
+const KEEP_DAYS = 28;
+const WEEK = 7;
+/** How far the first pass reads back: a week to compare with, and the two days a growth takes. */
+const BACKFILL_DAYS = WEEK + 2;
+/** Fewer measured days than this, or fewer readings in a day, say nothing. */
+const MIN_DAYS = 5;
+const MIN_READINGS = 10;
+/** The daemon's heap rises for its first half hour (OBSERVED 2026-12-24), so a day of many restarts would read as a small one. */
+const SETTLED_UPTIME_S = 30 * 60;
+/** A task whose saving meets no comparable day this long after it closed is reported as unmeasured. It says nothing about the
+ *  saving, so it files and raises nothing: the check goes on, and other parts no longer wait for it. */
+const CHECK_DAYS = 7;
+const PARTS_KEPT = 24;
+
+export const UNNAMED_PART = "unnamed";
+export const TOTAL_PART = "total";
+/** Buffers hold file bytes and serialized rows; V8 counts them outside its heap, so no heap figure has them. */
+export const BUFFERS_PART = "buffers outside the heap";
+export const EXTERNAL_PART = "other memory outside the heap";
+export const MEMORY_WASTE_OFF = "EFFICIENCY_OFF";
+const CHILD_SPAWNED_STEP = "run_child.spawned";
+const CHILD_SETTLED_STEP = "run_child.settled";
+/** How far before a day its read starts, to know the code of the children that began their wait early in it. */
+const SPAWN_LEAD_MS = 6 * 60 * 60_000;
+const DAEMON_ALIVE_STEP = "daemon.alive";
+const READ_STEPS = [DAEMON_MEMORY_STEP, DAEMON_ALIVE_STEP, DAEMON_HEAP_PROFILE_STEP, RUN_AGENT_WAIT_HEAP_STEP, RUN_AGENT_WAIT_MEMORY_STEP, CHILD_SPAWNED_STEP, CHILD_SETTLED_STEP,
+  HOST_MEMORY_SHARED_STEP] as const;
+
+type Row = Record<string, unknown>;
+interface KindDay {
+  readings: number;
+  /** Processes of this kind alive at once, on average over the day: what one process holds, times this, is the host's cost. */
+  alive: number;
+  parts: Record<string, number>;
+  /** The commits these processes ran on that day, oldest first. A run child runs main's newest engine, not the daemon's commit. */
+  shas: string[];
+}
+export interface MemoryDay {
+  day: string;
+  /** Agent waits begun that day, over every kind: the load that day carried. */
+  load: number;
+  free_min_mib?: number;
+  free_p5_mib?: number;
+  /** The code that allocated the most of the daemon's live heap, from its last heap profile of the day. */
+  frames: string[];
+  kinds: Record<string, KindDay>;
+}
+interface Level { bytes: number; spread: number; day: string }
+export interface MemoryFinding {
+  reason: "growth" | "steady";
+  kind: string;
+  part: string;
+  origin: string;
+  /** One process's median that day, the level it is measured against, and what the difference or the part costs the host. */
+  bytes: number;
+  level: number;
+  hostBytes: number;
+  alive: number;
+  day: string;
+  /** For growth: the last commit under the level and the newest above it. */
+  commits?: string;
+  frames: string[];
+  /** The task whose change brought no saving, on the second filing. */
+  previous?: string;
+}
+interface Pending { finding: MemoryFinding; filing: string; tries: number; spread: number; loads: [number, number]; seen?: true; unmeasured?: true; closed?: { day: string; shas: string[] } }
+interface MemoryState {
+  through?: string;
+  days: MemoryDay[];
+  best: Record<string, Level>;
+  pending: Record<string, Pending>;
+  /** Parts handed to the operator, at the size they had: only more than this is a finding again. */
+  raised: Record<string, number>;
+}
+
+export interface MemoryWastePorts {
+  stateDir: string;
+  log: (step: string, fields: Record<string, unknown>) => void;
+  /** Each origin's task in either catalog, or a filing not landed yet. */
+  tasks: () => Promise<ReadonlyMap<string, { id: string; state: "open" | "closed" | "withdrawn" }>>;
+  /** Whether findings become tasks. Otherwise the loop only records what it would file. Default: {@link MEMORY_FILES_TASKS}. */
+  filesTasks?: boolean;
+  file: (finding: MemoryFinding) => Promise<string | undefined>;
+  escalate: (e: Escalation) => string;
+  clock?: Pick<Clock, "now">;
+  rows?: (stateDir: string, since: string, onUnread: (path: string) => void) => AsyncIterable<Row>;
+  decisions?: readonly MemoryDecision[];
+}
+
+const iso = (ms: number): string => clockFromMillisFn(() => ms).iso();
+const dayOf = (ms: number): string => iso(ms).slice(0, 10);
+const startOf = (day: string): number => Date.parse(`${day}T00:00:00.000Z`);
+const num = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) ? value : undefined;
+const mib = (bytes: number): string => `${Math.round(bytes / MIB).toLocaleString("en-US")} MiB`;
+const keyOf = (kind: string, part: string): string => `${kind}:${part}`;
+export const memoryOrigin = (kind: string, part: string, tries = 1): string => `memory:${kind}:${slug(part)}${tries > 1 ? `:${tries}` : ""}`;
+
+/** Folds a stream of rows into days and keeps no row, so a week's read costs the garden no more heap than a day's. */
+export async function foldMemoryDays(rows: AsyncIterable<Row>, fromDay: string, throughDay: string): Promise<MemoryDay[]> {
+  interface Draft { day: MemoryDay; values: Map<string, { readings: number; parts: Map<string, number[]> }>; aliveMs: Map<string, number>; shas: Map<string, Set<string>>; free: number[] }
+  const drafts = new Map<string, Draft>();
+  const waits = new Map<string, { kind: string; from: number; draft: Draft; heap: number | undefined }>();
+  const engines = new Map<string, string>();
+  const ran = (draft: Draft, kind: string, sha: unknown): void => {
+    if (typeof sha === "string" && sha !== "") draft.shas.set(kind, (draft.shas.get(kind) ?? new Set()).add(sha));
+  };
+  let threadsDue = false; // One threads reading beside each settled heap reading, so both have the same weight in the day.
+  const take = (draft: Draft, kind: string, parts: Record<string, number | undefined>, counts: boolean): void => {
+    const held = draft.values.get(kind) ?? { readings: 0, parts: new Map<string, number[]>() };
+    draft.values.set(kind, held);
+    if (counts) held.readings += 1;
+    for (const [part, bytes] of Object.entries(parts)) {
+      if (bytes === undefined) continue;
+      const list = held.parts.get(part) ?? [];
+      held.parts.set(part, list);
+      list.push(Math.max(0, bytes));
+    }
+  };
+  for await (const row of rows) {
+    const at = Date.parse(String(row.ts));
+    if (!Number.isFinite(at)) continue;
+    const task = String(row.task_id);
+    if (row.step === CHILD_SPAWNED_STEP) {
+      if (typeof row.engine_sha === "string") engines.set(task, row.engine_sha);
+      continue;
+    }
+    const day = dayOf(at);
+    if (day < fromDay || day > throughDay) continue;
+    const draft: Draft = drafts.get(day) ?? { day: { day, load: 0, frames: [], kinds: {} }, values: new Map(), aliveMs: new Map(), shas: new Map(), free: [] };
+    drafts.set(day, draft);
+    if (row.step === HOST_MEMORY_SHARED_STEP) {
+      const free = num(row.measured_mib);
+      if (free !== undefined) draft.free.push(free);
+    } else if (row.step === DAEMON_MEMORY_STEP) {
+      ran(draft, "daemon", row.boot_head_sha);
+      const live = num(row.live_after_gc_bytes);
+      threadsDue = false;
+      if (live === undefined || (num(row.uptime_s) ?? 0) < SETTLED_UPTIME_S) continue;
+      const buffers = num(row.array_buffers_bytes), external = num(row.external_bytes);
+      const parts: Record<string, number | undefined> = { [TOTAL_PART]: live, [UNNAMED_PART]: num(row.unattributed_live_bytes),
+        [BUFFERS_PART]: buffers, [EXTERNAL_PART]: buffers === undefined || external === undefined ? undefined : external - buffers };
+      for (const holder of Array.isArray(row.holders) ? row.holders as Row[] : []) {
+        if (holder.error === undefined && holder.truncated !== true) parts[String(holder.name)] = num(holder.bytes);
+      }
+      take(draft, "daemon", parts, true);
+      threadsDue = true;
+    } else if (row.step === DAEMON_ALIVE_STEP) {
+      const threads = (row.worker_heaps as Row | undefined)?.threads;
+      if (!threadsDue || !Array.isArray(threads)) continue;
+      threadsDue = false;
+      const parts: Record<string, number> = {};
+      for (const thread of threads as Row[]) {
+        const used = num(thread.used_heap_bytes), part = `thread: ${String(thread.role === "unmapped" ? thread.site : thread.role)}`;
+        if (used !== undefined && thread.state !== "exited") parts[part] = (parts[part] ?? 0) + used;
+      }
+      take(draft, "daemon", parts, false);
+    } else if (row.step === DAEMON_HEAP_PROFILE_STEP) {
+      if (Array.isArray(row.top)) {
+        draft.day.frames = (row.top as Row[]).slice(0, 5).map((f) => [`${mib(num(f.live_bytes) ?? 0)} ${String(f.frame)}`,
+          ...(Array.isArray(f.callers) ? f.callers.slice(0, 3).map(String) : [])].join(" < "));
+      }
+    } else if (row.step === RUN_AGENT_WAIT_HEAP_STEP) {
+      const heap = num(row.heap_used_after_bytes);
+      if (heap === undefined) continue;
+      draft.day.load += 1;
+      const kind = row.lane === "run-task" ? "build" : slug(String(row.waiting_on));
+      take(draft, kind, { "heap at the agent's start": heap }, true);
+      ran(draft, kind, engines.get(task));
+      const wait = waits.get(task);
+      if (wait) wait.heap = heap; // A later agent of the same child: it has been alive since the first.
+      else waits.set(task, { kind, from: at, draft, heap });
+    } else if (row.step === RUN_AGENT_WAIT_MEMORY_STEP) {
+      const wait = waits.get(task);
+      if (!wait) continue;
+      const malloc = num(row.malloc_bytes), other = num(row.other_private_bytes), used = num(row.heap_used_bytes), total = num(row.heap_total_bytes);
+      take(draft, wait.kind, {
+        [TOTAL_PART]: malloc === undefined || other === undefined ? undefined : malloc + other,
+        "heap added while the agent works": used === undefined || wait.heap === undefined ? undefined : used - wait.heap,
+        "C allocator": malloc,
+        [UNNAMED_PART]: other === undefined || total === undefined ? undefined : other - total,
+      }, false);
+    } else if (row.step === CHILD_SETTLED_STEP) {
+      const wait = waits.get(task);
+      if (!wait) continue;
+      wait.draft.aliveMs.set(wait.kind, (wait.draft.aliveMs.get(wait.kind) ?? 0) + at - wait.from);
+      waits.delete(task);
+    }
+  }
+  return [...drafts.values()].sort((a, b) => a.day.day < b.day.day ? -1 : 1).map(({ day, values, aliveMs, shas, free }) => {
+    for (const [kind, { readings, parts }] of [...values].sort(([a], [b]) => a < b ? -1 : 1)) {
+      // The daemon's holders are missing from a row when they hold nothing; a run child's second reading is missing when the agent was quick.
+      const medians = [...parts].filter(([, list]) => list.length >= MIN_READINGS)
+        .map(([part, list]): [string, number] => [part, Math.round(quantile(kind === "daemon" ? [...list, ...Array(readings - list.length).fill(0)] : list, 0.5))]);
+      if (readings < MIN_READINGS) continue;
+      day.kinds[kind] = { readings, alive: kind === "daemon" ? 1 : Math.round((aliveMs.get(kind) ?? 0) / DAY_MS * 10) / 10,
+        parts: Object.fromEntries(medians.sort((a, b) => b[1] - a[1]).slice(0, PARTS_KEPT)), shas: [...shas.get(kind) ?? []] };
+    }
+    if (free.length >= MIN_READINGS) {
+      day.free_min_mib = Math.round(quantile(free, 0));
+      day.free_p5_mib = Math.round(quantile(free, 0.05));
+    }
+    return day;
+  });
+}
+
+interface Reading { day: MemoryDay; bytes: number }
+const seriesOf = (days: readonly MemoryDay[], kind: string, part: string): Reading[] =>
+  days.flatMap((day) => { const bytes = day.kinds[kind]?.parts[part]; return bytes === undefined ? [] : [{ day, bytes }]; });
+const spreadOf = (list: readonly Reading[]): number => quantile(list.map((r) => r.bytes), 0.75) - quantile(list.map((r) => r.bytes), 0.25);
+/** What a move must exceed to be one: the days' own spread, and never less than the census's share of the level. */
+const margin = (level: number, spread: number): number => Math.max(spread, CENSUS_FILING_SHARE * level);
+
+/** Lowers each part's best level to its newest week's median. Nothing here raises one: only a decision does. */
+function keepBestWeeks(state: MemoryState): void {
+  const newest = state.days.at(-1)!;
+  for (const [kind, { parts }] of Object.entries(newest.kinds)) for (const part of Object.keys(parts)) {
+    const week = seriesOf(state.days, kind, part).slice(-WEEK);
+    if (week.length < WEEK) continue;
+    const bytes = quantile(week.map((r) => r.bytes), 0.5);
+    const key = keyOf(kind, part);
+    if (state.best[key] === undefined || bytes < state.best[key].bytes) state.best[key] = { bytes, spread: spreadOf(week), day: newest.day };
+  }
+}
+
+/** The size up to which a part is no finding: what a reviewed decision accepted, or what the operator was told of. */
+function allowed(state: Pick<MemoryState, "raised">, decisions: readonly MemoryDecision[], kind: string, part: string): number {
+  return Math.max(state.raised[keyOf(kind, part)] ?? 0, ...decisions.filter((d) => d.kind === kind && d.part === part && d.outcome === "accepted").map((d) => d.bytes), 0);
+}
+
+/** The part of each kind that grew the most, and has stayed above its past for two days. */
+export function memoryGrowth(state: Pick<MemoryState, "days" | "best" | "raised">, decisions: readonly MemoryDecision[]): MemoryFinding[] {
+  const [before, today] = state.days.slice(-2);
+  if (!before || !today || startOf(today.day) - startOf(before.day) !== DAY_MS) return [];
+  return Object.entries(today.kinds).flatMap(([kind, now]) => {
+    const found = Object.keys(now.parts).flatMap((part): MemoryFinding[] => {
+      const series = seriesOf(state.days, kind, part);
+      const past = series.slice(0, -2), recent = series.slice(-2);
+      if (past.length < MIN_DAYS || recent[0]!.day !== before) return [];
+      const usual = quantile(past.map((r) => r.bytes), 0.75), best = state.best[keyOf(kind, part)];
+      const lines = [{ level: usual, spread: spreadOf(past) }, ...(best ? [{ level: best.bytes, spread: best.spread }] : [])]
+        .map((l) => ({ level: Math.max(l.level, allowed(state, decisions, kind, part)), spread: l.spread }));
+      const crossed = lines.filter((l) => recent.every((r) => r.bytes > l.level + margin(l.level, l.spread)))
+        .sort((a, b) => a.level - b.level)[0];
+      if (!crossed) return [];
+      const bytes = recent[1]!.bytes, hostBytes = (bytes - crossed.level) * now.alive;
+      if (hostBytes < CENSUS_FILING_BYTES) return [];
+      const under = past.filter((r) => r.bytes <= crossed.level + margin(crossed.level, crossed.spread)).at(-1);
+      const from = under?.day.kinds[kind]?.shas.at(-1), to = now.shas.at(-1);
+      return [{ reason: "growth", kind, part, origin: memoryOrigin(kind, part), bytes, level: crossed.level, hostBytes, alive: now.alive, day: today.day,
+        ...(from !== undefined && to !== undefined ? { commits: `${from}..${to}` } : {}), frames: kind === "daemon" ? today.frames : [] }];
+    });
+    // The whole is named only when no part of it explains the rise.
+    const parts = found.filter((f) => f.part !== TOTAL_PART);
+    return (parts.length > 0 ? parts : found).sort((a, b) => b.hostBytes - a.hostBytes).slice(0, 1);
+  });
+}
+
+/** Every part nobody decided on that cost the host at least {@link CENSUS_FILING_BYTES} on both of the last two days, costliest
+ *  first. A part with a decision is only a finding when it grows past it, which {@link memoryGrowth} sees. */
+export function steadyMemory(state: Pick<MemoryState, "days" | "raised">, decisions: readonly MemoryDecision[]): MemoryFinding[] {
+  const [before, today] = state.days.slice(-2);
+  if (!before || !today) return [];
+  return Object.entries(today.kinds).flatMap(([kind, now]) => Object.entries(now.parts).flatMap(([part, bytes]): MemoryFinding[] => {
+    const cost = (k: KindDay | undefined): number => (k?.parts[part] ?? 0) * (k?.alive ?? 0);
+    const hostBytes = Math.min(cost(now), cost(before.kinds[kind]));
+    if (part === TOTAL_PART || hostBytes < CENSUS_FILING_BYTES || allowed(state, decisions, kind, part) > 0) return [];
+    return [{ reason: "steady", kind, part, origin: memoryOrigin(kind, part), bytes, level: 0, hostBytes, alive: now.alive, day: today.day, frames: kind === "daemon" ? today.frames : [] }];
+  })).sort((a, b) => b.hostBytes - a.hostBytes);
+}
+
+type Verdict = "saved" | "accepted" | "withdrawn" | "not-landed" | "no-saving" | "unmeasured";
+
+/** Settles one filed task, or returns undefined while its day has not come. */
+function judge(state: MemoryState, pending: Pending, task: { state: string } | undefined, decisions: readonly MemoryDecision[]): { verdict: Verdict; bytes?: number; day?: string } | undefined {
+  const { kind, part, bytes: before } = pending.finding;
+  const today = state.days.at(-1)!;
+  if (task !== undefined) pending.seen = true;
+  if (task?.state === "open") return undefined;
+  if (task?.state === "withdrawn") return { verdict: "withdrawn" };
+  // A filing no catalog ever showed has not landed: it is waited for, then dropped, and the part may be found again.
+  if (!pending.seen) return startOf(today.day) - startOf(pending.finding.day) >= CHECK_DAYS * DAY_MS ? { verdict: "not-landed" } : undefined;
+  pending.closed ??= { day: today.day, shas: state.days.findLast((d) => d.kinds[kind] !== undefined)?.kinds[kind]!.shas ?? [] };
+  const closed = pending.closed;
+  const accepted = allowed(state, decisions, kind, part);
+  if (accepted > 0 && before <= accepted + margin(accepted, 0)) return { verdict: "accepted" };
+  for (const day of state.days.filter((d) => d.day > closed.day)) {
+    const held = day.kinds[kind], bytes = held?.parts[part];
+    const measured = held !== undefined && held.shas.length > 0 && !held.shas.some((sha) => closed.shas.includes(sha));
+    if (!measured || day.load < pending.loads[0] || day.load > pending.loads[1]) continue;
+    const after = bytes ?? 0; // The kind was measured and the part is gone from it.
+    return { verdict: after < before - margin(before, pending.spread) ? "saved" : "no-saving", bytes: after, day: day.day };
+  }
+  return !pending.unmeasured && startOf(today.day) - startOf(closed.day) >= CHECK_DAYS * DAY_MS ? { verdict: "unmeasured" } : undefined;
+}
+
+function raise(ports: MemoryWastePorts, pending: Pending, bytes: number): string {
+  const { kind, part, bytes: before } = pending.finding;
+  return ports.escalate({
+    class: "MANUAL", taskId: `memory-${slug(`${kind}-${part}`)}`,
+    summary: `two tasks did not reduce the memory that the ${kind} process holds as "${part}"`,
+    detail: `Before: ${mib(before)} in one process. Now: ${mib(bytes)}. The tasks: ${pending.finding.previous ?? "unknown"} and ${pending.filing}. No third task is filed. It is reported again only if it grows.`,
+    options: [{ label: "accept", detail: `accept this size in src/lib/memory-decisions.ts, with the reason`, kind: { type: "operator-only" } },
+      { label: "redesign", detail: "choose another design for this part", kind: { type: "operator-only" } }],
+    recommendation: "redesign", headDedup: "independent",
+  });
+}
+
+async function* ledgerRows(stateDir: string, since: string, onUnread: (path: string) => void): AsyncIterable<Row> {
+  yield* openLedgerUnion(stateDir, { since, step: READ_STEPS, onUnreadArchive: onUnread, onUnreadLive: onUnread, onUnreadDirectory: onUnread });
+}
+
+async function pass(ports: MemoryWastePorts): Promise<void> {
+  const path = join(ports.stateDir, "memory-waste-state.json");
+  const state: MemoryState = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as MemoryState : { days: [], best: {}, pending: {}, raised: {} };
+  const through = dayOf((ports.clock ?? systemClock).now() - DAY_MS);
+  if (state.through !== undefined && state.through >= through) return;
+  const firstDay = Math.max(startOf(through) - (BACKFILL_DAYS - 1) * DAY_MS, state.through === undefined ? 0 : startOf(state.through) + DAY_MS);
+  const unread: string[] = [];
+  const days = await foldMemoryDays((ports.rows ?? ledgerRows)(ports.stateDir, iso(firstDay - SPAWN_LEAD_MS), (file) => void unread.push(file)), dayOf(firstDay), through);
+  if (unread.length > 0) {
+    ports.log("memory_waste.declined", { reason: "ledger read incomplete", unread: unread.length, failed: true });
+    return;
+  }
+  const decisions = ports.decisions ?? MEMORY_DECISIONS;
+  for (const day of days) {
+    state.days = [...state.days, day].slice(-KEEP_DAYS);
+    keepBestWeeks(state);
+    ports.log("memory_waste.day", { ...day, frames: day.frames.length });
+  }
+  state.through = through;
+  const save = (): void => void writeAtomic(path, JSON.stringify(state) + "\n");
+  save();
+  if (days.at(-1)?.day !== through) return; // Nothing ran on the newest day.
+
+  const tasks = await ports.tasks();
+  const findings: Array<{ finding: MemoryFinding; tries: number }> = [];
+  for (const [key, pending] of Object.entries(state.pending)) {
+    const settled = judge(state, pending, tasks.get(pending.finding.origin), decisions);
+    if (!settled) continue;
+    const { kind, part, bytes: before } = pending.finding;
+    ports.log("memory_waste.checked", { kind, part, filing: pending.filing, before_bytes: before, ...(settled.bytes === undefined ? {} : { after_bytes: settled.bytes }),
+      verdict: settled.verdict, on: settled.day, tries: pending.tries, free_min_mib: state.days.at(-1)!.free_min_mib, free_p5_mib: state.days.at(-1)!.free_p5_mib });
+    if (settled.verdict === "unmeasured") {
+      pending.unmeasured = true;
+      continue;
+    }
+    delete state.pending[key];
+    if (settled.verdict === "withdrawn") state.raised[key] = before; // Somebody ruled on it.
+    if (settled.verdict !== "no-saving" || settled.bytes === undefined) continue;
+    if (pending.tries >= 2) {
+      state.raised[key] = settled.bytes;
+      ports.log("memory_waste.raised", { kind, part, issue_url: raise(ports, pending, settled.bytes) });
+      continue;
+    }
+    const bytes = settled.bytes;
+    findings.push({ tries: 2, finding: { ...pending.finding, bytes, hostBytes: bytes * pending.finding.alive, day: through, origin: memoryOrigin(kind, part, 2), previous: pending.filing } });
+  }
+  save();
+  const busy = (kind: string): boolean => Object.values(state.pending).some((p) => !p.unmeasured && p.finding.kind === kind) || findings.some((f) => f.finding.kind === kind);
+  findings.push(...memoryGrowth(state, decisions).filter((f) => !busy(f.kind)).map((finding) => ({ finding, tries: 1 })));
+  const steady = steadyMemory(state, decisions).filter((f) => state.pending[keyOf(f.kind, f.part)] === undefined);
+  if (findings.length === 0 && Object.values(state.pending).every((p) => p.unmeasured) && steady[0]) findings.push({ finding: steady[0], tries: 1 });
+  if (!(ports.filesTasks ?? MEMORY_FILES_TASKS)) {
+    const show = (f: MemoryFinding): string => `${f.kind}: ${f.part}, ${mib(f.level)} to ${mib(f.bytes)}, ${mib(f.hostBytes)} on the host`;
+    ports.log("memory_waste.found", { day: through, would_file: findings.map(({ finding }) => `${finding.reason} ${show(finding)}`), steady: steady.slice(0, 12).map(show) });
+    return save();
+  }
+  for (const { finding, tries } of findings) {
+    if (existsSync(join(ports.stateDir, MEMORY_WASTE_OFF))) return ports.log("memory_waste.declined", { reason: MEMORY_WASTE_OFF });
+    const { kind, part, origin } = finding;
+    const past = seriesOf(state.days, kind, part).slice(-WEEK);
+    let filing = tasks.get(origin)?.state === "open" ? tasks.get(origin)!.id : undefined;
+    try {
+      filing ??= await ports.file(finding);
+    } catch (error) {
+      ports.log("memory_waste.declined", { kind, part, origin, reason: String(error), failed: true });
+    }
+    if (filing === undefined) {
+      if (tries > 1) state.raised[keyOf(kind, part)] = finding.bytes;
+      continue;
+    }
+    const loads = state.days.slice(-WEEK).map((d) => d.load);
+    state.pending[keyOf(kind, part)] = { finding, filing, tries, spread: spreadOf(past), loads: [Math.min(...loads), Math.max(...loads)] };
+    save();
+    ports.log("memory_waste.filed", { ...finding, frames: finding.frames.length, filing, tries, next: steady.filter((f) => f.origin !== origin).slice(0, 5).map((f) => `${f.kind}: ${f.part}, ${mib(f.hostBytes)}`) });
+  }
+  save();
+}
+
+/** One look per ended UTC day; every other call returns at once. Shares the efficiency garden's off switch. */
+export async function runMemoryWaste(ports: MemoryWastePorts): Promise<void> {
+  if (existsSync(join(ports.stateDir, MEMORY_WASTE_OFF))) return;
+  try {
+    const lock = acquireDrainLock(join(ports.stateDir, "memory-waste-state.lock"));
+    try { await pass(ports); }
+    finally { lock.release(); }
+  } catch (error) {
+    const busy = error instanceof DrainLockError;
+    ports.log("memory_waste.declined", { reason: busy ? "another memory pass is running" : String(error), failed: !busy });
+  }
+}
+
+/** Where a part's code most likely is, with the test beside it. A build that needs another file asks for it, as every build can. */
+function partFiles(kind: string, part: string): string[] {
+  if (kind !== "daemon") return ["src/lib/agent-wait-heap.ts", ...(kind === "build" ? ["src/cli/commands/run-task-verb.ts"] : ["src/run-child-main.ts"]),
+    "test/worker/a-waiting-child-says-what-its-memory-is-made-of.test.ts"];
+  const holder = part.startsWith("board-snapshot.") ? "src/lib/board-snapshot-cache.ts" : /^(incremental-union|rotation-memo):/.test(part) ? "src/lib/ledger-union.ts" : undefined;
+  if (part.startsWith("thread: ")) return ["src/lib/daemon-memory-telemetry.ts", "src/cli/commands/daemon.ts", "test/the-daemon-names-what-holds-its-heap.test.ts"];
+  return [...(holder ? [holder] : []), "src/lib/daemon-memory-census.ts", "test/the-daemon-names-what-holds-its-heap.test.ts"];
+}
+
+/** The task one finding becomes: cut the part, or accept it with a reason, and say which in memory-decisions.ts. */
+export function memoryShard(finding: MemoryFinding, root: string): MeasuredShard {
+  const { kind, part, bytes, level, hostBytes, alive, day } = finding;
+  const files = ["src/lib/memory-decisions.ts", ...partFiles(kind, part).filter((file) => existsSync(join(root, file)))];
+  const found = finding.reason === "growth"
+    ? `"${part}" of the ${kind} process grew from ${mib(level)} to ${mib(bytes)} and stayed there for two days, to ${day}.`
+    : `"${part}" of the ${kind} process holds ${mib(bytes)} at the median of ${day}. No decision accepts it.`;
+  const rationale = [
+    `OBSERVED ${found} With ${alive} alive at once on average, that is ${mib(hostBytes)} on the host.`,
+    ...(finding.commits ? [`The commits between the last day under that level and ${day}: ${finding.commits}.`] : []),
+    ...(finding.previous ? [`An earlier task on this part brought no measured saving: ${finding.previous}. Read it first and take another way.`] : []),
+    ...(finding.frames.length > 0 ? [`Code that allocated the most of the daemon's live heap that day (code < its callers): ${finding.frames.join("; ")}.`] : []),
+  ].join("\n");
+  return {
+    slug: slug(`memory-${kind}-${part}`, 72).replace(/-+$/, ""), title: `chore(plan): file the ${kind} process's "${part}" memory`, body: rationale, proof: finding.origin,
+    record: (taskId) => ({
+      title: `Cut or accept the memory the ${kind} process holds as "${part}"`, priority: costPriority(hostBytes / MIB), origin: finding.origin, files, risk: "high", band_meaning: "blast-radius",
+      acceptance: [{ claim: "The part is made smaller, or accepted with its reason, and the decision is recorded for the loop that measures it",
+        proof: `grep: task: "${taskId}" in src/lib/memory-decisions.ts` }],
+      design: [
+        "1. Find what holds the part, and measure it offline before and after the change.",
+        "2. Free it, share it or read it when it is needed. Do not add a limit or a cap, and do not raise one.",
+        `3. Add one row to MEMORY_DECISIONS: task "${taskId}", kind "${kind}", part "${part}". Say "cut" with the bytes expected now, or "accepted" with the bytes it needs and the reason, when every way to cut it costs more than it saves.`,
+        ...(part === UNNAMED_PART && kind === "daemon" ? ["4. The census names no holder for this part. Start from the heap profile below. A holder that is found and stays is added to the census, so the next look can name it."] : []),
+        ...(part === BUFFERS_PART || part === EXTERNAL_PART ? ["4. V8 counts this memory outside its heap, so the heap census and the heap profile do not show it. Start from what the daemon keeps as a Buffer or as source text between ticks."] : []),
+        "NO-INVARIANTS: The code that holds this part is not known yet. The change may alter only what is kept in memory, never an answer.",
+      ].join("\n"),
+      rationale,
+    }),
+  };
+}

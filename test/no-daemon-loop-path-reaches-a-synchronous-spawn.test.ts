@@ -329,7 +329,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   productionMechanicalPort: 2,
   productionOpportunityOutcomePorts: 1,
   projectPlan: 1,
-  queueGovernorGateFor: 1,
   readBacklogLedgerRecords: 1,
   readCiFrictionLedgerRecords: 1,
   readCompactionBody: 1,
@@ -1363,8 +1362,9 @@ test("W1-T13416 criterion 4: measured rows are exact and no build-base row from 
   };
   assert.equal(Object.values(previous).reduce((sum, n) => sum + n, 0), 128, "the frozen corpus matches its measured total");
   // W1-T18902: the exact census above has such a function's row deleted, so it is named here instead.
-  const awaited = ["recordRoutingExperimentResults"];
-  assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), awaited, "every original ledger row is preserved, except one whose function awaits its read now");
+  // W1-T18962: the queue governor takes the sweep's incremental rows and scans no whole ledger either.
+  const awaited = ["queueGovernorGateFor", "recordRoutingExperimentResults"];
+  assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), awaited, "every original ledger row is preserved, except those whose function makes no synchronous scan now");
   const measured = population(fns, syncScanCalls);
   for (const name of awaited) assert.equal(measured.get(name) ?? 0, 0, `${name} makes no synchronous ledger scan`);
   const first = Object.keys(previous)[0]!;

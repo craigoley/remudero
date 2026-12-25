@@ -305,31 +305,30 @@ export async function runEfficiencyGardener(ports: EfficiencyPorts): Promise<voi
 
 type Judge = (task: Task, catalog: Plan) => Promise<MachineJudgement>;
 
+/** One record a garden drafted from what it measured, before its verification is judged. */
+export interface MeasuredShard {
+  /** The shard's file name after its id, and the id's own record fields. */
+  slug: string;
+  record: (taskId: string, shard: string) => Record<string, unknown>;
+  title: string;
+  body: string;
+  proof: string;
+}
+
 /** Judge the proposal before requesting auto verification, then give only its shard to the plan landing. */
-export function fileEfficiencyVia(openWorkspace: GardenWorkspacePort, mint: GardenTaskIdMinter, judge: Judge,
-  log: EfficiencyPorts["log"], stateDir: string): EfficiencyPorts["file"] {
-  return async finding => {
+export function fileMeasuredShardVia(openWorkspace: GardenWorkspacePort, mint: GardenTaskIdMinter, judge: Judge,
+  log: EfficiencyPorts["log"], stateDir: string, source: string): (draft: (root: string) => MeasuredShard) => Promise<string | undefined> {
+  return async draftIn => {
     const ws = await openWorkspace();
     try {
       const [taskId] = await prepareGardenTaskIds(ws, 1, mint, Boolean(mint.async));
-      if (taskId === undefined) throw new Error("efficiency filing reserved no task id");
-      const path = join(resolveRepoLayout(ws.root).planDir, "tasks.d", `${taskId}-efficiency-observation.yaml`);
+      if (taskId === undefined) throw new Error(`${source} filing reserved no task id`);
+      const measured = draftIn(ws.root);
+      const path = join(resolveRepoLayout(ws.root).planDir, "tasks.d", `${taskId}-${measured.slug}.yaml`);
       const shard = relative(ws.root, path);
-      const rationale = `${finding.source} used ${finding.minutesPerHour.toFixed(2)} minutes per hour against a fitted ` +
-        `baseline of ${finding.baseline.toFixed(2)} with noise of ${finding.noise.toFixed(2)} across ${NEAR_PASSES} elevated passes. ` +
-        `Latest hour: ${finding.since} to ${finding.through}. Ledger steps: ${finding.steps.join(", ")}.`;
-      const draft = stringify([{
-        id: taskId, title: `Measure and propose a remedy for ${finding.source} waste`, repo: "remudero",
-        depends_on: [], type: "implement", verify: "human", risk: machineShardRisk([shard]),
-        priority: costPriority(finding.minutesPerHour), status: "queued", attempts: 0, author_class: "machine", origin: finding.origin,
-        files: [shard], acceptance: [{
-          claim: "Record the excess's attribution and one bounded remedy in this task's observation note",
-          proof: `grep: efficiency-observation\\.${taskId} in ${shard}`,
-        }],
-        design: "Use the cited ledger steps to attribute the excess and record one bounded remedy in the task note under the marker matched by the acceptance proof.\n" +
-          "NO-INVARIANTS: This task records evidence and a proposal in its own note without applying the remedy.",
-        rationale,
-      }], { lineWidth: 0 });
+      const record = measured.record(taskId, shard);
+      const draft = stringify([{ id: taskId, repo: "remudero", depends_on: [], type: "implement", verify: "human",
+        risk: machineShardRisk(record.files as string[]), status: "queued", attempts: 0, author_class: "machine", ...record }], { lineWidth: 0 });
       const draftRefusal = machineShardLintRefusal(draft, shard);
       if (draftRefusal) throw new Error(draftRefusal);
       const catalog = loadPlanFromYaml(draft, shard);
@@ -346,16 +345,39 @@ export function fileEfficiencyVia(openWorkspace: GardenWorkspacePort, mint: Gard
       const refused = machineShardLandingRefusal(ws.root, [shard]);
       if (refused !== undefined) throw new Error(refused);
       return landedPrUrl(await ws.land({
-        paths: [shard], title: `chore(plan): record excess ${finding.source} waste`,
-        body: [rationale, "", "## Acceptance", "- claim: the efficiency observation is filed under its source origin",
-          `  proof: grep: ${finding.origin} in ${shard}`].join("\n"),
-      }), "efficiency gardener");
+        paths: [shard], title: measured.title,
+        body: [measured.body, "", "## Acceptance", `- claim: the ${source} observation is filed under its source origin`,
+          `  proof: grep: ${measured.proof} in ${shard}`].join("\n"),
+      }), `${source} gardener`);
     } catch (error) {
       recordGardenMintTimeout(error, "efficiency", (step, fields = {}) => log(step, fields));
       throw error;
     } finally {
-      await releaseGardenTaskIds(ws, "efficiency observation did not open a filing", Boolean(mint.async));
+      await releaseGardenTaskIds(ws, `${source} observation did not open a filing`, Boolean(mint.async));
       await ws.dispose();
     }
+  };
+}
+
+export function fileEfficiencyVia(openWorkspace: GardenWorkspacePort, mint: GardenTaskIdMinter, judge: Judge,
+  log: EfficiencyPorts["log"], stateDir: string): EfficiencyPorts["file"] {
+  const file = fileMeasuredShardVia(openWorkspace, mint, judge, log, stateDir, "efficiency");
+  return finding => {
+    const rationale = `${finding.source} used ${finding.minutesPerHour.toFixed(2)} minutes per hour against a fitted ` +
+      `baseline of ${finding.baseline.toFixed(2)} with noise of ${finding.noise.toFixed(2)} across ${NEAR_PASSES} elevated passes. ` +
+      `Latest hour: ${finding.since} to ${finding.through}. Ledger steps: ${finding.steps.join(", ")}.`;
+    return file(() => ({
+      slug: "efficiency-observation", title: `chore(plan): record excess ${finding.source} waste`, body: rationale, proof: finding.origin,
+      record: (taskId, shard) => ({
+        title: `Measure and propose a remedy for ${finding.source} waste`, priority: costPriority(finding.minutesPerHour), origin: finding.origin,
+        files: [shard], acceptance: [{
+          claim: "Record the excess's attribution and one bounded remedy in this task's observation note",
+          proof: `grep: efficiency-observation\\.${taskId} in ${shard}`,
+        }],
+        design: "Use the cited ledger steps to attribute the excess and record one bounded remedy in the task note under the marker matched by the acceptance proof.\n" +
+          "NO-INVARIANTS: This task records evidence and a proposal in its own note without applying the remedy.",
+        rationale,
+      }),
+    }));
   };
 }

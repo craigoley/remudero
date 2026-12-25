@@ -23,6 +23,7 @@
 RMD_SERVE_MEMORY_RESERVE_MIB="${RMD_SERVE_MEMORY_RESERVE_MIB:-5120}" # active gen peaks 4.95 GiB (2026-10-02)
 RMD_HOST_OVERHEAD_MIB="${RMD_HOST_OVERHEAD_MIB:-2048}"               # OS, cloudflared, the small daemons
 RMD_BUILD_SWAP_MIB="${RMD_BUILD_SWAP_MIB:-4096}"                     # a build container pages its OWN memory
+RMD_CORE_SWAP_MIB="${RMD_CORE_SWAP_MIB:-8192}"                       # operator ruling 2026-12-25 (was 4096: full at the low points)
 RMD_MIN_BUILD_CEILING_MIB="${RMD_MIN_BUILD_CEILING_MIB:-2048}"
 # W1-T18956: the memory.max of a container that has learned nothing yet. It only stops a runaway: the largest learned
 # high of any product daemon was 8,988 MiB and the largest use 4,544 (heartbeats 2026-12-18 to 12-25).
@@ -597,9 +598,12 @@ resource_policy_serve_args() {
 # OOM-kills inside THAT container (its largest process, a test runner) — never serve.
 # $1 names the container (default the core daemon): its memory.high is its own share, not a shared one.
 resource_policy_build_args() {
-  local total ceiling container="${1:-remudero-daemon}" shares="${RMD_QUIET_CPU_SHARES}"
+  local total ceiling container="${1:-remudero-daemon}" shares="${RMD_QUIET_CPU_SHARES}" swap="${RMD_BUILD_SWAP_MIB}"
   # NOT RMD_DAEMON_CONTAINER: every quiet fleet's launch sets that to its own name, so each would read as core.
-  if [ "${container}" = "${RMD_CORE_CONTAINER_NAME:-remudero-daemon}" ]; then shares="${RMD_CORE_CPU_SHARES}"; fi
+  # Core runs most of the builds and reviews, so it alone gets the larger swap limit. OBSERVED in the heartbeats of
+  # 2026-12-18 to 12-25: all 20 readings under 3,072 MiB free had core at its 4,096 MiB limit. There the kernel can take
+  # only file cache from core, and idle memory stays in RAM. The host used at most 16.6 of its 28.0 GiB of swap.
+  if [ "${container}" = "${RMD_CORE_CONTAINER_NAME:-remudero-daemon}" ]; then shares="${RMD_CORE_CPU_SHARES}" swap="${RMD_CORE_SWAP_MIB}"; fi
   resource_policy_glibc_args
   RESOURCE_POLICY_BUILD_ARGS=("--cpu-shares=${shares}" "${RP_GLIBC_ARGS[@]+"${RP_GLIBC_ARGS[@]}"}")
   # shellcheck disable=SC2034 # RP_HIGH_POLICY is read by the tuner and the drift check
@@ -607,8 +611,8 @@ resource_policy_build_args() {
   # W1-T15298: the operator override replaces the shared budget for the site daemon alone, as serve's does.
   if [ "${container}" = "${RMD_SITE_CONTAINER_NAME:-remudero-site-daemon}" ] && [[ "${RMD_SITE_MEMORY_LIMIT_MIB}" =~ ^[1-9][0-9]*$ ]]; then
     ceiling="${RMD_SITE_MEMORY_LIMIT_MIB}"
-    RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + RMD_BUILD_SWAP_MIB))m")
-    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap) from operator override RMD_SITE_MEMORY_LIMIT_MIB=${ceiling}"
+    RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + swap))m")
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${swap} MiB swap) from operator override RMD_SITE_MEMORY_LIMIT_MIB=${ceiling}"
     resource_policy_memory_high "${container}" "${ceiling}"
     [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
@@ -649,8 +653,8 @@ resource_policy_build_args() {
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
     return 0
   fi
-  RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + RMD_BUILD_SWAP_MIB))m")
-  RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap), ${RP_MAX_NOTE}"
+  RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + swap))m")
+  RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${swap} MiB swap), ${RP_MAX_NOTE}"
   resource_policy_memory_high "${container}" "${ceiling}"
   [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
   RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
