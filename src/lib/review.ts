@@ -11799,20 +11799,17 @@ const BASE_READ_RETRY_DEFAULTS: BaseReadRetryPorts = {
   },
 };
 
-/** The median review length in the live ledger, by the rule of daemon.ts's `medianReviewRunMs`. That module imports this
- *  one, so a test holds the two equal. An unreadable ledger is no history, and is named on stderr. */
+/** The median length in the live ledger of the reviews whose run id gives their start, which rotation cannot separate from
+ *  their end. daemon.ts's `medianReviewRunMs` measures them alike and imports this module, so a test holds the two equal.
+ *  An unreadable ledger is no history, and is named on stderr. */
 async function measuredReviewMedianMs(): Promise<number | undefined> {
-  const started = new Map<string, number>(), lengths: number[] = [];
+  const lengths: number[] = [];
   let unread: string | undefined;
   for (const row of await readLedgerUnionRecords(proofStateDir().dir, { selectRotation: () => false, dedupe: false,
-    step: ["sweep.review_started", "review.posted"], onUnreadLive: (path) => { unread = path; } })) {
-    const at = Date.parse(String(row.ts));
-    if (row.step === "sweep.review_started") { started.set(String(row.pr_number), at); continue; }
-    const pr = /\/pull\/(\d+)$/.exec(String(row.pr_url))?.[1];
-    if (pr === undefined) continue;
+    step: ["review.posted"], onUnreadLive: (path) => { unread = path; } })) {
     const own = /^review-PR(\d+)-(\d{13})$/.exec(String(row.run_id));
-    const ms = at - (own?.[1] === pr ? Number(own[2]) : started.get(pr) ?? NaN);
-    started.delete(pr);
+    if (own === null || !String(row.pr_url).endsWith(`/pull/${own[1]}`)) continue;
+    const ms = Date.parse(String(row.ts)) - Number(own[2]);
     if (ms > 0 && row.review_reused !== true) lengths.push(ms);
   }
   if (unread !== undefined) console.error(`review: the median review length was not read: ${unread} is unreadable`);

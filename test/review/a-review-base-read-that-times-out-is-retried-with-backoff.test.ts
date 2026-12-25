@@ -159,8 +159,7 @@ test("W1-T11154: with no ports given, as runReview calls it, the retry reads the
     run_id: `review-PR${pr}-${startedAt}`, pr_url: `https://github.com/acme/app/pull/${pr}`, ts: new Date(startedAt + tookMs).toISOString(), ...extra });
   const reviews: Row[] = [
     posted(1, T0, 8 * MIN), posted(2, T0, 20 * MIN), posted(3, T0, MIN, { review_reused: true }), posted(4, T0, 0),
-    { step: "sweep.review_started", run_id: "SWEEP-1", task_id: "SWEEP", pr_number: 5, ts: new Date(T0).toISOString() },
-    posted(5, T0, 11 * MIN, { run_id: "DAEMON-1" }), posted(6, T0, 3 * MIN, { run_id: "DAEMON-1" }), posted(7, T0, 3 * MIN, { pr_url: "none" }),
+    posted(5, T0, 11 * MIN), posted(6, T0, 3 * MIN, { run_id: "DAEMON-1" }), posted(7, T0, 3 * MIN, { pr_url: "none" }),
   ];
   const before = timers();
   for (const [ledger, median] of [[reviews, 11 * MIN], [reviews.slice(0, 2), 14 * MIN]] as const) {
