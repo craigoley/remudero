@@ -6224,10 +6224,11 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
     ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-conflict" });
+  let titleFields: { title_refused?: string } = {};
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
       deps.log("fix.commit_refused", { ...roundFields(), reason });
-      deps.log("fix.done", { ...roundFields(), subtype: "commit_refused" });
+      deps.log("fix.done", { ...roundFields(), ...titleFields, subtype: "commit_refused" });
     }
     return { outcome: "refused" as const, reason, preflight: verdict };
   };
@@ -6260,10 +6261,11 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
       if (markers.status === 0) return refuse(`conflict markers remain: ${markers.out.split("\n")[0]}`);
       if (markers.status !== 1) return refuse(`checking for conflict markers failed: ${markers.error}`);
     }
-    const proposedTitle = /^PR_TITLE:[ \t]*(.+)$/m.exec(report)?.[1];
+    const proposal = proposedPlanTitle(report);
+    titleFields = proposal.fields;
     const proposedAcceptance = /^PR_ACCEPTANCE:[ \t]*\r?\n([\s\S]*?)^END_PR_ACCEPTANCE[ \t]*$/m.exec(report)?.[1];
     const proposedBody = /^PR_BODY:[ \t]*\r?\n([\s\S]*?)^END_PR_BODY[ \t]*$/m.exec(report)?.[1];
-    if (proposedTitle) metadata.title = proposedTitle.trim();
+    if (proposal.title !== undefined) metadata.title = proposal.title;
     if (proposedBody) metadata.body = proposedBody.trimEnd();
     if (proposedAcceptance) {
       const check = acceptanceAuthorTimeCheck(proposedAcceptance);
@@ -6287,7 +6289,7 @@ async function runPlanScopedConflictRound(input: PlanScopedFixRoundInput): Promi
     if (metadata.title !== input.title || metadata.body !== input.body) await deps.updateMetadata(metadata);
     await deps.push(sha);
     deps.log("sweep.plan_round.merged", { pr_number: pr.prNumber, head_sha: pr.headSha, merge_sha: sha, conflicted: unmerged });
-    if (roundId) deps.log("fix.done", { ...roundFields(), subtype: "success", pushed_head_sha: sha });
+    if (roundId) deps.log("fix.done", { ...roundFields(), ...titleFields, subtype: "success", pushed_head_sha: sha });
     return { outcome: "pushed", headSha: sha, preflight: verdict };
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
@@ -6316,6 +6318,15 @@ function unusableCommitMessageForm(report: string): string {
   return `invalid:${checkCommitMessage(subject).map((violation) => violation.rule).join(",")}`;
 }
 
+/** The title a plan round's report proposes. It is optional, and preflight refuses the whole round for one that breaks the
+ *  commit rules, so such a title is left out and the pull request keeps the title it has. */
+function proposedPlanTitle(report: string): { title?: string; fields: { title_refused?: string } } {
+  const title = /^PR_TITLE:[ \t]*(.+)$/m.exec(report)?.[1]?.trim();
+  if (!title) return { fields: {} };
+  const rules = checkCommitMessage(title).map((violation) => violation.rule);
+  return rules.length === 0 ? { title, fields: {} } : { fields: { title_refused: rules.join(",") } };
+}
+
 /** W1-T10047: `derivedFixCommit` for a plan round. A check name is CI text, so only its plain characters are kept. */
 function derivedPlanRoundSubject(check: string | undefined, prNumber: number): string {
   const prefix = "chore(plan): repair ";
@@ -6340,10 +6351,11 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-gate" });
   let subjectFields: Record<string, unknown> = {};
+  let titleFields: { title_refused?: string } = {};
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
       deps.log("fix.commit_refused", { ...roundFields(), reason });
-      deps.log("fix.done", { ...roundFields(), ...subjectFields, subtype: "commit_refused" });
+      deps.log("fix.done", { ...roundFields(), ...subjectFields, ...titleFields, subtype: "commit_refused" });
     }
     return { outcome: "refused" as const, reason, preflight: verdict };
   };
@@ -6397,9 +6409,10 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       const prior = git(["diff", "--unified=0", `origin/main...${pr.headSha}`, "--", path]);
       if (untouchedPlanCriterion(diff, prior, path)) return refuse(`plan round changed an untouched criterion in ${path}`);
     }
-    const proposedTitle = /^PR_TITLE:[ \t]*(.+)$/m.exec(report)?.[1];
+    const proposal = proposedPlanTitle(report);
+    titleFields = proposal.fields;
     const proposedAcceptance = /^PR_ACCEPTANCE:[ \t]*\r?\n([\s\S]*?)^END_PR_ACCEPTANCE[ \t]*$/m.exec(report)?.[1];
-    if (proposedTitle) metadata.title = proposedTitle.trim();
+    if (proposal.title !== undefined) metadata.title = proposal.title;
     if (proposedAcceptance) {
       const check = acceptanceAuthorTimeCheck(proposedAcceptance);
       if (!check.ok) return refuse(check.message);
@@ -6424,7 +6437,10 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       const filedTask = taskIdFromRunBranch(pr.headRefName) === input.task.id && namesATask(input.task.id);
       git(["commit", "-m", message, ...(filedTask ? ["-m", `Remudero-Task: ${input.task.id}`] : [])]);
       sha = git(["rev-parse", "HEAD"]).trim();
-    } else if (metadata.title === input.title && metadata.body === input.body) return refuse("the worker changed nothing");
+    } else if (metadata.title === input.title && metadata.body === input.body) {
+      const refusedTitle = titleFields.title_refused;
+      return refuse(`the worker changed nothing${refusedTitle === undefined ? "" : `, and its proposed PR title breaks ${refusedTitle}`}`);
+    }
     const filingRefusal = planFilingFixRoundRefusal(await readPlanFilingFixRoundInput(
       files, pr.headSha, sha, git));
     if (filingRefusal) return refuse(filingRefusal);
@@ -6433,11 +6449,11 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     if (!verdict.ok || verdict.unreadable.length || verdict.timedOut) return refuse((verdict.failures[0] ?? verdict.unreadable[0] ?? verdict.timedOut?.[0])!.firstLine, verdict);
     if (metadata.title !== input.title || metadata.body !== input.body) await deps.updateMetadata(metadata);
     if (sha === pr.headSha) {
-      deps.log("fix.done", { ...roundFields(), subtype: "success" });
+      deps.log("fix.done", { ...roundFields(), ...titleFields, subtype: "success" });
       return { outcome: "metadata-repaired", headSha: sha, preflight: verdict };
     }
     await deps.push(sha);
-    deps.log("fix.done", { ...roundFields(), ...subjectFields, subtype: "success", pushed_head_sha: sha });
+    deps.log("fix.done", { ...roundFields(), ...subjectFields, ...titleFields, subtype: "success", pushed_head_sha: sha });
     return { outcome: "pushed", headSha: sha, preflight: verdict };
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
@@ -18731,14 +18747,14 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
       // allSettled and failure propagation; this callback never replaces that promise.
     });
   };
-  // Every record path this run's ops landing carries bytes for (pin-derived, see `sources`).
-  const opsCarriedPaths = new Set<string>();
-  const opsLanding = planReconcileLanding(target.checkoutDir, () => ({
-    targetRepository: { owner: target.owner, repo: target.repo }, landingOwner: "measurement-cadence", log: deps.log,
+  // One landing per batch, each on its own branch; `carriedPaths` are the records it carries bytes for (pin-derived, see `sources`).
+  const opsLandingOf = (index: number, carriedPaths: ReadonlySet<string>) => planReconcileLanding(target.checkoutDir, () => ({
+    targetRepository: { owner: target.owner, repo: target.repo },
+    landingOwner: index === 0 ? "measurement-cadence" : `measurement-cadence-${index + 1}`, log: deps.log,
     // A candidate based on a newer main must never overwrite it with bytes read from our older pin:
     // W1-T14574 accepts a newer parent only when no commit since the pin touched a carried record.
     // Later main changes are left to the ordinary three-way PR merge and its required gates.
-    planPrPreflight: opsPlanLandingPreflight({ checkoutDir: target.checkoutDir, pin, carriedPaths: opsCarriedPaths, codeRoot: deps.checkoutRoot, log: deps.log }),
+    planPrPreflight: opsPlanLandingPreflight({ checkoutDir: target.checkoutDir, pin, carriedPaths, codeRoot: deps.checkoutRoot, log: deps.log }),
   }), deps.land);
   const opsById = ops.byId;
   return {
@@ -18773,17 +18789,21 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
             for (const rule of blocks) held.push({ taskId: write.taskId, rule });
             return blocks.size === 0;
           });
-          // W1-T14485: cut at the plan review's record bound, so `landed` counts only records that went into the landing.
-          const batch = takePlanReconcileBatch(landable, write => taskPaths.get(write.taskId)!,
-            { files: PLAN_RECONCILE_LANDING_RECORD_LIMIT, bodyChars: PLAN_RECONCILE_LANDING_BODY_BUDGET });
-          const byPath = new Map<string, Set<string>>();
-          for (const write of batch) { const path = taskPaths.get(write.taskId)!; const ids = byPath.get(path) ?? new Set<string>(); ids.add(write.taskId); byPath.set(path, ids); }
-          const inputs = [...byPath].map(([relPath, ids]) => ({ relPath,
-            content: mergedCatalogStatusBytes(sources.get(relPath)!, ids, relPath === "plan/tasks.yaml") }));
-          if (inputs.length) {
-            for (const input of inputs) opsCarriedPaths.add(input.relPath);
-            opsLanding.land(inputs); retainSettlement(opsLanding.settled()); landed += batch.length;
-          }
+          // W1-T14485: cut at the plan review's record bound, so `landed` counts only records that went into a landing. More
+          // tasks merge in a day than one batch holds, so every batch lands now, one after another: they share a checkout.
+          let previous: Promise<void> = Promise.resolve();
+          planReconcileBatches(landable, write => taskPaths.get(write.taskId)!,
+            { files: PLAN_RECONCILE_LANDING_RECORD_LIMIT, bodyChars: PLAN_RECONCILE_LANDING_BODY_BUDGET }).forEach((batch, index) => {
+            const byPath = new Map<string, Set<string>>();
+            for (const write of batch) { const path = taskPaths.get(write.taskId)!; const ids = byPath.get(path) ?? new Set<string>(); ids.add(write.taskId); byPath.set(path, ids); }
+            const inputs = [...byPath].map(([relPath, ids]) => ({ relPath,
+              content: mergedCatalogStatusBytes(sources.get(relPath)!, ids, relPath === "plan/tasks.yaml") }));
+            const landing = opsLandingOf(index, new Set(byPath.keys()));
+            const start = (): Promise<void> => { landing.land(inputs); return landing.settled(); };
+            // A refused batch is reported by settled() and does not stop the ones after it.
+            previous = index === 0 ? start() : previous.then(start, start);
+            retainSettlement(previous); landed += batch.length;
+          });
         } catch (error) {
           // Preserve the original failure for settled(); already-started public work is not discarded.
           retainSettlement(Promise.reject(error));
@@ -18793,7 +18813,7 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
       return { landed, held };
     },
     settled: async () => {
-      const results = await Promise.allSettled([publicInput.settled(), opsLanding.settled(), ...pending]);
+      const results = await Promise.allSettled([publicInput.settled(), ...pending]);
       const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
       if (failure) throw failure.reason;
     },
@@ -44423,7 +44443,7 @@ function commandSyntax(name: string): string {
 // InstallFreshnessDeps consumers below) keeps its import path unchanged. This is a
 // PURE MOVE — the function body and behaviour are byte-identical to the pre-move version.
 import { readPlanShards, reconcilePlan, reconcileShardStatus, revertedRequeues, type RevertedRequeue, type ReconcileSummary } from "./lib/plan-reconcile.js";
-import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, takePlanReconcileBatch } from "./lib/plan-reconcile-batch.js";
+import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, planReconcileBatches } from "./lib/plan-reconcile-batch.js";
 import { stagedInstall, type StagedInstallFailure } from "./lib/staged-install.js";
 import { hashInstallInputs, installHashMarkerPath } from "./lib/install-hash.js";
 import { isTaskShardName } from "./lib/task-shard-name.js";

@@ -5708,6 +5708,17 @@ export function drainGhPaceLoopWaits(log: (step: string, extra?: Record<string, 
   for (const { step, ...row } of takeGhPaceLoopWaits()) log(step, row);
 }
 
+/** W1-T18813: the ledger text and rows a daemon boot reads. `history` is the live text until the archives are read too. */
+interface BootLedgerReads {
+  live: readonly string[]; history: readonly string[];
+  liveRows: readonly Record<string, unknown>[]; archivedStarts: readonly Record<string, unknown>[]; stoppedCycleRows: readonly Record<string, unknown>[];
+}
+
+/** With no lines every part is empty, which is also how the boot lets go of them. */
+function bootLedgerReads(live: readonly string[] = []): BootLedgerReads {
+  return { live, history: live, liveRows: restartCycleLedgerRows(live).rows, archivedStarts: [], stoppedCycleRows: [] };
+}
+
 export async function runDaemon(
   plan: Plan,
   deps: DaemonDeps,
@@ -6470,12 +6481,12 @@ export async function runDaemon(
   // `priorStaleReviewerRecurrenceState`'s own doc) so a restart already requested for a sha
   // survives the very process replacement it caused (design v); updated once per tick below from
   // that tick's own `sweepCycleOutcome.reviewerCodeStale` reading.
-  const bootLedgerLines = deps.readLedgerLines?.() ?? [];
-  const restartLedger = restartCycleLedgerRows(bootLedgerLines);
+  // W1-T18813: what the boot read from the ledger, in one object, so that all of it can be let go once the boot has used it.
+  const bootReads = bootLedgerReads(deps.readLedgerLines?.());
   let previousStartExpedited: boolean;
   // W1-T14490: a ready task ranked below the lanes it would fill is named once per UTC day, after the pick is final.
-  const starvationLedger = indexStarvationLedger(bootLedgerLines);
-  const pickWaits = dispatchPickWaits(bootLedgerLines, SWEEP_BOUND_WINDOW);
+  const starvationLedger = indexStarvationLedger(bootReads.live);
+  const pickWaits = dispatchPickWaits(bootReads.live, SWEEP_BOUND_WINDOW);
   const readySinceFor = (eligible: readonly Task[], context: DispatchValueContext | undefined, nowMs: number) =>
     dispatchReadySince(eligible, context, nowMs, starvationLedger.mergedAtById);
   const captureExpediteFrontier = (plan: Plan, opts: NextRunnableOpts, limit: number) => {
@@ -6522,7 +6533,7 @@ export async function runDaemon(
     });
   };
   // W1-T17269: every eligible task the pick leaves and every filtered task is named once per UTC day, uncapped.
-  const frontierSummaryDays = indexFrontierSummaryDays(bootLedgerLines);
+  const frontierSummaryDays = indexFrontierSummaryDays(bootReads.live);
   const logDispatchFrontier = (current: Plan, eligible: readonly Task[], picked: readonly Task[],
     declined: Readonly<Record<string, readonly string[]>>, context: DispatchValueContext | undefined) => {
     const nowMs = daemonClock.now();
@@ -6534,16 +6545,16 @@ export async function runDaemon(
     }
   };
   // W1-T13248: a page left open by an earlier process (a marker row in the boot read) keeps its close armed.
-  claimStallCloseArmed = bootLedgerLines.some((raw) => raw.includes("dispatch.claim_stall.escalated"));
-  const restartBoots = restartLedger.rows.filter(row => row.step === "daemon.boot" && typeof row.ts === "string")
+  claimStallCloseArmed = bootReads.live.some((raw) => raw.includes("dispatch.claim_stall.escalated"));
+  const restartBoots = bootReads.liveRows.filter(row => row.step === "daemon.boot" && typeof row.ts === "string")
     .map(row => Date.parse(String(row.ts))).filter(Number.isFinite).sort((a, b) => a - b);
   const restartStartedAtMs = restartBoots.at(-1) ?? clockFromDateFn(deps.now).now();
-  measuredCycleRows.push(...restartLedger.rows.filter(row => row.step === "daemon.restart_cycle"));
-  const recordedRestartStarts = new Set(restartLedger.rows.filter(row => row.step === "daemon.restart_cycle")
+  measuredCycleRows.push(...bootReads.liveRows.filter(row => row.step === "daemon.restart_cycle"));
+  const recordedRestartStarts = new Set(bootReads.liveRows.filter(row => row.step === "daemon.restart_cycle")
     .map(row => Date.parse(String(row.started_at))));
   for (const started of restartBoots.slice(1, -1)) {
     if (recordedRestartStarts.has(started)) continue;
-    const cycle = restartCycleRow(restartLedger.rows, started);
+    const cycle = restartCycleRow(bootReads.liveRows, started);
     if (cycle) {
       log("daemon.restart_cycle", { ...cycle });
       measuredCycleRows.push({ step: "daemon.restart_cycle", ...cycle });
@@ -6551,7 +6562,7 @@ export async function runDaemon(
     }
   }
   let restartCyclePending = !recordedRestartStarts.has(restartStartedAtMs) &&
-    restartCycleRow(restartLedger.rows, restartStartedAtMs) !== null;
+    restartCycleRow(bootReads.liveRows, restartStartedAtMs) !== null;
   const observeRestartCycle = (): void => {
     if (!restartCyclePending || !deps.readLedgerLines) return;
     try {
@@ -6570,7 +6581,7 @@ export async function runDaemon(
   };
   deps.bootPhases?.mark("loop_ledger_read");
   const measuredRuns: MeasuredRun[] = [];
-  const runLengths = dispatchRunHistory(bootLedgerLines, measuredRuns);
+  const runLengths = dispatchRunHistory(bootReads.live, measuredRuns);
   // W1-T8514: the measured run lengths behind a priority reservation's backfill release. The lane clock is the
   // current dispatch phase's, bound once that phase exists; before it, no task is in flight.
   let laneElapsedMs: (taskId: string) => number | undefined = () => undefined;
@@ -6599,36 +6610,35 @@ export async function runDaemon(
     for (const task of collected) passedOverStates.delete(task.id);
     for (const id of passedOverStates.keys()) if (!current.byId.has(id)) passedOverStates.delete(id);
   };
-  let restartHistoryLines: readonly string[] = bootLedgerLines;
   let sweepSeedSource: "ledger_union" | "live_ledger" = deps.readRestartHistory ? "ledger_union" : "live_ledger";
-  try { restartHistoryLines = deps.readRestartHistory?.() ?? bootLedgerLines; }
+  try { bootReads.history = deps.readRestartHistory?.() ?? bootReads.live; }
   catch (error) {
-    restartHistoryLines = [];
+    bootReads.history = [];
     sweepSeedSource = "live_ledger";
     log("daemon.restart_history_unreadable", { error: String((error as Error)?.message ?? error) });
   }
-  if (hostHeadroom && [...bootLedgerLines, ...restartHistoryLines].some(line => line.includes('"dispatch.host_headroom.escalated"'))) {
+  if (hostHeadroom && [...bootReads.live, ...bootReads.history].some(line => line.includes('"dispatch.host_headroom.escalated"'))) {
     loadHeadroomHistory(idleLaneClock.now());
   }
   // Only these rows: the no-start watch keeps them past boot, and the whole history would stay in memory with them.
-  parkHistoryLines = restartHistoryLines === bootLedgerLines ? [] : restartHistoryLines.filter(isParkOrBootLine);
-  const archivedStarts = restartHistoryLines === bootLedgerLines ? [] :
-    restartCycleLedgerRows(restartHistoryLines.filter(raw =>
+  parkHistoryLines = bootReads.history === bootReads.live ? [] : bootReads.history.filter(isParkOrBootLine);
+  bootReads.archivedStarts = bootReads.history === bootReads.live ? [] :
+    restartCycleLedgerRows(bootReads.history.filter(raw =>
       raw.includes("daemon.iteration") || raw.includes("run.start") || raw.includes(EXPEDITED_STEP))).rows;
-  previousStartExpedited = previousDispatchWasExpedited([...archivedStarts, ...restartLedger.rows]);
-  if (restartHistoryLines !== bootLedgerLines) indexStarvationLedger(restartHistoryLines, starvationLedger);
+  previousStartExpedited = previousDispatchWasExpedited([...bootReads.archivedStarts, ...bootReads.liveRows]);
+  if (bootReads.history !== bootReads.live) indexStarvationLedger(bootReads.history, starvationLedger);
   // W1-T15181: derive abort's SIGKILL allowance from the restart-history read already made at boot. A shed must signal
   // immediately; it cannot synchronously reread the seven-day ledger union on the throttled tick. A new boot, new rung.
-  containerShedBoots.set(deps, { teardownMs: restartWorkHistory(restartHistoryLines, clockFromDateFn(deps.now).now()).yieldCost.ms });
+  containerShedBoots.set(deps, { teardownMs: restartWorkHistory(bootReads.history, clockFromDateFn(deps.now).now()).yieldCost.ms });
   deps.bootPhases?.mark("restart_history");
   // W1-T15427: this boot, after any other end or after a lifetime that wrote no end, gets its cycle now: nothing in it
   // waits for a verdict. Earlier boots are not backfilled, as rotation may have removed the boot rows that bound their
   // lifetimes. The row prices no restart, so the restart bounds never read it (measuredRestarts needs `handed_off`).
-  const stoppedCycleRows = restartHistoryLines === bootLedgerLines ? restartLedger.rows : [...restartLedger.rows,
-    ...restartCycleLedgerRows(restartHistoryLines.filter(raw => STOPPED_CYCLE_BOUNDARY_STEPS.some(step => raw.includes(`"${step}"`)))).rows];
+  bootReads.stoppedCycleRows = bootReads.history === bootReads.live ? bootReads.liveRows : [...bootReads.liveRows,
+    ...restartCycleLedgerRows(bootReads.history.filter(raw => STOPPED_CYCLE_BOUNDARY_STEPS.some(step => raw.includes(`"${step}"`)))).rows];
   const stoppedCycle = restartBoots.length > 0 && !recordedRestartStarts.has(restartStartedAtMs) &&
-    stoppedCycleRows.some(row => row.step === "daemon.boot" && Date.parse(String(row.ts)) < restartStartedAtMs)
-    ? stoppedCycleRow(stoppedCycleRows, restartStartedAtMs) : null;
+    bootReads.stoppedCycleRows.some(row => row.step === "daemon.boot" && Date.parse(String(row.ts)) < restartStartedAtMs)
+    ? stoppedCycleRow(bootReads.stoppedCycleRows, restartStartedAtMs) : null;
   if (stoppedCycle) {
     log("daemon.restart_cycle", { ...stoppedCycle });
     recordedRestartStarts.add(restartStartedAtMs);
@@ -6636,8 +6646,8 @@ export async function runDaemon(
   // W1-T8235: the gap since the previous process's last idle record is charged to `restart` (this process's first
   // sample ends it), at the idle slots that record left. W1-T11139: the record may sit in a rotated archive, so the
   // union is read beside the live file; the newest record by its own time wins, wherever it sits.
-  const lastIdleCheckpoint = lastIdleLaneRecord(restartHistoryLines === bootLedgerLines ? bootLedgerLines
-    : [...restartHistoryLines, ...bootLedgerLines]);
+  const lastIdleCheckpoint = lastIdleLaneRecord(bootReads.history === bootReads.live ? bootReads.live
+    : [...bootReads.history, ...bootReads.live]);
   const idleGapEndsAtBoot = lastIdleCheckpoint && restartStartedAtMs >= lastIdleCheckpoint.atMs ? restartStartedAtMs : undefined;
   const idleAccountBeforeBoot = idleLaneAccount;
   idleLaneAccount = chargeRestartGap(idleLaneAccount, lastIdleCheckpoint, idleGapEndsAtBoot);
@@ -6646,14 +6656,14 @@ export async function runDaemon(
     emitLog("lane.idle_checkpoint", idleLaneCheckpointRow(idleLaneAccount, idleLaneAccount.lastAtMs ?? idleLaneClock.now()));
   }
   // W1-T9632: the union holds the live file too, so ONE source seeds the learner and no live row counts twice.
-  for (const ms of settledSweepDurations(sweepSeedSource === "ledger_union" ? restartHistoryLines : bootLedgerLines)) recordSettledSweep(sweepBound, ms);
+  for (const ms of settledSweepDurations(sweepSeedSource === "ledger_union" ? bootReads.history : bootReads.live)) recordSettledSweep(sweepBound, ms);
   sweepBound.seededFrom = sweepSeedSource;
   const opsPendingBound = learnedSweepBound({ fallbackMs: 0, settledMs:
-    opsPendingHoldSpans(sweepSeedSource === "ledger_union" ? restartHistoryLines : bootLedgerLines).slice(-SWEEP_BOUND_WINDOW) });
+    opsPendingHoldSpans(sweepSeedSource === "ledger_union" ? bootReads.history : bootReads.live).slice(-SWEEP_BOUND_WINDOW) });
   // W1-T15198: the union adds the rotated picks; dispatchPickWaits drops a row both reads hold.
-  if (restartHistoryLines !== bootLedgerLines) pickWaits.splice(0, pickWaits.length, ...dispatchPickWaits([...bootLedgerLines, ...restartHistoryLines], SWEEP_BOUND_WINDOW));
-  const endedRunEvidence = endedRunBranchEvidence(bootLedgerLines);
-  const restartSpan = endedRunBranchEvidence(restartHistoryLines).longestSettledRunMs;
+  if (bootReads.history !== bootReads.live) pickWaits.splice(0, pickWaits.length, ...dispatchPickWaits([...bootReads.live, ...bootReads.history], SWEEP_BOUND_WINDOW));
+  const endedRunEvidence = endedRunBranchEvidence(bootReads.live);
+  const restartSpan = endedRunBranchEvidence(bootReads.history).longestSettledRunMs;
   if (restartSpan !== undefined && (endedRunEvidence.longestSettledRunMs === undefined ||
     restartSpan > endedRunEvidence.longestSettledRunMs)) endedRunEvidence.longestSettledRunMs = restartSpan;
   const reportedRunBranchReleases = new Set<string>();
@@ -6664,7 +6674,7 @@ export async function runDaemon(
       longestSettledRunMs: endedRunEvidence.longestSettledRunMs ?? evidence.longestSettledRunMs,
     }, deps.readLedgerLines);
   };
-  const resumableHandoffs = pendingWorkerBoundaryHandoffs(bootLedgerLines);
+  const resumableHandoffs = pendingWorkerBoundaryHandoffs(bootReads.live);
   // W1-T8676: a settled run may have written or consumed its task's receipt; re-fold that task's rows so the next
   // pass's run-branch guard reads it. A failed read keeps the entry it had.
   const refreshResumableHandoff = (taskId: string, report: typeof emitLog): void => {
@@ -6690,15 +6700,15 @@ export async function runDaemon(
   };
   // W1-T8676: the blocking runs whose release this process already ledgered, beside the projection's receipt.
   const ledgeredIndependentBlockReleases = new Set<string>();
-  for (const [taskId, receipt] of handoffReceiptsToCarry(bootLedgerLines)) {
+  for (const [taskId, receipt] of handoffReceiptsToCarry(bootReads.live)) {
     log(HANDOFF_RECEIPT_STEP, { task_id: taskId, branch: receipt.branch, head_sha: receipt.headSha, carried: true,
       ...(receipt.resumePhase ? { resume_phase: receipt.resumePhase } : {}) });
   }
-  let staleReviewerRecurrence: StaleReviewerRecurrenceState | undefined = priorStaleReviewerRecurrenceState(bootLedgerLines);
+  let staleReviewerRecurrence: StaleReviewerRecurrenceState | undefined = priorStaleReviewerRecurrenceState(bootReads.live);
   const staleBodyReported = new Set<string>();
   // W1-T5344: per-task delivery-failure parks, rebuilt from the ledger so a restart does not reset
   // them; consulted by the dispatch filter's independent-failure hold below.
-  const laneDeliveryParks = priorLaneDeliveryParks(bootLedgerLines);
+  const laneDeliveryParks = priorLaneDeliveryParks(bootReads.live);
   // W1-T14674: the loop preamble's parts are named, so the boot's dark time after the lock is not one "other" figure.
   deps.bootPhases?.mark("loop_history");
   // W1-T9680: one probe per credential refusal, shared by its lane's refill and the settle loop.
@@ -6907,7 +6917,11 @@ export async function runDaemon(
     const within = pulseStage.marked();
     return pulseStage.during(within === undefined ? awaiting : `${within}:${awaiting}`, daemonClock.now(), () => value as Promise<Awaited<T>>);
   };
-  const sleepUntilSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
+  const waitForSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
+  const sleepUntilSweepWake: typeof waitForSweepWake = (ms) => {
+    tickLedger = undefined; // W1-T18813: a sleeping tick keeps no ledger text; a read after the wake is a fresh one
+    return waitForSweepWake(ms);
+  };
   // Open-PR build backoff: every build-lane budget below reads the board through this one helper.
   // A throwing board read propagates exactly as `openPrCount`'s does at the same site.
   const openPrBackoff = () => ({ boardOpenPrCount: deps.boardOpenPrCount?.(), policy: opts.buildBackoff });
@@ -7219,7 +7233,7 @@ export async function runDaemon(
   // Both are read from the live rows and the restart history, which still holds them after a rotation.
   const childAdmissionAt = new Map<string, number>();
   const shedBeforeBoot = new Set<string>();
-  for (const raw of [...bootLedgerLines, ...restartHistoryLines]) {
+  for (const raw of [...bootReads.live, ...bootReads.history]) {
     if (!raw.includes(RUN_CHILD_SPAWNED_STEP) && !raw.includes(RUN_CHILD_ABORT_STEP)) continue;
     try {
       const row = JSON.parse(raw) as { step?: unknown; run_id?: unknown; ts?: unknown; memory_shed?: unknown };
@@ -7229,6 +7243,9 @@ export async function runDaemon(
       if (row.step === RUN_CHILD_ABORT_STEP && row.memory_shed === true) shedBeforeBoot.add(row.run_id);
     } catch (error) { void error; /* A torn ledger line supplies no admission time and marks no shed. */ }
   }
+  // W1-T18813: this function waits for as long as the daemon runs, and a waiting async function keeps every local it has,
+  // used again or not. Nothing below reads the boot's ledger text or rows, so they are let go here.
+  Object.assign(bootReads, bootLedgerReads());
   const adoptedChildren = adoptedAll.filter((child) => child.work === undefined);
   const children = new Map<string, AdoptedRunChild>(adoptedChildren.map((child) => [child.runId, child]));
   // W1-T11129: the review-lane hook reads `children` and the build lanes, so it is installed only now that both exist,
@@ -7434,9 +7451,8 @@ export async function runDaemon(
   // The digest outlives this process: without it each restart's first pick waited 14 to 304 s (2026-12-16) for archives an earlier one had read.
   const machineShareRotations = createLedgerRotationMemo((rows) => rows.filter((row) => row.step === "run.start"),
     { pattern: /run\.start/, holder: "daemon.machine-share", durableDigest: { reducerVersion: "1" } });
-  const machineShareRowsFor = async (lines: readonly string[] | undefined): Promise<readonly Record<string, unknown>[] | undefined> => {
-    if (lines === undefined) return undefined;
-    const rows = restartCycleLedgerRows(lines.filter((line) => line.includes("run.start") || line.includes("queue_judge."))).rows;
+  const machineShareRowsFor = async (rows: readonly Record<string, unknown>[] | undefined): Promise<readonly Record<string, unknown>[] | undefined> => {
+    if (rows === undefined) return undefined;
     if (machineShareStateDir === undefined) return rows;
     const read = await readLedgerUnionRecordsMemoized(machineShareStateDir, machineShareRotations, {
       step: ["run.start"], sinceTs: fixedClock(daemonClock.now() - MACHINE_SHARE_WINDOW_MS).iso(),
@@ -11083,18 +11099,21 @@ export async function runDaemon(
     tickTiming.noteRefreshMergedPhases(tickRefreshPhases);
     // W1-T10348: the released set, resolved ONCE per tick by the resolver every admission site shares
     // (ledger rows plus operator-releases.json), and handed to the kick, the tick selection and the refill.
-    let tickLedgerLines: readonly string[] | undefined;
-    const readTickLedger = deps.readLedgerLines;
-    const tickReleases = tickTiming.probe("resolveReleases", () => resolveReleases({
-      readDurableReleases: deps.readDurableReleases, readLedgerLines: readTickLedger && (() => (tickLedgerLines = readTickLedger())),
-    }, releasePlanForBatch));
-    if (tickLedgerLines !== undefined) {
-      const lines = tickLedgerLines;
+    // W1-T18813: a tick waits for its whole idle sleep or build, so it keeps the few rows it still needs, never the text.
+    // The text stays inside this function: a local of the tick would live until the tick ends.
+    let tickLiveShareRows: readonly Record<string, unknown>[] | undefined;
+    const takeTickLedger = (lines: readonly string[]): readonly string[] => {
+      tickLiveShareRows = restartCycleLedgerRows(lines.filter((line) => line.includes("run.start") || line.includes("queue_judge."))).rows;
       indexStarvationLedger(lines, starvationLedger);
       for (const [taskId, deferral] of claimHeldDeferrals) {
         if (claimDroppedSince(lines, deferral.ref, deferral.sinceMs)) claimHeldDeferrals.delete(taskId);
       }
-    }
+      return lines;
+    };
+    const readTickLedger = deps.readLedgerLines;
+    const tickReleases = tickTiming.probe("resolveReleases", () => resolveReleases({
+      readDurableReleases: deps.readDurableReleases, readLedgerLines: readTickLedger && (() => takeTickLedger(readTickLedger())),
+    }, releasePlanForBatch));
     if (tickClaimEvidence?.deferrals.size) {
       const { listing, deferrals } = tickClaimEvidence;
       const result = await held("listing", listing);
@@ -11356,7 +11375,7 @@ export async function runDaemon(
         tickRunBranchListing, tickTiming.probe("readRunBranchEvidence", readRunBranchEvidence), resumableHandoffs,
         lazyClosedUnmerged(tickClosedRows === undefined ? undefined : () => tickClosedRows),
       );
-      tickMachineShareRows = await held("machine_share_rows_for", tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLedgerLines)));
+      tickMachineShareRows = await held("machine_share_rows_for", tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLiveShareRows)));
       const tickLive = deps.readLiveState ? await held("prefetch_live", prefetchLive(tickTiming, planForBatch, isMerged)) : undefined;
       if (restorePublicTickCatalog()) continue;
       const dispatchOpts: NextRunnableOpts = {
