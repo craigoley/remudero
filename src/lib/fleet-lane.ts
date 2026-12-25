@@ -13,7 +13,7 @@ import { observeWhyMeFeedback, validWhyMeFeedback, type WhyMeFeedback } from "./
 import { validInboxDismissalAudit, type InboxDismissalAudit } from "./inbox-dismissal-audit.js";
 
 import { declinedWithReceipts } from "./inbox-verdict-receipts.js";
-import { draftRefusalReason, isRatifiedInLedger, parseDraftCache, parseProposalRegistry, updateProposalRegistry, updateProposalRegistryAsync,
+import { approveStoppedBeforeDraft, draftRefusalReason, isRatifiedInLedger, parseDraftCache, parseProposalRegistry, updateProposalRegistry, updateProposalRegistryAsync,
   type DraftCache, type FilingRefusal, type InboxClassification, type Proposal } from "./inbox.js";
 import { parseTasksFromYaml } from "./plan.js";
 import { fleetExecutionEligible, inboxKind, inboxOwner } from "./inbox-owner.js";
@@ -556,7 +556,13 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
     const mine = rows.filter((r) => r.task_id === id && typeof r.ts === "string" && r.ts >= entry.ts);
     const gateway = (name: string) => mine.filter((r) => r.step === name && r.verb === "approve").at(-1);
     const outcome = mine.find((r) => HANDOFF_OUTCOME_STEPS.has(String(r.step)));
-    if (outcome) {
+    const started = gateway("ratify.cli_started");
+    const exited = gateway("ratify.cli_exited");
+    const ranAt = (exited ?? started)?.sha;
+    // Retried like a hand-off that left no outcome. With no sha to compare with main it would be retried on every pass, so
+    // then it stays a refusal.
+    const stopped = outcome !== undefined && typeof ranAt === "string" && approveStoppedBeforeDraft(outcome);
+    if (outcome && !stopped) {
       // A refusal of another draft than the last one refused starts the count again.
       const again = entry.refused !== undefined && entry.refused.draft === entry.draft;
       const distinct = entry.refused === undefined ? 1 : (entry.refused.drafts ?? 1) + (again ? 0 : 1);
@@ -575,9 +581,7 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
       changed = true;
       continue;
     }
-    const exited = gateway("ratify.cli_exited");
-    const started = gateway("ratify.cli_started");
-    if (!exited) {
+    if (!exited && !stopped) {
       const inFlight = deps.handoffInFlight?.(id);
       if (inFlight === true) continue;
       // A started child with a live pid is still running; with no start row, only a gateway that says it
@@ -593,6 +597,7 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
       ...(entry.refused ? { refused: entry.refused } : {}), ...(entry.restored ? { restored: entry.restored } : {}), unrecorded: { ...(sha ? { sha } : {}), count } };
     appendPanelLedger(deps.ledgerPath, "fleet_lane.approve_unrecorded", id, ORIGIN, {
       code: exited ? exited.code ?? null : null, signal: exited?.signal ?? null, log: fate.log ?? null, sha: sha ?? null, count,
+      ...(stopped ? { error: String(outcome.error).slice(0, 400) } : {}),
     });
   }
   // Before the store: a pass that stops between the two settles the same refusals again and changes nothing twice.
