@@ -319,7 +319,7 @@ export const FIX_LANE_EVIDENCE_FILE = "fix-lane-evidence.json";
 interface KeptEvidence {
   /** The reader that worked the answers out: a changed reader starts over. */
   reader: string;
-  /** Per head: the finished coverage jobs read, and only the lines of their logs that name targets. */
+  /** Per head: the failed coverage jobs read once all had finished, and only the lines of their logs that name targets. */
   logs: Record<string, { jobs: string[]; lines: string }>;
   /** Per head, per `file:line`: the dependency with no seam, or null. */
   seams: Record<string, Record<string, string | null>>;
@@ -361,9 +361,9 @@ async function askTwice<T>(read: () => Promise<T>): Promise<T> {
 /**
  * Reads only the exact-head coverage evidence the ledger rows can consume, off the daemon loop. An unreadable log is
  * missing evidence for that head (ledgered once as `fix-lane.evidence_unreadable`), never a failed pass.
- * W1-T18831: so is an unreadable check list or source file. Two such heads in a row, or no head with evidence at all,
- * mean GitHub is not answering, and the pass ends. With a `stateDir` the evidence of each finished head is kept there,
- * so neither that end nor a restart loses it, and a pass reads only the heads no pass has finished.
+ * W1-T18831: so is an unreadable check list or source file. Two heads in a row that GitHub did not answer for, or no
+ * head with evidence at all, mean GitHub is not answering, and the pass ends. With a `stateDir` the evidence of each
+ * finished head is kept there, so neither that end nor a restart loses it, and a pass reads only the unfinished heads.
  */
 export async function readFixLaneEvidence(
   sources: Pick<FixLaneSources, "owner" | "repo" | "readHeadSource" | "readCoverageLog">,
@@ -403,6 +403,8 @@ export async function readFixLaneEvidence(
         logs.push(diffCoverageLines(await askTwice(() => ghTextAsync(["api", `repos/${sources.owner}/${sources.repo}/actions/jobs/${job}/logs`]))));
         jobs.push(job);
       } catch (error) {
+        // A log GitHub no longer has is unknown for good. One it did not answer for may be an outage, which the caller counts.
+        if (!(error instanceof HeadUnreadError && error.gone)) throw error;
         unreadable.push({ check: check.name, reason: String((error as Error)?.message ?? error) });
       }
     }
@@ -414,8 +416,10 @@ export async function readFixLaneEvidence(
     }
     const lines = logs.join("\n");
     logCache.set(head, lines);
-    // A check still running can yet fail, so only a head whose coverage checks have all finished is kept.
-    if (jobs.length && coverageChecks.every(check => check.conclusion)) {
+    // A check still running can yet fail, so only a head whose coverage checks have all finished is kept: also one whose
+    // failed checks passed when they were run again, which names no job. Without any coverage check, every check counts.
+    const decisive = coverageChecks.length ? coverageChecks : checks;
+    if (decisive.length && decisive.every(check => check.conclusion)) {
       kept.logs[head] = { jobs, lines };
       changed = true;
     }

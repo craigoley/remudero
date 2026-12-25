@@ -9,10 +9,10 @@ import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
 
 const NOW = Date.UTC(2026, 11, 25, 12);
 const FILE = "src/lib/reader.ts";
-const SOURCE = `import { remove } from "./remover.js";
+const SOURCE = `import { rmSync } from "node:fs";
 export function clean(value: string): string {
   try {
-    remove(value);
+    rmSync(value);
   } catch (error) {
     return "failed";
   }
@@ -69,6 +69,12 @@ test("W1-T18831 criterion 1: one failed GitHub read leaves only its own head unk
   assert.deepEqual(logged.map(([step, extra]) => [step, extra?.head_sha]), [["fix-lane.evidence_unreadable", head(2)]]);
   assert.match(String(logged[0]![1]!.reason), /loop-available budget/);
 
+  // An outage of the job logs alone counts as one too.
+  const logless = answering(t, heads);
+  logless.addRoute({ when: "actions/jobs/", stderr: "gh: Bad Gateway (HTTP 502)", exit: 1 });
+  await assert.rejects(() => pass(logless, rowsOf(...heads)), /HTTP 502/);
+  assert.equal(logless.calls().some(c => c.includes(checksOf(head(3)))), false, "the second unanswered head in a row ends the pass");
+
   // An answer on the second ask is an answer, and a source file that is gone is not asked twice.
   const other = answering(t, [head(4)]);
   other.addRoute({ when: `contents/${FILE}`, stderr: "gh: Not Found (HTTP 404)", exit: 1 });
@@ -91,6 +97,12 @@ test("W1-T18831 criterion 2: a finished head is never read from GitHub again, al
   // A torn file is a cache lost, not a failed pass.
   writeFileSync(join(shim.dir, FIX_LANE_EVIDENCE_FILE), "{");
   assert.equal((await pass(shim, rows)).unseamed, 4);
+
+  // Checks that passed when run again leave no failed job to name, and that is a finished answer too.
+  const rerun = answering(t, [head(6)]);
+  rerun.addRoute({ when: checksOf(head(6)), stdout: checks(head(6), "success").replace('"failure"', '"success"') });
+  assert.equal((await pass(rerun, rowsOf(head(6)))).calls.length, 1);
+  assert.deepEqual((await pass(rerun, rowsOf(head(6)))).calls, []);
 });
 
 test("W1-T18831 criterion 3: what is kept names finished jobs, holds no log text, and leaves with its ledger rows", async t => {
