@@ -248,6 +248,8 @@ export interface PrRef {
   headRefOid?: string;
   /** The PR's raw body text (W1-T2392), riding the SAME batched fetch. Omitted ⇒ title alone. */
   body?: string;
+  /** W1-T18934: `body` lacks part of the text, so a marker missing from it proves nothing. */
+  bodyCut?: true;
   /** W1-T15170: the author login off the SAME batched fetch (REST `user.login`). Omitted means unread, never human. */
   authorLogin?: string;
 }
@@ -5121,6 +5123,8 @@ export interface BatchedPr {
   /** The exact current head commit; see {@link PrRef.headRefOid}. */
   headRefOid?: string;
   body?: string;
+  /** See {@link PrRef.bodyCut}. */
+  bodyCut?: true;
   /** GitHub's raw auto-merge field (W1-T155): absent when not armed, an object when it is. Carried verbatim,
    *  never pre-reduced, so the gateway applies the SAME null test `ghGateway` and run-task.ts already use. */
   autoMergeRequest?: unknown;
@@ -5910,6 +5914,7 @@ export function buildBatchedGithub(
     headRefName: p.headRefName,
     ...(p.headRefOid ? { headRefOid: p.headRefOid } : {}),
     body: p.body,
+    ...(p.bodyCut ? { bodyCut: p.bodyCut } : {}),
     ...(typeof p.authorLogin === "string" ? { authorLogin: p.authorLogin } : {}),
   });
   const mergedBatches = new WeakMap<readonly PrRef[], Index>();

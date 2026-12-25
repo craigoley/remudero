@@ -58,7 +58,7 @@ import { createProofCache, ProofCacheUnavailableError, type ProofCache, type Pro
 import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, proofCpuLine, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type ProofCpuAdmissionPorts, type ProofCpuLine, type TestSlotLease } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
-import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
+import { dependencySeedRootChoice, primeRefusalReceipt, privateCopyIdentity, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
 import { filledCompiledSourceStore, withCompiledSources } from "./compiled-source-store.js";
 import { configPath } from "./config.js";
 import { noteReviewLaneChild } from "./review-lane-children.js";
@@ -3732,14 +3732,15 @@ export function refreshProofToolchain(
   }
 }
 
-/** W1-T17820: what identifies the shared install a proof run loads from, when {@link refreshProofToolchain} would leave it
- *  alone: a borrowed dependency generation, or an install whose marker matches its own lockfile. Undefined when a refresh
- *  could change the install, or when that cannot be told. */
+/** W1-T17820: what identifies the install a proof run loads from, when a refresh would bring nothing new: a borrowed
+ *  dependency generation, an install whose marker matches its own lockfile, or (W1-T18891) the checkout's own intact copy of a
+ *  generation, which is what a review's checkout holds. Undefined when a refresh could change the packages, or when that
+ *  cannot be told. */
 function settledToolchain(cwd: string): string | undefined {
   if (!reviewerOwnedCheckouts.has(resolve(cwd))) return undefined;
   try {
     const link = join(cwd, "node_modules");
-    if (!lstatSync(link).isSymbolicLink()) return undefined;
+    if (!lstatSync(link).isSymbolicLink()) return privateCopyIdentity(cwd);
     const modules = realpathSync(link), root = dirname(modules);
     const identity = `${modules}\0${statSync(modules).ino}`;
     if (existsSync(join(root, "ready.json"))) return identity;
@@ -14252,6 +14253,20 @@ export function reviewOwnerOrphaned(
   return !(opts.isPidAlive ?? defaultIsPidAlive)(claim.ownerPid);
 }
 
+/** W1-T15805 (invariant ended-owner-is-head-scoped): whether `runId` ended its review of `headSha` with a throw, read from
+ *  its own `review.run_threw` row (W1-T15804). The row must name this run and this head; where it carries a PR url or an
+ *  input digest, and the caller names one, they must agree, as for the claim's other settling rows. Another run's row, or
+ *  the same run's row at another head, releases nothing. Reads no GitHub state. */
+export function reviewRunThrew(
+  lines: ReadonlyArray<Record<string, unknown>>, runId: string, headSha: string,
+  scope: { prUrl?: string; reviewInputDigest?: string } = {},
+): boolean {
+  return lines.some((line) => line.step === "review.run_threw" && line.run_id === runId && line.head_sha === headSha &&
+    (scope.prUrl === undefined || line.pr_url === undefined || line.pr_url === scope.prUrl) &&
+    (scope.reviewInputDigest === undefined || line.review_input_digest === undefined ||
+      line.review_input_digest === scope.reviewInputDigest));
+}
+
 /** W1-T15030: the run that took `runId`'s claim at `headSha` over after that run's own newest claim, or undefined while
  *  `runId` still holds it. */
 export function reviewClaimTakenOverBy(
@@ -16497,6 +16512,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   let ownerProvenDead = false;
   let ownerOrphaned = false;
   let ownerEnded = false;
+  let ownerThrew = false;
   let claimHoldsMs = REVIEW_LOCK_TTL_MS;
   let liveStatus: { state?: string; description?: string } = {};
   const assessOwner = opts.assessPendingOwner ??
@@ -16532,7 +16548,10 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     const ageMs = Number.isNaN(claimedAtMs) ? undefined : (opts.clock ?? systemClock).now() - claimedAtMs;
     // Fail toward holding: an unreadable age counts as fresh (else two reviewers). Past TTL a fresh beat still
     // holds; only a dead owner releases.
-    ownerProvenDead = ageMs !== undefined && assessOwner(priorPending) === "dead";
+    // W1-T15805: a run that wrote its own ending row (it threw after claiming) is as gone as a dead pid, however young.
+    ownerThrew = ageMs !== undefined && priorPending.runId !== opts.runId &&
+      reviewRunThrew(lines, priorPending.runId, opts.sha, { prUrl: opts.prUrl, reviewInputDigest: opts.reviewInputDigest });
+    ownerProvenDead = ageMs !== undefined && (ownerThrew || assessOwner(priorPending) === "dead");
     // W1-T15030: a young claim whose run is orphaned holds nothing either.
     ownerOrphaned = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && priorPending.runId !== opts.runId &&
       reviewOwnerOrphaned(priorPending.runId, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
@@ -16579,7 +16598,11 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
         const foreignPending = foreignLine && pendingReviewStatusRecord(foreignLine);
         // W1-T18701: a claim with no row here comes from another machine, which renews it while its review runs.
         claimHoldsMs = reviewClaimUnseenHere(status.description, foreignRun, lines) ? UNSEEN_REVIEW_CLAIM_SILENCE_MS : REVIEW_LOCK_TTL_MS;
-        ownerProvenDead = Number.isFinite(ageMs) && foreignPending !== undefined && assessOwner(foreignPending) === "dead";
+        // W1-T15805: the writer's own ending row releases it too, whether or not its claim row is read here.
+        ownerThrew = Number.isFinite(ageMs) &&
+          reviewRunThrew(lines, foreignRun, opts.sha, { prUrl: opts.prUrl, reviewInputDigest: opts.reviewInputDigest });
+        ownerProvenDead = Number.isFinite(ageMs) &&
+          (ownerThrew || foreignPending !== undefined && assessOwner(foreignPending) === "dead");
         // W1-T17255: the owner's own status saying its review ended releases the claim on any machine, as an orphaned
         // owner does; the owner's row, which only its own machine holds, is not needed. A fresh beat still holds below.
         ownerEnded = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead &&
@@ -16614,6 +16637,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   const description = (
     takenOverFrom && beatRelease
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: ${reviewClaimBeatText(beatRelease)}`
+      : takenOverFrom && ownerThrew
+      ? `pending (owned by run ${opts.runId}) — re-review of run ${takenOverFrom.runId}, whose run ended with a throw`
       : takenOverFrom && ownerProvenDead
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: owner proven dead`
       : takenOverFrom && ownerEnded

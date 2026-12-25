@@ -11,10 +11,13 @@ import { test } from "node:test";
 import { deserialize } from "node:v8";
 import { gunzipSync } from "node:zlib";
 import {
+  BOARD_ROW_PASSING_READS,
   BOARD_ROW_PROBE_FIELDS,
   BOARD_ROW_RETENTION,
+  boardRowFields,
   canonicalProjection,
   createBoardProjection,
+  readerRow,
   type BoardProjection,
   type BoardProjectionOptions,
   type BoardRetentionRule,
@@ -23,8 +26,9 @@ import {
 import { BOARD_RESUME_SAVE_ROWS } from "#src/lib/board-resume.js";
 import type { Clock } from "#src/lib/clock.js";
 import type { FeedbackEntry } from "#src/lib/feedback.js";
+import { DECISION_RELEVANT_LEDGER_STEPS, MODEL_ATTRIBUTION_LEDGER_STEPS, RENDER_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "#src/lib/ledger-carry.js";
-import { createLedgerProjector, openProjectorReadModel, type LedgerProjector } from "#src/lib/ledger-projector.js";
+import { createLedgerProjector, isFactStep, openProjectorReadModel, type LedgerProjector } from "#src/lib/ledger-projector.js";
 import { createNowView, type NowViewContext, type NowViewData, type NowViewOptions } from "#src/lib/now-view.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import { acquireLease, type ReadModelDb, type ReadModelLease } from "#src/lib/read-model-db.js";
@@ -36,7 +40,8 @@ type TestCtx = { after: (fn: () => void) => void };
 
 /** Sunday 23:50 UTC: ten minutes before both a UTC day and an ISO week end. */
 const NOW0 = Date.parse("2026-10-11T23:50:00.000Z");
-const DAY = 24 * 60 * 60_000;
+const HOUR = 60 * 60_000;
+const DAY = 24 * HOUR;
 const IDS = ["W1-T1", "W1-T2", "W1-T3", "W1-T4", "W1-T5", "W1-T6", "W1-T7"];
 const task = (id: string): Task => ({ id, title: `task ${id}`, repo: "remudero", depends_on: [], type: "implement", risk: "medium", verify: "auto", status: "queued", attempts: 0 });
 const PLAN: Plan = { tasks: IDS.map(task), byId: new Map(IDS.map((id) => [id, task(id)])) };
@@ -346,12 +351,16 @@ test("W1-T9436: superseding rows leave the board projection holding one entry pe
   drain(kept);
   drain(every);
   const before = [kept.size().rows, every.size().rows];
+  const placeholders = (): number => kept.rows().filter((r) => r.step === "read_model.run_activity" && r.task_id === "W1-T1").length;
+  assert.equal(placeholders(), 1, "control: W1-T1's newest change is still its run's placeholder");
   w.set(NOW0 + 2_000);
   w.append(Array.from({ length: 10 }, (_, n) => sweep(NOW0 + 2_000 + n, n === 5 ? "blocked-fixable" : n > 5 ? "blocked-fixable" : "waiting")));
   drain(kept);
   drain(every);
   assert.equal(every.size().rows, before[1]! + 10, "control: the reference arm grows by the ten appended rows");
-  assert.equal(kept.size().rows, before[0], "entries track keys, not history");
+  // The PR's new change is now W1-T1's newest change, so the placeholder that held that key goes (W1-T18931).
+  assert.equal(placeholders(), 0);
+  assert.equal(kept.size().rows, before[0]! - 1, "entries track keys, not history");
   assert.equal(kept.rows().length - 1, kept.size().rows, "rows() returns the rows the projection holds, less its sentinel");
   const held = kept.rows().filter((r) => r.step === "sweep.disposed" && r.pr_number === 11);
   assert.ok(held.length <= 3, `PR #11 holds its newest row and its newest change: ${held.length}`);
@@ -360,18 +369,20 @@ test("W1-T9436: superseding rows leave the board projection holding one entry pe
 
 const canonicalProjections = (board: BoardProjection): Record<string, string> => Object.fromEntries([...board.projections()].map(([id, p]) => [id, canonicalProjection(p)]).sort());
 
-/** The (step, field) reads the now view made of rows holding that field, outside the derive. */
-function recordingProxy(reads: Set<string>): (rows: ReadonlyArray<Row>) => ReadonlyArray<Row> {
+/** The (step, field) reads the now view made outside the derive: of rows holding that field, or with `absent` of any
+ *  row, which then answers a field it lacks with that value, so a reader goes on to the next field it reads. */
+function recordingProxy(reads: Set<string>, absent?: { value: unknown }): (rows: ReadonlyArray<Row>) => ReadonlyArray<Row> {
   return (rows) => rows.map((row) => new Proxy(row, {
     get(target, prop, receiver) {
-      if (typeof prop === "string" && prop !== "step" && Object.hasOwn(target, prop) && typeof target.step === "string") reads.add(`${target.step}\u0000${prop}`);
+      if (typeof prop === "string" && prop !== "step" && (absent || Object.hasOwn(target, prop)) && typeof target.step === "string") reads.add(`${target.step}\u0000${prop}`);
+      if (absent && typeof prop === "string" && !Object.hasOwn(target, prop)) return absent.value;
       return Reflect.get(target, prop, receiver) as unknown;
     },
   }));
 }
 
 /** The reads no rule covers: a rule covers a step it names (or every step) and a field it declares. */
-function uncovered(reads: Set<string>, rules: readonly BoardRetentionRule[]): string[] {
+function uncovered(reads: Set<string>, rules: ReadonlyArray<Pick<BoardRetentionRule, "steps" | "fields">>): string[] {
   return [...reads].filter((read) => {
     const [step, field] = read.split("\u0000") as [string, string];
     if (BOARD_ROW_PROBE_FIELDS.has(field)) return false;
@@ -760,4 +771,66 @@ test("W1-T18574 criterion 4: a running board saves again only after many rows or
   assert.equal(saves(), 2, "asked, it saves");
   next.board.save();
   assert.equal(saves(), 2, "asked again with nothing new, it writes nothing");
+});
+
+test("W1-T18931 criterion 1: a kept row holds its readers' fields only, and the week's rules hold no run placeholder", (t) => {
+  const w = world(t);
+  // Two runs of one task that no reader's newest row needs: only their placeholders speak for them this week.
+  const quiet = (n: number): Row[] => [
+    { ts: at(NOW0 - 3 * HOUR + n), host: "h1", step: "run.start", task_id: "W1-T9", run_id: `quiet-${n}`, type: "fix" },
+    { ts: at(NOW0 - 2 * HOUR + n), host: "h1", step: "gate.checked", task_id: "W1-T9", run_id: `quiet-${n}` },
+  ];
+  w.append([...quiet(1), ...quiet(2), ...quiet(3),
+    { ts: at(NOW0 - 2_000), host: "h1", step: "worker.activity", task_id: "W1-T9", run_id: "quiet-1", event_kind: "working", provider: "anthropic", requested_model: "sonnet", served_model: "sonnet" },
+    { ts: at(NOW0 - 1_000), host: "h1", step: "fix.done", task_id: "W1-T9", run_id: "quiet-3", cost_usd: 0.01, num_turns: 1, execution_evidence: { log: "x".repeat(5_000) }, sdk_init_summary: ["a"] }]);
+  const board = w.board();
+  const every = w.board({ keepEveryRow: true });
+  drain(board);
+  drain(every);
+  const done = (rows: ReadonlyArray<Row>): Row => rows.find((r) => r.step === "fix.done" && r.run_id === "quiet-3")!;
+  assert.ok("execution_evidence" in done(every.rows()), "control: the ledger row holds the payload");
+  assert.deepEqual(done(board.rows()), { ts: at(NOW0 - 1_000), step: "fix.done", task_id: "W1-T9", run_id: "quiet-3", cost_usd: 0.01, num_turns: 1 });
+  for (const row of board.rows()) {
+    const fields = boardRowFields(row.step);
+    assert.deepEqual(Object.keys(row).filter((key) => !fields.has(key)), [], `${String(row.step)} keeps only declared fields`);
+  }
+  const worker = (rows: ReadonlyArray<Row>): Row | undefined => rows.find((r) => r.step === "read_model.run_worker" && r.run_id === "quiet-1");
+  assert.ok("provider" in worker(every.rows())!, "control: a worker's stand-in carries fields that no reader of a kept row takes");
+  assert.deepEqual(worker(board.rows()), { ts: at(NOW0 - 2_000), step: "read_model.run_worker", task_id: "W1-T9", run_id: "quiet-1" });
+  const placeholders = (rows: ReadonlyArray<Row>): number => rows.filter((r) => r.step === "read_model.run_activity" && String(r.run_id).startsWith("quiet-")).length;
+  assert.ok(placeholders(every.rows()) >= 2, `control: the store has placeholders of the quiet runs (${placeholders(every.rows())})`);
+  assert.equal(placeholders(board.rows()), 0);
+});
+
+test("W1-T18931 criterion 2: a reader of a kept row's field that no rule declares is named, for every step the fact store keeps", (t) => {
+  // Every step the fact store keeps by name, and the ones a declaration names besides.
+  const steps = [...new Set([...DECISION_RELEVANT_LEDGER_STEPS, ...RENDER_RELEVANT_LEDGER_STEPS, ...MODEL_ATTRIBUTION_LEDGER_STEPS,
+    ...[...BOARD_ROW_RETENTION, ...BOARD_ROW_PASSING_READS].flatMap((read) => (read.steps === "*" ? [] : [...read.steps]))])].filter(isFactStep);
+  assert.ok(steps.length > 30 && ["triage.start", "sweep.disposed"].every((step) => steps.includes(step)), `control: the store's steps were found (${steps.length})`);
+  const w = world(t);
+  // The queue's reader looks at a review's fields only while a fix waits on it, so that row comes before each step's own.
+  w.append(steps.flatMap((step) => ["sweep.fix_deferred_review_in_flight", step]).map((step, n) => ({ ts: at(NOW0 - 60_000 + n), host: "h1", step, task_id: "W1-T1", run_id: "r1b", pr_number: 11 })));
+  const reads = new Set<string>();
+  for (const value of [undefined, "h1b", 11]) built(w, w.view({ boardOptions: { keepEveryRow: true }, wrapBoardRows: recordingProxy(reads, { value }) }));
+  assert.ok(reads.has("escalation.issue_opened\u0000class"), "control: a field is seen although the row lacks it");
+  assert.ok([...reads].some((read) => read.startsWith("read_model.run_worker\u0000")), "control: a worker's stand-in is read too");
+  const declared = [...BOARD_ROW_RETENTION, ...BOARD_ROW_PASSING_READS];
+  assert.deepEqual(uncovered(reads, declared), []);
+  const without = declared.map((rule) => ({ ...rule, fields: rule.fields.filter((field) => field !== "class") }));
+  assert.deepEqual(uncovered(reads, without), ["escalation.issue_opened.class", "primary_shadow.issue_published.class"], "a field that no rule declares any more is named");
+});
+
+test("W1-T18931: every rule names a kept row by the key it gives the whole ledger row", () => {
+  let asked = 0;
+  for (const row of [...history(), ...appended(NOW0), ...nextDay(NOW0)]) {
+    const cut = readerRow(row);
+    for (const rule of BOARD_ROW_RETENTION) {
+      if (rule.steps !== "*" && !rule.steps.includes(row.step as string)) continue;
+      const facts = { standIn: false, repeat: false };
+      const key = rule.key(row, facts);
+      if (key !== undefined) asked++;
+      assert.equal(rule.key(cut, facts), key, `${rule.reader}: ${JSON.stringify(row)}`);
+    }
+  }
+  assert.ok(asked > 100, `control: the rules hold rows of the fixture (${asked})`);
 });

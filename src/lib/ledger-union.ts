@@ -73,6 +73,11 @@ export function createSizedMemo<K, V>(measure: (key: K, value: V) => MemoSize = 
       bytes += size.approx_bytes;
     },
     delete: remove,
+    clear(): void {
+      stored.clear();
+      entries = 0;
+      bytes = 0;
+    },
     keys: () => stored.keys(),
     size: (): MemoSize => ({ entries, approx_bytes: bytes }),
   };
@@ -1639,6 +1644,9 @@ export interface LedgerRotationMemo {
   retention: () => { archives: number; rows: number; tornRows: number; failedArchives: number;
     digestHits?: number; digestMisses?: number; digestOutcomes?: Record<string, number>; digestErrors?: Record<string, string> };
   reportRetention: (stateDir: string, instance?: string, log?: MemoRetentionLog) => void;
+  /** Drops the kept rows if a digest on disk can give them back and no load is running. Returns the milliseconds this memo
+   *  spent loading since it was last dropped, or undefined when it keeps its rows. */
+  forget: () => number | undefined;
 }
 
 type MemoRetentionLog = (step: string, extra: Record<string, unknown>) => void;
@@ -1660,13 +1668,16 @@ type MemoEntry = { key: string; read?: LedgerRotationRecords; bytes?: number };
  * row without its owner registering it. A memo built with no `holder` is named by the file that built it.
  */
 export type LedgerMemoKind = "rotation-memo" | "incremental-union" | "union-read";
-interface LedgerMemoBookEntry { name: string; kind: LedgerMemoKind; ref: WeakRef<object>; measure: (target: object) => MemoSize }
+interface LedgerMemoBookEntry { name: string; kind: LedgerMemoKind; ref: WeakRef<object>; measure: (target: object) => MemoSize;
+  forget?: (target: object) => number | undefined }
 const ledgerMemoBook = new Set<LedgerMemoBookEntry>();
 const ledgerMemoFinalizer = new FinalizationRegistry<LedgerMemoBookEntry>((entry) => ledgerMemoBook.delete(entry));
 
-function enterLedgerMemoBook<T extends object>(name: string, kind: LedgerMemoKind, target: T, measure: (target: T) => MemoSize): void {
-  // `measure` takes the target, never closes over it: the book must not keep a dropped memo alive.
-  const entry: LedgerMemoBookEntry = { name, kind, ref: new WeakRef(target), measure: measure as (target: object) => MemoSize };
+function enterLedgerMemoBook<T extends object>(name: string, kind: LedgerMemoKind, target: T, measure: (target: T) => MemoSize,
+  forget?: (target: T) => number | undefined): void {
+  // `measure` and `forget` take the target, never close over it: the book must not keep a dropped memo alive.
+  const entry: LedgerMemoBookEntry = { name, kind, ref: new WeakRef(target), measure: measure as (target: object) => MemoSize,
+    forget: forget as ((target: object) => number | undefined) | undefined };
   ledgerMemoBook.add(entry);
   ledgerMemoFinalizer.register(target, entry);
 }
@@ -1675,6 +1686,7 @@ function enterLedgerMemoBook<T extends object>(name: string, kind: LedgerMemoKin
 // constructor's closure context, which holds the memo itself, and the book would then keep every memo alive.
 const measureRotationMemo = (memo: LedgerRotationMemo): MemoSize => ({ entries: memo.retention().rows, approx_bytes: memo.approxBytes() });
 const measureIncrementalUnion = (union: { size(): MemoSize }): MemoSize => union.size();
+const forgetLedgerMemo = (memo: { forget(): number | undefined }): number | undefined => memo.forget();
 const unionReadBytes = new WeakMap<readonly string[], { bytes: number }>();
 const measureUnionRead = (lines: readonly string[]): MemoSize => ({ entries: lines.length, approx_bytes: unionReadBytes.get(lines)?.bytes ?? 0 });
 
@@ -1728,6 +1740,21 @@ export function ledgerMemoHolders(): LedgerMemoHolderReading[] {
     byName.set(key, prior);
   }
   return [...byName.values()];
+}
+
+/** W1-T18930: every live ledger memo that a digest on disk can rebuild lets go of its rows. A raw-line read belongs to its
+ *  caller, and a memo without a digest would unpack every archive again, so both stay. `load_ms` is wall time, on and off
+ *  the event loop; loads that run side by side are each counted in full. */
+export function forgetLedgerMemos(): { name: string; approx_bytes: number; load_ms: number }[] {
+  const forgotten: { name: string; approx_bytes: number; load_ms: number }[] = [];
+  for (const entry of ledgerMemoBook) {
+    const target = entry.ref.deref();
+    if (target === undefined || entry.forget === undefined) continue;
+    const { approx_bytes } = entry.measure(target);
+    const load_ms = entry.forget(target);
+    if (load_ms !== undefined && (approx_bytes > 0 || load_ms > 0)) forgotten.push({ name: entry.name, approx_bytes, load_ms });
+  }
+  return forgotten;
 }
 
 /** W1-T18675: a digest text this long is stored packed. OBSERVED 2026-12-24: files this large held 96.8% of a 7.3 GiB store. */
@@ -1790,31 +1817,35 @@ let digestCodecWorker: Worker | undefined;
 let digestCodecId = 0;
 const digestCodecPending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
 
+/** Starts the codec thread. On its own, because the thread's listeners live as long as it does and keep the scope they were
+ *  made in: made beside a request, they kept the first one's rows until the process ended (OBSERVED 2026-12-25, W1-T18925). */
+function startDigestCodecWorker(): Worker {
+  const spawned = new Worker(new URL(import.meta.url), {
+    // A literal, not threadName(): this module is in the baked supervisor's closure, and thread-names.ts is not.
+    // The census in serve-names-every-worker-thread-and-reads-every-os-thread.test.ts holds it to THREAD_NAMES.
+    name: "rmd-ledger-dgst", execArgv: ["--import", "tsx"], workerData: { kind: ROTATION_DIGEST_CODEC },
+  });
+  const failed = (error: Error): void => {
+    if (digestCodecWorker !== spawned) return;
+    digestCodecWorker = undefined;
+    for (const pending of digestCodecPending.values()) pending.reject(error);
+    digestCodecPending.clear();
+  };
+  spawned.on("message", (reply: DigestCodecReply) => {
+    const pending = digestCodecPending.get(reply.id)!;
+    digestCodecPending.delete(reply.id);
+    if (digestCodecPending.size === 0) spawned.unref();
+    if (reply.error) pending.reject(Object.assign(new Error("rotation digest codec failed"), { name: reply.error }));
+    else pending.resolve(reply.value);
+  });
+  spawned.on("error", failed);
+  spawned.on("exit", (code) => failed(new Error(`rotation digest codec exited: ${code}`)));
+  return spawned;
+}
+
 function rotationDigestCodec<T>(operation: DigestCodecRequest["operation"], value: unknown): Promise<T> {
   return new Promise((resolve, reject) => {
-    if (!digestCodecWorker) {
-      const spawned = new Worker(new URL(import.meta.url), {
-        // A literal, not threadName(): this module is in the baked supervisor's closure, and thread-names.ts is not.
-        // The census in serve-names-every-worker-thread-and-reads-every-os-thread.test.ts holds it to THREAD_NAMES.
-        name: "rmd-ledger-dgst", execArgv: ["--import", "tsx"], workerData: { kind: ROTATION_DIGEST_CODEC },
-      });
-      digestCodecWorker = spawned;
-      const failed = (error: Error): void => {
-        if (digestCodecWorker !== spawned) return;
-        digestCodecWorker = undefined;
-        for (const pending of digestCodecPending.values()) pending.reject(error);
-        digestCodecPending.clear();
-      };
-      spawned.on("message", (reply: DigestCodecReply) => {
-        const pending = digestCodecPending.get(reply.id)!;
-        digestCodecPending.delete(reply.id);
-        if (digestCodecPending.size === 0) spawned.unref();
-        if (reply.error) pending.reject(Object.assign(new Error("rotation digest codec failed"), { name: reply.error }));
-        else pending.resolve(reply.value);
-      });
-      spawned.on("error", failed);
-      spawned.on("exit", (code) => failed(new Error(`rotation digest codec exited: ${code}`)));
-    }
+    digestCodecWorker ??= startDigestCodecWorker();
     const id = ++digestCodecId;
     const target = digestCodecWorker;
     digestCodecPending.set(id, { resolve: (result) => resolve(result as T), reject });
@@ -1901,6 +1932,8 @@ export function createLedgerRotationMemo(
   const loading = new Map<string, Promise<void>>();
   const reported = new Map<string, string>();
   let digestHits = 0, digestMisses = 0;
+  let activeLoads = 0;
+  let loadMs = 0;
   const digestOutcomes: Record<string, number> = {};
   const digestErrors: Record<string, string> = {};
   const digestStateDirs = new Set<string>();
@@ -2115,15 +2148,29 @@ export function createLedgerRotationMemo(
       return { archives: memo.size, rows, tornRows, failedArchives,
         ...(io.durableDigest ? { digestHits, digestMisses, digestOutcomes: { ...digestOutcomes }, digestErrors: { ...digestErrors } } : {}) };
     },
+    forget: () => {
+      if (!io.durableDigest || activeLoads > 0) return undefined;
+      memo = new Map();
+      const spent = loadMs;
+      loadMs = 0;
+      return spent;
+    },
     load: async (entries) => {
-      if (io.durableDigest) {
-        for (const entry of entries) digestStateDirs.add(dirname(entry.path));
-        for (const stateDir of digestStateDirs) await pruneDigests(stateDir);
-      }
-      for (const entry of entries) {
-        const pending = loading.get(entry.path) ?? loadOne(entry).finally(() => loading.delete(entry.path));
-        loading.set(entry.path, pending);
-        await pending;
+      const started = performance.now();
+      activeLoads++;
+      try {
+        if (io.durableDigest) {
+          for (const entry of entries) digestStateDirs.add(dirname(entry.path));
+          for (const stateDir of digestStateDirs) await pruneDigests(stateDir);
+        }
+        for (const entry of entries) {
+          const pending = loading.get(entry.path) ?? loadOne(entry).finally(() => loading.delete(entry.path));
+          loading.set(entry.path, pending);
+          await pending;
+        }
+      } finally {
+        activeLoads--;
+        loadMs += performance.now() - started;
       }
     },
     pass: (passOpts = {}) => {
@@ -2169,7 +2216,7 @@ export function createLedgerRotationMemo(
       };
     },
   };
-  enterLedgerMemoBook(memoName, "rotation-memo", result, measureRotationMemo);
+  enterLedgerMemoBook(memoName, "rotation-memo", result, measureRotationMemo, forgetLedgerMemo);
   return result;
 }
 
@@ -2613,6 +2660,9 @@ export interface IncrementalLedgerUnionHandle {
    *  rather than reading its digest. Seeds the next call does not consume are dropped. */
   seed(path: string, key: string, read: LedgerRotationRecords): void;
   lastPass(): IncrementalUnionPass;
+  /** Drops every kept rotation, live tail and answer; the next call reads the digests again: each rotation it keeps by
+   *  key has one. Returns the milliseconds its reads, and its owner's loads for it, took since it was last dropped. */
+  forget(): number;
 }
 
 /** Bytes before the live file's read watermark that must still match before only its tail is read. */
@@ -2679,7 +2729,10 @@ export function incrementalLedgerDigestVersion(version: string, steps: readonly 
 export function createIncrementalLedgerUnion(
   opts: { holder: string; reducerVersion: string; rawPattern?: RegExp;
     project?: (row: Record<string, unknown>) => Record<string, unknown>; strictFileIdentity?: boolean;
-    verifyRotationContents?: boolean },
+    verifyRotationContents?: boolean;
+    /** Runs as the union forgets, so that an owner that tracks what the union holds starts over with it. Returns the
+     *  milliseconds the owner spent loading for the union since the last time. */
+    onForget?: () => number },
   baseFs: LedgerGrepFsDeps = realLedgerFs,
 ): ((stateDir: string, readOpts?: IncrementalUnionReadOptions) => LedgerUnionRecordRead) & IncrementalLedgerUnionHandle {
   // W1-T9710: every byte a pass reads, digests and inline rotations included, is counted for `lastPass`.
@@ -2711,12 +2764,15 @@ export function createIncrementalLedgerUnion(
   });
   const project = opts.project ?? ((row: Record<string, unknown>) => row);
   const projectLine = opts.rawPattern === undefined ? undefined : ledgerRawLineProjection(project);
+  let loadMs = 0;
   const reader = (stateDir: string, readOpts: IncrementalUnionReadOptions = {}): LedgerUnionRecordRead => {
     pass = { readBytes: 0, parsedLines: 0, seededRotations: 0 };
+    const started = performance.now();
     try {
       return readOnce(stateDir, readOpts);
     } finally {
       seeds.clear();
+      loadMs += performance.now() - started;
     }
   };
   const readOnce = (stateDir: string, readOpts: IncrementalUnionReadOptions): LedgerUnionRecordRead => {
@@ -2933,8 +2989,14 @@ export function createIncrementalLedgerUnion(
     size: states.size,
     seed: (path: string, key: string, read: LedgerRotationRecords): void => void seeds.set(path, { key, read }),
     lastPass: (): IncrementalUnionPass => ({ ...pass }),
+    forget: (): number => {
+      states.clear();
+      const spent = loadMs + (opts.onForget?.() ?? 0);
+      loadMs = 0;
+      return spent;
+    },
   });
-  enterLedgerMemoBook(opts.holder, "incremental-union", sized, measureIncrementalUnion);
+  enterLedgerMemoBook(opts.holder, "incremental-union", sized, measureIncrementalUnion, forgetLedgerMemo);
   return sized;
 }
 

@@ -80,3 +80,31 @@ test("a non-quota REST failure stays visible and does not invoke GraphQL", async
     assert.match(String(failures()[0]?.error), /HTTP 404 listing issues/);
   });
 });
+
+// The production error text, as the daemon's ledger rows carry it.
+const socketClosed = "Command failed: gh api repos/o/r/issues?labels=needs-human\ngh: in-process read failed to reach GitHub: UND_ERR_SOCKET other side closed\n";
+
+test("W1-T18730: sweep.escalation_reconcile.list_failed no longer recurs", async (t) => {
+  const { run, failures } = fixture(t, 10_000);
+  const rest = JSON.stringify([{ number: 17, html_url: issue.url, body: issue.body, title: "t", labels: [] }]);
+  for (const stderr of ["gh: in-process read failed to reach GitHub: EPIPE write EPIPE", "gh: No server is currently available (HTTP 503)"]) {
+    await withGhShim([{ when: "issues?labels=", stderr, exit: 1 }], async (shim) => {
+      // The first listing fails; GitHub answers the next one.
+      const pending = run();
+      while (!shim.events().some((e) => e.phase === "end")) await new Promise((resume) => setTimeout(resume, 10));
+      shim.addRoute({ when: "issues?labels=", stdout: rest });
+      assert.deepEqual((await pending).map((c) => c.issueUrl), [issue.url]);
+      assert.deepEqual(failures(), []);
+    });
+  }
+});
+
+test("W1-T18730: the symptom is still recorded when its failure occurs", async (t) => {
+  const { run, failures } = fixture(t, 10_000);
+  await withGhShim([{ when: "issues?labels=", stderr: socketClosed, exit: 1 }], async (shim) => {
+    assert.deepEqual(await run(), []);
+    assert.equal(shim.calls().length, 3, "the retry is bounded");
+    assert.equal(failures().length, 1);
+    assert.match(String(failures()[0]?.error), /UND_ERR_SOCKET other side closed/);
+  });
+});
