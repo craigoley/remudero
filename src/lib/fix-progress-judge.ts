@@ -871,12 +871,23 @@ export async function judgeFixProgress(input: FixProgressInput, judge?: FixProgr
 export interface FixProgressWitness {
   reviewInputDigest?: string;
   contractRevision?: string | null;
+  /** W1-T11146: the pull request's head now, read only when the judge is about to be asked. Undefined, or a failed read, asks as before. */
+  readLiveHead?: () => Promise<string | undefined>;
 }
 
 /** W1-T11146: `not_yet` when the facts were read at a head the pull request has left, else undefined. PURE. */
 export function progressNotYet(input: FixProgressInput): FixProgressNotYet | undefined {
   return input.liveHeadSha === undefined ? undefined
     : { verdict: "not_yet", reason: `facts read at ${input.headSha}, head is ${input.liveHeadSha}` };
+}
+
+/** W1-T11146: {@link progressNotYet} against a head read now, for a caller about to ask the judge. A read that fails or is not wired
+ *  moves nothing, so the judge is asked as before. */
+export async function progressHeadMoved(input: FixProgressInput, readLiveHead: FixProgressWitness["readLiveHead"]):
+  Promise<{ notYet: FixProgressNotYet; liveHeadSha: string } | undefined> {
+  const liveHeadSha = await Promise.resolve().then(() => readLiveHead?.()).catch((): undefined => undefined);
+  const notYet = liveHeadSha === undefined || liveHeadSha === input.headSha ? undefined : progressNotYet({ ...input, liveHeadSha });
+  return notYet && { notYet, liveHeadSha: liveHeadSha! };
 }
 
 /** W1-T9502: one lookup for automated repair callers, over their existing ledger snapshot. No TTL or store.
@@ -899,10 +910,12 @@ export async function resolveFixProgress(input: FixProgressInput, ledger: readon
   const inputKey = createHash("sha256").update(JSON.stringify({ input,
     reviewInputDigest: opts.reviewInputDigest, contractRevision: opts.contractRevision })).digest("hex");
   const witness = typeof opts.contractRevision === "string" ? { contract_revision: opts.contractRevision } : {};
-  const notYet = progressNotYet(input);
   // A caller that does not handle `not_yet` holds the round instead, as on any judgment it could not get.
-  if (notYet) return { decision: opts.mayDefer ? notYet : { verdict: "unavailable", reason: notYet.reason },
-    receipt: { step: "fix.progress_deferred", input_key: inputKey, live_head_sha: input.liveHeadSha, ...witness } };
+  const deferred = (notYet: FixProgressNotYet, liveHeadSha: string | undefined) => ({
+    decision: opts.mayDefer ? notYet : { verdict: "unavailable" as const, reason: notYet.reason },
+    receipt: { step: "fix.progress_deferred" as const, input_key: inputKey, live_head_sha: liveHeadSha, ...witness } });
+  const notYet = progressNotYet(input);
+  if (notYet) return deferred(notYet, input.liveHeadSha);
   const readable = Boolean(opts.reviewInputDigest?.trim()) && opts.contractRevision !== undefined &&
     (opts.contractRevision === null || opts.contractRevision.trim().length > 0);
   const newest = ledger.findLast(row => row.step === "fix.progress_judged" && row.pr_number === input.prNumber &&
@@ -915,7 +928,10 @@ export async function resolveFixProgress(input: FixProgressInput, ledger: readon
       return { decision, receipt: { step: "fix.progress_reused", input_key: inputKey, judged_at: newest.ts, ...witness } };
     }
   }
-  const decision = (opts.firstRound ? firstFixRoundVerdict(input) : undefined) ??
+  const first = opts.firstRound ? firstFixRoundVerdict(input) : undefined;
+  const moved = first === undefined && opts.judge !== undefined ? await progressHeadMoved(input, opts.readLiveHead) : undefined;
+  if (moved) return deferred(moved.notYet, moved.liveHeadSha);
+  const decision = first ??
     (opts.reask ? await judgeFixProgress(input, opts.judge, { reask: true })
       : opts.reaskThenHold ? await judgeFixProgress(input, opts.judge, { reaskThenHold: true }) as FixProgressResult
       : await judgeFixProgress(input, opts.judge));

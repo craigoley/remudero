@@ -17,7 +17,7 @@ import { instanceRegistryRuntimePresent, runtimeInstanceRegistryText, runtimeIns
   runtimeInstanceRegistryPrivateFile, runtimeInstanceRegistryDigest, type RegistryFileIO } from "./instance-registry-selection.js";
 import { parseInstanceRegistry } from "./instance-registry.js";
 import { selectedInstanceRegistryEnvPath } from "./instance-registry-selection.js";
-import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, resolveFixProgress, parseFixProgressVerdict, scopeEscalationStandDown, priorRoundHold, PRIOR_ROUND_HOLD_FIELD,
+import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, progressHeadMoved, resolveFixProgress, parseFixProgressVerdict, scopeEscalationStandDown, priorRoundHold, PRIOR_ROUND_HOLD_FIELD,
   scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, FIX_PROGRESS_REDESIGN_SITE, type PriorRoundFacts,
   type FixProgressWitness, type FixProgressHostedProofResult,
   type FixProgressInput, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict,
@@ -14102,7 +14102,8 @@ function postRefreshHeadReader(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLi
   return deps.readLiveState === undefined ? undefined : liveHeadShaFrom(deps.readLiveState);
 }
 
-/** W1-T16834 — the live head read a parked-PR close-and-rebuild makes for `pr` before it acts; none when neither seam is wired. */
+/** W1-T16834 — the live head read a parked-PR close-and-rebuild makes for `pr` before it acts; none when neither seam is wired.
+ *  W1-T11146: the progress judge's too, so no sweep site asks about a head the pull request has left. */
 function parkedPrLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveState">, pr: OpenPrView):
   { readLiveHead?: () => Promise<string | undefined> } {
   const read = postRefreshHeadReader(deps);
@@ -20543,6 +20544,7 @@ export interface FixDispatchHoldOptions {
   sweepPassMs?: number;
   fleetHold?: () => string | undefined;
   judge?: FixProgressJudge;
+  readLiveHead?: () => Promise<string | undefined>;
   record?: (row: Record<string, unknown> & { step: string }) => void;
   onProgress?: (progress: FixProgressResult) => void;
   /** W1-T13750: the stuck-state registry's probe for a cause it names (task catalog unreadable: ops-<outcome>). */
@@ -20704,7 +20706,7 @@ function* fixDispatchHoldAtHeadSteps(
       parkedReason: `fix dispatch cause: ${cause}`, signals: { noOpRounds: consecutive, identicalRedSets: consecutive,
         identicalDiffs: 0, oscillating: false, refusedRounds: consecutive, incompleteRounds: 0, reviewerOnlyFailurePersists: 0 } };
     const watched = watchWithheldFixProgressJudge(options.judge);
-    const judged = yield* step(() => resolveFixProgress(input, lines, { judge: watched.judge }));
+    const judged = yield* step(() => resolveFixProgress(input, lines, { judge: watched.judge, readLiveHead: options.readLiveHead }));
     progress = judged.decision;
     // W1-T14916: a judge a retired daemon withheld ruled nothing. Its receipt would stand in for a judgment at this
     // failure key, so the successor would never ask; with none written, the successor's next pass judges it.
@@ -29135,7 +29137,7 @@ async function runSweepPinned(
   };
   const progressWitness = (pr: OpenPrView): FixProgressWitness => ({ reviewInputDigest: pr.reviewInputDigest,
     contractRevision: pr.taskId === undefined || pr.taskId === "unfiled" || pr.taskId === `PR-${pr.prNumber}`
-      ? null : readWitnessContractRevision(pr.taskId) });
+      ? null : readWitnessContractRevision(pr.taskId), ...parkedPrLiveHead(deps, pr) });
   // W1-T14872: the pending claims' heartbeats, read once per pass off the loop (an injected ledger is read as given).
   const claimHeartbeats = await sweepClaimHeartbeats(openPrs, deps, ledgerLines, now);
   if (deps.repairAdmissionSurface !== "light") await readTaskHolds(openPrs, deps, ledgerLines);
@@ -29482,6 +29484,7 @@ async function runSweepPinned(
       ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}) };
     if (!deps.dryRun) {
       opts.judge = deps.fixProgressJudge;
+      opts.readLiveHead = parkedPrLiveHead(deps, pr).readLiveHead;
       opts.record = row => appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", ...row });
     }
     dispatchCauseHolds.set(pr.prNumber, await fixDispatchHoldAtHeadAsync(pr, ledgerLines, existsSync,
@@ -32993,7 +32996,13 @@ async function runSweepPinned(
           prNumber: pr.prNumber, headSha: pr.headSha, currentRed: proofDiscrimination.proofs.map(proof => `proof:${proof.proof}`),
           ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
         }) : undefined;
-        const action = deps.fixProgressJudge && cappedInput
+        const moved = cappedInput && pr.priorStrikes >= ceiling
+          ? await progressHeadMoved(cappedInput, parkedPrLiveHead(deps, pr).readLiveHead) : undefined;
+        if (moved) {
+          appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? `PR-${pr.prNumber}`, step: "fix.progress_deferred",
+            site: "capped-repair", pr_number: pr.prNumber, head_sha: pr.headSha, live_head_sha: moved.liveHeadSha, ...moved.notYet });
+        }
+        const action = moved ? { kind: "hold" as const, reason: moved.notYet.reason } : deps.fixProgressJudge && cappedInput
           ? await judgeCappedRepair({ bodyStrikes: pr.priorStrikes, planRepairStrikes }, ceiling, {
               planRepairCapable, judge: deps.fixProgressJudge,
               input: { ...cappedInput, remedyHistory: ledgerLines.filter(row => row.step === PLAN_REPAIR_DISPATCH_STEP && row.task_id === pr.taskId) },

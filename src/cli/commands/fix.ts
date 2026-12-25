@@ -4249,7 +4249,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     standInEscalates = true;
     try {
       const { decision, receipt } = await resolveFixProgress(input, persisted,
-        { judge: progressJudge, reviewInputDigest: progressReviewInputDigest, contractRevision: currentContractRevision });
+        { judge: progressJudge, reviewInputDigest: progressReviewInputDigest, contractRevision: currentContractRevision,
+          ...(judgeIsStandIn ? {} : { readLiveHead: async () => {
+            // The rung's own push moves the branch before a review names it: that is still the head these facts are about.
+            const live = await liveHeadForJudge();
+            return live === currentPrHeadSha ? input.headSha : live;
+          } }) });
       deps.log(receipt.step, { pr_number: prNumber, head_sha: review.headSha, site: "rung.parked",
         parked_reason: parkedReason, former_ceiling: input.formerCeiling,
         round_count: input.rounds.length, signals: input.signals, ...decision, ...receipt });
