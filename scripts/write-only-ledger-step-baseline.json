@@ -935,7 +935,6 @@
     "retry.exhausted",
     "retry.usage_limit",
     "review.capacity.selector_failed",
-    "review.in_process_reclaimed",
     "review.settled",
     "review_worktree.sweep.kept",
     "review_worktree.sweep.reclaimed",
