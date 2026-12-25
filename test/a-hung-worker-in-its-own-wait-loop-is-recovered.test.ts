@@ -868,3 +868,21 @@ test("W1-T9527: a dispatch spawn's default bound history is the process's one sl
   assert.equal(existsSync(digests), false, "the second spawn answered from the process's one reader, loading nothing");
   assert.equal(captured[1].historyCost?.().history_rotations_unseen, 0);
 });
+
+test("W1-T18925: a dispatch spawn passes a run child's collection to its watchdog, and none in the daemon", async (t) => {
+  const fixture = writeLedger([], {});
+  t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+  const captured: QuietWatchdogOptions[] = [];
+  const handle: QuietWatchdogHandle = { observer: () => {}, tick: async () => {}, start: () => () => {} };
+  let collections = 0;
+  const spawnFor = (collectAfterBound?: () => Promise<unknown>) => watchDispatchSpawn((async () => "raw") as never, {
+    enabled: true, taskId: "W1-T18925", runId: "r", ledgerPath: fixture.path, fallbackBoundMs: 60_000,
+    spawnArgs: { cwd: "/wt", settingsFile: "/wt/settings.json" } as never, task: { files: [], acceptance: [] } as never,
+    provider: () => "claude", log: () => {}, collectAfterBound,
+  }, { runWatchdog: ((options: QuietWatchdogOptions) => { captured.push(options); return handle; }) as never });
+  spawnFor(async () => { collections += 1; });
+  await captured[0].afterBound?.();
+  assert.equal(collections, 1);
+  spawnFor();
+  assert.equal(captured[1].afterBound, undefined);
+});
