@@ -26,7 +26,7 @@ import { buildControlledFieldTrialsRelease, deriveRegisteredEpoch, SITE_SECONDAR
   type ControlledReleaseResult, type LedgerEpochFacts } from "./field-trials-controlled-release.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { projectRepairCostContext, repairCostCells, repairCostsByPull, type RepairCostContext, type RepairCostReport } from "./repair-cost-evidence.js";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { buildModelFieldNoteCandidate, FIELD_NOTE_WINDOWS_VERSION, LEDGER_LINES_FULL_REASON, LEDGER_NOT_PROVIDED_REASON, parseFieldNoteWindows,
@@ -395,12 +395,15 @@ const monotonicSince = (start: number) => (): number => performance.now() - star
  *
  * W1-T16361: a rotation during the read can list an archive and remove it before it is opened. The read is retried once
  * from a fresh listing; only a source the retry also leaves unread is partial, and it names the archives it could not read.
+ *
+ * W1-T18979: compaction can merge an archive away during the retry too, and its rows are then in a file the retry did not
+ * list. So the read starts over as long as an unread archive is gone from the directory, for up to an hour in all.
  */
 export async function readFieldTrialsLedger(stateDir: string, nowMs = systemClock.now(),
   quarantine: ReadonlySet<string> = quarantinedLedgerFingerprints(),
   /** W1-T14837: time since the read began, so a row the daemon appended during a long read is not future-dated. */
   elapsedMs: () => number = monotonicSince(performance.now()),
-  /** W1-T16361: called after each attempt with its number (1 or 2) and result. */
+  /** W1-T16361: called after each attempt with its number and result. */
   onAttempt: (attempt: number, read: FieldTrialsLedgerRead) => void = () => {},
   attempt = 1,
   newSeen: () => Set<string> = () => new Set()): Promise<FieldTrialsLedgerRead> {
@@ -464,7 +467,16 @@ export async function readFieldTrialsLedger(stateDir: string, nowMs = systemCloc
     ...(unreadArchives.length > 0 ? { unreadArchives } : {}),
     ...(quarantined.length > 0 ? { quarantinedRows: quarantined.length, quarantinedFingerprints: quarantined } : {}) };
   onAttempt(attempt, read);
-  return unreadSources > 0 && attempt === 1 ? readFieldTrialsLedger(stateDir, nowMs, quarantine, elapsedMs, onAttempt, 2, newSeen) : read;
+  const again = unreadSources > 0 && (attempt === 1 || (elapsedMs() < MERGED_AWAY_WINDOW_MS && mergedAway(stateDir, unreadArchives)));
+  return again ? readFieldTrialsLedger(stateDir, nowMs, quarantine, elapsedMs, onAttempt, attempt + 1, newSeen) : read;
+}
+
+/** How long after its start a read may still start over. Past it the source is partial, so the field note waits a day. */
+const MERGED_AWAY_WINDOW_MS = 60 * 60_000;
+
+/** Whether an archive this read could not open is gone from the directory, which is what a merge leaves behind. */
+function mergedAway(stateDir: string, unreadArchives: readonly string[]): boolean {
+  return unreadArchives.some((name) => !existsSync(join(stateDir, name)));
 }
 
 export interface FieldTrialsSource {
