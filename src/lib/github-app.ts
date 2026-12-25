@@ -85,7 +85,7 @@ export interface RefreshOptions {
   env?: NodeJS.ProcessEnv;
   /** Injectable clock — defaults to `Date.now`. */
   now?: () => number;
-  /** Injectable fetch — defaults to the global `fetch`. */
+  /** Injectable fetch — defaults to the off-loop transport; a replaced global fetch is preserved. */
   fetchImpl?: typeof fetch;
   /** Injectable private-key reader — defaults to `readFileSync(path, "utf8")`. */
   readKey?: (path: string) => string;

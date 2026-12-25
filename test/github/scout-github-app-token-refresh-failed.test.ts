@@ -227,7 +227,11 @@ const busy = () => {
 busy();
 `);
   const { stdout } = await promisify(execFile)(process.execPath,
-    ["--import", "tsx", "--import", pathToFileURL(preload).href, main], { cwd: REPO_ROOT, timeout: 90_000 });
+    ["--import", "tsx", "--import", pathToFileURL(preload).href, main], {
+      cwd: REPO_ROOT,
+      timeout: 90_000,
+      env: { ...process.env, NODE_V8_COVERAGE: "" },
+    });
   return JSON.parse(stdout) as { result: { ok: boolean; reason?: string }; rows: Array<{ step: string; reason?: string }>; token: string };
 }
 
