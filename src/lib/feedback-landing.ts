@@ -3841,10 +3841,22 @@ function* taskFilesLandingSteps(
       const known = refusedPlanPrTrees.get(key);
       const commitSha = yield* commitOf(treeSha, files.map((f) => f.relPath));
       let verdict: TaskFilesVerdict = known ?? (yield { commitSha, pr: { title: kind.prTitle, body, headRef: kind.branch, fleetLint: true } }) as PlanPrPreflightResult;
-      if (!known) planPrPreflightAllows(verdict, { lane, branch: kind.branch, log: opts.log });
-      if (!verdict.ok) {
-        refusedPlanPrTrees.set(key, verdict);
-        verdict = yield* settleMainRed(verdict, commitSha, files);
+      const asked = verdict;
+      try {
+        if (!asked.ok) {
+          refusedPlanPrTrees.set(key, asked);
+          verdict = yield* settleMainRed(asked, commitSha, files);
+        }
+      } finally {
+        // W1-T18887: a red the landing passes is no refusal, so its row carries another name and says what passed it.
+        if (!known && !asked.ok && verdict.ok) {
+          opts.log?.("task_files_landing.red_passed", {
+            lane, branch: kind.branch, failures: asked.failures,
+            ...(verdict.holdEndPassed === undefined ? {} : { hold_end_passed: verdict.holdEndPassed }),
+            ...(verdict.mainRedPassed === undefined ? {} : { main_red_passed: verdict.mainRedPassed }),
+          });
+          planPrPreflightAllows({ ...asked, ok: true, failures: [] }, { lane, branch: kind.branch, log: opts.log });
+        } else if (!known) planPrPreflightAllows(asked, { lane, branch: kind.branch, log: opts.log });
       }
       if (verdict.ok && verdict.timedOut === undefined) {
         if (greenTaskFileTrees.size > 256) greenTaskFileTrees.clear();

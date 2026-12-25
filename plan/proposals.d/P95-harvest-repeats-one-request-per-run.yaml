@@ -11,6 +11,8 @@
 # Distinct from P83, which is the selector-shadow filer's per-head filing, and from P70, which is the credit log.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R136: W1-T18297 repeats two requests inside one run (refresh the scout census doc; count the 20 rows by reason);
+# W1-T18819 repeats its retention and falsifier-widening requests across run and PR.
 id: P95
 title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
 status: open

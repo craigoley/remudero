@@ -17,7 +17,7 @@ const SCOPE = { instance: "core", repository: "craigoley/remudero" };
 const POLICY = inboxQualificationPolicy(SCOPE);
 const SNAPSHOT = "c".repeat(64);
 const NONE: ShadowEvidence = {
-  legacyAsOfMs: T0, viewAsOfMs: T0, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0,
+  legacyAsOfMs: T0, viewAsOfMs: T0, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0,
 };
 
 function steppedClock(): Clock & { advance(ms: number): void } {
