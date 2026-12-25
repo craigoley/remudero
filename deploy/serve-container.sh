@@ -205,6 +205,21 @@ BANNER_WAIT_S="${RMD_SERVE_BANNER_WAIT_S:-60}"
 BANNER_POLL_S="${RMD_SERVE_BANNER_POLL_S:-3}"
 DOCKERENV_PATH="${RMD_SERVE_DOCKERENV_PATH:-/.dockerenv}"
 
+# W1-T15596: append one row from stdin to the live ledger. A rotation seals the file it replaces after copying it,
+# so a row that landed after that seal is appended again. Nothing waits. Every copy in deploy/ is identical.
+ledger_append() { # <ledger>
+  local row=""
+  IFS= read -r row || [ -n "${row}" ] || return 1
+  {
+    printf '%s\n' "${row}" >&9 || return 1
+    if [ ! /dev/fd/9 -ef "$1" ] &&
+      LEDGER_ROW="${row}" awk 'index($0, "\"step\":\"ledger.rotation_sealed\"") { sealed = 1; next }
+        sealed && $0 == ENVIRON["LEDGER_ROW"] { late = 1 } END { exit !late }' /proc/self/fd/9 2>/dev/null; then
+      printf '%s\n' "${row}" | ledger_append "$1" || return 1
+    fi
+  } 9>>"$1"
+}
+
 daemon_host_path_for() {
   local CONTAINER_PATH="$1"
   local BEST_SOURCE="" BEST_DEST="" SOURCE="" DEST=""
@@ -1080,7 +1095,7 @@ serve_replace_admission "before the image pull"
 serve_phase_row() {
   printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.phase","lane":"deploy","container":"%s","phase":"%s","seconds":%s}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${CONTAINER_NAME}" "$1" "$((SECONDS - SERVE_PHASE_AT_S))" \
-    >> "${STATE_DIR}/state/ledger.ndjson" 2>/dev/null || true
+    | ledger_append "${STATE_DIR}/state/ledger.ndjson" 2>/dev/null || true
   SERVE_PHASE_AT_S="${SECONDS}"
 }
 
@@ -1139,7 +1154,7 @@ SERVE_CHECKOUT_COLD=false
 # ── W1-T13278: the blue-green swap's steps (see the block that turns it on) ─────────────────────
 serve_ledger_row() { # <step> <extra json fields, without braces>; a failed write never stops a replace
   printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"%s","lane":"deploy","container":"%s",%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$1" "${CONTAINER_NAME}" "$2" >> "${STATE_DIR}/state/ledger.ndjson" 2>/dev/null || true
+    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$1" "${CONTAINER_NAME}" "$2" | ledger_append "${STATE_DIR}/state/ledger.ndjson" 2>/dev/null || true
 }
 json_text() { printf '%s' "$1" | tr -d '\000-\037' | cut -c1-400 | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 serve_run_arg_set() { # <flag> <value>: replace the value after <flag> in RUN_ARGS

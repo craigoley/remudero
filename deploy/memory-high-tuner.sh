@@ -475,7 +475,7 @@ mht_ledger() {
   local ledger="$1" container="$2" action="$3" before="$4" after="$5" policy="$6" tier="$7" path="$8" reason="$9"
   printf '{"ts":"%s","run_id":"HOST-MEMORY-HIGH","task_id":"HOST","step":"host.memory_high.adjusted","lane":"host","container":"%s","action":"%s","before_mib":%s,"after_mib":%s,"policy_mib":%s,"tier":%s,"write":"%s","reason":"%s"}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "${container}" "${action}" "${before}" "${after}" "${policy}" "${tier}" "${path}" \
-    "$(mht_json_escape "${reason}")" >> "${ledger}"
+    "$(mht_json_escape "${reason}")" | ledger_append "${ledger}"
 }
 
 # Write memory.high = $3 bytes for unit $1 / cgroup dir $2; sets MHT_WRITE_PATH. Read back, always.

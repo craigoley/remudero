@@ -439,6 +439,21 @@ scratch_outgoing_reads() {
   printf '"outgoing_age_s":%s,"outgoing_reads":{%s}' "${age}" "${reads}"
 }
 
+# W1-T15596: append one row from stdin to the live ledger. A rotation seals the file it replaces after copying it,
+# so a row that landed after that seal is appended again. Nothing waits. Every copy in deploy/ is identical.
+ledger_append() { # <ledger>
+  local row=""
+  IFS= read -r row || [ -n "${row}" ] || return 1
+  {
+    printf '%s\n' "${row}" >&9 || return 1
+    if [ ! /dev/fd/9 -ef "$1" ] &&
+      LEDGER_ROW="${row}" awk 'index($0, "\"step\":\"ledger.rotation_sealed\"") { sealed = 1; next }
+        sealed && $0 == ENVIRON["LEDGER_ROW"] { late = 1 } END { exit !late }' /proc/self/fd/9 2>/dev/null; then
+      printf '%s\n' "${row}" | ledger_append "$1" || return 1
+    fi
+  } 9>>"$1"
+}
+
 # Appends one recycle.checkout_placement row to <ledger> for <container>, whose launch binds the
 # checkout <checkout>; <cold> is true when that checkout held no .git before the launch, and
 # <outgoing> is scratch_outgoing_reads' text (empty when unread). Never fails the caller.
@@ -452,7 +467,7 @@ scratch_placement_row() {
   ! scratch_checkouts_enabled || switch=on
   printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.checkout_placement","lane":"deploy","container":"%s","placement":"%s","checkout":"%s","checkout_disk":%s,"cold":%s,"checkouts_switch":"%s"%s}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${container}" "${placement}" "$(printf '%s' "${checkout}" | tr -d '"\\')" \
-    "${disk}" "${cold}" "${switch}" "${outgoing:+,${outgoing}}" >> "${ledger}" 2>/dev/null || true
+    "${disk}" "${cold}" "${switch}" "${outgoing:+,${outgoing}}" | ledger_append "${ledger}" 2>/dev/null || true
   return 0
 }
 

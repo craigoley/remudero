@@ -67,6 +67,21 @@ else
   log "git identity: $(git -C / config --get user.name) <$(git -C / config --get user.email)> (override with RMD_GIT_AUTHOR_NAME/RMD_GIT_AUTHOR_EMAIL)"
 fi
 
+# W1-T15596: append one row from stdin to the live ledger. A rotation seals the file it replaces after copying it,
+# so a row that landed after that seal is appended again. Nothing waits. Every copy in deploy/ is identical.
+ledger_append() { # <ledger>
+  local row=""
+  IFS= read -r row || [ -n "${row}" ] || return 1
+  {
+    printf '%s\n' "${row}" >&9 || return 1
+    if [ ! /dev/fd/9 -ef "$1" ] &&
+      LEDGER_ROW="${row}" awk 'index($0, "\"step\":\"ledger.rotation_sealed\"") { sealed = 1; next }
+        sealed && $0 == ENVIRON["LEDGER_ROW"] { late = 1 } END { exit !late }' /proc/self/fd/9 2>/dev/null; then
+      printf '%s\n' "${row}" | ledger_append "$1" || return 1
+    fi
+  } 9>>"$1"
+}
+
 # ── W1-T12293: the Claude account file survives a container recreate ─────────────────────────
 # deploy/recycle-container.sh mounts the host file read-only at the side path. Copy it in only when
 # ~/.claude.json is missing or holds no login; never replace one that does. Never print the content.
@@ -197,7 +212,7 @@ move_untracked_aside() {
   [ -d "$(dirname -- "$LEDGER_FILE")" ] || return 0
   printf '{"ts":"%s","run_id":"ENTRYPOINT-%s","task_id":"DAEMON","step":"entrypoint.untracked_moved_aside","lane":"daemon","path":"%s","moved_to":"%s","local_blob":"%s","incoming_blob":"%s","reason":"the incoming commit adds this untracked path with different bytes, so git checkout would refuse every boot"}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$(json_escape "$path")" "$(json_escape "$dest")" "$local_sha" "$blob" \
-    >> "$LEDGER_FILE" || log "  (the ledger line for '$path' could not be written; this log line stands)"
+    | ledger_append "$LEDGER_FILE" || log "  (the ledger line for '$path' could not be written; this log line stands)"
   return 0
 }
 
@@ -304,7 +319,7 @@ stale_boot_on_head() {
   if mkdir -p "$STATE_DIR"; then
     printf '{"ts":"%s","run_id":"ENTRYPOINT-%s","task_id":"DAEMON","step":"entrypoint.stale_boot","lane":"daemon","head":"%s","target":"%s","ref":"%s","error":"%s","reason":"the boot checkout could not advance, so the daemon runs the tree that last booted instead of exiting"}\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$head" "$TARGET" "$(json_escape "$REF")" "$(json_escape "$CHECKOUT_ERROR")" \
-      >> "$LEDGER_FILE" || log "  (the entrypoint.stale_boot ledger row could not be written; this log line stands)"
+      | ledger_append "$LEDGER_FILE" || log "  (the entrypoint.stale_boot ledger row could not be written; this log line stands)"
   fi
   stale_boot_spool "$head"
 }
@@ -606,7 +621,7 @@ supervise_fallback() {
   log "second stage: running the image copy $SUPERVISE_IMAGE_COPY, because $1"
   mkdir -p "$STATE_DIR" && printf '{"ts":"%s","run_id":"ENTRYPOINT-%s","task_id":"DAEMON","step":"entrypoint.supervise_fallback","lane":"daemon","checkout_copy":"%s","image_copy":"%s","reason":"%s"}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$(json_escape "$SUPERVISE_CHECKOUT_COPY")" "$(json_escape "$SUPERVISE_IMAGE_COPY")" "$(json_escape "$1")" \
-    >> "$LEDGER_FILE" || log "  (the entrypoint.supervise_fallback row could not be written; this log line stands)"
+    | ledger_append "$LEDGER_FILE" || log "  (the entrypoint.supervise_fallback row could not be written; this log line stands)"
 }
 
 # The loop calls this after each sync_tree for a freshness, blocked, environmental or park-wake restart. A

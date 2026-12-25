@@ -30,6 +30,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { appendLiveLedgerRow } from "./lib/append-live-ledger-row.mjs";
 
 /** A cleanup starts at this share used and goes on, over as many passes as it takes, until the disk is below the second.
  *  INVARIANT cleanup-before-page: the start comes before the gardener's low-disk page (evaluateReserve), which opens at 77%
@@ -294,7 +295,7 @@ export async function main({ env = process.env, argv = process.argv.slice(2), no
     const row = { ts, run_id: `disk-relief-${now}`, task_id: "-", step: "host_cleanup.disk_relief", lane: "deploy", pid: process.pid, dry_run: dryRun, ...result };
     if (dryRun) console.log(JSON.stringify(row));
     else {
-      fs.appendFileSync(path.join(state, "ledger.ndjson"), `${JSON.stringify(row)}\n`);
+      appendLiveLedgerRow(path.join(state, "ledger.ndjson"), `${JSON.stringify(row)}\n`);
       // A failure once is often a busy file; the beat pages on this verdict only from the second pass in a row.
       const failing = Object.fromEntries(Object.keys(result.failed ?? {}).map((name) => [name, (previous?.failing?.[name] ?? 0) + 1]));
       const stuck = Object.entries(failing).filter(([, passes]) => passes > 1).map(([name, passes]) => `${name} failed in ${passes} passes in a row`);

@@ -113,6 +113,21 @@ successor_pid=""
 # A stop that arrives while no process can take it (between the daemon's exit 79 and the watch on its
 # successor) is kept here and forwarded once the successor is known, never dropped.
 pending_signal=""
+# W1-T15596: append one row from stdin to the live ledger. A rotation seals the file it replaces after copying it,
+# so a row that landed after that seal is appended again. Nothing waits. Every copy in deploy/ is identical.
+ledger_append() { # <ledger>
+  local row=""
+  IFS= read -r row || [ -n "${row}" ] || return 1
+  {
+    printf '%s\n' "${row}" >&9 || return 1
+    if [ ! /dev/fd/9 -ef "$1" ] &&
+      LEDGER_ROW="${row}" awk 'index($0, "\"step\":\"ledger.rotation_sealed\"") { sealed = 1; next }
+        sealed && $0 == ENVIRON["LEDGER_ROW"] { late = 1 } END { exit !late }' /proc/self/fd/9 2>/dev/null; then
+      printf '%s\n' "${row}" | ledger_append "$1" || return 1
+    fi
+  } 9>>"$1"
+}
+
 forward_signal() {
   sig="$1"
   # W1-T14546: while the loop watches a handed-off successor, `child_pid` is only the poll's sleep;
@@ -300,7 +315,7 @@ idle_starved_wait() {
     i=0
     while [ "$i" -lt 6 ]; do
       printf '{"ts":"%s","run_id":"IDLE-%s","task_id":"DAEMON","step":"daemon.idle_starved.pulse","lane":"daemon","repo":"%s"}\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "${base_sha:0:12}" "$slug" >> "$CONFIG_ROOT/state/ledger.ndjson" || return 2
+        "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "${base_sha:0:12}" "$slug" | ledger_append "$CONFIG_ROOT/state/ledger.ndjson" || return 2
       [ ! -e "$CONFIG_ROOT/state/STOP" ] || { log "idle_starved: STOP requested"; return 0; }
       # Keep the private cohort checkpoint moving without a model worker. The maintenance
       # budget is part of this 300s pulse, not added to the PR wake/probe interval. A slow
@@ -366,17 +381,18 @@ idle_starved_wait() {
 # One `daemon.process.exit` row per daemon process: the loop's own child, or (W1-T14546) a handed-off
 # successor, which has no heap-line capture here (`heap_path` empty).
 persist_daemon_exit() {
-  local run_id="$1" code="$2" heap_path="$3"
-  if ! node --input-type=commonjs - "$CONFIG_ROOT/state/ledger.ndjson" "$run_id" "$code" "$heap_path" "$signal_forwarded" <<'DAEMON_EXIT_EVIDENCE'
+  local run_id="$1" code="$2" heap_path="$3" row
+  if ! row="$(node --input-type=commonjs - "$run_id" "$code" "$heap_path" "$signal_forwarded" <<'DAEMON_EXIT_EVIDENCE'
 const fs = require('node:fs');
-const [ledger, runId, code, heapPath, forwarded] = process.argv.slice(2);
+const [runId, code, heapPath, forwarded] = process.argv.slice(2);
 const heapLine = heapPath ? fs.readFileSync(heapPath, 'utf8').trim() : '';
-fs.appendFileSync(ledger, JSON.stringify({
+process.stdout.write(JSON.stringify({
   ts: new Date().toISOString(), run_id: runId, task_id: 'DAEMON', step: 'daemon.process.exit',
   exit_code: Number(code), clean_exit: Boolean(forwarded) || [0, 75, 79].includes(Number(code)),
   heap_limit_line: heapLine || null,
 }) + '\n');
 DAEMON_EXIT_EVIDENCE
+  )" || ! printf '%s\n' "$row" | ledger_append "$CONFIG_ROOT/state/ledger.ndjson"
   then log "could not persist daemon exit evidence (exit $code)"; fi
 }
 

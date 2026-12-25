@@ -23,9 +23,24 @@ run_bounded() {
   if command -v timeout >/dev/null 2>&1; then timeout 45 "$@"; else "$@"; fi
 }
 
+# W1-T15596: append one row from stdin to the live ledger. A rotation seals the file it replaces after copying it,
+# so a row that landed after that seal is appended again. Nothing waits. Every copy in deploy/ is identical.
+ledger_append() { # <ledger>
+  local row=""
+  IFS= read -r row || [ -n "${row}" ] || return 1
+  {
+    printf '%s\n' "${row}" >&9 || return 1
+    if [ ! /dev/fd/9 -ef "$1" ] &&
+      LEDGER_ROW="${row}" awk 'index($0, "\"step\":\"ledger.rotation_sealed\"") { sealed = 1; next }
+        sealed && $0 == ENVIRON["LEDGER_ROW"] { late = 1 } END { exit !late }' /proc/self/fd/9 2>/dev/null; then
+      printf '%s\n' "${row}" | ledger_append "$1" || return 1
+    fi
+  } 9>>"$1"
+}
+
 ledger_wake() {
   printf '{"ts":"%s","run_id":"IDLE-UPKEEP","task_id":"DAEMON","step":"daemon.idle_starved.%s","lane":"daemon","repo":"%s","idle_since":"%s"}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$1" "$repo" "$since" >> "$state/ledger.ndjson" || exit 2
+    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$1" "$repo" "$since" | ledger_append "$state/ledger.ndjson" || exit 2
 }
 
 # Console controls, inbox replies and a restart request are work even when the GitHub board is still empty.

@@ -507,6 +507,21 @@ RECYCLE_ACTOR_EVIDENCE="$(recycle_actor_evidence)"
 RECYCLE_WRITER_START="$(LC_ALL=C TZ=UTC ps -o lstart= -p $$ 2>/dev/null | tr -s ' \t' '  ' | sed 's/^ *//; s/ *$//' | tr -d '"\\' || true)"
 RECYCLE_INVOCATION_RECORDED=0
 RECYCLE_LEDGER_FILE=""
+# W1-T15596: append one row from stdin to the live ledger. A rotation seals the file it replaces after copying it,
+# so a row that landed after that seal is appended again. Nothing waits. Every copy in deploy/ is identical.
+ledger_append() { # <ledger>
+  local row=""
+  IFS= read -r row || [ -n "${row}" ] || return 1
+  {
+    printf '%s\n' "${row}" >&9 || return 1
+    if [ ! /dev/fd/9 -ef "$1" ] &&
+      LEDGER_ROW="${row}" awk 'index($0, "\"step\":\"ledger.rotation_sealed\"") { sealed = 1; next }
+        sealed && $0 == ENVIRON["LEDGER_ROW"] { late = 1 } END { exit !late }' /proc/self/fd/9 2>/dev/null; then
+      printf '%s\n' "${row}" | ledger_append "$1" || return 1
+    fi
+  } 9>>"$1"
+}
+
 record_recycle_invocation() {
   [ "$RECYCLE_INVOCATION_RECORDED" = 0 ] || return 0
   local ledger="${RMD_STATE_DIR:-${HOME:-/root}/rmd-state}/state/ledger.ndjson"
@@ -516,7 +531,7 @@ record_recycle_invocation() {
   if printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.invoked","lane":"deploy","caller":%s,"actor_evidence":%s,"pid":%s,"writer_start":%s,"container":%s,"instance":%s,"verdict":%s}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$(recycle_json_string "$RECYCLE_CALLER")" "$RECYCLE_ACTOR_EVIDENCE" "$$" \
     "$(recycle_json_string "$RECYCLE_WRITER_START")" "$(recycle_json_string "$CONTAINER_NAME")" \
-    "$(recycle_json_string "$INSTANCE_NAME")" "$(recycle_json_string "${RMD_RECYCLE_VERDICT:-}")" >> "$ledger"; then
+    "$(recycle_json_string "$INSTANCE_NAME")" "$(recycle_json_string "${RMD_RECYCLE_VERDICT:-}")" | ledger_append "$ledger"; then
     RECYCLE_INVOCATION_RECORDED=1
     RECYCLE_LEDGER_FILE="$ledger"
   else
@@ -578,7 +593,7 @@ record_recycle_ended() {
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$RECYCLE_OUTCOME" "$status" \
     "$(recycle_json_string "$reason")" "$wait_s" "$(recycle_json_string "$wait_source")" "$RECYCLE_WAITED_S" \
     "$(recycle_json_string "$RECYCLE_PHASE")" "$smoke_at" "$smoke_s" "$blockers" \
-    >> "$ledger" 2>/dev/null || true
+    | ledger_append "$ledger" 2>/dev/null || true
 }
 recycle_exit_receipts() {
   local status="$1"
@@ -594,7 +609,7 @@ record_recycle_phase() {
   [ -n "$ledger" ] || return 0
   printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.phase","lane":"deploy","container":%s,"phase":"%s","seconds":%s%s}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$(recycle_json_string "$CONTAINER_NAME")" "$1" "$2" "${3:+,$3}" \
-    >> "$ledger" 2>/dev/null || true
+    | ledger_append "$ledger" 2>/dev/null || true
 }
 # Ends the phase in progress with its row ($2: more JSON fields for that row) and starts phase $1.
 recycle_phase() {
@@ -628,7 +643,7 @@ commission_receipt() {
   ledger_dir="$(dirname "${LEDGER_FILE:-/nonexistent/x}")"
   if [ -n "${LEDGER_FILE:-}" ] && [ -d "${ledger_dir}" ]; then
     printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.git_author_commission","lane":"deploy","instance":"%s","container":"%s","outcome":"%s","phase":"%s"}\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${COMMISSION_TARGET}" "${COMMISSION_CONTAINER}" "${outcome}" "${COMMISSION_PHASE}" >> "${LEDGER_FILE}" 2>/dev/null || true
+      "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${COMMISSION_TARGET}" "${COMMISSION_CONTAINER}" "${outcome}" "${COMMISSION_PHASE}" | ledger_append "${LEDGER_FILE}" 2>/dev/null || true
   fi
 }
 commission_on_exit() {
@@ -985,7 +1000,7 @@ run_docker_control() {
       wait "${child_pid}" 2>/dev/null || true
       if [ -d "$(dirname "${LEDGER_FILE}")" ]; then
         printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.control_timeout","lane":"deploy","operation":"%s","timeout_s":%s,"container":"%s","pause":"retained — no replacement started"}\n' \
-          "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${operation}" "${DOCKER_CONTROL_TIMEOUT_S}" "${CONTAINER_NAME}" >> "${LEDGER_FILE}" || true
+          "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${operation}" "${DOCKER_CONTROL_TIMEOUT_S}" "${CONTAINER_NAME}" | ledger_append "${LEDGER_FILE}" || true
       fi
       recycle_reason "recycle-container: REFUSING — docker ${operation} did not finish within ${DOCKER_CONTROL_TIMEOUT_S}s." >&2
       echo "  ${CONTAINER_NAME} may be stopped but is not confirmed removed; PAUSE remains engaged and no replacement was started." >&2
@@ -2243,7 +2258,7 @@ else
       echo "recycle-container: REFUSING — recycle pid ${EXISTING_RECYCLE_PID} (started ${EXISTING_RECYCLE_START}) is still running and owns PAUSE" >&2
       printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.refused","lane":"deploy","reason":"live-recycle-owns-pause","writer_pid":%s,"writer_start":%s,"host":%s}\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${EXISTING_RECYCLE_PID}" \
-        "$(recycle_json_string "${EXISTING_RECYCLE_START}")" "$(recycle_json_string "${EXISTING_RECYCLE_HOST}")" >> "${LEDGER_FILE}" ||
+        "$(recycle_json_string "${EXISTING_RECYCLE_START}")" "$(recycle_json_string "${EXISTING_RECYCLE_HOST}")" | ledger_append "${LEDGER_FILE}" ||
         echo "recycle-container: could not record live-writer refusal in ${LEDGER_FILE}" >&2
       exit 1
     fi
@@ -2507,7 +2522,7 @@ reclaim_same_host_inflight_lock() {
     printf '{"ts":"%s","run_id":%s,"task_id":%s,"step":"recycle.inflight_reclaimed","lane":"deploy","pid":%s,"host":%s,"verdict":%s,"evidence":%s,"lock_started_at":%s,"recycle_pid":%s}\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$(recycle_json_string "${run_id:-RECYCLE-$$}")" "$(recycle_json_string "${slot}")" "${pid}" \
       "$(recycle_json_string "${host}")" "$(recycle_json_string "${SAME_HOST_VERDICT}")" "$(recycle_json_string "${SAME_HOST_EVIDENCE}")" \
-      "$(recycle_json_string "${started}")" "$$" >> "${LEDGER_FILE}" || true
+      "$(recycle_json_string "${started}")" "$$" | ledger_append "${LEDGER_FILE}" || true
   fi
 }
 
@@ -3077,7 +3092,7 @@ WORKERS
         # here could remove paths a live container still uses. `.git/config.lock` belongs to W1-T1036.
         if [ -d "$(dirname "${LEDGER_FILE}")" ]; then
           printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.hung_worker_passed","lane":"deploy","pid":%s,"age_s":%s,"age_bound_s":%s,"predicate":"fix-rung shape and over age bound and zero inflight locks","cleaned":"none — worktree/tmp/worker-home have daemon-side owners","host":"%s"}\n' \
-            "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${hpid}" "${hage}" "${HUNG_WORKER_AGE_S}" "$(hostname)" >> "${LEDGER_FILE}" || true
+            "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${hpid}" "${hage}" "${HUNG_WORKER_AGE_S}" "$(hostname)" | ledger_append "${LEDGER_FILE}" || true
         fi
       done
     fi
@@ -3215,7 +3230,7 @@ record_recycled_cadence_child() {
     > "${STATE_DIR}/state/measurement-cadence-child.recycled.json" 2>/dev/null || true
   printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.cadence_child_killed","lane":"deploy","cadence_run_id":"%s","cadence_pid":%s,"attempt":%s,"container":"%s"}\n' \
     "${at}" "$$" "${run_id}" "${pid}" "${attempt}" "${CONTAINER_NAME}" \
-    >> "${LEDGER_FILE}" 2>/dev/null || true
+    | ledger_append "${LEDGER_FILE}" 2>/dev/null || true
 }
 
 # ── 6. STOP + REMOVE THE OLD CONTAINER, CLEAR THE PAUSE, START THE NEW ONE ──────────────────────
@@ -3520,7 +3535,7 @@ recycle_reason "recycle-container: OK — ${CONTAINER_NAME} recycled onto ${PULL
 # W1-T11454: written only here, after the replacement succeeded, and it names no path or value.
 if [ "${SELECTED_REGISTRY_LEAVING}" = 1 ]; then
   printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.selection_left","lane":"deploy","container":"%s"}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${CONTAINER_NAME}" >> "${LEDGER_FILE}" 2>/dev/null || true
+    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${CONTAINER_NAME}" | ledger_append "${LEDGER_FILE}" 2>/dev/null || true
 fi
 
 # W1-T9071: the post-start actions run once the replacement has proved itself above.

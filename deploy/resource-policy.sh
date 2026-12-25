@@ -80,6 +80,21 @@ RMD_MEMORY_HIGH_MAX_PCT="${RMD_MEMORY_HIGH_MAX_PCT:-95}" # a high never reaches 
 RESOURCE_POLICY_NODE_MEMORY_FLAGS="--max-semi-space-size=16"
 RESOURCE_POLICY_GLIBC_TUNABLES="glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072"
 
+# W1-T15596: append one row from stdin to the live ledger. A rotation seals the file it replaces after copying it,
+# so a row that landed after that seal is appended again. Nothing waits. Every copy in deploy/ is identical.
+ledger_append() { # <ledger>
+  local row=""
+  IFS= read -r row || [ -n "${row}" ] || return 1
+  {
+    printf '%s\n' "${row}" >&9 || return 1
+    if [ ! /dev/fd/9 -ef "$1" ] &&
+      LEDGER_ROW="${row}" awk 'index($0, "\"step\":\"ledger.rotation_sealed\"") { sealed = 1; next }
+        sealed && $0 == ENVIRON["LEDGER_ROW"] { late = 1 } END { exit !late }' /proc/self/fd/9 2>/dev/null; then
+      printf '%s\n' "${row}" | ledger_append "$1" || return 1
+    fi
+  } 9>>"$1"
+}
+
 # The `-e GLIBC_TUNABLES=...` launch arguments, in RP_GLIBC_ARGS; none when the tuning is empty.
 resource_policy_glibc_args() {
   RP_GLIBC_ARGS=()
@@ -425,7 +440,7 @@ resource_policy_overcommit_row() {
   values="\"container\":\"${container}\",\"formula_mib\":${formula},\"own_peak_mib\":${peak},\"deficit_mib\":${deficit},\"kept_mib\":${kept_json}}"
   if [ -r "${record}" ] && [ "$(cat "${record}" 2>/dev/null)" = "{${values}" ]; then return 0; fi
   printf '{"ts":"%s","run_id":"HOST-MEMORY-MAX","task_id":"HOST","step":"host.memory_max.overcommitted","lane":"host",%s\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "${values}" 2>/dev/null >> "${dir}/ledger.ndjson" || return 0
+    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "${values}" 2>/dev/null | ledger_append "${dir}/ledger.ndjson" 2>/dev/null || return 0
   tmp="${record}.tmp.$$"
   printf '{%s\n' "${values}" > "${tmp}" 2>/dev/null && mv -f "${tmp}" "${record}" 2>/dev/null || rm -f "${tmp}" 2>/dev/null
   return 0

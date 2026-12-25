@@ -33,6 +33,21 @@ set -u
 # NEVER FATAL to the tick: every path exits 0 except a usage error.
 ORP_REASON="container recycle (deploy/recycle-container.sh)"
 
+# W1-T15596: append one row from stdin to the live ledger. A rotation seals the file it replaces after copying it,
+# so a row that landed after that seal is appended again. Nothing waits. Every copy in deploy/ is identical.
+ledger_append() { # <ledger>
+  local row=""
+  IFS= read -r row || [ -n "${row}" ] || return 1
+  {
+    printf '%s\n' "${row}" >&9 || return 1
+    if [ ! /dev/fd/9 -ef "$1" ] &&
+      LEDGER_ROW="${row}" awk 'index($0, "\"step\":\"ledger.rotation_sealed\"") { sealed = 1; next }
+        sealed && $0 == ENVIRON["LEDGER_ROW"] { late = 1 } END { exit !late }' /proc/self/fd/9 2>/dev/null; then
+      printf '%s\n' "${row}" | ledger_append "$1" || return 1
+    fi
+  } 9>>"$1"
+}
+
 # The writer's start time, in the exact normalised form deploy/recycle-container.sh records: C locale
 # and UTC, so a session's LANG or TZ can never make a live writer read as a reused pid.
 orp_lstart() {
@@ -69,7 +84,7 @@ orp_json_escape() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
 orp_ledger() {
   local ledger="$1" step="$2" fields="$3"
   printf '{"ts":"%s","run_id":"RECYCLE-ORPHAN-PAUSE","task_id":"RECYCLE","step":"%s","lane":"deploy",%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "${step}" "${fields}" >> "${ledger}"
+    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "${step}" "${fields}" | ledger_append "${ledger}"
 }
 
 release_orphan_recycle_pause() {

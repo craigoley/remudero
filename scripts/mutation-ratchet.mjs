@@ -31,6 +31,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { isMainModule } from "./lib/argv.mjs";
 import { REPO_ROOT } from './lib/repo-root.mjs';
+import { appendLiveLedgerRow } from './lib/append-live-ledger-row.mjs';
 
 // The paths that can move src/lib/classify.ts's mutation score live in DATA
 // (scripts/mutation-relevant-paths.json), not in this script -- adding one is a data-file edit
@@ -1165,7 +1166,7 @@ function main(argv) {
           now: () => new Date().toISOString(),
           host: () => hostname(),
           mkdir: mkdirSync,
-          append: appendFileSync,
+          append: appendLiveLedgerRow,
           log: (msg) => console.error(msg),
         },
         log: (msg) => console.error(msg),

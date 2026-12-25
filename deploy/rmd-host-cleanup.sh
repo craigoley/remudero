@@ -391,6 +391,21 @@ GROWTH_WINDOW_HOURS=48   # W1-T15869: the span of samples the growth fit reads
 # A dry run writes nothing anywhere: no receipt, no audit line, no lock file (operator 2026-10-23).
 if [ "$DRY_RUN" = 1 ]; then DECISION_LOG=/dev/null
 else mkdir -p "$(dirname "$DECISION_LOG")" && : >> "$DECISION_LOG" || exit 2; fi
+# W1-T15596: append one row from stdin to the live ledger. A rotation seals the file it replaces after copying it,
+# so a row that landed after that seal is appended again. Nothing waits. Every copy in deploy/ is identical.
+ledger_append() { # <ledger>
+  local row=""
+  IFS= read -r row || [ -n "${row}" ] || return 1
+  {
+    printf '%s\n' "${row}" >&9 || return 1
+    if [ ! /dev/fd/9 -ef "$1" ] &&
+      LEDGER_ROW="${row}" awk 'index($0, "\"step\":\"ledger.rotation_sealed\"") { sealed = 1; next }
+        sealed && $0 == ENVIRON["LEDGER_ROW"] { late = 1 } END { exit !late }' /proc/self/fd/9 2>/dev/null; then
+      printf '%s\n' "${row}" | ledger_append "$1" || return 1
+    fi
+  } 9>>"$1"
+}
+
 audit_writable() {
   mkdir -p -- "$(dirname -- "$AUDIT_LOG")" 2>/dev/null && : >> "$AUDIT_LOG" 2>/dev/null
 }
@@ -4248,7 +4263,7 @@ reclaim_host_inflight_locks() {
       printf '{"ts":"%s","run_id":%s,"task_id":%s,"step":"host_cleanup.inflight_reclaimed","lane":"deploy","pid":%s,"host":%s,"verdict":%s,"evidence":%s,"lock_owner_uid":%s,"lock_started_at":%s,"cleanup_pid":%s}\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$(inflight_json "${run_id:-HOST-CLEANUP-$$}")" "$(inflight_json "$slot")" "$pid" "$(inflight_json "$host")" \
         "$(inflight_json "$INFLIGHT_VERDICT")" "$(inflight_json "$INFLIGHT_EVIDENCE")" "$(inflight_json "${owner:-unknown}")" "$(inflight_json "$started")" "$$" \
-        >> "$ledger" 2>/dev/null || log "WARN $ledger: the host_cleanup.inflight_reclaimed row could not be written"
+        | ledger_append "$ledger" 2>/dev/null || log "WARN $ledger: the host_cleanup.inflight_reclaimed row could not be written"
     done
   done < <(printf '%s\n' "$INFLIGHT_DIRS" | tr ':' '\n')
 }
