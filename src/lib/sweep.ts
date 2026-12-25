@@ -1160,12 +1160,11 @@ const UNFILED_RUN_BRANCH = new RegExp(`^run-${UNFILED_RUN_SENTINEL}-\\d+$`);
 
 /**
  * The reasons, exhaustive over today's predicate:
- * - `head_unresolved`: `gh pr view` resolved no `headRefName` (the predicate's `!head` guard, and the call site's `!realBranch` arm).
- * - `foreign_run_branch`: the head is `run-<id>-<epochMs>` ({@link isDispatchedRunBranch}) but not THIS task's; the only reason reachable when `synthetic` is true (a
- * MIS-TRAILERED PR).
- * - `not_a_run_branch`: the head is not run-shaped (`fix/…`, `feat/…`); only when `synthetic` is false, since the predicate accepts this shape for a synthetic PR.
- * - `unclassified`: see above. Never a real cause.
- * Pure, with no clock and no I/O. Changes nothing about WHEN the rung declines: it runs only after that guard has fired.
+ * - `head_unresolved`: `gh pr view` resolved no `headRefName` (the `!head` guard and the `!realBranch` arm).
+ * - `foreign_run_branch`: `run-<id>-<epochMs>` ({@link isDispatchedRunBranch}) but not THIS task's; the only reason when `synthetic` is true (a MIS-TRAILERED PR).
+ * - `not_a_run_branch`: not run-shaped (`fix/…`, `feat/…`); only when `synthetic` is false, since the predicate accepts it for a synthetic PR.
+ * - `unclassified`: see above; never a real cause.
+ * Pure. Runs only after the decline guard has fired, so it changes nothing about WHEN the rung declines.
  */
 export type UncreditableHeadReason = "head_unresolved" | "foreign_run_branch" | "not_a_run_branch" | "unclassified";
 
@@ -1689,15 +1688,10 @@ export interface BuildSweepEffectsDeps {
   /** W1-T3798 — reuse/discrimination is an explicit mode, so the adapter can run the cheap
    *  deterministic path instead of silently treating both dispositions as a full review. */
   reviewReuseRunner?: (pr: ReviewDispatchPr, mode: ReviewDispatchMode, reviewAttemptId?: string, onPhase?: (phase: string) => void) => Promise<number>;
-  /** The command the DEFAULT `reviewRunner` above calls. Separate from `reviewRunner` on purpose:
-   *  overriding `reviewRunner` replaces the default outright and leaves its opt-in untested, while
-   *  this seam keeps the default arm itself — the one that names `executionMode: "semantic"` — as
-   *  the code under test. Omitted, it is `reviewCommand`. */
-  /** W1-T3618 — reads back whether THIS build's reviewer-code freshness gate saw a stale reading
-   *  during the pass. The gate itself lives in the entrypoint adapter (it wraps `reviewCommandImpl`
-   *  above), so the reading is injected here rather than computed: the lib exposes it because
-   *  W1-T2890 holds the lib-built and entrypoint-built effect surfaces key-identical, and a member
-   *  present on one but not the other is exactly the drift that test exists to catch. */
+  /** The command the DEFAULT `reviewRunner` above calls. Separate so a test can keep the default arm (the one naming `executionMode: "semantic"`) as the code under
+   *  test. Omitted, it is `reviewCommand`. */
+  /** W1-T3618: whether this build's reviewer-code freshness gate saw a stale reading this pass. The gate lives in the entrypoint adapter, so the reading is injected;
+   *  the lib exposes it because W1-T2890 holds lib-built and entrypoint-built effect surfaces key-identical. */
   reviewerCodeStaleThisPassImpl?: () => { oldSha: string; newSha: string } | undefined;
   /** W1-T11847: the entrypoint's reviewer-code judge and pending poster. Omitted: no reviewer-code requeue. */
   reviewerCodeAdvanceImpl?: ReviewerCodeAdvance;
@@ -8564,9 +8558,8 @@ function fixWaitReviewRun(refusal: string | undefined): string | undefined {
 }
 
 /**
- * W1-T14035/W1-T14177: the death proof is a snapshot about the run the view's ledger named (INVARIANT one-live-review-owner). When the sweep admits a re-run on it:
- * (1) a live reviewer's claim row written after the view was built is named from the fresh ledger; only a claim with no settled row counts, and a completed hold holds
- * nothing.
+ * W1-T14035/W1-T14177: the death proof snapshots the run the view's ledger named (INVARIANT one-live-review-owner), so before the sweep admits a re-run on it:
+ * (1) a live claim row newer than the view is named from the fresh ledger; only a claim with no settled row counts.
  * (2) a takeover GitHub accepted before its ledger append is caught by re-reading the PR ({@link deadOwnerProofStillLive}).
  * (3) a takeover after that re-read is covered by postReviewPending's own guard.
  * With no owner named, the alongside-CI view counts only a live claim newer than the judged one; a green-check view keeps main's behaviour. Returns the live run's
@@ -10307,15 +10300,12 @@ export function usableInstrumentEntanglementPaths(value: unknown): value is Inst
  *  gateway builds this from `gh pr list --state open --json …` plus the review/CI derivation
  *  status.ts already does; tests inject fixtures. */
 export interface OpenPrView {
+  /** W1-T3704: the five review-reuse inputs, DECLARED IN THIS BODY because `test/producer-completeness.test.ts`'s census walks `OpenPrView`'s OWN body and cannot see
+   *  inherited members. {@link ReviewReuseInputs} is a `Pick` of these. */
   /**
-   * W1-T3704: the five review-reuse inputs, DECLARED IN THIS BODY on purpose: `test/producer-completeness.test.ts`'s census walks `OpenPrView`'s OWN body, so
-   * inherited members are invisible to it (deleting all five producer assignments left it green). {@link ReviewReuseInputs} is a `Pick` of these.
-   */
-  /**
-   * CAPPED-ARM-ESCALATION: TRUE when the verdict ledgered for THIS head can never arm auto-merge, and only a new head or an operator override changes that. Produced
-   * by `buildOpenPrViews` from the same ledger reads as `decideSweepArm`. A capped, non-plan-only verdict at a fixed head is terminal, so counting repeats would only
-   * delay telling somebody.
-   * ABSENT MEANS UNKNOWN, never "fine": undefined keeps the stand-down path, so an unreadable ledger cannot manufacture a question.
+   * CAPPED-ARM-ESCALATION: TRUE when this head's ledgered verdict can never arm auto-merge; only a new head or operator override changes that. `buildOpenPrViews` reads
+   * it from the same ledger rows as `decideSweepArm`; terminal, so counting repeats would only delay telling somebody.
+   * ABSENT MEANS UNKNOWN: undefined keeps the stand-down path, so an unreadable ledger cannot manufacture a question.
    */
   armRefusalIsTerminal?: boolean;
   reviewedOwnDiffDigest?: string;
@@ -12629,15 +12619,12 @@ export function projectMergedTaskCandidates(
 }
 
 /**
- * W1-T4633: the resequence close must read the merge credit this pass already holds. #7465 was closed for unmet W1-T4610 16s before the same pass credited it from
- * #7458, because `buildOpenPrViews`' corroboration (W1-T4565) runs before that rung appends. These candidates are the backfill rung's batched read, so a dependency
- * with a merged PR is met. Only an unmet-dependency reason with ids as data is touched, and only to REMOVE closure authority:
+ * W1-T4633: the resequence close must read the merge credit this pass already holds (#7465 closed for unmet W1-T4610 16s before the pass credited it from #7458). The
+ * backfill rung's batched candidates meet a dependency with a merged PR. This only touches unmet-dependency reasons with ids, and only REMOVES closure authority:
  * - every unmet id merged ⇒ reason cleared; some ⇒ rewritten to the rest.
- * - no credit read (`candidates` undefined) ⇒ INDETERMINATE: reason cleared, `planResequenceHeld` says why, PR left open. `merged === true` alone is evidence;
- * `creditIsImplementation` is a supersession question.
- * W1-T13226: a dependency in flight in its own open PR is not a resequence (console #2568 closed while #2564 was open and green). If every still-unmet id is credited
- * by another open non-plan-filing PR, the reason is cleared and `planResequenceHeld` names each PR; if only some, the close stands naming only the ids with no open
- * PR. PURE.
+ * - no credit read (`candidates` undefined) ⇒ INDETERMINATE: reason cleared, `planResequenceHeld` says why, PR stays open. Only `merged === true` is evidence.
+ * W1-T13226: a dependency in flight in its own open PR is not a resequence (console #2568/#2564). If every unmet id is credited by another open non-plan-filing PR,
+ * the reason is cleared and `planResequenceHeld` names each; if only some, the close names just the ids with no open PR. PURE.
  */
 export function recheckResequenceCloseAgainstFreshCredit(
   prs: readonly OpenPrView[],
@@ -17317,13 +17304,12 @@ export async function readTaskContractAdvance(
 }
 
 /*
- * W1-T3980: an armed PR with every required context green can still never merge: GitHub reports `mergeable === true` with raw `mergeable_state === "blocked"` when
- * branch protection needs conversation resolution and a CodeQL thread is open (console #1579, core #7495). Rollup and merge facts cannot tell that from a stale merge
- * ref or a human discussion.
- * `hydrateScannerBlockerObservations` (open-prs-rest.ts) reads distance to main (positive is W1-T3920's refresh), open code-scanning alerts on the MERGE ref, and
- * review comments, for candidates only, capped per pass. REST cannot report thread resolution, so any non-scanner comment is a possibly open thread. The ORDER is the
- * safety case: truncated or malformed reads, foreign threads, non-CodeQL or multiple alerts end as named ambiguity before a singleton, which must cite this merge ref,
- * merge commit, head and a bot thread linking that alert. Nothing resolves a thread or dismisses an alert.
+ * W1-T3980: an armed PR with every required context green can still never merge: `mergeable === true` with `mergeable_state === "blocked"` when protection needs
+ * conversation resolution and a CodeQL thread is open (console #1579, core #7495). Rollup and merge facts cannot tell that from a stale merge ref or a human thread.
+ * `hydrateScannerBlockerObservations` (open-prs-rest.ts) reads distance to main (W1-T3920's refresh), open code-scanning alerts on the MERGE ref and review comments,
+ * for capped candidates. REST cannot report thread resolution, so any non-scanner comment may be open. The ORDER is the safety case: truncated or malformed reads,
+ * foreign threads, non-CodeQL or multiple alerts end as named ambiguity before a singleton, which must cite this merge ref, merge commit, head and a bot thread
+ * linking that alert. Nothing resolves a thread or dismisses an alert.
  */
 
 /** W1-T3980 — written BEFORE the one CodeQL-blocker repair dispatch. Its `dedupe_key`
@@ -18123,12 +18109,11 @@ export interface RepeatDispositionRun {
 }
 
 /**
- * Fold every `sweep.disposed` row into each PR's trailing identical-verdict run. KEYED ON `(disposition, head_sha)`, never the rendered `reason` (it carries a live
- * counter). Every row counts regardless of `acted`. `escalated` carries forward only while the rows it reads survive, so post-rotation this reports a fresh run
- * (W1-T2382).
- * W1-T3359: reads the recorded `repeat_streak` instead of recounting, since retention keeps {@link MAX_RETAINED_LINES_PER_STEP} rows per step across every PR, so a
- * recount weakens as the fleet gets busier. The recount stays as fallback for older rows.
- * TRAP: `sweep.disposed` IS retained; do not add it to the retention set or archive it wholesale (both tried and reverted). Do not make `escalated` durable either.
+ * Fold `sweep.disposed` rows into each PR's trailing identical-verdict run, KEYED ON `(disposition, head_sha)`, never the rendered `reason` (it holds a live counter).
+ * Rows count regardless of `acted`; `escalated` carries only while its rows survive (W1-T2382).
+ * W1-T3359: reads the recorded `repeat_streak`, since retention keeps {@link MAX_RETAINED_LINES_PER_STEP} rows per step across every PR and a recount weakens as the
+ * fleet gets busier; the recount is the fallback for older rows.
+ * TRAP: `sweep.disposed` IS retained; do not add it to the retention set, archive it wholesale or make `escalated` durable.
  * FALSIFIER: test/a-disposition-is-logged-on-change-not-on-every-poll.test.ts.
  */
 
@@ -20065,12 +20050,11 @@ function fixRoundProgressed(line: Record<string, unknown>, pr: Pick<OpenPrView, 
 }
 
 /**
- * W1-T15005: did the latest fix attempt on this head yield to a review without running a round? Then its acted disposition must not dedup the head. ORDER decides,
- * never presence:
- * - A yield is a `sweep.fix_deferred_review_in_flight` row, or a review.pending_posted claim after an unconfirmed detached handoff. A disposition may follow its
- * worker's rows and a round may end after an overlapping review; both keep the dedup unless an explicit wait records the yield.
- * - A later acted fix disposition is the allowed retry and re-seeds the dedup once the review it waited on has ended (settled, aborted, held or reclaimed). The first
- * disposition after the yield may be the same pass's own row; a second always re-seeds, so an owner that died rowless buys one retry.
+ * W1-T15005: did the latest fix attempt on this head yield to a review without running a round? Then its acted disposition must not dedup the head. ORDER decides:
+ * - A yield is a `sweep.fix_deferred_review_in_flight` row, or a review.pending_posted claim after an unconfirmed detached handoff; a later disposition or round end
+ * keeps the dedup unless an explicit wait records the yield.
+ * - A later acted fix disposition re-seeds the dedup once the awaited review ended (settled, aborted, held or reclaimed). The first one after the yield may be the
+ * same pass's row; a second always re-seeds, so a rowless dead owner buys one retry.
  * - With no yield, the dedup is origin/main's.
  */
 export function fixAttemptYieldedToReview(lines: ReadonlyArray<Record<string, unknown>>,
@@ -27421,14 +27405,12 @@ function workerAdmissionHoldReason(deps: SweepDeps, kind?: "review"): string | u
 }
 
 /**
- * THE SHARED ENTRY POINT: both `rmd sweep` and the daemon poll loop call this. It re-derives every open PR's disposition, takes one gated action per PR, writes one
- * `sweep.disposed` line each and returns a summary. W1-T473: every disposition except `post-review` runs one PR at a time in `openPrs` order; `post-review` runs in a
- * second bounded phase with distinct keys claimed during the walk. `summary.actions` keeps `openPrs` order.
+ * THE SHARED ENTRY POINT of `rmd sweep` and the daemon poll loop: re-derives every open PR's disposition, takes one gated action per PR, writes one `sweep.disposed`
+ * line each and returns a summary. W1-T473: all but `post-review` run one PR at a time in `openPrs` order; `post-review` runs in a second bounded phase with distinct
+ * keys claimed during the walk. `summary.actions` keeps `openPrs` order.
  */
-/** W1-T1218 — THE REVIEW LANE'S ORDER, AS A PURE FUNCTION: a NEW array ordered OLDEST-FIRST, so
- *  bounded workers pull the entries that have waited longest. GitHub answers newest-first, so
- *  cutting by position defers the oldest tail indefinitely. THE KEY IS the IMMUTABLE `createdAt`,
- *  with `prNumber` as tiebreak, keeping the comparator TOTAL. */
+/** W1-T1218: the review lane's order, pure: a NEW array OLDEST-FIRST, since GitHub answers newest-first and cutting by position would defer the oldest forever. Keyed on
+ *  the IMMUTABLE `createdAt`, `prNumber` as tiebreak, so the comparator is TOTAL. */
 export function orderPendingReviews<T extends { pr: Pick<OpenPrView, "createdAt" | "prNumber"> }>(jobs: readonly T[]): T[] {
   return orderPendingReviewsNeedsPersonLast(jobs);
 }
@@ -40851,14 +40833,12 @@ function foldReviewQueueRows(ledgerLines: ReadonlyArray<Record<string, unknown>>
 }
 
 /**
- * W1-T14073: a re-entered review input queues from when it became eligible, not its PR's age (generalizes W1-T12534, folded from the ledger view already held). An
- * absent-repush head keeps W1-T12534's key; a PR eligible at an earlier head is keyed by the first `sweep.review_eligible` ts of its current review key, else `now`; a
- * PR's first head keeps createdAt.
- * W1-T15162: a head the sweep's own branch update made ({@link confirmedUpdateHead}) inherits the replaced head's key. INVARIANT a-new-head-of-new-work-requeues: a
- * head with no such update, after a fix dispatch or another new head, or after a verdict, does not.
- * W1-T16896: a head with no new work since its verdict ({@link reviewReuseVerdict} reuses or re-discriminates) queues at the judged head's key.
- * W1-T17804: a refresh before a review keeps the place too; {@link startUpdateHeadConfirmations} proves the next eligible head is its merge and records it, until then
- * the key above applies.
+ * W1-T14073: a re-entered review input queues from when it became eligible, not its PR's age (generalizes W1-T12534). An absent-repush head keeps W1-T12534's key; a
+ * PR eligible at an earlier head is keyed by the first `sweep.review_eligible` ts of its current review key, else `now`; a first head keeps createdAt.
+ * W1-T15162: a head from the sweep's own branch update ({@link confirmedUpdateHead}) inherits the replaced head's key. INVARIANT a-new-head-of-new-work-requeues: one
+ * after a fix dispatch, another new head or a verdict does not.
+ * W1-T16896: a head with no new work since its verdict ({@link reviewReuseVerdict}) queues at the judged head's key.
+ * W1-T17804: a refresh before a review keeps the place too, once {@link startUpdateHeadConfirmations} records that the next eligible head is its merge.
  */
 function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>, now: number): ReviewQueuedAt {
   const { byKey, minted, eligible, eligibleHeads, sweepUpdates, judgedHeads } = foldReviewQueueRows(ledgerLines);
