@@ -276,7 +276,7 @@ test("W1-T18810: the commits that stage a whole worktree leave them out too", ()
   seed.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
   seed.addRemote("origin", origin.dir);
   seed.git("push", "--quiet", "origin", "main");
-  const tree = join(seed.dir, "..", `t18810-codex-tree-${process.pid}`);
+  const tree = join(seed.dir, "wt");
   worktreeAdd(seed.dir, tree, "codex-writer");
   for (const path of LEFT_BEHIND) write(tree, path, "");
   assert.deepEqual(commitCodexWriterEdits(tree, "COMMIT_MESSAGE: feat(css): add a rule"), { outcome: "nothing-to-commit" });
