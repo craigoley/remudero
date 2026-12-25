@@ -1,6 +1,6 @@
 /** A trial with `"reviews": true` has both its models review the heads the live reviewer judged, and adopts a model only if it reviews no worse. */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -12,6 +12,7 @@ import { evaluateModelTrial, modelTrialPublication, modelTrialResultPath, MODEL_
 import { MODEL_TRIAL_REVIEW_STEP, scoreTrialReviews } from "#src/lib/model-trial-reviews.js";
 import { liveReviewPairHook, pairTrialReviews, postedReviewsOfLastDay, reviewingTrials, reviewTrialHook, TRIAL_HEAD_SHARES, trialReviewOrder, trialReviewsHead,
   type ReviewTrialPorts } from "#src/lib/review-trial-pairs.js";
+import { recordChildAdmissionReading, resetPrecedenceReadings } from "#src/lib/review-precedence.js";
 import { REVIEW_SHADOW_HEAD_MOVED_STEP, shadowReviewOutcome, type ShadowReviewOutcome } from "#src/lib/review-shadow-pairs.js";
 import { REVIEWER_SHADOW_STEP_PREFIX, REVIEWER_SHADOW_VERDICT_STEP } from "#src/lib/reviewer-health.js";
 import { VERDICT_OUTCOME_STEP } from "#src/lib/verdict-calibration.js";
@@ -270,7 +271,7 @@ function scratch(t: TestContext): string {
 
 test("a trial reviews from its start to its decision, and only when its record says so", (t) => {
   const stateDir = join(scratch(t), "state");
-  const ids = (today: string, trials: ModelTrial[] = [TRIAL]) => reviewingTrials(stateDir, today, trials).map(({ id }) => id);
+  const ids = (today: string, trials: ModelTrial[] = [TRIAL]) => reviewingTrials("remudero", stateDir, today, trials).map(({ id }) => id);
   assert.deepEqual([ids("2026-02-28"), ids("2026-03-01"), ids("2026-04-11"), ids("2026-04-12")], [[], [TRIAL.id], [TRIAL.id], []]);
   assert.deepEqual(ids("2026-03-05", [{ ...TRIAL, reviews: false }]), []);
   assert.deepEqual(ids("2026-03-05", [{ ...TRIAL, closed: true }]), []);
@@ -310,4 +311,89 @@ test("the live hook is built from the lane's own wiring and starts nothing for a
   });
   assert.equal(reviews, 0);
   assert.equal(dirname(ledgerPath), join(root, "state"));
+});
+
+// W1-T18806 — MEASURED 2026-12-24 23:28Z: a comparison review of one pull request started while another had been green for an
+// hour without its first review, and it stood in the host's memory line beside a real review.
+
+const MINUTE = 60_000;
+const DAY = START + 4 * 24 * HOUR;
+const firstSampled = (from: number): number => sampled(from, 1)[0]!;
+
+/** A pair on a clock that moves a minute at each look. `waits` names the minutes at which pull request 7 is green and unreviewed. */
+function waitingPair(t: TestContext, n: number, waits: (minute: number) => boolean, over: Partial<ReviewTrialPorts> = {}) {
+  let nowMs = DAY;
+  const events: string[] = [];
+  const minute = () => (nowMs - DAY) / MINUTE;
+  const read = () => recordChildAdmissionReading(nowMs, [], !waits(minute()) ? [] :
+    [{ prNumber: 7, headSha: "h7", checksState: "green", checksGreenSince: new Date(DAY - MINUTE).toISOString() }]);
+  resetPrecedenceReadings();
+  t.after(resetPrecedenceReadings);
+  read();
+  const { given, logged } = ports([posted(n, sha(n), [false])], {
+    capacity: async () => { events.push(`${minute()} capacity`); return capacity(10); },
+    runShadow: async (_live, model) => {
+      events.push(`${minute()} ${model.model}`);
+      nowMs += 5 * MINUTE;
+      read();
+      return { verdict: "FAIL", criteria: criteria(false), costUsd: 0.2 };
+    },
+    clock: { ...fixedClock(DAY), now: () => nowMs, iso: () => new Date(nowMs).toISOString() },
+    pause: async () => { nowMs += MINUTE; read(); }, ...over });
+  return { pair: () => pairTrialReviews(target(n), given), events, logged };
+}
+
+test("W1-T18806 criterion 1: each of the trial's two reviews waits while another green pull request waits", async (t) => {
+  const n = firstSampled(5000);
+  const [first, second] = trialReviewOrder(TRIAL.id, sha(n)).map((arm) => TRIAL.arms[arm].modelId);
+  // Pull request 7 waits for the first three minutes, and again from minute 6 to 10, while the first review runs.
+  const f = waitingPair(t, n, (m) => m < 3 || (m >= 6 && m < 10));
+  assert.equal(await f.pair(), 1);
+  assert.deepEqual(f.events, ["3 capacity", `3 ${first}`, `10 ${second}`]);
+
+  const free = waitingPair(t, firstSampled(n + 1), () => false);
+  assert.equal(await free.pair(), 1);
+  assert.deepEqual(free.events.map((event) => event.split(" ")[0]), ["0", "0", "5"], "with none waiting nothing is put off");
+  assert.deepEqual(free.logged.map((row) => [row.outcome, row.waited_ms]), [["paired", 0]]);
+});
+
+test("W1-T18806 criterion 2: invariant:no-half-pair - a pair that waits says so once and is paired only after both reviews", async (t) => {
+  const f = waitingPair(t, firstSampled(6000), (m) => m < 3 || (m >= 6 && m < 10));
+  await f.pair();
+  assert.deepEqual(f.logged.map((row) => row.outcome), ["waiting", "paired"]);
+  assert.match(String(f.logged[0]!.reason), /1 green pull request\(s\) wait for a review/);
+  assert.equal(f.logged[1]!.waited_ms, 5 * MINUTE);
+  assert.deepEqual(Object.keys(f.logged[1]!.arms as object).sort(), ["baseline", "candidate"]);
+
+  // A pair that still waits for its second review when the process ends has written no paired row.
+  const lost = waitingPair(t, firstSampled(7000), (m) => m >= 5, { pause: async () => { throw new Error("the process ends"); } });
+  await assert.rejects(lost.pair(), /the process ends/);
+  assert.deepEqual(lost.logged.map((row) => row.outcome), ["waiting"]);
+
+  const full = waitingPair(t, firstSampled(8000), (m) => m < 2, { capacity: async () => undefined });
+  assert.equal(await full.pair(), 0);
+  assert.deepEqual(full.logged.map((row) => [row.outcome, row.waited_ms]), [["waiting", undefined], ["skipped", 2 * MINUTE]]);
+});
+
+test("W1-T18806 criterion 3: only core starts a trial's reviews", async (t) => {
+  const today = new Date().toISOString();
+  const running = { ...TRIAL, startedOn: today.slice(0, 10), decision: { ...TRIAL.decision, stopOn: "2999-01-01" } };
+  // The day's posted reviews cannot be read, so a daemon that takes part in the trial says so, and one that does not says nothing.
+  const outcomes = async (repo: string): Promise<unknown[]> => {
+    const root = scratch(t);
+    const ledgerPath = join(root, "state", "ledger.ndjson");
+    mkdirSync(join(root, "state", `ledger.${today.replace(/[:.]/g, "-")}.ndjson`));
+    writeFileSync(ledgerPath, "");
+    const rows = () => readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Row);
+    return await withLiveWritesAllowed(async () => {
+      liveReviewPairHook({ config: { root } as never, ledgerPath, owner: "acme", repo, runId: "lane", reviewCommand: async () => 0 }, [running])(
+        { prUrl: `https://github.com/acme/${repo}/pull/77`, headSha: sha(77) });
+      // The other comparison writes its own unread row on both, so the wait ends once that one is there.
+      for (let n = 0; n < 200 && !rows().some((row) => row.step === "review.shadow_pair"); n++) await new Promise((done) => setTimeout(done, 10));
+      await new Promise((done) => setTimeout(done, 50));
+      return rows().filter((row) => row.step === MODEL_TRIAL_REVIEW_STEP).map((row) => row.outcome);
+    });
+  };
+  assert.deepEqual(await outcomes("remudero"), ["unread"]);
+  assert.deepEqual(await outcomes("a-product"), []);
 });
