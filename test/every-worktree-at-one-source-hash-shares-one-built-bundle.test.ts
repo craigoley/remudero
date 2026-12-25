@@ -361,6 +361,55 @@ test("W1-T8776: a build that fails or a tree without the build script leaves the
   }
 });
 
+test("W1-T18054 criterion 2: a publication that fails is a typed failure, leaves the store unchanged, and the launcher runs tsx", async (t) => {
+  const main = makeTree();
+  const store = mkdtempSync(join(tmpdir(), "rmd-store-root-"));
+  const tree = freshTree(main);
+  const rename = fs.renameSync;
+  const isPublication = (from: unknown, to: unknown): boolean => String(from).includes(".build-") && /[0-9a-f]{64}$/.test(String(to));
+  try {
+    // The filesystem refuses the publication outright.
+    t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+      if (isPublication(args[0], args[1])) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return rename(...args);
+    });
+    syncBuiltinESMExports();
+    const { log, steps } = recorder();
+    const refused = await buildIntoStore(main, { storeRoot: store, log });
+    assert.equal(refused.kind, "failed");
+    assert.match((refused as { reason: string }).reason, /^publish-failed: denied/);
+    assert.equal(steps[0]?.[0], "child_entry.store_build_failed");
+    assert.deepEqual(readdirSync(store), [], "no stored hash and no temporary directory");
+    const launch = childEntryArgv(tree, NAME, SOURCE, [], undefined, { root: store });
+    assert.equal(launch.kind, "tsx", "a tree without a current bundle launches through tsx");
+    assert.equal(launch.argv[2], join(tree, SOURCE));
+    assert.equal(existsSync(join(tree, OUT)), false);
+
+    // A destination that stays occupied by an invalid build is given up on, also as a typed failure.
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    const seeded = await buildIntoStore(main, { storeRoot: store });
+    assert.equal(seeded.kind, "built");
+    const hash = (seeded as { hash: string }).hash;
+    const bundle = join(store, hash, `${NAME}.mjs`);
+    writeFileSync(bundle, readFileSync(bundle, "utf8").replace("STORE-FIXTURE", "XTORE-FIXTURE"));
+    t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+      if (isPublication(args[0], args[1])) throw Object.assign(new Error("occupied"), { code: "ENOTEMPTY" });
+      return rename(...args);
+    });
+    syncBuiltinESMExports();
+    const contended = await buildIntoStore(main, { storeRoot: store });
+    assert.equal(contended.kind, "failed");
+    assert.match((contended as { reason: string }).reason, /^publish-failed: publish-contended/);
+    assert.deepEqual(readdirSync(store).filter((n) => n.startsWith(".")), [], "no temporary or displaced directory is left");
+    assert.equal(childEntryArgv(tree, NAME, SOURCE, [], undefined, { root: store }).kind, "tsx", "the invalid hash is never run");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    clean([main, store, tree]);
+  }
+});
+
 test("W1-T17929: a tree that copied a build keeps running it after the store drops that build", async () => {
   // A daemon that has run longer than the retention window still starts children and workers from its build.
   const { store, hash, cleanup } = await filledStore();
