@@ -4,14 +4,14 @@
  * Every test drives `dispatchTaskRecord`, the one decision the dispatch call site builds its briefs from.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { dispatchTaskRecord } from "#src/cli/commands/run-task-verb.js";
 import { parseTasksFromYaml, type Task } from "#src/lib/plan.js";
 import { renderImplementPrompt, renderReconPrompt } from "#src/lib/prompt-render.js";
 import { opsTaskRecordContract, renderTaskRecordContext } from "#src/lib/task-record-context.js";
+import { makeTempDir } from "#src/lib/tmp.js";
 
 const ID = "W1-T990349";
 const SHARD = `plan/tasks.d/${ID}-fixture.yaml`;
@@ -34,7 +34,7 @@ const ABSENCE =
 
 /** A planner checkout and a worker checkout, laid out the way a dispatch has them. */
 function trees(t: TestContext, held: { planner?: boolean; worker?: boolean }) {
-  const base = mkdtempSync(join(tmpdir(), "w1t15349-"));
+  const base = makeTempDir("w1t15349");
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const planner = join(base, "planner");
   const worktree = join(base, "worker");
