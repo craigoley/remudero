@@ -1469,9 +1469,14 @@ export interface NoTaskStartedClearedInfo {
  * already idle when this fires: a pure notification.
  */
 
-type StarvationCtx = { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway };
+/** `mode` is the instance's mode (W1-T18950); absent reads as live. */
+type StarvationCtx = { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway; mode?: "shadow" | "live" };
 
-function starvationEscalation(census: StarvationCensus, runId: string, heldMs?: number): Escalation {
+/** W1-T18950: what a shadow trial's page says, so its waiting pull requests do not read as a fault. */
+const SHADOW_STARVATION_NOTE = "This instance is a shadow trial: the fleet merges nothing here, so pull requests waiting for a merge are expected.";
+
+function starvationEscalation(census: StarvationCensus, runId: string, heldMs?: number, mode?: "shadow" | "live"): Escalation {
+  const shadow = mode === "shadow";
   const name = (label: string, bucket: { count: number; ids: readonly string[]; truncated: number }): string | null =>
     bucket.count === 0
       ? null
@@ -1491,7 +1496,8 @@ function starvationEscalation(census: StarvationCensus, runId: string, heldMs?: 
       `every task being done or needing a human — at least one RECOVERABLE-class blocker is ` +
       `holding it back: ${parts.join("; ")}. The fleet has headroom to spend and is sitting idle ` +
       `instead; the only prior symptom was a bare \`daemon.idle\` line every poll.` +
-      (heldMs === undefined ? "" : ` The queue has been starved for ${minutes(heldMs)} min, longer than most past episodes took to clear.`),
+      (heldMs === undefined ? "" : ` The queue has been starved for ${minutes(heldMs)} min, longer than most past episodes took to clear.`)
+      + (shadow ? ` ${SHADOW_STARVATION_NOTE}` : ""),
     options: [
       {
         label: "resolve the blockers",
@@ -1505,8 +1511,34 @@ function starvationEscalation(census: StarvationCensus, runId: string, heldMs?: 
         detail: "If the blockers are already being worked, no action is needed — the daemon keeps polling and re-arms this notice once it next dispatches.",
       },
     ],
-    recommendation: "resolve the blockers",
+    recommendation: shadow && census.circuitBroken.count === 0 ? "acknowledge and wait" : "resolve the blockers",
   };
+}
+
+/** W1-T18950: the page the fleet closed last, when every task of this census was already named by it. A truncated id list,
+ *  on either side, names nothing. Reads the ledger rows only: the newest `dispatch.starvation.escalated` row that a later
+ *  `dispatch.starvation.cleared` row (not a pending one) closed, with no close failure. */
+function pageNamingEveryTask(census: StarvationCensus, lines: ReadonlyArray<Record<string, unknown>>): string | undefined {
+  let page: Record<string, unknown> | undefined;
+  let closed: Record<string, unknown> | undefined;
+  for (const l of lines) {
+    if (l.step === "dispatch.starvation.escalated" && l.stage !== "notice" && typeof l.issue_url === "string") page = l;
+    else if (l.step === "dispatch.starvation.cleared" && l.stage !== "pending" && page !== undefined) {
+      closed = l.failure === undefined && l.issue_url === page.issue_url ? page : undefined;
+      page = undefined;
+    }
+  }
+  if (closed === undefined) return undefined;
+  const named = new Set<string>();
+  for (const key of ["circuit_broken", "blocked", "unmet_deps"]) {
+    const ids = closed[`${key}_ids`];
+    if (!Array.isArray(ids) || closed[key] !== ids.length) return undefined;
+    for (const id of ids) named.add(String(id));
+  }
+  const buckets = [census.circuitBroken, census.blocked, census.unmetDeps];
+  const wanted = buckets.flatMap((b) => b.ids);
+  if (wanted.length === 0 || buckets.some((b) => b.truncated > 0 || b.count !== b.ids.length)) return undefined;
+  return wanted.every((id) => named.has(id)) ? String(closed.issue_url) : undefined;
 }
 
 /** `stage` is absent on a page filed at the first observation. */
@@ -1601,8 +1633,21 @@ export function escalateStarvation(census: StarvationCensus, ctx: StarvationCtx)
   const heldPage = history?.openedAtMs !== undefined && history.pagedAtMs === undefined;
   if (lastEscalatedIdx !== -1 && lastEscalatedIdx > lastDispatchIdx && !heldPage) return;
 
-  const issueUrl = tryEscalate(starvationEscalation(census, ctx.runId), {
-    issues: ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo),
+  const issues = ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo);
+  // W1-T18950: the same tasks holding the queue again are the page the fleet closed last, reopened rather than a new one.
+  const named = lines && issues.reopenWithComment ? pageNamingEveryTask(census, lines) : undefined;
+  if (named !== undefined) {
+    try {
+      issues.reopenWithComment!(named, `oper#queue-starvation-2026-08-03: the queue is starved again by the tasks this page already named, so it is reopened.${ctx.mode === "shadow" ? ` ${SHADOW_STARVATION_NOTE}` : ""}`);
+      appendLedger(ctx.ledgerPath, starvationRow(census, ctx.runId, named, { reopened: true }));
+      return;
+    } catch (error) {
+      // A page that cannot be reopened is replaced by a new one below, so the operator is always told.
+      console.error(`starvation page ${named} could not be reopened, so opening a new one: ${String((error as Error)?.message ?? error)}`);
+    }
+  }
+  const issueUrl = tryEscalate(starvationEscalation(census, ctx.runId, undefined, ctx.mode), {
+    issues,
     ledgerPath: ctx.ledgerPath,
     runId: ctx.runId,
   });
