@@ -199,7 +199,7 @@ import { proofDebtPopulationPermit } from "./lib/inbox-retirement.js";
 import { GARDEN_PLAN_FLAG, GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled } from "./lib/garden-registry.js";
 import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveInChild, productionStuckStatePorts, readApproveRelease, runStuckStateGardener } from "./lib/stuck-state-gardener.js";
 import { fileEfficiencyVia, fileMeasuredShardVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
-import { memoryShard, runMemoryWaste } from "./lib/memory-waste.js";
+import { gitMemoryHistory, memoryShard, runMemoryWaste } from "./lib/memory-waste.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
 import { handShipArgs, runHandShip, stopHandShip, waitForHandShipStop, withHandShipRun } from "./lib/hand-ship.js";
@@ -28527,7 +28527,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       return async () => {
         await efficiency();
         await runMemoryWaste({
-          stateDir, log, escalate: raiseDuplicate, file: (finding) => fileMemory((root) => memoryShard(finding, root)),
+          stateDir, log, escalate: raiseDuplicate, history: gitMemoryHistory(repoRoot, async () => (await bothPlans()).filter(taskOpen)), file: (finding) => fileMemory((root) => memoryShard(finding, root)),
           tasks: async () => new Map([
             ...stagedTaskFileOrigins(config.root).map((s) => [s.origin, { id: s.relPath, state: "open" as const }] as const),
             ...(await bothPlans()).flatMap((task) => task.origin?.startsWith("memory:")
