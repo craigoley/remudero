@@ -12,7 +12,8 @@ function header(remaining: number, newline = "\n") {
 
 test("slurped GitHub pages retain every page and the last rate-limit headers", () => {
   for (const newline of ["\n", "\r\n"]) {
-    const pages = [[{ number: 1, body: "HTTP/2.0 200 OK\nX-Header: data\n\ncontent" }], [{ number: 2 }], []];
+    const head = { repo: { full_name: "acme/app" } };
+    const pages = [[{ number: 1, head, body: "HTTP/2.0 200 OK\nX-Header: data\n\ncontent" }], [{ number: 2, head }], []];
     const output = `[${pages.map((page, i) => header(99 - i, newline) + JSON.stringify(page)).join(",")}]`;
     let limit: GhRateLimitReading | undefined;
     assert.deepEqual(ghJson(args, (reading) => { limit = reading; }, () => output), pages);

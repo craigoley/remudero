@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { rmSync } from "node:fs";
 import { test } from "node:test";
 import { runStepsAsync } from "#src/lib/git-push.js";
 import { ghJson, ghJsonAsync, withHeadRepositoriesStated } from "#src/lib/github-transport.js";
@@ -23,6 +24,9 @@ test("the open pull request list leaves out a head in another repository and rec
   assert.deepEqual(buildOpenPrViews("acme", "core", ledgerPath, { ...VIEW_DEPS, fetch: alone.fetch }), []);
   assert.deepEqual(alone.reads, [`repos/${OWN}/pulls?state=open&per_page=100`], "its checks and status are not read");
   assert.equal(left().length, 1, "a later pass adds no second row");
+  rmSync(ledgerPath);
+  buildOpenPrViews("acme", "core", ledgerPath, { ...VIEW_DEPS, fetch });
+  assert.equal(left().length, 0, "nor does a pass after the ledger rotated");
 });
 
 test("a head repository that GitHub leaves out of its answer is unreadable and refused", async () => {

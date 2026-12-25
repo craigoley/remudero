@@ -47,7 +47,7 @@ function pullRow(prNumber: number, headSha: string, repo: string): Record<string
   const touched = new Date(Date.now() - 86_400_000).toISOString();
   return { number: prNumber, html_url: `https://github.com/o/${repo}/pull/${prNumber}`, state: "open", draft: false,
     title: `feat: ${prNumber}`, body: `Remudero-Task: W1-T${prNumber}`, updated_at: touched,
-    created_at: touched, head: { ref: `run-W1-T${prNumber}-1`, sha: headSha } };
+    created_at: touched, head: { ref: `run-W1-T${prNumber}-1`, sha: headSha, repo: { full_name: `o/${repo}` } } };
 }
 
 function hookFixture(ownPr: OpenPrView) {
