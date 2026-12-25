@@ -76,6 +76,38 @@ test("the REAL monolith splits into exactly its own task ids, so the block bound
   assert.deepEqual([...rawChangedTaskIds([monolith], [edited])], [anyId]);
 });
 
+// ── W1-T15674: a record that opens with `- repo:` is its own record ──────────────────────────
+
+function repoFirst(id: string | undefined, design: string): string {
+  const idLine = id === undefined ? [] : [`  id: ${id}`];
+  return ["- repo: remudero", ...idLine, "  design: |", `    ${design}`, "  status: queued", ""].join("\n");
+}
+
+test("splitTaskRecordBlocks keys a repo-first record by its own id, not the record above it", () => {
+  const blocks = splitTaskRecordBlocks(shard("T1", "a") + repoFirst("T2", "b"));
+  assert.deepEqual([...blocks], [["T1", shard("T1", "a").trimEnd()], ["T2", repoFirst("T2", "b").trimEnd()]]);
+});
+
+test("a repo-first record with no id is skipped, not absorbed by the record above it", () => {
+  const blocks = splitTaskRecordBlocks(shard("T1", "a") + repoFirst(undefined, "b"));
+  assert.deepEqual([...blocks], [["T1", shard("T1", "a").trimEnd()]]);
+});
+
+test("an edit to a repo-first record registers under its own id, not the record above it", () => {
+  const above = shard("T1", "a");
+  const changed = rawChangedTaskIds([above + repoFirst("T2", "b")], [above + repoFirst("T2", "b EDITED")]);
+  assert.deepEqual([...changed], ["T2"]);
+});
+
+test("an id-first corpus splits to the same blocks as before", () => {
+  const nested = ["- id: T2", "  files:", "  - a.ts", "  design: |", "    - a bullet", "    id: nested", "", ""].join("\n");
+  const blocks = splitTaskRecordBlocks("# header\n" + shard("T1", "a") + nested + shard("T3", "c") + "\n");
+  assert.deepEqual(
+    [...blocks],
+    [["T1", shard("T1", "a").trimEnd()], ["T2", nested.trimEnd()], ["T3", shard("T3", "c").trimEnd()]],
+  );
+});
+
 // ── (ii) the real --base path: #1544's vacuous result, reproduced then locked out ───────────
 
 /** W1-T515: `planPath` is now explicit. It used to default to the LIVE `plan/tasks.yaml`, which is
