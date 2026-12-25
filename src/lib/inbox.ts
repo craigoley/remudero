@@ -15,7 +15,7 @@ import { basename, dirname, extname, join, resolve as resolvePath } from "node:p
 import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
-import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "./task-linter.js";
+import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn, workflowPaths } from "./task-linter.js";
 import { bestNearDuplicate, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
 import { isGhRateLimitError } from "./status.js";
@@ -2983,11 +2983,6 @@ export function queueDraftedBlockedTasks(fragmentYaml: string): string {
   return queued;
 }
 
-/** W1-T14659: a task that edits `.github/workflows/`, which the fleet App cannot push, so it needs an operator build. */
-function declaresWorkflowPath(task: { files?: readonly string[] }): boolean {
-  return (task.files ?? []).some((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
-}
-
 /** Lint a drafted fragment exactly as `rmd approve` will: both pass {@link draftFilingLintOptions} (W1-T8714, W1-T9039), a
  *  new task's filing lint. A fragment that does not parse is one block violation, so it drives a redraft. */
 export function lintDraftedFragment(
@@ -3031,7 +3026,7 @@ export function lintDraftedFragment(
     // and drain's isDispatchEligible holds it as verify-not-auto until a second release, so the approved work never runs
     // (W1-T13650, 2026-11-18; widened from the parked asks to every proposal by W1-T14659). A task that declares a workflow
     // path is the exception: the fleet App cannot push it, so an operator builds it and `verify: human` is honest.
-    if (task.verify === "human" && !declaresWorkflowPath(task)) violations.push({
+    if (task.verify === "human" && workflowPaths(task).length === 0) violations.push({
       check: "draft-human-ask-repeated", severity: "block",
       message: `${task.id} is verify: human, but approving ${proposalId} already gives the human judgment; file it verify: auto ` +
         (parkedProposalTaskId(proposalId) !== undefined
