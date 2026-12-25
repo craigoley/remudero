@@ -19,7 +19,7 @@ test("W1-T18969 criterion 1: a saved board's code is the same in two bundles tha
   const ownUrls = { name: "own-urls", setup: (b: { onLoad(on: { filter: RegExp }, load: (file: { path: string }) => object): void }) => b.onLoad({ filter: /\/(src|scripts)\/.*\.(ts|mjs)$/ }, ({ path }) =>
     ({ loader: "ts", contents: `const ownUrl = ${JSON.stringify(pathToFileURL(path).href)}; ${readFileSync(path, "utf8").replace(/^#!.*/, "").replaceAll("import.meta.url", "ownUrl")}` })) };
   const codeIn = async (others: string): Promise<{ code: string; text: string }> => {
-    const contents = `import { boardFoldCode, createBoardProjection } from "./src/lib/board-projection.ts";\n${others}
+    const contents = `import { boardFoldCode, createBoardProjection } from ${JSON.stringify(join(REPO_ROOT, "src", "lib", "board-projection.ts"))};\n${others}
       console.log(JSON.stringify({ code: boardFoldCode(), text: String(createBoardProjection) }));`;
     const { outputFiles } = await build({ stdin: { contents, resolveDir: REPO_ROOT, loader: "ts" }, bundle: true, write: false, platform: "node", format: "esm", packages: "external", keepNames: true, logLevel: "silent",
       plugins: [ownUrls] });
