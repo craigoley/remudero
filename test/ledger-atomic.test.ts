@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { appendLiveLedgerRow } from "#scripts/lib/append-live-ledger-row.mjs";
 import { realWriteAtomicIo } from "#src/lib/fs-race-safe.js";
@@ -194,6 +194,7 @@ while (!existsSync(mark + ".go")) Atomics.wait(new Int32Array(new SharedArrayBuf
 writeFileSync(mark + ".calling", "");
 if (writer === "appendProducerLedger") lib.appendProducerLedger(path, "daemon", { step: row.step, run_id: writer }, { ceilingBytes: 1e12 });
 else if (writer === "appendLiveLedgerRow") lib.appendLiveLedgerRow(path, JSON.stringify(row) + "\\n");
+else if (writer === "appendFlakeLedger") lib.appendFlakeLedger([{ file: "f.test.ts", test: "t" }], "first attempt failed", { path });
 else lib[writer](path, row, { ceilingBytes: 1e12 });
 writeFileSync(mark + ".done", "");
 `;
@@ -209,10 +210,10 @@ eval "$5"
 : > "$MARK.done"
 `;
 
-const nodeWriter = (name: string, module = "../src/lib/ledger.ts"): Writer => ({
+const nodeWriter = (name: string, module = "src/lib/ledger.ts"): Writer => ({
   name,
   needle: `"run_id":"${name}"`,
-  command: (ledgerPath, mark) => [process.execPath, ["--import", "tsx", "--input-type=module", "-e", NODE_WRITER, new URL(module, import.meta.url).href, ledgerPath, name, mark]],
+  command: (ledgerPath, mark) => [process.execPath, ["--import", "tsx", "--input-type=module", "-e", NODE_WRITER, pathToFileURL(join(repoRoot(), module)).href, ledgerPath, name, mark]],
 });
 
 /** The production shell writers, each as its script defines it, and the step of the row it appends. */
@@ -227,7 +228,8 @@ const shellWriter = ({ script, call, step }: (typeof SHELL_WRITERS)[number]): Wr
   command: (ledgerPath, mark) => ["bash", ["-c", SHELL_WRITER, "writer", join(repoRoot(), "deploy", script), ledgerPath, dirname(ledgerPath), mark, call]],
 });
 
-const SCRIPT_WRITER = nodeWriter("appendLiveLedgerRow", "../scripts/lib/append-live-ledger-row.mjs");
+const SCRIPT_WRITER = nodeWriter("appendLiveLedgerRow", "scripts/lib/append-live-ledger-row.mjs");
+const FLAKE_WRITER: Writer = { ...nodeWriter("appendFlakeLedger", "scripts/test-with-retry.mjs"), needle: '"step":"test.flake_retry"' };
 
 /** Rotate while every writer appends inside the window between tail capture and rename. */
 async function appendDuringRotation(writers: Writer[]): Promise<void> {
@@ -239,7 +241,7 @@ async function appendDuringRotation(writers: Writer[]): Promise<void> {
     const { NODE_V8_COVERAGE: _c, NODE_OPTIONS: _o, NODE_TEST_CONTEXT: _t, ...env } = process.env;
     const children = writers.map((writer, i) => {
       const [command, args] = writer.command(ledgerPath, marks[i]!);
-      const child = spawn(command, args, { cwd: REPO_ROOT, env, stdio: ["ignore", "ignore", "pipe"] });
+      const child = spawn(command, args, { cwd: repoRoot(), env, stdio: ["ignore", "ignore", "pipe"] });
       let stderr = "";
       child.stderr.on("data", (d) => (stderr += d));
       const exited = new Promise<void>((resolve, reject) => {
@@ -275,7 +277,7 @@ test("rotateLedger: an append arriving after tail capture is preserved across at
 test("appendLedger: live-ledger writers wait for rotation to finish before appending", async () => {
   await appendDuringRotation([
     nodeWriter("appendLedger"), nodeWriter("appendLedgerWhole"), nodeWriter("appendProducerLedger"),
-    SCRIPT_WRITER, ...SHELL_WRITERS.map(shellWriter),
+    SCRIPT_WRITER, FLAKE_WRITER, ...SHELL_WRITERS.map(shellWriter),
   ]);
 });
 
