@@ -14,6 +14,7 @@ import { gunzipSync as nodeGunzipSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
+import { enterKeptRead } from "./kept-reads.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
 import { MOVED_FROM_VALUE, type DependencyMergeEvidence, type Plan, type Task, type TaskStatus } from "./plan.js";
 import type { PlanShardRecord } from "./plan-reconcile.js";
@@ -1196,18 +1197,20 @@ export function readLedgerLines(
 function parseLedgerContent(path: string, content: string, onTorn?: (raw: string) => void, keep?: (line: string) => boolean): LedgerLines {
   const out: Array<Record<string, unknown>> = [];
   let torn = 0;
+  let bytes = 0;
   for (const raw of content.split("\n")) {
     const l = raw.trim();
     if (!l || (keep && !keep(l))) continue;
     try {
       out.push(JSON.parse(l) as Record<string, unknown>);
+      bytes += l.length;
     } catch {
       torn++;
       onTorn?.(l);
       console.error(`ledger: dropping unparseable line in ${path}: ${l}`);
     }
   }
-  return withReadMeta(out, torn, true);
+  return enterKeptRead("live-read", withReadMeta(out, torn, true), { entries: out.length, bytes });
 }
 
 /** W1-T6358: one fd read a selection pass shares; absent is `identity: undefined`, other errors propagate. */

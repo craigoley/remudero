@@ -27,6 +27,7 @@ import { readFileSync } from "node:fs";
 import { constants as perfConstants, performance, PerformanceObserver } from "node:perf_hooks";
 import { GCProfiler, getHeapCodeStatistics, getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import { systemClock, type Clock } from "./clock.js";
+import type { keptLedgerReads, KeptRead } from "./kept-reads.js";
 import type { LedgerMemoHolderReading } from "./ledger-union.js";
 import type { HolderReading } from "./serve-memory.js";
 import { installSourceMapCount, sourceMapsParsed, type SourceMapsParsedReading } from "./source-map-count.js";
@@ -173,6 +174,16 @@ export function ledgerMemoBookHolders(read: () => readonly LedgerMemoHolderReadi
   }));
 }
 
+/** W1-T18932: every whole ledger read still in memory, one holder per kind and caller. The name says who asked for the
+ *  read, which is a lead to who keeps it, not proof. */
+export function keptReadHolders(read: typeof keptLedgerReads): DaemonMemoryHolder[] {
+  return read().map(({ name, kind, instances, entries, bytes }) => ({
+    name: `${kind}:${name}`,
+    kind,
+    size: () => ({ entries, bytes, basis: "accounted", ...(instances > 1 ? { parts: { instances } } : {}) }),
+  }));
+}
+
 /** A holder sized by its entry count and the census's per-entry figure, walked until the census has measured it. */
 export function censusHolder(name: string, kind: string, calibrationKey: string, entries: () => number, roots: () => readonly unknown[],
   table: Readonly<Record<string, CensusCalibration>> = DAEMON_MEMORY_CALIBRATION): DaemonMemoryHolder {
@@ -215,13 +226,15 @@ type PlanLike = { tasks?: readonly unknown[] };
  * and one in the published tick read, and a PlanBlobCache reload shares task objects with the plan before it. So the
  * holder counts DISTINCT plan objects (the refs it is given now, plus every plan it was shown that is still alive) and
  * sizes DISTINCT task objects among them: a shared task is counted once, a structured clone's tasks are not shared.
+ * W1-T18932: with `reads`, a plan any reader in this process loaded and that is still alive counts too. A part
+ * `read_by:<caller>` is the tasks of the plans that function asked for: a lead to who keeps them, not proof.
  */
-export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; table?: Readonly<Record<string, CensusCalibration>> }): {
+export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; reads?: () => readonly Pick<KeptRead, "caller" | "target">[]; table?: Readonly<Record<string, CensusCalibration>> }): {
   observe(plan: unknown): void;
   holder(): DaemonMemoryHolder;
 } {
   let tracked: Array<WeakRef<object>> = [];
-  const alive = (): { plans: object[]; pinned: number } => {
+  const alive = (): { plans: object[]; pinned: number; readBy: Map<string, object[]> } => {
     const plans = new Set<object>();
     for (const ref of opts.refs()) if (typeof ref === "object" && ref !== null) plans.add(ref);
     const pinned = plans.size;
@@ -230,7 +243,12 @@ export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; table
       if (plan !== undefined) plans.add(plan);
       return plan !== undefined;
     });
-    return { plans: [...plans], pinned };
+    const readBy = new Map<string, object[]>();
+    for (const { caller, target } of opts.reads?.() ?? []) {
+      plans.add(target);
+      readBy.set(caller, [...readBy.get(caller) ?? [], target]);
+    }
+    return { plans: [...plans], pinned, readBy };
   };
   const distinctTasks = (plans: readonly object[]): Set<unknown> => {
     const tasks = new Set<unknown>();
@@ -247,10 +265,11 @@ export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; table
       name: "plan-copies",
       kind: "plan-copies",
       size: () => {
-        const { plans, pinned } = alive();
+        const { plans, pinned, readBy } = alive();
         const tasks = distinctTasks(plans).size;
         const estimate = censusEstimate("plan.task", tasks, opts.table);
-        return estimate && { ...estimate, entries: plans.length, parts: { pinned, tracked: plans.length - pinned, distinct_tasks: tasks } };
+        const callers = Object.fromEntries([...readBy].map(([caller, read]) => [`read_by:${caller}`, distinctTasks(read).size]));
+        return estimate && { ...estimate, entries: plans.length, parts: { pinned, tracked: plans.length - pinned, distinct_tasks: tasks, ...callers } };
       },
       walk: () => {
         const { plans } = alive();
@@ -271,6 +290,8 @@ export interface DaemonHolderSources {
   tickRead?: () => Record<string, unknown> | undefined;
   /** ledger-union.ts's memo book. */
   ledgerMemos?: () => readonly LedgerMemoHolderReading[];
+  /** kept-reads.ts's book of whole ledger reads (W1-T18932). */
+  keptReads?: typeof keptLedgerReads;
   /** Whether this isolate source-maps its stacks (the source-map cache holder). Given, the source-map count is
    *  installed (W1-T9822) so the holder can size the maps parsed. */
   sourceMapsEnabled?: () => boolean;
@@ -303,6 +324,8 @@ export function daemonHolderSource(sources: DaemonHolderSources): () => DaemonMe
   }
   const ledgerMemos = sources.ledgerMemos;
   if (ledgerMemos) registry.addSource("ledger-memos", () => ledgerMemoBookHolders(ledgerMemos));
+  const keptReads = sources.keptReads;
+  if (keptReads) registry.addSource("kept-reads", () => keptReadHolders(keptReads));
   if (sources.sourceMapsEnabled) {
     const count = sources.sourceMapCount ?? { install: installSourceMapCount, read: sourceMapsParsed };
     count.install();
