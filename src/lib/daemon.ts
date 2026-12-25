@@ -4019,6 +4019,21 @@ export function stepSreGovernor(
   return verdicts;
 }
 
+/**
+ * W1-T18731: the `daemon.retro_trigger.run_failed` row's fields. The row carried only the message, and for the
+ * retro subprocess that is "failed (exit 1)" for every cause (a red retro PR, a non-plan-only diff, a thrown error),
+ * so nine rows could not be told apart. The child's exit code, signal and bounded stderr tail ride along when the
+ * error carries them; the row is still written on every failure.
+ */
+export function retroRunFailedFields(e: unknown): Record<string, unknown> {
+  const err = e as { message?: unknown; exitCode?: unknown; signal?: unknown; stderrTail?: unknown } | null | undefined;
+  const fields: Record<string, unknown> = { error: String(err?.message ?? e) };
+  if (typeof err?.exitCode === "number") fields.exit_code = err.exitCode;
+  if (typeof err?.signal === "string") fields.signal = err.signal;
+  if (typeof err?.stderrTail === "string" && err.stderrTail !== "") fields.stderr_tail = err.stderrTail.slice(-2048);
+  return fields;
+}
+
 /** The needs-human issue for a governor stop — one per runbook, whatever incident was burning. */
 function sreGovernorEscalation(runbook: string, verdict: SreGovernorVerdict): Escalation {
   return {
@@ -9893,7 +9908,7 @@ export async function runDaemon(
                   diskHeadroomLatch,
                   sweepRetrigger,
                 ).catch((e) => {
-                  log("daemon.retro_trigger.run_failed", { error: String((e as Error)?.message ?? e) });
+                  log("daemon.retro_trigger.run_failed", retroRunFailedFields(e));
                 }),
                 { actionKind: "retro", taskId: "DAEMON" },
               );
