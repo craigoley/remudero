@@ -11,7 +11,7 @@ import { fullCollection } from "#src/lib/daemon-memory-policy.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, readLedgerUnionRecordsMemoized, type LedgerRotationMemo,
 } from "#src/lib/ledger-union.js";
-import { loadPlan, planFileParseCountsForTests } from "#src/lib/plan.js";
+import { loadPlan, mergePlanBlobsQuarantiningDuplicates, PlanBlobCache, planFileParseCountsForTests } from "#src/lib/plan.js";
 import { forgetRebuildableCaches } from "#src/lib/rebuildable-caches.js";
 import { createEscalationTriageHistoryReader } from "#src/lib/sweep.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -122,17 +122,40 @@ test("W1-T18930: the plan's kept parses are dropped, a plan already handed out i
 
 test("W1-T18930: the row of an agent's start names what was dropped and what loading it had cost", async (t) => {
   const { dir } = corpus(t);
-  const union = createIncrementalLedgerUnion({ holder: "test.row", reducerVersion: "1" });
   forgetRebuildableCaches();
-  union(dir, { step: [STEP] });
+  const clock = { ms: 0 };
+  t.mock.method(performance, "now", () => clock.ms);
+  /** Reads one ledger file, which takes `ms` on the mocked clock. */
+  const takes = (ms: number) => async (path: string) => { clock.ms += ms; return readFile(path); };
+  // A review reads a pending claim's heartbeats this way: no digest, so the rows stay and their load is not a drop's cost.
+  const kept = createLedgerRotationMemo(wanted, { holder: "test.kept", readFile: takes(1000) });
+  await memoRead(dir, kept);
+  const dropped = createLedgerRotationMemo(wanted, { holder: "test.dropped", durableDigest: { reducerVersion: "1" }, readFile: takes(30) });
+  await memoRead(dir, dropped);
+  const reader = createEscalationTriageHistoryReader({ slice: { holder: "test.read", steps: [STEP] }, readFile: takes(5) });
+  await reader(dir);
+
   const order: string[] = [];
-  const row = await collectAtAgentWait({
+  const atStart = () => collectAtAgentWait({
     forget: () => { order.push("forget"); return forgetRebuildableCaches(); }, collect: () => { order.push("collect"); },
   });
+  const row = await atStart();
   assert.deepEqual(order, ["forget", "collect"], "dropped first, so that the collection frees it");
-  assert.match(row.largest_forgotten_caches, /test\.row=\d+\.\d/);
+  assert.match(row.largest_forgotten_caches, /test\.dropped=\d+\.\d/);
+  assert.match(row.largest_forgotten_caches, /test\.read=\d+\.\d/);
+  assert.equal(named(row, "test.kept"), false);
   assert.ok(row.forgotten_cache_bytes > 0);
-  assert.ok(row.cache_load_ms >= 0);
-  assert.equal(union.size().entries, 0);
-  await collectAtAgentWait();
+  assert.equal(row.cache_load_ms, 70, "two files at 30 ms and two at 5 ms; the kept cache's 2,000 ms are not in it");
+  assert.equal(kept.size(), 2);
+  assert.deepEqual([(await atStart()).cache_load_ms, (await atStart()).forgotten_cache_bytes], [0, 0], "nothing is counted twice");
+});
+
+test("W1-T18930: parses that another plan cache keeps are not in the row", (t) => {
+  forgetRebuildableCaches();
+  let ticks = 0;
+  t.mock.method(performance, "now", () => ticks++);
+  const other = new PlanBlobCache();
+  mergePlanBlobsQuarantiningDuplicates([{ label: "origin/main:plan/tasks.yaml", text: "- id: W1-T900003\n  title: Test task\n  repo: remudero\n  type: implement\n  files: [src/a.ts]\n" }], other);
+  assert.ok(other.parseMs > 0, "control: the parse took time");
+  assert.deepEqual(forgetRebuildableCaches(), { forgotten_cache_bytes: 0, largest_forgotten_caches: "", cache_load_ms: 0 });
 });

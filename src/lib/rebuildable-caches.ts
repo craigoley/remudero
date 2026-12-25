@@ -9,46 +9,31 @@
 //
 // The owners do not import this module: ledger-union.ts is baked into the host's supervisor, whose image lists every import.
 
-import { forgetLedgerMemos, ledgerMemoLoadMs } from "./ledger-union.js";
-import { forgetPlanParses, planParseMs } from "./plan.js";
+import { forgetLedgerMemos } from "./ledger-union.js";
+import { forgetPlanParses } from "./plan.js";
 
-/** What one source of caches let go of. */
-export interface ForgottenCache { name: string; approx_bytes: number }
-
-interface RebuildableSource {
-  /** Drops what it can and names it. A cache that is being loaded at that moment is left alone. */
-  forget: () => ForgottenCache[];
-  /** Milliseconds this process has spent loading these caches so far. */
-  loadMs: () => number;
-}
-
-const sources: readonly RebuildableSource[] = [
-  { forget: forgetLedgerMemos, loadMs: ledgerMemoLoadMs },
-  { forget: forgetPlanParses, loadMs: planParseMs },
-];
+/** Each drops what it can and names it, with the time its loading took since it was last dropped. A cache that is being
+ *  loaded at that moment is left alone. */
+const sources = [forgetLedgerMemos, forgetPlanParses];
 
 export interface ForgottenCaches {
   /** The caches' own accounts of their rows, not a heap reading. */
   forgotten_cache_bytes: number;
   /** The largest ones, as `name=MiB`, so that one row says what a waiting process had been holding. */
   largest_forgotten_caches: string;
-  /** Time spent loading these caches since the last time they were dropped: what dropping them cost. */
+  /** Time spent loading the caches this drop let go of, each since it was last dropped. A cache that stays is not in it. */
   cache_load_ms: number;
 }
 
 const LARGEST_NAMED = 6;
-let loadMsAtLastForget = 0;
 
 /** Drops every rebuildable cache of this process. For a run child only: a daemon would load them again on its next pass. */
 export function forgetRebuildableCaches(): ForgottenCaches {
-  const loadedMs = sources.reduce((sum, source) => sum + source.loadMs(), 0);
-  const forgotten = sources.flatMap((source) => source.forget()).sort((a, b) => b.approx_bytes - a.approx_bytes);
-  const cache_load_ms = Math.round(loadedMs - loadMsAtLastForget);
-  loadMsAtLastForget = loadedMs;
+  const forgotten = sources.flatMap((forget) => forget()).sort((a, b) => b.approx_bytes - a.approx_bytes);
   return {
     forgotten_cache_bytes: forgotten.reduce((sum, cache) => sum + cache.approx_bytes, 0),
     largest_forgotten_caches: forgotten.slice(0, LARGEST_NAMED)
       .map((cache) => `${cache.name}=${(cache.approx_bytes / (1024 * 1024)).toFixed(1)}`).join(","),
-    cache_load_ms,
+    cache_load_ms: Math.round(forgotten.reduce((sum, cache) => sum + cache.load_ms, 0)),
   };
 }

@@ -1421,10 +1421,6 @@ export function parsedPlanBlobs(blobs: ReadonlyArray<{ label: string; text: stri
   });
 }
 
-/** Time this process spent parsing plan files that no kept parse answered. */
-let parseMs = 0;
-export const planParseMs = (): number => parseMs;
-
 /** One path's current pin only. A merge replaces the entries after validation succeeds. */
 export class PlanBlobCache {
   entries = new Map<string, CachedPlanBlob>();
@@ -1432,6 +1428,8 @@ export class PlanBlobCache {
   retained = new Map<string, CachedPlanBlob>();
   parsedBlobs = 0;
   reusedBlobs = 0;
+  /** Time spent on the parses this cache keeps. */
+  parseMs = 0;
 }
 
 /** Ref labels are `<ref>:<repo-relative path>`; changing the ref must not invalidate unchanged content. */
@@ -1486,7 +1484,7 @@ function cachedBlobParser(
             ? { prefix: "task", message: err.message.slice(taskPrefix.length) }
             : { prefix: "plain", message: err.message };
       }
-      parseMs += performance.now() - started;
+      cache.parseMs += performance.now() - started;
     }
     next.set(path, entry);
     return answerBlob(entry, label, onDuplicate);
@@ -1878,12 +1876,15 @@ const PARSED_PLAN_FILE_BYTES = 10 * 1024;
 
 // W1-T18930: a parse is a function of its file's text alone, so the next load parses the same tasks again. A plan already
 // handed out keeps its tasks and is untouched, and a load under way keeps the store it began with.
-export function forgetPlanParses(): { name: string; approx_bytes: number }[] {
-  let files = 0;
-  for (const cache of planAtRefParseCaches.values()) files += cache.retained.size;
+export function forgetPlanParses(): { name: string; approx_bytes: number; load_ms: number }[] {
+  let files = 0, load_ms = 0;
+  for (const cache of planAtRefParseCaches.values()) {
+    files += cache.retained.size;
+    load_ms += cache.parseMs;
+  }
   if (files === 0) return [];
   planAtRefParseCaches.clear();
-  return [{ name: "plan-parses", approx_bytes: files * PARSED_PLAN_FILE_BYTES }];
+  return [{ name: "plan-parses", approx_bytes: files * PARSED_PLAN_FILE_BYTES, load_ms }];
 }
 
 /** W1-T13969: {@link loadPlanAtRefAsync}'s parses for one plan path, kept for the process's lifetime. Each shard's entry

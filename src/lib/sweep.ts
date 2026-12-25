@@ -43353,7 +43353,14 @@ export function createEscalationTriageHistoryReader(
   const union = createIncrementalLedgerUnion({ ...identity, rawPattern, strictFileIdentity: slice.strictFileIdentity,
     verifyRotationContents: slice.verifyCurrentRotationContents,
     // The next pass then loads every rotation off the loop again, rather than leaving the union to read them on it.
-    onForget: () => { loaded = new Map(); kept.clear(); snapshotKeys.clear(); } }, { ...fsDeps,
+    onForget: () => {
+      loaded = new Map();
+      kept.clear();
+      snapshotKeys.clear();
+      const spent = loadMs;
+      loadMs = 0;
+      return spent;
+    } }, { ...fsDeps,
     readFileSync: (path) => counted(path, () => fsDeps.readFileSync(path)),
     readRangeSync: (path, start, end) => counted(path, () => (fsDeps.readRangeSync ?? realLedgerFs.readRangeSync)(path, start, end)),
   });
@@ -43363,6 +43370,7 @@ export function createEscalationTriageHistoryReader(
   const pattern = rawPattern ?? new RegExp(steps.map((step) => step.replaceAll(".", "\\.")).join("|"));
   const statKey = (path: string): string => rotationStatKey(stat(path), slice.strictFileIdentity);
   let loaded = new Map<string, string>();
+  let loadMs = 0;
   const kept = new Map<string, TriageSliceRotationRead>();
   const snapshotKeys = new Map<string, ReadonlyMap<string, string>>();
   const snapshotPath = (stateDir: string): string => join(stateDir, "cache", "rotation-slices",
@@ -43529,6 +43537,8 @@ export function createEscalationTriageHistoryReader(
           if (slice.sharedSnapshot) kept.set(entry.path, { key, read });
         } else if (io.parseAll) strictUnread.add(entry.path);
       }
+      // The union holds these rows from here on, so the memo lets go of them and its time counts as the union's.
+      loadMs += memo.forget() ?? 0;
     }
     for (const path of strictUnread) if (!stats.has(path)) strictUnread.delete(path);
     loaded = stats;
