@@ -32,7 +32,11 @@ const candidate: StaleEscalationRejudgeCandidate = {
 };
 
 test("W1-T18733 criterion 1: sweep.escalation_auto_resolve.failed no longer recurs", async () => {
-  const rows: Record<string, unknown>[] = [];
+  const rows: Record<string, unknown>[] = [{
+    step: "escalation.issue_opened",
+    issue_url: issueUrl,
+    triage_subject: candidate.escalation,
+  }];
   let attempts = 0;
   const deps = {
     ledgerPath: "/tmp/unused-ledger",
@@ -46,9 +50,14 @@ test("W1-T18733 criterion 1: sweep.escalation_auto_resolve.failed no longer recu
     },
   };
   await runStaleEscalationRejudge([candidate], deps);
-  const { judgedStateKeys } = indexEscalationTriageHistory(rows);
-  await runStaleEscalationRejudge([candidate], { ...deps, alreadyJudgedStateKeys: judgedStateKeys });
+  const { births, judgedStateKeys } = indexEscalationTriageHistory(rows);
+  const changedStateCandidate = { ...candidate, stateKey: "changed-state", referentStateNow: "referent advanced" };
+  await runStaleEscalationRejudge(births.has(issueUrl) ? [changedStateCandidate] : [], {
+    ...deps,
+    alreadyJudgedStateKeys: judgedStateKeys,
+  });
   assert.equal(attempts, 1);
+  assert.equal(births.has(issueUrl), false);
   assert.ok(escalationAutoResolveFailureIssueUrls(rows).has(issueUrl));
 });
 

@@ -43226,13 +43226,19 @@ export function indexEscalationTriageHistory(rows: readonly Record<string, unkno
 } {
   const births = new Map<string, Record<string, unknown>>();
   const judgedStateKeys = new Set<string>();
+  const failedAutoResolveIssueUrls = new Set<string>();
   for (const row of rows) {
     if ((row.step === ESCALATION_REJUDGED_STEP || row.step === ESCALATION_AUTO_RESOLVE_FAILED_STEP) &&
       typeof row.state_key === "string") judgedStateKeys.add(row.state_key);
-    else if (typeof row.issue_url === "string" && row.triage_subject && ESCALATION_TRIAGE_BIRTH_STEPS.includes(String(row.step))) {
+    if (row.step === ESCALATION_AUTO_RESOLVE_FAILED_STEP && typeof row.issue_url === "string") {
+      failedAutoResolveIssueUrls.add(row.issue_url);
+    } else if (typeof row.issue_url === "string" && row.triage_subject && ESCALATION_TRIAGE_BIRTH_STEPS.includes(String(row.step))) {
       births.set(row.issue_url, row);
     }
   }
+  // Production only constructs re-judge candidates from births. Once an auto-resolve
+  // fails, the issue stays operator-owned even if its editable body or referent changes.
+  for (const issueUrl of failedAutoResolveIssueUrls) births.delete(issueUrl);
   return { births, judgedStateKeys };
 }
 
