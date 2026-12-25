@@ -586,7 +586,7 @@ function answeredByFact(facts: (taskId: string) => AnswerRecord[]): (taskId: str
   return (taskId) => facts(taskId).reduce<string | undefined>((newest, fact) => newest === undefined || fact.ts > newest ? fact.ts : newest, undefined);
 }
 
-const asBatched = (r: BoardPrRest): BatchedPr => ({ number: r.number, url: r.url, state: r.state, headRefName: r.headRefName, headRefOid: r.headRefOid, body: r.body, autoMergeRequest: r.autoMergeRequest, title: r.title });
+const asBatched = (r: BoardPrRest): BatchedPr => ({ number: r.number, url: r.url, state: r.state, headRefName: r.headRefName, headRefOid: r.headRefOid, body: r.body, ...(r.bodyCut ? { bodyCut: true } : {}), autoMergeRequest: r.autoMergeRequest, title: r.title });
 
 /** What one parse of the closed/issues snapshot yields for a gateway, and the newest gateway built over it. */
 interface ClosedHalf {
