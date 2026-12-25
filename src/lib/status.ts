@@ -416,6 +416,9 @@ export interface GitHub {
   /** OPTIONAL: the last settled warm walk's cost and quota reading, for the keep-warm pacer (github-refresh-pacer.ts). */
   warmTelemetry?(): WarmRefreshTelemetry;
   seedBoardSnapshot?(cache: BoardSnapshotCache): void;
+  /** W1-T18811: hand back the held PR and issue rows; the next read loads the instance snapshot and asks GitHub for
+   *  what changed. Does nothing where no instance snapshot could give the rows back. */
+  releaseHeldRows?(): void;
   /** W1-T119: failed differs from successful-empty, so defer. W1-T2219: sticky last completed verdict;
    *  never fetch here (asking used to perform the read). */
   readFailed?(): boolean;
@@ -5533,12 +5536,14 @@ export function buildBatchedGithub(
   // discipline — an independent map, the two deltas having independent row shapes and failure modes.
   let knownIssues: BoardIssueRest[] | undefined = issueSeedRows(snapshotCache?.issueSeed());
   let instanceSeedDue = snapshotCache === undefined && opts.ttlMs !== 0 && opts.exec === undefined && opts.fetchAll === undefined;
+  let seededFromInstance = false;
   const seedFromInstance = (): void => {
     if (!instanceSeedDue) return;
     instanceSeedDue = false;
     const cache = instanceBoardSnapshotCache(owner, repo, process.env, opts.log ? { log: opts.log } : {});
     if (!cache) return;
     snapshotCache = cache;
+    seededFromInstance = true;
     knownBoardPrs ??= cache.closedSeed();
     knownIssues ??= issueSeedRows(cache.issueSeed());
   };
@@ -6347,7 +6352,28 @@ export function buildBatchedGithub(
       }
       runPrewarmWorker();
     },
+    // W1-T18811: a run child reads the board once and then waits for its agent, often for an hour, holding every closed
+    // PR's text twice (rows and snapshot lines). Those rows are past their TTL when it reads again, so all they still save
+    // is the delta's starting point, and the snapshot file has that. A missing or refused file gives no starting point:
+    // the next read is then the full walk, never an empty board. The halves go with the rows, so no emptied half can be
+    // served as "GitHub has no PRs".
+    releaseHeldRows() {
+      if (!seededFromInstance || offLoop || prewarmWorker) return;
+      snapshotCache = undefined;
+      knownBoardPrs = undefined;
+      knownIssues = undefined;
+      openHalf = undefined;
+      mergedHalf = undefined;
+      issueCache = undefined;
+      cache = undefined;
+      composedFrom = undefined;
+      trailersOf = undefined;
+      trailerIndexOf = undefined;
+      seededFromInstance = false;
+      instanceSeedDue = true;
+    },
     seedBoardSnapshot(cache) {
+      seededFromInstance = false;
       instanceSeedDue = false;
       snapshotCache = cache;
       knownBoardPrs ??= cache.closedSeed();
