@@ -4,6 +4,8 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R123's ratification scope again drops 6,251,342 older rows to the read budget; G-17 covers only 2026-12-08 to
 # 2026-12-10.
+# R136: the mutation gate's lifetime count reads 5 runs (1,520 killed / 195 survived) against R135's 19 (5,776 / 741);
+# a lifetime total fell, so it is read over a bounded window.
 id: P54
 title: 'A rolling window labelled historical is not the same measurement twice'
 status: open
