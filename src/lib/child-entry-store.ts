@@ -306,7 +306,25 @@ function dirBytes(dir: string): number {
   return readdirSync(dir).reduce((sum, name) => sum + statSync(join(dir, name)).size, 0);
 }
 
-async function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOptions): Promise<StoreBuildResult> {
+/**
+ * W1-T18727: a worktree being edited moves src/ under a build of its own tree (14 of the 20 failed builds of the
+ * trailing window). The build is rerun FROM THE HASH, because the tree it now builds is another source: either the
+ * script's own "src/ changed" refusal or a build that printed another hash than the one asked for. Any other failure,
+ * and a tree still moving after SOURCE_CHANGED_RERUNS, reaches the caller and is ledgered as store_build_failed.
+ */
+function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOptions, rerun = 0): Promise<StoreBuildResult> {
+  const again = (): Promise<StoreBuildResult> => buildIntoStoreUnlogged(treeRoot, opts, rerun + 1);
+  const spent = rerun >= SOURCE_CHANGED_RERUNS;
+  return hashAndBuild(treeRoot, opts)
+    .catch((err: unknown) => {
+      const moved = String((err as Error)?.message ?? err).includes(SOURCE_CHANGED_DURING_BUILD);
+      if (!moved || spent) throw err;
+      return "moved" as const;
+    })
+    .then((result) => (result === "moved" || (!spent && result.kind === "failed" && result.reason.startsWith("source-moved-during-build")) ? again() : result));
+}
+
+async function hashAndBuild(treeRoot: string, opts: BuildIntoStoreOptions): Promise<StoreBuildResult> {
   const script = join(treeRoot, BUILD_SCRIPT);
   if (!existsSync(script)) return { kind: "skipped", reason: "tree-has-no-build-script" };
   const run = opts.runScript ?? runBuildScriptInChild;
@@ -339,6 +357,11 @@ async function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOpti
 
 /** Per (store, source hash): the build of any tree now running in this process. */
 const hashBuilds = new Map<string, Promise<StoreBuildResult>>();
+
+/** What scripts/build-child-entries.mjs throws when the tree's src/ changed under its own build; it asks for a rerun. */
+export const SOURCE_CHANGED_DURING_BUILD = "src/ changed while the child entries were being built";
+/** W1-T18727: reruns allowed after a moved source; a tree still moving after them fails as before, ledgered. */
+export const SOURCE_CHANGED_RERUNS = 2;
 
 async function buildAndPublish(
   script: string, run: RunBuildScript, validator: BuildScript, treeRoot: string, hash: string, stored: string, storeRoot: string, elapsedMs: () => number,
