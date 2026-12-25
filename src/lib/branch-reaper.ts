@@ -2,6 +2,7 @@
  * The CLI stays in run-task.ts: importing its repoRoot/resolveOwnerRepo/argument plumbing here
  * would create a cycle. Cross-boundary helpers are exported; escapeEre and the run token stay private.
  * Guard the landing family through its owner, isLandingRef, rather than duplicating its pattern. */
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isLandingRef } from "./feedback-landing.js";
@@ -378,6 +379,88 @@ export function* readPullHeadContainmentSteps(
   }
 }
 
+/** A head whose patches were not all in main when last compared, and what could change that answer. */
+export interface PatchIdMiss {
+  /** The head the answer is about: a branch that moved is compared again. */
+  tip: string;
+  /** The main commit it was compared with. */
+  main: string;
+  /** One digest per commit of the head, over the files that commit changes. */
+  files: string[];
+  /** False when some commit has no patch to compare (a merge), so the answer was "unknown", not "no". */
+  complete: boolean;
+}
+
+/** Bounds the patch comparison per head: a longer or unreadable history stays unknown. */
+const PATCH_ID_COMMIT_CAP = 100;
+const COMMIT_MARK = "\u0001"; // what git prints for `%x01`
+
+/** The digest of each commit's changed files, from `git log --name-only` with {@link COMMIT_MARK} before each commit. */
+function changedFileDigests(log: string): string[] {
+  return log.split(COMMIT_MARK).slice(1).map((entry) =>
+    createHash("sha256").update(entry.split("\n").filter(Boolean).join("\n")).digest("hex").slice(0, 24));
+}
+
+/**
+ * Whether every patch of each head is already in main. `git cherry` answers it, but it compares the head with every main
+ * commit since the two parted: with 165 held branches that took over five minutes on every sweep, for the same answers.
+ *
+ * Two commits are the same patch only when they change the same files. So a "no" stands until a new main commit changes
+ * exactly the files that one of the head's commits changes, and only then is the head compared again. A "yes" is never
+ * kept: the caller deletes on it, so it is always a fresh comparison.
+ */
+export function* readPatchIdEquivalenceSteps(
+  runGit: (args: string[]) => string | Promise<string>,
+  main: string,
+  heads: ReadonlyMap<string, string>,
+  misses: Readonly<Record<string, PatchIdMiss>>,
+  reportUnknown: (name: string, why: string) => void,
+): Steps<{ equivalent: Map<string, boolean>; misses: Record<string, PatchIdMiss>; compared: number; reused: number }> {
+  const equivalent = new Map<string, boolean>();
+  const next: Record<string, PatchIdMiss> = {};
+  let compared = 0, reused = 0;
+  const landedSince = new Map<string, ReadonlySet<string> | undefined>([[main, new Set()]]);
+  for (const [name, tip] of heads) {
+    const miss = Object.hasOwn(misses, name) ? misses[name] : undefined;
+    if (miss?.tip === tip) {
+      if (!landedSince.has(miss.main)) {
+        let landed: ReadonlySet<string> | undefined;
+        try {
+          landed = new Set(changedFileDigests(yield* step(() => runGit([
+            "log", "--no-merges", "--no-renames", "--name-only", "--format=%x01", `${miss.main}..${main}`,
+          ]))));
+        } catch {
+          landed = undefined; // main's new commits are unread, so nothing rules a match out: compare again
+        }
+        landedSince.set(miss.main, landed);
+      }
+      const landed = landedSince.get(miss.main);
+      if (landed && !miss.files.some((files) => landed.has(files))) {
+        reused++;
+        next[name] = { ...miss, main };
+        if (miss.complete) equivalent.set(name, false);
+        continue;
+      }
+    }
+    try {
+      const files = changedFileDigests(yield* step(() => runGit([
+        "log", "--no-renames", "--name-only", "--format=%x01", `--max-count=${PATCH_ID_COMMIT_CAP + 1}`, `${main}..${tip}`,
+      ])));
+      if (files.length === 0 || files.length > PATCH_ID_COMMIT_CAP) continue;
+      compared++;
+      const patches = (yield* step(() => runGit(["cherry", main, tip]))).trim().split("\n").filter(Boolean);
+      // Cherry omits merges: only a complete answer for every counted commit can certify a head.
+      const complete = patches.length === files.length && patches.every((line) => /^[+-] [0-9a-f]+$/.test(line));
+      const landed = complete && patches.every((line) => line.startsWith("- "));
+      if (complete) equivalent.set(name, landed);
+      if (!landed) next[name] = { tip, main, files: [...new Set(files)], complete };
+    } catch (err) {
+      reportUnknown(name, String(err));
+    }
+  }
+  return { equivalent, misses: next, compared, reused };
+}
+
 /** A set waits this long after it was first seen: far longer than any run, so its run has ended. */
 export const LEFTOVER_PULL_SET_WAIT_MS = 24 * 60 * 60 * 1000;
 const LEFTOVER_SET = new RegExp(`^${REAP_REFS}/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/`);
@@ -609,12 +692,20 @@ export interface AutomaticBranchReapState {
   noPrHeadShas?: Record<string, string>;
   /** W1-T18002: when each leftover set of pull request heads was first seen, by its uuid. */
   leftoverPullSets?: Record<string, number>;
+  /** Heads whose patches were not all in main when last compared ({@link readPatchIdEquivalenceSteps}), by branch. */
+  patchIdMisses?: Record<string, PatchIdMiss>;
 }
 
 /** `<config.root>/state/<this>` — ONE cadence-and-cache file per repository (design (i)), so a
  *  fleet target managing several repos never collides its restarts across them. */
 export function automaticBranchReapStateFileName(repo: string): string {
   return `branch-reap-state.${repo.replace(/[^A-Za-z0-9._-]/g, "_")}.json`;
+}
+
+function isPatchIdMiss(value: unknown): value is PatchIdMiss {
+  const miss = (value ?? {}) as Partial<PatchIdMiss>;
+  return typeof miss.tip === "string" && typeof miss.main === "string" && typeof miss.complete === "boolean" &&
+    Array.isArray(miss.files) && miss.files.length > 0 && miss.files.every((files) => typeof files === "string");
 }
 
 /** Design (i): unreadable/malformed cadence state means NO STATE and forces a first pass.
@@ -636,6 +727,9 @@ export function readAutomaticBranchReapState(path: string): AutomaticBranchReapS
     }
     if (raw.leftoverPullSets && typeof raw.leftoverPullSets === "object") {
       state.leftoverPullSets = Object.fromEntries(Object.entries(raw.leftoverPullSets).filter(([, at]) => Number.isFinite(at)));
+    }
+    if (raw.patchIdMisses && typeof raw.patchIdMisses === "object") {
+      state.patchIdMisses = Object.fromEntries(Object.entries(raw.patchIdMisses).filter(([, miss]) => isPatchIdMiss(miss)));
     }
     return state;
   } catch {
