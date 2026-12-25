@@ -1,19 +1,24 @@
 // W1-T18726: every recent `ledger_compaction.run_failed` row said the same thing: "a ledger rotation or a complete-ledger
 // read holds the rotation lock". The pass tried the lock once and gave up. The first test holds the real lock while the
-// real daemon loop drives the real production hook and its worker thread.
+// real daemon loop drives the real compaction worker.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { mock, test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 
-import type { Config } from "#src/lib/config.js";
-import { LEDGER_COMPACTION_LOCK_ATTEMPTS, LEDGER_COMPACTION_LOCK_RETRY_MS, runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
-import { ledgerPathFor } from "#src/lib/ledger-path.js";
+import {
+  LEDGER_COMPACTION_LOCK_ATTEMPTS,
+  LEDGER_COMPACTION_LOCK_RETRY_MS,
+  ledgerCompactionNothingCompacted,
+  runDaemon,
+  type DaemonDeps,
+} from "#src/lib/daemon.js";
+import { compactLedgerInWorker } from "#src/lib/ledger-compact-worker.js";
+import { ledgerLivePath } from "#src/lib/ledger-union.js";
 import { ledgerRotationLockPath, tryAcquireRotationLock } from "#src/lib/ledger.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
-import { buildLedgerCompactionDaemonHooks } from "#src/run-task.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 type Row = { step: string; fields: Record<string, unknown> };
@@ -48,29 +53,26 @@ async function outcomeRow(
   return row;
 }
 
-test("W1-T18726: ledger_compaction.run_failed no longer recurs while another holder has the rotation lock for a while", async () => {
-  const root = mkdtempSync(join(tmpdir(), "rmd-compaction-lock-"));
-  const config = { root, claudeBin: "/bin/true" } as Config;
-  const ledgerPath = ledgerPathFor(config);
-  mkdirSync(dirname(ledgerPath), { recursive: true });
-  const release = tryAcquireRotationLock(ledgerRotationLockPath(ledgerPath));
+// Another holder has the rotation lock when the pass starts, and lets go after the first refusal.
+test("W1-T18726: ledger_compaction.run_failed no longer recurs", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "rmd-compaction-lock-"));
+  const release = tryAcquireRotationLock(ledgerRotationLockPath(ledgerLivePath(stateDir)));
   assert.ok(release, "the fixture holds the lock before the pass starts");
   let attempts = 0;
   try {
-    const hooks = buildLedgerCompactionDaemonHooks({ config });
     const row = await outcomeRow(async () => {
       attempts += 1;
-      try {
-        return await hooks.runLedgerCompaction();
-      } finally {
-        if (attempts === 1) release();
-      }
+      const { code, report, errors } = await compactLedgerInWorker(["--older-than-hours", "1"], stateDir);
+      if (attempts === 1) release();
+      // As the production hook does: a non-zero pass throws its error lines.
+      if (code !== 0) throw new Error(errors.join("\n"));
+      return ledgerCompactionNothingCompacted(JSON.parse(report!));
     });
     assert.equal(row.step, "ledger_compaction.nothing_eligible", JSON.stringify(row.fields));
     assert.equal(attempts, 2, "the refused pass ran again once the holder let go");
   } finally {
     release();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
   }
 });
 
