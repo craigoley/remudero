@@ -598,7 +598,18 @@ interface ClosedHalf {
 }
 
 const sharedBoardSnapshots = createBoardSnapshotReader();
-const closedHalves = new WeakMap<SharedBoardSnapshotRows, ClosedHalf>();
+/** By the closed rows' own map: a minute's new observation time answers a new envelope around the same maps (W1-T18903). */
+const closedHalves = new WeakMap<object, { issues: SharedBoardSnapshotRows["issues"]; half: ClosedHalf }>();
+/** W1-T18903: a row the reader kept keeps its gateway form and its hash, so a changed file hashes only its changed rows. */
+const batchedRows = new WeakMap<BoardPrRest, { row: BatchedPr; hash: string }>();
+const batchedOnce = (source: BoardPrRest): { row: BatchedPr; hash: string } => {
+  const held = batchedRows.get(source);
+  if (held) return held;
+  const row = asBatched(source);
+  const made = { row, hash: createHash("sha1").update(JSON.stringify(row)).digest("hex") };
+  batchedRows.set(source, made);
+  return made;
+};
 
 /** A gateway keeps the rows it was built over, so a reader that keeps one keeps its parse from being repeated. */
 const gatewayRows = new WeakMap<GitHub, SharedBoardSnapshotRows>();
@@ -606,16 +617,18 @@ const gatewayRows = new WeakMap<GitHub, SharedBoardSnapshotRows>();
 export const releaseBoardSnapshots = (): void => sharedBoardSnapshots.release();
 
 function closedHalfOf(rows: SharedBoardSnapshotRows): ClosedHalf {
-  const hit = closedHalves.get(rows);
-  if (hit) return hit;
-  const closed = [...(rows.closed?.values() ?? [])].map(asBatched);
+  const key = rows.closed ?? rows;
+  const hit = closedHalves.get(key);
+  if (hit && hit.issues === rows.issues) return hit.half;
+  const batched = [...(rows.closed?.values() ?? [])].map(batchedOnce);
+  const closed = batched.map((b) => b.row);
   const issues = [...(rows.issues?.values() ?? [])];
   const hash = createHash("sha1");
-  for (const row of closed) hash.update(`${JSON.stringify(row)}\n`);
+  for (const b of batched) hash.update(`${b.hash}\n`);
   hash.update("issues\n");
   for (const row of issues) hash.update(`${JSON.stringify(row)}\n`);
   const half: ClosedHalf = { closed, issues, present: rows.closed !== undefined, digest: hash.digest("hex") };
-  closedHalves.set(rows, half);
+  closedHalves.set(key, { issues: rows.issues, half });
   return half;
 }
 
@@ -655,8 +668,8 @@ export function snapshotGithub(
       },
     });
     half.gateway = { key, github };
-    gatewayRows.set(github, rows);
   }
+  gatewayRows.set(half.gateway.github, rows);
   const source = unavailable !== undefined ? { asOf: null, state: "unavailable" as const, reason: unavailable } : snapshotSource(open.ok ? open.snapshot.savedAt : null, open.ok ? undefined : open.reason, clock.now());
   return { github: half.gateway.github, generation: snapshotFileGeneration(root, owner, repo, main), content, projectionKey: key, source, ...(unavailable !== undefined ? { unavailable } : {}) };
 }
