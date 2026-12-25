@@ -11,6 +11,8 @@
 # R134: eleven task-run trailers refused for a PR a later sibling owns (W1-T18352 x3, W1-T17668 x2, W1-T18492, W1-T18514,
 # W1-T18518, W1-T18532, W1-T18561, W1-T9650 once). Every one of those PRs merged.
 # R135: W1-T9941 refused twice for #23787 and W1-T18646 twice for #23866, each PR owned by a later sibling run; both merged.
+# R136: W1-T17563 refused twice for #23907, W1-T16520 once for #23927 and W1-T18646 twice more for #23866, each PR
+# owned by a later sibling run; all three merged.
 id: P74
 title: 'A routinely re-dispatched lane is uncreditable by re-dispatch, not by a constant key'
 status: open
