@@ -29,8 +29,8 @@ import { projectRepairCostContext, repairCostCells, repairCostsByPull, type Repa
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { buildModelFieldNoteCandidate, FIELD_NOTE_WINDOWS_VERSION, parseFieldNoteWindows, parseSiteConsentRegistry, PINNED_SITE_CONSENT_REGISTRY,
-  type AdoptionSelectedCell, type FieldNoteWindow, type FieldNoteWindows } from "./field-trials-field-note.js";
+import { buildModelFieldNoteCandidate, FIELD_NOTE_WINDOWS_VERSION, LEDGER_LINES_FULL_REASON, LEDGER_NOT_PROVIDED_REASON, parseFieldNoteWindows,
+  parseSiteConsentRegistry, PINNED_SITE_CONSENT_REGISTRY, sourceEndsAt, type AdoptionSelectedCell, type FieldNoteSnapshot, type FieldNoteWindow, type FieldNoteWindows } from "./field-trials-field-note.js";
 export type { AdoptionSelectedCell } from "./field-trials-field-note.js";
 import { joinVerifiedTaskOutcomes, type VerifiedAssignment } from "./benchmark-verified-outcome.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -359,9 +359,6 @@ export function unavailableLedger(reason: string): FieldTrialsLedgerRead {
   return { state: "unavailable", reason, forms: { gzip: 0, plain: 0, live: 0 }, malformedRows: 0, duplicateRows: 0, futureRows: 0,
     invalidTimestampRows: 0, unreadSources: 0, newestTs: null, rows: [] };
 }
-
-/** Why a read is partial when it met more used lines than one JavaScript Set can hold (16,777,216). */
-export const LEDGER_LINES_FULL_REASON = "ledger-source-line-limit";
 
 const REPEATED_TEXTS = ["step", "host", "actor", "taskId", "runId", "requestedModel", "selectedModel", "selectedEffort", "provider",
   "servedModel", "servedModelReason", "taskClass", "risk", "workLane", "prRepo", "headSha", "verdict", "action", "reviewModel"] as const;
@@ -1882,7 +1879,7 @@ async function siteImportPass(args: { outDir: string; nowIso: string; consent: F
  * sources whose repository gave a live aggregate consent, and those repositories' receipts. A source without consent
  * contributes nothing, and with no consenting source the derivation is withheld.
  */
-export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlowSnapshot, "asOf" | "families">;
+export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlowSnapshot, "asOf" | "families"> & { provenance?: FieldNoteSnapshot["provenance"] };
   sources: readonly { label: string; repo: string; dir: string | undefined }[]; consent: FieldTrialsConsent;
   readTriageLines?: (dir: string) => Promise<Record<string, unknown>[]> }): Promise<SiteDecisionModelsSource> {
   const granted = args.consent.repos.filter((entry) => entry.rights === "aggregate-opt-in" && entry.revoked !== true);
@@ -1894,7 +1891,12 @@ export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlo
   const lines: Record<string, unknown>[] = [];
   for (const source of consenting) if (source.dir !== undefined) lines.push(...await (args.readTriageLines ?? readReviewTriageLines)(source.dir));
   return { receipts, derivation: deriveDecisionModelsInput({ asOf: args.snapshot.asOf, cells, triage: reviewTriageScores(lines).groups,
-    triageRequests: decisionModelsTriageRequests(lines, REVIEW_TRIAGE_ROLE) }) };
+    triageRequests: decisionModelsTriageRequests(lines, REVIEW_TRIAGE_ROLE),
+    endsAt: (fromMs) => {
+      const ends = (args.snapshot.provenance?.sources ?? []).filter((source) => labels.has(source.label) && source.ledger?.reason !== LEDGER_NOT_PROVIDED_REASON)
+        .flatMap((source) => sourceEndsAt(source.ledger, fromMs) ?? []);
+      return ends.length === 0 ? null : Math.min(...ends);
+    } }) };
 }
 
 /**
@@ -2070,7 +2072,7 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
   const sources: FieldTrialsSource[] = [];
   for (const [label, repo] of repos) {
     const dir = defaultLedgers.get(label);
-    let ledger = unavailableLedger("ledger-not-provided-on-this-host");
+    let ledger = unavailableLedger(LEDGER_NOT_PROVIDED_REASON);
     if (dir !== undefined) {
       try { ledger = await (input.readLedger ?? readFieldTrialsLedger)(dir); }
       catch {

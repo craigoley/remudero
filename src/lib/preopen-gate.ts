@@ -1138,8 +1138,10 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
  * `failedDetail` is already redacted and bounded ({@link readGateSummary}); it is tool output, so it is fenced as data. Only a
  * step in `failedSteps` is printed: `failedDetail` also holds the steps the gate's own sandbox broke.
  * W1-T18788: `leftOut` names the worker's changes the commit does not hold, while the worker can still act on them.
+ * W1-T18884: it asks for `--light`, the check the harness itself repeats, and names any failed step that check leaves out.
  */
 export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}, leftOut: readonly string[] = []): string {
+  const notInLight = failedSteps.filter((step) => LIGHT_GATE_SKIPPED_JOBS.includes(step));
   return [
     "Before your pull request opens, the harness ran `rmd preflight --fast` on your tree and these steps FAILED:",
     ...failedSteps.flatMap((s) => [`  - ${s}`, ...(Object.hasOwn(failedDetail, s) ? [envelope(neutralizeFenceMarkers(failedDetail[s]), "ci-log")] : [])]),
@@ -1153,8 +1155,12 @@ export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessO
       "If that is not possible, name the file and what needs it in your REPORT, so the task's `files:` can be corrected.",
     ]),
     "",
-    "Fix each one in your own change (never by lowering a baseline your change did not move), then re-run",
-    "`rmd preflight --fast` until it passes.",
+    "Fix each one in your own change (never by lowering a baseline your change did not move). Then run",
+    "`rmd preflight --fast --light` until it passes: it is the check the harness runs again after you. Do not run it",
+    "without `--light`: the rule suites it would add run on the pull request.",
+    ...(notInLight.length === 0 ? [] : [
+      `\`--light\` leaves out ${notInLight.join(" and ")}, which failed above: re-run what its output names as well, by itself.`,
+    ]),
     harnessOwnsGit
       ? "Leave your edits in the worktree; the harness commits them."
       : "Commit the fixes with a proper conventional-commit subject (not a wip checkpoint).",
