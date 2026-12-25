@@ -1161,7 +1161,7 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
     ...(result.backstopMs === undefined ? {} : { backstop_ms: result.backstopMs, backstop_basis: result.backstopBasis, canary: result.canary }),
     ...(failedDetail ? { failed_detail: failedDetail } : {}),
     ...(environmentSteps ? { environment_steps: environmentSteps } : {}),
-    ...(offlineSteps ? { offline_steps: offlineSteps } : {}),
+    ...(offlineSteps ? { unmeasured_steps: offlineSteps.map((step) => `${step}: the sandbox has no network`) } : {}),
     ...containment,
     ...(result.sandboxMetrics ?? (result.containment === "sandboxed" ? { sandbox_unmeasured: "the child wrote no sandbox measurement" } : {})),
     ...lightGateLedgerFields(result.light),

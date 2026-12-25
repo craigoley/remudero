@@ -110,12 +110,12 @@ test("W1-T19005: an audit that never reached the registry is named on the row an
   const audit = { name: "project:security", ok: false, detail: UNREACHED };
   const alone = await gateOf([{ name: "project:test", ok: true, detail: "PASS" }, audit]);
   assert.equal(alone.kind, "pass", "every step that can run here passed");
-  assert.deepEqual(preopenGateLedgerFields(alone).offline_steps, ["project:security"]);
+  assert.deepEqual(preopenGateLedgerFields(alone).unmeasured_steps, ["project:security: the sandbox has no network"]);
 
   const beside = await gateOf([audit, { name: "project:test", ok: false, detail: "AssertionError: 1 !== 2" }]);
   assert.equal(beside.kind, "fail");
   assert.deepEqual(beside.kind === "fail" ? beside.failedSteps : [], ["project:test"]);
-  assert.deepEqual(preopenGateLedgerFields(beside).offline_steps, ["project:security"]);
+  assert.deepEqual(preopenGateLedgerFields(beside).unmeasured_steps, ["project:security: the sandbox has no network"]);
 
   const broken = await gateOf([audit, { name: "project:build", ok: false, detail: "EROFS: read-only file system, mkdir '/srv/node_modules/.x'" }]);
   assert.equal(broken.kind === "unmeasured" ? broken.reason : broken.kind, "environment: project:build", "a sandbox failure still leaves the gate unmeasured");
@@ -124,4 +124,8 @@ test("W1-T19005: an audit that never reached the registry is named on the row an
 test("W1-T19005: an audit that found a vulnerability is still the build's failure", async () => {
   const gate = await gateOf([{ name: "project:security", ok: false, detail: "# npm audit report\n\nleft-pad  <1.0.0\nSeverity: high\n\n1 high severity vulnerability" }]);
   assert.deepEqual(gate.kind === "fail" ? gate.failedSteps : gate.kind, ["project:security"]);
+  const refused = await gateOf([{ name: "project:security", ok: false, detail: UNREACHED.replace("getaddrinfo EAI_AGAIN registry.npmjs.org", "500 Internal Server Error") }]);
+  assert.deepEqual(refused.kind === "fail" ? refused.failedSteps : refused.kind, ["project:security"], "any other failure of the audit still fails the gate");
+  const ownCode = await gateOf([{ name: "project:test", ok: false, detail: "Error: getaddrinfo EAI_AGAIN api.example.test" }]);
+  assert.deepEqual(ownCode.kind === "fail" ? ownCode.failedSteps : ownCode.kind, ["project:test"], "a network error outside npm audit is not excused");
 });
