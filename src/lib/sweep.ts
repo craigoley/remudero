@@ -36628,7 +36628,8 @@ async function runSweepPinned(
     const charge = reviewAdmissionCharge(admittedPids, estimateMib, known.length === 0 ? [] : memoryHigh.residents(known));
     const verdict = reviewMemoryHighVerdict(memoryHigh.read(), { admitted: admittedPids.length,
       admittedChargeMib: charge.chargeMib, measured: charge.measured, measuredMib: charge.measuredMib, candidateMib: estimateMib,
-      nothingRunning: admittedPids.length === 0 && sweepActiveWorkerCount(deps) === 0 });
+      // Every kind of review counts here, a plan review and one hosted in its own child as well: each ends and frees its room.
+      nothingRunning: inFlightReviewCount() + childWorkCount("review") === 0 && sweepActiveWorkerCount(deps) === 0 });
     return verdict.admit ? undefined : verdict.reason;
   };
 

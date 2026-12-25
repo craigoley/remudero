@@ -12,7 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { reviewMemoryHighVerdict, type DaemonCgroupMemoryReading } from "#src/lib/review-capacity.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { ReviewMemoryHighReaders } from "#src/lib/sweep.js";
-import { spawnRmdReviewForFreshTree } from "#src/run-task.js";
+import { spawnRmdReviewForFreshTree } from "#test/helpers/run-task-test.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, withFullSweepRepairAdmission, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 
@@ -44,7 +44,8 @@ function daemon(t: TestContext, at: { workingSetMib: number; workers?: number; h
     postReview: async (pr) => { started.push(pr.prNumber); await runReview(pr.prNumber); } });
   const standDown = (prNumber: number): string => String(readLedgerLines(deps.ledgerPath)
     .findLast((row) => row.step === "sweep.disposed" && row.pr_number === prNumber)?.stand_down_reason);
-  return { started, standDown, pass: (...prNumbers: number[]) => runSweep(prNumbers.map(greenPr), deps, POLICY) };
+  return { started, standDown, pass: (...prNumbers: number[]) => runSweep(prNumbers.map(greenPr), deps, POLICY),
+    passOf: (prs: OpenPrView[]) => runSweep(prs, deps, POLICY) };
 }
 
 /** A reviewer tree whose `bin/rmd` says its pid and runs until `stop` exists. */
@@ -98,6 +99,15 @@ test("W1-T18794 criterion 3: invariant:running-work-is-waited-for - a review tha
   await host.pass(193);
   assert.deepEqual(host.started, []);
   assert.match(host.standDown(193), /0 admitted review\(s\) still running .* = 4594 MiB > memory\.high 3952 MiB/);
+  // A plan review has a lane of its own and is charged nothing here, and it is running work all the same.
+  let endPlan = (): void => {};
+  const planRuns = new Promise<void>((resolve) => { endPlan = resolve; });
+  const mixed = daemon(t, { workingSetMib: 3_055 }, (prNumber) => prNumber === 200 ? planRuns : Promise.resolve());
+  const both = mixed.passOf([{ ...greenPr(200), isPlanFiling: true }, greenPr(193)]);
+  for (let i = 0; i < 500 && !/memory\.high headroom/.test(mixed.standDown(193)); i++) await delay(10);
+  assert.deepEqual(mixed.started, [200], "the code review waits while only a plan review runs");
+  endPlan();
+  await both;
   const charge = { admittedChargeMib: 0, candidateMib: ESTIMATE, nothingRunning: true };
   assert.equal(reviewMemoryHighVerdict(bounded(3_055), { ...charge, admitted: 1 }).admit, false, "a running review is running work");
   assert.deepEqual(reviewMemoryHighVerdict(bounded(3_055), { ...charge, admitted: 0 }), { admit: true, why: "nothing-to-wait-for" });
