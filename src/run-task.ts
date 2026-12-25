@@ -774,6 +774,7 @@ import {
   type RestPullRow,
   type RestRollupEntry,
   fetchBoardPrsRestAsync,
+  rememberCheckRunPages,
 } from "./lib/open-prs-rest.js";
 import { leftToPersonRecorder } from "./lib/left-to-person.js";
 import { mainCeilingLogReducer, mainRepairRecordsFromLedger, mainRepairMergesBrief, reviewerRegressionRevertText, type MainCeilingLogVerdict, type MainRatchetRecordOutcome, type MainRatchetRecordRequest, type MainRepairFixRequest, type MainRepairLane, type MainRepairRevertOutcome, type MainRepairRevertRequest } from "./lib/main-health-rung.js";
@@ -6853,12 +6854,11 @@ async function restRollupFor(
   sha: string,
   read: (args: string[]) => Promise<unknown>,
 ): Promise<RestRollupEntry[]> {
-  let runs: unknown;
-  const checkPath = checkRunsRestArgs(owner, repo, sha)[1];
+  const checkRuns = new Map<string, unknown>();
   const workflowPath = runsForHeadRestArgs(owner, repo, sha)[1];
   const rollup = await rollupForAsync(owner, repo, sha, async args => {
     const value = await read(args);
-    if (args[1] === checkPath) runs = value;
+    rememberCheckRunPages(checkRuns, args, value);
     if (args[1] === workflowPath && (value === null || typeof value !== "object" ||
         !Array.isArray((value as { workflow_runs?: unknown }).workflow_runs))) {
       throw Object.assign(new Error("workflow producer identity response unavailable"), { code: GH_CHECK_IDENTITY_UNREADABLE });
@@ -6873,7 +6873,7 @@ async function restRollupFor(
       throw Object.assign(new Error("workflow producer identity incomplete for independent check runs"), { code: GH_CHECK_IDENTITY_UNREADABLE });
     }
   }
-  return attachPostedGateIds(rollup, runs);
+  return attachPostedGateIds(rollup, checkRuns.get(checkRunsRestArgs(owner, repo, sha)[1]));
 }
 
 export function fetchOpenPrsWithPostedIds(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson): OpenPrRest[] {
@@ -30882,7 +30882,7 @@ export function buildRereadPrAtAct(
     const row = await paceGhEntryAsync(opts.pacer, isGhRateLimitError, () =>
       fetchSinglePrRestAsync(owner, repo, pr.prNumber, async (args, onRateLimit) => {
         const response = await read(args, onRateLimit);
-        if (args[1]?.includes("/check-runs?")) checkRuns.set(args[1], response);
+        rememberCheckRunPages(checkRuns, args, response);
         return response;
       }));
     if (row.state !== "OPEN") return undefined;
