@@ -878,8 +878,10 @@ export function memoryEvidenceText(f: MemoryFinding): string {
  * W1-T18927: OBSERVED 2026-12-25, core's container sat at its own 4 GiB swap limit at the median of a day's 7,183 readings while
  * the host had 16 GB of swap free, and no pass named it. At that limit the kernel can take only file cache back from the
  * container, so idle memory stays in RAM. The finding is recorded and handed over once per episode; it changes no limit.
+ * BACKSTOP: a burst shorter than this window is no finding.
  */
 export const SWAP_LIMIT_WINDOW_H = 3;
+/** BACKSTOP: the share of its limit from which a container counts as full. */
 export const SWAP_LIMIT_FULL_SHARE = 0.95;
 
 export interface SwapLimitFinding {
