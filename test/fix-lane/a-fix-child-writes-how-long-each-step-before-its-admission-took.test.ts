@@ -18,19 +18,15 @@ import { fakeGitHub } from "#test/helpers/fake-github.js";
 import type { DetachedWorkSpec } from "#src/lib/run-child.js";
 import { runDetachedWork } from "#test/helpers/run-task-test.js";
 
-/** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
- *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
- *  UTC midnight of the file's newest one, so UTC-day boundaries hold; the anchor is yesterday's UTC midnight. */
-const MINUTE_MS = 60 * 1000, HOUR_MS = 60 * MINUTE_MS, DAY_MS = 24 * HOUR_MS;
-const CLOCK_ANCHOR_MS = Math.floor(Date.now() / DAY_MS) * DAY_MS - DAY_MS;
-function clockAt(offsetMs: number): string { return new Date(CLOCK_ANCHOR_MS + offsetMs).toISOString(); }
+/** The fixture PR's last activity, one hour before the real clock that sweep.staleDays reads. */
+function recentActivityIso(): string { return new Date(Date.now() - 3_600_000).toISOString(); }
 
 const TASK = "W1-T13427X";
 const HEAD = "1342700000";
 const UNMET = [{ claim: "a criterion", proof: "unit test: x", met: false, reason: "not done", proof_exec: "not_executable" as const }];
 const pr: OpenPrView = {
   prNumber: 13427, prUrl: "https://github.com/craigoley/remudero/pull/13427", taskId: TASK, reviewState: "failure", checksState: "green",
-  unmetCriteria: UNMET, priorStrikes: 0, lastActivityAt: clockAt(16 * HOUR_MS), headSha: HEAD, headRefName: `run-${TASK}-1794931694000`,
+  unmetCriteria: UNMET, priorStrikes: 0, lastActivityAt: recentActivityIso(), headSha: HEAD, headRefName: `run-${TASK}-1794931694000`,
   autoMergeArmed: false,
 };
 const envelope = buildFixDispatchEnvelope(pr, { unmetCriteria: UNMET }, { fixKey: `${TASK}@${HEAD}`, decidedAtMs: 1, planContextDigest: "digest-1" });

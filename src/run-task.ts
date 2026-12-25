@@ -41622,7 +41622,9 @@ export async function openMainRepairRevertPr(
     const evidence = { testFiles, revertDiff, revertDiffBytes, readFile: (path: string) => decode(readFileBytes(path)), readFileBytes, treeChecks };
     const { criteria, stale } = await mainRepairRevertCriteria(request, evidence, grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
-    const refusalRow = { branch, offending_sha: request.offendingSha, ...staleProofEvidence };
+    const anchor = diffAnchor(revertDiff); // W1-T15820: a refusal also says why the diff offered no line to grep
+    const anchorEvidence = anchor.kind === "unavailable" ? { anchor_reason: anchor.reason } : {};
+    const refusalRow = { branch, offending_sha: request.offendingSha, ...anchorEvidence, ...staleProofEvidence };
     return await publishRevertOrRefuse(criteria, refusalRow, log, async () => {
       const body = renderMainRepairRevertBody(request, criteria);
       await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
