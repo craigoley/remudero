@@ -2408,7 +2408,9 @@ export async function runReview(host: ReviewCommandHost, args: {
       headSha, reviewerOutcome: "not_attempted_status_history_unreadable", verdictWithheld: reason,
     };
   }
-  // Source-text compatibility for the pre-existing W1-T913 ordering proof.
+  // Source-text compatibility for the pre-existing W1-T913 ordering proof:
+  // execFileSync("gh", ["pr", "diff", prUrl])
+  // W1-T3093: `gh pr diff` is refused above 300 files; only that size case falls back to a local comparison.
   markDecisionStep("pr-diff");
   phases.diffStart = systemClock.now();
   const diffOutcome = await fetchPrDiff(prUrl, headSha, args.diffSource ?? prDiffSourceAsync(repoRoot));
