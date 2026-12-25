@@ -629,6 +629,27 @@ export interface SelectorEdge {
   recordedBy: string;
 }
 
+/** W1-T17397 — the first changed suite that imports, directly or transitively, a source file a recorded edge names. */
+function changedSuiteReachingEdge(
+  edges: readonly SelectorEdge[],
+  changed: readonly string[],
+  importers: ReadonlyMap<string, ReadonlySet<string>>,
+  suitePath: (cited: string) => string,
+): { suite: string; edge: string } | undefined {
+  const changedSuites = new Set(changed.filter((f) => SUITE.test(f)));
+  if (changedSuites.size === 0) return undefined;
+  for (const edge of edges) {
+    const start = suitePath(edge.path);
+    if (SUITE.test(start)) continue;
+    const seen = new Set([start]);
+    for (const file of seen) {
+      if (changedSuites.has(file)) return { suite: file, edge: edge.path };
+      for (const next of importers.get(file) ?? []) seen.add(next);
+    }
+  }
+  return undefined;
+}
+
 /** Every file of the directory but its README, so a misnamed or nested one is refused rather than ignored. */
 function isSelectorEdgeFile(path: string): boolean {
   return path.startsWith(`${SELECTOR_EDGES_DIR}/`) && path !== `${SELECTOR_EDGES_DIR}/README.md`;
@@ -1203,9 +1224,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   // W1-T17022: the recorded edges kept as data feed the same list as the blocks below.
   for (const { file, suite, edges } of recordedEdges) {
     const hit = edges.find((edge) => changedSet.has(suitePath(edge.path)));
-    if (hit === undefined && !changedSet.has(file)) continue;
+    // W1-T17397: a changed suite that reaches a recorded source edge shares that edge's coverage, so it selects the
+    // suite too, rather than needing its own filename recorded after each miss.
+    const sharing = hit === undefined && !changedSet.has(file) ? changedSuiteReachingEdge(edges, files, importers, suitePath) : undefined;
+    if (hit === undefined && sharing === undefined && !changedSet.has(file)) continue;
     pathReaders.push(suite);
-    pick(suite, hit === undefined ? `its edges changed in ${file}` : `recorded edge from ${hit.path} in ${file}`);
+    pick(suite, hit === undefined
+      ? sharing === undefined ? `its edges changed in ${file}` : `changed suite ${sharing.suite} reaches recorded edge ${sharing.edge} in ${file}`
+      : `recorded edge from ${hit.path} in ${file}`);
   }
   const edgesSuite = trackedSuite(SELECTOR_EDGES_SUITE);
   if (edgesSuite !== undefined && files.some(isSelectorEdgeFile)) pathReaders.push(edgesSuite);
