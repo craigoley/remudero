@@ -15,6 +15,8 @@
 # the worktree does not hold it (W1-T15239, W1-T18501 and W1-T18631 twice each).
 # R137: sixteen tasks ask for the record their worktree lacks (W1-T15686, W1-T15688, W1-T15711, W1-T15801, W1-T15802,
 # W1-T15803, W1-T15805, W1-T15807, W1-T16190, W1-T17397, W1-T17401, W1-T17849, W1-T18054, W1-T18720, W1-T18841, W1-T18906).
+# R138: W1-T15730, W1-T15732, W1-T15769, W1-T15772 and W1-T15794 each ask for their record from the ops catalog, and
+# W1-T18371 needs PR numbers that only the private catalog holds.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
