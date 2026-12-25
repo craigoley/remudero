@@ -8,6 +8,7 @@ import { createOrReadExclusive, createOrReadPublished, HEX_SECRET_RE, InvalidSec
 import { OwnerRepoUnresolvableError, resolveOwnerRepoAt } from "./owner-repo.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { appendLedger } from "./ledger.js";
+import { isWipeTestArmSubject } from "./wipe-test.js";
 import { appendThreadMessage } from "./inbox-thread.js";
 import { NEEDS_HUMAN_LABEL } from "./poll-interval.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
@@ -2269,6 +2270,12 @@ function* escalateSteps(e: Escalation, deps: EscalateDeps<AsyncIssueGateway>, al
   validateEscalationOptionKinds(e);
   const resolved = withExplicitConsequence(refuseUnlessResolvable(e));
   recordThreadMessage(resolved, deps);
+  // W1-T17654: a wipe-test arm may not merge by design and the pair closes its PR, so its escalation pages no one.
+  if (isWipeTestArmSubject(resolved.taskId)) {
+    appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: resolved.taskId, step: "escalation.not_filed",
+      class: resolved.class, summary: resolved.summary, reason: "wipe-test-arm" });
+    return "";
+  }
   // W1-T14998: with no private escalation repository the escalation is a ledger row only, never a public issue.
   const unfiled = issueGatewayUnfiled(deps.issues);
   if (unfiled !== undefined) {
