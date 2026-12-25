@@ -1,7 +1,7 @@
 // W1-T18891: a review's checkout holds its own copy of the shared packages, in a real directory. The rule that skips a pointless
 // second run knew only a linked install, so on the host it never skipped one: 246 second runs in 30 hours, and none passed.
 import assert from "node:assert/strict";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { materializeDependencySeed, privateCopyIdentity } from "#src/lib/dependency-seeds.js";
@@ -36,6 +36,10 @@ function copied(t: TestContext) {
     }
   } });
   assert.equal(made.status, "materialized");
+  // The store is read-only, so its owner could not remove the fixture.
+  for (const entry of readdirSync(join(root, "seeds"), { recursive: true, withFileTypes: true })) {
+    if (entry.isDirectory()) chmodSync(join(entry.parentPath, entry.name), 0o755);
+  }
   return cwd;
 }
 
