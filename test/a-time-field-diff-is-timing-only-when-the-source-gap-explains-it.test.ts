@@ -8,8 +8,7 @@ const GAP_MS = 2_000;
 
 /** Two sources read two seconds apart, with no ledger row in the gap naming anything. */
 const TWO_SECONDS_APART: ShadowEvidence = {
-  legacyAsOfMs: T0 - GAP_MS, viewAsOfMs: T0, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(),
-  rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0,
+  legacyAsOfMs: T0 - GAP_MS, viewAsOfMs: T0, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0,
 };
 
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -49,7 +48,7 @@ test("a value stamped inside the gap by the side read later is timing, however f
 });
 
 test("a time leaf days apart is still timing when a row in the gap names its id", () => {
-  const ev: ShadowEvidence = { ...TWO_SECONDS_APART, named: new Set(["W1-T1"]), namedInGap: new Set(["W1-T1"]), rowsInGap: 1 };
+  const ev: ShadowEvidence = { ...TWO_SECONDS_APART, named: new Set(["W1-T1"]), namedInGap: new Set(["W1-T1"]) };
   const d = classifyShadowDiff({ path: "tasks[0].updatedAt", legacy: iso(T0), view: iso(T0 - 3 * DAY), ids: ["W1-T1"] }, ev);
   assert.equal(d.classification, "timing");
 });

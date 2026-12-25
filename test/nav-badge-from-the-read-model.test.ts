@@ -442,7 +442,7 @@ test("a cold nav-badge fold takes one chunk per step and builds the body an unch
 // 2026-10-04T23:43:58Z: one nav-badge sample on all four keys read inbox.needsYou legacy 16 vs view 15, classified
 // real, and auto mode demoted the view. The worker's body counted the classification it last read; legacy read
 // inbox-classified.json again after the inbox classifier had rewritten it, so the two sides counted two snapshots.
-const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0 };
+const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0 };
 
 /** One sampled request as serve's main thread renders legacy, compared in the worker against `body`. */
 function compareSample(f: Fixture, body: ReadModelBodyEntry["body"], key = "") {

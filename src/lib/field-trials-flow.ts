@@ -29,8 +29,8 @@ import { projectRepairCostContext, repairCostCells, repairCostsByPull, type Repa
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { buildModelFieldNoteCandidate, FIELD_NOTE_WINDOWS_VERSION, parseFieldNoteWindows, parseSiteConsentRegistry, PINNED_SITE_CONSENT_REGISTRY,
-  type AdoptionSelectedCell, type FieldNoteWindow, type FieldNoteWindows } from "./field-trials-field-note.js";
+import { buildModelFieldNoteCandidate, FIELD_NOTE_WINDOWS_VERSION, LEDGER_LINES_FULL_REASON, LEDGER_NOT_PROVIDED_REASON, parseFieldNoteWindows,
+  parseSiteConsentRegistry, PINNED_SITE_CONSENT_REGISTRY, sourceEndsAt, type AdoptionSelectedCell, type FieldNoteSnapshot, type FieldNoteWindow, type FieldNoteWindows } from "./field-trials-field-note.js";
 export type { AdoptionSelectedCell } from "./field-trials-field-note.js";
 import { joinVerifiedTaskOutcomes, type VerifiedAssignment } from "./benchmark-verified-outcome.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -51,7 +51,7 @@ import type { IssueGateway } from "./escalate.js";
 import { ingestFieldTrialsGithub, pacedGhApiFetch, observedCurrentHeadGreen, parseGithubStore, RUN_BRANCH_RE,
   type FieldTrialsGithubPass, type FieldTrialsGithubStore, type GithubCursor, type GithubPageFetch,
   type GithubPull, type GithubRepoStore } from "./field-trials-github.js";
-import { fingerprintLedgerLine, ledgerLivePath, ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecords } from "./ledger-union.js";
+import { fingerprintLedgerLine, isCollectionLimit, ledgerLivePath, ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecords } from "./ledger-union.js";
 import { deriveLearningChain, reviewFindingClassKey, type LearningChainPull, type LearningChainReport, type LearningChainRow,
   type LearningChainTask } from "./learning-chain.js";
 import { interventionFromLedgerRow, mostChangedFile, OPERATOR_INTERVENTION_STEP } from "./operator-interventions.js";
@@ -360,11 +360,38 @@ export function unavailableLedger(reason: string): FieldTrialsLedgerRead {
     invalidTimestampRows: 0, unreadSources: 0, newestTs: null, rows: [] };
 }
 
+const REPEATED_TEXTS = ["step", "host", "actor", "taskId", "runId", "requestedModel", "selectedModel", "selectedEffort", "provider",
+  "servedModel", "servedModelReason", "taskClass", "risk", "workLane", "prRepo", "headSha", "verdict", "action", "reviewModel"] as const;
+const OFTEN_EMPTY_PARTS = ["stackRevisions", "repair", "importedModule", "remedyExecution", "preventions"] as const;
+
+/** W1-T18832: holds each repeated text, and each part that says "nothing recorded", once per read. The rows read the same. */
+function sharedRows(): (row: FlowRow) => FlowRow {
+  const texts = new Map<string, string>();
+  const empty = projectFlowRow({}, "");
+  const emptyParts = OFTEN_EMPTY_PARTS.map((field) => [field, empty[field], JSON.stringify(empty[field])] as const);
+  return (row) => {
+    const shared = row as unknown as Record<string, unknown>;
+    for (const field of REPEATED_TEXTS) {
+      const value = row[field];
+      if (typeof value !== "string") continue;
+      const held = texts.get(value);
+      if (held === undefined) texts.set(value, value);
+      else shared[field] = held;
+    }
+    for (const [field, part, printed] of emptyParts) if (JSON.stringify(row[field]) === printed) shared[field] = part;
+    return row;
+  };
+}
+
 /** Milliseconds since `start` on the monotonic clock. */
 const monotonicSince = (start: number) => (): number => performance.now() - start;
 
 /**
- * The audited three-form union: every form counted, exact replayed lines counted as duplicates once.
+ * The audited three-form union: every form counted, exact replays of a line this read uses counted as duplicates once.
+ *
+ * W1-T18832: only a used line's fingerprint is remembered (a kept row, or one counted as quarantined, undated or
+ * future-dated). Remembering every line reached the Set's limit on 2026-12-04; the union took each refusal for an
+ * unreadable file, so 20 days of newer files went missing. A read that still reaches the limit stops there and says so.
  *
  * W1-T16361: a rotation during the read can list an archive and remove it before it is opened. The read is retried once
  * from a fresh listing; only a source the retry also leaves unread is partial, and it names the archives it could not read.
@@ -375,7 +402,8 @@ export async function readFieldTrialsLedger(stateDir: string, nowMs = systemCloc
   elapsedMs: () => number = monotonicSince(performance.now()),
   /** W1-T16361: called after each attempt with its number (1 or 2) and result. */
   onAttempt: (attempt: number, read: FieldTrialsLedgerRead) => void = () => {},
-  attempt = 1): Promise<FieldTrialsLedgerRead> {
+  attempt = 1,
+  newSeen: () => Set<string> = () => new Set()): Promise<FieldTrialsLedgerRead> {
   let names: string[];
   try { names = readdirSync(stateDir); }
   catch {
@@ -387,8 +415,11 @@ export async function readFieldTrialsLedger(stateDir: string, nowMs = systemCloc
     plain: rotations.filter((entry) => entry.form === "plain").length,
     live: names.includes(basename(ledgerLivePath(stateDir))) ? 1 : 0 };
   if (rotations.length + forms.live === 0) return { ...unavailableLedger("ledger-source-missing"), forms };
-  const seen = new Set<string>();
+  const seen = newSeen();
+  const share = sharedRows();
   const rows: FlowRow[] = [];
+  let limitReached = false;
+  let raw = "";
   let malformedRows = 0;
   let duplicateRows = 0;
   let futureRows = 0;
@@ -397,33 +428,43 @@ export async function readFieldTrialsLedger(stateDir: string, nowMs = systemCloc
   let unreadSources = 0;
   const unreadArchives: string[] = [];
   let newestTs: string | null = null;
-  for await (const row of openLedgerUnion(stateDir, {
+  for await (const accepted of openLedgerUnion(stateDir, {
     dedupe: false,
     onUnreadArchive: (path) => { unreadSources += 1; unreadArchives.push(basename(path)); },
     onUnreadLive: (path) => { unreadSources += 1; unreadArchives.push(basename(path)); },
     onMalformedRow: () => { malformedRows += 1; },
-    onAcceptedRecord: (accepted, raw) => {
-      const fingerprint = fingerprintLedgerLine(raw);
-      if (seen.has(fingerprint)) { duplicateRows += 1; return; }
-      seen.add(fingerprint);
-      // A quarantined line is skipped by name and never marks the read partial (W1-T14781).
-      if (quarantine.has(fingerprint)) { quarantined.push(fingerprint); return; }
-      const ts = iso(accepted.ts);
-      if (ts === null) { invalidTimestampRows += 1; return; }
-      // A stray clock-forward row cannot create a future cohort or advance the source watermark.
-      if (Date.parse(ts) > nowMs + 5 * 60_000 + elapsedMs()) { futureRows += 1; return; }
-      if (newestTs === null || ts > newestTs) newestTs = ts;
-      if (flowRelevant(accepted)) rows.push(projectFlowRow(accepted, fingerprint));
-    },
-  })) void row;
-  const partial = unreadSources > 0 ? "ledger-source-unreadable" : malformedRows > 0 ? "ledger-source-malformed"
+    onAcceptedRecord: (_accepted, line) => { raw = line; },
+  })) {
+    // Judged here, not in the callback: the union takes an error thrown there for an unreadable file.
+    const ts = iso(accepted.ts);
+    const fingerprint = fingerprintLedgerLine(raw);
+    const quarantinedRow = quarantine.has(fingerprint);
+    // A stray clock-forward row cannot create a future cohort or advance the source watermark.
+    const future = ts !== null && Date.parse(ts) > nowMs + 5 * 60_000 + elapsedMs();
+    const relevant = flowRelevant(accepted);
+    if (quarantinedRow || ts === null || future || relevant) {
+      if (seen.has(fingerprint)) { duplicateRows += 1; continue; }
+      try { seen.add(fingerprint); } catch (error) {
+        if (!isCollectionLimit(error)) throw error;
+        limitReached = true;
+        break;
+      }
+    }
+    // A quarantined line is skipped by name and never marks the read partial (W1-T14781).
+    if (quarantinedRow) { quarantined.push(fingerprint); continue; }
+    if (ts === null) { invalidTimestampRows += 1; continue; }
+    if (future) { futureRows += 1; continue; }
+    if (newestTs === null || ts > newestTs) newestTs = ts;
+    if (relevant) rows.push(share(projectFlowRow(accepted, fingerprint)));
+  }
+  const partial = limitReached ? LEDGER_LINES_FULL_REASON : unreadSources > 0 ? "ledger-source-unreadable" : malformedRows > 0 ? "ledger-source-malformed"
     : invalidTimestampRows > 0 ? "ledger-source-invalid-timestamp" : futureRows > 0 ? "ledger-source-future-dated" : null;
   const read: FieldTrialsLedgerRead = { state: partial ? "observed-partial" : "observed", reason: partial, forms, malformedRows, duplicateRows,
     futureRows, invalidTimestampRows, unreadSources, newestTs, rows,
     ...(unreadArchives.length > 0 ? { unreadArchives } : {}),
     ...(quarantined.length > 0 ? { quarantinedRows: quarantined.length, quarantinedFingerprints: quarantined } : {}) };
   onAttempt(attempt, read);
-  return unreadSources > 0 && attempt === 1 ? readFieldTrialsLedger(stateDir, nowMs, quarantine, elapsedMs, onAttempt, 2) : read;
+  return unreadSources > 0 && attempt === 1 ? readFieldTrialsLedger(stateDir, nowMs, quarantine, elapsedMs, onAttempt, 2, newSeen) : read;
 }
 
 export interface FieldTrialsSource {
@@ -1838,7 +1879,7 @@ async function siteImportPass(args: { outDir: string; nowIso: string; consent: F
  * sources whose repository gave a live aggregate consent, and those repositories' receipts. A source without consent
  * contributes nothing, and with no consenting source the derivation is withheld.
  */
-export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlowSnapshot, "asOf" | "families">;
+export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlowSnapshot, "asOf" | "families"> & { provenance?: FieldNoteSnapshot["provenance"] };
   sources: readonly { label: string; repo: string; dir: string | undefined }[]; consent: FieldTrialsConsent;
   readTriageLines?: (dir: string) => Promise<Record<string, unknown>[]> }): Promise<SiteDecisionModelsSource> {
   const granted = args.consent.repos.filter((entry) => entry.rights === "aggregate-opt-in" && entry.revoked !== true);
@@ -1850,7 +1891,12 @@ export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlo
   const lines: Record<string, unknown>[] = [];
   for (const source of consenting) if (source.dir !== undefined) lines.push(...await (args.readTriageLines ?? readReviewTriageLines)(source.dir));
   return { receipts, derivation: deriveDecisionModelsInput({ asOf: args.snapshot.asOf, cells, triage: reviewTriageScores(lines).groups,
-    triageRequests: decisionModelsTriageRequests(lines, REVIEW_TRIAGE_ROLE) }) };
+    triageRequests: decisionModelsTriageRequests(lines, REVIEW_TRIAGE_ROLE),
+    endsAt: (fromMs) => {
+      const ends = (args.snapshot.provenance?.sources ?? []).filter((source) => labels.has(source.label) && source.ledger?.reason !== LEDGER_NOT_PROVIDED_REASON)
+        .flatMap((source) => sourceEndsAt(source.ledger, fromMs) ?? []);
+      return ends.length === 0 ? null : Math.min(...ends);
+    } }) };
 }
 
 /**
@@ -2026,7 +2072,7 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
   const sources: FieldTrialsSource[] = [];
   for (const [label, repo] of repos) {
     const dir = defaultLedgers.get(label);
-    let ledger = unavailableLedger("ledger-not-provided-on-this-host");
+    let ledger = unavailableLedger(LEDGER_NOT_PROVIDED_REASON);
     if (dir !== undefined) {
       try { ledger = await (input.readLedger ?? readFieldTrialsLedger)(dir); }
       catch {
@@ -2043,6 +2089,8 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
   const snapshot = build({ asOf: nowIso, sources, github, githubPass, findingEvidence,
     githubUnbounded: values.offline !== true && maxPages === undefined,
     ...lessonCatalog, ...(prior ? { prior } : {}), ...(caseFiles ? { caseFiles } : {}) });
+  // W1-T18832: only the snapshot needs the rows; the site import below runs for an hour and reads the ledger again.
+  for (const source of sources) source.ledger = { ...source.ledger, rows: [] };
   if (lessonCatalog.lessonCatalogComplete === false) snapshot.reasons.push("learning-chain:lesson-catalog-incomplete");
   if (refreshSteps) {
     snapshot.refresh = refreshSection(refreshSteps, scriptBlob as string, snapshot.state === "unavailable" ? null : snapshot.asOf,

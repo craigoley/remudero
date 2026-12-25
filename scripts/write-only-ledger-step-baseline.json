@@ -935,7 +935,6 @@
     "retry.exhausted",
     "retry.usage_limit",
     "review.capacity.selector_failed",
-    "review.in_process_reclaimed",
     "review.settled",
     "review_worktree.sweep.kept",
     "review_worktree.sweep.reclaimed",
@@ -1542,6 +1541,7 @@
     "reviewer.regression_blame_cleared": "An operator-facing record of why a reviewer-regression incident closed (the healed and regressed k/n and the offending sha); the closed incident in reviewer-health.json carries the decision, so nothing re-reads the row.",
     "reviewer.sequential_history_unreadable": "An audit row for the operator: the reviewer-health ledger failed to read while recovering a legacy checkpoint's history, so that evaluation closed nothing sequentially and the next one retries; nothing decides on it.",
     "reviewer_tree.reaped": "An operator record of the reviewer-tree reaper: one row for each tree it removed, with its bytes, and one for a pass that kept trees for a reason an operator may need to act on. The reaper decides each pass from the disk and the tree leases, never from this row.",
+    "run.agent_wait_memory": "W1-T18833: who holds a waiting run child's memory ten minutes in. An operator reads it to choose the next saving and to check it afterwards; no decision reads it.",
     "scout.repeats_exchange_failed": "W1-T18568: one evidence row per exchange of repeated-fault requests that failed, naming the error; the next pass tries again and nothing decides on it.",
     "scout.repeats_read": "W1-T18568: what one daemon answered about its repeated endings, one row per answer; the scout's own inventory reads it back through the step's constant, to file a cause and to see whether it stopped.",
     "self_sync": "Records why the CLI admitted a detached checkout and which commits it compared. The freshness check returns its admission decision directly to the CLI.",
@@ -1578,6 +1578,7 @@
     "task_files_landing.branch_emptied": "W1-T17987: written before the landing returns its own dead branch to main, naming the closed pull request and the head it replaces, so the old head can be found; the release that follows reads the branch itself, never this row.",
     "task_files_landing.branch_not_emptied": "W1-T17987: a diagnostic saying why a dead landing branch was left as it was; the release reads the branch itself and keeps the id while the branch names it, so nothing decides on this row.",
     "task_files_landing.gate_findings_unread": "A receipt that the landing held on an unread destination-gate log and escalated once for that head; the once-per-head record is the landing's state file, never this row.",
+    "task_files_landing.red_passed": "W1-T18887: says why a landing whose own tree was red went on, with the failures it passed; the landing acts on the decision in the same pass, and nothing reads the row.",
     "task_files_landing.refusal_remembered": "A receipt that the task-files landing wrote a record-intrinsic refusal of a blob to its state-dir memory; the landing answers later offers of those bytes from that memory, never from this row.",
     "task_id.reservation_releasing": "W1-T17987: written before a reservation delete is pushed, naming the id, the lane and the reason, so a process that ends in the push still leaves who deleted the ref and why; the outcome row that follows carries the result, and nothing decides on this one.",
     "task_id.reservation_retake": "W1-T17987: an audit row for each retry that asked whether it still holds a remembered task id, with the answer; the filing acts on the answer in the same pass, and nothing reads the row.",
@@ -1595,6 +1596,7 @@
     "worker.flight_signal.tripped": "W1-T4049: an observe-only mid-run trip of the repetition or error-loop predicate, once per run per predicate; nothing halts or decides on it until its trip precision is measured.",
     "worker.output_abandoned": "W1-T18569: names a run whose exited worker left its output open, and how long the wait was; the run ends by itself, so an operator reads the row and no code decides on it.",
     "worker.tool_lineage_shadow": "W1-T11114: one fixed-schema shadow summary per worker closure of bounded tool-error episodes, for the flywheel and retro to price a later remedy; nothing decides on it and no scheduler, retry or policy reads it yet.",
+    "worker.untracked_memory_over_bound": "W1-T17834: names a process no tracked tree holds that passed the memory bound, for the operator to judge; it is never signalled and no code decides on the row.",
     "worktree.node_modules_skipped": "W1-T15903: an audit row that a product lane's worktree got no node_modules link because its target checkout has none (never core's tree); the worktree on disk is the state, and nothing decides on the row."
   }
 }

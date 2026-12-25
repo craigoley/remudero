@@ -629,6 +629,27 @@ export interface SelectorEdge {
   recordedBy: string;
 }
 
+/** W1-T17397 — the first changed suite that imports, directly or transitively, a source file a recorded edge names. */
+function changedSuiteReachingEdge(
+  edges: readonly SelectorEdge[],
+  changed: readonly string[],
+  importers: ReadonlyMap<string, ReadonlySet<string>>,
+  suitePath: (cited: string) => string,
+): { suite: string; edge: string } | undefined {
+  const changedSuites = new Set(changed.filter((f) => SUITE.test(f)));
+  if (changedSuites.size === 0) return undefined;
+  for (const edge of edges) {
+    const start = suitePath(edge.path);
+    if (SUITE.test(start)) continue;
+    const seen = new Set([start]);
+    for (const file of seen) {
+      if (changedSuites.has(file)) return { suite: file, edge: edge.path };
+      for (const next of importers.get(file) ?? []) seen.add(next);
+    }
+  }
+  return undefined;
+}
+
 /** Every file of the directory but its README, so a misnamed or nested one is refused rather than ignored. */
 function isSelectorEdgeFile(path: string): boolean {
   return path.startsWith(`${SELECTOR_EDGES_DIR}/`) && path !== `${SELECTOR_EDGES_DIR}/README.md`;
@@ -1203,9 +1224,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   // W1-T17022: the recorded edges kept as data feed the same list as the blocks below.
   for (const { file, suite, edges } of recordedEdges) {
     const hit = edges.find((edge) => changedSet.has(suitePath(edge.path)));
-    if (hit === undefined && !changedSet.has(file)) continue;
+    // W1-T17397: a changed suite that reaches a recorded source edge shares that edge's coverage, so it selects the
+    // suite too, rather than needing its own filename recorded after each miss.
+    const sharing = hit === undefined && !changedSet.has(file) ? changedSuiteReachingEdge(edges, files, importers, suitePath) : undefined;
+    if (hit === undefined && sharing === undefined && !changedSet.has(file)) continue;
     pathReaders.push(suite);
-    pick(suite, hit === undefined ? `its edges changed in ${file}` : `recorded edge from ${hit.path} in ${file}`);
+    pick(suite, hit === undefined
+      ? sharing === undefined ? `its edges changed in ${file}` : `changed suite ${sharing.suite} reaches recorded edge ${sharing.edge} in ${file}`
+      : `recorded edge from ${hit.path} in ${file}`);
   }
   const edgesSuite = trackedSuite(SELECTOR_EDGES_SUITE);
   if (edgesSuite !== undefined && files.some(isSelectorEdgeFile)) pathReaders.push(edgesSuite);
@@ -1502,6 +1528,26 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(prerequisiteSplit) && prerequisiteSplitEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(prerequisiteSplit);
+  }
+  // W1-T17401: test/triage.test.ts was missed again after its narrow edge merged (#22791). Every recorded edge, whole.
+  const triageSuite = suitePath("test/triage.test.ts");
+  const triageEdges = [
+    "src/lib/task-id-reservation.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/daemon.ts",
+    "src/lib/sweep.ts",
+    "src/lib/parked-pr-remedy.ts",
+    "src/lib/branch-reaper.ts",
+    "src/run-task.ts",
+    suitePath("test/a-remote-task-reservation-never-crosses-the-allocation-ceiling.test.ts"),
+    suitePath("test/plan/a-prefixed-w1-mint-ignores-the-burned-sentinel-at-the-allocation-bound.test.ts"),
+    suitePath("test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"),
+    suitePath("test/sweep/a-held-rebuild-landing-claims-only-records-in-its-tree.test.ts"),
+    suitePath("test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts"),
+    suitePath("test/the-fleet-reviews-plan-prs-on-a-console-product-repository.test.ts"),
+  ];
+  if (input.files.has(triageSuite) && files.some((f) => triageEdges.includes(f))) {
+    pathReaders.push(triageSuite);
   }
   // W1-T8471: a coverage shard failed on this suite (run 38231421366, PR #11044) and the narrow selector missed it.
   const repoLayoutSuite = suitePath("test/repo-layout.test.ts");
@@ -2005,6 +2051,34 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(wallClockChild) && wallClockChildEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(wallClockChild);
+  }
+  // W1-T17387: the triage-claim suite was missed again after its narrow edge merged. Select it
+  // structurally for every source file its subjects import directly (one hop from the modules it loads),
+  // and keep the recorded edges, including their tests, as a floor when the graph is incomplete.
+  const triageClaim = suitePath("test/the-triage-claim-runs-git-off-the-daemon-loop.test.ts");
+  const triageClaimEdges = [
+    "src/lib/task-id-reservation.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/daemon.ts",
+    "src/lib/sweep.ts",
+    "src/lib/parked-pr-remedy.ts",
+    "src/lib/branch-reaper.ts",
+    "src/run-task.ts",
+    suitePath("test/a-remote-task-reservation-never-crosses-the-allocation-ceiling.test.ts"),
+    suitePath("test/plan/a-prefixed-w1-mint-ignores-the-burned-sentinel-at-the-allocation-bound.test.ts"),
+    suitePath("test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"),
+    suitePath("test/sweep/a-held-rebuild-landing-claims-only-records-in-its-tree.test.ts"),
+    suitePath("test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts"),
+    suitePath("test/the-fleet-reviews-plan-prs-on-a-console-product-repository.test.ts"),
+  ];
+  if (input.files.has(triageClaim)) {
+    const hop = new Set<string>();
+    for (const first of directImports.get(triageClaim) ?? []) {
+      if (!first.startsWith("src/")) continue;
+      hop.add(first);
+      for (const second of directImports.get(first) ?? []) if (second.startsWith("src/")) hop.add(second);
+    }
+    if (files.some((f) => hop.has(f) || triageClaimEdges.includes(f))) pathReaders.push(triageClaim);
   }
   const moverRemoval = suitePath("test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts");
   const moverRemovalEdges = [

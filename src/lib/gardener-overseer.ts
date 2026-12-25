@@ -536,6 +536,41 @@ function nearIdentical(a: GardenerPrInfo, b: GardenerPrInfo): boolean {
   return smaller > 0 && shared / smaller >= 0.5;
 }
 
+type MergedPr = TrackedGardenerPr & { info: GardenerPrInfo & { mergedAt: string } };
+
+function mergedPrs(state: OverseerState): MergedPr[] {
+  return Object.values(state.prs).filter((p): p is MergedPr => p.info?.state === "merged" && typeof p.info.mergedAt === "string" && p.actionClass !== "");
+}
+
+/** Every repeat, as the near-identical merges of one gardener and class up to and including it, oldest first. */
+function churnRuns(state: OverseerState, cadences: ReadonlyMap<string, number | undefined>): MergedPr[][] {
+  const groups = new Map<string, MergedPr[]>();
+  for (const pr of mergedPrs(state)) {
+    const key = `${pr.gardener}\u0000${pr.actionClass}`;
+    groups.set(key, [...(groups.get(key) ?? []), pr]);
+  }
+  const runs: MergedPr[][] = [];
+  for (const group of groups.values()) {
+    group.sort((a, b) => Date.parse(a.info.mergedAt) - Date.parse(b.info.mergedAt));
+    const windowMs = CHURN_CADENCES * Math.max(cadences.get(group[0]!.gardener) ?? 0, HOUR_MS);
+    let run: MergedPr[] = [];
+    for (const pr of group) {
+      const prev = run.at(-1);
+      run = prev && nearIdentical(prev.info, pr.info) && Date.parse(pr.info.mergedAt) - Date.parse(prev.info.mergedAt) < windowMs ? [...run, pr] : [pr];
+      if (run.length >= 2) runs.push(run);
+    }
+  }
+  return runs;
+}
+
+/** W1-T18890: one report stands for a whole series, so its mark is put on every change of it. True when `run` was reported. */
+function carryChurnMark(state: OverseerState, run: readonly MergedPr[]): boolean {
+  const reportedAt = run.map((p) => state.churnEscalated[p.url]).find((at) => at !== undefined);
+  if (reportedAt === undefined) return false;
+  for (const p of run) state.churnEscalated[p.url] ??= reportedAt;
+  return true;
+}
+
 function churnEscalation(name: string, actionClass: string, run: readonly TrackedGardenerPr[]): Escalation {
   return {
     class: "BLOCKED",
@@ -693,6 +728,7 @@ function observationEscalation(name: string, condition: "unobserved" | "stalled_
 /** W1-T12834: a filing class is judged over the trailing day, and is one when its check refuses this many gardens. */
 const FILING_CLASS_WINDOW_MS = DAY_MS;
 const FILING_CLASS_MIN_GARDENS = 3;
+const FILING_CLASS_GAP_MS = FILING_CLASS_WINDOW_MS / 4;
 const LINT_TAG = /^\[([a-z0-9][a-z0-9-]*)\]/;
 
 /** W1-T12834: the checks a `plan_pr.preflight_refused` row names — each lint tag in brackets on a failure's lines,
@@ -731,6 +767,14 @@ function refusalsByCheck(rows: readonly Row[], nowMs: number): Map<string, { gar
     }
   }
   return byCheck;
+}
+
+/** W1-T18887: whether the ledger shows the gardens at work through the whole trailing day. A fleet that stood still wrote
+ *  no refusal either, and that day says nothing about the check. A longer gap only delays the close. */
+function observedThroughout(rows: readonly Row[], nowMs: number): boolean {
+  const start = nowMs - FILING_CLASS_WINDOW_MS;
+  const seen = rows.map(tsOf).filter((at) => at > start && at <= nowMs).sort((a, b) => a - b);
+  return [...seen, nowMs].every((at, i) => at - (seen[i - 1] ?? start) <= FILING_CLASS_GAP_MS);
 }
 
 function filingClassEscalation(check: string, gardens: readonly string[], refusals: number, since: string): Escalation {
@@ -854,8 +898,20 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   // check, so the dedup is the check and not the garden; a day with no refusal naming it clears it.
   state.filingClasses ??= {};
   const refusing = refusalsByCheck(rows, nowMs);
+  let closedThisPass = false;
   for (const [check, episode] of Object.entries(state.filingClasses)) {
     if (refusing.has(check)) continue;
+    if (episode.issueUrl !== null && deps.closeIssue) {
+      // W1-T18887: the class closes the issue it opened, one close per pass. Until it can, the episode is kept.
+      if (closedThisPass || !observedThroughout(rows, nowMs)) continue;
+      closedThisPass = true;
+      try {
+        deps.closeIssue(episode.issueUrl, `No filing was refused by \`${check}\` in the last 24 hours. Closing automatically; a relapse opens its own issue.`);
+      } catch (error) {
+        deps.log(`${OVERSEER_NAME}.clear_failed`, { check, issue_url: episode.issueUrl, error: String((error as Error)?.message ?? error) });
+        continue;
+      }
+    }
     delete state.filingClasses[check];
     recordTelemetry(`${OVERSEER_NAME}.filing_class_cleared`, { check, since: episode.since, gardens: episode.gardens,
       issue_url: episode.issueUrl, quiet_ms: FILING_CLASS_WINDOW_MS });
@@ -870,7 +926,6 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   }
 
   // LIVENESS — notice, then heal, then escalate once per episode.
-  let closedThisPass = false;
   for (const name of names) {
     const list = events.get(legacyName(name)) ?? [];
     const { health, cadence } = judgeHealth(list, nowMs, mtimeOf(legacyName(name)), FAILURE_ONLY_LOOPS.has(legacyName(name)));
@@ -952,9 +1007,12 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
       state.prs[url] = { gardener: name, actionClass: typeof acting === "string" ? acting : "", url, openedAt: fixedClock(e.at).iso() };
     }
   }
+  // Before a change is forgotten its mark goes to the rest of its series, or the rest would be reported as a new one.
+  for (const run of churnRuns(state, cadences)) carryChurnMark(state, run);
   for (const [url, pr] of Object.entries(state.prs)) {
     if (nowMs - Date.parse(pr.openedAt) > KEEP_MS) {
       delete state.prs[url];
+      delete state.churnEscalated[url];
       continue;
     }
     if (pr.info && pr.info.state !== "open" && pr.info.state !== "unknown") continue;
@@ -976,7 +1034,7 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   const hasVerdict = (id: string): IssuedVerdict | undefined => state.verdicts.find((v) => v.id === id);
 
   // EFFECT — a merged change whose targeted cost fell beyond one standard error credits its class; a rise debits it.
-  const merged = Object.values(state.prs).filter((p): p is TrackedGardenerPr & { info: GardenerPrInfo & { mergedAt: string } } => p.info?.state === "merged" && typeof p.info.mergedAt === "string" && p.actionClass !== "");
+  const merged = mergedPrs(state);
   for (const pr of merged) {
     // ci-friction's effect is judged by the remedy's share of fix rounds (ci-friction-remedy.ts) from
     // 2026-10-02; the old decayed-minutes verdicts stand under their own id and these are new ones.
@@ -995,36 +1053,24 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
 
   // CHURN — near-identical merges from one gardener and class, landing faster than its metric could move.
   const churnEpisodes = new Map<string, number>();
-  const groups = new Map<string, typeof merged>();
-  for (const pr of merged) {
-    const key = `${pr.gardener}\u0000${pr.actionClass}`;
-    groups.set(key, [...(groups.get(key) ?? []), pr]);
-  }
-  for (const group of groups.values()) {
-    group.sort((a, b) => Date.parse(a.info.mergedAt) - Date.parse(b.info.mergedAt));
-    const windowMs = CHURN_CADENCES * Math.max(cadences.get(group[0]!.gardener) ?? 0, HOUR_MS);
-    let run: typeof group = [];
-    for (const pr of group) {
-      const prev = run.at(-1);
-      run = prev && nearIdentical(prev.info, pr.info) && Date.parse(pr.info.mergedAt) - Date.parse(prev.info.mergedAt) < windowMs ? [...run, pr] : [pr];
-      if (run.length < 2) continue;
-      const id = `churn:${pr.url}`;
-      if (!hasVerdict(id)) {
-        issue({ id, gardener: pr.gardener, actionClass: pr.actionClass, verdict: "debit", kind: "churn" });
-        if (run.length === 2) churnEpisodes.set(pr.gardener, (churnEpisodes.get(pr.gardener) ?? 0) + 1);
-        recordTelemetry(`${OVERSEER_NAME}.churn`, { gardener: pr.gardener, class: pr.actionClass, pr_url: pr.url, run: run.length, title: pr.info.title });
-      }
-      // The debits were already in effect when this repeat merged, and it landed anyway.
-      const head = run[0]!.url;
-      const slowed = run.slice(1, -1).some((p) => {
-        const v = hasVerdict(`churn:${p.url}`);
-        return v !== undefined && Date.parse(v.at) < Date.parse(pr.info.mergedAt);
-      });
-      if (slowed && !state.churnEscalated[head] && deps.escalate) {
-        const issueUrl = deps.escalate(churnEscalation(pr.gardener, pr.actionClass, run));
-        state.churnEscalated[head] = clock.iso();
-        recordTelemetry(`${OVERSEER_NAME}.churn_escalated`, { gardener: pr.gardener, class: pr.actionClass, run: run.length, issue_url: issueUrl });
-      }
+  for (const run of churnRuns(state, cadences)) {
+    const pr = run.at(-1)!;
+    const id = `churn:${pr.url}`;
+    if (!hasVerdict(id)) {
+      issue({ id, gardener: pr.gardener, actionClass: pr.actionClass, verdict: "debit", kind: "churn" });
+      if (run.length === 2) churnEpisodes.set(pr.gardener, (churnEpisodes.get(pr.gardener) ?? 0) + 1);
+      recordTelemetry(`${OVERSEER_NAME}.churn`, { gardener: pr.gardener, class: pr.actionClass, pr_url: pr.url, run: run.length, title: pr.info.title });
+    }
+    if (carryChurnMark(state, run)) continue;
+    // The debits were already in effect when this repeat merged, and it landed anyway.
+    const slowed = run.slice(1, -1).some((p) => {
+      const v = hasVerdict(`churn:${p.url}`);
+      return v !== undefined && Date.parse(v.at) < Date.parse(pr.info.mergedAt);
+    });
+    if (slowed && deps.escalate) {
+      const issueUrl = deps.escalate(churnEscalation(pr.gardener, pr.actionClass, run));
+      for (const p of run) state.churnEscalated[p.url] = clock.iso();
+      recordTelemetry(`${OVERSEER_NAME}.churn_escalated`, { gardener: pr.gardener, class: pr.actionClass, run: run.length, issue_url: issueUrl });
     }
   }
   if (state.lastScorecardAt === undefined || nowMs - Date.parse(state.lastScorecardAt) >= WEEK_MS) {
