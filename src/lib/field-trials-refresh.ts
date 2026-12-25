@@ -16,6 +16,11 @@ export interface RefreshStep {
 }
 /** W1-T18273: the weekly site pass is no collector step, so its failure changes no step state, but it alerts like one. */
 const WEEKLY_SITE_ALERT = "site-aggregates";
+/** W1-T18980: a source read in part is no failed step either. For 20 days core's was, and every pass was recorded as ok. */
+const INCOMPLETE_SOURCE_ALERT = "sources";
+
+/** A source this pass could not read to its end, and through when its rows are all there. */
+export interface IncompleteSource { source: string; reason: string | null; completeThrough: string | null }
 
 export interface FieldTrialsRefresh {
   state: "ok" | "partial" | "failed";
@@ -24,11 +29,13 @@ export interface FieldTrialsRefresh {
   snapshotAsOf: string | null;
   lastGoodSnapshotAsOf: string | null;
   caseFilesFallback: "previous" | "none";
-  alerts: Partial<Record<RefreshStep["name"] | typeof WEEKLY_SITE_ALERT, string>>;
+  alerts: Partial<Record<RefreshStep["name"] | typeof WEEKLY_SITE_ALERT | typeof INCOMPLETE_SOURCE_ALERT, string>>;
   alertErrors: string[];
   siteImport?: SiteImportOutcome;
   siteAggregates?: SiteAggregateOutcome;
   siteAggregatesCompletedWeek?: string;
+  /** Absent when no snapshot was taken, so nothing is known of its sources. */
+  incompleteSources?: readonly IncompleteSource[];
 }
 
 export function parseRefreshSteps(values: readonly string[], recordOnly: boolean): RefreshStep[] {
@@ -119,12 +126,13 @@ function runWeeklySiteRefresh(input: WeeklySitePaths & { week: string; nowIso: s
 /** One collector outcome, including failed snapshots; alert delivery never erases the outcome. */
 export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: string; asOf: string; scriptBlob: string;
   steps: readonly RefreshStep[]; snapshotAsOf: string | null; priorSnapshotAsOf?: string | null; issues?: IssueGateway;
-  caseFilesFallback?: "previous" | "none"; repo?: string; siteImport?: SiteImportOutcome }, weekly: WeeklySiteRefresh = {}): FieldTrialsRefresh {
+  caseFilesFallback?: "previous" | "none"; repo?: string; siteImport?: SiteImportOutcome; incompleteSources?: readonly IncompleteSource[] }, weekly: WeeklySiteRefresh = {}): FieldTrialsRefresh {
   const path = join(input.outDir, "field-trials-refresh-v1.json");
   const { prior, error } = previousRefresh(path);
   const lastGood = prior.lastGoodSnapshotAsOf === undefined ? input.priorSnapshotAsOf ?? null : prior.lastGoodSnapshotAsOf;
   const result = refreshSection(input.steps, input.scriptBlob, input.snapshotAsOf, lastGood);
   if (input.siteImport) result.siteImport = input.siteImport;
+  if (input.incompleteSources) result.incompleteSources = input.incompleteSources;
   const completedWeek = prior.siteAggregatesCompletedWeek;
   if (completedWeek) result.siteAggregatesCompletedWeek = completedWeek;
   const plan = planSiteAggregateRefresh({ nowIso: input.asOf, completedWeek,
@@ -183,6 +191,14 @@ export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: st
     settle(WEEKLY_SITE_ALERT, { ok: !weeklyFailed(site), failedTwice: weeklyFailed(site) && weeklyFailed(prior.siteAggregates) },
       `The weekly site update for the week of ${site.week} ended ${site.state} at ${input.asOf}, as it did on the pass before. `
       + "The reason is in siteAggregates of the newest field-trials.refresh ledger row.");
+  }
+  if (input.incompleteSources) {
+    // One partial pass can be a merge that hit the read; the same source twice in a row is a fault. The issue is public.
+    const before = new Set(prior.incompleteSources?.map((entry) => entry.source));
+    settle(INCOMPLETE_SOURCE_ALERT, { ok: input.incompleteSources.length === 0,
+      failedTwice: input.incompleteSources.some((entry) => before.has(entry.source)) },
+    `The daily Field Trials update could not read a source to its end at ${input.asOf}, as on the pass before, so its newest days are missing. `
+      + "The source, the reason and the last complete moment are in incompleteSources of the newest field-trials.refresh ledger row.");
   }
   appendLedger(input.ledgerPath, { run_id: runId, task_id: "field-trials-refresh", step: "field-trials.refresh", asOf: input.asOf, ...result });
   const temp = `${path}.${randomUUID()}.tmp`;

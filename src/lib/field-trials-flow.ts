@@ -46,7 +46,7 @@ import { deriveModelTrialsInput, readModelTrialRows } from "./field-trials-model
 import { readModelTrials, type ModelTrial } from "./model-trial.js";
 import { readReviewTriageLines, REVIEW_TRIAGE_ROLE, reviewTriageScores } from "./review-triage.js";
 import { BENCHMARK_PAID_PILOT_VERSION, loadPaidPilotProtocol } from "./benchmark-paid-pilot.js";
-import { parseRefreshSteps, recordFieldTrialsRefresh, refreshSection, type FieldTrialsRefresh, type RefreshStep } from "./field-trials-refresh.js";
+import { parseRefreshSteps, recordFieldTrialsRefresh, refreshSection, type FieldTrialsRefresh, type IncompleteSource, type RefreshStep } from "./field-trials-refresh.js";
 import type { IssueGateway } from "./escalate.js";
 import { ingestFieldTrialsGithub, pacedGhApiFetch, observedCurrentHeadGreen, parseGithubStore, RUN_BRANCH_RE,
   type FieldTrialsGithubPass, type FieldTrialsGithubStore, type GithubCursor, type GithubPageFetch,
@@ -477,6 +477,14 @@ const MERGED_AWAY_WINDOW_MS = 60 * 60_000;
 /** Whether an archive this read could not open is gone from the directory, which is what a merge leaves behind. */
 function mergedAway(stateDir: string, unreadArchives: readonly string[]): boolean {
   return unreadArchives.some((name) => !existsSync(join(stateDir, name)));
+}
+
+/** W1-T18980: the sources this host holds a ledger for but could not read to the end. One it never had is no fault. */
+export function incompleteSources(sources: FieldNoteSnapshot["provenance"]["sources"]): IncompleteSource[] {
+  return sources.flatMap(({ label, ledger }) => {
+    const endsAt = ledger?.reason === LEDGER_NOT_PROVIDED_REASON ? null : sourceEndsAt(ledger, 0);
+    return endsAt === null ? [] : [{ source: label, reason: ledger!.reason, completeThrough: endsAt === 0 ? null : fixedClock(endsAt).iso() }];
+  });
 }
 
 export interface FieldTrialsSource {
@@ -2190,7 +2198,8 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }) });
     if (values.json !== true) print(`  site import: ${siteImport.state}${"reason" in siteImport ? ` (${siteImport.reason})` : ""}`
       + `${"prUrl" in siteImport ? ` ${siteImport.pr} ${siteImport.prUrl}` : ""}`);
-    recordFieldTrialsRefresh({ ...refreshInput, steps: refreshSteps, snapshotAsOf: snapshot.asOf, siteImport });
+    recordFieldTrialsRefresh({ ...refreshInput, steps: refreshSteps, snapshotAsOf: snapshot.asOf, siteImport,
+      incompleteSources: incompleteSources(snapshot.provenance.sources) });
     return 0;
   }
   return failure === null && controlled?.state !== "refused" ? 0 : 1;
