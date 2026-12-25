@@ -1472,6 +1472,7 @@
     "play_report.play_started": "W1-T18667: an audit row that a due look started the game's play workflow; the next play-report artifact is the evidence that anything reads.",
     "play_report.read_failed": "W1-T18667: names why a play could not be read; the next check reads it again by itself, so an operator reads the row and no code decides on it.",
     "play_report.state_unreadable": "W1-T18667: names an unreadable play-reports.json, which costs one repeated look; the file is rewritten at once and nothing decides on the row.",
+    "pr.left_to_person": "W1-T18901: names a pull request the fleet left open for a person, its head and the reason, once for each head; its writer reads it back to avoid a second row, and an operator reads it to decide. Nothing else acts on it.",
     "private_records.off": "W1-T18390: one row each time the log request pass or the review reasons mirror finds no private repository for a new reason, for the operator; the pass decides from the files, never from this row.",
     "product_notes.plan": "W1-T18324: an audit row naming the notes one plan run was started for, or why none was; the notes' own progress file is the state, and nothing decides on this row.",
     "product_notes.plan_failed": "W1-T18324: a diagnostic that the notes planner threw; the next pass tries again from the notes' own progress file, and nothing re-reads the row.",

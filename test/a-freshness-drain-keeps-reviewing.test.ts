@@ -215,7 +215,7 @@ test("W1-T4053: a failed pass during a drain is ledgered as one and the drain st
 
 // ── the production hook honours the scope ─────────────────────────────────────────────────────────
 
-const HEAD = { ref: "run-W1-T4053-1", sha: "d4053000000000000000000000000000000000d0" };
+const HEAD = { ref: "run-W1-T4053-1", sha: "d4053000000000000000000000000000000000d0", repo: { full_name: "o/r" } };
 const PR = { number: 4053, html_url: "https://github.com/o/r/pull/4053", state: "open" };
 
 /** One open PR whose whole red verdict is a cancelled required check: the ordinary light pass

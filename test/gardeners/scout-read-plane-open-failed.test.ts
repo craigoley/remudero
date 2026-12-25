@@ -51,7 +51,7 @@ function fixture(t: TestContext, remaining: number) {
 
 test("W1-T13102: read_plane.open_failed no longer recurs", async (t) => {
   const { run, failures } = fixture(t, 1_496);
-  const body = JSON.stringify({ data: { repository: { pullRequests: { nodes: [pr] } } } });
+  const body = JSON.stringify({ data: { repository: { pullRequests: { nodes: [{ ...pr, isCrossRepository: false }] } } } });
   await withGhShim([{ when: "api graphql", stdout: body }], async (shim) => {
     for (let pass = 0; pass < 2; pass++) {
       const facts = await run();
@@ -68,7 +68,7 @@ test("W1-T13102: read_plane.open_failed no longer recurs", async (t) => {
 test("W1-T13102: the symptom is still recorded when its failure occurs", async (t) => {
   const { run, failures } = fixture(t, 0);
   const partial = JSON.stringify({
-    data: { repository: { pullRequests: { nodes: [pr] } } },
+    data: { repository: { pullRequests: { nodes: [{ ...pr, isCrossRepository: false }] } } },
     errors: [{ message: "upstream GraphQL failure" }],
   });
   await withGhShim([{ when: "api graphql", stdout: partial }], async (shim) => {
@@ -99,5 +99,13 @@ test("a REST list failure unrelated to the core write reserve stays visible", as
     assert.deepEqual(failures().map((row) => row.reason), [facts.openPrError]);
     assert.equal(shim.calls().filter(isRestList).length, 1);
     assert.equal(shim.calls().filter(isGraphqlList).length, 0);
+  });
+});
+
+test("the list read under a short budget leaves out a head in another repository", async (t) => {
+  const { run } = fixture(t, 1_496);
+  const nodes = [{ ...pr, isCrossRepository: false }, { ...pr, number: 43, isCrossRepository: true }, { ...pr, number: 44 }];
+  await withGhShim([{ when: "api graphql", stdout: JSON.stringify({ data: { repository: { pullRequests: { nodes } } } }) }], async () => {
+    assert.deepEqual((await run()).openPrRows?.map((row) => row.number), [42]);
   });
 });

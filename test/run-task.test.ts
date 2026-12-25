@@ -8004,7 +8004,7 @@ if (command.includes("required_status_checks")) {
     state: "open",
     body: "Remudero-Task: W1-T902\\n",
     updated_at: ${JSON.stringify(updatedAt)},
-    head: { ref: "run-W1-T902-1", sha: "cccc902000000000000000000000000000000c" },
+    head: { ref: "run-W1-T902-1", sha: "cccc902000000000000000000000000000000c", repo: { full_name: "o/r" } },
     auto_merge: null,
   }]));
 } else if (command.includes("/pulls/902/files")) {
@@ -8015,7 +8015,7 @@ if (command.includes("required_status_checks")) {
     html_url: "https://github.com/o/r/pull/902",
     state: "open",
     merged_at: null,
-    head: { ref: "run-W1-T902-1", sha: "cccc902000000000000000000000000000000c" },
+    head: { ref: "run-W1-T902-1", sha: "cccc902000000000000000000000000000000c", repo: { full_name: "o/r" } },
   }));
 } else if (command.includes("cccc902") && command.includes("check-runs")) {
   process.stdout.write(JSON.stringify({ check_runs: [
@@ -8089,13 +8089,13 @@ if (a.includes("pulls?state=open")) {
     {
       number: 900, html_url: "https://github.com/o/r/pull/900", state: "open",
       body: "Remudero-Task: W1-T900\\n", updated_at: "2026-07-30T00:00:00Z",
-      head: { ref: "run-W1-T900-1", sha: "aaaa900000000000000000000000000000000a" },
+      head: { ref: "run-W1-T900-1", sha: "aaaa900000000000000000000000000000000a", repo: { full_name: "o/r" } },
       auto_merge: null,
     },
     {
       number: 901, html_url: "https://github.com/o/r/pull/901", state: "open",
       body: "Remudero-Task: W1-T901\\n", updated_at: "2026-07-30T00:00:00Z",
-      head: { ref: "run-W1-T901-1", sha: "bbbb901000000000000000000000000000000b" },
+      head: { ref: "run-W1-T901-1", sha: "bbbb901000000000000000000000000000000b", repo: { full_name: "o/r" } },
       auto_merge: null,
     },
   ]));
@@ -8753,7 +8753,7 @@ if (args.includes("pulls?state=open")) {
     body: "",
     title: "plan filing",
     updated_at: "2026-09-22T00:00:00Z",
-    head: { ref: "run-W1-T999-1790040200000", sha: "shaA" },
+    head: { ref: "run-W1-T999-1790040200000", sha: "shaA", repo: { full_name: "o/r" } },
   }]));
 } else if (args.includes("check-runs") || args.endsWith("/status")) {
   process.stdout.write(args.includes("check-runs") ? JSON.stringify({ check_runs: [] }) : JSON.stringify({ statuses: [] }));
@@ -8838,7 +8838,7 @@ if (a.includes("pulls?state=open")) {
     state: "open",
     body: "Remudero-Task: ${opts.taskId}\\n",
     updated_at: "2026-07-30T00:00:00Z",
-    head: { ref: "run-${opts.taskId}-1", sha: "${opts.sha}" },
+    head: { ref: "run-${opts.taskId}-1", sha: "${opts.sha}", repo: { full_name: "o/r" } },
     auto_merge: null,
   }]));
   process.exit(0);
