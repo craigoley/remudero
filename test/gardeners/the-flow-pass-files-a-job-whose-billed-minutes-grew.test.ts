@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
-  ACTIONS_MINUTES_FAILED_STEP, ACTIONS_MINUTES_GROWTH_STEP, ACTIONS_MINUTES_NOTICE_STEP, ACTIONS_MINUTES_READS_PER_PASS_MAX, ACTIONS_MINUTES_REPORT_STEP,
+  ACTIONS_MINUTES_FAILED_STEP, ACTIONS_MINUTES_GROWTH_STEP, ACTIONS_MINUTES_NOTICE_STEP, ACTIONS_MINUTES_READS_PER_PASS_MAX, ACTIONS_MINUTES_READ_WIDTH, ACTIONS_MINUTES_REPORT_STEP,
   ACTIONS_MINUTES_STATE_FILE, ACTIONS_MINUTES_UNREAD_STEP, ACTIONS_MINUTES_VERDICT_FILE, actionsMinutesDue, billedMinutes, GATHER_LONGER_MS,
   machineNoteGatherMs, runActionsMinutesPass, runnerRate, type ActionsMinutesPorts,
 } from "#src/lib/actions-minutes.js";
@@ -180,6 +180,52 @@ test("a month that is only partly counted is reported as counting, with no proje
   for (let hour = 2; h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.unread_slots !== 0; hour++) await h.pass(nov(11, hour));
   assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.outcome, "within");
   assert.equal(typeof h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.projected, "number");
+});
+
+test("several repositories are read at the same time, up to the width, and counted in full", async (t) => {
+  const names = Array.from({ length: 6 }, (_, i) => `acme/r${i}`);
+  const h = world(t, names.flatMap((repo) => daily(1, 10, 2, 3, "push", repo)), { repos: Object.fromEntries(names.map((n) => [n, true])) });
+  let now = 0, most = 0;
+  const readJson = async (args: string[]) => {
+    most = Math.max(most, ++now);
+    await new Promise((done) => setImmediate(done));
+    try { return await h.hub.readJson(args); } finally { now--; }
+  };
+  await runActionsMinutesPass({ ...h.ports(nov(11, 1)), readJson });
+  assert.equal(most, ACTIONS_MINUTES_READ_WIDTH);
+  const [report] = h.fields(ACTIONS_MINUTES_REPORT_STEP);
+  assert.deepEqual([report!.used, report!.unread_slots], [6 * 10 * 2 * 3, 0]);
+});
+
+test("a pass that a restart cuts off keeps what it read, and the next one is due at once and goes on", async (t) => {
+  const alone = world(t, daily(1, 10, 2, 3));
+  await alone.pass(nov(11, 1));
+  const whole = alone.hub.reads.length;
+  // The very first pass is cut off, and then one that goes on with a month an earlier pass left unfinished.
+  for (const earlier of [0, 12]) {
+    const h = world(t, daily(1, 10, 2, 3));
+    if (earlier > 0) await runActionsMinutesPass({ ...h.ports(nov(11, 1)), readsPerPass: earlier });
+    const at = nov(11, 2.5);
+    assert.equal(actionsMinutesDue(h.stateDir, fixedClock(at)), true);
+    // The process ends in the middle of its reads: this one never comes back.
+    await new Promise<void>((ended) => {
+      const readJson = (args: string[]) => h.hub.reads.length < earlier + 30 ? h.hub.readJson(args) : new Promise<never>(() => ended());
+      void runActionsMinutesPass({ ...h.ports(at), readJson });
+    });
+    assert.equal(actionsMinutesDue(h.stateDir, fixedClock(at + 60_000)), true);
+    await h.pass(at + 60_000);
+    assert.ok(h.hub.reads.length < whole + 20, `${h.hub.reads.length} reads in all, ${whole} in one whole pass`);
+    const report = h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!;
+    assert.deepEqual([report.used, report.unread_slots], [60, 0]);
+    assert.equal(actionsMinutesDue(h.stateDir, fixedClock(at + 120_000)), false, "a finished pass waits as before");
+  }
+  // One repository has finished its slot while the one beside it is still being read.
+  const two = world(t, [...daily(10, 10, 2, 3), ...daily(10, 10, 2, 3, "push", "acme/slow")], { repos: { "acme/app": true, "acme/slow": true } });
+  const readJson = (args: string[]) => args.some((a) => a.includes("acme/slow") || a.includes('name:"slow"')) ? new Promise<never>(() => {}) : two.hub.readJson(args);
+  void runActionsMinutesPass({ ...two.ports(nov(11, 1)), readJson });
+  for (let i = 0; i < 50; i++) await new Promise((done) => setImmediate(done));
+  const { slices } = JSON.parse(readFileSync(join(two.stateDir, ACTIONS_MINUTES_STATE_FILE), "utf8")) as { slices: Array<{ repo: string }> };
+  assert.deepEqual(slices.map((s) => s.repo), ["acme/app"]);
 });
 
 test("a count from before runners were observed starts over once", async (t) => {
@@ -380,7 +426,7 @@ test("W1-T18358: a pass stops at its read bound and the next one goes on, newest
   assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.unread_slots, 0);
   assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.used, 60);
   assert.deepEqual(h.fields(ACTIONS_MINUTES_UNREAD_STEP), [], "a spent bound is not a failed repository");
-  assert.equal(ACTIONS_MINUTES_READS_PER_PASS_MAX, 200);
+  assert.equal(ACTIONS_MINUTES_READS_PER_PASS_MAX, 1000);
 });
 
 test("W1-T18358 criterion 4: growth found while a month is still being read keeps to the read bound and names what changed", async (t) => {

@@ -33,7 +33,7 @@ import { createInstancesView, INSTANCES_VIEW_NAME, INSTANCES_QUALIFICATION_GENER
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerProjector, openProjectorReadModel, watchLedgerDir, type LedgerProjector, type ProjectorTickResult } from "./ledger-projector.js";
 import { createNavBadgeReadModelView, NAV_BADGE_VIEW_NAME } from "./nav-badge-view.js";
-import { createNowView, NOW_VIEW_NAME, releaseBoardSnapshots } from "./now-view.js";
+import { createNowView, NOW_VIEW_NAME, nowBoardIsOld, releaseBoardSnapshots } from "./now-view.js";
 import { BOARD_CATALOG_WIRE_VERSION, createBoardCatalogParentBridge, createWorkerBoardCatalogClient,
   isBoardCatalogReply, isBoardCatalogRequest, type BoardCatalogClient, type BoardCatalogReply, type BoardCatalogRequest, type PlanText } from "./serve-plan-reload.js";
 import { createOperatorAgentRowsView, OPERATOR_AGENT_ROWS_VIEW } from "./operator-agent-read-model.js";
@@ -419,6 +419,8 @@ export type ReadModelWorkerMessage =
   | { type: "view_unit"; view: string; instance?: string; phase: "start" | "end" }
   | ({ type: "view_lane"; view: string } & ReadModelLaneMove)
   | { type: "shadow_prepared"; request: ShadowRequest }
+  /** W1-T18973: the fast lane's answer to `old_saves`: the units it handed over whose saved state the running code cannot use. */
+  | { type: "old_saves"; units: Array<{ view: string; instance?: string }> }
   /** W1-T5480: the heaps of the threads this worker spawned, answering serve's memory sample. */
   | ThreadHeapsAnswer
   | { type: "view_holds"; lane: "fast" | "heavy"; holds: ReadModelViewHolds; observedAt?: number };
@@ -497,6 +499,8 @@ export interface ReadModelViewFactory {
   readPaced?: true;
   /** {@link ReadModelView.idleFloor}, read from the factory like `readPaced`. */
   idleFloor?: true;
+  /** W1-T18973: whether what {@link ReadModelView.save} kept in this store is of no use to the running code. A cheap read. */
+  savedIsOld?(db: ReadModelDb): boolean;
   create(): ReadModelView;
 }
 
@@ -1120,6 +1124,8 @@ export interface ReadModelTicker {
    */
   read(path: string, subscribed?: boolean): void;
   lane(move: ReadModelLaneMove): void;
+  /** W1-T18973: the units handed to the heavy lane whose saved state the running code cannot use. */
+  oldSaves(): Array<{ view: string; instance?: string }>;
   peer(entry: ReadModelBodyEntry): void;
   /** W1-T15008: the heavy lane restarted; republish this unit's last bodies as warming until its first fresh body. */
   warming(view: string, instance?: string): void;
@@ -2563,6 +2569,20 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       // Only a unit this lane handed to the heavy lane: a unit it builds itself is not restarting.
       for (const unit of units) if (unit.heavy === true && unit.view.name === view && unit.slot?.instance.name === instance) markWarming(unit);
     },
+    oldSaves() {
+      return units.flatMap((unit) => {
+        const { view, slot } = unit;
+        if (unit.heavy !== true || !isViewFactory(view) || slot === undefined || slot.db === undefined) return [];
+        const named = { view: view.name, instance: slot.instance.name };
+        try {
+          return view.savedIsOld?.(slot.db) ? [named] : [];
+        } catch (error) {
+          // Not rebuilt ahead of a reader: that reader's own build reads the store again and reports what is wrong with it.
+          log("read_model.materialize_failed", { ...named, error: (error as Error).message });
+          return [];
+        }
+      });
+    },
     peer(entry: ReadModelBodyEntry): void {
       lastEtag.set(`${entry.view}\u0000${entry.key}`, entry.etag);
       latest.set(`${entry.view}\u0000${entry.key}`, entry);
@@ -2660,6 +2680,7 @@ export type ReadModelViewsInput =
   | { type: "peer"; entry: ReadModelBodyEntry }
   /** W1-T15008: to the fast lane, as the idle heavy lane restarts: mark this unit's last bodies warming. */
   | { type: "warming"; view: string; instance?: string }
+  | { type: "old_saves" }
   /** W1-T15008: to the fast lane, as the heavy lane drops a key: forget its peer copy. */
   | { type: "peer_drop"; view: string; key: string }
   /** `save`: the lane ends because nobody reads, so its views first keep what the next one resumes from (W1-T18574). */
@@ -2710,6 +2731,7 @@ export function runReadModelViewWorker(
     else if (msg.type === "lane") ticker.lane(msg);
     else if (msg.type === "peer") ticker.peer(msg.entry);
     else if (msg.type === "warming") ticker.warming(msg.view, msg.instance);
+    else if (msg.type === "old_saves") post({ type: "old_saves", units: ticker.oldSaves() });
     else if (msg.type === "peer_drop") ticker.peerDrop(msg.view, msg.key);
     else ticker.accept(msg.built);
   };
@@ -2760,7 +2782,7 @@ export function readModelLaneViews(
       keys: () => demand.keys(DAILY_PROGRESS_VIEW_NAME),
     }) },
     readModelStatusView,
-    { name: NOW_VIEW_NAME, perInstance: true, readPaced: true, create: () => createNowView({ instances, ledgerSource, clock, log, catalogs }) },
+    { name: NOW_VIEW_NAME, perInstance: true, readPaced: true, savedIsOld: nowBoardIsOld, create: () => createNowView({ instances, ledgerSource, clock, log, catalogs }) },
     { name: INSTANCES_VIEW_NAME, qualificationGeneration: INSTANCES_QUALIFICATION_GENERATION, create: () => createInstancesView({ instances, ...data.registry, ledgerSource }) },
     { name: TASK_VIEW_NAME, demand: true, create: () => createTaskView({ instances, ledgerSource, clock, demand, log }) },
     { name: INBOX_THREAD_VIEW_NAME, demand: true, create: () => createInboxThreadView({ ...(data.inboxRoot ? { inboxRoot: data.inboxRoot } : {}), clock, demand, log }) },
@@ -2799,9 +2821,14 @@ export interface ReadModelViewLane {
 /** What a read or want did to an idle-ended heavy lane: nothing to restart, a restart, or a failed one the next read retries. */
 export type ReadModelLaneWake = { woke: "none" } | { woke: "restarted" } | { woke: "failed"; error: string };
 
-/** One wake of an ended heavy lane to compare views that nobody reads (W1-T18498). It builds only the units of `views`. */
+/**
+ * One wake of an ended heavy lane that no read asked for: to compare views that nobody reads (W1-T18498), or once after a start to
+ * rebuild a board that other code saved (W1-T18973). It builds only `units`.
+ */
 interface ComparisonWake {
   startedAt: number;
+  rebuild?: true;
+  units: ReadonlySet<string>;
   views: ReadonlySet<string>;
   /** The handed units no body has come from yet. */
   unbuilt: Set<string>;
@@ -2845,6 +2872,11 @@ export function threadViews(opts: {
   // Each thread between a unit's start and its end: one is never ended for idleness mid-build.
   const busy = new WeakSet<Worker>();
   let lastReadAt = clock.now();
+  // W1-T18973: whether anybody has read since this start. Until then the heavy lane is not started for the units it is handed.
+  let readSinceStart = false;
+  // When a start that waits for a read asks for the boards that other code saved, and its answer until the lane rebuilt them.
+  let askOldSavesAt: number | undefined;
+  let oldSaves: string[] = [];
   let comparison: ComparisonWake | undefined;
   // W1-T18641: the keys the running heavy thread has built since it started. The fast lane's copy of any other heavy key is an old body.
   const freshHeavy = new Set<string>();
@@ -2893,6 +2925,10 @@ export function threadViews(opts: {
         if (lane === heavy && lane.worker === spawned && paired && !paired.legacy.unready && !unreadySources(paired.body.sources)) noteCompared(view, key);
         return fast.worker?.postMessage({ type: "shadow", request: msg.request } satisfies ReadModelViewsInput);
       }
+      if (msg.type === "old_saves") {
+        oldSaves = msg.units.map(({ view, instance }) => JSON.stringify([view, instance])).filter((id) => heavyUnits.has(id));
+        return;
+      }
       if (msg.type === "view_lane") {
         const id = JSON.stringify([msg.view, msg.instance]);
         if (msg.heavy) heavyUnits.add(id);
@@ -2902,7 +2938,10 @@ export function threadViews(opts: {
           from: lane.name, to: msg.heavy ? "heavy" : "fast", costMs: msg.costMs,
           soloMs: READ_MODEL_LEASE_RENEW_MS * READ_MODEL_PASS_SHARE * READ_MODEL_VIEW_SHARE,
         });
-        if (!heavy.worker && !heavy.respawn && !heavy.idle && !closed) spawnLane(heavy);
+        if (!heavy.worker && !heavy.respawn && !heavy.idle && !closed) {
+          if (readSinceStart) spawnLane(heavy);
+          else waitForRead();
+        }
         return other(lane).worker?.postMessage({ ...msg, type: "lane" } satisfies ReadModelViewsInput);
       }
       if (msg.type === "body" && msg.entry.view === READ_MODEL_STATUS_VIEW) status = msg.entry;
@@ -2956,6 +2995,18 @@ export function threadViews(opts: {
       lane.respawn.unref();
     });
   };
+  /**
+   * W1-T18973: OBSERVED 2026-12-25 at six starts of serve in a row: the heavy lane built every view, 1.0 to 1.4 GiB while the old
+   * generation could still be running, and ended ten minutes later with no read. So a start leaves it ended, as an idle end does,
+   * until the first read. The last committed bodies answer meanwhile, and say that they were carried across the start. When that
+   * idle end was due, long after the old generation left, two things run without a read, one after the other: the first comparison,
+   * so a start takes no hour from a view that is still proving itself, and the rebuild of a board that other code saved, so the
+   * first reader after such a deploy does not wait for it (131 s on core, 2026-12-25).
+   */
+  const waitForRead = (): void => {
+    heavy.idle = true;
+    compareDueAt = askOldSavesAt = lastReadAt + READ_MODEL_HEAVY_IDLE_MS;
+  };
   /** Asks an ended lane's thread to save and stop. The stop ends it between builds; one that outlives it is terminated, but never mid-build. */
   const stopThread = (running: Worker): void => {
     let exited = false;
@@ -2999,13 +3050,14 @@ export function threadViews(opts: {
     const awakeMs = wake ? now - wake.startedAt : 0;
     const compared = wake !== undefined && wake.unbuilt.size === 0 && [...wake.keys.values()].every(Boolean);
     // The watch runs every READ_MODEL_SWITCH_RECHECK_MS, so the last check inside the limit ends the wake.
-    if (wake && !compared && awakeMs + READ_MODEL_SWITCH_RECHECK_MS <= READ_MODEL_COMPARE_AWAKE_MS) return void measure(running, wake);
+    const limitMs = wake?.rebuild ? READ_MODEL_HEAVY_IDLE_MS : READ_MODEL_COMPARE_AWAKE_MS;
+    if (wake && !compared && awakeMs + READ_MODEL_SWITCH_RECHECK_MS <= limitMs) return void measure(running, wake);
     if (!wake && idleMs < READ_MODEL_HEAVY_IDLE_MS) return;
     Object.assign(heavy, { worker: undefined, idle: true, building: undefined, holds: undefined, wokeAt: undefined, wokeFor: undefined });
     const row = { lane: heavy.name, idleMs, units: heavyUnits.size };
     if (wake) {
       comparison = undefined;
-      return void endComparison(running, wake, { ...row, reason: compared ? "compared" : "comparison time limit", awakeMs });
+      return void endComparison(running, wake, { ...row, reason: wake.rebuild ? (compared ? "rebuilt" : "rebuild time limit") : compared ? "compared" : "comparison time limit", awakeMs });
     }
     compareDueAt = now + READ_MODEL_COMPARE_EVERY_MS;
     stopThread(running);
@@ -3035,19 +3087,35 @@ export function threadViews(opts: {
   };
   const wake = (): ReadModelLaneWake => {
     lastReadAt = clock.now();
+    const first = !readSinceStart;
+    readSinceStart = true;
+    askOldSavesAt = undefined;
+    oldSaves = [];
     if (closed) return { woke: "none" };
     if (comparison) {
       // A read takes the lane over: it now holds every unit again, and only the idle window ends it.
-      const { views } = comparison;
+      const { units, rebuild } = comparison;
       comparison = undefined;
-      const rest = [...heavyUnits].filter((id) => !views.has(unitOf(id).view));
-      if (rest.length > 0) Object.assign(heavy, { wokeAt: lastReadAt, wokeFor: "read during a comparison" });
+      const rest = [...heavyUnits].filter((id) => !units.has(id));
+      if (rest.length > 0) Object.assign(heavy, { wokeAt: lastReadAt, wokeFor: rebuild ? "read during a rebuild" : "read during a comparison" });
       handHeavy(rest);
       return { woke: "none" };
     }
     if (!heavy.idle) return { woke: "none" };
-    const error = restartHeavy(heavyUnits);
+    const error = restartHeavy(heavyUnits, first ? "first read since the start" : undefined);
     return error === undefined ? { woke: "restarted" } : { woke: "failed", error };
+  };
+  /** W1-T18973: once after a start that nobody read, rebuilds the boards that other code saved. */
+  const rebuildOldSaves = (): void => {
+    const now = clock.now();
+    if (closed || !heavy.idle) return;
+    if (askOldSavesAt !== undefined && now >= askOldSavesAt) {
+      askOldSavesAt = undefined;
+      fast.worker?.postMessage({ type: "old_saves" } satisfies ReadModelViewsInput);
+    }
+    const ids = oldSaves.splice(0);
+    if (ids.length === 0 || restartHeavy(ids, "board saved by other code") !== undefined) return;
+    comparison = { startedAt: now, rebuild: true, units: new Set(ids), views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map() };
   };
   /** W1-T18498: once an hour, starts an ended lane on the units of its sampled views that are not proven ready. It is no read: `lastReadAt` stays. */
   const compareAsleep = (): void => {
@@ -3060,7 +3128,7 @@ export function threadViews(opts: {
     if (ids.length === 0) return;
     compareDueAt = now + READ_MODEL_COMPARE_EVERY_MS;
     if (restartHeavy(ids, "comparison") !== undefined) return;
-    comparison = { startedAt: now, views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map() };
+    comparison = { startedAt: now, units: new Set(ids), views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map() };
   };
   const noteCompared = (view: string, key: string): void => {
     if (comparison?.keys.has(sampleId(view, key))) comparison.keys.set(sampleId(view, key), true);
@@ -3073,6 +3141,7 @@ export function threadViews(opts: {
       const handed = unitOf(unit);
       if (handed.view === entry.view && (handed.instance === undefined || handed.instance === instance)) comparison.unbuilt.delete(unit);
     }
+    if (comparison.rebuild) return;
     if (!comparison.keys.has(id)) comparison.keys.set(id, false);
     const held = comparison.held.get(id);
     comparison.held.delete(id);
@@ -3080,6 +3149,7 @@ export function threadViews(opts: {
   };
   const stopWatch = (opts.every ?? everyUnref)(() => {
     endIdle();
+    rebuildOldSaves();
     compareAsleep();
     for (const lane of [fast, heavy]) {
       const building = lane.building;
@@ -3104,7 +3174,7 @@ export function threadViews(opts: {
         || heavyUnits.has(JSON.stringify([request.view, instance])) ? heavy : fast;
       const prepare = owner === heavy && request.legacy === undefined && request.paired === undefined;
       const id = sampleId(request.view, request.key);
-      if (prepare && comparison?.views.has(request.view) && !comparison.keys.has(id)) {
+      if (prepare && comparison && !comparison.rebuild && comparison.views.has(request.view) && !comparison.keys.has(id)) {
         const before = comparison.held.get(id);
         return void comparison.held.set(id, { ...request, requests: request.requests + (before?.requests ?? 0) });
       }

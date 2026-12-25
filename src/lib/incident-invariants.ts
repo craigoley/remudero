@@ -491,6 +491,7 @@ export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "daemon-loop-silent": "invariant.daemon-loop-silent",
   "serve-cpu-budget": "invariant.serve-cpu-budget",
   "serve-memory-relief": "invariant.serve-memory-relief",
+  "serve-memory-dip": "invariant.serve-memory-dip",
   "model-trial-fault": "invariant.model-trial-fault",
 };
 

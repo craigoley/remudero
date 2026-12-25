@@ -176,3 +176,12 @@ test("triage-scores reports invalid flags and an unwired scorer", async () => {
   assert.equal(unwired, 2);
   assert.deepEqual(errors, ["rmd decisions triage-scores: this build has no triage scorer wired"]);
 });
+
+test("W1-T18981 criterion 1: an answer that two ledger files hold is scored once", async (t) => {
+  const { dir } = ownedFixtureDir(t, "review-triage-replayed");
+  const answer = (head: string) => triageRow(head.repeat(40), [yesNo("docs_only", 0.96)],
+    { files: [["docs/triage.md", 3, 1]], file_count: 1, added_lines: 3, deleted_lines: 1 });
+  // The live file repeats the archive's row, as after a cut-off rotation; the other head's answer is its own.
+  writeLedger([answer("a"), answer("b")], { dir: join(dir, "state"), rotations: [{ at: "2026-12-07T09:39:45.830Z", rows: [answer("a")], gz: true }] });
+  assert.match((await printedReviewTriageScores(join(dir, "state")))[0]!, /^fixture-triage docs_only right=2 wrong=0 /);
+});
