@@ -338,10 +338,13 @@ export function gatherRuns(records: LedgerRecord[]): RunSummary[] {
   const credits = ledgerCreditIndex(records);
   const byRun = new Map<string, LedgerRecord[]>();
   for (const r of records) {
-    if (!r.run_id) continue;
-    const arr = byRun.get(r.run_id) ?? [];
+    // W1-T15747: the expedite settlement is written under its writer's run_id; it belongs to the build it names.
+    const runId = r.step === "dispatch.expedite_past_wip_settled" && typeof r.build_run_id === "string"
+      ? r.build_run_id : r.run_id;
+    if (!runId) continue;
+    const arr = byRun.get(runId) ?? [];
     arr.push(r);
-    byRun.set(r.run_id, arr);
+    byRun.set(runId, arr);
   }
   const runs: RunSummary[] = [];
   for (const [runId, lines] of byRun) {
