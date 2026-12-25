@@ -1422,6 +1422,8 @@ export interface SpawnWorkerArgs {
   /** Equivalent cash tools for a blocked auction (W1-T3692, W1-T3696). The prompt precedes the
    * auction, so declare these only when it gives git to the harness. Otherwise fallback judges `tools`. */
   cashTools?: readonly string[];
+  /** The task's own `files:`, for a provider whose adapter commits the writer's edits (W1-T18810). */
+  declaredFiles?: readonly string[];
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
   /** The containment probe's empty target beside its cwd. A private-registry Claude worker gets it READ-ONLY, so an

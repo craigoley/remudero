@@ -6260,6 +6260,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // W1-T210: ci-log mode's prompt carries an untrusted CI log tail, so no WebFetch/WebSearch.
       // W1-T4458 (iii): a round the harness commits loses Bash too, so its prompt and tools agree.
       tools: fixHarnessOwnsGit ? FIX_WORKER_TOOLS_HARNESS_COMMITS : FIX_WORKER_TOOLS,
+      declaredFiles: roundDeclaredFiles(),
       // W1-T12152: the assignment's prompt revision hashes the round's template, never the filled prompt above.
       promptTemplate: fixPromptTemplate(evidence, fixHarnessOwnsGit),
       // W1-T3727: the surface a blocked auction would divert to, offered only when the prompt says the harness commits;

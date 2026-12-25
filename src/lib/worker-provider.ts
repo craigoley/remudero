@@ -87,6 +87,7 @@ import {
 } from "./worker-containment.js";
 import { recordAbandonedOutput } from "./abandoned-output-record.js";
 import { readBoundedFileTail, type FileTail } from "./bounded-file-tail.js";
+import { addAllArgs, sandboxPlaceholderPaths } from "./porcelain-status.js";
 import {
   CASH_WEB_SEARCH_KEY_ENV,
   CASH_WEB_SEARCH_MAX_RETRIEVED_TOKENS,
@@ -120,6 +121,8 @@ interface CodexSpawnArgs {
   tools?: string[];
   /** The shell-less surface a caller declares only when its harness owns git (run-task.ts's coherence rule). */
   cashTools?: readonly string[];
+  /** The task's own `files:`. A commit made here never takes one of them for a file the sandbox left (W1-T18810). */
+  declaredFiles?: readonly string[];
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
   runId?: string;
@@ -4034,14 +4037,15 @@ export type CodexHarnessCommit =
 
 /** Commit what a codex writer left in `cwd`, through the leaf (pinned gitdir, vetted config, harness hooks).
  *  Only in a tree `worktreeAdd` cut and recorded: a checkout the harness did not cut is never committed in. */
-export function commitCodexWriterEdits(cwd: string, text: string): CodexHarnessCommit {
+export function commitCodexWriterEdits(cwd: string, text: string, declaredFiles: readonly string[] = []): CodexHarnessCommit {
   if (recordedWorktreeGitDir(cwd) === null) return { outcome: "not-a-harness-worktree" };
   try {
     const status = hostWorktreeGit(cwd, ["status", "--porcelain", "-z", "--untracked-files=all"]);
-    if (status.trim() === "") return { outcome: "nothing-to-commit" };
-    const changed = status.split("\0").filter((entry) => entry.length > 3).map((entry) => entry.slice(3));
+    const placeholders = sandboxPlaceholderPaths(cwd, status, declaredFiles);
+    const changed = status.split("\0").filter((entry) => entry.length > 3).map((entry) => entry.slice(3)).filter((path) => !placeholders.has(path));
+    if (changed.length === 0) return { outcome: "nothing-to-commit" };
     const aliasRewrite = rewriteAddedTestImports(cwd, status, changed, (args) => hostWorktreeGit(cwd, args));
-    hostWorktreeGit(cwd, ["add", "-A"]);
+    hostWorktreeGit(cwd, addAllArgs(placeholders));
     hostWorktreeGit(cwd, ["commit", "-q", "-m", codexCommitSubject(text)]);
     const sha = hostWorktreeGit(cwd, ["rev-parse", "HEAD"]).trim();
     return Object.keys(aliasRewriteFields(aliasRewrite)).length > 0 ? { outcome: "committed", sha, aliasRewrite } : { outcome: "committed", sha };
@@ -7975,7 +7979,7 @@ async function spawnCodexWorkerInPrivateTemp(
         billingProvenance: notionalCostUsd === undefined ? "unknown" : "supported",
       } : undefined,
     });
-    const harnessCommit = harnessCommits && !isError ? commitCodexWriterEdits(args.cwd, parsed.text) : undefined;
+    const harnessCommit = harnessCommits && !isError ? commitCodexWriterEdits(args.cwd, parsed.text, args.declaredFiles) : undefined;
     const reviewerCommandKinds = toolLineage.commandKinds();
     if (harnessCommit && args.runId) appendLedger(ledgerPathFor(config), {
       run_id: args.runId,
