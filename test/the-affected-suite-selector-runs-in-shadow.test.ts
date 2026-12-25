@@ -2861,3 +2861,60 @@ test("W1-T16730: the selector still selects every suite it selected before the r
     assert.deepEqual(after.narrow, expected(before.narrow), `${edge}: narrow preserved`);
   }
 });
+
+const spawnGuardSuite = "test/spawn-guard.test.ts";
+const spawnGuardEdges = [
+  "docs/cli-reference.md",
+  "src/lib/fix-lineage-replay.ts",
+  "src/run-task.ts",
+  "test/fix-lane/a-failed-review-fix-replays-in-sealed-lineage-arms.test.ts",
+];
+
+function spawnGuardInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [spawnGuardSuite, ...spawnGuardEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16753: the selector covers the recorded suite for every recorded edge", () => {
+  const input = spawnGuardInput();
+  for (const edge of spawnGuardEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(spawnGuardSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(spawnGuardSuite), `${edge}: narrow`);
+  }
+  assert.ok(!selectAffectedSuites(["src/a.ts"], input).suites.includes(spawnGuardSuite));
+});
+
+test("W1-T16753: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = spawnGuardInput();
+  for (const edge of spawnGuardEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [spawnGuardSuite], { [spawnGuardSuite]: "failed" });
+    assert.deepEqual(failures, [{ file: spawnGuardSuite, floor: "selected", narrow: "selected", retry: "failed" }], edge);
+  }
+});
+
+test("W1-T16753: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...spawnGuardInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(spawnGuardSuite);
+  for (const edge of [...spawnGuardEdges, "src/a.ts"]) {
+    const before = selectAffectedSuites([edge], { ...input, files: priorFiles });
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(before.fullRun, false, edge);
+    assert.equal(after.fullRun, false, edge);
+    assert.ok(before.narrow, edge);
+    assert.ok(before.suites.every((suite) => after.suites.includes(suite)), `${edge}: floor preserved`);
+    assert.ok(before.narrow.every((suite) => after.narrow?.includes(suite)), `${edge}: narrow preserved`);
+    assert.equal(after.suites.includes(spawnGuardSuite), spawnGuardEdges.includes(edge), `${edge}: target`);
+  }
+});
