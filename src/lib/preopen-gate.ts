@@ -20,7 +20,7 @@
  * the gate is unmeasured with the reason, never run with the daemon's environment.
  */
 import { hostWorktreeGit } from "./worktree-git.js";
-import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -134,10 +134,10 @@ export interface PreopenPushGate {
 }
 
 /** W1-T10920: why the summary's steps failed, and which of them the gate's sandbox broke. */
-export interface GateStepDetail { failedDetail?: Record<string, string>; environmentSteps?: string[] }
+export interface GateStepDetail { failedDetail?: Record<string, string>; environmentSteps?: string[]; offlineSteps?: string[] }
 
 export type PreopenGateResult = (
-  | { kind: "pass"; durationMs: number; containment?: GateContainmentMode; pushGate?: PreopenPushGate }
+  | { kind: "pass"; durationMs: number; offlineSteps?: string[]; containment?: GateContainmentMode; pushGate?: PreopenPushGate }
   | ({ kind: "fail"; failedSteps: string[]; durationMs: number; containment?: GateContainmentMode; pushGate?: PreopenPushGate } & GateStepDetail)
   | ({ kind: "unmeasured"; reason: string; durationMs: number; deadlineEnforcedBy?: GateDeadlineEnforcer; containment?: GateContainmentMode } & GateStepDetail)
   | { kind: "skipped"; reason: "gate-unhealthy"; durationMs: number }
@@ -178,9 +178,9 @@ export const PREOPEN_GATE_MODE_ENV = "RMD_PREOPEN_GATE";
 /**
  * W1-T10920: what a gate summary's failed steps said. `failedDetail` is each failed step's own `detail`, tail-bounded
  * ({@link gateDetailTail}); `environmentSteps` are the failed steps the gate's own sandbox broke ({@link gateStepIsEnvironment}),
- * judged on the FULL detail before it is cut.
+ * judged on the FULL detail before it is cut; `offlineSteps` are those that need the network it does not have ({@link gateStepNeedsNetwork}).
  */
-export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string, string>; environmentSteps?: string[] } | { unreadable: string }) & { sandboxMetrics?: GateSandboxMeasurement };
+export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string, string>; environmentSteps?: string[]; offlineSteps?: string[] } | { unreadable: string }) & { sandboxMetrics?: GateSandboxMeasurement };
 
 /** PRIMARY CONTROL: bound one step's retained detail on a gate row (W1-T10920) — its last lines, never its first. */
 export const GATE_DETAIL_MAX_BYTES = 2048;
@@ -246,6 +246,12 @@ export function gateStepIsEnvironment(detail: string): boolean {
     const runtimeFailure = /(?:failed|failure|error|cannot|unable)/i.test(line) && /\b(?:swc|tsx)\b/i.test(line) && /\b(?:cache|ipc|listen|pipe)\b/i.test(line);
     return sandboxPath && (SANDBOX_ERRNO.test(line) || runtimeFailure);
   });
+}
+
+/** W1-T19005: npm's own report that `npm audit` never reached the registry. The gate's sandbox has no network, so the step gave no
+ * answer about the build and never can here; hosted CI runs the same script. A found vulnerability prints neither line. */
+export function gateStepNeedsNetwork(detail: string): boolean {
+  return /^npm (?:error|ERR!) audit endpoint returned an error/m.test(detail) && /\bgetaddrinfo (?:EAI_AGAIN|ENOTFOUND)\b/.test(detail);
 }
 
 export interface PreopenGateOptions {
@@ -464,6 +470,36 @@ function within(path: string, root: string): boolean {
  * (W1-T9738), and W1-T9860 binds that middle hop. bwrap resolves the hop's source to the install but mounts onto
  * the hop's DESTINATION, which inside the sandbox is the harness's absolute symlink, so the mount fails ENOENT (PR 12595).
  */
+/** Folders Vite and Vitest write inside `node_modules` while they load a config and keep results. */
+const TOOL_SCRATCH_DIRS = [".vite-temp", ".vite"] as const;
+
+/**
+ * W1-T19005: binds that give one gate its own copy of each tool scratch folder of a shared install. A product worktree's
+ * `node_modules` links to an install that other worktrees use, mounted read-only here, so Vite could not write its bundled
+ * config and no test or build step ran. Each folder is mounted from the gate's throwaway HOME: the install stays read-only
+ * and no gate sees another's files. bwrap cannot create a mount point on a read-only bind, so the empty folder is made on
+ * the host first. Where that fails there is no bind, and the step reads as broken by its sandbox, as before.
+ */
+function toolScratchBinds(cwd: string, home: string): string[] {
+  const link = join(cwd, "node_modules");
+  if (!existsSync(link)) return [];
+  const install = realpathSync(link);
+  if (within(install, realpathSync(cwd)) || !["vite", "vitest"].some((tool) => existsSync(join(install, tool)))) return [];
+  return TOOL_SCRATCH_DIRS.flatMap((name) => {
+    const shared = join(install, name);
+    const own = join(realpathSync(home), ".rmd-tool-scratch", name);
+    try {
+      mkdirSync(shared, { recursive: true });
+      if (!lstatSync(shared).isDirectory()) return [];
+      mkdirSync(own, { recursive: true });
+    } catch (error) {
+      process.stderr.write(`preopen gate: no private ${name} for the shared install: ${String((error as NodeJS.ErrnoException)?.code ?? error)}\n`);
+      return [];
+    }
+    return ["--bind", own, shared];
+  });
+}
+
 /** End of the shared sandbox's /tmp mount and parent-directory prefix. Mount /tmp before
  * the extra harness binds, or a disk bind would hide a harness whose path is under /tmp. */
 export function preopenSandboxBindStart(base: readonly string[]): number {
@@ -494,7 +530,7 @@ export function preopenGateSandboxArgv(input: GateContainInput, parentEnv: NodeJ
     const [flag, from, to] = base.slice(i, i + 3) as [string, string, string];
     if (!(flag === "--ro-bind" && from === to && within(to, harness))) proofBinds.push(flag, from, to);
   }
-  return [...base.slice(0, at), ...extra, ...proofBinds, ...masks, ...base.slice(chdir)];
+  return [...base.slice(0, at), ...extra, ...proofBinds, ...toolScratchBinds(input.cwd, input.home), ...masks, ...base.slice(chdir)];
 }
 
 /** PRIMARY CONTROL: retained characters in a sandbox failure line on a ledger row. */
@@ -818,10 +854,12 @@ export function readGateSummary(
   const hostHome = homedir();
   const failedDetail: Record<string, string> = {};
   const environmentSteps: string[] = [];
+  const offlineSteps: string[] = [];
   const failedSteps = failed.map((s) => {
     const name = typeof s.name === "string" && s.name ? s.name : "(unnamed step)";
     if (typeof s.detail === "string" && s.detail.trim() !== "") {
-      if (gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
+      if (gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
+      else if (gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
       let detail = redactProofOutput(s.detail).split(home).join("$GATE_HOME");
       if (hostHome !== "/") detail = detail.split(hostHome).join("$HOME");
       failedDetail[name] = gateDetailTail(detail);
@@ -832,6 +870,7 @@ export function readGateSummary(
     failedSteps,
     ...(Object.keys(failedDetail).length > 0 ? { failedDetail } : {}),
     ...(environmentSteps.length > 0 ? { environmentSteps } : {}),
+    ...(offlineSteps.length > 0 ? { offlineSteps } : {}),
     ...(parsed.sandboxMetrics === undefined ? {} : { sandboxMetrics: parseGateSandboxMeasurement(parsed.sandboxMetrics) }),
   };
 }
@@ -1033,8 +1072,10 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
  * Carried onto a result the procfs or push gate rebuilt, and recorded on the `implement.preopen_gate` row. Empty for a pass.
  */
 export function preopenGateStepDetail(result: PreopenGateResult): GateStepDetail {
-  if (result.kind === "pass" || result.kind === "skipped") return {};
-  return { ...(result.failedDetail ? { failedDetail: result.failedDetail } : {}), ...(result.environmentSteps ? { environmentSteps: result.environmentSteps } : {}) };
+  if (result.kind === "skipped") return {};
+  const offline = result.offlineSteps ? { offlineSteps: result.offlineSteps } : {};
+  if (result.kind === "pass") return offline;
+  return { ...offline, ...(result.failedDetail ? { failedDetail: result.failedDetail } : {}), ...(result.environmentSteps ? { environmentSteps: result.environmentSteps } : {}) };
 }
 
 /** `rmd check-proof` exit 1: an executed proof failed. The only verdict that blames the worker's tree. */
@@ -1097,9 +1138,13 @@ function classifyGateRun(run: GateRun, durationMs: number): Exclude<PreopenGateR
   // W1-T10920: a step the gate's own sandbox broke is never handed to the worker; if that is every failed step, the gate
   // measured nothing about the build.
   const environment = read.environmentSteps ?? [];
-  const detail = { ...(read.failedDetail ? { failedDetail: read.failedDetail } : {}), ...(environment.length > 0 ? { environmentSteps: environment } : {}) };
-  const own = read.failedSteps.filter((step) => !environment.includes(step));
-  if (read.failedSteps.length > 0 && own.length === 0) return { kind: "unmeasured", reason: `environment: ${environment.join(", ")}`, durationMs, ...detail, ...containment };
+  // W1-T19005: a step that needs the network is left to hosted CI and named on the row; the other steps decide.
+  const offline = read.offlineSteps ?? [];
+  const asked = read.failedSteps.filter((step) => !offline.includes(step));
+  if (offline.length > 0 && asked.length === 0) return { kind: "pass", durationMs, offlineSteps: offline, ...containment };
+  const detail = { ...(offline.length > 0 ? { offlineSteps: offline } : {}), ...(read.failedDetail ? { failedDetail: read.failedDetail } : {}), ...(environment.length > 0 ? { environmentSteps: environment } : {}) };
+  const own = asked.filter((step) => !environment.includes(step));
+  if (asked.length > 0 && own.length === 0) return { kind: "unmeasured", reason: `environment: ${environment.join(", ")}`, durationMs, ...detail, ...containment };
   return { kind: "fail", failedSteps: own.length > 0 ? own : [GATE_FAILED_NO_STEP_NAMED], durationMs, ...detail, ...containment };
 }
 
@@ -1109,13 +1154,14 @@ function classifyGateRun(run: GateRun, durationMs: number): Exclude<PreopenGateR
  * the reuse rate is read from the ledger.
  */
 export function preopenGateLedgerFields(result: PreopenGateResult): Record<string, unknown> {
-  const { failedDetail, environmentSteps } = preopenGateStepDetail(result);
+  const { failedDetail, environmentSteps, offlineSteps } = preopenGateStepDetail(result);
   const containment = result.containment === undefined ? {} : { launcher: "harness", containment: result.containment, env_allowlist: PREOPEN_GATE_ENV_ALLOWLIST_NAME };
   const push = "pushGate" in result && result.pushGate ? result.pushGate : undefined;
   return {
     ...(result.backstopMs === undefined ? {} : { backstop_ms: result.backstopMs, backstop_basis: result.backstopBasis, canary: result.canary }),
     ...(failedDetail ? { failed_detail: failedDetail } : {}),
     ...(environmentSteps ? { environment_steps: environmentSteps } : {}),
+    ...(offlineSteps ? { offline_steps: offlineSteps } : {}),
     ...containment,
     ...(result.sandboxMetrics ?? (result.containment === "sandboxed" ? { sandbox_unmeasured: "the child wrote no sandbox measurement" } : {})),
     ...lightGateLedgerFields(result.light),
