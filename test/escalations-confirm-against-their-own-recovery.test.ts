@@ -52,7 +52,7 @@ function past(now: number, cls: "starvation" | "main", lengths: readonly number[
 function world(t: TestContext, rowsAt: (now: number) => Row[], opts: { repo?: string; path?: string; startMs?: number } = {}) {
   const clock = { now: opts.startMs ?? Date.now() };
   const path = opts.path ?? writeLedger(rowsAt(clock.now), { scope: t }).path;
-  const main = { state: "green" as State, sha: "a".repeat(40) };
+  const main = { state: "green" as State, sha: "a".repeat(40), reads: 0 };
   const issues: Array<{ url: string; label: string; open: boolean; title: string; body: string; comments: string[] }> = [];
   const logs: Array<Row & { step: string }> = [];
   const gateway: IssueGateway = {
@@ -73,7 +73,10 @@ function world(t: TestContext, rowsAt: (now: number) => Row[], opts: { repo?: st
   const fetch = ((args: string[]) => {
     const route = args[1] ?? "";
     if (route === `repos/o/${repo}`) return { default_branch: "main" };
-    if (route === `repos/o/${repo}/commits/main`) return { sha: main.sha };
+    if (route === `repos/o/${repo}/commits/main`) {
+      main.reads++;
+      return { sha: main.sha };
+    }
     if (route.includes("/check-runs?")) return { check_runs: main.state === "unread" ? [] : [{ name: "ci", status: "completed", conclusion: main.state === "red" ? "failure" : "success" }] };
     if (route.endsWith("/status")) return { statuses: [] };
     if (route.includes("/actions/runs?")) return { workflow_runs: [] };
@@ -429,8 +432,9 @@ test("W1-T4069: with nothing held the park is what it is without the hook, and a
 
   // No pass runs the rung, so the first question starts the try that reads what an earlier process left held.
   const unread = world(t, starvationPast);
-  const run = await daemonRun(t, unread, "RUN", { starved: false, over: () => ({ sweep: undefined }) });
-  assert.deepEqual([run.reason, run.staysUp, run.ticks, run.wakes], ["idle_starved", ["work_due_soon"], 2, [undefined]]);
+  // Nothing here waits for that try, so a loaded host may poll more than once before it ends: count tries, not polls.
+  const run = await daemonRun(t, unread, "RUN", { starved: false, polls: 400, over: () => ({ sweep: undefined }) });
+  assert.deepEqual([run.reason, run.staysUp, unread.main.reads, run.wakes], ["idle_starved", ["work_due_soon"], 1, [undefined]]);
 
   // A hold that changes while the park is being made stops it.
   const held = world(t, starvationPast);
