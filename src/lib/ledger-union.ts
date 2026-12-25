@@ -1790,31 +1790,35 @@ let digestCodecWorker: Worker | undefined;
 let digestCodecId = 0;
 const digestCodecPending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
 
+/** Starts the codec thread. On its own, because the thread's listeners live as long as it does and keep the scope they were
+ *  made in: made beside a request, they kept the first one's rows until the process ended (OBSERVED 2026-12-25, W1-T18925). */
+function startDigestCodecWorker(): Worker {
+  const spawned = new Worker(new URL(import.meta.url), {
+    // A literal, not threadName(): this module is in the baked supervisor's closure, and thread-names.ts is not.
+    // The census in serve-names-every-worker-thread-and-reads-every-os-thread.test.ts holds it to THREAD_NAMES.
+    name: "rmd-ledger-dgst", execArgv: ["--import", "tsx"], workerData: { kind: ROTATION_DIGEST_CODEC },
+  });
+  const failed = (error: Error): void => {
+    if (digestCodecWorker !== spawned) return;
+    digestCodecWorker = undefined;
+    for (const pending of digestCodecPending.values()) pending.reject(error);
+    digestCodecPending.clear();
+  };
+  spawned.on("message", (reply: DigestCodecReply) => {
+    const pending = digestCodecPending.get(reply.id)!;
+    digestCodecPending.delete(reply.id);
+    if (digestCodecPending.size === 0) spawned.unref();
+    if (reply.error) pending.reject(Object.assign(new Error("rotation digest codec failed"), { name: reply.error }));
+    else pending.resolve(reply.value);
+  });
+  spawned.on("error", failed);
+  spawned.on("exit", (code) => failed(new Error(`rotation digest codec exited: ${code}`)));
+  return spawned;
+}
+
 function rotationDigestCodec<T>(operation: DigestCodecRequest["operation"], value: unknown): Promise<T> {
   return new Promise((resolve, reject) => {
-    if (!digestCodecWorker) {
-      const spawned = new Worker(new URL(import.meta.url), {
-        // A literal, not threadName(): this module is in the baked supervisor's closure, and thread-names.ts is not.
-        // The census in serve-names-every-worker-thread-and-reads-every-os-thread.test.ts holds it to THREAD_NAMES.
-        name: "rmd-ledger-dgst", execArgv: ["--import", "tsx"], workerData: { kind: ROTATION_DIGEST_CODEC },
-      });
-      digestCodecWorker = spawned;
-      const failed = (error: Error): void => {
-        if (digestCodecWorker !== spawned) return;
-        digestCodecWorker = undefined;
-        for (const pending of digestCodecPending.values()) pending.reject(error);
-        digestCodecPending.clear();
-      };
-      spawned.on("message", (reply: DigestCodecReply) => {
-        const pending = digestCodecPending.get(reply.id)!;
-        digestCodecPending.delete(reply.id);
-        if (digestCodecPending.size === 0) spawned.unref();
-        if (reply.error) pending.reject(Object.assign(new Error("rotation digest codec failed"), { name: reply.error }));
-        else pending.resolve(reply.value);
-      });
-      spawned.on("error", failed);
-      spawned.on("exit", (code) => failed(new Error(`rotation digest codec exited: ${code}`)));
-    }
+    digestCodecWorker ??= startDigestCodecWorker();
     const id = ++digestCodecId;
     const target = digestCodecWorker;
     digestCodecPending.set(id, { resolve: (result) => resolve(result as T), reject });

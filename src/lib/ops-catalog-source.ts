@@ -685,13 +685,14 @@ async function readPass(
 /** One task's ops record as ops main held it at a time. `undecided` proves nothing: the whole catalog must answer. */
 export type OpsRecordAsOf = { outcome: "found"; task: Task } | { outcome: "absent" | "undecided" };
 
-const SHARD_OWNER = /^([a-z][a-z0-9]*-t\d+)-.*\.ya?ml$/i;
+const SHARD_OWNER = /^([a-z][a-z0-9]*-t\d+)(?:-.*)?\.ya?ml$/i;
 
 /**
  * W1-T17779: read one task's record at `until` without the rest of the catalog. A shard's name starts with the id it
  * holds, so the listing at that commit names the one blob to read; with no such shard, only the monolith can hold it.
- * Each read is checked as the whole read checks it (tree shape, blob SHA-1, UTF-8). A shard whose name gives no owner,
- * a named shard without the task, and any failed read are `undecided`.
+ * Each read is checked as the whole read checks it (tree shape, blob SHA-1, UTF-8). W1-T18960: a name may be the bare id,
+ * and a shard whose name gives no owner matters only to a task no name gives: it might hold that one. A named shard
+ * without the task, and any failed read, are `undecided`.
  */
 export async function readOpsRecordAsOf(
   target: OpsCatalogTarget, taskId: string, until: string, api: OpsCatalogApi,
@@ -715,7 +716,7 @@ export async function readOpsRecordAsOf(
     const shards = shardDir ? (await tree(shardDir.sha)).filter((entry) => /\.ya?ml$/.test(entry.path)) : [];
     const owners = shards.map((entry) => SHARD_OWNER.exec(entry.path)?.[1]?.toLowerCase());
     const own = shards.filter((_, index) => owners[index] === taskId.toLowerCase());
-    if (own.length > 1 || owners.includes(undefined)) return { outcome: "undecided" };
+    if (own.length > 1 || (own.length === 0 && owners.includes(undefined))) return { outcome: "undecided" };
     const holder = own[0] ?? one(plan, "tasks.yaml");
     if (!holder) return { outcome: "undecided" };
     const task = await recordIn(holder, own[0] ? `tasks.d/${holder.path}` : holder.path);

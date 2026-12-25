@@ -5749,11 +5749,11 @@ function bootLedgerReads(live: readonly string[] = []): BootLedgerReads {
   return { live, history: live, liveRows: restartCycleLedgerRows(live).rows, archivedStarts: [], stoppedCycleRows: [] };
 }
 
-export async function runDaemon(
-  plan: Plan,
-  deps: DaemonDeps,
-  opts: DaemonOpts = {},
-): Promise<DaemonSummary> {
+/** W1-T18933: a waiting async function keeps every named argument it was called with, even one it has since replaced. So
+ *  the arguments arrive in a list that is emptied, and only the loop's own current plan stays in memory. */
+export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonOpts]): Promise<DaemonSummary> {
+  let [plan, deps, opts = {}] = args;
+  args.splice(0);
   openDirectMergeAdmissions();
   // Pending cycle consumers share one tick read, including failures and freshness scoring.
   const ledgerReader = deps.readLedgerLines;

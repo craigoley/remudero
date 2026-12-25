@@ -18,6 +18,7 @@ import { loadConfig } from "./config.js";
 import { realWriteAtomicIo, writeAtomic, type WriteAtomicIo } from "./fs-race-safe.js";
 import { compactRotations, compactedArchiveName, ledgerRotationLockPath, tryAcquireRotationLock, type LedgerCompactionResult } from "./ledger.js";
 import { ledgerLivePath, ledgerRotationEntries, rotationStampIso, type LedgerCorpusEntry } from "./ledger-union.js";
+import { LEDGER_KEY_MANIFEST_HOLDER } from "./ledger-key-manifest.js";
 import { ledgerPathFor } from "./ledger-path.js";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -79,7 +80,16 @@ export interface LedgerCompactFs {
   /** W1-T16873: lists the holder directories of the per-rotation digest store, so a pass can price a rewrite by the
    *  digests it voids. Absent, a pass is not priced and its report carries no pricing fields, as before. */
   listDigestHolders?: (cacheDir: string) => string[];
+  /** W1-T18953: removes one unused digest set. Absent, every set stays, as before. */
+  removeDigestHolder?: (dir: string) => void;
 }
+
+/**
+ * W1-T18953: a digest set is named by its reader and what it reads, so a reader that changes either leaves its old set
+ * behind, and nothing removed one. A reader in use writes a digest for each new archive. A set nobody wrote to for this
+ * long before the newest archive was cut is therefore unused; were it needed again, its reader would make it anew.
+ */
+export const UNUSED_DIGEST_SET_MS = 14 * 24 * 60 * 60 * 1000;
 
 /** Where merged sources go instead of being deleted; a union read lists only `ledger.*` names, so
  *  this directory is never scanned. */
@@ -158,6 +168,7 @@ const realFs: LedgerCompactFs = {
   replaceAtomic: (path, content) => writeAtomic(path, content, { tmpTag: "ledger-compact-tmp", io: replaceArchiveIo }),
   copyFileSync: (from, to) => copyFileSync(from, to, constants.COPYFILE_EXCL),
   listDigestHolders: (cacheDir) => readdirSync(cacheDir),
+  removeDigestHolder: (dir) => rmSync(dir, { recursive: true, force: true }),
 };
 
 /** Select parseable rotations strictly older than the requested age, preferring shared UTC days. W1-T14729: the
@@ -555,7 +566,9 @@ function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, state
   let archiveCount = 0;
   try {
     const names = fs.readdirSync(stateDir);
-    archiveCount = ledgerRotationEntries(names, stateDir).length;
+    const archives = ledgerRotationEntries(names, stateDir);
+    archiveCount = archives.length;
+    if (mode === "apply") removeUnusedDigestSets(fs, stateDir, archives, log);
     selection = selectLedgerCompactionSources(
       names,
       stateDir,
@@ -748,6 +761,26 @@ interface RewritePricing {
   digestCache?: string;
   /** W1-T17060: present when the corpus was over the archive bound, so the pricing was reported and not applied. */
   archiveCount?: number;
+}
+
+/** Removes every digest set no reader wrote to in {@link UNUSED_DIGEST_SET_MS} before the newest archive was cut. */
+function removeUnusedDigestSets(fs: LedgerCompactFs, stateDir: string, archives: readonly LedgerCorpusEntry[], log: (line: string) => void): void {
+  const { listDigestHolders, removeDigestHolder, mtimeMs } = fs;
+  if (!listDigestHolders || !removeDigestHolder || !mtimeMs) return;
+  const newestCut = Math.max(...archives.map((entry) => Date.parse(rotationStampIso(basename(entry.path)) ?? "")).filter(Number.isFinite));
+  const cacheDir = join(stateDir, "cache", "rotation-digests"), removed: string[] = [];
+  try {
+    for (const holder of listDigestHolders(cacheDir)) {
+      const dir = join(cacheDir, holder);
+      if (holder === LEDGER_KEY_MANIFEST_HOLDER || newestCut - mtimeMs(dir) <= UNUSED_DIGEST_SET_MS) continue;
+      removeDigestHolder(dir);
+      removed.push(holder);
+    }
+  } catch (err) {
+    // A digest set is only a cache: one that can't be listed or removed is named, and the pass goes on.
+    if ((err as { code?: unknown })?.code !== "ENOENT") log(`rmd ledger-compact: unused digest sets stay — ${(err as Error)?.message ?? String(err)}`);
+  }
+  if (removed.length > 0) log(`rmd ledger-compact: removed ${removed.length} digest set(s) no reader wrote to in 14 days: ${removed.join(", ")}`);
 }
 
 /**
