@@ -13,7 +13,7 @@ import type { Duplex, Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { isMainThread } from "node:worker_threads";
 
-import { collectAtAgentWait, installAgentStartHook, RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "./lib/agent-wait-heap.js";
+import { collectAtAgentWait, installAgentStartHook, observeAgentWait, type AgentWaitHeap } from "./lib/agent-wait-heap.js";
 import { runsBundled } from "./lib/child-entry-argv.js";
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { startRunChildInstallationBudget } from "./lib/installation-budget-start.js";
@@ -316,16 +316,14 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
         const stopped = new Promise<{ error: unknown }>((resolve) => { abort.signal.addEventListener("abort", () => resolve(aborted()), { once: true }); });
         // A build run collects through runTask's own spawn wrapper; detached work collects where every worker starts.
         const collect = deps.atAgentWait ?? (() => collectAtAgentWait());
-        const row = (fields: Record<string, unknown>): void => {
-          try { appendLedger(ledgerPathFor(loadConfig()), { run_id: runId, task_id: spec.value.taskId, step: RUN_AGENT_WAIT_HEAP_STEP, waiting_on: work.kind, ...fields }); }
+        const row = (step: string, fields: Record<string, unknown>): void => {
+          try { appendLedger(ledgerPathFor(loadConfig()), { run_id: runId, task_id: spec.value.taskId, step, waiting_on: work.kind, ...fields }); }
           catch (error) {
             // Carried, not erased: stderr names it. A lost measurement never stops the work it measured.
             stderr(`run-child: the agent wait row could not be written: ${String(error)}\n`);
           }
         };
-        restoreAgentStart = installAgentStartHook(() => {
-          collect().then((heap) => row({ ...heap }), (error: unknown) => row({ error: String((error as Error)?.message ?? error) }));
-        });
+        restoreAgentStart = installAgentStartHook(() => observeAgentWait(collect, row));
         outcome = await Promise.race([
           withSelectedRegistryContext(observer, async () => {
             try {
