@@ -22,8 +22,8 @@ const HOST = "glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072";
 const SETTING = "glibc.malloc.mmap_threshold=65536";
 const probe: RunChildProbe = { process: () => ({ state: "alive", start: "proc:1" }), generation: () => ({ containerId: "c", initStart: "i" }) };
 
-/** The GLIBC_TUNABLES the real launcher hands a run child when it runs with `own` itself. */
-async function handedOver(t: TestContext, own: string | undefined): Promise<string | undefined> {
+/** The environment the real launcher hands a run child when it runs with `own` itself. */
+async function handedOver(t: TestContext, own: string | undefined): Promise<NodeJS.ProcessEnv> {
   const root = ownedFixtureDir(t, "child-allocator-launch").dir;
   const state = join(root, "state"), sourceHash = "a".repeat(64), sha = "b".repeat(40), engine = join(state, "engines", sourceHash);
   mkdirSync(engine, { recursive: true });
@@ -52,43 +52,53 @@ async function handedOver(t: TestContext, own: string | undefined): Promise<stri
   assert.equal(started.length, 1);
   assert.equal(started[0]?.MARK, "kept");
   assert.deepEqual(env, before, "the launcher's own environment is unchanged");
-  return started[0]?.GLIBC_TUNABLES;
+  return started[0]!;
 }
 
-/** What a program started by the real run child sees, when the child itself was started with `own`. */
-async function inherited(t: TestContext, own: string): Promise<string> {
+/** The tuning, and any name of ours, that a program started by the real run child sees when the child runs in `handed`. */
+async function inherited(t: TestContext, handed: NodeJS.ProcessEnv): Promise<{ tunables: string | null; ours: string[] }> {
   const root = ownedFixtureDir(t, "child-allocator-inherit").dir;
   const runId = "run-allocator", dir = runDir(join(root, "state"), runId);
   mkdirSync(dir, { recursive: true });
   writeSpec(dir, { schema: RUN_CHILD_SCHEMA, taskId: "T-1", runId, instance: "i", engine: { sourceHash: "a".repeat(64), sha: "b".repeat(40) },
     planSnapshotPath: join(root, "none.json"), reservationId: "r", options: { allowStale: false } } as Parameters<typeof writeSpec>[1]);
-  const before = process.env.GLIBC_TUNABLES;
-  process.env.GLIBC_TUNABLES = own;
-  t.after(() => { if (before === undefined) delete process.env.GLIBC_TUNABLES; else process.env.GLIBC_TUNABLES = before; });
-  let seen: string | undefined;
+  const names = Object.keys(handed).filter((name) => /TUNABLES/.test(name));
+  const before = new Map(["GLIBC_TUNABLES", ...names].map((name) => [name, process.env[name]]));
+  const restore = (): void => {
+    for (const [name, value] of before) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  };
+  t.after(restore);
+  delete process.env.GLIBC_TUNABLES;
+  for (const name of names) process.env[name] = handed[name];
+  let seen: { tunables: string | null; ours: string[] } | undefined;
   await withLiveWritesAllowed(() => runChildMain(["--run-dir", dir, "--probe"], {
     probe, env: {}, stderr: () => {},
     loadRunPath: async () => {
-      seen = (await promisify(execFile)(process.execPath, ["-p", "process.env.GLIBC_TUNABLES ?? 'none'"])).stdout.trim();
+      const print = "JSON.stringify({ tunables: process.env.GLIBC_TUNABLES ?? null, ours: Object.keys(process.env).filter((name) => /^RMD_.*TUNABLES/.test(name)) })";
+      seen = JSON.parse((await promisify(execFile)(process.execPath, ["-p", print])).stdout);
       return {};
     },
   }));
+  restore();
   assert.ok(seen !== undefined, "the child started a program");
   return seen;
 }
 
 test("W1-T18940: a run child is started with the setting beside the ones the host already has", async (t) => {
-  assert.equal(await handedOver(t, HOST), `${HOST}:${SETTING}`);
-  assert.equal(await handedOver(t, undefined), undefined, "a launcher without any tuning adds none");
+  assert.equal((await handedOver(t, HOST)).GLIBC_TUNABLES, `${HOST}:${SETTING}`);
+  assert.equal((await handedOver(t, undefined)).GLIBC_TUNABLES, undefined, "a launcher without any tuning adds none");
 });
 
 test("W1-T18940: a limit the operator already set is left as it is", async (t) => {
-  const own = `${HOST}:glibc.malloc.mmap_threshold=262144`;
-  assert.equal(await handedOver(t, own), own);
-  assert.equal(await inherited(t, own), own);
+  // The second is the very limit this task sets: it is the operator's, so it stays for everything the child starts.
+  for (const own of [`${HOST}:glibc.malloc.mmap_threshold=262144`, `${HOST}:${SETTING}`, SETTING]) {
+    const handed = await handedOver(t, own);
+    assert.equal(handed.GLIBC_TUNABLES, own);
+    assert.deepEqual(await inherited(t, handed), { tunables: own, ours: [] });
+  }
 });
 
 test("W1-T18940: nothing the run child starts inherits the setting, and the host's own settings stay", async (t) => {
-  assert.equal(await inherited(t, `${HOST}:${SETTING}`), HOST);
-  assert.equal(await inherited(t, SETTING), "none");
+  assert.deepEqual(await inherited(t, await handedOver(t, HOST)), { tunables: HOST, ours: [] });
+  assert.deepEqual(await inherited(t, await handedOver(t, undefined)), { tunables: null, ours: [] });
 });
