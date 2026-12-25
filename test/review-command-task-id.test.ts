@@ -8,6 +8,7 @@ import type { Config } from "#src/lib/config.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { reviewCommand, resolveReviewTaskId, runReview } from "#src/run-task.js";
 import { resolvePlanCriteriaAtHeadAsync } from "#src/lib/review.js";
+import type { runReview as commandRunReview } from "#src/cli/commands/review.js";
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const HEAD_SHA = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
@@ -122,9 +123,11 @@ test("W1-T2846: a manual non-run branch with no trailer remains unattributed", (
   assert.equal(resolveReviewTaskId("## Acceptance\n- claim | grep: x in src/x.ts", "codex/manual-fix", false), undefined);
 });
 
-async function reviewedArgs(root: string): Promise<Parameters<typeof runReview>[0]> {
+type CommandReviewArgs = Parameters<typeof commandRunReview>[1];
+
+async function reviewedArgs(root: string): Promise<CommandReviewArgs> {
   const sentinel = "stop after the review arguments are captured";
-  let captured: Parameters<typeof runReview>[0] | undefined;
+  let captured: CommandReviewArgs | undefined;
   await assert.rejects(
     () =>
       reviewCommand("42", ["--repo", "acme/remudero"], {
@@ -133,7 +136,7 @@ async function reviewedArgs(root: string): Promise<Parameters<typeof runReview>[
         fetchHead: () => {},
         postReviewPending: async () => ({ posted: true }) as never,
         materialize: stoppedMaterialization,
-        runReview: (async (args: Parameters<typeof runReview>[0]) => {
+        runReview: (async (args: CommandReviewArgs) => {
           captured = args;
           throw new Error(sentinel);
         }) as never,
