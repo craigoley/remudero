@@ -44410,6 +44410,7 @@ export function selfSyncRefusalSink(cmd: string | undefined, rest: string[], led
  * stale plans. A verb-level exemption also covers invocations without `--dry-run`.
  * `doctor` refuses `--fix`. `status` only writes its cache. `pr-owner` reads host-local ledger state (W1-T3281).
  * `preflight` must measure this checkout without a sync or a diverged-branch refusal (W1-T2769).
+ * `gh-broker` only brokers GitHub calls and never dispatches or decides on the plan.
  */
 export const READ_ONLY_FRESHNESS_EXEMPT_VERBS: ReadonlySet<string> = new Set(["doctor", "status", "preflight", "pr-owner", "gh-broker"]);
 
