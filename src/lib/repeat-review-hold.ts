@@ -3,7 +3,12 @@
  * same commit and the repair waited for it, although a repair that pushes a new commit makes the repeat worthless.
  * The repair now goes first. The hold rests on what runs in this process: a queued or running repair, or the pass that is
  * offering the commit to the repair lane right now. Ledger rows only end a hold early, so a restart never prolongs one.
+ *
+ * W1-T19026: one hold does rest on ledger rows. A repair that needs files outside its task saves its work, asks for them in an
+ * amendment and resumes on the same commit once that lands, so its wait outlives its process and any restart.
  */
+
+import { prUrlKey } from "./ledger-carry.js";
 
 type Row = Readonly<Record<string, unknown>>;
 type EventRow = Record<string, unknown> & { step: string };
@@ -28,9 +33,11 @@ export interface RepairLaneView {
   live: () => string | undefined;
   /** Whether this pass may start a repair of this commit. */
   admits: boolean;
+  /** Whether the commit's failure is the repair lane's now, even when this pass may start no repair. */
+  owns?: boolean;
 }
 
-export type RepeatReviewHold = { cause: "repair-live" | "repair-turn"; reason: string };
+export type RepeatReviewHold = { cause: "repair-live" | "repair-turn" | "repair-widening"; reason: string };
 
 /** Commits a running pass is offering to the repair lane. Process memory on purpose: a restart empties it. */
 const openTurns = new Set<string>();
@@ -43,6 +50,22 @@ function turnSpent(subject: RepeatReviewSubject, lines: readonly Row[]): boolean
     (row.step === "fix.dispatch" && row.task_id === subject.fixTaskId)));
 }
 
+const AMENDMENT_ASKED: ReadonlySet<unknown> = new Set(["created", "resumed", "branch_update_requested"]);
+
+/** The amendment a stopped repair of this commit waits for, or undefined: none was asked for, a later repair started or took it
+ *  in, or it was closed unmerged. A merged one still counts, since the repair it lets resume has not started. */
+function awaitedAmendment(subject: RepeatReviewSubject, lines: readonly Row[]): string | undefined {
+  let asked: string | undefined;
+  for (const row of lines) {
+    if (row.step === "pr.terminal" && row.state === "closed" && asked !== undefined && prUrlKey(row.pr_url) === prUrlKey(asked)) asked = undefined;
+    if (row.head_sha !== subject.headSha || row.task_id !== subject.fixTaskId) continue;
+    if (row.step === "fix.dispatch") asked = undefined;
+    else if (row.step === "fix.scope_amendment" && AMENDMENT_ASKED.has(row.outcome) && typeof row.amendment_url === "string") asked = row.amendment_url;
+    else if (row.step === "fix.scope_amendment" && row.outcome === "amendment_merged") asked = undefined;
+  }
+  return asked;
+}
+
 /** Whether the repeat waits. A turn it opens is added to `turns`; the pass closes it with {@link closeRepairTurn}. */
 export function repeatReviewHold(subject: RepeatReviewSubject, lane: RepairLaneView, lines: readonly Row[],
   turns: Set<string>): RepeatReviewHold | undefined {
@@ -51,6 +74,8 @@ export function repeatReviewHold(subject: RepeatReviewSubject, lane: RepairLaneV
   if (openTurns.has(subject.fixKey)) {
     return { cause: "repair-turn", reason: `another pass is offering ${subject.headSha.slice(0, 7)} to the repair lane` };
   }
+  const amendment = lane.owns === true ? awaitedAmendment(subject, lines) : undefined;
+  if (amendment !== undefined) return { cause: "repair-widening", reason: `the repair of ${subject.headSha.slice(0, 7)} resumes once ${amendment} lands` };
   if (!lane.admits || turnSpent(subject, lines)) return undefined;
   openTurns.add(subject.fixKey);
   turns.add(subject.fixKey);
