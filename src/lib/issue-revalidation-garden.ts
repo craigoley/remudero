@@ -86,7 +86,8 @@ export interface IssueRevalidationPolicy {
   maxClosesPerPass: number;
   /** The managed daemon may finish its own no-start recovery while its general issue pass runs in shadow. */
   closeRecoveredNoStartPages?: boolean;
-  /** W1-T18958: the managed daemon may finish its own answered questions the same way: it alone recorded the answer. */
+  /** W1-T18958: the managed daemon may finish its own answered questions the same way: it alone recorded the answer.
+   *  An answer known only from triage's settlement is none of its own, so that page stays a preview. */
   closeAnsweredQuestions?: boolean;
 }
 
@@ -1130,12 +1131,13 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
         ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "triage-settlement", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
       }
     }
-    if (answer === undefined && keptBy === undefined && escalationClass !== undefined && OPERATOR_OWNED_CLASSES.has(escalationClass) && answeredIssues.has(issue.number)) {
+    if (keptBy === undefined && escalationClass !== undefined && OPERATOR_OWNED_CLASSES.has(escalationClass) && answeredIssues.has(issue.number)) {
       try {
         const comments = commentsByIssue.get(issue) ?? await ports.listComments(issue.number, issue.url);
         commentsByIssue.set(issue, comments);
-        answer = answeredEscalationResolution(issue, comments, answered);
-        answeredLast = answer !== undefined;
+        const recorded = answeredEscalationResolution(issue, comments, answered);
+        answeredLast = recorded !== undefined;
+        answer ??= recorded;
       } catch (e) {
         ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "comments", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
       }
@@ -1232,7 +1234,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
         terminalReferentResolved: terminal !== undefined, readModelResolved, answerResolved: answer !== undefined, prior: before, nowMs });
     // Shadow previews must not spend the managed daemon's live recovery budget.
     const actOnRecovery = policy.mode === "shadow" && (noStart !== undefined ? policy.closeRecoveredNoStartPages === true
-      : answer !== undefined && policy.closeAnsweredQuestions === true);
+      : answeredLast && policy.closeAnsweredQuestions === true);
     if (action === "close") {
       if ((actOnRecovery ? recoveryCloses : closes) >= policy.maxClosesPerPass) {
         action = "keep";

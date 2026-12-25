@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { stringify } from "yaml";
 import { fixedClock } from "#src/lib/clock.js";
 import { withCodeRepositoryField } from "#src/lib/escalate.js";
 import { readEscalationAnswers, type EscalationAnswerGateway } from "#src/lib/escalation-answers.js";
+import { feedbackEntryPath, type FeedbackEntry } from "#src/lib/feedback.js";
 import { issueRevalidationPolicyForTarget } from "#src/lib/garden-registry.js";
 import {
   ISSUE_REVALIDATION_FAILED_STEP, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, runIssueRevalidationGarden,
@@ -19,10 +22,12 @@ const NOW = Date.now();
 const iso = (hoursAgo: number) => fixedClock(NOW - hoursAgo * 3_600_000).iso();
 const url = (n: number) => `https://github.com/${OWNER}/${POOL}/issues/${n}`;
 
+interface Page { cls?: string; task?: string; openedHoursAgo?: number; replies: Reply[] }
 interface Reply { id: number; at: string; body: string; login?: string; association?: string }
 
 /** One product daemon: its answer reader writes under `install`, and its garden reads the product's own checkout. */
-async function product(t: TestContext, stateDir: string, pages: Record<number, { cls?: string; replies: Reply[] }>, { target = true } = {}) {
+async function product(t: TestContext, stateDir: string, pages: Record<number, Page>,
+  { target = true, feedback = {} }: { target?: boolean; feedback?: Record<string, Partial<FeedbackEntry>> } = {}) {
   const route = process.env.RMD_ESCALATION_REPOSITORY;
   process.env.RMD_ESCALATION_REPOSITORY = `${OWNER}/${POOL}`;
   t.after(() => {
@@ -32,11 +37,16 @@ async function product(t: TestContext, stateDir: string, pages: Record<number, {
   const install = makeTempDir("answers-install");
   const checkout = makeTempDir("answers-checkout");
   const ledgerPath = join(stateDir, "ledger.ndjson");
+  for (const [id, fields] of Object.entries(feedback)) {
+    const path = feedbackEntryPath(checkout, id);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, stringify({ id, ts: iso(90), raw: id, attachments: [], origin: "issue", status: "new", proposal_pr: null, ...fields }));
+  }
   if (target) assert.deepEqual(writeDaemonTargetRecord(stateDir, { owner: OWNER, repo: TARGET, isSelf: false, checkoutRoot: checkout }), { written: true });
   const issues = Object.entries(pages).map(([n, page]) => ({
     number: Number(n), html_url: url(Number(n)), title: `[${page.cls ?? "GRILL"}] PLAN-expand: which goal comes next?`,
-    created_at: iso(8), updated_at: iso(1), labels: [{ name: "needs-human" }],
-    body: withCodeRepositoryField([`**Class:** ${page.cls ?? "GRILL"}`, "**Task:** PLAN-expand", "", "Which goal comes next?", ""].join("\n"), `${OWNER}/${TARGET}`),
+    created_at: iso(page.openedHoursAgo ?? 8), updated_at: iso(1), labels: [{ name: "needs-human" }],
+    body: withCodeRepositoryField([`**Class:** ${page.cls ?? "GRILL"}`, `**Task:** ${page.task ?? "PLAN-expand"}`, "", "Which goal comes next?", ""].join("\n"), `${OWNER}/${TARGET}`),
   }));
   const repliesTo = (n: number) => pages[n]!.replies.map((r) => ({ login: "op", association: "OWNER", ...r }));
   const read = () => readEscalationAnswers(install, "SWEEP-test", {
@@ -84,6 +94,16 @@ test("W1-T18958 criterion 1: a product's garden closes a question once its own d
     assert.deepEqual(summary.rows.map((r) => [r.issueNumber, r.action, r.acted]).sort(), [[11, "close", true], [12, "close", true]]);
     assert.deepEqual(p.failures, []);
   });
+  // A question from triage whose answer is recorded closes too, whatever triage has made of the answer since.
+  await withTempDir("product-answers", async (stateDir) => {
+    const p = await product(t, stateDir, { 13: { task: "TRIAGE-fb-q13", replies: [{ id: 1301, at: iso(5), body: "file-as-task" }] } }, { feedback: {
+      "fb-q13": { status: "answered", answered_by: "fb-a13" },
+      "fb-a13": { ts: iso(4), status: "rejected", submission_key: "issue#13:comment:1301" },
+    } });
+    assert.equal((await p.read()).accepted, 1);
+    await runIssueRevalidationGarden(p.ports);
+    assert.deepEqual([...p.closed.keys()], [url(13)]);
+  });
 });
 
 test("W1-T18958 criterion 2: an answer nobody recorded, or a newer reply, keeps the product's question open", async (t) => {
@@ -128,6 +148,17 @@ test("W1-T18958 invariant: a product's other pages stay in shadow, and so does a
     const p = await product(t, stateDir, { 41: { replies: [{ id: 4101, at: iso(5), body: "goal-5-first" }] } }, { target: false });
     assert.equal((await p.read()).accepted, 1);
     await runIssueRevalidationGarden(p.ports);
+    assert.deepEqual([...p.closed], []);
+  });
+  // Answered in the Console and settled by triage, with no answer the daemon recorded: previewed as before, never closed.
+  await withTempDir("product-answers", async (stateDir) => {
+    const p = await product(t, stateDir, { 51: { task: "TRIAGE-fb-q51", openedHoursAgo: 100, replies: [] } }, { feedback: {
+      "fb-q51": { status: "answered", answered_by: "fb-a51" },
+      "fb-a51": { ts: iso(5), status: "rejected", submission_key: "console-1" },
+    } });
+    assert.equal((await p.read()).accepted, 0);
+    const summary = await runIssueRevalidationGarden(p.ports);
+    assert.deepEqual(summary.rows.map((r) => [r.action, r.acted]), [["close", false]]);
     assert.deepEqual([...p.closed], []);
   });
 });
