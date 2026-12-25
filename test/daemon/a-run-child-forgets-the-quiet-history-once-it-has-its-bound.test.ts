@@ -76,9 +76,8 @@ function collection(): { collect: () => Promise<void>; ran: Promise<void> } {
 
 test("W1-T18925: a run child holds none of the quiet-history rows once its bound is derived", async (t) => {
   const dir = corpus(t);
-  // The daemon has read the ledger before, so a child finds each rotated file's digest. Without this the first file a
-  // process ever parses stays reachable: MEASURED, 1 of 5 files, and none once the digests exist.
-  await watchedHistory().history(dir);
+  // This process has read no ledger yet, so the read also starts the thread that stores each rotated file's digest. That
+  // thread lives on, and its listeners used to keep the first file's rows.
   const { history, held } = watchedHistory();
   const { collect, ran } = collection();
   const first = agent(dir, history, collect);
