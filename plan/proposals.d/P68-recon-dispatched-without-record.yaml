@@ -13,6 +13,7 @@
 # R128: run W1-T17076-1797858824067 at head 2b9974e8bd5df69028e2009545cdd1c48add1112 was a read-only recon and could not write the catalog deliverables it was asked for; this is a write-authority gap, not the record-absence mechanism the falsifier names. See plan/research/W1-T17076-recon-read-only-deliverables.md.
 # R133: eighteen harvest items across fourteen task ids ask for the task's record from the ops catalog, because
 # the worktree does not hold it (W1-T15239, W1-T18501 and W1-T18631 twice each).
+# Harvest: run W1-T15576-1798118051640 at head d8f55cff1b25cd20f8cdea0252e0a9b635e78537 was dispatched without its task record: a dispatch-without-record instance of this proposal.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
