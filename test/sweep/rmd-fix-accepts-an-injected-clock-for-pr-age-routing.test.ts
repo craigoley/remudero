@@ -6,25 +6,31 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fixCommand, type FixCommandHost } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
 import { DEFAULT_SWEEP_POLICY, deriveDisposition, type OpenPrView } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { fixCommand, routeFix } from "#src/run-task.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PR_NUMBER = 9001;
 
-/** Drive `rmd fix` over one red PR last touched at `updatedAt`, through the real `routeFix` with faked effects. */
+/** Drive `rmd fix` over one red PR last touched at `updatedAt`, through its default route with faked effects. */
 async function fixRedPr(updatedAt: number, now?: number) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}fix-injected-clock-`));
   mkdirSync(join(root, "state"));
   const shim = ghShim([{ when: "", stdout: "{}" }], { kind: "fix-command-gh" });
   const oldPath = process.env.PATH;
-  const dispatched: number[] = [];
-  let view: OpenPrView | undefined;
-  let routed: { outcome: string; reason: string } | undefined;
-  let routedNow: unknown;
+  const dispatched: OpenPrView[] = [];
+  // Only what `rmd fix` reads off its host on the way to a dispatch.
+  const host = {
+    USAGE: "",
+    workerBoundaryStack: {},
+    buildSweepEffects: () => ({
+      dispatchFix: (pr: OpenPrView) => { dispatched.push(pr); return true; },
+      escalate: () => assert.fail("a fresh red PR is dispatched, never escalated"),
+    }),
+  } as unknown as FixCommandHost;
   try {
     process.env.PATH = `${shim.dir}:${oldPath}`;
     const code = await fixCommand([String(PR_NUMBER)], {
@@ -40,20 +46,12 @@ async function fixRedPr(updatedAt: number, now?: number) {
           : { statuses: [] },
       readRequiredContexts: () => ["ci-gate"],
       contributorAdmission: async () => undefined as never,
-      route: async (state, pr, effects, policy) => {
-        view = pr;
-        routedNow = effects.now;
-        routed = await routeFix(state, pr, { ...effects,
-          dispatchFix: (target) => { dispatched.push(target.prNumber); return true; },
-          escalate: () => assert.fail("a fresh red PR is dispatched, never escalated") }, policy);
-        return routed as Awaited<ReturnType<typeof routeFix>>;
-      },
-    });
-    assert.ok(view && routed, "rmd fix must reach the route");
-    const runIds = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n")
-      .map((line) => JSON.parse(line) as { run_id?: unknown; step?: unknown })
-      .filter((row) => String(row.step).startsWith("fix.")).map((row) => row.run_id);
-    return { code, view, routed, routedNow, dispatched, runIds };
+    }, host);
+    const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line) as { run_id?: string; step?: string; reason?: string });
+    const routed = rows.find((row) => row.step === "fix.disposed" || row.step === "fix.refused");
+    assert.ok(routed, "rmd fix must record what it routed");
+    return { code, routed, dispatched };
   } finally {
     process.env.PATH = oldPath;
     rmSync(root, { recursive: true, force: true });
@@ -66,28 +64,28 @@ test("rmd fix judges a PR age on the injected now and not the wall clock", async
 
   const run = await fixRedPr(injectedNow - 3 * DAY_MS, injectedNow);
 
-  const onInjected = deriveDisposition(run.view, DEFAULT_SWEEP_POLICY, injectedNow);
-  const onWallClock = deriveDisposition(run.view, DEFAULT_SWEEP_POLICY);
-  assert.equal(onInjected.disposition, "blocked-fixable");
-  assert.equal(onWallClock.disposition, "stale", "the fixture must be one the two clocks route differently");
-  assert.deepEqual(run.routed, { outcome: "fixed", reason: onInjected.reason });
-  assert.deepEqual(run.dispatched, [PR_NUMBER]);
+  assert.equal(run.routed.step, "fix.disposed", run.routed.reason);
   assert.equal(run.code, 0);
-  assert.equal(run.routedNow, injectedNow);
-  assert.ok(run.runIds.includes(`FIX-${injectedNow}`), "the run id is stamped from the same clock");
+  assert.deepEqual(run.dispatched.map((pr) => pr.prNumber), [PR_NUMBER]);
+  const view = run.dispatched[0]!;
+  const onInjected = deriveDisposition(view, DEFAULT_SWEEP_POLICY, injectedNow);
+  assert.equal(onInjected.disposition, "blocked-fixable");
+  assert.equal(deriveDisposition(view, DEFAULT_SWEEP_POLICY).disposition, "stale",
+    "the fixture must be one the two clocks route differently");
+  assert.equal(run.routed.reason, onInjected.reason);
+  assert.equal(run.routed.run_id, `FIX-${injectedNow}`, "the run id is stamped from the same clock");
 });
 
 test("rmd fix with no injected now still judges a PR age on the wall clock", async () => {
   const fresh = await fixRedPr(Date.now() - DAY_MS);
 
-  assert.equal(fresh.routedNow, undefined);
-  assert.equal(fresh.routed.outcome, "fixed");
-  assert.deepEqual(fresh.dispatched, [PR_NUMBER]);
+  assert.equal(fresh.routed.step, "fix.disposed", fresh.routed.reason);
+  assert.equal(fresh.dispatched.length, 1);
 
   const old = await fixRedPr(Date.now() - (DEFAULT_SWEEP_POLICY.staleDays + 1) * DAY_MS);
 
-  assert.equal(old.routed.outcome, "refused", "an idle PR is still judged stale against the wall clock");
-  assert.match(old.routed.reason, /^abandoned — no activity in /);
+  assert.equal(old.routed.step, "fix.refused", "an idle PR is still judged stale against the wall clock");
+  assert.match(old.routed.reason!, /^abandoned — no activity in /);
   assert.deepEqual(old.dispatched, []);
   assert.equal(old.code, 1);
 });
