@@ -15,6 +15,9 @@
 # owned by a later sibling run; all three merged.
 # R137: W1-T16520 (#23927), W1-T17834 (#23982), W1-T18720 (#23950), W1-T18841 (#23969), W1-T18728 (#23979), W1-T15620 (#23974)
 # and W1-T17401 (#23965) each refused for a PR a later sibling owns, all merged; five owners share one re-dispatch second.
+# R139: W1-T15349's four earlier runs are refused against #24054, owned by its fifth run, and W1-T15751, W1-T15757,
+# W1-T15851 and W1-T17647 each have one earlier run refused against a sibling-owned merged PR. W1-T18939's run is refused against
+# #24057, which merged on base, yet no run of W1-T18939 appears in the SHIPPED union, so that merge is credited nowhere.
 id: P74
 title: 'A routinely re-dispatched lane is uncreditable by re-dispatch, not by a constant key'
 status: open

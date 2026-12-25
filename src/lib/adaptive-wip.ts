@@ -148,7 +148,8 @@ const FIX_ROUND_END_CAUSES: ReadonlyMap<string, FixRoundRefusalCause> = new Map(
   ["fix.stood_down", "stood_down"], ["fix.superseded", "superseded"], ["fix.spawn_abandoned", "spawn_abandoned"],
   ["fix.round_yielded", "round_yielded"], ["sweep.fix.dispatch_failed", "dispatch_failed"],
 ]);
-/** The refusal review precedence makes before the capacity controller is consulted (sweep.ts countedYieldingFixClaim). */
+/** The refusal review precedence makes before the capacity controller is consulted (sweep.ts countedYieldingFixClaim), and,
+ *  with cause "memory", the one the daemon makes on capacity before it starts a hosted child (W1-T18968). */
 export const FIX_CLAIM_YIELDED_STEP = "sweep.fix.claim_yielded";
 const FIX_ROUND_STEPS: readonly string[] = [FIX_WORKER_START_STEP, ...FIX_ROUND_END_CAUSES.keys(), "sweep.fix_capacity",
   FIX_CLAIM_YIELDED_STEP];
@@ -217,7 +218,7 @@ export function fixRoundReaderFor(lines: ReadonlyArray<Record<string, unknown>>)
     if (!Number.isFinite(ts)) continue;
     const runId = typeof line.run_id === "string" ? line.run_id : "";
     if (line.step === FIX_CLAIM_YIELDED_STEP) {
-      refused.push({ ts, cause: "review_precedence" });
+      refused.push({ ts, cause: line.cause === "memory" ? "capacity" : "review_precedence" });
     } else if (line.step === "sweep.fix_capacity") {
       const count = line.fixes_refused;
       if (typeof count !== "number" || !Number.isInteger(count) || count < 0) continue;
