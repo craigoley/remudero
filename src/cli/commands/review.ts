@@ -2403,7 +2403,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       headSha, reviewerOutcome: "not_attempted_status_history_unreadable", verdictWithheld: reason,
     };
   }
-  // Source-text compatibility for W1-T913's pre-existing ordering proof:
+  // Source-text compatibility for the pre-existing W1-T913 ordering proof.
   markDecisionStep("pr-diff");
   phases.diffStart = systemClock.now();
   const diffOutcome = await fetchPrDiff(prUrl, headSha, args.diffSource ?? prDiffSourceAsync(repoRoot));
@@ -3654,7 +3654,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     proof_wait_ms: Math.round(reviewProofWaits()!.stoodStillMs()),
     // W1-T72 (W1-T65 follow-up): LOUD legibility — true when execution fell
     // back to the keyword floor on EVERY criterion while at least one proof
-    // was WRITTEN to be runnable (house dialect). NO blocking-behavior change:
+    // was WRITTEN to be runnable (house dialect); NO blocking-behavior change.
     floor_degraded: verdict.floorDegraded,
     // W1-T233: degradedReasonLedgerFields records the cause and class of an attempted materialization failure.
     ...reviewLedgerReasonFields({ decisionDisposition, materializationFailure: args.materializationFailure }),
