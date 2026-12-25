@@ -511,6 +511,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   const emit = options.log ?? (() => {});
   const rollup = boardRefreshRollup(options.log);
   const unchangedWritten = new Set<string>();
+  const readerOnly = options.readerOnly;
   const repository = `${owner}/${repo}`;
   const path = boardSnapshotPath(root, owner, repo);
   const maxBytes = options.bounds?.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -593,16 +594,18 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
         }
         if (closed.has(record.row.number)) throw new SnapshotRefusal("duplicate_row");
         const held = { ...record.row, autoMergeRequest: null };
-        closed.set(record.row.number, held);
+        const prior = readerOnly?.prior?.closed?.get(record.row.number);
+        closed.set(record.row.number, prior && sameScalarFields(held, prior) ? prior : held);
         // Held only when the parsed row is the commit's own disk form, so a reused line is byte-for-byte the fresh one.
-        if (sameFlatRow(record.row, closedForDisk(held))) loadedLines.closed.set(record.row.number, { row: record.row, line: lineCopy(raw) });
+        if (!readerOnly && sameFlatRow(record.row, closedForDisk(held))) loadedLines.closed.set(record.row.number, { row: record.row, line: lineCopy(raw) });
       } else if (record.type === "issues") {
         if (!header.channels.issues.complete || !isIssueRow(record.row, maxStringBytes)) {
           throw new SnapshotRefusal("invalid_row");
         }
         if (issues.has(record.row.url)) throw new SnapshotRefusal("duplicate_row");
-        issues.set(record.row.url, { ...record.row });
-        loadedLines.issues.set(record.row.url, { row: record.row, line: lineCopy(raw) });
+        const prior = readerOnly?.prior?.issues?.get(record.row.url);
+        issues.set(record.row.url, prior && sameScalarFields(record.row, prior) ? prior : { ...record.row });
+        if (!readerOnly) loadedLines.issues.set(record.row.url, { row: record.row, line: lineCopy(raw) });
       } else {
         throw new SnapshotRefusal("invalid_row");
       }
@@ -716,6 +719,8 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   };
 
   state = load();
+  // The options live as long as this cache, so a `prior` left in them would keep every earlier copy of the board.
+  if (readerOnly) readerOnly.prior = undefined;
   reobserve();
 
   /**
@@ -1191,7 +1196,7 @@ export function createBoardSnapshotReader(options: SnapshotOptions = {}): BoardS
       }
       return hit.rows;
     }
-    const cache = createBoardSnapshotCache(root, owner, repo, options);
+    const cache = createBoardSnapshotCache(root, owner, repo, { ...options, readerOnly: { prior: hit?.rows } });
     const rows = cache.rows!();
     if (identity === undefined) held.delete(path);
     else held.set(path, { identity, observation, cache, rows });
@@ -1218,6 +1223,12 @@ interface SnapshotOptions {
    * per cache, the latest commit replacing any queued one. Serve sets it: its board pass runs on the request loop.
    */
   writeBehind?: boolean | { write?: (stage: string, path: string, buffers: readonly Buffer[]) => Promise<void> };
+  /**
+   * W1-T18903: the load is for a thread that reads the board and never commits. It keeps no line bytes, which only a commit
+   * reuses, and a row that is the same as in `prior` stays the object the thread already holds, so a changed file adds
+   * its changed rows and not a second copy of every row. The load takes `prior` out again.
+   */
+  readerOnly?: { prior?: SharedBoardSnapshotRows };
 }
 
 /**
