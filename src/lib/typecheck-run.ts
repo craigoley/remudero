@@ -36,7 +36,7 @@ import { ledgerPathFor } from "./ledger-path.js";
 import { discoverLiveLedgerRoot } from "./live-write-guard.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import {
-  acquireTestSlot, admitStaticWork, probeRecordedPidNamespace, readBootId, readMemoryHeadroom, readPidNamespace, sleepSync,
+  acquireTestSlot, admitStaticWork, probeRecordedPidNamespace, readBootId, readMemoryHeadroom, readPidNamespace, sleepSync, spawnWithStaticRecordName,
   testSlotExecutionAllowed, testSlotProcessFacts, type ReservedTreeProbeHost, type StaticAdmission, type TestSlotLease, type TestSlotOptions,
 } from "./test-slot.js";
 import {
@@ -195,14 +195,21 @@ function holdWorktreeTypecheck(buildInfo: string, opts: WorktreeLockOptions = {}
 }
 
 const inheritSpawn: TypecheckRunSpawn = (file, args, cwd, env, heartbeat) => {
-  const command = measuredTypecheckInvocation(file, args, { cwd, env, encoding: "utf8" }, true, heartbeat);
-  return measuredTypecheckResult(spawnSync(command.file, command.args, command.options));
+  // W1-T15732: the child may admit static work; this spawner names its record and reaps it once the child has exited.
+  const raw = spawnWithStaticRecordName(env, (childEnv) => {
+    const command = measuredTypecheckInvocation(file, args, { cwd, env: childEnv, encoding: "utf8" }, true, heartbeat);
+    return spawnSync(command.file, command.args, command.options);
+  });
+  return measuredTypecheckResult(raw);
 };
 
 /** For a check in parts: its diagnostics come back as text, so one that several parts report is printed once. */
 const captureSpawn: TypecheckRunSpawn = (file, args, cwd, env, heartbeat) => {
-  const command = measuredTypecheckInvocation(file, args, { cwd, env, encoding: "utf8", maxBuffer: TYPECHECK_OUTPUT_BYTES }, false, heartbeat);
-  const result = measuredTypecheckResult(spawnSync(command.file, command.args, command.options));
+  const raw = spawnWithStaticRecordName(env, (childEnv) => {
+    const command = measuredTypecheckInvocation(file, args, { cwd, env: childEnv, encoding: "utf8", maxBuffer: TYPECHECK_OUTPUT_BYTES }, false, heartbeat);
+    return spawnSync(command.file, command.args, command.options);
+  });
+  const result = measuredTypecheckResult(raw);
   if (result.stderr) process.stderr.write(result.stderr);
   return result;
 };

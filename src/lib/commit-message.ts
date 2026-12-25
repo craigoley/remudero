@@ -9,7 +9,7 @@ import {
 } from "./typecheck-buildinfo.js";
 import { combinedObservation, newDiagnostics } from "./typecheck-parts.js";
 import { dirIsWritable, prepareTypecheckPasses, typecheckAdmissionPeak, typecheckPeakWriter, type PreparedTypecheckPasses } from "./typecheck-run.js";
-import { admitStaticWork, readMemoryHeadroom, type StaticAdmission, type TestSlotOptions } from "./test-slot.js";
+import { admitStaticWork, readMemoryHeadroom, spawnWithStaticRecordName, type StaticAdmission, type TestSlotOptions } from "./test-slot.js";
 import { observeSynchronousPreflightPhase, type PreflightPhaseReporter } from "./preflight-phase-progress.js";
 
 /**
@@ -471,7 +471,9 @@ export function defaultPreflightSpawn(
     stdio: opts.stream ? ["pipe", "inherit", "inherit"] : undefined,
   };
   const command = opts.measureTypecheck ? measuredTypecheckInvocation(file, args, options) : { file, args, options };
-  const result = spawnSync(command.file, command.args, command.options);
+  // W1-T15732: a typecheck child may admit static work; this spawner names its record and reaps it once the child has exited.
+  const spawnIn = (childEnv: NodeJS.ProcessEnv | undefined) => spawnSync(command.file, command.args, { ...command.options, env: childEnv });
+  const result = opts.measureTypecheck ? spawnWithStaticRecordName(command.options.env, spawnIn) : spawnIn(command.options.env);
   const observed = opts.measureTypecheck ? measuredTypecheckResult(result) : undefined;
   const res = observed ?? result;
   return {

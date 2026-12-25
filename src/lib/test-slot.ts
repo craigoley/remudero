@@ -3748,6 +3748,112 @@ function endedUnderContainerRoot(held: TestSlotHolder, self: Required<Projection
   return namespaces.has(held.pidNs) ? undefined : `no process of this container is in ${held.pidNs}`;
 }
 
+/** A static record as one scan read it: its name, the file's identity and bytes, and the holder they parse to. */
+interface ObservedStaticRecord { name: string; st: Stats; text: string; held: TestSlotHolder }
+
+/**
+ * W1-T12822: unlink a static record only while it is exactly what was judged (inode, size, mtime and text); true means
+ * it is not to be counted: removed, already gone, or proven dead but unremovable (said once per `unremovable`).
+ */
+function removeObservedStaticRecord(dir: string, { name, st, text, held }: ObservedStaticRecord, rung: string, reason: string,
+  log: (line: string) => void, unremovable: Set<string>): boolean {
+  const path = join(dir, name), gone = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+  try {
+    const now = lstatSync(path);
+    if (now.dev !== st.dev || now.ino !== st.ino || now.size !== st.size || now.mtimeMs !== st.mtimeMs ||
+      readTestSlotRecordText(path, now) !== text) return false;
+  } catch (error) {
+    return gone(error); // Unverifiable keeps today's handling; already gone is not counted.
+  }
+  try { unlinkSync(path); }
+  catch (error) {
+    if (!gone(error)) {
+      // Still proven dead and unchanged, so it is not counted; the failure is said once per admission.
+      if (!unremovable.has(name)) log(JSON.stringify({ step: "test_slot.static_record_remove_failed", name, label: held.label, rung, error: String(error) }));
+      unremovable.add(name);
+      return true;
+    }
+  }
+  log(JSON.stringify({ step: "test_slot.static_record_removed", name, label: held.label, pid: held.pid, pidNs: held.pidNs, host: held.host, rung, reason }));
+  return true;
+}
+
+/** W1-T15732: the record name a spawner hands its writer, so the spawner knows which record is the writer's. */
+export const STATIC_RECORD_NAME_ENV = "RMD_STATIC_RECORD_NAME";
+const SPAWNER_RUNG = "spawner-child-exit";
+
+/** The name a spawner handed this process, taken once and withdrawn from the environment so no descendant reuses it. */
+function consumeSpawnerRecordName(): string | undefined {
+  const name = process.env[STATIC_RECORD_NAME_ENV];
+  if (name === undefined) return undefined;
+  delete process.env[STATIC_RECORD_NAME_ENV];
+  return STATIC_RECORD.test(name) ? name : undefined;
+}
+
+/** What a spawner saw of its child: `status` and `signal` are both null while the child has not been observed to exit. */
+export interface StaticWriterExit { status: number | null; signal?: NodeJS.Signals | null; pid?: number }
+
+/**
+ * W1-T15732 — one writer a spawner launched: the record name it handed the writer, and the one way it may remove that
+ * record. `kept`: the record is there and stays (changed since its writer exited, unreadable, or not a record).
+ */
+export interface SpawnedStaticWriter {
+  name: string;
+  env: { [STATIC_RECORD_NAME_ENV]: string };
+  reap(exit: StaticWriterExit): "removed" | "absent" | "kept" | "running";
+}
+
+/**
+ * W1-T15732: a spawner picks its writer's static record name. The spawner's own kernel wait is the proof the writer
+ * ended, so no pid or namespace is judged; only the one record bearing this name is ever touched, and only through
+ * the exact-content recheck every static removal uses. Undefined when no slot directory resolves: the writer then
+ * keeps a random name and today's judgment.
+ */
+export function spawnStaticWriter(opts: { dir?: string; resolveDir?: () => string; log?: (line: string) => void; afterRead?: () => void } = {}):
+  SpawnedStaticWriter | undefined {
+  const log = opts.log ?? ((line: string) => void process.stderr.write(`${line}\n`));
+  let dir: string;
+  try { dir = opts.dir ?? (opts.resolveDir ?? (() => resolveTestSlotDir().dir))(); }
+  catch (error) {
+    log(JSON.stringify({ step: "test_slot.static_record_name_unavailable", error: String(error) }));
+    return undefined;
+  }
+  const name = `static-${randomUUID()}.json`;
+  return {
+    name, env: { [STATIC_RECORD_NAME_ENV]: name },
+    reap: (exit) => {
+      if (exit.status === null && !exit.signal) return "running"; // No exit observed: whatever the record says, its writer may be live.
+      let record: ObservedStaticRecord | undefined;
+      try {
+        const path = join(dir, name), st = lstatSync(path), text = st.isFile() ? readTestSlotRecordText(path, st) : null;
+        const held = text === null ? null : parseTestSlotHolder(text);
+        if (text !== null && held) record = { name, st, text, held };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+        log(JSON.stringify({ step: "test_slot.static_record_read_failed", name, rung: SPAWNER_RUNG, error: String(error) }));
+        return "kept";
+      }
+      if (!record) return "kept";
+      opts.afterRead?.();
+      const how = exit.signal ? `signal ${exit.signal}` : `status ${exit.status}`;
+      return removeObservedStaticRecord(dir, record, SPAWNER_RUNG, `the spawner observed its writer${exit.pid === undefined ? "" : ` pid ${exit.pid}`} exit (${how})`,
+        log, new Set()) ? "removed" : "kept";
+    },
+  };
+}
+
+/**
+ * W1-T15732: run a synchronous spawn whose child may admit static work, handing it a record name and reaping that record
+ * once the spawn returns an exit. `run` receives the environment to give the child.
+ */
+export function spawnWithStaticRecordName<T extends StaticWriterExit>(env: NodeJS.ProcessEnv | undefined, run: (env: NodeJS.ProcessEnv | undefined) => T,
+  opts: Parameters<typeof spawnStaticWriter>[0] = {}): T {
+  const writer = spawnStaticWriter(opts);
+  const result = run(writer ? { ...(env ?? process.env), ...writer.env } : env);
+  writer?.reap(result);
+  return result;
+}
+
 /** The admission both drivers step: each yield is a poll's sleep; `slotReason` hands the judgment to a slot. */
 function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & { memoryBytes: number },
   headroomOf: () => number | undefined): Generator<number, StaticAdmission | { slotReason: string }> {
@@ -3768,7 +3874,8 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     return { outcome: "open", executionAllowed: true, waitedMs: 0, release: () => {},
       note: `static admission OPEN: slot directory unresolved (${String((error as Error)?.message ?? error)}); no peak could be counted` };
   }
-  const ownName = `static-${randomUUID()}.json`, ownPath = join(dir, ownName);
+  // W1-T15732: a spawner that picked this record's name is the process that can reap it once this one exits.
+  const ownName = consumeSpawnerRecordName() ?? `static-${randomUUID()}.json`, ownPath = join(dir, ownName);
   const pid = opts.pid ?? process.pid;
   let unrecorded: string | undefined;
   const write = (admittedAt?: string): void => {
@@ -3795,29 +3902,9 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
   }
   const linux = (opts.platform ?? process.platform) === "linux";
   const unremovable = new Set<string>();
-  type StaticRead = { name: string; st: Stats; text: string; held: TestSlotHolder };
+  type StaticRead = ObservedStaticRecord;
   /** W1-T12822: unlink a record proven dead only while it is exactly what was judged; true means it is not counted. */
-  const removeDead = ({ name, st, text, held }: StaticRead, rung: string, reason: string): boolean => {
-    const path = join(dir, name), gone = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
-    try {
-      const now = lstatSync(path);
-      if (now.dev !== st.dev || now.ino !== st.ino || now.size !== st.size || now.mtimeMs !== st.mtimeMs ||
-        readTestSlotRecordText(path, now) !== text) return false;
-    } catch (error) {
-      return gone(error); // Unverifiable keeps today's handling; already gone is not counted.
-    }
-    try { unlinkSync(path); }
-    catch (error) {
-      if (!gone(error)) {
-        // Still proven dead and unchanged, so it is not counted; the failure is said once per admission.
-        if (!unremovable.has(name)) log(JSON.stringify({ step: "test_slot.static_record_remove_failed", name, label: held.label, rung, error: String(error) }));
-        unremovable.add(name);
-        return true;
-      }
-    }
-    log(JSON.stringify({ step: "test_slot.static_record_removed", name, label: held.label, pid: held.pid, pidNs: held.pidNs, host: held.host, rung, reason }));
-    return true;
-  };
+  const removeDead = (record: StaticRead, rung: string, reason: string): boolean => removeObservedStaticRecord(dir, record, rung, reason, log, unremovable);
   /** Same host and namespace: the writer's pid is gone, or now names a process with another kernel start. */
   const ownNamespaceEnded = (held: TestSlotHolder, stale: boolean): string | undefined => {
     if (stale) return `pid ${held.pid} gone or reused`;
