@@ -258,3 +258,63 @@ test("W1-T18742: a task covers a one-word ending only when it names the step too
   assert.deepEqual(covered("A push was refused."), [[]]);
   assert.deepEqual(covered("dispatch_hold.release ends refused twice a day."), [["W1-T1"]]);
 });
+
+/** `n` rows of an error step, spread over the first `hours` hours of the day. */
+const spread = (n: number, hours: number, row: Row): Row[] => Array.from({ length: n }, (_, i) => ({ ts: at(i % hours, Math.floor(i / hours) % 60), run_id: `e-${i}`, ...row }));
+const NOT_FILED = { step: "escalation.not_filed", task_id: "HARNESS", reason: "no private repository is named" };
+
+test("W1-T19001: a repeats answer names an error step that came back all day, and no other step", async (t) => {
+  const rows = [
+    ...spread(60, 12, NOT_FILED),
+    ...spread(60, 3, { step: "github.read_error", error: "HTTP 502" }),
+    ...spread(49, 12, { step: "main.health.error", error: "HTTP 502" }),
+    ...spread(90, 12, { step: "dispatch.refused", reason: "open-pr" }),
+    ...spread(90, 12, { step: "not_an_errorfailed", reason: "x" }),
+    ...spread(30, 12, { step: "fix.gate_read_error", error: "HTTP 404" }), ...spread(40, 12, { step: "fix.gate_read_error", error: "HTTP 502", run_id: "other" }),
+    ...times(6, NO_REPRODUCTION),
+  ];
+  const read = readRepeatAnswer(await answerFrom(t, rows, REQUEST))!;
+  assert.deepEqual(read.endings.map((e) => [e.step, e.ending, e.rows, e.subjects, e.subject]), [
+    ["fix.done", "NEEDS_REPRODUCTION", 6, 1, "112"],
+    ["escalation.not_filed", "no private repository is named", 60, 12, "2026-12-23T11"],
+    ["fix.gate_read_error", "HTTP <n> [HTTP 502]", 70, 12, "2026-12-23T11"],
+  ], "an outage of three hours, a rare error, a refusal and a step that only looks like one are left out; a step is one row whatever it says");
+  assert.equal(read.ends["escalation.not_filed"], 60);
+
+  const other = JSON.stringify({ instance: "site", form: "count_by", since: at(0), until: at(12), steps: ["verdict"], by: ["step"] });
+  assert.match(await answerFrom(t, rows, other), /Rows used: 0/, "other questions still read only the steps they name");
+});
+
+const errors = (instance: string, rows: number, newest: number, over: Row = {}): Row => ({ ...answerRow(instance, 0), ends: { "escalation.not_filed": rows },
+  endings: rows === 0 ? [] : [{ step: "escalation.not_filed", ending: `no private repository for ${instance}`, rows, subjects: 12, most: 9, subject: `2026-12-23T${String(newest).padStart(2, "0")}` }], ...over });
+
+test("W1-T19001: an error step that goes on is filed once for every daemon, and its public text names none", (t) => {
+  const repo = gitRepo({ scope: t, kind: "scout-errors" });
+  mkdirSync(join(repo.dir, "src/lib"), { recursive: true });
+  writeFileSync(join(repo.dir, "src/lib/alerts.ts"), 'log("escalation.not_filed", { reason });\n');
+  repo.git("add", "-A");
+  const spec = scout({ rows: [errors("site", 80, 11), errors("wreck", 4000, 11), errors("core", 0, 0)] });
+  const inv = spec.inventory();
+  assert.deepEqual(inv.selected.map((s) => [s.step, s.total]), [["repeat.escalation-not-filed", 4080]]);
+  const landed = spec.apply({ root: repo.dir, branch: "scout-3" } as unknown as GardenCheckout, { actions: spec.candidates(inv, () => 0), acting: ["file-uncovered-symptom"] }, {});
+  const filed = loadPlanFromYaml(readFileSync(join(repo.dir, landed!.paths[0]!), "utf8"), "filed.yaml").tasks[0]!;
+  assert.equal(filed.files![0], "src/lib/alerts.ts");
+  assert.match(filed.title, /escalation\.not_filed came back all day/);
+  assert.match(filed.rationale!.replace(/\s+/g, " "), /2026-12-23: wreck 4000 rows, the newest in hour 2026-12-23T11; site 80 rows, .*; core below the limit\. Most rows said: "no private repository for/);
+  assert.doesNotMatch(`${filed.title}${JSON.stringify(filed.acceptance)}`, /wreck|site/, "what a public pull request quotes names no product");
+
+  assert.deepEqual(scout({ rows: [errors("site", 80, 11)], open: [filed] }).inventory().repeats, [{ cause: "repeat.escalation-not-filed", covered_by: [filed.id] }]);
+  const byHand = task("W1-T1", { rationale: "OBSERVED: escalation.not_filed lands\n once a minute." });
+  assert.deepEqual(scout({ rows: [errors("site", 80, 11)], open: [byHand] }).inventory().selected, []);
+});
+
+test("W1-T19001: an error step that ended, or that core's own ledger already shows, is not filed again", () => {
+  assert.deepEqual(judged([errors("site", 80, 10)]), [["repeat.escalation-not-filed"], [undefined]], "it landed in one of the last two hours");
+  assert.deepEqual(judged([errors("site", 80, 9)]), [[], ["stopped"]]);
+  const newDay = errors("site", 0, 0, { day: "2026-12-24", through_hour: 6 });
+  assert.deepEqual(judged([errors("site", 80, 11), newDay]), [[], ["no-newer-ends"]], "a new day that has not reached the limit yet proves nothing");
+  const failed = (instance: string): Row => errors(instance, 80, 11, { endings: [{ step: "deploy.failed", ending: "x", rows: 80, subjects: 12, most: 9, subject: "2026-12-23T11" }] });
+  const own = [-6, -1].map((d) => ({ step: "deploy.failed", ts: new Date(NOW + d * DAY).toISOString() }));
+  assert.deepEqual(judged([failed("site")])[0], ["repeat.deploy-failed"]);
+  assert.deepEqual(judged([failed("site"), ...own])[0], ["deploy.failed"]);
+});

@@ -1670,8 +1670,10 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     "src/lib/status.ts",
     "src/lib/worker-heaps.ts",
     suitePath("test/serve-starts-its-workers-from-current-worker-bundles.test.ts"),
+    // W1-T18961: missed again; the census reads every tracked src/**/*.ts, so any src change selects it.
+    "scripts/write-only-ledger-step-baseline.json",
   ];
-  if (input.files.has(envNames) && files.some((f) => envNamesEdges.includes(f))) {
+  if (input.files.has(envNames) && (changedSrcTypeScript || files.some((f) => envNamesEdges.includes(f)))) {
     pathReaders.push(envNames);
   }
   // W1-T10546: recorded miss on coverage run 40056042457, PR #13876.

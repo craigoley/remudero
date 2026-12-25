@@ -298,3 +298,26 @@ export function fakePullRequestList(o: { startMs: number; branch: (number: numbe
   };
   return { pulls, put, answers, fetch, asked: () => asked.splice(0) };
 }
+
+/**
+ * W1-T19024: the REST answers for one pull request (24088 of `o/r`) and the check runs on its head, a hundred runs a page as
+ * GitHub serves them. `total_count` is always the number of `runs`; `pageOf` may serve other pages, such as a listing that
+ * moved between two reads. `paths` lists every read in order.
+ */
+export function fakeHeadChecks<Run>(head: string, runs: readonly Run[],
+  pageOf: (page: number) => readonly Run[] = (page) => runs.slice((page - 1) * 100, page * 100)) {
+  const paths: string[] = [];
+  const read = (args: string[]): unknown => {
+    const path = args[1]!;
+    paths.push(path);
+    if (path.endsWith("/status")) return { statuses: [] };
+    if (path.includes("/check-runs?")) return { total_count: runs.length, check_runs: pageOf(Number(/&page=(\d+)/.exec(path)?.[1] ?? 1)) };
+    if (path.includes("/pulls?")) {
+      return [{ number: 24088, html_url: "https://github.com/o/r/pull/24088", updated_at: "2026-12-25T20:30:59Z", state: "open",
+        head: { ref: "run-W1-T1-1", sha: head, repo: { full_name: "o/r" } }, base: { repo: { full_name: "o/r" } } }];
+    }
+    if (path.includes("/pulls/")) return { number: 24088, head: { ref: "run-W1-T1-1", sha: head } };
+    return { workflow_runs: [] };
+  };
+  return { read, paths, checkReads: () => paths.filter((path) => path.includes("/check-runs?")).length };
+}
