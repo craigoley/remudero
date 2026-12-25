@@ -282,14 +282,21 @@ export interface TokenWasteRun {
 
 const projectSuffix = (dirName: string): string => `-${dirName.replace(/[^A-Za-z0-9_-]/g, "-")}`;
 
-/** Project names encode the cwd with dashes. A review project keyed by run id carries the full id. */
-function runTranscriptPaths(transcriptsDir: string, projects: readonly string[], { runId, taskClass, worktreeDir }: TokenWasteRun): string[] {
+/** What a `run-<runId>` directory name may carry past the id: the filing lane's `-source` view, or the
+ *  number (2..9999) `uniqueRunBranch` appends. Bounded so a 13-digit run epoch is never read as one. */
+const DERIVED_RUN_DIR = /-(?:source|[2-9]|[1-9]\d{1,3})$/;
+
+/** Project names encode the cwd with dashes. A review project keyed by run id carries the full id.
+ *  `runDirs` holds every listed run's own `run-<runId>`: a directory named exactly for one is no other's. */
+function runTranscriptPaths(transcriptsDir: string, projects: readonly string[], { runId, taskClass, worktreeDir }: TokenWasteRun, runDirs: ReadonlySet<string>): string[] {
   const runSuffix = projectSuffix(`run-${runId}`);
   const review = taskClass === "review" && /^review-PR\d+-\d+$/.test(runId);
   const matches = (name: string): boolean => {
     // Matched on the directory's own name, as runs are, so a symlinked worktree root cannot hide it.
     if (worktreeDir !== undefined) return worktreeDir !== null && name.endsWith(projectSuffix(basename(worktreeDir)));
-    return review ? name === runId || (name.endsWith(`-${runId}`) && !name.endsWith(runSuffix)) : name.endsWith(runSuffix);
+    if (review) return name === runId || (name.endsWith(`-${runId}`) && !name.endsWith(runSuffix));
+    if (name.endsWith(runSuffix)) return true;
+    return name.replace(DERIVED_RUN_DIR, "").endsWith(runSuffix) && ![...runDirs].some((dir) => name.endsWith(projectSuffix(dir)));
   };
   return projects
     .filter(matches)
@@ -328,13 +335,14 @@ export function reportTokenWaste(
   }
   const classes = new Map<string, WasteClassTotals>();
   let snapshots: Map<string, string | null> | undefined;
-  // A fix round run inside its build run's own `run-<runId>` directory is already measured by that run.
+  // A fix round run inside one of its build run's own directories is already measured by that run.
   const runDirs = new Set(runs.filter((r) => r.worktreeDir === undefined).map((r) => `run-${r.runId}`));
-  const measured = runs.filter((r) => !r.worktreeDir || !runDirs.has(basename(r.worktreeDir))).map((input): RunWaste => {
+  const ofListedRun = (dir: string): boolean => runDirs.has(dir) || runDirs.has(dir.replace(DERIVED_RUN_DIR, ""));
+  const measured = runs.filter((r) => !r.worktreeDir || !ofListedRun(basename(r.worktreeDir))).map((input): RunWaste => {
     const { runId, taskClass, reviewSessionIds } = input;
     let run: RunWaste;
     try {
-      const paths = storeError ? [] : runTranscriptPaths(transcriptsDir, projects, input);
+      const paths = storeError ? [] : runTranscriptPaths(transcriptsDir, projects, input, runDirs);
       if (!storeError && paths.length === 0 && reviewSessionIds?.length) {
         const bySession = (snapshots ??= reviewSnapshotTranscripts(transcriptsDir, projects));
         for (const sessionId of new Set(reviewSessionIds)) {

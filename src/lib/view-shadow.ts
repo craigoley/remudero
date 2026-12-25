@@ -122,9 +122,8 @@ export interface ShadowEvidence {
   named: ReadonlySet<string>;
   /** Named by a row legacy's read could not see: older than its horizon, or one its own rows lack. */
   namedBeforeHorizon: ReadonlySet<string>;
+  /** Named by a row between the two sides' as-of times. Rows naming none of the ids explain nothing, so they are not counted. */
   namedInGap: ReadonlySet<string>;
-  /** Ledger rows stamped between the two sides' as-of times. */
-  rowsInGap: number;
   /** What the legacy reader counted more than once, when it reports it. */
   duplicateIds: ReadonlySet<string>;
   duplicateRows: number;
@@ -472,7 +471,7 @@ export function classifyShadowDiff(diff: ShadowFieldDiff, ev: ShadowEvidence): {
   if (agesDiffer) {
     const gapMs = Math.abs(ev.legacyAsOfMs! - ev.viewAsOfMs!);
     const explained = any(ev.namedInGap) || (TIME_LEAF.test(leaf) && timeDiffWithin(legacy, view, ev.legacyAsOfMs!, ev.viewAsOfMs!));
-    if (explained) return { classification: "timing", reason: `sources ${gapMs} ms apart; ${ev.rowsInGap} row(s) landed between` };
+    if (explained) return { classification: "timing", reason: `sources ${gapMs} ms apart` };
   }
   if (ev.legacyHorizonMs !== undefined && any(ev.namedBeforeHorizon)) {
     return { classification: "legacy_horizon", reason: "a row older than the legacy horizon names it (ruling Q1: the view is right)" };
@@ -547,7 +546,6 @@ export function readShadowEvidence(
   const named = new Set<string>();
   const before = new Set<string>();
   const inGap = new Set<string>();
-  let rowsInGap = 0;
   const lo = Math.min(input.legacyAsOfMs ?? 0, input.viewAsOfMs ?? 0);
   const hi = Math.max(input.legacyAsOfMs ?? 0, input.viewAsOfMs ?? 0);
   const gap = input.legacyAsOfMs !== null && input.viewAsOfMs !== null && lo < hi;
@@ -563,12 +561,11 @@ export function readShadowEvidence(
     if (live) for (const id of unseenBy(db, ids.filter((id) => !before.has(id)), live, input.legacyHorizonMs ?? 0, input.legacyAsOfMs ?? Number.MAX_SAFE_INTEGER)) before.add(id);
     if (!gap) continue;
     for (const id of namedBy(db, ids, " AND ts_ms > ? AND ts_ms <= ?", [lo, hi])) inGap.add(id);
-    rowsInGap += Number(db.prepare("SELECT count(*) AS n FROM seen WHERE ts_ms > ? AND ts_ms <= ?").get(lo, hi)?.n ?? 0);
   }
   return {
     legacyAsOfMs: input.legacyAsOfMs, viewAsOfMs: input.viewAsOfMs,
     ...(input.legacyHorizonMs !== undefined ? { legacyHorizonMs: input.legacyHorizonMs } : {}),
-    named, namedBeforeHorizon: before, namedInGap: inGap, rowsInGap,
+    named, namedBeforeHorizon: before, namedInGap: inGap,
     duplicateIds: new Set(input.duplicates?.ids ?? []), duplicateRows: input.duplicates?.rows ?? 0,
     ...(live ? { legacyRows: live } : {}), ...(input.orderRows ? { orderRows: input.orderRows } : {}),
   };

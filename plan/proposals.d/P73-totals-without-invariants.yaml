@@ -6,6 +6,8 @@
 # implement verdict rows price $89.11 over 48 rows against $43.211 over 23.
 # R131: closure prints docs at 1.25 (20 merges of 16 attempts), a rate above one; the type table reads 40 runs /
 # $21.481 and the class table 38 / $21.236 over the same 13 merges, so R130's first reconciled pair did not hold.
+# R136: closure publishes docs at 1.2 (6 merges of 5 attempts), unrefused at floor 5; the merge-state join excludes 17
+# runs while 23 new gate-side merges sit on runs observed handed_off; types and classes reconcile (40 runs / $28.832).
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open

@@ -29,6 +29,7 @@ import { attest } from "#scripts/merge-queue-review-attest.mjs";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { makeTempDir } from "#src/lib/tmp.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 const OWNER = "acme";
 const REPO = "scratch";
@@ -109,10 +110,13 @@ function sweepFixture(t: TestContext, mainSha: string, over: Partial<OpenPrView>
     dispatchFix: () => assert.fail("unexpected fix"), escalate: () => assert.fail("unexpected escalation"),
     postReview: (_pr, mode = { kind: "full-review" }) => { reviews.push(mode); onReview(); },
   };
-  const deliver = (row: Record<string, unknown> = {}) => appendLedger(ledgerPath, {
-    run_id: "review-original", task_id: TASK, step: "review.posted", state: "success", pr_url: URL, head_sha: HEAD,
-    review_input_digest: DIGEST, decision_verdict: verdict(), reviewer_code_sha: history.code, reviewer_outcome: "success", ...row,
-  });
+  const deliver = (row: Record<string, unknown> = {}) => {
+    appendLedger(ledgerPath, {
+      run_id: "review-original", task_id: TASK, step: "review.posted", state: "success", pr_url: URL, head_sha: HEAD,
+      review_input_digest: DIGEST, decision_verdict: verdict(), reviewer_code_sha: history.code, reviewer_outcome: "success", ...row,
+    });
+    if (row.state === "failure") appendLedger(ledgerPath, spentRepairTurn({ run_id: "review-original", task_id: TASK, head_sha: HEAD }, pr.prNumber));
+  };
   const run = async (view: OpenPrView = pr) => {
     await withLiveWritesAllowed(() => runSweep([view], deps, DEFAULT_SWEEP_POLICY));
     return readLedgerLines(ledgerPath).findLast((row) => row.step === "sweep.disposed");
