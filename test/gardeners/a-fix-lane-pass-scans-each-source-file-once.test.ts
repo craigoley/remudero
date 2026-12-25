@@ -9,6 +9,8 @@ import assert from "node:assert/strict";
 import { rmSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 import { FIX_LANE_EVIDENCE_FILE, readFixLaneEvidence, seamReader } from "#src/lib/fix-lane-gardener.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
@@ -61,8 +63,8 @@ const rowsOf = (...targets: Array<[string, string]>): LedgerRecord[] => targets.
     logTail: `diff-coverage: BLOCKED -- this diff adds source line(s) with zero covering tests\n  - ${FILE}:${lines}` }],
 }));
 
-function answering(t: TestContext) {
-  const shim = ghShim([{ when: `contents/${FILE}`, stdout: JSON.stringify({ encoding: "base64", content: Buffer.from(SOURCE).toString("base64") }) }]);
+function answering(t: TestContext, text = SOURCE) {
+  const shim = ghShim([{ when: `contents/${FILE}`, stdout: JSON.stringify({ encoding: "base64", content: Buffer.from(text).toString("base64") }) }]);
   t.after(() => rmSync(shim.dir, { recursive: true, force: true }));
   for (const [key, value] of Object.entries({ PATH: `${shim.dir}:${process.env.PATH}`, RMD_GH_CACHE_HOME: join(shim.dir, "cache"), RMD_GH_SHARED_READ_GAP_MS: "0" })) {
     const before = process.env[key];
@@ -71,6 +73,41 @@ function answering(t: TestContext) {
   }
   return shim;
 }
+
+test("W1-T18965 criterion 1: rounds of one head that name other lines of a file share one scan of it", async (t) => {
+  const shim = answering(t);
+  const rows = rowsOf([head(1), `${lineIn(0, 5)}`], [head(2), `${lineIn(1, 5)}`], [head(1), `${lineIn(0, 10)}\n  - ${FILE}:${lineIn(2, 5)}`], [head(1), `${lineIn(0, 7)}`]);
+  let scans = 0;
+  const evidence = await readFixLaneEvidence({ owner: "acme", repo: "remudero" }, rows, undefined, shim.dir, (source) => { scans++; return seamReader(source); });
+  assert.equal(scans, 2, "one scan for each head's file");
+  assert.equal(shim.calls().length, 2, "and one read");
+  assert.deepEqual([5, 10, 7].map((line) => evidence.seamAt!(head(1), FILE, lineIn(0, line))), ["rmSync", "readFileSync", null]);
+  assert.equal(evidence.seamAt!(head(1), FILE, lineIn(2, 5)), "rmSync");
+  assert.equal(evidence.seamAt!(head(2), FILE, lineIn(1, 5)), "rmSync");
+});
+
+test("W1-T18965 criterion 2: a head's text is gone before anything of the next head is read", async (t) => {
+  const MIB = 1024 * 1024, text = `${SOURCE}// ${"x".repeat(4 * MIB)}\n`;
+  const shim = answering(t, text);
+  const rows = [1, 2, 3].map((n) => ({ ...rowsOf([head(n), "1"])[0]!, ci_failures: [{ check: "coverage-ratchet", signature: "diff-coverage: BLOCKED" }] }));
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const used = (): number => {
+    gc();
+    const { heapUsed, external } = process.memoryUsage();
+    return heapUsed + external;
+  };
+  const atLog: number[] = [];
+  const readCoverageLog = (sha: string): string => {
+    atLog.push(used());
+    return `diff-coverage: BLOCKED -- this diff adds source line(s) with zero covering tests\n  - ${FILE}:${lineIn(Number(sha[0]), 5)}`;
+  };
+  const evidence = await readFixLaneEvidence({ owner: "acme", repo: "remudero", readCoverageLog }, rows, undefined, shim.dir);
+  assert.deepEqual([1, 2, 3].map((n) => evidence.seamAt!(head(n), FILE, lineIn(n, 5))), ["rmSync", "rmSync", "rmSync"]);
+  // The transport keeps its last answer, during a pass and after it, so the two readings differ by a kept text only.
+  const kept = atLog[2]! - used();
+  assert.ok(kept < 2 * MIB, `${(kept / MIB).toFixed(1)} MiB of finished heads held while the next head's log is read, of a text of 4 MiB`);
+});
 
 test("W1-T18965 criterion 2: a pass keeps the answers of the heads it read and none of their texts", async (t) => {
   const shim = answering(t);

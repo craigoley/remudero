@@ -397,12 +397,11 @@ export async function readFixLaneEvidence(
   records: readonly LedgerRecord[],
   log?: (step: string, extra?: Record<string, unknown>) => void,
   stateDir?: string,
+  seamsOf: (source: string) => ReturnType<typeof seamReader> = seamReader,
 ): Promise<FixLaneEvidence> {
   const kept = readKeptEvidence(stateDir);
   const logCache = new Map<string, string | undefined>();
   const injectedSources = new Map<string, string | undefined>();
-  // W1-T18965: only the head being read keeps its texts. A text of 2.7 MB takes 6 MiB, and a pass reads over a hundred heads.
-  let headSources: { head: string; texts: Map<string, string> } | undefined;
   let changed = false;
   const readCoverageLog = async (head: string): Promise<string | undefined> => {
     if (logCache.has(head)) return logCache.get(head);
@@ -460,9 +459,6 @@ export async function readFixLaneEvidence(
       if (!injectedSources.has(key)) injectedSources.set(key, sources.readHeadSource(head, file));
       return injectedSources.get(key);
     }
-    if (headSources?.head !== head) headSources = { head, texts: new Map() };
-    const { texts } = headSources, held = texts.get(file);
-    if (held !== undefined) return held;
     let body = await askTwice(() => ghJsonAsync(contentRestArgs(sources.owner, sources.repo, file, head))) as { encoding?: string; content?: string; sha?: string };
     if (body.encoding === "none" && typeof body.sha === "string" && /^[a-f0-9]{40}$/.test(body.sha)) {
       const sha = body.sha;
@@ -470,27 +466,31 @@ export async function readFixLaneEvidence(
       if (body.sha !== sha) throw new Error(`fix-lane source blob identity mismatch: ${file}@${head}`);
     }
     if (body.encoding !== "base64" || typeof body.content !== "string") throw new Error(`fix-lane source unreadable: ${file}@${head}`);
-    const source = Buffer.from(body.content, "base64").toString("utf8");
-    texts.set(file, source);
-    return source;
+    return Buffer.from(body.content, "base64").toString("utf8");
   };
+  // W1-T18965: a text is held only while its own lines are answered. One of 2.7 MB takes 6 MiB, and a pass reads over a hundred heads.
   const readSeams = async (head: string, file: string, lines: readonly number[]): Promise<void> => {
     if (lines.every(line => kept.seams[head]?.[`${file}:${line}`] !== undefined)) return;
     const source = await readHeadSource(head, file);
     if (source === undefined || sources.readHeadSource) return;
-    const answers = kept.seams[head] ??= {}, read = seamReader(source);
+    const answers = kept.seams[head] ??= {}, read = seamsOf(source);
     for (const line of lines) answers[`${file}:${line}`] = read(line) ?? null;
     changed = true;
   };
-  const readHead = async (head: string, failures: readonly Failure[]): Promise<void> => {
-    const tails = failures.flatMap(f => typeof f.logTail === "string" ? [f.logTail] : []);
-    if (tails.length !== failures.length) {
-      const read = await readCoverageLog(head);
-      if (read !== undefined) tails.push(read);
+  /** Every round of a head at once: two rounds can name other lines of one file, which is still read and scanned once. */
+  const readHead = async (head: string, rounds: ReadonlyArray<readonly Failure[]>): Promise<void> => {
+    const linesOf = new Map<string, Set<number>>();
+    for (const failures of rounds) {
+      const tails = failures.flatMap(f => typeof f.logTail === "string" ? [f.logTail] : []);
+      if (tails.length !== failures.length) {
+        const read = await readCoverageLog(head);
+        if (read !== undefined) tails.push(read);
+      }
+      const parsed = diffCoverageTargets(tails.map(tail => tail.replace(/^\d{4}-\d\d-\d\dT\S+ ?/gm, "")));
+      if (!parsed || parsed.unlisted > 0) continue;
+      for (const target of parsed.targets) linesOf.set(target.file, new Set([...linesOf.get(target.file) ?? [], ...target.lines]));
     }
-    const parsed = diffCoverageTargets(tails.map(tail => tail.replace(/^\d{4}-\d\d-\d\dT\S+ ?/gm, "")));
-    if (!parsed || parsed.unlisted > 0 || !parsed.targets.length) return;
-    for (const target of parsed.targets) await readSeams(head, target.file, target.lines);
+    for (const [file, lines] of linesOf) await readSeams(head, file, [...lines]);
   };
   const keep = (): void => {
     if (!changed || stateDir === undefined) return;
@@ -500,29 +500,28 @@ export async function readFixLaneEvidence(
 
   // Prefetch sequentially through the paced async transport. This makes the returned evidence readers pure cache
   // lookups, so `defectEventsOf` stays synchronous and cannot spawn `gh` from the daemon's inventory path.
-  const named = new Set<string>(), unread = new Set<string>();
-  let finished = 0, unansweredInARow = 0, lastUnread: HeadUnreadError | undefined;
+  const named = new Map<string, Failure[][]>();
   for (const row of records) {
     if (row.step !== "fix.dispatch" || typeof row.head_sha !== "string") continue;
-    const failures = failuresOf(row).filter(isCoverage), head = row.head_sha;
+    const failures = failuresOf(row).filter(isCoverage), rounds = named.get(row.head_sha);
     if (!failures.length) continue;
-    named.add(head);
-    if (unread.has(head)) continue;
+    if (rounds) rounds.push(failures); else named.set(row.head_sha, [failures]);
+  }
+  let finished = 0, unansweredInARow = 0, lastUnread: HeadUnreadError | undefined;
+  for (const [head, rounds] of named) {
     try {
-      await readHead(head, failures);
+      await readHead(head, rounds);
       finished++;
       unansweredInARow = 0;
     } catch (error) {
       if (!(error instanceof HeadUnreadError)) throw error;
-      log?.("fix-lane.evidence_unreadable", { head_sha: head, check: failures.map(f => f.check).join(", "), reason: error.message });
-      unread.add(head);
+      log?.("fix-lane.evidence_unreadable", { head_sha: head, check: [...new Set(rounds.flat().map(f => f.check))].join(", "), reason: error.message });
       if (!error.gone) {
         lastUnread = error;
         if (++unansweredInARow >= 2) throw error.answer;
       }
     } finally { keep(); }
   }
-  headSources = undefined;
   if (lastUnread && finished === 0) throw lastUnread.answer;
   for (const part of [kept.logs, kept.seams] as Array<Record<string, unknown>>) {
     for (const head of Object.keys(part)) if (!named.has(head)) { delete part[head]; changed = true; }
