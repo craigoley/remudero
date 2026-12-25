@@ -29,7 +29,7 @@ const CRITERIA = [
   { claim: "the ready marker is present", proof: "grep: READY in src/a.ts" },
   { claim: "the new test is present", proof: `grep: ${MARKER} in ${SKETCH}` },
 ];
-const RECORD = `- id: ${TASK}
+const recordOf = (criteria: typeof CRITERIA, files: readonly string[]) => `- id: ${TASK}
   title: Fixture ops implementation
   repo: remudero
   depends_on: []
@@ -37,24 +37,25 @@ const RECORD = `- id: ${TASK}
   priority: 0
   risk: low
   budget_usd: 0.25
-  files: [src/a.ts, ${SKETCH}]
+  files: [${files.join(", ")}]
   design: fixture design narrative
   acceptance:
-${CRITERIA.map(({ claim, proof }) => `    - claim: ${claim}\n      proof: "${proof}"\n`).join("")}`;
+${criteria.map(({ claim, proof }) => `    - claim: ${claim}\n      proof: "${proof}"\n`).join("")}`;
+const RECORD = recordOf(CRITERIA, ["src/a.ts", SKETCH]);
 
 /** The ops catalog's GitHub API: the one record above, on main and in its history. */
-function opsApi() {
+function opsApi(record: string) {
   const base = "repos/fixture-private/ops-17883";
   const hash = (value: string) => createHash("sha1").update(value).digest("hex");
   const [commit, tree, plan] = [hash("commit"), hash("tree"), hash("plan")];
-  const blob = hash(`blob ${Buffer.byteLength(RECORD)}\0${RECORD}`);
+  const blob = hash(`blob ${Buffer.byteLength(record)}\0${record}`);
   const answers: Record<string, unknown> = {
     [base]: { id: 42, full_name: "fixture-private/ops-17883", default_branch: "main" },
     [`${base}/git/ref/heads/main`]: { object: { type: "commit", sha: commit } },
     [`${base}/git/commits/${commit}`]: { sha: commit, tree: { sha: tree } },
     [`${base}/git/trees/${tree}`]: { sha: tree, truncated: false, tree: [{ path: "plan", sha: plan, type: "tree", mode: "040000" }] },
     [`${base}/git/trees/${plan}`]: { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] },
-    [`${base}/git/blobs/${blob}`]: { sha: blob, encoding: "base64", size: Buffer.byteLength(RECORD), content: Buffer.from(RECORD).toString("base64") },
+    [`${base}/git/blobs/${blob}`]: { sha: blob, encoding: "base64", size: Buffer.byteLength(record), content: Buffer.from(record).toString("base64") },
   };
   return async (path: string): Promise<unknown> => {
     if (path.startsWith(`${base}/commits?`)) return [{ sha: commit }];
@@ -95,7 +96,7 @@ function ship(t: TestContext, added: (folder: string) => Record<string, string>)
   return { root, dir: clone.dir, git: (...args) => clone.git(...args), folder, diff: `${clone.git("diff", "origin/main...HEAD")}\n` };
 }
 
-async function review(t: TestContext, shipped: Shipped) {
+async function review(t: TestContext, shipped: Shipped, record = RECORD) {
   const { root } = shipped, head = shipped.git("rev-parse", "HEAD").trim(), prUrl = "https://github.com/fixture/subject/pull/42";
   writeFileSync(join(root, "state", "plan-destination.json"), JSON.stringify({ repository: "fixture-private/ops-17883", kinds: [] }));
   const view = { number: 42, state: "open", merged: false, html_url: prUrl, body: `Remudero-Task: ${TASK}`,
@@ -120,7 +121,7 @@ async function review(t: TestContext, shipped: Shipped) {
     await reviewCommand(host, "42", ["--repo", "subject"], {
       loadConfig: () => ({ root }) as never,
       resolveOwnerRepo: () => ({ owner: "fixture", repo: "controller" }), fetchView: () => view,
-      fetchHead: () => {}, taskLookup: { api: opsApi() },
+      fetchHead: () => {}, taskLookup: { api: opsApi(record) },
       materialize: () => ({ worktreePath: shipped.dir }) as never,
       withMaterialized: async (_path, _repo, body) => body(), buildBaseProof: async () => undefined as never,
       reviewerCodeFreshness: () => ({ status: "unreadable", reason: "fixture has no deployment identity" }),
@@ -186,4 +187,36 @@ test("W1-T17883 criterion 3: invariant:placement-unread-admits-nothing — an un
     git: async () => { throw new Error("no git here"); } });
   assert.deepEqual([[...paths], notes], [[], []]);
   assert.match(canonicalScopeRefusal(TASK, { outcome: "found", files }, diffPaths, false).message, new RegExp(NAME));
+});
+
+/** W1-T19000: a record that names its new test by title alone, so `files:` holds no test path. */
+const TITLE = "the fixture feature answers ready";
+const TITLED = recordOf([CRITERIA[0]!, { claim: "the feature answers ready", proof: `unit test: ${TITLE}` }], ["src/a.ts"]);
+const titledTest = (title: string) => `import { test } from "node:test";\n\ntest("${title}", () => {});\n`;
+
+test("W1-T19000: a new test that declares the title of the task's own proof draws no scope refusal", async t => {
+  const path = "test/feature/names-its-proof.test.ts";
+  const { scope, said } = await review(t, ship(t, () => ({ [path]: titledTest(TITLE) })), TITLED);
+  assert.deepEqual(scope, []);
+  assert.ok(said.includes(`new test admitted by the proof title it declares: ${path}`), said);
+});
+
+test("W1-T19000: a new test file with any other title is still refused", async t => {
+  const { state, scope } = await review(t, ship(t, () => ({
+    "test/feature/names-its-proof.test.ts": titledTest(TITLE),
+    "test/feature/another-title.test.ts": titledTest("something the record never asked for"),
+    "test/feature/title-in-a-comment.test.ts": `// test("${TITLE}", () => {});\n${titledTest("a title only a comment holds")}`,
+    "src/undeclared.ts": titledTest(TITLE),
+  })), TITLED);
+  assert.equal(state, "failure");
+  assert.deepEqual(scope, [`canonical-task-scope-exceeded: ${TASK} changes paths outside its merge-base scope: "src/undeclared.ts", ` +
+    `"test/feature/another-title.test.ts", "test/feature/title-in-a-comment.test.ts". Merge a separate scope amendment before changing those paths.`]);
+});
+
+test("W1-T19000: an existing test that a build edits to hold the proof title is still refused", async t => {
+  const path = "test/existing/base.test.ts";
+  const { state, scope } = await review(t, ship(t, () => ({ [path]: titledTest(TITLE) })), TITLED);
+  assert.equal(state, "failure");
+  assert.equal(scope.length, 1);
+  assert.ok(scope[0]!.includes(`"${path}"`), scope[0]);
 });
