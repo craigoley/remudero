@@ -93,6 +93,7 @@ function readMessages(stream: Duplex, take: (message: Message) => void, fail: (r
         take(JSON.parse(line) as Message);
       }
     } catch (error) {
+      // Carried, not erased: the reason reaches the build's own ledger row, and nothing read so far is relied on.
       return end(`a message could not be read: ${String((error as Error)?.message ?? error)}`);
     }
     if (text.length > MESSAGE_MAX_CHARS) end("a message is too long");

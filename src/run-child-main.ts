@@ -129,6 +129,7 @@ function sharedProbeVerdicts(open: () => Duplex): () => Promise<ProbeVerdictCach
     try {
       return await readSharedProbeVerdicts(open());
     } catch (error) {
+      // Carried, not erased: the reason goes on the build's probe_cache.miss row, and the build probes for itself.
       return createProbeVerdictCache(`the pipe could not be opened: ${String(error)}`);
     }
   };
