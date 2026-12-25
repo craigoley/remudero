@@ -63,10 +63,23 @@ test("W1-T18890 criterion 1: a reported series is not reported again when its fi
 });
 
 test("W1-T18890 criterion 2: a mark the older code left on the first change alone covers the whole series", (t) => {
-  const o = reportedSeries(t);
-  o.setMarks({ [urlOf(1)]: iso(T + 3 * HOUR) });
-  assert.equal(o.pass(T + DAY), 1);
-  for (let n = 1; n <= 3; n++) assert.equal(o.pass(T + 30 * DAY + n * HOUR + 60_000), 1, `after change ${n} is forgotten`);
+  const forgotten = (o: ReturnType<typeof overseer>, from: number): void => {
+    for (let n = from; n <= 5; n++) assert.equal(o.pass(T + 30 * DAY + n * HOUR + 60_000), 1, `after change ${n} is forgotten`);
+  };
+  const early = reportedSeries(t);
+  early.setMarks({ [urlOf(1)]: iso(T + 3 * HOUR) });
+  assert.equal(early.pass(T + DAY), 1);
+  forgotten(early, 1);
+
+  // The first pass of the new code is the very pass that forgets the marked change.
+  const late = reportedSeries(t);
+  late.setMarks({ [urlOf(1)]: iso(T + 3 * HOUR) });
+  forgotten(late, 1);
+
+  // And after days without a pass it forgets the marked change together with the ones that follow it.
+  const away = reportedSeries(t);
+  away.setMarks({ [urlOf(1)]: iso(T + 3 * HOUR) });
+  forgotten(away, 2);
 });
 
 test("W1-T18890 criterion 3: a new series is reported and also when the overseer was away for days", (t) => {
