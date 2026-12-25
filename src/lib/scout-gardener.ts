@@ -537,15 +537,17 @@ export function scoutSymptoms(rows: readonly Record<string, unknown>[], nowMs: n
 /**
  * The steps a queued task, or a task merged in the trailing window, already cites (the backlog gardener's
  * own citation rule), plus the steps a gardener's scorecard prices. A covered symptom is never filed.
+ * W1-T18967: a withdrawn task that names its successor covers its steps for as long as the successor would cover its own.
  */
 export function scoutCoveredSteps(plan: PlanInventory, merged: ReadonlyMap<string, number>, nowMs: number, priced: ReadonlySet<string>): Set<string> {
   const covered = new Set<string>(priced);
   const since = nowMs - SCOUT_MERGED_COVERAGE_MS;
   const openIds = new Set(plan.open.map((o) => o.id));
+  const retired = new Set(plan.all.flatMap((t) => (t.retirement === undefined ? [] : [t.id])));
+  const covers = (id: string): boolean => openIds.has(id) || (merged.get(id) ?? -Infinity) >= since;
   for (const task of plan.all) {
-    const queued = openIds.has(task.id);
-    const at = merged.get(task.id);
-    if (!queued && !(at !== undefined && at >= since)) continue;
+    const next = task.retirement === undefined ? undefined : task.superseded_by;
+    if (!covers(task.id) && !(next !== undefined && !retired.has(next) && covers(next))) continue;
     for (const step of backlogCitedSteps(task)) covered.add(step);
     if (typeof task.origin === "string" && task.origin.startsWith("scout:")) covered.add(task.origin.slice("scout:".length));
   }
