@@ -12,7 +12,7 @@
  *     A tree never observed records nothing; it is never recorded as zero.
  * (2) STORE. One append-only NDJSON file per instance under `estimates/` in the shared ledger directory, so instances
  *     never write the same file. Fix reads the retained file and other readers take a bounded tail. Compaction keeps
- *     the newest samples per class and uses the remaining byte budget for test-file histories.
+ *     the newest samples per class and trims test-file histories well below the compaction trigger.
  * (3) LEARN. The estimate is a decayed, weighted quantile of the class's peaks. The class default is a PRIOR, a
  *     pseudo-sample that never decays: with no samples the estimate IS the default (and says it is unmeasured); as fresh
  *     samples arrive they outweigh it; if samples stop arriving their weight decays and the prior regains its pull. The
@@ -337,13 +337,22 @@ function compactStore(text: string): string {
   ];
   const rows = compactSamples(samples, ESTIMATE_LEARNING.keepPerClass)
     .map((sample) => ({ line: lineOf(sample), testFile: sample.testFile !== undefined }));
-  let bytesLeft = rows.reduce((budget, row) => row.testFile ? budget : budget - Buffer.byteLength(row.line), PEAK_COMPACT_BYTES);
+  // W1-T17795: per-test rows trim below the compaction trigger, so a full store does not rewrite on every new sample.
+  // Rows inside the per-test reader's tail stay even past that lower mark.
+  let total = rows.reduce((sum, row) => row.testFile ? sum : sum + Buffer.byteLength(row.line), 0);
+  let newer = 0;
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
-    if (!row.testFile) continue;
     const bytes = Buffer.byteLength(row.line);
-    if (bytes > bytesLeft) row.line = "";
-    else bytesLeft -= bytes;
+    if (row.testFile) {
+      const keep = total + bytes <= PEAK_COMPACT_BYTES / 2 || newer + bytes <= PEAK_TAIL_BYTES;
+      if (!keep || total + bytes > PEAK_COMPACT_BYTES) {
+        row.line = "";
+        continue;
+      }
+      total += bytes;
+    }
+    newer += bytes;
   }
   return rows.map((row) => row.line).join("");
 }
