@@ -18,7 +18,7 @@ import {
   type DaemonHolderReading, type DaemonMemoryHolder,
 } from "../src/lib/daemon-memory-census.js";
 import {
-  createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, createTextSharing, LEDGER_ROTATION_LOAD_LINES_PER_TURN, ledgerMemoHolders, memoCreationSite,
+  createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, createKeptTexts, LEDGER_ROTATION_LOAD_LINES_PER_TURN, ledgerMemoHolders, memoCreationSite,
 } from "../src/lib/ledger-union.js";
 import { fixedClock } from "../src/lib/clock.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
@@ -119,6 +119,12 @@ test("W1-T9647: a holder the daemon grows appears on the memory row with a non-z
   }
 });
 
+/** What a reader that keeps just these rows takes: the rows, and their texts (W1-T18941). */
+function keptBytes(rows: Array<Record<string, unknown>>): number {
+  const texts = createKeptTexts();
+  return texts.share(rows) + texts.bytes();
+}
+
 test("W1-T9647: rotation memo bytes are accounted when a rotation is kept, on every load path", async () => {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t9647-`));
   try {
@@ -130,7 +136,7 @@ test("W1-T9647: rotation memo bytes are accounted when a rotation is kept, on ev
     const streamed = createLedgerRotationMemo((r) => r, { statKey: () => "fixed" });
     assert.equal(streamed.approxBytes(), 0);
     await streamed.load([entry]);
-    const expected = createTextSharing()(lines.map((line) => JSON.parse(line)));
+    const expected = keptBytes(lines.map((line) => JSON.parse(line)));
     assert.equal(streamed.approxBytes(), expected);
     // A rotation past one slice is measured a slice per turn: the slices sum to the whole.
     const bigLines = Array.from({ length: LEDGER_ROTATION_LOAD_LINES_PER_TURN + 5 }, (_, i) => JSON.stringify({ step: "keep", n: i }));
@@ -138,7 +144,7 @@ test("W1-T9647: rotation memo bytes are accounted when a rotation is kept, on ev
     writeFileSync(bigRotation, bigLines.join("\n") + "\n");
     const sliced = createLedgerRotationMemo((r) => r, { statKey: () => "fixed" });
     await sliced.load([{ path: bigRotation, form: "plain" }]);
-    const whole = createTextSharing()(bigLines.map((line) => JSON.parse(line)));
+    const whole = keptBytes(bigLines.map((line) => JSON.parse(line)));
     assert.equal(sliced.approxBytes(), whole, "a text that both slices hold is counted once");
     // Injected-buffer load measures the same rows the same way.
     const buffered = createLedgerRotationMemo((r) => r, { statKey: () => "fixed", readFile: async () => Buffer.from(lines.join("\n") + "\n") });
@@ -149,7 +155,7 @@ test("W1-T9647: rotation memo bytes are accounted when a rotation is kept, on ev
     const pass = inline.pass({ parseMissing: true });
     pass.rotationRecords(entry, () => ({ rows: [{ a: 1 }, { b: "two" }, { c: 3 }], torn: 0, tornLines: [] }));
     assert.equal(pass.complete(), true);
-    assert.equal(inline.approxBytes(), createTextSharing()([{ a: 1 }, { b: "two" }]));
+    assert.equal(inline.approxBytes(), keptBytes([{ a: 1 }, { b: "two" }]));
     // A durable digest: the rows are measured the same way when they come back from it (W1-T18941).
     const digested = createLedgerRotationMemo((r) => r, { holder: "w1-t9647.digest", durableDigest: { reducerVersion: "1" } });
     await digested.load([entry]);
@@ -167,7 +173,7 @@ test("W1-T9647: rotation memo bytes are accounted when a rotation is kept, on ev
     await bigint.load([entry]);
     assert.equal(bigint.retention().failedArchives, 0);
     assert.equal(bigint.retention().rows, 30);
-    assert.equal(bigint.approxBytes(), 0);
+    assert.ok(bigint.approxBytes() < 200, "no row is counted, only the texts met before the value that has no size");
     const inlineBig = createLedgerRotationMemo((r) => r.map((row) => ({ ...row, big: 2n })), { statKey: () => "fixed" });
     const bigPass = inlineBig.pass({ parseMissing: true });
     bigPass.rotationRecords(entry, () => ({ rows: [{ a: 1 }], torn: 0, tornLines: [] }));

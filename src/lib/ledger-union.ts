@@ -54,33 +54,61 @@ export function approximateMemoBytes(value: unknown): number {
 const OBJECT_HEADER_BYTES = 24, SLOT_BYTES = 8, STRING_HEADER_BYTES = 16;
 const aligned = (bytes: number): number => Math.ceil(bytes / SLOT_BYTES) * SLOT_BYTES;
 
+/** The texts one reader's kept rows hold: {@link createKeptTexts}. */
+export interface KeptTexts {
+  /** Point every text in `rows` at the one already held, in place, and answer what the rows take without their texts. */
+  share: (rows: ReadonlyArray<Record<string, unknown>>) => number;
+  /** What the texts take, with the table that finds them. */
+  bytes: () => number;
+}
+
+/** Every character counts: texts that differ in one place only are common in a ledger, and must not share a place. */
+function textHash(text: string): number {
+  let hash = text.length;
+  for (let at = 0; at < text.length; at++) hash = Math.imul(hash ^ text.charCodeAt(at), 0x01000193);
+  return (hash ^ (hash >>> 15)) >>> 0;
+}
+
 /**
  * W1-T18941: ROWS THAT ARE KEPT HOLD EACH EQUAL TEXT ONCE. `JSON.parse` and a message from a worker thread build a new
  * string for every value, so a history of 90,000 rows held the same step name, commit id and provenance 90,000 times.
- * The returned function points every equal text in `rows` at the first one, in place (a text's value never changes, only
- * where it is stored), and answers what those rows now keep alive in the heap: texts shared earlier count nothing.
- * The pool of texts lives as long as the function does, so a reader drops it when its load ends. A BigInt, which no
- * digest can store, is refused as `JSON.stringify` refuses it.
+ * A reader keeps its texts as long as its rows: a row that arrives later finds the text an older row holds, and an
+ * archive that leaves takes only its rows' own bytes off the count, since its texts stay here for the rows that share
+ * them ({@link keptTextsAreStale} says when to start again). The table is an array and a list of 4-byte places,
+ * about 18 bytes a text where a Map takes 28 to 56. A frozen row is left as it is. A BigInt, which no digest can store,
+ * is refused as `JSON.stringify` refuses it.
  */
-export function createTextSharing(): (rows: ReadonlyArray<Record<string, unknown>>) => number {
-  const texts = new Map<string, string>();
-  let bytes = 0;
+export function createKeptTexts(): KeptTexts {
+  const texts: string[] = [];
+  let places = new Int32Array(0);
+  let textBytes = 0, bytes = 0;
+  const placeOf = (text: string): number => {
+    let place = textHash(text) & (places.length - 1);
+    for (let at = places[place]; at !== 0 && texts[at - 1] !== text; at = places[place]) place = (place + 1) & (places.length - 1);
+    return place;
+  };
+  const held = (text: string): string => {
+    if (texts.length * 4 >= places.length * 3) {
+      places = new Int32Array(Math.max(16, places.length * 2));
+      texts.forEach((known, at) => { places[placeOf(known)] = at + 1; });
+    }
+    const place = placeOf(text);
+    if (places[place] !== 0) return texts[places[place] - 1];
+    places[place] = texts.push(text);
+    textBytes += STRING_HEADER_BYTES + aligned(/[\u0100-\uffff]/.test(text) ? text.length * 2 : text.length);
+    return text;
+  };
   const shared = (value: unknown): unknown => {
-    if (typeof value === "string") {
-      const first = texts.get(value);
-      if (first !== undefined) return first;
-      texts.set(value, value);
-      bytes += STRING_HEADER_BYTES + aligned(/[\u0100-\uffff]/.test(value) ? value.length * 2 : value.length);
-    } else if (typeof value === "bigint") {
-      throw new TypeError("a kept ledger row holds a BigInt, which JSON cannot store");
-    } else if (typeof value === "number") {
+    if (typeof value === "string") return held(value);
+    if (typeof value === "bigint") throw new TypeError("a kept ledger row holds a BigInt, which JSON cannot store");
+    if (typeof value === "number") {
       if (!Number.isInteger(value) || Math.abs(value) > 0x3fffffff) bytes += STRING_HEADER_BYTES;
     } else if (Array.isArray(value)) {
       bytes += 2 * OBJECT_HEADER_BYTES + value.length * SLOT_BYTES;
       const open = !Object.isFrozen(value);
       for (let at = 0; at < value.length; at++) {
-        const held = shared(value[at]);
-        if (open) value[at] = held;
+        const item = shared(value[at]);
+        if (open) value[at] = item;
       }
     } else if (value !== null && typeof value === "object") {
       const fields = value as Record<string, unknown>;
@@ -88,18 +116,25 @@ export function createTextSharing(): (rows: ReadonlyArray<Record<string, unknown
       bytes += OBJECT_HEADER_BYTES;
       for (const name of Object.keys(fields)) {
         bytes += SLOT_BYTES;
-        const held = shared(fields[name]);
-        if (open) fields[name] = held;
+        const item = shared(fields[name]);
+        if (open) fields[name] = item;
       }
     }
     return value;
   };
-  return (rows) => {
-    bytes = rows.length * SLOT_BYTES;
-    for (const row of rows) shared(row);
-    return bytes;
+  return {
+    share: (rows) => {
+      bytes = rows.length * SLOT_BYTES;
+      for (const row of rows) shared(row);
+      return bytes;
+    },
+    bytes: () => textBytes + texts.length * SLOT_BYTES + places.byteLength,
   };
 }
+
+/** Whether a reader's {@link KeptTexts} may hold too many texts no row uses any more: the rows that left since it was
+ *  started are over half of those still kept. Starting again walks every kept row, so it waits for that. */
+const keptTextsAreStale = (left: number, kept: number): boolean => left * 2 > kept;
 
 /** Account at insertion/replacement/deletion, so the heartbeat never walks retained history. */
 export function createSizedMemo<K, V>(measure: (key: K, value: V) => MemoSize = (key, value) =>
@@ -1684,8 +1719,8 @@ export interface LedgerRotationMemo {
   /** W1-T9710: the rows kept for `path` while it is still keyed `key`, so a load can seed another reader. */
   kept: (path: string, key: string) => LedgerRotationRecords | undefined;
   size: () => number;
-  /** W1-T9647: what the retained rows keep alive in the heap, accounted when each rotation is kept (W1-T18941: by
-   *  {@link createTextSharing}, a slice per turn), so the daemon's memory row never walks it. */
+  /** W1-T9647: what the retained rows and their {@link KeptTexts} take, accounted when each rotation is kept, a slice
+   *  per turn, so the daemon's memory row never walks it. */
   approxBytes: () => number;
   /** The JSON text, unpacked, of every digest this memo's loads read or wrote. */
   digestBytes: () => number;
@@ -1998,11 +2033,13 @@ export function createLedgerRotationMemo(
       }
     }
   };
-  /** {@link createTextSharing} over the kept rows, or undefined for rows it refuses (a BigInt): such a rotation stays
+  let texts = createKeptTexts(), leftRows = 0;
+  let renewing: Promise<void> | undefined;
+  /** {@link KeptTexts.share} over the kept rows, or undefined for rows it refuses (a BigInt): such a rotation stays
    *  kept and is reported unsized, never failed. */
-  const sharedBytes = (rows: ReadonlyArray<Record<string, unknown>>, share: ReturnType<typeof createTextSharing>): number | undefined => {
+  const sharedBytes = (rows: ReadonlyArray<Record<string, unknown>>): number | undefined => {
     try {
-      return share(rows);
+      return texts.share(rows);
     } catch {
       // deliberate: the only throw is the BigInt refusal; undefined is the caller's `unsized`.
       return undefined;
@@ -2010,11 +2047,11 @@ export function createLedgerRotationMemo(
   };
   /** {@link sharedBytes} a slice per turn, like the load that kept them. Its yields are its
    *  own, never `io.yieldTurn`: that seam counts the load's parse slices (test/ledger-rotation-memo.test.ts). */
-  const shareRows = async (rows: ReadonlyArray<Record<string, unknown>>, share: ReturnType<typeof createTextSharing>): Promise<number | undefined> => {
+  const shareRows = async (rows: ReadonlyArray<Record<string, unknown>>): Promise<number | undefined> => {
     let bytes = 0;
     for (let at = 0; at < rows.length; at += LEDGER_ROTATION_LOAD_LINES_PER_TURN) {
       if (at > 0) await new Promise<void>((resolve) => setImmediate(resolve));
-      const slice = sharedBytes(rows.slice(at, at + LEDGER_ROTATION_LOAD_LINES_PER_TURN), share);
+      const slice = sharedBytes(rows.slice(at, at + LEDGER_ROTATION_LOAD_LINES_PER_TURN));
       if (slice === undefined) return undefined;
       bytes += slice;
     }
@@ -2035,7 +2072,30 @@ export function createLedgerRotationMemo(
     }
   };
 
-  const loadOne = async (entry: LedgerCorpusEntry, share: ReturnType<typeof createTextSharing>): Promise<void> => {
+  const keptRows = (): number => [...memo.values()].reduce((sum, entry) => sum + (entry.read?.rows.length ?? 0), 0);
+  /** Start the texts again from the rows still kept, a slice per turn. No load is running, and one that arrives waits. */
+  const renewTexts = async (): Promise<void> => {
+    texts = createKeptTexts();
+    leftRows = 0;
+    for (const entry of [...memo.values()]) {
+      if (!entry.read) continue;
+      entry.bytes = await shareRows(entry.read.rows);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+
+  /** The same for a reader that parses inline: its pass has just read an archive on this turn. */
+  const renewTextsNow = (): void => {
+    texts = createKeptTexts();
+    leftRows = 0;
+    for (const entry of memo.values()) if (entry.read) entry.bytes = sharedBytes(entry.read.rows);
+  };
+  const keep = (path: string, entry: MemoEntry): void => {
+    leftRows += memo.get(path)?.read?.rows.length ?? 0;
+    memo.set(path, entry);
+  };
+
+  const loadOne = async (entry: LedgerCorpusEntry): Promise<void> => {
     let key = "";
     try {
       key = statKey(entry.path);
@@ -2043,7 +2103,7 @@ export function createLedgerRotationMemo(
         const digest = await readDigest(entry, key);
         if (digest) {
           digestBytes += digest.bytes;
-          memo.set(entry.path, { key, read: digest.read, bytes: await shareRows(digest.read.rows, share) });
+          keep(entry.path, { key, read: digest.read, bytes: await shareRows(digest.read.rows) });
           return;
         }
         digestMisses++;
@@ -2108,14 +2168,14 @@ export function createLedgerRotationMemo(
       }
       const read = { rows, torn, tornLines };
       const kept: MemoEntry = { key, read };
-      memo.set(entry.path, kept);
-      kept.bytes = await shareRows(rows, share);
+      keep(entry.path, kept);
+      kept.bytes = await shareRows(rows);
       if (kept.bytes === undefined) outcome("unsized");
       if (io.durableDigest) digestBytes += await writeDigest(entry, key, read) ?? 0;
     } catch {
       // deliberate: a failed load leaves a keyed marker, so the next pass parses this rotation inline and a
       // corrupt archive still lands in the union's `unread` exactly as it would without a memo.
-      memo.set(entry.path, { key });
+      keep(entry.path, { key });
     }
   };
 
@@ -2127,7 +2187,7 @@ export function createLedgerRotationMemo(
       return entry?.key === key ? entry.read : undefined;
     },
     approxBytes: () => {
-      let bytes = 0;
+      let bytes = texts.bytes();
       for (const entry of memo.values()) bytes += entry.bytes ?? 0;
       return bytes;
     },
@@ -2174,9 +2234,12 @@ export function createLedgerRotationMemo(
         for (const entry of entries) digestStateDirs.add(dirname(entry.path));
         for (const stateDir of digestStateDirs) await pruneDigests(stateDir);
       }
-      const share = createTextSharing();
+      if (renewing === undefined && loading.size === 0 && keptTextsAreStale(leftRows, keptRows())) {
+        renewing = renewTexts().finally(() => { renewing = undefined; });
+      }
+      await renewing;
       for (const entry of entries) {
-        const pending = loading.get(entry.path) ?? loadOne(entry, share).finally(() => loading.delete(entry.path));
+        const pending = loading.get(entry.path) ?? loadOne(entry).finally(() => loading.delete(entry.path));
         loading.set(entry.path, pending);
         await pending;
       }
@@ -2203,8 +2266,8 @@ export function createLedgerRotationMemo(
         }
         const parsed = parse();
         const rows = reduce(parsed.rows);
-        const fresh = { key, read: { rows, torn: parsed.torn, tornLines: parsed.tornLines }, bytes: sharedBytes(rows, createTextSharing()) };
-        memo.set(entry.path, fresh);
+        const fresh = { key, read: { rows, torn: parsed.torn, tornLines: parsed.tornLines }, bytes: sharedBytes(rows) };
+        keep(entry.path, fresh);
         touched.set(entry.path, fresh);
         return fresh.read;
       };
@@ -2217,7 +2280,9 @@ export function createLedgerRotationMemo(
               const listed = new Set(retain);
               for (const [path, entry] of memo) if (!touched.has(path) && listed.has(path)) touched.set(path, entry);
             }
+            for (const [path, entry] of memo) if (touched.get(path) !== entry) leftRows += entry.read?.rows.length ?? 0;
             memo = touched;
+            if (loading.size === 0 && renewing === undefined && (memo.size === 0 || (passOpts.parseMissing && keptTextsAreStale(leftRows, keptRows())))) renewTextsNow();
           }
           return missing.length === 0;
         },
@@ -2697,13 +2762,16 @@ interface IncrementalUnionState {
   last?: { signature: string; result: LedgerUnionRecordRead; extraSizes: MemoSize[];
     archives: string;
     liveCommitted: boolean };
+  /** W1-T18941: the texts of every row above, and how many rows left since they were started. */
+  texts: KeptTexts;
+  leftRows: number;
   /** Rotation path to the strict stat key at which this reader last hashed its bytes and found them unchanged. */
   verified?: Map<string, string>;
 }
 
 /** Share and size only newly parsed/projected rows (W1-T18941), so an ignored append adds zero. */
-function incrementalReadSize(read: LedgerRotationRecords, share: ReturnType<typeof createTextSharing>): MemoSize {
-  return { entries: read.rows.length, approx_bytes: share(read.rows) +
+function incrementalReadSize(read: LedgerRotationRecords, texts: KeptTexts): MemoSize {
+  return { entries: read.rows.length, approx_bytes: texts.share(read.rows) +
     read.tornLines.reduce((sum, line) => sum + STRING_HEADER_BYTES + aligned(line.length), 0) };
 }
 
@@ -2748,7 +2816,7 @@ export function createIncrementalLedgerUnion(
   const seeds = new Map<string, { key: string; read: LedgerRotationRecords }>();
   const states = createSizedMemo<string, IncrementalUnionState>((key, state) => {
     let entries = 0;
-    let approx_bytes = Buffer.byteLength(key);
+    let approx_bytes = Buffer.byteLength(key) + state.texts.bytes();
     for (const [path, part] of state.rotations) {
       entries += part.size.entries;
       approx_bytes += part.size.approx_bytes + Buffer.byteLength(path) + Buffer.byteLength(part.key);
@@ -2783,7 +2851,7 @@ export function createIncrementalLedgerUnion(
     // `stepMatches` still decides. A line not framed as `{...}` is parsed too, so `torn` matches a whole read.
     const candidate = new RegExp([...steps.map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "^[^{]", "[^}]$"].join("|"));
     const stateKey = JSON.stringify([stateDir, steps, refuseIncomplete === true, requireArchives === true, rotationWindowMs ?? null, minRotations ?? null]);
-    const state: IncrementalUnionState = states.get(stateKey) ?? { rotations: new Map() };
+    const state: IncrementalUnionState = states.get(stateKey) ?? { rotations: new Map(), texts: createKeptTexts(), leftRows: 0 };
     const finish = (result: LedgerUnionRecordRead): LedgerUnionRecordRead => {
       if (result.ok && opts.verifyRotationContents) {
         // Check the source bytes after cache lookup. A successful read can still return corrupt gzip.
@@ -2811,17 +2879,26 @@ export function createIncrementalLedgerUnion(
       if (result.ok && state.rotations.size === result.archiveCount) onKeptRotations?.(state.rotations);
       return result;
     };
-    const pendingSizes: Array<() => void> = [];
-    const share = createTextSharing();
+    const pendingSizes: Array<{ lastOnly: boolean; measure: () => void }> = [];
     const extraSizes: MemoSize[] = [];
     const partSize = (read: LedgerRotationRecords, prior?: MemoSize, lastOnly = false): MemoSize => {
       const size = { entries: prior?.entries ?? 0, approx_bytes: prior?.approx_bytes ?? 0 };
-      pendingSizes.push(() => {
+      pendingSizes.push({ lastOnly, measure: () => {
         if (lastOnly && !state.last) return;
-        const added = incrementalReadSize(read, share);
+        const added = incrementalReadSize(read, state.texts);
         size.entries += added.entries; size.approx_bytes += added.approx_bytes;
-      });
+      } });
       return size;
+    };
+    const measureSizes = (): void => {
+      const parts: IncrementalReadPart[] = [...state.rotations.values(), ...(state.live ? [state.live] : [])];
+      const renew = keptTextsAreStale(state.leftRows, parts.reduce((sum, part) => sum + part.read.rows.length, 0));
+      if (renew) {
+        state.texts = createKeptTexts();
+        state.leftRows = 0;
+        for (const part of parts) part.size = incrementalReadSize(part.read, state.texts);
+      }
+      for (const { lastOnly, measure } of pendingSizes) if (lastOnly || !renew) measure();
     };
 
     let directoryUnread = false;
@@ -2852,7 +2929,10 @@ export function createIncrementalLedgerUnion(
     const cacheable = !(refuseIncomplete && directoryUnread) && liveKey !== undefined &&
       (!opts.strictFileIdentity || keys.size === rotations.length);
     if (cacheable && state.last?.signature === signature) return finish(state.last.result);
-    if (liveKey === "absent") state.live = undefined;
+    if (liveKey === "absent") {
+      state.leftRows += state.live?.read.rows.length ?? 0;
+      state.live = undefined;
+    }
 
     const reduce = (rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> => {
       pass.parsedLines += rows.length;
@@ -2915,6 +2995,7 @@ export function createIncrementalLedgerUnion(
         start = 0;
         buf = readRange(path, 0, stat.size);
       }
+      if (base === undefined) state.leftRows += previous?.read.rows.length ?? 0;
       const body = base ? buf.subarray(base.anchor.length) : buf;
       const complete = body.subarray(0, body.lastIndexOf(0x0a) + 1);
       const added = scan(complete);
@@ -2946,7 +3027,7 @@ export function createIncrementalLedgerUnion(
       }
       if ("read" in liveAhead && liveDelta !== undefined && !liveDelta.rescanned && liveDelta.added === 0 && liveDelta.fragment === 0) {
         state.last = { ...prior, signature };
-        for (const measure of pendingSizes) measure();
+        measureSizes();
         return finish(prior.result);
       }
     }
@@ -2974,13 +3055,14 @@ export function createIncrementalLedgerUnion(
     // W1-T13185: a caller that judges what each torn line could have been reads them here, with no second read.
     Object.defineProperty(result, "tornLines", { value: tornLines, enumerable: false });
     Object.freeze(result.rows);
+    for (const [path, part] of state.rotations) if (kept.get(path) !== part) state.leftRows += part.read.rows.length;
     state.rotations = kept;
     state.last = cacheable && result.unread.length === 0
       ? { signature, result, extraSizes, archives, liveCommitted: liveInResult && liveDelta?.fragment === 0 }
       : undefined;
     // Outside the union's read catches, just as the old set-time measurement was: a size error must
     // not turn a successful read into an unread archive. Only new parts/tails are visited here.
-    for (const measure of pendingSizes) measure();
+    measureSizes();
     states.set(stateKey, state);
     return finish(result);
   };

@@ -1,11 +1,13 @@
 // OBSERVED on the core daemon, 2026-12-25: 698 MiB of a 1,615 MiB heap sample was data received from its own worker
 // threads, mostly kept ledger rows. Every message, like every JSON.parse, builds a new string for each equal text.
 import assert from "node:assert/strict";
+import { appendFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import {
-  createIncrementalLedgerUnion, createLedgerRotationMemo, createTextSharing, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync,
+  createIncrementalLedgerUnion, createKeptTexts, createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync,
 } from "#src/lib/ledger-union.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
@@ -84,14 +86,126 @@ for (const [name, load] of Object.entries(readers)) {
   });
 }
 
-test("W1-T18941: sharing changes no value, leaves a frozen row as it is, and counts only what is new", () => {
-  const share = createTextSharing();
+/** One text of 1 MiB, written anew for each row that holds it, so a second copy cannot hide in the measurement. */
+const LONG = MIB;
+const longRow = (n: number, text = "long "): Record<string, unknown> => ({ ...row(n), detail: text.repeat(LONG / text.length) });
+const at = (day: number, rows: Array<Record<string, unknown>>) => ({ at: `2026-10-0${day}T00:00:00.000Z`, rows, gz: true });
+const memoOver = () => createLedgerRotationMemo((rows) => rows, { holder: "text-sharing-late", durableDigest: { reducerVersion: "1" } });
+const incrementalOver = () => createIncrementalLedgerUnion({ holder: "text-sharing-late-incremental", reducerVersion: "1" });
+
+test("W1-T18941 criterion 1: a row that is appended later finds the text an older row holds (incremental union)", async (t) => {
+  const { dir, path } = writeLedger([row(1)], { scope: t, rotations: [at(2, [longRow(0)])] });
+  const read = incrementalOver();
+  read(dir, { step: "verdict" });
+  const append = (n: number): void => {
+    appendFileSync(path, `${JSON.stringify(longRow(n))}\n`);
+    const { rows } = read(dir, { step: "verdict" });
+    assert.deepEqual(rows.at(-1), longRow(n));
+    assert.equal(rows.length, n + 1);
+  };
+  append(2); // V8 keeps the last line a pattern was tried on, so the measurement starts with one already kept
+  const before = await heapUsed();
+  for (let n = 3; n < 6; n++) append(n);
+  const held = (await heapUsed()) - before;
+  assert.ok(held < LONG / 2, `${(held / MIB).toFixed(1)} MiB held for three more rows with a text that was already held`);
+  assert.equal(read(dir, { step: "verdict" }).rows.length, 6); // held to here
+});
+
+test("W1-T18941 criterion 1: an archive that is loaded later finds the text an older archive holds (rotation memo)", async (t) => {
+  const { dir } = writeLedger([row(9)], { scope: t, rotations: [at(2, [longRow(0)]), at(3, [longRow(1)]), at(4, [longRow(2)])] });
+  const archives = [2, 3, 4].map((day) => ({ path: join(dir, `ledger.2026-10-0${day}T00-00-00-000Z.ndjson.gz`), form: "gzip" as const }));
+  const memo = memoOver();
+  await memo.load(archives.slice(0, 1));
+  const before = await heapUsed();
+  await memo.load(archives.slice(1, 2));
+  await memo.load(archives.slice(2));
+  const held = (await heapUsed()) - before;
+  assert.equal(memo.retention().rows, 3);
+  assert.ok(held < LONG / 2, `${(held / MIB).toFixed(1)} MiB held for two more rows with a text that was already held`);
+});
+
+test("W1-T18941 criterion 3: a text stays counted while a kept row holds it, and not after its last row left (rotation memo)", async (t) => {
+  const others = Array.from({ length: 3 }, (_, n) => row(100 + n));
+  const { dir } = writeLedger([row(9)], { scope: t, rotations: [at(2, [longRow(0)]), at(3, [longRow(1), ...others]), at(4, [row(2)]), at(5, [row(3)])] });
+  const archives = [2, 3, 4, 5].map((day) => ({ path: join(dir, `ledger.2026-10-0${day}T00-00-00-000Z.ndjson.gz`), form: "gzip" as const }));
+  const memo = memoOver();
+  /** A pass that reaches only these archives: the others leave the memo. */
+  const reach = (reached: typeof archives): void => {
+    const pass = memo.pass();
+    for (const entry of reached) pass.rotationRecords(entry, () => assert.fail("a kept archive is not read again"));
+    assert.equal(pass.complete(), true);
+  };
+  await memo.load(archives);
+  const all = memo.approxBytes();
+  assert.ok(all > LONG && all < 1.5 * LONG, `told ${all}`);
+  reach(archives.slice(1));
+  assert.ok(memo.approxBytes() > LONG && memo.approxBytes() < all, "the archive that left takes its rows off, not the text another row holds");
+  reach(archives.slice(2));
+  await memo.load([]);
+  assert.ok(memo.approxBytes() < LONG / 100, `told ${memo.approxBytes()} for two short rows`);
+  assert.equal(memo.retention().rows, 2);
+  reach([]);
+  assert.equal(memo.approxBytes(), 0);
+});
+
+test("W1-T18941 criterion 3: a reader that parses inline drops the texts of the archives that left", (t) => {
+  const { dir } = writeLedger([row(9)], { scope: t });
+  const archive = (day: number, rows: Array<Record<string, unknown>>) => {
+    const path = join(dir, `ledger.2026-10-0${day}T00-00-00-000Z.ndjson`);
+    writeFileSync(path, "");
+    return { entry: { path, form: "plain" as const }, rows };
+  };
+  const long = archive(2, [longRow(0)]), short = archive(3, [row(1)]);
+  const memo = createLedgerRotationMemo((rows) => rows, { holder: "text-sharing-inline" });
+  const reach = (reached: Array<typeof long>): void => {
+    const pass = memo.pass({ parseMissing: true });
+    for (const { entry, rows } of reached) pass.rotationRecords(entry, () => ({ rows, torn: 0, tornLines: [] }));
+    assert.equal(pass.complete(), true);
+  };
+  reach([long, short]);
+  assert.ok(memo.approxBytes() > LONG);
+  reach([short]);
+  assert.ok(memo.approxBytes() > 0 && memo.approxBytes() < LONG / 100, `told ${memo.approxBytes()} for one short row`);
+});
+
+test("W1-T18941 criterion 3: a text stays counted while a kept row holds it, and not after its last row left (incremental union)", (t) => {
+  const { dir, path } = writeLedger([longRow(5), row(6), row(7), row(8)], { scope: t, rotations: [at(2, [longRow(0)]), at(3, [row(1)])] });
+  const read = incrementalOver();
+  const told = (): number => (read(dir, { step: "verdict" }), read.size().approx_bytes);
+  const all = told();
+  assert.ok(all > LONG && all < 1.5 * LONG, `told ${all}`);
+  rmSync(join(dir, "ledger.2026-10-02T00-00-00-000Z.ndjson.gz"));
+  const left = told();
+  assert.ok(left > LONG && left < all, `told ${left} once one of two rows with the text left`);
+  writeFileSync(path, `${JSON.stringify(row(9))}\n`);
+  assert.ok(told() < LONG / 100, "the last row with the text left");
+  rmSync(path);
+  assert.ok(told() < LONG / 100);
+  assert.equal(read(dir, { step: "verdict" }).rows.length, 1);
+});
+
+test("W1-T18941: sharing changes no value, leaves a frozen row as it is, and counts a text once", () => {
+  const texts = createKeptTexts();
   const rows = () => [{ a: "one text", b: ["one text", null, true, 1.5, 7], c: { d: "wörld 🙂" } }, Object.freeze({ a: "one text", e: undefined })];
   const kept = rows();
-  const first = share(kept);
+  const first = texts.share(kept), held = texts.bytes();
   assert.deepEqual(kept, rows());
-  const again = share(rows());
-  assert.ok(again > 0 && again < first, "texts that are already held count nothing the second time");
-  assert.equal(share([]), 0);
-  assert.throws(() => share([{ n: 1n }]), /BigInt/);
+  assert.equal(texts.share(rows()), first, "the rows' own bytes are the same each time");
+  assert.equal(texts.bytes(), held, "texts that are already held count nothing the second time");
+  assert.equal(texts.share([]), 0);
+  assert.throws(() => texts.share([{ n: 1n }]), /BigInt/);
+});
+
+test("W1-T18941: long texts that differ in one place only stay apart", () => {
+  const texts = createKeptTexts();
+  const base = "x".repeat(6400);
+  const near = Array.from({ length: 200 }, (_, n) => ({ a: `${base.slice(0, 32 + n)}y${base.slice(33 + n)}`, b: `text ${n}` }));
+  const kept = structuredClone(near);
+  texts.share(kept);
+  assert.deepEqual(kept, near);
+  const held = texts.bytes();
+  const again = structuredClone(near);
+  texts.share(again);
+  assert.deepEqual(again, near);
+  assert.equal(texts.bytes(), held);
 });
