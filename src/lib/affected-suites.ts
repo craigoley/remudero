@@ -1672,7 +1672,6 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     suitePath("test/serve-starts-its-workers-from-current-worker-bundles.test.ts"),
     // W1-T18961: missed again; the census reads every tracked src/**/*.ts, so any src change selects it.
     "scripts/write-only-ledger-step-baseline.json",
-    suitePath("test/ci/suites/a-spawner-reaps-the-static-record-of-its-own-exited-writer.test.ts"),
   ];
   if (input.files.has(envNames) && (changedSrcTypeScript || files.some((f) => envNamesEdges.includes(f)))) {
     pathReaders.push(envNames);

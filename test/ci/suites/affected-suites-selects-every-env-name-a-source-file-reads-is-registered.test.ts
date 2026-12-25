@@ -3,6 +3,9 @@ import { test } from "node:test";
 import { selectAffectedSuites } from "#src/lib/affected-suites.js";
 
 const suite = "test/every-env-name-a-source-file-reads-is-registered.test.ts";
+// This suite came with a pull request that has not merged, so no rule can name it: every hard-coded path must
+// resolve at head (W1-T9869). Its recorded diff is covered by the source files that changed with it.
+const suiteNotOnMain = "test/ci/suites/a-spawner-reaps-the-static-record-of-its-own-exited-writer.test.ts";
 const recordedDiffs = [
   [
     "src/lib/board-worker.ts",
@@ -19,7 +22,7 @@ const recordedDiffs = [
     "src/lib/commit-message.ts",
     "src/lib/test-slot.ts",
     "src/lib/typecheck-run.ts",
-    "test/ci/suites/a-spawner-reaps-the-static-record-of-its-own-exited-writer.test.ts",
+    suiteNotOnMain,
   ],
 ];
 
@@ -30,7 +33,7 @@ function select(changed: string[], extra: Array<[string, string]> = [], more: ob
 }
 
 test("W1-T18961: the selector structurally covers every recorded edge", () => {
-  const paths = [...new Set(recordedDiffs.flat())];
+  const paths = [...new Set(recordedDiffs.flat())].filter((path) => path !== suiteNotOnMain);
   for (const changed of [...recordedDiffs, ...paths.map((path) => [path])]) {
     const selection = select(changed);
     assert.equal(selection.fullRun, false, changed.join(", "));
