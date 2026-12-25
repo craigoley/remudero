@@ -300,8 +300,9 @@ function signalEnded(): WorkerResult {
 }
 
 /** `rmd review` on this checkout, offline (a gh shim answers every GitHub call), with the real claim post and the real
- *  runReview. The reviewer streams one event, deletes its checkout and runs until it is stopped. Returns the ledger rows. */
-async function reviewThroughTheCommand(): Promise<Record<string, unknown>[]> {
+ *  runReview. The reviewer streams one event, deletes its checkout and runs until it is stopped. Returns the ledger rows.
+ *  `claimedBy`: the run that already holds this head's claim, on GitHub and in the ledger. */
+async function reviewThroughTheCommand(claimedBy?: string): Promise<Record<string, unknown>[]> {
   const root = mkdtempSync(join(tmpdir(), "rmd-w1-t14872-review-"));
   const binDir = mkdtempSync(join(tmpdir(), "rmd-w1-t14872-bin-"));
   const env = { PATH: process.env.PATH, claude: process.env[CLAUDE_BIN_ENV_OVERRIDE], token: process.env.CLAUDE_CODE_OAUTH_TOKEN };
@@ -309,7 +310,8 @@ async function reviewThroughTheCommand(): Promise<Record<string, unknown>[]> {
     head: { ref: "codex/heartbeat-review", sha: E2E_HEAD } };
   const shim = ghShim([
     { when: "/statuses?", stdout: "[[]]" },
-    { when: "/commits/", stdout: '{"statuses":[]}' },
+    { when: "/commits/", stdout: JSON.stringify({ statuses: claimedBy === undefined ? [] : [{ context: REVIEW_CONTEXT, state: "pending",
+      created_at: ago(1), description: `remudero-review: review in progress (owned by run ${claimedBy})` }] }) },
     { when: "/pulls/", stdout: JSON.stringify(pull) },
     { when: "pr view", stdout: '{"state":"OPEN"}' },
     { when: "pr diff", stdout: "diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1 @@\n-a\n+b\n" },
@@ -402,4 +404,21 @@ test("W1-T14872 a vanished reviewer checkout writes a terminal row", async (t) =
   });
   assert.equal(next.posted, true, next.reason);
   assert.match(posts.at(-1) ?? "", new RegExp(`took over run ${runId}: reviewer checkout vanished`));
+});
+
+test("W1-T18807 criterion 1: a review that runs under its daemon's claim beats as one that holds its own", async () => {
+  const daemonRun = "DAEMON-1798146674647-7";
+  const rows = await reviewThroughTheCommand(daemonRun);
+  assert.equal(rows.some((row) => row.step === "review.pending_posted"), false, "setup: the daemon's claim stands, so this review posts none");
+  const beats = rows.filter((row) => row.step === REVIEW_HEARTBEAT_STEP);
+  assert.deepEqual([...new Set(beats.map((row) => row.phase))].slice(0, 2), ["materialize", "claimed"]);
+  assert.ok(beats.some((row) => row.phase === "judge"), "the judge beats");
+  assert.ok(beats.every((row) => row.run_id !== daemonRun && row.head_sha === E2E_HEAD && row.pr_number === E2E_PR),
+    `each beat names the review's own run and its head: ${JSON.stringify(beats)}`);
+});
+
+test("W1-T18807 criterion 3: a review that stands down for another reviewer's claim writes no beat", async () => {
+  const rows = await reviewThroughTheCommand(`review-PR${E2E_PR}-1798154848091`);
+  assert.equal(rows.some((row) => row.step === REVIEW_HEARTBEAT_STEP), false);
+  assert.ok(rows.some((row) => row.step === "review.stood_down"), rows.map((row) => row.step).join(","));
 });
