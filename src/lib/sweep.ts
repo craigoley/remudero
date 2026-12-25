@@ -39345,6 +39345,16 @@ function nameLightPassWaits(deps: SweepDeps, prNumber: number, note: LightPassPr
 const unadoptedPostedReviews = new Map<string, { reading: string; headSha: string; reasons: Set<string> }>();
 const postedReviewReading = (pr: OpenPrView): string => [pr.headSha, pr.reviewInputDigest, pr.reviewState, pr.lastActivityAt].join("|");
 
+/** W1-T18344: what rows that landed during the evidence read leave this pass to do. A verdict settles the input and a
+ *  claim is another review's to finish; a cannot-evaluate hold judged nothing, so the head keeps its review (undefined). */
+function arrivedReviewRowStandDown(arrived: ReadonlyArray<Record<string, unknown>>): string | undefined {
+  const held = (row: Record<string, unknown>) => (row.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true;
+  const verdict = arrived.findLast((row) => !held(row) && reviewPostOutcome(row) === "delivered");
+  if (verdict !== undefined) return `the exact-input ${verdict.state} verdict was recorded during the evidence read`;
+  const newest = arrived.at(-1)!;
+  return held(newest) ? undefined : `review run ${newest.run_id} claimed this exact input during the evidence read`;
+}
+
 /** W1-T12159, W1-T17913: records the verdict already posted on GitHub for this exact head and input, which runs no
  *  reviewer. Returns what it did, or undefined when the head still needs the fleet's own review. */
 async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostGap: boolean, deps: SweepDeps,
@@ -39362,7 +39372,8 @@ async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostG
     let rejection: string | undefined;
     const record = await deps.readReviewEvidenceRecord(pr, undefined, (reason) => { rejection = reason; });
     // Check for a local verdict before appending: a review may have settled during the GitHub read.
-    if (postedRowsForInput(pr, readLedger()).length > 0) return "a review row for the exact input arrived during the evidence read";
+    const arrived = postedRowsForInput(pr, readLedger());
+    if (arrived.length > 0) return arrivedReviewRowStandDown(arrived);
     if (record === undefined) {
       const known = unadoptedPostedReviews.get(memoryKey);
       const reasons = known?.headSha === pr.headSha ? known.reasons : new Set<string>();
