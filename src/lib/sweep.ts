@@ -33402,7 +33402,9 @@ async function runSweepPinned(
         authorWait: { ms: Math.min(sloContext.deadlineMs ?? 0, HELD_ESCALATION_SLO_MS), writtenByPerson: async () => {
           if (!deps.readPlanRepairFacts) return false;
           try {
-            const read = planRoundFacts.get(pr.prNumber) ?? await deps.readPlanRepairFacts(pr);
+            // A pass that read only the gate's hand-off log for this filing kept facts that name no author.
+            const cached = planRoundFacts.get(pr.prNumber);
+            const read = cached?.authorLogin !== undefined ? cached : { ...cached, ...await deps.readPlanRepairFacts(pr) };
             planRoundFacts.set(pr.prNumber, read);
             return read.authorLogin !== undefined && !isFleetAppAuthor(read.authorLogin);
           } catch (error) {

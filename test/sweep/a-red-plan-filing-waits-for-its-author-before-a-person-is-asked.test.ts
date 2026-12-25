@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { ParkedPrHost } from "#src/lib/parked-pr-remedy.js";
-import { DEFAULT_SWEEP_POLICY, HELD_ESCALATION_SLO_MS, runSweep, type OpenPrView, type PlanRepairFacts, type SweepDeps } from "#src/lib/sweep.js";
+import { buildSweepEffects, DEFAULT_SWEEP_POLICY, HELD_ESCALATION_SLO_MS, runSweep, type OpenPrView, type PlanRepairFacts, type SweepDeps } from "#src/lib/sweep.js";
 
 // A session files a plan pull request, its gate goes red, and the session pushes the correction minutes later. The sweep
 // has no remedy for a plan filing the fleet does not own, so it opened a needs-human issue between the two pushes and
@@ -27,7 +27,7 @@ function cleared(blocker: string, minutes: number, firstPr: number): Record<stri
   });
 }
 
-function fixture(history: Record<string, unknown>[], facts: () => PlanRepairFacts) {
+function fixture(history: Record<string, unknown>[], facts: NonNullable<SweepDeps["readPlanRepairFacts"]>) {
   const rows = [...history], asked: string[] = [], logged: string[] = [];
   let now = START, reads = 0;
   const host: ParkedPrHost = {
@@ -42,7 +42,7 @@ function fixture(history: Record<string, unknown>[], facts: () => PlanRepairFact
     appendLine: (_path, row) => { rows.push({ ts: new Date(now).toISOString(), ...row }); },
     arm: () => {}, close: () => {}, dispatchFix: () => {}, escalate: (_pr, reason) => { asked.push(reason); },
     log: (step: string) => { logged.push(step); },
-    parkedPr: host, readPlanRepairFacts: () => { reads++; return facts(); },
+    parkedPr: host, repairPlanPr: () => ({ outcome: "unwired" }), readPlanRepairFacts: (pr, handoffJobId) => { reads++; return facts(pr, handoffJobId); },
   } as SweepDeps;
   return { rows, asked, logged, reads: () => reads,
     async at(minutes: number, pr: OpenPrView = filing()) { now = START + minutes * MINUTE; await runSweep([pr], deps, DEFAULT_SWEEP_POLICY); },
@@ -105,4 +105,22 @@ test("a deadline learned over days never holds the issue past the held-escalatio
   assert.deepEqual(f.asked, []);
   await f.at(limit + 1);
   assert.equal(f.asked.length, 1);
+});
+
+test("a filing red on its task ids waits too, though the pass first reads only the gate's hand-off log", async () => {
+  const jobs: string[] = [], pulls: string[] = [];
+  const { readPlanRepairFacts } = buildSweepEffects({
+    owner: "o", repo: "r", repoRoot: "/unused", config: { root: "/unused" }, ledgerPath: "/unused/plan-author", runId: "plan-author",
+    plan: { tasks: [], byId: new Map() }, log: () => {}, ciGateRequired: [],
+    readPlanRepairLogImpl: async (args: readonly string[]) => { jobs.push(args[1]!); },
+    ghJsonImpl: (args: readonly string[]) => { pulls.push(args[1]!); return { user: { login: "a-person" }, title: "plan: file one task" }; },
+  } as unknown as Parameters<typeof buildSweepEffects>[0]);
+  const f = fixture(HISTORY, readPlanRepairFacts!);
+  const red = filing({ ciFailures: [{ name: "task-id-existence", logTail: "refused", statusDescription: "refused", jobId: "12345" }] });
+  await f.at(0, red);
+  for (const minute of [5, 20, 39]) await f.at(minute, red);
+  assert.deepEqual(f.asked, [], "no issue inside the learned 40 minutes");
+  assert.ok(jobs.length > 0 && pulls.length > 0, "the pass read the job log, and then the author");
+  await f.at(41, red);
+  assert.equal(f.asked.length, 1, "past the wait a person is asked, as before");
 });
