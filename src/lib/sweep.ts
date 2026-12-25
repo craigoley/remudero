@@ -33397,7 +33397,22 @@ async function runSweepPinned(
       // W1-T13361: the remedy's row records this head's body and red checks, so a fix-on-pr that dispatches nothing is not
       // taken again while they stand; with no remedy left one needs-human issue is opened. A pass that may not escalate
       // (a light pass) records and compares too, and leaves the issue to a full pass.
-      const observed = observeParkedPr(pr, facts.redChecks, disposition, deps, readOpenEscalations);
+      // A person's filing gets its blocker's learned deadline for their own push before anyone is asked; unlearned is no wait.
+      const observed: ParkedPrObserved = { ...observeParkedPr(pr, facts.redChecks, disposition, deps, readOpenEscalations),
+        authorWait: { ms: Math.min(sloContext.deadlineMs ?? 0, HELD_ESCALATION_SLO_MS), writtenByPerson: async () => {
+          if (!deps.readPlanRepairFacts) return false;
+          try {
+            // A pass that read only the gate's hand-off log for this filing kept facts that name no author.
+            const cached = planRoundFacts.get(pr.prNumber);
+            const read = cached?.authorLogin !== undefined ? cached : { ...cached, ...await deps.readPlanRepairFacts(pr) };
+            planRoundFacts.set(pr.prNumber, read);
+            return read.authorLogin !== undefined && !isFleetAppAuthor(read.authorLogin);
+          } catch (error) {
+            // An unread author gets no wait: the issue is opened now, as before.
+            log(`${PLAN_REPAIR_STEP}.read_error`, { pr_number: pr.prNumber, head_sha: pr.headSha, error: String(error) });
+            return false;
+          }
+        } } };
       const parked = repeatsDesignRound ? undefined : await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
         cause, text: reason, append: (row) => appendLine(deps.ledgerPath, row), observed, ...parkedPrLiveHead(deps, pr) });
       if (parked !== undefined) parkedBlockerByPr.set(pr.prNumber, parked.blocker);
