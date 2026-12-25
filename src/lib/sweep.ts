@@ -38424,7 +38424,7 @@ function passReviewPickTrace(trace: ReviewPickTrace | undefined): void {
 function recordReviewStartRefused(deps: SweepDeps, pr: OpenPrView, trace: ReviewPickTrace | undefined, reason: string): void {
   if (trace === undefined || !openReviewPickTraces.delete(trace) || deps.dryRun) return;
   const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.review_start_refused",
-    pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, picked_at: new Date(trace.pickedAtMs).toISOString(),
+    pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, picked_at: fixedClock(trace.pickedAtMs).iso(),
     stand_down_reason: reason, started_since_pick: trace.startedSince.sort((a, b) => a.order - b.order)
       .map(({ pr_number, head_sha }) => ({ pr_number, head_sha })) };
   try {
