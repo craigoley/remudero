@@ -2027,6 +2027,17 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(instancePause) && instancePauseEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(instancePause);
   }
+  // W1-T16753: a coverage shard missed the spawn-guard suite on these recorded edges; its src/ walk joins only narrow.
+  const spawnGuard = suitePath("test/spawn-guard.test.ts");
+  const spawnGuardEdges = [
+    "docs/cli-reference.md",
+    "src/lib/fix-lineage-replay.ts",
+    "src/run-task.ts",
+    suitePath("test/fix-lane/a-failed-review-fix-replays-in-sealed-lineage-arms.test.ts"),
+  ];
+  if (input.files.has(spawnGuard) && spawnGuardEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(spawnGuard);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
   // W1-T18546: a path a suite names relative to itself is no edge of the import graph, so the walk above missed it.
