@@ -34,11 +34,8 @@ export interface UnreachedExport {
 
 const SKIP_DIR_NAMES = new Set(["node_modules", ".git", "dist", "build", "coverage", "out", "storybook-static"]);
 
-/** Code files only: a plan record or document often names the very symbol, and would otherwise
- *  count as a caller and hide a true finding. */
-const CODE_FILE_RE = /\.[mc]?[jt]sx?$/;
-
-/** Recursively list every code FILE under `checkoutDir`, as repo-relative POSIX paths (e.g.
+/** Recursively list every code FILE (code only: a plan record or document often names the very
+ *  symbol and would otherwise count as a caller) under `checkoutDir`, as repo-relative POSIX paths (e.g.
  *  `src/lib/review.ts`) — the same shape a diff's file paths already carry. The walk starts at the
  *  checkout root so a repo that keeps its code in `app/`, `components/` or `lib/` is read too; it
  *  skips {@link SKIP_DIR_NAMES} and every dot-folder (`.next`, `.git`, ...). */
@@ -56,7 +53,7 @@ function listCandidateFiles(checkoutDir: string): string[] {
       const childAbs = join(abs, e.name);
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) walk(childAbs, childRel);
-      else if (e.isFile() && CODE_FILE_RE.test(e.name)) out.push(childRel);
+      else if (e.isFile() && /\.[mc]?[jt]sx?$/.test(e.name)) out.push(childRel);
     }
   };
   walk(checkoutDir, "");
