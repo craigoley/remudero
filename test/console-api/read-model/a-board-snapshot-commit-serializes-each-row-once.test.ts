@@ -65,7 +65,8 @@ test("board snapshot commit: the bytes equal a fresh cache's for the same state,
 });
 
 test("board snapshot commit: each record is stringified once, and one changed issue row costs only its own line", (t) => {
-  const cache = createBoardSnapshotCache(root(t), "o", "r", { clock });
+  // W1-T18935: serve's cache writes behind its caller, and only such a cache keeps its lines.
+  const cache = createBoardSnapshotCache(root(t), "o", "r", { clock, writeBehind: { write: async () => {} } });
   const seen = countRecordStringifies(t);
   assert.equal(cache.commitClosed(closedRows), true);
   assert.equal(seen.count, closedRows.length + 2, "every closed row once, plus the header and footer");

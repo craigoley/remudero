@@ -547,11 +547,16 @@
   lifecycle: active
   files: [ src/run-task.ts, test/catch-erasure-ratchet.test.ts ]
   fact: >-
-    `src/run-task.ts` has ZERO headroom on the bare-catch ratchet — 64 of 64, so
-    the next bare erasing `catch {}` reddens
+    `src/run-task.ts` has ZERO headroom on the bare-catch ratchet — 42 of 42:
+    the zero-slack census keeps its `BASELINE_BARE_CATCH_COUNTS` row equal to
+    its real count. The next bare erasing `catch {}` reddens
     `test/catch-erasure-ratchet.test.ts`. Rethrow, record, carry the distinction
     in the return shape, or state the reason inside the braces. Never raise the
     baseline — that is the move the gate exists to refuse.
+  evidence: >-
+    Re-measured 2026-12-25 at 2c35305696: the row reads 42 and both PROPERTY
+    tests (none above its baseline, none slack below it) pass. The row left its
+    first figure, 64, in #4591 and has only fallen since.
   src: 'W1-T2295; migrated from CLAUDE.md''s Code-traps section, W1-T2507'
   cited: "2026-08-31"
 - id: serve-client-js-template-literal-backtick-trap

@@ -4057,6 +4057,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     });
 
     let unregisterRunningWorker: (() => void) | undefined;
+    let releaseTranscript: (() => Promise<void>) | undefined;
     let egressProxy: Awaited<ReturnType<NonNullable<NonNullable<SpawnWorkerArgs["egress"]>["startProxy"]>>> | undefined;
     let egressUnenforced: string | undefined;
     let privatePolicyArtifact: PrivateRegistryWorkerPolicyArtifact | undefined, queryFailure: unknown;
@@ -4101,6 +4102,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         model: sdkRequestedModel(options),
         effort: sdkRequestedEffort(options),
       };
+      if (options.resume) releaseTranscript = await holdResumedTranscript(childEnv.HOME, options.resume);
       const liveQuery = runQuery({ prompt: execution.prompt, options });
       unregisterRunningWorker = args.taskId ? registerRunningWorker(args.taskId, liveQuery) : undefined;
       const result = await withWorkerGroupTeardown(
@@ -4190,6 +4192,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       unchainSignal?.();
       // Unconditional: no exit path may leave a handle for a later answer to steer into a dead session (W1-T4673).
       unregisterRunningWorker?.();
+      await releaseTranscript?.();
       try { await egressProxy?.close(); }
       finally { if (privatePolicyArtifact) retirePrivateRegistryWorkerPolicy(privatePolicyArtifact, queryFailure); }
     }
@@ -4232,6 +4235,25 @@ export type UsageProbeQueryFn = (params: {
   prompt: AsyncIterable<never>;
   options: Pick<Options, "env" | "settingSources" | "pathToClaudeCodeExecutable"> & ReturnType<typeof workerMcpProbeBoundary>;
 }) => UsageProbeSession;
+
+/** W1-T15851: the CLI appends and closes, so between appends a resumed transcript looks unheld to the janitor's `is_open`
+ *  (deploy/rmd-host-cleanup.sh). Hold it open until the returned release, and restart its idle window for a removal pass
+ *  that snapshotted open files earlier. Best effort: a failure is reported and the resume runs unheld. */
+async function holdResumedTranscript(home: string, sessionId: string): Promise<() => Promise<void>> {
+  const held: fs.promises.FileHandle[] = [];
+  try {
+    const projects = join(home, ".claude", "projects");
+    for await (const match of fs.promises.glob(`*/${sessionId}.jsonl`, { cwd: projects })) {
+      const handle = await fs.promises.open(join(projects, match), "r");
+      held.push(handle);
+      const now = systemClock.date();
+      await handle.utimes(now, now);
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ event: "worker.resumed_transcript_unheld", session_id: sessionId, reason: String(error) }));
+  }
+  return async () => { for (const handle of held) await handle.close(); };
+}
 
 function claudeTranscriptExecutable(executable: string, env: NodeJS.ProcessEnv): string {
   const writer = process.env.RMD_CLAUDE_TRANSCRIPT_WRITER;

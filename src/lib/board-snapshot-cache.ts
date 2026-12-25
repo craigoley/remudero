@@ -323,7 +323,8 @@ type DiskRow = ClosedDiskRow | BoardIssueRest;
 /** A closed PR row's key is its number; an issue row's is its URL (W1-T14998: escalation issues come from more than one
  *  repository, and equal numbers in two repositories are two issues). */
 type RowKey = number | string;
-type RowLines = Map<RowKey, { row: DiskRow; line: Buffer }>;
+/** `line` is held only by a cache that writes behind its caller (W1-T18935). */
+type RowLines = Map<RowKey, { row: DiskRow; line?: Buffer }>;
 const prKey = (row: { number: number }): number => row.number;
 const issueKey = (row: { url: string }): string => row.url;
 const diskKey = (channel: keyof SnapshotRows, row: DiskRow): RowKey => channel === "issues" ? (row as BoardIssueRest).url : row.number;
@@ -558,6 +559,10 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
     });
   };
 
+  // W1-T18935: only a cache that writes behind its caller keeps each row's line, because its commit runs on serve's request
+  // loop. The copies are the whole file again, outside the heap: 60 MiB for 24,892 rows. Every other commit serializes the
+  // rows as it writes them.
+  const keepLines = Boolean(options.writeBehind);
   // W1-T13665: each row's line as the load read it, so the first commit after a boot reuses unchanged rows' bytes.
   const loadedLines: Record<keyof SnapshotRows, RowLines> = { closed: new Map(), issues: new Map() };
   const load = (): SnapshotState => {
@@ -613,7 +618,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
         const prior = readerOnly?.prior?.closed?.get(record.row.number);
         closed.set(record.row.number, prior && sameScalarFields(held, prior) ? prior : held);
         // Held only when the parsed row is the commit's own disk form, so a reused line is byte-for-byte the fresh one.
-        if (!readerOnly && sameFlatRow(record.row, closedForDisk(held))) loadedLines.closed.set(record.row.number, { row: record.row, line: lineCopy(raw) });
+        if (!readerOnly && sameFlatRow(record.row, closedForDisk(held))) loadedLines.closed.set(record.row.number, { row: record.row, ...(keepLines ? { line: lineCopy(raw) } : {}) });
       } else if (record.type === "issues") {
         if (!header.channels.issues.complete || !isIssueRow(record.row, maxStringBytes)) {
           throw new SnapshotRefusal("invalid_row");
@@ -621,7 +626,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
         if (issues.has(record.row.url)) throw new SnapshotRefusal("duplicate_row");
         const prior = readerOnly?.prior?.issues?.get(record.row.url);
         issues.set(record.row.url, prior && sameScalarFields(record.row, prior) ? prior : { ...record.row });
-        if (!readerOnly) loadedLines.issues.set(record.row.url, { row: record.row, line: lineCopy(raw) });
+        if (!readerOnly) loadedLines.issues.set(record.row.url, { row: record.row, ...(keepLines ? { line: lineCopy(raw) } : {}) });
       } else {
         throw new SnapshotRefusal("invalid_row");
       }
@@ -820,8 +825,8 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   const rowLine = (channel: keyof SnapshotRows, disk: DiskRow, next: RowLines): Buffer => {
     const key = diskKey(channel, disk);
     const held = rowLines[channel].get(key);
-    const line = held && sameFlatRow(held.row, disk) ? held.line : lineBuffer({ type: channel, row: disk }, maxLineBytes);
-    next.set(key, { row: disk, line });
+    const line = (held && sameFlatRow(held.row, disk) ? held.line : undefined) ?? lineBuffer({ type: channel, row: disk }, maxLineBytes);
+    next.set(key, { row: disk, ...(keepLines ? { line } : {}) });
     return line;
   };
 
@@ -949,8 +954,6 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       counts: { closed: nextState.closed?.size ?? 0, issues: nextState.issues?.size ?? 0 },
     };
 
-    // Serialized once: the size pass keeps each line and the write pass writes the same buffers.
-    const lines: Buffer[] = [];
     const nextLines: Record<keyof SnapshotRows, RowLines> = { closed: new Map(), issues: new Map() };
     /** The held line of a row known unchanged: one this commit checked, or one of a channel it does not touch. */
     const carriedLine = (lineChannel: keyof SnapshotRows, key: RowKey, rowsOf: ReadonlyMap<RowKey, unknown> | undefined,
@@ -959,32 +962,35 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       const held = known ? rowLines[lineChannel].get(key) : undefined;
       if (held === undefined) return undefined;
       next.set(key, held);
-      return held.line;
+      return held.line ?? lineBuffer({ type: lineChannel, row: held.row }, maxLineBytes);
     };
-    const records = function* (): Generator<() => Buffer> {
-      yield () => lineBuffer(header, maxLineBytes);
-      for (const row of nextState.closed?.values() ?? []) yield () => carriedLine("closed", row.number, nextState.closed, nextLines.closed) ??
+    const records = function* (): Generator<Buffer> {
+      yield lineBuffer(header, maxLineBytes);
+      for (const row of nextState.closed?.values() ?? []) yield carriedLine("closed", row.number, nextState.closed, nextLines.closed) ??
         rowLine("closed", changed.get(row.number) ?? closedForDisk(row), nextLines.closed);
-      for (const row of nextState.issues?.values() ?? []) yield () => carriedLine("issues", row.url, nextState.issues, nextLines.issues) ??
+      for (const row of nextState.issues?.values() ?? []) yield carriedLine("issues", row.url, nextState.issues, nextLines.issues) ??
         rowLine("issues", row, nextLines.issues);
-      yield () => lineBuffer(footer, maxLineBytes);
+      yield lineBuffer(footer, maxLineBytes);
     };
 
     let expectedBytes = 0;
-    try {
+    const boundedRecords = function* (): Generator<Buffer> {
       for (const line of records()) {
-        const buffer = line();
-        lines.push(buffer);
-        expectedBytes += buffer.length;
+        expectedBytes += line.length;
         if (expectedBytes > maxBytes) throw new SnapshotRefusal("oversized");
+        yield line;
       }
-    } catch (error) {
-      const reason = error instanceof SnapshotRefusal ? error.reason : "invalid_row";
-      log("board_snapshot.commit_refused", channel, rows.length, expectedBytes, reason);
-      return false;
-    }
+    };
 
     if (writeBehind) {
+      let lines: Buffer[];
+      try {
+        lines = [...boundedRecords()];
+      } catch (error) {
+        const reason = error instanceof SnapshotRefusal ? error.reason : "invalid_row";
+        log("board_snapshot.commit_refused", channel, rows.length, expectedBytes, reason);
+        return false;
+      }
       // INVARIANT atomic-and-ordered: memory moves now; the file follows, latest commit last, via stage and rename.
       state = nextState;
       rowLines.closed = nextLines.closed;
@@ -1002,7 +1008,8 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
     try {
       io.mkdir(dirname(path), 0o700);
       fd = io.openWrite(stage, 0o600);
-      for (const buffer of lines) {
+      // W1-T18935: a line is dropped once it is written. A row that is refused on the way leaves the earlier file as it was.
+      for (const buffer of boundedRecords()) {
         writeFully(io, fd, buffer);
         digest.update(buffer);
         writtenBytes += buffer.length;
@@ -1028,10 +1035,11 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       }
       log("board_snapshot.committed", channel, rows.length, writtenBytes);
       return true;
-    } catch {
+    } catch (error) {
       safeClose(io, fd);
       safeUnlink(io, stage);
-      log("board_snapshot.commit_refused", channel, rows.length, writtenBytes, "write_failed");
+      const reason = error instanceof SnapshotRefusal ? error.reason : "write_failed";
+      log("board_snapshot.commit_refused", channel, rows.length, reason === "write_failed" ? writtenBytes : expectedBytes, reason);
       return false;
     }
   };

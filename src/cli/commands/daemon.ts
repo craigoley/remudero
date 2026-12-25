@@ -90,7 +90,7 @@ import { appendLedger, markDaemonProcessActor } from "../../lib/ledger.js";
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "../../lib/clock.js";
 import { getHeapStatistics } from "node:v8";
 import { sweepInflightLocksWithReceipts } from "../../lib/benchmark-run.js";
-import { ledgerMemoHolders, readLedgerUnionRawLinesAsync, readLedgerUnionRawLinesSync, readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
+import { bookRecordReadsWith, ledgerMemoHolders, readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
 import { runsBundled } from "../../lib/child-entry-argv.js";
 import { installOwnBundleStackMap } from "../../lib/bundle-stack-map.js";
 import { childMeasurementCadenceSpawn, childWipeTestCadenceSpawn, measurementCadenceChildRunner, wipeTestCadenceChildRunner } from "../../lib/measurement-cadence.js";
@@ -125,6 +125,7 @@ import { createBuildShareBook } from "../../lib/product-build-share.js";
 import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.js";
 import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackReclaimer, installDaemonSlackReclaimer, readDaemonMemoryPolicy } from "../../lib/daemon-memory-policy.js";
 import { workerThreads } from "../../lib/worker-heaps.js";
+import { enterKeptRead, keptLedgerReads, keptReads } from "../../lib/kept-reads.js";
 import { readCiGateRequiredChecks } from "../../lib/ci-gate-required.js";
 import { activeWorkerCount, inProcessWorkerOwners, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
 import { publishingFootprintIo, sharedDaemonFootprintPath } from "../../lib/shared-daemon-footprint.js";
@@ -938,7 +939,7 @@ export function createNativeTargetRepository(root: string, owner: string, repo: 
   const ledgerPath = ledgerPathFor({ root });
   const state = join(root, "state", "target-repositories", encodeURIComponent(owner.toLowerCase()), encodeURIComponent(repo.toLowerCase()));
   const cache = createDispatchBreakerCache();
-  let snapshot: Pick<LedgerSnapshot, "lines" | "index"> | undefined;
+  let snapshot: ReturnType<typeof readLedgerSnapshot> | undefined;
   let details = new Map<string, DispatchBreakerDetail>();
   let branches: ReturnType<NonNullable<GitHub["listOpenHeadBranches"]>> | undefined;
   let branchesRead = false;
@@ -1851,6 +1852,7 @@ export async function daemonCommand(
   host: DaemonCommandHost,
   standby?: StandbyBoot,
 ): Promise<number> {
+  bookRecordReadsWith((rows, size) => enterKeptRead("record-read", rows, size));
   // W1-T17903: before the first stack, since Node keeps a map for good once it has parsed it.
   (deps.installStackMap ?? installOwnBundleStackMap)(runsBundled());
   if (standby === undefined && rest.includes("--standby")) return daemonStandbyCommand(rest, deps, host);
@@ -2223,7 +2225,8 @@ export async function daemonCommand(
   const laneGithubFor = memoiseGatewayByRepo((o: string, r: string) => (deps.githubFactory ? deps.githubFactory(o, r) : gatewayFor(o, r)));
   const targetRepositoryFor = nativeTargetRepositoryResolver(config.root, laneGithubFor);
   // W1-T9647/W1-T9763: the plans held are counted on `daemon.memory`; one revision is one instance there.
-  const daemonPlanCopies = createPlanCopyBook({ refs: () => [plan, activePlanRef.current, tickReadGeneration?.facts.plan] });
+  const daemonPlanCopies = createPlanCopyBook({ refs: () => [plan, activePlanRef.current, tickReadGeneration?.facts.plan],
+    reads: () => keptReads("plan-read") });
   const planSyncCoalescer = createPlanSyncCoalescer(target.planPath, observedPlanSync(planReaders.sync, daemonPlanCopies.observe));
   // Keep the projection gateway warm across ticks (R-24, docs/audits/recon-2026-09-05.md): rebuilding forced a cold
   // closed-PR walk. resetFailureFlags clears failed verdicts and keeps the delta cache.
@@ -2905,6 +2908,7 @@ export async function daemonCommand(
       boardSnapshots: boardSnapshotFor.built,
       tickRead: () => tickReadGeneration?.facts,
       ledgerMemos: ledgerMemoHolders,
+      keptReads: keptLedgerReads,
       sourceMapsEnabled: () => process.sourceMapsEnabled,
     }),
     log, liveSet: daemonLiveSet.read, bootHeadSha: daemonLoadedCodeSha,
