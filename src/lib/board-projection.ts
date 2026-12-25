@@ -932,7 +932,14 @@ export function boardFoldCode(): string {
     ...BOARD_ROW_RETENTION.flatMap((rule) => [rule.reader, rule.steps, rule.fields, rule.kind, rule.window ?? "", rule.key]),
     process.versions.v8,
   ];
-  return sha1(parts.map((part) => (typeof part === "function" ? String(part) : JSON.stringify(part))).join("\n"));
+  return sha1(parts.map((part) => (typeof part === "function" ? withoutBundleNumbers(String(part)) : JSON.stringify(part))).join("\n"));
+}
+
+/** W1-T18969: code without the numbers a bundle adds to names that collide across its modules. OBSERVED 2026-12-25: an
+ *  unrelated module's new `digest` turned this file's `digest6` into `digest7`, and core's board was read in full again.
+ *  A property's name keeps its number, because a bundle never renames one. */
+export function withoutBundleNumbers(code: string): string {
+  return code.replace(/(?<![\w$.])([A-Za-z_$][\w$]*?)\d+(?![\w$])/g, "$1");
 }
 
 export function createBoardProjection(opts: BoardProjectionOptions): BoardProjection {
@@ -1432,7 +1439,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   }
 
   /** W1-T18574: the code this fold may be resumed by; undefined when this projection neither saves nor resumes. */
-  const foldCode = opts.resume && lease && !keepAll ? sha1(`${boardFoldCode()}\n${opts.resume.code}`) : undefined;
+  const foldCode = opts.resume && lease && !keepAll ? sha1(`${boardFoldCode()}\n${withoutBundleNumbers(opts.resume.code)}`) : undefined;
   let resumeTried = foldCode === undefined;
   let savedThrough = 0;
 
