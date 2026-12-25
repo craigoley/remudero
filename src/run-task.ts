@@ -1851,8 +1851,9 @@ import {
   type GithubPostureGateway,
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
-import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
-import { fleetAnswerAtHead, recordFleetAnswer } from "./lib/sweep.js";
+import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { fleetAnswerAtHead, recordFleetAnswer, readLiveLedgerRows } from "./lib/sweep.js";
+import { createLiveLedgerTail, isUnterminatedLedgerRow } from "./lib/live-ledger-tail.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, DEFAULT_SWEEP_POLICY, prAddedLinesFromPullFiles, armOutcomeArmed, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, splitOpenPrOwnership, checksStateFromRollup, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, isBlockedCi, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, terminalStateReason, usableInstrumentEntanglementPaths, type ArmedStalledPr, type CiFailure, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type LiveStateResult, type MemoryGovernorResult, type OpenPrView, type PlanScopedFixRoundInput, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, DEFAULT_FIX_CLASSES, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, inFlightReviewCount } from "./lib/sweep.js";
 import { sampleDaemonMemory, workerHeapReadings } from "./lib/daemon-memory-telemetry.js";
 import { fixRoundsInFlight, gateRefusalClass, reviewOnlyStandDownReason, UPDATE_BRANCH_HELD_BY_REVIEW } from "./lib/sweep.js";
@@ -24937,7 +24938,18 @@ function lifetimeAccounting(onUnavailable?: (failure: LifetimeIndexFailure) => v
 }
 
 /** W1-T13608: the pass-shared read; its index, when present, is used only if it was built over its `lines`. */
-type LifetimeLiveSnapshot = Pick<LedgerSnapshot, "identity" | "content" | "lines"> & Partial<Pick<LedgerSnapshot, "index">>;
+type LifetimeLiveSnapshot = Pick<LedgerSnapshot, "lines"> & Partial<Pick<LedgerSnapshot, "index">>;
+
+/** W1-T18962: the live rows a dispatch gate decides on: the sweep's shared, read-only copy, which parses only appended
+ *  bytes. If that copy cannot be read, the gate reads the file itself, and an unreadable file still throws. */
+function dispatchGateLedgerRows(ledgerPath: string): LedgerSnapshot["lines"] {
+  try {
+    return readLiveLedgerRows(ledgerPath);
+  } catch {
+    // deliberate: the gate's own read replaces the shared copy; its error, if any, reaches the caller.
+    return createLiveLedgerTail(ledgerPath, Number.POSITIVE_INFINITY, { keepUntimed: true })(0);
+  }
+}
 
 /** The live overlay is incremental while a daemon is running. On a rotation its inode changes;
  * replayed retained rows are skipped by the archive-seeded window and only genuinely new lines
@@ -24954,47 +24966,35 @@ function lifetimeHistory(
   accounting: ReturnType<typeof lifetimeAccounting>,
   recentByStep: Map<string, LifetimeReplayWindow>,
 ): LifetimeHistory {
-  let identity: string | undefined;
-  let offsetChars = 0;
+  // Rows already in the tally, and the last of them. The same row at that place means the file only grew.
+  let counted = 0;
+  let lastCounted: Readonly<Record<string, unknown>> | undefined;
   const refresh = (supplied?: LifetimeLiveSnapshot) => {
     let snapshot: LifetimeLiveSnapshot;
     if (supplied) {
       snapshot = supplied;
     } else try {
-      snapshot = readLedgerSnapshot(ledgerPath);
+      snapshot = { lines: dispatchGateLedgerRows(ledgerPath) };
     } catch (error) {
       return {
         ok: false,
         reason: error instanceof Error ? error.message : "live ledger unreadable",
       };
     }
-    if (snapshot.identity === undefined) return { ok: true, rows: snapshot.lines, index: snapshot.index };
-    const nextIdentity = snapshot.identity;
-    const content = snapshot.content;
-    const sameFile = identity === nextIdentity && content.length >= offsetChars;
-    const appended = sameFile ? content.slice(offsetChars) : content;
-    // A concurrent append can expose an incomplete final line. Do not advance beyond it: once the
-    // writer finishes, the next read parses the whole record rather than silently losing it.
-    const completedAt = appended.lastIndexOf("\n");
-    const complete = completedAt < 0 ? "" : appended.slice(0, completedAt);
-    for (const raw of complete.split("\n")) {
-      const line = raw.trim();
-      if (!line) continue;
-      let row: Record<string, unknown> | undefined;
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) row = parsed as Record<string, unknown>;
-      } catch {
-        // Keep the live reader's existing torn-line behaviour: a malformed tail buys neither a
-        // capacity exemption nor a daemon failure; later complete rows remain observable.
-      }
-      if (row === undefined || (row.step !== "run.start" && row.step !== "daemon.spawn_infra_blocked" && row.step !== "verdict")) continue;
-      if (replayedLifetimeLedgerLine(recentByStep, row.step, line)) continue;
+    const rows = snapshot.lines;
+    const held = counted === 0 ? undefined : rows[counted - 1];
+    if (counted > 0 && (held === undefined || (held !== lastCounted && JSON.stringify(held) !== JSON.stringify(lastCounted)))) counted = 0;
+    for (; counted < rows.length; counted++) {
+      const row = rows[counted]!;
+      // A concurrent append can expose an incomplete final line. It is counted once its writer has finished it.
+      if (isUnterminatedLedgerRow(row)) break;
+      lastCounted = row;
+      if (row === null || typeof row !== "object" || Array.isArray(row)) continue;
+      if (row.step !== "run.start" && row.step !== "daemon.spawn_infra_blocked" && row.step !== "verdict") continue;
+      if (replayedLifetimeLedgerLine(recentByStep, row.step, JSON.stringify(row))) continue;
       accounting.record(row);
     }
-    identity = nextIdentity;
-    offsetChars = sameFile ? offsetChars + completedAt + 1 : completedAt + 1;
-    return { ok: true, rows: snapshot.lines, index: snapshot.index };
+    return { ok: true, rows, index: snapshot.index };
   };
   return {
     close: accounting.close,
@@ -25094,9 +25094,9 @@ export async function auditedLifetimeTalliesFromArchives(
     scan = await auditLedgerUnion(stateDir, {
       step: LIFETIME_HISTORY_STEPS,
       dedupeWindowPerStep: MAX_RETAINED_LINES_PER_STEP,
-      onRecord: (row, raw) => {
+      onRecord: (row) => {
         const step = typeof row.step === "string" ? row.step : "";
-        if (replayedLifetimeLedgerLine(recentByStep, step, raw)) return;
+        if (replayedLifetimeLedgerLine(recentByStep, step, JSON.stringify(row))) return;
         accounting.record(row);
       },
     });
@@ -25154,7 +25154,8 @@ export function breakerGateFor(
   let pressures = new Map<string, boolean>();
   const current = (): LedgerSnapshot => {
     if (snapshot === undefined) {
-      snapshot = readLedgerSnapshot(ledgerPath);
+      const lines = dispatchGateLedgerRows(ledgerPath);
+      snapshot = { lines, index: buildLedgerIndex(lines) };
       details = new Map();
       pressures = new Map();
     }
@@ -25368,7 +25369,7 @@ export function dailyCostCeilingReloader(deps: { policy?: Policy; env?: NodeJS.P
  * trailing throughput and live memory headroom as its bound, and keeps the nominal policy limit in telemetry. Never called from `runSweep` or any of its
  * deps (arm/dispatchFix/close/escalate) — see `checkQueueGovernor`'s own asymmetry note for why drainage of already-open PRs must never be gated by WIP.
  */
-function queueGovernorGateFor(
+export function queueGovernorGateFor(
   openPrOwnership: () => { owned: number; foreign: number; ownedPrNumbers?: readonly number[] },
   ledgerPath: string,
   runId: string,
@@ -25387,7 +25388,7 @@ function queueGovernorGateFor(
   const gate = (): QueueGovernorResult | undefined => {
     admission = undefined;
     const { owned, foreign, ownedPrNumbers } = openPrOwnership();
-    const lines = readLedgerLines(ledgerPath);
+    const lines = dispatchGateLedgerRows(ledgerPath);
     fixRounds = fixRoundUnion.readerFor(lines);
     const nowMs = now();
     const flow = deriveQueueGovernorTrailingFlow(lines, nowMs, policy);
