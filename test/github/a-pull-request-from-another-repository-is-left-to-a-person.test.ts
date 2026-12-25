@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { test } from "node:test";
 import { runStepsAsync } from "#src/lib/git-push.js";
 import { ghJson, ghJsonAsync, withHeadRepositoriesStated } from "#src/lib/github-transport.js";
+import { leftToPersonRecorder } from "#src/lib/left-to-person.js";
 import { fetchOpenPrsRest, headRepositoryRefusal } from "#src/lib/open-prs-rest.js";
 import { listReviewCandidates } from "#src/lib/remote-review-runner.js";
 import { sharedCommitsGuardSteps } from "#src/lib/shared-commits-guard.js";
@@ -27,6 +28,16 @@ test("the open pull request list leaves out a head in another repository and rec
   rmSync(ledgerPath);
   buildOpenPrViews("acme", "core", ledgerPath, { ...VIEW_DEPS, fetch });
   assert.equal(left().length, 0, "nor does a pass after the ledger rotated");
+});
+
+test("a head whose row could not be written is recorded by the next pass", (t) => {
+  const { ledgerPath, left } = home(t);
+  const pr = { number: 42, url: `https://github.com/${OWN}/pull/42`, headSha: HEAD };
+  mkdirSync(ledgerPath, { recursive: true });
+  assert.throws(() => leftToPersonRecorder(ledgerPath, "listing")(pr, "head-in-another-repository"), { code: "EISDIR" });
+  rmSync(ledgerPath, { recursive: true });
+  leftToPersonRecorder(ledgerPath, "listing")(pr, "head-in-another-repository");
+  assert.equal(left().length, 1);
 });
 
 test("a head repository that GitHub leaves out of its answer is unreadable and refused", async () => {
