@@ -96,7 +96,7 @@ export interface FixProgressCiFailure {
 
 /** W1-T11146: a named check with no conclusion, no Actions job and no output has not reported, so it is pending and not
  *  red. A failure whose job log could not be read has a job or a conclusion: it stays red. */
-const notConcluded = (f: FixProgressCiFailure): boolean => !f.conclusion?.trim() && !f.jobId && !f.logTail.trim() &&
+const notConcluded = (f: FixProgressCiFailure): boolean => (f.conclusion ?? "").trim() === "" && !f.jobId && !f.logTail.trim() &&
   !f.statusDescription && (f.logUnavailable === undefined || f.logUnavailable.kind === "no-job-id");
 
 /** BACKSTOP (W1-T9297): the failing titles and log characters the judge's input keeps per failing check. */

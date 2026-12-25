@@ -29138,7 +29138,9 @@ async function runSweepPinned(
   };
   const progressWitness = (pr: OpenPrView): FixProgressWitness => ({ reviewInputDigest: pr.reviewInputDigest,
     contractRevision: pr.taskId === undefined || pr.taskId === "unfiled" || pr.taskId === `PR-${pr.prNumber}`
-      ? null : readWitnessContractRevision(pr.taskId), ...parkedPrLiveHead(deps, pr) });
+      ? null : readWitnessContractRevision(pr.taskId),
+    // The stand-in for an unwired judge asks no one, so it needs no read.
+    ...(deps.fixProgressJudge ? parkedPrLiveHead(deps, pr) : {}) });
   // W1-T14872: the pending claims' heartbeats, read once per pass off the loop (an injected ledger is read as given).
   const claimHeartbeats = await sweepClaimHeartbeats(openPrs, deps, ledgerLines, now);
   if (deps.repairAdmissionSurface !== "light") await readTaskHolds(openPrs, deps, ledgerLines);
