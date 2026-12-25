@@ -295,7 +295,7 @@ test("flow refuses malformed proofs and unavailable owners before writing, and h
   assert.deepEqual(empty.candidates(empty.inventory(), () => 0), []);
 });
 
-test("flow production sources read all archive forms, main trailers and merge actors through real process seams", (t) => {
+test("flow production sources read all archive forms, main trailers and merge actors through real process seams", async (t) => {
   const repo = gitRepo({ kind: "flow-sources" });
   t.after(() => repo.cleanup());
   mkdirSync(join(repo.dir, "plan", "tasks.d"), { recursive: true });
@@ -339,7 +339,7 @@ test("flow production sources read all archive forms, main trailers and merge ac
   const deps: GardenerDeps = { repoRoot: repo.dir, stateDir: ledger.dir, clock: fixedClock(NOW), log: () => {}, openWorkspace: () => workspace(repo.dir) };
   const spec = flowGardenSpec(deps, { owner: "acme", repo: "remudero", mintTaskId: () => "W1-T9002" });
   assert.match(spec.cheapFingerprint(), /ledger\.legacy/);
-  const inv = spec.inventory();
+  const inv = await spec.inventoryAsync!();
   assert.equal(inv.charges.length, 4);
   assert.deepEqual([...new Set(inv.charges.map(c => c.pr))].sort(), [1, 2, 3]);
   assert.equal(inv.episodes.find(e => e.pr === 2)!.outcome, "failed");
@@ -353,19 +353,19 @@ test("flow production sources read all archive forms, main trailers and merge ac
   const landing = spec.apply(workspace(repo.dir), { actions: spec.candidates(inv, () => 0), acting: ["draft"] }, {})!;
   assert.equal(ciFrictionRecordVerdict(readFileSync(join(repo.dir, landing.paths[0]!), "utf8"), "default owner search").ok, true);
   shim.addRoute({ when: "api graphql", stdout: JSON.stringify({ errors: [{ message: "unavailable" }] }) });
-  assert.throws(() => spec.inventory(), /outcomes unreadable: GraphQL errors/);
+  await assert.rejects(spec.inventoryAsync!(), /outcomes unreadable: GraphQL errors/);
   for (const data of [undefined, null]) {
     shim.addRoute({ when: "api graphql", stdout: JSON.stringify({ data }) });
-    assert.throws(() => spec.inventory(), /outcomes unreadable: data missing/);
+    await assert.rejects(spec.inventoryAsync!(), /outcomes unreadable: data missing/);
   }
   for (const repository of [undefined, null]) {
     shim.addRoute({ when: "api graphql", stdout: JSON.stringify({ data: { repository } }) });
-    assert.throws(() => spec.inventory(), /outcomes unreadable: repository missing/);
+    await assert.rejects(spec.inventoryAsync!(), /outcomes unreadable: repository missing/);
   }
   shim.addRoute({ when: "api graphql", stdout: JSON.stringify({ data: { repository: {} } }) });
-  assert.throws(() => spec.inventory(), /outcome missing/);
+  await assert.rejects(spec.inventoryAsync!(), /outcome missing/);
   writeFileSync(join(ledger.dir, "ledger.bad.ndjson.gz"), "not gzip");
-  assert.throws(() => spec.inventory(), /ledger union unreadable/);
+  await assert.rejects(spec.inventoryAsync!(), /ledger union unreadable/);
 });
 
 test("flow's default plan reader carries fetch failure, treats an empty plan as empty, and refuses corrupt shards", (t) => {
