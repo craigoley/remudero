@@ -100,11 +100,12 @@ const usd = (cell: string | undefined): number | undefined => {
 
 const cellsOf = (line: string): string[] => line.replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
 
-/** A table cell's model id, without its link, emphasis or a parenthesised context length. */
-const pricedModel = (cell: string): string | undefined => {
-  const id = cell.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/<[^>]*>[^<]*<\/[^>]*>|\([^)]*\)|[`*]/g, "").trim().toLowerCase();
-  return /^gpt-\d[a-z0-9.-]*$/.test(id) ? id : undefined;
-};
+/** A model cell: the id, with only emphasis, a footnote element or a parenthesised context length around it. */
+const PRICED_MODEL_CELL = /^(?:\s|[`*]|\([^)]*\)|<[^<>]*>[^<]*<\/[^<>]*>)*(gpt-\d[a-z0-9.-]*)(?:\s|[`*]|\([^)]*\)|<[^<>]*>[^<]*<\/[^<>]*>)*$/i;
+
+/** A table cell's model id, its link read as its text. The id is matched in place, so no markup is stripped out. */
+const pricedModel = (cell: string): string | undefined =>
+  PRICED_MODEL_CELL.exec(cell.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1"))?.[1]?.toLowerCase();
 
 /**
  * The standard-tier prices of OpenAI's pricing page, by model id. A standard section opens at a heading or a content
