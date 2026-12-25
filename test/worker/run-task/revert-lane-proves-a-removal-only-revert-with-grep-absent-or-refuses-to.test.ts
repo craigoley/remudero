@@ -91,28 +91,52 @@ test("a removal-only revert proves itself with grep-absent on a line the revert 
 });
 
 test("a removal-only revert with no distinctive removed line is refused and opens no PR", async (t) => {
+  const assertRefused = async (criteria: ReadonlyArray<{ claim: string; proof?: string }>) => {
+    assert.deepEqual(proofsOf(criteria), []);
+    const { outcome, rows, published } = await publish(criteria);
+    assert.deepEqual(outcome, { refused: "no-discriminating-proof" });
+    assert.deepEqual(published, [], "nothing was pushed or opened");
+    assert.equal(rows.filter((row) => row.step === "main-repair.revert_refused_no_discriminator").length, 1);
+  };
   const cases = [
-    { name: "a blank line", added: "" },
     { name: "a line too short to tell apart", added: "});" },
-    { name: "a line the reverted file still holds", added: KEPT },
+    { name: "a duplicated line the reverted file still holds", added: KEPT },
+    { name: "a line the reverted file holds inside a longer one", added: "recorded" },
+    { name: "a blank line beside a duplicated one", added: `\n${KEPT}` },
   ];
+  // These line counts and blobs differ from the base, so a grader would pass them: none is offered.
+  const graders: Array<BaseProofGrader | undefined> = [undefined, async () => "discriminates"];
   for (const { name, added } of cases) {
     await t.test(name, async (sub) => {
       const { base, evidence } = await revertEvidenceFor(sub, `${KEPT}\n`, `${KEPT}\n${added}\n`);
-      const graded: string[] = [];
-      // No tree-state proof discriminates here, so only a distinctive removed line could have carried the revert.
-      const { criteria } = await mainRepairRevertCriteria({ offendingSha: base }, evidence, async (proof) => {
-        graded.push(proof);
-        return "stale";
-      });
-      assert.ok(graded.length > 0 && graded.every((proof) => !proof.startsWith("grep-absent:")), graded.join("\n"));
-
-      const { outcome, rows, published } = await publish(criteria);
-      assert.deepEqual(outcome, { refused: "no-discriminating-proof" });
-      assert.deepEqual(published, [], "nothing was pushed or opened");
-      assert.equal(rows.filter((row) => row.step === "main-repair.revert_refused_no_discriminator").length, 1);
+      assert.ok(evidence.treeChecks.length > 0, "the tree state was there to be offered");
+      for (const grade of graders) {
+        await assertRefused((await mainRepairRevertCriteria({ offendingSha: base }, evidence, grade)).criteria);
+      }
     });
   }
+
+  await t.test("a blank line whose count the grader rejects", async (sub) => {
+    const { base, evidence } = await revertEvidenceFor(sub, `${KEPT}\n`, `${KEPT}\n\n`);
+    await assertRefused((await mainRepairRevertCriteria({ offendingSha: base }, evidence, async () => "stale")).criteria);
+  });
+
+  await t.test("a suite inferred from the diff and never compared with the base", async () => {
+    const evidence = { revertDiff: removal("test/census.test.ts", "});"), readFile: () => `${KEPT}\n` };
+    await assertRefused((await mainRepairRevertCriteria(request, evidence, undefined)).criteria);
+    assert.deepEqual(proofsOf((await mainRepairRevertCriteria(request, evidence, async () => "discriminates")).criteria),
+      ["unit test: test/census.test.ts"], "a suite that fails at the base is still a proof");
+  });
+
+  await t.test("a duplicated line under a path git quotes", async () => {
+    const revertDiff = [
+      'diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"', '--- "a/caf\\303\\251.txt"', '+++ "b/caf\\303\\251.txt"',
+      "@@ -2 +1,0 @@", `-${KEPT}`,
+    ].join("\n");
+    const treeChecks = [{ kind: "entry" as const, path: "café.txt", mode: "100644", oid: "a".repeat(40) }];
+    const readFile = (path: string) => (path === "café.txt" ? `${KEPT}\n` : undefined);
+    await assertRefused((await mainRepairRevertCriteria(request, { revertDiff, readFile, treeChecks }, undefined)).criteria);
+  });
 });
 
 test("mainRepairRevertCriteria never returns the static fallback", async () => {
