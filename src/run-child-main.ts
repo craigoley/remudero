@@ -27,6 +27,7 @@ import { observeSelectedRegistry, selectedRegistryObserverFromIntent, withSelect
 import type { Plan, Task } from "./lib/plan.js";
 import { createProbeVerdictCache, PROBE_VERDICTS_FD, readSharedProbeVerdicts, type ProbeVerdictCache } from "./lib/probe-verdicts.js";
 import { DETACHED_WORK_CAPABILITY, HOSTED_DETACHED_WORK_KINDS, readWorkSpec, type DetachedWorkKind, type DetachedWorkSpec } from "./lib/run-child.js";
+import { forgetRunChildAllocator } from "./lib/run-child-allocator.js";
 import { withRunChildReservation } from "./lib/run-child-reservation.js";
 import type { RunResult } from "./lib/run-result.js";
 import {
@@ -215,6 +216,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
     stderr("run-child: --run-dir <dir> is required\n");
     return 2;
   }
+  forgetRunChildAllocator();
   const probeMode = argv.includes("--probe");
   const clock = deps.clock ?? Date.now;
   const runId = basename(dir);
