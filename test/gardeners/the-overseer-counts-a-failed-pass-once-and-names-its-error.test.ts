@@ -21,6 +21,9 @@ const failedPass = (hoursAgo: number, extra: Row = {}): Row[] => [
   row("garden.pass", hoursAgo, { name: "fix-lane", exit: 1, executionMs: HOUR, stderr: STDERR, ...extra }),
 ];
 
+/** A failure row its garden wrote outside any failed pass. */
+const native = (hoursAgo: number) => row("fix-lane.gardener_failed", hoursAgo, { error: "boom" });
+
 /** What the overseer first writes about the fix-lane garden, read from a ledger on disk as production reads it. */
 function noticed(rows: Row[]): { failures: unknown; last_error: unknown } {
   const root = makeTempDir("overseer-counts-passes"), stateDir = join(root, "state"), log: Row[] = [];
@@ -35,6 +38,7 @@ function noticed(rows: Row[]): { failures: unknown; last_error: unknown } {
 
 test("W1-T18951 criterion 1: three failed passes that each wrote two failure rows count as three", () => {
   assert.equal(noticed([...failedPass(9), ...failedPass(6), ...failedPass(3)]).failures, 3);
+  assert.equal(noticed([native(8), ...failedPass(3)]).failures, 2, "a row from before the failed pass began");
 });
 
 test("W1-T18951 criterion 2: the alert names the error in the pass's stderr, not only its exit code", () => {
@@ -45,9 +49,7 @@ test("W1-T18951 criterion 2: the alert names the error in the pass's stderr, not
 });
 
 test("W1-T18951 criterion 3: a failure row that no failed pass covers still counts on its own", () => {
-  const native = (hoursAgo: number) => row("fix-lane.gardener_failed", hoursAgo, { error: "boom" });
   assert.equal(noticed([native(9), native(6)]).failures, 2, "a garden the registry wrote no row for");
-  assert.equal(noticed([native(8), ...failedPass(3)]).failures, 2, "a row from before the failed pass began");
   assert.equal(noticed([native(3.5), ...failedPass(3, { executionMs: null })]).failures, 3, "a pass that names no running time covers nothing");
 });
 
