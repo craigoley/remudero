@@ -1125,7 +1125,7 @@ export async function readPassBehindMain(
   log: (step: string, extra?: Record<string, unknown>) => void, fetch?: GhApiFetcher,
 ): Promise<Map<number, number>> {
   const mainSha = await Promise.resolve(effects.readMainTip?.()).catch((error: unknown) => {
-    log("sweep.behind_main.main_tip_unreadable", { error: String(error) });
+    log("sweep_light.main_tip_unreadable", { read: "behind_main", error: String(error) });
     return undefined;
   });
   return buildBehindMainByPrAsync(owner, repo, prs, fetch, nowMs, baseChangedFilesOut, mainSha);
