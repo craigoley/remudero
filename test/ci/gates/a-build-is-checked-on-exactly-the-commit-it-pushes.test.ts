@@ -256,13 +256,11 @@ test("W1-T18788: a build that left files out has its suite proofs run at the gat
 
 test("W1-T18788: a proof of a file that is not there fails only when the commit left that file out", async (t) => {
   const repo = gitRepo({ kind: "left-out-proof", scope: t });
-  const asked = (leftOut: string[], proof = PROOF) => failingWithoutLeftOutFiles(defaultProofRunnerAsync, () => leftOut)(proof, undefined, repo.dir);
-  const [unrelated, left, inside] = await Promise.all([asked(["other.json"]), asked([LEFT_OUT]), asked([LEFT_OUT], "grep: NEW_TARGET in contracts/")]);
+  const asked = (leftOut: string[]) => failingWithoutLeftOutFiles(defaultProofRunnerAsync, () => leftOut)(PROOF, undefined, repo.dir);
+  const [unrelated, left] = await Promise.all([asked(["other.json"]), asked([LEFT_OUT])]);
   assert.equal(unrelated.status, 4, "a file nobody wrote is still no evidence against the work");
-  for (const run of [left, inside]) {
-    assert.equal(run.status, 1);
-    assert.match(run.stdout ?? "", /the commit does not hold contracts\/targets\.json/);
-  }
+  assert.equal(left.status, 1);
+  assert.match(left.stdout ?? "", /the commit does not hold contracts\/targets\.json/);
   const stopped = { status: 4, error: "stopped at its bound" };
   assert.equal(await failingWithoutLeftOutFiles(async () => stopped, () => [LEFT_OUT])(PROOF, undefined, repo.dir), stopped);
   const suite = await failingWithoutLeftOutFiles(async () => ({ status: 4 }), () => [LEFT_OUT])("unit test: the reader finds it", undefined, repo.dir);

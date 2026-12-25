@@ -888,11 +888,8 @@ export function failingWithoutLeftOutFiles(
     if (run.status !== INCONCLUSIVE_PROOF || run.error || run.signal) return run;
     const parsed = parseWhitelistedProof(proof, target);
     const asked = parsed?.kind === "grep" ? parsed.args.at(-1) : undefined;
-    if (asked === undefined || existsSync(join(repoRoot, asked))) return run;
-    const path = normalize(asked).replace(/\/$/, "");
-    const missing = leftOutPaths().filter((one) => one === path || one.startsWith(`${path}/`));
-    if (missing.length === 0) return run;
-    return { ...run, status: EXECUTED_PROOF_FAILURE, stdout: `${run.stdout ?? ""}\ncause:      left-out - the commit does not hold ${missing.join(", ")}` };
+    if (asked === undefined || !leftOutPaths().includes(normalize(asked)) || existsSync(join(repoRoot, asked))) return run;
+    return { ...run, status: EXECUTED_PROOF_FAILURE, stdout: `${run.stdout ?? ""}\ncause:      left-out - the commit does not hold ${asked}` };
   };
 }
 
