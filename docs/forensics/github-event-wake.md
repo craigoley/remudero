@@ -459,3 +459,62 @@ The counts. Each tick adds `head_reads_made`, `head_reads_skipped` and, when ski
 open-PR list read: it is replaced on each read, never summed, and absent until a list is read
 since `sweep.summary` last took the counts. `sweep.summary` takes them,
 so the existing per-sweep row carries them and no new ledger step is written.
+
+## Serve loop-lag blocker (run of 2026-12-24)
+
+W1-T18856. Measured from serve's `runtime.loop_lag` and `runtime.loop_stall_profile` rows,
+2026-12-23T05:07Z to 2026-12-25T05:07Z.
+
+**Finding: the stall profile captured none for the 3433 ms stall, so no leaf frame or stage is named.**
+
+The lag row is 2026-12-24T20:15:53.747Z, `run_id` `RUNTIME-1798143353747`, `maxMs` 3433, `p99Ms` 234,
+`windowMs` 59992. The stall fell after the previous reading (20:14:53.755Z). The 20:16:53Z row repeats
+3433 with `windowMs` 119993. It is the same stall: the histogram resets only once a window reaches
+60000 ms.
+
+No profile row matches it:
+
+- **By `run_id`:** none. A stall row takes its lag row's `run_id` only when its lag is about 30 s or
+  more (`startIncidentInvariantsMonitor` in serve.ts, `loopStallLedgerLine` in
+  incident-invariants.ts). A shorter stall is written as `RUNTIME-STALL-*`.
+- **By duration:** none of that serve process's 603 stall rows is within 43.4 ms of 3433 (the
+  monitor's own linking tolerance), or anywhere from 3000 to 3900 ms.
+
+The five stall rows written between the two readings, all with `sync_spawn_ms` 0:
+
+| Row time | `lag_ms` | `profiled_ms` | `unprofiled_ms` | Largest self-time frame |
+|---|---|---|---|---|
+| 20:14:59.901Z | 2872 | 7 | 2874 | `isJsonObjectText`, 7 ms |
+| 20:15:11.814Z | 1339 | 350 | 1047 | `sendJson6`, 55 ms |
+| 20:15:13.793Z | 1868 | 739 | 1097 | `derivePrQueue`, 130 ms |
+| 20:15:14.678Z | 1974 | 741 | 1235 | `windowCostRows`, 201 ms |
+| 20:15:27.996Z | 1491 | 495 | 1008 | garbage collector, 291 ms |
+
+These are other stalls, so their frames are not attributed to the 3433 ms one. The nearest is 561 ms
+short of it. A row's time is when it was written, not when its stall ended. The rows do not say why
+the 3433 ms stall left none.
+
+### Candidate: markerPending
+
+**Not confirmed; ruled out as the blocker this finding can name.** No profile row supports it. None of
+the five rows names `readSweepWakeMarker`, the read behind `markerPending`, and neither does any of
+the 19222 stall rows in the 48 h. In the sampled time of the five stalls it held at most 0, 39, 54, 62
+and 15 ms respectively: a larger share would have ranked in `top_callers`. This does not disprove it
+for the 3433 ms stall, which has no row, or for any unsampled time.
+
+### Candidate: operatorGithubLoginsNow
+
+**Not confirmed; ruled out as the blocker this finding can name.** None of the five rows names
+`operatorGithubLoginsNow` or the `readOperatorGithubLogins` it calls, and the same five ceilings apply.
+The profiler can see this read: a 2026-12-23T12:29:38Z row credits `readOperatorGithubLogins` with
+157 ms under `operatorGithubLoginsNow`. As above, this does not disprove it for the 3433 ms stall.
+A row naming it would not by itself show a delivery, because the hook config push
+(`githubHookConfigOf`) calls it too.
+
+### Webhook surface
+
+**The rows cannot say which surface the window's webhook traffic reached.** The two steps read here
+record no delivery and no environment, so they show neither that a delivery arrived nor whether
+`RMD_SERVE_HOOK_PORT` was set. The profiler samples serve's main thread only, so work on the hook
+listener's thread never appears in it. None of the five rows has a frame from the accept path. That
+fits the off-main listener, a main-thread route too cheap to rank or not sampled, and no traffic.
