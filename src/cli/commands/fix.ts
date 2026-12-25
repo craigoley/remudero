@@ -64,7 +64,7 @@ import { PR_TERMINAL_STEP, prUrlKey } from "../../lib/ledger-carry.js";
 import { ledgerRowsFor } from "../../lib/ledger-union.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
-import { buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines, metCriteriaForFix, readSelfCheckBound, runBoundedFixSelfCheck, selfCheckBoundFields, selfCheckStalled, type FixSelfCheckDecision, type FixSelfCheckRunArgs, type FixSelfCheckRunResult } from "../../lib/fix-self-check.js";
+import { buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines, metCriteriaForFix, readSelfCheckBound, recordSelfCheckProofs, runBoundedFixSelfCheck, selfCheckBoundFields, selfCheckProofFields, selfCheckStalled, type FixSelfCheckDecision, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type SelfCheckProofRunner } from "../../lib/fix-self-check.js";
 import { observeFeedbackInputs, type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
@@ -191,6 +191,8 @@ export interface FixCommandHost {
   readonly workerCreatedCurrentHead: RunTaskCommandHost["workerCreatedCurrentHead"];
   readonly worktreeHasUncommittedChanges: RunTaskCommandHost["worktreeHasUncommittedChanges"];
   readonly runFixSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
+  /** W1-T18907: the self-check's proof runner; absent (as in production), each proof runs in an awaited check-proof child. */
+  readonly runSelfCheckProof?: SelfCheckProofRunner;
   /** W1-T15064: a failing check's complete job log; absent (as in production), GitHub's job-log endpoint is read. */
   readonly readCiJobLog?: (owner: string, repo: string, jobId: string) => Promise<string>;
 }
@@ -7444,13 +7446,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       let previousUncleared = Number.POSITIVE_INFINITY;
       for (let check = 1; ; check++) {
         const commitSha: string = expectedHeadShaForPush;
+        const proofs = await recordSelfCheckProofs({ criteria: acceptance, worktreePath: opts.worktreePath, headSha: commitSha,
+          target: { owner: opts.reviewBase.owner, repo: opts.reviewBase.repo }, runProof: host.runSelfCheckProof });
         const startedMs = systemClock.now();
         const row = { round_id: roundId, pr_url: opts.prUrl, strike: attempt, head_sha: commitSha, attempt: check,
-          ...selfCheckBoundFields(checkBound) };
+          ...selfCheckBoundFields(checkBound), ...selfCheckProofFields(proofs) };
         let decision: FixSelfCheckDecision;
         try {
           const checkPrompt = buildFixSelfCheckPrompt({ task: opts.task, prUrl: opts.prUrl, owner: opts.reviewBase.owner,
-            repo: opts.reviewBase.repo, commitSha, priorReasons });
+            repo: opts.reviewBase.repo, commitSha, priorReasons, proofEvidencePath: proofs.state === "recorded" ? proofs.path : undefined });
           const bound = new AbortController();
           const result = await runBoundedFixSelfCheck(host.runFixSelfCheck({ worktreePath: opts.worktreePath, commitSha,
             prompt: checkPrompt, timeoutMs, signal: bound.signal, mount: opts.reviewBase.reviewerMount,
