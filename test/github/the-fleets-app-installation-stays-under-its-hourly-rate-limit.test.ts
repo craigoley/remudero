@@ -158,7 +158,7 @@ test("W1-T12553 criterion 2 and criterion 3: a paced PR listing admits each REST
       calls.push(args[1]);
       assert.ok(argv.includes("-i"));
       const body = args[1].includes("/pulls?")
-        ? JSON.stringify([{ number: 1, html_url: "u", updated_at: "t", head: { ref: "b", sha: "sha" } }])
+        ? JSON.stringify([{ number: 1, html_url: "u", updated_at: "t", head: { ref: "b", sha: "sha", repo: { full_name: "o/r" } } }])
         : JSON.stringify({ check_runs: [] });
       const headers = calls.length === 1
         ? `X-Ratelimit-Remaining: ${remaining}\r\nX-Ratelimit-Limit: 100\r\nX-Ratelimit-Reset: ${RESET_S}\r\nX-Ratelimit-Resource: core\r\n`

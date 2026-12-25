@@ -20,7 +20,7 @@
  */
 import { step, type Steps } from "./git-push.js";
 import type { PlanSafetyGit } from "./plan-pr-merge-safety.js";
-import { combinedStatusRestArgs, openPrsRestArgs } from "./open-prs-rest.js";
+import { combinedStatusRestArgs, openPrsRestArgs, ownHeadRows } from "./open-prs-rest.js";
 import { REVIEW_CONTEXT } from "./review.js";
 
 /** The ledger row a refusal writes: both PRs, the shared commits, and why. */
@@ -209,7 +209,7 @@ export function* sharedCommitsGuardSteps(prUrl: string, opts: SharedCommitsReadO
     try {
       const rows = yield* step(() => opts.rest(openPrsRestArgs(target.owner, target.repo)));
       if (!Array.isArray(rows)) throw new Error("the open-PR list was not an array");
-      heads = rows.flatMap((row: { number?: unknown; head?: { sha?: unknown } }) =>
+      heads = ownHeadRows(rows, target.owner, target.repo).flatMap((row) =>
         typeof row?.number === "number" && typeof row.head?.sha === "string" ? [{ prNumber: row.number, headSha: row.head.sha }] : []);
     } catch (error) {
       // Reason: with no open-PR list nothing shows the head is free of another PR's commits; the arm holds.

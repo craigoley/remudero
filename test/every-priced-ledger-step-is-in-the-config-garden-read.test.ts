@@ -58,6 +58,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   // W1-T12417: a judge shadow's decision request, under a `decision-<uuid>` run id; its pr_url names the judged PR.
   "decision.answered": A_LANE_RUN_ID,
   "queue_judge.prediction": A_LANE_RUN_ID, // W1-T17743: the queue-judge garden's row, under the daemon's run_id; its pr_url names the re-rank's landing
+  "pr.left_to_person": A_LANE_RUN_ID, // W1-T18901: a PR the fleet leaves to a person, under its own run_id
   // The sweep.
   "main.repair.pr_unreadable": A_LANE_RUN_ID,
   "main-repair.pr_opened": A_LANE_RUN_ID,

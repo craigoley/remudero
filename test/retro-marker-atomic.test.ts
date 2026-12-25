@@ -682,8 +682,8 @@ function setupFakeRetroFixture(
       // A green run goes on into review, which reads the PR's own url off this row the way every real
       // REST pulls response carries it; the red-CI variants never get that far and keep the old shape.
       opts.ciGreen
-        ? `    */pulls/*) echo '{"number":999999,"html_url":"https://github.com/craigoley/remudero/pull/999999","state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef"}}'; exit 0 ;;`
-        : `    */pulls/*) echo '{"number":999999,"state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef"}}'; exit 0 ;;`,
+        ? `    */pulls/*) echo '{"number":999999,"html_url":"https://github.com/craigoley/remudero/pull/999999","state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef","repo":{"full_name":"craigoley/remudero"}}}'; exit 0 ;;`
+        : `    */pulls/*) echo '{"number":999999,"state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef","repo":{"full_name":"craigoley/remudero"}}}'; exit 0 ;;`,
       `    */check-runs*) echo '{"check_runs":[{"name":"ci","status":"completed","conclusion":"${opts.ciGreen ? "success" : "failure"}"}]}'; exit 0 ;;`,
       `    */status) echo '{"statuses":[]}'; exit 0 ;;`,
       `  esac`,

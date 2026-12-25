@@ -381,7 +381,7 @@ if (a.includes("pulls?state=open")) {
     state: "open",
     body: "Remudero-Task: ${taskId}\\n",
     updated_at: "2026-07-30T00:00:00Z",
-    head: { ref: "${branch}", sha: "${sha}" },
+    head: { ref: "${branch}", sha: "${sha}", repo: { full_name: "o/r" } },
     auto_merge: null,
   }]));
   process.exit(0);

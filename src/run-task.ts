@@ -750,9 +750,12 @@ import {
   type OpenPrRest,
   SECURITY_MERGE_POLICY_CONTEXT,
   fetchSinglePrRestAsync,
+  headRepositoryRefusal,
+  type LeftToPerson,
   liveStateFromRest,
   mapRestPr,
   openPrsRestArgs,
+  ownHeadRows,
   paceGhEntry,
   paceGhEntryAsync,
   prStateFromRest,
@@ -767,6 +770,7 @@ import {
   type RestRollupEntry,
   fetchBoardPrsRestAsync,
 } from "./lib/open-prs-rest.js";
+import { leftToPersonRecorder } from "./lib/left-to-person.js";
 import { mainCeilingLogReducer, mainRepairRecordsFromLedger, mainRepairMergesBrief, reviewerRegressionRevertText, type MainCeilingLogVerdict, type MainRatchetRecordOutcome, type MainRatchetRecordRequest, type MainRepairFixRequest, type MainRepairLane, type MainRepairRevertOutcome, type MainRepairRevertRequest } from "./lib/main-health-rung.js";
 import { emailChannel, imessageChannel, notify, renderEscalationPing, type NotifyChannel } from "./lib/notify.js";
 import {
@@ -6862,8 +6866,8 @@ async function restRollupFor(
   return attachPostedGateIds(rollup, runs);
 }
 
-export function fetchOpenPrsWithPostedIds(owner: string, repo: string, fetch: GhApiFetcher): OpenPrRest[] {
-  return runStepsSync(openPrsWithPostedIdsSteps(owner, repo, fetch));
+export function fetchOpenPrsWithPostedIds(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson): OpenPrRest[] {
+  return runStepsSync(openPrsWithPostedIdsSteps(owner, repo, fetch, left));
 }
 
 /**
@@ -12112,7 +12116,7 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
     "--repo",
     slug,
     "--json",
-    "number,url,title,body,headRefOid,headRefName,baseRefName,author,statusCheckRollup,commits,mergeStateStatus,autoMergeRequest",
+    "number,url,title,body,headRefOid,headRefName,baseRefName,author,statusCheckRollup,commits,mergeStateStatus,autoMergeRequest,isCrossRepository",
   ])) as {
     number: number;
     url: string;
@@ -12128,6 +12132,12 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
     autoMergeRequest?: unknown;
   };
   const config = deps.config ?? loadConfig();
+  const refusal = headRepositoryRefusal(view, owner, repo);
+  if (refusal !== undefined) {
+    leftToPersonRecorder(ledgerPathFor(config), "dep-review")({ number: view.number, url: view.url, headSha: view.headRefOid }, refusal);
+    console.error(`rmd dep-review: PR #${view.number} is left to a person: ${refusal}`);
+    return 2;
+  }
   const adoptionComment = flagValue(rest, "--admission-adopt-comment");
   await observeAdmissionDisposition(config.contributorAdmission,
     { owner, repo, prNumber: view.number, headSha: view.headRefOid }, config.root,
@@ -22451,7 +22461,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
 async function fetchOpenPrsRestAsync(owner: string, repo: string, read: (args: string[]) => Promise<unknown>): Promise<OpenPrRest[]> {
   const rows = (await read(openPrsRestArgs(owner, repo))) as RestPullRow[];
   const prs: OpenPrRest[] = [];
-  for (const row of rows) {
+  for (const row of ownHeadRows(rows, owner, repo)) {
     const pr = mapRestPr(row);
     try {
       prs.push({ ...pr, statusCheckRollup: await rollupForAsync(owner, repo, pr.headRefOid, read) });
@@ -30777,7 +30787,7 @@ export function buildOpenPrViews(owner: string, repo: string, ledgerPath: string
   const fetch = deps.fetch ?? ghJson;
   return runStepsSync(openPrViewSteps(owner, repo, ledgerPath, deps, {
     read: fetch,
-    openPrRows: () => paceGhEntry(deps.pacer, isGhRateLimitError, () => fetchOpenPrsWithPostedIds(owner, repo, fetch)),
+    openPrRows: () => paceGhEntry(deps.pacer, isGhRateLimitError, () => fetchOpenPrsWithPostedIds(owner, repo, fetch, leftToPersonRecorder(ledgerPath, "listing"))),
     ciFailures: deps.fetchCiFailureEvidence ?? fetchCiFailures,
     requiredContexts: readRequiredStatusCheckContexts,
   }));
@@ -41761,7 +41771,7 @@ export async function openMainRatchetRecordPr(
 
     const listed = (await fetch(["api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`])) as unknown;
     if (!Array.isArray(listed)) throw new Error("GitHub's open pull request list was not a list");
-    const open = (listed as Array<{ number?: unknown; html_url?: unknown; head?: { ref?: unknown; sha?: unknown } }>).flatMap((pr) =>
+    const open = ownHeadRows(listed as RestPullRow[], owner, repo).flatMap((pr) =>
       typeof pr.number === "number" && typeof pr.html_url === "string" && typeof pr.head?.sha === "string"
         ? [{ number: pr.number, url: pr.html_url, ref: String(pr.head.ref ?? ""), sha: pr.head.sha }]
         : [],

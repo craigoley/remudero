@@ -45,7 +45,7 @@ function board(opts: { delayMs?: number } = {}) {
   const row = (n: number) => ({
     number: n, html_url: `https://github.com/o/r/pull/${n}`, state: "open", draft: false, title: `fix: ${n}`,
     body: `Remudero-Task: W1-T${n}`, updated_at: clockAt(0), created_at: clockAt(0),
-    head: { ref: `run-W1-T${n}-1`, sha: heads.get(n) },
+    head: { ref: `run-W1-T${n}-1`, sha: heads.get(n), repo: { full_name: "o/r" } },
   });
   const prOfHead = (path: string) => [...heads].find(([, sha]) => path.includes(`/${sha}/`))?.[0];
   const answer = (path: string): unknown => {
@@ -131,7 +131,7 @@ test("W1-T12530 criterion 1: the light pass timing row names the time of each vi
   const pull = {
     number: 1253001, html_url: `https://github.com/o/${repo}/pull/1253001`, state: "open", draft: false, title: "fix: x",
     body: "Remudero-Task: W1-T1253001", updated_at: clockAt(0), created_at: clockAt(0),
-    head: { ref: "run-W1-T1253001-1", sha: "head-c1" },
+    head: { ref: "run-W1-T1253001-1", sha: "head-c1", repo: { full_name: `o/${repo}` } },
   };
   const gh = ghShim([
     { when: "state=open", stdout: JSON.stringify([pull]) },

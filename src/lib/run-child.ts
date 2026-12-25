@@ -1637,7 +1637,7 @@ export async function decideReviewPath<T>(
 
 const STALE_AT_OWN_START = "reviewer-stale-at-start";
 const VERDICT_CAUSES: ReadonlySet<string> = new Set(["verdict-failure", "verdict-pending", "verdict-not-success"]);
-const NO_VERDICT_CAUSES: ReadonlySet<string> = new Set(["closed-before-review", "review-claim-held", "own-task-record-missing"]);
+const NO_VERDICT_CAUSES: ReadonlySet<string> = new Set(["closed-before-review", "left-to-person", "review-claim-held", "own-task-record-missing"]);
 
 /** W1-T12226: `verdict` when the child posted its verdict status, `no_verdict` when it correctly had nothing to post. */
 function freshTreeEndedAs(code: number, cause: string): "verdict" | "no_verdict" | "defect" {
