@@ -21,7 +21,9 @@ type Evaluation = {
 };
 type Classify = (criteria: Criterion[], mergeBase: string) => Array<{ proof: string }>;
 
-const gate = (await import("#scripts/proof-discrimination-gate.mjs")) as unknown as {
+// @ts-expect-error The gate script is an executable .mjs with no declaration file.
+const gateModule = await import("#scripts/proof-discrimination-gate.mjs");
+const gate = gateModule as unknown as {
   evaluateProofDiscrimination: (criteria: Criterion[], base: string, run: (proof: string, base: string) => ProofResult,
     opts?: { classifyGreps?: Classify }) => Evaluation;
   sharedStaleGreps: (root: string) => Classify;
