@@ -3338,12 +3338,15 @@ function proofInstallPlan(cwd: string, nodeModulesExists: boolean, stateDir: Pro
   return { arm: "seed", store: "state-dir", root: join(dir, REVIEWER_PROOF_SEED_STORE) };
 }
 
+/** A proof checkout's install, the same for its first install and for a later refresh (W1-T18892). */
+function checkoutInstallCommand(pnpm?: PnpmTool): [string, readonly string[], NodeJS.ProcessEnv] {
+  if (pnpm === undefined) return ["npm", PROOF_INSTALL_ARGS, proofInstallEnv()];
+  const { command, args, env } = installCommand(pnpm, proofInstallEnv(), { npmArgs: PROOF_INSTALL_ARGS, proof: true });
+  return [command, args, env];
+}
+
 function proofInstallCommand(cwd: string, plan: RunnablePlan): [string, readonly string[], NodeJS.ProcessEnv] {
-  if (plan.arm === "pnpm") {
-    const { command, args, env } = installCommand(plan.tool, proofInstallEnv(), { npmArgs: PROOF_INSTALL_ARGS, proof: true });
-    return [command, args, env];
-  }
-  if (plan.arm === "npm-ci") return ["npm", PROOF_INSTALL_ARGS, proofInstallEnv()];
+  if (plan.arm !== "seed") return checkoutInstallCommand(plan.arm === "pnpm" ? plan.tool : undefined);
   const env = proofInstallEnv();
   // The state-dir store installs with npm's own cache (HOME/.npm, the one npm ci uses today), never a cold one of its own.
   if (plan.store === "state-dir" && env.HOME) env.npm_config_cache = join(env.HOME, ".npm");
@@ -3622,13 +3625,6 @@ function releaseOwnedCache(whitelisted: WhitelistedProof, cache: ProofCache | un
   whitelisted.proofCacheRelease = outcome;
 }
 
-/** The staged refresh's install. npm keeps its own command; pnpm runs as a proof install does (W1-T17911). */
-function toolchainInstallCommand(tool: Exclude<InstallTool, RefusedTool>): [string, readonly string[], { env?: NodeJS.ProcessEnv }] {
-  if (tool.kind === "npm") return ["npm", ["ci"], {}];
-  const { command, args, env } = installCommand(tool, proofInstallEnv(), { npmArgs: [], proof: true });
-  return [command, args, { env }];
-}
-
 function copyToolchainInputs(tool: Exclude<InstallTool, RefusedTool>, from: string, stage: string): void {
   const names = tool.kind === "npm" ? ["package.json", "package-lock.json"] : tool.inputs.filter((name) => existsSync(join(from, name)));
   for (const name of names) copyFileSync(join(from, name), join(stage, name));
@@ -3690,8 +3686,8 @@ export function refreshProofToolchain(
   try {
     stage = mkdtempSync(join(dirname(installRoot), ".rmd-review-stage-"));
     copyToolchainInputs(tool, installRoot, stage);
-    const [command, args, env] = toolchainInstallCommand(tool);
-    exec(command, args, { cwd: stage, stdio: "pipe", timeout: 120_000, killSignal: "SIGKILL", ...env });
+    const [command, args, env] = checkoutInstallCommand(tool.kind === "pnpm" ? tool : undefined);
+    exec(command, args, { cwd: stage, stdio: "pipe", timeout: 120_000, killSignal: "SIGKILL", env });
     const stagedModules = join(stage, "node_modules");
     // npm ci for a package with no dependencies can succeed without creating this directory.
     mkdirSync(stagedModules, { recursive: true });
@@ -3806,8 +3802,8 @@ export async function refreshProofToolchainAsync(
     copyToolchainInputs(tool, installRoot, stage);
     if (ops.install) await ops.install(stage);
     else {
-      const [command, args, env] = toolchainInstallCommand(tool);
-      await execFileAsync(command, args, { cwd: stage, timeout: 120_000, killSignal: "SIGKILL", ...env });
+      const [command, args, env] = checkoutInstallCommand(tool.kind === "pnpm" ? tool : undefined);
+      await execFileAsync(command, args, { cwd: stage, timeout: 120_000, killSignal: "SIGKILL", env });
     }
     const stagedModules = join(stage, "node_modules");
     // npm ci for a package with no dependencies can succeed without creating this directory.

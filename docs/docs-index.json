@@ -1976,6 +1976,12 @@
       "grepHint": "HEAD vs origin/main rebase measurement"
     },
     {
+      "path": "docs/recon/w1-t15500-self-check-proof-path.md",
+      "title": "Why the self-check reviewer re-ran cited proofs literally (W1-T15500)",
+      "summary": "Read at HEAD 497b147d93. Line numbers drift.",
+      "grepHint": "Why the self-check reviewer re-ran cited proofs literally (W1-T15500)"
+    },
+    {
       "path": "docs/recon/w1-t16298-task-record-missing.md",
       "title": "W1-T16298 task record location",
       "summary": "W1-T16298 was filed in the ops catalog and never merged into the public `plan/tasks.d` history checked here.",

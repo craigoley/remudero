@@ -4488,14 +4488,9 @@ export function syncPlanFromOrigin(
   }
   // W1-T245: origin/main's plan/tasks.d/ shards belong to the synced view too, so it equals
   // loadPlan over a real checkout — everything from origin/main blobs, never the working tree (W1-T60 unweakened).
-  // READ IN ONE BATCH AND MERGED IN MEMORY. This used to write the monolith and every shard into
-  // a temp directory purely so `loadPlan` would have a directory to glob, at the cost of one
-  // `git show` spawn plus one file write PER SHARD — 1,079 of each, 4.3 s, on every dispatching
-  // daemon tick (measured 2026-09-05). `mergePlanBlobs` applies loadPlan's OWN merge contract
-  // (duplicate id across monolith/shard fails loud, every `depends_on` resolves within the
-  // merged view) to the bytes directly, so the returned Plan is deep-equal to what the temp-file
-  // round trip produced; only the LABEL in an error message changes, from a temp path nobody
-  // could look up to the `origin/main:<path>` the bytes actually came from.
+  // Read in one batch and merged in memory: one `git show` and one file write per shard cost 4.3 s on every dispatching
+  // tick (2026-09-05). `mergePlanBlobs` applies loadPlan's own merge contract, so the Plan is deep-equal to what loadPlan
+  // returns; error messages name `origin/main:<path>`.
   return syncedPlanFromBlobs(relPath, blob, readOriginShardsAtRef(repoDir, dirname(relPath)), staleDispatch, opts.quarantine);
 }
 
@@ -12943,14 +12938,6 @@ export function mintNextTaskIdWithHistory(opts: {
   // injected thunk), so the remote read belongs on this side of the seam, beside
   // `taskIdsEverFiled`'s own git reader. Wired at THIS one function rather than at each of the
   // five `mintNextTaskIdWithHistory` call sites, so every caller inherits the current ceiling and no call site can silently opt out of it.
-  // SCOPE: `src/run-task.ts` is NOT in W1-T2710's declared `files:`. The widening is the same one
-  // W1-T1039 made in this exact function and for the same structural reason — a seam in
-  // `task-id.ts` with no producer here is a dead parameter (the #339/W1-T281 shape: removing the
-  // assignment fails no test), and the shard's own rationale asks for a source "that cannot
-  // silently lag", which only this side can supply. Recorded here and in the PR body because the
-  // linter refuses the shard edit that would record it there: adding a path outside plan scope to
-  // a `verify: auto` task's `files:` trips `rule15FilingViolation`. The review's `scope_violation`
-  // is ADVISORY and its own doc names review-ratified widenings as legitimate.
   const base = mintNextTaskId({
     planPath: opts.planPath,
     openPrTexts: opts.openPrTexts,
@@ -12973,21 +12960,6 @@ export function mintNextTaskIdWithHistory(opts: {
     // id keeps returning that id from `git log -p` forever. MEASURED before this line existed, with
     // the library bound already in place: the verb reported `shards 1044` (bounded, correct) beside
     // a history term six orders of magnitude higher, and still answered out of range.
-    // SCOPE: `src/run-task.ts` was NOT in W1-T1039's declared `files:` as filed. The shard names
-    // this exact case — "IF an implementer finds that term cannot be bounded without editing
-    // run-task.ts, the widening must be ratified before it is made and the W1-T471 cost accepted in
-    // writing then" — and it cannot: `taskIdsEverFiled` and this fold both live here, and no
-    // function in `task-id.ts` ever sees the history value. RATIFIED BY THE OPERATOR BEFORE THIS
-    // EDIT WAS MADE, and the W1-T471 cost accepted with it: this file carries 245 of 626 records,
-    // so naming it costs one effective dispatch lane while the task is in flight.
-    // THE SHARD'S `files:` IS DELIBERATELY NOT AMENDED, because the linter refuses that: adding
-    // either this path or the shard's own to a `verify: auto` task's `files:` trips
-    // `rule15FilingViolation` — "editing a task record removes a claim:/proof: line, and with a
-    // path outside plan scope the reviewer's planOnly carve-out is gone, so criteriaTampered
-    // refuses the PR however good the work is" (measured: `rmd lint-plan` exit 1 on that edit).
-    // So the widening is recorded HERE and in the PR body, and the review's `scope_violation`
-    // advisory is the expected, correct outcome — its own doc lists "operator-instructed or
-    // review-ratified widenings" among the legitimate cases and states it "does not affect remudero-review's verdict".
     const allocatableHistoryIds = history.ids.filter(isAllocatableTaskId);
     historyMax = allocatableHistoryIds.length ? Math.max(...allocatableHistoryIds) : null;
     historyDegraded = history.degraded;
@@ -34932,12 +34904,8 @@ export async function escalateCommand(
     if (deliversRealtime(config.root)) {
       // W1-T144: the real-time ping deep-links to the console card alongside the GitHub
       // issue URL, same as the digest's own escalations line (digest.ts's renderDigest).
-      // W1-T2696 — SCOPE WIDENING, STATED RATHER THAN SLIPPED IN. This one call site is the
-      // fleet's only real-time ping, and it is in run-task.ts, which is NOT in W1-T2696's
-      // `files:`. The renderer, the link minting and the answer routes all live inside the
-      // declared scope; without this line they would ship inert, which is the "declared but
-      // unreachable" class serve.ts's own history has three prior instances of. The scope guard
-      // flags this as an overrun (advisory, never blocking) and the PR body names it.
+      // W1-T2696: this call site is the fleet's only real-time ping; without this line the renderer, the links and the answer
+      // routes would be unreachable.
       // A secret that cannot be read degrades to today's text rather than dropping the page:
       // renderEscalationPing takes `secret` as optional for exactly this reason.
       let linkSecret: string | undefined;

@@ -49,6 +49,16 @@ export const ONE_TEST_SUITE_AT_A_TIME_LINE =
   "floor refuses it); a single file or --test-name-pattern is fine, and `rmd preflight --coverage` " +
   "runs the coverage shards one after another.";
 
+/** W1-T18885: what a first build agent tests itself. "Run ONE full test suite at a time" read as leave to run them all: in
+ *  three days builds waited 629 minutes on test runs that named no file, and 206 commands were cut off at ten minutes. */
+export const BUILD_TEST_SCOPE_LINES: readonly string[] = [
+  "Run the test files that cover your change, by name. Do not run the whole test suite or",
+  "`rmd preflight --fast`: the harness runs the fast checks before the pull request opens, and CI runs the",
+  "tests your change can reach. Your shell tool may stop a command after 10 minutes, so split a long list of",
+  "files over several commands, one after another: never background or parallelize `node --test` runs (the",
+  "deny floor refuses it). `rmd preflight --coverage` runs the coverage shards one after another.",
+];
+
 /**
  * W1-T142: `git reset --soft origin/main` forged a merge-base and silently reverted unrelated
  * merged work. Return out-of-scope paths to catch phantom reverts and scope creep.
@@ -1587,7 +1597,7 @@ export function renderImplementPromptWithParts(
     "# TASK",
     partValue("task_body"),
     "",
-    ONE_TEST_SUITE_AT_A_TIME_LINE,
+    ...BUILD_TEST_SCOPE_LINES,
     ...(speaksOfFetching([task.title, task.design, task.amendment, ...(task.acceptance ?? []).map((c) => c.claim)].join("\n"))
       ? NO_INVENTED_INPUTS_LINES : []),
     // Shared verbatim with the post-compaction ANCHOR (compaction.ts,

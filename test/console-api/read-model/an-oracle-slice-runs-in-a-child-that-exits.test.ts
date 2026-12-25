@@ -82,7 +82,8 @@ test("C5: an oracle slice runs in a child process that answers, exits, and names
   const results: OracleSliceResult[] = [];
   oracle.run(request({ stateDir, ledgerDir, dbPath: db.path, lease: { name: got.lease.name, holder: "c5", ttlMs: got.lease.ttlMs },
     window: { t0: at - 1, t1: at + 10_000 }, mark: readIngestMark(db, at) }), (result) => results.push(result));
-  await until(() => rows.some((r) => r.step === READ_MODEL_ORACLE_CHILD_STEP));
+  // A loaded runner starts a tsx child slowly: wait for the exit row itself, far past an idle host's ten seconds.
+  await until(() => rows.some((r) => r.step === READ_MODEL_ORACLE_CHILD_STEP), 180_000);
   assert.deepEqual(results, [{ ok: true, rows: 3, elapsedMs: results[0]?.ok ? results[0].elapsedMs : -1 }], "the slice compared the fixture's three rows");
   const row = rows.find((r) => r.step === READ_MODEL_ORACLE_CHILD_STEP)?.extra;
   assert.equal(row?.outcome, "ok");
@@ -101,6 +102,25 @@ test("C5: an oracle slice runs in a child process that answers, exits, and names
   assert.equal(pids.length, 1);
   assert.equal(isAlive(pids[0]!), false, "no process outlives its slice");
   assert.equal(ballast[0], 1);
+});
+
+test("W1-T17849 pins the cause of the intermittent failure", async (t) => {
+  // The failing order: the child starts late, answers, then exits. Only the exit row is the end of the slice, so a waiter
+  // that stops at the answer (or at a short deadline) reads the row before it exists.
+  const rows: Row[] = [];
+  const oracle = childOracle({
+    workerUrl: childModule(t, `process.send({ type: "ready" });\nprocess.on("message", (m) => setTimeout(() => process.send({ type: "done", id: m.id, result: { ok: true, rows: 0, elapsedMs: 0 }, maxRssBytes: 1 }, () => setTimeout(() => process.exit(0), 700)), 700));\n`),
+    log: (step, extra) => rows.push({ step, extra }) });
+  onReadModelClose(t, () => oracle.close());
+  const results: OracleSliceResult[] = [];
+  oracle.run(request(), (result) => results.push(result));
+  await until(() => results.length === 1, 60_000);
+  assert.equal(rows.some((r) => r.step === READ_MODEL_ORACLE_CHILD_STEP), false, "the answer comes before the exit row");
+  await until(() => rows.some((r) => r.step === READ_MODEL_ORACLE_CHILD_STEP), 60_000);
+  assert.deepEqual(results, [{ ok: true, rows: 0, elapsedMs: 0 }]);
+  const row = rows.find((r) => r.step === READ_MODEL_ORACLE_CHILD_STEP)?.extra;
+  assert.equal(row?.outcome, "ok");
+  assert.equal(row?.code, 0);
 });
 
 test("C5: an oracle child that dies mid-slice fails it as died, and the next slice starts a fresh child", async (t) => {
