@@ -4,7 +4,8 @@
  * A project thread cannot reach the host, so every ledger question waited for a host session to run a script by hand.
  * A thread now commits `requests/<id>.json` to the `log-requests` branch. The daemon it names marks the request seen,
  * reads the ledger once for all waiting requests of a similar window (W1-T18374), in one low-priority child that is given no
- * credential, and commits every `answers/<id>.md` of that read together.
+ * credential, and commits every `answers/<id>.md` of that read together. Beside a read of old archives, a second child may
+ * answer recent requests (W1-T19006).
  *
  * INVARIANT answers-change-nothing: a pass never posts a status, comment or pull request, never writes any ref but
  * `refs/heads/log-requests`, refuses a destination GitHub does not report private (checked before every write), and
@@ -13,6 +14,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { setPriority } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { automationRedactionViolation } from "./automation-action.js";
 import { clockFromMillisFn, type Clock } from "./clock.js";
 import {
@@ -98,6 +100,8 @@ export interface LogRequestPorts {
   /** True on the core daemon, which closes requests that no daemon can take. */
   primary: boolean;
   headroom: () => number | undefined;
+  /** Resolves after `ms`; it sets how often a long read looks for short requests beside it. */
+  sleep?: (ms: number) => Promise<void>;
   /** One read of the ledger for all of `requestTexts`; the answers come back in their order. */
   run: (requestTexts: readonly string[]) => Promise<LogRequestRun>;
   log: (step: string, extra: Row) => void;
@@ -218,7 +222,8 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     return result;
   };
 
-  const pass = async (): Promise<LogRequestPassResult> => {
+  /** `busy` holds the requests of a long read that is still running; a pass beside it leaves them alone and starts no second long read. */
+  const pass = async (busy: ReadonlySet<string> = new Set()): Promise<LogRequestPassResult> => {
     const destination = ports.destination();
     if ("off" in destination) return { state: "off", why: destination.off };
     const branch = logRequestBranch(ports, destination);
@@ -259,6 +264,7 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     const refusals = unreadable.map((id) => refusal(id, `this file name cannot be used: ${LOG_REQUEST_NAME_RULE}`));
     const mine: OpenRequest[] = [];
     for (const [id, since] of firstSeenMs) {
+      if (busy.has(id)) continue;
       const entry = open.get(id)!;
       const oversized = entry.size > LOG_REQUEST_MAX_BYTES;
       const text = oversized ? "" : await branch.text(entry);
@@ -286,7 +292,7 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     for (const [at, furthest] of READ_REACHES_MS.entries()) {
       const group = mine.filter((r) => reachMs(r) <= furthest && reachMs(r) > (READ_REACHES_MS[at - 1] ?? -Infinity))
         .sort((a, b) => b.request.sinceMs - a.request.sinceMs);
-      if (group.length > 0 && !(await readTogether(group, furthest))) waiting = true;
+      if (group.length > 0 && ((busy.size > 0 && at > 0) || !(await readTogether(group, furthest)))) waiting = true;
     }
     if (answered.length + refused.length > 0) return { state: "closed", answered, refused };
     settledHead = waiting ? undefined : head;
@@ -312,7 +318,8 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
       const batch = fits.slice(0, takeNext.get(furthest) ?? Math.ceil(fits.length / 2 ** cutOff));
       const asked = batch.map((r) => ({ ...r, seen: { state: "running", attempts: r.seen.attempts + 1 } }));
       await mark(batch, "running", (seen) => seen.attempts + 1);
-      const run = await ports.run(batch.map((r) => r.text));
+      const reading = ports.run(batch.map((r) => r.text));
+      const run = await (furthest === READ_REACHES_MS[0] ? reading : besideShortReads(reading, new Set(batch.map(({ id }) => id))));
       if (run.outcome === "answered") {
         takeNext.delete(furthest);
         await close(batch.map(({ id, text, request }, i) => {
@@ -331,6 +338,26 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
       takeNext.set(furthest, Math.max(1, Math.floor(batch.length / 2)));
       await mark(asked, run.outcome === "memory" ? "waiting for memory" : "waiting for a smaller read", (seen) => seen.attempts - 1);
       return false;
+    }
+  };
+
+  /**
+   * W1-T19006: a read of old archives can take an hour on a busy host, and from 12-21 to 12-25 it held up 522 of 1,925 short
+   * requests on core. While `reading` runs, new requests of the shortest reach get reads of their own, one at a time, each
+   * only with the memory it needs. A failed look is one row; it never ends the long read.
+   */
+  const besideShortReads = async (reading: Promise<LogRequestRun>, busy: ReadonlySet<string>): Promise<LogRequestRun> => {
+    let done = false;
+    const ended = reading.finally(() => { done = true; });
+    for (;;) {
+      await Promise.race([ended, (ports.sleep ?? ((ms) => delay(ms, undefined, { ref: false })))(LOG_REQUEST_POLL_MS)]);
+      if (done) return ended;
+      try {
+        await pass(busy);
+      } catch (e) {
+        // deliberate: the short requests stay open for the next look, and the long read goes on.
+        ports.log(LOG_REQUEST_PASS_FAILED_STEP, { error: errorText(e), phase: "beside" });
+      }
     }
   };
 
