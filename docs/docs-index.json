@@ -1778,6 +1778,12 @@
       "grepHint": "Kimi-K3.1-Pro canary ruling status"
     },
     {
+      "path": "docs/recon/ledger-retained-set-census.md",
+      "title": "Ledger retained-set census: step reads the falsifier cannot see",
+      "summary": "A read-only census (W1-T18819) taken at `bda6cd5430`. No source or test file changed.",
+      "grepHint": "Ledger retained-set census: step reads the falsifier cannot see"
+    },
+    {
       "path": "docs/recon/light-pass-review-admission-order-and-width.md",
       "title": "Light-pass review admission: order and width (W1-T10992)",
       "summary": "Recon only. This report changes no code, configuration or ledger. Any change it recommends is a separate filing.",
