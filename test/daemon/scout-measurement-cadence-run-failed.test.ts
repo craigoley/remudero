@@ -14,6 +14,7 @@ import { ROUTING_EXPERIMENTS, type RoutingExperiment } from "#src/lib/routing-ex
 import { recordRoutingPolicyEstimates } from "#src/lib/routing-policy-estimate.js";
 import { drainDetachedSweepActions } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 // The scout's rows were mostly the cadence child ending with "routing result|policy ledger unreadable": compaction merged
 // archives away while the pass read them. These drive the two passes that threw, through the daemon's own child logging.
@@ -72,6 +73,7 @@ async function daemonRows(stateDir: string, passes: () => Promise<void>) {
   let stopChecks = 0;
   // The one task is already merged, so nothing dispatches; the second stop check ends the loop after one iteration.
   await runDaemon(loadPlan(planPath), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => true,
     runOne: async () => { throw new Error("no task is runnable"); },
     checkStop: () => (++stopChecks > 1 ? "one iteration" : undefined),
