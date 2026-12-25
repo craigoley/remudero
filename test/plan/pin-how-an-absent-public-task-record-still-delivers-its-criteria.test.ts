@@ -25,7 +25,7 @@ function fixtureTask(): Task {
       { claim: CLAIM_A, proof: PROOF_A },
       { claim: CLAIM_B, proof: PROOF_B },
     ],
-  } as Task;
+  } as unknown as Task;
 }
 
 test("W1-T18841 criterion 1: an absent public task record delivers its acceptance criteria inline", () => {
