@@ -4,7 +4,7 @@
 // The aggregate delivery keys ONE thread per source, so a suite that starts drifting is a comment
 // on an old issue: nobody is paged about a new suite because nothing new opens. This reads the
 // sweep's report, finds the NEW DRIFT section and delivers each suite as its own issue, keyed
-// `clock-sweep:<suite>` and looked up WITHOUT the label filter, so a thread a human relabelled is
+// `clock-sweep:<suite>` (a folder's `/` written as `:`) and looked up WITHOUT the label filter, so a thread a human relabelled is
 // commented on and never duplicated weekly.
 //
 // Usage: node scripts/clock-sweep-deliver.mjs --report sweep-report.txt   (env: RUN_URL, RUN_WHEN)
@@ -19,7 +19,7 @@ import {
 } from "./needs-human-issue.mjs";
 
 const SOURCE = "clock-sweep";
-const SUITE_LINE_RE = /^ {2}test\/([A-Za-z0-9._-]+)\.test\.ts\s*$/;
+const SUITE_LINE_RE = /^ {2}test\/([A-Za-z0-9._/-]+)\.test\.ts\s*$/;
 
 /** Pure. The NEW DRIFT suites of a sweep report: `{suite, fuse, detail}`, fuse and detail null/empty when the block is absent. */
 export function parseNewDrift(reportText) {
@@ -44,7 +44,9 @@ export function parseNewDrift(reportText) {
 
 /** Pure. The delivery for one suite, built with needs-human-issue's own envelope. */
 export function issueFor(entry, { runUrl, when, maxBody } = {}) {
-  const source = `${SOURCE}:${entry.suite}`;
+  // An alert's source may hold `:` but no `/`, and one refused source refuses its whole artifact. No suite id holds a
+  // `:` (SUITE_LINE_RE), so two suites never share a source.
+  const source = `${SOURCE}:${entry.suite.replaceAll("/", ":")}`;
   const title =
     entry.fuse === 0
       ? `clock-sweep: ${entry.suite} fails with NO clock shift (a runner or environment defect, NOT clock drift)`
