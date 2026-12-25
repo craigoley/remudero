@@ -1593,6 +1593,7 @@
     "worker.flight_signal.tripped": "W1-T4049: an observe-only mid-run trip of the repetition or error-loop predicate, once per run per predicate; nothing halts or decides on it until its trip precision is measured.",
     "worker.output_abandoned": "W1-T18569: names a run whose exited worker left its output open, and how long the wait was; the run ends by itself, so an operator reads the row and no code decides on it.",
     "worker.tool_lineage_shadow": "W1-T11114: one fixed-schema shadow summary per worker closure of bounded tool-error episodes, for the flywheel and retro to price a later remedy; nothing decides on it and no scheduler, retry or policy reads it yet.",
+    "worker.untracked_memory_over_bound": "W1-T17834: names a process no tracked tree holds that passed the memory bound, for the operator to judge; it is never signalled and no code decides on the row.",
     "worktree.node_modules_skipped": "W1-T15903: an audit row that a product lane's worktree got no node_modules link because its target checkout has none (never core's tree); the worktree on disk is the state, and nothing decides on the row."
   }
 }

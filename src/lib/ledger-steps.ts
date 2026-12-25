@@ -1085,6 +1085,15 @@ const SEED_ROWS: readonly SeedRow[] = [
     writer: ["afterCheckPass"],
     outcomes: ["counted", "error"],
   },
+  {
+    step: "worker.untracked_memory_over_bound",
+    meaning:
+      "A process in the daemon's container that no tracked tree holds passed `bound_mib` of resident memory. The row names its " +
+      "`program`, redacted `args`, `parent_name` and `rss_mib`, once per pid and start time. It was NOT signalled: it may be a " +
+      "person's own command, so stopping it is the operator's call.",
+    writer: ["untrackedMemoryNamer"],
+    outcomes: ["named"],
+  },
 ];
 
 /** THE REGISTRY — every step this task has decoded so far, `family` derived from `step` (never

@@ -10,21 +10,30 @@
  * module owns the decision, the signal and both rows. A tracked root (a worker's own agent CLI) is never signalled; a
  * member over the bound is signalled once, and only after a fresh read of its start time still matches the sampled one,
  * so a recycled pid is never hit. A failed read, signal or write is caught, named in the row, and never stops sampling.
+ *
+ * W1-T17834: a process no tracked tree holds is only NAMED when it passes the same bound, never signalled — it may be a
+ * person's own command. That pass takes no signal port, so it cannot.
  */
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { parseProcStat } from "./host-memory-ledger.js";
+import { parseProcStat, type ProcessRow } from "./host-memory-ledger.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { redactProofOutput } from "./proofExecutor.js";
 
 /** BACKSTOP, OPERATOR RULING 2026-11-04 "Shadow, then enforce 8 GiB": about a third of memory.max, far above any healthy
  *  tree measured (2.8 GB). Changing it needs another ruling read from the worker.descendant_rss_peak population. */
 export const DESCENDANT_RSS_BOUND_MIB = 8192;
 export const DESCENDANT_MEMORY_KILLED_STEP = "worker.descendant_memory_killed";
 export const DESCENDANT_RSS_PEAK_STEP = "worker.descendant_rss_peak";
+export const UNTRACKED_MEMORY_OVER_BOUND_STEP = "worker.untracked_memory_over_bound";
+/** BACKSTOP on the program and argument text one row carries. */
+export const UNTRACKED_ARGS_MAX_CHARS = 500;
+/** BACKSTOP on the text redaction reads: an argv can be megabytes, and the patterns run on the daemon's loop. */
+const UNTRACKED_REDACT_MAX_CHARS = 8 * UNTRACKED_ARGS_MAX_CHARS;
 
 /** What the sampler knows about one member it read. `testFile` is set for a test runner's file child. */
 export interface MemberFacts {
@@ -144,5 +153,70 @@ export function descendantMemoryBoundHook(
         member_is_root: largest.root, ...(largest.testFile ? { test_file: largest.testFile } : {}),
         members_stopped: stopped });
     },
+  };
+}
+
+/** What the untracked pass may do: read /proc and write a row. No signal port, by design. */
+export interface UntrackedPorts {
+  readFile: (path: string) => string;
+  write: (row: LedgerLine) => void;
+}
+
+const shownText = (text: string): string =>
+  redactProofOutput(text.slice(0, UNTRACKED_REDACT_MAX_CHARS)).slice(0, UNTRACKED_ARGS_MAX_CHARS);
+
+/** The row naming one untracked process, or undefined when it is within the bound, has exited, or its pid was reused. */
+function untrackedRow(
+  { pid, parent, start }: ProcessRow, boundMib: number, readFile: UntrackedPorts["readFile"],
+): LedgerLine | undefined {
+  const rssKb = /^VmRSS:\s+(\d+)/m.exec(readFile(`/proc/${pid}/status`))?.[1];
+  if (rssKb === undefined || Number(rssKb) / 1024 <= boundMib) return undefined;
+  const [program, ...args] = readFile(`/proc/${pid}/cmdline`).replace(/\0+$/, "").split("\0");
+  if (!program) return undefined;
+  let parentName: string | null = null;
+  try {
+    if (parent > 0) parentName = shownText(readFile(`/proc/${parent}/comm`).trim()) || null;
+  } catch (error) {
+    void error; // The parent exited or is unreadable: the process is still named, its parent's name as null.
+  }
+  // Read last: the pid must still name the sampled process, or the memory and arguments above may be another's.
+  const stat = parseProcStat(readFile(`/proc/${pid}/stat`));
+  if (!stat || stat.zombie || stat.start !== start) return undefined;
+  return { run_id: "descendant-memory-bound", task_id: "MEMORY-BUDGET", step: UNTRACKED_MEMORY_OVER_BOUND_STEP,
+    pid, start, rss_mib: Math.round(Number(rssKb) / 1024), bound_mib: boundMib, parent_pid: parent,
+    parent_name: parentName, program: shownText(program), args: shownText(args.join(" ")) };
+}
+
+/** `self` and every process above it: a standby daemon's parent is the daemon it takes over from. */
+function selfAndAbove(rows: readonly ProcessRow[], self: number): Set<number> {
+  const parents = new Map(rows.map((row) => [row.pid, row.parent]));
+  const chain = new Set<number>();
+  for (let pid: number | undefined = self; pid !== undefined && !chain.has(pid); pid = parents.get(pid)) chain.add(pid);
+  return chain;
+}
+
+/**
+ * W1-T17834: names, once per (pid, start time), each listed process over the bound that is in no tracked tree (`held`)
+ * and is not the daemon. `rows` must be a COMPLETE listing: a partial one cannot say what a tree holds. NEVER throws.
+ */
+export function untrackedMemoryNamer(boundMib = DESCENDANT_RSS_BOUND_MIB) {
+  const named = new Set<string>();
+  return (rows: readonly ProcessRow[], held: ReadonlySet<number>, selfPid: number, ports: UntrackedPorts): void => {
+    const own = selfAndAbove(rows, selfPid);
+    const live = new Set<string>();
+    for (const row of rows) {
+      const key = `${row.pid}:${row.start}`;
+      live.add(key);
+      if (named.has(key) || held.has(row.pid) || own.has(row.pid)) continue;
+      try {
+        const line = untrackedRow(row, boundMib, ports.readFile);
+        if (!line) continue;
+        ports.write(line);
+        named.add(key); // Only once written: a failed write is tried again on the next pass.
+      } catch (error) {
+        void error; // It exited, or a read or the write failed: no row for it, and the pass goes on.
+      }
+    }
+    for (const key of named) if (!live.has(key)) named.delete(key);
   };
 }
