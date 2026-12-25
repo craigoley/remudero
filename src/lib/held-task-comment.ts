@@ -58,7 +58,7 @@ interface TaskHoldCheck {
   readAtMs?: number;
 }
 
-/** Each open pull request's newest hold reading, by URL. A hold is the task's, so a new head keeps a `held` reading. */
+/** Each open pull request's newest hold reading, by URL. A hold is the task's, so a new head keeps a `held` or `clear` reading. */
 const taskHolds = new Map<string, TaskHoldCheck>();
 export function resetTaskHolds(): void { taskHolds.clear(); }
 
@@ -109,14 +109,18 @@ export async function startTaskHoldReads<T extends HoldPr>(prs: readonly T[], de
     if (!holdReadDue(pr, lines)) continue;
     const earlier = taskHolds.get(pr.prUrl);
     const check: TaskHoldCheck = { headSha: pr.headSha, startedAtMs: systemClock.now(), running: true,
-      ...(earlier?.reading?.outcome === "held" ? { reading: earlier.reading } : {}) };
+      // A hold is the task's, not the head's: a new head stands on the last answer while the hold is read again. The review's
+      // publisher reads the hold once more, so a hold set in between still stops the verdict.
+      ...(earlier?.reading === undefined || earlier.reading.outcome === "unread" ? {} : { reading: earlier.reading, readAtMs: earlier.readAtMs }) };
     taskHolds.set(pr.prUrl, check);
     const heldRow = setHoldRow(pr, lines);
     const told = lines.findLast((row) => row.step === TASK_HOLD_COMMENT_STEP && row.pr_url === pr.prUrl);
     const settle = async (reading: TaskHoldReading): Promise<void> => {
       check.running = false;
       if (reading.outcome === "unread") {
-        check.reading ??= reading; // A hold last read as set stays set: a failed read is no evidence that it was lifted.
+        // A hold last read as set stays set: a failed read is no evidence that it was lifted. A kept `clear` gives way, so the
+        // next pass reads this head's hold again.
+        if (check.reading?.outcome !== "held") check.reading = reading;
         return;
       }
       check.reading = reading;

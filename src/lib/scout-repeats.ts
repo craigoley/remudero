@@ -9,12 +9,17 @@
  * ledger. A cause is one step and one ending; it is repeated once a task or a pull request reaches its limit
  * ({@link REPEAT_LIMITS}) in one UTC day on one daemon.
  *
+ * W1-T19001: an error step that comes back all day is a cause too. OBSERVED 2026-12-25: one product's daemon wrote the same
+ * `escalation.not_filed` row 4,028 times, and none of its alerts reached a person. The scout reads such steps in core's
+ * ledger only. For such a step an answer's subjects are hours of the day, its subject is the newest one, and the cause is the
+ * step alone, on however many daemons.
+ *
  * INVARIANT repeats-only-record: nothing here stops, holds or slows a build. A read that fails is one row, never a throw.
  */
 import { clockFromMillisFn, type Clock } from "./clock.js";
 import { slug } from "./feedback-docket.js";
 import { logRequestBranch } from "./log-request-answers.js";
-import { REPEAT_COLUMNS, REPEAT_LIMITS } from "./log-request.js";
+import { REPEAT_COLUMNS, REPEAT_ERROR_LIMIT, REPEAT_LIMITS } from "./log-request.js";
 import { privateRecordsDestination, registryInstanceNames, type EscalationRegistryRead } from "./plan-destination.js";
 import { ghMirrorApi, type GhJsonCall, type MirrorApi } from "./review-reasons-mirror.js";
 
@@ -108,7 +113,10 @@ export function liveRepeatPorts(o: { stateDir: string; owner: string; repo: stri
 }
 
 /** The name a cause is filed under: a dotted word, so the scout's own rules for steps hold for it. */
-export const repeatCause = (step: string, ending: string): string => `repeat.${step.replaceAll(/[._]/g, "-")}.${slug(ending, 60).replace(/-+$/, "")}`;
+export const repeatCause = (step: string, ending: string): string =>
+  `repeat.${step.replaceAll(/[._]/g, "-")}${isAttemptEnd(step) ? `.${slug(ending, 60).replace(/-+$/, "")}` : ""}`;
+/** Whether `step` ends a paid attempt; any other step an answer names is an error step (W1-T19001). */
+export const isAttemptEnd = (step: string): boolean => REPEAT_LIMITS[step] !== undefined;
 export const isRepeatCause = (step: string): boolean => step.startsWith("repeat.");
 
 /** One daemon's day of one cause that is repeated somewhere. */
@@ -128,10 +136,12 @@ function latestDays(rows: readonly Row[]): Row[] {
   return [...latest.values()];
 }
 const endingsOf = (row: Row): RepeatEnding[] => row.endings as RepeatEnding[];
-const isRepeated = (e: RepeatEnding): boolean => e.most >= (REPEAT_LIMITS[e.step] ?? Infinity);
+const isRepeated = (e: RepeatEnding): boolean => isAttemptEnd(e.step) ? e.most >= REPEAT_LIMITS[e.step]! : e.rows >= REPEAT_ERROR_LIMIT.rows && e.subjects >= REPEAT_ERROR_LIMIT.hours;
 
 /** A longer stretch than this also holds what happened before a fix, so it cannot show that a cause goes on. */
 const NEWEST_STRETCH_MAX_HOURS = 2 * REPEATS_EVERY_HOURS;
+/** W1-T19001: an error step still goes on when it landed in one of the last hours that the newest answer covers. */
+const ERROR_STILL_SEEN_HOURS = 2;
 
 /** W1-T18742: whether one daemon still ends that way: what its newest answer adds to the one before it on the same day.
  *  A stretch in which the step never ended (a parked or idle daemon) proves nothing, so the cause waits for a later one. */
@@ -139,6 +149,12 @@ function heldOn(rows: readonly Row[], instance: string, cause: string, step: str
   const answers = rows.filter((r) => r.step === REPEATS_READ_STEP && r.answered === true && Array.isArray(r.endings) && String(r.instance) === instance)
     .sort((a, b) => String(a.day).localeCompare(String(b.day)) || Number(a.through_hour) - Number(b.through_hour));
   const newest = answers.at(-1)!;
+  if (!isAttemptEnd(step)) {
+    const seen = endingsOf(newest).find((e) => e.step === step);
+    // Below the limit so far in a new day: a later answer tells.
+    if (seen === undefined) return "no-newer-ends";
+    return Date.parse(`${seen.subject}:00:00Z`) >= Date.parse(String(newest.day)) + (Number(newest.through_hour) - ERROR_STILL_SEEN_HOURS) * HOUR_MS ? undefined : "stopped";
+  }
   const before = answers.filter((r) => r.day === newest.day && Number(r.through_hour) < Number(newest.through_hour)).at(-1);
   const added = (count: (row: Row) => number): number => count(newest) - (before === undefined ? 0 : count(before));
   if (added((r) => Number(r.through_hour)) > NEWEST_STRETCH_MAX_HOURS || added((r) => Number((r.ends as Row | undefined)?.[step] ?? 0)) <= 0) return "no-newer-ends";
@@ -151,7 +167,7 @@ export function repeatFaults(rows: readonly Row[]): RepeatFault[] {
   const faults = new Map<string, RepeatFault>();
   for (const e of days.flatMap(endingsOf).filter(isRepeated)) {
     const cause = repeatCause(e.step, e.ending);
-    faults.set(cause, { cause, step: e.step, ending: e.ending, limit: REPEAT_LIMITS[e.step]!, days: [] });
+    faults.set(cause, { cause, step: e.step, ending: e.ending, limit: REPEAT_LIMITS[e.step] ?? REPEAT_ERROR_LIMIT.rows, days: [] });
   }
   for (const fault of faults.values()) {
     const reached = days.filter((d) => endingsOf(d).some((e) => isRepeated(e) && repeatCause(e.step, e.ending) === fault.cause));

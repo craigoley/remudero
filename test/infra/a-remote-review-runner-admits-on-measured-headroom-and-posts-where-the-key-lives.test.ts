@@ -89,10 +89,10 @@ const TIME = "  100.00 real  150.00 user  50.00 sys\n  1073741824  maximum resid
 test("W1-T15440 a postable record is judged here, copied to the spool and posted inside the container that holds the key", async () => {
   const fake = recorder({ "/usr/bin/time": ok("", TIME) });
   const result = await reviewOnce({ candidate: CANDIDATE, rmd: ["./bin/rmd"], cwd: "/co", localSpoolDir: "/spool", target: AZURE_POST_TARGET,
-    env: { PATH: "/bin" }, claudeTokenFile: "/tok", readToken: () => "secret-token\n", run: fake.run });
+    env: { PATH: "/bin" }, claudeTokenFile: "/tok", readToken: () => "secret-token\n", run: fake.run, attemptId: "0badcafe" });
   assert.equal(result.outcome, "posted");
   assert.deepEqual(result.usage, { cpuCores: 2, memMib: 1024 });
-  const name = `craigoley-remudero-21376-${SHA("a")}.json`;
+  const name = `craigoley-remudero-21376-${SHA("a")}-0badcafe.json`;
   assert.deepEqual(fake.calls.map((c) => [c.file, ...c.args]), [
     ["/usr/bin/time", "-l", "./bin/rmd", "review", "21376", "--repo", "craigoley/remudero", "--record-only", `/spool/${name}`],
     ["scp", "-q", `/spool/${name}`, `remudero:/mnt/scratch/rmd/rmd-state2/read-model/review-spool/${name}`],

@@ -57,8 +57,10 @@ const targetProfilesFile = z.strictObject({
   schemaVersion: z.literal("target-profiles-v1"),
   description: name,
   targets: z.array(targetProfile),
+  /** W1-T15863: targets reviewed as having no suite and no quality command. Their preflight runs commit policy only. */
+  declaredEmpty: z.array(z.strictObject({ owner: name, repo: name })).default([]),
 }).superRefine((file, ctx) => {
-  const keys = file.targets.map((t) => `${t.owner}/${t.repo}`);
+  const keys = [...file.targets, ...file.declaredEmpty].map((t) => `${t.owner}/${t.repo}`);
   for (const key of new Set(keys.filter((k, i) => keys.indexOf(k) !== i))) {
     ctx.addIssue({ code: "custom", message: `duplicate target row: ${key}` });
   }
@@ -66,16 +68,30 @@ const targetProfilesFile = z.strictObject({
 
 export type SuiteRoot = Readonly<z.infer<typeof suiteRoot>>;
 export type TargetProfile = z.infer<typeof targetProfile>;
+type TargetProfilesFile = z.infer<typeof targetProfilesFile>;
 
-export function parseTargetProfiles(text: string): readonly TargetProfile[] {
-  return targetProfilesFile.parse(JSON.parse(text)).targets;
+function parseFile(text: string): TargetProfilesFile {
+  return targetProfilesFile.parse(JSON.parse(text));
 }
 
-let loaded: readonly TargetProfile[] | undefined;
+export function parseTargetProfiles(text: string): readonly TargetProfile[] {
+  return parseFile(text).targets;
+}
+
+let loaded: TargetProfilesFile | undefined;
+
+function profilesFile(): TargetProfilesFile {
+  loaded ??= parseFile(readFileSync(fileURLToPath(new URL("../../contracts/target-profiles.json", import.meta.url)), "utf8"));
+  return loaded;
+}
 
 export function targetProfiles(): readonly TargetProfile[] {
-  loaded ??= parseTargetProfiles(readFileSync(fileURLToPath(new URL("../../contracts/target-profiles.json", import.meta.url)), "utf8"));
-  return loaded;
+  return profilesFile().targets;
+}
+
+/** Whether this exact owner AND repository name is declared empty. Such a target has no {@link TargetProfile} row. */
+export function targetDeclaredEmpty(owner: string, repo: string): boolean {
+  return profilesFile().declaredEmpty.some((t) => t.owner === owner && t.repo === repo);
 }
 
 /** The test folders of every registered target, each once. A folder no row names is never one, whoever asks for it. */
