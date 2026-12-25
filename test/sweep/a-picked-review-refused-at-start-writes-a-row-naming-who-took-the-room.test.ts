@@ -160,6 +160,29 @@ test("W1-T17647 criterion 1: a light pick and a refill pick refused at their sta
   } finally {
     await refill.close(passes);
   }
+
+  // A plan filing's start is listed too, in pick order, though it takes no ordinary room.
+  const mixed = harness();
+  passes = [];
+  try {
+    const walk = mixed.slow(361);
+    passes.push(runSweepLightPass([pr(361)], mixed.deps, oneLane));
+    await eventually(() => mixed.walking.has(361), "pass 1 did not pick 361");
+    mixed.advance(MINUTE);
+    const filing: OpenPrView = { ...pr(362), isPlanFiling: true, planFilingSource: "github-files" };
+    passes.push(runSweepLightPass([pr(361), filing], mixed.deps, oneLane));
+    await eventually(() => mixed.started.includes(362), "the plan filing did not start");
+    passes.push(runSweepLightPass([pr(361), pr(363)], mixed.deps, oneLane));
+    await eventually(() => mixed.started.includes(363), "363 did not start");
+    walk.resolve();
+    await eventually(() => mixed.refusals().length > 0, "361's refusal wrote no row");
+    assert.deepEqual(mixed.refusals().map(facts), [{
+      pr_number: 361, head_sha: head(361), picked_at: new Date(NOW).toISOString(), stand_down_reason: BOUND_ZERO_FULL,
+      started_since_pick: [{ pr_number: 362, head_sha: head(362) }, { pr_number: 363, head_sha: head(363) }],
+    }]);
+  } finally {
+    await mixed.close(passes);
+  }
 });
 
 test("W1-T17647 criterion 2: only refused picks write a row, and the heads started and the stand-down reasons are unchanged", { timeout: 60_000 }, async () => {

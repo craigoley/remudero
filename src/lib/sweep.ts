@@ -39512,7 +39512,6 @@ async function runSweepLightPassCore(
   const pickTurnMs = lightPassPickTurnMs(selectionLedgerLines);
   const pickEnds = new Map(spawning.map((pr) =>
     [pr.prNumber, recordLightPassPick(lightPassHeadKey(pr), pr.prNumber, deps.now ? deps.now() : systemClock.now())]));
-  // W1-T17647: plan filings are traced for their own refusal row, but only a spawning pick's start is listed by others.
   const pickTraces = new Map([...spawning, ...planFilings].map((pr) =>
     [pr.prNumber, openReviewPickTrace(pr, deps.now ? deps.now() : systemClock.now())]));
   // W1-T16879: each reserved head times its way from this reservation to its review's start.
@@ -39662,7 +39661,8 @@ async function runSweepLightPassCore(
       recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), recycleHeld);
       return recycleHeld;
     }
-    if (!spawningHeads.has(pr.prNumber)) return undefined;
+    // W1-T17647: a plan filing passes its start check here, so picks still short of theirs list it too.
+    if (!spawningHeads.has(pr.prNumber)) return void passReviewPickTrace(pickTraces.get(pr.prNumber));
     const room = sharedSlot ? undefined : flowShares !== undefined ? ordinaryReviewRoom() : startRoom();
     const heldForEarlier = room === undefined || room.bound === 0 ? undefined
       : earlierPicksHoldTheRoom(lightPassHeadKey(pr), room, deps.now ? deps.now() : systemClock.now(), pickTurnMs);
