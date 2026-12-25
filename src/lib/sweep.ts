@@ -42580,6 +42580,14 @@ export const MAX_ESCALATION_REJUDGES_PER_CYCLE = 20;
  *  StaleEscalationRejudgeOptions.alreadyJudgedStateKeys} so a later pass over UNCHANGED state costs
  *  nothing (design clause v). */
 export const ESCALATION_REJUDGED_STEP = "escalation.rejudged";
+/** A failed auto-resolve is durable and must not be retried on later state changes. */
+export const ESCALATION_AUTO_RESOLVE_FAILED_STEP = "escalation.auto_resolve_failed";
+
+/** Issues whose auto-resolve attempt already failed stay in the operator queue until handled. */
+export function escalationAutoResolveFailureIssueUrls(rows: ReadonlyArray<Record<string, unknown>>): Set<string> {
+  return new Set(rows.filter((row) => row.step === ESCALATION_AUTO_RESOLVE_FAILED_STEP && typeof row.issue_url === "string")
+    .map((row) => row.issue_url as string));
+}
 
 /** One OPEN needs-human/fleet-notice issue eligible for re-judging, paired with everything only
  *  the passage of time can supply and the birth judge could never have seen (design clause iii):
@@ -42797,6 +42805,10 @@ export async function runStaleEscalationRejudge(
       try {
         await deps.triage.autoResolve(c, triaged.action);
       } catch (err) {
+        appendLine(deps.ledgerPath, {
+          run_id: deps.runId, task_id: c.escalation.taskId, step: ESCALATION_AUTO_RESOLVE_FAILED_STEP,
+          issue_url: c.issueUrl, state_key: c.stateKey, triage_action: triaged.action, reason: String(err),
+        });
         log("sweep.escalation_auto_resolve.failed", { issue_url: c.issueUrl, reason: String(err) });
       }
     }
@@ -42906,7 +42918,7 @@ export interface EscalationTriageSlice {
 /** The rung's own slice (W1-T9390): its births and the state keys it already rejudged. */
 export const ESCALATION_TRIAGE_HISTORY_SLICE: EscalationTriageSlice = {
   holder: "sweep.escalation-triage-history", steps: [...ESCALATION_TRIAGE_BIRTH_STEPS, ESCALATION_REJUDGED_STEP, "escalation.auto_resolve_handed_off",
-    "escalation.auto_resolve_handoff_commented"],
+    "escalation.auto_resolve_handoff_commented", ESCALATION_AUTO_RESOLVE_FAILED_STEP],
 };
 
 /**
@@ -43215,7 +43227,8 @@ export function indexEscalationTriageHistory(rows: readonly Record<string, unkno
   const births = new Map<string, Record<string, unknown>>();
   const judgedStateKeys = new Set<string>();
   for (const row of rows) {
-    if (row.step === ESCALATION_REJUDGED_STEP && typeof row.state_key === "string") judgedStateKeys.add(row.state_key);
+    if ((row.step === ESCALATION_REJUDGED_STEP || row.step === ESCALATION_AUTO_RESOLVE_FAILED_STEP) &&
+      typeof row.state_key === "string") judgedStateKeys.add(row.state_key);
     else if (typeof row.issue_url === "string" && row.triage_subject && ESCALATION_TRIAGE_BIRTH_STEPS.includes(String(row.step))) {
       births.set(row.issue_url, row);
     }
