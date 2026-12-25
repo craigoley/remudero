@@ -13,12 +13,17 @@ setFlagsFromString("--expose-gc");
 const gc = runInNewContext("gc") as () => void;
 const MIB = 1024 * 1024;
 
+/** The heap once it is at rest: what an earlier read held can go away some turns later, and must not count as this one's. */
 async function heapUsed(): Promise<number> {
-  for (let i = 0; i < 4; i++) {
+  let lowest = Infinity;
+  for (let still = 0; still < 5;) {
     gc();
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const used = process.memoryUsage().heapUsed;
+    still = used < lowest - 32 * 1024 ? 0 : still + 1;
+    lowest = Math.min(lowest, used);
   }
-  return process.memoryUsage().heapUsed;
+  return lowest;
 }
 
 const COMMIT = "c".repeat(40);
@@ -53,7 +58,7 @@ const readers: Record<string, (dir: string) => Promise<{ rows: Array<Record<stri
 
 for (const [name, load] of Object.entries(readers)) {
   test(`W1-T18941 criterion 1: kept rows hold each equal text once, from the archives and from their digests (${name})`, async (t) => {
-    await load(fixture(t)); // the first load of a process also keeps the code it compiles
+    const warm = await load(fixture(t)); // the first load of a process also keeps the code it compiles
     const dir = fixture(t);
     const expected = readLedgerUnionRecordsSync(dir, { step: "verdict" }).rows;
     assert.equal(expected.length, 2 * ROWS_PER_ARCHIVE + 1);
@@ -64,17 +69,18 @@ for (const [name, load] of Object.entries(readers)) {
       assert.ok(held < TEXT_BYTES / 2, `${source}: ${(held / MIB).toFixed(1)} MiB held for ${(TEXT_BYTES / MIB).toFixed(1)} MiB of row text`);
       assert.deepEqual(kept.rows, expected, `${source}: the same rows`);
     }
+    assert.equal(warm.rows.length, expected.length); // held to here, so its rows never go away inside a measurement
   });
 
   test(`W1-T18941 criterion 3: the census is told what the kept rows take, not how long their text is (${name})`, async (t) => {
     const dir = fixture(t);
-    await load(dir);
+    const warm = await load(dir);
     const before = await heapUsed();
     const kept = await load(dir);
     const held = (await heapUsed()) - before;
     const told = kept.bytes();
     assert.ok(told > held / 2 && told < held * 2, `told ${(told / MIB).toFixed(1)} MiB, held ${(held / MIB).toFixed(1)} MiB`);
-    assert.ok(kept.rows.length > 0);
+    assert.equal(kept.rows.length, warm.rows.length); // both held to here
   });
 }
 
