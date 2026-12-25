@@ -681,11 +681,13 @@ function gateProgressLedgerFields(progress: GateProgress | undefined): Record<st
 /**
  * W1-T11105: the light gate's verdict from the full run's step log. Its units are every planned phase but "fast",
  * every fast-gate job but {@link LIGHT_GATE_SKIPPED_JOBS}, and the census counts. Any failed unit fails it; a unit
- * the log never recorded leaves it unreached. `full` is the fast gate's own classification.
+ * the log never recorded leaves it unreached. `full` is the fast gate's own classification, and a step it left to hosted CI
+ * for want of a network is no failure here either.
  */
 export function deriveLightGate(
   log: PreflightStepRecord[] | { unreadable: string },
   full: Exclude<PreopenGateResult, { kind: "skipped" }>,
+  lightMode = false,
 ): LightGateShadow {
   if (!Array.isArray(log)) return { unmeasured: log.unreadable };
   const plan = log.find((record) => record.plan !== null && typeof record.plan === "object")?.plan as
@@ -693,7 +695,10 @@ export function deriveLightGate(
   if (!plan || !Array.isArray(plan.phases)) return { unmeasured: "the step log names no plan" };
   const phases = plan.phases.map(String);
   const fastJobs = Array.isArray(plan.fast_jobs) ? plan.fast_jobs.map(String) : [];
-  if (!phases.includes("fast") || fastJobs.length === 0) {
+  // W1-T19005: a product's preflight has one phase, its declared checks, and no fast tier. When the light set was asked for, that
+  // phase is the whole gate; without this no product's gate could ever pass.
+  const product = lightMode && phases.length === 1 && phases[0] === "default" && fastJobs.length === 0;
+  if (!product && (!phases.includes("fast") || fastJobs.length === 0)) {
     return { unmeasured: "this preflight ran no fast tier, so a light gate would be the full gate" };
   }
   const latest = new Map<string, PreflightStepRecord>();
@@ -704,8 +709,9 @@ export function deriveLightGate(
   const units = [
     ...phases.filter((phase) => phase !== "fast").map((phase) => `phase:${phase}`),
     ...fastJobs.filter((job) => !LIGHT_GATE_SKIPPED_JOBS.includes(job)),
-    CENSUS_COUNTS_STEP_JOB,
+    ...(product ? [] : [CENSUS_COUNTS_STEP_JOB]),
   ];
+  const offline = preopenGateStepDetail(full).offlineSteps ?? [];
   const failed: string[] = [];
   const unreached: string[] = [];
   let durationMs = 0;
@@ -718,6 +724,7 @@ export function deriveLightGate(
     if (typeof record.ms === "number" && Number.isFinite(record.ms)) durationMs += record.ms;
     if (record.ok) continue;
     const named = Array.isArray(record.failed) ? record.failed.map(String) : [];
+    if (named.length > 0 && named.every((step) => offline.includes(step))) continue;
     failed.push(...(unit.startsWith("phase:") && named.length > 0 ? named : [unit]));
   }
   const result = failed.length > 0 ? "fail" : unreached.length > 0 ? "unreached" : "pass";
@@ -736,7 +743,7 @@ export function lightGateVerdict(
   light: LightGateShadow | undefined,
 ): Exclude<PreopenGateResult, { kind: "skipped" }> {
   if (fast.kind !== "pass") return fast;
-  const kept = { durationMs: fast.durationMs, ...(fast.containment ? { containment: fast.containment } : {}), ...(fast.sandboxMetrics ? { sandboxMetrics: fast.sandboxMetrics } : {}) };
+  const kept = { durationMs: fast.durationMs, ...(fast.offlineSteps ? { offlineSteps: fast.offlineSteps } : {}), ...(fast.containment ? { containment: fast.containment } : {}), ...(fast.sandboxMetrics ? { sandboxMetrics: fast.sandboxMetrics } : {}) };
   if (light === undefined) return { kind: "unmeasured", reason: "light gate: the child wrote no step log", ...kept };
   if ("unmeasured" in light) return { kind: "unmeasured", reason: `light gate: ${light.unmeasured}`, ...kept };
   if (light.result === "fail") return { kind: "fail", failedSteps: light.failed, ...kept };
@@ -1025,10 +1032,10 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
   // W1-T17962: one look for the hosted answer, beside the checks below. An unfinished run is not waited for.
   void beside?.gate.finish(deps.signal?.aborted);
   const classified = classifyGateRun(run, endedAt - startedAt);
-  // W1-T11105: the light gate's shadow is judged against the fast gate alone, before procfs or the push gate add steps.
-  const derived = run.stepLog === undefined ? undefined : deriveLightGate(run.stepLog, classified);
   // W1-T11818: when the child ran the light job set, that run is the gate and the step log decides whether it passed.
   const lightMode = run.gateMode === "light";
+  // W1-T11105: the light gate's shadow is judged against the fast gate alone, before procfs or the push gate add steps.
+  const derived = run.stepLog === undefined ? undefined : deriveLightGate(run.stepLog, classified, lightMode);
   const fast = lightMode ? lightGateVerdict(classified, derived) : classified;
   if (beside && given === undefined) beside.hostResult = fast.kind;
   const light = lightMode ? lightModeShadow(derived) : derived;

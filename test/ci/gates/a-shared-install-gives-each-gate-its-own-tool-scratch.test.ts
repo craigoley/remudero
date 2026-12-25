@@ -11,8 +11,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { createPreflightStepLog, preflightStepLogPlan } from "#src/lib/ci-parity.js";
 import {
-  defaultGateContainment, findOnPath, preopenGateEnv, preopenGateLedgerFields, preopenGateSandboxArgv, readGateSummary, runPreopenGate,
+  defaultGateContainment, findOnPath, preopenGateEnv, preopenGateLedgerFields, preopenGateSandboxArgv, readGateSummary, readPreflightStepLog, runPreopenGate,
   type GateContainInput,
 } from "#src/lib/preopen-gate.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -104,22 +105,40 @@ const UNREACHED = "FAIL — project:security\n> product@0.1.0 security\n> npm au
   "npm warn audit request to https://registry.npmjs.org/-/npm/v1/security/advisories/bulk failed, reason: getaddrinfo EAI_AGAIN registry.npmjs.org\n" +
   "npm error audit endpoint returned an error";
 
-async function gateOf(steps: { name: string; ok: boolean; detail: string }[]) {
+type Step = { name: string; ok: boolean; detail: string };
+
+/** The gate as a product's build gets it: the light launch, with the step log the product's own preflight writes. */
+async function gateOf(steps: Step[], loggedSteps: Step[] = steps) {
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t19005-home-`));
   dirs.push(home);
   const file = join(home, "preflight-summary.json");
   writeFileSync(file, JSON.stringify({ finishedAt: new Date(Date.now() + 1000).toISOString(), steps }));
+  const log = createPreflightStepLog(join(home, "steps.ndjson"));
+  const planned = preflightStepLogPlan(["--fast", "--light"], false);
+  log.plan(planned.phases, planned.fastJobs, planned.lightSkipped);
+  if (loggedSteps.length > 0) log.phase("default", { ok: loggedSteps.every((step) => step.ok), steps: loggedSteps }, 1_000);
   return runPreopenGate("/nowhere", {
-    runGate: async () => ({ exitCode: 1, containment: "sandboxed", summary: readGateSummary(file, 0) }),
+    runGate: async () => ({ exitCode: steps.every((step) => step.ok) ? 0 : 1, containment: "sandboxed", gateMode: "light",
+      summary: readGateSummary(file, 0), stepLog: readPreflightStepLog(log.path) }),
     runPushGate: async () => ({ kind: "skipped", reason: "fixture has no remote" }), scanProcfsWrites: () => [],
   });
 }
+
+test("W1-T19005: a product's green checks are a pass, and a gate with no record of them is not", async () => {
+  const green = [{ name: "project:test", ok: true, detail: "PASS" }];
+  assert.equal((await gateOf(green)).kind, "pass");
+  const unrecorded = await gateOf(green, []);
+  assert.equal(unrecorded.kind === "unmeasured" ? unrecorded.reason : unrecorded.kind, "light gate: no record of phase:default");
+});
 
 test("W1-T19005: an audit that never reached the registry is named on the row and not handed to the worker", async () => {
   const audit = { name: "project:security", ok: false, detail: UNREACHED };
   const alone = await gateOf([{ name: "project:test", ok: true, detail: "PASS" }, audit]);
   assert.equal(alone.kind, "pass", "every step that can run here passed");
   assert.deepEqual(preopenGateLedgerFields(alone).unmeasured_steps, ["project:security: the sandbox has no network"]);
+  const cut = await gateOf([{ name: "project:test", ok: true, detail: "PASS" }, audit], []);
+  assert.equal(cut.kind, "unmeasured", "a gate that lost its record is no pass");
+  assert.deepEqual(preopenGateLedgerFields(cut).unmeasured_steps, ["project:security: the sandbox has no network"], "and it still names the audit");
 
   const beside = await gateOf([audit, { name: "project:test", ok: false, detail: "AssertionError: 1 !== 2" }]);
   assert.equal(beside.kind, "fail");
