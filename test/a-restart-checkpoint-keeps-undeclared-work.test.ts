@@ -4,13 +4,15 @@
 // push path's to judge. Every fixture here is a real gitRepo() clone of a bare origin.
 
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { sandboxPlaceholderPaths } from "#src/lib/porcelain-status.js";
 import { QuietRoundEndedError, type QuietWatchdogOptions } from "../src/lib/quiet-worker-watchdog.js";
-import { commitCodexWriterEdits } from "#src/lib/worker-provider.js";
+import { commitCodexWriterEdits, spawnCodexWorker } from "#src/lib/worker-provider.js";
 import { worktreeAdd } from "#src/lib/worker.js";
 import * as runTask from "../src/run-task.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "./helpers/git-repo.js";
@@ -256,20 +258,8 @@ test("W1-T18810: a worker that left only those files is ended without a commit",
   assert.equal(origin.git("rev-parse", branch), before);
 });
 
-test("W1-T18810: a declared, filled or tracked config file is still saved", async () => {
-  const { origin, work, branch } = interrupted();
-  write(work.dir, ".mcp.json", '{ "mcpServers": {} }\n');
-  await saveForRestart(work.dir, ["src/declared.ts", ".vscode"]);
-  assert.deepEqual(files(origin, branch), [".mcp.json", ".vscode", "src/declared.ts"]);
-  write(work.dir, ".mcp.json", ""); // tracked now, so emptying it is the worker's own edit
-  await saveForRestart(work.dir, []);
-  assert.equal(origin.git("show", `${branch}:.mcp.json`), "");
-  // A file that went away after the status was read cannot be staged either.
-  assert.deepEqual([...sandboxPlaceholderPaths(work.dir, "?? .bashrc\0?? .gone\0?? .zshrc-gone\0")], [".bashrc"]);
-  assert.deepEqual([...sandboxPlaceholderPaths(join(work.dir, "src"), "?? .bashrc\0")], [".bashrc"]);
-});
-
-test("W1-T18810: the commits that stage a whole worktree leave them out too", () => {
+/** A worktree the harness cut, the only kind it commits a Codex writer's edits in. */
+function codexTree() {
   const origin = gitRepo({ bare: true, kind: "t18810-codex-origin" });
   const seed = gitRepo({ kind: "t18810-codex", seedCommit: true, branch: "main" });
   seed.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
@@ -278,6 +268,49 @@ test("W1-T18810: the commits that stage a whole worktree leave them out too", ()
   seed.git("push", "--quiet", "origin", "main");
   const tree = join(seed.dir, "wt");
   worktreeAdd(seed.dir, tree, "codex-writer");
+  return { seed, tree };
+}
+
+test("W1-T18810: a declared, filled or tracked config file is still saved", async () => {
+  const { origin, work, branch } = interrupted();
+  write(work.dir, ".mcp.json", '{ "mcpServers": {} }\n');
+  await saveForRestart(work.dir, ["src/declared.ts", ".vscode"]);
+  assert.deepEqual(files(origin, branch), [".mcp.json", ".vscode", "src/declared.ts"]);
+  write(work.dir, ".mcp.json", ""); // tracked now, so emptying it is the worker's own edit
+  await saveForRestart(work.dir, []);
+  assert.equal(origin.git("show", `${branch}:.mcp.json`), "");
+  // The sandbox's files sit directly in .claude, so an empty marker file further down is the worker's own.
+  assert.deepEqual([...sandboxPlaceholderPaths(work.dir, "?? .claude/agents\0?? .claude/templates/.gitkeep\0")], [".claude/agents"]);
+  // A file that went away after the status was read cannot be staged either.
+  assert.deepEqual([...sandboxPlaceholderPaths(work.dir, "?? .bashrc\0?? .gone\0?? .zshrc-gone\0")], [".bashrc"]);
+  assert.deepEqual([...sandboxPlaceholderPaths(join(work.dir, "src"), "?? .bashrc\0")], [".bashrc"]);
+
+  // The Codex adapter commits its writer's edits itself, so the caller's declared files have to reach it.
+  const { seed, tree } = codexTree();
+  for (const path of LEFT_BEHIND) write(tree, path, "");
+  const home = join(seed.dir, "home");
+  const stdout = new PassThrough();
+  const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout });
+  const outputClosed = new Promise<void>((resolve) => stdout.once("end", resolve));
+  let spawned!: () => void;
+  const hasSpawned = new Promise<void>((resolve) => { spawned = resolve; });
+  const run = spawnCodexWorker({
+    workerHome: home, cwd: tree, prompt: "add a marker", settingsFile: join(process.cwd(), "settings/worker.json"),
+    runId: `${TASK}-run`, taskId: TASK, declaredFiles: [".vscode"],
+    containment: { spawn: () => { spawned(); return { process: proc as never, pid: 18810, outputClosed }; }, teardown: () => { proc.emit("exit", null); } },
+  }, { claudeBin: "/unused", root: home, workerProviders: { codexBin: "/bin/sh", codexModel: "gpt-6-luna" } });
+  void run.catch(() => undefined);
+  stdout.write('{"type":"thread.started","thread_id":"t18810"}\n{"type":"turn.started"}\n');
+  stdout.write(`${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "done\nCOMMIT_MESSAGE: chore: add a marker" } })}\n`);
+  stdout.end('{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}\n');
+  await hasSpawned;
+  proc.emit("exit", 0);
+  assert.equal((await run).harnessCommit?.outcome, "committed");
+  assert.equal(seed.git("show", "--name-only", "--format=", "codex-writer").trim(), ".vscode");
+});
+
+test("W1-T18810: the commits that stage a whole worktree leave them out too", () => {
+  const { seed, tree } = codexTree();
   for (const path of LEFT_BEHIND) write(tree, path, "");
   assert.deepEqual(commitCodexWriterEdits(tree, "COMMIT_MESSAGE: feat(css): add a rule"), { outcome: "nothing-to-commit" });
   write(tree, "src/declared.ts", "export const a = 1;\n");

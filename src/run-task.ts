@@ -164,7 +164,7 @@ import { defaultCreditOverridePath, planCreditOverridePath, durableDependencyCre
   type CreditOverrideRow, type CreditReadState, type CreditStore, type ProjectPlanPhases } from "./lib/status.js";
 import type { DependencyMergeEvidence } from "./lib/plan.js";
 import {
-  addAllArgs, porcelainChangedPaths, porcelainStatusEntries, sandboxPlaceholderPaths, stagedDeletionPaths, WORKER_CHANGED_NOTHING_REASON,
+  addAllArgs, pathIsUnderDeclaredSurface, porcelainChangedPaths, porcelainStatusEntries, sandboxPlaceholderPaths, stagedDeletionPaths, WORKER_CHANGED_NOTHING_REASON,
 } from "./lib/porcelain-status.js";
 export { WORKER_CHANGED_NOTHING_REASON };
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
@@ -31947,7 +31947,7 @@ export function commitWorkerEdits(
   }
 
   const status = runGit(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
-  const placeholders = sandboxPlaceholderPaths(repoDir, status, (path) => pathIsUnderDeclaredSurface(path, declaredPaths));
+  const placeholders = sandboxPlaceholderPaths(repoDir, status, declaredPaths);
   const changed = workerChangedPaths(status).filter((path) => !placeholders.has(path));
   if (changed.length === 0) {
     const existing = declaredPaths.filter((path) => existsSync(join(repoDir, path)));
@@ -32654,15 +32654,7 @@ export function workerChangedPaths(raw: string): string[] {
   return porcelainChangedPaths(raw);
 }
 
-/** Is `path` inside the declared surface? A declared entry is either the path itself or a
- *  directory prefix of it -- `src/lib/` covers `src/lib/a.ts`, and `src/lib` does NOT cover
- *  `src/libel.ts`, which a bare `startsWith` would wrongly admit. */
-export function pathIsUnderDeclaredSurface(path: string, declaredPaths: readonly string[]): boolean {
-  return declaredPaths.some((declared) => {
-    const d = declared.endsWith("/") ? declared.slice(0, -1) : declared;
-    return path === d || path.startsWith(`${d}/`);
-  });
-}
+export { pathIsUnderDeclaredSurface };
 
 
 function remoteHeadShaFromLsRemote(raw: string, ref: string): string | null {

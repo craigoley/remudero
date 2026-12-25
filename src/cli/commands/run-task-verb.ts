@@ -3481,6 +3481,7 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
           "The current task, output contract and refused gate are in the pending action below.", cwd,
         ) } : {}),
         tools: harnessCommits ? FIX_WORKER_TOOLS_HARNESS_COMMITS : FIX_WORKER_TOOLS,
+        declaredFiles: task.files,
         ...(cashTools === undefined ? {} : { cashTools }),
         runId: input.runId,
         taskId: task.id,
@@ -6595,6 +6596,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           // W1-T3573: `undefined` for `implement`/`diagnose`/`recon` — byte-identical
           // unrestricted behavior. Only `review`/`manual` carry a declared bound (above).
           tools: implementTools === undefined ? undefined : [...implementTools],
+          declaredFiles: task.files,
           promptTemplate: implementTemplate,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
@@ -6846,6 +6848,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           // W1-T3573: same declared bound as the initial spawn above — a resumed session is
           // still the SAME lane, so it must not regain unrestricted tools on resume.
           tools: implementTools === undefined ? undefined : [...implementTools],
+          declaredFiles: task.files,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...cashTrialSpawn,
@@ -6932,6 +6935,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           maxBudgetUsd: budgetUsd,
           config: implementConfig,
           tools: implementTools === undefined ? undefined : [...implementTools],
+          declaredFiles: task.files,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...cashTrialSpawn,
@@ -7018,6 +7022,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           maxBudgetUsd: budgetUsd,
           config: implementConfig,
           tools: implementTools === undefined ? undefined : [...implementTools],
+          declaredFiles: task.files,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...cashTrialSpawn,
@@ -7207,6 +7212,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             maxBudgetUsd: budgetUsd,
             config: implementConfig,
             tools: implementTools === undefined ? undefined : [...implementTools],
+            declaredFiles: task.files,
             ...(ruleLookup === undefined ? {} : { ruleLookup }),
             ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
             ...cashTrialSpawn,
@@ -7258,6 +7264,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           mountProvider: implementMount.provider, effort: implementMount.effort, maxTurns: implementMount.maxTurns,
           maxBudgetUsd: budgetUsd, config: implementConfig,
           tools: implementTools === undefined ? undefined : [...implementTools],
+          declaredFiles: task.files,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...cashTrialSpawn,
