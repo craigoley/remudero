@@ -90,7 +90,7 @@ import { PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_CLI_REFUSAL, runPairedTrial, seal
 import { runProspectiveAaPair } from "../../lib/benchmark-aa-prospective.js";
 import { parseSelfForecast, SELF_FORECAST_REPORT_CONTRACT } from "../../lib/self-forecast.js";
 import { readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
-import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath } from "../../lib/plan.js";
+import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath, visibleCriteria } from "../../lib/plan.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
 import { REFUSED_HEAD_KEPT_STEP, refusedBuildToReopen, refusedHeadKeptRow } from "../../lib/refused-build-head.js";
@@ -2662,6 +2662,55 @@ function taskRecordContextLine(
   return recordPath
     ? renderTaskRecordContext({ taskId, recordPath, criteria })
     : renderAbsentTaskRecordContext(taskId, criteria);
+}
+
+/** What {@link dispatchTaskRecord} decided for one dispatch's briefs. */
+export interface DispatchTaskRecord<T extends Task> {
+  workerRecordPath: string | undefined;
+  recordPath: string | undefined;
+  opsContract: TaskRecordContract | undefined;
+  recordContract: TaskRecordContract | undefined;
+  /** `task` as the implement brief may see it: an inlined record's criteria carry no holdout. */
+  promptTask: T;
+}
+
+/**
+ * W1-T15349: the ONE record decision for a dispatch's briefs. An ops record is decided first, since the
+ * worker's tree never holds it. A core record path is named only when that file is in the worker's
+ * checkout. Inlined criteria pass through {@link visibleCriteria}. Never throws on a missing record.
+ */
+export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops" }>(
+  task: T,
+  planPath: string,
+  worktreePath: string,
+  opsLookupContract?: TaskRecordContract,
+): DispatchTaskRecord<T> {
+  // An ops blob label marks an ops record even when the lookup did not.
+  const ops = opsLookupContract ?? (task.catalog === "ops" || isOpsCatalogSourceLabel(task.sourcePath)
+    ? opsTaskRecordContract({ outcome: "found", catalog: "ops", task })
+    : undefined);
+  const opsContract = ops && { ...ops, criteria: visibleCriteria(ops.criteria) };
+
+  // W1-T16181: share the recon artifact's worker-tree lookup with prompt delivery. The
+  // dispatch plan supplies the task's contract, but may have been read from a different tree.
+  const workerPlanPath = join(worktreePath, "plan", "tasks.yaml");
+  const workerRecordPath = taskRecordPath(workerPlanPath, task.id);
+  // A daemon launched with --plan may have a record at another worker-visible location.
+  const selectedPlanRelative = workerVisibleRecordPath(planPath, resolve(planPath));
+  const selectedWorkerPlan = selectedPlanRelative ? join(worktreePath, selectedPlanRelative) : workerPlanPath;
+  const alternateRecordPath = !opsContract && selectedWorkerPlan !== workerPlanPath
+    ? workerVisibleRecordPath(selectedWorkerPlan, taskRecordPath(selectedWorkerPlan, task.id))
+    : undefined;
+  // An ops contract travels inline, so it never points at a record file.
+  const candidate = opsContract
+    ? undefined
+    : alternateRecordPath ?? workerVisibleRecordPath(workerPlanPath, workerRecordPath);
+  const recordPath = taskRecordInBase(worktreePath, candidate) === "present" ? candidate : undefined;
+
+  const recordContract = opsContract ?? (recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined);
+  // The implement prompt also lists proof titles in its file-scope guidance.
+  const promptTask = recordContract ? { ...task, acceptance: recordContract.criteria } : task;
+  return { workerRecordPath, recordPath, opsContract, recordContract, promptTask };
 }
 
 function nonEmptyLines(s: string): string[] {
@@ -6123,23 +6172,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const operatorNotesBlock = [renderOperatorNotes(operatorNotes), renderTaskInputAnswer(task, task.needs_input ? taskInputAnswerWithLedger(repoRoot, ledgerPath)(task.id) : undefined)]
       .filter((part) => part !== "").join("\n");
     log("operator_notes.injected", { count: operatorNotes.length });
-    // W1-T16181: share the recon artifact's worker-tree lookup with prompt delivery. The
-    // dispatch plan supplies the task's contract, but may have been read from a different tree.
-    const workerPlanPath = join(worktreePath, "plan", "tasks.yaml");
-    const workerRecordPath = taskRecordPath(workerPlanPath, taskId);
-    // A daemon launched with --plan may have a record at another worker-visible location.
-    const selectedPlanRelative = workerVisibleRecordPath(planPath, resolve(planPath));
-    const selectedWorkerPlan = selectedPlanRelative ? join(worktreePath, selectedPlanRelative) : workerPlanPath;
-    const alternateRecordPath = !opsTaskContract && selectedWorkerPlan !== workerPlanPath
-      ? workerVisibleRecordPath(selectedWorkerPlan, taskRecordPath(selectedWorkerPlan, taskId))
-      : undefined;
-    // An ops contract travels inline, so it never points at a record file.
-    const recordPath = opsTaskContract
-      ? undefined
-      : alternateRecordPath ?? workerVisibleRecordPath(workerPlanPath, workerRecordPath);
-    const recordContract = opsTaskContract ?? (recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined);
-    // The implement prompt also lists proof titles in its file-scope guidance.
-    const promptTask = recordContract?.absentInWorktree ? { ...task, acceptance: recordContract.criteria } : task;
+    const { workerRecordPath, recordPath, opsContract, recordContract, promptTask } =
+      dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
     const reconRecordContext = recordContract?.absentInWorktree
       ? renderTaskRecordContext({ taskId, recordPath, contract: recordContract })
       : "";
@@ -6202,7 +6236,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, opsTaskContract) +
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, opsContract) +
           withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
           withPrerequisiteOutcomes("", ledgerEvidenceBlock),
       });
@@ -6353,7 +6387,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const learningsDir = projectLearningsHome(repoDir); // W1-T2506: follows the TARGET repo, not the plan's checkout
     // W1-T2632: reuse the recon path so implement can locate the task even when OBSERVED is empty.
     // W1-T2241/W1-T2512: the four recon outcomes are exclusive. Masking prevents the other three producers.
-    if (!opsTaskContract && recordPath === undefined) {
+    if (!opsContract && recordPath === undefined) {
       log(TASK_RECORD_ABSENT_STEP, {
         task_id: taskId,
         resolver: workerRecordPath === undefined ? "taskRecordPath" : "workerVisibleRecordPath",
