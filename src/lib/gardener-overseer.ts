@@ -10,6 +10,7 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { ghIssueGateway, type Escalation } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { GardenEffectsUnreadableError, GardenStateUnreadableError, gardenEffectsPath, gardenStatePath, readGardenEffects, readGardenState, writeGardenEffects, type GardenEffect, type PrState } from "./gardener.js";
+import { briefCause } from "./flow-remedy-gardener.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { GARDENER_RUNTIME_FILE, parseGardenerRuntime } from "./gardener-runtime.js";
@@ -645,11 +646,17 @@ function ladderReading(row: Row): LadderReading | undefined {
     const line = ladder.find(item => item.cause === cause);
     const minutes = price.minutes ?? line?.minutes;
     const hours = price.hours ?? line?.hours ?? (row.causes === 1 ? row.total_pr_hours : undefined);
-    if (isCount(minutes)) return { cause, cost: minutes, unit: "minutes", settled: above };
-    if (isCount(hours)) return { cause, cost: hours, unit: "hours", settled: above };
+    if (isCount(minutes)) return { cause: briefCause(cause), cost: minutes, unit: "minutes", settled: above.map(briefCause) };
+    if (isCount(hours)) return { cause: briefCause(cause), cost: hours, unit: "hours", settled: above.map(briefCause) };
     return undefined;
   }
   return undefined;
+}
+
+/** An escalated stall's `[gardener, cause]` key with the cause as {@link briefCause} names it. */
+function briefStalledKey(key: string): string {
+  const [name, cause] = JSON.parse(key) as [string, string];
+  return JSON.stringify([name, briefCause(cause)]);
 }
 
 function stalledCause(events: readonly GardenerEvent[], rows: readonly Row[], name: string): { reading: LadderReading; costs: number[] } | undefined {
@@ -831,7 +838,8 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
     }
     const { reading, costs } = stalled;
     const key = JSON.stringify([name, reading.cause]);
-    if (state.stalledEscalated[key] !== undefined) continue;
+    // W1-T18793: a cause escalated under its whole text stays escalated under its brief name.
+    if (Object.keys(state.stalledEscalated).some((held) => held === key || briefStalledKey(held) === key)) continue;
     const detail = `Cause ${reading.cause} grew across three successive scorecards (${costs.join(" -> ")} ${reading.unit}) while nothing was drafted or filed. Settled causes above it: ${reading.settled.join(", ") || "none"}.`;
     const escalation = observationEscalation(name, "stalled_cause", detail);
     escalation.taskId += `:${reading.cause}`;

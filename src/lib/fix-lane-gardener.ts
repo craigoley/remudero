@@ -32,7 +32,7 @@ import {
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import {
-  episodesOf, ladderGardenSpec, ladderOf, ladderOpsReader, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
+  briefCause, episodesOf, ladderGardenSpec, ladderOf, ladderOpsReader, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
   type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type PrOutcome,
 } from "./flow-remedy-gardener.js";
 import type { LedgerRecord } from "./retro.js";
@@ -928,9 +928,10 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
       const now = clock.now();
       for (const p of inv.priced) {
         const rung = inv.ladder.find(l => l.cause === p.key);
-        deps.log(FIXLANE_REPORT_STEP, { class: p.key, count: inv.episodes.filter(e => e.key === p.key).length, hours: p.hours, prs: p.prs,
+        deps.log(FIXLANE_REPORT_STEP, { class: briefCause(p.key), count: inv.episodes.filter(e => e.key === p.key).length, hours: p.hours, prs: p.prs,
           interventions: read.ok ? (full.interventions.byClass.get(p.key) ?? 0) : null,
-          ...(read.ok ? {} : { interventions_unknown: read.reason }),
+          // The pass's last row carries the whole reason; a class row only says why its count is missing.
+          ...(read.ok ? {} : { interventions_unknown: briefCause(read.reason) }),
           open_remedy: rung && (rung.state === "in_progress" || rung.state === "measuring") ? rung.state : null, remedy_state: rung?.state ?? null });
       }
       for (const row of full.interventions.fresh) deps.log(OPERATOR_INTERVENTION_STEP, interventionLedgerFields(row));
