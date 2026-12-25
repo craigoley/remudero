@@ -9,7 +9,7 @@ import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_STOP_BYTES, logRequestChildRunner } from "#src/lib/log-request-answers.js";
+import { LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_STOP_BYTES, logRequestChildRunner, type LogRequestRun } from "#src/lib/log-request-answers.js";
 import { readLedgerKeyManifest } from "#src/lib/ledger-key-manifest.js";
 import { fieldNameRefusal, logRequestGuide, parseLogRequest, renderLogAnswer, type LogRequestAnswer } from "#src/lib/log-request.js";
 import { answerLogRequests, logRequestChildMain } from "#src/log-request-child.js";
