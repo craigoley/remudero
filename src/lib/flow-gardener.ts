@@ -673,8 +673,10 @@ export function flowSamples(
     const gate = ciGateGreen(pr);
     if (gate !== undefined && gate.completedMs !== null) {
       const completed = gate.completedMs;
-      const firstEligible = pr.reviewEligibleByHead.get(gate.headSha)?.find((time) => time >= completed);
-      if (firstEligible !== undefined) add("ci_green_to_review_eligible", "all", (firstEligible - completed) / MIN_MS);
+      // W1-T18883: a head already eligible at green waited 0 minutes. Leaving it out made the stage look slower whenever more
+      // reviews could start early, because only the late ones were left to measure.
+      const firstEligible = pr.reviewEligibleByHead.get(gate.headSha)?.[0];
+      if (firstEligible !== undefined) add("ci_green_to_review_eligible", "all", Math.max(0, firstEligible - completed) / MIN_MS);
     }
     for (const [surface, wait] of pr.reviewWait) add("review_queue_wait", surface, wait);
     const greenMs = [pr.reviewedMs, reading?.doneMs].filter((ms): ms is number => ms !== undefined && ms <= pr.mergedMs);

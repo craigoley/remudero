@@ -947,6 +947,11 @@ export function isBlocked({ reported, populationDrop = [] }) {
   });
 }
 
+/** A shifted-run verdict as one report line prints it. */
+function describeProof(proof) {
+  return `${proof.verdict}${proof.reason ? ` -- ${proof.reason}` : ` -- ${proof.pass}/${proof.tests} pass with Date.now shifted +${proof.shiftDays}d`}`;
+}
+
 /** ISO day for a report line — the DATE IT GOES RED is the whole point of the output. */
 export function expiryDay(expiresAt) {
   return new Date(expiresAt).toISOString().slice(0, 10);
@@ -982,7 +987,7 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
       out.push(`  - ${r.file}:${r.line}  ${r.field}="${r.stamp}" vs ${r.threshold}  --  goes red ${expiryDay(r.expiresAt)} (${r.daysLeft.toFixed(1)}d)${owner}`);
       const proof = r.verification;
       if (proof) {
-        out.push(`    ${proof.verdict}${proof.reason ? ` -- ${proof.reason}` : ` -- ${proof.pass}/${proof.tests} pass with Date.now shifted +${proof.shiftDays}d`}`);
+        out.push(`    ${describeProof(proof)}`);
         if (proof.verdict === "shifted_passed") {
           out.push(`    ${EXEMPT_MARKER} -- suite remains green across the crossing; ${proof.pass}/${proof.tests} pass with Date.now shifted +${proof.shiftDays}d`);
         }
@@ -1008,7 +1013,10 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
   }
   if (exempt.length > 0) {
     out.push(`  ${exempt.length} fixture(s) exempted by marker, each with its reason on the line:`);
-    for (const e of exempt) out.push(`    - ${e.file}:${e.line}`);
+    for (const e of exempt) {
+      const measured = e.verification ? `  ${describeProof(e.verification).replace(/\s*\n\s*/g, " ")}` : "";
+      out.push(`    - ${e.file}:${e.line}${measured}`);
+    }
   }
   return out.join("\n");
 }
@@ -1160,11 +1168,15 @@ export async function main({
     readBaseFile,
   });
   // JSON exemptions belong to every reading suite; a shifted run of the JSON itself proves nothing.
-  const suiteCrossings = result.reported.filter(row => !row.file.endsWith(".json"));
-  if (suiteCrossings.some(crossingIsNear)) {
+  // A marker is measured too (W1-T15643), in its own batch: a waived suite that hangs the run must not
+  // cost a reported crossing its verdict. Exempt verdicts are printed only; `isBlocked` never reads them.
+  const batches = [result.reported, result.exempt]
+    .map(rows => rows.filter(row => !row.file.endsWith(".json")))
+    .filter(rows => rows.some(crossingIsNear));
+  if (batches.length > 0) {
     const shared = await loadGateGardener();
     const batched = runSuites ?? (runSuite ? perFileRunSuites(runSuite) : (files, days) => shared.runSuitesShifted(repoRoot, files, days));
-    proveNearCrossings(suiteCrossings, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
+    for (const rows of batches) proveNearCrossings(rows, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
   }
   const populationDrop = refusePopulationDrop(result.populationByFile, recordedPopulationByFile);
   const report = formatReport({ ...result, populationDrop });

@@ -849,6 +849,16 @@ export async function ciShardInheritedTscPrevention(
 
 const helpersByHost = new WeakMap<FixCommandHost, ReturnType<typeof buildFixCommandHelpers>>();
 
+/** W1-T4207: the capped `undeclared` list (plus `undeclared_omitted`) a refusal row carries. */
+export function undeclaredPathsLedgerFields(undeclared: readonly string[]): Record<string, unknown> {
+  if (undeclared.length === 0) return {};
+  const omitted = undeclared.length - COMMIT_REFUSED_PATH_CAP;
+  return {
+    undeclared: undeclared.slice(0, COMMIT_REFUSED_PATH_CAP),
+    ...(omitted > 0 ? { undeclared_omitted: omitted } : {}),
+  };
+}
+
 export function fixCommandHelpers(host: FixCommandHost) {
   let helpers = helpersByHost.get(host);
   if (!helpers) {
@@ -2232,16 +2242,6 @@ function scopeAmendmentFromFixReport(report: string): string | undefined {
   return (refusal ?? followUp)?.slice(0, 500);
 }
 
-/** W1-T4207: the capped `undeclared` list (plus `undeclared_omitted`) a refusal row carries. */
-function undeclaredPathsLedgerFields(undeclared: readonly string[]): Record<string, unknown> {
-  if (undeclared.length === 0) return {};
-  const omitted = undeclared.length - COMMIT_REFUSED_PATH_CAP;
-  return {
-    undeclared: undeclared.slice(0, COMMIT_REFUSED_PATH_CAP),
-    ...(omitted > 0 ? { undeclared_omitted: omitted } : {}),
-  };
-}
-
 /**
  * W1-T4207: prompt lines naming what this task's latest strike could not commit. A refusal ends the rung, so the
  * ledger is the only carrier; a later `fix.done` that is not `commit_refused` supersedes it.
@@ -2507,7 +2507,6 @@ async function routeFix(
     strikeRegimeForDispatch,
     summarizeCiFailure,
     unchangedTreeStandDownReason,
-    undeclaredPathsLedgerFields,
     verifiedReviewFindingsForFix,
     worktreeSnapshotsEqual,
   };
@@ -3515,7 +3514,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     derivedFixCommit,
     isRetriggerShapedCommit,
     scopeAmendmentFromFixReport,
-    undeclaredPathsLedgerFields,
     fixRoundLandingFields,
     isWorkflowPath,
     commitPartialScopeRepair,
@@ -7187,6 +7185,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(commitPreflight ? { commit_preflight: commitPreflight } : {}),
       ...(harnessCommitRefused && outcome?.kind === "FIXED" ? { fix_outcome: "NOT_LANDED", worker_fix_outcome: "FIXED" } : {}),
       ...fixClaimFields,
+      // W1-T15828: a commit that landed names each undeclared path it left out, capped like a refusal row.
+      ...(harnessCommittedSha !== undefined && !harnessCommitRefused ? undeclaredPathsLedgerFields(harnessCommitLeftOut) : {}),
       head_sha: priorHeadSha,
       pushed_head_sha: pushedHeadSha,
       ...(workerProofResults.length > 0 ? { worker_proof_results: workerProofResults } : {}),

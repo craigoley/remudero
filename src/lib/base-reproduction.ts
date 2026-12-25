@@ -169,6 +169,22 @@ export function mainFailingTestFiles(lines: readonly Row[]): Set<string> {
   return files;
 }
 
+/** The probe row that already answered this head's red: its newest one that covers every file, when all of them passed on main.
+ *  A main that moved since cannot have caused a red the head already had, so the answer holds until the head changes. It
+ *  does not hold for a file main is known to fail now. */
+export function standingClearProbe(
+  lines: readonly Row[], pr: { prNumber: number; headSha: string }, files: readonly string[],
+): { main_sha: string; files: BaseProbeFile[]; verdict: "clear" } | undefined {
+  const covers = (line: Row) => line.step === "sweep.base_reproduction" && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
+    Array.isArray(line.files) && files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file));
+  const newest = lines.findLast(covers);
+  if (files.length === 0 || newest === undefined || typeof newest.main_sha !== "string" || newest.setup_error !== undefined) return undefined;
+  const probes = (newest.files as BaseProbeFile[]).filter((probe) => files.includes(probe?.file));
+  if (decideBaseReproduction(files, probes) !== "clear") return undefined;
+  const failing = mainFailingTestFiles(lines);
+  return files.some((file) => failing.has(file)) ? undefined : { main_sha: newest.main_sha, files: probes, verdict: "clear" };
+}
+
 /** Test files a probe found failing at a main sha whose own CI main health then judged green: the probe's
  *  environment failed, not main, so CI wins and the file never stands a PR down as base red. */
 export function ciContradictedProbeFiles(lines: readonly Row[]): Set<string> {

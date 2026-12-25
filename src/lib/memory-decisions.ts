@@ -16,8 +16,10 @@ export interface MemoryDecision {
   reason: string;
 }
 
-export const MEMORY_DECISIONS: readonly MemoryDecision[] = [];
+export const MEMORY_DECISIONS: readonly MemoryDecision[] = [
+  { task: "W1-T18963", kind: "daemon", part: "plan-copies", outcome: "accepted", bytes: 350 * 1024 * 1024,
+    reason: "Since W1-T18932 each loaded plan counts whole, though plans share most of their tasks: 348 MiB counted on 2026-12-25 where the heap samples held about 100." },
+];
 
-/** Whether the loop files tasks. It starts by recording only: a wrong task on its first day would cost it its readers. Turn it on
- *  once its `memory_waste.found` rows name parts that a person agrees are waste. */
-export const MEMORY_FILES_TASKS: boolean = false;
+/** Whether the loop files tasks. Off, it only records what it would file. The file `EFFICIENCY_OFF` in the state directory stops it without a deploy. */
+export const MEMORY_FILES_TASKS: boolean = true;

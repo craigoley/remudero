@@ -366,3 +366,51 @@ test("W1-T18324: a dedicated managed product's daemon is wired with the notes pl
   assert.deepEqual((await wire(false).planProductNotes!(f.tick())).notes, [id]);
   assert.equal(started.length, 1);
 });
+
+// ── W1-T18997: a withdrawn task keeps no note open ──
+
+const plannedOutcome = (tasks: string[]) => ({ state: "planned", prUrl: PR, tasks, inPlan: true, built: false, checkedAt: new Date().toISOString() });
+const saveOutcomes = (stateDir: string, byNote: Record<string, unknown>) => writeFileSync(join(stateDir, PRODUCT_NOTES_PROGRESS_FILE),
+  JSON.stringify({ version: 1, notes: Object.fromEntries(Object.entries(byNote).map(([id, outcome]) => [id, { failures: 0, outcome }])) }));
+
+test("W1-T18997 a note stops waiting for a task the plan withdrew", async (t) => {
+  const f = fixture(t);
+  const [open, mixed, none] = [f.note("one"), f.note("two"), f.note("three")];
+  saveOutcomes(f.stateDir, { [open]: plannedOutcome(["ARCADE-T1", "ARCADE-T2"]), [mixed]: plannedOutcome(["ARCADE-T1", "ARCADE-T2"]), [none]: plannedOutcome(["ARCADE-T2", "ARCADE-T3"]) });
+  const withdrawn = new Set(["ARCADE-T2", "ARCADE-T3"]);
+  const plan = f.planner();
+  f.merged.add("ARCADE-T1");
+  await plan(f.tick({ inPlan: () => true, isWithdrawn: (id) => withdrawn.has(id) }));
+  assert.equal(f.view(open).state, "built", "the task that merged is built, and the withdrawn one is not waited for");
+  assert.equal(f.view(mixed).state, "built");
+  assert.equal(f.view(none).state, "covered");
+  f.merged.delete("ARCADE-T1");
+  saveOutcomes(f.stateDir, { [open]: plannedOutcome(["ARCADE-T1", "ARCADE-T2"]), [none]: plannedOutcome(["ARCADE-T2", "ARCADE-T3"]) });
+  await plan(f.tick({ inPlan: () => true, isWithdrawn: (id) => withdrawn.has(id) }));
+  assert.equal(f.view(open).state, "planned", "a task that can still be built keeps the note open");
+  assert.deepEqual([f.view(none).state, f.view(none).tasks], ["covered", undefined], "a note whose tasks were all withdrawn is covered, never built");
+  assert.match(f.view(none).detail!, /withdrew every task of this look \(ARCADE-T2, ARCADE-T3\) without building any of them/);
+  saveOutcomes(f.stateDir, { [none]: plannedOutcome(["ARCADE-T2"]) });
+  f.merged.add("ARCADE-T2");
+  await plan(f.tick({ inPlan: () => true, isWithdrawn: (id) => withdrawn.has(id) }));
+  assert.equal(f.view(none).state, "built", "a task that merged before it was withdrawn still counts");
+});
+
+test("W1-T18997 the daemon reads a withdrawal from the plan, and waits for a task that replaces it", async (t) => {
+  const f = daemonFixture(t);
+  writeFileSync(join(f.root, "tasks.yaml"), [
+    "- {id: ARCADE-T1, title: Merged work, repo: arcade, type: implement, verify: auto, depends_on: [], status: queued, files: [src/a.ts]}",
+    "- {id: ARCADE-T2, title: Withdrawn work, repo: arcade, type: implement, verify: auto, depends_on: [], status: blocked, retirement: withdrawn, files: [src/b.ts]}",
+    "- {id: ARCADE-T3, title: Replaced work, repo: arcade, type: implement, verify: auto, depends_on: [], status: blocked, retirement: withdrawn, superseded_by: ARCADE-T4, files: [src/c.ts]}",
+    "- {id: ARCADE-T4, title: Replacement, repo: arcade, type: implement, verify: auto, depends_on: [], status: blocked, files: [src/d.ts]}", ""].join("\n"));
+  const [alone, replaced] = [f.note("one"), f.note("two")];
+  saveOutcomes(f.stateDir, { [alone]: plannedOutcome(["ARCADE-T2"]), [replaced]: plannedOutcome(["ARCADE-T3"]) });
+  const merged = new Set(["ARCADE-T1"]);
+  const day = () => f.run({ planProductNotes: f.planner(), refreshMerged: () => (id) => merged.has(id) }, 1);
+  await day();
+  assert.equal(f.view(alone).state, "covered", "the daemon read the withdrawal from its plan");
+  assert.equal(f.view(replaced).state, "planned", "the task that replaces a withdrawn one is still to land, and the note waits for it");
+  merged.add("ARCADE-T4");
+  await day();
+  assert.equal(f.view(replaced).state, "covered", "once the replacement landed nothing is left to wait for");
+});
