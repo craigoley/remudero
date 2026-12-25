@@ -336,7 +336,7 @@ test("W1-T13691 criterion 3: no blob byte is written to a file; the spec says on
   assert.deepEqual(Object.keys(spec).sort(),
     ["engine", "instance", "opsCatalogBlobsOffered", "options", "planSnapshotPath", "probeVerdictsServed", "reservationId", "runId", "schema", "taskId"]);
   assert.deepEqual(spec.schema, { ...RUN_CHILD_SCHEMA });
-  assert.equal(RUN_CHILD_SCHEMA.minor, 3, "a minor bump: a child built before this reads the spec and ignores the field");
+  assert.equal(RUN_CHILD_SCHEMA.minor, 4, "a minor bump: a child built before this reads the spec and ignores the field");
 
   // The child side keeps the blobs in memory: accepting and reading attempt no filesystem write.
   const payload = Buffer.concat(received);
