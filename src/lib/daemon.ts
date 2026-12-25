@@ -1994,6 +1994,30 @@ export function ledgerCompactionNothingCompacted(report: Record<string, unknown>
   return nothing;
 }
 
+/** W1-T18726: a compaction refused because the rotation lock is held is tried again this often, this many times. */
+export const LEDGER_COMPACTION_LOCK_RETRY_MS = 1_000;
+export const LEDGER_COMPACTION_LOCK_ATTEMPTS = 300;
+
+/**
+ * W1-T18726: the pass takes the rotation lock without waiting, and a rotation or a complete-ledger read holds it only
+ * for a while, so a refusal is waited out. A lock still held at the bound, a daemon that is stopping, and every other
+ * failure throw, and the caller records them.
+ */
+async function compactWhenRotationLockFrees(
+  compact: () => Promise<LedgerCompactionOutcome | undefined>,
+  stopping: () => boolean,
+): Promise<LedgerCompactionOutcome | undefined> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await compact();
+    } catch (error) {
+      const locked = String((error as Error)?.message ?? error).includes("holds the rotation lock");
+      if (!locked || attempt >= LEDGER_COMPACTION_LOCK_ATTEMPTS || stopping()) throw error;
+      await new Promise<void>((resolve) => void setTimeout(resolve, LEDGER_COMPACTION_LOCK_RETRY_MS));
+    }
+  }
+}
+
 export interface DaemonDeps {
   /** Immutable identity of the code loaded at boot, independent of later checkout changes. */
   loadedCodeSha?: string;
@@ -9274,7 +9298,7 @@ export async function runDaemon(
         if (compact) {
           ledgerCompaction = (async () => {
             try {
-              const outcome = await compact();
+              const outcome = await compactWhenRotationLockFrees(compact, () => deps.checkStop?.() !== undefined);
               if (outcome === undefined || outcome.sourceCount === 0) {
                 // W1-T17058: the zero-source report's own reason and counts ride beside the firing reason.
                 const report = outcome as LedgerCompactionNothingCompacted | undefined;
