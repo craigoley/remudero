@@ -17,6 +17,7 @@ import { acquireProofCpuAdmission } from "../../lib/test-slot.js";
 import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, failingRuleSuitesFromCiFailures, mainPathsReachingRed, topLevelTapFailures, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
+import { refusedTestScopeNote, scopeRefusedTestPaths } from "../../lib/fix-test-scope.js";
 import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
@@ -95,7 +96,7 @@ import { forcedRefreshFields, REFRESH_DECIDED_STEP } from "../../lib/refresh-val
 import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNothingChanged } from "../../lib/fix-rung-classify.js";
 import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-retry.js";
 import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
-import { FIX_CI_WAIT_HANDOFF_STEP, mergeBaseScopeQuotedPaths, SCOPE_EXCEEDED_GATE_REFUSAL, pendingChecksField, pendingForJudge, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
+import { FIX_CI_WAIT_HANDOFF_STEP, gateScopeExceededPaths, mergeBaseScopeQuotedPaths, SCOPE_EXCEEDED_GATE_REFUSAL, pendingChecksField, pendingForJudge, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
 import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, resolveWorkerCapabilities, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
 import { fleetAdmissionHold } from "../../lib/fleet-control.js";
@@ -3592,6 +3593,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     refusedTwiceRound && refusedTwiceConstraint(refusedTwiceRound.refusal),
     opts.failedApproaches?.length ? `Approaches that did not work (earlier rounds on this criterion):\n${opts.failedApproaches.map(a => `- ${a}`).join("\n")}` : undefined,
     needsDesignNote,
+    refusedTestScopeNote(refusedTests()),
     scopeCorrection?.note,
     untouchedInstrumentNote,
   ].filter(Boolean).join("\n\n") || undefined;
@@ -3674,6 +3676,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let untouchedInstrumentNote: string | undefined;
   const roundDeclaredFiles = () => scopeCorrection
     ? [...new Set([...(opts.task.files ?? []), ...scopeCorrection.paths])] : opts.task.files;
+  // W1-T19002: the trial covers tests main already holds. An unread main proves nothing, so its tests stay refused.
+  const testsOnMain = (paths: string[]): string[] => {
+    const listed = host.hostWorktreeGitResult(opts.worktreePath, ["ls-tree", "-rz", "--name-only", "refs/remotes/origin/main", "--", ...paths]);
+    const held = listed.status === 0 ? String(listed.stdout).split("\0") : [];
+    return paths.filter((path) => held.includes(path));
+  };
+  // W1-T19002: read at each use, since the review and the red checks move with every push. A task that declares no
+  // files has no scope to amend.
+  const scopeRefusedPaths = (): string[] => (opts.task.files ?? []).length === 0 ? [] : [
+    ...review.criteria.filter((c) => !c.met && c.reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`)).flatMap((c) => mergeBaseScopeQuotedPaths(c.reason)),
+    ...gateScopeExceededPaths({ ciFailures: currentCiFailures }),
+  ];
+  const refusedTests = (): string[] => scopeRefusedTestPaths(scopeRefusedPaths(),
+    (paths) => changedPathsOutsideDeclaredFiles(paths, roundDeclaredFiles()), testsOnMain);
   const branchClaimLost = (): FixRungOutcome | undefined => {
     const reason = deps.branchClaim?.reacquire();
     if (reason === undefined) return undefined;
@@ -3874,6 +3890,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   }
   const amendScope = async (paths: string[], changedPaths: string[], headSha: string, saveWork = false,
     extra: { retry?: 1; dropped_paths?: string[]; judged_on_request?: true } = {}, pendingCatalog?: "ops",
+    scopeTests: readonly string[] = refusedTests(),
   ): Promise<ScopeAmendmentOutcome> => {
     let outcome: ScopeAmendmentOutcome;
     let catalog = pendingCatalog;
@@ -3882,7 +3899,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const trailers = [...body.matchAll(/^Remudero-Task:[ \t]*(\S+)[ \t]*$/gm)];
       const request: ScopeAmendmentRequest = { taskId: opts.taskId, prNumber: prNumber!, prUrl: opts.prUrl,
         headSha, paths, changedPaths, trailerTaskId: trailers.length === 1 ? trailers[0][1] : undefined,
-        headRef: opts.branch, ...(extra.judged_on_request ? { mode: "judged-on-request" as const } : {}) };
+        headRef: opts.branch, refusedTests: scopeTests, ...(extra.judged_on_request ? { mode: "judged-on-request" as const } : {}) };
       const params = {
         taskId: opts.taskId, worktreePath: opts.worktreePath, config: opts.config,
         owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, prNumber: prNumber!,
@@ -5839,7 +5856,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       });
     // W1-T14135: a refusal parks only the head that asked; a later head keeps the ordinary round it always had.
     const scopeAnswer = askedScope && Array.isArray(askedScope.paths) ? await amendScope(askedScope.paths as string[],
-      askedScope.paths as string[], priorHeadSha, false, {}, askedScope.catalog === "ops" ? "ops" : undefined) : undefined;
+      askedScope.paths as string[], priorHeadSha, false, {}, askedScope.catalog === "ops" ? "ops" : undefined, askedScope.paths as string[]) : undefined;
     const pendingScope = scopeAnswer?.kind === "refused" && askedScope?.head_sha !== priorHeadSha ? undefined : askedScope;
     let scopeMergeStartSha: string | undefined;
     let verifiedScopePaths: readonly string[] = [];
@@ -6797,7 +6814,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
       const attribution = await attributeRed(outcome);
       const paths = outcome?.kind === "NEEDS_SCOPE"
-        ? outcome.paths.filter(path => !admitFixTests || !path.startsWith("test/")) : [];
+        ? outcome.paths.filter(path => !admitFixTests || !path.startsWith("test/") || refusedTests().includes(path)) : [];
       const declaredAtMain = !unfiledScope && paths.length > 0
         ? await scopeDeclaredAtCatalogMain(opts.taskId, paths) : undefined;
       const declaredFiles = roundDeclaredFiles();
@@ -6806,7 +6823,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const hasInScopeEdits = attribution?.kind === "diff-cannot-reach" &&
         (await readWorkerPaths())?.some((path) => fixDeclaredPaths.includes(path)) === true;
       const action = decideFixOutcomeAction(outcome, {
-        admitTests: admitFixTests, attribution, declaredAtMain, outsideRoundContract, hasInScopeEdits,
+        admitTests: admitFixTests, refusedTests: refusedTests(), attribution, declaredAtMain, outsideRoundContract, hasInScopeEdits,
         hasWorktreeEdits: outcome?.kind === "NEEDS_SCOPE" && paths.length === 0 ? fixLeftEdits() : undefined,
       });
       if (action.kind === "tests-admitted") {
@@ -8014,7 +8031,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const ask = async (extra: { retry?: 1 }): Promise<ScopeAmendmentOutcome> => {
           scopeAsks++;
           try {
-            const changed = readWorkerChanged();
+            // A refused path is on the head already, so this pull request changed it even when this round did not. A
+            // request for a refused test carries the refused source files beside it: one amendment covers both.
+            const tests = refusedTests().filter((path) => scopeAction.paths.includes(path));
+            const changed = [...readWorkerChanged(), ...tests,
+              ...(tests.length > 0 ? scopeRefusedPaths().filter((path) => !path.startsWith("test/")) : [])];
             // W1-T10900: requestScopeAmendment refuses the whole ask on any untouched path (path-not-changed) with no retry,
             // so drop those first. W1-T15484: with nothing touched, judge the ask itself and open one reviewed amendment.
             const touched = scopeAction.paths.filter((path) => changed.includes(path));

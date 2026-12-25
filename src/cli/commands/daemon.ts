@@ -3359,7 +3359,8 @@ export async function daemonCommand(
           }
         },
         // oper#queue-starvation-2026-08-03: starvation notification; dispatch is already idle.
-        onStarvation: (census) => escalateStarvation(census, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
+        onStarvation: (census) => escalateStarvation(census, { owner: target.owner, repo: target.repo, ledgerPath, runId,
+          mode: instanceMode(`${target.owner}/${target.repo}`, readInstanceRegistryText(repoRoot)) }),
         // This task: the cleared half closes the `escalateStarvation` issue on the edge that resets `starvationEscalated`.
         onStarvationCleared: (info) => escalateStarvationCleared(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
         // W1-T13248: the page for a fleet whose slots go only to refused runs, and its close on the next claim-passing run.
