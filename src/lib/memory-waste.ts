@@ -34,13 +34,13 @@ import { CENSUS_FILING_BYTES, CENSUS_FILING_SHARE, DAEMON_MEMORY_STEP, quantile 
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import type { MeasuredShard } from "./efficiency-gardener.js";
 import type { Escalation } from "./escalate.js";
-import { defaultGitCaptureAsync, type GitCaptureAsync } from "./git-push.js";
 import { slug } from "./feedback-docket.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { HOST_MEMORY_SHARED_STEP } from "./lane-governor.js";
 import { openLedgerUnion } from "./ledger-union.js";
 import { costPriority } from "./machine-filing.js";
 import { MEMORY_DECISIONS, MEMORY_FILES_TASKS, type MemoryDecision } from "./memory-decisions.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 const DAY_MS = 86_400_000;
 const MIB = 1024 * 1024;
@@ -133,8 +133,8 @@ export interface MemoryHistory {
 export interface OpenTaskText { id: string; title: string; origin?: string; rationale?: string; design?: string }
 
 /** The history from a checkout whose origin/main is current. A git failure is thrown, so an unread history files nothing. */
-export function gitMemoryHistory(repoRoot: string, open: () => Promise<readonly OpenTaskText[]>, capture: GitCaptureAsync = defaultGitCaptureAsync): MemoryHistory {
-  const log = async (...args: string[]): Promise<string> => (await capture("git", ["-C", repoRoot, "log", "-1", ...args])).trim();
+export function gitMemoryHistory(repoRoot: string, open: () => Promise<readonly OpenTaskText[]>): MemoryHistory {
+  const log = async (...args: string[]): Promise<string> => (await hostWorktreeGitAsync(repoRoot, ["log", "-1", ...args])).trim();
   return {
     changed: async (from, to, files) => await log("--format=%H", `${from}...${to}`, "--", ...files) !== "",
     cut: async (since, files) => await log("--format=%s", "--extended-regexp", "--grep=^perf[(:!]", `${since}..origin/main`, "--", ...files) || undefined,
