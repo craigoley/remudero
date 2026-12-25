@@ -13,7 +13,7 @@ import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { createHash } from "node:crypto";
-import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
+import { createKeptTexts, ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { machineShardFilingRefusal, machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
 import { retirementReopensAt, type RetirementDated } from "./mechanical-rulings.js";
 import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
@@ -21,7 +21,7 @@ import { newTestPath, parseTasksFromYaml, type Plan } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { blockerOwnerModule, PR_BLOCKERS, type PrBlocker } from "./pr-blocker.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { modulesOfSuite, ruleSuiteCause, ruleSuiteOfCause, ruleSuitesByHead } from "./operator-interventions.js";
+import { FAILED_RULE_SUITES_FIELD, modulesOfSuite, ruleSuiteCause, ruleSuiteOfCause, ruleSuitesByHead } from "./operator-interventions.js";
 import type { LedgerRecord } from "./retro.js";
 import { ADMISSION_FLOW_STEP, observeAdmissionFlow, type AdmissionFlowInput, type AdmissionFlowReport } from "./flow-gardener.js";
 import { feedbackContentDigest } from "./contributor-admission.js";
@@ -96,8 +96,9 @@ export interface LadderKind {
   declaredOwners?: boolean;
   /** W1-T11097: the modules that measure this ladder's own cause; a remedy scoped to one is a relabel, so it escalates. */
   ownModules?: readonly string[];
-  /** W1-T17862: the fields of a `sweep.disposed` row this ladder reads. A read holds these alone; absent, the whole row. */
-  sweepFields?: readonly string[];
+  /** W1-T17862, W1-T18952: the fields this ladder reads of a step's rows. A digest and a read hold these alone, `step` aside;
+   *  a step without an entry keeps whole rows. */
+  rowFields?: Readonly<Record<string, readonly string[]>>;
   /** W1-T17728: the class a stored origin's key belongs to today, so a remedy filed under an older key keeps its class. */
   classKey?: (key: string) => string;
 }
@@ -105,6 +106,11 @@ export interface LadderKind {
 function flowCauseLabel(cause: string): string {
   return cause.replace(/ \(round (?:<run>|DAEMON-<sha>:<n>:<sha>)\)$/, "");
 }
+
+/** W1-T18952: what a round's row says of its pull request ({@link rowPrNumber}) and its time. */
+const ROUND_FIELDS = ["ts", "pr_number", "repair_pr_url", "pr_url"];
+/** W1-T18952: a scorecard row is a filing's receipt; its price list and its ladder are the pass's report, read by no pass. */
+const RECEIPT_FIELDS = ["ts", "pr_url", "next"];
 
 export const FLOW_LADDER: LadderKind = {
   name: "flow-remedy", prefix: "flow-blocker", receiptStep: "flow-remedy.scorecard", escalatedStep: "flow.remedy_escalated", stem: "flow",
@@ -120,6 +126,11 @@ export const FLOW_LADDER: LadderKind = {
   escalationSummary: cause => `Flow blocker: ${cause} still costs PR-hours`,
   declaredOwners: true,
   ownModules: ["src/lib/flow-remedy-gardener.ts"],
+  rowFields: {
+    "sweep.disposed": ["ts", "pr_number", "head_sha", "blocker", "blocker_owner", "disposition", "acted", "reason", "red_checks", FAILED_RULE_SUITES_FIELD],
+    "review.posted": [...ROUND_FIELDS, "status_recovered", "status_confirmed", "review_source"],
+    "fix.dispatch": ROUND_FIELDS, "sweep.review_admitted": ROUND_FIELDS, "flow-remedy.scorecard": RECEIPT_FIELDS,
+  },
 };
 
 export const ADMISSION_FLOW_LADDER: LadderKind = { ...FLOW_LADDER, prefix: "admission-flow", shadowAdmission: true };
@@ -249,32 +260,40 @@ export function ladderDigestHolder(steps: readonly string[]): string {
  * (or a torn one) is parsed.
  */
 export function ladderRotationDigests(stateDir: string, steps: readonly string[], fsDeps?: LedgerGrepFsDeps,
-  sweepFields?: readonly string[]): LedgerRotationHook {
+  rowFields?: LadderKind["rowFields"]): LedgerRotationHook {
   const wanted = new Set(steps);
   const rawPattern = new RegExp([...wanted].map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).concat("^[^{]", "[^}]$").join("|"));
-  // The kept fields are part of the version, so a digest cut to other fields is never read as this one.
-  return ledgerRotationDigests(stateDir, (rows) => sweepRowsCutTo(sweepFields, rows.filter((row) => wanted.has(row.step as string))),
-    { holder: ladderDigestHolder(steps), reducerVersion: [LADDER_DIGEST_VERSION, ...(sweepFields ?? [])].join(","), rawPattern }, fsDeps).rotationRecords;
+  return ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)).map((row) => rowCutTo(rowFields, row)),
+    { holder: ladderDigestHolder(steps), reducerVersion: digestVersion(rowFields), rawPattern }, fsDeps).rotationRecords;
 }
 
-/** W1-T17862: `rows` with each `sweep.disposed` row cut to `fields`; every other row stays whole. */
-function sweepRowsCutTo(fields: readonly string[] | undefined, rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
-  if (fields === undefined) return rows;
-  return rows.map((row) => row.step !== "sweep.disposed" ? row
-    : Object.fromEntries(["step", ...fields].flatMap((field) => row[field] === undefined ? [] : [[field, row[field]]])));
+/** The kept fields are part of the version, so a digest cut to other fields is never read as this one. A ladder that cuts
+ *  sweep rows alone keeps the version of W1-T17862, so its digests are not made anew. */
+function digestVersion(rowFields: LadderKind["rowFields"] = {}): string {
+  return [LADDER_DIGEST_VERSION, ...Object.entries(rowFields).flatMap(([step, fields]) => step === "sweep.disposed" ? fields : [`${step}:`, ...fields])].join(",");
+}
+
+/** W1-T17862: a `row` cut to the fields its step names; a row of any other step stays whole. */
+function rowCutTo(rowFields: LadderKind["rowFields"], row: Record<string, unknown>): Record<string, unknown> {
+  const fields = rowFields?.[row.step as string];
+  return fields === undefined ? row
+    : Object.fromEntries(["step", ...fields].flatMap((field) => row[field] === undefined ? [] : [[field, row[field]]]));
 }
 
 /** W1-T17862: takes the union's rows one by one, cuts each and keeps it once. The archives' rows come cut and the live file's
- *  whole, so a replay is only seen once both are cut; the union then keeps no row of its own. */
-function cutRowCollector(fields: readonly string[]): { rows: LedgerRecord[]; take: (row: Record<string, unknown>) => false } {
+ *  whole, so a replay is only seen once both are cut; the union then keeps no row of its own. W1-T18952: the kept rows hold
+ *  each equal text once. */
+function cutRowCollector(rowFields: NonNullable<LadderKind["rowFields"]>): { rows: LedgerRecord[]; take: (row: Record<string, unknown>) => false } {
   const rows: LedgerRecord[] = [];
   const sameTime = new Map<unknown, LedgerRecord[]>();
+  const { share } = createKeptTexts();
   return { rows, take: (whole) => {
-    const row = sweepRowsCutTo(fields, [whole])[0] as LedgerRecord;
+    const row = rowCutTo(rowFields, whole) as LedgerRecord;
     const kept = sameTime.get(row.ts);
     if (kept?.some((other) => JSON.stringify(other) === JSON.stringify(row))) return false;
     if (kept === undefined) sameTime.set(row.ts, [row]);
     else kept.push(row);
+    share([row]);
     rows.push(row);
     return false;
   } };
@@ -285,8 +304,8 @@ function cutRowCollector(fields: readonly string[]): { rows: LedgerRecord[]; tak
 export function readLadderRecords(stateDir: string, kind: LadderKind, steps: readonly string[] = ["sweep.disposed"],
   rotationRecords?: LedgerRotationHook | null): LedgerRecord[] {
   const step = [...new Set([...steps, kind.receiptStep, kind.escalatedStep, PR_TERMINAL_STEP])];
-  const hook = rotationRecords === undefined ? ladderRotationDigests(stateDir, step, undefined, kind.sweepFields) : rotationRecords;
-  const cut = hook === null || kind.sweepFields === undefined ? undefined : cutRowCollector(kind.sweepFields);
+  const hook = rotationRecords === undefined ? ladderRotationDigests(stateDir, step, undefined, kind.rowFields) : rotationRecords;
+  const cut = hook === null || kind.rowFields === undefined ? undefined : cutRowCollector({ ...kind.rowFields, [kind.receiptStep]: RECEIPT_FIELDS });
   const read = readLedgerUnionRecordsSync(stateDir, {
     step, requireArchives: true, refuseIncomplete: true, ...(hook === null ? {} : { rotationRecords: hook }),
     ...(cut === undefined ? {} : { dedupe: false, where: cut.take }),

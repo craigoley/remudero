@@ -25974,9 +25974,13 @@ export interface ReviewChildLaunch {
   acknowledge?: (outcome: PromiseSettledResult<never>) => void;
 }
 
+/** W1-T18968: a hosted fix round that would not fit once started: the refusal's words and the numbers it was made on. */
+export interface FixCapacityHold { detail: string; numbers: Readonly<Record<string, unknown>> }
+
 /** Abandoned admission refuses the dispatch; only ordinary unavailability permits an in-process fallback. */
 export type FixChildLaunch = ReviewChildLaunch | ({ abandoned: true; runId: string; waitedMs: number } &
-  ({ reason: "admission-abandoned" } | { reason: "review-in-flight"; reviewRun: string } | { reason: "review-precedence"; detail: string }));
+  ({ reason: "admission-abandoned" } | { reason: "review-in-flight"; reviewRun: string } | { reason: "review-precedence"; detail: string } |
+    ({ reason: "fix-capacity" } & FixCapacityHold)));
 
 /**
  * W1-T9114: what starts detached work as a run child in this process, installed by the daemon's composition root. Unset, every kind
@@ -26011,6 +26015,8 @@ export interface DetachedWorkHost {
     reviewInFlight?: () => string | undefined;
     /** W1-T15455: asked after child admission: why the round yields to waiting reviews, or `undefined` to start it. */
     reviewPrecedence?: () => string | undefined;
+    /** W1-T18968: asked after child admission: why the child would refuse itself on memory, or `undefined` to start it. */
+    fixCapacity?: (reservationId: string | undefined) => FixCapacityHold | undefined;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<FixChildLaunch | undefined>;
   /** Hosts the existing retro subprocess's settle when its measured drain cost moves it. */
@@ -26814,11 +26820,11 @@ export function productionFixAdmissionResidents(
   readFixMemoryCalm: () => boolean = () => productionFixMemoryCalm(),
   readChargeReleasedPids: () => ReadonlySet<number> = () => chargeReleasedFixPids(join(root, "state", "fix-admission")),
   selfPid: number = process.pid,
+  // The child's resident memory is already in the pressure reading. Its reservation cannot be another fix ahead of it.
+  ownReservationId: string | undefined = currentRunChildReservationId(),
 ): FixAdmissionResidents {
   const reading = readLedger(root);
   if (reading === undefined || reading.state === "unreadable") return undefined;
-  // The child's resident memory is already in the pressure reading. Its reservation cannot be another fix ahead of it.
-  const ownReservationId = currentRunChildReservationId();
   const live = reading.entries.filter((entry) => entry.status === "owned" && !entry.occupancyReleased &&
     (entry.workerClass === "review" || (entry.workerClass === "fix" && entry.id !== ownReservationId)));
   const residents = residentsOf(readFile, live.map((entry) => entry.path), undefined, { includeRss: true });
@@ -26920,6 +26926,46 @@ function sweepFixAdmissionReaders(
       classEstimate("fix").estimateMib, mode === "pass") : undefined),
     ...productionFixAdmissionReaders(deps, live),
   };
+}
+
+/** No process has this pid, so every entry is another worker's. */
+const NO_READER_PID = -1;
+
+/**
+ * W1-T18968 — THE CHILD'S OWN MEMORY CHECK, ASKED BEFORE IT STARTS. A hosted fix child claims its capacity again once it
+ * runs, and a refusal there has already cost its start, its memory and its place in line (OBSERVED 2026-12-24/25: 18 of 65
+ * started rounds in a day). This asks the same controller, on the same readings, for the reservation just granted: the
+ * memory that reservation stands for is the round's own, and every other entry, one this daemon has not started yet
+ * included, is charged as the child would charge it. The child still asks: this removes no check and moves no number.
+ * `undefined` starts the child: the round fits, or this process has no capacity readings (a test), or they threw.
+ */
+export function fixStartCapacityHold(
+  deps: Parameters<typeof sweepFixAdmissionReaders>[0] , policy: SweepPolicy, reservationId: string | undefined,
+  residentsFor: (ownReservationId: string | undefined) => FixAdmissionResidents = (own) => productionFixAdmissionResidents(
+    dirname(dirname(deps.ledgerPath)), undefined, undefined, undefined, undefined, undefined, undefined, NO_READER_PID, own),
+): FixCapacityHold | undefined {
+  const readers = sweepFixAdmissionReaders(deps, policy);
+  if (readers.readPressure === undefined) return undefined;
+  try {
+    const { charge, fixAdmissionsAvailable, pressure } = createSweepFixAdmissionController({
+      ...readers, surface: "full", queueDepth: 1, reviewReservations: 0,
+      // A child counts the workers of its own process, and it has none yet.
+      activeWorkers: 0, readActiveWorkers: undefined,
+      ...(readers.readResidents === undefined ? {} : { readResidents: () => residentsFor(reservationId) }),
+    }).snapshot();
+    if (fixAdmissionsAvailable > 0) return undefined;
+    return {
+      detail: charge === undefined ? `host memory could not be read (${pressure?.reason ?? "no reading"}) — repair remains queued`
+        : `the repair would not fit: ${Math.round(charge.headroomMib)} MiB free over the floor, ${Math.round(charge.liveChildChargeMib)} MiB kept for ` +
+          `${charge.liveChildCount} running workers to grow, and a fix needs ${charge.fixEstimateMib} MiB — repair remains queued`,
+      numbers: { pressure_reason: pressure?.reason, pressure_available_mib: pressure?.availableMib, pressure_floor_mib: pressure?.floorMib,
+        headroom_mib: charge?.headroomMib, live_child_charge_mib: charge?.liveChildChargeMib, live_child_count: charge?.liveChildCount,
+        fix_estimate_mib: charge?.fixEstimateMib, fix_typical_mib: charge?.fixTypicalMib },
+    };
+  } catch (error) {
+    void error; // No answer here: the child starts as before, asks with its own readings and records what it cannot read.
+    return undefined;
+  }
 }
 
 interface SweepFlowSample {
@@ -31100,7 +31146,8 @@ async function runSweepPinned(
           const checked = readReviewAtFixDispatch(pr, deps.ledgerPath, undefined, true);
           envelope.evidence.reviewInFlight = checked;
           return checked.reviewRun;
-        }, reviewPrecedence: () => fixChildPrecedenceHold(pr.prNumber, deps.now?.() ?? systemClock.now(), undefined, log) });
+        }, reviewPrecedence: () => fixChildPrecedenceHold(pr.prNumber, deps.now?.() ?? systemClock.now(), undefined, log),
+        fixCapacity: (reservationId) => fixStartCapacityHold(deps, policy, reservationId) });
       hosted = await (slot === undefined ? launchHostedFix() : slot.run(launchHostedFix));
       launched = hosted !== undefined && !("abandoned" in hosted);
     } catch (error) {
@@ -31139,13 +31186,15 @@ async function runSweepPinned(
     if (hosted === undefined) return false;
     if ("abandoned" in hosted) {
       if (hosted.reason === "review-in-flight") return deferFixForReview(pr, claim, hosted.reviewRun, dedupeKey);
-      if (hosted.reason === "review-precedence") {
-        // W1-T15455: reviews go first; the round stays queued and the next pass re-derives it.
+      if (hosted.reason === "review-precedence" || hosted.reason === "fix-capacity") {
+        // W1-T15455: reviews go first; the round stays queued and the next pass re-derives it. W1-T18968: so does one that
+        // would not fit, and its row carries the numbers it was held on.
         claim.release();
         // The row carries a CodeQL round's dedupe key: its key row was written before this admission, and the yield voids it,
         // so the next pass re-derives the unchanged head instead of reading it as dispatched.
         log(FIX_CLAIM_YIELDED_STEP, { surface: "child-admission", pr_number: pr.prNumber, head_sha: pr.headSha,
-          cause: "review_precedence", reason: hosted.detail, admission_run_id: hosted.runId, admission_waited_ms: hosted.waitedMs,
+          cause: hosted.reason === "fix-capacity" ? "memory" : "review_precedence", reason: hosted.detail, admission_run_id: hosted.runId,
+          admission_waited_ms: hosted.waitedMs, ...(hosted.reason === "fix-capacity" ? hosted.numbers : {}),
           ...(dedupeKey === undefined ? {} : { dedupe_key: dedupeKey }) });
         return hosted.detail;
       }
