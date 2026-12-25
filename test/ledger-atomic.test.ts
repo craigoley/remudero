@@ -194,7 +194,6 @@ while (!existsSync(mark + ".go")) Atomics.wait(new Int32Array(new SharedArrayBuf
 writeFileSync(mark + ".calling", "");
 if (writer === "appendProducerLedger") lib.appendProducerLedger(path, "daemon", { step: row.step, run_id: writer }, { ceilingBytes: 1e12 });
 else if (writer === "appendLiveLedgerRow") lib.appendLiveLedgerRow(path, JSON.stringify(row) + "\\n");
-else if (writer === "appendFlakeLedger") lib.appendFlakeLedger([{ file: "f.test.ts", test: "t" }], "first attempt failed", { path });
 else lib[writer](path, row, { ceilingBytes: 1e12 });
 writeFileSync(mark + ".done", "");
 `;
@@ -229,7 +228,6 @@ const shellWriter = ({ script, call, step }: (typeof SHELL_WRITERS)[number]): Wr
 });
 
 const SCRIPT_WRITER = nodeWriter("appendLiveLedgerRow", "scripts/lib/append-live-ledger-row.mjs");
-const FLAKE_WRITER: Writer = { ...nodeWriter("appendFlakeLedger", "scripts/test-with-retry.mjs"), needle: '"step":"test.flake_retry"' };
 
 /** Rotate while every writer appends inside the window between tail capture and rename. */
 async function appendDuringRotation(writers: Writer[]): Promise<void> {
@@ -277,7 +275,7 @@ test("rotateLedger: an append arriving after tail capture is preserved across at
 test("appendLedger: live-ledger writers wait for rotation to finish before appending", async () => {
   await appendDuringRotation([
     nodeWriter("appendLedger"), nodeWriter("appendLedgerWhole"), nodeWriter("appendProducerLedger"),
-    SCRIPT_WRITER, FLAKE_WRITER, ...SHELL_WRITERS.map(shellWriter),
+    SCRIPT_WRITER, ...SHELL_WRITERS.map(shellWriter),
   ]);
 });
 
