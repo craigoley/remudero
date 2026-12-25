@@ -91,7 +91,13 @@ export interface FixProgressReviewEvidence {
 
 export interface FixProgressCiFailure {
   name: string; logTail: string; statusDescription?: string; tailSource?: string; logUnavailable?: { kind: string; detail?: string };
+  conclusion?: string; jobId?: string;
 }
+
+/** W1-T11146: a named check with no conclusion, no Actions job and no output has not reported, so it is pending and not
+ *  red. A failure whose job log could not be read has a job or a conclusion: it stays red. */
+const notConcluded = (f: FixProgressCiFailure): boolean => !f.conclusion?.trim() && !f.jobId && !f.logTail.trim() &&
+  !f.statusDescription && (f.logUnavailable === undefined || f.logUnavailable.kind === "no-job-id");
 
 /** BACKSTOP (W1-T9297): the failing titles and log characters the judge's input keeps per failing check. */
 export const FIX_PROGRESS_EVIDENCE_TESTS_CAP = 5;
@@ -132,6 +138,8 @@ export interface FixProgressInput {
   taskId?: string;
   prNumber?: number;
   headSha: string;
+  /** W1-T11146: the pull request's head now. Present only when it is not {@link headSha}. */
+  liveHeadSha?: string;
   strikesSpent: number;
   currentRed: string[];
   /** W1-T10067: the head's required checks that have not concluded. Present only when non-empty. */
@@ -222,6 +230,8 @@ export interface FixProgressReaskedFrom { provider: string; model: string; subty
 export type FixProgressJudge = (input: FixProgressInput) => Promise<((FixProgressVerdict |
   { verdict: "harness"; reason: string }) & { reasked_from?: FixProgressReaskedFrom }) | undefined>;
 export type FixProgressResult = FixProgressVerdict | { verdict: "unavailable"; reason: string };
+/** W1-T11146: the head moved after the facts were read, so nothing was asked. The next pass reads the live head's facts. */
+export interface FixProgressNotYet { verdict: "not_yet"; reason: string }
 /** W1-T12711: the second answer was again an uncorroborated harness: rerun the head's failed checks once. */
 export interface FixProgressRerun { verdict: "rerun-checks"; reason: string; reask: 1 }
 /** W1-T12711: why a re-asked judgment was decided without the judge's verdict. */
@@ -463,6 +473,8 @@ function findingAnchorIdentity(row: Record<string, unknown>): string | undefined
 }
 
 export function buildFixProgressInput(facts: {
+  /** W1-T11146: the pull request's head now; undefined when it was not read or the read failed. */
+  liveHeadSha?: string;
   taskId?: string; prNumber?: number; headSha: string; strikesSpent?: number; currentRed: string[];
   ledger: readonly Record<string, unknown>[]; omitFindingSignals?: true; operatorAnswer?: string; formerCeiling?: number; parkedReason?: string;
   /** W1-T7762: the red's names at gate granularity, when the caller can name the failing sub-gate. */
@@ -576,8 +588,11 @@ export function buildFixProgressInput(facts: {
   // amendment is open it is a wait, and once merged the next round can do what this one could not.
   const notLanded = (r: FixProgressRound) => r.subtype === "push_failed";
   const awaitedOrLanded = (r: FixProgressRound) => r.scopeAmendment?.state === "pending" || r.scopeAmendment?.state === "merged";
-  const currentRed = sorted(facts.currentRed);
-  const pendingChecks = sorted([...facts.pendingChecks ?? []]);
+  const reported = facts.ciFailures?.filter(f => !notConcluded(f));
+  const unreported = new Set(facts.ciFailures?.filter(f => notConcluded(f) && !reported!.some(r => r.name === f.name)).map(f => f.name));
+  const concluded = (names: readonly string[]) => names.filter(name => !unreported.has(name));
+  const currentRed = sorted(concluded(facts.currentRed));
+  const pendingChecks = sorted([...facts.pendingChecks ?? [], ...unreported]);
   for (const [index, round] of rounds.entries()) {
     if (!round.completed || round.redAfter !== undefined) continue;
     const next = rounds[index + 1];
@@ -656,7 +671,7 @@ export function buildFixProgressInput(facts: {
       ...(c.loadError ? { loadError: c.loadError.slice(0, FIX_PROGRESS_EVIDENCE_EXCERPT_CAP) } : {}) };
   });
   const offHostPassEvidence = signals.reviewerOnlyFailurePersists > 0
-    ? offHostPassEvidenceOf(facts, rounds, pendingChecks) : [];
+    ? offHostPassEvidenceOf({ ...facts, currentRed }, rounds, pendingChecks) : [];
   if (offHostPassEvidence.length > 0) signals.offHostPass = true;
   const rerun = facts.prNumber === undefined ? undefined : facts.ledger.findLast(row => row.step === "fix.progress_rerun" &&
     rowPrNumber(row) === facts.prNumber && row.head_sha === facts.headSha && row.outcome === "rerun");
@@ -667,7 +682,8 @@ export function buildFixProgressInput(facts: {
     ...(offHostPassEvidence.length > 0 ? { offHostPassEvidence,
       harnessGuidance: "A harness verdict escalates this review-only failure with both off-host passes and the recorded review load; it never dispatches a fix round." } : {}),
     taskId: facts.taskId, prNumber: facts.prNumber, headSha: facts.headSha,
-    strikesSpent: facts.strikesSpent ?? 0, currentRed, ...(pendingChecks.length > 0 ? { pendingChecks } : {}), redClass: fixRedClass(facts.redClassNames ?? currentRed), failureEvidence: failureEvidenceOf(facts.ciFailures), rounds,
+    ...(facts.liveHeadSha !== undefined && facts.liveHeadSha !== facts.headSha ? { liveHeadSha: facts.liveHeadSha } : {}),
+    strikesSpent: facts.strikesSpent ?? 0, currentRed, ...(pendingChecks.length > 0 ? { pendingChecks } : {}), redClass: fixRedClass(concluded(facts.redClassNames ?? currentRed)), failureEvidence: failureEvidenceOf(reported), rounds,
     operatorAnswer: facts.operatorAnswer, formerCeiling: facts.formerCeiling, parkedReason: facts.parkedReason, signals,
     ...(persistentReviewerFailures.length > 0 ? { persistentReviewerFailures } : {}) };
 }
@@ -857,23 +873,36 @@ export interface FixProgressWitness {
   contractRevision?: string | null;
 }
 
+/** W1-T11146: `not_yet` when the facts were read at a head the pull request has left, else undefined. PURE. */
+export function progressNotYet(input: FixProgressInput): FixProgressNotYet | undefined {
+  return input.liveHeadSha === undefined ? undefined
+    : { verdict: "not_yet", reason: `facts read at ${input.headSha}, head is ${input.liveHeadSha}` };
+}
+
 /** W1-T9502: one lookup for automated repair callers, over their existing ledger snapshot. No TTL or store.
  * Keep this key separate from the escalation latch: that latch still owns its contract-refresh handshake.
  * Old rows lacking these witnesses are conservatively judged once before becoming reusable. */
 type FixProgressResolveOptions = FixProgressWitness & { judge?: FixProgressJudge; firstRound?: boolean;
   /** W1-T15386: re-ask a refused answer once in this pass; a second refusal is `unavailable`, as without a re-ask. */
   reaskThenHold?: boolean };
-type FixProgressReceipt = { step: "fix.progress_judged" | "fix.progress_reused"; input_key: string; judged_at?: string; contract_revision?: string };
+type FixProgressReceipt = { step: "fix.progress_judged" | "fix.progress_reused" | "fix.progress_deferred"; input_key: string;
+  judged_at?: string; contract_revision?: string; live_head_sha?: string };
 export function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
   opts: FixProgressResolveOptions & { reask: true }): Promise<{ decision: FixProgressReaskResult; receipt: FixProgressReceipt }>;
 export function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
+  opts: FixProgressResolveOptions & { mayDefer: true }): Promise<{ decision: FixProgressResult | FixProgressNotYet; receipt: FixProgressReceipt }>;
+export function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
   opts?: FixProgressResolveOptions): Promise<{ decision: FixProgressResult; receipt: FixProgressReceipt }>;
 export async function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
-  opts: FixProgressResolveOptions & { reask?: boolean } = {},
-): Promise<{ decision: FixProgressReaskResult; receipt: FixProgressReceipt }> {
+  opts: FixProgressResolveOptions & { reask?: boolean; mayDefer?: boolean } = {},
+): Promise<{ decision: FixProgressReaskResult | FixProgressNotYet; receipt: FixProgressReceipt }> {
   const inputKey = createHash("sha256").update(JSON.stringify({ input,
     reviewInputDigest: opts.reviewInputDigest, contractRevision: opts.contractRevision })).digest("hex");
   const witness = typeof opts.contractRevision === "string" ? { contract_revision: opts.contractRevision } : {};
+  const notYet = progressNotYet(input);
+  // A caller that does not handle `not_yet` holds the round instead, as on any judgment it could not get.
+  if (notYet) return { decision: opts.mayDefer ? notYet : { verdict: "unavailable", reason: notYet.reason },
+    receipt: { step: "fix.progress_deferred", input_key: inputKey, live_head_sha: input.liveHeadSha, ...witness } };
   const readable = Boolean(opts.reviewInputDigest?.trim()) && opts.contractRevision !== undefined &&
     (opts.contractRevision === null || opts.contractRevision.trim().length > 0);
   const newest = ledger.findLast(row => row.step === "fix.progress_judged" && row.pr_number === input.prNumber &&
