@@ -666,6 +666,20 @@ export function checkProofTimeoutMs(readPolicy?: () => number): number {
   }
 }
 
+const HEAD_AND_BASE_DISAGREE = "head and base disagree; this proof tells done from not-done.";
+
+/** W1-T9276: the closing line of a `--base` comparison that is not stale. Only a proof that PASSES at head
+ *  discriminates; any other line repeats the head verdict, so the last line alone cannot be misread. */
+function discriminationLine(
+  head: "pass" | "fail" | "no-match",
+  base: "pass" | "fail" | "no-match" | "target absent" | "could not link",
+  whyItDiscriminates: string,
+): string {
+  if (head === "pass") return `discrimination: discriminates — ${whyItDiscriminates}`;
+  return base === "pass"
+    ? `discrimination: none — this proof passes at the base and FAILS at head (verdict ${head}); this head breaks what it checks.`
+    : `discrimination: none — this proof FAILS at head (verdict ${head}) and does not pass at the base (${base}); it proves nothing until it passes at head.`;
+}
 
 export function checkProofCommand(
   rest: string[],
@@ -1084,7 +1098,7 @@ export function checkProofCommand(
           : { state: "unknown", reason: "no materialised base tree" } as const;
         if (absence.state === "absent") {
           console.log(`base:       ABSENT at ${baseRef} — ${baseGrepTargetPath}; verified literal tree ${absence.tree}.`);
-          console.log("discrimination: discriminates — this proof's target did not exist at the verified base tree.");
+          console.log(discriminationLine(outcome, "target absent", "this proof's target did not exist at the verified base tree."));
           return headExit;
         }
         console.log(
@@ -1116,7 +1130,7 @@ export function checkProofCommand(
         `base:       ABSENT at ${baseRef} — ${baseGrepTargetPath} was copied only to re-run added unit tests; ` +
           "a grep proof still names a path the merge base did not contain.",
       );
-      console.log("discrimination: discriminates — this proof's target did not exist at the merge base.");
+      console.log(discriminationLine(outcome, "target absent", "this proof's target did not exist at the merge base."));
       return headExit;
     }
 
@@ -1165,7 +1179,7 @@ export function checkProofCommand(
         console.log(`base:       export observation unavailable (${missingExport.reason}) — no attribution made`);
       if (missingExport?.state === "attributed") {
         console.log(`base:       COULD NOT LINK — ${missingExport.note}`);
-        console.log("discrimination: discriminates — head and base disagree; this proof tells done from not-done.");
+        console.log(discriminationLine(outcome, "could not link", HEAD_AND_BASE_DISAGREE));
         return headExit;
       }
       console.log(
@@ -1191,7 +1205,7 @@ export function checkProofCommand(
       );
       return CHECK_PROOF_EXIT.executedStale;
     }
-    console.log("discrimination: discriminates — head and base disagree; this proof tells done from not-done.");
+    console.log(discriminationLine(outcome, baseOutcome, HEAD_AND_BASE_DISAGREE));
     return headExit;
   }
 }
