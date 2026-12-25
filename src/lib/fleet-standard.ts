@@ -127,6 +127,7 @@ function skipsNeedlessBuilds(f: RepositoryFacts): Finding {
   try {
     command = object(JSON.parse(f.vercelJson ?? "{}")).ignoreCommand;
   } catch (e) {
+    // Not an erased failure: the parse error itself is the gap that the notice shows.
     return `vercel.json cannot be read (${errorText(e)})`;
   }
   return command === `bash ${SKIP_BUILD_FILE}` || `vercel.json does not run ${SKIP_BUILD_FILE} as its ignoreCommand`;
