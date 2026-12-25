@@ -2445,8 +2445,12 @@ function afterCheckMissingViolations(task: Task): LintViolation[] {
   // The author gate lints a record built from its own fields only, which may hold no title.
   const words = (task.title ?? "").match(/(?<![\w./-])[a-z][a-z0-9_:-]*(?:\.[a-z0-9_:-]*[a-z0-9_])*\.[a-z0-9_:-]+[a-z0-9_](?![\w/(-])/g) ?? [];
   const step = words.find((word) => !FILE_OR_SITE_WORD.test(word));
-  return step === undefined ? [] : [{ check: "after-check-missing", severity: "warn",
+  if (step !== undefined) return [{ check: "after-check-missing", severity: "warn",
     message: `task ${task.id}'s title names ${step}; if that is a ledger step this work should make rarer, add after_check: {step: ${step}}` }];
+  const inWords = [task.design, task.rationale, task.note].some((text) => /\bAFTER-CHECK\b|\bEFFECT,? measured after\b/.test(text ?? ""));
+  return !inWords ? [] : [{ check: "after-check-missing", severity: "warn",
+    message: `task ${task.id} describes its after-check in words, which nothing reads. If a ledger row shows it, add ` +
+      "after_check: {step: <rows that should become rarer>}, or after_check: {step: <rows the new behaviour writes>, appears_when: {step: <rows that show it had a chance to>}}" }];
 }
 
 /** W1-T12715: a needs_input block holds a queued task until its question is answered, so it must ask something. */
