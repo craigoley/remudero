@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BASE_PROBE_RUNNING_REASON, DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import { BASE_PROBE_RUNNING_REASON, DEFAULT_SWEEP_POLICY, drainDetachedSweepActions, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 
 type Row = Record<string, unknown>;
 type BaseProbeResult = Awaited<ReturnType<NonNullable<SweepDeps["reproduceFailingTestsOnMain"]>>>;
@@ -26,7 +26,8 @@ const probe = (outcome: string, over: Row = {}, suites: string[] = [SUITE]): Row
   files: suites.map((file) => ({ file, outcome, duration_ms: 5, cached: false })), ...over });
 
 let passes = 0;
-/** One light pass over a red PR, at a main no probe has answered for, with a probe that never finishes in this pass. */
+/** One light pass over a red PR, at a main no probe has answered for, with a probe that finishes only after the pass is
+ *  read. It must finish: a detached action still open here fails the next drain of any suite in the same process. */
 async function sweepOnce(history: Row[], suites: string[] = [SUITE]) {
   const main = (passes += 1).toString(16).padStart(40, "c");
   const rows: Row[] = [
@@ -35,6 +36,8 @@ async function sweepOnce(history: Row[], suites: string[] = [SUITE]) {
     { step: "main.health.observed", ts: ago(120), sha: main, state: "green", failing_checks: [], decided_by_sha: "0".repeat(40) }, ...history];
   const dispatched: number[] = [];
   const probed: string[][] = [];
+  let finishProbe!: (result: BaseProbeResult) => void;
+  const probeRun = new Promise<BaseProbeResult>((resolve) => { finishProbe = resolve; });
   const view = (over: Partial<OpenPrView>): OpenPrView => ({
     prNumber: PR, prUrl: `https://github.com/o/r/pull/${PR}`, taskId: "W1-T9811", reviewState: "pending", checksState: "red", unmetCriteria: [],
     priorStrikes: 0, createdAt: ago(90), lastActivityAt: ago(1), headSha: HEAD, headRefName: "run-W1-T9811-1", autoMergeArmed: false, ...over });
@@ -43,12 +46,15 @@ async function sweepOnce(history: Row[], suites: string[] = [SUITE]) {
     dispatchFix: (pr) => { dispatched.push(pr.prNumber); },
     ledgerPath: "/dev/null/w1-t18996.ndjson", runId: "W1-T18996-test", now: () => NOW,
     readLedger: () => [...rows], appendLine: (_path, row) => { rows.push(row); }, readMainTip: () => main, detachBaseProbe: true,
-    reproduceFailingTestsOnMain: (_pr, asked) => { probed.push([...asked]); return new Promise<BaseProbeResult>(() => {}); },
+    reproduceFailingTestsOnMain: (_pr, asked) => { probed.push([...asked]); return probeRun; },
   };
   await runSweep([view({ ciFailures: shard(...suites) }),
     view({ prNumber: 6000, taskId: "W1-T6000", headSha: "e".repeat(40), checksState: "green", reviewState: "success" })], deps, DEFAULT_SWEEP_POLICY);
   const disposed = rows.findLast((row) => row.step === "sweep.disposed" && row.pr_number === PR)!;
-  return { main, dispatched, probed, disposed, standDown: String(disposed.stand_down_reason ?? "") };
+  const read = { main, dispatched: [...dispatched], probed: [...probed], disposed, standDown: String(disposed.stand_down_reason ?? "") };
+  finishProbe([]);
+  await drainDetachedSweepActions();
+  return read;
 }
 
 test("W1-T18996 criterion 1: a red whose tests passed on an earlier main gets its fix round with no new main probe", async () => {

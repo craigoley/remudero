@@ -46,7 +46,7 @@ async function fixture(t: TestContext, hostedChange?: string) {
   t.after(() => { globalThis.fetch = previousFetch; for (const [key, value] of Object.entries(previousEnv)) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   } });
-  let deployment = { id: "dpl_fixture", projectId: "prj_fixture", ownerId: team, readyState: "READY", target: null as string | null, createdAt: Date.parse(now),
+  let deployment = { id: "dpl_fixture", projectId: "prj_fixture", ownerId: team, readyState: "READY", target: null as string | null, errorLink: undefined as string | undefined, createdAt: Date.parse(now),
     gitSource: { type: "github", repoId: repository.id, sha: head }, url: "fixture.vercel.app" };
   let httpStatus = 200, unreadable = false, truncated = false, probes = 0;
   let loseResponse = false;
@@ -267,6 +267,15 @@ test("W1-T10866: preview production and failed deployment outcomes stay separate
   assert.equal(production.body.evidence.deploy.length, 2);
   assert.notEqual(preview.body.evidence.deploy[0].id, production.body.evidence.deploy[1].id);
   assert.deepEqual(production.body.evidence.deploy.map((item: { receipt: { target: string } }) => item.receipt.target), ["preview", "production"]);
+});
+
+test("W1-T18999 criterion 4: a build that the skip rule left out is no failed deployment, and the one before it still counts", async t => {
+  const f = await fixture(t);
+  f.others = [{ ...f.deployment, id: "dpl_skipped", readyState: "CANCELED", createdAt: f.deployment.createdAt + 1,
+    errorLink: "https://vercel.com/docs/platform/projects#ignored-build-step" }];
+  const reply = await f.request();
+  assert.equal(reply.status, 200);
+  assert.deepEqual(reply.body.evidence.deploy.map((item: { outcome: string; current: boolean }) => [item.outcome, item.current]), [["succeeded", true]]);
 });
 
 test("W1-T10866: preview production and failed deployment outcomes stay separate — hosted outcome replay", async t => {

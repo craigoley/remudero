@@ -14,6 +14,7 @@ import { automationRedactionViolation } from "./automation-action.js";
 import { fixedClock } from "./clock.js";
 import { RmdError } from "./errors.js";
 import { reasonClass } from "./flow-remedy-gardener.js";
+import { stepEndsIn } from "./ledger-union.js";
 
 type Row = Record<string, unknown>;
 
@@ -64,6 +65,14 @@ const CLASS_CHARS = 120;
  * changes, so two refusals already are a repeat.
  */
 export const REPEAT_LIMITS: Readonly<Record<string, number>> = Object.freeze({ verdict: 5, "fix.done": 5, "dispatch_hold.release": 2 });
+/**
+ * W1-T19001: the last word of a step that is written only when something went wrong. A step that ends in "refused", "skipped"
+ * or "deferred" is left out: that is what a healthy gate or wait says.
+ */
+export const REPEAT_ERROR_ENDS: readonly string[] = Object.freeze(["error", "errors", "failed", "failure", "unreadable", "unavailable", "unhealthy", "not_filed"]);
+/** PRIMARY CONTROL (W1-T19001): how many rows such a step may land in one UTC day, and in how many of its hours, before it counts as a
+ *  repeated fault. Both must be reached: an outage fills one hour, and a fault without progress comes back in every hour. */
+export const REPEAT_ERROR_LIMIT = Object.freeze({ rows: 50, hours: 4 });
 /** The verdicts of an attempt that got its result: the ones `SUCCESS_VERDICTS` in repo-dashboard-route.ts names, which is too large to load here. */
 export const REPEAT_SUCCESS_VERDICTS: ReadonlySet<string> = new Set(["merged", "already_satisfied", "awaiting_merge"]);
 /** The columns of the `repeats` table; `scout-repeats.ts` reads them back. */
@@ -257,7 +266,8 @@ function groupValue(row: Row, field: string): string {
   return typeof value === "boolean" ? String(value) : value === undefined || value === null ? "(none)" : "(not true or false)";
 }
 
-const matches = (row: Row, want: LogRequestSelection): boolean => typeof row.step === "string" && want.steps.includes(row.step) &&
+const matches = (row: Row, want: LogRequestSelection & { form?: LogRequestForm }): boolean => typeof row.step === "string" &&
+  (want.steps.includes(row.step) || (want.form === "repeats" && stepEndsIn(row.step, REPEAT_ERROR_ENDS))) &&
   Object.entries(want.where).every(([field, values]) => values.includes(textField(row, field) ?? ""));
 
 export interface LogRequestTable { title: string; columns: string[]; rows: string[][]; leftOut: number }
@@ -474,13 +484,26 @@ function endingWithoutSuccess(row: Row): { ending: string; subject: string } | u
   return made(verdict === undefined ? undefined : cls === undefined || cls === "" ? verdict : `${verdict}: ${cls}`, textField(row, "task_id"));
 }
 
+const commonest = (counts: ReadonlyMap<string, number>): [string, number] => [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]!;
+
 /** W1-T18568: how often one task or pull request ended the same way without success. */
 function repeatsFold(): Fold {
   const ends = new Map<string, number>();
   const endings = new Map<string, Map<string, number>>();
+  const errors = new Map<string, { hours: Map<string, number>; classes: Map<string, number> }>();
   return {
-    add(row) {
+    add(row, ms) {
       const step = row.step as string;
+      if (REPEAT_LIMITS[step] === undefined) {
+        const seen = errors.get(step) ?? { hours: new Map<string, number>(), classes: new Map<string, number>() };
+        const hour = fixedClock(ms).iso().slice(0, 13);
+        const reason = textField(row, "reason") ?? textField(row, "error");
+        const cls = reason === undefined ? "(none)" : logRequestClass(reason);
+        seen.hours.set(hour, (seen.hours.get(hour) ?? 0) + 1);
+        seen.classes.set(cls, (seen.classes.get(cls) ?? 0) + 1);
+        errors.set(step, seen);
+        return;
+      }
       ends.set(step, (ends.get(step) ?? 0) + 1);
       const end = endingWithoutSuccess(row);
       if (end === undefined) return;
@@ -495,10 +518,20 @@ function repeatsFold(): Fold {
         const [step, ending] = JSON.parse(key) as [string, string];
         const total = [...subjects.values()].reduce((a, b) => a + b, 0);
         if (ending.includes(": ") && foldsAway(ending, total)) { other += total; return []; }
-        const [subject, most] = [...subjects].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]!;
+        const [subject, most] = commonest(subjects);
         return [[step, ending, String(total), String(subjects.size), String(most), subject]];
       }).sort((a, b) => Number(b[4]) - Number(a[4]) || a[1]!.localeCompare(b[1]!));
-      return { facts: [...Object.keys(REPEAT_LIMITS).map((step) => `Ends of ${step}: ${ends.get(step) ?? 0}`), `Rows whose reason class was too rare to print: ${other}`],
+      // One row per step, not one per reason: a task repairs the code that writes the step. Below the limit nothing is printed.
+      for (const [step, { hours, classes }] of [...errors].sort((a, b) => a[0].localeCompare(b[0]))) {
+        const total = [...hours.values()].reduce((a, b) => a + b, 0);
+        if (total < REPEAT_ERROR_LIMIT.rows || hours.size < REPEAT_ERROR_LIMIT.hours) continue;
+        const [cls, n] = commonest(classes);
+        // The newest hour, not the fullest: it tells the scout whether the fault still goes on.
+        const [hour, last] = [...hours].sort((a, b) => b[0].localeCompare(a[0]))[0]!;
+        ends.set(step, total);
+        rows.push([printable(step), foldsAway(cls, n) ? "other" : cls, String(total), String(hours.size), String(last), hour]);
+      }
+      return { facts: [...[...new Set([...Object.keys(REPEAT_LIMITS), ...ends.keys()])].map((step) => `Ends of ${step}: ${ends.get(step) ?? 0}`), `Rows whose reason class was too rare to print: ${other}`],
         tables: [table("Endings without success", [...REPEAT_COLUMNS], rows)] };
     },
   };
@@ -621,7 +654,7 @@ Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each 
 | first_last | first and last time each step was seen | none |
 | timeline | the steps of named runs or tasks in order | \`runs\` or \`tasks\`, up to 20 of each |
 | next | what followed each row, and how soon | \`then\`: \`steps\`, \`where\`, \`match\` (${MATCH_FIELDS.join(", ")}), \`within_minutes\`, optional \`by\` |
-| repeats | how often one task or pull request ended the same way without success (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
+| repeats | how often one task or pull request ended the same way without success and which error steps came back all day (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 
 Example:
 

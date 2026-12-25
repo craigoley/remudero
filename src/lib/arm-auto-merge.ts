@@ -62,6 +62,7 @@ import {
 } from "./plan-pr-merge-safety.js";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { readLedgerLines, readRequiredStatusCheckContextsAsync } from "./status.js";
+import { liveLedgerRowsNow } from "./live-ledger-tail.js";
 import { appendLedger } from "./ledger.js";
 import {
   SHARED_COMMITS_DETAIL_PREFIX,
@@ -685,9 +686,9 @@ export interface ArmDeps<A extends boolean = false> {
   /** The PR's live head sha — read over REST, never `gh --json`. */
   headSha: (prUrl: string, opts?: { fresh?: true }) => MaybeAsync<string, A>;
   /** The ledger lines the W1-T230 verdict gate reads. */
-  ledgerLines: () => Array<Record<string, unknown>>;
+  ledgerLines: () => ReadonlyArray<Record<string, unknown>>;
   /** Every PR's rows, for the own-file hold when {@link ledgerLines} is narrowed to one PR. Absent: `ledgerLines`. */
-  holdLedgerLines?: () => Array<Record<string, unknown>>;
+  holdLedgerLines?: () => ReadonlyArray<Record<string, unknown>>;
   /** The post-verdict review arm requires local evidence that the fleet has swept this ledger. */
   requireSweepLedger?: true;
   /** `gh pr merge --auto --squash` — arms the deferred merge; throws on refusal. W1-T1111: NO
@@ -785,7 +786,7 @@ export function realArmDeps(
     headSha: (prUrl) => readHeadShaRest(prUrl),
     ledgerLines: () => {
       try {
-        return readLedgerLines(ledgerPathFor(loadConfigImpl()));
+        return liveLedgerRowsNow(ledgerPathFor(loadConfigImpl()));
       } catch {
         // an unreadable ledger is read as "no hold is RECORDED", which is what an empty line set
         // already means to automergeHoldFromLedger — never a crash on a host with no hold ledger.
@@ -2951,7 +2952,7 @@ function planPrMergeabilityUnknown(facts: ArmMergeFacts): boolean {
   return facts.mergeableState === "unknown" || facts.mergeable === "UNKNOWN";
 }
 
-function planPrUnknownElapsedMs(rows: Array<Record<string, unknown>>, prUrl: string, head: string, now: number): number {
+function planPrUnknownElapsedMs(rows: ReadonlyArray<Record<string, unknown>>, prUrl: string, head: string, now: number): number {
   let firstHeldAt = now;
   for (const row of rows) {
     if (row.step !== "automerge.plan_pr_held" || row.pr_url !== prUrl || row.prior_head_sha !== head ||
@@ -2962,7 +2963,7 @@ function planPrUnknownElapsedMs(rows: Array<Record<string, unknown>>, prUrl: str
   return now - firstHeldAt;
 }
 
-function planPrUnknownWasEscalated(rows: Array<Record<string, unknown>>, prUrl: string, head: string): boolean {
+function planPrUnknownWasEscalated(rows: ReadonlyArray<Record<string, unknown>>, prUrl: string, head: string): boolean {
   return rows.some((row) => row.step === "automerge.plan_pr_mergeability_unknown_escalated" &&
     row.pr_url === prUrl && row.prior_head_sha === head);
 }

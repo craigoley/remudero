@@ -6578,7 +6578,7 @@ function declaresAdmittedProofTitle(content: string, titles: readonly string[]):
   return false;
 }
 
-function admittedProofTests(diff: string, criteria: readonly AcceptanceCriterion[]): Set<string> {
+export function admittedProofTests(diff: string, criteria: readonly AcceptanceCriterion[]): Set<string> {
   const titles = workerProofTitles(criteria);
   const admitted = new Set<string>();
   if (titles.length === 0) return admitted;

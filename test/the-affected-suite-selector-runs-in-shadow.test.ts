@@ -1352,7 +1352,8 @@ test("W1-T9511: the env-name suite is selected for each recorded miss edge", () 
     assert.ok(!absent.suites.includes(suite), changed);
     assert.ok(!absent.narrow?.includes(suite), changed);
   }
-  const unrelated = selectAffectedSuites(["src/a.ts"], { files, pathReaders: [], symbolSuites: [], readMap });
+  // W1-T18961: the census reads every tracked src file, so a src change now selects it; a doc does not.
+  const unrelated = selectAffectedSuites(["docs/unrelated-note.md"], { files, pathReaders: [], symbolSuites: [], readMap });
   assert.ok(!unrelated.suites.includes(suite));
   assert.ok(!unrelated.narrow?.includes(suite));
 });
