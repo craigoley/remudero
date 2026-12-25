@@ -117,6 +117,21 @@ test("W1-T18594: the silence that ends a hold is measured from the heartbeats on
   assert.equal(await f.held(), false, "with gaps of a minute on record, five silent minutes are enough");
 });
 
+test("W1-T18807 criterion 4: a review that beats keeps the hold, and one that then only waits for memory ends it", async () => {
+  const f = fixture();
+  f.start();
+  f.hold.due(NEW_SHA, 0);
+  f.pass(OVERDUE_RESTART_LIMIT_MS); f.live();
+  assert.equal(await f.held(), true);
+  f.pass(OVERDUE_RESTART_SILENCE_MS - MINUTE); f.live();
+  assert.equal(await f.held(), true, "the review works, so the restart waits for it");
+  f.pass(OVERDUE_RESTART_SILENCE_MS - MINUTE);
+  assert.equal(await f.held(), true);
+  f.pass(MINUTE);
+  assert.equal(await f.held(), false, "a wait for memory writes no beat, so new reviews start again");
+  assert.equal(f.rows.at(-1)!.reason, "a running review shows no progress");
+});
+
 test("W1-T18594: a rotation takes neither a running review's beats nor the measured silence", async () => {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}overdue-restart-rotated-`));
   try {

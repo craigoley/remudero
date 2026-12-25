@@ -16,6 +16,9 @@ latest remote main or the installed host's current cleanup eligibility.
 - W1-T16561-record-path-result: recovered in `craigoley/remudero-ops` at `plan/tasks.d/W1-T16561-custody-check-for-a-triage-incident-record-that-exists-only-in-its-workt.yaml`
 - W1-T16561-report-path: docs/forensics/w1-t15495-record-custody.md
 
+W1-T17178 verified the ops-shard path and the public-report path recorded
+below, against the pinned ops shard and the public merge commit.
+
 At public revision `6274460de230671c4a290aff2687d58ed2b55580`, a search
 of `plan/tasks.yaml` and `plan/tasks.d/` found no W1-T16561 entry and did
 find the W1-T10000 control. The

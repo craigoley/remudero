@@ -10,7 +10,8 @@
  *
  * The truth comes from the live reviewer and the history, never from either model's shadow. Where the live reviewer is the
  * baseline model, only defects the baseline caught once can count, which favours the baseline. A model that gave no verdict on
- * a head the other judged is wrong there; a head neither judged is not scored.
+ * a head the other judged is wrong there; a head neither judged is not scored. A pair one of whose models was never asked about the
+ * head ({@link neverAsked}) compares nothing, whichever model it was: it leaves the score, and `notAsked` counts it.
  */
 import { isMergedLedgerRow } from "./ledger-carry.js";
 
@@ -35,6 +36,8 @@ export interface TrialReviewCounts {
   onlyCandidate: number;
   neither: number;
   noVerdict: Record<Arm, number>;
+  /** Decided heads left out of the score because this model was never asked about them. */
+  notAsked: Record<Arm, number>;
   /** The billed or notional cost of the scored reviews that name one. */
   costUsd: Record<Arm, number>;
   costReviews: Record<Arm, number>;
@@ -47,7 +50,16 @@ const claims = (value: unknown, met: boolean): string[] => (Array.isArray(value)
   .flatMap((entry) => { const { claim, met: judged } = record(entry); return typeof claim === "string" && judged === met ? [claim] : []; });
 
 const emptyCounts = (): TrialReviewCounts => ({ bothRight: 0, onlyBaseline: 0, onlyCandidate: 0, neither: 0,
-  noVerdict: { baseline: 0, candidate: 0 }, costUsd: { baseline: 0, candidate: 0 }, costReviews: { baseline: 0, candidate: 0 } });
+  noVerdict: { baseline: 0, candidate: 0 }, notAsked: { baseline: 0, candidate: 0 }, costUsd: { baseline: 0, candidate: 0 }, costReviews: { baseline: 0, candidate: 0 } });
+
+/** What review-shadow-pairs.ts's `shadowReviewOutcome` says when the pull request, not the model, left a head without a verdict: it moved
+ *  before the review started, or its criteria changed. The reason is all that the rows since 2026-12-22 carry. A test holds both texts
+ *  to that function, so a reworded reason fails there. */
+const NEVER_ASKED = /^the pull request(?: moved to \S+ before the shadow started|'s criteria changed after the live review)/;
+
+/** Whether a model was never asked to judge the paired head. A review that started and then failed was asked, and counts. */
+export const neverAsked = (arm: Record<string, unknown>): boolean =>
+  arm.verdict === null && typeof arm.reason === "string" && NEVER_ASKED.test(arm.reason);
 
 /** The paired counts of one trial's reviews as of `nowMs`. Pure; a head is scored once, from its first pair. */
 export function scoreTrialReviews(rows: readonly Row[], trialId: string, horizonHours: number, nowMs: number): Record<ReviewMetric, TrialReviewCounts> {
@@ -84,7 +96,13 @@ export function scoreTrialReviews(rows: readonly Row[], trialId: string, horizon
     const arms = record(pair.arms);
     const [baseline, candidate] = [record(arms.baseline), record(arms.candidate)];
     const judged = (arm: Row): boolean => arm.verdict === "PASS" || arm.verdict === "FAIL";
-    if (metric === undefined || (!judged(baseline) && !judged(candidate))) continue;
+    if (metric === undefined) continue;
+    if (neverAsked(baseline) || neverAsked(candidate)) {
+      if (neverAsked(baseline)) counts[metric].notAsked.baseline += 1;
+      if (neverAsked(candidate)) counts[metric].notAsked.candidate += 1;
+      continue;
+    }
+    if (!judged(baseline) && !judged(candidate)) continue;
     const right = (arm: Row): boolean => (metric === "cleanPass" ? arm.verdict === "PASS"
       : defects.length === 0 ? arm.verdict === "FAIL" : claims(arm.criteria, false).some((claim) => defects.includes(claim)));
     const tally = counts[metric];

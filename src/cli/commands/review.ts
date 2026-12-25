@@ -357,6 +357,7 @@ export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRechec
     return { standDown: reason };
   };
   let claimed = false;
+  let underDaemonsClaim = false;
   try {
     // Read off the event loop: the default reader inside postReviewPending is synchronous, and the daemon runs this.
     const status = await ghJsonAsync(combinedStatusRestArgs(owner, repo, headSha), undefined, undefined, { fresh: true });
@@ -371,14 +372,17 @@ export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRechec
     if (claim.headMoved !== undefined) return standDown(claim.reason!);
     const heldBy = pendingClaimHeldByAnotherRun(claim, runId, claimRows, headSha);
     if (heldBy !== undefined) return standDown(heldBy);
+    underDaemonsClaim = claim.heldByRun !== undefined;
   } catch (error) {
     log("review.pending_post.error", { error: String((error as Error)?.message ?? error) });
   }
-  if (!claimed) return { beat: () => {}, release: async () => {} };
+  if (!claimed && !underDaemonsClaim) return { beat: () => {}, release: async () => {} };
 
   const beat = reviewHeartbeat(({ step, ...fields }) => log(String(step), fields), () => systemClock.now(),
     { runId, headSha, prNumber: at.prNumber });
   beat("claimed");
+  // W1-T18807: it shows signs of life under its daemon's claim, and leaves the end of that claim to the daemon.
+  if (!claimed) return { beat, release: async () => {} };
   return {
     beat,
     release: async (why) => {
@@ -2363,7 +2367,8 @@ export async function runReview(host: ReviewCommandHost, args: {
     });
     ownClaimPosted = pending.posted === true;
     // W1-T14872: this run holds the claim when it posted it, or when its own reviewCommand already had (a same-run no-op).
-    if (pending.posted || pending.heldByRun === args.runId) {
+    // W1-T18807: it also beats under the claim of the daemon that started it. reviewCommand has stood down for another reviewer's.
+    if (pending.posted || pending.heldByRun !== undefined) {
       // Each beat is one review.heartbeat row naming this run, its pull request, its head and the phase.
       heartbeat = reviewHeartbeat(({ step: _step, ...fields }) => log("review.heartbeat", fields), () => systemClock.now(),
         { runId: args.runId, headSha, prNumber: reviewPrNumber(prUrl) });
@@ -5125,7 +5130,9 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       });
       claimPosted = claim?.posted === true;
       // W1-T14872: the claim beats from its post; runReview's own beats follow from its first phase.
-      if (claimPosted) log("review.heartbeat", { pr_number: view.number, head_sha: view.headRefOid, phase: "materialize" });
+      // W1-T18807: a daemon that admits a re-review posts the claim itself, and the review that runs under it beats as well.
+      const underDaemonsClaim = claim?.heldByRun !== undefined && pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid) === undefined;
+      if (claimPosted || underDaemonsClaim) log("review.heartbeat", { pr_number: view.number, head_sha: view.headRefOid, phase: "materialize" });
       // W1-T18701: a review under a person's login runs where core reads no heartbeat, so its claim on GitHub is renewed.
       const renewClaim = deps.renewClaim ?? (isTestRunner() ? undefined : claimRenewalForLogin(process.env));
       if (claimPosted) stopRenewing = renewClaim?.({ owner, repo, sha: view.headRefOid, taskId: reviewKey, runId, ledgerPath });
