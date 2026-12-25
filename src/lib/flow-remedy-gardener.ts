@@ -10,7 +10,7 @@ import { rowPrNumber } from "./fix-progress-judge.js";
 import { measureRemedy, prHoursMetric, REMEDY_WIDENED_BEFORE_WINDOW_MS, runBranchTaskId } from "./remedy-effect.js";
 import { slug } from "./feedback-docket.js";
 import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
-import { ghExec, ghTextAsync } from "./github-transport.js";
+import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { createHash } from "node:crypto";
 import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
@@ -344,14 +344,15 @@ export function readLadderPlan(repoRoot: string, kind: LadderKind, opsPlan?: Pla
   return { tasks, degraded, unreadable };
 }
 
-export function readOutcomes(prs: readonly number[], sources: FlowGardenSources): ReadonlyMap<number, PrOutcome> {
+export async function readOutcomes(prs: readonly number[], sources: Pick<FlowGardenSources, "owner" | "repo">): Promise<ReadonlyMap<number, PrOutcome>> {
   const result = new Map<number, PrOutcome>();
   // W1-T5538: one batched read per fifty PRs; a missing merger remains unknown, never owner-cleared.
   for (let offset = 0; offset < prs.length; offset += 50) {
     const batch = prs.slice(offset, offset + 50);
     const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
       `p${pr}:pullRequest(number:${pr}) { state mergedAt closedAt mergedBy { login } }`).join(" ")} } }`;
-    const body = JSON.parse(ghExec(["api", "graphql", "-f", `query=${query}`], { encoding: "utf8" }));
+    const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as {
+      errors?: unknown; data?: { repository?: Record<string, { state: string; mergedAt?: string; closedAt?: string; mergedBy?: { login: string } } | null> | null } | null };
     if (body.errors) throw new Error("flow PR outcomes unreadable: GraphQL errors");
     if (body.data === undefined || body.data === null) throw new Error("flow PR outcomes unreadable: data missing");
     const repository = body.data.repository;
@@ -359,7 +360,7 @@ export function readOutcomes(prs: readonly number[], sources: FlowGardenSources)
     for (const pr of batch) {
       const row = repository[`p${pr}`];
       if (!row || !["OPEN", "CLOSED", "MERGED"].includes(row.state)) throw new Error(`flow PR #${pr} outcome missing`);
-      result.set(pr, { state: row.state.toLowerCase(), at: row.mergedAt ?? row.closedAt ?? undefined, mergedBy: row.mergedBy?.login });
+      result.set(pr, { state: row.state.toLowerCase() as PrOutcome["state"], at: row.mergedAt ?? row.closedAt ?? undefined, mergedBy: row.mergedBy?.login });
     }
   }
   return result;
@@ -1012,7 +1013,7 @@ export function ladderOpsReader(deps: GardenerDeps, kind: LadderKind, sources: P
 /** W1-T5538: prices observed PR waits and files one admitted remedy for an unowned or uncleared cause. */
 export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): GardenSpec<"draft", Inventory, FlowAction, GardenCheckout> {
   const clock = deps.clock ?? systemClock;
-  const inventory = (fileable?: LadderFileable, opsPlan?: Plan, opsRead?: CiFrictionPlanState): Inventory => {
+  const readInputs = (opsPlan?: Plan, opsRead?: CiFrictionPlanState) => {
     const records = sources.ledgerRecords ? sources.ledgerRecords()
       : readLadderRecords(deps.stateDir, FLOW_LADDER, ["sweep.disposed", CI_LESSON_HANDOFF_STEP, "pr.opened", ...FLOW_ROUND_STEPS]);
     const plan = opsRead ?? (sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FLOW_LADDER, opsPlan));
@@ -1020,8 +1021,12 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
     if (plan.unreadable?.length) throw new Error(`flow plan shards unreadable: ${plan.unreadable.join(", ")}`);
     // W1-T13524 criterion 2: an unowned PR's rows after its merge or close charge nothing, so its outcome is read too.
     const prs = [...new Set(episodesOf(records, new Map(), clock.now()).filter(e => e.outcome === "open").map(e => e.pr))];
-    const outcomes = sources.prOutcomes ? sources.prOutcomes(prs) : readOutcomes(prs, sources);
-    return inventoryOf(records, plan.tasks, outcomes, clock.now(), fileable);
+    return { records, tasks: plan.tasks, prs };
+  };
+  const inventory = (fileable?: LadderFileable): Inventory => {
+    if (!sources.prOutcomes) throw new Error("flow PR outcomes require asynchronous inventory or an injected reader");
+    const { records, tasks, prs } = readInputs();
+    return inventoryOf(records, tasks, sources.prOutcomes(prs), clock.now(), fileable);
   };
   const admission = sources.admission;
   const enabled = admission?.settings?.mode === "shadow" && admission.settings.disposition === "shadow";
@@ -1031,7 +1036,9 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
     inventory: fileable => ops.needed() ? ops.unavailable("ops-async-read-required") : inventory(fileable),
     inventoryAsync: async fileable => {
       const { opsPlan, plan: opsRead } = await ops.read() ?? {};
-      const ordinary = inventory(fileable, opsPlan, opsRead);
+      const { records: rows, tasks: planned, prs } = readInputs(opsPlan, opsRead);
+      const outcomes = sources.prOutcomes ? sources.prOutcomes(prs) : await readOutcomes(prs, sources);
+      const ordinary = inventoryOf(rows, planned, outcomes, clock.now(), fileable);
       if (!enabled) return ordinary;
       try {
         const report = await observeAdmissionFlow(deps, admission);
@@ -1057,5 +1064,5 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
       }
     },
   });
-  return { ...spec, get inventoryAsync() { return enabled || ops.needed() ? spec.inventoryAsync : undefined; } };
+  return { ...spec, get inventoryAsync() { return enabled || !sources.prOutcomes || ops.needed() ? spec.inventoryAsync : undefined; } };
 }

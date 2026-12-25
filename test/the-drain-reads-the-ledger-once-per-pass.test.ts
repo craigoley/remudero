@@ -31,23 +31,13 @@ function selectionOpts(gate: ReturnType<typeof breakerGateFor>): Pick<NextRunnab
 }
 
 function countReads(t: TestContext, path: string): () => number {
-  const originalRead = fs.readFileSync;
+  // W1-T18962: a pass reads the shared live rows, which open the file once and parse only appended bytes.
   const originalOpen = fs.openSync;
-  const originalClose = fs.closeSync;
-  const fds = new Set<number>();
   let reads = 0;
   t.mock.method(fs, "openSync", (...args: Parameters<typeof originalOpen>) => {
     const fd = Reflect.apply(originalOpen, fs, args);
-    if (args[0] === path) fds.add(fd);
+    if (args[0] === path && args[1] === "r") reads++;
     return fd;
-  });
-  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof originalRead>) => {
-    if (args[0] === path || (typeof args[0] === "number" && fds.has(args[0]))) reads++;
-    return Reflect.apply(originalRead, fs, args);
-  });
-  t.mock.method(fs, "closeSync", (fd: number) => {
-    fds.delete(fd);
-    return originalClose(fd);
   });
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
@@ -174,13 +164,16 @@ test("W1-T6358: a missing ledger keeps the breaker regression refusal", t => {
 
 test("W1-T6358: an unreadable snapshot propagates the read error and closes its descriptor", t => {
   const { path, plan } = fixture();
+  writeFileSync(path, JSON.stringify({ step: "daemon.boot" }) + "\n");
   const originalClose = fs.closeSync;
   let closed = 0;
-  t.mock.method(fs, "readFileSync", () => { throw new Error("snapshot unreadable"); });
+  t.mock.method(fs, "readSync", () => { throw new Error("snapshot unreadable"); });
   t.mock.method(fs, "closeSync", (fd: number) => { closed++; originalClose(fd); });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   const gate = breakerGateFor(path, undefined);
   assert.throws(() => runnableCandidateIds(plan, () => false, selectionOpts(gate)), /snapshot unreadable/);
-  assert.equal(closed, 1);
+  assert.equal(closed, 2, "the shared read and the gate's own read after it");
 });
 
 test("W1-T6358: the next selection refreshes even the same candidate after a reset or regression", () => {

@@ -187,13 +187,13 @@ test("the recycle reason names each drifted limit as expected and actual", () =>
   };
   try {
     // THE SHIPPED READER, on the incident's HostConfig: the build policy's real output (15625 MiB
-    // host - 2048 reserve - the others' recorded peaks 5120 = 8457 MiB, +4096 MiB swap, core's 2800 shares).
+    // host - 2048 reserve - the others' recorded peaks 5120 = 8457 MiB, +8192 MiB swap, core's 2800 shares).
     const drift = withEnv({ RMD_RESOURCE_POLICY_CONTAINER: undefined, RMD_RESOURCE_POLICY_ROLE: undefined }, () =>
       shippedReader(root, execFile)(),
     );
     assert.deepEqual(drift, [
       { field: "Memory", expected: 8457 * MIB, actual: 0 },
-      { field: "MemorySwap", expected: 12553 * MIB, actual: 0 },
+      { field: "MemorySwap", expected: 16649 * MIB, actual: 0 },
       { field: "CpuShares", expected: 2800, actual: 0 }, // W1-T17897: core's own share
       { field: "MemoryHigh", expected: 8034 * MIB, actual: 0 }, // core's 8192 MiB floor, held at 95% of max
     ]);
@@ -202,7 +202,7 @@ test("the recycle reason names each drifted limit as expected and actual", () =>
     const d = decideDeployTrigger({ ...tick, resourcePolicyDrift: drift });
     assert.equal(d.deploy, true);
     assert.match(d.reason, new RegExp(`Memory expected=${8457 * MIB} actual=0`));
-    assert.match(d.reason, new RegExp(`MemorySwap expected=${12553 * MIB} actual=0`));
+    assert.match(d.reason, new RegExp(`MemorySwap expected=${16649 * MIB} actual=0`));
     assert.match(d.reason, /CpuShares expected=2800 actual=0/);
     assert.doesNotMatch(d.reason, /MemoryReservation/, "a field that matches is not named");
 
