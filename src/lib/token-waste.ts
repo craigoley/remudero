@@ -11,7 +11,7 @@
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { CLAUDE_TRANSCRIPTS_REL, workerClaudeCredentialDir } from "./worker-home.js";
@@ -275,16 +275,24 @@ export interface TokenWasteRun {
   runId: string;
   taskClass: string;
   reviewSessionIds?: readonly string[];
+  /** Set only for fix rounds: the directory `fix.done` recorded, `null` when it recorded none. Such a
+   *  round is matched by this alone: going by its run id would be a guess. */
+  worktreeDir?: string | null;
 }
 
+const projectSuffix = (dirName: string): string => `-${dirName.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+
 /** Project names encode the cwd with dashes. A review project keyed by run id carries the full id. */
-function runTranscriptPaths(transcriptsDir: string, projects: readonly string[], { runId, taskClass }: TokenWasteRun): string[] {
-  const runSuffix = `-run-${runId.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+function runTranscriptPaths(transcriptsDir: string, projects: readonly string[], { runId, taskClass, worktreeDir }: TokenWasteRun): string[] {
+  const runSuffix = projectSuffix(`run-${runId}`);
   const review = taskClass === "review" && /^review-PR\d+-\d+$/.test(runId);
+  const matches = (name: string): boolean => {
+    // Matched on the directory's own name, as runs are, so a symlinked worktree root cannot hide it.
+    if (worktreeDir !== undefined) return worktreeDir !== null && name.endsWith(projectSuffix(basename(worktreeDir)));
+    return review ? name === runId || (name.endsWith(`-${runId}`) && !name.endsWith(runSuffix)) : name.endsWith(runSuffix);
+  };
   return projects
-    .filter((name) => review
-      ? name === runId || (name.endsWith(`-${runId}`) && !name.endsWith(runSuffix))
-      : name.endsWith(runSuffix))
+    .filter(matches)
     .flatMap((name) => readdirSync(join(transcriptsDir, name)).filter((f) => f.endsWith(".jsonl")).map((f) => join(transcriptsDir, name, f)));
 }
 
@@ -320,7 +328,9 @@ export function reportTokenWaste(
   }
   const classes = new Map<string, WasteClassTotals>();
   let snapshots: Map<string, string | null> | undefined;
-  const measured = runs.map((input): RunWaste => {
+  // A fix round run inside its build run's own `run-<runId>` directory is already measured by that run.
+  const runDirs = new Set(runs.filter((r) => r.worktreeDir === undefined).map((r) => `run-${r.runId}`));
+  const measured = runs.filter((r) => !r.worktreeDir || !runDirs.has(basename(r.worktreeDir))).map((input): RunWaste => {
     const { runId, taskClass, reviewSessionIds } = input;
     let run: RunWaste;
     try {
@@ -333,7 +343,8 @@ export function reportTokenWaste(
         }
       }
       const bytes = paths.reduce((sum, path) => sum + statSync(path).size, 0);
-      if (storeError) run = { runId, state: "unmeasured", reason: storeError };
+      if (input.worktreeDir === null) run = { runId, state: "unmeasured", reason: "no recorded worktree directory" };
+      else if (storeError) run = { runId, state: "unmeasured", reason: storeError };
       else if (bytes > bytesLeft) run = { runId, state: "unmeasured", reason: "past the transcript byte cap" };
       else {
         bytesLeft -= bytes;
