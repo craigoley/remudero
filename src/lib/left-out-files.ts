@@ -83,6 +83,7 @@ export async function withoutLeftOutFiles<T>(
     cpSync(index, join(held, "index"), { preserveTimestamps: true });
     for (const path of paths) if (present(join(worktreePath, path))) copyExactly(join(worktreePath, path), heldFile(path));
   } catch (error) {
+    // Nothing has moved yet: the check still runs, and the ledger row says why the files stayed.
     rmSync(held, { recursive: true, force: true });
     return run({ paths, keptReason: `they could not be copied: ${String(error)}` });
   }
@@ -95,6 +96,7 @@ export async function withoutLeftOutFiles<T>(
     // No reset: that would write the HEAD reflog, which says who made the current head.
     await git(["read-tree", "--reset", "-u", "HEAD"]);
   } catch (error) {
+    // The files go back first; then the check runs, and the ledger row says why they stayed.
     keptReason = `the tree could not be put back to its commit: ${String(error)}`;
     putBack();
   }

@@ -194,7 +194,8 @@ test("W1-T18788: files that cannot be set aside stay, and the check is told why"
   };
   const real = git(repo.dir);
   assert.match((await found(async (args) => { if (args[0] === "read-tree") throw new Error("no index"); return real(args); })).keptReason ?? "", /put back to its commit.*no index/);
-  repo.git("update-ref", "MERGE_HEAD", repo.git("rev-parse", "HEAD").trim());
+  // Written as a file: newer git refuses to set MERGE_HEAD through update-ref.
+  writeFileSync(join(repo.dir, ".git/MERGE_HEAD"), repo.git("rev-parse", "HEAD"));
   const open = await found(real);
   assert.match(open.keptReason ?? "", /merge is still open/);
   assert.deepEqual(Object.keys(leftOutLedgerFields(open)), ["left_out", "left_out_kept"]);
