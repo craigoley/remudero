@@ -20,6 +20,7 @@ import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js"
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup } from "../../lib/task-lookup.js";
 import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
+import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -1594,7 +1595,7 @@ function watchDispatchSpawn(
             `${checkpointCommitSubject(`yield at ${trigger === "recycle" ? "container recycle" : trigger === "restart" ? "daemon restart" : "quiet worker"}`)}\n\n[remudero-context]\ndecided: retain work for restart\nremaining: resume\nfailed: none\n\nRemudero-Task: ${taskId}`,
             {}, task.acceptance, { checkpoint: true });
           // W1-T8008: a checkpoint keeps undeclared work too; only what git forces (markers, unresolved paths) refuses.
-          if (!checkpoint.committed) {
+          if (!checkpoint.committed && checkpoint.reason !== WORKER_CHANGED_NOTHING_REASON) {
             return { ended: false, reason: `checkpoint refused: ${checkpoint.reason ?? checkpoint.undeclared.join(", ")}` };
           }
           undeclaredPaths = checkpoint.undeclared;
@@ -1634,7 +1635,7 @@ async function commitAndPushRestartCheckpoint(
     const checkpoint = commitWorkerEdits(worktreePath, task.files ?? [],
       `${checkpointCommitSubject(`yield at ${waitingOn}`)}\n\n[remudero-context]\ndecided: retain work for restart\nremaining: resume ${waitingOn}\nfailed: none\n\nRemudero-Task: ${taskId}`,
       {}, task.acceptance, { checkpoint: true });
-    if (!checkpoint.committed) throw new Error(`restart checkpoint refused: ${checkpoint.reason ?? checkpoint.undeclared.join(", ")}`);
+    if (!checkpoint.committed && checkpoint.reason !== WORKER_CHANGED_NOTHING_REASON) throw new Error(`restart checkpoint refused: ${checkpoint.reason ?? checkpoint.undeclared.join(", ")}`);
     undeclared = checkpoint.undeclared;
   }
   await pushRestartCheckpoint(worktreePath, seams.push);

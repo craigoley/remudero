@@ -87,6 +87,7 @@ import {
 } from "./worker-containment.js";
 import { recordAbandonedOutput } from "./abandoned-output-record.js";
 import { readBoundedFileTail, type FileTail } from "./bounded-file-tail.js";
+import { addAllArgs, sandboxPlaceholderPaths } from "./porcelain-status.js";
 import {
   CASH_WEB_SEARCH_KEY_ENV,
   CASH_WEB_SEARCH_MAX_RETRIEVED_TOKENS,
@@ -4038,10 +4039,11 @@ export function commitCodexWriterEdits(cwd: string, text: string): CodexHarnessC
   if (recordedWorktreeGitDir(cwd) === null) return { outcome: "not-a-harness-worktree" };
   try {
     const status = hostWorktreeGit(cwd, ["status", "--porcelain", "-z", "--untracked-files=all"]);
-    if (status.trim() === "") return { outcome: "nothing-to-commit" };
-    const changed = status.split("\0").filter((entry) => entry.length > 3).map((entry) => entry.slice(3));
+    const placeholders = sandboxPlaceholderPaths(cwd, status);
+    const changed = status.split("\0").filter((entry) => entry.length > 3).map((entry) => entry.slice(3)).filter((path) => !placeholders.has(path));
+    if (changed.length === 0) return { outcome: "nothing-to-commit" };
     const aliasRewrite = rewriteAddedTestImports(cwd, status, changed, (args) => hostWorktreeGit(cwd, args));
-    hostWorktreeGit(cwd, ["add", "-A"]);
+    hostWorktreeGit(cwd, addAllArgs(placeholders));
     hostWorktreeGit(cwd, ["commit", "-q", "-m", codexCommitSubject(text)]);
     const sha = hostWorktreeGit(cwd, ["rev-parse", "HEAD"]).trim();
     return Object.keys(aliasRewriteFields(aliasRewrite)).length > 0 ? { outcome: "committed", sha, aliasRewrite } : { outcome: "committed", sha };
