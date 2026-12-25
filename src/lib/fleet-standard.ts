@@ -54,6 +54,32 @@ export const STANDARD_SETTINGS = {
   },
 } as const;
 
+/** Where a managed repository keeps {@link SKIP_BUILD_SCRIPT}, and the vercel.json that makes Vercel run it. */
+export const SKIP_BUILD_FILE = "scripts/skip-vercel-build.sh";
+export const VERCEL_JSON = `${JSON.stringify({ $schema: "https://openapi.vercel.sh/vercel.json", ignoreCommand: `bash ${SKIP_BUILD_FILE}` }, null, 2)}\n`;
+/**
+ * Vercel's Ignored Build Step for a site on Vercel. Vercel bills every build, and about half of the fleet's merges change
+ * only files no site is built from. The folders it leaves out are the ones the fleet itself writes in every repository.
+ */
+export const SKIP_BUILD_SCRIPT = `#!/usr/bin/env bash
+# Vercel's Ignored Build Step: exit 0 skips the build, exit 1 runs it. A skipped build costs nothing and its
+# check still passes. This skips a commit that changes only files the site is not built from (listed below).
+# Any doubt builds. Vercel clones only the last 10 commits, so a base may be missing.
+# The same file is in every managed repository; core's docs/fleet-standard.md explains it.
+unused=(':(exclude,top)plan' ':(exclude,top)docs' ':(exclude,top).github' ':(exclude,top).remudero' ':(exclude,top,glob)*.md')
+same() { git diff --quiet "$1" "$2" -- ':(top)' "\${unused[@]}" 2>/dev/null; } # false when a commit is missing
+
+# The last successful deployment of this branch. A new branch has none, so its first commit builds.
+base="$VERCEL_GIT_PREVIOUS_SHA"
+# The same commit again is a redeploy, for example to pick up a new setting, so it builds. A quick revert
+# matches the last deployment while the change it undoes is still building, so HEAD^ is compared too.
+if [ -n "$base" ] && [ "$base" != "$(git rev-parse HEAD)" ] && same "$base" HEAD && same HEAD^ HEAD; then
+  echo "Nothing the site is built from changed since $base: skipping this build."
+  exit 0
+fi
+exit 1
+`;
+
 /** `appId` is null when any app may report the check, and undefined when GitHub names the check but not its source. */
 interface RequiredCheck { name: string; appId: number | null | undefined }
 export interface WorkflowFile { name: string; uses: string[]; languages: string[]; runs: string[]; images: string[]; scheduled: boolean; untimedJobs: string[] }
@@ -67,6 +93,8 @@ export interface RepositoryFacts {
   workflows: WorkflowFile[];
   ecosystems: string[];
   hasAgentRules: boolean; hasPlan: boolean; hasTestFolders: boolean;
+  /** The texts of vercel.json and {@link SKIP_BUILD_FILE}; undefined when the repository has none. */
+  vercelJson: string | undefined; skipBuildScript: string | undefined;
   /** Reasons by point; a file that cannot be used is described in `exceptionsFault`. */
   exceptions: Record<string, string>; exceptionsFault?: string;
 }
@@ -87,6 +115,23 @@ const sourced = (checks: readonly RequiredCheck[], right: (appId: number | null)
   const wrong = some(checks.filter((c) => c.appId !== undefined && !right(c.appId)).map((c) => c.name), missing);
   return wrong === true && checks.some((c) => c.appId === undefined) ? undefined : wrong;
 };
+
+const hasLiveCheck = (f: RepositoryFacts): boolean => f.workflows.some((w) => /^live-check\.ya?ml$/.test(w.name) && w.scheduled);
+
+/** Only a repository with a live site builds on Vercel. The script is one text everywhere, so a fix reaches every copy. */
+function skipsNeedlessBuilds(f: RepositoryFacts): Finding {
+  if (!hasLiveCheck(f)) return true;
+  if (f.skipBuildScript === undefined) return `no ${SKIP_BUILD_FILE}, so Vercel builds and bills a commit that changes only the plan`;
+  if (f.skipBuildScript !== SKIP_BUILD_SCRIPT) return `${SKIP_BUILD_FILE} is not core's text`;
+  let command: unknown;
+  try {
+    command = object(JSON.parse(f.vercelJson ?? "{}")).ignoreCommand;
+  } catch (e) {
+    // Not an erased failure: the parse error itself is the gap that the notice shows.
+    return `vercel.json cannot be read (${errorText(e)})`;
+  }
+  return command === `bash ${SKIP_BUILD_FILE}` || `vercel.json does not run ${SKIP_BUILD_FILE} as its ignoreCommand`;
+}
 
 export const FLEET_STANDARD_POINTS: readonly StandardPoint[] = [
   { id: "required-ci", check: (f) => f.requiredChecks && (f.requiredChecks.some((c) => c.name !== REVIEW_CHECK) || "no CI check is required on the default branch") },
@@ -116,7 +161,8 @@ export const FLEET_STANDARD_POINTS: readonly StandardPoint[] = [
     ...w.uses.filter((u) => !/@[0-9a-f]{40}$/.test(u) && !u.startsWith("./")), ...w.images.filter((i) => !/@sha256:|:(?!latest$)[^/:]+$/.test(i)),
   ].map((u) => `${u} in ${w.name}`)), "not pinned to a commit or version") },
   { id: "time-limits", check: (f) => some(f.workflows.flatMap((w) => w.untimedJobs.map((j) => `${j} in ${w.name}`)), "jobs without a time limit") },
-  { id: "live-check", check: (f) => f.workflows.some((w) => /^live-check\.ya?ml$/.test(w.name) && w.scheduled) || "no scheduled live-check workflow" },
+  { id: "live-check", check: (f) => hasLiveCheck(f) || "no scheduled live-check workflow" },
+  { id: "build-skip", check: skipsNeedlessBuilds },
   { id: "agent-rules", check: (f) => f.hasAgentRules || "no CLAUDE.md or AGENTS.md" },
   { id: "plan", check: (f) => f.hasPlan || `no ${LAYOUT.planMonolith} or ${TASK_SHARDS}` },
   { id: "test-folders", check: (f) => f.hasTestFolders || "no row in core's contracts/target-profiles.json" },
@@ -195,7 +241,8 @@ export async function readRepositoryFacts(readJson: ReadJson, fullName: string, 
   const answer = object(object(await readJson(["api", "graphql", "-f", `query=query{repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(repo)}){` +
     `workflows:object(expression:"HEAD:.github/workflows"){... on Tree{entries{name object{... on Blob{text}}}}} ` +
     [blob("dependabot", ".github/dependabot.yml"), blob("claude", "CLAUDE.md"), blob("agents", "AGENTS.md"), blob("plan", LAYOUT.planMonolith),
-      blob("tasks", TASK_SHARDS), blob("exceptions", STANDARD_EXCEPTIONS_FILE)].join(" ") + "}}"])).data).repository;
+      blob("tasks", TASK_SHARDS), blob("exceptions", STANDARD_EXCEPTIONS_FILE),
+      blob("vercel", "vercel.json"), blob("skipBuild", SKIP_BUILD_FILE)].join(" ") + "}}"])).data).repository;
   const files = object(answer);
   if (!Object.hasOwn(files, "workflows")) throw new Error("GitHub returned no files");
   const present = (key: string) => typeof object(files[key]).__typename === "string";
@@ -220,6 +267,7 @@ export async function readRepositoryFacts(readJson: ReadJson, fullName: string, 
       .map((e) => workflowFacts(String(e.name), String(object(e.object).text))),
     ecosystems: dependabotEcosystems(text("dependabot") ?? ""),
     hasAgentRules: present("claude") || present("agents"), hasPlan: present("plan") || present("tasks"),
+    vercelJson: text("vercel"), skipBuildScript: text("skipBuild"),
     hasTestFolders: targetProfileFor(owner, repo) !== undefined, ...readExceptions(text("exceptions")),
   };
 }
