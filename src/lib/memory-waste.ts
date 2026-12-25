@@ -18,9 +18,9 @@
  * at a load the earlier days also had. New code is what that kind of process ran: a run child takes main's newest engine while
  * the daemon waits for its restart. No saving: one more task that names the first. No saving again: the operator's inbox. No
  * comparable day: neither, because nothing was measured.
- * HELD, NOT FILED (W1-T18963). A finding waits while work on its part is under way: a performance change of its code landed since
- * the measured day began, or an open task names it. When the code that measures a kind changes, the days before it no longer
- * compare: they are forgotten, and the kind's history starts again. Whoever changes a count needs to do nothing here.
+ * HELD, NOT FILED (W1-T18963). A finding waits while work on its part is under way: a cut of its code landed since the measured
+ * day began, or an open task names it. When the code that counts a part changes ({@link countedBy}), the days before it no
+ * longer compare: they are forgotten, and that part's history starts again. Whoever changes a count needs to do nothing here.
  * The host's low points of free memory are recorded beside it as context; they judge nothing, since load moves them too.
  *
  * FALSIFIER: test/gardeners/the-memory-loop-files-one-task-for-the-part-that-grew-or-costs-most.test.ts.
@@ -29,6 +29,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { RUN_AGENT_WAIT_HEAP_STEP, RUN_AGENT_WAIT_MEMORY_STEP } from "./agent-wait-heap.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
+import { DAEMON_THREAD_ROLES } from "./daemon-memory-telemetry.js";
 import { DAEMON_HEAP_PROFILE_STEP } from "./daemon-heap-profiler.js";
 import { CENSUS_FILING_BYTES, CENSUS_FILING_SHARE, DAEMON_MEMORY_STEP, quantile } from "./daemon-memory-census.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
@@ -64,6 +65,7 @@ export const TOTAL_PART = "total";
 /** Buffers hold file bytes and serialized rows; V8 counts them outside its heap, so no heap figure has them. */
 export const BUFFERS_PART = "buffers outside the heap";
 export const EXTERNAL_PART = "other memory outside the heap";
+const THREAD_PREFIX = "thread: ";
 export const MEMORY_WASTE_OFF = "EFFICIENCY_OFF";
 const CHILD_SPAWNED_STEP = "run_child.spawned";
 const CHILD_SETTLED_STEP = "run_child.settled";
@@ -122,13 +124,15 @@ interface MemoryState {
 
 /** What main's history says about the code behind a measurement. */
 export interface MemoryHistory {
-  /** Whether any commit between two that ran touched these files. */
-  changed: (from: string, to: string, files: readonly string[]) => Promise<boolean>;
-  /** The newest performance change of these files on main since the commit, by its subject. */
+  /** Whether any commit between two that ran changed how a part is counted. */
+  changed: (from: string, to: string, by: CountedBy) => Promise<boolean>;
+  /** The newest cut of these files on main since the commit, by its subject: a performance change, or a fix that gives a size. */
   cut: (since: string, files: readonly string[]) => Promise<string | undefined>;
-  /** An open task that names this part. */
-  task: (part: string) => Promise<string | undefined>;
+  /** An open task that names this part of this kind of process. */
+  task: (kind: string, part: string) => Promise<string | undefined>;
 }
+/** The code that turns memory into one part's figure: whole files, and the lines in src that match a word. */
+export interface CountedBy { files: readonly string[]; word?: string }
 /** What {@link gitMemoryHistory} reads of a task that is still open in the catalog. */
 export interface OpenTaskText { id: string; title: string; origin?: string; rationale?: string; design?: string }
 
@@ -136,17 +140,31 @@ export interface OpenTaskText { id: string; title: string; origin?: string; rati
 export function gitMemoryHistory(repoRoot: string, open: () => Promise<readonly OpenTaskText[]>): MemoryHistory {
   const log = async (...args: string[]): Promise<string> => (await hostWorktreeGitAsync(repoRoot, ["log", "-1", ...args])).trim();
   return {
-    changed: async (from, to, files) => await log("--format=%H", `${from}...${to}`, "--", ...files) !== "",
-    cut: async (since, files) => await log("--format=%s", "--extended-regexp", "--grep=^perf[(:!]", `${since}..origin/main`, "--", ...files) || undefined,
-    task: async (part) => {
+    changed: async (from, to, { files, word }) => await log("--format=%H", `${from}...${to}`, "--", ...files) !== "" ||
+      (word !== undefined && await log("--format=%H", `-G${word}`, `${from}...${to}`, "--", "src") !== ""),
+    cut: async (since, files) => {
+      const range = [`${since}..origin/main`, "--", ...files];
+      return await log("--format=%s", "--extended-regexp", "--grep=^perf[(:!]", ...range) ||
+        await log("--format=%s", "--extended-regexp", "--all-match", "--grep=^(fix|refactor)[(:!]", "--grep=[0-9] ?[MG]i?B", ...range) || undefined;
+    },
+    task: async (kind, part) => {
       for (const task of await open()) {
-        if (task.origin?.startsWith("memory:") || ![task.title, task.rationale, task.design].some((text) => text?.includes(part))) continue;
+        if (task.origin?.startsWith("memory:") || !namesPart([task.title, task.rationale, task.design].join("\n"), kind, part)) continue;
         // A record can stay open in the catalog after its change landed; main's own commit names the task.
         if (await log("--format=%H", "--fixed-strings", `--grep=Remudero-Task: ${task.id}`, `--grep=(${task.id})`, "origin/main") === "") return task.id;
       }
       return undefined;
     },
   };
+}
+
+/** Whether a task's text is about this part. A holder or a thread has a name of its own; the other parts exist in every kind of
+ *  process, so the text must say which kind too. {@link TOTAL_PART} is no part, and nobody names it. */
+function namesPart(text: string, kind: string, part: string): boolean {
+  if (part === TOTAL_PART) return false;
+  if (part.startsWith(THREAD_PREFIX)) return text.includes(part) || text.includes(`${part.slice(THREAD_PREFIX.length)} thread`);
+  if (kind === "daemon" && ![UNNAMED_PART, BUFFERS_PART, EXTERNAL_PART].includes(part)) return text.includes(part);
+  return (part === UNNAMED_PART ? /\bunnamed (heap|memory)\b/.test(text) : text.includes(part)) && new RegExp(`\\b${kind.split("-")[0]}s?\\b`, "i").test(text);
 }
 
 export interface MemoryWastePorts {
@@ -227,7 +245,7 @@ export async function foldMemoryDays(rows: AsyncIterable<Row>, fromDay: string, 
       threadsDue = false;
       const parts: Record<string, number> = {};
       for (const thread of threads as Row[]) {
-        const used = num(thread.used_heap_bytes), part = `thread: ${String(thread.role === "unmapped" ? thread.site : thread.role)}`;
+        const used = num(thread.used_heap_bytes), part = `${THREAD_PREFIX}${String(thread.role === "unmapped" ? thread.site : thread.role)}`;
         if (used !== undefined && thread.state !== "exited") parts[part] = (parts[part] ?? 0) + used;
       }
       take(draft, "daemon", parts, false);
@@ -345,36 +363,56 @@ export function steadyMemory(state: Pick<MemoryState, "days" | "raised">, decisi
   })).sort((a, b) => b.hostBytes - a.hostBytes);
 }
 
-/** The code that turns a process's memory into the rows {@link foldMemoryDays} reads. */
-const measuredBy = (kind: string): readonly string[] => [kind === "daemon" ? "src/lib/daemon-memory-census.ts" : "src/lib/agent-wait-heap.ts"];
+const CENSUS_FILE = "src/lib/daemon-memory-census.ts";
+/** The code that counts one part. A memo or a kept read brings its own size, on a line of the code that fills it. What no
+ *  holder names is the rest, so every holder's count is part of it. */
+function countedBy(kind: string, part: string): CountedBy {
+  if (kind !== "daemon") return { files: ["src/lib/agent-wait-heap.ts"] };
+  if (part.startsWith(THREAD_PREFIX)) return { files: ["src/lib/daemon-memory-telemetry.ts", "src/lib/worker-heaps.ts"] };
+  const sourceMaps = "src/lib/source-map-count.ts", ownSize = { files: [CENSUS_FILE, "src/lib/kept-reads.ts"], word: "approx_bytes|enterKeptRead" };
+  if (part === UNNAMED_PART) return { ...ownSize, files: [...ownSize.files, sourceMaps] };
+  if (part === "plan-copies" || /^(incremental-union|rotation-memo|union-read|memo|live-read|record-read):/.test(part)) return ownSize;
+  return { files: part === "source-map-cache" ? [CENSUS_FILE, sourceMaps] : [CENSUS_FILE] };
+}
 
-/** Forgets what each kind measured before its measuring code last changed, and names the newest day forgotten. A day that ran both is forgotten too. */
+/** Forgets what each part measured before the code that counts it last changed, and names the newest day forgotten. A day that ran both is forgotten too. */
 async function forgetOldCounts(state: MemoryState, history: MemoryHistory): Promise<string[]> {
-  const forgotten: string[] = [];
+  const asked = new Map<string, Promise<boolean>>();
+  const changed = (from: string, to: string, by: CountedBy): Promise<boolean> => {
+    const key = JSON.stringify([from, to, by]);
+    const answer = asked.get(key) ?? history.changed(from, to, by);
+    asked.set(key, answer);
+    return answer;
+  };
+  const forgotten = new Map<string, string[]>();
   for (const kind of new Set(state.days.flatMap((day) => Object.keys(day.kinds)))) {
-    const ran = state.days.flatMap(({ day, kinds }) => (kinds[kind]?.shas ?? []).map((sha) => ({ day, sha })));
-    let last: string | undefined;
-    if (ran.length === 0 || !await history.changed(ran[0]!.sha, ran.at(-1)!.sha, measuredBy(kind))) continue;
-    for (const [i, { sha }] of ran.entries()) {
-      const before = ran[i - 1];
-      if (before && before.sha !== sha && await history.changed(before.sha, sha, measuredBy(kind))) last = before.day;
+    for (const part of new Set(state.days.flatMap((day) => Object.keys(day.kinds[kind]?.parts ?? {})))) {
+      const measured = state.days.filter((day) => day.kinds[kind]?.parts[part] !== undefined);
+      const ran = measured.flatMap(({ day, kinds }) => kinds[kind]!.shas.map((sha) => ({ day, sha })));
+      const by = countedBy(kind, part);
+      let last: string | undefined;
+      if (ran.length === 0 || !await changed(ran[0]!.sha, ran.at(-1)!.sha, by)) continue;
+      for (let i = ran.length - 1; i > 0 && last === undefined; i--) {
+        const before = ran[i - 1]!, { sha } = ran[i]!;
+        if (before.sha !== sha && await changed(before.sha, sha, by)) last = before.day;
+      }
+      if (last === undefined) continue;
+      for (const { day, kinds } of measured) if (day <= last) delete kinds[kind]!.parts[part];
+      delete state.best[keyOf(kind, part)];
+      const pending = state.pending[keyOf(kind, part)];
+      if (pending && pending.finding.day <= last) pending.recounted = true;
+      const days = `${kind} to ${last}`;
+      forgotten.set(days, [...forgotten.get(days) ?? [], part]);
     }
-    if (last === undefined) continue;
-    for (const day of state.days) if (day.day <= last) delete day.kinds[kind];
-    for (const key of Object.keys(state.best)) if (key.startsWith(`${kind}:`)) delete state.best[key];
-    for (const pending of Object.values(state.pending)) if (pending.finding.kind === kind && pending.finding.day <= last) pending.recounted = true;
-    forgotten.push(`${kind} to ${last}`);
   }
-  return forgotten;
+  return [...forgotten].map(([days, parts]) => `${days}: ${parts.join(", ")}`);
 }
 
 /** Why a finding is recorded and not filed, or undefined when nothing is under way on its part. */
 async function heldBy(state: MemoryState, { kind, part }: MemoryFinding, history: MemoryHistory): Promise<string | undefined> {
   const code = ownCode(kind, part), since = state.days.at(-1)!.kinds[kind]!.shas[0];
   if (since === undefined) return "a day whose rows name no commit";
-  const cut = await history.cut(since, code.length > 0 ? code : ["src"]);
-  if (cut !== undefined) return cut;
-  return kind === "daemon" && code.length > 0 ? history.task(part) : undefined;
+  return await history.cut(since, code.length > 0 ? code : ["src"]) ?? history.task(kind, part);
 }
 
 type Verdict = "recounted" | "saved" | "accepted" | "withdrawn" | "not-landed" | "no-saving" | "unmeasured";
@@ -522,14 +560,19 @@ function partFiles(kind: string, part: string): string[] {
   if (kind !== "daemon") return ["src/lib/agent-wait-heap.ts", ...(kind === "build" ? ["src/cli/commands/run-task-verb.ts"] : ["src/run-child-main.ts"]),
     "test/worker/a-waiting-child-says-what-its-memory-is-made-of.test.ts"];
   const holder = part.startsWith("board-snapshot.") ? "src/lib/board-snapshot-cache.ts" : /^(incremental-union|rotation-memo):/.test(part) ? "src/lib/ledger-union.ts" : undefined;
-  if (part.startsWith("thread: ")) return ["src/lib/daemon-memory-telemetry.ts", "src/cli/commands/daemon.ts", "test/the-daemon-names-what-holds-its-heap.test.ts"];
+  if (part.startsWith(THREAD_PREFIX)) return ["src/lib/daemon-memory-telemetry.ts", "src/cli/commands/daemon.ts", "test/the-daemon-names-what-holds-its-heap.test.ts"];
   return [...(holder ? [holder] : []), "src/lib/daemon-memory-census.ts", "test/the-daemon-names-what-holds-its-heap.test.ts"];
 }
 
 /** The code of one part alone, where main's history can show a change of it. None for a share no holder names. */
 function ownCode(kind: string, part: string): string[] {
   if (kind !== "daemon") return ["src/lib/agent-wait-heap.ts", "src/lib/run-child-allocator.ts", "src/lib/rebuildable-caches.ts", "src/run-child-main.ts", "src/cli/commands/run-task-verb.ts"];
-  return partFiles(kind, part).filter((file) => file.startsWith("src/") && !measuredBy(kind).includes(file));
+  if (part.startsWith(THREAD_PREFIX)) {
+    const name = part.slice(THREAD_PREFIX.length); // Its role, or for a thread without one the `<module>:<function>` that starts it.
+    const module = Object.entries(DAEMON_THREAD_ROLES).find(([, role]) => role === name)?.[0] ?? name.split(":")[0];
+    return [`src/lib/${module}.ts`, "src/cli/commands/daemon.ts"];
+  }
+  return partFiles(kind, part).filter((file) => file.startsWith("src/") && file !== CENSUS_FILE);
 }
 
 /** The task one finding becomes: cut the part, or accept it with a reason, and say which in memory-decisions.ts. */

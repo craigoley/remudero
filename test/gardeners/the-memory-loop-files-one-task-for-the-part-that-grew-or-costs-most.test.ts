@@ -18,7 +18,7 @@ const DAY = 86_400_000;
 const MIB = 1024 * 1024;
 const FIRST = Date.UTC(2026, 11, 1);
 /** One day of the fleet, in MiB of one process. */
-interface Day { closed?: number; other?: number; unnamed?: number; waitHeap?: number; waitAdded?: number; builds?: number; sha?: string; engine?: string; free?: number; buffers?: number }
+interface Day { closed?: number; other?: number; unnamed?: number; waitHeap?: number; waitAdded?: number; builds?: number; sha?: string; engine?: string; free?: number; buffers?: number; thread?: number }
 
 function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
   const stateDir = mkdtempSync(join(tmpdir(), "rmd-memory-waste-"));
@@ -48,7 +48,7 @@ function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
   const addDay = (day: Day = {}): void => {
     const start = FIRST + days * DAY;
     const row = (minute: number, step: string, fields: Row): void => void rows.push({ ts: new Date(start + minute * 60_000).toISOString(), step, ...fields });
-    const { closed = 20, other = 10, unnamed = 30, waitHeap = 5, waitAdded = 1, builds = 24, sha = `sha${days}`, engine = sha, free = 7000, buffers } = day;
+    const { closed = 20, other = 10, unnamed = 30, waitHeap = 5, waitAdded = 1, builds = 24, sha = `sha${days}`, engine = sha, free = 7000, buffers, thread = 1 } = day;
     for (let i = 0; i < 24; i++) {
       const uptime = i % 4 === 0 ? 300 : 7200; // One reading in four comes from a young daemon, which holds little.
       const holders = [{ name: "board-snapshot.closed", bytes: closed * MIB }, { name: "plan-copies", bytes: other * MIB }];
@@ -56,7 +56,7 @@ function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
       row(i * 60, "daemon.memory", { boot_head_sha: sha, uptime_s: uptime, live_after_gc_bytes: uptime < 1800 ? MIB : live, unattributed_live_bytes: unnamed * MIB,
         ...(buffers === undefined ? {} : { array_buffers_bytes: buffers * MIB, external_bytes: (buffers + 5) * MIB }), holders: uptime < 1800 ? [] : holders });
       for (const minute of [1, 2]) row(i * 60 + minute, "daemon.alive", { worker_heaps: { threads: [{ role: "board-reader", state: "fresh", used_heap_bytes: 4 * MIB }, { role: "board-reader", state: "stale", used_heap_bytes: 3 * MIB },
-        { role: "unmapped", site: "x:y", state: "fresh", used_heap_bytes: MIB }, { role: "board-reader", state: "exited", used_heap_bytes: 90 * MIB }] } });
+        { role: "unmapped", site: "x:y", state: "fresh", used_heap_bytes: thread * MIB }, { role: "board-reader", state: "exited", used_heap_bytes: 90 * MIB }] } });
       row(i * 60 + 1, "host_memory.shared", { measured_mib: i === 5 ? free - 4000 : free });
     }
     row(1400, "daemon.heap_profile", { top: [{ frame: "parse file:///app/x.js:1:2", live_bytes: 90 * MIB, callers: ["readRows file:///app/y.js:3:4"] }] });
@@ -308,6 +308,20 @@ test("W1-T18929: a finding becomes a task the fleet can build, judged before it 
   assert.match(shard, /no measured saving: https:\/\/github\.com\/o\/r\/pull\/1/);
 });
 
+/** A repository whose origin/main moves with each commit. */
+function mainline(kind: string) {
+  const { dir: root, git } = gitRepo({ kind });
+  const commit = (path: string, message: string): string => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), message);
+    git("add", ".");
+    git("commit", "-qm", message);
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    return git("rev-parse", "HEAD").trim();
+  };
+  return { root, commit };
+}
+
 /** Two sha names as days: whether the measuring code changed between them. */
 const recountAt = (first: number) => async (from: string, to: string): Promise<boolean> =>
   [from, to].map((sha) => Number(sha.replace(/\D/g, "")) >= first).filter(Boolean).length === 1;
@@ -320,13 +334,34 @@ test("W1-T18963: a new way to count a part is no growth, and the days before it 
   const before = f.filed.length;
   for (let day = 7; day < 9; day++) await f.next({ other: 348, closed: 5, unnamed: 5 });
   assert.deepEqual(f.filed.slice(before).filter((x) => x.reason === "growth"), []);
-  assert.deepEqual(f.steps("memory_waste.found")[7]!.recounted, ["build to 2026-12-07", "daemon to 2026-12-07"]);
+  assert.deepEqual(f.steps("memory_waste.found")[7]!.recounted, ["build to 2026-12-07: total, heap at the agent's start, C allocator, heap added while the agent works, unnamed",
+    "daemon to 2026-12-07: total, plan-copies, thread: board-reader, unnamed, board-snapshot.closed, thread: x:y"]);
   assert.deepEqual(f.steps("memory_waste.found")[8]!.recounted, [], "the days that remain were all counted one way");
 
   const g = fleet(t, [{ task: "W1-T1", kind: "daemon", part: "plan-copies", outcome: "accepted", bytes: 146 * MIB, reason: "needed" }]);
   for (let day = 0; day < 7; day++) await g.next({ other: 146, closed: 5, unnamed: 5 });
   for (let day = 7; day < 9; day++) await g.next({ other: 348, closed: 5, unnamed: 5 });
   assert.deepEqual(g.filed.map((x) => [x.reason, x.part]), [["growth", "plan-copies"]], "without the change of the count it is one");
+
+  // Each part has its own counting code, so a change of one count leaves the other parts' days alone.
+  const h = fleet(t);
+  const threads = recountAt(7);
+  h.history.changed = async (from, to, by) => by.files.includes("src/lib/daemon-memory-telemetry.ts") && await threads(from, to);
+  for (let day = 0; day < 7; day++) await h.next({ closed: 20, unnamed: 5 });
+  for (let day = 7; day < 9; day++) await h.next({ closed: 300, unnamed: 5 });
+  assert.deepEqual(h.steps("memory_waste.found")[7]!.recounted, ["daemon to 2026-12-07: thread: board-reader, thread: x:y"]);
+  assert.deepEqual(h.filed.map((x) => [x.reason, x.part]), [["growth", "board-snapshot.closed"]]);
+
+  // Against real commits: the daemon's threads are counted in worker-heaps.ts, not in the census.
+  const { root, commit } = mainline("memory-thread-count");
+  const old = commit("src/lib/worker-heaps.ts", "feat: the first count"), recount = commit("src/lib/worker-heaps.ts", "feat: each thread counts whole");
+  for (const [sha, growth] of [[recount, []], [old, ["thread: x:y"]]] as const) {
+    const k = fleet(t);
+    k.ports.history = { ...k.history, changed: gitMemoryHistory(root, async () => []).changed };
+    for (let day = 0; day < 7; day++) await k.next({ closed: 5, unnamed: 5, sha: old });
+    for (let day = 7; day < 9; day++) await k.next({ closed: 5, unnamed: 5, thread: 300, sha });
+    assert.deepEqual(k.filed.filter((x) => x.reason === "growth").map((x) => x.part), growth);
+  }
 });
 
 test("W1-T18963: a task whose part is counted anew is neither a saving nor a failure", async (t) => {
@@ -339,24 +374,41 @@ test("W1-T18963: a task whose part is counted anew is neither a saving nor a fai
   await f.next({ closed: 400 });
   assert.deepEqual(f.steps("memory_waste.checked").map((e) => e.verdict), ["recounted"]);
   assert.deepEqual([f.filed.length, f.raised.length], [1, 0]);
+
+  const { root, commit } = mainline("memory-thread-recount");
+  const old = commit("src/lib/daemon-memory-telemetry.ts", "feat: the first count"), recount = commit("src/lib/daemon-memory-telemetry.ts", "feat: each thread counts whole");
+  const g = fleet(t);
+  g.ports.history = { ...g.history, changed: gitMemoryHistory(root, async () => []).changed };
+  for (let day = 0; day < 2; day++) await g.next({ thread: 300, sha: old });
+  assert.deepEqual(g.filed.map((x) => x.part), ["thread: x:y"]);
+  g.tasks.set(g.filed[0]!.origin, { id: "W1-T1", state: "closed" });
+  await g.next({ thread: 300, sha: old });
+  await g.next({ thread: 500, sha: recount });
+  assert.deepEqual(g.steps("memory_waste.checked").map((e) => e.verdict), ["recounted"], "a thread's task too, against real commits");
 });
 
 test("W1-T18963: a part whose code was just cut, or that an open task names, is held and the next part is filed", async (t) => {
   const f = fleet(t);
   const asked: string[] = [];
   f.history.cut = async (since, files) => { asked.push(since); return files.includes("src/lib/board-snapshot-cache.ts") ? "perf(board): keep one copy (#1)" : undefined; };
-  f.history.task = async (part) => part === "incremental-union:x" ? "W1-T9" : undefined;
+  f.history.task = async (_kind, part) => part === "incremental-union:x" ? "W1-T9" : undefined;
   for (let day = 0; day < 2; day++) await f.next({ closed: 300, unnamed: 200 });
   assert.deepEqual(f.filed.map((x) => x.part), ["unnamed"]);
   assert.match(String((f.steps("memory_waste.found")[1]!.held as string[])[0]), /^steady daemon: board-snapshot\.closed, .*held by perf\(board\): keep one copy \(#1\)$/);
   assert.equal(asked[0], "sha1", "counted from the first code of the measured day");
 
   const g = fleet(t);
-  g.history.task = async (part) => part === "board-snapshot.closed" ? "W1-T9" : undefined;
+  g.history.task = async (_kind, part) => part === "board-snapshot.closed" ? "W1-T9" : undefined;
   for (let day = 0; day < 6; day++) await g.next({ closed: 20 });
   for (let day = 0; day < 2; day++) await g.next({ closed: 300 });
   assert.deepEqual(g.filed, []);
   assert.match(String(g.steps("memory_waste.found").at(-1)!.held), /^growth daemon: board-snapshot\.closed, .*held by W1-T9,steady .*held by W1-T9$/);
+
+  const j = fleet(t);
+  j.history.task = async (kind) => kind === "build" ? "W1-T9" : undefined;
+  for (let day = 0; day < 2; day++) await j.next({ closed: 1, unnamed: 1, waitHeap: 900 });
+  assert.ok(j.filed.every((x) => x.kind !== "build"), "a part of a run child is held as a daemon's is");
+  assert.match(String(j.steps("memory_waste.found")[1]!.held), /steady build: heap at the agent's start, .*held by W1-T9/);
 
   const h = fleet(t);
   for (let day = 0; day < 2; day++) await h.next({ closed: 300, sha: "" });
@@ -369,23 +421,35 @@ test("W1-T18963: a part whose code was just cut, or that an open task names, is 
 });
 
 test("W1-T18963: main's history says what changed, what was cut and which task is still open", async () => {
-  const { dir: root, git } = gitRepo({ kind: "memory-history" });
-  const commit = (path: string, message: string): string => {
-    writeFileSync(join(root, path), message);
-    git("add", ".");
-    git("commit", "-qm", message);
-    git("update-ref", "refs/remotes/origin/main", "HEAD");
-    return git("rev-parse", "HEAD").trim();
-  };
+  const { root, commit } = mainline("memory-history");
   const a = commit("a.ts", "feat: a (W1-T1)");
   const b = commit("b.ts", "fix(b): no performance change of b");
   const c = commit("b.ts", "perf(b): b holds less (#7)\n\nRemudero-Task: W1-T2");
   const open: OpenTaskText[] = [{ id: "W1-T1", title: "x", design: "cuts plan-copies" }, { id: "W1-T2", title: "plan-copies hold less" }, { id: "W1-T3", title: "x", origin: "memory:daemon:plan-copies", rationale: "plan-copies" }];
   const history = gitMemoryHistory(root, async () => open);
-  assert.deepEqual([await history.changed(a, b, ["b.ts"]), await history.changed(c, a, ["b.ts"]), await history.changed(a, c, ["a.ts"])], [true, true, false]);
+  const changed = (from: string, to: string, file: string): Promise<boolean> => history.changed(from, to, { files: [file] });
+  assert.deepEqual([await changed(a, b, "b.ts"), await changed(c, a, "b.ts"), await changed(a, c, "a.ts")], [true, true, false]);
   assert.deepEqual([await history.cut(a, ["b.ts"]), await history.cut(a, ["a.ts"]), await history.cut(c, ["b.ts"])], ["perf(b): b holds less (#7)", undefined, undefined]);
-  assert.equal(await history.task("plan-copies"), undefined, "both landed, and the loop's own task is no other work");
+  assert.equal(await history.task("daemon", "plan-copies"), undefined, "both landed, and the loop's own task is no other work");
   open.push({ id: "W1-T4", title: "x", rationale: "plan-copies counts twice" });
-  assert.equal(await history.task("plan-copies"), "W1-T4");
-  await assert.rejects(() => history.changed("0".repeat(40), c, ["b.ts"]));
+  assert.equal(await history.task("daemon", "plan-copies"), "W1-T4");
+  await assert.rejects(() => changed("0".repeat(40), c, "b.ts"));
+
+  // A cut can land as a fix: its message then says how much memory. A fix without a size is none.
+  const d = commit("b.ts", "fix(b): forget the rows behind the bound (#8)\n\nA build held them until it ended: over 90 MB after a full collection.");
+  assert.equal(await history.cut(c, ["b.ts"]), "fix(b): forget the rows behind the bound (#8)");
+  assert.equal(await history.cut(d, ["b.ts"]), undefined);
+  commit("b.ts", "feat(b): keep 90 MB of rows");
+  assert.equal(await history.cut(d, ["b.ts"]), undefined, "a feature that gives a size may add memory");
+
+  // A size kept beside the rows it counts: only a commit on such a line changes the count.
+  const e = commit("src/memo.ts", "const approx_bytes = 1;"), other = commit("src/other.ts", "export {};");
+  const memo = { files: ["src/census.ts"], word: "approx_bytes|enterKeptRead" };
+  assert.deepEqual([await history.changed(d, e, memo), await history.changed(e, other, memo)], [true, false]);
+
+  // The parts every process has: the task must name the kind too, and the whole is no part.
+  open.push({ id: "W1-T5", title: "a waiting build", rationale: "the C allocator keeps freed memory" }, { id: "W1-T6", title: "less unnamed heap in the daemon" },
+    { id: "W1-T7", title: "the read-plane thread holds less" }, { id: "W1-T8", title: "a daemon profile: 33% was unnamed, the total was not" });
+  assert.deepEqual(await Promise.all(([["build", "C allocator"], ["fix-dispatch", "C allocator"], ["daemon", "unnamed"], ["review", "unnamed"], ["daemon", "thread: read-plane"], ["daemon", "total"]] as const)
+    .map(([kind, part]) => history.task(kind, part))), ["W1-T5", undefined, "W1-T6", undefined, "W1-T7", undefined]);
 });
