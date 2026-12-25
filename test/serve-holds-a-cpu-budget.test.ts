@@ -34,6 +34,7 @@ function world(blind = false, shares: Array<[string, number]> = [["node", 0.5], 
       send(message) {
         sent.push(message);
         if (message.type === "rmd.promote") queueMicrotask(() => onMessage.forEach((l) => l({ type: "rmd.promoted" })));
+        if (message.type === "rmd.shed_workers") queueMicrotask(() => onMessage.forEach((l) => l({ type: "rmd.shed_workers_done", workers: 0 })));
         if (message.type === "rmd.drain") queueMicrotask(() => onExit.forEach((l) => l(0, null)));
       },
       onMessage: (l) => void onMessage.push(l),
