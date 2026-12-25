@@ -32,17 +32,16 @@ export interface UnreachedExport {
   file: string;
 }
 
-// The audit's own re-grep scope ("re-grepped across src/ scripts/ bin/ this session"), plus
-// test/ — read so a TEST-only reference can be told apart from a real one rather than silently
-// counting as a caller.
-const SCAN_ROOTS = ["src", "scripts", "bin", "test"];
+const SKIP_DIR_NAMES = new Set(["node_modules", ".git", "dist", "build", "coverage", "out", "storybook-static"]);
 
-const SKIP_DIR_NAMES = new Set(["node_modules", ".git", "dist", "build", "coverage"]);
+/** Code files only: a plan record or document often names the very symbol, and would otherwise
+ *  count as a caller and hide a true finding. */
+const CODE_FILE_RE = /\.[mc]?[jt]sx?$/;
 
-/** Recursively list every FILE under `checkoutDir`'s {@link SCAN_ROOTS}, as repo-relative POSIX
- *  paths (e.g. `src/lib/review.ts`) — the same shape a diff's file paths already carry, so a
- *  caller never needs to normalize between the two. Missing roots are silently skipped (a
- *  synthetic test checkout need not carry all four). */
+/** Recursively list every code FILE under `checkoutDir`, as repo-relative POSIX paths (e.g.
+ *  `src/lib/review.ts`) — the same shape a diff's file paths already carry. The walk starts at the
+ *  checkout root so a repo that keeps its code in `app/`, `components/` or `lib/` is read too; it
+ *  skips {@link SKIP_DIR_NAMES} and every dot-folder (`.next`, `.git`, ...). */
 function listCandidateFiles(checkoutDir: string): string[] {
   const out: string[] = [];
   const walk = (abs: string, rel: string): void => {
@@ -50,17 +49,17 @@ function listCandidateFiles(checkoutDir: string): string[] {
     try {
       entries = readdirSync(abs, { withFileTypes: true });
     } catch {
-      return; // root absent on this checkout — not an error, just nothing to scan under it
+      return; // folder unreadable — nothing to scan under it
     }
     for (const e of entries) {
-      if (SKIP_DIR_NAMES.has(e.name)) continue;
+      if (SKIP_DIR_NAMES.has(e.name) || e.name.startsWith(".")) continue;
       const childAbs = join(abs, e.name);
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) walk(childAbs, childRel);
-      else if (e.isFile()) out.push(childRel);
+      else if (e.isFile() && CODE_FILE_RE.test(e.name)) out.push(childRel);
     }
   };
-  for (const root of SCAN_ROOTS) walk(join(checkoutDir, root), root);
+  walk(checkoutDir, "");
   return out;
 }
 
@@ -68,7 +67,7 @@ function listCandidateFiles(checkoutDir: string): string[] {
  *  duplicated narrowly here (a 2-line regex) rather than imported — review.ts imports THIS
  *  module for the scan; importing back would cycle. */
 function isTestPath(path: string): boolean {
-  return /(^|\/)test(s)?\//.test(path) || /\.(test|spec)\.[cm]?[jt]sx?$/.test(path);
+  return /(^|\/)(test(s)?|__tests__)\//.test(path) || /\.(test|spec)\.[cm]?[jt]sx?$/.test(path);
 }
 
 function escapeRegExp(s: string): string {
@@ -92,7 +91,7 @@ function identifierRe(name: string): RegExp {
  * under test, never that anything in production reaches it.
  *
  * Reads every candidate file fresh with `readFileSync` (never cached, never grep — see this
- * module's doc). `definingFile` itself is always read even if outside {@link SCAN_ROOTS} — a
+ * module's doc). `definingFile` itself is always read even if the walk would skip it — a
  * caller passing a path this scan wouldn't otherwise walk (e.g. a synthetic fixture file) must
  * still get its own seam-default check.
  */
