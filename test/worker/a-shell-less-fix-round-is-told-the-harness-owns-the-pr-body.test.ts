@@ -89,3 +89,42 @@ test("W1-T15231 criterion 3: the blocked PR-body reasons sort as body-edit witho
     assert.deepEqual(classifyNeedsDesign(reason), { kind: "capability", capability: "body-edit" }, reason);
   }
 });
+
+const bodyCoverageRound = {
+  task: { id: "W1-T9", title: "fixture task", files: ["src/lib/fixture.ts"] },
+  round: 2,
+  branch: "run-W1-T9-1795000000000",
+  evidence: {
+    review: {
+      summary: "proof keywords missing",
+      unmetCriteria: [{ criterionIndex: 1, claim: "claim one", proof: "unit test: proof one", reason: "matched 0/3 proof keywords" }],
+      metCriteria: [],
+    },
+  },
+};
+
+test("W1-T15944 criterion 1: shell-less body-coverage prompt leaves PR-body ownership with the harness after automatic repair", () => {
+  const prompt = renderFixPrompt({ ...bodyCoverageRound, harnessCommits: true } as never);
+  assert.match(prompt, /PROOF-KEYWORD COVERAGE gap/);
+  assert.match(prompt, /The harness owns the PR body and repairs its Acceptance block\s+automatically before this round is dispatched; do NOT edit the PR body/);
+  assert.match(prompt, /`action:` line under '## Follow-ups'/);
+  assert.ok(!prompt.includes("add the"), "no instruction to add body substantiation");
+  assert.ok(!prompt.includes("Paste-ready PR body Acceptance block"));
+});
+
+test("W1-T15944 criterion 2: shell-bearing body-coverage prompt still directs the worker to repair the PR body first", () => {
+  for (const extra of [{}, { harnessCommits: false }]) {
+    const prompt = renderFixPrompt({ ...bodyCoverageRound, ...extra } as never);
+    assert.match(prompt, /The likely fix is the PR BODY's Acceptance block: add the\s+missing substantiation there FIRST/);
+    assert.match(prompt, /Paste-ready PR body Acceptance block/);
+    assert.match(prompt, /- Criterion 1: claim one — proven by unit test: proof one/);
+  }
+});
+
+test("W1-T15944 criterion 3: body-coverage prompt preserves the code-only-if-the-body-claim-is-false rule", () => {
+  for (const harnessCommits of [true, false]) {
+    const prompt = renderFixPrompt({ ...bodyCoverageRound, harnessCommits } as never);
+    assert.match(prompt, /Change code ONLY if the\s+body's claim would actually\s+be FALSE|Change code ONLY if the body's claim would actually be FALSE/);
+    assert.match(prompt, /never patch code just to satisfy keywords/);
+  }
+});

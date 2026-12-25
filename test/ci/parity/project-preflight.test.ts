@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { resolveProjectPreflight, runProjectPreflight } from "#src/lib/ci-project-preflight.js";
+import { parseTargetProfiles, targetDeclaredEmpty, targetProfileFor } from "#src/lib/target-profiles.js";
 import { preflightCommand } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -242,4 +243,114 @@ test("W1-T15686 criterion 2: Core preflight keeps its existing command selection
     const failing = await preflightCommand(["--no-fast"], { spawn: () => ({ status: 7, stdout: "", stderr: "core fixture failure" }) });
     assert.notEqual(failing, 0);
   } finally { console.log = log; }
+});
+
+/** The sandbox as it is: an origin and a commit, with no package.json, ci.yml, tsconfig.json or tool. */
+function sandbox(t: TestContext, owner = "craigoley") {
+  const f = gitRepo({ kind: "sandbox-preflight", scope: t });
+  f.addRemote("origin", `https://github.com/${owner}/remudero-sandbox.git`);
+  return f;
+}
+
+function assertDeclaredEmpty(dir: string, options = {}) {
+  const profile = resolveProjectPreflight(dir, options);
+  if (profile.kind !== "consumer") assert.fail(JSON.stringify(profile));
+  assert.equal(profile.repository, "craigoley/remudero-sandbox");
+  assert.deepEqual(profile.commands, []);
+  return profile;
+}
+
+test("W1-T15863: the remudero-sandbox profile resolves to zero quality commands", t => {
+  const f = sandbox(t);
+  for (const options of [{}, { ciParity: true }]) assertDeclaredEmpty(f.dir, options);
+  // Files that would refuse any profile that read them: the declared-empty one never opens them.
+  mkdirSync(join(f.dir, ".github/workflows"), { recursive: true });
+  writeFileSync(join(f.dir, "package.json"), "{");
+  writeFileSync(join(f.dir, ".github/workflows/ci.yml"), "jobs: [");
+  const profile = assertDeclaredEmpty(f.dir, { ciParity: true });
+  assert.equal(profile.recordLint, undefined);
+  assert.equal(profile.harnessRoot, join(REPO_ROOT, "/"));
+});
+
+test("W1-T15863: registered consumer profiles keep their commands beside the sandbox profile", t => {
+  assertDeclaredEmpty(sandbox(t).dir);
+  const unit = [...consoleChecks, "typecheck", "test:unit"];
+  for (const [repo, defaults, parity, tool] of [
+    ["remudero-console", unit, [...unit, "build", "test:e2e", "security"], "vitest"],
+    ["wreckterra", ["typecheck", "test", "build", "security"], ["typecheck", "test:coverage", "build", "security"], "vite"],
+  ] as const) {
+    const f = fixture(repo);
+    t.after(() => f.cleanup());
+    for (const [ciParity, names] of [[false, defaults], [true, parity]] as const) {
+      const profile = resolveProjectPreflight(f.dir, { ciParity });
+      if (profile.kind !== "consumer") assert.fail(JSON.stringify(profile));
+      assert.deepEqual(profile.commands.map(command => command.name), names);
+    }
+    rmSync(join(f.dir, "node_modules/.bin", tool));
+    assert.equal(resolveProjectPreflight(f.dir).kind, "unavailable");
+    f.put(`node_modules/.bin/${tool}`, "");
+    chmodSync(join(f.dir, "node_modules/.bin", tool), 0o755);
+    f.put(".github/workflows/ci.yml", "jobs: {}");
+    const undeclared = resolveProjectPreflight(f.dir);
+    assert.match(undeclared.kind === "unavailable" ? undeclared.reason : "", /CI declaration missing/);
+  }
+});
+
+test("W1-T15863: remudero-sandbox under another owner stays unavailable", t => {
+  assertDeclaredEmpty(sandbox(t).dir);
+  const other = resolveProjectPreflight(sandbox(t, "someone").dir);
+  assert.equal(other.kind, "unavailable");
+  assert.match(other.kind === "unavailable" ? other.reason : "", /unregistered quality profile: someone\/remudero-sandbox/);
+});
+
+test("W1-T15863: sandbox preflight runs commit policy and no target command", t => {
+  const f = sandbox(t);
+  f.git("commit", "--allow-empty", "-m", "test(preflight): sandbox commit policy");
+  const range = { from: "HEAD^", to: "HEAD" };
+  // No memory reading at all: a run that asked for admission would refuse.
+  const testSlot: TestSlotOptions = { memoryHeadroom: () => undefined };
+  const profile = assertDeclaredEmpty(f.dir);
+  const calls: string[][] = [];
+  const recorded = runProjectPreflight(profile, { range, testSlot, spawn: (file, args, opts) => {
+    calls.push([file, ...args]);
+    return passing(file, args, opts);
+  } });
+  assert.equal(recorded.ok, true);
+  assert.deepEqual(recorded.steps.map(step => step.name), ["commitlint", "emitter-checks"]);
+  assert.ok(calls.some(call => call.includes(join(REPO_ROOT, "node_modules/.bin/commitlint"))));
+  assert.deepEqual(calls.filter(call => call[0] !== "git" && call[0] !== process.execPath), []);
+  assert.ok(calls.every(call => !call.some(arg => arg.startsWith(join(f.dir, "node_modules")))));
+  // The real subprocesses, in a checkout with no package.json of its own.
+  const passed = runProjectPreflight(profile, { range, testSlot });
+  assert.equal(passed.ok, true, passed.steps.map(step => step.detail).join("\n"));
+  f.git("commit", "--allow-empty", "-m", "not a conventional subject");
+  const failed = runProjectPreflight(profile, { range, testSlot });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.steps.find(step => step.name === "commitlint")?.ok, false);
+});
+
+test("W1-T15863: sandbox preflight refuses coverage and proof options with the reason named", t => {
+  const f = sandbox(t);
+  assertDeclaredEmpty(f.dir);
+  for (const [options, reason] of [
+    [{ coverage: true }, /target declares no coverage command/],
+    [{ proofs: true }, /consumer proof discrimination is unavailable/],
+  ] as const) {
+    const profile = resolveProjectPreflight(f.dir, options);
+    assert.equal(profile.kind, "unavailable");
+    assert.match(profile.kind === "unavailable" ? profile.reason : "", reason);
+    const result = runProjectPreflight(profile, { spawn: passing });
+    assert.equal(result.ok, false);
+    assert.match(result.steps[0]!.detail, reason);
+  }
+});
+
+test("W1-T15863: the declared-empty row is reviewed data and registers no suite", () => {
+  const file = JSON.parse(readFileSync(join(REPO_ROOT, "contracts/target-profiles.json"), "utf8"));
+  assert.deepEqual(file.declaredEmpty, [{ owner: "craigoley", repo: "remudero-sandbox" }]);
+  assert.equal(targetDeclaredEmpty("craigoley", "remudero-sandbox"), true);
+  assert.equal(targetDeclaredEmpty("craigoley", "remudero-console"), false);
+  assert.equal(targetProfileFor("craigoley", "remudero-sandbox"), undefined);
+  file.declaredEmpty.push({ owner: "craigoley", repo: "wreckterra" });
+  assert.throws(() => parseTargetProfiles(JSON.stringify(file)), /duplicate target row: craigoley\/wreckterra/);
 });
