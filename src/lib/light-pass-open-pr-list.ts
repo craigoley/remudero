@@ -31,6 +31,9 @@ export type LightPassViewsRead<V> =
   | { fallback: false; source: LightPassViewsSource; views: V[]; readStartedAtMs: number }
   | { fallback: true; source: LightPassViewsSource; views: V[]; reason: LightPassViewsFallbackReason; readStartedAtMs: number };
 
+/** The last good list, taken by choice: no read was asked for, so no reason and no fallback row. */
+export interface LightPassLastGoodRead<V> { fallback: true; source: LightPassViewsSource; views: V[]; readStartedAtMs: number }
+
 /** `viewReadAtMs[i]` is when `views[i]` was last fully read; `fullyReadCount` counts the views the list's own read read fully. */
 interface LastGoodList<V> { views: V[]; viewReadAtMs: number[]; fullyReadCount: number; readStartedAtMs: number; source: LightPassViewsSource }
 /** How a view says its rollup was not read (W1-T13195's `rollupUnreadable`), and which PR it is a view of. */
@@ -57,7 +60,9 @@ export function createLightPassOpenPrList<V>(opts: {
   /** W1-T13237: without it every view counts as fully read and the list is stored whole. */
   completeness?: LightPassViewCompleteness<V>;
 }): { read(served: ServedViews<V> | undefined, own: () => Promise<V[]>, rule?: { boot?: boolean },
-  onSource?: (source: LightPassViewsSource) => void): Promise<LightPassViewsRead<V>> } {
+  onSource?: (source: LightPassViewsSource) => void): Promise<LightPassViewsRead<V>>;
+  /** W1-T18792: the last good list when it is within its age limit and holds a view `holds` accepts; it reads nothing. */
+  lastGoodHolding(holds: (view: V) => boolean): LightPassLastGoodRead<V> | undefined } {
   let lastGood: LastGoodList<V> | undefined;
   let inFlight: { promise: Promise<V[]>; readStartedAtMs: number } | undefined;
   /**
@@ -112,11 +117,19 @@ export function createLightPassOpenPrList<V>(opts: {
       ...(error === undefined ? {} : { error: String((error as Error)?.message ?? error) }),
     });
   };
+  const viewsWithinAge = (list: LastGoodList<V>): V[] =>
+    list.views.filter((_v, i) => opts.clock.now() - (list.viewReadAtMs[i] ?? 0) <= opts.maxAgeMs);
   const fallback = (list: LastGoodList<V>, reason: LightPassViewsFallbackReason, error?: unknown): LightPassViewsRead<V> => {
     record(reason, error);
-    return { fallback: true, source: list.source, views: structuredClone(list.views.filter((_v, i) => opts.clock.now() - (list.viewReadAtMs[i] ?? 0) <= opts.maxAgeMs)), reason, readStartedAtMs: list.readStartedAtMs };
+    return { fallback: true, source: list.source, views: structuredClone(viewsWithinAge(list)), reason, readStartedAtMs: list.readStartedAtMs };
   };
   return {
+    lastGoodHolding(holds) {
+      const list = usable();
+      const views = list === undefined ? [] : viewsWithinAge(list);
+      return list === undefined || !views.some(holds) ? undefined
+        : { fallback: true, source: list.source, views: structuredClone(views), readStartedAtMs: list.readStartedAtMs };
+    },
     async read(served, own, rule, onSource) {
       const servedReadStartedAtMs = served?.servedReadStartedAtMs ?? opts.clock.now();
       // W1-T13709: a served list whose read started before the last good list's is older than it; the pass

@@ -13,7 +13,7 @@ import { serialize, deserialize } from "node:v8";
 import { isMainThread, parentPort, threadId, Worker, workerData } from "node:worker_threads";
 import { bundledWorkerUrl } from "./child-entry-argv.js";
 import { systemClock, type Clock } from "./clock.js";
-import { mergePlanBlobsQuarantiningDuplicates, readBlobsAtRefAsync, type Plan, type QuarantinedTask } from "./plan.js";
+import { mergeParsedPlanBlobs, mergePlanBlobsQuarantiningDuplicates, parsedPlanBlobs, PlanBlobCache, readBlobsAtRefAsync, type ParsedPlanBlob, type Plan, type QuarantinedTask } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { dirname } from "node:path";
 import { planDestinationRepository } from "./plan-destination.js";
@@ -44,8 +44,9 @@ export function touchesReloadablePlan(changedPaths: readonly string[] | undefine
 export const PLAN_RELOAD_TIMEOUT_MS = 30_000;
 
 /** The plan blobs one read took from git, UTF-8 in ONE SharedArrayBuffer (W1-T5894): posting it to a thread shares the
- *  bytes instead of cloning ~19 MB per receiver, so serve's threads parse the commit main read and never run git. */
-export type PlanText = { buffer: SharedArrayBuffer; labels: string[]; ends: number[] };
+ *  bytes instead of cloning ~19 MB per receiver, so serve's threads parse the commit main read and never run git.
+ *  W1-T18746: with `hashes`, each part is not YAML but the parse of the file with that content hash ({@link packParsedPlan}). */
+export type PlanText = { buffer: SharedArrayBuffer; labels: string[]; ends: number[]; hashes?: string[] };
 
 export type PlanRead = { plan: Plan; quarantined: QuarantinedTask[]; gitMs?: number; parseMs?: number; threadId?: number; text?: PlanText };
 
@@ -64,6 +65,33 @@ export function unpackPlanBlobs(text: PlanText): Array<{ label: string; text: st
   return text.labels.map((label, i) => ({ label, text: bytes.toString("utf8", i === 0 ? 0 : text.ends[i - 1]!, text.ends[i]!) }));
 }
 
+/**
+ * W1-T18746: the parse one read already made, one serialized part per file, for the threads that {@link packPlanBlobs}
+ * had parse all of it again. Core's 5,351 files cost each thread about 375 MB and 5 to 20 s right after a serve start,
+ * when serve and its view worker are fullest. Serialized, not JSON: a task's undefined fields stay as its parse left them.
+ */
+export function packParsedPlan(blobs: ReadonlyArray<{ label: string; text: string }>, cache: PlanBlobCache): PlanText {
+  const parsed = parsedPlanBlobs(blobs, cache);
+  const parts = parsed.map((blob) => serialize(blob));
+  const ends: number[] = [];
+  let total = 0;
+  for (const part of parts) ends.push((total += part.byteLength));
+  const buffer = new SharedArrayBuffer(total);
+  const bytes = Buffer.from(buffer);
+  parts.forEach((part, i) => bytes.set(part, i === 0 ? 0 : ends[i - 1]!));
+  return { buffer, labels: blobs.map((blob) => blob.label), ends, hashes: parsed.map((blob) => blob.hash) };
+}
+
+/** The plan a pin's shared bytes hold: read back when they carry the parse, parsed when they carry the YAML. */
+export function planFromText(text: PlanText, cache: PlanBlobCache): { plan: Plan; quarantined: QuarantinedTask[] } {
+  const { hashes, labels, ends } = text;
+  if (!hashes) return mergePlanBlobsQuarantiningDuplicates(unpackPlanBlobs(text), cache);
+  const bytes = Buffer.from(text.buffer);
+  return mergeParsedPlanBlobs(labels.map((label, i) => ({ label, hash: hashes[i]!,
+    // Copied out first: the deserializer reads a private buffer, never shared memory.
+    read: () => deserialize(Buffer.from(bytes.subarray(i === 0 ? 0 : ends[i - 1]!, ends[i]!))) as ParsedPlanBlob })), cache);
+}
+
 const PLAN_RELOAD_WORKER_KIND = "remudero-serve-plan-reload" as const;
 
 function gitAsync(repoDir: string, args: string[], stdin?: string): Promise<string> {
@@ -79,8 +107,9 @@ export async function readServePlanAtRef(repoDir: string, ref: string, clock: Cl
   const startedAt = clock.now();
   const blobs = await readServePlanBlobs(repoDir, ref);
   const parsedAt = clock.now();
-  const read = mergePlanBlobsQuarantiningDuplicates(blobs);
-  return { ...read, gitMs: parsedAt - startedAt, parseMs: clock.now() - parsedAt, threadId, text: packPlanBlobs(blobs) };
+  const cache = new PlanBlobCache();
+  const read = mergePlanBlobsQuarantiningDuplicates(blobs, cache);
+  return { ...read, gitMs: parsedAt - startedAt, parseMs: clock.now() - parsedAt, threadId, text: packParsedPlan(blobs, cache) };
 }
 
 async function readServePlanBlobs(repoDir: string, ref: string): Promise<Array<{ label: string; text: string }>> {
