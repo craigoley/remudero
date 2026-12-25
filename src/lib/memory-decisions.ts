@@ -17,3 +17,7 @@ export interface MemoryDecision {
 }
 
 export const MEMORY_DECISIONS: readonly MemoryDecision[] = [];
+
+/** Whether the loop files tasks. It starts by recording only: a wrong task on its first day would cost it its readers. Turn it on
+ *  once its `memory_waste.found` rows name parts that a person agrees are waste. */
+export const MEMORY_FILES_TASKS: boolean = false;

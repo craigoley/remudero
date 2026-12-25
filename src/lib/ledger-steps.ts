@@ -106,6 +106,12 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["recorded"],
   },
   {
+    step: "memory_waste.found",
+    meaning: "While the loop only records: what it would file for the newest ended day, and the parts that cost the host most.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
     step: "memory_waste.filed",
     meaning: "The machine filing accepted a task for the part that grew, or for the part that costs the host most.",
     writer: ["pass"],

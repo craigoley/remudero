@@ -115,7 +115,8 @@ export interface MemoryWastePorts {
   log: (step: string, fields: Record<string, unknown>) => void;
   /** Each origin's task in either catalog, or a filing not landed yet. */
   tasks: () => Promise<ReadonlyMap<string, { id: string; state: "open" | "closed" | "withdrawn" }>>;
-  file: (finding: MemoryFinding) => Promise<string | undefined>;
+  /** Absent, the loop only records what it would file ({@link MEMORY_FILES_TASKS}). */
+  file?: (finding: MemoryFinding) => Promise<string | undefined>;
   escalate: (e: Escalation) => string;
   clock?: Pick<Clock, "now">;
   rows?: (stateDir: string, since: string, onUnread: (path: string) => void) => AsyncIterable<Row>;
@@ -382,13 +383,19 @@ async function pass(ports: MemoryWastePorts): Promise<void> {
   findings.push(...memoryGrowth(state, decisions).filter((f) => !busy(f.kind)).map((finding) => ({ finding, tries: 1 })));
   const steady = steadyMemory(state, decisions);
   if (findings.length === 0 && Object.keys(state.pending).length === 0 && steady[0]) findings.push({ finding: steady[0], tries: 1 });
+  const { file } = ports;
+  if (file === undefined) {
+    const show = (f: MemoryFinding): string => `${f.kind}: ${f.part}, ${mib(f.level)} to ${mib(f.bytes)}, ${mib(f.hostBytes)} on the host`;
+    ports.log("memory_waste.found", { day: through, would_file: findings.map(({ finding }) => `${finding.reason} ${show(finding)}`), steady: steady.slice(0, 12).map(show) });
+    return save();
+  }
   for (const { finding, tries } of findings) {
     if (existsSync(join(ports.stateDir, MEMORY_WASTE_OFF))) return ports.log("memory_waste.declined", { reason: MEMORY_WASTE_OFF });
     const { kind, part, origin } = finding;
     const past = seriesOf(state.days, kind, part).slice(-WEEK);
     let filing = tasks.get(origin)?.state === "open" ? tasks.get(origin)!.id : undefined;
     try {
-      filing ??= await ports.file(finding);
+      filing ??= await file(finding);
     } catch (error) {
       ports.log("memory_waste.declined", { kind, part, origin, reason: String(error), failed: true });
     }
