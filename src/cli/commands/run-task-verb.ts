@@ -3964,7 +3964,7 @@ async function resumeForMissingCommitLine(
     report: input.report,
     resumed: false as const,
   };
-  if (input.refusalReason !== MISSING_COMMIT_MESSAGE_REASON || input.commitCount !== 0) return noop;
+  if (input.refusalReason !== MISSING_COMMIT_MESSAGE_REASON) return noop;
   if (!worktreeHasUncommittedChanges(input.worktreePath)) return noop;
 
   input.log("implement.commit_line_requested", {});
@@ -6962,7 +6962,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // failure or an empty-branch PR attempt (W1-T12a-1784117152056).
     let commitCount = 0;
     let harnessCommitDecided = false;
-    // The report whose COMMIT_MESSAGE named the first harness commit, and the worktree status that commit left.
+    // The build's report, whose COMMIT_MESSAGE names its commit, and the worktree status once the build was committed.
     let committedReport = "";
     // The first commit's subject when the harness derived it from the task record: that report names no line to reuse.
     let firstCommitSubject: { subject: string; reason: string } | undefined;
@@ -6991,12 +6991,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // owns its own precondition (called unconditionally, exactly like the helper above) — it no-ops
       // for every refusal EXCEPT the exact missing-line one, and only when the worktree still holds
       // uncommitted changes. A Codex writer gets its own diff and report because its resumed spawn
-      // starts fresh. A still-missing line may use the task record, through the same commit guard.
+      // starts fresh. A still-missing line may use the task record, through the same commit guard: a branch that already
+      // holds commits is pushed after a refusal, so a resumed run takes that subject too rather than push without its edits.
       const commitLineRecovery = await resumeForMissingCommitLine({
         commitCount,
         refusalReason: harnessCommitRefusalState.reason,
         report: fullText(impl),
-        task: writerCannotResume(impl.provider ?? implementMount.provider, implementTools) ? task : undefined,
+        task: commitCount > 0 || writerCannotResume(impl.provider ?? implementMount.provider, implementTools) ? task : undefined,
         worktreePath,
         declaredPaths: task.files ?? [],
         acceptance: task.acceptance,
@@ -7025,18 +7026,19 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       providerProof.assertNotRefused();
       commitCount = commitLineRecovery.commitCount;
       harnessCommitRefusalState.reason = commitLineRecovery.refusalReason;
-      if (harnessCommitted !== undefined) {
+      // A resumed run may have had nothing left to commit; its later turns are measured from here all the same.
+      if (harnessOwnsGit && commitCount > 0) {
         committedReport = commitLineRecovery.report;
         if (parseReport(committedReport)?.commitMessage === undefined) firstCommitSubject = derivedImplementCommit(task, task.files ?? []);
         statusAfterCommit = await worktreeStatus();
       }
     };
     const harnessCommitRefusedNow = () => harnessCommitRefusalState.reason !== undefined && commitCount === 0;
-    // W1-T9741: a worker sent back after the harness commit leaves new edits; the same call commits them as one more
+    // W1-T9741: a worker sent back after the build was committed leaves new edits; the same call commits them as one more
     // commit, under the turn's own COMMIT_MESSAGE or, when the turn named none, the first commit's. A turn that
     // changed nothing the first commit had not already left behind commits nothing.
     const commitShellLessEditsAgain = async (): Promise<void> => {
-      if (!harnessOwnsGit || harnessCommitted === undefined || await worktreeStatus() === statusAfterCommit) return;
+      if (statusAfterCommit === undefined || await worktreeStatus() === statusAfterCommit) return;
       const latest = fullText(impl);
       const committed = await harnessCommitForShellLessWorker({
         harnessOwnsGit,
