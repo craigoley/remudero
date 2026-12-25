@@ -1,15 +1,20 @@
+// @census-reads: bin/rmd — copied into an executable fixture tree.
+//
 // @not-a-rule-suite: runs one verb of the real bin/rmd against a throwaway repository; it walks no population of this one.
 //
 // W1-T15784: `rmd census-membership` answers where the tsx CLI cannot bind its IPC socket. Two ways to stop the bind are
 // driven here, each with the CLI itself as the positive control: a listen that is refused with EPERM, as the worker
 // sandbox refuses it, and a TMPDIR that is a regular file, where no socket directory (and no loader cache) can be made.
-// Every run is the real launcher or the real CLI, started from a fixture repository that carries its own `base` branch.
+// Those runs are the real launcher or the real CLI, started from a fixture repository that carries its own `base` branch.
+// The last case runs a COPY of bin/rmd over a stub run-task, to read how each other verb is started.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -100,4 +105,42 @@ test("census-membership prints the same file list through either loader route", 
   assert.equal(cli.status, 0, cli.stderr);
   assert.ok(launcher.files.length > 0, `an empty list equal to an empty list proves nothing: ${launcher.stderr}`);
   assert.deepEqual(cli.files, launcher.files);
+});
+
+/** A stub run-task: records how node was started and what the launcher left in the loader-cache variable. */
+const RECORD_LAUNCH = `import { writeFileSync } from "node:fs";
+const out: string = process.env.FIXTURE_OUT as string;
+writeFileSync(out, JSON.stringify({ execArgv: process.execArgv, args: process.argv.slice(2), cache: process.env.TSX_DISABLE_CACHE ?? null }));`;
+
+test("every other rmd verb still starts as before: the tsx loader, with the loader cache left as the caller set it", (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t15784-launch-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pkg = join(root, "pkg"), out = join(root, "launch.json"), tsxCliRan = join(root, "tsx-cli-ran");
+  write(pkg, "package.json", '{"type":"module"}\n');
+  write(pkg, "src/run-task.ts", RECORD_LAUNCH);
+  mkdirSync(join(pkg, "bin"));
+  copyFileSync(RMD, join(pkg, "bin", "rmd"));
+  mkdirSync(join(pkg, "node_modules", ".bin"), { recursive: true });
+  symlinkSync(join(REPO_ROOT, "node_modules", "tsx"), join(pkg, "node_modules", "tsx"));
+  writeFileSync(join(pkg, "node_modules", ".bin", "tsx"), `#!/usr/bin/env bash\n: > ${JSON.stringify(tsxCliRan)}\nexit 97\n`, { mode: 0o755 });
+  const loader = pathToFileURL(createRequire(join(pkg, "package.json")).resolve("tsx")).href;
+
+  const launch = (args: string[], env: Record<string, string> = {}): unknown => {
+    rmSync(out, { force: true });
+    const r = spawnSync("bash", [join(pkg, "bin", "rmd"), ...args], {
+      cwd: root, encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "", HOME: root, TMPDIR: tmpdir(), NODE_V8_COVERAGE: "", FIXTURE_OUT: out, ...env },
+    });
+    assert.equal(r.status, 0, `rmd ${args.join(" ")}: ${r.stderr}`);
+    return JSON.parse(readFileSync(out, "utf8"));
+  };
+
+  const others = [[], ["status"], ["caller-sweep", "gitRepo"], ["run-task", "census-membership"], ["census-membership-x"], ["daemon"], ["review", "7"]];
+  for (const args of others) {
+    assert.deepEqual(launch(args), { execArgv: ["--import", loader], args, cache: null });
+    assert.deepEqual(launch(args, { TSX_DISABLE_CACHE: "kept" }), { execArgv: ["--import", loader], args, cache: "kept" });
+  }
+  // Positive control: the one verb this launcher treats differently, read through the same stub.
+  assert.deepEqual(launch(["census-membership"]), { execArgv: ["--import", loader], args: ["census-membership"], cache: "1" });
+  assert.equal(existsSync(tsxCliRan), false, "no verb above went through node_modules/.bin/tsx");
 });
