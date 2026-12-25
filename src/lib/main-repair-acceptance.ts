@@ -414,6 +414,22 @@ export async function mainRepairRevertCriteria(
   return { criteria: provisional ?? reportedSurvivors, stale };
 }
 
+/**
+ * W1-T15605 — a revert either carries a discriminating proof or does not open, graded or not: with no criteria
+ * `publish` (the branch push and the PR open) never runs, and the refusal is ledgered.
+ */
+export async function publishRevertOrRefuse<T>(
+  criteria: readonly AcceptanceCriterion[],
+  row: Record<string, unknown>,
+  log: (step: string, extra: Record<string, unknown>) => void,
+  publish: () => Promise<T>,
+): Promise<T | { refused: string }> {
+  if (criteria.length > 0) return publish();
+  const reason = "no-discriminating-proof";
+  for (const step of ["main-repair.revert_refused_no_discriminator", "main-repair.revert_refused"]) log(step, { ...row, reason });
+  return { refused: reason };
+}
+
 export type StaleRepairProofVerdict =
   | { body: string; stale: []; resolution: "kept" }
   | { body: string; stale: string[]; resolution: "rewritten"; anchor?: string }

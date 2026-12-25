@@ -1783,7 +1783,7 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError, reviewAdmissionEnv, underHandedReviewAdmission } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
-import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, publishRevertOrRefuse, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { readRevertProofText, readRevertTreeChecks } from "./lib/file-state-proof.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
 export { diffAnchor };
@@ -41628,28 +41628,26 @@ export async function openMainRepairRevertPr(
     const evidence = { testFiles, revertDiff, revertDiffBytes, readFile: (path: string) => decode(readFileBytes(path)), readFileBytes, treeChecks };
     const { criteria, stale } = await mainRepairRevertCriteria(request, evidence, grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
-    if (criteria.length === 0) { // W1-T15605: graded or not, a revert with no discriminator never opens
-      const reason = "no-discriminating-proof";
-      for (const step of ["main-repair.revert_refused_no_discriminator", "main-repair.revert_refused"]) log(step, { branch, offending_sha: request.offendingSha, reason, ...staleProofEvidence });
-      return { refused: reason };
-    }
-    const body = renderMainRepairRevertBody(request, criteria);
-    await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
-    const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
-    const created = (await fetch(
-      ratifyPrCreateRestArgs(owner, repo, {
-        title: reviewerRegressionRevertText(request)?.title ?? `revert(main): ${subject}, the first red merge on ${request.branch}`,
-        body,
-        head: branch,
-        base: request.branch,
-      }),
-    )) as { html_url?: unknown };
-    if (typeof created?.html_url !== "string") throw new Error(`GitHub's PR create for ${branch} returned no html_url`);
-    const prUrl = created.html_url;
-    log("main-repair.revert_pr_opened", {
-      pr_url: prUrl, branch, offending_sha: request.offendingSha, proofs_ungraded: grade === undefined, ...staleProofEvidence,
+    const refusalRow = { branch, offending_sha: request.offendingSha, ...staleProofEvidence };
+    return await publishRevertOrRefuse(criteria, refusalRow, log, async () => {
+      const body = renderMainRepairRevertBody(request, criteria);
+      await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
+      const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
+      const created = (await fetch(
+        ratifyPrCreateRestArgs(owner, repo, {
+          title: reviewerRegressionRevertText(request)?.title ?? `revert(main): ${subject}, the first red merge on ${request.branch}`,
+          body,
+          head: branch,
+          base: request.branch,
+        }),
+      )) as { html_url?: unknown };
+      if (typeof created?.html_url !== "string") throw new Error(`GitHub's PR create for ${branch} returned no html_url`);
+      const prUrl = created.html_url;
+      log("main-repair.revert_pr_opened", {
+        pr_url: prUrl, branch, offending_sha: request.offendingSha, proofs_ungraded: grade === undefined, ...staleProofEvidence,
+      });
+      return { prUrl };
     });
-    return { prUrl };
   } finally {
     try {
       await worktreeRemoveAsync(repoDir, worktreePath);
