@@ -57,7 +57,8 @@ async function tickWhile(during: (commit: (file: string, text: string) => void, 
   }
 }
 
-test("W1-T18725: inbox.recommendation_failed no longer recurs when main moves while the writer answers", async () => {
+// The cause: main moved while the writer was answering.
+test("W1-T18725: inbox.recommendation_failed no longer recurs", async () => {
   for (const id of [TASK_ITEM, "ruling:budget"]) {
     const t = await tickWhile((commit) => commit("plan/tasks.d/W1-T6000-y.yaml", "- id: W1-T6000\n"), id);
     assert.deepEqual(t.steps, ["inbox.recommendation_written"], id);
