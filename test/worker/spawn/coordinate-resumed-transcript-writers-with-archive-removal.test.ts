@@ -8,8 +8,8 @@ import { chmodSync, existsSync, mkdirSync, rmSync, statSync, symlinkSync, utimes
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { CLAUDE_BIN_ENV_OVERRIDE, createClaudeExecutableCache, spawnWorker, workerContinuation } from "#src/lib/worker.js";
-import { archiveWorkerTranscript, listArchivedTranscripts } from "#src/run-task.js";
 import { age, fixture, run } from "#test/helpers/host-cleanup-fixture.js";
+import { archiveWorkerTranscript, listArchivedTranscripts } from "#test/helpers/run-task-test.js";
 
 const EIGHT_DAYS = 8 * 24;
 const SESSION = "11111111-2222-4333-8444-555555555555";

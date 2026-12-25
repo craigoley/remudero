@@ -4246,7 +4246,7 @@ async function holdResumedTranscript(home: string, sessionId: string): Promise<(
     for await (const match of fs.promises.glob(`*/${sessionId}.jsonl`, { cwd: projects })) {
       const handle = await fs.promises.open(join(projects, match), "r");
       held.push(handle);
-      const now = new Date();
+      const now = systemClock.date();
       await handle.utimes(now, now);
     }
   } catch (error) {
