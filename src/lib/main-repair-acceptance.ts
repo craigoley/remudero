@@ -219,8 +219,6 @@ export interface MainRepairRevertEvidence {
 interface RevertProofGroup {
   kind: "reported-suites" | "diff-anchor" | "diff-suites" | "diff-removal";
   criteria: AcceptanceCriterion[];
-  /** W1-T15605: these count only once compared with the merge base, never ungraded. */
-  needsComparison?: boolean;
 }
 
 function displayRevertPath(path: string): string {
@@ -242,73 +240,35 @@ function byteLineCountCriterion(path: string, line: string, text: string | undef
   if (proof) return { claim: `the revert leaves ${expected} exact match(es) for the changed line in ${displayRevertPath(path)}`, proof };
 }
 
-/** Git's C-quoting of a diff header path: a backslash escape, or three octal digits for one byte. */
-function unquoteDiffPath(quoted: string): string {
-  const escapes: Record<string, string> = { a: "\x07", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };
-  const bytes = Buffer.from(quoted, "utf8").toString("latin1").replace(/\\([0-7]{3}|.)/g, (_, code: string) =>
-    code.length === 3 ? String.fromCharCode(parseInt(code, 8)) : (escapes[code] ?? code));
-  return Buffer.from(bytes, "latin1").toString("utf8");
-}
-
 /** Each line the diff removes from a surviving file, in diff order; a deleted file is one entry with no line. */
-function* removedDiffEntries(diff: string | undefined): Generator<{ path: string; line?: string; quoted?: boolean }> {
+function* removedDiffEntries(diff: string | undefined): Generator<{ path: string; line?: string }> {
   let diffPath: string | undefined;
   let path: string | undefined;
-  let quoted = false;
   let inHunk = false;
   for (const raw of (diff ?? "").split("\n").map((line) => line.replace(/\r$/, ""))) {
     if (raw.startsWith("diff --git ")) {
       diffPath = /^diff --git a\/(\S+) b\/\1$/.exec(raw)?.[1];
       path = undefined;
-      quoted = false;
       inHunk = false;
     } else if (!inHunk && raw.startsWith("deleted file mode ") && diffPath) {
       yield { path: diffPath };
     } else if (!inHunk && raw.startsWith("+++ b/")) {
       path = raw.slice(6).replace(/\t$/, "");
-    } else if (!inHunk && raw.startsWith('+++ "b/')) {
-      path = unquoteDiffPath(raw.slice(7, raw.lastIndexOf('"')));
-      quoted = true;
     } else if (raw.startsWith("@@ ")) {
       inHunk = true;
     } else if (inHunk && path && raw.startsWith("-")) {
-      yield { path, line: raw.slice(1), quoted };
+      yield { path, line: raw.slice(1) };
     }
   }
 }
 
-/** The removed line, trimmed, when it is long enough to tell apart and `text` (the reverted file) holds it nowhere, a
- *  longer line included. */
-function distinctiveRemovedLine(removed: string, text: string | undefined): string | undefined {
-  const line = removed.trim();
-  if (line.length < DIFF_ANCHOR_MIN_LENGTH || /[\0\uFFFD]/.test(line)) return;
-  if (text !== undefined && !text.includes(line)) return line;
-}
-
-/** W1-T15605: a revert that only takes lines out (under `-U0` each hunk reads `+<n>,0`), where every line that can be
- *  judged is short or still held. Blank lines and unreadable files keep W1-T15040's tree-state proofs. */
-function removesNothingDistinctive(diff: string | undefined, readFile: DiffAnchorFileReader): boolean {
-  if (/^@@ -\S+ \+\d+(?:,[1-9]\d*)? @@/m.test(diff ?? "")) return false;
-  let judged = false;
+function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFileReader): Generator<AcceptanceCriterion> {
   for (const { path, line } of removedDiffEntries(diff)) {
-    if (!line?.trim()) continue;
-    const text = readFile(path);
-    if (text === undefined || /[\0\uFFFD]/.test(line) || distinctiveRemovedLine(line, text) !== undefined) return false;
-    judged = true;
-  }
-  return judged;
-}
-
-/** `deletedOnly` withholds every surviving file's line count; a deleted file's absence still discriminates. */
-function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFileReader, deletedOnly: boolean): Generator<AcceptanceCriterion> {
-  for (const { path, line, quoted } of removedDiffEntries(diff)) {
     if (line === undefined) {
       const proof = fileStateProofText({ kind: "absent", path });
       if (proof) yield { claim: `the revert removes ${displayRevertPath(path)}`, proof };
       continue;
     }
-    // A quoted header path is left to its tree-state entry.
-    if (deletedOnly || quoted) continue;
     const criterion = lineCountCriterion(path, line, readFile(path));
     if (criterion) yield criterion;
   }
@@ -323,9 +283,11 @@ const ABSENT_LINE_MAX_LENGTH = 512;
  * substrings, so a surviving copy inside a longer line disqualifies it too.
  */
 function removedLineAbsentCriterion(diff: string | undefined, readFile: DiffAnchorFileReader): AcceptanceCriterion | undefined {
-  for (const { path, line: removed, quoted } of removedDiffEntries(diff)) {
-    const line = removed === undefined || quoted ? undefined : distinctiveRemovedLine(removed, readFile(path));
-    if (line === undefined || line.length > ABSENT_LINE_MAX_LENGTH || /\sin\s/i.test(line)) continue;
+  for (const { path, line: removed } of removedDiffEntries(diff)) {
+    const line = removed?.trim() ?? "";
+    if (line.length < DIFF_ANCHOR_MIN_LENGTH || line.length > ABSENT_LINE_MAX_LENGTH || /\sin\s|[\0\uFFFD]/i.test(line)) continue;
+    const text = readFile(path);
+    if (text === undefined || text.includes(line)) continue;
     const criterion = { claim: `the revert removes this line from ${displayRevertPath(path)}`, proof: `grep-absent: ${escapeGrepLiteral(line)} in ${path}` };
     // The proof must parse to this file and survive the block it is written into, verbatim.
     if (parseWhitelistedProof(criterion.proof)?.args.at(-1) !== path) continue;
@@ -378,18 +340,16 @@ function* revertProofGroups(
     // The entry pins the entire restored blob when it is too large to count or the count cannot be graded.
     if (entryProof) yield { kind: "diff-anchor", criteria: [{ claim, proof: `${entryProof} and ${anchor.proof}` }] };
   }
-  const hollow = removesNothingDistinctive(evidence.revertDiff, readFile);
   const suites = revertDiffTestCriteria(evidence.revertDiff);
-  if (suites.length > 0) yield { kind: "diff-suites", criteria: suites, needsComparison: hollow };
+  if (suites.length > 0) yield { kind: "diff-suites", criteria: suites };
   // A removal-only revert that names no failing suite states the removed line beside its tree-state proof. Any other
   // revert reaches for that line only after every other candidate, as the last discriminator before a refusal.
   const absent = removedLineAbsentCriterion(evidence.revertDiff, readFile);
   const companion = absent && !anchored && testFiles.length === 0 && suites.length === 0 ? [absent] : [];
-  for (const criterion of removedDiffCriteria(evidence.revertDiff, readFile, hollow)) {
+  for (const criterion of removedDiffCriteria(evidence.revertDiff, readFile)) {
     yield { kind: "diff-removal", criteria: [criterion, ...companion] };
   }
   for (const check of evidence.treeChecks ?? []) {
-    if (hollow && check.kind !== "absent") continue;
     const proof = fileStateProofText(check);
     if (proof) yield { kind: "diff-removal", criteria: [{ claim: `reverting ${sha} changes the tracked state of ${displayRevertPath(check.path)}`, proof }, ...companion] };
   }
@@ -427,7 +387,7 @@ export async function mainRepairRevertCriteria(
       if (parsed === null) continue;
       const result = grade ? await grade(proof) : "unknown";
       if (result === "stale") stale.push(proof);
-      else if (result === "discriminates" || (!grade && !group.needsComparison)) {
+      else if (result === "discriminates" || !grade) {
         candidates.push({ criterion, headFailed: false });
         discriminates ||= result === "discriminates";
       }
