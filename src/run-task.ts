@@ -790,7 +790,7 @@ import {
 import { ghIssueListGateway, pollIssues, renderIssuesSummary } from "./lib/issues-intake.js";
 import { type EscalationAnswerGateway } from "./lib/escalation-answers.js";
 import { loadManagedRepos, ManagedReposError, type ManagedRepo } from "./lib/managed-repos.js";
-import { mergedHeadTypechecks, type MergedTypecheckPorts } from "./lib/merge-probe.js";
+import { FIX_PUSH_TYPECHECK_STEP, fixPushTypecheckVerdict, mergedHeadTypechecks, type MergedTypecheckPorts } from "./lib/merge-probe.js";
 import { surveyPullRequestBoard, type PullRequestBoard } from "./lib/pr-board.js";
 import {
   captureFeedback,
@@ -10396,7 +10396,6 @@ const CENSUS_SNAPSHOT_LIST_BOUND = 128 * 1024 * 1024;
  *  limit: every file is read. bound kind: calibrated (MEASURED 2026-12-22: 8 MiB reads core's 173 MB snapshot in 22 reads). */
 const CENSUS_SNAPSHOT_BATCH_BYTES = 8 * 1024 * 1024;
 const COVERAGE_PUSH_CHECK = "pre-push coverage-precheck";
-const MERGED_TYPECHECK_PUSH_CHECK = "merged-tree-typecheck";
 const CENSUS_PUSH_NEVER_BYPASS =
   "Apply the remedy each row names, preferring the code change; record a baseline row only where that row offers\n" +
   "one. Never push with --no-verify or RMD_PREPUSH_GATES=0: the harness retries the push through the hook.";
@@ -10757,16 +10756,18 @@ export function fixRoundLandingFields(landing: FixRoundLanding | undefined, work
 export async function pushFixRound(
   wt: string, branch: string, expectedHeadSha?: string, priorHeadSha?: string,
   deps: Pick<PushRunBranchAsyncOpts, "capture" | "exec"> & { mergedTypecheck?: MergedTypecheckPorts;
+    log?: (step: string, extra?: Record<string, unknown>) => void;
     ownedSessionGuard?: { prHeadSha: string; verifyOwnership: () => Promise<string | undefined> } } = {},
 ): Promise<FixRoundPushReceipt> {
-  // W1-T5658: BOTH fix paths (the run loop's and the sweep's) push through here, so this is the one place a head
-  // that compiles alone but not merged with main is refused before it leaves the worktree.
-  const merged = await mergedHeadTypechecks(wt, deps.mergedTypecheck);
-  if (merged.outcome === "merged_fails") {
-    const text = `${MERGED_TYPECHECK_PUSH_CHECK}: this head compiles alone but NOT merged with origin/main (${merged.mainSha.slice(0, 9)}), ` +
-      `which is the tree CI builds — merge origin/main into the branch and fix the errors:\n${merged.text}`;
-    throw new FixRoundPushError("run-error", { text, censuses: ["merged-tree-typecheck"], offeredBaselines: [] }, text);
+  // W1-T5658: BOTH fix paths (the run loop's and the sweep's) push through here, so this is the one place a head that
+  // does not compile merged with main, or on its own by this round's doing (W1-T13421), is refused before it leaves.
+  const verdict = fixPushTypecheckVerdict(await mergedHeadTypechecks(wt, { ...deps.mergedTypecheck,
+    fixRound: { startSha: priorHeadSha ?? deps.ownedSessionGuard?.prHeadSha } }));
+  if (verdict !== undefined && "refuse" in verdict) {
+    const { check, text } = verdict.refuse;
+    throw new FixRoundPushError("run-error", { text, censuses: [check], offeredBaselines: [] }, text);
   }
+  if (verdict !== undefined) deps.log?.(FIX_PUSH_TYPECHECK_STEP, { site: "rung.fix_push", head_sha: expectedHeadSha, ...verdict.row });
   const capture = deps.capture ?? worktreeGitCaptureAsync(wt);
   // W1-T14234: asked last, after the typecheck above and the pre-push gate inside the push, which can outlast the PR.
   let standDownRefusal: string | undefined;
@@ -11119,8 +11120,8 @@ export async function pushFixRoundPrechecked(
   const refusal = coveragePushRefusal(await coveragePrecheck(wt, ports, COVERAGE_FIX_PUSH_SITE), log, COVERAGE_FIX_PUSH_SITE);
   if (refusal) throw new FixRoundPushError("run-error", refusal, refusal.text);
   try {
-    return guard !== undefined && push === pushFixRound
-      ? await pushFixRound(wt, branch, expectedHeadSha, priorHeadSha, { ownedSessionGuard: guard })
+    return push === pushFixRound
+      ? await pushFixRound(wt, branch, expectedHeadSha, priorHeadSha, { log, ownedSessionGuard: guard })
       : await push(wt, branch, expectedHeadSha, priorHeadSha);
   } catch (error) {
     // A census refusal is the round's own red; only a leased push the remote outran may be re-applied, once.
