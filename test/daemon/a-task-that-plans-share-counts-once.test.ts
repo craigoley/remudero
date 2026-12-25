@@ -77,8 +77,10 @@ test("W1-T19033 criterion 2: a shared task still counts when the plan that first
   held.push(loadPlanReusingParses(path, cache));
   await collect();
   assert.deepEqual(census(), [1, 3], "the later plan holds the tasks the first one brought in");
+  held.push(loadPlanReusingParses(path, cache));
+  assert.deepEqual(census(), [2, 3], "and a further plan that shares them adds none");
   held.push(loadPlan(path), loadPlan(path));
-  assert.deepEqual(census(), [3, 9], "a plan that shares nothing counts whole");
+  assert.deepEqual(census(), [4, 9], "a plan that shares nothing counts whole");
   held.length = 0;
   await collect();
   assert.deepEqual(census(), [0, 0], "and leaves the count once nothing holds it");
