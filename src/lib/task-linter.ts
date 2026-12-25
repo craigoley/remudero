@@ -934,15 +934,13 @@ export const SCENARIO_NARRATIVE_BOUNDS = {
   commasToRefuseWithSemicolon: 1,
 } as const;
 
-/** A body whose FIRST thing is a task id (`W1-T123`, `CONSOLE-T12`) is one title, whatever its commas and
- *  semicolons (W1-T18867). Mirrored by review.ts `readsAsScenarioNarrative`; the two change together. */
-const STARTS_WITH_TASK_ID_RE = /^[A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?(?![A-Za-z0-9])/;
-
 /** True iff `body` reads as a multi-clause scenario narrative rather than a single test's title.
  *  See the module comment above for why a lone arrow does not, by itself, qualify. No LENGTH decides
  *  it (W1-T14653): a long single title is judged when the build runs the proof, not here. */
 function looksLikeScenarioNarrative(body: string): boolean {
-  if (STARTS_WITH_TASK_ID_RE.test(body)) return false; // W1-T18867: a leading task id makes the body one title
+  // W1-T18867: a body whose FIRST thing is a task id (`W1-T123`, `CONSOLE-T12`) is one title, whatever its commas
+  // and semicolons. Mirrored by review.ts `readsAsScenarioNarrative`; the two change together.
+  if (/^[A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?(?![A-Za-z0-9])/.test(body)) return false;
   const commas = (body.match(/,/g) ?? []).length;
   return (
     commas >= SCENARIO_NARRATIVE_BOUNDS.commasToRefuseAlone ||
