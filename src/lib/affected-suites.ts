@@ -2006,6 +2006,34 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(wallClockChild) && wallClockChildEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(wallClockChild);
   }
+  // W1-T17387: the triage-claim suite was missed again after its narrow edge merged. Select it
+  // structurally for every source file its subjects import directly (one hop from the modules it loads),
+  // and keep the recorded edges, including their tests, as a floor when the graph is incomplete.
+  const triageClaim = suitePath("test/the-triage-claim-runs-git-off-the-daemon-loop.test.ts");
+  const triageClaimEdges = [
+    "src/lib/task-id-reservation.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/daemon.ts",
+    "src/lib/sweep.ts",
+    "src/lib/parked-pr-remedy.ts",
+    "src/lib/branch-reaper.ts",
+    "src/run-task.ts",
+    suitePath("test/a-remote-task-reservation-never-crosses-the-allocation-ceiling.test.ts"),
+    suitePath("test/plan/a-prefixed-w1-mint-ignores-the-burned-sentinel-at-the-allocation-bound.test.ts"),
+    suitePath("test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"),
+    suitePath("test/sweep/a-held-rebuild-landing-claims-only-records-in-its-tree.test.ts"),
+    suitePath("test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts"),
+    suitePath("test/the-fleet-reviews-plan-prs-on-a-console-product-repository.test.ts"),
+  ];
+  if (input.files.has(triageClaim)) {
+    const hop = new Set<string>();
+    for (const first of directImports.get(triageClaim) ?? []) {
+      if (!first.startsWith("src/")) continue;
+      hop.add(first);
+      for (const second of directImports.get(first) ?? []) if (second.startsWith("src/")) hop.add(second);
+    }
+    if (files.some((f) => hop.has(f) || triageClaimEdges.includes(f))) pathReaders.push(triageClaim);
+  }
   const moverRemoval = suitePath("test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts");
   const moverRemovalEdges = [
     "src/lib/ledger.ts",
