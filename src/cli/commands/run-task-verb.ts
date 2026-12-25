@@ -593,7 +593,7 @@ export interface RunTaskCommandHost {
   readonly preserveInheritedCensusWork: (root: string, worktreePath: string, branch: string, context: Extract<InheritedCensusContext, { state: "inherited" }>) => Promise<Record<string, string>>;
   readonly readInheritedCensusContextAsync: (root: string, path: string) => Promise<InheritedCensusContext>;
   readonly checkFixCensusSnapshotAsync: (root: string, path: string | undefined, log: (step: string, extra?: Record<string, unknown>) => void, run?: CensusChildRunner<Promise<CensusChildResult>>) => Promise<{ refusal?: CensusPushRefusal; unmeasured?: string } | undefined>;
-  readonly FixRoundPushError: new (pushCause: RunErrorCause, refusal: CensusPushRefusal | undefined, detail: string) => RmdError & { readonly pushCause: RunErrorCause; readonly refusal: CensusPushRefusal | undefined; readonly detail: string };
+  readonly FixRoundPushError: new (pushCause: RunErrorCause, refusal: CensusPushRefusal | undefined, detail: string) => RmdError & { readonly pushCause: RunErrorCause; readonly refusal: CensusPushRefusal | undefined; readonly detail: string; retryLeaseSha?: string };
   readonly pushFixRound: (wt: string, branch: string, expectedHeadSha?: string, priorHeadSha?: string, deps?: Pick<PushRunBranchAsyncOpts, "capture" | "exec"> & { mergedTypecheck?: MergedTypecheckPorts; ownedSessionGuard?: { prHeadSha: string; verifyOwnership: () => Promise<string | undefined> } }) => Promise<FixRoundPushReceipt>;
   readonly coveragePrecheck: (wt: string, ports?: CoveragePrecheckPorts, site?: string) => Promise<CoveragePrecheck>;
   readonly coveragePushRefusal: (result: CoveragePrecheck, log: (step: string, extra?: Record<string, unknown>) => void, site: string) => CensusPushRefusal | undefined;
