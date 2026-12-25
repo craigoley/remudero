@@ -8,9 +8,10 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { createDetachedWorkHost, runDetachedReview, spawnRunChild, type DetachedWorkSpec } from "#src/lib/run-child.js";
+import { adoptRunChildren, createDetachedWorkHost, readWorkSpec, runDetachedReview, spawnRunChild, type DetachedReviewCommand, type DetachedWorkSpec, type SpawnRunChildInput, type SpawnRunChildPorts } from "#src/lib/run-child.js";
 import { materializeMainEntryFromStore } from "#src/lib/child-entry-store.js";
-import { RUN_CHILD_SCHEMA, writeStatus } from "#src/lib/run-child-contract.js";
+import { RUN_CHILD_SCHEMA, readSpec, writeStatus } from "#src/lib/run-child-contract.js";
+import { adoptChildWork, childWorkHoldsReviewKey } from "#src/lib/sweep.js";
 import { buildFreshTreeReviewRunner, buildReviewerCodeFreshnessGate, reviewOptionFlags, reviewOptionsFromFlags, spawnRmdReviewForFreshTree } from "#src/run-task.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -264,4 +265,112 @@ test("W1-T11432 criterion 2: detached and fresh-tree reviews preserve provider e
   ]);
   assert.deepEqual(reviewOptionsFromFlags(freshTreeArgs), { ...reviewOptions, judgeAtOwnStart: true });
   assert.deepEqual(reviewOptionFlags({ excludeProviders: ["claude", "claude"] }), ["--exclude-providers", "claude"]);
+});
+
+const reviewAttemptId = "review-PR7-12345678-1234-1234-1234-123456789012";
+
+/** A review child the real spawner wrote to disk and the daemon stopped watching, its review not yet posted: what a restart finds. */
+async function pendingReviewChild(planOnlyFiling: boolean | undefined) {
+  const root = mkdtempSync(join(tmpdir(), "rmd-pending-review-adoption-"));
+  const stateRoot = join(root, "state");
+  const engineRoot = join(stateRoot, "engines", sourceHash);
+  mkdirSync(engineRoot, { recursive: true });
+  writeFileSync(join(engineRoot, "engine.json"), JSON.stringify({ sha, sourceHash, builtAt: 1 }));
+  const capability = join(engineRoot, "entry.mjs");
+  writeFileSync(capability, "console.log('detached-work-v1:review');");
+  const rows: Row[] = [];
+  const log = (step: string, extra?: Record<string, unknown>) => { rows.push({ step, ...extra }); };
+  const probe = { process: () => ({ state: "alive" as const, start: "proc:1" }), generation: () => ({ containerId: "fixture", initStart: "1" }) };
+  let dir = "";
+  const ports: SpawnRunChildPorts = {
+    mainSha: async () => sha, engine: { isCurrent: () => true, git: async () => "" },
+    launch: () => ({ argv: [capability], kind: "tsx", reason: "fixture-entry", cwd: engineRoot, engineRoot }),
+    reserve: async () => ({ id: "held", workerClass: "review", estimateMib: 1,
+      estimateSource: { kind: "default-unmeasured" }, bindRoot() {}, releaseOccupancy() {} }),
+    workerAdmissionHold: () => undefined, opsOffer: () => undefined,
+    spawn: (_cmd, args) => { dir = String(args.at(-1)); return Object.assign(new EventEmitter(), { pid: 4242, unref() {} }) as ChildProcess; },
+    watch: false, pollMs: 2, probe, priority: { setPriority: () => {}, ionice: null }, outOfMemory: { platform: "darwin" },
+  };
+  const spawnThenStopWatching = async (input: SpawnRunChildInput) => {
+    const launch = await spawnRunChild(input, ports);
+    if (launch.started) launch.detach?.();
+    return launch;
+  };
+  if (planOnlyFiling === true) {
+    // The host keeps a plan filing in process (W1-T11162), so a spec holding `true` is handed to the spawner itself.
+    await spawnThenStopWatching({ taskId: "PR7", lane: "review", stateRoot, repoDir: root, root,
+      plan: async () => ({ plan: { tasks: [] } }), options: {}, log,
+      work: { kind: "review", prNumber: 7, headSha: sha, reviewKey: "review-7", inputs: { repo: "fixture", reviewAttemptId, planOnlyFiling } } });
+  } else {
+    const host = createDetachedWorkHost({ stateRoot, repoDir: root, root, repo: "fixture", log, readMode: () => "on",
+      readLedger: () => [{ step: "daemon.freshness_drain.completed", duration_ms: 9_000,
+        in_flight_reviews: 1, waited_on: [{ what: "review", kind: "review", settled_after_ms: 4_000 }] }],
+      spawn: spawnThenStopWatching });
+    await host.spawnReview({ pr: { prNumber: 7, headSha: sha, ...(planOnlyFiling === undefined ? {} : { isPlanFiling: planOnlyFiling }) },
+      reviewKey: "review-7", reviewAttemptId });
+  }
+  assert.ok(dir, `a child was started: ${JSON.stringify(rows)}`);
+  const status = (state: "running" | "done") => writeStatus(dir, {
+    schema: RUN_CHILD_SCHEMA, runId: basename(dir), engineSha: sha, entryKind: "tsx",
+    identity: { pid: 4242, startTicks: "proc:1", containerGeneration: { containerId: "fixture", initStart: "1" } },
+    state, phase: "review", heartbeatAt: 1,
+    ...(state === "done" ? { result: { taskId: "PR-7", runId: basename(dir), merged: false, verdict: "no_pr", costUsd: 0 } } : {}),
+  });
+  status("running");
+  const spec = readSpec(dir);
+  assert.ok(spec.ok);
+  const adopted = adoptRunChildren({ stateRoot, instance: spec.value.instance, log, settledRunIds: new Set() },
+    { probe, watch: false, pollMs: 2, reserve: () => undefined });
+  assert.equal(adopted.length, 1);
+  const child = adopted[0]!;
+  return {
+    dir, rows, log, child,
+    // The ref'd delay keeps the loop alive while the adopted child's unref'd poll reads the terminal status.
+    async finish(settled: Promise<unknown>) { status("done"); await Promise.all([settled, delay(20)]); },
+    remove() { child.detach?.(); rmSync(root, { recursive: true, force: true }); },
+  };
+}
+
+/** What the child's review command is handed for this spec. */
+async function reviewCommandCall(work: DetachedWorkSpec) {
+  const calls: { prArg: string; rest: string[]; opts: Parameters<DetachedReviewCommand>[2] }[] = [];
+  await runDetachedReview(work, { runId: "review", taskId: "PR-7" }, async (prArg, rest, opts) => { calls.push({ prArg, rest, opts }); return 0; });
+  assert.equal(calls.length, 1);
+  return calls[0]!;
+}
+
+test("pending review adoption preserves the plan filing classification in the child spec", async () => {
+  for (const planOnlyFiling of [true, false, undefined]) {
+    const pending = await pendingReviewChild(planOnlyFiling);
+    try {
+      const fromSpec = readWorkSpec(pending.dir);
+      assert.ok(fromSpec !== undefined && fromSpec !== "malformed");
+      assert.ok(pending.child.work);
+      for (const work of [fromSpec, pending.child.work]) {
+        const expected = planOnlyFiling === undefined ? {} : { planOnlyFiling };
+        const carried = (from: object) => Object.fromEntries(Object.entries(from).filter(([key]) => key === "planOnlyFiling"));
+        assert.deepEqual(carried(work.inputs ?? {}), expected, `spec for ${planOnlyFiling}`);
+        assert.deepEqual(carried((await reviewCommandCall(work)).opts), expected, `review command for ${planOnlyFiling}`);
+      }
+      await pending.finish(pending.child.settled);
+    } finally { pending.remove(); }
+  }
+});
+
+test("review child adoption preserves its PR head mutex key and attempt identity", async () => {
+  const pending = await pendingReviewChild(false);
+  try {
+    const { child } = pending;
+    assert.ok(child.work);
+    assert.equal(child.runId, basename(pending.dir));
+    assert.equal(childWorkHoldsReviewKey("review-7"), false, "nothing holds the key before adoption registers it");
+    const settled = adoptChildWork({ ...child, work: child.work }, pending.log);
+    assert.equal(childWorkHoldsReviewKey("review-7"), true);
+    assert.deepEqual([child.work.prNumber, child.work.headSha, child.work.reviewKey], [7, sha, "review-7"]);
+    const call = await reviewCommandCall(child.work);
+    assert.deepEqual([call.prArg, call.rest, call.opts.reviewAttemptId], ["7", ["--repo", "fixture"], reviewAttemptId]);
+    await pending.finish(settled);
+    assert.equal(childWorkHoldsReviewKey("review-7"), false, "settlement releases the same key");
+    assert.equal(pending.rows.find((row) => row.step === "daemon.child_work_settled")?.pr, 7);
+  } finally { pending.remove(); }
 });

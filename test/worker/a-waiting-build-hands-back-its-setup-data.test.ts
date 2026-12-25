@@ -113,8 +113,8 @@ test("W1-T18811 criterion 2: handing back frees the pull request texts and the s
   const held = await heldBytes();
   github.releaseHeldRows?.();
   const freed = held - (await heldBytes());
-  // 20 MB of texts, held once as rows and once as lines.
-  assert.ok(freed > 30 * MIB, `freed ${Math.round(freed / MIB)} MiB`);
+  // 20 MB of texts, held once: since W1-T18935 a gateway's cache keeps no lines beside its rows.
+  assert.ok(freed > 15 * MIB, `freed ${Math.round(freed / MIB)} MiB`);
 });
 
 test("W1-T18811 criterion 3: a missing or damaged snapshot after the hand-back gives a full read of GitHub, never an empty list", () => {

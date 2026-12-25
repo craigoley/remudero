@@ -58,8 +58,8 @@ async function bufferBytes(make: () => unknown): Promise<number> {
 test("W1-T18903 criterion 1: a reader holds the rows and none of the file's bytes", async (t) => {
   const dir = root(t);
   write(dir, prs(3_000), [issue(1)]);
-  const writer = await bufferBytes(() => createBoardSnapshotCache(dir, "o", "r"));
-  assert.ok(writer > 5 * MIB, `positive control: a cache that may commit holds its lines (${writer} bytes)`);
+  const writer = await bufferBytes(() => createBoardSnapshotCache(dir, "o", "r", { writeBehind: true }));
+  assert.ok(writer > 5 * MIB, `positive control: a cache that writes behind its caller holds its lines (${writer} bytes)`);
   const read = createBoardSnapshotReader();
   let rows: SharedBoardSnapshotRows | undefined;
   const reader = await bufferBytes(() => (rows = read(dir, "o", "r")));

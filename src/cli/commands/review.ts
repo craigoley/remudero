@@ -4253,17 +4253,14 @@ export function planTreeIsBehindMain(host: ReviewCommandHost, source: string, re
   }
 }
 
-/** W1-T15438: removes the record at `path`, so a failed run leaves no file there. A removal that fails is named on
- *  stderr and returned, so the review.recorded row names the leftover: the run exits 1 regardless, and a leftover
- *  earlier decision is bound to its own request, so no reader serving this one accepts it (C5). */
-function removeRecord(path: string, remove: (path: string) => void = (p) => rmSync(p, { force: true })): string | undefined {
+/** W1-T15438: removes a record this run wrote but could not row. A removal that fails is named on stderr: the run
+ *  exits 1 regardless. */
+function removeRecord(path: string, remove: (path: string) => void = (p) => rmSync(p, { force: true })): void {
   try {
     remove(path);
-    return undefined;
   } catch (error) {
     const reason = String((error as Error)?.message ?? error);
     console.error(`rmd review: the record at ${path} could not be removed (${reason})`);
-    return reason;
   }
 }
 
@@ -4403,12 +4400,11 @@ export async function writeRecordOnlyReview(args: {
     (args.write ?? writeReviewDecisionRecord)(args.path, record);
   } catch (error) {
     args.exit.as("record-unwritten");
-    // W1-T15438 C5: no file at the path, so a retry's earlier record never stands in for this run's unwritten one.
-    const leftover = removeRecord(args.path, args.remove);
+    // W1-T15919: the path is left alone. The write is whole or nothing, so any record there is an earlier complete
+    // decision, readable only for its own request (W1-T15438 C5).
     // ENOSPC can refuse the ledger append too (one filesystem): the command still exits 1, naming both on stderr.
     try {
-      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error),
-        ...(leftover === undefined ? {} : { leftover_record: args.path, leftover_error: leftover }) });
+      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error) });
     } catch (logError) {
       console.error(`rmd review: the record was not written (${String((error as Error)?.message ?? error)}) and its ` +
         `${REVIEW_RECORDED_STEP} row was refused too (${String((logError as Error)?.message ?? logError)})`);

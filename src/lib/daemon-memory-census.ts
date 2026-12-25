@@ -1037,7 +1037,7 @@ export interface DaemonMemoryGrowth {
   proposed_task?: ProposedHolderTask;
 }
 
-function quantile(values: readonly number[], fraction: number): number {
+export function quantile(values: readonly number[], fraction: number): number {
   const sorted = [...values].sort((a, b) => a - b);
   const at = (sorted.length - 1) * fraction;
   const low = Math.floor(at);

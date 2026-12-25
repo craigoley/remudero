@@ -198,7 +198,8 @@ import { runInboxGardener } from "./lib/inbox-gardener.js";
 import { proofDebtPopulationPermit } from "./lib/inbox-retirement.js";
 import { GARDEN_PLAN_FLAG, GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled } from "./lib/garden-registry.js";
 import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveInChild, productionStuckStatePorts, readApproveRelease, runStuckStateGardener } from "./lib/stuck-state-gardener.js";
-import { fileEfficiencyVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
+import { fileEfficiencyVia, fileMeasuredShardVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
+import { memoryShard, runMemoryWaste } from "./lib/memory-waste.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
 import { handShipArgs, runHandShip, stopHandShip, waitForHandShipStop, withHandShipRun } from "./lib/hand-ship.js";
@@ -674,7 +675,7 @@ import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsy
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
 import { daemonInstanceRegistryPath, deriveDrainWait, fixRoundClaimLane, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
-import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
+import { escalationSpoolDrain, HOST_MEMORY_ALERT_SOURCE, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear, type SpoolEntry } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
@@ -730,6 +731,10 @@ import {
   taskContractRevision,
   ghIssueGateway,
   ghIssueGatewayAsync,
+  hostEscalationDestination,
+  matchDuplicateEscalation,
+  NEEDS_HUMAN_LABEL,
+  type EscalationDestinationRead,
   maintenanceOperatorChannel,
   presenceMode,
   setPresenceMode,
@@ -831,6 +836,7 @@ import {
   feedbackRecordDigest,
   queuedFeedbackDir,
   queuedFeedbackLandings,
+  queuedClosureMayWait,
   releaseQueuedFeedback,
   landCiLearningShards,
   landCiLearningShardsAsync,
@@ -860,7 +866,7 @@ import {
   type TaskFilesLandingResult,
 } from "./lib/feedback-landing.js";
 export { readStandingDecisions };
-import { PLAN_DESTINATION_KINDS, resolvePlanDestination, resolvePlanDestinationForTarget, planDestinationPath, planDestinationRepository, type PlanDestinationKind, type PlanDestination, type PlanDestinationRepository } from "./lib/plan-destination.js";
+import { registryEscalationRoute, PLAN_DESTINATION_KINDS, resolvePlanDestination, resolvePlanDestinationForTarget, planDestinationPath, planDestinationRepository, type PlanDestinationKind, type PlanDestination, type PlanDestinationRepository } from "./lib/plan-destination.js";
 import {
   reconcileFeedbackLanding,
   type FeedbackReconcileRoot,
@@ -1258,6 +1264,7 @@ import {
   AUTOMATED_RETRO_DECISION_ENV,
   automatedRetroGatherObserver,
   decodeAutomatedRetroDecision,
+  RETRO_YIELD_EXIT_CODE,
   retroExitAfterPrOpened,
   runAutomatedRetroSubprocess,
 } from "./lib/retro-subprocess.js";
@@ -1851,8 +1858,9 @@ import {
   type GithubPostureGateway,
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
-import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
-import { fleetAnswerAtHead, recordFleetAnswer } from "./lib/sweep.js";
+import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { fleetAnswerAtHead, recordFleetAnswer, readLiveLedgerRows } from "./lib/sweep.js";
+import { createLiveLedgerTail, isUnterminatedLedgerRow } from "./lib/live-ledger-tail.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, DEFAULT_SWEEP_POLICY, prAddedLinesFromPullFiles, armOutcomeArmed, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, splitOpenPrOwnership, checksStateFromRollup, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, isBlockedCi, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, terminalStateReason, usableInstrumentEntanglementPaths, type ArmedStalledPr, type CiFailure, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type LiveStateResult, type MemoryGovernorResult, type OpenPrView, type PlanScopedFixRoundInput, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, DEFAULT_FIX_CLASSES, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, inFlightReviewCount } from "./lib/sweep.js";
 import { sampleDaemonMemory, workerHeapReadings } from "./lib/daemon-memory-telemetry.js";
 import { fixRoundsInFlight, gateRefusalClass, reviewOnlyStandDownReason, UPDATE_BRANCH_HELD_BY_REVIEW } from "./lib/sweep.js";
@@ -3191,7 +3199,7 @@ import { branchCitationPattern, branchNamesFingerprint, containingPullState, dec
 // (e.g. test/repo-root-identity.test.ts) keeps working unchanged; `repoRoot`/`resolveOwnerRepo`
 // were not exported before this move and stay that way, used here under their original names.
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
-import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
+import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type DaemonTargetRecord, type VerbPlanRoot } from "./lib/repo-location.js";
 import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js";
 import { planAmendmentReceipt, recordReplacedProof, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
@@ -6934,10 +6942,26 @@ export function daemonFreshnessReads(repoDir: string, env: NodeJS.ProcessEnv = p
   return { checkFreshness: read };
 }
 
-/** The fleet's own needs-human transport, as the daemon (which holds the App token) speaks it. */
-function fleetIssueGatewayAsync(): AsyncIssueGateway {
-  const self = resolveOwnerRepo();
-  return ghIssueGatewayAsync(self.owner, self.repo);
+/** The product this instance's daemon drains, or undefined for the engine's own daemon. */
+function productTarget(config: Config): DaemonTargetRecord | undefined {
+  const target = readDaemonTargetRecord(join(config.root, "state"));
+  return target.kind === "record" && !target.record.isSelf ? target.record : undefined;
+}
+
+/** W1-T18954: where a product's daemon files. An unrouted product files in itself, and every named repository, an
+ *  operator's override too, must be private. */
+function productEscalationRoute(code: string): ReturnType<EscalationDestinationRead> {
+  const route = hostEscalationDestination();
+  const named = route.outcome === "unfiled" && route.unrouted === true ? registryEscalationRoute(code) ?? { outcome: "named" as const, repository: code } : route;
+  return named.outcome === "named" ? { ...named, checkPrivate: true } : named;
+}
+
+/** The fleet's own needs-human transport, as the daemon (which holds the App token) speaks it. W1-T18954: a product's
+ *  daemon runs the engine's code, so its route is its product's, never that of the checkout it runs from. */
+function fleetIssueGatewayAsync(config: Config, exec?: (args: string[]) => Promise<string>): AsyncIssueGateway {
+  const product = productTarget(config);
+  const { owner, repo } = product ?? resolveOwnerRepo();
+  return ghIssueGatewayAsync(owner, repo, { ...(exec ? { exec } : {}), ...(product ? { destination: () => productEscalationRoute(`${owner}/${repo}`) } : {}) });
 }
 
 /** W1-T16312 — the gateway for the issue a spooled close or comment names: its own repository, whatever the host's
@@ -6955,14 +6979,24 @@ function spooledIssueGatewayAt(exec?: (args: string[]) => Promise<string>): (url
 /** The daemon's drain of what host-side code spooled because it could not post (host-escalation-spool.ts).
  *  `exec` injects the `gh` transport (tests); production passes none. */
 export function escalationSpoolDrainWiring(config: Config, clock: Clock = systemClock, exec?: (args: string[]) => Promise<string>): ReturnType<typeof escalationSpoolDrain> {
-  const issues = exec ? (): AsyncIssueGateway => { const self = resolveOwnerRepo(); return ghIssueGatewayAsync(self.owner, self.repo, { exec }); } : fleetIssueGatewayAsync;
-  return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues, clock }, spooledIssueGatewayAt(exec));
+  // W1-T18954: while core's page says that these starts wait for memory, a product's page would say it twice.
+  const toldByCore = async (entry: SpoolEntry): Promise<boolean> => {
+    const product = entry.kind === "escalate" && entry.source === HOST_MEMORY_ALERT_SOURCE ? productTarget(config) : undefined;
+    if (entry.kind !== "escalate" || product === undefined) return false;
+    const route = productEscalationRoute(`${product.owner}/${product.repo}`);
+    if (route.outcome !== "named") return false;
+    const core = resolveOwnerRepo();
+    const open = await ghIssueGatewayAsync(core.owner, core.repo, { ...(exec ? { exec } : {}), destination: () => route }).listOpen?.(NEEDS_HUMAN_LABEL);
+    return matchDuplicateEscalation(entry.escalation, open ?? []) !== undefined;
+  };
+  return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues: () => fleetIssueGatewayAsync(config, exec), clock },
+    spooledIssueGatewayAt(exec), toldByCore);
 }
 
 /** The daemon's live-edit ladder (live-edit-ladder.ts): its own tree and the install tree, escalating
  *  through the needs-human channel as the fleet's GitHub identity, which the host's watchdog lacks. */
 export function liveEditLadderWiring(config: Config, clock: Clock = systemClock): LiveEditLadderWiring {
-  const issues = fleetIssueGatewayAsync;
+  const issues = (): AsyncIssueGateway => fleetIssueGatewayAsync(config);
   return {
     daemonRepoDir: repoRoot,
     installRepoDir: resolveInstallRoot(config),
@@ -10764,14 +10798,13 @@ export async function preserveInheritedCensusWork(root: string, worktreePath: st
 
 /** W1-T4693: a fix round's push that did not land — `refusal` set when the pre-push census refused it. */
 export class FixRoundPushError extends RmdError {
+  /** W1-T17368: the lease of the one retry on a moved tip, when that retry is the push that failed. */
+  retryLeaseSha?: string;
   constructor(readonly pushCause: RunErrorCause, readonly refusal: CensusPushRefusal | undefined, readonly detail: string) {
     super("git", GENERIC_EXIT_CODE, `fix round push did not land (${pushCause}): ${detail}`, { pushCause });
     this.name = "FixRoundPushError";
   }
 }
-
-
-
 
 export function fixRoundLandingFields(landing: FixRoundLanding | undefined, workerSubtype: string, workerFixOutcome: string): Record<string, unknown> {
   return fixCommandHelpers(fixCommandHost()).fixRoundLandingFields(landing, workerSubtype, workerFixOutcome);
@@ -11151,6 +11184,7 @@ export async function pushFixRoundPrechecked(
       ? await pushFixRound(wt, branch, expectedHeadSha, priorHeadSha, { log, ownedSessionGuard: guard })
       : await push(wt, branch, expectedHeadSha, priorHeadSha);
   } catch (error) {
+    if (reapply.attempted && error instanceof FixRoundPushError) error.retryLeaseSha = priorHeadSha;
     // A census refusal is the round's own red; only a leased push the remote outran may be re-applied, once.
     if (!(error instanceof FixRoundPushError) || error.refusal !== undefined || reapply.attempted ||
       priorHeadSha === undefined || expectedHeadSha === undefined) throw error;
@@ -23624,7 +23658,7 @@ async function retroCommand(
   // from a unit test. Written as an `if` here the reporting body was unreachable in every test
   // that does not truncate, and `diff-coverage` blocked the PR naming exactly those lines.
   reportRetroLedgerTruncation(retroLedgerRead, { ledgerPath, runId: `RETRO-${retroReadStartedMs}` });
-  if (retroYielded("pre-start:ledger-read", `RETRO-${retroReadStartedMs}`)) return 1;
+  if (retroYielded("pre-start:ledger-read", `RETRO-${retroReadStartedMs}`)) return RETRO_YIELD_EXIT_CODE;
   const observeGather = automatedRetroGatherObserver(opts.automated !== undefined && !dryRun, {
     log: (step, fields) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...fields }),
   });
@@ -23788,7 +23822,7 @@ async function retroCommand(
     console.log(reportWithoutPromotion + netStateAdvisorySection);
     return 0;
   }
-  if (retroYielded("pre-start:gather", `RETRO-${retroReadStartedMs}`)) return 1;
+  if (retroYielded("pre-start:gather", `RETRO-${retroReadStartedMs}`)) return RETRO_YIELD_EXIT_CODE;
 
   // INTEGRITY GATE (W1-T160): a HARD precondition INSIDE the automated path only — an
   // operator watching `rmd retro` run keeps today's behavior unchanged. Checked here,
@@ -23858,7 +23892,7 @@ async function retroCommand(
   );
   // W1-T13861: after staging and expiry, the fleet runs at most one staged draft's held-out eval, once per text and
   // inside the existing spend limits, so the Inbox shows a verdict. A throw is printed and never fails the retro.
-  if (retroYielded("pre-start:followups", runId)) return 1;
+  if (retroYielded("pre-start:followups", runId)) return RETRO_YIELD_EXIT_CODE;
   const retroSkillEvalYield = opts.recycleYield;
   const skillEvalInput = skillEvalProductionInput(checkoutRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk,
     { loadConfig: () => config, signal: retroSkillEvalYield });
@@ -23905,7 +23939,7 @@ async function retroCommand(
   const staleRetroPrs = staleOpenRetroPrs(openRetroRows, retroReadStartedMs, RETRO_OPEN_PR_MAX_AGE_MS);
   if (staleRetroPrs.length > 0) log("retro.open_pr_ignored_stale", { pr_numbers: staleRetroPrs.map((r) => r.number) });
 
-  if (retroYielded("pre-start:open-pr", runId)) return 1;
+  if (retroYielded("pre-start:open-pr", runId)) return RETRO_YIELD_EXIT_CODE;
   // W1-T2383 rank 3: the lane's own dispatch row, BESIDE its existing start row rather than
   // replacing it — `retro.start` carries this lane's own fields and has its own readers.
   log("run.start", laneRunStartFields({ lane: "retro", repo, architect: arch, worker: wrk }));
@@ -24007,7 +24041,7 @@ async function retroCommand(
       prompt,
       ...(opts.recycleYield ? { signal: opts.recycleYield } : {}),
     });
-    if (retroYielded("synthesis", runId)) { worktreeRemove(repoDir, worktreePath); return 1; }
+    if (retroYielded("synthesis", runId)) { worktreeRemove(repoDir, worktreePath); return RETRO_YIELD_EXIT_CODE; }
     // W1-T14916: a retro whose worker never started has synthesized nothing. Stand down before the
     // harness regenerates its own artifacts, which would otherwise publish an orientation-only PR and advance the marker past runs no Architect read.
     if (worker.notStarted) {
@@ -24024,7 +24058,7 @@ async function retroCommand(
       commitCount: commitsAhead(worktreePath, "origin/main"),
       report: workerTranscript(worker),
       worktreePath,
-      declaredPaths: ["MASTER-PLAN.md", "plan/proposals.d"],
+      declaredPaths: ["MASTER-PLAN.md", "plan/proposals.d", "plan/tasks.d"],
       assignmentId: worker.selectionAssignmentId,
       log,
       say,
@@ -24209,7 +24243,7 @@ async function retroCommand(
     const preflight = opts.prepublishPreflight
       ? await opts.prepublishPreflight(preflightOptions)
       : await runRetroPrepublishPreflight(preflightOptions);
-    if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return 1; }
+    if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return RETRO_YIELD_EXIT_CODE; }
     // A draft that failed its check, or that is about to be published, is never taken up again.
     dropRetroDraft(draftPath, preflight.ok ? "publishing" : "check-failed", log);
     if (!preflight.ok) {
@@ -24368,7 +24402,7 @@ async function retroCommand(
     } catch {
       /* best-effort */
     }
-    if (yieldedOnThrow) return 1;
+    if (yieldedOnThrow) return RETRO_YIELD_EXIT_CODE;
     throw e;
   } finally {
     removeRunLock(worktreePath); // terminal ⇒ drop the liveness token
@@ -24411,18 +24445,18 @@ export const RETRO_ACCEPTANCE_BLOCK_GRAMMAR: readonly string[] = [
 export function retroPrompt(gatherReport: string, calTable: string, runId: string, shellLessFallback = false): string {
   const commitInstructions = shellLessFallback
     ? [
-        "- If your surface includes Bash, git add MASTER-PLAN.md (plus any plan/proposals.d/ record you",
-        "  wrote) && commit with a concise message;",
+        "- If your surface includes Bash, git add MASTER-PLAN.md (plus any plan/proposals.d/ record or",
+        "  plan/tasks.d/ shard you wrote) && commit with a concise message;",
         "  if your surface is shell-less, do NOT run git commands: include one anchored",
         "  `COMMIT_MESSAGE: <type>(<scope>): <subject>` line in your REPORT and the harness commits,",
         "  regenerates its artifacts, pushes and opens the PR.",
       ]
-    : ["- git add MASTER-PLAN.md (plus any plan/proposals.d/ record you wrote) && commit with a concise message;"];
+    : ["- git add MASTER-PLAN.md (plus any plan/proposals.d/ record or plan/tasks.d/ shard you wrote) && commit with a concise message;"];
   return [
     "You are the REMUDERO ARCHITECT running a RETRO (MASTER-PLAN §Self-improvement). You ride a HIGHER",
     "tier than implement workers. You are fed ONLY the deterministic GATHER below and the current",
     "MASTER-PLAN.md in this working directory. Produce a PLAN-ONLY sync PR — edit ONLY MASTER-PLAN.md",
-    "and the proposal records under plan/proposals.d/.",
+    "and the proposal records under plan/proposals.d/ or task shards under plan/tasks.d/.",
     "NEVER touch src/ or test/ (this is plan-only; a code change fails the retro).",
     "NEVER touch docs/ORIENTATION.md — it is HARNESS-OWNED: the harness deterministically regenerates",
     "it from this same gather right after you finish and commits it separately. Any edit you make to it",
@@ -24445,8 +24479,9 @@ export function retroPrompt(gatherReport: string, calTable: string, runId: strin
     "   optionally rank and source. The falsifier must be EXECUTABLE, on ONE physical line, in the",
     "   proof dialect: `unit test: <title substring>` or `grep: <pattern> in <path>` — prose is",
     "   refused by `rmd lint-plan`. A record may be filed as a task: MASTER-PLAN rule 27 PERMITS",
-    "   automatic filing, so there is no 'proposals only' restriction on this lane. Do not hand-edit",
-    "   plan/tasks.yaml itself; file through the usual task-filing route.",
+    "   automatic filing, so there is no 'proposals only' restriction on this lane. A task may be",
+    "   filed as a new plan/tasks.d/<id>-<slug>.yaml shard through the usual task-filing route; do not",
+    "   hand-edit plan/tasks.yaml. Task shards remain within this plan-only edit scope.",
     "   BEFORE MINTING ANY NEW PROPOSAL ID: take the NEXT UNUSED number across BOTH stores — the",
     "   highest P<N> among the plan/proposals.d/ records AND the '- **[★ ]P<N>' bullets in this",
     "   file's '## Retro proposals' section (between that heading and the 'Closed proposals' block,",
@@ -24469,7 +24504,7 @@ export function retroPrompt(gatherReport: string, calTable: string, runId: strin
     "",
     "Then, from the working directory:",
     ...commitInstructions,
-    "- STOP after the local commit. Do NOT push, open or edit a PR, create a task, or change branches.",
+    "- STOP after the local commit. Do NOT push, open or edit a PR, or change branches.",
     "  The harness owns publication: it regenerates its artifacts, runs the exact plan-reading CI",
     "  suite set, and only after that passes pushes this branch and opens or updates its one PR.",
     "- In your REPORT, include an `Acceptance:` block covering: SHIPPED log added, NET STATE refreshed,",
@@ -24937,7 +24972,18 @@ function lifetimeAccounting(onUnavailable?: (failure: LifetimeIndexFailure) => v
 }
 
 /** W1-T13608: the pass-shared read; its index, when present, is used only if it was built over its `lines`. */
-type LifetimeLiveSnapshot = Pick<LedgerSnapshot, "identity" | "content" | "lines"> & Partial<Pick<LedgerSnapshot, "index">>;
+type LifetimeLiveSnapshot = Pick<LedgerSnapshot, "lines"> & Partial<Pick<LedgerSnapshot, "index">>;
+
+/** W1-T18962: the live rows a dispatch gate decides on: the sweep's shared, read-only copy, which parses only appended
+ *  bytes. If that copy cannot be read, the gate reads the file itself, and an unreadable file still throws. */
+function dispatchGateLedgerRows(ledgerPath: string): LedgerSnapshot["lines"] {
+  try {
+    return readLiveLedgerRows(ledgerPath);
+  } catch {
+    // deliberate: the gate's own read replaces the shared copy; its error, if any, reaches the caller.
+    return createLiveLedgerTail(ledgerPath, Number.POSITIVE_INFINITY, { keepUntimed: true })(0);
+  }
+}
 
 /** The live overlay is incremental while a daemon is running. On a rotation its inode changes;
  * replayed retained rows are skipped by the archive-seeded window and only genuinely new lines
@@ -24954,47 +25000,35 @@ function lifetimeHistory(
   accounting: ReturnType<typeof lifetimeAccounting>,
   recentByStep: Map<string, LifetimeReplayWindow>,
 ): LifetimeHistory {
-  let identity: string | undefined;
-  let offsetChars = 0;
+  // Rows already in the tally, and the last of them. The same row at that place means the file only grew.
+  let counted = 0;
+  let lastCounted: Readonly<Record<string, unknown>> | undefined;
   const refresh = (supplied?: LifetimeLiveSnapshot) => {
     let snapshot: LifetimeLiveSnapshot;
     if (supplied) {
       snapshot = supplied;
     } else try {
-      snapshot = readLedgerSnapshot(ledgerPath);
+      snapshot = { lines: dispatchGateLedgerRows(ledgerPath) };
     } catch (error) {
       return {
         ok: false,
         reason: error instanceof Error ? error.message : "live ledger unreadable",
       };
     }
-    if (snapshot.identity === undefined) return { ok: true, rows: snapshot.lines, index: snapshot.index };
-    const nextIdentity = snapshot.identity;
-    const content = snapshot.content;
-    const sameFile = identity === nextIdentity && content.length >= offsetChars;
-    const appended = sameFile ? content.slice(offsetChars) : content;
-    // A concurrent append can expose an incomplete final line. Do not advance beyond it: once the
-    // writer finishes, the next read parses the whole record rather than silently losing it.
-    const completedAt = appended.lastIndexOf("\n");
-    const complete = completedAt < 0 ? "" : appended.slice(0, completedAt);
-    for (const raw of complete.split("\n")) {
-      const line = raw.trim();
-      if (!line) continue;
-      let row: Record<string, unknown> | undefined;
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) row = parsed as Record<string, unknown>;
-      } catch {
-        // Keep the live reader's existing torn-line behaviour: a malformed tail buys neither a
-        // capacity exemption nor a daemon failure; later complete rows remain observable.
-      }
-      if (row === undefined || (row.step !== "run.start" && row.step !== "daemon.spawn_infra_blocked" && row.step !== "verdict")) continue;
-      if (replayedLifetimeLedgerLine(recentByStep, row.step, line)) continue;
+    const rows = snapshot.lines;
+    const held = counted === 0 ? undefined : rows[counted - 1];
+    if (counted > 0 && (held === undefined || (held !== lastCounted && JSON.stringify(held) !== JSON.stringify(lastCounted)))) counted = 0;
+    for (; counted < rows.length; counted++) {
+      const row = rows[counted]!;
+      // A concurrent append can expose an incomplete final line. It is counted once its writer has finished it.
+      if (isUnterminatedLedgerRow(row)) break;
+      lastCounted = row;
+      if (row === null || typeof row !== "object" || Array.isArray(row)) continue;
+      if (row.step !== "run.start" && row.step !== "daemon.spawn_infra_blocked" && row.step !== "verdict") continue;
+      if (replayedLifetimeLedgerLine(recentByStep, row.step, JSON.stringify(row))) continue;
       accounting.record(row);
     }
-    identity = nextIdentity;
-    offsetChars = sameFile ? offsetChars + completedAt + 1 : completedAt + 1;
-    return { ok: true, rows: snapshot.lines, index: snapshot.index };
+    return { ok: true, rows, index: snapshot.index };
   };
   return {
     close: accounting.close,
@@ -25094,9 +25128,9 @@ export async function auditedLifetimeTalliesFromArchives(
     scan = await auditLedgerUnion(stateDir, {
       step: LIFETIME_HISTORY_STEPS,
       dedupeWindowPerStep: MAX_RETAINED_LINES_PER_STEP,
-      onRecord: (row, raw) => {
+      onRecord: (row) => {
         const step = typeof row.step === "string" ? row.step : "";
-        if (replayedLifetimeLedgerLine(recentByStep, step, raw)) return;
+        if (replayedLifetimeLedgerLine(recentByStep, step, JSON.stringify(row))) return;
         accounting.record(row);
       },
     });
@@ -25154,7 +25188,8 @@ export function breakerGateFor(
   let pressures = new Map<string, boolean>();
   const current = (): LedgerSnapshot => {
     if (snapshot === undefined) {
-      snapshot = readLedgerSnapshot(ledgerPath);
+      const lines = dispatchGateLedgerRows(ledgerPath);
+      snapshot = { lines, index: buildLedgerIndex(lines) };
       details = new Map();
       pressures = new Map();
     }
@@ -25368,7 +25403,7 @@ export function dailyCostCeilingReloader(deps: { policy?: Policy; env?: NodeJS.P
  * trailing throughput and live memory headroom as its bound, and keeps the nominal policy limit in telemetry. Never called from `runSweep` or any of its
  * deps (arm/dispatchFix/close/escalate) — see `checkQueueGovernor`'s own asymmetry note for why drainage of already-open PRs must never be gated by WIP.
  */
-function queueGovernorGateFor(
+export function queueGovernorGateFor(
   openPrOwnership: () => { owned: number; foreign: number; ownedPrNumbers?: readonly number[] },
   ledgerPath: string,
   runId: string,
@@ -25387,7 +25422,7 @@ function queueGovernorGateFor(
   const gate = (): QueueGovernorResult | undefined => {
     admission = undefined;
     const { owned, foreign, ownedPrNumbers } = openPrOwnership();
-    const lines = readLedgerLines(ledgerPath);
+    const lines = dispatchGateLedgerRows(ledgerPath);
     fixRounds = fixRoundUnion.readerFor(lines);
     const nowMs = now();
     const flow = deriveQueueGovernorTrailingFlow(lines, nowMs, policy);
@@ -26542,8 +26577,8 @@ export async function runRepositoryMaintenanceRung(
   const limits = policy ?? loadDefaultPolicy().values.objectReap;
   // W1-T10750: the gateway is resolved at first use, so a store that never escalates never reads the repo identity.
   const operator = {
-    open: (note: Parameters<ReturnType<typeof maintenanceOperatorChannel>["open"]>[0]) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync()).open(note),
-    close: (repo: string, url: string | undefined, comment: string) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync()).close(repo, url, comment),
+    open: (note: Parameters<ReturnType<typeof maintenanceOperatorChannel>["open"]>[0]) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync(config)).open(note),
+    close: (repo: string, url: string | undefined, comment: string) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync(config)).close(repo, url, comment),
   };
   const roots = new Set<string>();
   const reposRoot = join(config.root, "repos");
@@ -28468,25 +28503,40 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     case "efficiency": {
       const risk = productionMachineFilingJudgePorts({ repoRoot, stateDir, worktreesRoot: worktreesDir(config), owner, repo, log });
       const mint = ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions);
-      return () => runEfficiencyGardener({
-        stateDir, log, file: fileEfficiencyVia(daemonGardenWorkspace(ctx, "efficiency"), mint, machineSplitChildJudge(risk), log, stateDir),
+      const workspace = daemonGardenWorkspace(ctx, "efficiency");
+      const bothPlans = async () => {
+        const publicPlan = await loadPlanAtRefAsync(repoRoot, relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith), "origin/main");
+        const ops = await readEscalationOpsSnapshot(stateDir);
+        if ((ops !== undefined && (ops.outcome !== "ok" || ops.plan === undefined)) ||
+            (ops === undefined && planDestinationRepository(stateDir).outcome !== "off")) {
+          throw new Error("efficiency filing could not read the ops catalog for origin dedupe");
+        }
+        return [...publicPlan.tasks, ...(ops?.plan?.tasks ?? [])];
+      };
+      const taskOpen = (task: Task) => task.retirement === undefined && task.status !== "done" && task.status !== "merged";
+      const fileMemory = fileMeasuredShardVia(workspace, mint, machineSplitChildJudge(risk), log, stateDir, "memory");
+      const efficiency = () => runEfficiencyGardener({
+        stateDir, log, file: fileEfficiencyVia(workspace, mint, machineSplitChildJudge(risk), log, stateDir),
         planOrigins: async () => {
-          const publicPlan = await loadPlanAtRefAsync(repoRoot, relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith), "origin/main");
-          const ops = await readEscalationOpsSnapshot(stateDir);
-          if ((ops !== undefined && (ops.outcome !== "ok" || ops.plan === undefined)) ||
-              (ops === undefined && planDestinationRepository(stateDir).outcome !== "off")) {
-            throw new Error("efficiency filing could not read the ops catalog for origin dedupe");
-          }
           const origins = new Map<string, string>();
-          for (const task of [...publicPlan.tasks, ...(ops?.plan?.tasks ?? [])]) {
-            if (task.origin && task.retirement === undefined && task.status !== "done" && task.status !== "merged") origins.set(task.origin, task.id);
-          }
+          for (const task of await bothPlans()) if (task.origin && taskOpen(task)) origins.set(task.origin, task.id);
           for (const staged of stagedTaskFileOrigins(config.root)) {
             if (!origins.has(staged.origin)) origins.set(staged.origin, staged.relPath);
           }
           return origins;
         },
       });
+      return async () => {
+        await efficiency();
+        await runMemoryWaste({
+          stateDir, log, escalate: raiseDuplicate, file: (finding) => fileMemory((root) => memoryShard(finding, root)),
+          tasks: async () => new Map([
+            ...stagedTaskFileOrigins(config.root).map((s) => [s.origin, { id: s.relPath, state: "open" as const }] as const),
+            ...(await bothPlans()).flatMap((task) => task.origin?.startsWith("memory:")
+              ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
+          ]),
+        });
+      };
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
     case "redesign": {
@@ -35223,6 +35273,8 @@ async function landPrivateTriageStatus(root: string, queue: TriageLandingQueue, 
   const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
   const content = readFileSync(join(queuedFeedbackDir(queue.stateRoot), `${feedbackId}.yaml`), "utf8");
   if (content !== stringifyYaml(updated)) throw new Error("feedback status queue does not hold the requested edit");
+  // W1-T18966: a closed machine note waits there for the hourly shared pull request; anything else lands now.
+  if (queuedClosureMayWait(queue.stateRoot, feedbackEntryRepoPath(feedbackId))) return { landed: false, files: [], queued: [feedbackEntryRepoPath(feedbackId)] };
   const landing = await landFeedbackStatusContentAsync(home.root, feedbackEntryRepoPath(feedbackId), content,
     planDestinationLandingOpts<LandFeedbackAsyncOpts>({ log: opts.log }, home.destination));
   // W1-T17973: once the landing branch holds the result, the saved copy could only repeat it over a later change.
@@ -35345,6 +35397,12 @@ async function landTriageStatusOutcome(i: {
       const content = readFileSync(feedbackEntryPath(i.worktreePath, feedbackId), "utf8");
       return landFeedbackStatusContentAsync(i.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     })();
+  if (landing.queued !== undefined) {
+    log("triage.closure_queued", { feedback_id: feedbackId, action: decision.action });
+    say(`triage ${decision.action}: status ${decision.status} waits for the next shared feedback landing`);
+    worktreeRemove(i.repoDir, i.worktreePath);
+    return 0;
+  }
   if (!landing.landed) {
     const cause = landing.error ?? (landing.refused?.length ? `refused: ${JSON.stringify(landing.refused)}` : "nothing was landed");
     log("triage.error", { error: `feedback landing refused: ${cause}`, action: decision.action, landing_pr: landing.prUrl ?? null });
@@ -45359,7 +45417,7 @@ async function main(
   // W1-T17591: one row per ten minutes naming the code that inflated this process's gzip ledger rotations.
   installLedgerRotationReadSink((reads) => appendLedger(ledgerPathFor(loadConfig()),
     { run_id: "ledger-union", task_id: "_ledger", step: LEDGER_ROTATION_READS_STEP, host: hostname(), pid: process.pid, verb: process.argv[2] ?? "", ...reads }));
-  const starvationSpool = { source: "memory-budget", host: hostname(), clock: systemClock };
+  const starvationSpool = { source: HOST_MEMORY_ALERT_SOURCE, host: hostname(), clock: systemClock };
   installStarvationAlertSink(spoolingStarvationAlert(starvationSpool), spoolingStarvationClear(starvationSpool));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat

@@ -47,11 +47,12 @@ interface RunTime { ms: number; complete: boolean }
 /**
  * W1-T17893: an unmeasured run counts for the time its finished steps took. That is less than it ran, so a run stuck
  * in one step barely counts and a run that finished none does not: neither can raise the bound that will end it.
+ * W1-T18964: a failed run counts for nothing. Its time says how soon it failed, not how long the gate takes.
  */
 function runTime(row: Row): RunTime | undefined {
   // W1-T18857: the time a hosted answer took says nothing about how long the host's own gate needs.
   if (row.decided_by === "hosted") return undefined;
-  if (measured(row)) return positive(row.duration_ms) ? { ms: row.duration_ms, complete: true } : undefined;
+  if (row.result === "pass") return positive(row.duration_ms) ? { ms: row.duration_ms, complete: true } : undefined;
   if (row.result !== "unmeasured" || !positive(row.light_duration_ms) || !positive(row.duration_ms)) return undefined;
   return { ms: Math.min(row.light_duration_ms, row.duration_ms), complete: false };
 }
@@ -68,7 +69,9 @@ function quantile(sorted: readonly RunTime[], fraction: number): number | undefi
 
 /**
  * P95 plus the interquartile spread, floored by every recent pass; rows persist the chosen bound. While too few runs
- * finish to read a P95, the longest time seen stands in for it and the bound is at least the cold-start one.
+ * finish to read a P95, the longest time seen stands in for it.
+ * TRAP: never under the cold-start bound (W1-T18964). Products learned bounds of 2 to 28 s from runs that failed in
+ * their first seconds, and every later run was cut off before its tests ended. Few or old passes can mislead the same way.
  */
 export function preopenGateHealth(rows: readonly Row[], now: number): PreopenGateHealth {
   const gates = rows.filter(row => row.step === step && timestamp(row) <= now);
@@ -79,9 +82,9 @@ export function preopenGateHealth(rows: readonly Row[], now: number): PreopenGat
   const longest = times.at(-1)?.ms ?? 0;
   const [p25 = longest, p75 = longest, p95] = [0.25, 0.75, 0.95].map(fraction => quantile(times, fraction));
   const backstopMs = learned
-    ? Math.ceil(Math.max((p95 ?? longest) + p75 - p25, p95 === undefined ? coldStartMs : 0,
+    ? Math.ceil(Math.max((p95 ?? longest) + p75 - p25, coldStartMs,
       ...recent.filter(row => row.result === "pass" && row.decided_by !== "hosted" && positive(row.duration_ms)).map(row => row.duration_ms as number)))
-    : persisted ? persisted.backstop_ms as number : coldStartMs;
+    : persisted ? Math.max(persisted.backstop_ms as number, coldStartMs) : coldStartMs;
   const lastPassIndex = gates.findLastIndex(row => row.result === "pass");
   const lastPassRow = gates[lastPassIndex];
   const trailing = gates.slice(lastPassIndex + 1);

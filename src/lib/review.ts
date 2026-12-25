@@ -6652,7 +6652,7 @@ export async function observePromisedFollowUps(args: {
   diff: string; headSha: string; headCheckoutDir?: string;
   /** `sealedRecord` (W1-T17007): the exact text of a record that exists only where its run wrote it (a generated
    *  wipe-test subject). It is read in place of the record at the base; every other read is unchanged. */
-  task: { id: string; sourcePath?: string; sealedRecord?: string };
+  task: { id: string; sourcePath?: string; sealedRecord?: string; catalog?: "public" | "ops"; design?: unknown };
   /** W1-T15069: a synthetic task's sealed record. Its pinned promises are the only source; no plan shard is read. */
   synthetic?: { readonly id: string; readonly promises?: readonly { readonly path: string; readonly text: string }[] };
   runGit?: (args: string[], stdin?: string) => Promise<string>;
@@ -6667,7 +6667,11 @@ export async function observePromisedFollowUps(args: {
   }
   const paths = changedFiles(walkDiff(args.diff)).filter(path => /^docs\/adr\/[^/]+\.md$/.test(path));
   const taskPath = args.task.sourcePath?.match(/(?:^|[:/])(plan\/tasks(?:\.yaml|\.d\/[^/]+\.ya?ml))$/)?.[1];
-  if (paths.length === 0 && args.task.sourcePath === undefined) return empty;
+  // W1-T15846: a head-resolved design says the task has a record. With no usable path, its pinned copy is found by id.
+  // An ops record is not in this checkout's plan, so it is never looked up there.
+  const recover = taskPath === undefined && args.task.sealedRecord === undefined && args.task.catalog !== "ops" &&
+    typeof args.task.design === "string";
+  if (paths.length === 0 && args.task.sourcePath === undefined && !recover) return empty;
   if (!args.headCheckoutDir) return { state: "unknown", reason: "promise source requires the exact PR-head checkout" };
   const deadline = performance.now() + 45_000;
   const runGit = async (argv: string[]): Promise<string> => {
@@ -6679,8 +6683,25 @@ export async function observePromisedFollowUps(args: {
     });
   };
   let at = { step: "task-source-check", path: String(args.task.sourcePath ?? "").slice(0, 200) };
+  const refused = args.task.sourcePath !== undefined && taskPath === undefined ? `promise task source path is unavailable: ${at.path}` : undefined;
+  const lead = recover && refused !== undefined ? `at ${at.step} reading ${at.path}: ${refused}; pinned plan recovery: ` : "";
+  /** The pinned plan files that hold `pattern`; the PR head is never searched. */
+  const pinnedPlanMatches = async (baseSha: string, step: string, syntax: "-E" | "-F", pattern: string): Promise<string[]> => {
+    at = { step: "ls-tree-corpus", path: "plan/tasks.yaml plan/tasks.d/" };
+    const corpus = (await runGit(["ls-tree", "-r", "--name-only", baseSha, "--", "plan/tasks.yaml", "plan/tasks.d/"])).trim().split("\n").filter(Boolean);
+    if (corpus.length === 0) return [];
+    at = { step, path: "plan/tasks.yaml plan/tasks.d/" };
+    let matching = "";
+    try { matching = await runGit(["grep", "-l", syntax, "-e", pattern, baseSha, "--", "plan/tasks.yaml", "plan/tasks.d/"]); }
+    catch (error) { if ((error as { code?: unknown }).code !== 1) throw error; }
+    return matching.trim().split("\n").filter(Boolean).map(line => {
+      const prefix = `${baseSha}:`;
+      if (!line.startsWith(prefix) || !corpus.includes(line.slice(prefix.length))) throw new Error("promise filing query escaped its pinned corpus");
+      return line.slice(prefix.length);
+    });
+  };
   try {
-    if (args.task.sourcePath !== undefined && taskPath === undefined) throw new Error(`promise task source path is unavailable: ${args.task.sourcePath.slice(0, 200)}`);
+    if (refused !== undefined && !recover) throw new Error(refused);
     at = { step: "rev-parse", path: "HEAD origin/main" };
     const [headSha, baseSha] = (await runGit(["rev-parse", "HEAD", "origin/main"])).trim().split("\n");
     if (headSha !== args.headSha || !/^[a-f0-9]{40}$/.test(baseSha ?? "")) throw new Error("promise source is not the exact head/pinned origin/main");
@@ -6703,21 +6724,29 @@ export async function observePromisedFollowUps(args: {
       }
       const blob = args.task.sealedRecord ?? await runGit(["show", `${baseSha}:${taskPath}`]);
       promised.push(...promisedFollowUps([taskPath], () => blob).filter(promise => promise.taskId === args.task.id));
+    } else if (recover) {
+      const idKey = `(^|[{,-])[[:space:]]*["']?id["']?:[[:space:]]*["']?${escapeRegExp(args.task.id)}["']?[[:space:]]*([,}#]|$)`;
+      const candidates = (await pinnedPlanMatches(baseSha!, "grep-task-source", "-E", idKey))
+        .filter(path => /^plan\/tasks(?:\.yaml|\.d\/[^/]+\.ya?ml)$/.test(path));
+      if (candidates.length > 256) throw new Error("promise task source search exceeds its bounded read limit");
+      const own: { path: string; blob: string }[] = [];
+      for (const path of candidates) {
+        at = { step: "show-task-source", path };
+        const blob = await runGit(["show", `${baseSha}:${path}`]);
+        for (const record of followUpPlanRecords(blob)) if (record.id === args.task.id) own.push({ path, blob });
+      }
+      at = { step: "resolve-task-source", path: own.map(source => source.path).join(" ") };
+      if (own.length > 1) throw new Error(`promise task source is ambiguous: ${own.length} records named ${args.task.id}`);
+      if (own.length === 1) {
+        promised.push(...promisedFollowUps([own[0]!.path], () => own[0]!.blob).filter(promise => promise.taskId === args.task.id));
+      } else if (promisedFollowUps(["plan/tasks.yaml"], () => JSON.stringify([{ id: args.task.id, design: args.task.design }])).length > 0) {
+        // With none named in the held design, a missing record drops nothing: an unmarked ops record lands there.
+        return { state: "unknown", cause: "task-shard-absent-at-base",
+          reason: `promise source unavailable: ${lead}task ${args.task.id} has no record in the plan at pinned origin/main ${baseSha}` };
+      }
     }
     if (promised.length === 0) return empty;
-    at = { step: "ls-tree-corpus", path: "plan/tasks.yaml plan/tasks.d/" };
-    const corpus = (await runGit(["ls-tree", "-r", "--name-only", baseSha!, "--", "plan/tasks.yaml", "plan/tasks.d/"])).trim().split("\n").filter(Boolean);
-    let matching = "";
-    if (corpus.length) {
-      at = { step: "grep-filings", path: "plan/tasks.yaml plan/tasks.d/" };
-      try { matching = await runGit(["grep", "-l", "-F", "-e", args.task.id, baseSha!, "--", "plan/tasks.yaml", "plan/tasks.d/"]); }
-      catch (error) { if ((error as { code?: unknown }).code !== 1) throw error; }
-    }
-    const filingPaths = matching.trim().split("\n").filter(Boolean).map(line => {
-      const prefix = `${baseSha}:`;
-      if (!line.startsWith(prefix) || !corpus.includes(line.slice(prefix.length))) throw new Error("promise filing query escaped its pinned corpus");
-      return line.slice(prefix.length);
-    });
+    const filingPaths = await pinnedPlanMatches(baseSha!, "grep-filings", "-F", args.task.id);
     if (filingPaths.length > 256) throw new Error("promise filing corpus exceeds its bounded read limit");
     const planRecords: FollowUpPlanRecord[] = [];
     for (const path of filingPaths) { at = { step: "show-filing", path }; planRecords.push(...followUpPlanRecords(await runGit(["show", `${baseSha}:${path}`]))); }
@@ -6728,7 +6757,7 @@ export async function observePromisedFollowUps(args: {
     const kept = planRecords.filter(task => unique.some(promise => promise.taskId !== undefined && (task.id === promise.taskId || task.plan_refs?.includes(promise.taskId))));
     return { state: "complete", headSha, baseSha, promised: unique,
       planRecords: [...kept.filter(task => task.id !== args.task.id), ...kept.filter(task => task.id === args.task.id)] };
-  } catch (error) { return { state: "unknown", reason: `promise source unavailable: at ${at.step} reading ${at.path}: ${String(error)}` }; }
+  } catch (error) { return { state: "unknown", reason: `promise source unavailable: ${lead}at ${at.step} reading ${at.path}: ${String(error)}` }; }
 }
 
 const followUpReport = (entries: readonly HarvestableFollowUp[]): string =>
@@ -6838,7 +6867,7 @@ export async function recoverPromisedFollowUpReports(observation: PromisedFollow
 /** One immutable preparation binds the promise observation to both claiming and judging. */
 export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
-  task: { id: string; sourcePath?: string; sealedRecord?: string }; ledgerPath: string; prUrl: string;
+  task: { id: string; sourcePath?: string; sealedRecord?: string; catalog?: "public" | "ops"; design?: unknown }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
   /** W1-T18395: this review's run, which its proofs' rows carry. */
   runId?: string;
@@ -8470,7 +8499,19 @@ export interface PriorPostedReviewLookup {
   /** Read `created_at` only when the live file missed AND archives exist to bound; a failure keeps the full read. */
   fetchPrCreatedAt?: (prUrl: string) => Promise<string | undefined>;
   signal?: AbortSignal;
+  /** W1-T15806: serves the archive read from per-rotation kept rows. Absent, the lane's {@link priorReviewArchiveReader}
+   *  store supplies it; with neither, the bounded union reads the archives as it always did. */
+  archiveReader?: PriorReviewArchiveReader;
 }
+
+/** W1-T15806: each rotation after `afterRotation` with its `review.posted` rows, oldest first; `undefined` when any of
+ *  them cannot be answered from kept rows, which sends the lookup back to the bounded union. review.ts cannot import
+ *  sweep.ts, so the reader is handed in (sweep.ts builds it). */
+export type PriorReviewArchiveReader = (stateDir: string, afterRotation: string | undefined) =>
+  Promise<{ rotations: ReadonlyArray<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> } | undefined>;
+
+/** W1-T15806: the shared reader a sweep binds around its review work, the way {@link reviewLaneCancellation} carries the abort. */
+export const priorReviewArchiveReader = new AsyncLocalStorage<PriorReviewArchiveReader>();
 
 /**
  * W1-T9681: newest matching `review.posted` row; live file first, then archives, bounded by `created_at`
@@ -8504,6 +8545,16 @@ export async function priorPostedReviewRow(
   }
   const bounded = createdAt !== undefined && Number.isFinite(Date.parse(createdAt));
   let newest: Record<string, unknown> | undefined;
+  const reader = lookup.archiveReader ?? priorReviewArchiveReader.getStore();
+  if (reader !== undefined) {
+    // W1-T15806: an awaited read of kept rows; a rotation never read before is read once, a rewritten one again.
+    const kept = await reader(stateDir, bounded ? rotationBeforeTime(fileNames, createdAt!) : undefined);
+    signal?.throwIfAborted();
+    if (kept !== undefined) {
+      for (const rotation of kept.rotations) for (const row of rotation.rows) if (names(row)) newest = row;
+      return newest;
+    }
+  }
   for await (const row of openLedgerUnion(stateDir, {
     step: "review.posted", dedupe: false, ...(signal ? { signal } : {}),
     // The live file was read above; a bounded read opens only the PR's own lifetime of rotations.

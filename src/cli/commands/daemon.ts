@@ -939,7 +939,7 @@ export function createNativeTargetRepository(root: string, owner: string, repo: 
   const ledgerPath = ledgerPathFor({ root });
   const state = join(root, "state", "target-repositories", encodeURIComponent(owner.toLowerCase()), encodeURIComponent(repo.toLowerCase()));
   const cache = createDispatchBreakerCache();
-  let snapshot: Pick<LedgerSnapshot, "lines" | "index"> | undefined;
+  let snapshot: ReturnType<typeof readLedgerSnapshot> | undefined;
   let details = new Map<string, DispatchBreakerDetail>();
   let branches: ReturnType<NonNullable<GitHub["listOpenHeadBranches"]>> | undefined;
   let branchesRead = false;
@@ -3100,6 +3100,7 @@ export async function daemonCommand(
         approvalJobsWaiting: () => approvalJobsWaiting(dirname(ledgerPath)),
         startedProcessStillRunning,
         recordIdleBoundary: (readSinceMs, wakeAtMs) => recordIdleBoundary(dirname(ledgerPath), readSinceMs, wakeAtMs),
+        heldPageDueAtMs: mainHealthRung.heldPageDueAtMs,
         independentFailureRetryAtMs: (id) => lastProj?.get(id)?.independentFailureRetryAtMs,
         confirmedOpenPrCount: boardOpenPrCount.readConfirmed,
         openPrTitles: () => (lastOpenRows ?? []).map((pr) => `#${pr.number} ${pr.title ?? "(title unread)"}`),

@@ -538,3 +538,16 @@ test("GOLDEN — CI LESSONS CARRY THEIR GATE: each backfilled check name execute
     assert.ok(selected.some((entry) => entry.id === id), gate);
   }
 });
+
+test("GOLDEN — BARE-CATCH HEADROOM LESSON: the re-measured figure executes and reaches a worker that edits the file it is about (W1-T10056)", () => {
+  const { verdict, golden } = judgeCase("bare-catch-headroom-lesson");
+  assert.equal(golden.violation, "none");
+  assertGolden(verdict, golden);
+
+  const entries = loadLearningsForTaskFiles(join(REPO_ROOT, "learnings"), ["src/run-task.ts"]);
+  const lesson = selectLearnings(entries, ["src/run-task.ts"]).selected
+    .find((entry) => entry.id === "run-task-has-zero-catch-erasure-headroom");
+  assert.ok(lesson, "the lesson fits the prompt budget for src/run-task.ts");
+  assert.match(lesson.fact, /42 of 42/);
+  assert.match(lesson.fact, /Never raise the baseline/);
+});
