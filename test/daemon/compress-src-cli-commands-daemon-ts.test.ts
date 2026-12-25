@@ -60,8 +60,14 @@ test("W1-T10989: comment compression preserves executable code", assertCommentsC
 test("W1-T18846: comment compression preserves executable code", assertCommentsCompressed);
 
 test("W1-T18846: the compressed file keeps its executable tokens", () => {
+  const current = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  const tokens = snapshot(current).tokens;
+  // A planted statement must be refused, or the comparison below proves nothing.
+  assert.throws(
+    () => assertSameTokens(snapshot(`${current}\nvoid 0;\n`).tokens, tokens, "planted statement"),
+    assert.AssertionError,
+  );
   const original = compressionPinBase(SOURCE_PATH, import.meta.url);
   if (original === undefined) return;
-  const current = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
-  assertSameTokens(snapshot(current).tokens, snapshot(original).tokens, "a changed statement fails this comparison");
+  assertSameTokens(tokens, snapshot(original).tokens, "a changed statement fails this comparison");
 });
