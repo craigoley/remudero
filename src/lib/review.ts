@@ -8470,7 +8470,19 @@ export interface PriorPostedReviewLookup {
   /** Read `created_at` only when the live file missed AND archives exist to bound; a failure keeps the full read. */
   fetchPrCreatedAt?: (prUrl: string) => Promise<string | undefined>;
   signal?: AbortSignal;
+  /** W1-T15806: serves the archive read from per-rotation kept rows. Absent, the lane's {@link priorReviewArchiveReader}
+   *  store supplies it; with neither, the bounded union reads the archives as it always did. */
+  archiveReader?: PriorReviewArchiveReader;
 }
+
+/** W1-T15806: each rotation after `afterRotation` with its `review.posted` rows, oldest first; `undefined` when any of
+ *  them cannot be answered from kept rows, which sends the lookup back to the bounded union. review.ts cannot import
+ *  sweep.ts, so the reader is handed in (sweep.ts builds it). */
+export type PriorReviewArchiveReader = (stateDir: string, afterRotation: string | undefined) =>
+  Promise<{ rotations: ReadonlyArray<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> } | undefined>;
+
+/** W1-T15806: the shared reader a sweep binds around its review work, the way {@link reviewLaneCancellation} carries the abort. */
+export const priorReviewArchiveReader = new AsyncLocalStorage<PriorReviewArchiveReader>();
 
 /**
  * W1-T9681: newest matching `review.posted` row; live file first, then archives, bounded by `created_at`
@@ -8504,6 +8516,16 @@ export async function priorPostedReviewRow(
   }
   const bounded = createdAt !== undefined && Number.isFinite(Date.parse(createdAt));
   let newest: Record<string, unknown> | undefined;
+  const reader = lookup.archiveReader ?? priorReviewArchiveReader.getStore();
+  if (reader !== undefined) {
+    // W1-T15806: an awaited read of kept rows; a rotation never read before is read once, a rewritten one again.
+    const kept = await reader(stateDir, bounded ? rotationBeforeTime(fileNames, createdAt!) : undefined);
+    signal?.throwIfAborted();
+    if (kept !== undefined) {
+      for (const rotation of kept.rotations) for (const row of rotation.rows) if (names(row)) newest = row;
+      return newest;
+    }
+  }
   for await (const row of openLedgerUnion(stateDir, {
     step: "review.posted", dedupe: false, ...(signal ? { signal } : {}),
     // The live file was read above; a bounded read opens only the PR's own lifetime of rotations.

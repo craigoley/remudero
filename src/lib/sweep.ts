@@ -300,6 +300,8 @@ import {
   reviewRowNamesPr,
   reviewLaneCancellation,
   reviewLanePr,
+  priorReviewArchiveReader,
+  type PriorReviewArchiveReader,
   reviewTaskNarrative,
   REVIEW_REQUEUED_STEP,
   REVIEWER_CODE_ADVANCED,
@@ -3006,6 +3008,60 @@ async function readArmVerdictHistory(stateDir: string): Promise<ArmVerdictHistor
     return { complete: false, lines: [], error: reason, archiveCount: 0, ms: Math.max(0, systemClock.now() - started) };
   }
 }
+/**
+ * W1-T15806: the prior-review lookup's archive read, served from each rotation's kept `review.posted` rows under the stat
+ * key the arm verdict slice keys on. A rotated file does not change, so a rotation is read once and answered from its
+ * kept rows after; a rotation whose size or mtime changed is read again before the lookup answers. The read is awaited
+ * (the memo's `load` decompresses and parses off the loop). Any rotation that cannot be kept returns `undefined`, and the
+ * lookup reads the bounded union as it did before. review.ts cannot import this file, so the lookup is handed the reader.
+ */
+export function createPriorReviewArchiveReader(
+  io: { readFile?: (path: string) => Promise<Buffer>; statSync?: typeof realLedgerFs.statSync } = {},
+): PriorReviewArchiveReader {
+  const stat = io.statSync ?? realLedgerFs.statSync;
+  const statKey = (path: string): string => rotationStatKey(stat(path));
+  // Only a row the lookup can answer from is kept: a posted row carrying its verdict.
+  const memo = createLedgerRotationMemo((rows) => rows.filter((row) => row.step === "review.posted" && Boolean(row.decision_verdict)), {
+    holder: "sweep.prior-review-rotations", durableDigest: { reducerVersion: "1" }, statKey, pattern: /review\.posted/,
+    ...(io.readFile ? { readFile: io.readFile } : {}),
+  });
+  return async (stateDir, afterRotation) => {
+    let names: string[];
+    try {
+      names = await readdir(stateDir);
+    } catch {
+      // deliberate: an unlistable state directory is answered by the union read, which reports it itself.
+      return undefined;
+    }
+    const entries = ledgerRotationEntries(names, stateDir)
+      .filter((entry) => afterRotation === undefined || basename(entry.path) > afterRotation);
+    const keys = new Map<string, string>();
+    const fresh: LedgerCorpusEntry[] = [];
+    for (const entry of entries) {
+      let key: string;
+      try {
+        key = statKey(entry.path);
+      } catch {
+        // deliberate: an unstattable rotation cannot be kept; the union read reports it unread.
+        return undefined;
+      }
+      keys.set(entry.path, key);
+      if (memo.kept(entry.path, key) === undefined) fresh.push(entry);
+    }
+    if (fresh.length > 0) await memo.load(fresh);
+    const rotations: Array<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> = [];
+    for (const entry of entries) {
+      const read = memo.kept(entry.path, keys.get(entry.path)!);
+      if (read === undefined) return undefined;
+      rotations.push({ path: entry.path, rows: read.rows });
+    }
+    return { rotations };
+  };
+}
+
+/** W1-T15806: the one reader the daemon sweep's review work shares, so a later lookup reads no rotation an earlier one read. */
+const sharedPriorReviewArchiveReader = createPriorReviewArchiveReader();
+
 // W1-T12234: one commit store for each state directory, loaded once in a daemon lifetime.
 const fleetStateCommitStores = new Map<string, FleetStateCommitStore>();
 
@@ -4724,10 +4780,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           return;
         }
         stickyRowUnwritten = writeStickyReviewerRow(pr, reviewAttemptId);
-        const exit = await reviewPhaseObserver.run(phase, async () =>
+        // W1-T15806: the review-reuse lookups under this call read their archives through the shared reader.
+        const exit = await priorReviewArchiveReader.run(sharedPriorReviewArchiveReader, () => reviewPhaseObserver.run(phase, async () =>
           mode.kind === "full-review" || !deps.reviewReuseRunner
             ? await reviewRunner(pr.prNumber, reviewPr.isPlanFiling, reviewAttemptId, phase, pr.excludeProviders)
-            : await deps.reviewReuseRunner(pr, mode, reviewAttemptId, phase));
+            : await deps.reviewReuseRunner(pr, mode, reviewAttemptId, phase)));
         log("sweep.post_review.done", {
           ...(postedAtMs === undefined ? {} : { post_to_settle_ms: Math.max(0, systemClock.now() - postedAtMs) }),
           pr_number: pr.prNumber,
