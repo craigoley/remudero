@@ -222,5 +222,5 @@ test("W1-T17685 a second identical PR-open refusal escalates for a proof amendme
   const record = loadPlan(planPath).byId.get(TASK_ID)!;
   assert.equal(status(record).independentFailureHold, "identical-refusal");
   const amended = { ...record, acceptance: [{ ...record.acceptance![0]!, proof: "grep: build in README.md" }] };
-  assert.equal(status(amended).independentBlockRelease?.evidence, "contract_revised");
+  assert.equal(status(amended).independentBlockRelease?.evidence, "proof_corrected", "the finished build is checked again (W1-T18774)");
 });

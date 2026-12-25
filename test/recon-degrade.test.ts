@@ -901,3 +901,53 @@ test("W1-T501: the acceptance criteria still render beside the record line", () 
     assert.doesNotMatch(l, /^\s*[-*+]\s/, `continuation must not be a bullet: ${JSON.stringify(l)}`);
   }
 });
+
+// ── W1-T15362: a task whose record cannot be located is said, and ledgered, never silently omitted ──
+
+const ABSENT_LINE_RE = /^- TASK T-RECON-DEGRADE'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH[^\n]*/m;
+
+test("absence-is-said-not-silent: one absence line names the task and both locations, and one ledger row names the task", async (t) => {
+  const { prompts, ledger } = await dispatchWithoutRecord(t, false);
+  for (const prompt of prompts) {
+    const line = prompt.match(ABSENT_LINE_RE)?.[0];
+    assert.ok(line, "the prompt carries the explicit absence line");
+    assert.equal(prompt.match(new RegExp(ABSENT_LINE_RE.source, "gm"))!.length, 1, "exactly one absence line");
+    assert.ok(line.includes("plan/tasks.yaml") && line.includes("plan/tasks.d/<id>-<slug>.yaml"), "both record locations");
+    assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//, "no absolute path");
+  }
+  const rows = ledger.filter((row) => row.step === "task_record.absent");
+  assert.equal(rows.length, 1, "ledgered once");
+  assert.equal(rows[0]!.task_id, "T-RECON-DEGRADE");
+});
+
+test("an unresolved task record renders an explicit absence line naming the task id", () => {
+  const line = taskRecordContextLine("W1-T15362", undefined);
+  assert.notEqual(line, "");
+  assert.match(line, /^- TASK W1-T15362'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/);
+  assert.match(line, /\[src: plan#W1-T15362\]$/);
+});
+
+test("an unresolved task record is ledgered once as task_record.absent naming the task id", async (t) => {
+  const { ledger } = await dispatchWithoutRecord(t, false);
+  const rows = ledger.filter((row) => row.step === "task_record.absent");
+  assert.equal(rows.length, 1, "once per dispatch");
+  assert.equal(rows[0]!.task_id, "T-RECON-DEGRADE");
+});
+
+test("an unresolved task record never throws and never names an absolute path", () => {
+  for (const criteria of [undefined, [], [{ claim: "c", proof: "unit test: c" }]]) {
+    let line = "";
+    assert.doesNotThrow(() => { line = taskRecordContextLine("W1-T15362", undefined, criteria); });
+    assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//, "no absolute path");
+    assert.doesNotMatch(line, /W1-T15362[^\s]*\.ya?ml/, "no guessed filename");
+  }
+});
+
+test("a resolvable task record renders byte-identically to the pointer line it rendered before", () => {
+  assert.equal(
+    taskRecordContextLine("T-X", "plan/tasks.d/T-X.yaml"),
+    "- YOUR TASK'S OWN RECORD IS AT plan/tasks.d/T-X.yaml — READ IT FIRST. It carries the design, rationale and " +
+      "acceptance criteria that recon would otherwise have relayed, and nothing else in this prompt contains them. " +
+      "[src: plan#T-X]",
+  );
+});

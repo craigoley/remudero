@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import type { BoardIssueRest, BoardPrRest } from "./open-prs-rest.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { isTestRunner } from "./live-write-guard.js";
@@ -13,9 +13,16 @@ const DEFAULT_MAX_LINE_BYTES = 512 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const OPEN_SNAPSHOT_SCHEMA = 1;
 export const OPEN_SNAPSHOT_RESAVE_MS = 60_000;
+/** W1-T18789: a write takes seconds, so a stage file that nothing wrote to for a day has lost its writer. The process id in
+ *  its name proves nothing, because each container numbers its own processes. */
+export const STALE_STAGE_MS = 24 * 60 * 60_000;
+export const STALE_STAGES_REMOVED_STEP = "board_snapshot.stale_stages_removed";
 const OBSERVATION_SCHEMA = 1;
 /** BACKSTOP: an observation is one small record; a larger sidecar is not one this module wrote. */
 const OBSERVATION_MAX_BYTES = 4096;
+
+/** What follows a repository's own file name in a stage file: the kind, the writer's process id and a random id. */
+const STAGE_NAME = /^(?:ndjson|open\.json|observed\.json|collection\.json)\.tmp-\d+-[0-9a-f-]{36}$/;
 
 /** CADENCE: successful board reads are rolled up every five minutes (W1-T4480). */
 export const BOARD_REFRESH_ROLLUP_MS = 5 * 60_000;
@@ -711,6 +718,39 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   state = load();
   reobserve();
 
+  /**
+   * W1-T18789: remove the stage files of this repository that a dead writer left, once, at this cache's first commit.
+   * OBSERVED 2026-12-24: 49 files, 2,319 MiB. Each writer removes only its own stage, and only if it lives to see the
+   * failure. A writer that is still alive after a day loses nothing: its rename fails and its next commit writes again.
+   */
+  let stagesSwept = false;
+  const sweepStaleStages = async (): Promise<void> => {
+    if (stagesSwept) return;
+    stagesSwept = true;
+    const dir = dirname(path), prefix = `${basename(path, ".ndjson")}.`;
+    let removed = 0, bytes = 0, failed = 0;
+    const names = await fs.promises.readdir(dir).catch((error: unknown) => {
+      // Before the first write there is no folder; any other failure is counted in the row.
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failed += 1;
+      return [] as string[];
+    });
+    for (const name of names) {
+      if (!name.startsWith(prefix) || !STAGE_NAME.test(name.slice(prefix.length))) continue;
+      const stage = join(dir, name);
+      try {
+        const st = await fs.promises.lstat(stage);
+        if (!st.isFile() || clock.now() - st.mtimeMs < STALE_STAGE_MS) continue;
+        await fs.promises.unlink(stage);
+        removed += 1;
+        bytes += st.size;
+      } catch (error) {
+        // Another cache of this repository may have removed or published it first; anything else is counted in the row.
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failed += 1;
+      }
+    }
+    if (removed > 0 || failed > 0) emit(STALE_STAGES_REMOVED_STEP, { repository, removed, bytes, failed });
+  };
+
   /** A successful complete read that matched the held rows: persist WHEN it was seen, never the rows again. */
   const observeUnchangedClosed = (): void => {
     // W1-T13332: while a write is in flight or queued, the file on disk is not yet the held rows: certify nothing.
@@ -1045,9 +1085,11 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       return state.issues ? new Map([...state.issues].map(([url, row]) => [url, { ...row }])) : undefined;
     },
     commitClosed(rows) {
+      void sweepStaleStages();
       return commit("closed", rows);
     },
     commitIssues(rows) {
+      void sweepStaleStages();
       return commit("issues", rows);
     },
   };
