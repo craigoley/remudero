@@ -8075,6 +8075,9 @@ export async function runDaemon(
   let likelyLengths: { atMs: number; lengths: RestartWindow["lengths"] } | undefined;
   const likelyRestartAdmission: RestartAdmission = (kind, surface) => {
     if (kind === "dispatch-refill") return true;
+    // W1-T18808: with no standby, a due restart that only running work puts off is decided once no review runs, so a review
+    // admitted now is not given up. `overdueRestart` counts from the same condition and holds reviews once it lasts too long.
+    if (kind !== "fix-dispatch" && restartOnceIdle !== undefined && deps.handoff?.enabled() !== true) return true;
     const likely = restartLikely();
     if (likely === undefined) return true;
     const nowMs = daemonClock.now();

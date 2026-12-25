@@ -421,15 +421,18 @@ export function ciFrictionRotationDigests(stateDir: string, fsDeps?: LedgerGrepF
 
 /**
  * The gardener's whole ledger history. Archived rotations are answered from durable digests, so a pass after
- * the first decompresses only rotations cut since the last one; the rows are the full union's, unchanged.
+ * the first decompresses only rotations cut since the last one; the rows are the full union's, unchanged, or only what
+ * `cut` returns of each.
  */
 export function readCiFrictionLedgerRecords(
   stateDir: string,
   reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync,
   digests: CiFrictionRotationDigests = ciFrictionRotationDigests(stateDir),
+  cut?: (row: Record<string, unknown>) => Record<string, unknown>,
 ): LedgerRecord[] {
   const checked = (options: Parameters<typeof readLedgerUnionRecordsSync>[1]): LedgerRecord[] => {
-    const read = reader(stateDir, options);
+    const held = cut === undefined ? undefined : cutLedgerRows(cut);
+    const read = reader(stateDir, { ...options, ...held?.options });
     if (!read.ok) {
       const reason = read.archiveCount === 0
         ? "no ledger rotations"
@@ -438,7 +441,7 @@ export function readCiFrictionLedgerRecords(
           : "incomplete ledger union";
       throw new Error(`ci-friction ledger union unreadable: ${reason}`);
     }
-    return read.rows as LedgerRecord[];
+    return (held?.rows ?? read.rows) as LedgerRecord[];
   };
   const rows = checked({ step: CI_FRICTION_LEDGER_STEPS, requireArchives: true, refuseIncomplete: true, rotationRecords: digests.steps });
   const byRun = runPrIndex(rows);
@@ -461,6 +464,38 @@ export function readCiFrictionLedgerRecords(
     recovered.add(row.head_sha);
   }
   return rows;
+}
+
+/** W1-T18785: the read options that make {@link readLedgerUnionRecordsSync} hold only what `cut` returns of each row; the
+ *  read's own `rows` stay empty. A replayed row is known by a digest of its whole text, so the union keeps no row for its
+ *  own dedupe and no two different rows are taken for one. */
+export function cutLedgerRows(cut: (row: Record<string, unknown>) => Record<string, unknown>): {
+  rows: Array<Record<string, unknown>>; options: { dedupe: false; where: (row: Record<string, unknown>) => false };
+} {
+  const rows: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  return { rows, options: { dedupe: false, where: (row) => {
+    const digest = createHash("sha256").update(JSON.stringify(row)).digest("base64");
+    if (seen.has(digest)) return false;
+    seen.add(digest);
+    rows.push(cut(row));
+    return false;
+  } } };
+}
+
+/** W1-T18785: the fields {@link ciFrictionRoundsFromLedger} reads of any row but a sweep's. */
+const ROUND_ROW_FIELDS = ["step", "ts", "run_id", "head_sha", "pr_number", "pr_url", "round", "mode", "elapsed_ms", "ci_failures", "conflicted_files",
+  "reason", "matching_base_files", "pr_numbers", "retry_outcome", "source", "shard", "file", "titles"] as const;
+/** ...and of a `sweep.disposed` row, whose `reason` is read only when it lists no red check and names one. */
+const ROUND_SWEEP_FIELDS = ["step", "ts", "run_id", "head_sha", "pr_number", "pr_url", "red_checks"] as const;
+
+/** A row cut to those fields: {@link readCiFrictionLedgerRecords}' `cut` for a caller that wants the rounds alone. */
+export function ciFrictionRoundRow(row: Record<string, unknown>): Record<string, unknown> {
+  const sweep = row.step === "sweep.disposed";
+  const kept: Record<string, unknown> = {};
+  for (const field of sweep ? ROUND_SWEEP_FIELDS : ROUND_ROW_FIELDS) if (row[field] !== undefined) kept[field] = row[field];
+  if (sweep && typeof row.reason === "string" && checkNamedInReason(row.reason) !== undefined) kept.reason = row.reason;
+  return kept;
 }
 
 export interface CiFrictionCause {
