@@ -29,7 +29,7 @@ import { redactProofOutput } from "./proofExecutor.js";
 export const DESCENDANT_RSS_BOUND_MIB = 8192;
 export const DESCENDANT_MEMORY_KILLED_STEP = "worker.descendant_memory_killed";
 export const DESCENDANT_RSS_PEAK_STEP = "worker.descendant_rss_peak";
-export const UNTRACKED_MEMORY_OVER_BOUND_STEP = "worker.untracked_memory_over_bound";
+export const UNTRACKED_MEMORY_NAMED_STEP = "worker.untracked_memory_over_bound";
 /** BACKSTOP on the program and argument text one row carries. */
 export const UNTRACKED_ARGS_MAX_CHARS = 500;
 /** BACKSTOP on the text redaction reads: an argv can be megabytes, and the patterns run on the daemon's loop. */
@@ -182,7 +182,7 @@ function untrackedRow(
   // Read last: the pid must still name the sampled process, or the memory and arguments above may be another's.
   const stat = parseProcStat(readFile(`/proc/${pid}/stat`));
   if (!stat || stat.zombie || stat.start !== start) return undefined;
-  return { run_id: "descendant-memory-bound", task_id: "MEMORY-BUDGET", step: UNTRACKED_MEMORY_OVER_BOUND_STEP,
+  return { run_id: "descendant-memory-bound", task_id: "MEMORY-BUDGET", step: UNTRACKED_MEMORY_NAMED_STEP,
     pid, start, rss_mib: Math.round(Number(rssKb) / 1024), bound_mib: boundMib, parent_pid: parent,
     parent_name: parentName, program: shownText(program), args: shownText(args.join(" ")) };
 }
