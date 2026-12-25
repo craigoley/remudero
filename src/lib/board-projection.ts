@@ -39,7 +39,7 @@ import { projectionAgesWithTheClock } from "./board.js";
 import { systemClock, type Clock } from "./clock.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
-import { BOARD_RESUME_SAVE_ROWS, readBoardResume, writeBoardResume } from "./board-resume.js";
+import { BOARD_RESUME_SAVE_ROWS, readBoardResume, savedBoardCode, writeBoardResume } from "./board-resume.js";
 import { factAliasReady, runWorkerRow } from "./ledger-projector.js";
 import type { Plan, Task } from "./plan.js";
 import { withWriteTransaction, type ReadModelDb, type ReadModelLease, type ReadModelStatement } from "./read-model-db.js";
@@ -951,6 +951,15 @@ export function withoutBundleNumbers(code: string): string {
   });
 }
 
+/** The code a saved fold may be resumed by: this file's, and that of what is saved with it. */
+const resumableCode = (extra: string): string => sha1(`${boardFoldCode()}\n${withoutBundleNumbers(extra)}`);
+
+/** W1-T18973: whether other code saved the board in `db`, so that the next board here reads every fact again. */
+export function savedBoardIsOld(db: ReadModelDb, extra: string): boolean {
+  const saved = savedBoardCode(db);
+  return saved !== undefined && saved !== resumableCode(extra);
+}
+
 export function createBoardProjection(opts: BoardProjectionOptions): BoardProjection {
   const { db, lease } = opts;
   const clock = opts.clock ?? systemClock;
@@ -1448,7 +1457,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   }
 
   /** W1-T18574: the code this fold may be resumed by; undefined when this projection neither saves nor resumes. */
-  const foldCode = opts.resume && lease && !keepAll ? sha1(`${boardFoldCode()}\n${withoutBundleNumbers(opts.resume.code)}`) : undefined;
+  const foldCode = opts.resume && lease && !keepAll ? resumableCode(opts.resume.code) : undefined;
   let resumeTried = foldCode === undefined;
   let savedThrough = 0;
 

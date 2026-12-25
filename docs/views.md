@@ -301,7 +301,12 @@ answers from memory. Schema: `InboxView` in `openapi/daemon.yaml`.
   and a not-ready `auto`), and the console reads `/v1/status` and `/v1/recent` as before.
 - The worker builds `now` in its heavy view lane, which ends after 10 minutes with no Console read
   (`READ_MODEL_HEAVY_IDLE_MS`), whatever the switches say (W1-T15003). The next read starts it again and is answered
-  from the last body while the board is rebuilt. See "Comparing a view that nobody reads" for its one other wake.
+  from the last body while the board is rebuilt. See "Comparing a view that nobody reads" for its hourly wake.
+- A start of serve is no read (W1-T18973), and neither are the supervisor's smoke requests: the lane waits for the first read.
+  Until then the last committed body answers and says that it was carried across the start. That first read writes
+  `read_model.view_lane_restarted` with `reason: "first read since the start"`.
+- Two things run without a read ten minutes after such a start, when the old generation is gone. One is the first comparison. The
+  other is the rebuild of a board that other code saved, so that no reader waits for it (`reason: "board saved by other code"`).
 
 `data`: `{ instance, board{ counts, spendTodayUsd, taskProjection, tasks[], groups{ running,
 needsYou, blocked, queued } }, prQueue, actions[], recent{ entries[], mergedToday{ count, day } }, health{

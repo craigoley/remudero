@@ -52,7 +52,7 @@ test("a retro whose PR is left to the sweep exits with a hand-off code, and a re
   assert.equal(retroExitAfterPrOpened("green", 2), 4);
   assert.equal(retroExitAfterPrOpened("green", 1), 1);
   assert.equal(retroExitAfterPrOpened("green", 0), 0);
-  assert.deepEqual(RETRO_HANDOFF_EXIT_CODES, { 3: "ci_not_concluded", 4: "review_withheld" });
+  assert.deepEqual(RETRO_HANDOFF_EXIT_CODES, { 3: "ci_not_concluded", 4: "review_withheld", 5: "recycle_yield" });
 });
 
 test("a handed-off retro resolves and names its reason instead of throwing", async () => {
