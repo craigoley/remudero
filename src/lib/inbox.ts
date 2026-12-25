@@ -5092,8 +5092,15 @@ export function draftRefusalReason(row: Record<string, unknown>, again: boolean)
   const reason = String(row.error ?? row.reason ?? "");
   const drafts = row.step === "ratify.approve_refused"
     ? typeof row.duplicate_of === "string" || (row.state === "not_ready" && reason.includes("draft-unclean:"))
-    : row.step === "approve.error" && (/refusing to file /.test(reason) || (again && /plan-PR preflight refused /.test(reason)));
+    : row.step === "approve.error" && (/refusing to file |the draft would land an unminted task id/.test(reason) ||
+      (again && /plan-PR preflight refused /.test(reason)));
   return drafts ? reason.slice(0, 4000) : undefined;
+}
+
+/** Whether an approve stopped before it read the draft: main moved while it started, or a plan repository did not answer.
+ *  Such a failure says nothing about the draft, so it is not a refusal of it. */
+export function approveStoppedBeforeDraft(row: Record<string, unknown>): boolean {
+  return row.step === "approve.error" && /— the base is stale —|^plan destination is unreadable at /.test(String(row.error ?? ""));
 }
 
 /** Injectable filesystem for {@link writeRatificationShards}, testable without a worktree. */
