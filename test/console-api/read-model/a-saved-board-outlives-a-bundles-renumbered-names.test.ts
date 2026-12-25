@@ -39,4 +39,8 @@ test("W1-T18969 criterion 2: a real change of the board's code still changes it"
   assert.equal(same("return row.part1;", "return row.part2;"), false, "a property that ends in a number");
   assert.equal(same("return 0x1f2 + a;", "return 0x1f3 + a;"), false, "a number with letters");
   assert.equal(same("const digest6 = 1;", "const digests6 = 1;"), false, "another name");
+  assert.equal(same("const keep = /^[a-f0-9]{40}$/;", "const keep = /^[a-f1-9]{40}$/;"), false, "a pattern");
+  assert.equal(same("take(sha1(id));", "take(sha2(id));"), false, "a name whose number is the source's own");
+  assert.equal(same("take(sha13(id));", "take(sha14(id));"), true, "control: such a name with a bundle's number after it");
+  assert.equal(same("return `${text}\\u2026`;", "return `${text}\\u2013`;"), false, "an escaped character");
 });

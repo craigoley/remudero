@@ -935,11 +935,20 @@ export function boardFoldCode(): string {
   return sha1(parts.map((part) => (typeof part === "function" ? withoutBundleNumbers(String(part)) : JSON.stringify(part))).join("\n"));
 }
 
+/** Each numbered word, name or not, in the source of a saved board's code. A test holds this list to that source. */
+export const NUMBERED_IN_SOURCE: ReadonlySet<string> = new Set(["T00", "f0", "sha1", "utf8"]);
+/** A name with a number at its end; not a property's name or an escape, which a bundle leaves alone. */
+export const NUMBERED_WORD = /(?<![\w$.\\])([A-Za-z_$][\w$]*?)\d+(?![\w$])/g;
+
 /** W1-T18969: code without the numbers a bundle adds to names that collide across its modules. OBSERVED 2026-12-25: an
  *  unrelated module's new `digest` turned this file's `digest6` into `digest7`, and core's board was read in full again.
- *  A property's name keeps its number, because a bundle never renames one. */
+ *  A number of the source itself is kept, because its word is in {@link NUMBERED_IN_SOURCE}. So this takes back exactly what
+ *  the bundle added, and any change of the source still changes the text. */
 export function withoutBundleNumbers(code: string): string {
-  return code.replace(/(?<![\w$.])([A-Za-z_$][\w$]*?)\d+(?![\w$])/g, "$1");
+  return code.replace(NUMBERED_WORD, (word, name: string) => {
+    for (let end = word.length; end > name.length; end--) if (NUMBERED_IN_SOURCE.has(word.slice(0, end))) return word.slice(0, end);
+    return name;
+  });
 }
 
 export function createBoardProjection(opts: BoardProjectionOptions): BoardProjection {
