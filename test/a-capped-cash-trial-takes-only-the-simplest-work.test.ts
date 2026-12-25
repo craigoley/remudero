@@ -350,6 +350,9 @@ function result(over: Partial<WorkerResult>): WorkerResult {
 async function dispatchDocsTask(sharePercent: number): Promise<SpawnWorkerArgs[]> {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}cash-trial-root-`));
   const planPath = join(root, "tasks.yaml");
+  // A host's live ledger exists before any build starts; the trial refuses paid work when it cannot read its own spend.
+  mkdirSync(join(root, "state"));
+  writeFileSync(join(root, "state", "ledger.ndjson"), "");
   writeFileSync(planPath, [
     "- id: T-CASH-TRIAL",
     "  title: cash trial dispatch probe",

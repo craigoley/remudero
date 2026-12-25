@@ -81,7 +81,6 @@ test("W1-T13347: flow-plan-proof-unrunnable-parked-pr-remedy-fix-on-pr-w1-t12709
   const held = [
     filing(71, { ciFailures: [{ name: GATE, logTail: NO_HEADER }, { name: "typecheck", logTail: "TS2322" }] }),
     filing(72, { ciFailures: [{ name: GATE, logTail: CREDITED }] }),
-    filing(73, { ciFailures: [{ name: "commitlint", logTail: "subject may not be empty" }] }),
   ];
   const prs = [filing(70), ...held];
   const control = fixture();
@@ -120,4 +119,74 @@ test("W1-T13347: flow-plan-proof-unrunnable-parked-pr-remedy-fix-on-pr-w1-t12709
     assert.deepEqual(light.calls, [], `no title/body edit on a ${"dryRun" in over ? "dry run" : "light pass"}`);
   }
   assert.deepEqual([...f.armed, ...refused.armed, ...threw.armed], [], "nothing is armed");
+});
+
+// W1-T13559: #19158 sat red on commitlint alone. Its title is as editable as a body, but only a red author gate reached the repair.
+const TITLE = "commitlint";
+const titleRed = (prNumber: number, over: Partial<OpenPrView> = {}): OpenPrView =>
+  filing(prNumber, { ciFailures: [{ name: TITLE, logTail: "type may not be empty [type-empty]" }], ...over });
+const remedyShape = (rows: Record<string, unknown>[]) => rows.map(r => [r.remedy, r.cause, r.outcome]);
+
+test("W1-T13559 criterion 1: a plan filing red only on commitlint gets one title repair per head", async () => {
+  const control = fixture();
+  await control.pass([titleRed(19158)]);
+  assert.match(String(control.disposed(19158)?.reason), PARKED, "control: with no title/body repair wired the PR is parked");
+
+  const f = fixture(() => ({ repaired: true, reason: "edited title through the PR REST endpoint" }));
+  await f.pass([titleRed(19158)]);
+  assert.deepEqual(f.calls, [[19158, [TITLE]]], "the repair gets exactly the red set");
+  assert.deepEqual(f.repairs().map(r => [r.head_sha, r.check_name, r.outcome]), [[HEAD, TITLE, "repaired"]]);
+  const row = f.disposed(19158)!;
+  assert.deepEqual([row.disposition, row.blocker, row.blocker_owner], ["wait", "plan-proof-unrunnable", "plan-repair"]);
+  assert.match(String(row.reason),
+    /^plan repair \(metadata\): edited title through the PR REST endpoint; awaiting the gate's verdict on the edited title$/);
+  assert.deepEqual([f.remedies(19158), f.asked, f.armed], [[], [], []], "no parked remedy, no question and nothing armed");
+
+  await f.pass([titleRed(19158)]);
+  assert.equal(f.calls.length, 1, "a second pass at the same head calls no repair");
+  assert.match(String(f.disposed(19158)?.reason), PARKED, "a red that outlives its repair takes the earlier route");
+  await f.pass([titleRed(19158, { headSha: NEXT })]);
+  assert.deepEqual(f.calls.at(-1), [19158, [TITLE]], "a new head gets its own repair");
+});
+
+test("W1-T13559 criterion 2: a commitlint red the repair does not take keeps its earlier hold", async () => {
+  const before = fixture();
+  await before.pass([titleRed(80)]);
+  assert.ok(before.remedies(80).length > 0, "control: the parked-pr remedy holds this PR");
+  const answers: [string, () => MetadataRepairResult][] = [
+    ["live PR title already satisfies commitlint", () => ({ repaired: false, notMetadata: true, reason: "live PR title already satisfies commitlint" })],
+    ["live PR title is unavailable", () => ({ repaired: false, reason: "live PR title is unavailable" })],
+    ["PATCH /pulls/80 returned 502", () => { throw new Error("PATCH /pulls/80 returned 502"); }],
+  ];
+  for (const [reason, answer] of answers) {
+    const f = fixture(answer);
+    await f.pass([titleRed(80)]);
+    assert.deepEqual(judged(f.disposed(80)).slice(0, 3), judged(before.disposed(80)).slice(0, 3), `${reason}: the hold stands`);
+    assert.deepEqual(remedyShape(f.remedies(80)), remedyShape(before.remedies(80)), `${reason}: the parked-pr remedy stands`);
+    assert.deepEqual(f.repairs().map(r => [r.outcome, r.reason]), [["refused", reason]]);
+    assert.ok(String(f.disposed(80)?.reason).endsWith(`plan repair (metadata) did not take: ${reason}`));
+    assert.deepEqual(f.armed, []);
+  }
+});
+
+test("W1-T13559 criterion 3: other plan reds, a dry run and a light pass are judged as before", async () => {
+  const held = [
+    titleRed(81, { ciFailures: [{ name: TITLE, logTail: "type-empty" }, { name: "typecheck", logTail: "TS2322" }] }),
+    filing(82, { ciFailures: [{ name: "proof-discrimination", logTail: "stale proof" }] }),
+    filing(83, { ciFailures: [{ name: TITLE, logTail: "type-empty" }, { name: GATE, logTail: CREDITED }] }),
+  ];
+  const control = fixture(), f = fixture(edited);
+  await control.pass(held);
+  await f.pass([titleRed(84), ...held]);
+  assert.deepEqual(f.calls, [[84, [TITLE]]], "control: only the title-only red reaches the repair");
+  for (const pr of held) {
+    assert.deepEqual(judged(f.disposed(pr.prNumber)), judged(control.disposed(pr.prNumber)), `PR ${pr.prNumber} is judged as before`);
+    assert.deepEqual(remedyShape(f.remedies(pr.prNumber)), remedyShape(control.remedies(pr.prNumber)));
+  }
+  for (const over of [{ dryRun: true }, { actionable: () => false }] as Partial<SweepDeps>[]) {
+    const light = fixture(edited, over);
+    await light.pass([titleRed(85)]);
+    assert.deepEqual([light.calls, light.armed], [[], []], `no edit on a ${"dryRun" in over ? "dry run" : "light pass"}`);
+  }
+  assert.deepEqual(f.armed, [], "nothing is armed");
 });
