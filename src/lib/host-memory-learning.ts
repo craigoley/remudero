@@ -341,12 +341,14 @@ function compactStore(text: string): string {
   // Rows inside the per-test reader's tail stay even past that lower mark.
   let total = rows.reduce((sum, row) => row.testFile ? sum : sum + Buffer.byteLength(row.line), 0);
   let newer = 0;
+  let dropping = false; // The first per-test row that doesn't fit drops every older one, so only the oldest go.
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
     const bytes = Buffer.byteLength(row.line);
     if (row.testFile) {
       const keep = total + bytes <= PEAK_COMPACT_BYTES / 2 || newer + bytes <= PEAK_TAIL_BYTES;
-      if (!keep || total + bytes > PEAK_COMPACT_BYTES) {
+      dropping ||= !keep || total + bytes > PEAK_COMPACT_BYTES;
+      if (dropping) {
         row.line = "";
         continue;
       }

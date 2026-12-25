@@ -124,3 +124,19 @@ test("W1-T17795 criterion 3: the per-test reader keeps every sample it saw befor
     full.done();
   }
 });
+
+test("W1-T17795: a trim drops only the oldest per-test rows, also when their lengths differ", () => {
+  // 1,000 names with 12 rows each, so the 128-per-file rule drops nothing. Every second name is long.
+  const name = (i: number): string => `test/m/${i % 2 === 0 ? "long-name-".repeat(60) : "f"}-${i}.test.ts`;
+  const lines = rows(12_000, (i) => testRow(i, name(i % 1_000)));
+  const full = store(lines);
+  try {
+    full.record();
+    assert.equal(full.rewrites(), 1);
+    const kept = linesOf(full.path).slice(0, -1);
+    assert.ok(kept.length > 100 && kept.length < lines.length, "the trim dropped some rows and kept some");
+    assert.deepEqual(kept, lines.slice(-kept.length), "what is left is the newest rows, without a gap");
+  } finally {
+    full.done();
+  }
+});
