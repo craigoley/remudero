@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  harnessCommitForShellLessWorker,
-  retroPrompt,
-} from "#src/run-task.js";
+import { harnessCommitForShellLessWorker } from "#src/run-task.js";
+import { retroPrompt } from "#src/lib/retro-prompt.js";
 import {
   cashCanServeToolSurface,
   cashDivertToolsForLane,
