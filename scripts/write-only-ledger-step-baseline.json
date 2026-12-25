@@ -1415,6 +1415,7 @@
     "dispatch.refill_read": "Observability for W1-T14893: whether each lane refill reused the published tick read or read afresh, and why; no decision reads it.",
     "dispatch.selection_timing": "Observability for W1-T13286: per-probe selection timing that an operator reads to pick the next speed fix; no decision reads it (invariant measuring-changes-no-decision).",
     "dispatch.task_record": "W1-T16182: records whether an implement dispatch delivered a resolved task record and how it was delivered, so record-less runs are countable; the worker input is the decision surface and nothing reads this ledger receipt.",
+    "escalation.auto_resolve_failed": "The sweep's history index reads this durable failure receipt in the writer file and excludes the issue from later re-judging; no other source file needs the raw row.",
     "escalation.not_filed": "W1-T14998: a host with no private escalation repository records that the escalation was not filed; the operator reads the ledger, and nothing re-reads the row.",
     "feedback.landing_review.left_to_sweep": "W1-T17088: one row per pull request and main commit when the daemon, on code behind main, leaves a landing review to the sweep; the sweep finds the pull request itself and nothing decides on this row.",
     "fleet_lane.refusal_returned": "W1-T18636: one row per refused draft the fleet lane put back on its proposal for a new draft; the proposal itself carries the refusal and the draft rung reads that, so an operator counts these rows and no code decides on them.",
