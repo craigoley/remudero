@@ -27,7 +27,7 @@ import { readFileSync } from "node:fs";
 import { constants as perfConstants, performance, PerformanceObserver } from "node:perf_hooks";
 import { GCProfiler, getHeapCodeStatistics, getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import { systemClock, type Clock } from "./clock.js";
-import type { keptLedgerReads, KeptRead } from "./kept-reads.js";
+import { keptReadOf, type keptLedgerReads, type KeptRead } from "./kept-reads.js";
 import type { LedgerMemoHolderReading } from "./ledger-union.js";
 import type { HolderReading } from "./serve-memory.js";
 import { installSourceMapCount, sourceMapsParsed, type SourceMapsParsedReading } from "./source-map-count.js";
@@ -226,15 +226,16 @@ type PlanLike = { tasks?: readonly unknown[] };
  * and one in the published tick read, and a PlanBlobCache reload shares task objects with the plan before it. So the
  * holder counts DISTINCT plan objects (the refs it is given now, plus every plan it was shown that is still alive) and
  * sizes DISTINCT task objects among them: a shared task is counted once, a structured clone's tasks are not shared.
- * W1-T18932: with `reads`, a plan any reader in this process loaded and that is still alive counts too. A part
- * `read_by:<caller>` is the tasks of the plans that function asked for: a lead to who keeps them, not proof.
+ * W1-T18932: with `reads`, a plan any reader in this process loaded and that is still alive counts too. Its tasks are
+ * not at hand, so a plan known only that way counts whole, even where it shares tasks. A part `read_by:<caller>` is the
+ * tasks of the plans that function asked for: a lead to who keeps them, not proof.
  */
-export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; reads?: () => readonly Pick<KeptRead, "caller" | "target">[]; table?: Readonly<Record<string, CensusCalibration>> }): {
+export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; reads?: () => readonly KeptRead[]; table?: Readonly<Record<string, CensusCalibration>> }): {
   observe(plan: unknown): void;
   holder(): DaemonMemoryHolder;
 } {
   let tracked: Array<WeakRef<object>> = [];
-  const alive = (): { plans: object[]; pinned: number; readBy: Map<string, object[]> } => {
+  const alive = (): { plans: object[]; pinned: number } => {
     const plans = new Set<object>();
     for (const ref of opts.refs()) if (typeof ref === "object" && ref !== null) plans.add(ref);
     const pinned = plans.size;
@@ -243,12 +244,7 @@ export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; reads
       if (plan !== undefined) plans.add(plan);
       return plan !== undefined;
     });
-    const readBy = new Map<string, object[]>();
-    for (const { caller, target } of opts.reads?.() ?? []) {
-      plans.add(target);
-      readBy.set(caller, [...readBy.get(caller) ?? [], target]);
-    }
-    return { plans: [...plans], pinned, readBy };
+    return { plans: [...plans], pinned };
   };
   const distinctTasks = (plans: readonly object[]): Set<unknown> => {
     const tasks = new Set<unknown>();
@@ -265,11 +261,19 @@ export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; reads
       name: "plan-copies",
       kind: "plan-copies",
       size: () => {
-        const { plans, pinned, readBy } = alive();
-        const tasks = distinctTasks(plans).size;
+        const { plans, pinned } = alive();
+        const known = new Set(plans.map(keptReadOf));
+        const callers: Record<string, number> = {};
+        let entries = plans.length;
+        let tasks = distinctTasks(plans).size;
+        for (const read of opts.reads?.() ?? []) {
+          callers[`read_by:${read.caller}`] = (callers[`read_by:${read.caller}`] ?? 0) + read.entries;
+          if (known.has(read)) continue;
+          entries++;
+          tasks += read.entries;
+        }
         const estimate = censusEstimate("plan.task", tasks, opts.table);
-        const callers = Object.fromEntries([...readBy].map(([caller, read]) => [`read_by:${caller}`, distinctTasks(read).size]));
-        return estimate && { ...estimate, entries: plans.length, parts: { pinned, tracked: plans.length - pinned, distinct_tasks: tasks, ...callers } };
+        return estimate && { ...estimate, entries, parts: { pinned, tracked: entries - pinned, distinct_tasks: tasks, ...callers } };
       },
       walk: () => {
         const { plans } = alive();

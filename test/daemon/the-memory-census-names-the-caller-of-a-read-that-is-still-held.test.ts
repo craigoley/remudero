@@ -103,6 +103,11 @@ test("W1-T18932: a plan a waiting function still holds is counted with the plan 
   assert.equal(size?.entries, 2);
   assert.equal(size?.parts?.distinct_tasks, 6, "each load hands out its own tasks");
   assert.equal(size?.parts?.["read_by:waitsBesideItsPlan"], 6);
+  // Not async, so this test keeps nothing of it.
+  const besideAKnownPlan = (known: object) =>
+    createPlanCopyBook({ refs: () => [known], reads: () => keptReads("plan-read") }).holder().size?.();
+  const both = besideAKnownPlan(loadPlan(plan));
+  assert.deepEqual([both?.entries, both?.parts?.pinned, both?.parts?.distinct_tasks], [3, 1, 9], "a plan the daemon names itself counts once");
   release();
   assert.deepEqual(await Promise.all(waiting), [3, 3]);
   waiting.length = 0;
@@ -131,13 +136,13 @@ test("W1-T18932: a caller is the first named function outside the shared readers
     loadDaemonPlan: () => loadDaemonPlan(plan, () => {}, () => ""),
   };
   for (const [loader, load] of Object.entries(loaders)) {
-    const before = new Set(keptReads("plan-read").map((read) => read.target));
+    const before = new Set(keptReads("plan-read"));
     function asksForThePlan(): object {
       const got = load();
       return got;
     }
     const held = asksForThePlan();
-    const callers = keptReads("plan-read").filter((read) => !before.has(read.target)).map((read) => read.caller);
+    const callers = keptReads("plan-read").filter((read) => !before.has(read)).map((read) => read.caller);
     assert.ok(held);
     assert.deepEqual([...new Set(callers)], ["asksForThePlan"], `${loader} is a reader, not the caller`);
   }

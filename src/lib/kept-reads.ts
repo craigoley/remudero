@@ -5,9 +5,13 @@
  * in memory for that wait. Two such leaks came through shared readers that no holder on the `daemon.memory` row named:
  * the live ledger's readers (W1-T18813) and the plan loader (W1-T18904). Each shared reader now enters its result here.
  *
- * A NAME HERE IS A LEAD, NOT PROOF OF WHO KEEPS THE ROWS. The book holds one weak reference per read, never per row. A
+ * A NAME HERE IS A LEAD, NOT PROOF OF WHO KEEPS THE ROWS. The book holds one small entry per read, never per row. A
  * read that is still alive is named by its reader's CALLER; whoever that caller handed the result to may be the one
  * that keeps it. Nothing reads this book to decide anything.
+ *
+ * NO WEAK REFERENCE TO A READ ITSELF. Making one keeps its target until the running job ends, so a loop that reads the
+ * ledger twenty times in one turn would hold twenty copies of it. The entry hangs on the read instead (a WeakMap), and
+ * the book refers weakly to the entry, which dies with the read.
  *
  * A LEAF: plan.ts and operator-release.ts import it, so it imports no reader. ledger-union.ts, which the host supervisor
  * bundles, does not import it; the daemon hands it this book at boot (`bookRecordReadsWith`).
@@ -17,11 +21,11 @@ import { rawCallSites } from "./raw-call-sites.js";
 export type KeptReadKind = "live-read" | "record-read" | "plan-read";
 /** What a read kept when it returned: entries, and bytes of ledger text where the reader knew them. */
 export interface KeptReadSize { entries: number; bytes: number }
-export interface KeptRead extends KeptReadSize { kind: KeptReadKind; caller: string; target: object }
+export interface KeptRead extends KeptReadSize { readonly kind: KeptReadKind; readonly caller: string }
 
-type Entry = KeptReadSize & { kind: KeptReadKind; caller: string; ref: WeakRef<object> };
-const book = new Set<Entry>();
-const collected = new FinalizationRegistry<Entry>((entry) => void book.delete(entry));
+const entryOf = new WeakMap<object, KeptRead>();
+const book = new Set<WeakRef<KeptRead>>();
+const collected = new FinalizationRegistry<WeakRef<KeptRead>>((ref) => void book.delete(ref));
 
 /** Frames read for a caller's name. The deepest reader chain today is five frames. */
 const CALLER_FRAMES = 16;
@@ -65,22 +69,26 @@ export function readCaller(frames: readonly Frame[]): string {
 /** Enters `target`, what a shared reader is about to return, and answers it. */
 export function enterKeptRead<T extends object>(kind: KeptReadKind, target: T, size: KeptReadSize): T {
   if (size.entries === 0) return target;
-  const caller = readCaller(rawCallSites(CALLER_FRAMES).slice(1));
-  const entry: Entry = { kind, caller, ref: new WeakRef(target), entries: size.entries, bytes: size.bytes };
-  book.add(entry);
-  collected.register(target, entry);
+  const entry = { kind, caller: readCaller(rawCallSites(CALLER_FRAMES).slice(1)), entries: size.entries, bytes: size.bytes };
+  const ref = new WeakRef<KeptRead>(entry);
+  entryOf.set(target, entry);
+  book.add(ref);
+  collected.register(target, ref);
   return target;
 }
 
 /** Every read of `kind` still in memory. */
 export function keptReads(kind: KeptReadKind): KeptRead[] {
   const alive: KeptRead[] = [];
-  for (const { ref, ...entry } of book) {
-    const target = entry.kind === kind ? ref.deref() : undefined;
-    if (target !== undefined) alive.push({ ...entry, target });
+  for (const ref of book) {
+    const entry = ref.deref();
+    if (entry?.kind === kind) alive.push(entry);
   }
   return alive;
 }
+
+/** The entry of `target`, when a shared reader handed it out. */
+export const keptReadOf = (target: object): KeptRead | undefined => entryOf.get(target);
 
 /** The ledger reads still in memory, summed per kind and caller. */
 export function keptLedgerReads(): Array<KeptReadSize & { name: string; kind: KeptReadKind; instances: number }> {
