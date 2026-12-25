@@ -33397,7 +33397,22 @@ async function runSweepPinned(
       // W1-T13361: the remedy's row records this head's body and red checks, so a fix-on-pr that dispatches nothing is not
       // taken again while they stand; with no remedy left one needs-human issue is opened. A pass that may not escalate
       // (a light pass) records and compares too, and leaves the issue to a full pass.
-      const observed = observeParkedPr(pr, facts.redChecks, disposition, deps, readOpenEscalations);
+      // A person's filing gets its blocker's learned deadline for their own push before anyone is asked; unlearned is no wait.
+      const observed: ParkedPrObserved = { ...observeParkedPr(pr, facts.redChecks, disposition, deps, readOpenEscalations),
+        authorWait: { ms: Math.min(sloContext.deadlineMs ?? 0, HELD_ESCALATION_SLO_MS), writtenByPerson: async () => {
+          if (!deps.readPlanRepairFacts) return false;
+          try {
+            // A pass that read only the gate's hand-off log for this filing kept facts that name no author.
+            const cached = planRoundFacts.get(pr.prNumber);
+            const read = cached?.authorLogin !== undefined ? cached : { ...cached, ...await deps.readPlanRepairFacts(pr) };
+            planRoundFacts.set(pr.prNumber, read);
+            return read.authorLogin !== undefined && !isFleetAppAuthor(read.authorLogin);
+          } catch (error) {
+            // An unread author gets no wait: the issue is opened now, as before.
+            log(`${PLAN_REPAIR_STEP}.read_error`, { pr_number: pr.prNumber, head_sha: pr.headSha, error: String(error) });
+            return false;
+          }
+        } } };
       const parked = repeatsDesignRound ? undefined : await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
         cause, text: reason, append: (row) => appendLine(deps.ledgerPath, row), observed, ...parkedPrLiveHead(deps, pr) });
       if (parked !== undefined) parkedBlockerByPr.set(pr.prNumber, parked.blocker);
@@ -39345,6 +39360,16 @@ function nameLightPassWaits(deps: SweepDeps, prNumber: number, note: LightPassPr
 const unadoptedPostedReviews = new Map<string, { reading: string; headSha: string; reasons: Set<string> }>();
 const postedReviewReading = (pr: OpenPrView): string => [pr.headSha, pr.reviewInputDigest, pr.reviewState, pr.lastActivityAt].join("|");
 
+/** W1-T18344: what rows that landed during the evidence read leave this pass to do. A verdict settles the input and a
+ *  claim is another review's to finish; a cannot-evaluate hold judged nothing, so the head keeps its review (undefined). */
+function arrivedReviewRowStandDown(arrived: ReadonlyArray<Record<string, unknown>>): string | undefined {
+  const held = (row: Record<string, unknown>) => (row.decision_verdict as ReviewVerdict | undefined)?.cannotEvaluate === true;
+  const verdict = arrived.findLast((row) => !held(row) && reviewPostOutcome(row) === "delivered");
+  if (verdict !== undefined) return `the exact-input ${verdict.state} verdict was recorded during the evidence read`;
+  const newest = arrived.at(-1)!;
+  return held(newest) ? undefined : `review run ${newest.run_id} claimed this exact input during the evidence read`;
+}
+
 /** W1-T12159, W1-T17913: records the verdict already posted on GitHub for this exact head and input, which runs no
  *  reviewer. Returns what it did, or undefined when the head still needs the fleet's own review. */
 async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostGap: boolean, deps: SweepDeps,
@@ -39362,7 +39387,8 @@ async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostG
     let rejection: string | undefined;
     const record = await deps.readReviewEvidenceRecord(pr, undefined, (reason) => { rejection = reason; });
     // Check for a local verdict before appending: a review may have settled during the GitHub read.
-    if (postedRowsForInput(pr, readLedger()).length > 0) return "a review row for the exact input arrived during the evidence read";
+    const arrived = postedRowsForInput(pr, readLedger());
+    if (arrived.length > 0) return arrivedReviewRowStandDown(arrived);
     if (record === undefined) {
       const known = unadoptedPostedReviews.get(memoryKey);
       const reasons = known?.headSha === pr.headSha ? known.reasons : new Set<string>();
@@ -43414,7 +43440,16 @@ export function createEscalationTriageHistoryReader(
     return buf;
   };
   const union = createIncrementalLedgerUnion({ ...identity, rawPattern, strictFileIdentity: slice.strictFileIdentity,
-    verifyRotationContents: slice.verifyCurrentRotationContents }, { ...fsDeps,
+    verifyRotationContents: slice.verifyCurrentRotationContents,
+    // The next pass then loads every rotation off the loop again, rather than leaving the union to read them on it.
+    onForget: () => {
+      loaded = new Map();
+      kept.clear();
+      snapshotKeys.clear();
+      const spent = loadMs;
+      loadMs = 0;
+      return spent;
+    } }, { ...fsDeps,
     readFileSync: (path) => counted(path, () => fsDeps.readFileSync(path)),
     readRangeSync: (path, start, end) => counted(path, () => (fsDeps.readRangeSync ?? realLedgerFs.readRangeSync)(path, start, end)),
   });
@@ -43424,6 +43459,7 @@ export function createEscalationTriageHistoryReader(
   const pattern = rawPattern ?? new RegExp(steps.map((step) => step.replaceAll(".", "\\.")).join("|"));
   const statKey = (path: string): string => rotationStatKey(stat(path), slice.strictFileIdentity);
   let loaded = new Map<string, string>();
+  let loadMs = 0;
   const kept = new Map<string, TriageSliceRotationRead>();
   const snapshotKeys = new Map<string, ReadonlyMap<string, string>>();
   const snapshotPath = (stateDir: string): string => join(stateDir, "cache", "rotation-slices",
@@ -43590,6 +43626,8 @@ export function createEscalationTriageHistoryReader(
           if (slice.sharedSnapshot) kept.set(entry.path, { key, read });
         } else if (io.parseAll) strictUnread.add(entry.path);
       }
+      // The union holds these rows from here on, so the memo lets go of them and its time counts as the union's.
+      loadMs += memo.forget() ?? 0;
     }
     for (const path of strictUnread) if (!stats.has(path)) strictUnread.delete(path);
     loaded = stats;

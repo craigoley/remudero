@@ -3,6 +3,7 @@ import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, wri
 import { join, posix } from "node:path";
 import { isMap, isSeq, parseDocument, Scalar, stringify } from "yaml";
 
+import { fixedClock } from "./clock.js";
 import { stallLadderSpent, stallRemedyRows } from "./fix-progress-judge.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
@@ -521,6 +522,11 @@ export interface ParkedPrObserved {
   escalate?: (text: string, remediesTried?: ReadonlyArray<{ remedy: string; count: number }>) => void | Promise<void>;
   /** True when an open needs-human issue already names this pull request and head. */
   issueOpen(): boolean | Promise<boolean>;
+  /**
+   * How long the issue on a red plan filing waits for its author's own next push, counted from this head's first remedy
+   * row, and only when `writtenByPerson` answers true: nobody is about to push to a filing the fleet wrote.
+   */
+  authorWait?: { ms: number; writtenByPerson(): Promise<boolean> };
 }
 
 /**
@@ -1252,6 +1258,15 @@ async function askPerson(pr: ParkedPrSubject, facts: ParkedPrFacts, ledger: read
   if (ledger.some(r => r.step === PARKED_PR_REMEDY_STEP && r.pr_number === pr.prNumber && r.needs_human === true &&
       r.head_sha === pr.headSha && r.body_digest === observed.bodyDigest)) {
     return { ...answer, reason: `${held}; one needs-human issue was opened for this head and body` };
+  }
+  if (ctx.cause === "plan-gate" && observed.authorWait !== undefined) {
+    const redSince = ledger.find(r => r.step === PARKED_PR_REMEDY_STEP && r.pr_number === pr.prNumber && r.cause === ctx.cause &&
+      r.head_sha === pr.headSha && r.outcome === "taken")?.ts;
+    const askAtMs = Date.parse(String(redSince)) + observed.authorWait.ms;
+    if (Date.parse(ctx.nowIso) < askAtMs && await observed.authorWait.writtenByPerson()) {
+      return { ...answer, reason: `${held}; a person or their session wrote this filing, so the needs-human issue waits until ` +
+        `${fixedClock(askAtMs).iso()} for their own push` };
+    }
   }
   const escalate = observed.escalate;
   if (escalate === undefined) return { ...answer, reason: `${held}; the needs-human issue waits for a pass that may escalate` };
