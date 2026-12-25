@@ -14,7 +14,7 @@ import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
-import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
+import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "./task-linter.js";
 import { bestNearDuplicate, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
@@ -1403,6 +1403,7 @@ export function blockingLintMessages(
       baseTask ? lintTask(baseTask).violations : undefined,
       baseTask === undefined,
     );
+    if (baseTask === undefined) violations.push(...planGateProofViolations(task)); // W1-T18828
     for (const v of violations) out.push(`${task.id}: [${v.check}] ${v.message}`);
   }
   return out;
@@ -3011,6 +3012,7 @@ export function lintDraftedFragment(
     violations.push(...draftMissingPathViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
     violations.push(...draftCallSiteAbsentViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
     violations.push(...filingBlockers(lintTask(task, draftSizingOptions(opts, task)).violations, undefined, true));
+    violations.push(...planGateProofViolations(task)); // W1-T18828
     violations.push(...draftPlaceholderViolations(task, pathExists));
     violations.push(...draftAbsenceProofViolations(task));
     violations.push(...draftResolvingProofViolations(task, baseTestTitles));
@@ -5163,7 +5165,7 @@ export function relintRatificationFragment(fragmentYaml: string, proposalId: str
   const violations: DraftLintViolation[] = [];
   try {
     for (const task of parseTasksFromYaml(repaired.fragmentYaml, `approve ${proposalId}`)) {
-      violations.push(...filingBlockers(lintTask(task, draftSizingOptions(draftFilingLintOptions(facts), task)).violations, undefined, true));
+      violations.push(...filingBlockers(lintTask(task, draftSizingOptions(draftFilingLintOptions(facts), task)).violations, undefined, true), ...planGateProofViolations(task));
     }
   } catch (error) {
     return { ok: false, reason: `draft-parse: ${String((error as Error)?.message ?? error)}` };

@@ -348,7 +348,7 @@ test("W1-T10355 criterion 2: a checkout git cannot read proposes nothing and run
 });
 
 test("W1-T10355 criterion 2: a daemon build's stale proof names its one replacement, never in a pr body or the branch", async (t) => {
-  const plan = planFor("grep: seed in README.md", ["README.md", DECLARED]);
+  const plan = planFor("grep: change in README.md", ["README.md", DECLARED]);
   const build = await daemonBuild(t, plan, { "README.md": "seed\n" },
     { "README.md": "seed\nchange\n", [DECLARED]: `test(${JSON.stringify(NEW_TITLE)}, () => {});\n` },
     async (proof) => proof === `unit test: ${NEW_TITLE}` ? { status: 0, stdout: "verdict:    pass" } : { status: 5, stdout: STALE_OUTPUT });
