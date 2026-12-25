@@ -455,6 +455,7 @@ export function* readPatchIdEquivalenceSteps(
       if (complete) equivalent.set(name, landed);
       if (!landed) next[name] = { tip, main, files: [...new Set(files)], complete };
     } catch (err) {
+      // The caller records it. No answer is set, so the head reads as unknown and is compared again next time.
       reportUnknown(name, String(err));
     }
   }
