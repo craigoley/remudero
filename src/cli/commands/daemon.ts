@@ -370,6 +370,32 @@ export function daemonApprovalJobPump(input: {
     approve: (proposalId) => input.gateway.approve(proposalId) }, input.intervalMs);
 }
 
+type CashProbeError = { code?: string; param?: string; message?: string };
+type CashProbePayload = CashProbeError & { error?: CashProbeError | string; detail?: string };
+
+/** W1-T15769: the three body shapes the empty-messages probe meets: `{error:{...}}`, `{error:"text"}` and the flat
+ *  `{message,code,param}` an open-weight serving layer returns. A field of the wrong type reads as absent. */
+function cashProbeError(payload: CashProbePayload | null | undefined): CashProbeError | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const text = (v: unknown) => (typeof v === "string" ? v : undefined);
+  const source = payload.error && typeof payload.error === "object" ? payload.error : payload;
+  const message = text(source.message) ?? text(payload.detail) ?? text(payload.error);
+  const code = text(source.code);
+  const param = text(source.param);
+  return code === undefined && param === undefined && message === undefined ? undefined : { code, param, message };
+}
+
+/** W1-T15769: a reply that proves the deployment exists and failed only on the empty request: a 400 that names the
+ *  request's messages, input or empty content, or the 404 `api_not_supported` a deployment answers on a route it does
+ *  not serve. DeploymentNotFound, any other status and any other 400 stay unread. */
+export function cashProbeReplyReadsReachable(reply: { status: number; error?: CashProbeError }): boolean {
+  const error = reply.error;
+  if (reply.status === 404) return error?.code === "api_not_supported";
+  if (reply.status !== 400) return false;
+  return error?.code === "OperationNotSupported" || error?.param === "messages" || error?.param === "input" ||
+    /messages|\binput\b|empty (?:request )?content|content (?:is |must be )?(?:empty|required)/i.test(error?.message ?? "");
+}
+
 /** W1-T16315: a deployment reads reachable, absent, unreadable or TIMED OUT. Only a probe that failed with the shared
  *  startup signal already aborted timed out. */
 async function reachableCashDeployments(config: Config, priorDeployments: string[] = []): Promise<{
@@ -398,8 +424,8 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
     if (response.status !== 400 && response.status !== 404) {
       throw new Error(`deployment check returned HTTP ${response.status}`);
     }
-    const payload = await response.json() as { error?: { code?: string; param?: string; message?: string } };
-    return { status: response.status, error: payload.error };
+    const payload = await response.json() as CashProbePayload;
+    return { status: response.status, error: cashProbeError(payload) };
   };
   await Promise.all(candidates.map(async (name) => {
     const target = cashDeploymentTarget(config, name);
@@ -423,8 +449,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
         confirmedAbsentDeployments.add(name);
         return;
       }
-      if (reply.status === 400 && (reply.error?.code === "OperationNotSupported" ||
-        reply.error?.param === "messages" || /messages/i.test(reply.error?.message ?? ""))) {
+      if (cashProbeReplyReadsReachable(reply)) {
         deployments.push(name);
         return;
       }
