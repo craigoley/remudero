@@ -350,16 +350,15 @@ export const SOURCE_CHANGED_RERUNS = 2;
  * trailing window). The script's message asks for a rerun, so the build is rerun in a fresh temporary directory; any
  * other failure, and a tree that keeps moving, still reaches the caller and is ledgered as store_build_failed.
  */
-async function buildRerunningMovedSource(
+function buildRerunningMovedSource(
   script: string, run: RunBuildScript, validator: BuildScript, treeRoot: string, hash: string, stored: string, storeRoot: string, elapsedMs: () => number,
+  rerun = 0,
 ): Promise<StoreBuildResult> {
-  for (let rerun = 0; ; rerun++) {
-    try {
-      return await buildAndPublish(script, run, validator, treeRoot, hash, stored, storeRoot, elapsedMs);
-    } catch (err) {
-      if (rerun >= SOURCE_CHANGED_RERUNS || !String((err as Error)?.message ?? err).includes(SOURCE_CHANGED_DURING_BUILD)) throw err;
-    }
-  }
+  return buildAndPublish(script, run, validator, treeRoot, hash, stored, storeRoot, elapsedMs).catch((err: unknown) => {
+    const moved = String((err as Error)?.message ?? err).includes(SOURCE_CHANGED_DURING_BUILD);
+    if (!moved || rerun >= SOURCE_CHANGED_RERUNS) throw err;
+    return buildRerunningMovedSource(script, run, validator, treeRoot, hash, stored, storeRoot, elapsedMs, rerun + 1);
+  });
 }
 
 async function buildAndPublish(
