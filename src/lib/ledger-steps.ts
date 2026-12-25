@@ -155,9 +155,9 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "model_trial.review_pair",
-    meaning: "paired: after a live review posted at a head, both models of a registered trial reviewed that head as shadows that published nothing; the row names the trial, the live verdict and its criteria, the order, and each model's verdict, criteria, cost and attempt id (a null verdict carries its reason). skipped: Claude's measured subscription headroom did not admit the reviews. unread: the registration or the ledger could not be read. The trial's daily result scores the paired rows once the pull request's later history is known.",
+    meaning: "paired: after a live review posted at a head, both models of a registered trial reviewed that head as shadows that published nothing; the row names the trial, the live verdict and its criteria, the order, and each model's verdict, criteria, cost and attempt id (a null verdict carries its reason), and waited_ms, how long the pair waited in all. waiting: the pair waits because a green pull request waits for its review; written once, when its first wait starts, so one without a later row was lost to a restart. skipped: Claude's measured subscription headroom did not admit the reviews. unread: the registration or the ledger could not be read. The trial's daily result scores the paired rows once the pull request's later history is known.",
     writer: ["pairTrialReviews", "reviewTrialHook"],
-    outcomes: ["paired", "skipped", "unread"],
+    outcomes: ["paired", "waiting", "skipped", "unread"],
   },
   {
     step: "model_trial.build_pair",
