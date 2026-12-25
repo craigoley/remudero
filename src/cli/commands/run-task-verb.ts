@@ -4,7 +4,7 @@ import type { PlanLintOutcome } from "../../lib/review.js";
 import type { QuarantinedTask } from "../../lib/plan.js";
 import { type FixProgressJudge, type FixProgressVerdict } from "../../lib/fix-progress-judge.js";
 import { type BranchUpdateRecorder } from "../../lib/branch-update.js";
-import { retryWhileLockBusy } from "../../lib/lock-busy-retry.js";
+import { waitOutLockHolders } from "../../lib/lock-busy-retry.js";
 import { retryPollRead } from "../../lib/poll-read-retry.js";
 import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
@@ -73,7 +73,7 @@ import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
 import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { findTaskShard, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
-import { appendLedger } from "../../lib/ledger.js";
+import { appendLedger, TASK_RECORD_ABSENT_STEP } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
 import { cashTrialEligible, cashTrialModelFor, cashTrialModels, cashTrialPolicy, cashTrialSpawnFields, decideCashTrial, readCashTrialReadiness } from "../../lib/cash-trial.js";
@@ -5924,11 +5924,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T4193 below. A refusal here is that same deferral, raised before a worktree exists.
   let checkoutRefresh: ManagedCheckoutRefresh;
   try {
-    checkoutRefresh = await retryWhileLockBusy(
+    checkoutRefresh = await waitOutLockHolders(
       () => refreshManagedCheckout(repoDir, join(config.root, "state", `managed-checkout-${task.repo}.lock`), log, opts.managedCheckoutInstall, (failure) => {
         void tryEscalate(managedCheckoutInstallEscalation(failure, task.id, runId), { issues: opts.prOpenRefusalIssues ?? ghIssueGateway(owner, task.repo), ledgerPath, runId });
       }),
       isManagedCheckoutLockBusy,
+      (error) => (error as ManagedCheckoutRefreshRefusedError).reason,
       { log },
     );
   } catch (e) {
@@ -6335,7 +6336,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T2632: reuse the recon path so implement can locate the task even when OBSERVED is empty.
     // W1-T2241/W1-T2512: the four recon outcomes are exclusive. Masking prevents the other three producers.
     if (!opsTaskContract && recordPath === undefined) {
-      log("task_record.absent", {
+      log(TASK_RECORD_ABSENT_STEP, {
         task_id: taskId,
         resolver: workerRecordPath === undefined ? "taskRecordPath" : "workerVisibleRecordPath",
       });

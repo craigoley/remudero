@@ -36,6 +36,7 @@
 // invocation creates/removes exactly the dirs it should" without this module's
 // own fixtures — can actually observe create/remove calls instead of the mock
 // setup itself throwing.
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -62,8 +63,9 @@ const LINUX_O_PATH = 0o10000000;
  * open in removeOwnedTree fails EACCES). INVARIANT no-link-followed: the mode change reaches the folder found at
  * `path`, never the target of a link put in its place. Linux takes an O_PATH | O_NOFOLLOW | O_DIRECTORY descriptor
  * and changes the mode through /proc/self/fd. Elsewhere `cause` is rethrown and the folder is reported: Node has no
- * fchmodat, its lchmodSync opens O_WRONLY (EISDIR on a folder), and a spawn here would block serve. Returns false when a
- * link or non-folder is found there (left alone); rethrows `cause` where neither way exists.
+ * fchmodat, its lchmodSync opens O_WRONLY (EISDIR on a folder), and a spawn here would block serve; on macOS a caller
+ * that can await goes on to {@link removeOwnedTreeOnMac}. Returns false when a link or non-folder is found there
+ * (left alone).
  */
 function makeUnreadableFolderWritable(path: string, cause: unknown): boolean {
   if (process.platform === "linux") {
@@ -87,17 +89,20 @@ function makeUnreadableFolderWritable(path: string, cause: unknown): boolean {
   throw cause;
 }
 
-export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason: string } {
-  const failureReason = (error: unknown): string => {
-    const err = error as NodeJS.ErrnoException;
-    return `${dir}: ${err?.code || "UNKNOWN"}: ${err?.message ?? String(error)}`.replace(/[\r\n]+/g, " ");
-  };
+type OwnedTreeRemoval = { ok: true } | { ok: false; reason: string };
+
+function failureReason(dir: string, error: unknown): string {
+  const err = error as NodeJS.ErrnoException;
+  return `${dir}: ${err?.code || "UNKNOWN"}: ${err?.message ?? String(error)}`.replace(/[\r\n]+/g, " ");
+}
+
+export function removeOwnedTree(dir: string): OwnedTreeRemoval {
   try {
     fs.rmSync(dir, { recursive: true, force: true });
     return { ok: true };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EACCES" && code !== "EPERM" && code !== "ENOTEMPTY") return { ok: false, reason: failureReason(error) };
+    if (code !== "EACCES" && code !== "EPERM" && code !== "ENOTEMPTY") return { ok: false, reason: failureReason(dir, error) };
   }
   try {
     const makeWritable = (path: string): void => {
@@ -123,7 +128,37 @@ export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason
     fs.rmSync(dir, { recursive: true, force: true });
     return { ok: true };
   } catch (error) {
-    return { ok: false, reason: failureReason(error) };
+    return { ok: false, reason: failureReason(dir, error) };
+  }
+}
+
+/**
+ * W1-T17603 — give each folder under `path` that lacks its owner's rwx that access, spawning /bin/chmod asynchronously so
+ * no serve request or daemon tick waits on it. INVARIANT no-link-followed: only what lstat finds to be a folder is
+ * changed, -h keeps a link put there since from reaching its target, and such a link is not walked into afterwards.
+ * `--` precedes the mode because BSD getopt stops at the mode and would read a later `--` as a file name.
+ */
+async function makeOwnedFoldersWritableOnMac(path: string): Promise<void> {
+  let st = await fs.promises.lstat(path);
+  if (!st.isDirectory()) return;
+  if ((st.mode & 0o700) !== 0o700) {
+    await new Promise<void>((done, fail) => {
+      childProcess.execFile("/bin/chmod", ["-h", "--", "u+rwx", path], (error) => (error ? fail(error) : done()));
+    });
+    st = await fs.promises.lstat(path);
+    if (!st.isDirectory()) return;
+  }
+  for (const name of await fs.promises.readdir(path)) await makeOwnedFoldersWritableOnMac(join(path, name));
+}
+
+/** The awaited macOS removal of a tree an earlier removal could not take. Never rejects. */
+async function removeOwnedTreeOnMac(dir: string, rm: typeof fs.promises.rm = fs.promises.rm): Promise<OwnedTreeRemoval> {
+  try {
+    await makeOwnedFoldersWritableOnMac(dir);
+    await rm(dir, { recursive: true, force: true });
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: failureReason(dir, error) };
   }
 }
 
@@ -141,9 +176,10 @@ export async function withTempDir<T>(kind: string, fn: (dir: string) => T | Prom
   try {
     return await fn(dir);
   } finally {
-    // Cleanup never replaces the result: removeOwnedTree never throws, and a dir it cannot remove
+    // Cleanup never replaces the result: neither removal throws, and a dir they cannot remove
     // is reported once and left for sweepStaleTempDirs rather than masking fn's value or error.
-    const removal = removeOwnedTree(dir);
+    let removal = removeOwnedTree(dir);
+    if (!removal.ok && process.platform === "darwin") removal = await removeOwnedTreeOnMac(dir);
     if (!removal.ok) process.emitWarning(`withTempDir kept its temp dir for sweepStaleTempDirs: ${removal.reason}`);
   }
 }
@@ -301,6 +337,7 @@ export function sweepStaleTempDirs(opts: TempSweepOpts = {}): TempSweepSummary {
  * {@link sweepStaleTempDirs} OFF THE EVENT LOOP: the same predicate, entry for entry — prefix,
  * directory-only, age ceiling, per-entry best-effort — with every fs call awaited, so a large tmp
  * root never holds the daemon loop. Never rejects, exactly as the sync sweep never throws.
+ * On macOS an entry `rm` refuses is retried through {@link removeOwnedTreeOnMac}.
  */
 export async function sweepStaleTempDirsAsync(opts: TempSweepOpts = {}): Promise<TempSweepSummary> {
   const refused = testContextRefusal(opts);
@@ -341,7 +378,8 @@ export async function sweepStaleTempDirsAsync(opts: TempSweepOpts = {}): Promise
       await fsa.rm(full, { recursive: true, force: true });
       removed.push(name);
     } catch {
-      noteKept(name, ageMs); // a failed removal is kept and aged, as the sync sweep records it
+      if (process.platform === "darwin" && (await removeOwnedTreeOnMac(full, fsa.rm)).ok) removed.push(name);
+      else noteKept(name, ageMs); // a failed removal is kept and aged, as the sync sweep records it
     }
   }
   return { removed, kept, oldestKeptAgeMs };
