@@ -657,12 +657,12 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
   return events;
 }
 
-/** The blocked span of one event: until the PR left the fix lane's hands, ended, or (still open) now. */
+/** The blocked span of one event: until the PR left the fix lane's hands, ended, or (still open) now. An event recorded
+ *  after its PR ended blocked nothing. A reopened PR is open, or the sweep read it again after the event. */
 function endOfEvent(e: DefectEvent, sweeps: ReadonlyMap<number, readonly LedgerRecord[]>, terminal: ReadonlyMap<number, number>, outcomes: ReadonlyMap<number, PrOutcome>, now: number): number {
   if (e.pr <= 0) return e.at + (e.elapsedMs ?? 0);
   const released = sweeps.get(e.pr)?.find(r => tsOf(r) > e.at && r.blocker_owner !== "fix-lane");
   const ended = terminal.get(e.pr) ?? (() => { const o = outcomes.get(e.pr); const at = Date.parse(o?.at ?? ""); return o && o.state !== "open" && Number.isFinite(at) ? at : undefined; })();
-  // An event recorded after its PR ended blocked nothing. A reopened PR is open, or the sweep read it again after the event.
   if (ended !== undefined && ended < e.at && outcomes.get(e.pr)?.state !== "open" &&
     !sweeps.get(e.pr)?.some(r => tsOf(r) > e.at)) return e.at;
   const candidates = [released ? tsOf(released) : undefined, ended].filter((n): n is number => n !== undefined && n >= e.at);
