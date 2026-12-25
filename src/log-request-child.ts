@@ -7,7 +7,7 @@ import { fixedClock } from "./lib/clock.js";
 import type { LedgerColdExcluded } from "./lib/ledger-cold-index.js";
 import { openLedgerUnion, rotationStampIso } from "./lib/ledger-union.js";
 import { LOG_REQUEST_CHILD_FLAG, LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_SMALL_STOP_BYTES, LOG_REQUEST_STOP_BYTES, logRequestHeadroom } from "./lib/log-request-answers.js";
-import { logRequestFolds, logRequestSteps, parseLogRequest, type LogRequest, type LogRequestAnswer } from "./lib/log-request.js";
+import { logRequestFolds, logRequestSteps, parseLogRequest, REPEAT_ERROR_ENDS, type LogRequest, type LogRequestAnswer } from "./lib/log-request.js";
 
 const MEMORY_CHECK_MS = 500;
 
@@ -21,6 +21,7 @@ export async function answerLogRequests(stateDir: string, requests: readonly Log
   for await (const row of openLedgerUnion(stateDir, {
     step: [...new Set(requests.flatMap(logRequestSteps))], since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
     windows: folds.windows,
+    ...(requests.some((r) => r.form === "repeats") ? { stepEnds: REPEAT_ERROR_ENDS } : {}),
     ...(signal === undefined ? {} : { signal }),
     onAcceptedRecord: (accepted, line) => folds.add(accepted, line),
     onSourceRead: ({ path }) => { read.push(path); },

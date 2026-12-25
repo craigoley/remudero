@@ -659,6 +659,10 @@ function stepMatches(row: Record<string, unknown>, want: LedgerUnionOptions["ste
   return typeof want === "string" ? step === want : want.includes(step);
 }
 
+/** W1-T19001: whether a step's last word, after a dot or an underscore, is one of `ends`. */
+export const stepEndsIn = (step: unknown, ends: readonly string[]): step is string =>
+  typeof step === "string" && ends.some((end) => step.endsWith(`.${end}`) || step.endsWith(`_${end}`));
+
 function recordMatchesFilters(row: Record<string, unknown>, opts: LedgerUnionOptions, minimumTs: number | undefined): boolean {
   if (minimumTs !== undefined) {
     const ts = row.ts;
@@ -771,6 +775,8 @@ export interface OpenLedgerUnionOptions extends LedgerUnionOptions {
   onSourceRead?: (source: { path: string; form: LedgerFileForm | "live" }) => void;
   /** Controls replay Sets; an explicit exact index owns dedupe independently. */
   dedupe?: boolean;
+  /** W1-T19001: with `step`, a row whose step ends in one of these words ({@link stepEndsIn}) is wanted too. */
+  stepEnds?: readonly string[];
   /** Excludes the mutable live ledger from this scan, so archive-only callers can overlay it later. */
   includeLive?: boolean;
   /** Reports an unread ARCHIVE to an audit caller; the stream stays best-effort and the caller decides
@@ -1057,7 +1063,7 @@ export async function* openLedgerUnion(
         if (!line) continue;
         // A line naming no wanted step can neither be yielded nor (with no malformed-row audit) be reported,
         // so it is never parsed: a step-filtered stream parses its own rows, not the corpus.
-        if (stepNeedles !== undefined && !stepNeedles.some((needle) => line.includes(needle))) continue;
+        if (stepNeedles !== undefined && !stepNeedles.some((needle) => line.includes(needle)) && opts.stepEnds?.some((end) => line.includes(`${end}"`)) !== true) continue;
         let parsed: Record<string, unknown> | undefined;
         let badKind: LedgerMalformedRowFinding["kind"] | undefined;
         try {
@@ -1083,7 +1089,8 @@ export async function* openLedgerUnion(
         captured?.push(line);
         // Filter BEFORE dedupe: identical lines filter identically, so a row the filter drops never needs a
         // sighting, and the Set holds the stream's own rows rather than every line of the corpus.
-        if (!recordMatchesFilters(parsed, opts, minimumTs)) continue;
+        const byEnd = opts.stepEnds !== undefined && stepEndsIn(parsed.step, opts.stepEnds);
+        if (!recordMatchesFilters(parsed, byEnd ? { ...opts, step: undefined } : opts, minimumTs)) continue;
         if (opts.where !== undefined && !opts.where(parsed)) continue;
         if (exact) {
           if ((opts.exactDedupeWhere === undefined || opts.exactDedupeWhere(parsed)) && !exact.add(line)) continue;

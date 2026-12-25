@@ -22,7 +22,7 @@ import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { exchangeRepeats, isRepeatCause, REPEATS_READ_STEP, repeatFaults, repeatPhrase, repeatRows, type RepeatFault, type RepeatHeld, type RepeatPorts } from "./scout-repeats.js";
+import { exchangeRepeats, isAttemptEnd, isRepeatCause, REPEATS_READ_STEP, repeatFaults, repeatPhrase, repeatRows, type RepeatFault, type RepeatHeld, type RepeatPorts } from "./scout-repeats.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -261,6 +261,7 @@ function scoutWriters(repoRoot: string, step: string, corpus = scoutSourceTexts(
 /** The files that hold a repeated ending's own words, one that writes them first; without any, those that write its step. */
 function repeatWriters(repoRoot: string, fault: RepeatFault): string[] {
   const corpus = scoutSourceTexts(repoRoot);
+  if (!isAttemptEnd(fault.step)) return scoutWriters(repoRoot, fault.step, corpus);
   const phrase = repeatPhrase(fault.ending);
   const holding = corpus.filter((f) => f.path.startsWith("src/") && f.text.includes(phrase))
     .map((f) => ({ path: f.path, writes: countScoutStepLiterals(f.path, f.text, phrase, undefined, { logged: true }) }));
@@ -599,7 +600,8 @@ function repeatTrackers(fault: RepeatFault, plan: PlanInventory, merged: Readonl
   const open = new Set(plan.open.map((t) => t.id));
   const phrase = repeatPhrase(fault.ending).toLowerCase();
   // One plain word, such as "refused", stands in many unrelated tasks, so such a task must name the step too.
-  const words = /^[a-z]+$/.test(phrase) ? [phrase, fault.step.toLowerCase()] : [phrase];
+  // An error step (W1-T19001) is a cause of its own, whatever its rows say.
+  const words = !isAttemptEnd(fault.step) ? [fault.step.toLowerCase()] : /^[a-z]+$/.test(phrase) ? [phrase, fault.step.toLowerCase()] : [phrase];
   const names = (t: Task): boolean => {
     const text = `${t.title}\n${t.rationale ?? ""}`.replace(/\s+/g, " ").toLowerCase();
     return words.every((word) => text.includes(word));
@@ -626,7 +628,9 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const faults = repeatFaults(sources.ledger(iso(nowMs - SCOUT_WINDOW_MS), [REPEATS_READ_STEP]));
   const repeats = faults.map((fault) => ({ cause: fault.cause, covered_by: repeatTrackers(fault, plan, merged, nowMs), ...(fault.held ? { held: fault.held } : {}) }));
   repeats.forEach(({ cause, covered_by }) => { if (covered_by.length > 0) covered.add(cause); });
-  symptoms.push(...faults.filter((fault) => fault.held === undefined).map((repeat) => {
+  // A step the scout already sees in core's own ledger is that symptom, not a second one.
+  const own = new Set(symptoms.map((s) => s.step));
+  symptoms.push(...faults.filter((fault) => fault.held === undefined && !own.has(fault.step)).map((repeat) => {
     const total = repeat.days.reduce((sum, day) => sum + day.rows, 0);
     return { step: repeat.cause, older: 0, newer: total, total, files: [], reasons: [], repeat };
   }));
@@ -685,13 +689,21 @@ export function scoutShard(symptom: ScoutFilingSymptom, taskId: string, populati
 }
 
 /** What a repeated fault's record says: the limit it reached, and each daemon's count for each such day, those with none too. */
-const repeatLines = (fault: RepeatFault): string[] => [
+const repeatLines = (fault: RepeatFault): string[] => isAttemptEnd(fault.step) ? [
   `The same task or pull request ended the ledger step ${fault.step} with ${JSON.stringify(fault.ending)} at least ${fault.limit} times in one UTC day. Each end is a paid attempt that made no progress.`,
   ...[...new Set(fault.days.map((d) => d.day))].sort().reverse().map((day) => `${day}: ${fault.days.filter((d) => d.day === day)
     .map((d) => `${d.instance} ${d.rows} of ${d.ends} ends${d.rows === 0 ? "" : `, at most ${d.most} for one (${d.subject})`}`).join("; ")}.`),
   "When one daemon has many and another has none, look first at what differs between the two: their repository, settings or age of code.",
   "Fix what makes the attempt end this way. A limit on attempts, or a row that is no longer written, is not a fix.",
   "No open task and no task merged in the last 7 days names this ending.",
+] : [
+  `The ledger step ${fault.step} says that something went wrong, and it landed at least ${fault.limit} times in one UTC day, spread over the day, so what it reports came back without progress.`,
+  ...[...new Set(fault.days.map((d) => d.day))].sort().reverse().map((day) => `${day}: ${fault.days.filter((d) => d.day === day)
+    .map((d) => d.rows === 0 ? `${d.instance} below the limit` : `${d.instance} ${d.rows} rows, the newest in hour ${d.subject}`).join("; ")}.`),
+  `Most rows said: ${JSON.stringify(fault.ending)}.`,
+  "First decide what the rows are. When the daemon reports a real failure, fix its cause. When they report a state that is normal for that repository, such as a file it never had, stop calling it an error there and keep the row for a real failure.",
+  "Fewer rows for the same failure is not a fix. When one daemon has many and another has none, look first at what differs between the two.",
+  "No open task and no task merged in the last 7 days names this step.",
 ];
 
 /** The record that declares `files`, a leading part of the `located` files its text names. */
@@ -711,6 +723,7 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
     taskId,
     title: investigation
       ? investigationTitle(symptom.step)
+      : repeat && !isAttemptEnd(repeat.step) ? `THE SCOUT'S REPEATED ERROR — ${repeat.step} came back all day on a daemon without progress, and no task tracks it`
       : repeat ? `THE SCOUT'S REPEATED FAULT — ${repeat.step} ended "${repeat.ending}" ${most?.most} times in one day for one task or pull request, and no task tracks it`
       : `THE SCOUT'S UNCOVERED RECURRING SYMPTOM — ${symptom.step} landed ${symptom.total} ledger rows across the trailing window and no task cites it`,
     origin: scoutOrigin(symptom.step),
@@ -728,7 +741,7 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
       ...(repeat ? [] : ["No queued task and no task merged in that window cites this step, and no gardener scorecard prices it."]),
       ...(investigation ? [investigationLine(symptom.step)] : [
         symptom.investigated ? `A merged investigation of this step named its writer: ${located.join(", ")}. Start there.`
-          : repeat ? `These files hold the words of this ending or write its step: ${located.join(", ")}. Start there.`
+          : repeat ? `These files ${isAttemptEnd(repeat.step) ? "hold the words of this ending or write its step" : "hold this step"}: ${located.join(", ")}. Start there.`
           : recon ? `The rows name no file; tracked source literals locate this step in: ${located.join(", ")}. Start there.`
             : `The rows themselves name these files: ${located.join(", ")}. Start there.`,
         ...(files.length < located.length ? [`This record declares only ${files.join(", ")}, the likeliest writer; the others may only read the step.`] : []),
