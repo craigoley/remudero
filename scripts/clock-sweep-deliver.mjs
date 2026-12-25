@@ -19,7 +19,7 @@ import {
 } from "./needs-human-issue.mjs";
 
 const SOURCE = "clock-sweep";
-const SUITE_LINE_RE = /^ {2}test\/([A-Za-z0-9._-]+)\.test\.ts\s*$/;
+const SUITE_LINE_RE = /^ {2}test\/([A-Za-z0-9._/-]+)\.test\.ts\s*$/;
 
 /** Pure. The NEW DRIFT suites of a sweep report: `{suite, fuse, detail}`, fuse and detail null/empty when the block is absent. */
 export function parseNewDrift(reportText) {

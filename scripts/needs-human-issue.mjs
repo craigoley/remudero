@@ -38,6 +38,7 @@ import { parseArgs } from 'node:util';
 // 422s is a delivery that did not happen.
 export const MAX_BODY = 65536;
 export const MAX_WORKFLOW_ALERT_BODY = 60000;
+const LABEL_LIMIT = 100;
 const ANY_LABEL_LIMIT = 1000;
 
 export function markerFor(source) {
@@ -162,33 +163,57 @@ export function stageWorkflowAlert({ source, action, title, body }, env) {
   return { action: 'staged', marker };
 }
 
-function ghJson(args, exec) {
-  const out = exec('gh', args);
+// Issue bodies run to 64 KB each, so a list of them passes Node's 1 MB default for captured output.
+const runGh = (file, args) => execFileSync(file, args, { encoding: 'utf8', maxBuffer: Infinity });
+
+/**
+ * Every open issue, newest first; throws unless the whole list was read. A full first read may hide
+ * more, so the list is read again through REST: `gh` follows every page there and fails if one page
+ * fails, while `gh issue list --label` is a search that GitHub stops at 1000 results.
+ */
+function readOpenIssues({ repo, label }, exec) {
+  const limit = label ? LABEL_LIMIT : ANY_LABEL_LIMIT;
+  let out;
+  let first;
   try {
-    return JSON.parse(out);
-  } catch {
-    return [];
+    out = exec('gh', [
+      'issue', 'list', ...(repo ? ['--repo', repo] : []), '--state', 'open', ...(label ? ['--label', label] : []),
+      '--limit', String(limit), '--json', 'number,body,title',
+    ]);
+    first = JSON.parse(out);
+    if (!Array.isArray(first)) throw new Error('the answer is not a list');
+    if (first.length < limit) return first;
+    const paged = exec('gh', [
+      'api', '--paginate',
+      `repos/${repo || '{owner}/{repo}'}/issues?state=open&per_page=100${label ? `&labels=${encodeURIComponent(label)}` : ''}`,
+      '--jq', '.[] | {number, body, title, pull_request} | @json',
+    ]);
+    if (!paged.trim()) throw new Error('the paged read returned nothing');
+    // REST lists pull requests as issues; `gh issue list` does not.
+    return paged.trimEnd().split('\n').map((line) => JSON.parse(line)).filter((issue) => !issue.pull_request);
+  } catch (err) {
+    throw Object.assign(new Error(`cannot read the open issue list -- ${err.message}`, { cause: err }), {
+      // The first read named no such label, or printed text with no list in it.
+      noList: first === undefined && (/could not find any label/.test(err.message) || (typeof out === 'string' && !out.includes('['))),
+    });
   }
 }
 
 export function deliver(
   { source, title, body, label = 'needs-human', repo, anyLabel = false },
-  exec = (file, args) => execFileSync(file, args, { encoding: 'utf8' }),
+  exec = runGh,
 ) {
   const marker = markerFor(source);
   const repoArgs = repo ? ['--repo', repo] : [];
 
-  // A missing label must not sink the delivery: `gh issue list --label` errors when the label does
-  // not exist yet, and an unnotified human is a worse outcome than an unlabelled issue.
+  // A missing label must not sink the delivery: an unnotified human is worse than an unlabelled
+  // issue. Any other failed read throws, because a new issue could then be a duplicate.
   // `anyLabel` (W1-T5033) finds a thread a human relabelled away from `label`; creation still applies it.
   let open = [];
   try {
-    open = ghJson(
-      ['issue', 'list', ...repoArgs, '--state', 'open', ...(anyLabel ? [] : ['--label', label]), '--limit', anyLabel ? String(ANY_LABEL_LIMIT) : '100', '--json', 'number,body,title'],
-      exec,
-    );
-  } catch {
-    open = [];
+    open = readOpenIssues({ repo, label: anyLabel ? undefined : label }, exec);
+  } catch (err) {
+    if (!err.noList) throw err;
   }
 
   const decision = decideDelivery(open, marker);
@@ -202,19 +227,12 @@ export function deliver(
 
 export function resolveIssueFamily(
   { source, repo, body, shouldClose = () => true },
-  exec = (file, args) => execFileSync(file, args, { encoding: 'utf8' }),
+  exec = runGh,
 ) {
   const repoArgs = repo ? ['--repo', repo] : [];
-  const args = ['issue', 'list', ...repoArgs, '--state', 'open', '--limit', String(ANY_LABEL_LIMIT), '--json', 'number,body'];
-  let open;
-  try {
-    open = JSON.parse(exec('gh', args));
-  } catch (err) {
-    throw new Error(`cannot read the open issue list -- ${err.message}`, { cause: err });
-  }
-  // Validate the entire list before posting the first comment. The lookup can stop at its cap.
-  if (!Array.isArray(open) || open.length >= ANY_LABEL_LIMIT ||
-      open.some((issue) => !Number.isSafeInteger(issue?.number) || issue.number <= 0 ||
+  const open = readOpenIssues({ repo }, exec);
+  // Validate the entire list before posting the first comment.
+  if (open.some((issue) => !Number.isSafeInteger(issue?.number) || issue.number <= 0 ||
         (issue.body !== null && typeof issue.body !== 'string')) ||
       new Set(open.map((issue) => issue.number)).size !== open.length) {
     throw new Error('open issue list was incomplete or malformed');
@@ -234,10 +252,10 @@ export function resolveIssueFamily(
 
 // The effect half of {@link decideRecovery}, sharing deliver()'s injected-`exec` shape.
 //
-// Exact-marker recovery for other jobs retains its existing no-op on a failed read.
+// A failed read closes nothing. It is returned as `readError`, so main() exits non-zero on it.
 export function resolve(
   { source, label = 'needs-human', repo, body },
-  exec = (file, args) => execFileSync(file, args, { encoding: 'utf8' }),
+  exec = runGh,
 ) {
   const marker = markerFor(source);
   const repoArgs = repo ? ['--repo', repo] : [];
@@ -247,14 +265,11 @@ export function resolve(
     return numbers.length ? { action: 'close', number: numbers[0], numbers, marker } : { action: 'none', marker };
   }
 
-  let open = [];
+  let open;
   try {
-    open = ghJson(
-      ['issue', 'list', ...repoArgs, '--state', 'open', '--label', label, '--limit', '100', '--json', 'number,body,title'],
-      exec,
-    );
-  } catch {
-    open = [];
+    open = readOpenIssues({ repo, label }, exec);
+  } catch (err) {
+    return { action: 'none', marker, readError: err.message };
   }
 
   const decision = decideRecovery(open, marker);
@@ -316,6 +331,7 @@ export function main({
       const result = workflow
         ? stageWorkflowAlert({ ...alert, action: 'resolve', title: `${values.source} recovered` }, env)
         : resolveFn(alert);
+      if (result.readError) throw new Error(result.readError);
       log(
         result.action === 'staged'
           ? `needs-human-issue: queued recovery (marker ${result.marker})`
