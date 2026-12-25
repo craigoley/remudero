@@ -93,8 +93,9 @@ def load_config(path):
     for key in ("client_uid", "writer_uid", "writer_gid", "broker_uid_in_container"):
         if not isinstance(cfg[key], int) or isinstance(cfg[key], bool) or cfg[key] < 0:
             raise Refused("%s must be a non-negative integer" % key)
-    if not isinstance(cfg["supplementary_gids"], list) or not all(isinstance(g, int) for g in cfg["supplementary_gids"]):
-        raise Refused("supplementary_gids must be a list of integers")
+    # The writer holds its primary group and nothing else: no configuration can grant another group.
+    if cfg["supplementary_gids"] != []:
+        raise Refused("supplementary_gids must be empty: the writer receives only its own group")
     for key in ("client_socket", "shim_socket", "store", "launcher", "shim", "cgroup_root", "proc"):
         if not isinstance(cfg[key], str) or not cfg[key].startswith("/"):
             raise Refused("%s must be an absolute path" % key)
@@ -319,8 +320,13 @@ def authenticate_peer(cfg, pid, uid, gid, init):
     ids = {k: status.get(k, "").split() for k in ("Uid", "Gid")}
     if ids["Uid"] != [str(cfg["writer_uid"])] * 4 or ids["Gid"] != [str(cfg["writer_gid"])] * 4:
         raise Refused("the peer's real, effective, saved and file ids are not the writer's")
-    # The primary group may also be listed as supplementary; any other group must be one the config names.
-    if {int(g) for g in status.get("Groups", "").split()} - {cfg["writer_gid"]} != set(cfg["supplementary_gids"]):
+    # The primary group may also be listed as supplementary; no other group is ever allowed. A root broker
+    # starts the writer with an empty group list. An unprivileged broker (only the writer's own user,
+    # as in disposable fixtures) cannot drop groups and grants none beyond those it already holds.
+    allowed = {cfg["writer_gid"]}
+    if os.geteuid() != 0:
+        allowed |= set(os.getgroups())
+    if {int(g) for g in status.get("Groups", "").split()} - allowed:
         raise Refused("the peer holds a group other than the writer's")
     if status.get("NoNewPrivs") != "1":
         raise Refused("the peer does not forbid new privileges")
@@ -461,7 +467,7 @@ def spawn(cfg, inv, request, fds):
         token_args[0] = cfg["shim_socket"]
         ids = {}
         if os.geteuid() == 0:
-            ids = dict(user=cfg["writer_uid"], group=cfg["writer_gid"], extra_groups=list(cfg["supplementary_gids"]))
+            ids = dict(user=cfg["writer_uid"], group=cfg["writer_gid"], extra_groups=[])
         elif (os.geteuid(), os.getegid()) != (cfg["writer_uid"], cfg["writer_gid"]):
             raise Refused("only root may start a writer as another user")
         return subprocess.Popen(shim_cmd + token_args, env=env, cwd=cwd, **ids, **common)

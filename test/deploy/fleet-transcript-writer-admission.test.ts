@@ -151,7 +151,7 @@ function admissionFixture(t: TestContext, mode: "host" | "docker", kind: ShimKin
   delete env.CLAUDE_CONFIG_DIR;
   const config = (overrides: Record<string, unknown> = {}) => ({
     mode, client_socket: sockets.client, shim_socket: sockets.shim, client_uid: process.getuid!(), writer_uid: process.getuid!(),
-    writer_gid: process.getgid!(), supplementary_gids: ownGroups().filter((g) => g !== process.getgid!()),
+    writer_gid: process.getgid!(),
     store: fx.home, store_id: `${storeStat.dev}:${storeStat.ino}`, launcher, shim: shim.shim, shim_args: shim.shimArgs,
     shim_sha256: shim.sha, original_cgroup: original, writer_cgroup: writerCg, cgroup_root: cgRoot,
     lock_wait: 0, admit_timeout: 20, cancel_grace: 4, ...(mode === "docker" ? {
@@ -293,9 +293,32 @@ test("W1-T15457 criterion 2: an unexpected peer keeps the payload from starting"
   await assertRefused(t, ctx, /unexpected peer/, { client_uid: process.getuid!() + 1 });
 });
 
-test("W1-T15457 criterion 2: a peer holding a group other than the writer's is refused", linux, async (t) => {
+test("W1-T15457 criterion 3: no configuration can grant the writer a group beyond its own", linux, async (t) => {
   const ctx = admissionFixture(t, "host");
-  await assertRefused(t, ctx, /group other than the writer's/, { supplementary_gids: [4_000_000] });
+  // Any non-empty value, valid group or not, listed or not, and any non-list shape is refused at load.
+  for (const bad of [[4_000_000], [process.getgid!()], [0], ownGroups(), "0", { 0: 1 }, null, [1.5], [true]]) {
+    if (Array.isArray(bad) && bad.length === 0) continue;
+    const done = spawnSync("python3", [broker, "evidence", "--config", writeConfig(ctx, { supplementary_gids: bad })], { env: ctx.env, encoding: "utf8" });
+    assert.equal(done.status, 75, JSON.stringify(bad));
+    assert.match(done.stderr, /supplementary_gids must be empty/, JSON.stringify(bad));
+  }
+});
+
+test("W1-T15457 criterion 3: a root launch starts the writer with an empty supplementary group list", linux, async () => {
+  const probe = [
+    "import importlib.machinery, importlib.util, json, os, subprocess, sys",
+    "loader = importlib.machinery.SourceFileLoader('adm', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('adm', loader)); loader.exec_module(mod)",
+    "seen = {}",
+    "subprocess.Popen = lambda cmd, **kw: seen.update(kw)",
+    "os.geteuid = lambda: 0",
+    "cfg = dict(mode='host', shim='/shim', shim_args=[], shim_socket='/s', launcher='/l', writer_uid=7, writer_gid=8, broker_uid_in_container=0)",
+    "mod.spawn(cfg, type('I', (), {'token': 't'})(), {'argv': [], 'env': {}, 'cwd': '/'}, [0, 1, 2])",
+    "print(json.dumps([seen.get('user'), seen.get('group'), seen.get('extra_groups')]))",
+  ].join("\n");
+  const done = spawnSync("python3", ["-c", probe, broker], { encoding: "utf8" });
+  assert.equal(done.status, 0, done.stderr);
+  assert.deepEqual(JSON.parse(done.stdout), [7, 8, []]);
 });
 
 test("W1-T15457 criterion 2: raw access that is not the approved shim keeps the payload from starting", linux, async (t) => {
