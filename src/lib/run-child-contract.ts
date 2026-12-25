@@ -23,7 +23,7 @@ import type { RunResult } from "./run-result.js";
 
 /** The contract's schema version. The schema only grows within a major: a reader refuses an unknown major and
  *  ignores unknown minor fields. */
-export const RUN_CHILD_SCHEMA = { major: 1, minor: 3 } as const;
+export const RUN_CHILD_SCHEMA = { major: 1, minor: 4 } as const;
 
 export interface RunChildSchema {
   major: number;
@@ -55,6 +55,8 @@ export interface RunChildSpec {
   options: RunChildSpecOptions;
   /** W1-T13691 (minor 3): the parent offers verified ops catalog blobs on fd 3. The spec never holds a blob. */
   opsCatalogBlobsOffered?: true;
+  /** W1-T18827 (minor 4): the parent serves its passing sandbox proofs on fd 4 (probe-verdicts.ts). The spec never holds a proof. */
+  probeVerdictsServed?: true;
 }
 
 export type RunChildState = "starting" | "running" | "done" | "failed" | "aborted";
@@ -254,6 +256,7 @@ export function parseSpec(raw: unknown): RunChildRead<RunChildSpec> {
       schema: schema.value, taskId, runId, instance, planSnapshotPath, reservationId, options,
       engine: { sourceHash: engine.sourceHash as string, sha: engine.sha as string },
       ...(raw.opsCatalogBlobsOffered === true ? { opsCatalogBlobsOffered: true as const } : {}),
+      ...(raw.probeVerdictsServed === true ? { probeVerdictsServed: true as const } : {}),
     },
   };
 }

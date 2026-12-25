@@ -5,6 +5,8 @@ import type { QuarantinedTask } from "../../lib/plan.js";
 import { type FixProgressJudge, type FixProgressVerdict } from "../../lib/fix-progress-judge.js";
 import { type BranchUpdateRecorder } from "../../lib/branch-update.js";
 import { waitOutLockHolders } from "../../lib/lock-busy-retry.js";
+import { createProbeVerdictCache, PROCESS_PROBE_VERDICTS, type ProbeProof, type ProbeVerdictCache } from "../../lib/probe-verdicts.js";
+export { createProbeVerdictCache, type ProbeProof, type ProbeVerdictCache };
 import { retryPollRead } from "../../lib/poll-read-retry.js";
 import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
@@ -1012,30 +1014,12 @@ export interface ReconArtifact {
 
 export type ProbeKeyInputs = Record<(typeof PROBE_KEY_FIELDS)[number], string>;
 
-export interface ProbeProof {
-  runId: string;
-  provedAtMs: number;
-  provedAt: string;
-  containmentReason: string;
-  isolationReason: string;
-}
-
-export interface ProbeVerdictCache {
-  /** The stored pass for `key` — never while the process is held. */
-  lookup(key: string): ProbeProof | undefined;
-  /** A ticket taken before probing; {@link ProbeVerdictCache.recordPass} refuses it if a hold landed since. */
-  open(): number;
-  /** Store a clean pass and lift the hold — unless a failure was observed after `ticket` was taken. */
-  recordPass(key: string, proof: ProbeProof, ticket: number): boolean;
-  /** A probe did not cleanly pass: drop every stored pass and hold until one does. */
-  hold(reason: string): void;
-  readonly heldReason: string | undefined;
-}
-
 export interface ProbeAdmissionOptions {
   /** W1-T5346: the probe-verdict cache. Default: the process-wide one — EXCEPT when a probe executor
    *  is injected, where a fresh per-run cache keeps a test executor's verdict out of the process. */
   probeVerdictCache?: ProbeVerdictCache;
+  /** W1-T18827: a build process reads its daemon's passes here, just before it would probe. */
+  sharedProbeVerdicts?: () => Promise<ProbeVerdictCache>;
   /** W1-T5346 test seam for two key inputs. Default: {@link IMAGE_BUILD_SHA_PATH} and the harness
    *  revision this module was loaded from. */
   probeKeySources?: { imageBuildShaPath?: string; harnessRevision?: string };
@@ -1308,30 +1292,6 @@ export function readNativeOperatorNotes(config: Config, repository: string, lega
   return loadOperatorNotesForTask(operatorNoteStore({ stateDir: join(config.root, "state"), repository, legacyRoot }), taskId);
 }
 
-export function createProbeVerdictCache(): ProbeVerdictCache {
-  const passes = new Map<string, ProbeProof>();
-  let generation = 0;
-  let heldReason: string | undefined;
-  return {
-    lookup: (key) => (heldReason === undefined ? passes.get(key) : undefined),
-    open: () => generation,
-    recordPass: (key, proof, ticket) => {
-      if (ticket !== generation) return false;
-      passes.set(key, proof);
-      heldReason = undefined;
-      return true;
-    },
-    hold: (reason) => {
-      passes.clear();
-      heldReason = reason;
-      generation += 1;
-    },
-    get heldReason() {
-      return heldReason;
-    },
-  };
-}
-
 /** W1-T12152: the placeholder task the implement template is rendered over; every task slot is a named marker. */
 const IMPLEMENT_TEMPLATE_TASK = { id: "${TASK_ID}", title: "${TASK_TITLE}", prompt: "${TASK_BODY}" } as Task;
 
@@ -1379,8 +1339,6 @@ export const RECON_MAX_TURNS = 40;
 const RULE_HEADLINES_SRC = "plan#W1-T2508";
 
 const PROBE_KEY_FIELDS = ["imageBuildSha", "harnessRevision", "workerSettings", "hooks", "cliVersion", "provider", "claudeBin", "root"] as const;
-
-const PROCESS_PROBE_VERDICTS = createProbeVerdictCache();
 
 type RunTaskHelperHost = Pick<RunTaskCommandHost,
   "BRANCH_NAME_CONTRACT_PART" |
@@ -5531,7 +5489,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
   // ── PROBE ADMISSION (W1-T5346): reuse this process's last passing proof only while every input the
   // probes read is unchanged. See `probeVerdictKey`'s section above for the fail-closed contract.
-  const probeCache = opts.probeVerdictCache
+  const probeCache = opts.probeVerdictCache ?? await opts.sharedProbeVerdicts?.()
     ?? (opts.containmentExec !== undefined || opts.isolationExec !== undefined ? createProbeVerdictCache() : PROCESS_PROBE_VERDICTS);
   let probeKeyInputs: ProbeKeyInputs | undefined;
   let probeKeyError = "";
@@ -5569,6 +5527,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     log("probe_cache.miss", {
       probe_key: probeKey ?? null,
       reason: probeKey === undefined ? `unkeyed: ${probeKeyError}` : heldReason !== undefined ? `held: ${heldReason}` : "no-entry",
+      ...(probeCache.unshared === undefined ? {} : { unshared: probeCache.unshared }),
     });
   }
   /** A cached pass, ledgered on the probe's OWN step so every reader of probe history sees it. */

@@ -9782,7 +9782,7 @@ export function createProbeVerdictCache(): ProbeVerdictCache {
   return createProbeVerdictCacheFromModule();
 }
 
-/** The one cache a daemon's implement lanes share — they run inside the daemon's own process. */
+// W1-T18827: a daemon's builds are processes of their own, so it serves them its one cache on a pipe (lib/probe-verdicts.ts).
 
 
 
