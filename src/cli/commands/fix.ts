@@ -4319,8 +4319,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         for (const { name } of added) everRedCiCheckNames.add(name);
       }
     }
-    const loopLedgerRows = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
-    const holdLedgerRows = [...loopLedgerRows, ...roundRows];
+    let loopLedgerRows: ReadonlyArray<Record<string, unknown>> = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+    let holdLedgerRows: ReadonlyArray<Record<string, unknown>> = [...loopLedgerRows, ...roundRows];
     const redesignHold = holdLedgerRows.findLast(row => row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE &&
       row.task_id === opts.taskId && row.repair_pr_url === opts.prUrl && row.head_sha === currentPrHeadSha &&
       typeof row.reason === "string" && row.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON));
@@ -4828,8 +4828,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     };
     if (!consultedThisRound && (roundRows.some(row => row.step === "fix.dispatch" || row.step === "fix.retrigger") || !opts.progressDecision)) {
-      const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
-      const ledger = [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
+      let persisted: ReadonlyArray<Record<string, unknown>> = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+      let ledger: ReadonlyArray<Record<string, unknown>> = [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
         row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows];
       const conflictConsultation = currentMergeConflict !== undefined && !judgeIsStandIn;
       const headSha = conflictConsultation ? currentPinnedSha ?? review.headSha : review.headSha;
@@ -4869,6 +4869,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (redesign !== undefined) return standDownForRedesign(redesign);
       }
       priceRound(persisted, ledger, site, headSha, currentRed, judgmentLink, decision.verdict);
+      persisted = ledger = []; // W1-T18813: a local outlives its block while the round waits for its worker
       if (decision.verdict === "unavailable") return { outcome: "handed_off", review, strikes, retriggers, reason: decision.reason };
       if (decision.verdict === "escalate") {
         const loop = `fix progress loop: ${decision.loop} — ${decision.reason}`;
@@ -5767,7 +5768,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // (W1-T166). A CI timeout can leave merge mode on, so a conflict round targets the gate-observed head, used for
     // its dispatch and completion rows too.
     const priorHeadSha = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
-    const roundLedger = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+    let roundLedger: ReadonlyArray<Record<string, unknown>> = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     const refutedFlake = flakeClaimsForHead(roundLedger, opts.taskId, priorHeadSha, prNumber).length > 0;
     const askedScope = await pendingScopeAmendmentFor(roundLedger, opts.taskId, prNumber, priorHeadSha, opts.task.files,
       async (rowHead) => {
@@ -6434,6 +6435,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       stateDir: dirname(deps.ledgerPath), repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}`, roundId, log: deps.log,
     })), deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}`, fixRoundStartedAtMs), fixLaneBenchmarkWork(opts.task, deps.ledgerPath),
       { prUrl: opts.prUrl, roundId }, { root: opts.config.root }, remedyExecution);
+    // W1-T18813: a waiting async function keeps every local it has, and this one now waits for a worker, then for CI. The
+    // round's opening reads are used up, and what follows asks the ledger only about this task, PR or head and about
+    // scope amendments. Its own function does the filtering: a call made here would leave the whole array in this frame.
+    loopLedgerRows = holdLedgerRows = holdRows = [];
+    const keepThisRoundsRows = (): void => {
+      roundLedger = roundLedger.filter((row) => row.task_id === opts.taskId || row.head_sha === priorHeadSha ||
+        row.step === "fix.scope_amendment" || (prNumber !== undefined && row.pr_number === prNumber));
+    };
+    keepThisRoundsRows();
     let fixResult: WorkerResult;
     // W1-T1219: the spawn's elapsed ms on the SUCCESS path, the field `fix.spawn_abandoned` carries
     // on failure, folded into `fix.dispatch` so a completed spawn's duration is measurable at all.

@@ -6454,8 +6454,9 @@ export async function runDaemon(
   // `priorStaleReviewerRecurrenceState`'s own doc) so a restart already requested for a sha
   // survives the very process replacement it caused (design v); updated once per tick below from
   // that tick's own `sweepCycleOutcome.reviewerCodeStale` reading.
-  const bootLedgerLines = deps.readLedgerLines?.() ?? [];
-  const restartLedger = restartCycleLedgerRows(bootLedgerLines);
+  // W1-T18813: `let`, because the boot reads are emptied once the boot has used them.
+  let bootLedgerLines: readonly string[] = deps.readLedgerLines?.() ?? [];
+  let restartLedger = restartCycleLedgerRows(bootLedgerLines);
   let previousStartExpedited: boolean;
   // W1-T14490: a ready task ranked below the lanes it would fill is named once per UTC day, after the pick is final.
   const starvationLedger = indexStarvationLedger(bootLedgerLines);
@@ -6587,7 +6588,7 @@ export async function runDaemon(
   }
   // Only these rows: the no-start watch keeps them past boot, and the whole history would stay in memory with them.
   parkHistoryLines = restartHistoryLines === bootLedgerLines ? [] : restartHistoryLines.filter(isParkOrBootLine);
-  const archivedStarts = restartHistoryLines === bootLedgerLines ? [] :
+  let archivedStarts = restartHistoryLines === bootLedgerLines ? [] :
     restartCycleLedgerRows(restartHistoryLines.filter(raw =>
       raw.includes("daemon.iteration") || raw.includes("run.start") || raw.includes(EXPEDITED_STEP))).rows;
   previousStartExpedited = previousDispatchWasExpedited([...archivedStarts, ...restartLedger.rows]);
@@ -6599,7 +6600,7 @@ export async function runDaemon(
   // W1-T15427: this boot, after any other end or after a lifetime that wrote no end, gets its cycle now: nothing in it
   // waits for a verdict. Earlier boots are not backfilled, as rotation may have removed the boot rows that bound their
   // lifetimes. The row prices no restart, so the restart bounds never read it (measuredRestarts needs `handed_off`).
-  const stoppedCycleRows = restartHistoryLines === bootLedgerLines ? restartLedger.rows : [...restartLedger.rows,
+  let stoppedCycleRows = restartHistoryLines === bootLedgerLines ? restartLedger.rows : [...restartLedger.rows,
     ...restartCycleLedgerRows(restartHistoryLines.filter(raw => STOPPED_CYCLE_BOUNDARY_STEPS.some(step => raw.includes(`"${step}"`)))).rows];
   const stoppedCycle = restartBoots.length > 0 && !recordedRestartStarts.has(restartStartedAtMs) &&
     stoppedCycleRows.some(row => row.step === "daemon.boot" && Date.parse(String(row.ts)) < restartStartedAtMs)
@@ -6882,7 +6883,11 @@ export async function runDaemon(
     const within = pulseStage.marked();
     return pulseStage.during(within === undefined ? awaiting : `${within}:${awaiting}`, daemonClock.now(), () => value as Promise<Awaited<T>>);
   };
-  const sleepUntilSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
+  const waitForSweepWake = deps.sleepUntilSweepWake ?? deps.sleep;
+  const sleepUntilSweepWake: typeof waitForSweepWake = (ms) => {
+    tickLedger = undefined; // W1-T18813: a sleeping tick keeps no ledger text; a read after the wake is a fresh one
+    return waitForSweepWake(ms);
+  };
   // Open-PR build backoff: every build-lane budget below reads the board through this one helper.
   // A throwing board read propagates exactly as `openPrCount`'s does at the same site.
   const openPrBackoff = () => ({ boardOpenPrCount: deps.boardOpenPrCount?.(), policy: opts.buildBackoff });
@@ -7202,6 +7207,11 @@ export async function runDaemon(
       if (row.step === RUN_CHILD_ABORT_STEP && row.memory_shed === true) shedBeforeBoot.add(row.run_id);
     } catch (error) { void error; /* A torn ledger line supplies no admission time and marks no shed. */ }
   }
+  // W1-T18813: this function waits for as long as the daemon runs, and a waiting async function keeps every local it has,
+  // used again or not. Nothing below reads the boot's ledger text or rows, so they are let go here.
+  bootLedgerLines = restartHistoryLines = [];
+  restartLedger = { rows: [], errors: [] };
+  archivedStarts = stoppedCycleRows = [];
   const adoptedChildren = adoptedAll.filter((child) => child.work === undefined);
   const children = new Map<string, AdoptedRunChild>(adoptedChildren.map((child) => [child.runId, child]));
   // W1-T11129: the review-lane hook reads `children` and the build lanes, so it is installed only now that both exist,
@@ -7407,9 +7417,8 @@ export async function runDaemon(
   // The digest outlives this process: without it each restart's first pick waited 14 to 304 s (2026-12-16) for archives an earlier one had read.
   const machineShareRotations = createLedgerRotationMemo((rows) => rows.filter((row) => row.step === "run.start"),
     { pattern: /run\.start/, holder: "daemon.machine-share", durableDigest: { reducerVersion: "1" } });
-  const machineShareRowsFor = async (lines: readonly string[] | undefined): Promise<readonly Record<string, unknown>[] | undefined> => {
-    if (lines === undefined) return undefined;
-    const rows = restartCycleLedgerRows(lines.filter((line) => line.includes("run.start") || line.includes("queue_judge."))).rows;
+  const machineShareRowsFor = async (rows: readonly Record<string, unknown>[] | undefined): Promise<readonly Record<string, unknown>[] | undefined> => {
+    if (rows === undefined) return undefined;
     if (machineShareStateDir === undefined) return rows;
     const read = await readLedgerUnionRecordsMemoized(machineShareStateDir, machineShareRotations, {
       step: ["run.start"], sinceTs: fixedClock(daemonClock.now() - MACHINE_SHARE_WINDOW_MS).iso(),
@@ -11053,18 +11062,21 @@ export async function runDaemon(
     tickTiming.noteRefreshMergedPhases(tickRefreshPhases);
     // W1-T10348: the released set, resolved ONCE per tick by the resolver every admission site shares
     // (ledger rows plus operator-releases.json), and handed to the kick, the tick selection and the refill.
-    let tickLedgerLines: readonly string[] | undefined;
-    const readTickLedger = deps.readLedgerLines;
-    const tickReleases = tickTiming.probe("resolveReleases", () => resolveReleases({
-      readDurableReleases: deps.readDurableReleases, readLedgerLines: readTickLedger && (() => (tickLedgerLines = readTickLedger())),
-    }, releasePlanForBatch));
-    if (tickLedgerLines !== undefined) {
-      const lines = tickLedgerLines;
+    // W1-T18813: a tick waits for its whole idle sleep or build, so it keeps the few rows it still needs, never the text.
+    // The text stays inside this function: a local of the tick would live until the tick ends.
+    let tickLiveShareRows: readonly Record<string, unknown>[] | undefined;
+    const takeTickLedger = (lines: readonly string[]): readonly string[] => {
+      tickLiveShareRows = restartCycleLedgerRows(lines.filter((line) => line.includes("run.start") || line.includes("queue_judge."))).rows;
       indexStarvationLedger(lines, starvationLedger);
       for (const [taskId, deferral] of claimHeldDeferrals) {
         if (claimDroppedSince(lines, deferral.ref, deferral.sinceMs)) claimHeldDeferrals.delete(taskId);
       }
-    }
+      return lines;
+    };
+    const readTickLedger = deps.readLedgerLines;
+    const tickReleases = tickTiming.probe("resolveReleases", () => resolveReleases({
+      readDurableReleases: deps.readDurableReleases, readLedgerLines: readTickLedger && (() => takeTickLedger(readTickLedger())),
+    }, releasePlanForBatch));
     if (tickClaimEvidence?.deferrals.size) {
       const { listing, deferrals } = tickClaimEvidence;
       const result = await held("listing", listing);
@@ -11324,7 +11336,7 @@ export async function runDaemon(
         tickRunBranchListing, tickTiming.probe("readRunBranchEvidence", readRunBranchEvidence), resumableHandoffs,
         lazyClosedUnmerged(tickClosedRows === undefined ? undefined : () => tickClosedRows),
       );
-      tickMachineShareRows = await held("machine_share_rows_for", tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLedgerLines)));
+      tickMachineShareRows = await held("machine_share_rows_for", tickTiming.probe("machineShareRowsFor", () => machineShareRowsFor(tickLiveShareRows)));
       const tickLive = deps.readLiveState ? await held("prefetch_live", prefetchLive(tickTiming, planForBatch, isMerged)) : undefined;
       if (restorePublicTickCatalog()) continue;
       const dispatchOpts: NextRunnableOpts = {
