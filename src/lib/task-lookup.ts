@@ -63,8 +63,8 @@ function invalidParsedTaskField(task: Task): CompositionRecordField | undefined 
   return undefined;
 }
 
-/** W1-T13610: the canonical parser's verdict per serialized tasks text, so an unchanged plan is parsed once. Keyed on
- *  the content, never the object: an in-place change makes a new key. The public plan, the ops plan and one previous
+/** W1-T13610: the canonical parser's verdict per serialized tasks content, so an unchanged plan is parsed once. Keyed
+ *  on the content, never the object: an in-place change makes a new key. The public plan, the ops plan and one previous
  *  of each; the oldest entry goes first. A bound on entries, not on time. */
 const KEPT_SNAPSHOT_VERDICTS = 4;
 const snapshotVerdicts = new Map<string, boolean>();
@@ -75,8 +75,20 @@ export function snapshotParseCount(): number {
   return snapshotParses;
 }
 
-function canonicalParseVerdict(serializedTasks: string, taskCount: number): boolean {
-  const key = `${taskCount}:${createHash("sha256").update(serializedTasks, "utf8").digest("hex")}`;
+/** INVARIANT bounded-canonical-validation-memory (W1-T15570): tasks are serialized, hashed and visited one record at a
+ *  time, so the scratch text never holds more than one task. The one-item array gives the task's text as a list element. */
+function digestRecords(tasks: readonly Task[], visit?: (record: string) => void): string {
+  const hash = createHash("sha256");
+  for (const task of tasks) {
+    const record = JSON.stringify([task]);
+    hash.update(record, "utf8");
+    visit?.(record);
+  }
+  return hash.digest("hex");
+}
+
+function canonicalParseVerdict(tasks: readonly Task[]): boolean {
+  const key = digestRecords(tasks);
   const kept = snapshotVerdicts.get(key);
   if (kept !== undefined) {
     snapshotVerdicts.delete(key);
@@ -84,14 +96,23 @@ function canonicalParseVerdict(serializedTasks: string, taskCount: number): bool
     return kept;
   }
   snapshotParses++;
-  let verdict: boolean;
-  try {
-    verdict = parseTasksFromJson(serializedTasks, "secondary catalog shadow snapshot").length === taskCount;
-  } catch (error: unknown) {
-    // The parser refuses this text whenever it sees it, so its refusal is the verdict.
-    void error;
-    verdict = false;
-  }
+  let verdict = true;
+  // The one rule the parser applies across records: an id appears once in the whole list.
+  const ids = new Set<string>();
+  const validated = digestRecords(tasks, record => {
+    if (!verdict) return;
+    try {
+      const { id } = parseTasksFromJson(record, "secondary catalog shadow snapshot")[0]!;
+      verdict = !ids.has(id);
+      ids.add(id);
+    } catch (error: unknown) {
+      // The parser refuses this text whenever it sees it, so its refusal is the verdict.
+      void error;
+      verdict = false;
+    }
+  });
+  // A snapshot that reads differently the second time is refused, and nothing is kept under either content.
+  if (validated !== key) return false;
   snapshotVerdicts.set(key, verdict);
   if (snapshotVerdicts.size > KEPT_SNAPSHOT_VERDICTS) snapshotVerdicts.delete(snapshotVerdicts.keys().next().value!);
   return verdict;
@@ -107,9 +128,7 @@ function malformedSnapshot(value: unknown, side: CompositionRecordFailure["side"
     if (!Array.isArray(plan.tasks) || !(plan.byId instanceof Map) || plan.byId.size !== plan.tasks.length) return structural;
     // A manually constructed snapshot can bypass parse-time constraints such as not_before and precondition.
     // Revalidate a detached serialization through the canonical plan parser before trusting any task.
-    const serializedTasks = JSON.stringify(plan.tasks);
-    if (typeof serializedTasks !== "string") return structural;
-    const canonical = canonicalParseVerdict(serializedTasks, plan.tasks.length);
+    const canonical = canonicalParseVerdict(plan.tasks);
     const seen = new Set<string>();
     for (const task of plan.tasks) {
       if (task === null || typeof task !== "object") return structural;
