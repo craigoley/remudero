@@ -150,22 +150,34 @@ newer_than_park() {
 }
 if newer_than_park updated_at 0 "repos/$repo/actions/runs?branch=main&event=push&status=failure&per_page=5"; then exit 10; fi
 
-# True only when main gained nothing but task records that name another repository. One plan can hold tasks for several, and this
-# daemon starts none of the others'. A record whose repository is not plain from its text is work. Another repository's change can
-# still free a task here, so this holds for OTHER_REPO_MOVES_S after parking and any later move wakes the daemon.
+# True only when main gained nothing but another daemon's work: task records that name another repository (one plan can hold tasks
+# for several, and this daemon starts none of the others'), and landed notes and review findings. Only the home repository's own
+# daemon turns those into tasks (daemonCommand gives no other one the auto-triage rung); a note about this product is a local file,
+# read above. A record whose reader is not plain from its text or path is work. Another repository's change can still free a task
+# here, so this holds for OTHER_REPO_MOVES_S after parking and any later move wakes the daemon.
 OTHER_REPO_MOVES_S=7200
-only_other_repos_tasks() {
-  local to="$1" paths path
+HOME_DAEMON_RECORD='^plan/(feedback/[A-Za-z0-9._-]+\.yaml|review-findings/pr-[0-9]+/[0-9a-f]+\.md)$'
+home_daemon_is_another() {
+  local url
+  url="$(git -C "$engine" remote get-url origin 2>/dev/null)" || return 1
+  [[ "$url" =~ github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$ ]] || return 1
+  url="${BASH_REMATCH[1]%.git}"
+  [ "${url,,}" != "${repo,,}" ]
+}
+only_other_daemons_records() {
+  local to="$1" paths path tasks=0
   [ "$((now - since_s))" -lt "$OTHER_REPO_MOVES_S" ] || return 1
   run_bounded git -C "$checkout" fetch --quiet --no-tags --no-write-fetch-head --no-auto-maintenance --refmap="" origin refs/heads/main 2>/dev/null || return 1
   git -C "$checkout" merge-base --is-ancestor "$base_sha" "$to" 2>/dev/null || return 1
   paths="$(git -C "$checkout" diff --name-only --no-renames "$base_sha" "$to")" || return 1
   [ -n "$paths" ] || return 1
   while IFS= read -r path; do
-    [[ "$path" =~ ^plan/tasks\.d/[A-Za-z0-9._-]+\.yaml$ ]] || return 1
+    if [[ "$path" =~ ^plan/tasks\.d/[A-Za-z0-9._-]+\.yaml$ ]]; then tasks=1; continue; fi
+    [[ "$path" =~ $HOME_DAEMON_RECORD ]] && home_daemon_is_another || return 1
   done <<< "$paths"
+  [ "$tasks" -eq 1 ] || return 0
   # Whole files as context, so both the old and the new text of every record pass through one read.
-  git -C "$checkout" diff --no-color --no-ext-diff --no-textconv --text --no-renames --unified=1000000 "$base_sha" "$to" | awk -v own="${repo##*/}" '
+  git -C "$checkout" diff --no-color --no-ext-diff --no-textconv --text --no-renames --unified=1000000 "$base_sha" "$to" -- plan/tasks.d | awk -v own="${repo##*/}" '
     function side(k) { if (records[k] != ids[k] || records[k] != repos[k]) bad = 1; total += records[k] }
     function close_file() { if (files) { total = 0; side("-"); side("+"); if (!total) bad = 1 }; split("", records); split("", ids); split("", repos) }
     function count(k, line, value) {
@@ -190,7 +202,7 @@ if [ "$mode" = full ]; then
   remote_line="$(run_bounded git -C "$checkout" ls-remote --heads origin refs/heads/main)" || exit 2
   remote_sha="${remote_line%%[[:space:]]*}"
   [[ "$remote_sha" =~ ^[0-9a-f]{40}$ ]] || exit 2
-  if [ "$remote_sha" != "$base_sha" ] && ! only_other_repos_tasks "$remote_sha"; then exit 10; fi
+  if [ "$remote_sha" != "$base_sha" ] && ! only_other_daemons_records "$remote_sha"; then exit 10; fi
   for source in dependabot code-scanning secret-scanning; do
     if newer_than_park created_at 900 "repos/$repo/$source/alerts?state=open&sort=created&direction=desc&per_page=1"; then exit 10; fi
   done

@@ -177,6 +177,16 @@ test("a record the landing refuses answers its entry with the reason and gives i
   assert.deepEqual([g.answer()!.status, g.answer()!.draft_outcome], ["rejected", "the plan destination gate refused it"]);
 });
 
+test("W1-T18889 criterion 3: a rejected draft's reason names no id that was given back", async (t) => {
+  const [other] = loadPlanFromYaml(draftOf({ id: "W1-T7", verify: "auto", risk: "low", status: "queued", attempts: 0, title: "Another task" }), "other").tasks;
+  const f = host(t, [entryOf(draftOf({ title: "The landing refuses a record and quotes its id" }))], [other!]);
+  f.world.preflight = async () => ({ ok: false, unreadable: [], failures: [{ check: "task-id-existence" as const, firstLine: "W1-T90001 stands beside W1-T7" }] });
+  await runSessionDraftPass(f.ports);
+  assert.deepEqual([f.answer()!.status, f.released], ["rejected", ["W1-T90001"]]);
+  assert.match(f.answer()!.draft_outcome!, /W1-T<n> stands beside W1-T7/, "a filed task keeps its id, the returned one does not");
+  assert.doesNotMatch(f.answer()!.draft_outcome!, /W1-T90001/);
+});
+
 test("W1-T17902 criterion 5: an unreadable catalog or failed reservation leaves the draft waiting", async (t) => {
   const f = host(t, [entryOf(draftOf())]);
   const { catalog, reserve } = f.world;
