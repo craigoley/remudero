@@ -5,9 +5,8 @@ import { test } from "node:test";
 
 import type { Plan } from "#src/lib/plan.js";
 import { DEFAULT_SWEEP_POLICY, deriveDisposition, type OpenPrView } from "#src/lib/sweep.js";
-import { pendingAnswerForPr } from "#src/lib/tick-read-worker.js";
+import { buildOpenPrViewsAsync, pendingAnswerForPr } from "#src/lib/tick-read-worker.js";
 import { makeTempDir } from "#src/lib/tmp.js";
-import { buildOpenPrViews } from "#src/run-task.js";
 
 const NOTE = "keep the fallback context read-only";
 const CONSTRAINT = `Operator marked this run "wrong": ${NOTE}`;
@@ -27,7 +26,7 @@ function reviewRed(pendingAnswer: OpenPrView["pendingAnswer"]): OpenPrView {
 }
 
 /** The pendingAnswer the production view builder derives for one taskless PR (no trailer, no task-bearing branch). */
-function builtPendingAnswer(rows: Record<string, unknown>[]): OpenPrView["pendingAnswer"] {
+async function builtPendingAnswer(rows: Record<string, unknown>[]): Promise<OpenPrView["pendingAnswer"]> {
   const ledger = join(makeTempDir("pending-answer-for-pr"), "ledger.ndjson");
   writeFileSync(ledger, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
   const listed = {
@@ -35,10 +34,10 @@ function builtPendingAnswer(rows: Record<string, unknown>[]): OpenPrView["pendin
     updated_at: "2026-12-20T00:00:00Z", created_at: "2026-12-20T00:00:00Z",
     head: { ref: "hand-fix", sha: "sha77", repo: { full_name: "o/r" } },
   };
-  const views = buildOpenPrViews("o", "r", ledger, {
+  const views = await buildOpenPrViewsAsync("o", "r", ledger, {
     requiredContexts: () => ["ci-gate"], readCiGateRequired: () => [], readMainPlan: () => NO_PLAN,
     fetchCiFailureEvidence: () => [],
-    fetch: (args) => {
+    fetchAsync: async (args) => {
       const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
       if (path.includes("/pulls?")) return path.includes("state=open") ? [listed] : [];
       if (path.includes("/issues?")) return [];
@@ -53,16 +52,16 @@ function builtPendingAnswer(rows: Record<string, unknown>[]): OpenPrView["pendin
   return views[0]!.pendingAnswer;
 }
 
-test("pendingAnswerForPr reads an unfiled PR's operator verdict recorded under PR-<n>", () => {
+test("pendingAnswerForPr reads an unfiled PR's operator verdict recorded under PR-<n>", async () => {
   const answer = pendingAnswerForPr(undefined, 77, [verdict("PR-77")], []);
   assert.equal(answer?.constraint, CONSTRAINT);
   assert.equal(deriveDisposition(reviewRed(undefined), DEFAULT_SWEEP_POLICY).reason.includes("answered"), false);
   const rearmed = deriveDisposition(reviewRed(answer), DEFAULT_SWEEP_POLICY);
   assert.equal(rearmed.disposition, "blocked-fixable");
   assert.match(rearmed.reason, /operator answered the clarification question/);
-  assert.equal(builtPendingAnswer([verdict("PR-77")])?.constraint, CONSTRAINT, "the view builder reads it too");
+  assert.equal((await builtPendingAnswer([verdict("PR-77")]))?.constraint, CONSTRAINT, "the view builder reads it too");
   const dispatched = { step: "fix.dispatch", task_id: "PR-77", ts: "2026-12-20T11:00:00Z" };
-  assert.equal(builtPendingAnswer([verdict("PR-77"), dispatched])?.spent, true, "the PR-<n> fix round spends it");
+  assert.equal((await builtPendingAnswer([verdict("PR-77"), dispatched]))?.spent, true, "the PR-<n> fix round spends it");
   assert.equal(pendingAnswerForPr(undefined, 78, [verdict("PR-77")], []), undefined, "another PR's note is not read");
 });
 
