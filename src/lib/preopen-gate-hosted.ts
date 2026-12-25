@@ -36,7 +36,7 @@ export const HOSTED_GATE_ARTIFACT_MAX_BYTES = 256 * 1024;
 
 export type HostedGateOutcome =
   | "answered" // the hosted gate ended and its summary was read
-  | "not_pushed" // the host's own pre-push checks or the secret scan did not pass, so nothing was sent
+  | "not_pushed" // the head was not read, or its secret scan did not pass, so nothing was sent
   | "push_failed" | "event_refused"
   | "never_started" // no run holds this gate id
   | "unfinished" // the run was still going when the host's gate ended
@@ -80,7 +80,7 @@ export interface HostedGateRecord {
   /** W1-T18857: whose fast gate decided this build, and, when it was the host's, why. */
   decidedBy?: "hosted" | "host";
   hostDecides?: string;
-  /** How long the build waited for the answer before it was decided, or before the host's own gate began. */
+  /** How long the build waited for the answer, whether or not one came. */
   waitedMs?: number;
   /** What the host's own fast gate came to, before its pre-push checks and filed proofs, which run on the host only. */
   hostResult?: string;

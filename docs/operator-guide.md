@@ -344,7 +344,8 @@ required check that runs each one. If a job cannot be confirmed in ci.yml, its c
 
 A build of core is gated before its PR opens. GitHub's free runner runs that gate (`.github/workflows/preopen-gate.yml`),
 and its answer, pass or fail, decides the build. The host's own gate decides when GitHub gives no answer or its recent
-answers cannot be relied on, and for one head in ten, so that the two gates are still compared.
+answers cannot be relied on, and for one head in ten, so that the two gates are still compared. The head is sent as soon as
+its new commits have passed the secret scan. The other pre-push checks run beside the hosted gate, and a build waits for both.
 
 The `implement.preopen_gate` ledger row says which gate decided a build: `decided_by` is `hosted` or `host`, and
 `host_decides` gives the reason whenever the host's gate decided. `RMD_PREOPEN_GATE=full` always uses the host's gate.

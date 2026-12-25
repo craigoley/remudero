@@ -41,7 +41,7 @@ async function gate({ world = {}, rows = AGREED, host = HOST_PASS, head = OTHER_
   let hostRuns = 0;
   const result = await runPreopenGate("/nowhere", {
     clock: clockFromMillisFn(() => (now += 1_000)), scanProcfsWrites: () => [], env: {},
-    runPushGate: async () => ({ kind: "pass", reused: true, key: { ...KEY, head } }),
+    runPushGate: async (_cwd, onScanned) => { onScanned?.({ ...KEY, head }); return { kind: "pass", reused: true, key: { ...KEY, head } }; },
     history: { stateDir: "/nowhere", readRows: () => rows },
     hosted: async () => hosted.run, hostedLooks: { firstLookMs: 0, lookEveryMs: 0 },
     runGate: async () => { hostRuns += 1; return host; }, ...extra,
@@ -151,15 +151,14 @@ test("W1-T18857 criterion 3: when the host decides, both gates still run and are
 test("W1-T18857 criterion 4: the checks that run on the host only still judge a build that a hosted pass decided", async () => {
   const procfs = await gate({ extra: { scanProcfsWrites: () => ["test/x.test.ts:3"] } });
   assert.ok(procfs.result.kind === "fail" && procfs.result.failedSteps[0]!.startsWith("procfs-write: "));
-  let asked = 0;
-  const refused = await gate({ extra: { runPushGate: async () => {
-    asked += 1;
-    return asked === 1 ? { kind: "pass", reused: false, key: { ...KEY, head: OTHER_HEAD } } : { kind: "refused", detail: "rule15", key: { ...KEY, head: OTHER_HEAD } };
+  const refused = await gate({ extra: { runPushGate: async (_cwd, onScanned) => {
+    onScanned?.({ ...KEY, head: OTHER_HEAD });
+    return { kind: "refused", detail: "rule15", key: { ...KEY, head: OTHER_HEAD } };
   } } });
   assert.ok(refused.result.kind === "fail");
   assert.deepEqual([refused.result.failedSteps, refused.hostRuns()], [["push-gate: rule15"], 0]);
   const never = await gate({ extra: { runPushGate: async () => ({ kind: "refused", detail: "rule15", key: { ...KEY, head: OTHER_HEAD } }) } });
-  assert.deepEqual([never.result.kind, never.events, never.row.host_decides], ["fail", [], "nothing was sent"], "a head the checks refuse is not published");
+  assert.deepEqual([never.result.kind, never.events, never.row.host_decides], ["fail", [], "nothing was sent"], "a head whose secret scan did not pass is not published");
 });
 
 test("W1-T18857 criterion 4: a build that is stopped while it waits yields at once, starts no gate and leaves no ref", async () => {

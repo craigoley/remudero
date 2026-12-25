@@ -131,9 +131,11 @@ async function build(t: TestContext, { text, scanFrom, core = "remudero", child 
   else {
     await assert.rejects(withLiveWritesAllowed(() => withLiveSpawnAllowed(() => runUntilPush("D", {}, {
       root: root.dir, installRoot: install.dir, claudeBin: join(bin, "claude"),
-      runPushGate: async (cwd) => {
+      runPushGate: async (cwd, onScanned) => {
         const at = (rev: string) => seed.git("-C", cwd, "rev-parse", rev);
-        return { kind: "pass", reused: false, key: { tree: at("HEAD^{tree}"), head: at("HEAD"), base: scanFrom ?? at("origin/main"), recipe: "fixture" } };
+        const key = { tree: at("HEAD^{tree}"), head: at("HEAD"), base: scanFrom ?? at("origin/main"), recipe: "fixture" };
+        onScanned?.(key);
+        return { kind: "pass", reused: false, key };
       },
     }))), new RegExp(STOP_AT_PUSH));
   }

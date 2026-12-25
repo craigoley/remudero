@@ -948,7 +948,10 @@ export type PushGateOutcome =
 const refusalDetail = (err: unknown): string =>
   `${gateFailureDetail(err)}: ${String((err as { stderr?: unknown } | null)?.stderr ?? "").trim().split("\n").slice(-20).join("\n")}`.slice(0, 4000);
 
-export async function runPushGate(worktreePath: string, { verdicts = defaultPushGateVerdicts() }: { verdicts?: PushGateVerdicts } = {}): Promise<PushGateOutcome> {
+/** `onScanned` is told the key once the secret scan of that head has passed, before the rest of the gate runs. */
+export async function runPushGate(
+  worktreePath: string, { verdicts = defaultPushGateVerdicts(), onScanned }: { verdicts?: PushGateVerdicts; onScanned?: (key: PushGateKeyFields) => void } = {},
+): Promise<PushGateOutcome> {
   if (verdicts === undefined) return { kind: "skipped", reason: "no verdict store outside the daemon" };
   const read = (a: string[]) => hostWorktreeGitAsync(worktreePath, a);
   try {
@@ -960,6 +963,7 @@ export async function runPushGate(worktreePath: string, { verdicts = defaultPush
     // W1-T18479: the scan git runs on the push itself, asked here so that its refusal goes back to the builder.
     const scan = await runHookAsync(worktreePath, { ...gate, hook: join(HOST_HOOKS_DIR, "pre-push") });
     if (scan.refused) return { kind: "refused", detail: refusalDetail(scan.err), key };
+    onScanned?.(key);
     const outcome = await runStepsAsync(pushGateSteps(worktreePath, gate, read, () => runHookAsync(worktreePath, gate), verdicts, "runPushGate"));
     if (outcome === undefined) return { kind: "pass", reused: true, key };
     if (!outcome.refused) return { kind: "pass", reused: false, key };
