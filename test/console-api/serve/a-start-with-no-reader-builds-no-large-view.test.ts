@@ -110,6 +110,8 @@ test("W1-T18973 criterion 3: with no reader, the first comparison is due ten min
   s.pass(1);
   await until(() => s.said("read_model.view_lane_restarted").length === 1, "the comparison built its view");
   assert.deepEqual(s.said("read_model.view_lane_restarted").map((row) => row.reason), ["comparison"]);
+  // The lane logs its restart before the build is heard of, so wait for that too.
+  await until(() => s.built().length > 0, "the build was reported");
   assert.deepEqual(s.built(), ["workstreams"]);
   assert.ok(READ_MODEL_HEAVY_IDLE_MS < READ_MODEL_COMPARE_EVERY_MS, "a start does not cost a view the hour it would have waited");
 });
