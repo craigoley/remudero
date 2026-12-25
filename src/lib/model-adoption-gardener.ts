@@ -12,6 +12,13 @@
  *   - `prune`: a model the vendor retired, or one whose trial ended against it, leaves the table.
  * A dearer successor never reaches this garden's candidates: the watch asks the operator instead.
  *
+ * A Codex release takes the same steps over the `capabilities.codex` rows. The successor watch (model-availability.ts)
+ * records the account's catalog, and this garden reads OpenAI's prices when it lists an untried release. The incumbent is
+ * the first entry of the rows its family leads. `start-trial` lists the release right behind it and registers one trial,
+ * which covers all those rows; the router puts the trial's arm ahead of the row (model-trial.ts). `adopt` moves the winner
+ * to the head of those rows, and older models trail. It changes no `capabilities.cash` row, and a withheld model
+ * (withheld-models.ts) reaches no file.
+ *
  * Every action is a reconciliation of the committed files with settled evidence, not a preference, so none waits on the
  * garden's class draw (`preempt`), and each class is judged by its PR: a merge credits it, and closing one declines it.
  */
@@ -22,9 +29,14 @@ import { withReceiptIdentity } from "./benchmark-run.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import type { DeclinedGardenTarget, GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
+import { CODEX_RELEASE_STATE_FILENAME, generationOf, OPENAI_PRICING_SOURCE, parseOpenAiPricing, readCodexReleaseState, readOpenAiPricing,
+  type CodexPriceTier } from "./model-availability.js";
+import { humanGatedFamily } from "./model-gate.js";
 import { loadMounts, mountsPath } from "./mounts.js";
-import { CLEARLY_BETTER_MAX_COST_RATIO, MODEL_TRIALS_FILE, MODEL_TRIAL_RESULT_STEP, parseModelTrials, type ModelTrial } from "./model-trial.js";
+import { CLEARLY_BETTER_MAX_COST_RATIO, CODEX_TRIALS_KEY, MODEL_TRIALS_FILE, MODEL_TRIAL_RESULT_STEP, parseCodexModelTrials, parseModelTrials,
+  type CodexTrialPrice, type ModelTrial } from "./model-trial.js";
 import { escapeGrepLiteral, renderAcceptanceBlock } from "./plan-pr-emitter.js";
+import { namesWithheldModel } from "./withheld-models.js";
 import type { spawnWorker } from "./worker.js";
 
 export const MODEL_ADOPTION_GARDEN_NAME = "model-adoption";
@@ -69,6 +81,20 @@ export interface ModelAdoptionInventory {
   verdicts: ReadonlyMap<string, ModelTrialVerdict>;
   /** Whether the fleet's CLI and subscription answered as each unregistered release, by model id. */
   probes: ReadonlyMap<string, ServedProbe>;
+  /** The Codex releases against the rows their families lead. The account's catalog lists them, so none is probed. */
+  codexReleases?: CodexRelease[];
+  codexTrials?: ModelTrialRecord[];
+}
+
+export interface CodexRelease {
+  model: string;
+  /** The capability its trial is registered under: the one whose work prefers Codex, so the trial gets tasks. */
+  capability: string;
+  incumbent: string;
+  decision: "trial" | "operator" | "wait";
+  reason: string;
+  price: CodexPriceTier[];
+  incumbentPrice: CodexPriceTier[];
 }
 
 /** The `sonnet` alias also carries the reviews, so its trial must compare reviews too (`reviews: true`) before it adopts. */
@@ -80,6 +106,10 @@ export interface ModelAdoptionAction extends GardenAction<ModelAdoptionClass> {
   model: string;
   /** The model it is measured against or moves from; absent for a retired one. */
   other?: string;
+  /** Absent: a Claude action. */
+  provider?: "codex";
+  /** A Codex trial's registered prices. */
+  prices?: { baseline: CodexTrialPrice; candidate: CodexTrialPrice };
 }
 
 // The table's own text.
@@ -121,7 +151,7 @@ function requireRow(lines: readonly string[], path: readonly string[], key: stri
 /** Rewrite one capability's flow list, keeping its spacing and any trailing comment. */
 function withCandidates(line: string, change: (models: string[]) => string[]): string {
   const match = /^(.*?\[)([^\]]*)(\].*)$/.exec(line);
-  if (!match) throw new Error(`model adoption: a claude_candidates row is not a one-line list: ${line.trim()}`);
+  if (!match) throw new Error(`model adoption: a claude_candidates or codex row is not a one-line list: ${line.trim()}`);
   return `${match[1]}${change(match[2]!.split(",").map((model) => model.trim()).filter(Boolean)).join(", ")}${match[3]}`;
 }
 
@@ -192,6 +222,97 @@ function stillNamed(text: string, capability: string, model: string): boolean {
     [...line.replace(/\s#.*$/, "").matchAll(name)].some((match) => match[0] === model || /\bmodel: *["']?$/.test(line.slice(0, match.index))));
 }
 
+/** One `capabilities.codex` row: its line, and the models it lists in order. */
+interface CodexRow { capability: string; at: number; models: string[] }
+
+function codexRowsOf(text: string): CodexRow[] {
+  const lines = text.split("\n");
+  const block = blockRange(lines, ["capabilities", "codex"]);
+  if (block === undefined) return [];
+  const rows: CodexRow[] = [];
+  let capability = "";
+  for (let at = block.start; at < block.end; at += 1) {
+    const key = rowKey(lines[at]!);
+    if (key === undefined) continue;
+    const list = /^[^#]*\[([^\]]*)\]/.exec(lines[at]!)?.[1];
+    if (list === undefined) capability = key;
+    else rows.push({ capability, at, models: list.split(",").map((id) => id.trim()).filter(Boolean) });
+  }
+  return rows;
+}
+
+/** Rewrite each Codex row that `change` moves, keeping spacing and comments. */
+function withCodexRows(text: string, change: (models: string[]) => string[]): string {
+  const lines = text.split("\n");
+  for (const row of codexRowsOf(text)) lines[row.at] = withCandidates(lines[row.at]!, change);
+  return lines.join("\n");
+}
+
+/** `model` listed right behind the incumbent in each row the incumbent leads, so the merge moves no traffic. */
+export const withCodexTrialCandidate = (text: string, model: string, incumbent: string): string =>
+  withCodexRows(text, (models) => (models[0] !== incumbent || models.includes(model) ? models : [incumbent, model, ...models.slice(1)]));
+
+/** `to` at the head of each row `from` led; `from` and the rest trail. */
+export const withCodexHead = (text: string, from: string, to: string): string =>
+  withCodexRows(text, (models) => (models[0] !== from ? models : [to, ...models.filter((id) => id !== to)]));
+
+/** The Codex rows without `model`, which leads none of them when this is called. */
+export const withoutCodexModel = (text: string, model: string): string =>
+  withCodexRows(text, (models) => models.filter((id) => id !== model));
+
+/** Each family that leads a Codex row, with the newest model its rows start at: the incumbent a release is compared with.
+ *  Its trial is registered under the first capability it leads that prefers Codex, else the first it leads. */
+function codexLeads(mounts: string): { capability: string; family: string; generation: number; incumbent: string }[] {
+  const lines = mounts.split("\n");
+  const prefersCodex = (capability: string): boolean => /: *codex\b/.test(lines[rowIndex(lines, ["capabilities", "provider_preference"], capability)] ?? "");
+  const found = new Map<string, { capability: string; family: string; generation: number; incumbent: string }>();
+  for (const { capability, models } of codexRowsOf(mounts)) {
+    const incumbent = models[0] ?? "";
+    const parsed = generationOf(incumbent);
+    if (!parsed) continue;
+    const held = found.get(parsed.family);
+    const lead = parsed.generation > (held?.generation ?? -Infinity) ? { incumbent, ...parsed } : held!;
+    const tried = held && (prefersCodex(held.capability) || !prefersCodex(capability)) ? held.capability : capability;
+    found.set(parsed.family, { ...lead, capability: tried });
+  }
+  return [...found.values()];
+}
+
+/** No tier of `price` costs more than the incumbent's in the same place, cached input included. */
+const codexNoDearer = (price: readonly CodexPriceTier[], incumbent: readonly CodexPriceTier[]): boolean =>
+  price.length === incumbent.length && price.every((tier, i) => {
+    const lead = incumbent[i]!;
+    return tier.inputUsdPerMillion <= lead.inputUsdPerMillion && tier.outputUsdPerMillion <= lead.outputUsdPerMillion &&
+      (tier.cachedInputUsdPerMillion ?? tier.inputUsdPerMillion) <= (lead.cachedInputUsdPerMillion ?? lead.inputUsdPerMillion);
+  });
+
+const codexPriceText = (tiers: readonly CodexPriceTier[]): string =>
+  tiers.map((tier) => `$${tier.inputUsdPerMillion} in / $${tier.outputUsdPerMillion} out per 1M`).join(", then ");
+
+/** The newest listed successor of each family the Codex rows lead. A human-gated or withheld model is never one. */
+export function classifyCodexReleases(mounts: string, listed: readonly string[], prices: ReadonlyMap<string, CodexPriceTier[]>,
+  withheld: (model: string) => boolean = namesWithheldModel): CodexRelease[] {
+  return codexLeads(mounts).flatMap(({ capability, family, generation, incumbent }) => {
+    const successor = listed
+      .flatMap((model) => {
+        const parsed = generationOf(model);
+        return parsed?.family === family && parsed.generation > generation && humanGatedFamily(model) === undefined && !withheld(model)
+          ? [{ model, generation: parsed.generation }] : [];
+      })
+      .sort((a, b) => b.generation - a.generation)[0];
+    if (successor === undefined) return [];
+    const { model } = successor;
+    const price = prices.get(model) ?? [];
+    const incumbentPrice = prices.get(incumbent) ?? [];
+    // The positive control: with no price for the model the fleet runs, nothing is compared.
+    const unpriced = incumbentPrice.length === 0 ? incumbent : price.length === 0 ? model : undefined;
+    const decision = unpriced !== undefined ? "wait" as const : codexNoDearer(price, incumbentPrice) ? "trial" as const : "operator" as const;
+    const reason = unpriced !== undefined ? `the standard-tier table has no price for ${unpriced}`
+      : `${model} costs ${codexPriceText(price)}; ${incumbent} costs ${codexPriceText(incumbentPrice)}`;
+    return [{ model, capability, incumbent, decision, reason, price, incumbentPrice }];
+  });
+}
+
 // What the evidence says.
 
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set(["concluded", "underpowered", "stopped-harm"]);
@@ -222,7 +343,8 @@ export function candidateEvidence(trials: readonly ModelTrialRecord[], verdicts:
     const verdict = verdicts.get(trial.id);
     const candidate = trial.arms.candidate.modelId;
     const baseline = trial.arms.baseline.modelId;
-    const unreviewed = trial.capability === REVIEWING_CAPABILITY && trial.reviews !== true;
+    // A Codex row serves builds and fixes; the reviews stay with their role preference, so none is compared.
+    const unreviewed = trial.provider !== "codex" && trial.capability === REVIEWING_CAPABILITY && trial.reviews !== true;
     const { effort } = trial.arms.candidate;
     const lead = effort !== undefined ? undefined : verdict?.defaultArm === "baseline" ? baseline : verdict?.defaultArm === "candidate" && !unreviewed ? candidate : undefined;
     const ended = verdict !== undefined && TERMINAL_STATUSES.has(verdict.status);
@@ -233,14 +355,61 @@ export function candidateEvidence(trials: readonly ModelTrialRecord[], verdicts:
   });
 }
 
+/** A new trial's rules: the template's, under the cost limit for new trials, with as many days to decide. */
+const decisionFrom = (template: ModelTrialRecord, today: string): ModelTrialRecord["decision"] => ({ ...template.decision, clearlyBetterMaxCostRatio: CLEARLY_BETTER_MAX_COST_RATIO,
+  stopOn: fixedClock(Date.parse(today) + Date.parse(template.decision.stopOn) - Date.parse(template.startedOn)).iso().slice(0, 10) });
+
 /** A new trial's record: the newest one's rules, taken from this capability when it has had a trial before, and as many days to decide. */
 export function trialRecordFor(release: Pick<ClaudeRelease, "model" | "incumbent" | "capability">, trials: readonly ModelTrialRecord[], today: string): ModelTrialRecord {
   const template = trials.find((trial) => trial.capability === release.capability) ?? trials[0];
   if (template === undefined) throw new Error(`model adoption: ${TRIALS_PATH} holds no record whose rules a new trial can follow`);
   const { reviews, closed: _closed, ...rules } = template;
   return { ...rules, ...(release.capability === REVIEWING_CAPABILITY && reviews ? { reviews } : {}), id: `${release.model}-vs-${release.incumbent}`, capability: release.capability, startedOn: today,
-    decision: { ...template.decision, clearlyBetterMaxCostRatio: CLEARLY_BETTER_MAX_COST_RATIO, stopOn: fixedClock(Date.parse(today) + Date.parse(template.decision.stopOn) - Date.parse(template.startedOn)).iso().slice(0, 10) },
+    decision: decisionFrom(template, today),
     arms: { baseline: { ...template.arms.baseline, modelId: release.incumbent }, candidate: { ...template.arms.candidate, modelId: release.model } } };
+}
+
+/** A Codex trial takes only the template's rules: no sealed builds, reviews or wait, which run Claude. */
+function codexTrialRecordFor(action: ModelAdoptionAction, templates: readonly ModelTrialRecord[], today: string): ModelTrialRecord {
+  const template = templates.find((trial) => trial.capability === action.capability) ?? templates[0];
+  if (template === undefined) throw new Error(`model adoption: ${TRIALS_PATH} holds no record whose rules a new trial can follow`);
+  const { capability, model, other, prices } = action;
+  return { id: `${model}-vs-${other}`, capability, provider: "codex", startedOn: today, decision: decisionFrom(template, today),
+    arms: { baseline: { modelId: other!, price: prices!.baseline }, candidate: { modelId: model, price: prices!.candidate } } };
+}
+
+/** The same reconciliation for the Codex rows and trials. */
+function codexAdoptionActions(inv: ModelAdoptionInventory): ModelAdoptionAction[] {
+  const trials = inv.codexTrials ?? [];
+  const rows = codexRowsOf(inv.mounts);
+  const lists = (model: string): boolean => rows.some((row) => row.models.includes(model));
+  const leads = (model: string): boolean => rows.some((row) => row.models[0] === model);
+  const evidence = candidateEvidence(trials, inv.verdicts);
+  const actions: ModelAdoptionAction[] = [];
+  for (const e of evidence) {
+    if (e.lead === undefined) continue;
+    const from = e.lead === e.candidate ? e.baseline : e.candidate;
+    if (!leads(from) || !lists(e.lead)) continue;
+    actions.push({ provider: "codex", class: e.lead === e.candidate ? "adopt" : "roll-back", target: `codex:${from}->${e.lead}`,
+      capability: e.capability, model: e.candidate, other: e.baseline, reason: e.why });
+  }
+  const inTrial = new Set(evidence.filter((e) => !e.ended).flatMap((e) => [e.candidate, e.baseline]));
+  // A head that this plan moves is no incumbent: its release is compared with the new head on the next pass.
+  const moving = new Set(actions.map((a) => (a.class === "adopt" ? a.other! : a.model)));
+  for (const { model, capability, incumbent, decision, reason, price, incumbentPrice } of inv.codexReleases ?? []) {
+    // One trial at a time on a family's rows: a second would split the same tasks. A release tried once is not tried again.
+    if (inTrial.has(incumbent) || moving.has(incumbent) || decision !== "trial" || inv.trials.length + trials.length === 0) continue;
+    if (trials.some((trial) => trial.arms.candidate.modelId === model)) continue;
+    actions.push({ provider: "codex", class: "start-trial", target: `codex:${model}`, capability, model, other: incumbent, reason,
+      prices: { baseline: incumbentPrice[0]!, candidate: price[0]! } });
+  }
+  const winners = new Set(evidence.filter((e) => e.won).map((e) => e.candidate));
+  for (const e of evidence) {
+    if (!e.lost || inTrial.has(e.candidate) || winners.has(e.candidate) || leads(e.candidate) || !lists(e.candidate)) continue;
+    actions.push({ provider: "codex", class: "prune", target: `codex:${e.candidate}`, capability: e.capability, model: e.candidate, other: e.baseline,
+      reason: `it lost its trial: ${e.why}` });
+  }
+  return actions;
 }
 
 /** Every reconciliation the committed files still need, the ones that protect the fleet first. */
@@ -278,15 +447,16 @@ export function modelAdoptionCandidates(inv: ModelAdoptionInventory, declined: r
     if (inTrial.has(model) || takingPins.has(model) || !candidatesOf(inv.mounts, capability).includes(model) || stillNamed(inv.mounts, capability, model)) continue;
     actions.push({ class: "prune", target: `${capability}:${model}`, capability, model, reason });
   }
+  actions.push(...codexAdoptionActions(inv));
   return actions.filter((action, i) => !declined.some((d) => d.class === action.class && d.target === action.target) &&
     actions.findIndex((other) => other.class === action.class && other.target === action.target) === i);
 }
 
 // The files.
 
-const readTrials = (root: string): ModelTrialRecord[] => {
+const readTrials = (root: string, parse: (source: string) => ModelTrialRecord[] = parseModelTrials): ModelTrialRecord[] => {
   const path = join(root, TRIALS_PATH);
-  return existsSync(path) ? parseModelTrials(readFileSync(path, "utf8")) : [];
+  return existsSync(path) ? parse(readFileSync(path, "utf8")) : [];
 };
 
 /** The last result row of each trial, in ledger order. */
@@ -305,6 +475,10 @@ export interface ModelAdoptionPorts {
   /** The ledger's `model_trial.result` rows, oldest first. The caller reads them, because importing the config garden's
    *  reader here would add this module to the source tree's import ring. */
   ledgerRows: () => ReadonlyArray<Record<string, unknown>>;
+  /** OpenAI's pricing page. Absent: the public page. */
+  readCodexPricing?: () => Promise<string>;
+  /** Which models may not be named in public yet. Absent: the committed list (withheld-models.ts). */
+  withheld?: (model: string) => boolean;
 }
 
 /** One short answer from exactly `model`, on the fleet's own CLI and subscription. The router may fall back to an older
@@ -330,16 +504,21 @@ export function applyModelAdoption(root: string, actions: readonly ModelAdoption
   const before = readFileSync(path, "utf8");
   let text = before;
   const trials = readTrials(root);
+  const codexTrials = readTrials(root, parseCodexModelTrials);
   const added: ModelTrialRecord[] = [];
+  const addedCodex: ModelTrialRecord[] = [];
   const pruned = new Set<string>();
-  for (const { class: actionClass, capability, model, other } of actions) {
+  for (const action of actions) {
+    const { class: actionClass, capability, model, other, provider } = action;
+    const codex = provider === "codex";
     if (actionClass === "start-trial") {
-      text = withTrialCandidate(text, capability, model, other!);
-      added.push(trialRecordFor({ model, incumbent: other!, capability }, trials, today));
-    } else if (actionClass === "adopt") text = withLeadMoved(text, capability, other!, model);
-    else if (actionClass === "roll-back") text = withLeadMoved(text, capability, model, other!);
+      text = codex ? withCodexTrialCandidate(text, model, other!) : withTrialCandidate(text, capability, model, other!);
+      if (codex) addedCodex.push(codexTrialRecordFor(action, [...codexTrials, ...trials], today));
+      else added.push(trialRecordFor({ model, incumbent: other!, capability }, trials, today));
+    } else if (actionClass === "adopt") text = codex ? withCodexHead(text, other!, model) : withLeadMoved(text, capability, other!, model);
+    else if (actionClass === "roll-back") text = codex ? withCodexHead(text, model, other!) : withLeadMoved(text, capability, model, other!);
     else {
-      text = withoutModel(text, capability, model);
+      text = codex ? withoutCodexModel(text, model) : withoutModel(text, capability, model);
       pruned.add(model);
     }
   }
@@ -349,13 +528,20 @@ export function applyModelAdoption(root: string, actions: readonly ModelAdoption
     loadMounts(path);
     paths.push(MOUNTS_FILE);
   }
-  const kept = trials.map((trial) => (pruned.has(trial.arms.candidate.modelId) || pruned.has(trial.arms.baseline.modelId) ? { ...trial, closed: true } : trial));
-  if (added.length > 0 || kept.some((trial, i) => trial !== trials[i] && !trials[i]!.closed)) {
+  // Claude and Codex ids never meet, so one set closes both lists.
+  const closing = (records: ModelTrialRecord[]): ModelTrialRecord[] => records.map((trial) =>
+    (!trial.closed && (pruned.has(trial.arms.candidate.modelId) || pruned.has(trial.arms.baseline.modelId)) ? { ...trial, closed: true } : trial));
+  const kept = closing(trials);
+  const keptCodex = closing(codexTrials);
+  const changed = added.length + addedCodex.length > 0 || kept.some((trial, i) => trial !== trials[i]) || keptCodex.some((trial, i) => trial !== codexTrials[i]);
+  if (changed) {
     // Newest first: the router sends a task to the first trial that covers it, and a decided trial still covers its capability.
     const file = join(root, TRIALS_PATH);
     const document = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>) : {};
-    const registered = JSON.stringify({ ...document, trials: [...added, ...kept] }, null, 2) + "\n";
+    const codex = [...addedCodex, ...keptCodex];
+    const registered = JSON.stringify({ ...document, trials: [...added, ...kept], ...(codex.length > 0 ? { [CODEX_TRIALS_KEY]: codex } : {}) }, null, 2) + "\n";
     parseModelTrials(registered);
+    parseCodexModelTrials(registered);
     writeAtomic(file, registered);
     paths.push(TRIALS_PATH);
   }
@@ -369,6 +555,13 @@ const TITLES: Record<ModelAdoptionClass, string> = {
   prune: "chore(mounts): the model adoption gardener removes models that are gone",
 };
 
+const CODEX_CLAIMS: Record<ModelAdoptionClass, (action: ModelAdoptionAction) => string> = {
+  "start-trial": (a) => `${a.model} is on trial against ${a.other}, where its family's Codex rows still start`,
+  adopt: (a) => `the Codex rows that ${a.other} led start at ${a.model}`,
+  "roll-back": (a) => `the Codex rows start at ${a.other} again`,
+  prune: (a) => `the Codex rows no longer list ${a.model}`,
+};
+
 const CLAIMS: Record<ModelAdoptionClass, (action: ModelAdoptionAction) => string> = {
   "start-trial": (a) => `${a.model} is on trial against ${a.other}, where the ${a.capability} aliases still start`,
   adopt: (a) => `the ${a.capability} aliases start at ${a.model}`,
@@ -380,18 +573,30 @@ const CLAIMS: Record<ModelAdoptionClass, (action: ModelAdoptionAction) => string
 const exactLineProof = (path: string, line: string): string => `grep: ^${escapeGrepLiteral(line)}$ in ${path}`;
 
 /** One proof per action: the line that action wrote, as it now reads. A listed model starts its trial with no new table row. */
-function prBody(root: string, actions: readonly ModelAdoptionAction[]): string {
-  const lines = readFileSync(mountsPath(root), "utf8").split("\n");
+function prBody(root: string, actions: readonly ModelAdoptionAction[], before: string): string {
+  const table = readFileSync(mountsPath(root), "utf8");
+  const lines = table.split("\n");
   const trials = readTrials(root);
-  const proofOf = (a: ModelAdoptionAction): string => a.class === "start-trial"
-    ? exactLineProof(TRIALS_PATH, `      "id": ${JSON.stringify(trials.find((trial) => trial.arms.candidate.modelId === a.model)!.id)},`)
-    : exactLineProof(MOUNTS_FILE, lines[requireRow(lines, a.class === "prune" ? CANDIDATES : ALIAS_LEAD, a.capability)]!);
+  const codexTrials = readTrials(root, parseCodexModelTrials);
+  /** A row the action rewrote, as a line the table did not hold before. */
+  const old = new Set(before.split("\n"));
+  const codexRow = (a: ModelAdoptionAction): string => {
+    const written = codexRowsOf(table).filter((row) => !old.has(lines[row.at]!));
+    return lines[written.find((row) => (a.class === "prune" ? !row.models.includes(a.model) : row.models[0] === (a.class === "adopt" ? a.model : a.other)))!.at]!;
+  };
+  const proofOf = (a: ModelAdoptionAction): string => {
+    if (a.class === "start-trial") {
+      const record = (a.provider === "codex" ? codexTrials : trials).find((trial) => trial.arms.candidate.modelId === a.model)!;
+      return exactLineProof(TRIALS_PATH, `      "id": ${JSON.stringify(record.id)},`);
+    }
+    return exactLineProof(MOUNTS_FILE, a.provider === "codex" ? codexRow(a) : lines[requireRow(lines, a.class === "prune" ? CANDIDATES : ALIAS_LEAD, a.capability)]!);
+  };
   return [
     "The model adoption gardener reconciles the mounts table with settled evidence.",
     "",
     ...actions.map((a) => `- **${a.class}** \`${a.model}\` (${a.capability}): ${a.reason}`),
     "",
-    renderAcceptanceBlock(actions.map((a) => ({ claim: CLAIMS[a.class](a), proof: proofOf(a) }))),
+    renderAcceptanceBlock(actions.map((a) => ({ claim: (a.provider === "codex" ? CODEX_CLAIMS : CLAIMS)[a.class](a), proof: proofOf(a) }))),
   ].join("\n");
 }
 
@@ -400,12 +605,29 @@ const mtime = (path: string): number => statSync(path, { throwIfNoEntry: false }
 export function modelAdoptionGardenSpec(deps: GardenerDeps, ports: ModelAdoptionPorts): GardenSpec<ModelAdoptionClass, ModelAdoptionInventory, ModelAdoptionAction, GardenCheckout> {
   const clock = deps.clock ?? systemClock;
   const releasePath = join(deps.stateDir, CLAUDE_RELEASE_STATE_FILENAME);
+  const codexPath = join(deps.stateDir, CODEX_RELEASE_STATE_FILENAME);
+  const withheld = ports.withheld ?? namesWithheldModel;
+  /** The listed Codex releases no trial has tried, priced. The page is read only when there is one. */
+  const codexReleases = async (mounts: string, tried: ReadonlySet<string>): Promise<CodexRelease[]> => {
+    const listed = (readCodexReleaseState(codexPath)?.listed ?? []).filter((model) => !tried.has(model));
+    if (classifyCodexReleases(mounts, listed, new Map(), withheld).length === 0) return [];
+    try {
+      const prices = parseOpenAiPricing(await (ports.readCodexPricing ?? readOpenAiPricing)());
+      // The positive control: a page that prices none of the models the rows name has moved, and never reads as "nothing new".
+      if (!codexRowsOf(mounts).some((row) => row.models.some((model) => prices.has(model)))) throw new Error("the standard-tier table prices no model the fleet routes");
+      return classifyCodexReleases(mounts, listed, prices, withheld);
+    } catch (error) {
+      // Nothing starts from a page that cannot be read; the next pass reads it again.
+      deps.log("model.successor.refused", { source: OPENAI_PRICING_SOURCE, reason: `Codex price read refused: ${String((error as Error)?.message ?? error)}` });
+      return [];
+    }
+  };
   return {
     name: MODEL_ADOPTION_GARDEN_NAME,
     classes: MODEL_ADOPTION_CLASSES,
     decision: MODEL_ADOPTION_CLASSES,
     preempt: () => true,
-    cheapFingerprint: () => [mtime(releasePath), mtime(mountsPath(deps.repoRoot)), mtime(join(deps.repoRoot, TRIALS_PATH)),
+    cheapFingerprint: () => [mtime(releasePath), mtime(codexPath), mtime(mountsPath(deps.repoRoot)), mtime(join(deps.repoRoot, TRIALS_PATH)),
       Math.floor(clock.now() / MODEL_ADOPTION_BUCKET_MS)].join(","),
     inventory: () => { throw new Error("model adoption: the release probe needs the awaited inventory"); },
     inventoryAsync: async () => {
@@ -417,22 +639,27 @@ export function modelAdoptionGardenSpec(deps: GardenerDeps, ports: ModelAdoption
         if (release.decision !== "trial" || trials.length === 0 || trials.some((trial) => trial.arms.candidate.modelId === release.model)) continue;
         probes.set(release.model, await ports.probe(release.model));
       }
-      return { releases, retired: reading?.retired ?? [], mounts: readFileSync(mountsPath(deps.repoRoot), "utf8"), trials, probes,
-        verdicts: trialVerdicts(ports.ledgerRows()) };
+      const mounts = readFileSync(mountsPath(deps.repoRoot), "utf8");
+      // A trial of a model that has since been withheld moves no public file either.
+      const codexTrials = readTrials(deps.repoRoot, parseCodexModelTrials).filter(({ arms }) => !withheld(arms.baseline.modelId) && !withheld(arms.candidate.modelId));
+      return { releases, retired: reading?.retired ?? [], mounts, trials, probes, codexTrials,
+        codexReleases: await codexReleases(mounts, new Set(codexTrials.map((trial) => trial.arms.candidate.modelId))), verdicts: trialVerdicts(ports.ledgerRows()) };
     },
     fingerprint: (inv) => JSON.stringify(modelAdoptionCandidates(inv).map((a) => [a.class, a.target])),
     candidates: (inv, _rng, declined) => modelAdoptionCandidates(inv, declined),
     pendingTargets: (plan) => plan.actions.map((a) => ({ class: a.class, target: a.target })),
     scorecard: (inv, plan) => ({
       releases: inv.releases.map((r) => ({ model: r.model, decision: r.decision, ...(inv.probes.has(r.model) ? inv.probes.get(r.model) : {}) })),
-      trials: candidateEvidence(inv.trials, inv.verdicts).map(({ candidate, why }) => ({ candidate, why })),
+      codexReleases: (inv.codexReleases ?? []).map(({ model, capability, decision, reason }) => ({ model, capability, decision, reason })),
+      trials: candidateEvidence([...inv.trials, ...(inv.codexTrials ?? [])], inv.verdicts).map(({ candidate, why }) => ({ candidate, why })),
       retired: inv.retired.map((r) => r.model), proposed: plan.actions.map((a) => `${a.class} ${a.target}`),
     }),
     apply: (ws, plan) => {
       const acting = plan.actions[0];
       if (!acting) return undefined;
+      const before = readFileSync(mountsPath(ws.root), "utf8");
       const paths = applyModelAdoption(ws.root, plan.actions, clock.iso().slice(0, 10));
-      return paths.length === 0 ? undefined : { paths, title: TITLES[acting.class], body: prBody(ws.root, plan.actions) };
+      return paths.length === 0 ? undefined : { paths, title: TITLES[acting.class], body: prBody(ws.root, plan.actions, before) };
     },
   };
 }

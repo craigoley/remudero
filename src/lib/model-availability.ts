@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Config } from "./config.js";
 import { enabledWorkerProviders } from "./config.js";
 import { cashConfiguredAccounts } from "./config-schema.js";
@@ -70,11 +70,115 @@ const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,95}$/;
 const GENERATIONAL_MODEL = /^gpt-(\d+(?:\.\d+)?)-([a-z0-9][a-z0-9-]*)$/i;
 const STATE_FILENAME = "model-successor-watch.json";
 
+export const OPENAI_PRICING_URL = "https://developers.openai.com/api/docs/pricing.md";
+/** BACKSTOP: a docs page is tens of kilobytes; this only stops a hostile or broken response. */
+export const MAX_OPENAI_PRICING_BYTES = 2 * 1024 * 1024;
+/** BACKSTOP: a docs page answers in well under a second; this fires only on a request that has hung. */
+const OPENAI_PRICING_TIMEOUT_MS = 20_000;
+/** How a ledger row names that page, beside the `cash` and `codex` catalogs. */
+export const OPENAI_PRICING_SOURCE = "openai-pricing";
+/** The last Codex catalog read, beside the successor watch's own state. The model-adoption garden reads it. */
+export const CODEX_RELEASE_STATE_FILENAME = "codex-release-watch.json";
+
+/** One price tier; a model has more than one when its price depends on the prompt length. */
+export interface CodexPriceTier {
+  inputUsdPerMillion: number;
+  outputUsdPerMillion: number;
+  cachedInputUsdPerMillion?: number;
+}
+
+export interface CodexReleaseReading {
+  readAt: string;
+  /** Every model id the account's Codex catalog listed. */
+  listed: string[];
+}
+
+const usd = (cell: string | undefined): number | undefined => {
+  const match = /^\$(\d+(?:\.\d+)?)(?![\d.,])/.exec(cell ?? "");
+  return match ? Number(match[1]) : undefined;
+};
+
+const cellsOf = (line: string): string[] => line.replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
+
+/** A table cell's model id, without its link, emphasis or a parenthesised context length. */
+const pricedModel = (cell: string): string | undefined => {
+  const id = cell.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/<[^>]*>[^<]*<\/[^>]*>|\([^)]*\)|[`*]/g, "").trim().toLowerCase();
+  return /^gpt-\d[a-z0-9.-]*$/.test(id) ? id : undefined;
+};
+
+/**
+ * The standard-tier prices of OpenAI's pricing page, by model id. A standard section opens at a heading or a content
+ * pane that names `standard`, and ends where another tier or another section of that level begins. A table counts when it
+ * has a model column and as many input as output columns; a model keeps the tiers of the first table that names it.
+ */
+export function parseOpenAiPricing(markdown: string): Map<string, CodexPriceTier[]> {
+  const prices = new Map<string, CodexPriceTier[]>();
+  let level = 0; // The heading level that opened the standard section; 0 outside one, 7 for a pane.
+  let columns: { model: number; input: number[]; output: number[]; cached: number[] } | undefined;
+  let here = new Set<string>();
+  let inTable = false;
+  for (const line of markdown.split("\n").map((raw) => raw.trim())) {
+    if (!line.startsWith("|")) {
+      inTable = false;
+      const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+      const marker = heading?.[2] ?? /data-value="([^"]*)"/.exec(line)?.[1];
+      if (marker === undefined) continue;
+      const depth = heading ? heading[1]!.length : 7;
+      if (/\bstandard\b/i.test(marker)) level = depth;
+      else if (/\b(batch|flex|priority|fast)\b/i.test(marker) || depth <= level || !heading) level = 0;
+      continue;
+    }
+    if (level === 0) continue;
+    const cells = cellsOf(line);
+    if (!inTable) {
+      inTable = true;
+      here = new Set();
+      const matching = (name: RegExp, not: RegExp): number[] => cells.flatMap((cell, i) => (name.test(cell) && !not.test(cell) ? [i] : []));
+      columns = { model: cells.findIndex((cell) => /model/i.test(cell)), input: matching(/input/i, /cache|audio|image/i),
+        output: matching(/output/i, /audio|image/i), cached: matching(/cached input/i, /audio|image/i) };
+      continue;
+    }
+    const model = columns && columns.model >= 0 && columns.input.length === columns.output.length ? pricedModel(cells[columns.model] ?? "") : undefined;
+    if (model === undefined || (prices.has(model) && !here.has(model))) continue;
+    const tiers = columns!.input.flatMap((at, i): CodexPriceTier[] => {
+      const inputUsdPerMillion = usd(cells[at]);
+      const outputUsdPerMillion = usd(cells[columns!.output[i]!]);
+      const cachedInputUsdPerMillion = usd(cells[columns!.cached[i] ?? -1]);
+      return inputUsdPerMillion === undefined || outputUsdPerMillion === undefined ? []
+        : [{ inputUsdPerMillion, outputUsdPerMillion, ...(cachedInputUsdPerMillion === undefined ? {} : { cachedInputUsdPerMillion }) }];
+    });
+    if (tiers.length === 0) continue;
+    here.add(model);
+    prices.set(model, [...(prices.get(model) ?? []), ...tiers]);
+  }
+  return prices;
+}
+
+/** Read the public pricing page: bounded in time and size. */
+export async function readOpenAiPricing(): Promise<string> {
+  const response = await fetch(OPENAI_PRICING_URL, { headers: { accept: "text/markdown" }, signal: AbortSignal.timeout(OPENAI_PRICING_TIMEOUT_MS) });
+  if (!response.ok) throw new Error(`${OPENAI_PRICING_URL} returned HTTP ${response.status}`);
+  const body = Buffer.from(await response.arrayBuffer());
+  if (body.byteLength > MAX_OPENAI_PRICING_BYTES) throw new Error(`${OPENAI_PRICING_URL} exceeds ${MAX_OPENAI_PRICING_BYTES} bytes`);
+  return body.toString("utf8");
+}
+
+/** The last catalog reading, or undefined when none was written yet. A torn file is no reading. */
+export function readCodexReleaseState(statePath: string): CodexReleaseReading | undefined {
+  try {
+    const value = JSON.parse(readFileSync(statePath, "utf8")) as Partial<CodexReleaseReading>;
+    return Array.isArray(value.listed) ? value as CodexReleaseReading : undefined;
+  } catch {
+    // No reading: the next measured read writes the file again, and no release starts from a torn one.
+    return undefined;
+  }
+}
+
 function modelIds(models: readonly string[]): string[] {
   return [...new Set(models.filter((model) => MODEL_ID.test(model)))].sort();
 }
 
-function generationOf(model: string): { generation: number; family: string } | undefined {
+export function generationOf(model: string): { generation: number; family: string } | undefined {
   const match = GENERATIONAL_MODEL.exec(model);
   if (!match) return undefined;
   return { generation: Number(match[1]), family: match[2].toLowerCase() };
@@ -329,6 +433,10 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
     { source: "cash", models: cash },
     { source: "codex", models: codex },
   ]);
+  if (codex.length > 0) {
+    const reading: CodexReleaseReading = { readAt: now().toISOString(), listed: [...codex] };
+    writeAtomic(join(dirname(statePath), CODEX_RELEASE_STATE_FILENAME), JSON.stringify(reading, null, 2) + "\n", { mode: 0o600 });
+  }
   const previous = readState(statePath);
   const nextState: SuccessorWatchState = { ...previous };
   const alerted: SuccessorAlert[] = [];

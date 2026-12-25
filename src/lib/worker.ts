@@ -115,7 +115,7 @@ import {
   routingExperimentFor,
   type ExperimentIntentionToTreat,
 } from "./routing-experiments.js";
-import { routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
+import { codexTrialCostUsd, routeCodexModelTrial, routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { noteReviewLaneChild } from "./review-lane-children.js";
@@ -1344,6 +1344,7 @@ export interface SpawnWorkerArgs {
   /** W1-T16623 (operator 2026-12-11): the exclusion is the cross-lab reviewer's, which Codex credits may honour. */
   crossLabExclusion?: boolean;
   modelTrial?: ModelTrialAssignment;
+  codexTrial?: ModelTrialAssignment; // the Codex model trial's assignment, set by the router whichever provider serves
   /** this spawn reached cash ONLY because the capacity auction found no subscription with
    *  readable headroom (the W1-T3692 fallback). Selects `dailyCapUsd.squeezed` over `.normal`. Set
    *  by that fallback alone -- routine mount-affinity cash work must never carry it, or the raised
@@ -1378,6 +1379,7 @@ export interface SpawnWorkerArgs {
   /** Capacity-reader seams for provider-routing tests; production reads both subscriptions live. */
   providerRouting?: {
     modelTrials?: () => readonly ModelTrial[];
+    codexModelTrials?: () => readonly ModelTrial[];
     readClaudeHealth?: () => Promise<ClaudeModelHealthReading>;
     readClaude?: (request?: Pick<ClaudeCapacityDeps, "forceRefresh">) => Promise<ProviderCapacity>;
     readCodex?: (
@@ -2008,6 +2010,8 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
+      // Cash keeps one elsewhere, and the Claude trial's wins.
+      ...(args.codexTrial ? { [input.provider === "codex" ? "model_trial" : "model_trial_elsewhere"]: args.codexTrial } : {}),
       ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
@@ -2069,7 +2073,7 @@ function routingDecision(args: SpawnWorkerArgs, input: Parameters<typeof workerS
   const learner = input.selection?.draw?.learned ? FIX_ROUTING_LEARNER : undefined;
   // W1-T12172: a role preference serves the provider but the task keeps the arm it drew, so the row still joins the experiment.
   const drawn = rule === "headroom-auction" || (input.rolePreference !== undefined && (rule === "role-preference" || rule === "preference-bypassed"));
-  const ab = drawn && learner === undefined && !args.modelTrial && experimentTaskIdentity(args.taskId) !== undefined
+  const ab = drawn && learner === undefined && !args.modelTrial && !args.codexTrial && experimentTaskIdentity(args.taskId) !== undefined
     ? routingExperimentFor({ capability: input.capability, effort: args.effort, considered: experimentArms(considered) })
     : undefined;
   return {
@@ -2127,7 +2131,7 @@ function emitWorkerSelectionAssignment(
 
 /** W1-T4617: key the auction's draw on the TASK when it joins an experiment, else on this attempt's decision point. */
 export function auctionDrawSeed(
-  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt" | "modelTrial">,
+  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt" | "modelTrial" | "codexTrial">,
   policy: { preference: ProviderRoutingPreference; reservePercent: number },
   capacities: readonly ProviderCapacity[],
   capability: CodexModelTier | undefined,
@@ -2147,8 +2151,9 @@ export function auctionDrawSeed(
     : undefined;
   const experiment = ROUTING_EXPERIMENTS.find((candidate) => candidate.id === id);
   const unit = experimentTaskIdentity(args.taskId);
-  if (args.modelTrial && unit && policy.preference === "automatic") { // Both arms take the draw no provider experiment can tell apart.
-    return { unit: "task", taskId: unit, attempt: "every-attempt", point: `model-trial:${args.modelTrial.id}`, order: ["claude", "codex"] };
+  const trial = args.modelTrial ?? args.codexTrial;
+  if (trial && unit && policy.preference === "automatic") { // Both arms take the draw no provider experiment can tell apart.
+    return { unit: "task", taskId: unit, attempt: "every-attempt", point: `model-trial:${trial.id}`, order: ["claude", "codex"] };
   }
   if (experiment && unit) return experimentDrawSeed(experiment, unit);
   return { unit: "spawn", taskId: args.taskId ?? "no-task", attempt: args.runId ?? "no-run", point: spawnDecisionPoint(args) };
@@ -3005,6 +3010,19 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     stateDir: join(config.root, "state"), trials: args.providerRouting?.modelTrials });
   if (trialRoute) args = { ...args, model: trialRoute.model, effort: trialRoute.effort ?? args.effort, modelTrial: trialRoute.assignment };
   const requestedCapability = args.model && capabilities ? codexCapabilityForRequestedModel(capabilities, args.model) : undefined;
+  // A Codex model trial sets its arm ahead of the row's order (model-trial.ts). An operator's own Codex model outranks it.
+  const codexTrialFor = (tier: CodexModelTier | undefined): ReturnType<typeof routeCodexModelTrial> => {
+    const pinned = routingPolicy.codexModelPreference;
+    if (!tier || args.mountProvider || !providers.includes("codex") || config.workerProviders?.codexModel !== undefined ||
+        config.workerProviders?.codexModels?.[tier] !== undefined ||
+        (pinned?.capability === tier && pinned.effort === (args.effort ?? "default"))) return undefined;
+    const byEffort = capabilities?.codex[tier];
+    return routeCodexModelTrial({ taskId: args.taskId, workerClass: workerClassOf(args),
+      row: (args.effort ? byEffort?.[args.effort] : undefined) ?? byEffort?.medium,
+      stateDir: join(config.root, "state"), trials: args.providerRouting?.codexModelTrials });
+  };
+  let codexArm = codexTrialFor(requestedCapability);
+  if (codexArm) args = { ...args, codexTrial: codexArm.assignment };
   const operatorPreference = args.mountProvider !== undefined || routingPolicy.preference !== "automatic" ||
     routingPolicy.codexModelPreference !== undefined || config.workerProviders?.codexModel !== undefined;
   const economyFirst = operatorPreference ? undefined : args.economyFirst;
@@ -3082,14 +3100,17 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const refusedModels = args.sandboxIntent === "disposable-review" && providers.includes("codex")
       ? (await refusedReviewerModels(join(config.root, "state"))).filter((entry) => (entry.provider ?? "codex") === "codex")
       : [];
-    const readCodexFor = (preferred: typeof routingPolicy.codexModelPreference, codexCapability?: CodexModelTier) =>
-      (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
+    const readCodexFor = (preferred: typeof routingPolicy.codexModelPreference, codexCapability?: CodexModelTier) => {
+      const tier = codexCapability ?? requestedCapability;
+      const arm = codexTrialFor(tier);
+      return (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
         requestedModel: args.model,
         requestedEffort: args.effort,
         // W1-T13447: the task reaches the Codex model selection, which applies the Sol trial's arm itself, and a
         // preference says whether it is the operator's console policy or the fix learner's re-read.
         ...(args.taskId ? { taskId: args.taskId } : {}),
-        ...(preferred ? { preferredModel: preferred,
+        // A preferred model stands the Sol and Terra trials aside, so the two never both move one task.
+        ...(arm ? { preferredModel: { capability: tier!, effort: args.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
           preferenceSource: preferred === routingPolicy.codexModelPreference ? "operator" as const : "fix-learner" as const } : {}),
         ...(codexCapability ? { codexCapability } : {}),
         ...(codexCapability && economyFirst?.reason ? { economyReason: economyFirst.reason } : {}),
@@ -3098,6 +3119,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         headroomTiming,
         ...(args.model && capabilities ? { capabilities } : {}),
       });
+    };
     let capacities = await Promise.all(
       providers.map((provider) => {
         if (provider === "codex") return readCodexFor(routingPolicy.codexModelPreference, economyCapability);
@@ -3125,6 +3147,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         capacities = capacities.map(capacity => capacity.provider === "codex" ? normal : capacity);
       }
       economyFirst.onDecision?.(startsOnEconomy ? "economy-first" : "no-codex-capacity");
+    }
+    if (startsOnEconomy) {
+      codexArm = codexTrialFor(economyCapability);
+      args = { ...args, codexTrial: codexArm?.assignment };
     }
     const statusBase = {
       enabledProviders: providers,
@@ -3181,7 +3207,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           const preferred = byPreference(capacities);
           const learning = await applyFixLearner({
             args, learned, capacities, seed: routingDrawValue(keyed).seed, capability: requestedCapability, capabilities,
-            codexPreference: routingPolicy.codexModelPreference, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
+            codexPreference: routingPolicy.codexModelPreference ?? args.codexTrial, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
             ...(preferred && !preferred.preferenceBypass ? { only: preferred.selection.provider } : {}),
           });
           capacities = learning.capacities;
@@ -3445,6 +3471,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform });
         measurement = await beginSelectedCapacityMeasurement(args, config, selection, capabilities);
         const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, selection.capacity);
+        // A trial arm is costed at its registered price: a new release has no price row, and a trial needs its cost.
+        if (codexArm?.price && codexArm.model === selection.capacity.model && result.tokenUsageState === "observed") {
+          result.notionalCostUsd = codexTrialCostUsd(codexArm.price, result.tokens);
+        }
         result.promptChars = execution.prompt.length;
         result.continuation = execution.receipt;
         result.routedModel = selection.capacity.model ?? result.model;
