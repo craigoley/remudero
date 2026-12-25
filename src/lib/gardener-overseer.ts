@@ -65,6 +65,9 @@ const OVERSEER_ROW_FIELDS = ["step", "ts", "name", "exit", "error", "reason", "h
   "filing_failed", "landing_refused", "pr_url", "acting", "actions", "awaiting", "causes", "total_pr_hours", "class", "hours", "failures",
   "gardener_origin", "lane", "exit_class", "untracked"] as const;
 const PRICE_LINE_FIELDS = ["cause", "key", "state", "minutes", "hours"] as const;
+/** A cause is its name, or an object that names its kind too. */
+const CAUSE_FIELDS = ["kind", "name"] as const;
+const NAMING_FIELDS: ReadonlySet<string> = new Set(["class", "cause", "key", "kind", "name"]);
 
 /** W1-T18785: cuts a row to those fields. A cause's name can be a whole refusal text and returns in every pass's rows, so
  *  each name is held once for all the rows of one read. */
@@ -79,7 +82,11 @@ export function overseerRowCut(): (row: Row) => Row {
   };
   const cut = (row: Row, fields: readonly string[]): Row => {
     const kept: Row = {};
-    for (const field of fields) if (row[field] !== undefined) kept[field] = field === "class" || field === "cause" || field === "key" ? once(row[field]) : row[field];
+    for (const field of fields) {
+      const value = row[field];
+      if (value === undefined) continue;
+      kept[field] = !NAMING_FIELDS.has(field) ? value : isRecord(value) ? cut(value, CAUSE_FIELDS) : once(value);
+    }
     return kept;
   };
   return (row) => {

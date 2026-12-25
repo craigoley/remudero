@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { gzipSync } from "node:zlib";
 
 import { ciFrictionRoundRow, ciFrictionRoundsFromLedger, readCiFrictionLedgerRecords } from "#src/lib/ci-friction-gardener.js";
@@ -66,6 +68,14 @@ function stateDir(t: { after: (fn: () => void) => void }): string {
   writeFileSync(join(dir, "ledger.ndjson"), lines(LEDGER));
   return dir;
 }
+/** The heap in use once everything unreachable is gone. */
+function heapAfterGc(): number {
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  gc();
+  gc();
+  return process.memoryUsage().heapUsed;
+}
 const readerOf = (dir: string) => productionGardenerOverseerPorts({ stateDir: dir, repoRoot: dir, owner: "o", repo: "r", clock: fixedClock(NOW), fetch: () => ({}), log: () => {} }).readRows;
 
 test("W1-T18785 criterion 1: a pass holds none of the detail it never reads, and one copy of each cause name", (t) => {
@@ -75,6 +85,21 @@ test("W1-T18785 criterion 1: a pass holds none of the detail it never reads, and
   const named = rows.filter((r) => r.class === REFUSAL).length;
   assert.equal(named, 3, "the refusal's class is still whole");
   assert.deepEqual(Object.keys((rows.find((r) => r.step === "fix-lane.scorecard")!.ladder as Row[])[1]!), ["cause", "state"]);
+
+  // One name, in every place a garden writes it: a report's class, a ladder line, a price's key, and the cause object of CI friction.
+  const name = REFUSAL.repeat(12), passes = 30;
+  const dir = stateDir(t);
+  writeFileSync(join(dir, "ledger.ndjson"), lines(Array.from({ length: passes }, (_, i) => [
+    row("fixlane.report", 9 - i / 10, { class: name, hours: i }),
+    row("fix-lane.scorecard", 9 - i / 10, { ladder: [{ cause: name, state: "draft" }], priced: [{ key: name, hours: i }] }),
+    row("ci-friction.scorecard", 9 - i / 10, { ladder: [], priced: [{ cause: { kind: "check", name }, minutes: i }] }),
+  ]).flat()));
+  const held = { rows: readerOf(dir)() };
+  assert.equal(held.rows.filter((r) => JSON.stringify(r).includes(JSON.stringify(name))).length, 3 * passes, "the control: every row still names it whole");
+  const withRows = heapAfterGc();
+  held.rows = [];
+  const freed = withRows - heapAfterGc();
+  assert.ok(freed < 5 * name.length, `${passes} passes name one cause of ${name.length} characters in four places each, and their rows held ${freed} bytes`);
 });
 
 test("W1-T18785 criterion 2: the rows cut to those fields give the notices, escalations and scorecard that whole rows give", (t) => {
