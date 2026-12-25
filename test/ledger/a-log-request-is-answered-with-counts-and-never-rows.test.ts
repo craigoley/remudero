@@ -57,10 +57,10 @@ test("W1-T18063 criterion 1: each of the six questions is answered from the arch
   });
   await t.test("numbers, of a nested field, whole and grouped", async () => {
     const all = await ask(dir, { form: "numbers", field: "cost.usd", steps: ["build.done", "build.start"] });
-    assert.deepEqual(all.tables[0]!.rows, [["all", "3", "14", "3", "10", "10"]]);
+    assert.deepEqual(all.tables[0]!.rows, [["all", "3", "14", "1", "1", "3", "10", "10"]]);
     assert.deepEqual(all.facts, ["Rows where cost.usd is not a number or true/false: 2"]);
     const grouped = await ask(dir, { form: "numbers", field: "held", by: "outcome", steps: ["build.done"] });
-    assert.deepEqual(grouped.tables[0]!.rows, [["merged", "2", "2", "1", "1", "1"], ["refused", "1", "0", "0", "0", "0"]]);
+    assert.deepEqual(grouped.tables[0]!.rows, [["merged", "2", "2", "1", "1", "1", "1", "1"], ["refused", "1", "0", "0", "0", "0", "0", "0"]]);
   });
   await t.test("first_last", async () => {
     const answer = await ask(dir, { form: "first_last", steps: ["build.start", "build.done"] });
@@ -75,7 +75,7 @@ test("W1-T18063 criterion 1: each of the six questions is answered from the arch
   await t.test("next, matching each row to the first later one inside the limit", async () => {
     const answer = await ask(dir, { form: "next", steps: ["build.start"], then: { steps: ["build.done"], match: "run_id", within_minutes: 45, by: "outcome" } });
     assert.deepEqual(answer.facts, ["First rows: 2", "First rows with no run_id: 0", "First rows followed within 45 minutes: 1"]);
-    assert.deepEqual(answer.tables.map((x) => x.rows), [[["1", "1800", "1800", "1800", "1800"]], [["merged", "1"]]]);
+    assert.deepEqual(answer.tables.map((x) => x.rows), [[["1", "1800", "1800", "1800", "1800", "1800", "1800"]], [["merged", "1"]]]);
     const byPull = await ask(dir, { form: "next", steps: ["build.done"], until: at(2, 0, 21), then: { steps: ["fix.done"], match: "pr_number", within_minutes: 60 } });
     assert.deepEqual(byPull.facts, ["First rows: 3", "First rows with no pr_number: 2", "First rows followed within 60 minutes: 1"]);
   });
@@ -350,4 +350,14 @@ test("W1-T18449 criterion 2: an archive known to hold no row of any request's wi
     return parsed.request;
   });
   assert.deepEqual((await answerLogRequests(dir, both)).map((a) => [a.read.rows, a.read.files]), [[1, 4], [1, 2]]);
+});
+
+test("W1-T18926: a number's answer names its lowest value and the one that 5 percent stay under", async (t) => {
+  // Free memory over a day: 7,000 MiB, with four low readings out of a hundred and one that is lower still.
+  const free = [...Array(95).fill(7000), 4100, 4200, 2851, 4000, 4300] as number[];
+  const dir = writeLedger(free.map((mib, i) => row("host_memory.shared", at(1, 0, 20).replace("00.000", `${String(i % 60).padStart(2, "0")}.${String(i).padStart(3, "0")}`), { measured_mib: mib })), { scope: t }).dir;
+  const answer = await ask(dir, { form: "numbers", field: "measured_mib", steps: ["host_memory.shared"] });
+  assert.deepEqual(answer.tables[0]!.columns, ["group", "rows", "sum", "min", "p5", "median", "p90", "max"]);
+  assert.deepEqual(answer.tables[0]!.rows, [["all", "100", "684451", "2851", "4300", "7000", "7000", "7000"]]);
+  assert.match(logRequestGuide(), /numbers \| rows, sum, min, 5th percentile, median, p90 and max/);
 });
