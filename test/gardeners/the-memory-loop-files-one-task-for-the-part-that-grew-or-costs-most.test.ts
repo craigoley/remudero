@@ -52,6 +52,8 @@ function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
       const holders = [{ name: "board-snapshot.closed", bytes: closed * MIB }, { name: "plan-copies", bytes: other * MIB }];
       const live = (closed + other + unnamed) * MIB;
       row(i * 60, "daemon.memory", { boot_head_sha: sha, uptime_s: uptime, live_after_gc_bytes: uptime < 1800 ? MIB : live, unattributed_live_bytes: unnamed * MIB, holders: uptime < 1800 ? [] : holders });
+      for (const minute of [1, 2]) row(i * 60 + minute, "daemon.alive", { worker_heaps: { threads: [{ role: "board-reader", state: "fresh", used_heap_bytes: 4 * MIB }, { role: "board-reader", state: "stale", used_heap_bytes: 3 * MIB },
+        { role: "unmapped", site: "x:y", state: "fresh", used_heap_bytes: MIB }, { role: "board-reader", state: "exited", used_heap_bytes: 90 * MIB }] } });
       row(i * 60 + 1, "host_memory.shared", { measured_mib: i === 5 ? free - 4000 : free });
     }
     row(1400, "daemon.heap_profile", { top: [{ frame: "parse file:///app/x.js:1:2", live_bytes: 90 * MIB, callers: ["readRows file:///app/y.js:3:4"] }] });
@@ -79,7 +81,7 @@ test("W1-T18929: each ended day is measured once, from settled daemons and waiti
   assert.equal(more.length, 0);
   assert.deepEqual([day!.day, day!.free_min_mib, day!.free_p5_mib, day!.load, day!.shas], ["2026-12-01", 3000, 7000, 24, ["sha0"]]);
   const kinds = day!.kinds as Record<string, { alive: number; readings: number; parts: Record<string, number> }>;
-  assert.deepEqual(kinds.daemon, { readings: 18, alive: 1, parts: { total: 62 * MIB, unnamed: 31 * MIB, "board-snapshot.closed": 21 * MIB, "plan-copies": 10 * MIB } });
+  assert.deepEqual(kinds.daemon, { readings: 18, alive: 1, parts: { total: 62 * MIB, unnamed: 31 * MIB, "board-snapshot.closed": 21 * MIB, "plan-copies": 10 * MIB, "thread: board-reader": 7 * MIB, "thread: x:y": MIB } });
   // 24 builds of 110 minutes: nearly two alive at any time.
   assert.equal(kinds.build!.alive, 1.8);
   assert.deepEqual(kinds.build!.parts, { total: 9 * MIB, "heap at the agent's start": 5 * MIB, "C allocator": 2 * MIB, "heap added while the agent works": MIB, unnamed: MIB });
@@ -228,7 +230,7 @@ test("W1-T18929: the default reader takes the days from the ledger's own files",
 });
 
 test("W1-T18929: a finding becomes a task the fleet can build, judged before it lands", async (t) => {
-  const findings = [finding(), finding({ part: "board-snapshot.closed" }), finding({ part: "incremental-union:sweep.repair-history" }), finding({ kind: "review", part: "total" }),
+  const findings = [finding(), finding({ part: "board-snapshot.closed" }), finding({ part: "incremental-union:sweep.repair-history" }), finding({ kind: "review", part: "total" }), finding({ part: "thread: board-reader" }),
     finding({ kind: "build", part: "heap added while the agent works", reason: "growth", level: 40 * MIB, commits: "aaa..bbb", previous: "https://github.com/o/r/pull/1", frames: [] })];
   const root = mkdtempSync(join(tmpdir(), "rmd-memory-shard-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
