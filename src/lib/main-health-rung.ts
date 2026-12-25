@@ -2699,7 +2699,7 @@ export function buildMainHealthRung(
   /** Write `main.repair.located` for the named culprit and dispatch its fix. */
   const locate = async (
     lane: MainRepairLane,
-    { observation, sha, branch, failures, red }: RepairContext,
+    { observation, sha, branch, failures, red, lines }: RepairContext,
     located: { sha: string; pr?: number; method: string; fields: Record<string, unknown> },
     reason: string,
   ): Promise<boolean> => {
@@ -2715,7 +2715,7 @@ export function buildMainHealthRung(
       ...mainRedFields(red),
     });
     // W1-T11314: the red a kept fix PR repairs came back, so that PR is its fix and no second one is written.
-    const kept = keptMainRepairsFromLedger(readLedgerLines(deps.ledgerPath)).findLast((k) => k.red && mainRedSignaturesMatch(k.red, red));
+    const kept = keptMainRepairsFromLedger(lines).findLast((k) => k.red && mainRedSignaturesMatch(k.red, red));
     if (kept && (await readRepairPr(kept.prUrl))?.state === "open") {
       repairRow("main.repair.fix_opened", { offending_sha: located.sha, offending_pr: located.pr, pr_url: kept.prUrl, kept_from: kept.offendingSha });
       return true;
@@ -2835,14 +2835,12 @@ export function buildMainHealthRung(
     return changed.length > 0 && await changedSince(record.offendingSha, sha, files) === false ? files : undefined;
   };
   /** W1-T11314 — end a kept fix PR once it merged or closed, a commit changed its files, or it outlived its window. */
-  const judgeKeptRepairs = async (sha: string, unresolved: ReadonlySet<string>): Promise<boolean> => {
+  const judgeKeptRepairs = async (sha: string, lines: readonly Record<string, unknown>[], records: readonly MainRepairRecord[]): Promise<boolean> => {
     let open = false;
-    for (const kept of keptMainRepairsFromLedger(readLedgerLines(deps.ledgerPath))) {
-      if (kept.headSha === sha) {
-        open = true;
-        continue;
-      }
-      const pr = unresolved.has(kept.offendingSha) ? undefined : await readRepairPr(kept.prUrl);
+    for (const kept of keptMainRepairsFromLedger(lines)) {
+      // An unresolved red that took this PR as its fix, or was located at the same merge, decides about it itself.
+      const owned = records.some((record) => record.fixPrUrl === kept.prUrl || record.offendingSha === kept.offendingSha);
+      const pr = owned || kept.headSha === sha ? undefined : await readRepairPr(kept.prUrl);
       if (!pr) {
         open = true;
         continue;
@@ -2889,6 +2887,7 @@ export function buildMainHealthRung(
       ...(keptFiles ? { kept_pr: record.fixPrUrl, kept_files: keptFiles, ...(record.red ? mainRedFields(record.red) : {}) } : {}),
       ...(evidence ? { fixed_at_sha: evidence.sha, evidence: evidence.method, test_files: record.inherited?.testFiles } : {}) });
     fixProgress.delete(record.offendingSha);
+    if (keptFiles) keptJudgedAt = sha;
     return true;
   };
   /** Main's green CI or an all-passing probe of its head can supersede an inherited red. */
@@ -2953,15 +2952,13 @@ export function buildMainHealthRung(
   const resolveRepairs = async (sha: string): Promise<void> => {
     if (!repairsMayBeActive && (keptJudgedAt === undefined || keptJudgedAt === sha)) return;
     let pending = false;
-    const unresolved = new Set<string>();
-    for (const record of mainRepairRecordsFromLedger(readLedgerLines(deps.ledgerPath)).values()) {
-      if (record.resolved || record.inherited?.testFiles.length) continue;
-      if (!await resolveRepair(record, sha)) {
-        pending = true;
-        unresolved.add(record.offendingSha);
-      }
+    const lines = readLedgerLines(deps.ledgerPath);
+    const records = [...mainRepairRecordsFromLedger(lines).values()].filter((record) => !record.resolved);
+    keptJudgedAt = await judgeKeptRepairs(sha, lines, records) ? sha : undefined;
+    for (const record of records) {
+      if (record.inherited?.testFiles.length) continue;
+      if (!await resolveRepair(record, sha)) pending = true;
     }
-    keptJudgedAt = await judgeKeptRepairs(sha, unresolved) ? sha : undefined;
     repairsMayBeActive = pending;
   };
 
