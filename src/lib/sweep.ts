@@ -21773,7 +21773,14 @@ export function unreadHoldRetryView<T extends Pick<SweepPrView, "reviewState" | 
 export function heartbeatRetryView<T extends SweepPrView>(pr: T, heartbeats: ReviewClaimHeartbeats | undefined, now: number): T {
   if (pr.reviewState !== "pending") return pr;
   const beat = reviewClaimHeartbeat(heartbeats, pr.reviewPendingStatusRunId ?? pr.reviewPendingOwnerRunId, pr.headSha, now);
-  if (beat === undefined) return pr;
+  if (beat === undefined) {
+    // W1-T16594: a claim with no heartbeat on file, past the ceiling, whose review this process is still running: the review
+    // mutex would refuse the re-run, so it is held as in flight rather than re-posted every pass.
+    if (pr.reviewPendingOwnerDead !== true && inFlightReviewKeys.has(reviewOutcomeKeyForPr(pr))) {
+      return { ...pr, reviewPendingHeartbeatFresh: "review still running here" };
+    }
+    return pr;
+  }
   if (beat.state === "fresh") {
     // W1-T18025: a run that still beats is running, whatever its status says.
     const held = { ...pr, reviewPendingHeartbeatFresh: reviewClaimBeatText(beat) };
