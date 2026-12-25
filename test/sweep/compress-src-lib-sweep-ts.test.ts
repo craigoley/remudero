@@ -140,3 +140,36 @@ test("W1-T18102: the compressed file keeps its executable tokens", () => {
   assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
     "the token comparison must accompany a real comment reduction");
 });
+
+function beforeW1T18959(): string | undefined {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before !== undefined) return before;
+  const base = git(["merge-base", "origin/main", "HEAD"]);
+  if (git(["show", `${base}:${TEST_PATH}`]).includes(
+    "W1-T18959: comment compression preserves executable code")) return undefined;
+  return git(["show", `${base}:${SOURCE_PATH}`]);
+}
+
+test("W1-T18959: comment compression preserves executable code", (t) => {
+  const before = beforeW1T18959();
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "compression preserves executable tokens and line-break boundaries");
+  const previous = countCommentLines(before, SOURCE_PATH).comments;
+  const comments = countCommentLines(source, SOURCE_PATH).comments;
+  assert.ok(previous > 0 && comments > 0, "both comment measurements have a positive control");
+  assert.ok(comments < previous, `comments must decrease: ${comments} >= ${previous}`);
+  assert.ok(Buffer.byteLength(source) < Buffer.byteLength(before), "source bytes must decrease too");
+  t.diagnostic(`comment lines: ${previous} -> ${comments}`);
+});
+
+test("W1-T18959: the compressed file keeps its executable tokens", () => {
+  const before = beforeW1T18959();
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "a changed statement must fail the shared comparator");
+  assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
+    "the token comparison must accompany a real comment reduction");
+});
