@@ -122,7 +122,7 @@ export interface PlanTaskMoveMemory {
   /** Ticks the held stand-down reason has answered; the row that replaces it names them as previous_ticks. */
   standDownTicks?: number;
   lastStep?: { side: Side; number: number };
-  /** W1-T15569: the task ids the step in `lastStep` carries. Read only while `lastStep` is set. */
+  /** W1-T15569: the task ids the preview carries during apply, then those carried by `lastStep`. */
   activeIds?: readonly string[];
   /** W1-T16038: the last completed stall observation while `lastStep` holds the gate: the pin it read and the crossing
    *  it saw ahead. The run that opened the step observed too, so this survives into every tick the step holds. */
@@ -141,6 +141,8 @@ export interface PlanTaskMoveTickInputs {
   log: (step: string, fields: Json) => void;
   /** W1-T14536: the daemon clock's reading as it starts this tick; the in-flight row's age counts from it. */
   startedAtMs?: number;
+  /** Publish before apply can change either catalog, and again when the tick settles. */
+  publishActiveIds?: (ids: readonly string[]) => void;
 }
 export type PlanTaskMoveTickOutcome = { outcome: "off" } | { outcome: "stand_down"; reason: string; detail?: string }
   | { outcome: "step"; step: string };
@@ -299,6 +301,8 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
     memory.answer = undefined;
     memory.standDown = undefined;
     enter("apply");
+    memory.activeIds = carriedIds(dry.out, "ids", "id");
+    inputs.publishActiveIds?.(memory.activeIds);
     const ran = await ports.move(pin, true);
     const repository = text(ran.out.repository);
     const opened = ran.out.applied === true && typeof ran.out.pullRequest === "number" && repository !== undefined;
@@ -320,6 +324,8 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
     const failed = failureOf(error);
     return standDown("tick_failed", failed);
   } finally {
+    if (memory.lastStep === undefined) memory.activeIds = undefined;
+    inputs.publishActiveIds?.(planTaskMoveActiveIds(mover));
     if (memory.inFlight === inFlight) memory.inFlight = undefined;
   }
 }
@@ -330,9 +336,9 @@ export function planTaskMoveTickPhase(mover: PlanTaskMover): PlanTaskMovePhase |
   return mover.memory.inFlight?.phase;
 }
 
-/** W1-T15569: the task ids the move this janitor opened last still carries: none once its pull request landed or closed. */
+/** W1-T15569: the task ids being applied or carried by the open step; cleared when the step settles. */
 export function planTaskMoveActiveIds(mover: PlanTaskMover): readonly string[] {
-  return mover.memory.lastStep === undefined ? [] : mover.memory.activeIds ?? [];
+  return mover.memory.activeIds ?? [];
 }
 
 /** The daemon's ops catalog feed, read for its outcome only: the private plan never reaches the janitor. */

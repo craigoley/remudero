@@ -179,7 +179,7 @@ import {
   type StaleReviewerRecurrenceState,
   type StaleReviewerSkipObservation,
 } from "./sweep.js";
-import { PLAN_TASK_MOVE_ACTION, planTaskMoveActiveIds, planTaskMoveTickPhase, runPlanTaskMoveTick, type PlanTaskMover } from "./plan-task-move-janitor.js";
+import { PLAN_TASK_MOVE_ACTION, planTaskMoveTickPhase, runPlanTaskMoveTick, type PlanTaskMover } from "./plan-task-move-janitor.js";
 import { writePlanMoveActive } from "./plan-reconcile.js";
 // The same cycle-free sweep.ts value edge (W1-T2744).
 import {
@@ -7674,12 +7674,12 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       // Only the watch's own rows: the once-per-head memory and the unreadable row it does not repeat.
       ledgerLines: () => (deps.readLedgerLines?.() ?? []).filter(isOpsPullRequestWatchRow) });
   // W1-T15569: the plan reconcile (a cadence child that cannot read this process's memory) holds the public status flip of
-  // every task a plan move carries, so it reads them from the state directory. Each tick ends by writing the move it
+  // every task a plan move carries, so publish its preview before apply. Each tick ends by writing the move it
   // still holds, or removing the note when its pull request landed or closed, so no hold outlives the move.
   const planMoveHoldStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
-  const publishPlanMoveHold = (mover: PlanTaskMover): void => {
+  const publishPlanMoveHold = (ids: readonly string[]): void => {
     if (planMoveHoldStateDir === undefined) return;
-    try { writePlanMoveActive(planMoveHoldStateDir, planTaskMoveActiveIds(mover)); }
+    try { writePlanMoveActive(planMoveHoldStateDir, ids); }
     catch (error) { emitLog("plan.move.hold_unpublished", { reason: String((error as Error)?.message ?? error).slice(0, 160) }); }
   };
   const startPlanTaskMoveTick = (readHold: () => string | undefined): void => {
@@ -7689,8 +7689,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       planTaskMoveInFlightRowAtMs = undefined;
       planTaskMoveInFlightRowPhase = undefined;
       const mover = deps.planTaskMover;
-      detachSweepAction(runPlanTaskMoveTick({ opsDispatchHold: readHold(), log, startedAtMs: planTaskMoveTickStartedAtMs },
-        mover).finally(() => publishPlanMoveHold(mover)), { actionKind: PLAN_TASK_MOVE_ACTION, taskId: "DAEMON" });
+      detachSweepAction(runPlanTaskMoveTick({ opsDispatchHold: readHold(), log, startedAtMs: planTaskMoveTickStartedAtMs,
+        publishActiveIds: publishPlanMoveHold }, mover), { actionKind: PLAN_TASK_MOVE_ACTION, taskId: "DAEMON" });
       return;
     }
     // W1-T14532: a tick that never settles holds every later one; say so, with its age, at most once an hour.
