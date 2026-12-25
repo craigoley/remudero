@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { parse } from "@babel/parser";
 import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -40,7 +40,7 @@ function snapshot(source: string) {
   };
 }
 
-test("W1-T10989: comment compression preserves executable code", (t) => {
+function assertCommentsCompressed(t: TestContext) {
   const original = compressionPinBase(SOURCE_PATH, import.meta.url);
   if (original === undefined) return; // Once merged, later feature edits can change the module.
 
@@ -53,4 +53,15 @@ test("W1-T10989: comment compression preserves executable code", (t) => {
   assert.equal(after.syntaxDigest, before.syntaxDigest, "newline-sensitive syntax is preserved");
   assert.ok(after.commentLines < before.commentLines, "comment lines decrease from the pre-compression source");
   assert.ok(after.commentBytes < before.commentBytes, "comment bytes decrease from the pre-compression source");
+}
+
+test("W1-T10989: comment compression preserves executable code", assertCommentsCompressed);
+
+test("W1-T18846: comment compression preserves executable code", assertCommentsCompressed);
+
+test("W1-T18846: the compressed file keeps its executable tokens", () => {
+  const original = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (original === undefined) return;
+  const current = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  assertSameTokens(snapshot(current).tokens, snapshot(original).tokens, "a changed statement fails this comparison");
 });
