@@ -651,6 +651,8 @@ export interface ScopeAmendmentRequest {
   /** W1-T15484: "judged-on-request" skips ONLY the changed-path check, for a fix round whose diff touches none of the
    *  requested paths yet. Every other check and the reviewed amendment PR are unchanged; a build-kind ask ignores it. */
   readonly mode?: "judged-on-request";
+  /** W1-T19002: the only test files this ask may name, each one refused as undeclared on this pull request. */
+  readonly refusedTests?: readonly string[];
   /** W1-T18795: a build has no pull request to read, so it names its own work: the repository, a checkout of it, and a
    *  commit that holds the requested files too ({@link buildScopeSourceCommit}). */
   readonly buildSource?: { readonly repo: string; readonly dir: string; readonly sha: string };
@@ -827,7 +829,7 @@ function prepareScopeRequest(request: ScopeAmendmentRequest, deps: Pick<ProofAme
     }
     if (path.startsWith("plan/")) return refuse("plan-path", path);
     if (isUngrantableInstrumentPath(path)) return refuse("instrument-path", path);
-    if (path.startsWith("test/")) return refuse("test-path", path);
+    if (path.startsWith("test/") && (build || request.refusedTests?.includes(path) !== true)) return refuse("test-path", path);
     if (!(request.mode === "judged-on-request" && !build) && !request.changedPaths.includes(path)) return refuse("path-not-changed", path);
   }
   const digest = createHash("sha256").update(paths.join("\0")).digest("hex").slice(0, 20);

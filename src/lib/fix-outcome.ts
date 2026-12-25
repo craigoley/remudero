@@ -95,6 +95,8 @@ export function anchoredFindingDispositions(report: string, handedCriteria: read
 
 export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
   admitTests: boolean;
+  /** W1-T19002: test files a review or gate refused as undeclared; a request for one goes to the amendment writer. */
+  refusedTests?: readonly string[];
   attribution?: RedAttribution;
   declaredAtMain?: ScopeAtCatalogMain;
   outsideRoundContract?: readonly string[];
@@ -108,7 +110,7 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
     case "FLAKE": return { kind: "rerun-once" };
     case "NEEDS_DESIGN": return { kind: "hand-off", reason: outcome.reason };
     case "NEEDS_SCOPE": {
-      const testPaths = facts.admitTests ? outcome.paths.filter((path) => path.startsWith("test/")) : [];
+      const testPaths = facts.admitTests ? outcome.paths.filter((path) => path.startsWith("test/") && facts.refusedTests?.includes(path) !== true) : [];
       let paths = outcome.paths.filter((path) => !testPaths.includes(path));
       if (paths.length === 0) return testPaths.length > 0 && facts.hasWorktreeEdits === false
         ? { kind: "tests-admitted", paths: testPaths } : { kind: "commit" };

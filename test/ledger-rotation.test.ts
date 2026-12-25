@@ -29,6 +29,7 @@ import {
   rotateLedger,
 } from "#src/lib/ledger.js";
 import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
+import { settleRunChildBacklog } from "#src/lib/run-child.js";
 import type { Clock } from "#src/lib/clock.js";
 import type { GardenerDeps } from "#src/lib/gardener.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
@@ -596,6 +597,27 @@ test("W1-T4581 criterion 5: a stack-parent arm refusal survives a real ledger ro
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("run_child.boot_settlement survives rotation before the next sweep", (t) => {
+  const root = tmpDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "ledger.ndjson");
+  // The real producer writes the receipt, as the daemon's boot does before its first sweep.
+  settleRunChildBacklog(root, (step, extra) => appendLedger(path, { step, run_id: "DAEMON-boot", task_id: "daemon", ...extra }));
+  const noise = Array.from({ length: 40 }, (_, n) => noiseLine(n)).join("\n");
+  writeFileSync(path, `${readFileSync(path, "utf8")}${noise}\n`);
+
+  assert.equal(rotateLedger(path, { ceilingBytes: 4_000 }).rotated, true);
+
+  const live = readLedgerLines(path);
+  assert.equal(live.filter((line) => line.step === "ci.polling").length, 0, "control: this rotation evicts unretained rows");
+  const receipts = live.filter((line) => line.step === "run_child.boot_settlement");
+  assert.equal(receipts.length, 1);
+  assert.deepEqual(
+    { settled: receipts[0]!.settled, unsettled: receipts[0]!.unsettled, unread: receipts[0]!.unread },
+    { settled: 0, unsettled: 0, unread: 0 },
+  );
 });
 
 test("rotateLedger: the dispatch breaker's own predicates read identically for a task's history before and after rotation", () => {

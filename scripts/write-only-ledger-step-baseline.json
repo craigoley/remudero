@@ -954,7 +954,6 @@
     "run_child.admission_waiting",
     "run_child.boot_census",
     "run_child.boot_census_failed",
-    "run_child.boot_settlement",
     "run_child.contract_failing",
     "run_child.fallback",
     "run_child.launch_segments",

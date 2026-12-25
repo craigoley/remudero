@@ -918,6 +918,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "fix.progress_rerun", // W1-T12711: the once-per-head rerun and its red mark a harness claim refuted at that head.
   "fix.needs_design", // W1-T5532: preserve the explicit hand-off for the next fix-lane decision.
   "run_child.settled", // fixSeedRead ends unreadable-PR stand-downs only after their child settles.
+  "run_child.boot_settlement", // The boot backlog's settlement counts stay live for the next sweep (W1-T15838).
   "fix.contract_hold", // The sweep compares the actual refused head contract with the approved amendment.
   "fix.scope_amendment", // W1-T5534: runFixRung and lookupIdentity resume pending amendments after rotation.
   "fix.resolved",
