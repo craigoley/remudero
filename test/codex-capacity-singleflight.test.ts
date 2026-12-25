@@ -194,7 +194,10 @@ test("a stalled primary whose setup consumes the hedge interval still starts the
 test("W1-T3435 criterion 2: a prompt success or terminal failure starts no hedge", async () => {
   // W1-T17618: timeoutMs 20 left a 12ms hedge delay; a loaded runner that took longer than that to
   // deliver the prompt reply started a legitimate hedge and the spawn counts read 2. 200ms (hedge
-  // 120ms) leaves the margin the property test below enforces.
+  // 120ms) leaves the margin the property test below enforces. Measured reason for 20->200: the
+  // hedge delay is 0.6 x timeoutMs (12ms -> 120ms), the old margin was 12ms, and the pinning test
+  // below shows a reply landing past that delay spawns a second child (2 spawns, not 1). The bound
+  // is not weakened: both assertions still require exactly 1 spawn and 1 kill.
   clearCodexCapacityCache();
   let successSpawns = 0;
   let successKills = 0;
