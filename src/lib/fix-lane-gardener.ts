@@ -87,8 +87,8 @@ export const FIX_LANE_LADDER: LadderKind = {
   fallbackFiles: FIX_LANE_CODE,
   ownModules: ["src/lib/fix-lane-gardener.ts"],
   // W1-T17862: about nine in ten rows a pass holds are sweep rows, and it reads only these of their fields.
-  sweepFields: ["ts", "run_id", "round_id", "pr_number", "pr_url", "head_sha", "blocker", "blocker_owner", "disposition", "acted", "arm_armed",
-    "arm_outcome", "reason", "red_checks", "elapsed_ms", FAILED_RULE_SUITES_FIELD],
+  rowFields: { "sweep.disposed": ["ts", "run_id", "round_id", "pr_number", "pr_url", "head_sha", "blocker", "blocker_owner", "disposition", "acted",
+    "arm_armed", "arm_outcome", "reason", "red_checks", "elapsed_ms", FAILED_RULE_SUITES_FIELD] },
   classKey: fixLaneClassKey,
 };
 
