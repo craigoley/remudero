@@ -3,7 +3,8 @@ import { childEntryArgv, type ChildEntryStoreOptions } from "./child-entry-argv.
 import { fileURLToPath } from "node:url";
 import { execFile, spawnSync, type ExecFileException } from "node:child_process";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
-import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join, normalize } from "node:path";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { REPEATED_REFUSAL_PHRASE } from "./escalation-triage.js";
@@ -292,6 +293,8 @@ export interface RefusedPrOpenBranch {
   contractRevision?: string;
   /** W1-T17685: the task's previous `pr.open_refused` row, from {@link previousRefusedOpen}. */
   previousRefusal?: Record<string, unknown>;
+  /** W1-T18788: the worker's changes the pushed commit does not hold, and whether the refused proof passes beside them. */
+  leftOut?: { fields: Record<string, unknown>; proofPassesWithThem?: boolean };
 }
 
 /** W1-T17685: the task's newest `pr.open_refused` row. Repeats land hours apart, so the archives are read too, and only
@@ -343,6 +346,8 @@ export function recordRefusedPrOpen(
     ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
     ...(at.contractRevision !== undefined ? { pre_dispatch_contract_revision: at.contractRevision } : {}),
     ...(at.proofCorrection ? { proof_correction: at.proofCorrection.outcome } : {}),
+    ...at.leftOut?.fields,
+    ...(at.leftOut?.proofPassesWithThem === undefined ? {} : { passes_with_left_out: at.leftOut.proofPassesWithThem }),
   };
   log("pr.open_refused", refusal);
   const repeated = isIdenticalPrOpenRefusal(refusal, at.previousRefusal);
@@ -869,6 +874,24 @@ const STALE_PROOF = 5;
  *  scope produced (it loaded no file while head files hold the title), as opposed to a test nobody wrote. */
 const NO_MATCH_PROOF = 3;
 const COLLECTED_NOTHING_CAUSE = /(?:^|\n)cause:\s+collected-nothing\b/;
+
+/**
+ * W1-T18788: a `grep:` proof whose file is not there is an execution error, which on its own is no evidence against the
+ * work, so the pull request opens. When the worker WROTE that file and its commit left it out, the cause is known: the
+ * pushed tree cannot prove the claim. That one case is answered as a failed proof; every other result is passed through.
+ */
+export function failingWithoutLeftOutFiles(
+  runProof: AsyncOpenPullRequestProofRunner, leftOutPaths: () => readonly string[],
+): AsyncOpenPullRequestProofRunner {
+  return async (proof, mergeBase, repoRoot, target) => {
+    const run = await runProof(proof, mergeBase, repoRoot, target);
+    if (run.status !== INCONCLUSIVE_PROOF || run.error || run.signal) return run;
+    const parsed = parseWhitelistedProof(proof, target);
+    const asked = parsed?.kind === "grep" ? parsed.args.at(-1) : undefined;
+    if (asked === undefined || !leftOutPaths().includes(normalize(asked)) || existsSync(join(repoRoot, asked))) return run;
+    return { ...run, status: EXECUTED_PROOF_FAILURE, stdout: `${run.stdout ?? ""}\ncause:      left-out - the commit does not hold ${asked}` };
+  };
+}
 
 /**
  * Prepare the exact body an existing PR opener will send. Filed task branches resolve their
