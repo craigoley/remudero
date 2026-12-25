@@ -2885,8 +2885,13 @@ let fleetStateHistoryReader: EscalationTriageHistoryReader | undefined;
 const ARM_VERDICT_HISTORY_SLICE: EscalationTriageSlice = {
   holder: "sweep.arm-verdict-history",
   steps: ["review.posted"],
-  version: "1",
+  project: projectArmVerdictRow, version: "2",
 };
+/** W1-T18941: the fields {@link postedArmFactsFromLedger} reads. OBSERVED 2026-12-25 on the core daemon: 19,299 whole
+ *  rows held 102 MiB of text for the life of the process, about 5.5 KB each. */
+function projectArmVerdictRow({ step, ts, task_id, pr_url, head_sha, capped, plan_only }: Record<string, unknown>): Record<string, unknown> {
+  return { step, ts, task_id, pr_url, head_sha, capped, plan_only };
+}
 let armVerdictHistoryReader: EscalationTriageHistoryReader | undefined;
 
 /** What one {@link readArmVerdictHistory} call found: the arm decision's union, and what the load cost. */
@@ -42890,7 +42895,16 @@ export function createEscalationTriageHistoryReader(
     return buf;
   };
   const union = createIncrementalLedgerUnion({ ...identity, rawPattern, strictFileIdentity: slice.strictFileIdentity,
-    verifyRotationContents: slice.verifyCurrentRotationContents }, { ...fsDeps,
+    verifyRotationContents: slice.verifyCurrentRotationContents,
+    // The next pass then loads every rotation off the loop again, rather than leaving the union to read them on it.
+    onForget: () => {
+      loaded = new Map();
+      kept.clear();
+      snapshotKeys.clear();
+      const spent = loadMs;
+      loadMs = 0;
+      return spent;
+    } }, { ...fsDeps,
     readFileSync: (path) => counted(path, () => fsDeps.readFileSync(path)),
     readRangeSync: (path, start, end) => counted(path, () => (fsDeps.readRangeSync ?? realLedgerFs.readRangeSync)(path, start, end)),
   });
@@ -42900,6 +42914,7 @@ export function createEscalationTriageHistoryReader(
   const pattern = rawPattern ?? new RegExp(steps.map((step) => step.replaceAll(".", "\\.")).join("|"));
   const statKey = (path: string): string => rotationStatKey(stat(path), slice.strictFileIdentity);
   let loaded = new Map<string, string>();
+  let loadMs = 0;
   const kept = new Map<string, TriageSliceRotationRead>();
   const snapshotKeys = new Map<string, ReadonlyMap<string, string>>();
   const snapshotPath = (stateDir: string): string => join(stateDir, "cache", "rotation-slices",
@@ -43034,7 +43049,7 @@ export function createEscalationTriageHistoryReader(
       if (slice.sharedSnapshot) {
         for (const entry of fresh) {
           const before = memo.retention();
-          const bytes = memo.approxBytes();
+          const bytes = memo.digestBytes();
           let digestBytes = 0;
           try {
             digestBytes = stat(join(stateDir, "cache", "rotation-digests",
@@ -43045,7 +43060,7 @@ export function createEscalationTriageHistoryReader(
           }
           await memo.load([entry]);
           const after = memo.retention();
-          if ((after.digestHits ?? 0) > (before.digestHits ?? 0)) lastLoad.bytesRead += memo.approxBytes() - bytes;
+          if ((after.digestHits ?? 0) > (before.digestHits ?? 0)) lastLoad.bytesRead += memo.digestBytes() - bytes;
           else {
             if (["corrupt", "identity", "version"].some((kind) =>
               (after.digestOutcomes?.[kind] ?? 0) > (before.digestOutcomes?.[kind] ?? 0))) lastLoad.bytesRead += digestBytes;
@@ -43066,6 +43081,8 @@ export function createEscalationTriageHistoryReader(
           if (slice.sharedSnapshot) kept.set(entry.path, { key, read });
         } else if (io.parseAll) strictUnread.add(entry.path);
       }
+      // The union holds these rows from here on, so the memo lets go of them and its time counts as the union's.
+      loadMs += memo.forget() ?? 0;
     }
     for (const path of strictUnread) if (!stats.has(path)) strictUnread.delete(path);
     loaded = stats;

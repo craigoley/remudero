@@ -324,6 +324,8 @@ export interface IssueGateway {
    *  the referenced task resolved, so the closure names its resolver rather than being a silent
    *  disappearance (fb-1784756088300-6a481e). Optional, like {@link ensureLabel}. */
   closeWithComment?(url: string, comment: string, reason?: "not planned"): void;
+  /** W1-T18954: reopen one closed issue, posting `comment` as the reason. THROWS on failure. */
+  reopenWithComment?(url: string, comment: string): void;
   /** Post `body` as a plain comment on an OPEN issue without closing it (W1-T104) — the SECOND
    *  OBSERVER of an already-open escalation appends here rather than opening a sibling. A gateway
    *  omitting it still dedupes, but silently drops the second observation. */
@@ -2887,6 +2889,12 @@ function issueGatewaySteps(
             }
             throw err;
           }
+        })(),
+      ),
+    reopenWithComment: (url, comment) =>
+      drive(
+        (function* () {
+          yield* gh(["issue", "reopen", url, "--repo", repoArg, "--comment", comment]);
         })(),
       ),
     comment: (url, body) =>

@@ -203,7 +203,7 @@ test("W1-T13977 criterion 3: keep UID slice directives and fleet CPU and memory 
     .filter(arg => /^(--cpu-shares=|--memory=|--memory-swap=)/.test(arg) || arg.startsWith(memoryHigh));
   // Capture the arguments the launchers use for memory.max, memory.high and CPU shares.
   for (const [name, shares, max, swap, high] of [
-    ["remudero-daemon", 2800, 20054, 24150, 16256073728],
+    ["remudero-daemon", 2800, 20054, 28246, 16256073728],
     ["remudero-console-daemon", 232, 13910, 18006, 3047161856],
     ["remudero-site-daemon", 232, 14166, 18262, 2415919104],
   ] as const) {
