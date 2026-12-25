@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { readPassBehindMain } from "#src/cli/commands/sweep.js";
 import { buildBehindMainByPr } from "#src/run-task.js";
+import { buildBehindMainByPrAsync } from "#src/lib/tick-read-worker.js";
 import {
   DEFAULT_SWEEP_POLICY,
   openPrsBehindMain,
@@ -166,4 +168,56 @@ test("unit test: buildBehindMainByPr fills the base-file map from the same compa
   assert.deepEqual(files.get(5009), { files: ["src/a.ts"], truncated: false });
   assert.equal(files.get(5010)?.truncated, true);
   assert.equal(files.has(5011), false, "a compare without files[] records no base-file fact");
+});
+
+const TIP = "0123456789abcdef0123456789abcdef01234567";
+
+test("unit test: the behind-main compare is taken against the main-tip sha the sweep pass read", async () => {
+  const calls: string[] = [];
+  const fetch = (argv: string[]): unknown => { calls.push(argv[1]!); return { ahead_by: 4 }; };
+  const behind = await buildBehindMainByPrAsync("o", "r", [pr(5020)], fetch, NOW, undefined, TIP);
+  assert.deepEqual(calls, [`repos/o/r/compare/head5020...${TIP}`]);
+  assert.deepEqual([...behind], [[5020, 4]]);
+  const syncCalls: string[] = [];
+  buildBehindMainByPr("o", "r", [pr(5020)], (argv: string[]) => { syncCalls.push(argv[1]!); return { ahead_by: 1 }; }, NOW, undefined, TIP);
+  assert.deepEqual(syncCalls, [`repos/o/r/compare/head5020...${TIP}`]);
+});
+
+test("unit test: the sweep pass hands its own main-tip sha to the behind-main read", async () => {
+  const calls: string[] = [];
+  let tipReads = 0;
+  const fetch = (argv: string[]): unknown => { calls.push(argv[1]!); return { ahead_by: 2 }; };
+  const files = new Map<number, BaseChangedFiles>();
+  const behind = await readPassBehindMain("o", "r", [pr(5021)], { readMainTip: async () => { tipReads += 1; return TIP; } }, NOW, files, fetch);
+  assert.equal(tipReads, 1, "the pass's own tip read is the only one");
+  assert.deepEqual(calls, [`repos/o/r/compare/head5021...${TIP}`]);
+  assert.equal(behind.get(5021), 2);
+  // an unreadable tip keeps the main ref rather than failing the read
+  const fallback: string[] = [];
+  await readPassBehindMain("o", "r", [pr(5022)], { readMainTip: async () => { throw new Error("boom"); } }, NOW, files,
+    (argv: string[]) => { fallback.push(argv[1]!); return { ahead_by: 0 }; });
+  assert.deepEqual(fallback, ["repos/o/r/compare/head5022...main"]);
+});
+
+test("unit test: a behind-main read given no main-tip sha still compares against main", async () => {
+  const calls: string[] = [];
+  const fetch = (argv: string[]): unknown => { calls.push(argv[1]!); return { ahead_by: 3 }; };
+  await buildBehindMainByPrAsync("o", "r", [pr(5023)], fetch, NOW);
+  buildBehindMainByPr("o", "r", [pr(5023)], fetch, NOW);
+  assert.deepEqual(calls, ["repos/o/r/compare/head5023...main", "repos/o/r/compare/head5023...main"]);
+});
+
+test("unit test: the main-tip compare still records the base-side file list per answering PR", async () => {
+  const full = Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}.ts` }));
+  const fetch = (argv: string[]): unknown => {
+    assert.ok(argv[1]?.endsWith(`...${TIP}`), argv[1]);
+    if (argv[1]?.includes("head5024")) return { ahead_by: 17, files: [{ filename: "src/a.ts" }, { status: "x" }] };
+    if (argv[1]?.includes("head5025")) return { ahead_by: 20, files: full };
+    return { ahead_by: 3 };
+  };
+  const files = new Map<number, BaseChangedFiles>();
+  await buildBehindMainByPrAsync("o", "r", [pr(5024), pr(5025), pr(5026)], fetch, NOW, files, TIP);
+  assert.deepEqual(files.get(5024), { files: ["src/a.ts"], truncated: false });
+  assert.deepEqual(files.get(5025)?.truncated, true);
+  assert.equal(files.has(5026), false);
 });
