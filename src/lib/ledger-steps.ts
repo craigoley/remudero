@@ -100,6 +100,36 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["off", "unavailable", "duplicate"],
   },
   {
+    step: "memory_waste.day",
+    meaning: "One ended day's median memory per process kind and part, its load, and the day's low points of free host memory.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "memory_waste.filed",
+    meaning: "The machine filing accepted a task for the part that grew, or for the part that costs the host most.",
+    writer: ["pass"],
+    outcomes: ["filed"],
+  },
+  {
+    step: "memory_waste.checked",
+    meaning: "What became of a filed task's part on the first comparable day of new code: saved, accepted, withdrawn, not landed, no saving or unmeasured.",
+    writer: ["pass"],
+    outcomes: ["settled"],
+  },
+  {
+    step: "memory_waste.raised",
+    meaning: "Two tasks brought no saving on one part, so it went to the operator and is not filed a third time.",
+    writer: ["pass"],
+    outcomes: ["escalated"],
+  },
+  {
+    step: "memory_waste.declined",
+    meaning: "The memory pass found the off switch, could not read the whole ledger, or could not land its filing.",
+    writer: ["pass", "runMemoryWaste"],
+    outcomes: ["off", "unavailable"],
+  },
+  {
     step: "inbox.draft_cache_missing",
     meaning: "The daemon skipped a proposal because its current input already has a lint-clean draft receipt, and the cache has no draft for that input. Recorded once per proposal and input.",
     writer: ["buildInboxDraftHook"],
