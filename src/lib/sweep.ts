@@ -3059,8 +3059,9 @@ export function createPriorReviewArchiveReader(
   };
 }
 
-/** W1-T15806: the one reader the daemon sweep's review work shares, so a later lookup reads no rotation an earlier one read. */
-const sharedPriorReviewArchiveReader = createPriorReviewArchiveReader();
+/** W1-T15806: the one reader the daemon sweep's review work shares, so a later lookup reads no rotation an earlier one read.
+ *  The review-reuse runner passes it too: a proof re-check in its own process answers from the digests kept beside the ledger. */
+export const sharedPriorReviewArchiveReader = createPriorReviewArchiveReader();
 
 // W1-T12234: one commit store for each state directory, loaded once in a daemon lifetime.
 const fleetStateCommitStores = new Map<string, FleetStateCommitStore>();

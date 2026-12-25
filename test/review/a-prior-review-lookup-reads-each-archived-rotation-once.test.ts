@@ -66,6 +66,11 @@ test("W1-T15806 criterion 1: a second prior review lookup for the same PR reads 
     const second = await priorPostedReviewRow(f.ledgerPath, TASK, URL, { prCreatedAt: CREATED_AT, archiveReader: reader });
     assert.equal(second?.head_sha, "a2");
     assert.deepEqual(reads, [], "the second lookup answered from kept rows and read no rotation");
+    // A proof re-check runs in its own process: its reader is new, and answers from the digests the first one left on disk.
+    const child = countingReader();
+    const third = await priorPostedReviewRow(f.ledgerPath, TASK, URL, { prCreatedAt: CREATED_AT, archiveReader: child.reader });
+    assert.equal(third?.head_sha, "a2");
+    assert.deepEqual(child.reads, [], "a lookup in another process read no rotation");
   } finally {
     f.cleanup();
   }
