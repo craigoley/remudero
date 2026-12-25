@@ -316,7 +316,8 @@ test("W1-T15457 criterion 3: a root launch starts the writer with an empty suppl
     "mod.spawn(cfg, type('I', (), {'token': 't'})(), {'argv': [], 'env': {}, 'cwd': '/'}, [0, 1, 2])",
     "print(json.dumps([seen.get('user'), seen.get('group'), seen.get('extra_groups')]))",
   ].join("\n");
-  const done = spawnSync("python3", ["-c", probe, broker], { encoding: "utf8" });
+  // -B: importing the broker by path would otherwise leave deploy/__pycache__ in the tracked tree.
+  const done = spawnSync("python3", ["-B", "-c", probe, broker], { encoding: "utf8" });
   assert.equal(done.status, 0, done.stderr);
   assert.deepEqual(JSON.parse(done.stdout), [7, 8, []]);
 });
