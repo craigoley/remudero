@@ -1366,22 +1366,26 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
 
   /**
    * W1-T9542: the free memory one handoff's overlap took, from just before the fork until the old generation has
-   * exited, read with the same reader the handoff is judged with. Overlap is the pre-fork reading less the lowest
-   * in the window; with no pre-fork reading or no reading in the window there is none, never a zero.
+   * exited, read with the same reader the handoff is judged with. Overlap is the largest fall from the pre-fork
+   * reading, or from a higher one after it, to a later reading: the cgroup counts the threads shed just before the
+   * fork as gone only about a second later. With no pre-fork reading or none in the window there is none, never a zero.
    */
   const overlapWindow = (): { sample: () => void; result: () => { overlapPeakBytes?: number; overlapSamples: number } } => {
     const usable = (bytes: number | undefined): bytes is number => bytes !== undefined && Number.isFinite(bytes);
     const before = freeMemory();
-    let lowest: number | undefined;
+    let highest = before;
+    let fall: number | undefined;
     let samples = 0;
     return {
       sample: () => {
         const free = freeMemory();
         if (!usable(free)) return;
         samples += 1;
-        lowest = lowest === undefined ? free : Math.min(lowest, free);
+        if (!usable(highest)) return;
+        fall = Math.max(fall ?? highest - free, highest - free);
+        highest = Math.max(highest, free);
       },
-      result: () => ({ overlapPeakBytes: usable(before) && lowest !== undefined ? before - lowest : undefined, overlapSamples: samples }),
+      result: () => ({ overlapPeakBytes: fall, overlapSamples: samples }),
     };
   };
 
@@ -1436,12 +1440,12 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
 
   /**
    * W1-T8873, tier 2: tier 1 frees only the main heap, while the active generation's rebuildable worker threads hold
-   * most of its resident bytes. A handoff already deferred for memory asks it to terminate them; it keeps answering
-   * from the bodies it holds. Free memory is measured again; {@link restoreWorkers} ends the degraded mode.
+   * most of its resident bytes. A handoff already deferred for memory, and every admitted one just before its fork,
+   * asks it to terminate them; it keeps answering from the bodies it holds. Free memory is measured again; {@link restoreWorkers} ends the degraded mode.
    * W1-T9570: a thread's exit does not return its heap to the cgroup at once, so an answered shed reads free memory
    * until it is no longer `short` or the cap passes ({@link settleFree}); the row keeps the first reading and swap.
    */
-  const shedWorkers = async (generation: Generation, freeBefore: number, short: (bytes: number | undefined) => boolean): Promise<number | undefined> => {
+  const shedWorkers = async (generation: Generation, freeBefore: number | undefined, short: (bytes: number | undefined) => boolean): Promise<number | undefined> => {
     const startedAt = clock.now();
     lastWorkerShedAt = startedAt;
     generation.workersShedAt = startedAt;
@@ -1655,7 +1659,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
     }
     // Tier 2 only once an earlier attempt was deferred for memory, and at most once per interval.
     if (short(free) && deferrals > 0 && (lastWorkerShedAt === undefined || clock.now() - lastWorkerShedAt >= workerShedIntervalMs)) {
-      free = await shedWorkers(from, free ?? 0, short);
+      free = await shedWorkers(from, free, short);
       // Still short: the workers come back before the deferral, so the generation is not left degraded for nothing.
       if (short(free)) await restoreWorkers("still_short");
     }
@@ -1670,6 +1674,9 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
     if (waiver.waived && slot.sha === waiver.toSha) opts.log("serve.handoff_spacing_waived", waiver.row);
     opts.log("serve.handoff_admitted", { sha: slot.sha, availableBytes: admission.availableBytes, needBytes: admission.needBytes, peakBasis: admission.peakBasis, candidateNeedBytes, ...evidence, freeBytes: free, deferrals });
     deferrals = 0;
+    // OBSERVED 2026-12-25 22:47Z: a handoff that fitted its need by 0.2 GiB kept the old workers beside the new ones, and free
+    // memory fell to 0.43 GiB; of ten handoffs the three without this shed left the least. So every fork sheds them first.
+    if (from.workersShedAt === undefined) await shedWorkers(from, free, short);
     const overlap = overlapWindow();
     const up = await bringUp(slot, overlap.sample);
     if (!up.generation) {
